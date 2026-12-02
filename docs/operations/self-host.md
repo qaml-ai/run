@@ -42,9 +42,63 @@ providers directly, so an OpenAI-compatible endpoint is a custom model
 | `bash` and workspace files | Containers (`CamelfsContainerDO`) | workerd's own Containers on Docker, or a `v2/camelfsd` you run yourself with `CAMELFS_URL` pointing at it |
 | Agents, runs, history, billing | Durable Objects (SQLite) | workerd runs them locally (`durableObjectStorage`) |
 | Media, camelFS blobs | R2 | The R2 shim on plain workerd; wrangler dev and celld have R2 |
+| Agent deletion (and the other [durable tasks](#durable-tasks)) | Workflows (`AGENT_DELETION_WORKFLOW`, `DURABLE_TASK_ENGINE=cloudflare_workflows`) | camelRun's own engine, `DurableTaskDO` (`DURABLE_TASK_ENGINE=durable_object`), which the self-host configs select |
 
 `v2/scripts/check-worker-config.ts` (`npm run check:config`) prints what a
 config turns on and fails on one that cannot work.
+
+## Durable tasks
+
+Some work outlives the request that asks for it and runs as a durable task (`v2/worker/src/lib/durable-task.ts`):
+agent deletion (`DELETE /v2/agents/:idOrKey` answers `202` and the `AgentDeletionWorkflow` finishes it), the ops
+rollup ([Ops reports](#ops-reports)) and the base snapshot's builds (`CamelfsBaseWorkflow`, `CamelfsEnvironmentWorkflow`;
+`CAMELFS_BASE=snapshot` only, which needs Cloudflare Containers, so they never start on the self-host runtimes), with
+more flows moving onto it. Each is a class with a `run(event, step)` of
+retried steps, and two engines run the same classes:
+
+| Engine (`DURABLE_TASK_ENGINE`) | What runs it | Bindings | Where |
+| --- | --- | --- | --- |
+| `cloudflare_workflows` | Cloudflare Workflows | One Workflow per task (`AGENT_DELETION_WORKFLOW`, `OPS_ROLLUP_WORKFLOW`, `CAMELFS_BASE_WORKFLOW`, `CAMELFS_ENV_WORKFLOW`); `wrangler deploy` creates them | camelRun's own deploys, and your Cloudflare account (`deploy-your-own-cloudflare.md`) |
+| `durable_object` | camelRun's engine: one `DurableTaskDO` per task instance, driven by its alarm | `DURABLE_TASK_DO` (class `DurableTaskDO`, a SQLite Durable Object) | Every self-host config: plain workerd (`npm run build:self-host:workerd`), `wrangler dev -c self-host/wrangler.jsonc`, `wrangler.celld.jsonc` |
+
+Set `DURABLE_TASK_ENGINE` in every config; there is no default and nothing is inferred from the bindings. Each
+problem is a named `503`, and the work is refused, never run inline in the request:
+
+| Problem | Error |
+| --- | --- |
+| `DURABLE_TASK_ENGINE` unset | `durable_task_engine_not_selected` |
+| Any other value | `durable_task_engine_unknown` |
+| `cloudflare_workflows` without the task's Workflow binding | `workflows_not_configured` |
+| `durable_object` without `DURABLE_TASK_DO` | `durable_task_do_not_configured` |
+| `durable_object`, and a Workflow binding for the task too | `durable_task_engine_mismatch` |
+
+`GET /v2/health/deep` reports each task's engine under `durableTasks`: `cloudflare_workflows`, `durable_object`, or
+the problem (`engine_not_selected`, `engine_unknown`, `engine_mismatch`, `not_configured`, `class_not_registered`).
+`npm run check:config` fails a config with any of them.
+
+The `durable_object` engine keeps Workflows' semantics:
+
+- **Steps are durable.** A step's result is written (and synced) before `step.do` returns, and a replay of `run`
+  returns it without running the step again, so a completed step never re-runs after an eviction, a restart or a
+  retry of a later step. An attempt the object did not live to finish counts as a failed attempt and is retried, as
+  on Workflows (steps run at least once).
+- **Retries follow the step's config**, with Workflows' defaults (5 retries, 1 second, exponential, 10 minute
+  timeout) and arithmetic: `limit` retries after the first attempt, each after `delay`, `delay * n` (linear) or
+  `delay * 2^(n-1)` (exponential). The wait is the object's alarm, not a request held open. A `NonRetryableError` is
+  not retried. When retries run out, `step.do` throws the error to the flow (which may catch it); an error `run`
+  does not catch ends the instance `errored`.
+- **`step.sleep` and `step.sleepUntil`** wait on the alarm too (`waiting`).
+- **The instance id is the idempotency key**: a second start with the same id is `created: false`. `restart` runs an
+  instance again from the top with the same params, its earlier step results discarded.
+
+Where they differ: `step.waitForEvent`, a delay function, and pausing or terminating an instance are not supported
+(none of camelRun's tasks use them; a flow that calls `waitForEvent` ends `errored`); a `NonRetryableError` the flow
+does not catch is reported with its own name and message (Workflows says the instance was terminated by one); and the
+status of an instance whose step is waiting to retry carries that step's last error, which Workflows does not report.
+Every task is registered on both engines, so a deployment runs all of its durable tasks on the one engine it selects
+(the snapshot builds too, for a `durable_object` deploy to your own Cloudflare account with `CAMELFS_BASE=snapshot`).
+There is no dashboard or `wrangler workflows` CLI: read an instance with `GET /v2/agents/:idOrKey/deletion` (agent
+deletion) or `/v2/health/deep`.
 
 ## Outside Cloudflare (experimental)
 
@@ -69,6 +123,7 @@ one-shot schedule (an alarm) and the agent WebSocket.
 | Web search, browser, `cloudflare/*` decisions | the AI and BROWSER shims | the shims | the shims |
 | Browser sessions (Chromium) | the BROWSER shim and Chrome | the shim and Chrome | not tested |
 | Images, Analytics Engine | not bound | not bound | not available |
+| Durable tasks (agent deletion) | works (`DurableTaskDO`) | works (`DurableTaskDO`) | `DurableTaskDO`, not tested |
 
 ### The AI and BROWSER shims
 
@@ -314,8 +369,9 @@ repositories live in camelfsd's data directory rather than R2.
 The cross-tenant ops reports read a D1 rollup by default (`OPS_REPORT_SOURCE=d1`, see
 [Ops rollup (D1)](deploy-your-own-cloudflare.md#ops-rollup-d1)). The self-host configs set
 `OPS_REPORT_SOURCE=live`: each report reads every tenant's Durable Object, which is fine for a few tenants. Under
-`wrangler dev`, Miniflare runs D1 and Workflows locally, so the rollup works there too: add the `OPS_DB` and
-`OPS_ROLLUP_WORKFLOW` bindings from `v2/worker/wrangler.example.jsonc` (the self-host entry exports `OpsRollupWorkflow`), run
+`wrangler dev`, Miniflare runs D1 locally, so the rollup works there too: add the `OPS_DB` binding from
+`v2/worker/wrangler.example.jsonc` (the rollup runs on the `durable_object` engine the self-host configs select; see
+[Durable tasks](#durable-tasks)), run
 `npx wrangler d1 migrations apply OPS_DB --local -c self-host/wrangler.jsonc`, set `OPS_REPORT_SOURCE=d1`,
 and start a slot with `POST /v2/admin/ops/rollup` (wrangler dev runs no cron
-unless started with `--test-scheduled`). Plain workerd has neither D1 nor Workflows: keep `live`.
+unless started with `--test-scheduled`). Plain workerd has no D1: keep `live`.

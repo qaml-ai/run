@@ -15,6 +15,9 @@ import type { Env, QueueMessagePayload } from "../worker/src/types.ts";
 
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (specifier === "cloudflare:workflows") {
+      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
+    }
     if (specifier === "cloudflare:workers") {
       return {
         url: `data:text/javascript,${encodeURIComponent(`

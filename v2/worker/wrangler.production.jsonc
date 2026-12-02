@@ -10,6 +10,9 @@
   ],
   // Optional Worker secrets: STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET.
   "vars": {
+    // Durable tasks (agent deletion, the ops rollup) run on Cloudflare Workflows, the "workflows" bindings below
+    // (worker/src/lib/durable-task.ts; docs/operations/self-host.md#durable-tasks).
+    "DURABLE_TASK_ENGINE": "cloudflare_workflows",
     // Cross-tenant ops reports: "d1" reads the rollup in OPS_DB, "live" wakes every TenantDO (v2/docs/OPS_ROLLUP.md).
     "OPS_REPORT_SOURCE": "d1",
     // The public hostnames, primary first (OAuth resource aliases, scan login, hosted MCP docs).
@@ -72,7 +75,9 @@
     { "binding": "OPS_ROLLUP_WORKFLOW", "name": "camelrun-v2-prod-ops-rollup", "class_name": "OpsRollupWorkflow" },
     // CAMELFS_BASE=snapshot builds (src/camelfs/snapshot-workflows.ts; v2/docs/COLD_BOOT.md#base-snapshot); unused with image.
     { "binding": "CAMELFS_BASE_WORKFLOW", "name": "camelrun-v2-prod-camelfs-base", "class_name": "CamelfsBaseWorkflow" },
-    { "binding": "CAMELFS_ENV_WORKFLOW", "name": "camelrun-v2-prod-camelfs-env", "class_name": "CamelfsEnvironmentWorkflow" }
+    { "binding": "CAMELFS_ENV_WORKFLOW", "name": "camelrun-v2-prod-camelfs-env", "class_name": "CamelfsEnvironmentWorkflow" },
+    // Agent deletion (worker/src/agent-deletion.ts): DELETE /v2/agents/:idOrKey answers 202 and this Workflow finishes it.
+    { "name": "camelrun-v2-prod-agent-deletion", "binding": "AGENT_DELETION_WORKFLOW", "class_name": "AgentDeletionWorkflow" }
   ],
   "r2_buckets": [
     {

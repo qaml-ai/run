@@ -794,7 +794,10 @@ export default {
 test("F5: delegated child agents inherit parent keyScope or definition keyScope instead of dropping it", async (t) => {
   const hooks = registerHooks({
     resolve(specifier, context, nextResolve) {
-      if (specifier === "cloudflare:workers") {
+      if (specifier === "cloudflare:workflows") {
+      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
+    }
+    if (specifier === "cloudflare:workers") {
         return {
           url: `data:text/javascript,${encodeURIComponent(`
             export class WorkflowEntrypoint {} export class DurableObject {

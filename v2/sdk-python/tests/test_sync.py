@@ -71,6 +71,14 @@ def test_agents_list_and_delete(api: FakeAPI, client: CamelRun) -> None:
     assert client.agents.delete("support") == {"deleted": True}
 
 
+def test_agent_delete_waits_for_the_deletion(api: FakeAPI, client: CamelRun) -> None:
+    accepted = {"agentId": "agt_1", "status": "deleting", "statusUrl": "/v2/agents/agt_1/deletion"}
+    api.add("DELETE", "/v2/agents/support", json_response(accepted, status=202))
+    api.add("GET", "/v2/agents/agt_1/deletion", json_response({**accepted, "status": "deleted"}))
+    assert client.agents.delete("support", wait=True, timeout=5)["status"] == "deleted"
+    assert client.agents.deletion("agt_1")["status"] == "deleted"
+
+
 def test_run_polls_until_settled(api: FakeAPI, client: CamelRun) -> None:
     agent = handle(api, client)
     api.add("POST", "/v2/agents/agt_1/runs", json_response(run_record("run_1", "running")))

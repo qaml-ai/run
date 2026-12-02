@@ -164,6 +164,7 @@ describe("Managed Agents facade security", () => {
         compatibility_date: "2026-11-05",
         compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
         vars: {
+          DURABLE_TASK_ENGINE: "cloudflare_workflows",
           ADMIN_SECRET,
           VAULT_SECRET,
           CAMELFS_URL: "http://127.0.0.1:9",
@@ -177,6 +178,7 @@ describe("Managed Agents facade security", () => {
             { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
           ],
         },
+        workflows: [{ name: "cma-security-agent-deletion", binding: "AGENT_DELETION_WORKFLOW", class_name: "AgentDeletionWorkflow" }],
         migrations: [
           { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
           { tag: "v2", new_sqlite_classes: ["VoiceCallDO"] },

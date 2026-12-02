@@ -89,6 +89,15 @@ export interface Env {
   EVENTS_QUEUE?: Queue<QueueMessagePayload>;
   TENANT_DO: DurableObjectNamespace<TenantDO>;
   AGENT_DO: DurableObjectNamespace<AgentDO>;
+  /** Agent deletion (agent-deletion.ts), a Cloudflare Workflow. Absent: deletion is refused with 503 workflows_not_configured. */
+  AGENT_DELETION_WORKFLOW?: Workflow<import("./agent-deletion.ts").AgentDeletionParams>;
+  /**
+   * Which engine runs durable tasks (lib/durable-task.ts): `cloudflare_workflows` (the *_WORKFLOW bindings) or
+   * `durable_object` (DURABLE_TASK_DO). Required: unset or unknown, every durable task answers a named 503.
+   */
+  DURABLE_TASK_ENGINE?: string;
+  /** The durable_object engine: one DurableTaskDO per task instance (lib/durable-task-do.ts). */
+  DURABLE_TASK_DO?: DurableObjectNamespace<import("./lib/durable-task-do.ts").DurableTaskDO>;
   /** One per channel (worker/src/channels/channel-do.ts). Absent: channel routes answer 503 channels_unavailable. */
   CHANNEL_DO?: DurableObjectNamespace<import("./channels/channel-do.ts").ChannelDO>;
   /** Cloudflare Email Service `send_email` binding for email channel replies. */

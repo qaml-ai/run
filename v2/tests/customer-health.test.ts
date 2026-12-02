@@ -7,6 +7,9 @@ import type { Env } from "../worker/src/types.ts";
 // Customer health's pure parts, the hourly alert against stub DOs, and the alert dedupe on the real TenantDO.
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (specifier === "cloudflare:workflows") {
+      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
+    }
     if (specifier === "cloudflare:workers") {
       return { shortCircuit: true, url: "data:text/javascript,export class WorkflowEntrypoint {} export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env } } export class WorkerEntrypoint {} export class RpcTarget {}" };
     }

@@ -300,6 +300,28 @@ export interface AgentListPage {
   failures24h?: { runs: number; agents: number };
 }
 
+/** `DELETE /v2/agents/:idOrKey` and `GET /v2/agents/:id/deletion`. */
+export interface AgentDeletion {
+  object: "agent_deletion";
+  agentId: string;
+  agentKey: string | null;
+  /** `deleting` until the background deletion finishes; `failed` when its retries ran out (DELETE again). */
+  status: "deleting" | "deleted" | "failed";
+  deletionId: string;
+  statusUrl: string;
+  requestedAt: number | null;
+  deletedAt: number | null;
+  workflowState: string | null;
+  error: { message: string } | null;
+}
+
+export interface AgentDeleteOptions {
+  /** Poll until the deletion is `deleted` or `failed` (default false: return the accepted deletion). */
+  wait?: boolean;
+  /** With `wait`: give up after this long (default 120000). */
+  timeoutMs?: number;
+}
+
 export interface AgentSummary {
   /** The model the agent runs on now; `model` is `camelrun/default` for one that follows the account default. */
   effectiveModel?: string;

@@ -138,6 +138,23 @@ await check("ws+schedule", async () => {
   return `${frames.length} frames, alarm fired`;
 });
 
+// Agent deletion is a durable task: DELETE answers 202 and its engine (DurableTaskDO on self-host) finishes it.
+await check("agent-delete", async () => {
+  const agent = await camel.agents.upsert("smoke-delete", { model: "mock/default", builtins: [] });
+  const auth = { Authorization: `Bearer ${apiKey}` };
+  const del = await fetch(`${baseUrl}/v2/agents/${agent.id}`, { method: "DELETE", headers: auth });
+  const accepted = await del.json() as { status?: string; statusUrl?: string };
+  assert(del.status === 202 && accepted.statusUrl, `DELETE ${del.status}: ${JSON.stringify(accepted)}`);
+  const deadline = Date.now() + 60_000;
+  let last: { status?: string } = accepted;
+  while (Date.now() < deadline && last.status === "deleting") {
+    await sleep(250);
+    last = await (await fetch(`${baseUrl}${accepted.statusUrl}`, { headers: auth })).json() as { status?: string };
+  }
+  assert(last.status === "deleted", `deletion ${JSON.stringify(last)}`);
+  return "202, then deleted";
+});
+
 camel.close?.();
-console.log(failures ? `${failures} check(s) failed` : "all checks passed");
+console.log(failures ?`${failures} check(s) failed` : "all checks passed");
 process.exit(failures);

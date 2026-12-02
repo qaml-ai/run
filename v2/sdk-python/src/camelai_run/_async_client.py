@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from contextlib import asynccontextmanager
 from types import TracebackType
 from typing import Any, AsyncGenerator, AsyncIterator, Dict, List, Mapping, Optional, Sequence, Type, Union, cast
@@ -193,8 +194,15 @@ class AsyncAgents:
     async def list(self) -> List[AgentSummary]:
         return cast(List[AgentSummary], b.unwrap_list(await self._client._request("GET", "/v2/agents"), "agents"))
 
-    async def delete(self, id_or_key: str) -> Dict[str, Any]:
-        return cast(Dict[str, Any], await self._client._request("DELETE", f"/v2/agents/{b.seg(id_or_key)}"))
+    async def delete(self, id_or_key: str, wait: bool = False, timeout: float = 120.0) -> Dict[str, Any]:
+        """``DELETE /v2/agents/:idOrKey``: starts the agent's deletion (``202``, ``status: "deleting"``). It finishes in
+        the background; ``wait=True`` polls ``deletion`` until it is ``deleted`` or ``failed`` (up to ``timeout``)."""
+        accepted = cast(Dict[str, Any], await self._client._request("DELETE", f"/v2/agents/{b.seg(id_or_key)}"))
+        return (await _wait_deletion(self._client, accepted, timeout)) if wait else accepted
+
+    async def deletion(self, id: str) -> Dict[str, Any]:
+        """``GET /v2/agents/:id/deletion``: the deletion's status, also after the agent is gone."""
+        return cast(Dict[str, Any], await self._client._request("GET", f"/v2/agents/{b.seg(id)}/deletion"))
 
 
 class AsyncRuns:
@@ -451,8 +459,10 @@ class AsyncAgentHandle:
         summary = await self._client._request("POST", f"{self._path}/fork", json=b.compact({"key": key, "atSeq": at_seq}))
         return AsyncAgentHandle(self._client, cast(AgentSummary, summary))
 
-    async def delete(self) -> Dict[str, Any]:
-        return cast(Dict[str, Any], await self._client._request("DELETE", self._path))
+    async def delete(self, wait: bool = False, timeout: float = 120.0) -> Dict[str, Any]:
+        """Starts this agent's deletion (see ``Agents.delete``)."""
+        accepted = cast(Dict[str, Any], await self._client._request("DELETE", self._path))
+        return (await _wait_deletion(self._client, accepted, timeout)) if wait else accepted
 
 
 class AsyncRunStream:
@@ -598,3 +608,15 @@ class AsyncRunStream:
         self._result = final
         if final["status"] == "failed" and self._throw_on_error:
             raise run_failure(final)
+
+
+async def _wait_deletion(client: Any, accepted: Dict[str, Any], timeout: float) -> Dict[str, Any]:
+    """Polls a deletion's ``statusUrl`` until it is no longer ``deleting``, or raises after ``timeout`` seconds."""
+    status = accepted
+    deadline = time.monotonic() + timeout
+    while status.get("status") == "deleting":
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"agent {accepted.get('agentId')} is still deleting after {timeout} s")
+        await asyncio.sleep(0.5)
+        status = cast(Dict[str, Any], await client._request("GET", str(accepted["statusUrl"])))
+    return status

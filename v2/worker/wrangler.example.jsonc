@@ -13,6 +13,9 @@
   ],
   // No account_id: set CLOUDFLARE_ACCOUNT_ID, or add "account_id": "<your account id>".
   "vars": {
+    // Durable tasks (agent deletion, the ops rollup) run on Cloudflare Workflows, the "workflows" bindings below
+    // (worker/src/lib/durable-task.ts; docs/operations/self-host.md#durable-tasks).
+    "DURABLE_TASK_ENGINE": "cloudflare_workflows",
     // Cross-tenant ops reports: "d1" reads the rollup in OPS_DB, "live" wakes every TenantDO (v2/docs/OPS_ROLLUP.md).
     "OPS_REPORT_SOURCE": "d1",
     // Your public hostname(s), comma-separated, primary first. Required by the ingress; the Worker uses it for OAuth.
@@ -62,7 +65,9 @@
     { "binding": "OPS_ROLLUP_WORKFLOW", "name": "camelrun-v2-ops-rollup", "class_name": "OpsRollupWorkflow" },
     // CAMELFS_BASE=snapshot builds (src/camelfs/snapshot-workflows.ts; v2/docs/COLD_BOOT.md#base-snapshot); unused with image.
     { "binding": "CAMELFS_BASE_WORKFLOW", "name": "camelrun-v2-camelfs-base", "class_name": "CamelfsBaseWorkflow" },
-    { "binding": "CAMELFS_ENV_WORKFLOW", "name": "camelrun-v2-camelfs-env", "class_name": "CamelfsEnvironmentWorkflow" }
+    { "binding": "CAMELFS_ENV_WORKFLOW", "name": "camelrun-v2-camelfs-env", "class_name": "CamelfsEnvironmentWorkflow" },
+    // Agent deletion (worker/src/agent-deletion.ts): DELETE /v2/agents/:idOrKey answers 202 and this Workflow finishes it.
+    { "name": "camelrun-v2-agent-deletion", "binding": "AGENT_DELETION_WORKFLOW", "class_name": "AgentDeletionWorkflow" }
   ],
   "r2_buckets": [
     { "binding": "MEDIA_BUCKET", "bucket_name": "camelrun-v2-media" },

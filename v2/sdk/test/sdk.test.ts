@@ -83,8 +83,14 @@ describe("@camelai/run against the v2 API stub", () => {
     await assert.rejects(bad.me(), (err: unknown) => err instanceof CamelRunError && err.status === 401);
   });
 
-  it("deletes an agent", async () => {
-    assert.deepEqual(await client.agents.delete("smoke"), { deleted: true });
+  it("deletes an agent: 202 deleting, then waits for deleted", async () => {
+    await client.agents.upsert("doomed", {});
+    const accepted = await client.agents.delete("doomed");
+    assert.equal(accepted.status, "deleting");
+    assert.match(accepted.statusUrl, /^\/v2\/agents\/agt_[^/]+\/deletion$/);
+    const done = await client.agents.delete("smoke", { wait: true, timeoutMs: 10_000 });
+    assert.equal(done.status, "deleted");
+    assert.equal((await client.agents.deletion(done.agentId)).status, "deleted");
     await assert.rejects(client.agents.get("smoke"), CamelRunError);
   });
 });

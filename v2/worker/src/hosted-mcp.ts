@@ -22,6 +22,7 @@ import {
 } from "./oauth.ts";
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
 import { getSkillStore, normalizeSkillSelectors } from "./skills.ts";
+import { startAgentDeletion } from "./agent-deletion.ts";
 import { getTenantStub, type RepoRecord } from "./tenant-do.ts";
 import {
   ApiError,
@@ -1843,14 +1844,14 @@ function createTenantMcpServer(
   register(
     "delete_agent",
     "Delete agent",
-    "Permanently delete an agent, stopping any active run and purging its history. Confirm before deleting.",
+    "Permanently delete an agent, stopping any active run and purging its history. Confirm before deleting. The " +
+      "deletion finishes in the background: the result's status is \"deleting\" until then, and statusUrl reports it.",
     { agent: agentParam },
     destructiveAnn,
     async ({ agent }) => {
-      const { entry, stub } = await resolveAgentOrThrow(agent);
-      await stub.destroyAgent();
-      await tenantStub.deleteAgentIndex(entry.id);
-      return { deleted: true, id: entry.id, key: entry.key };
+      const { entry } = await resolveAgentOrThrow(agent);
+      const deletion = await startAgentDeletion(env, { tenantId, agentId: entry.id });
+      return { ...deletion, id: entry.id, key: entry.key };
     },
     { scope: "agent:admin" },
   );

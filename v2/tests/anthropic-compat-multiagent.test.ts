@@ -64,7 +64,7 @@ describe("Claude Managed Agents compatibility: multiagent", () => {
         main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
         compatibility_date: "2026-11-05",
         compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-        vars: { ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "", DEFAULT_MODEL: "mock/default" },
+        vars: { DURABLE_TASK_ENGINE: "cloudflare_workflows", ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "", DEFAULT_MODEL: "mock/default" },
         r2_buckets: [
           { binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" },
           { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-v2" },
@@ -77,6 +77,7 @@ describe("Claude Managed Agents compatibility: multiagent", () => {
             { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
           ],
         },
+        workflows: [{ name: "cma-multiagent-agent-deletion", binding: "AGENT_DELETION_WORKFLOW", class_name: "AgentDeletionWorkflow" }],
         migrations: [
           { tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] },
           { tag: "v2", new_sqlite_classes: ["VoiceCallDO", "CamelfsLineageDO"] },

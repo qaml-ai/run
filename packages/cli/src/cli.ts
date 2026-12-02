@@ -207,8 +207,12 @@ async function agents(args: string[], flags: Flags, api: () => CamelRun, print: 
     case "delete": {
       if (!target) throw new UsageError("Usage: camelrun agents delete <agent> --yes");
       if (!flags.yes) throw new UsageError(`This deletes ${target} with its history and files. Add --yes to confirm.`);
-      const result = await api().agents.delete(target);
-      print(result, () => result.deleted ? `Deleted ${target}` : `${target} was not deleted`);
+      // Deletion finishes in the background since the API answers 202 (`status: "deleting"` and a `statusUrl`).
+      const result = (await api().agents.delete(target)) as { deleted?: boolean; status?: string; statusUrl?: string };
+      print(result, () =>
+        result.status === "deleting" ? `Deleting ${target}: it finishes in the background (${result.statusUrl})`
+        : result.status === "deleted" || result.deleted ? `Deleted ${target}`
+        : `${target} was not deleted`);
       return 0;
     }
     default: throw new UsageError("Usage: camelrun agents list|get|upsert|delete");

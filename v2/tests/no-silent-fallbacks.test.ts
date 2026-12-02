@@ -6,6 +6,9 @@ import { ApiError, type Env } from "../worker/src/types.ts";
 // Replace only the Durable Object transport (as media-decisions-billing.test.ts does) so media.ts runs here.
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (specifier === "cloudflare:workflows") {
+      return { shortCircuit: true, url: "data:text/javascript,export class NonRetryableError extends Error {}" };
+    }
     if (specifier === "cloudflare:workers") {
       return {
         url: `data:text/javascript,${encodeURIComponent("export class WorkflowEntrypoint {} export class DurableObject {} export class WorkerEntrypoint {} export class RpcTarget {} export const env = {};")}`,

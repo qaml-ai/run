@@ -298,6 +298,7 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
       compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: {
+        DURABLE_TASK_ENGINE: "cloudflare_workflows",
         ADMIN_SECRET: admin,
         VAULT_SECRET: "fixture-mcp-vault-32-bytes-minimum",
         PUBLIC_HOSTNAMES: "run.camelai.com,agents.camelai.dev",
@@ -312,6 +313,7 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
           { name: "AGENT_DO", class_name: "AgentDO" },
         ],
       },
+      workflows: [{ name: "mcp-agent-deletion", binding: "AGENT_DELETION_WORKFLOW", class_name: "AgentDeletionWorkflow" }],
       migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO"] }],
     }),
   );
@@ -1279,7 +1281,9 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   // delete_agent via `/v2/mcp`
   const deleted = await callTenantTool("delete_agent", { agent: "mcp-agent-1" });
   assert.equal(deleted.isError, false);
-  assert.equal(deleted.json().deleted, true);
+  assert.equal(deleted.json().status, "deleting");
+  assert.equal(deleted.json().key, "mcp-agent-1");
+  assert.match(deleted.json().statusUrl, /^\/v2\/agents\/agt_[^/]+\/deletion$/);
 
   const follower = await callTenantTool("upsert_agent", { key: "mcp-default-follower", keyScope: "mcp-keys" });
   assert.equal(follower.isError, false);

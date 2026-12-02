@@ -178,6 +178,24 @@ export function checkWorkerConfig(name: string, config: Record<string, unknown>)
   for (const name of ["CHANNEL_TELEGRAM_API_URL", "CHANNEL_SLACK_API_URL"]) {
     if (str(name)) report.errors.push(`${name} is a test-only stub URL; remove it from deployable configs`);
   }
+
+  // Durable tasks (worker/src/lib/durable-task.ts): one engine, chosen by DURABLE_TASK_ENGINE, never inferred.
+  const taskEngine = str("DURABLE_TASK_ENGINE");
+  const workflows = Array.isArray(config.workflows) ? (config.workflows as Array<{ binding?: unknown }>).map((w) => String(w.binding)) : [];
+  const taskDo = doBindings.some((b) => b.name === "DURABLE_TASK_DO");
+  if (!taskEngine) {
+    report.errors.push("DURABLE_TASK_ENGINE is not set: set it to cloudflare_workflows or durable_object (docs/operations/self-host.md#durable-tasks)");
+  } else if (taskEngine === "cloudflare_workflows") {
+    if (taskDo) report.errors.push("DURABLE_TASK_ENGINE is cloudflare_workflows but DURABLE_TASK_DO is bound too: remove it, one engine runs durable tasks");
+    if (!workflows.includes("AGENT_DELETION_WORKFLOW")) report.errors.push("DURABLE_TASK_ENGINE is cloudflare_workflows but AGENT_DELETION_WORKFLOW is not bound: agent deletion would answer 503 workflows_not_configured");
+    report.notes.push(`Durable tasks: Cloudflare Workflows (${workflows.join(", ") || "none bound"})`);
+  } else if (taskEngine === "durable_object") {
+    if (!taskDo) report.errors.push("DURABLE_TASK_ENGINE is durable_object but DURABLE_TASK_DO (DurableTaskDO) is not bound: durable tasks would answer 503 durable_task_do_not_configured");
+    if (workflows.length > 0) report.errors.push(`DURABLE_TASK_ENGINE is durable_object but Workflows are bound too (${workflows.join(", ")}): remove them, one engine runs durable tasks`);
+    report.notes.push("Durable tasks: camelRun's durable_object engine (DURABLE_TASK_DO, one DurableTaskDO per instance)");
+  } else {
+    report.errors.push(`DURABLE_TASK_ENGINE is "${taskEngine}", not cloudflare_workflows or durable_object`);
+  }
   return report;
 }
 

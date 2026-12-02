@@ -66,14 +66,16 @@ test("channels: answer as an existing agent", { timeout: 180_000 }, async t => {
       DEFAULT_MODEL: "mock/echo",
       CHANNEL_TELEGRAM_API_URL: `http://127.0.0.1:${port}/tg`,
       CHANNEL_PUBLIC_URL: "https://run.example",
+      // Agent deletion runs on the durable_object engine here (no Workflows bound).
+      DURABLE_TASK_ENGINE: "durable_object",
     },
     r2_buckets: [{ binding: "MEDIA_BUCKET", bucket_name: "media" }],
     durable_objects: { bindings: [
       { name: "TENANT_DO", class_name: "TenantDO" }, { name: "SIGNUP_GUARD_DO", class_name: "SignupGuardDO" },
       { name: "AGENT_DO", class_name: "AgentDO" }, { name: "CHANNEL_DO", class_name: "ChannelDO" },
-      { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
+      { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" }, { name: "DURABLE_TASK_DO", class_name: "DurableTaskDO" },
     ], code_update_strategy: { mode: "deferred", max_delay: 86400 } },
-    migrations: [{ tag: "v1", new_sqlite_classes: ["SignupGuardDO", "TenantDO", "AgentDO", "ChannelDO", "VoiceCallDO"] }],
+    migrations: [{ tag: "v1", new_sqlite_classes: ["SignupGuardDO", "TenantDO", "AgentDO", "ChannelDO", "VoiceCallDO", "DurableTaskDO"] }],
   }));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const worker = await unstable_startWorker({
@@ -196,10 +198,14 @@ test("channels: answer as an existing agent", { timeout: 180_000 }, async t => {
   });
 
   await t.test("deleting the agent turns the channel off and says why; nothing stands in", async () => {
-    await json(await request("/v2/agents/support-triage", "DELETE", undefined, auth));
+    const accepted = await request("/v2/agents/support-triage", "DELETE", undefined, auth);
+    assert.equal(accepted.status, 202);
+    const deletion = (await accepted.json()) as { statusUrl: string };
+    // Off as the deletion begins, before it finishes.
     const view = await json(await request(`/v2/channels/${tg.id}`, "GET", undefined, auth));
     assert.equal(view.status, "disabled");
     assert.equal(view.statusReason, "agent_deleted");
+    await waitFor("the deletion finishes", async () => (await json(await request(deletion.statusUrl, "GET", undefined, auth))).status === "deleted");
     const before = ((await json(await request("/v2/agents", "GET", undefined, auth))).agents as any[]).length;
     // The ChannelDO's own copy may still say active: its next message finds the agent gone and turns it off too.
     await tgUpdate(tg.id, secret, 42, 42, "anyone there?");

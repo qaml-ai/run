@@ -1,9 +1,9 @@
-import { AgentHandle, type AgentTransport } from "./agent.ts";
+import { AgentHandle, waitForAgentDeletion, type AgentTransport } from "./agent.ts";
 import { isLocalTool, toWireToolDefinition } from "./tools.ts";
 import { createChannelsApi } from "./channels.ts";
 import { verifyWebhook } from "./webhooks.ts";
 import {
-  CamelRunError, type AccountSettings, type AddCreditsInput, type AgentConfig, type AgentDefinition, type AgentListPage, type AgentSummary, type ListAgentsOptions,
+  CamelRunError, type AccountSettings, type AddCreditsInput, type AgentConfig, type AgentDeleteOptions, type AgentDeletion, type AgentDefinition, type AgentListPage, type AgentSummary, type ListAgentsOptions,
   type ApiToken, type BillingInfo, type BillingOptions, type CamelRunAdminOptions, type CamelRunOptions, type CreatedTenant, type CreateTenantOptions, type CreateTokenInput,
   type DecisionRequest, type DecisionResult, type DefinitionConfig, type FetchLike,
   type GenerateImageInput, type ImageRecord, type ListModelsOptions, type ListSkillsOptions, type ModelInfo, type RenderImageOptions, type RenderedImage, type LocalTool, type ProviderConfig, type RepoCommit,
@@ -228,12 +228,18 @@ export class CamelRun {
       return handle;
     },
     list: this.listAgents.bind(this),
-    delete: (idOrKey: string): Promise<{ deleted: boolean }> => {
+    /** Starts the agent's deletion (`202`, `status: "deleting"`); it finishes in the background. `wait` polls until it does. */
+    delete: async (idOrKey: string, options?: AgentDeleteOptions): Promise<AgentDeletion> => {
       for (const h of this.activeHandles) {
         if (h.id === idOrKey || h.key === idOrKey) { h.close(); this.activeHandles.delete(h); }
       }
-      return this.requestJson("DELETE", `/v2/agents/${encodeURIComponent(idOrKey)}`);
+      const accepted = await this.requestJson<AgentDeletion>("DELETE", `/v2/agents/${encodeURIComponent(idOrKey)}`);
+      return options?.wait
+        ? waitForAgentDeletion({ requestJson: (m, p, b, init) => this.requestJson(m, p, b, init) }, accepted, options.timeoutMs)
+        : accepted;
     },
+    /** `GET /v2/agents/:id/deletion`: the deletion's status, also after the agent is gone. */
+    deletion: (id: string): Promise<AgentDeletion> => this.requestJson("GET", `/v2/agents/${encodeURIComponent(id)}/deletion`),
   };
 
   readonly runs = {

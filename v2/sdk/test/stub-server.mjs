@@ -27,6 +27,7 @@ async function readJson(req) {
 
 export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
   const agents = new Map(); // key -> { summary, runs: Map, events: [], history: [] }
+  const deletions = new Map(); // agent id -> AgentDeletion
   const tokens = new Map();
   const webhooks = new Map();
   let counter = 0;
@@ -119,6 +120,13 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
     if (parts[0] === "agents") {
       if (method === "GET" && parts.length === 1) return json(res, 200, { agents: [...agents.values()].map((a) => a.summary) });
       const key = parts[1];
+      // A deletion answers after the agent is gone: the first status read says deleting, the next deleted.
+      if (method === "GET" && parts.length === 3 && parts[2] === "deletion" && deletions.has(key)) {
+        const d = deletions.get(key);
+        const out = { ...d };
+        if (d.status === "deleting") { d.status = "deleted"; d.deletedAt = Date.now(); }
+        return json(res, 200, out);
+      }
       if (method === "PUT" && parts.length === 2) {
         const existing = agents.get(key);
         const config = { ...body };
@@ -134,7 +142,16 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
       const agent = findAgent(key);
       if (!agent) return error(res, 404, "agent_not_found", `Agent '${key}' not found`);
       if (parts.length === 2 && method === "GET") return json(res, 200, { ...agent.summary, ...agent.config });
-      if (parts.length === 2 && method === "DELETE") { agents.delete(agent.summary.key); return json(res, 200, { deleted: true }); }
+      if (parts.length === 2 && method === "DELETE") {
+        agents.delete(agent.summary.key);
+        const deletion = {
+          object: "agent_deletion", agentId: agent.summary.id, agentKey: agent.summary.key, status: "deleting",
+          deletionId: `delete-agent-${agent.summary.id}`, statusUrl: `/v2/agents/${agent.summary.id}/deletion`,
+          requestedAt: Date.now(), deletedAt: null, workflowState: "running", error: null,
+        };
+        deletions.set(agent.summary.id, { ...deletion });
+        return json(res, 202, deletion);
+      }
       const sub = parts[2];
       if (sub === "runs" && method === "POST" && parts.length === 3) {
         if (typeof body.prompt !== "string" || !body.prompt) return error(res, 400, "invalid_request", "prompt is required");

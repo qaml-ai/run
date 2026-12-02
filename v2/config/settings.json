@@ -2050,6 +2050,49 @@
       "note": "ChannelDO: adapter channels (Slack, Telegram, email) and http channel dedupe; without it adapter channels answer 503 channels_unavailable"
     },
     {
+      "name": "AGENT_DELETION_WORKFLOW",
+      "kind": "binding",
+      "binding": "workflow",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "agent-deletion",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "Workflow (class AgentDeletionWorkflow): agent deletion (DELETE /v2/agents/:idOrKey answers 202 and this finishes it) with DURABLE_TASK_ENGINE=cloudflare_workflows; without it deletion answers 503 workflows_not_configured"
+    },
+    {
+      "name": "DURABLE_TASK_ENGINE",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "required",
+      "feature": "durable-tasks",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "Which engine runs durable tasks (agent deletion, the ops rollup, the base snapshot builds): cloudflare_workflows (the *_WORKFLOW bindings) or durable_object (DURABLE_TASK_DO). No default: unset or unknown, durable tasks answer 503 durable_task_engine_not_selected / durable_task_engine_unknown",
+      "production": {
+        "api": {
+          "required": true
+        }
+      }
+    },
+    {
+      "name": "DURABLE_TASK_DO",
+      "kind": "binding",
+      "binding": "durable_object",
+      "workers": [
+        "api"
+      ],
+      "required": "self-host",
+      "feature": "durable-tasks",
+      "default": null,
+      "doc": "docs/operations/self-host.md#durable-tasks",
+      "note": "DurableTaskDO: the durable_object engine of durable tasks, one object per instance (DURABLE_TASK_ENGINE=durable_object). Missing with that engine: 503 durable_task_do_not_configured"
+    },
+    {
       "name": "CHANNEL_EMAIL",
       "kind": "binding",
       "binding": "send_email",

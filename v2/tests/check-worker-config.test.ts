@@ -46,8 +46,27 @@ describe("check-worker-config", () => {
   });
 
   it("uses CF_AI_GATEWAY_ID when it is set, else the default gateway", () => {
-    assert.deepEqual(checkWorkerConfig("x", { ai: { binding: "AI" }, vars: {} }).errors, []);
+    const taskDo = { durable_objects: { bindings: [{ name: "DURABLE_TASK_DO", class_name: "DurableTaskDO" }] } };
+    assert.deepEqual(checkWorkerConfig("x", { ai: { binding: "AI" }, ...taskDo, vars: { DURABLE_TASK_ENGINE: "durable_object" } }).errors, []);
     assert.ok(checkWorkerConfig("x", { ai: { binding: "AI" }, vars: { CF_AI_GATEWAY_ID: "mine" } }).notes.some((n) => /gateway "mine" \(CF_AI_GATEWAY_ID/.test(n)));
+  });
+
+  it("requires one durable-task engine, chosen explicitly: Workflows in the Cloudflare configs, DurableTaskDO in self-host", () => {
+    for (const name of ["wrangler.production.jsonc", "wrangler.pilot.jsonc", "wrangler.chiridion-staging.jsonc", "wrangler.example.jsonc", "wrangler.jsonc"]) {
+      assert.ok(checkWorkerConfig(name, read(name)).notes.some((n) => n.startsWith("Durable tasks: Cloudflare Workflows")), name);
+    }
+    for (const name of ["../self-host/wrangler.jsonc", "../self-host/wrangler.celld.jsonc"]) {
+      assert.ok(checkWorkerConfig(name, read(name)).notes.some((n) => n.startsWith("Durable tasks: camelRun's durable_object engine")), name);
+    }
+    const errors = (config: Record<string, unknown>) => checkWorkerConfig("x", config).errors.join(";");
+    assert.match(errors({ vars: {} }), /DURABLE_TASK_ENGINE is not set/);
+    assert.match(errors({ vars: { DURABLE_TASK_ENGINE: "inline" } }), /not cloudflare_workflows or durable_object/);
+    assert.match(errors({ vars: { DURABLE_TASK_ENGINE: "cloudflare_workflows" } }), /AGENT_DELETION_WORKFLOW is not bound/);
+    assert.match(errors({ vars: { DURABLE_TASK_ENGINE: "durable_object" } }), /DURABLE_TASK_DO \(DurableTaskDO\) is not bound/);
+    assert.match(
+      errors({ vars: { DURABLE_TASK_ENGINE: "durable_object" }, durable_objects: { bindings: [{ name: "DURABLE_TASK_DO" }] }, workflows: [{ binding: "AGENT_DELETION_WORKFLOW" }] }),
+      /Workflows are bound too \(AGENT_DELETION_WORKFLOW\)/,
+    );
   });
 
   it("parses JSONC comments and trailing commas without touching strings", () => {

@@ -7,6 +7,9 @@
   "compatibility_flags": ["nodejs_compat", "enhanced_error_serialization"],
   // Optional Worker secrets: STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET.
   "vars": {
+    // Durable tasks (agent deletion, the ops rollup) run on Cloudflare Workflows, the "workflows" bindings below
+    // (worker/src/lib/durable-task.ts; docs/operations/self-host.md#durable-tasks).
+    "DURABLE_TASK_ENGINE": "cloudflare_workflows",
     // Cross-tenant ops reports: "d1" reads the rollup in OPS_DB, "live" wakes every TenantDO (v2/docs/OPS_ROLLUP.md).
     "OPS_REPORT_SOURCE": "live",
     "SIGNUP_MODE": "open",
@@ -33,7 +36,9 @@
     { "binding": "OPS_DB", "database_name": "camelrun-worker-v2-ops", "migrations_dir": "migrations/ops" }
   ],
   "workflows": [
-    { "binding": "OPS_ROLLUP_WORKFLOW", "name": "camelrun-worker-v2-ops-rollup", "class_name": "OpsRollupWorkflow" }
+    { "binding": "OPS_ROLLUP_WORKFLOW", "name": "camelrun-worker-v2-ops-rollup", "class_name": "OpsRollupWorkflow" },
+    // Agent deletion (worker/src/agent-deletion.ts): DELETE /v2/agents/:idOrKey answers 202 and this Workflow finishes it.
+    { "name": "camelrun-worker-v2-agent-deletion", "binding": "AGENT_DELETION_WORKFLOW", "class_name": "AgentDeletionWorkflow" }
   ],
   "r2_buckets": [
     {
