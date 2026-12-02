@@ -28,7 +28,7 @@ import type { DirectHandlers } from "../anthropic/routes.ts";
 import { errorResponse, invalid, notFound, OpenAICompatError, typeForStatus, unsupported } from "./errors.ts";
 import { deleteFile, fileContent, loadFile, MAX_FILE_BYTES, NS_FILE, parseExpiresAfter, parseFilename, parsePurpose, putFile, readFileBytes, tooLarge, USABLE_PURPOSES, type OpenAIFileDoc } from "./files.ts";
 import { importFromOpenAI } from "./importer.ts";
-import { registerVaultRoutes, sessionVaultIds, vaultBindingChanged, withVaultSecrets, type SessionVaults } from "./vaults.ts";
+import { combineSessionVaults, environmentVaultIds, registerVaultRoutes, sessionVaultIds, vaultBindingChanged, withVaultSecrets, type SessionVaults } from "./vaults.ts";
 import {
   applyConfig,
   buildTrace,
@@ -320,8 +320,17 @@ export async function createAgentDoc(ctx: Ctx, body: Json, opts?: { id?: string;
 
 // ---- Environments ----
 
-/** `prefetched`: the `environment_id` document, already read (`compatAuthorize`); undefined reads it here. */
-async function resolveEnvironment(ctx: Ctx, raw: unknown, param: string, prefetched?: Record<string, unknown> | null): Promise<EnvironmentResource | { type: "none" }> {
+/**
+ * `prefetched`: the `environment_id` document, already read (`compatAuthorize`); undefined reads it here. `vaults`
+ * receives a stored environment's `vault_ids`.
+ */
+async function resolveEnvironment(
+  ctx: Ctx,
+  raw: unknown,
+  param: string,
+  prefetched?: Record<string, unknown> | null,
+  vaults?: { ids: string[] },
+): Promise<EnvironmentResource | { type: "none" }> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw invalid("`environment` is required: { type: 'none' } or { type: 'openai_hosted', ... }.", param);
   const env = raw as Json;
   if (env.type === "none") return { type: "none" };
@@ -333,6 +342,7 @@ async function resolveEnvironment(ctx: Ctx, raw: unknown, param: string, prefetc
     }
     const stored = prefetched !== undefined ? prefetched : await docGet(ctx, KIND_ENV, env.environment_id);
     if (!stored) throw notFound("environment", env.environment_id);
+    if (vaults && Array.isArray(stored.vault_ids)) vaults.ids = stored.vault_ids as string[];
     return stored.environment as EnvironmentResource;
   }
   return normalizeHostedEnvironment(env, randomId("env", 12), param, { allowFiles: true });
@@ -798,7 +808,8 @@ async function buildSessionDoc(
   prefetched: SessionPrefetch = {},
 ): Promise<{ doc: SessionDoc; secrets: McpSecrets }> {
   parseEnvironmentAndAgent(body);
-  const environment = await resolveEnvironment(ctx, body.environment, "environment", prefetched.environment);
+  const envVaults = { ids: [] as string[] };
+  const environment = await resolveEnvironment(ctx, body.environment, "environment", prefetched.environment, envVaults);
   let base: AgentConfigShape;
   let baseSecrets: McpSecrets = {};
   let agentId: string;
@@ -853,8 +864,9 @@ async function buildSessionDoc(
     ...(opts?.imported ? { imported: true } : {}),
   };
   // Vault credentials join the MCP credentials sent to the agent; the document keeps only the vault ids and binding.
-  const vaultIds = await sessionVaultIds(ctx, body.vault_ids);
-  if (vaultIds.length > 0) doc.vaults = { ids: vaultIds, bound: {} };
+  // A stored environment's vaults come first, then the session's own.
+  const vaults = await combineSessionVaults(ctx, envVaults.ids, await sessionVaultIds(ctx, body.vault_ids), true);
+  if (vaults) doc.vaults = vaults;
   return { doc, secrets: await withVaultSecrets(ctx, doc, secrets, true) };
 }
 
@@ -1105,7 +1117,7 @@ async function normalizeNewSessionTarget(ctx: Ctx, t: Json): Promise<{ target: J
     // The one lookup left is a stored environment (`environment_id`): a bad reference in a body is a 400, as above.
     // An unknown vault in `vault_ids` is the other.
     if (err instanceof OpenAICompatError && err.status === 404) {
-      throw invalid(err.message, /^No vault found/.test(err.message) ? "target.vault_ids" : "target.environment.environment_id");
+      throw invalid(err.message, err.param !== "environment.environment_id" && /^No vault found/.test(err.message) ? "target.vault_ids" : "target.environment.environment_id");
     }
     throw asTargetError(err);
   }
@@ -1119,7 +1131,8 @@ async function normalizeNewSessionTarget(ctx: Ctx, t: Json): Promise<{ target: J
     environment: renderAutomationEnvironment(t.environment as Json, built.doc.environment),
     input: (t.input as Json[]).map((m) => ({ type: "message", role: "user", content: m.content })),
     metadata: built.doc.metadata,
-    vault_ids: built.doc.vaults?.ids ?? [],
+    // The target's own vaults (a stored environment's are added when each session is created).
+    vault_ids: Array.isArray(t.vault_ids) ? [...new Set(t.vault_ids as string[])] : [],
   };
   return { target, request };
 }
@@ -1706,7 +1719,6 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
   // -- Environments --
   app.post("/agents/environments", h(async (ctx, c) => {
     const body = await readBody(c);
-    if (Array.isArray(body.vault_ids) && body.vault_ids.length > 0) throw unsupported("Vaults (vault_ids)", "vault_ids");
     const env = body.environment as Json | undefined;
     if (!env || env.type !== "openai_hosted") throw invalid("`environment.type` must be openai_hosted.", "environment.type");
     if (Array.isArray(env.files) && env.files.length > 0) {
@@ -1716,7 +1728,9 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
       );
     }
     const resource = normalizeHostedEnvironment(env, randomId("env", 12), "environment");
-    await docPut(ctx, KIND_ENV, String(resource.id), { environment: resource });
+    // Up to 10 vaults: every session created from the environment gets them (with its own `vault_ids`).
+    const vaultIds = await environmentVaultIds(ctx, body.vault_ids);
+    await docPut(ctx, KIND_ENV, String(resource.id), { environment: resource, ...(vaultIds.length > 0 ? { vault_ids: vaultIds } : {}) });
     // Packages and setup commands build once, now: the environment is `pending` until then.
     return json(environmentInfo(resource, await environmentBuild(ctx, resource, { start: true })));
   }));
@@ -1802,10 +1816,10 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
       doc.sealed = await sealSecrets(ctx, applied.secrets);
       pushAgent = true;
     }
-    // As OpenAI: replaces the session's vaults; null or [] clears them.
+    // As OpenAI: replaces the session's vaults; null or [] clears them. Its stored environment's vaults stay.
     if (body.vault_ids !== undefined) {
-      const vaultIds = await sessionVaultIds(ctx, body.vault_ids);
-      if (vaultIds.length > 0) doc.vaults = { ids: vaultIds, bound: {} };
+      const vaults = await combineSessionVaults(ctx, doc.vaults?.environment_ids ?? [], await sessionVaultIds(ctx, body.vault_ids), false);
+      if (vaults) doc.vaults = vaults;
       else delete doc.vaults;
       pushAgent = true;
     }

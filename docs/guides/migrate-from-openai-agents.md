@@ -96,7 +96,7 @@ OTLP trace per finished turn.
   "Network policy" in `v2/docs/compat/openai-agents.md`.
 - **Vaults hold `static_bearer` credentials only.** `client.beta.agents.vaults` and its `credentials` work, and a
   session's `vault_ids` sends each credential to the MCP tool whose `server_url` it is bound to (or the one its
-  `credential_id` names). `mcp_oauth` credentials (camelRun does not run the OAuth refresh flow) and
+  `credential_id` names). A stored environment's `vault_ids` (up to 10) apply to every session created from it. `mcp_oauth` credentials (camelRun does not run the OAuth refresh flow) and
   `environment_variable` credentials (no egress proxy substitutes secrets in camelRun's sandbox) are a 400. You can
   also put an MCP server's credential in the tool itself: `transport: { type: "http", server_url, authorization:
   "<token>" }` or `headers`. camelRun encrypts it and never returns it: reads show `"[redacted]"`. Model keys belong
