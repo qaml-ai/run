@@ -637,7 +637,12 @@ export async function updateChannelRecord(
       sealedCredentials, sealedWebhookSecret: runtime.sealedWebhookSecret, maskedCredentials: masked,
     },
   });
-  await getChannelStub(env, channelId).configure(updated!.runtime);
+  const clearOwner = input.access?.owner === null;
+  const configured = await getChannelStub(env, channelId).configure(updated!.runtime, { clearOwner });
+  if (clearOwner && configured.owner !== null) {
+    // A channel object still running the previous release keeps its owner: say so rather than report an unpair.
+    throw new ApiError(503, "channel_update_pending", "The channel did not drop its owner yet; send access.owner: null again in a minute");
+  }
   // A channel activated just now (Slack credentials pasted) gets its pairing link.
   return finishResponse(env, updated!.view, origin, { pair: runtime.status !== "active" && status === "active" && access.mode !== "anyone" });
 }
