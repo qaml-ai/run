@@ -147,8 +147,10 @@ export class AgentDO extends RuntimeAgentDO {
         return cfg && { repoId: cfg.repoId, lineage: cfg.lineage };
       }
       case "wake":
+        // The alarm handler, run now: a platform alarm set here could be re-armed later by the new isolate's
+        // alarm-jobs start (it arms at the earliest job, such as pi's 30 s tick).
         this.sql();
-        await this.ctx.storage.setAlarm(Date.now());
+        this.ctx.waitUntil(this.alarm());
         return null;
       case "reset":
         this.ctx.abort("fixture isolate reset");
