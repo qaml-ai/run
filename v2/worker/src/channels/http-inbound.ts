@@ -1,7 +1,9 @@
 import { getAgentStub } from "../agent-do.ts";
 import { openSecret, vaultSecret } from "../crypto.ts";
 import { ApiError, extractApiError, type ChannelWebhookSettings, type Env, type QueueMessagePayload } from "../types.ts";
-import { ensureChannelAgent, legacyAgentKey } from "./agents.ts";
+import { getTenantStub } from "../tenant-do.ts";
+import { isMissingRpcMethod } from "../tenant-rpc.ts";
+import { endUserAgentKey, ensureChannelAgent, legacyAgentKey } from "./agents.ts";
 import { httpDeliveryKey, parseHttpInbound, verifyChannelSignature } from "./adapters/http.ts";
 import type { ChannelOrigin, ChannelRuntimeConfig } from "./types.ts";
 
@@ -71,7 +73,9 @@ export async function processHttpInbound(
     ? `u_${parsed.endUser}`
     : record.scope === "shared" ? "shared" : parsed.threadId;
   try {
-    const agentKey = legacyAgentKey(record.id, conversationKey);
+    const agentKey = record.scope === "user" && parsed.endUser
+      ? await scopedUserAgentKey(env, record, parsed.endUser)
+      : legacyAgentKey(record.id, conversationKey);
     const { agentId } = await ensureChannelAgent(env, {
       id: record.id, tenantId: record.tenantId, name: record.name, kind: record.kind, definition: record.definition,
       agentConfigJson: record.agentConfigJson, bindChannel: false,
@@ -121,4 +125,27 @@ export async function processHttpInbound(
     deps.log("failed", { eventId: deliveryKey, detail: extractApiError(error)?.code ?? "error" });
     throw error;
   }
+}
+
+/**
+ * The agent of a `scope: "user"` end user. One whose agent predates the digest key keeps it when the old key is exactly
+ * `u_<endUser>` (nothing replaced or cut) and every run on that agent came from this end user.
+ */
+async function scopedUserAgentKey(env: Env, record: HttpChannelRecord, endUser: string): Promise<string> {
+  const key = await endUserAgentKey(record.id, endUser);
+  const tenantStub = getTenantStub(env, record.tenantId);
+  if (!/^[A-Za-z0-9_-]{1,62}$/.test(endUser) || await tenantStub.resolveAgent(key)) return key;
+  const legacy = await tenantStub.resolveAgent(legacyAgentKey(record.id, `u_${endUser}`));
+  if (!legacy) return key;
+  let recorded: { runs: number; actors: Array<string | null> };
+  try {
+    recorded = await getAgentStub(env, legacy.id).getRunActors();
+  } catch (error) {
+    if (isMissingRpcMethod(error, "getRunActors")) {
+      throw new ApiError(503, "agent_update_pending", "This end user's agent is finishing an update; retry the request shortly");
+    }
+    throw error;
+  }
+  const own = recorded.runs > 0 && recorded.actors.length === 1 && recorded.actors[0] === `channel:http:${endUser}`;
+  return own ? legacy.key : key;
 }

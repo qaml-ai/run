@@ -120,8 +120,9 @@ for await (const event of camel.channels.http(channel.id).stream({ endUser: "use
 }
 ```
 
-- With `scope: "user"`, each `endUser` gets an agent of its own, keyed `ch_<channel>_u_<endUser>`, so you can also reach
-  it with the agents API.
+- With `scope: "user"`, each `endUser` gets an agent of its own, keyed `ch_<channel>_uh_<sha256 hex of endUser>`, so
+  you can also reach it with the agents API (the inbound response names it as `agentKey`). An end user whose agent
+  was made under the earlier key `ch_<channel>_u_<endUser>` keeps it, when every run on it came from that end user.
 - `POST /v2/channels/:id/inbound` with `{ "text", "endUser"?, "threadId"? }` waits for the run and returns
   `{ runId, agentKey, status, reply }`. With `?stream=1` (or `Accept: text/event-stream`) it returns the run's events as
   SSE instead.

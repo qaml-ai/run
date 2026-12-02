@@ -28,6 +28,15 @@ export function legacyAgentKey(channelId: string, threadId: string): string {
 }
 
 /**
+ * Agent key for one end user of a `scope: "user"` http channel: `ch_<channel>_uh_<sha256(endUser) hex>`, so two end
+ * users never share an agent. (Before this, the key was `legacyAgentKey(channel, "u_" + endUser)`.)
+ */
+export async function endUserAgentKey(channelId: string, endUser: string): Promise<string> {
+  const safeChan = channelId.replace(/[^a-zA-Z0-9_-]/g, "_");
+  return `ch_${safeChan}_uh_${await sha256Hex(endUser)}`;
+}
+
+/**
  * Agent key for a conversation of an adapter channel: deterministic, so the SDK can address the same agent.
  * `ch_<channel>_<readable part>_<first 10 hex of sha256(conversationKey)>`; the hash keeps distinct keys distinct
  * after the readable part is sanitised and cut.
