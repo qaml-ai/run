@@ -256,13 +256,18 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     coldStarted: boolean;
     bootMs: number;
     execReadyMs: number;
+    /** When this DO began the call (its clock), and how long the binding took: the boot logs the hop into it. */
+    enteredAt: number;
+    initMs: number;
   }> {
+    const enteredAt = Date.now();
     const { egressKey } = await this.initializeLineage(vmId, network);
-    if (this.env.CAMELFS_CONTAINER_URL) return { egressKey, coldStarted: false, bootMs: 0, execReadyMs: 0 };
+    const initMs = Date.now() - enteredAt;
+    if (this.env.CAMELFS_CONTAINER_URL) return { egressKey, coldStarted: false, bootMs: 0, execReadyMs: 0, enteredAt, initMs };
     await this.armOrphanAlarm();
     const { coldStarted, bootMs, execReadyMs } = await this.ensureStarted();
     await this.armOrphanAlarm();
-    return { egressKey, coldStarted, bootMs, execReadyMs };
+    return { egressKey, coldStarted, bootMs, execReadyMs, enteredAt, initMs };
   }
 
   /** The hosts this VM's sandbox may reach, or null for unrestricted egress. */
@@ -830,18 +835,26 @@ export async function prestartContainer(
   env: Env,
   vmId: string,
   network: NetworkPolicy | null,
-): Promise<{ coldStarted: boolean; bootMs: number; execReadyMs: number } | null> {
+): Promise<{ coldStarted: boolean; bootMs: number; execReadyMs: number; hopMs: number; initMs: number } | null> {
   const ns = env.CAMELFS_CONTAINER_DO;
   if (network && (env.CAMELFS_CONTAINER_URL || !ns)) {
     throw new ApiError(501, "network_policy_unsupported", "This camelfs deployment cannot limit a VM's network");
   }
   if (!ns) return null;
+  const calledAt = Date.now();
   const started = await ns.get(ns.idFromName(containerKeyForVm(vmId))).prestart(vmId, network);
   assertSandboxPolicyConfirmed("the workspace container", { networkKey: sandboxNetworkKey(network), accessKey: "" }, {
     networkKey: (started as { egressKey?: string } | undefined)?.egressKey,
     accessKey: "",
   });
-  return { coldStarted: started.coldStarted, bootMs: started.bootMs, execReadyMs: started.execReadyMs };
+  return {
+    coldStarted: started.coldStarted,
+    bootMs: started.bootMs,
+    execReadyMs: started.execReadyMs,
+    // The hop into the container DO (creating it, on a cold boot), by two clocks: indicative, not exact.
+    hopMs: Math.max(0, started.enteredAt - calledAt),
+    initMs: started.initMs,
+  };
 }
 
 /** A daemon response is read up to EXEC_OUTPUT_LIMITS.daemonResponseBytes; past that it is an error, not a buffer. */

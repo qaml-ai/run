@@ -2117,6 +2117,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       marks.containerBootMs = started.value.bootMs;
       marks.execReadyMs = started.value.execReadyMs;
     }
+    if (started.status === "fulfilled" && started.value) {
+      marks.containerHopMs = started.value.hopMs;
+      marks.containerInitMs = started.value.initMs;
+    }
     if (flushed.status === "rejected" || admitted.status === "rejected" || started.status === "rejected") {
       // A claimed slot never returns to the pool, and a started container is billed until destroyed: destroy either.
       await destroyContainerInstance(this.env, vmId).catch(() => {
