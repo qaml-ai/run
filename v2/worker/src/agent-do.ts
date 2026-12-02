@@ -3150,6 +3150,9 @@ export class AgentDO extends DurableObject<Env> {
           throw new ApiError(409, "model_changed", "The agent model key set changed");
         }
         if (!providers.some(({ provider }) => lookup.candidates.includes(provider))) {
+          // An older index row can miss this agent's key scope. Heal it from the live config before refusing, so the
+          // list and the account's counts stop offering a switch that this check refuses.
+          await this.syncIndexedModel(cfg).catch(() => {});
           throw new ApiError(409, "model_unavailable",
             `Model key set '${nextScope}' has no ${lookup.explicitProvider ?? lookup.candidates[0]} key, so this agent can't follow the account default (${concreteModel}).`,
             { unavailableReason: "no_tenant_key" });

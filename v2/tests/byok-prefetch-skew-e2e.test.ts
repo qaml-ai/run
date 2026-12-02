@@ -278,3 +278,23 @@ test("default-following agent uses its scope's own key and refuses a missing sco
   assert.equal(failed.status, "failed");
   assert.equal(failed.error?.code, "missing_provider_key");
 });
+
+test("a refused switch heals an index row that lost the agent's key scope, so the counts stop offering it", { timeout: 30_000 }, async t => {
+  const w = await start(t, false, "current");
+  await w.call("/v2/settings", "PATCH", { defaultModel: fast });
+  type Settings = { agents: { followDefault: number; ownModel: number; ownModelInKeySet: number } };
+  type Listed = { agents: Array<{ id: string; keyScope?: string | null }> };
+  const agent = await w.call("/v2/agents/legacy-scoped", "PUT", { keyScope: "customer", model: "mock/pinned", builtins: [] }) as { id: string };
+  await w.call(`/_test/forget-index-scope/${w.tenantId}?agent=${agent.id}`);
+  const scopeInList = async () => ((await w.call("/v2/agents") as Listed).agents.find(entry => entry.id === agent.id))?.keyScope ?? null;
+  assert.equal(await scopeInList(), null, "the index lost the scope");
+  const before = (await w.call("/v2/settings") as Settings).agents;
+
+  const refused = await w.response(`/v2/agents/${agent.id}/model`, "PATCH", { model: "camelrun/default", expectedModel: "mock/pinned" });
+  assert.equal(refused.status, 409);
+  assert.equal((await refused.json() as { error: { code: string } }).error.code, "model_unavailable");
+
+  assert.equal(await scopeInList(), "customer", "the refusal healed the index");
+  const after = (await w.call("/v2/settings") as Settings).agents;
+  assert.deepEqual(after, { ...before, ownModelInKeySet: before.ownModelInKeySet + 1 });
+});

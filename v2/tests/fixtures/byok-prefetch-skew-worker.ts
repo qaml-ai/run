@@ -52,6 +52,11 @@ export class TenantDO extends CurrentTenantDO {
     return await this.ctx.storage.get(key) ?? null;
   }
 
+  /** An index row from before key scopes reached it: the agent has a scope, the index says none. */
+  async forgetIndexScope(agentId: string) {
+    this.ctx.storage.sql.exec("UPDATE agents_index SET key_scope = NULL WHERE id = ?1", agentId);
+  }
+
   private async oldPrefetch(agentId: string, hint: StartRunHints["prefetchedProvider"]) {
     const provider = (this.env as Env & { OLD_TENANT_PREFETCH?: string }).OLD_TENANT_PREFETCH;
     if (!provider || !hint) return hint;
@@ -160,6 +165,12 @@ export default {
         id: prep.agentId, key, tenantId, initialModel: prep.model,
       });
       return Response.json({ prepared: prep.model, stored: result.config.model, followsDefault: prep.followsDefault });
+    }
+    if (pathname.startsWith("/_test/forget-index-scope/")) {
+      const tenant = env.TENANT_DO.getByName(pathname.slice("/_test/forget-index-scope/".length));
+      const fixture = tenant as typeof tenant & Pick<TenantDO, "forgetIndexScope">;
+      await fixture.forgetIndexScope(searchParams.get("agent")!);
+      return Response.json({ ok: true });
     }
     if (pathname.startsWith("/_test/observations/")) {
       const tenant = env.TENANT_DO.getByName(pathname.slice("/_test/observations/".length));
