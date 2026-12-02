@@ -128,11 +128,10 @@ type FileOwner struct {
 
 // MountConfig tunes FUSE caching behavior (direct vs writeback+dentry cache).
 type MountConfig struct {
-	WritebackCache  bool
-	CacheTTLSec     uint64
-	ForceFusermount bool
-	ReadOnly        bool
-	Owner           *FileOwner
+	WritebackCache bool
+	CacheTTLSec    uint64
+	ReadOnly       bool
+	Owner          *FileOwner
 	// Access is enforced per FUSE request (EROFS), on top of any read-only kernel mount.
 	Access WorkspaceAccess
 }
@@ -446,8 +445,8 @@ type MountSession struct {
 	roBinds []string // read-only bind mounts over the overlay, unmounted (in reverse) before it
 }
 
-// Mount mounts CowFuseServer at mountDir using unprivileged fusermount3 (no CAP_SYS_ADMIN!).
-// Falls back to raw unix.Mount when running as root without fusermount3.
+// Mount mounts CowFuseServer at mountDir. Root mounts with /dev/fuse and mount(2) itself;
+// an unprivileged process uses the setuid fusermount3 (or fusermount) helper.
 func Mount(ctx context.Context, manifest []TreeEntry, fetcher BlobFetcher, stateDir, mountDir string) (*MountSession, error) {
 	return MountWithConfig(ctx, manifest, fetcher, stateDir, mountDir, MountConfig{})
 }
@@ -464,23 +463,10 @@ func MountWithConfig(ctx context.Context, manifest []TreeEntry, fetcher BlobFetc
 
 	var dev *os.File
 	usedFuser := false
-	if cfg.ForceFusermount {
-		if fmPath, lkErr := exec.LookPath("fusermount3"); lkErr == nil {
-			dev, err = mountViaFusermount(fmPath, mountDir)
-			usedFuser = true
-		} else {
-			dev, err = mountDirect(mountDir, cfg.ReadOnly || cfg.Access.ReadOnly)
-		}
-	} else if os.Geteuid() == 0 {
-		// When running as root with CAP_SYS_ADMIN (e.g. Cloudflare Containers microVM),
-		// direct /dev/fuse + mount(2) avoids fusermount3 subprocess overhead and socketpair quirks.
+	if os.Geteuid() == 0 {
+		// Root (the Cloudflare Containers daemon) never runs a mount helper: the image's
+		// programs are outside the daemon's trust boundary, so a failure here is final.
 		dev, err = mountDirect(mountDir, cfg.ReadOnly || cfg.Access.ReadOnly)
-		if err != nil {
-			if fmPath, lkErr := exec.LookPath("fusermount3"); lkErr == nil {
-				dev, err = mountViaFusermount(fmPath, mountDir)
-				usedFuser = true
-			}
-		}
 	} else if fmPath, lkErr := exec.LookPath("fusermount3"); lkErr == nil {
 		dev, err = mountViaFusermount(fmPath, mountDir)
 		usedFuser = true
@@ -629,7 +615,7 @@ func (s *MountSession) Close() error {
 		}
 		fuseTarget = s.lowerDir
 	}
-	if s.usedFuser {
+	if s.usedFuser { // only an unprivileged mount (see MountWithConfig)
 		fm := "fusermount3"
 		if _, err := exec.LookPath(fm); err != nil {
 			fm = "fusermount"

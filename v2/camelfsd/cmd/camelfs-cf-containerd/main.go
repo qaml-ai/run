@@ -121,7 +121,7 @@ func (p *persistentShell) ensureStartedLocked() error {
 	cmd.Stdin = stdinR
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stderrW
-	startErr := cmd.Start()
+	startErr := startTenantCommand(cmd)
 	// Parent always closes the child ends after Start.
 	_ = stdinR.Close()
 	_ = stdoutW.Close()
@@ -941,13 +941,37 @@ func (d *daemonServer) handleUnmount(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+// runProbeCommand handles the readiness probes the platform runs as root (see egress_ca.go).
+func runProbeCommand(args []string) (handled bool, code int) {
+	if len(args) == 0 {
+		return false, 0
+	}
+	switch args[0] {
+	case "ready":
+		return true, 0
+	case "install-egress-ca":
+		if err := installEgressCA(defaultEgressCAPaths); err != nil {
+			fmt.Fprintf(os.Stderr, "install-egress-ca: %v\n", err)
+			return true, 1
+		}
+		return true, 0
+	}
+	return false, 0
+}
+
 func main() {
+	if handled, code := runProbeCommand(os.Args[1:]); handled {
+		os.Exit(code)
+	}
 	listen := flag.String("listen", ":8080", "HTTP listen address")
 	dataDir := flag.String("data-dir", "", "Scratch directory for mounted VM sessions")
 	containerProcessScope := flag.Bool("container-process-scope", false, "Pause every tenant process in this dedicated container PID namespace")
 	flag.Parse()
 	useContainerProcessScope := enabledContainerProcessScope(*containerProcessScope, os.Getpid(), os.Geteuid())
 
+	if err := checkImageTrust(ldPreloadPath); err != nil {
+		log.Fatalf("image trust: %v", err)
+	}
 	if err := hardenDaemon(); err != nil {
 		log.Fatalf("daemon isolation: %v", err)
 	}

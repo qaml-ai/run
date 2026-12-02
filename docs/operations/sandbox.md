@@ -47,11 +47,14 @@ fresh from the committed head. Details are in `v2/README.md` and
 - The daemon runs as root, because FUSE and overlayfs need it. It sets
   `PR_SET_DUMPABLE=0`, so tenant code can't read its memory or `/proc` entries.
 - Its control API on `:8080` requires a daemon token.
-- Tenant commands run as uid/gid 1000 with no supplementary groups, through
-  `setpriv --no-new-privs`, so setuid binaries and file capabilities can't
-  restore privileges.
-- Tenant commands get a clean environment (`env -i`); the daemon token is
-  never passed to them.
+- Tenant commands run as uid/gid 1000 with no supplementary groups and
+  `no_new_privs`, which the daemon sets itself before the command's first exec,
+  so setuid binaries and file capabilities can't restore privileges.
+- Tenant commands get a clean environment; the daemon token is never passed to
+  them.
+- The daemon never runs a program from the image as root: it mounts FUSE
+  itself rather than through `fusermount3`, and it refuses to start if the image
+  has an `/etc/ld.so.preload`.
 
 **Limits.**
 
