@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { DefinitionChannels } from "@/components/agent-channels";
 import { NewAgentSheet } from "@/components/agent-new-sheet";
 import { AGENT_IS, AGENT_PATTERNS } from "@/lib/agents";
 import type { AgentDetail, AgentSummary, Channel } from "@/lib/api";
@@ -142,6 +143,29 @@ describe("Agent page", () => {
     expect((await screen.findByText(`${AGENT_IS} Your code reaches it by its name.`))).toBeTruthy();
   });
 
+  it("links each channel that answers with the definition straight to its sheet", async () => {
+    const using = channels.filter(row => row.definition === "support-agent");
+    renderAgent({});
+    await screen.findByRole("heading", { level: 1, name: "support-triage" });
+    const count = await within(meta()).findByRole("link", { name: "2 channels" });
+    await userEvent.hover(count);
+    const card = within((await screen.findByText(/answer with/, { selector: "p" })).parentElement!);
+    const rows = card.getAllByRole("link");
+    expect(rows.map(row => row.getAttribute("href"))).toEqual(
+      using.map(channel => `/console/integrations/channels?channel=${encodeURIComponent(channel.id)}`),
+    );
+    // Plain navigation: a click goes there in the console, no new tab.
+    expect(rows.every(row => row.getAttribute("target") === null)).toBe(true);
+    fireEvent.click(rows[0]);
+    expect(location.pathname + location.search).toBe(`/console/integrations/channels?channel=${encodeURIComponent(using[0].id)}`);
+  });
+
+  it("opens the one channel itself when only one answers with the definition", () => {
+    render(<DefinitionChannels definition="support-agent" channels={[channels[0]]} />);
+    expect(screen.getByRole("link", { name: "1 channel" }).getAttribute("href"))
+      .toBe(`/console/integrations/channels?channel=${encodeURIComponent(channels[0].id)}`);
+  });
+
   it("reads no channels for an agent without a definition, and shows none", async () => {
     const requests = renderAgent({ definition: null });
     await screen.findByRole("heading", { level: 1, name: "support-triage" });
@@ -156,7 +180,7 @@ describe("Agent page", () => {
     expect(meta().textContent).not.toContain("answer with it too");
   });
 
-  it("names a channel's agent by its channel and conversation, and links back to Channels", async () => {
+  it("names a channel's agent by its channel and conversation, and links to that channel's sheet", async () => {
     const key = "ch_ch_aaa_t_5550001_-_0123456789";
     const requests = renderAgent({ key });
     const title = await screen.findByRole("heading", { level: 1 });
@@ -164,7 +188,7 @@ describe("Agent page", () => {
     expect(screen.getByRole("navigation", { name: "Breadcrumb" }).textContent).toContain("Agents");
     expect(screen.queryByText(key)).toBeNull();
     expect(meta().textContent).toContain("One conversation in support-bot");
-    expect(within(meta()).getByRole("link", { name: "support-bot" }).getAttribute("href")).toBe("/console/integrations/channels");
+    expect(within(meta()).getByRole("link", { name: "support-bot" }).getAttribute("href")).toBe("/console/integrations/channels?channel=ch_aaa");
     // Its own channel only: not the other channels on its definition.
     expect(meta().textContent).not.toContain("answer with it too");
     expect(requests.filter(path => path === "/console/v2/channels")).toHaveLength(1);
@@ -178,7 +202,7 @@ describe("Agent page", () => {
     expect((await screen.findByRole("heading", { level: 1 })).textContent).toBe("support-bot · Test conversation");
     const note = screen.getByRole("note");
     expect(note.textContent).toContain("This is the support-bot channel's test conversation: “Send a test message” writes here");
-    expect(within(note).getByRole("link", { name: "Back to channels" }).getAttribute("href")).toBe("/console/integrations/channels");
+    expect(within(note).getByRole("link", { name: "Back to support-bot" }).getAttribute("href")).toBe("/console/integrations/channels?channel=ch_aaa");
     const crumbs = within(screen.getByRole("navigation", { name: "Breadcrumb" }));
     expect(crumbs.getByRole("link", { name: "Channels" }).getAttribute("href")).toBe("/console/integrations/channels");
     expect(crumbs.queryByRole("link", { name: "Agents" })).toBeNull();
