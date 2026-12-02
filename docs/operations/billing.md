@@ -154,8 +154,8 @@ Run the checklist in test mode and verify these cases before repeating it in pro
 First remove PaymentIntents write from the restricted key. The old Worker lacks `PATCH /v2/billing`, and a TenantDO
 can run its previous code and gate for up to 24 hours. The old Worker acknowledges `charge.dispute.created` without
 stopping the card. An older billing object can also record a refund or lost dispute without stopping auto top-up.
-After rolling forward, resend the `charge.refunded`, `refund.updated` and `charge.dispute.*` events from the rollback window before giving the key PaymentIntents (write) again.
-Verify delivery before restoring PaymentIntents write. The billing object checks all recorded reversals of automatic purchases on wake and before charging.
+After rolling forward, resend the `charge.refunded`, `refund.updated` and `charge.dispute.*` events from the rollback window, then run `POST /v2/admin/ops/auto-top-up/rearm` and check `failed` is 0, before giving the key PaymentIntents (write) again.
+Supply admin credentials, your identity in `X-Ops-Viewer`, and a JSON body with `reason`. Verify event delivery before restoring PaymentIntents write. The billing object checks all recorded reversals of automatic purchases on wake and before charging.
 Once the account has handled that reversal, later alarms honor a customer's decision to re-enable auto top-up with an eligible card.
 Previously accepted payments can still settle.
 

@@ -84,6 +84,30 @@ export class TenantDO extends BaseTenantDO {
     this.checkRecording();
     await super.recordStripeCheckoutSession(order, session);
   }
+  private legacyCheckout = false;
+  rollBackCheckout() { this.legacyCheckout = true; }
+  restoreEarlierCheckoutAmount(order: string, amount: number) {
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("UPDATE stripe_checkout_orders SET credit_micros=? WHERE order_id=?", amount, order);
+      this.ctx.storage.sql.exec("UPDATE stripe_order_customers SET credit_micros=NULL WHERE order_id=?", order);
+    });
+    this.reopenBilling();
+  }
+  override async prepareStripeCheckout(input: Parameters<BaseTenantDO["prepareStripeCheckout"]>[0]) {
+    if (!this.legacyCheckout) return super.prepareStripeCheckout(input);
+    // origin/main's checkout reservation and amount check, against this tenant's persisted rows.
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      sql.exec(`INSERT OR IGNORE INTO stripe_checkout_orders (request_id, live, order_id, credit_micros, billing_url, created_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)`, input.requestId, Number(input.live), crypto.randomUUID(), input.creditMicros, input.billingUrl, Date.now());
+      const row = sql.exec<{ order_id: string; credit_micros: number; billing_url: string; created_at: number }>(
+        `SELECT order_id, credit_micros, billing_url, created_at FROM stripe_checkout_orders WHERE request_id = ?1 AND live = ?2`, input.requestId, Number(input.live),
+      ).one();
+      if (row.credit_micros !== input.creditMicros) throw new ApiError(409, "checkout_conflict", "requestId was already used for another credit amount");
+      if (Date.now() - row.created_at >= 23 * 60 * 60_000) throw new ApiError(409, "checkout_expired", "Refresh your balance and start a new purchase");
+      return { orderId: row.order_id, billingUrl: row.billing_url };
+    });
+  }
   private checkoutAge = 0;
   ageNextCheckout(ms: number) { this.checkoutAge = ms; }
   override async reserveStripePaymentCheckoutWithConfirmation(input: Parameters<BaseTenantDO["reserveStripePaymentCheckoutWithConfirmation"]>[0]) {

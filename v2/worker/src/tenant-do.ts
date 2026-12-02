@@ -710,6 +710,15 @@ export class TenantDO extends DurableObject<Env> {
     if (this.env.STRIPE_AUTO_TOP_UP !== "on") throw billingError("billing_settings_unavailable");
     this.ctx.storage.transactionSync(() => this.billing().refunded(paymentIntent, refId, attemptId));
   }
+  async rearmAutoTopUp(operator: { actor: string; reason: string }) {
+    const previous = this.alarmJobs.dueAt(TENANT_AUTO_TOP_UP_JOB);
+    const reconciled = await this.billing().rearm();
+    const next = this.alarmJobs.dueAt(TENANT_AUTO_TOP_UP_JOB);
+    if (!reconciled && previous === next) return false;
+    this.recordOpsAuditSync([{ action: "auto_top_up_rearm", field: TENANT_AUTO_TOP_UP_JOB, oldValue: previous, newValue: next }],
+      operator.actor, operator.reason);
+    return true;
+  }
   async resolveAutoTopUpAttempt({ attemptId, actor, reason }: { attemptId: string; actor: string; reason: string }) {
     return this.billing().resolve({ attemptId, actor, reason });
   }
@@ -2914,7 +2923,8 @@ export class TenantDO extends DurableObject<Env> {
     recordsSession: boolean, confirmed = false) {
     this.requireProfile();
     const gated = this.env.STRIPE_AUTO_TOP_UP === "on";
-    const billingReady = gated && this.billing().checkoutStorage(input.saveCard === true);
+    const saveCard = gated && input.saveCard === true;
+    if (gated) this.billing().checkoutStorage(saveCard);
     return this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
       if (gated && input.saveCard && !confirmed && !sql.exec("SELECT 1 FROM stripe_checkout_orders WHERE request_id=? AND live=?",
@@ -2923,17 +2933,20 @@ export class TenantDO extends DurableObject<Env> {
         if (preview) return preview;
       }
       const inserted = sql.exec(`INSERT OR IGNORE INTO stripe_checkout_orders (request_id, live, order_id, credit_micros, billing_url, created_at)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6)`, input.requestId, Number(input.live), crypto.randomUUID(), input.creditMicros, input.billingUrl, Date.now());
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)`, input.requestId, Number(input.live), crypto.randomUUID(), saveCard ? 0 : input.creditMicros, input.billingUrl, Date.now());
       const row = sql.exec<{ order_id: string; credit_micros: number; billing_url: string; created_at: number }>(
         `SELECT order_id, credit_micros, billing_url, created_at FROM stripe_checkout_orders WHERE request_id = ?1 AND live = ?2`, input.requestId, Number(input.live),
       ).one();
-      if (row.credit_micros !== input.creditMicros) throw new ApiError(409, "checkout_conflict", "requestId was already used for another credit amount");
-      if (!inserted.rowsWritten) this.billing().assertCheckoutMode(row.order_id, gated && input.saveCard === true);
+      if (!inserted.rowsWritten) {
+        this.billing().assertCheckoutMode(row.order_id, saveCard);
+        const amount = saveCard ? this.billing().checkoutCredit(row.order_id) : row.credit_micros;
+        if (amount !== input.creditMicros) throw new ApiError(409, "checkout_conflict", "requestId was already used for another credit amount");
+      }
       if (!gated && input.saveCard) throw billingError("auto_top_up_unavailable");
       // Stripe can forget idempotency keys after 24h. An ambiguous old create must never be repeated.
       if (Date.now() - row.created_at >= 23 * 60 * 60_000) throw new ApiError(409, "checkout_expired", "Refresh your balance and start a new purchase");
-      if (billingReady && inserted.rowsWritten && input.saveCard) {
-        this.billing().bindCheckout(row.order_id, input.live);
+      if (saveCard && inserted.rowsWritten) {
+        this.billing().bindCheckout(row.order_id, input.live, input.creditMicros);
       }
       // A Worker predating the hold protocol cannot return an unrecorded URL. Its plain purchases still use this RPC.
       if (input.saveCard && !recordsSession && !this.billing().checkoutSessionRecorded(row.order_id)) throw billingError("billing_settings_unavailable");
@@ -6913,6 +6926,14 @@ export class TenantDO extends DurableObject<Env> {
       createdAt,
       updatedAt: now,
     };
+  }
+
+  // Same registry as listOpsTenants, paged by unique tenant ID without loading account details.
+  async listOpsTenantIdsPage(after: string, limit: number) {
+    this.ensureConsoleAccountTables();
+    return this.ctx.storage.sql.exec<{ tenant_id: string }>(`SELECT tenant_id FROM ops_tenants WHERE tenant_id>?
+      UNION SELECT tenant_id FROM console_accounts WHERE tenant_id>? ORDER BY tenant_id LIMIT ?`,
+      after, after, limit).toArray().map(row => row.tenant_id);
   }
 
   async listOpsTenants(): Promise<OpsRegisteredTenant[]> {

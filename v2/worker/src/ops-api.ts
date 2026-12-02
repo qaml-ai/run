@@ -56,6 +56,7 @@ import {
   type AdminUsageDay,
   type AdminUsageKind,
 } from "../../../shared/ops-types.ts";
+import { isMissingRpcMethod } from "./tenant-rpc.ts";
 import { getAgentStub } from "./agent-do.ts";
 import { verifyAdminHeader } from "./auth.ts";
 import { listAllOAuthGrants, listTenantOAuthGrants, oauthResourceOriginFor, resolveOAuthAccessToken, type OAuthGrantRecord } from "./oauth.ts";
@@ -273,6 +274,27 @@ function hydrateTenant(env: Env, tenant: OpsHistoryTenant, staffDomains = getSta
     name: reg.login || reg.email || reg.name || snapshot.profile.name || reg.tenantId,
     signIn: reg.signIn,
   };
+}
+
+async function* registeredTenantPages(env: Env) {
+  const registry = getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME);
+  let after = "";
+  for (;;) {
+    let ids: string[];
+    try {
+      ids = await registry.listOpsTenantIdsPage(after, FANOUT_CONCURRENCY);
+    } catch (error) {
+      if (!isMissingRpcMethod(error, "listOpsTenantIdsPage")) throw error;
+      // The registry object may itself still be on main.
+      const remaining = (await registry.listOpsTenants()).map(row => row.tenantId).filter(id => id > after).sort();
+      for (let i = 0; i < remaining.length; i += FANOUT_CONCURRENCY) yield remaining.slice(i, i + FANOUT_CONCURRENCY);
+      return;
+    }
+    if (!ids.length) return;
+    yield ids;
+    if (ids.length < FANOUT_CONCURRENCY) return;
+    after = ids[ids.length - 1]!;
+  }
 }
 
 export async function collectTenants(
@@ -2261,6 +2283,28 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     const tenant = getTenantStub(c.env, tenantId);
     if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
     return c.json({ tenantId, pendingCosts: await tenant.listPendingCosts() }, 200, { "Cache-Control": "no-store" });
+  });
+
+  app.post("/v2/admin/ops/auto-top-up/rearm", async (c) => {
+    if (c.env.STRIPE_AUTO_TOP_UP !== "on") return c.notFound();
+    requireAdmin(c.env, c.req.raw);
+    const body = await c.req.json().catch(() => ({})) as { reason?: unknown };
+    if (typeof body?.reason !== "string" || !body.reason.trim()) throw new ApiError(400, "invalid_request", "Give a reason");
+    const actor = c.req.header("x-ops-viewer")?.trim();
+    if (!actor) throw new ApiError(400, "invalid_request", "Supply X-Ops-Viewer.");
+    const operator = { actor, reason: body.reason.trim() };
+    const counts = { scanned: 0, rearmed: 0, unchanged: 0, failed: 0 };
+    for await (const page of registeredTenantPages(c.env)) {
+      const results = await Promise.allSettled(page.map(id => getTenantStub(c.env, id).rearmAutoTopUp(operator)
+        .catch(error => billingRpcError(error, "rearmAutoTopUp"))));
+      for (const result of results) {
+        counts.scanned++;
+        if (result.status === "rejected") counts.failed++;
+        else if (result.value) counts.rearmed++;
+        else counts.unchanged++;
+      }
+    }
+    return c.json(counts, 200, { "Cache-Control": "no-store" });
   });
 
   app.post("/v2/admin/ops/auto-top-up/disputes/backfill", async (c) => {
