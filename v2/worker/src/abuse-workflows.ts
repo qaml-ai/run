@@ -1,5 +1,6 @@
 /**
- * Abuse stops and recoveries as durable tasks (`lib/durable-task.ts`, steps described in `abuse-workflow-record.ts`).
+ * Abuse stops and recoveries as durable tasks (`lib/durable-task.ts`, either engine; steps described in
+ * `abuse-workflow-record.ts`).
  *
  * - `AbuseStopWorkflow`, instance `abuse-stop-<tenant>-<eventId>`: one step per VM, each stopped with its final
  *   checkpoint (`stopVmForAbuse`) and released from the tenant's tracking; a VM whose checkpoint keeps failing
@@ -12,9 +13,10 @@
  * tenant's object for `abuseWorkflowSupport` (deferred updates: an object on older code has no such method and is
  * refused, retryably), and calls the lineage's abuse methods, which every deployed lineage has.
  */
-import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep, type WorkflowStepConfig } from "cloudflare:workers";
+import type { WorkflowEvent, WorkflowStep, WorkflowStepConfig } from "cloudflare:workers";
 import { NonRetryableError } from "cloudflare:workflows";
 import { ABUSE_WORKFLOW_VERSION, type AbuseStopParams, type AbuseUnsuspendParams, type AbuseVmOutcome } from "./abuse-workflow-record.ts";
+import { DurableWorkflow } from "./lib/durable-workflow.ts";
 import type { TenantDO } from "./tenant-do.ts";
 import { isMissingRpcMethod } from "./tenant-rpc.ts";
 import { extractApiError, type Env, type RpcStub } from "./types.ts";
@@ -75,7 +77,7 @@ function checkParams(p: { v?: unknown; tenantId?: unknown; vms?: unknown }): voi
   }
 }
 
-export class AbuseStopWorkflow extends WorkflowEntrypoint<Env, AbuseStopParams> {
+export class AbuseStopWorkflow extends DurableWorkflow<Env, AbuseStopParams> {
   protected readonly retries = RETRIES;
 
   async run(event: WorkflowEvent<AbuseStopParams>, step: WorkflowStep): Promise<{ v: 1; vms: AbuseVmOutcome[] }> {
@@ -114,7 +116,7 @@ export class AbuseStopWorkflow extends WorkflowEntrypoint<Env, AbuseStopParams> 
   }
 }
 
-export class AbuseUnsuspendWorkflow extends WorkflowEntrypoint<Env, AbuseUnsuspendParams> {
+export class AbuseUnsuspendWorkflow extends DurableWorkflow<Env, AbuseUnsuspendParams> {
   protected readonly retries: Record<"vm" | "record", WorkflowStepConfig> = {
     ...RETRIES,
     vm: { retries: { limit: 3, delay: "10 seconds", backoff: "exponential" }, timeout: "10 minutes" },

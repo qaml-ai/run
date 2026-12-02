@@ -181,7 +181,7 @@ function AbuseControls({ account, onMutated }: { account: AdminAccountDetail["ac
       const result=await opsMutate<{vmRecovery?:AdminVmRecovery[];workflow?:AbuseWorkflowRef|null}>(path, { tenantId: account.tenant, ...body });
       if(path==="/api/account/unsuspend") {
         let recovery=result.vmRecovery??[];
-        if(result.workflow?.status==="not_configured") { setStatus("VM recovery needs Workflows, which this deployment does not have."); return; }
+        if(result.workflow?.status==="not_configured") { setStatus("VM recovery needs a durable-task engine, which this deployment does not have (DURABLE_TASK_ENGINE)."); return; }
         if(result.workflow) {
           // Held VMs resume in a Workflow, one step each; access returns when it finishes. Show its progress.
           recovery=await followAbuseWorkflow(account.tenant,result.workflow.instanceId,(progress)=>setStatus(progress));

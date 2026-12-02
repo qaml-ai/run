@@ -3,9 +3,15 @@ import { TenantDO as RuntimeTenantDO } from "../../worker/src/tenant-do.ts";
 import { ApiError, extractApiError } from "../../worker/src/types.ts";
 import { AbuseStopWorkflow as RuntimeStop, AbuseUnsuspendWorkflow as RuntimeUnsuspend } from "../../worker/src/abuse-workflows.ts";
 import { FAST_ABUSE_RETRIES, settleAbuseWorkflows } from "../helpers/abuse-workflows.ts";
+import { registerDurableWorkflow } from "../../worker/src/lib/durable-task.ts";
+import { DurableTaskDO as RuntimeDurableTaskDO } from "../../worker/src/lib/durable-task-do.ts";
 
 export class AbuseStopWorkflow extends RuntimeStop { protected override readonly retries = FAST_ABUSE_RETRIES; }
 export class AbuseUnsuspendWorkflow extends RuntimeUnsuspend { protected override readonly retries = FAST_ABUSE_RETRIES; }
+// The same classes on the durable_object engine, when the test selects it (no Workflows bound then).
+registerDurableWorkflow("abuse_stop", AbuseStopWorkflow as never);
+registerDurableWorkflow("abuse_unsuspend", AbuseUnsuspendWorkflow as never);
+export class DurableTaskDO extends RuntimeDurableTaskDO {}
 
 export class TenantDO extends RuntimeTenantDO {
   async fixture(action: string): Promise<void> {

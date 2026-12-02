@@ -181,11 +181,13 @@ export { DurableTaskDO } from "./lib/durable-task-do.ts";
 import { AgentDeletionWorkflow } from "./agent-deletion-workflow.ts";
 import { OpsRollupWorkflow } from "./ops-rollup-workflow.ts";
 import { OpenAIAutomationWorkflow } from "./compat/openai/automation-workflow.ts";
+import { AbuseStopWorkflow, AbuseUnsuspendWorkflow } from "./abuse-workflows.ts";
 import { registerDurableWorkflows } from "./lib/durable-task.ts";
 import { CamelfsBaseWorkflow, CamelfsEnvironmentWorkflow } from "./camelfs/snapshot-workflows.ts";
 registerDurableWorkflows({
   agent_deletion: AgentDeletionWorkflow, ops_rollup: OpsRollupWorkflow,
   camelfs_base: CamelfsBaseWorkflow, camelfs_environment: CamelfsEnvironmentWorkflow, openai_automation: OpenAIAutomationWorkflow,
+  abuse_stop: AbuseStopWorkflow, abuse_unsuspend: AbuseUnsuspendWorkflow,
 });
 import { scheduleOpsRollup } from "./ops-rollup.ts";
 export { AgentCoreDO } from "./compat/agentcore/store.ts";

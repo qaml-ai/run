@@ -5,9 +5,15 @@ import { ApiError, extractApiError, type Env } from "../../worker/src/types.ts";
 import { AbuseStopWorkflow as RuntimeStop, AbuseUnsuspendWorkflow as RuntimeUnsuspend } from "../../worker/src/abuse-workflows.ts";
 import type { AbuseVmRecovery } from "../../worker/src/abuse-controls.ts";
 import { FAST_ABUSE_RETRIES, settleAbuseWorkflows } from "../helpers/abuse-workflows.ts";
+import { registerDurableWorkflow } from "../../worker/src/lib/durable-task.ts";
+import { EvictableDurableTaskDO, evictBeforeStep, evictionCount, stepAttempts } from "../helpers/evictable-durable-task-do.ts";
 
 export class AbuseStopWorkflow extends RuntimeStop { protected override readonly retries = FAST_ABUSE_RETRIES; }
 export class AbuseUnsuspendWorkflow extends RuntimeUnsuspend { protected override readonly retries = FAST_ABUSE_RETRIES; }
+// The same classes on the durable_object engine, when the test selects it (no Workflows bound then).
+registerDurableWorkflow("abuse_stop", AbuseStopWorkflow as never);
+registerDurableWorkflow("abuse_unsuspend", AbuseUnsuspendWorkflow as never);
+export class DurableTaskDO extends EvictableDurableTaskDO<Env> {}
 
 export class AbuseTestTenant extends TenantDO {
   constructor(ctx:DurableObjectState,env:Env) {
@@ -185,6 +191,8 @@ export default {
     if(op==="vm-stats-calls") return Response.json({calls:await env.CAMELFS_LINEAGE_DO.getByName("lineage").statsCalls(String(body.id))});
     if(op==="vm-legacy-observation") { await env.CAMELFS_LINEAGE_DO.getByName("lineage").legacyObservation(String(body.id),Boolean(body.legacy)); return Response.json({}); }
     if(op==="vm-stop-calls") return Response.json({calls:await env.CAMELFS_LINEAGE_DO.getByName("lineage").stopCalls(String(body.id))});
+    if(op==="evict") { evictBeforeStep(String(body.task),String(body.id),String(body.step)); return Response.json({}); }
+    if(op==="task-attempts") return Response.json({attempts:stepAttempts(String(body.task),String(body.id)),evictions:evictionCount(String(body.task),String(body.id))});
     if(op==="vm-resume-calls") return Response.json({calls:await env.CAMELFS_LINEAGE_DO.getByName("lineage").resumeCalls(String(body.id))});
     try {
       return Response.json(await env.TENANT_DO.getByName(tenant!).fixture(op!,body));

@@ -85,7 +85,7 @@ import {
   startOpsRollup,
   type OpsRollupParams,
 } from "./ops-rollup.ts";
-import { durableTask, durableTaskId, type DurableTaskStatus } from "./lib/durable-task.ts";
+import { durableTask, durableTaskId, isDurableTaskEngine, type DurableTaskStatus } from "./lib/durable-task.ts";
 import { isStripePurchase, isStripeRefund, stripeFundingSummary } from "./stripe-ledger.ts";
 import { listSignupInvites, mintSignupInvite, revokeSignupInvite } from "./signup-guard.ts";
 import { registerOpsTranscriptRoutes } from "./ops-transcripts.ts";
@@ -2220,11 +2220,11 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     const record = await tenant.getAbuseWorkflow(instanceId);
     if (!record) throw new ApiError(404, "abuse_workflow_not_found", "No abuse workflow with this instance ID for the account");
     let instance: DurableTaskStatus | null = null;
-    if (record.engine === "cloudflare_workflows") {
+    if (isDurableTaskEngine(record.engine)) {
       instance = await durableTask(c.env, record.kind === "unsuspend" ? "abuse_unsuspend" : "abuse_stop").status(instanceId);
     }
     const status = record.finishedAt !== null ? (record.outcomes?.every((vm) => vm.ok) ? "completed" : "completed_with_failures")
-      : record.engine === "not_configured" ? "not_configured"
+      : !isDurableTaskEngine(record.engine) ? "not_configured"
       : instance?.state === "errored" || instance?.state === "terminated" ? "failed" : "running";
     return c.json({ ok: true, tenantId, status, record, instance }, 200, { "Cache-Control": "no-store" });
   });

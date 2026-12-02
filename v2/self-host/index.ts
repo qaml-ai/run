@@ -86,7 +86,10 @@ export { BrowserShimSessionDO } from "./browser-sessions.ts";
 // The ops rollup task, for a runtime with D1 (docs/operations/self-host.md#ops-reports).
 export { OpsRollupWorkflow } from "../worker/src/ops-rollup-workflow.ts";
 // The durable_object engine runs these classes (the runtime registered its own; these add the self-host env).
-registerDurableWorkflows({ agent_deletion: AgentDeletionWorkflow, openai_automation: OpenAIAutomationWorkflow });
+registerDurableWorkflows({
+  agent_deletion: AgentDeletionWorkflow, openai_automation: OpenAIAutomationWorkflow,
+  abuse_stop: AbuseStopWorkflow, abuse_unsuspend: AbuseUnsuspendWorkflow,
+});
 
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext) {

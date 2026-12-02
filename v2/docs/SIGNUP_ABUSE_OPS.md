@@ -48,8 +48,9 @@ being restored. With no retained VM, access returns at once. Otherwise the recov
 `abuse-unsuspend-<tenant>-<n>`: one step per VM (resume, retried; `vm_recovery_required` is final), then a step that
 lifts the suspension, records the outcome and sends the alert. The response's `workflow` names it (a second
 unsuspend while it runs joins it) and `vmRecovery` is empty; `abuse_workflow_status` reports each VM's outcome
-(`ok`, and the error of a failed one). The alarm stops nothing while a recovery runs. Without Workflows, unsuspending an
-account with retained VMs answers `503 workflows_not_configured`. Those VMs remain listed under `account.abuse.recoveryRequiredVms`; retry **Resume retained VMs** or
+(`ok`, and the error of a failed one). The alarm stops nothing while a recovery runs. Both run on the deployment's durable-task engine (`DURABLE_TASK_ENGINE`: Cloudflare
+Workflows, or the `durable_object` engine of the self-host configs). With no engine for them, unsuspending an
+account with retained VMs answers that engine's `503` (`workflows_not_configured`, `durable_task_engine_not_selected`, ...). Those VMs remain listed under `account.abuse.recoveryRequiredVms`; retry **Resume retained VMs** or
 force-retire an unrecoverable VM. The dashboard displays every resume result.
 
 `POST /v2/admin/ops/account/unsuspend`:

@@ -21,6 +21,6 @@ export interface AbuseWorkflowRecord {
   finishedAt: number | null;
   /** Per VM once the Workflow finished; null while it runs. */
   outcomes: AbuseVmOutcome[] | null;
-  /** cloudflare_workflows, or not_configured: nothing runs and the operator is told so. */
-  engine: "cloudflare_workflows" | "not_configured";
+  /** The engine that runs it (`cloudflare_workflows`, `durable_object`), or why none does: nothing runs then. */
+  engine: import("./lib/durable-task.ts").DurableTaskEngineReport;
 }

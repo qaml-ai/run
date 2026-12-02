@@ -11,7 +11,7 @@ import { CamelFsClient } from "./camelfs.ts";
 import { deliverWebhookMessage, parseWebhookEvents, storedWebhookEvents } from "./webhooks.ts";
 import { TenantAbuseControls, assertNotManuallySuspended, isSuspensionEnforced, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseSuspendResult, type AbuseUnsuspendResult, type AbuseWorkflowRef } from "./abuse-controls.ts";
 import { ABUSE_WORKFLOW_VERSION, type AbuseStopParams, type AbuseUnsuspendParams, type AbuseVmOutcome, type AbuseWorkflowRecord, type AbuseWorkflowVm } from "./abuse-workflow-record.ts";
-import { durableTask, durableTaskEngine, durableTaskId } from "./lib/durable-task.ts";
+import { durableTask, durableTaskEngine, durableTaskId, isDurableTaskEngine } from "./lib/durable-task.ts";
 import { mintChannelId, mintTenantApiKey, openSecret, parseChannelTenantId, randomId, sealSecret, vaultSecret } from "./crypto.ts";
 import { configJsonNeedsSealing, configJsonSealState, headerSealState, needsHeaderSealing, openConfigHeaders, sealConfigHeaders, sealConfigJson } from "./lib/tool-header-seal.ts";
 import { languageInput } from "./lib/language.ts";
@@ -1721,9 +1721,10 @@ export class TenantDO extends DurableObject<Env> {
     if(!todo.length) return null;
     let instanceId=await durableTaskId("abuse-stop",tenantId,eventId);
     if(sql.exec("SELECT 1 FROM abuse_workflows WHERE instance_id=?",instanceId).toArray().length) instanceId=await durableTaskId("abuse-stop",tenantId,eventId,todo.map(vm=>vm.vmId).join("-"));
-    if(durableTaskEngine(this.env,"abuse_stop")==="not_configured") {
-      // Reported, never stopped inline: the operator sees not_configured and /v2/health/deep names the binding.
-      console.error(JSON.stringify({event:"abuse_stop_workflows_not_configured",tenantId,vms:todo.length}));
+    const engine=durableTaskEngine(this.env,"abuse_stop");
+    if(!isDurableTaskEngine(engine)) {
+      // Reported, never stopped inline: the operator sees not_configured and /v2/health/deep names the problem.
+      console.error(JSON.stringify({event:"abuse_stop_workflows_not_configured",tenantId,vms:todo.length,engine}));
       return this.abuseWorkflowRef(instanceId,"stop","not_configured");
     }
     sql.exec("INSERT OR IGNORE INTO abuse_workflows(instance_id,kind,event_id,vms_json,started_at) VALUES(?,?,?,?,?)",instanceId,"stop",eventId,JSON.stringify(todo),Date.now());
