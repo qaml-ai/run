@@ -546,12 +546,55 @@ interface ToolClassifier {
 }
 
 export function toolClassifier(agent: Json): ToolClassifier {
+  return classifierOf(toolRevisionOf(agent, 0));
+}
+
+/**
+ * The tools a session's agent had until a session update replaced them (`POST /v1/sessions/{id}` with `agent`): the
+ * history messages up to `untilSeq` ran under them. Events are rendered from the revision their message ran under, so
+ * an update never changes the type, shape or permission of an event already in the transcript (#1447). Only what
+ * rendering needs is kept: custom tool names, MCP server names and the approval rules.
+ */
+export interface ToolRevision {
+  untilSeq: number;
+  customTools: string[];
+  mcpServers: string[];
+  approvals: string[];
+}
+
+/** The rendering-relevant tools of `agent`, for messages up to `untilSeq`. */
+export function toolRevisionOf(agent: Json, untilSeq: number): ToolRevision {
   // Only the tools matter here: the model is mapped (and checked) where the agent is configured.
   const cfg = camelConfigFor(agent, { model: { anthropicDirect: true } });
-  const customTools = new Set((cfg.tools ?? []).map((t) => t.name));
-  const mcpServers = new Set(((agent.mcp_servers as Json[]) ?? []).map((s) => s.name as string));
-  const approvals = cfg.approvalRequired ?? [];
-  return { customTools, mcpServers, askTools: (name) => approvalListMatches(approvals, name) };
+  return {
+    untilSeq,
+    customTools: (cfg.tools ?? []).map((t) => t.name),
+    mcpServers: ((agent.mcp_servers as Json[]) ?? []).map((s) => s.name as string),
+    approvals: [...(cfg.approvalRequired ?? [])],
+  };
+}
+
+function classifierOf(r: ToolRevision): ToolClassifier {
+  return { customTools: new Set(r.customTools), mcpServers: new Set(r.mcpServers), askTools: (name) => approvalListMatches(r.approvals, name) };
+}
+
+/**
+ * A session's revisions after an update that replaced `previous` (the agent before it) when the history ended at
+ * `lastSeq`. Messages after the previous revision and up to `lastSeq` ran under `previous`. An update before any new
+ * message adds nothing (no message ran under the replaced tools).
+ */
+export function appendToolRevision(revisions: ToolRevision[] | undefined, previous: Json, lastSeq: number): ToolRevision[] {
+  const list = revisions ?? [];
+  const since = list.length > 0 ? list[list.length - 1]!.untilSeq : 0;
+  if (lastSeq <= since) return list;
+  return [...list, toolRevisionOf(previous, lastSeq)];
+}
+
+/** The classifier for a message: the first revision that covers its seq, else the agent's current tools. */
+export function revisionClassifier(agent: Json, revisions: ToolRevision[] | undefined): (seq: number) => ToolClassifier {
+  const current = toolClassifier(agent);
+  const list = (revisions ?? []).map((r) => ({ untilSeq: r.untilSeq, cls: classifierOf(r) }));
+  return (seq) => list.find((r) => seq <= r.untilSeq)?.cls ?? current;
 }
 
 function textBlocks(text: unknown): Json[] {
@@ -672,6 +715,8 @@ export function buildSessionEvents(input: {
   pending: PendingInput[];
   logged: LoggedEvent[];
   agent: Json;
+  /** The tools earlier messages ran under, oldest first (`ToolRevision`); the rest ran under `agent`'s. */
+  toolRevisions?: ToolRevision[];
   sessionId?: string;
   sinceMs?: number;
   tail?: HistoryTail | null;
@@ -701,7 +746,7 @@ export function buildSessionEvents(input: {
     typeof ref === "string" ? (children.find((c) => c.id === ref || c.childAgentId === ref || c.childAgentKey === ref) ?? null) : null;
   const nameOf = (child: ChildRow | null, fallback: string): string =>
     (child && roster ? entryOfChild(roster, child)?.name : undefined) ?? fallback;
-  const cls = toolClassifier(input.agent);
+  const clsAt = revisionClassifier(input.agent, input.toolRevisions);
   const runsById = new Map(input.runs.map((r) => [r.id, r]));
   const confirmations = new Map(
     input.logged.filter((e) => e.type === "user.tool_confirmation" && e.tool_use_id).map((e) => [e.tool_use_id!, e]),
@@ -957,6 +1002,7 @@ export function buildSessionEvents(input: {
           type: "span.model_request_end",
         });
       }
+      const cls = clsAt(msg.seq);
       for (const call of (msg.content.toolCalls as Array<{ id: string; name: string; args?: Json }> | undefined) ?? []) {
         const id = `sevt_t${encodeCallId(call.id)}`;
         const input = isObj(call.args) ? call.args : {};
@@ -999,6 +1045,7 @@ export function buildSessionEvents(input: {
       continue;
     }
     // role === "tool"
+    const cls = clsAt(msg.seq);
     const callId = String(msg.content.toolCallId ?? "");
     const toolName = String(msg.content.toolName ?? "");
     const sepAt = toolName.indexOf("__");

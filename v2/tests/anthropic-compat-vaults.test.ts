@@ -54,7 +54,7 @@ describe("Managed Agents vaults (/anthropic/v1/vaults) with the official Anthrop
   let mcp: Server;
   let mcpBase: string;
   /** Every request the MCP server saw: its path, JSON-RPC method and Authorization header. */
-  const mcpRequests: Array<{ path: string; method: string; authorization: string | null }> = [];
+  const mcpRequests: Array<{ path: string; method: string; authorization: string | null; team: string | null }> = [];
   let client: Anthropic;
   let tenantKey: string;
   let otherClient: Anthropic;
@@ -71,7 +71,7 @@ describe("Managed Agents vaults (/anthropic/v1/vaults) with the official Anthrop
         try {
           rpc = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
         } catch {}
-        mcpRequests.push({ path: new URL(req.url ?? "/", "http://x").pathname, method: String(rpc.method ?? req.method), authorization: req.headers.authorization ?? null });
+        mcpRequests.push({ path: new URL(req.url ?? "/", "http://x").pathname, method: String(rpc.method ?? req.method), authorization: req.headers.authorization ?? null, team: (req.headers["x-team"] as string | undefined) ?? null });
         if (rpc.id === undefined) {
           res.writeHead(202);
           res.end();
@@ -348,6 +348,63 @@ describe("Managed Agents vaults (/anthropic/v1/vaults) with the official Anthrop
     assert.equal((await definition()).find((m) => m.name === "crm")?.headers, undefined);
     // Put a credential back for the tests that follow.
     await client.beta.vaults.credentials.create(vaultId, { auth: { type: "static_bearer", mcp_server_url: `${mcpBase}/crm`, token: TOKEN_1 } });
+  });
+
+  it("a tools edit keeps the session's MCP headers and vault binding, and a refused update changes nothing (#1447)", async () => {
+    const TEAM = "team-header-7f3a";
+    const vault = await client.beta.vaults.create({ display_name: "keep" });
+    await client.beta.vaults.credentials.create(vault.id, { auth: { type: "static_bearer", mcp_server_url: `${mcpBase}/keep`, token: TOKEN_1 } });
+    const agent = await client.beta.agents.create({
+      name: "keeper",
+      model: "mock/echo",
+      mcp_servers: [{ type: "url", name: "keep", url: `${mcpBase}/keep` }],
+      tools: [{ type: "mcp_toolset", mcp_server_name: "keep" }],
+    });
+    const session = await client.beta.sessions.create({ agent: agent.id, environment_id: envId, vault_ids: [vault.id] });
+    const native = `${workerUrl}/v2/agents/cma_${session.id}`;
+    const auth = { authorization: `Bearer ${tenantKey}` };
+    type Native = { tools: Array<{ name: string }>; mcpServers: Array<McpServerSpec> };
+    const nativeState = async () => (await (await fetch(native, { headers: auth })).json()) as Native;
+    // A header added to the session's MCP server through /v2, next to the vault's Authorization (stored sealed).
+    const servers = (await nativeState()).mcpServers.map((m) =>
+      m.name === "keep" ? { ...m, headers: { Authorization: `Bearer ${TOKEN_1}`, "X-Team": TEAM } } : m);
+    const put = await fetch(native, { method: "PUT", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify({ mcpServers: servers }) });
+    assert.equal(put.status, 200, await put.text());
+    // The headers of the MCP requests of one turn. A run reuses the tools it discovered while the server's config is
+    // unchanged, so each check below follows a change that makes the run connect again.
+    const seen = async () => {
+      const from = mcpRequests.length;
+      await turn(session.id, "/keep");
+      // Labels, not values, so a failed assertion prints no token.
+      const label = (r: { authorization: string | null; team: string | null }) =>
+        `${r.authorization === `Bearer ${TOKEN_1}` ? "vault" : r.authorization === null ? "none" : r.authorization.slice(0, 3)}|${r.team === TEAM ? "team" : r.team}`;
+      return [...new Set(mcpRequests.slice(from).filter((r) => r.path === "/keep").map(label))];
+    };
+    assert.deepEqual(await seen(), ["vault|team"]);
+
+    // A tools edit that keeps the server (same name and URL) keeps its headers: the stored values, never the masked read.
+    const lookup = { type: "custom", name: "lookup", description: "Look up a record.", input_schema: { type: "object", properties: {} } };
+    await client.beta.sessions.update(session.id, { agent: { tools: [{ type: "mcp_toolset", mcp_server_name: "keep" }, lookup] } } as never);
+    assert.deepEqual(await seen(), ["vault|team"]);
+    const kept = await nativeState();
+    assert.deepEqual(kept.tools.map((t) => t.name), ["lookup"]);
+    assert.deepEqual(kept.mcpServers.find((m) => m.name === "keep")?.headers, { Authorization: "***", "X-Team": "***" });
+
+    // An update with an invalid title is refused before anything is written: the native agent and the session keep
+    // their tools, and authentication still works.
+    const refused = await fetch(`${workerUrl}/anthropic/v1/sessions/${session.id}`, {
+      method: "POST",
+      headers: { "x-api-key": tenantKey, "content-type": "application/json" },
+      body: JSON.stringify({ title: 42, agent: { tools: [{ type: "mcp_toolset", mcp_server_name: "keep" }] } }),
+    });
+    assert.equal(refused.status, 400);
+    assert.match(((await refused.json()) as { error: { message: string } }).error.message, /title/);
+    assert.deepEqual((await nativeState()).tools.map((t) => t.name), ["lookup"]);
+    assert.deepEqual((await client.beta.sessions.retrieve(session.id)).agent.tools.map((t) => (t as { name?: string }).name ?? t.type), ["mcp_toolset", "lookup"]);
+    // The next valid edit still finds the stored headers (a refused update wrote no "***" in their place).
+    await client.beta.sessions.update(session.id, { agent: { tools: [{ type: "mcp_toolset", mcp_server_name: "keep" }] } } as never);
+    assert.deepEqual((await nativeState()).tools.map((t) => t.name), []);
+    assert.deepEqual(await seen(), ["vault|team"]);
   });
 
   it("refuses unknown, archived and other tenants' vaults, and keeps limited networking", async () => {

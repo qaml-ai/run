@@ -3745,6 +3745,60 @@ export class TenantDO extends DurableObject<Env> {
     });
   }
 
+  /**
+   * Deletes one version of a facade skill in one transaction (`compat/anthropic/skills.ts`, #1447): the skill must keep
+   * at least one other version, and when the deleted version was its `latest_version_id`, the newest remaining version
+   * becomes latest. Concurrent deletes are serialized here, so they can never leave a skill without a version. The
+   * version's files (its camelRun skill) are removed by the caller after this commits.
+   *
+   * `skill` documents are `{ skill: { id, latest_version_id, updated_at, … }, … }`; `version` documents are
+   * `{ version: { id, skill_id, … }, … }` with the skill id as their parent.
+   */
+  async compatDeleteSkillVersion(params: {
+    skillNamespace: string;
+    versionNamespace: string;
+    skillId: string;
+    versionId: string;
+    now: string;
+  }): Promise<
+    | { status: "deleted"; version: Record<string, unknown>; skill: Record<string, unknown> }
+    | { status: "not_found" }
+    | { status: "last_version" }
+  > {
+    this.requireProfile();
+    const sql = this.ctx.storage.sql;
+    const read = (namespace: string, id: string) => {
+      const row = sql.exec<{ doc_json: string }>(`SELECT doc_json FROM compat_docs WHERE namespace = ?1 AND id = ?2 LIMIT 1`, namespace, id).toArray()[0];
+      return row ? (JSON.parse(row.doc_json) as Record<string, unknown>) : null;
+    };
+    return this.ctx.storage.transactionSync(() => {
+      const skillDoc = read(params.skillNamespace, params.skillId);
+      const versionDoc = read(params.versionNamespace, params.versionId);
+      const skill = skillDoc?.skill as Record<string, unknown> | undefined;
+      if (!skillDoc || !skill || !versionDoc || (versionDoc.version as Record<string, unknown> | undefined)?.skill_id !== params.skillId) {
+        return { status: "not_found" as const };
+      }
+      const count = sql
+        .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM compat_docs WHERE namespace = ?1 AND parent = ?2`, params.versionNamespace, params.skillId)
+        .one().n;
+      if (count < 2) return { status: "last_version" as const };
+      sql.exec(`DELETE FROM compat_docs WHERE namespace = ?1 AND id = ?2`, params.versionNamespace, params.versionId);
+      let nextSkill = skillDoc;
+      if (skill.latest_version_id === params.versionId) {
+        const newest = sql
+          .exec<{ id: string }>(
+            `SELECT id FROM compat_docs WHERE namespace = ?1 AND parent = ?2 ORDER BY created_at DESC, id DESC LIMIT 1`,
+            params.versionNamespace,
+            params.skillId,
+          )
+          .one();
+        nextSkill = { ...skillDoc, skill: { ...skill, latest_version_id: newest.id, updated_at: params.now } };
+        this.compatPutSync(params.skillNamespace, params.skillId, nextSkill);
+      }
+      return { status: "deleted" as const, version: versionDoc, skill: nextSkill };
+    });
+  }
+
   /** Deletes every document of `namespace` whose parent is `parent` (a deleted memory store's memories). */
   async compatDeleteByParent(namespace: string, parent: string): Promise<number> {
     this.requireProfile();

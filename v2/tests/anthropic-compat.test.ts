@@ -681,6 +681,43 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     assert.equal(orphan.status, 400);
   });
 
+  it("keeps past events exactly as they were when an update removes the tool they used (#1447)", async () => {
+    const session = await client.beta.sessions.create({ agent: agentId, environment_id: envId });
+    let stream = await client.beta.sessions.events.stream(session.id);
+    await client.beta.sessions.events.send(session.id, {
+      events: [{ type: "user.message", content: [{ type: "text", text: 'check [CALL:lookup_order {"id":"7"}]' }] }],
+    });
+    const waiting = await readUntilIdle(stream as never, (ev) => stopReason(ev) === "requires_action");
+    const use = waiting.find((e) => e.type === "agent.custom_tool_use")!;
+    stream = await client.beta.sessions.events.stream(session.id);
+    await client.beta.sessions.events.send(session.id, {
+      events: [{ type: "user.custom_tool_result", custom_tool_use_id: use.id as string, content: [{ type: "text", text: "order 7 shipped" }] }],
+    });
+    await readUntilIdle(stream as never, (ev) => stopReason(ev) === "end_turn");
+    const list = async () => {
+      const out: StreamEvent[] = [];
+      for await (const ev of client.beta.sessions.events.list(session.id)) out.push(ev as StreamEvent);
+      return out;
+    };
+    const ofCall = (events: StreamEvent[]) =>
+      events.filter((e) => e.id === use.id || (e as { custom_tool_use_id?: unknown }).custom_tool_use_id === use.id || (e as { tool_use_id?: unknown }).tool_use_id === use.id);
+    const before = await list();
+    assert.deepEqual(ofCall(before).map((e) => e.type), ["agent.custom_tool_use", "user.custom_tool_result"]);
+
+    // Removing the custom tool (twice: the second update has no new message behind it) changes no earlier event.
+    await client.beta.sessions.update(session.id, { agent: { tools: [] } } as never);
+    await client.beta.sessions.update(session.id, { agent: { tools: [{ type: "agent_toolset_20260401" }] } } as never);
+    const after = await list();
+    assert.deepEqual(after.filter((e) => e.type !== "session.updated"), before);
+    assert.deepEqual(ofCall(after), ofCall(before));
+
+    // A later turn, under the new tools, leaves the earlier call as it was.
+    stream = await client.beta.sessions.events.stream(session.id);
+    await client.beta.sessions.events.send(session.id, { events: [{ type: "user.message", content: [{ type: "text", text: "plain turn" }] }] });
+    await readUntilIdle(stream as never, (ev) => stopReason(ev) === "end_turn");
+    assert.deepEqual(ofCall(await list()), ofCall(before));
+  });
+
   it("emits session.updated with only the changed fields, live and in the event list, between the turns around it", async () => {
     const budget = { type: "limit", max_list_cost: { amount: "500", currency: "USD" } } as const;
     const session = await client.beta.sessions.create({ agent: agentId, environment_id: envId, title: "before", metadata: { keep: "1", drop: "2" }, budget } as never);
