@@ -6639,6 +6639,25 @@ export class TenantDO extends DurableObject<Env> {
     return true;
   }
 
+  /**
+   * The customer-attention alert's dedupe (`customer-health.ts`): true at most once per `intervalMs` for this tenant,
+   * and never twice for the same `fingerprint` (the evidence: reasons and failure counts). Claims both when true.
+   */
+  async claimCustomerAttentionAlert(input: { fingerprint: string; now?: number; intervalMs: number }): Promise<boolean> {
+    this.ensureSql();
+    const now = input.now ?? Date.now();
+    const evidenceKey = `customer_attention_fp:${input.fingerprint.slice(0, 200)}`;
+    const rows = this.ctx.storage.sql.exec<{ key: string; last_at: number }>(
+      `SELECT key, last_at FROM funding_alerts WHERE key IN ('customer_attention', ?1)`, evidenceKey,
+    ).toArray();
+    if (rows.some((row) => row.key === evidenceKey)) return false;
+    const last = rows.find((row) => row.key === "customer_attention");
+    if (last && now - Number(last.last_at) < input.intervalMs) return false;
+    this.claimFundingAlertSync("customer_attention", now, 0);
+    this.claimFundingAlertSync(evidenceKey, now, Infinity);
+    return true;
+  }
+
   /** The monitor's check: warnings for an operator tenant, each sent once (per month or day, by its key). */
   async checkFundingAlerts(options: { operator?: boolean; now?: number } = {}): Promise<FundingHeadroom | null> {
     if (this.neverInitialized() || !this.readProfileOrNull()) return null;

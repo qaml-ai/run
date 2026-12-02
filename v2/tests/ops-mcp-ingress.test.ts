@@ -16,7 +16,7 @@ const OAUTH_IDENTITY_PATH = "/v2/admin/ops/oauth-identity";
 const RESOURCE_METADATA = "https://run.camelai.com/.well-known/oauth-protected-resource/ops/mcp";
 const TOOL_NAMES = [
   "account", "acquisition", "activity-trend", "growth", "health", "mcp",
-  "product-signals", "revenue", "tenants", "usage", "invites", "legacy-github-inventory", "account_agents", "transcript",
+  "product-signals", "revenue", "tenants", "usage", "invites", "legacy-github-inventory", "account_agents", "transcript", "customer_health",
   "suspend_account", "unsuspend_account", "raise_abuse_quota", "inventory_account_storage", "reset_abuse_usage", "force_retire_vm", "mint_signup_invite", "revoke_signup_invite",
 ].sort();
 const MUTATION_TOOLS = new Set(["suspend_account", "unsuspend_account", "raise_abuse_quota", "inventory_account_storage", "reset_abuse_usage", "force_retire_vm", "mint_signup_invite", "revoke_signup_invite"]);
@@ -418,6 +418,8 @@ test("ops MCP forwards report calls as GET with shared operator headers and retu
     { name: "tenants", args: {}, query: "" },
     { name: "account", args: { tenant: "legacy:user@example.com", days: 7 }, query: "tenant=legacy%3Auser%40example.com&days=7" },
     { name: "account_agents", path: "account/agents", args: { tenantId: "tnt_a", runs: 3 }, query: "tenantId=tnt_a&runs=3" },
+    { name: "customer_health", path: "customer-health", args: { days: 7, limit: 20 }, query: "days=7&limit=20" },
+    { name: "customer_health", path: "customer-health", args: { tenantId: "tnt_a", days: 30 }, query: "tenantId=tnt_a&days=30" },
     { name: "transcript", path: "account/transcript", args: { tenantId: "tnt_a", agentId: "agt_1", runId: "run_1", reason: "Customer says the check failed", after: 10, limit: 20 },
       query: "tenantId=tnt_a&agentId=agt_1&runId=run_1&reason=Customer+says+the+check+failed&after=10&limit=20" },
     { name: "transcript", path: "account/transcript", args: { tenantId: "tnt_a", agentId: "agt_1", reason: "Triage", summary: true, match: "check" },
@@ -469,6 +471,9 @@ test("ops MCP rejects unknown tools and invalid typed report arguments without b
     { name: "transcript", arguments: { tenantId: "../x", agentId: "agt_1", reason: "Review" } },
     { name: "transcript", arguments: { tenantId: "tnt_a", agentId: "agt_1", reason: "Review", limit: 101 } },
     { name: "account_agents", arguments: {} },
+    { name: "customer_health", arguments: { days: 91 } },
+    { name: "customer_health", arguments: { tenantId: "../x" } },
+    { name: "customer_health", arguments: { limit: 101 } },
     { name: "product-signals", arguments: { start_date: "2026-11-28", end_date: "2026-11-01" } },
     { name: "product-signals", arguments: { start_date: "2025-01-01", end_date: "2026-11-28" } },
   ];

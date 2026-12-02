@@ -2,6 +2,25 @@ import type { Env } from "./types.ts";
 
 export const SELF_SERVE_INFRA_CREDIT_USD = 5;
 
+/** camelAI people who sign in with a non-staff email (lowercased GitHub logins). Staff are not counted as customers. */
+export const STAFF_LOGINS: ReadonlySet<string> = new Set(["illianaa", "vercantez"]);
+
+/** OPS_INTERNAL_DOMAINS: the deployment's staff email domains. No default. */
+export function getStaffDomains(env: Pick<Env, "OPS_INTERNAL_DOMAINS">): Set<string> {
+  return new Set((env.OPS_INTERNAL_DOMAINS ?? "")
+    .split(",")
+    .map((v) => v.trim().toLowerCase())
+    .filter(Boolean));
+}
+
+/** A staff account: an email at a staff domain, or a staff GitHub login. */
+export function isStaffAccount(reg: { email?: string | null; login?: string | null }, domains: Set<string>): boolean {
+  const email = reg.email ?? "";
+  const at = email.lastIndexOf("@");
+  if (at > 0 && domains.has(email.slice(at + 1).toLowerCase())) return true;
+  return STAFF_LOGINS.has((reg.login ?? "").trim().toLowerCase());
+}
+
 export interface SignupSource {
   ref?: string;
   referrer?: string;

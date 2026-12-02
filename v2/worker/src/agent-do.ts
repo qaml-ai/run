@@ -145,6 +145,16 @@ const EXPECTED_RUN_FAILURES = new Set([
   "attachment_invalid", "attachment_size", "model_price_unknown", "recovery_crash_loop",
 ]);
 
+/** One run in `getOpsHealthStats`: when, how it ended and its error code. No content. */
+export interface OpsHealthRun {
+  id: string;
+  startedAt: number;
+  status: string;
+  errorCode: string | null;
+  /** The run's last tool call failed. */
+  lastToolFailed: boolean;
+}
+
 export class AgentDO extends DurableObject<Env> {
   private static readonly MAINTENANCE_FAILURE_BACKOFF_MS = [60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000] as const;
   private static readonly MAINTENANCE_MAX_FAILURES = 5;
@@ -3910,6 +3920,90 @@ export class AgentDO extends DurableObject<Env> {
       };
     });
     return { tenantId: cfg.tenantId, counts, recent };
+  }
+
+  /**
+   * Customer health (`customer-health.ts`): this agent's runs since `since` as counts only, from the stored run rows.
+   * Status counts, failed runs by error code, tool calls and failed tool calls per tool name (a shell command's
+   * nonzero exit is a failed call), runs whose last tool call failed, cost, active UTC days, and the agent's first and
+   * newest runs as status and error code. No prompts, answers, arguments or tool output. Followers (`batched_into`)
+   * mirror another run and are not counted.
+   */
+  async getOpsHealthStats(opts: { since: number; sequence?: number }): Promise<{
+    tenantId: string;
+    byStatus: Record<string, number>;
+    failedByCode: Record<string, number>;
+    tools: Record<string, { calls: number; failed: number }>;
+    endedAfterToolFailure: { runs: number; failed: number };
+    costUsd: number;
+    activeDays: string[];
+    firstRunAt: number | null;
+    lastRunAt: number | null;
+    first: OpsHealthRun[];
+    recent: OpsHealthRun[];
+  }> {
+    this.ensureSql();
+    const cfg = this.requireConfig();
+    const sql = this.ctx.storage.sql;
+    const since = Math.max(0, Math.floor(opts.since));
+    const take = Math.max(1, Math.min(50, Math.floor(opts.sequence ?? 10)));
+    const byStatus: Record<string, number> = {};
+    for (const row of sql.exec<{ status: string; n: number }>(
+      "SELECT status, COUNT(*) AS n FROM runs WHERE batched_into IS NULL AND started_at >= ?1 GROUP BY status", since,
+    )) byStatus[row.status] = Number(row.n);
+    const failedByCode: Record<string, number> = {};
+    for (const row of sql.exec<{ code: string | null; n: number }>(
+      `SELECT json_extract(error_json, '$.code') AS code, COUNT(*) AS n FROM runs
+       WHERE batched_into IS NULL AND started_at >= ?1 AND status = 'failed' GROUP BY code`, since,
+    )) failedByCode[row.code || "unknown"] = (failedByCode[row.code || "unknown"] ?? 0) + Number(row.n);
+    const tools: Record<string, { calls: number; failed: number }> = {};
+    for (const row of sql.exec<{ name: string | null; calls: number; failed: number }>(
+      `SELECT json_extract(tc.value, '$.name') AS name, COUNT(*) AS calls,
+              SUM(CASE WHEN json_extract(tc.value, '$.ok') THEN 0 ELSE 1 END) AS failed
+       FROM runs, json_each(runs.tool_calls_json) AS tc
+       WHERE runs.batched_into IS NULL AND runs.started_at >= ?1 GROUP BY name`, since,
+    )) {
+      const name = row.name || "unknown";
+      const entry = tools[name] ?? { calls: 0, failed: 0 };
+      entry.calls += Number(row.calls);
+      entry.failed += Number(row.failed);
+      tools[name] = entry;
+    }
+    const after = sql.exec<{ runs: number; failed: number }>(
+      `SELECT COUNT(*) AS runs, COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed FROM runs
+       WHERE batched_into IS NULL AND started_at >= ?1 AND status IN ('completed', 'failed', 'cancelled')
+         AND json_array_length(tool_calls_json) > 0 AND NOT json_extract(tool_calls_json, '$[#-1].ok')`, since,
+    ).one();
+    const totals = sql.exec<{ cost: number | null; first_at: number | null; last_at: number | null }>(
+      `SELECT SUM(COALESCE(json_extract(usage_json, '$.costUsd'), 0)) AS cost, MIN(started_at) AS first_at,
+              MAX(COALESCE(ended_at, started_at)) AS last_at
+       FROM runs WHERE batched_into IS NULL AND started_at >= ?1`, since,
+    ).one();
+    const firstEver = sql.exec<{ first_at: number | null }>("SELECT MIN(started_at) AS first_at FROM runs WHERE batched_into IS NULL").one();
+    const activeDays = sql.exec<{ day: string }>(
+      `SELECT DISTINCT strftime('%Y-%m-%d', started_at / 1000, 'unixepoch') AS day FROM runs
+       WHERE batched_into IS NULL AND started_at >= ?1 ORDER BY day LIMIT 400`, since,
+    ).toArray().map((row) => row.day);
+    const sequence = (order: "ASC" | "DESC", from: number) => sql.exec<{ id: string; started_at: number; status: string; code: string | null; last_tool_failed: number }>(
+      `SELECT id, started_at, status, json_extract(error_json, '$.code') AS code,
+              CASE WHEN json_array_length(tool_calls_json) > 0 AND NOT json_extract(tool_calls_json, '$[#-1].ok') THEN 1 ELSE 0 END AS last_tool_failed
+       FROM runs WHERE batched_into IS NULL AND started_at >= ?1 ORDER BY started_at ${order}, rowid ${order} LIMIT ?2`, from, take,
+    ).toArray().map((row) => ({
+      id: row.id, startedAt: Number(row.started_at), status: row.status, errorCode: row.code ?? null, lastToolFailed: Number(row.last_tool_failed) === 1,
+    }));
+    return {
+      tenantId: cfg.tenantId,
+      byStatus,
+      failedByCode,
+      tools,
+      endedAfterToolFailure: { runs: Number(after.runs), failed: Number(after.failed) },
+      costUsd: Number(totals.cost ?? 0),
+      activeDays,
+      firstRunAt: firstEver.first_at === null ? null : Number(firstEver.first_at),
+      lastRunAt: totals.last_at === null ? null : Number(totals.last_at),
+      first: sequence("ASC", 0),
+      recent: sequence("DESC", since).reverse(),
+    };
   }
 
   /**

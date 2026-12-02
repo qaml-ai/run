@@ -11,6 +11,7 @@ import { clock, count, plural, RANGES, readView, useOps, useOpsActivity, viewSea
 import { cn } from "@/lib/utils";
 import { AdminAnalytics } from "../admin-analytics";
 import { AccountDialog } from "./account-dialog";
+import { CustomersTab } from "./customers-tab";
 import { GrowthTab } from "./growth-tab";
 import { HealthTab } from "./health-tab";
 import { McpTab } from "./mcp-tab";
@@ -19,11 +20,11 @@ import { RevenueTab } from "./revenue-tab";
 import { UsageTab } from "./usage-tab";
 import { SignupInvites } from "./signup-invites";
 
-const TAB_LABELS: Record<OpsTab, string> = { growth: "Growth", mcp: "MCP plugins", usage: "Usage", revenue: "Revenue", health: "Health", journeys: "Journeys" };
+const TAB_LABELS: Record<OpsTab, string> = { growth: "Growth", customers: "Customers", mcp: "MCP plugins", usage: "Usage", revenue: "Revenue", health: "Health", journeys: "Journeys" };
 
 /**
- * The team's ops dashboard (the admin site, src/admin-site.ts, behind Cloudflare Access): Growth, Usage, Revenue,
- * Health and Journeys, each answering one question. The tab and the range (7, 30 or 90 UTC days) are in the address, so
+ * The team's ops dashboard (the admin site, src/admin-site.ts, behind Cloudflare Access): Growth, Customers, Usage,
+ * Revenue, Health and Journeys, each answering one question. The tab and the range (7, 30 or 90 UTC days) are in the address, so
  * a view can be linked. Refresh reads every figure again; an account opened from any table shows in a dialog.
  */
 export function OpsPage() {
@@ -111,6 +112,7 @@ export function OpsPage() {
 
         <main className="mx-auto w-full max-w-6xl px-4 pt-6 pb-16 md:px-6 md:pt-8">
           <TabsContent value="growth" className="text-sm"><GrowthTab days={view.days} refresh={refresh} growth={growth} /></TabsContent>
+          <TabsContent value="customers" className="text-sm"><CustomersTab days={view.days} refresh={refresh} onAccount={setAccount} /></TabsContent>
           <TabsContent value="mcp" className="text-sm"><McpTab days={view.days} refresh={refresh} /></TabsContent>
           <TabsContent value="usage" className="text-sm"><UsageTab days={view.days} refresh={refresh} everyone={everyone.usage} onAccount={setAccount} /></TabsContent>
           <TabsContent value="revenue" className="text-sm"><RevenueTab days={view.days} refresh={refresh} onAccount={setAccount} /></TabsContent>

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import type { AdminAccountDetail, AdminAcquisition, AdminGrowth, AdminHealth, AdminMcp, AdminRevenue, AdminUsage } from "../../shared/ops-types";
+import type { AdminAccountDetail, AdminAcquisition, AdminCustomerHealth, AdminCustomerHealthReport, AdminGrowth, AdminHealth, AdminMcp, AdminRevenue, AdminUsage } from "../../shared/ops-types";
 import { TooltipProvider } from "../web/components/ui/tooltip";
 import { resetOps } from "../web/lib/ops";
 import { OpsPage } from "../web/pages/ops/ops-page";
@@ -83,6 +83,23 @@ const health = (days: number): AdminHealth => ({
   nodes: [],
 });
 
+const bob: AdminCustomerHealth = {
+  account: { tenant: "tnt_bob", name: "bob", kind: "self_serve", sign_in: "github", signed_up_at: "2026-10-14T10:00:00Z", staff: false },
+  window_days: 7, first_run_at: "2026-10-14T11:00:00Z", last_run_at: "2026-10-14T12:00:00Z",
+  runs: { total: 3, completed: 1, failed: 2, cancelled: 0, open: 0, completion_rate: 0.3333 },
+  failed_by_code: [{ code: "missing_provider_key", runs: 2 }],
+  tools: [{ name: "bash", calls: 4, failed: 3 }, { name: "web_search", calls: 1, failed: 0 }], tool_calls: 5, tool_failures: 3,
+  ended_after_tool_failure: { runs: 1, failed: 1 }, consecutive_failures: 2,
+  first_runs: [{ status: "failed", error_code: "missing_provider_key", at: "2026-10-14T11:00:00Z" }, { status: "failed", error_code: "missing_provider_key", at: "2026-10-14T11:30:00Z" }, { status: "completed", error_code: null, at: "2026-10-14T12:00:00Z" }],
+  active_days: 1, spend: 120_000, sandbox_boot: { boots: 2, reused: 0, p50_ms: 1800, p95_ms: 3200 },
+  agents: { listed: 1, with_runs: 1, truncated: false },
+  attention: { score: 20, reasons: ["first_runs_failed", "consecutive_failures", "failed_runs"] },
+};
+const customers = (mode: "account" | "new_customers"): AdminCustomerHealthReport => ({
+  schema_version: 1, generated_at: NOW, mode, window_days: 7, sandbox_boot: { available: true }, accounts: [bob],
+  ...(mode === "new_customers" ? { excluded: { staff: 1, operator: 2, unreadable: 0, over_limit: 0 } } : {}),
+});
+
 let requests: string[] = [];
 let sourceReport: AdminAcquisition | undefined;
 beforeEach(() => {
@@ -108,6 +125,7 @@ beforeEach(() => {
     if (pathname === "/api/revenue") return Response.json(revenue(days));
     if (pathname === "/api/health") return Response.json(health(days));
     if (pathname === "/api/account" && searchParams.get("tenant") === "ann") return Response.json(ann);
+    if (pathname === "/api/customer-health") return Response.json(customers(searchParams.get("tenantId") ? "account" : "new_customers"));
     return Response.json({ error: "Not found" }, { status: 404 });
   }));
 });
@@ -489,4 +507,21 @@ test("AccountDialog sets the browser session cap: only that field, a dry run, an
   await user.click(apply);
   await waitFor(() => expect(mutations).toHaveLength(4));
   expect(mutations[3]!.body).toEqual({ tenantId: "ann", browserSessionLimit: 0, reason: "runaway browser use", confirm: true });
+});
+
+test("the customers tab lists new accounts by attention and opens one account's runs, failures and tools", async () => {
+  const user = userEvent.setup();
+  page("?tab=customers&days=7");
+  const table = await screen.findByRole("table");
+  const row = within(table).getByText("bob").closest("tr")!;
+  expect(within(row).getByText("First runs failed · Failed in a row · Failed runs")).toBeTruthy();
+  expect(within(row).getByText("33%")).toBeTruthy();
+  expect(within(row).getByText("3 / 5")).toBeTruthy();
+  expect(requests).toContain("/api/customer-health?days=7&limit=100");
+  expect(screen.getByText(/1 team and 2 operator accounts left out/)).toBeTruthy();
+  await user.click(row);
+  await waitFor(() => expect(requests).toContain("/api/customer-health?tenantId=tnt_bob&days=7"));
+  expect(await screen.findByText("Tool calls (failed / all)")).toBeTruthy();
+  expect(screen.getByText("3 / 4")).toBeTruthy();
+  expect(screen.getByText(/2 VM boots · p50 1\.8 s · p95 3\.2 s/)).toBeTruthy();
 });

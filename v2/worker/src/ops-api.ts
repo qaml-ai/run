@@ -57,6 +57,8 @@ import { getAgentStub } from "./agent-do.ts";
 import { verifyAdminHeader } from "./auth.ts";
 import { listAllOAuthGrants, listTenantOAuthGrants, oauthResourceOriginFor, resolveOAuthAccessToken, type OAuthGrantRecord } from "./oauth.ts";
 import {
+  getStaffDomains,
+  isStaffAccount,
   loadAllSignupSources,
   normalizeSignupSource,
   type SignupSource,
@@ -76,11 +78,10 @@ import { ApiError, type Env } from "./types.ts";
 import { isStripePurchase, isStripeRefund, stripeFundingSummary } from "./stripe-ledger.ts";
 import { listSignupInvites, mintSignupInvite, revokeSignupInvite } from "./signup-guard.ts";
 import { registerOpsTranscriptRoutes } from "./ops-transcripts.ts";
+import { registerCustomerHealthRoutes } from "./customer-health.ts";
 
 export const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
 
-/** camelAI people who sign in with a non-staff email (lowercased GitHub logins). Staff are not counted as customers. */
-const STAFF_LOGINS = new Set(["illianaa", "vercantez"]);
 const FANOUT_CONCURRENCY = 20;
 
 export interface HydratedTenant extends OpsHistoryTenant {
@@ -90,21 +91,6 @@ export interface HydratedTenant extends OpsHistoryTenant {
   name: string;
   createdAt: number;
   signIn: AdminAccountName["sign_in"];
-}
-
-function getStaffDomains(env: Env): Set<string> {
-  // OPS_INTERNAL_DOMAINS: the deployment's staff domains. No default.
-  return new Set((env.OPS_INTERNAL_DOMAINS ?? "")
-    .split(",")
-    .map((v) => v.trim().toLowerCase())
-    .filter(Boolean));
-}
-
-function isStaffEmail(email: string | null | undefined, domains: Set<string>): boolean {
-  if (!email) return false;
-  const at = email.lastIndexOf("@");
-  if (at <= 0) return false;
-  return domains.has(email.slice(at + 1).toLowerCase());
 }
 
 function isOperatorReserveTenant(env: Env, tenantId: string): boolean {
@@ -258,7 +244,7 @@ async function mapWithConcurrency<T, R>(
 
 function hydrateTenant(env: Env, tenant: OpsHistoryTenant, staffDomains = getStaffDomains(env)): HydratedTenant {
   const { reg, snapshot } = tenant;
-  const staff = isStaffEmail(reg.email, staffDomains) || STAFF_LOGINS.has((reg.login ?? "").trim().toLowerCase());
+  const staff = isStaffAccount(reg, staffDomains);
   // Internal billing is one of our own products: never customer revenue, whatever the registry row says.
   const kind: AdminAccountKind =
     reg.kind === "operator" || snapshot.profile.billingMode === "internal" ||
@@ -2064,6 +2050,7 @@ export async function recordOpsTenantRegistration(
 export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
   // Audited, redacted transcript reads and run outcomes (`ops-transcripts.ts`).
   registerOpsTranscriptRoutes(app);
+  registerCustomerHealthRoutes(app);
 
   // V2-L3: ingress owns the operator allowlist; this admin-only bridge uses the
   // same token resolver as hosted MCP and returns only its verified identity.

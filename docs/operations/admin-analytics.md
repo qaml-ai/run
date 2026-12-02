@@ -7,10 +7,14 @@ signs up and stays, what they use, the money, and whether the platform is health
 database (and, for the Journeys tab, the operator's journey store) and changes nothing. Cloudflare
 Access signs the team in. Every answer of its API is logged with the email of the person who asked.
 
-It has five tabs:
+It has these tabs (also MCP plugins, not described here):
 
 - **Growth**: sign-ups, activation, weekly active and returning accounts, the funnel, weekly cohorts, and where
   sign-ups came from.
+- **Customers**: did each new customer's agents work: accounts that signed up in the range (staff and operator
+  accounts left out), sorted by an attention score, with runs, completion rate, failed runs by error code, failed tool
+  calls, runs that ended on a failed tool, boot times and spend; and one account's runs in detail. Counts only. See
+  [Customer health](customer-health.md).
 - **Usage**: model responses by day and model, the models and features agents use, what accounts set up, the top
   accounts and agents, and one account in detail.
 - **Revenue**: credit purchases and refunds, what accounts hold, what was charged against what it cost, and free
