@@ -1631,7 +1631,7 @@ export class PiAgentEngine {
                   callWebhookTool(
                     spec,
                     { ...payload, callback: { ...callback, method: "POST" } },
-                    { env: host.env, agentId: curCfg.id, runId, signal: context.abortSignal },
+                    { env: host.env, tenantId: curCfg.tenantId, agentId: curCfg.id, runId, signal: context.abortSignal },
                   ),
                 format: formatCustomToolOutput,
               });
@@ -1649,6 +1649,7 @@ export class PiAgentEngine {
                 },
                 {
                   env: host.env,
+                  tenantId: curCfg.tenantId,
                   agentId: curCfg.id,
                   runId,
                   signal: context.abortSignal,

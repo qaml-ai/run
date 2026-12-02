@@ -2,6 +2,7 @@ import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { readResponseTextBounded } from "./lib/exec-output.ts";
 import { fetchWithoutRedirects } from "./lib/no-redirect.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
+import { openToolHeaders } from "./lib/tool-header-seal.ts";
 import { toolImageContent } from "./tool-images.ts";
 import { z } from "zod";
 import { signToolIdentity, type ToolCallIdentity } from "./tool-identity.ts";
@@ -66,7 +67,8 @@ async function mcpRpcCall(
   const headers = new Headers({
     "Content-Type": "application/json",
     Accept: "application/json, text/event-stream",
-    ...(server.headers ?? {}),
+    // Opened here, for this request only (V2-L16).
+    ...(await openToolHeaders(identity.env, identity.agent.tenantId, { kind: "mcp", name: server.name }, server.headers) ?? {}),
   });
   const safeUrl = assertSafeWebhookUrl(server.url, identity.env);
   if (server.auth) {
@@ -170,7 +172,7 @@ export async function discoverMcpTools(
           });
         }
       } catch (error) {
-        if (server.auth || (error instanceof ApiError && error.code === "invalid_webhook_url")) {
+        if (server.auth || (error instanceof ApiError && (error.code === "invalid_webhook_url" || error.code.startsWith("tool_header_")))) {
           throw error;
         }
         // Non-fatal: unreachable MCP servers should not break the entire turn if unused

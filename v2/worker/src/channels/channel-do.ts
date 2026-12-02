@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { configJsonNeedsSealing, sealConfigJson } from "../lib/tool-header-seal.ts";
 import { getAgentStub } from "../agent-do.ts";
 import { CamelFsClient } from "../camelfs.ts";
 import { openSecret, randomId, vaultSecret } from "../crypto.ts";
@@ -189,6 +190,8 @@ export class ChannelDO extends DurableObject<Env> {
 
   /** TenantDO pushes the channel's configuration after create and every update. */
   async configure(cfg: ChannelRuntimeConfig): Promise<{ ok: true }> {
+    // Header values in the agent config stay sealed in this object's storage (V2-L16); sealed ones are kept.
+    cfg = { ...cfg, agentConfigJson: await sealConfigJson(this.env, cfg.tenantId, cfg.agentConfigJson) };
     const previous = this.cfg ?? this.readConfig();
     this.cfg = cfg;
     this.secretsCache = null;
@@ -217,6 +220,14 @@ export class ChannelDO extends DurableObject<Env> {
     if (this.cfg) return this.cfg;
     const stored = this.readConfig();
     if (stored) {
+      if (configJsonNeedsSealing(this.env, stored.agentConfigJson)) {
+        // A config stored before header sealing: sealed in place on its next use (lazy migration).
+        const sealed = { ...stored, agentConfigJson: await sealConfigJson(this.env, stored.tenantId, stored.agentConfigJson) };
+        if (this.cfg) return this.cfg;
+        if (this.kvGet("config") === JSON.stringify(stored)) this.kvSet("config", JSON.stringify(sealed));
+        this.cfg = this.readConfig()!;
+        return this.cfg;
+      }
       this.cfg = stored;
       return stored;
     }

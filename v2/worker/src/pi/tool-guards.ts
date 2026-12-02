@@ -9,6 +9,7 @@ import {
   type Fetcher,
 } from "../lib/no-redirect.ts";
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../lib/webhook-url.ts";
+import { openToolHeaders, type ToolHeaderSealEnv } from "../lib/tool-header-seal.ts";
 import { assertUrlHostAllowed, type NetworkPolicy } from "../lib/network-policy.ts";
 import { assertWorkspaceWritable } from "../lib/workspace-access.ts";
 import { ApiError, type AgentConfig, type CustomToolSpec, type Env } from "../types.ts";
@@ -94,27 +95,33 @@ export async function executeWebFetch(
   };
 }
 
+export interface WebhookToolCallOptions {
+  env: WebhookUrlEnv & ToolHeaderSealEnv;
+  /** The agent's tenant, which sealed header values are bound to. Needed only when the spec has sealed values. */
+  tenantId?: string;
+  agentId: string;
+  runId: string;
+  signal?: AbortSignal;
+  fetcher?: Fetcher;
+}
+
 /** The call every webhook tool makes: SSRF-checked URL, no redirects, a deadline, a bounded body. Returns the status and body. */
 export async function callWebhookTool(
   spec: CustomToolSpec,
   payload: Record<string, unknown>,
-  opts: {
-    env: WebhookUrlEnv;
-    agentId: string;
-    runId: string;
-    signal?: AbortSignal;
-    fetcher?: Fetcher;
-  },
+  opts: WebhookToolCallOptions,
 ): Promise<{ status: number; ok: boolean; text: string }> {
   const safeUrl = assertSafeWebhookUrl(spec.url, opts.env).toString();
   const fetcher: Fetcher = opts.fetcher ?? fetch;
+  // Sealed header values (V2-L16) are opened for this request only.
+  const headers = await openToolHeaders(opts.env, opts.tenantId ?? "", { kind: "tool", name: spec.name }, spec.headers);
   const res = await fetchWithoutRedirects(fetcher, safeUrl, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       "X-CamelRun-Agent": opts.agentId,
       "X-CamelRun-Run": opts.runId,
-      ...(spec.headers ?? {}),
+      ...(headers ?? {}),
     },
     body: JSON.stringify(payload),
     signal: withDeadline(EGRESS_DEADLINES.webhookMs, opts.signal),
@@ -134,13 +141,7 @@ export async function executeWebhookTool(
     /** A channel turn's origin: the channel, conversation and sender (with `verified`). */
     origin?: Record<string, unknown>;
   },
-  opts: {
-    env: WebhookUrlEnv;
-    agentId: string;
-    runId: string;
-    signal?: AbortSignal;
-    fetcher?: Fetcher;
-  },
+  opts: WebhookToolCallOptions,
 ): Promise<unknown> {
   const res = await callWebhookTool(spec, payload, opts);
   if (!res.ok) {
