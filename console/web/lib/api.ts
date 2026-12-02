@@ -558,6 +558,8 @@ export interface ChannelTestResult {
   runId: string;
   agentKey?: string;
   agentId?: string;
+  /** The run record's cost: final once the run ended, so far at input_required. Absent (an older Worker): unknown. */
+  costUsd?: number;
 }
 
 /** A legacy row (slack-webhook, email-webhook, or an http channel made without adapter fields). */

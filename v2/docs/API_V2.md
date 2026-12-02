@@ -478,8 +478,12 @@ Telegram, Slack (one workspace, your own app), email (Cloudflare Email Service) 
   }], undelivered: [{ id, conversation, runId, state: "uncertain" | "failed", attempts, error, createdAt }] }`. 14
   days, never message bodies. Older rows are never returned, even before the channel's daily cleanup deletes them
   (V2-L20). Each channel runs that cleanup while it holds anything to expire, and a write that logs a row arms it.
-- `POST /v2/channels/:id/test` `{ text }` -> `{ agentKey, agentId, runId, status, reply, ms }`: the channel's definition
-  on a private test conversation; nothing is posted to the platform.
+- `POST /v2/channels/:id/test` `{ text }` -> `{ agentKey, agentId, runId, status, reply, ms, costUsd }`: the channel's
+  definition on a private test conversation; nothing is posted to the platform. `costUsd` is the run record's
+  `usage.costUsd`, the figure the run is billed (as `GET /v2/agents/:agentId/runs/:runId` returns it): final when
+  `status` is `completed`, `failed` or `cancelled`, the cost so far at `input_required` (the run goes on after the
+  answer). A browser session the run leaves open is billed when it closes, outside this figure. A response without
+  `costUsd` (an older Worker) means unknown, never `$0`.
 - `POST /v2/channels/:id/inbound`: the platform's URL. Telegram, Slack: verified on the raw body (Telegram
   `X-Telegram-Bot-Api-Secret-Token`, Slack v0 signature within 5 minutes), recorded, answered `200` at once (Slack's
   `url_verification` gets its `{ challenge }`), and run after. `401 invalid_signature`, `409
