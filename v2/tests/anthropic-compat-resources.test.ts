@@ -113,7 +113,6 @@ describe("Managed Agents compatibility: files, session resources and images", ()
           VAULT_SECRET,
           // camelFS on the lineage Durable Object (no CAMELFS_URL); loopback URLs stay allowed for the image server.
           CAMELFS_URL: "",
-          CAMELFS_VM_PREWARM: "off",
           DEFAULT_MODEL: "mock/default",
         },
         r2_buckets: [

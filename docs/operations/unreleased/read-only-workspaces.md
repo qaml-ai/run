@@ -6,8 +6,7 @@ runs, not just for the file tools. Writes fail with `EROFS` in the shell and wit
 tools. A read-only workspace is never checkpointed, and no command produces a commit. `/tmp` stays writable, and so does
 `$HOME`, which becomes a scratch directory beside the workspace; neither is ever persisted.
 
-- **VM reuse:** a VM is never reused or resumed (keep-warm) under a different workspace or network policy. Read-only
-  VMs can boot on warm-pool containers.
+- **VM reuse:** a VM is never reused under a different workspace or network policy.
 - **Delegation:** delegated child agents inherit the parent's workspace policy.
 - **Managed Agents:** an environment whose metadata has `camelrun.workspace` set to `read_only`, or
   `camelrun.read_only_paths` set to a comma-separated list, gives its sessions a read-only workspace. Tool flags never
@@ -25,7 +24,7 @@ No new environment variable, secret or binding.
 
 | Item | Kind | Required | Default | How to set it |
 |---|---|---|---|---|
-| Daemon protocol 4 | `camelfsd/Dockerfile.cf-container` image | Required | Built with the Worker | The Worker and the container image must be deployed together, as always. A container whose daemon reports a protocol other than 4 is replaced before use, warm-pool containers included. With an older image, every boot restarts its container |
+| Daemon protocol 4 | `camelfsd/Dockerfile.cf-container` image | Required | Built with the Worker | The Worker and the container image must be deployed together, as always. A container whose daemon reports a protocol other than 4 is replaced before use. With an older image, every boot restarts its container |
 | `vms.access_key` | Column in `CamelfsLineageDO` SQLite | Automatic | `''` (writable) | Added by the DO's own schema migration |
 | `vm_session.policy_key` | Column in `AgentDO` SQLite | Automatic | `''` (unrestricted, writable) | Added by the DO's own schema migration. Cached VM sessions from before it count as unrestricted and writable |
 | `workspace` | `/v2` agent config field | Optional per agent | Unset (writable) | `PUT /v2/agents/:key`; see `v2/docs/API_V2.md` |

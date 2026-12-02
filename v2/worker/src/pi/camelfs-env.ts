@@ -201,11 +201,6 @@ export interface CamelFsExecutionEnvOptions {
   /** A bash command is about to be dispatched for up to timeoutS (keeps the run's concurrency lease alive). */
   onVmExecStart?: (timeoutS: number) => void;
   onVmBillableMs?: (billableMs: number) => void;
-  /**
-   * Awaited before a command looks for its VM: a prewarm boot in flight (`PiAgentEngine.prewarmVm`) finishes first
-   * and saves its VM session, so the command uses that VM instead of booting a second one. Never rejects.
-   */
-  awaitVmPrewarm?: () => Promise<void>;
 }
 
 const WORKSPACE_ROOT = "/workspace";
@@ -1195,8 +1190,8 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         // Refused before any repository or VM work: a limited agent never runs a command with open egress.
         if (network) cfs.assertCanLimitNetwork?.();
         const waitStartedAt = Date.now();
-        const [{ repoId, lineage, branch }] = await Promise.all([getRepoInfo(), opts.awaitVmPrewarm?.()]);
-        const prewarmWaitMs = Date.now() - waitStartedAt;
+        const { repoId, lineage, branch } = await getRepoInfo();
+        const repoMs = Date.now() - waitStartedAt;
         let bootServerMs: number | undefined;
 
         const access = opts.getWorkspaceAccess?.();
@@ -1224,13 +1219,13 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           assertSandboxPolicyConfirmed("the workspace VM", policy, booted);
           opts.saveVmSession?.(branch, booted.vmId, booted.leaseExpiresAt, policyKey);
         }
-        // How long this command waited for a VM before it could run: a prewarm still in flight, or its own boot.
-        if (prewarmWaitMs + bootMs >= 100) {
+        // How long this command waited for a VM before it could run: its repository and its own boot.
+        if (repoMs + bootMs >= 100) {
           console.log(JSON.stringify({
             event: "camelfs_exec_vm_wait",
             agentId: opts.agentId,
             vmId: session.vmId,
-            prewarmWaitMs,
+            repoMs,
             bootMs,
           }));
         }
@@ -1302,7 +1297,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           event: "camelfs_bash_timing",
           agentId: opts.agentId,
           vmId: session.vmId,
-          repoMs: prewarmWaitMs,
+          repoMs,
           bootMs,
           ...(bootServerMs !== undefined ? { bootHopMs: Math.max(0, bootMs - bootServerMs) } : {}),
           execMs,

@@ -12,7 +12,7 @@ image instead.
 - **Policy confirmation.** The environment joins the sandbox policy echo (`envKey`). The agent's object, the container
   DO and the daemon (from `/etc/camelrun/env.json`, written as root after the build) each confirm it, so code from
   before environments cannot boot the bare image for an environment's VM (`503 sandbox_policy_unconfirmed`). Daemon
-  protocol 5. Environment VMs never take a warm-pool container.
+  protocol 5.
 - **Claude Managed Agents.** `config.packages.{pip,npm,cargo,go}` are installed; until now any packages were a `400`.
   `limited` networking still needs `allow_package_managers: true`. `apt` is accepted only when every package is
   already in the image (otherwise a `400` names them and lists the image's packages); `gem` is a `400` (no Ruby). The

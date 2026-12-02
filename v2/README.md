@@ -52,8 +52,10 @@ SQLite + R2 (`CAMELFS_BUCKET`) and workspace shells in `CamelfsContainerDO`
 Worker to container daemon (`camelfsd/cmd/camelfs-cf-containerd`), per VM: `POST /mount`,
 `/exec`, `/collect_delta`, `/ack_delta`, `/apply_ops`, `/read_file`, `/list_files`,
 `/grep_files`, `GET /stats?vmId=`, `POST /unmount`. After every command the lineage DO
-collects the workspace delta in two phases: `/collect_delta {twoPhase: true, afterPath,
-maxBytes, maxPuts}` is read-only and returns one path-ordered chunk plus a `deltaId`; the DO
+collects the workspace delta in two phases: `/exec` with `collect` returns the first chunk with
+the command's result (or `deltaError`, the collect's own error), and `/collect_delta {twoPhase:
+true, afterPath, maxBytes, maxPuts}` the rest; both are read-only and each chunk is path-ordered
+with a `deltaId`; the DO
 makes each chunk's blobs durable as it arrives (SQLite write-through + outbox for blobs up to
 256 KiB, direct R2 above), commits tree + commit + ref in one transaction (rebasing once if a
 same-holder file write moved the head meanwhile), and only then `POST /ack_delta {deltaIds}`
@@ -67,13 +69,8 @@ capped at 1170 s so the container call always outlasts it): the dispatch stamps
 `vms.busy_until` in SQLite, so a reaper on a fresh isolate after an eviction honours it too, and
 a VM is only reaped when no command is running. An idle VM is reaped after
 `CAMELFS_VM_IDLE_TIMEOUT_S` (default 60), counted from the end of its last command.
-When a run starts on an agent with the `bash` builtin, the agent boots its VM in
-parallel with the first model call (repo provisioning, ref lease, mount and
-container start all happen then), so the first command finds it running. It does
-so once per idle period (not again within `CAMELFS_VM_IDLE_TIMEOUT_S` of the last
-boot or command), never for agents without `bash`, and a failure only means the
-first command boots as before. Booting is not billed VM time; an unused VM is
-reaped at the platform's cost. `CAMELFS_VM_PREWARM=off` turns it off.
+A bash agent's first command boots its VM: a cold boot, about 1 s on our side
+(`v2/docs/COLD_BOOT.md`). Booting is not billed VM time.
 
 The lineage DO's SQLite file is bounded: `hot_blobs` (blobs up to 256 KiB) and `meta_objects`
 (tree and commit JSON) are caches over R2 pruned oldest-first to 1 GiB and 512 MiB per lineage,

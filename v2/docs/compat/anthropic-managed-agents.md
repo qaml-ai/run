@@ -798,7 +798,7 @@ As on Anthropic it covers the sandbox and the web tools:
 - **Hosts.** `example.com` matches only itself; `*.example.com` matches its subdomains. A scheme, port, path or IP
   address is refused with `400`.
 - **When it applies.** The environment is read when a session is created; the session keeps that policy. A VM booted
-  under one policy is never reused under another (its workspace is committed and a new VM boots). A limited VM never boots on a warm-pool container (pool containers start with open egress); it boots cold, and `vm_boot` reports it as `limited`. A keep-warm (paused) VM resumes only for the policy it booted under. Every hop confirms the policy it applied (the agent's object, the lineage, the container, the daemon), so a Durable Object still on code from before the policy, during a rollout, refuses the boot (`503 sandbox_policy_unconfirmed`) instead of running it open. A delegated child
+  under one policy is never reused under another (its workspace is committed and a new VM boots). A limited VM's container starts with its internet off and its egress intercepts set, and `vm_boot` reports its boot as `limited`. Every hop confirms the policy it applied (the agent's object, the lineage, the container, the daemon), so a Durable Object still on code from before the policy, during a rollout, refuses the boot (`503 sandbox_policy_unconfirmed`) instead of running it open. A delegated child
   agent takes its parent's policy. A camelfs backend that cannot limit egress (a local daemon override, or a
   non-Cloudflare camelfs) refuses to boot a limited VM, so bash fails with `network_policy_unsupported` instead of
   running unrestricted.

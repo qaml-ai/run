@@ -129,7 +129,7 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
             CAMELFS_BACKEND: "cloudflare",
             ALLOW_MOCK_MODELS: "1",
             CAMELFS_URL: "",
-            WARM_POOL_SIZE: "0", CAMELFS_CONTAINER_URL: containerUrl,
+            CAMELFS_CONTAINER_URL: containerUrl,
             CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
             CAMELFS_VM_IDLE_TIMEOUT_S: String(IDLE_TIMEOUT_S),
             DEFAULT_MODEL: "mock/default",
@@ -311,113 +311,52 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
     await camel.close();
   });
 
-  it("prewarms the workspace VM when a bash agent's run starts, boots it once, and never for an agent without bash", async () => {
+  it("boots a VM only for a bash command: never at run start, for a run without bash, or at Managed Agents session creation", async () => {
     const { apiKey } = await CamelRun.createTenant({
       baseUrl: workerUrl,
       adminKey: ADMIN_SECRET,
-      name: "cf-vm-prewarm-tenant",
+      name: "cf-vm-cold-tenant",
       initialCreditsUsd: 50,
     });
     const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
-    const repo = await camel.repos.create({ name: "prewarm-repo" });
-    const coder = await camel.agents.upsert("cf-prewarm", { model: "mock/default", repoId: repo.repoId, builtins: ["files", "bash"] });
-    const plainRepo = await camel.repos.create({ name: "prewarm-plain-repo" });
-    const plain = await camel.agents.upsert("cf-prewarm-plain", { model: "mock/default", repoId: plainRepo.repoId, builtins: ["files"] });
+    const repo = await camel.repos.create({ name: "cold-repo" });
+    const coder = await camel.agents.upsert("cf-cold", { model: "mock/default", repoId: repo.repoId, builtins: ["files", "bash"] });
 
-    // A turn that never calls bash still boots the VM, in parallel with the model call.
-    const t0 = Date.now();
+    // A bash agent's turn that never calls bash boots nothing.
     const r1 = await coder.run("Just say hello");
     assert.equal(r1.status, "completed");
-    assert.equal(r1.usage.vmMs, 0, "a prewarm is not billed as VM time");
-    let vms: VmRowView[] = [];
-    const deadline = Date.now() + 10_000;
-    while (Date.now() < deadline) {
-      vms = await adminVms(repo.lineage);
-      if (vms.some((v) => v.state === "running")) break;
-      await sleep(50);
-    }
-    const warm = vms.find((v) => v.state === "running");
-    assert.ok(warm, `prewarm booted no VM: ${JSON.stringify(vms)}`);
-    console.log(`prewarm: VM running ${Date.now() - t0} ms after the run started`);
-
-    // The first bash command uses that VM: no second boot.
-    const t1 = Date.now();
-    const r2 = await coder.run(`Now [CALL:bash {"command":"echo warm-shell"}]`);
-    console.log(`prewarm: first bash turn took ${Date.now() - t1} ms`);
-    assert.equal(r2.status, "completed");
-    assert.match(r2.text, /warm-shell/);
-    vms = await adminVms(repo.lineage);
-    assert.deepEqual(vms.map((v) => v.vmId), [warm.vmId], `one VM booted: ${JSON.stringify(vms)}`);
-
-    // No bash, no VM.
-    const r3 = await plain.run("Just say hello");
-    assert.equal(r3.status, "completed");
     await sleep(1_000);
-    assert.deepEqual(await adminVms(plainRepo.lineage), []);
+    assert.deepEqual(await adminVms(repo.lineage), []);
 
-    await camel.close();
-  });
+    // Its first bash command boots one VM, cold.
+    const t1 = Date.now();
+    const r2 = await coder.run(`Now [CALL:bash {"command":"echo cold-shell"}]`);
+    console.log(`cold boot: first bash turn took ${Date.now() - t1} ms`);
+    assert.equal(r2.status, "completed");
+    assert.match(r2.text, /cold-shell/);
+    const vms = await adminVms(repo.lineage);
+    assert.equal(vms.filter((v) => v.state === "running").length, 1, `one VM booted: ${JSON.stringify(vms)}`);
 
-  it("boots a Managed Agents session's VM when the session is created, only for bash and a funded tenant", async () => {
-    const cma = async (apiKey: string, path: string, body?: unknown) => {
+    // Creating a Managed Agents session with bash boots nothing and provisions no repo.
+    const cma = async (path: string, body: unknown) => {
       const res = await fetch(`${workerUrl}/anthropic/v1${path}`, {
-        method: body === undefined ? "GET" : "POST",
+        method: "POST",
         headers: { "x-api-key": apiKey, "content-type": "application/json" },
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        body: JSON.stringify(body),
       });
       assert.equal(res.status, 200, `${path}: ${res.status}`);
-      return { json: (await res.json()) as Record<string, unknown>, headers: res.headers };
+      return (await res.json()) as { id: string };
     };
-    /** The session agent's repo is provisioned by the prewarm itself; null when nothing booted. */
-    const sessionLineage = async (apiKey: string, sessionId: string): Promise<string | null> => {
-      const agent = (await (await fetch(`${workerUrl}/v2/agents/cma_${sessionId}`, {
-        headers: { authorization: `Bearer ${apiKey}` },
-      })).json()) as { repoId?: string | null };
-      if (!agent.repoId) return null;
-      const repo = (await (await fetch(`${workerUrl}/v2/repos/${agent.repoId}`, {
-        headers: { authorization: `Bearer ${apiKey}` },
-      })).json()) as { lineage: string };
-      return repo.lineage;
-    };
-    const bash = { type: "agent_toolset_20260401" };
-    const readOnly = { type: "agent_toolset_20260401", default_config: { enabled: false }, configs: [{ name: "read", enabled: true }] };
-
-    const funded = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "cf-cma-prewarm", initialCreditsUsd: 50 });
-    const env = (await cma(funded.apiKey, "/environments", { name: "e", config: { type: "cloud" } })).json;
-    const coder = (await cma(funded.apiKey, "/agents", { name: "coder", model: "mock/echo", tools: [bash] })).json;
-    const t0 = Date.now();
-    const created = await cma(funded.apiKey, "/sessions", { agent: coder.id, environment_id: env.id });
-    const session = created.json;
-    assert.equal(session.status, "idle");
-    assert.match(created.headers.get("server-timing") ?? "", /^authorize;dur=\d+, prepare;dur=\d+, init;dur=\d+$/);
-
-    // No event was sent: the VM boots from the session's creation alone.
-    let vms: VmRowView[] = [];
-    const deadline = Date.now() + 10_000;
-    while (Date.now() < deadline) {
-      const lineage = await sessionLineage(funded.apiKey, session.id as string);
-      vms = lineage ? await adminVms(lineage) : [];
-      if (vms.some((v) => v.state === "running")) break;
-      await sleep(50);
-    }
-    const warm = vms.find((v) => v.state === "running");
-    assert.ok(warm, `session prewarm booted no VM: ${JSON.stringify(vms)}`);
-    console.log(`cma prewarm: VM running ${Date.now() - t0} ms after the session request`);
-    assert.equal(vms.length, 1);
-
-    // A session whose toolset has no bash boots nothing (and provisions no repo).
-    const reader = (await cma(funded.apiKey, "/agents", { name: "reader", model: "mock/echo", tools: [readOnly] })).json;
-    const plain = (await cma(funded.apiKey, "/sessions", { agent: reader.id, environment_id: env.id })).json;
+    const env = await cma("/environments", { name: "e", config: { type: "cloud" } });
+    const agent = await cma("/agents", { name: "coder", model: "mock/echo", tools: [{ type: "agent_toolset_20260401" }] });
+    const session = await cma("/sessions", { agent: agent.id, environment_id: env.id });
     await sleep(1_000);
-    assert.equal(await sessionLineage(funded.apiKey, plain.id as string), null);
+    const sessionAgent = (await (await fetch(`${workerUrl}/v2/agents/cma_${session.id}`, {
+      headers: { authorization: `Bearer ${apiKey}` },
+    })).json()) as { repoId?: string | null };
+    assert.ok(!sessionAgent.repoId, "no repo was provisioned, so no VM booted");
 
-    // A tenant with no balance and no BYOK key gets the session but no VM.
-    const broke = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "cf-cma-prewarm-broke", initialCreditsUsd: 0 });
-    const brokeEnv = (await cma(broke.apiKey, "/environments", { name: "e", config: { type: "cloud" } })).json;
-    const brokeAgent = (await cma(broke.apiKey, "/agents", { name: "coder", model: "mock/echo", tools: [bash] })).json;
-    const brokeSession = (await cma(broke.apiKey, "/sessions", { agent: brokeAgent.id, environment_id: brokeEnv.id })).json;
-    await sleep(1_000);
-    assert.equal(await sessionLineage(broke.apiKey, brokeSession.id as string), null);
+    await camel.close();
   });
 
   it("acks collected deltas only after committing, and commits a change set wider than one chunk", async () => {

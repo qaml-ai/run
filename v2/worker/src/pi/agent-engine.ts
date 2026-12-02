@@ -53,7 +53,7 @@ import { createBrowserSessionManager, type BrowserSessionManager } from "../brow
 import type { SessionBill } from "../browser-session/manager.ts";
 import type { SessionUsageIdentity } from "../browser-session/store.ts";
 import { createCodemodeAttachmentsExtension, sqlAttachmentStore } from "./codemode-attachments.ts";
-import { CamelFsClient, defaultVmIdleTimeoutS, normalizeRepoPath, vmPrewarmEnabled } from "../camelfs.ts";
+import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
 import { assertWorkspaceWritable, isRestricted } from "../lib/workspace-access.ts";
 import { randomId } from "../crypto.ts";
 import { imageHeader } from "../lib/image-header.ts";
@@ -99,7 +99,6 @@ import { readRunOutcome, recordOutcomeEvaluation } from "./run-outcome.ts";
 import { closeRunAgentSegmentSql, deliverDueSettlements, enqueueSettlement, reconcileUnsettledRuns, readRunBilling, type OwedSettlement } from "./settlement-outbox.ts";
 import { callWebhookTool, createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
 import { urlHostAllowed } from "../lib/network-policy.ts";
-import { assertSandboxPolicyConfirmed, sandboxPolicyKey, sandboxPolicyKeys } from "../lib/sandbox-policy.ts";
 import { readySandboxEnvironment } from "../camelfs/environments.ts";
 import type { VmEnvironment } from "../camelfs/container-do.ts";
 
@@ -483,10 +482,6 @@ export class PiAgentEngine {
   private readonly tmpEntries = new Map<string, TmpScratchEntry>();
   private readonly activeBillingWork = new Set<Promise<unknown>>();
   private resolvedSkillsCache: { key: string; skills: SkillRecord[]; expiresAt: number } | null = null;
-  /** A workspace VM boot started at run start (`prewarmVm`), awaited by the first bash command. Never rejects. */
-  private vmPrewarm: Promise<void> | null = null;
-  /** When this agent's VM was last known warm (a prewarm finished or a command ran). */
-  private vmWarmAt = 0;
   private blockedImagesCache: Set<string> | null = null;
 
   private getBlockedImagesStore(): BlockedImagesStore {
@@ -918,35 +913,12 @@ export class PiAgentEngine {
         if (Number.isFinite(billableMs) && billableMs > 0) {
           opts?.onBillableMs?.(billableMs);
         }
-        this.vmWarmAt = Date.now();
         const pending = this.recordVmBillableMs(billableMs, opts?.standaloneByok, opts?.standaloneModel);
         this.host.ctx.waitUntil(pending);
         opts?.onStandaloneSettlement?.(pending);
       },
       onVmExecStart: (timeoutS) => this.renewConcurrencySlotForCommand(timeoutS),
-      awaitVmPrewarm: () => this.vmPrewarm ?? Promise.resolve(),
     });
-  }
-
-  /**
-   * The prewarm of `prewarmVm`, started before any run (`AgentDO.prewarmWorkspace`): when a Managed Agents session is
-   * created, its first message usually follows within a second, and a container cold start takes 2–12 s, of which a
-   * run-start prewarm only hides the first model call (about 1.1 s for Sonnet). Outside a run nothing has checked the
-   * tenant's balance yet, so this checks VM-compute credits first: a session alone never boots a VM for a tenant that
-   * could not run one. The boot itself still goes through the lineage's abuse admission. Never throws.
-   */
-  async prewarmWorkspace(cfg: AgentConfig): Promise<{ started: boolean; reason?: string }> {
-    if (!(cfg.builtins ?? []).includes("bash")) return { started: false, reason: "no_bash" };
-    if (!vmPrewarmEnabled(this.host.env)) return { started: false, reason: "disabled" };
-    if (this.vmPrewarm || this.vmRecentlyWarm()) return { started: false, reason: "warm" };
-    try {
-      await this.assertVmComputeCredits(cfg);
-    } catch (err) {
-      return { started: false, reason: extractApiError(err)?.code ?? "credit_check_failed" };
-    }
-    if (this.vmPrewarm || this.vmRecentlyWarm()) return { started: false, reason: "warm" };
-    this.prewarmVm(cfg);
-    return { started: this.vmPrewarm !== null };
   }
 
   /** The ready environment of this agent's `sandbox` (null: none, the bare image); see readySandboxEnvironment. */
@@ -954,77 +926,6 @@ export class PiAgentEngine {
     const cfg = this.host.getConfig();
     if (!cfg.sandbox) return null;
     return readySandboxEnvironment(this.host.env, cfg.tenantId, cfg.sandbox, cfg.network, waitMs);
-  }
-
-  /** Within an idle timeout of the last boot or command the VM is still up (the reaper counts from then). */
-  private vmRecentlyWarm(): boolean {
-    return Date.now() - this.vmWarmAt < defaultVmIdleTimeoutS(this.host.env) * 1000;
-  }
-
-  /**
-   * Boots this agent's workspace VM in parallel with a run's first model call, so the first bash command finds it
-   * running instead of paying the container cold start (2–15 s in production). Only for agents with the `bash`
-   * builtin, at most one boot in flight, and once per idle period: not again until an idle timeout has passed since
-   * the last prewarm or command, so a run that never uses bash does not keep a VM alive. Fire-and-forget: a failure is logged and the first command boots as before.
-   *
-   * MONEY: booting is not billed VM time. VM time is billed per command (`billableMs` of each exec); a prewarmed VM
-   * that is never used is reaped after `CAMELFS_VM_IDLE_TIMEOUT_S` at the platform's cost. `CAMELFS_PREWARM=off`
-   * turns it off (`vmPrewarmEnabled`).
-   */
-  private prewarmVm(cfg: AgentConfig): void {
-    if (!(cfg.builtins ?? []).includes("bash") || !vmPrewarmEnabled(this.host.env)) return;
-    if (this.vmPrewarm) return;
-    if (this.vmRecentlyWarm()) return;
-    const startedAt = Date.now();
-    const work = (async () => {
-      const { lineage, branch } = await this.host.ensureAgentRepository();
-      // A prewarm never waits for an environment's build: a pending one fails this prewarm and the command waits.
-      const environment = await this.resolveSandboxEnvironment(0);
-      const repoReadyAt = Date.now();
-      const booted = await new CamelFsClient(this.host.env, cfg.tenantId).ensureVm({
-        lineage,
-        ref: branch,
-        holder: cfg.id,
-        leaseS: 600,
-        ...(cfg.network ? { network: cfg.network } : {}),
-        ...(isRestricted(cfg.workspace) ? { access: cfg.workspace } : {}),
-        ...(environment ? { environment } : {}),
-      });
-      const policy = sandboxPolicyKeys(cfg.network, isRestricted(cfg.workspace) ? cfg.workspace : undefined, environment?.envKey);
-      assertSandboxPolicyConfirmed("the workspace VM", policy, booted);
-      this.host.ctx.storage.sql.exec(
-        `INSERT INTO vm_session (branch, vm_id, lease_expires_at, policy_key)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(branch) DO UPDATE SET vm_id = excluded.vm_id, lease_expires_at = excluded.lease_expires_at, policy_key = excluded.policy_key`,
-        branch,
-        booted.vmId,
-        booted.leaseExpiresAt,
-        sandboxPolicyKey(policy),
-      );
-      void this.host.scheduleNextAlarm().catch((error) => console.error("scheduleNextAlarm failed", error));
-      this.vmWarmAt = Date.now();
-      console.log(JSON.stringify({
-        event: "camelfs_vm_prewarm",
-        agentId: cfg.id,
-        vmId: booted.vmId,
-        reused: booted.reused ?? false,
-        repoMs: repoReadyAt - startedAt,
-        bootMs: this.vmWarmAt - repoReadyAt,
-        totalMs: this.vmWarmAt - startedAt,
-      }));
-    })()
-      .catch((err: unknown) => {
-        console.warn(JSON.stringify({
-          event: "camelfs_vm_prewarm_failed",
-          agentId: cfg.id,
-          error: err instanceof Error ? err.message.slice(0, 300) : String(err).slice(0, 300),
-        }));
-      })
-      .finally(() => {
-        if (this.vmPrewarm === work) this.vmPrewarm = null;
-      });
-    this.vmPrewarm = work;
-    this.host.ctx.waitUntil(work);
   }
 
   /**
@@ -3802,8 +3703,6 @@ export class PiAgentEngine {
         return true;
       });
       if (!started) return failImmediately("cancelled", "Run stopped before Pi accepted the prompt");
-      // The workspace VM boots while the model thinks about the prompt.
-      this.prewarmVm(cfg);
       this.provisionRepoEarly(cfg);
 
       if (this.host.hasEventSubscribers()) {

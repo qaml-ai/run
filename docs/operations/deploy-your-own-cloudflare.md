@@ -289,11 +289,6 @@ All in the example configs; you only change resource names.
 | `CAMELFS_BACKEND` | `cloudflare` when the camelFS DO and bucket are bound and `CAMELFS_URL` is unset | `cloudflare` (native, this guide) or `http` (an external camelfsd). Set it explicitly |
 | `CAMELFS_CONTAINER_INSTANCE` | `standard-1` | The Containers instance type of a workspace |
 | `CAMELFS_VM_IDLE_TIMEOUT_S` | `60` | Idle seconds before a workspace container is stopped |
-| `CAMELFS_PREWARM` | `on` | `off` stops booting a `bash` agent's workspace ahead of its first command (at run start, and when a Managed Agents session is created). Turn it off once the warm pool covers boots (`v2/docs/WARM_SANDBOXES.md`) |
-| `CAMELFS_VM_PREWARM` | on | The older switch: `off` turns both prewarms off |
-| `WARM_POOL_SIZE` | `2` | Started, never-mounted workspace containers kept ready, so a workspace boot is only a mount. `0` off, at most 20. They run, and bill, while idle (about $0.038 an hour each on `standard-1`) |
-| `CAMELFS_WARM_POOL_LOCATION` | none | A Durable Object location hint for the warm pool (e.g. `wnam`) |
-| `CAMELFS_VM_KEEPWARM_S` | `0` | Seconds an idle workspace stays paused (its processes stopped, its shell kept) after `CAMELFS_VM_IDLE_TIMEOUT_S` before it stops. At most 540 |
 | `CAMELFS_URL` | `http://127.0.0.1:8790` | An external camelfsd, with `CAMELFS_BACKEND=http` (self-hosting) |
 | `AGENTCORE_COMPAT_ENABLED` | on | `false`, `0`, `off` or `no` answers 404 on the AgentCore routes |
 | `V1_MIGRATION` | `off` | camelAI's own v1 account claims (`claim`). Leave it `off` |
@@ -396,7 +391,7 @@ An agent's `workspace` policy needs no setting, secret or binding of its own. It
 `cloudflare`: an external camelfsd fails read-only commands with `501 workspace_read_only_unsupported`. The workspace
 daemon applies it at mount, so the container image must be the one built from this release's
 `camelfsd/Dockerfile.cf-container` (daemon protocol 4). The Worker replaces a container on an older daemon before
-mounting on it, pooled ones included. Like network policies, every component confirms the policy it applied, and a
+mounting on it. Like network policies, every component confirms the policy it applied, and a
 boot without that confirmation fails with `503 sandbox_policy_unconfirmed` (expected only during a rollout).
 
 ### Sign-up and abuse controls
@@ -516,8 +511,7 @@ pages for current rates.
 
 - **Idle**: the Workers Paid plan, plus storage: R2 (media, camelFS blobs) and Durable Object SQLite. No container
   runs while no workspace is in use: a workspace stops `CAMELFS_VM_IDLE_TIMEOUT_S` (60) seconds after its last
-  command, or `CAMELFS_VM_KEEPWARM_S` more seconds paused. The warm pool (`WARM_POOL_SIZE`, default 2) keeps that many
-  containers running all the time; set it to `0` for no idle cost.
+  command.
 - **Running**: Workers requests and CPU, Durable Object requests and duration, and Containers while a workspace runs,
   billed for the instance type's memory, CPU and disk (`standard-1` by default; `CAMELFS_CONTAINER_INSTANCE` picks
   another).
