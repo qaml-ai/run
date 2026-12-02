@@ -468,7 +468,12 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   assert.equal(listToolsRes.status, 200);
   const listedTools = (await readMcpResponse(listToolsRes)).resultMsg?.result?.tools as Array<{
     name: string;
+    inputSchema: { properties: Record<string, { description?: string }> };
   }>;
+  for (const name of ["upsert_definition", "upsert_agent", "configure_agent"]) {
+    assert.equal(listedTools.find(tool => tool.name === name)?.inputSchema.properties.idleTtlSeconds?.description,
+      "Accepted for compatibility; has no effect. Idle agents are never expired");
+  }
   const toolNames = new Set(listedTools.map((tool) => tool.name));
   for (const expected of [
     "whoami",

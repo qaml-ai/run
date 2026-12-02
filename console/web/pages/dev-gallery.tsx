@@ -316,8 +316,8 @@ function ChoiceSection() {
             <label className="flex items-center gap-2 text-[13px]"><Checkbox disabled defaultChecked />Locked</label>
           </div>
           <Caption><span className="mt-6 block">Radio group</span></Caption>
-          <RadioGroup defaultValue="day" aria-label="Sleep after">
-            {[["hour", "1 hour"], ["day", "1 day"], ["week", "7 days"]].map(([value, label]) => (
+          <RadioGroup defaultValue="30" aria-label="Usage range">
+            {[["7", "7 days"], ["30", "30 days"], ["90", "90 days"]].map(([value, label]) => (
               <label key={value} className="flex items-center gap-2 text-[13px]"><RadioGroupItem value={value} />{label}</label>
             ))}
           </RadioGroup>

@@ -15,6 +15,8 @@ const unshown = {
   skills: ["triage"],
   tools: [{ name: "lookup", url: "https://example.com/lookup", headers: { "X-Workspace": "support" } }],
   dreaming: { enabled: true, idleSeconds: 600 },
+  // Accepted for compatibility and inert: the form doesn't show it, so saving keeps it as it was.
+  idleTtlSeconds: 3600,
 };
 const fresh = { ...listed, config: { ...listed.config, ...unshown, model: undefined, modelNeedsChoosing: "legacy-model" } };
 
@@ -64,6 +66,13 @@ it("omits cleared fields and keeps the migration marker when saving without a mo
   expect(JSON.parse(String(requests[1].body))).toEqual({
     instructions: "Original", builtins: ["files"], modelNeedsChoosing: "legacy-model", ...unshown,
   });
+});
+
+it("has no Sleep after field: idleTtlSeconds does nothing", async () => {
+  await editDefinition();
+  fireEvent.click(screen.getByRole("button", { name: /^Advanced/ }));
+  expect(screen.getByRole("button", { name: /^Advanced/ }).textContent).toMatch(/· spend limit, model key set, MCP servers$/);
+  expect(screen.queryByLabelText("Sleep after")).toBeNull();
 });
 
 it("shows the lookup error and skips the PUT if the definition was deleted", async () => {

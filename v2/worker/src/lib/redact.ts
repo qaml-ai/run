@@ -2,10 +2,14 @@
 // secrets: a read returns each header name with the value "***", and secret-named fields are masked the same way.
 // URLs keep their shape but lose userinfo and credential-looking query values (`?api_key=…`).
 
+import type { TenantDO } from "../tenant-do.ts";
+import { ApiError, type AgentUpsertInput } from "../types.ts";
+
 const SECRET_KEY_RE = /^(token|agentToken|sealedToken|apiKey|secret|password|authorization)$/i;
+export const REDACTED = "***";
 
 function redactHeaderRecord(headers: Record<string, unknown>): Record<string, string> {
-  return Object.fromEntries(Object.keys(headers).map((k) => [k, "***"]));
+  return Object.fromEntries(Object.keys(headers).map((k) => [k, REDACTED]));
 }
 
 export function redactSecretObject(value: unknown): unknown {
@@ -18,7 +22,7 @@ export function redactSecretObject(value: unknown): unknown {
     } else if (key === "headers" && item && typeof item === "object" && !Array.isArray(item)) {
       out[key] = redactHeaderRecord(item as Record<string, unknown>);
     } else if (SECRET_KEY_RE.test(key)) {
-      out[key] = "***";
+      out[key] = REDACTED;
     } else {
       out[key] = redactSecretObject(item);
     }
@@ -26,26 +30,35 @@ export function redactSecretObject(value: unknown): unknown {
   return out;
 }
 
-export function redactAgentConfigFields<T extends Record<string, unknown>>(obj: T): T {
-  const copy: Record<string, unknown> = { ...obj };
+export function redactAgentConfigFields<T extends {
+  agentToken?: unknown;
+  sealedToken?: unknown;
+  mcpServers?: unknown;
+  tools?: unknown;
+}>(obj: T): T {
+  const copy = { ...obj };
   delete copy.agentToken;
   delete copy.sealedToken;
   if (Array.isArray(copy.mcpServers)) copy.mcpServers = copy.mcpServers.map((s) => redactSecretObject(s));
   if (Array.isArray(copy.tools)) copy.tools = copy.tools.map((t) => redactSecretObject(t));
-  return copy as T;
+  return copy;
 }
 
-export function redactDefinition<T extends { config: Record<string, unknown> }>(def: T): T {
+export function redactDefinition<T extends { config: AgentUpsertInput }>(def: T): T {
   return { ...def, config: redactAgentConfigFields(def.config) };
 }
 
 /** Query parameters whose values are credentials in MCP URLs people paste (`?api_key=…`, `?token=…`). */
 const SECRET_PARAM_RE = /(^|[_.-])(key|apikey|token|secret|password|passwd|pwd|auth|authorization|signature|sig|credential|credentials|code|session)s?$/i;
-export const REDACTED = "***";
 
 /** An MCP URL as reads return it: credential-looking query values and any userinfo masked. */
 export function redactUrl(raw: unknown): unknown {
   if (typeof raw !== "string") return raw;
+  return maskUrl(raw, false);
+}
+
+// A previously saved placeholder cannot supply the credential for a new write.
+function maskUrl(raw: string, requireSavedValues: boolean): string | undefined {
   let u: URL;
   try {
     u = new URL(raw);
@@ -54,16 +67,122 @@ export function redactUrl(raw: unknown): unknown {
   }
   let changed = false;
   if (u.username || u.password) {
+    if (requireSavedValues && (u.username === REDACTED || u.password === REDACTED)) return undefined;
     u.username = REDACTED;
     u.password = "";
     changed = true;
   }
   for (const k of [...new Set(u.searchParams.keys())]) {
     if (SECRET_PARAM_RE.test(k) || /^(apikey|api_key|access_token|key|token)$/i.test(k)) {
+      if (requireSavedValues && u.searchParams.getAll(k).includes(REDACTED)) return undefined;
       u.searchParams.set(k, REDACTED);
       changed = true;
     }
   }
   return changed ? u.toString().replace(/%2A%2A%2A/g, REDACTED) : raw;
+}
+
+function savedValueAt(value: unknown, path: (string | number)[]): unknown {
+  for (const key of path) {
+    if (!value || typeof value !== "object" || Array.isArray(value) !== (typeof key === "number") || !Object.hasOwn(value, key)) {
+      return undefined;
+    }
+    value = (value as Record<string, unknown>)[key];
+  }
+  return value;
+}
+
+function urlOrigin(url: unknown): string | null {
+  if (typeof url !== "string") return null;
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Restore only placeholders present in the submitted items, using sources in priority order. A saved value is kept
+ * only for an item of the same name whose URL keeps the saved URL's origin, so a write can't send a hidden secret to
+ * another host; a name used twice in the config or in a source matches nothing.
+ */
+export function restoreRedactedSecrets(
+  incoming: AgentUpsertInput,
+  sources: ReadonlyArray<AgentUpsertInput | null | undefined>,
+): AgentUpsertInput {
+  const errors: string[] = [];
+  const named = (items: unknown, name: string) =>
+    Array.isArray(items) ? items.filter(candidate => candidate?.name === name) : [];
+  function restoreItem<T extends { name: string; url?: string }>(item: T, field: "mcpServers" | "tools"): T {
+    let ambiguous = named(incoming[field], item?.name).length > 1;
+    let movedHost = false;
+    const matches = sources.map(source => {
+      const same = named(source?.[field], item?.name);
+      if (same.length > 1) ambiguous = true;
+      if (ambiguous || same.length !== 1) return undefined;
+      if (urlOrigin(same[0].url) !== urlOrigin(item.url)) {
+        movedHost = true;
+        return undefined;
+      }
+      return same[0];
+    });
+
+    function walk(value: unknown, path: (string | number)[]): unknown {
+      if (Array.isArray(value)) return value.map((entry, i) => walk(entry, [...path, i]));
+      if (value && typeof value === "object") {
+        return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, walk(entry, [...path, key])]));
+      }
+      const key = path.at(-1);
+      const isHeader = path.at(-2) === "headers" && typeof key === "string";
+      const isMaskedUrl = !isHeader && key === "url" && typeof value === "string" && value.includes(REDACTED);
+      if (!isMaskedUrl && value !== REDACTED) return value;
+
+      for (const match of matches) {
+        const saved = savedValueAt(match, path);
+        if (saved === undefined || saved === REDACTED) continue;
+        if (!isMaskedUrl || (typeof saved === "string" && maskUrl(saved, true) === value)) return saved;
+      }
+      const label = `${field === "mcpServers" ? "MCP server" : "Tool"} "${item.name}"`;
+      if (ambiguous) {
+        errors.push(`${label}: more than one has this name, so its saved values can't be matched. Give each its own name, or enter the values again.`);
+      } else if (movedHost && !matches.some(Boolean)) {
+        errors.push(`${label}: its URL now points to another host, so its saved values can't be kept. Enter them again.`);
+      } else if (isMaskedUrl) {
+        errors.push(`${label}: its URL has "***" in it, which stands for a saved value, but it doesn't match the saved URL. Enter the URL again.`);
+      } else {
+        const location = isHeader ? `header "${key}"` : `"${path.join(".")}"`;
+        errors.push(`${label}: ${location} is "***", which stands for a saved value, but there is no saved value to keep. Enter the value again.`);
+      }
+      return value;
+    }
+    return walk(item, []) as T;
+  }
+
+  const result = { ...incoming };
+  if (Array.isArray(incoming.mcpServers)) result.mcpServers = incoming.mcpServers.map(item => restoreItem(item, "mcpServers"));
+  if (Array.isArray(incoming.tools)) result.tools = incoming.tools.map(item => restoreItem(item, "tools"));
+  if (errors.length) {
+    const suffix = errors.length > 1 ? ` (${errors.length - 1} more like it)` : "";
+    throw new ApiError(400, "redacted_value_unmatched", errors[0] + suffix);
+  }
+  return result;
+}
+
+export async function restoreDefinitionForWrite(
+  tenant: Pick<TenantDO, "getDefinition">,
+  slug: string,
+  incoming: AgentUpsertInput,
+  secretsFrom?: string,
+): Promise<AgentUpsertInput> {
+  if (!JSON.stringify([incoming.mcpServers, incoming.tools]).includes(REDACTED)) return incoming;
+  // Separate RPCs work with older TenantDOs. A concurrent write can restore a prior saved value, never a placeholder.
+  const [current, source] = await Promise.all([
+    tenant.getDefinition(slug),
+    secretsFrom === undefined ? null : tenant.getDefinition(secretsFrom),
+  ]);
+  if (secretsFrom !== undefined && !source) {
+    throw new ApiError(404, "definition_not_found", `Definition '${secretsFrom}' (secretsFrom) not found`);
+  }
+  return restoreRedactedSecrets(incoming, [current?.config, source?.config]);
 }
 

@@ -158,7 +158,6 @@ name an API term when someone needs it. En dash "–" for an empty value.
 | vm time, sandbox time, agent time | **Running time** ("agents at work"), the last row of any model list, under a rule |
 | responses | **Model calls** |
 | compact, reset context, abort, fork | **Summarize history, Clear conversation, Stop run, Duplicate** |
-| idle TTL | **Sleep after** |
 | usage tier | **Plan** |
 | concurrency | **Running at once** ("2 of 10") |
 | balance | **Credit** |

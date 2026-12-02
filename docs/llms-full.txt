@@ -375,7 +375,16 @@ Standard error envelope:
 - `POST /v2/billing/credits` (admin/topup): `{ amountUsd, refId, note? }` -> `{ balanceUsd }`
 - `POST /v2/billing/checkout` (tenant authentication): `{ amountUsd }` -> `{ url }`. Buys $5–$1,000 in whole cents, plus a 5.5% fee rounded to cents. Redirect to Stripe's returned Checkout URL; only the paid webhook adds credit.
 - `POST /v2/billing/stripe/webhook` (Stripe signature authentication): receives paid Checkout/PaymentIntent events, refunds and lost disputes. Purchase credit is idempotent by PaymentIntent. See [v2 billing setup](https://github.com/qaml-ai/run/blob/main/docs/operations/billing.md#v2-credit-purchases) for secrets and event subscriptions.
-- `PUT /v2/definitions/:slug` / `GET /v2/definitions` / `DELETE /v2/definitions/:slug`
+- `PUT /v2/definitions/:slug` / `GET /v2/definitions` / `GET /v2/definitions/:slug` / `DELETE /v2/definitions/:slug`
+  - MCP server and webhook tool `headers` are write-only, as on agents. Reads and the `PUT` echo return each header
+    value as `***`, mask credential-looking URL parts (`?api_key=***`, userinfo) and secret-named fields.
+  - A `PUT` may send a `***` back: it keeps the saved value at the same place in the server or tool with the same
+    `name`, as long as its URL stays on the saved URL's host (scheme, host and port), and a URL equal to the masked
+    saved URL keeps the saved URL. So read, edit, write keeps credentials, and a saved value is never sent to another
+    host. `?secretsFrom=<slug>` fills placeholders the definition itself can't from another definition of the account
+    (a copy saved under a new slug), under the same rules. A `***` with nothing to keep (a new or renamed item, a new
+    host, a name used twice, or a value that was itself saved as `***`) is `400 redacted_value_unmatched`, and nothing
+    is saved. When a placeholder needs it, a `secretsFrom` that names no definition is `404 definition_not_found`.
 
 ### Domain Skills (`/v2/skills`)
 Tenant-scoped progressive-disclosure skills stored in `TenantDO` SQLite. Slugs follow `^[a-z0-9][a-z0-9/_-]{0,127}$` (supports flat slugs like `sql-storage` and slash-namespaced slugs like `camel-bots/sql-storage`; no `..`, no leading/trailing `/`). Each skill is capped at 512 KiB total across `markdown` (`SKILL.md`) and up to 50 relative reference files in `files`.
@@ -425,6 +434,9 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
   }
   ```
   Returns `{ id, key, agentToken, repoId, branch, model, created: boolean }`.
+  - `idleTtlSeconds` (agents and definitions) is accepted and stored for compatibility with v1 clients, and has no
+    effect: v2 never expires or deletes an idle agent. An idle agent costs nothing: its Durable Object hibernates, and
+    its workspace container stops after `CAMELFS_VM_IDLE_TIMEOUT_S` (60 seconds by default).
   - `browser: { provider: "cloudflare", engine?: "kitesurf" | "chromium" } | { provider: "cdp" }` (or `null` to
     clear) says where the `browser_*` tools run. The default is Cloudflare Browser Run with Kitesurf (a deployment
     can change its default with `BROWSER_DEFAULT_ENGINE`; production sets `kitesurf`); `engine` sets this agent's default, and a tool call's

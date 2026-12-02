@@ -1,6 +1,6 @@
 import { requestsDefaultModel } from "./starter-credit.ts";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { redactAgentConfigFields, redactDefinition } from "./lib/redact.ts";
+import { redactAgentConfigFields, redactDefinition, restoreDefinitionForWrite } from "./lib/redact.ts";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
@@ -1219,14 +1219,7 @@ function createTenantMcpServer(
     readAnn,
     async () => {
       const defs = await tenantStub.listDefinitions();
-      return {
-        definitions: defs.map((d) =>
-          redactDefinition({
-            ...d,
-            config: (d.config ?? {}) as unknown as Record<string, unknown>,
-          }),
-        ),
-      };
+      return { definitions: defs.map(redactDefinition) };
     },
     { scope: "definitions:read" },
   );
@@ -1250,10 +1243,7 @@ function createTenantMcpServer(
       if (!def) {
         throw new ApiError(404, "not_found", `Definition '${target}' not found`);
       }
-      return redactDefinition({
-        ...def,
-        config: (def.config ?? {}) as unknown as Record<string, unknown>,
-      });
+      return redactDefinition(def);
     },
     { scope: "definitions:read" },
   );
@@ -1261,7 +1251,7 @@ function createTenantMcpServer(
   register(
     "upsert_definition",
     "Upsert definition",
-    "Create or update a reusable agent definition by slug.",
+    "Create or update a reusable agent definition by slug. Header values read back as \"***\"; sending \"***\" back keeps the saved value (same server or tool name and host).",
     {
       slug: z.string().min(1).max(80).describe("Definition slug identifier"),
       model: z.string().optional().describe("Model ID from list_models"),
@@ -1278,7 +1268,7 @@ function createTenantMcpServer(
         .optional()
         .describe("Warm-cache idle alarm compaction settings (or null to disable)"),
       spendLimitUsd: z.number().min(0).optional().describe("Maximum USD spend per agent"),
-      idleTtlSeconds: z.number().int().min(0).optional().describe("Idle TTL in seconds"),
+      idleTtlSeconds: z.number().int().min(0).optional().describe("Accepted for compatibility; has no effect. Idle agents are never expired"),
       repoId: z.string().nullable().optional().describe("Default CamelFS repo ID"),
       branch: z.string().optional().describe("Default CamelFS branch"),
       keyScope: z.string().nullable().optional().describe("Optional BYOK key scope"),
@@ -1291,11 +1281,10 @@ function createTenantMcpServer(
       if (cleaned.skills !== undefined) {
         cleaned.skills = normalizeSkillSelectors(cleaned.skills);
       }
-      const saved = await tenantStub.upsertDefinition(slug.trim(), cleaned);
-      return redactDefinition({
-        ...saved,
-        config: (saved.config ?? {}) as unknown as Record<string, unknown>,
-      });
+      const target = slug.trim();
+      const restored = await restoreDefinitionForWrite(tenantStub, target, cleaned);
+      const saved = await tenantStub.upsertDefinition(target, restored);
+      return redactDefinition(saved);
     },
     { scope: "definitions:write" },
   );
@@ -1535,7 +1524,7 @@ function createTenantMcpServer(
       repoId: z.string().nullable().optional().describe("CamelFS repository ID to attach"),
       branch: z.string().optional().describe("CamelFS branch ref"),
       spendLimitUsd: z.number().min(0).optional().describe("Spend limit in USD"),
-      idleTtlSeconds: z.number().int().min(0).optional(),
+      idleTtlSeconds: z.number().int().min(0).optional().describe("Accepted for compatibility; has no effect. Idle agents are never expired"),
       keyScope: z.string().nullable().optional().describe("Optional BYOK key scope"),
     },
     { ...destructiveAnn, idempotentHint: true },
@@ -1718,7 +1707,7 @@ function createTenantMcpServer(
       repoId: z.string().nullable().optional().describe("CamelFS repository ID to attach, or null to detach"),
       branch: z.string().min(1).optional().describe("CamelFS branch ref"),
       keyScope: z.string().nullable().optional().describe("Optional BYOK key scope"),
-      idleTtlSeconds: z.number().int().min(0).optional().describe("Idle TTL in seconds"),
+      idleTtlSeconds: z.number().int().min(0).optional().describe("Accepted for compatibility; has no effect. Idle agents are never expired"),
       tools: z.array(customToolSchema).optional().describe("Custom HTTP/webhook tools"),
       mcpServers: z.array(mcpServerSchema).optional().describe("External MCP servers to attach"),
       queue: queueConfigSchema.optional().describe("Queue mode configuration"),

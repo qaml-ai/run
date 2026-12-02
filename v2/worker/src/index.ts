@@ -1,6 +1,6 @@
 import { CREDENTIAL_PROVIDER_PREFIX, validateCredentialRecordUpsert } from "./browser-session/origin-credentials.ts";
 import { SVG_RENDER_LIMITS } from "../../svg-renderer/limits.ts";
-import { redactAgentConfigFields } from "./lib/redact.ts";
+import { redactAgentConfigFields, redactDefinition, restoreDefinitionForWrite } from "./lib/redact.ts";
 import {
   handleMediaDeleteRequest,
   handleMediaUploadRequest,
@@ -783,15 +783,17 @@ app.put("/v2/definitions/:slug", async (c) => {
       config.compactOnIdle = normalized;
     }
   }
-  const out = await getTenantStub(c.env, auth.tenantId).upsertDefinition(slug, config);
-  return c.json(out);
+  const tenant = getTenantStub(c.env, auth.tenantId);
+  const restored = await restoreDefinitionForWrite(tenant, slug, config, c.req.query("secretsFrom"));
+  const saved = await tenant.upsertDefinition(slug, restored);
+  return c.json(redactDefinition(saved));
 });
 
 app.get("/v2/definitions", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
   assertTenantScope(auth);
   const definitions = await getTenantStub(c.env, auth.tenantId).listDefinitions();
-  return c.json({ definitions });
+  return c.json({ definitions: definitions.map(redactDefinition) });
 });
 
 app.get("/v2/definitions/:slug", async (c) => {
@@ -802,7 +804,7 @@ app.get("/v2/definitions/:slug", async (c) => {
   if (!def) {
     throw new ApiError(404, "not_found", `Definition '${slug}' not found`);
   }
-  return c.json(def);
+  return c.json(redactDefinition(def));
 });
 
 app.delete("/v2/definitions/:slug", async (c) => {

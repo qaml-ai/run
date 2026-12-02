@@ -31,20 +31,21 @@ import { DEFAULT_TOOLS } from "@/lib/tools";
 import { cn } from "@/lib/utils";
 
 /** The config fields this form shows. Saving replaces them; every other field of the saved definition is kept. */
-const EDITED_FIELDS = ["model", "keyScope", "instructions", "builtins", "mcpServers", "spendLimitUsd", "idleTtlSeconds"] as const;
+const EDITED_FIELDS = ["model", "keyScope", "instructions", "builtins", "mcpServers", "spendLimitUsd"] as const;
 
-const HOUR = 3600;
-const DAY = 24 * HOUR;
-const SLEEP_PRESETS = [
-  { value: String(HOUR), label: "1 hour" },
-  { value: String(DAY), label: "1 day" },
-  { value: String(7 * DAY), label: "7 days" },
-  { value: "custom", label: "Custom" },
-];
+/** What reads return in place of a saved secret. Sent back unchanged, the API keeps the saved value. */
+const REDACTED = "***";
 
 // ---- MCP servers as editable rows
 
-interface HeaderRow { id: number; name: string; value: string }
+interface HeaderRow {
+  id: number;
+  name: string;
+  /** What the person typed; empty for a saved value they haven't replaced. */
+  value: string;
+  /** The name a hidden saved value is stored under. The API keeps it only while the header and its server keep their names. */
+  saved?: string;
+}
 interface ServerRow {
   id: number;
   name: string;
@@ -64,7 +65,8 @@ function serverRows(servers: McpServerSpec[] | undefined): ServerRow[] {
     id: rowId(),
     name: server.name ?? "",
     url: server.url ?? "",
-    headers: Object.entries(server.headers ?? {}).map(([name, value]) => ({ id: rowId(), name, value: String(value) })),
+    headers: Object.entries(server.headers ?? {}).map(([name, value]) =>
+      value === REDACTED ? { id: rowId(), name, value: "", saved: name } : { id: rowId(), name, value: String(value) }),
     allowTools: (server.allowTools ?? []).join(", "),
     original: server,
   }));
@@ -78,7 +80,7 @@ function rowsToServers(rows: ServerRow[], fresh?: McpServerSpec[]): McpServerSpe
   return rows.map(row => {
     const base = row.original ? fresh?.find(server => server.name === row.original!.name) ?? row.original : undefined;
     const { headers: _headers, allowTools: _allowTools, ...kept } = base ?? ({} as Partial<McpServerSpec>);
-    const headers = Object.fromEntries(row.headers.filter(h => h.name.trim()).map(h => [h.name.trim(), h.value]));
+    const headers = Object.fromEntries(row.headers.filter(h => h.name.trim()).map(h => [h.name.trim(), keepsSaved(h) ? REDACTED : h.value]));
     const allowTools = row.allowTools.split(/[\s,]+/).filter(Boolean);
     return {
       ...kept,
@@ -98,6 +100,35 @@ const isHttpUrl = (value: string) => /^https?:\/\/\S+$/i.test(value.trim());
  */
 export const isChannelTestAgent = (key: string) => /^ch_.+_console-test(?:_[0-9a-f]{10})?$/.test(key);
 
+/** A header left as its hidden saved value. */
+const keepsSaved = (header: HeaderRow) => header.saved !== undefined && header.value === "";
+
+const renamed = (row: ServerRow) => !!row.original && row.name.trim() !== row.original.name;
+
+function origin(url: string | undefined) {
+  try {
+    return url ? new URL(url.trim()).origin : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The API never sends a saved value to another host. */
+const movedHost = (row: ServerRow) => !!row.original && origin(row.url) !== origin(row.original.url);
+
+/**
+ * Saved values match by server and header name, on the same host, so a renamed or moved one has nothing to keep: its
+ * value must be typed again.
+ */
+const lostHeader = (row: ServerRow, header: HeaderRow) =>
+  keepsSaved(header) && !!header.name.trim() && (renamed(row) || movedHost(row) || header.name.trim() !== header.saved);
+
+/** A URL with a hidden part ("***") is kept only exactly as it was read, under the same server name. */
+const lostUrl = (row: ServerRow) => row.url.includes(REDACTED) && (renamed(row) || row.url.trim() !== row.original?.url);
+
+const rowInvalid = (row: ServerRow) =>
+  !row.name.trim() || !isHttpUrl(row.url) || lostUrl(row) || row.headers.some(header => lostHeader(row, header));
+
 /** Agents a person made, for "start from an agent": channel conversations (`ch_…`) are left out. */
 export const ownAgents = (agents: AgentSummary[] | undefined) => (agents ?? []).filter(agent => !agent.key.startsWith("ch_"));
 
@@ -115,7 +146,6 @@ export async function agentSetup(agentId: string): Promise<{ key: string; config
     builtins: agent.builtins ?? [],
     ...(agent.keyScope ? { keyScope: agent.keyScope } : {}),
     ...(typeof agent.spendLimitUsd === "number" ? { spendLimitUsd: agent.spendLimitUsd } : {}),
-    ...(typeof agent.idleTtlSeconds === "number" ? { idleTtlSeconds: agent.idleTtlSeconds } : {}),
     ...(agent.skills?.length ? { skills: agent.skills } : {}),
     ...(agent.dreaming?.enabled ? { dreaming: agent.dreaming } : {}),
   };
@@ -164,14 +194,6 @@ export function DefinitionSheet({
   // A new definition starts with the same tools as a new agent.
   const [builtins, setBuiltins] = useState<BuiltinSuite[]>(mode === "new" ? DEFAULT_TOOLS : cfg.builtins ?? []);
   const [spend, setSpend] = useState(cfg.spendLimitUsd !== undefined ? String(cfg.spendLimitUsd) : "");
-  const initialSleep = cfg.idleTtlSeconds;
-  const [sleep, setSleep] = useState(
-    initialSleep === undefined ? String(DAY) : SLEEP_PRESETS.some(p => p.value === String(initialSleep)) ? String(initialSleep) : "custom",
-  );
-  const [sleepMinutes, setSleepMinutes] = useState(
-    initialSleep !== undefined && !SLEEP_PRESETS.some(p => p.value === String(initialSleep)) ? String(Math.round(initialSleep / 60)) : "",
-  );
-  const [sleepTouched, setSleepTouched] = useState(false);
   const [keySet, setKeySet] = useState(cfg.keyScope ?? "");
   const [servers, setServers] = useState<ServerRow[]>(() => serverRows(cfg.mcpServers));
   const [serversTouched, setServersTouched] = useState(false);
@@ -193,14 +215,8 @@ export function DefinitionSheet({
   const conflict = mode === "edit" ? undefined : listed ?? (taken?.slug === name ? taken : undefined);
 
   const spendInvalid = spend.trim() !== "" && !(Number.isFinite(Number(spend)) && Number(spend) >= 0);
-  const minutesInvalid = sleep === "custom" && !(Number.isInteger(Number(sleepMinutes)) && Number(sleepMinutes) > 0);
-  const serversInvalid = serversTouched && servers.some(row => !row.name.trim() || !isHttpUrl(row.url));
-  const invalid = spendInvalid || minutesInvalid || serversInvalid;
-
-  function idleTtlSeconds(): number | undefined {
-    if (!sleepTouched) return initialSleep;
-    return sleep === "custom" ? Number(sleepMinutes) * 60 : Number(sleep);
-  }
+  const serversInvalid = serversTouched && servers.some(rowInvalid);
+  const invalid = spendInvalid || serversInvalid;
 
   /** Opening Advanced at the foot of a long form scrolls it up, so what opened is in view. */
   function openAdvanced(open: boolean) {
@@ -238,11 +254,6 @@ export function DefinitionSheet({
     setInstructions(config.instructions ?? "");
     setBuiltins(config.builtins ?? []);
     setSpend(config.spendLimitUsd !== undefined ? String(config.spendLimitUsd) : "");
-    const ttl = config.idleTtlSeconds;
-    const preset = ttl !== undefined && SLEEP_PRESETS.some(p => p.value === String(ttl));
-    setSleep(ttl === undefined ? String(DAY) : preset ? String(ttl) : "custom");
-    setSleepMinutes(ttl !== undefined && !preset ? String(Math.round(ttl / 60)) : "");
-    setSleepTouched(ttl !== undefined);
     setKeySet(config.keyScope ?? "");
     setServers(serverRows(config.mcpServers));
     setServersTouched(false);
@@ -261,7 +272,6 @@ export function DefinitionSheet({
       openAdvanced(true);
       return;
     }
-    const ttl = idleTtlSeconds();
     const fields = (freshServers?: McpServerSpec[]) => {
       const mcpServers = serversTouched ? rowsToServers(servers, freshServers) : undefined;
       return {
@@ -271,7 +281,6 @@ export function DefinitionSheet({
         builtins,
         ...(mcpServers?.length ? { mcpServers } : {}),
         ...(spend.trim() ? { spendLimitUsd: Number(spend) } : {}),
-        ...(ttl !== undefined ? { idleTtlSeconds: ttl } : {}),
       } as Record<string, unknown>;
     };
     setBusy(true);
@@ -298,7 +307,9 @@ export function DefinitionSheet({
           if (!(caught instanceof ApiError && caught.status === 404)) throw caught;
         }
       }
-      await api(path, { method: "PUT", body: config });
+      // A copy's hidden saved values ("***") are kept from the definition it copies.
+      const secretsFrom = mode === "copy" ? `?secretsFrom=${encodeURIComponent(source!.slug)}` : "";
+      await api(path + secretsFrom, { method: "PUT", body: config });
       onSaved();
       onClose();
     } catch (caught) {
@@ -403,7 +414,7 @@ export function DefinitionSheet({
               ref={advancedRef}
               open={advanced}
               onOpenChange={openAdvanced}
-              contents="spend limit, sleep after, model key set, MCP servers"
+              contents="spend limit, model key set, MCP servers"
               className="scroll-mt-5 border-t pt-4"
             >
               <div className="grid gap-5 sm:grid-cols-2">
@@ -426,59 +437,22 @@ export function DefinitionSheet({
                   </p>
                 </div>
                 <div className="grid content-start gap-2">
-                  <Label htmlFor="definition-sleep">Sleep after</Label>
-                  <div className="flex gap-2">
-                    <Select
-                      value={sleep}
-                      onValueChange={value => {
-                        setSleep(value);
-                        setSleepTouched(true);
-                      }}
-                    >
-                      <SelectTrigger id="definition-sleep" className="w-full min-w-0 flex-1"><SelectValue /></SelectTrigger>
-                      <SelectContent>
-                        {SLEEP_PRESETS.map(preset => <SelectItem key={preset.value} value={preset.value}>{preset.label}</SelectItem>)}
-                      </SelectContent>
-                    </Select>
-                    {sleep === "custom" && (
-                      <div className="relative w-28 shrink-0">
-                        <Input
-                          aria-label="Minutes"
-                          inputMode="numeric"
-                          placeholder="90"
-                          className="pr-10 font-mono"
-                          value={sleepMinutes}
-                          aria-invalid={minutesInvalid && (checked || sleepMinutes !== "") ? true : undefined}
-                          onChange={event => {
-                            setSleepMinutes(event.target.value);
-                            setSleepTouched(true);
-                          }}
-                        />
-                        <span aria-hidden="true" className="text-muted-foreground pointer-events-none absolute top-1/2 right-2.5 -translate-y-1/2 text-xs">min</span>
-                      </div>
-                    )}
+                  <div className="flex items-center gap-1">
+                    <Label htmlFor="definition-key-set" optional>Model key set</Label>
+                    <InfoTip label="About model key sets" docs="models-and-keys">
+                      Your own model keys can be saved in named sets on the Models page. Agents made from this definition use the set you name here, and its keys pay for their model calls.
+                    </InfoTip>
                   </div>
-                  <p className={cn("text-xs/4", minutesInvalid && (checked || sleepMinutes !== "") ? "text-destructive" : "text-muted-foreground")}>
-                    {minutesInvalid && (checked || sleepMinutes !== "") ? "Use a whole number of minutes." : "How long an agent waits after its last run. The default is 1 day."}
-                  </p>
+                  <Input
+                    id="definition-key-set"
+                    autoComplete="off"
+                    spellCheck={false}
+                    className="font-mono"
+                    value={keySet}
+                    onChange={event => setKeySet(event.target.value)}
+                  />
+                  <p className="text-muted-foreground text-xs/4">Leave it empty to use your account's model keys.</p>
                 </div>
-              </div>
-              <div className="grid gap-2">
-                <div className="flex items-center gap-1">
-                  <Label htmlFor="definition-key-set" optional>Model key set</Label>
-                  <InfoTip label="About model key sets" docs="models-and-keys">
-                    Your own model keys can be saved in named sets on the Models page. Agents made from this definition use the set you name here, and its keys pay for their model calls.
-                  </InfoTip>
-                </div>
-                <Input
-                  id="definition-key-set"
-                  autoComplete="off"
-                  spellCheck={false}
-                  className="font-mono"
-                  value={keySet}
-                  onChange={event => setKeySet(event.target.value)}
-                />
-                <p className="text-muted-foreground text-xs/4">Leave it empty to use your account's model keys.</p>
               </div>
               <McpServersField rows={servers} checked={checked || serversTouched} onChange={editServers} />
             </Advanced>
@@ -512,6 +486,10 @@ function McpServersField({ rows, checked, onChange }: {
       {rows.length === 0 && <p className="text-muted-foreground text-xs/4">Connect tools from another service, such as your own API or a code host.</p>}
       {rows.map((row, index) => {
         const missing = checked && (!row.name.trim() || !isHttpUrl(row.url));
+        const urlLost = checked && lostUrl(row);
+        const urlHidden = row.url.includes(REDACTED);
+        const savedHeaders = row.headers.some(header => header.saved !== undefined);
+        const headersLost = checked && row.headers.some(header => lostHeader(row, header));
         return (
           <div key={row.id} className="bg-card grid gap-3 border p-3">
             <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2">
@@ -539,7 +517,8 @@ function McpServersField({ rows, checked, onChange }: {
                     spellCheck={false}
                     className="font-mono"
                     value={row.url}
-                    aria-invalid={checked && !isHttpUrl(row.url) ? true : undefined}
+                    aria-invalid={(checked && !isHttpUrl(row.url)) || urlLost ? true : undefined}
+                    aria-describedby={urlHidden ? `mcp-${row.id}-url-help` : undefined}
                     onChange={event => update(row.id, { url: event.target.value })}
                   />
                 </div>
@@ -556,6 +535,17 @@ function McpServersField({ rows, checked, onChange }: {
               </Button>
             </div>
             {missing && <p role="alert" className="text-destructive -mt-1 text-xs/4">Add a name and a URL starting with https://, or remove this server.</p>}
+            {urlHidden && !missing && (
+              urlLost ? (
+                <p id={`mcp-${row.id}-url-help`} role="alert" className="text-destructive -mt-1 text-xs/4">
+                  Type the whole URL again. The hidden part can't be kept once the URL or the server name changes.
+                </p>
+              ) : (
+                <p id={`mcp-${row.id}-url-help`} className="text-muted-foreground -mt-1 text-xs/4">
+                  The part shown as *** is saved and hidden. Leave the URL as it is to keep it.
+                </p>
+              )
+            )}
             <div className="grid gap-1.5">
               <span className="text-xs/5 font-medium">Headers</span>
               {row.headers.map(header => (
@@ -572,10 +562,12 @@ function McpServersField({ rows, checked, onChange }: {
                   <Input
                     aria-label="Header value"
                     type="password"
-                    placeholder="Bearer …"
+                    placeholder={header.saved !== undefined ? "Saved, hidden" : "Bearer …"}
                     autoComplete="off"
                     className="font-mono"
                     value={header.value}
+                    aria-invalid={checked && lostHeader(row, header) ? true : undefined}
+                    aria-describedby={savedHeaders ? `mcp-${row.id}-headers-help` : undefined}
                     onChange={event => update(row.id, { headers: row.headers.map(h => (h.id === header.id ? { ...h, value: event.target.value } : h)) })}
                   />
                   <Button
@@ -590,6 +582,21 @@ function McpServersField({ rows, checked, onChange }: {
                   </Button>
                 </div>
               ))}
+              {savedHeaders && (
+                headersLost ? (
+                  <p id={`mcp-${row.id}-headers-help`} role="alert" className="text-destructive text-xs/4">
+                    {renamed(row)
+                      ? "A renamed server can't keep its saved header values. Type them again, or change the name back."
+                      : movedHost(row)
+                        ? "Saved header values aren't sent to a new host. Type them again, or change the URL back."
+                        : "A renamed header can't keep its saved value. Type the value again, or change the name back."}
+                  </p>
+                ) : (
+                  <p id={`mcp-${row.id}-headers-help`} className="text-muted-foreground text-xs/4">
+                    Saved values stay hidden. Leave one empty to keep it, or type a new one.
+                  </p>
+                )
+              )}
               <Button
                 type="button"
                 variant="ghost"
