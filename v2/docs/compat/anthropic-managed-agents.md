@@ -248,6 +248,17 @@ Ids come from camelRun identifiers, so the stream, the list and the `send` respo
 
 The SDK's `stop_reason.event_ids` then point at the right `agent.custom_tool_use` or `agent.tool_use`.
 
+`POST /v1/sessions/:id` emits `session.updated` when it changed at least one field, as Managed Agents does, with only
+the fields that changed: `title` (null when cleared), `metadata` (the full bag after the patch; left out when the bag
+was cleared to empty), `budget` (null when removed) and `agent` (the full session agent after a `tools` or
+`mcp_servers` change, MCP URLs masked as on a session read). An update that changes nothing emits nothing. Its id is
+`sevt_g<random>` and its `processed_at` is the session's new `updated_at`. camelRun history has no trace of it, so
+the facade keeps it in the session document and places it among the turns by its time, in the list and the stream
+alike. An open stream gets it at once (the update wakes it through the agent's event socket), not at its 30 s idle
+poll. Two choices the vendor does not document: "changed" means the value differs (a title set to its current value,
+or a metadata patch that leaves the bag as it was, is no change), and `processed_at` has millisecond precision, so a
+turn started in the same millisecond is placed after the update.
+
 ### Usage
 
 A session's `usage` follows Anthropic's definitions, summed over camelRun's recent runs:
@@ -560,7 +571,7 @@ nothing runs on the bare image instead.
 | `/v1/environments/:id/work/*` | Not supported | Self-hosted workers |
 | `POST /v1/sessions` | Partial | `agent` as id, `{type:"agent",version}` or `agent_with_overrides`; `initial_events`, `budget`, `metadata`, `title`, file `resources`. GitHub and memory-store resources, `vault_ids` and `deployment_id` are rejected |
 | `GET /v1/sessions/:id`, `GET /v1/sessions` | Supported | `agent_id`, `include_archived`, `statuses`, `order`. `usage` covers camelRun's recent runs (last 64) |
-| `POST /v1/sessions/:id` (update) | Supported | `title`, `metadata`, `budget`, and `agent.tools` / `agent.mcp_servers` (session-local, below). `vault_ids` is rejected (create-only at Anthropic too). Any other field, top level or in `agent`, is `400 invalid_request_error` `Failed to parse request body: unknown field "<field>"`, as at Anthropic |
+| `POST /v1/sessions/:id` (update) | Supported | `title`, `metadata`, `budget`, and `agent.tools` / `agent.mcp_servers` (session-local, below). `vault_ids` is rejected (create-only at Anthropic too). Any other field, top level or in `agent`, is `400 invalid_request_error` `Failed to parse request body: unknown field "<field>"`, as at Anthropic. Emits `session.updated` with the changed fields |
 | `DELETE /v1/sessions/:id`, `…/archive` | Supported | Delete removes the camelRun agent |
 | `POST /v1/sessions/:id/events` | Partial | `user.message` (text, images: base64, URL, file), `user.interrupt`, `user.custom_tool_result` (text, base64 images), `user.tool_confirmation` (with `deny_message`). Not supported: `user.define_outcome`, `user.tool_result`, `system.message` |
 | `GET /v1/sessions/:id/events` | Supported | `types`, `order`, `created_at[...]`, `limit`, `page` |
@@ -621,4 +632,4 @@ field).
   (`lib/sandbox-policy.ts`); a different echo is `503 sandbox_policy_unconfirmed`. MCP URLs pass the same SSRF guard as
   on agent create.
 - An MCP server kept with the same name and URL keeps the `headers` or `auth` added to it through `/v2`.
-- Not emitted: the `session.updated` event.
+- The update emits `session.updated` (Events and their ids above).

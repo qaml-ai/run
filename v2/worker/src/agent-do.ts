@@ -81,6 +81,9 @@ import { SANDBOX_POLICY_VERSION } from "./lib/sandbox-policy.ts";
 
 export { computeNextScheduleDue } from "./schedules.ts";
 
+/** The hibernatable-socket tag of compatibility-API streams that take `notice` frames (`notifyCompatWatchers`). */
+const COMPAT_WATCH_TAG = "compat-watch";
+
 interface WsAttachment {
   tools: string[];
   /** Stable for the life of the connection; a parked tool call remembers the socket it went to. */
@@ -3476,6 +3479,24 @@ export class AgentDO extends DurableObject<Env> {
    * Agents session was just created). Same boot as a run start's prewarm (`PiAgentEngine.prewarmWorkspace`): only for
    * bash agents of a tenant that can pay for VM compute, once per idle period. Returns as soon as the boot started.
    */
+  /**
+   * Tells the compatibility-API streams on this agent (sockets opened with `?notices=compat`) that the facade changed
+   * something only it records (a Managed Agents `session.updated`), so they read the session again now. Sends
+   * `{ "type": "notice", "notice": "compat_changed" }`; returns how many sockets got it.
+   */
+  async notifyCompatWatchers(): Promise<number> {
+    let sent = 0;
+    for (const ws of this.ctx.getWebSockets(COMPAT_WATCH_TAG)) {
+      try {
+        ws.send(JSON.stringify({ type: "notice", notice: "compat_changed" }));
+        sent++;
+      } catch {
+        // Closed socket
+      }
+    }
+    return sent;
+  }
+
   async prewarmWorkspace(): Promise<{ started: boolean; reason?: string }> {
     this.ensureSql();
     const cfg = this.readConfigOrNull();
@@ -4546,7 +4567,9 @@ export class AgentDO extends DurableObject<Env> {
         const pair = new WebSocketPair();
         const client = pair[0];
         const server = pair[1];
-        this.ctx.acceptWebSocket(server);
+        // `?notices=compat`: a compatibility-API stream (Claude Managed Agents) that also wants `notice` frames when
+        // the facade changes its session document (`notifyCompatWatchers`). Other sockets never get them.
+        this.ctx.acceptWebSocket(server, url.searchParams.get("notices") === "compat" ? [COMPAT_WATCH_TAG] : []);
         server.serializeAttachment({
           tools: [],
         } satisfies WsAttachment);

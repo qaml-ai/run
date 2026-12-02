@@ -83,6 +83,7 @@ import {
   type ModelRoute,
   type PendingInput,
 } from "./mapping.ts";
+import { sessionUpdatedEvent, type SessionUpdateFields } from "./session-updated.ts";
 import { environmentWorkspace, sessionWorkspace } from "./workspace.ts";
 import { assertSystemPackagesInImage, normalizeSandboxEnvironment, type SandboxEnvironment } from "../../lib/sandbox-env.ts";
 
@@ -1507,12 +1508,20 @@ async function streamSession(c: C, cma: Cma, doc: SessionDoc, opts: { previews: 
   const connect = async (resetFloor: boolean) => {
     lastConnectAttempt = Date.now();
     try {
-      const up = await stub.fetch("https://agent.internal/ws", { headers: { Upgrade: "websocket" } });
+      // `notices=compat`: also wake on `notice` frames, sent when the facade logs an event of its own (`session.updated`).
+      const up = await stub.fetch("https://agent.internal/ws?notices=compat", { headers: { Upgrade: "websocket" } });
       const ws = up.status === 101 ? up.webSocket : null;
       if (!ws) return;
       ws.addEventListener("message", ({ data }) => {
         try {
           const f = JSON.parse(String(data)) as { type?: string; runId?: string | null; event?: { type?: string; data?: { delta?: unknown } } };
+          if (f.type === "notice") {
+            // The session document changed: read it now.
+            dirty = true;
+            urgent = true;
+            wake?.();
+            return;
+          }
           if (f.type !== "event") return;
           const type = f.event?.type ?? "";
           if (type === "text_delta") {
@@ -2056,6 +2065,8 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     const body = await readJson(c);
     rejectUnknownFields(body, SESSION_UPDATE_FIELDS);
     if (Array.isArray(body.vault_ids) && body.vault_ids.length > 0) throw notSupported("vaults");
+    const fieldsOf = (s: Json): SessionUpdateFields => structuredClone({ title: s.title ?? null, metadata: s.metadata ?? {}, budget: s.budget ?? null, agent: s.agent });
+    const before = fieldsOf(doc.session);
     if (body.agent !== undefined) {
       if (doc.session.archived_at) throw invalid("Archived sessions cannot be updated");
       doc.session.agent = await updateSessionAgent(cma, doc, body.agent);
@@ -2071,7 +2082,18 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       doc.session.budget = body.budget;
     }
     doc.session.updated_at = new Date().toISOString();
+    // Managed Agents logs a `session.updated` event when the update changed at least one field.
+    const updated = sessionUpdatedEvent(newId("sesn").replace(/^sesn_/, "sevt_g"), doc.session.updated_at as string, before, fieldsOf(doc.session));
+    if (updated) {
+      // The agent as a session read shows it: MCP URLs masked.
+      if (updated.agent) updated.agent = redactAgentForRead(updated.agent);
+      doc.logged.push(updated);
+      doc.logged = doc.logged.slice(-MAX_LOGGED_EVENTS);
+    }
     await saveSession(cma, doc);
+    // Open streams on the session read it now rather than at their next idle poll. Best effort: a stream that misses
+    // the notice (an agent object still on older code during a deploy) sends the event at that poll.
+    if (updated) cma.exec.waitUntil(getAgentStub(cma.env, doc.camelAgentId).notifyCompatWatchers().catch(() => 0));
     return c.json(renderSession(doc, await readSessionState(cma, doc)));
   }));
   app.delete("/v1/sessions/:id", route(WRITE, async (c, cma) => {

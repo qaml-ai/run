@@ -8,6 +8,7 @@ import { REDACTED, redactUrl } from "../../lib/redact.ts";
 import { approvalListMatches } from "../../lib/approval.ts";
 export { REDACTED, redactUrl };
 import { invalid, notSupported } from "./errors.ts";
+import { placeSessionUpdates } from "./session-updated.ts";
 
 export type Json = Record<string, unknown>;
 
@@ -505,11 +506,16 @@ export interface PendingInput {
 /** Events the facade itself records because camelRun history has no trace of them. */
 export interface LoggedEvent {
   id: string;
-  type: "user.interrupt" | "user.tool_confirmation";
+  type: "user.interrupt" | "user.tool_confirmation" | "session.updated";
   processed_at: string;
   tool_use_id?: string;
   result?: "allow" | "deny";
   deny_message?: string | null;
+  /** `session.updated`: only the fields the update changed (`session-updated.ts`). */
+  title?: string | null;
+  metadata?: Record<string, string>;
+  budget?: Json | null;
+  agent?: Json;
 }
 
 interface ToolClassifier {
@@ -920,8 +926,10 @@ export function buildSessionEvents(input: {
       late.push({ id: `sevt_hc${call}`, processed_at: conf.processed_at, ...thread, type: "session.thread_status_running" });
     }
   }
+  // Session updates go among the turns by their time.
+  const placed = placeSessionUpdates(events, input.logged.filter((e) => e.type === "session.updated"));
   // In the stream a confirmation is older than the history read with it (the tool result it allowed or denied).
-  return input.sinceMs !== undefined ? [...late, ...events] : [...events, ...late];
+  return input.sinceMs !== undefined ? [...late, ...placed] : [...placed, ...late];
 }
 
 /** A run's running time in ms: camelRun's agent time (`agentMs`), else its wall-clock span for runs that predate it. */

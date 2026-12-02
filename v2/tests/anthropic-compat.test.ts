@@ -679,6 +679,80 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     assert.equal(orphan.status, 400);
   });
 
+  it("emits session.updated with only the changed fields, live and in the event list, between the turns around it", async () => {
+    const budget = { type: "limit", max_list_cost: { amount: "500", currency: "USD" } } as const;
+    const session = await client.beta.sessions.create({ agent: agentId, environment_id: envId, title: "before", metadata: { keep: "1", drop: "2" }, budget } as never);
+    const send = (text: string) => client.beta.sessions.events.send(session.id, { events: [{ type: "user.message", content: [{ type: "text", text }] }] });
+
+    // Turn 1, then one connection open across the updates and turn 2.
+    let stream = await client.beta.sessions.events.stream(session.id);
+    await send("turn one");
+    const turn1 = await readUntilIdle(stream as never);
+    stream = await client.beta.sessions.events.stream(session.id);
+    const live = stream as unknown as AsyncIterable<StreamEvent> & { controller: AbortController };
+    const iter = live[Symbol.asyncIterator]();
+    const streamed: StreamEvent[] = [];
+    /** The next event the stream sends that `done` accepts, within `ms` (an idle session's stream polls every 30 s). */
+    const nextEvent = async (done: (ev: StreamEvent) => boolean, ms = 10_000): Promise<StreamEvent> => {
+      const timer = setTimeout(() => live.controller.abort(), ms);
+      try {
+        for (;;) {
+          const r = await iter.next();
+          assert.ok(!r.done, `stream ended while waiting: ${JSON.stringify(streamed.map((e) => e.type))}`);
+          streamed.push(r.value);
+          if (done(r.value)) return r.value;
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    const isUpdate = (ev: StreamEvent) => ev.type === "session.updated";
+
+    // Title changed and metadata patched: both fields, the metadata as the full bag after the patch.
+    const s1 = await client.beta.sessions.update(session.id, { title: "after", metadata: { drop: null, add: "3" } });
+    const e1 = await nextEvent(isUpdate);
+    assert.match(String(e1.id), /^sevt_g01[0-9A-Za-z]{22}$/);
+    assert.deepEqual(e1, { id: e1.id, processed_at: s1.updated_at, type: "session.updated", title: "after", metadata: { keep: "1", add: "3" } });
+
+    // An update that changes nothing emits nothing (the next event the stream sends is the following update's).
+    await client.beta.sessions.update(session.id, { title: "after", metadata: { add: "3" } });
+    // Budget removed: `budget: null`, nothing else.
+    const s2 = await client.beta.sessions.update(session.id, { budget: null });
+    const e2 = await nextEvent(isUpdate);
+    assert.deepEqual(e2, { id: e2.id, processed_at: s2.updated_at, type: "session.updated", budget: null });
+
+    // Metadata cleared to empty: an event, without `metadata` (Managed Agents leaves a bag cleared to empty out).
+    const s3 = await client.beta.sessions.update(session.id, { metadata: { keep: null, add: null } });
+    const e3 = await nextEvent(isUpdate);
+    assert.deepEqual(e3, { id: e3.id, processed_at: s3.updated_at, type: "session.updated" });
+
+    // Tools replaced: the full session agent after the update, as a session read shows it, not a diff.
+    const fixture = { type: "custom", name: "lookup_fixture", description: "Look up a fixture.", input_schema: { type: "object", properties: {} } };
+    const s4 = await client.beta.sessions.update(session.id, { agent: { tools: [fixture] } } as never);
+    const e4 = await nextEvent(isUpdate);
+    assert.deepEqual(e4, { id: e4.id, processed_at: s4.updated_at, type: "session.updated", agent: s4.agent });
+    assert.deepEqual((e4.agent as { tools: Array<{ name: string }> }).tools.map((t) => t.name), ["lookup_fixture"]);
+    assert.equal(new Set([e1.id, e2.id, e3.id, e4.id]).size, 4);
+
+    // Turn 2 on the same connection: the updates came before it.
+    await send("turn two");
+    await nextEvent((ev) => ev.type === "session.status_idle", 20_000);
+    live.controller.abort();
+    const updates = [e1, e2, e3, e4].map((e) => e.id);
+    assert.deepEqual(streamed.map((e) => e.type), [...Array(4).fill("session.updated"), ...TEXT_TURN]);
+
+    // The event list: turn 1, the four updates in order with the same ids and bodies, turn 2.
+    const listed: StreamEvent[] = [];
+    for await (const ev of client.beta.sessions.events.list(session.id)) listed.push(ev as StreamEvent);
+    assert.deepEqual(listed.map((e) => e.type), [...TEXT_TURN, ...Array(4).fill("session.updated"), ...TEXT_TURN]);
+    assert.deepEqual(listed.slice(0, TEXT_TURN.length).map((e) => e.id), turn1.map((e) => e.id));
+    assert.deepEqual(listed.filter(isUpdate), [e1, e2, e3, e4]);
+    assertStreamIsHistory(streamed, listed);
+    const onlyUpdates: StreamEvent[] = [];
+    for await (const ev of client.beta.sessions.events.list(session.id, { types: ["session.updated"] })) onlyUpdates.push(ev as StreamEvent);
+    assert.deepEqual(onlyUpdates.map((e) => e.id), updates);
+  });
+
   it("streams agent.message previews (event_start, event_delta) only when asked, and leaves the buffered message and history unchanged", async () => {
     const session = await client.beta.sessions.create({ agent: agentId, environment_id: envId });
     // Two connections on the same session: one opts in, one does not.
