@@ -139,7 +139,8 @@ So a support trace goes: SDK `request_id` → log line → `run_id` → `GET /v2
 | `permission_policy: always_ask` | agent config `approvalRequired` (tool names, `server__*` for a whole MCP server, `!server__tool` for an `always_allow` exception under it). The run parks on an approval input; `user.tool_confirmation` answers it, and `deny_message` reaches the model. `auto` is refused (camelRun has no server-side evaluator) |
 | `custom` tools | camelRun custom tools with `client: true`. The run parks on a `question` input (`prompt.clientTool`); `user.custom_tool_result` answers it and its content (text, base64 images) becomes the tool result |
 | `mcp_servers` + `mcp_toolset` | `mcpServers` (`name`, `url`). `default_config.enabled: false` with per-tool `enabled` → `allowTools`; a tool with `enabled: false` under an enabled default → `denyTools` (never registered). MCP tools default to `always_ask`, as in Managed Agents. A `configs` entry overrides `default_config` for that tool only; every other tool, including ones the server reports later or `tool_search` loads, gets the default: an `always_ask` default is `server__*` plus a `!server__tool` exemption per `always_allow` tool, an `always_allow` default lists only the `always_ask` tools. An exemption another server's name could also claim (server `a` tool `b__c` and server `a__b` tool `c`) is not emitted, so that name keeps asking. A per-tool policy on a tool name outside `[A-Za-z0-9_.:-]` is refused |
-| `skills: [{ type: "custom", skill_id }]` | `skills: [skill_id]`, a camelRun tenant skill slug (`PUT /v2/skills/:slug`) |
+| Skills API (`/v1/skills`) | a `cma.skill` facade document per skill and a `cma.skill_version` document per version; each version's files are their own camelRun tenant skill, slug `cma/<name>/<version id>` (see Skills) |
+| `skills: [{ type: "custom", skill_id, version }]` | the session agent's `skills`: the slug of that version (`latest`: the skill's newest version when the session is created). A `skill_id` that is not a Skills API skill is a camelRun tenant skill slug or glob (`PUT /v2/skills/:slug`), unpinned |
 | `user.message` | a run with `whileRunning: "queue"`. Text blocks are the prompt; image blocks (`base64`, `url`, `file`) are run attachments (see Images) |
 | Files API (`/v1/files`) | bytes in the media R2 bucket, metadata as a `cma.file` facade document (see Files and session resources) |
 | session `resources` (`type: "file"`) | the file written into the session agent's workspace at `mnt/session/uploads/<mount_path>` |
@@ -399,6 +400,51 @@ file from the workspace. `github_repository` and `memory_store` resources are a 
 (`POST …/resources/:id`) is a 400 (only GitHub resources have tokens). Files the agent writes to
 `/mnt/session/outputs/` are not listed in the Files API; read them with `/v2/repos/:repoId/files`.
 
+## Skills
+
+`/v1/skills` and `/v1/skills/:id/versions` take the official SDK's `client.skills` and `client.beta.skills` (SDK
+1.14.0 sends no beta header on either) with the current, non-beta shapes: `Skill` (`id`, `created_at`,
+`display_name`, `latest_version_id`, `source: { type: "custom" }`, `type`, `updated_at`), `SkillVersion` (`id`,
+`created_at`, `description`, `name`, `skill_id`, `type`), `skill_deleted` and `skill_version_deleted`. Ids are
+`skill_01…` and `skver_01…` (lowercase). A request with `anthropic-beta: skills-2025-10-02` (the beta shapes:
+`display_title`, `latest_version`) is a 400.
+
+- **Create** (`POST /v1/skills`, multipart `files[]` plus optional `display_name`) and **new version**
+  (`POST /v1/skills/:id/versions`, `files[]`). Each part's filename is its path. As Anthropic documents: `SKILL.md`
+  at the root of the upload, or every file in one top-level directory with `SKILL.md` at its root; the frontmatter
+  `name` (else the directory name) is at most 64 lowercase letters, numbers and hyphens and does not contain
+  `anthropic` or `claude`; `description` is non-empty, at most 1,024 characters and has no XML tags; `display_name`
+  is one line of at most 255 characters and defaults to `name`; the upload is at most 30 MB. A version is a full
+  snapshot and its `name` must equal the skill's.
+- **List** (`GET /v1/skills`, newest first, `limit` 1-1,000, default 20, `page`/`next_page`), **retrieve**,
+  **list versions** (newest first, same paging), **retrieve a version** (`latest` resolves to the newest).
+- **Delete** a skill deletes all its versions (and their camelRun skills). Deleting a skill's only version is a 400
+  (upload a replacement first, or delete the skill); deleting the latest one moves `latest_version_id` to the newest
+  remaining version.
+
+camelRun's choices where Anthropic documents nothing, or its store differs:
+
+- **Each version is its own camelRun skill.** camelRun skills keep only their newest content, so a version's files are
+  written once to the slug `cma/<name>/<version id>` and never overwritten. A pinned `version` runs exactly that
+  content. `latest` resolves when the session is created and stays on that version for the session's life (a version
+  uploaded later reaches new sessions). The slugs show in `GET /v2/skills`; do not write `cma/…` slugs by hand.
+- **camelRun's store limits apply after Anthropic's:** files must be UTF-8 text (a binary file is a 400), at most
+  512 KiB in all and 50 files besides `SKILL.md` (a 413 or 400 naming the limit, where Anthropic takes 30 MB), and
+  path segments are letters, digits, `.`, `_` and `-`.
+- **The agent reads skills with camelRun's skill tools.** A session with skills gets the skills index in its
+  instructions and the `read_skill` and `search_skills` tools (whatever its toolset); the files are not mounted under
+  `/skills/<name>/` in the sandbox, so a skill's scripts are read, not run in place.
+- **References are checked.** Creating or updating an agent, and creating a session (including `agent_with_overrides`
+  skills), is a 404 when a referenced skill or pinned version does not exist; a version deleted later makes new
+  sessions of an agent pinned to it a 404 (sessions already running drop it from their next run). A `skill_id` that is
+  not a Skills API skill is a camelRun skill slug, as before: `version` must be `latest` (or absent) there, since
+  `/v2/skills` slugs have no versions (a 400 otherwise), and an id starting `skill_` must name an existing camelRun
+  skill (a 404 otherwise).
+- **Custom skills only.** `type: "anthropic"` (prebuilt) skills on an agent and `GET /v1/skills?source=anthropic` are
+  a 400; the list holds custom skills only. `GET …/versions/:version/content` (download) is a 400: the files are
+  readable as the camelRun skill (`GET /v2/skills/<slug>`).
+- **Writes take a full-access key**, as `/v2/skills` does; reads take `agent:read`.
+
 ## Threads
 
 A session that is not multi-agent has one thread, the primary thread `sthr_<session id suffix>`.
@@ -582,7 +628,8 @@ nothing runs on the bare image instead.
 | `GET /v1/sessions/:id/threads`, `…/threads/:id`, `…/events`, `…/stream` | Supported | The primary thread; archiving it is a 400 |
 | `/v1/vaults` | Not supported | 400 `invalid_request_error`. No v2 vault: MCP credentials go in camelRun MCP headers or `auth: runtime` on `/v2` agents |
 | `/v1/memory_stores` | Not supported | 400. camelRun agents keep `/workspace/MEMORY.md` (dreaming, `POST /v2/agents/:key/dream`) |
-| `/v1/skills` | Not supported | 400. Use `PUT /v2/skills/:slug` and reference skills as `type: "custom"` |
+| `POST/GET /v1/skills`, `GET/DELETE /v1/skills/:id` | Supported | Custom skills, the non-beta shapes; camelRun's store limits (512 KiB of UTF-8 text, 50 files). `source=anthropic` and the `skills-2025-10-02` beta shapes are a 400 (see Skills) |
+| `POST/GET /v1/skills/:id/versions`, `GET/DELETE …/versions/:version` | Supported | Newest first; `latest` resolves; the only version cannot be deleted. `…/versions/:version/content` (download) is a 400 |
 | Multi-agent (`multiagent`), outcomes, deployments, deployment runs | Not supported | 400. camelRun has its own `delegate`, workflows, schedules and webhooks |
 | `POST /v1/_camelrun/import` | camelRun extension | See above |
 
@@ -603,6 +650,9 @@ nothing runs on the bare image instead.
 - **Usage covers recent runs.** Session `usage` and `stats` are summed over camelRun's recent-run window (64 runs).
 - **Old runs lose status detail.** Status events for runs older than that window, and for imported history, are
   reconstructed (imported turns have no `session.status_*` events).
+- **Skills are text, read through tools.** Skill files must be UTF-8 text within 512 KiB and 50 files, and the agent
+  reads them with `read_skill`/`search_skills` rather than from `/skills/<name>/` in the sandbox. No prebuilt
+  (`anthropic`) skills.
 - **Not in the console.** These facade objects are stored per tenant but not shown in the console.
 
 ## Follow-ons (design only)
