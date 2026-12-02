@@ -59,6 +59,18 @@ export interface SessionRow {
   refFloor: number;
   /** The opening run's event identity (see `SessionUsageIdentity`); `runId` is the opening run. */
   usageIdentity: SessionUsageIdentity | null;
+  /**
+   * MONEY: the per-browser-hour rate captured when the session opened, so a price change never reprices an open
+   * session. Null (or absent, in a bill queued by older code) on a session opened before rates were captured: it is
+   * billed at `BROWSER_PRICE_USD_PER_HOUR_BEFORE_RATE_CAPTURE`.
+   */
+  usdPerHour?: number | null;
+  /** Time spent inside actions (open and every browser call), for the bill's `idleMs` (open time minus this). */
+  activeMs?: number;
+  /** The closed connection spans' total: what a Kitesurf session is billed (its browser lives only while connected). */
+  connectedMs?: number;
+  /** When the current connection span started, or null while not connected. */
+  connectedSince?: number | null;
 }
 
 type Row = {
@@ -85,6 +97,10 @@ type Row = {
   cleanup_json: string | null;
   ref_floor: number | null;
   usage_identity_json?: string | null;
+  usd_per_hour?: number | null;
+  active_ms?: number | null;
+  connected_ms?: number | null;
+  connected_since?: number | null;
 };
 
 /** Closed rows are kept this long (for `browser_sessions` and late billing), then deleted. */
@@ -123,7 +139,11 @@ export class BrowserSessionStore {
         snapshot_json TEXT,
         cleanup_json TEXT,
         ref_floor INTEGER NOT NULL DEFAULT 0,
-        usage_identity_json TEXT
+        usage_identity_json TEXT,
+        usd_per_hour REAL,
+        active_ms INTEGER NOT NULL DEFAULT 0,
+        connected_ms INTEGER NOT NULL DEFAULT 0,
+        connected_since INTEGER
       );
       CREATE INDEX IF NOT EXISTS browser_sessions_status ON browser_sessions (status, last_used_at);
       CREATE TABLE IF NOT EXISTS browser_profiles (
@@ -150,6 +170,12 @@ export class BrowserSessionStore {
     if (!columns.some((c) => c.name === "usage_identity_json")) {
       this.sql.exec("ALTER TABLE browser_sessions ADD COLUMN usage_identity_json TEXT");
     }
+    // 2026-12-02 (browser billing): the rate captured at open (null on sessions opened before), the time inside
+    // actions, and the connected spans a Kitesurf session is billed on.
+    if (!columns.some((c) => c.name === "usd_per_hour")) this.sql.exec("ALTER TABLE browser_sessions ADD COLUMN usd_per_hour REAL");
+    if (!columns.some((c) => c.name === "active_ms")) this.sql.exec("ALTER TABLE browser_sessions ADD COLUMN active_ms INTEGER NOT NULL DEFAULT 0");
+    if (!columns.some((c) => c.name === "connected_ms")) this.sql.exec("ALTER TABLE browser_sessions ADD COLUMN connected_ms INTEGER NOT NULL DEFAULT 0");
+    if (!columns.some((c) => c.name === "connected_since")) this.sql.exec("ALTER TABLE browser_sessions ADD COLUMN connected_since INTEGER");
     this.ready = true;
   }
 
@@ -178,6 +204,10 @@ export class BrowserSessionStore {
       cleanup: r.cleanup_json ? (JSON.parse(r.cleanup_json) as SessionRow["cleanup"]) : [],
       refFloor: r.ref_floor ?? 0,
       usageIdentity: r.usage_identity_json ? (JSON.parse(r.usage_identity_json) as SessionUsageIdentity) : null,
+      usdPerHour: typeof r.usd_per_hour === "number" ? r.usd_per_hour : null,
+      activeMs: Number(r.active_ms ?? 0),
+      connectedMs: Number(r.connected_ms ?? 0),
+      connectedSince: typeof r.connected_since === "number" ? r.connected_since : null,
     };
   }
 
@@ -185,12 +215,14 @@ export class BrowserSessionStore {
     this.ensure();
     this.sql.exec(
       `INSERT INTO browser_sessions (id, provider, engine, remote_id, status, ephemeral, run_id, profile, emulation_json, target_id, url, title,
-        idle_ms, created_at, acquired_at, last_used_at, closed_at, close_reason, sealed_state, snapshot_json, cleanup_json, ref_floor, usage_identity_json)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)`,
+        idle_ms, created_at, acquired_at, last_used_at, closed_at, close_reason, sealed_state, snapshot_json, cleanup_json, ref_floor, usage_identity_json,
+        usd_per_hour, active_ms, connected_ms, connected_since)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)`,
       s.id, s.provider, s.engine, s.remoteId, s.status, s.ephemeral ? 1 : 0, s.runId, s.profile, JSON.stringify(s.emulation),
       s.targetId, s.url, s.title, s.idleMs, s.createdAt, s.acquiredAt, s.lastUsedAt, s.closedAt, s.closeReason, s.sealedState,
       s.snapshot ? JSON.stringify(s.snapshot) : null, s.cleanup.length ? JSON.stringify(s.cleanup) : null, s.refFloor,
       s.usageIdentity ? JSON.stringify(s.usageIdentity) : null,
+      s.usdPerHour ?? null, s.activeMs ?? 0, s.connectedMs ?? 0, s.connectedSince ?? null,
     );
   }
 
@@ -237,16 +269,43 @@ export class BrowserSessionStore {
     if (patch.snapshot !== undefined) set("snapshot_json", patch.snapshot ? JSON.stringify(patch.snapshot) : null);
     if (patch.cleanup !== undefined) set("cleanup_json", patch.cleanup.length ? JSON.stringify(patch.cleanup) : null);
     if (patch.refFloor !== undefined) set("ref_floor", patch.refFloor);
+    if (patch.idleMs !== undefined) set("idle_ms", patch.idleMs);
     if (cols.length === 0) return;
     vals.push(id);
     this.sql.exec(`UPDATE browser_sessions SET ${cols.join(", ")} WHERE id = ?${vals.length}`, ...vals);
   }
 
-  /** The earliest time an open session goes idle, a pending bill is due, or a closed row expires. */
-  nextDueAt(): number | null {
+  /** Adds time spent inside an action (for the bill's `idleMs`). */
+  addActiveMs(id: string, ms: number): void {
+    this.ensure();
+    if (!(ms > 0)) return;
+    this.sql.exec(`UPDATE browser_sessions SET active_ms = active_ms + ?1 WHERE id = ?2`, Math.round(ms), id);
+  }
+
+  /** Starts a connection span at `at` (a no-op while one is open). */
+  startConnectedSpan(id: string, at: number): void {
+    this.ensure();
+    this.sql.exec(`UPDATE browser_sessions SET connected_since = ?1 WHERE id = ?2 AND connected_since IS NULL`, at, id);
+  }
+
+  /** Ends the open connection span at `at` (never before it started) and adds it to `connected_ms`. */
+  endConnectedSpan(id: string, at: number): void {
+    this.ensure();
+    this.sql.exec(
+      `UPDATE browser_sessions SET connected_ms = connected_ms + MAX(0, ?1 - connected_since), connected_since = NULL
+       WHERE id = ?2 AND connected_since IS NOT NULL`,
+      at, id,
+    );
+  }
+
+  /**
+   * The earliest time an open session goes idle or reaches its maximum lifetime (`maxLifetimeMs` after it opened), a
+   * pending bill is due, or a closed row expires.
+   */
+  nextDueAt(maxLifetimeMs = Number.MAX_SAFE_INTEGER): number | null {
     this.ensure();
     const idle = this.sql
-      .exec<{ due: number | null }>(`SELECT MIN(last_used_at + idle_ms) AS due FROM browser_sessions WHERE status = 'open'`)
+      .exec<{ due: number | null }>(`SELECT MIN(MIN(last_used_at + idle_ms, created_at + ?1)) AS due FROM browser_sessions WHERE status = 'open'`, maxLifetimeMs)
       .one().due;
     const bill = this.sql.exec<{ due: number | null }>(`SELECT MIN(due_at) AS due FROM browser_pending_bills`).one().due;
     const expire = this.sql

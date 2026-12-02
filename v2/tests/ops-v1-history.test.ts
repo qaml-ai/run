@@ -49,7 +49,7 @@ function tenant(id: string, daysAgo = 20, signIn: OpsRegisteredTenant["signIn"] 
   return {
     reg: { tenantId: id, name: id, kind: "self_serve", signIn, email: `${id}@example.com`, login: id, createdAt, updatedAt: createdAt },
     snapshot: {
-      profile: { id, name: id, tier: "free", balanceUsd: 5, monthlyCapUsd: 100, concurrencyLimit: 2, rateLimitRpm: 60, createdAt, billingMode: "prepaid", hardMonthlyCap: false },
+      profile: { id, name: id, tier: "free", balanceUsd: 5, monthlyCapUsd: 100, concurrencyLimit: 2, rateLimitRpm: 60, browserSessionLimit: 20, createdAt, billingMode: "prepaid", hardMonthlyCap: false },
       busyAgents: 0, activeLeaseAgentIds: [], totalAgents: 0, agents: [], configuredModels: [], featureCounts: {},
       usageDaily: [], ledger: [], ledgerSummary: { purchasedUsd: 0, grantedUsd: 5, refundedUsd: 0, usageUsd: 0, firstTopupAt: null },
       providers: [], channels: [], counts: { apiKeys: 0, definitions: 0, repos: 0, webhooks: 0, channels: 0 },

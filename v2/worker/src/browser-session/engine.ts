@@ -64,6 +64,10 @@ export function createBrowserSessionManager(d: BrowserSessionEngineDeps): Browse
       return rec ? credentialFromRecord(name, rec, allowLoopback) : null;
     },
     admitPaidBrowser: d.admitPaidBrowser,
+    tenantSessions: {
+      acquire: (sessionId, ttlMs) => tenant().acquireBrowserSessionLease(d.getConfig().id, sessionId, ttlMs),
+      release: (sessionId) => tenant().releaseBrowserSessionLease(d.getConfig().id, sessionId),
+    },
     onUsage: d.onUsage,
     usageIdentity: d.usageIdentity,
     async scheduleReap(at) {

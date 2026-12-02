@@ -388,19 +388,41 @@ export interface BrowserExtractResult {
 }
 
 /**
- * MONEY: what Browser Run costs us per browser-hour, by engine, billed on each call's `X-Browser-Ms-Used`
- * (docs/pricing.md). Cloudflare includes 10 browser-hours a month, then charges $0.09 per browser-hour for Chromium.
+ * MONEY: what camelRun bills per browser-hour, by engine (docs/pricing.md): each one-shot call on its
+ * `X-Browser-Ms-Used`, an interactive session on its time at the rate captured when it opened (`usdPerHour` on its row).
+ * Chromium is $0.12 per browser-hour (Cloudflare charges us $0.09 after its 10 included hours), metered to the
+ * millisecond with no minimum.
  */
 export const BROWSER_PRICE_USD_PER_HOUR: Record<BrowserEngine, number> = {
-  chromium: 0.09,
+  chromium: 0.12,
   // Kitesurf is in beta and free (behind per-account limits); its price is TBD. Set it here when Cloudflare announces it.
   kitesurf: 0,
 };
 
-/** The price of `ms` browser milliseconds on `engine`, in USD (8 decimals). A tenant's own (`cdp`) browser is $0. */
-export function browserCostUsd(engine: BrowserResultEngine, ms: number): number {
+/**
+ * Open Chromium (Browser Run) sessions one tenant may hold across all its agents, unless an operator set the tenant's
+ * own `browserSessionLimit` (`PATCH /v2/admin/ops/account`). Counted in the TenantDO (`browser_session_leases`).
+ */
+export const BROWSER_TENANT_SESSION_LIMIT_DEFAULT = 20;
+
+/**
+ * MONEY: the Chromium rate before 2026-12-02, for a session opened before its rate was captured on its row (it is
+ * billed at the price it opened at, never repriced mid-session).
+ */
+export const BROWSER_PRICE_USD_PER_HOUR_BEFORE_RATE_CAPTURE: Record<BrowserEngine, number> = {
+  chromium: 0.09,
+  kitesurf: 0,
+};
+
+/**
+ * The price of `ms` browser milliseconds on `engine`, in USD (8 decimals), at `usdPerHour` (a session's captured rate)
+ * or the engine's current price. A tenant's own (`cdp`) browser is $0.
+ */
+export function browserCostUsd(engine: BrowserResultEngine, ms: number, usdPerHour?: number): number {
   if (engine === "cdp" || !Number.isFinite(ms) || ms <= 0) return 0;
-  return Number(((BROWSER_PRICE_USD_PER_HOUR[engine] * ms) / 3_600_000).toFixed(8));
+  const rate = usdPerHour ?? BROWSER_PRICE_USD_PER_HOUR[engine];
+  if (!Number.isFinite(rate) || rate <= 0) return 0;
+  return Number(((rate * ms) / 3_600_000).toFixed(8));
 }
 
 /**
