@@ -509,13 +509,21 @@ describe("usage by agent", () => {
 
   it("says when the split starts inside the range, so no agent reads $0 for the days before", async () => {
     history.replaceState(null, "", "/console/usage");
-    stubSplit(split({ agents: [], unattributed: { ...zero, cost: 100, responses: 70 }, attributedSince: utcDay(NOW) }));
+    // $70 was spent yesterday, before the split; $30 today had no agent (a one-off run).
+    const earlier = [usageRow({ day: utcDay(NOW, 1), cost: 70, platformCost: 70, responses: 50 }), usageRow({ cost: 30, platformCost: 30, responses: 20 })];
+    stubSplit(split({ days: earlier, agents: [], unattributed: { ...zero, cost: 100, responses: 70 }, attributedSince: utcDay(NOW) }));
     render(<UsagePage />);
 
     const panel = within(await screen.findByRole("tabpanel", { name: "By agent" }));
     const today = formatDay(utcDay(NOW));
     expect(await panel.findByText(`No agent has spent since ${today}.`)).toBeTruthy();
-    expect(screen.getByText(`Spend is split by agent from ${today}. Spend before that is under Not tied to an agent, with one-off runs, decisions, images and transcriptions.`)).toBeTruthy();
+    // The days before the split have a line of their own, so they don't read as spend with no agent.
+    const rows = panel.getAllByRole("row");
+    expect(cells(rows.at(-2)!)[0]).toBe("Not tied to an agent");
+    expect(cells(rows.at(-2)!).at(-1)).toContain("$30.00");
+    expect(cells(rows.at(-1)!)[0]).toBe(`Before ${today}`);
+    expect(cells(rows.at(-1)!).at(-1)).toContain("$70.00");
+    expect(screen.getByText(`Spend is split by agent from ${today}, so spend before then has a line of its own. Not tied to an agent: one-off runs, decisions, images and transcriptions.`)).toBeTruthy();
     expect(panel.queryByText("$0.00")).toBeNull();
   });
 

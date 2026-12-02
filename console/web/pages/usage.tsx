@@ -9,7 +9,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { useApi, type AgentUsage, type ApiError, type UsageByAgentResponse, type UsageResponse, type UsageTotals } from "@/lib/api";
+import { useApi, type AgentUsage, type ApiError, type UsageByAgentResponse, type UsageDay, type UsageResponse, type UsageTotals } from "@/lib/api";
 import { formatDay, formatTokens, formatUsd } from "@/lib/format";
 import { useSetupClosed } from "@/lib/onboarding";
 import { Link, navigate, useSearch } from "@/lib/router";
@@ -369,6 +369,37 @@ function modelsText(agent: AgentUsage) {
 /** The first UTC day of a range ending today. */
 const rangeStart = (today: string, days: number) => new Date(Date.parse(`${today}T00:00:00Z`) - (days - 1) * 86_400_000).toISOString().slice(0, 10);
 
+/** Spend on the days before the split began, from the daily rows, never more than the API counts as having no agent. */
+function beforeSplit(days: UsageDay[], since: string, unattributed: UsageTotals): UsageTotals {
+  const sum = { cost: 0, responses: 0, input: 0, output: 0, vmMs: 0, agentMs: 0 };
+  for (const row of days) {
+    if (row.day >= since) continue;
+    sum.cost += row.cost;
+    sum.responses += row.responses;
+    sum.input += row.input;
+    sum.output += row.output;
+  }
+  return {
+    cost: Math.min(unattributed.cost, Number(sum.cost.toFixed(8))),
+    responses: Math.min(unattributed.responses, sum.responses),
+    input: Math.min(unattributed.input, sum.input),
+    output: Math.min(unattributed.output, sum.output),
+    vmMs: 0,
+    agentMs: 0,
+  };
+}
+
+function withoutTotals(total: UsageTotals, part: UsageTotals): UsageTotals {
+  return {
+    cost: Math.max(0, Number((total.cost - part.cost).toFixed(8))),
+    responses: Math.max(0, total.responses - part.responses),
+    input: Math.max(0, total.input - part.input),
+    output: Math.max(0, total.output - part.output),
+    vmMs: Math.max(0, total.vmMs - part.vmMs),
+    agentMs: Math.max(0, total.agentMs - part.agentMs),
+  };
+}
+
 /**
  * Which agents spent, most first: the top few, then "Show all", then one row for what had no agent. Spend is split by
  * agent only from the day the account's data started recording it, and the note under the table says so, so an agent
@@ -396,7 +427,11 @@ function ByAgent({ result, days, today }: { result: { data?: UsageByAgentRespons
   const start = rangeStart(today, days);
   // The split began inside this range, its first day included (that day's spend before the split isn't an agent's).
   const partial = !!attributedSince && attributedSince >= start;
-  const unattributedShown = unattributed.cost > 0 || unattributed.responses > 0;
+  // The API counts the days before the split as "no agent". Give them their own line, so the agents' own spend and
+  // what truly has no agent (one-off runs, decisions, images) don't read as a large unexplained share.
+  const before = partial ? beforeSplit(data.days, attributedSince!, unattributed) : undefined;
+  const notTied = before ? withoutTotals(unattributed, before) : unattributed;
+  const hasSpend = (totals: UsageTotals | undefined) => !!totals && (totals.cost > 0 || totals.responses > 0);
 
   return (
     <>
@@ -436,9 +471,10 @@ function ByAgent({ result, days, today }: { result: { data?: UsageByAgentRespons
               </TableRow>
             )}
           </TableBody>
-          {unattributedShown && (
+          {(hasSpend(notTied) || hasSpend(before)) && (
             <TableBody className={cn((agents.length > 0 || otherAgents) && RUNNING_RULE)}>
-              <TotalsRow label="Not tied to an agent" totals={unattributed} total={total} />
+              {hasSpend(notTied) && <TotalsRow label="Not tied to an agent" totals={notTied} total={total} />}
+              {before && hasSpend(before) && <TotalsRow label={`Before ${formatDay(attributedSince!)}`} totals={before} total={total} />}
             </TableBody>
           )}
         </Table>
@@ -447,7 +483,7 @@ function ByAgent({ result, days, today }: { result: { data?: UsageByAgentRespons
         {!attributedSince
           ? "Spend isn't split by agent yet: it starts with your agents' next runs."
           : partial
-            ? `Spend is split by agent from ${formatDay(attributedSince)}. Spend before that is under Not tied to an agent, with one-off runs, decisions, images and transcriptions.`
+            ? `Spend is split by agent from ${formatDay(attributedSince)}, so spend before then has a line of its own. Not tied to an agent: one-off runs, decisions, images and transcriptions.`
             : "Not tied to an agent: one-off runs, decisions, images and transcriptions."}
       </p>
     </>
