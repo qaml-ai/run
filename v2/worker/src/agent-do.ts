@@ -3814,6 +3814,103 @@ export class AgentDO extends DurableObject<Env> {
     };
   }
 
+  /**
+   * Operator triage (`ops-transcripts.ts`): run counts by status and the newest runs' outcomes, without prompts,
+   * answers or tool output. Read-only; the caller has already scoped the agent to its tenant.
+   */
+  async getOpsRunsOverview(limit = 20): Promise<{
+    tenantId: string;
+    counts: Record<string, number>;
+    recent: Array<{
+      id: string;
+      status: string;
+      startedAt: number;
+      endedAt: number | null;
+      batchedInto: string | null;
+      error: { code: string; providerError?: string } | null;
+      toolCalls: number;
+      toolErrors: number;
+      filesChanged: number;
+      costUsd: number;
+    }>;
+  }> {
+    this.ensureSql();
+    const cfg = this.requireConfig();
+    const sql = this.ctx.storage.sql;
+    const counts: Record<string, number> = {};
+    for (const row of sql.exec<{ status: string; n: number }>("SELECT status, COUNT(*) AS n FROM runs GROUP BY status")) {
+      counts[row.status] = Number(row.n);
+    }
+    const ids = sql
+      .exec<{ id: string }>("SELECT id FROM runs ORDER BY started_at DESC, rowid DESC LIMIT ?1", Math.max(1, Math.min(100, Math.floor(limit))))
+      .toArray();
+    const recent = ids.map(({ id }) => {
+      const run = this.materializeRunRecord(id);
+      return {
+        id: run.id,
+        status: run.status,
+        startedAt: run.startedAt,
+        endedAt: run.endedAt ?? null,
+        batchedInto: run.batchedInto,
+        error: run.error ? { code: run.error.code, ...(run.error.providerError ? { providerError: run.error.providerError } : {}) } : null,
+        toolCalls: run.toolCalls.length,
+        toolErrors: run.toolCalls.filter((call) => !call.ok).length,
+        filesChanged: run.filesChanged.length,
+        costUsd: run.usage.costUsd,
+      };
+    });
+    return { tenantId: cfg.tenantId, counts, recent };
+  }
+
+  /**
+   * Operator transcript read (`ops-transcripts.ts`, which redacts and audits): one page of history, or of one run's
+   * messages. A run's page scans forward from the run's first entry (or `after`) and stops at `limit` messages, at
+   * the next run's first message, at the end of history or after scanning a bounded number of entries; `nextAfter`
+   * continues it and `done` says nothing of the run is left.
+   */
+  async getOpsTranscriptPage(opts: { runId?: string | null; after?: number; limit?: number }): Promise<{
+    tenantId: string;
+    run: RunRecord | null;
+    messages: Awaited<ReturnType<AgentDO["getHistory"]>>["messages"];
+    nextAfter: number;
+    done: boolean;
+  }> {
+    this.ensureSql();
+    const cfg = this.requireConfig();
+    const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 50)));
+    const after = Math.max(0, Math.floor(opts.after ?? 0));
+    if (!opts.runId) {
+      const page = await this.getHistory({ after, limit });
+      return { tenantId: cfg.tenantId, run: null, messages: page.messages, nextAfter: page.nextAfter, done: page.messages.length < limit };
+    }
+    const run = this.materializeRunRecord(opts.runId);
+    const baseline = this.ctx.storage.sql
+      .exec<{ baseline_entry_id: number | null }>("SELECT baseline_entry_id FROM runs WHERE id = ?1", run.id)
+      .toArray()[0]?.baseline_entry_id;
+    let cursor = Math.max(after, baseline ?? 0);
+    const terminal = run.status === "completed" || run.status === "failed" || run.status === "cancelled";
+    const messages: Awaited<ReturnType<AgentDO["getHistory"]>>["messages"] = [];
+    const chunk = 200;
+    for (let scanned = 0; scanned < 2000; scanned += chunk) {
+      const page = await this.getHistory({ after: cursor, limit: chunk });
+      for (const message of page.messages) {
+        if (message.runId === run.id) {
+          messages.push(message);
+          cursor = message.seq;
+          if (messages.length >= limit) return { tenantId: cfg.tenantId, run, messages, nextAfter: cursor, done: false };
+          continue;
+        }
+        // A finished run's messages are contiguous: the next run's prompt ends it.
+        if (terminal && messages.length > 0 && message.role === "user" && message.runId) {
+          return { tenantId: cfg.tenantId, run, messages, nextAfter: cursor, done: true };
+        }
+        cursor = message.seq;
+      }
+      if (page.messages.length < chunk) return { tenantId: cfg.tenantId, run, messages, nextAfter: cursor, done: terminal };
+    }
+    return { tenantId: cfg.tenantId, run, messages, nextAfter: cursor, done: false };
+  }
+
   async compactHistory(body?: {
     summary?: string;
     keepLast?: number;

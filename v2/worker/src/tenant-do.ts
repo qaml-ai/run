@@ -6562,7 +6562,20 @@ export class TenantDO extends DurableObject<Env> {
     }
   }
 
-  /** The newest operator changes to this tenant's billing, cap, limits and credit. */
+  /**
+   * An operator's read of this tenant's data (`ops-transcripts.ts`: one row per transcript page or summary), in the
+   * same `ops_audit` table as changes. `detail` names what was read (agent, run, page), never its content.
+   */
+  async recordOpsRead(input: { action: string; field: string; detail: string; actor: string; reason: string }): Promise<{ at: number }> {
+    this.ensureSql();
+    this.requireProfile();
+    const at = Date.now();
+    this.recordOpsAuditSync([{ action: input.action, field: input.field, oldValue: null, newValue: input.detail.slice(0, 500) }],
+      input.actor, input.reason, at);
+    return { at };
+  }
+
+  /** The newest operator changes to (and reads of) this tenant's billing, cap, limits, credit and transcripts. */
   async listOpsAudit(limit = 50): Promise<OpsAuditEntry[]> {
     this.ensureSql();
     return this.ctx.storage.sql

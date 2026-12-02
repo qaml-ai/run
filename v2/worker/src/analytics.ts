@@ -83,14 +83,19 @@ function clipUtf8(value: string | undefined, maxBytes: number): string {
   return clipped;
 }
 
-/** Redact before clipping so a truncated credential can never escape redaction. */
-export function sanitizeAnalyticsError(msg: string | undefined): string {
-  const redacted = (msg ?? "")
+/** Bearer tokens, database URLs, URL credentials, `sk-` keys and email addresses. Shared with ops transcript reads. */
+export function redactSecretText(msg: string): string {
+  return msg
     .replace(/\bBearer\s+[^\s,;"'<>]+/gi, "Bearer [redacted]")
     .replace(/\bpostgres(?:ql)?:\/\/[^\s"'<>]+/gi, "[redacted]")
     .replace(/\bhttps?:\/\/[^\s/?#]*:[^\s/?#]*@[^\s"'<>]+/gi, "[redacted]")
     .replace(/\bsk-[a-z0-9_-]+/gi, "[redacted]")
-    .replace(/[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+\.[a-z]{2,}/gi, "[redacted]")
+    .replace(/[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9.-]+\.[a-z]{2,}/gi, "[redacted]");
+}
+
+/** Redact before clipping so a truncated credential can never escape redaction. */
+export function sanitizeAnalyticsError(msg: string | undefined): string {
+  const redacted = redactSecretText(msg ?? "")
     .replace(/[\u0000-\u001f\u007f]/g, " ");
   let summary = "";
   let characters = 0;

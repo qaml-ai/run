@@ -9,7 +9,7 @@ with the [Quickstart](../quickstart.md) and [Concepts](../concepts.md) instead.
 - [Architecture](architecture.md): control and data planes, ownership, logs, draining, deploys, turn handoff
 - [Release notes](release-notes.md): rollout requirements and incompatible changes
 - [Configuration](configuration.md): environment variables, starting a runtime
-- [Operations MCP server](ops-mcp.md): `/v1/ops/mcp`, the team's read-only operations endpoint for dashboards: connecting, who may (`AGENT_OPS_ADMINS`), the tools, and what it never answers
+- [Operations MCP server](ops-mcp.md): `/ops/mcp`, the team's operations endpoint: connecting, who may, the reports, audited transcript reads (`transcript`, `account_agents`) and the abuse-control actions
 - [Scan login](scan-login.md) covers provisioning, one-time tokens, and removing access for an authorized scanner.
 - [Lambda managed computers](microvm-computers.md): image builds, runtime settings, IAM and metering
 - [Deploying into your own Cloudflare account](deploy-your-own-cloudflare.md): resources, configs, secrets, deploy order, upgrades, troubleshooting
