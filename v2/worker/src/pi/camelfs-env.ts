@@ -1191,6 +1191,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         const waitStartedAt = Date.now();
         const [{ repoId, lineage, branch }] = await Promise.all([getRepoInfo(), opts.awaitVmPrewarm?.()]);
         const prewarmWaitMs = Date.now() - waitStartedAt;
+        let bootServerMs: number | undefined;
 
         const access = opts.getWorkspaceAccess?.();
         const vmAccess = isRestricted(access) ? { access } : {};
@@ -1211,6 +1212,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
             ...vmAccess,
           });
           bootMs = Date.now() - bootStartedAt;
+          bootServerMs = booted.serverMs;
           session = { vmId: booted.vmId, leaseExpiresAt: booted.leaseExpiresAt };
           assertSandboxPolicyConfirmed("the workspace VM", policy, booted);
           opts.saveVmSession?.(branch, booted.vmId, booted.leaseExpiresAt, policyKey);
@@ -1243,6 +1245,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
 
         opts.onVmExecStart?.(execRequest.timeoutS ?? 60);
         let execRes: CamelFsVmExecResult;
+        const execStartedAt = Date.now();
         try {
           execRes = await cfs.execVm(session.vmId, lineage, execRequest);
         } catch (execErr) {
@@ -1284,6 +1287,21 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           }
         }
 
+        // Where a command's wait goes: the repository, the boot (and its RPC hop), the exec (and its hop). The hops are
+        // the caller's wait minus the lineage DO's own time (serverMs), so no two clocks are compared.
+        const execMs = Date.now() - execStartedAt;
+        console.log(JSON.stringify({
+          event: "camelfs_bash_timing",
+          agentId: opts.agentId,
+          vmId: session.vmId,
+          repoMs: prewarmWaitMs,
+          bootMs,
+          ...(bootServerMs !== undefined ? { bootHopMs: Math.max(0, bootMs - bootServerMs) } : {}),
+          execMs,
+          ...(execRes.serverMs !== undefined ? { execHopMs: Math.max(0, execMs - execRes.serverMs) } : {}),
+          commandMs: execRes.durationMs,
+          totalMs: Date.now() - waitStartedAt,
+        }));
         opts.onVmBillableMs?.(execRes.billableMs || execRes.durationMs || 0);
         if (execRes.commit?.filesChanged?.length) {
           opts.onFilesChanged?.(execRes.commit.filesChanged);

@@ -105,6 +105,8 @@ export interface CamelFsVmInfo {
   /** The sandbox policy the VM runs under, as the lineage DO applied it (absent from code before policies). */
   networkKey?: string;
   accessKey?: string;
+  /** How long the lineage DO spent on the call (its own clock): the caller's wait minus this is the RPC hop. */
+  serverMs?: number;
 }
 
 export interface CamelFsVmExecRequest {
@@ -144,6 +146,8 @@ export interface CamelFsVmExecResult {
   truncated?: { stdout: boolean; stderr: boolean; stdoutBytes: number; stderrBytes: number };
   durationMs: number;
   billableMs: number;
+  /** How long the lineage DO spent on the call (its own clock): the caller's wait minus this is the RPC hop. */
+  serverMs?: number;
   commit: {
     changed: boolean;
     commit: string;

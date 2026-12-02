@@ -971,9 +971,17 @@ export class AgentDO extends DurableObject<Env> {
     }
 
     async function provision(stub: typeof tenantStub) {
+      const startedAt = Date.now();
       const created = await stub.createRepo({ name: `${cfg.key}-repo` });
+      const createdAt = Date.now();
       const branch = cfg.branch || created.defaultRef;
       await stub.updateAgentRepo(cfg.id, created.repoId, branch);
+      console.log(JSON.stringify({
+        event: "agent_repo_provisioned",
+        agentId: cfg.id,
+        createRepoMs: createdAt - startedAt,
+        updateAgentRepoMs: Date.now() - createdAt,
+      }));
       return { repoId: created.repoId, lineage: created.lineage, branch };
     }
     this.repoProvisioning ??= provision(tenantStub);

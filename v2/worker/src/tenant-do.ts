@@ -4184,7 +4184,17 @@ export class TenantDO extends DurableObject<Env> {
 
     if (!lineage) {
       const cfs = new CamelFsClient(this.env, profile.id);
+      const calledAt = Date.now();
       const created = await cfs.createLineage();
+      const lineageMs = Date.now() - calledAt;
+      const serverMs = (created as { serverMs?: number }).serverMs;
+      // A new repository's lineage: the call into its new Durable Object (lineageHopMs, its creation) and the lineage's
+      // own work (lineageServerMs).
+      console.log(JSON.stringify({
+        event: "camelfs_repo_create",
+        lineageMs,
+        ...(serverMs !== undefined ? { lineageServerMs: serverMs, lineageHopMs: Math.max(0, lineageMs - serverMs) } : {}),
+      }));
       lineage = created.lineage;
       defaultRef = created.defaultRef || "refs/heads/main";
       commit = created.commit;

@@ -584,7 +584,11 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (!ns || !meta || this.env.CAMELFS_CONTAINER_URL) return;
     const vmId = encodeVmId(meta.lineage);
     this.ctx.storage.kv.put(PRETOUCHED_VM_KEY, vmId);
-    this.ctx.waitUntil(ns.get(ns.idFromName(containerKeyForVm(vmId))).pretouch(vmId).catch((err: unknown) => {
+    const calledAt = Date.now();
+    this.ctx.waitUntil(ns.get(ns.idFromName(containerKeyForVm(vmId))).pretouch(vmId).then(() => {
+      // The creation of a container object, off any boot's path: what a cold boot no longer waits for.
+      console.log(JSON.stringify({ event: "camelfs_container_pretouch", ms: Date.now() - calledAt }));
+    }, (err: unknown) => {
       // Only latency: the next cold boot creates its object on its first call, as before.
       console.warn(JSON.stringify({ event: "camelfs_container_pretouch_failed", error: String(err).slice(0, 200) }));
     }));
@@ -1086,7 +1090,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     initialTreeEntries?: TreeEntry[];
     defaultRef?: string;
     failIfExists?: boolean;
-  }): Promise<{ lineage: string; defaultRef: string; commit: string; tree: string }> {
+  }): Promise<{ lineage: string; defaultRef: string; commit: string; tree: string; serverMs?: number }> {
+    const calledAt = Date.now();
     const existing = this.getLineageMeta();
     if (existing) {
       if (req.failIfExists) {
@@ -1178,7 +1183,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     this.pretouchNextContainer();
 
-    return { lineage: req.lineage, defaultRef, commit: commitHash, tree: treeHash };
+    return { lineage: req.lineage, defaultRef, commit: commitHash, tree: treeHash, serverMs: Date.now() - calledAt };
   }
 
   /**
@@ -2043,7 +2048,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   async bootOrReuseVm(req: BootVmInput): Promise<CamelFsVmInfo> {
     this.requireLineage();
     const requestedAt = Date.now();
-    return this.asRefBoot((req.ref ?? "").trim() || DEFAULT_REF, () => this.bootOrReuseVmOnRef(req, requestedAt));
+    const info = await this.asRefBoot((req.ref ?? "").trim() || DEFAULT_REF, () => this.bootOrReuseVmOnRef(req, requestedAt));
+    return { ...info, serverMs: Date.now() - requestedAt };
   }
 
   private async bootOrReuseVmOnRef(req: BootVmInput, requestedAt = Date.now()): Promise<CamelFsVmInfo> {
@@ -2319,6 +2325,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
   }
 
   async execVm(vmId: string, req: CamelFsVmExecRequest): Promise<CamelFsVmExecResult> {
+    const calledAt = Date.now();
     this.requireLineage();
     const execId = (req.execId ?? "").trim() || randomId("exec");
 
@@ -2353,7 +2360,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     try {
       // Busy from here, so the reaper cannot pause it again while it resumes.
       if (vm.paused_at) await this.resumePausedVm(vm);
-      return await this.execVmLocked(vm, execId, req);
+      return { ...(await this.execVmLocked(vm, execId, req)), serverMs: Date.now() - calledAt };
     } finally {
       this.endExec(vmId);
       // Re-arm the reaper now that this VM counts as idle again (the alarm skips active execs).
