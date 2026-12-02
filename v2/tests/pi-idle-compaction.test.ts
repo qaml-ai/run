@@ -571,6 +571,7 @@ interface CapturedHttpRequest {
 async function startMockOpenAiServer() {
   const captured: CapturedHttpRequest[] = [];
   let prefixCompactionMode: "ok" | "toolCall" | "error" = "ok";
+  let compactionFails = false;
 
   const server: Server = createServer(async (req, res) => {
     const url = new URL(req.url || "/", "http://127.0.0.1");
@@ -606,6 +607,13 @@ async function startMockOpenAiServer() {
       tools: body.tools,
       body,
     });
+
+    if ((isPrefixCompaction || isSerializedCompaction) && compactionFails) {
+      // Not retryable: the model task fails on its first answer.
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "Simulated compaction rejection" } }));
+      return;
+    }
 
     if (isPrefixCompaction && prefixCompactionMode === "error") {
       res.writeHead(500, { "Content-Type": "application/json" });
@@ -697,6 +705,10 @@ async function startMockOpenAiServer() {
     setPrefixCompactionMode(mode: "ok" | "toolCall" | "error") {
       prefixCompactionMode = mode;
     },
+    /** Every compaction request (prefix-preserving and pi's own) is refused with a 400. */
+    setCompactionFails(fails: boolean) {
+      compactionFails = fails;
+    },
     close: async () => {
       server.closeAllConnections();
       await new Promise<void>((r) => server.close(() => r()));
@@ -757,6 +769,7 @@ export class AgentDO extends RuntimeAgentDO {
   async simulateCompactionFailures(
     attempts: number,
     simulateEviction = false,
+    real = false,
   ): Promise<{ alarm: number | null; lastIdleCompactedSeq: number | null; retryAfter: number; failureRow: string | null }> {
     const self = this as any;
     if (simulateEviction) {
@@ -769,7 +782,7 @@ export class AgentDO extends RuntimeAgentDO {
     const engine = self.ensurePiEngine();
     const state = await engine.getIdleCompactionState(self.readConfigOrNull());
     const orig = engine.runIdleCompaction.bind(engine);
-    engine.runIdleCompaction = async () => {
+    if (!real) engine.runIdleCompaction = async () => {
       throw new Error("MCP server 'bot' HTTP 403: forbidden");
     };
     try {
@@ -802,8 +815,9 @@ export default {
       const agentId = decodeURIComponent(failCompact[1]!);
       const count = Number(url.searchParams.get("attempts") ?? "1");
       const evict = url.searchParams.get("evict") === "1";
+      const real = url.searchParams.get("real") === "1";
       const stub = env.AGENT_DO.get(env.AGENT_DO.idFromName(agentId));
-      return Response.json(await stub.simulateCompactionFailures(count, evict));
+      return Response.json(await stub.simulateCompactionFailures(count, evict, real));
     }
     const match = url.pathname.match(/^\\/_test\\/agent\\/([^/]+)\\/(inspect|alarm)$/);
     if (match) {
@@ -1403,6 +1417,46 @@ export default {
     assert.ok(fifth.lastIdleCompactedSeq !== null && fifth.lastIdleCompactedSeq > 0, "5th failure must mark seq handled to stop spin loop");
     assert.equal(fifth.failureRow, null, "expected maintenance_failure:idle_compact deleted after poison seq skipped");
     assert.equal(fifth.retryAfter, 0);
+  });
+
+  await t.test("6b. a failed summary is an error: idle compaction retries its sequence, manual compaction answers 502, a no-op still succeeds (#1440)", async () => {
+    const upsert = await api("/v2/agents/idle-model-fails", {
+      method: "PUT",
+      body: JSON.stringify({
+        model: "openai/gpt-idle-test",
+        compactOnIdle: { enabled: true, idleSeconds: 3600, minTokens: 1, keepRecentTokens: 1 },
+      }),
+    });
+    assert.equal(upsert.status, 201, JSON.stringify(upsert));
+    const agentId = upsert.json.id as string;
+    for (const prompt of [largeTurn1Prompt, smallTurn2Prompt]) {
+      const run = await api("/v2/agents/idle-model-fails/runs", { method: "POST", body: JSON.stringify({ prompt, wait: true }) });
+      assert.equal(run.status, 200);
+    }
+    llm.setCompactionFails(true);
+    try {
+      // The model task fails: the first idle failure keeps the sequence unhandled and schedules its retry.
+      const started = Date.now();
+      const idle = (await (
+        await mf.dispatchFetch(`http://worker.test/_test/agent/${encodeURIComponent(agentId)}/fail-compact?attempts=1&real=1`)
+      ).json()) as { alarm: number | null; lastIdleCompactedSeq: number | null; failureRow: string | null };
+      assert.equal(idle.lastIdleCompactedSeq, null, "the sequence is not marked handled");
+      assert.ok(idle.failureRow, "the failure is recorded for the maintenance backoff");
+      assert.equal((JSON.parse(idle.failureRow) as { failures: number }).failures, 1);
+      assert.ok(idle.alarm !== null && idle.alarm >= started + 55_000, `retried after the backoff, alarm=${idle.alarm}`);
+
+      // The same failure from POST /compact is an error, not 200 with an empty summary.
+      const manual = await api("/v2/agents/idle-model-fails/compact", { method: "POST", body: JSON.stringify({}) });
+      assert.equal(manual.status, 502, JSON.stringify(manual));
+      assert.equal(manual.json.error?.code, "compaction_failed");
+      assert.doesNotMatch(JSON.stringify(manual.json), /Simulated compaction rejection/, "the provider's text stays in the logs");
+    } finally {
+      llm.setCompactionFails(false);
+    }
+    // Nothing to compact (every entry kept) is a success.
+    const noop = await api("/v2/agents/idle-model-fails/compact", { method: "POST", body: JSON.stringify({ keepLast: 100 }) });
+    assert.equal(noop.status, 200, JSON.stringify(noop));
+    assert.equal(noop.json.compactedCount, 0);
   });
 
   // =========================================================================

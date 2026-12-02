@@ -1,0 +1,1085 @@
+{
+ "platform azure/gpt-6-luna": {
+  "model": "gpt-6-luna",
+  "input": [
+   {
+    "role": "developer",
+    "content": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "input_text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "stream": true,
+  "prompt_cache_key": "session-fixture",
+  "store": false,
+  "max_output_tokens": 13107,
+  "reasoning": {
+   "effort": "low",
+   "summary": "auto"
+  },
+  "include": [
+   "reasoning.encrypted_content"
+  ]
+ },
+ "platform azure/gpt-6.1-terra": {
+  "model": "gpt-6.1-terra",
+  "input": [
+   {
+    "role": "developer",
+    "content": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "input_text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "stream": true,
+  "prompt_cache_key": "session-fixture",
+  "store": false,
+  "max_output_tokens": 13107,
+  "reasoning": {
+   "effort": "low",
+   "summary": "auto"
+  },
+  "include": [
+   "reasoning.encrypted_content"
+  ]
+ },
+ "platform azure/gpt-6.2-sol": {
+  "model": "gpt-6.2-sol",
+  "input": [
+   {
+    "role": "developer",
+    "content": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "input_text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "stream": true,
+  "prompt_cache_key": "session-fixture",
+  "store": false,
+  "max_output_tokens": 13107,
+  "reasoning": {
+   "effort": "low",
+   "summary": "auto"
+  },
+  "include": [
+   "reasoning.encrypted_content"
+  ]
+ },
+ "platform anthropic/claude-sonnet-5-5": {
+  "model": "claude-sonnet-5-5",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   },
+   {
+    "role": "system",
+    "content": [],
+    "output_config": {
+     "effort": "high"
+    }
+   }
+  ],
+  "max_tokens": 13107,
+  "stream": true,
+  "betas": [
+   "mid-conversation-output-config-2026-07-01",
+   "thinking-binding-controls-2026-08-01"
+  ],
+  "system": [
+   {
+    "type": "text",
+    "text": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   }
+  ],
+  "thinking": {
+   "type": "adaptive",
+   "display": "summarized",
+   "block_binding": {
+    "prefix_mismatch_behavior": "drop_block"
+   }
+  },
+  "output_config": {
+   "effort": "low"
+  }
+ },
+ "platform openai/gpt-5.5": {
+  "model": "gpt-5.5",
+  "input": [
+   {
+    "role": "developer",
+    "content": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "input_text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "stream": true,
+  "store": false,
+  "max_output_tokens": 13107,
+  "reasoning": {
+   "effort": "low",
+   "summary": "auto"
+  },
+  "include": [
+   "reasoning.encrypted_content"
+  ]
+ },
+ "platform anthropic/claude-haiku-5-5": {
+  "model": "claude-haiku-5-5",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "max_tokens": 13107,
+  "stream": true,
+  "betas": [
+   "mid-conversation-output-config-2026-07-01",
+   "thinking-binding-controls-2026-08-01"
+  ],
+  "system": [
+   {
+    "type": "text",
+    "text": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   }
+  ],
+  "thinking": {
+   "type": "disabled"
+  }
+ },
+ "platform gemini/gemini-4-neon": {
+  "model": "gemini-4-neon",
+  "contents": [
+   {
+    "role": "user",
+    "parts": [
+     {
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "config": {
+   "maxOutputTokens": 13107,
+   "systemInstruction": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.",
+   "automaticContinuation": false,
+   "thinkingConfig": {
+    "includeThoughts": true,
+    "thinkingLevel": "LOW"
+   },
+   "abortSignal": {}
+  }
+ },
+ "platform openai/gpt-4.1": {
+  "model": "gpt-4.1",
+  "input": [
+   {
+    "role": "system",
+    "content": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "input_text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "stream": true,
+  "store": false,
+  "max_output_tokens": 13107
+ },
+ "platform anthropic/claude-opus-5-5": {
+  "model": "claude-opus-5-5",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   },
+   {
+    "role": "system",
+    "content": [],
+    "output_config": {
+     "effort": "high"
+    }
+   }
+  ],
+  "max_tokens": 13107,
+  "stream": true,
+  "betas": [
+   "mid-conversation-output-config-2026-07-01",
+   "thinking-binding-controls-2026-08-01"
+  ],
+  "system": [
+   {
+    "type": "text",
+    "text": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   }
+  ],
+  "thinking": {
+   "type": "adaptive",
+   "display": "summarized",
+   "block_binding": {
+    "prefix_mismatch_behavior": "drop_block"
+   }
+  },
+  "output_config": {
+   "effort": "low"
+  }
+ },
+ "platform openrouter/anthropic/claude-haiku-5.5": {
+  "model": "anthropic/claude-haiku-5.5",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "stream": true,
+  "stream_options": {
+   "include_usage": true
+  },
+  "store": false,
+  "max_completion_tokens": 13107,
+  "reasoning": {
+   "effort": "low"
+  }
+ },
+ "platform openrouter/deepseek/deepseek-v4.1-flash": {
+  "model": "deepseek/deepseek-v4.1-flash",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "stream": true,
+  "stream_options": {
+   "include_usage": true
+  },
+  "store": false,
+  "max_completion_tokens": 13107,
+  "reasoning": {
+   "effort": "low"
+  }
+ },
+ "platform camelrun/strong": {
+  "model": "google/gemini-4-carbon",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "stream": true,
+  "stream_options": {
+   "include_usage": true
+  },
+  "store": false,
+  "max_completion_tokens": 13107,
+  "reasoning": {
+   "effort": "low"
+  }
+ },
+ "platform openrouter/anthropic/claude-sonnet-5.5": {
+  "model": "anthropic/claude-sonnet-5.5",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "stream": true,
+  "stream_options": {
+   "include_usage": true
+  },
+  "store": false,
+  "max_completion_tokens": 13107,
+  "reasoning": {
+   "effort": "low"
+  }
+ },
+ "platform openai/gpt-4o-mini": {
+  "model": "gpt-4o-mini",
+  "input": [
+   {
+    "role": "system",
+    "content": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "input_text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "stream": true,
+  "store": false,
+  "max_output_tokens": 13107
+ },
+ "byok openrouter/openai/gpt-6-luna": {
+  "model": "openai/gpt-6-luna",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "stream": true,
+  "stream_options": {
+   "include_usage": true
+  },
+  "store": false,
+  "max_completion_tokens": 13107,
+  "reasoning": {
+   "effort": "low"
+  }
+ },
+ "byok openai-codex/gpt-6-luna": {
+  "model": "gpt-6-luna",
+  "store": false,
+  "stream": true,
+  "input": [
+   {
+    "role": "developer",
+    "content": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "input_text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "text": {
+   "verbosity": "low"
+  },
+  "include": [
+   "reasoning.encrypted_content"
+  ],
+  "tool_choice": "auto",
+  "parallel_tool_calls": true,
+  "max_output_tokens": 13107,
+  "reasoning": {
+   "effort": "low",
+   "summary": "auto"
+  }
+ },
+ "byok amazon-bedrock/anthropic.claude-opus-5-5": {
+  "model": "anthropic.claude-opus-5-5",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "max_tokens": 13107,
+  "stream": true,
+  "system": [
+   {
+    "type": "text",
+    "text": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   }
+  ]
+ },
+ "byok anthropic/claude-sonnet-5-5": {
+  "model": "claude-sonnet-5-5",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   },
+   {
+    "role": "system",
+    "content": [],
+    "output_config": {
+     "effort": "high"
+    }
+   }
+  ],
+  "max_tokens": 13107,
+  "stream": true,
+  "betas": [
+   "mid-conversation-output-config-2026-07-01",
+   "thinking-binding-controls-2026-08-01"
+  ],
+  "system": [
+   {
+    "type": "text",
+    "text": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   }
+  ],
+  "thinking": {
+   "type": "adaptive",
+   "display": "summarized",
+   "block_binding": {
+    "prefix_mismatch_behavior": "drop_block"
+   }
+  },
+  "output_config": {
+   "effort": "low"
+  }
+ },
+ "byok openai-codex/gpt-6.1-sol": {
+  "model": "gpt-6.1-sol",
+  "store": false,
+  "stream": true,
+  "input": [
+   {
+    "role": "developer",
+    "content": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "input_text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "text": {
+   "verbosity": "low"
+  },
+  "include": [
+   "reasoning.encrypted_content"
+  ],
+  "tool_choice": "auto",
+  "parallel_tool_calls": true,
+  "max_output_tokens": 13107,
+  "reasoning": {
+   "effort": "low",
+   "summary": "auto"
+  }
+ },
+ "byok amazon-bedrock/us.anthropic.claude-opus-5-5": {
+  "model": "us.anthropic.claude-opus-5-5",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "max_tokens": 13107,
+  "stream": true,
+  "system": [
+   {
+    "type": "text",
+    "text": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   }
+  ]
+ },
+ "byok anthropic/claude-opus-5-5": {
+  "model": "claude-opus-5-5",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   },
+   {
+    "role": "system",
+    "content": [],
+    "output_config": {
+     "effort": "high"
+    }
+   }
+  ],
+  "max_tokens": 13107,
+  "stream": true,
+  "betas": [
+   "mid-conversation-output-config-2026-07-01",
+   "thinking-binding-controls-2026-08-01"
+  ],
+  "system": [
+   {
+    "type": "text",
+    "text": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   }
+  ],
+  "thinking": {
+   "type": "adaptive",
+   "display": "summarized",
+   "block_binding": {
+    "prefix_mismatch_behavior": "drop_block"
+   }
+  },
+  "output_config": {
+   "effort": "low"
+  }
+ },
+ "byok openrouter/anthropic/claude-sonnet-5.5:nitro": {
+  "model": "anthropic/claude-sonnet-5.5:nitro",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "stream": true,
+  "stream_options": {
+   "include_usage": true
+  },
+  "store": false,
+  "max_completion_tokens": 13107,
+  "reasoning": {
+   "effort": "low"
+  }
+ },
+ "byok anthropic/claude-haiku-5-5": {
+  "model": "claude-haiku-5-5",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "max_tokens": 13107,
+  "stream": true,
+  "betas": [
+   "mid-conversation-output-config-2026-07-01",
+   "thinking-binding-controls-2026-08-01"
+  ],
+  "system": [
+   {
+    "type": "text",
+    "text": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   }
+  ],
+  "thinking": {
+   "type": "disabled"
+  }
+ },
+ "byok openrouter/deepseek/deepseek-v4.1-flash": {
+  "model": "deepseek/deepseek-v4.1-flash",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "stream": true,
+  "stream_options": {
+   "include_usage": true
+  },
+  "store": false,
+  "max_completion_tokens": 13107,
+  "reasoning": {
+   "effort": "low"
+  }
+ },
+ "byok amazon-bedrock/global.anthropic.claude-sonnet-5-5": {
+  "model": "global.anthropic.claude-sonnet-5-5",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "max_tokens": 13107,
+  "stream": true,
+  "system": [
+   {
+    "type": "text",
+    "text": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   }
+  ]
+ },
+ "byok amazon-bedrock/global.anthropic.claude-haiku-5-5": {
+  "model": "global.anthropic.claude-haiku-5-5",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "max_tokens": 13107,
+  "stream": true,
+  "system": [
+   {
+    "type": "text",
+    "text": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   }
+  ],
+  "thinking": {
+   "type": "disabled"
+  }
+ },
+ "byok openrouter/google/gemini-3.8-flash": {
+  "model": "google/gemini-3.8-flash",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "stream": true,
+  "stream_options": {
+   "include_usage": true
+  },
+  "store": false,
+  "max_completion_tokens": 13107,
+  "reasoning": {
+   "effort": "low"
+  }
+ },
+ "byok amazon-bedrock/us.anthropic.claude-fable-5-1": {
+  "model": "us.anthropic.claude-fable-5-1",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "max_tokens": 13107,
+  "stream": true,
+  "system": [
+   {
+    "type": "text",
+    "text": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   }
+  ]
+ },
+ "byok openrouter/anthropic/claude-opus-5.5": {
+  "model": "anthropic/claude-opus-5.5",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "stream": true,
+  "stream_options": {
+   "include_usage": true
+  },
+  "store": false,
+  "max_completion_tokens": 13107,
+  "reasoning": {
+   "effort": "low"
+  }
+ },
+ "byok amazon-bedrock/global.anthropic.claude-fable-5-2": {
+  "model": "global.anthropic.claude-fable-5-2",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "max_tokens": 13107,
+  "stream": true,
+  "system": [
+   {
+    "type": "text",
+    "text": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   }
+  ]
+ },
+ "byok amazon-bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0": {
+  "model": "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "max_tokens": 13107,
+  "stream": true,
+  "system": [
+   {
+    "type": "text",
+    "text": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   }
+  ],
+  "thinking": {
+   "type": "disabled"
+  }
+ },
+ "byok openrouter/z-ai/glm-5.3-flash:nitro": {
+  "model": "z-ai/glm-5.3-flash:nitro",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "stream": true,
+  "stream_options": {
+   "include_usage": true
+  },
+  "store": false,
+  "max_completion_tokens": 13107,
+  "reasoning": {
+   "effort": "low"
+  }
+ },
+ "byok amazon-bedrock/anthropic.claude-sonnet-5-5": {
+  "model": "anthropic.claude-sonnet-5-5",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "max_tokens": 13107,
+  "stream": true,
+  "system": [
+   {
+    "type": "text",
+    "text": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   }
+  ]
+ },
+ "byok openrouter/anthropic/claude-fable-5.1:nitro": {
+  "model": "anthropic/claude-fable-5.1:nitro",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "stream": true,
+  "stream_options": {
+   "include_usage": true
+  },
+  "store": false,
+  "max_completion_tokens": 13107,
+  "reasoning": {
+   "effort": "low"
+  }
+ },
+ "byok openrouter/z-ai/glm-5.3:nitro": {
+  "model": "z-ai/glm-5.3:nitro",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "stream": true,
+  "stream_options": {
+   "include_usage": true
+  },
+  "store": false,
+  "max_completion_tokens": 13107,
+  "reasoning": {
+   "effort": "low"
+  }
+ },
+ "byok amazon-bedrock/anthropic.claude-fable-5-1": {
+  "model": "anthropic.claude-fable-5-1",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "max_tokens": 13107,
+  "stream": true,
+  "system": [
+   {
+    "type": "text",
+    "text": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   }
+  ]
+ },
+ "byok amazon-bedrock/anthropic.claude-haiku-5-5": {
+  "model": "anthropic.claude-haiku-5-5",
+  "messages": [
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "max_tokens": 13107,
+  "stream": true,
+  "system": [
+   {
+    "type": "text",
+    "text": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   }
+  ],
+  "thinking": {
+   "type": "disabled"
+  }
+ },
+ "byok openrouter/x-ai/grok-4.7:nitro": {
+  "model": "x-ai/grok-4.7:nitro",
+  "messages": [
+   {
+    "role": "system",
+    "content": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "stream": true,
+  "stream_options": {
+   "include_usage": true
+  },
+  "store": false,
+  "max_completion_tokens": 13107,
+  "reasoning": {
+   "effort": "low"
+  }
+ },
+ "byok openai/gpt-6-luna": {
+  "model": "gpt-6-luna",
+  "input": [
+   {
+    "role": "developer",
+    "content": "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.\n\nDo NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "input_text",
+      "text": "<conversation part=\"1\">\n[User]: Summarize the order ORDER-7731.\n\n[Tool result]: ORDER-7731 shipped\n</conversation>\n\nThe messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked \"truncated by camelRun\" were cut for size; summarize what they show and keep their exact identifiers.\n\nUse this EXACT format:\n\n## Goal\n[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]\n\n## Constraints & Preferences\n- [Any constraints, preferences, or requirements mentioned by user]\n- [Or \"(none)\" if none were mentioned]\n\n## Progress\n### Done\n- [x] [Completed tasks/changes]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues preventing progress, if any]\n\n## Key Decisions\n- **[Decision]**: [Brief rationale]\n\n## Next Steps\n1. [Ordered list of what should happen next]\n\n## Critical Context\n- [Any data, examples, or references needed to continue]\n- [Or \"(none)\" if not applicable]\n\nKeep each section concise. Preserve exact file paths, function names, and error messages."
+     }
+    ]
+   }
+  ],
+  "stream": true,
+  "store": false,
+  "reasoning": {
+   "effort": "low",
+   "summary": "auto"
+  },
+  "include": [
+   "reasoning.encrypted_content"
+  ]
+ }
+}

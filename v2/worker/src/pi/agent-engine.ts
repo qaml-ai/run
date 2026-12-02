@@ -476,6 +476,8 @@ export class PiAgentEngine {
   // Workflow tool steps may run while this agent also has a parked or running model turn.
   private readonly standaloneTool = new AsyncLocalStorage<boolean>();
   private activeTracker: ActiveRunTracker | null = null;
+  /** Compaction tasks whose bounded summary failed and declined (`onCompactionFailed`), read by idle and manual compaction. */
+  private readonly failedCompactions = new Map<number, { reason: string; message: string }>();
   private rootReady = false;
   private historyIndexesReady = false;
   private installedCustomFingerprint = "";
@@ -1818,6 +1820,11 @@ export class PiAgentEngine {
             return { isByok: await this.currentModels!.usesTenantKey(provider, modelId) };
           },
           onUsageRecorded: (ev) => this.trackBillingWork(this.handleBillingUsage(ev)),
+          onCompactionFailed: (ev) => {
+            // Read by idle and manual compaction right after their task; a run's own compactions are never read.
+            if (this.failedCompactions.size >= 32) this.failedCompactions.delete(this.failedCompactions.keys().next().value!);
+            this.failedCompactions.set(ev.taskId, { reason: ev.reason, message: ev.message });
+          },
         }),
       );
     }
@@ -2335,16 +2342,19 @@ export class PiAgentEngine {
 
   private async handleBillingUsage(ev: BillingUsageEvent): Promise<void> {
     const tracker = ev.standaloneCompaction ? null : this.getOrRehydrateActiveTracker();
+    // MONEY: a compaction task can make several paid responses; each settles under its own id. The first keeps the id
+    // a task's only response always had, so a settlement queued before this change is still the same one (#1440).
+    const response = ev.responseIndex ? `:${ev.responseIndex}` : "";
     if (!tracker) {
       if (!ev.standaloneCompaction) return;
       if (ev.inputTokens <= 0 && ev.outputTokens <= 0 && ev.costUsd <= 0) return;
       const cfg = this.host.getConfig();
       const { isByok } = ev.standaloneCompaction;
       const costUsd = isByok ? 0 : ev.costUsd;
-      if ((ev.costPending || ev.costUnknown) && !isByok) await this.owePendingCost(cfg, ev, `compaction:${ev.taskId}`);
+      if ((ev.costPending || ev.costUnknown) && !isByok) await this.owePendingCost(cfg, ev, `compaction:${ev.taskId}${response}`);
       // MONEY: the charge-owed row is the durable record; delivery to TenantDO may fail and is retried.
       await this.owe({
-        refId: `compaction:${cfg.id}:${ev.taskId}`,
+        refId: `compaction:${cfg.id}:${ev.taskId}${response}`,
         tenantId: cfg.tenantId,
         kind: "compaction",
         input: {
@@ -2373,7 +2383,7 @@ export class PiAgentEngine {
     tracker.usage.costUsd = Number((tracker.usage.costUsd + ev.costUsd).toFixed(8));
     if (ev.reasoningRetried) tracker.usage.reasoningRetries = (tracker.usage.reasoningRetries ?? 0) + 1;
     if ((ev.costPending || ev.costUnknown) && !tracker.usage.byok) {
-      await this.owePendingCost(cfg, ev, `${tracker.runId}:${ev.taskId}`, tracker.actor);
+      await this.owePendingCost(cfg, ev, `${tracker.runId}:${ev.taskId}${response}`, tracker.actor);
     }
 
     if (tracker.actor) {
@@ -4245,6 +4255,9 @@ export class PiAgentEngine {
     try {
       const taskId = await conv.compact(undefined, BG);
       const settled = await pi.waitForTask(taskId, BG);
+      // A failed summary is an error for the maintenance backoff (retried, then skipped), not a no-op (#1440).
+      const failure = this.compactionFailure(Number(taskId), settled.state);
+      if (failure) throw new Error(`Idle compaction failed (${failure.reason}): ${failure.message}`);
       if (settled.state.status === "terminal" && settled.state.outcome.status === "completed") {
         const result = settled.state.outcome.result as
           | { entryId?: EntryId; submissionId?: SubmissionId }
@@ -4279,16 +4292,28 @@ export class PiAgentEngine {
             }
           }
         }
-      } else if (settled.state.status === "terminal" && settled.state.outcome.status === "failed") {
-        console.warn("Idle alarm compaction failed", {
-          agentId: cfg.id,
-          error: settled.state.outcome.error,
-        });
       }
       return false;
     } finally {
       await conv.configure({ compaction: null }, BG).catch(() => {});
     }
+  }
+
+  /**
+   * Why compaction task `taskId` produced no summary: pi's own failure (a failed, faulted, aborted or orphaned task), or
+   * the bounded summary's (it declined, `onCompactionFailed`). `undefined` for a summary or a genuine no-op.
+   */
+  private compactionFailure(
+    taskId: number,
+    state: { status: string; outcome?: { status: string; error?: { message?: string; detail?: unknown }; reason?: string } },
+  ): { reason: string; message: string } | undefined {
+    const declined = this.failedCompactions.get(taskId);
+    this.failedCompactions.delete(taskId);
+    if (declined) return declined;
+    if (state.status !== "terminal" || !state.outcome || state.outcome.status === "completed") return undefined;
+    const detail = state.outcome.error?.detail as { reason?: unknown } | undefined;
+    const reason = typeof detail?.reason === "string" ? detail.reason : state.outcome.status;
+    return { reason, message: state.outcome.error?.message ?? state.outcome.reason ?? state.outcome.status };
   }
 
   async compactHistory(body?: {
@@ -4385,6 +4410,16 @@ export class PiAgentEngine {
     try {
       const taskId = await conv.compact(undefined, BG);
       const settled = await pi.waitForTask(taskId, BG);
+      const failure = this.compactionFailure(Number(taskId), settled.state);
+      if (failure) {
+        // The reason only: a provider's error text stays in the logs.
+        console.warn("Manual compaction failed", { agentId: cfg.id, reason: failure.reason, error: failure.message });
+        throw new ApiError(
+          502,
+          "compaction_failed",
+          `Compaction failed: the model did not produce a summary (${failure.reason}); nothing was compacted`,
+        );
+      }
       if (settled.state.status === "terminal" && settled.state.outcome.status === "completed") {
         const result = settled.state.outcome.result as
           | { entryId?: EntryId; submissionId?: SubmissionId }

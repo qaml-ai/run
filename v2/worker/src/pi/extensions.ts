@@ -1118,6 +1118,11 @@ export interface BillingUsageEvent {
   stopReason: string;
   kind?: "response" | "compaction";
   standaloneCompaction?: { isByok: boolean };
+  /**
+   * A compaction's provider responses in order, from 0: one compaction task can make several (a prefix attempt, then
+   * bounded chunks and their retries), and each is settled under its own identity (#1440).
+   */
+  responseIndex?: number;
   /** The response was retried at reasoning "low" after a reasoning-off refusal (wasReasoningRetried). */
   reasoningRetried?: boolean;
   /** The cost is read from OpenRouter afterwards (responseCost `pending`); `costUsd` is 0 until then. */
@@ -1240,6 +1245,11 @@ export interface CamelRunBillingExtensionOptions {
   standaloneCompactionBilling?: (provider: string, modelId: string) => Promise<{ isByok: boolean } | undefined>;
   /** Called in `afterResponse` for every terminal provider response. */
   onUsageRecorded?: (event: BillingUsageEvent) => void | Promise<void>;
+  /**
+   * A compaction task's bounded summary failed, so the hook declined rather than hand the oversized history to pi's
+   * one-request summarizer. The task still completes (declined): the caller reads this to tell it from a no-op.
+   */
+  onCompactionFailed?: (event: { conversationId: number; taskId: number; reason: "summary_failed" | "spend_limit_exceeded"; message: string }) => void;
 }
 
 async function computeTotalSpentUsd(
@@ -1363,10 +1373,13 @@ export function createCamelRunBillingExtension(
             }, context);
           }
 
-          // Record a compaction response's usage ONCE into pi.usage and the CamelRun billing ledger.
+          // Record a compaction response's usage ONCE into pi.usage and the CamelRun billing ledger. Each response has
+          // its own index, so the settlements of several responses of one task are not deduplicated into one.
+          let responses = 0;
           const recordCompactionUsage = async (message: AssistantMessage) => {
             const billingEvent = buildBillingUsageEvent(message, api, "compaction");
             billingEvent.standaloneCompaction = standaloneCompaction;
+            billingEvent.responseIndex = responses++;
             const hasUsage =
               billingEvent.inputTokens > 0 ||
               billingEvent.outputTokens > 0 ||
@@ -1408,8 +1421,42 @@ export function createCamelRunBillingExtension(
           // larger than the window (a long or imported thread, huge messages or tool-call arguments), summarize in
           // bounded chunks instead, on the same model; otherwise leave it to pi (undefined).
           const fitsDefault = fitsSingleSummaryRequest(compaction.messages, model);
+          // The run's spend limit before every summary request after the first check (a chunk, a retry, pi's own).
+          const assertSpendLeft = async () => {
+            const spend = await checkSpendExceeded(api, context);
+            if (!spend.exceeded) return;
+            await options.onSpendLimitExceeded?.({
+              conversationId: api.conversationId,
+              taskId: api.taskId,
+              spentUsd: spend.spentUsd,
+              spendLimitUsd: spend.spendLimitUsd,
+              code: "run_spend_limit_exceeded",
+            });
+            throw new SpendLimitExceededError(spend.spentUsd, spend.spendLimitUsd);
+          };
+          // A hook that throws is reported and skipped by pi, which then runs its own summarizer over the whole
+          // history: a failure declines instead, and says so to the caller (idle and manual compaction report it).
+          const declineFailed = (err: unknown) => {
+            const spend = err instanceof SpendLimitExceededError;
+            options.onCompactionFailed?.({
+              conversationId: api.conversationId,
+              taskId: api.taskId,
+              reason: spend ? "spend_limit_exceeded" : "summary_failed",
+              message: err instanceof Error ? err.message : String(err),
+            });
+            return { kind: "decline" as const };
+          };
           const bounded = async () => {
-            if (fitsDefault) return undefined;
+            if (fitsDefault) {
+              // pi's single request fits: it summarizes, unless the responses so far used up the run's limit.
+              if (responses === 0) return undefined;
+              try {
+                await assertSpendLeft();
+              } catch (err) {
+                return declineFailed(err);
+              }
+              return undefined;
+            }
             try {
               const { summary } = await summarizeBounded({
                 models,
@@ -1421,6 +1468,10 @@ export function createCamelRunBillingExtension(
                 signal,
                 now: () => api.now(),
                 onResponse: recordCompactionUsage,
+                // The hook checked before any response; after one, every request checks again.
+                beforeRequest: async () => {
+                  if (responses > 0) await assertSpendLeft();
+                },
               });
               return { kind: "summary" as const, summary };
             } catch (err) {
@@ -1430,7 +1481,8 @@ export function createCamelRunBillingExtension(
                 taskId: api.taskId,
                 error: err instanceof Error ? err.message : String(err),
               });
-              return undefined;
+              // Never pi's one-request summarizer here: its request is larger than the window (`fitsDefault`).
+              return declineFailed(err);
             }
           };
 
