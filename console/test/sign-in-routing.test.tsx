@@ -189,7 +189,7 @@ describe("console shell routing", () => {
     renderAt("/console/");
 
     expect(await screen.findByText("GET_STARTED_PAGE")).toBeTruthy();
-    expect(document.title).toBe("Get started · camelRun");
+    await waitFor(() => expect(document.title).toBe("Get started · camelRun"));
     const link = screen.getByRole("link", { name: /Get started.*Next: Talk to an agent/ });
     expect(link.getAttribute("href")).toBe("/console/start");
     expect(link.getAttribute("aria-current")).toBe("page");
@@ -201,7 +201,7 @@ describe("console shell routing", () => {
     renderAt("/console/");
 
     expect(await screen.findByText("OVERVIEW_PAGE")).toBeTruthy();
-    expect(document.title).toBe("Overview · camelRun");
+    await waitFor(() => expect(document.title).toBe("Overview · camelRun"));
     expect(screen.queryByText("Next: Talk to an agent")).toBeNull();
     const link = screen.getByRole("link", { name: "Overview" });
     expect(link.getAttribute("href")).toBe("/console/");
@@ -243,7 +243,7 @@ describe("console shell routing", () => {
 
     expect(await screen.findByText("Page not found")).toBeTruthy();
     expect(screen.getByRole("link", { name: "Back to console" }).getAttribute("href")).toBe("/console/");
-    expect(document.title).toBe("Page not found · camelRun");
+    await waitFor(() => expect(document.title).toBe("Page not found · camelRun"));
     expect(screen.queryByText("AGENTS_PAGE")).toBeNull();
   });
 
@@ -254,7 +254,7 @@ describe("console shell routing", () => {
     expect(await screen.findByText("BILLING_PAGE")).toBeTruthy();
     expect(location.pathname).toBe("/console/settings/billing");
     expect(location.search).toBe("?checkout=success");
-    expect(document.title).toBe("Billing · Settings · camelRun");
+    await waitFor(() => expect(document.title).toBe("Billing · Settings · camelRun"));
     expect(screen.getByRole("link", { name: "Back to console" })).toBeTruthy();
     expect(screen.getByRole("link", { name: "Billing" }).getAttribute("aria-current")).toBe("page");
 
@@ -276,7 +276,7 @@ describe("console shell routing", () => {
       renderAt(`/console/agents/agt_1/${tab}`);
       expect(await screen.findByText("AGENT_PAGE agt_1")).toBeTruthy();
       expect(screen.getByRole("link", { name: "Agents" }).getAttribute("aria-current")).toBe("page");
-      expect(document.title).toBe("Agents · camelRun");
+      await waitFor(() => expect(document.title).toBe("Agents · camelRun"));
       cleanup();
     }
   });
@@ -288,7 +288,7 @@ describe("console shell routing", () => {
     expect(await screen.findByText("WEBHOOKS_PAGE")).toBeTruthy();
     expect(screen.getAllByRole("heading", { level: 1 }).map(heading => heading.textContent)).toEqual(["Integrations"]);
     expect(screen.getByText("Connect your agents to Telegram, Slack, email, your own code and your servers.")).toBeTruthy();
-    expect(document.title).toBe("Webhooks · Integrations · camelRun");
+    await waitFor(() => expect(document.title).toBe("Webhooks · Integrations · camelRun"));
     const tabs = within(screen.getByRole("navigation", { name: "Integrations" }));
     expect(tabs.getByRole("link", { name: "Channels" }).getAttribute("href")).toBe("/console/integrations/channels");
     expect(tabs.getByRole("link", { name: "Webhooks" }).getAttribute("aria-current")).toBe("page");
