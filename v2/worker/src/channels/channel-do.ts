@@ -199,6 +199,12 @@ export class ChannelDO extends DurableObject<Env> {
       this.kvSet("config", JSON.stringify(cfg));
     }
     this.log("config", "updated", { detail: `status=${cfg.status}` });
+    const outbox = this.nextOutboxAt(cfg);
+    if (outbox !== null) {
+      const alarm = await this.ctx.storage.getAlarm();
+      const next = Math.max(Date.now(), outbox);
+      if (alarm === null || next < alarm) await this.ctx.storage.setAlarm(next);
+    }
     return { ok: true };
   }
 
@@ -390,15 +396,25 @@ export class ChannelDO extends DurableObject<Env> {
     return this.draining;
   }
 
+  private nextOutboxAt(cfg: ChannelRuntimeConfig | null): number | null {
+    // Disabled channels hold pending replies until configure re-arms delivery (V2-L21).
+    if (cfg?.status === "disabled") return null;
+    return this.sql().exec<{ t: number | null }>(
+      `SELECT min(next_at) AS t FROM outbox WHERE id IN (
+         SELECT min(id) FROM outbox WHERE state = 'pending' GROUP BY target_key
+       )`,
+    ).one().t;
+  }
+
   private async scheduleAlarm(): Promise<void> {
     const sql = this.sql();
     const now = Date.now();
     const candidates: number[] = [];
     const inbox = sql.exec<{ t: number | null }>("SELECT min(next_at) AS t FROM inbox WHERE state = 'pending'").one().t;
     if (inbox !== null) candidates.push(inbox);
-    const outbox = sql.exec<{ t: number | null }>("SELECT min(next_at) AS t FROM outbox WHERE state = 'pending'").one().t;
-    if (outbox !== null) candidates.push(outbox);
     const cfg = this.cfg ?? this.readConfig();
+    const outbox = this.nextOutboxAt(cfg);
+    if (outbox !== null) candidates.push(outbox);
     if (cfg?.adapter && cfg.adapter !== "http") {
       const interval = getAdapter(cfg.adapter).manifest.capabilities.typingIntervalMs;
       if (interval > 0) {
@@ -1195,6 +1211,8 @@ export class ChannelDO extends DurableObject<Env> {
       if (rows.length === 0) return;
       let progressed = false;
       for (const row of rows) {
+        const rowConfig = this.cfg ?? cfg;
+        if (rowConfig.status === "disabled") return;
         const thread = this.readThread(row.target_key);
         if (!thread) {
           sql.exec("UPDATE outbox SET state = 'failed', error = 'unknown conversation' WHERE id = ?1", row.id);
@@ -1210,7 +1228,7 @@ export class ChannelDO extends DurableObject<Env> {
         sql.exec("UPDATE outbox SET state = 'sending' WHERE id = ?1", row.id);
         this.inFlight.add(row.id);
         try {
-          await this.sendOne(cfg, adapter, row, target, thread);
+          await this.sendOne(rowConfig, adapter, row, target, thread);
         } finally {
           this.inFlight.delete(row.id);
         }
