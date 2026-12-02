@@ -17,7 +17,7 @@ import {
   api, CHANNEL_ACCESS, CHANNEL_SCOPES, isLegacyChannel, type AgentSummary, type Channel, type ChannelScope,
   type Definition,
 } from "@/lib/api";
-import { revealFirstInvalid, revealSoon } from "@/lib/focus";
+import { revealFirstInvalid, revealRefusal, revealSoon } from "@/lib/focus";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { agentSetup, ownAgents } from "@/pages/definitions";
@@ -170,13 +170,14 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
       const message = (caught as Error).message;
       // A refused token or secret: said beside its field, which Advanced opens to and focuses.
       const refusal = body.credentials ? credentialRefusal(kind, message) : undefined;
-      if (refusal?.field) {
-        setRefused(refusal);
-        setAdvanced(true);
-      } else {
-        setError(refusal?.message ?? message);
-      }
-      revealFirstInvalid(form);
+      revealRefusal(form, () => {
+        if (refusal?.field) {
+          setRefused(refusal);
+          setAdvanced(true);
+        } else {
+          setError(refusal?.message ?? message);
+        }
+      });
     } finally {
       setBusy(false);
     }
@@ -509,10 +510,11 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
       const message = (caught as Error).message;
       const refusal = kind === "telegram" ? credentialRefusal(kind, message) : undefined;
       // Addresses are one registry across every account: a taken one is said beside the field.
-      if (kind === "email" && /already used by another channel/i.test(message)) setAddressTaken(address.trim());
-      else if (refusal?.field) setRefused(refusal);
-      else setError(refusal?.message ?? message);
-      revealFirstInvalid(form);
+      revealRefusal(form, () => {
+        if (kind === "email" && /already used by another channel/i.test(message)) setAddressTaken(address.trim());
+        else if (refusal?.field) setRefused(refusal);
+        else setError(refusal?.message ?? message);
+      });
     } finally {
       setBusy(false);
     }

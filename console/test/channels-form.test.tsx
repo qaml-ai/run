@@ -73,6 +73,16 @@ function renderChannels({ channels = [telegram], routes = {}, defs = () => defin
   return requests;
 }
 
+/**
+ * The next frame comes before React draws a state set after an await, as it can under load: a refusal's reveal must find
+ * what it reveals already drawn (`revealRefusal`), or focus stays on the submit button.
+ */
+const framesBeforeRender = () =>
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+    callback(performance.now());
+    return 0;
+  });
+
 /** Answers in turn, the last one again after that. */
 const inTurn = (...answers: unknown[]) => {
   let next = 0;
@@ -250,6 +260,7 @@ describe("pasted keys", () => {
 
     await user.clear(token);
     await user.type(token, TELEGRAM_TOKEN);
+    framesBeforeRender();
     await user.click(sheet.getByRole("button", { name: "Add channel" }));
     await waitFor(() => expect(token.getAttribute("aria-invalid")).toBe("true"));
     expect(document.getElementById(token.getAttribute("aria-describedby")!)!.textContent).toBe(
@@ -357,6 +368,7 @@ describe("pasted keys", () => {
     await user.type(sheet.getByLabelText(/^New bot token/), SLACK_TOKEN);
     await user.click(advanced);
     expect(sheet.queryByLabelText(/^New bot token/)).toBeNull();
+    framesBeforeRender();
     await user.click(sheet.getByRole("button", { name: "Save" }));
     const token = await sheet.findByLabelText(/^New bot token/);
     await waitFor(() => expect(document.activeElement).toBe(token));

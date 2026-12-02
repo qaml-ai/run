@@ -1,4 +1,5 @@
 import { useCallback, useRef } from "react";
+import { flushSync } from "react-dom";
 
 /**
  * Focus goes back to whatever opened a dialog or sheet when it closes, even when the opener was a menu item that's gone
@@ -85,4 +86,14 @@ export function revealFirstInvalid(form: HTMLElement | null | undefined) {
       if (element.getAttribute("aria-invalid") === "true") element.focus({ preventScroll: true });
     },
   );
+}
+
+/**
+ * `revealFirstInvalid` for what the server refused, after an await: `mark` sets the state that marks the field (or shows
+ * the alert) and is drawn at once, so the reveal finds it. A state set after an await is drawn on React's own schedule,
+ * which can come after the next frame; the reveal would then look at the form as it was and leave focus on Save.
+ */
+export function revealRefusal(form: HTMLElement | null | undefined, mark: () => void) {
+  flushSync(mark);
+  revealFirstInvalid(form);
 }

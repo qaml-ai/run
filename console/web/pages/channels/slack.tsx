@@ -5,7 +5,7 @@ import { ErrorAlert } from "@/components/common";
 import { useSheetEdits } from "@/components/sheet-guard";
 import { api, type Channel, type ChannelEvent } from "@/lib/api";
 import { slackAppMade } from "@/lib/channel-activity";
-import { revealFirstInvalid, revealSoon } from "@/lib/focus";
+import { revealFirstInvalid, revealRefusal, revealSoon } from "@/lib/focus";
 import { cn } from "@/lib/utils";
 import {
   channelPath, type StepState, CheckStep, CopyField, LiveLine, ExternalButton, invalidProps, Field, credentialProblem,
@@ -50,9 +50,10 @@ function SlackConnect({ channel, onConnected }: { channel: Channel; onConnected:
     } catch (caught) {
       const message = (caught as Error).message;
       const refusal = credentialRefusal("slack", message);
-      if (refusal?.field) setRefused(refusal);
-      else setError(refusal?.message ?? message);
-      revealFirstInvalid(form);
+      revealRefusal(form, () => {
+        if (refusal?.field) setRefused(refusal);
+        else setError(refusal?.message ?? message);
+      });
     } finally {
       setBusy(false);
     }
