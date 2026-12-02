@@ -286,6 +286,7 @@ export interface LatestRun {
 export interface ListAgentsOptions {
   limit?: number;
   cursor?: string;
+  /** Agents whose key starts with this, ignoring case, or whose id does. Older servers match the key's case. */
   prefix?: string;
   definitionId?: string;
   order?: "recent" | "id";

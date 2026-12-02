@@ -535,6 +535,10 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
   - `/anthropic/v1/*` serves the Claude Managed Agents API on top of these: see
     [compat/anthropic-managed-agents.md](https://github.com/qaml-ai/run/blob/main/v2/docs/compat/anthropic-managed-agents.md).
 - `GET /v2/agents` / `GET /v2/agents/:idOrKey` / `DELETE /v2/agents/:idOrKey`
+  - Pages of `GET /v2/agents` (below) take two filters. `prefix=<text>` keeps agents whose key starts with it, ignoring
+    case (Unicode lowercase: `Support` finds `support-billing`), or whose id starts with it (V2-L27); `%`, `_` and `*`
+    are plain characters. `definitionId=<slug>` keeps agents made from that definition. Both filter `total` too. An
+    account object that predates V2-L27 matches the key's case exactly: fewer agents, never unfiltered.
   - `GET /v2/agents` returns `{ agents, failures24h }` and reports each agent's latest run (V2-L14). Each agent gains
     `latestRun` (`{ id, status, at, error? }`, or `null` until the agent reports a run), `needsInput` (its latest run is
     waiting for an answer) and `failedRuns24h` (its runs that failed in the last 24 hours). `status` is `running`,

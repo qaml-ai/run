@@ -1486,7 +1486,7 @@ function createTenantMcpServer(
     {
       limit: z.number().int().min(1).max(200).optional().describe("Maximum agents to return (default 50, max 200)"),
       cursor: z.string().optional().describe("Pagination cursor from a previous list_agents call"),
-      prefix: z.string().optional().describe("Filter agents whose key or id starts with this prefix"),
+      prefix: z.string().optional().describe("Filter agents whose key starts with this prefix, ignoring case, or whose id does"),
       definitionId: z.string().optional().describe("Filter agents by definition slug"),
     },
     readAnn,
