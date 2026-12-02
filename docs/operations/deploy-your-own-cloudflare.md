@@ -63,6 +63,7 @@ The names match the example configs. If you change one, change it in the config 
 ```sh
 npx wrangler r2 bucket create camelrun-v2-media
 npx wrangler r2 bucket create camelrun-v2-camelfs
+npx wrangler r2 bucket create camelrun-v2-camelfs-base
 npx wrangler queues create camelrun-v2-events
 npx wrangler queues create camelrun-v2-events-dlq
 npx wrangler d1 create camelrun-v2-ops   # put the printed database_id in the OPS_DB binding, then:
@@ -76,9 +77,13 @@ npx wrangler d1 migrations apply OPS_DB --remote -c worker/wrangler.example.json
 - **Upgrading a deployment made before 2026-12-02**: create the dead-letter queue first, then deploy. For camelAI's own:
   `npx wrangler queues create camelrun-v2-prod-events-dlq`, `npx wrangler queues create camelrun-v2-pilot-events-dlq`
   and `npx wrangler queues create camelrun-v2-chiridion-staging-events-dlq`.
+
+- **The base snapshot bucket** (`camelrun-v2-camelfs-base`) holds the base snapshot's artifacts (`CAMELFS_BASE=snapshot`,
+  [Base snapshot](#base-snapshot)). Only your deploy writes it; give no other token write access to it.
 - **Durable Objects** are created by the deploy, from each config's `migrations`.
 - **The container image** is built and pushed by the API Worker's deploy, from `camelfsd/Dockerfile.cf-container`.
-- **Workflows** (`ops-rollup`) are created by the deploy, from each config's `workflows`.
+- **Workflows** (`ops-rollup`, and `CAMELFS_BASE_WORKFLOW` and `CAMELFS_ENV_WORKFLOW` for the base snapshot) are
+  created by the deploy, from each config's `workflows`.
 - **Analytics Engine** creates the `camelrun_runs` dataset on the first write.
 - **AI Gateway**: use `default` and set nothing. To use a gateway of your own, create it (dashboard **AI > AI
   Gateway > Create Gateway**, or the API below), load credits on it, and set `CF_AI_GATEWAY_ID` to its id:
@@ -202,6 +207,8 @@ npx wrangler deploy -c ingress/wrangler.mine.jsonc --secrets-file ~/camelrun-sec
 - The API Worker's deploy builds the camelFS image (`camelfsd/Dockerfile.cf-container`) with Docker, pushes it to
   your account's registry and rolls it out to the container. A later deploy that did not change `v2/camelfsd/` can
   skip that with `--containers-rollout=none`, as camelAI's CI does (`.github/workflows/deploy.yml`).
+- With `CAMELFS_BASE=snapshot`, publish the base snapshot's artifacts before each deploy that changes `v2/camelfsd/`
+  ([Base snapshot](#base-snapshot)).
 - Durable Object code updates are deferred (`code_update_strategy`): a running object keeps its old code until it
   sleeps, for up to 24 hours. Keep that setting; it is what lets a deploy not kill running agents and containers.
 - `wrangler deploy --dry-run -c <config> --outdir dist/<name>` builds a Worker without uploading it. For the API
@@ -278,6 +285,9 @@ All in the example configs; you only change resource names.
 | `CODEMODE_SANDBOX` | Durable Object `CodemodeSandbox` (`script_name`) | API, codemode-sandbox | `codemode` | Defined by the codemode-sandbox Worker |
 | `MEDIA_BUCKET` | R2 | API | Required | Media, tool images, skills. Missing: `media_bucket_unconfigured` |
 | `CAMELFS_BUCKET` | R2 | API | Required | camelFS blobs and checkpoints |
+| `CAMELFS_BASE_BUCKET` | R2 | API | `CAMELFS_BASE=snapshot` | The base snapshot's daemon and tools tarball, by sha256. Written only by the deploy ([Base snapshot](#base-snapshot)). Missing: the base build fails, boots answer `503 sandbox_base_failed` |
+| `CAMELFS_BASE_WORKFLOW` | Workflow `CamelfsBaseWorkflow` | API | `CAMELFS_BASE=snapshot` | Builds the base snapshot. Not needed with `CAMELFS_BASE=image` |
+| `CAMELFS_ENV_WORKFLOW` | Workflow `CamelfsEnvironmentWorkflow` | API | `CAMELFS_BASE=snapshot` | Builds sandbox environments on the base snapshot. Not needed with `CAMELFS_BASE=image` |
 | `FONT_BUCKET` | R2 | svg-renderer | Optional | On-demand font cache (`svg-fonts/`); the media bucket |
 | `EVENTS_QUEUE` | Queue (producer and consumer) | API | Optional | Webhook delivery. Without it, deliveries run inline. The API Worker also consumes `<queue>-dlq`, its dead-letter queue |
 | `ANALYTICS` | Analytics Engine dataset | API | Optional | Run analytics (`camelrun_runs`) |
@@ -302,6 +312,8 @@ All in the example configs; you only change resource names.
 | `CAMELFS_BACKEND` | `cloudflare` when the camelFS DO and bucket are bound and `CAMELFS_URL` is unset | `cloudflare` (native, this guide) or `http` (an external camelfsd). Set it explicitly |
 | `CAMELFS_CONTAINER_INSTANCE` | `standard-1` | The Containers instance type of a workspace |
 | `CAMELFS_VM_IDLE_TIMEOUT_S` | `60` | Idle seconds before a workspace container is stopped |
+| `CAMELFS_BASE` | `image` | What a workspace container boots from: `image` (the camelFS image) or `snapshot` (a snapshot of Cloudflare's stock image with our daemon and tools, faster on hosts that have not pulled our image). See [Base snapshot](#base-snapshot). Any other value is refused |
+| `CAMELFS_BASE_TEST_HOOKS` | unset | Test only (the pilot): `true` lets `POST /v2/internal/camelfs/base/test-invalidate` point the base at a missing snapshot, adds `bench-boot` (one timed container start), and lets any tenant key call the base routes. Never set it in production |
 | `CAMELFS_URL` | `http://127.0.0.1:8790` | An external camelfsd, with `CAMELFS_BACKEND=http` (self-hosting) |
 | `AGENTCORE_COMPAT_ENABLED` | on | `false`, `0`, `off` or `no` answers 404 on the AgentCore routes |
 | `V1_MIGRATION` | `off` | camelAI's own v1 account claims (`claim`). Leave it `off` |
@@ -397,6 +409,30 @@ It needs `CAMELFS_BACKEND` = `cloudflare` with `CAMELFS_CONTAINER_URL` unset: an
 - The package-manager hosts (`packageManagers: true`) are the code constant `PACKAGE_MANAGER_HOSTS` in
   `worker/src/lib/network-policy.ts`.
 - With the `browser` builtin, `network` is refused (`400`): a browser's pages load from any host.
+
+### Base snapshot
+
+`CAMELFS_BASE=snapshot` boots workspace containers from a container snapshot of Cloudflare's stock
+`cloudflare/debian-trixie` image, with our daemon and the same tools as the camelFS image installed, instead of from
+the 709 MB image a host must pull first. How it works, what differs and how to watch it: `v2/docs/COLD_BOOT.md`
+(Base snapshot). It needs the Cloudflare Containers backend (snapshots are a Cloudflare feature; a self-hosted runtime
+stays on the image), and:
+
+- `CAMELFS_BASE_BUCKET` (`camelrun-v2-camelfs-base`), `CAMELFS_BASE_WORKFLOW` and `CAMELFS_ENV_WORKFLOW`, as in
+  `worker/wrangler.example.jsonc`, and a cron trigger (`"triggers": { "crons": ["*/15 * * * *"] }`) for the canary and
+  the post-deploy build. Without the cron the base is built by the first boot instead (which waits for it, about
+  1-2 minutes) and restore-tested weekly by its registry.
+- The artifacts published before the Worker that names them: from `v2/`,
+
+  ```sh
+  python3 camelfsd/base/camelfs_base.py build --out dist/camelfs-base     # Go and Python 3; no Docker
+  camelfsd/base/publish.sh camelrun-v2-camelfs-base dist/camelfs-base worker/wrangler.mine.jsonc
+  ```
+
+  The build is reproducible and must give the digests in `worker/src/camelfs/base-manifest.ts`; `publish.sh` refuses
+  anything else. camelAI's deploy does both (`.github/workflows/deploy.yml`).
+- `CAMELFS_BASE=image` switches back: containers boot the image again (logged as `bootFrom: "image"`), environments
+  are rebuilt on the image. Nothing falls back on its own.
 
 ### Read-only workspaces
 

@@ -7,7 +7,7 @@ import type { NetworkPolicy } from "../lib/network-policy.ts";
 import { sandboxEnvKey, type SandboxEnvironment, type SandboxEnvStatus } from "../lib/sandbox-env.ts";
 import { environmentHolderName, type VmEnvironment } from "./container-do.ts";
 
-type HolderStatus = SandboxEnvStatus & { snapshotId?: string };
+type HolderStatus = SandboxEnvStatus & { snapshotId?: string; baseKey?: string };
 
 function holder(env: Env, tenantId: string, envKey: string) {
   const ns = env.CAMELFS_CONTAINER_DO;
@@ -26,7 +26,7 @@ export async function ensureSandboxEnvironment(
   opts: { retry?: boolean } = {},
 ): Promise<SandboxEnvStatus> {
   const envKey = await sandboxEnvKey(spec, network);
-  const { snapshotId: _hidden, ...status } = await holder(env, tenantId, envKey).environmentEnsure({
+  const { snapshotId: _hidden, baseKey: _base, ...status } = await holder(env, tenantId, envKey).environmentEnsure({
     tenantId,
     envKey,
     spec,
@@ -46,7 +46,7 @@ export async function sandboxEnvironmentStatus(
   const envKey = await sandboxEnvKey(spec, network);
   const status = await holder(env, tenantId, envKey).environmentStatus(tenantId, envKey) as HolderStatus | null;
   if (!status) return null;
-  const { snapshotId: _hidden, ...rest } = status;
+  const { snapshotId: _hidden, baseKey: _base, ...rest } = status;
   return rest;
 }
 
@@ -78,7 +78,9 @@ export async function readySandboxEnvironment(
   let delay = 1_000;
   for (;;) {
     const status = await stub.environmentEnsure({ tenantId, envKey, spec, network: network ?? null }) as HolderStatus;
-    if (status.state === "ready" && status.snapshotId) return { envKey, snapshotId: status.snapshotId };
+    if (status.state === "ready" && status.snapshotId) {
+      return { envKey, snapshotId: status.snapshotId, ...(status.baseKey ? { baseKey: status.baseKey } : {}) };
+    }
     if (status.state === "failed") throw environmentFailedError(status);
     if (Date.now() + delay > deadline) {
       throw new ApiError(503, "environment_pending", `The sandbox environment ${envKey} is still being built (packages and setup commands install once); retry shortly`);

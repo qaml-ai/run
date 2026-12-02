@@ -30,6 +30,8 @@
     "STRIPE_MODE": "test",
     "CAMELFS_BACKEND": "cloudflare",
     "CAMELFS_CONTAINER_INSTANCE": "standard-1",
+    // image (our container image) or snapshot (a snapshot of Cloudflare's stock image; faster first boots).
+    "CAMELFS_BASE": "image",
     // A model one of your platform keys serves (GET /v2/models lists them).
     "DEFAULT_MODEL": "anthropic/claude-sonnet-5-5",
     "TOOL_IDENTITY_ISSUER": "https://run.example.com/v2",
@@ -55,11 +57,16 @@
     { "binding": "OPS_DB", "database_name": "camelrun-v2-ops", "migrations_dir": "migrations/ops" }
   ],
   "workflows": [
-    { "binding": "OPS_ROLLUP_WORKFLOW", "name": "camelrun-v2-ops-rollup", "class_name": "OpsRollupWorkflow" }
+    { "binding": "OPS_ROLLUP_WORKFLOW", "name": "camelrun-v2-ops-rollup", "class_name": "OpsRollupWorkflow" },
+    // CAMELFS_BASE=snapshot builds (src/camelfs/snapshot-workflows.ts; v2/docs/COLD_BOOT.md#base-snapshot); unused with image.
+    { "binding": "CAMELFS_BASE_WORKFLOW", "name": "camelrun-v2-camelfs-base", "class_name": "CamelfsBaseWorkflow" },
+    { "binding": "CAMELFS_ENV_WORKFLOW", "name": "camelrun-v2-camelfs-env", "class_name": "CamelfsEnvironmentWorkflow" }
   ],
   "r2_buckets": [
     { "binding": "MEDIA_BUCKET", "bucket_name": "camelrun-v2-media" },
-    { "binding": "CAMELFS_BUCKET", "bucket_name": "camelrun-v2-camelfs" }
+    { "binding": "CAMELFS_BUCKET", "bucket_name": "camelrun-v2-camelfs" },
+    // Written only by the deploy: the base snapshot's artifacts (CAMELFS_BASE=snapshot; docs/operations/deploy-your-own-cloudflare.md).
+    { "binding": "CAMELFS_BASE_BUCKET", "bucket_name": "camelrun-v2-camelfs-base" }
   ],
   "queues": {
     "producers": [

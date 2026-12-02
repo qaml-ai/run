@@ -100,6 +100,10 @@ jobs:
           # prints the stuck tests and kernel stacks, aborts the FUSE connections and fails.
           GO_TEST_WALL_SECONDS=360 scripts/go-test-ci.sh -timeout 4m ./...
           go build -o bin/camelfsd ./cmd/camelfsd
+      # The base snapshot's daemon is reproducible and its digest is compiled into the Worker (v2/docs/COLD_BOOT.md#base-snapshot).
+      - name: Check the camelFS base snapshot's daemon digest
+        working-directory: v2
+        run: python3 camelfsd/base/camelfs_base.py check-daemon
       - name: Build console SPA
         run: npm run build:console
       - name: Typecheck and bundle v2 Workers and SDK

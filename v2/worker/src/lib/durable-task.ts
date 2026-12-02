@@ -21,6 +21,10 @@ import { ApiError } from "../types.ts";
 export const DURABLE_TASKS = {
   agent_deletion: "AGENT_DELETION_WORKFLOW",
   ops_rollup: "OPS_ROLLUP_WORKFLOW",
+  /** The base snapshot's build (camelfs/snapshot-workflows.ts; CAMELFS_BASE=snapshot only). */
+  camelfs_base: "CAMELFS_BASE_WORKFLOW",
+  /** A sandbox environment's build on the base snapshot (CAMELFS_BASE=snapshot only). */
+  camelfs_environment: "CAMELFS_ENV_WORKFLOW",
 } as const;
 export type DurableTaskName = keyof typeof DURABLE_TASKS;
 
