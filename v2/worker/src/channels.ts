@@ -9,13 +9,14 @@ import {
   type ChannelView,
 } from "./tenant-do.ts";
 import { isMissingRpcMethod } from "./tenant-rpc.ts";
-import { ApiError, extractApiError, type AgentUpsertInput, type ChannelWebhookSettings, type Env } from "./types.ts";
+import { ApiError, type AgentUpsertInput, type ChannelWebhookSettings, type Env } from "./types.ts";
 import { adapterAgentKey, ensureChannelAgent } from "./channels/agents.ts";
 import { getChannelStub } from "./channels/stub.ts";
 import { buildAdapterCtx } from "./channels/ctx.ts";
 import { isSendError, type AccessMode, type ChannelScope, type RawRequest } from "./channels/contract.ts";
 import { getAdapter, isAdapterId, type AdapterId } from "./channels/registry.ts";
 import { processHttpInbound } from "./channels/http-inbound.ts";
+import { extractApiError } from "./types.ts";
 import { DEFAULT_LIMITS, EMAIL_DEFAULT_LIMITS, type ChannelAccess, type ChannelLimits, type ChannelRuntimeConfig } from "./channels/types.ts";
 
 export type { ChannelView };
