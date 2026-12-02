@@ -285,3 +285,40 @@ test("an agent run refused at admission (before any run row) writes funding_bloc
   assert.deepEqual(point?.blobs.slice(0, 7), ["funding_blocked", "test", "funding:run", "", "blocked", "azure/gpt-6.1-terra", "insufficient_credits"]);
   assert.equal(alerts.length, 0, "a self-serve tenant does not page");
 });
+
+test("a browser session cap of 0 or under the open sessions is confirmed and audited; other values apply alone", async t => {
+  const { tenant, patch } = await setup(t, { cash: 50 });
+  assert.equal((await tenant.acquireBrowserSessionLease("agt_a", "s1", 60_000)).ok, true);
+  assert.equal((await tenant.acquireBrowserSessionLease("agt_b", "s2", 60_000)).ok, true);
+
+  const dry = await patch({ browserSessionLimit: 0, dryRun: true });
+  assert.equal(dry.status, 200);
+  const dryBody = await dry.json() as { effect: unknown; browserEffect: { requiresConfirmation: boolean; open: number; before: number; after: number } };
+  assert.equal(dryBody.effect, null);
+  assert.deepEqual({ ...dryBody.browserEffect, message: undefined }, { requiresConfirmation: true, open: 2, before: 20, after: 0, message: undefined });
+
+  const refused = await patch({ browserSessionLimit: 0 });
+  assert.equal(refused.status, 409);
+  const body = await refused.json() as { error: { code: string; message: string } };
+  assert.equal(body.error.code, "confirmation_required");
+  assert.match(body.error.message, /cap of 0 refuses every browser_open/);
+  assert.equal((await patch({ browserSessionLimit: 1 })).status, 409, "under the 2 sessions open now");
+  assert.equal((await tenant.getProfile())!.browserSessionLimit, 20, "nothing changed");
+
+  assert.equal((await patch({ browserSessionLimit: 0, confirm: true })).status, 400, "confirm needs a reason");
+  assert.equal((await patch({ browserSessionLimit: 0, confirm: true, reason: "runaway browser use" })).status, 200);
+  assert.equal((await tenant.getProfile())!.browserSessionLimit, 0);
+  assert.equal((await tenant.acquireBrowserSessionLease("agt_c", "s3", 60_000)).ok, false);
+
+  // A roomy cap needs no confirmation and changes only that field; null puts the default back.
+  const roomy = await patch({ browserSessionLimit: 40, reason: "pilot" });
+  assert.equal(roomy.status, 200, await roomy.clone().text());
+  assert.equal((await patch({ browserSessionLimit: null })).status, 200);
+  const profile = (await tenant.getProfile())!;
+  assert.deepEqual([profile.browserSessionLimit, profile.monthlyCapUsd, profile.tier], [20, 0, profile.tier]);
+  assert.deepEqual((await tenant.listOpsAudit()).map((a) => [a.field, a.oldValue, a.newValue, a.reason]), [
+    ["browser_session_limit", "40", null, null],
+    ["browser_session_limit", "0", "40", "pilot"],
+    ["browser_session_limit", null, "0", "confirmed: runaway browser use"],
+  ]);
+});

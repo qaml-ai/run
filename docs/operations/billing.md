@@ -106,14 +106,20 @@ changes nothing:
 
 - an enforced cap at or below month-to-date spend, or one leaving under a day at the trailing rate;
 - turning on a hard cap for an internal tenant;
-- moving a tenant from internal to prepaid billing.
+- moving a tenant from internal to prepaid billing;
+- a browser session cap (`browserSessionLimit`) of 0, which refuses every `browser_open`, or one under the Chromium
+  sessions open now, which refuses new sessions until enough close (`browserEffect`: sessions open, the cap before
+  and after).
 
-Send the same body with `confirm: true` and a `reason` to apply it. `dryRun: true` returns the effect without
-writing. The ops account dialog asks for the effect first, shows it, and needs a ticked acknowledgement and a reason.
+Send the same body with `confirm: true` and a `reason` to apply it. `dryRun: true` returns the effects (`effect`,
+`browserEffect`) without writing. The ops account dialog asks for the effects first, shows them, and needs a ticked
+acknowledgement and a reason. It shows the browser session cap with the sessions open now and sends it only when it
+changed. `browserSessionLimit: null` puts back the default (20).
 
 ### Audit trail
 
-Every operator change to name, tier, cap, hard cap, billing mode, concurrency, rate limit, credit or infra credit
+Every operator change to name, tier, cap, hard cap, billing mode, concurrency, rate limit, browser session cap, credit
+or infra credit
 writes an `ops_audit` row in the tenant's `TenantDO`: when, who (`X-Ops-Viewer`, the ops sign-in identity the ingress
 sets), the field, the old and new values, and the reason. `tenant_profile.limits_updated_at` holds the last change.
 The ops account view (`GET /v2/admin/ops/account`, `audit`) lists the newest 100. Changes before 2026-12-01 were not

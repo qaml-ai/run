@@ -219,7 +219,8 @@ from self-serve accounts throughout, so camelBot's traffic never hides or inflat
 `GET /api/account?tenant=<id>` is the drill-down from a top account or agent: who the account is (its GitHub login,
 Google address or password address, kind, staff or erased, billing mode), its balance, credit bought (net of refunds)
 and free credit given; its model responses, cost and platform cost in the window, by model and by day; its channels
-(type and name); how many API keys, definitions, volumes and schedules it has; the providers it keeps its own key for;
+(type and name); how many API keys, definitions, repos and schedules it has (`counts.repos`; `counts.volumes` is the
+same count, deprecated, removed in the release after next); the providers it keeps its own key for;
 and the MCP clients it connected.
 
 It also lists up to 50 live agents, the most used first. For each: name, type, model, definition, built-ins, the
