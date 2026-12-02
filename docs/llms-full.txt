@@ -529,7 +529,10 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     from. `running` still means the agent holds a concurrency slot. Each agent also has `effectiveModel` (the concrete
     model it runs on now; `model` is `camelrun/default` for one that follows the account default) and `keyScope`.
     The list holds the 200 most recently active agents; `?limit=<1-200>&cursor=<nextCursor>` pages through every agent
-    instead (`{ agents, nextCursor?, total }`), and `&order=id` keeps the order stable while agents run. An agent reports from its first run after this
+    instead (`{ agents, nextCursor?, total, failures24h }`), and `&order=id` keeps the order stable while agents run.
+    Paged rows carry the same fields as the list's, `failedRuns24h` included, and every page carries the account-wide
+    `failures24h`, whatever `prefix` or `definitionId` filters it (V2-L19). Pages from an account object that predates
+    V2-L19 have neither field: treat that as unknown, not 0. An agent reports from its first run after this
     change, with no backfill: until then `latestRun` is `null`. Reports go through the agent's durable outbox, so
     `latestRun` can trail the run by a few seconds. While a release rolls out, the list can come without
     `failures24h` and the three new fields.

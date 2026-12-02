@@ -277,6 +277,8 @@ export interface AgentListPage {
   agents: AgentSummary[];
   nextCursor?: string;
   total: number;
+  /** Account-wide failed runs and affected agents in the last 24 hours, omitted by older servers. */
+  failures24h?: { runs: number; agents: number };
 }
 
 export interface AgentSummary {

@@ -62,6 +62,11 @@ export async function reportFixture(t: TestContext, oldAgent = false) {
   return {
     agent, call, mode: (mode: string) => call("tenant", "mode", { mode }),
     view: () => agentsView(url, owner.apiKey, fetcher),
+    async page(query: string) {
+      const response = await fetcher(`${url}/v2/agents?${query}`, { headers: { Authorization: `Bearer ${owner.apiKey}` } });
+      assert.equal(response.status, 200);
+      return response.json() as Promise<AgentListView & { nextCursor?: string; total: number }>;
+    },
     response: () => fetcher(url + "/v2/agents", { headers: { Authorization: "Bearer " + owner.apiKey } }),
     rows: () => call<Array<{ run_id: string; status: string; seq: number; attempts: number; next_attempt_at: number }>>("agent", "rows"),
   };

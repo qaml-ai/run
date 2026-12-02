@@ -81,8 +81,43 @@ test("run report delivery across AgentDO and TenantDO", { timeout: 90_000 }, asy
     assert.equal(view.agents.length, 200);
     assert.ok(!view.agents.some(a => a.id === "seed-1"));
     assert.deepEqual(view.failures24h, { runs: 3, agents: 2 });
+
+    const expectedFailures = new Map([
+      ["seed-1", 1],
+      [f.agent.id, view.agents.find(a => a.id === f.agent.id)!.failedRuns24h],
+    ]);
+    const expectedIds = new Set([f.agent.id, ...Array.from({ length: 201 }, (_, i) => `seed-${i + 1}`)]);
+    for (const order of ["recent", "id"]) {
+      const query = new URLSearchParams({ limit: "200" });
+      if (order === "id") query.set("order", order);
+      const paged = new Map<string, (typeof view.agents)[number]>();
+      let cursor: string | undefined;
+      do {
+        if (cursor !== undefined) query.set("cursor", cursor);
+        const page = await f.page(query.toString());
+        assert.deepEqual(page.failures24h, view.failures24h);
+        assert.equal(page.total, 202);
+        assert.ok(page.agents.length > 0);
+        for (const agent of page.agents) {
+          assert.ok(!paged.has(agent.id), `${agent.id} appeared twice in ${order} order`);
+          assert.equal(agent.failedRuns24h, expectedFailures.get(agent.id) ?? 0, agent.id);
+          paged.set(agent.id, agent);
+        }
+        cursor = page.nextCursor;
+      } while (cursor !== undefined);
+      assert.deepEqual(new Set(paged.keys()), expectedIds);
+      for (const agent of view.agents) assert.deepEqual(paged.get(agent.id), agent);
+    }
+    const filtered = await f.page("limit=1&prefix=seed-1");
+    assert.equal(filtered.agents.length, 1);
+    assert.deepEqual(filtered.failures24h, view.failures24h);
+    const noAgents = await f.page("limit=5&definitionId=no-such-definition");
+    assert.deepEqual(noAgents.agents, []);
+    assert.deepEqual(noAgents.failures24h, view.failures24h);
+
     await f.call("tenant", "delete", { agentId: "seed-1" });
     await report([old], "seed-1");
     assert.deepEqual((await f.view()).failures24h, { runs: 2, agents: 1 });
+    assert.deepEqual((await f.page("limit=200")).failures24h, { runs: 2, agents: 1 });
   });
 });

@@ -3,6 +3,7 @@ import type { RunReport } from "../../worker/src/pi/run-report-outbox.ts";
 import { ApiError, type Env } from "../../worker/src/types.ts";
 
 type Page = Awaited<ReturnType<RuntimeTenantDO["listAgents"]>>;
+type UnpagedEntries = Array<Omit<Page["agents"][number], "failedRuns24h">>;
 type Options = Parameters<RuntimeTenantDO["listAgents"]>[0];
 type Mode = "healthy" | "old" | "failure" | "replace-on-ack" | "view-error";
 
@@ -29,9 +30,9 @@ export class TenantDO extends RuntimeTenantDO {
     return super.listAgentsView();
   }
 
-  override listAgents(): Promise<Page["agents"]>;
+  override listAgents(): Promise<UnpagedEntries>;
   override listAgents(options: Options): Promise<Page>;
-  override async listAgents(options?: Options): Promise<Page | Page["agents"]> {
+  override async listAgents(options?: Options): Promise<Page | UnpagedEntries> {
     const result = options ? await super.listAgents(options) : await super.listAgents();
     if (await this.ctx.storage.get("report-mode") === "old") {
       for (const entry of Array.isArray(result) ? result : result.agents) {
@@ -39,7 +40,9 @@ export class TenantDO extends RuntimeTenantDO {
         Reflect.deleteProperty(entry, "keyScope");
         Reflect.deleteProperty(entry, "latestRun");
         Reflect.deleteProperty(entry, "needsInput");
+        Reflect.deleteProperty(entry, "failedRuns24h");
       }
+      if (!Array.isArray(result)) Reflect.deleteProperty(result, "failures24h");
     }
     return result;
   }
