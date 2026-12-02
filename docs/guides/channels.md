@@ -173,7 +173,9 @@ workspace paths. A channel sends at most `limits.proactivePerDay` (default 100) 
   connection) is marked `uncertain`: it is re-sent only where the platform deduplicates (HTTP), never on Telegram,
   Slack or email, and the turn is never run again. Uncertain and failed parts show in the event log.
 - **Inbound limits** (`limits`): `perSenderPerMinute` (default 10), `perSenderPerDay` (200), `perChannelPerDay`
-  (1,000), `proactivePerDay` (100). Past a limit the sender is told once per window, then dropped.
+  (1,000), `proactivePerDay` (100). Past a per-sender limit, that sender is told once per window, then dropped. Past
+  `perChannelPerDay`, only the first sender over it is told; every message after that is dropped until the window
+  resets.
 - **Event log**: `GET /v2/channels/:id/events` keeps 14 days of event ids and outcomes (`received`, `duplicate`,
   `access_denied`, `rate_limited`, `run_started`, `sent`, `retry`, `uncertain`, `failed`…), never message bodies.
 - **Test panel**: `POST /v2/channels/:id/test` with `{ "text" }` runs the channel's definition on a private test

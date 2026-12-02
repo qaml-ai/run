@@ -62,8 +62,9 @@ edited; motifs pause offscreen and paint a still frame under reduced motion.
   `web/lib/onboarding.ts`), then Overview. `/start` always opens Get started; `?start=code` opens step 3.
 - **URLs:** an agent's tabs (`/agents/:id/runs|files|schedules|settings`, none is Chat), a repository's
   (`/repos/:id/files|history`) and Integrations' (`/integrations/channels|webhooks`) are link tabs with their own URLs.
-  A run opens as `?run=`, a definition as `definitions?edit=`, New agent as `agents?new=1`, Add credit as
-  `settings/billing?add=credit`. Every old URL keeps working through `redirectFor`; unknown paths are a 404.
+  A run opens as `?run=`, a definition as `definitions?edit=`, a channel as `integrations/channels?channel=<id>`,
+  New agent as `agents?new=1`, Add credit as `settings/billing?add=credit`. Every old URL keeps working through
+  `redirectFor`; unknown paths are a 404.
 - **One container.** Every page sits in the same `max-w-6xl` column, so titles share one left edge. Settings
   (`max-w-4xl`) and Get started (`max-w-3xl`) are narrower inside it, on the same edge. Gutters are 16px on phones,
   24px from 640px, 40px from 1024px. Pages don't add their own outer width. The one exception is an agent's Chat:
@@ -99,15 +100,17 @@ edited; motifs pause offscreen and paint a still frame under reduced motion.
   then a Card of `SettingsRows` or a TableFrame).
 - **Empty.** `EmptyState`: icon, what the thing is, one sentence, one primary action, a docs link that names its page.
 - **Forms.** A `Dialog` for three fields or fewer (`mobile="sheet"` for any form: a bottom sheet on phones, its footer
-  stuck to the bottom); a right `Sheet` for longer ones (`SheetBody` scrolls, `SheetFooter` stays). Cancel first, the
-  primary last. One Save per section. A field you can leave empty is `<Label optional>` ("(optional)", muted) and
-  nothing else marks it; helper text says what happens if it's empty. `Advanced` closes the fields most people leave
-  alone and names what's inside ("Advanced · repository, model key set").
+  stuck to the bottom); a right `Sheet` for longer ones (`SheetBody` scrolls, `SheetFooter` stays; on phones it rises
+  as a bottom sheet 90% of the screen tall whatever it holds, so it never jumps). Cancel first, the primary last. One
+  Save per section. A field you can leave empty is `<Label optional>` ("(optional)", muted) and nothing else marks it;
+  helper text says what happens if it's empty. `Advanced` closes the fields most people leave alone and names what's
+  inside ("Advanced · repository, model key set").
 - **Choices.** Four or fewer short options: `ToggleGroup` (segmented; outlined in ink when chosen). Choosing a kind
   before its fields: `RadioGroupCard` (2px ink border and an 8px ink square when chosen). `Checkbox` for many-of;
-  `Select` for longer lists; `ModelCombobox` for models (grouped by provider, prices per 1M, unavailable models
-  disabled with the reason); `ToolPicker` for tools (everyday ones first, "More tools · human" closed below, and tools
-  it doesn't list are always kept).
+  `Select` for longer lists; `DefinitionCombobox` for a definition (searchable, grouped, with the agents that use it);
+  `ModelCombobox` for models (grouped by provider, prices per 1M, unavailable models disabled with the reason);
+  `ToolPicker` for tools (everyday ones first, "More tools · human" closed below, and tools it doesn't list are always
+  kept).
 - **Shown once.** `SecretReveal` for API keys, webhook signing secrets and channel secrets: "Shown once", the value in
   mono, the primary Copy, one sentence on where to keep it, a docs link; then a secondary Done or Continue.
 - **Help.** `InfoTip` opens on hover (150ms, with a grace so the pointer can move in), on focus and on tap: two plain
@@ -182,7 +185,7 @@ name an API term when someone needs it. En dash "–" for an empty value.
 | concurrency | **Running at once** ("2 of 10") |
 | balance | **Credit** |
 | a channel, a webhook | **Add channel**, **Add webhook** (never "New"); who may write is **Who can use it** (Only me, Allowlist, Workspace, Anyone); **pair** to become its owner; **Turn off / Turn on**; an old JSON-posting row is **legacy** (webhooks are events out) |
-| a channel's scope | **Conversations** ("One agent per thread") |
+| a channel's scope | **Conversations** ("One agent per thread"; Telegram has no threads: "One agent per chat or topic") |
 | camelRun v2 | **camelRun**, never "v2" |
 | the API key variable | `CAMELRUN_API_KEY`, as `docs/quickstart.md` has it |
 

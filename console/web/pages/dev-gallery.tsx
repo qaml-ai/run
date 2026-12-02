@@ -6,6 +6,7 @@ import { LineLabel } from "@/components/charts";
 import { CodeBlock, ConfirmButton, EmptyState, ErrorAlert, Stats } from "@/components/common";
 import { DocsLink, InfoTip } from "@/components/info-tip";
 import { ModelCombobox } from "@/components/model-combobox";
+import { DefinitionCombobox, type DefinitionOption } from "@/components/definition-combobox";
 import { IntegrationsHeader } from "@/components/console-nav";
 import { DetailHeader, LinkTabs, PageHeader, TabIntro } from "@/components/page-header";
 import { RelativeTime } from "@/components/relative-time";
@@ -238,10 +239,19 @@ const MODELS: Model[] = [
   cost: { input: input as number, output: output as number }, available: available as boolean,
 }));
 
+const ANSWER_OPTIONS: DefinitionOption[] = [
+  { value: "none", label: "No definition", meta: "default model, no instructions" },
+  { value: "support", label: "support", mono: true, group: "Definitions", meta: "support-triage and 2 more run on it", keywords: "support-triage" },
+  { value: "research", label: "research", mono: true, group: "Definitions" },
+  { value: "agent:1", label: "support-triage", mono: true, group: "Copy an agent's setup", meta: "a copy that won't follow its changes", chosenMeta: "a copy" },
+  { value: "agent:2", label: "weekly-digest", mono: true, group: "Copy an agent's setup", meta: "a copy that won't follow its changes", chosenMeta: "a copy" },
+];
+
 function FieldSection() {
   const [model, setModel] = useState("anthropic/claude-sonnet-4-5");
   const [empty, setEmpty] = useState("");
   const [required, setRequired] = useState("openai/gpt-5");
+  const [answers, setAnswers] = useState("support");
   return (
     <Section id="fields" title="Fields" note="32px, 13px text (16px on phones so iOS doesn't zoom). Labels are 13px medium; a non-obvious label gets an InfoTip; a field you can leave empty ends its label with “(optional)” and nothing else marks it. Placeholders sit one step lighter than typed text. Advanced names what's inside it.">
       <Specimen>
@@ -271,6 +281,18 @@ function FieldSection() {
           <div className="grid gap-2">
             <Label htmlFor="g-model-required">Model, required (clearable=false)</Label>
             <ModelCombobox id="g-model-required" value={required} onChange={setRequired} models={MODELS} clearable={false} placeholder="Pick a model" />
+          </div>
+          <div className="grid gap-2">
+            <Label htmlFor="g-answers">Answers with (DefinitionCombobox)</Label>
+            <DefinitionCombobox
+              id="g-answers"
+              value={answers}
+              onChange={setAnswers}
+              options={ANSWER_OPTIONS}
+              searchPlaceholder="Search definitions and agents"
+              label="Definitions and agents"
+            />
+            <p className="text-muted-foreground text-xs/4">Searchable, at the field's width. The page passes the rows and their groups.</p>
           </div>
           <div className="grid gap-2">
             <Label htmlFor="g-instructions">Instructions</Label>

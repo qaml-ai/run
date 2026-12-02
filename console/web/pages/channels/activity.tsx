@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { ArrowRight, Loader2 } from "lucide-react";
+import { ArrowRight, ExternalLink, Loader2 } from "lucide-react";
 import { AgentMarkdown } from "@/components/agent-markdown";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
@@ -365,7 +365,7 @@ export function ActivityList({ channel, refresh, showUndelivered, onChanged }: {
         if (!place.id) return text;
         return (
           <Tooltip>
-            <TooltipTrigger delay={300} render={<span />} className="cursor-default">{text}</TooltipTrigger>
+            <TooltipTrigger delay={300} render={<span tabIndex={0} />} className="focus-visible:ring-ring cursor-default outline-none focus-visible:ring-2">{text}</TooltipTrigger>
             <TooltipContent side="top">{place.mono ? `${place.id}: ${place.words}` : place.id}</TooltipContent>
           </Tooltip>
         );
@@ -436,6 +436,8 @@ export function ActivityList({ channel, refresh, showUndelivered, onChanged }: {
                 {(reason || link || canAllow) && (
                   <div className="text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-1 text-xs/4">
                     {reason && <span className="min-w-0 text-pretty">{reason}</span>}
+                    {/* Who they are, as far as the log can say: shown, not only in the tooltip, since Allow lets them in. */}
+                    {canAllow && <span>Telegram user <span className="text-foreground font-mono">{sender}</span></span>}
                     {link}
                     {canAllow && (
                       <Button size="sm" variant="outline" className="h-6 px-2 text-xs" onClick={() => setAllowing({ sender: sender!, at: row.at })}>
@@ -456,10 +458,16 @@ export function ActivityList({ channel, refresh, showUndelivered, onChanged }: {
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Allow this person?</AlertDialogTitle>
-            <AlertDialogDescription>
-              Telegram user <span className="text-foreground font-mono">{allowing?.sender}</span> wrote at {allowing ? formatDateTime(allowing.at) : ""}.
-              Only allow someone you asked to message the bot: the bot answers them from their next message, on your credit.
-              {channel.access?.mode !== "allowlist" && " Who can use it changes from Only me to Allowlist: you, and the people on the list."}
+            <AlertDialogDescription render={<div className="grid gap-2" />}>
+              <p>
+                Telegram user <span className="text-foreground font-mono">{allowing?.sender}</span> wrote at {allowing ? formatDateTime(allowing.at) : ""}.
+                The bot answers them from their next message, on your credit.
+              </p>
+              <p>
+                Only allow someone you asked to message the bot. To check it's them, ask for their user ID: messaging{" "}
+                <a href="https://t.me/userinfobot" target="_blank" rel="noreferrer" className="text-foreground inline-flex items-center gap-0.5 underline underline-offset-4">@userinfobot<ExternalLink className="size-3" aria-hidden="true" /></a> on Telegram shows it.
+              </p>
+              {channel.access?.mode !== "allowlist" && <p>Who can use it changes from Only me to Allowlist: you, and the people on the list.</p>}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

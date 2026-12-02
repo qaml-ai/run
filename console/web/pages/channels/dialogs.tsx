@@ -2,10 +2,13 @@ import { useRef, useState, type FormEvent } from "react";
 import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Input } from "@/components/ui/input";
+import { ErrorAlert } from "@/components/common";
 import { api, type Channel } from "@/lib/api";
 import { revealFirstInvalid } from "@/lib/focus";
-import { channelPath, ExternalButton, botFather, invalidProps, Field } from "./shared";
+import {
+  channelPath, ExternalButton, botFather, invalidProps, Field, credentialProblem, credentialRefusal, type CredentialRefusal,
+  SecretInput,
+} from "./shared";
 
 // ---- reconnect a channel its platform turned off
 
@@ -21,28 +24,30 @@ export function ReconnectDialog({ channel, reason, onClose, onReconnected }: {
   onReconnected: (channel: Channel) => void;
 }) {
   const slack = channel.adapter === "slack";
+  const kind = slack ? "slack" : "telegram";
   const tokenRef = useRef<HTMLInputElement>(null);
   const [botToken, setBotToken] = useState("");
   const [signingSecret, setSigningSecret] = useState("");
   const [checked, setChecked] = useState(false);
   const [busy, setBusy] = useState(false);
-  // What the API said when it refused them, shown beside the field it's about.
-  const [refused, setRefused] = useState<{ field: "token" | "secret"; message: string }>();
+  // What the platform (or the API's own check) said about the keys, beside the field it's about. Anything else goes
+  // above them.
+  const [refused, setRefused] = useState<CredentialRefusal>();
+  const [error, setError] = useState<string>();
   const tokenId = `reconnect-token-${channel.id}`;
   const secretId = `reconnect-secret-${channel.id}`;
-  const tokenMissing = !botToken.trim();
-  const secretMissing = slack && !signingSecret.trim();
-  const tokenError = checked && tokenMissing
-    ? slack ? "Paste the new bot token. It starts with xoxb-." : "Paste the new bot token from @BotFather."
-    : refused?.field === "token" ? refused.message : undefined;
-  const secretError = checked && secretMissing ? "Paste the app's signing secret." : refused?.field === "secret" ? refused.message : undefined;
+  const tokenProblem = credentialProblem(kind, "botToken", botToken, slack ? "Paste the new bot token. It starts with xoxb-." : "Paste the new bot token from @BotFather.");
+  const secretProblem = slack ? credentialProblem(kind, "signingSecret", signingSecret, "Paste the app's signing secret.") : undefined;
+  const tokenError = (checked ? tokenProblem : undefined) ?? (refused?.field === "botToken" ? refused.message : undefined);
+  const secretError = (checked ? secretProblem : undefined) ?? (refused?.field === "signingSecret" ? refused.message : undefined);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
     setChecked(true);
     setRefused(undefined);
-    if (tokenMissing || secretMissing) {
+    setError(undefined);
+    if (tokenProblem || secretProblem) {
       revealFirstInvalid(form);
       return;
     }
@@ -52,7 +57,9 @@ export function ReconnectDialog({ channel, reason, onClose, onReconnected }: {
       onReconnected(await api<Channel>(channelPath(channel.id), { method: "PATCH", body: { credentials } }));
     } catch (caught) {
       const message = (caught as Error).message;
-      setRefused({ field: /signingSecret|signing secret/i.test(message) ? "secret" : "token", message });
+      const refusal = credentialRefusal(kind, message);
+      if (refusal?.field) setRefused(refusal);
+      else setError(refusal?.message ?? message);
       revealFirstInvalid(form);
     } finally {
       setBusy(false);
@@ -73,6 +80,7 @@ export function ReconnectDialog({ channel, reason, onClose, onReconnected }: {
                   : "Telegram stopped accepting this channel's bot token. Get a new one from BotFather, then paste it here."}
             </DialogDescription>
           </DialogHeader>
+          <ErrorAlert error={error} title="Nothing was saved" className="mb-0" />
           {/* The app's own page, not the manifest link: that would make a second app. */}
           {slack && <div><ExternalButton href="https://api.slack.com/apps" variant="outline">Open your Slack apps</ExternalButton></div>}
           <Field
@@ -83,35 +91,28 @@ export function ReconnectDialog({ channel, reason, onClose, onReconnected }: {
               ? <>In the app, under <strong className="font-medium">OAuth &amp; Permissions</strong>{reason === "signature" ? "" : ", after you reinstall it"}.</>
               : <>Send <code className="text-foreground font-mono">/token</code> to {botFather} and pick this bot.</>}
           >
-            <Input
+            <SecretInput
               ref={tokenRef}
               id={tokenId}
-              type="password"
-              autoComplete="off"
-              spellCheck={false}
               placeholder={slack ? "xoxb-…" : "123456789:AA…"}
-              className="font-mono"
               value={botToken}
               {...invalidProps(tokenError, tokenId)}
               onChange={event => {
                 setBotToken(event.target.value);
-                if (refused?.field === "token") setRefused(undefined);
+                if (refused?.field === "botToken") setRefused(undefined);
               }}
             />
           </Field>
           {slack && (
             <Field id={secretId} label="Signing secret" error={secretError} help={<>In the app, under <strong className="font-medium">Basic Information</strong>.</>}>
-              <Input
+              <SecretInput
                 id={secretId}
-                type="password"
-                autoComplete="off"
-                spellCheck={false}
-                className="font-mono"
+                label="signing secret"
                 value={signingSecret}
                 {...invalidProps(secretError, secretId)}
                 onChange={event => {
                   setSigningSecret(event.target.value);
-                  if (refused?.field === "secret") setRefused(undefined);
+                  if (refused?.field === "signingSecret") setRefused(undefined);
                 }}
               />
             </Field>

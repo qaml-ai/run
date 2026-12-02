@@ -19,7 +19,7 @@ import {
   channelPath, kindOf, kindLabel, platformOf, DAY_MS, KindIcon, inboundUrl, emailAddress, accountLine, botLink,
   pairs, ownerNeeded, pairingOptional, needsPairing, cantReply, disconnected, switchable, channelStatus,
   emailReachHelp, slackReachLine, offSentence, ownerDomain, extraAllowed, accessSummary, scopeLabel, limitsLine,
-  CREDENTIAL_LABEL, howItWorks, CopyField, DoneLine, useTabVisible, readFlag, writeFlag,
+  CREDENTIAL_LABEL, howItWorks, CopyField, DoneLine, useTabVisible, readFlag, writeFlag, readNumber, writeNumber, copyLinkItem,
 } from "./shared";
 import { type HeldCode, heldCode, ownerWords, whoPairs, PairingPanel } from "./pairing";
 import { SlackChecklist } from "./slack";
@@ -28,6 +28,9 @@ import { HttpSteps, SlackWebhookSteps, CantDoYet } from "./how-to";
 import { TestPanel, type EventsResponse, eventsPath, ActivityList } from "./activity";
 
 // ---- a channel, top to bottom
+
+/** The id of the newest reply in the log that didn't arrive (ids only grow), 0 for none. */
+const newestUndelivered = (read: EventsResponse) => Math.max(0, ...read.undelivered.map(part => part.id));
 
 type ChannelDetail = Channel & { summary?: ChannelSummary };
 
@@ -79,7 +82,23 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
   const [pairError, setPairError] = useState<string>();
   const [repairing, setRepairing] = useState(false);
   const [justPaired, setJustPaired] = useState<string>();
-  const [activityOpen, setActivityOpen] = useState(false);
+  // Activity being open is part of the channel's URL (`&activity=1`), so Back from a run it links to, or a reload, finds
+  // it open again. Only where the URL names this channel: the list's sheet, or Add channel's once the channel is made.
+  const urlNamesIt = () => new URLSearchParams(location.search).get("channel") === listed.id;
+  const [activityOpen, setActivityOpenState] = useState(() => urlNamesIt() && new URLSearchParams(location.search).get("activity") === "1");
+  const restoredActivity = useRef(activityOpen);
+  function setActivityOpen(open: boolean) {
+    setActivityOpenState(open);
+    if (!urlNamesIt()) return;
+    const url = new URL(location.href);
+    if (open) url.searchParams.set("activity", "1");
+    else url.searchParams.delete("activity");
+    history.replaceState(history.state, "", url);
+  }
+  useEffect(() => {
+    // Opened again with Activity open: take the person back down to it.
+    if (restoredActivity.current) revealSoon(() => document.getElementById(`activity-${listed.id}`), "start");
+  }, [listed.id]);
   const [refresh, setRefresh] = useState(0);
   // What just worked here (turned on, reconnected, Slack's first message), said once under the alert.
   const [justDone, setJustDone] = useState<string | undefined>(notice);
@@ -95,8 +114,9 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
 
   const live = pairing && pairing.expiresAt > Date.now() ? pairing : undefined;
   const tabVisible = useTabVisible();
-  // Holding a code (one this page shows): re-read the channel every 3 seconds until it's used, while the tab is in view.
-  const res = useApi<ChannelDetail>(channelPath(listed.id), live && tabVisible ? 3_000 : undefined);
+  // Re-read the channel while its sheet is open and the tab is in view, so its conversation count and undelivered
+  // replies stay current: every 10 seconds, or every 3 while a code this page shows waits to be used.
+  const res = useApi<ChannelDetail>(channelPath(listed.id), tabVisible ? (live ? 3_000 : 10_000) : undefined);
   // When this read arrived, to tell a read made after a code from one made before it.
   const readAt = useMemo(() => (res.data ? Date.now() : 0), [res.data]);
   const channel: Channel = local ?? res.data ?? listed;
@@ -110,6 +130,44 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
   const unpaired = needsPairing(channel, paired);
   const pending = channel.status === "pending_credentials";
   const undelivered = (summary?.uncertain ?? 0) + (summary?.failed ?? 0);
+  // Dismissing the alert remembers, in this browser, the newest reply that hadn't arrived: the alert comes back only for
+  // a newer one. Counts can't tell new from old (old ones leave the log as new ones come), so a channel with a dismissal
+  // reads the log's ids whenever its count changes. Activity keeps its "N not delivered" either way.
+  const dismissedKey = `camelrun:undelivered-dismissed:${listed.id}`;
+  const [dismissedId, setDismissedId] = useState(() => readNumber(dismissedKey));
+  // Since the dismissal: the newest id, and how many arrived after it (unknown when the log didn't load).
+  const [since, setSince] = useState<{ newest: number; count?: number }>();
+  useEffect(() => {
+    if (!dismissedId || undelivered === 0) return;
+    let cancelled = false;
+    api<EventsResponse>(eventsPath(listed)).then(
+      read => {
+        if (!cancelled) setSince({ newest: newestUndelivered(read), count: read.undelivered.filter(part => part.id > dismissedId).length });
+      },
+      // The log didn't load: show the alert rather than hide a new one.
+      () => { if (!cancelled) setSince({ newest: Number.MAX_SAFE_INTEGER }); },
+    );
+    return () => { cancelled = true; };
+  }, [dismissedId, undelivered, listed]);
+  const undeliveredAlert = undelivered > 0 && (!dismissedId || (!!since && since.newest > dismissedId));
+  // After a dismissal, the alert counts only the replies that are new since.
+  const newSince = dismissedId && since?.count !== undefined ? since.count : undefined;
+
+  async function dismissUndelivered() {
+    let newest: number | undefined;
+    try {
+      newest = newestUndelivered(await api<EventsResponse>(eventsPath(channel)));
+      writeNumber(dismissedKey, newest);
+    } catch {
+      // Not remembered: it stays away while this sheet is open.
+    }
+    // The keyboard moves to Activity (which still counts them) before the alert and its button go.
+    const activity = document.getElementById(`activity-${channel.id}`)?.querySelector("button");
+    activity?.focus({ preventScroll: true });
+    setSince(newest === undefined ? undefined : { newest, count: 0 });
+    setDismissedId(newest ?? Number.MAX_SAFE_INTEGER);
+    revealSoon(() => activity, "nearest");
+  }
   const address = emailAddress(channel);
   const credentials = Object.entries(channel.credentials ?? {});
   const fromName = typeof channel.settings?.fromName === "string" ? channel.settings.fromName : undefined;
@@ -296,10 +354,12 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
         </Button>
       </AlertAction>
     </Alert>
-  ) : unpaired && !pairInChecklist ? pairAlert : undelivered > 0 && !pending ? (
+  ) : unpaired && !pairInChecklist ? pairAlert : undeliveredAlert && !pending ? (
     <Alert variant="warning">
       <AlertTriangle />
-      <AlertTitle>{undelivered} {undelivered === 1 ? "reply" : "replies"} not delivered</AlertTitle>
+      <AlertTitle>
+        {newSince ? `${newSince} new ${newSince === 1 ? "reply" : "replies"} not delivered` : `${undelivered} ${undelivered === 1 ? "reply" : "replies"} not delivered`}
+      </AlertTitle>
       <AlertDescription>
         {failedReplies === 0
           ? `We can't confirm ${undelivered === 1 ? "it" : "they"} arrived. Activity shows which, and why.`
@@ -312,6 +372,7 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
         }}>
           Show
         </Button>
+        <Button size="sm" variant="ghost" onClick={() => void dismissUndelivered()}>Dismiss</Button>
       </AlertAction>
     </Alert>
   ) : null;
@@ -381,7 +442,8 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
       <dt className="text-muted-foreground">Answers with</dt>
       <dd className="min-w-0">
         {channel.definition
-          ? <RefLink to={`definitions?edit=${encodeURIComponent(channel.definition)}`}>{channel.definition}</RefLink>
+          // Wrapped, not cut off: on a phone a long name would otherwise end in "…" with no way to read the rest.
+          ? <RefLink to={`definitions?edit=${encodeURIComponent(channel.definition)}`} className="whitespace-normal [overflow-wrap:anywhere]">{channel.definition}</RefLink>
           : <span>No definition <span className="text-muted-foreground">(default model, no instructions)</span></span>}
       </dd>
       {channel.access && kind !== "http" && !legacy && (
@@ -418,7 +480,7 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
         <>
           <dt className="text-muted-foreground">Conversations</dt>
           <dd className="min-w-0">
-            {scopeLabel(channel.scope)}
+            {scopeLabel(channel.scope, kind)}
             {summary && (
               <span className="text-muted-foreground"> · {summary.conversations ? `${summary.conversations.toLocaleString("en-US")} so far` : "none yet"}</span>
             )}
@@ -478,6 +540,7 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
   if (link) menu.push({ label: "Copy bot link", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(link) });
   else if (channel.adapter === "email" && address) menu.push({ label: "Copy address", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(address) });
   else if (channel.adapter === "http" || legacy) menu.push({ label: "Copy URL", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(url) });
+  menu.push(copyLinkItem(channel));
   menu.push({ label: "Delete channel", description: "Stops it for good; its agents keep their conversations.", icon: <Trash2 />, destructive: true, onSelect: () => onDelete(channel) });
 
   const description = [kindLabel(channel), accountLine(channel), legacy ? "legacy" : undefined].filter(Boolean).join(" · ");
@@ -489,7 +552,7 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
         <div className="flex min-w-0 items-center gap-2.5">
           <SheetTitle tabIndex={-1} className="flex min-w-0 items-center gap-2 outline-none">
             <KindIcon kind={kind} className="text-foreground" />
-            <span className="truncate">{channel.name}</span>
+            <span className="min-w-0 break-words">{channel.name}</span>
           </SheetTitle>
           <Status status={status} className="shrink-0" />
           <RowMenu label={`More actions for ${channel.name}`} items={menu} align="end" className="-my-1 ml-auto shrink-0" />

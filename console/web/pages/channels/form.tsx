@@ -1,14 +1,15 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupCard } from "@/components/ui/radio-group";
-import { Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectSeparator, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Advanced } from "@/components/advanced";
+import { toolCount } from "@/components/agent-new-sheet";
 import { ErrorAlert } from "@/components/common";
+import { DefinitionCombobox, type DefinitionOption } from "@/components/definition-combobox";
 import { InfoTip } from "@/components/info-tip";
 import { SecretReveal } from "@/components/secret-reveal";
 import { isDismissal, SheetEditsProvider, useSheetGuard } from "@/components/sheet-guard";
@@ -22,9 +23,10 @@ import { cn } from "@/lib/utils";
 import { agentSetup, ownAgents } from "@/pages/definitions";
 import {
   type Kind, KINDS, KIND_ORDER, channelPath, kindLabel, NONE, AGENT, KindIcon, emailAddress, accountLine, isHttpUrl,
-  slugPart, randomSecret, splitEntries, takenName, examplePlaceholder, ownerDomain, type AccessState, accessBody,
+  randomSecret, splitEntries, takenName, examplePlaceholder, ownerDomain, type AccessState, accessBody,
   accessProblem, limitFields, DEFAULT_LIMITS, type LimitInputs, limitInputs, badLimit, changedLimits, numericLimits,
-  LIMITS, botFather, errorId, invalidProps, Field, sheetTitle, isPhone,
+  LIMITS, botFather, errorId, invalidProps, Field, sheetTitle, isPhone, credentialProblem, credentialRefusal,
+  type CredentialRefusal, SecretInput,
 } from "./shared";
 import { LimitsFieldset, AccessField, ScopeField } from "./fields";
 import { type HeldCode, heldCode } from "./pairing";
@@ -33,6 +35,39 @@ import { ChannelView } from "./sheet";
 /** Limits typed differently from the ones the form started with. */
 const limitsEdited = (limits: LimitInputs, from: LimitInputs) =>
   (Object.keys(from) as (keyof LimitInputs)[]).some(key => limits[key].trim() !== from[key]);
+
+// ---- what answers: a definition, an agent's setup to copy, or no definition
+
+const NO_DEFINITION: DefinitionOption = { value: NONE, label: "No definition", meta: "default model, no instructions" };
+
+/** What a copied setup is called: `<agent>-<kind>`, or the agent's own name when it already says the kind ("help-slack"). */
+const copyBase = (agent: string, kind: string) => (agent.split(/[-_.]/).includes(kind) ? agent : `${agent}-${kind}`);
+
+/** `base`, or the first of `base-2`, `base-3`… that no definition has: a copied setup never overwrites one. */
+function freeName(base: string, taken: string[]) {
+  const names = new Set(taken);
+  if (!names.has(base)) return base;
+  let n = 2;
+  while (names.has(`${base}-${n}`)) n += 1;
+  return `${base}-${n}`;
+}
+
+/** Under Answers with, once a definition is chosen: what it runs (its model, its tools) and when its edits arrive. */
+function DefinitionSummary({ definition, note }: { definition?: Definition; note: string }) {
+  return (
+    <div className="bg-card grid gap-0.5 border px-3 py-2.5">
+      {/* Unknown until the list loads, or for one that's gone: then only when its edits arrive. */}
+      {definition?.config && (
+        <p className="text-[13px]/5 break-words">
+          {definition.config.model ? <span className="font-mono text-xs">{definition.config.model}</span> : "Account default"}
+          {" · "}
+          {toolCount(definition.config.builtins?.length ?? 0)}
+        </p>
+      )}
+      <p className="text-muted-foreground text-xs/4 text-pretty">{note}</p>
+    </div>
+  );
+}
 
 // ---- edit a channel
 
@@ -60,6 +95,9 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
   const [checked, setChecked] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
+  // What the platform (or the API's own check) said about a new token or secret: beside its field, not in the alert.
+  const [refused, setRefused] = useState<CredentialRefusal>();
+  const titleRef = useRef<HTMLHeadingElement>(null);
 
   const hasAccess = !legacy && kind !== "http";
   const secrets = !legacy && (kind === "telegram" || kind === "slack");
@@ -75,17 +113,29 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
   const limitError = limitFields(kind).some(field => badLimit(limits[field.key])) ? "Limits are whole numbers from 1." : undefined;
   const credentialError = kind === "slack" && !legacy && !!botToken.trim() !== !!signingSecret.trim()
     ? "Paste both the bot token and the signing secret." : undefined;
+  // Empty sends nothing; what's pasted is checked before it's sent.
+  const tokenProblem = secrets ? credentialProblem(kind, "botToken", botToken) : undefined;
+  const secretProblem = secrets && kind === "slack" ? credentialProblem(kind, "signingSecret", signingSecret) : undefined;
+  const tokenError = refused?.field === "botToken" ? refused.message : checked ? tokenProblem : undefined;
+  const secretError = refused?.field === "signingSecret" ? refused.message : checked ? (credentialError ?? secretProblem) : undefined;
+  const tokenInvalid = refused?.field === "botToken" || (checked && (!!tokenProblem || (!!credentialError && !botToken.trim())));
+  const secretInvalid = refused?.field === "signingSecret" || (checked && (!!secretProblem || (!!credentialError && !signingSecret.trim())));
   const choices = [...(definitions ?? [])];
   if (channel.definition && !choices.some(def => def.slug === channel.definition)) {
     choices.unshift({ slug: channel.definition } as Definition);
   }
+  const answerOptions: DefinitionOption[] = [
+    NO_DEFINITION,
+    ...choices.map(def => ({ value: def.slug, label: def.slug, mono: true, group: "Definitions" })),
+  ];
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
     setChecked(true);
-    if (nameError || accessError || limitError || credentialError) {
-      if (limitError || credentialError) setAdvanced(true);
+    setRefused(undefined);
+    if (nameError || accessError || limitError || credentialError || tokenProblem || secretProblem) {
+      if (limitError || credentialError || tokenProblem || secretProblem) setAdvanced(true);
       revealFirstInvalid(form);
       return;
     }
@@ -117,7 +167,15 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
     try {
       onSaved(await api<Channel>(channelPath(channel.id), { method: "PATCH", body }));
     } catch (caught) {
-      setError((caught as Error).message);
+      const message = (caught as Error).message;
+      // A refused token or secret: said beside its field, which Advanced opens to and focuses.
+      const refusal = body.credentials ? credentialRefusal(kind, message) : undefined;
+      if (refusal?.field) {
+        setRefused(refusal);
+        setAdvanced(true);
+      } else {
+        setError(refusal?.message ?? message);
+      }
       revealFirstInvalid(form);
     } finally {
       setBusy(false);
@@ -132,11 +190,12 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
 
   return (
     <Sheet open onOpenChange={guard.onOpenChange}>
-      <SheetContent>
+      {/* On a phone, the title: focusing Name would open the keyboard over the form. */}
+      <SheetContent initialFocus={() => (isPhone() ? titleRef.current : document.getElementById("edit-channel-name")) ?? true}>
         {guard.prompt}
         <form onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
           <SheetHeader>
-            <SheetTitle>Edit {channel.name}</SheetTitle>
+            <SheetTitle ref={titleRef} tabIndex={-1} className="break-words outline-none"><span className="sr-only">Edit </span>{channel.name}</SheetTitle>
             <SheetDescription>{[kindLabel(channel), channel.adapter === "email" ? emailAddress(channel) : accountLine(channel)].filter(Boolean).join(" · ")}</SheetDescription>
           </SheetHeader>
           <SheetBody>
@@ -154,25 +213,22 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
             <Field
               id="edit-channel-definition"
               label="Answers with"
-              help={definition === NONE
-                ? "Each conversation's agent uses the default model, with no instructions or tools, from its next message."
-                : "Each conversation's agent uses it from its next message, including conversations already going."}
+              help={definition === NONE ? "Each conversation's agent uses the default model, with no instructions or tools, from its next message." : undefined}
             >
-              <Select value={definition} onValueChange={value => setDefinition(String(value))}>
-                <SelectTrigger id="edit-channel-definition" className="w-full"><SelectValue /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value={NONE}>No definition: default model, no instructions</SelectItem>
-                  {choices.length > 0 && (
-                    <>
-                      <SelectSeparator />
-                      <SelectGroup>
-                        <SelectLabel>Definitions</SelectLabel>
-                        {choices.map(def => <SelectItem key={def.slug} value={def.slug}><span className="font-mono">{def.slug}</span></SelectItem>)}
-                      </SelectGroup>
-                    </>
-                  )}
-                </SelectContent>
-              </Select>
+              <DefinitionCombobox
+                id="edit-channel-definition"
+                value={definition}
+                onChange={setDefinition}
+                options={answerOptions}
+                searchPlaceholder="Search definitions"
+                loading={definitions ? undefined : "Loading definitions…"}
+              />
+              {definition !== NONE && (
+                <DefinitionSummary
+                  definition={definitions?.find(def => def.slug === definition)}
+                  note="Each conversation's agent uses it from its next message, including conversations already going."
+                />
+              )}
             </Field>
             {hasAccess && (
               <AccessField
@@ -197,32 +253,32 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
                     id="edit-channel-token"
                     label="New bot token"
                     optional
+                    error={tokenError}
                     help={masked.botToken ? <>Replaces <code className="font-mono">{masked.botToken}</code>. Saving checks it with {kind === "slack" ? "Slack" : "Telegram"} and turns the channel on.</> : undefined}
                   >
-                    <Input
+                    <SecretInput
                       id="edit-channel-token"
-                      type="password"
-                      autoComplete="off"
-                      spellCheck={false}
-                      className="font-mono"
                       placeholder={kind === "slack" ? "xoxb-…" : "123456789:AA…"}
                       value={botToken}
-                      {...invalidProps(checked && credentialError && !botToken.trim(), "edit-channel-secret")}
-                      onChange={event => setBotToken(event.target.value)}
+                      {...invalidProps(tokenInvalid, tokenError ? "edit-channel-token" : "edit-channel-secret")}
+                      onChange={event => {
+                        setBotToken(event.target.value);
+                        if (refused?.field === "botToken") setRefused(undefined);
+                      }}
                     />
                   </Field>
                 )}
                 {secrets && kind === "slack" && (
-                  <Field id="edit-channel-secret" label="New signing secret" optional error={checked ? credentialError : undefined} help="Send both together.">
-                    <Input
+                  <Field id="edit-channel-secret" label="New signing secret" optional error={secretError} help="Send both together.">
+                    <SecretInput
                       id="edit-channel-secret"
-                      type="password"
-                      autoComplete="off"
-                      spellCheck={false}
-                      className="font-mono"
+                      label="signing secret"
                       value={signingSecret}
-                      {...invalidProps(checked && credentialError && !signingSecret.trim(), "edit-channel-secret")}
-                      onChange={event => setSigningSecret(event.target.value)}
+                      {...invalidProps(secretInvalid, "edit-channel-secret")}
+                      onChange={event => {
+                        setSigningSecret(event.target.value);
+                        if (refused?.field === "signingSecret") setRefused(undefined);
+                      }}
                     />
                   </Field>
                 )}
@@ -232,7 +288,7 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
           <SheetFooter>
             <Button type="button" variant="outline" onClick={() => guard.confirm(onClose)}>Cancel</Button>
             <Button type="submit" disabled={busy}>
-              {busy && <Loader2 className="animate-spin" data-icon="inline-start" />}Save changes
+              {busy && <Loader2 className="animate-spin" data-icon="inline-start" />}Save
             </Button>
           </SheetFooter>
         </form>
@@ -286,6 +342,10 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
   const [checked, setChecked] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
+  // Telegram refused the bot token (or the API's own check did): said beside the field.
+  const [refused, setRefused] = useState<CredentialRefusal>();
+  // An email address another channel has (the API's 409): said beside Address until it's changed.
+  const [addressTaken, setAddressTaken] = useState<string>();
   const [created, setCreated] = useState<Channel>();
   // The secret made with an HTTP channel: its own step, until Continue.
   const [secretStep, setSecretStep] = useState<string>();
@@ -299,11 +359,33 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
     for (const agent of startable) if (agent.definition) out.set(agent.definition, [...(out.get(agent.definition) ?? []), agent.key]);
     return out;
   }, [startable]);
-  // What the closed Select shows for each choice: the name alone.
-  const answerItems = [
-    { value: NONE, label: "No definition: default model, no instructions" },
-    ...(definitions ?? []).map(def => ({ value: def.slug, label: <span className="font-mono">{def.slug}</span> })),
-    ...startable.map(agent => ({ value: `${AGENT}${agent.id}`, label: <span><span className="font-mono">{agent.key}</span><span className="text-muted-foreground"> · a copy</span></span> })),
+  // Rows of Answers with: no definition, the definitions (with the agents of yours that run on each), then agents whose
+  // setup can be copied.
+  const answerOptions: DefinitionOption[] = [
+    NO_DEFINITION,
+    ...(definitions ?? []).map(def => {
+      const users = runsOn.get(def.slug);
+      return {
+        value: def.slug,
+        label: def.slug,
+        mono: true,
+        group: "Definitions",
+        meta: users && `${users[0]}${users.length > 1 ? ` and ${users.length - 1} more` : ""} ${users.length > 1 ? "run" : "runs"} on it`,
+        keywords: users?.join(" "),
+      };
+    }),
+    // One chosen before the list knows it (a replacement's, or the copy just saved).
+    ...(definition && definition !== NONE && !definition.startsWith(AGENT) && !definitions?.some(def => def.slug === definition)
+      ? [{ value: definition, label: definition, mono: true, group: "Definitions" }]
+      : []),
+    ...startable.map(agent => ({
+      value: `${AGENT}${agent.id}`,
+      label: agent.key,
+      mono: true,
+      group: "Copy an agent's setup",
+      meta: "a copy that won't follow its changes",
+      chosenMeta: "a copy",
+    })),
   ];
   // Nothing to choose from but "No definition" (a new account): it's chosen.
   useEffect(() => {
@@ -314,10 +396,9 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
   const agentDefinition = pickedAgent?.definition && definitions?.some(def => def.slug === pickedAgent.definition) ? pickedAgent.definition : undefined;
 
   const http = kind === "http";
-  // A copied setup is saved as `<agent>-<channel>`, so each channel gets its own and none is overwritten.
-  const namePart = slugPart(name);
-  const copySlug = pickedAgent && namePart ? `${pickedAgent.key}-${namePart}` : undefined;
-  const takenSlug = copySlug && definitions?.some(def => def.slug === copySlug) ? copySlug : undefined;
+  // A copied setup is saved as a definition of its own, `<agent>-<kind>`, with -2, -3… when that name is taken: each
+  // channel gets its own and none is overwritten.
+  const copySlug = pickedAgent && kind ? freeName(copyBase(pickedAgent.key, kind), (definitions ?? []).map(def => def.slug)) : undefined;
   // The domain new addresses get, when an email channel already shows it.
   const mailDomain = useMemo(() => {
     const known = channels?.map(emailAddress).find(value => value?.includes("@"));
@@ -327,11 +408,12 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
   const clash = name.trim() ? takenName(name, channels) : undefined;
   const nameError = !name.trim() ? "Give the channel a name." : clash ? `A channel named ${clash.name} already exists.` : undefined;
   const answerError = !definition ? "Pick what answers its messages: a definition, an agent's setup, or no definition." : undefined;
-  const tokenError = kind === "telegram" && !botToken.trim() ? "Paste the bot token from @BotFather." : undefined;
+  const tokenProblem = kind === "telegram" ? credentialProblem(kind, "botToken", botToken, "Paste the bot token from @BotFather.") : undefined;
+  const tokenError = (checked ? tokenProblem : undefined) ?? (refused?.field === "botToken" ? refused.message : undefined);
   const accessError = kind && !http ? accessProblem(access) : undefined;
   const replyError = http && replyUrl.trim() && !isHttpUrl(replyUrl) ? "Use a URL that starts with https://." : undefined;
   const limitError = kind && limitFields(kind).some(field => badLimit(limits[field.key])) ? "Limits are whole numbers from 1." : undefined;
-  const invalid = !!(nameError || answerError || tokenError || accessError || replyError || limitError);
+  const invalid = !!(nameError || answerError || tokenProblem || accessError || replyError || limitError);
 
   // Anything typed or picked is an edit, a pasted token included, until the channel is made. Picking a kind alone isn't,
   // nor "No definition" when it's the only choice (it's picked for you). Once made, the Slack keys step reports its own.
@@ -353,6 +435,7 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
     setAccess({ mode: next === "email" ? "allowlist" : "owner", allow: "", confirmed: false });
     setChecked(false);
     setError(undefined);
+    setRefused(undefined);
     // The fields start where the cards were: take the person to the first one (on phones, without the keyboard).
     revealSoon(() => document.getElementById("channel-name"), "start", element => {
       if (!isPhone()) element.focus({ preventScroll: true });
@@ -364,7 +447,8 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
     const form = event.currentTarget;
     if (!kind) return;
     setChecked(true);
-    if (invalid || takenSlug) {
+    setRefused(undefined);
+    if (invalid) {
       if (replyError || limitError) setAdvanced(true);
       revealFirstInvalid(form);
       return;
@@ -374,15 +458,14 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
     try {
       // Answering with an agent's setup: save it as a definition of its own, then use that.
       let slug = definition !== NONE && !pickedAgent ? definition : undefined;
-      if (pickedAgent && copySlug) {
-        // Read the list again (not the slug, which 404s by design): one made since this sheet opened is never overwritten.
+      if (pickedAgent) {
+        // Read the list again (not the slug, which 404s by design): a name taken since this sheet opened is skipped too,
+        // so nothing is overwritten.
         const { definitions: now } = await api<{ definitions: Definition[] }>("/v2/definitions");
-        if (now.some(def => def.slug === copySlug)) {
-          throw new Error(`A definition named ${copySlug} already exists. Give the channel another name, or pick that definition instead.`);
-        }
+        const copyName = freeName(copyBase(pickedAgent.key, kind), [...(definitions ?? []), ...now].map(def => def.slug));
         const setup = await agentSetup(pickedAgent.id);
-        await api(`/v2/definitions/${encodeURIComponent(copySlug)}`, { method: "PUT", body: setup.config });
-        slug = copySlug;
+        await api(`/v2/definitions/${encodeURIComponent(copyName)}`, { method: "PUT", body: setup.config });
+        slug = copyName;
         setCopied({ slug, skipped: setup.skipped });
         setDefinition(slug);
       }
@@ -423,7 +506,12 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
       );
       onCreated(channel);
     } catch (caught) {
-      setError((caught as Error).message);
+      const message = (caught as Error).message;
+      const refusal = kind === "telegram" ? credentialRefusal(kind, message) : undefined;
+      // Addresses are one registry across every account: a taken one is said beside the field.
+      if (kind === "email" && /already used by another channel/i.test(message)) setAddressTaken(address.trim());
+      else if (refusal?.field) setRefused(refusal);
+      else setError(refusal?.message ?? message);
       revealFirstInvalid(form);
     } finally {
       setBusy(false);
@@ -459,55 +547,22 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
     <div className="grid gap-2">
       <Label htmlFor="channel-definition">Answers with</Label>
       <p className="text-muted-foreground -mt-1 text-xs/4 text-pretty">
-        Each conversation gets its own agent, made from a definition. A channel can't answer as an agent you already have.
+        Each conversation gets its own agent, made from a definition: a saved model, instructions and tools. A channel can't
+        answer as an agent you already have.
       </p>
-      <Select value={definition} onValueChange={value => setDefinition(String(value))} items={answerItems}>
-        <SelectTrigger id="channel-definition" className="w-full" {...invalidProps((checked && answerError) || takenSlug, "channel-definition")}>
-          <SelectValue placeholder="Pick one" />
-        </SelectTrigger>
-        <SelectContent>
-          <SelectItem value={NONE}>No definition: default model, no instructions</SelectItem>
-          {(definitions ?? []).length > 0 && (
-            <>
-              <SelectSeparator />
-              <SelectGroup>
-                <SelectLabel>Definitions</SelectLabel>
-                {(definitions ?? []).map(def => {
-                  // Which of your agents run on it: the option that stays in step with them.
-                  const users = runsOn.get(def.slug);
-                  return (
-                    <SelectItem key={def.slug} value={def.slug}>
-                      <span>
-                        <span className="font-mono">{def.slug}</span>
-                        {users && <span className="text-muted-foreground"> · {users[0]}{users.length > 1 ? ` and ${users.length - 1} more` : ""} {users.length > 1 ? "run" : "runs"} on it</span>}
-                      </span>
-                    </SelectItem>
-                  );
-                })}
-              </SelectGroup>
-            </>
-          )}
-          {startable.length > 0 && (
-            <>
-              <SelectSeparator />
-              <SelectGroup>
-                <SelectLabel>Copy an agent's setup</SelectLabel>
-                {startable.map(agent => (
-                  <SelectItem key={agent.id} value={`${AGENT}${agent.id}`}>
-                    <span><span className="font-mono">{agent.key}</span><span className="text-muted-foreground"> · a copy that won't follow its changes</span></span>
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </>
-          )}
-        </SelectContent>
-      </Select>
+      <DefinitionCombobox
+        id="channel-definition"
+        value={definition}
+        onChange={setDefinition}
+        options={answerOptions}
+        placeholder="Pick one"
+        searchPlaceholder={startable.length > 0 ? "Search definitions and agents" : "Search definitions"}
+        label={startable.length > 0 ? "Definitions and agents" : "Definitions"}
+        loading={!definitions ? "Loading definitions…" : !agents ? "Loading agents…" : undefined}
+        {...invalidProps(checked && answerError, "channel-definition")}
+      />
       {checked && answerError ? (
         <p id={errorId("channel-definition")} role="alert" className="text-destructive text-xs/4">{answerError}</p>
-      ) : takenSlug ? (
-        <p id={errorId("channel-definition")} role="alert" className="text-destructive text-xs/4">
-          A definition named {takenSlug} already exists. Give the channel another name, or pick that definition instead.
-        </p>
       ) : pickedAgent ? (
         <div className="grid gap-2">
           {agentDefinition && (
@@ -516,13 +571,13 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
                 <span className="font-mono text-xs whitespace-nowrap">{pickedAgent.key}</span> runs on the definition{" "}
                 <span className="font-mono text-xs whitespace-nowrap">{agentDefinition}</span>. Use it, and later edits reach this channel too.
               </p>
-              <Button type="button" size="sm" onClick={() => setDefinition(agentDefinition)}>
+              <Button type="button" size="sm" variant="outline" onClick={() => setDefinition(agentDefinition)}>
                 Use {agentDefinition}
               </Button>
             </div>
           )}
           <p className="text-muted-foreground text-xs/4 text-pretty">
-            Saves a copy of <span className="text-foreground font-mono">{pickedAgent.key}</span>'s setup as the definition <span className="text-foreground font-mono">{copySlug ?? `${pickedAgent.key}-…`}</span>. Later changes to the agent won't apply to this channel.
+            Saves a copy of <span className="text-foreground font-mono">{pickedAgent.key}</span>'s setup as the definition <span className="text-foreground font-mono">{copySlug}</span>. Later changes to the agent won't apply to this channel.
           </p>
         </div>
       ) : definition === NONE ? (
@@ -531,7 +586,10 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
           {definitions?.length === 0 && <> To give them instructions and tools, <Link to="definitions" className="text-foreground underline underline-offset-4">make a definition</Link> first.</>}
         </p>
       ) : definition ? (
-        <p className="text-muted-foreground text-xs/4">Edits to the definition reach its conversations from their next message.</p>
+        <DefinitionSummary
+          definition={definitions?.find(def => def.slug === definition)}
+          note="Edits to the definition reach each conversation from its next message."
+        />
       ) : null}
     </div>
   );
@@ -547,7 +605,7 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
     <form onSubmit={submit} noValidate className="flex min-h-0 flex-1 flex-col">
       <SheetHeader>
         <SheetTitle>Add channel</SheetTitle>
-        <SheetDescription>Each message that arrives starts a run.</SheetDescription>
+        <SheetDescription>Each message that arrives starts a run, which spends your credit.</SheetDescription>
       </SheetHeader>
       <SheetBody>
         <ErrorAlert error={error} title="The channel wasn't added" className="mb-0" />
@@ -617,25 +675,30 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
               <Field
                 id="channel-bot-token"
                 label="Bot token"
-                error={checked ? tokenError : undefined}
+                error={tokenError}
                 help={<>Message {botFather} on Telegram, send <code className="text-foreground font-mono">/newbot</code>, and paste the token it gives you.</>}
               >
-                <Input
+                <SecretInput
                   id="channel-bot-token"
-                  type="password"
-                  autoComplete="off"
-                  spellCheck={false}
                   placeholder="123456789:AA…"
-                  className="font-mono"
                   value={botToken}
-                  {...invalidProps(checked && tokenError, "channel-bot-token")}
-                  onChange={event => setBotToken(event.target.value)}
+                  {...invalidProps(tokenError, "channel-bot-token")}
+                  onChange={event => {
+                    setBotToken(event.target.value);
+                    if (refused) setRefused(undefined);
+                  }}
                 />
               </Field>
             )}
             {kind === "email" && (
               <div className="grid gap-5">
-                <Field id="channel-address" label="Address" optional help="Leave it empty and we pick one.">
+                <Field
+                  id="channel-address"
+                  label="Address"
+                  optional
+                  error={addressTaken !== undefined && addressTaken === address.trim() ? "Another channel already has that address. Try another, or leave it empty and we pick one." : undefined}
+                  help="Leave it empty and we pick one. It's yours alone: no other channel, on any account, can use it."
+                >
                   <div className="flex min-w-0 items-stretch">
                     <Input
                       id="channel-address"
@@ -644,6 +707,7 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
                       placeholder="support"
                       className={cn("min-w-0 font-mono", mailDomain && "border-r-0")}
                       value={address}
+                      {...invalidProps(addressTaken !== undefined && addressTaken === address.trim(), "channel-address")}
                       onChange={event => setAddress(event.target.value)}
                     />
                     {mailDomain && (

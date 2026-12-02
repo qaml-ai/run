@@ -10,6 +10,7 @@ import { deliveryProblem, WebhooksPage } from "../web/pages/webhooks";
 const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 
+const slackToken = "xoxb-1234567890-0987654321-abcdefghij";
 const channelsPath = "/console/v2/channels";
 const webhooksPath = "/console/v2/webhooks";
 const origin = "https://run.example.com";
@@ -155,7 +156,7 @@ describe("channels", () => {
     fireEvent.click(setup.getByRole("button", { name: "Connect Slack" }));
     expect(setup.getByText("Paste the app's bot token. It starts with xoxb-.")).toBeTruthy();
     expect(setup.getByText("Paste the app's signing secret.")).toBeTruthy();
-    fireEvent.change(setup.getByLabelText("Bot token"), { target: { value: "xoxb-1234567890-abcd" } });
+    fireEvent.change(setup.getByLabelText("Bot token"), { target: { value: slackToken } });
     fireEvent.change(setup.getByLabelText("Signing secret"), { target: { value: "0123456789abcdef" } });
     fireEvent.click(setup.getByRole("button", { name: "Connect Slack" }));
     expect(await steps[2].findByText("pair PAIR77", { selector: "code" })).toBeTruthy();
@@ -165,7 +166,7 @@ describe("channels", () => {
     expect(setup.queryByText("Pair with it to start")).toBeNull();
     expect(writes.at(-1)).toEqual({
       method: "PATCH", path: `${channelsPath}/ch_slackapp`,
-      body: { credentials: { botToken: "xoxb-1234567890-abcd", signingSecret: "0123456789abcdef" } },
+      body: { credentials: { botToken: slackToken, signingSecret: "0123456789abcdef" } },
     });
     paired = true;
     await act(() => vi.advanceTimersByTimeAsync(3000));
@@ -213,7 +214,7 @@ describe("channels", () => {
     const writes = renderChannels([], http);
     const sheet = await addChannel("HTTP");
     fireEvent.change(sheet.getByLabelText("Name"), { target: { value: http.name } });
-    expect(sheet.getByLabelText("Answers with").textContent).toBe("No definition: default model, no instructions");
+    expect(sheet.getByLabelText("Answers with").textContent).toBe("No definition");
     fireEvent.click(sheet.getByRole("button", { name: /^Advanced/ }));
     const warning = "Without a secret, anyone who has this channel's URL can start runs on your account.";
     expect(sheet.queryByText(warning)).toBeNull();
@@ -292,7 +293,7 @@ describe("channels", () => {
     const form = await addChannel(kind);
     fireEvent.change(form.getByLabelText("Name"), { target: { value: channel.name } });
     if (kind === "Telegram") {
-      fireEvent.change(form.getByLabelText("Bot token"), { target: { value: "123456789:AAexample" } });
+      fireEvent.change(form.getByLabelText("Bot token"), { target: { value: "123456789:AAexampleexampleexample" } });
       fireEvent.click(form.getByRole("button", { name: "Allowlist" }));
     }
     fireEvent.change(form.getByLabelText("Allowlist"), { target: { value: sender } });
@@ -307,7 +308,7 @@ describe("channels", () => {
     expect(read).toHaveBeenCalledTimes(1);
   });
 
-  it("copies an agent's setup into a definition named after the agent and the channel", async () => {
+  it("copies an agent's setup into a definition named after the agent and the kind", async () => {
     const agent = { id: "agt_1", key: "support-triage" };
     const detail = { ...agent, model: "openai/gpt-5", instructions: "Triage tickets.", builtins: ["files"] };
     const created = { ...slackApp, name: "slack", definition: "support-triage-slack" };
@@ -339,14 +340,14 @@ describe("channels", () => {
       "GET /console/v2/definitions": { definitions: [{ slug: agent.definition }] },
     });
     const sheet = await addChannel("Slack");
-    const help = "Each conversation gets its own agent, made from a definition. A channel can't answer as an agent you already have.";
+    const help = "Each conversation gets its own agent, made from a definition: a saved model, instructions and tools. A channel can't answer as an agent you already have.";
     expect(sheet.getByText(help)).toBeTruthy();
     fireEvent.change(sheet.getByLabelText("Name"), { target: { value: slackApp.name } });
     await userEvent.click(sheet.getByLabelText("Answers with"));
     expect(await screen.findByRole("option", { name: "support · triage runs on it" })).toBeTruthy();
     await userEvent.click(screen.getByRole("option", { name: "triage · a copy that won't follow its changes" }));
     const use = sheet.getByRole("button", { name: "Use support" });
-    expect(use.getAttribute("data-variant")).toBe("default");
+    expect(use.getAttribute("data-variant")).toBe("outline");
     expect(sheet.getByText(/runs on the definition/).textContent).toBe("triage runs on the definition support. Use it, and later edits reach this channel too.");
     fireEvent.click(use);
     expect(sheet.getByLabelText("Answers with").textContent).toBe("support");
@@ -359,23 +360,30 @@ describe("channels", () => {
     }]);
   });
 
-  it.each(["when the sheet opens", "just before submit"])("refuses to overwrite a definition created %s", async when => {
+  it.each(["when the sheet opens", "just before submit"])("copies into the next free name past a definition made %s", async when => {
     const agent = { id: "agt_1", key: "support-triage" };
     let definitions = when === "when the sheet opens" ? [{ slug: "support-triage-slack" }] : [];
     const read = vi.fn(() => json({ definitions }));
     const writes = renderChannels([], slackApp, {
       "GET /console/v2/agents": { agents: [agent] },
       "GET /console/v2/definitions": read,
+      "GET /console/v2/agents/agt_1": { ...agent, builtins: ["files"] },
+      "PUT /console/v2/definitions/support-triage-slack-2": {},
     });
     const sheet = await addChannel("Slack");
     fireEvent.change(sheet.getByLabelText("Name"), { target: { value: "Slack" } });
     await answerWith(sheet, /^support-triage · a copy that won't follow its changes$/);
+    expect(sheet.getByText(/^Saves a copy of/).textContent).toContain(
+      `as the definition ${when === "when the sheet opens" ? "support-triage-slack-2" : "support-triage-slack"}.`,
+    );
     definitions = [{ slug: "support-triage-slack" }];
     fireEvent.click(sheet.getByRole("button", { name: "Add channel" }));
 
-    expect(await sheet.findByText(/A definition named support-triage-slack already exists\./)).toBeTruthy();
-    expect(read).toHaveBeenCalledTimes(when === "when the sheet opens" ? 1 : 2);
-    expect(writes).toEqual([]);
+    await screen.findByRole("dialog", { name: slackApp.name });
+    // Read again at submit (and once more by the list, after the create).
+    expect(read.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(writes.map(({ method, path }) => `${method} ${path}`)).toEqual(["PUT /console/v2/definitions/support-triage-slack-2", `POST ${channelsPath}`]);
+    expect(writes[1].body).toMatchObject({ definition: "support-triage-slack-2" });
   });
 
   it.each([
@@ -516,7 +524,7 @@ describe("channels", () => {
     });
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "requestAnimationFrame", "cancelAnimationFrame"] });
     const sheet = await openNew("Slack: Team Slack", pending.name);
-    fireEvent.change(await sheet.findByLabelText("Bot token"), { target: { value: "xoxb-example" } });
+    fireEvent.change(await sheet.findByLabelText("Bot token"), { target: { value: slackToken } });
     fireEvent.change(sheet.getByLabelText("Signing secret"), { target: { value: "0123456789abcdef" } });
     fireEvent.click(sheet.getByRole("button", { name: "Connect Slack" }));
     expect(await sheet.findByText("Step 3 of 3")).toBeTruthy();
@@ -559,13 +567,14 @@ describe("channels", () => {
       ["xapp-example", "That's an app-level token (xapp-)."],
       ["xoxp-example", "That's a user token (xoxp-)."],
       ["other", "That isn't a bot token."],
+      ["xoxb-short", "That bot token looks cut short, or has spaces or other characters in it. Copy it again from OAuth & Permissions."],
     ]) {
       fireEvent.change(bot, { target: { value } });
       fireEvent.click(connect);
       expect(document.getElementById(bot.getAttribute("aria-describedby")!)?.textContent).toContain(reason);
     }
 
-    fireEvent.change(bot, { target: { value: "xoxb-example" } });
+    fireEvent.change(bot, { target: { value: slackToken } });
     for (const value of ["0123456789ABCDEF", "f".repeat(15), "f".repeat(129)]) {
       fireEvent.change(secret, { target: { value } });
       fireEvent.click(connect);
@@ -662,7 +671,7 @@ describe("channels", () => {
     expect(await sheet.findByText(/Slack's messages are reaching it, but they're turned away: their signature doesn't match the signing secret pasted here\./)).toBeTruthy();
     fireEvent.click(sheet.getByRole("button", { name: "Paste the keys again" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Paste Team Slack's Slack keys again" }));
-    const credentials = { botToken: "xoxb-replacement", signingSecret: "0123456789abcdef" };
+    const credentials = { botToken: slackToken, signingSecret: "0123456789abcdef" };
     fireEvent.change(dialog.getByLabelText("Bot token"), { target: { value: credentials.botToken } });
     fireEvent.change(dialog.getByLabelText("Signing secret"), { target: { value: credentials.signingSecret } });
     fireEvent.click(dialog.getByRole("button", { name: "Save the keys" }));
@@ -682,11 +691,12 @@ describe("channels", () => {
     const form = within(await screen.findByRole("dialog", { name: `Edit ${telegram.name}` }));
     await answerWith(form, /^billing/);
     fireEvent.click(form.getByRole("button", { name: "Allowlist" }));
-    fireEvent.click(form.getByRole("button", { name: "Save changes" }));
+    fireEvent.click(form.getByRole("button", { name: "Save" }));
     expect(form.getByText("Add at least one person to the allowlist.")).toBeTruthy();
     fireEvent.change(form.getByLabelText("Allowlist"), { target: { value: "@alice 123456789" } });
-    fireEvent.click(form.getByRole("button", { name: "Save changes" }));
+    fireEvent.click(form.getByRole("button", { name: "Save" }));
 
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Save" })).toBeNull());
     const saved = within(await screen.findByRole("dialog", { name: telegram.name }));
     expect(saved.getByText("Saved.")).toBeTruthy();
     expect(writes).toEqual([{
@@ -940,7 +950,11 @@ describe("channels", () => {
     const dialog = await screen.findByRole("alertdialog", { name: "Allow this person?" });
     const description = document.getElementById(dialog.getAttribute("aria-describedby")!)!.textContent;
     expect(description).toContain(`Telegram user 42 wrote at ${formatDateTime(events[4].at)}.`);
-    expect(description).toContain("the bot answers them from their next message, on your credit.");
+    expect(description).toContain("The bot answers them from their next message, on your credit.");
+    // How to check it's the person they asked to write, before letting them in.
+    expect(description).toContain("ask for their user ID: messaging @userinfobot on Telegram shows it.");
+    // The ID is on the row too, not only in a tooltip.
+    expect(row.getByText("42")).toBeTruthy();
     expect(writes).toEqual([]);
     fireEvent.click(within(dialog).getByRole("button", { name: "Allow" }));
     expect(await row.findByText("Allowed")).toBeTruthy();
@@ -1120,7 +1134,7 @@ describe("reconnecting a channel its platform turned off", () => {
   });
 
   it("keeps the dialog open with Slack's refusal beside the bot token", async () => {
-    const refusal = "Slack rejected the bot token (invalid_auth)";
+    const refusal = "Slack rejected the bot token (Slack auth.test: invalid_auth)";
     const { writes, dialog } = await openReconnect(() => json({ error: { code: "invalid_credentials", message: refusal } }, 422));
     fireEvent.click(dialog.getByRole("button", { name: "Reconnect" }));
     expect(dialog.getByText("Paste the new bot token. It starts with xoxb-.")).toBeTruthy();
@@ -1134,7 +1148,9 @@ describe("reconnecting a channel its platform turned off", () => {
 
     const field = dialog.getByLabelText("Bot token");
     await waitFor(() => expect(field.getAttribute("aria-invalid")).toBe("true"));
-    expect(document.getElementById(field.getAttribute("aria-describedby")!)!.textContent).toBe(refusal);
+    expect(document.getElementById(field.getAttribute("aria-describedby")!)!.textContent).toBe(
+      "Slack didn't accept that bot token. Copy it again from OAuth & Permissions, after you install the app.",
+    );
     await waitFor(() => expect(document.activeElement).toBe(field));
     expect(screen.getByRole("dialog", { name: "Reconnect sales-slack to Slack" })).toBeTruthy();
     expect(writes).toHaveLength(1);
@@ -1149,8 +1165,8 @@ describe("reconnecting a channel its platform turned off", () => {
     fireEvent.click(sheet.getByRole("button", { name: "Reconnect" }));
     const dialog = within(await screen.findByRole("dialog", { name: "Reconnect Support bot to Telegram" }));
     expect(dialog.queryByLabelText("Signing secret")).toBeNull();
-    fireEvent.change(dialog.getByLabelText("Bot token"), { target: { value: "123456789:AAnewtoken" } });
+    fireEvent.change(dialog.getByLabelText("Bot token"), { target: { value: "123456789:AAnewtokennewtokennewtok" } });
     fireEvent.click(dialog.getByRole("button", { name: "Reconnect" }));
-    await waitFor(() => expect(writes).toEqual([{ method: "PATCH", path: `${channelsPath}/ch_tg`, body: { credentials: { botToken: "123456789:AAnewtoken" } } }]));
+    await waitFor(() => expect(writes).toEqual([{ method: "PATCH", path: `${channelsPath}/ch_tg`, body: { credentials: { botToken: "123456789:AAnewtokennewtokennewtok" } } }]));
   });
 });

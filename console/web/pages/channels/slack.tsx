@@ -1,60 +1,43 @@
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { AlertTriangle, ExternalLink, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { ErrorAlert } from "@/components/common";
 import { useSheetEdits } from "@/components/sheet-guard";
 import { api, type Channel, type ChannelEvent } from "@/lib/api";
 import { slackAppMade } from "@/lib/channel-activity";
 import { revealFirstInvalid, revealSoon } from "@/lib/focus";
 import { cn } from "@/lib/utils";
 import {
-  channelPath, type StepState, CheckStep, CopyField, LiveLine, ExternalButton, invalidProps, Field,
+  channelPath, type StepState, CheckStep, CopyField, LiveLine, ExternalButton, invalidProps, Field, credentialProblem,
+  credentialRefusal, type CredentialRefusal, SecretInput,
 } from "./shared";
 
 // ---- Slack: one checklist, from the app to its first message
-
-const slackTokenProblem = (token: string) => {
-  const value = token.trim();
-  if (!value) return "Paste the app's bot token. It starts with xoxb-.";
-  if (value.startsWith("xapp-")) return "That's an app-level token (xapp-). Paste the bot token: it starts with xoxb-, under OAuth & Permissions.";
-  if (value.startsWith("xoxp-")) return "That's a user token (xoxp-). Paste the bot token: it starts with xoxb-.";
-  if (!value.startsWith("xoxb-")) return "That isn't a bot token. Bot tokens start with xoxb-.";
-  return undefined;
-};
-
-const slackSecretProblem = (secret: string) => {
-  const value = secret.trim();
-  if (!value) return "Paste the app's signing secret.";
-  if (!/^[a-f0-9]{16,128}$/.test(value)) return "That isn't a signing secret: it's a string of letters a–f and digits, under Basic Information › App Credentials.";
-  return undefined;
-};
-
-/** What Slack (or our check) said about the pasted keys, beside the field it's about, in plain words. */
-function slackRefusal(message: string): { field: "token" | "secret"; message: string } {
-  if (/signingSecret|signing secret/i.test(message)) return { field: "secret", message: "That signing secret wasn't accepted. Copy it again from Basic Information › App Credentials." };
-  if (/does not look like/i.test(message)) return { field: "token", message: "That isn't a bot token. Bot tokens start with xoxb-." };
-  return { field: "token", message: `Slack didn't accept the bot token: ${message.replace(/^[^:]*credentials[^:]*:\s*/i, "")}` };
-}
 
 function SlackConnect({ channel, onConnected }: { channel: Channel; onConnected: (channel: Channel) => void }) {
   const [botToken, setBotToken] = useState("");
   const [signingSecret, setSigningSecret] = useState("");
   const [checked, setChecked] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [refused, setRefused] = useState<{ field: "token" | "secret"; message: string }>();
+  // What Slack (or the API's own check) said about the keys, beside the field it's about. Anything else goes above them.
+  const [refused, setRefused] = useState<CredentialRefusal>();
+  const [error, setError] = useState<string>();
   // Pasted keys are edits: closing the sheet asks before dropping them.
   useSheetEdits(!!botToken.trim() || !!signingSecret.trim(), "The Slack keys you pasted aren't connected yet.");
   const tokenId = `slack-token-${channel.id}`;
   const secretId = `slack-secret-${channel.id}`;
-  const tokenError = (checked ? slackTokenProblem(botToken) : undefined) ?? (refused?.field === "token" ? refused.message : undefined);
-  const secretError = (checked ? slackSecretProblem(signingSecret) : undefined) ?? (refused?.field === "secret" ? refused.message : undefined);
+  const tokenProblem = credentialProblem("slack", "botToken", botToken, "Paste the app's bot token. It starts with xoxb-.");
+  const secretProblem = credentialProblem("slack", "signingSecret", signingSecret, "Paste the app's signing secret.");
+  const tokenError = (checked ? tokenProblem : undefined) ?? (refused?.field === "botToken" ? refused.message : undefined);
+  const secretError = (checked ? secretProblem : undefined) ?? (refused?.field === "signingSecret" ? refused.message : undefined);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
     setChecked(true);
     setRefused(undefined);
-    if (slackTokenProblem(botToken) || slackSecretProblem(signingSecret)) {
+    setError(undefined);
+    if (tokenProblem || secretProblem) {
       revealFirstInvalid(form);
       return;
     }
@@ -65,7 +48,10 @@ function SlackConnect({ channel, onConnected }: { channel: Channel; onConnected:
         body: { credentials: { botToken: botToken.trim(), signingSecret: signingSecret.trim() } },
       }));
     } catch (caught) {
-      setRefused(slackRefusal((caught as Error).message));
+      const message = (caught as Error).message;
+      const refusal = credentialRefusal("slack", message);
+      if (refusal?.field) setRefused(refusal);
+      else setError(refusal?.message ?? message);
       revealFirstInvalid(form);
     } finally {
       setBusy(false);
@@ -74,24 +60,21 @@ function SlackConnect({ channel, onConnected }: { channel: Channel; onConnected:
 
   return (
     <form onSubmit={submit} noValidate className="grid gap-4">
+      <ErrorAlert error={error} title="Nothing was saved" className="mb-0" />
       <Field
         id={tokenId}
         label="Bot token"
         error={tokenError}
         help={<>In the app, under <strong>OAuth &amp; Permissions</strong>, after you install it. It starts with xoxb-.</>}
       >
-        <Input
+        <SecretInput
           id={tokenId}
-          type="password"
-          autoComplete="off"
-          spellCheck={false}
           placeholder="xoxb-…"
-          className="font-mono"
           value={botToken}
           {...invalidProps(tokenError, tokenId)}
           onChange={event => {
             setBotToken(event.target.value);
-            if (refused?.field === "token") setRefused(undefined);
+            if (refused?.field === "botToken") setRefused(undefined);
           }}
         />
       </Field>
@@ -101,17 +84,14 @@ function SlackConnect({ channel, onConnected }: { channel: Channel; onConnected:
         error={secretError}
         help={<>In the app, under <strong>Basic Information</strong>. It lets camelRun check that messages come from Slack.</>}
       >
-        <Input
+        <SecretInput
           id={secretId}
-          type="password"
-          autoComplete="off"
-          spellCheck={false}
-          className="font-mono"
+          label="signing secret"
           value={signingSecret}
           {...invalidProps(secretError, secretId)}
           onChange={event => {
             setSigningSecret(event.target.value);
-            if (refused?.field === "secret") setRefused(undefined);
+            if (refused?.field === "signingSecret") setRefused(undefined);
           }}
         />
       </Field>

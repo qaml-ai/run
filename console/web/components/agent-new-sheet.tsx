@@ -328,4 +328,4 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
   );
 }
 
-const toolCount = (n: number) => (n === 1 ? "1 tool" : `${n} tools`);
+export const toolCount = (n: number) => (n === 1 ? "1 tool" : `${n} tools`);

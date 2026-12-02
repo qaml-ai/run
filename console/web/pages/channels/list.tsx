@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   AlertTriangle, ArrowRight, Copy, MessageSquare, KeyRound, Pencil, PlugZap, Plus, Power, Trash2,
 } from "lucide-react";
@@ -11,17 +11,20 @@ import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyCell, RefLink, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { EmptyState, ErrorAlert, TabIntro } from "@/components/common";
+import { InfoTip } from "@/components/info-tip";
 import { RelativeTime } from "@/components/relative-time";
 import { RowMenu, type RowMenuItem } from "@/components/row-menu";
 import { SheetEditsProvider, useSheetGuard } from "@/components/sheet-guard";
 import { Status, StatusBadge } from "@/components/status";
 import { api, isLegacyChannel, useApi, type AgentSummary, type Channel, type Definition } from "@/lib/api";
 import { revealSoon } from "@/lib/focus";
+import { useSearch } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import {
   KINDS, KIND_ORDER, channelPath, kindOf, kindLabel, platformOf, KindIcon, inboundUrl, emailAddress, accountLine,
-  botLink, switchable, channelStatus, attentionRank, offSentence, accessSummary,
+  botLink, switchable, channelStatus, attentionRank, offSentence, accessSummary, disconnected, DoneLine, copyLinkItem,
 } from "./shared";
 import { type HeldCode, heldCode } from "./pairing";
 import { type Intent, ChannelView } from "./sheet";
@@ -29,11 +32,22 @@ import { EditChannelSheet, type Starting, type ViewHandlers, NewChannelSheet } f
 
 // ---- the page
 
+function setChannelParam(id: string | undefined) {
+  const url = new URL(location.href);
+  if (url.searchParams.get("channel") === (id ?? null)) return;
+  if (id === undefined) url.searchParams.delete("channel");
+  else url.searchParams.set("channel", id);
+  // Whether Activity was open belongs to the channel that was.
+  url.searchParams.delete("activity");
+  history.replaceState(history.state, "", url);
+}
+
 export function ChannelsPage() {
+  const search = useSearch();
   const channelsRes = useApi<{ channels: Channel[] }>("/v2/channels");
   const defsRes = useApi<{ definitions: Definition[] }>("/v2/definitions");
   // Add channel, maybe with a kind (the empty state), or prefilled to replace an older Slack channel.
-  const [creating, setCreating] = useState<Starting>();
+  const [creating, setCreating] = useState<Starting & { createdId?: string }>();
   // The agent list is only for "copy an agent's setup" in Add channel: fetched once, when that opens.
   const agentsRes = useApi<{ agents: AgentSummary[] }>(creating ? "/v2/agents" : undefined);
   // The open channel; `from: "edit"` when Edit sent it back (focus returns to its Edit button), with what was saved.
@@ -43,16 +57,46 @@ export function ChannelsPage() {
   const [deleting, setDeleting] = useState<Channel>();
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
+  // Saved from the row menu's Edit (Edit from a channel's sheet says it there): said above the list until the next action.
+  const [saved, setSaved] = useState<string>();
+  useEffect(() => {
+    if (open || creating || editing || deleting) setSaved(undefined);
+  }, [open, creating, editing, deleting]);
   // Pairing codes made while this page is open: the API never shows a code again, so a sheet opened again keeps it here.
   const [pairings, setPairings] = useState<Record<string, HeldCode>>({});
-  // The channel the Add sheet made and now shows, so deleting it can close that sheet.
-  const [createdId, setCreatedId] = useState<string>();
 
   const channels = useMemo(() => {
     const list = channelsRes.data?.channels;
     return list && [...list].sort((a, b) => attentionRank(a) - attentionRank(b) || a.name.localeCompare(b.name));
   }, [channelsRes.data]);
   const reload = () => void channelsRes.reload();
+
+  const shownId = open?.channel.id ?? (editing?.back ? editing.channel.id : creating?.createdId);
+  const previousId = useRef(shownId);
+  useLayoutEffect(() => {
+    function syncChannel() {
+      if (location.pathname.replace(/\/+$/, "") !== "/console/integrations/channels") return;
+      // Sheet actions update this entry. Add and Edit own it until they close.
+      if (previousId.current !== shownId || creating || editing) {
+        previousId.current = shownId;
+        setChannelParam(shownId);
+        return;
+      }
+      // A deep link waits for the list, and keeps any intent or focus on an already open sheet.
+      if (!channels) return;
+      const id = new URLSearchParams(location.search).get("channel");
+      // The URL already names the sheet that's open (one the list may not have yet, like a channel just added).
+      if (id === (shownId ?? null)) return;
+      const channel = id === null ? undefined : channels.find(item => item.id === id);
+      if (id !== null && !channel) setChannelParam(undefined);
+      if (channel?.id !== shownId) setOpen(channel && { channel });
+    }
+    syncChannel();
+    // After a silent replace, Back can return to the same search useSearch last saw.
+    if (location.search === search) return;
+    addEventListener("popstate", syncChannel);
+    return () => removeEventListener("popstate", syncChannel);
+  }, [shownId, channels, creating, editing, search]);
 
   function setPairing(id: string, pairing: HeldCode | undefined) {
     setPairings(current => {
@@ -75,7 +119,7 @@ export function ChannelsPage() {
       }
       if (open?.channel.id === channel.id) setOpen(undefined);
       // Deleted from the Add sheet's own view (its `…` menu): that sheet closes too.
-      if (createdId === channel.id) setCreating(undefined);
+      if (creating?.createdId === channel.id) setCreating(undefined);
       setPairing(channel.id, undefined);
       await channelsRes.reload();
       // The row is gone: the keyboard goes to Add channel (or the empty state's first kind).
@@ -133,6 +177,7 @@ export function ChannelsPage() {
       const url = inboundUrl(channel);
       items.push({ label: "Copy URL", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(url) });
     }
+    items.push(copyLinkItem(channel));
     items.push({ label: "Delete channel", description: "Stops it for good; its agents keep their conversations.", icon: <Trash2 />, destructive: true, onSelect: () => setDeleting(channel) });
     return items;
   }
@@ -153,7 +198,7 @@ export function ChannelsPage() {
   return (
     <>
       <TabIntro action={channels?.length ? addButton : undefined}>
-        Each Telegram or Slack message, email or HTTP request starts a run.
+        Each Telegram or Slack message, email or HTTP request starts a run, which spends your credit.
       </TabIntro>
       <ErrorAlert error={channelsRes.error ?? error} />
       {notice && (
@@ -164,6 +209,7 @@ export function ChannelsPage() {
           <AlertAction><Button size="sm" variant="ghost" onClick={() => setNotice(undefined)}>Dismiss</Button></AlertAction>
         </Alert>
       )}
+      {saved && <div className="mb-4"><DoneLine>{saved}</DoneLine></div>}
       {!channels ? (
         channelsRes.error ? null : <Skeleton className="h-48 w-full" />
       ) : channels.length === 0 ? (
@@ -177,7 +223,7 @@ export function ChannelsPage() {
           docs="channels"
           docsLabel="Channels docs"
         >
-          Connect Telegram, Slack, email or your own app. Each message starts a run, and each conversation gets an agent that remembers it.
+          Connect Telegram, Slack, email or your own app. Each conversation gets an agent that remembers it.
         </EmptyState>
       ) : (
         <TableFrame>
@@ -220,12 +266,21 @@ export function ChannelsPage() {
                         <span className="min-w-0 truncate">
                           {!status.tone && status.label !== "Ready" && <span className="sm:hidden">{status.label} · </span>}
                           {label}
-                          {legacy && <> · legacy</>}
                           {account && <> · <span className={cn(channel.adapter === "email" && "font-mono text-xs")}>{account}</span></>}
                         </span>
+                        {/* Outside the part that's cut short on a phone: its tip explains it. */}
+                        {legacy && <span className="shrink-0">· legacy</span>}
+                        {/* A click on the tip (or in it) stays there instead of opening the row. */}
+                        {legacy && (
+                          <span className="-my-1 shrink-0" onClick={event => event.stopPropagation()}>
+                            <InfoTip label="What legacy means" docs="channels">
+                              An older kind of channel. It can't be turned off or limited, and new features need a new channel.
+                            </InfoTip>
+                          </span>
+                        )}
                       </TableMeta>
                     </TableCell>
-                    <TableCell className="max-sm:hidden"><Status status={status} /></TableCell>
+                    <TableCell className="max-sm:hidden"><StatusWithTip channel={channel} /></TableCell>
                     <TableCell className="max-sm:hidden">
                       {channel.access && !legacy && kind !== "http" ? accessSummary(channel) : <EmptyCell label="No access settings" />}
                     </TableCell>
@@ -280,6 +335,7 @@ export function ChannelsPage() {
             const code = updated && heldCode(updated);
             if (code) setPairing(editing.channel.id, code);
             if (editing.back) setOpen({ channel: editing.channel, from: "edit", notice: "Saved." });
+            else setSaved(`Saved ${updated?.name ?? editing.channel.name}.`);
             setEditing(undefined);
             reload();
           }}
@@ -295,7 +351,7 @@ export function ChannelsPage() {
           onPairing={setPairing}
           onClose={() => setCreating(undefined)}
           onCreated={channel => {
-            setCreatedId(channel.id);
+            setCreating(current => current === creating ? { ...current, createdId: channel.id } : current);
             reload();
             void defsRes.reload();
           }}
@@ -337,6 +393,39 @@ function ChannelSheet({ onClose, initialFocus, children }: {
         <SheetEditsProvider value={guard.report}>{children(guard.confirm)}</SheetEditsProvider>
       </SheetContent>
     </Sheet>
+  );
+}
+
+/** What a state that isn't Ready means, and what fixes it: the list's hover (and focus) on its status. */
+function statusTip(channel: Channel): string | undefined {
+  const platform = platformOf(channel) ?? "its platform";
+  switch (channelStatus(channel).label) {
+    case "Needs setup": return `It isn't connected to ${platform} yet. Open it to finish setup.`;
+    case "Not paired": return "Nobody has paired with it, so it answers no one yet. Open it to pair.";
+    case "Disconnected": return disconnected(channel) && channel.statusReason === "app_uninstalled"
+      ? "Slack disconnected it: the app was uninstalled. Open it to reconnect."
+      : `${platform} stopped accepting its bot token. Open it to reconnect.`;
+    case "Can't reply": return "This older Slack channel has nowhere to post replies. Open it to replace it.";
+    case "Off": return `You turned it off. ${offSentence(channel)}`;
+    default: return undefined;
+  }
+}
+
+function StatusWithTip({ channel }: { channel: Channel }) {
+  const status = channelStatus(channel);
+  const tip = statusTip(channel);
+  if (!tip) return <Status status={status} />;
+  return (
+    <Tooltip>
+      <TooltipTrigger
+        delay={300}
+        render={<span tabIndex={0} />}
+        className="focus-visible:ring-ring focus-visible:ring-offset-background inline-flex cursor-default outline-none focus-visible:ring-2 focus-visible:ring-offset-2"
+      >
+        <Status status={status} />
+      </TooltipTrigger>
+      <TooltipContent side="top" className="max-w-64">{tip}</TooltipContent>
+    </Tooltip>
   );
 }
 
