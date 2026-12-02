@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -140,7 +142,8 @@ func TestCloseKillsPausedShellAndDetachedChild(t *testing.T) {
 		deadline := time.Now().Add(2 * time.Second)
 		for {
 			raw, readErr := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
-			if os.IsNotExist(readErr) {
+			// Gone: no /proc entry (ENOENT), or the process was reaped between the open and the read (ESRCH).
+			if os.IsNotExist(readErr) || errors.Is(readErr, syscall.ESRCH) {
 				break
 			}
 			if readErr != nil {
