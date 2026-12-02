@@ -93,6 +93,9 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
   }
   ```
   Returns `{ id, key, agentToken, repoId, branch, model, created: boolean }`.
+  - `idleTtlSeconds` (agents and definitions) is accepted and stored for compatibility with v1 clients, and has no
+    effect: v2 never expires or deletes an idle agent. An idle agent costs nothing: its Durable Object hibernates, and
+    its workspace container stops after `CAMELFS_VM_IDLE_TIMEOUT_S` (60 seconds by default).
   - `browser: { provider: "cloudflare", engine?: "kitesurf" | "chromium" } | { provider: "cdp" }` (or `null` to
     clear) says where the `browser_*` tools run. The default is Cloudflare Browser Run with Kitesurf (a deployment
     can change its default with `BROWSER_DEFAULT_ENGINE`; production sets `kitesurf`); `engine` sets this agent's default, and a tool call's
