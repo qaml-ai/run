@@ -48,7 +48,8 @@ container is destroyed with it, like a cold-booted one. A fresh slot replaces ev
 ready slot (`poolHeartbeat`, which also keeps the container's 10-minute orphan alarm away), drops dead ones, trims
 extras, and recycles a slot after 30 minutes unclaimed, so a new image reaches the pool within half an hour of a deploy.
 
-**Size and placement.** Production sets `WARM_POOL_SIZE=2`; pilot and staging use the default (also 2). `WARM_POOL_SIZE` is unset = 2, `0` = off, at most 20; anything else is logged
+**Size and placement.** Production sets `WARM_POOL_SIZE=0` (off since cold boots became fast; see "The cold boot path") and
+`CAMELFS_PREWARM=off`; pilot and staging use the default (2). `WARM_POOL_SIZE` is unset = 2, `0` = off, at most 20; anything else is logged
 (`camelfs_warm_pool_config_invalid`) and treated as 0. There is one pool per deployment. A slot's Durable Object is
 created next to the manager, or at `CAMELFS_WARM_POOL_LOCATION` (a location hint such as `wnam`) when set; a cold
 container is created next to its lineage DO instead. Per-region pools need the boot to know its caller's region,
