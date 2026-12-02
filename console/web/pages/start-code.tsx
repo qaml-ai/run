@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { AlertCircle, ArrowRight, Check, Info, KeyRound, Loader2 } from "lucide-react";
+import { Fragment, useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { AlertCircle, ArrowRight, ArrowUp, Check, Info, Loader2 } from "lucide-react";
 import { AgentMarkdown } from "@/components/agent-markdown";
 import { Button } from "@/components/ui/button";
+import { PixelButton } from "@/components/ui/pixel-button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { Textarea } from "@/components/ui/textarea";
 import { CodeBlock, CopyButton, ErrorAlert } from "@/components/common";
+import { DocsLink } from "@/components/info-tip";
 import { SecretReveal } from "@/components/secret-reveal";
 import { useAgentPreviews } from "@/lib/agent-previews";
 import { onStarterCredit, STARTER_MODEL, starterCredit } from "@/components/billing-banner";
@@ -12,6 +13,7 @@ import { api, ApiError, canonicalApiOrigin, type AgentSummary, type Billing, typ
 import { formatUsd, formatUsdPrecise } from "@/lib/format";
 import { FIRST_AGENT_KEY, PLAYGROUND_KEY } from "@/lib/onboarding";
 import { Link } from "@/lib/router";
+import { cn } from "@/lib/utils";
 
 /** Get started's three step bodies: talk to the playground agent, create a key, call an agent from code. */
 
@@ -36,7 +38,7 @@ function runError(error: unknown): ReactNode {
 
 // ---- Step 1: talk to an agent
 
-/** The composer starts with the first; the chips offer the others, and send on a click. */
+/** Suggestions for the first message: the composer starts empty, and a click on one sends it. */
 export const STARTERS = ["Explain what you are in two sentences", "Write a haiku about agents that remember", "Tell me a fun fact about camels"];
 export const FOLLOW_UP = "What did I just ask you?";
 
@@ -79,7 +81,7 @@ export function usePlayground({ agents, billing, onRan, onSettled }: {
   /** The run finished (or failed) and what it cost is charged: the credit can be read again. */
   onSettled?: () => void;
 }) {
-  const [draft, setDraft] = useState(STARTERS[0]);
+  const [draft, setDraft] = useState("");
   const [exchanges, setExchanges] = useState<Exchange[]>([]);
   const [busy, setBusy] = useState(false);
   const [agentId, setAgentId] = useState<string>();
@@ -100,8 +102,6 @@ export function usePlayground({ agents, billing, onRan, onSettled }: {
         if (!last) return;
         setExchanges(list => (list.length ? list : [last]));
         setAgentId(id => id ?? playgroundId);
-        // The starter prompt was for a first message; after one, the box starts empty.
-        setDraft(text => (text === STARTERS[0] ? "" : text));
       } catch {
         // Step 1 still works without it: only the earlier messages aren't shown.
       }
@@ -158,8 +158,10 @@ export function usePlayground({ agents, billing, onRan, onSettled }: {
 }
 
 /**
- * Step 1: a small chat with the playground agent. Replies render with the agent chat's markdown. After the first reply
- * a follow-up chip shows that the agent remembers.
+ * Step 1: a small chat with the playground agent, built like the agent's Chat tab (the same message bubbles, composer,
+ * Send, Enter to send and Shift+Enter for a new line), without attachments or Queue and Interrupt. The composer starts
+ * empty; suggestions above it send on a click. After the first reply a follow-up suggestion shows that the agent
+ * remembers. With no credit to run on, Send and the suggestions are off and the credit note says why.
  */
 export function Playground({ chat, billing, onContinue }: {
   chat: PlaygroundChat;
@@ -172,27 +174,33 @@ export function Playground({ chat, billing, onContinue }: {
   const followedUp = exchanges.some(exchange => exchange.prompt === FOLLOW_UP);
   // Starter credit still pays for the playground's model.
   const onStarter = !!billing && onStarterCredit(billing);
-  const noCredit = !!billing && billing.balanceUsd <= 0 && !onStarter;
+  const outOfCredit = !!billing && billing.balanceUsd <= 0 && !onStarter;
+  // With free credit for your own model key a run may still go through; with no credit at all it can only fail.
+  const blocked = outOfCredit && (billing?.infraCreditUsd ?? 0) <= 0;
+  const reason = useId();
   const last = exchanges.at(-1);
   // Opening the step (again, or after a reload) shows the last thing said to the playground.
   useEffect(() => loadLast(), [loadLast]);
 
-  const chips = !replied ? STARTERS.slice(1) : followedUp ? [] : [FOLLOW_UP];
+  const submit = (text: string) => {
+    if (!blocked) void send(text);
+  };
+  // The starters until something is said, then the follow-up once there's a reply to follow.
+  const suggestions = exchanges.length === 0 ? STARTERS : replied && !followedUp ? [FOLLOW_UP] : [];
 
   return (
     <div className="flex flex-col gap-4">
       {exchanges.length > 0 && (
-        <div className="flex flex-col gap-5" aria-live="polite">
+        <div className="flex flex-col gap-6 pb-2" aria-live="polite">
           {exchanges.map(exchange => (
-            <div key={exchange.id} className="flex flex-col gap-3">
+            <Fragment key={exchange.id}>
               <div className="flex justify-end">
-                <div className="bg-muted max-w-[85%] border px-3.5 py-2.5 text-sm">
-                  <div className="text-muted-foreground mb-1 text-[11px] font-medium">You</div>
-                  <div className="whitespace-pre-wrap">{exchange.prompt}</div>
+                <div className="bg-muted max-w-[85%] border px-3.5 py-2.5 text-sm/5">
+                  <div className="break-words whitespace-pre-wrap">{exchange.prompt}</div>
                 </div>
               </div>
               {exchange.reply !== undefined ? (
-                <div className="flex flex-col gap-2">
+                <div className="flex min-w-0 flex-col gap-2">
                   <AgentMarkdown text={exchange.reply || "(No text in this reply.)"} />
                   {exchange === last && !!exchange.costUsd && (
                     <p className="text-muted-foreground text-xs">
@@ -210,60 +218,81 @@ export function Playground({ chat, billing, onContinue }: {
                 </p>
               ) : (
                 <p className="text-muted-foreground flex items-center gap-2 text-[13px]/5">
-                  <Loader2 aria-hidden="true" className="size-3.5 animate-spin" />
+                  <span aria-hidden="true" className="bg-chart-1 size-1.5 motion-safe:animate-pulse" />
                   Working…
                 </p>
               )}
-            </div>
+            </Fragment>
           ))}
         </div>
       )}
 
-      {chips.length > 0 && (
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-          {chips.map(chip => (
-            <Button key={chip} type="button" variant="outline" size="sm" disabled={busy} onClick={() => void send(chip)}>
-              {chip}
-            </Button>
-          ))}
-          {replied && <span className="text-muted-foreground text-[13px]/5">Agents remember. Try a follow-up.</span>}
-        </div>
-      )}
-
-      {noCredit && (
-        <p className="text-muted-foreground flex items-start gap-2 text-[13px]/5">
+      {outOfCredit && (
+        <p id={reason} className="text-muted-foreground flex items-start gap-2 text-[13px]/5">
           <Info aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
-          <span><CreditWays /></span>
+          <span>{blocked && <>You&apos;re out of credit. </>}<CreditWays /></span>
         </p>
       )}
 
+      {suggestions.length > 0 && (
+        <div className="flex flex-col gap-2">
+          <p className="text-muted-foreground text-[13px]/5">
+            {replied ? "Agents remember. Try a follow-up." : "Send one of these, or write your own."}
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {suggestions.map(prompt => (
+              <Button
+                key={prompt}
+                type="button"
+                variant="outline"
+                className="h-auto max-w-full py-1.5 text-left whitespace-normal"
+                disabled={busy || blocked}
+                aria-describedby={blocked ? reason : undefined}
+                onClick={() => submit(prompt)}
+              >
+                {prompt}
+              </Button>
+            ))}
+          </div>
+        </div>
+      )}
+
       <form
-        className="focus-within:border-ring focus-within:ring-1 focus-within:ring-ring bg-background border transition-[border-color,box-shadow]"
+        className="w-full"
         onSubmit={(event: FormEvent) => {
           event.preventDefault();
-          void send(draft);
+          submit(draft);
         }}
       >
-        <label htmlFor="start-message" className="sr-only">Message</label>
-        <Textarea
-          id="start-message"
-          rows={2}
-          value={draft}
-          placeholder="Message the agent…"
-          onChange={event => setDraft(event.target.value)}
-          onKeyDown={event => {
-            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-              event.preventDefault();
-              void send(draft);
-            }
-          }}
-          className="min-h-14 rounded-none border-0 bg-transparent px-3 pt-2.5 pb-1 focus-visible:ring-0 dark:bg-transparent"
-        />
-        <div className="flex justify-end px-3 pb-2.5">
-          <Button type="submit" disabled={busy || !draft.trim()}>
-            {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}
-            Send
-          </Button>
+        <div className="focus-within:border-ring focus-within:ring-1 focus-within:ring-ring bg-card border p-2 transition-shadow">
+          <textarea
+            aria-label="Message"
+            rows={2}
+            className="placeholder:text-placeholder max-h-48 min-h-14 w-full resize-none bg-transparent px-2 py-1 text-base/6 outline-none md:text-sm/6"
+            placeholder="Message the agent…"
+            value={draft}
+            onChange={event => setDraft(event.target.value)}
+            onKeyDown={event => {
+              // An IME's Enter confirms its text, not the message (Safari reports that Enter as keyCode 229).
+              if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+                event.preventDefault();
+                submit(draft);
+              }
+            }}
+          />
+          <div className="flex items-center gap-2">
+            <div className="flex-1" />
+            <Button
+              type="submit"
+              size="sm"
+              disabled={busy || blocked || !draft.trim()}
+              aria-describedby={blocked ? reason : undefined}
+              className={cn(busy && "cursor-progress")}
+            >
+              {busy ? <Loader2 className="animate-spin" data-icon="inline-start" /> : <ArrowUp data-icon="inline-start" />}
+              Send
+            </Button>
+          </div>
         </div>
       </form>
 
@@ -337,10 +366,16 @@ export function CreateKey({ count, created, onCreated, onContinue }: {
         <p className="text-[13px]/5">Keys are only shown once, so create one here to fill in the code below.</p>
       )}
       <div className="flex flex-wrap items-center gap-2">
-        <Button type="button" size="lg" disabled={busy} onClick={() => void create()}>
-          {busy ? <Loader2 data-icon="inline-start" className="animate-spin" /> : <KeyRound data-icon="inline-start" />}
+        {/* The first-key moment wears the brand button (console/DESIGN.md); the secondary beside it is the same 40px. */}
+        <PixelButton
+          size="lg"
+          loading={busy}
+          disabled={busy}
+          onClick={() => void create()}
+          className="focus-visible:ring-ring cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+        >
           Create API key
-        </Button>
+        </PixelButton>
         {count > 0 && (
           <Button type="button" size="lg" variant="outline" onClick={onContinue}>Use a key I already have</Button>
         )}
@@ -436,8 +471,33 @@ function RunCommand({ file, command }: { file: string; command: string }) {
 
 /** Step 3's code in 12px: at 13px a real key pushes the curl's first line past the box on desktop. */
 const SNIPPET = "[&_pre]:text-xs/5";
+const MONO = "text-foreground font-mono text-xs";
 
-/** Pill tabs over one snippet, then a live line that turns into the result once the code runs the agent. */
+/**
+ * Two short notes under the code: the asynchronous path beside `"wait": true` (the API waits by default; with
+ * `"wait": false` it answers at once and a webhook's "Run finished" event or the run itself carries the reply), and the
+ * SDKs, which this code doesn't need.
+ */
+function CodeNotes() {
+  return (
+    <ul className="text-muted-foreground flex flex-col gap-1.5 text-[13px]/5 text-pretty">
+      <li>
+        With <code className={cn(MONO, "whitespace-nowrap")}>&quot;wait&quot;: false</code> the call returns at once, and the
+        reply comes by <Link className={LINK} to="integrations/webhooks">webhook</Link> or when you read the run.
+      </li>
+      <li>
+        There are SDKs too: <code className={cn(MONO, "whitespace-nowrap")}>npm install @camelai/run@^2</code> and{" "}
+        <code className={cn(MONO, "whitespace-nowrap")}>pip install camelai-run</code>. This code doesn&apos;t need them.{" "}
+        <DocsLink page="quickstart" />
+      </li>
+    </ul>
+  );
+}
+
+/**
+ * Pill tabs over one snippet, two notes (not waiting, and the SDKs), then a live line that turns into the result once
+ * the code runs the agent.
+ */
 export function CallFromCode({ apiKey, hasKeys, done, agent, fromCode = true }: {
   /** The key created in step 2 on this page, if any. */
   apiKey?: string;
@@ -485,6 +545,7 @@ export function CallFromCode({ apiKey, hasKeys, done, agent, fromCode = true }: 
           <RunCommand file="agent.py" command={code.commands.python} />
         </TabsContent>
       </Tabs>
+      <CodeNotes />
       <RunListener done={done} agent={agent} fromCode={fromCode} />
     </div>
   );

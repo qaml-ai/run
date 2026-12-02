@@ -1004,6 +1004,22 @@ describe("webhooks", () => {
     expect(writes).toEqual([]);
   });
 
+  it("puts focus on the field a stopped submit names", async () => {
+    renderWebhooks();
+    const dialog = await openNew("Add webhook", "Add webhook");
+    const url = dialog.getByLabelText("Endpoint URL");
+    fireEvent.change(url, { target: { value: "invalid-url" } });
+    dialog.getByRole("button", { name: "Add webhook" }).focus();
+    fireEvent.click(dialog.getByRole("button", { name: "Add webhook" }));
+    await waitFor(() => expect(document.activeElement).toBe(url));
+  });
+
+  it("says in a sentence what webhooks send", async () => {
+    renderWebhooks([webhook]);
+    expect(await screen.findByText("When a run finishes, fails or needs input, we send a signed event to your URL.")).toBeTruthy();
+    expect(screen.queryByText(/Events out/)).toBeNull();
+  });
+
   it("shows each endpoint's event selection by name", async () => {
     renderWebhooks([webhook, { ...webhook, id: "wh_runs", url: "https://example.com/runs", events: ["run.completed", "run.failed"] }]);
     const all = await screen.findByRole("row", { name: /example\.com\/orders/ });

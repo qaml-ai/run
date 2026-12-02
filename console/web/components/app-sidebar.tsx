@@ -101,8 +101,8 @@ export function SidebarContent({ route, me, billing, current, overviewTo, setup,
         )}
       </div>
       <div className="border-sidebar-border flex shrink-0 flex-col gap-1 border-t p-3">
-        {/* On Billing, the page's own Credit panel is the one place to add credit. */}
-        <CreditRow billing={billing} addCredit={route.page !== "billing"} />
+        {/* A link to Billing in every state; Add credit lives in the page's notice, not here. */}
+        <CreditRow billing={billing} />
         <AccountMenu me={me} />
       </div>
     </div>

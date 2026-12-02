@@ -14,7 +14,8 @@ building something; add to it when you build something shared.
 
 - Signal blue `#5aa7ff`: live, and nothing else (the Running badge, "Working…", "Waiting for a run", `--chart-1`).
 - Alert red `#ff4d3d`: errors and destructive actions (`--destructive`). A destructive button rests on a darker mix of
-  it so white words read (4.5:1).
+  it so white words read: 85% with black, `#ce3c2f`, 4.87:1; hover 73%, `#a82f25`, 6.8:1. The token is the same in
+  both themes, so are the ratios.
 - Never an accent on ordinary buttons or links, and no Tailwind palette colors. Surfaces are tokens, without alpha
   washes. Placeholders are `--placeholder`, one step lighter than muted text, so they never read as typed.
 - `--border-strong` is a hovered border. `--ring` is ink: the focus ring is 2px with a 2px gap
@@ -30,7 +31,7 @@ building something; add to it when you build something shared.
 | Face | Role |
 | --- | --- |
 | Figtree | everything by default: headings, body, navigation, dialogs, labels, a row's name |
-| Geist Mono | code, IDs, keys, model ids, prices, usage figures |
+| Geist Mono | code, IDs, keys, model ids (even as a row's name), prices, usage figures |
 | Silkscreen | pixel labels: eyebrows, badges, table heads, brand buttons, error codes, through `PIXEL_STYLE`, never a utility; never for data or anything you need to read closely |
 | CamelCool | display, for the three moments below only |
 
@@ -54,10 +55,12 @@ edited; motifs pause offscreen and paint a still frame under reduced motion.
 
 - **Sidebar** (`web/lib/nav.ts`, `components/app-sidebar.tsx`): what you watch (Overview, Agents, Usage), a rule, then
   the building blocks (Definitions, Repositories, Integrations). At the foot: Docs, Settings, the Credit row, the
-  account menu. While setup is open, Get started's progress card sits above the nav ("1/3 · Next: Create an API key").
-  The desktop sidebar starts at 1024px; below that, a 56px top bar and the nav in a left sheet.
-- **Settings** is its own place (`/settings/account`, `api-keys`, `models`, `billing`): the sidebar swaps to its pages
-  with "Back to console".
+  account menu. The Credit row (and the phone top bar's credit chip) is one link to Billing in every state, with the
+  red pixel when credit is low or gone; it never holds an Add credit button. While setup is open, Get started's
+  progress card sits above the nav ("1/3 · Next: Create an API key"). The desktop sidebar starts at 1024px; below
+  that, a 56px top bar and the nav in a left sheet.
+- **Settings** is its own place, opening on API keys (`/settings/api-keys`, `models`, `billing`, `account`, in that
+  order): the sidebar swaps to its pages with "Back to console".
 - **Home** (`/console/`) is Get started until its three steps are done or skipped (a per-account flag in localStorage;
   `web/lib/onboarding.ts`), then Overview. `/start` always opens Get started; `?start=code` opens step 3.
 - **URLs:** an agent's tabs (`/agents/:id/runs|files|schedules|settings`, none is Chat), a repository's
@@ -71,7 +74,13 @@ edited; motifs pause offscreen and paint a still frame under reduced motion.
   under the header and tabs (which keep the left edge), the transcript and composer share a centred 768px reading
   column.
 - **Notices** (out of credit, a moved v1 account) sit at the top of the page column, as `Alert`s, the same way on every
-  page. Low credit only marks the Credit row ("· low").
+  page. Out of credit, Add credit is said once: in that notice, in Billing's Credit panel (Billing hides the notice),
+  or in Get started's step 1 beside a disabled Send (Get started hides it while step 1 is to do); never in the Credit
+  row. Low credit
+  only marks the Credit row ("· low") and Billing ("Running low"). Credit is low under $2 (starter credit, under 20¢),
+  or when it lasts less than a week at the recent spend: the average a day over the last seven full UTC days, from
+  `/v2/billing`'s `usage`, once spending began three days back. Billing says how long it lasts ("Lasts about 5 weeks
+  at your recent spend"), and "Too early to tell how long it lasts" before that.
 - **Unsaved edits** register `useNavigationGuard` (`web/lib/router.tsx`): leaving asks through `NavigationPrompt`
   ("Discard unsaved changes?" · Keep editing · Discard), Back and Forward included, and closing the tab asks through
   the browser. An agent's own tabs keep its draft and never ask. A sheet with unsaved edits asks the same way
@@ -104,7 +113,9 @@ edited; motifs pause offscreen and paint a still frame under reduced motion.
   as a bottom sheet 90% of the screen tall whatever it holds, so it never jumps). Cancel first, the primary last. One
   Save per section. A field you can leave empty is `<Label optional>` ("(optional)", muted) and nothing else marks it;
   helper text says what happens if it's empty. `Advanced` closes the fields most people leave alone and names what's
-  inside ("Advanced · repository, model key set").
+  inside ("Advanced · repository, model key set"). The submit button is never disabled for missing input, only while
+  it works: Create or Save checks the form, says what's missing under each field (`aria-invalid`, a red line in place
+  of the helper), and focuses the first one (`revealFirstInvalid`).
 - **Choices.** Four or fewer short options: `ToggleGroup` (segmented; outlined in ink when chosen). Choosing a kind
   before its fields: `RadioGroupCard` (2px ink border and an 8px ink square when chosen). `Checkbox` for many-of;
   `Select` for longer lists; `DefinitionCombobox` for a definition (searchable, grouped, with the agents that use it);
@@ -136,7 +147,9 @@ One standard, in `components/ui/table.tsx`, for every table:
   last included, in a bare frame or a panel. Rows that stack into cards on phones add `max-sm:h-auto`; nothing else
   scrolls sideways.
 - The row's own name, first column, is Figtree 14/500 (`TableName`), with a muted 13px second line (`TableMeta`).
-  Identifiers in other columns (model ids, definition names, key prefixes, refs) are Geist Mono 12px.
+  A model id is Geist Mono even as a row's name (13/500). Identifiers in other columns (model ids, definition names,
+  key prefixes, refs) are Geist Mono 12px. Nothing in a row makes it taller: a copy button beside a name is 20px, and
+  tags that don't fit show the first ones and "+N", with all of them in a `Tooltip`.
 - A reference to another object (an agent, a definition, a repository) is a `RefLink`: plain mono text, underlined on
   hover, opening it.
 - Numbers and times are right-aligned in tabular figures (`numeric` on the head and its cells), and a column has one
@@ -175,6 +188,8 @@ name an API term when someone needs it. En dash "–" for an empty value.
 | tenant | **account**, "Account ID" |
 | built-in suites | **Tools** |
 | provider key, BYOK | **your own model key**; "provider key" on Models only |
+| model providers | their proper names (`web/lib/providers.ts`); `openai` is **OpenAI** (an API key), `openai-codex` is **ChatGPT plan** (Codex models, a ChatGPT access token) |
+| API key prefix `cr_live_` | every key is **live**: "there's no test mode" |
 | key scope | **Model key set** |
 | `camelrun/default`, the account's default model | **Account default**, with the model it runs on today: "Account default (azure/gpt-6.1-terra)"; an agent on it **follows the default** (in lists, "azure/gpt-6.1-terra · default"); one with its own model **has a model of its own**. With none set, **Platform default**. Never show the alias |
 | platform key | **Included** ("billed from your credit") |

@@ -8,8 +8,13 @@ import { accountName } from "@/components/signed-in-as";
 import { GoogleMark } from "@/components/brand";
 import { SettingsRow, SettingsRows, SettingsSection, SettingsSections } from "@/components/settings-section";
 import { LinkPreviousAccount, LinkPreviousAccountResult } from "@/components/v1-migration";
+import { StatusBadge } from "@/components/status";
 import { api, canonicalApiOrigin, type Me } from "@/lib/api";
+import { Link } from "@/lib/router";
+import { planLabel } from "@/lib/status";
 import { cn } from "@/lib/utils";
+
+const LINK = "text-foreground decoration-foreground/30 hover:decoration-foreground underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background";
 
 const SIGN_IN: Record<NonNullable<Me["signIn"]>, { icon: ReactNode; label: string }> = {
   github: { icon: <Github className="size-3.5" aria-hidden="true" />, label: "via GitHub" },
@@ -55,7 +60,7 @@ export function AccountPage({ me }: { me: Me }) {
       />
       <LinkPreviousAccountResult className="mb-6" />
       <SettingsSections>
-        <SettingsSection title="Profile" description="Who you're signed in as.">
+        <SettingsSection title="Profile" description="Who you're signed in as, and your account's plan.">
           <SettingsRows>
             <SettingsRow label="Name"><span className="font-medium">{accountName(me)}</span></SettingsRow>
             {address && (
@@ -64,6 +69,12 @@ export function AccountPage({ me }: { me: Me }) {
                 {via && <span className="text-muted-foreground inline-flex items-center gap-1.5">{via.icon}{via.label}</span>}
               </SettingsRow>
             )}
+            {/* The plan's limits and the credit live on Billing; this row is the way there. */}
+            <SettingsRow label="Plan">
+              <StatusBadge tone="outline">{planLabel(me.tier)}</StatusBadge>
+              <span aria-hidden="true" className="text-muted-foreground">·</span>
+              <Link to="settings/billing" className={LINK}>See limits and credit in Billing</Link>
+            </SettingsRow>
           </SettingsRows>
         </SettingsSection>
 

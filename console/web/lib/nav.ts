@@ -1,3 +1,4 @@
+import { createContext, useContext, useEffect } from "react";
 import {
   Bot,
   ChartColumn,
@@ -34,13 +35,13 @@ export const BUILD_NAV: NavItem[] = [
 ];
 
 /** Opens the Settings area, whose sidebar is SETTINGS_NAV. */
-export const SETTINGS_ITEM: NavItem = { to: "settings/account", label: "Settings", icon: Settings };
+export const SETTINGS_ITEM: NavItem = { to: "settings/api-keys", label: "Settings", icon: Settings };
 
 export const SETTINGS_NAV: NavItem[] = [
-  { to: "settings/account", label: "Account", icon: UserRound },
   { to: "settings/api-keys", label: "API keys", icon: KeyRound },
   { to: "settings/models", label: "Models", icon: Cpu },
   { to: "settings/billing", label: "Billing", icon: CreditCard },
+  { to: "settings/account", label: "Account", icon: UserRound },
 ];
 
 /** Places that group several pages show them as link tabs; each page keeps its own URL. */
@@ -146,7 +147,7 @@ const MOVED: Record<string, string> = {
 export function redirectFor(path: string, search: string): string | undefined {
   const [section, id] = path.split("/");
   const query = new URLSearchParams(search);
-  if (section === "settings" && !id) return withQuery("settings/account", query);
+  if (section === "settings" && !id) return withQuery(SETTINGS_ITEM.to, query);
   if (section === "integrations" && !id) return withQuery("integrations/channels", query);
   if (section === "volumes") return withQuery(id ? `repos/${id}` : "repos", query);
   if (Object.hasOwn(MOVED, section)) return withQuery(MOVED[section], query);
@@ -154,8 +155,19 @@ export function redirectFor(path: string, search: string): string | undefined {
 }
 
 /** The browser tab's title: the page's place, then camelRun ("API keys · Settings · camelRun"). */
-export function documentTitle(path: string, home = false) {
-  return `${home ? "Get started" : routeFor(path).title} · camelRun`;
+export function documentTitle(path: string, home = false, name?: string) {
+  return [name, home ? "Get started" : routeFor(path).title, "camelRun"].filter(Boolean).join(" · ");
+}
+
+export const PageNameContext = createContext<((name?: string) => void) | undefined>(undefined);
+
+/** A detail page supplies its name once loaded, including while switching between its tabs. */
+export function usePageName(name?: string) {
+  const setName = useContext(PageNameContext);
+  useEffect(() => {
+    setName?.(name);
+    return () => setName?.(undefined);
+  }, [setName, name]);
 }
 
 const withQuery = (path: string, query: URLSearchParams) => (query.toString() ? `${path}?${query}` : path);

@@ -18,8 +18,9 @@ const buttonVariants = cva(
         outline: "border-border bg-background text-foreground hover:bg-muted aria-expanded:bg-muted dark:bg-input/30 dark:hover:bg-input/60 dark:aria-expanded:bg-input/60",
         secondary: "bg-secondary text-secondary-foreground hover:bg-accent aria-expanded:bg-accent",
         ghost: "text-foreground hover:bg-muted aria-expanded:bg-muted dark:hover:bg-muted/70",
-        // Alert red darkened enough for white words (4.5:1); hover goes one step darker. No tint, no wash.
-        destructive: "bg-[color-mix(in_oklab,var(--destructive)_88%,black)] text-white hover:bg-[color-mix(in_oklab,var(--destructive)_76%,black)] aria-expanded:bg-[color-mix(in_oklab,var(--destructive)_76%,black)]",
+        // Alert red darkened for white words: 85% measures 4.87:1 (#ce3c2f), hover 73% 6.8:1 (#a82f25), in both themes
+        // (the token is the same in each). No tint, no wash.
+        destructive: "bg-[color-mix(in_oklab,var(--destructive)_85%,black)] text-white hover:bg-[color-mix(in_oklab,var(--destructive)_73%,black)] aria-expanded:bg-[color-mix(in_oklab,var(--destructive)_73%,black)]",
         link: "text-primary underline-offset-4 hover:underline",
       },
       size: {

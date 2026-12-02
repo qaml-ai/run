@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { AgentSummary, RunRecord, UsageResponse } from "../web/lib/api";
+import type { AgentSummary, ApiToken, Billing, RunRecord, UsageResponse } from "../web/lib/api";
 import {
   codeAgent,
   codeSteps,
@@ -312,37 +312,43 @@ describe("Get started page", () => {
 
   function renderGetStarted(
     path: string,
-    { doneSteps = [], agentList = [], balanceUsd = 5, live = false }: {
+    { doneSteps = [], agentList = [], balanceUsd = 5, live = false, billing = {}, tokenList = [] }: {
       doneSteps?: string[];
       agentList?: AgentSummary[];
       balanceUsd?: number;
       /** The code step finished in this browser session. */
       live?: boolean;
+      /** More billing fields (starter credit, free credit for your own model key). */
+      billing?: Partial<Billing>;
+      tokenList?: ApiToken[];
     } = {},
   ) {
     history.replaceState(null, "", path);
     const reload = vi.fn(async () => {});
     const reloadBilling = vi.fn(async () => {});
-    const onboarding = {
-      code: codeSteps({}).map(step => ({ ...step, done: doneSteps.includes(step.id) })),
+    const onboardingWith = (done: string[]) => ({
+      code: codeSteps({}).map(step => ({ ...step, done: done.includes(step.id) })),
       loaded: true,
       failed: false,
       agentList,
       live,
-      tokenList: [],
+      tokenList,
       tokens: { reload: vi.fn(async () => {}), error: undefined },
       agents: { error: undefined },
       usage: { error: undefined },
       reload,
-    } as unknown as ReturnType<typeof useOnboarding>;
-    const page = render(
+    } as unknown as ReturnType<typeof useOnboarding>);
+    const page = (done: string[]) => (
       <GetStartedPage
-        onboarding={onboarding}
-        billing={{ balanceUsd, monthlyCapUsd: 25, busyAgents: { busy: 0, limit: 2 }, usage: [] }}
+        onboarding={onboardingWith(done)}
+        billing={{ balanceUsd, monthlyCapUsd: 25, busyAgents: { busy: 0, limit: 2 }, usage: [], ...billing }}
         reloadBilling={reloadBilling}
-      />,
+      />
     );
-    return { ...page, reload, reloadBilling };
+    const view = render(page(doneSteps));
+    /** The account's steps changed (a poll landed). */
+    const update = (done: string[]) => view.rerender(page(done));
+    return { ...view, reload, reloadBilling, update };
   }
 
   it("opens the playground for a fresh account", () => {
@@ -351,12 +357,22 @@ describe("Get started page", () => {
     expect(location.pathname).toBe("/console/start");
     expect(screen.getByRole("heading", { level: 1, name: "Run your first agent" })).toBeTruthy();
     expect(screen.getByText("GET STARTED · STEP 1 OF 3")).toBeTruthy();
+    // What an agent is: one ongoing conversation; one per job, or one per user or ticket.
+    expect(screen.getByText(
+      "An agent is one ongoing conversation with its own memory and files. Make one per job, or one for each user or ticket.",
+    )).toBeTruthy();
     expect(screen.getByRole("button", { name: /^Talk to an agent/, expanded: true })).toBeTruthy();
     expect(screen.getByRole("button", { name: /^Create an API key/ })).toBeTruthy();
     expect(screen.getByRole("button", { name: /^Call your agent from code/ })).toBeTruthy();
-    expect(screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message" }).value).toBe(firstMessage);
-    expect(screen.getByRole("button", { name: "Write a haiku about agents that remember" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Tell me a fun fact about camels" })).toBeTruthy();
+    // The composer starts empty; the starters are suggestions beside it, not something already typed.
+    const box = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
+    expect(box.value).toBe("");
+    expect(box.placeholder).toBe("Message the agent…");
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Send" }).disabled).toBe(true);
+    expect(screen.getByText("Send one of these, or write your own.")).toBeTruthy();
+    for (const starter of [firstMessage, "Write a haiku about agents that remember", "Tell me a fun fact about camels"]) {
+      expect(screen.getByRole<HTMLButtonElement>("button", { name: starter }).disabled).toBe(false);
+    }
     expect(screen.getByRole("link", { name: /^Quickstart docs\b/ })).toBeTruthy();
 
     for (const text of ["Durable agents, hosted", "Start building", "All starts", "What's next", "Balance is empty"]) {
@@ -364,18 +380,84 @@ describe("Get started page", () => {
     }
   });
 
-  it("links to credit and model key settings when the balance is empty", () => {
+  it("turns Send and the suggestions off at $0, with the credit note as the reason", () => {
+    const fetchMock = vi.fn(async () => json({}));
+    vi.stubGlobal("fetch", fetchMock);
     renderGetStarted("/console/start", { balanceUsd: 0 });
 
     const addCredit = screen.getByRole("link", { name: "Add credit" });
     const modelKey = screen.getByRole("link", { name: "use your own model key" });
     expect(addCredit.getAttribute("href")).toBe("/console/settings/billing?add=credit");
     expect(modelKey.getAttribute("href")).toBe("/console/settings/models");
-    const message = screen.getByText(
-      (_, element) => element?.tagName === "P" && element.textContent === "Add credit or use your own model key to run models.",
+    const note = screen.getByText(
+      (_, element) => element?.tagName === "P"
+        && element.textContent === "You're out of credit. Add credit or use your own model key to run models.",
     );
-    expect(message.contains(addCredit)).toBe(true);
-    expect(message.contains(modelKey)).toBe(true);
+    expect(note.contains(addCredit)).toBe(true);
+    expect(note.contains(modelKey)).toBe(true);
+    // Step 1's note is the one place that says it.
+    expect(screen.getAllByRole("link", { name: "Add credit" })).toHaveLength(1);
+
+    const box = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
+    fireEvent.change(box, { target: { value: "Hello?" } });
+    const send = screen.getByRole<HTMLButtonElement>("button", { name: "Send" });
+    expect(send.disabled).toBe(true);
+    expect(send.getAttribute("aria-describedby")).toBe(note.id);
+    const starter = screen.getByRole<HTMLButtonElement>("button", { name: firstMessage });
+    expect(starter.disabled).toBe(true);
+    expect(starter.getAttribute("aria-describedby")).toBe(note.id);
+    // Enter can't send into a sure failure either.
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(box.value).toBe("Hello?");
+  });
+
+  it.each([
+    { name: "starter credit", billing: { starterCreditUsd: 1, starterCreditModel: "azure/gpt-6-luna" }, note: null },
+    { name: "free credit for your own model key", billing: { infraCreditUsd: 5 }, note: "Add credit or use your own model key to run models." },
+  ])("still sends at $0 with $name", ({ billing, note }) => {
+    renderGetStarted("/console/start", { balanceUsd: 0, billing });
+
+    fireEvent.change(screen.getByRole("textbox", { name: "Message" }), { target: { value: "Hello?" } });
+    const send = screen.getByRole<HTMLButtonElement>("button", { name: "Send" });
+    expect(send.disabled).toBe(false);
+    expect(send.getAttribute("aria-describedby")).toBeNull();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: firstMessage }).disabled).toBe(false);
+    expect(screen.queryByText(/You're out of credit/)).toBeNull();
+    if (note) expect(screen.getByText((_, element) => element?.tagName === "P" && element.textContent === note)).toBeTruthy();
+    else expect(screen.queryByRole("link", { name: "Add credit" })).toBeNull();
+  });
+
+  it("sends with Enter, keeps Shift+Enter for a new line, and draws messages like the agent's chat", async () => {
+    const runsPath = "/console/v2/agents/agt_play/runs";
+    const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === "/console/v2/agents/playground" && init?.method === "PUT") return json({ id: "agt_play" });
+      if (path === runsPath && init?.method === "POST") {
+        return json({ id: "run_1", status: "completed", text: "Hi.", usage: { costUsd: 0 }, error: null });
+      }
+      throw new Error(`Unexpected request: ${init?.method} ${path}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderGetStarted("/console/start");
+
+    const box = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
+    fireEvent.change(box, { target: { value: "First line" } });
+    fireEvent.keyDown(box, { key: "Enter", shiftKey: true });
+    expect(fetchMock).not.toHaveBeenCalled();
+    fireEvent.keyDown(box, { key: "Enter" });
+
+    expect(await screen.findByText("Hi.")).toBeTruthy();
+    expect(box.value).toBe("");
+    const runCall = fetchMock.mock.calls.find(([path]) => path === runsPath);
+    expect(JSON.parse(String(runCall?.[1]?.body))).toEqual({ prompt: "First line", wait: true });
+    // The user's message is the chat's bubble: no "You" label above it.
+    const bubble = screen.getByText("First line").parentElement!;
+    expect(bubble.className).toContain("bg-muted");
+    expect(bubble.textContent).toBe("First line");
+    expect(screen.queryByText("You")).toBeNull();
+    // Once something is said, the starters give way to the follow-up.
+    expect(screen.queryByRole("button", { name: "Write a haiku about agents that remember" })).toBeNull();
+    expect(screen.getByRole("button", { name: "What did I just ask you?" })).toBeTruthy();
   });
 
   it("sends the starter message and shows the formatted reply, cost, and follow-up", async () => {
@@ -405,7 +487,8 @@ describe("Get started page", () => {
     vi.stubGlobal("fetch", fetchMock);
     const { container, reload, reloadBilling } = renderGetStarted("/console/start");
 
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    // One click on a suggestion sends it.
+    fireEvent.click(screen.getByRole("button", { name: firstMessage }));
 
     expect(await screen.findByText("agent", { selector: "strong" })).toBeTruthy();
     expect(container.textContent).toContain("This reply cost $0.0021 from your $5.00 credit.");
@@ -430,7 +513,11 @@ describe("Get started page", () => {
 
     expect(screen.getByRole("button", { name: /^Create an API key/, expanded: true })).toBeTruthy();
     expect(screen.queryByRole("textbox")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Create API key" }));
+    // The first-key moment wears the brand's pixel button.
+    const create = screen.getByRole("button", { name: "Create API key" });
+    expect(create.style.fontFamily).toContain("Silkscreen");
+    expect(create.className).toContain("h-10");
+    fireEvent.click(create);
 
     expect(await screen.findByText("SHOWN ONCE")).toBeTruthy();
     expect(screen.getByText(quickstartKey)).toBeTruthy();
@@ -448,6 +535,35 @@ describe("Get started page", () => {
     expect(code).toContain(`export CAMELRUN_API_KEY=${quickstartKey}`);
     expect(code).toContain("my-first-agent");
     expect(screen.getByText("Waiting for a run from your code…")).toBeTruthy();
+  });
+
+  it("keeps Use a key I already have at the pixel button's height", () => {
+    renderGetStarted("/console/start", {
+      doneSteps: ["try"],
+      tokenList: [{ id: "tok_1", name: "Production", prefix: "cr_live_x", createdAt: NOW } as ApiToken],
+    });
+
+    const create = screen.getByRole("button", { name: "Create API key" });
+    const existing = screen.getByRole("button", { name: "Use a key I already have" });
+    expect(create.className).toContain("h-10");
+    expect(existing.getAttribute("data-size")).toBe("lg");
+    fireEvent.click(existing);
+    expect(screen.getByRole("button", { name: /^Call your agent from code/, expanded: true })).toBeTruthy();
+  });
+
+  it("says, under the code, how to skip the wait and that there are SDKs", () => {
+    renderGetStarted("/console/start?start=code");
+
+    const asyncLine = screen.getByText((_, element) => element?.tagName === "LI"
+      && element.textContent === "With \"wait\": false the call returns at once, and the reply comes by webhook or when you read the run.");
+    expect(within(asyncLine).getByRole("link", { name: "webhook" }).getAttribute("href")).toBe("/console/integrations/webhooks");
+    const sdkLine = screen.getByText((_, element) => element?.tagName === "LI" && !!element.textContent?.startsWith("There are SDKs too"));
+    expect(sdkLine.textContent).toContain("npm install @camelai/run@^2 and pip install camelai-run. This code doesn't need them.");
+    expect(within(sdkLine).getByRole("link", { name: /^Quickstart docs\b/ }).getAttribute("href")).toBe("https://camelai.com/docs/camelrun/quickstart");
+    // The snippets themselves stay dependency-free.
+    for (const code of Object.values(snippets(location.origin))) {
+      expect(JSON.stringify(code)).not.toMatch(/@camelai\/run|camelai_run|camelai-run/);
+    }
   });
 
   it("opens the code step directly from ?start=code and shows curl by default", () => {
@@ -509,6 +625,7 @@ describe("Get started page", () => {
 
     expect(screen.getByText("YOU'RE SET UP")).toBeTruthy();
     expect(screen.getByRole("heading", { level: 1, name: "Your agent is live" })).toBeTruthy();
+    expect(screen.getByText("It keeps its memory and files, so the next run picks up where this one left off.")).toBeTruthy();
     expect(screen.getByRole("status").textContent).toContain("Your code ran my-first-agent");
     expect(await screen.findByText("Hello there.")).toBeTruthy();
     const open = screen.getByRole("link", { name: "Open agent" });
@@ -516,8 +633,11 @@ describe("Get started page", () => {
     expect(open.getAttribute("data-variant") ?? open.className).not.toContain("outline");
 
     const next = within(screen.getByRole("region", { name: "Next" }));
-    expect(next.getByRole("link", { name: "Give it tools" }).getAttribute("href")).toBe("/console/definitions");
-    expect(next.getByText(": built-ins, your own API, or MCP servers")).toBeTruthy();
+    // Built-ins are turned on in the agent's own Settings; MCP servers and your own API come from code.
+    expect(next.getByRole("link", { name: "Give it tools" }).getAttribute("href")).toBe(`/console/agents/${firstAgent.id}/settings`);
+    expect(next.getByText(": built-ins like web search in its Settings; MCP servers and your own API from your code")).toBeTruthy();
+    expect(next.getByRole("link", { name: /^Tools docs\b/ }).getAttribute("href")).toBe("https://camelai.com/docs/camelrun/tools");
+    expect(next.queryByRole("link", { name: /definitions/i })).toBeNull();
     expect(next.getByRole("link", { name: "Connect Telegram, Slack or email" }).getAttribute("href")).toBe("/console/integrations/channels");
     expect(next.getByRole("link", { name: "Watch it run" }).getAttribute("href")).toBe("/console/overview");
     expect(screen.queryByRole("link", { name: "Go to Overview" })).toBeNull();
@@ -525,12 +645,37 @@ describe("Get started page", () => {
     expect(screen.queryByRole("button", { name: "Skip setup" })).toBeNull();
   });
 
-  it("shows a finished account the three steps done and \"You're set up.\", without the celebration", () => {
+  it("reads the credit again when step 3 goes from waiting to done, and not before", () => {
+    const firstAgent = agent("my-first-agent", NOW - 10_000, NOW);
+    vi.stubGlobal("fetch", vi.fn(async () => json({ messages: [] })));
+    const { reloadBilling, update } = renderGetStarted("/console/start?start=code", { doneSteps: ["try", "key"], agentList: [firstAgent] });
+
+    expect(reloadBilling).not.toHaveBeenCalled();
+    update(["try", "key"]);
+    expect(reloadBilling).not.toHaveBeenCalled();
+    // The code's run landed: the sidebar's credit is read again, once.
+    update(["try", "key", "code"]);
+    expect(reloadBilling).toHaveBeenCalledTimes(1);
+    update(["try", "key", "code"]);
+    expect(reloadBilling).toHaveBeenCalledTimes(1);
+  });
+
+  it("doesn't read the credit again for steps that were already done", () => {
+    const { reloadBilling, update } = renderGetStarted("/console/start", { doneSteps: ["try", "key", "code"] });
+    update(["try", "key", "code"]);
+    expect(reloadBilling).not.toHaveBeenCalled();
+  });
+
+  it("tells a finished account it's set up in the band, without the celebration or a second line", () => {
     const supportBot = agent("support-bot", NOW - 48 * HOUR, NOW - HOUR);
     renderGetStarted("/console/start", { doneSteps: ["try", "key", "code"], agentList: [supportBot] });
 
-    expect(screen.getByRole("status").textContent).toBe("You're set up.");
-    expect(screen.getByRole("heading", { level: 1, name: "Run your first agent" })).toBeTruthy();
+    expect(screen.getByText("YOU'RE SET UP")).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 1, name: "Every step is done" })).toBeTruthy();
+    expect(screen.getByText("Open any of them to go through it again.")).toBeTruthy();
+    expect(screen.queryByText("Run your first agent")).toBeNull();
+    expect(screen.queryByText(/^GET STARTED/)).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
     expect(screen.queryByText("Your agent is live")).toBeNull();
     for (const step of ["Talk to an agent", "Create an API key", "Call your agent from code"]) {
       expect(screen.getByRole("button", { name: new RegExp(`^${step} \\(done\\)`), expanded: false })).toBeTruthy();

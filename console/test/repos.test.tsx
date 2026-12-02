@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { RepoBrowser } from "../web/components/repo-browser";
 import type { AgentDetail } from "../web/lib/api";
@@ -84,12 +84,113 @@ it("previews a Markdown file with a rendered heading in its dialog", async () =>
 });
 
 it("renders the supplied title when embedded with a ref and change callback", async () => {
-  const params = new URLSearchParams({ at: repo.defaultRef, recursive: "1" });
+  const params = new URLSearchParams({ at: repo.defaultRef, path: "", recursive: "0" });
   stubReads({ [repoPath + "/ls?" + params]: { commit: repo.commit, entries: [] } });
   render(<RepoBrowser repoId={repo.repoId} refName={repo.defaultRef} title="Workspace files" onChange={vi.fn()} />);
 
   await screen.findByText("No files yet");
   expect(screen.getByText("Workspace files")).toBeTruthy();
+});
+
+it("loads only opened folders, reuses them via breadcrumbs, and counts descendants on demand", async () => {
+  const requests: [string, string][] = [];
+  const contents: Record<string, { path: string; type: string; size?: number }[]> = {
+    "": [{ path: "docs", type: "dir" }, { path: "README.md", type: "file", size: 42 }],
+    docs: [{ path: "docs/api", type: "dir" }],
+    "docs/api": [{ path: "docs/api/guide.md", type: "file", size: 80 }],
+  };
+  vi.stubGlobal("fetch", vi.fn(async (path: string) => {
+    const url = new URL(path, location.origin);
+    const dir = url.searchParams.get("path")!, recursive = url.searchParams.get("recursive")!;
+    if (url.pathname !== repoPath + "/ls" || url.searchParams.get("at") !== repo.defaultRef) throw new Error(path);
+    requests.push([dir, recursive]);
+    return json({ entries: recursive === "1" && dir === "docs" ? contents["docs/api"] : contents[dir] });
+  }));
+  render(<RepoBrowser repoId={repo.repoId} />);
+  const open = async (name: string) => fireEvent.click(await screen.findByRole("button", { name }));
+  await screen.findByRole("button", { name: "README.md" });
+  expect(screen.getByRole("cell", { name: "42 B" })).toBeTruthy();
+  expect(requests).toEqual([["", "0"]]);
+
+  await open("docs");
+  expect(screen.queryByRole("button", { name: "README.md" })).toBeNull();
+  await open("api");
+  await screen.findByRole("button", { name: "guide.md" });
+  await open("docs");
+  await open("api");
+  await open("All files");
+  await open("docs");
+  await open("All files");
+  expect(requests).toEqual([["", "0"], ["docs", "0"], ["docs/api", "0"]]);
+
+  fireEvent.click(screen.getAllByRole("button", { name: "Size · docs" })[0]);
+  await screen.findByRole("cell", { name: "1 file" });
+  await open("docs");
+  await open("All files");
+  expect(screen.getByRole("cell", { name: "1 file" })).toBeTruthy();
+  expect(requests).toEqual([["", "0"], ["docs", "0"], ["docs/api", "0"], ["docs", "1"]]);
+});
+
+it("keeps late folder failures off other folders and retries when the folder is reopened", async () => {
+  const pending = Promise.withResolvers<Response>();
+  let reads = 0;
+  vi.stubGlobal("fetch", vi.fn(async (path: string) => {
+    const url = new URL(path, location.origin);
+    if (!url.searchParams.get("path")) return json({ entries: [{ path: "docs", type: "dir" }] });
+    if (++reads === 1) return pending.promise;
+    if (reads === 2) return json({ error: "Failed to read docs" }, 503);
+    return json({}, 404);
+  }));
+  render(<RepoBrowser repoId={repo.repoId} />);
+  fireEvent.click(await screen.findByRole("button", { name: "docs" }));
+  expect(document.querySelector('[data-slot="skeleton"]')).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "All files" }));
+  await act(async () => pending.resolve(json({ error: "Late failure" }, 503)));
+  expect(screen.queryByRole("alert")).toBeNull();
+
+  fireEvent.click(screen.getByRole("button", { name: "docs" }));
+  expect(await screen.findByText("Failed to read docs")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "All files" }));
+  fireEvent.click(screen.getByRole("button", { name: "docs" }));
+  expect(await screen.findByText("No files yet")).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("refreshes a written folder and its ancestors while retaining cached siblings", async () => {
+  const reads: string[] = [];
+  let uploaded = false;
+  vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit) => {
+    const url = new URL(path, location.origin);
+    if (url.pathname === repoPath + "/write") {
+      expect(JSON.parse(String(init.body)).puts[0].path).toBe("docs/notes.txt");
+      uploaded = true;
+      return json({ commit: "updated" });
+    }
+    const dir = url.searchParams.get("path")!;
+    reads.push(dir);
+    if (!dir) return json({ entries: ["docs", "other"].map(path => ({ path, type: "dir" })) });
+    return json({ entries: dir === "docs" && uploaded ? [{ path: "docs/notes.txt", type: "file", size: 5 }] : [] });
+  }));
+  const { container, rerender } = render(<RepoBrowser repoId={repo.repoId} />);
+  const open = async (name: string) => fireEvent.click(await screen.findByRole("button", { name }));
+  await open("other");
+  await screen.findByText("No files yet");
+  await open("All files");
+  await open("docs");
+  await screen.findByText("No files yet");
+  const input = container.querySelector<HTMLInputElement>("input[type=file]")!;
+  fireEvent.change(input, { target: { files: [new File(["hello"], "notes.txt")] } });
+  await screen.findByRole("button", { name: "notes.txt" });
+  await open("All files");
+  await waitFor(() => expect(reads).toEqual(["", "other", "docs", "docs", ""]));
+  await open("other");
+  await screen.findByText("No files yet");
+  expect(reads).toEqual(["", "other", "docs", "docs", ""]);
+
+  rerender(<RepoBrowser repoId={repo.repoId} refName="refs/heads/release" />);
+  await screen.findByRole("button", { name: "docs" });
+  expect(screen.queryByRole("button", { name: "All files" })).toBeNull();
+  expect(reads.at(-1)).toBe("");
 });
 
 it("heads a repository with its ID and links the agents that use it", async () => {

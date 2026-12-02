@@ -10,7 +10,7 @@ import { PixelButton } from "@/components/ui/pixel-button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableName, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { onStarterCredit, STARTER_LOW_USD, STARTER_MODEL, starterCredit } from "@/components/billing-banner";
+import { creditState, creditUsage, lasts, onStarterCredit, spendRate, STARTER_MODEL, starterCredit } from "@/components/billing-banner";
 import { ErrorAlert, PageHeader } from "@/components/common";
 import { InfoTip } from "@/components/info-tip";
 import { SettingsEmpty, SettingsRow, SettingsRows, SettingsSection, SettingsSections } from "@/components/settings-section";
@@ -30,9 +30,8 @@ const KIND_LABELS: Record<string, string> = {
   refund: "Refund",
 };
 
-/** Under $2 the balance reads as low, as the sidebar's credit row does. */
-const LOW_USD = 2;
-const PRESETS = ["10", "25", "50", "100"];
+/** Four amounts on the 1-2-5 steps; any other goes in the field. */
+const PRESETS = ["10", "20", "50", "100"];
 const SUPPORT = "support@camelai.com";
 /** Running time, billed while an agent works on a run (AGENT_TIME_USD_PER_HOUR in v2/worker/src/pi/models.ts). */
 const AGENT_HOUR = "$0.05";
@@ -209,6 +208,30 @@ function spentThisMonth(usage: UsageResponse | undefined, now = Date.now()) {
   return usage.days.filter(row => row.day >= first).reduce((sum, row) => sum + row.cost, 0);
 }
 
+/**
+ * How long the credit shown lasts at the recent spend, under its figure. Calm when there's too little to go by: too
+ * early in the first days, the quiet days when nothing was spent, and nothing at all before the first spend.
+ */
+function Runway({ billing, amount }: { billing: Billing; amount: number }) {
+  const rate = spendRate(creditUsage(billing));
+  if (rate.kind === "none") return null;
+  const tip = rate.kind === "rate"
+    ? <>Your agents spent <span className="font-mono">{formatUsd(rate.perDayUsd)}</span> a day on average over the last {rate.days} full days. Busier days use it faster.</>
+    : rate.kind === "early"
+      ? "After three full days of use, this says how long your credit lasts at your recent spend."
+      : "Nothing was spent, so there's no recent spend to go by.";
+  return (
+    <p className="mt-1 flex items-center gap-1 text-[13px]/5">
+      <span>
+        {rate.kind === "rate" ? `Lasts ${lasts(amount / rate.perDayUsd)} at your recent spend`
+          : rate.kind === "early" ? "Too early to tell how long it lasts"
+            : `Nothing spent in the ${rate.days} days before today`}
+      </span>
+      <InfoTip label="About how long credit lasts">{tip}</InfoTip>
+    </p>
+  );
+}
+
 /** What starter credit is, beside its figure. */
 function StarterTip({ model }: { model: string }) {
   return (
@@ -258,7 +281,8 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
   // A new account with no credit of its own leads with its starter credit, as the sidebar does.
   const onStarter = !!data && onStarterCredit(data);
   const empty = !!data && data.balanceUsd <= 0 && !onStarter;
-  const low = onStarter ? starter <= STARTER_LOW_USD : !!data && data.balanceUsd > 0 && data.balanceUsd < LOW_USD;
+  // The sidebar's rule: under a floor, or less than a week at the recent spend.
+  const low = !!data && creditState(data) === "low";
   const limit = data?.busyAgents.limit;
 
   return (
@@ -299,12 +323,14 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
                       </span>
                     )}
                   </p>
-                  {onStarter ? (
+                  {onStarter && (
                     <p className="mt-1 flex items-center gap-1 text-[13px]/5">
                       <span>For agents on <span className="font-mono">{starterModel}</span></span>
                       <StarterTip model={starterModel} />
                     </p>
-                  ) : starter > 0 && (
+                  )}
+                  {!empty && <Runway billing={data} amount={onStarter ? starter : data.balanceUsd} />}
+                  {!onStarter && starter > 0 && (
                     <p className="mt-1 flex items-center gap-1 text-[13px]/5">
                       <span>
                         <span className="font-mono tabular-nums">+{formatUsd(starter)}</span> starter credit for agents on{" "}

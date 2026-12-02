@@ -8,6 +8,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { AccountMark, accountDetail, accountName } from "@/components/signed-in-as";
 import { api, type Me } from "@/lib/api";
+import { SETTINGS_ITEM } from "@/lib/nav";
 import { navigate } from "@/lib/router";
 
 async function signOut() {
@@ -32,7 +33,7 @@ export function AccountMenu({ me }: { me: Me }) {
           {detail && <p className="text-muted-foreground mt-0.5 truncate text-xs">{detail}</p>}
         </div>
         <DropdownMenuSeparator />
-        <DropdownMenuItem onClick={() => navigate("settings/account")}>
+        <DropdownMenuItem onClick={() => navigate(SETTINGS_ITEM.to)}>
           <Settings aria-hidden="true" />
           Settings
         </DropdownMenuItem>

@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
-import { Download, Eye, File, FileText, Folder, FolderOpen, Image, Loader2, Trash2, Upload } from "lucide-react";
+import { Download, Eye, File, FileText, Folder, FolderOpen, Image, ListTree, Loader2, Trash2, Upload } from "lucide-react";
 import { AgentMarkdown } from "@/components/agent-markdown";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
@@ -203,6 +203,15 @@ function FilePreviewDialog({
   );
 }
 
+interface BrowserProps {
+  repoId: string;
+  refName?: string;
+  title?: ReactNode;
+  /** The tab's one sentence, left of Upload files. */
+  intro?: ReactNode;
+  onChange?: () => void;
+}
+
 /**
  * A repository's files, as the first thing in a tab: a `TabIntro` (one sentence and "Upload files"), the folder path
  * once you're inside a folder, and a table of folders and files (drop files anywhere on it to upload them into the
@@ -211,44 +220,91 @@ function FilePreviewDialog({
  *
  * `title` (optional) shows above it all, for pages that embed it without their own heading.
  */
-export function RepoBrowser({
-  repoId,
-  refName = "refs/heads/main",
-  title,
+export function RepoBrowser({ refName = "refs/heads/main", ...props }: BrowserProps) {
+  return <BrowserAtRef key={JSON.stringify([props.repoId, refName])} {...props} refName={refName} />;
+}
+
+interface FolderListing {
+  entries?: RepoLsEntry[];
+  stale?: boolean;
+  error?: string;
+  count?: number | "loading";
+}
+
+function BrowserAtRef({
+  repoId, refName, title, onChange,
   intro = "Files your agents read and write. Each upload or delete saves a new version.",
-  onChange,
-}: {
-  repoId: string;
-  refName?: string;
-  title?: ReactNode;
-  /** The tab's one sentence, left of Upload files. */
-  intro?: ReactNode;
-  onChange?: () => void;
-}) {
+}: BrowserProps & { refName: string }) {
   const [dir, setDir] = useState("");
-  const [entries, setEntries] = useState<RepoLsEntry[]>();
+  const [folders, setFolders] = useState(() => new Map<string, FolderListing>());
+  const pending = useRef(new Map<string, Promise<void>>());
   const [uploading, setUploading] = useState(0);
-  const [error, setError] = useState<string>();
   const [preview, setPreview] = useState<RepoLsEntry>();
   const [deleting, setDeleting] = useState<RepoLsEntry>();
   const [dragging, setDragging] = useState(false);
   const input = useRef<HTMLInputElement>(null);
 
-  const load = useCallback(async () => {
-    setError(undefined);
-    try {
-      const res = await api<{ commit: string; entries: RepoLsEntry[] }>(
-        `/v2/repos/${encodeURIComponent(repoId)}/ls?${new URLSearchParams({ at: refName, recursive: "1" })}`,
-      );
-      setEntries(res.entries ?? []);
-    } catch (caught) {
-      if ((caught as { status?: number }).status === 404) setEntries([]);
-      else setError((caught as Error).message);
-    }
-  }, [repoId, refName]);
+  const updateFolder = useCallback((path: string, patch: Partial<FolderListing>) => {
+    setFolders(current => new Map(current).set(path, { ...current.get(path), ...patch }));
+  }, []);
 
-  useEffect(() => { void load(); }, [load]);
-  useEffect(() => { setDir(""); }, [repoId, refName]);
+  const load = useCallback((path: string, countOnly = false) => {
+    const params = new URLSearchParams({ at: refName, path, recursive: countOnly ? "1" : "0" });
+    const key = (countOnly ? "count:" : "list:") + path;
+    const existing = pending.current.get(key);
+    if (existing) return existing;
+    if (countOnly) updateFolder(path, { count: "loading" });
+    const request = api<{ entries: RepoLsEntry[] }>(`/v2/repos/${encodeURIComponent(repoId)}/ls?${params}`)
+      .catch(caught => {
+        if (caught.status === 404) return { entries: [] };
+        throw caught;
+      })
+      .then(({ entries = [] }) => {
+        if (pending.current.get(key) !== request) return;
+        // A shallow listing already gives the exact count for a folder without subfolders.
+        const count = countOnly || !entries.some(entry => entry.type === "dir")
+          ? { count: entries.filter(entry => entry.type === "file").length } : {};
+        updateFolder(path, countOnly ? count : { entries, stale: false, error: undefined, ...count });
+      })
+      .catch(caught => {
+        if (pending.current.get(key) !== request) return;
+        if (countOnly) updateFolder(path, { count: undefined });
+        updateFolder(countOnly ? folderOf(path) : path, { error: (caught as Error).message });
+      })
+      .finally(() => {
+        if (pending.current.get(key) === request) pending.current.delete(key);
+      });
+    pending.current.set(key, request);
+    return request;
+  }, [repoId, refName, updateFolder]);
+
+  const listing = folders.get(dir);
+  const entries = listing?.entries;
+  const error = listing?.error;
+  const setError = (message?: string) => updateFolder(dir, { error: message });
+  useEffect(() => {
+    if ((!listing?.entries || listing.stale) && !listing?.error) void load(dir);
+  }, [dir, listing, load]);
+
+  function openFolder(path: string) {
+    if (folders.get(path)?.error) updateFolder(path, { error: undefined });
+    setDir(path);
+  }
+
+  function invalidateAfterWrite() {
+    // A write can create or remove the last file under any ancestor. Sibling listings still apply.
+    const ancestors = [""];
+    for (let path = dir; path; path = folderOf(path)) ancestors.push(path);
+    for (const path of ancestors) {
+      pending.current.delete("list:" + path);
+      pending.current.delete("count:" + path);
+    }
+    setFolders(current => {
+      const next = new Map(current);
+      for (const path of ancestors) next.set(path, { entries: current.get(path)?.entries, stale: true });
+      return next;
+    });
+  }
 
   async function upload(list: FileList | null) {
     const chosen = [...(list ?? [])];
@@ -257,7 +313,7 @@ export function RepoBrowser({
     setError(undefined);
     try {
       await uploadFiles(repoId, refName, dir, chosen);
-      await load();
+      invalidateAfterWrite();
       onChange?.();
     } catch (caught) {
       setError((caught as Error).message);
@@ -273,29 +329,35 @@ export function RepoBrowser({
         method: "POST",
         body: { ref: refName, message: `Delete ${path}`, deletes: [path] },
       });
-      await load();
+      invalidateAfterWrite();
       onChange?.();
     } catch (caught) {
       setError((caught as Error).message);
     }
   }
 
-  const fileEntries = (entries ?? []).filter(e => e.type === "file");
-  const prefix = dir ? `${dir}/` : "";
-  const folders = new Map<string, number>();
-  const here: RepoLsEntry[] = [];
-  for (const entry of fileEntries) {
-    const normalized = entry.path.replace(/^\/+/, "");
-    if (prefix && !normalized.startsWith(prefix)) continue;
-    const rest = prefix ? normalized.slice(prefix.length) : normalized;
-    const slash = rest.indexOf("/");
-    if (slash < 0) here.push({ ...entry, path: normalized });
-    else folders.set(rest.slice(0, slash), (folders.get(rest.slice(0, slash)) ?? 0) + 1);
-  }
-  const sortedFolders = [...folders].sort(([a], [b]) => a.localeCompare(b));
-  here.sort((a, b) => nameOf(a.path).localeCompare(nameOf(b.path)));
+  const sorted = (entries ?? []).map(entry => ({ ...entry, path: entry.path.replace(/^\/+/, "") }))
+    .sort((a, b) => nameOf(a.path).localeCompare(nameOf(b.path)));
+  const sortedFolders = sorted.filter(entry => entry.type === "dir");
+  const here = sorted.filter(entry => entry.type === "file");
   const crumbs = dir ? dir.split("/").filter(Boolean) : [];
-  const empty = !!entries && fileEntries.length === 0;
+  const empty = !!entries && !sortedFolders.length && !here.length;
+  const folderSize = (path: string) => {
+    const count = folders.get(path)?.count;
+    if (typeof count === "number") return count === 1 ? "1 file" : `${count} files`;
+    return (
+      <Button
+        variant="ghost" size="icon-sm" aria-label={`Size · ${nameOf(path)}`} disabled={count === "loading"}
+        onClick={event => {
+          event.stopPropagation();
+          updateFolder(dir, { error: undefined });
+          void load(path, true);
+        }}
+      >
+        {count === "loading" ? <Loader2 className="animate-spin" /> : <ListTree />}
+      </Button>
+    );
+  };
   const pick = () => input.current?.click();
   const uploadButton = (
     <Button disabled={uploading > 0} onClick={pick}>
@@ -335,7 +397,7 @@ export function RepoBrowser({
             <BreadcrumbList>
               <BreadcrumbItem>
                 {crumbs.length ? (
-                  <BreadcrumbLink render={<button type="button" className="cursor-pointer" />} onClick={() => setDir("")}>All files</BreadcrumbLink>
+                  <BreadcrumbLink render={<button type="button" className="cursor-pointer" />} onClick={() => openFolder("")}>All files</BreadcrumbLink>
                 ) : (
                   <BreadcrumbPage>All files</BreadcrumbPage>
                 )}
@@ -349,7 +411,7 @@ export function RepoBrowser({
                     ) : (
                       <BreadcrumbLink
                         render={<button type="button" className="cursor-pointer font-mono" />}
-                        onClick={() => setDir(crumbs.slice(0, index + 1).join("/"))}
+                        onClick={() => openFolder(crumbs.slice(0, index + 1).join("/"))}
                       >
                         {crumb}
                       </BreadcrumbLink>
@@ -395,23 +457,23 @@ export function RepoBrowser({
               </TableRow>
             </TableHeader>
             <TableBody>
-              {sortedFolders.map(([name, count]) => (
-                <TableRow key={`dir:${name}`} className="cursor-pointer" onClick={() => setDir(joinPath(dir, name))}>
+              {sortedFolders.map(({ path }) => (
+                <TableRow key={path} className="cursor-pointer" onClick={() => openFolder(path)}>
                   <TableCell className="max-sm:w-full max-sm:max-w-0">
                     <button
                       type="button"
                       className="group/name focus-visible:ring-ring focus-visible:ring-offset-background flex max-w-full min-w-0 cursor-pointer items-center gap-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-offset-2"
                       onClick={event => {
                         event.stopPropagation();
-                        setDir(joinPath(dir, name));
+                        openFolder(path);
                       }}
                     >
                       <Folder className="text-muted-foreground size-4 shrink-0" aria-hidden="true" />
-                      <TableName className="underline-offset-4 group-hover/name:underline">{name}</TableName>
+                      <TableName className="underline-offset-4 group-hover/name:underline">{nameOf(path)}</TableName>
                     </button>
-                    <TableMeta className="pl-6 sm:hidden">{count === 1 ? "1 file" : `${count} files`}</TableMeta>
+                    <TableMeta className="pl-6 sm:hidden">{folderSize(path)}</TableMeta>
                   </TableCell>
-                  <TableCell numeric className="text-muted-foreground max-sm:hidden">{count === 1 ? "1 file" : `${count} files`}</TableCell>
+                  <TableCell numeric className="text-muted-foreground max-sm:hidden">{folderSize(path)}</TableCell>
                   {/* Same height as a file row's … button, so every row is 44px or more. */}
                   <TableCell><span aria-hidden="true" className="block size-7" /></TableCell>
                 </TableRow>
