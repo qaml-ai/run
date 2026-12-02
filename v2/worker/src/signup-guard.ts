@@ -2,6 +2,7 @@ import { randomId, sha256Hex } from "./crypto.ts";
 import { disposableEmailDomains } from "./data/disposable-email-domains.ts";
 import { localDisposableEmailDomains } from "./data/disposable-email-domains.local.ts";
 import { ApiError, type Env } from "./types.ts";
+import { recordCriticalSignal } from "./critical-signal.ts";
 
 export type SignupMode = "open" | "oauth_only" | "invite";
 
@@ -117,6 +118,7 @@ export async function enforceAuthRateLimit(env: Env, input: { kind: "signup" | "
       result = await env.SIGNUP_GUARD_DO.getByName(`rate:${hash}`).take(limit, windowMs);
     } catch {
       console.error({ message: "Authentication limiter storage unavailable; request allowed", code: "auth_limiter_fail_open", kind: input.kind, dimension });
+      recordCriticalSignal(env.ANALYTICS, "auth_limiter_fail_open", { detail: `${input.kind} ${dimension}` });
       continue;
     }
     if (!result.allowed) throw new ApiError(429, "auth_rate_limited", `Too many ${input.kind === "signup" ? "signup" : "sign-in"} attempts. Try again in ${result.retryAfter} seconds.`);

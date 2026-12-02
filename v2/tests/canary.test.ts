@@ -189,3 +189,50 @@ test("checkAnalyticsAlerts queries the WAE SQL API with the analytics token and 
   assert.deepEqual(await canary.checkAnalyticsAlerts(harness().env, QUARTER_PAST, fetchImpl), [], "no token, no query");
   assert.equal(seen.length, 1);
 });
+
+test("critical signals page on the first one, whatever log sampling kept", async () => {
+  const c = canary.classifyFailure;
+  assert.equal(c("settlement_stuck", "agent:run run:1: tenant_unavailable", "critical_signal"), "settlement_stuck");
+  assert.equal(c("outbound_delivery_dropped", "", "critical_signal"), "outbound_delivery_dropped");
+  assert.equal(c("not_a_signal", "", "critical_signal"), null);
+  assert.equal(c("model_cost_unresolved", "cost:run_1:0: no generation id", "model_cost_unresolved"), "model_cost_unresolved");
+  assert.equal(c("model_cost_unresolved", "Model is paused", "run_failed"), null, "a run refused while a model is paused does not page again");
+  const spikes = canary.analyticsSpikes([
+    { event: "critical_signal", code: "settlement_stuck", summary: "agent:run run:1: tenant_unavailable", model: "", n: 1 },
+    { event: "critical_signal", code: "auth_limiter_fail_open", summary: "signup ip", model: "", n: 2 },
+    { event: "run_failed", code: "missing_provider_key", summary: "", model: "m", n: 1 },
+  ]);
+  assert.deepEqual(spikes, [
+    { class: "settlement_stuck", count: 1, threshold: 1, models: [], examples: ["agent:run run:1: tenant_unavailable"] },
+    { class: "auth_limiter_fail_open", count: 2, threshold: 1, models: [], examples: ["signup ip"] },
+  ]);
+  const sql = canary.analyticsAlertSql("tnt_canary01");
+  assert.match(sql, /OR blob1 IN \('critical_signal', 'model_cost_unresolved'\)/);
+  assert.match(sql, /AND index1 != 'tnt_canary01'\)/, "the canary exclusion applies to run failures only");
+  assert.match(sql, /GROUP BY event, code, summary, model/);
+
+  // The write side: a stuck settlement and a failed ops alert hand-off each leave one point.
+  const { logSettlementFailure } = await import("../worker/src/settlement.ts").catch(() => ({ logSettlementFailure: undefined }));
+  const { recordCriticalSignal } = await import("../worker/src/critical-signal.ts");
+  const points: Array<{ blobs: string[] }> = [];
+  const analytics = { writeDataPoint: (p: { blobs: string[] }) => points.push(p) } as unknown as AnalyticsEngineDataset;
+  recordCriticalSignal(analytics, "outbound_delivery_dropped", { tenantId: "tnt_a", detail: "app delivery d1 after 8 attempts" });
+  assert.deepEqual([points[0]!.blobs[0], points[0]!.blobs[1], points[0]!.blobs[6], points[0]!.blobs[7]], ["critical_signal", "tnt_a", "outbound_delivery_dropped", "app delivery d1 after 8 attempts"]);
+  recordCriticalSignal(undefined, "settlement_stuck");
+  recordCriticalSignal({ writeDataPoint() { throw new Error("down"); } } as unknown as AnalyticsEngineDataset, "settlement_stuck");
+  if (logSettlementFailure) {
+    const errors = console.error;
+    console.error = () => {};
+    try {
+      logSettlementFailure({ event: "settlement_retry_scheduled", source: "agent:run", tenantId: "tnt_a", refId: "run:1", costUsd: 1, error: new Error("x"), analytics });
+      logSettlementFailure({ event: "settlement_stuck", source: "agent:run", tenantId: "tnt_a", refId: "run:1", costUsd: 1, error: new Error("x"), analytics });
+    } finally { console.error = errors; }
+    assert.equal(points.length, 2, "only the stuck settlement is a critical signal");
+    assert.equal(points[1]!.blobs[6], "settlement_stuck");
+  }
+  const { env, points: opsPoints } = harness({ EVENTS_QUEUE: { send: async () => { throw new Error("queue down"); } } as unknown as Env["EVENTS_QUEUE"] });
+  const errors = console.error;
+  console.error = () => {};
+  try { await canary.sendOpsAlert(env, "ops.canary_failed", "canary:x", {}); } finally { console.error = errors; }
+  assert.deepEqual(opsPoints.map((p) => [p.blobs[0], p.blobs[6]]), [["critical_signal", "ops_alert_delivery_failed"]]);
+});

@@ -220,15 +220,17 @@ receiver, or rely on the webhook path.
 
 With `CF_ANALYTICS_API_TOKEN` set (Account Analytics: Read; the token in AWS Secrets Manager
 `camel-bots/CF_ANALYTICS_API_TOKEN` has that scope), every tick queries the last 15 minutes of `run_failed` and
-`model_stream_error` on platform keys (`blob10 != 'byok'`, the canary tenant excluded):
+`model_stream_error` on platform keys (`blob10 != 'byok'`, the canary tenant excluded), and every critical signal and
+unresolved model cost:
 
 ```sql
-SELECT blob7 AS code, blob8 AS summary, blob6 AS model, SUM(_sample_interval) AS n
+SELECT blob1 AS event, blob7 AS code, blob8 AS summary, blob6 AS model, SUM(_sample_interval) AS n
 FROM camelrun_runs_prod
 WHERE timestamp >= NOW() - INTERVAL '15' MINUTE
-  AND blob1 IN ('run_failed', 'model_stream_error')
-  AND blob10 != 'byok'
-GROUP BY code, summary, model
+  AND ((blob1 IN ('run_failed', 'model_stream_error')
+    AND blob10 != 'byok')
+    OR blob1 IN ('critical_signal', 'model_cost_unresolved'))
+GROUP BY event, code, summary, model
 ORDER BY n DESC
 LIMIT 500
 ```
@@ -240,10 +242,32 @@ LIMIT 500
 | `provider_auth` | message with 401, unauthorized, invalid or incorrect API key | 3 |
 | `provider_credit` | message with 402, payment required, insufficient credits or quota (not the tenant's own `insufficient_credits`) | 1 |
 | `deployment_not_found` | message with `DeploymentNotFound` | 1 |
+| `model_cost_unresolved` | a `model_cost_unresolved` point: a charge whose cost OpenRouter never reported | 1 |
+| `settlement_stuck`, `settlement_dropped` | a `critical_signal` point: a charge still unsettled after its stuck threshold, or acknowledged with nowhere to land | 1 |
+| `abuse_alert_delivery_failed`, `ops_alert_delivery_failed` | a `critical_signal` point: an abuse or ops alert could not be handed to the events queue | 1 |
+| `outbound_delivery_dropped` | a `critical_signal` point: a customer webhook or app delivery given up after its retries, or not enqueued | 1 |
+| `auth_limiter_fail_open` | a `critical_signal` point: the sign-up/sign-in limiter's storage failed and a request was let through | 1 |
 
 Set it: `aws secretsmanager get-secret-value --region us-west-2 --secret-id camel-bots/CF_ANALYTICS_API_TOKEN
 --query SecretString --output text | npx wrangler secret put CF_ANALYTICS_API_TOKEN -c worker/wrangler.production.jsonc`.
 Thresholds live in `ANALYTICS_ALERT_THRESHOLDS` (`worker/src/canary.ts`). The query runs on account `CF_ANALYTICS_ACCOUNT_ID` (default camelRun's, `85bbd288051330fb51ee1c86031a299b`).
+
+### Critical signals do not depend on log sampling
+
+Production keeps Workers Logs for 10% of invocations (`head_sampling_rate: 0.1`, invocation logs off; see
+"Workers Logs volume and sampling" below), so a `console.error` line has a 90% chance of never being stored. The
+signals in the table above also write one `critical_signal` Analytics Engine point (`worker/src/critical-signal.ts`,
+`blob7` = the signal, `blob8` = the refs, never a payload), and the 15-minute query pages on the first one. The
+alert's spike carries up to 5 of those summaries in `examples`. They reach someone only when both
+`CF_ANALYTICS_API_TOKEN` and `OPS_ABUSE_ALERT_TENANT_ID` are set; neither was set on `camelrun-v2-prod` on
+2026-12-02. Query them by hand:
+
+```sql
+SELECT blob7 AS signal, blob2 AS tenant, blob8 AS detail, SUM(_sample_interval) AS n
+FROM camelrun_runs_prod
+WHERE timestamp >= NOW() - INTERVAL '1' DAY AND blob1 IN ('critical_signal', 'model_cost_unresolved')
+GROUP BY signal, tenant, detail ORDER BY n DESC LIMIT 100
+```
 
 ## Funding
 
@@ -331,3 +355,34 @@ Bots tenant, any of these holds a day after the rollout:
 - `peak_runs_per_minute × (4 + calls per run) / 60` above 100 `TenantDO` calls a second, a tenth of a Durable
   Object's soft limit (on 2026-12-01 the busiest tenant peaked at 32 runs a minute, about 3 calls a second);
 - failed report calls other than `missing_method` above 1% of report calls.
+
+## Workers Logs volume and sampling
+
+`camelrun-v2-prod` keeps logs for 10% of invocations, with invocation logs off (`0b4c2f592`, 2026-12-01). That change
+went in with the fix for AgentDO's 250 ms idle-compaction/dream error loop. The ingress keeps 100%, invocation logs
+on. Measured on 2026-12-02 with the Workers Observability query API (event counts per 24 h to 18:00 UTC; sizes are
+whole stored events, body and attributes, which is what ingestion bills):
+
+| | events/day | avg event | GB/month |
+|---|---|---|---|
+| prod, 2026-11-26/27 (before the loop) | 33k | 0.9 KB | 0.9 |
+| prod, 2026-11-29/30 (the loop) | 4.5M, of which 4.3M invocation events | about 2 KB | about 260 |
+| prod, 2026-12-01/02 (10%, no invocation logs) | 54k to 66k | 0.9 KB | about 1.7 |
+| prod at 100%, invocation logs off (estimate: today's logs times 10) | 450k | 0.9 KB | about 12 |
+| prod at 100% with invocation logs (plus 0.6M to 0.8M invocations/day) | about 1.2M | | about 55 |
+| ingress, 100% (86% of it `GET /healthz`) | 50k | 2.2 KB | about 3.4 |
+| whole account, 2026-11-30 (camel-bots and chiridion dominate) | 38M | | about 1,000 |
+| whole account, 2026-12-01/02 | 1.1M | | about 30 |
+
+Pricing from 2026-12-01 (`https://developers.cloudflare.com/observability/pricing/`): Paid includes 50 GB of
+ingestion and 10 GB-month of storage per billing cycle, per account and shared by Workers Logs, traces, Containers
+logs and the other products, then $0.25 per GB and $0.10 per GB-month. At the loop's rate prod alone would have cost
+about $50 a month in ingestion; the whole account on 2026-11-30 about $250. Today the account is about 30 GB a month,
+inside the allowance.
+
+The loop is fixed. Prod at 100% with invocation logs off would add about 11 GB a month: still inside the 50 GB, but
+it leaves little headroom in an allowance the busier camel-bots Workers share. So the sampling stays, and the signals
+that cannot be lost no longer depend on it: see "Critical signals do not depend on log sampling" above. A Tail Worker
+(billed by CPU, receives every invocation) would also do that, but it needs another deploy and the same alert channel.
+`Idle alarm compaction errored` was still about 120k lines/day (unsampled equivalent) on 2026-12-02, from objects
+still on the code before the loop fix (deferred updates, up to 24 h).

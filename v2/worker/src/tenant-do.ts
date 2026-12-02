@@ -20,6 +20,7 @@ import { concreteModelId, expandModelAlias, getProviderLookupCandidates } from "
 import { fetchOpenRouterGenerationCost } from "./pi/openrouter-generation.ts";
 import { recordCamelRunAnalytics } from "./analytics.ts";
 import { sendOpsAlert } from "./canary.ts";
+import { recordCriticalSignal } from "./critical-signal.ts";
 import { BLOCK_ALERT_INTERVAL_MS, computeFundingHeadroom, reportFundingBlocked, fundingWarnings, isConfiguredFirstPartyTenant, type FundingHeadroom } from "./funding-guard.ts";
 import { isProductionRuntime } from "./lib/runtime-env.ts";
 import { AlarmJobs, type AlarmJob, type AlarmJobOutcome } from "./lib/alarm-jobs.ts";
@@ -2059,6 +2060,7 @@ export class TenantDO extends DurableObject<Env> {
           this.ctx.storage.sql.exec("INSERT OR IGNORE INTO abuse_alert_deliveries(id) VALUES(?)",event.id);
         } catch {
           console.error(JSON.stringify({event:"abuse_alert_delivery_failed",tenantId:this.requireProfile().id}));
+          recordCriticalSignal(this.env.ANALYTICS,"abuse_alert_delivery_failed",{tenantId:this.requireProfile().id,detail:`${event.kind} ${event.id}`});
         }
       }
     }
@@ -2926,6 +2928,7 @@ export class TenantDO extends DurableObject<Env> {
         refId: input.refId,
         costUsd: input.costUsd,
       }));
+      recordCriticalSignal(this.env.ANALYTICS, "settlement_dropped", { costUsd: input.costUsd, detail: `tenant-do ${input.refId}: tenant_not_initialized` });
       return { settled: true };
     }
     const now = Date.now();

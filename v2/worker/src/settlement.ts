@@ -1,5 +1,6 @@
 import { getTenantStub, type TenantDO } from "./tenant-do.ts";
 import { ApiError, extractApiError, type Env } from "./types.ts";
+import { recordCriticalSignal } from "./critical-signal.ts";
 
 /** The input of `TenantDO.settleUsage`. `refId` is the idempotency key: TenantDO records one ledger row per refId. */
 export type SettleUsageInput = Parameters<TenantDO["settleUsage"]>[0];
@@ -20,8 +21,15 @@ export function logSettlementFailure(fields: {
   attempt?: number;
   nextAttemptAt?: number;
   error: unknown;
+  /** Where `settlement_stuck` and `settlement_dropped` also write their unsampled point (critical-signal.ts). */
+  analytics?: AnalyticsEngineDataset;
 }): void {
   const api = extractApiError(fields.error);
+  if (fields.event === "settlement_stuck" || fields.event === "settlement_dropped") {
+    recordCriticalSignal(fields.analytics, fields.event, {
+      tenantId: fields.tenantId, costUsd: fields.costUsd, detail: `${fields.source} ${fields.refId}: ${api?.code ?? (fields.error instanceof Error ? fields.error.message : String(fields.error))}`,
+    });
+  }
   console.error(
     JSON.stringify({
       event: fields.event,
