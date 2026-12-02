@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { waitFor } from "@testing-library/react";
 import type { AccountSettings, AgentSummary, ApiToken, Billing, Me, Model, ProviderEntry } from "../web/lib/api";
@@ -106,19 +106,22 @@ describe("API key settings", () => {
     expect(row.getByRole("cell", { name: "Never used" }).textContent).toBe("–Never used");
     expect(screen.queryByText(backendKey.prefix)).toBeNull();
 
+    // The full stored beginning is in the hint's tooltip. Hover opens it only after Base UI's 300 ms rest timer, started
+    // by a mousemove, which a loaded CI runner can stretch past the wait (the cause of an intermittent failure). The
+    // hint is a tab stop, and focus opens the tooltip at once, so the test opens it the way a keyboard does.
     const keyHint = keyCell.getByText("cr_live_…1234…");
-    fireEvent.mouseEnter(keyHint);
-    fireEvent.mouseMove(keyHint);
+    act(() => keyHint.focus());
 
-    expect(await screen.findByText(backendKey.prefix, {}, { timeout: 3000 })).toBeTruthy();
+    expect(await screen.findByText(backendKey.prefix)).toBeTruthy();
   });
 
   it("lists each scope for a limited key", async () => {
     renderTokens([{ ...backendKey, scopes: ["agent:run", "agent:read"] }]);
 
-    const row = within(await screen.findByRole("row", { name: /Backend/ }));
-    expect(row.getByText("agent:run")).toBeTruthy();
-    expect(row.getByText("agent:read")).toBeTruthy();
+    const row = await screen.findByRole("row", { name: /Backend/ });
+    // The tags shown (an invisible copy measures them for the one-line fit).
+    const shown = [...row.querySelectorAll("[data-slot=tag]")].filter(tag => !tag.closest("[aria-hidden=true]"));
+    expect(shown.map(tag => tag.textContent)).toEqual(["agent:run", "agent:read"]);
   });
 
   it("prompts for a first key when the list is empty, without the page's sentence", async () => {

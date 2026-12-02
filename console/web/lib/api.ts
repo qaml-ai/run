@@ -73,6 +73,36 @@ async function request<T>(
   return { value: value as T, headers: response.headers };
 }
 
+/**
+ * A hidden tab owes at most one poll when it becomes visible again. That catch-up starts the interval over, so the
+ * next tick isn't moments later.
+ */
+export function pollWhileVisible(reload: () => void, ms: number) {
+  let skipped = false;
+  const tick = () => {
+    if (document.visibilityState === "hidden") {
+      skipped = true;
+    } else {
+      skipped = false;
+      reload();
+    }
+  };
+  let timer = setInterval(tick, ms);
+  const onVisibilityChange = () => {
+    if (skipped && document.visibilityState === "visible") {
+      skipped = false;
+      clearInterval(timer);
+      timer = setInterval(tick, ms);
+      reload();
+    }
+  };
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  return () => {
+    clearInterval(timer);
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+  };
+}
+
 export function useApi<T>(path: string | undefined, intervalMs?: number) {
   const [data, setData] = useState<T>();
   const [error, setError] = useState<ApiError>();
@@ -102,8 +132,7 @@ export function useApi<T>(path: string | undefined, intervalMs?: number) {
     setLoading(!!path);
     void reload();
     if (!intervalMs || !path) return;
-    const timer = setInterval(() => void reload(), intervalMs);
-    return () => clearInterval(timer);
+    return pollWhileVisible(reload, intervalMs);
   }, [reload, intervalMs, path]);
   return { data, error, loading, reload };
 }

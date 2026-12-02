@@ -1,4 +1,4 @@
-import { lazy, StrictMode, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { lazy, StrictMode, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { Loader2, LogOut } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -15,7 +15,7 @@ import { api, useApi, type Billing, type Me } from "@/lib/api";
 import { setAgentIndexAccount, useAgentIndex } from "@/lib/agent-index";
 import { listedAgents } from "@/lib/agents";
 import { needsYou } from "@/lib/status";
-import { documentTitle, redirectFor, routeFor, type Route } from "@/lib/nav";
+import { documentTitle, PageNameContext, redirectFor, routeFor, type Route } from "@/lib/nav";
 import { finishSetup, homePage, setSetupAccount, startFrom, useOnboarding, useSetupClosed } from "@/lib/onboarding";
 import { navigate, usePath, useSearch } from "@/lib/router";
 import { cn } from "@/lib/utils";
@@ -42,7 +42,7 @@ const applyTheme = () => document.documentElement.classList.toggle("dark", dark.
 applyTheme();
 dark.addEventListener("change", applyTheme);
 
-/** While setup is open, its steps refresh this often outside Get started (which polls every 5s). */
+/** While setup is open, unfinished steps refresh this often. Get started also polls every 3s while step 3 waits. */
 const SETUP_POLL_MS = 30_000;
 
 function Spinner() {
@@ -149,7 +149,13 @@ function Console({ me }: { me: Me }) {
   }, [path, closed, reloadOnboarding]);
 
   // Until home knows which page it is, the tab just says camelRun.
-  const title = atHome && !home ? "camelRun" : documentTitle(path, home === "start");
+  const pageKey = starting ? "start" : `${route.page}/${route.id ?? ""}`;
+  const [namedPage, setNamedPage] = useState<{ key: string; name: string }>();
+  const setPageName = useCallback((name?: string) => {
+    setNamedPage(name ? { key: pageKey, name } : undefined);
+  }, [pageKey]);
+  const name = namedPage?.key === pageKey ? namedPage.name : undefined;
+  const title = atHome && !home ? "camelRun" : documentTitle(path, home === "start", name);
   useEffect(() => {
     document.title = title;
   }, [title]);
@@ -221,14 +227,19 @@ function Console({ me }: { me: Me }) {
         <div className="px-4 py-6 sm:px-6 lg:px-10 lg:py-8">
           <div className="mx-auto max-w-6xl">
             <div className={cn("min-w-0", pageWidth(route, starting))}>
-              {/* Notices sit at the top of the page's own column, the same way on every page. */}
-              <BalanceAlert billing={billing.data} hide={route.page === "billing" && !starting} />
+              {/* Notices sit at the top of the page's own column, the same way on every page. Billing says it in its Credit
+                  panel; Get started, while step 1 is to do, says out of credit there, beside Send. */}
+              <BalanceAlert
+                billing={billing.data}
+                hide={route.page === "billing" && !starting}
+                hideEmpty={starting && !onboarding.code[0].done}
+              />
               <V1MigrationBanner />
               {route.tabs === "integrations" && !starting && <IntegrationsHeader active={path} />}
               {/* Tabs inside one agent or repository keep the page mounted. */}
-              <PageErrorBoundary key={starting ? "start" : `${route.page}/${route.id ?? ""}`}>
-                {route.page !== "billing" && <ErrorAlert error={billing.error} />}
-                {page}
+              <PageErrorBoundary key={pageKey}>
+                {route.page !== "billing" && billing.error && !billing.data && <ErrorAlert error={billing.error} />}
+                <PageNameContext value={setPageName}>{page}</PageNameContext>
               </PageErrorBoundary>
             </div>
           </div>

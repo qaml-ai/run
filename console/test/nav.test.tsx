@@ -11,13 +11,13 @@ describe("v2 console navigation", () => {
   it("lists the main nav in two fixed groups", () => {
     expect(WATCH_NAV.map(item => item.label)).toEqual(["Overview", "Agents", "Usage"]);
     expect(BUILD_NAV.map(item => item.label)).toEqual(["Definitions", "Repositories", "Integrations"]);
-    expect(SETTINGS_NAV.map(item => item.label)).toEqual(["Account", "API keys", "Models", "Billing"]);
+    expect(SETTINGS_NAV.map(item => item.label)).toEqual(["API keys", "Models", "Billing", "Account"]);
     expect(SETTINGS_ITEM.label).toBe("Settings");
 
     expect(WATCH_NAV.map(item => item.to)).toEqual(["", "agents", "usage"]);
     expect(BUILD_NAV.map(item => item.to)).toEqual(["definitions", "repos", "integrations/channels"]);
-    expect(SETTINGS_NAV.map(item => item.to)).toEqual(["settings/account", "settings/api-keys", "settings/models", "settings/billing"]);
-    expect(SETTINGS_ITEM.to).toBe("settings/account");
+    expect(SETTINGS_NAV.map(item => item.to)).toEqual(["settings/api-keys", "settings/models", "settings/billing", "settings/account"]);
+    expect(SETTINGS_ITEM.to).toBe("settings/api-keys");
   });
 
   it("routes every place, and unknown paths to not found", () => {
@@ -67,7 +67,8 @@ describe("v2 console navigation", () => {
       ["billing", "", "settings/billing"],
       ["billing", "?checkout=success&session=cs_1", "settings/billing?checkout=success&session=cs_1"],
       ["account", "", "settings/account"],
-      ["settings", "", "settings/account"],
+      ["settings", "", "settings/api-keys"],
+      ["settings", "?source=menu", "settings/api-keys?source=menu"],
       ["telemetry", "", "settings/account"],
       ["channels", "", "integrations/channels"],
       ["webhooks", "?x=1", "integrations/webhooks?x=1"],

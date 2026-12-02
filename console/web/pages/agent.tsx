@@ -17,7 +17,7 @@ import { refreshAgentIndex, reloadAgentIndex } from "@/lib/agent-index";
 import { AGENT_IS, channelAgentName, channelConversation, isChannelTestAgent } from "@/lib/agents";
 import { api, useApi, type AgentDetail, type Channel } from "@/lib/api";
 import { followsDefault, useAccountDefault } from "@/lib/default-model";
-import { routeFor } from "@/lib/nav";
+import { routeFor, usePageName } from "@/lib/nav";
 import { Link, navigate, useNavigationGuard, usePath } from "@/lib/router";
 import { formatDuration, formatUsd } from "@/lib/format";
 import { STATUS, type StatusDisplay } from "@/lib/status";
@@ -49,6 +49,7 @@ export function AgentPage({ id }: { id: string }) {
   // One agent, polled while you look at it: often while it runs, so the badge and Stop run go when it finishes.
   const agent = useApi<AgentDetail>(`/v2/agents/${encodeURIComponent(id)}`, running ? 5_000 : 20_000);
   const data = agent.data;
+  usePageName(data?.key);
   const accountDefault = useAccountDefault();
   useEffect(() => setRunning(data?.status === "running"), [data?.status]);
   // Moving to another tab reads the agent again, so the header is current where you land (Run again opens Chat).

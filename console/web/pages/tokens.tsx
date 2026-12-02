@@ -1,4 +1,4 @@
-import { useRef, useState, type FormEvent } from "react";
+import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { Check, Loader2, Plus, RotateCw, Trash2 } from "lucide-react";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
@@ -23,6 +23,7 @@ import { SecretReveal } from "@/components/secret-reveal";
 import { SettingsSection, SettingsSections } from "@/components/settings-section";
 import { Tag } from "@/components/status";
 import { api, useApi, type ApiToken } from "@/lib/api";
+import { revealFirstInvalid } from "@/lib/focus";
 import { formatDate } from "@/lib/format";
 import { userTokens } from "@/lib/onboarding";
 
@@ -36,6 +37,9 @@ const SCOPES: { scope: string; label: string; description: string }[] = [
   { scope: "repo:write", label: "Change repositories", description: "Write and delete those files." },
   { scope: "billing:read", label: "See usage", description: "Read credit, usage and spend." },
 ];
+
+/** Every key the API makes is `cr_live_`: there are no test keys. */
+const NO_TEST_MODE = "Every key is live: there's no test mode.";
 
 /** A server that starts agents and sends them runs needs these three. */
 const DEFAULT_SCOPES: string[] = ["agent:admin", "agent:run", "agent:read"];
@@ -67,20 +71,26 @@ function accessSentence(scopes: string[]) {
 /** Opening New key: blank, or to rotate a key (prefilled with its access and "<name> (new)"). */
 interface Creating { rotating?: ApiToken }
 
-/** The one confirm for revoking a key, from a row or from a rotation's reveal. */
+/**
+ * The one confirm for revoking a key, from a row or from a rotation's reveal. It names the key by its hint and says when
+ * it was last used, so two keys with one name can't be mixed up and a key still in use is plain to see.
+ */
 function RevokeDialog({ token, open, onOpenChange, onConfirm }: {
   token?: ApiToken;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onConfirm: () => void;
 }) {
+  const hint = token && <code className="text-foreground font-mono text-xs whitespace-nowrap">{keyHint(token.prefix)}</code>;
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
       <AlertDialogContent>
         <AlertDialogHeader>
           <AlertDialogTitle>Revoke “{token?.name}”?</AlertDialogTitle>
           <AlertDialogDescription>
-            Anything using this key stops working right away. This can't be undone.
+            {token?.lastUsedAt
+              ? <>This key, {hint}, was last used <RelativeTime value={token.lastUsedAt} className="text-foreground" />. Anything still using it stops working right away. This can't be undone.</>
+              : <>This key, {hint}, has never been used. This can't be undone.</>}
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
@@ -109,9 +119,12 @@ function CreateKeyDialog({ rotating, onClose, onCreated, onRevoke }: {
   const [confirming, setConfirming] = useState(false);
   const [revoked, setRevoked] = useState(false);
   const [revokeError, setRevokeError] = useState<string>();
+  // Checked on Create, like every other form: what's missing says so beside its field, and the first takes focus.
+  const [checked, setChecked] = useState(false);
   const done = useRef<HTMLButtonElement>(null);
   const limited = access === "limited";
-  const ready = name.trim() !== "" && (!limited || scopes.length > 0) && !busy;
+  const nameError = checked && !name.trim() ? "Give the key a name." : undefined;
+  const scopesError = checked && limited && scopes.length === 0;
 
   // A rotated key keeps every scope it had, including ones set through the API that this list doesn't name.
   const options = [
@@ -121,9 +134,14 @@ function CreateKeyDialog({ rotating, onClose, onCreated, onRevoke }: {
       .map(scope => ({ scope, label: scope, description: `Kept from ${rotating?.name}.` })),
   ];
 
-  async function create(event: FormEvent) {
+  async function create(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!ready) return;
+    if (busy) return;
+    setChecked(true);
+    if (!name.trim() || (limited && scopes.length === 0)) {
+      revealFirstInvalid(event.currentTarget);
+      return;
+    }
     setBusy(true);
     setError(undefined);
     // Scopes in the order the list shows them, so the table reads the same way.
@@ -198,7 +216,7 @@ function CreateKeyDialog({ rotating, onClose, onCreated, onRevoke }: {
             )}
           </>
         ) : (
-          <form onSubmit={create} className="grid gap-5">
+          <form onSubmit={create} noValidate className="grid gap-5">
             <DialogHeader>
               <DialogTitle>New API key</DialogTitle>
               <DialogDescription>
@@ -216,8 +234,11 @@ function CreateKeyDialog({ rotating, onClose, onCreated, onRevoke }: {
                 autoComplete="off"
                 placeholder="Production server"
                 value={name}
+                aria-invalid={nameError ? true : undefined}
+                aria-describedby={nameError ? "key-name-error" : undefined}
                 onChange={event => setName(event.target.value)}
               />
+              {nameError && <p id="key-name-error" role="alert" className="text-destructive text-xs/4">{nameError}</p>}
             </div>
             <div className="grid gap-2">
               <span id="key-access-label" className="text-[13px]/5 font-medium">Access</span>
@@ -227,7 +248,7 @@ function CreateKeyDialog({ rotating, onClose, onCreated, onRevoke }: {
                 onValueChange={value => setAccess(value as "full" | "limited")}
                 className="grid-cols-2 gap-2"
               >
-                <RadioGroupCard value="full" title="Full access" description="Everything your account can do." />
+                <RadioGroupCard value="full" title="Full access" description="Everything your account can do, including making other keys." />
                 <RadioGroupCard value="limited" title="Limited" description="Only what you choose." />
               </RadioGroup>
               <Collapsible open={limited}>
@@ -239,7 +260,9 @@ function CreateKeyDialog({ rotating, onClose, onCreated, onRevoke }: {
                         <Checkbox
                           className="mt-0.5"
                           checked={scopes.includes(entry.scope)}
-                          onCheckedChange={checked => toggle(entry.scope, checked)}
+                          aria-invalid={scopesError ? true : undefined}
+                          aria-describedby={scopesError ? "key-scopes-error" : undefined}
+                          onCheckedChange={on => toggle(entry.scope, on)}
                         />
                         <span className="grid min-w-0 flex-1">
                           <span className="flex items-baseline justify-between gap-3">
@@ -251,7 +274,9 @@ function CreateKeyDialog({ rotating, onClose, onCreated, onRevoke }: {
                       </label>
                     ))}
                     {limited && scopes.length === 0 && (
-                      <p className="text-muted-foreground px-0.5 pt-1 text-xs/4">Choose at least one.</p>
+                      scopesError
+                        ? <p id="key-scopes-error" role="alert" className="text-destructive px-0.5 pt-1 text-xs/4">Choose at least one.</p>
+                        : <p className="text-muted-foreground px-0.5 pt-1 text-xs/4">Choose at least one.</p>
                     )}
                   </fieldset>
                 </CollapsibleContent>
@@ -259,7 +284,7 @@ function CreateKeyDialog({ rotating, onClose, onCreated, onRevoke }: {
             </div>
             <DialogFooter>
               <Button type="button" variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
-              <Button type="submit" disabled={!ready}>
+              <Button type="submit" disabled={busy}>
                 {busy && <Loader2 className="animate-spin" />}Create key
               </Button>
             </DialogFooter>
@@ -270,13 +295,82 @@ function CreateKeyDialog({ rotating, onClose, onCreated, onRevoke }: {
   );
 }
 
-function Access({ scopes }: { scopes: string[] }) {
-  if (fullAccess(scopes)) return <span>Full access</span>;
+/** The gap between scope tags (`gap-1`). */
+const TAG_GAP = 4;
+
+/**
+ * How many tags fit on one line `available` px wide: all of them, or as many as leave room for the "+N" tag after them,
+ * and always the first (it truncates rather than leave the cell with only "+N").
+ */
+export function tagsThatFit(widths: number[], plusWidth: number, available: number, gap = TAG_GAP): number {
+  const all = widths.reduce((sum, width) => sum + width, 0) + gap * Math.max(0, widths.length - 1);
+  if (all <= available) return widths.length;
+  let used = plusWidth;
+  let count = 0;
+  for (const width of widths) {
+    if (used + gap + width > available) break;
+    used += gap + width;
+    count += 1;
+  }
+  return Math.max(1, count);
+}
+
+/**
+ * A limited key's scopes on one line, so the row keeps its height: the tags that fit, then "+N" with every scope in a
+ * tooltip. An invisible copy of all the tags measures them; the line refits whenever its cell changes width.
+ */
+function ScopeTags({ scopes }: { scopes: string[] }) {
+  const box = useRef<HTMLDivElement>(null);
+  const ruler = useRef<HTMLDivElement>(null);
+  const [shown, setShown] = useState(scopes.length);
+  const key = scopes.join(" ");
+
+  useLayoutEffect(() => {
+    const line = box.current;
+    const measure = ruler.current;
+    if (!line || !measure) return;
+    const fit = () => {
+      const tags = [...measure.children] as HTMLElement[];
+      const plus = tags.pop();
+      // Nothing laid out yet (a hidden cell): leave every tag in.
+      if (!plus || line.clientWidth === 0) return setShown(scopes.length);
+      setShown(tagsThatFit(tags.map(tag => tag.offsetWidth), plus.offsetWidth, line.clientWidth));
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(line);
+    return () => observer.disconnect();
+  }, [key]);
+
+  const hidden = scopes.length - shown;
   return (
-    <div className="flex max-w-72 flex-wrap gap-1 whitespace-normal">
-      {scopes.map(scope => <Tag key={scope}>{scope}</Tag>)}
+    <div ref={box} className="relative flex min-w-0 items-center gap-1 overflow-hidden">
+      <div ref={ruler} aria-hidden="true" className="invisible absolute top-0 left-0 flex w-max gap-1">
+        {scopes.map(scope => <Tag key={scope}>{scope}</Tag>)}
+        <Tag>+{scopes.length}</Tag>
+      </div>
+      {scopes.slice(0, shown).map(scope => <Tag key={scope} className="shrink">{scope}</Tag>)}
+      {hidden > 0 && (
+        <Tooltip>
+          <TooltipTrigger
+            delay={200}
+            render={<span tabIndex={0} aria-label={`${hidden} more: ${scopes.slice(shown).join(", ")}`} />}
+            className="focus-visible:ring-ring focus-visible:ring-offset-background shrink-0 cursor-default outline-none focus-visible:ring-2 focus-visible:ring-offset-2"
+          >
+            <Tag>+{hidden}</Tag>
+          </TooltipTrigger>
+          <TooltipContent side="top">
+            <span className="grid gap-0.5 font-mono">{scopes.map(scope => <span key={scope}>{scope}</span>)}</span>
+          </TooltipContent>
+        </Tooltip>
+      )}
     </div>
   );
+}
+
+function Access({ scopes }: { scopes: string[] }) {
+  if (fullAccess(scopes)) return <span>Full access</span>;
+  return <ScopeTags scopes={scopes} />;
 }
 
 /** The key's hint in full (never cut short), with the stored beginning in a tooltip. */
@@ -323,12 +417,13 @@ export function TokensPage(_props: { tenant?: string }) {
       <PageHeader
         title="API keys"
         info={<>
-          <p>Send a key in each request's <code>Authorization</code> header as <code>Bearer cr_live_…</code>.</p>
-          <p>Keys belong on your server. A browser or phone app should get an agent token (<code>agt_tok_…</code>) from your server instead; it reaches one agent only.</p>
+          <p>Send a key as <code>Bearer cr_live_…</code> in each request's <code>Authorization</code> header. Keep keys on your server, never in a browser or phone app.</p>
+          <p>An app uses an agent token (<code>agt_tok_…</code>) instead. Your server gets one back when it creates an agent (<code>PUT /v2/agents/:key</code>), and it reaches only that agent.</p>
         </>}
         docs="authentication"
-        // The first-key panel says what a key is; the sentence would say it twice.
-        description={empty ? undefined : "Your server sends a key with every request. Keep keys on your server, never in a browser or app."}
+        // The first-key panel says what a key is; the sentence would say it twice. Both say there's no test mode: every
+        // key is cr_live_ (the API has no test keys), and a key's runs spend real credit.
+        description={empty ? undefined : `Your server sends a key with every request. ${NO_TEST_MODE}`}
       />
       <ErrorAlert error={tokensRes.error ?? error} />
       {!tokens ? (
@@ -340,7 +435,7 @@ export function TokensPage(_props: { tenant?: string }) {
           title="Create your first key"
           action={<PixelButton size="hero" onClick={() => setCreating({})}>Create API key</PixelButton>}
         >
-          Your server uses a key to start agents and send them runs.
+          Your server uses a key to start agents and send them runs. {NO_TEST_MODE}
         </FirstRunPanel>
       ) : (
         <SettingsSections>
@@ -355,9 +450,9 @@ export function TokensPage(_props: { tenant?: string }) {
                   <TableRow className="hover:bg-transparent">
                     <TableHead>Name</TableHead>
                     <TableHead>Key</TableHead>
-                    <TableHead>Access</TableHead>
+                    <TableHead className="w-[34%]">Access</TableHead>
                     <TableHead numeric>Last used</TableHead>
-                    <TableHead numeric>Created</TableHead>
+                    <TableHead numeric className="hidden md:table-cell">Created</TableHead>
                     <TableHead className="w-12"><span className="sr-only">Actions</span></TableHead>
                   </TableRow>
                 </TableHeader>
@@ -375,11 +470,13 @@ export function TokensPage(_props: { tenant?: string }) {
                         </span>
                       </TableCell>
                       <TableCell className="hidden sm:table-cell"><KeyHint prefix={token.prefix} /></TableCell>
-                      <TableCell className="hidden sm:table-cell"><Access scopes={token.scopes} /></TableCell>
+                      {/* Its width comes from the column, never from the tags: they fit the line instead. */}
+                      <TableCell className="hidden max-w-0 sm:table-cell"><Access scopes={token.scopes} /></TableCell>
                       <TableCell numeric className="text-muted-foreground hidden sm:table-cell">
                         {token.lastUsedAt ? <RelativeTime value={token.lastUsedAt} /> : <EmptyCell label="Never used" />}
                       </TableCell>
-                      <TableCell numeric className="text-muted-foreground hidden sm:table-cell">{formatDate(token.createdAt)}</TableCell>
+                      {/* Under 768px the row has room for what tells keys apart and whether they're in use, not when they were made. */}
+                      <TableCell numeric className="text-muted-foreground hidden md:table-cell">{formatDate(token.createdAt)}</TableCell>
                       <TableCell className="w-12 text-right max-sm:pt-2.5 max-sm:align-top">
                         <RowMenu
                           label={`Actions for ${token.name}`}

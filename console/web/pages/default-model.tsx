@@ -26,8 +26,11 @@ const PAGE = 200;
 const count = new Intl.NumberFormat("en-US");
 const agents = (n: number) => (n === 1 ? "1 agent" : `${count.format(n)} agents`);
 const providerOf = (model: string) => model.split("/")[0] ?? "";
-/** A model id in running text: mono, never broken inside. */
-const Id = ({ children }: { children: string }) => <span className="font-mono text-xs whitespace-nowrap">{children}</span>;
+/**
+ * A model id in running text: mono, never broken inside from 640px up. On phones a long one (OpenRouter's run past 40
+ * characters, wider than the card) may break rather than push the page sideways.
+ */
+const Id = ({ children }: { children: string }) => <span className="font-mono text-xs wrap-anywhere sm:whitespace-nowrap">{children}</span>;
 
 type Reason = AccountSettings["defaultModelUnavailableReason"];
 
@@ -133,8 +136,8 @@ export function DefaultModelSection({ onAddKey }: { onAddKey: (provider: string)
         ) : (
           <>
             <div className="grid gap-2 px-5 py-4">
-              {/* Phones: picker, what the change does, then the buttons. Wider: picker and buttons, the words under. */}
-              <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
+              {/* Phones: picker, what the change does, then the buttons. Wider: picker and buttons, the words under. min-w-0 keeps a long model id inside the card: the picker truncates it. */}
+              <div className="flex min-w-0 flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
                 <ModelCombobox
                   className="sm:max-w-md"
                   aria-label="Account default"

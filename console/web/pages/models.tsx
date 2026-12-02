@@ -22,8 +22,9 @@ import { RowMenu } from "@/components/row-menu";
 import { SettingsEmpty, SettingsSection, SettingsSections } from "@/components/settings-section";
 import { Tag } from "@/components/status";
 import { api, useApi, type Model, type ProviderEntry } from "@/lib/api";
+import { revealFirstInvalid } from "@/lib/focus";
 import { formatPricePerMillion, formatTokens } from "@/lib/format";
-import { PROVIDERS, providerName } from "@/lib/providers";
+import { keyProviders, PROVIDERS, providerName, secretLabel } from "@/lib/providers";
 import { cn } from "@/lib/utils";
 import { DefaultModelSection } from "./default-model";
 
@@ -59,7 +60,7 @@ const UNAVAILABLE_WHY: Partial<Record<NonNullable<Model["unavailableReason"]>, s
 /** Included (your credit), your key, or why not. Matches the model picker's words. */
 function accessOf(model: Model, own: Set<string>): Access {
   if (model.available) {
-    const mine = own.has(model.provider) || (model.provider === "gemini" && own.has("google")) || model.cost === null;
+    const mine = keyProviders(model.provider).some(provider => own.has(provider)) || model.cost === null;
     return { kind: mine ? "own" : "included" };
   }
   switch (model.unavailableReason) {
@@ -111,12 +112,17 @@ function AccessCell({ access, onAddKey }: { access: Access; onAddKey: () => void
   }
 }
 
-/** A searchable list of providers in a popover: type to filter, arrows to move, Enter to choose. */
-function ProviderPicker({ id, value, onChange, configured }: {
+/**
+ * A searchable list of providers in a popover: type to filter, arrows to move, Enter to choose. A provider with two
+ * kinds of key says which each is ("OpenAI · API key", "ChatGPT plan · Codex models").
+ */
+function ProviderPicker({ id, value, onChange, configured, invalid }: {
   id: string;
   value: string;
   onChange: (provider: string) => void;
   configured: Set<string>;
+  /** Its error's id, when a submit found no provider chosen. */
+  invalid?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
@@ -124,7 +130,9 @@ function ProviderPicker({ id, value, onChange, configured }: {
   const input = useRef<HTMLInputElement>(null);
   const listId = useId();
   const search = query.trim().toLowerCase();
-  const matches = PROVIDERS.filter(provider => !search || provider.name.toLowerCase().includes(search) || provider.id.includes(search));
+  const matches = PROVIDERS.filter(provider =>
+    !search || `${provider.name} ${provider.hint ?? ""} ${provider.id}`.toLowerCase().includes(search));
+  const chosen = PROVIDERS.find(provider => provider.id === value);
   const optionId = (provider: string) => `${listId}-${provider}`;
 
   useEffect(() => {
@@ -166,11 +174,16 @@ function ProviderPicker({ id, value, onChange, configured }: {
       <PopoverTrigger
         id={id}
         render={<button type="button" />}
-        className="border-input bg-input/20 hover:bg-input/40 data-popup-open:border-ring dark:bg-input/30 dark:hover:bg-input/50 flex h-8 w-full min-w-0 cursor-pointer items-center gap-2 border px-2.5 text-left text-[13px]/5 outline-none focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring transition-[background-color,border-color,box-shadow]"
+        aria-invalid={invalid ? true : undefined}
+        aria-describedby={invalid}
+        className="border-input bg-input/20 hover:bg-input/40 data-popup-open:border-ring aria-invalid:border-destructive aria-invalid:ring-2 aria-invalid:ring-destructive/20 dark:bg-input/30 dark:hover:bg-input/50 flex h-8 w-full min-w-0 cursor-pointer items-center gap-2 border px-2.5 text-left text-[13px]/5 outline-none focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring transition-[background-color,border-color,box-shadow]"
       >
-        {value
-          ? <span className="min-w-0 flex-1 truncate">{providerName(value)}</span>
-          : <span className="text-muted-foreground min-w-0 flex-1 truncate">Choose a provider</span>}
+        {value ? (
+          <span className="min-w-0 flex-1 truncate">
+            {providerName(value)}
+            {chosen?.hint && <span className="text-muted-foreground"> · {chosen.hint}</span>}
+          </span>
+        ) : <span className="text-muted-foreground min-w-0 flex-1 truncate">Choose a provider</span>}
         <ChevronsUpDown className="text-muted-foreground size-3.5 shrink-0" aria-hidden="true" />
       </PopoverTrigger>
       <PopoverContent align="start" sideOffset={4} initialFocus={input} className="w-(--anchor-width) min-w-64 p-0">
@@ -208,7 +221,10 @@ function ProviderPicker({ id, value, onChange, configured }: {
               className="data-highlighted:bg-accent data-highlighted:text-accent-foreground grid min-h-8 cursor-default grid-cols-[0.875rem_minmax(0,1fr)_auto] items-center gap-2 px-2 py-1.5 text-[13px]/5 select-none"
             >
               {provider.id === value ? <Check className="size-3.5" aria-hidden="true" /> : <span />}
-              <span className="truncate">{provider.name}</span>
+              <span className="truncate">
+                {provider.name}
+                {provider.hint && <span className="text-muted-foreground"> · {provider.hint}</span>}
+              </span>
               <span className="text-muted-foreground text-xs/4">{configured.has(provider.id) ? "Added" : ""}</span>
             </div>
           ))}
@@ -241,14 +257,26 @@ function KeyDialog({ target, keySet, configured, onClose, onSaved }: {
   const [advanced, setAdvanced] = useState(Boolean(replacing?.baseUrl || replacing?.apiStyle || keySet));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
+  // Checked on Save, like every other form: each missing field says so beside it, and the first takes focus.
+  const [checked, setChecked] = useState(false);
   const custom = provider === "custom";
-  const ready = provider !== "" && apiKey.trim() !== "" && (!custom || baseUrl.trim() !== "") && !busy;
   const name = provider ? providerName(provider) : "";
+  const secret = provider ? secretLabel(provider) : "Provider API key";
   const fieldId = useId();
+  const providerError = checked && !provider ? "Choose a provider." : undefined;
+  const keyError = checked && !apiKey.trim()
+    ? PROVIDERS.find(entry => entry.id === provider)?.secret ? `Paste your ${secret}.` : "Paste the API key."
+    : undefined;
+  const urlError = checked && custom && !baseUrl.trim() ? "Add your endpoint's base URL." : undefined;
 
-  async function save(event: FormEvent) {
+  async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!ready) return;
+    if (busy) return;
+    setChecked(true);
+    if (!provider || !apiKey.trim() || (custom && !baseUrl.trim())) {
+      revealFirstInvalid(event.currentTarget);
+      return;
+    }
     setBusy(true);
     setError(undefined);
     const targetSet = set.trim();
@@ -279,18 +307,24 @@ function KeyDialog({ target, keySet, configured, onClose, onSaved }: {
         autoComplete="off"
         placeholder={custom ? "https://models.example.com/v1" : "The provider's own address"}
         value={baseUrl}
+        aria-invalid={urlError ? true : undefined}
+        aria-describedby={urlError ? `${fieldId}-url-error` : undefined}
         onChange={event => setBaseUrl(event.target.value)}
       />
-      <p className="text-muted-foreground text-xs/4">
-        {custom ? "Your OpenAI-compatible endpoint." : "Set it to send calls through a proxy or gateway."}
-      </p>
+      {urlError
+        ? <p id={`${fieldId}-url-error`} role="alert" className="text-destructive text-xs/4">{urlError}</p>
+        : (
+          <p className="text-muted-foreground text-xs/4">
+            {custom ? "Your OpenAI-compatible endpoint." : "Set it to send calls through a proxy or gateway."}
+          </p>
+        )}
     </div>
   );
 
   return (
     <Dialog open onOpenChange={open => { if (!open && !busy) onClose(); }}>
       <DialogContent mobile="sheet">
-        <form onSubmit={save} className="grid gap-5">
+        <form onSubmit={save} noValidate className="grid gap-5">
           <DialogHeader>
             <DialogTitle>{replacing ? `Replace ${name} key` : name ? `Add ${name} key` : "Add provider key"}</DialogTitle>
             <DialogDescription>Stored encrypted. You won't see it again; you can replace or remove it.</DialogDescription>
@@ -299,14 +333,22 @@ function KeyDialog({ target, keySet, configured, onClose, onSaved }: {
           {!replacing && (
             <div className="grid gap-2">
               <Label htmlFor={`${fieldId}-provider`}>Provider</Label>
-              <ProviderPicker id={`${fieldId}-provider`} value={provider} onChange={setProvider} configured={configured} />
-              {configured.has(provider) && (
-                <p className="text-muted-foreground text-xs/4">You already have a key for {name}. Saving replaces it.</p>
-              )}
+              <ProviderPicker
+                id={`${fieldId}-provider`}
+                value={provider}
+                onChange={setProvider}
+                configured={configured}
+                invalid={providerError ? `${fieldId}-provider-error` : undefined}
+              />
+              {providerError
+                ? <p id={`${fieldId}-provider-error`} role="alert" className="text-destructive text-xs/4">{providerError}</p>
+                : configured.has(provider) && (
+                  <p className="text-muted-foreground text-xs/4">You already have a key for {name}. Saving replaces it.</p>
+                )}
             </div>
           )}
           <div className="grid gap-2">
-            <Label htmlFor={`${fieldId}-key`}>{name ? `${name} API key` : "Provider API key"}</Label>
+            <Label htmlFor={`${fieldId}-key`}>{secret}</Label>
             <Input
               id={`${fieldId}-key`}
               type="password"
@@ -314,8 +356,11 @@ function KeyDialog({ target, keySet, configured, onClose, onSaved }: {
               autoFocus={!!replacing || !!target.provider}
               className="font-mono placeholder:font-sans"
               value={apiKey}
+              aria-invalid={keyError ? true : undefined}
+              aria-describedby={keyError ? `${fieldId}-key-error` : undefined}
               onChange={event => setApiKey(event.target.value)}
             />
+            {keyError && <p id={`${fieldId}-key-error`} role="alert" className="text-destructive text-xs/4">{keyError}</p>}
           </div>
           {custom && baseUrlField}
           <Advanced
@@ -360,7 +405,7 @@ function KeyDialog({ target, keySet, configured, onClose, onSaved }: {
           </Advanced>
           <DialogFooter>
             <Button type="button" variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
-            <Button type="submit" disabled={!ready}>
+            <Button type="submit" disabled={busy}>
               {busy && <Loader2 className="animate-spin" />}Save key
             </Button>
           </DialogFooter>
@@ -373,15 +418,22 @@ function KeyDialog({ target, keySet, configured, onClose, onSaved }: {
 /** Open the keys of one model key set. There's no list of sets, so you name it. */
 function KeySetDialog({ onOpen, onClose }: { onOpen: (keySet: string) => void; onClose: () => void }) {
   const [value, setValue] = useState("");
+  const [checked, setChecked] = useState(false);
   const id = useId();
+  const missing = checked && !value.trim();
   return (
     <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
       <DialogContent mobile="sheet">
         <form
+          noValidate
           className="grid gap-5"
           onSubmit={event => {
             event.preventDefault();
-            if (!value.trim()) return;
+            setChecked(true);
+            if (!value.trim()) {
+              revealFirstInvalid(event.currentTarget);
+              return;
+            }
             onOpen(value.trim());
             onClose();
           }}
@@ -394,11 +446,22 @@ function KeySetDialog({ onOpen, onClose }: { onOpen: (keySet: string) => void; o
           </DialogHeader>
           <div className="grid gap-2">
             <Label htmlFor={id}>Model key set</Label>
-            <Input id={id} autoFocus className="font-mono placeholder:font-sans" placeholder="org_42" autoComplete="off" value={value} onChange={event => setValue(event.target.value)} />
+            <Input
+              id={id}
+              autoFocus
+              className="font-mono placeholder:font-sans"
+              placeholder="org_42"
+              autoComplete="off"
+              value={value}
+              aria-invalid={missing ? true : undefined}
+              aria-describedby={missing ? `${id}-error` : undefined}
+              onChange={event => setValue(event.target.value)}
+            />
+            {missing && <p id={`${id}-error`} role="alert" className="text-destructive text-xs/4">Name the model key set to open.</p>}
           </div>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
-            <Button type="submit" disabled={!value.trim()}>Open</Button>
+            <Button type="submit">Open</Button>
           </DialogFooter>
         </form>
       </DialogContent>
@@ -577,12 +640,13 @@ function ModelList({ models, own, keySet, onAddKey }: {
                 return (
                   <TableRow key={model.id} lines={2} className="group/row max-sm:h-auto">
                     <TableCell className="max-w-0 max-sm:py-2.5 max-sm:whitespace-normal">
+                      {/* A model id is Geist Mono, even as the row's name. The copy button fits the 20px line, so the row stays 52px. */}
                       <div className="flex min-w-0 items-center gap-1">
-                        <TableName className={cn("max-sm:break-all max-sm:whitespace-normal", muted && "text-muted-foreground")}>{model.id}</TableName>
+                        <TableName className={cn("font-mono text-[13px]/5 max-sm:break-all max-sm:whitespace-normal", muted && "text-muted-foreground")}>{model.id}</TableName>
                         <CopyButton
                           value={model.id}
                           label={`Copy ${model.id}`}
-                          className="shrink-0 sm:opacity-40 sm:group-hover/row:opacity-100 sm:focus-visible:opacity-100"
+                          className="shrink-0 sm:size-5 sm:opacity-40 sm:group-hover/row:opacity-100 sm:focus-visible:opacity-100"
                         />
                       </div>
                       <TableMeta>

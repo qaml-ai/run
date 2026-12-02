@@ -20,6 +20,7 @@ import { RelativeTime } from "@/components/relative-time";
 import { RowMenu } from "@/components/row-menu";
 import { SecretReveal } from "@/components/secret-reveal";
 import { api, useApi, type Webhook, type WebhookDelivery } from "@/lib/api";
+import { revealFirstInvalid } from "@/lib/focus";
 import { STATUS, type StatusDisplay } from "@/lib/status";
 import { cn } from "@/lib/utils";
 
@@ -146,10 +147,13 @@ function CreateWebhookDialog({ existing, onClose, onCreated }: { existing?: Webh
   const eventsError = !all && events.length === 0 ? "Pick at least one event." : undefined;
   const duplicate = !!url.trim() && existing?.some(hook => hook.url === url.trim());
 
-  async function submit(event: FormEvent) {
+  async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setChecked(true);
-    if (urlError || eventsError) return;
+    if (urlError || eventsError) {
+      revealFirstInvalid(event.currentTarget);
+      return;
+    }
     setBusy(true);
     setError(undefined);
     try {
@@ -310,7 +314,7 @@ export function WebhooksPage() {
   return (
     <>
       <TabIntro action={webhooks?.length ? newButton : undefined}>
-        Events out: we POST to your URL when a run finishes, fails or needs input.
+        When a run finishes, fails or needs input, we send a signed event to your URL.
       </TabIntro>
       <ErrorAlert error={webhooksRes.error ?? error} />
       {!webhooks ? (

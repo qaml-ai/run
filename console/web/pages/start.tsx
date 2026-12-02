@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Check } from "lucide-react";
 import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from "@/components/ui/accordion";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -7,6 +7,7 @@ import { ErrorAlert } from "@/components/common";
 import { DocsLink } from "@/components/info-tip";
 import { onStarterCredit, STARTER_MODEL } from "@/components/billing-banner";
 import { type AgentSummary, type Billing } from "@/lib/api";
+import { type DocsPage } from "@/lib/docs";
 import { codeAgent, FIRST_AGENT_KEY, skipSetup, startFrom, usePoll, userTokens, type useOnboarding } from "@/lib/onboarding";
 import { Link, navigate } from "@/lib/router";
 import { cn } from "@/lib/utils";
@@ -14,6 +15,12 @@ import { CallFromCode, CreateKey, Playground, RunResult, usePlayground } from ".
 
 type StepId = "try" | "key" | "code";
 const ORDER: StepId[] = ["try", "key", "code"];
+/**
+ * The band's sentence on what an agent is, to the rule New agent and the Agents intro follow: one ongoing conversation
+ * with its own memory and files; one per job, or one per user or ticket when each needs its own memory. Short enough
+ * to stay two lines in the band.
+ */
+const AGENT_LINE = "An agent is one ongoing conversation with its own memory and files. Make one per job, or one for each user or ticket.";
 /** While step 3 is open and waiting, its steps refresh this often. */
 const WAIT_POLL_MS = 3_000;
 
@@ -21,7 +28,7 @@ const WAIT_POLL_MS = 3_000;
  * Get started: one task list from "I just signed up" to "my code called an agent". A compact band, then three steps
  * as an accordion with only the current one open. When the code step finishes in this browser session, the page turns
  * into "Your agent is live": what the code ran and three ways on. Any other time a finished account opens the guide,
- * it sees the three steps done and "You're set up."
+ * the band says "You're set up" above the three steps, done.
  */
 export function GetStartedPage({ billing, onboarding, reloadBilling }: {
   billing?: Billing;
@@ -61,7 +68,24 @@ export function GetStartedPage({ billing, onboarding, reloadBilling }: {
     if (ready && !open) setOpen(startFrom(location.search) ? ["code"] : current ? [current] : []);
   }, [ready, open, current]);
   const goTo = (id: StepId) => setOpen([id]);
-  usePoll(onboarding.reload, WAIT_POLL_MS, !!open?.includes("code") && !done.code);
+  // Step 3 waits on agents and usage only: the key step is done or doesn't matter to it.
+  usePoll(
+    () => Promise.all([onboarding.agents.reload(), onboarding.usage.reload()]),
+    WAIT_POLL_MS,
+    !!open?.includes("code") && !done.code,
+  );
+
+  // The code's first run was charged when step 3 went from waiting to done: read the credit again (the sidebar's figure
+  // would otherwise wait for its next poll).
+  const waited = useRef(false);
+  useEffect(() => {
+    if (!onboarding.loaded) return;
+    if (!done.code) waited.current = true;
+    else if (waited.current) {
+      waited.current = false;
+      void reloadBilling?.();
+    }
+  }, [onboarding.loaded, done.code, reloadBilling]);
 
   if (finished && live) return <SetupDone agent={agent} />;
 
@@ -113,9 +137,16 @@ export function GetStartedPage({ billing, onboarding, reloadBilling }: {
 
   return (
     <div className="flex flex-col gap-6">
-      <SetupBand eyebrow={index ? `GET STARTED · STEP ${index} OF 3` : "GET STARTED"} title="Run your first agent">
-        An agent is a conversation that keeps its memory and files between runs. Try one here, then run your own from your code.
-      </SetupBand>
+      {finished ? (
+        // CamelCool has no apostrophe of its own, so "You're set up" is the eyebrow, as on "Your agent is live".
+        <SetupBand eyebrow="YOU'RE SET UP" title="Every step is done">
+          Open any of them to go through it again.
+        </SetupBand>
+      ) : (
+        <SetupBand eyebrow={index ? `GET STARTED · STEP ${index} OF 3` : "GET STARTED"} title="Run your first agent">
+          {AGENT_LINE}
+        </SetupBand>
+      )}
 
       {onboarding.failed && <ErrorAlert error={loadError} title="Your progress didn't load" className="mb-0" />}
 
@@ -132,27 +163,19 @@ export function GetStartedPage({ billing, onboarding, reloadBilling }: {
           ))}
         </div>
       ) : (
-        <div className="flex flex-col gap-3">
-          {finished && (
-            <p role="status" className="flex items-center gap-2 text-sm/5 font-medium">
-              <Check aria-hidden="true" className="size-4 shrink-0" />
-              You&apos;re set up.
-            </p>
-          )}
-          <Accordion value={open ?? []} onValueChange={value => setOpen(value as string[])} className="bg-card border">
-            {items.map((item, at) => {
-              const state = done[item.id] ? "done" : item.id === current ? "current" : "later";
-              return (
-                <AccordionItem key={item.id} value={item.id} className="px-4 sm:px-5">
-                  <AccordionTrigger className="py-4">
-                    <StepHeading n={at + 1} title={item.title} state={state} line={state === "done" ? item.summary : item.todo} />
-                  </AccordionTrigger>
-                  <AccordionContent className="pb-5 sm:pl-[38px]">{item.body}</AccordionContent>
-                </AccordionItem>
-              );
-            })}
-          </Accordion>
-        </div>
+        <Accordion value={open ?? []} onValueChange={value => setOpen(value as string[])} className="bg-card border">
+          {items.map((item, at) => {
+            const state = done[item.id] ? "done" : item.id === current ? "current" : "later";
+            return (
+              <AccordionItem key={item.id} value={item.id} className="px-4 sm:px-5">
+                <AccordionTrigger className="py-4">
+                  <StepHeading n={at + 1} title={item.title} state={state} line={state === "done" ? item.summary : item.todo} />
+                </AccordionTrigger>
+                <AccordionContent className="pb-5 sm:pl-[38px]">{item.body}</AccordionContent>
+              </AccordionItem>
+            );
+          })}
+        </Accordion>
       )}
 
       <div className="mt-2 flex flex-wrap items-center justify-between gap-x-6 gap-y-3">
@@ -205,9 +228,18 @@ function StepHeading({ n, title, line, state }: { n: number; title: string; line
   );
 }
 
-/** Where to go once an agent runs from code: three quiet links, each with what it's for. No cards: one action leads. */
-const NEXT: { title: string; text: string; to: string }[] = [
-  { title: "Give it tools", text: "built-ins, your own API, or MCP servers", to: "definitions" },
+/**
+ * Where to go once an agent runs from code: three quiet links, each with what it's for. No cards: one action leads.
+ * Tools: the console turns on built-ins in the agent's Settings tab; MCP servers and tools that call your own API are
+ * set from code (the Settings tab lists them under "Also connected"), so that line names where each kind is added.
+ */
+const next = (agent?: AgentSummary): { title: string; text: string; to: string; docs?: DocsPage }[] => [
+  {
+    title: "Give it tools",
+    text: "built-ins like web search in its Settings; MCP servers and your own API from your code",
+    to: agent ? `agents/${agent.id}/settings` : "agents",
+    docs: "tools",
+  },
   { title: "Connect Telegram, Slack or email", text: "people message your agent where they already are", to: "integrations/channels" },
   { title: "Watch it run", text: "what's running, what each run did, and what it cost", to: "overview" },
 ];
@@ -220,7 +252,7 @@ function SetupDone({ agent }: { agent?: AgentSummary }) {
   return (
     <div className="animate-in fade-in flex flex-col gap-6 duration-150 motion-reduce:animate-none">
       <SetupBand eyebrow="YOU'RE SET UP" title="Your agent is live">
-        It keeps its conversation and files, so the next run picks up where this one left off.
+        It keeps its memory and files, so the next run picks up where this one left off.
       </SetupBand>
       {agent && (
         <div role="status" className="bg-card border px-4 py-4 sm:px-5">
@@ -230,8 +262,8 @@ function SetupDone({ agent }: { agent?: AgentSummary }) {
       <section aria-labelledby="setup-next" className="flex flex-col gap-2">
         <h2 id="setup-next" className="text-muted-foreground text-[13px]/5 font-medium">Next</h2>
         <ul className="flex flex-col gap-2">
-          {NEXT.map(item => (
-            <li key={item.to} className="text-sm/5 text-pretty">
+          {next(agent).map(item => (
+            <li key={item.title} className="text-sm/5 text-pretty">
               <Link
                 to={item.to}
                 className="text-foreground decoration-foreground/30 hover:decoration-foreground focus-visible:ring-ring font-medium underline underline-offset-4 outline-none transition-colors focus-visible:ring-2 focus-visible:ring-offset-2 focus-visible:ring-offset-background"
@@ -239,6 +271,8 @@ function SetupDone({ agent }: { agent?: AgentSummary }) {
                 {item.title}
               </Link>
               <span className="text-muted-foreground">: {item.text}</span>
+              {/* The dot stays at the end of the line when the docs link wraps. */}
+              {item.docs && <><span aria-hidden="true" className="text-muted-foreground">{" ·"}</span> <DocsLink page={item.docs} className="align-top" /></>}
             </li>
           ))}
         </ul>

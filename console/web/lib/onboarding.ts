@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useApi, type AgentSummary, type ApiToken, type UsageResponse } from "@/lib/api";
+import { pollWhileVisible, useApi, type AgentSummary, type ApiToken, type UsageResponse } from "@/lib/api";
 
 export type Start = "code";
 
@@ -78,12 +78,21 @@ export const complete = (steps: Step[]) => steps.every(step => step.done);
  * (setup was skipped or finished, and Get started isn't open).
  */
 export function useOnboarding(poll?: number, enabled = true) {
-  const tokens = useApi<{ tokens: ApiToken[] }>(enabled ? "/v2/tokens" : undefined, poll);
-  const agents = useApi<{ agents: AgentSummary[] }>(enabled ? "/v2/agents" : undefined, poll);
-  const usage = useApi<UsageResponse>(enabled ? "/v2/usage?days=90" : undefined, poll);
+  const tokens = useApi<{ tokens: ApiToken[] }>(enabled ? "/v2/tokens" : undefined);
+  const agents = useApi<{ agents: AgentSummary[] }>(enabled ? "/v2/agents" : undefined);
+  const usage = useApi<UsageResponse>(enabled ? "/v2/usage?days=90" : undefined);
   const tokenList = tokens.data?.tokens;
   const agentList = agents.data?.agents;
   const code = codeSteps({ tokens: tokenList, agents: agentList, usage: usage.data });
+  const [tryStep, keyStep, codeStep] = code;
+  const needsRun = !tryStep.done || !codeStep.done;
+  usePoll(() => {
+    if (!keyStep.done) void tokens.reload();
+    if (needsRun) {
+      void agents.reload();
+      void usage.reload();
+    }
+  }, poll ?? 0, enabled && !!poll && (!keyStep.done || needsRun));
   const loaded = !!tokenList && !!agentList && !!usage.data;
   const failed = !loaded && !!(tokens.error || agents.error || usage.error);
   const old = loaded && established(agentList);
@@ -93,7 +102,7 @@ export function useOnboarding(poll?: number, enabled = true) {
 
   // The code step went from waiting to done while this console was open: that run is the "Your agent is live" moment.
   // Remembered for this browser session, so a reload keeps it and a later visit sees the plain finished steps.
-  const codeDone = code[2].done;
+  const codeDone = codeStep.done;
   const sawWaiting = useRef(false);
   const live = loaded && codeDone && (sawWaiting.current || setupLiveHere());
   useEffect(() => {
@@ -133,10 +142,7 @@ export function usePoll(callback: () => unknown, ms: number, enabled: boolean) {
 
   useEffect(() => {
     if (!enabled) return;
-    const timer = setInterval(() => {
-      if (document.visibilityState !== "hidden") latest.current();
-    }, ms);
-    return () => clearInterval(timer);
+    return pollWhileVisible(() => latest.current(), ms);
   }, [enabled, ms]);
 }
 

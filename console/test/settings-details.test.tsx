@@ -55,14 +55,18 @@ it("shows the Account ID and GitHub sign-in on the Account page", () => {
 it("names Account's sections for what's in them, with the previous-account link last", () => {
   render(<AccountPage me={me} />);
 
-  // No section repeats the page's name, and the plan lives in Billing only.
+  // No section repeats the page's name.
   expect(screen.getAllByRole("heading", { level: 2 }).map(heading => heading.textContent)).toEqual([
     "Profile", "For your code", "Sign-in",
   ]);
   const code = within(screen.getByRole("region", { name: "For your code" }));
   expect(code.getByText("API endpoint")).toBeTruthy();
   expect(code.getByText("Account ID")).toBeTruthy();
-  expect(screen.queryByText("Plan")).toBeNull();
+  // The plan is named in Profile, with the way to its limits and the credit on Billing.
+  const profile = within(screen.getByRole("region", { name: "Profile" }));
+  expect(profile.getAllByRole("term").map(term => term.textContent)).toEqual(["Name", "Email", "Plan"]);
+  expect(profile.getByText("Pro")).toBeTruthy();
+  expect(profile.getByRole("link", { name: "See limits and credit in Billing" }).getAttribute("href")).toBe("/console/settings/billing");
   // Sign out, then the previous account, in one card: their buttons share the right edge.
   const signIn = within(screen.getByRole("region", { name: "Sign-in" }));
   expect(signIn.getAllByRole("term").map(term => term.textContent)).toEqual(["This browser", "Previous account"]);

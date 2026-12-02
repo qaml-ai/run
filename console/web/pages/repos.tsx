@@ -20,7 +20,7 @@ import { UsedByCell, type UsedByAgent } from "@/components/used-by";
 import { useAgentIndex } from "@/lib/agent-index";
 import { listedAgents } from "@/lib/agents";
 import { api, useApi, type RepoCommit, type RepoRecord } from "@/lib/api";
-import { routeFor } from "@/lib/nav";
+import { routeFor, usePageName } from "@/lib/nav";
 import { Link, navigate, usePath } from "@/lib/router";
 
 const ABOUT = "A repository is a folder of files that keeps every version. Agents read and write it as their workspace, and you can bring back any earlier version.";
@@ -401,6 +401,7 @@ export function RepoPage({ id }: { id: string }) {
   const path = usePath();
   const tab = routeFor(path).tab === "history" ? "history" : "files";
   const repo = useApi<RepoRecord>(`/v2/repos/${encodeURIComponent(id)}`);
+  usePageName(repo.data?.name);
   const users = useRepoUsers();
   const [forking, setForking] = useState(false);
   const [deleting, setDeleting] = useState(false);
