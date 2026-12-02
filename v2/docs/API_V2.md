@@ -72,7 +72,9 @@ Standard error envelope:
     `attributedSince`, the UTC day the account started splitting spend by agent. Nothing before that day is split, and
     there is no backfill. `agents`, `otherAgents` and `unattributed` add up to the `days` total, read in the same call.
   - `&agent=<idOrKey>` returns only that agent's `days` rows, in the same shape. A deleted agent's `agt_` id still
-    works. `by` and `agent` together are `400 invalid_request`.
+    works. `by` and `agent` together are `400 invalid_request`. It reads only that agent's rows (an index on agent and
+    day, V2-L17), so calling it on every agent page view is cheap. For up to a day after the V2-L17 release, an
+    account whose data hasn't picked it up reads every agent's rows for those days instead, with the same answer.
   - For up to a day after a deploy, an account whose data still runs older code answers both with
     `503 usage_by_agent_unavailable`. Without `by` or `agent` the response is exactly as before.
 - `POST /v2/billing/credits` (admin/topup): `{ amountUsd, refId, note? }` -> `{ balanceUsd }`

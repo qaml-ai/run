@@ -42,11 +42,11 @@ type UsageTotals = {
 };
 
 export function readUsageDays(sql: SqlStorage, days: number, agentId?: string) {
-  const source = agentId === undefined ? "usage_daily WHERE day >= ?" : "usage_agent_daily WHERE day >= ? AND agent_id = ?";
+  const source = agentId === undefined ? "usage_daily WHERE day >= ?" : "usage_agent_daily WHERE agent_id = ? AND day >= ?";
   const rows = sql.exec<UsageTotals & { day: string; model: string }>(
     `SELECT day, model, cost_usd AS cost, runs_count AS responses, input_tokens AS input, output_tokens AS output,
        vm_ms AS vmMs, agent_ms AS agentMs FROM ${source} ORDER BY day DESC, model ASC`,
-    firstUsageDay(days), ...(agentId === undefined ? [] : [agentId]),
+    ...(agentId === undefined ? [] : [agentId]), firstUsageDay(days),
   );
   // Preserve the original /v2/usage field order for both daily views.
   return rows.toArray().map(({ day, model, cost, responses, input, output, vmMs, agentMs }) => ({
@@ -92,7 +92,10 @@ function remainder(total: UsageTotals, part: UsageTotals): UsageTotals {
 export function readUsageByAgent(sql: SqlStorage, days: number, limit: number) {
   const since = firstUsageDay(days);
   const top = Math.min(1000, Math.max(1, Math.floor(limit)));
-  const ranked = `SELECT agent_id FROM usage_agent_daily WHERE day >= ?1 GROUP BY agent_id
+  // V2-L17: the unary + keeps the ranking on the primary key's day range. Grouping by a bare agent_id makes SQLite
+  // walk the whole (agent_id, day) index instead, every day kept (400), to skip a sort. The outer read then seeks that
+  // index once per ranked agent, so it reads only the top agents' rows.
+  const ranked = `SELECT agent_id FROM usage_agent_daily WHERE day >= ?1 GROUP BY +agent_id
     ORDER BY SUM(cost_usd) DESC, SUM(runs_count) DESC, agent_id ASC LIMIT ?2`;
   const rows = sql.exec<UsageTotals & { agentId: string; model: string }>(
     `SELECT agent_id AS agentId, model, ${sumUsage} FROM usage_agent_daily
