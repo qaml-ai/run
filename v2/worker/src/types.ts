@@ -570,6 +570,10 @@ export interface StartRunInput {
 export interface StartRunHints {
   runId?: string;
   preacquiredSlot?: boolean;
+  /**
+   * The model is a concrete id. The AgentDO uses the credentials only when its concrete id,
+   * key scope and the record's provider match (V2-L9).
+   */
   prefetchedProvider?: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null };
   prefetchedBalanceUsd?: number;
   prefetchedBilling?: import("./starter-credit.ts").PlatformBilling;

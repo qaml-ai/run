@@ -12,7 +12,7 @@ import { languageInput } from "./lib/language.ts";
 import { assertScope, canReceiveAgentToken, hasScope } from "./lib/scopes.ts";
 import { readLegacyInfraCredit, type InfraCreditRecord } from "./ops-metadata.ts";
 import { STARTER_CREDIT_MODEL, isInternalBilling, isStarterCreditModel, requestsDefaultModel, type PlatformBilling } from "./starter-credit.ts";
-import { expandModelAlias, getProviderLookupCandidates } from "./pi/models.ts";
+import { concreteModelId, expandModelAlias, getProviderLookupCandidates } from "./pi/models.ts";
 import { fetchOpenRouterGenerationCost } from "./pi/openrouter-generation.ts";
 import { recordCamelRunAnalytics } from "./analytics.ts";
 import { sendOpsAlert } from "./canary.ts";
@@ -3576,6 +3576,7 @@ export class TenantDO extends DurableObject<Env> {
 
       const requestedModel = params.input.model ?? defCfg?.model ?? existing?.model;
       const model = requestsDefaultModel(requestedModel) ? settings.defaultModel : requestedModel!;
+      const concrete = concreteModelId(model, { DEFAULT_MODEL: params.defaultModel });
       const keyScope =
         params.input.keyScope !== undefined
           ? (params.input.keyScope?.trim() || null)
@@ -3659,7 +3660,7 @@ export class TenantDO extends DurableObject<Env> {
       if (params.preacquireRunId) {
         this.acquireSlotSync(profile, params.preacquireRunId, agentId);
         slotAcquired = true;
-        const lookup = getProviderLookupCandidates(this.env, model, keyScope);
+        const lookup = getProviderLookupCandidates(this.env, concrete, keyScope);
         if (!lookup.isMock) {
           sealedProviderRow = this.findSealedProviderRow(lookup.candidates, keyScope);
         }
@@ -3678,6 +3679,7 @@ export class TenantDO extends DurableObject<Env> {
         defCfg,
         slotAcquired,
         sealedProviderRow,
+        concrete,
       };
     });
 
@@ -3685,7 +3687,7 @@ export class TenantDO extends DurableObject<Env> {
     if (params.preacquireRunId) {
       const row = txResult.sealedProviderRow;
       prefetchedProvider = {
-        model: txResult.model,
+        model: txResult.concrete,
         keyScope: txResult.keyScope,
         credentials: row && await this.openProviderCredentials(row),
       };
@@ -3820,10 +3822,11 @@ export class TenantDO extends DurableObject<Env> {
     const wantProvider = params.includeProviderCredentials ?? Boolean(params.preacquireRunId);
     let prefetchedProvider: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null } | undefined;
     if (wantProvider) {
-      const lookup = getProviderLookupCandidates(this.env, model, keyScope);
+      const concrete = concreteModelId(model, { DEFAULT_MODEL: params.defaultModel });
+      const lookup = getProviderLookupCandidates(this.env, concrete, keyScope);
       const sealedRow = lookup.isMock ? null : this.findSealedProviderRow(lookup.candidates, keyScope);
       prefetchedProvider = {
-        model,
+        model: concrete,
         keyScope,
         credentials: sealedRow && await this.openProviderCredentials(sealedRow),
       };
