@@ -89,6 +89,7 @@ import { requestsDefaultModel } from "../starter-credit.ts";
 import { correctDefaultModelSnapshot } from "../tenant-rpc.ts";
 import type { ToolApproval } from "../tool-identity.ts";
 import { ApiError } from "../types.ts";
+import { assertAgentPolicyStored, assertAgentPolicySupported } from "../lib/agent-policy.ts";
 import { ChildRunSettled } from "./park-signals.ts";
 import type {
   AgentConfig,
@@ -2155,6 +2156,15 @@ async function upsertChildAgent(
   const followsDefault = requestsDefaultModel(opts.model);
   const model = followsDefault ? concreteModelId((await tenantStub.getMe()).defaultModel, env) : opts.model;
   const indexedModel = followsDefault ? "camelrun/default" : model;
+  // A child never has more egress or write access than its parent: its object confirms the parent's network and
+  // workspace policy before anything is written and after init, as on a direct create (lib/agent-policy.ts), so a
+  // child on older code is refused (503 sandbox_policy_unconfirmed) and never started.
+  const policy = {
+    network: opts.network ?? null,
+    workspace: hasWorkspacePolicy(opts.workspace) ? opts.workspace! : null,
+  };
+  const stub = getAgentStub(env, id);
+  await assertAgentPolicySupported(stub, policy);
 
   if (!existingId) {
     const { token, tokenHash } = await mintAgentToken(tenantId, id);
@@ -2172,7 +2182,7 @@ async function upsertChildAgent(
     });
   }
 
-  const result = await getAgentStub(env, id).initAgent({
+  const result = await stub.initAgent({
     id,
     tenantId,
     key,
@@ -2185,10 +2195,9 @@ async function upsertChildAgent(
     definition: opts.definitionSlug ?? undefined,
     builtins: opts.builtins,
     ...(opts.builtinTools ? { builtinTools: opts.builtinTools } : {}),
-    // A child never has more egress than its parent: it takes the parent's network policy (null clears a stale one).
-    network: opts.network ?? null,
-    // Nor more write access: on the parent's repo a writable child could change what the parent may not.
-    workspace: hasWorkspacePolicy(opts.workspace) ? opts.workspace : null,
+    // The parent's network policy (null clears a stale one), and its workspace policy: on the parent's repo a
+    // writable child could change what the parent may not.
+    ...policy,
     skills: opts.skills,
     compactThresholdTokens: opts.compactThresholdTokens,
     compactOnIdle: opts.compactOnIdle,
@@ -2201,6 +2210,7 @@ async function upsertChildAgent(
     lineage: opts.lineage,
     branch: opts.branch,
   });
+  assertAgentPolicyStored(policy, result.config);
   if (!existingId && followsDefault) await correctDefaultModelSnapshot(tenantStub, result.config);
 
   return { id, key };
