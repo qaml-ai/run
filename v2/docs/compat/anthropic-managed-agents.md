@@ -136,9 +136,9 @@ So a support trace goes: SDK `request_id` → log line → `run_id` → `GET /v2
 | `model: "claude-…"` | `anthropic/<id>`, straight to Anthropic with prompt caching (`cache_control`), when the tenant has an Anthropic key (BYOK) or the platform has `ANTHROPIC_API_KEY` (billed at the catalog's Anthropic price; an id the catalog cannot price uses its undated form, else OpenRouter). Otherwise `openrouter/anthropic/<id with dots>`, priced from OpenRouter. The route is chosen when the session is created. Any id containing `/` (`azure/gpt-6.1-terra`, `mock/echo`) is a camelRun model and passes through, so one field moves an agent to another provider. A platform-billed model with no price fails the run with `model_price_unknown` (a `session.error`) |
 | `model.effort` | `thinkingLevel` (`xhigh` and `max` map to `high`) |
 | `agent_toolset_20260401` | builtins `bash`, `files`, `web_fetch`, `web_search`, narrowed by `builtinTools` to exactly the enabled tools (see Tool selection below) |
-| `permission_policy: always_ask` | agent config `approvalRequired` (tool names, or `server__*` for a whole MCP server). The run parks on an approval input; `user.tool_confirmation` answers it, and `deny_message` reaches the model. `auto` is refused (camelRun has no server-side evaluator) |
+| `permission_policy: always_ask` | agent config `approvalRequired` (tool names, `server__*` for a whole MCP server, `!server__tool` for an `always_allow` exception under it). The run parks on an approval input; `user.tool_confirmation` answers it, and `deny_message` reaches the model. `auto` is refused (camelRun has no server-side evaluator) |
 | `custom` tools | camelRun custom tools with `client: true`. The run parks on a `question` input (`prompt.clientTool`); `user.custom_tool_result` answers it and its content (text, base64 images) becomes the tool result |
-| `mcp_servers` + `mcp_toolset` | `mcpServers` (`name`, `url`). `default_config.enabled: false` with per-tool `enabled` → `allowTools`. MCP tools default to `always_ask`, as in Managed Agents |
+| `mcp_servers` + `mcp_toolset` | `mcpServers` (`name`, `url`). `default_config.enabled: false` with per-tool `enabled` → `allowTools`; a tool with `enabled: false` under an enabled default → `denyTools` (never registered). MCP tools default to `always_ask`, as in Managed Agents. A `configs` entry overrides `default_config` for that tool only; every other tool, including ones the server reports later or `tool_search` loads, gets the default: an `always_ask` default is `server__*` plus a `!server__tool` exemption per `always_allow` tool, an `always_allow` default lists only the `always_ask` tools. An exemption another server's name could also claim (server `a` tool `b__c` and server `a__b` tool `c`) is not emitted, so that name keeps asking. A per-tool policy on a tool name outside `[A-Za-z0-9_.:-]` is refused |
 | `skills: [{ type: "custom", skill_id }]` | `skills: [skill_id]`, a camelRun tenant skill slug (`PUT /v2/skills/:slug`) |
 | `user.message` | a run with `whileRunning: "queue"`. Text blocks are the prompt; image blocks (`base64`, `url`, `file`) are run attachments (see Images) |
 | Files API (`/v1/files`) | bytes in the media R2 bucket, metadata as a `cma.file` facade document (see Files and session resources) |
@@ -424,8 +424,8 @@ to. A dry run lists the files and downloads nothing.
   it. A model that cannot run (`camelModelFor` throws, or a platform-billed ref has no price) is `needs_action` with
   `camelrun_model: null`; nothing is substituted.
 - `tools`: per agent version (sessions share their version's entries) and per limited environment: toolset tools and
-  `always_ask` honoured; the file suite's all-or-nothing enabling, `auto` policies, MCP per-tool exceptions under an
-  `always_ask` default and the MCP credentials not copied, as changes; `web_search` domain limits and `networking:
+  `always_ask` honoured (MCP per-tool exceptions included); the file suite's all-or-nothing enabling, `auto` policies
+  and the MCP credentials not copied, as changes; `web_search` domain limits and `networking:
   limited` as `not_enforced` (the importer takes `networkingEnforced`, false today); dropped prebuilt skills, MCP
   servers and multiagent configs.
 - `not_moved`: always present, whatever the account holds: workspace files, environment packages, vault secrets, MCP
@@ -549,8 +549,7 @@ reported, and refuses new sessions until they are removed). Install packages fro
   native MCP headers or `auth: runtime`, which this API does not expose; a URL with a key in its query string works
   and is masked on read.
 - **Per-tool web options.** `allowed_domains`, `blocked_domains`, `user_location` and `max_content_tokens` on the web
-  tools, and `permission_policy: auto`, are refused (Tool selection above). A per-tool `always_allow` exception
-  under an MCP `always_ask` default is expanded only for tools listed in `configs`.
+  tools, and `permission_policy: auto`, are refused (Tool selection above).
 - **No documents in.** Document blocks in `user.message` are rejected (images are supported). A custom tool result's
   base64 images reach the model; URL images and documents in a tool result reach it as JSON text.
 - **Files are uploads only.** Files the agent writes are not listed or downloadable through `/v1/files`; mounted files

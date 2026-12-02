@@ -98,6 +98,7 @@ const mcpServerSchema = z.object({
   auth: z.object({ type: z.literal("runtime") }).optional(),
   audience: z.string().optional(),
   allowTools: z.array(z.string()).optional(),
+  denyTools: z.array(z.string()).optional(),
 });
 
 const queueConfigSchema = z.object({

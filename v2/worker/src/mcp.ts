@@ -156,6 +156,7 @@ export async function discoverMcpTools(
             inputSchema?: Record<string, unknown>;
           };
           if (!t.name || (server.allowTools && !server.allowTools.includes(t.name))) continue;
+          if (server.denyTools?.includes(t.name)) continue;
           const qualifiedName = `${server.name}__${t.name}`;
           discovered.push({
             qualifiedName,

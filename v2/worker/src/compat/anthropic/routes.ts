@@ -35,7 +35,7 @@ import { assertSafeWebhookUrl } from "../../lib/webhook-url.ts";
 import { CamelFsClient, vmPrewarmEnabled } from "../../camelfs.ts";
 import { DEFAULT_MODEL_ID, hasKnownModelPrice, modelImageInput, warmOpenRouterPrice } from "../../pi/models.ts";
 import { getTenantStub } from "../../tenant-do.ts";
-import { ApiError, type AgentUpsertInput, type AuthContext, type Env, type RunFile, type RunRecord } from "../../types.ts";
+import { ApiError, type AgentUpsertInput, type AuthContext, type Env, type McpServerSpec, type RunFile, type RunRecord } from "../../types.ts";
 import {
   hostMatches,
   MAX_ALLOWED_HOSTS,
@@ -132,6 +132,51 @@ interface SessionDoc extends Json {
   /** 2: `agent.message` ids use the `prev` scheme (sessions created since previews); absent: `seq`. */
   ids?: number;
   resources?: SessionResource[];
+  /**
+   * `SESSION_POLICY` (2): the camelRun agent's MCP rules follow Managed Agents (an `always_ask` default covers every
+   * tool but its `always_allow` exceptions; a disabled tool is not registered). Absent: created before, repaired on
+   * the next event if its toolsets need it (`repairSessionPolicy`).
+   */
+  policy?: number;
+}
+
+const SESSION_POLICY = 2;
+
+/** Whether a session created before `SESSION_POLICY` 2 runs looser MCP rules than its toolsets say. */
+function mcpPolicyNeedsRepair(agent: Json): boolean {
+  return ((agent.tools as Json[]) ?? []).some((t) => {
+    if (t.type !== "mcp_toolset") return false;
+    const def = (t.default_config ?? {}) as Json;
+    const configs = (t.configs as Json[]) ?? [];
+    const policyOf = (c: Json) => (c.permission_policy as Json | undefined)?.type;
+    const askWithExceptions = policyOf(def) === "always_ask" && configs.some((c) => c.enabled && policyOf(c) === "always_allow");
+    const disabledUnderEnabled = def.enabled !== false && configs.some((c) => c.enabled === false);
+    return askWithExceptions || disabledUnderEnabled;
+  });
+}
+
+/**
+ * Before a session created under the old MCP mapping takes another event, give its camelRun agent the corrected
+ * approval list and MCP deny lists. A security repair, not a caller's change: it is applied on the agent's object
+ * directly, so a run-scoped key can still send events. MCP servers keep whatever else they carry (headers added
+ * through /v2); approval entries added through /v2 are kept.
+ */
+async function repairSessionPolicy(cma: Cma, doc: SessionDoc): Promise<void> {
+  if (doc.policy === SESSION_POLICY || !mcpPolicyNeedsRepair(doc.session.agent as Json)) return;
+  const cfg = camelConfigFor(doc.session.agent as Json, { model: { anthropicDirect: true } });
+  const stub = getAgentStub(cma.env, doc.camelAgentId);
+  const current = await stub.getState();
+  if (current.tenantId !== cma.auth.tenantId || current.key !== doc.camelKey) throw notFound("Session", doc.session.id as string);
+  const deny = new Map((cfg.mcpServers ?? []).map((m) => [m.name, m.denyTools]));
+  const mcpServers = (current.mcpServers ?? []).map((m) => {
+    const d = deny.get(m.name);
+    return d ? { ...m, denyTools: d } : m;
+  });
+  const approvalRequired = [...new Set([...(cfg.approvalRequired ?? []), ...(current.approvalRequired ?? []).filter((e) => !e.startsWith("!"))])];
+  await stub.initAgent({ id: doc.camelAgentId, tenantId: cma.auth.tenantId, key: doc.camelKey, approvalRequired, mcpServers });
+  console.log({ message: "anthropic compat session policy repaired", request_id: cma.requestId, session_id: doc.session.id });
+  doc.policy = SESSION_POLICY;
+  await saveSession(cma, doc);
 }
 
 function messageIdsOf(doc: SessionDoc): MessageIdScheme {
@@ -853,6 +898,7 @@ async function sendEvents(cma: Cma, doc: SessionDoc, events: unknown, runIds: st
 async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, runIds: string[], takePrepared: () => PreparedEvent | undefined, timing?: ServerTiming): Promise<Json[]> {
   if (!Array.isArray(events) || events.length === 0) throw invalid("events must be a non-empty array");
   if (events.length > MAX_EVENTS_PER_SEND) throw invalid(`At most ${MAX_EVENTS_PER_SEND} events per request`);
+  await repairSessionPolicy(cma, doc);
   const out: Json[] = [];
   const key = encodeURIComponent(doc.camelKey);
   let logChanged = false;
@@ -1745,6 +1791,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       logged: [],
       ids: 2,
       resources: [],
+      policy: SESSION_POLICY,
     };
     // `PUT /v2/agents/:key` without its HTTP pass: the same validation and authorization, with the session document
     // written in the transaction that indexes the agent, then the agent's own object configured.
@@ -2038,7 +2085,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
         if (messages.length > 0) {
           await v2(cma, "POST", `/v2/agents/${encodeURIComponent(camelKey)}/import-history`, { messages });
         }
-        await saveSession(cma, { session, camelKey, camelAgentId: created.id, logged: [], ids: 2 });
+        await saveSession(cma, { session, camelKey, camelAgentId: created.id, logged: [], ids: 2, policy: SESSION_POLICY });
         return written;
       },
       exists: async (kind, id) => Boolean(await cma.tenant.compatGet(kind === "agent" ? NS_AGENT : kind === "environment" ? NS_ENV : NS_SESSION, id)),

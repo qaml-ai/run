@@ -215,8 +215,7 @@ function failSafeTools(raw: Json[], drops: Drop[]): Json[] {
 
 /**
  * How an imported (sanitized) agent's tools behave in camelRun compared with Managed Agents: what is honoured as
- * configured, what changes (MCP per-tool exceptions), what is not applied, and
- * what was dropped.
+ * configured, what changes, what is not applied, and what was dropped.
  */
 export function toolDifferences(subject: string, agent: Json, drops: Drop[]): ToolDifference[] {
   const out: ToolDifference[] = drops.map((d) => ({ subject, kind: d.kind, status: "dropped", detail: d.detail, docs: DOCS.tools }));
@@ -248,24 +247,20 @@ export function toolDifferences(subject: string, agent: Json, drops: Drop[]): To
       const server = String(t.mcp_server_name);
       const def = (t.default_config as Json | undefined) ?? {};
       const configs = (t.configs as Json[]) ?? [];
-      if (policyOf(def) === "always_ask") {
-        const exceptions = configs.filter((c) => policyOf(c) !== "always_ask").map((c) => c.name as string);
-        if (exceptions.length === 0) {
-          out.push({ subject, kind: "permission", status: "honoured", detail: `MCP server ${server}: always_ask on every tool` });
-        } else {
-          const asked = configs.filter((c) => policyOf(c) === "always_ask").map((c) => c.name as string);
-          out.push({
-            subject,
-            kind: "permission",
-            status: "changed",
-            detail:
-              `MCP server ${server}: always_ask by default with exceptions (${exceptions.join(", ")}); camelRun asks only before ` +
-              `the tools listed as always_ask (${asked.join(", ") || "none"}), so its other tools run without asking`,
-            next_step: `List every tool of ${server} that must ask in its mcp_toolset configs with always_ask`,
-            docs: DOCS.tools,
-          });
-        }
-      }
+      // MCP toolsets default to always_ask; a configs entry overrides it for that one tool, and every other tool
+      // (including ones the server adds later) keeps the default. camelRun applies the same rule.
+      const defPolicy = ((def.permission_policy as Json | undefined)?.type as string | undefined) ?? "always_ask";
+      const mcpPolicyOf = (c: Json) => ((c.permission_policy as Json | undefined)?.type as string | undefined) ?? defPolicy;
+      const exceptions = configs.filter((c) => mcpPolicyOf(c) !== defPolicy).map((c) => c.name as string);
+      const detail =
+        defPolicy === "always_ask"
+          ? exceptions.length === 0
+            ? `MCP server ${server}: always_ask on every tool`
+            : `MCP server ${server}: always_ask on every tool except ${exceptions.join(", ")} (always_allow), including tools the server adds later`
+          : exceptions.length === 0
+            ? `MCP server ${server}: always_allow on every tool`
+            : `MCP server ${server}: always_ask for ${exceptions.join(", ")}; its other tools run without asking, as at Anthropic`;
+      out.push({ subject, kind: "permission", status: "honoured", detail });
     } else if (t.type === "custom") {
       out.push({ subject, kind: "custom_tool", status: "honoured", detail: `custom tool ${String(t.name)} runs in your code, as at Anthropic` });
     }

@@ -246,7 +246,10 @@ export interface McpServerSpec {
   headers?: Record<string, string>;
   auth?: { type: "runtime" };
   audience?: string;
+  /** When set, only these remote tool names are registered. */
   allowTools?: string[];
+  /** Remote tool names never registered (applied after `allowTools`); every other tool the server reports is. */
+  denyTools?: string[];
   deferred?: boolean;
 }
 

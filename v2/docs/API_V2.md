@@ -207,7 +207,9 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     (unrestricted).
   - `approvalRequired: string[]` (up to 256) names tools that wait for an approval input before they run: builtins
     (`web_fetch`, `bash`, `write`), custom tools, or MCP tools as `server__tool`. A trailing `*` matches a prefix
-    (`docs__*` is a whole MCP server). It is the same `beforeTool` gate as a custom tool's `requiresApproval`, with
+    (`docs__*` is a whole MCP server); `!name` exempts one exact tool from a `*` entry (`["docs__*", "!docs__search"]`
+    asks for every `docs` tool but `search`, including tools the server adds later). An exact entry always asks, even
+    when the same name is exempted. It is the same `beforeTool` gate as a custom tool's `requiresApproval`, with
     its deadline memoized at the first gate. `GET /v2/agents/:idOrKey` returns it.
   - A custom tool with `client: true` and no `url` is run by the caller. When no WebSocket client registered it, the
     call parks on a pending `question` input whose `prompt` is `{ clientTool: true, tool, args }`. The run reads
