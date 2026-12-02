@@ -43,9 +43,9 @@ const disconnected: Channel = { ...telegram, id: "ch_revoked", name: "Revoked bo
 const cantReply: Channel = { ...legacy, id: "ch_silent", kind: "slack", name: "Silent webhook" };
 const listed = [telegram, slack, email, legacy, disconnected, cantReply];
 
-type Options = { created?: Channel; routes?: Record<string, () => unknown> };
+type Options = { channels?: Channel[]; created?: Channel; routes?: Record<string, () => unknown> };
 
-function renderChannels({ created, routes = {} }: Options = {}) {
+function renderChannels({ channels = listed, created, routes = {} }: Options = {}) {
   const requests: { method: string; path: string; body: unknown }[] = [];
   vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit = {}) => {
     const method = init.method ?? "GET";
@@ -53,11 +53,13 @@ function renderChannels({ created, routes = {} }: Options = {}) {
     if (method !== "GET") requests.push({ method, path, body });
     const answer = routes[`${method} ${path}`];
     if (answer) return json(answer());
-    if (path === channelsPath && method === "GET") return json({ channels: listed });
+    if (path === channelsPath && method === "GET") return json({ channels });
     if (path === "/console/v2/definitions") return json({ definitions: [{ slug: "support", config: {}, createdAt: 1, updatedAt: 1 }] });
     if (path === "/console/v2/agents") return json({ agents: [] });
     if (created && path === channelsPath && method === "POST") return json(created, 201);
     if (created && path === `${channelsPath}/${created.id}` && method === "GET") return json(created);
+    const channel = channels.find(item => path === `${channelsPath}/${item.id}`);
+    if (channel && method === "GET") return json(channel);
     if (path === `${channelsPath}/${legacy.id}` && method === "DELETE") return json({ deleted: true });
     throw new Error(`Unexpected ${method} ${path}`);
   }));
@@ -134,6 +136,19 @@ it("creates an owner-only Telegram channel and shows when its pairing code is us
   expect(sheet.getByText("pair PAIR42")).toBeTruthy();
   expect(sheet.getByText("Waiting for you to send the code…")).toBeTruthy();
   expect(read).toHaveBeenCalledTimes(1);
+  const hidden = vi.spyOn(document, "hidden", "get");
+  try {
+    hidden.mockReturnValue(true);
+    fireEvent(document, new Event("visibilitychange"));
+    const readsWhenHidden = read.mock.calls.length;
+    await act(() => vi.advanceTimersByTimeAsync(6000));
+    expect(read).toHaveBeenCalledTimes(readsWhenHidden);
+
+    hidden.mockReturnValue(false);
+    fireEvent(document, new Event("visibilitychange"));
+  } finally {
+    hidden.mockRestore();
+  }
   summary = { ...summary, pairing: null, paired: true, owner: "42" };
   await act(() => vi.advanceTimersByTimeAsync(3000));
   expect(sheet.getByText("Paired with your Telegram account. It's ready.")).toBeTruthy();
@@ -144,6 +159,41 @@ it("creates an owner-only Telegram channel and shows when its pairing code is us
     path: "/console/v2/channels",
     body: { kind: "telegram", name: "Helper", scope: "thread", access: { mode: "owner" }, credentials: { botToken: "123456789:AAbbccdd" } },
   }]);
+});
+
+it("closes the Add sheet, stops polling and restores focus after deleting the bot it just made", async () => {
+  const created: Channel = { ...telegram, id: "ch_new", name: "Helper", access: { mode: "owner", allow: [], approvers: [] } };
+  const path = `${channelsPath}/${created.id}`;
+  let channels = [telegram];
+  const read = vi.fn(() => created);
+  const { requests, create } = await openTelegramForm({ routes: {
+    [`GET ${channelsPath}`]: () => ({ channels }),
+    [`POST ${channelsPath}`]: () => {
+      channels = [telegram, created];
+      return { ...created, pairingCode: "NEW42", pairingExpiresAt: Date.now() + 600_000 };
+    },
+    [`GET ${path}`]: read,
+    [`DELETE ${path}`]: () => {
+      channels = [telegram];
+      return { deleted: true };
+    },
+  } });
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "requestAnimationFrame", "cancelAnimationFrame"] });
+  fireEvent.click(create);
+  const sheet = within(await screen.findByRole("dialog", { name: created.name }));
+  expect(await sheet.findByText("pair NEW42")).toBeTruthy();
+  await act(() => vi.advanceTimersToNextFrame());
+  fireEvent.click(sheet.getByRole("button", { name: "More actions for Helper" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: /^Delete channel/ }));
+  const confirm = within(await screen.findByRole("alertdialog", { name: "Delete Helper?" }));
+  const readsBeforeDelete = read.mock.calls.length;
+  fireEvent.click(confirm.getByRole("button", { name: "Delete channel" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(requests.at(-1)).toEqual({ method: "DELETE", path, body: undefined });
+  const add = screen.getByRole("button", { name: "Add channel" });
+  await act(() => vi.advanceTimersByTimeAsync(6000));
+  expect(document.activeElement).toBe(add);
+  expect(read).toHaveBeenCalledTimes(readsBeforeDelete);
 });
 
 it("requires the confirm checkbox before sending access mode anyone", async () => {
@@ -209,6 +259,20 @@ it("folds the kind cards into a summary and lets the user change kinds", async (
   expect(sheet.getByLabelText(/^Address/)).toBeTruthy();
 });
 
+it("shows the Slack setup steps below the folded kind and updates them with access", async () => {
+  renderChannels();
+  fireEvent.click(await screen.findByRole("button", { name: "Add channel" }));
+  const sheet = within(await screen.findByRole("dialog", { name: "Add channel" }));
+  fireEvent.click(sheet.getByRole("radio", { name: /^Slack/ }));
+  const change = sheet.getByRole("button", { name: "Change" });
+  const folded = within(change.closest<HTMLElement>('[data-slot="collapsible-content"]')!);
+  const four = folded.getByText("Four steps after you add it: create the Slack app from our link, paste its bot token and signing secret, pair with it from Slack, then invite it to a channel.");
+  expect(change.compareDocumentPosition(four) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  fireEvent.click(sheet.getByRole("button", { name: "Workspace" }));
+  expect(folded.getByText("Three steps after you add it: create the Slack app from our link, paste its bot token and signing secret, then invite it to a channel.")).toBeTruthy();
+  expect(folded.queryByText(/^Four steps/)).toBeNull();
+});
+
 it("blocks a duplicate name in Add channel even when the case differs", async () => {
   const { requests, sheet, create } = await openTelegramForm();
   const name = sheet.getByRole("textbox", { name: "Name" });
@@ -237,6 +301,65 @@ it("blocks another channel's name in Edit and accepts its own name with new casi
   fireEvent.click(sheet.getByRole("button", { name: "Save changes" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(requests).toEqual([{ method: "PATCH", path, body: { name: "SUPPORT BOT" } }]);
+});
+
+it("clears the previous allowlist when Edit switches a channel to Only me", async () => {
+  const channel: Channel = { ...telegram, access: { ...telegram.access!, mode: "allowlist", allow: ["@alice"] } };
+  const path = `${channelsPath}/${channel.id}`;
+  const requests = renderChannels({ channels: [channel], routes: { [`PATCH ${path}`]: () => telegram } });
+  fireEvent.click(await screen.findByRole("button", { name: "Actions for Support bot" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Edit" }));
+  const form = within(await screen.findByRole("dialog", { name: "Edit Support bot" }));
+  expect(form.getByLabelText<HTMLTextAreaElement>("Allowlist").value).toBe("@alice");
+  fireEvent.click(form.getByRole("button", { name: "Only me" }));
+  expect(form.getByText(/Saving removes the person on its list \(@alice\)\./)).toBeTruthy();
+  fireEvent.click(form.getByRole("button", { name: "Save changes" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(requests).toEqual([{ method: "PATCH", path, body: { access: { mode: "owner", allow: [] } } }]);
+});
+
+it("shows who still has access to an Only me channel and clears that list on an unchanged save", async () => {
+  const channel: Channel = { ...telegram, access: { ...telegram.access!, allow: ["@alice", "77"] } };
+  const path = `${channelsPath}/${channel.id}`;
+  const requests = renderChannels({ channels: [channel], routes: { [`PATCH ${path}`]: () => telegram } });
+  const row = within(await screen.findByRole("row", { name: /Support bot/ }));
+  expect(row.getByRole("cell", { name: "Only me and 2 listed" })).toBeTruthy();
+  fireEvent.click(row.getByRole("button", { name: "Telegram: Support bot" }));
+  const sheet = within(await screen.findByRole("dialog", { name: channel.name }));
+  fireEvent.click(sheet.getByRole("button", { name: "Details" }));
+  expect(sheet.getByText("Only me and 2 listed")).toBeTruthy();
+  expect(sheet.getByText("@alice, 77")).toBeTruthy();
+  fireEvent.click(sheet.getByRole("button", { name: "Edit" }));
+  const form = within(await screen.findByRole("dialog", { name: "Edit Support bot" }));
+  expect(form.getByText(/Saving removes the 2 people on its list \(@alice, 77\)\./)).toBeTruthy();
+  fireEvent.click(form.getByRole("button", { name: "Save changes" }));
+  expect(await screen.findByText("Saved.")).toBeTruthy();
+  expect(requests).toEqual([{ method: "PATCH", path, body: { access: { mode: "owner", allow: [] } } }]);
+});
+
+it("keeps the pairing code from saving a new bot token on a disabled Only me channel", async () => {
+  const off: Channel = { ...telegram, status: "disabled", access: { mode: "owner", allow: [], approvers: [] } };
+  const path = `${channelsPath}/${off.id}`;
+  let current = off;
+  const requests = renderChannels({ channels: [off], routes: {
+    [`GET ${path}`]: () => current,
+    [`PATCH ${path}`]: () => {
+      current = { ...off, status: "active" };
+      return { ...current, pairingCode: "SAVED42", pairingExpiresAt: Date.now() + 600_000 };
+    },
+  } });
+  fireEvent.click(await screen.findByRole("button", { name: "Telegram: Support bot" }));
+  const sheet = within(await screen.findByRole("dialog", { name: off.name }));
+  expect(sheet.getByText("It's off")).toBeTruthy();
+  fireEvent.click(sheet.getByRole("button", { name: "Edit" }));
+  const form = within(await screen.findByRole("dialog", { name: "Edit Support bot" }));
+  fireEvent.click(form.getByRole("button", { name: /^Advanced/ }));
+  fireEvent.change(form.getByLabelText(/^New bot token/), { target: { value: "123456789:AAnewtoken" } });
+  fireEvent.click(form.getByRole("button", { name: "Save changes" }));
+  const saved = within(await screen.findByRole("dialog", { name: off.name }));
+  const pairing = within(await saved.findByLabelText("Pairing code"));
+  expect(pairing.getByText("pair SAVED42")).toBeTruthy();
+  expect(requests).toEqual([{ method: "PATCH", path, body: { credentials: { botToken: "123456789:AAnewtoken" } } }]);
 });
 
 it("keeps an unexpired pairing code when reopening the sheet", async () => {
@@ -278,13 +401,17 @@ it("forgets the held pairing code when an unpaired bot is turned off", async () 
       return current;
     },
   } });
-  fireEvent.click(await screen.findByRole("button", { name: "Telegram: Support bot" }));
-  const sheet = within(await screen.findByRole("dialog", { name: channel.name }));
-  fireEvent.click(sheet.getByRole("button", { name: "Pair" }));
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: "Telegram: Support bot" }));
+  const dialog = await screen.findByRole("dialog", { name: channel.name });
+  const sheet = within(dialog);
+  await waitFor(() => expect(dialog.contains(document.activeElement)).toBe(true));
+  await user.click(sheet.getByRole("button", { name: "Pair" }));
   expect(await sheet.findByText("pair PAIR42")).toBeTruthy();
-  fireEvent.click(sheet.getByRole("button", { name: "More actions for Support bot" }));
-  fireEvent.click(await screen.findByRole("menuitem", { name: /^Turn off/ }));
-  fireEvent.click(await sheet.findByRole("button", { name: "Turn on" }));
+  await waitFor(() => expect(document.activeElement).toBe(sheet.getByLabelText("Pairing code")));
+  await user.click(sheet.getByRole("button", { name: "More actions for Support bot" }));
+  await user.click(await screen.findByRole("menuitem", { name: /^Turn off/ }));
+  await user.click(await sheet.findByRole("button", { name: "Turn on" }));
   expect(await sheet.findByText("Turned on. Pair with it, and it answers you.")).toBeTruthy();
   expect(sheet.queryByText("pair PAIR42")).toBeNull();
   expect(sheet.getByRole("button", { name: "Pair" })).toBeTruthy();
