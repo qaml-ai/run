@@ -306,7 +306,7 @@ describe("overview & usage v2", () => {
     const researchBot = agentsTable.getByRole("row", { name: /research-bot/ });
     expect(within(researchBot).getByText("Running")).toBeTruthy();
     // An idle agent's status is muted text, never a blank cell.
-    expect(within(agentsTable.getByRole("row", { name: /helper/ })).getByText("Not running")).toBeTruthy();
+    expect(within(agentsTable.getByRole("row", { name: /helper/ })).getByText("Idle")).toBeTruthy();
     expect(agentsTable.getByRole("columnheader", { name: "Last run" }).className).toContain("text-right");
     expect(screen.getByRole("link", { name: "All agents" }).getAttribute("href")).toBe("/console/agents");
     expect(screen.queryByText("$42.50")).toBeNull();

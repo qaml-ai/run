@@ -458,7 +458,7 @@ function ChannelRow({ channel, agents, onShow }: { channel: Channel; agents: Age
       </TableCell>
       {/* The same cells as an agent's row, so the columns line up at every width. */}
       <TableCell className="max-sm:hidden">
-        <Status status={agents.some(agent => agent.latestRun) ? STATUS.idle : STATUS.notRunning} />
+        <Status status={STATUS.idle} />
       </TableCell>
       <TableCell className="text-muted-foreground hidden font-mono text-xs lg:table-cell">
         {models.length === 1 ? <AgentModel agent={agents[0]} /> : <EmptyCell label="Several models" />}
