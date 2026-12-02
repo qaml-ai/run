@@ -4,6 +4,7 @@ import { abuseMeteredBucket } from "../abuse-storage.ts";
 import { isSuspensionEnforced, suspensionError } from "../abuse-controls.ts";
 import { randomId } from "../crypto.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
+import { usesBaseSnapshot } from "./base-snapshot.ts";
 import { ApiError, type Env, type RpcStub } from "../types.ts";
 import type {
   CamelFsCommitInfo,
@@ -281,9 +282,11 @@ function logVmBoot(
   totalMs: number,
   /** The kind of boot; absent for a reuse of a running VM, which logs but writes no point. */
   kind?: "cold" | "limited" | "environment",
+  /** What the container started from (`blob6` of the point): image, base_snapshot or environment. */
+  bootFrom?: VmBootFrom,
 ): void {
   const { vmId } = boot;
-  console.log(JSON.stringify({ event: "camelfs_vm_boot", vmId, reused: !kind, ...(kind ? { kind } : {}), ...marks, totalMs }));
+  console.log(JSON.stringify({ event: "camelfs_vm_boot", vmId, reused: !kind, ...(kind ? { kind } : {}), ...(bootFrom ? { bootFrom } : {}), ...marks, totalMs }));
   if (!kind) return;
   recordCamelRunAnalytics(env, {
     event: "vm_boot",
@@ -291,8 +294,31 @@ function logVmBoot(
     agentId: boot.holder,
     runId: vmId,
     status: kind,
+    ...(bootFrom ? { model: bootFrom } : {}),
     durationMs: totalMs,
     phaseMs: VM_BOOT_PHASES.map((name) => marks[name] ?? 0),
+  });
+}
+
+type VmBootFrom = "image" | "base_snapshot" | "environment";
+
+/**
+ * A boot that failed (its container did not start or mount): a `vm_boot` point with status `failed`, the error's code
+ * (`blob7`) and what it started from (`blob6`), so boot failure rates compare across `CAMELFS_BASE` modes.
+ */
+function logVmBootFailed(env: Env, boot: { vmId: string; tenantId: string; holder: string }, totalMs: number, bootFrom: VmBootFrom, err: unknown): void {
+  const code = err instanceof ApiError ? err.code : "error";
+  console.warn(JSON.stringify({ event: "camelfs_vm_boot_failed", vmId: boot.vmId, bootFrom, code, totalMs }));
+  recordCamelRunAnalytics(env, {
+    event: "vm_boot",
+    tenantId: boot.tenantId,
+    agentId: boot.holder,
+    runId: boot.vmId,
+    status: "failed",
+    model: bootFrom,
+    errorCode: code,
+    errorSummary: err instanceof Error ? err.message : String(err),
+    durationMs: totalMs,
   });
 }
 
@@ -2166,6 +2192,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const tree = await this.getTreeFast(lease.tree);
     marks.leaseMs = Date.now() - parallelAt;
     const kind = network ? "limited" : environment ? "environment" : "cold";
+    const bootFrom: VmBootFrom = environment ? "environment" : usesBaseSnapshot(this.env) ? "base_snapshot" : "image";
     const vmId = encodeVmId(meta.lineage);
     const starting = timed("containerStartMs", () => prestartContainer(this.env, vmId, network, environment));
     const admitting = timed("admitVmMs", () => getTenantStub(this.env, meta.tenant_id).admitAbuseVm(vmId, meta.lineage));
@@ -2179,6 +2206,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (started.status === "fulfilled" && started.value) {
       marks.containerHopMs = started.value.hopMs;
       marks.containerInitMs = started.value.initMs;
+      // CAMELFS_BASE=snapshot: resolving the base (0 from the isolate cache; a build in progress is waited for).
+      if (started.value.baseWaitMs !== undefined) marks.baseWaitMs = started.value.baseWaitMs;
     }
     if (admitted.status === "rejected" || started.status === "rejected") {
       // A started container is billed until destroyed: destroy it.
@@ -2192,6 +2221,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       }
       await this.leaseRef({ ref: refName, holder, release: true, expectedEpoch: lease.epoch }).catch(() => {});
       // The admission's refusal says why a VM may not start; report it before a start failure.
+      if (started.status === "rejected") logVmBootFailed(this.env, { vmId, tenantId: meta.tenant_id, holder }, Date.now() - requestedAt, bootFrom, started.reason);
       for (const r of [admitted, started]) if (r.status === "rejected") throw r.reason;
     }
 
@@ -2232,6 +2262,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         console.error("camelfs: failed mount destruction pending",{vmId});
       }
       await this.leaseRef({ ref: refName, holder, release: true, expectedEpoch: lease.epoch }).catch(() => {});
+      logVmBootFailed(this.env, { vmId, tenantId: meta.tenant_id, holder }, Date.now() - requestedAt, bootFrom, err);
       throw err;
     }
 
@@ -2256,7 +2287,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       envKey,
     );
     await this.scheduleReapAlarm();
-    logVmBoot(this.env, { vmId, tenantId: meta.tenant_id, holder }, marks, Date.now() - requestedAt, kind);
+    logVmBoot(this.env, { vmId, tenantId: meta.tenant_id, holder }, marks, Date.now() - requestedAt, kind, bootFrom);
 
     return {
       vmId,

@@ -149,3 +149,20 @@ func TestProbeCommands(t *testing.T) {
 		t.Fatal("no arguments were taken for a probe")
 	}
 }
+
+func TestExecutableDigest(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bin")
+	if err := os.WriteFile(path, []byte("abc"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, err := executableDigest(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"; got != want {
+		t.Fatalf("digest %s, want %s", got, want)
+	}
+	if handled, code := runProbeCommand([]string{"digest"}); !handled || code != 0 {
+		t.Fatal("digest probe failed")
+	}
+}

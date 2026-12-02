@@ -501,6 +501,69 @@
       "note": "Cloudflare Containers instance type for workspaces"
     },
     {
+      "name": "CAMELFS_BASE",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "workspaces",
+      "default": "image",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "image (our container image) or snapshot (a container snapshot of Cloudflare's stock cloudflare/debian-trixie image with our daemon and tools: faster first boots). snapshot needs CAMELFS_BASE_BUCKET, the two Workflow bindings and the cron trigger; anything else is refused"
+    },
+    {
+      "name": "CAMELFS_BASE_BUCKET",
+      "kind": "binding",
+      "binding": "r2",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "workspaces",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "R2 written only by the deploy: the base snapshot's daemon and tools tarball by sha256 (CAMELFS_BASE=snapshot)"
+    },
+    {
+      "name": "CAMELFS_BASE_WORKFLOW",
+      "kind": "binding",
+      "binding": "workflow",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "workspaces",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "Workflow CamelfsBaseWorkflow: builds the base snapshot (CAMELFS_BASE=snapshot only)"
+    },
+    {
+      "name": "CAMELFS_ENV_WORKFLOW",
+      "kind": "binding",
+      "binding": "workflow",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "workspaces",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
+      "note": "Workflow CamelfsEnvironmentWorkflow: builds sandbox environments on the base snapshot (CAMELFS_BASE=snapshot only)"
+    },
+    {
+      "name": "CAMELFS_BASE_TEST_HOOKS",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "test-only",
+      "feature": "workspaces",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "true: the admin route may point the base snapshot at a missing id to test the canary (pilot only; never in production)"
+    },
+    {
       "name": "CAMELFS_VM_IDLE_TIMEOUT_S",
       "kind": "var",
       "workers": [

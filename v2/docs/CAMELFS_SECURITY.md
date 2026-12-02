@@ -112,6 +112,38 @@ processes lack raw-socket/network-admin capabilities. Kernel vulnerabilities and
 resource exhaustion remain outside this fix. Do not grant tenant processes root
 or additional capabilities.
 
+## Base snapshot (CAMELFS_BASE=snapshot)
+
+`CAMELFS_BASE=snapshot` boots containers from a snapshot of Cloudflare's stock image with our daemon installed
+(`COLD_BOOT.md`, Base snapshot). Everything above holds unchanged at serve time: the restored snapshot's command is the
+same daemon (`DAEMON_ENTRYPOINT`), it is the only program from the snapshot that runs as root, it refuses
+`/etc/ld.so.preload`, runs tenant programs at UID/GID 1000 with `no_new_privs`, and every hop echoes the policy it
+applied (`lib/sandbox-policy.ts`). A VM's container also echoes the base it was bound to (`baseKey`); a missing or
+different echo is `503 sandbox_base_unconfirmed`, and a snapshot-mode container bound without a base refuses to start
+rather than boot the image (`sandbox_base_unbound`).
+
+What the snapshot contains is platform-owned and verified four times:
+
+- **Built from pinned sources**: the daemon reproducibly from this repository, the tools as Debian packages pinned by
+  sha256 and the Node.js release pinned by sha256 (`camelfsd/base/`). CI checks the daemon's digest
+  (`check-daemon`); the deploy rebuilds both and stops unless they match `worker/src/camelfs/base-manifest.ts`.
+- **Stored where tenants cannot write**: `CAMELFS_BASE_BUCKET`, a bucket of its own that only the deploy writes, keyed
+  by digest. Tenant blobs live in `CAMELFS_BUCKET`, which this path never reads.
+- **Checked by the Worker** while it streams them to the build (`CamelfsBaseArtifactGateway`): wrong size is refused,
+  wrong bytes end the stream with an error. The gateway is reachable only from a builder container (it is the one host
+  intercepted for it); a tenant container has no route to it.
+- **Checked in the container** before use, by the fetch itself and again by `sha256sum`; after installing, the build
+  checks `id node` is 1000:1000, that `/etc/ld.so.preload` does not exist, and that `camelfs-cf-containerd digest` is
+  the compiled digest. Every new snapshot, and the hourly canary, restores it in a throwaway container and checks the
+  daemon's protocol (`/healthz`) and digest again.
+
+**The one change in who runs what as root**: the build runs the stock image's `sh`, `node`, `tar`, `apt` and `dpkg`
+(and our packages' maintainer scripts) as root, once per base, in a container with the internet off, no tenant code or
+data, and no route but the artifact gateway; it is destroyed after its snapshot. This is what `docker build` did for the
+image. The stock image itself is Cloudflare's (`cloudflare/debian-trixie`), which runs Cloudflare's own runtime anyway;
+each build records its fingerprint. The test hook `CAMELFS_BASE_TEST_HOOKS=true` (pilot only) can point the base at a
+missing snapshot id, nothing else.
+
 ## Validation
 
 Regression coverage includes credential-free mount payloads, the real Worker

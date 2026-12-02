@@ -21,6 +21,9 @@
     "STRIPE_MODE": "test",
     "CAMELFS_BACKEND": "cloudflare",
     "CAMELFS_CONTAINER_INSTANCE": "standard-1",
+    // The pilot verifies the snapshot base (v2/docs/COLD_BOOT.md#base-snapshot); the test hook may break it on purpose.
+    "CAMELFS_BASE": "snapshot",
+    "CAMELFS_BASE_TEST_HOOKS": "true",
     "DEFAULT_MODEL": "openrouter/meta/muse-ember"
   },
   "images": { "binding": "IMAGES" },
@@ -31,7 +34,10 @@
     { "binding": "OPS_DB", "database_name": "camelrun-v2-pilot-ops", "migrations_dir": "migrations/ops" }
   ],
   "workflows": [
-    { "binding": "OPS_ROLLUP_WORKFLOW", "name": "camelrun-v2-pilot-ops-rollup", "class_name": "OpsRollupWorkflow" }
+    { "binding": "OPS_ROLLUP_WORKFLOW", "name": "camelrun-v2-pilot-ops-rollup", "class_name": "OpsRollupWorkflow" },
+    // CAMELFS_BASE=snapshot builds (src/camelfs/snapshot-workflows.ts; v2/docs/COLD_BOOT.md#base-snapshot); unused with image.
+    { "binding": "CAMELFS_BASE_WORKFLOW", "name": "camelrun-v2-pilot-camelfs-base", "class_name": "CamelfsBaseWorkflow" },
+    { "binding": "CAMELFS_ENV_WORKFLOW", "name": "camelrun-v2-pilot-camelfs-env", "class_name": "CamelfsEnvironmentWorkflow" }
   ],
   "r2_buckets": [
     {
@@ -41,6 +47,10 @@
     {
       "binding": "CAMELFS_BUCKET",
       "bucket_name": "camelrun-v2-pilot-camelfs"
+    },
+    {
+      "binding": "CAMELFS_BASE_BUCKET",
+      "bucket_name": "camelrun-v2-pilot-camelfs-base"
     }
   ],
   "queues": {
@@ -129,6 +139,8 @@
     { "tag": "channels-v1", "new_sqlite_classes": ["ChannelDO"] }
   ],
   "account_id": "85bbd288051330fb51ee1c86031a299b",
+  // The base snapshot's canary and post-deploy build (src/camelfs/base-snapshot.ts).
+  "triggers": { "crons": ["*/15 * * * *"] },
   "workers_dev": false,
   "preview_urls": false,
   "routes": [

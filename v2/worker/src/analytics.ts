@@ -21,14 +21,23 @@ export type CamelRunAnalyticsEventName =
   | "event_dead_lettered"
   /** A money, abuse or delivery failure that must not depend on log sampling (critical-signal.ts): errorCode names it. */
   | "critical_signal"
-  /** A workspace VM boot (not a reuse): status cold, limited or environment; durationMs is the boot's total. */
+  /**
+   * A workspace VM boot (not a reuse): status cold, limited or environment, or failed (errorCode the error's code);
+   * durationMs is the boot's total; model (blob6) what the container started from: image, base_snapshot or environment.
+   */
   | "vm_boot"
   /** A Basin Pipelines send of the long-term copy failed (`ANALYTICS_PIPELINE`); errorSummary is the error. */
-  | "analytics_pipeline_failed";
+  | "analytics_pipeline_failed"
+  /**
+   * The camelFS base snapshot (camelfs/base-snapshot.ts): agentId `base:<phase>` (canary, build), status ok, rebuilt
+   * (a rebuild finished), restore_failed (a canary restore failed: a rebuild is queued) or failed; durationMs the phase's.
+   */
+  | "base_snapshot";
 
 export type CamelRunAnalyticsStatus =
   | "completed" | "failed" | "cancelled" | "error" | "quarantined" | "created"
-  | "cold" | "limited" | "environment" | "blocked";
+  | "cold" | "limited" | "environment" | "blocked"
+  | "ok" | "rebuilt" | "restore_failed";
 
 export interface CamelRunAnalyticsEvent {
   event: CamelRunAnalyticsEventName;
@@ -78,6 +87,7 @@ const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatu
   analytics_pipeline_failed: "error",
   event_dead_lettered: "error",
   critical_signal: "error",
+  base_snapshot: "ok",
 };
 
 /** Clip complete Unicode characters to a UTF-8 byte budget, including the 96-byte index limit. */

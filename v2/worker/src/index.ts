@@ -84,6 +84,8 @@ import {
 } from "./hosted-mcp.ts";
 import { runScheduledMonitoring } from "./canary.ts";
 import { runCustomerAttentionMonitor } from "./customer-health.ts";
+import { BASE_REGISTRY_NAME, baseKey, camelfsBaseMode, runBaseSnapshotTick } from "./camelfs/base-snapshot.ts";
+import { CAMELFS_BASE_MANIFEST } from "./camelfs/base-manifest.ts";
 import { deepHealth } from "./health-deep.ts";
 import { getAccountSettings, updateAccountSettings } from "./account-settings.ts";
 import { listV2Models } from "./models.ts";
@@ -164,6 +166,8 @@ import {
 import { isDeadLetterQueue, processDeadLetterBatch } from "./events-dlq.ts";
 
 export { TenantDO, AgentDO, VoiceCallDO, CamelfsLineageDO, CamelfsContainerDO, CamelfsBlobGateway, CamelfsEgressGateway };
+export { CamelfsBaseArtifactGateway } from "./camelfs/base-snapshot.ts";
+export { CamelfsBaseWorkflow, CamelfsEnvironmentWorkflow } from "./camelfs/snapshot-workflows.ts";
 export { ChannelDO } from "./channels/channel-do.ts";
 export { SignupGuardDO } from "./signup-guard-do.ts";
 export { OpsRollupWorkflow } from "./ops-rollup-workflow.ts";
@@ -238,6 +242,80 @@ app.get("/v2/internal/camelfs/lineages/:lineage/vms", async (c) => {
   const limit = Number(c.req.query("limit") ?? "") || undefined;
   const vms = await getCamelfsLineageStub(c.env, lineage).listVms({ limit });
   return c.json({ vms });
+});
+
+/**
+ * The base snapshot (CAMELFS_BASE=snapshot; camelfs/base-snapshot.ts), admin only: GET its state; POST `ensure`
+ * (build if missing), `canary` (test-restore now, rebuilding on failure), `rebuild` (a new generation now), or
+ * `test-invalidate` (point it at a missing snapshot; only with CAMELFS_BASE_TEST_HOOKS=true).
+ */
+/** The base routes' caller: the admin key, or (CAMELFS_BASE_TEST_HOOKS=true, the pilot only) any tenant key. */
+async function authorizeBaseAdmin(env: Env, request: Request): Promise<void> {
+  if (verifyAdminHeader(env, request)) return;
+  if (env.CAMELFS_BASE_TEST_HOOKS === "true") {
+    await authenticateRequest(env, request);
+    return;
+  }
+  throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
+}
+
+app.get("/v2/internal/camelfs/base", async (c) => {
+  await authorizeBaseAdmin(c.env, c.req.raw);
+  const key = await baseKey();
+  const mode = camelfsBaseMode(c.env);
+  const ns = c.env.CAMELFS_CONTAINER_DO;
+  const status = ns && !c.env.CAMELFS_CONTAINER_URL ? await ns.get(ns.idFromName(BASE_REGISTRY_NAME)).baseStatus({ key }) : null;
+  return c.json({ mode, key, manifest: CAMELFS_BASE_MANIFEST, status });
+});
+
+app.post("/v2/internal/camelfs/base/:action", async (c) => {
+  await authorizeBaseAdmin(c.env, c.req.raw);
+  if (camelfsBaseMode(c.env) !== "snapshot") throw new ApiError(409, "camelfs_base_image", "CAMELFS_BASE is image: there is no base snapshot");
+  const ns = c.env.CAMELFS_CONTAINER_DO;
+  if (!ns || c.env.CAMELFS_CONTAINER_URL) throw new ApiError(501, "camelfs_base_unsupported", "CAMELFS_BASE=snapshot needs the Cloudflare Containers backend");
+  const key = await baseKey();
+  const registry = ns.get(ns.idFromName(BASE_REGISTRY_NAME));
+  switch (c.req.param("action")) {
+    case "ensure": return c.json(await registry.baseEnsure({ key, reason: "admin" }));
+    case "rebuild": {
+      const body = (await c.req.json().catch(() => ({}))) as { variant?: string };
+      // `variant: "stock-node"` (test hooks only): a smaller snapshot keeping the stock image's Node.js.
+      const variant = body.variant === "stock-node" ? "stock-node" as const : undefined;
+      return c.json(await registry.baseEnsure({ key, reason: "admin_rebuild", force: true, ...(variant ? { variant } : {}) }));
+    }
+    case "canary": return c.json(await registry.baseCanary(key));
+    case "test-invalidate": return c.json(await registry.baseTestInvalidate({ key }));
+    case "bench-boot": {
+      // Test hook: one fresh container start (from the base snapshot, or from the image) to an authenticated /healthz.
+      if (c.env.CAMELFS_BASE_TEST_HOOKS !== "true") throw new ApiError(404, "not_found", "Not found");
+      const body = (await c.req.json().catch(() => ({}))) as { from?: string; readyTimeoutMs?: number; async?: boolean };
+      const from: "image" | "snapshot" = body.from === "image" ? "image" : "snapshot";
+      const status = from === "snapshot" ? await registry.baseStatus({ key }) : null;
+      if (from === "snapshot" && !status?.snapshotId) throw new ApiError(409, "base_not_ready", "The base snapshot is not ready");
+      const t0 = Date.now();
+      const benchId = crypto.randomUUID();
+      const bench = ns.get(ns.idFromName(`base-bench:${benchId}`));
+      const args = {
+        from, ...(status?.snapshotId ? { snapshotId: status.snapshotId } : {}),
+        ...(typeof body.readyTimeoutMs === "number" ? { readyTimeoutMs: body.readyTimeoutMs } : {}),
+      };
+      // `async`: start it and return its id; poll `bench-result` (a hung boot may outlast this request).
+      if (body.async) {
+        await bench.baseBenchStart(args);
+        return c.json({ benchId, from });
+      }
+      const out = await bench.baseBenchBoot(args);
+      return c.json({ ...(structuredClone(out) as Record<string, unknown>), from, workerMs: Date.now() - t0 });
+    }
+    case "bench-result": {
+      if (c.env.CAMELFS_BASE_TEST_HOOKS !== "true") throw new ApiError(404, "not_found", "Not found");
+      const body = (await c.req.json().catch(() => ({}))) as { benchId?: string };
+      if (!/^[0-9a-f-]{36}$/.test(body.benchId ?? "")) throw new ApiError(400, "invalid_request", "benchId is required");
+      const out = await ns.get(ns.idFromName(`base-bench:${body.benchId}`)).baseBenchResult();
+      return c.json(out ? (structuredClone(out) as Record<string, unknown>) : { pending: true });
+    }
+    default: throw new ApiError(404, "not_found", "Not found");
+  }
 });
 
 app.get("/v2/internal/camelfs/lineages/:lineage/storage", async (c) => {
@@ -3111,6 +3189,10 @@ export default {
         : undefined,
       // The ops rollup: this slot's Workflow, unless reports read live.
       scheduleOpsRollup(env, controller.scheduledTime),
+      // CAMELFS_BASE=snapshot: build a new key's base, and the hourly canary restore (camelfs/base-snapshot.ts).
+      runBaseSnapshotTick(env, controller.scheduledTime).catch((error: unknown) => {
+        console.error(JSON.stringify({ event: "camelfs_base_tick_failed", error: error instanceof Error ? error.message : String(error) }));
+      }),
     ]);
   },
 };

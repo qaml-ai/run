@@ -26,6 +26,8 @@
     "STRIPE_BILLING_URL": "https://run.camelai.com/console/billing",
     "CAMELFS_BACKEND": "cloudflare",
     "CAMELFS_CONTAINER_INSTANCE": "standard-1",
+    // image | snapshot (v2/docs/COLD_BOOT.md#base-snapshot). image until the snapshot base is verified.
+    "CAMELFS_BASE": "image",
     "DEFAULT_MODEL": "azure/gpt-6.1-terra",
     "TOOL_IDENTITY_ISSUER": "https://run.camelai.com/v2",
     "VOICE_PUBLIC_URL": "https://run.camelai.com",
@@ -64,7 +66,10 @@
     }
   ],
   "workflows": [
-    { "binding": "OPS_ROLLUP_WORKFLOW", "name": "camelrun-v2-prod-ops-rollup", "class_name": "OpsRollupWorkflow" }
+    { "binding": "OPS_ROLLUP_WORKFLOW", "name": "camelrun-v2-prod-ops-rollup", "class_name": "OpsRollupWorkflow" },
+    // CAMELFS_BASE=snapshot builds (src/camelfs/snapshot-workflows.ts; v2/docs/COLD_BOOT.md#base-snapshot); unused with image.
+    { "binding": "CAMELFS_BASE_WORKFLOW", "name": "camelrun-v2-prod-camelfs-base", "class_name": "CamelfsBaseWorkflow" },
+    { "binding": "CAMELFS_ENV_WORKFLOW", "name": "camelrun-v2-prod-camelfs-env", "class_name": "CamelfsEnvironmentWorkflow" }
   ],
   "r2_buckets": [
     {
@@ -74,6 +79,11 @@
     {
       "binding": "CAMELFS_BUCKET",
       "bucket_name": "camelrun-v2-prod-camelfs"
+    },
+    // The base snapshot's daemon and tools tarball, written only by the deploy (.github/workflows/deploy.yml).
+    {
+      "binding": "CAMELFS_BASE_BUCKET",
+      "bucket_name": "camelrun-v2-prod-camelfs-base"
     }
   ],
   "queues": {
