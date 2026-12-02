@@ -409,6 +409,20 @@ describe("rowAgentKey", () => {
     expect(await rowAgentKey({ ...channel, adapter: undefined }, row)).toBe(`ch_team_channel-1_a_b_${"x".repeat(60)}`);
   });
 
+  it("shows a forwarding confirmation with its address and numeric code only (#1420)", async () => {
+    const mail: Channel = { ...channel, adapter: "email", kind: "email" };
+    const detail = (fields: Record<string, unknown>) => JSON.stringify(fields);
+    const [real, empty, hostile] = activityRows(mail, [
+      event(1, "adapter", "forwarding_confirmation", { detail: detail({ provider: "gmail", address: "maya@gmail.com", code: "123456789" }) }),
+      event(2, "adapter", "forwarding_confirmation", { detail: detail({ provider: "gmail" }) }),
+      event(3, "adapter", "forwarding_confirmation", { detail: detail({ provider: "gmail", address: "<a href=x>", code: "https://evil.example" }) }),
+    ], []).reverse();
+    expect(real).toMatchObject({ kind: "forwarding", provider: "gmail", address: "maya@gmail.com", code: "123456789" });
+    expect(empty).toMatchObject({ kind: "forwarding", address: null, code: null });
+    expect(hostile).toMatchObject({ kind: "forwarding", address: null, code: null });
+    expect(await rowAgentKey(mail, real!)).toBeUndefined();
+  });
+
   it("leaves the key unknown for a missing conversation or a row without a run", async () => {
     const others: ActivityRow[] = rows([
       event(1, "inbound", "rejected"), event(2, "input", "answered", { eventId: "a" }),

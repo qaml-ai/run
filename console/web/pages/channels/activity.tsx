@@ -382,6 +382,7 @@ export function ActivityList({ channel, refresh, showUndelivered, onChanged }: {
       case "pairing": return "Pairing message";
       case "answer": return "Answer to the agent's question";
       case "settings": return settingsWords(channel, row);
+      case "forwarding": return row.address ? `Gmail asks to confirm forwarding from ${row.address}` : "Gmail asks to confirm forwarding";
     }
   }
 
@@ -406,6 +407,10 @@ export function ActivityList({ channel, refresh, showUndelivered, onChanged }: {
         return row.result === "answered" ? { word: <Word>Answered</Word> }
           : { word: <Word>Refused</Word>, reason: "Only the person who asked, the owner or an approver can answer." };
       case "settings": return { word: null };
+      case "forwarding":
+        return row.code
+          ? { word: <span className="text-foreground font-mono text-xs/5 tabular-nums select-all">Code: {row.code}</span>, reason: "Enter this code in Gmail's forwarding settings to finish. No agent saw this mail." }
+          : { word: <Word>No code</Word>, reason: "The confirmation mail had no code camelRun could read. No agent saw it. Ask Gmail to send it again." };
     }
   }
 
