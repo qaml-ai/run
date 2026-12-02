@@ -25,6 +25,7 @@ import {
   getVault,
   listCredentials,
   listVaults,
+  MAX_SESSION_VAULTS,
   parseBearerToken,
   parseMcpServerUrl,
   putVault,
@@ -269,15 +270,60 @@ export function registerVaultRoutes(
 
 // ---- Sessions ----
 
-/** A session document's vaults and what its MCP tools are bound to (no secret). */
+/**
+ * A session document's vaults and what its MCP tools are bound to (no secret). `ids` are all the vaults the session
+ * uses: its stored environment's (`environment_ids`, first) and then its own `vault_ids`.
+ */
 export interface SessionVaults {
   ids: string[];
   bound: Record<string, string>;
+  /** The vaults of the stored environment the session was created from (`environment_id`); kept on update. */
+  environment_ids?: string[];
 }
 
 /** `vault_ids` on a session create or update: active vaults of this tenant (404 for an unknown one). */
 export function sessionVaultIds(ctx: Ctx, raw: unknown): Promise<string[]> {
   return resolveSessionVaults(vaultScope(ctx), raw, "vault_ids");
+}
+
+/** OpenAI's limit of vaults on a stored environment (`POST /agents/environments`). */
+export const MAX_ENVIRONMENT_VAULTS = 10;
+
+/**
+ * `vault_ids` of `POST /agents/environments`: at most 10 (OpenAI's limit) active vaults of this tenant. An unknown
+ * id, or another tenant's (which this tenant cannot see), is a 404; an archived vault a 400.
+ */
+export async function environmentVaultIds(ctx: Ctx, raw: unknown): Promise<string[]> {
+  if (Array.isArray(raw) && new Set(raw).size > MAX_ENVIRONMENT_VAULTS) {
+    throw invalid(`\`vault_ids\` holds at most ${MAX_ENVIRONMENT_VAULTS} vaults on an environment.`, "vault_ids");
+  }
+  return resolveSessionVaults(vaultScope(ctx), raw, "vault_ids");
+}
+
+/**
+ * A session's vaults: its stored environment's (checked again now: one deleted or archived since the environment was
+ * created is a 404 or 400 naming `environment.environment_id`) and its own, without repeats, at most
+ * `MAX_SESSION_VAULTS` in all. Undefined when there are none.
+ */
+export async function combineSessionVaults(ctx: Ctx, inherited: string[], own: string[], checkInherited: boolean): Promise<SessionVaults | undefined> {
+  let envIds = inherited;
+  if (inherited.length > 0 && checkInherited) {
+    try {
+      envIds = await resolveSessionVaults(vaultScope(ctx), inherited, "environment.environment_id");
+    } catch (err) {
+      // A vault of the stored environment that is gone: OpenAI's 404, naming the environment.
+      if (err instanceof OpenAICompatError && err.status === 404) {
+        throw new OpenAICompatError(404, err.type, `${err.message} (a vault of the session's environment)`, err.code, "environment.environment_id");
+      }
+      throw err;
+    }
+  }
+  const ids = [...new Set([...envIds, ...own])];
+  if (ids.length > MAX_SESSION_VAULTS) {
+    throw invalid(`A session uses at most ${MAX_SESSION_VAULTS} vaults, its environment's (${envIds.length}) and its own included.`, "vault_ids");
+  }
+  if (ids.length === 0) return undefined;
+  return { ids, bound: {}, ...(envIds.length > 0 ? { environment_ids: envIds } : {}) };
 }
 
 function mcpTools(config: AgentConfigShape) {
@@ -306,7 +352,7 @@ export async function withVaultSecrets(
   const ids = doc.vaults?.ids ?? [];
   const s = vaultScope(ctx);
   const bound = await bindSessionCredentials(s, ids, tools, { rule: "unique", strict, param: "agent.tools" });
-  if (doc.vaults) doc.vaults = { ids, bound: bindingFingerprint(bound) };
+  if (doc.vaults) doc.vaults = { ...doc.vaults, ids, bound: bindingFingerprint(bound) };
   if (bound.size === 0) return secrets;
   const out: McpSecrets = { ...secrets };
   for (const [label, value] of await bearerHeaders(s, bound)) {

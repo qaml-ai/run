@@ -84,7 +84,7 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 | `GET/DELETE /agents/sessions/{id}/artifacts[/{id}]`, `…/content` | Partial | Files the session's turns changed. Downloads up to 25 MiB. Delete hides the artifact; the file stays in the repository |
 | `GET /agents/sessions/{id}/subagents[/{id}]`, `…/subagents/{id}/items`, `…/subagents/{id}/turns[/{id}[/items]]` | Supported | The session agent's delegated children (see Subagents and traces) |
 | `GET /agents/sessions/{id}/traces` | Supported | One OTLP JSON trace per root turn that ended, built from camelRun's run, history and child runs |
-| `POST/GET /agents/environments`, `GET /agents/environments/{id}` | Partial | `openai_hosted`, with `network` enforced (see Network policy). Usable as `environment_id`. `files` on a stored environment are 400 (pass them inline in the session's `environment`) |
+| `POST/GET /agents/environments`, `GET /agents/environments/{id}` | Partial | `openai_hosted`, with `network` enforced (see Network policy) and up to 10 `vault_ids` (see Vaults). Usable as `environment_id`. `files` on a stored environment are 400 (pass them inline in the session's `environment`) |
 | `/agents/environments/templates`, `/agents/environments/{id}/files` | Not supported | 400 |
 | `/agents/automations` (CRUD, pause, resume), `…/invocations` | Partial | `existing_session` and `new_session` targets (see Automations). A manual invocation delivers now. Scheduled fires of `existing_session` automations are not listed as invocations |
 | `POST/GET /files`, `GET/DELETE /files/{id}`, `GET /files/{id}/content` | Supported | Purposes `user_data`, `vision`, `assistants`; up to 20 MiB per file; `expires_after`. See Files API |
@@ -387,6 +387,14 @@ and `worker/src/compat/openai/vaults.ts`.
   session (camelRun's limit). An unknown vault in `vault_ids` is a `404` and nothing is created. Deleting a vault
   deletes its credentials. `status` and `metadata[key]` list filters work; there is no archive in this API, so every
   vault and credential is `active`.
+- **Stored environments.** `POST /agents/environments` takes up to 10 `vault_ids` (OpenAI's limit; 11 is a 400 on
+  `vault_ids`). Each must be an active vault of the tenant: an unknown id, or another tenant's, is a `404`, and no
+  environment is created. Every session created with that `environment_id` uses them, first, then its own
+  `vault_ids` (without repeats, at most 20 in all); the session's `vault_ids` lists both. A session update replaces
+  only the session's own vaults: `vault_ids: []` keeps the environment's. The environment's vaults are checked again
+  when each session is created: one deleted since is a `404` naming `environment.environment_id`, and no session is
+  created. The environment object does not list them (the SDK's `Environment` has no `vault_ids`). How OpenAI
+  combines an environment's vaults with a session's is not documented; this is camelRun's reading.
 - **When credentials take effect (camelRun's choice).** At session creation and update, and again before each event
   posted to the session: a rotated, new or deleted credential applies from the next turn (the session's agent is
   re-configured only when the binding changed; a turn already running keeps its header). The re-check reads each vault

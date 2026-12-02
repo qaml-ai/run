@@ -21,6 +21,7 @@ const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const TOKEN_1 = "oai-vault-token-ONE-91c2";
 const TOKEN_2 = "oai-vault-token-TWO-4f7a";
 const TOKEN_B = "oai-vault-token-BBB-1d0e";
+const TOKEN_ENV = "oai-vault-token-ENV-77b3";
 
 function loadDirModules(dir: string) {
   const modules: Record<string, { type: "esm" | "wasm"; contents: string | Uint8Array<ArrayBuffer> }> = {};
@@ -156,7 +157,7 @@ test("OpenAI Agents API vaults with the official SDK", { timeout: 600_000 }, asy
 
   const noSecret = (what: string, value: unknown) => {
     const text = typeof value === "string" ? value : JSON.stringify(value);
-    for (const tok of [TOKEN_1, TOKEN_2, TOKEN_B]) assert.ok(!text.includes(tok), `${what} returned a vault token: ${text.slice(0, 400)}`);
+    for (const tok of [TOKEN_1, TOKEN_2, TOKEN_B, TOKEN_ENV]) assert.ok(!text.includes(tok), `${what} returned a vault token: ${text.slice(0, 400)}`);
   };
   const mcpTool = (label: string, path: string, credentialId?: string) => ({
     type: "mcp" as const,
@@ -297,6 +298,68 @@ test("OpenAI Agents API vaults with the official SDK", { timeout: 600_000 }, asy
     assert.deepEqual(await seen(session.id, from), [`Bearer ${TOKEN_B}`]);
   });
 
+  await t.test("a stored environment's vault_ids reach every session created from it", async () => {
+    const envVault = await agents.vaults.create({ name: "env" });
+    await agents.vaults.credentials.create(envVault.id, { name: "crm", auth: { type: "static_bearer", mcp_server_url: `${mcpBase}/crm`, token: TOKEN_ENV } });
+    const own = await agents.vaults.create({ name: "own" });
+    await agents.vaults.credentials.create(own.id, { name: "docs", auth: { type: "static_bearer", mcp_server_url: `${mcpBase}/docs`, token: TOKEN_B } });
+
+    // OpenAI's limit of 10, and explicit errors for unknown, other tenants' and archived vaults.
+    const many = await Promise.all(Array.from({ length: 11 }, (_, i) => agents.vaults.create({ name: `v${i}` })));
+    await assert.rejects(agents.environments.create({ environment: { type: "openai_hosted" }, vault_ids: many.map((v) => v.id) }), (err: unknown) => {
+      assert.ok(err instanceof OpenAI.BadRequestError, String(err));
+      assert.equal((err.error as { param?: string }).param, "vault_ids");
+      assert.match(err.message, /at most 10/);
+      return true;
+    });
+    await agents.environments.create({ environment: { type: "openai_hosted" }, vault_ids: many.slice(0, 10).map((v) => v.id) });
+    await assert.rejects(
+      agents.environments.create({ environment: { type: "openai_hosted" }, vault_ids: ["vault_doesnotexist000000000000"] }),
+      (err: unknown) => err instanceof OpenAI.NotFoundError && /No vault found with id 'vault_doesnotexist000000000000'/.test(err.message),
+    );
+    const theirs = await otherAgents.vaults.create({ name: "theirs" });
+    await assert.rejects(agents.environments.create({ environment: { type: "openai_hosted" }, vault_ids: [theirs.id] }), (err: unknown) => err instanceof OpenAI.NotFoundError);
+    await assert.rejects(otherAgents.environments.create({ environment: { type: "openai_hosted" }, vault_ids: [envVault.id] }), (err: unknown) => err instanceof OpenAI.NotFoundError);
+
+    const env = await agents.environments.create({ environment: { type: "openai_hosted" }, vault_ids: [envVault.id] });
+    noSecret("environment create", env);
+    assert.deepEqual(Object.keys(await agents.environments.retrieve(env.id)).sort(), Object.keys(env).sort(), "the environment object keeps the SDK's shape");
+    const tools = [mcpTool("crm", "/crm"), mcpTool("docs", "/docs")];
+
+    // A session from the environment, with no vault_ids of its own, uses the environment's.
+    const session = await agents.sessions.create({ agent: { model: "mock/default", tools }, environment: { type: "openai_hosted", environment_id: env.id } as never });
+    assert.deepEqual(session.vault_ids, [envVault.id]);
+    let from = mcpRequests.length;
+    await agents.sessions.events.create(session.id, { events: [say("from the environment")] });
+    assert.deepEqual(await seen(session.id, from), [`Bearer ${TOKEN_ENV}`]);
+    assert.deepEqual(await seen(session.id, from, "/docs"), [null]);
+
+    // Its own vault_ids join them; an update replaces only its own, so [] keeps the environment's.
+    const both = await agents.sessions.update(session.id, { vault_ids: [own.id] });
+    assert.deepEqual(both.vault_ids, [envVault.id, own.id]);
+    from = mcpRequests.length;
+    await agents.sessions.events.create(session.id, { events: [say("both")] });
+    assert.deepEqual(await seen(session.id, from, "/docs"), [`Bearer ${TOKEN_B}`]);
+    const cleared = await agents.sessions.update(session.id, { vault_ids: [] });
+    assert.deepEqual(cleared.vault_ids, [envVault.id]);
+    const withOwn = await agents.sessions.create({
+      agent: { model: "mock/default", tools },
+      environment: { type: "openai_hosted", environment_id: env.id } as never,
+      vault_ids: [own.id, envVault.id],
+    });
+    assert.deepEqual(withOwn.vault_ids, [envVault.id, own.id]);
+
+    // A vault deleted since the environment was created: new sessions from it are a 404 naming the environment.
+    await agents.vaults.delete(envVault.id);
+    const before = (await agents.sessions.list()).data.length;
+    await assert.rejects(agents.sessions.create({ agent: { model: "mock/default", tools }, environment: { type: "openai_hosted", environment_id: env.id } as never }), (err: unknown) => {
+      assert.ok(err instanceof OpenAI.NotFoundError, String(err));
+      assert.equal((err.error as { param?: string }).param, "environment.environment_id");
+      return true;
+    });
+    assert.equal((await agents.sessions.list()).data.length, before, "no session was left behind");
+  });
+
   await t.test("tenant isolation and unknown vaults", async () => {
     await assert.rejects(otherAgents.vaults.retrieve(vaultId), (err: unknown) => err instanceof OpenAI.NotFoundError);
     await assert.rejects(otherAgents.vaults.credentials.list(vaultId).then((p) => p.data), (err: unknown) => err instanceof OpenAI.NotFoundError);
@@ -311,6 +374,6 @@ test("OpenAI Agents API vaults with the official SDK", { timeout: 600_000 }, asy
 
   await t.test("no vault token is ever logged", () => {
     const all = logs.join("");
-    for (const tok of [TOKEN_1, TOKEN_2, TOKEN_B]) assert.ok(!all.includes(tok), "a log line held a vault token");
+    for (const tok of [TOKEN_1, TOKEN_2, TOKEN_B, TOKEN_ENV]) assert.ok(!all.includes(tok), "a log line held a vault token");
   });
 });
