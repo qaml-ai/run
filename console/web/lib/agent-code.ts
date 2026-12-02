@@ -1,4 +1,5 @@
 import type { BuiltinSuite } from "@/lib/api";
+import { FOLLOW_DEFAULT } from "@/lib/default-model";
 
 /**
  * Ready-to-paste code for one agent: the request that creates it (New agent's "Create from code") and the one that
@@ -27,6 +28,9 @@ export interface NewAgentBody {
  * The body New agent sends, from its fields: a definition by itself takes that definition's model, instructions and
  * tools; with no definition, or one being customized, the form's own setup goes too. No model means the agent follows
  * the account default. The sheet sends exactly this, and its code shows exactly this.
+ *
+ * A customized definition sends every field it shows, empty or not, because an omitted one takes the definition's
+ * value: Account default is `camelrun/default` and cleared instructions are `""` (#1453).
  */
 export function newAgentBody({ definition, ownSetup, model, instructions, builtins, repoId }: {
   /** A definition's slug, or undefined to start blank. */
@@ -39,10 +43,11 @@ export function newAgentBody({ definition, ownSetup, model, instructions, builti
   /** An existing repository, or undefined for a new one made when it first saves a file. */
   repoId?: string;
 }): NewAgentBody {
+  const overrides = !!definition && ownSetup;
   return {
     ...(definition ? { definition } : {}),
-    ...(ownSetup && model.trim() ? { model: model.trim() } : {}),
-    ...(ownSetup && instructions.trim() ? { instructions: instructions.trim() } : {}),
+    ...(ownSetup && model.trim() ? { model: model.trim() } : overrides ? { model: FOLLOW_DEFAULT } : {}),
+    ...(ownSetup && (instructions.trim() || overrides) ? { instructions: instructions.trim() } : {}),
     ...(ownSetup ? { builtins } : {}),
     ...(repoId ? { repoId } : {}),
   };

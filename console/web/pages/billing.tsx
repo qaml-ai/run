@@ -270,7 +270,7 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
     const url = new URL(window.location.href);
     url.searchParams.delete("checkout");
     url.searchParams.delete("session");
-    window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+    window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
     setReturned(null);
   }
 

@@ -35,9 +35,25 @@ let pending: PendingNavigation | undefined;
 /** The guard `pending` asks for: when it goes (the edits were saved or dropped), so does the question. */
 let asking: Guard | undefined;
 let lastUrl = typeof location === "undefined" ? "" : here();
-/** Set while `navigate` dispatches its own popstate, and for the one Back that a "Discard" replays. */
+/** Set while `navigate` dispatches its own popstate, and for the one traversal that an undo or a "Discard" makes. */
 let internal = false;
 let bypassNextPop = false;
+
+// Each console entry carries its place in the session history (`history.state.consoleIndex`), so a blocked Back or
+// Forward is undone by going the other way by as many entries, which keeps the entries on both sides (#1453).
+const INDEX = "consoleIndex";
+/** The place of the entry the console is showing. */
+let position = 0;
+const indexOf = (state: unknown) => {
+  const index = state && typeof state === "object" ? (state as Record<string, unknown>)[INDEX] : undefined;
+  return typeof index === "number" ? index : undefined;
+};
+const stamped = (state: unknown, index: number) => ({ ...(state && typeof state === "object" ? state : {}), [INDEX]: index });
+if (typeof history !== "undefined") {
+  const known = indexOf(history.state);
+  if (known === undefined) history.replaceState(stamped(history.state, position), "");
+  else position = known;
+}
 
 const blocking = (to: string) => [...guards].find(guard => guard.blocks(to));
 
@@ -59,8 +75,8 @@ function ask(guard: Guard, proceed: () => void) {
 
 function go(to: string, replace: boolean) {
   const url = BASE + to;
-  if (replace) history.replaceState(null, "", url);
-  else history.pushState(null, "", url);
+  if (replace) history.replaceState(stamped(null, position), "", url);
+  else history.pushState(stamped(null, ++position), "", url);
   lastUrl = here();
   internal = true;
   try {
@@ -81,18 +97,34 @@ export function navigate(to: string, { replace = false }: { replace?: boolean } 
 if (typeof window !== "undefined") {
   addEventListener("popstate", event => {
     if (internal) return;
+    const index = indexOf(event.state);
     if (bypassNextPop) {
       bypassNextPop = false;
       lastUrl = here();
+      if (index !== undefined) position = index;
       return;
     }
     const guard = blocking(current());
     if (!guard) {
       lastUrl = here();
+      if (index !== undefined) position = index;
       return;
     }
     event.stopImmediatePropagation();
-    history.pushState(null, "", lastUrl);
+    const delta = index === undefined ? 0 : index - position;
+    if (delta !== 0) {
+      // Go back to the page with the edits; Discard replays the original move.
+      bypassNextPop = true;
+      history.go(-delta);
+      ask(guard, () => {
+        bypassNextPop = true;
+        history.go(delta);
+      });
+      return;
+    }
+    // An entry the console didn't number (a page replaced its state): its place is unknown, so put the address back
+    // with a new entry, which drops the entries after it.
+    history.pushState(stamped(null, ++position), "", lastUrl);
     ask(guard, () => {
       bypassNextPop = true;
       history.back();

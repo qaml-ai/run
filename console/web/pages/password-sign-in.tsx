@@ -15,7 +15,7 @@ function finishSignIn(accepted: string | undefined, onSignedIn: () => void) {
     location.assign(accepted);
     return;
   }
-  history.replaceState(null, "", "/console/");
+  history.replaceState(history.state, "", "/console/");
   dispatchEvent(new PopStateEvent("popstate"));
   onSignedIn();
 }

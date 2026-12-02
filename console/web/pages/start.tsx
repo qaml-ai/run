@@ -39,7 +39,7 @@ export function GetStartedPage({ billing, onboarding, reloadBilling }: {
   // Home shows this page at /console/; its own address is /console/start (?start=code opens step 3).
   useEffect(() => {
     if (location.pathname !== "/console/") return;
-    history.replaceState(null, "", `/console/start${location.search}`);
+    history.replaceState(history.state, "", `/console/start${location.search}`);
     dispatchEvent(new PopStateEvent("popstate"));
   }, []);
 

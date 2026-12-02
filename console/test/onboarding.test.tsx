@@ -18,7 +18,7 @@ import {
 } from "../web/lib/onboarding";
 import { utcDay } from "../web/lib/usage";
 import { GetStartedPage } from "../web/pages/start";
-import { lastExchange, snippets } from "../web/pages/start-code";
+import { lastExchange, PLAYGROUND_INSTRUCTIONS, resolvePlayground, snippets } from "../web/pages/start-code";
 
 const NOW = Date.parse("2026-11-21T12:00:00Z");
 const HOUR = 60 * 60 * 1000;
@@ -307,8 +307,13 @@ describe("usePoll", () => {
 describe("Get started page", () => {
   const quickstartKey = "cr_live_test_123";
   const firstMessage = "Explain what you are in two sentences";
-  const json = (body: unknown) =>
-    new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+  /** A fresh account: GET /v2/agents/playground answers 404, so the first message sets the playground up. */
+  const noPlayground = (path: string, init?: RequestInit) =>
+    path === "/console/v2/agents/playground" && (init?.method ?? "GET") === "GET"
+      ? json({ error: { code: "agent_not_found", message: "Agent 'playground' not found" } }, 404)
+      : undefined;
 
   function renderGetStarted(
     path: string,
@@ -447,6 +452,8 @@ describe("Get started page", () => {
   it("sends with Enter, keeps Shift+Enter for a new line, and draws messages like the agent's chat", async () => {
     const runsPath = "/console/v2/agents/agt_play/runs";
     const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+      const missing = noPlayground(path, init);
+      if (missing) return missing;
       if (path === "/console/v2/agents/playground" && init?.method === "PUT") return json({ id: "agt_play" });
       if (path === runsPath && init?.method === "POST") {
         return json({ id: "run_1", status: "completed", text: "Hi.", usage: { costUsd: 0 }, error: null });
@@ -496,6 +503,8 @@ describe("Get started page", () => {
       error: null,
     };
     const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+      const missing = noPlayground(path, init);
+      if (missing) return missing;
       if (path === playgroundPath && init?.method === "PUT") return json({ id: "agt_play" });
       if (path === runsPath && init?.method === "POST") return json(run);
       throw new Error(`Unexpected request: ${init?.method} ${path}`);
@@ -513,10 +522,68 @@ describe("Get started page", () => {
     expect(reload).toHaveBeenCalled();
     // The reply was charged: the sidebar's credit reads again.
     expect(reloadBilling).toHaveBeenCalledTimes(1);
-    const createCall = fetchMock.mock.calls.find(([path]) => path === playgroundPath);
+    const createCall = fetchMock.mock.calls.find(([path, init]) => path === playgroundPath && init?.method === "PUT");
     expect(JSON.parse(String(createCall?.[1]?.body)).builtins).toEqual([]);
     const runCall = fetchMock.mock.calls.find(([path]) => path === runsPath);
     expect(JSON.parse(String(runCall?.[1]?.body))).toEqual({ prompt: firstMessage, wait: true });
+  });
+
+  it("sends to an existing playground the agent list missed, without replacing its setup (#1453)", async () => {
+    // The list holds the 200 most recently active agents: a customized playground older than them isn't in it.
+    const newer = Array.from({ length: 200 }, (_, i) => agent(`agent-${i}`, NOW - 1_000, NOW - i));
+    const runsPath = "/console/v2/agents/agt_custom/runs";
+    const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === "/console/v2/agents/playground" && (init?.method ?? "GET") === "GET") {
+        return json({ id: "agt_custom", key: "playground", instructions: "Answer as a pirate.", builtins: ["bash"] });
+      }
+      if (path === runsPath && init?.method === "POST") {
+        return json({ id: "run_1", status: "completed", text: "Arr.", usage: { costUsd: 0 }, error: null });
+      }
+      throw new Error(`Unexpected request: ${init?.method} ${path}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderGetStarted("/console/start", { agentList: newer });
+
+    fireEvent.click(screen.getByRole("button", { name: firstMessage }));
+    expect(await screen.findByText("Arr.")).toBeTruthy();
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "PUT")).toEqual([]);
+    expect(fetchMock.mock.calls.some(([path, init]) => path === runsPath && init?.method === "POST")).toBe(true);
+  });
+
+  it("shows a failed playground lookup instead of setting it up again (#1453)", async () => {
+    const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path === "/console/v2/agents/playground" && (init?.method ?? "GET") === "GET") {
+        return json({ error: { code: "internal_error", message: "Try again" } }, 503);
+      }
+      throw new Error(`Unexpected request: ${init?.method} ${path}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    renderGetStarted("/console/start");
+
+    fireEvent.click(screen.getByRole("button", { name: firstMessage }));
+    expect(await screen.findByText("The agent couldn't answer: Try again")).toBeTruthy();
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "PUT")).toEqual([]);
+  });
+
+  it("sets the playground up once when two first messages race (#1453)", async () => {
+    let answer!: () => void;
+    const held = new Promise<void>(resolve => { answer = resolve; });
+    const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
+      if (path !== "/console/v2/agents/playground") throw new Error(`Unexpected request: ${init?.method} ${path}`);
+      if ((init?.method ?? "GET") === "GET") {
+        await held;
+        return json({ error: { code: "agent_not_found", message: "Agent 'playground' not found" } }, 404);
+      }
+      return json({ id: "agt_play" });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const first = resolvePlayground();
+    const second = resolvePlayground();
+    answer();
+    expect(await Promise.all([first, second])).toEqual(["agt_play", "agt_play"]);
+    expect(fetchMock.mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual(["GET", "PUT"]);
+    const put = JSON.parse(String(fetchMock.mock.calls[1]![1]!.body));
+    expect(put).toEqual({ instructions: PLAYGROUND_INSTRUCTIONS, builtins: [] });
   });
 
   it("creates the Quickstart key in one click and fills it into the curl snippet", async () => {
