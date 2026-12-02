@@ -76,7 +76,7 @@ Before you ship an application on the runtime, check each of these.
       or `await using`): it finishes the tool calls it is running, hands new
       ones to the next process, and releases the agents' tools, so a deploy
       loses no call. A rolling deploy starts the new process with `takeover: true`.
-      See [deploying a tool process](guides/tools.md#deploying-a-tool-process).
+      See [deploying a tool process](guides/tools.md#local-tools-over-the-websocket).
 - [ ] You register a [webhook](guides/webhooks.md) endpoint for `run.failed` and
       `input.requested` (and `usage.recorded` to meter spend), verify signatures,
       dedupe by event `id`, and answer within 10 seconds.
