@@ -242,6 +242,8 @@ function unavailableLabel(model: Model) {
   switch (model.unavailableReason) {
     case "retired":
       return "Retired";
+    case "model_retired":
+      return model.replacement ? `Retired · use ${model.replacement}` : "Retired";
     case undefined:
     case "no_tenant_key":
     case "scope_excludes_platform":

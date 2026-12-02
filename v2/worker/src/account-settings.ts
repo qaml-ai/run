@@ -1,4 +1,5 @@
 import { assertMockModelAllowed, isMockModel } from "./lib/runtime-env.ts";
+import { assertModelNotRetired } from "./model-availability.ts";
 import { listV2Models } from "./models.ts";
 import { expandModelAlias } from "./pi/models.ts";
 import type { TenantDO } from "./tenant-do.ts";
@@ -52,6 +53,8 @@ export async function updateAccountSettings(env: Env, tenantId: string, body: un
     throw new ApiError(400, "invalid_request", "Use null to follow the platform default.");
   }
   if (patch.defaultModel) {
+    // A retired default would fail every agent that follows it: refused with the replacement, never swapped for it.
+    assertModelNotRetired(patch.defaultModel, env);
     const reason = await unavailableReason(env, tenantId, patch.defaultModel);
     if (reason === "model_not_found" || reason === "mock_model_disabled") {
       throw new ApiError(400, reason, `Model '${patch.defaultModel}' is not available to this account`);

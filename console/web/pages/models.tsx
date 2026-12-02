@@ -70,6 +70,11 @@ function accessOf(model: Model, own: Set<string>): Access {
       return { kind: "needs-key" };
     case "retired":
       return { kind: "retired", why: "Kept so past usage still bills. Agents can't use it." };
+    case "model_retired":
+      return {
+        kind: "retired",
+        why: `Its provider retired it${model.retiredOn ? ` on ${model.retiredOn}` : ""}, so agents on it fail.${model.replacement ? ` Use ${model.replacement}.` : ""} Past usage keeps its price.`,
+      };
     default:
       return { kind: "unavailable", why: UNAVAILABLE_WHY[model.unavailableReason] ?? "Agents can't use it right now." };
   }

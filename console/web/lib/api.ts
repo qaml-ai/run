@@ -203,7 +203,12 @@ export interface Model {
     | "not_offered_by_provider"
     | "batch_only"
     | "retired"
+    | "model_retired"
     | "context_unknown";
+  /** With `model_retired`: the model to move to (camelRun never switches to it for you). */
+  replacement?: string;
+  /** With `model_retired`: the day the provider retired it (YYYY-MM-DD). */
+  retiredOn?: string;
 }
 
 export type BuiltinSuite =

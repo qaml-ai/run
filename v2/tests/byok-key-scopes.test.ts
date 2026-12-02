@@ -149,19 +149,19 @@ test("v2 BYOK key scopes, header-only AI Gateway, custom apiStyle, and openai-co
 
   // Run 2: Org A BYOK Anthropic
   const a2 = await (await req("/v2/agents/org-a-agent", "PUT", {
-    model: "anthropic/claude-sonnet-4-0",
+    model: "anthropic/claude-sonnet-5-5",
     keyScope: "org_a",
     builtins: [],
   })).json() as { id: string };
   const run2 = await (await req(`/v2/agents/${a2.id}/runs`, "POST", { prompt: "hi", wait: true })).json() as { status: string; text: string };
   assert.equal(run2.status, "completed");
-  assert.equal(run2.text, "ok-anthropic:claude-sonnet-4-0");
+  assert.equal(run2.text, "ok-anthropic:claude-sonnet-5-5");
   assert.equal(captured.at(-1)?.headers["x-api-key"], "sk-ant-org-a");
 
   // Run 3: Org B (no key in org_b scope) MUST NOT fall back to env.ANTHROPIC_API_KEY
   const a3 = await (await req("/v2/agents/org-b-agent", "PUT", {
     // A catalogued (priced) model: an unpriced one would fail closed with model_price_unknown before the key check.
-    model: "anthropic/claude-sonnet-4-0",
+    model: "anthropic/claude-sonnet-5-5",
     keyScope: "org_b",
     builtins: [],
   })).json() as { id: string };
@@ -172,7 +172,7 @@ test("v2 BYOK key scopes, header-only AI Gateway, custom apiStyle, and openai-co
   // Run 4: Switch org-a-agent model to custom/my-llm (apiStyle: openai-responses) via PATCH /model
   const patchRes = await req(`/v2/agents/${a2.id}/model`, "PATCH", {
     model: "custom/my-llm",
-    expectedModel: "anthropic/claude-sonnet-4-0",
+    expectedModel: "anthropic/claude-sonnet-5-5",
     keyScope: "org_a",
   });
   assert.equal(patchRes.status, 200);
@@ -222,7 +222,7 @@ test("v2 BYOK key scopes, header-only AI Gateway, custom apiStyle, and openai-co
     headers: { "x-tenant-gateway": "ant-gw" },
   })).status, 200);
   const a7 = await (await req("/v2/agents/headers-only-anthropic", "PUT", {
-    model: "anthropic/claude-sonnet-4-0",
+    model: "anthropic/claude-sonnet-5-5",
     builtins: [],
   })).json() as { id: string };
   const run7 = await (await req(`/v2/agents/${a7.id}/runs`, "POST", { prompt: "hi", wait: true })).json() as { status: string };

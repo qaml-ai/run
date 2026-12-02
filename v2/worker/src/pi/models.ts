@@ -52,7 +52,7 @@ import { recordCamelRunAnalytics, type AnalyticsTarget } from "../analytics.ts";
 import { randomId } from "../crypto.ts";
 import { FILE_LIMITS } from "../lib/limits.ts";
 import { lookupJevCost } from "../decision-classifiers.ts";
-import { catalogThinkingLevelMap, lookupCatalogModel, V2_MODEL_CATALOG, type ModelCostSpec } from "../model-catalog-data.ts";
+import { catalogThinkingLevelMap, lookupCatalogModel, modelRetiredError, modelRetirement, V2_MODEL_CATALOG, type ModelCostSpec } from "../model-catalog-data.ts";
 import type { TenantDO } from "../tenant-do.ts";
 import {
   ApiError,
@@ -1269,6 +1269,10 @@ export function wrapStreamsWithOverrides(
     includedImageIds: string[];
   }> => {
     options?.signal?.throwIfAborted();
+    // Last line of defence for every caller (agent turns, compaction, decisions, stateless runs, any fallback a
+    // caller listed): a request to a model its provider retired is never made, and nothing is sent in its place.
+    const retirement = modelRetirement(`${model.provider}/${model.id}`);
+    if (retirement) throw modelRetiredError(retirement);
     const resolved = await resolvePerModel(model);
     options?.signal?.throwIfAborted();
     const nextModel: Model<Api> = resolved.baseUrl
@@ -2139,6 +2143,9 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
   const normScope = options.keyScope?.trim() || null;
   const prefetched = options.prefetchedCredentials ?? {};
   const requestedRef = options.rawModel ? parsePiModelRef(options.rawModel, env) : null;
+  // A model its provider retired never gets a request (see also the per-request check in wrapStreamsWithOverrides).
+  const requestedRetirement = requestedRef ? modelRetirement(`${requestedRef.provider}/${requestedRef.modelId}`) : undefined;
+  if (requestedRetirement) throw modelRetiredError(requestedRetirement);
 
   const lookupSecret: ProviderCredentialLookup = async (provider, scope) => {
     if (Object.prototype.hasOwnProperty.call(prefetched, provider)) {

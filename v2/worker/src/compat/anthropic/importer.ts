@@ -587,11 +587,16 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
     try {
       ref = await opts.mapModel(modelId);
     } catch (err) {
+      const replacement = (err as { code?: unknown; replacement?: unknown }).code === "model_retired"
+        ? (err as { replacement?: unknown }).replacement
+        : undefined;
       return rb.model(modelId, {
         camelrun_model: null,
         status: "needs_action",
         reason: `cannot run in camelRun as configured: ${errText(err)}`,
-        next_step: "Add your Anthropic key with PUT /v2/providers/anthropic, or change the agent's model to a camelRun model id (for example openrouter/anthropic/…)",
+        next_step: typeof replacement === "string"
+          ? `Change the agent's model to ${replacement} (camelRun does not switch it for you)`
+          : "Add your Anthropic key with PUT /v2/providers/anthropic, or change the agent's model to a camelRun model id (for example openrouter/anthropic/…)",
         docs: DOCS.models,
       }, usedBy);
     }

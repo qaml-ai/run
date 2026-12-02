@@ -490,7 +490,7 @@ describe("web_search in a run: billed per search at the provider's price", () =>
     const { apiKey } = await CamelRun.createTenant({ baseUrl, adminKey: ADMIN_SECRET, name: "web-search-byok", initialCreditsUsd: 5 });
     const camel = new CamelRun({ baseUrl, apiKey });
     await camel.providers.set("anthropic", { apiKey: "sk-ant-tenant-own", baseUrl: `${fakeUrl}/anthropic` });
-    const agent = await camel.agents.upsert("byok-searcher", { model: "anthropic/claude-sonnet-4-5", builtins: ["web_search"], search: { provider: "exa" } });
+    const agent = await camel.agents.upsert("byok-searcher", { model: "anthropic/claude-sonnet-5-5", builtins: ["web_search"], search: { provider: "exa" } });
     const run = await agent.run("search for me");
     assert.equal(run.status, "completed", JSON.stringify(run.error));
     assert.equal(run.usage.byok, true);

@@ -3,6 +3,7 @@ import type { JsonValue } from "@earendil-works/chord/json";
 import type { EntryRecord } from "@earendil-works/pi-durable";
 import { recordCamelRunAnalytics } from "./analytics.ts";
 import { CamelFsClient } from "./camelfs.ts";
+import { assertModelNotRetired } from "./model-availability.ts";
 import { parseRunBrowserCredentials } from "./browser-session/origin-credentials.ts";
 import { BROWSER_REAP_JOB, browserLoopbackAllowed } from "./browser-session/engine.ts";
 import { mintAgentToken, randomId, sealSecret, vaultSecret } from "./crypto.ts";
@@ -150,7 +151,7 @@ const CHANNEL_NOTIFY_EVENTS = new Set(["run_completed", "run_failed", "run_cance
 const CHANNEL_PROGRESS_INTERVAL_MS = 900;
 const EXPECTED_RUN_FAILURES = new Set([
   "insufficient_credits", "monthly_cap_exceeded", "run_spend_limit_exceeded", "spend_limit_exceeded", "input_expired",
-  "attachment_invalid", "attachment_size", "model_price_unknown", "recovery_crash_loop",
+  "attachment_invalid", "attachment_size", "model_price_unknown", "recovery_crash_loop", "model_retired",
 ]);
 
 /** One run in `getOpsHealthStats`: when, how it ended and its error code. No content. */
@@ -3125,6 +3126,9 @@ export class AgentDO extends DurableObject<Env> {
     this.ensureSql();
     const existing = this.readConfigOrNull();
     const requestedModel = incoming.model ?? (existing ? undefined : incoming.initialModel);
+    // Every create and model change lands here (the API, Hosted MCP, channels, delegated children, the facades): a
+    // model its provider retired is refused before anything is written, never replaced.
+    assertModelNotRetired(requestedModel, this.env);
     const now = Date.now();
     const resolvedCompactOnIdle =
       incoming.compactOnIdle !== undefined
@@ -3284,6 +3288,7 @@ export class AgentDO extends DurableObject<Env> {
     followsDefault?: boolean,
   ): Promise<{ model: string; keyScope?: string | null; changed: boolean }> {
     this.ensureSql();
+    assertModelNotRetired(concreteModel, this.env);
     let cfg = this.requireConfig();
     const model = followsDefault ? "camelrun/default" : concreteModel;
     const nextScope = keyScope !== undefined ? (keyScope?.trim() || null) : (cfg.keyScope ?? null);

@@ -171,6 +171,8 @@ import {
   resolveTenantByokProvider,
   type BlockedImagesStore,
 } from "./models.ts";
+import { modelRetiredError } from "../model-catalog-data.ts";
+import { retirementOf } from "../model-availability.ts";
 import { modelErrorFromProvider, scrubProviderError } from "./provider-errors.ts";
 import { approvalListMatches } from "../lib/approval.ts";
 
@@ -3538,6 +3540,13 @@ export class PiAgentEngine {
     try {
       const cfg = await this.resolveDefaultConfig(config, hints?.defaultModel);
       billingModel = cfg.model;
+      // An agent made before its model was retired: the run fails, on the run, with model_retired and the replacement.
+      // Nothing is sent to the provider, and no other model is used in its place.
+      const retirement = retirementOf(cfg.model, this.host.env);
+      if (retirement) {
+        const err = modelRetiredError(retirement);
+        return failImmediately(err.code, err.message);
+      }
       if (spendLimitUsd !== null && spendLimitUsd <= 0) {
         return failImmediately(
           "spend_limit_exceeded",

@@ -370,7 +370,8 @@ Standard error envelope:
   left out is unchanged. The id must be in `GET /v2/models` and available to the account itself (a key in a model key
   set does not count); `camelrun/fast` and `camelrun/strong` work, `camelrun/default` does not (use `null`). Errors:
   `400 invalid_request`, `400 model_not_found`, `400 model_unavailable` (with `unavailableReason`, as in
-  `GET /v2/models`), `503 settings_unavailable` while the account's runtime is still updating after a deploy. When the
+  `GET /v2/models`), `400 model_retired` (a model its provider retired; `replacement` names the model to use, which is
+  never used for you), `503 settings_unavailable` while the account's runtime is still updating after a deploy. When the
   default stops working later (its key removed, the model retired), `GET` says so with `defaultModelAvailable: false`
   and `defaultModelUnavailableReason`, and runs on it fail with their usual code; nothing falls back to another model.
   On an account with only starter credit, a default that credit doesn't pay for (and no key of the account's own for

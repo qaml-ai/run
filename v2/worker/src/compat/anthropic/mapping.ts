@@ -8,6 +8,7 @@ import { REDACTED, redactUrl } from "../../lib/redact.ts";
 import { approvalListMatches } from "../../lib/approval.ts";
 export { REDACTED, redactUrl };
 import { invalid, notSupported } from "./errors.ts";
+import { modelRetiredError, modelRetirement } from "../../model-catalog-data.ts";
 import { placeSessionUpdates } from "./session-updated.ts";
 import { assertDelegateAllowed, DELEGATE_TOOL_NAMES, delegateHandleId, type DelegateRoster } from "../../lib/delegate-roster.ts";
 import { childThreadId, entryOfChild, type ChildRow, type SessionRosterEntry } from "./multiagent.ts";
@@ -259,9 +260,22 @@ export function normalizeSkills(raw: unknown): Json[] {
   });
 }
 
+/**
+ * Refuses a Managed Agents model id whose model its provider retired (`400 model_retired`, naming the replacement):
+ * `claude-*` is checked as `anthropic/<id>`, an id with `/` as itself. Never mapped to the replacement.
+ */
+export function assertManagedModelNotRetired(modelId: string): void {
+  const retirement = modelRetirement(modelId.includes("/") ? modelId : `anthropic/${modelId}`);
+  if (retirement) throw modelRetiredError(retirement);
+}
+
 export function normalizeModel(raw: unknown): Json {
-  if (typeof raw === "string" && raw.trim()) return { id: raw.trim() };
+  if (typeof raw === "string" && raw.trim()) {
+    assertManagedModelNotRetired(raw.trim());
+    return { id: raw.trim() };
+  }
   if (isObj(raw) && typeof raw.id === "string" && raw.id.trim()) {
+    assertManagedModelNotRetired(raw.id.trim());
     const out: Json = { id: raw.id.trim() };
     if (raw.speed === "standard" || raw.speed === "fast") out.speed = raw.speed;
     if (typeof raw.effort === "string") out.effort = { type: raw.effort };

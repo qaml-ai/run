@@ -16,6 +16,7 @@ import { canonicalJevModel, classifyWithJev, decisionModelSpec, type JevResult }
 import { modelErrorFromProvider } from "./pi/provider-errors.ts";
 import { assertMockModelAllowed } from "./lib/runtime-env.ts";
 import { settleUsageNow } from "./settlement.ts";
+import { assertModelNotRetired } from "./model-availability.ts";
 import { assertByokInfraFunds, getTenantStub, platformCreditReserve } from "./tenant-do.ts";
 import { ApiError, estimateTokens, extractApiError, type Env, type ProviderCredentials } from "./types.ts";
 
@@ -1346,6 +1347,11 @@ export async function runDecisionClassifier(
     throw new ApiError(400, "invalid_request", "Request body must be a JSON object");
   }
   const fallbacks = parseFallbackModels(req as DecisionCommonOptions);
+  // The caller's model and every fallback it listed are checked up front: a retired one is refused with
+  // model_retired before any call, rather than tried, failed and skipped over to the next.
+  for (const m of [req.model, ...fallbacks]) {
+    if (typeof m === "string" && !requestsDefaultModel(m)) assertModelNotRetired(resolveDecisionModel(env, m), env);
+  }
   const failed: NonNullable<DecisionServedBy["fallbackFrom"]> = [];
   for (let attempt = 0; ; attempt++) {
     const raw = attempt === 0 ? req.model : fallbacks[attempt - 1];

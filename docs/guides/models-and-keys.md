@@ -32,10 +32,27 @@ platform's. `?include=unavailable` (or `?available=false`) adds the rest, each w
 | `not_offered_by_provider` | OpenRouter's live model list no longer has it, or the provider refuses it on the platform's key (`openai/chat-latest`; Gemini 2.5 Flash, which Google says is "no longer available to new users", and 2.5 Flash-Lite and Pro with it) |
 | `batch_only` | an OpenRouter `:batch` variant, which chat completions cannot use |
 | `retired` | kept only so existing usage bills at its price: o1, o1-pro, o3-mini, o4-mini, gpt-4, gpt-4-turbo, gpt-4.1-nano, gpt-4o-2024-05-13, gpt-5-chat-latest, gpt-5.3-codex-spark (OpenAI and Azure), two Gemini previews |
+| `model_retired` | its provider retired it, so requests to it fail on any key; the row has `replacement` (the model to move to) and `retiredOn`. See below |
 | `context_unknown` | your own model alias with no declared context window (`models` on its provider record) |
 
-On production's keys that is 348 usable models of 794 catalogued (OpenAI 40, Anthropic 20, Gemini 19, Azure 3,
+On production's keys that is 344 usable models of 794 catalogued (OpenAI 40, Anthropic 16, Gemini 19, Azure 3,
 OpenRouter 266). The console's model pickers offer the usable ones.
+
+**Retired models.** When a provider retires a model, camelRun keeps its catalog row, so usage already recorded on it
+keeps its price, and refuses anything new on it with `400 model_retired`, whose `message` names the model to use and
+whose `replacement` field is its id: an agent create or update, a run (`POST /v2/runs`, decisions and their
+`fallbackModels`), the account's default model, a definition, the Claude Managed Agents and OpenAI Agents facades and
+imports. camelRun never runs the replacement, or any other model, in its place: you change the model. An agent saved
+before the retirement fails each run with error `model_retired` (on the run, and in the console) until its model is
+changed. Retired on the Claude API (Anthropic's [model deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations)):
+
+| Model | Ids | Retired | Use |
+| --- | --- | --- | --- |
+| Claude Haiku 3.5 | `anthropic/claude-3-5-haiku-latest`, `anthropic/claude-3-5-haiku-20241022` | 2026-02-19 | `anthropic/claude-haiku-5-5` |
+| Claude Sonnet 4 | `anthropic/claude-sonnet-4-0`, `anthropic/claude-sonnet-4-20250514` | 2026-06-15 | `anthropic/claude-sonnet-5-5` |
+| Claude Sonnet 4.5 | `anthropic/claude-sonnet-4-5`, `anthropic/claude-sonnet-4-5-20250929` | 2026-11-30 | `anthropic/claude-sonnet-5-5` |
+
+Bedrock and OpenRouter set their own schedules, so their Claude ids are not affected.
 
 **Price 0 or variable.** OpenRouter's routers (`openrouter/openrouter/auto`, `auto-beta`, `typesafe/jev-router`,
 `openrouter/openrouter/free`) list a variable price (-1) or 0. On platform credits they are billed what OpenRouter

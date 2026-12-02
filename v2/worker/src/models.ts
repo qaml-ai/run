@@ -1,4 +1,5 @@
 import {
+  modelRetirement,
   V2_MODEL_CATALOG,
   type ModelCostSpec,
   type ModelCostTier,
@@ -19,6 +20,10 @@ export interface V2ModelView extends Omit<V2ModelCatalogEntry, "contextWindow" |
   cost: ModelCostSpec | null;
   available: boolean;
   unavailableReason?: ModelUnavailableReason;
+  /** With `unavailableReason: "model_retired"`: the model to move to. camelRun never runs it in this one's place. */
+  replacement?: string;
+  /** With `unavailableReason: "model_retired"`: the day the provider retired it (YYYY-MM-DD). */
+  retiredOn?: string;
 }
 
 export async function listV2Models(
@@ -43,7 +48,13 @@ export async function listV2Models(
 
   const models: V2ModelView[] = V2_MODEL_CATALOG.map((m) => {
     const reason = modelUnavailableReason(m, env, configured, keyScope);
-    return { ...m, available: !reason, ...(reason ? { unavailableReason: reason } : {}) };
+    const retirement = reason === "model_retired" ? modelRetirement(m.id) : undefined;
+    return {
+      ...m,
+      available: !reason,
+      ...(reason ? { unavailableReason: reason } : {}),
+      ...(retirement ? { replacement: retirement.replacement, retiredOn: retirement.retiredOn } : {}),
+    };
   });
   const seen = new Set(models.map((m) => m.id));
   for (const tp of tenantProviders) {

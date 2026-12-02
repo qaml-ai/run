@@ -1,5 +1,5 @@
-import type { V2ModelCatalogEntry } from "./model-catalog-data.ts";
-import { isUnscopedPlatformAzureModel, modelPriceStatus, PLATFORM_AZURE_MODELS } from "./pi/models.ts";
+import { modelRetiredError, modelRetirement, type V2ModelCatalogEntry } from "./model-catalog-data.ts";
+import { expandModelAlias, isUnscopedPlatformAzureModel, modelPriceStatus, parsePiModelRef, PLATFORM_AZURE_MODELS } from "./pi/models.ts";
 import { getOpenRouterListing } from "./pi/openrouter-prices.ts";
 import type { Env } from "./types.ts";
 
@@ -13,6 +13,8 @@ import type { Env } from "./types.ts";
  *   platform's key;
  * - `batch_only`: an OpenRouter `:batch` variant, which chat/completions cannot use;
  * - `retired`: kept in the catalog only so existing usage still bills at its price;
+ * - `model_retired`: its provider retired it (PROVIDER_RETIRED_MODELS), so every request to it fails there; the
+ *   listing names the `replacement`. Unlike `retired`, existing agents on it fail too, with `model_retired`;
  * - `context_unknown`: a tenant's model alias with no declared context window (`models` on its provider record).
  */
 export type ModelUnavailableReason =
@@ -23,6 +25,7 @@ export type ModelUnavailableReason =
   | "not_offered_by_provider"
   | "batch_only"
   | "retired"
+  | "model_retired"
   | "context_unknown";
 
 /**
@@ -100,6 +103,8 @@ export function modelUnavailableReason(
     (provider === "openai" && configured.has("openai-responses")) ||
     (provider === "gemini" && configured.has("google"));
 
+  // Before any key check: the provider refuses it whatever key is used.
+  if (modelRetirement(m.id)) return "model_retired";
   if (m.provider === "openrouter" && m.modelId.endsWith(":batch")) return "batch_only";
   if (RETIRED_MODEL_IDS.has(m.id)) return "retired";
   if (m.provider === "openrouter" && getOpenRouterListing(m.modelId) === null) return "not_offered_by_provider";
@@ -112,4 +117,30 @@ export function modelUnavailableReason(
   if (PLATFORM_KEY_REFUSED_IDS.has(m.id)) return "not_offered_by_provider";
   if (modelPriceStatus(m.id) === "unknown") return "unpriced";
   return undefined;
+}
+
+/**
+ * The provider retirement of the model `rawModel` names, as a run would resolve it: a virtual alias
+ * (`camelrun/fast`) as the model it expands to, a bare `claude-*` id as `anthropic/<id>`, `google/` as `gemini/`.
+ */
+export function retirementOf(rawModel: string | null | undefined, env?: Pick<Env, "DEFAULT_MODEL">) {
+  if (typeof rawModel !== "string" || !rawModel.trim()) return undefined;
+  const direct = modelRetirement(rawModel) ?? modelRetirement(expandModelAlias(rawModel.trim(), env));
+  if (direct) return direct;
+  try {
+    const ref = parsePiModelRef(rawModel, env);
+    return modelRetirement(`${ref.provider}/${ref.modelId}`);
+  } catch {
+    // A model with no provider is refused elsewhere, with its own error.
+    return undefined;
+  }
+}
+
+/**
+ * Refuses a model its provider retired (`400 model_retired`, naming the replacement). Never substitutes the
+ * replacement: the caller must change the model.
+ */
+export function assertModelNotRetired(rawModel: string | null | undefined, env?: Pick<Env, "DEFAULT_MODEL">): void {
+  const retirement = retirementOf(rawModel, env);
+  if (retirement) throw modelRetiredError(retirement);
 }
