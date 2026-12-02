@@ -222,7 +222,7 @@ function unavailableText(model: string, reason: Reason, starterModel?: string): 
     const name = providerName(providerOf(model));
     return <>{id} needs your {name} key, so agents that follow the default can't run. Add your {name} key or pick another model.</>;
   }
-  const why = reason === "retired" ? "is retired"
+  const why = reason === "retired" || reason === "model_retired" ? "is retired"
     : reason === "not_offered_by_provider" ? "is no longer offered by its provider"
       : reason === "unpriced" ? "has no price yet, so it can't run on credit"
         : "isn't offered right now";

@@ -500,7 +500,14 @@ test("OpenAI /v1/responses routing, BYOK provider defaults, pricing, and full v1
     assert.ok(allModels.length >= 500, `expected full v1 catalog, got ${allModels.length}`);
     assert.equal(allModels.filter((m) => m.provider === "xai").length, 4);
     assert.ok(allModels.filter((m) => m.provider === "anthropic").length >= 19);
-    assert.ok(allModels.some((m) => m.id === "anthropic/claude-sonnet-4-0"));
+    // Retired by Anthropic: still listed (its usage keeps its price), unavailable, with the replacement.
+    const haiku35 = allModels.find((m) => m.id === "anthropic/claude-3-5-haiku-latest") as (typeof allModels)[number] & { replacement?: string; retiredOn?: string };
+    assert.equal(haiku35?.available, false);
+    assert.equal(haiku35?.unavailableReason, "model_retired");
+    assert.equal(haiku35?.replacement, "anthropic/claude-haiku-5-5");
+    assert.equal(haiku35?.retiredOn, "2026-02-19");
+    assert.equal(allModels.find((m) => m.id === "anthropic/claude-sonnet-4-0")?.unavailableReason, "model_retired");
+    assert.ok(!(await list("")).some((m) => m.id === "anthropic/claude-3-5-haiku-latest"), "a retired model is never offered");
     assert.ok(allModels.some((m) => m.id === "anthropic/claude-fable-5-2"));
     const batch = allModels.filter((m) => m.id.endsWith(":batch"));
     assert.ok(batch.length > 0 && batch.every((m) => m.unavailableReason === "batch_only"));

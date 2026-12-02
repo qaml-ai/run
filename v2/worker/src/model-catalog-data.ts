@@ -22,6 +22,7 @@ import { OPENAI_MODELS } from "@earendil-works/pi-ai/providers/openai.models";
 import { TOGETHER_MODELS } from "@earendil-works/pi-ai/providers/together.models";
 import { XAI_MODELS } from "@earendil-works/pi-ai/providers/xai.models";
 import { ZAI_MODELS } from "@earendil-works/pi-ai/providers/zai.models";
+import { ApiError } from "./types.ts";
 
 export interface ModelCostTier {
   inputTokensAbove: number;
@@ -117,6 +118,7 @@ const STATIC_CATALOG_ROWS: readonly CompactModelRow[] = [
   ["gemini","gemini-2.5-computer-use-preview-10-2025",1,128000,64000,1,1.25,10,0,0],
   ["gemini","gemini-3.1-flash-lite-preview",1,1048576,65536,1,0.25,1.5,0.025,0],
   ["azure","deepseek-v4.1-flash",1,1048576,131072,1,0.3,1.2,0.006],
+  // Retired by Anthropic (PROVIDER_RETIRED_MODELS below): kept only so past usage and receipts keep their price.
   ["anthropic","claude-3-5-haiku-latest",0,200000,8192,1,0.8,4,0.08,1.0],
   ["anthropic","claude-sonnet-4-0",1,200000,64000,1,3,15,0.3,3.75],
   ["openrouter","meta/muse-ember",0,1048576,32768,1,0.1,0.5,0.004,0.125],
@@ -492,6 +494,61 @@ const STATIC_CATALOG_ROWS: readonly CompactModelRow[] = [
   ["openrouter","z-ai/glm-5.3:batch",1,1048576,131072,0,0.45,2,0.1],
   ["openrouter","z-ai/glm-5v-turbo",1,202752,131072,1,1.2,4,0.24],
 ];
+
+/**
+ * A model its provider has retired: requests to it fail at the provider (Anthropic answers 404 `not_found_error`).
+ * Its catalog row stays, so usage already recorded on it keeps its price; nothing new runs on it. A run, session,
+ * agent, definition, default model or import naming it is refused with `400 model_retired`, which names
+ * `replacement`. camelRun never runs `replacement` (or anything else) in its place: the caller changes the model.
+ */
+export interface ModelRetirement {
+  /** Catalog id, `provider/modelId`. */
+  id: string;
+  /** The provider's name for it, for messages. */
+  name: string;
+  /** The day the provider stopped serving it (YYYY-MM-DD). */
+  retiredOn: string;
+  /** The model to move to, a catalog id. Only named in errors and listings; never used in place of `id`. */
+  replacement: string;
+  /** Who retired it. */
+  retiredBy: string;
+}
+
+/**
+ * Provider retirements, from Anthropic's model deprecations page
+ * (https://platform.claude.com/docs/en/about-claude/model-deprecations, checked 2026-12-02). These dates are the
+ * Claude API's; Bedrock and Vertex set their own, so `amazon-bedrock/` ids are not listed. The dated ids next to the
+ * catalog's aliases are listed too: a tenant's own Anthropic key can name them, and they fail the same way.
+ */
+export const PROVIDER_RETIRED_MODELS: readonly ModelRetirement[] = [
+  // Replacement chosen by camelRun (2026-12-02): Haiku 5.5, not the page's Haiku 4.5.
+  ...["claude-3-5-haiku-latest", "claude-3-5-haiku-20241022"].map((modelId) => ({
+    id: `anthropic/${modelId}`, name: "Claude Haiku 3.5", retiredOn: "2026-02-19", replacement: "anthropic/claude-haiku-5-5", retiredBy: "Anthropic",
+  })),
+  ...["claude-sonnet-4-0", "claude-sonnet-4-20250514"].map((modelId) => ({
+    id: `anthropic/${modelId}`, name: "Claude Sonnet 4", retiredOn: "2026-06-15", replacement: "anthropic/claude-sonnet-5-5", retiredBy: "Anthropic",
+  })),
+  ...["claude-sonnet-4-5", "claude-sonnet-4-5-20250929"].map((modelId) => ({
+    id: `anthropic/${modelId}`, name: "Claude Sonnet 4.5", retiredOn: "2026-11-30", replacement: "anthropic/claude-sonnet-5-5", retiredBy: "Anthropic",
+  })),
+];
+
+const RETIRED_BY_ID = new Map(PROVIDER_RETIRED_MODELS.map((r) => [r.id.toLowerCase(), r]));
+
+/** The provider retirement of exactly `provider/modelId` (case-insensitive), if it has one. */
+export function modelRetirement(rawModel: string | null | undefined): ModelRetirement | undefined {
+  return rawModel ? RETIRED_BY_ID.get(rawModel.trim().toLowerCase()) : undefined;
+}
+
+/** The `400 model_retired` error for a retired model: what was retired, by whom, and what to use instead. */
+export function modelRetiredError(retirement: ModelRetirement): ApiError {
+  return new ApiError(
+    400,
+    "model_retired",
+    `${retirement.name} (\`${retirement.id}\`) was retired by ${retirement.retiredBy}; use \`${retirement.replacement}\``,
+    { replacement: retirement.replacement },
+  );
+}
 
 /**
  * pi-ai's per-model thinking-level map (e.g. `off: null` for Claude 5.5, which takes no `thinking: {type:

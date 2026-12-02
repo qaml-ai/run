@@ -330,7 +330,7 @@ test("cost accounting discounts cacheReadTokens, sends prompt_cache_key, and tig
     assert.equal(chatDone.cacheReadTokens, 40_000);
 
     // Anthropic: raw input_tokens (2,000) + cache_read_input_tokens (18,000) => total inputTokens 20,000
-    const anthDone = await runStream("anthropic/claude-sonnet-4-0", {
+    const anthDone = await runStream("anthropic/claude-sonnet-5-5", {
       provider: "anthropic",
       apiKey: "test-key",
       baseUrl: mockUrl,

@@ -59,6 +59,7 @@ import {
   agentThinkingId,
   buildSessionEvents,
   callIdFromEventId,
+  assertManagedModelNotRetired,
   camelConfigFor,
   camelModelFor,
   MAX_TOOL_RESULT_CHARS,
@@ -651,6 +652,8 @@ async function importModelMapper(cma: Cma): Promise<(modelId: string) => Promise
   const providers = await cma.tenant.listProviders().catch(() => []);
   const route = await modelRoute(cma);
   return async (modelId) => {
+    // Refused as model_retired (with the replacement) rather than imported to fail on its first run.
+    assertManagedModelNotRetired(modelId);
     const ref = camelModelFor(modelId, route);
     const provider = ref.split("/")[0];
     if (providers.some((p) => p.provider === provider)) return ref;
@@ -2391,6 +2394,8 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       await withRoster(cma, agent);
     }
     const snapshot = sessionAgentSnapshot(agent);
+    // An agent saved before its model was retired: refused (model_retired, with the replacement) before the session exists.
+    assertManagedModelNotRetired(String((snapshot.model as Json | undefined)?.id ?? ""));
     budgetToUsd(body.budget); // validates
     const id = newId("sesn");
     const camelKey = `cma_${id}`;

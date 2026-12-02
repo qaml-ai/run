@@ -17,6 +17,7 @@ import { assertScope, canReceiveAgentToken, hasScope } from "./lib/scopes.ts";
 import { readLegacyInfraCredit, type InfraCreditRecord } from "./ops-metadata.ts";
 import { STARTER_CREDIT_MODEL, isInternalBilling, isStarterCreditModel, requestsDefaultModel, type PlatformBilling } from "./starter-credit.ts";
 import { concreteModelId, expandModelAlias, getProviderLookupCandidates } from "./pi/models.ts";
+import { assertModelNotRetired } from "./model-availability.ts";
 import { fetchOpenRouterGenerationCost } from "./pi/openrouter-generation.ts";
 import { recordCamelRunAnalytics } from "./analytics.ts";
 import { sendOpsAlert } from "./canary.ts";
@@ -1321,6 +1322,7 @@ export class TenantDO extends DurableObject<Env> {
   async updateSettings(patch: { defaultModel?: string | null }) {
     this.requireProfile();
     const { defaultModel } = accountSettingsPatch(patch);
+    assertModelNotRetired(defaultModel, this.env);
     if (defaultModel !== undefined) {
       this.ctx.storage.sql.exec("UPDATE tenant_profile SET default_model = ?1 WHERE id = 1", defaultModel);
     }
@@ -3287,6 +3289,8 @@ export class TenantDO extends DurableObject<Env> {
         normalizedConfig.compactOnIdle = normalized;
       }
     }
+    // A definition's model is every new agent's default: a retired one is refused here, not at each agent's first run.
+    assertModelNotRetired(normalizedConfig.model, this.env);
     const now = Date.now();
     this.ctx.storage.sql.exec(
       `INSERT INTO definitions (slug, config_json, created_at, updated_at)
@@ -3981,6 +3985,10 @@ export class TenantDO extends DurableObject<Env> {
       const followsDefault = requestsDefaultModel(requestedModel);
       const model = followsDefault ? settings.defaultModel : requestedModel!;
       const concrete = concreteModelId(model, { DEFAULT_MODEL: params.defaultModel });
+      // A create, or an update that names a model (itself or through its definition), on a model its provider retired
+      // is refused before anything is written. An update that leaves a retired model alone (to change its model
+      // elsewhere, or anything else) goes through; that agent's runs fail with model_retired until its model changes.
+      if (created || params.input.model !== undefined || defCfg?.model !== undefined) assertModelNotRetired(concrete);
       const keyScope =
         params.input.keyScope !== undefined
           ? (params.input.keyScope?.trim() || null)

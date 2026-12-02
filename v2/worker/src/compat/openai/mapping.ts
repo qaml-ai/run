@@ -13,6 +13,7 @@ import { assertSystemPackagesInImage, normalizeSandboxEnvironment, validEnvName,
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../../lib/webhook-url.ts";
 import type { McpServerSpec, RunRecord, RunUsage } from "../../types.ts";
 import { invalid, unsupported } from "./errors.ts";
+import { modelRetiredError, modelRetirement } from "../../model-catalog-data.ts";
 
 export type Json = Record<string, unknown>;
 
@@ -48,6 +49,10 @@ export function requireModel(raw: unknown, param = "model"): string {
   if (typeof raw !== "string" || !raw.trim() || raw.length > 200 || /\s/.test(raw.trim())) {
     throw invalid("`model` must be a model name such as 'gpt-5.5'.", param);
   }
+  // A model its provider retired (`anthropic/claude-3-5-haiku-latest`) is refused with model_retired and the
+  // replacement, on agent create and update, a session's inline agent and imports; never run as another model.
+  const retirement = modelRetirement(camelModel(raw));
+  if (retirement) throw modelRetiredError(retirement);
   return raw.trim();
 }
 

@@ -6,6 +6,7 @@ import { EGRESS_DEADLINES, readResponseBytesBounded, withDeadline } from "./lib/
 import { composeInstructionsWithLanguage, languageInput } from "./lib/language.ts";
 import { fetchWithoutRedirects } from "./lib/no-redirect.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
+import { assertModelNotRetired } from "./model-availability.ts";
 import { concreteModelId, addModelUsage, assertPlatformModelPriced, parsePiModelRef, resolveTenantByokProvider, streamPiModel, wasReasoningRetried, owePendingModelCost, assertModelCostResolved } from "./pi/models.ts";
 import { settleUsageNow } from "./settlement.ts";
 import { assertByokInfraFunds, getTenantStub, platformCreditReserve } from "./tenant-do.ts";
@@ -143,6 +144,8 @@ export async function executeStatelessRun(
   // handed to the model loop, so the run can never fall back to a platform key; a platform-paid run needs a
   // positive balance (a charge may still take it negative: no holds, by policy).
   const ref = parsePiModelRef(model, env);
+  // Before any key lookup or charge: a retired model is refused (400 model_retired), not run as another.
+  assertModelNotRetired(model, env);
   let isByok = false;
   let admittedBalanceUsd: number | null = null;
   let prefetchedCredentials: Record<string, ProviderCredentials | null> | undefined;

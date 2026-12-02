@@ -203,14 +203,14 @@ test("POST /v2/runs/text and /v2/runs support optional images and model with str
     const anthRes = await postText({
       input: "Check anthropic",
       timeoutMs: 5000,
-      model: "anthropic/claude-sonnet-4-5",
+      model: "anthropic/claude-sonnet-5-5",
       images: [{ mediaType: "image/png", data: PNG_1X1 }],
     });
     assert.equal(anthRes.status, 200, await anthRes.clone().text());
     assert.equal(((await anthRes.json()) as { text: string }).text, "anthropic-saw-image");
     const anthReq = captured[start + 2]!;
     assert.equal(anthReq.path, "/anthropic/v1/messages");
-    assert.equal(anthReq.body.model, "claude-sonnet-4-5");
+    assert.equal(anthReq.body.model, "claude-sonnet-5-5");
     assert.deepEqual(anthReq.body.messages, [
       {
         role: "user",
@@ -223,6 +223,8 @@ test("POST /v2/runs/text and /v2/runs support optional images and model with str
           },
         ],
       },
+      // pi-ai's mid-conversation output_config for Claude 5.5 (the body production sends; see in-use-request-bodies).
+      { role: "system", content: [], output_config: { effort: "high" } },
     ]);
   });
 

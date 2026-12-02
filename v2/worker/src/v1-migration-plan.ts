@@ -3,7 +3,7 @@
 
 import { sha256Hex } from "./crypto.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
-import { lookupCatalogModel } from "./model-catalog-data.ts";
+import { lookupCatalogModel, modelRetirement } from "./model-catalog-data.ts";
 import type { AgentUpsertInput, BuiltinSuite, Env, McpServerSpec } from "./types.ts";
 
 export const V1_EXPORT_PREFIX = "ops/v1-export/";
@@ -105,7 +105,10 @@ export type V1ModelMapping =
   | { kind: "platform_default" }
   | { kind: "unmappable"; v1Model: string };
 
-/** A v1 model maps only to the same provider and model id in the v2 catalog (v1 `google/` is v2 `gemini/`). */
+/**
+ * A v1 model maps only to the same provider and model id in the v2 catalog (v1 `google/` is v2 `gemini/`). One its
+ * provider retired is unmappable: its definition and agents wait for a model to be chosen, never get the replacement.
+ */
 export function mapV1Model(raw: V1Model): V1ModelMapping {
   const id = typeof raw === "string" ? raw.trim() : raw && typeof raw === "object" && raw.provider && raw.id ? `${raw.provider}/${raw.id}` : "";
   if (!id || id === "camelrun/default") return { kind: "platform_default" };
@@ -113,7 +116,10 @@ export function mapV1Model(raw: V1Model): V1ModelMapping {
   const candidates = [lower, ...(lower.startsWith("google/") ? [`gemini/${lower.slice("google/".length)}`] : [])];
   for (const candidate of candidates) {
     const entry = lookupCatalogModel(candidate);
-    if (entry && entry.id.toLowerCase() === candidate) return { kind: "mapped", model: entry.id };
+    if (entry && entry.id.toLowerCase() === candidate) {
+      if (modelRetirement(entry.id)) break;
+      return { kind: "mapped", model: entry.id };
+    }
   }
   return { kind: "unmappable", v1Model: id };
 }

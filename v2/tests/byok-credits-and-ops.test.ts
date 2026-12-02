@@ -85,7 +85,7 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
         res.setHeader("Content-Type", "text/event-stream");
         if (tools.length > 0 && !hasToolResult) {
           res.end(
-            `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", content: [], model: "claude-sonnet-4-0", stop_reason: null, usage: { input_tokens: 1_000, output_tokens: 0 } } })}\n\n` +
+            `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", content: [], model: "claude-sonnet-5-5", stop_reason: null, usage: { input_tokens: 1_000, output_tokens: 0 } } })}\n\n` +
             `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "toolu_bash_1", name: "bash", input: {} } })}\n\n` +
             `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify({ command: "echo hi" }) } })}\n\n` +
             `event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n` +
@@ -95,7 +95,7 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
           return;
         }
         res.end(
-          `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_2", type: "message", role: "assistant", content: [], model: "claude-sonnet-4-0", stop_reason: null, usage: { input_tokens: 2_000, output_tokens: 0 } } })}\n\n` +
+          `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_2", type: "message", role: "assistant", content: [], model: "claude-sonnet-5-5", stop_reason: null, usage: { input_tokens: 2_000, output_tokens: 0 } } })}\n\n` +
           `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n` +
           `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "BYOK run succeeded!" } })}\n\n` +
           `event: content_block_stop\ndata: ${JSON.stringify({ type: "content_block_stop", index: 0 })}\n\n` +
@@ -344,7 +344,7 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
   const byokAgentRes = await tenantReq(googleUser.apiKey, "/v2/agents/byok-claude", {
     method: "PUT",
     body: {
-      model: "anthropic/claude-sonnet-4-0",
+      model: "anthropic/claude-sonnet-5-5",
       builtins: ["bash"],
       prompt: "Run bash and say hello",
       wait: true,
@@ -382,7 +382,7 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
     googleBilling1.infraCreditUsd! <= 4.995 && googleBilling1.infraCreditUsd! > 4.99,
     `BYOK VM + agent-time infra cost must draw from infraCreditUsd, got ${googleBilling1.infraCreditUsd}`,
   );
-  const byokUsageRow = googleBilling1.usage.find((u) => u.model === "anthropic/claude-sonnet-4-0");
+  const byokUsageRow = googleBilling1.usage.find((u) => u.model === "anthropic/claude-sonnet-5-5");
   assert.ok(byokUsageRow, "BYOK run must still be recorded in usage_daily");
   assert.equal(byokUsageRow.runsCount, anthropicCalls, "each of the two BYOK model responses must be counted");
   assert.equal(byokUsageRow.costUsd, 0, "BYOK platform ledger costUsd must be $0 when infra credit covers VM");

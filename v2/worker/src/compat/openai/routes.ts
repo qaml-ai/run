@@ -843,6 +843,9 @@ async function buildSessionDoc(
     config = applied.config;
     secrets = applied.secrets;
   }
+  // A stored agent saved before its model was retired: the session is refused (model_retired, with the
+  // replacement) before it exists, not created to fail on its first turn.
+  requireModel(config.model, body.agent_id !== undefined ? "agent_id" : "agent.model");
   const id = opts?.id ?? randomId("sess", 12);
   const now = opts?.createdAtMs ?? Date.now();
   const doc: SessionDoc = {

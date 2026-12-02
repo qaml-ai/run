@@ -760,13 +760,16 @@ export class ApiError extends Error {
   readonly providerError?: string;
 
   readonly unavailableReason?: string;
+  /** With code `model_retired`: the model to move to (named only; never run in the retired model's place). */
+  readonly replacement?: string;
 
-  constructor(status: number, code: string, message: string, extra?: { providerError?: string; unavailableReason?: string }) {
+  constructor(status: number, code: string, message: string, extra?: { providerError?: string; unavailableReason?: string; replacement?: string }) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     if (extra?.unavailableReason) this.unavailableReason = extra.unavailableReason;
+    if (extra?.replacement) this.replacement = extra.replacement;
     if (extra?.providerError) this.providerError = extra.providerError;
   }
 }
@@ -777,18 +780,19 @@ export class ApiError extends Error {
  */
 export function extractApiError(
   err: unknown,
-): { status: number; code: string; message: string; providerError?: string; unavailableReason?: string } | null {
+): { status: number; code: string; message: string; providerError?: string; unavailableReason?: string; replacement?: string } | null {
   if (err instanceof ApiError) {
     return {
       status: err.status,
       code: err.code,
       message: err.message,
       ...(err.unavailableReason ? { unavailableReason: err.unavailableReason } : {}),
+      ...(err.replacement ? { replacement: err.replacement } : {}),
       ...(err.providerError ? { providerError: err.providerError } : {}),
     };
   }
   if (err && typeof err === "object") {
-    const record = err as { status?: unknown; code?: unknown; message?: unknown; providerError?: unknown; unavailableReason?: unknown };
+    const record = err as { status?: unknown; code?: unknown; message?: unknown; providerError?: unknown; unavailableReason?: unknown; replacement?: unknown };
     if (typeof record.status === "number" && typeof record.code === "string") {
       return {
         status: record.status,
@@ -798,6 +802,7 @@ export function extractApiError(
             ? record.message
             : record.code,
         ...(typeof record.unavailableReason === "string" ? { unavailableReason: record.unavailableReason } : {}),
+        ...(typeof record.replacement === "string" ? { replacement: record.replacement } : {}),
         ...(typeof record.providerError === "string" ? { providerError: record.providerError } : {}),
       };
     }
