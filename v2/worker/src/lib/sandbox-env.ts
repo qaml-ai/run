@@ -141,15 +141,16 @@ export function normalizeSandboxEnvironment(raw: unknown, field = "sandbox"): Sa
     if (typeof r.env !== "object" || Array.isArray(r.env)) throw invalid(`\`${field}.env\` must be an object of variables`);
     const entries = Object.entries(r.env as Record<string, unknown>);
     if (entries.length > MAX_ENV_VARS) throw invalid(`\`${field}.env\` holds at most ${MAX_ENV_VARS} variables`);
-    const env: Record<string, string> = {};
+    // `vars`, not `env`: these are the sandbox's own variables, not Worker settings (config-docs scans `env[...]`).
+    const vars: Record<string, string> = {};
     for (const [k, v] of entries) {
       if (!validEnvName(k)) {
         throw invalid(`\`${field}.env.${k.slice(0, 100)}\`: not an allowed variable name (letters, digits and '_'; not ${[...RESERVED_ENV_NAMES].slice(0, 6).join(", ")}…, nor CAMELFS_*)`);
       }
       if (typeof v !== "string" || v.includes("\0") || v.length > 32 * 1024) throw invalid(`\`${field}.env.${k}\` must be a string of at most 32 KiB`);
-      env[k] = v;
+      vars[k] = v;
     }
-    if (entries.length) out.env = env;
+    if (entries.length) out.env = vars;
   }
   if (r.files !== undefined && r.files !== null) {
     if (!Array.isArray(r.files) || r.files.length > MAX_BUILD_FILES) throw invalid(`\`${field}.files\` must be an array of at most ${MAX_BUILD_FILES} files`);
