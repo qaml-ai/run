@@ -51,7 +51,7 @@ export async function stripeRequest(env: StripeEnv, path: string, body?: URLSear
     if (!response.ok) {
       const requestId = response.headers.get("Request-Id");
       if (response.status >= 500 && requestId) onServerError?.(requestId);
-      if (returnCardErrors && response.status >= 400 && response.status < 500 && response.status !== 429) {
+      if (returnCardErrors && response.status >= 400 && response.status < 500 && response.status !== 403 && response.status !== 429) {
         const { error } = await response.json() as StripeObject;
         const missingCard = error?.code === "resource_missing" && (path.startsWith("checkout/sessions/") || path.startsWith("customers/") ||
           error.param === "customer" || error.param === "payment_method" || (!error.param && path === "payment_intents"));

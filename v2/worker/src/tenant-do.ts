@@ -658,6 +658,10 @@ export class TenantDO extends DurableObject<Env> {
   async updateBillingControls(input: BillingPatch & { actor: BillingActor }) { return this.billing().update(input); }
   async applyBillingPatch(input: BillingPatch & { actor: BillingActor }) { return this.billing().update(input); }
   async hasCompletedCardOrder(session: string, sync: boolean) { return this.billing().recorded(session, sync); }
+  async completeUnsaveableStripePayment(input: SavedCardInput) {
+    if (input.source !== "checkout" || input.fingerprint !== null) throw billingError("card_session_incomplete");
+    return this.billing().save(input);
+  }
   async completeStripeCardOrder(input: SavedCardInput) { return this.billing().save(input); }
   async prepareStripeCustomer({ live, missingCustomerId }: { live: boolean; missingCustomerId?: string }) {
     return this.billing().prepareCustomer(live, missingCustomerId);
@@ -2834,7 +2838,15 @@ export class TenantDO extends DurableObject<Env> {
     };
   }
 
+  getBillingPageWithControls(input: { limit: number; cursor?: string }) {
+    return { page: this.billingPageSync(input), controls: this.billing().controls() };
+  }
+
   async getBillingPage(input: { limit: number; cursor?: string }) {
+    return this.billingPageSync(input);
+  }
+
+  private billingPageSync(input: { limit: number; cursor?: string }) {
     const limit = validateBillingLimit(input.limit);
     const before = decodeBillingCursor(input.cursor);
     return {
@@ -2861,22 +2873,36 @@ export class TenantDO extends DurableObject<Env> {
   }
 
   async prepareStripeCheckout(input: { requestId: string; live: boolean; creditMicros: number; billingUrl: string; saveCard?: boolean }) {
-    return this.prepareCheckoutOrder(input, false);
+    const result = this.prepareCheckoutOrder(input, false);
+    if (!result.ok) throw billingError("billing_settings_unavailable");
+    return input.saveCard ? { ...result.order, ...this.billing().orderInfo(result.order.orderId) } : result.order;
   }
 
   async reserveStripePaymentCheckout(input: { requestId: string; live: boolean; creditMicros: number; billingUrl: string }) {
-    const order = this.prepareCheckoutOrder({ ...input, saveCard: true }, true);
-    const binding = this.billing().orderInfo(order.orderId);
+    const result = await this.reserveStripePaymentCheckoutWithConfirmation({ ...input, confirm: false });
+    if (!result.ok) throw billingError("billing_settings_unavailable"); // An older Worker cannot present the quote.
+    return result.order;
+  }
+
+  async reserveStripePaymentCheckoutWithConfirmation(input: { requestId: string; live: boolean; creditMicros: number; billingUrl: string; confirm: boolean }) {
+    const result = this.prepareCheckoutOrder({ ...input, saveCard: true }, true, input.confirm);
+    if (!result.ok) return result;
+    const binding = this.billing().orderInfo(result.order.orderId);
     if (binding.expiresAt !== undefined) await this.scheduleJob(TENANT_AUTO_TOP_UP_JOB, binding.expiresAt);
-    return { ...order, ...binding };
+    return { ok: true as const, order: { ...result.order, ...binding } };
   }
 
   private prepareCheckoutOrder(input: { requestId: string; live: boolean; creditMicros: number; billingUrl: string; saveCard?: boolean },
-    recordsSession: boolean) {
+    recordsSession: boolean, confirmed = false) {
     this.requireProfile();
     const billingReady = (input.saveCard || this.env.STRIPE_AUTO_TOP_UP === "on") && this.billing().checkoutStorage(input.saveCard === true);
     return this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
+      if (input.saveCard && !confirmed && !sql.exec("SELECT 1 FROM stripe_checkout_orders WHERE request_id=? AND live=?",
+        input.requestId, Number(input.live)).toArray().length) {
+        const preview = this.billing().paymentConfirmation(input.creditMicros);
+        if (preview) return preview;
+      }
       const inserted = sql.exec(`INSERT OR IGNORE INTO stripe_checkout_orders (request_id, live, order_id, credit_micros, billing_url, created_at)
         VALUES (?1, ?2, ?3, ?4, ?5, ?6)`, input.requestId, Number(input.live), crypto.randomUUID(), input.creditMicros, input.billingUrl, Date.now());
       const row = sql.exec<{ order_id: string; credit_micros: number; billing_url: string; created_at: number }>(
@@ -2888,10 +2914,9 @@ export class TenantDO extends DurableObject<Env> {
       if (billingReady) {
         this.billing().bindCheckout(row.order_id, inserted.rowsWritten > 0, input.saveCard === true, input.live);
       }
-      if (!input.saveCard) return { orderId: row.order_id, billingUrl: row.billing_url };
       // A Worker predating the hold protocol cannot return an unrecorded URL. Its plain purchases still use this RPC.
-      if (!recordsSession && !this.billing().checkoutSessionRecorded(row.order_id)) throw billingError("billing_settings_unavailable");
-      return { billingUrl: row.billing_url, ...this.billing().orderInfo(row.order_id) };
+      if (input.saveCard && !recordsSession && !this.billing().checkoutSessionRecorded(row.order_id)) throw billingError("billing_settings_unavailable");
+      return { ok: true as const, order: { orderId: row.order_id, billingUrl: row.billing_url } };
     });
   }
 

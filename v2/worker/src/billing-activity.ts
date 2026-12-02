@@ -1,5 +1,5 @@
 import { Buffer } from "node:buffer";
-import { readBillingControls } from "./billing-controls.ts";
+import { maskBillingControls, readBillingControls } from "./billing-controls.ts";
 import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 import { ApiError, type Env } from "./types.ts";
 
@@ -138,15 +138,26 @@ export async function readBillingView(env: Env, tenantId: string, input: { limit
   validateBillingLimit(input.limit);
   decodeBillingCursor(input.cursor);
   const tenant = getTenantStub(env, tenantId);
-  const page = tenant.getBillingPage(input).catch(async error => {
-    if (!isMissingRpcMethod(error, "getBillingPage")) throw error;
-    if (input.cursor !== undefined) {
-      throw new ApiError(503, "billing_paging_unavailable", "Paging billing activity isn't available on this account yet. Try again later today.");
+  async function readPage() {
+    if (includeControls) {
+      try {
+        const { page, controls } = await tenant.getBillingPageWithControls(input);
+        return { ...page, ...maskBillingControls(env, controls) };
+      } catch (error) {
+        if (!isMissingRpcMethod(error, "getBillingPageWithControls")) throw error;
+      }
     }
-    const legacy = await tenant.getBillingSummary();
-    return { ...legacy, recent: legacy.recent.slice(0, input.limit) };
-  });
-  const [summary, infra] = await Promise.all([page, tenant.getInfraCredit()]);
-  const controls = includeControls ? await readBillingControls(env, tenantId, true) : undefined;
-  return { ...summary, ...controls, ...(infra ? { infraCreditUsd: infra.remainingUsd } : {}) };
+    const page = await tenant.getBillingPage(input).catch(async error => {
+      if (!isMissingRpcMethod(error, "getBillingPage")) throw error;
+      if (input.cursor !== undefined) {
+        throw new ApiError(503, "billing_paging_unavailable", "Paging billing activity isn't available on this account yet. Try again later today.");
+      }
+      const legacy = await tenant.getBillingSummary();
+      return { ...legacy, recent: legacy.recent.slice(0, input.limit) };
+    });
+    const controls = includeControls ? await readBillingControls(env, tenantId, true) : undefined;
+    return { ...page, ...controls };
+  }
+  const [page, infra] = await Promise.all([readPage(), tenant.getInfraCredit()]);
+  return { ...page, ...(infra ? { infraCreditUsd: infra.remainingUsd } : {}) };
 }

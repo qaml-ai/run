@@ -62,7 +62,7 @@ export class StripeServer extends WorkerEntrypoint<Env> {
         }
       }
       const card = (saved.setup_intent ?? saved.payment_intent).payment_method.card;
-      if (fingerprint) card.fingerprint = fingerprint;
+      if (fingerprint !== undefined) card.fingerprint = fingerprint;
       if (expYear) card.exp_year = expYear;
       if (last4) card.last4 = last4;
       return Response.json({});
@@ -81,12 +81,14 @@ export class StripeServer extends WorkerEntrypoint<Env> {
       return Response.json({});
     }
     if (path === "/_chargeSnapshot") {
-      const { intent } = await request.json() as Json;
+      const { intent, replacementFingerprint, missingFingerprint } = await request.json() as Json;
       const pi = intents.get(intent)!;
-      const charge = { id: id("ch"), payment_intent: pi.id, payment_method_details: { card: pi.payment_method.card } };
+      const charge = { id: id("ch"), payment_intent: pi.id, payment_method_details: { card: { ...pi.payment_method.card } } };
       charges.set(charge.id, charge);
       pi.latest_charge = charge.id;
-      pi.payment_method = null;
+      if (missingFingerprint) charge.payment_method_details.card.fingerprint = null;
+      if (replacementFingerprint) pi.payment_method.card.fingerprint = replacementFingerprint;
+      else pi.payment_method = null;
       return Response.json(charge);
     }
     const form = new URLSearchParams(await request.text());
@@ -103,6 +105,7 @@ export class StripeServer extends WorkerEntrypoint<Env> {
     const outcome = faults.get(path + url.search)?.shift() ??
       ((path.startsWith("/v1/payment_intents")) ? outcomes.shift() : undefined) ?? {};
     if (outcome.networkBefore) return networkFailure();
+    if (outcome.http === 403) return Response.json({ error: { type: "invalid_request_error", code: "permission_denied" } }, { status: 403 });
     if (outcome.http === 429) return Response.json({}, { status: 429 });
     const execute = async () => {
       const metadata = Object.fromEntries(Object.entries(params).filter(([k]) => k.startsWith("metadata[")).map(([k,v]) => [k.slice(9,-1),v]));

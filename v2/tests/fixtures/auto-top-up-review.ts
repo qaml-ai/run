@@ -14,10 +14,175 @@ const creates = async (f: BillingFixture, tenant: string) =>
   (await f.calls("/v1/payment_intents")).filter((r: { params: Record<string,string> }) => r.params["metadata[tenant]"] === tenant);
 
 export const reviewCases: Record<string, (fixture: BillingFixture) => Promise<void>> = {
+  async "A card-saving payment confirms the projected automatic charge"(f) {
+    for (const [opening, count] of [[0, 1], [-1000, 2], [96, 0]] as const) {
+      const a = await f.account();
+      f.ok(await a.patch({ monthlyCapUsd: count === 2 ? 2000 : 1000, confirm: true }));
+      f.ok(await a.sync(await a.setup({ thresholdUsd: 100, amountUsd: 1000 })));
+      await f.fake("_outcomes", [{ code: "card_declined" }]);
+      await a.stub.tick();
+      assert.equal((await a.get()).autoTopUp.pausedReason, "card_declined");
+      if (opening) await a.stub.addCredits({ amountUsd: opening, refId: "opening" });
+      const body = { amountUsd: 5, requestId: crypto.randomUUID(), saveCard: true };
+      if (count) {
+        const before = (await f.state()).requests.length;
+        const preview = f.error(await a.billing("/checkout", "POST", body), 409, "confirmation_required");
+        const message = count === 1
+          ? "With this payment's $5.00 of credit, your credit will be $5.00, under $100.00, so auto top-up then charges $1,055.00 to your card, adding $1,000.00 of credit."
+          : "With this payment's $5.00 of credit, your credit will be $-995.00, under $100.00, so auto top-up then charges $2,110.00 to your card: 2 top-ups of $1,055.00, adding $2,000.00 of credit.";
+        assert.deepEqual(preview.effect.chargesNow, { topUps: count, chargeUsd: count * 1055 });
+        assert.equal(preview.effect.chargesNowUsd, count * 1055);
+        assert.equal(preview.effect.message, message);
+        assert.equal(preview.error.message, message + " Send confirm: true to apply it.");
+        assert.equal((await f.state()).requests.length, before);
+        // The previous Worker cannot display the quote. Its reservation must also leave no order or hold.
+        await assert.rejects(a.stub.reserveStripePaymentCheckout({ requestId: body.requestId, live: false, creditMicros: 5e6,
+          billingUrl: "https://billing.test/console/billing" }), { code: "billing_settings_unavailable" });
+        assert.deepEqual(await a.stub.holds(), []);
+      }
+      const order = f.ok(await a.billing("/checkout", "POST", count ? { ...body, confirm: true } : body));
+      assert.deepEqual(f.ok(await a.billing("/checkout", "POST", body)), order);
+      const purchase = (await f.state()).sessions.at(-1);
+      await f.post("checkout.session.completed", purchase);
+      assert.equal((await a.get()).autoTopUp.charging?.chargeUsd, count ? 1055 : undefined);
+      for (let i = 0; i <= count; i++) await a.stub.tick();
+      assert.deepEqual((await creates(f, a.id)).slice(1).map((r: { params: { amount: string } }) => r.params.amount), Array(count).fill("105500"));
+      assert.equal((await a.get()).balanceUsd, opening + 5 + 1000 * count);
+    }
+  },
+
+  async "A sent thousand-dollar attempt goes lookup-only after lowering the amount"(f) {
+    const a = await f.account();
+    f.ok(await a.patch({ monthlyCapUsd: 1000, confirm: true }));
+    f.ok(await a.sync(await a.setup({ thresholdUsd: 5, amountUsd: 1000 })));
+    await f.fake("_outcomes", [{ code: "processing_error" }]);
+    await a.stub.tick();
+    const [sent] = await a.stub.attempts();
+    f.ok(await a.patch({ autoTopUp: { amountUsd: 5 } }));
+    await a.stub.makeDue();
+    await a.stub.tick();
+    assert.equal((await f.calls(`/v1/payment_intents/${sent.payment_intent}/confirm`)).length, 0);
+    assert.equal((await a.get()).balanceUsd, 0);
+    await f.fake("_intent", { intent: sent.payment_intent, status: "succeeded" });
+    await a.stub.makeDue();
+    await a.stub.tick();
+    assert.equal((await a.get()).balanceUsd, 1000);
+    assert.deepEqual((await a.stub.attempts()).map(row => row.status), ["succeeded"]);
+    assert.equal((await creates(f, a.id)).length, 1);
+  },
+
+  async "A late decline pauses the same physical card saved under a new ID"(f) {
+    for (const code of ["card_declined", "authentication_required"]) {
+      const a = await f.charge(settings);
+      const pm = (await f.state()).sessions.at(-1).setup_intent.payment_method;
+      await f.fake("_outcomes", [{ status: "processing" }]);
+      await a.stub.tick();
+      const [sent] = await a.stub.attempts();
+      const replacement = await a.setup();
+      assert.notEqual(replacement.setup_intent.payment_method.id, pm.id);
+      await f.fake("_session", { session: replacement.id, fingerprint: pm.card.fingerprint });
+      f.ok(await a.sync(replacement));
+      await f.fake("_intent", { intent: sent.payment_intent, status: "requires_payment_method", error: { code } });
+      await a.stub.makeDue();
+      await a.stub.tick();
+      assert.equal((await a.get()).autoTopUp.pausedReason, code);
+      await a.stub.tick();
+      assert.equal((await creates(f, a.id)).length, 1);
+      if (code === "authentication_required") {
+        f.ok(await a.patch({ autoTopUp: { enabled: false } }));
+        f.error(await a.patch({ autoTopUp: { enabled: true }, confirm: true }), 409, "card_action_required");
+      }
+    }
+  },
+
+  async "A paid card without a fingerprint releases its hold and keeps the pause"(f) {
+    for (const order of ["webhook first", "sync first", "alarm first"]) {
+      const a = await f.charge(settings);
+      await f.fake("_outcomes", [{ code: "card_declined" }]);
+      await a.stub.tick();
+      const original = await a.stub.savedCardId();
+      f.ok(await a.billing("/checkout", "POST", { amountUsd: 5, saveCard: true, confirm: true }));
+      const purchase = (await f.state()).sessions.at(-1);
+      await f.fake("_session", { session: purchase.id, fingerprint: null });
+      const sync = async () => assert.equal(f.error(await a.sync(purchase), 409, "card_not_saveable").error.message,
+        "Stripe couldn't identify this card, so auto top-up can't use it. Save a different card.");
+      if (order === "sync first") {
+        await sync();
+        assert.equal((await a.stub.holds()).length, 1);
+      }
+      if (order === "alarm first") {
+        await f.post("payment_intent.succeeded", (await f.state()).intents.at(-1));
+        await a.stub.expirePurchases();
+        await a.stub.tick();
+        assert.deepEqual(await a.stub.holds(), []);
+      }
+      await f.post("checkout.session.completed", purchase);
+      await sync();
+      await f.post("checkout.session.completed", purchase);
+      assert.equal(await a.stub.savedCardId(), original);
+      assert.deepEqual(await a.stub.holds(), []);
+      assert.equal((await a.get()).balanceUsd, 5);
+      assert.equal((await a.get()).autoTopUp.pausedReason, "card_declined");
+      await a.stub.tick();
+      assert.equal((await creates(f, a.id)).length, 1);
+    }
+  },
+
+  async "A dispute blocks the fingerprint on the charge before the updated PaymentMethod"(f) {
+    for (const missingFingerprint of [false, true]) {
+      const a = await f.charge();
+      await a.stub.tick();
+      const pi = (await f.state()).intents.at(-1);
+      const original = pi.payment_method.card.fingerprint;
+      const replacement = "fp_replacement";
+      const charge = await f.fake("_chargeSnapshot", { intent: pi.id, replacementFingerprint: replacement, missingFingerprint });
+      await f.post("charge.dispute.created", { id: "dp_purchase", payment_intent: pi.id, charge: charge.id });
+      const blocked = await a.setup();
+      await f.fake("_session", { session: blocked.id, fingerprint: missingFingerprint ? replacement : original });
+      f.error(await a.sync(blocked), 409, "card_disputed");
+      const allowed = await a.setup();
+      await f.fake("_session", { session: allowed.id, fingerprint: missingFingerprint ? original : replacement });
+      f.ok(await a.sync(allowed));
+      assert.equal(await a.stub.savedCardId(), allowed.setup_intent.payment_method.id);
+    }
+  },
+
+  async "Stripe create permission errors retry the same key after write access is granted"(f) {
+    const a = await f.charge();
+    await faults(f, "/v1/payment_intents", { http: 403 }, { http: 403 });
+    for (let i = 0; i < 2; i++) {
+      await a.stub.tick();
+      assert.equal((await f.state()).intents.length, 0);
+      const [pending] = await a.stub.attempts();
+      assert.equal(pending.status, "pending");
+      assert.equal(pending.failure_code, null);
+      assert.equal((await a.get()).autoTopUp.pausedReason, undefined);
+      await a.stub.makeDue();
+    }
+    await a.stub.tick();
+    const calls = await creates(f, a.id);
+    assert.equal(calls.length, 3);
+    assert.ok(calls[0].key);
+    assert.equal(new Set(calls.map((r: { key: string }) => r.key)).size, 1);
+    assert.deepEqual((await a.stub.attempts()).map(row => row.status), ["succeeded"]);
+    assert.equal((await a.get()).balanceUsd, 10);
+  },
+
+  async "A billing GET returns one cap snapshot across a concurrent PATCH"(f) {
+    const a = await f.account();
+    await a.stub.addCredits({ amountUsd: 10, refId: "opening" });
+    f.ok(await a.patch({ monthlyCapUsd: 100, confirm: true }));
+    f.ok(await a.sync(await a.setup(settings)));
+    await a.stub.changeCapDuringNextBillingGet(30);
+    const page = await a.get();
+    assert.equal(page.autoTopUp.remainingThisMonth.topUps, (page.monthlyCapUsd - 10) / 10);
+    assert.equal((await a.get()).monthlyCapUsd, 30);
+  },
+
   async "Paid purchase waits for its card outcome after the PI receipt"(f) {
     for (const via of ["webhook", "sync", "reconcile"]) {
       const a = await f.charge({ thresholdUsd: 10, amountUsd: 50 });
-      f.ok(await a.billing("/checkout", "POST", { saveCard: true, amountUsd: 5 }));
+      f.ok(await a.billing("/checkout", "POST", { saveCard: true, amountUsd: 5, confirm: true }));
       const state = await f.state(), purchase = state.sessions.at(-1);
       if (via === "reconcile") {
         const oldWorker = { ...f.env, STRIPE_AUTO_TOP_UP: undefined };
@@ -88,21 +253,29 @@ export const reviewCases: Record<string, (fixture: BillingFixture) => Promise<vo
     assert.equal((await sent.get()).balanceUsd, 59);
   },
 
-  async "A sent attempt retries with its original settings after PATCH"(f) {
-    const a = await f.account();
-    await a.stub.addCredits({ amountUsd: 6, refId: "opening", kind: "grant" });
-    f.ok(await a.sync(await a.setup(settings)));
-    await f.fake("_outcomes", [{ networkBefore: true }]);
-    await a.stub.tick();
-    f.ok(await a.patch({ autoTopUp: { thresholdUsd: 5, amountUsd: 25 } }));
-    await a.stub.makeDue(120_000);
-    await a.stub.tick();
-    const calls = await creates(f, a.id);
-    assert.equal(calls.length, 2);
-    assert.equal(calls[0].key, calls[1].key);
-    assert.equal(calls[1].params.amount, "1055");
-    assert.equal((await a.get()).balanceUsd, 16);
-    assert.equal((await a.stub.attempts()).length, 1);
+  async "A same-key create retry checks the current threshold and keeps its original amount"(f) {
+    for (const thresholdUsd of [5, 7]) {
+      const a = await f.account();
+      await a.stub.addCredits({ amountUsd: 6, refId: "opening", kind: "grant" });
+      f.ok(await a.sync(await a.setup(settings)));
+      await f.fake("_outcomes", [{ networkBefore: true }]);
+      await a.stub.tick();
+      f.ok(await a.patch({ autoTopUp: { thresholdUsd, amountUsd: 25 } }));
+      await a.stub.makeDue(120_000);
+      await a.stub.tick();
+      const calls = await creates(f, a.id);
+      if (thresholdUsd === 5) {
+        assert.equal(calls.length, 1);
+        assert.equal((await a.get()).balanceUsd, 6);
+        assert.equal((await a.stub.attempts())[0].lookup_only, 1);
+      } else {
+        assert.equal(calls.length, 2);
+        assert.equal(calls[0].key, calls[1].key);
+        assert.equal(calls[1].params.amount, "1055");
+        assert.equal((await a.get()).balanceUsd, 16);
+      }
+      assert.equal((await a.stub.attempts()).length, 1);
+    }
   },
 
   async "Credit crossing the threshold during card setup charges once"(f) {

@@ -126,6 +126,7 @@ Standard error envelope:
   credits the purchase. Starting a payment that saves a card pauses automatic charges until both the credit and
   the card order's outcome are recorded, or the Stripe checkout expires unpaid (after an hour).
   Only a card order started after a card pause can clear it. Recovery takes effect after the last hold ends.
+  If Stripe cannot identify the paid card, sync returns `409 card_not_saveable`. The receipt releases the hold. The saved card and any card pause stay in place.
   The completion webhook also records the session. Errors include `404 card_session_not_found`,
   `409 card_session_incomplete`, `409 card_setup_superseded` and `409 card_disputed`. A disputed fingerprint makes the order ineligible even
   with a new payment-method ID. The webhook acknowledges the refusal and the payment method is detached.
@@ -148,8 +149,8 @@ Standard error envelope:
 - An opened or lost dispute on any purchase forgets the saved card for that Stripe mode and turns auto top-up off
   with `offReason: "dispute"`. With the flag on, the webhook records the disputed purchase. If the account has ever started saving a card, fingerprint lookup failures return 502 after stopping charges. Other accounts resolve the fingerprint before their first card order. An unavailable lookup then returns `503 stripe_unavailable`.
   Redelivery removes an active card with the disputed fingerprint. A replacement must have a different fingerprint.
-- An ambiguous create or reconfirm blocks replacement attempts. Each retry must fit the current cap and use the same
-  card and idempotency key. While ineligible or after 22 hours, the alarm retrieves the known PaymentIntent or lists
+- An ambiguous create or reconfirm blocks replacement attempts. Stripe retries use the same card and idempotency key. Each retry must fit the current amount and monthly cap,
+  and credit must still be below the current threshold. While ineligible or after 22 hours, the alarm retrieves the known PaymentIntent or lists
   the customer's PaymentIntents and matches `metadata.order`. Restoring eligibility before 22 hours permits same-key retries.
   At 23 hours an unknown outcome enters `needs_review`. Empty or failed lookups keep the reservation, and polling continues. An unsent attempt can be cancelled immediately.
 - `POST /v2/admin/ops/auto-top-up/resolve` (admin) takes `{ tenantId, attemptId, reason, outcome?: "not_created" }` and the operator's
@@ -180,7 +181,9 @@ Standard error envelope:
   - For up to a day after a deploy, an account whose data still runs older code answers both with
     `503 usage_by_agent_unavailable`. Without `by` or `agent` the response is exactly as before.
 - `POST /v2/billing/credits` (admin/topup): `{ amountUsd, refId, note? }` -> `{ balanceUsd }`
-- `POST /v2/billing/checkout` (tenant authentication): `{ amountUsd, requestId?, saveCard?: boolean }` -> `{ url, amountUsd, feeUsd, totalUsd }`. `saveCard: false` and omitting the field both make a plain purchase. With console sign-in and the flag on, `saveCard: true` also saves the card for future off-session payments. Buys $5–$1,000 in whole cents, plus a 5.5% fee rounded to cents. Redirect to Stripe's returned Checkout URL; only the paid webhook adds credit.
+- `POST /v2/billing/checkout` (tenant authentication): `{ amountUsd, requestId?, saveCard?: boolean, confirm?: boolean }` -> `{ url, amountUsd, feeUsd, totalUsd }`. `saveCard: false` and omitting the field both make a plain purchase. With console sign-in and the flag on, `saveCard: true` also saves the card for future off-session payments. Buys $5–$1,000 in whole cents, plus a 5.5% fee rounded to cents. Redirect to Stripe's returned Checkout URL; only the paid webhook adds credit.
+  When a card-saving payment would trigger an automatic charge, Checkout returns `409 confirmation_required` with the projected credit and charge.
+  Send `confirm: true` to create the order. A retry of the same order uses its original confirmation.
 - `POST /v2/billing/stripe/webhook` (Stripe signature authentication): receives paid Checkout/PaymentIntent events, card setup, refunds and disputes. A new dispute turns auto top-up off. Losing a dispute reverses credit. Purchase credit is idempotent by PaymentIntent. See [v2 billing setup](../../docs/operations/billing.md#v2-credit-purchases) for secrets and event subscriptions.
 - `PUT /v2/definitions/:slug` / `GET /v2/definitions` / `GET /v2/definitions/:slug` / `DELETE /v2/definitions/:slug`
   - MCP server and webhook tool `headers` are write-only, as on agents. Reads and the `PUT` echo return each header

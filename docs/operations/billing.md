@@ -95,7 +95,7 @@ Only a card order started after a card pause can clear it. Recovery takes effect
 | --- | --- |
 | Paid | The alarm or signed webhook credits the account once by `stripe:<pi>`. |
 | Processing or awaiting capture | Poll the same PaymentIntent every five minutes. At 23 hours, pause for review and alert ops once. Polling continues and settlement clears the review pause. |
-| Network failure, 429 or 5xx | Back off at 30 seconds, 2, 10 and 30 minutes, then hourly. While still eligible and under 22 hours old, retry with the same key. When a retry would exceed the current cap, or after 22 hours, retrieve the known PaymentIntent or list the customer's intents and adopt a matching order. At 23 hours an unknown outcome pauses for review. Lookups continue while awaiting a definitive result. |
+| Network failure, 429 or 5xx | Back off at 30 seconds, 2, 10 and 30 minutes, then hourly. While still eligible and under 22 hours old, retry with the same key. When a retry exceeds the current amount or cap, when credit meets the current threshold, or after 22 hours, retrieve the known PaymentIntent or list the customer's intents and adopt a matching order. At 23 hours an unknown outcome pauses for review. Lookups continue while awaiting a definitive result. |
 | Processing error without a decline code | Confirm the same intent after 1 and 10 minutes. A further failure pauses automatic purchases. |
 | Decline or insufficient funds | Pause with `card_declined` or `insufficient_funds`. The cardholder can resume or replace the card. |
 | Authentication required | Pause with `authentication_required`. Confirm the card with a Stripe-hosted credit purchase that saves it again. |
@@ -131,23 +131,21 @@ The Billing page shows the pause reason. Failure email follows once v2 has an em
 
 With the var off, disputes follow the original purchase reversal path. Opened disputes are ignored and a lost close needs only the unexpanded PaymentIntent read. Turning the var off while cards are saved stops recording disputed cards. The emergency stop is to remove PaymentIntents (write).
 
-1. Give the restricted key Customers (write), Checkout Sessions (write), SetupIntents (read), PaymentIntents (write),
-   PaymentMethods (write, for detach) and Charges (read, to recover the disputed card fingerprint when the payment method is missing).
-2. Subscribe the webhook endpoint to `charge.dispute.created`, keeping the six events listed above. Optionally subscribe
-   to `payment_method.automatically_updated`.
-3. In test mode, set `STRIPE_AUTO_TOP_UP=on` on a test Worker and verify each Stripe test card.
-   - `4242 4242 4242 4242` saves. One automatic purchase charges once, credits once and Stripe emails a receipt.
-   - `4000 0025 0000 3155` completes 3D Secure when saved. A later off-session top-up succeeds.
-   - `4000 0000 0000 0341` saves, then declines an automatic purchase. Check for `card_declined`. Replacing it with 4242 resumes purchases.
-   - `4000 0027 6000 3184` requires authentication on each charge. Check for `authentication_required`. Confirm card pays on Stripe and resumes auto top-up.
-   - Refund one automatic charge in the Dashboard. Verify that auto top-up turns off and the ledger has one credit and one reversal.
-4. Locate PaymentIntents write access for the restricted key in the Stripe Dashboard. For the **immediate emergency stop**,
-   remove write access and keep read access for reconciliation.
-   Stripe rejects new automatic charges and confirmations as API errors. The attempts back off and unresolved errors go to review.
-   Payments Stripe accepted before the stop can still be credited.
-5. Only after those checks, set `STRIPE_AUTO_TOP_UP=on` in production with the live key and webhook configured.
-6. Before rolling back an enabled Worker, remove PaymentIntents write from the restricted key.
-   After rolling forward, resend the `charge.refunded`, `refund.updated` and `charge.dispute.*` events from the rollback window before giving the key PaymentIntents (write) again.
+1. Give the restricted key: Customers (write), Checkout Sessions (write), SetupIntents (read), PaymentIntents (read), PaymentMethods (write, to detach a replaced card), Charges (read, for a disputed card's fingerprint).
+2. Subscribe the webhook endpoint to `charge.dispute.created`, keeping the six existing events. Optionally add `payment_method.automatically_updated`.
+3. Set `STRIPE_AUTO_TOP_UP=on`.
+4. In the Dashboard, list every dispute that isn't closed and resend each one's `charge.dispute.created` event. Check each delivery returned 200.
+5. Only then give the key PaymentIntents (write).
+
+Until step 5, a top-up attempt fails Stripe's permission check before it executes and is retried with the same key, so nothing is charged and nothing is lost.
+
+Run the checklist in test mode and verify these cases before repeating it in production.
+
+- `4242 4242 4242 4242` saves. One automatic purchase charges once, credits once and Stripe emails a receipt.
+- `4000 0025 0000 3155` completes 3D Secure when saved. A later off-session top-up succeeds.
+- `4000 0000 0000 0341` saves, then declines an automatic purchase. Check for `card_declined`. Replacing it with 4242 resumes purchases.
+- `4000 0027 6000 3184` requires authentication on each charge. Check for `authentication_required`. Confirm card pays on Stripe and resumes auto top-up.
+- Refund one automatic charge in the Dashboard. Verify that auto top-up turns off and the ledger has one credit and one reversal.
 
 #### Rollback after enabling auto top-up
 

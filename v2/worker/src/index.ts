@@ -837,7 +837,7 @@ app.patch("/v2/billing", async c => {
 app.post("/v2/billing/card", c => c.env.STRIPE_AUTO_TOP_UP === "on" ? createCardSetup(c.env, c.req.raw) : c.notFound());
 app.post("/v2/billing/card/sync", async c => c.env.STRIPE_AUTO_TOP_UP === "on" ? c.json(await syncCard(c.env, c.req.raw)) : c.notFound());
 app.delete("/v2/billing/card", async c => c.env.STRIPE_AUTO_TOP_UP === "on" ? c.json(await removeCard(c.env, c.req.raw)) : c.notFound());
-app.post("/v2/billing/checkout", async (c) => c.json(await createStripeCheckout(c.env, c.req.raw)));
+app.post("/v2/billing/checkout", (c) => createStripeCheckout(c.env, c.req.raw));
 app.post("/v2/billing/stripe/webhook", async (c) => c.json(await handleStripeWebhook(c.env, c.req.raw)));
 
 app.post("/v2/billing/credits", async (c) => {

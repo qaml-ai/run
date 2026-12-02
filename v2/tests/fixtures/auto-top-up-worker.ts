@@ -55,6 +55,17 @@ export class TenantDO extends BaseTenantDO {
   }
   // Advance the actual alarm handler explicitly, leaving Retry/lease deadlines inspectable between calls.
   override async alarm() {}
+  private capDuringGet?: number;
+  changeCapDuringNextBillingGet(cap: number) { this.capDuringGet = cap; }
+  override async getInfraCredit() {
+    // This RPC runs alongside the summary read, before a separate controls read could start.
+    if (this.capDuringGet !== undefined) {
+      const monthlyCapUsd = this.capDuringGet;
+      this.capDuringGet = undefined;
+      assert.ok((await this.applyBillingPatch({ monthlyCapUsd, confirm: true, actor: { kind: "console", keyId: "", keyPrefix: "" } })).ok);
+    }
+    return super.getInfraCredit();
+  }
   private failRecord = false;
   failSessionRecording() { this.failRecord = true; }
   override async recordStripeCheckoutSession(order: string, session: string) {
@@ -132,7 +143,7 @@ export class TenantDO extends BaseTenantDO {
   }
   legacySettings() { this.ctx.storage.sql.exec("UPDATE auto_top_up SET threshold_cents=2500,amount_cents=1000"); }
   previousBillingSchema() {
-    this.ctx.storage.sql.exec(`DROP INDEX auto_top_up_failed_card; ALTER TABLE auto_top_up_attempts DROP COLUMN confirm_count; ALTER TABLE auto_top_up_attempts DROP COLUMN first_threshold_cents; DROP INDEX stripe_pending_refunds_by_intent; DROP INDEX stripe_checkout_holds_ready; DROP INDEX auto_top_up_month; DROP INDEX auto_top_up_latest_success; DROP INDEX auto_top_up_review;
+    this.ctx.storage.sql.exec(`DROP TABLE stripe_unsaveable_sessions; ALTER TABLE auto_top_up_attempts DROP COLUMN fingerprint; DROP INDEX auto_top_up_failed_card; ALTER TABLE auto_top_up_attempts DROP COLUMN confirm_count; ALTER TABLE auto_top_up_attempts DROP COLUMN first_threshold_cents; DROP INDEX stripe_pending_refunds_by_intent; DROP INDEX stripe_checkout_holds_ready; DROP INDEX auto_top_up_month; DROP INDEX auto_top_up_latest_success; DROP INDEX auto_top_up_review;
       DROP TABLE stripe_pending_purchases; DROP TABLE stripe_pending_reversals; ALTER TABLE stripe_cards DROP COLUMN order_created_at;
       ALTER TABLE stripe_cards DROP COLUMN fingerprint; ALTER TABLE auto_top_up_attempts DROP COLUMN last_create_at;
       ALTER TABLE auto_top_up_attempts DROP COLUMN stripe_request_id; ALTER TABLE auto_top_up_attempts DROP COLUMN held_retry_at; ALTER TABLE auto_top_up_attempts DROP COLUMN first_cap_usd;
@@ -466,7 +477,7 @@ export default {
       const purchase = await charge({ thresholdUsd, amountUsd: Math.max(thresholdUsd, 10) });
       await fake("_outcomes", [{ code: "authentication_required" }]);
       await purchase.stub.tick();
-      ok(await purchase.billing("/checkout", "POST", { amountUsd: 10, saveCard: true }));
+      ok(await purchase.billing("/checkout", "POST", { amountUsd: 10, saveCard: true, confirm: true }));
       const paid = (await state()).sessions.at(-1);
       if (syncFirst) {
         ok(await purchase.sync(paid));
@@ -494,7 +505,7 @@ export default {
 
     // Multiple paid sessions hold both unpaused accounts and card recovery until the last receipt.
     const paidCheckout = async (subject: Awaited<ReturnType<typeof account>>, amountUsd: number) => {
-      ok(await subject.billing("/checkout", "POST", { amountUsd, saveCard: true }));
+      ok(await subject.billing("/checkout", "POST", { amountUsd, saveCard: true, confirm: true }));
       return (await state()).sessions.at(-1);
     };
     for (const paused of [false, true]) {
