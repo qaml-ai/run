@@ -148,7 +148,7 @@ So a support trace goes: SDK `request_id` → log line → `run_id` → `GET /v2
 | session threads | the primary thread, and in a multiagent session one child thread per agent the coordinator starts (see Multiagent sessions) |
 | `multiagent` (`multiagent_20261001`, `coordinator`) | the `delegate` builtin, restricted to one camelRun definition per roster entry (`delegateRoster`) |
 | `user.interrupt` | `POST /v2/agents/:key/abort` |
-| `budget.max_list_cost` | each run gets `spendLimitUsd` = budget − spend so far; a run stopped by it idles with `stop_reason: budget_reached` |
+| `budget.max_list_cost` | each run (message or outcome) gets `spendLimitUsd` = budget − the cost of every earlier run of the session, computed again when a queued run starts, so a turn queued behind another sees what that one spent; at $0 left the run fails before any model call. A run stopped by it idles with `stop_reason: budget_reached`. The model call in flight when the limit is reached finishes and is billed, so a run can end a little over the budget |
 | events list / stream | rebuilt from camelRun history (durable), recent runs and pending inputs, plus a small log of interrupts and confirmations |
 
 ### Read-only workspaces
@@ -291,7 +291,7 @@ Each hot route makes one TenantDO call before it touches the agent: `TenantDO.co
 | Route | TenantDO | AgentDO |
 |---|---|---|
 | `POST /v1/sessions` | key, agent, environment, asked version, provider list and a spare agent id; then the shared `PUT /v2/agents/:key` handler's `authorizeAndPrepareAgent`, which also writes the session document | `initAgent` |
-| `POST /v1/sessions/:id/events` (message) | key, session document, and the first event's `authorizeAndPrepareRun` (slot, provider key) | `startRun`, or `startSessionRun` with a budget (it subtracts the session's spend itself) |
+| `POST /v1/sessions/:id/events` (message) | key, session document, and the first event's `authorizeAndPrepareRun` (slot, provider key) | `startRun`, or `startSessionRun` with a budget (it subtracts the session's spend itself, again when the run starts) |
 | `POST /v1/sessions/:id/events` (tool result or confirmation) | key, session document, `authorizeAndPrepareRun` for `agent:read` then `agent:input` | `respondToToolCall` (finds the pending input and answers it) |
 | `GET /v1/sessions/:id/events/stream` (and the thread stream), `GET /v1/sessions/:id` | key and session document | run state and history tail, with the event socket opening alongside |
 

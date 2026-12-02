@@ -471,6 +471,11 @@ export class AgentDO extends DurableObject<Env> {
     if (!runColumns.some((column) => column.name === "actor")) {
       this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN actor TEXT");
     }
+    if (!runColumns.some((column) => column.name === "session_budget_usd")) {
+      // A Managed Agents session's cumulative budget (startSessionRun): the run's limit is recomputed from it when the
+      // run starts (runSpendLimit), so a turn queued behind another one sees what that one spent (#1439).
+      this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN session_budget_usd REAL");
+    }
     if (!runColumns.some((column) => column.name === "origin_json")) {
       this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN origin_json TEXT");
     }
@@ -1738,10 +1743,40 @@ export class AgentDO extends DurableObject<Env> {
     }
   }
 
+  /**
+   * The spend limit a run starts with. A run of a session with a cumulative budget (`session_budget_usd`) gets what the
+   * budget leaves after every earlier run of this agent, read when the run starts rather than when it was queued, and
+   * never more than it was queued with. The limit is written back so a run recovered after a restart keeps it.
+   */
   private runSpendLimit(runId: string): number | null {
-    return this.ctx.storage.sql
-      .exec<{ spend_limit_usd: number | null }>("SELECT spend_limit_usd FROM runs WHERE id = ?1", runId)
-      .one().spend_limit_usd;
+    const sql = this.ctx.storage.sql;
+    const row = sql
+      .exec<{ spend_limit_usd: number | null; session_budget_usd: number | null }>(
+        "SELECT spend_limit_usd, session_budget_usd FROM runs WHERE id = ?1",
+        runId,
+      )
+      .one();
+    if (row.session_budget_usd === null) return row.spend_limit_usd;
+    const left = Math.max(0, row.session_budget_usd - this.lifetimeRunSpendUsd(runId));
+    const limit = row.spend_limit_usd === null ? left : Math.min(row.spend_limit_usd, left);
+    if (limit !== row.spend_limit_usd) sql.exec("UPDATE runs SET spend_limit_usd = ?1 WHERE id = ?2", limit, runId);
+    return limit;
+  }
+
+  /**
+   * What every run of this agent has cost so far (`usage_json.costUsd`), apart from `exceptRunId`. All runs, not the
+   * 64 `getRunState` lists; followers (`batched_into`) mirror their primary's usage and are not counted twice.
+   */
+  private lifetimeRunSpendUsd(exceptRunId?: string): number {
+    return Number(
+      this.ctx.storage.sql
+        .exec<{ cost: number | null }>(
+          `SELECT SUM(COALESCE(json_extract(usage_json, '$.costUsd'), 0)) AS cost FROM runs
+           WHERE batched_into IS NULL AND id IS NOT ?1`,
+          exceptRunId ?? null,
+        )
+        .one().cost ?? 0,
+    );
   }
 
   private runOutputSchemaRetries(runId: string): number | null {
@@ -1821,6 +1856,7 @@ export class AgentDO extends DurableObject<Env> {
   private async enqueueOrRunPi(
     body: StartRunInput,
     hints?: StartRunHints,
+    sessionBudgetUsd?: number,
   ): Promise<RunRecord> {
     this.assertNotForkSeeding();
     if (this.destroying) {
@@ -1990,8 +2026,8 @@ export class AgentDO extends DurableObject<Env> {
     const now = Date.now();
     this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec(
-        `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json)
-         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)`,
+        `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd)
+         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)`,
         runId,
         idempotencyKey,
         whileRunning,
@@ -2006,6 +2042,7 @@ export class AgentDO extends DurableObject<Env> {
         keyScope,
         body.origin ? JSON.stringify(body.origin) : null,
         outcome ? JSON.stringify({ ...outcome, evaluations: [] }) : null,
+        sessionBudgetUsd ?? null,
       );
       if (body.channelWatch) {
         if (body.channelWatch.tenantId !== cfg.tenantId) throw new ApiError(403, "forbidden", "A channel may only watch its own tenant's runs");
@@ -3729,14 +3766,17 @@ export class AgentDO extends DurableObject<Env> {
   }
 
   /**
-   * `startRun` for a Managed Agents session with a cumulative budget: the run's spend limit is what the budget leaves
-   * after the costs of the runs `getRunState` lists, computed here instead of by a separate read first.
+   * `startRun` for a Managed Agents session with a cumulative budget. The run is queued with what the budget leaves
+   * after every run of this agent so far, and keeps the budget: when it starts, `runSpendLimit` takes off what the
+   * turns ahead of it spent while it waited (#1439).
    */
   async startSessionRun(body: StartRunInput, hints: StartRunHints | undefined, sessionBudgetUsd: number): Promise<RunRecord> {
     this.ensureSql();
-    const { runs } = await this.getRunState();
-    const spent = runs.reduce((acc, r) => acc + (r.usage?.costUsd ?? 0), 0);
-    return this.startRun({ ...body, spendLimitUsd: Math.max(0, sessionBudgetUsd - spent) }, hints);
+    if (!Number.isFinite(sessionBudgetUsd) || sessionBudgetUsd < 0) {
+      throw new ApiError(400, "invalid_spend_limit", "The session budget must be a finite non-negative amount");
+    }
+    const spendLimitUsd = Math.max(0, sessionBudgetUsd - this.lifetimeRunSpendUsd());
+    return this.startRun({ ...body, spendLimitUsd }, hints, sessionBudgetUsd);
   }
 
   /**
@@ -3761,7 +3801,7 @@ export class AgentDO extends DurableObject<Env> {
     return { ok: true, run: await this.respondToInput(input.id, body, true) };
   }
 
-  async startRun(body: StartRunInput, hints?: StartRunHints): Promise<RunRecord> {
+  async startRun(body: StartRunInput, hints?: StartRunHints, sessionBudgetUsd?: number): Promise<RunRecord> {
     this.ensureSql();
     if (typeof body.prompt !== "string") {
       throw new ApiError(400, "invalid_request", "`prompt` must be a string");
@@ -3779,7 +3819,7 @@ export class AgentDO extends DurableObject<Env> {
       await this.ensurePiEngine().browserSessions().putRunCredentials(runId, creds);
       body = { ...body, browserCredentials: undefined };
     }
-    return this.enqueueOrRunPi(body, hints);
+    return this.enqueueOrRunPi(body, hints, sessionBudgetUsd);
   }
 
   // ---- Delegation: a child run tells the parked parent task when it settles ----
