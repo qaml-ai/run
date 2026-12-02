@@ -560,7 +560,9 @@ Telegram, Slack (one workspace, your own app), email (Cloudflare Email Service) 
 - `http` channels: `POST /v2/channels/:id/inbound` `{ text | prompt | message, threadId?, endUser? }` (tenant bearer, or
   the channel's signature) -> `202 { ok, accepted, channelId, threadId, agentId, agentKey, runId, status, reply,
   endUser? }`, waiting for the run. With `scope: "user"` each `endUser` (1-128 of `A-Za-z0-9._:@+-`) gets the agent
-  `ch_<channel>_u_<endUser>`. `?stream=1` or `Accept: text/event-stream` returns the run's events as SSE (headers
+  `ch_<channel>_uh_<sha256 hex of endUser>`. An agent made under the earlier key `ch_<channel>_u_<endUser>` is kept
+  only when the key is exactly that end user's (no character replaced, at most 62 characters) and every run on it has
+  actor `channel:http:<endUser>`; otherwise the end user gets the new key. `?stream=1` or `Accept: text/event-stream` returns the run's events as SSE (headers
   `X-CamelRun-Run`, `X-CamelRun-Agent-Key`). An `outboundUrl` gets each reply, signed `X-CamelRun-Signature`.
   - `POST /channels/webhook/:id` serves migrated external webhook URLs and answers `202` without waiting. Both inbound
     routes return HTTP 202 for accepted or duplicate deliveries; Slack URL challenges return HTTP 200. A legacy

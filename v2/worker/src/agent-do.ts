@@ -3583,6 +3583,17 @@ export class AgentDO extends DurableObject<Env> {
     };
   }
 
+  /** The run count and up to two distinct run actors (null for a run with none): who has talked to this agent. */
+  async getRunActors(): Promise<{ runs: number; actors: Array<string | null> }> {
+    this.ensureSql();
+    const runs = Number(this.ctx.storage.sql.exec<{ n: number }>("SELECT COUNT(*) AS n FROM runs").one().n);
+    const actors = this.ctx.storage.sql
+      .exec<{ actor: string | null }>("SELECT DISTINCT actor FROM runs LIMIT 2")
+      .toArray()
+      .map(row => row.actor);
+    return { runs, actors };
+  }
+
   async getOpsRunStats(fromMs: number, untilMs: number): Promise<{
     responses: number;
     endUsers: number;

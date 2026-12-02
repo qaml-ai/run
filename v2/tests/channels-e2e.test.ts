@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
@@ -466,7 +466,29 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
     const a = await json(await request(`/v2/channels/${embed.id}/inbound`, "POST", { text: "from a", endUser: "user-a" }, auth), 202);
     const b = await json(await request(`/v2/channels/${embed.id}/inbound`, "POST", { text: "from b", endUser: "user-b" }, auth), 202);
     assert.notEqual(a.agentKey, b.agentKey);
-    assert.equal(a.agentKey, `ch_${embed.id.replace(/[^a-zA-Z0-9_-]/g, "_")}_u_user-a`);
+    const chan = embed.id.replace(/[^a-zA-Z0-9_-]/g, "_");
+    // End user ids that differ only in punctuation, or past 62 characters, get agents of their own.
+    const dotted = await json(await request(`/v2/channels/${embed.id}/inbound`, "POST", { text: "from a.b", endUser: "a.b" }, auth), 202);
+    const underscored = await json(await request(`/v2/channels/${embed.id}/inbound`, "POST", { text: "from a_b", endUser: "a_b" }, auth), 202);
+    assert.notEqual(dotted.agentId, underscored.agentId);
+    const long = "x".repeat(70);
+    const longA = await json(await request(`/v2/channels/${embed.id}/inbound`, "POST", { text: "long a", endUser: `${long}a` }, auth), 202);
+    const longB = await json(await request(`/v2/channels/${embed.id}/inbound`, "POST", { text: "long b", endUser: `${long}b` }, auth), 202);
+    assert.notEqual(longA.agentId, longB.agentId);
+    assert.equal(a.agentKey, `ch_${chan}_uh_${createHash("sha256").update("user-a").digest("hex")}`);
+    // An agent under the earlier key `ch_<channel>_u_<endUser>` stays that end user's when all its runs are theirs.
+    const runAs = async (key: string, actor: string) => {
+      const put = await request(`/v2/agents/${key}`, "PUT", { definition: "asker" }, auth);
+      assert.ok(put.ok, await put.text());
+      const run = await request(`/v2/agents/${key}/runs`, "POST", { prompt: "earlier turn", actor, wait: true }, auth);
+      assert.ok(run.ok, await run.text());
+    };
+    await runAs(`ch_${chan}_u_kept-user`, "channel:http:kept-user");
+    const kept = await json(await request(`/v2/channels/${embed.id}/inbound`, "POST", { text: "still mine", endUser: "kept-user" }, auth), 202);
+    assert.equal(kept.agentKey, `ch_${chan}_u_kept-user`);
+    await runAs(`ch_${chan}_u_c_d`, "channel:http:c.d");
+    const other = await json(await request(`/v2/channels/${embed.id}/inbound`, "POST", { text: "from c_d", endUser: "c_d" }, auth), 202);
+    assert.equal(other.agentKey, `ch_${chan}_uh_${createHash("sha256").update("c_d").digest("hex")}`);
     const streamed = await request(`/v2/channels/${embed.id}/inbound?stream=1`, "POST", { text: "stream me", endUser: "user-a" }, auth);
     assert.equal(streamed.status, 200);
     assert.match(streamed.headers.get("content-type") ?? "", /text\/event-stream/);
