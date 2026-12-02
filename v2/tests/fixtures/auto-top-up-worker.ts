@@ -261,10 +261,10 @@ function billingFixture(env: FixtureEnv, ctx: ExecutionContext) {
     return a;
   };
   const deliver = (type: string, data: Json, bindings: Env = env) => app.fetch(signedEvent(type, data), bindings, ctx);
-  const admin = async (path: string, method: string, body?: Json) => {
+  const admin = async (path: string, method: string, body?: Json, bindings: Env = env) => {
     const res = await app.fetch(new Request("https://billing.test/v2/admin/" + path, { method,
       headers: { "x-admin-key": env.ADMIN_SECRET!, "x-ops-viewer": "billing-operator", "content-type": "application/json" },
-      ...(body && { body: JSON.stringify(body) }) }), env, ctx);
+      ...(body && { body: JSON.stringify(body) }) }), bindings, ctx);
     return { status: res.status, body: await res.json() as Json };
   };
   return { stub, route, admin, account, ok, error, post, deliver, state, calls, charge, fake, env };
@@ -449,10 +449,10 @@ export default {
     const chain = await account();
     ok(await chain.patch({ monthlyCapUsd: 17 }));
     const chainSettings = { thresholdUsd: 10, amountUsd: 10 };
-    const chainMessage = "Your credit is $0.00, under $10.00, so this charges $10.55 to your card now.";
+    const chainMessage = "Your credit is $0.00, under $10.00, so this charges $10.55 to your card now, adding $10.00 of credit.";
     const setupRequests = (await state()).requests.length;
     const setupPreview = error(await chain.billing("/card", "POST", { autoTopUp: chainSettings }), 409, "confirmation_required");
-    assert.deepEqual(setupPreview.effect.chargesNow, { topUps: 1, chargeUsd: 10.55 });
+    assert.deepEqual(setupPreview.effect.chargesNow, { topUps: 1, chargeUsd: 10.55, creditUsd: 10 });
     assert.equal(setupPreview.effect.chargesNowUsd, 10.55);
     assert.equal(setupPreview.error.message, chainMessage + " Send confirm: true to apply it.");
     assert.equal((await state()).requests.length, setupRequests);
@@ -462,7 +462,7 @@ export default {
     await chain.settle(2);
     assert.equal((await chain.get()).autoTopUp.status, "capped");
     const uncapped = error(await chain.patch({ monthlyCapUsd: 100 }), 409, "confirmation_required");
-    assert.deepEqual(uncapped.effect.chargesNow, { topUps: 1, chargeUsd: 10.55 });
+    assert.deepEqual(uncapped.effect.chargesNow, { topUps: 1, chargeUsd: 10.55, creditUsd: 10 });
     assert.equal((await chain.stub.attempts()).length, 1);
 
     // A replacement with no settings previews the whole chain from the stored settings.
@@ -483,12 +483,13 @@ export default {
     const newer = await superseded.setup({ thresholdUsd: 2, amountUsd: 5 });
     await superseded.stub.tieSetupTimes(older.metadata.order, newer.metadata.order);
     ok(await superseded.sync(newer));
+    const requestsBeforeReplay = (await state()).requests.length;
     await post("checkout.session.completed", older);
     error(await superseded.sync(older), 409, "card_setup_superseded");
     assert.equal(await superseded.stub.savedCardId(), newer.setup_intent.payment_method.id);
     assert.equal((await superseded.get()).autoTopUp.amountUsd, 5);
     assert.equal((await superseded.stub.order(older.metadata.order)).status, "superseded");
-    assert.equal((await calls(`/v1/payment_methods/${older.setup_intent.payment_method.id}/detach`)).length, 1);
+    assert.equal((await state()).requests.length, requestsBeforeReplay);
     assert.equal((await calls(`/v1/payment_methods/${newer.setup_intent.payment_method.id}/detach`)).length, 0);
     const ordered = await account();
     const firstSetup = await ordered.setup({ thresholdUsd: 4, amountUsd: 50 });
@@ -514,8 +515,8 @@ export default {
     ok(await threshold.sync((await state()).sessions.at(-1)));
     assert.equal((await threshold.stub.triggerReads()).filter(q => q === "month spend").length, 1); // Only the wake checks the month reset.
     const thresholdPreview = error(await threshold.patch({ autoTopUp: { thresholdUsd: 11 } }), 409, "confirmation_required");
-    assert.deepEqual(thresholdPreview.effect.chargesNow, { topUps: 1, chargeUsd: 15.83 });
-    assert.equal(thresholdPreview.effect.message, "Your credit is $10.00, under $11.00, so this charges $15.83 to your card now.");
+    assert.deepEqual(thresholdPreview.effect.chargesNow, { topUps: 1, chargeUsd: 15.83, creditUsd: 15 });
+    assert.equal(thresholdPreview.effect.message, "Your credit is $10.00, under $11.00, so this charges $15.83 to your card now, adding $15.00 of credit.");
     ok(await threshold.patch({ autoTopUp: { thresholdUsd: 11 }, confirm: true }));
     ok(await threshold.patch({ autoTopUp: { thresholdUsd: 12 } })); // The open attempt already has this amount.
 
@@ -1159,7 +1160,7 @@ export default {
     ok(await negative.patch({ monthlyCapUsd: 10 }));
     const negativeSettings = { thresholdUsd: 5, amountUsd: 5 };
     const opening = error(await negative.billing("/card", "POST", { autoTopUp: negativeSettings }), 409, "confirmation_required");
-    assert.deepEqual(opening.effect.chargesNow, { topUps: 2, chargeUsd: 10.56 });
+    assert.deepEqual(opening.effect.chargesNow, { topUps: 2, chargeUsd: 10.56, creditUsd: 10 });
     ok(await negative.sync(await negative.setup(negativeSettings)));
     assert.equal((await negative.get()).autoTopUp.remainingThisMonth.topUps, 1);
     for (let i = 0; i < 4; i++) await negative.stub.tick();
@@ -1171,7 +1172,7 @@ export default {
     assert.deepEqual((await negative.stub.attempts()).map(a => a.status), ["succeeded", "succeeded"]);
     const raised = error(await negative.patch({ monthlyCapUsd: 15 }), 409, "confirmation_required");
     assert.deepEqual(raised.effect.autoTopUp, { maxTopUps: 1, maxChargeUsd: 5.28 });
-    assert.deepEqual(raised.effect.chargesNow, { topUps: 1, chargeUsd: 5.28 });
+    assert.deepEqual(raised.effect.chargesNow, { topUps: 1, chargeUsd: 5.28, creditUsd: 5 });
 
     ok(await negative.patch({ monthlyCapUsd: 15, confirm: true }));
     assert.equal((await negative.get()).autoTopUp.status, "charging");
@@ -1273,11 +1274,11 @@ export default {
     assert.equal((await noCap.get()).balanceUsd, 0);
 
     const restored = error(await noCap.patch({ monthlyCapUsd: 50 }), 409, "confirmation_required");
-    assert.deepEqual(restored.effect.chargesNow, { topUps: 1, chargeUsd: 10.55 });
+    assert.deepEqual(restored.effect.chargesNow, { topUps: 1, chargeUsd: 10.55, creditUsd: 10 });
     assert.equal(ok(await noCap.patch({ monthlyCapUsd: 50, confirm: true })).autoTopUp.status, "charging");
     await noCap.stub.updateTenantLimits({ monthlyCapUsd: 0 });
     await noCap.stub.updateTenantLimits({ monthlyCapUsd: 50 });
-    assert.equal((await noCap.get()).autoTopUp.status, "charging");
+    assert.equal((await noCap.get()).autoTopUp.pausedReason, "no_cap");
 
     // Gate-off and managed accounts continue read-only reconciliation, even on a pending confirm retry.
     for (const [outcome, managed] of [[{ code: "processing_error" }, false], [{ status: "processing" }, true], [{ network: true }, false]] as const) {

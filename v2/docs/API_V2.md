@@ -106,11 +106,11 @@ Standard error envelope:
   - `409 confirmation_required` includes `effect` beside `error`. Its `message` describes the change.
     `monthlyCap?: { fromUsd, toUsd, direction, monthSpendUsd, trailingDailyUsd, roomUsd, blocksNow, blocksInDays, resetsAt }`
     describes a raise or lower and the next reset (ISO UTC). `autoTopUp?: { maxChargeUsd, maxTopUps }` gives the
-    maximum remaining after a raise. When the change would queue a purchase now and there is no open attempt for the same amount, `effect.chargesNow: { topUps, chargeUsd }`
-    quotes the whole chain, including fees. `effect.chargesNowUsd` gives the same total. The amount must be at least the threshold, so one fall below the threshold makes one charge. Another follows only if credit is still below the threshold when the first lands, which means spending took credit more than (amount − threshold) below $0: in one settlement, or while the charge was in flight. The monthly cap bounds every charge. Enabling, resuming, raising the threshold above the
-    balance or restoring cap headroom can start a chain. A positive cap clears a `no_cap` pause.
+    maximum remaining after a raise. When the change would queue a purchase now and there is no open attempt for the same amount, `effect.chargesNow: { topUps, chargeUsd, creditUsd }`
+    quotes the total credit added and total charged, including fees. `effect.chargesNowUsd` equals `chargeUsd`. The amount must be at least the threshold, so one fall below the threshold makes one charge. Another follows only if credit is still below the threshold when the first lands, which means spending took credit more than (amount − threshold) below $0: in one settlement, or while the charge was in flight. The monthly cap bounds every charge. Enabling, resuming, raising the threshold above the
+    balance or restoring cap headroom can start a chain. Only a console request can clear a `no_cap` pause with a positive cap.
     On a lower, `effect.monthCreditUsd` gives the same monthly automatic credit as GET. A lower while a charge is with Stripe needs confirmation. `effect.inProgressTopUp: { amountUsd, chargeUsd }` gives that attempt’s amounts.
-    With an outstanding top-up, the preview uses the balance after its receipt. A new or larger follow-up charge needs confirmation.
+    With an outstanding top-up or held card-saving checkout, the preview uses the balance after the pending credit lands. A new or larger follow-up charge needs confirmation.
     Send the same patch with `confirm: true` to apply it against current spend.
   - A card paused for authentication, expiry or a missing card requires cardholder action, including after disabling and re-enabling. PATCH returns `409 card_action_required`: "Confirm this card or save a new one before turning auto top-up back on (Settings › Billing in the console)."
   - Errors include `400 invalid_request`, `400 cap_above_self_serve_max`, `403 console_required`,
@@ -150,13 +150,16 @@ Standard error envelope:
 - An opened or lost dispute on any purchase forgets the saved card for that Stripe mode and turns auto top-up off
   with `offReason: "dispute"`. With the flag on, the webhook records the disputed purchase. If the account has ever started saving a card, fingerprint lookup failures return 502 after stopping charges. Other accounts resolve the fingerprint before their first card order. An unavailable lookup then returns `503 stripe_unavailable`.
   The disputed charge supplies the card fingerprint. If the charge has no fingerprint, card-saving orders return `409 dispute_unresolved` with the message "A payment dispute on this account needs camelRun support before a card can be saved: email support@camelai.com."
-  Each dispute stops auto top-up once. A lost dispute or refund received before its purchase debits the credit in the purchase receipt transaction. Redelivery removes an active card with the disputed fingerprint. A replacement must have a different fingerprint.
+  Each dispute stops auto top-up once. A lost dispute debits verified USD principal. An unverified foreign loss goes to ops for reconciliation. A verified debit stored before its purchase applies in the receipt transaction even if the flag has since been turned off. Redelivery removes an active card with the disputed fingerprint. A replacement must have a different fingerprint.
 - An ambiguous create or reconfirm blocks replacement attempts. Stripe retries use the same card and idempotency key. Each retry must fit the current amount and monthly cap,
   and credit must still be below the current threshold. While ineligible or after 22 hours, the alarm retrieves the known PaymentIntent or lists
   the customer's PaymentIntents and matches `metadata.order`. Restoring eligibility before 22 hours permits same-key retries.
   At 23 hours an unknown outcome enters `needs_review`. Empty or failed lookups keep the reservation, and polling continues. An unsent attempt can be cancelled immediately.
-- `POST /v2/admin/ops/auto-top-up/disputes/backfill` (admin) takes `{ reason }` and the operator’s `X-Ops-Viewer` header.
-  It scans the past 120 days. The response contains `{ scanned, recorded, alreadyRecorded, skipped }`. Each newly recorded dispute is audited.
+- `POST /v2/admin/ops/auto-top-up/disputes/backfill` (admin) takes `{ reason, cursor? }` and the operator’s `X-Ops-Viewer` header.
+  Each call scans one page of up to eight disputes across all creation dates. Won and warning-closed disputes are skipped.
+  The response contains `{ scanned, recorded, alreadyRecorded, skipped, nextCursor }`. Each newly recorded dispute is audited.
+- `POST /v2/admin/ops/auto-top-up/rearm` (admin) takes the same body and header and checks up to 20 tenants per call.
+  It returns `{ scanned, rearmed, unchanged, failed, nextCursor }`. If the registry still runs code without paged reads, rearm returns `503 billing_settings_unavailable`. For either sweep, pass `nextCursor` as `cursor` until the response returns null.
 - `POST /v2/admin/ops/auto-top-up/resolve` (admin) takes `{ tenantId, attemptId, reason, outcome?: "not_created" }` and the operator's
   `X-Ops-Viewer` header. It credits a succeeded match once. At 23 hours, a processing intent or one awaiting capture pauses for review
   and alerts ops once. Polling continues until settlement. Processing returns `409 auto_top_up_attempt_processing`.

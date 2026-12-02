@@ -1,3 +1,4 @@
+import { disputeId } from "./stripe-client.ts";
 import { TenantBilling, type SavedCardInput, type StripeReversal } from "./tenant-billing.ts";
 import { billingError, billingRpcError, type BillingActor } from "./billing-controls.ts";
 import type { BillingPatch } from "../../sdk/src/types.ts";
@@ -699,6 +700,17 @@ export class TenantDO extends DurableObject<Env> {
     const result = this.billing().recordDispute(input);
     await this.billing().check();
     return result;
+  }
+  async recordStripeDisputeMismatch(id: string, amounts: { paymentIntentId: string; purchaseAmount: number; purchaseCurrency: string;
+    disputeAmount: number; disputeCurrency: string }) {
+    this.requireProfile();
+    disputeId(id);
+    this.ctx.storage.transactionSync(() => {
+      const action = "auto_top_up_dispute_mismatch";
+      if (!this.ctx.storage.sql.exec("SELECT 1 FROM ops_audit WHERE field=? AND action=? LIMIT 1", id, action).toArray().length) {
+        this.recordOpsAuditSync([{ action, field: id, oldValue: null, newValue: amounts }], "stripe", null);
+      }
+    });
   }
   async backfillStripeDispute(input: Parameters<TenantBilling["recordDispute"]>[0], operator: { actor: string; reason: string }) {
     if (this.env.STRIPE_AUTO_TOP_UP !== "on") throw billingError("billing_settings_unavailable");
@@ -3061,7 +3073,7 @@ export class TenantDO extends DurableObject<Env> {
         }
       }
       const stripePurchase = kind === "topup" && refId.startsWith("stripe:pi_");
-      const debited = stripePurchase && this.env.STRIPE_AUTO_TOP_UP === "on" && this.applyPendingStripeDebits(refId.slice(7), input.amountUsd);
+      const debited = stripePurchase && this.applyPendingStripeDebits(refId.slice(7), input.amountUsd);
       if (input.autoTopUpAttemptId) return this.billing().succeeded(input.autoTopUpAttemptId, refId.slice("stripe:".length), input.amountUsd, input.autoTopUpCustomerId, input.autoTopUpLive, input.resolution);
       if (stripePurchase) {
         const alarm = this.billing().purchaseCredited(refId.slice(7), input.savedCardOrder);
@@ -7515,7 +7527,6 @@ export class TenantDO extends DurableObject<Env> {
         action: "update_limits", field, oldValue, newValue,
       })), input.audit?.actor ?? "system", input.audit?.reason ?? null, now);
       if (input.autoTopUp === false) this.billing().turnOff("support", input.audit?.actor ?? "operator", input.audit?.reason ?? null);
-      if (profile.monthlyCapUsd === 0 && nextCap > 0) this.billing().capRestored();
       if (nextCap === 0 && nextCap !== profile.monthlyCapUsd) return this.billing().capRemoved();
     });
     if (paused) await this.billing().notifyPaused("no_cap", paused.attemptId);

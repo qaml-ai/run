@@ -21,6 +21,10 @@ export function stripeId(value: unknown, prefix: string): string {
   return id;
 }
 
+export function disputeId(value: unknown): string {
+  return stripeId(value, "(?:dp|du)");
+}
+
 export function creditPrice(amountUsd: unknown): { creditMicros: number; totalCents: number; feeCents: number } {
   if (typeof amountUsd !== "number" || !Number.isFinite(amountUsd) || amountUsd < 5 || amountUsd > 1000 ||
       Math.abs(amountUsd * 100 - Math.round(amountUsd * 100)) > 1e-8) {
@@ -73,6 +77,7 @@ export async function stripeRequest(env: StripeEnv, path: string, body?: URLSear
         if (error?.type === "card_error" || missingCard) {
           const code = (v: unknown) => typeof v === "string" && /^[a-z0-9_]{1,80}$/.test(v) ? v : null;
           return { ok: false, httpStatus: response.status, type: code(error.type), code: code(error.code),
+            missingParam: missingCard && (error.param === "payment_method" || error.param === "customer") ? error.param : null,
             declineCode: code(error.decline_code), failedFingerprint: failedCardFingerprint(error.payment_intent, error.payment_method),
             latest_charge: error.payment_intent?.latest_charge?.id ?? error.payment_intent?.latest_charge, paymentIntentId: /^pi_[A-Za-z0-9]+$/.test(error.payment_intent?.id ?? "")
               ? error.payment_intent.id : null };

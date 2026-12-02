@@ -1,7 +1,7 @@
 import type { BillingChangeEffect, BillingControls, BillingOffReason, BillingPatch, BillingPause } from "../../sdk/src/types.ts";
 import { actorLabel, billingError, billingErrors, invalidBillingInput, type BillingActor } from "./billing-controls.ts";
 import { capChangeEffect, fmtUsd, nextMonthStartUtc, type FundingHeadroom } from "./funding-guard.ts";
-import { configured, creditPrice, failedCardFingerprint, stripeId, stripeRequest, type StripeObject } from "./stripe-client.ts";
+import { configured, creditPrice, disputeId, failedCardFingerprint, stripeId, stripeRequest, type StripeObject } from "./stripe-client.ts";
 import { detachCard, fetchCardSession, verifiedCard } from "./stripe-card-session.ts";
 import { sendOpsAlert } from "./canary.ts";
 import { ApiError, type Env } from "./types.ts";
@@ -85,22 +85,34 @@ function remainingTopUps(cap: number, spend: number, balance: number, purchased:
   return Math.max(0, Math.min(Math.ceil(room / amount), Math.floor((cap - purchased) / amount)));
 }
 
-function immediateCharge(balance: number, threshold: number, amount: number, remaining: number) {
+type Projection = { balance: number; monthCredit: number; incoming: number; heldCredit: number };
+
+function immediateCharge(projection: Projection, threshold: number, amount: number, remaining: number, purchaseUsd: number) {
+  const { balance } = projection;
   const topUps = Math.min(Math.ceil((threshold * 1e6 - Math.round(balance * 1e6)) / (amount * 1e6)), remaining);
   const price = creditPrice(amount).totalCents;
   const chargeUsd = topUps * price / 100;
-  const charge = topUps === 1 ? `charges ${fmtUsd(chargeUsd)} to your card now.` :
-    `charges your card ${fmtUsd(chargeUsd)} now: ${topUps} top-ups of ${fmtUsd(price / 100)}.`;
-  return { chargesNow: { topUps, chargeUsd }, chargesNowUsd: chargeUsd,
-    message: `Your credit is ${fmtUsd(balance)}, under ${fmtUsd(threshold)}, so this ${charge}` };
+  const creditUsd = topUps * Math.round(amount * 100) / 100;
+  const breakdown = topUps > 1 ? `: ${topUps} top-ups of ${fmtUsd(price / 100)}` : "";
+  const quotedTotal = `${fmtUsd(chargeUsd)} to your card`;
+  const added = `adding ${fmtUsd(creditUsd)} of credit.`;
+  let message: string;
+  if (purchaseUsd || projection.heldCredit || projection.incoming) {
+    const when = purchaseUsd ? `With this payment's ${fmtUsd(purchaseUsd)} of credit` :
+      projection.heldCredit ? "When the pending payments settle" : "When the top-up already in progress lands";
+    const subject = purchaseUsd ? "auto top-up" : "this";
+    message = `${when}, your credit will be ${fmtUsd(balance)}, under ${fmtUsd(threshold)}, so ${subject} then charges ${quotedTotal}${breakdown}, ${added}`;
+  } else {
+    const credit = balance < 0 ? `−${fmtUsd(-balance)}` : fmtUsd(balance);
+    message = `Your credit is ${credit}, under ${fmtUsd(threshold)}, so this charges ${quotedTotal} now${breakdown}, ${added}`;
+  }
+  return { chargesNow: { topUps, chargeUsd, creditUsd }, chargesNowUsd: chargeUsd, message };
 }
 
-type Projection = { balance: number; monthCredit: number; incoming: number };
-
-function chargeQuote(projection: Projection, cap: number, spend: number, amount: number, threshold: number) {
+function chargeQuote(projection: Projection, cap: number, spend: number, amount: number, threshold: number, purchaseUsd = 0) {
   if (!belowThreshold(projection.balance, threshold * 100)) return;
   const remaining = remainingTopUps(cap, spend, projection.balance, projection.monthCredit, amount);
-  if (remaining) return immediateCharge(projection.balance, threshold, amount, remaining);
+  if (remaining) return immediateCharge(projection, threshold, amount, remaining, purchaseUsd);
 }
 
 function confirmation(effect: BillingChangeEffect) {
@@ -124,8 +136,8 @@ export class TenantBilling {
 
   private exists() {
     if (this.ready) return true;
-    const schema = this.sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE name IN ('auto_top_up','stripe_pending_debit_intent','stripe_setup_rejections')").toArray();
-    if (schema.length === 3) this.onWake();
+    const schema = this.sql.exec<{ name: string }>("SELECT name FROM sqlite_master WHERE name IN ('auto_top_up','stripe_pending_debit_intent','stripe_setup_rejections','stripe_missing_resources')").toArray();
+    if (schema.length === 4) this.onWake();
     else if (schema.length) this.ensure();
     return this.ready;
   }
@@ -145,6 +157,7 @@ export class TenantBilling {
         next_try_at INTEGER NOT NULL, lease_until INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
         customer_id TEXT NOT NULL, payment_method_id TEXT NOT NULL, email TEXT, confirm_number INTEGER NOT NULL DEFAULT 0, network_failures INTEGER NOT NULL DEFAULT 0,
         lookup_only INTEGER NOT NULL DEFAULT 0);
+      CREATE TABLE IF NOT EXISTS stripe_missing_resources (attempt_id TEXT PRIMARY KEY, param TEXT NOT NULL);
       CREATE UNIQUE INDEX IF NOT EXISTS auto_top_up_open ON auto_top_up_attempts(live) WHERE status IN ('pending','processing');
       CREATE TABLE IF NOT EXISTS stripe_pending_purchases (payment_intent TEXT PRIMARY KEY, live INTEGER NOT NULL, session_id TEXT, created_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS stripe_pending_reversals (payment_intent TEXT PRIMARY KEY, kind TEXT NOT NULL, at INTEGER NOT NULL);
@@ -414,8 +427,12 @@ export class TenantBilling {
     replacesUnsent: boolean, purchaseMicros = 0): Projection {
     const unsent = attempt && !sentToStripe(attempt) ? attempt.credit_micros : 0;
     const incoming = (Math.round(month.outstanding * 1e6) - unsent) / 1e6;
-    return { balance: (Math.round((balanceUsd + incoming) * 1e6) + purchaseMicros) / 1e6,
-      incoming, monthCredit: month.total - (replacesUnsent ? unsent / 1e6 : 0) };
+    // A paid hold can still be waiting for its card outcome after its credit was posted.
+    const heldMicros = this.sql.exec<{ micros: number }>(`SELECT COALESCE(SUM(c.credit_micros),0) AS micros
+      FROM stripe_checkout_holds h JOIN stripe_order_customers c USING(order_id) WHERE h.live=? AND NOT EXISTS
+      (SELECT 1 FROM credit_ledger WHERE kind='topup' AND ref_id='stripe:' || h.payment_intent)`, this.live).one().micros;
+    return { balance: (Math.round((balanceUsd + incoming) * 1e6) + purchaseMicros + heldMicros) / 1e6,
+      heldCredit: heldMicros / 1e6, incoming, monthCredit: month.total - (replacesUnsent ? unsent / 1e6 : 0) };
   }
 
   controls(): BillingControls {
@@ -504,7 +521,7 @@ export class TenantBilling {
     if (amount && threshold) {
       const open = this.open();
       const projection = this.chargeProjection(p.balanceUsd, this.monthAutoCredit(), open, true);
-      if (!input.confirm && this.pendingUntil() === undefined && !this.unidentifiedDispute() && !this.awaitingRefundReceipt() &&
+      if (!input.confirm && !this.unidentifiedDispute() && !this.awaitingRefundReceipt() &&
           !this.account.suspended() && (requested || (!open && !this.unresolved()))) {
         const quote = chargeQuote(projection, p.monthlyCapUsd, this.account.spend(), amount, threshold);
         if (quote) return confirmation(quote);
@@ -582,6 +599,7 @@ export class TenantBilling {
     const due = this.sql.exec<Setup>(`SELECT s.* FROM stripe_order_customers c JOIN stripe_card_setups s USING(order_id)
       WHERE c.setup_check_at<=? AND s.live=? AND s.status='pending'`, Date.now(), this.live).toArray();
     for (const order of due) {
+      if (this.markSupersededIfReplaced(order)) continue;
       let expired = !order.session_id;
       if (order.session_id) {
         try {
@@ -622,12 +640,8 @@ export class TenantBilling {
 
     const projection = this.chargeProjection(p.balanceUsd, this.monthAutoCredit(), this.open(), true, creditMicros);
     const amount = s.amount_cents / 100, threshold = s.threshold_cents / 100;
-    const effect = chargeQuote(projection, p.monthlyCapUsd, this.account.spend(), amount, threshold);
-    if (!effect) return;
-    const balance = projection.balance;
-    const { topUps, chargeUsd } = effect.chargesNow;
-    const breakdown = topUps > 1 ? `: ${topUps} top-ups of ${fmtUsd(creditPrice(amount).totalCents / 100)}` : "";
-    return confirmation({ ...effect, message: `With this payment's ${fmtUsd(creditMicros / 1e6)} of credit, your credit will be ${fmtUsd(balance)}, under ${fmtUsd(threshold)}, so auto top-up then charges ${fmtUsd(chargeUsd)} to your card${breakdown}, adding ${fmtUsd(topUps * amount)} of credit.` });
+    const effect = chargeQuote(projection, p.monthlyCapUsd, this.account.spend(), amount, threshold, creditMicros / 1e6);
+    if (effect) return confirmation(effect);
   }
 
   checkoutStorage(saveCard: boolean) {
@@ -744,18 +758,25 @@ export class TenantBilling {
       "SELECT code,status,message FROM stripe_setup_rejections WHERE order_id=?", order).toArray()[0];
   }
 
+  private markSupersededIfReplaced(order: Setup) {
+    if (order.status === "superseded") return true;
+    if (order.order_id === this.latest(order.live)) return false;
+    this.sql.exec("UPDATE stripe_card_setups SET status='superseded' WHERE order_id=?", order.order_id);
+    return true;
+  }
+
   recorded(session: string, rejectDisputed = false) {
     this.ensure();
     const order = this.sql.exec<Setup>("SELECT * FROM stripe_card_setups WHERE live=? AND session_id=?", this.live, session).toArray()[0];
-    if (!order || !["superseded", "saved", "ignored"].includes(order.status)) return false;
+    if (!order || !["pending", "superseded", "saved", "ignored"].includes(order.status)) return false;
+    if (this.markSupersededIfReplaced(order)) {
+      if (rejectDisputed) throw billingError("card_setup_superseded");
+      return true;
+    }
+    if (order.status === "pending") return false;
     if (rejectDisputed) {
       const rejection = this.settingsRejection(order.order_id);
       if (rejection) throw new ApiError(rejection.status, rejection.code, rejection.message);
-    }
-    if (order.status === "superseded" || order.order_id !== this.latest(order.live)) {
-      if (order.status !== "superseded") this.sql.exec("UPDATE stripe_card_setups SET status='superseded' WHERE order_id=?", order.order_id);
-      if (rejectDisputed) throw billingError("card_setup_superseded");
-      return true;
     }
     if (rejectDisputed && order.status === "ignored" && this.unsaveableSession(session)) throw billingError("card_not_saveable");
     if (rejectDisputed && this.refusedSession(session)) throw billingError("card_disputed");
@@ -766,9 +787,12 @@ export class TenantBilling {
     // Unknown failures keep a pre-existing order from clearing the pause. A later order can recover it.
     const fingerprint = input.fingerprint ?? null;
     const failure = this.sql.exec<{ card_failed_at: number; card_failure_reason: BillingPause | null; failure_code: string | null; decline_code: string | null }>(
-      `SELECT card_failed_at,card_failure_reason,failure_code,decline_code FROM auto_top_up_attempts WHERE live=? AND card_failed_at>=?
-      AND (failed_fingerprint IS NULL OR failed_fingerprint=? OR (? IS NULL AND payment_method_id=?)) ORDER BY card_failed_at DESC LIMIT 1`,
-      order.live, order.created_at, fingerprint, fingerprint, input.paymentMethodId).toArray()[0];
+      `SELECT card_failed_at,card_failure_reason,failure_code,decline_code FROM auto_top_up_attempts a
+      LEFT JOIN stripe_missing_resources r ON r.attempt_id=a.id WHERE live=? AND card_failed_at>=?
+      AND CASE r.param WHEN 'payment_method' THEN payment_method_id=? WHEN 'customer' THEN customer_id=?
+        ELSE failed_fingerprint IS NULL OR failed_fingerprint=? OR (? IS NULL AND payment_method_id=?) END
+      ORDER BY card_failed_at DESC LIMIT 1`,
+      order.live, order.created_at, input.paymentMethodId, input.customerId, fingerprint, fingerprint, input.paymentMethodId).toArray()[0];
     if (failure) return { mayEnable: false, staleFailure: failure };
     if (settings.paused_reason && (settings.paused_at === null || order.created_at <= settings.paused_at)) return { mayEnable: false };
     const guard = this.cardActionRequired();
@@ -783,10 +807,11 @@ export class TenantBilling {
   async save(input: SavedCardInput) {
     this.ensure();
     const result = this.storage.transactionSync(() => {
-      if (this.recorded(input.sessionId)) {
+      const order = this.sql.exec<Setup>("SELECT * FROM stripe_card_setups WHERE order_id=?", input.order).toArray()[0];
+      // A later order may have arrived during the Stripe lookup. With the method already in hand, save can detach it below.
+      if (order?.status !== "pending" && this.recorded(input.sessionId)) {
         return { settingsError: this.settingsRejection(input.order), cardNotSaveable: this.unsaveableSession(input.sessionId), cardDisputed: this.refusedSession(input.sessionId), superseded: input.order !== this.latest(Number(input.live)) };
       }
-      const order = this.sql.exec<Setup>("SELECT * FROM stripe_card_setups WHERE order_id=?", input.order).toArray()[0];
       if (!order || order.live !== Number(input.live) || order.customer_id !== input.customerId ||
           (order.session_id && order.session_id !== input.sessionId)) throw billingError("card_session_not_found");
       const finishPayment = () => {
@@ -972,6 +997,7 @@ export class TenantBilling {
   }
 
   dispute(id: string, live = !!this.live, fingerprint?: string) {
+    disputeId(id);
     this.ensure();
     return this.storage.transactionSync(() => {
       if (fingerprint) {
@@ -1079,7 +1105,7 @@ export class TenantBilling {
     { card?: Card; capped?: boolean; deadline?: number } {
     if (!s.enabled) return {};
     const hold = this.pendingUntil();
-    if (hold !== undefined) return { deadline: hold };
+    if (!quoted && hold !== undefined) return { deadline: hold };
     if ((s.paused_reason && !(afterReceipts && s.paused_reason === "needs_review")) || !s.amount_cents || !s.threshold_cents || !p.monthlyCapUsd ||
         !belowThreshold(p.balanceUsd, s.threshold_cents) || !this.available(p)) return {};
     const amount = attempt ? attempt.credit_micros / 1e6 : s.amount_cents / 100;
@@ -1100,22 +1126,19 @@ export class TenantBilling {
 
   private patchCharge(p: TenantProfile, current: Settings, next: Settings, cap: number, spend: number,
     projection: Projection, open?: Attempt) {
-    const afterReceipts = projection.incoming > 0;
+    const afterReceipts = projection.incoming > 0 || projection.heldCredit > 0;
     const balance = projection.balance;
     const quote = (settings: Settings, capUsd: number) => {
       if (!settings.amount_cents || !settings.threshold_cents) return;
       const effect = chargeQuote(projection, capUsd, spend, settings.amount_cents / 100, settings.threshold_cents / 100);
       const projected = { ...p, balanceUsd: balance, monthlyCapUsd: capUsd };
-      if (effect && this.sendEligibility(projected, settings, undefined, true, afterReceipts).card) return effect;
+      if (effect && this.sendEligibility(projected, settings, undefined, true, projection.incoming > 0).card) return effect;
     };
     const effect = quote(next, cap);
     if (!effect || (!open && !afterReceipts)) return effect;
     const before = quote(current, p.monthlyCapUsd);
     if (before && next.amount_cents! <= current.amount_cents! && effect.chargesNowUsd <= before.chargesNowUsd) return;
-    if (!afterReceipts) return effect;
-    const { topUps, chargeUsd } = effect.chargesNow, amount = next.amount_cents! / 100;
-    const breakdown = topUps > 1 ? `: ${topUps} top-ups of ${fmtUsd(creditPrice(amount).totalCents / 100)}` : "";
-    return { ...effect, message: `When the top-up already in progress lands, your credit will be ${fmtUsd(balance)}, under ${fmtUsd(next.threshold_cents! / 100)}, so this then charges ${fmtUsd(chargeUsd)} to your card${breakdown}, adding ${fmtUsd(topUps * amount)} of credit.` };
+    return effect;
   }
 
   // Called at the end of a balance/settings transaction. Never initialize billing tables on the settlement path.
@@ -1162,7 +1185,7 @@ export class TenantBilling {
     const raise = (cap || Infinity) > (p.monthlyCapUsd || Infinity);
     const lower = (cap || Infinity) < (p.monthlyCapUsd || Infinity);
     const addsCap = p.monthlyCapUsd === 0 && cap > 0;
-    const restoresCap = addsCap && s.paused_reason === "no_cap";
+    const restoresCap = input.actor.kind === "console" && input.monthlyCapUsd !== undefined && cap > 0 && s.paused_reason === "no_cap";
     const restoresCharging = addsCap && enabled && this.available(p) && !amountAboveCap(dollars(amount), cap);
     if (input.monthlyCapUsd !== undefined && this.account.internal()) return fail("cap_managed_by_camelrun");
     if (patch && (patch.amountUsd !== undefined || patch.thresholdUsd !== undefined || patch.enabled === true)) validatePair(amount, threshold);
@@ -1268,7 +1291,7 @@ export class TenantBilling {
     }
   }
 
-  capRestored() {
+  private capRestored() {
     if (this.exists()) this.sql.exec("UPDATE auto_top_up SET paused_reason=NULL,paused_at=NULL,updated_at=? WHERE id=1 AND paused_reason='no_cap'", Date.now());
   }
 
@@ -1283,7 +1306,7 @@ export class TenantBilling {
   }
 
   private async pause(a: Attempt, reason: BillingPause, code: string | null, decline: string | null, pi: string | null,
-    options: { poll?: boolean; resolution?: Resolution; fingerprint?: string | null } = {}) {
+    options: { poll?: boolean; resolution?: Resolution; fingerprint?: string | null; missingParam?: string | null } = {}) {
     const now = Date.now(), next = now + POLL_INTERVAL;
     let nextAttempt: number | undefined;
     const changed = this.storage.transactionSync(() => {
@@ -1300,7 +1323,13 @@ export class TenantBilling {
         pauseDisabled = !!saved;
         this.sql.exec(`UPDATE auto_top_up_attempts SET card_failed_at=?,card_failure_reason=?,failed_fingerprint=? WHERE id=?`,
           now, reason, options.fingerprint ?? null, a.id);
-        if (saved?.fingerprint && saved.payment_method_id !== a.payment_method_id && options.fingerprint && saved.fingerprint !== options.fingerprint) {
+        const param = code === "resource_missing" && (options.missingParam === "customer" || options.missingParam === "payment_method")
+          ? options.missingParam : undefined;
+        if (param) this.sql.exec("INSERT OR REPLACE INTO stripe_missing_resources VALUES(?,?)", a.id, param);
+        const replaced = param === "customer" ? saved?.customer_id !== a.customer_id :
+          param === "payment_method" ? saved?.payment_method_id !== a.payment_method_id :
+          saved?.fingerprint && saved.payment_method_id !== a.payment_method_id && options.fingerprint && saved.fingerprint !== options.fingerprint;
+        if (saved && replaced) {
           nextAttempt = this.trigger();
           return false;
         }
@@ -1484,7 +1513,7 @@ export class TenantBilling {
     const decline = pi.last_payment_error?.decline_code ?? null;
     const reason = authentication ? "authentication_required" : declineReason(code, decline);
     const fingerprint = await this.failureFingerprint(a, pi, pi.id);
-    const paused = await this.pause(a, reason, code, decline, pi.id, { resolution, fingerprint });
+    const paused = await this.pause(a, reason, code, decline, pi.id, { resolution, fingerprint, missingParam: pi.last_payment_error?.param });
     if (paused && (resolution || this.available())) await this.cancelIntent(pi.id);
   }
 
@@ -1537,7 +1566,7 @@ export class TenantBilling {
         return;
       }
       const fingerprint = await this.failureFingerprint(a, pi, id);
-      await this.pause(a, declineReason(code, decline), code, decline, id, { fingerprint });
+      await this.pause(a, declineReason(code, decline), code, decline, id, { fingerprint, missingParam: pi.missingParam ?? error?.param });
       return;
     }
     this.verifyIntent(a, pi);

@@ -121,7 +121,7 @@ export interface BillingChangeEffect {
   monthlyCap?: { fromUsd: number; toUsd: number; direction: "raise" | "lower"; monthSpendUsd: number;
     trailingDailyUsd: number; roomUsd: number; blocksNow: boolean; blocksInDays: number | null; resetsAt: string };
   autoTopUp?: { maxChargeUsd: number; maxTopUps: number };
-  chargesNow?: { topUps: number; chargeUsd: number };
+  chargesNow?: { topUps: number; chargeUsd: number; creditUsd: number };
   chargesNowUsd?: number;
   monthCreditUsd?: number;
   inProgressTopUp?: { amountUsd: number; chargeUsd: number };

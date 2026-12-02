@@ -1,6 +1,6 @@
 import { sendOpsAlert } from "./canary.ts";
 import { detachCard, fetchCardSession, PURPOSE, UUID, verifiedCard } from "./stripe-card-session.ts";
-import { configured, creditPrice, stripeId, stripeRequest, type StripeObject } from "./stripe-client.ts";
+import { configured, creditPrice, disputeId, stripeId, stripeRequest, type StripeObject } from "./stripe-client.ts";
 export { creditPrice, stripeRequest } from "./stripe-client.ts";
 import { authenticateRequest, assertTenantScope, parseRequestCredentials } from "./auth.ts";
 import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
@@ -146,6 +146,22 @@ async function paymentIntent(env: Env, value: unknown): Promise<StripeObject> {
   return object;
 }
 
+// V2-L28. Stripe embeds the withdrawals and reinstatements for this dispute. The
+// gross amount is principal in minor units. The net amount also includes fees.
+function foreignDisputeLoss(dispute: StripeObject, purchaseCents: number): number | undefined {
+  if (!Array.isArray(dispute.balance_transactions) || !dispute.balance_transactions.length) return;
+  let lost = 0, withdrawn = false;
+  for (const tx of dispute.balance_transactions) {
+    if (!tx || tx.currency !== "usd" || !Number.isSafeInteger(tx.amount) ||
+        (tx.source && (tx.source.id ?? tx.source) !== dispute.id) ||
+        (tx.reporting_category && !["dispute", "dispute_reversal"].includes(tx.reporting_category))) return;
+    if (tx.amount < 0) withdrawn = true;
+    lost -= tx.amount;
+    if (!Number.isSafeInteger(lost)) return;
+  }
+  if (withdrawn && lost >= 0 && lost <= purchaseCents) return lost;
+}
+
 export async function handleStripeWebhook(env: Env, request: Request): Promise<{ received: true }> {
   const { live } = configured(env);
   if (!env.STRIPE_WEBHOOK_SECRET) throw new ApiError(503, "stripe_unavailable", "Stripe webhook is not configured");
@@ -189,28 +205,36 @@ export async function handleStripeWebhook(env: Env, request: Request): Promise<{
     if (event.type === "charge.dispute.closed" && object.status !== "lost") return { received: true };
     if (event.type === "refund.updated" && object.status !== "succeeded") return { received: true };
     const dispute = event.type.startsWith("charge.dispute.");
+    if (protect && event.type === "charge.dispute.created" && object.payment_intent == null) return { received: true };
     const verified = await reversalPurchase(env, object, live);
     if (!verified) return { received: true };
     const { info, intent } = verified;
     const tenant = getTenantStub(env, info.tenant);
     const reverse = async (item: StripeObject, kind: "refund" | "dispute") => {
       const mismatch = item.currency !== "usd" || item.amount > info.totalCents;
-      const fullLoss = mismatch && protect && kind === "dispute" && typeof item.currency === "string" && /^[a-z]{3}$/.test(item.currency);
-      if ((mismatch && !fullLoss) || (item.livemode !== undefined && item.livemode !== live) || !Number.isSafeInteger(item.amount) || item.amount <= 0) {
+      const protectedDispute = protect && kind === "dispute";
+      if ((mismatch && !(protectedDispute && typeof item.currency === "string" && /^[a-z]{3}$/.test(item.currency))) ||
+          (item.livemode !== undefined && item.livemode !== live) || !Number.isSafeInteger(item.amount) || item.amount <= 0) {
         throw new ApiError(502, "invalid_stripe_event", "Stripe reversal amount is invalid");
       }
-      const refId = `stripe:${kind}:${stripeId(item.id, kind === "refund" ? "re" : "dp")}`;
-      await tenant.reverseStripeCredit({
-        paymentIntent: stripeId(intent.id, "pi"), refId,
-        ...(protect && dispute && object.charge && { disputedCharge: stripeId(object.charge, "ch") }),
-        ...(protect && !dispute && intent.metadata.source === "auto_top_up" && { autoTopUpAttemptId: intent.metadata.order }),
-        creditMicros: info.creditMicros, totalCents: info.totalCents, amountCents: fullLoss ? info.totalCents : item.amount,
-      });
-      if (fullLoss) {
-        await sendOpsAlert(env, "ops.auto_top_up_dispute_mismatch", refId, {
-          tenantId: info.tenant, disputeId: item.id, paymentIntentId: intent.id,
-          purchaseAmount: info.totalCents, purchaseCurrency: "usd", disputeAmount: item.amount, disputeCurrency: item.currency,
+      const id = protectedDispute ? disputeId(item.id) : stripeId(item.id, kind === "refund" ? "re" : "dp");
+      const refId = `stripe:${kind}:${id}`;
+      const amountCents = item.currency === "usd" ? Math.min(item.amount, info.totalCents) : foreignDisputeLoss(item, info.totalCents);
+      const paymentIntent = stripeId(intent.id, "pi");
+      if (amountCents !== undefined && amountCents > 0) {
+        await tenant.reverseStripeCredit({
+          paymentIntent, refId,
+          ...(protect && dispute && object.charge && { disputedCharge: stripeId(object.charge, "ch") }),
+          ...(protect && !dispute && intent.metadata.source === "auto_top_up" && { autoTopUpAttemptId: intent.metadata.order }),
+          creditMicros: info.creditMicros, totalCents: info.totalCents, amountCents,
         });
+      }
+      if (amountCents === undefined || (protectedDispute && item.currency === "usd" && mismatch)) {
+        const amounts = { paymentIntentId: paymentIntent, purchaseAmount: info.totalCents, purchaseCurrency: "usd",
+          disputeAmount: item.amount, disputeCurrency: item.currency };
+        if (amountCents === undefined) await tenant.recordStripeDisputeMismatch(id, amounts)
+          .catch(error => billingRpcError(error, "recordStripeDisputeMismatch"));
+        await sendOpsAlert(env, "ops.auto_top_up_dispute_mismatch", refId, { tenantId: info.tenant, disputeId: id, ...amounts });
       }
       if (protect && kind === "refund" && intent.metadata.source === "auto_top_up") {
         await tenant.recordAutoTopUpRefund(intent.id, refId, intent.metadata.order)
@@ -301,7 +325,7 @@ async function reversalPurchase(env: Env, object: StripeObject, live: boolean) {
 async function recordPurchaseDispute(env: Env, tenantId: string, dispute: StripeObject, intent: string, live: boolean,
   operator?: { actor: string; reason: string }, reverseLoss?: () => Promise<void>) {
   const tenant = getTenantStub(env, tenantId);
-  const input = { id: stripeId(dispute.id, "dp"), live, intent, charge: dispute.charge ? stripeId(dispute.charge, "ch") : null };
+  const input = { id: disputeId(dispute.id), live, intent, charge: dispute.charge ? stripeId(dispute.charge, "ch") : null };
   const result = operator
     ? await tenant.backfillStripeDispute(input, operator).catch(error => billingRpcError(error, "backfillStripeDispute"))
     : await tenant.recordStripeDispute(input).catch(async error => {
@@ -317,33 +341,34 @@ async function recordPurchaseDispute(env: Env, tenantId: string, dispute: Stripe
   return result.recorded;
 }
 
-export async function backfillStripeDisputes(env: Env, operator: { actor: string; reason: string }) {
+export async function backfillStripeDisputes(env: Env, operator: { actor: string; reason: string }, cursor?: string) {
   const { live } = configured(env);
   const counts = { scanned: 0, recorded: 0, alreadyRecorded: 0, skipped: 0 };
-  const query = new URLSearchParams({ "created[gte]": String(Math.floor(Date.now() / 1000) - 120 * 86400), limit: "100" });
-  const cursors = new Set<string>();
-  for (;;) {
-    const page = await stripeRequest(env, `disputes?${query}`);
-    if (!Array.isArray(page.data) || typeof page.has_more !== "boolean" || (page.has_more && !page.data.length)) {
-      throw new ApiError(502, "stripe_unavailable", "Stripe request failed; retry later");
-    }
-    for (const d of page.data) {
-      counts.scanned++;
-      if (d.status === "won" || d.status === "warning_closed" || !d.payment_intent) {
-        counts.skipped++;
-        continue;
-      }
-      const verified = await reversalPurchase(env, d, live);
-      if (!verified) counts.skipped++;
-      else if (await recordPurchaseDispute(env, verified.info.tenant, d, verified.intent.id, live, operator)) counts.recorded++;
-      else counts.alreadyRecorded++;
-    }
-    if (!page.has_more) return counts;
-    const cursor = stripeId(page.data.at(-1).id, "dp");
-    if (cursors.has(cursor)) throw new ApiError(502, "stripe_unavailable", "Stripe request failed; retry later");
-    cursors.add(cursor);
-    query.set("starting_after", cursor);
+  // Per dispute: a purchase read, up to two fingerprint reads and up to two tenant RPCs.
+  const limit = 8;
+  const query = new URLSearchParams({ limit: String(limit) });
+  if (cursor !== undefined) {
+    try { query.set("starting_after", disputeId(cursor)); }
+    catch { throw new ApiError(400, "invalid_request", "Invalid cursor"); }
   }
+  const page = await stripeRequest(env, `disputes?${query}`);
+  if (!Array.isArray(page.data) || page.data.length > limit || typeof page.has_more !== "boolean" || (page.has_more && !page.data.length)) {
+    throw new ApiError(502, "stripe_unavailable", "Stripe request failed; retry later");
+  }
+  const nextCursor = page.has_more ? disputeId(page.data.at(-1).id) : null;
+  if (nextCursor && nextCursor === cursor) throw new ApiError(502, "stripe_unavailable", "Stripe request failed; retry later");
+  for (const d of page.data) {
+    counts.scanned++;
+    if (d.status === "won" || d.status === "warning_closed" || !d.payment_intent) {
+      counts.skipped++;
+      continue;
+    }
+    const verified = await reversalPurchase(env, d, live);
+    if (!verified) counts.skipped++;
+    else if (await recordPurchaseDispute(env, verified.info.tenant, d, verified.intent.id, live, operator)) counts.recorded++;
+    else counts.alreadyRecorded++;
+  }
+  return { ...counts, nextCursor };
 }
 
 async function resolveUnknownDisputes(env: Env, tenantId: string, live: boolean) {
@@ -462,8 +487,8 @@ async function recordCard(env: Env, tenantId: string, id: unknown, mode?: string
   const method = input.fingerprint === null ? "completeUnsaveableStripePayment" : "completeStripeCardOrder";
   const result = await tenant[method](input).catch(error => billingRpcError(error, method));
   if (input.methodAttached !== false) await detachCard(env, result.detachPaymentMethodId, tenantId, input.order);
-  if (result.settingsError && sync) throw new ApiError(result.settingsError.status, result.settingsError.code, result.settingsError.message);
   if (result.superseded && sync) throw billingError("card_setup_superseded");
+  if (result.settingsError && sync) throw new ApiError(result.settingsError.status, result.settingsError.code, result.settingsError.message);
   if (result.cardNotSaveable && sync) throw billingError("card_not_saveable");
   if (result.cardDisputed && sync) throw billingError("card_disputed");
   return result.controls;

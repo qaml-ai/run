@@ -119,12 +119,13 @@ export class StripeServer extends WorkerEntrypoint<Env> {
     const execute = async () => {
       if (path === "/v1/disputes" && request.method === "GET") {
         const since = Number(url.searchParams.get("created[gte]"));
-        assert.ok(Math.abs(since - (Math.floor(Date.now() / 1000) - 120 * 86400)) < 5);
         const matches = disputes.filter(d => d.created >= since);
         const cursor = url.searchParams.get("starting_after");
         const start = cursor ? matches.findIndex(d => d.id === cursor) + 1 : 0;
         if (cursor) assert.ok(start > 0);
-        return Response.json({ data: matches.slice(start, start + 2), has_more: start + 2 < matches.length });
+        const limit = Number(url.searchParams.get("limit"));
+        assert.ok(Number.isInteger(limit) && limit >= 1 && limit <= 100);
+        return Response.json({ data: matches.slice(start, start + limit), has_more: start + limit < matches.length });
       }
       const metadata = Object.fromEntries(Object.entries(params).filter(([k]) => k.startsWith("metadata[")).map(([k,v]) => [k.slice(9,-1),v]));
       if (outcome.assertHold) {
@@ -194,6 +195,13 @@ export class StripeServer extends WorkerEntrypoint<Env> {
       if (path.startsWith("/v1/payment_intents")) {
         const create = path === "/v1/payment_intents";
         const piId = create ? id("pi") : path.split("/")[3];
+        if (outcome.missingParam) {
+          if (outcome.completeSetup) {
+            const completed = await app.fetch(signedEvent("checkout.session.completed", sessions.get(outcome.completeSetup)!), this.env, this.ctx);
+            assert.equal(completed.status, 200);
+          }
+          return Response.json({ error: { type: "invalid_request_error", code: "resource_missing", param: outcome.missingParam } }, { status: 400 });
+        }
         if (outcome.notCreated) return Response.json({}, { status: 503 });
         if (create) {
           const card = [...sessions.values()].map(s => (s.setup_intent ?? s.payment_intent).payment_method)

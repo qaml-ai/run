@@ -84,9 +84,9 @@ It is zero once spend reaches the cap. A capped account under its threshold chec
 An active run keeps its starting credit clamp (V2-L25).
 
 The amount must be at least the threshold, so one fall below the threshold makes one charge. Another follows only if credit is still below the threshold when the first lands, which means spending took credit more than (amount − threshold) below $0: in one settlement, or while the charge was in flight. The monthly cap bounds every charge.
-Before a settings change or card replacement starts that chain, the confirmation shows `effect.chargesNow: { topUps, chargeUsd }`.
+Before a settings change or card replacement starts that chain, the confirmation shows `effect.chargesNow: { topUps, chargeUsd, creditUsd }`.
 The count is the smaller of `ceil((threshold − balance) / amount)` and the remaining count above.
-Both `chargeUsd` and `effect.chargesNowUsd` include the fees on every purchase.
+`creditUsd` is the credit added. Both `chargeUsd` and `effect.chargesNowUsd` include the fees on every purchase. A settings preview includes credit still due from held card-saving payments.
 Starting a payment that saves a card pauses automatic charges until both the credit and the card order's outcome are recorded, or the Stripe checkout expires unpaid (after an hour).
 If more than one card setup is open, only the one started last can save a card.
 Only a card order started after a card pause can clear it. Recovery takes effect after the last hold ends.
@@ -100,9 +100,11 @@ Only a card order started after a card pause can clear it. Recovery takes effect
 | Decline or insufficient funds | Pause with `card_declined` or `insufficient_funds`. The cardholder can resume or replace the card. |
 | Authentication required | Pause with `authentication_required`. Confirm the card with a Stripe-hosted credit purchase that saves it again. |
 | Expired card or missing payment method/customer | Pause with `card_expired` or `card_missing`. A renewed card with a future expiry clears an expiry pause. Saving any card clears a missing-card pause. |
-| Operator removes the cap | Set `no_cap` if no pause exists. Restoring a positive cap clears only `no_cap`. |
+| Operator removes the cap | Set `no_cap` if no pause exists. Only a console request can clear `no_cap` after a positive cap is set. |
 | Automatic purchase refunded | Turn off on the first verified refund, even if the credit has yet to arrive. The receipt applies the verified debit in the same transaction. |
-| Purchase disputed | The first opened or lost event forgets the saved card and turns off auto top-up. A lost close reverses the purchase once. If the account has card-protection state, an unavailable fingerprint blocks charging and Stripe retries. Otherwise the webhook records the disputed purchase and card setup resolves its fingerprint before creating an order. Redelivery removes a replacement with the disputed fingerprint. Saving the disputed fingerprint again returns `409 card_disputed` on sync. The webhook acknowledges the refused save and the new payment method is detached. Use a different card or email support@camelai.com. |
+| Purchase disputed | The first opened or lost event forgets the saved card and turns off auto top-up. A lost close reverses the verified USD share of the purchase once. If the account has card-protection state, an unavailable fingerprint blocks charging and Stripe retries. Otherwise the webhook records the disputed purchase and card setup resolves its fingerprint before creating an order. Redelivery removes a replacement with the disputed fingerprint. Saving the disputed fingerprint again returns `409 card_disputed` on sync. The webhook acknowledges the refused save and the new payment method is detached. Use a different card or email support@camelai.com. |
+
+When Stripe supplies no verified USD loss, `ops.auto_top_up_dispute_mismatch` identifies the recorded dispute and an operator reverses the verified amount with the existing ops credit tools.
 
 For `needs_review`, find the tenant and attempt in `auto_top_up_reconcile_required` or `ops.auto_top_up_paused`.
 Inspect the customer, order metadata and amount in Stripe. Send
@@ -134,7 +136,7 @@ With the var off, disputes follow the original purchase reversal path. Opened di
 1. Give the restricted key: Customers (write), Checkout Sessions (write), SetupIntents (read), PaymentIntents (read), PaymentMethods (write, to detach a replaced card), Charges (read, for a disputed card's fingerprint), Disputes (read, for the backfill).
 2. Subscribe the webhook endpoint to `charge.dispute.created`, keeping the six existing events. Optionally add `payment_method.automatically_updated`.
 3. Set `STRIPE_AUTO_TOP_UP=on`.
-4. Run `POST /v2/admin/ops/auto-top-up/disputes/backfill` and check its counts: every open dispute is recorded or already recorded. (Stripe resends events for only 15 days from the Dashboard and 30 from the CLI, and a dispute can stay open longer.)
+4. Call `POST /v2/admin/ops/auto-top-up/disputes/backfill` and run it until `nextCursor` is null. Pass each returned value as `cursor` on the next call and check the counts for every batch. (Stripe resends events for only 15 days from the Dashboard and 30 from the CLI, and a dispute can stay open longer.)
 5. Only then give the key PaymentIntents (write).
 
 For the backfill, supply admin credentials, your identity in `X-Ops-Viewer`, and a JSON body with a nonempty `reason`.
@@ -154,7 +156,7 @@ Run the checklist in test mode and verify these cases before repeating it in pro
 First remove PaymentIntents write from the restricted key. The old Worker lacks `PATCH /v2/billing`, and a TenantDO
 can run its previous code and gate for up to 24 hours. The old Worker acknowledges `charge.dispute.created` without
 stopping the card. An older billing object can also record a refund or lost dispute without stopping auto top-up.
-After rolling forward, resend the `charge.refunded`, `refund.updated` and `charge.dispute.*` events from the rollback window, then run `POST /v2/admin/ops/auto-top-up/rearm` and check `failed` is 0, before giving the key PaymentIntents (write) again.
+After rolling forward, resend the `charge.refunded`, `refund.updated` and `charge.dispute.*` events from the rollback window, then call `POST /v2/admin/ops/auto-top-up/rearm` and run it until `nextCursor` is null. Retry a failed batch with the same input cursor. When `failed` is 0, continue with the returned cursor. Restore PaymentIntents write only after the final batch succeeds.
 Supply admin credentials, your identity in `X-Ops-Viewer`, and a JSON body with `reason`. Verify event delivery before restoring PaymentIntents write. The billing object checks all recorded reversals of automatic purchases on wake and before charging.
 Once the account has handled that reversal, later alarms honor a customer's decision to re-enable auto top-up with an eligible card.
 Previously accepted payments can still settle.
