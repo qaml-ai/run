@@ -63,6 +63,12 @@ describe("camelrun against the v2 API stub", () => {
     assert.equal(lines.at(-1)!.type, "run");
     assert.ok(lines.some(line => line.type === "run_completed"));
 
+    // #1449: the first event stream closes cleanly mid-run; the CLI follows the run to its failure and exits 1.
+    const dropped = await cli(["stream", "cli-agent", "[drop]", "go"], { tty: true });
+    assert.equal(dropped.code, 1, dropped.err);
+    assert.equal(dropped.written, "partial more\n");
+    assert.match(dropped.err, /failed: boom/);
+
     const history = await cli(["history", "cli-agent"], { tty: true });
     assert.match(history.out, /#1 user: hello there/);
     assert.match(history.out, /assistant: echo: json/);

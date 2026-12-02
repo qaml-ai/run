@@ -49,6 +49,29 @@ describe("@camelai/run against the v2 API stub", () => {
     assert.ok(events.every((e) => e.runId === record.id));
   });
 
+  it("reconnects from the last event when the stream closes cleanly mid-run (#1449)", async () => {
+    const agent = await client.agents.get("smoke");
+    const from = stub.requests.length;
+    const stream = agent.stream("[drop] keep going");
+    let settled = false;
+    stream.result.then(() => { settled = true; }, () => { settled = true; });
+    const events: AgentEvent[] = [];
+    for await (const event of stream) {
+      events.push(event);
+      // The first connection closed after "partial"; the result must still be pending on the second one.
+      if (event.type === "text_delta" && (event.data as { delta: string }).delta === " more") assert.equal(settled, false);
+    }
+    assert.deepEqual(events.map((e) => e.type), ["run_queued", "run_started", "text_delta", "text_delta", "run_failed"]);
+    const record = await stream.result;
+    assert.equal(record.status, "failed");
+    const requests = stub.requests.slice(from);
+    assert.equal(requests.filter((r) => r.method === "POST" && r.path.endsWith("/runs")).length, 1);
+    const connections = requests.filter((r) => r.path.endsWith("/events"));
+    const lastBeforeDrop = events[2]!.seq;
+    assert.deepEqual(connections.map((r) => new URLSearchParams(r.search).get("after")), ["0", String(lastBeforeDrop)]);
+    assert.ok(connections.every((r) => new URLSearchParams(r.search).get("runId") === record.id));
+  });
+
   it("reads history in order", async () => {
     const agent = await client.agents.get("smoke");
     const history = await agent.history({ limit: 10 });

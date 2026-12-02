@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `camelrun stream` follows the run when the event stream closes before the run ends (with `@camelai/run` from this
+  release), and exits 1 with "still running" if a run is ever reported active at the end, instead of 0 (#1449).
+
 ## 2.0.0
 
 The CLI for the camelRun v2 API, built on `@camelai/run` 2.x.
