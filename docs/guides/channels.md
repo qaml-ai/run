@@ -156,6 +156,29 @@ allowed get no answer; the event log records `access_denied`.
 
 Agent keys are deterministic: `ch_<channel>_<conversation key>_<hash>` for Telegram, Slack and email.
 
+## Answer as an agent you already have
+
+A Telegram, Slack or email channel can answer as an agent that already exists, with its own instructions, tools,
+model, memory and files: name it with `agent` (its id or key) instead of `definition`.
+
+```sh
+curl -H "Authorization: Bearer $CAMELRUN_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"kind":"telegram","credentials":{"botToken":"<from @BotFather>"},"agent":"support-triage"}' \
+  https://run.camelai.com/v2/channels
+```
+
+- Every conversation on the channel goes to that one agent (`scope` doesn't apply). The channel never changes the
+  agent's config; it only gives it `send_channel_message`.
+- Only owner-only channels ("Only me": `access.mode` `owner`, no `allow` or `approvers`) can do this for now. Everyone
+  who writes to the channel would share the agent's memory and files, so a channel open to other people keeps making
+  one agent per conversation from a definition.
+- An agent answers on one channel at most.
+- A channel message that arrives while the agent is busy (an API run, a schedule) waits its turn. Runs you start from
+  the API don't post into the channel, unless the agent calls `send_channel_message`.
+- Deleting the agent turns the channel off (`statusReason: "agent_deleted"`). Point it at another agent, or back at a
+  definition, with `PATCH` and `status: "active"`.
+- `PATCH { "agent": null, "definition": "support" }` goes back to a definition.
+
 ## Approvals and questions
 
 When the agent asks (`ask_human`, a tool that needs approval, an MCP elicitation), the channel shows it as buttons:

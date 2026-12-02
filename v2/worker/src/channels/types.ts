@@ -67,6 +67,11 @@ export interface ChannelRuntimeConfig {
   sealedSecret: string | null;
   webhookSettings?: ChannelWebhookSettings;
   createdAt: number;
+  /**
+   * An existing agent's id (#1388): every conversation goes to that one agent, whose config the channel never
+   * re-applies. Adapter channels only, owner-only access. Absent: agents made per conversation from `definition`.
+   */
+  agent?: string;
 }
 
 /** The origin a channel turn hands the agent and its tools (`origin` on tool calls). */

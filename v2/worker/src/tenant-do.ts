@@ -222,6 +222,8 @@ export interface ChannelView {
   statusReason?: string;
   /** Masked credentials, e.g. `{ botToken: "1234:…abcd" }`; never the values. */
   credentials?: Record<string, string>;
+  /** The existing agent (its id) every conversation goes to, instead of agents made from `definition` (#1388). */
+  agent?: string;
 }
 
 export interface ChannelInternalRecord extends ChannelView {
@@ -243,6 +245,8 @@ export interface ChannelCreateInput {
   adapterRecord?: ChannelAdapterRecord;
   /** The id the adapter's webhook was registered with (minted for this tenant before the row exists). */
   preassignedId?: string;
+  /** An existing agent's id: every conversation goes to it (#1388). Adapter channels only; the Worker checks it. */
+  agentId?: string;
 }
 
 /** The adapter columns of a channel row, sealed values already sealed. */
@@ -544,6 +548,8 @@ interface ChannelRow {
   sealed_webhook_secret: string | null;
   status: string | null;
   status_reason: string | null;
+  /** Added 2026-12-02 (#1388); absent from rows read before the column exists. */
+  agent_id?: string | null;
 }
 
 function adapterJsonOf(record: ChannelAdapterRecord) {
@@ -582,6 +588,7 @@ function channelViewOf(row: ChannelRow): ChannelView {
     status: (row.status ?? "active") as ChannelRuntimeConfig["status"],
     ...(row.status_reason ? { statusReason: row.status_reason } : {}),
     credentials: json.masked ?? {},
+    ...(row.agent_id ? { agent: row.agent_id } : {}),
   };
 }
 
@@ -609,6 +616,7 @@ function channelRuntimeOf(row: ChannelRow, tenantId: string): ChannelRuntimeConf
     sealedSecret: row.sealed_secret,
     ...(row.webhook_settings_json === null ? {} : { webhookSettings: JSON.parse(row.webhook_settings_json) as ChannelWebhookSettings }),
     createdAt: row.created_at,
+    ...(row.adapter && row.agent_id ? { agent: row.agent_id } : {}),
   };
 }
 
@@ -890,8 +898,9 @@ export class TenantDO extends DurableObject<Env> {
     if (!channelColumns.some(({ name }) => name === "webhook_settings_json")) {
       this.ctx.storage.sql.exec("ALTER TABLE channels ADD COLUMN webhook_settings_json TEXT");
     }
-    // Adapter channels (2026-12-01). Legacy rows keep these null.
-    for (const column of ["adapter", "adapter_json", "sealed_credentials", "sealed_webhook_secret", "status", "status_reason"]) {
+    // Adapter channels (2026-12-01). Legacy rows keep these null. agent_id: a channel that answers as an existing
+    // agent (2026-12-02, #1388).
+    for (const column of ["adapter", "adapter_json", "sealed_credentials", "sealed_webhook_secret", "status", "status_reason", "agent_id"]) {
       if (!channelColumns.some(({ name }) => name === column)) {
         this.ctx.storage.sql.exec(`ALTER TABLE channels ADD COLUMN ${column} TEXT`);
       }
@@ -4578,6 +4587,8 @@ export class TenantDO extends DurableObject<Env> {
       const sql = this.ctx.storage.sql;
       sql.exec("DELETE FROM agents_index WHERE id = ?", agentId);
       sql.exec("DELETE FROM agent_run_failures WHERE agent_id = ?", agentId);
+      // A channel that answered as this agent stops, and says why (#1388). Its ChannelDO learns it at its next message.
+      sql.exec("UPDATE channels SET status = 'disabled', status_reason = 'agent_deleted' WHERE agent_id = ?1 AND adapter IS NOT NULL", agentId);
       // The agent's browser sessions were closed. Drop any lease whose release never arrived.
       sql.exec("DELETE FROM browser_session_leases WHERE agent_id = ?", agentId);
     });
@@ -4971,10 +4982,13 @@ export class TenantDO extends DurableObject<Env> {
     // ensureChannelAgent opens them for the agent it creates.
     const agentConfigJson = await sealConfigJson(this.env, profile.id, JSON.stringify(input.agentConfig ?? {}));
 
+    if (input.agentId !== undefined && (!adapterRecord || typeof input.agentId !== "string" || !input.agentId || input.definition)) {
+      throw new ApiError(400, "invalid_request", "An agent is for adapter channels, instead of a definition");
+    }
     this.ctx.storage.sql.exec(
       `INSERT INTO channels (id, kind, name, definition_slug, agent_config_json, outbound_url, sealed_secret, webhook_settings_json, created_at,
-         adapter, adapter_json, sealed_credentials, sealed_webhook_secret, status, status_reason, headers_sealed_by)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)`,
+         adapter, adapter_json, sealed_credentials, sealed_webhook_secret, status, status_reason, headers_sealed_by, agent_id)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)`,
       id,
       kind,
       name,
@@ -4991,6 +5005,7 @@ export class TenantDO extends DurableObject<Env> {
       adapterRecord?.status ?? null,
       adapterRecord?.statusReason ?? null,
       configJsonSealState(agentConfigJson),
+      input.agentId ?? null,
     );
     const row = this.readChannelRow(id);
     return channelViewOf(row!);
@@ -5103,6 +5118,39 @@ export class TenantDO extends DurableObject<Env> {
   async setChannelStatus(channelId: string, status: ChannelRuntimeConfig["status"], reason: string | null): Promise<void> {
     this.requireProfile();
     this.ctx.storage.sql.exec(`UPDATE channels SET status = ?2, status_reason = ?3 WHERE id = ?1 AND adapter IS NOT NULL`, channelId, status, reason);
+  }
+
+  /**
+   * #1388: whether this TenantDO stores a channel's agent. The Worker asks before it creates or changes a channel with
+   * `agent`, so a TenantDO still on older code (up to a day after a deploy) refuses instead of dropping the field and
+   * leaving a channel that makes its own agents from no definition. A missing method is the refusal.
+   */
+  async channelAgentsSupported(): Promise<true> {
+    return true;
+  }
+
+  /**
+   * Point an adapter channel at an existing agent (its id), or back at its definition (`null`). Choosing an agent
+   * clears the definition and the agentConfig overlay, which no longer apply; going back sets the given definition.
+   */
+  async setChannelAgent(channelId: string, agentId: string | null, definition?: string | null): Promise<{ view: ChannelView; runtime: ChannelRuntimeConfig } | null> {
+    const profile = this.requireProfile();
+    const row = this.readChannelRow(channelId);
+    if (!row) return null;
+    if (!row.adapter) throw new ApiError(400, "invalid_request", "agent is for adapter channels; this is a legacy channel");
+    if (agentId !== null) {
+      if (typeof agentId !== "string" || !agentId) throw new ApiError(400, "invalid_request", "agent must be an agent id");
+      this.ctx.storage.sql.exec(
+        "UPDATE channels SET agent_id = ?2, definition_slug = NULL, agent_config_json = '{}', headers_sealed_by = ?3 WHERE id = ?1",
+        channelId, agentId, configJsonSealState("{}"),
+      );
+    } else {
+      this.ctx.storage.sql.exec(
+        "UPDATE channels SET agent_id = NULL, definition_slug = ?2 WHERE id = ?1", channelId, definition ?? row.definition_slug,
+      );
+    }
+    const updated = this.readChannelRow(channelId)!;
+    return { view: channelViewOf(updated), runtime: channelRuntimeOf(updated, profile.id) };
   }
 
   async deleteChannel(channelId: string): Promise<boolean> {

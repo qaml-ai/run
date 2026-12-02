@@ -445,6 +445,30 @@ Telegram, Slack (one workspace, your own app), email (Cloudflare Email Service) 
   - `kind`: `telegram`, `slack`, `email`, `http`, or the legacy `slack-webhook` / `email-webhook`. A bare `slack` or
     `email` (no adapter field) is still the legacy JSON channel, with `legacy: true` and a `deprecation` note.
   - `name?`, `definition?`, `agentConfig?` (merged over the definition, as before).
+  - `agent?` (#1388): an existing agent's id or key to answer as, instead of `definition` and `agentConfig` (both is
+    `400 invalid_request`). Every conversation on the channel goes to that one agent, with its own instructions,
+    tools, model, memory and files: the channel never re-applies a config to it and makes no agents of its own. The
+    channel object returns `agent` (the agent's id) and `definition: null`.
+    - Telegram, Slack and email only (`http` is `400`: its end users would share one agent), and owner-only for now:
+      `access.mode` `owner` with no `allow` or `approvers` (`400 agent_needs_owner_only`), since everyone who writes
+      to the channel would share the agent's memory and files. A `PATCH` that would open it up is refused the same way.
+    - The agent gets the channel binding behind `send_channel_message` (its `GET /v2/agents/:idOrKey` shows
+      `channel: { id, kind }`); nothing else of it changes. An agent answers on one channel at most: `409
+      agent_on_another_channel`. `404 agent_not_found` for an unknown agent. Checked before any webhook is registered
+      or address taken.
+    - A channel message reaching the agent while it runs something else (an API run, a schedule) queues behind it,
+      as `whileRunning: "queue"`. Only the channel's own turns reply on the platform: a run started from the API
+      posts nothing there unless it calls `send_channel_message`, whose `to: "this"` then means the agent's latest
+      conversation on the channel.
+    - Deleting the agent turns the channel off: `status: "disabled"`, `statusReason: "agent_deleted"`. Nothing
+      stands in for it. `PATCH` `{ agent: "<another>", status: "active" }` (or `{ agent: null, definition, status:
+      "active" }`) turns it back on. `POST /v2/channels/:id/test` answers `409 agent_deleted` meanwhile.
+    - `PATCH` `agent`: another agent (the old one's binding is taken back), or `null` to answer with a definition
+      again (send the `definition` with it; `agentConfig` was cleared when the agent was chosen). `definition` or
+      `agentConfig` alone on a channel that answers as an agent is `400 invalid_request`.
+    - The console's test (`POST /v2/channels/:id/test`) runs on the agent itself, so the test is in its history.
+    - `503 channel_agents_unavailable` while the account's TenantDO, the channel's ChannelDO or the agent is still on
+      older code (up to a day after a deploy). Nothing is changed then.
   - `credentials`: Telegram `{ botToken }` (checked with `getMe`; the webhook is registered with a random
     `secret_token`); Slack `{ botToken, signingSecret }` (checked with `auth.test`; may come later by `PATCH`, the
     channel is `pending_credentials` until then). `400 invalid_credentials` for a malformed value, `422

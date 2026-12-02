@@ -896,6 +896,34 @@ export class AgentDO extends DurableObject<Env> {
   private channelProgress = new Map<string, { text: string; status?: string; lastPush: number; timer: boolean }>();
 
   /**
+   * #1388: a channel answers as this existing agent. Only the agent's `channel` binding changes (it gives the agent
+   * `send_channel_message`); its instructions, tools, model, memory and files stay as they are. An agent answers on
+   * one channel at most: one already bound to another channel is refused. `channel: null` removes the binding, only
+   * while it still names `expectChannelId`, so a channel let go never unbinds the agent from the one that took it.
+   */
+  async bindChannel(input: {
+    tenantId: string;
+    channel: { id: string; kind: string } | null;
+    expectChannelId?: string;
+  }): Promise<{ channel: { id: string; kind: string } | null }> {
+    this.ensureSql();
+    const cfg = this.requireConfig();
+    if (input.tenantId !== cfg.tenantId) throw new ApiError(403, "forbidden", "A channel may only use its own tenant's agents");
+    if (input.channel) {
+      if (cfg.channel && cfg.channel.id !== input.channel.id) {
+        throw new ApiError(409, "agent_on_another_channel", `This agent already answers on channel ${cfg.channel.id}`);
+      }
+      if (cfg.channel?.id === input.channel.id && cfg.channel.kind === input.channel.kind) return { channel: cfg.channel };
+      this.writeConfig({ ...cfg, channel: { id: input.channel.id, kind: input.channel.kind } });
+      return { channel: input.channel };
+    }
+    if (!cfg.channel || cfg.channel.id !== input.expectChannelId) return { channel: cfg.channel ?? null };
+    const { channel: _dropped, ...rest } = cfg;
+    this.writeConfig(rest as AgentConfig);
+    return { channel: null };
+  }
+
+  /**
    * A ChannelDO watches a run it started: input_required and the run's end reach it through the durable outbox
    * (`channel_event`), and its streaming text at most about once a second (best effort). A run that already
    * settled or paused is delivered at once.
@@ -3640,6 +3668,8 @@ export class AgentDO extends DurableObject<Env> {
       ...(hasWorkspacePolicy(cfg.workspace) ? { workspace: cfg.workspace } : {}),
       ...(cfg.sandbox ? { sandbox: cfg.sandbox } : {}),
       ...(cfg.delegateRoster ? { delegateRoster: cfg.delegateRoster } : {}),
+      // The channel it answers on (a channel's own agent, or an existing agent a channel answers as, #1388).
+      ...(cfg.channel ? { channel: cfg.channel } : {}),
       status: this.activeRunId ? "running" : "idle",
       activeRunId: this.activeRunId,
       messageCount,
