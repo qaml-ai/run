@@ -24,11 +24,11 @@ Guides marked **Retired v1 API** describe the API retired on 2026-11-21.
    - [Workspaces](guides/workspaces.md): group agents and definitions and see model and tool spend by project
    - [Application metadata](guides/agents.md): project data in agent lists and indexed filtering
    - [Projects](guides/projects.md): an agent builds a bot, site or report; your app checks and publishes versions
-   - [Computers](guides/computers.md): native Linux computers, remote browsers and Cloudflare Tunnel; forking a computer into sub-agents
-   - [Workflows](guides/workflows.md): a script that runs many sub-agents durably under a budget, outliving the turn; editing, rerunning, the API and the agent builtin
+   - [Computers](guides/computers.md): the agent's workspace in v2 (files, `bash` containers, read-only and network policies, environments); v1 computers are retired
+   - [Workflows](guides/workflows.md): a script of agent runs, commands, commits and tool calls whose finished steps are cached and replayed; the API and the `run_workflow` builtin
    - [Tools](guides/tools.md): writing tools, attached and served tools, identity, MCP and OpenAPI sources, built-ins
    - [Migrating from LangGraph Deep Agents](guides/migrate-from-langgraph-deep-agents.md): what maps, rewriting Python tools, the importer
-   - [Human input](guides/human-input.md): approvals, questions and forms; answering
+   - [Human input](guides/human-input.md): approvals, questions, client tools and MCP elicitations; answering and expiry
    - [Structured output](guides/structured-output.md): a run's answer as an object in your schema (zod, pydantic, JSON Schema)
    - [Browser sessions](guides/browser.md): agents driving a real browser across tool calls: snapshots with refs, clicks, forms, logins, screenshots, Live View
    - [Files](guides/files.md): attachments, what the model sees, files out, volumes, signed links

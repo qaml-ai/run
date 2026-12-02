@@ -58,7 +58,7 @@ your side.
 > serves this agent's tools…` (`APPLICATION_CONNECTED`). With several workers,
 > serve the tools over HTTPS instead, and make agents from a definition that
 > names the server, with no `tools`: then any worker can run any agent, and
-> deploys lose no call. See [Served tools](tools.md#served-tools-over-http-for-serverless-and-many-users).
+> deploys lose no call. See [Served tools](tools.md#custom-tools).
 
 ```python
 from camelai_run import serve_tools
@@ -90,7 +90,7 @@ const agent = await agents.upsert("user-123", { definition: definition.id });
 
 `tenant` is your account's id (`GET /v1/me`). One long-lived process that holds
 the tools, with every other process upserting with `attach=False`, works too;
-see [Several processes, workers and deploys](tools.md#several-processes-workers-and-deploys).
+see [Several processes, workers and deploys](tools.md#local-tools-over-the-websocket).
 
 ## OpenAI Agents SDK
 
@@ -103,7 +103,7 @@ see [Several processes, workers and deploys](tools.md#several-processes-workers-
 | Sessions (`SQLiteSession`, Redis…) | The agent's key. History is durable and compacted when it gets long; `agent.history()` reads it |
 | `output_type=Model` | `run(text, output=Model)`, `run.output` (`pip install "camelai-run[pydantic]"`). See [Structured output](structured-output.md) |
 | Handoffs | Not supported: camelRun has no handoffs. Delegate instead, or route in your code; see [Handoffs and multi-agent](#handoffs-and-multi-agent) |
-| `agent.as_tool()` | The `delegate` built-in: `delegate: { agents: ["researcher"] }`. The sub-agent's answer is the call's result; several calls run in parallel. See [Multi-agent](multi-agent.md#sub-agents-delegate) |
+| `agent.as_tool()` | The `delegate` built-in: `delegate: { agents: ["researcher"] }`. The sub-agent's answer is the call's result; several calls run in parallel. See [Multi-agent](multi-agent.md#the-tools) |
 | Input guardrails | Your code, before `run()`. With `createAgentHandler`, `onSend` can rewrite or refuse a message |
 | Output guardrails | Your code, on `run.text` or `run.output`, before you use it |
 | Tool approval (`needs_approval`), interruptions | `@tool(needs_approval=True)`; the run ends `input_required` and `run.inputs[0].answer(True)` resumes it, from any process, days later if need be. See [Human input](human-input.md) |
@@ -127,7 +127,7 @@ see [Several processes, workers and deploys](tools.md#several-processes-workers-
 | `Command(resume=…)` | `run.inputs[0].answer(value)` |
 | `graph.stream(…, stream_mode="messages")` | `agent.stream(text)`, or the agent's events |
 | `response_format`, `with_structured_output` | `run(text, output=Model)` |
-| Supervisor (`create_supervisor`) and subgraphs | A lead agent with the `delegate` built-in, each worker or subgraph a definition. See [Multi-agent](multi-agent.md#coming-from-langgraph). A swarm (handoffs between agents) is not supported |
+| Supervisor (`create_supervisor`) and subgraphs | A lead agent with the `delegate` built-in, each worker or subgraph a definition. See [Multi-agent](multi-agent.md) and [Migrate from LangGraph](migrate-from-langgraph-deep-agents.md). A swarm (handoffs between agents) is not supported |
 | A custom `StateGraph` | Where the model decides, `delegate`; where your code decides, a sequence of runs, branching on `run.output`. There is no graph DSL; see below |
 | `Send` (map-reduce) | Parallel `delegate` calls in one response, or `asyncio.gather` over runs of several agents |
 | Long-term memory (`Store`) | Files. Mount a shared [volume](files.md#volumes) in several agents |

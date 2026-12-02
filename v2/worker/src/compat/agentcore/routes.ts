@@ -112,7 +112,7 @@ const ALTERNATIVES: Record<string, string> = {
   InvokeBrowser: "use the camelRun browser builtin",
   GetResourceOauth2Token: "use MCP OAuth or camelRun provider keys",
   GetResourceApiKey: "use camelRun provider keys (PUT /v2/providers/:provider)",
-  GetWorkloadAccessToken: "camelRun signs tool calls with its tool identity (GET /v2/.well-known/jwks.json)",
+  GetWorkloadAccessToken: "camelRun signs calls to MCP servers with auth: { type: \"runtime\" } with its tool identity (GET /v2/.well-known/jwks.json); webhook tools are not signed",
   StartMemoryExtractionJob: "camelRun does not run managed extraction; write records with BatchCreateMemoryRecords",
 };
 

@@ -137,7 +137,7 @@ what changed without keeping a manifest. It is opaque: compare it, never parse i
 | `agent.run(text, options)` | `await agent.run(text, …)` | send a message, wait for the run: a `Run` |
 | `agent.stream(text, options)` | `agent.stream(text, …)` | the run as it happens: `for await` / `async for` over parts |
 | `agent.pendingInputs()` | `pending_inputs()` | inputs waiting on people, each with `answer()` |
-| `agent.children()` | `children()` | its sub-agents (`delegate` and `spawn_agent` children), newest first: status, `delivered`, progress. See [Listing an agent's children](../guides/multi-agent.md#listing-an-agents-children) |
+| `agent.children()` | `children()` | its sub-agents (`delegate` and `spawn_agent` children), newest first: status, `delivered`, progress. See [Listing an agent's children](../guides/multi-agent.md) |
 | `agent.history()`, `historyPage({ before, after, limit, maxBytes })` | `history()`, `history_page(before=, after=, limit=, max_bytes=)` | the whole history (a list of messages, oldest first), or a page of whole turns: `before` pages back from the newest, `after` pages forward (see [History in pages](#history-in-pages)) |
 | `agent.send(text, options)`, `agent.wait(id)` | `await send(text, …)`, `await wait(id)` | send a message without waiting: resolves once the runtime has taken it, with `{id, state}` (`POST …/prompt`'s 202); `wait(id)` is its `Run` later, from this process or another. For work queues and webhooks that should not hold a connection for the whole run |
 | `agent.steer(text, options)` | `steer(text, …)` | hand the running turn a message (else start one), answered as soon as the runtime has it: `{id, status: "accepted" \| "taken" \| "queued", steeredInto?}`. `wait: true` (`wait=True`) resolves with the run that took it instead, as `run(text, { whileRunning: "steer" })` |
@@ -676,7 +676,7 @@ Needs runtime 0.9.0 or later (run.camelai.com has it).
 
 - Workers your tools prepare: `spawnAgent({ agent, task, name?, output? })` (from `@camelai/run` and
   `@camelai/run/server`; Python `spawn_agent(...)`) builds a tool result that starts a background sub-agent. See
-  [Workers your tools prepare](../guides/multi-agent.md#workers-your-tools-prepare).
+  [Workers your tools prepare](../guides/multi-agent.md).
 - `agentNotice(message)` (Python `agent_notice`) tells sub-agents' notifications and messages apart in history, with
   `output`, `usage` and `inputs`. `<AgentChat>` renders them as notices; the chat's `UserChatMessage.agent` carries
   them.
@@ -814,7 +814,7 @@ Needs runtime 0.4.0 or later (run.camelai.com has it).
   names the sub-agent, and `run.usage.subagentCostUsd` its spend. `@camelai/run-react`'s chat shows a sub-agent's
   transcript under its delegate call (`watch: { subagents: true }`). CLI manifests take `delegate`.
 - Workflows are code mode scripts that call `tools.delegate`; see
-  [Workflows in code](../guides/multi-agent.md#workflows-in-code).
+  [Workflows](../guides/workflows.md).
 
 ## 0.14.0 (TypeScript) / 0.10.0 (Python), 2026-10-03
 

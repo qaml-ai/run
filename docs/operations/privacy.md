@@ -124,7 +124,7 @@ email address may sign up again as a new, empty tenant.
 
 ## Channel filters
 
-A channel with a [filter](../guides/channels.md#filtering-messages) sends each message it asks about (its sender, title, up
+A channel with a [filter](../guides/channels.md) sends each message it asks about (its sender, title, up
 to 16,000 characters of text, attachments' names) to OpenRouter and TypeSafe as a decision, on the tenant's OpenRouter key
 or the platform's, with the `dataCollection: "deny"` of the channel's definition if it has one. A message the filter leaves
 out stays in Postgres as above, for its tenant to read and deliver (`GET /v1/channels/{id}/events`). Its logs carry ids,

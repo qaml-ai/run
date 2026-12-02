@@ -56,7 +56,7 @@ const definition = await agents.runtime.upsertDefinition("support", {
 
 Authorize every call as `identity.user` within `identity.context`, never from
 the model's arguments. That identity is only meaningful within your own tenant,
-which is why `serveTools` requires `tenant`. See [Tools](tools.md#served-tools-over-http-for-serverless-and-many-users)
+which is why `serveTools` requires `tenant`. See [Tools](tools.md#custom-tools)
 and [Identity](tools.md#identity-who-a-call-is-for).
 
 Your request handlers can be serverless: an agent upserted without local tools

@@ -3,7 +3,7 @@
 An agent whose queue batches (`queue: {mode: "batch", windowMs?}`, `shared/queue-mode.ts`) runs the prompts that wait
 while a turn runs as one next turn, each its own user message in arrival order. A burst of ten events to a lead costs
 one turn instead of ten, each of which re-read the whole context. The product side is in
-[Concepts](../concepts.md#batching); this is how both backends do it and why.
+[Concepts](../concepts.md#runs); this is how both backends do it and why.
 
 The idea is DeepSeek's super-agent prototype's: a thread's evaluation runs serially and merges the triggers that arrive
 meanwhile into the next batch. Child endings here already batch the same way (`delegation-notifications.ts` `batch` on

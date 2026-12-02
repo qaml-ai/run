@@ -141,7 +141,7 @@ if (event.type === "run.failed" && event.data.metadata?.thread) {
 ```
 
 A serverless handler that upserts without local tools never contends with the
-process serving the agent's tools; see [Concepts](../concepts.md#processes-and-connections).
+process serving the agent's tools; see [Concepts](../concepts.md#tools-where-they-run).
 
 ## The usage webhook (deprecated)
 

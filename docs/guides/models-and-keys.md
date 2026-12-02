@@ -332,7 +332,7 @@ An agent's runtime prompt and tools come to about 2,000 tokens, so on Haiku 4.5
 a short-instruction agent caches nothing (`cacheRead: 0`) until its prefix
 passes 4,096 tokens; on Sonnet 5 its second run reads about 2,400 tokens from
 the cache. An agent that needs no tools can drop most of that prefix instead
-(`codeMode: false`; see [Tools](tools.md#without-code-codemode-false)).
+(`codeMode: false`; see [Tools](tools.md#tools-from-code-codemode)).
 
 ## Key scopes
 

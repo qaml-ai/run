@@ -2,7 +2,7 @@
 
 A workflow's script can no longer be edited. To change one, abort it (or let it end) and start a new one. Its
 `agent()` and `job()` calls whose arguments match a result an earlier workflow of the same owner finished are answered
-from that result, at no cost: no sub-agent or container runs. See [Workflows](../guides/workflows.md#changing-a-workflow-start-a-new-one).
+from that result, at no cost: no sub-agent or container runs. See Workflows (`docs/guides/workflows.md`).
 
 - **Removed:** `PUT /v1/workflows/{id}/script`, `GET /v1/workflows/{id}/diff`, `resume`'s `rerun`, the summary's
   `revision`, items' `revision` and `seenRevision`, the SDKs' `edit` and `diff`, the `workflow_edit` tool, and the

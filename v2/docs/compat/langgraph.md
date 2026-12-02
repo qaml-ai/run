@@ -47,7 +47,7 @@ and never written. Code: `v2/worker/src/compat/langgraph/` (`import.ts`, `remote
 | --- | --- | --- |
 | Assistant `context` / `config.configurable` | Definition: model, `system_prompt`, `mcp_servers` (https), skills, memory note, subagents, `interrupt_on` as `approvalRequired` | Graph code, middleware, custom tools, stdio MCP servers; `edit`/`respond` decisions, `write_todos` and subagent approvals (reported) |
 | `values.messages` | History (human, ai with `tool_calls`, tool) | System messages, non-text blocks, orphan tool results; an open call gets an error result |
-| `values.files` | Repo files; skill folders also in `.agents/skills/` | Unsafe paths, over 4 MiB per file or 16 MiB / 1,000 files per thread |
+| `values.files` | Repo files; skill folders also in `.agents/skills/` (plain files: repo-local skills are not loaded, upload them with `PUT /v2/skills/:slug`) | Unsafe paths, over 4 MiB per file or 16 MiB / 1,000 files per thread |
 | `values.todos` | `TODOS.md` | |
 | Other state keys | | Reported per graph and thread |
 | Store | `langgraph-store` repo, one JSON file per namespace | Vector index, TTLs; over 5,000 items or 16 MiB |
