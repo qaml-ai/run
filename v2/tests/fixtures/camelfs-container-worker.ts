@@ -32,7 +32,7 @@ export default {
         return Response.json({ error: { code: e?.code ?? "error", message: String(err) } }, { status: e?.status ?? 500 });
       }
     }
-    // Stops a VM now (what the idle reaper does at the end of keep-warm).
+    // Stops a VM now (what the idle reaper does).
     const stop = /^\/_test\/stop-vm\/([^/]+)\/([^/]+)$/.exec(url.pathname);
     if (stop && request.method === "POST") {
       const namespace = env.CAMELFS_LINEAGE_DO!;

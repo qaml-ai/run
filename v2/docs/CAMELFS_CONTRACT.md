@@ -167,8 +167,7 @@ fallback the FUSE server refuses the writes itself (`EROFS`). A policy that cann
   a restricted mount whose response does not echo the same policy (`503 sandbox_policy_unconfirmed`), so an older
   image can never mount a read-only workspace writable.
 - The daemon reports `X-Camelfs-Daemon-Protocol: 5` (4: read-only workspaces; 5: environments, below). The Worker
-  replaces a container whose daemon reports another protocol, warm-pool containers included, before mounting anything
-  on it.
+  replaces a container whose daemon reports another protocol before mounting anything on it.
 - With `readOnly` the shell's `HOME` is `<session>/home`, tenant-owned, beside the workspace and never collected.
   `/tmp` is the container's own and is never collected either.
 

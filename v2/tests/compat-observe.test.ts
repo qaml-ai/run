@@ -208,7 +208,7 @@ describe("compatibility observability and inputs against the Worker", () => {
         main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
         compatibility_date: "2026-03-24",
         compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-        vars: { ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "", CAMELFS_VM_PREWARM: "off", DEFAULT_MODEL: "mock/default" },
+        vars: { ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "", DEFAULT_MODEL: "mock/default" },
         r2_buckets: [
           { binding: "MEDIA_BUCKET", bucket_name: "camelrun-media-v2" },
           { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-v2" },

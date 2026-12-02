@@ -17,14 +17,14 @@ export type CamelRunAnalyticsEventName =
   | "canary_check"
   /** A 402 monthly_cap_exceeded or insufficient_credits: agentId is `funding:<surface>`, errorCode the code. */
   | "funding_blocked"
-  /** A workspace VM boot: status is its warm-pool result (hit, miss, off) or `reused`; durationMs is the boot's total. */
+  /** A workspace VM boot (not a reuse): status cold, limited or environment; durationMs is the boot's total. */
   | "vm_boot"
   /** A Basin Pipelines send of the long-term copy failed (`ANALYTICS_PIPELINE`); errorSummary is the error. */
   | "analytics_pipeline_failed";
 
 export type CamelRunAnalyticsStatus =
   | "completed" | "failed" | "cancelled" | "error" | "quarantined" | "created"
-  | "hit" | "miss" | "off" | "reused" | "limited" | "environment" | "blocked";
+  | "cold" | "limited" | "environment" | "blocked";
 
 export interface CamelRunAnalyticsEvent {
   event: CamelRunAnalyticsEventName;
@@ -70,7 +70,7 @@ const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatu
   browser_ms_unreported: "error",
   canary_check: "completed",
   funding_blocked: "blocked",
-  vm_boot: "miss",
+  vm_boot: "cold",
   analytics_pipeline_failed: "error",
 };
 

@@ -1,7 +1,7 @@
 /**
  * A VM's sandbox policy (network egress + workspace access) must be confirmed by every hop that applies it.
  *
- * Durable Objects update lazily (`code_update_strategy: deferred`, up to a day), and a warm-pool container can run an
+ * Durable Objects update lazily (`code_update_strategy: deferred`, up to a day), and a running container can run an
  * image from before a deploy. Code from before a policy existed ignores the field it does not know, so without a
  * confirmation a limited or read-only VM could boot open or writable during a rollout. Each hop therefore echoes
  * what it applied (the lineage DO its VM's keys, the container DO its egress and environment keys, the daemon its

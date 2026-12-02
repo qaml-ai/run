@@ -635,13 +635,23 @@ func (d *daemonServer) handleExec(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, res)
 		return
 	}
-	// A collect that fails here leaves "delta" out: the Worker then calls /collect_delta, which reports the error the
-	// usual way. The command's own result never depends on it.
-	delta, _, _, _ := collectWire(sess, cfcontainer.CollectOptions{MaxBytes: req.Collect.MaxBytes, MaxPuts: req.Collect.MaxPuts}, true)
+	// A collect that fails here leaves "delta" out and names its error in "deltaError" (what /collect_delta would have
+	// answered): the Worker reports it as the command's commit failure. The command's own result never depends on it.
+	type deltaError struct {
+		Status  int    `json:"status"`
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	}
+	delta, status, code, err := collectWire(sess, cfcontainer.CollectOptions{MaxBytes: req.Collect.MaxBytes, MaxPuts: req.Collect.MaxPuts}, true)
+	var derr *deltaError
+	if err != nil {
+		derr = &deltaError{Status: status, Code: code, Message: err.Error()}
+	}
 	writeJSON(w, http.StatusOK, struct {
 		*execResp
-		Delta map[string]any `json:"delta,omitempty"`
-	}{res, delta})
+		Delta      map[string]any `json:"delta,omitempty"`
+		DeltaError *deltaError    `json:"deltaError,omitempty"`
+	}{res, delta, derr})
 }
 
 // handleCollectDelta reports the workspace changes since the committed baseline.

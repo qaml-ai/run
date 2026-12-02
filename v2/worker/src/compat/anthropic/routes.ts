@@ -37,7 +37,7 @@ import type { upsertKeyedAgent } from "../../index.ts";
 import { assertSafeWebhookUrl } from "../../lib/webhook-url.ts";
 import { assertSandboxPolicyConfirmed, sandboxPolicyKeys } from "../../lib/sandbox-policy.ts";
 import { deniedWritePath, type WorkspaceAccess } from "../../lib/workspace-access.ts";
-import { CamelFsClient, vmPrewarmEnabled } from "../../camelfs.ts";
+import { CamelFsClient } from "../../camelfs.ts";
 import { DEFAULT_MODEL_ID, hasKnownModelPrice, modelImageInput, warmOpenRouterPrice } from "../../pi/models.ts";
 import { getTenantStub } from "../../tenant-do.ts";
 import { ApiError, type AgentUpsertInput, type AuthContext, type Env, type McpServerSpec, type RunFile, type RunRecord } from "../../types.ts";
@@ -2495,19 +2495,6 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     }
     for (const r of resourceInputs) await addFileResource(cma, doc, r);
     if (resourceInputs.length > 0) timing.mark("resources");
-    // A session's first message usually follows at once: start booting its workspace VM now, so a container cold start
-    // (2–12 s) overlaps the client's round trips and the first model call instead of the first bash command.
-    if (config.builtins?.includes("bash") && vmPrewarmEnabled(cma.env)) {
-      cma.exec.waitUntil(
-        getAgentStub(cma.env, created.id).prewarmWorkspace().catch((err: unknown) => {
-          console.warn(JSON.stringify({
-            event: "cma_session_prewarm_failed",
-            sessionId: id,
-            error: err instanceof Error ? err.message.slice(0, 300) : String(err).slice(0, 300),
-          }));
-        }),
-      );
-    }
     const hasInitialEvents = Array.isArray(body.initial_events) && body.initial_events.length > 0;
     if (hasInitialEvents) {
       await sendEvents(cma, doc, body.initial_events as Json[]);

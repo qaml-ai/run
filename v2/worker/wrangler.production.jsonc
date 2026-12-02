@@ -15,16 +15,6 @@
     // Staff email domains: exempt from new-tenant quotas, staff in ops.
     "OPS_INTERNAL_DOMAINS": "camelai.com,qaml.ai",
     "SIGNUP_MODE": "open",
-    // Warm container pool (camelfs/container-do.ts): off. A cold boot is 0.79 s p50 / 1.14 s p95 on the pilot
-    // (2026-12-02, v2/docs/WARM_SANDBOXES.md "The cold boot path"), against 0.37 s for a pool hit, so the pool's
-    // ~$55/month of idle containers buys about 0.4 s. Set "2" to turn it back on.
-    "WARM_POOL_SIZE": "0",
-    // Workspace prewarm at run start and at Managed Agents session creation: off, with the pool. Set "on" to hide the
-    // cold boot behind the first model call again.
-    "CAMELFS_PREWARM": "off",
-    // Keep-warm (pausing an idle VM instead of stopping it): off. On the pilot a resumed turn took 1.1 s against 2.4 s
-    // for a cold one (2026-12-02), bought with a paused container held up to 540 s per idle period. Set "540" to restore.
-    "CAMELFS_VM_KEEPWARM_S": "0",
     // v1 account claims at console sign-in (docs/V1_MIGRATION.md). "claim" turns them on; the export is in MEDIA_BUCKET.
     "V1_MIGRATION": "claim",
     "NEW_TENANT_QUOTAS_ENABLED": "false",

@@ -38,6 +38,10 @@ test("R5 fixes: manual /compact preserves active run maxSteps AND CamelfsLineage
           stderr: "",
           durationMs: 5,
           truncated: false,
+          // The exec's own collect fails as /collect_delta would: the daemon names the error instead of a delta.
+          ...(JSON.parse(Buffer.concat(chunks).toString() || "{}").collect
+            ? { deltaError: { status: 413, code: "file_too_large", message: 'file "huge.bin" exceeds 33554432 byte limit' } }
+            : {}),
         }),
       );
       return;
@@ -221,7 +225,7 @@ export default {
         DEFAULT_MODEL: "mock/default",
         CAMELFS_BACKEND: "cloudflare",
         ALLOW_MOCK_MODELS: "1",
-        WARM_POOL_SIZE: "0", CAMELFS_CONTAINER_URL: daemonUrl,
+        CAMELFS_CONTAINER_URL: daemonUrl,
         CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
       },
       r2_buckets: [
@@ -365,7 +369,7 @@ export default {
     const initRes = await worker.fetch(`${origin}/_r5/lineage/init?lineage=${lineage}`, { method: "POST" });
     assert.equal(initRes.status, 200);
 
-    // 1. execVm boots VM, runs command, hits 413 on collect_delta -> surfaces `commit.error.code === "file_too_large"` clearly!
+    // 1. execVm boots VM, runs command, its collect hits 413 (deltaError) -> surfaces `commit.error.code === "file_too_large"` clearly!
     const execRes = await worker.fetch(`${origin}/_r5/lineage/exec?lineage=${lineage}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },

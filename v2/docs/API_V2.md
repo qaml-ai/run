@@ -196,8 +196,8 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     (the file tools, codemode `fs.writeFile`, screenshots, dreaming, a facade's upload into the session agent's
     workspace, a repo API call with `holder` set to the agent's id) are checked by the lineage itself, VM or no VM: the
     agent records its policy there (per holder) before it touches its repo, and every write, restore and ref move it
-    makes into read-only content is `403 workspace_read_only`. Dreaming checks `MEMORY.md` before its model call. Read-only is a mount option, so a read-only VM may boot on a warm-pool container; a VM is never
-    reused or resumed (keep-warm) under another workspace or network policy. Delegated children inherit the parent's
+    makes into read-only content is `403 workspace_read_only`. Dreaming checks `MEMORY.md` before its model call. A VM is never reused under another workspace or network
+    policy. Delegated children inherit the parent's
     workspace policy, as they do its network policy.
   - `sandbox: { packages?: { pip?, npm?, cargo?, go? }, setup?: (string | { command, cwd? })[], env?: Record<string,
     string>, files?: { path, data }[] } | null` gives the agent's VMs an environment. It is built once per account,
