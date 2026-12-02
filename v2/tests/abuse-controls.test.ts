@@ -187,6 +187,33 @@ test("durable tenant abuse admission, exemptions, suspension and recovery",async
     assert.deepEqual(retried.recoveryRequiredVms,[]);
   });
 
+  await t.test("an abuse recheck a minute out never postpones a pending-cost lookup due sooner",async()=>{
+    // Before TenantDO's jobs had their own due times, unsuspendAbuse set the one alarm to now+60s whatever was due.
+    type Jobs={now:number;alarm:number|null;jobs:Record<string,number>;attempts:number|null};
+    const tenant="alarm-mux";
+    await call(tenant,"init",{id:tenant});
+    await call(tenant,"raise",{vmMinutesPerDay:2});
+    await call(tenant,"vm",{id:"mux-vm"});
+    await call(tenant,"suspend");
+    await call(tenant,"vm-config",{id:"mux-vm",failResume:true,required:true});
+    await call(tenant,"owe-cost",{refId:"cost:mux"});
+    const owed=await call<Jobs>(tenant,"alarm-jobs",{refId:"cost:mux"});
+    assert.ok(owed.jobs["tenant:pending-costs"]!<=owed.now+1_000);
+    const restored=await call<AbuseStatus&{vmRecovery:Array<{resumed:boolean}>}>(tenant,"unsuspend");
+    assert.equal(restored.vmRecovery[0]?.resumed,false,"the failed resume asks for an abuse recheck a minute out");
+    const after=await call<Jobs>(tenant,"alarm-jobs",{refId:"cost:mux"});
+    assert.equal(after.jobs["tenant:pending-costs"],owed.jobs["tenant:pending-costs"],"the pending-cost lookup keeps its due time");
+    assert.ok(after.jobs["tenant:abuse"]!<=after.now+60_000,"the abuse recheck is due within the minute");
+    assert.ok(after.alarm!==null && after.alarm<=owed.now+1_000,"the alarm stays at the lookup due in a second, not a minute out");
+    // The platform alarm fires the lookup on time (no OpenRouter key here, so it counts a failed attempt).
+    const deadline=Date.now()+10_000;
+    let fired:Jobs;
+    do { await new Promise(resolve=>setTimeout(resolve,250)); fired=await call<Jobs>(tenant,"alarm-jobs",{refId:"cost:mux"}); }
+    while((fired.attempts??0)<1 && Date.now()<deadline);
+    assert.ok((fired.attempts??0)>=1,"the lookup ran within seconds");
+    assert.ok(fired.jobs["tenant:abuse"]!>owed.now+30_000,"firing the lookup did not run the abuse recheck early");
+  });
+
   await t.test("log mode records a proposed suspension and disabled mode never samples egress",async()=>{
     await call("log-only","init",{id:"log-only"});
     await call("log-only","vm",{id:"vm"});

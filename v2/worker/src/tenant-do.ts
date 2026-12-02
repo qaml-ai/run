@@ -20,6 +20,7 @@ import { recordCamelRunAnalytics } from "./analytics.ts";
 import { sendOpsAlert } from "./canary.ts";
 import { BLOCK_ALERT_INTERVAL_MS, computeFundingHeadroom, reportFundingBlocked, fundingWarnings, isConfiguredFirstPartyTenant, type FundingHeadroom } from "./funding-guard.ts";
 import { isProductionRuntime } from "./lib/runtime-env.ts";
+import { AlarmJobs, type AlarmJob, type AlarmJobOutcome } from "./lib/alarm-jobs.ts";
 import { BROWSER_TENANT_SESSION_LIMIT_DEFAULT } from "./browser.ts";
 import {
   compareSlug,
@@ -576,8 +577,23 @@ function channelRuntimeOf(row: ChannelRow, tenantId: string): ChannelRuntimeConf
   };
 }
 
+/**
+ * TenantDO's jobs on its one alarm (`lib/alarm-jobs.ts`). Each keeps its own due time, so scheduling one never moves
+ * another: before 2026-12-02 every caller set the shared alarm by hand, and `unsuspendAbuse` setting it a minute out
+ * postponed a pending-cost lookup due in two seconds.
+ */
+export const TENANT_ABUSE_JOB = "tenant:abuse";
+export const TENANT_PENDING_COSTS_JOB = "tenant:pending-costs";
+export const TENANT_ALARM_JOBS = [TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB] as const;
+export type TenantAlarmJobId = (typeof TENANT_ALARM_JOBS)[number];
+/** A job that threw runs again this much later (or sooner, when a caller asked for it while it ran). */
+const TENANT_JOB_RETRY_MS = 60_000;
+
 export class TenantDO extends DurableObject<Env> {
   private schemaReady = false;
+  protected readonly alarmJobs = new AlarmJobs(this.ctx.storage);
+  /** Jobs running in this isolate, with the earliest time a caller asked for while each ran. */
+  private readonly runningJobs = new Map<string, number | null>();
   private abuseState?: TenantAbuseControls;
   private abuseRecoveryInProgress?: Promise<AbuseUnsuspendResult>;
   private abuseInventoryStep?: Promise<{done:boolean;phase:string;objects:number;bytes:number;skipped:number;status:AbuseStatus}>;
@@ -1339,13 +1355,35 @@ export class TenantDO extends DurableObject<Env> {
   }
 
   private async scheduleAbuseStorageMaintenance(controls:TenantAbuseControls):Promise<void> {
+    const next=this.abuseStorageMaintenanceAt(controls);
+    if(next!==null) await this.scheduleJob(TENANT_ABUSE_JOB,next);
+  }
+
+  private abuseStorageMaintenanceAt(controls:TenantAbuseControls):number|null {
     const expiry=controls.nextStorageReservationExpiry();
     const reconcile=controls.storageReconciliationKeys(1).length>0;
-    if(expiry!==null || reconcile) {
-      const next=Math.max(Date.now()+1000,Math.min(expiry??Infinity,reconcile?Date.now()+60_000:Infinity));
-      const alarm=await this.ctx.storage.getAlarm();
-      if(alarm===null || alarm>next) await this.ctx.storage.setAlarm(next);
+    if(expiry===null && !reconcile) return null;
+    return Math.max(Date.now()+1000,Math.min(expiry??Infinity,reconcile?Date.now()+60_000:Infinity));
+  }
+
+  /**
+   * Run job `id` no later than `at`. An earlier due time wins; a job running now takes the request into the time it
+   * reschedules itself to, so a request made while it runs is never lost.
+   */
+  private async scheduleJob(id:TenantAlarmJobId,at:number):Promise<void> {
+    if(this.runningJobs.has(id)) {
+      const asked=this.runningJobs.get(id);
+      this.runningJobs.set(id,asked==null?at:Math.min(asked,at));
+      return;
     }
+    const due=this.alarmJobs.dueAt(id);
+    if(due!==undefined && due<=at) return;
+    await this.alarmJobs.push({id,fn:id,time:at,retry:"retry"});
+  }
+
+  /** Make every TenantDO job due now, as the shared alarm ran them all before (test fixtures drive the alarm by hand). */
+  protected async makeAlarmJobsDue():Promise<void> {
+    for(const id of TENANT_ALARM_JOBS) await this.alarmJobs.push({id,fn:id,time:Date.now(),retry:"retry"});
   }
 
   /**
@@ -1492,9 +1530,7 @@ export class TenantDO extends DurableObject<Env> {
   async admitAbuseVm(id: string, lineage: string): Promise<void> {
     const deadline=(await this.ensureAbuseIdentity()).admitVm(id,lineage);
     if(deadline===null) return;
-    const next=deadline;
-    const alarm = await this.ctx.storage.getAlarm();
-    if (alarm === null || alarm > next) await this.ctx.storage.setAlarm(next);
+    await this.scheduleJob(TENANT_ABUSE_JOB,deadline);
   }
   async finishAbuseVm(id: string, account = true): Promise<void> { this.abuseControls().finishVm(id,account); }
   async sampleAbuseVm(id:string,egressBytes?:number):Promise<AbuseStatus> {
@@ -1526,10 +1562,7 @@ export class TenantDO extends DurableObject<Env> {
       }
     }
     const vmsStopping=controls.vms().map(vm=>vm.id);
-    if(vmsStopping.length) {
-      const alarm=await this.ctx.storage.getAlarm();
-      if(alarm===null || alarm>Date.now()) await this.ctx.storage.setAlarm(Date.now());
-    }
+    if(vmsStopping.length) await this.scheduleJob(TENANT_ABUSE_JOB,Date.now());
     return {...controls.status(),vmsStopping,vmLookupFailures};
   }
   async unsuspendAbuse(reason?:string,operator?:string):Promise<AbuseUnsuspendResult> {
@@ -1552,7 +1585,8 @@ export class TenantDO extends DurableObject<Env> {
         }
       }
       const result={...controls.unsuspend(reason,operator),vmRecovery};
-      if(vmRecovery.some(vm=>!vm.resumed)) await this.ctx.storage.setAlarm(Date.now()+60_000);
+      // Earliest wins: this used to set the shared alarm a minute out, postponing whatever was due sooner.
+      if(vmRecovery.some(vm=>!vm.resumed)) await this.scheduleJob(TENANT_ABUSE_JOB,Date.now()+60_000);
       return result;
     })();
     this.abuseRecoveryInProgress=recovery;
@@ -1575,13 +1609,35 @@ export class TenantDO extends DurableObject<Env> {
   }
 
   override async alarm(): Promise<void> {
-    try {
-      await this.abuseAlarm();
-    } finally {
-      await this.resolvePendingCosts().catch((error: unknown) => {
-        console.error(JSON.stringify({ event: "pending_cost_resolve_failed", error: error instanceof Error ? error.message : String(error) }));
-      });
+    this.alarmJobs.noteAlarmFired();
+    // An alarm set by hand before the jobs existed (the release before 2026-12-02) finds no job rows: run both once,
+    // as that alarm did; each reschedules itself if it has more to do.
+    if(this.alarmJobs.list().length===0 && this.readProfileOrNull()) {
+      for(const id of TENANT_ALARM_JOBS) this.alarmJobs.pushSync({id,fn:id,time:Date.now(),retry:"retry"});
     }
+    await this.alarmJobs.runDue((job)=>this.runAlarmJob(job));
+  }
+
+  private async runAlarmJob(job:AlarmJob):Promise<AlarmJobOutcome> {
+    const id=job.id as TenantAlarmJobId;
+    this.runningJobs.set(id,null);
+    let next:number|null;
+    try {
+      if(id===TENANT_ABUSE_JOB) next=await this.abuseAlarm();
+      else if(id===TENANT_PENDING_COSTS_JOB) next=await this.resolvePendingCosts();
+      else {
+        console.error(JSON.stringify({ event: "tenant_alarm_job_unknown", jobId: job.id, fn: job.fn }));
+        next=null;
+      }
+    } catch(error) {
+      const event=id===TENANT_PENDING_COSTS_JOB?"pending_cost_resolve_failed":"tenant_alarm_job_failed";
+      console.error(JSON.stringify({ event, jobId: job.id, error: error instanceof Error ? error.message : String(error) }));
+      next=Date.now()+TENANT_JOB_RETRY_MS;
+    }
+    const asked=this.runningJobs.get(id) ?? null;
+    this.runningJobs.delete(id);
+    const at=next===null?asked:asked===null?next:Math.min(next,asked);
+    return at===null?undefined:{rescheduleAt:at};
   }
 
   // ---- Costs settled after the response (P4): a cost_reported model's response without usage.cost ----
@@ -1628,7 +1684,7 @@ export class TenantDO extends DurableObject<Env> {
       input.generationId ? null : now,
     );
     if (!input.generationId) this.alertUnresolvedCost(input.refId, input.model, "no generation id");
-    await this.armPendingCosts(now + 1_000);
+    await this.scheduleJob(TENANT_PENDING_COSTS_JOB, now + 1_000);
     return { queued: true };
   }
 
@@ -1659,13 +1715,9 @@ export class TenantDO extends DurableObject<Env> {
     }
   }
 
-  private async armPendingCosts(at: number): Promise<void> {
-    const current = await this.ctx.storage.getAlarm();
-    if (current === null || current > at) await this.ctx.storage.setAlarm(at);
-  }
-
-  private async resolvePendingCosts(): Promise<void> {
-    if (!this.readProfileOrNull()) return;
+  /** Settles the pending costs that are due; returns when the next lookup is due, or null when none waits. */
+  private async resolvePendingCosts(): Promise<number | null> {
+    if (!this.readProfileOrNull()) return null;
     this.ensurePendingCostTable();
     const now = Date.now();
     const due = this.ctx.storage.sql
@@ -1707,7 +1759,7 @@ export class TenantDO extends DurableObject<Env> {
     const nextDue = this.ctx.storage.sql
       .exec<{ at: number | null }>("SELECT MIN(next_attempt_at) AS at FROM pending_costs WHERE generation_id IS NOT NULL")
       .one().at;
-    if (nextDue !== null) await this.armPendingCosts(Math.max(nextDue, now + 1_000));
+    return nextDue === null ? null : Math.max(nextDue, now + 1_000);
   }
 
   /** 2 s, doubling. Tests (never production) may shorten it with PENDING_COST_RETRY_BASE_MS. */
@@ -1786,18 +1838,18 @@ export class TenantDO extends DurableObject<Env> {
     return { refId: input.refId, action: input.action, costUsd: input.action === "settle" ? input.costUsd! : null };
   }
 
-  private async abuseAlarm(): Promise<void> {
-    if(this.abuseRecoveryInProgress) { await this.ctx.storage.setAlarm(Date.now()+1000); return; }
+  /** The abuse maintenance job: checks tracked VMs, reconciles storage, delivers alerts. Returns when it is due next. */
+  private async abuseAlarm(): Promise<number|null> {
+    if(this.abuseRecoveryInProgress) return Date.now()+1000;
     let controls:TenantAbuseControls;
     try {
       this.ensureSql();
-      if (this.scanLoginAccountStatus() === "removed") return;
+      if (this.scanLoginAccountStatus() === "removed") return null;
       controls=await this.ensureAbuseIdentity();
     }
     catch {
       console.warn({event:"abuse_alarm_unavailable"});
-      try { await this.ctx.storage.setAlarm(Date.now()+60_000); } catch { /* A later admission retries storage. */ }
-      return;
+      return Date.now()+60_000;
     }
     for(const vm of controls.vms()) {
       try {
@@ -1819,7 +1871,7 @@ export class TenantDO extends DurableObject<Env> {
             ? await lineage.getVmAbuseObservation(vm.id)
             : await lineage.getVmAbuseStats(vm.id);
         } catch(error) { probeError=error; }
-        if(this.abuseRecoveryInProgress) { await this.ctx.storage.setAlarm(Date.now()+1000); return; }
+        if(this.abuseRecoveryInProgress) return Date.now()+1000;
         // Remove a confirmed lost VM before computing elapsed usage or anomalies. The
         // unobserved interval may include downtime and must not trigger suspension.
         if(sample?.stopped) { controls.finishVm(vm.id,false); continue; }
@@ -1842,7 +1894,7 @@ export class TenantDO extends DurableObject<Env> {
         // A broken stats endpoint must not prevent an already required stop, but
         // an unobserved VM never supplies evidence for automatic suspension.
         if(!sample && !stop) throw probeError;
-        if(this.abuseRecoveryInProgress) { await this.ctx.storage.setAlarm(Date.now()+1000); return; }
+        if(this.abuseRecoveryInProgress) return Date.now()+1000;
         if(stop) {
           await lineage.stopVmForAbuse(vm.id);
           controls.finishVm(vm.id);
@@ -1881,11 +1933,13 @@ export class TenantDO extends DurableObject<Env> {
     }
     const pendingAlerts=this.env.OPS_ABUSE_ALERT_TENANT_ID && this.ctx.storage.sql.exec("SELECT 1 FROM abuse_events WHERE kind IN ('suspended','would_suspend','vm_recovery_required') AND id NOT IN (SELECT id FROM abuse_alert_deliveries) LIMIT 1").toArray().length>0;
     const activeVms=controls.vms();
+    let next=this.abuseStorageMaintenanceAt(controls);
     if(activeVms.length || pendingAlerts || controls.storageReconciliationKeys(1).length) {
       const deadlines=activeVms.map(vm=>vm.reserved_until).filter(at=>at>Date.now());
-      await this.ctx.storage.setAlarm(Math.min(Date.now()+60_000,...deadlines));
+      const check=Math.min(Date.now()+60_000,...deadlines);
+      next=next===null?check:Math.min(next,check);
     }
-    await this.scheduleAbuseStorageMaintenance(controls);
+    return next;
   }
 
 
