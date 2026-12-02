@@ -121,7 +121,7 @@ func (p *persistentShell) ensureStartedLocked() error {
 	cmd.Stdin = stdinR
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stderrW
-	startErr := cmd.Start()
+	startErr := startTenantCommand(cmd)
 	// Parent always closes the child ends after Start.
 	_ = stdinR.Close()
 	_ = stdoutW.Close()
@@ -948,6 +948,9 @@ func main() {
 	flag.Parse()
 	useContainerProcessScope := enabledContainerProcessScope(*containerProcessScope, os.Getpid(), os.Geteuid())
 
+	if err := checkImageTrust(ldPreloadPath); err != nil {
+		log.Fatalf("image trust: %v", err)
+	}
 	if err := hardenDaemon(); err != nil {
 		log.Fatalf("daemon isolation: %v", err)
 	}

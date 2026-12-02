@@ -88,12 +88,18 @@ every endpoint, including health and probe. No operator-managed daemon secret is
 needed in production. `CAMELFS_CONTAINER_TOKEN` is only for the local daemon URL
 override and must match the local daemon's `CAMELFS_DAEMON_TOKEN`.
 
-Before serving requests, the daemon disables process dumpability. It retains
-the privileges needed by FUSE mount helpers. Only tenant launches use
-`setpriv --no-new-privs`, at UID/GID 1000 with no supplementary groups. The launcher
-gets a trusted environment; `env -i` applies tenant variables after the privilege
-restriction is active, so `LD_PRELOAD` cannot run before it. Root retains
-the capabilities required for FUSE/overlay mounts. FUSE/workspace files belong
+Before serving requests, the daemon refuses to start if `/etc/ld.so.preload`
+exists, then disables process dumpability. The image is outside the daemon's
+trust boundary: the daemon is a static Go binary and never executes a program
+from the image as root. As root it mounts FUSE itself (`/dev/fuse` and
+`mount(2)`, never `fusermount3`), and it copies and edits files in Go. Tenant
+launches run the tenant program directly at UID/GID 1000 with no supplementary
+groups and `no_new_privs`, which the daemon sets in-process: a dedicated OS thread
+sets the flag, forks the tenant and is then discarded, so the daemon's other
+threads keep their privilege state. No launcher from the image (`setpriv`, `env`)
+runs before the flag, and the tenant gets only its own environment, so
+`LD_PRELOAD` reaches only the tenant program. Root retains the capabilities
+required for FUSE/overlay mounts. FUSE/workspace files belong
 to the tenant; daemon state is root-only. Root file operations use no-follow
 directory descriptors and atomic replacement so symlinks or hardlinks cannot
 turn a file edit into a write to daemon-owned files.
@@ -120,12 +126,17 @@ Its root-run case denies daemon-PID and PID-1 memory/environment reads.
 The real local Containers test uses tenant-UID `curl` through the platform
 interceptor: own blobs succeed, foreign hashes and forged identity headers fail,
 and access remains scoped after restart and warm protocol replacement. The native
-FUSE suites also run as UID 1000, which exercises the setuid `fusermount3` path.
+FUSE suites also run as UID 1000, which exercises the setuid `fusermount3` path
+(an unprivileged local daemon only). As root, `TestRootMountNeverRunsMountHelper`
+puts a `fusermount3` and a `fusermount` first on `PATH` and proves neither runs, and
+`TestImageWithLoaderPreloadIsRefused` covers the `/etc/ld.so.preload` refusal.
 
 The 2026-11-29 CI regression reproduced in both native FUSE suites under a local
 UID-1000 Docker runner: setting `no_new_privs` on the daemon prevented setuid
 `fusermount3` from gaining mount privileges. Root-only local tests missed this
 path. The fix confines that flag to tenant launches; the daemon stays non-dumpable.
+Since 2026-12-02 the flag is set in-process on a discarded thread instead of by the
+image's `setpriv`, which also removed the last root use of the image's `fusermount3`.
 Replace running containers with the fixed image: an already-set `no_new_privs` bit
 cannot be cleared in a running daemon. Actual Cloudflare deployment and fleet
 replacement remain operator work.

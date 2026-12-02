@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -22,9 +21,6 @@ func requireRootFuse(t *testing.T) {
 		t.Skipf("FUSE unusable: %v", err)
 	}
 	_ = f.Close()
-	if _, err := exec.LookPath("setpriv"); err != nil {
-		t.Skip("setpriv not installed")
-	}
 }
 
 // tenantReachableRoot is a data dir the uid-1000 shell can traverse (t.TempDir is 0700).

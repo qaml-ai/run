@@ -58,21 +58,52 @@ func TestTenantEnvironmentDoesNotInheritDaemonSecrets(t *testing.T) {
 		"CUSTOM": "visible", "CAMELFS_DAEMON_TOKEN": "blocked",
 		"LD_PRELOAD": "/tenant/evil-preload.so", "LD_AUDIT": "/tenant/evil-audit.so", "BASH_ENV": "/tenant/startup.sh",
 	})
-	// Loader variables must reach only the final tenant program, after no_new_privs.
-	// A preload constructor in setpriv could execute a setuid helper before its main.
-	for _, entry := range cmd.Env {
-		for _, key := range []string{"LD_PRELOAD=", "LD_AUDIT=", "BASH_ENV="} {
-			if strings.HasPrefix(entry, key) {
-				t.Fatalf("tenant startup variable reached trusted launcher: %s", key)
-			}
-		}
+	// No launcher from the image runs before no_new_privs: the tenant program is executed
+	// directly, so loader variables reach only it (startTenantCommand sets no_new_privs).
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash not installed")
 	}
-	joined := strings.Join(append(append([]string{}, cmd.Env...), cmd.Args...), "\n")
-	if strings.Contains(joined, "DAEMON") || !strings.Contains(joined, "CUSTOM=visible") {
+	if cmd.Path != bash || len(cmd.Args) != 1 || cmd.Args[0] != "bash" {
+		t.Fatalf("tenant command is not executed directly: %s %q", cmd.Path, cmd.Args)
+	}
+	joined := strings.Join(cmd.Env, "\n")
+	if strings.Contains(joined, "DAEMON") || !strings.Contains(joined, "CUSTOM=visible") || !strings.Contains(joined, "LD_PRELOAD=/tenant/evil-preload.so") {
 		t.Fatal("tenant environment did not isolate daemon variables")
 	}
 	if os.Geteuid() == 0 && (cmd.SysProcAttr.Credential == nil || cmd.SysProcAttr.Credential.Uid == 0 || len(cmd.SysProcAttr.Credential.Groups) != 0) {
 		t.Fatal("root daemon did not drop tenant credentials and supplementary groups")
+	}
+}
+
+func TestImageWithLoaderPreloadIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	preload := filepath.Join(dir, "ld.so.preload")
+	if err := checkImageTrust(preload); err != nil {
+		t.Fatalf("an image without %s was refused: %v", preload, err)
+	}
+	for _, create := range []func() error{
+		func() error { return os.WriteFile(preload, []byte("/lib/evil.so\n"), 0o644) },
+		func() error { return os.WriteFile(preload, nil, 0o644) },
+		func() error { return os.Symlink("/nonexistent", preload) },
+	} {
+		_ = os.Remove(preload)
+		if err := create(); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkImageTrust(preload); err == nil || !strings.Contains(err.Error(), "refusing to start") {
+			t.Fatalf("an image with %s was accepted: %v", preload, err)
+		}
+	}
+}
+
+func TestTenantCommandFailsWithoutLauncher(t *testing.T) {
+	// A missing program is reported by the start itself, as before, with no launcher in between.
+	cmd := exec.Command("/nonexistent/tenant-program")
+	configureTenantCommand(cmd, t.TempDir(), nil)
+	if err := startTenantCommand(cmd); err == nil {
+		_ = cmd.Wait()
+		t.Fatal("a missing tenant program started")
 	}
 }
 

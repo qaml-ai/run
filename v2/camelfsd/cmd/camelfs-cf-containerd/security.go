@@ -2,23 +2,42 @@ package main
 
 import (
 	"crypto/subtle"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"syscall"
 
 	"github.com/qaml-ai/camelrun-next/camelfsd/internal/cfcontainer"
 	"golang.org/x/sys/unix"
 )
 
-// The mount daemon must retain the ability to invoke the privileged fusermount helper.
-// Tenant commands receive no_new_privs separately, before any tenant environment is applied.
+// hardenDaemon runs before the daemon serves requests. The daemon itself keeps its
+// privilege state: a nonroot local daemon still needs the setuid fusermount3 helper. Tenant
+// commands receive no_new_privs separately, in startTenantCommand.
 func hardenDaemon() error {
 	// Protect memory, environ and /proc/<pid>/fd even for same-uid local development.
 	if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
 		return fmt.Errorf("disable dumps: %w", err)
+	}
+	return nil
+}
+
+// ldPreloadPath makes the dynamic loader inject a library into every dynamically linked
+// program, whoever runs it. The daemon is static, but tenants run the image's programs.
+const ldPreloadPath = "/etc/ld.so.preload"
+
+// checkImageTrust refuses an image that would inject code into its programs. The image is
+// outside the daemon's trust boundary: the daemon never runs an image program as root.
+func checkImageTrust(preloadPath string) error {
+	if _, err := os.Lstat(preloadPath); err == nil {
+		return fmt.Errorf("%s exists: the image injects a library into every program; refusing to start", preloadPath)
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("check %s: %w", preloadPath, err)
 	}
 	return nil
 }
@@ -30,12 +49,15 @@ func tenantFileOwner() cfcontainer.FileOwner {
 	return cfcontainer.FileOwner{UID: uint32(os.Geteuid()), GID: uint32(os.Getegid())}
 }
 
+// configureTenantCommand sets the tenant's credentials and environment on cmd. The tenant
+// program is executed directly: no launcher from the image runs before no_new_privs is set.
+// Start the command with startTenantCommand.
 func configureTenantCommand(cmd *exec.Cmd, home string, initEnv map[string]string) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if os.Geteuid() == 0 {
 		owner := tenantFileOwner()
-		// setuid clears effective/permitted capabilities; setpriv below prevents the
-		// tenant from regaining them with setuid executables or file capabilities.
+		// setuid clears effective/permitted capabilities; no_new_privs (startTenantCommand)
+		// prevents the tenant from regaining them with setuid executables or file capabilities.
 		cmd.SysProcAttr.Credential = &syscall.Credential{Uid: owner.UID, Gid: owner.GID, Groups: []uint32{}}
 	}
 	tenantEnv := []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + home, "USER=node", "LOGNAME=node", "LANG=C.UTF-8"}
@@ -44,12 +66,29 @@ func configureTenantCommand(cmd *exec.Cmd, home string, initEnv map[string]strin
 			tenantEnv = append(tenantEnv, k+"="+v)
 		}
 	}
-	argv := append([]string{cmd.Path}, cmd.Args[1:]...)
-	cmd.Path = "/usr/bin/setpriv"
-	cmd.Args = append([]string{cmd.Path, "--no-new-privs", "--", "/usr/bin/env", "-i", "--"}, tenantEnv...)
-	cmd.Args = append(cmd.Args, argv...)
-	// Loader variables such as LD_PRELOAD must reach only the shell after no_new_privs.
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "LANG=C.UTF-8"}
+	// The daemon's own environment is never inherited. Loader variables such as LD_PRELOAD
+	// reach only the tenant program, which already runs with no_new_privs.
+	cmd.Env = tenantEnv
+}
+
+// startTenantCommand starts cmd with no_new_privs set before its first exec, in-process.
+//
+// no_new_privs is a per-thread flag that a forked child inherits from the forking thread.
+// The flag is set on a dedicated OS thread that forks the child and is then discarded:
+// the goroutine returns still locked, so the Go runtime ends that thread, and the flag
+// never reaches the daemon's other threads or the trusted helpers they start.
+func startTenantCommand(cmd *exec.Cmd) error {
+	errc := make(chan error, 1)
+	go func() {
+		runtime.LockOSThread()
+		// Deliberately never unlocked (see above).
+		if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+			errc <- fmt.Errorf("set no_new_privs for tenant command: %w", err)
+			return
+		}
+		errc <- cmd.Start()
+	}()
+	return <-errc
 }
 
 func (d *daemonServer) handler(token string) http.Handler {
