@@ -1,7 +1,42 @@
 import type { InboundEvent } from "./contract.ts";
-import type { ChannelOrigin } from "./types.ts";
+import type { ChannelOrigin, ChannelRuntimeConfig } from "./types.ts";
 
 /** Pure helpers of the ChannelDO, importable without the Workers runtime. */
+
+function sortedJson(value: unknown): string {
+  return JSON.stringify(value, (_key, v) => v && typeof v === "object" && !Array.isArray(v)
+    ? Object.fromEntries(Object.keys(v).sort().map(key => [key, v[key]]))
+    : v);
+}
+
+function sameAgentConfig(previous: string, next: string): boolean {
+  if (previous === next) return true;
+  try {
+    return sortedJson(JSON.parse(previous)) === sortedJson(JSON.parse(next));
+  } catch {
+    // An unreadable stored config can still be replaced.
+    return false;
+  }
+}
+
+/** Only field names go in the log. Both configs include their effective owner. */
+export function configChanges(previous: ChannelRuntimeConfig, next: ChannelRuntimeConfig): string[] {
+  const changed: string[] = [];
+  if (previous.name !== next.name) changed.push("name");
+  if (previous.definition !== next.definition) changed.push("definition");
+  if (!sameAgentConfig(previous.agentConfigJson, next.agentConfigJson)) changed.push("agentConfig");
+  if (previous.scope !== next.scope || previous.keyTemplate !== next.keyTemplate) changed.push("scope");
+  if (previous.access.mode !== next.access.mode) changed.push("access.mode");
+  if (JSON.stringify(previous.access.allow) !== JSON.stringify(next.access.allow)) changed.push("access.allow");
+  if (JSON.stringify(previous.access.approvers) !== JSON.stringify(next.access.approvers)) changed.push("access.approvers");
+  if (previous.access.owner !== next.access.owner) changed.push("access.owner");
+  if (sortedJson(previous.limits) !== sortedJson(next.limits)) changed.push("limits");
+  if (sortedJson(previous.settings) !== sortedJson(next.settings)) changed.push("settings");
+  if (previous.sealedCredentials !== next.sealedCredentials) changed.push("credentials");
+  if (previous.sealedSecret !== next.sealedSecret || previous.sealedWebhookSecret !== next.sealedWebhookSecret) changed.push("secret");
+  if (previous.status !== next.status || previous.statusReason !== next.statusReason) changed.push("status");
+  return changed;
+}
 
 /** A pairing code in `/start <code>`, `pair <code>`, or an email subject `pair <code>`. */
 export function pairingCodeIn(event: InboundEvent): string | null {
