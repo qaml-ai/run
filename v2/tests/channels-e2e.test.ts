@@ -476,6 +476,12 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
     assert.equal(dup.duplicate, true);
     const embed = await json(await request("/v2/channels", "POST", { kind: "http", definition: "asker", scope: "user" }, auth), 201);
     assert.equal(embed.adapter, "http");
+    // Without a secret the channel takes only the tenant's API key: a bare request starts nothing.
+    const bare = await request(`/v2/channels/${embed.id}/inbound`, "POST", { text: "no key", endUser: "user-z" });
+    assert.equal(bare.status, 401);
+    assert.equal(((await bare.json()) as { error: { code: string } }).error.code, "channel_auth_required");
+    const keys = (await json(await request("/v2/agents", "GET", undefined, auth))).agents.map((agent: any) => agent.key as string);
+    assert.ok(!keys.some((key: string) => key.endsWith("user-z")), "no agent for a refused request");
     const a = await json(await request(`/v2/channels/${embed.id}/inbound`, "POST", { text: "from a", endUser: "user-a" }, auth), 202);
     const b = await json(await request(`/v2/channels/${embed.id}/inbound`, "POST", { text: "from b", endUser: "user-b" }, auth), 202);
     assert.notEqual(a.agentKey, b.agentKey);

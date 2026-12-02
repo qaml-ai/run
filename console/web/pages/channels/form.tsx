@@ -764,8 +764,8 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
                     id="channel-secret"
                     label="Signing secret"
                     optional
-                    warning={!secret.trim() ? "Without a secret, anyone who has this channel's URL can start runs on your account." : undefined}
-                    help="Locks the URL: only requests with your API key or a valid signature get in. You'll see it once more after you add the channel."
+                    warning={!secret.trim() ? "Without a secret, only requests with your API key get in: you can't sign requests to this URL." : undefined}
+                    help="Lets your server sign requests instead of sending your API key. Requests with neither are refused. You'll see it once more after you add the channel."
                   >
                     <div className="flex gap-2">
                       <Input

@@ -413,7 +413,7 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
       help={created?.secret
         ? "Requests need your API key, or a signature made with the secret you just copied. Keep both on your server."
         : created?.secret === false
-          ? "It has no signing secret, so anyone who has this URL can start runs on your account. Keep it private, or add a new channel with a secret."
+          ? "It has no signing secret, so requests need your API key. To sign requests instead, add a new channel with a secret."
           : "Requests need your API key, or a signature if the channel has a signing secret. Keep it on your server."}
     />
   );

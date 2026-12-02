@@ -113,6 +113,7 @@ receives mail through Cloudflare Email Routing. Replies go out through Cloudflar
 An `http` channel is for your own product: your server sends your end users' messages, with your own ids.
 
 ```ts
+// On your server: the SDK sends your API key, which is how this channel knows the request is yours.
 const channel = await camel.channels.create({ kind: "http", definition: "support", scope: "user" });
 const reply = await camel.channels.http(channel.id).send({ endUser: "user-123", text: "Where is my order?" });
 for await (const event of camel.channels.http(channel.id).stream({ endUser: "user-123", text: "And now?" })) {
@@ -123,6 +124,9 @@ for await (const event of camel.channels.http(channel.id).stream({ endUser: "use
 - With `scope: "user"`, each `endUser` gets an agent of its own, keyed `ch_<channel>_uh_<sha256 hex of endUser>`, so
   you can also reach it with the agents API (the inbound response names it as `agentKey`). An end user whose agent
   was made under the earlier key `ch_<channel>_u_<endUser>` keeps it, when every run on it came from that end user.
+- Every request to the channel carries your API key (`Authorization: Bearer`), or, for a channel made with a `secret`,
+  its signature. A request with neither is refused `401 channel_auth_required`. Only webhook channels from before
+  the channels API (legacy `/channels/webhook/:id` rows without a secret) still take unsigned requests.
 - `POST /v2/channels/:id/inbound` with `{ "text", "endUser"?, "threadId"? }` waits for the run and returns
   `{ runId, agentKey, status, reply }`. With `?stream=1` (or `Accept: text/event-stream`) it returns the run's events as
   SSE instead.
