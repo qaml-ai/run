@@ -170,6 +170,18 @@ test("channel event log in workerd", { timeout: 120_000 }, async t => {
       assert.ok(!("place" in missing.received) && !("place" in missing.started));
       assert.deepEqual(missing.started.sender, first.started.sender);
     }
+    // A reply in a thread the bot isn't in is dropped without looking anyone up.
+    const quietTs = `${++seq}.000001`;
+    const quiet = { type: "event_callback", team_id: "T1", event: {
+      type: "message", channel_type: "channel", channel: "C3", user: "UQUIET", ts: quietTs, thread_ts: "1600000000.000001", text: "chatter",
+    } };
+    const quietAt = String(Math.floor(Date.now() / 1000));
+    const quietSignature = createHmac("sha256", signingSecret).update(`v0:${quietAt}:${JSON.stringify(quiet)}`).digest("hex");
+    await request(`/v2/channels/${sl.id}/inbound`, "POST", quiet, { "x-slack-request-timestamp": quietAt, "x-slack-signature": `v0=${quietSignature}` });
+    const dropped = await row(sl.id, `slack:C3:${quietTs}`, "dropped");
+    assert.equal(dropped.detail, "not_addressed");
+    assert.deepEqual(dropped.sender, { id: "UQUIET" });
+    assert.ok(!("place" in dropped));
     await request(`/__test/${sl.id}/seed-names`, "POST");
     for (let i = 0; i < 2; i++) {
       const slow = await deliver("C1", "USLOW");

@@ -244,8 +244,8 @@ workspace paths. A channel sends at most `limits.proactivePerDay` (default 100) 
   Rows about a message also say who sent it (the platform's id and one display name), the Slack channel's or Telegram
   group's name, and the thread; a settings row lists the names of the settings that changed, never their values.
   Nothing else about people is kept: no avatars, profile emails or phone numbers. Slack names are looked up after the
-  message is acknowledged and kept for a day. The log is deleted with the channel, and only the channel's own account
-  can read it.
+  message is acknowledged and kept for a day. The log is deleted with the channel. Only the channel's own account, or
+  the deployment's admin key, can read it.
 - **Test panel**: `POST /v2/channels/:id/test` with `{ "text" }` runs the channel's definition on a private test
   conversation and returns the reply and what the run cost (`costUsd`, from the run's own billing record); nothing
   reaches the platform. Every real message on the channel starts a run like this one and is billed the same way.

@@ -657,7 +657,8 @@ Telegram, Slack (one workspace, your own app), email (Cloudflare Email Service) 
     can switch at once). Requests with a tenant bearer keep working throughout. Replies to an `outboundUrl` for runs
     accepted before the change are still signed with the old secret, retries included. `503
     channel_secret_unavailable` while the account's TenantDO is on older code (up to a day after a deploy); nothing
-    is changed then. The response has `hasSecret: true`, never the secret.
+    is changed then. A `PATCH` that fails later with a `5xx` may already have stored the new secret: send it again.
+    The response has `hasSecret: true`, never the secret.
 - `DELETE /v2/channels/:id` -> `{ deleted, disconnected?, disconnectError? }` (Telegram's webhook is deleted; the email
   address is released).
 - `POST /v2/channels/:id/pair` -> `201 { code, expiresAt, pairUrl }`: a new single-use code for 24 hours. The first

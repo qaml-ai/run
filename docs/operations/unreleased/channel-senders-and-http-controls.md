@@ -28,6 +28,10 @@ HTTP channels:
 - `PATCH { status: "disabled" }` now turns an HTTP channel off: every inbound request answers `410 channel_disabled`
   and is logged. `status: "active"` turns it back on. HTTP channels made without adapter fields (no `scope`) are legacy
   rows and still refuse `status`.
+- **Behaviour change for existing data:** an HTTP channel already set to `disabled` through the API, which had no
+  effect before, stops taking requests when this deploys. `PATCH { status: "active" }` turns it back on.
 
 `GET /v2/channels` returns `emailDomain`, the domain new email addresses are on, or `null` when this deployment can't
 make email channels.
+
+The SDK's `Channel` type gains `hasSecret`, and `ChannelEvent` gains `sender`, `place`, `thread` and `changed`.

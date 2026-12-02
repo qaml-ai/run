@@ -367,9 +367,12 @@ export class ChannelDO extends DurableObject<Env> {
   }
 
   private async whoFor(cfg: ChannelRuntimeConfig, event: InboundEvent): Promise<Who> {
-    const who = this.whoNow(cfg, event);
-    if (cfg.adapter !== "slack" || !who.sender || event.sender.isBot) return who;
+    let who: Who = {};
     try {
+      who = this.whoNow(cfg, event);
+      if (cfg.adapter !== "slack" || !who.sender || event.sender.isBot) return who;
+      // Chatter in a thread the bot isn't in is dropped: no lookup, so no names of people who never wrote to it.
+      if (event.kind === "message" && !event.mentionsBot && !this.readThread(this.targetKey(this.targetFor(event)))?.agent_id) return who;
       const ctx = await this.ctxFor(cfg);
       const group = event.conversation.type !== "dm";
       const [name, place] = await Promise.all([
