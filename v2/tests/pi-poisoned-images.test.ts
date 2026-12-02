@@ -619,3 +619,55 @@ test("isRetryableWithoutImagesError matches Azure opaque response.failed without
   assert.equal(isRetryableWithoutImagesError("An unknown error occurred"), true);
   assert.equal(isRetryableWithoutImagesError(""), false);
 });
+
+test("an image-free retry bills the refused attempt's reported usage once, on the response that ends the call (#1441)", async (t) => {
+  // The refused attempt read the request (10 in, 5 out at $0.002); the retry succeeds (10 in, 5 out, $0.001).
+  const refused = () => {
+    const out = createAssistantMessageEventStream();
+    queueMicrotask(() => {
+      const message = makeAssistant({
+        stopReason: "error",
+        errorMessage: "400 Bad Request",
+        usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0.001, output: 0.001, cacheRead: 0, cacheWrite: 0, total: 0.002 } },
+      });
+      out.push({ type: "start", partial: makeAssistant() });
+      out.push({ type: "error", reason: "error", error: message });
+      out.end(message);
+    });
+    return out;
+  };
+  const recovered = () => {
+    const out = createAssistantMessageEventStream();
+    queueMicrotask(() => {
+      const message = makeAssistant({
+        content: [{ type: "text", text: "ok" }],
+        usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0.0005, output: 0.0005, cacheRead: 0, cacheWrite: 0, total: 0.001 } },
+      });
+      out.push({ type: "start", partial: makeAssistant() });
+      out.push({ type: "text_delta", contentIndex: 0, delta: "ok", partial: message });
+      out.push({ type: "done", reason: "stop", message });
+      out.end(message);
+    });
+    return out;
+  };
+  const h = harness(t, (_context, call) => (call === 1 ? refused() : recovered()));
+  const { events, result } = await collect(h.wrapped.streamSimple(TEST_MODEL, IMAGE_CONTEXT));
+  assert.equal(h.seen.length, 2);
+  assert.equal(result.stopReason, "stop");
+  // One response ends the call, carrying both attempts: the billing hook (afterResponse) meters it once.
+  const done = events.filter((e) => e.type === "done");
+  assert.equal(done.length, 1);
+  for (const usage of [result.usage, (done[0] as Extract<AssistantMessageEvent, { type: "done" }>).message.usage]) {
+    assert.equal(usage.input, 20);
+    assert.equal(usage.output, 10);
+    assert.equal(usage.totalTokens, 30);
+    assert.equal(Number(usage.cost.total.toFixed(8)), 0.003);
+  }
+
+  // The retry fails too: the error that ends the call carries both.
+  const h2 = harness(t, () => refused());
+  const failed = await collect(h2.wrapped.streamSimple(TEST_MODEL, IMAGE_CONTEXT));
+  assert.equal(failed.result.stopReason, "error");
+  assert.equal(failed.result.usage.input, 20);
+  assert.equal(Number(failed.result.usage.cost.total.toFixed(8)), 0.004);
+});

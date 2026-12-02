@@ -5,7 +5,7 @@
  * A change to how models are called must leave these unchanged, or update the fixture on purpose.
  *
  * The same for a compaction's bounded summary request (fixtures/in-use-compaction-request-bodies.json, recorded on main
- * before #1440).
+ * before #1440). A platform-funded run rebuilt for its resume (#1441) must send the same platform bodies.
  *
  * Re-record (on the commit whose bodies are the reference): RECORD_REQUEST_BODIES=1 node --test tests/in-use-request-bodies.test.ts
  */
@@ -141,13 +141,13 @@ async function compactionBodyFor(id: string, byok: boolean): Promise<unknown> {
 }
 
 /** The body pi-ai builds for `id` with what an agent turn passes: a system prompt, a tool, and the agent's level. */
-async function bodyFor(id: string, byok: boolean): Promise<unknown> {
+async function bodyFor(id: string, byok: boolean, opts: { pinned?: boolean } = {}): Promise<unknown> {
   const ref = parsePiModelRef(id, ENV);
   const models = await buildPiModels({
     env: ENV,
     tenantId: "t_body",
     rawModel: id,
-    prefetchedCredentials: { [ref.provider]: byok ? record(ref.provider) : null },
+    ...(opts.pinned ? {} : { prefetchedCredentials: { [ref.provider]: byok ? record(ref.provider) : null } }),
     // Every other key lookup (openai-responses, google): the tenant has none.
     credentialLookup: async () => null,
   });
@@ -212,5 +212,14 @@ test("the bounded compaction request of every model production used last week is
   for (const key of Object.keys(recorded)) {
     assert.ok(!(recorded[key] as { error?: unknown }).error, `${key}: the reference has no body (${JSON.stringify(recorded[key])})`);
     assert.deepEqual(sent[key], recorded[key], key);
+  }
+});
+
+test("a platform-funded run rebuilt for its resume sends the body it started with, for every model (#1441)", async () => {
+  // refreshModels for a resumed platform run: no prefetched key, and every provider lookup (aliases too) answers none.
+  const recorded = JSON.parse(readFileSync(FIXTURE, "utf8")) as Record<string, unknown>;
+  for (const id of PLATFORM) {
+    const body = await bodyFor(id, false, { pinned: true });
+    assert.deepEqual(JSON.parse(JSON.stringify(body)), recorded[`platform ${id}`], id);
   }
 });

@@ -800,6 +800,8 @@ async function evaluateStructuredItem(params: {
   onUsage?: (usage: DecisionItemUsage) => void;
   /** Platform-billed: a cost OpenRouter did not report is owed for TenantDO to read afterwards. */
   isByok?: boolean;
+  /** The decision's id, for model error analytics. */
+  decisionId?: string;
 }): Promise<{
   answers: Record<string, DecisionAnswer>;
   inputTokens: number;
@@ -850,9 +852,27 @@ async function evaluateStructuredItem(params: {
       outputSchema,
       ...(isReasoningModel(model) ? {} : { temperature: 0 }),
       signal,
+      billingMode: params.isByok ? "byok" : "platform",
+      ...(params.decisionId ? { runId: params.decisionId } : {}),
     })) {
       if (chunk.type === "text_delta") {
         rawText += chunk.delta;
+      } else if (chunk.type === "metered") {
+        // MONEY: a failed response the provider billed (#1441); the stream throws next, so meter it here.
+        if ((chunk.costPending || chunk.costUnknown) && !params.isByok) {
+          await owePendingModelCost(env, tenantId, {
+            refId: `cost:dec:${randomId("d", 8)}`,
+            model: `${chunk.message.provider}/${chunk.message.model}`,
+            generationId: chunk.costPending?.generationId ?? null,
+            note: "POST /v2/decisions",
+          });
+        }
+        onUsage?.({
+          inputTokens: chunk.inputTokens,
+          outputTokens: chunk.outputTokens,
+          cacheReadTokens: chunk.cacheReadTokens ?? 0,
+          costUsd: chunk.costUsd,
+        });
       } else if (chunk.type === "done") {
         gotDone = true;
         inputTokens = chunk.inputTokens;
@@ -923,6 +943,11 @@ async function resolveProviderContext(
   };
 }
 
+/** A decision call's id: its settlement is `dec:<id>`, and its model calls' analytics carry it as the run id. */
+function decisionId(): string {
+  return randomId("d", 8);
+}
+
 async function settleDecisionUsage(params: {
   env: Env;
   tenantId: string;
@@ -933,6 +958,10 @@ async function settleDecisionUsage(params: {
   costUsd: number;
   actor?: string;
   isByok: boolean;
+  /** The decision's id (`decisionId()`), also its model calls' correlation id in analytics. */
+  decisionId: string;
+  /** Metered provider responses the charge covers (a batch's items); one when omitted. */
+  responseCount?: number;
 }): Promise<void> {
   const { env, tenantId, model, inputTokens, outputTokens, cacheReadTokens, costUsd, actor, isByok } =
     params;
@@ -942,7 +971,8 @@ async function settleDecisionUsage(params: {
   // A BYOK decision paid its provider directly and used no VM time: the platform-paid amount is $0
   // (the catalog cost stays in the response for the caller's information), and usage is recorded as own-key.
   await settleUsageNow(env, tenantId, {
-    refId: `dec:${randomId("d", 8)}`,
+    refId: `dec:${params.decisionId}`,
+    ...(params.responseCount !== undefined ? { responseCount: params.responseCount } : {}),
     model,
     inputTokens,
     outputTokens,
@@ -988,6 +1018,7 @@ async function runLegacyDecisionClassifier(
     }
   }
 
+  const id = decisionId();
   let gotUsage = false;
   let succeeded = false;
   let costUsd = 0;
@@ -1055,10 +1086,13 @@ async function runLegacyDecisionClassifier(
         outputSchema: schema,
         ...(isReasoningModel(model) ? {} : { temperature: 0 }),
         signal,
+        billingMode: isByok ? "byok" : "platform",
+        runId: id,
       })) {
         if (chunk.type === "text_delta") {
           rawText += chunk.delta;
-        } else if (chunk.type === "done") {
+        } else if (chunk.type === "done" || chunk.type === "metered") {
+          // `metered`: a failed response the provider billed (#1441); the finally below settles it, then it throws.
           gotUsage = true;
           inputTokens = chunk.inputTokens;
           outputTokens = chunk.outputTokens;
@@ -1105,6 +1139,7 @@ async function runLegacyDecisionClassifier(
         costUsd: settledCostUsd,
         actor,
         isByok,
+        decisionId: id,
       });
       if (succeeded) {
         await settle;
@@ -1153,6 +1188,7 @@ async function runStructuredDecision(
     }
   }
   const usageRef: { current: DecisionItemUsage | null } = { current: null };
+  const id = decisionId();
   let succeeded = false;
   let out!: Awaited<ReturnType<typeof evaluateStructuredItem>>;
   try {
@@ -1165,6 +1201,7 @@ async function runStructuredDecision(
       isByok,
       item,
       signal,
+      decisionId: id,
       onUsage: (u) => {
         usageRef.current = u;
       },
@@ -1183,6 +1220,7 @@ async function runStructuredDecision(
         costUsd: billedUsage.costUsd,
         actor,
         isByok,
+        decisionId: id,
       });
       if (succeeded) {
         await settle;
@@ -1255,6 +1293,9 @@ async function runStructuredBatchDecision(
   let totalOutputTokens = 0;
   let totalCacheReadTokens = 0;
   let totalCostUsd = 0;
+  // Every metered provider response, an item whose output then fails validation included (#1441).
+  let responses = 0;
+  const id = decisionId();
 
   let nextIdx = 0;
   let succeeded = false;
@@ -1280,7 +1321,9 @@ async function runStructuredBatchDecision(
             isByok,
             item: validated,
             signal,
+            decisionId: id,
             onUsage: (u) => {
+              responses += 1;
               totalInputTokens += u.inputTokens;
               totalOutputTokens += u.outputTokens;
               totalCacheReadTokens += u.cacheReadTokens;
@@ -1319,6 +1362,8 @@ async function runStructuredBatchDecision(
         costUsd: settledCostUsd,
         actor,
         isByok,
+        decisionId: id,
+        responseCount: responses,
       });
       if (succeeded) {
         await settle;

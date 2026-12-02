@@ -2713,12 +2713,19 @@ export class PiAgentEngine {
       cfg = await this.resolveDefaultConfig(cfg, opts?.hints?.defaultModel);
     }
     const keyScope = opts?.keyScope !== undefined ? opts.keyScope : (cfg.keyScope ?? null);
+    // MONEY: a run keeps the payer it started with (#1441). A tenant-key run needs its key back; a platform-funded run
+    // is rebuilt on platform credentials only, so a key the tenant added while it waited (an answer, a recovery) is
+    // not used under a platform charge. Every provider lookup answers "no key", aliases (google, openai-responses)
+    // included. The next run reads the tenant's keys again.
+    const platformPinned = Boolean(tracker && !opts && !tracker.usage.byok);
     if (tracker?.usage.byok && !opts) {
       const resolved = await resolveTenantByokProvider(this.host.env, cfg.tenantId, cfg.model, undefined, keyScope);
       if (!resolved.isByok) throw new ApiError(409, "missing_provider_key", "The original run's BYOK credentials are unavailable");
       opts = { hints: { prefetchedProvider: resolved.prefetchedProvider } };
     }
-    const prefetchedCredentials = prefetchedCredentialsFor(this.host.env, cfg.model, keyScope, opts?.hints?.prefetchedProvider);
+    const prefetchedCredentials = platformPinned
+      ? undefined
+      : prefetchedCredentialsFor(this.host.env, cfg.model, keyScope, opts?.hints?.prefetchedProvider);
     this.currentModels = await buildPiModels({
       env: this.host.env,
       tenantId: cfg.tenantId,
@@ -2730,6 +2737,7 @@ export class PiAgentEngine {
       keyScope,
       rawModel: cfg.model,
       prefetchedCredentials,
+      ...(platformPinned ? { credentialLookup: async () => null } : {}),
       getOutputSchema: () => this.getOrRehydrateActiveTracker()?.outputSchema ?? null,
       blockedImages: this.getBlockedImagesStore(),
       onImagesOmitted: (reasons) => this.warnImagesOmitted(reasons),
@@ -3593,6 +3601,16 @@ export class PiAgentEngine {
           "model_price_unknown",
           `Model '${cfg.model}' has no known price, so it cannot be billed to platform credits. Choose a model from GET /v2/models, or add your own provider key (BYOK) to use it.`,
         );
+      }
+      // A model whose cost the provider reports afterwards (OpenRouter) with an earlier cost still unresolved: no new
+      // platform-billed call until it is, as at stateless admission (#1441). Immediate, queued and scheduled runs.
+      if (!isMockModel(cfg.model) && !isByok) {
+        try {
+          await assertModelCostResolved(this.host.env, cfg.tenantId, cfg.model, isByok);
+        } catch (err) {
+          if (err instanceof ApiError) return failImmediately(err.code, err.message);
+          throw err;
+        }
       }
 
       if (!isMockModel(cfg.model) && isByok && !platformCreditReserve(this.host.env, cfg.tenantId)) {
