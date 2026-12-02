@@ -23,6 +23,7 @@ import {
   destroyContainerInstance,
   EXEC_CALL_GRACE_MS,
   LIMITED_EGRESS_SHELL_ENV,
+  prestartContainer,
   PROXY_MAX_TIMEOUT_MS,
 } from "./container-do.ts";
 import { normalizeNetworkPolicy, sandboxNetworkKey, type NetworkPolicy } from "../lib/network-policy.ts";
@@ -45,6 +46,7 @@ import {
   DEFAULT_REF,
   encodeCommitBytes,
   encodeTreeBytes,
+  containerKeyForVm,
   encodeVmId,
   filterListEntries,
   getCommit,
@@ -258,13 +260,29 @@ export interface CamelFsLineageStorageStats {
   errorBytes: number;
 }
 
-/** One line per VM boot or reuse with its phase durations (see bootOrReuseVmOnRef), for `wrangler tail` and Logs. */
+/** The VM id whose container object a lineage created ahead of its next cold boot (pretouchNextContainer). */
+const PRETOUCHED_VM_KEY = "pretouched-vm-v1";
+
 /**
  * One line per VM boot or reuse with its phase durations (see bootOrReuseVmOnRef), for `wrangler tail` and Logs, and one
- * Analytics Engine point (`vm_boot`: status hit | miss | off | reused, durationMs = totalMs) for the warm-pool hit rate:
- *   SELECT blob5 AS result, count() AS boots, quantileWeighted(0.5)(double1, _sample_interval) AS p50_ms
+ * Analytics Engine point (`vm_boot`: status hit | miss | off | limited | reused, double1 = totalMs) with the phases in
+ * double12.. (VM_BOOT_PHASES order; 0 when a boot had no such phase), since production logs are sampled:
+ *   SELECT blob5 AS result, sum(_sample_interval) AS boots, quantileExactWeighted(0.5)(double1, _sample_interval) AS p50_ms,
+ *          quantileExactWeighted(0.5)(double12, _sample_interval) AS start_p50_ms
  *   FROM camelrun_runs_prod WHERE blob1 = 'vm_boot' AND timestamp > NOW() - INTERVAL '1' DAY GROUP BY result
  */
+export const VM_BOOT_PHASES = [
+  "containerStartMs", // double12: prestart RPC (bind + cold start), overlapped with the flush and admission
+  "containerBootMs", // double13: container.start to an authenticated /healthz, inside containerStartMs
+  "execReadyMs", // double14: container.start to the first exec (the platform's own start)
+  "mountMs", // double15: the daemon's mount (a pool hit also binds its slot here)
+  "containerHopMs", // double16: reaching the container DO (its creation, when not pretouched), inside containerStartMs
+  "poolClaimMs", // double17
+  "admitVmMs", // double18
+  "parallelMs", // double19: wall time of the lease, flush, claim/start and admission step
+  "admissionMs", // double20
+] as const;
+
 function logVmBoot(
   env: Env,
   boot: { vmId: string; tenantId: string; holder: string; reused: boolean },
@@ -281,6 +299,7 @@ function logVmBoot(
     runId: vmId,
     status: reused ? "reused" : warmPool ?? "off",
     durationMs: totalMs,
+    phaseMs: VM_BOOT_PHASES.map((name) => marks[name] ?? 0),
   });
 }
 
@@ -535,6 +554,49 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       if (!owns()) return false;
     }
     return true;
+  }
+
+  /**
+   * The container blob gateway's read (`CamelfsContainerDO.readBlob`): whether this lineage owns the blob, and its bytes
+   * when this DO still holds them (not yet flushed to R2, or hot). A boot therefore mounts without waiting for its
+   * outbox to reach R2: the flush runs in the background, and the lazy FUSE fetcher reads unflushed blobs from here.
+   * No `data` means R2 has it.
+   */
+  async readOwnedBlob(hash: string): Promise<{ owned: boolean; data?: Uint8Array }> {
+    if (!(await this.ownsBlob(hash))) return { owned: false };
+    const pending = this.sql.exec(`SELECT data FROM r2_outbox WHERE hash = ? AND kind = 'blob'`, hash).toArray() as unknown as Array<{ data: unknown }>;
+    if (pending[0]) return { owned: true, data: toBytes(pending[0].data) };
+    const hot = this.getHotBlob(hash);
+    return hot ? { owned: true, data: hot } : { owned: true };
+  }
+
+  /**
+   * The first call into a container Durable Object that does not exist yet took 360-940 ms on the pilot, longer than the
+   * container start (a unique-id object took as long, so it is the object's creation, not the name lookup). A lineage
+   * therefore creates its next cold boot's container object ahead of time: after it is created and after each cold
+   * boot, it picks the next VM id and touches that object (`CamelfsContainerDO.pretouch`: nothing starts, nothing is
+   * bound, it holds no data and costs nothing while idle). The next cold boot takes the id once (`takePretouchedVmId`);
+   * the object is bound to that VM only when the boot's `prestart` binds it, as any container is.
+   */
+  private pretouchNextContainer(): void {
+    const ns = this.env.CAMELFS_CONTAINER_DO;
+    const meta = this.getLineageMeta();
+    if (!ns || !meta || this.env.CAMELFS_CONTAINER_URL) return;
+    const vmId = encodeVmId(meta.lineage);
+    this.ctx.storage.kv.put(PRETOUCHED_VM_KEY, vmId);
+    this.ctx.waitUntil(ns.get(ns.idFromName(containerKeyForVm(vmId))).pretouch(vmId).catch((err: unknown) => {
+      // Only latency: the next cold boot creates its object on its first call, as before.
+      console.warn(JSON.stringify({ event: "camelfs_container_pretouch_failed", error: String(err).slice(0, 200) }));
+    }));
+  }
+
+  /** The pretouched VM id for this cold boot, used once; null when there is none. */
+  private takePretouchedVmId(): string | null {
+    const vmId = this.ctx.storage.kv.get<string>(PRETOUCHED_VM_KEY);
+    if (!vmId) return null;
+    this.ctx.storage.kv.delete(PRETOUCHED_VM_KEY);
+    // A VM id is used once: never one a VM row already has.
+    return this.getVmRow(vmId) ? null : vmId;
   }
 
   private countOutbox(): number {
@@ -1114,6 +1176,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (initTreeBytes && initCommitBytes) {
       this.triggerAsyncOutboxFlush();
     }
+    this.pretouchNextContainer();
 
     return { lineage: req.lineage, defaultRef, commit: commitHash, tree: treeHash };
   }
@@ -2066,29 +2129,51 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       }
     }
 
-    // Flush any pending async blobs to R2 so the container's lazy FUSE fetcher finds every object.
-    if (this.countOutbox() > 0) {
-      await this.flushOutboxToR2();
-    }
-    lap("outboxFlushMs");
-
+    // Everything a boot needs before its mount runs at once, each timed on its own (the marks overlap; parallelMs is
+    // the wall time of the whole step), after the ref lease (DO-local, so a conflicting holder costs no container):
+    //   - claim a warm-pool slot, or start a container of its own (`prestartContainer`) while the rest runs. A limited
+    //     VM never claims one: pool containers start with open egress, so it starts its own with its internet off and
+    //     its egress intercepts set before start ("limited" in the vm_boot point);
+    //   - admit the VM (abuse controls). A refused VM's container is destroyed: it was never mounted, so it holds
+    //     nothing of the tenant.
+    const parallelAt = Date.now();
+    const timed = <T>(name: string, work: () => Promise<T>): Promise<T> => {
+      const t = Date.now();
+      return work().finally(() => { marks[name] = Date.now() - t; });
+    };
+    // Pending blobs go to R2 in the background: until they land, the container's blob gateway reads them from this DO
+    // (readOwnedBlob), so the mount does not wait for the flush.
+    if (this.countOutbox() > 0) this.triggerAsyncOutboxFlush();
     const lease = await this.leaseRef({ ref: refName, holder, ttlMs: leaseS * 1000 });
     const tree = await this.getTreeFast(lease.tree);
-    lap("leaseMs");
-    // A warm-pool slot (already started, never mounted) makes this boot only a mount. A miss boots cold, as before.
-    // Pool containers start with open egress, so a limited-network VM never claims one: it boots cold with its
-    // internet off and the egress intercepts set before start ("limited" in the vm_boot point).
-    const warm = network ? ({ result: "limited" } as const) : await claimWarmContainer(this.env);
-    lap("poolClaimMs");
-    const vmId = encodeVmId(meta.lineage, warm.result === "hit" ? warm.slot : undefined);
-    try {
-      await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(vmId,meta.lineage);
-      lap("admitVmMs");
-    } catch (error) {
-      await this.leaseRef({ ref: refName, holder, release: true, expectedEpoch: lease.epoch });
-      // A claimed slot never returns to the pool: destroy it rather than leave it running unowned.
-      if (warm.result === "hit") await destroyContainerInstance(this.env, vmId).catch(() => {});
-      throw error;
+    marks.leaseMs = Date.now() - parallelAt;
+    const warm = network ? ({ result: "limited" } as const) : await timed("poolClaimMs", () => claimWarmContainer(this.env));
+    // A cold boot uses the container object this lineage touched ahead of time (see pretouchNextContainer), when it has one.
+    const pretouched = warm.result === "hit" ? null : this.takePretouchedVmId();
+    const vmId = warm.result === "hit" ? encodeVmId(meta.lineage, warm.slot) : pretouched ?? encodeVmId(meta.lineage);
+    marks.containerPretouched = pretouched ? 1 : 0;
+    const starting = warm.result === "hit" ? null : timed("containerStartMs", () => prestartContainer(this.env, vmId, network));
+    const admitting = timed("admitVmMs", () => getTenantStub(this.env, meta.tenant_id).admitAbuseVm(vmId, meta.lineage));
+    const [admitted, started] = await Promise.allSettled([admitting, starting]);
+    marks.parallelMs = Date.now() - parallelAt;
+    mark = Date.now();
+    if (started.status === "fulfilled" && started.value?.coldStarted) {
+      marks.containerBootMs = started.value.bootMs;
+      marks.execReadyMs = started.value.execReadyMs;
+    }
+    if (started.status === "fulfilled" && started.value) {
+      marks.containerHopMs = started.value.hopMs;
+      marks.containerInitMs = started.value.initMs;
+    }
+    if (admitted.status === "rejected" || started.status === "rejected") {
+      // A claimed slot never returns to the pool, and a started container is billed until destroyed: destroy either.
+      await destroyContainerInstance(this.env, vmId).catch(() => {
+        console.error("camelfs: failed boot container destruction pending", { vmId });
+      });
+      if (admitted.status === "fulfilled") await getTenantStub(this.env, meta.tenant_id).finishAbuseVm(vmId).catch(() => {});
+      await this.leaseRef({ ref: refName, holder, release: true, expectedEpoch: lease.epoch }).catch(() => {});
+      // The admission's refusal says why a VM may not start; report it before a start failure.
+      for (const r of [admitted, started]) if (r.status === "rejected") throw r.reason;
     }
 
     try {
@@ -2102,14 +2187,15 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         env: network ? { ...(req.env ?? {}), ...LIMITED_EGRESS_SHELL_ENV } : (req.env ?? {}),
         ...(access.readOnly ? { readOnly: true } : {}),
         ...(access.readOnlyPaths?.length ? { readOnlyPaths: access.readOnlyPaths } : {}),
-      }, { network });
+      }, { network, prestarted: starting !== null });
       // The daemon echoes the access it mounted. An image from before read-only workspaces ignores the fields and
       // mounts writable: refuse it (the catch below destroys the container) rather than run writable.
       assertSandboxPolicyConfirmed("the workspace container", { networkKey, accessKey }, {
         networkKey,
         accessKey: mounted && typeof mounted === "object" && mounted.access ? workspaceAccessKey(normalizeWorkspaceAccess(mounted.access)) : accessKey === "" ? "" : undefined,
       });
-      // Includes the container cold start (camelfs_container_start has its own split) and the daemon's mount.
+      // A pool hit binds its slot here; a cold boot's container is already running (containerStartMs), so this is the
+      // daemon's mount.
       lap("mountMs");
       // Admission may have been revoked by the tenant alarm during a slow cold boot.
       await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(vmId,meta.lineage);
@@ -2148,6 +2234,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     );
     await this.scheduleReapAlarm();
     logVmBoot(this.env, { vmId, tenantId: meta.tenant_id, holder, reused: false }, marks, Date.now() - requestedAt, warm.result);
+    if (warm.result !== "hit") this.pretouchNextContainer();
 
     return {
       vmId,

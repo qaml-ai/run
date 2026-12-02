@@ -30,6 +30,18 @@ export class CamelfsLineageDO extends RuntimeLineageDO {
     };
   }
 
+  /**
+   * Puts a written blob back in the outbox and removes it from R2: the state a boot now mounts in (it no longer waits
+   * for the flush), so the blob gateway can only serve it from this DO (`readOwnedBlob`).
+   */
+  async unflushBlob(hash: string, content: string): Promise<{ inR2: boolean }> {
+    const data = new TextEncoder().encode(content);
+    this.ctx.storage.sql.exec(`INSERT OR REPLACE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, 'blob', ?, ?)`, hash, data, Date.now());
+    this.ctx.storage.sql.exec(`DELETE FROM hot_blobs WHERE hash = ?`, hash);
+    await this.env.CAMELFS_BUCKET!.delete(`objects/${hash.slice(0, 2)}/${hash}`);
+    return { inR2: (await this.env.CAMELFS_BUCKET!.head(`objects/${hash.slice(0, 2)}/${hash}`)) !== null };
+  }
+
   async forgetBlobIndex(): Promise<void> {
     this.ctx.storage.sql.exec(`DELETE FROM blob_index; DELETE FROM indexed_blob_trees`);
   }
@@ -63,6 +75,7 @@ export default {
       case "write": result = await stub.write(body); break;
       case "boot": result = await stub.bootOrReuseVm({ lineage: match[1]!, holder: "fixture" }); break;
       case "forget": result = await stub.forgetBlobIndex(); break;
+      case "unflush": result = await stub.unflushBlob((body as unknown as { hash: string }).hash, (body as unknown as { content: string }).content); break;
       case "tree-loads": result = await stub.takeTreeLoadCount(); break;
       case "flush": result = await stub.outboxStatus({ flush: true }); break;
       case "prune": result = await stub.runStorageMaintenance({ force: true }); break;

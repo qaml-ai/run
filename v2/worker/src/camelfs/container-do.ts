@@ -73,6 +73,29 @@ export const EGRESS_CA_PATH = "/usr/local/share/ca-certificates/cloudflare-conta
 const PLATFORM_CA_PATH = "/etc/cloudflare/certs/cloudflare-containers-ca.crt";
 const SYSTEM_CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt";
 
+interface EgressCaProbe { argv: string[]; code: string }
+
+/**
+ * Adds the platform's interception CA to the system trust store (as root, before any tenant command runs), so HTTPS to
+ * an allowed host verifies; it is the readiness probe of a limited-network container, so one that cannot trust the CA
+ * fails to start rather than run half-broken. It does what `update-ca-certificates` does for one added certificate
+ * (the file under /usr/local/share/ca-certificates, its /etc/ssl/certs link and hash link, the bundle) without
+ * rebuilding the whole store, which took 0.7-1.7 s of every limited boot. A later `update-ca-certificates` in the
+ * sandbox keeps it, since the certificate is installed where that command reads it.
+ */
+const EGRESS_CA_PROBE: EgressCaProbe = {
+  code: "egress_ca_unavailable",
+  argv: ["/bin/sh", "-c", [
+    "set -e",
+    `test -s ${PLATFORM_CA_PATH}`,
+    `install -m 0644 ${PLATFORM_CA_PATH} ${EGRESS_CA_PATH}`,
+    `ln -sf ${EGRESS_CA_PATH} /etc/ssl/certs/cloudflare-containers-ca.pem`,
+    `if command -v openssl >/dev/null 2>&1; then ln -sf cloudflare-containers-ca.pem "/etc/ssl/certs/$(openssl x509 -hash -noout -in ${EGRESS_CA_PATH}).0"; fi`,
+    `{ echo; cat ${EGRESS_CA_PATH}; } >> ${SYSTEM_CA_BUNDLE}`,
+    `grep -qF "$(sed -n 2p ${EGRESS_CA_PATH})" ${SYSTEM_CA_BUNDLE}`,
+  ].join("; ")],
+};
+
 /**
  * Shell environment for a limited-network VM: every HTTPS connection is terminated by the platform with the
  * interception CA, so the tools that keep their own CA bundle are pointed at the system one (which has it).
@@ -219,6 +242,45 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     if (!bound) await this.ctx.storage.put({ "bound-vm-v1": vmId, [POOL_STATE_KEY]: "claimed", [NETWORK_KEY]: hosts });
     // The egress this container will start with, echoed so the caller can confirm it (lib/sandbox-policy.ts).
     return { egressKey: keyOf(await this.allowedHosts()) };
+  }
+
+  /**
+   * Creates this container's Durable Object ahead of its VM's cold boot (`CamelfsLineageDO.pretouchNextContainer`), so
+   * the boot's first call does not pay the object's creation. It starts nothing and binds nothing: the VM's `prestart`
+   * binds it later, exactly as it binds an object it meets for the first time. One small key makes the object exist.
+   */
+  async pretouch(vmId: string): Promise<void> {
+    const ns = this.env.CAMELFS_CONTAINER_DO;
+    if (!decodeVmLineage(vmId) || vmPoolSlot(vmId) || !ns || !this.ctx.id.equals(ns.idFromName(containerKeyForVm(vmId)))) {
+      throw new ApiError(400, "invalid_vm", "VM identity does not match this container");
+    }
+    if (!(await this.ctx.storage.get("pretouched-at-v1"))) await this.ctx.storage.put("pretouched-at-v1", Date.now());
+  }
+
+  /**
+   * Binds this container to its VM (`initializeLineage`) and starts it, without mounting: a cold boot calls it at the
+   * start of the boot, so the container starts while the lineage takes its lease, flushes its outbox and admits the
+   * VM, and the `/mount` that follows finds it running. The egress is fixed by the binding before the container
+   * starts, so a limited VM's container never runs with open egress. Under the local daemon override (tests) it only
+   * binds. A failed start destroys the container (`startContainer`).
+   */
+  async prestart(vmId: string, network?: NetworkPolicy | null): Promise<{
+    egressKey: string;
+    coldStarted: boolean;
+    bootMs: number;
+    execReadyMs: number;
+    /** When this DO began the call (its clock), and how long the binding took: the boot logs the hop into it. */
+    enteredAt: number;
+    initMs: number;
+  }> {
+    const enteredAt = Date.now();
+    const { egressKey } = await this.initializeLineage(vmId, network);
+    const initMs = Date.now() - enteredAt;
+    if (this.env.CAMELFS_CONTAINER_URL) return { egressKey, coldStarted: false, bootMs: 0, execReadyMs: 0, enteredAt, initMs };
+    await this.armOrphanAlarm();
+    const { coldStarted, bootMs, execReadyMs } = await this.ensureStarted();
+    await this.armOrphanAlarm();
+    return { egressKey, coldStarted, bootMs, execReadyMs, enteredAt, initMs };
   }
 
   /** The hosts this VM's sandbox may reach, or null for unrestricted egress. */
@@ -421,7 +483,14 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     if (!lineage) return missing();
     const lineages = this.env.CAMELFS_LINEAGE_DO;
     if (!lineages) throw new ApiError(503, "camelfs_not_configured", "CAMELFS_LINEAGE_DO is not configured");
-    if (!await lineages.get(lineages.idFromName(lineage)).ownsBlob(hash)) return missing();
+    const owned = await lineages.get(lineages.idFromName(lineage)).readOwnedBlob(hash);
+    if (!owned.owned) return missing();
+    // Not yet flushed to R2 (a boot no longer waits for that), or hot in the lineage: its bytes came with the answer.
+    if (owned.data) {
+      return new Response(owned.data, {
+        headers: { ...BLOB_HEADERS, "Content-Type": "application/octet-stream", ETag: `"${hash}"` },
+      });
+    }
     if (!this.env.CAMELFS_BUCKET) throw new ApiError(503, "camelfs_not_configured", "CAMELFS_BUCKET is not configured");
     try {
       const { data } = await getObject(this.env.CAMELFS_BUCKET, hash, "blob");
@@ -492,8 +561,9 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       await this.ctx.storage.put(STARTED_EGRESS_KEY, egressKey);
 
       try {
-        const execReadyMs = await this.waitForDaemon(container, t0, controlToken);
-        if (allowedHosts) await this.trustEgressCa(container);
+        // Limited egress: the readiness probe is the CA install itself, so the container is trusted before the daemon
+        // counts as ready and the boot pays one exec round trip, not two.
+        const execReadyMs = await this.waitForDaemon(container, t0, controlToken, allowedHosts ? EGRESS_CA_PROBE : null);
         await this.ctx.storage.put("daemon-protocol", DAEMON_PROTOCOL);
         const bootMs = Date.now() - t0;
         // Cold-start latency (container.start to an authenticated daemon /healthz): the largest part of a first bash
@@ -525,30 +595,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     return { container, controlToken: controlToken!, coldStarted: false, bootMs: 0, execReadyMs: 0 };
   }
 
-  /**
-   * Adds the platform's interception CA to the system trust store (as root, before any tenant command runs), so
-   * HTTPS to an allowed host verifies. A container that cannot trust it fails to start rather than run half-broken.
-   */
-  protected async trustEgressCa(container: Container): Promise<void> {
-    const script =
-      `set -e; test -s ${PLATFORM_CA_PATH}; install -m 0644 ${PLATFORM_CA_PATH} ${EGRESS_CA_PATH}; ` +
-      `update-ca-certificates >/dev/null 2>&1; grep -q . ${SYSTEM_CA_BUNDLE}`;
-    const exec = (container as unknown as {
-      exec?: (argv: string[], opts?: { signal?: AbortSignal; stdout?: string; stderr?: string }) => Promise<{ exitCode: Promise<number> }>;
-    }).exec;
-    if (!exec) throw new ApiError(502, "egress_ca_unavailable", "The container cannot run the CA setup for limited networking");
-    const proc = await exec.call(container, ["/bin/sh", "-c", script], {
-      signal: AbortSignal.timeout(30_000),
-      stdout: "ignore",
-      stderr: "ignore",
-    });
-    const rc = await proc.exitCode;
-    if (rc !== 0) {
-      throw new ApiError(502, "egress_ca_unavailable", `Installing the interception CA for limited networking exited with ${rc}`);
-    }
-  }
-
-  private async waitForDaemon(container: Container, t0: number, controlToken: string): Promise<number> {
+  private async waitForDaemon(container: Container, t0: number, controlToken: string, probe: EgressCaProbe | null): Promise<number> {
     const containerWithExtras = container as unknown as {
       monitor?: () => Promise<void>;
       exec?: (
@@ -556,6 +603,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
         opts?: { signal?: AbortSignal; stdout?: string; stderr?: string },
       ) => Promise<{ exitCode: Promise<number> }>;
     };
+    if (probe && !containerWithExtras.exec) throw new ApiError(502, probe.code, "The container cannot run the CA setup for limited networking");
 
     const watch = containerWithExtras.monitor?.().then(
       () => {
@@ -571,48 +619,64 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     );
     watch?.catch(() => {});
 
+    // The readiness exec (and, under limited egress, the CA install) and the daemon's /healthz are awaited together:
+    // the daemon listens as soon as its process runs, so polling it only after the exec returned added a round trip.
     let execReadyMs = 0;
-    if (containerWithExtras.exec) {
-      const readyExec = (async () => {
-        const proc = await containerWithExtras.exec!(["true"], {
+    let settled = false;
+    const readyExec = containerWithExtras.exec
+      ? (async () => {
+        const proc = await containerWithExtras.exec!(probe?.argv ?? ["true"], {
           signal: AbortSignal.timeout(30_000),
           stdout: "ignore",
           stderr: "ignore",
         });
         const rc = await proc.exitCode;
         if (rc !== 0) {
-          throw new ApiError(502, "container_exec_failed", `Container startup probe exited with ${rc}`);
+          throw probe
+            ? new ApiError(502, probe.code, `Installing the interception CA for limited networking exited with ${rc}`)
+            : new ApiError(502, "container_exec_failed", `Container startup probe exited with ${rc}`);
         }
-      })();
-      await (watch ? Promise.race([readyExec, watch]) : readyExec);
-      execReadyMs = Date.now() - t0;
-    }
+        execReadyMs = Date.now() - t0;
+      })()
+      : Promise.resolve();
+    readyExec.catch(() => {});
 
-    const tcp = container.getTcpPort(this.port);
-    const deadline = Date.now() + 15_000;
-    let lastErr = "";
-    while (Date.now() < deadline) {
-      try {
-        const res = await tcp.fetch("http://container/healthz", {
-          headers: { "X-Camelfs-Daemon-Token": controlToken },
-          signal: AbortSignal.timeout(2_000),
-        });
-        if (res.ok && res.headers.get("X-Camelfs-Daemon-Protocol") === String(DAEMON_PROTOCOL)) {
+    const healthz = (async () => {
+      const tcp = container.getTcpPort(this.port);
+      const deadline = Date.now() + 30_000;
+      let lastErr = "";
+      while (Date.now() < deadline && !settled) {
+        try {
+          const res = await tcp.fetch("http://container/healthz", {
+            headers: { "X-Camelfs-Daemon-Token": controlToken },
+            signal: AbortSignal.timeout(2_000),
+          });
+          if (res.ok && res.headers.get("X-Camelfs-Daemon-Protocol") === String(DAEMON_PROTOCOL)) {
+            await res.body?.cancel().catch(() => {});
+            return;
+          }
+          lastErr = res.ok ? "daemon authentication protocol is missing" : `HTTP ${res.status}`;
           await res.body?.cancel().catch(() => {});
-          return execReadyMs;
+        } catch (err) {
+          lastErr = err instanceof Error ? err.message : String(err);
         }
-        lastErr = res.ok ? "daemon authentication protocol is missing" : `HTTP ${res.status}`;
-        await res.body?.cancel().catch(() => {});
-      } catch (err) {
-        lastErr = err instanceof Error ? err.message : String(err);
+        await new Promise((r) => setTimeout(r, 50));
       }
-      await new Promise((r) => setTimeout(r, 100));
+      throw new ApiError(
+        504,
+        "container_port_timeout",
+        `camelfs-cf-containerd port 8080 not ready after execReady=${execReadyMs}ms: ${lastErr}`,
+      );
+    })();
+    healthz.catch(() => {});
+
+    try {
+      const both = Promise.all([readyExec, healthz]);
+      await (watch ? Promise.race([both, watch]) : both);
+    } finally {
+      settled = true;
     }
-    throw new ApiError(
-      504,
-      "container_port_timeout",
-      `camelfs-cf-containerd port 8080 not ready after execReady=${execReadyMs}ms: ${lastErr}`,
-    );
+    return execReadyMs;
   }
 
   private async armOrphanAlarm(minMs = CONTAINER_ORPHAN_IDLE_MS): Promise<void> {
@@ -699,8 +763,11 @@ export async function callContainerDaemon<T>(
   path: string,
   method: "GET" | "POST" = "POST",
   payload?: unknown,
-  /** `/mount` only: the VM's network policy, fixed for its life. */
-  mount?: { network?: NetworkPolicy | null },
+  /**
+   * `/mount` only: the VM's network policy, fixed for its life. `prestarted`: `prestartContainer` already bound the
+   * container to this VM under this policy and confirmed it, so the mount does not bind it again.
+   */
+  mount?: { network?: NetworkPolicy | null; prestarted?: boolean },
 ): Promise<T> {
   const bodyStr = payload !== undefined ? JSON.stringify(payload) : undefined;
   const timeoutMs = daemonCallTimeoutMs(path, payload);
@@ -715,7 +782,7 @@ export async function callContainerDaemon<T>(
     // A local daemon override or a missing container binding has no egress control: refuse, never run unrestricted.
     throw new ApiError(501, "network_policy_unsupported", "This camelfs deployment cannot limit a VM's network");
   }
-  if (containerStub && path === "/mount") {
+  if (containerStub && path === "/mount" && !mount?.prestarted) {
     const bound = await containerStub.initializeLineage(vmId, mount?.network ?? null);
     // A container DO still on code from before network policies ignores the policy and returns nothing.
     assertSandboxPolicyConfirmed("the workspace container", { networkKey: sandboxNetworkKey(mount?.network), accessKey: "" }, {
@@ -776,6 +843,38 @@ export async function callContainerDaemon<T>(
   }
 
   return parsed as T;
+}
+
+/**
+ * A cold boot's container start, begun before the boot's other work (`CamelfsContainerDO.prestart`): binds the container
+ * to the VM under its network policy, confirms the egress it echoes (lib/sandbox-policy.ts), and starts it. Its
+ * `/mount` then passes `prestarted`. Without a container binding (an external daemon) it does nothing; a limited VM there
+ * is refused, as `/mount` refuses it.
+ */
+export async function prestartContainer(
+  env: Env,
+  vmId: string,
+  network: NetworkPolicy | null,
+): Promise<{ coldStarted: boolean; bootMs: number; execReadyMs: number; hopMs: number; initMs: number } | null> {
+  const ns = env.CAMELFS_CONTAINER_DO;
+  if (network && (env.CAMELFS_CONTAINER_URL || !ns)) {
+    throw new ApiError(501, "network_policy_unsupported", "This camelfs deployment cannot limit a VM's network");
+  }
+  if (!ns) return null;
+  const calledAt = Date.now();
+  const started = await ns.get(ns.idFromName(containerKeyForVm(vmId))).prestart(vmId, network);
+  assertSandboxPolicyConfirmed("the workspace container", { networkKey: sandboxNetworkKey(network), accessKey: "" }, {
+    networkKey: (started as { egressKey?: string } | undefined)?.egressKey,
+    accessKey: "",
+  });
+  return {
+    coldStarted: started.coldStarted,
+    bootMs: started.bootMs,
+    execReadyMs: started.execReadyMs,
+    // The hop into the container DO (creating it, on a cold boot), by two clocks: indicative, not exact.
+    hopMs: Math.max(0, started.enteredAt - calledAt),
+    initMs: started.initMs,
+  };
 }
 
 /** A daemon response is read up to EXEC_OUTPUT_LIMITS.daemonResponseBytes; past that it is an error, not a buffer. */
