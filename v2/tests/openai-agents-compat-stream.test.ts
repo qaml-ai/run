@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { ItemBuilder, type HistoryMessage } from "../worker/src/compat/openai/mapping.ts";
+import { ItemBuilder, renderSubagent, type ChildAgentRow, type HistoryMessage } from "../worker/src/compat/openai/mapping.ts";
 import { sessionEventStream, type StreamDeps, type StreamState } from "../worker/src/compat/openai/stream.ts";
 import type { RunRecord } from "../worker/src/types.ts";
 
@@ -103,5 +103,284 @@ describe("OpenAI Agents stream: the final answer and idle go out before bookkeep
     await readFrames(reader, types, (t) => t === "[DONE]");
     assert.equal(types.at(-1), "[DONE]");
     controller.abort();
+  });
+});
+
+/** Reads SSE frames from `body` until `until` matches one; returns each frame's JSON (`[DONE]` as `{ type }`). */
+async function readEvents(reader: ReadableStreamDefaultReader<Uint8Array>, seen: Array<Record<string, any>>, until: (ev: Record<string, any>) => boolean): Promise<void> {
+  const decoder = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return;
+    buf += decoder.decode(value, { stream: true });
+    let at: number;
+    while ((at = buf.indexOf("\n\n")) >= 0) {
+      const chunk = buf.slice(0, at);
+      buf = buf.slice(at + 2);
+      const data = chunk.split("\n").find((l) => l.startsWith("data: "))?.slice(6);
+      if (!data) continue;
+      const ev = data === "[DONE]" ? { type: "[DONE]" } : (JSON.parse(data) as Record<string, any>);
+      seen.push(ev);
+      if (until(ev)) return;
+    }
+  }
+}
+
+const run = (id: string, startedAt: number, endedAt: number | null, status: string, extra: Record<string, unknown> = {}) =>
+  ({ id, startedAt, endedAt, status, usage: { inputTokens: 1, outputTokens: 1, costUsd: 0, vmMs: 0 }, toolCalls: [], error: null, ...extra }) as unknown as RunRecord;
+
+/** A session agent that delegates to one child, scripted: what the stream reads from each, changed by the test. */
+function delegatingSession() {
+  const root = { runs: [] as RunRecord[], history: [] as HistoryMessage[] };
+  const child = { runs: [] as RunRecord[], history: [] as HistoryMessage[] };
+  const rows: ChildAgentRow[] = [];
+  const page = (h: HistoryMessage[], { after, before, limit }: { after?: number; before?: number; limit: number }) => {
+    const all = h.filter((m) => (after === undefined || m.seq > after) && (before === undefined || m.seq < before));
+    return { messages: before !== undefined ? all.slice(-limit) : all.slice(0, limit) };
+  };
+  let childReads = 0;
+  const deps: StreamDeps = {
+    sessionId: "sess_1",
+    facadeAgentId: "agent_1",
+    newBuilder: (turnOf) => new ItemBuilder(new Set(), new Set(), { rootAgentId: "agent_1", delegation: true, turnOf }),
+    connect: async () => null,
+    readState: async () => ({ runs: structuredClone(root.runs), pending: [], activeRunId: null }),
+    readHistory: async (opts) => page(root.history, opts),
+    renderSession: (s) => ({ id: "sess_1", object: "agent.session", status: s.runs.some((r) => r.status === "running" || r.status === "queued") ? "in_progress" : "idle" }),
+    settle: async () => {},
+    subagents: {
+      list: async () => structuredClone(rows),
+      open: () => ({
+        connect: async () => null,
+        readRuns: async () => {
+          childReads++;
+          return structuredClone(child.runs);
+        },
+        readHistory: async (opts) => page(child.history, opts),
+      }),
+      render: (row, first) => renderSubagent(row, "sess_1", "agent_1", first),
+    },
+  };
+  return { root, child, rows, deps, childReads: () => childReads };
+}
+
+const ROOT_RUN = "run_root0000000001";
+const CHILD_RUN = "run_child000000001";
+const STEER_RUN = "run_child000000002";
+const SUB = "sub_abc123";
+
+describe("OpenAI Agents stream: subagents", () => {
+  it("announces the subagent and streams its own turn, in time order with the session agent's items", async () => {
+    const s = delegatingSession();
+    const controller = new AbortController();
+    const res = await sessionEventStream(s.deps, {
+      signal: controller.signal,
+      endWhenIdle: true,
+      maxMs: 10_000,
+      // The whole delegation happens before the stream's first re-read: one re-read places it all in time order.
+      start: async () => {
+        s.root.history = [
+          { seq: 1, runId: ROOT_RUN, role: "user", content: { text: "Delegate." }, createdAt: 1_000 },
+          { seq: 2, runId: ROOT_RUN, role: "assistant", content: { text: "", toolCalls: [{ id: "c1", name: "delegate", args: { prompt: "uppercase red" } }] }, createdAt: 2_000 },
+          { seq: 3, runId: ROOT_RUN, role: "tool", content: { toolCallId: "c1", toolName: "delegate", text: JSON.stringify({ id: SUB, childAgentId: "agt_child", runId: CHILD_RUN, status: "completed", text: "RED" }) }, createdAt: 3_000 },
+          { seq: 4, runId: ROOT_RUN, role: "assistant", content: { text: "red -> RED" }, createdAt: 3_100 },
+        ];
+        s.root.runs = [run(ROOT_RUN, 1_000, 3_200, "completed")];
+        s.rows.push({ id: SUB, childAgentId: "agt_child", childAgentKey: "k__sub", parentRunId: ROOT_RUN, status: "completed", result: null });
+        s.child.history = [
+          { seq: 1, runId: CHILD_RUN, role: "user", content: { text: "uppercase red" }, createdAt: 2_100 },
+          // A message steered into the child's running turn: its own run, folded into that turn.
+          { seq: 2, runId: STEER_RUN, role: "user", content: { text: "only the word" }, createdAt: 2_150 },
+          { seq: 3, runId: CHILD_RUN, role: "assistant", content: { text: "RED" }, createdAt: 2_200 },
+        ];
+        s.child.runs = [run(CHILD_RUN, 2_050, 2_300, "completed"), run(STEER_RUN, 2_150, 2_300, "completed", { batchedInto: CHILD_RUN })];
+      },
+    });
+    const reader = res.body!.getReader();
+    const events: Array<Record<string, any>> = [];
+    await readEvents(reader, events, (ev) => ev.type === "[DONE]");
+    controller.abort();
+    const brief = events.map((ev) => {
+      const turn = ev.turn_id ?? ev.item?.turn_id ?? null;
+      return [ev.type, ev.item?.type ?? ev.subagent?.object ?? null, turn];
+    });
+    assert.deepEqual(brief, [
+      ["agent.session.turn.created", null, ROOT_RUN],
+      ["agent.session.turn.in_progress", null, ROOT_RUN],
+      ["agent.session.turn.item.added", "message", ROOT_RUN],
+      ["agent.session.turn.item.done", "message", ROOT_RUN],
+      ["agent.session.turn.item.added", "create_subagent_call", ROOT_RUN],
+      ["agent.session.subagent.created", "agent.session.subagent", null],
+      ["agent.session.turn.created", null, CHILD_RUN],
+      ["agent.session.turn.in_progress", null, CHILD_RUN],
+      ["agent.session.turn.item.added", "message", CHILD_RUN],
+      ["agent.session.turn.item.done", "message", CHILD_RUN],
+      // The steered message is an item of the turn it joined; its run has no turn events.
+      ["agent.session.turn.item.added", "message", CHILD_RUN],
+      ["agent.session.turn.item.done", "message", CHILD_RUN],
+      ["agent.session.turn.item.added", "message", CHILD_RUN],
+      ["agent.session.turn.item.done", "message", CHILD_RUN],
+      ["agent.session.turn.completed", null, CHILD_RUN],
+      // The answer comes back to the session agent after the subagent's turn ended.
+      ["agent.session.turn.item.added", "agent_message", ROOT_RUN],
+      ["agent.session.turn.item.done", "agent_message", ROOT_RUN],
+      ["agent.session.turn.item.added", "agent_message", ROOT_RUN],
+      ["agent.session.turn.item.done", "agent_message", ROOT_RUN],
+      ["agent.session.turn.item.done", "create_subagent_call", ROOT_RUN],
+      ["agent.session.turn.item.added", "message", ROOT_RUN],
+      ["agent.session.turn.item.done", "message", ROOT_RUN],
+      ["agent.session.turn.completed", null, ROOT_RUN],
+      ["agent.session.idle", null, null],
+      ["[DONE]", null, null],
+    ]);
+    const created = events.find((ev) => ev.type === "agent.session.subagent.created")!;
+    assert.deepEqual(Object.keys(created).sort(), ["event_id", "subagent", "type"]);
+    assert.deepEqual(created.subagent, {
+      id: SUB,
+      object: "agent.session.subagent",
+      closed_at: null,
+      instructions: [{ type: "output_text", text: "uppercase red" }],
+      name: "k__sub",
+      opened_at: 2,
+      parent_agent_id: "agent_1",
+      session_id: "sess_1",
+      status: "active",
+    });
+    // The subagent's turns name it; the session agent's do not (the SDK's `sessions.stream` follows only those).
+    for (const ev of events.filter((e) => /^agent\.session\.turn\.(created|in_progress|completed)$/.test(e.type))) {
+      assert.equal(ev.turn.subagent_id, ev.turn_id === CHILD_RUN ? SUB : null, JSON.stringify(ev));
+      assert.equal(ev.turn.agent_id, ev.turn_id === CHILD_RUN ? SUB : "agent_1");
+      assert.equal(ev.session_id, "sess_1");
+    }
+    const childDone = events.filter((ev) => ev.type === "agent.session.turn.item.done" && ev.turn_id === CHILD_RUN).map((ev) => ev.item);
+    assert.deepEqual(
+      childDone.map((i) => [i.role, i.content[0].text, i.turn_id, i.id]),
+      [
+        ["user", "uppercase red", CHILD_RUN, "item_child000000001_0"],
+        ["user", "only the word", CHILD_RUN, "item_child000000001_1"],
+        ["assistant", "RED", CHILD_RUN, "item_child000000001_2"],
+      ],
+    );
+  });
+
+  it("does not replay a subagent that existed before the stream opened, and streams its new turn", async () => {
+    const s = delegatingSession();
+    s.rows.push({ id: SUB, childAgentId: "agt_child", childAgentKey: "k__sub", parentRunId: "run_old", status: "completed", result: null });
+    s.root.runs = [run("run_old", 100, 400, "completed")];
+    s.root.history = [{ seq: 1, runId: "run_old", role: "user", content: { text: "Before." }, createdAt: 100 }];
+    s.child.runs = [run("run_child_old", 150, 300, "completed")];
+    s.child.history = [
+      { seq: 1, runId: "run_child_old", role: "user", content: { text: "old task" }, createdAt: 150 },
+      { seq: 2, runId: "run_child_old", role: "assistant", content: { text: "OLD" }, createdAt: 200 },
+    ];
+    const controller = new AbortController();
+    const res = await sessionEventStream(s.deps, {
+      signal: controller.signal,
+      endWhenIdle: true,
+      maxMs: 10_000,
+      start: async () => {
+        s.root.runs.push(run("run_new", 1_000, 1_500, "completed"));
+        s.root.history.push(
+          { seq: 2, runId: "run_new", role: "user", content: { text: "Again." }, createdAt: 1_000 },
+          { seq: 3, runId: "run_new", role: "assistant", content: { text: "", toolCalls: [{ id: "c9", name: "send_message", args: { childId: SUB, message: "new task" } }] }, createdAt: 1_100 },
+          { seq: 4, runId: "run_new", role: "tool", content: { toolCallId: "c9", toolName: "send_message", text: JSON.stringify({ id: "run_child_new", status: "completed", text: "NEW" }) }, createdAt: 1_300 },
+          { seq: 5, runId: "run_new", role: "assistant", content: { text: "done" }, createdAt: 1_400 },
+        );
+        s.rows[0]!.status = "running";
+        s.child.runs.push(run("run_child_new", 1_150, 1_250, "completed"));
+        s.child.history.push(
+          { seq: 3, runId: "run_child_new", role: "user", content: { text: "new task" }, createdAt: 1_150 },
+          { seq: 4, runId: "run_child_new", role: "assistant", content: { text: "NEW" }, createdAt: 1_200 },
+        );
+      },
+    });
+    const reader = res.body!.getReader();
+    const events: Array<Record<string, any>> = [];
+    await readEvents(reader, events, (ev) => ev.type === "[DONE]");
+    controller.abort();
+    assert.ok(!events.some((ev) => ev.type === "agent.session.subagent.created"), "an existing subagent is not announced again");
+    assert.ok(!events.some((ev) => ev.turn_id === "run_child_old" || ev.turn_id === "run_old"), "no replay");
+    const child = events.filter((ev) => ev.turn_id === "run_child_new");
+    assert.deepEqual(child.map((ev) => ev.type), [
+      "agent.session.turn.created",
+      "agent.session.turn.in_progress",
+      "agent.session.turn.item.added",
+      "agent.session.turn.item.done",
+      "agent.session.turn.item.added",
+      "agent.session.turn.item.done",
+      "agent.session.turn.completed",
+    ]);
+    // Item positions continue the subagent's history (its builder saw the old turn).
+    assert.equal(child[2]!.item.id, "item_childnew_0");
+    assert.equal(child[0]!.turn.subagent_id, SUB);
+  });
+
+  it("reads an idle, unchanged subagent no more", async () => {
+    const s = delegatingSession();
+    s.rows.push({ id: SUB, childAgentId: "agt_child", childAgentKey: "k__sub", parentRunId: "run_old", status: "completed", result: null });
+    s.child.runs = [run("run_child_old", 150, 300, "completed")];
+    const controller = new AbortController();
+    const res = await sessionEventStream(s.deps, {
+      signal: controller.signal,
+      endWhenIdle: true,
+      maxMs: 10_000,
+      start: async () => {
+        s.root.runs = [run("run_new", 1_000, 1_500, "completed")];
+        s.root.history = [{ seq: 1, runId: "run_new", role: "user", content: { text: "No delegation." }, createdAt: 1_000 }];
+      },
+    });
+    const reader = res.body!.getReader();
+    const events: Array<Record<string, any>> = [];
+    await readEvents(reader, events, (ev) => ev.type === "[DONE]");
+    controller.abort();
+    assert.equal(s.childReads(), 1, "read once, for the baseline");
+  });
+});
+
+describe("OpenAI Agents stream: a delta behind the history", () => {
+  it("does not open a second message for text the history already committed", async () => {
+    let state: StreamState = { runs: [], pending: [], activeRunId: null };
+    let history: HistoryMessage[] = [];
+    const sockets: Array<{ send: (data: string) => void }> = [];
+    const deps: StreamDeps = {
+      sessionId: "sess_1",
+      facadeAgentId: "agent_1",
+      newBuilder: (turnOf) => new ItemBuilder(new Set(), new Set(), { turnOf }),
+      // A socket the test drives: its frames reach the stream after the history read saw the message.
+      connect: async () => {
+        const listeners: Array<(ev: { data: string }) => void> = [];
+        sockets.push({ send: (data) => listeners.forEach((l) => l({ data })) });
+        return { addEventListener: (type: string, l: (ev: { data: string }) => void) => type === "message" && listeners.push(l), accept: () => {}, close: () => {} } as unknown as WebSocket;
+      },
+      readState: async () => structuredClone(state),
+      readHistory: async ({ after, before }) => ({
+        messages: history.filter((m) => (after === undefined || m.seq > after) && (before === undefined || m.seq < before)),
+      }),
+      renderSession: (s) => ({ id: "sess_1", object: "agent.session", status: s.runs.some((r) => r.status === "running") ? "in_progress" : "idle" }),
+      settle: async () => {},
+    };
+    const controller = new AbortController();
+    const res = await sessionEventStream(deps, { signal: controller.signal, endWhenIdle: true, maxMs: 10_000 });
+    const reader = res.body!.getReader();
+    const events: Array<Record<string, any>> = [];
+    // The turn runs: its answer is committed, then its delta (the unstreamed tail, sent at commit) arrives late.
+    state = { runs: [run(RUN, 1_000, null, "running")], pending: [], activeRunId: RUN };
+    history = [
+      { seq: 1, runId: RUN, role: "user", content: { text: "Hi" }, createdAt: 1_000 },
+      { seq: 2, runId: RUN, role: "assistant", content: { text: "Hello there" }, createdAt: 2_000 },
+    ];
+    const frame = (event: Record<string, unknown>) => JSON.stringify({ type: "event", runId: RUN, event });
+    sockets[0]!.send(frame({ type: "run_started", data: {} }));
+    await readEvents(reader, events, (ev) => ev.type === "agent.session.turn.item.done" && ev.item.role === "assistant");
+    sockets[0]!.send(frame({ type: "text_delta", data: { delta: "Hello " } }));
+    sockets[0]!.send(frame({ type: "text_delta", data: { delta: "there" } }));
+    state = { runs: [run(RUN, 1_000, 3_000, "completed")], pending: [], activeRunId: null };
+    sockets[0]!.send(frame({ type: "run_completed", data: {} }));
+    await readEvents(reader, events, (ev) => ev.type === "[DONE]");
+    controller.abort();
+    const assistant = events.filter((ev) => ev.type === "agent.session.turn.item.done" && ev.item.role === "assistant");
+    assert.equal(assistant.length, 1, JSON.stringify(events.map((e) => e.type)));
+    assert.ok(!events.some((ev) => ev.type === "agent.session.turn.output_text.delta"));
   });
 });

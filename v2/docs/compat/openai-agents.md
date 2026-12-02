@@ -76,7 +76,7 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 | `GET /agents/sessions`, `GET/DELETE /agents/sessions/{id}` | Supported | `agent_id` and `metadata[key]=value` filters |
 | `POST /agents/sessions/{id}` (update) | Partial | `agent.{model, reasoning, service_tier, tools}`, `metadata`, `spend_control`, `prompt_cache_options`. Any other parameter, top level or in `agent` (also `agent.instructions`), is `400 unknown_parameter` naming it (`Unknown parameter: 'x'.`), as at OpenAI. `access_programs` is `400 unsupported_parameter` |
 | `POST /agents/sessions/{id}/events` | Partial | `input.message` (text and `input_image`) starts a turn, or steers the running one, also while it waits for function results (Known gaps: Steering). `input.cancel` aborts. `input.tool_result` answers a function call. `Idempotency-Key` is honoured (the run's `idempotencyKey`, or a replayed tool result accepted once). MCP and computer-use approval results are 400: camelRun never asks for them |
-| `GET /agents/sessions/{id}/events` | Supported | No replay. Streams turn created/in_progress/completed/failed/cancelled, `item.added`/`item.done`, `content_part.*`, `output_text.delta`/`done`, and session `in_progress`/`requires_action`/`idle`/`budget_reached`. Open for up to 30 minutes |
+| `GET /agents/sessions/{id}/events` | Supported | No replay. Streams turn created/in_progress/completed/failed/cancelled, `item.added`/`item.done`, `content_part.*`, `output_text.delta`/`done`, session `in_progress`/`requires_action`/`idle`/`budget_reached`, `agent.session.subagent.created` and subagents' own turns (see Subagents in the stream). Open for up to 30 minutes |
 | `GET /agents/sessions/{id}/items`, `/turns`, `/turns/{id}`, `/turns/{id}/items` | Supported | Built from history and run records. Imported or older turns are `completed` with `usage: null` |
 | `GET/DELETE /agents/sessions/{id}/artifacts[/{id}]`, `…/content` | Partial | Files the session's turns changed. Downloads up to 25 MiB. Delete hides the artifact; the file stays in the repository |
 | `GET /agents/sessions/{id}/subagents[/{id}]`, `…/subagents/{id}/items`, `…/subagents/{id}/turns[/{id}[/items]]` | Supported | The session agent's delegated children (see Subagents and traces) |
@@ -123,8 +123,37 @@ In the session's items, the delegate tools' calls become OpenAI's coordination i
 | `send_message` | `send_subagent_input_call`, then `agent_message` (the message) |
 | `wait_agent` | `wait_for_subagents_call`, then `agent_message` (the child's answer) |
 
-The stream emits these items as it emits any other (`turn.item.added`, `turn.item.done`). It does not emit
-`agent.session.subagent.created` or the subagent's own turn events.
+The stream emits these items as it emits any other (`turn.item.added`, `turn.item.done`).
+
+### Subagents in the stream
+
+The session stream (`GET …/events`, and `POST /agents/sessions` with `stream: true`) also carries what each subagent
+does, read from the child agent as the session's own events are (its runs, its history and its event WebSocket):
+
+- **`agent.session.subagent.created`** (`{ event_id, type, subagent }`, `subagent` as `GET …/subagents/{id}` shows
+  it) once the child's first task is written (or its run ended without one). A child records itself before its run
+  starts, so the event follows the `create_subagent_call` item that made it.
+- **The subagent's turns:** `agent.session.turn.created`, `turn.in_progress`, `turn.completed|failed|cancelled`, with
+  `turn.subagent_id` and `turn.agent_id` set to the subagent id, and its items (`turn.item.added`/`turn.item.done`,
+  `content_part.*`, `output_text.delta`/`done`) with the child's run as `turn_id`. They are the turns and items
+  `GET …/subagents/{id}/turns` and `…/items` return.
+- **Steering folds** as for the session agent: a message steered into a child's running turn (`send_message` with
+  `steer`) is an item of that turn, and its run has no turn events of its own.
+- **Order.** Within one read, the session agent's new history and its subagents' events go out in time order: the
+  `create_subagent_call`, then `subagent.created`, the subagent's turn, and the `agent_message` with its answer after
+  that turn ends.
+- **The SDK's helpers are unaffected.** `sessions.stream` and `finalResult()` follow the first turn with
+  `subagent_id: null` (the root turn) and ignore subagent turns, as at OpenAI ("Subagent turn events do not end the
+  stream"). Subagents call camelRun builtins only, so their turns have no `function_call` items for `toolHandlers`.
+- **No replay.** A subagent that existed when the stream opened is not announced again, and its earlier turns are not
+  replayed; its new turns (a `send_message` to it) stream.
+- **Not emitted:** `agent.session.subagent.active` and `agent.session.subagent.closed`. A camelRun child lives as long
+  as the session (it is always `active`, `closed_at: null`) and is never closed or resumed, so there is no transition
+  to report.
+- **Cost.** With `multi_agent.enabled`, each read of the stream lists the session agent's children (one call) and reads
+  the runs and new history of each child that works or changed; an idle, unchanged child is not read. A working child
+  gets its own event WebSocket for its text deltas, up to 16 at once; past that a child is followed by reads alone
+  (its messages arrive whole).
 
 `GET …/traces` returns one `agent.session.trace` per root turn that ended (`id` is the turn id), ordered by turn
 creation (`order`, default `desc`), each with `otlp`, an OTLP JSON `ExportTraceServiceRequest`:
@@ -332,8 +361,8 @@ Dropped tools and environment settings are listed in `warnings`, and so is each 
 - **Usage covers recent runs only.** `usage` and turn usage come from camelRun's last 64 runs. `spend_control.consumed`
   also adds the cost of turns the facade saw end.
 - **Not shown for now:** the console does not show facade objects; reasoning items and reasoning summaries are not
-  produced; the stream has no `agent.session.subagent.created` or subagent turn events; traces use GenAI span
-  conventions, not OpenAI's.
+  produced; the stream has no `agent.session.subagent.active` or `agent.session.subagent.closed` (a camelRun child is
+  never closed); traces use GenAI span conventions, not OpenAI's.
 - **Not implemented:** `file_id` environment files and files on stored environments, skills, plugins,
   `container_size` (recorded only); vaults; environment templates; network denylists; `new_session` automations;
   `review: auto_review`; self-hosted environments; the Responses API (`/openai/v1/responses`).
