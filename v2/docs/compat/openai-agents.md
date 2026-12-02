@@ -92,9 +92,9 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 
 - **Tools:** `computer_use`, the `automations` tool, stdio MCP servers, MCP `credential_id` (vaults), MCP
   `connection_origin: environment`, and `web_search.allowed_domains`.
-- **Environment fields:** `self_hosted`, `plugins`, `skills`, `setup_commands`, `packages`, `env`,
-  `capability_directories`, `desktop` and `environment_template_id`. `files` of type `file_id`, `files` on a stored
-  environment (`POST /agents/environments`) and `files` alongside `environment_id`.
+- **Environment fields:** `self_hosted`, `plugins`, `skills`, `capability_directories`, `desktop` and
+  `environment_template_id`. `files` of type `file_id`, `files` on a stored environment (`POST /agents/environments`)
+  and `files` alongside `environment_id`. `packages.system` packages the image lacks (see Environments below).
 - **Network denylists.** `network.blocked_domains`: camelRun's network policy is an allowlist. Use
   `access: restricted` with `allowed_domains`.
 - **Input:** `input_image` with `file_id` (OpenAI Files), and `input_image` in function tool outputs.
@@ -198,6 +198,36 @@ An `openai_hosted` environment's `network` becomes the session agent's camelRun 
 - **Fixed per session.** The policy is read once, when the session is created, as at OpenAI.
 - **Import.** `POST /_camelrun/import` carries the policy over and lists it in `warnings`. A policy camelRun cannot
   express (a denylist) is imported as `access: disabled`: narrower, never wider.
+
+## Environments
+
+An `openai_hosted` environment's `packages`, `setup_commands` and `env` become the session agent's camelRun
+`sandbox` environment. It is built once per environment (and image), and every session's VM boots from a snapshot of
+the result. `GET /agents/environments/:id` reports `status: pending` until the build ends, then `ready`, or `failed`
+with `last_error: { code, message, log_tail }`. An environment without packages or setup commands is `ready` at once.
+A command in a session waits for a pending build (up to 10 minutes) and fails on a failed one; it never runs on the
+bare image.
+
+- **`packages.python`, `packages.npm`** install as the sandbox user (uid 1000, `no_new_privs`) into
+  `/opt/camelrun/env`, on `PATH`: pip into a venv, `npm install -g` under the prefix.
+- **`packages.system`**: camelRun never runs apt (it needs root). It is accepted only when every package is already in
+  the image (`git`, `curl`, `jq`, `build-essential`, `python3`, `ripgrep`, …); otherwise a 400 names the missing ones.
+- **`setup_commands`** run in order with `bash -e`, **as uid 1000, not root** (no `sudo`, no apt), once, at the build.
+  A nonzero exit fails the environment (`failed`, with the log's tail). `/workspace`, the default `cwd`, is an empty
+  scratch directory during the build, and is not kept: install into `$HOME`,
+  `$CAMELRUN_ENV` (`/opt/camelrun/env`) or `$CAMELRUN_ENV/bin` (on `PATH`).
+- **`env`** is set for the build and every command. It is not secret (it is part of the environment's definition and
+  snapshot): put secrets in camelRun provider keys or MCP headers. Refused names: `OPENAI_*`, `CAMELFS_*`, `PATH`,
+  `HOME` and the variables the environment's layout sets (`VIRTUAL_ENV`, `NODE_PATH`, `GOPATH`, ...).
+- **`files`** (`type: inline`, on a session's inline environment) are written into the session's workspace before its
+  first turn; they are not part of the build (setup commands run in an empty scratch `/workspace`).
+- **Network:** the build runs under the environment's network. With `access: restricted`, packages are refused (the
+  install could reach only `allowed_domains`); setup commands still run.
+- **`container_size`** is accepted and recorded; every session runs on the deployment's instance type
+  (`CAMELFS_CONTAINER_INSTANCE`, `standard-1` in production: 4 GiB memory, 8 GB disk). Cloudflare's sizes do
+  not match OpenAI's `small`/`medium`/`large`.
+- A backend without container snapshots (a local daemon override) refuses an environment with packages or setup
+  commands with `501 environment_unsupported`.
 
 ## Errors
 
@@ -304,9 +334,9 @@ Dropped tools and environment settings are listed in `warnings`, and so is each 
 - **Not shown for now:** the console does not show facade objects; reasoning items and reasoning summaries are not
   produced; the stream has no `agent.session.subagent.created` or subagent turn events; traces use GenAI span
   conventions, not OpenAI's.
-- **Not implemented:** `file_id` environment files and files on stored environments, packages, skills, plugins and
-  setup commands; vaults; environment templates; network denylists; `new_session` automations; `review: auto_review`;
-  self-hosted environments; the Responses API (`/openai/v1/responses`).
+- **Not implemented:** `file_id` environment files and files on stored environments, skills, plugins,
+  `container_size` (recorded only); vaults; environment templates; network denylists; `new_session` automations;
+  `review: auto_review`; self-hosted environments; the Responses API (`/openai/v1/responses`).
 - **Steering:** a message sent while a turn runs steers it, and so does one sent while the turn waits for function
   results (OpenAI answers `202` there too). The message joins the parked turn (`whileRunning: "steer"` with
   `supersedeInputs: false`): the function call stays pending, and pi places the message after the tool round, so the

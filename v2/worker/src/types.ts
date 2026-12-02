@@ -7,6 +7,7 @@ import type { AgentDO } from "./agent-do.ts";
 import type { VoiceCallDO } from "./voice-call-do.ts";
 import type { CamelfsLineageDO } from "./camelfs/lineage-do.ts";
 import type { WorkspaceAccess } from "./lib/workspace-access.ts";
+import type { SandboxEnvironment } from "./lib/sandbox-env.ts";
 import type { CamelfsContainerDO } from "./camelfs/container-do.ts";
 import type { SignupGuardDO } from "./signup-guard-do.ts";
 import type { BrowserConfig } from "./browser.ts";
@@ -399,6 +400,11 @@ export interface AgentConfig {
    * holds for bash and everything it runs. Absent: fully writable.
    */
   workspace?: WorkspaceAccess;
+  /**
+   * The sandbox environment (`lib/sandbox-env.ts`): packages and setup commands installed once as the sandbox user, then
+   * every VM boots from its snapshot. Absent: the bare image.
+   */
+  sandbox?: SandboxEnvironment;
   createdAt: number;
   updatedAt: number;
 }
@@ -435,6 +441,8 @@ export interface AgentUpsertInput {
   search?: SearchConfig | null;
   /** `{ readOnly?: boolean, readOnlyPaths?: string[] }`; `null` makes the workspace writable again. */
   workspace?: WorkspaceAccess | null;
+  /** `{ packages?, setup?, env?, files? }`; `null` returns to the bare image. */
+  sandbox?: SandboxEnvironment | null;
   /** Optional first run prompt to create + start an agent in a single HTTP request. */
   prompt?: string;
   idempotencyKey?: string;

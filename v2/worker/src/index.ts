@@ -32,6 +32,8 @@ import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { normalizeNetworkPolicy, sandboxNetworkKey } from "./lib/network-policy.ts";
 import { assertSandboxPolicyConfirmed, SANDBOX_POLICY_VERSION, sandboxPolicyKeys } from "./lib/sandbox-policy.ts";
+import { normalizeSandboxEnvironment } from "./lib/sandbox-env.ts";
+import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "./camelfs/environments.ts";
 import {
   computeRepoDiff,
   DIFF_DEFAULT_CONTEXT_LINES,
@@ -1432,6 +1434,12 @@ export async function upsertKeyedAgent(
   if (input.workspace !== undefined && input.workspace !== null) {
     input.workspace = normalizeWorkspaceAccess(input.workspace);
   }
+  if (input.sandbox !== undefined) {
+    input.sandbox = normalizeSandboxEnvironment(input.sandbox);
+    if (input.sandbox && (env.CAMELFS_CONTAINER_URL || !env.CAMELFS_CONTAINER_DO)) {
+      throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
+    }
+  }
   if (input.browser !== undefined) {
     input.browser = normalizeBrowserConfig(input.browser);
   }
@@ -1520,6 +1528,7 @@ export async function upsertKeyedAgent(
   // removed again if the stored config does not confirm the policy.
   const wantNetwork = input.network !== undefined ? input.network : defCfg?.network !== undefined ? normalizeNetworkPolicy(defCfg.network) : undefined;
   const wantWorkspace = input.workspace !== undefined && input.workspace !== null && isRestricted(input.workspace) ? input.workspace : undefined;
+  const wantSandbox = input.sandbox ?? undefined;
   const agentStub = getAgentStub(env, prep.agentId);
   const undoUnconfirmed = async () => {
     if (prep.slotAcquired && preacquireRunId) await tenantStub.releaseSlot(preacquireRunId).catch(() => {});
@@ -1528,14 +1537,15 @@ export async function upsertKeyedAgent(
       await tenantStub.deleteAgentIndex(prep.agentId).catch(() => {});
     }
   };
-  if (wantNetwork || wantWorkspace) {
+  if (wantNetwork || wantWorkspace || wantSandbox) {
     const support = await agentStub.sandboxPolicySupport().catch(() => null);
-    if (!support || !(support.version >= SANDBOX_POLICY_VERSION)) {
+    // Environments need version 2; network and workspace policies were version 1.
+    if (!support || !(support.version >= (wantSandbox ? SANDBOX_POLICY_VERSION : 1))) {
       await undoUnconfirmed();
       throw new ApiError(
         503,
         "sandbox_policy_unconfirmed",
-        `The agent's object runs code from before sandbox policies (a rollout is in progress), so its ${wantNetwork ? "network" : "workspace"} ` +
+        `The agent's object runs code from before sandbox policies (a rollout is in progress), so its ${wantSandbox ? "sandbox environment" : wantNetwork ? "network" : "workspace"} ` +
           "policy cannot be applied; nothing was changed. Retry shortly",
       );
     }
@@ -1606,6 +1616,7 @@ export async function upsertKeyedAgent(
               ? normalizeSearchConfig(defCfg.search)
               : undefined,
         ...(input.workspace !== undefined ? { workspace: input.workspace } : {}),
+        ...(input.sandbox !== undefined ? { sandbox: input.sandbox } : {}),
       },
       hasInitialPrompt
         ? {
@@ -1650,11 +1661,18 @@ export async function upsertKeyedAgent(
           accessKey: wantWorkspace ? (stored.workspace ? workspaceAccessKey(stored.workspace) : undefined) : "",
         },
       );
+      if (wantSandbox && !stored.sandbox) {
+        throw new ApiError(503, "sandbox_policy_unconfirmed", "The agent's object did not store the sandbox environment (a rollout is in progress); retry shortly");
+      }
     } catch (err) {
       await undoUnconfirmed();
       throw err;
     }
   }
+  // The environment builds once per account and image; saving the agent starts it (and retries a failed build).
+  const sandboxStatus = initResult.config.sandbox
+    ? await ensureSandboxEnvironment(env, initResult.config.tenantId, initResult.config.sandbox, initResult.config.network, { retry: input.sandbox !== undefined })
+    : undefined;
 
   const snapshot = followsDefault ? await correctDefaultModelSnapshot(tenantStub, initResult.config) : undefined;
   return {
@@ -1669,6 +1687,7 @@ export async function upsertKeyedAgent(
       language: initResult.config.language ?? null,
       engine: "pi",
       created: prep.created,
+      ...(sandboxStatus ? { sandboxStatus } : {}),
       ...(initResult.run ? { run: initResult.run } : {}),
     },
     status: prep.created ? 201 : 200,
@@ -1701,7 +1720,10 @@ app.get("/v2/agents/:idOrKey", async (c) => {
   const { stub, defaultModel } = await getAgentTarget(c.env, c.req.raw, c.req.param("idOrKey"), "read");
   // MCP and webhook tool headers are write-only: agent tokens with agent:read are handed to browsers.
   const { followsDefault, ...state } = await stub.getState(defaultModel);
-  return c.json(redactAgentConfigFields({ ...state, model: followsDefault ? "camelrun/default" : state.model }));
+  const sandboxStatus = state.sandbox
+    ? (await sandboxEnvironmentStatus(c.env, state.tenantId, state.sandbox, state.network).catch(() => null)) ?? { state: "pending" }
+    : undefined;
+  return c.json(redactAgentConfigFields({ ...state, model: followsDefault ? "camelrun/default" : state.model, ...(sandboxStatus ? { sandboxStatus } : {}) }));
 });
 
 app.patch("/v2/agents/:idOrKey/model", async (c) => {

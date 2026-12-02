@@ -276,6 +276,30 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
       agents.sessions.create({ agent_id: agentId, environment: { type: "openai_hosted", network: { access: "restricted", blocked_domains: ["example.com"] } } }),
       (err: unknown) => err instanceof OpenAI.BadRequestError && (err.error as { code?: string }).code === "unsupported_parameter" && /blocked_domains/.test(err.message),
     );
+    // Environment packages, setup commands and env are accepted and built once (as the sandbox user);
+    // what camelRun cannot install is a 400 naming the field.
+    const badEnv = async (environment: Record<string, unknown>, param: RegExp, message: RegExp) => {
+      await assert.rejects(agents.environments.create({ environment: { type: "openai_hosted", ...environment } } as never), (err: unknown) => {
+        assert.ok(err instanceof OpenAI.BadRequestError, String(err));
+        assert.match(String((err.error as { param?: string }).param), param);
+        assert.match(err.message, message);
+        return true;
+      });
+    };
+    await badEnv({ packages: { system: ["git", "libpq-dev"] } }, /packages\.system/, /libpq-dev.*does not install system packages/);
+    await badEnv({ packages: { python: ["-r/etc/passwd"] } }, /environment/, /not a package name/);
+    await badEnv({ env: { OPENAI_API_KEY: "x" } }, /env/, /reserved/);
+    await badEnv({ env: { CAMELFS_DAEMON_TOKEN: "x" } }, /env/, /reserved/);
+    await badEnv({ env: { PATH: "/x" } }, /env/, /reserved/);
+    await badEnv({ network: { access: "restricted", allowed_domains: ["example.com"] }, packages: { python: ["requests"] } }, /packages/, /allowed domains/);
+    // Accepted, then refused where it would run: this test worker's camelfs backend has no container snapshots.
+    await assert.rejects(
+      agents.environments.create({ environment: { type: "openai_hosted", packages: { python: ["requests"], system: ["git"] }, setup_commands: [{ command: "echo hi" }], env: { MODE: "test" } } } as never),
+      (err: unknown) => err instanceof OpenAI.APIError && err.status === 501 && /snapshots/.test(err.message),
+    );
+    // System packages the image already has need no build: the environment is ready at once.
+    const sysOnly = await agents.environments.create({ environment: { type: "openai_hosted", packages: { system: ["git", "curl"] } } } as never);
+    assert.equal((sysOnly as unknown as { status: string }).status, "ready");
     await assert.rejects(agents.vaults.list(), (err: unknown) => err instanceof OpenAI.BadRequestError);
     await assert.rejects(agents.retrieve("agent_doesnotexist"), (err: unknown) => {
       assert.ok(err instanceof OpenAI.NotFoundError);

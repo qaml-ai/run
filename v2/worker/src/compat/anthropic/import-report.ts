@@ -148,8 +148,11 @@ export const NOT_MOVED: NotMovedNote[] = [
   },
   {
     what: "environment_packages",
-    detail: "Environment `packages` (apt, cargo, gem, go, npm, pip) are recorded and not installed in camelRun containers.",
-    next_step: "Install them from the session (bash: `pip install …`), or add the install command to the agent's system prompt.",
+    detail:
+      "Environment `packages` for pip, npm, cargo and go install once, as the sandbox user (uid 1000, no root), and every " +
+      "session boots from a snapshot of the result. camelRun never runs apt: an apt package is accepted only when the " +
+      "sandbox image already has it, and gem packages need Ruby, which the image does not include.",
+    next_step: "For an environment with status needs_action, replace the packages camelRun cannot install (POST /v1/environments/:id), or install them from the session.",
     docs: DOCS.packages,
   },
   {

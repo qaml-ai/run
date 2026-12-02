@@ -955,14 +955,33 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
       assert.equal(body.error.type, "invalid_request_error");
       return body.error.message;
     };
-    assert.match(await bad({ type: "cloud", packages: { pip: ["requests"] } }), /does not install environment packages/);
+    // Packages install as the sandbox user: apt only for packages the image has, gem needs Ruby (not in the image), and
+    // limited networking needs allow_package_managers, as at Anthropic.
+    assert.match(await bad({ type: "cloud", packages: { apt: ["git", "libpq-dev"] } }), /config\.packages\.apt.*libpq-dev.*does not install system packages/);
+    assert.doesNotMatch(await bad({ type: "cloud", packages: { apt: ["git", "libpq-dev"] } }), /\(git,/);
+    assert.match(await bad({ type: "cloud", packages: { gem: ["rails"] } }), /no Ruby/);
+    assert.match(await bad({ type: "cloud", packages: { pip: ["--index-url=https://evil.example"] } }), /not a package name/);
+    assert.match(
+      await bad({ type: "cloud", networking: { type: "limited", allowed_hosts: ["example.com"] }, packages: { pip: ["requests"] } }),
+      /allow_package_managers: true/,
+    );
+    const withPackages = await client.beta.environments.create({
+      name: "pkgs",
+      config: { type: "cloud", networking: { type: "limited", allowed_hosts: [], allow_package_managers: true }, packages: { pip: ["requests"], npm: ["typescript"], apt: ["git"] } },
+    });
+    assert.deepEqual((withPackages.config as { packages?: unknown }).packages, { apt: ["git"], cargo: [], gem: [], go: [], npm: ["typescript"], pip: ["requests"], type: "packages" });
+    // This test worker's camelfs backend has no container snapshots: a session on it is refused, never run without them.
+    await assert.rejects(
+      client.beta.sessions.create({ agent: agent.id, environment_id: withPackages.id }),
+      (err: unknown) => err instanceof Anthropic.APIError && err.status === 501 && /snapshots/.test(err.message),
+    );
     assert.match(await bad({ type: "cloud", networking: { type: "limited", allowed_hosts: ["https://example.com"] } }), /not a host name/);
     assert.match(await bad({ type: "cloud", networking: { type: "limited", allowed_hosts: ["93.184.216.34"] } }), /not a host name/);
     assert.match(await bad({ type: "cloud", networking: { type: "limited", allowed_hosts: ["example.com:8443"] } }), /not a host name/);
     const upd = await fetch(`${workerUrl}/anthropic/v1/environments/${narrow.id}`, {
       method: "POST",
       headers: { "x-api-key": tenantKey, "content-type": "application/json" },
-      body: JSON.stringify({ config: { type: "cloud", packages: { npm: ["express"] } } }),
+      body: JSON.stringify({ config: { type: "cloud", packages: { apt: ["libpq-dev"] } } }),
     });
     assert.equal(upd.status, 400);
 
@@ -1142,13 +1161,13 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     assert.equal((await client.beta.agents.retrieve(SRC_AGENT_V1.id, { version: 1 })).system, SRC_AGENT_V1.system);
     assert.deepEqual((await client.beta.environments.retrieve(SRC_ENV.id)).config, SRC_ENV.config);
     // The imported session runs under its environment's limited networking, and the recorded packages are reported
-    // and refuse new sessions (camelRun does not install them).
+    // and refuse new sessions (limited networking without allow_package_managers cannot install them).
     const importedState = (await (await fetch(`${workerUrl}/v2/agents/cma_${SRC_SESSION.id}`, { headers: { authorization: `Bearer ${tenantKey}` } })).json()) as { network?: unknown };
     assert.deepEqual(importedState.network, { allowedHosts: ["api.example.com"] });
     assert.ok(report.warnings.some((w) => w.includes(SRC_ENV.id) && /pip \(requests\)/.test(w) && /refused/.test(w)), JSON.stringify(report.warnings));
     await assert.rejects(
       client.beta.sessions.create({ agent: SRC_AGENT_V1.id, environment_id: SRC_ENV.id }),
-      (err: unknown) => err instanceof Anthropic.BadRequestError && /does not install environment packages/.test(err.message),
+      (err: unknown) => err instanceof Anthropic.BadRequestError && /allow_package_managers/.test(err.message),
     );
     const session = await client.beta.sessions.retrieve(SRC_SESSION.id);
     assert.equal(session.title, "Order 42");

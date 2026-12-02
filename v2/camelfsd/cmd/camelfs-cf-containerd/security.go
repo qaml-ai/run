@@ -53,6 +53,11 @@ func tenantFileOwner() cfcontainer.FileOwner {
 // program is executed directly: no launcher from the image runs before no_new_privs is set.
 // Start the command with startTenantCommand.
 func configureTenantCommand(cmd *exec.Cmd, home string, initEnv map[string]string) {
+	configureTenantCommandWith(cmd, home, currentEnv(), initEnv)
+}
+
+// configureTenantCommandWith is configureTenantCommand with an explicit environment manifest (nil: none).
+func configureTenantCommandWith(cmd *exec.Cmd, home string, env *envManifest, initEnv map[string]string) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if os.Geteuid() == 0 {
 		owner := tenantFileOwner()
@@ -60,15 +65,9 @@ func configureTenantCommand(cmd *exec.Cmd, home string, initEnv map[string]strin
 		// prevents the tenant from regaining them with setuid executables or file capabilities.
 		cmd.SysProcAttr.Credential = &syscall.Credential{Uid: owner.UID, Gid: owner.GID, Groups: []uint32{}}
 	}
-	tenantEnv := []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + home, "USER=node", "LOGNAME=node", "LANG=C.UTF-8"}
-	for k, v := range initEnv {
-		if k != "CAMELFS_DAEMON_TOKEN" {
-			tenantEnv = append(tenantEnv, k+"="+v)
-		}
-	}
 	// The daemon's own environment is never inherited. Loader variables such as LD_PRELOAD
 	// reach only the tenant program, which already runs with no_new_privs.
-	cmd.Env = tenantEnv
+	cmd.Env = tenantEnvironment(home, env, initEnv)
 }
 
 // startTenantCommand starts cmd with no_new_privs set before its first exec, in-process.
@@ -91,6 +90,9 @@ func startTenantCommand(cmd *exec.Cmd) error {
 	return <-errc
 }
 
+// daemonProtocol 5: environments (/env/install, /env/status, `envKey` in the mount response).
+const daemonProtocol = "5"
+
 func (d *daemonServer) handler(token string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -109,12 +111,14 @@ func (d *daemonServer) handler(token string) http.Handler {
 	mux.HandleFunc("POST /unmount", d.handleUnmount)
 	mux.HandleFunc("POST /pause", d.handlePause)
 	mux.HandleFunc("POST /resume", d.handleResume)
+	mux.HandleFunc("POST /env/install", d.handleEnvInstall)
+	mux.HandleFunc("GET /env/status", d.handleEnvStatus)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Camelfs-Daemon-Token")), []byte(token)) != 1 {
 			writeErr(w, http.StatusUnauthorized, "unauthorized", "daemon authentication required")
 			return
 		}
-		w.Header().Set("X-Camelfs-Daemon-Protocol", "4")
+		w.Header().Set("X-Camelfs-Daemon-Protocol", daemonProtocol)
 		mux.ServeHTTP(&countingResponseWriter{ResponseWriter: w, count: &d.controlResponseBytes}, r)
 	})
 }

@@ -179,8 +179,25 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     unaffected. Read-only is a mount option, so a read-only VM may boot on a warm-pool container; a VM is never
     reused or resumed (keep-warm) under another workspace or network policy. Delegated children inherit the parent's
     workspace policy, as they do its network policy.
+  - `sandbox: { packages?: { pip?, npm?, cargo?, go? }, setup?: (string | { command, cwd? })[], env?: Record<string,
+    string>, files?: { path, data }[] } | null` gives the agent's VMs an environment. It is built once per account,
+    definition, network policy and image, in a container of its own: every step runs **as the sandbox user (uid 1000,
+    `no_new_privs`), never as root**, into `/opt/camelrun/env`, which is on every command's `PATH` (pip into a venv,
+    `npm install -g` under the prefix, `cargo install`, `go install`; camelRun fetches rustup or the Go toolchain when
+    the image has none). Setup commands then run in order with `bash -e` (a nonzero exit fails the build) in a scratch
+    directory standing in for `/workspace`, which holds `files` and is not kept. The container is snapshotted, and every
+    VM of the agent boots from the snapshot. `env` (not secret) is set for the build and every command; `PATH`, `HOME`,
+    `CAMELFS_*` and the layout's variables are refused. There is no `apt`: system packages need root (`gem` is refused,
+    the image has no Ruby). Under a limited `network` packages need `packageManagers: true`. The upsert starts the build
+    (saving again retries a failed one, at most every 10 minutes) and answers `sandboxStatus`; `GET /v2/agents/:idOrKey` reports it too:
+    `{ envKey, state: pending | ready | failed, error?: { code, message, logTail }, snapshotBytes?, buildMs? }`. A
+    command waits up to 10 minutes for a pending build and fails with `409 environment_failed` (with the install log's
+    tail) on a failed one, or `503 environment_pending` after the wait: it never runs on the bare image. A VM is never
+    reused under another environment. A backend without container snapshots (a local daemon override) refuses it
+    (`501 environment_unsupported`). Limits: 500 packages per manager, 50 setup commands of up to 64 KiB, 100
+    variables, 100 files (768 KiB of base64), 1 MiB as JSON in all, a 12-minute install.
   - Sandbox policies are confirmed, never assumed. The agent's object, the lineage, the container and the daemon each
-    echo the `network` and `workspace` policy they applied; a missing or different echo (code from before the policy,
+    echo the `network`, `workspace` and `sandbox` environment they applied; a missing or different echo (code from before the policy,
     during a rollout) is refused with `503 sandbox_policy_unconfirmed`, before any command runs. An unrestricted,
     writable agent needs no echo.
   - `search: { provider?, fallback?: string[] }` (or `null`) picks `web_search`'s provider: `cloudflare-ceramic`,

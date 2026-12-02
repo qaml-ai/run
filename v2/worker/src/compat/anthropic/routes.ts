@@ -7,7 +7,8 @@
  * Mapping (details in v2/docs/compat/anthropic-managed-agents.md):
  *   agent (versioned)  → facade documents in TenantDO `compat_docs` ("cma.agent" + one "cma.agent_version" per version)
  *   environment        → facade document ("cma.env"); `limited` networking → the session agent's `network` policy
- *                        (sandbox egress, web_fetch, web_search); `packages` are refused (not installed)
+ *                        (sandbox egress, web_fetch, web_search); `packages` → the session agent's `sandbox`
+ *                        environment (pip, npm, cargo, go install once as uid 1000; apt only for image packages)
  *   session            → camelRun keyed agent `cma_<session id>` + facade document ("cma.session")
  *   user.message       → run (queue mode); custom tools → client tools parked on a pending input;
  *   always_ask tools   → `approvalRequired` gate; events are rebuilt from camelRun history, runs and inputs.
@@ -83,6 +84,7 @@ import {
   type PendingInput,
 } from "./mapping.ts";
 import { environmentWorkspace, sessionWorkspace } from "./workspace.ts";
+import { assertSystemPackagesInImage, normalizeSandboxEnvironment, type SandboxEnvironment } from "../../lib/sandbox-env.ts";
 
 export type InternalFetch = (req: Request, env: Env, ctx: ExecutionContext) => Response | Promise<Response>;
 
@@ -614,15 +616,28 @@ function normalizeEnvConfig(raw: unknown): Json {
   if (cfg.type !== "cloud") throw invalid("config.type must be 'cloud'");
   const networking = normalizeNetworking(cfg.networking);
   const packages = recordedPackages(cfg.packages);
-  const named = PACKAGE_MANAGERS.filter((k) => packages[k].length > 0);
-  if (named.length > 0) {
-    // Accepting them would start sessions without the packages the agent expects.
-    throw invalid(
-      `config.packages (${named.join(", ")}): camelRun does not install environment packages yet; ` +
-        "leave packages empty and install them from bash in the session",
-    );
-  }
+  // Validated as camelRun builds them (pip, npm, cargo, go; gem needs Ruby, which the image lacks); apt only for
+  // packages the image already has (camelRun never runs apt: it needs root).
+  environmentSandbox({ packages, networking });
   return { networking, packages, type: "cloud" };
+}
+
+/**
+ * The camelRun sandbox environment of an environment's `packages` (null: none). Its packages install once, as the
+ * sandbox user, and every session's VM boots from the snapshot. Under `limited` networking the install needs
+ * `allow_package_managers`, as at Anthropic.
+ */
+function environmentSandbox(cfg: Json): SandboxEnvironment | null {
+  const packages = recordedPackages(cfg.packages);
+  if (packages.apt.length > 0) assertSystemPackagesInImage(packages.apt, "config.packages.apt");
+  const sandbox = normalizeSandboxEnvironment({
+    packages: { pip: packages.pip, npm: packages.npm, cargo: packages.cargo, go: packages.go, gem: packages.gem },
+  }, "config");
+  const net = (cfg.networking ?? {}) as Json;
+  if (sandbox && net.type === "limited" && !net.allow_package_managers) {
+    throw invalid("config.packages under limited networking needs networking.allow_package_managers: true (the install reaches only the package-manager hosts)");
+  }
+  return sandbox;
 }
 
 const PACKAGE_MANAGERS = ["apt", "cargo", "gem", "go", "npm", "pip"] as const;
@@ -1939,10 +1954,12 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     // config is kept.
     const network = sessionNetwork(env, snapshot);
     const workspace = sessionWorkspace(env);
+    const sandbox = environmentSandbox(((env.config ?? {}) as Json));
     const config = {
       ...camelConfigFor(snapshot, { model: await modelRoute(cma, authorized) }),
       ...(network ? { network } : {}),
       ...(workspace ? { workspace } : {}),
+      ...(sandbox ? { sandbox } : {}),
     };
     const now = new Date().toISOString();
     const doc: SessionDoc = {
@@ -2230,7 +2247,19 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
         const network = envDoc
           ? sessionNetwork(envDoc.environment as Json, session.agent as Json, { imported: true })
           : NO_NETWORK;
-        const config: AgentUpsertInput = { ...camelConfigFor(session.agent as Json, { model: await modelRoute(cma) }), ...(network ? { network } : {}) };
+        // Its environment's packages install as for a new session. Packages camelRun cannot install are reported on the
+        // environment (needs_action, refusing new sessions); the imported transcript is still copied without them.
+        let sandbox: SandboxEnvironment | null = null;
+        try {
+          sandbox = envDoc ? environmentSandbox(((envDoc.environment as Json).config ?? {}) as Json) : null;
+        } catch {
+          sandbox = null;
+        }
+        const config: AgentUpsertInput = {
+          ...camelConfigFor(session.agent as Json, { model: await modelRoute(cma) }),
+          ...(network ? { network } : {}),
+          ...(sandbox ? { sandbox } : {}),
+        };
         // copy_files: the session's outputs go into a workspace repo made for it, given to its agent below.
         const written: Array<{ path: string; error?: string }> = [];
         if (files.length > 0) {

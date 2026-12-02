@@ -273,7 +273,8 @@ describe("Claude Managed Agents import report", () => {
     assert.equal(env.status, "needs_action");
     assert.match(env.reason, /pip \(pandas\)/);
     assert.ok(!env.changes?.some((c) => /not enforced/.test(c)));
-    assert.match(env.reason, /new sessions on it are refused until they are removed/);
+    // Limited networking without allow_package_managers cannot install them: new sessions are refused until it changes.
+    assert.match(env.reason, /allow_package_managers: true; new sessions on it are refused until they change/);
   });
 
   it("leaves no category the importer skips without a warning and a note", async () => {

@@ -105,6 +105,7 @@ export interface CamelFsVmInfo {
   /** The sandbox policy the VM runs under, as the lineage DO applied it (absent from code before policies). */
   networkKey?: string;
   accessKey?: string;
+  envKey?: string;
   /** How long the lineage DO spent on the call (its own clock): the caller's wait minus this is the RPC hop. */
   serverMs?: number;
 }
@@ -125,6 +126,8 @@ export interface CamelFsVmExecRequest {
    * another policy answers 410 `vm_stopped`, so the caller boots one under its own policy instead of reusing it.
    */
   accessKey?: string;
+  /** `sandboxEnvKey` of the environment the caller runs under ("" or absent: bare image); another answers 410 `vm_stopped`. */
+  envKey?: string;
   commit?: {
     author?: string;
     message?: string;
@@ -575,8 +578,13 @@ export class CamelFsClient {
     network?: NetworkPolicy;
     /** Read-only workspace or read-only paths, enforced by the container's mounts; absent: writable. */
     access?: WorkspaceAccess;
+    /** The ready environment to boot from (its snapshot); absent: the bare image. */
+    environment?: { envKey: string; snapshotId: string };
   }): Promise<CamelFsVmInfo> {
     if (req.network) this.assertCanLimitNetwork();
+    if (req.environment && (!this.nativeCloudflare || this.env.CAMELFS_CONTAINER_URL)) {
+      throw new ApiError(501, "environment_unsupported", "This camelfs backend cannot boot a VM from an environment's snapshot");
+    }
     if (isRestricted(req.access) && !this.nativeCloudflare) {
       throw new ApiError(
         501,

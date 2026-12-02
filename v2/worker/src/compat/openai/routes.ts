@@ -20,6 +20,8 @@ import { getTenantStub } from "../../tenant-do.ts";
 import { extractApiError, type AgentUpsertInput, type AuthContext, type Env, type RunFile, type RunRecord } from "../../types.ts";
 import { attachImages, checkImage, fetchImageUrl, MAX_IMAGE_BYTES, type StoredImage } from "../anthropic/content.ts";
 import { CompatError } from "../anthropic/errors.ts";
+import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "../../camelfs/environments.ts";
+import type { SandboxEnvStatus } from "../../lib/sandbox-env.ts";
 import type { DirectHandlers } from "../anthropic/routes.ts";
 import { errorResponse, invalid, notFound, OpenAICompatError, typeForStatus, unsupported } from "./errors.ts";
 import { importFromOpenAI } from "./importer.ts";
@@ -28,6 +30,8 @@ import {
   buildTrace,
   camelAgentBody,
   camelModel,
+  environmentNetworkPolicy,
+  environmentSandbox,
   defaultConfig,
   environmentInfo,
   ItemBuilder,
@@ -425,6 +429,19 @@ async function withImageUrls(ctx: Ctx, messages: HistoryMessage[]): Promise<Hist
     m.content = { ...m.content, imageUrls: urls };
   }
   return messages;
+}
+
+/**
+ * The build state of an environment's packages and setup commands (null: it has none, or none for this image yet).
+ * `start` begins the build (and retries a failed one).
+ */
+async function environmentBuild(ctx: Ctx, env: EnvironmentResource, opts: { start?: boolean } = {}): Promise<SandboxEnvStatus | null> {
+  const sandbox = environmentSandbox(env);
+  if (!sandbox) return null;
+  const network = environmentNetworkPolicy(env);
+  return opts.start
+    ? ensureSandboxEnvironment(ctx.env, ctx.auth.tenantId, sandbox, network, { retry: true })
+    : sandboxEnvironmentStatus(ctx.env, ctx.auth.tenantId, sandbox, network);
 }
 
 // ---- Sessions ----
@@ -1298,11 +1315,13 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
     }
     const resource = normalizeHostedEnvironment(env, randomId("env", 12), "environment");
     await docPut(ctx, KIND_ENV, String(resource.id), { environment: resource });
-    return json(environmentInfo(resource));
+    // Packages and setup commands build once, now: the environment is `pending` until then.
+    return json(environmentInfo(resource, await environmentBuild(ctx, resource, { start: true })));
   }));
   app.get("/agents/environments", h(async (ctx, c) => {
     const page = await docList(ctx, KIND_ENV, listQuery(c));
-    return json(listOf(page.docs.map((d) => environmentInfo(d.environment as EnvironmentResource)), page.hasMore));
+    const infos = await Promise.all(page.docs.map(async (d) => environmentInfo(d.environment as EnvironmentResource, await environmentBuild(ctx, d.environment as EnvironmentResource))));
+    return json(listOf(infos, page.hasMore));
   }));
   app.all("/agents/environments/templates/*", h(async () => {
     throw unsupported("Environment templates");
@@ -1316,7 +1335,7 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
   app.get("/agents/environments/:id", h(async (ctx, c) => {
     const doc = await docGet(ctx, KIND_ENV, param(c, "id"));
     if (!doc) throw notFound("environment", param(c, "id"));
-    return json(environmentInfo(doc.environment as EnvironmentResource));
+    return json(environmentInfo(doc.environment as EnvironmentResource, await environmentBuild(ctx, doc.environment as EnvironmentResource)));
   }));
 
   // -- Sessions --

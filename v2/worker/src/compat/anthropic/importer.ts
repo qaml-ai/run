@@ -22,6 +22,7 @@ import { fetchWithoutRedirects } from "../../lib/no-redirect.ts";
 import { CompatError, invalid } from "./errors.ts";
 import { DOCS, fileNextStep, ReportBuilder, type ImportReport, type ReportItem, type ToolDifference } from "./import-report.ts";
 import { normalizeMcpServers, normalizeSkills, normalizeTools, sessionAgentSnapshot, TOOLSET_TYPE, UNSUPPORTED_TOOL_OPTIONS, type Json } from "./mapping.ts";
+import { assertSystemPackagesInImage, normalizeSandboxEnvironment } from "../../lib/sandbox-env.ts";
 
 export type { ImportReport } from "./import-report.ts";
 
@@ -720,15 +721,33 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
     legacy.environments.imported.push(id);
     if (named.length > 0) {
       const list = named.map((k) => `${k} (${(packages[k] as unknown[]).slice(0, 10).map(String).join(", ")})`).join("; ");
-      rb.item({
-        kind: "environment",
-        id,
-        status: "needs_action",
-        reason: `imported, but its packages are not installed in camelRun containers: ${list}; new sessions on it are refused until they are removed`,
-        changes,
-        next_step: "Remove packages from the environment (POST /v1/environments/:id), then install them from the session (bash: the same install commands) or add the install command to the agent's system prompt",
-        docs: DOCS.packages,
-      });
+      // The packages camelRun can install (pip, npm, cargo, go; apt only when the image already has them) install once,
+      // as the sandbox user, when its first session starts. The rest refuse new sessions until they are removed.
+      let refusal: string | null = null;
+      try {
+        const str = (k: string) => (Array.isArray(packages[k]) ? (packages[k] as unknown[]).filter((p): p is string => typeof p === "string") : []);
+        if (str("apt").length) assertSystemPackagesInImage(str("apt"), "packages.apt");
+        normalizeSandboxEnvironment({ packages: { pip: str("pip"), npm: str("npm"), cargo: str("cargo"), go: str("go"), gem: str("gem") } }, "config");
+        if (net?.type === "limited" && !net.allow_package_managers) {
+          throw new Error("packages under limited networking need networking.allow_package_managers: true");
+        }
+      } catch (err) {
+        refusal = (err as Error).message;
+      }
+      if (refusal) {
+        rb.item({
+          kind: "environment",
+          id,
+          status: "needs_action",
+          reason: `imported, but camelRun cannot install its packages (${list}): ${refusal.slice(0, 500)}; new sessions on it are refused until they change`,
+          changes,
+          next_step: "Change the environment's packages (POST /v1/environments/:id): pip, npm, cargo and go install as the sandbox user; apt only for packages the image already has",
+          docs: DOCS.packages,
+        });
+      } else {
+        changes.push(`packages (${list}) install once, as the sandbox user, when the first session starts`);
+        rb.item({ kind: "environment", id, status: "imported", reason: "imported", changes });
+      }
     } else {
       rb.item({ kind: "environment", id, status: "imported", reason: "imported", changes });
     }

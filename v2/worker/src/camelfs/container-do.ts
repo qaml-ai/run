@@ -4,6 +4,7 @@ import { EXEC_OUTPUT_LIMITS, readResponseTextBounded, ResponseTooLargeError } fr
 import { containerKeyForVm, decodeVmLineage, getObject, poolContainerKey, randomHex16, vmPoolSlot } from "./objects.ts";
 import { hostMatches, sandboxAllowedHosts, sandboxNetworkKey, type NetworkPolicy } from "../lib/network-policy.ts";
 import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
+import type { SandboxEnvironment, SandboxEnvStatus } from "../lib/sandbox-env.ts";
 
 declare global {
   namespace Cloudflare {
@@ -16,9 +17,43 @@ const BLOB_HOST = "camelfs.internal";
 const NETWORK_KEY = "egress-allowed-hosts-v1";
 /** The egress the running container was started with ("" unrestricted, `limited:<hosts>`). */
 const STARTED_EGRESS_KEY = "egress-started-v1";
+/** The environment a VM's container boots from ({ envKey, snapshotId }), fixed by `initializeLineage`; absent: bare image. */
+const ENV_BIND_KEY = "env-bound-v1";
+/** An environment holder's row (`environmentEnsure`): one per (account, environment). */
+const ENV_HOLDER_KEY = "env-holder-v1";
+/** The install's own deadline inside the daemon, and the build's (an alarm handler runs at most 15 minutes). */
+const ENV_INSTALL_TIMEOUT_S = 12 * 60;
+const ENV_BUILD_DEADLINE_MS = 13 * 60_000;
+/** A pending build that has not finished in this long is started again (its alarm was lost). */
+const ENV_BUILD_STALE_MS = 16 * 60_000;
+/** A failed build is retried on request (saving the agent) at most this often: sessions on a broken one must not rebuild it each time. */
+const ENV_RETRY_MIN_MS = 10 * 60_000;
+
+/** A VM's environment: the key it was built under and the snapshot it boots from. */
+export interface VmEnvironment { envKey: string; snapshotId: string }
+
+interface EnvHolderRow {
+  tenantId: string;
+  envKey: string;
+  spec: SandboxEnvironment;
+  network: NetworkPolicy | null;
+  /** The image and daemon protocol the snapshot was made with: another image (a deploy) needs a new build. */
+  scope: string;
+  state: SandboxEnvStatus["state"];
+  snapshot?: { id: string; size: number };
+  error?: SandboxEnvStatus["error"];
+  updatedAt: number;
+  buildStartedAt?: number;
+  buildMs?: number;
+}
+
+/** The holder of (tenant, environment): a CamelfsContainerDO that builds the snapshot in its own container. */
+export function environmentHolderName(tenantId: string, envKey: string): string {
+  return `env:${tenantId}:${envKey}`;
+}
 const BLOB_HEADERS = { "Cache-Control": "private, no-store" };
-/** 4: the daemon mounts read-only workspaces (readOnly / readOnlyPaths). The Worker replaces a container on an older daemon. */
-const DAEMON_PROTOCOL = 4;
+/** 4: read-only workspaces; 5: environments (/env/install, `envKey` in the mount). The Worker replaces a container on another daemon. */
+const DAEMON_PROTOCOL = 5;
 
 /** Only the platform's outbound binding supplies props; HTTP callers cannot select a DO. */
 export class CamelfsBlobGateway extends WorkerEntrypoint<Env, { containerId: string }> {
@@ -217,7 +252,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
    * container's whole life (every start reads it); a pooled container was started with open egress, so it never takes
    * a limited VM.
    */
-  async initializeLineage(vmId: string, network?: NetworkPolicy | null): Promise<{ egressKey: string }> {
+  async initializeLineage(vmId: string, network?: NetworkPolicy | null, environment?: VmEnvironment | null): Promise<{ egressKey: string; envKey: string }> {
     const ns = this.env.CAMELFS_CONTAINER_DO;
     const lineage = decodeVmLineage(vmId);
     if (!lineage || !ns || !this.ctx.id.equals(ns.idFromName(containerKeyForVm(vmId)))) {
@@ -231,6 +266,13 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     if (hosts && vmPoolSlot(vmId)) {
       throw new ApiError(409, "pool_slot_network", "A warm-pool container starts with open egress; a limited-network VM boots its own");
     }
+    if (environment && vmPoolSlot(vmId)) {
+      throw new ApiError(409, "pool_slot_environment", "A warm-pool container runs the bare image; an environment's VM boots from its snapshot");
+    }
+    const boundEnv = await this.ctx.storage.get<VmEnvironment>(ENV_BIND_KEY);
+    if (bound && (boundEnv?.envKey ?? "") !== (environment?.envKey ?? "")) {
+      throw new ApiError(409, "vm_environment_changed", "A VM's environment cannot change; boot a new VM");
+    }
     if (!bound && vmPoolSlot(vmId) && (await this.ctx.storage.get<string>(POOL_STATE_KEY)) !== "ready") {
       throw new ApiError(409, "pool_slot_not_ready", "This warm-pool container was not started by the pool");
     }
@@ -241,9 +283,12 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       throw new ApiError(409, "vm_network_changed", "A VM's network policy cannot change; boot a new VM");
     }
     if (!previous) await this.ctx.storage.put("blob-lineage-v1", lineage);
-    if (!bound) await this.ctx.storage.put({ "bound-vm-v1": vmId, [POOL_STATE_KEY]: "claimed", [NETWORK_KEY]: hosts });
-    // The egress this container will start with, echoed so the caller can confirm it (lib/sandbox-policy.ts).
-    return { egressKey: keyOf(await this.allowedHosts()) };
+    if (!bound) {
+      await this.ctx.storage.put({ "bound-vm-v1": vmId, [POOL_STATE_KEY]: "claimed", [NETWORK_KEY]: hosts, ...(environment ? { [ENV_BIND_KEY]: environment } : {}) });
+    }
+    // The egress and environment this container will start with, echoed so the caller can confirm them (lib/sandbox-policy.ts).
+    const env = await this.ctx.storage.get<VmEnvironment>(ENV_BIND_KEY);
+    return { egressKey: keyOf(await this.allowedHosts()), envKey: env?.envKey ?? "" };
   }
 
   /**
@@ -253,8 +298,9 @@ export class CamelfsContainerDO extends DurableObject<Env> {
    * starts, so a limited VM's container never runs with open egress. Under the local daemon override (tests) it only
    * binds. A failed start destroys the container (`startContainer`).
    */
-  async prestart(vmId: string, network?: NetworkPolicy | null): Promise<{
+  async prestart(vmId: string, network?: NetworkPolicy | null, environment?: VmEnvironment | null): Promise<{
     egressKey: string;
+    envKey: string;
     coldStarted: boolean;
     bootMs: number;
     execReadyMs: number;
@@ -263,13 +309,13 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     initMs: number;
   }> {
     const enteredAt = Date.now();
-    const { egressKey } = await this.initializeLineage(vmId, network);
+    const { egressKey, envKey } = await this.initializeLineage(vmId, network, environment);
     const initMs = Date.now() - enteredAt;
-    if (this.env.CAMELFS_CONTAINER_URL) return { egressKey, coldStarted: false, bootMs: 0, execReadyMs: 0, enteredAt, initMs };
+    if (this.env.CAMELFS_CONTAINER_URL) return { egressKey, envKey, coldStarted: false, bootMs: 0, execReadyMs: 0, enteredAt, initMs };
     await this.armOrphanAlarm();
     const { coldStarted, bootMs, execReadyMs } = await this.ensureStarted();
     await this.armOrphanAlarm();
-    return { egressKey, coldStarted, bootMs, execReadyMs, enteredAt, initMs };
+    return { egressKey, envKey, coldStarted, bootMs, execReadyMs, enteredAt, initMs };
   }
 
   /** The hosts this VM's sandbox may reach, or null for unrestricted egress. */
@@ -533,15 +579,18 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       await this.ctx.storage.delete("daemon-protocol");
       controlToken = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, "0")).join("");
       await this.ctx.storage.put("daemon-control-token-v1", controlToken);
-      const images = (container as unknown as { images?: Record<string, string> }).images;
-      const imageRef = images?.camelfs ?? (images ? Object.values(images)[0] : undefined);
+      const imageRef = this.imageRef();
       const startOpts: Record<string, unknown> = {
         // Limited egress: nothing leaves but what an intercept handles (no other protocol, no raw IP, and DNS answers
         // only intercepted names).
         enableInternet: allowedHosts === null,
         env: { CAMELFS_DAEMON_TOKEN: controlToken },
       };
-      if (imageRef) {
+      const environment = await this.ctx.storage.get<VmEnvironment>(ENV_BIND_KEY);
+      if (environment) {
+        // An environment's VM boots from its snapshot, never from the bare image (the platform takes one or the other).
+        startOpts.containerSnapshot = { id: environment.snapshotId };
+      } else if (imageRef) {
         startOpts.image = imageRef;
       }
       const instanceType = this.env.CAMELFS_CONTAINER_INSTANCE || "standard-1";
@@ -561,6 +610,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
           event: "camelfs_container_start",
           vmId: this.ctx.id.name ?? null,
           instance: instanceType,
+          ...(environment ? { envKey: environment.envKey, fromSnapshot: true } : {}),
           bootMs,
           execReadyMs,
           healthzMs: bootMs - execReadyMs,
@@ -582,6 +632,12 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       }
     }
     return { container, controlToken: controlToken!, coldStarted: false, bootMs: 0, execReadyMs: 0 };
+  }
+
+  /** The image this deployment starts (the `camelfs` image), or undefined when the binding names none. */
+  private imageRef(): string | undefined {
+    const images = (this.ctx.container as unknown as { images?: Record<string, string> } | undefined)?.images;
+    return images?.camelfs ?? (images ? Object.values(images)[0] : undefined);
   }
 
   private async waitForDaemon(container: Container, t0: number, controlToken: string, probe: EgressCaProbe | null): Promise<number> {
@@ -700,7 +756,9 @@ export class CamelfsContainerDO extends DurableObject<Env> {
    */
   async alarm(): Promise<void> {
     this.orphanAlarmAt = null;
-    if ((await this.ctx.storage.get(ROLE_KEY)) === "pool") return this.poolAlarm();
+    const role = await this.ctx.storage.get(ROLE_KEY);
+    if (role === "pool") return this.poolAlarm();
+    if (role === "environment" && (await this.environmentAlarm())) return;
     const container = this.ctx.container;
     if (!container?.running) return;
     console.warn(
@@ -716,6 +774,156 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       console.error("camelfs container: orphan destroy failed; retrying", err);
       await this.ctx.storage.setAlarm(Date.now() + CONTAINER_ORPHAN_DESTROY_RETRY_MS);
       this.orphanAlarmAt = Date.now() + CONTAINER_ORPHAN_DESTROY_RETRY_MS;
+    }
+  }
+
+  // ---- Environments: one holder per (account, environment) builds and keeps its snapshot ----
+
+  private envBuilding = false;
+
+  private assertHolder(tenantId: string, envKey: string): void {
+    const ns = this.env.CAMELFS_CONTAINER_DO;
+    if (!ns || !/^env-[0-9a-f]{32}$/.test(envKey) || !this.ctx.id.equals(ns.idFromName(environmentHolderName(tenantId, envKey)))) {
+      throw new ApiError(400, "invalid_environment", "Environment identity does not match this holder");
+    }
+  }
+
+  private envScope(): string {
+    return `${this.imageRef() ?? "unnamed-image"}|daemon-${DAEMON_PROTOCOL}`;
+  }
+
+  private static envStatus(row: EnvHolderRow): SandboxEnvStatus & { snapshotId?: string } {
+    return {
+      envKey: row.envKey,
+      state: row.state,
+      updatedAt: row.updatedAt,
+      ...(row.error ? { error: row.error } : {}),
+      ...(row.state === "ready" && row.snapshot ? { snapshotBytes: row.snapshot.size, snapshotId: row.snapshot.id } : {}),
+      ...(row.buildMs !== undefined ? { buildMs: row.buildMs } : {}),
+    };
+  }
+
+  /**
+   * Returns the environment's state and starts its build when there is none for this image yet (a new environment, a
+   * deploy of another image or daemon protocol), when `retry` asks again after a failure, or when a pending build was
+   * lost. Only the trusted Worker calls it, with the tenant it authenticated.
+   */
+  async environmentEnsure(input: {
+    tenantId: string;
+    envKey: string;
+    spec: SandboxEnvironment;
+    network: NetworkPolicy | null;
+    retry?: boolean;
+  }): Promise<SandboxEnvStatus & { snapshotId?: string }> {
+    this.assertHolder(input.tenantId, input.envKey);
+    if (this.env.CAMELFS_CONTAINER_URL || !this.ctx.container) {
+      throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
+    }
+    await this.ctx.storage.put(ROLE_KEY, "environment");
+    const scope = this.envScope();
+    let row = await this.ctx.storage.get<EnvHolderRow>(ENV_HOLDER_KEY);
+    const now = Date.now();
+    const stale = row?.state === "pending" && !this.envBuilding && now - (row.buildStartedAt ?? row.updatedAt) > ENV_BUILD_STALE_MS;
+    const retry = row?.state === "failed" && input.retry && now - row.updatedAt >= ENV_RETRY_MIN_MS;
+    if (!row || row.scope !== scope || retry || stale) {
+      row = { tenantId: input.tenantId, envKey: input.envKey, spec: input.spec, network: input.network, scope, state: "pending", updatedAt: now };
+      await this.ctx.storage.put(ENV_HOLDER_KEY, row);
+      await this.ctx.storage.setAlarm(now + 10);
+      this.orphanAlarmAt = null;
+      console.log(JSON.stringify({ event: "camelfs_env_build_queued", envKey: input.envKey, scope }));
+    }
+    return CamelfsContainerDO.envStatus(row);
+  }
+
+  async environmentStatus(tenantId: string, envKey: string): Promise<(SandboxEnvStatus & { snapshotId?: string }) | null> {
+    this.assertHolder(tenantId, envKey);
+    const row = await this.ctx.storage.get<EnvHolderRow>(ENV_HOLDER_KEY);
+    return row && row.scope === this.envScope() ? CamelfsContainerDO.envStatus(row) : null;
+  }
+
+  /**
+   * A VM could not start from this environment's snapshot (expired after 30 days without a restore, or gone): build it
+   * again. The boot that failed reports its error; nothing boots the bare image instead.
+   */
+  async environmentRestoreFailed(tenantId: string, envKey: string, snapshotId: string, error: string): Promise<void> {
+    this.assertHolder(tenantId, envKey);
+    const row = await this.ctx.storage.get<EnvHolderRow>(ENV_HOLDER_KEY);
+    if (!row || row.snapshot?.id !== snapshotId) return;
+    console.warn(JSON.stringify({ event: "camelfs_env_restore_failed", envKey, error: error.slice(0, 300) }));
+    await this.ctx.storage.put(ENV_HOLDER_KEY, { ...row, state: "pending", snapshot: undefined, updatedAt: Date.now() } satisfies EnvHolderRow);
+    await this.ctx.storage.setAlarm(Date.now() + 10);
+    this.orphanAlarmAt = null;
+  }
+
+  /** The holder's alarm: build a pending environment, else destroy a container the build left running. */
+  private async environmentAlarm(): Promise<boolean> {
+    const row = await this.ctx.storage.get<EnvHolderRow>(ENV_HOLDER_KEY);
+    if (!row || this.envBuilding) return this.envBuilding;
+    if (row.state !== "pending") return false;
+    this.envBuilding = true;
+    try {
+      await this.buildEnvironment(row);
+    } finally {
+      this.envBuilding = false;
+    }
+    return true;
+  }
+
+  private async buildEnvironment(row: EnvHolderRow): Promise<void> {
+    const t0 = Date.now();
+    await this.ctx.storage.put(ENV_HOLDER_KEY, { ...row, buildStartedAt: t0 } satisfies EnvHolderRow);
+    const finish = async (update: Partial<EnvHolderRow>) => {
+      const current = await this.ctx.storage.get<EnvHolderRow>(ENV_HOLDER_KEY);
+      // A newer build (another image) replaced this one meanwhile: keep its row.
+      if (!current || current.scope !== row.scope || current.envKey !== row.envKey) return;
+      await this.ctx.storage.put(ENV_HOLDER_KEY, { ...current, ...update, updatedAt: Date.now(), buildMs: Date.now() - t0 } satisfies EnvHolderRow);
+    };
+    const fail = (code: string, message: string, logTail?: string) =>
+      finish({ state: "failed", snapshot: undefined, error: { code, message: message.slice(0, 2000), ...(logTail ? { logTail: logTail.slice(-8192) } : {}) } });
+    try {
+      // The build runs under the agent's own network policy (with the package-manager hosts when it installs packages).
+      await this.ctx.storage.put(NETWORK_KEY, row.network ? sandboxAllowedHosts(row.network) : null);
+      const install = await this.proxy("/env/install", "POST", JSON.stringify({
+        envKey: row.envKey,
+        packages: row.spec.packages ?? {},
+        setup: row.spec.setup ?? [],
+        files: row.spec.files ?? [],
+        env: row.spec.env ?? {},
+        shellEnv: row.network ? LIMITED_EGRESS_SHELL_ENV : {},
+        timeoutS: ENV_INSTALL_TIMEOUT_S,
+      }), 60_000);
+      if (install.status !== 202) {
+        await fail("environment_build_failed", `The sandbox refused the environment build (HTTP ${install.status}): ${install.text.slice(0, 500)}`);
+        return;
+      }
+      let status: { state: string; error?: string; logTail?: string; exitCode?: number; step?: string } = { state: "running" };
+      while (status.state === "running") {
+        if (Date.now() - t0 > ENV_BUILD_DEADLINE_MS) {
+          await fail("environment_build_timeout", `The environment build did not finish within ${Math.round(ENV_BUILD_DEADLINE_MS / 60_000)} minutes (at: ${status.step ?? "start"})`, status.logTail);
+          return;
+        }
+        await new Promise((r) => setTimeout(r, 2_000));
+        const res = await this.proxy("/env/status", "GET", undefined, 30_000);
+        if (res.status !== 200) throw new Error(`/env/status answered ${res.status}`);
+        status = JSON.parse(res.text) as typeof status;
+      }
+      if (status.state !== "ready") {
+        await fail("environment_build_failed", status.error ?? `The environment build ended ${status.state}`, status.logTail);
+        return;
+      }
+      const snapshotter = this.ctx.container as unknown as { snapshotContainer?: (o?: { name?: string }) => Promise<{ id: string; size: number }> };
+      if (!snapshotter?.snapshotContainer) {
+        await fail("environment_snapshot_unavailable", "This runtime cannot snapshot containers (snapshotContainer)");
+        return;
+      }
+      const snap = await snapshotter.snapshotContainer({ name: row.envKey });
+      await finish({ state: "ready", snapshot: { id: snap.id, size: snap.size }, error: undefined });
+      console.log(JSON.stringify({ event: "camelfs_env_build_ready", envKey: row.envKey, buildMs: Date.now() - t0, snapshotBytes: snap.size }));
+    } catch (err) {
+      await fail("environment_build_error", err instanceof Error ? err.message : String(err));
+    } finally {
+      await this.destroyContainer().catch((err) => console.error("camelfs env build: destroy failed", err));
+      await this.ctx.storage.delete(NETWORK_KEY);
     }
   }
 
@@ -868,17 +1076,23 @@ export async function prestartContainer(
   env: Env,
   vmId: string,
   network: NetworkPolicy | null,
+  environment?: VmEnvironment | null,
 ): Promise<{ coldStarted: boolean; bootMs: number; execReadyMs: number; hopMs: number; initMs: number } | null> {
   const ns = env.CAMELFS_CONTAINER_DO;
   if (network && (env.CAMELFS_CONTAINER_URL || !ns)) {
     throw new ApiError(501, "network_policy_unsupported", "This camelfs deployment cannot limit a VM's network");
   }
+  if (environment && (env.CAMELFS_CONTAINER_URL || !ns)) {
+    throw new ApiError(501, "environment_unsupported", "This camelfs deployment cannot boot a VM from an environment's snapshot");
+  }
   if (!ns) return null;
   const calledAt = Date.now();
-  const started = await ns.get(ns.idFromName(containerKeyForVm(vmId))).prestart(vmId, network);
-  assertSandboxPolicyConfirmed("the workspace container", { networkKey: sandboxNetworkKey(network), accessKey: "" }, {
+  const started = await ns.get(ns.idFromName(containerKeyForVm(vmId))).prestart(vmId, network, environment ?? null);
+  // A container DO from before environments ignores the environment and echoes none: refused, never the bare image.
+  assertSandboxPolicyConfirmed("the workspace container", { networkKey: sandboxNetworkKey(network), accessKey: "", ...(environment ? { envKey: environment.envKey } : {}) }, {
     networkKey: (started as { egressKey?: string } | undefined)?.egressKey,
     accessKey: "",
+    envKey: (started as { envKey?: string } | undefined)?.envKey,
   });
   return {
     coldStarted: started.coldStarted,

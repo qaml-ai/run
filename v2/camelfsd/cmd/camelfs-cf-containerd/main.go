@@ -380,10 +380,12 @@ type daemonServer struct {
 	sessions              map[string]*vmSession
 	mounting              map[string]struct{}
 	httpCli               *http.Client
+	env                   envBuilder
 }
 
 func newDaemonServer(rootDir string) *daemonServer {
 	return &daemonServer{
+		env:      envBuilder{paths: defaultEnvPaths},
 		rootDir:  rootDir,
 		sessions: make(map[string]*vmSession),
 		mounting: make(map[string]struct{}),
@@ -577,6 +579,14 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 	writeMountResponse(w, sess)
 }
 
+// mountedEnvKey is the environment this container was restored with ("" for the bare image).
+func mountedEnvKey() string {
+	if m := currentEnv(); m != nil {
+		return m.EnvKey
+	}
+	return ""
+}
+
 func writeMountResponse(w http.ResponseWriter, sess *vmSession) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
@@ -584,6 +594,7 @@ func writeMountResponse(w http.ResponseWriter, sess *vmSession) {
 		"mountDir": sess.mountDir,
 		"fsMode":   sess.fuse.ModeName(),
 		"access":   sess.fuse.Access(),
+		"envKey":   mountedEnvKey(),
 		"stats":    sess.fuse.Server.Stats(),
 	})
 }
@@ -975,6 +986,11 @@ func main() {
 	if err := hardenDaemon(); err != nil {
 		log.Fatalf("daemon isolation: %v", err)
 	}
+	manifest, err := loadEnvManifest(defaultEnvPaths.Manifest)
+	if err != nil {
+		log.Fatalf("environment: %v", err)
+	}
+	setActiveEnv(manifest)
 	controlToken := os.Getenv("CAMELFS_DAEMON_TOKEN")
 	if len(controlToken) < 32 {
 		log.Fatal("CAMELFS_DAEMON_TOKEN must contain at least 32 bytes")

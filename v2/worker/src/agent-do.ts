@@ -76,6 +76,7 @@ import {
 } from "./webhooks.ts";
 import { executeAgentWorkflow, type WorkflowExecutionSummary } from "./workflows.ts";
 import { isRestricted, normalizeWorkspaceAccess } from "./lib/workspace-access.ts";
+import { assertEnvironmentNetwork } from "./lib/sandbox-env.ts";
 import { SANDBOX_POLICY_VERSION } from "./lib/sandbox-policy.ts";
 
 export { computeNextScheduleDue } from "./schedules.ts";
@@ -2979,7 +2980,9 @@ export class AgentDO extends DurableObject<Env> {
   // ---- Native Durable Object RPC Methods ----
 
   async initAgent(
-    incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "workspace">> & {
+    incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "workspace" | "sandbox">> & {
+      /** `null` returns to the bare image. */
+      sandbox?: AgentConfig["sandbox"] | null;
       builtinTools?: string[] | null;
       network?: AgentConfig["network"] | null;
       browser?: AgentConfig["browser"] | null;
@@ -3083,9 +3086,17 @@ export class AgentDO extends DurableObject<Env> {
           : existing?.workspace;
         return isRestricted(workspace) ? { workspace } : {};
       })(),
+      ...(() => {
+        // Normalized by the Worker (normalizeSandboxEnvironment); stored as given.
+        const sandbox = incoming.sandbox !== undefined ? incoming.sandbox : existing?.sandbox;
+        return sandbox ? { sandbox } : {};
+      })(),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
     };
+    // An environment that installs packages under a limited network needs the package-manager hosts (as Claude
+    // Managed Agents requires allow_package_managers): the build runs under the agent's network policy.
+    assertEnvironmentNetwork(merged.sandbox, merged.network);
     if (merged.network && merged.builtins.includes("browser") && (!merged.builtinTools || merged.builtinTools.some((t) => t.startsWith("browser")))) {
       // A browser loads pages, scripts and subresources from any host and can be the account's own (cdp); checking
       // the navigation URL would not keep it to the allowed hosts. Refused rather than enforced in part.
@@ -3450,6 +3461,7 @@ export class AgentDO extends DurableObject<Env> {
       ...(cfg.browser ? { browser: cfg.browser } : {}),
       ...(cfg.search ? { search: cfg.search } : {}),
       ...(isRestricted(cfg.workspace) ? { workspace: cfg.workspace } : {}),
+      ...(cfg.sandbox ? { sandbox: cfg.sandbox } : {}),
       status: this.activeRunId ? "running" : "idle",
       activeRunId: this.activeRunId,
       messageCount,
