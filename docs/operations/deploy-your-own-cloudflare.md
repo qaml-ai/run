@@ -380,9 +380,10 @@ It needs `CAMELFS_BACKEND` = `cloudflare` with `CAMELFS_CONTAINER_URL` unset: an
 - A limited VM's container starts with `enableInternet: false`. HTTP and HTTPS go through the gateway via
   `interceptAllOutboundHttp` and `interceptOutboundHttps("*")`, which use 4 of a container's 128 intercept entries.
   These are set per VM in code; do not set `enableInternet` in the wrangler config.
-- The container image must have `/bin/sh`, `install`, `update-ca-certificates` and
-  `/etc/ssl/certs/ca-certificates.crt` (Debian `ca-certificates`, as `camelfsd/Dockerfile.cf-container` does). The
-  platform's interception CA is installed with them; a limited VM whose image lacks them fails to start
+- The container image must have `/etc/ssl/certs/ca-certificates.crt` and `/usr/local/share/ca-certificates`
+  (Debian `ca-certificates`, as `camelfsd/Dockerfile.cf-container` does) and the daemon at
+  `/usr/local/bin/camelfs-cf-containerd`. The daemon binary installs the platform's interception CA there
+  (`camelfs-cf-containerd install-egress-ca`, the readiness probe); a limited VM whose image lacks them fails to start
   (`502 egress_ca_unavailable`).
 - The package-manager hosts (`packageManagers: true`) are the code constant `PACKAGE_MANAGER_HOSTS` in
   `worker/src/lib/network-policy.ts`.

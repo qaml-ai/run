@@ -75,26 +75,24 @@ const SYSTEM_CA_BUNDLE = "/etc/ssl/certs/ca-certificates.crt";
 
 interface EgressCaProbe { argv: string[]; code: string }
 
+/** The daemon binary, the only program from the image that runs as root (it is static and ours). */
+const DAEMON_BINARY = "/usr/local/bin/camelfs-cf-containerd";
+
 /**
  * Adds the platform's interception CA to the system trust store (as root, before any tenant command runs), so HTTPS to
  * an allowed host verifies; it is the readiness probe of a limited-network container, so one that cannot trust the CA
- * fails to start rather than run half-broken. It does what `update-ca-certificates` does for one added certificate
- * (the file under /usr/local/share/ca-certificates, its /etc/ssl/certs link and hash link, the bundle) without
- * rebuilding the whole store, which took 0.7-1.7 s of every limited boot. A later `update-ca-certificates` in the
- * sandbox keeps it, since the certificate is installed where that command reads it.
+ * fails to start rather than run half-broken. The daemon binary does what `update-ca-certificates` does for one added
+ * certificate (the file under /usr/local/share/ca-certificates, its /etc/ssl/certs link and subject-hash link, the
+ * bundle) in Go: no shell or tool from the image runs as root. A later `update-ca-certificates` in the sandbox keeps
+ * it, since the certificate is installed where that command reads it.
  */
 const EGRESS_CA_PROBE: EgressCaProbe = {
   code: "egress_ca_unavailable",
-  argv: ["/bin/sh", "-c", [
-    "set -e",
-    `test -s ${PLATFORM_CA_PATH}`,
-    `install -m 0644 ${PLATFORM_CA_PATH} ${EGRESS_CA_PATH}`,
-    `ln -sf ${EGRESS_CA_PATH} /etc/ssl/certs/cloudflare-containers-ca.pem`,
-    `if command -v openssl >/dev/null 2>&1; then ln -sf cloudflare-containers-ca.pem "/etc/ssl/certs/$(openssl x509 -hash -noout -in ${EGRESS_CA_PATH}).0"; fi`,
-    `{ echo; cat ${EGRESS_CA_PATH}; } >> ${SYSTEM_CA_BUNDLE}`,
-    `grep -qF "$(sed -n 2p ${EGRESS_CA_PATH})" ${SYSTEM_CA_BUNDLE}`,
-  ].join("; ")],
+  argv: [DAEMON_BINARY, "install-egress-ca"],
 };
+
+/** The readiness probe of an unrestricted container: the daemon binary, not the image's `true`. */
+const READY_PROBE_ARGV = [DAEMON_BINARY, "ready"];
 
 /**
  * Shell environment for a limited-network VM: every HTTPS connection is terminated by the platform with the
@@ -616,7 +614,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     let settled = false;
     const readyExec = containerWithExtras.exec
       ? (async () => {
-        const proc = await containerWithExtras.exec!(probe?.argv ?? ["true"], {
+        const proc = await containerWithExtras.exec!(probe?.argv ?? READY_PROBE_ARGV, {
           signal: AbortSignal.timeout(30_000),
           stdout: "ignore",
           stderr: "ignore",
