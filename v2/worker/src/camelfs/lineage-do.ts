@@ -46,7 +46,6 @@ import {
   DEFAULT_REF,
   encodeCommitBytes,
   encodeTreeBytes,
-  containerKeyForVm,
   encodeVmId,
   filterListEntries,
   getCommit,
@@ -260,9 +259,6 @@ export interface CamelFsLineageStorageStats {
   errorBytes: number;
 }
 
-/** The VM id whose container object a lineage created ahead of its next cold boot (pretouchNextContainer). */
-const PRETOUCHED_VM_KEY = "pretouched-vm-v1";
-
 /**
  * One line per VM boot or reuse with its phase durations (see bootOrReuseVmOnRef), for `wrangler tail` and Logs, and one
  * Analytics Engine point (`vm_boot`: status hit | miss | off | limited | reused, double1 = totalMs) with the phases in
@@ -276,7 +272,7 @@ export const VM_BOOT_PHASES = [
   "containerBootMs", // double13: container.start to an authenticated /healthz, inside containerStartMs
   "execReadyMs", // double14: container.start to the first exec (the platform's own start)
   "mountMs", // double15: the daemon's mount (a pool hit also binds its slot here)
-  "containerHopMs", // double16: reaching the container DO (its creation, when not pretouched), inside containerStartMs
+  "containerHopMs", // double16: reaching the new container DO (the platform creates it), inside containerStartMs
   "poolClaimMs", // double17
   "admitVmMs", // double18
   "parallelMs", // double19: wall time of the lease, flush, claim/start and admission step
@@ -568,39 +564,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (pending[0]) return { owned: true, data: toBytes(pending[0].data) };
     const hot = this.getHotBlob(hash);
     return hot ? { owned: true, data: hot } : { owned: true };
-  }
-
-  /**
-   * The first call into a container Durable Object that does not exist yet took 360-940 ms on the pilot, longer than the
-   * container start (a unique-id object took as long, so it is the object's creation, not the name lookup). A lineage
-   * therefore creates its next cold boot's container object ahead of time: after it is created and after each cold
-   * boot, it picks the next VM id and touches that object (`CamelfsContainerDO.pretouch`: nothing starts, nothing is
-   * bound, it holds no data and costs nothing while idle). The next cold boot takes the id once (`takePretouchedVmId`);
-   * the object is bound to that VM only when the boot's `prestart` binds it, as any container is.
-   */
-  private pretouchNextContainer(): void {
-    const ns = this.env.CAMELFS_CONTAINER_DO;
-    const meta = this.getLineageMeta();
-    if (!ns || !meta || this.env.CAMELFS_CONTAINER_URL) return;
-    const vmId = encodeVmId(meta.lineage);
-    this.ctx.storage.kv.put(PRETOUCHED_VM_KEY, vmId);
-    const calledAt = Date.now();
-    this.ctx.waitUntil(ns.get(ns.idFromName(containerKeyForVm(vmId))).pretouch(vmId).then(() => {
-      // The creation of a container object, off any boot's path: what a cold boot no longer waits for.
-      console.log(JSON.stringify({ event: "camelfs_container_pretouch", ms: Date.now() - calledAt }));
-    }, (err: unknown) => {
-      // Only latency: the next cold boot creates its object on its first call, as before.
-      console.warn(JSON.stringify({ event: "camelfs_container_pretouch_failed", error: String(err).slice(0, 200) }));
-    }));
-  }
-
-  /** The pretouched VM id for this cold boot, used once; null when there is none. */
-  private takePretouchedVmId(): string | null {
-    const vmId = this.ctx.storage.kv.get<string>(PRETOUCHED_VM_KEY);
-    if (!vmId) return null;
-    this.ctx.storage.kv.delete(PRETOUCHED_VM_KEY);
-    // A VM id is used once: never one a VM row already has.
-    return this.getVmRow(vmId) ? null : vmId;
   }
 
   private countOutbox(): number {
@@ -1181,7 +1144,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (initTreeBytes && initCommitBytes) {
       this.triggerAsyncOutboxFlush();
     }
-    this.pretouchNextContainer();
 
     return { lineage: req.lineage, defaultRef, commit: commitHash, tree: treeHash, serverMs: Date.now() - calledAt };
   }
@@ -2154,10 +2116,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const tree = await this.getTreeFast(lease.tree);
     marks.leaseMs = Date.now() - parallelAt;
     const warm = network ? ({ result: "limited" } as const) : await timed("poolClaimMs", () => claimWarmContainer(this.env));
-    // A cold boot uses the container object this lineage touched ahead of time (see pretouchNextContainer), when it has one.
-    const pretouched = warm.result === "hit" ? null : this.takePretouchedVmId();
-    const vmId = warm.result === "hit" ? encodeVmId(meta.lineage, warm.slot) : pretouched ?? encodeVmId(meta.lineage);
-    marks.containerPretouched = pretouched ? 1 : 0;
+    const vmId = encodeVmId(meta.lineage, warm.result === "hit" ? warm.slot : undefined);
     const starting = warm.result === "hit" ? null : timed("containerStartMs", () => prestartContainer(this.env, vmId, network));
     const admitting = timed("admitVmMs", () => getTenantStub(this.env, meta.tenant_id).admitAbuseVm(vmId, meta.lineage));
     const [admitted, started] = await Promise.allSettled([admitting, starting]);
@@ -2240,7 +2199,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     );
     await this.scheduleReapAlarm();
     logVmBoot(this.env, { vmId, tenantId: meta.tenant_id, holder, reused: false }, marks, Date.now() - requestedAt, warm.result);
-    if (warm.result !== "hit") this.pretouchNextContainer();
 
     return {
       vmId,
@@ -2415,6 +2373,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     let staged: StagedWorkspaceDelta | null = null;
     let commitFailure: ApiError | null = null;
 
+    const collectAt = Date.now();
     if (!req.commit?.skip) {
       try {
         staged = await this.collectWorkspaceDelta(vmId);
@@ -2446,6 +2405,15 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         };
       }
     }
+
+    // A command's lineage-side split: the daemon's /exec round trip (durationMs) and the collect/commit after it.
+    console.log(JSON.stringify({
+      event: "camelfs_exec_timing",
+      vmId,
+      daemonExecMs: durationMs,
+      collectCommitMs: Date.now() - collectAt,
+      changed: commitRes.changed,
+    }));
 
     // The daemon bounds each stream itself; re-applying the bound here keeps an older image, or a
     // stream that is all tail, from putting an unbounded string into the receipt row and the RPC.

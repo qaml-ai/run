@@ -245,19 +245,6 @@ export class CamelfsContainerDO extends DurableObject<Env> {
   }
 
   /**
-   * Creates this container's Durable Object ahead of its VM's cold boot (`CamelfsLineageDO.pretouchNextContainer`), so
-   * the boot's first call does not pay the object's creation. It starts nothing and binds nothing: the VM's `prestart`
-   * binds it later, exactly as it binds an object it meets for the first time. One small key makes the object exist.
-   */
-  async pretouch(vmId: string): Promise<void> {
-    const ns = this.env.CAMELFS_CONTAINER_DO;
-    if (!decodeVmLineage(vmId) || vmPoolSlot(vmId) || !ns || !this.ctx.id.equals(ns.idFromName(containerKeyForVm(vmId)))) {
-      throw new ApiError(400, "invalid_vm", "VM identity does not match this container");
-    }
-    if (!(await this.ctx.storage.get("pretouched-at-v1"))) await this.ctx.storage.put("pretouched-at-v1", Date.now());
-  }
-
-  /**
    * Binds this container to its VM (`initializeLineage`) and starts it, without mounting: a cold boot calls it at the
    * start of the boot, so the container starts while the lineage takes its lease, flushes its outbox and admits the
    * VM, and the `/mount` that follows finds it running. The egress is fixed by the binding before the container

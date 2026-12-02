@@ -577,6 +577,8 @@ export interface StartRunHints {
   prefetchedProvider?: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null };
   prefetchedBalanceUsd?: number;
   prefetchedBilling?: import("./starter-credit.ts").PlatformBilling;
+  /** `runId` was admitted by `TenantDO.authorizeAndPrepareRun` (abuse controls); the agent does not admit it again. */
+  runAdmitted?: boolean;
 }
 
 export type ChatRole = "system" | "user" | "assistant" | "tool";

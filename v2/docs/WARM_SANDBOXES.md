@@ -72,12 +72,6 @@ a cold boot took 0.79 s at p50 and 1.14 s at p95 on 2026-12-02 (15 boots; limite
 - **The container starts first.** `prestartContainer` (`CamelfsContainerDO.prestart`) binds the container to its VM,
   under its network policy, and starts it, while the VM's admission runs. `/mount` then finds it running
   (`prestarted`, no second binding). A refused VM's container is destroyed: it was never mounted.
-- **The container object exists ahead of time.** The first call into a container Durable Object that does not exist
-  yet took 360-940 ms on the pilot, longer than the container start (a `newUniqueId()` object took as long, so it is
-  the object's creation, not the name lookup). A lineage creates its next cold boot's container object after it is
-  created and after each cold boot (`pretouchNextContainer` → `CamelfsContainerDO.pretouch`: nothing starts, nothing is
-  bound, it costs nothing idle), and the next cold boot takes that VM id once. A pretouched object minutes old still
-  takes about 300 ms on its first call (p50, pilot); `containerPretouched` in `camelfs_vm_boot` says which boots had one.
 - **No flush on the boot path.** The blob gateway asks the lineage for each blob (`readOwnedBlob`), and gets its bytes
   back when it is not in R2 yet (or is hot), so the outbox flush runs in the background.
 - **Limited networking.** The interception CA is installed by the container's readiness probe itself (`EGRESS_CA_PROBE`:
