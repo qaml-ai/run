@@ -60,6 +60,41 @@ price, 2026-11: $0.0000025 per GiB-second, $0.00000007 per GB-second, $0.000020 
 `WARM_POOL_SIZE` × $0.038 an hour (about $55 a month at production's 2; $110 at 4), plus the overlap while a claimed slot is
 replaced. The platform pays it: a pooled container is not VM time for any tenant.
 
+## The cold boot path
+
+A boot that does not claim a pool slot (a miss, the pool off, or a limited-network VM) used to run its steps one after
+another: admission, the outbox flush to R2, the lease, the pool claim, the VM's admission, and then `/mount`, which first
+created the container's Durable Object, started the container and only then mounted. On the pilot with the pool off,
+a cold boot now takes about 0.5 s more than the container start itself (2026-12-02 numbers are in the PR):
+
+- **The container starts first.** `prestartContainer` (`CamelfsContainerDO.prestart`) binds the container to its VM,
+  under its network policy, and starts it, while the VM's admission runs. `/mount` then finds it running
+  (`prestarted`, no second binding). A refused VM's container is destroyed: it was never mounted.
+- **A unique-id container object.** The first call to an `idFromName` Durable Object waits for a global check that no
+  such object exists: 360-940 ms on the pilot, longer than the container start. A cold-booted VM's container is a
+  `newUniqueId()` object, and its VM id carries that id (`vm_<lineage>_u<64 hex>`, `containerObjectIdForVm`). A
+  lineage whose VM id would be longer than the daemon's 128 characters keeps the named object (`vm_<lineage>_<16 hex>`).
+- **No flush on the boot path.** The blob gateway asks the lineage for each blob (`readOwnedBlob`), and gets its bytes
+  back when it is not in R2 yet (or is hot), so the outbox flush runs in the background.
+- **Limited networking.** The interception CA is installed by the container's readiness probe itself (`EGRESS_CA_PROBE`:
+  the certificate, its links and the bundle, about 40 ms) instead of `update-ca-certificates` (0.7-1.7 s), and the
+  daemon's `/healthz` is polled while that probe runs.
+
+The `vm_boot` point carries the phases in `double12`.. (`VM_BOOT_PHASES` in `lineage-do.ts`: `containerStartMs`,
+`containerBootMs`, `execReadyMs`, `mountMs`, `outboxFlushMs`, `poolClaimMs`, `admitVmMs`, `parallelMs`,
+`admissionMs`), since production logs are sampled:
+
+```sql
+SELECT blob5 AS result, sum(_sample_interval) AS boots,
+       quantileExactWeighted(0.5)(double1, _sample_interval) AS total_p50,
+       quantileExactWeighted(0.95)(double1, _sample_interval) AS total_p95,
+       quantileExactWeighted(0.5)(double13, _sample_interval) AS container_boot_p50,
+       quantileExactWeighted(0.5)(double15, _sample_interval) AS mount_p50
+FROM camelrun_runs_prod
+WHERE blob1 = 'vm_boot' AND timestamp > NOW() - INTERVAL '1' DAY
+GROUP BY result
+```
+
 ## Keep-warm (`CAMELFS_VM_KEEPWARM_S`)
 
 The idle reaper stopped a VM `CAMELFS_VM_IDLE_TIMEOUT_S` (60 s) after its last command, and the next command booted a

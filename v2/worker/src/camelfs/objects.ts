@@ -462,7 +462,7 @@ const CONTAINER_ID_RE = /^[0-9a-f]{64}$/;
  * waits for a global check that no such object exists (360-940 ms on the pilot, longer than the container start); a
  * unique id needs none. Null when the VM id would be too long for the daemon; the boot then names its container DO.
  */
-export function encodeVmIdOnUniqueContainer(lineage: string, ns: DurableObjectNamespace | undefined): string | null {
+export function encodeVmIdOnUniqueContainer(lineage: string, ns: Pick<DurableObjectNamespace, "newUniqueId"> | undefined): string | null {
   if (!ns) return null;
   const vmId = encodeVmId(lineage, undefined, ns.newUniqueId().toString());
   return vmId.length <= VM_ID_MAX_LENGTH ? vmId : null;
@@ -475,7 +475,7 @@ export function vmContainerObjectId(vmId: string): string | null {
 }
 
 /** The CamelfsContainerDO that runs a VM: its own unique-id object, else the one named `containerKeyForVm`. */
-export function containerObjectIdForVm(ns: DurableObjectNamespace, vmId: string): DurableObjectId {
+export function containerObjectIdForVm(ns: Pick<DurableObjectNamespace, "idFromName" | "idFromString">, vmId: string): DurableObjectId {
   const id = vmContainerObjectId(vmId);
   return id ? ns.idFromString(id) : ns.idFromName(containerKeyForVm(vmId));
 }
