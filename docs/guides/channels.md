@@ -100,10 +100,13 @@ receives mail through Cloudflare Email Routing. Replies go out through Cloudflar
 - **Your own domain.** Forward mail from your domain to the channel address (an Email Routing rule "Send to an email",
   or your mail provider's forwarding). Replies come from the channel address. On a camelRun deployment in your own
   Cloudflare account, add your domain to `CHANNEL_EMAIL_DOMAIN` and route it to the Worker instead.
-- **Gmail and Google Workspace** forwarding can't be confirmed yet. Gmail forwards only after you enter a code it
-  mails to the new address, and an email channel never shows you that mail
-  ([#1420](https://github.com/qaml-ai/run/issues/1420)). Give out the channel address instead. Email Routing's "Send
-  to an email" also confirms its destination by mail, so it may fail the same way.
+- **Gmail and Google Workspace forwarding.** Gmail forwards only after you enter a code it mails to the new address.
+  Add the channel address under Gmail's **Settings › Forwarding and POP/IMAP › Add a forwarding address**, then open
+  the channel's **Activity** in the console (or `GET /v2/channels/:id/events`): "Gmail asks to confirm forwarding from
+  you@gmail.com", with the code. Enter the code in Gmail. No agent sees that mail, and nothing replies to it. camelRun
+  trusts it only when Cloudflare confirms it really came from Google (DMARC for `google.com`), and shows only the
+  numeric code, never a link from the mail. Email Routing's "Send to an email" confirms its destination with a link,
+  which camelRun doesn't show: use a "Send to a Worker" rule, or your provider's forwarding, instead.
 
 ## HTTP and the SDK (embedding)
 

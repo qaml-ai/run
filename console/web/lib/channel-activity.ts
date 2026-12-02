@@ -28,6 +28,8 @@ export type ActivityRow = RowBase & (
   | { kind: "proactive"; conversation: string | null; outcome: "delivered" | "not_delivered" | "queued"; detail: string | null }
   | { kind: "settings"; change: SettingsChange; detail: string | null }
   | { kind: "answer"; result: "answered" | "refused" }
+  /** A mail provider asked to confirm forwarding to an email channel (#1420). Only the address and numeric code. */
+  | { kind: "forwarding"; provider: "gmail"; address: string | null; code: string | null }
 );
 
 interface Group {
@@ -233,6 +235,23 @@ function attachOutbound(groups: Group[], outbound: ChannelEvent[]) {
   }
 }
 
+/** The address and code of a forwarding confirmation row. Anything not shaped like them is left out, never shown. */
+function forwardingOf(detail: string | null): { provider: "gmail"; address: string | null; code: string | null } {
+  let fields: Record<string, unknown> = {};
+  try {
+    const parsed = detail ? JSON.parse(detail) as unknown : null;
+    if (parsed && typeof parsed === "object") fields = parsed as Record<string, unknown>;
+  } catch {
+    // A detail cut at 300 characters or unreadable: the row still says a confirmation came, without the code.
+  }
+  const { address, code } = fields;
+  return {
+    provider: "gmail",
+    address: typeof address === "string" && /^[^@\s]{1,64}@[^@\s]{1,255}$/.test(address) ? address : null,
+    code: typeof code === "string" && /^\d{6,12}$/.test(code) ? code : null,
+  };
+}
+
 /** Group a channel's event log in any order into rows, newest first. */
 export function activityRows(channel: Channel, events: ChannelEvent[], undelivered: ChannelUndeliveredPart[]): ActivityRow[] {
   const groups: Group[] = [];
@@ -254,6 +273,8 @@ export function activityRows(channel: Channel, events: ChannelEvent[], undeliver
     } else if (type === "channel" && outcome === "disabled") {
       row = { kind: "settings", key: `s:${id}`, at, change: "disconnected", detail };
       disconnected = true;
+    } else if (type === "adapter" && outcome === "forwarding_confirmation") {
+      row = { kind: "forwarding", key: `f:${id}`, at, ...forwardingOf(detail) };
     } else if (type === "proactive" && outcome === "queued") {
       row = { kind: "proactive", key: `q:${id}`, at, conversation, outcome: "queued", detail };
     } else if (type === "test" && outcome !== null) {

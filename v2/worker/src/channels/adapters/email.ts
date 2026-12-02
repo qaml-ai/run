@@ -64,6 +64,8 @@ export interface AuthVerdict {
   dkim?: string;
   dmarc?: string;
   spfDomain?: string;
+  /** DMARC's `header.from`, when Cloudflare names it. */
+  dmarcDomain?: string;
   dkimDomains: string[];
 }
 
@@ -97,6 +99,8 @@ export function readAuthenticationResults(headers: { key: string; value: string 
       if (mailfrom) verdict.spfDomain = domainOf(mailfrom);
     } else {
       verdict.dmarc = result;
+      const headerFrom = /header\.from\s*=\s*([^\s;]+)/i.exec(clause)?.[1]?.toLowerCase();
+      if (headerFrom) verdict.dmarcDomain = domainOf(headerFrom);
     }
   }
   return verdict;
@@ -109,6 +113,39 @@ export function senderVerified(verdict: AuthVerdict, from: string): boolean {
   const fromDomain = domainOf(from);
   return verdict.spf === "pass" && verdict.dkim === "pass" &&
     aligned(verdict.spfDomain, fromDomain) && verdict.dkimDomains.some(d => aligned(d, fromDomain));
+}
+
+/** Gmail's forwarding confirmations come from this address, with DMARC passing for google.com. */
+export const GMAIL_FORWARDING_SENDER = "forwarding-noreply@google.com";
+
+export interface ForwardingConfirmation {
+  provider: "gmail";
+  /** The Gmail address asking to forward here, when the mail names it. */
+  address?: string;
+  /** The numeric confirmation code, or undefined when the mail had none we could read. */
+  code?: string;
+}
+
+const EMAIL = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+
+/**
+ * A provider's request to confirm forwarding to this address (#1420): Gmail's "(#123456789) Gmail Forwarding
+ * Confirmation - Receive Mail from x@gmail.com", from forwarding-noreply@google.com. Recognised only when DMARC passed
+ * in Cloudflare's own Authentication-Results for google.com itself (anyone can write a mail that looks like Google's),
+ * so a forged one takes the normal path. Only the numeric code and the address are read, never a link.
+ */
+export function forwardingConfirmation(message: Email, from: string, verdict: AuthVerdict): ForwardingConfirmation | undefined {
+  if (from !== GMAIL_FORWARDING_SENDER) return undefined;
+  if (!verdict.available || verdict.dmarc !== "pass") return undefined;
+  if (verdict.dmarcDomain !== undefined && verdict.dmarcDomain !== "google.com") return undefined;
+  const subject = oneLine(message.subject ?? "");
+  const body = message.text ?? (message.html ? htmlToText(message.html) : "");
+  // The subject's "(#<code>)" first; the body's "Confirmation code: <digits>" as a backstop. Digits only.
+  const code = /\(#(\d{6,12})\)/.exec(subject)?.[1] ?? /\bcode\s*:\s*(\d{6,12})\b/i.exec(body)?.[1];
+  // The subject ends with the Gmail address ("... - Receive Mail from x@gmail.com"). The body is not searched: it
+  // names this channel's own address too.
+  const address = EMAIL.exec(subject.slice(subject.lastIndexOf(" ") + 1))?.[0]?.toLowerCase();
+  return { provider: "gmail", ...(address && address !== GMAIL_FORWARDING_SENDER ? { address } : {}), ...(code ? { code } : {}) };
 }
 
 /** What someone wrote, without the history their client quoted below it. */
@@ -199,12 +236,19 @@ export const emailAdapter: ChannelAdapter = {
       ctx.log("email_dropped", { reason: "no_from" });
       return { events: [] };
     }
+    const verdict = readAuthenticationResults(message.headers);
+    // Before the automatic-mail rules and the access check, which would drop it: the channel's account needs this
+    // code to finish setting up forwarding. It is logged for the console and never reaches an agent (#1420).
+    const confirmation = forwardingConfirmation(message, from, verdict);
+    if (confirmation) {
+      ctx.log("forwarding_confirmation", { ...confirmation });
+      return { events: [] };
+    }
     const skipped = automatic(message, from, ownDomains(ctx));
     if (skipped) {
       ctx.log("email_dropped", { reason: skipped });
       return { events: [] };
     }
-    const verdict = readAuthenticationResults(message.headers);
     const verified = senderVerified(verdict, from);
     const recipient = (req.headers["x-envelope-to"] ?? "").toLowerCase();
     const messageId = messageIds(message.messageId)[0] ?? (message.messageId ? oneLine(message.messageId) : `${req.headers["x-raw-sha256"] ?? crypto.randomUUID()}@local`);

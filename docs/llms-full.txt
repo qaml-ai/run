@@ -729,6 +729,14 @@ Telegram, Slack (one workspace, your own app), email (Cloudflare Email Service) 
   `url_verification` gets its `{ challenge }`), and run after. `401 invalid_signature`, `409
   channel_pending_credentials`, `410 channel_disabled`. Email channels refuse HTTP: their mail comes through the
   Worker's `email()` handler (Cloudflare Email Routing).
+  - A Gmail forwarding confirmation (From `forwarding-noreply@google.com`, with DMARC passing for `google.com` in
+    Cloudflare's `Authentication-Results`) is recognised before the automatic-mail rules and the access check. It
+    starts no run and gets no reply. The event log gets a row `type: "adapter"`, `outcome: "forwarding_confirmation"`,
+    `detail` a JSON object `{ provider: "gmail", address?, code? }`: the Gmail address asking to forward (from the
+    subject) and the numeric code (the subject's `(#<code>)`, else the body's `code: <digits>`). Never a link from the
+    mail. No `code` means none could be read. Any other mail that looks like it (unverified, or DMARC for another
+    domain) takes the normal path. Kept 14 days, like every row. Cloudflare Email Routing's own destination check
+    (a link, not a code) is not recognised.
 - `http` channels: `POST /v2/channels/:id/inbound` `{ text | prompt | message, threadId?, endUser? }` (tenant bearer, or
   the channel's signature) -> `202 { ok, accepted, channelId, threadId, agentId, agentKey, runId, status, reply,
   endUser? }`, waiting for the run. With `scope: "user"` each `endUser` (1-128 of `A-Za-z0-9._:@+-`) gets the agent

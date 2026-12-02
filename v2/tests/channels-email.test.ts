@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { emailAdapter, readAuthenticationResults, senderVerified, newText } from "../worker/src/channels/adapters/email.ts";
+import { emailAdapter, forwardingConfirmation, parseMail, readAuthenticationResults, senderVerified, newText } from "../worker/src/channels/adapters/email.ts";
 import type { Ctx, RawRequest, SendError } from "../worker/src/channels/contract.ts";
 
 describe("email adapter", () => {
@@ -44,6 +44,57 @@ describe("email adapter", () => {
     assert.deepEqual((await emailAdapter.parse(ctx, request("k2"))).events, []);
     assert.equal(await emailAdapter.verify(ctx, { ...request("k1"), transport: "webhook" }, ""), false, "an HTTP request is never an email");
     assert.equal(newText("a\n> b\nc"), "a\nc");
+  });
+
+  it("recognises a verified Gmail forwarding confirmation, logs its code and address, and runs no turn (#1420)", async () => {
+    const gmail = (auth: string | null, subject = "(#123456789) Gmail Forwarding Confirmation - Receive Mail from Maya.Ross@gmail.com", body?: string) => raw([
+      ...(auth ? [`Authentication-Results: mx.cloudflare.net; ${auth}`] : []),
+      "From: Gmail Team <forwarding-noreply@google.com>", "To: agent@agents.example", `Subject: ${subject}`,
+      "Message-ID: <fwd-1@google.com>",
+    ], body ?? [
+      "maya.ross@gmail.com has requested to automatically forward mail to your email address agent@agents.example.",
+      "Confirmation code: 123456789",
+      "To allow maya.ross@gmail.com to automatically forward mail to your address, please click the link below to confirm the request:",
+      "https://mail-settings.google.com/mail/vf-%5Bexample%5D",
+    ].join("\n"));
+    const passing = "spf=pass smtp.mailfrom=forwarding-noreply@google.com; dkim=pass header.d=google.com; dmarc=pass header.from=google.com";
+    const stored = new Map<string, Uint8Array>([
+      ["ok", gmail(passing)],
+      ["no-auth", gmail(null)],
+      ["dmarc-fail", gmail("spf=fail smtp.mailfrom=x@attacker.example; dkim=none; dmarc=fail header.from=google.com")],
+      ["body-code", gmail(passing, "Gmail Forwarding Confirmation", "Confirmation code: 987654321\nhttps://evil.example/phish")],
+    ]);
+    const logged: { event: string; fields?: Record<string, unknown> }[] = [];
+    const ctx = { settings: { address: "agent@agents.example" }, account: {}, log: (event: string, fields?: Record<string, unknown>) => logged.push({ event, fields }), stored: async (key: string) => stored.get(key) ?? null } as unknown as Ctx;
+    const request = (key: string): RawRequest => ({ transport: "email", method: "EMAIL", url: "mailto:agent@agents.example", headers: { "x-envelope-to": "agent@agents.example" }, body: "", storedKey: key });
+
+    assert.deepEqual((await emailAdapter.parse(ctx, request("ok"))).events, [], "no turn: an agent never sees it");
+    assert.deepEqual(logged.pop(), { event: "forwarding_confirmation", fields: { provider: "gmail", address: "maya.ross@gmail.com", code: "123456789" } });
+
+    // Only the numeric code is read from the body, never a link.
+    assert.deepEqual((await emailAdapter.parse(ctx, request("body-code"))).events, []);
+    assert.deepEqual(logged.pop(), { event: "forwarding_confirmation", fields: { provider: "gmail", code: "987654321" } });
+
+    // A mail that only looks like Google's takes the normal path: an unverified message, which the access check
+    // then refuses on every channel that isn't open to anyone.
+    for (const key of ["no-auth", "dmarc-fail"]) {
+      logged.length = 0;
+      const { events } = await emailAdapter.parse(ctx, request(key));
+      assert.equal(events.length, 1, key);
+      assert.equal(events[0]!.sender.verified, false, key);
+      assert.ok(!logged.some(entry => entry.event === "forwarding_confirmation"), key);
+    }
+  });
+
+  it("forwardingConfirmation: only from forwarding-noreply@google.com with DMARC passing for google.com", async () => {
+    const message = await parseMail(raw(["From: forwarding-noreply@google.com", "Subject: (#111222333) Gmail Forwarding Confirmation - Receive Mail from a@gmail.com"]));
+    const verdict = (value: string) => readAuthenticationResults([{ key: "authentication-results", value: `mx.cloudflare.net; ${value}` }]);
+    assert.deepEqual(forwardingConfirmation(message, "forwarding-noreply@google.com", verdict("dmarc=pass header.from=google.com")), { provider: "gmail", address: "a@gmail.com", code: "111222333" });
+    assert.equal(forwardingConfirmation(message, "forwarding-noreply@google.com", verdict("dmarc=pass header.from=attacker.example")), undefined);
+    // SPF and DKIM alone are not enough here: DMARC must pass.
+    assert.equal(forwardingConfirmation(message, "forwarding-noreply@google.com", verdict("spf=pass smtp.mailfrom=forwarding-noreply@google.com; dkim=pass header.d=google.com; dmarc=none")), undefined);
+    assert.equal(forwardingConfirmation(message, "someone@google.com", verdict("dmarc=pass header.from=google.com")), undefined);
+    assert.equal(forwardingConfirmation(message, "forwarding-noreply@google.com", readAuthenticationResults([{ key: "authentication-results", value: "evil.example; dmarc=pass" }])), undefined);
   });
 
   it("replies with In-Reply-To and References, records the Message-ID it got, and maps send errors", async () => {
