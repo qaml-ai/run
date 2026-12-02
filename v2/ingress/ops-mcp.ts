@@ -117,12 +117,16 @@ function createOpsMcpServer(env: OpsEnv, origin: string, viewer: string, canMuta
     summary: z.boolean().optional().describe("Structure without content."),
     match: z.string().trim().min(1).max(100).optional().describe("With summary: a case-insensitive substring of a command, such as `check`; reports whether the last matching call succeeded."),
   }), "account/transcript", false);
-  action("suspend_account", "account/suspend", "Suspend an account immediately: blocks its API keys, agent tokens, OAuth and MCP access, runs, schedules, channel and webhook runs, and VM starts at once, whatever automatic-suspension mode says. Running VMs stop after a final checkpoint; stored data is kept. Console sign-in still works and shows the suspension. Requires a reason; records the operator. Lift it with unsuspend_account.", z.strictObject({
+  action("suspend_account", "account/suspend", "Suspend an account immediately: blocks its API keys, agent tokens, OAuth and MCP access, runs, schedules, channel and webhook runs, and VM starts at once, whatever automatic-suspension mode says. Running VMs stop after a final checkpoint, in a Workflow (one step per VM): the result's `workflow` gives its instanceId and status, and abuse_workflow_status reports its progress. Stored data is kept. Console sign-in still works and shows the suspension. Requires a reason; records the operator. Lift it with unsuspend_account.", z.strictObject({
     tenantId, reason: z.string().trim().min(1),
   }), true);
-  action("unsuspend_account", "account/unsuspend", "Restore new runs and VMs for a suspended account, preserving its data. Records the operator and reason.", z.strictObject({
+  action("unsuspend_account", "account/unsuspend", "Restore new runs and VMs for a suspended account, preserving its data. With no held VMs access returns at once. Otherwise a Workflow resumes each held VM in its own step and then lifts the suspension: the result's `workflow` gives its instanceId and status (a second call while it runs joins it), and abuse_workflow_status reports its progress and per-VM outcome. Records the operator and reason.", z.strictObject({
     tenantId, reason: z.string().trim().min(1),
   }), true);
+  report("abuse_workflow_status", "Progress of one abuse Workflow of an account, as suspend_account or unsuspend_account returned it: status (running, completed, completed_with_failures, failed, not_configured), the VMs it carries, each VM's outcome once it finished (a VM that needs recovery says why), and the Workflow instance's own state.", z.strictObject({
+    tenantId,
+    instanceId: z.string().trim().min(1).max(100).describe("The workflow.instanceId from suspend_account or unsuspend_account."),
+  }), "account/abuse-workflow");
   action("raise_abuse_quota", "account/abuse-quota", "Raise a tenant's new-account abuse quota. Values may only increase. Records the operator.", z.strictObject({
     tenantId,
     vmMinutesPerDay: z.number().int().positive().optional(),

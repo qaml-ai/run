@@ -23,7 +23,7 @@ export function camelfsBaseSnapshotSuite(engine: DurableTaskEngine): void {
   const directory = mkdtempSync(join(tmpdir(), "camelfs-base-"));
   const config = join(directory, "wrangler.json");
   writeFileSync(config, JSON.stringify({
-    name: "camelfs-base-test",
+    name: `camelfs-base-test-${engine}`,
     main: fileURLToPath(new URL("../fixtures/camelfs-base-workflow-worker.ts", import.meta.url)),
     compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],

@@ -1,6 +1,17 @@
 import { CamelfsLineageDO as RuntimeLineageDO } from "../../worker/src/camelfs/lineage-do.ts";
 import { TenantDO as RuntimeTenantDO } from "../../worker/src/tenant-do.ts";
 import { ApiError, extractApiError } from "../../worker/src/types.ts";
+import { AbuseStopWorkflow as RuntimeStop, AbuseUnsuspendWorkflow as RuntimeUnsuspend } from "../../worker/src/abuse-workflows.ts";
+import { FAST_ABUSE_RETRIES, settleAbuseWorkflows } from "../helpers/abuse-workflows.ts";
+import { registerDurableWorkflow } from "../../worker/src/lib/durable-task.ts";
+import { DurableTaskDO as RuntimeDurableTaskDO } from "../../worker/src/lib/durable-task-do.ts";
+
+export class AbuseStopWorkflow extends RuntimeStop { protected override readonly retries = FAST_ABUSE_RETRIES; }
+export class AbuseUnsuspendWorkflow extends RuntimeUnsuspend { protected override readonly retries = FAST_ABUSE_RETRIES; }
+// The same classes on the durable_object engine, when the test selects it (no Workflows bound then).
+registerDurableWorkflow("abuse_stop", AbuseStopWorkflow as never);
+registerDurableWorkflow("abuse_unsuspend", AbuseUnsuspendWorkflow as never);
+export class DurableTaskDO extends RuntimeDurableTaskDO {}
 
 export class TenantDO extends RuntimeTenantDO {
   async fixture(action: string): Promise<void> {
@@ -16,7 +27,7 @@ export class TenantDO extends RuntimeTenantDO {
     if (action === "mode-log") this.env.AUTO_SUSPEND_MODE="log";
     if (action === "mode-enforce") this.env.AUTO_SUSPEND_MODE="enforce";
     if (action === "exhaust-vm-quota") this.ctx.storage.sql.exec("INSERT INTO abuse_daily(day,vm_ms) VALUES(?,?) ON CONFLICT(day) DO UPDATE SET vm_ms=excluded.vm_ms",new Date().toISOString().slice(0,10),60_000);
-    if (action === "alarm") { await this.makeAlarmJobsDue(); await this.alarm(); }
+    if (action === "alarm") { await this.makeAlarmJobsDue(); await this.alarm(); await settleAbuseWorkflows(this,"stop"); }
     if (action === "purchase") this.ctx.storage.sql.exec("INSERT INTO credit_ledger(id,ref_id,amount_usd,kind,created_at) VALUES('fixture-payment','stripe:fixture',10,'purchase',?)",Date.now());
     if (action === "operator") await this.configureAbuseIdentity({kind:"operator_made",email:"operator@example.com",verified:true,provider:"github"});
     if (action === "self-serve") {
@@ -46,12 +57,13 @@ export class CamelfsLineageDO extends RuntimeLineageDO {
     }
     if (action === "suspend") { await tenant.fixture("suspend"); return null; }
     if (action === "mode-log" || action === "mode-enforce" || action === "exhaust-vm-quota") { await tenant.fixture(action); return null; }
-    if (action === "unsuspend") { await tenant.unsuspendAbuse("Reviewed", "fixture"); return null; }
+    if (action === "unsuspend") { await tenant.unsuspendAbuse("Reviewed", "fixture"); await settleAbuseWorkflows(tenant); return null; }
     if (action === "force-retire") return tenant.forceRetireAbuseVm("fixture-vm","Failed checkpoint","fixture");
     if (action === "age-vm") { await tenant.fixture("age-vm"); return null; }
     if (action === "recorded-55") { await tenant.fixture(action); return null; }
     if (action === "reset-vm") {
       await tenant.unsuspendAbuse("Reset fixture", "fixture");
+      await settleAbuseWorkflows(tenant);
       await tenant.fixture("allow-vm");
       this.ctx.storage.sql.exec("UPDATE refs SET lease_holder=NULL,lease_expires_at=0");
       const lease=await this.leaseRef({holder:"fixture"});

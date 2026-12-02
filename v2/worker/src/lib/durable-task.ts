@@ -34,11 +34,17 @@ export const DURABLE_TASKS = {
   /** A sandbox environment's build on the base snapshot (CAMELFS_BASE=snapshot only). */
   camelfs_environment: "CAMELFS_ENV_WORKFLOW",
   openai_automation: "OPENAI_AUTOMATION_WORKFLOW",
+  abuse_stop: "ABUSE_STOP_WORKFLOW",
+  abuse_unsuspend: "ABUSE_UNSUSPEND_WORKFLOW",
 } as const;
 export type DurableTaskName = keyof typeof DURABLE_TASKS;
 
 export const DURABLE_TASK_ENGINES = ["cloudflare_workflows", "durable_object"] as const;
 export type DurableTaskEngine = (typeof DURABLE_TASK_ENGINES)[number];
+
+export function isDurableTaskEngine(value: string): value is DurableTaskEngine {
+  return (DURABLE_TASK_ENGINES as readonly string[]).includes(value);
+}
 
 /** The `durable_object` engine's namespace binding (class `DurableTaskDO`). */
 export const DURABLE_TASK_DO_BINDING = "DURABLE_TASK_DO";

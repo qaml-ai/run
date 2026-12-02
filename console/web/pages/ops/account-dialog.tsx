@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
-import { ago, count, fullDay, micros, modelName, opsMutate, plural, usd, useOps, when, type OpsRange } from "@/lib/ops";
+import { ago, count, fullDay, micros, modelName, opsMutate, opsUrl, plural, usd, useOps, when, type OpsRange } from "@/lib/ops";
 import { cn } from "@/lib/utils";
 import { ColumnChart, dayColumn, FOCUS } from "./charts";
 import { KindBadge, Problem, Stat } from "./parts";
@@ -142,6 +142,28 @@ function Detail({ data, onMutated }: { data: AdminAccountDetail; onMutated?: () 
   );
 }
 
+interface AbuseWorkflowRef { instanceId: string; kind: "stop" | "unsuspend"; status: "started" | "joined" | "not_configured" }
+interface AbuseWorkflowState {
+  status: "running" | "completed" | "completed_with_failures" | "failed" | "not_configured";
+  record: { vms: Array<{ vmId: string; lineage: string }>; outcomes: Array<{ vmId: string; lineage: string; ok: boolean; error?: { code: string; message: string } }> | null };
+  instance: { error: { message: string } | null } | null;
+}
+
+/** Polls an abuse Workflow (account/abuse-workflow) until it finishes, reporting progress; its per-VM outcome. */
+async function followAbuseWorkflow(tenantId: string, instanceId: string, progress: (text: string) => void): Promise<AdminVmRecovery[]> {
+  const until = Date.now() + 5 * 60_000;
+  for (;;) {
+    const response = await fetch(opsUrl(`/api/account/abuse-workflow?tenantId=${encodeURIComponent(tenantId)}&instanceId=${encodeURIComponent(instanceId)}`), { credentials: "same-origin", cache: "no-store", headers: { Accept: "application/json" } });
+    if (!response.ok) throw new Error(`Could not read the recovery's progress (HTTP ${response.status}).`);
+    const state = await response.json() as AbuseWorkflowState;
+    if (state.record.outcomes) return state.record.outcomes.map(vm => ({ vmId: vm.vmId, lineage: vm.lineage, resumed: vm.ok, ...(vm.error ? { error: vm.error } : {}) }));
+    if (state.status === "failed") throw new Error(`The recovery stopped: ${state.instance?.error?.message ?? "unknown error"}. Unsuspend again to retry it.`);
+    if (Date.now() > until) throw new Error("The recovery is still running. Reopen the account to see its outcome.");
+    progress(`Resuming ${plural(state.record.vms.length, "held VM")}…`);
+    await new Promise(resolve => setTimeout(resolve, 1000));
+  }
+}
+
 function AbuseControls({ account, onMutated }: { account: AdminAccountDetail["account"]; onMutated?: () => void }) {
   const abuse = account.abuse!;
   const [reason, setReason] = useState("");
@@ -156,9 +178,14 @@ function AbuseControls({ account, onMutated }: { account: AdminAccountDetail["ac
     setBusy(true);
     setStatus("");
     try {
-      const result=await opsMutate<{vmRecovery?:AdminVmRecovery[]}>(path, { tenantId: account.tenant, ...body });
+      const result=await opsMutate<{vmRecovery?:AdminVmRecovery[];workflow?:AbuseWorkflowRef|null}>(path, { tenantId: account.tenant, ...body });
       if(path==="/api/account/unsuspend") {
-        const recovery=result.vmRecovery??[];
+        let recovery=result.vmRecovery??[];
+        if(result.workflow?.status==="not_configured") { setStatus("VM recovery needs a durable-task engine, which this deployment does not have (DURABLE_TASK_ENGINE)."); return; }
+        if(result.workflow) {
+          // Held VMs resume in a Workflow, one step each; access returns when it finishes. Show its progress.
+          recovery=await followAbuseWorkflow(account.tenant,result.workflow.instanceId,(progress)=>setStatus(progress));
+        }
         setVmRecovery(recovery);
         const failures=recovery.filter(vm=>!vm.resumed).length;
         setStatus(failures?`Access restored. ${failures} VM${failures===1?" still needs":"s still need"} recovery.`:"Access restored.");

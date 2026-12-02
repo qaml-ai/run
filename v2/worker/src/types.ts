@@ -93,6 +93,10 @@ export interface Env {
   AGENT_DELETION_WORKFLOW?: Workflow<import("./agent-deletion.ts").AgentDeletionParams>;
   /** One occurrence of an OpenAI Agents new_session automation (compat/openai/automation-workflow.ts), a Cloudflare Workflow. */
   OPENAI_AUTOMATION_WORKFLOW?: Workflow<import("./compat/openai/routes.ts").AutomationOccurrence>;
+  /** Abuse stop of a tenant's VMs for one event (abuse-workflows.ts), a Cloudflare Workflow. */
+  ABUSE_STOP_WORKFLOW?: Workflow<import("./abuse-workflow-record.ts").AbuseStopParams>;
+  /** Operator recovery of a suspended tenant's VMs (abuse-workflows.ts), a Cloudflare Workflow. */
+  ABUSE_UNSUSPEND_WORKFLOW?: Workflow<import("./abuse-workflow-record.ts").AbuseUnsuspendParams>;
   /**
    * Which engine runs durable tasks (lib/durable-task.ts): `cloudflare_workflows` (the *_WORKFLOW bindings) or
    * `durable_object` (DURABLE_TASK_DO). Required: unset or unknown, every durable task answers a named 503.

@@ -24,7 +24,13 @@ is always enforced, whatever `AUTO_SUSPEND_MODE` or anomaly eligibility says: ev
 request (REST and hosted MCP), run (API, schedule, channel or webhook) and VM start or command answers
 403 `tenant_suspended` ("This account is suspended. Contact support."). The operator's reason is not shown to the
 customer. Running VMs are stopped by the abuse stop with its final checkpoint, as an enforced automatic suspension
-does; the response lists `vmsStopping` and counts lineages it could not inspect (`vmLookupFailures`). Console
+does; the response lists `vmsStopping` and counts lineages it could not inspect (`vmLookupFailures`). The stop runs
+as a Cloudflare Workflow, `abuse-stop-<tenant>-<eventId>`, one step per VM: `workflow` in the response gives its
+`instanceId` and status (`started`, `joined`, or `not_configured` on a deployment without Workflows, where nothing is
+stopped), and `GET /v2/admin/ops/account/abuse-workflow?tenantId=…&instanceId=…` (ops MCP `abuse_workflow_status`)
+its progress and per-VM outcome. A VM whose checkpoint keeps failing (`vm_recovery_required`) is not retried: it is
+listed under `recoveryRequiredVms` and alerted. The alarm keeps sampling each VM every minute and starts the same
+Workflow when an automatic suspension or the daily VM quota needs a stop. Console
 sign-in still works and shows the suspension. `account.abuse` reports `suspended`, `suspensionKind`
 (`manual` or `automatic`), `suspensionEnforced`, `reason` and `suspendedAt`. Unsuspend lifts it.
 
@@ -38,8 +44,13 @@ Use **Unsuspend** with a reason after reviewing the anomaly. This restores admis
 stored data. It resets today's run/VM usage and the anomaly streak, clears pending abuse-stop flags, and resumes
 retained paused VMs. VMs that were already retired can be booted again. Storage byte usage and audit history remain.
 Each retained VM is attempted independently. A failed resume does not prevent account access or other VMs from
-being restored. The response includes `vmRecovery` entries with `vmId`, `lineage`, `resumed`, and an error for
-failed VMs. Those VMs remain listed under `account.abuse.recoveryRequiredVms`; retry **Resume retained VMs** or
+being restored. With no retained VM, access returns at once. Otherwise the recovery runs as a Cloudflare Workflow,
+`abuse-unsuspend-<tenant>-<n>`: one step per VM (resume, retried; `vm_recovery_required` is final), then a step that
+lifts the suspension, records the outcome and sends the alert. The response's `workflow` names it (a second
+unsuspend while it runs joins it) and `vmRecovery` is empty; `abuse_workflow_status` reports each VM's outcome
+(`ok`, and the error of a failed one). The alarm stops nothing while a recovery runs. Both run on the deployment's durable-task engine (`DURABLE_TASK_ENGINE`: Cloudflare
+Workflows, or the `durable_object` engine of the self-host configs). With no engine for them, unsuspending an
+account with retained VMs answers that engine's `503` (`workflows_not_configured`, `durable_task_engine_not_selected`, ...). Those VMs remain listed under `account.abuse.recoveryRequiredVms`; retry **Resume retained VMs** or
 force-retire an unrecoverable VM. The dashboard displays every resume result.
 
 `POST /v2/admin/ops/account/unsuspend`:

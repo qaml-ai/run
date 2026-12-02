@@ -9,7 +9,10 @@ export interface AbuseIdentity {
 }
 export interface AbuseQuotas { vmMinutesPerDay: number; r2Bytes: number; runsPerDay: number }
 export interface AbuseVmRecovery { vmId:string; lineage:string; resumed:boolean; error?:{code:string;message:string} }
-export interface AbuseUnsuspendResult extends AbuseStatus { vmRecovery:AbuseVmRecovery[] }
+/** The abuse Workflow an operator action started (`abuse-workflows.ts`), or why none runs. */
+export interface AbuseWorkflowRef { instanceId:string; kind:"stop"|"unsuspend"; status:"started"|"joined"|"not_configured"; statusPath:string }
+/** `vmRecovery` is empty while the recovery Workflow runs; its per-VM outcome is in the workflow's record. */
+export interface AbuseUnsuspendResult extends AbuseStatus { vmRecovery:AbuseVmRecovery[]; workflow?:AbuseWorkflowRef|null }
 export interface AbuseStatus {
   verified: boolean | null;
   provider: AbuseIdentity["provider"] | null;
@@ -33,7 +36,7 @@ export interface AbuseStatus {
 }
 interface Profile { id: string; createdAt: number }
 type StateRow = { identity: string | null; overrides: string | null; reason: string | null; suspended_at: number | null; eligibility: string | null; suspension_kind: string | null };
-export interface AbuseSuspendResult extends AbuseStatus { vmsStopping:string[]; vmLookupFailures:number }
+export interface AbuseSuspendResult extends AbuseStatus { vmsStopping:string[]; vmLookupFailures:number; workflow?:AbuseWorkflowRef|null }
 
 const MANUAL_SUSPENSION_MESSAGE="This account is suspended. Contact support.";
 

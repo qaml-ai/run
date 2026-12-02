@@ -2,6 +2,18 @@ import { DurableObject } from "cloudflare:workers";
 import { TenantDO } from "../../worker/src/tenant-do.ts";
 import { TenantAbuseControls, type AbuseIdentity, type AbuseQuotas } from "../../worker/src/abuse-controls.ts";
 import { ApiError, extractApiError, type Env } from "../../worker/src/types.ts";
+import { AbuseStopWorkflow as RuntimeStop, AbuseUnsuspendWorkflow as RuntimeUnsuspend } from "../../worker/src/abuse-workflows.ts";
+import type { AbuseVmRecovery } from "../../worker/src/abuse-controls.ts";
+import { FAST_ABUSE_RETRIES, settleAbuseWorkflows } from "../helpers/abuse-workflows.ts";
+import { registerDurableWorkflow } from "../../worker/src/lib/durable-task.ts";
+import { EvictableDurableTaskDO, evictBeforeStep, evictionCount, stepAttempts } from "../helpers/evictable-durable-task-do.ts";
+
+export class AbuseStopWorkflow extends RuntimeStop { protected override readonly retries = FAST_ABUSE_RETRIES; }
+export class AbuseUnsuspendWorkflow extends RuntimeUnsuspend { protected override readonly retries = FAST_ABUSE_RETRIES; }
+// The same classes on the durable_object engine, when the test selects it (no Workflows bound then).
+registerDurableWorkflow("abuse_stop", AbuseStopWorkflow as never);
+registerDurableWorkflow("abuse_unsuspend", AbuseUnsuspendWorkflow as never);
+export class DurableTaskDO extends EvictableDurableTaskDO<Env> {}
 
 export class AbuseTestTenant extends TenantDO {
   constructor(ctx:DurableObjectState,env:Env) {
@@ -10,7 +22,14 @@ export class AbuseTestTenant extends TenantDO {
       ctx.storage.kv.put("fixture-alerts",[...alerts,message]);
     }} as unknown as Env["EVENTS_QUEUE"]});
   }
+  override async abuseWorkflowSupport() {
+    if(this.ctx.storage.kv.get<boolean>("fixture-old-code")) throw new Error('RPC receiver does not implement the method "abuseWorkflowSupport".');
+    return super.abuseWorkflowSupport();
+  }
   async fixture(op:string,body:Record<string,unknown>):Promise<unknown> {
+    if(op==="old-code") { this.ctx.storage.kv.put("fixture-old-code",Boolean(body.on)); return {}; }
+    if(op==="unsuspend-start") return this.unsuspendAbuse("Reviewed", "operator@example.com");
+    if(op==="abuse-workflow") return this.getAbuseWorkflow(String(body.instanceId));
     if(op==="config") { Object.assign(this.env,body.config); return this.getAbuseStatus(); }
     if(op==="init" || op==="init-legacy") {
       await this.initTenant({tenantId:String(body.id),name:"Test",keyId:"key",keyHash:"hash",keyPrefix:"test"});
@@ -101,11 +120,20 @@ export class AbuseTestTenant extends TenantDO {
     if(op==="purchase") { this.ctx.storage.sql.exec("INSERT INTO credit_ledger(id,ref_id,amount_usd,kind,created_at) VALUES('payment','stripe:test',10,'purchase',?)",Date.now()); return this.getAbuseStatus(); }
     if(op==="age") { this.ctx.storage.sql.exec("UPDATE tenant_profile SET created_at=created_at-?",Number(body.ms)); return this.getAbuseStatus(); }
     if(op==="identity") { await this.configureAbuseIdentity(body.identity as AbuseIdentity); return this.getAbuseStatus(); }
-    if(op==="unsuspend") return this.unsuspendAbuse("Reviewed", "operator@example.com");
-    if(op==="manual-suspend") return this.suspendAbuse(String(body.reason??""), "operator@example.com");
+    if(op==="unsuspend") {
+      // The recovery runs in a Workflow: wait for it, then answer as the inline recovery did (status and per-VM outcome).
+      const started=await this.unsuspendAbuse("Reviewed", "operator@example.com");
+      if(!started.workflow) return started;
+      await settleAbuseWorkflows(this);
+      const record=await this.getAbuseWorkflow(started.workflow.instanceId);
+      const vmRecovery:AbuseVmRecovery[]=(record?.outcomes??[]).map(vm=>({vmId:vm.vmId,lineage:vm.lineage,resumed:vm.ok,...(vm.error?{error:vm.error}:{})}));
+      return {...await this.getAbuseStatus(),vmRecovery,workflow:started.workflow};
+    }
+    if(op==="manual-suspend") { const result=await this.suspendAbuse(String(body.reason??""), "operator@example.com"); await settleAbuseWorkflows(this); return result; }
+    if(op==="abuse-workflows") return {open:await this.listOpenAbuseWorkflows()};
     if(op==="add-repo") { this.ctx.storage.sql.exec("INSERT INTO repos(id,name,lineage,created_at) VALUES(?,?,?,?)",String(body.id),String(body.id),String(body.lineage),Date.now()); return {}; }
     if(op==="raise") return this.raiseAbuseQuota(body as Partial<AbuseQuotas>,"operator@example.com");
-    if(op==="alarm") { await this.makeAlarmJobsDue(); await this.alarm(); return this.getAbuseStatus(); }
+    if(op==="alarm") { await this.makeAlarmJobsDue(); await this.alarm(); await settleAbuseWorkflows(this,"stop"); return this.getAbuseStatus(); }
     if(op==="alarm-disabled") {
       const before=this.env.NEW_TENANT_QUOTAS_ENABLED;
       const autoBefore=this.env.AUTO_SUSPEND_ENABLED;
@@ -135,8 +163,11 @@ export class AbuseTestLineage extends DurableObject {
   }
   async configure(id:string,failResume:boolean,required:boolean) { await this.ctx.storage.put({[`fail-resume:${id}`]:failResume,[`required:${id}`]:required}); }
   async statsCalls(id:string) { return await this.ctx.storage.get<number>(`stats:${id}`)??0; }
+  async failResumeTimes(id:string,times:number) { await this.ctx.storage.put(`fail-times:${id}`,times); }
   async resumeVmAfterAbuse(id:string) {
     await this.ctx.storage.put(`resumes:${id}`,(await this.resumeCalls(id))+1);
+    const times=await this.ctx.storage.get<number>(`fail-times:${id}`)??0;
+    if(times>0) { await this.ctx.storage.put(`fail-times:${id}`,times-1); throw new ApiError(503,"resume_unavailable","Transient resume failure"); }
     if(await this.ctx.storage.get<boolean>(`fail-resume:${id}`)) throw new ApiError(503,"resume_unavailable","The VM resume endpoint is unavailable");
     await this.ctx.storage.put(id,false);
   }
@@ -154,11 +185,14 @@ export default {
     const [tenant,op]=new URL(request.url).pathname.slice(1).split("/");
     const body=await request.json() as Record<string,unknown>;
     if(op==="vm-config") { await env.CAMELFS_LINEAGE_DO.getByName("lineage").configure(String(body.id),Boolean(body.failResume),Boolean(body.required)); return Response.json({}); }
+    if(op==="vm-fail-resume-times") { await env.CAMELFS_LINEAGE_DO.getByName("lineage").failResumeTimes(String(body.id),Number(body.times)); return Response.json({}); }
     if(op==="vm-running") { await env.CAMELFS_LINEAGE_DO.getByName("lineage").setRunning(body.ids as string[]); return Response.json({}); }
     if(op==="vm-stopped") return Response.json({stopped:await env.CAMELFS_LINEAGE_DO.getByName("lineage").stopped(String(body.id))});
     if(op==="vm-stats-calls") return Response.json({calls:await env.CAMELFS_LINEAGE_DO.getByName("lineage").statsCalls(String(body.id))});
     if(op==="vm-legacy-observation") { await env.CAMELFS_LINEAGE_DO.getByName("lineage").legacyObservation(String(body.id),Boolean(body.legacy)); return Response.json({}); }
     if(op==="vm-stop-calls") return Response.json({calls:await env.CAMELFS_LINEAGE_DO.getByName("lineage").stopCalls(String(body.id))});
+    if(op==="evict") { evictBeforeStep(String(body.task),String(body.id),String(body.step)); return Response.json({}); }
+    if(op==="task-attempts") return Response.json({attempts:stepAttempts(String(body.task),String(body.id)),evictions:evictionCount(String(body.task),String(body.id))});
     if(op==="vm-resume-calls") return Response.json({calls:await env.CAMELFS_LINEAGE_DO.getByName("lineage").resumeCalls(String(body.id))});
     try {
       return Response.json(await env.TENANT_DO.getByName(tenant!).fixture(op!,body));
