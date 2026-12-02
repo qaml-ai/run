@@ -465,6 +465,9 @@ function isPiPendingInputMetadata(value: unknown): value is PiPendingInputMetada
  * Opens pi-durable directly (`PiHarnessHost`, over `openDurableObjectSqliteStorage(ctx.storage,
  * { prefix: "pi_" })`) and wakes it through the object's alarm jobs.
  */
+/** Alarm job that releases the concurrency lease of a run cancelled while queued (payload `{ runId }`). */
+export const SLOT_RELEASE_JOB_FN = "camelrun_release_slot";
+
 export class PiAgentEngine {
   readonly harness: PiHarnessHost;
 
@@ -478,6 +481,8 @@ export class PiAgentEngine {
   private activeTracker: ActiveRunTracker | null = null;
   /** Compaction tasks whose bounded summary failed and declined (`onCompactionFailed`), read by idle and manual compaction. */
   private readonly failedCompactions = new Map<number, { reason: string; message: string }>();
+  /** Inputs whose answer is being delivered to pi in this isolate (respondToInput). */
+  private readonly answeringInputs = new Set<string>();
   private rootReady = false;
   private historyIndexesReady = false;
   private installedCustomFingerprint = "";
@@ -1929,17 +1934,19 @@ export class PiAgentEngine {
             if (runId) this.host.markParked?.(taskId, runId, kind, until);
           },
           onUnpark: (taskId) => this.host.clearParked?.(taskId),
-          getRemainingBudgetUsd: () => {
+          getRemainingBudgetUsd: (exceptReservation) => {
             const tracker = this.getOrRehydrateActiveTracker();
             if (!tracker) return undefined;
             const limit = tracker.spendLimitUsd;
             if (limit === null || !Number.isFinite(limit) || limit < 0) {
               return undefined;
             }
+            const own = exceptReservation ? (tracker.reservedDelegatedCosts[exceptReservation] ?? 0) : 0;
             const committed =
               tracker.usage.costUsd +
               tracker.delegatedCostUsd +
-              this.reservedDelegatedCostUsd(tracker);
+              this.reservedDelegatedCostUsd(tracker) -
+              own;
             return Math.max(0, Number((limit - committed).toFixed(8)));
           },
           reserveDelegatedBudgetUsd: (amountUsd, reservationKey) => {
@@ -3930,13 +3937,26 @@ export class PiAgentEngine {
 
     // Re-attach or resume tracker for this run (handles both in-memory & post-eviction resume!)
     let tracker = this.activeTracker;
-    if (!tracker || tracker.runId !== runId || tracker.settled) {
+    const reattach = !tracker || tracker.runId !== runId || tracker.settled;
+    if (reattach) {
       const runRow = this.host.ctx.storage.sql.exec<ActiveRunRow>(
         `SELECT id, status, actor, output_schema_json, output_schema_retries, spend_limit_usd, baseline_entry_id, pi_progress_json, agent_seg_started_at, billing_model, billing_key_scope
          FROM runs WHERE id = ?1 LIMIT 1`,
         runId,
       ).one();
       tracker = this.rehydrateTracker(runRow);
+    }
+    tracker = tracker!;
+
+    // The slot before anything changes: a 429 here leaves the run paused and its tracker as it was (#1444).
+    if (!tracker.slotAcquired) {
+      const slot = await tenantStub.acquireSlot(runId, cfg.id, SLOT_LEASE_TTL_MS);
+      if (tracker.needsLegacyDefault) await this.pinLegacyModel(tracker, this.host.getConfig(), slot.defaultModel);
+      tracker.slotAcquired = true;
+      tracker.slotExpiresAt = Date.now() + SLOT_LEASE_TTL_MS;
+    }
+
+    if (reattach) {
       tracker.pausedForInput = false;
       this.activeTracker = tracker;
       if (this.host.hasEventSubscribers()) {
@@ -3951,13 +3971,6 @@ export class PiAgentEngine {
       if (!tracker.watchPromise) {
         this.trackSubmissionSettlement(tracker);
       }
-    }
-
-    if (!tracker.slotAcquired) {
-      const slot = await tenantStub.acquireSlot(runId, cfg.id, SLOT_LEASE_TTL_MS);
-      if (tracker.needsLegacyDefault) await this.pinLegacyModel(tracker, this.host.getConfig(), slot.defaultModel);
-      tracker.slotAcquired = true;
-      tracker.slotExpiresAt = Date.now() + SLOT_LEASE_TTL_MS;
     }
 
     this.host.setActiveRunId(runId);
@@ -4031,43 +4044,64 @@ export class PiAgentEngine {
     await this.ensureRoot(cfg);
     await this.ensureMcpExtensionReady(cfg);
 
-    const answeredAt = Date.now();
-    const newStatus = approved ? "answered" : "denied";
-    const updated = this.host.ctx.storage.sql.exec(
-      `UPDATE inputs SET status = ?1, answer_json = ?2, pending_turn_json = NULL WHERE id = ?3 AND status = 'pending'`,
-      newStatus,
-      JSON.stringify(body?.answer ?? approved),
-      inputRow.id,
-    );
-    if (!updated.rowsWritten) throw new ApiError(409, "input_already_resolved", "This input is no longer pending");
-    this.host.recordAndBroadcastEvent(inputRow.run_id, "input_resolved", {
-      id: inputRow.id,
-      status: newStatus,
-    });
-
-    await this.resumeRunAfterInput(inputRow.run_id, inputRow.id, cfg);
-
-    const wait = body?.wait !== undefined ? Boolean(body.wait) : true;
-    const settlement = wait ? this.host.waitForRunSettlement(inputRow.run_id) : undefined;
-
-    await this.harness.signal(
-      parsedMeta.piTaskId as TaskId,
-      HumanInputSignal,
-      inputRow.id,
-      {
-        approved,
-        ...(body?.answer !== undefined ? { answer: body.answer as import("@earendil-works/chord/json").JsonValue } : {}),
-        action: approved ? "accept" : "decline",
-        ...(body?.actor ? { actor: body.actor } : {}),
-        ...(body?.message ? { message: body.message } : {}),
-        at: answeredAt,
-      },
-    );
-
-    if (!wait) {
-      return this.host.materializeRunRecord(inputRow.run_id);
+    // One answer at a time per input: the input stays pending until pi holds the answer (below).
+    if (this.answeringInputs.has(inputRow.id)) {
+      throw new ApiError(409, "input_answer_in_progress", "An answer to this input is being delivered");
     }
-    return settlement!;
+    this.answeringInputs.add(inputRow.id);
+    try {
+      const answeredAt = Date.now();
+      const newStatus = approved ? "answered" : "denied";
+
+      // The concurrency slot is taken back first (#1444). At the tenant's limit this throws 429 and the input stays
+      // pending, so the same answer can be sent again; nothing is marked resolved that pi never received.
+      await this.resumeRunAfterInput(inputRow.run_id, inputRow.id, cfg);
+
+      const wait = body?.wait !== undefined ? Boolean(body.wait) : true;
+      const settlement = wait ? this.host.waitForRunSettlement(inputRow.run_id) : undefined;
+
+      // pi stores the signal durably under the input's key; a repeat after an eviction returns `duplicate`.
+      const delivery = await this.harness.signal(
+        parsedMeta.piTaskId as TaskId,
+        HumanInputSignal,
+        inputRow.id,
+        {
+          approved,
+          ...(body?.answer !== undefined ? { answer: body.answer as import("@earendil-works/chord/json").JsonValue } : {}),
+          action: approved ? "accept" : "decline",
+          ...(body?.actor ? { actor: body.actor } : {}),
+          ...(body?.message ? { message: body.message } : {}),
+          at: answeredAt,
+        },
+      );
+      if (delivery !== "delivered" && delivery !== "duplicate") {
+        settlement?.catch(() => {});
+        throw delivery === "closed"
+          ? new ApiError(409, "input_closed", "The task waiting for this input has ended")
+          : new ApiError(500, "input_delivery_failed", `The answer could not be delivered to the task (${delivery})`);
+      }
+
+      // Resolved once pi accepted the answer.
+      const updated = this.host.ctx.storage.sql.exec(
+        `UPDATE inputs SET status = ?1, answer_json = ?2, pending_turn_json = NULL WHERE id = ?3 AND status = 'pending'`,
+        newStatus,
+        JSON.stringify(body?.answer ?? approved),
+        inputRow.id,
+      );
+      if (updated.rowsWritten) {
+        this.host.recordAndBroadcastEvent(inputRow.run_id, "input_resolved", {
+          id: inputRow.id,
+          status: newStatus,
+        });
+      }
+
+      if (!wait) {
+        return this.host.materializeRunRecord(inputRow.run_id);
+      }
+      return settlement!;
+    } finally {
+      this.answeringInputs.delete(inputRow.id);
+    }
   }
 
   async abortRuns(body?: { keepQueued?: boolean; supersedeInputs?: boolean }): Promise<{
@@ -4151,18 +4185,32 @@ export class PiAgentEngine {
         .toArray();
       for (const qr of queuedRows) {
         if (!cancelledRunIds.includes(qr.id)) cancelledRunIds.push(qr.id);
-        const updated = this.host.ctx.storage.sql.exec(
-          `UPDATE runs SET status = 'cancelled', error_json = ?1, ended_at = ?2 WHERE id = ?3`,
-          JSON.stringify(errorObj),
-          now,
-          qr.id,
-        );
+        // A queued turn may hold the slot its admission took (a 10-minute lease). Its release is recorded with the
+        // cancellation and retried until it lands, also after a restart (#1444). Releasing a run that holds no lease
+        // is a no-op.
+        const updated = this.host.ctx.storage.transactionSync(() => {
+          const res = this.host.ctx.storage.sql.exec(
+            `UPDATE runs SET status = 'cancelled', error_json = ?1, ended_at = ?2 WHERE id = ?3`,
+            JSON.stringify(errorObj),
+            now,
+            qr.id,
+          );
+          this.host.alarmJobs.pushSync({
+            id: `${SLOT_RELEASE_JOB_FN}:${qr.id}`,
+            fn: SLOT_RELEASE_JOB_FN,
+            time: now,
+            payload: { runId: qr.id },
+            retry: "retry",
+          });
+          return res;
+        });
         if (updated.rowsWritten > 0) this.host.recordTerminalRunAnalytics(qr.id);
         this.host.recordAndBroadcastEvent(qr.id, "run_cancelled", { runId: qr.id });
         this.host.notifyRunWaiters(qr.id);
       }
     }
 
+    if (!body?.keepQueued) await this.host.alarmJobs.rearm();
     await this.reconcileTerminalRuns();
     return { aborted: true, cancelledRunIds };
   }

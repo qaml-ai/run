@@ -2128,7 +2128,8 @@ export interface CamelRunDelegateExtensionOptions {
   config?: AgentConfig;
   getRunId?: () => string;
   /** Returns the parent run's remaining USD spend budget, or `undefined` when unbounded. */
-  getRemainingBudgetUsd?: () => number | undefined;
+  /** The run's budget left after its spend and reservations, not counting the reservation `exceptReservation`. */
+  getRemainingBudgetUsd?: (exceptReservation?: string) => number | undefined;
   /** Reserves USD budget for an in-flight or unsettled delegated child run. */
   reserveDelegatedBudgetUsd?: (amountUsd: number, reservationKey: string) => void;
   /** Releases a previously reserved delegated child budget entry. */
@@ -2305,8 +2306,8 @@ export function createCamelRunDelegateExtension(
     { open: true },
   );
 
-  const resolveChildSpendLimit = (baseLimit?: number): number | undefined => {
-    const remaining = options.getRemainingBudgetUsd?.();
+  const resolveChildSpendLimit = (baseLimit?: number, exceptReservation?: string): number | undefined => {
+    const remaining = options.getRemainingBudgetUsd?.(exceptReservation);
     const finiteBase =
       typeof baseLimit === "number" && Number.isFinite(baseLimit) && baseLimit >= 0
         ? baseLimit
@@ -2449,9 +2450,12 @@ export function createCamelRunDelegateExtension(
       childBranch = repoRec.defaultRef;
     }
 
-    const childSpendLimit = resolveChildSpendLimit(defCfg?.spendLimitUsd ?? config.spendLimitUsd);
+    // A parked delegate's reservation is keyed to its memoized plan (#1444): a rerun after a restart replaces its own
+    // reservation instead of counting it against the budget it hands the child (which left the child $0).
+    const reservationKey = park ? `res_${park.plan.idempotencyKey}` : randomId("res", 6);
+    const childSpendLimit = resolveChildSpendLimit(defCfg?.spendLimitUsd ?? config.spendLimitUsd, park ? reservationKey : undefined);
     let pendingReservationKey =
-      childSpendLimit !== undefined && childSpendLimit > 0 ? randomId("res", 6) : null;
+      childSpendLimit !== undefined && childSpendLimit > 0 ? reservationKey : null;
     if (pendingReservationKey && childSpendLimit !== undefined) {
       options.reserveDelegatedBudgetUsd?.(childSpendLimit, pendingReservationKey);
     }

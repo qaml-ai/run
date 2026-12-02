@@ -4927,7 +4927,7 @@ export class TenantDO extends DurableObject<Env> {
     commit?: string;
     /** Also points this agent at the new repo (what `updateAgentRepo` does), in the same call; `branch` defaults to the repo's. */
     forAgent?: { agentId: string; branch?: string };
-  }): Promise<RepoRecord> {
+  }): Promise<RepoRecord & { agentIndexed?: true }> {
     const profile = this.requireProfile();
     const repoId = body?.repoId || randomId("repo", 8);
     const name = body?.name?.trim() || repoId;
@@ -4982,6 +4982,9 @@ export class TenantDO extends DurableObject<Env> {
       defaultRef,
       commit,
       createdAt,
+      // The acknowledgement that the agent's index row points at this repo (#1444). A TenantDO from before forAgent
+      // returns the repo without it, and the AgentDO then records the repo itself.
+      ...(body?.forAgent ? { agentIndexed: true as const } : {}),
     };
   }
 
