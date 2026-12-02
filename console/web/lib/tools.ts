@@ -8,17 +8,26 @@ export interface ToolInfo {
   common: boolean;
 }
 
-/** The built-in tools, in the order the console lists them. */
+/**
+ * The built-in tools, in the order the console lists them. The id is the name the API takes; the line says what it
+ * lets the agent do, checked against the suites in v2/worker/src/pi (workflow-guards.ts `enabledBySuite`).
+ */
 export const TOOLS: ToolInfo[] = [
-  { id: "files", description: "Read, write and search files in the agent's workspace.", common: true },
-  { id: "bash", description: "Run shell commands in a private sandbox.", common: true },
+  // read, write, edit, list_files, grep_files, delete_file, view_image, and the repository's versions.
+  { id: "files", description: "Read, write and search its files, and look at the images among them.", common: true },
+  { id: "bash", description: "Run commands and scripts on a private computer of its own.", common: true },
   { id: "web_fetch", description: "Open a web page and read it.", common: true },
   { id: "web_search", description: "Search the web.", common: true },
-  { id: "codemode", description: "Write short scripts that call several tools in one step.", common: false },
-  { id: "images", description: "Create images, and look at the ones it's given.", common: false },
-  { id: "delegate", description: "Hand work to other agents and wait for their answers.", common: false },
-  { id: "workflows", description: "Split a big job across many agents and keep it going after the run ends.", common: false },
-  { id: "human", description: "Ask a person a question, or for approval before acting.", common: false },
+  // The codemode tool: JavaScript that calls the agent's other tools (`await tools.<name>(args)`).
+  { id: "codemode", description: "Write a short program that uses its other tools, to do many steps in one go.", common: false },
+  // render_image: SVG to a PNG saved in its files.
+  { id: "images", description: "Draw pictures, like charts and diagrams, and save them as image files.", common: false },
+  // delegate, spawn_agent, send_message, wait_agent: helper agents it starts and hears back from.
+  { id: "delegate", description: "Hand parts of a task to helper agents and use their answers.", common: false },
+  // run_workflow: a script of steps (commands, tool calls, waits, some at once), each result kept by its key.
+  { id: "workflows", description: "Run a long job as a script of steps that can pick up where it stopped.", common: false },
+  // ask_human: the run waits for the answer.
+  { id: "human", description: "Stop and ask a person a question, or for approval, then go on with the answer.", common: false },
 ];
 
 const listed = (value: string) => TOOLS.some(tool => tool.id === value);

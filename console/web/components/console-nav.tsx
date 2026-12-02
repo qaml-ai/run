@@ -19,25 +19,47 @@ export const navItem = (active: boolean) =>
       : "text-muted-foreground hover:bg-muted hover:text-foreground",
   );
 
-function NavLink({ item, to = item.to, active }: { item: NavItem; to?: string; active: boolean }) {
+function NavLink({ item, to = item.to, active, needsYou }: { item: NavItem; to?: string; active: boolean; needsYou?: number }) {
   return (
     <Link to={to} aria-current={active ? "page" : undefined} className={navItem(active)}>
       <item.icon aria-hidden="true" className="size-4 shrink-0" />
       {item.label}
+      {!!needsYou && <NeedsYouCount count={needsYou} />}
     </Link>
+  );
+}
+
+/**
+ * How many agents need you (waiting for an answer, or their latest run failed), at the end of the Agents item: the
+ * same ink square as the Agents list's Needs you line, then the number. Nothing while none do.
+ */
+export function NeedsYouCount({ count }: { count: number }) {
+  return (
+    <span className="text-foreground ml-auto flex shrink-0 items-center gap-1.5 font-mono text-xs tabular-nums">
+      <span aria-hidden="true" className="bg-foreground size-1.5" />
+      {count}
+      <span className="sr-only">{count === 1 ? " needs you" : " need you"}</span>
+    </span>
   );
 }
 
 /**
  * The main nav: what you watch (Overview, Agents, Usage), a rule, then the building blocks (Definitions,
  * Repositories, Integrations). `current` is the `to` of the place shown; `overviewTo` is where Overview goes
- * ("overview" while home is still Get started, so the item always opens the real Overview).
+ * ("overview" while home is still Get started, so the item always opens the real Overview). Agents carries how many
+ * agents need you.
  */
-export function MainNav({ current, overviewTo = "" }: { current?: string; overviewTo?: string }) {
+export function MainNav({ current, overviewTo = "", needsYou }: { current?: string; overviewTo?: string; needsYou?: number }) {
   return (
     <nav aria-label="Main" className="flex flex-col gap-0.5">
       {WATCH_NAV.map(item => (
-        <NavLink key={item.to} item={item} to={item.to === "" ? overviewTo : item.to} active={current === item.to} />
+        <NavLink
+          key={item.to}
+          item={item}
+          to={item.to === "" ? overviewTo : item.to}
+          active={current === item.to}
+          needsYou={item.to === "agents" ? needsYou : undefined}
+        />
       ))}
       <div aria-hidden="true" className="bg-sidebar-border mx-2.5 my-2.5 h-px" />
       {BUILD_NAV.map(item => <NavLink key={item.to} item={item} active={current === item.to} />)}

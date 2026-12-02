@@ -216,8 +216,8 @@ describe("AgentPage", () => {
     const writes = renderAgentPage("/settings");
 
     fireEvent.change(await screen.findByLabelText("Instructions"), { target: { value: "Triage urgent tickets first." } });
-    fireEvent.click(screen.getByRole("button", { name: /^Advanced · sub-agent spend limit/ }));
-    fireEvent.change(await screen.findByLabelText("Sub-agent spend limit"), { target: { value: "12.5" } });
+    fireEvent.click(screen.getByRole("button", { name: /^Advanced · helper agent spend limit/ }));
+    fireEvent.change(await screen.findByLabelText("Helper agent spend limit"), { target: { value: "12.5" } });
     fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
 
     expect(await screen.findByText("Saved. Changes apply from the next run.")).toBeTruthy();
@@ -231,10 +231,10 @@ describe("AgentPage", () => {
     const writes = renderAgentPage("/settings", "running");
 
     fireEvent.click(await screen.findByRole("button", { name: /^Advanced/ }));
-    fireEvent.change(await screen.findByLabelText("Sub-agent spend limit"), { target: { value: "12.5" } });
+    fireEvent.change(await screen.findByLabelText("Helper agent spend limit"), { target: { value: "12.5" } });
 
     expect(screen.getByRole("status").textContent).toBe(
-      "support-triage is running. The model and sub-agent spend limit can only change between runs; Save comes back when this run ends.",
+      "support-triage is running. The model and helper agent spend limit can only change between runs; Save comes back when this run ends.",
     );
     const save = screen.getByRole<HTMLButtonElement>("button", { name: "Save changes" });
     expect(save.disabled).toBe(true);
@@ -249,11 +249,11 @@ describe("AgentPage", () => {
     const writes = renderAgentPage("/settings", "idle", { lastRun: waiting });
 
     fireEvent.click(await screen.findByRole("button", { name: /^Advanced/ }));
-    fireEvent.change(await screen.findByLabelText("Sub-agent spend limit"), { target: { value: "12.5" } });
+    fireEvent.change(await screen.findByLabelText("Helper agent spend limit"), { target: { value: "12.5" } });
 
     const status = screen.getByRole("status");
     expect(status.textContent).toBe(
-      "The model and sub-agent spend limit can only change between runs. Save comes back when this run ends. It's waiting for your approval in Chat.",
+      "The model and helper agent spend limit can only change between runs. Save comes back when this run ends. It's waiting for your approval in Chat.",
     );
     expect(within(status).getByRole("link", { name: "Chat" }).getAttribute("href")).toBe(agentUrl);
     expect(screen.getByRole<HTMLButtonElement>("button", { name: "Save changes" }).disabled).toBe(true);
@@ -291,9 +291,9 @@ describe("AgentPage", () => {
 
     await screen.findByLabelText("Model");
     expect(screen.queryByRole("button", { name: "Use the default model" })).toBeNull();
-    // The header's meta line, the Settings intro and the Details list all link it.
+    // The header's meta line and the Settings intro link it (Details no longer repeats it).
     const links = screen.getAllByRole("link", { name: "support-agent" });
-    expect(links.length).toBe(3);
+    expect(links.length).toBe(2);
     for (const link of links) expect(link.getAttribute("href")).toBe("/console/definitions?edit=support-agent");
   });
 

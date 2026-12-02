@@ -249,15 +249,18 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
                 <ChevronRight className="text-muted-foreground size-4 shrink-0 transition-transform duration-150 group-data-panel-open/advanced:rotate-90 motion-reduce:transition-none" aria-hidden="true" />
                 <span className="text-[15px]/[22px] font-semibold">Advanced</span>
                 <span className="text-muted-foreground min-w-0 truncate text-[13px]/5">
-                  · sub-agent spend limit{!advancedOpen && draft.spendLimit !== undefined && ", edited"}
+                  · helper agent spend limit{!advancedOpen && draft.spendLimit !== undefined && ", edited"}
                 </span>
               </CollapsibleTrigger>
               <CollapsibleContent>
                 <div className="grid gap-2 border-t px-5 py-5">
                   <div className="flex items-center gap-1">
-                    <label htmlFor="settings-spend" className="text-[13px]/5 font-medium">Sub-agent spend limit</label>
-                    <InfoTip label="About the sub-agent spend limit">
-                      Caps what each sub-agent this agent starts can spend. To cap a whole run, pass <code>spendLimitUsd</code> when you start the run.
+                    <label htmlFor="settings-spend" className="text-[13px]/5 font-medium">Helper agent spend limit</label>
+                    {/* The agent's spendLimitUsd caps each run it starts on a helper (delegate, spawn_agent, send_message). */}
+                    <InfoTip label="About the helper agent spend limit" docs="tools" docsLabel="Tools docs">
+                      With the <code>delegate</code> tool, this agent hands parts of a task to helper agents. Each task it hands
+                      over stops once it has spent this much. It doesn't cap this agent's own runs: pass <code>spendLimitUsd</code> when
+                      you start one.
                     </InfoTip>
                   </div>
                   <div className="relative w-36">
@@ -273,9 +276,9 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
                     />
                   </div>
                   {problems.spendLimit && <p role="alert" className="text-destructive text-xs/4">{problems.spendLimit}</p>}
-                  {!problems.spendLimit && !agent.builtins.includes("delegate") && (
+                  {!problems.spendLimit && !builtins.includes("delegate") && (
                     <p className="text-muted-foreground text-xs/4">
-                      This agent starts sub-agents only with the <span className="font-mono">delegate</span> tool, which is off.
+                      It starts helper agents only with the <span className="font-mono">delegate</span> tool, which is off.
                     </p>
                   )}
                 </div>
@@ -290,8 +293,8 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
                   {error
                     ?? (waitForRun
                       ? waiting
-                        ? <>The model and sub-agent spend limit can only change between runs. Save comes back when this run ends. It's waiting for your {waitsOn} in <Link to={`agents/${agent.id}`} className="font-medium underline underline-offset-4">Chat</Link>.</>
-                        : `${agent.key} is running. The model and sub-agent spend limit can only change between runs; Save comes back when this run ends.`
+                        ? <>The model and helper agent spend limit can only change between runs. Save comes back when this run ends. It's waiting for your {waitsOn} in <Link to={`agents/${agent.id}`} className="font-medium underline underline-offset-4">Chat</Link>.</>
+                        : `${agent.key} is running. The model and helper agent spend limit can only change between runs; Save comes back when this run ends.`
                       : invalid
                         ? "Fix the field marked above to save."
                         : dirty
@@ -314,27 +317,28 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
           )}
         </form>
 
+        {/* What the page doesn't already say: the name is the title and the definition is linked above, so neither repeats. */}
         <Card className="min-w-0 xl:sticky xl:top-8 xl:col-start-2 xl:row-span-2 xl:row-start-1 xl:self-start">
           <CardHeader>
             <CardTitle>Details</CardTitle>
           </CardHeader>
           <CardContent>
             <dl className="grid gap-3.5 text-[13px]/5">
-              <Detail label="Agent ID">
+              <Detail label="Agent ID" info="Your code can reach the agent by this ID or by its name.">
                 <span className="flex min-w-0 items-center gap-0.5">
                   <span className="truncate font-mono text-xs/5">{middle(agent.id)}</span>
                   <CopyButton value={agent.id} label="Copy agent ID" className="-my-1" />
                 </span>
               </Detail>
-              <Detail label="Name" info="Your code finds the agent by this name: it's the key in the API. A name can't change; duplicate the agent to get a new one.">
-                <span className="flex min-w-0 items-center gap-0.5">
-                  <span className="truncate font-mono text-xs/5">{agent.key}</span>
-                  <CopyButton value={agent.key} label="Copy name" className="-my-1" />
-                </span>
-              </Detail>
-              <Detail label="Definition">
-                {agent.definition ? <RefLink to={`definitions?edit=${encodeURIComponent(agent.definition)}`}>{agent.definition}</RefLink> : <EmptyCell />}
-              </Detail>
+              {/* A channel's agent is titled by its channel and conversation: its name, which code uses, is only here. */}
+              {agent.key.startsWith("ch_") && (
+                <Detail label="Name" info="Your code reaches the agent by this name.">
+                  <span className="flex min-w-0 items-center gap-0.5">
+                    <span className="truncate font-mono text-xs/5">{agent.key}</span>
+                    <CopyButton value={agent.key} label="Copy name" className="-my-1" />
+                  </span>
+                </Detail>
+              )}
               <Detail label="Repository">
                 {agent.repoId ? (
                   <span className="flex min-w-0 flex-wrap items-baseline gap-x-1.5">
@@ -348,10 +352,8 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
                   <span className="font-mono text-xs/5">{agent.keyScope}</span>
                 </Detail>
               )}
-              <Detail label="Queue" info="Messages that arrive while the agent is busy wait their turn: each gets its own run, or they're batched into one. Change it from your code.">
-                {agent.queue.mode === "batch"
-                  ? `Batched${agent.queue.windowMs ? `, ${agent.queue.windowMs >= 1000 ? `${agent.queue.windowMs / 1000}s` : `${agent.queue.windowMs}ms`} window` : ""}`
-                  : "One run per message"}
+              <Detail label="While running" info="Messages sent while the agent is running wait for that run to end. Then each gets a run of its own, or the waiting ones run together as one. Change it from your code.">
+                {queueText(agent.queue)}
               </Detail>
               <Detail label="Messages">{agent.messageCount.toLocaleString("en-US")}</Detail>
               <Detail label="Created">{formatDate(agent.createdAt)}</Detail>
@@ -422,6 +424,17 @@ function Detail({ label, info, children }: { label: string; info?: string; child
   );
 }
 
+/**
+ * What happens to messages sent while the agent runs (its `queue`): each waits for a run of its own, or the waiting
+ * ones run as one. A batching agent first gathers for its window, which the agent holds to 5 seconds at most.
+ */
+export function queueText(queue: AgentDetail["queue"]): string {
+  if (queue.mode !== "batch") return "New messages wait, one run each";
+  const ms = Math.min(queue.windowMs, 5_000);
+  const window = ms >= 1000 ? `${Math.round(ms / 100) / 10}s` : `${ms}ms`;
+  return `New messages wait, then run as one${ms > 0 ? `, gathered for ${window}` : ""}`;
+}
+
 /** A long id with its middle left out ("agt_22ec…48735"); the copy button copies all of it. */
 const middle = (id: string) => (id.length > 14 ? `${id.slice(0, 8)}…${id.slice(-5)}` : id);
 
@@ -443,7 +456,7 @@ function connectedExtras(agent: AgentDetail) {
 
 /** Why a save stopped, in plain words, and what did save before it. */
 function failureText(agent: AgentDetail, saved: SettingsField[], error: Error) {
-  const names: Record<SettingsField, string> = { model: "the model", spendLimitUsd: "the sub-agent spend limit", instructions: "the instructions", builtins: "the tools" };
+  const names: Record<SettingsField, string> = { model: "the model", spendLimitUsd: "the helper agent spend limit", instructions: "the instructions", builtins: "the tools" };
   const before = saved.length ? `Saved ${saved.map(field => names[field]).join(" and ")}. ` : "";
   const code = error instanceof ApiError ? error.code : undefined;
   const status = error instanceof ApiError ? error.status : undefined;

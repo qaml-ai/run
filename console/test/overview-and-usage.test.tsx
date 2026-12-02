@@ -307,7 +307,7 @@ describe("overview & usage v2", () => {
     expect(within(researchBot).getByText("Running")).toBeTruthy();
     // An idle agent's status is muted text, never a blank cell.
     expect(within(agentsTable.getByRole("row", { name: /helper/ })).getByText("Not running")).toBeTruthy();
-    expect(agentsTable.getByRole("columnheader", { name: "Last active" }).className).toContain("text-right");
+    expect(agentsTable.getByRole("columnheader", { name: "Last run" }).className).toContain("text-right");
     expect(screen.getByRole("link", { name: "All agents" }).getAttribute("href")).toBe("/console/agents");
     expect(screen.queryByText("$42.50")).toBeNull();
     expect(screen.queryByText(/\b(?:credit|balance)\b/i)).toBeNull();
@@ -496,9 +496,10 @@ describe("usage by agent", () => {
     // Header, five agents, Show all, then Not tied to an agent.
     expect(rows).toHaveLength(8);
     expect(panel.getByRole("link", { name: "support" }).getAttribute("href")).toBe("/console/agents/agt_support");
-    // Wide screens show the models; the phone line (hidden there) says the calls.
-    expect(cells(rows[1])).toEqual(["supportopenai/gpt-510 calls", "10", "1.2K", "40%", "$40.0040%"]);
-    expect(cells(rows[7])[0]).toBe("Not tied to an agent");
+    // Wide screens show the models; the phone line (hidden there) says the calls and share. The stub answers twice the
+    // range with the same figures, so nothing was spent in the days before: New (usage-by-agent-change.test.tsx has more).
+    expect(cells(rows[1])).toEqual(["supportopenai/gpt-510 calls · 40% of spend", "10", "1.2K", "40%", "New", "$40.00New"]);
+    expect(cells(rows[7])[0]).toMatch(/^Not tied to an agent/);
     expect(panel.queryByText("janitor")).toBeNull();
 
     fireEvent.click(panel.getByRole("button", { name: "Show all 6 agents" }));
@@ -519,11 +520,11 @@ describe("usage by agent", () => {
     expect(await panel.findByText(`No agent has spent since ${today}.`)).toBeTruthy();
     // The days before the split have a line of their own, so they don't read as spend with no agent.
     const rows = panel.getAllByRole("row");
-    expect(cells(rows.at(-2)!)[0]).toBe("Not tied to an agent");
+    expect(cells(rows.at(-2)!)[0]).toMatch(/^Not tied to an agent/);
     expect(cells(rows.at(-2)!).at(-1)).toContain("$30.00");
-    expect(cells(rows.at(-1)!)[0]).toBe(`Before ${today}`);
+    expect(cells(rows.at(-1)!)[0]).toMatch(new RegExp(`^Before ${today}`));
     expect(cells(rows.at(-1)!).at(-1)).toContain("$70.00");
-    expect(screen.getByText(`Spend is split by agent from ${today}, so spend before then has a line of its own. Not tied to an agent: one-off runs, decisions, images and transcriptions.`)).toBeTruthy();
+    expect(screen.getByText(`Spend is split by agent from ${today}, so spend before then has a line of its own and there's nothing to compare with yet. Not tied to an agent: one-off runs, decisions, images and transcriptions.`)).toBeTruthy();
     expect(panel.queryByText("$0.00")).toBeNull();
   });
 
@@ -610,7 +611,7 @@ describe("overview: failed runs", () => {
     expect(screen.queryByText("Failed · 24h")).toBeNull();
   });
 
-  it("lists what needs you first in its agents panel", async () => {
+  it("lists what needs you first, in Needs you, and the rest in its agents panel", async () => {
     stub([
       agent("quiet", { updatedAt: NOW, latestRun: { id: "r1", status: "completed", at: NOW } }),
       agent("broken", { updatedAt: NOW - 7_200_000, latestRun: { id: "r2", status: "failed", at: NOW - 7_200_000 } }),
@@ -619,7 +620,10 @@ describe("overview: failed runs", () => {
     render(<OverviewPage />);
 
     await screen.findByRole("link", { name: "quiet" });
-    const names = [...document.querySelectorAll("tbody [data-slot=table-name]")].map(name => name.textContent);
-    expect(names).toEqual(["asking", "broken", "quiet"]);
+    const names = (heading: string) => [...screen.getByRole("heading", { name: heading }).closest("[data-slot=table-frame]")!
+      .querySelectorAll("tbody [data-slot=table-name]")].map(name => name.textContent);
+    expect(names("Needs you")).toEqual(["asking", "broken"]);
+    // Not repeated below.
+    expect(names("Agents")).toEqual(["quiet"]);
   });
 });

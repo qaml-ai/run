@@ -57,7 +57,7 @@ it("saves edited instructions alongside the unshown fields from the fresh defini
 it("omits cleared fields and keeps the migration marker when saving without a model", async () => {
   const requests = await editDefinition();
   fireEvent.click(screen.getByRole("button", { name: /^Advanced/ }));
-  fireEvent.change(screen.getByLabelText(/^Spend limit/), { target: { value: "" } });
+  fireEvent.change(screen.getByLabelText(/^Helper agent spend limit/), { target: { value: "" } });
   fireEvent.click(screen.getByRole("button", { name: "Use the account default" }));
   fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
@@ -71,7 +71,7 @@ it("omits cleared fields and keeps the migration marker when saving without a mo
 it("has no Sleep after field: idleTtlSeconds does nothing", async () => {
   await editDefinition();
   fireEvent.click(screen.getByRole("button", { name: /^Advanced/ }));
-  expect(screen.getByRole("button", { name: /^Advanced/ }).textContent).toMatch(/· spend limit, model key set, MCP servers$/);
+  expect(screen.getByRole("button", { name: /^Advanced/ }).textContent).toMatch(/· helper agent spend limit, model key set, MCP servers$/);
   expect(screen.queryByLabelText("Sleep after")).toBeNull();
 });
 

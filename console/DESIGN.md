@@ -66,7 +66,9 @@ edited; motifs pause offscreen and paint a still frame under reduced motion.
   `settings/billing?add=credit`. Every old URL keeps working through `redirectFor`; unknown paths are a 404.
 - **One container.** Every page sits in the same `max-w-6xl` column, so titles share one left edge. Settings
   (`max-w-4xl`) and Get started (`max-w-3xl`) are narrower inside it, on the same edge. Gutters are 16px on phones,
-  24px from 640px, 40px from 1024px. Pages don't add their own outer width.
+  24px from 640px, 40px from 1024px. Pages don't add their own outer width. The one exception is an agent's Chat:
+  under the header and tabs (which keep the left edge), the transcript and composer share a centred 768px reading
+  column.
 - **Notices** (out of credit, a moved v1 account) sit at the top of the page column, as `Alert`s, the same way on every
   page. Low credit only marks the Credit row ("· low").
 - **Unsaved edits** register `useNavigationGuard` (`web/lib/router.tsx`): leaving asks through `NavigationPrompt`
@@ -79,6 +81,10 @@ edited; motifs pause offscreen and paint a still frame under reduced motion.
 - A dialog opened over a sheet or another dialog brings its own backdrop, so what's under it dims and takes no clicks.
 - Lists that can grow are paged on the server or in the page; only the page in view is polled, and list pages never
   make a request per row.
+- **Agents** come from one shared list (`web/lib/agent-index.ts`) that the sidebar, Overview, Agents, Definitions and
+  Repositories all read, so nothing polls twice. Past the 200 the API lists at once, it walks the pages, up to the
+  2,000 most recently active. No list stops silently: one that holds only part of an account says so with both counts,
+  and Agents' search then asks the server, which finds any agent by the start of its name.
 
 ## Components: which to use
 
@@ -147,6 +153,10 @@ channel "Ready" or "Off" (its Needs setup, Not paired, Disconnected and Can't re
 "Off" (Failed when its latest delivery failed). One word per state: "Running", never "Working" or "busy". Failures
 show their class and time ("Model error · 2h ago", "Server error (500) · 2h ago"); the message is in the run sheet.
 
+**Needs you** is an agent waiting for an answer or whose latest run failed. It's the same set everywhere: the panel
+that opens Overview while there are any, the Agents list's line and filter, and the count on the sidebar's Agents item
+(an ink square and the number; a square on the phone's menu button).
+
 ## Copy
 
 Say what it does for the reader, in plain words and sentence case. One noun per concept. No infrastructure in UI copy
@@ -155,7 +165,9 @@ name an API term when someone needs it. En dash "–" for an empty value.
 
 | Concept | Say |
 | --- | --- |
+| an agent | "An agent is one ongoing conversation with its own memory and files. Make one per job, or one per user or ticket when each needs its own memory." Said once, in `web/lib/agents.ts` (`AGENT_IS`, `AGENT_PATTERNS`) |
 | the agent's `key` | **Name** ("Your code uses this name to find the agent") |
+| an agent a channel made | its channel's name, then the conversation, muted ("support-slack · C05SUPPORT_…"); a channel's test agent isn't listed |
 | tenant | **account**, "Account ID" |
 | built-in suites | **Tools** |
 | provider key, BYOK | **your own model key**; "provider key" on Models only |

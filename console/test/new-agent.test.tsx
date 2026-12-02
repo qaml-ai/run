@@ -25,6 +25,8 @@ async function openNewAgent(name: string, lookup: Response) {
     if (path === "/console/v2/me") return json({ defaultModel: "azure/gpt-6.1-terra" });
     if (path === "/console/v2/definitions") return json({ definitions: [] });
     if (path === "/console/v2/repos") return json({ repos: [] });
+    // The list reads channel names once, to name the agents channels make.
+    if (path === "/console/v2/channels") return json({ channels: [] });
     requests.push(`${init.method} ${path}`);
     if (path === `/console/v2/agents/${encodeURIComponent(name)}`) {
       if (init.method === "GET") return lookup;

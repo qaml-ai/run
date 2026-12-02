@@ -94,6 +94,7 @@ describe("v2 console resource pages", () => {
         if (path === "/console/v2/webhooks") {
           return json({ webhooks: [{ id: "wh_1", url: "https://hooks.example.com/cr", events: ["run_completed"], enabled: true, createdAt: 1 }] });
         }
+        if (path === "/console/v2/agents") return json({ agents: [] });
         return json({});
       }),
     );
