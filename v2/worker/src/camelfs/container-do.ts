@@ -52,8 +52,11 @@ export function environmentHolderName(tenantId: string, envKey: string): string 
   return `env:${tenantId}:${envKey}`;
 }
 const BLOB_HEADERS = { "Cache-Control": "private, no-store" };
-/** 4: read-only workspaces; 5: environments (/env/install, `envKey` in the mount). The Worker replaces a container on another daemon. */
-const DAEMON_PROTOCOL = 5;
+/**
+ * 4: read-only workspaces; 5: environments (/env/install, `envKey` in the mount); 6: Claude Managed Agents' session
+ * directory (sessionDir: /mnt/session) and `/workspace` as the workspace root. The Worker replaces a container on another daemon.
+ */
+const DAEMON_PROTOCOL = 6;
 
 /** Only the platform's outbound binding supplies props; HTTP callers cannot select a DO. */
 export class CamelfsBlobGateway extends WorkerEntrypoint<Env, { containerId: string }> {

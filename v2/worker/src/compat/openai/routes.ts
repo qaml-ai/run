@@ -930,29 +930,30 @@ function streamDeps(ctx: Ctx, doc: SessionDoc) {
   };
 }
 
-// ---- Artifacts (files a turn changed in the session's repository) ----
+// ---- Artifacts (immutable snapshots of /workspace/outputs at the end of each turn) ----
+//
+// OpenAI publishes the files under `/workspace/outputs` as immutable artifacts when a turn completes; a later turn that
+// changes a file publishes a new artifact and the earlier one keeps its bytes. Here a turn's artifacts are the files
+// under the workspace's `outputs/` that the turn changed, read at the commit the turn ended at. They are published
+// once per turn, on the first artifact request after the turn ends, as documents (`oai.artifact`, parent the session)
+// that hold that commit: an artifact id is bound to (turn, path, content hash) and always downloads those bytes.
+// Files outside `outputs/` are never artifacts.
 
-function artifactId(runId: string, path: string): string {
-  const bytes = new TextEncoder().encode(`${runId}\n${path}`);
-  let bin = "";
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return `art_${btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "")}`;
+const KIND_ARTIFACT = "artifact";
+/** One marker per published turn (`<session>:<turn>`), so a turn is published once and a deleted artifact stays deleted. */
+const KIND_ARTIFACT_TURN = "artifact_turn";
+const OUTPUTS_DIR = "outputs";
+const TERMINAL_RUN = new Set(["completed", "failed", "cancelled"]);
+const MAX_ARTIFACTS_PER_TURN = 500;
+
+interface ArtifactDoc extends Json {
+  artifact: Json;
+  source: { repoId: string; commit: string; path: string; hash: string };
 }
 
-function parseArtifactId(id: string): { runId: string; path: string } | null {
-  if (!id.startsWith("art_") || id.length > 2048) return null;
-  try {
-    const b64 = id.slice(4).replace(/-/g, "+").replace(/_/g, "/");
-    const bin = atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4));
-    const text = new TextDecoder().decode(Uint8Array.from(bin, (ch) => ch.charCodeAt(0)));
-    const sep = text.indexOf("\n");
-    if (sep <= 0) return null;
-    const path = text.slice(sep + 1);
-    if (!path || path.startsWith("/") || path.split("/").includes("..")) return null;
-    return { runId: text.slice(0, sep), path };
-  } catch {
-    return null;
-  }
+async function artifactId(sessionId: string, turnId: string, path: string, hash: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${sessionId}\n${turnId}\n${path}\n${hash}`)));
+  return `artifact_${[...digest].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
 }
 
 async function sessionRepo(ctx: Ctx, doc: SessionDoc): Promise<string> {
@@ -960,42 +961,67 @@ async function sessionRepo(ctx: Ctx, doc: SessionDoc): Promise<string> {
   return repo.repoId;
 }
 
-async function readRepoFile(ctx: Ctx, repoId: string, path: string): Promise<{ size: number; content: string | null; base64: string | null; binary: boolean } | null> {
-  try {
-    return await v2(ctx, "GET", `/v2/repos/${encodeURIComponent(repoId)}/files?path=${encodeURIComponent(path)}`);
-  } catch (err) {
-    if (err instanceof OpenAICompatError && err.status === 404) return null;
-    throw err;
+function isOutputPath(path: string): boolean {
+  return path.startsWith(`${OUTPUTS_DIR}/`) && !path.split("/").includes("..");
+}
+
+/** Publishes the artifacts of every ended turn not yet published. Idempotent; concurrent calls write the same ids. */
+async function publishArtifacts(ctx: Ctx, doc: SessionDoc): Promise<void> {
+  const state = await readState(ctx, doc);
+  const ended = state.runs.filter((r) => TERMINAL_RUN.has(r.status));
+  if (ended.length === 0) return;
+  const pending: RunRecord[] = [];
+  for (const r of ended) {
+    if (!(await docGet(ctx, KIND_ARTIFACT_TURN, `${doc.id}:${r.id}`))) pending.push(r);
+  }
+  if (pending.length === 0) return;
+  const withOutputs = pending.filter((r) => (r.filesChanged ?? []).some(isOutputPath));
+  const commits = withOutputs.length > 0 ? await stubOf(ctx, doc).getRunRepoCommits(withOutputs.map((r) => r.id)) : {};
+  const repoId = withOutputs.length > 0 ? await sessionRepo(ctx, doc) : "";
+  const environmentId = String((doc.environment as Json).id ?? "none");
+  for (const r of pending) {
+    const changed = new Set((r.filesChanged ?? []).filter(isOutputPath));
+    if (changed.size > 0) {
+      const commit = commits[r.id];
+      if (!commit) {
+        // The turn changed outputs but recorded no end commit: there is no snapshot to bind ids to. Refuse rather than
+        // publish the live (mutable) workspace.
+        throw new OpenAICompatError(500, "server_error", `Turn ${r.id} has no recorded workspace commit; its artifacts cannot be published.`, "artifact_snapshot_unavailable");
+      }
+      const listed = await v2<{ commit: string; entries: Array<{ path: string; type: string; size: number; hash: string }> }>(
+        ctx,
+        "GET",
+        `/v2/repos/${encodeURIComponent(repoId)}/ls?at=${encodeURIComponent(commit)}&path=${OUTPUTS_DIR}&recursive=1`,
+      );
+      const files = listed.entries.filter((e) => e.type === "file" && changed.has(e.path)).sort((a, b) => a.path.localeCompare(b.path));
+      const endedAt = r.endedAt ?? r.startedAt;
+      for (const [i, e] of files.slice(0, MAX_ARTIFACTS_PER_TURN).entries()) {
+        const id = await artifactId(doc.id, r.id, e.path, e.hash);
+        const artifact: Json = {
+          id,
+          object: "agent.session.artifact",
+          created_at: nowSec(endedAt),
+          environment_id: environmentId,
+          path: `/workspace/${e.path}`,
+          session_id: doc.id,
+          size_bytes: e.size,
+          turn_id: r.id,
+        };
+        const art: ArtifactDoc = { artifact, source: { repoId, commit: listed.commit, path: e.path, hash: e.hash } };
+        // createdAt orders the list: by turn, then path.
+        await docPut(ctx, KIND_ARTIFACT, id, art, { parent: doc.id, ifAbsent: true, createdAt: endedAt * 1000 + i });
+      }
+    }
+    await docPut(ctx, KIND_ARTIFACT_TURN, `${doc.id}:${r.id}`, { session_id: doc.id, turn_id: r.id }, { parent: doc.id, ifAbsent: true });
   }
 }
 
-async function listArtifacts(ctx: Ctx, doc: SessionDoc): Promise<Json[]> {
-  const state = await readState(ctx, doc);
-  const changed = state.runs.filter((r) => (r.filesChanged ?? []).length > 0);
-  if (changed.length === 0) return [];
-  const repoId = await sessionRepo(ctx, doc);
-  const out: Json[] = [];
-  const deleted = new Set((doc.deleted_artifacts as string[] | undefined) ?? []);
-  for (const r of changed) {
-    for (const path of r.filesChanged.slice(0, 200)) {
-      const id = artifactId(r.id, path);
-      if (deleted.has(id)) continue;
-      const file = await readRepoFile(ctx, repoId, path);
-      if (!file) continue;
-      out.push({
-        id,
-        object: "agent.session.artifact",
-        created_at: nowSec(r.endedAt ?? r.startedAt),
-        environment_id: (doc.environment as Json).id ?? "none",
-        path,
-        session_id: doc.id,
-        size_bytes: file.size,
-        turn_id: r.id,
-      });
-      if (out.length >= 1000) return out;
-    }
+async function loadArtifactDoc(ctx: Ctx, doc: SessionDoc, id: string): Promise<ArtifactDoc> {
+  if (/^artifact_[0-9a-f]{64}$/.test(id)) {
+    const art = (await docGet(ctx, KIND_ARTIFACT, id)) as ArtifactDoc | null;
+    if (art && (art.artifact as Json).session_id === doc.id) return art;
   }
-  return out;
+  throw notFound("artifact", id);
 }
 
 // ---- Automations ----
@@ -1944,33 +1970,43 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
   app.get("/agents/sessions/:id/artifacts", h(async (ctx, c) => {
     const q = listQuery(c);
     const doc = await loadSession(ctx, param(c, "id"));
-    return json(pageOf(await listArtifacts(ctx, doc), q));
+    const environmentId = c.req.query("environment_id");
+    await publishArtifacts(ctx, doc);
+    if (environmentId && environmentId !== String((doc.environment as Json).id ?? "none")) return json(listOf([], false));
+    if (q.after) await loadArtifactDoc(ctx, doc, q.after);
+    const page = await docList(ctx, KIND_ARTIFACT, { parent: doc.id, after: q.after, limit: q.limit, order: q.order });
+    return json(listOf(page.docs.map((d) => (d as ArtifactDoc).artifact), page.hasMore));
   }));
   const loadArtifact = async (ctx: Ctx, c: C) => {
     const doc = await loadSession(ctx, param(c, "id"));
-    const id = param(c, "artifactId");
-    const parsed = parseArtifactId(id);
-    if (!parsed || ((doc.deleted_artifacts as string[] | undefined) ?? []).includes(id)) throw notFound("artifact", id);
-    const art = (await listArtifacts(ctx, doc)).find((a) => a.id === id);
-    if (!art) throw notFound("artifact", id);
-    return { doc, art, path: parsed.path };
+    await publishArtifacts(ctx, doc);
+    return { doc, art: await loadArtifactDoc(ctx, doc, param(c, "artifactId")) };
   };
-  app.get("/agents/sessions/:id/artifacts/:artifactId", h(async (ctx, c) => json((await loadArtifact(ctx, c)).art)));
+  app.get("/agents/sessions/:id/artifacts/:artifactId", h(async (ctx, c) => json((await loadArtifact(ctx, c)).art.artifact)));
   app.get("/agents/sessions/:id/artifacts/:artifactId/content", h(async (ctx, c) => {
-    const { doc, path, art } = await loadArtifact(ctx, c);
-    if (Number(art.size_bytes) > MAX_ARTIFACT_BYTES) throw invalid(`Artifacts larger than ${MAX_ARTIFACT_BYTES} bytes cannot be downloaded here.`);
-    const file = await readRepoFile(ctx, await sessionRepo(ctx, doc), path);
-    if (!file) throw notFound("artifact", String(art.id));
+    const { art } = await loadArtifact(ctx, c);
+    const size = Number(art.artifact.size_bytes);
+    if (size > MAX_ARTIFACT_BYTES) throw invalid(`Artifacts larger than ${MAX_ARTIFACT_BYTES} bytes cannot be downloaded here.`);
+    const { repoId, commit, path } = art.source;
+    // The commit the turn ended at, never the live workspace: the bytes this id was published with.
+    const file = await v2<{ size: number; content: string | null; base64: string | null }>(
+      ctx,
+      "GET",
+      `/v2/repos/${encodeURIComponent(repoId)}/files?path=${encodeURIComponent(path)}&at=${encodeURIComponent(commit)}&limit=${size + 1}`,
+    );
     const bytes = file.base64 !== null && file.base64 !== undefined
       ? Uint8Array.from(atob(file.base64), (ch) => ch.charCodeAt(0))
       : new TextEncoder().encode(file.content ?? "");
-    return new Response(bytes, { status: 200, headers: { "Content-Type": "application/octet-stream" } });
+    if (bytes.byteLength !== size) {
+      throw new OpenAICompatError(500, "server_error", `Artifact ${String(art.artifact.id)}: read ${bytes.byteLength} bytes, expected ${size}.`, "artifact_snapshot_mismatch");
+    }
+    return new Response(bytes, { status: 200, headers: { "Content-Type": "application/octet-stream", "Content-Length": String(size) } });
   }));
   app.delete("/agents/sessions/:id/artifacts/:artifactId", h(async (ctx, c) => {
-    const { doc, art } = await loadArtifact(ctx, c);
-    doc.deleted_artifacts = [...((doc.deleted_artifacts as string[] | undefined) ?? []), String(art.id)].slice(-1000);
-    await saveSession(ctx, doc);
-    return json({ id: art.id, deleted: true, object: "agent.session.artifact.deleted" });
+    const { art } = await loadArtifact(ctx, c);
+    // The turn's marker stays, so the artifact is not published again; the file stays in the workspace, as at OpenAI.
+    await docDelete(ctx, KIND_ARTIFACT, String(art.artifact.id));
+    return json({ id: art.artifact.id, deleted: true, object: "agent.session.artifact.deleted" });
   }));
 
   // -- Subagents (the children the session agent delegated to) and traces (one per ended root turn) --

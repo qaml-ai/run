@@ -37,7 +37,7 @@ import type { upsertKeyedAgent } from "../../index.ts";
 import { assertSafeWebhookUrl } from "../../lib/webhook-url.ts";
 import { assertSandboxPolicyConfirmed, sandboxPolicyKeys } from "../../lib/sandbox-policy.ts";
 import { deniedWritePath, type WorkspaceAccess } from "../../lib/workspace-access.ts";
-import { CamelFsClient } from "../../camelfs.ts";
+import { CamelFsClient, useCloudflareCamelfsBackend } from "../../camelfs.ts";
 import { DEFAULT_MODEL_ID, hasKnownModelPrice, modelImageInput, warmOpenRouterPrice } from "../../pi/models.ts";
 import { getTenantStub } from "../../tenant-do.ts";
 import { ApiError, type AgentUpsertInput, type AuthContext, type Env, type McpServerSpec, type RunFile, type RunRecord } from "../../types.ts";
@@ -49,7 +49,7 @@ import {
   type NetworkPolicy,
 } from "../../lib/network-policy.ts";
 import { attachImages, checkImage, fetchImageUrl, MAX_IMAGE_BYTES, parseUserContent, type StoredImage } from "./content.ts";
-import { deleteFile, isExpired, loadFile, MAX_FILE_BYTES, NS_FILE, parseExpiresIn, putFile, readFileBytes, validateFilename, type FileDoc } from "./files.ts";
+import { deleteFile, isExpired, loadFile, MAX_FILE_BYTES, NS_FILE, parseExpiresIn, publishSessionOutputs, putFile, readFileBytes, readOutputBytes, validateFilename, type FileDoc } from "./files.ts";
 import { CompatError, errorResponse, invalid, newRequestId, notFound, notSupported, toErrorResponse, typeForStatus } from "./errors.ts";
 import { anthropicApiOrigin, importFromAnthropic } from "./importer.ts";
 import { SessionEventCursor, type SessionEventSource } from "./stream.ts";
@@ -148,10 +148,17 @@ const MAX_EVENTS_BODY_BYTES = 16 * 1024 * 1024;
 /** Anthropic's limit of files mounted into one session. */
 const MAX_SESSION_RESOURCES = 500;
 const UPLOADS_DIR = "/mnt/session/uploads";
-/** Appended to a session's instructions once it has file resources: where Managed Agents' mount paths are here. */
-const MOUNT_NOTE =
-  "Files mounted into this session under /mnt/session/uploads/ are in your workspace at /workspace/mnt/session/uploads/ " +
-  "(the same path below /workspace). They are read-only copies of uploaded files.";
+/**
+ * Appended to a session's instructions once it has file resources: where Managed Agents' mount paths are here. With
+ * the session directory (`workspace.sessionDir`) `/mnt/session` is the workspace's `mnt/session/`, so both paths work.
+ */
+function mountNote(sessionDir: boolean): string {
+  return sessionDir
+    ? "Files mounted into this session are at /mnt/session/uploads/ (the same files are in your workspace at " +
+        "/workspace/mnt/session/uploads/). They are copies of uploaded files."
+    : "Files mounted into this session under /mnt/session/uploads/ are in your workspace at /workspace/mnt/session/uploads/ " +
+        "(the same path below /workspace). They are read-only copies of uploaded files.";
+}
 const MAX_IMPORT_BODY_BYTES = 64 * 1024;
 const MAX_EVENTS_PER_SEND = 50;
 
@@ -1446,7 +1453,7 @@ function parseResourceInput(raw: unknown): ResourceInput {
 /**
  * Mounts a file into the session: Managed Agents puts it at `/mnt/session/uploads/<mount_path>` (default
  * `/mnt/session/uploads/<file_id>`); camelRun writes it to the same path below `/workspace`, on the session agent's
- * workspace branch (as the agent itself, so a running workspace gets it live). The first file adds `MOUNT_NOTE` to
+ * workspace branch (as the agent itself, so a running workspace gets it live). The first file adds `mountNote` to
  * the agent's instructions, so the model knows where Managed Agents paths are.
  */
 /** Where a mounted file goes in the session agent's workspace repo. */
@@ -1481,7 +1488,7 @@ async function addFileResource(cma: Cma, doc: SessionDoc, input: ResourceInput):
   await cma.tenant.updateRepoCommit(repo.repoId, out.commit).catch(() => {});
   const resources = doc.resources ?? [];
   if (!resources.some((r) => r.resource.type === "file")) {
-    await v2(cma, "PUT", `/v2/agents/${encodeURIComponent(doc.camelKey)}`, { instructions: sessionInstructions(doc, true) });
+    await v2(cma, "PUT", `/v2/agents/${encodeURIComponent(doc.camelKey)}`, { instructions: sessionInstructions(doc, mountNote(useCloudflareCamelfsBackend(cma.env))) });
   }
   const now = new Date().toISOString();
   const resource: Json = {
@@ -1501,13 +1508,14 @@ async function addFileResource(cma: Cma, doc: SessionDoc, input: ResourceInput):
 
 /**
  * The session agent's instructions: the agent's system prompt, a multiagent session's roster note, then where
- * Managed Agents paths are here: `MOUNT_NOTE` once the session has files, the memory stores' note when it has stores.
+ * Managed Agents paths are here: `filesNote` (`mountNote`) once the session has files, the memory stores' note when it
+ * has stores.
  */
-function sessionInstructions(doc: SessionDoc, files: boolean): string {
+function sessionInstructions(doc: SessionDoc, filesNote: string | null): string {
   const system = ((doc.session.agent as Json).system as string | null) ?? "";
   const roster = doc.roster?.length ? rosterNote(doc.roster) : "";
   const stores = (doc.resources ?? []).filter((r) => r.resource.type === "memory_store").map((r) => r.resource);
-  return [system, roster, files ? MOUNT_NOTE : "", stores.length > 0 ? memory.memoryNote(stores) : ""].filter(Boolean).join("\n\n");
+  return [system, roster, filesNote ?? "", stores.length > 0 ? memory.memoryNote(stores) : ""].filter(Boolean).join("\n\n");
 }
 
 /**
@@ -2391,7 +2399,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     const network = sessionNetwork(env, snapshot);
     // A read_only memory store's directory is a read-only path of the workspace, enforced by the sandbox and the
     // lineage (holder policy).
-    const workspace = memory.memoryWorkspace(sessionWorkspace(env), mounts);
+    const workspace = memory.memoryWorkspace(sessionWorkspace(env, useCloudflareCamelfsBackend(cma.env)), mounts);
     assertResourcesWritable(workspace, resourceInputs);
     const sandbox = environmentSandbox(((env.config ?? {}) as Json));
     // Each skill reference becomes a camelRun skill slug now: a pinned version's own slug, `latest` the newest one.
@@ -2464,7 +2472,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       ...(roster ? { roster } : {}),
       ...(vaults ? { vaults } : {}),
     };
-    if (mounts.length > 0) config.instructions = sessionInstructions(doc, false);
+    if (mounts.length > 0) config.instructions = sessionInstructions(doc, null);
     // `PUT /v2/agents/:key` without its HTTP pass: the same validation and authorization, with the session document
     // written in the transaction that indexes the agent, then the agent's own object configured.
     const camelAgentId = spare ?? freshAgentId;
@@ -2914,6 +2922,16 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       return c.json(filePage(data, null));
     }
     const scopeId = c.req.query("scope_id");
+    if (scopeId && !pageParam(c)) {
+      // A session's listing first publishes what its agent wrote to /mnt/session/outputs/ (`files.ts`). Later pages
+      // read the same documents.
+      const raw = /^sesn_[A-Za-z0-9_-]{1,128}$/.test(scopeId) ? await cma.tenant.compatGet(NS_SESSION, scopeId) : null;
+      const doc = raw ? sessionDoc(raw, scopeId) : null;
+      if (doc?.camelAgentId) {
+        const repo = await getAgentStub(cma.env, doc.camelAgentId).ensureAgentRepository();
+        await publishSessionOutputs(cma.env, cma.tenant, cma.auth.tenantId, scopeId, repo);
+      }
+    }
     const page = await cma.tenant.compatList(NS_FILE, {
       limit: limitParam(c, 20, 1000),
       after: pageParam(c),
@@ -2925,7 +2943,19 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
   app.get("/v1/files/:id", route(READ, async (c, cma) => c.json(await loadFile(cma.tenant, c.req.param("id") ?? ""))));
   app.get("/v1/files/:id/content", route(READ, async (c, cma) => {
     const file = await loadFile(cma.tenant, c.req.param("id") ?? "");
-    throw invalid(`File \`${String(file.id)}\` is not downloadable: only files the agent creates can be downloaded, as at Anthropic`);
+    const doc = (await cma.tenant.compatGet(NS_FILE, String(file.id))) as FileDoc | null;
+    if (!doc?.output || file.downloadable !== true) {
+      throw invalid(`File \`${String(file.id)}\` is not downloadable: only files the agent creates can be downloaded, as at Anthropic`);
+    }
+    const bytes = await readOutputBytes(cma.env, cma.auth.tenantId, doc);
+    return new Response(bytes, {
+      status: 200,
+      headers: {
+        "Content-Type": String(file.mime_type ?? "application/octet-stream"),
+        "Content-Length": String(bytes.byteLength),
+        "Content-Disposition": `attachment; filename="${String(file.filename).replace(/["\\]/g, "_")}"`,
+      },
+    });
   }));
   app.delete("/v1/files/:id", route(WRITE, async (c, cma) => {
     const id = c.req.param("id") ?? "";

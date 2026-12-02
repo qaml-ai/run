@@ -100,7 +100,7 @@ import type {
 } from "../types.ts";
 import { createCloudflareImageProcessor, isTempScratchPath, isVirtualSkillsPath, resolveCamelEnvPath } from "./camelfs-env.ts";
 import { persistPiImage } from "./image-storage.ts";
-import { assertWorkspaceWritable, deniesWrite, isRestricted, type WorkspaceAccess } from "../lib/workspace-access.ts";
+import { assertWorkspaceWritable, deniesWrite, hasWorkspacePolicy, isRestricted, type WorkspaceAccess } from "../lib/workspace-access.ts";
 import { concreteModelId, responseCost, wasReasoningRetried } from "./models.ts";
 import { assertDelegateAllowed, delegateHandleId, rosterChildKey } from "../lib/delegate-roster.ts";
 
@@ -2185,7 +2185,7 @@ async function upsertChildAgent(
     // A child never has more egress than its parent: it takes the parent's network policy (null clears a stale one).
     network: opts.network ?? null,
     // Nor more write access: on the parent's repo a writable child could change what the parent may not.
-    workspace: isRestricted(opts.workspace) ? opts.workspace : null,
+    workspace: hasWorkspacePolicy(opts.workspace) ? opts.workspace : null,
     skills: opts.skills,
     compactThresholdTokens: opts.compactThresholdTokens,
     compactOnIdle: opts.compactOnIdle,
@@ -2404,7 +2404,7 @@ export function createCamelRunDelegateExtension(
           ? defCfg.builtinTools ? { builtinTools: defCfg.builtinTools.filter((t) => !DELEGATE_TOOLS.has(t)) } : {}
           : config.builtinTools ? { builtinTools: config.builtinTools.filter((t) => !DELEGATE_TOOLS.has(t)) } : {}),
         ...((config.network ?? defCfg?.network) ? { network: (config.network ?? defCfg?.network)! } : {}),
-        ...(isRestricted(config.workspace) ? { workspace: config.workspace } : isRestricted(defCfg?.workspace ?? undefined) ? { workspace: defCfg!.workspace! } : {}),
+        ...(hasWorkspacePolicy(config.workspace) ? { workspace: config.workspace } : hasWorkspacePolicy(defCfg?.workspace ?? undefined) ? { workspace: defCfg!.workspace! } : {}),
         skills: defCfg?.skills ?? config.skills,
         compactThresholdTokens: defCfg?.compactThresholdTokens ?? config.compactThresholdTokens,
         compactOnIdle:

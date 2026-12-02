@@ -8,13 +8,26 @@
  * list can show them as `{ type: "file", file_id }` sources.
  *
  * As at Anthropic, uploaded files are not downloadable (`downloadable: false`; the content route answers 400).
+ *
+ * Session outputs: files the agent writes to `/mnt/session/outputs/` (the workspace's `mnt/session/outputs/`, see
+ * `workspace.ts`) become Files API files scoped to the session, `downloadable: true`, when the session's files are
+ * listed (`publishSessionOutputs`). Each is a snapshot of one committed version: its id is derived from the session,
+ * the path and the content hash, and its bytes are read from that commit, so an id always downloads the bytes it was
+ * published with. Writing the path again publishes a new file next to the old one, as Files API files are immutable.
  */
 import { abuseMeteredBucket } from "../../abuse-storage.ts";
+import { CamelFsClient } from "../../camelfs.ts";
 import type { Env } from "../../types.ts";
 import { CompatError, invalid, notFound } from "./errors.ts";
 import { newId, type Json } from "./mapping.ts";
 
 export const NS_FILE = "cma.file";
+/** Session outputs the client deleted: never published again, though the file is still in the workspace. */
+const NS_FILE_DELETED = "cma.file_deleted";
+/** Where `/mnt/session/outputs/` is in the session's workspace repository. */
+export const OUTPUTS_REPO_DIR = "mnt/session/outputs";
+/** Anthropic's limit of files per session, applied to the outputs one listing publishes. */
+const MAX_SESSION_OUTPUTS = 500;
 /** The largest file `POST /v1/files` takes (Anthropic: 500 MB). */
 export const MAX_FILE_BYTES = 32 * 1024 * 1024;
 const MIN_EXPIRES_S = 3_600;
@@ -22,11 +35,26 @@ const MAX_EXPIRES_S = 7_776_000;
 
 export interface FileDoc extends Json {
   file: Json;
+  /** A session output: the committed version its bytes are read from. */
+  output?: OutputSource;
+}
+
+interface OutputSource extends Json {
+  lineage: string;
+  commit: string;
+  path: string;
+  hash: string;
 }
 
 type Tenant = {
   compatGet(namespace: string, id: string): Promise<Record<string, unknown> | null>;
-  compatPut(namespace: string, id: string, doc: Record<string, unknown>, parent?: string | null): Promise<unknown>;
+  compatPut(
+    namespace: string,
+    id: string,
+    doc: Record<string, unknown>,
+    parent?: string | null,
+    opts?: { ifAbsent?: boolean },
+  ): Promise<unknown>;
   compatDelete(namespace: string, id: string): Promise<boolean>;
 };
 
@@ -109,6 +137,100 @@ export async function readFileBytes(env: Env, tenant: Tenant, tenantId: string, 
 
 export async function deleteFile(env: Env, tenant: Tenant, tenantId: string, id: string): Promise<void> {
   await loadFile(tenant, id);
-  await bucket(env, tenantId).delete(fileKey(tenantId, id));
+  const doc = (await tenant.compatGet(NS_FILE, id)) as FileDoc | null;
+  if (doc?.output) {
+    // The bytes are the workspace's; deleting the file only unpublishes it, for good.
+    await tenant.compatPut(NS_FILE_DELETED, id, { deleted_at: new Date().toISOString() });
+  } else {
+    await bucket(env, tenantId).delete(fileKey(tenantId, id));
+  }
   await tenant.compatDelete(NS_FILE, id);
+}
+
+const MIME_BY_EXT: Record<string, string> = {
+  txt: "text/plain", md: "text/markdown", csv: "text/csv", tsv: "text/tab-separated-values", json: "application/json",
+  html: "text/html", htm: "text/html", css: "text/css", js: "text/javascript", ts: "text/plain", py: "text/x-python",
+  xml: "application/xml", yaml: "application/yaml", yml: "application/yaml", log: "text/plain", sql: "text/plain",
+  pdf: "application/pdf", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp",
+  svg: "image/svg+xml", zip: "application/zip", gz: "application/gzip", tar: "application/x-tar",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+};
+
+function mimeFor(filename: string): string {
+  const dot = filename.lastIndexOf(".");
+  return (dot > 0 && MIME_BY_EXT[filename.slice(dot + 1).toLowerCase()]) || "application/octet-stream";
+}
+
+async function outputFileId(sessionId: string, path: string, hash: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${sessionId}\n${path}\n${hash}`)));
+  return `file_${[...digest.slice(0, 12)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+}
+
+/**
+ * Publishes the files committed under the session workspace's `mnt/session/outputs/` (subdirectories included) as
+ * Files API files scoped to the session. Only committed bytes are published, at the branch head: a file appears once
+ * the command or tool that wrote it has committed, which bash and the file tools do as they finish. Idempotent: a
+ * version already published (or deleted by the client) is left alone.
+ */
+export async function publishSessionOutputs(
+  env: Env,
+  tenant: Tenant,
+  tenantId: string,
+  sessionId: string,
+  repo: { lineage: string; branch: string },
+): Promise<void> {
+  const cfs = new CamelFsClient(env, tenantId);
+  const head = (await cfs.history(repo.lineage, { ref: repo.branch, limit: 1 })).commits[0]?.commit;
+  if (!head) return;
+  // At the commit, not the branch: a ref with a running VM lists the live (uncommitted) workspace.
+  const listed = await cfs.ls(repo.lineage, { at: head, path: OUTPUTS_REPO_DIR, recursive: true });
+  const files = listed.entries
+    .filter((e) => e.type === "file" && e.path.startsWith(`${OUTPUTS_REPO_DIR}/`))
+    .sort((a, b) => a.path.localeCompare(b.path));
+  if (files.length > MAX_SESSION_OUTPUTS) {
+    throw new CompatError(
+      413,
+      "request_too_large",
+      `The session has ${files.length} files in /mnt/session/outputs/; at most ${MAX_SESSION_OUTPUTS} can be published`,
+    );
+  }
+  for (const entry of files) {
+    const id = await outputFileId(sessionId, entry.path, entry.hash);
+    if (await tenant.compatGet(NS_FILE_DELETED, id)) continue;
+    const filename = entry.path.slice(entry.path.lastIndexOf("/") + 1);
+    const doc: FileDoc = {
+      file: {
+        id,
+        type: "file",
+        created_at: new Date().toISOString(),
+        downloadable: true,
+        expires_at: null,
+        filename,
+        mime_type: mimeFor(filename),
+        scope: { id: sessionId, type: "session" },
+        size_bytes: entry.size,
+      },
+      output: { lineage: repo.lineage, commit: listed.commit, path: entry.path, hash: entry.hash },
+    };
+    await tenant.compatPut(NS_FILE, id, doc, sessionId, { ifAbsent: true });
+  }
+}
+
+/** The bytes of a published session output, read from the commit it was published at. */
+export async function readOutputBytes(env: Env, tenantId: string, doc: FileDoc): Promise<Uint8Array> {
+  const src = doc.output!;
+  const size = Number(doc.file.size_bytes);
+  if (size > MAX_FILE_BYTES) {
+    throw new CompatError(413, "request_too_large", `File \`${String(doc.file.id)}\` is ${size} bytes; downloads here are at most ${MAX_FILE_BYTES}`);
+  }
+  const read = await new CamelFsClient(env, tenantId).read(src.lineage, { at: src.commit, path: src.path, limit: size + 1 });
+  const bytes = read.base64 !== null && read.base64 !== undefined
+    ? Uint8Array.from(atob(read.base64), (ch) => ch.charCodeAt(0))
+    : new TextEncoder().encode(read.content ?? "");
+  if (bytes.byteLength !== size) {
+    throw new CompatError(500, "api_error", `File \`${String(doc.file.id)}\`: read ${bytes.byteLength} bytes at ${src.commit}, expected ${size}`);
+  }
+  return bytes;
 }

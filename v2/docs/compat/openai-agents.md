@@ -42,7 +42,7 @@ with a function tool through the Python SDK. Code: `v2/worker/src/compat/openai/
 | `text.format: json_schema` | The run's `outputSchema` |
 | `spend_control.limit` (USD) | Each turn gets `spendLimitUsd` = limit − consumed. At the limit the session is `budget_reached` |
 | Model name | `gpt-5.5` → `openai/gpt-5.5`. A name with a `/` (`azure/…`, `openrouter/…`) passes through. A model with no known price fails its turn with `model_price_unknown` |
-| Artifact | A file a turn changed (`filesChanged`) in the session's repository |
+| Artifact | An immutable snapshot of a file under `/workspace/outputs` that a turn changed, at the commit the turn ended at (see Artifacts) |
 | Automation (`existing_session`) | A camelRun schedule on the target session's agent (cron with time zone, or a one-time `runAt`) |
 | Automation (`new_session`) | A facade timer in the tenant's TenantDO (`compat_timers`). Each fire creates a session through `POST /agents/sessions` (see Automations) |
 
@@ -81,7 +81,7 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 | `POST /agents/sessions/{id}/events` | Partial | `input.message` (text and `input_image`) starts a turn, or steers the running one, also while it waits for function results (Known gaps: Steering). `input.cancel` aborts. `input.tool_result` answers a function call (text, or `input_text` and `input_image` parts). `Idempotency-Key` is honoured (the run's `idempotencyKey`, or a replayed tool result accepted once). MCP and computer-use approval results are 400: camelRun never asks for them |
 | `GET /agents/sessions/{id}/events` | Supported | No replay. Streams turn created/in_progress/completed/failed/cancelled, `item.added`/`item.done`, `content_part.*`, `output_text.delta`/`done`, session `in_progress`/`requires_action`/`idle`/`budget_reached`, `agent.session.subagent.created` and subagents' own turns (see Subagents in the stream). Open for up to 30 minutes |
 | `GET /agents/sessions/{id}/items`, `/turns`, `/turns/{id}`, `/turns/{id}/items` | Supported | Built from history and run records. Imported or older turns are `completed` with `usage: null` |
-| `GET/DELETE /agents/sessions/{id}/artifacts[/{id}]`, `…/content` | Partial | Files the session's turns changed. Downloads up to 25 MiB. Delete hides the artifact; the file stays in the repository |
+| `GET/DELETE /agents/sessions/{id}/artifacts[/{id}]`, `…/content` | Supported | Immutable snapshots of `/workspace/outputs`, published per turn (see Artifacts). `limit`, `after`, `order`, `environment_id`. Downloads up to 25 MiB. Delete removes the artifact; the file stays in the workspace |
 | `GET /agents/sessions/{id}/subagents[/{id}]`, `…/subagents/{id}/items`, `…/subagents/{id}/turns[/{id}[/items]]` | Supported | The session agent's delegated children (see Subagents and traces) |
 | `GET /agents/sessions/{id}/traces` | Supported | One OTLP JSON trace per root turn that ended, built from camelRun's run, history and child runs |
 | `POST/GET /agents/environments`, `GET /agents/environments/{id}` | Partial | `openai_hosted`, with `network` enforced (see Network policy) and up to 10 `vault_ids` (see Vaults). Usable as `environment_id`. `files` on a stored environment are 400 (pass them inline in the session's `environment`) |
@@ -247,6 +247,29 @@ files; inline ones within the 4 MiB request body, uploaded ones up to 128 MiB in
 - Files on a stored environment, or alongside `environment_id`, are a 400 `unsupported_parameter`: the facade writes
   files into one session's workspace, and a stored environment is shared by many sessions.
 - A write that fails leaves no session, as a first turn that cannot start.
+
+## Artifacts
+
+`/workspace` is the workspace root for `bash` and the file tools alike (in the sandbox it is a link to the VM's
+workspace mount), so inline environment files and outputs are reachable by their absolute `/workspace/...` paths.
+
+As at OpenAI, a session's artifacts are the files under `/workspace/outputs` (the workspace's `outputs/`), published as
+immutable artifacts when a turn ends (`v2/worker/src/compat/openai/routes.ts`):
+
+- **What a turn publishes:** each file under `/workspace/outputs` (subdirectories included) that the turn changed, read
+  at the workspace commit the turn ended at. Nothing outside `/workspace/outputs` is ever an artifact, so scratch files
+  stay private. A file a turn did not change is not published again by that turn.
+- **Immutable:** an artifact id (`artifact_` and 64 hex digits) is bound to the turn, the path and the content hash, and
+  its content is read from that turn's commit. When a later turn overwrites the file it publishes a new artifact with
+  its own id and `turn_id`; the earlier id still downloads the earlier bytes.
+- **Object:** OpenAI's `agent.session.artifact` (`id`, `created_at` the turn's end, `environment_id`, `path` the absolute
+  path such as `/workspace/outputs/report.pdf`, `session_id`, `size_bytes`, `turn_id`). The list is newest first by
+  default, with `limit` (1-100), `after`, `order` and `environment_id`, and OpenAI's `first_id`/`last_id`/`has_more`.
+- **When:** a turn's artifacts are published on the first artifact request after it ends (completed, failed or
+  cancelled), once; a session keeps them after later turns. Only the 64 most recent ended turns are considered, so a
+  turn older than that which was never listed is not published.
+- **Delete** removes that artifact for good; the file stays in the workspace, as at OpenAI.
+- Artifact ids from before this scheme (`art_…`, which read the live file) are no longer valid (404).
 
 ## Network policy
 

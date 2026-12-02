@@ -76,7 +76,7 @@ import {
   webhookSubscribes,
 } from "./webhooks.ts";
 import { executeAgentWorkflow, type WorkflowExecutionSummary } from "./workflows.ts";
-import { isRestricted, normalizeWorkspaceAccess, workspaceAccessKey } from "./lib/workspace-access.ts";
+import { hasWorkspacePolicy, isRestricted, normalizeWorkspaceAccess, workspaceAccessKey } from "./lib/workspace-access.ts";
 import { assertEnvironmentNetwork } from "./lib/sandbox-env.ts";
 import { SANDBOX_POLICY_VERSION } from "./lib/sandbox-policy.ts";
 import { reconcileMemoryMounts, type MemoryMountsState } from "./compat/anthropic/memory.ts";
@@ -3201,7 +3201,7 @@ export class AgentDO extends DurableObject<Env> {
         const workspace = incoming.workspace !== undefined
           ? normalizeWorkspaceAccess(incoming.workspace)
           : existing?.workspace;
-        return isRestricted(workspace) ? { workspace } : {};
+        return hasWorkspacePolicy(workspace) ? { workspace } : {};
       })(),
       ...(() => {
         // Normalized by the Worker (normalizeSandboxEnvironment); stored as given.
@@ -3583,7 +3583,7 @@ export class AgentDO extends DurableObject<Env> {
       dreaming: cfg.dreaming,
       ...(cfg.browser ? { browser: cfg.browser } : {}),
       ...(cfg.search ? { search: cfg.search } : {}),
-      ...(isRestricted(cfg.workspace) ? { workspace: cfg.workspace } : {}),
+      ...(hasWorkspacePolicy(cfg.workspace) ? { workspace: cfg.workspace } : {}),
       ...(cfg.sandbox ? { sandbox: cfg.sandbox } : {}),
       ...(cfg.delegateRoster ? { delegateRoster: cfg.delegateRoster } : {}),
       status: this.activeRunId ? "running" : "idle",
@@ -3893,6 +3893,26 @@ export class AgentDO extends DurableObject<Env> {
       activeRunId: this.activeRunId,
       runs: [...recent.reverse(), ...open].map(({ id }) => this.materializeRunRecord(id)),
     };
+  }
+
+  /**
+   * The workspace commit each run ended at (`recordRunRepoCommit`, written before the run's terminal status), for the
+   * runs that have one. Compatibility layers snapshot a turn's files at it (OpenAI artifacts).
+   */
+  async getRunRepoCommits(runIds: string[]): Promise<Record<string, string>> {
+    this.ensureSql();
+    if (runIds.length === 0) return {};
+    const out: Record<string, string> = {};
+    const rows = this.ctx.storage.sql
+      .exec<{ run_id: string; repo_commit: string }>(
+        `SELECT run_id, repo_commit FROM pi_entry_meta
+         WHERE run_id IN (SELECT value FROM json_each(?1)) AND repo_commit IS NOT NULL
+         ORDER BY entry_id DESC`,
+        JSON.stringify(runIds.slice(0, 500)),
+      )
+      .toArray();
+    for (const r of rows) if (!(r.run_id in out)) out[r.run_id] = r.repo_commit;
+    return out;
   }
 
   async getRunsWithPendingInputs(): Promise<RunRecord[]> {

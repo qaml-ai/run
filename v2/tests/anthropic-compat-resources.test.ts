@@ -1,6 +1,8 @@
 /**
  * Claude Managed Agents compatibility: Files API, session resources and image input, with the official SDK, against a
- * Worker with camelFS on Cloudflare (lineage Durable Object and R2, no containers) and the media bucket.
+ * Worker with camelFS on Cloudflare (lineage Durable Object and R2, no containers) and the media bucket. Also the
+ * output delivery of both facades on the same Worker: Managed Agents' /mnt/session/outputs through the Files API, and
+ * OpenAI's /workspace/outputs as immutable session artifacts.
  */
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -73,6 +75,7 @@ describe("Managed Agents compatibility: files, session resources and images", ()
   let client: Anthropic;
   let other: Anthropic;
   let tenantKey: string;
+  let otherKey: string;
   let agentId: string;
   let envId: string;
 
@@ -151,6 +154,7 @@ describe("Managed Agents compatibility: files, session resources and images", ()
     client = new Anthropic({ baseURL: `${workerUrl}/anthropic`, apiKey: tenantKey, maxRetries: 0 });
     const second = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "anthropic-resources-b", initialCreditsUsd: 1 });
     other = new Anthropic({ baseURL: `${workerUrl}/anthropic`, apiKey: second.apiKey, maxRetries: 0 });
+    otherKey = second.apiKey;
 
     envId = (await client.beta.environments.create({ name: "files" })).id;
     agentId = (await client.beta.agents.create({ name: "Reader", model: "mock/echo", tools: [{ type: "agent_toolset_20260401" }] })).id;
@@ -379,5 +383,157 @@ describe("Managed Agents compatibility: files, session resources and images", ()
     await put(fork.repoId, "changed in the fork\n");
     assert.equal(await readPlan(fork.repoId), "changed in the fork\n");
     assert.equal(await readPlan(native.repoId), "original\n", "the parent keeps the original");
+  });
+
+  /** One user turn on a Managed Agents session, to idle. */
+  const claudeTurn = async (sessionId: string, text: string) => {
+    const stream = await client.beta.sessions.events.stream(sessionId);
+    await client.beta.sessions.events.send(sessionId, { events: [{ type: "user.message", content: [{ type: "text", text }] }] });
+    const turn = await readUntilIdle(stream as never);
+    assert.ok(!turn.some((e) => e.type === "session.error"), JSON.stringify(turn));
+    return turn;
+  };
+  const sessionFiles = async (sessionId: string, as = tenantKey) => {
+    const res = await fetch(`${workerUrl}/anthropic/v1/files?scope_id=${sessionId}`, {
+      headers: { "x-api-key": as, "anthropic-version": "2023-06-01", "anthropic-beta": "managed-agents-2026-04-01" },
+    });
+    assert.equal(res.status, 200, await res.clone().text());
+    return ((await res.json()) as { data: Array<Record<string, unknown>> }).data;
+  };
+  const download = async (fileId: string) => {
+    const res = await fetch(`${workerUrl}/anthropic/v1/files/${fileId}/content`, { headers: { "x-api-key": tenantKey, "anthropic-version": "2023-06-01" } });
+    return { status: res.status, text: await res.text(), type: res.headers.get("content-type") };
+  };
+
+  it("delivers /mnt/session/outputs through the session's Files API: immutable versions, nothing else listed", async () => {
+    const session = await client.beta.sessions.create({ agent: agentId, environment_id: envId });
+    // The session's sandbox gets Managed Agents' /mnt/session (the workspace's mnt/session/), writable.
+    const native = await v2(`/v2/agents/cma_${session.id}`);
+    assert.deepEqual(native.body.workspace, { sessionDir: true });
+    assert.deepEqual(await sessionFiles(session.id), [], "nothing written yet");
+
+    await claudeTurn(
+      session.id,
+      '[CALL:write {"path":"/mnt/session/outputs/report.txt","content":"version one"}] ' +
+        '[CALL:write {"path":"/mnt/session/outputs/tables/totals.csv","content":"a,b\\n1,2\\n"}] ' +
+        '[CALL:write {"path":"scratch.txt","content":"not an output"}]',
+    );
+    const first = await sessionFiles(session.id);
+    assert.deepEqual(first.map((f) => f.filename).sort(), ["report.txt", "totals.csv"], "only files under /mnt/session/outputs/");
+    const report1 = first.find((f) => f.filename === "report.txt")!;
+    assert.match(String(report1.id), /^file_[0-9a-f]{24}$/);
+    assert.equal(report1.type, "file");
+    assert.equal(report1.downloadable, true);
+    assert.equal(report1.mime_type, "text/plain");
+    assert.equal(report1.size_bytes, "version one".length);
+    assert.equal(report1.expires_at, null);
+    assert.deepEqual(report1.scope, { id: session.id, type: "session" });
+    assert.equal(typeof report1.created_at, "string");
+    assert.deepEqual(await client.files.retrieveMetadata(String(report1.id)), report1);
+    assert.deepEqual(await download(String(report1.id)), { status: 200, text: "version one", type: "text/plain" });
+    assert.deepEqual(await sessionFiles(session.id), first, "listing again publishes nothing new");
+
+    // Overwriting the path in a later turn publishes a new file; the first id still downloads the first bytes.
+    await claudeTurn(session.id, '[CALL:write {"path":"/mnt/session/outputs/report.txt","content":"version two!"}]');
+    const second = await sessionFiles(session.id);
+    const reports = second.filter((f) => f.filename === "report.txt");
+    assert.equal(reports.length, 2, JSON.stringify(second));
+    const report2 = reports.find((f) => f.id !== report1.id)!;
+    assert.equal(report2.size_bytes, "version two!".length);
+    assert.equal((await download(String(report2.id))).text, "version two!");
+    assert.equal((await download(String(report1.id))).text, "version one", "an id is bound to the bytes it was published with");
+
+    // A deleted output stays deleted (the workspace file is untouched), and other tenants see nothing.
+    await client.files.delete(String(report1.id));
+    assert.ok(!(await sessionFiles(session.id)).some((f) => f.id === report1.id));
+    assert.equal((await download(String(report1.id))).status, 404);
+    assert.equal((await v2(`/v2/agents/cma_${session.id}`)).status, 200);
+    assert.deepEqual(await sessionFiles(session.id, otherKey), []);
+    assert.equal((await fetch(`${workerUrl}/anthropic/v1/files/${String(report2.id)}/content`, { headers: { "x-api-key": otherKey } })).status, 404);
+  });
+
+  it("publishes OpenAI /workspace/outputs as immutable artifacts per turn: old ids keep old bytes, scratch files are never artifacts", async () => {
+    const oai = async (method: string, path: string, body?: unknown) => {
+      const res = await fetch(`${workerUrl}/openai/v1${path}`, {
+        method,
+        headers: { authorization: `Bearer ${tenantKey}`, "content-type": "application/json", "OpenAI-Beta": "agents=v1" },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      });
+      const text = await res.text();
+      let json: Record<string, unknown> = {};
+      try {
+        json = JSON.parse(text) as Record<string, unknown>;
+      } catch {}
+      return { status: res.status, text, json };
+    };
+    const idle = async (id: string) => {
+      const until = Date.now() + 30_000;
+      for (;;) {
+        const s = await oai("GET", `/agents/sessions/${id}`);
+        if (s.json.status === "idle") return s.json;
+        assert.ok(Date.now() < until, `session never idle: ${s.text}`);
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    };
+    const agent = await oai("POST", "/agents", { model: "mock/default", name: "artifacts" });
+    assert.ok(agent.status < 300, agent.text);
+    const created = await oai("POST", "/agents/sessions", {
+      agent_id: agent.json.id,
+      environment: { type: "openai_hosted" },
+      input: '[CALL:write {"path":"/workspace/outputs/parity.txt","content":"artifact public version one"}] [CALL:write {"path":"/workspace/parity-scratch.txt","content":"scratch"}]',
+    });
+    assert.ok(created.status < 300, created.text);
+    const sid = String(created.json.id);
+    await idle(sid);
+
+    type Artifact = { id: string; object: string; path: string; turn_id: string; size_bytes: number; session_id: string; environment_id: string; created_at: number };
+    const list = async (q = "") => {
+      const res = await oai("GET", `/agents/sessions/${sid}/artifacts${q}`);
+      assert.equal(res.status, 200, res.text);
+      return res.json as { object: string; data: Artifact[]; has_more: boolean; first_id: string | null; last_id: string | null };
+    };
+    const content = async (id: string) => (await oai("GET", `/agents/sessions/${sid}/artifacts/${id}/content`)).text;
+
+    const one = await list();
+    assert.equal(one.object, "list");
+    assert.deepEqual(one.data.map((a) => a.path), ["/workspace/outputs/parity.txt"], "the scratch file outside outputs is not an artifact");
+    const v1 = one.data[0]!;
+    assert.match(v1.id, /^artifact_[0-9a-f]{64}$/);
+    assert.equal(v1.object, "agent.session.artifact");
+    assert.equal(v1.session_id, sid);
+    assert.equal(v1.size_bytes, "artifact public version one".length);
+    assert.equal(typeof v1.created_at, "number");
+    assert.equal(typeof v1.environment_id, "string");
+    assert.equal(await content(v1.id), "artifact public version one");
+    assert.deepEqual((await oai("GET", `/agents/sessions/${sid}/artifacts/${v1.id}`)).json, v1);
+
+    // A second turn overwrites the file: a new artifact; the first id still downloads version one.
+    const sent = await oai("POST", `/agents/sessions/${sid}/events`, {
+      events: [{ type: "agent.session.input.message", input: [{ role: "user", content: [{ type: "input_text", text: '[CALL:write {"path":"/workspace/outputs/parity.txt","content":"artifact public version two"}]' }] }] }],
+    });
+    assert.ok(sent.status < 300, sent.text);
+    await idle(sid);
+    const two = await list();
+    assert.equal(two.data.length, 2, JSON.stringify(two));
+    const v2a = two.data[0]!;
+    assert.notEqual(v2a.id, v1.id);
+    assert.notEqual(v2a.turn_id, v1.turn_id);
+    assert.equal(v2a.path, "/workspace/outputs/parity.txt");
+    assert.equal(two.data[1]!.id, v1.id, "newest first");
+    assert.equal(await content(v2a.id), "artifact public version two");
+    assert.equal(await content(v1.id), "artifact public version one", "an artifact id is bound to its bytes");
+    assert.deepEqual((await list("?order=asc")).data.map((a) => a.id), [v1.id, v2a.id]);
+    const paged = await list("?limit=1");
+    assert.equal(paged.has_more, true);
+    assert.deepEqual((await list(`?limit=1&after=${paged.last_id}`)).data.map((a) => a.id), [v1.id]);
+    assert.deepEqual((await list("?environment_id=env_other")).data, []);
+
+    // Delete hides that artifact for good; the workspace file and the other artifact stay.
+    const del = await oai("DELETE", `/agents/sessions/${sid}/artifacts/${v1.id}`);
+    assert.deepEqual(del.json, { id: v1.id, deleted: true, object: "agent.session.artifact.deleted" });
+    assert.deepEqual((await list()).data.map((a) => a.id), [v2a.id]);
+    assert.equal((await oai("GET", `/agents/sessions/${sid}/artifacts/${v1.id}/content`)).status, 404);
+    // Ids of the old (mutable, path-addressed) scheme are not artifacts.
+    assert.equal((await oai("GET", `/agents/sessions/${sid}/artifacts/art_cnVuX2FiYwpvdXRwdXRzL3Bhcml0eS50eHQ`)).status, 404);
   });
 });

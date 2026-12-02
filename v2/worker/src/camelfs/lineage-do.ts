@@ -2206,6 +2206,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         env: network ? { ...(req.env ?? {}), ...LIMITED_EGRESS_SHELL_ENV } : (req.env ?? {}),
         ...(access.readOnly ? { readOnly: true } : {}),
         ...(access.readOnlyPaths?.length ? { readOnlyPaths: access.readOnlyPaths } : {}),
+        ...(access.sessionDir ? { sessionDir: true } : {}),
       }, { network, prestarted: true });
       // The daemon echoes the access it mounted. An image from before read-only workspaces ignores the fields and
       // mounts writable: refuse it (the catch below destroys the container) rather than run writable.
