@@ -1,0 +1,9 @@
+# Managed Agents memory stores
+
+The Claude Managed Agents API (`/anthropic/v1/*`) now has memory stores. `client.beta.memoryStores` works with the official SDK: create, list, retrieve, update, archive and delete stores; create, list (`path_prefix`, `depth`, `view`), retrieve, update (rename, `content_sha256` preconditions) and delete memories, with Managed Agents' `409 memory_path_conflict_error` and `memory_precondition_failed_error`; list and retrieve memory versions with their content. Each store is a camelFS repo of the account (`memory-store-<store id>` in `/v2/repos`). Redacting a version is a 400: camelFS history cannot be rewritten, so one version's content cannot be scrubbed. A memory store call that sends both the `agent-memory-2026-07-22` and `managed-agents-2026-04-01` betas is a 400, as at Anthropic.
+
+Sessions take `resources: [{ type: "memory_store", memory_store_id, access, instructions }]` when they are created (at most 8). A store is copied into the session's workspace at `/workspace/mnt/memory/<name>/` (Managed Agents' `/mnt/memory/<name>/` below `/workspace`), and the agent's instructions say where each store is. A `read_only` store is a read-only workspace path, enforced by the sandbox for `bash` and the file tools alike. What the agent writes to a `read_write` store is saved to the store when its turn ends, as memory versions by the session, and what others write to the store reaches the session when its next turn starts; Anthropic's mount is live. Files that cannot be memories (not UTF-8 text, over 100 kB) are not saved and are removed from the mount at turn end.
+
+The importer (`POST /anthropic/v1/_camelrun/import`) now copies memory stores with their current memories, keeping the store ids; version history is not copied and imported sessions do not mount their stores, and the report says so.
+
+Details: `v2/docs/compat/anthropic-managed-agents.md` (Memory stores).

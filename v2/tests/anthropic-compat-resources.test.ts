@@ -252,7 +252,7 @@ describe("Managed Agents compatibility: files, session resources and images", ()
     assert.deepEqual((await client.beta.sessions.resources.list(session.id)).data.map((r) => (r as { id: string }).id), [mounted.id]);
     await assert.rejects(client.beta.sessions.resources.retrieve(added.id, { session_id: session.id }), (e: unknown) => e instanceof Anthropic.NotFoundError);
 
-    // Not mountable here: GitHub repositories, memory stores, unknown files, another tenant's files.
+    // Not mountable here: GitHub repositories, unknown files, another tenant's files (memory stores: anthropic-compat-memory).
     await assert.rejects(
       client.beta.sessions.resources.add(session.id, { type: "github_repository", url: "https://github.com/a/b" } as never),
       (e: unknown) => e instanceof Anthropic.BadRequestError && /github_repository/.test(e.message),

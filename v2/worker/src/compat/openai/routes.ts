@@ -26,6 +26,7 @@ import type { SandboxEnvStatus } from "../../lib/sandbox-env.ts";
 import type { DirectHandlers } from "../anthropic/routes.ts";
 import { errorResponse, invalid, notFound, OpenAICompatError, typeForStatus, unsupported } from "./errors.ts";
 import { importFromOpenAI } from "./importer.ts";
+import { registerVaultRoutes, sessionVaultIds, vaultBindingChanged, withVaultSecrets, type SessionVaults } from "./vaults.ts";
 import {
   applyConfig,
   buildTrace,
@@ -150,6 +151,8 @@ export interface SessionDoc extends Json {
   imported?: boolean;
   /** Steering messages by run id → the turn they joined (kept past camelRun's 64-run window; at most 200). */
   steered?: Record<string, string>;
+  /** `vault_ids` and what the session's MCP tools are bound to (no secret): `compat/openai/vaults.ts`. */
+  vaults?: SessionVaults;
 }
 
 // ---- Context and helpers ----
@@ -508,7 +511,7 @@ export function renderSession(doc: SessionDoc, state: StreamState): Json {
     spend_control: { consumed: Number(consumed.toFixed(6)), limit: doc.spend_limit },
     status,
     usage: sumUsage(state.runs),
-    vault_ids: [],
+    vault_ids: doc.vaults?.ids ?? [],
     review: doc.review,
     prompt_cache_options: doc.prompt_cache_options,
   };
@@ -526,8 +529,8 @@ async function settleCosts(ctx: Ctx, doc: SessionDoc, state: StreamState): Promi
   if (changed) await saveSession(ctx, doc).catch(() => {});
 }
 
-async function pushSessionAgent(ctx: Ctx, doc: SessionDoc, created: boolean): Promise<{ id: string }> {
-  const secrets = await openSecrets(ctx, doc.sealed);
+async function pushSessionAgent(ctx: Ctx, doc: SessionDoc, created: boolean, strictVaults = true): Promise<{ id: string }> {
+  const secrets = await withVaultSecrets(ctx, doc, await openSecrets(ctx, doc.sealed), strictVaults);
   const body = camelAgentBody(doc.config, secrets, doc.environment as EnvironmentResource);
   const res = await v2<{ id: string; created: boolean }>(ctx, "PUT", `/v2/agents/${encodeURIComponent(doc.camel.key)}`, body);
   if (created && !res.created) {
@@ -660,9 +663,6 @@ function rejectUnknownParams(body: Json, allowed: ReadonlySet<string>, prefix = 
 }
 
 function parseEnvironmentAndAgent(body: Json) {
-  if (body.vault_ids !== undefined && body.vault_ids !== null && !(Array.isArray(body.vault_ids) && body.vault_ids.length === 0)) {
-    throw unsupported("Vaults (vault_ids)", "vault_ids");
-  }
   if (body.review !== undefined && body.review !== "none") throw unsupported("review 'auto_review'", "review");
 }
 
@@ -744,7 +744,10 @@ async function buildSessionDoc(
     seen_keys: [],
     ...(opts?.imported ? { imported: true } : {}),
   };
-  return { doc, secrets };
+  // Vault credentials join the MCP credentials sent to the agent; the document keeps only the vault ids and binding.
+  const vaultIds = await sessionVaultIds(ctx, body.vault_ids);
+  if (vaultIds.length > 0) doc.vaults = { ids: vaultIds, bound: {} };
+  return { doc, secrets: await withVaultSecrets(ctx, doc, secrets, true) };
 }
 
 /** Creates a session the slow way (the importer): its own reads, `PUT /v2/agents/:key`, then the document. */
@@ -992,7 +995,10 @@ async function normalizeNewSessionTarget(ctx: Ctx, t: Json): Promise<{ target: J
     environmentFilePuts(request);
   } catch (err) {
     // The one lookup left is a stored environment (`environment_id`): a bad reference in a body is a 400, as above.
-    if (err instanceof OpenAICompatError && err.status === 404) throw invalid(err.message, "target.environment.environment_id");
+    // An unknown vault in `vault_ids` is the other.
+    if (err instanceof OpenAICompatError && err.status === 404) {
+      throw invalid(err.message, /^No vault found/.test(err.message) ? "target.vault_ids" : "target.environment.environment_id");
+    }
     throw asTargetError(err);
   }
   if (JSON.stringify(request).length > MAX_NEW_SESSION_REQUEST_BYTES) {
@@ -1005,7 +1011,7 @@ async function normalizeNewSessionTarget(ctx: Ctx, t: Json): Promise<{ target: J
     environment: renderAutomationEnvironment(t.environment as Json, built.doc.environment),
     input: (t.input as Json[]).map((m) => ({ type: "message", role: "user", content: m.content })),
     metadata: built.doc.metadata,
-    vault_ids: [],
+    vault_ids: built.doc.vaults?.ids ?? [],
   };
   return { target, request };
 }
@@ -1682,6 +1688,13 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
       doc.sealed = await sealSecrets(ctx, applied.secrets);
       pushAgent = true;
     }
+    // As OpenAI: replaces the session's vaults; null or [] clears them.
+    if (body.vault_ids !== undefined) {
+      const vaultIds = await sessionVaultIds(ctx, body.vault_ids);
+      if (vaultIds.length > 0) doc.vaults = { ids: vaultIds, bound: {} };
+      else delete doc.vaults;
+      pushAgent = true;
+    }
     if (body.metadata !== undefined) doc.metadata = normalizeMetadata(body.metadata);
     if (body.spend_control !== undefined) doc.spend_limit = spendLimitOf(body.spend_control);
     if (body.prompt_cache_options !== undefined) doc.prompt_cache_options = (body.prompt_cache_options as Json | null) ?? null;
@@ -1709,6 +1722,8 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
     const idem = c.req.header("idempotency-key") ?? undefined;
     if (idem !== undefined && idem.length > 256) throw invalid("Idempotency-Key is at most 256 characters.");
     if (idem && doc.seen_keys.some(([k]) => k === idem)) return new Response(null, { status: 202 });
+    // A rotated, added or deleted vault credential takes effect at the next turn (`compat/openai/vaults.ts`).
+    if (await vaultBindingChanged(ctx, doc)) await pushSessionAgent(ctx, doc, false, false);
     let state = await readState(ctx, doc);
     let index = 0;
     for (const raw of events) {
@@ -2034,13 +2049,8 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
     return json(inv);
   }));
 
-  // -- Vaults: secrets stay in camelRun's own stores. --
-  app.all("/vaults", h(async () => {
-    throw unsupported("Vaults (put MCP credentials in the tool's transport.authorization or headers, and model keys in camelRun provider keys)");
-  }));
-  app.all("/vaults/*", h(async () => {
-    throw unsupported("Vaults (put MCP credentials in the tool's transport.authorization or headers, and model keys in camelRun provider keys)");
-  }));
+  // -- Vaults: static bearer credentials for MCP servers (`compat/openai/vaults.ts`). --
+  registerVaultRoutes(app, h, readBody);
   app.all("/assistants", h(async () => {
     throw new OpenAICompatError(410, "invalid_request_error", "The Assistants API was shut down on 2026-08-26; use the Agents API.", "gone");
   }));

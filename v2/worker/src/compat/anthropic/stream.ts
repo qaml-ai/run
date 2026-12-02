@@ -26,6 +26,7 @@
  *    stream sent `agent.tool_result` and the next model request before the confirmation it followed.
  */
 import type { RunRecord } from "../../types.ts";
+import type { ChildRow, SessionRosterEntry } from "./multiagent.ts";
 import {
   advanceTail,
   buildSessionEvents,
@@ -38,6 +39,7 @@ import {
   type PendingInput,
   toolClassifier,
 } from "./mapping.ts";
+import { attributeOutcomeRun } from "./outcomes.ts";
 
 export interface StreamSessionState {
   runs: RunRecord[];
@@ -49,6 +51,11 @@ export interface StreamSessionState {
 export interface StreamSessionDoc {
   logged: LoggedEvent[];
   agent: Json;
+  /** A multiagent session's roster and its agent's `children` rows (`buildSessionEvents`). */
+  roster?: SessionRosterEntry[];
+  children?: ChildRow[];
+  /** Set when the stream is a child thread's. */
+  childView?: { threadId: string; parentThreadId: string; parentAgentName: string };
 }
 
 export interface SessionEventSource {
@@ -119,6 +126,9 @@ export class SessionEventCursor {
       sinceMs: 0,
       tail,
       messageIds: opts.messageIds,
+      roster: opts.doc.roster,
+      children: opts.doc.children,
+      childView: opts.doc.childView,
     })) cursor.seen.add(ev.id as string);
     // A run with history at or before the tail (it owns the tail, or it had stopped or ended when the stream opened)
     // was announced before the stream opened: a later rebuild without its messages (a run resumed by a tool result,
@@ -149,6 +159,9 @@ export class SessionEventCursor {
       sinceMs: this.opts.sinceMs,
       tail: this.tail,
       messageIds: this.opts.messageIds,
+      roster: doc.roster,
+      children: doc.children,
+      childView: doc.childView,
     });
     // Rule 3: results of confirmation tools whose confirmation the document does not have yet.
     const unconfirmed = new Set<string>();
@@ -189,7 +202,7 @@ export class SessionEventCursor {
     }
     if (!held) {
       this.cursor = history.maxSeq;
-      this.tail = advanceTail(this.tail, history.messages);
+      this.tail = advanceTail(this.tail, history.messages.map((m) => attributeOutcomeRun(m, state.runs)));
     }
     return { deleted: false, state, events, held };
   }

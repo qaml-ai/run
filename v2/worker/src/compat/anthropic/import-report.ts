@@ -24,7 +24,9 @@ export type ItemKind =
   /** A session resource that is a GitHub repository. */
   | "repository_reference"
   /** A session resource that is a memory store. */
-  | "memory_store_reference";
+  | "memory_store_reference"
+  /** A memory store, copied with its current memories. */
+  | "memory_store";
 
 export interface ReportItem {
   kind: ItemKind;
@@ -73,7 +75,7 @@ export interface ToolDifference {
 
 /** Something the importer never moves. Always present, whatever the account holds. */
 export interface NotMovedNote {
-  what: "workspace_files" | "environment_packages" | "vault_secrets" | "mcp_credentials" | "memory_stores" | "files" | "deployments_and_schedules" | "skills";
+  what: "workspace_files" | "environment_packages" | "vault_secrets" | "mcp_credentials" | "memory_store_history" | "files" | "deployments_and_schedules" | "skills" | "outcome_evaluations";
   detail: string;
   next_step: string;
   docs: string;
@@ -118,6 +120,7 @@ export const DOCS = {
   files: `${GUIDE}#files-and-mounted-resources`,
   schedules: `${GUIDE}#deployments-and-scheduled-runs`,
   skills: `${GUIDE}#skills`,
+  outcomes: `${GUIDE}#outcomes`,
   models: `${GUIDE}#models`,
   tools: `${GUIDE}#tools-and-permissions`,
   networking: `${GUIDE}#networking`,
@@ -159,20 +162,25 @@ export const NOT_MOVED: NotMovedNote[] = [
     what: "vault_secrets",
     detail: "Vault credentials are write-only at Anthropic, so no secret is copied. Imported sessions have no vault_ids.",
     next_step:
-      "Re-enter each secret where camelRun uses it: model keys with PUT /v2/providers/:provider, MCP tokens as " +
-      "mcpServers[].headers on PUT /v2/agents/cma_<session id>.",
+      "Recreate each vault in camelRun (POST /v1/vaults) and re-enter its static_bearer credentials " +
+      "(POST /v1/vaults/:id/credentials; mcp_oauth and environment_variable credentials are refused), then name the " +
+      "vaults in new sessions' vault_ids. Model keys go in PUT /v2/providers/:provider.",
     docs: DOCS.secrets,
   },
   {
     what: "mcp_credentials",
     detail: "MCP server URLs are copied; the credentials they used (from vaults) are not, so authenticated servers fail until re-entered.",
-    next_step: "PUT /v2/agents/cma_<session id> with mcpServers: [{ name, url, headers: { Authorization: \"Bearer …\" } }].",
+    next_step:
+      "Store the token in a camelRun vault (POST /v1/vaults/:id/credentials, static_bearer) and create a session with its vault_ids, " +
+      "or PUT /v2/agents/cma_<session id> with mcpServers: [{ name, url, headers: { Authorization: \"Bearer …\" } }].",
     docs: DOCS.secrets,
   },
   {
-    what: "memory_stores",
-    detail: "Memory stores are not read or copied, and the facade has no memory store API.",
-    next_step: "Export the memories you need and write them to /workspace/MEMORY.md (POST /v2/repos/<repoId>/write); camelRun dreaming keeps that file up to date.",
+    what: "memory_store_history",
+    detail:
+      "Memory stores are copied with their current memories (same store ids, new memory ids). Their memory version " +
+      "history is not, and an imported session does not mount the stores it had: stores attach when a session is created.",
+    next_step: "Attach the imported stores to new sessions (resources: [{ type: \"memory_store\", memory_store_id }] on POST /v1/sessions).",
     docs: DOCS.memory,
   },
   {
@@ -192,6 +200,15 @@ export const NOT_MOVED: NotMovedNote[] = [
     detail: "Anthropic prebuilt skills are dropped; custom skills are referenced by their Anthropic id and their content is not copied (sessions of such an agent are refused until the reference is replaced).",
     next_step: "Upload each skill's files with POST /anthropic/v1/skills (client.skills.create), then update the agent's skills to the new skill id.",
     docs: DOCS.skills,
+  },
+  {
+    what: "outcome_evaluations",
+    detail:
+      "A session's user.define_outcome is imported as a user message holding its description and an inline rubric (a " +
+      "file rubric is named, not copied); the grader's evaluations are not, and an outcome still in progress does not " +
+      "continue after the import.",
+    next_step: "To keep grading, send a new user.define_outcome to the imported session (upload a file rubric again first).",
+    docs: DOCS.outcomes,
   },
 ];
 
@@ -278,7 +295,7 @@ export class ReportBuilder {
       `Tools: review ${this.tools.filter((t) => t.status !== "honoured").length} tool, permission or networking difference(s) (see tools).`,
       `Packages: install ${this.items.filter((i) => i.kind === "environment" && i.status === "needs_action").length} environment(s)' packages in the session or the system prompt.`,
       "Schedules and deployments: recreate them with POST /v2/agents/cma_<session id>/schedules.",
-      "Memory stores and skills: write memories to /workspace/MEMORY.md, upload skills with POST /anthropic/v1/skills and point the agents at the new ids.",
+      "Memory stores and skills: attach the imported memory stores to new sessions (resources on POST /v1/sessions), upload skills with POST /anthropic/v1/skills and point the agents at the new ids.",
       `Then try each session: ${sessionsReady.filter((s) => s.ready_to_use).length} of ${sessionsReady.length} are ready to use now (sessions_ready).`,
     ];
 
@@ -315,7 +332,7 @@ export class ReportBuilder {
     for (const m of models) if (m.status === "needs_action") warnings.push(`model ${m.anthropic_model}: ${m.reason}`);
     for (const t of this.tools) if (t.status !== "honoured" && t.status !== "enforced") warnings.push(`${t.subject} ${t.kind}: ${t.detail}`);
     warnings.push(
-      "Transcripts are copied. Workspace files, environment packages, vault secrets, MCP credentials, memory stores, files, deployments and scheduled runs are not: see not_moved",
+      "Transcripts are copied. Workspace files, environment packages, vault secrets, MCP credentials, memory store history, files, deployments and scheduled runs are not: see not_moved",
     );
 
     return {

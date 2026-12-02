@@ -3268,7 +3268,8 @@ export class TenantDO extends DurableObject<Env> {
   //
   // Each tenant's documents live in its own TenantDO, so one tenant can never name another's. A facade owns its
   // namespaces (`cma.*` for worker/src/compat/anthropic/, `oai.*` for worker/src/compat/openai/). The Anthropic facade
-  // drops credentials before it writes; the OpenAI facade seals MCP credentials with VAULT_SECRET (AES-GCM) first.
+  // drops credentials before it writes; the OpenAI facade seals MCP credentials with VAULT_SECRET (AES-GCM) first, and
+  // both facades' vault credentials are sealed the same way (worker/src/compat/vaults.ts).
 
   async compatPut(
     namespace: string,
@@ -3393,6 +3394,34 @@ export class TenantDO extends DurableObject<Env> {
     // A document's timer goes with it.
     this.ctx.storage.sql.exec(`DELETE FROM compat_timers WHERE namespace = ?1 AND id = ?2`, namespace, id);
     return this.ctx.storage.sql.exec(`DELETE FROM compat_docs WHERE namespace = ?1 AND id = ?2`, namespace, id).rowsWritten > 0;
+  }
+
+  /** Several documents of one namespace in one call, in the order of `ids` (null where absent). At most 1000. */
+  async compatGetMany(namespace: string, ids: string[]): Promise<Array<Record<string, unknown> | null>> {
+    if (!this.readProfileOrNull()) return ids.map(() => null);
+    if (ids.length > 1000) throw new ApiError(400, "invalid_request", "compatGetMany: at most 1000 ids");
+    const sql = this.ctx.storage.sql;
+    return ids.map((id) => {
+      const row = sql.exec<{ doc_json: string }>(`SELECT doc_json FROM compat_docs WHERE namespace = ?1 AND id = ?2 LIMIT 1`, namespace, id).toArray()[0];
+      return row ? (JSON.parse(row.doc_json) as Record<string, unknown>) : null;
+    });
+  }
+
+  /** Writes and deletes documents in one transaction (a memory store's index after one camelFS commit). */
+  async compatBatch(ops: Array<{ namespace: string; id: string; doc?: Record<string, unknown> | null; parent?: string | null }>): Promise<void> {
+    this.requireProfile();
+    this.ctx.storage.transactionSync(() => {
+      for (const op of ops) {
+        if (op.doc) this.compatPutSync(op.namespace, op.id, op.doc, op.parent);
+        else this.ctx.storage.sql.exec(`DELETE FROM compat_docs WHERE namespace = ?1 AND id = ?2`, op.namespace, op.id);
+      }
+    });
+  }
+
+  /** Deletes every document of `namespace` whose parent is `parent` (a deleted memory store's memories). */
+  async compatDeleteByParent(namespace: string, parent: string): Promise<number> {
+    this.requireProfile();
+    return this.ctx.storage.sql.exec(`DELETE FROM compat_docs WHERE namespace = ?1 AND parent = ?2`, namespace, parent).rowsWritten;
   }
 
   /**

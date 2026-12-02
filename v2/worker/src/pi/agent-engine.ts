@@ -94,6 +94,8 @@ import {
   parseStructuredAnswer,
   type OutputGrade,
 } from "./output-grader.ts";
+import { createCamelRunOutcomeGraderExtension, type OutcomeEvaluation } from "./outcome-grader.ts";
+import { readRunOutcome, recordOutcomeEvaluation } from "./run-outcome.ts";
 import { closeRunAgentSegmentSql, deliverDueSettlements, enqueueSettlement, reconcileUnsettledRuns, readRunBilling, type OwedSettlement } from "./settlement-outbox.ts";
 import { callWebhookTool, createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
 import { urlHostAllowed } from "../lib/network-policy.ts";
@@ -131,6 +133,7 @@ import {
   createCamelRunMcpExtension,
   createCamelRunRepoExtension,
   createCamelRunSkillsExtension,
+  buildBillingUsageEvent,
   HumanInputSignal,
   type BillingUsageEvent,
   type HumanInputRequiredEvent,
@@ -1860,6 +1863,24 @@ export class PiAgentEngine {
       );
     }
 
+    if (!snap.extension("camelrun-outcome-grader")) {
+      this.registry.install(
+        createCamelRunOutcomeGraderExtension({
+          getOutcome: () => {
+            const tracker = this.getOrRehydrateActiveTracker();
+            const outcome = tracker ? readRunOutcome(this.host.ctx.storage.sql, tracker.runId) : null;
+            return tracker && outcome ? { runId: tracker.runId, spec: outcome } : null;
+          },
+          onEvaluation: (runId: string, evaluation: OutcomeEvaluation) => {
+            recordOutcomeEvaluation(this.host.ctx.storage.sql, runId, evaluation);
+            this.host.recordAndBroadcastEvent(runId, "outcome_evaluation", { runId, ...evaluation });
+          },
+          // A grader response is billed to the run like the agent's own responses.
+          onResponse: (message, api) => this.trackBillingWork(this.handleBillingUsage(buildBillingUsageEvent(message, api, "response"))),
+        }),
+      );
+    }
+
     if (!snap.extension("camelrun-billing")) {
       this.registry.install(
         createCamelRunBillingExtension({
@@ -3250,7 +3271,13 @@ export class PiAgentEngine {
               }
             : null);
 
-        if (result.status === "done" && !postRunSpendError) {
+        // An outcome the grader could not evaluate fails the run: the answer stood, but no verdict was made.
+        const graderError = result.status === "done" && !postRunSpendError
+          ? readRunOutcome(this.host.ctx.storage.sql, tracker.runId)?.evaluations.at(-1)?.error
+          : undefined;
+        if (graderError) {
+          this.finishTrackedRun(tracker, { status: "failed", error: { code: "outcome_grader_failed", message: graderError } });
+        } else if (result.status === "done" && !postRunSpendError) {
           const text = result.text || tracker.accumulatedText;
           const output = tracker.outputSchema ? tryParseStructuredOutput(text) : null;
           const outputGrade = tracker.outputSchema ? await this.gradeFinalAnswer(tracker, tracker.outputSchema, text) : undefined;

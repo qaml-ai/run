@@ -14,6 +14,9 @@
  *   honoured only outside production, as `assertSafeWebhookUrl` allows loopback), with redirects refused, so it can
  *   never be forwarded to another host.
  *
+ * Memory stores are copied with their current memories (`memory.ts` `importStore`); their calls send only the
+ * `agent-memory-2026-07-22` beta, since Anthropic answers 400 to both betas on a memory store call.
+ *
  * Nothing is written to Anthropic. Secrets cannot be exported: vault credentials are listed as needing re-entry.
  */
 import type { StoredMessage } from "../../types.ts";
@@ -22,11 +25,17 @@ import { fetchWithoutRedirects } from "../../lib/no-redirect.ts";
 import { CompatError, invalid } from "./errors.ts";
 import { DOCS, fileNextStep, ReportBuilder, type ImportReport, type ReportItem, type ToolDifference } from "./import-report.ts";
 import { normalizeMcpServers, normalizeSkills, normalizeTools, sessionAgentSnapshot, TOOLSET_TYPE, UNSUPPORTED_TOOL_OPTIONS, type Json } from "./mapping.ts";
+import { importMultiagent } from "./multiagent.ts";
+import { outcomePrompt } from "./outcomes.ts";
 import { assertSystemPackagesInImage, normalizeSandboxEnvironment } from "../../lib/sandbox-env.ts";
 
 export type { ImportReport } from "./import-report.ts";
 
 const BETA = "managed-agents-2026-04-01";
+const MEMORY_BETA = "agent-memory-2026-07-22";
+/** The most memory content one import copies, over all stores. */
+export const MAX_COPY_MEMORY_BYTES = 32 * 1024 * 1024;
+const MEMORY_MAX_BYTES = 102_400;
 export const ANTHROPIC_API_ORIGIN = "https://api.anthropic.com";
 const MAX_PAGES = 200;
 const PAGE_BYTES = 16 * 1024 * 1024;
@@ -50,7 +59,9 @@ export interface ImportSink {
   createEnvironment(environment: Json): Promise<void>;
   /** Creates the session; `files` go into its workspace. Returns one entry per file, with the error that kept it out. */
   createSession(session: Json, messages: StoredMessage[], files: ImportFile[]): Promise<Array<{ path: string; error?: string }>>;
-  exists(kind: "agent" | "environment" | "session", id: string): Promise<boolean>;
+  /** Creates the memory store (its id kept) with `memories` at their paths. */
+  putMemoryStore(store: Json, memories: Array<{ path: string; content: string; created_at?: unknown }>): Promise<void>;
+  exists(kind: "agent" | "environment" | "session" | "memory_store", id: string): Promise<boolean>;
 }
 
 export interface ImportOptions {
@@ -151,7 +162,16 @@ function sanitizeAgent(agent: Json, assertUrl?: (url: string) => void): { agent:
       drops.push({ kind: "skill", detail: `skill dropped (${(err as Error).message})` });
     }
   }
-  if (agent.multiagent) drops.push({ kind: "multiagent", detail: "multiagent configuration dropped (camelRun's delegate builtin runs sub-agents)" });
+  let multiagent: Json | null = null;
+  if (agent.multiagent) {
+    try {
+      const imported = importMultiagent(agent.multiagent);
+      multiagent = imported.block;
+      for (const d of imported.dropped) drops.push({ kind: "multiagent", detail: d });
+    } catch (err) {
+      drops.push({ kind: "multiagent", detail: `multiagent configuration dropped (${(err as Error).message})` });
+    }
+  }
   return {
     drops,
     agent: {
@@ -163,7 +183,7 @@ function sanitizeAgent(agent: Json, assertUrl?: (url: string) => void): { agent:
       mcp_servers: servers,
       metadata: isStringRecord(agent.metadata) ? agent.metadata : {},
       model: agent.model && typeof agent.model === "object" ? agent.model : { id: String(agent.model ?? "") },
-      multiagent: null,
+      multiagent,
       name: typeof agent.name === "string" ? agent.name : id,
       skills,
       system: typeof agent.system === "string" ? agent.system : null,
@@ -331,6 +351,14 @@ export function eventsToMessages(events: Json[]): StoredMessage[] {
         assistant = null;
         drafts.push({ role: "user", content: { text: text(ev.content) }, createdAt: at(ev) });
         break;
+      case "user.define_outcome": {
+        // The outcome's task, as the agent got it; the grader's evaluations are not imported (import-report NOT_MOVED).
+        assistant = null;
+        const rubric = ev.rubric as Json | undefined;
+        const rubricText = rubric?.type === "text" && typeof rubric.content === "string" ? rubric.content : `[rubric file ${String(rubric?.file_id)} not imported]`;
+        drafts.push({ role: "user", content: { text: outcomePrompt(String(ev.description ?? ""), rubricText) }, createdAt: at(ev) });
+        break;
+      }
       case "agent.message": {
         const t = text(ev.content);
         if (!t) break;
@@ -483,17 +511,18 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
   const headers = { "x-api-key": apiKey, "anthropic-version": "2023-06-01", "anthropic-beta": BETA };
   const errText = (err: unknown) => scrub(err instanceof Error ? err.message : String(err)).slice(0, 300);
 
-  const send = async (path: string): Promise<Response> => {
+  const memoryHeaders = { ...headers, "anthropic-beta": MEMORY_BETA };
+  const send = async (path: string, h: Record<string, string> = headers): Promise<Response> => {
     try {
-      return await fetchWithoutRedirects(fetchImpl, `${origin}${path}`, { headers, signal: withDeadline(PAGE_MS) });
+      return await fetchWithoutRedirects(fetchImpl, `${origin}${path}`, { headers: h, signal: withDeadline(PAGE_MS) });
     } catch (err) {
       const cause = (err as { cause?: unknown })?.cause;
       const why = cause instanceof Error ? cause.message : err instanceof Error ? err.message : "request failed";
       throw new CompatError(502, "api_error", scrub(`Anthropic ${path.split("?")[0]}: ${why}`).slice(0, 300));
     }
   };
-  const request = async (path: string, allowMissing: boolean): Promise<{ body: Json; bytes: number } | null> => {
-    const res = await send(path);
+  const request = async (path: string, allowMissing: boolean, h: Record<string, string> = headers): Promise<{ body: Json; bytes: number } | null> => {
+    const res = await send(path, h);
     let parsed: Json | null = null;
     let bytes = 0;
     try {
@@ -517,6 +546,8 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
   };
   const get: Get = async (path) => (await request(path, false))!;
   const getOne: GetOne = async (path) => (await request(path, true))?.body ?? null;
+  const memGet: Get = async (path) => (await request(path, false, memoryHeaders))!;
+  const memGetOne: GetOne = async (path) => (await request(path, true, memoryHeaders))?.body ?? null;
   /** One file's content, at most `max` bytes. */
   const download = async (fileId: string, max: number): Promise<Uint8Array> => {
     const path = `/v1/files/${encodeURIComponent(fileId)}/content`;
@@ -766,7 +797,9 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
           id,
           status: "needs_action",
           reason: `vault '${name}': its credentials are write-only at Anthropic, so none were copied`,
-          next_step: "Re-enter each secret where camelRun uses it: model keys with PUT /v2/providers/:provider, MCP tokens as mcpServers[].headers on PUT /v2/agents/cma_<session id>",
+          next_step:
+            "Create the vault in camelRun (POST /v1/vaults) and re-enter each static_bearer credential (POST /v1/vaults/:id/credentials); " +
+            "mcp_oauth and environment_variable credentials are refused (store an OAuth access token as static_bearer). Model keys go in PUT /v2/providers/:provider",
           docs: DOCS.secrets,
         });
       }
@@ -780,6 +813,99 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
         next_step: "List your vaults in the Anthropic console and re-enter each secret in camelRun",
         docs: DOCS.secrets,
       });
+    }
+  }
+
+  // Memory stores: every store (with session_ids, the stores those sessions attach), each with its current memories.
+  const copiedStores = new Set<string>();
+  {
+    const stores: Json[] = [];
+    try {
+      if (onlySessions) {
+        const wanted = new Set<string>();
+        for (const session of sessions) {
+          for (const r of Array.isArray(session.resources) ? (session.resources as Json[]) : []) {
+            const sid = r && typeof r === "object" && r.type === "memory_store" ? safeId(r.memory_store_id) : null;
+            if (sid) wanted.add(sid);
+          }
+        }
+        for (const id of wanted) {
+          const store = await memGetOne(`/v1/memory_stores/${encodeURIComponent(id)}`);
+          if (store && safeId(store.id) === id) stores.push(store);
+          else rb.item({ kind: "memory_store", id, status: "skipped", reason: "not found at Anthropic; sessions that attached it are imported without it" });
+        }
+      } else {
+        const seen = new Set<string>();
+        for (const store of await listAll(memGet, `/v1/memory_stores?limit=100${archived}`)) {
+          const id = safeId(store.id);
+          if (!id || seen.has(id) || !live(store)) continue;
+          seen.add(id);
+          stores.push(store);
+        }
+      }
+    } catch (err) {
+      legacy.warnings.push(`memory stores could not be listed (${errText(err)})`);
+      rb.item({
+        kind: "memory_store",
+        id: "memory_stores",
+        status: "needs_action",
+        reason: `memory stores could not be listed (${errText(err)}); none were copied`,
+        next_step: "Fix the cause and import again, or copy memories with POST /v1/memory_stores/:id/memories",
+        docs: DOCS.memory,
+      });
+    }
+    let budget = MAX_COPY_MEMORY_BYTES;
+    for (const store of stores) {
+      const id = store.id as string;
+      if (await sink.exists("memory_store", id)) {
+        copiedStores.add(id);
+        rb.item({ kind: "memory_store", id, status: "skipped", reason: "already in camelRun (imported earlier); left as it is" });
+        continue;
+      }
+      try {
+        const listed = await listAll(memGet, `/v1/memory_stores/${encodeURIComponent(id)}/memories?view=full&limit=20`);
+        const copy: Array<{ path: string; content: string; created_at?: unknown }> = [];
+        const left: string[] = [];
+        for (const m of listed) {
+          if (m.type !== "memory" || typeof m.path !== "string") continue;
+          const path = m.path.slice(0, 1100);
+          if (typeof m.content !== "string") {
+            left.push(`${path}: no content in Anthropic's listing`);
+            continue;
+          }
+          const bytes = new TextEncoder().encode(m.content).byteLength;
+          if (bytes > MEMORY_MAX_BYTES) {
+            left.push(`${path}: over ${MEMORY_MAX_BYTES} bytes`);
+            continue;
+          }
+          if (bytes > budget) {
+            left.push(`${path}: over the ${MAX_COPY_MEMORY_BYTES / 1024 / 1024} MiB of memories one import copies`);
+            continue;
+          }
+          budget -= bytes;
+          copy.push({ path, content: m.content, created_at: m.created_at });
+        }
+        if (!dryRun) await sink.putMemoryStore({ ...store, id }, copy);
+        copiedStores.add(id);
+        rb.item({
+          kind: "memory_store",
+          id,
+          status: left.length > 0 ? "imported_with_changes" : "imported",
+          reason: `${copy.length} memory(ies) copied as they are now; their version history is not copied`,
+          changes: left.map((l) => `not copied: ${l}`),
+          ...(left.length > 0 ? { next_step: `Copy the memories left out with POST /v1/memory_stores/${id}/memories`, docs: DOCS.memory } : {}),
+        });
+      } catch (err) {
+        legacy.warnings.push(`memory store ${id}: ${errText(err)}`);
+        rb.item({
+          kind: "memory_store",
+          id,
+          status: "needs_action",
+          reason: `not copied: ${errText(err)}`,
+          next_step: `Fix the cause and import again, or recreate it with POST /v1/memory_stores and copy its memories`,
+          docs: DOCS.memory,
+        });
+      }
     }
   }
 
@@ -798,8 +924,8 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
         id: vid,
         session_id: id,
         status: "needs_action",
-        reason: `the session used vault ${vid}; imported sessions have no vaults, so the MCP credentials it supplied are missing`,
-        next_step: `PUT /v2/agents/cma_${id} with mcpServers[].headers holding the credentials`,
+        reason: `the session used vault ${vid}; vault secrets cannot be exported, so the imported session has no vaults and the MCP credentials it supplied are missing`,
+        next_step: `Recreate the vault in camelRun (POST /v1/vaults) and start a new session with its vault_ids (vault_ids is create-only), or PUT /v2/agents/cma_${id} with mcpServers[].headers holding the credentials`,
         docs: DOCS.secrets,
       });
     }
@@ -839,8 +965,10 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
           id: store,
           session_id: id,
           status: "needs_action",
-          reason: `memory store ${store} was attached; memory stores are not copied`,
-          next_step: `Write what the agent must remember to /workspace/MEMORY.md (POST /v2/repos/<repoId>/write, repoId from GET /v2/agents/cma_${id})`,
+          reason: copiedStores.has(store)
+            ? `memory store ${store} was attached; the store is copied, but an imported session does not mount it (memory stores attach when a session is created)`
+            : `memory store ${store} was attached; the store was not copied (see its memory_store item)`,
+          next_step: `Create a new session with resources: [{ "type": "memory_store", "memory_store_id": "${store}" }]`,
           docs: DOCS.memory,
         });
       } else {
@@ -983,7 +1111,7 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
         legacy.needs_reentry.push({ kind: "session_resources", id, detail: `${session.resources.length} mounted resource(s) not copied; use camelRun repos` });
       }
       const changes = transcriptChanges(events);
-      if (refs.some((r) => r.kind === "vault_reference")) changes.push("vault_ids cleared: camelRun sessions have no vaults");
+      if (refs.some((r) => r.kind === "vault_reference")) changes.push("vault_ids cleared: vault secrets cannot be exported, so its vaults are not in camelRun");
       if (!envId || !knownEnvs.has(envId)) changes.push(`its environment ${envId ?? "(none)"} is not in this import`);
       const files = await sessionFiles(session, id, events, false);
       const downloads: ImportFile[] = [];

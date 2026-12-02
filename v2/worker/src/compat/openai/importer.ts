@@ -164,7 +164,7 @@ function importableConfig(src: Json, what: string, warnings: string[], reentry: 
       }
       const hadCredentials = Boolean(t.credential_id) || Object.keys((tr.headers as Json | undefined) ?? {}).length > 0;
       if (hadCredentials) {
-        reentry.push({ object: "mcp_server", owner: what, server_label: t.server_label, server_url: tr.server_url, reason: "MCP credentials are not exported; set transport.authorization or headers again" });
+        reentry.push({ object: "mcp_server", owner: what, server_label: t.server_label, server_url: tr.server_url, reason: "MCP credentials are not exported; set transport.authorization or headers again, or store the token in a camelRun vault (POST /vaults/{id}/credentials) and set the session's vault_ids" });
       }
       tools.push({
         type: "mcp",
@@ -339,7 +339,7 @@ function newSessionTargetFor(target: Json, what: string, warnings: string[], ree
   } else {
     return { skip: `${String(env.type)} environments are not supported` };
   }
-  if (Array.isArray(target.vault_ids) && target.vault_ids.length > 0) warnings.push(`${what}: vault_ids dropped (vaults are not supported)`);
+  if (Array.isArray(target.vault_ids) && target.vault_ids.length > 0) warnings.push(`${what}: vault_ids dropped (vault secrets cannot be exported: recreate the vaults in camelRun and set the target's vault_ids)`);
   const agent = target.agent && typeof target.agent === "object" ? importableConfig(target.agent as Json, what, warnings, reentry) : null;
   if (!agent && typeof target.agent_id !== "string") return { skip: "its target names no agent" };
   return {
@@ -494,7 +494,7 @@ export async function importFromOpenAI(ctx: Ctx, body: Json): Promise<Json> {
         }
         const sAgent = (s.agent ?? {}) as Json;
         const cfg = importableConfig(sAgent, what, warnings, reentry);
-        if (Array.isArray(s.vault_ids) && s.vault_ids.length > 0) warnings.push(`${what}: vault_ids dropped (vaults are not supported)`);
+        if (Array.isArray(s.vault_ids) && s.vault_ids.length > 0) warnings.push(`${what}: vault_ids dropped (vault secrets cannot be exported: recreate the vaults in camelRun and set vault_ids with POST /agents/sessions/{id})`);
         const spend = (s.spend_control ?? null) as Json | null;
         if (dryRun) {
           sessions.imported.push({ id, items: items.length, history_messages: history.length, turns: turns.length });
@@ -650,6 +650,9 @@ export async function importFromOpenAI(ctx: Ctx, body: Json): Promise<Json> {
         id: v.id ?? null,
         name: v.name ?? null,
         needs_reentry: true,
+        next_step:
+          "Create the vault in camelRun (POST /vaults) and re-enter each static_bearer credential (POST /vaults/{id}/credentials); " +
+          "camelRun refuses mcp_oauth and environment_variable credentials (store an OAuth access token as static_bearer)",
         credentials: creds.map((cr) => ({
           id: cr.id ?? null,
           name: cr.name ?? null,

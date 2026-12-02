@@ -56,6 +56,8 @@ key.
   Anthropic.
 - Events: `user.message` (text and images: base64, URL or a file id), `user.interrupt`, `user.custom_tool_result` (text and base64 images),
   `user.tool_confirmation` (including `deny_message`, which the model sees).
+- Outcomes: `user.define_outcome` (text or file rubric, `max_iterations`), graded by a separate request to the
+  session's model, with `span.outcome_evaluation_start` / `_end` and the session's `outcome_evaluations`.
 - Listing events with `types`, `order`, `created_at` bounds and paging, and the live event stream, with
   `event_deltas: ["agent.message"]` previews (`event_start`, `event_delta`).
 - Session threads: the primary thread, its events and its stream.
@@ -92,9 +94,9 @@ curl https://run.camelai.com/anthropic/v1/_camelrun/import \
 - Your Anthropic key is used for this one request, sent only to `https://api.anthropic.com`, and never stored,
   logged or returned.
 
-**The importer copies transcripts, not the files in a session's container.** Workspace files, environment packages,
-vault secrets, MCP credentials, memory stores, uploaded files, deployments and scheduled runs stay at Anthropic. The
-report names each one it can see and the step that moves it.
+**The importer copies transcripts and memory stores, not the files in a session's container.** Workspace files,
+environment packages, vault secrets, MCP credentials, memory version history, uploaded files, deployments and scheduled
+runs stay at Anthropic. The report names each one it can see and the step that moves it.
 
 ### The report
 
@@ -120,7 +122,7 @@ A shortened example (synthetic data):
   "dry_run": true,
   "summary": "Claude Managed Agents import: dry run (nothing was written).\nAgents: 1 imported (1 with changes), 0 skipped, 0 need action. …\nReady to use: 0 of 1 session(s).\n- sesn_011Q3: 4 blocker(s): file /workspace/report.md: the transcript shows the agent writing it …",
   "items": [
-    { "kind": "session", "id": "sesn_011Q3", "status": "imported_with_changes", "reason": "transcript copied (4 message(s)); …", "changes": ["vault_ids cleared: camelRun sessions have no vaults"] },
+    { "kind": "session", "id": "sesn_011Q3", "status": "imported_with_changes", "reason": "transcript copied (4 message(s)); …", "changes": ["vault_ids cleared: vault secrets cannot be exported, so its vaults are not in camelRun"] },
     { "kind": "file", "id": "file_011CHART", "session_id": "sesn_011Q3", "source": "session_outputs", "path": "/mnt/session/outputs/chart.png", "size_bytes": 48211, "status": "needs_action", "reason": "listed in the session's files and not copied: copy_files was not set", "next_step": "Download /mnt/session/outputs/chart.png from the Anthropic session, then write it to the camelRun workspace: …" },
     { "kind": "file", "id": "/workspace/report.md", "session_id": "sesn_011Q3", "source": "transcript", "path": "/workspace/report.md", "status": "needs_action", "reason": "the transcript shows the agent writing it in the Anthropic container; Anthropic's API cannot read files outside /mnt/session/outputs/, so it was not copied" },
     { "kind": "vault_reference", "id": "vlt_011CRM", "session_id": "sesn_011Q3", "status": "needs_action", "reason": "the session used vault vlt_011CRM; …" }
@@ -186,7 +188,21 @@ add the install command to the agent's system prompt so each session installs wh
 ### Vault secrets and MCP credentials
 
 Vault credentials are write-only at Anthropic, so nothing is copied, and imported sessions have no `vault_ids`. MCP
-server URLs are copied without the credentials a vault supplied. Put each token on the server it belongs to:
+server URLs are copied without the credentials a vault supplied. Recreate the vault in camelRun with the same SDK
+calls and name it in new sessions (`vault_ids` is create-only, as at Anthropic):
+
+```ts
+const vault = await client.beta.vaults.create({ display_name: "Alice" });
+await client.beta.vaults.credentials.create(vault.id, {
+  auth: { type: "static_bearer", mcp_server_url: "https://mcp.example.com/mcp", token: process.env.CRM_TOKEN! },
+});
+const session = await client.beta.sessions.create({ agent: agent.id, environment_id: env.id, vault_ids: [vault.id] });
+```
+
+camelRun stores `static_bearer` credentials only. `mcp_oauth` credentials are refused (camelRun does not run the OAuth
+refresh flow): store the current access token as `static_bearer` and rotate it. `environment_variable` credentials are
+refused too (no egress proxy substitutes secrets in camelRun's sandbox). For an imported session, you can instead put
+each token on the server it belongs to:
 
 ```sh
 curl -X PUT https://run.camelai.com/v2/agents/cma_$SESSION_ID -H "authorization: Bearer $CAMELRUN_API_KEY" \
@@ -199,8 +215,15 @@ Model keys go in with `PUT /v2/providers/:provider` ([Models and keys](models-an
 
 ### Memory stores
 
-Memory stores are not copied. Write what the agent must remember to `/workspace/MEMORY.md` (as in
-[Workspace files](#workspace-files)); camelRun's dreaming keeps that file up to date.
+Memory stores are copied with their current memories: the same store ids, so `memory_store_id` values in your code
+keep working, and each memory at its path (new memory ids). Their version history is not copied, and an imported
+session does not mount the stores it had, because stores attach when a session is created: create new sessions with
+`resources: [{ "type": "memory_store", "memory_store_id": "…" }]`. One import copies at most 32 MiB of memory content;
+memories it leaves out are listed on the store's item, to copy with `POST /v1/memory_stores/:id/memories`.
+
+In camelRun a store is mounted at `/workspace/mnt/memory/<name>/` (Managed Agents' `/mnt/memory/<name>/` below
+`/workspace`), and the agent's writes reach the store when its turn ends. See
+[Memory stores](../../v2/docs/compat/anthropic-managed-agents.md#memory-stores).
 
 ### Files and mounted resources
 
@@ -220,6 +243,12 @@ Anthropic prebuilt skills are dropped, and custom skills keep only their Anthrop
 agent are refused until you replace it. Upload each skill's files with `client.skills.create` against camelRun (the
 same `SKILL.md` and files), then update the agent's `skills` to the new `skill_id`. Skill files must be UTF-8 text,
 512 KiB in all.
+
+### Outcomes
+
+A session's `user.define_outcome` is imported as a user message with its description and inline rubric (a file
+rubric is named, not copied). The grader's evaluations are not imported, and an outcome in progress does not continue:
+send a new `user.define_outcome` to the imported session to keep grading.
 
 ### Networking
 
@@ -242,9 +271,14 @@ enforce (`allowed_domains`, `blocked_domains`, `user_location`, `max_content_tok
 - **`packages` are not installed.** An environment with any is refused with `400`; install them from bash in the
   session. `networking: limited` is enforced, as on Anthropic: the sandbox, `web_fetch` and `web_search` reach only
   `allowed_hosts` (plus the package registries with `allow_package_managers`), and everything else is blocked.
-- **No vaults, memory stores, prebuilt skills, deployments, multi-agent configs, outcomes or self-hosted
-  environments.** These answer with a clear `400`. Use camelRun MCP headers, repos, skills and `delegate` instead.
-- **File resources only** (no GitHub repository or memory-store resources), and no `user.tool_result` or
+- **Vaults hold `static_bearer` credentials only.** `mcp_oauth` and `environment_variable` credentials are a `400`.
+- **No prebuilt skills, deployments or self-hosted
+  environments.** These answer with a clear `400`. Use camelRun repos, skills and `delegate` instead.
+- **Multiagent: the subagents roster only.** `multiagent` runs its roster on camelRun's `delegate` builtin, with
+  Anthropic's thread events and child threads. Send `workflows: {"type": "disabled"}` (dynamic workflow runs and the
+  advisor are a `400`); roster agents with custom tools or `always_ask` tools are refused.
+- **Memory stores sync at turn boundaries**, not live, and memory versions cannot be redacted.
+- **File and memory-store resources only** (no GitHub repository resources), and no `user.tool_result` or
   `system.message` events. Files the agent writes are not in the Files API; read them from its repo.
 - **No documents in messages.** Document blocks in `user.message` are refused; images work.
 - **Previews.** `agent.message` previews stream the answer's text; `agent.thinking` sends Anthropic's thinking marker

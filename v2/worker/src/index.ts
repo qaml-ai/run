@@ -34,6 +34,7 @@ import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { normalizeNetworkPolicy, sandboxNetworkKey } from "./lib/network-policy.ts";
 import { assertSandboxPolicyConfirmed, SANDBOX_POLICY_VERSION, sandboxPolicyKeys } from "./lib/sandbox-policy.ts";
 import { normalizeSandboxEnvironment } from "./lib/sandbox-env.ts";
+import { normalizeDelegateRoster } from "./lib/delegate-roster.ts";
 import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "./camelfs/environments.ts";
 import {
   computeRepoDiff,
@@ -1440,6 +1441,9 @@ export async function upsertKeyedAgent(
       throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
     }
   }
+  if (input.delegateRoster !== undefined) {
+    input.delegateRoster = normalizeDelegateRoster(input.delegateRoster);
+  }
   if (input.browser !== undefined) {
     input.browser = normalizeBrowserConfig(input.browser);
   }
@@ -1617,6 +1621,7 @@ export async function upsertKeyedAgent(
               : undefined,
         ...(input.workspace !== undefined ? { workspace: input.workspace } : {}),
         ...(input.sandbox !== undefined ? { sandbox: input.sandbox } : {}),
+        ...(input.delegateRoster !== undefined ? { delegateRoster: input.delegateRoster } : {}),
       },
       hasInitialPrompt
         ? {

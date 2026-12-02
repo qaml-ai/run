@@ -1226,7 +1226,10 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     assert.ok(report.needs_reentry.some((r) => r.kind === "vault" && r.id === "vlt_011PROD"));
     assert.ok(report.needs_reentry.some((r) => r.kind === "session_vaults" && r.id === SRC_SESSION.id));
     assert.ok(report.warnings.some((w) => w.includes("pptx")));
-    assert.ok(fakeRequests.every((r) => r.apiKey === "sk-ant-test-key" && r.beta === "managed-agents-2026-04-01"));
+    // Memory store calls send only the memory beta: Anthropic answers 400 to both on them.
+    assert.ok(fakeRequests.every((r) => r.apiKey === "sk-ant-test-key" &&
+      r.beta === (r.path.startsWith("/v1/memory_stores") ? "agent-memory-2026-07-22" : "managed-agents-2026-04-01")));
+    assert.ok(fakeRequests.some((r) => r.path === "/v1/memory_stores"), "the importer lists memory stores (copying them: anthropic-compat-memory)");
 
     // Same ids as at Anthropic: existing code keeps its agent, environment and session ids.
     const agent = await client.beta.agents.retrieve(SRC_AGENT_V1.id);

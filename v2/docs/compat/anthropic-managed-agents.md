@@ -140,11 +140,13 @@ So a support trace goes: SDK `request_id` → log line → `run_id` → `GET /v2
 | `custom` tools | camelRun custom tools with `client: true`. The run parks on a `question` input (`prompt.clientTool`); `user.custom_tool_result` answers it and its content (text, base64 images) becomes the tool result |
 | `mcp_servers` + `mcp_toolset` | `mcpServers` (`name`, `url`). `default_config.enabled: false` with per-tool `enabled` → `allowTools`; a tool with `enabled: false` under an enabled default → `denyTools` (never registered). MCP tools default to `always_ask`, as in Managed Agents. A `configs` entry overrides `default_config` for that tool only; every other tool, including ones the server reports later or `tool_search` loads, gets the default: an `always_ask` default is `server__*` plus a `!server__tool` exemption per `always_allow` tool, an `always_allow` default lists only the `always_ask` tools. An exemption another server's name could also claim (server `a` tool `b__c` and server `a__b` tool `c`) is not emitted, so that name keeps asking. A per-tool policy on a tool name outside `[A-Za-z0-9_.:-]` is refused |
 | Skills API (`/v1/skills`) | a `cma.skill` facade document per skill and a `cma.skill_version` document per version; each version's files are their own camelRun tenant skill, slug `cma/<name>/<version id>` (see Skills) |
+| Memory store (`/v1/memory_stores`) | a camelFS repo of the tenant (`memory-store-<id>`) plus `cma.memstore`, `cma.mempath`, `cma.memory` and `cma.memver` documents; copied into a session's workspace at `mnt/memory/<slug>` and synced back at turn end (see Memory stores) |
 | `skills: [{ type: "custom", skill_id, version }]` | the session agent's `skills`: the slug of that version (`latest`: the skill's newest version when the session is created). A `skill_id` that is not a Skills API skill is a camelRun tenant skill slug or glob (`PUT /v2/skills/:slug`), unpinned |
 | `user.message` | a run with `whileRunning: "queue"`. Text blocks are the prompt; image blocks (`base64`, `url`, `file`) are run attachments (see Images) |
 | Files API (`/v1/files`) | bytes in the media R2 bucket, metadata as a `cma.file` facade document (see Files and session resources) |
 | session `resources` (`type: "file"`) | the file written into the session agent's workspace at `mnt/session/uploads/<mount_path>` |
-| session threads | the session's one primary thread |
+| session threads | the primary thread, and in a multiagent session one child thread per agent the coordinator starts (see Multiagent sessions) |
+| `multiagent` (`multiagent_20261001`, `coordinator`) | the `delegate` builtin, restricted to one camelRun definition per roster entry (`delegateRoster`) |
 | `user.interrupt` | `POST /v2/agents/:key/abort` |
 | `budget.max_list_cost` | each run gets `spendLimitUsd` = budget − spend so far; a run stopped by it idles with `stop_reason: budget_reached` |
 | events list / stream | rebuilt from camelRun history (durable), recent runs and pending inputs, plus a small log of interrupts and confirmations |
@@ -399,7 +401,8 @@ retrieve and delete (`session_resource_deleted`), at most 500 a session. Managed
 `/mnt/session/uploads/<mount_path>` (default `/mnt/session/uploads/<file_id>`); camelRun writes it to the same path
 below `/workspace`, on the session agent's workspace branch, as the agent (a running workspace gets it live). The
 first file adds a sentence to the agent's instructions saying where those paths are. Deleting a resource deletes the
-file from the workspace. `github_repository` and `memory_store` resources are a 400, and token rotation
+file from the workspace. `memory_store` resources are attached when the session is created (Memory stores below);
+`POST …/resources` with one is a 400, as at Anthropic. `github_repository` resources are a 400, and token rotation
 (`POST …/resources/:id`) is a 400 (only GitHub resources have tokens). Files the agent writes to
 `/mnt/session/outputs/` are not listed in the Files API; read them with `/v2/repos/:repoId/files`.
 
@@ -448,12 +451,173 @@ camelRun's choices where Anthropic documents nothing, or its store differs:
   readable as the camelRun skill (`GET /v2/skills/<slug>`).
 - **Writes take a full-access key**, as `/v2/skills` does; reads take `agent:read`.
 
+## Memory stores
+
+`/v1/memory_stores` with the official SDK (`client.beta.memoryStores`, which sends the `agent-memory-2026-07-22` beta).
+camelRun requires no beta header; a memory store call that sends both `agent-memory-2026-07-22` and
+`managed-agents-2026-04-01` is a 400, as at Anthropic.
+
+**What a store is here.** Each store is a camelFS repo of the tenant (`/v2/repos`, named `memory-store-<store id>`):
+each memory is one file, at its path without the leading `/`. Beside it the facade keeps Managed Agents' objects
+(the store, each memory's id, hash, size and current version, and one document per version) in the tenant's compat
+documents. Every write to a store holds a lease on the repo's branch, so the API and sessions write one at a time and
+a path is never claimed twice. Code: `worker/src/compat/anthropic/memory.ts`.
+
+**Stores.** Create (`name` 1-255 characters without control characters, `description` up to 1,024, `metadata` up to
+16 pairs), retrieve, update (`metadata` keys set to `null` are removed; fields left out keep their values), list
+(newest first, `limit` up to 100, `page`, `include_archived`, `created_at[gte]`/`created_at[lte]`), archive (one-way;
+an archived store cannot be updated, take new memories or be attached to new sessions; its memories can still be read
+and deleted) and delete (`memory_store_deleted`: the repo, its memories and versions). Stores are per tenant.
+
+**Memories.** Create (`409 memory_path_conflict_error` with `conflicting_memory_id` and `conflicting_path` when the
+path, an ancestor or a descendant is another memory's), retrieve (`view=full` by default), update by id (`content`,
+`path` to rename; `precondition: {type: "content_sha256"}` is a `409 memory_precondition_failed_error` on mismatch
+unless the memory already is exactly what was asked; an update that changes nothing adds no version), delete
+(`expected_content_sha256`), and list (`path_prefix` ending in `/`, `depth` 0 or 1 with `memory_prefix` items, `view`).
+Paths and content are validated as Managed Agents documents them: a path starts with `/`, has 1-20 segments (none
+empty, `.` or `..`), no control or format characters, NFC, at most 1,024 bytes; content is UTF-8 text of at most
+102,400 bytes; a store holds at most 10,000 memories. `content_sha256` is the SHA-256 of the UTF-8 bytes, as there.
+Both `POST` (the SDK) and `PATCH` (the skill's endpoint table) update a memory.
+
+**Versions.** Every change adds a `memver_` version (`created`, `modified`, `deleted`), with `created_by` an
+`api_actor` (the camelRun key id in `api_key_id`) or a `session_actor`. List (newest first; `memory_id`, `operation`,
+`session_id`, `api_key_id`, `created_at[gte]`/`[lte]`; `service_account_id` matches nothing: camelRun has no service
+accounts) and retrieve, with each version's content as of that version (`view=full` by default on retrieve). A
+version's content is read from the store repo's commit that wrote it.
+
+**Redaction is a 400.** `POST …/memory_versions/:id/redact` answers `invalid_request_error`: a store's history is kept
+as camelFS commits, which camelRun cannot rewrite, so one version's content cannot be scrubbed. Delete the memory store
+to remove its memories and versions. Version retention: camelRun keeps every version until the store is deleted
+(Anthropic keeps them at least 30 days). An account holds at most 100,000 memories and 100,000 memory versions over
+all its stores (the facade's per-account document limit); past it, writes are refused with a 429.
+
+**Attaching to a session.** `resources: [{type: "memory_store", memory_store_id, access?, instructions?}]` on
+`POST /v1/sessions`, at most 8, each store once, none archived; `instructions` up to 4,096 characters. As at
+Anthropic they attach at creation only. The session's resource is Managed Agents' object (`type`, `memory_store_id`,
+`access` defaulting to `read_write`, `description` and `name` snapshotted, `instructions`, `mount_path`) and has no
+`id`, so `GET/DELETE …/resources/:id` does not address it.
+
+- **Where it is.** `mount_path` is Managed Agents' path, `/mnt/memory/<slug>`, the slug being the store's name
+  lowercased with each run of characters other than ASCII letters and digits one hyphen ("Team Notes" is
+  `team-notes`). camelRun's sandbox is `/workspace`, so the store is at the same path below it:
+  `/workspace/mnt/memory/<slug>/`, as file resources are at `/workspace/mnt/session/uploads/`. The agent's
+  instructions get a section naming each store, its path here, access, description and instructions.
+- **Read-only is enforced.** A `read_only` store's directory is a read-only path of the session's workspace
+  (`workspace.readOnlyPaths`, `lib/workspace-access.ts`): the sandbox mounts it read-only, so nothing the agent runs,
+  `bash` included, can change it, the file tools answer `workspace_read_only`, and the lineage refuses any write the
+  session's agent makes there by any path (its holder policy), VM or no VM. The facade writes the store's content
+  into a read-only mount with no holder, which the lineage allows only while no workspace VM holds the branch: a
+  `read_only` store's later changes reach a session whose VM is running after the VM stops. The session's agent must echo that
+  policy back (`lib/sandbox-policy.ts`) before the store is copied in, or the session is deleted and the create
+  refused. A `read_write` store in an environment whose workspace (or that path) is read-only
+  (`metadata["camelrun.workspace"]`, `camelrun.read_only_paths`) is a 400: attach it `read_only`. The 16 read-only
+  paths of a workspace include the environment's and the read-only stores'.
+- **When writes reach the store (camelRun's choice; Anthropic's mount is live).** When the session's store is mounted,
+  its memories are copied into the workspace. **At the end of each turn** (when the run settles, as an AgentDO alarm
+  job that retries until it lands), every file the agent added, changed or removed under a `read_write` mount since
+  the last sync becomes a memory change in the store, a version by `session_actor`. Then the mount is made equal to
+  the store. **Before each turn starts** (`user.message`), when the store changed since the last sync (the API or
+  another session wrote to it), the mount is refreshed the same way. So another session sees this session's writes
+  from its next turn, not mid-turn. A file both changed since the last sync ends as this session wrote it (its write
+  is applied last); the other write is kept as a version. A rename by the agent is a delete and a create (a new memory
+  id).
+- **What is not kept.** A file that cannot be a memory (not UTF-8 text, over 102,400 bytes, a path the API refuses,
+  the store full, or any write to a store archived since the session started) is not written to the store and is
+  removed from the mount at the end of the turn (Anthropic's mount refuses such a write when it happens). Writes
+  elsewhere under `/workspace/mnt/memory/` are not synced (Anthropic mounts that parent read-only; camelRun cannot
+  make a parent read-only with writable children). A deleted store stops syncing; the session keeps its copy.
+
+**Importing.** The importer copies memory stores (every store, or with `session_ids` the stores those sessions attach)
+with each memory's current content (same store ids, new memory ids, one `created` version each). Version history is
+not copied, and an imported session does not mount its stores (they attach at creation): the report says so per
+session. At most 32 MiB of memory content per import; memories left out are listed on the store's item.
+
 ## Threads
 
-A session that is not multi-agent has one thread, the primary thread `sthr_<session id suffix>`.
-`GET /v1/sessions/:id/threads` lists it (`statuses` filters), `GET …/threads/:thread_id` returns it
-(`parent_thread_id: null`, the session's agent, status, stats and usage), `…/threads/:thread_id/events` and
-`…/threads/:thread_id/stream` are the session's events and stream. Archiving the primary thread is a 400.
+Every session has the primary thread `sthr_<session id suffix>`: `GET …/threads/:thread_id` returns it
+(`parent_thread_id: null`, the session's agent, status, stats and usage), and its `…/events` and `…/stream` are the
+session's events and stream. Archiving the primary thread is a 400. A multiagent session also has a child thread per
+agent its coordinator started (below). `GET /v1/sessions/:id/threads` lists the primary thread first, then the child
+threads in the order they were started (`statuses` filters; `limit` and `page` page).
+
+## Multiagent sessions
+
+An agent's `multiagent` block is supported for the subagents roster. Its threads run as camelRun child agents on the
+`delegate` builtin. The code is `v2/worker/src/compat/anthropic/multiagent.ts` and `v2/worker/src/lib/delegate-roster.ts`;
+the contract test, with the official SDK, is `v2/tests/anthropic-compat-multiagent.test.ts`.
+
+**The block.** `multiagent_20261001` is stored with the vendor's defaults filled in (`advisor`, `subagents` with
+`inline_agents` and `predefined_agents`, `workflows`), and the older `{type: "coordinator", agents}` as given. Each
+roster entry is stored as `{id, type: "agent", version}`, with the version pinned when the coordinator is saved: the
+latest version then, whether the entry was an id string or an object without `version` (the vendor documents a bare
+string as "the latest version"; camelRun pins it at save time so a session's roster cannot change under it).
+`{type: "self"}` is stored and returned as `{type: "self"}`. An update that sends the same type merges member by
+member, as documented: a key you leave out keeps its value, `null` takes the default, `predefined_agents` replaces
+the list, and a member of another `type` replaces the stored one. A change of type replaces the block; `null`
+removes it. The vendor's validation is applied: at most 20 entries and one `self`, no agent listed twice, unique names
+(a `self` entry is listed under the coordinator's name), no agent named `self`, the coordinator itself only as
+`self`, and no rostered agent with a `multiagent` of its own (one level of delegation). With `inline_agents` disabled
+the roster needs an agent.
+
+**Explicit 400s:**
+
+- **Dynamic workflows.** camelRun does not run workflow runs (`workflow_run.*`). On `multiagent_20261001` they are on by
+  default, so a block must say `workflows: {"type": "disabled"}`; leaving it out, `null` or `enabled` is a 400.
+- **The advisor** (`advisor: {type: "enabled"}`, or an advisor entry in a `coordinator` list).
+- **Members that would need the session's client.** A camelRun child agent cannot hand a custom tool call or a
+  confirmation to the session's client yet, so a rostered agent with a `custom` tool or an `always_ask` policy
+  (including an MCP toolset left at its `always_ask` default) is refused, and so is a coordinator with one when it has
+  `self` or inline agents (they run its tools). Running such a tool unasked would widen the agent's policy. The same
+  check runs again when a session starts (`agent_with_overrides` can change the coordinator's tools) and when a
+  session's `agent.tools` are updated.
+- **Environment packages.** A multiagent session in an environment with `packages` is refused: delegated threads boot
+  without the environment's packages yet.
+
+**A session.** Each roster entry becomes a camelRun definition: `<camelrun_agent_key>_a<i>` for a rostered agent (its
+model, system prompt, enabled tools, MCP servers and skills), `_self` for the coordinator's copy, `_inline` for agents
+the coordinator defines. The session's camelRun agent gets the `delegate` builtin (`delegate`, `spawn_agent`,
+`send_message`, `wait_agent`), a `delegateRoster` that lets it start only those definitions, and a note appended to
+its instructions that lists them with each agent's name and description (camelRun's equivalent of the vendor's
+`list_agents`). Under the roster, `delegate` and `spawn_agent` must name a listed definition; `model` and `key` are
+refused; `instructions` is required for the inline definition (it is the inline agent's system prompt) and refused for
+the others. A child never delegates further, and takes the session's network policy and read-only workspace. Deleting
+the session deletes its definitions. The session's `agent.multiagent` shows each rostered agent's snapshot in
+`predefined_agents`.
+
+**Events.** The coordinator's delegation is not a tool use here, as in Managed Agents: its delegate tool calls become
+thread events on the primary stream and in the event list.
+
+| camelRun | Primary-thread events |
+|---|---|
+| `delegate` / `spawn_agent` call | `session.thread_created` (`agent_name`, `workflow_run_id: null`), `agent.thread_message_sent` (the task as `content`, `to_session_thread_id`, `to_agent_name`), `session.thread_status_running` for the child |
+| `send_message` call | `agent.thread_message_sent`, then the child's `session.thread_status_running` |
+| a report: `delegate`'s result, `wait_agent`'s, or `send_message`'s with `wait` | `agent.thread_message_received` (the child's answer, `from_session_thread_id`, `from_agent_name`), then the child's `session.thread_status_idle` (`end_turn`; `retries_exhausted` when the child's run failed or was cancelled) |
+
+A child thread's id is `sthr_<16 hex>`, from the coordinator's run and tool call, so the stream and the list name it
+the same way. A delegate call the roster refuses starts no thread and shows no event (the coordinator gets the tool's
+error). `GET …/threads/:thread_id` for a child returns its agent snapshot (the rostered agent's, or for `self` and
+inline agents the coordinator's, with an inline agent's `system` being what the coordinator gave it), its
+`parent_thread_id` (the primary thread), status, stats and usage. Its `…/events` and `…/stream` are its own: each task
+or follow-up from the coordinator is an `agent.thread_message_received` (where the primary thread has `user.message`),
+then the child's `agent.message`, tool and span events, with `session.thread_status_running` / `_idle` for the child
+and no `session.status_*` or `session.usage` (session-level events stay on the primary thread). Previews
+(`event_deltas[]`) on a child's stream are that child's.
+
+`user.interrupt` without `session_thread_id`, or naming the primary thread, stops the coordinator's run and with it
+every child it started (as at Anthropic, every thread). Naming a child thread stops only that child; the coordinator's
+`delegate` call gets the cancelled run.
+
+**Where camelRun differs (documented choices):**
+
+- Threads share the session's workspace repository, not one live container: a child works on the same repo and branch
+  in its own sandbox, so it sees what is committed to the branch when it starts, not the coordinator's uncommitted
+  files. Tell the child the paths to read, as the vendor recommends anyway.
+- A child's report reaches the coordinator as `delegate`'s (or `wait_agent`'s) tool result; the vendor's
+  `send_to_agent` tool is not exposed by name.
+- Archiving a child thread is a 400: camelRun keeps a delegated agent for the coordinator's follow-ups until the
+  session is deleted. The 25-child-thread limit is not enforced.
+- The primary stream shows a child's running and idle status at the coordinator's calls and results; a spawned child
+  that finishes is shown idle when the coordinator reads its report (`wait_agent`).
 
 ## Importing from Anthropic
 
@@ -505,8 +669,9 @@ to. A dry run lists the files and downloads nothing.
 - `tools`: per agent version (sessions share their version's entries) and per limited environment: toolset tools and
   `always_ask` honoured (MCP per-tool exceptions included); the file suite's all-or-nothing enabling, `auto` policies
   and the MCP credentials not copied, as changes; `web_search` domain limits and `networking:
-  limited` as `not_enforced` (the importer takes `networkingEnforced`, false today); dropped prebuilt skills, MCP
-  servers and multiagent configs.
+  limited` as `not_enforced` (the importer takes `networkingEnforced`, false today); dropped prebuilt skills and MCP
+  servers. A `multiagent` block is imported with its roster (agent ids and versions kept); dynamic workflows and the
+  advisor are turned off and reported as dropped. Each session checks the roster when it starts (Multiagent sessions).
 - `not_moved`: always present, whatever the account holds: workspace files, environment packages, vault secrets, MCP
   credentials, memory stores, files, deployments and schedules, skills, each with the next step and a link into the
   user guide.
@@ -544,6 +709,59 @@ part of the report, `copy_files` and its limits.
 - **Size limits.** Request bodies at most 2 MB (16 MB for sending events, 32 MB for a file upload, 64 KB for the
   importer), 50 events per send, a custom tool result at
   most 1 MB, a facade document at most 512 KB, 100,000 documents per kind per account, `system` 200,000 characters.
+
+## Vaults
+
+`client.beta.vaults` and `client.beta.vaults.credentials` work as at Anthropic, for `static_bearer` credentials: a
+token bound to one `mcp_server_url`. A session created with `vault_ids` sends each credential to the MCP server whose
+URL it is bound to, as `Authorization: Bearer <token>`. Code: `worker/src/compat/vaults.ts` (shared with the OpenAI
+facade) and `worker/src/compat/anthropic/vaults.ts`.
+
+| Anthropic | camelRun |
+|---|---|
+| `POST/GET /v1/vaults`, `GET/POST/DELETE /v1/vaults/:id`, `…/archive` | Supported. `display_name` (required, 1 to 255 characters), `metadata` (16 keys; `null` deletes a key on update). Lists are newest first, `include_archived` |
+| `POST/GET /v1/vaults/:id/credentials`, `GET/POST/DELETE …/credentials/:id`, `…/archive` | `static_bearer` supported. `token` and `display_name` and `metadata` can be updated; `mcp_server_url` is fixed (400) |
+| `auth.type: "mcp_oauth"` | `400`: camelRun does not run the OAuth refresh flow for vault credentials. Store the current access token as `static_bearer` and rotate it |
+| `auth.type: "environment_variable"` | `400`: camelRun's sandbox has no egress proxy that substitutes a secret, and putting the value in the sandbox would expose it to the code the agent runs |
+| `…/credentials/:id/mcp_oauth_validate` | `400` (there are no `mcp_oauth` credentials) |
+| `vault_ids` on `POST /v1/sessions` | Supported. On session update it is a `400`, as at Anthropic (create-only) |
+
+As at Anthropic:
+
+- Secrets are write-only. A credential read has `auth: { type, mcp_server_url }` and nothing else of the token.
+- `mcp_server_url` is unique among a vault's active credentials (`409` for a second one), and a vault holds at most
+  20 active credentials (`400` for the 21st). Archiving a credential purges its token and frees its URL; archiving a
+  vault archives each of its credentials. Delete removes the record.
+- Matching is normalized: scheme and host lowercased, a default port and trailing slashes dropped; another path,
+  subdomain or port does not match. When several vaults of a session match a server, the first vault in `vault_ids`
+  wins. A server no credential matches connects without one. Credentials are not validated when stored: a wrong
+  token fails at the MCP server.
+- An unknown vault id in `vault_ids` is a `404`, an archived vault a `400`; the session is not created.
+
+camelRun's choices (Anthropic documents none):
+
+- **When credentials take effect.** At session creation, and again before each event the facade takes for the
+  session (`user.message`, a tool result or confirmation): a rotated token, an archived or deleted credential, or a
+  new credential for one of the session's servers applies from the next turn, without a restart (Anthropic
+  "re-resolves periodically"). A turn already running keeps the header it started with. A session update that
+  replaces `mcp_servers` binds the new servers too. The re-check costs two TenantDO reads per vault per send, only for
+  sessions with vaults (and one definition read per roster entry in a multiagent session).
+- **Multiagent threads.** As at Anthropic, vault credentials apply to every thread: each roster definition of a
+  multiagent session (`cma_<session id>_*`, one per session) gets the credentials for its own MCP servers, by the
+  same matching rule. A re-resolution updates the definitions, so a thread started afterwards uses the current
+  credential; a child thread already started keeps the header it was created with until the session ends.
+- **Where the token goes.** It becomes the MCP server's `Authorization` header on the session's camelRun agent
+  (replacing one set through `/v2`), exactly like an MCP header set through `/v2`: stored with the agent, redacted on
+  every read (`"***"`), sent only to that server's URL, never into the sandbox, never logged. MCP calls refuse
+  redirects, so the header never follows one to another host.
+- **Storage.** Vaults and credentials are facade documents in the caller's TenantDO (`cma.vault`,
+  `cma.vault_credential`, and `cma.vault_key`, one row per active (vault, URL) pair, written only if absent, which
+  makes the 409 exact). The token is sealed with `VAULT_SECRET` (AES-GCM) with the tenant and credential id as
+  additional data, so a sealed value copied to another record does not open. Ids are `vlt_01…` and `vcrd_01…`. At most
+  20 vaults per session.
+- **Network policy still applies.** A limited environment's MCP servers must be on its `allowed_hosts` (or
+  `allow_mcp_servers: true`) whether or not a vault supplies their credential; a vault never widens where a session
+  can connect. MCP URLs in credentials go through the same SSRF guard as agents' (https, no private hosts).
 
 ## Networking
 
@@ -606,11 +824,45 @@ nothing runs on the bare image instead.
 - Imported environments with packages camelRun cannot install are stored and reported `needs_action`, and refuse new
   sessions until they change; the imported sessions' transcripts are still copied.
 
+## Outcomes
+
+`user.define_outcome` (`description`, `rubric` as `{type: "text", content}` or `{type: "file", file_id}`,
+`max_iterations` 1 to 20, default 3) starts the work at once, as at Anthropic; no `user.message` is needed. It is
+echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRun's outcome grader
+(`worker/src/pi/outcome-grader.ts`, native `outcome` on runs in `API_V2.md`):
+
+- **The agent** gets the description and the rubric as its prompt (camelRun's choice: Anthropic does not say what its
+  agent sees of the rubric).
+- **The grader** is a separate request to the session's model, with its own context: a fixed system prompt and one
+  message with the description, the rubric, the run's work log (the agent's messages, tool calls and tool results
+  since the outcome started, newest kept up to 120,000 characters) and the final answer. It does not read the
+  workspace: a criterion about a file is judged from what the work log shows of it. Its requests are billed to the
+  session like the agent's, count toward the session's `budget` and `usage`, and are not `span.model_request_*`.
+- **Each final answer is one iteration.** `span.outcome_evaluation_start` (`iteration`, 0-based) and
+  `span.outcome_evaluation_end` (`result`, `explanation`, `usage` of the grader request) follow the answer. On
+  `needs_revision` the explanation goes back to the agent and it works again; on the last iteration the result is
+  `max_iterations_reached` and the agent gets one ungraded turn to wrap up; `satisfied` and `failed` end the turn.
+  `span.outcome_evaluation_ongoing` is not sent (the grader is one request; there is no heartbeat to report).
+- **`user.interrupt`** ends the outcome with `result: "interrupted"` (`outcome_evaluation_start_id` empty when no
+  evaluation had started).
+- **One outcome at a time.** A `user.define_outcome` while one is in progress, or while a call waits on a custom
+  tool result or confirmation, is a `400`. A `user.message` sent during an outcome waits for it to end (camelRun
+  queues it as the next turn) instead of steering it.
+- **`outcome_evaluations`** on the session: one entry per outcome in camelRun's recent-run window (64 runs), with
+  `result` `pending`, `running` or `evaluating` while it runs.
+- **No verdict is invented.** A grader request that fails twice, or answers without a valid verdict, ends the
+  evaluation with `result: "failed"` and an explanation starting `The grader could not evaluate this iteration`, and
+  the turn with `session.error` (camelRun code `outcome_grader_failed`).
+- `initial_events` may hold one `user.define_outcome`; two, or an invalid one, reject the create before the session
+  exists. The echo's `max_iterations` is what was sent (`null` when left out; the default 3 applies).
+- Refused with `400`: any other rubric `type`, a file rubric that is not UTF-8 text, unknown fields, a description
+  over 20,000 or a rubric over 100,000 characters (camelRun's limits; Anthropic documents none).
+
 ## Coverage
 
 | Endpoint | Status | Notes |
 |---|---|---|
-| `POST /v1/agents` | Supported | Validates tools, MCP servers (SSRF guard), skills; fills `configs`/`default_config` like the API |
+| `POST /v1/agents` | Supported | Validates tools, MCP servers (SSRF guard), skills, `multiagent` (roster only); fills `configs`/`default_config` like the API |
 | `GET /v1/agents/:id` (`?version=`) | Supported | |
 | `POST /v1/agents/:id` (update) | Supported | Optimistic `version` check (409). An update that changes nothing keeps the version |
 | `GET /v1/agents` | Supported | `limit`, `page`, `include_archived`. `created_at` filters are ignored |
@@ -618,30 +870,36 @@ nothing runs on the bare image instead.
 | `GET /v1/agents/:id/versions` | Supported | Newest first, paged |
 | `POST/GET /v1/environments`, `GET/POST/DELETE /v1/environments/:id`, `…/archive` | Supported | `cloud` only (`self_hosted` is a 400); `limited` networking enforced; `packages` installed (pip, npm, cargo, go; apt only for image packages) |
 | `/v1/environments/:id/work/*` | Not supported | Self-hosted workers |
-| `POST /v1/sessions` | Partial | `agent` as id, `{type:"agent",version}` or `agent_with_overrides`; `initial_events`, `budget`, `metadata`, `title`, file `resources`. GitHub and memory-store resources, `vault_ids` and `deployment_id` are rejected |
+| `POST /v1/sessions` | Partial | `agent` as id, `{type:"agent",version}` or `agent_with_overrides`; `initial_events`, `budget`, `metadata`, `title`, file and `memory_store` `resources`. `vault_ids` (Vaults above). GitHub resources and `deployment_id` are rejected |
 | `GET /v1/sessions/:id`, `GET /v1/sessions` | Supported | `agent_id`, `include_archived`, `statuses`, `order`. `usage` covers camelRun's recent runs (last 64) |
 | `POST /v1/sessions/:id` (update) | Supported | `title`, `metadata`, `budget`, and `agent.tools` / `agent.mcp_servers` (session-local, below). `vault_ids` is rejected (create-only at Anthropic too). Any other field, top level or in `agent`, is `400 invalid_request_error` `Failed to parse request body: unknown field "<field>"`, as at Anthropic. Emits `session.updated` with the changed fields |
 | `DELETE /v1/sessions/:id`, `…/archive` | Supported | Delete removes the camelRun agent |
-| `POST /v1/sessions/:id/events` | Partial | `user.message` (text, images: base64, URL, file), `user.interrupt`, `user.custom_tool_result` (text, base64 images), `user.tool_confirmation` (with `deny_message`). Not supported: `user.define_outcome`, `user.tool_result`, `system.message` |
+| `POST /v1/sessions/:id/events` | Partial | `user.message` (text, images: base64, URL, file), `user.interrupt` (with `session_thread_id`), `user.custom_tool_result` (text, base64 images), `user.tool_confirmation` (with `deny_message`), `user.define_outcome` (Outcomes below). Not supported: `user.tool_result`, `system.message` |
 | `GET /v1/sessions/:id/events` | Supported | `types`, `order`, `created_at[...]`, `limit`, `page` |
 | `GET /v1/sessions/:id/events/stream` | Supported | Anthropic's event sequence, with `session.thread_status_*`, `span.model_request_*`, `agent.thinking`, `session.usage`, `event_start`/`event_delta` previews with `event_deltas[]=agent.message`, and the `event_start` thinking marker with `event_deltas[]=agent.thinking` |
 | `POST/GET /v1/files`, `GET/DELETE /v1/files/:id` | Supported | 32 MB a file; `scope_id`, `ids[]`; uploaded files are not downloadable (as at Anthropic) |
 | `GET /v1/files/:id/content` | Supported | A 400 for uploaded files, as at Anthropic; agent outputs are not exposed here |
-| `POST/GET /v1/sessions/:id/resources`, `GET/DELETE …/resources/:id` | Partial | `file` resources. `github_repository`, `memory_store` and token rotation are a 400 |
-| `GET /v1/sessions/:id/threads`, `…/threads/:id`, `…/events`, `…/stream` | Supported | The primary thread; archiving it is a 400 |
-| `/v1/vaults` | Not supported | 400 `invalid_request_error`. No v2 vault: MCP credentials go in camelRun MCP headers or `auth: runtime` on `/v2` agents |
-| `/v1/memory_stores` | Not supported | 400. camelRun agents keep `/workspace/MEMORY.md` (dreaming, `POST /v2/agents/:key/dream`) |
+| `POST/GET /v1/sessions/:id/resources`, `GET/DELETE …/resources/:id` | Partial | `file` resources; the list includes `memory_store` resources. Adding a `memory_store` is a 400 (create-only, as at Anthropic); `github_repository` and token rotation are a 400 |
+| `GET /v1/sessions/:id/threads`, `…/threads/:id`, `…/events`, `…/stream` | Supported | The primary thread and a multiagent session's child threads. Archiving a thread is a 400 |
+| `POST/GET /v1/memory_stores`, `GET/POST/DELETE /v1/memory_stores/:id`, `…/archive` | Supported | A camelFS repo per store (Memory stores above) |
+| `POST/GET /v1/memory_stores/:id/memories`, `GET/POST/PATCH/DELETE …/memories/:id` | Supported | Conflicts, preconditions, `path_prefix`, `depth`, `view` |
+| `GET /v1/memory_stores/:id/memory_versions`, `GET …/memory_versions/:id` | Supported | Content read from the commit that wrote each version |
+| `POST …/memory_versions/:id/redact` | Not supported | 400: camelFS history cannot be rewritten |
+| `/v1/vaults`, `/v1/vaults/:id/credentials` | Partial | `static_bearer` credentials, injected as the bound MCP server's `Authorization` header. `mcp_oauth` and `environment_variable` credentials and `mcp_oauth_validate` are a 400 (Vaults above) |
 | `POST/GET /v1/skills`, `GET/DELETE /v1/skills/:id` | Supported | Custom skills, the non-beta shapes; camelRun's store limits (512 KiB of UTF-8 text, 50 files). `source=anthropic` and the `skills-2025-10-02` beta shapes are a 400 (see Skills) |
 | `POST/GET /v1/skills/:id/versions`, `GET/DELETE …/versions/:version` | Supported | Newest first; `latest` resolves; the only version cannot be deleted. `…/versions/:version/content` (download) is a 400 |
-| Multi-agent (`multiagent`), outcomes, deployments, deployment runs | Not supported | 400. camelRun has its own `delegate`, workflows, schedules and webhooks |
+| `multiagent` | Partial | The subagents roster (`multiagent_20261001` with `workflows` disabled, and `coordinator`). Dynamic workflows and the advisor are a 400 (Multiagent sessions) |
+| Deployments, deployment runs | Not supported | 400. camelRun has its own workflows, schedules and webhooks |
 | `POST /v1/_camelrun/import` | camelRun extension | See above |
 
 ### Known gaps
 
+- **Multiagent: roster only.** No dynamic workflow runs and no advisor; threads that would need the session's client
+  (custom tools, `always_ask`) are refused, and so are environments with packages (Multiagent sessions).
 - **No system packages.** `apt` packages the image lacks and `gem` packages are refused (above).
-- **No vaults.** MCP servers that need credentials cannot get them from a vault. Today the route is camelRun's
-  native MCP headers or `auth: runtime`, which this API does not expose; a URL with a key in its query string works
-  and is masked on read.
+- **Vaults hold static bearer tokens only.** `mcp_oauth` credentials (no OAuth refresh flow in camelRun) and
+  `environment_variable` credentials (no secret-substituting egress proxy) are refused with a 400. A rotated or
+  archived credential reaches a session at its next event, not inside a turn already running.
 - **Per-tool web options.** `allowed_domains`, `blocked_domains`, `user_location` and `max_content_tokens` on the web
   tools, and `permission_policy: auto`, are refused (Tool selection above).
 - **No documents in.** Document blocks in `user.message` are rejected (images are supported). A custom tool result's
@@ -656,7 +914,12 @@ nothing runs on the bare image instead.
 - **Skills are text, read through tools.** Skill files must be UTF-8 text within 512 KiB and 50 files, and the agent
   reads them with `read_skill`/`search_skills` rather than from `/skills/<name>/` in the sandbox. No prebuilt
   (`anthropic`) skills.
+- **Memory stores sync at turn boundaries.** A session's writes reach its stores when the turn ends and others' writes
+  reach the session when a turn starts (Anthropic's mount is live); files that cannot be memories are removed from
+  the mount at turn end rather than refused when written; memory versions cannot be redacted (Memory stores above).
 - **Not in the console.** These facade objects are stored per tenant but not shown in the console.
+- **Outcomes are graded from the transcript.** The grader reads the run's work log, not the workspace files, and
+  `outcome_evaluations` covers camelRun's recent-run window (Outcomes above).
 
 ## Follow-ons (design only)
 

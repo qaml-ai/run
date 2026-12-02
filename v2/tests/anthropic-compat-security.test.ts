@@ -380,12 +380,10 @@ describe("Managed Agents facade security", () => {
 
   it("rejects unsupported features with Anthropic-style errors", async () => {
     for (const [method, path] of [
-      ["GET", "/v1/vaults"],
-      ["POST", "/v1/memory_stores"],
-      ["POST", "/v1/vaults"],
       ["GET", "/v1/skills/skill_01x/versions/v/content"],
       ["GET", "/v1/deployment_runs"],
       ["GET", "/v1/deployments"],
+      ["POST", "/v1/deployments"],
     ] as const) {
       const res = await raw(tenantA.key, method, path, method === "POST" ? {} : undefined);
       assert.equal(res.status, 400, path);
@@ -396,8 +394,8 @@ describe("Managed Agents facade security", () => {
       assert.equal(res.headers.get("request-id"), (body as unknown as { request_id: string }).request_id, "the error's header and body agree");
     }
     await assert.rejects(
-      tenantA.client.beta.agents.create({ name: "m", model: "mock/echo", multiagent: { type: "coordinator", agents: [] } as never }),
-      (err: unknown) => err instanceof Anthropic.BadRequestError && /Not supported/.test(err.message),
+      tenantA.client.beta.agents.create({ name: "m", model: "mock/echo", multiagent: { type: "multiagent_20261001", workflows: { type: "enabled" } } as never }),
+      (err: unknown) => err instanceof Anthropic.BadRequestError && /Not supported.*multiagent\.workflows/.test(err.message),
     );
   });
 

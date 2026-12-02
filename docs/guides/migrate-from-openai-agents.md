@@ -90,9 +90,13 @@ OTLP trace per finished turn.
   `"restricted"` with `allowed_domains` lets it reach only those hosts (`*.example.com` for subdomains). The same
   hosts bound `web_search` and `web_fetch`. `blocked_domains` (a denylist) is rejected with a 400. See
   "Network policy" in `v2/docs/compat/openai-agents.md`.
-- **No vaults.** Put an MCP server's credential in the tool itself:
-  `transport: { type: "http", server_url, authorization: "<token>" }` or `headers`. camelRun encrypts it and never
-  returns it: reads show `"[redacted]"`. Model keys belong in camelRun provider keys.
+- **Vaults hold `static_bearer` credentials only.** `client.beta.agents.vaults` and its `credentials` work, and a
+  session's `vault_ids` sends each credential to the MCP tool whose `server_url` it is bound to (or the one its
+  `credential_id` names). `mcp_oauth` credentials (camelRun does not run the OAuth refresh flow) and
+  `environment_variable` credentials (no egress proxy substitutes secrets in camelRun's sandbox) are a 400. You can
+  also put an MCP server's credential in the tool itself: `transport: { type: "http", server_url, authorization:
+  "<token>" }` or `headers`. camelRun encrypts it and never returns it: reads show `"[redacted]"`. Model keys belong
+  in camelRun provider keys.
 - **Not supported (400):**
   - `file_id` environment files and files on stored environments, packages, skills, plugins, setup commands and
     templates;

@@ -1,6 +1,7 @@
 import type { DurableObject } from "cloudflare:workers";
 import type { AgentChange } from "@earendil-works/pi-durable";
 import type { OutputGrade } from "./pi/output-grader.ts";
+import type { OutcomeEvaluation, OutcomeSpec } from "./pi/outcome-grader.ts";
 import type { TenantDO } from "./tenant-do.ts";
 import type { ToolImageRef } from "./tool-images.ts";
 import type { AgentDO } from "./agent-do.ts";
@@ -8,6 +9,7 @@ import type { VoiceCallDO } from "./voice-call-do.ts";
 import type { CamelfsLineageDO } from "./camelfs/lineage-do.ts";
 import type { WorkspaceAccess } from "./lib/workspace-access.ts";
 import type { SandboxEnvironment } from "./lib/sandbox-env.ts";
+import type { DelegateRoster } from "./lib/delegate-roster.ts";
 import type { CamelfsContainerDO } from "./camelfs/container-do.ts";
 import type { SignupGuardDO } from "./signup-guard-do.ts";
 import type { BrowserConfig } from "./browser.ts";
@@ -406,6 +408,11 @@ export interface AgentConfig {
    * every VM boots from its snapshot. Absent: the bare image.
    */
   sandbox?: SandboxEnvironment;
+  /**
+   * Restricts the `delegate` builtin to listed definitions (`lib/delegate-roster.ts`): set by the Claude Managed Agents
+   * facade from an agent's `multiagent` roster. Absent: any definition or none.
+   */
+  delegateRoster?: DelegateRoster;
   createdAt: number;
   updatedAt: number;
 }
@@ -444,6 +451,8 @@ export interface AgentUpsertInput {
   workspace?: WorkspaceAccess | null;
   /** `{ packages?, setup?, env?, files? }`; `null` returns to the bare image. */
   sandbox?: SandboxEnvironment | null;
+  /** See `AgentConfig.delegateRoster`; `null` clears it. */
+  delegateRoster?: DelegateRoster | null;
   /** Optional first run prompt to create + start an agent in a single HTTP request. */
   prompt?: string;
   idempotencyKey?: string;
@@ -534,6 +543,8 @@ export interface RunRecord {
   output: unknown;
   /** Present for runs with an `outputSchema`: how the final answer fared against it (see docs/API_V2.md). */
   outputGrade?: OutputGrade;
+  /** Present for runs started with an `outcome`: its id, iterations and the grader's evaluations so far. */
+  outcome?: RunOutcomeView;
   batchedInto: string | null;
   inputs: PendingInputView[];
   toolCalls: ToolCallSummary[];
@@ -554,8 +565,20 @@ export interface StoredRunFile extends RunFile {
   resized?: ToolImageRef;
 }
 
+/** A run's outcome as its run record shows it (`pi/run-outcome.ts`). */
+export interface RunOutcomeView {
+  id: string;
+  maxIterations: number;
+  evaluations: OutcomeEvaluation[];
+}
+
 export interface StartRunInput {
   prompt: string;
+  /**
+   * Grade the agent's answers against a rubric and send it back to revise until satisfied or out of iterations
+   * (`pi/outcome-grader.ts`). `maxIterations` defaults to 3, at most 20. Runs with an outcome are never batched.
+   */
+  outcome?: Partial<OutcomeSpec> | null;
   actor?: string;
   keyScope?: string | null;
   files?: RunFile[];
