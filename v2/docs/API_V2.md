@@ -99,7 +99,7 @@ Standard error envelope:
   The effective pair must satisfy `amountUsd ≥ thresholdUsd` (`400 invalid_request`).
   Saving settings or enabling with an amount above the positive cap returns `409 amount_above_monthly_cap`.
   The comparison uses the cap requested in the same PATCH, if supplied. The cap can still be lowered on its own.
-  Raises, enabling and resuming require the account's console sign-in key. Other billing:write keys may lower or turn off. Setting a positive cap on an unlimited account is a lower. Resuming auto top-up from a `no_cap` pause requires console sign-in.
+  Raises, enabling and resuming require the account's console sign-in key. Other billing:write keys may lower or turn off. Setting a positive cap on an unlimited account is a lower. If the cap was removed while auto top-up was enabled, later billing-key edits leave charging paused, including after a review is resolved.
   OAuth and agent tokens cannot use billing controls. If the console directory is unavailable, cap lowers, disabling
   and card removal use the authenticated API-key actor. A change requiring console sign-in returns
   `503 billing_settings_unavailable` until the directory can verify the key.
@@ -108,15 +108,15 @@ Standard error envelope:
     describes a raise or lower and the next reset (ISO UTC). `autoTopUp?: { maxChargeUsd, maxTopUps }` gives the
     maximum remaining after a raise. When the change would queue a purchase now and there is no open attempt for the same amount, `effect.chargesNow: { topUps, chargeUsd, creditUsd }`
     quotes the total credit added and total charged, including fees. `effect.chargesNowUsd` equals `chargeUsd`. The amount must be at least the threshold, so one fall below the threshold makes one charge. Another follows only if credit is still below the threshold when the first lands, which means spending took credit more than (amount − threshold) below $0: in one settlement, or while the charge was in flight. The monthly cap bounds every charge. Enabling, resuming, raising the threshold above the
-    balance or restoring cap headroom can start a chain. Only a console request can clear a `no_cap` pause with a positive cap.
+    balance or restoring cap headroom can start a chain. A console PATCH with a positive resulting cap clears the cap-removal pause once any required confirmation is supplied.
     On a lower, `effect.monthCreditUsd` gives the same monthly automatic credit as GET. A lower while a charge is with Stripe needs confirmation. `effect.inProgressTopUp: { amountUsd, chargeUsd }` gives that attempt’s amounts.
-    With an outstanding top-up or held card-saving checkout, the preview uses the balance after the pending credit lands. A new or larger follow-up charge needs confirmation.
+    The preview includes credit from top-ups already sent to Stripe. With an open card-saving checkout, it quotes the charge that could follow unpaid expiry. A new or larger follow-up charge needs confirmation.
     Send the same patch with `confirm: true` to apply it against current spend.
   - A card paused for authentication, expiry or a missing card requires cardholder action, including after disabling and re-enabling. PATCH returns `409 card_action_required`: "Confirm this card or save a new one before turning auto top-up back on (Settings › Billing in the console)."
   - Errors include `400 invalid_request`, `400 cap_above_self_serve_max`, `403 console_required`,
     `409 cap_managed_by_camelrun`, `409 card_required`, `409 monthly_cap_required` and `409 auto_top_up_unavailable`.
 - `POST /v2/billing/card` (console sign-in, billing:write) takes `{ autoTopUp?: { thresholdUsd?, amountUsd? }, confirm? }`
-  and returns `{ url }` after recording the Stripe Checkout session. The session expires after one hour. Saving applies the order's settings unless the account settings changed after it was created.
+  and returns `{ url }` after recording the Stripe Checkout session. The session expires after one hour. Saving applies the order's settings unless a later edit changes the effective settings or explicitly disables auto top-up.
   If more than one card setup is open, only the one started last can save a card. A partial edit uses the saved value for the other amount. When saving would charge immediately, including a
   card-only replacement that resumes stored settings, the route returns the same `409 confirmation_required` and effect as PATCH.
   Send `confirm: true` to proceed. The same `409 amount_above_monthly_cap` rule applies to setup settings.
@@ -127,10 +127,10 @@ Standard error envelope:
   credits the purchase. Starting a payment that saves a card pauses automatic charges until both the credit and
   the card order's outcome are recorded, or the Stripe checkout expires unpaid (after an hour).
   Only a card order started after the latest failure on that card’s fingerprint can clear a card pause or enable charging. Recovery takes effect after the last hold ends.
-  If Stripe cannot identify the paid card or the payment method is no longer attached to the Checkout customer, sync returns `409 card_not_saveable`. The receipt releases the hold. The saved card and any card pause stay in place.
+  A completed setup or paid checkout with a missing card fingerprint or an unattached method ends with `409 card_not_saveable` on sync. For a paid checkout, the receipt releases its hold. The saved card and any card pause stay in place.
   The completion webhook also records the session. Errors include `404 card_session_not_found`,
   `409 card_session_incomplete`, `409 card_setup_superseded` and `409 card_disputed`. A disputed fingerprint makes the order ineligible even
-  with a new payment-method ID. The webhook acknowledges the refusal and the payment method is detached.
+  with a new payment-method ID. A superseded setup detaches its attached method when it differs from the saved one. The webhook acknowledges the refusal and the payment method is detached.
 - `DELETE /v2/billing/card` (billing:write) removes the card, turns auto top-up off and returns both controls.
   An account without a saved card gets `404 card_not_found`.
 - Card setup, sync, saving a card with a purchase and enabling auto top-up require `STRIPE_AUTO_TOP_UP=on`.
@@ -157,7 +157,7 @@ Standard error envelope:
   At 23 hours an unknown outcome enters `needs_review`. Empty or failed lookups keep the reservation, and polling continues. An unsent attempt can be cancelled immediately.
 - `POST /v2/admin/ops/auto-top-up/disputes/backfill` (admin) takes `{ reason, cursor? }` and the operator’s `X-Ops-Viewer` header.
   Each call scans one page of up to eight disputes across all creation dates. Won and warning-closed disputes are skipped.
-  The response contains `{ scanned, recorded, alreadyRecorded, skipped, nextCursor }`. Each newly recorded dispute is audited.
+  The response contains `{ scanned, recorded, alreadyRecorded, skipped, nextCursor }`. Each newly recorded dispute is audited. A lost dispute uses the same verified debit or mismatch handling as its close webhook. Replaying either source debits the purchase once.
 - `POST /v2/admin/ops/auto-top-up/rearm` (admin) takes the same body and header and checks up to 20 tenants per call.
   It returns `{ scanned, rearmed, unchanged, failed, nextCursor }`. If the registry still runs code without paged reads, rearm returns `503 billing_settings_unavailable`. For either sweep, pass `nextCursor` as `cursor` until the response returns null.
 - `POST /v2/admin/ops/auto-top-up/resolve` (admin) takes `{ tenantId, attemptId, reason, outcome?: "not_created" }` and the operator's

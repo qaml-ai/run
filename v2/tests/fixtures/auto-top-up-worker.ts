@@ -158,9 +158,26 @@ export class TenantDO extends BaseTenantDO {
     return reads;
   }
   settingsCount() { return this.ctx.storage.sql.exec("SELECT 1 FROM auto_top_up").toArray().length; }
+  legacyDeclinePause(attempt: string) {
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("UPDATE auto_top_up_attempts SET fingerprint_check_at=NULL WHERE id=?", attempt);
+      this.ctx.storage.sql.exec(`INSERT OR REPLACE INTO stripe_card_action_required
+        SELECT c.live,c.payment_method_id,c.fingerprint,a.card_failure_reason FROM stripe_cards c
+        JOIN auto_top_up_attempts a USING(live) WHERE a.id=?`, attempt);
+    });
+    this.reopenBilling();
+  }
+  legacyRemoveCap() {
+    this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("DROP TRIGGER IF EXISTS stripe_cap_removed");
+      this.ctx.storage.sql.exec("UPDATE tenant_profile SET monthly_cap_usd=0 WHERE id=1");
+    });
+    this.reopenBilling();
+  }
   legacyReviewPause() { this.ctx.storage.sql.exec("UPDATE auto_top_up SET paused_reason='needs_review' WHERE id=1"); }
   reviewCreatedAt(id: string, at: number) { this.ctx.storage.sql.exec("UPDATE auto_top_up_attempts SET created_at=? WHERE id=? AND status='needs_review'", at, id); }
   order(id: string) { return this.ctx.storage.sql.exec("SELECT * FROM stripe_card_setups WHERE order_id=?", id).one(); }
+  setupCheckAt(order: string) { return this.ctx.storage.sql.exec("SELECT setup_check_at FROM stripe_order_customers WHERE order_id=?", order).one().setup_check_at; }
   tieSetupTimes(first: string, second: string) {
     this.ctx.storage.sql.exec("UPDATE stripe_card_setups SET created_at=(SELECT created_at FROM stripe_card_setups WHERE order_id=?) WHERE order_id=?", first, second);
   }
@@ -489,7 +506,7 @@ export default {
     assert.equal(await superseded.stub.savedCardId(), newer.setup_intent.payment_method.id);
     assert.equal((await superseded.get()).autoTopUp.amountUsd, 5);
     assert.equal((await superseded.stub.order(older.metadata.order)).status, "superseded");
-    assert.equal((await state()).requests.length, requestsBeforeReplay);
+    assert.equal((await state()).requests.length, requestsBeforeReplay + 2);
     assert.equal((await calls(`/v1/payment_methods/${newer.setup_intent.payment_method.id}/detach`)).length, 0);
     const ordered = await account();
     const firstSetup = await ordered.setup({ thresholdUsd: 4, amountUsd: 50 });

@@ -86,9 +86,9 @@ An active run keeps its starting credit clamp (V2-L25).
 The amount must be at least the threshold, so one fall below the threshold makes one charge. Another follows only if credit is still below the threshold when the first lands, which means spending took credit more than (amount − threshold) below $0: in one settlement, or while the charge was in flight. The monthly cap bounds every charge.
 Before a settings change or card replacement starts that chain, the confirmation shows `effect.chargesNow: { topUps, chargeUsd, creditUsd }`.
 The count is the smaller of `ceil((threshold − balance) / amount)` and the remaining count above.
-`creditUsd` is the credit added. Both `chargeUsd` and `effect.chargesNowUsd` include the fees on every purchase. A settings preview includes credit still due from held card-saving payments.
+`creditUsd` is the credit added. Both `chargeUsd` and `effect.chargesNowUsd` include the fees on every purchase. A settings preview counts credit from automatic charges already sent to Stripe. While a card-saving payment is open, the preview quotes the charge possible if the payment expires unpaid.
 Starting a payment that saves a card pauses automatic charges until both the credit and the card order's outcome are recorded, or the Stripe checkout expires unpaid (after an hour).
-If more than one card setup is open, only the one started last can save a card.
+If more than one card setup is open, only the one started last can save a card. A superseded completion detaches its method if it differs from the saved card. A completed setup with an unusable card ends reconciliation and returns `card_not_saveable` on sync.
 Only a card order started after a card pause can clear it. Recovery takes effect after the last hold ends.
 
 | Result | What happens |
@@ -97,10 +97,10 @@ Only a card order started after a card pause can clear it. Recovery takes effect
 | Processing or awaiting capture | Poll the same PaymentIntent every five minutes. At 23 hours, pause for review and alert ops once. Polling continues and settlement clears the review pause. |
 | Network failure, 429 or 5xx | Back off at 30 seconds, 2, 10 and 30 minutes, then hourly. While still eligible and under 22 hours old, retry with the same key. When a retry exceeds the current amount or cap, when credit meets the current threshold, or after 22 hours, retrieve the known PaymentIntent or list the customer's intents and adopt a matching order. At 23 hours an unknown outcome pauses for review. Lookups continue while awaiting a definitive result. |
 | Processing error without a decline code | Confirm the same intent after 1 and 10 minutes. A further failure pauses automatic purchases. |
-| Decline or insufficient funds | Pause with `card_declined` or `insufficient_funds`. The cardholder can resume or replace the card. |
+| Decline or insufficient funds | Pause with `card_declined` or `insufficient_funds`. If Stripe cannot identify the declined card, keep the pause and retry its fingerprint lookup. A different saved card can proceed once the declined card is identified. |
 | Authentication required | Pause with `authentication_required`. Confirm the card with a Stripe-hosted credit purchase that saves it again. |
 | Expired card or missing payment method/customer | Pause with `card_expired` or `card_missing`. A renewed card with a future expiry clears an expiry pause. Saving any card clears a missing-card pause. |
-| Operator removes the cap | Set `no_cap` if no pause exists. Only a console request can clear `no_cap` after a positive cap is set. |
+| Operator removes the cap | Require console sign-in to resume, even if another pause is active. A billing key can set a positive cap and lower the amount. Charging waits for a console PATCH with a positive resulting cap and any required confirmation. |
 | Automatic purchase refunded | Turn off on the first verified refund, even if the credit has yet to arrive. The receipt applies the verified debit in the same transaction. |
 | Purchase disputed | The first opened or lost event forgets the saved card and turns off auto top-up. A lost close reverses the verified USD share of the purchase once. If the account has card-protection state, an unavailable fingerprint blocks charging and Stripe retries. Otherwise the webhook records the disputed purchase and card setup resolves its fingerprint before creating an order. Redelivery removes a replacement with the disputed fingerprint. Saving the disputed fingerprint again returns `409 card_disputed` on sync. The webhook acknowledges the refused save and the new payment method is detached. Use a different card or email support@camelai.com. |
 
@@ -139,7 +139,7 @@ With the var off, disputes follow the original purchase reversal path. Opened di
 4. Call `POST /v2/admin/ops/auto-top-up/disputes/backfill` and run it until `nextCursor` is null. Pass each returned value as `cursor` on the next call and check the counts for every batch. (Stripe resends events for only 15 days from the Dashboard and 30 from the CLI, and a dispute can stay open longer.)
 5. Only then give the key PaymentIntents (write).
 
-For the backfill, supply admin credentials, your identity in `X-Ops-Viewer`, and a JSON body with a nonempty `reason`.
+For the backfill, supply admin credentials, your identity in `X-Ops-Viewer`, and a JSON body with a nonempty `reason`. A lost dispute uses the same verified reversal or mismatch handling as the close webhook. Both use the same receipt.
 
 Until step 5, a top-up attempt fails Stripe's permission check before it executes and is retried with the same key, so nothing is charged and nothing is lost.
 

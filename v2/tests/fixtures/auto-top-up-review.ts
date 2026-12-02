@@ -14,6 +14,106 @@ const creates = async (f: BillingFixture, tenant: string) =>
   (await f.calls("/v1/payment_intents")).filter((r: { params: Record<string,string> }) => r.params["metadata[tenant]"] === tenant);
 
 export const reviewCases: Record<string, (fixture: BillingFixture) => Promise<void>> = {
+  async "Lost du dispute backfill stops the card and reverses its credit once"(f) {
+    const a = await f.charge({ thresholdUsd: 10, amountUsd: 50 });
+    await a.stub.tick();
+    const pi = (await f.state()).intents.at(-1);
+    const charge = await f.fake("_chargeSnapshot", { intent: pi.id });
+    const loss = { id: "du_lost", created: Math.floor(Date.now() / 1000), status: "lost", currency: "usd",
+      amount: pi.amount, payment_intent: pi.id, charge: charge.id };
+    await f.fake("_disputes", [loss]);
+    for (const recorded of [1, 0]) {
+      const result = f.ok(await f.admin("ops/auto-top-up/disputes/backfill", "POST", { reason: "Review lost disputes" }));
+      assert.equal(result.recorded, recorded);
+      const page = await a.get();
+      assert.equal(page.autoTopUp.offReason, "dispute");
+      assert.equal(page.autoTopUp.card, null);
+      assert.equal(page.balanceUsd, 0);
+    }
+    await f.post("charge.dispute.closed", loss);
+    assert.equal((await a.get()).balanceUsd, 0);
+    assert.equal((await a.get()).recent.filter((r: { kind: string }) => r.kind === "refund").length, 1);
+  },
+
+  async "Completed setup with a missing fingerprint or unattached method ends its reconciliation"(f) {
+    for (const unusable of [{ fingerprint: null }, { methodCustomer: null }]) {
+      const a = await f.account();
+      const session = await a.setup(settings);
+      await f.fake("_session", { session: session.id, ...unusable });
+      await f.post("checkout.session.completed", session);
+      assert.equal(await a.stub.setupCheckAt(session.metadata.order), null);
+      assert.equal((await a.get()).autoTopUp.card, null);
+      const before = (await f.state()).requests.length;
+      f.error(await a.sync(session), 409, "card_not_saveable");
+      await f.post("checkout.session.completed", session);
+      await a.stub.atTime(Date.now() + 2 * hour);
+      assert.equal((await f.state()).requests.length, before);
+    }
+  },
+
+  async "A failed fingerprint lookup pauses until the alarm identifies the declined card"(f) {
+    for (const sameCard of [false, true]) {
+      const a = await f.charge(settings);
+      await f.fake("_outcomes", [{ status: "processing" }]);
+      await a.stub.tick();
+      const [attempt] = await a.stub.attempts();
+      const charge = await f.fake("_chargeSnapshot", { intent: attempt.payment_intent });
+      const replacement = await a.setup();
+      if (sameCard) await f.fake("_session", { session: replacement.id, fingerprint: charge.payment_method_details.card.fingerprint });
+      f.ok(await a.sync(replacement));
+      await f.fake("_intent", { intent: attempt.payment_intent, status: "requires_payment_method", error: { code: "expired_card" } });
+      await faults(f, `/v1/charges/${charge.id}`, { networkBefore: true });
+      await a.stub.makeDue();
+      await a.stub.tick();
+      const [failed] = await a.stub.attempts();
+      assert.equal(failed.status, "failed");
+      assert.equal(failed.failure_code, "expired_card");
+      assert.equal(failed.failed_fingerprint, null);
+      assert.equal((await a.get()).autoTopUp.pausedReason, "card_expired");
+      if (sameCard) await a.stub.reopenBilling();
+      else await a.stub.legacyDeclinePause(String(attempt.id));
+      await a.get();
+      const retry = await a.stub.job();
+      assert.ok(retry && retry <= Date.now() + 5 * 60_000);
+      await faults(f, `/v1/charges/${charge.id}`, { http: 503 });
+      const before = (await f.state()).requests.length;
+      await a.stub.atTime(retry);
+      assert.ok((await f.state()).requests.slice(before).every((r: { method: string }) => r.method === "GET"));
+      assert.equal((await a.stub.attempts())[0].tries, failed.tries);
+      assert.equal((await a.get()).autoTopUp.pausedReason, "card_expired");
+      const identifiedAt = Number(await a.stub.job());
+      assert.ok(identifiedAt > retry);
+      await a.stub.atTime(identifiedAt);
+      assert.equal((await a.stub.attempts())[0].failed_fingerprint, charge.payment_method_details.card.fingerprint);
+      assert.equal((await a.get()).autoTopUp.pausedReason, sameCard ? "card_expired" : undefined);
+      await a.stub.atTime(identifiedAt + 1);
+      assert.equal((await creates(f, a.id)).length, sameCard ? 1 : 2);
+      assert.equal((await a.get()).balanceUsd, sameCard ? 0 : 10);
+    }
+  },
+
+  async "A no-op threshold PATCH preserves the pending setup amount"(f) {
+    const a = await f.charge({ thresholdUsd: 5, amountUsd: 25 });
+    await a.stub.tick();
+    const pending = await a.setup({ amountUsd: 50 });
+    f.ok(await a.patch({ autoTopUp: { thresholdUsd: 5 } }));
+    f.ok(await a.sync(pending));
+    assert.equal((await a.get()).autoTopUp.amountUsd, 50);
+    assert.equal((await a.get()).autoTopUp.thresholdUsd, 5);
+  },
+
+  async "Wake restores the console requirement for an enabled account left uncapped by an old TenantDO"(f) {
+    const a = await f.charge({ thresholdUsd: 5, amountUsd: 50 });
+    await a.stub.legacyRemoveCap();
+    assert.equal((await a.get()).autoTopUp.pausedReason, "no_cap");
+    const actor = { kind: "api_key", keyId: "fixture", keyPrefix: "test" } as const;
+    assert.ok((await a.stub.applyBillingPatch({ monthlyCapUsd: 50, actor })).ok);
+    await a.stub.tick();
+    assert.equal((await creates(f, a.id)).length, 0);
+    assert.equal((await a.get()).autoTopUp.pausedReason, "no_cap");
+    assert.equal(f.error(await a.patch({ monthlyCapUsd: 50 }), 409, "confirmation_required").effect.chargesNow.chargeUsd, 52.75);
+  },
+
   async "Both dispute ID prefixes stop the card and debit a lost purchase once"(f) {
     for (const prefix of ["dp", "du"]) {
       const a = await f.charge(settings);
@@ -83,21 +183,27 @@ export const reviewCases: Record<string, (fixture: BillingFixture) => Promise<vo
     assert.deepEqual((await f.state()).requests, []);
   },
 
-  async "A superseded setup with a detached card stops polling before any Stripe lookup"(f) {
-    for (const first of ["alarm", "webhook"]) {
+  async "A completed superseded setup retrieves its method once and detaches an attached card"(f) {
+    for (const first of ["alarm", "webhook", "sync"]) {
       const a = await f.account();
       const old = await a.setup();
-      await f.fake("_session", { session: old.id, methodCustomer: null });
+      const detached = first === "alarm";
+      if (detached) await f.fake("_session", { session: old.id, methodCustomer: null });
       const current = await a.setup();
       f.ok(await a.sync(current));
       const before = (await f.state()).requests.length;
       const expiry = Number((await a.stub.order(old.metadata.order)).created_at) + hour;
       if (first === "alarm") await a.stub.atTime(expiry + 1);
+      else if (first === "sync") f.error(await a.sync(old), 409, "card_setup_superseded");
       else await f.post("checkout.session.completed", old);
       assert.equal((await a.stub.order(old.metadata.order)).status, "superseded");
       await a.stub.atTime(expiry + hour);
       f.error(await a.sync(old), 409, "card_setup_superseded");
-      assert.equal((await f.state()).requests.length, before);
+      await f.post("checkout.session.completed", old);
+      const requests = (await f.state()).requests.slice(before);
+      assert.equal(requests.filter((r: { method: string }) => r.method === "GET").length, 1);
+      assert.equal((await f.calls(`/v1/payment_methods/${old.setup_intent.payment_method.id}/detach`)).length, detached ? 0 : 1);
+      assert.equal((await f.calls(`/v1/payment_methods/${current.setup_intent.payment_method.id}/detach`)).length, 0);
       assert.equal(await a.stub.savedCardId(), current.setup_intent.payment_method.id);
     }
   },
@@ -125,20 +231,40 @@ export const reviewCases: Record<string, (fixture: BillingFixture) => Promise<vo
     }
   },
 
-  async "Enabling auto top-up during a held checkout confirms the charge after its credit lands"(f) {
+  async "An unpaid fifty dollar hold quotes one or several top-ups before expiry"(f) {
+    for (const multiple of [false, true]) {
+      const a = await f.account();
+      if (multiple) await a.settle(45);
+      f.ok(await a.sync(await a.setup()));
+      f.ok(await f.route("billing/checkout", "POST", a.token, { amountUsd: 50, saveCard: true }));
+      const session = (await f.state()).sessions.at(-1);
+      const change = { autoTopUp: { enabled: true, amountUsd: 50, thresholdUsd: 10 } };
+      const effect = f.error(await a.patch(change), 409, "confirmation_required").effect;
+      const cost = multiple ? "$105.50 to your card: 2 top-ups of $52.75, adding $100.00" : "$52.75 to your card, adding $50.00";
+      assert.equal(effect.message, `Auto top-up waits for the pending payment. If it doesn't complete, your credit stays ${multiple ? "−$45.00" : "$0.00"}, under $10.00, so this then charges ${cost} of credit.`);
+      f.ok(await a.patch({ ...change, confirm: true }));
+      await a.stub.tick();
+      assert.equal((await creates(f, a.id)).length, 0);
+      await f.fake("_session", { session: session.id, status: "expired" });
+      await a.stub.expirePurchases();
+      await a.stub.tick();
+      await a.stub.tick();
+      assert.equal((await creates(f, a.id)).length, multiple ? 2 : 1);
+    }
+  },
+
+  async "An old Worker receipt with an unlinked hold counts its credit once in the preview"(f) {
     const a = await f.account();
     f.ok(await a.sync(await a.setup()));
     f.ok(await a.billing("/checkout", "POST", { amountUsd: 5, saveCard: true }));
     const purchase = (await f.state()).sessions.at(-1);
+    await a.stub.legacyReceipt(purchase.payment_intent.id, 5);
+    assert.equal((await a.stub.holds())[0].payment_intent, null);
     const change = { autoTopUp: { enabled: true, amountUsd: 100, thresholdUsd: 10 } };
     const quote = f.error(await a.patch(change), 409, "confirmation_required").effect;
-    assert.match(quote.message, /your credit will be \$5\.00, under \$10\.00/);
     assert.deepEqual(quote.chargesNow, { topUps: 1, chargeUsd: 105.50, creditUsd: 100 });
-    assert.equal((await a.get()).autoTopUp.enabled, false);
     f.ok(await a.patch({ ...change, confirm: true }));
-    await a.stub.tick();
-    assert.equal((await creates(f, a.id)).length, 0);
-    await f.post("checkout.session.completed", purchase);
+    f.ok(await a.sync(purchase));
     await a.stub.tick();
     assert.equal((await a.get()).balanceUsd, 105);
   },
@@ -161,9 +287,9 @@ export const reviewCases: Record<string, (fixture: BillingFixture) => Promise<vo
     }
   },
 
-  async "Restoring the cap after resolving a review requires console authority"(f) {
+  async "Removing the cap during review requires a console resume after resolution and billing-key edits"(f) {
     for (const settled of [false, true]) {
-      const a = await f.charge();
+      const a = await f.charge({ amountUsd: 50, thresholdUsd: 5 });
       await f.fake("_outcomes", [settled ? { status: "processing" } : { notCreated: true }]);
       await a.stub.tick();
       await a.stub.makeDue(23 * hour);
@@ -172,7 +298,7 @@ export const reviewCases: Record<string, (fixture: BillingFixture) => Promise<vo
       assert.equal(attempt.status, "needs_review");
       await a.stub.updateTenantLimits({ monthlyCapUsd: 0 });
       if (settled) {
-        await a.settle(10);
+        await a.settle(50);
         await f.fake("_intent", { intent: attempt.payment_intent, status: "succeeded" });
       }
       await a.stub.reconcileAutoTopUpAttempt({ attemptId: String(attempt.id), actor: "operator",
@@ -180,12 +306,21 @@ export const reviewCases: Record<string, (fixture: BillingFixture) => Promise<vo
       const page = await a.get();
       assert.equal(page.balanceUsd, 0);
       assert.equal(page.autoTopUp.enabled, true);
-      assert.equal(page.autoTopUp.pausedReason, undefined);
-      const result = await a.stub.applyBillingPatch({ monthlyCapUsd: 100, confirm: true,
-        actor: { kind: "api_key", keyId: "fixture", keyPrefix: "test" } });
-      assert.equal(result.ok, false);
-      if (!result.ok) assert.equal(result.code, "console_required");
-      assert.equal((await a.get()).monthlyCapUsd, 0);
+      assert.equal(page.autoTopUp.pausedReason, "no_cap");
+      const actor = { kind: "api_key", keyId: "fixture", keyPrefix: "test" } as const;
+      assert.ok((await a.stub.applyBillingPatch({ monthlyCapUsd: 20, confirm: true, actor })).ok);
+      assert.ok((await a.stub.applyBillingPatch({ autoTopUp: { amountUsd: 20 }, actor })).ok);
+      await a.stub.reopenBilling();
+      assert.equal((await a.get()).autoTopUp.status, "paused");
+      await a.stub.tick();
+      assert.equal((await a.stub.attempts()).length, 1);
+      if (!settled) {
+        const edit = { monthlyCapUsd: 20 };
+        assert.equal(f.error(await a.patch(edit), 409, "confirmation_required").effect.chargesNow.chargeUsd, 21.10);
+        f.ok(await a.patch({ ...edit, confirm: true }));
+        await a.stub.tick();
+        assert.equal((await a.get()).balanceUsd, 20);
+      }
     }
   },
 
@@ -705,7 +840,7 @@ export const reviewCases: Record<string, (fixture: BillingFixture) => Promise<vo
     }
     const setup = await a.setup(settings);
     await f.fake("_session", { session: setup.id, methodCustomer: null });
-    f.error(await a.sync(setup), 409, "card_session_incomplete");
+    f.error(await a.sync(setup), 409, "card_not_saveable");
     assert.equal((await a.get()).balanceUsd, 20);
   },
 
@@ -726,19 +861,17 @@ export const reviewCases: Record<string, (fixture: BillingFixture) => Promise<vo
     assert.equal((await a.get()).balanceUsd, 19);
   },
 
-  async "A billing key may lower an unlimited cap unless the change resumes auto top-up"(f) {
+  async "A billing key may set a positive cap while console resume remains required"(f) {
     for (const enabled of [false, true]) {
       const a = enabled ? await f.charge() : await f.account();
       await a.stub.updateTenantLimits({ monthlyCapUsd: 0 });
       const token = await f.route("tokens", "POST", a.token, { name: "billing", scopes: ["billing:read", "billing:write"] });
       assert.equal(token.status, 201);
       const result = await a.patch({ monthlyCapUsd: 100 }, token.body.token);
+      f.ok(result);
+      assert.equal((await a.get()).monthlyCapUsd, 100);
       if (enabled) {
-        f.error(result, 403, "console_required");
         assert.equal((await a.get()).autoTopUp.pausedReason, "no_cap");
-      } else {
-        f.ok(result);
-        assert.equal((await a.get()).monthlyCapUsd, 100);
       }
     }
   },

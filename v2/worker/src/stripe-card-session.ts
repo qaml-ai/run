@@ -26,7 +26,7 @@ export function verifiedCard(env: Env, tenantId: string, id: string, s: StripeOb
       !Number.isInteger(pm.card.exp_year)) throw billingError("card_session_incomplete");
   const methodAttached = pm.customer === s.customer;
   const fingerprint = methodAttached ? pm.card.fingerprint ?? null : null;
-  if (fingerprint === null ? !payment : typeof fingerprint !== "string" || !fingerprint) throw billingError("card_session_incomplete");
+  if (fingerprint !== null && (typeof fingerprint !== "string" || !fingerprint)) throw billingError("card_session_incomplete");
   return { live, order: m.order, sessionId: id, customerId: s.customer,
     paymentMethodId: pm.id, ...(!methodAttached && { methodAttached }), fingerprint, brand: pm.card.brand, last4: pm.card.last4, expMonth: pm.card.exp_month, expYear: pm.card.exp_year,
     email: s.customer_details?.email ?? null, ...(setup ? { source: "setup" } : { source: "checkout", paymentIntentId: stripeId(s.payment_intent, "pi") }) };

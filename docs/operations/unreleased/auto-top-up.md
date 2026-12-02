@@ -4,4 +4,4 @@ In a calendar month (UTC), auto top-up adds at most your monthly cap in credit, 
 
 Config changes: `STRIPE_AUTO_TOP_UP=on` enables saved cards and auto top-up. It defaults to off.
 
-Follow the rollout checklist in `docs/operations/billing.md`. Enable the flag and replay open disputes before granting PaymentIntents write access.
+Follow the rollout checklist in `docs/operations/billing.md`. Enable the flag and backfill disputes before granting PaymentIntents write access. The backfill reverses verified losses once, including when Stripe later delivers the close webhook.

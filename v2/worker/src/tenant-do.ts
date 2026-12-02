@@ -658,9 +658,13 @@ export class TenantDO extends DurableObject<Env> {
   async getBillingControls() { return this.billing().controls(); }
   async updateBillingControls(input: BillingPatch & { actor: BillingActor }) { return this.billing().update(input); }
   async applyBillingPatch(input: BillingPatch & { actor: BillingActor }) { return this.billing().update(input); }
-  async hasCompletedCardOrder(session: string, sync: boolean) { return this.billing().recorded(session, sync); }
+  async hasCompletedCardOrder(session: string, sync: boolean) { return this.billing().completedOrder(session, sync); }
   async completeUnsaveableStripePayment(input: SavedCardInput) {
     if (input.source !== "checkout" || input.fingerprint !== null) throw billingError("card_session_incomplete");
+    return this.billing().save(input);
+  }
+  async completeUnsaveableStripeSetup(input: SavedCardInput) {
+    if (input.source !== "setup" || input.fingerprint !== null) throw billingError("card_session_incomplete");
     return this.billing().save(input);
   }
   async completeStripeCardOrder(input: SavedCardInput) { return this.billing().save(input); }
@@ -736,7 +740,7 @@ export class TenantDO extends DurableObject<Env> {
   }
   async reconcileAutoTopUpAttempt(input: Parameters<TenantBilling["resolve"]>[0]) { return this.billing().resolve(input); }
   async saveStripeCard(input: SavedCardInput) { return this.billing().save(input); }
-  async hasSavedStripeSession(session: string, rejectDisputed?: boolean) { return this.billing().recorded(session, rejectDisputed); }
+  async hasSavedStripeSession(session: string, rejectDisputed?: boolean) { return this.billing().completedOrder(session, rejectDisputed); }
   async removeStripeCard(input: { live: boolean; actor: BillingActor }) { return this.billing().remove(input.live, input.actor); }
   async removeSavedStripeCard(input: { live: boolean; actor: BillingActor }) { return this.billing().remove(input.live, input.actor); }
   async stripeDisputeCreated(id: string, live?: boolean, fingerprint?: string) {
