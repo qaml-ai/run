@@ -32,6 +32,8 @@ import { assertTenantScope, authenticateRequest, parseRequestCredentials } from 
 import { randomId } from "../../crypto.ts";
 import type { upsertKeyedAgent } from "../../index.ts";
 import { assertSafeWebhookUrl } from "../../lib/webhook-url.ts";
+import { assertSandboxPolicyConfirmed, sandboxPolicyKeys } from "../../lib/sandbox-policy.ts";
+import type { WorkspaceAccess } from "../../lib/workspace-access.ts";
 import { CamelFsClient, vmPrewarmEnabled } from "../../camelfs.ts";
 import { DEFAULT_MODEL_ID, hasKnownModelPrice, modelImageInput, warmOpenRouterPrice } from "../../pi/models.ts";
 import { getTenantStub } from "../../tenant-do.ts";
@@ -141,6 +143,92 @@ interface SessionDoc extends Json {
 }
 
 const SESSION_POLICY = 2;
+
+/** The fields `POST /v1/sessions/{id}` takes; anything else is refused, as Managed Agents refuses it. */
+const SESSION_UPDATE_FIELDS = new Set(["agent", "budget", "metadata", "title", "vault_ids"]);
+/** The session-local agent fields an update may replace; model, system and skills are fixed for the session. */
+const SESSION_AGENT_FIELDS = new Set(["mcp_servers", "tools"]);
+
+/** Managed Agents' error for a field its request schema does not have (`Failed to parse request body: …`). */
+function rejectUnknownFields(body: Json, allowed: ReadonlySet<string>, where = ""): void {
+  for (const k of Object.keys(body)) {
+    if (!allowed.has(k)) throw invalid(`Failed to parse request body: unknown field "${where}${k}"`);
+  }
+}
+
+/**
+ * Replaces a session's `agent.tools` and/or `agent.mcp_servers` (full replacement of each array given), a
+ * session-local override that does not touch the agent object. As in Managed Agents the session must be idle; the
+ * new tools apply from the next turn. camelRun also refuses while a call waits on a custom tool result or a
+ * confirmation (its paused turn would continue with the new tools).
+ *
+ * Policies are re-applied, never widened: the new MCP servers must be reachable under the session's networking (the
+ * environment's `allowed_hosts` or `allow_mcp_servers`, and the session's own limited hosts), its network and
+ * workspace policy are sent again unchanged and the agent must confirm them (`lib/sandbox-policy.ts`), and the
+ * approval rules are recomputed from the new toolsets.
+ */
+async function updateSessionAgent(cma: Cma, doc: SessionDoc, raw: unknown): Promise<Json> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw invalid("agent: expected an object");
+  const patch = raw as Json;
+  rejectUnknownFields(patch, SESSION_AGENT_FIELDS, "agent.");
+  const current = doc.session.agent as Json;
+  const state = await readSessionState(cma, doc);
+  if (isActive(state)) {
+    throw invalid("The session must be idle to update the agent: send a user.interrupt event and wait for session.status_idle");
+  }
+  if (state.pending.length > 0) {
+    throw invalid(
+      "The session is waiting for a custom tool result or a tool confirmation: answer it (or send user.interrupt) before updating the agent",
+    );
+  }
+  const merged = buildAgent(cma.env, patch, current);
+  const next = sessionAgentSnapshot({ ...current, mcp_servers: merged.mcp_servers, tools: merged.tools });
+  const key = encodeURIComponent(doc.camelKey);
+  type CamelState = { network?: NetworkPolicy; workspace?: WorkspaceAccess; mcpServers?: McpServerSpec[] };
+  const before = await v2<CamelState>(cma, "GET", `/v2/agents/${key}`);
+  if (before.network) {
+    // A limited session: every MCP server must pass the environment's rule and stay on the session's own hosts.
+    const envDoc = await cma.tenant.compatGet(NS_ENV, String(doc.session.environment_id ?? ""));
+    const envNetwork = envDoc ? sessionNetwork(envDoc.environment as Json, next) : null;
+    if (!envNetwork) {
+      for (const s of (next.mcp_servers as Json[]) ?? []) {
+        let host = "";
+        try {
+          host = new URL(String(s.url)).hostname;
+        } catch {
+          /* an unparsable URL is on no allowed host */
+        }
+        if (!hostMatches(host, before.network.allowedHosts)) {
+          throw invalid(`MCP server '${String(s.name)}' (${host || "invalid URL"}) is not on the session's allowed hosts`);
+        }
+      }
+    }
+  }
+  const cfg = camelConfigFor(next, { model: { anthropicDirect: true } });
+  // A server kept with the same name and URL keeps what was added to it through /v2 (headers, runtime auth).
+  const kept = new Map((before.mcpServers ?? []).map((m) => [`${m.name}\n${m.url}`, m]));
+  const mcpServers = (cfg.mcpServers ?? []).map((m) => {
+    const prev = kept.get(`${m.name}\n${m.url}`);
+    return prev ? { ...m, ...(prev.headers ? { headers: prev.headers } : {}), ...(prev.auth ? { auth: prev.auth } : {}), ...(prev.audience ? { audience: prev.audience } : {}) } : m;
+  });
+  await v2(cma, "PUT", `/v2/agents/${key}`, {
+    builtins: cfg.builtins,
+    builtinTools: cfg.builtinTools,
+    approvalRequired: cfg.approvalRequired,
+    tools: cfg.tools,
+    mcpServers,
+    ...(before.network ? { network: before.network } : {}),
+    ...(before.workspace ? { workspace: before.workspace } : {}),
+  });
+  const after = await v2<CamelState>(cma, "GET", `/v2/agents/${key}`);
+  assertSandboxPolicyConfirmed(
+    "The session's agent",
+    sandboxPolicyKeys(before.network, before.workspace),
+    sandboxPolicyKeys(after.network, after.workspace),
+  );
+  doc.policy = SESSION_POLICY;
+  return next;
+}
 
 /** Whether a session created before `SESSION_POLICY` 2 runs looser MCP rules than its toolsets say. */
 function mcpPolicyNeedsRepair(agent: Json): boolean {
@@ -1865,8 +1953,12 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
   app.post("/v1/sessions/:id", route(WRITE, async (c, cma) => {
     const doc = await loadSession(cma, pid(c, "Session"));
     const body = await readJson(c);
-    if (body.agent !== undefined) throw notSupported("updating a session's agent (create a new session or agent version)");
+    rejectUnknownFields(body, SESSION_UPDATE_FIELDS);
     if (Array.isArray(body.vault_ids) && body.vault_ids.length > 0) throw notSupported("vaults");
+    if (body.agent !== undefined) {
+      if (doc.session.archived_at) throw invalid("Archived sessions cannot be updated");
+      doc.session.agent = await updateSessionAgent(cma, doc, body.agent);
+    }
     if (body.title !== undefined) {
       if (body.title !== null && (typeof body.title !== "string" || body.title.length > 1000)) throw invalid("title must be a string of at most 1000 characters");
       doc.session.title = body.title ?? null;

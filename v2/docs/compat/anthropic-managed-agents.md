@@ -527,7 +527,7 @@ reported, and refuses new sessions until they are removed). Install packages fro
 | `/v1/environments/:id/work/*` | Not supported | Self-hosted workers |
 | `POST /v1/sessions` | Partial | `agent` as id, `{type:"agent",version}` or `agent_with_overrides`; `initial_events`, `budget`, `metadata`, `title`, file `resources`. GitHub and memory-store resources, `vault_ids` and `deployment_id` are rejected |
 | `GET /v1/sessions/:id`, `GET /v1/sessions` | Supported | `agent_id`, `include_archived`, `statuses`, `order`. `usage` covers camelRun's recent runs (last 64) |
-| `POST /v1/sessions/:id` (update) | Partial | `title`, `metadata`, `budget`; changing `agent` and `vault_ids` is rejected |
+| `POST /v1/sessions/:id` (update) | Supported | `title`, `metadata`, `budget`, and `agent.tools` / `agent.mcp_servers` (session-local, below). `vault_ids` is rejected (create-only at Anthropic too). Any other field, top level or in `agent`, is `400 invalid_request_error` `Failed to parse request body: unknown field "<field>"`, as at Anthropic |
 | `DELETE /v1/sessions/:id`, `…/archive` | Supported | Delete removes the camelRun agent |
 | `POST /v1/sessions/:id/events` | Partial | `user.message` (text, images: base64, URL, file), `user.interrupt`, `user.custom_tool_result` (text, base64 images), `user.tool_confirmation` (with `deny_message`). Not supported: `user.define_outcome`, `user.tool_result`, `system.message` |
 | `GET /v1/sessions/:id/events` | Supported | `types`, `order`, `created_at[...]`, `limit`, `page` |
@@ -568,3 +568,24 @@ The same pattern serves other agent platforms: a route prefix, facade documents 
 import through `import-history`, and the id scheme. Candidates, in order: OpenAI's hosted Agents API
 (`/openai/v1/agents/*`, nearly a rename of this layer), Responses with function tools, and LangGraph's Agent Server
 for "Deep Agents without custom code".
+
+### Session-local tool and MCP updates
+
+`POST /v1/sessions/:id` with `agent: { tools, mcp_servers }` replaces either array (each given array is the new value,
+as at Anthropic: to keep entries, read the session, change the array and post it back; a redacted MCP URL sent back
+unchanged keeps its credential). The change is session-local: the agent object and its versions are untouched, and
+the session's `agent` shows the new arrays. `model`, `system` and `skills` stay fixed (`agent.system` is an unknown
+field).
+
+- **When it applies.** The session must be idle (`400` while a turn runs: send `user.interrupt` first). The new tools
+  apply from the next turn. camelRun also refuses while a call waits on a `user.custom_tool_result` or a
+  `user.tool_confirmation`: its paused turn would continue with the new tools, which is not Managed Agents' "next
+  turn". Answer it, or interrupt, then update.
+- **Policies are re-applied, never widened.** Approval rules are recomputed from the new toolsets (Tool selection
+  above). A new MCP server must pass the session's environment networking (`allowed_hosts`, or
+  `allow_mcp_servers: true`), and on a limited session it must also be on the session's own allowed hosts. The
+  session's network and workspace policy are sent again unchanged, and the agent must echo the same policy
+  (`lib/sandbox-policy.ts`); a different echo is `503 sandbox_policy_unconfirmed`. MCP URLs pass the same SSRF guard as
+  on agent create.
+- An MCP server kept with the same name and URL keeps the `headers` or `auth` added to it through `/v2`.
+- Not emitted: the `session.updated` event.

@@ -33,6 +33,7 @@ import {
   requireModel,
   sumUsage,
   toolNameSets,
+  turnAliases,
   toolResultAnswer,
   turnFromHistory,
   turnFromRun,
@@ -127,6 +128,8 @@ export interface SessionDoc extends Json {
   /** Recent `Idempotency-Key`s of tool results (the first one wins). */
   seen_keys: Array<[string, number]>;
   imported?: boolean;
+  /** Steering messages by run id → the turn they joined (kept past camelRun's 64-run window; at most 200). */
+  steered?: Record<string, string>;
 }
 
 // ---- Context and helpers ----
@@ -410,10 +413,11 @@ export async function readAllHistory(ctx: Ctx, doc: SessionDoc): Promise<History
   return out;
 }
 
-async function sessionItems(ctx: Ctx, doc: SessionDoc): Promise<{ items: Json[]; history: HistoryMessage[] }> {
-  const history = await readAllHistory(ctx, doc);
+async function sessionItems(ctx: Ctx, doc: SessionDoc, known?: StreamState): Promise<{ items: Json[]; history: HistoryMessage[] }> {
+  const [history, state] = await Promise.all([readAllHistory(ctx, doc), known ? Promise.resolve(known) : readState(ctx, doc)]);
   const { functionNames, mcpLabels } = toolNameSets(doc.config.tools);
-  const builder = new ItemBuilder(functionNames, mcpLabels);
+  const aliases = turnAliases(state.runs, doc.steered);
+  const builder = new ItemBuilder(functionNames, mcpLabels, (id) => aliases.get(id) ?? id);
   for (const m of history) builder.add(m);
   return { items: builder.items.map((b) => b.item), history };
 }
@@ -421,39 +425,72 @@ async function sessionItems(ctx: Ctx, doc: SessionDoc): Promise<{ items: Json[];
 async function sessionTurns(ctx: Ctx, doc: SessionDoc, state: StreamState, history: HistoryMessage[]): Promise<Json[]> {
   const byId = new Map<string, Json>();
   const spans = new Map<string, { first: number; last: number }>();
+  const aliases = turnAliases(state.runs, doc.steered);
   for (const m of history) {
     if (!m.runId) continue;
-    const s = spans.get(m.runId) ?? { first: m.createdAt, last: m.createdAt };
+    const turnId = aliases.get(m.runId) ?? m.runId;
+    const s = spans.get(turnId) ?? { first: m.createdAt, last: m.createdAt };
     s.first = Math.min(s.first, m.createdAt);
     s.last = Math.max(s.last, m.createdAt);
-    spans.set(m.runId, s);
+    spans.set(turnId, s);
   }
   for (const [id, s] of spans) byId.set(id, turnFromHistory(id, doc.id, doc.agent_id, s.first, s.last));
-  for (const r of state.runs) byId.set(r.id, turnFromRun(r, doc.id, doc.agent_id));
+  // A steer joins its turn; it is not a turn of its own.
+  for (const r of state.runs) if (!aliases.has(r.id)) byId.set(r.id, turnFromRun(r, doc.id, doc.agent_id));
   return [...byId.values()].sort((a, b) => Number(a.created_at) - Number(b.created_at) || String(a.id).localeCompare(String(b.id)));
 }
 
 async function startTurn(ctx: Ctx, doc: SessionDoc, state: StreamState, prompt: string, idempotencyKey: string | undefined): Promise<RunRecord> {
-  if (requiredActions(state.pending).length > 0) {
-    throw invalid("The session is waiting for function results: send agent.session.input.tool_result for each required action (or cancel) first.", "events", "session_requires_action");
-  }
   const consumed = consumedUsd(doc, state.runs);
   if (doc.spend_limit !== null && consumed >= doc.spend_limit) {
     throw invalid(`The session has reached its spend limit (${doc.spend_limit}).`, "spend_control", "session_budget_exceeded");
   }
-  const steer = busy(state);
+  // A message sent during an active turn steers that turn, also while the turn waits for function results: it joins
+  // the parked turn (never supersedes it) and the model reads it after the tool results, in the same turn.
+  const parked = state.pending.length > 0 ? state.pending[0]!.runId : null;
+  if (parked) {
+    const support = await stubOf(ctx, doc).parkedSteerSupport().catch(() => null);
+    if (!support || !(support.version >= 1)) {
+      throw new OpenAICompatError(
+        503,
+        "server_error",
+        "The session's agent runs code from before steering a turn that waits for function results (a rollout is in progress); nothing was sent. Retry shortly.",
+        "steer_unsupported",
+      );
+    }
+  }
+  const steer = parked !== null || busy(state);
   const format = doc.config.text.format;
   const body: Json = {
     prompt,
     wait: false,
     whileRunning: steer ? "steer" : "queue",
+    ...(parked ? { supersedeInputs: false } : {}),
     ...(idempotencyKey ? { idempotencyKey } : {}),
     ...(!steer && format.type === "json_schema" ? { outputSchema: format.schema } : {}),
     ...(!steer && doc.spend_limit !== null ? { spendLimitUsd: Math.max(0, doc.spend_limit - consumed) } : {}),
   };
   const run = await v2<RunRecord>(ctx, "POST", `/v2/agents/${doc.camel.agentId}/runs`, body);
+  if (parked && run.batchedInto !== parked) {
+    // Not expected once the agent confirmed support; never leave it as a second turn without saying so.
+    throw new OpenAICompatError(500, "server_error", `The steering message did not join turn ${parked}.`, "steer_not_applied");
+  }
+  if (run.batchedInto) {
+    doc.steered = Object.fromEntries([...Object.entries(doc.steered ?? {}), [run.id, run.batchedInto]].slice(-200));
+  }
   doc.last_active_at = Date.now();
   return run;
+}
+
+/** The parameters `POST /agents/sessions/{id}` takes (OpenAI's update reference). */
+const SESSION_UPDATE_PARAMS = new Set(["access_programs", "agent", "metadata", "prompt_cache_options", "review", "spend_control", "vault_ids"]);
+const SESSION_AGENT_PARAMS = new Set(["model", "reasoning", "service_tier", "tools"]);
+
+/** OpenAI's error for a parameter a request does not take: `unknown_parameter`, naming it. */
+function rejectUnknownParams(body: Json, allowed: ReadonlySet<string>, prefix = ""): void {
+  for (const k of Object.keys(body)) {
+    if (!allowed.has(k)) throw invalid(`Unknown parameter: '${prefix}${k}'.`, `${prefix}${k}`, "unknown_parameter");
+  }
 }
 
 function parseEnvironmentAndAgent(body: Json) {
@@ -573,6 +610,7 @@ function streamDeps(ctx: Ctx, doc: SessionDoc) {
       return res.status === 101 ? (res.webSocket ?? null) : null;
     },
     readState: () => readState(ctx, doc),
+    steered: doc.steered ?? {},
     readHistory: async (opts: { after?: number; before?: number; limit: number }) => {
       const res = await stub.getHistory(opts);
       return { messages: res.messages as unknown as HistoryMessage[] };
@@ -1006,13 +1044,17 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
   app.post("/agents/sessions/:id", h(async (ctx, c) => {
     const doc = await loadSession(ctx, param(c, "id"));
     const body = await readBody(c);
+    // As OpenAI: a field the update does not take is an unknown parameter (also agent fields fixed for the session,
+    // such as `agent.instructions`), never ignored.
+    rejectUnknownParams(body, SESSION_UPDATE_PARAMS);
+    if (body.access_programs !== undefined && body.access_programs !== null) throw unsupported("Access programs (access_programs)", "access_programs");
     parseEnvironmentAndAgent(body);
     let pushAgent = false;
-    if (body.agent !== undefined && body.agent !== null) {
+    if (body.agent === null) throw invalid("`agent` cannot be null.", "agent");
+    if (body.agent !== undefined) {
+      if (typeof body.agent !== "object" || Array.isArray(body.agent)) throw invalid("`agent` must be an object.", "agent");
       const a = body.agent as Json;
-      for (const k of Object.keys(a)) {
-        if (!["model", "reasoning", "service_tier", "tools"].includes(k)) throw invalid(`\`agent.${k}\` cannot be changed on a session.`, `agent.${k}`);
-      }
+      rejectUnknownParams(a, SESSION_AGENT_PARAMS, "agent.");
       const applied = applyConfig(a, doc.config, await openSecrets(ctx, doc.sealed), ctx.env, "agent.");
       doc.config = applied.config;
       doc.sealed = await sealSecrets(ctx, applied.secrets);

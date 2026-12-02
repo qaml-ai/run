@@ -689,9 +689,13 @@ export class ItemBuilder {
   private readonly functionNames: Set<string>;
   private readonly mcpLabels: Set<string>;
 
-  constructor(functionNames: Set<string>, mcpLabels: Set<string>) {
+  /** A run folded into another (a steer or a batched message) → the turn it belongs to. */
+  private readonly turnOf: (runId: string) => string;
+
+  constructor(functionNames: Set<string>, mcpLabels: Set<string>, turnOf: (runId: string) => string = (id) => id) {
     this.functionNames = functionNames;
     this.mcpLabels = mcpLabels;
+    this.turnOf = turnOf;
   }
 
   /** The id the next item of `turnId` will get (the event stream names a message before it is committed). */
@@ -710,8 +714,9 @@ export class ItemBuilder {
   add(m: HistoryMessage): { added: BuiltItem[]; updated: BuiltItem[] } {
     const added: BuiltItem[] = [];
     const updated: BuiltItem[] = [];
-    const turnId = m.runId ?? this.lastTurn ?? `seq${m.seq}`;
-    if (m.runId) this.lastTurn = m.runId;
+    const runTurn = m.runId ? this.turnOf(m.runId) : null;
+    const turnId = runTurn ?? this.lastTurn ?? `seq${m.seq}`;
+    if (runTurn) this.lastTurn = runTurn;
     const push = (item: Json) => {
       const at = this.next(turnId);
       const built: BuiltItem = { item: { id: at.id, ...item, turn_id: turnId }, turnId, outputIndex: at.index, createdAt: m.createdAt };
@@ -833,4 +838,15 @@ export function pageOf<T extends { id?: unknown }>(all: T[], opts: { after?: str
     last_id: (data[data.length - 1]?.id as string | undefined) ?? null,
     has_more: start + opts.limit < ordered.length,
   };
+}
+
+/**
+ * Runs folded into another run's turn: a steer (`whileRunning: "steer"`) or a batched message records the run it
+ * joined in `batchedInto`. OpenAI has one turn there, so those runs are not turns and their items belong to the turn
+ * they joined. `known` carries joins older than camelRun's recent-run window.
+ */
+export function turnAliases(runs: ReadonlyArray<{ id: string; batchedInto?: string | null }>, known: Record<string, string> = {}): Map<string, string> {
+  const out = new Map(Object.entries(known));
+  for (const r of runs) if (r.batchedInto) out.set(r.id, r.batchedInto);
+  return out;
 }

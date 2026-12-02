@@ -395,6 +395,62 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
     assert.ok(done.usage);
   });
 
+  await t.test("a message sent while a function call is pending steers that turn, after the tool result", async () => {
+    const say = (text: string) => ({ type: "agent.session.input.message" as const, input: [{ role: "user" as const, content: [{ type: "input_text" as const, text }] }] });
+    const turnsBefore: string[] = [];
+    for await (const turn of agents.sessions.turns.list(sessionId)) turnsBefore.push(turn.id);
+    await agents.sessions.events.create(sessionId, { events: [say('Steer test [CALL:get_weather {"city":"Rome"}]')] });
+    const waiting = await waitFor(() => agents.sessions.retrieve(sessionId), (s) => s.status === "requires_action");
+    const action = waiting.required_actions[0] as { call_id: string; turn_id: string };
+    // As on OpenAI: accepted (202), not a 400, and the call stays pending.
+    const steerRes = await fetch(`${base}/openai/v1/agents/sessions/${sessionId}/events`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${keyA}`, "content-type": "application/json" },
+      body: JSON.stringify({ events: [say("STEERED-9147 answer with this code")] }),
+    });
+    assert.equal(steerRes.status, 202, await steerRes.clone().text());
+    const still = await agents.sessions.retrieve(sessionId);
+    assert.equal(still.status, "requires_action");
+    assert.equal((still.required_actions[0] as { call_id: string }).call_id, action.call_id);
+    await agents.sessions.events.create(sessionId, {
+      events: [{ type: "agent.session.input.tool_result", call_id: action.call_id, turn_id: action.turn_id, success: true, output: "TEST-9147" }],
+    });
+    await waitFor(() => agents.sessions.retrieve(sessionId), (s) => s.status === "idle");
+    // One turn: the steer joined it. Its items: the call, its output, then the steering message, then the answer to it.
+    const turnsAfter: Array<{ id: string; status: string }> = [];
+    for await (const turn of agents.sessions.turns.list(sessionId)) turnsAfter.push(turn);
+    assert.deepEqual(turnsAfter.filter((t) => !turnsBefore.includes(t.id)).map((t) => [t.id, t.status]), [[action.turn_id, "completed"]]);
+    const items: Array<Record<string, unknown>> = [];
+    for await (const item of agents.sessions.items.list(sessionId, { order: "asc" })) items.push(item as unknown as Record<string, unknown>);
+    const turnItems = items.filter((i) => i.turn_id === action.turn_id);
+    const kinds = turnItems.map((i) => (i.type === "message" ? `${String(i.role)}:${JSON.stringify(i.content)}` : String(i.type)));
+    const at = (re: RegExp) => kinds.findIndex((k) => re.test(k));
+    assert.ok(at(/^function_call$/) >= 0 && at(/^function_call$/) < at(/^function_call_output$/), kinds.join(" | "));
+    assert.ok(at(/^function_call_output$/) < at(/^user:.*STEERED-9147/), kinds.join(" | "));
+    assert.ok(at(/^user:.*STEERED-9147/) < at(/^assistant:.*STEERED-9147/), kinds.join(" | "));
+  });
+
+  await t.test("session update refuses unknown parameters with OpenAI's unknown_parameter error", async () => {
+    const update = (body: unknown) =>
+      fetch(`${base}/openai/v1/agents/sessions/${sessionId}`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${keyA}`, "content-type": "application/json" },
+        body: JSON.stringify(body),
+      });
+    for (const [body, param] of [
+      [{ audit_unknown_policy: true }, "audit_unknown_policy"],
+      [{ agent: { instructions: "x" } }, "agent.instructions"],
+    ] as const) {
+      const res = await update(body);
+      assert.equal(res.status, 400, param);
+      const { error } = (await res.json()) as { error: { type: string; code: string; param: string; message: string } };
+      assert.deepEqual(error, { type: "invalid_request_error", code: "unknown_parameter", param, message: `Unknown parameter: '${param}'.` });
+    }
+    const ok = await update({ agent: { reasoning: { effort: "low" } }, metadata: { k: "v" } });
+    assert.equal(ok.status, 200, await ok.clone().text());
+    assert.deepEqual(((await ok.json()) as { metadata: Record<string, string> }).metadata, { k: "v" });
+  });
+
   await t.test("sessions.create with stream: true", async () => {
     const stream = await agents.sessions.create({ agent_id: agentId, environment: { type: "none" }, input: "Streamed hello", stream: true });
     const result = await stream.finalResult();

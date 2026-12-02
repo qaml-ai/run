@@ -36,6 +36,8 @@ export interface StreamDeps {
   /** Opens the AgentDO event WebSocket (null when it cannot). */
   connect(): Promise<WebSocket | null>;
   readState(): Promise<StreamState>;
+  /** Steering runs folded into a turn, older than the recent-run window (`SessionDoc.steered`). */
+  steered?: Record<string, string>;
   readHistory(opts: { after?: number; before?: number; limit: number }): Promise<{ messages: HistoryMessage[] }>;
   /** The session as of `state`. Pure: no reads or writes, so a status event never waits on bookkeeping. */
   renderSession(state: StreamState): Json;
@@ -70,7 +72,13 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
   const writer = writable.getWriter();
   let ended = false;
 
-  const builder = new ItemBuilder(deps.functionNames, deps.mcpLabels);
+  // A steer (or batched message) is a run that joined another run's turn: its items belong to that turn, and it
+  // never gets turn events of its own.
+  const aliases = new Map(Object.entries(deps.steered ?? {}));
+  const learn = (state: StreamState) => {
+    for (const r of state.runs) if (r.batchedInto) aliases.set(r.id, r.batchedInto);
+  };
+  const builder = new ItemBuilder(deps.functionNames, deps.mcpLabels, (id) => aliases.get(id) ?? id);
   const turnStatus = new Map<string, string>();
   const announcedCalls = new Set<string>();
   const heldCalls = new Map<string, BuiltItem>();
@@ -82,8 +90,9 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
   // ---- Baseline: nothing that already happened is replayed. ----
   const known = opts.baseline;
   const baseline = known ?? await deps.readState();
+  learn(baseline);
   if (!known) {
-    for (const r of baseline.runs) turnStatus.set(r.id, r.status);
+    for (const r of baseline.runs) if (!aliases.has(r.id)) turnStatus.set(r.id, r.status);
     for (const p of baseline.pending) announcedCalls.add(p.toolCallId);
     const tail = await deps.readHistory({ before: Number.MAX_SAFE_INTEGER, limit: 200 });
     for (const m of tail.messages) {
@@ -177,10 +186,11 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
 
   const resync = async () => {
     const state = await deps.readState();
+    learn(state);
     const runsById = new Map(state.runs.map((r) => [r.id, r]));
     // New turns first.
     for (const r of state.runs) {
-      if (!turnStatus.has(r.id)) {
+      if (!turnStatus.has(r.id) && !aliases.has(r.id)) {
         turnStatus.set(r.id, "new");
         sawTurn = true;
         const turn = turnFromRun(r, deps.sessionId, deps.facadeAgentId);
