@@ -64,10 +64,13 @@ The names match the example configs. If you change one, change it in the config 
 npx wrangler r2 bucket create camelrun-v2-media
 npx wrangler r2 bucket create camelrun-v2-camelfs
 npx wrangler queues create camelrun-v2-events
+npx wrangler d1 create camelrun-v2-ops   # put the printed database_id in the OPS_DB binding, then:
+npx wrangler d1 migrations apply OPS_DB --remote -c worker/wrangler.example.jsonc
 ```
 
 - **Durable Objects** are created by the deploy, from each config's `migrations`.
 - **The container image** is built and pushed by the API Worker's deploy, from `camelfsd/Dockerfile.cf-container`.
+- **Workflows** (`ops-rollup`) are created by the deploy, from each config's `workflows`.
 - **Analytics Engine** creates the `camelrun_runs` dataset on the first write.
 - **AI Gateway**: use `default` and set nothing. To use a gateway of your own, create it (dashboard **AI > AI
   Gateway > Create Gateway**, or the API below), load credits on it, and set `CF_AI_GATEWAY_ID` to its id:
@@ -271,6 +274,8 @@ All in the example configs; you only change resource names.
 | `EVENTS_QUEUE` | Queue (producer and consumer) | API | Optional | Webhook delivery. Without it, deliveries run inline |
 | `ANALYTICS` | Analytics Engine dataset | API | Optional | Run analytics (`camelrun_runs`) |
 | `ANALYTICS_PIPELINE` | Basin Pipelines stream (`pipelines`) | API | Optional | A long-term copy of every `ANALYTICS` point, with `ANALYTICS_PIPELINE_ENABLED=true` ([Long-term analytics](#long-term-analytics)). Not in the example config |
+| `OPS_DB` | D1 | API | Ops reports | The ops rollup ([Ops rollup (D1)](#ops-rollup-d1)). Missing with `OPS_REPORT_SOURCE=d1`: `ops_db_not_configured` |
+| `OPS_ROLLUP_WORKFLOW` | Workflow `OpsRollupWorkflow` | API | Ops reports | Fills `OPS_DB` from the 15-minute cron. Missing: `workflows_not_configured` |
 | `AI` | Workers AI | API | Web search | Cloudflare Web Search, and the `cloudflare/*` decision models (`env.AI.run`). Missing: `search_not_configured`, `decision_model_unavailable` |
 | `BROWSER` | Browser Run | API | Browser | The browser tools. Missing: `browser_not_configured` |
 | `IMAGES` | Cloudflare Images | API | Images | WebP and GIF to PNG for tool images and SVG. Missing: `image_conversion_unavailable` |
@@ -476,6 +481,26 @@ npx wrangler basin pipelines streams list                    # the stream id for
 
 Then add the binding and `ANALYTICS_PIPELINE_ENABLED=true` to the API Worker's config and deploy. Querying it is in
 `v2/docs/ANALYTICS_LONG_TERM.md`.
+
+### Ops rollup (D1)
+
+Cross-tenant ops reports (`/ops` and the ops MCP tools: growth, usage, revenue, health, acquisition, MCP, tenants,
+activity trend, product signals, and customer health's new-customers list, kept hourly) read a D1 database, `OPS_DB`, instead of waking every tenant's Durable Object on
+each request. The Workflow `OPS_ROLLUP_WORKFLOW` fills it: the 15-minute cron (`triggers.crons`) starts one instance
+per slot, which copies the tenant registry and one snapshot per tenant into D1 in batches of 50. Reports compute their
+figures as of the newest complete slot and say so (`snapshot.as_of`, header `X-Ops-Snapshot-At`). One account's report
+(`/v2/admin/ops/account`) still reads that account live. The schema is in `v2/worker/migrations/ops/` and
+`v2/docs/OPS_ROLLUP.md`.
+
+| Name | Kind | What it does |
+| --- | --- | --- |
+| `OPS_DB` | D1 binding | The rollup's database. Create it with `wrangler d1 create`, put its `database_id` in the config, and apply the migrations with `wrangler d1 migrations apply OPS_DB --remote -c <config>` before the first deploy that reads it (and after each new migration) |
+| `OPS_ROLLUP_WORKFLOW` | Workflow binding | `OpsRollupWorkflow`; the deploy creates it. Without it the cron logs `workflows_not_configured` and starts nothing |
+| `OPS_REPORT_SOURCE` | var | `d1` (default): reports read `OPS_DB`, and answer `ops_db_not_configured` without it, `ops_rollup_pending` until the first slot completes. `live`: reports read every tenant's Durable Object on each request, as before (self-host without D1) |
+
+To fill it now instead of waiting for the cron, `POST /v2/admin/ops/rollup` with `X-Admin-Key` starts the current
+slot; `GET /v2/admin/ops/rollup` shows the newest slot and its Workflow state. The usage report keeps agent and
+end-user counts for 1, 7, 14, 30 and 90 days; another `days` answers `400 ops_window_not_rolled_up`.
 
 ### Billing (Stripe)
 

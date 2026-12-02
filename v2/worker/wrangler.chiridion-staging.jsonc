@@ -10,6 +10,8 @@
   "preview_urls": false,
   // Optional Worker secrets: STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET.
   "vars": {
+    // Cross-tenant ops reports: "d1" reads the rollup in OPS_DB, "live" wakes every TenantDO (v2/docs/OPS_ROLLUP.md).
+    "OPS_REPORT_SOURCE": "live",
     "OPS_INTERNAL_DOMAINS": "camelai.com,qaml.ai",
     "SIGNUP_MODE": "open",
     "STRIPE_MODE": "test",
@@ -20,6 +22,13 @@
   },
   "images": { "binding": "IMAGES" },
   "services": [{ "binding": "SVG_RENDERER", "service": "camelrun-v2-svg-renderer" }],
+  // The ops rollup (v2/docs/OPS_ROLLUP.md). No cron here: reports read live (OPS_REPORT_SOURCE).
+  "d1_databases": [
+    { "binding": "OPS_DB", "database_name": "camelrun-v2-chiridion-staging-ops", "migrations_dir": "migrations/ops" }
+  ],
+  "workflows": [
+    { "binding": "OPS_ROLLUP_WORKFLOW", "name": "camelrun-v2-chiridion-staging-ops-rollup", "class_name": "OpsRollupWorkflow" }
+  ],
   "r2_buckets": [
     { "binding": "MEDIA_BUCKET", "bucket_name": "camelrun-v2-chiridion-staging-media" },
     { "binding": "CAMELFS_BUCKET", "bucket_name": "camelrun-v2-chiridion-staging-camelfs" }

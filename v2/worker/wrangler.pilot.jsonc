@@ -10,6 +10,8 @@
   ],
   // Optional Worker secrets: STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET.
   "vars": {
+    // Cross-tenant ops reports: "d1" reads the rollup in OPS_DB, "live" wakes every TenantDO (v2/docs/OPS_ROLLUP.md).
+    "OPS_REPORT_SOURCE": "live",
     "PUBLIC_HOSTNAMES": "run-v2-pilot.camelai.dev",
     "OPS_INTERNAL_DOMAINS": "camelai.com,qaml.ai",
     "SIGNUP_MODE": "open",
@@ -23,6 +25,14 @@
   },
   "images": { "binding": "IMAGES" },
   "services": [{ "binding": "SVG_RENDERER", "service": "camelrun-v2-svg-renderer" }],
+  // The ops rollup (v2/docs/OPS_ROLLUP.md). The pilot has no cron and reads live (OPS_REPORT_SOURCE); create the D1
+  // and POST /v2/admin/ops/rollup to try it.
+  "d1_databases": [
+    { "binding": "OPS_DB", "database_name": "camelrun-v2-pilot-ops", "migrations_dir": "migrations/ops" }
+  ],
+  "workflows": [
+    { "binding": "OPS_ROLLUP_WORKFLOW", "name": "camelrun-v2-pilot-ops-rollup", "class_name": "OpsRollupWorkflow" }
+  ],
   "r2_buckets": [
     {
       "binding": "MEDIA_BUCKET",

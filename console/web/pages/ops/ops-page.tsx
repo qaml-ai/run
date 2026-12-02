@@ -73,6 +73,8 @@ export function OpsPage() {
           <div className="text-muted-foreground flex flex-wrap items-center gap-x-4 gap-y-2 text-xs">
             {me.data && <span className="min-w-0 truncate">Signed in as <span className="text-foreground">{me.data.viewer}</span></span>}
             {activity.updated && <span className="tabular-nums">Updated {clock(activity.updated)}</span>}
+            {/* The cross-tenant figures come from the 15-minute rollup (v2/docs/OPS_ROLLUP.md): say how old they are. */}
+            {data?.snapshot?.source === "d1" && <span className="tabular-nums">Figures as of {clock(Date.parse(data.snapshot.as_of))}</span>}
             <SignupInvites />
             <Button variant="outline" size="sm" onClick={() => setRefresh(value => value + 1)} disabled={activity.loading > 0}>
               <RefreshCw className={cn(activity.loading > 0 && "animate-spin")} aria-hidden="true" />Refresh

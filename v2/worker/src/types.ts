@@ -61,6 +61,12 @@ export interface Env {
   ANALYTICS_PIPELINE?: import("cloudflare:pipelines").Pipeline<import("./analytics.ts").CamelRunAnalyticsRecord>;
   /** "true": send each ANALYTICS point to ANALYTICS_PIPELINE as well. Off by default and when unbound. */
   ANALYTICS_PIPELINE_ENABLED?: string;
+  /** The ops rollup's D1 database (`ops-rollup.ts`, schema in worker/migrations/ops). */
+  OPS_DB?: D1Database;
+  /** The Workflow `ops-rollup` (`OpsRollupWorkflow`), started by the 15-minute cron. */
+  OPS_ROLLUP_WORKFLOW?: Workflow;
+  /** Where cross-tenant ops reports read: `d1` (default, needs OPS_DB) or `live` (every TenantDO, for self-host). */
+  OPS_REPORT_SOURCE?: string;
   MEDIA_BUCKET?: R2Bucket;
   CAMELFS_BUCKET?: R2Bucket;
   IMAGES?: ImagesBinding;

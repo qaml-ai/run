@@ -7,6 +7,8 @@
   "compatibility_flags": ["nodejs_compat", "enhanced_error_serialization"],
   // Optional Worker secrets: STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET.
   "vars": {
+    // Cross-tenant ops reports: "d1" reads the rollup in OPS_DB, "live" wakes every TenantDO (v2/docs/OPS_ROLLUP.md).
+    "OPS_REPORT_SOURCE": "live",
     "SIGNUP_MODE": "open",
     "STRIPE_MODE": "test",
     "ADMIN_SECRET": "dev-admin-secret",
@@ -25,6 +27,14 @@
   // Email channel replies through Cloudflare Email Service.
   "send_email": [{ "name": "CHANNEL_EMAIL" }],
   "images": { "binding": "IMAGES" },
+  // The ops rollup (v2/docs/OPS_ROLLUP.md). Local: `wrangler d1 migrations apply OPS_DB --local -c worker/wrangler.jsonc`,
+  // then OPS_REPORT_SOURCE=d1 and POST /v2/admin/ops/rollup.
+  "d1_databases": [
+    { "binding": "OPS_DB", "database_name": "camelrun-worker-v2-ops", "migrations_dir": "migrations/ops" }
+  ],
+  "workflows": [
+    { "binding": "OPS_ROLLUP_WORKFLOW", "name": "camelrun-worker-v2-ops-rollup", "class_name": "OpsRollupWorkflow" }
+  ],
   "r2_buckets": [
     {
       "binding": "MEDIA_BUCKET",

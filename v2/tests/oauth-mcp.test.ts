@@ -95,6 +95,7 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: { SIGNUP_MODE: "open", AUTH_RATE_LIMIT_ENABLED: "false",
         ADMIN_SECRET: ADMIN_KEY,
+        OPS_REPORT_SOURCE: "live",
         VAULT_SECRET,
         PUBLIC_HOSTNAMES: "run.camelai.com,agents.camelai.dev",
         CAMELFS_BACKEND: "cloudflare",

@@ -387,6 +387,26 @@ export interface TenantOpsSnapshot {
   };
 }
 
+/** The window-dependent part of `TenantOpsSnapshot` (`TenantDO.opsWindowStats`). */
+export type OpsWindowStats = Required<Pick<TenantOpsSnapshot,
+  "agentsRanCurrent" | "agentsRanPrevious" | "endUsersCurrent" | "endUsersPrevious" | "topAgentUsage">>;
+
+/**
+ * The ops rollup RPC this code answers (`ops-rollup.ts`): 1 = `getOpsRollup`. The rollup Workflow asks
+ * `opsRollupSupport()` first; an object still on code from before (deferred updates, up to a day) has no such method
+ * and is read with the older `getOpsSnapshot`, once per window.
+ */
+export const OPS_ROLLUP_VERSION = 1;
+
+/** One window the rollup captures, in the slot's clock (`parseAdminWindow(days, asOf)`). */
+export interface OpsRollupWindow { days: number; currentFromMs: number; currentUntilMs: number; previousFromMs: number }
+
+/** What `getOpsRollup` returns: the snapshot for its first window, the stats of every window, usage since a day. */
+export interface OpsRollupCapture {
+  snapshot: TenantOpsSnapshot;
+  windows: Record<string, OpsWindowStats>;
+}
+
 /** Failed generation-cost lookups (about 4 minutes of backoff) before a pending cost is unresolved and its model paused. */
 export const PENDING_COST_UNRESOLVED_ATTEMPTS = 7;
 
@@ -6269,6 +6289,34 @@ export class TenantDO extends DurableObject<Env> {
     return [...byId.values()].sort((a, b) => b.createdAt - a.createdAt);
   }
 
+  /** The ops rollup RPC this code answers (`OPS_ROLLUP_VERSION`); code from before has no such method. */
+  async opsRollupSupport(): Promise<{ version: number }> {
+    return { version: OPS_ROLLUP_VERSION };
+  }
+
+  /**
+   * One read for the ops rollup (`ops-rollup.ts`): `getOpsSnapshot` for the first window, the window stats of each
+   * other window, and `usageDaily` only from `usageSinceDay` (the rollup keeps older days in D1).
+   */
+  async getOpsRollup(req: { lookbackDays: number; usageSinceDay: string; windows: OpsRollupWindow[] }): Promise<OpsRollupCapture | null> {
+    const [first, ...rest] = req.windows;
+    if (!first) throw new Error("getOpsRollup needs at least one window");
+    const snapshot = await this.getOpsSnapshot(req.lookbackDays, first);
+    if (!snapshot) return null;
+    const windows: Record<string, OpsWindowStats> = {
+      [String(first.days)]: {
+        agentsRanCurrent: snapshot.agentsRanCurrent ?? 0,
+        agentsRanPrevious: snapshot.agentsRanPrevious ?? 0,
+        endUsersCurrent: snapshot.endUsersCurrent ?? 0,
+        endUsersPrevious: snapshot.endUsersPrevious ?? 0,
+        topAgentUsage: snapshot.topAgentUsage ?? [],
+      },
+    };
+    for (const w of rest) windows[String(w.days)] = this.opsWindowStats(w.currentFromMs, w.currentUntilMs, w.previousFromMs);
+    snapshot.usageDaily = snapshot.usageDaily.filter((row) => row.day >= req.usageSinceDay);
+    return { snapshot, windows };
+  }
+
   async getOpsSnapshot(
     lookbackDays = 400,
     opts?: { currentFromMs?: number; currentUntilMs?: number; previousFromMs?: number },
@@ -6439,7 +6487,90 @@ export class TenantDO extends DurableObject<Env> {
     const currentFromMs = opts?.currentFromMs ?? now - clampedDays * 86_400_000;
     const currentUntilMs = opts?.currentUntilMs ?? now + 86_400_000;
     const previousFromMs = opts?.previousFromMs ?? currentFromMs - (currentUntilMs - currentFromMs);
+    const { agentsRanCurrent, agentsRanPrevious, endUsersCurrent, endUsersPrevious, topAgentUsage } =
+      this.opsWindowStats(currentFromMs, currentUntilMs, previousFromMs);
 
+    const providerRows = this.ctx.storage.sql
+      .exec<{ provider: string }>(`SELECT provider FROM provider_keys ORDER BY provider ASC`)
+      .toArray();
+    const channelRows = this.ctx.storage.sql
+      .exec<{ kind: string; name: string }>(`SELECT kind, name FROM channels ORDER BY created_at DESC`)
+      .toArray();
+
+    const apiKeyCount = Number(this.ctx.storage.sql.exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM api_keys`).one().cnt ?? 0);
+    const defCount = Number(this.ctx.storage.sql.exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM definitions`).one().cnt ?? 0);
+    const repoCount = Number(this.ctx.storage.sql.exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM repos`).one().cnt ?? 0);
+    const webhookCount = Number(this.ctx.storage.sql.exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM webhooks`).one().cnt ?? 0);
+
+    return {
+      profile,
+      starterCredit: this.readStarterCredit(),
+      busyAgents: activeLeaseAgentIds.length,
+      activeLeaseAgentIds,
+      totalAgents: Number(totalAgentsRow.cnt ?? 0),
+      configuredModels: configuredModelRows.map((r) => ({ model: r.model, count: Number(r.cnt) })),
+      featureCounts,
+      earliestUsageAt,
+      agentsRanCurrent,
+      agentsRanPrevious,
+      endUsersCurrent,
+      endUsersPrevious,
+      topAgentUsage,
+      agents: agentRows.map((r) => ({
+        id: r.id,
+        key: r.agent_key,
+        model: r.model,
+        repoId: r.repo_id,
+        branch: r.branch,
+        definition: r.definition_slug,
+        running: activeSet.has(r.id),
+        createdAt: Number(r.created_at),
+        updatedAt: Number(r.updated_at),
+      })),
+      usageDaily: usageRows.map((u) => ({
+        day: u.day,
+        model: u.model,
+        runsCount: Number(u.runs_count),
+        ownKeyRuns: Number(u.own_key_runs ?? 0),
+        inputTokens: Number(u.input_tokens),
+        outputTokens: Number(u.output_tokens),
+        vmMs: Number(u.vm_ms),
+        agentMs: Number(u.agent_ms ?? 0),
+        costUsd: Number(u.cost_usd),
+      })),
+      ledger: ledgerRows.map((l) => ({
+        id: l.id,
+        refId: l.ref_id,
+        amountUsd: Number(l.amount_usd),
+        kind: l.kind,
+        note: l.note,
+        createdAt: Number(l.created_at),
+      })),
+      ledgerSummary: {
+        purchasedUsd,
+        grantedUsd,
+        refundedUsd,
+        usageUsd,
+        firstTopupAt,
+        stripePurchasesOnly: true,
+      },
+      providers: providerRows.map((p) => p.provider),
+      channels: channelRows.map((c) => ({ kind: c.kind, name: c.name })),
+      counts: {
+        apiKeys: apiKeyCount,
+        definitions: defCount,
+        repos: repoCount,
+        webhooks: webhookCount,
+        channels: channelRows.length,
+      },
+    };
+  }
+
+  /**
+   * The ops figures that depend on a window: distinct agents that ran and end users (current and previous window),
+   * and the top 50 agents by responses in the current window. `getOpsSnapshot` and `getOpsRollup` share it.
+   */
+  private opsWindowStats(currentFromMs: number, currentUntilMs: number, previousFromMs: number): OpsWindowStats {
     const curFromDay = new Date(currentFromMs).toISOString().slice(0, 10);
     const curUntilDay = new Date(Math.max(currentFromMs, currentUntilMs - 1)).toISOString().slice(0, 10);
     const prevFromDay = new Date(previousFromMs).toISOString().slice(0, 10);
@@ -6559,81 +6690,7 @@ export class TenantDO extends DurableObject<Env> {
         endUsers: actorsByAgentId.get(item.agentId) ?? 0,
       };
     });
-
-    const providerRows = this.ctx.storage.sql
-      .exec<{ provider: string }>(`SELECT provider FROM provider_keys ORDER BY provider ASC`)
-      .toArray();
-    const channelRows = this.ctx.storage.sql
-      .exec<{ kind: string; name: string }>(`SELECT kind, name FROM channels ORDER BY created_at DESC`)
-      .toArray();
-
-    const apiKeyCount = Number(this.ctx.storage.sql.exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM api_keys`).one().cnt ?? 0);
-    const defCount = Number(this.ctx.storage.sql.exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM definitions`).one().cnt ?? 0);
-    const repoCount = Number(this.ctx.storage.sql.exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM repos`).one().cnt ?? 0);
-    const webhookCount = Number(this.ctx.storage.sql.exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM webhooks`).one().cnt ?? 0);
-
-    return {
-      profile,
-      starterCredit: this.readStarterCredit(),
-      busyAgents: activeLeaseAgentIds.length,
-      activeLeaseAgentIds,
-      totalAgents: Number(totalAgentsRow.cnt ?? 0),
-      configuredModels: configuredModelRows.map((r) => ({ model: r.model, count: Number(r.cnt) })),
-      featureCounts,
-      earliestUsageAt,
-      agentsRanCurrent,
-      agentsRanPrevious,
-      endUsersCurrent,
-      endUsersPrevious,
-      topAgentUsage,
-      agents: agentRows.map((r) => ({
-        id: r.id,
-        key: r.agent_key,
-        model: r.model,
-        repoId: r.repo_id,
-        branch: r.branch,
-        definition: r.definition_slug,
-        running: activeSet.has(r.id),
-        createdAt: Number(r.created_at),
-        updatedAt: Number(r.updated_at),
-      })),
-      usageDaily: usageRows.map((u) => ({
-        day: u.day,
-        model: u.model,
-        runsCount: Number(u.runs_count),
-        ownKeyRuns: Number(u.own_key_runs ?? 0),
-        inputTokens: Number(u.input_tokens),
-        outputTokens: Number(u.output_tokens),
-        vmMs: Number(u.vm_ms),
-        agentMs: Number(u.agent_ms ?? 0),
-        costUsd: Number(u.cost_usd),
-      })),
-      ledger: ledgerRows.map((l) => ({
-        id: l.id,
-        refId: l.ref_id,
-        amountUsd: Number(l.amount_usd),
-        kind: l.kind,
-        note: l.note,
-        createdAt: Number(l.created_at),
-      })),
-      ledgerSummary: {
-        purchasedUsd,
-        grantedUsd,
-        refundedUsd,
-        usageUsd,
-        firstTopupAt,
-        stripePurchasesOnly: true,
-      },
-      providers: providerRows.map((p) => p.provider),
-      channels: channelRows.map((c) => ({ kind: c.kind, name: c.name })),
-      counts: {
-        apiKeys: apiKeyCount,
-        definitions: defCount,
-        repos: repoCount,
-        webhooks: webhookCount,
-        channels: channelRows.length,
-      },
-    };
+    return { agentsRanCurrent, agentsRanPrevious, endUsersCurrent, endUsersPrevious, topAgentUsage };
   }
 
   /**

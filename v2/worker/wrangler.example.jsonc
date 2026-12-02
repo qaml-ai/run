@@ -13,6 +13,8 @@
   ],
   // No account_id: set CLOUDFLARE_ACCOUNT_ID, or add "account_id": "<your account id>".
   "vars": {
+    // Cross-tenant ops reports: "d1" reads the rollup in OPS_DB, "live" wakes every TenantDO (v2/docs/OPS_ROLLUP.md).
+    "OPS_REPORT_SOURCE": "d1",
     // Your public hostname(s), comma-separated, primary first. Required by the ingress; the Worker uses it for OAuth.
     "PUBLIC_HOSTNAMES": "run.example.com",
     // Your staff email domains (exempt from new-tenant quotas, staff in ops). Empty: none.
@@ -51,6 +53,14 @@
   "services": [{ "binding": "SVG_RENDERER", "service": "camelrun-v2-svg-renderer" }],
   "analytics_engine_datasets": [
     { "binding": "ANALYTICS", "dataset": "camelrun_runs" }
+  ],
+  // The ops rollup (v2/docs/OPS_ROLLUP.md): `wrangler d1 create camelrun-v2-ops`, put its id here, then
+  // `wrangler d1 migrations apply OPS_DB --remote -c worker/wrangler.example.jsonc`.
+  "d1_databases": [
+    { "binding": "OPS_DB", "database_name": "camelrun-v2-ops", "migrations_dir": "migrations/ops" }
+  ],
+  "workflows": [
+    { "binding": "OPS_ROLLUP_WORKFLOW", "name": "camelrun-v2-ops-rollup", "class_name": "OpsRollupWorkflow" }
   ],
   "r2_buckets": [
     { "binding": "MEDIA_BUCKET", "bucket_name": "camelrun-v2-media" },

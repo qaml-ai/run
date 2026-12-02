@@ -21,6 +21,7 @@ test("DO-backed console accounts: OAuth login, email linking, password signup/lo
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: { SIGNUP_MODE: "open", AUTH_RATE_LIMIT_ENABLED: "false", OPS_INTERNAL_DOMAINS: "camelai.com,qaml.ai",
         ADMIN_SECRET: ADMIN_KEY,
+        OPS_REPORT_SOURCE: "live",
         VAULT_SECRET,
         CAMELFS_URL: "http://127.0.0.1:9",
       },

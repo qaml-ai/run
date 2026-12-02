@@ -8,7 +8,7 @@ const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
     if (specifier === "cloudflare:workers") {
       return {
-        url: `data:text/javascript,${encodeURIComponent("export class DurableObject {} export class WorkerEntrypoint {} export class RpcTarget {} export const env = {};")}`,
+        url: `data:text/javascript,${encodeURIComponent("export class WorkflowEntrypoint {} export class DurableObject {} export class WorkerEntrypoint {} export class RpcTarget {} export const env = {};")}`,
         shortCircuit: true,
       };
     }

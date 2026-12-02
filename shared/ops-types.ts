@@ -57,7 +57,27 @@ export interface AdminSource {
   median_days_to_first_run: number | null;
 }
 
+/**
+ * Where a cross-tenant report's figures come from. `d1`: the ops rollup (v2/docs/OPS_ROLLUP.md), as of `as_of`, the
+ * newest complete 15-minute slot; `live`: read from every account now (OPS_REPORT_SOURCE=live).
+ */
+export interface AdminSnapshotInfo {
+  source: "d1" | "live";
+  /** ISO time the figures are as of. */
+  as_of: string;
+  /** The rollup slot (`20261202T1745`); null when live. */
+  slot: string | null;
+  age_seconds: number;
+  /** Accounts in the figures. */
+  tenants: number;
+  /** Of those, accounts whose newest snapshot is from an earlier slot (their read failed in this one). */
+  stale_tenants: number;
+  /** Accounts the slot (or the live read) could not read. */
+  failed_tenants: number;
+}
+
 export interface AdminAcquisition {
+  snapshot?: AdminSnapshotInfo;
   schema_version: 1;
   range: AdminWindow;
   generated_at: string;
@@ -92,6 +112,7 @@ export interface AdminFunnel {
 }
 
 export interface AdminGrowth {
+  snapshot?: AdminSnapshotInfo;
   schema_version: 1;
   range: AdminWindow;
   generated_at: string;
@@ -136,6 +157,7 @@ export interface AdminNode {
 }
 
 export interface AdminHealth {
+  snapshot?: AdminSnapshotInfo;
   schema_version: 1;
   range: AdminWindow;
   generated_at: string;
@@ -166,6 +188,7 @@ export const MCP_CLIENT_LABELS: Record<McpClientKind, string> = {
 };
 
 export interface AdminMcp {
+  snapshot?: AdminSnapshotInfo;
   schema_version: 1;
   range: AdminWindow;
   generated_at: string;
@@ -204,6 +227,7 @@ export interface AdminFreeCreditAccount extends AdminAccountName {
 }
 
 export interface AdminRevenue {
+  snapshot?: AdminSnapshotInfo;
   schema_version: 1;
   range: AdminWindow;
   generated_at: string;
@@ -305,6 +329,7 @@ export interface AdminTopAgent {
 }
 
 export interface AdminUsage {
+  snapshot?: AdminSnapshotInfo;
   schema_version: 1;
   range: AdminWindow;
   generated_at: string;
@@ -507,6 +532,7 @@ export interface AdminSignalsDay {
 }
 
 export interface AdminSignals {
+  snapshot?: AdminSnapshotInfo;
   schema_version: 1;
   range: { start_date: string; end_date: string; time_zone: string };
   generated_at: string;
@@ -529,6 +555,7 @@ export interface AdminTrendDay {
 }
 
 export interface AdminTrend {
+  snapshot?: AdminSnapshotInfo;
   schema_version: 1;
   range: { start_date: string; end_date: string; time_zone: "UTC" };
   generated_at: string;
@@ -648,6 +675,8 @@ export interface AdminCustomerHealth {
 
 export interface AdminCustomerHealthReport {
   schema_version: 1;
+  /** new_customers: from the ops rollup (hourly) unless OPS_REPORT_SOURCE=live; account mode is always live. */
+  snapshot?: AdminSnapshotInfo;
   generated_at: string;
   mode: "account" | "new_customers";
   /** account: the runs window; new_customers: the signup window (runs since signup). */

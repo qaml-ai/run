@@ -197,6 +197,44 @@
       "note": "true: send each Analytics Engine point to ANALYTICS_PIPELINE too (best effort: a failed send is counted, logged and never blocks)"
     },
     {
+      "name": "OPS_DB",
+      "kind": "binding",
+      "binding": "d1",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "ops",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#ops-rollup-d1",
+      "note": "D1 database of the ops rollup (v2/docs/OPS_ROLLUP.md, schema worker/migrations/ops). Needed when OPS_REPORT_SOURCE is d1"
+    },
+    {
+      "name": "OPS_ROLLUP_WORKFLOW",
+      "kind": "binding",
+      "binding": "workflow",
+      "workers": [
+        "api"
+      ],
+      "required": "feature",
+      "feature": "ops",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#ops-rollup-d1",
+      "note": "Workflow ops-rollup (OpsRollupWorkflow): the 15-minute cron starts one per slot. Missing: workflows_not_configured"
+    },
+    {
+      "name": "OPS_REPORT_SOURCE",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "ops",
+      "default": "d1",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#ops-rollup-d1",
+      "note": "Where cross-tenant ops reports read: d1 (the rollup in OPS_DB) or live (every TenantDO on each request; self-host without D1)"
+    },
+    {
       "name": "AI",
       "kind": "binding",
       "binding": "ai",
