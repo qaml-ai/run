@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { Check, ChevronRight, Loader2 } from "lucide-react";
 import { CopyButton } from "@/components/common";
 import { InfoTip } from "@/components/info-tip";
@@ -34,6 +34,19 @@ const DRAFT_KEY: Record<SettingsField, keyof SettingsDraft> = {
   builtins: "builtins",
   spendLimitUsd: "spendLimit",
 };
+
+/**
+ * The draft after a save of `submitted`: a saved field goes only while it still holds what was sent. One typed while
+ * the save (or the reload after it) was on its way stays, unsaved (#1453).
+ */
+export function draftAfterSave(current: SettingsDraft, submitted: SettingsDraft, saved: readonly SettingsField[]): SettingsDraft {
+  const left = { ...current };
+  for (const field of saved) {
+    const key = DRAFT_KEY[field];
+    if (JSON.stringify(current[key]) === JSON.stringify(submitted[key])) delete left[key];
+  }
+  return left;
+}
 
 /** "$8.50" typed as "8.5", "8.50" or "$8.50"; undefined unless it's a finite amount of $0 or more. */
 function parseAmount(text: string): number | undefined {
@@ -74,7 +87,8 @@ export function draftIsDirty(agent: AgentDetail, draft: SettingsDraft) {
 export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, onDelete }: {
   agent: AgentDetail;
   draft: SettingsDraft;
-  onDraftChange: (draft: SettingsDraft) => void;
+  /** The agent page's state setter: saves reconcile against the latest draft, not the one they started from. */
+  onDraftChange: Dispatch<SetStateAction<SettingsDraft>>;
   onSaved: () => Promise<unknown>;
   onClear: () => void;
   onDelete: () => void;
@@ -98,7 +112,7 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
   }, [saved]);
 
   const set = (patch: SettingsDraft) => {
-    onDraftChange({ ...draft, ...patch });
+    onDraftChange(current => ({ ...current, ...patch }));
     setError(undefined);
     setSaved(false);
   };
@@ -123,12 +137,11 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
     if (!dirty || invalid || waitForRun) return;
     setSaving(true);
     setError(undefined);
+    const submitted = { ...draft };
     try {
       const result = await saveAgentSettings(agent, changed);
       if (result.saved.length) await onSaved();
-      const left = { ...draft };
-      for (const field of result.saved) delete left[DRAFT_KEY[field]];
-      onDraftChange(left);
+      onDraftChange(current => draftAfterSave(current, submitted, result.saved));
       if (result.failed) setError(failureText(agent, result.saved, result.failed.error));
       else setSaved(true);
     } finally {

@@ -89,6 +89,36 @@ export function lastExchange(messages: StoredMessage[]): Exchange | undefined {
 
 export type PlaygroundChat = ReturnType<typeof usePlayground>;
 
+/** The playground's starter setup, written only when the account has no playground yet. */
+export const PLAYGROUND_INSTRUCTIONS = "You are a friendly, concise assistant answering in the camelRun console's playground.";
+
+/** Sends that start together (two composers, a double click) share one lookup, so only one of them sets it up. */
+let resolvingPlayground: Promise<string> | undefined;
+
+/**
+ * The account's playground agent id. It's read by key, not found in the agent list (that holds the 200 most recently
+ * active agents, so an older playground can be missing from it). Only a confirmed 404 sets it up; any other error is
+ * shown, and an existing playground's instructions and tools are never replaced (#1453). Two tabs sending their first
+ * message at the same moment can both see 404 until the API can create only if absent (#1403); both then write the
+ * same starter setup.
+ */
+export function resolvePlayground(starterModel?: string): Promise<string> {
+  resolvingPlayground ??= (async () => {
+    const path = `/v2/agents/${PLAYGROUND_KEY}`;
+    try {
+      return (await api<{ id: string }>(path)).id;
+    } catch (caught) {
+      if (!(caught instanceof ApiError && caught.status === 404)) throw caught;
+    }
+    const created = await api<{ id: string }>(path, {
+      method: "PUT",
+      body: { ...(starterModel ? { model: starterModel } : {}), instructions: PLAYGROUND_INSTRUCTIONS, builtins: [] },
+    });
+    return created.id;
+  })().finally(() => { resolvingPlayground = undefined; });
+  return resolvingPlayground;
+}
+
 /**
  * Step 1's conversation with the account's `playground` agent (created on the first message). It lives with the page,
  * not the step, so closing and reopening step 1 keeps it. With nothing said yet on this page, `loadLast` reads the
@@ -140,18 +170,8 @@ export function usePlayground({ agents, billing, onRan, onSettled }: {
     setDraft("");
     setExchanges(list => [...list, { id, prompt }]);
     try {
-      let agent = playgroundId;
-      if (!agent) {
-        const created = await api<{ id: string }>(`/v2/agents/${PLAYGROUND_KEY}`, {
-          method: "PUT",
-          body: {
-            ...(billing && onStarterCredit(billing) ? { model: billing.starterCreditModel ?? STARTER_MODEL } : {}),
-            instructions: "You are a friendly, concise assistant answering in the camelRun console's playground.",
-            builtins: [],
-          },
-        });
-        agent = created.id;
-      }
+      const agent = playgroundId
+        ?? await resolvePlayground(billing && onStarterCredit(billing) ? billing.starterCreditModel ?? STARTER_MODEL : undefined);
       setAgentId(agent);
       const runs = `/v2/agents/${encodeURIComponent(agent)}/runs`;
       let record = await api<RunRecord>(runs, { method: "POST", body: { prompt, wait: true } });

@@ -59,6 +59,8 @@ export function useSheetGuard(dirty: boolean, close: () => void, description: st
   });
 
   function confirm(then: () => void) {
+    // A save on its way: the sheet stays open without asking, as it does for Escape (#1453).
+    if (busy) return;
     if (unsaved && !released.current) setAsking(() => then);
     else then();
   }

@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ArrowUpRight, Loader2 } from "lucide-react";
 import { Advanced } from "@/components/advanced";
 import { AgentCode } from "@/components/agent-code";
@@ -85,6 +85,9 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
   const [repoId, setRepoId] = useState(NONE);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
+  // Gone (the sheet closed): a lookup still on its way must not go on to create (#1453).
+  const mounted = useRef(true);
+  useEffect(() => () => { mounted.current = false; }, []);
 
   const models = useApi<Model[]>("/v2/models");
   // With no model chosen the agent follows the account default; the field says which model that is today.
@@ -147,17 +150,18 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
       const path = `/v2/agents/${encodeURIComponent(name)}`;
       try {
         const existing = await api<{ id: string }>(path);
-        setTaken({ name, id: existing.id });
+        if (mounted.current) setTaken({ name, id: existing.id });
         return;
       } catch (caught) {
         if (!(caught instanceof ApiError && caught.status === 404)) throw caught;
       }
+      if (!mounted.current) return;
       const created = await api<{ id: string }>(path, { method: "PUT", body });
       onCreated(created.id);
     } catch (caught) {
-      setError((caught as Error).message);
+      if (mounted.current) setError((caught as Error).message);
     } finally {
-      setBusy(false);
+      if (mounted.current) setBusy(false);
     }
   }
 
@@ -318,7 +322,8 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
         </Disclosure>
       </SheetBody>
       <SheetFooter>
-        <Button type="button" variant="outline" onClick={onCancel}>Cancel</Button>
+        {/* Creating can't be cancelled: the agent may already exist when it answers. */}
+        <Button type="button" variant="outline" onClick={onCancel} disabled={busy}>Cancel</Button>
         <Button type="submit" disabled={busy || !!conflict} className={cn(busy && "cursor-progress")}>
           {busy && <Loader2 className="animate-spin" data-icon="inline-start" />}
           Create agent

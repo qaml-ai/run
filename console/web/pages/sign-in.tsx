@@ -51,7 +51,7 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
   }>("/console/auth/methods");
   const [mode, setMode] = useState<Mode>(() => (location.pathname === MODE_PATHS.signup ? "signup" : "signin"));
   const choose = (chosen: Mode) => {
-    history.replaceState(null, "", MODE_PATHS[chosen] + location.search);
+    history.replaceState(history.state, "", MODE_PATHS[chosen] + location.search);
     setMode(chosen);
   };
 
