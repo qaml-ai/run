@@ -41,7 +41,8 @@ with a function tool through the Python SDK. Code: `v2/worker/src/compat/openai/
 | `spend_control.limit` (USD) | Each turn gets `spendLimitUsd` = limit − consumed. At the limit the session is `budget_reached` |
 | Model name | `gpt-5.5` → `openai/gpt-5.5`. A name with a `/` (`azure/…`, `openrouter/…`) passes through. A model with no known price fails its turn with `model_price_unknown` |
 | Artifact | A file a turn changed (`filesChanged`) in the session's repository |
-| Automation | A camelRun schedule on the target session's agent (cron with time zone, or a one-time `runAt`) |
+| Automation (`existing_session`) | A camelRun schedule on the target session's agent (cron with time zone, or a one-time `runAt`) |
+| Automation (`new_session`) | A facade timer in the tenant's TenantDO (`compat_timers`). Each fire creates a session through `POST /agents/sessions` (see Automations) |
 
 ### Function tools
 
@@ -83,7 +84,7 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 | `GET /agents/sessions/{id}/traces` | Supported | One OTLP JSON trace per root turn that ended, built from camelRun's run, history and child runs |
 | `POST/GET /agents/environments`, `GET /agents/environments/{id}` | Partial | `openai_hosted`, with `network` enforced (see Network policy). Usable as `environment_id`. `files` on a stored environment are 400 (pass them inline in the session's `environment`) |
 | `/agents/environments/templates`, `/agents/environments/{id}/files` | Not supported | 400 |
-| `/agents/automations` (CRUD, pause, resume), `…/invocations` | Partial | `existing_session` targets only (`new_session` is 400). A manual invocation starts a turn now |
+| `/agents/automations` (CRUD, pause, resume), `…/invocations` | Partial | `existing_session` and `new_session` targets (see Automations). A manual invocation delivers now. Scheduled fires of `existing_session` automations are not listed as invocations |
 | `/vaults`, `/vaults/{id}/credentials` | Not supported | 400. Put MCP credentials in `transport.authorization` or `headers`, model keys in camelRun provider keys |
 | `/assistants` | Gone | 410, as at OpenAI since 2026-08-26 |
 | `POST /_camelrun/import` | camelRun only | Copies agents, sessions (with history), artifacts and automations from OpenAI. See below |
@@ -229,6 +230,67 @@ bare image.
 - A backend without container snapshots (a local daemon override) refuses an environment with packages or setup
   commands with `501 environment_unsupported`.
 
+## Automations
+
+`POST /agents/automations` takes OpenAI's two schedule types and both targets:
+
+- **`periodic`**: a five-field cron `expression` and an IANA `timezone` (no `run_at`).
+- **`once`**: a future `run_at` in Unix seconds (no `expression` or `timezone`).
+
+Bad cron expressions, unknown time zones, a past `run_at` and a field of the other type are 400s that name the field.
+Creating an automation makes it `active`; it does not run it.
+
+**`existing_session`** delivers `instructions` to that session: it is a camelRun schedule on the session's agent, and
+each occurrence starts a turn there (queued behind a running one). `session_id` filters the list to these.
+
+**`new_session`** creates a new session on each occurrence. The target takes exactly one of `agent_id` and `agent`, plus
+`environment`, `input` (user messages: `input_text`, `input_image`) and `metadata`:
+
+- **Checked at creation.** The target is checked as `POST /agents/sessions` checks a session: the agent exists, the
+  model is known, the environment, network policy, packages and inline files are valid. A problem is a 400 naming
+  `target.<field>`, not a failed invocation later. `vault_ids` is a 400 `unsupported_parameter`, as on sessions.
+- **What reads show.** `target` is OpenAI's `AutomationTarget`. An inline `agent` shows its config with MCP
+  credentials as `"[redacted]"`. `environment` shows what was given (`null` for what was not), and leaves out setup
+  commands, variables and file contents (inline files show `path`, `size_bytes` and `type`).
+- **Each fire.** A fire sends the saved request to the worker's own `POST /openai/v1/agents/sessions`, with the
+  invocation id as its `Idempotency-Key`. A fired session is therefore created as a client's would be:
+  - the agent's current config (for `agent_id`) is copied in;
+  - the environment's network policy is enforced, its build is used, and its files are written;
+  - admission, credits and billing apply;
+  - `input` starts the first turn.
+
+  The request is stored sealed with `VAULT_SECRET` (AES-GCM), because it can carry MCP credentials, setup commands,
+  variables and file data. At most 300,000 bytes of JSON.
+- **The automation's key.** A fire has no client request to authenticate with. Each `new_session` automation gets its
+  own tenant API key, `openai-automation:<automation id>` (scope `*`), stored sealed in its document and deleted with
+  it. It shows in the console's key list. Deleting that key makes later fires fail with `automation_key_revoked`, as
+  does a suspended account.
+- **Invocations.** Each occurrence records one invocation:
+  - `source: { type: "automation", automation: <snapshot> }` and `scheduled_at` (the occurrence);
+  - `session_id` is the new session's id;
+  - `status` is `queued` while the session is being created, then `completed` or `failed` (with `error.code` and
+    `error.message`, for example `insufficient_credits`).
+
+  `completed` means the session accepted its input, not that the agent finished. A fire that is retried for the same
+  occurrence finds its invocation and does not create a second session. The last 50 invocations are kept.
+- **Manual invocations** (`POST …/invocations`, no body) deliver now, also while paused, with `source: { type: "manual" }`
+  and `scheduled_at: null`. They do not change the schedule or use up a one-time run.
+- **Status.**
+  - A `once` automation becomes `completed` after its scheduled run. A completed automation cannot be paused, resumed
+    or given a new `run_at` (400).
+  - `pause` stops future fires; `resume` re-arms from now. A paused `once` whose `run_at` has passed needs a future
+    `run_at` before `resume`.
+  - `delete` stops all fires and removes the automation's key. Sessions it created stay.
+- **Updates.** Omitted fields stay. A `target` replaces the whole target and keeps its type (a different
+  `target.type` is a 400). `run_at` changes only before the scheduled run. Any other parameter is
+  `400 unknown_parameter`. A change applies to later fires.
+- **Timing.** TenantDO's alarm fires due timers (at most 10 per alarm, oldest first) and re-arms itself for the next
+  one. A fire can run up to a minute late when the account's abuse checks hold the alarm. OpenAI adds a small random
+  delay of its own.
+- **Not carried over from OpenAI:** `pause_reason: target_session_failed` (camelRun never pauses an automation by
+  itself), agent-created automations (`created_by.type: agent`; the `automations` tool is a 400), and
+  `skip_reason: pending_delivery` (a `new_session` fire never waits on another).
+
 ## Errors
 
 Every error is `{ "error": { "message", "type", "code", "param" } }`, the shape the SDK parses into `BadRequestError`,
@@ -281,7 +343,11 @@ It reads the customer's data through the real API (`OpenAI-Beta: agents=v1`), wi
   The imported session continues from that history. A session that was `in_progress` or `requires_action` is imported
   idle.
 - **Artifacts** are written into the session's repository: at most 5 MiB each and 50 MiB per import.
-- **Automations** are imported when they target an imported session.
+- **Automations** are imported when they target an imported session (`existing_session`) or create new sessions
+  (`new_session`), and a paused one stays paused. A completed one-time automation is skipped. OpenAI does not return
+  setup commands, environment variables, inline file contents or MCP credentials, so a `new_session` automation with
+  inline files, a stored environment (`environment_id`) or a template is skipped, and the others are listed in
+  `warnings` (re-enter setup commands and variables with an update). `vault_ids` are dropped with a warning.
 - **Vaults** are listed with their credentials' names, types and MCP server URLs, each `needs_reentry: true`.
   Secrets cannot be exported. MCP servers that had credentials are listed in `needs_reentry` too.
 - **Assistants** are reported as not importable: the Assistants API was shut down on 2026-08-26.
@@ -335,8 +401,11 @@ Dropped tools and environment settings are listed in `warnings`, and so is each 
   produced; the stream has no `agent.session.subagent.created` or subagent turn events; traces use GenAI span
   conventions, not OpenAI's.
 - **Not implemented:** `file_id` environment files and files on stored environments, skills, plugins,
-  `container_size` (recorded only); vaults; environment templates; network denylists; `new_session` automations;
+  `container_size` (recorded only); vaults; environment templates; network denylists;
   `review: auto_review`; self-hosted environments; the Responses API (`/openai/v1/responses`).
+- **Automations on an existing session** fire as camelRun schedules on the session's agent, so their scheduled
+  occurrences are not listed as invocations (manual ones are), and a once automation of this kind stays `active` after
+  it ran.
 - **Steering:** a message sent while a turn runs steers it, and so does one sent while the turn waits for function
   results (OpenAI answers `202` there too). The message joins the parked turn (`whileRunning: "steer"` with
   `supersedeInputs: false`): the function call stays pending, and pi places the message after the tool round, so the

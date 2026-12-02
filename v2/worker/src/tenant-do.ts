@@ -11,6 +11,7 @@ import { deliverWebhookMessage } from "./webhooks.ts";
 import { TenantAbuseControls, assertNotManuallySuspended, isSuspensionEnforced, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseSuspendResult, type AbuseUnsuspendResult, type AbuseVmRecovery } from "./abuse-controls.ts";
 import { mintChannelId, mintTenantApiKey, openSecret, parseChannelTenantId, randomId, sealSecret, vaultSecret } from "./crypto.ts";
 import { languageInput } from "./lib/language.ts";
+import { COMPAT_TIMER_RETRY_MS, COMPAT_TIMERS_PER_ALARM, compatTimerHandler } from "./lib/compat-timers.ts";
 import { assertScope, canReceiveAgentToken, hasScope } from "./lib/scopes.ts";
 import { readLegacyInfraCredit, type InfraCreditRecord } from "./ops-metadata.ts";
 import { STARTER_CREDIT_MODEL, isInternalBilling, isStarterCreditModel, requestsDefaultModel, type PlatformBilling } from "./starter-credit.ts";
@@ -677,6 +678,13 @@ export class TenantDO extends DurableObject<Env> {
       );
       CREATE INDEX IF NOT EXISTS compat_docs_by_created ON compat_docs (namespace, created_at, id);
       CREATE INDEX IF NOT EXISTS compat_docs_by_parent ON compat_docs (namespace, parent, created_at, id);
+      CREATE TABLE IF NOT EXISTS compat_timers (
+        namespace TEXT NOT NULL,
+        id TEXT NOT NULL,
+        due_at INTEGER NOT NULL,
+        PRIMARY KEY (namespace, id)
+      );
+      CREATE INDEX IF NOT EXISTS compat_timers_by_due ON compat_timers (due_at);
       CREATE TABLE IF NOT EXISTS skills (
         slug TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -1581,7 +1589,97 @@ export class TenantDO extends DurableObject<Env> {
       await this.resolvePendingCosts().catch((error: unknown) => {
         console.error(JSON.stringify({ event: "pending_cost_resolve_failed", error: error instanceof Error ? error.message : String(error) }));
       });
+      // Last: the steps above may have moved the alarm later (abuse checks set it a minute out), and this re-arms it
+      // for the next timer.
+      await this.fireCompatTimers().catch((error: unknown) => {
+        console.error(JSON.stringify({ event: "compat_timers_failed", error: error instanceof Error ? error.message : String(error) }));
+      });
     }
+  }
+
+  // ---- Facade timers (`lib/compat-timers.ts`): the OpenAI Agents facade's new-session automations ----
+
+  /** Sets (or, with null, removes) a facade timer, and arms the alarm for it. */
+  async compatTimerSet(namespace: string, id: string, dueAt: number | null): Promise<void> {
+    this.requireProfile();
+    const sql = this.ctx.storage.sql;
+    if (dueAt === null) {
+      sql.exec(`DELETE FROM compat_timers WHERE namespace = ?1 AND id = ?2`, namespace, id);
+      return;
+    }
+    if (!Number.isFinite(dueAt)) throw new ApiError(400, "invalid_request", "A timer's due time must be a number");
+    sql.exec(
+      `INSERT INTO compat_timers (namespace, id, due_at) VALUES (?1, ?2, ?3)
+       ON CONFLICT(namespace, id) DO UPDATE SET due_at = excluded.due_at`,
+      namespace,
+      id,
+      Math.floor(dueAt),
+    );
+    await this.armCompatTimers();
+  }
+
+  /** When a facade timer is due next, or null (for tests and ops). */
+  async compatTimerGet(namespace: string, id: string): Promise<number | null> {
+    if (!this.readProfileOrNull()) return null;
+    return this.ctx.storage.sql
+      .exec<{ due_at: number }>(`SELECT due_at FROM compat_timers WHERE namespace = ?1 AND id = ?2`, namespace, id)
+      .toArray()[0]?.due_at ?? null;
+  }
+
+  private async armCompatTimers(): Promise<void> {
+    const next = this.ctx.storage.sql.exec<{ due: number | null }>(`SELECT MIN(due_at) AS due FROM compat_timers`).one().due;
+    if (next !== null) await this.armPendingCosts(Math.max(next, Date.now() + 250));
+  }
+
+  /**
+   * Fires the facade timers that are due, oldest first, each through the handler its facade registered. A timer
+   * moves to the time its handler returns only if nothing changed it meanwhile (an update, pause or delete during the
+   * fire wins), so a fire never undoes a change made while it ran.
+   */
+  private async fireCompatTimers(): Promise<void> {
+    if (!this.readProfileOrNull()) return;
+    const sql = this.ctx.storage.sql;
+    const due = sql
+      .exec<{ namespace: string; id: string; due_at: number }>(
+        `SELECT namespace, id, due_at FROM compat_timers WHERE due_at <= ?1 ORDER BY due_at LIMIT ?2`,
+        Date.now(),
+        COMPAT_TIMERS_PER_ALARM,
+      )
+      .toArray();
+    const tenantId = this.requireProfile().id;
+    const exec = { waitUntil: (p: Promise<unknown>) => this.ctx.waitUntil(p), passThroughOnException: () => {}, props: {} } as unknown as ExecutionContext;
+    for (const row of due) {
+      const handler = compatTimerHandler(row.namespace);
+      let next: number | null;
+      if (!handler) {
+        console.error(JSON.stringify({ event: "compat_timer_no_handler", namespace: row.namespace, id: row.id }));
+        next = Date.now() + COMPAT_TIMER_RETRY_MS;
+      } else {
+        try {
+          next = await handler(this.env, exec, tenantId, row.id, row.due_at);
+        } catch (error) {
+          console.error(JSON.stringify({
+            event: "compat_timer_failed",
+            namespace: row.namespace,
+            id: row.id,
+            error: error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300),
+          }));
+          next = Date.now() + COMPAT_TIMER_RETRY_MS;
+        }
+      }
+      if (next === null) {
+        sql.exec(`DELETE FROM compat_timers WHERE namespace = ?1 AND id = ?2 AND due_at = ?3`, row.namespace, row.id, row.due_at);
+      } else {
+        sql.exec(
+          `UPDATE compat_timers SET due_at = ?4 WHERE namespace = ?1 AND id = ?2 AND due_at = ?3`,
+          row.namespace,
+          row.id,
+          row.due_at,
+          Math.floor(next),
+        );
+      }
+    }
+    await this.armCompatTimers();
   }
 
   // ---- Costs settled after the response (P4): a cost_reported model's response without usage.cost ----
@@ -3277,6 +3375,8 @@ export class TenantDO extends DurableObject<Env> {
 
   async compatDelete(namespace: string, id: string): Promise<boolean> {
     this.requireProfile();
+    // A document's timer goes with it.
+    this.ctx.storage.sql.exec(`DELETE FROM compat_timers WHERE namespace = ?1 AND id = ?2`, namespace, id);
     return this.ctx.storage.sql.exec(`DELETE FROM compat_docs WHERE namespace = ?1 AND id = ?2`, namespace, id).rowsWritten > 0;
   }
 
