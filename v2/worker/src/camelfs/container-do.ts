@@ -732,15 +732,12 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     coldStarted: boolean;
     bootMs: number;
     execReadyMs: number;
-    /** The daemon's own HTTP round trip inside this call. */
-    fetchMs?: number;
   }> {
     const bound = Math.min(Math.max(timeoutMs ?? PROXY_DEFAULT_TIMEOUT_MS, 1_000), PROXY_MAX_TIMEOUT_MS);
     // Alarms interleave with an awaited call, so the watchdog must outlast this call's own bound.
     await this.armOrphanAlarm(bound + 60_000);
     const { container, controlToken, coldStarted, bootMs, execReadyMs } = await this.ensureStarted();
     const tcp = container.getTcpPort(this.port);
-    const fetchAt = Date.now();
     const res = await tcp.fetch(`http://container${path}`, {
       method,
       headers: {
@@ -751,9 +748,8 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       signal: AbortSignal.timeout(bound),
     });
     const text = await readDaemonResponseText(res);
-    const fetchMs = Date.now() - fetchAt;
     await this.armOrphanAlarm();
-    return { status: res.status, text, coldStarted, bootMs, execReadyMs, fetchMs };
+    return { status: res.status, text, coldStarted, bootMs, execReadyMs };
   }
 
   /** Owner-driven stop. The orphan alarm stays armed until the destroy succeeded. */
@@ -829,20 +825,9 @@ export async function callContainerDaemon<T>(
     status = res.status;
     text = await readDaemonResponseText(res);
   } else if (containerStub) {
-    const calledAt = Date.now();
     const res = await containerStub.proxy(path, method, bodyStr, timeoutMs);
     status = res.status;
     text = res.text;
-    // A daemon call's cost outside the daemon: the hop into the container DO and that DO's own work.
-    if (path === "/exec" || path === "/mount" || path.startsWith("/collect")) {
-      const callMs = Date.now() - calledAt;
-      console.log(JSON.stringify({
-        event: "camelfs_daemon_call",
-        path: path.split("?")[0],
-        callMs,
-        ...(res.fetchMs !== undefined ? { fetchMs: res.fetchMs, overheadMs: Math.max(0, callMs - res.fetchMs) } : {}),
-      }));
-    }
   } else {
     throw new ApiError(
       503,

@@ -2381,7 +2381,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     let staged: StagedWorkspaceDelta | null = null;
     let commitFailure: ApiError | null = null;
 
-    const collectAt = Date.now();
     if (!req.commit?.skip) {
       try {
         if (collect && !execOut.delta && !this.collectFallbackLogged.has(vmId)) {
@@ -2419,15 +2418,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         };
       }
     }
-
-    // A command's lineage-side split: the daemon's /exec round trip (durationMs) and the collect/commit after it.
-    console.log(JSON.stringify({
-      event: "camelfs_exec_timing",
-      vmId,
-      daemonExecMs: durationMs,
-      collectCommitMs: Date.now() - collectAt,
-      changed: commitRes.changed,
-    }));
 
     // The daemon bounds each stream itself; re-applying the bound here keeps an older image, or a
     // stream that is all tail, from putting an unbounded string into the receipt row and the RPC.
