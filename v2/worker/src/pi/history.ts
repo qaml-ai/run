@@ -52,7 +52,8 @@ interface PiHistoryOptions {
   limit?: number;
   /**
    * Adds each assistant message's model usage (`content.usage`: pi-ai's uncached `input`, `output`, `cacheRead`,
-   * `cacheWrite`) and `content.stopReason`. Opt-in: the Managed Agents facade builds `span.model_request_end` from it.
+   * `cacheWrite`), `content.stopReason` and `content.thinking` (the number of thinking blocks, when any). Opt-in: the
+   * Managed Agents facade builds `span.model_request_end` and `agent.thinking` from it, the OpenAI facade its traces.
    */
   usage?: boolean;
 }
@@ -120,8 +121,13 @@ export function readPiHistoryPage(
       );
       if (!message) continue;
       if (opts?.usage && message.role === "assistant") {
-        const model = (entry as { model?: Array<{ usage?: Record<string, unknown>; stopReason?: unknown }> }).model?.[0];
+        const model = (entry as { model?: Array<{ usage?: Record<string, unknown>; stopReason?: unknown; content?: unknown }> }).model?.[0];
         const u = model?.usage;
+        // How many thinking blocks the response had (their text stays private): the facade's `agent.thinking`.
+        const thinking = Array.isArray(model?.content)
+          ? (model.content as Array<{ type?: unknown }>).filter((b) => b?.type === "thinking").length
+          : 0;
+        if (thinking > 0) message.content.thinking = thinking;
         const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.round(v) : 0);
         if (u) {
           message.content.usage = { input: n(u.input), output: n(u.output), cacheRead: n(u.cacheRead), cacheWrite: n(u.cacheWrite) };

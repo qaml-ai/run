@@ -339,6 +339,8 @@ interface ActiveRunTracker {
   generationTextStart: number;
   attemptTextStart: number;
   partialTextLen: number;
+  /** Thinking blocks already announced with `thinking_start` (`<task>:<attempt>:<index>`); in memory only. */
+  thinkingSignaled?: Set<string>;
   lastRepoCommit: string | null;
   accumulatedText: string;
   slotAcquired: boolean;
@@ -2915,6 +2917,25 @@ export class PiAgentEngine {
     events.push({ type: "tool_call_end", data });
   }
 
+  /**
+   * `thinking_start` (ephemeral, `{ contentIndex }`): the first time a thinking block shows in a generation attempt's
+   * live partial (pi's normalized `thinking_start`/`thinking_delta` stream, committed every `partialIntervalMs`). It
+   * carries no thinking text. The Managed Agents facade turns it into `event_start` for `agent.thinking`. Sent before
+   * the partial's text deltas, so it never follows the answer it precedes; nothing is stored.
+   */
+  private signalThinking(tracker: ActiveRunTracker, taskId: number, attempt: number, message: AssistantMessage): void {
+    const content = Array.isArray(message?.content) ? message.content : [];
+    content.forEach((block, contentIndex) => {
+      if (block?.type !== "thinking") return;
+      const key = `${taskId}:${attempt}:${contentIndex}`;
+      const seen = (tracker.thinkingSignaled ??= new Set<string>());
+      if (seen.has(key)) return;
+      seen.add(key);
+      if (seen.size > 256) seen.delete(seen.values().next().value as string);
+      this.host.broadcastEphemeralEvent(tracker.runId, "thinking_start", { contentIndex });
+    });
+  }
+
   private broadcastRunProgress(tracker: ActiveRunTracker, events: RunProgressEvent[]): void {
     for (const { type, data } of events) {
       this.host.broadcastEphemeralEvent(tracker.runId, type, data);
@@ -3040,6 +3061,7 @@ export class PiAgentEngine {
       const taskId = Number(live.run.taskId);
       const { attempt, message } = live.generation;
       this.startGenerationAttempt(tracker, taskId, attempt);
+      this.signalThinking(tracker, taskId, attempt, message as unknown as AssistantMessage);
       this.appendGenerationText(tracker, extractAssistantText(message as unknown as AssistantMessage), events, false);
     }
 

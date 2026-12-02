@@ -3650,6 +3650,35 @@ export class AgentDO extends DurableObject<Env> {
   }
 
   /**
+   * The child agents this agent delegated to (its `children` table), oldest first: what the OpenAI facade shows as a
+   * session's subagents. `result` is the last run record (or handle) the delegate tools recorded for the child.
+   */
+  async listChildAgents(limit = 1000): Promise<Array<{
+    id: string;
+    childAgentId: string;
+    childAgentKey: string;
+    parentRunId: string | null;
+    status: string;
+    result: unknown;
+  }>> {
+    this.ensureSql();
+    return this.ctx.storage.sql
+      .exec<{ id: string; child_agent_id: string; child_agent_key: string; parent_run_id: string | null; status: string; result_json: string | null }>(
+        "SELECT id, child_agent_id, child_agent_key, parent_run_id, status, result_json FROM children ORDER BY rowid LIMIT ?1",
+        Math.max(1, Math.min(1000, Math.floor(limit))),
+      )
+      .toArray()
+      .map((r) => ({
+        id: r.id,
+        childAgentId: r.child_agent_id,
+        childAgentKey: r.child_agent_key,
+        parentRunId: r.parent_run_id,
+        status: r.status,
+        result: r.result_json ? (JSON.parse(r.result_json) as unknown) : null,
+      }));
+  }
+
+  /**
    * Parent side of the outbox: a child run settled, so signal the parked tool call that waits for it.
    *
    * Nothing in pi authenticates a signal, so this does: the message must name this agent's own tenant and a child this

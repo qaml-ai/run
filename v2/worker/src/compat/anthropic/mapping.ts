@@ -582,6 +582,15 @@ export function agentMessageId(scheme: MessageIdScheme, msg: Pick<HistoryMessage
   return scheme === "prev" && prev ? `sevt_mp${prev.seq}` : `sevt_m${msg.seq}`;
 }
 
+/**
+ * The id of a model request's `agent.thinking`: `sevt_kp<seq>` of the message the request answers (the key of its
+ * `span.model_request_start`), so a live stream can announce it in `event_start` while the model thinks; `sevt_k<seq>`
+ * of the answer itself when nothing came before it in the session. The same in both message id schemes.
+ */
+export function agentThinkingId(msg: Pick<HistoryMessage, "seq">, prev: Pick<HistoryTail, "seq"> | null): string {
+  return prev ? `sevt_kp${prev.seq}` : `sevt_k${msg.seq}`;
+}
+
 /** The repo path prefix of images a `user.message` carried (`content.ts` writes them; the event list shows them). */
 export const UPLOAD_PATH_PREFIX = ".cma-uploads/";
 
@@ -626,7 +635,8 @@ interface ModelUsage {
  * what came before it.
  *
  * Per turn, in Anthropic's order: `session.status_running`, `session.thread_status_running`, `user.message`, then for
- * each model request `span.model_request_start`, `agent.message`, `span.model_request_end` and its tool uses and
+ * each model request `span.model_request_start`, `agent.thinking` (when it thought), `agent.message`,
+ * `span.model_request_end` and its tool uses and
  * results, and at the end `session.thread_status_idle`, `session.usage` and `session.status_idle`.
  */
 export function buildSessionEvents(input: {
@@ -785,6 +795,11 @@ export function buildSessionEvents(input: {
       const span = msg.runId !== null;
       const start = span ? (prev ? spanStart(prev) : { id: `sevt_pm${msg.seq}`, processed_at: iso(at), type: "span.model_request_start" }) : null;
       if (start) events.push(start);
+      // Anthropic: a request that thought sends one `agent.thinking` (a progress signal, no thinking content) before its
+      // `agent.message`. camelRun keeps the thinking blocks private; `content.thinking` counts them.
+      if (start && typeof msg.content.thinking === "number" && msg.content.thinking > 0) {
+        events.push({ id: agentThinkingId(msg, prev), processed_at: iso(at), type: "agent.thinking" });
+      }
       if (typeof text === "string" && text) {
         events.push({ id: agentMessageId(messageIds, msg, prev), content: textBlocks(text), processed_at: iso(at), type: "agent.message" });
       }

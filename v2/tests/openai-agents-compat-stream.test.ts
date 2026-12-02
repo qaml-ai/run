@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import type { HistoryMessage } from "../worker/src/compat/openai/mapping.ts";
+import { ItemBuilder, type HistoryMessage } from "../worker/src/compat/openai/mapping.ts";
 import { sessionEventStream, type StreamDeps, type StreamState } from "../worker/src/compat/openai/stream.ts";
 import type { RunRecord } from "../worker/src/types.ts";
 
@@ -46,8 +46,7 @@ describe("OpenAI Agents stream: the final answer and idle go out before bookkeep
     const deps: StreamDeps = {
       sessionId: "sess_1",
       facadeAgentId: "agent_1",
-      functionNames: new Set(),
-      mcpLabels: new Set(),
+      newBuilder: (turnOf) => new ItemBuilder(new Set(), new Set(), { turnOf }),
       connect: async () => null,
       readState: async () => structuredClone(state),
       readHistory: async ({ after, before }) => ({

@@ -386,9 +386,79 @@ export function environmentNetworkPolicy(env: EnvironmentResource | { type: "non
   return { allowedHosts: net.access === "restricted" && Array.isArray(net.allowed_domains) ? (net.allowed_domains as string[]) : [] };
 }
 
-/** Validates an `openai_hosted` environment's parameters (session `environment` or `POST /agents/environments`). */
-export function normalizeHostedEnvironment(raw: Json, id: string, param: string): EnvironmentResource {
+/** At most this many inline environment files per session. */
+export const MAX_ENVIRONMENT_FILES = 100;
+const WORKSPACE = "/workspace/";
+
+/** An inline environment file, decoded enough to write: its repo path (below `/workspace`) and base64 data. */
+export interface EnvironmentFilePut {
+  path: string;
+  base64: string;
+}
+
+/**
+ * `environment.files` of a session's inline `openai_hosted` environment: `{ type: "inline", path, data }` files,
+ * written into the session's workspace (`/workspace` is the root of the session's camelRun repository) before its
+ * first turn. Returns the files as the session shows them (`{ id, path, size_bytes, type }`, no data) and the writes.
+ * `file_id` files (OpenAI Files) are a 400: camelRun has no OpenAI Files API.
+ */
+export function parseEnvironmentFiles(raw: unknown, param: string): { files: Json[]; puts: EnvironmentFilePut[] } {
+  if (raw === undefined || raw === null) return { files: [], puts: [] };
+  if (!Array.isArray(raw)) throw invalid("`files` must be an array.", param);
+  if (raw.length > MAX_ENVIRONMENT_FILES) throw invalid(`\`files\` holds at most ${MAX_ENVIRONMENT_FILES} files.`, param);
+  const files: Json[] = [];
+  const puts: EnvironmentFilePut[] = [];
+  const seen = new Set<string>();
+  raw.forEach((f, i) => {
+    const at = `${param}[${i}]`;
+    if (!isObj(f)) throw invalid("Each file is `{ type: 'inline', path, data }`.", at);
+    if (f.type === "file_id") throw unsupported("Environment files of type 'file_id' (OpenAI Files; send them as type 'inline' with base64 `data`)", `${at}.type`);
+    if (f.type !== "inline") throw invalid("`type` must be inline.", `${at}.type`);
+    const path = f.path;
+    if (typeof path !== "string" || !path.startsWith(WORKSPACE) || path.length > 1024) {
+      throw invalid("`path` must be an absolute path inside /workspace, such as /workspace/data/input.csv.", `${at}.path`);
+    }
+    const rel = path.slice(WORKSPACE.length);
+    const parts = rel.split("/");
+    if (!rel || parts.some((s) => s === "" || s === "." || s === ".." || /[\\\u0000-\u001f]/.test(s))) {
+      throw invalid("`path` must name a file below /workspace, without '.', '..', empty segments, backslashes or control characters.", `${at}.path`);
+    }
+    if (parts[0] === ".git" || rel.startsWith(UPLOAD_PATH_PREFIX)) throw invalid("`path` is reserved.", `${at}.path`);
+    if (seen.has(rel)) throw invalid(`Two files have the path ${path}.`, `${at}.path`);
+    seen.add(rel);
+    const data = f.data;
+    if (typeof data !== "string" || (data !== "" && !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) || data.length % 4 !== 0) {
+      throw invalid("`data` must be standard base64.", `${at}.data`);
+    }
+    const pad = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+    files.push({ id: `file_${fileIdOf(rel)}`, path, size_bytes: (data.length / 4) * 3 - pad, type: "inline" });
+    puts.push({ path: rel, base64: data });
+  });
+  return { files, puts };
+}
+
+/** A stable id for an inline file (its path in the session), 24 hex characters. */
+function fileIdOf(rel: string): string {
+  let a = 0x811c9dc5;
+  let b = 0x01000193;
+  let c = 0x2545f491;
+  for (let i = 0; i < rel.length; i++) {
+    const ch = rel.charCodeAt(i);
+    a = Math.imul(a ^ ch, 0x01000193) >>> 0;
+    b = Math.imul(b ^ ch, 0x5bd1e995) >>> 0;
+    c = Math.imul(c ^ ch, 0x27d4eb2f) >>> 0;
+  }
+  return [a, b, c].map((n) => n.toString(16).padStart(8, "0")).join("");
+}
+
+/**
+ * Validates an `openai_hosted` environment's parameters (session `environment` or `POST /agents/environments`).
+ * `files` (inline) are accepted only where `allowFiles` says so: a session's inline environment.
+ */
+export function normalizeHostedEnvironment(raw: Json, id: string, param: string, opts: { allowFiles?: boolean } = {}): EnvironmentResource {
+  const inline = opts.allowFiles ? parseEnvironmentFiles(raw.files, `${param}.files`).files : [];
   for (const field of ["files", "plugins", "skills", "setup_commands", "packages", "env", "capability_directories"] as const) {
+    if (field === "files" && opts.allowFiles) continue;
     const v = raw[field];
     if (v !== undefined && v !== null && !(Array.isArray(v) && v.length === 0) && !(isObj(v) && Object.keys(v).length === 0)) {
       throw unsupported(`environment.${field}`, `${param}.${field}`);
@@ -404,7 +474,7 @@ export function normalizeHostedEnvironment(raw: Json, id: string, param: string)
     id,
     type: "openai_hosted",
     capability_directories: [],
-    files: [],
+    files: inline,
     network,
     packages: { npm: [], python: [], system: [] },
     plugins: [],
@@ -414,7 +484,7 @@ export function normalizeHostedEnvironment(raw: Json, id: string, param: string)
 }
 
 export function environmentInfo(env: EnvironmentResource): Json {
-  return { id: env.id, object: "agent.environment", files: [], plugins: [], skills: [], status: "ready", type: "openai_hosted" };
+  return { id: env.id, object: "agent.environment", files: Array.isArray(env.files) ? env.files : [], plugins: [], skills: [], status: "ready", type: "openai_hosted" };
 }
 
 // ---- camelRun agent upsert ----
@@ -481,30 +551,64 @@ export function camelAgentBody(cfg: AgentConfigShape, secrets: McpSecrets, envir
 
 // ---- Input ----
 
-/** The text of `input` (a string or user messages of `input_text` parts). Images are not supported yet. */
-export function promptFromInput(raw: unknown, param: string): string {
+/** An `input_image` of a message: inline (a `data:` URL) or an https URL the facade fetches. */
+export type InputImage = { type: "base64"; mediaType: string; data: string } | { type: "url"; url: string };
+
+/** At most this many images per input (camelRun's per-run attachment limit). */
+export const MAX_INPUT_IMAGES = 20;
+
+const DATA_URL_RE = /^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/]+={0,2})$/;
+
+/** One `input_image` part → where its bytes come from. `file_id` (OpenAI Files) and other forms are a 400. */
+function inputImage(c: Json, param: string): InputImage {
+  if (c.file_id !== undefined && c.file_id !== null) throw unsupported("input_image `file_id` (OpenAI Files; send `image_url` as a data: or https URL)", `${param}.file_id`);
+  if (c.detail !== undefined && c.detail !== null && !["auto", "low", "high", "original"].includes(String(c.detail))) {
+    throw invalid("`detail` must be auto, low, high or original.", `${param}.detail`);
+  }
+  const url = c.image_url;
+  if (typeof url !== "string" || !url) throw invalid("`image_url` is required: a data: URL (base64 PNG, JPEG, GIF or WebP) or an https URL.", `${param}.image_url`);
+  if (url.startsWith("data:")) {
+    const m = DATA_URL_RE.exec(url);
+    if (!m) throw invalid("`image_url` data URLs are `data:image/<png|jpeg|gif|webp>;base64,<data>`.", `${param}.image_url`);
+    return { type: "base64", mediaType: m[1]!, data: m[2]! };
+  }
+  if (!/^https?:\/\//i.test(url)) throw invalid("`image_url` must be a data: URL or an https URL.", `${param}.image_url`);
+  return { type: "url", url };
+}
+
+/**
+ * `input` (a string, or user messages of `input_text` and `input_image` parts) → the turn's prompt text and its images.
+ * `detail` is accepted and not used: camelRun fits each image to the model's limits itself.
+ */
+export function parseInput(raw: unknown, param: string): { prompt: string; images: InputImage[] } {
   if (typeof raw === "string") {
     if (!raw.trim()) throw invalid("`input` must not be empty.", param);
     if (raw.length > MAX_INPUT_CHARS) throw invalid(`\`input\` is at most ${MAX_INPUT_CHARS} characters.`, param);
-    return raw;
+    return { prompt: raw, images: [] };
   }
   if (!Array.isArray(raw) || raw.length === 0) throw invalid("`input` must be a string or a non-empty array of messages.", param);
   const parts: string[] = [];
+  const images: InputImage[] = [];
   raw.forEach((m, i) => {
     if (!isObj(m) || (m.type !== undefined && m.type !== "message") || m.role !== "user" || !Array.isArray(m.content)) {
       throw invalid("Each input is `{ role: 'user', content: [...] }`.", `${param}[${i}]`);
     }
     m.content.forEach((c, j) => {
-      if (!isObj(c)) throw invalid("Invalid content part.", `${param}[${i}].content[${j}]`);
-      if (c.type === "input_image") throw unsupported("input_image content", `${param}[${i}].content[${j}]`);
-      if (c.type !== "input_text" || typeof c.text !== "string") throw invalid("Content parts are `input_text`.", `${param}[${i}].content[${j}]`);
+      const at = `${param}[${i}].content[${j}]`;
+      if (!isObj(c)) throw invalid("Invalid content part.", at);
+      if (c.type === "input_image") {
+        images.push(inputImage(c, at));
+        return;
+      }
+      if (c.type !== "input_text" || typeof c.text !== "string") throw invalid("Content parts are `input_text` or `input_image`.", at);
       parts.push(c.text);
     });
   });
   const text = parts.join("\n\n");
-  if (!text.trim()) throw invalid("`input` must not be empty.", param);
+  if (!text.trim() && images.length === 0) throw invalid("`input` must not be empty.", param);
   if (text.length > MAX_INPUT_CHARS) throw invalid(`\`input\` is at most ${MAX_INPUT_CHARS} characters.`, param);
-  return text;
+  if (images.length > MAX_INPUT_IMAGES) throw invalid(`An input carries at most ${MAX_INPUT_IMAGES} images.`, param);
+  return { prompt: text, images };
 }
 
 /** A function result as the tool result camelRun gives the model. */
@@ -591,7 +695,7 @@ const PROVIDER_ERROR_CODES: Record<string, string> = {
   auth: "invalid_api_key",
 };
 
-export function turnFromRun(run: RunRecord, sessionId: string, agentId: string): Json {
+export function turnFromRun(run: RunRecord, sessionId: string, agentId: string, subagentId: string | null = null): Json {
   const status = TURN_STATUS[run.status] ?? "in_progress";
   return {
     id: run.id,
@@ -612,13 +716,20 @@ export function turnFromRun(run: RunRecord, sessionId: string, agentId: string):
             message: run.error.message,
           }
         : null,
-    subagent_id: null,
+    subagent_id: subagentId,
     usage: tokenUsage(run.usage),
   };
 }
 
 /** A turn known only from history (imported, or older than the runs camelRun keeps a record of): completed. */
-export function turnFromHistory(turnId: string, sessionId: string, agentId: string, createdMs: number, endedMs: number): Json {
+export function turnFromHistory(
+  turnId: string,
+  sessionId: string,
+  agentId: string,
+  createdMs: number,
+  endedMs: number,
+  subagentId: string | null = null,
+): Json {
   return {
     id: turnId,
     object: "agent.session.turn",
@@ -629,8 +740,183 @@ export function turnFromHistory(turnId: string, sessionId: string, agentId: stri
     started_at: nowSec(createdMs),
     completed_at: nowSec(endedMs),
     error: null,
-    subagent_id: null,
+    subagent_id: subagentId,
     usage: null,
+  };
+}
+
+// ---- Subagents and traces ----
+
+/** A row of the session agent's `children` table (`AgentDO.listChildAgents`): one child it delegated to. */
+export interface ChildAgentRow {
+  id: string;
+  childAgentId: string;
+  childAgentKey: string;
+  parentRunId: string | null;
+  status: string;
+  result: unknown;
+}
+
+/**
+ * A delegated child agent as an `agent.session.subagent`. Its id is the delegate tool's handle (`sub_…`, what the
+ * model names it by). camelRun keeps a child for the session's life, so it stays `active` (`closed_at: null`), as
+ * OpenAI's subagents do between turns. `instructions` is its first task; `opened_at` the time that task was written.
+ */
+export function renderSubagent(row: ChildAgentRow, sessionId: string, parentAgentId: string, first: { text: string; at: number }): Json {
+  return {
+    id: row.id,
+    object: "agent.session.subagent",
+    closed_at: null,
+    instructions: first.text ? outputText(first.text) : null,
+    name: row.childAgentKey || null,
+    opened_at: nowSec(first.at),
+    parent_agent_id: parentAgentId,
+    session_id: sessionId,
+    status: "active",
+  };
+}
+
+/** A delegated child's run as the trace shows it: its handle, and the run record (null when it is gone). */
+export interface TraceChild {
+  callId: string;
+  subagentId: string;
+  run: RunRecord | null;
+}
+
+type OtlpValue = { stringValue: string } | { intValue: string } | { boolValue: boolean };
+
+function attr(key: string, value: string | number | boolean | null | undefined): { key: string; value: OtlpValue } | null {
+  if (value === null || value === undefined || value === "") return null;
+  if (typeof value === "boolean") return { key, value: { boolValue: value } };
+  if (typeof value === "number") return { key, value: { intValue: String(Math.round(value)) } };
+  return { key, value: { stringValue: value } };
+}
+
+/** 64 bits of FNV-1a over `s` and a salt, as 16 hex characters: trace and span ids derived from camelRun ids. */
+function hex64(s: string, salt: number): string {
+  let h1 = (0x811c9dc5 ^ salt) >>> 0;
+  let h2 = (0x9747b28c ^ salt) >>> 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ ch, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ ch, 0x5bd1e995) >>> 0;
+  }
+  return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
+}
+
+const nanos = (ms: number) => `${Math.max(0, Math.round(ms))}000000`;
+
+/**
+ * One root turn's trace as OTLP JSON (an `ExportTraceServiceRequest`), built from what camelRun records: the run (the
+ * agent span), each model response in its history (a generation span, from the message before it to the response),
+ * each tool call (a tool span, from the call to its result) and, under a delegate call, the child's run (a subagent
+ * agent span). Attributes follow OpenTelemetry's GenAI conventions (`gen_ai.*`) plus `openai.agents.agent_type`
+ * (`root` or `subagent`). Only turns that ended are traced, as OpenAI publishes a trace once its turn ends.
+ */
+export function buildTrace(input: {
+  run: RunRecord;
+  history: HistoryMessage[];
+  sessionId: string;
+  agentId: string;
+  model: string;
+  children: TraceChild[];
+  functionNames: Set<string>;
+  mcpLabels: Set<string>;
+}): Json {
+  const { run } = input;
+  const traceId = hex64(run.id, 1) + hex64(run.id, 2);
+  const rootSpanId = hex64(`${run.id}:agent`, 3);
+  const end = run.endedAt ?? run.startedAt;
+  const status = (failed: boolean, message?: string) =>
+    failed ? { code: 2, ...(message ? { message: message.slice(0, 1000) } : {}) } : { code: 1 };
+  const span = (spanId: string, parent: string | null, name: string, startMs: number, endMs: number, attrs: Array<ReturnType<typeof attr>>, st: Json) => ({
+    traceId,
+    spanId,
+    ...(parent ? { parentSpanId: parent } : {}),
+    name,
+    kind: 1,
+    startTimeUnixNano: nanos(startMs),
+    endTimeUnixNano: nanos(Math.max(startMs, endMs)),
+    attributes: attrs.filter((a): a is NonNullable<typeof a> => a !== null),
+    status: st,
+  });
+  const usageAttrs = (u: Partial<RunUsage> | null | undefined) => [
+    attr("gen_ai.usage.input_tokens", u?.inputTokens ?? null),
+    attr("gen_ai.usage.output_tokens", u?.outputTokens ?? null),
+  ];
+  const spans: Json[] = [
+    span(rootSpanId, null, "agent", run.startedAt, end, [
+      attr("gen_ai.operation.name", "invoke_agent"),
+      attr("gen_ai.agent.id", input.agentId),
+      attr("gen_ai.conversation.id", input.sessionId),
+      attr("gen_ai.request.model", input.model),
+      attr("openai.agents.agent_type", "root"),
+      attr("openai.agents.turn_id", run.id),
+      ...usageAttrs(run.usage),
+    ], status(run.status !== "completed", run.error?.message ?? (run.status === "cancelled" ? "cancelled" : undefined))),
+  ];
+  const children = new Map(input.children.map((c) => [c.callId, c]));
+  const toolSpans = new Map<string, { id: string; start: number; name: string }>();
+  let prevAt = run.startedAt;
+  for (const m of input.history) {
+    if (m.runId !== run.id) continue;
+    const c = m.content ?? {};
+    if (m.role === "assistant") {
+      const u = (c as unknown as { usage?: { input?: number; output?: number } }).usage;
+      spans.push(span(hex64(`${run.id}:gen:${m.seq}`, 4), rootSpanId, "generation", prevAt, m.createdAt, [
+        attr("gen_ai.operation.name", "chat"),
+        attr("gen_ai.request.model", input.model),
+        attr("gen_ai.usage.input_tokens", u?.input ?? null),
+        attr("gen_ai.usage.output_tokens", u?.output ?? null),
+      ], status((c as unknown as { stopReason?: unknown }).stopReason === "error")));
+      for (const call of c.toolCalls ?? []) {
+        toolSpans.set(call.id, { id: hex64(`${run.id}:tool:${call.id}`, 5), start: m.createdAt, name: call.name });
+      }
+    } else if (m.role === "tool" && c.toolCallId) {
+      const t = toolSpans.get(c.toolCallId);
+      if (t) {
+        toolSpans.delete(c.toolCallId);
+        const sep = t.name.indexOf("__");
+        const kind = input.functionNames.has(t.name) ? "function" : sep > 0 && input.mcpLabels.has(t.name.slice(0, sep)) ? "mcp" : "builtin";
+        spans.push(span(t.id, rootSpanId, "tool", t.start, m.createdAt, [
+          attr("gen_ai.operation.name", "execute_tool"),
+          attr("gen_ai.tool.name", kind === "mcp" ? t.name.slice(sep + 2) : t.name),
+          attr("gen_ai.tool.call.id", c.toolCallId),
+          attr("gen_ai.tool.type", kind),
+          ...(kind === "mcp" ? [attr("mcp.server.label", t.name.slice(0, sep))] : []),
+        ], status(c.isError === true)));
+        const child = children.get(c.toolCallId);
+        if (child?.run) {
+          const r = child.run;
+          spans.push(span(hex64(`${run.id}:sub:${child.subagentId}:${r.id}`, 6), t.id, "agent", r.startedAt, r.endedAt ?? m.createdAt, [
+            attr("gen_ai.operation.name", "invoke_agent"),
+            attr("gen_ai.agent.id", child.subagentId),
+            attr("openai.agents.agent_type", "subagent"),
+            attr("openai.agents.turn_id", r.id),
+            ...usageAttrs(r.usage),
+          ], status(r.status !== "completed", r.error?.message)));
+        }
+      }
+    }
+    prevAt = m.createdAt;
+  }
+  // A call the run ended without answering (cancelled, failed): its span ends with the run.
+  for (const [callId, t] of toolSpans) {
+    spans.push(span(t.id, rootSpanId, "tool", t.start, end, [attr("gen_ai.operation.name", "execute_tool"), attr("gen_ai.tool.name", t.name), attr("gen_ai.tool.call.id", callId)], status(true, "no result")));
+  }
+  return {
+    id: run.id,
+    object: "agent.session.trace",
+    created_at: nowSec(run.startedAt),
+    session_id: input.sessionId,
+    otlp: {
+      resourceSpans: [
+        {
+          resource: { attributes: [attr("service.name", "camelrun"), attr("gen_ai.system", "camelrun")] },
+          scopeSpans: [{ scope: { name: "camelrun.openai-agents-compat" }, spans }],
+        },
+      ],
+    },
   };
 }
 
@@ -660,6 +946,10 @@ export interface HistoryMessage {
   role: string;
   content: {
     text?: string;
+    /** Run attachments (`StoredRunFile`): the images a user message carried. */
+    files?: Array<{ path?: string; commit?: string; contentType?: string }>;
+    /** Set by the routes: the `image_url` of each uploaded image (`UPLOAD_PATH_PREFIX`), read back from the workspace. */
+    imageUrls?: Record<string, string>;
     toolCalls?: Array<{ id: string; name: string; argumentsJson?: string; args?: Record<string, unknown> }>;
     toolCallId?: string;
     toolName?: string;
@@ -676,6 +966,45 @@ export interface BuiltItem {
   createdAt: number;
 }
 
+/** The repo path prefix of the images an `input_image` carried (routes.ts writes them on `UPLOAD_REF`). */
+export const UPLOAD_PATH_PREFIX = ".oai-uploads/";
+/** The session lineage ref that holds `input_image` uploads (the workspace branch is untouched). */
+export const UPLOAD_REF = "refs/oai/uploads";
+
+/** The camelRun delegate builtin's tools (`createCamelRunDelegateExtension`) and the OpenAI item each one becomes. */
+const DELEGATE_TOOLS: Record<string, string> = {
+  delegate: "create_subagent_call",
+  spawn_agent: "create_subagent_call",
+  send_message: "send_subagent_input_call",
+  wait_agent: "wait_for_subagents_call",
+};
+
+/** A delegate tool's JSON result (`textOutput` of the run record or child handle). */
+function delegateResult(text: string): Json | null {
+  try {
+    const v = JSON.parse(text) as unknown;
+    return isObj(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+function outputText(text: string): Json[] {
+  return [{ type: "output_text", text }];
+}
+
+export interface ItemBuilderOptions {
+  /** The id items name the session's root agent by (`agent_id`, `sender_agent_id`): the facade agent id. */
+  rootAgentId?: string;
+  /**
+   * The session runs with `multi_agent.enabled` (the `delegate` builtin): its delegate tool calls become
+   * `create_subagent_call`, `send_subagent_input_call`, `wait_for_subagents_call` and `agent_message` items.
+   */
+  delegation?: boolean;
+  /** A run folded into another (a steer or a batched message) → the turn it belongs to (default: itself). */
+  turnOf?: (runId: string) => string;
+}
+
 /**
  * Builds session items from camelRun history, one message at a time, so the event stream can use it incrementally.
  * Item ids are `item_<turn>_<n>`: the n-th item of its turn, the same whether built live or later from history.
@@ -684,18 +1013,31 @@ export class ItemBuilder {
   readonly items: BuiltItem[] = [];
   private readonly perTurn = new Map<string, number>();
   private readonly calls = new Map<string, BuiltItem>();
+  /** Delegate calls by call id: their tool name and arguments, for the items their results add. */
+  private readonly delegateCalls = new Map<string, { name: string; args: Json }>();
+  /** Child agent ids and keys → the subagent (handle) id the API shows. */
+  private readonly subagentIds = new Map<string, string>();
   private lastTurn: string | null = null;
 
   private readonly functionNames: Set<string>;
   private readonly mcpLabels: Set<string>;
+  private readonly rootAgentId: string;
+  private readonly delegation: boolean;
 
   /** A run folded into another (a steer or a batched message) → the turn it belongs to. */
   private readonly turnOf: (runId: string) => string;
 
-  constructor(functionNames: Set<string>, mcpLabels: Set<string>, turnOf: (runId: string) => string = (id) => id) {
+  constructor(functionNames: Set<string>, mcpLabels: Set<string>, opts: ItemBuilderOptions = {}) {
     this.functionNames = functionNames;
     this.mcpLabels = mcpLabels;
-    this.turnOf = turnOf;
+    this.rootAgentId = opts.rootAgentId ?? "root";
+    this.delegation = opts.delegation === true;
+    this.turnOf = opts.turnOf ?? ((id) => id);
+  }
+
+  private subagentId(ref: unknown): string {
+    const s = typeof ref === "string" ? ref : "";
+    return this.subagentIds.get(s) ?? s;
   }
 
   /** The id the next item of `turnId` will get (the event stream names a message before it is committed). */
@@ -726,9 +1068,8 @@ export class ItemBuilder {
     };
     const c = m.content ?? {};
     if (m.role === "user") {
-      if (typeof c.text === "string" && c.text) {
-        push({ type: "message", role: "user", content: [{ type: "input_text", text: c.text }], phase: null, status: "completed" });
-      }
+      const content = userContent(c);
+      if (content.length > 0) push({ type: "message", role: "user", content, phase: null, status: "completed" });
     } else if (m.role === "assistant") {
       const calls = c.toolCalls ?? [];
       if (typeof c.text === "string" && c.text.trim()) {
@@ -744,12 +1085,18 @@ export class ItemBuilder {
         const args = call.args ?? safeJson(call.argumentsJson);
         const built = push(this.callItem(call.id, call.name, args));
         this.calls.set(call.id, built);
+        if (this.isDelegate(call.name)) this.delegateCalls.set(call.id, { name: call.name, args: isObj(args) ? args : {} });
       }
     } else if (m.role === "tool" && c.toolCallId) {
       const call = this.calls.get(c.toolCallId);
       const text = typeof c.text === "string" ? c.text : "";
       const failed = c.isError === true;
-      if (call?.item.type === "function_call") {
+      const delegated = this.delegateCalls.get(c.toolCallId);
+      if (call && delegated) {
+        call.item.status = failed ? "failed" : "completed";
+        updated.push(call);
+        if (!failed) for (const item of this.delegateMessages(delegated.name, delegated.args, text)) push(item);
+      } else if (call?.item.type === "function_call") {
         call.item.status = "completed";
         updated.push(call);
         push({
@@ -778,9 +1125,59 @@ export class ItemBuilder {
     return { added, updated };
   }
 
+  private isDelegate(name: string): boolean {
+    return this.delegation && !this.functionNames.has(name) && DELEGATE_TOOLS[name] !== undefined;
+  }
+
+  /** The `agent_message` items a delegate tool's result stands for: the task sent, and the answer that came back. */
+  private delegateMessages(name: string, args: Json, text: string): Json[] {
+    const res = delegateResult(text);
+    if (!res) return [];
+    const root = this.rootAgentId;
+    const prompt = typeof args.prompt === "string" ? args.prompt : "";
+    const answer = typeof res.text === "string" ? res.text : "";
+    const msg = (sender: string, recipient: string, body: string): Json => ({
+      type: "agent_message",
+      content: outputText(body),
+      recipient_agent_id: recipient,
+      sender_agent_id: sender,
+    });
+    if (name === "delegate" || name === "spawn_agent") {
+      const sub = typeof res.id === "string" ? res.id : "";
+      if (!sub) return [];
+      for (const k of [res.childAgentId, res.childKey]) if (typeof k === "string" && k) this.subagentIds.set(k, sub);
+      const out = [msg(root, sub, prompt)];
+      // `delegate` waits for the child: its result carries the answer. `spawn_agent` returns at once (`wait_agent` reads it).
+      if (name === "delegate" && answer) out.push(msg(sub, root, answer));
+      return out;
+    }
+    const sub = this.subagentId(args.childId);
+    if (name === "send_message") return [msg(root, sub, prompt)];
+    return answer ? [msg(sub, root, answer)] : [];
+  }
+
   private callItem(callId: string, name: string, args: unknown): Json {
     if (this.functionNames.has(name)) {
       return { type: "function_call", call_id: callId, name, arguments: args ?? {}, status: "in_progress" };
+    }
+    if (this.isDelegate(name)) {
+      const a = isObj(args) ? args : {};
+      const root = this.rootAgentId;
+      const prompt = typeof a.prompt === "string" ? a.prompt : "";
+      if (name === "delegate" || name === "spawn_agent") {
+        return {
+          type: "create_subagent_call",
+          agent_id: root,
+          content: outputText(prompt),
+          model: typeof a.model === "string" ? a.model : null,
+          reasoning_effort: null,
+          status: "in_progress",
+        };
+      }
+      if (name === "send_message") {
+        return { type: "send_subagent_input_call", content: outputText(prompt), recipient_agent_id: this.subagentId(a.childId), sender_agent_id: root, status: "in_progress" };
+      }
+      return { type: "wait_for_subagents_call", recipient_agent_ids: [this.subagentId(a.childId)], sender_agent_id: root, status: "in_progress" };
     }
     if (name === "bash") {
       const command = isObj(args) && typeof args.command === "string" ? args.command : JSON.stringify(args ?? {});
@@ -797,6 +1194,28 @@ export class ItemBuilder {
     // A camelRun builtin (files, codemode, delegate, ...): shown as a call on the "camelrun" server.
     return { type: "mcp_call", server_label: "camelrun", name, arguments: args ?? {}, output: null, error: null, status: "in_progress" };
   }
+}
+
+/**
+ * A history user message → `input_text` and `input_image` parts. The line the runtime added to the prompt for each
+ * uploaded image ("Workspace attachment ...") is taken out again, and the image comes back as its `image_url`.
+ */
+function userContent(c: HistoryMessage["content"]): Json[] {
+  let text = typeof c.text === "string" ? c.text : "";
+  const urls = c.imageUrls ?? {};
+  const uploads = (c.files ?? [])
+    .map((f) => (typeof f.path === "string" && f.path.startsWith(UPLOAD_PATH_PREFIX) && urls[f.path] ? f.path : null))
+    .filter((p): p is string => p !== null);
+  if (uploads.length > 0) {
+    text = text
+      .split("\n")
+      .filter((line) => !uploads.some((p) => line.startsWith(`Workspace attachment ${JSON.stringify(p)} `)))
+      .join("\n")
+      .trim();
+  }
+  const out: Json[] = text ? [{ type: "input_text", text }] : [];
+  for (const p of uploads) out.push({ type: "input_image", image_url: urls[p] });
+  return out;
 }
 
 export function turnKey(turnId: string): string {

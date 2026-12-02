@@ -9,18 +9,25 @@
  * `/v2` routes (`internal`), so admission, billing, concurrency slots and validation stay in one place. Reads use the
  * Durable Object stubs of the tenant's own objects. Nothing returned here includes MCP credentials.
  */
+import { Buffer } from "node:buffer";
 import { Hono, type Context } from "hono";
 import { getAgentStub } from "../../agent-do.ts";
+import { CamelFsClient } from "../../camelfs.ts";
+import { modelImageInput } from "../../pi/models.ts";
 import { assertTenantScope, authenticateRequest, parseRequestCredentials } from "../../auth.ts";
 import { openSecret, randomId, sealSecret, vaultSecret } from "../../crypto.ts";
 import { getTenantStub } from "../../tenant-do.ts";
-import { extractApiError, type AgentUpsertInput, type AuthContext, type Env, type RunRecord } from "../../types.ts";
+import { extractApiError, type AgentUpsertInput, type AuthContext, type Env, type RunFile, type RunRecord } from "../../types.ts";
+import { attachImages, checkImage, fetchImageUrl, MAX_IMAGE_BYTES, type StoredImage } from "../anthropic/content.ts";
+import { CompatError } from "../anthropic/errors.ts";
 import type { DirectHandlers } from "../anthropic/routes.ts";
 import { errorResponse, invalid, notFound, OpenAICompatError, typeForStatus, unsupported } from "./errors.ts";
 import { importFromOpenAI } from "./importer.ts";
 import {
   applyConfig,
+  buildTrace,
   camelAgentBody,
+  camelModel,
   defaultConfig,
   environmentInfo,
   ItemBuilder,
@@ -28,7 +35,9 @@ import {
   normalizeHostedEnvironment,
   normalizeMetadata,
   pageOf,
-  promptFromInput,
+  parseEnvironmentFiles,
+  parseInput,
+  renderSubagent,
   requiredActions,
   requireModel,
   sumUsage,
@@ -37,12 +46,18 @@ import {
   toolResultAnswer,
   turnFromHistory,
   turnFromRun,
+  UPLOAD_PATH_PREFIX,
+  UPLOAD_REF,
   type AgentConfigShape,
+  type ChildAgentRow,
+  type EnvironmentFilePut,
   type EnvironmentResource,
   type HistoryMessage,
+  type InputImage,
   type Json,
   type McpSecrets,
   type PendingInput,
+  type TraceChild,
 } from "./mapping.ts";
 import { sessionEventStream, type StreamState } from "./stream.ts";
 
@@ -302,11 +317,114 @@ async function resolveEnvironment(ctx: Ctx, raw: unknown, param: string, prefetc
   if (env.type === "self_hosted") throw unsupported("self_hosted environments (camelRun runs tools in its own sandbox)", `${param}.type`);
   if (env.type !== "openai_hosted") throw invalid("`environment.type` must be none or openai_hosted.", `${param}.type`);
   if (typeof env.environment_id === "string") {
+    if (Array.isArray(env.files) && env.files.length > 0) {
+      throw unsupported("`files` alongside `environment_id` (pass inline files in an inline environment)", `${param}.files`);
+    }
     const stored = prefetched !== undefined ? prefetched : await docGet(ctx, KIND_ENV, env.environment_id);
     if (!stored) throw notFound("environment", env.environment_id);
     return stored.environment as EnvironmentResource;
   }
-  return normalizeHostedEnvironment(env, randomId("env", 12), param);
+  return normalizeHostedEnvironment(env, randomId("env", 12), param, { allowFiles: true });
+}
+
+/** The inline `environment.files` of a session create body, ready to write (none for `environment_id` or `none`). */
+function environmentFilePuts(body: Json): EnvironmentFilePut[] {
+  const env = body.environment as Json | undefined;
+  if (!env || env.type !== "openai_hosted" || typeof env.environment_id === "string") return [];
+  return parseEnvironmentFiles(env.files, "environment.files").puts;
+}
+
+/**
+ * Writes a new session's inline environment files into its workspace (the root of its camelRun repository, which
+ * the sandbox mounts at `/workspace`), as one commit on the workspace branch, before its first turn starts.
+ */
+async function writeEnvironmentFiles(ctx: Ctx, doc: SessionDoc, puts: EnvironmentFilePut[]): Promise<void> {
+  if (puts.length === 0) return;
+  const stub = stubOf(ctx, doc);
+  const repo = await stub.ensureAgentRepository();
+  const out = await new CamelFsClient(ctx.env, ctx.auth.tenantId).write(repo.lineage, {
+    ref: repo.branch,
+    holder: doc.camel.agentId,
+    author: "openai-compat",
+    message: `environment.files (${puts.length}) for session ${doc.id}`,
+    puts: puts.map((f) => ({ path: f.path, base64: f.base64 })),
+  });
+  await ctx.tenant.updateRepoCommit(repo.repoId, out.commit).catch(() => {});
+}
+
+// ---- Image input ----
+
+/** An `input_image` CompatError (Anthropic's image checks) → this facade's 400. */
+function imageError(err: unknown, param: string): never {
+  if (err instanceof CompatError) throw invalid(err.message, param);
+  throw err;
+}
+
+/**
+ * Reads and checks each `input_image` before anything is stored, as the Managed Agents facade does: a data URL is
+ * decoded, an https URL is fetched through the SSRF guard (15 s, at most 5 MB); the bytes must be a PNG, JPEG, GIF or
+ * WebP whose header matches its declared type, intact, at most 5 MB. A model that takes no images is a 400 first.
+ */
+async function readInputImages(ctx: Ctx, model: string, images: InputImage[], param: string): Promise<StoredImage[]> {
+  if (images.length === 0) return [];
+  const providers = await ctx.tenant.listProviders().catch(() => []);
+  const declared = Object.fromEntries(providers.map((p) => [p.provider, p.models]));
+  const accepts = modelImageInput(model, ctx.env, declared);
+  if (accepts === null) {
+    throw invalid(`The session's model (${model}) is not in camelRun's catalog, so whether it takes images is unknown; declare it in your provider's \`models\` with its \`input\`.`, param);
+  }
+  if (!accepts) throw invalid(`The session's model (${model}) does not accept image input; send text, or use a model that takes images.`, param);
+  const out: StoredImage[] = [];
+  for (const [i, img] of images.entries()) {
+    const where = `${param} image ${i}`;
+    try {
+      let bytes: Uint8Array;
+      if (img.type === "base64") {
+        if ((img.data.length * 3) / 4 > MAX_IMAGE_BYTES + 2) throw invalid(`${where}: image exceeds ${MAX_IMAGE_BYTES} bytes.`, param);
+        bytes = new Uint8Array(Buffer.from(img.data, "base64"));
+      } else {
+        bytes = await fetchImageUrl(img.url, ctx.env);
+      }
+      out.push({ fileId: randomId("img", 10), bytes, mimeType: checkImage(bytes, img.type === "base64" ? img.mediaType : null, where) });
+    } catch (err) {
+      imageError(err, param);
+    }
+  }
+  return out;
+}
+
+/** Writes checked images to the session lineage's upload ref (`UPLOAD_REF`; the workspace branch is untouched). */
+async function attachInputImages(ctx: Ctx, doc: SessionDoc, images: StoredImage[]): Promise<RunFile[]> {
+  if (images.length === 0) return [];
+  const repo = await stubOf(ctx, doc).ensureAgentRepository();
+  return attachImages(new CamelFsClient(ctx.env, ctx.auth.tenantId), repo, images, doc.id, {
+    ref: UPLOAD_REF,
+    pathPrefix: UPLOAD_PATH_PREFIX,
+    author: "openai-compat",
+    message: `input_image (${images.length}) for session ${doc.id}`,
+  });
+}
+
+/**
+ * Adds `content.imageUrls` to user messages that carried `input_image`s: each upload read back from the lineage at its
+ * commit, as the data URL the items show (OpenAI's items return `image_url`, which may be a data URL).
+ */
+async function withImageUrls(ctx: Ctx, messages: HistoryMessage[]): Promise<HistoryMessage[]> {
+  const cfs = new CamelFsClient(ctx.env, ctx.auth.tenantId);
+  for (const m of messages) {
+    if (m.role !== "user") continue;
+    const files = (m.content.files ?? []) as Array<{ path?: string; commit?: string; contentType?: string; lineage?: string; size?: number }>;
+    const uploads = files.filter((f) => typeof f.path === "string" && f.path.startsWith(UPLOAD_PATH_PREFIX) && f.lineage && f.commit);
+    if (uploads.length === 0) continue;
+    const urls: Record<string, string> = {};
+    for (const f of uploads) {
+      const read = await cfs.read(f.lineage!, { at: f.commit!, path: f.path!, ...(typeof f.size === "number" ? { limit: f.size + 1 } : {}) });
+      const b64 = read.base64 ?? (read.content !== null ? Buffer.from(read.content, "utf8").toString("base64") : null);
+      if (b64) urls[f.path!] = `data:${f.contentType ?? "application/octet-stream"};base64,${b64}`;
+    }
+    m.content = { ...m.content, imageUrls: urls };
+  }
+  return messages;
 }
 
 // ---- Sessions ----
@@ -413,19 +531,42 @@ export async function readAllHistory(ctx: Ctx, doc: SessionDoc): Promise<History
   return out;
 }
 
-async function sessionItems(ctx: Ctx, doc: SessionDoc, known?: StreamState): Promise<{ items: Json[]; history: HistoryMessage[] }> {
-  const [history, state] = await Promise.all([readAllHistory(ctx, doc), known ? Promise.resolve(known) : readState(ctx, doc)]);
+/** The item builder of a session: its function and MCP names, its root agent id, whether it delegates, its steers. */
+function itemBuilder(doc: SessionDoc, aliases: Map<string, string> = new Map()): ItemBuilder {
   const { functionNames, mcpLabels } = toolNameSets(doc.config.tools);
-  const aliases = turnAliases(state.runs, doc.steered);
-  const builder = new ItemBuilder(functionNames, mcpLabels, (id) => aliases.get(id) ?? id);
+  return new ItemBuilder(functionNames, mcpLabels, {
+    rootAgentId: doc.agent_id,
+    delegation: doc.config.multi_agent.enabled,
+    turnOf: (id) => aliases.get(id) ?? id,
+  });
+}
+
+async function sessionItems(ctx: Ctx, doc: SessionDoc, known?: StreamState): Promise<{ items: Json[]; history: HistoryMessage[] }> {
+  const [raw, state] = await Promise.all([readAllHistory(ctx, doc), known ? Promise.resolve(known) : readState(ctx, doc)]);
+  const history = await withImageUrls(ctx, raw);
+  const builder = itemBuilder(doc, turnAliases(state.runs, doc.steered));
   for (const m of history) builder.add(m);
   return { items: builder.items.map((b) => b.item), history };
 }
 
 async function sessionTurns(ctx: Ctx, doc: SessionDoc, state: StreamState, history: HistoryMessage[]): Promise<Json[]> {
+  return turnsOf(doc.id, doc.agent_id, state.runs, history, null, turnAliases(state.runs, doc.steered));
+}
+
+/**
+ * Turns from history and run records (`subagentId`: a subagent's own turns, named by it). A steer (`aliases`) joins
+ * its turn; it is not a turn of its own.
+ */
+function turnsOf(
+  sessionId: string,
+  agentId: string,
+  runs: RunRecord[],
+  history: HistoryMessage[],
+  subagentId: string | null,
+  aliases: Map<string, string>,
+): Json[] {
   const byId = new Map<string, Json>();
   const spans = new Map<string, { first: number; last: number }>();
-  const aliases = turnAliases(state.runs, doc.steered);
   for (const m of history) {
     if (!m.runId) continue;
     const turnId = aliases.get(m.runId) ?? m.runId;
@@ -434,13 +575,19 @@ async function sessionTurns(ctx: Ctx, doc: SessionDoc, state: StreamState, histo
     s.last = Math.max(s.last, m.createdAt);
     spans.set(turnId, s);
   }
-  for (const [id, s] of spans) byId.set(id, turnFromHistory(id, doc.id, doc.agent_id, s.first, s.last));
-  // A steer joins its turn; it is not a turn of its own.
-  for (const r of state.runs) if (!aliases.has(r.id)) byId.set(r.id, turnFromRun(r, doc.id, doc.agent_id));
+  for (const [id, s] of spans) byId.set(id, turnFromHistory(id, sessionId, agentId, s.first, s.last, subagentId));
+  for (const r of runs) if (!aliases.has(r.id)) byId.set(r.id, turnFromRun(r, sessionId, agentId, subagentId));
   return [...byId.values()].sort((a, b) => Number(a.created_at) - Number(b.created_at) || String(a.id).localeCompare(String(b.id)));
 }
 
-async function startTurn(ctx: Ctx, doc: SessionDoc, state: StreamState, prompt: string, idempotencyKey: string | undefined): Promise<RunRecord> {
+async function startTurn(
+  ctx: Ctx,
+  doc: SessionDoc,
+  state: StreamState,
+  prompt: string,
+  idempotencyKey: string | undefined,
+  files: RunFile[] = [],
+): Promise<RunRecord> {
   const consumed = consumedUsd(doc, state.runs);
   if (doc.spend_limit !== null && consumed >= doc.spend_limit) {
     throw invalid(`The session has reached its spend limit (${doc.spend_limit}).`, "spend_control", "session_budget_exceeded");
@@ -467,6 +614,7 @@ async function startTurn(ctx: Ctx, doc: SessionDoc, state: StreamState, prompt: 
     whileRunning: steer ? "steer" : "queue",
     ...(parked ? { supersedeInputs: false } : {}),
     ...(idempotencyKey ? { idempotencyKey } : {}),
+    ...(files.length > 0 ? { files } : {}),
     ...(!steer && format.type === "json_schema" ? { outputSchema: format.schema } : {}),
     ...(!steer && doc.spend_limit !== null ? { spendLimitUsd: Math.max(0, doc.spend_limit - consumed) } : {}),
   };
@@ -599,12 +747,13 @@ export async function createSessionDoc(
 
 function streamDeps(ctx: Ctx, doc: SessionDoc) {
   const stub = stubOf(ctx, doc);
-  const { functionNames, mcpLabels } = toolNameSets(doc.config.tools);
   return {
     sessionId: doc.id,
     facadeAgentId: doc.agent_id,
-    functionNames,
-    mcpLabels,
+    newBuilder: (turnOf: (runId: string) => string) => {
+      const { functionNames, mcpLabels } = toolNameSets(doc.config.tools);
+      return new ItemBuilder(functionNames, mcpLabels, { rootAgentId: doc.agent_id, delegation: doc.config.multi_agent.enabled, turnOf });
+    },
     connect: async () => {
       const res = await stub.fetch("https://agent.internal/ws", { headers: { Upgrade: "websocket" } });
       return res.status === 101 ? (res.webSocket ?? null) : null;
@@ -613,7 +762,7 @@ function streamDeps(ctx: Ctx, doc: SessionDoc) {
     steered: doc.steered ?? {},
     readHistory: async (opts: { after?: number; before?: number; limit: number }) => {
       const res = await stub.getHistory(opts);
-      return { messages: res.messages as unknown as HistoryMessage[] };
+      return { messages: await withImageUrls(ctx, res.messages as unknown as HistoryMessage[]) };
     },
     renderSession: (state: StreamState) => renderSession(doc, state),
     settle: (state: StreamState) => settleCosts(ctx, doc, state),
@@ -815,9 +964,9 @@ async function createSessionFast(c: C, internal: InternalFetch, direct: DirectHa
   if (!token?.startsWith("cr_live_")) return createSessionSlow(await context(c, internal), c);
   const input = await check(async () => {
     const body = await readBody(c);
-    const prompt = body.input !== undefined && body.input !== null ? promptFromInput(body.input, "input") : null;
-    if (body.stream === true && prompt === null) throw invalid("`stream: true` needs an `input`.", "input");
-    return { body, prompt };
+    const parsed = body.input !== undefined && body.input !== null ? parseInput(body.input, "input") : null;
+    if (body.stream === true && parsed === null) throw invalid("`stream: true` needs an `input`.", "input");
+    return { body, prompt: parsed?.prompt ?? null, images: parsed?.images ?? [] };
   });
   let creds: Awaited<ReturnType<typeof parseRequestCredentials>>;
   try {
@@ -869,12 +1018,18 @@ async function createSessionFast(c: C, internal: InternalFetch, direct: DirectHa
     ...(agentRef ? { agent: authorized.docs[0] ?? null } : {}),
     ...(envRef ? { environment: authorized.docs[agentRef ? 1 : 0] ?? null } : {}),
   });
+  const envFiles = environmentFilePuts(body);
+  // Images are read and checked before the session exists: a bad image leaves nothing behind.
+  const images = await readInputImages(ctx, camelModel(doc.config.model), input.value.images, "input");
+  // Files and images go into the session's repository, which exists once its agent does: the first turn then starts
+  // on its own, after them (not in the configuring call).
+  const deferFirstTurn = prompt !== null && (envFiles.length > 0 || images.length > 0);
   const camelAgentId = spare ?? freshAgentId;
   doc.camel.agentId = camelAgentId;
   const format = doc.config.text.format;
   const upsert = {
     ...camelAgentBody(doc.config, secrets, doc.environment as EnvironmentResource),
-    ...(prompt !== null
+    ...(prompt !== null && !deferFirstTurn
       ? {
           prompt,
           wait: false,
@@ -890,7 +1045,7 @@ async function createSessionFast(c: C, internal: InternalFetch, direct: DirectHa
       candidateAgentId: camelAgentId,
       compatPut: { namespace: ns(KIND_SESSION), id: doc.id, parent: doc.agent_id, doc, agentIdField: "camel.agentId" },
       mark: (step) => timing.mark(step),
-      ...(prompt !== null && doc.spend_limit !== null ? { initialRunSpendLimitUsd: doc.spend_limit } : {}),
+      ...(prompt !== null && !deferFirstTurn && doc.spend_limit !== null ? { initialRunSpendLimitUsd: doc.spend_limit } : {}),
     });
     doc.camel.agentId = out.body.id;
     run = out.body.run as RunRecord | undefined;
@@ -901,6 +1056,20 @@ async function createSessionFast(c: C, internal: InternalFetch, direct: DirectHa
     const api = extractApiError(err);
     if (api?.code === "agent_exists") throw new OpenAICompatError(409, "conflict_error", `Session '${doc.id}' already exists.`, "session_exists");
     throw err;
+  }
+  if (envFiles.length > 0 || deferFirstTurn) {
+    try {
+      await writeEnvironmentFiles(ctx, doc, envFiles);
+      if (deferFirstTurn) {
+        const files = await attachInputImages(ctx, doc, images);
+        run = await startTurn(ctx, doc, EMPTY_STATE, prompt!, idem, files);
+      }
+      timing.mark("files");
+    } catch (err) {
+      // As a first turn that cannot start: the session does not exist.
+      await removeSession(ctx, doc);
+      throw err;
+    }
   }
   const headers = { "Server-Timing": timing.header() };
   if (input.value.body.stream === true) {
@@ -919,13 +1088,31 @@ async function createSessionFast(c: C, internal: InternalFetch, direct: DirectHa
   return Response.json(renderSession(doc, state), { headers: { "Server-Timing": timing.header() } });
 }
 
+/** A session that failed to start: its camelRun agent and its document go. */
+async function removeSession(ctx: Ctx, doc: SessionDoc): Promise<void> {
+  await v2(ctx, "DELETE", `/v2/agents/${doc.camel.agentId}`).catch(() => {});
+  await ctx.tenant.compatDelete(ns(KIND_SESSION), doc.id).catch(() => false);
+}
+
 /** `POST /agents/sessions` for a credential that is not a tenant API key: the general path. */
 async function createSessionSlow(ctx: Ctx, c: C): Promise<Response> {
   const body = await readBody(c);
-  const prompt = body.input !== undefined && body.input !== null ? promptFromInput(body.input, "input") : null;
+  const parsed = body.input !== undefined && body.input !== null ? parseInput(body.input, "input") : null;
+  const prompt = parsed?.prompt ?? null;
   if (body.stream === true && prompt === null) throw invalid("`stream: true` needs an `input`.", "input");
   const idem = c.req.header("idempotency-key") ?? undefined;
+  const { doc: draft } = await buildSessionDoc(ctx, body);
+  const images = await readInputImages(ctx, camelModel(draft.config.model), parsed?.images ?? [], "input");
+  const envFiles = environmentFilePuts(body);
   const doc = await createSessionDoc(ctx, body);
+  let files: RunFile[] = [];
+  try {
+    await writeEnvironmentFiles(ctx, doc, envFiles);
+    files = await attachInputImages(ctx, doc, images);
+  } catch (err) {
+    await removeSession(ctx, doc);
+    throw err;
+  }
   if (body.stream === true) {
     return sessionEventStream(streamDeps(ctx, doc), {
       signal: c.req.raw.signal,
@@ -933,16 +1120,144 @@ async function createSessionSlow(ctx: Ctx, c: C): Promise<Response> {
       maxMs: STREAM_MAX_MS,
       prelude: async (state) => [{ type: "agent.session.created", session: renderSession(doc, state) }],
       start: async () => {
-        await startTurn(ctx, doc, await readState(ctx, doc), prompt!, idem);
+        await startTurn(ctx, doc, await readState(ctx, doc), prompt!, idem, files);
         await saveSession(ctx, doc);
       },
     });
   }
   if (prompt !== null) {
-    await startTurn(ctx, doc, await readState(ctx, doc), prompt, idem);
+    await startTurn(ctx, doc, await readState(ctx, doc), prompt, idem, files);
     await saveSession(ctx, doc);
   }
   return Response.json(renderSession(doc, await readState(ctx, doc)));
+}
+
+// ---- Subagents and traces ----
+
+/** The children the session's agent delegated to (its own `children` table: another session's are not reachable). */
+async function childRows(ctx: Ctx, doc: SessionDoc): Promise<ChildAgentRow[]> {
+  return (await stubOf(ctx, doc).listChildAgents()) as ChildAgentRow[];
+}
+
+async function loadSubagent(ctx: Ctx, doc: SessionDoc, subId: string): Promise<{ row: ChildAgentRow }> {
+  const row = (await childRows(ctx, doc)).find((r) => r.id === subId);
+  if (!row) throw notFound("subagent", subId);
+  return { row };
+}
+
+/**
+ * A child's first task and when it was given: its first history message (the delegated prompt). A child whose run
+ * never started has none; it shows the start of the run that delegated to it, and no instructions.
+ */
+async function childFirstTask(ctx: Ctx, doc: SessionDoc, row: ChildAgentRow, state?: StreamState): Promise<{ text: string; at: number }> {
+  const res = await getAgentStub(ctx.env, row.childAgentId).getHistory({ after: 0, limit: 1 });
+  const first = (res.messages as unknown as HistoryMessage[])[0];
+  if (first && first.role === "user") return { text: typeof first.content.text === "string" ? first.content.text : "", at: first.createdAt };
+  const runs = (state ?? (await readState(ctx, doc))).runs;
+  const parent = runs.find((r) => r.id === row.parentRunId);
+  return { text: "", at: parent?.startedAt ?? doc.created_at };
+}
+
+async function listSubagents(ctx: Ctx, doc: SessionDoc): Promise<Json[]> {
+  const rows = await childRows(ctx, doc);
+  if (rows.length === 0) return [];
+  const state = await readState(ctx, doc);
+  return Promise.all(rows.map(async (row) => renderSubagent(row, doc.id, doc.agent_id, await childFirstTask(ctx, doc, row, state))));
+}
+
+async function childHistory(ctx: Ctx, row: ChildAgentRow): Promise<HistoryMessage[]> {
+  const stub = getAgentStub(ctx.env, row.childAgentId);
+  const out: HistoryMessage[] = [];
+  let after = 0;
+  for (let page = 0; page < 200; page++) {
+    const res = await stub.getHistory({ after, limit: 500 });
+    for (const m of res.messages) out.push(m as unknown as HistoryMessage);
+    if (res.messages.length < 500 || res.nextAfter <= after) break;
+    after = res.nextAfter;
+  }
+  return out;
+}
+
+/** A subagent's own items: its history, as the session's items are built (its tools are camelRun builtins). */
+async function subagentItems(ctx: Ctx, row: ChildAgentRow): Promise<Json[]> {
+  const stub = getAgentStub(ctx.env, row.childAgentId);
+  const [runState, history] = await Promise.all([stub.getRunState(), childHistory(ctx, row)]);
+  // A message steered into a child's running turn (`send_message` with `steer`) belongs to that turn.
+  const aliases = turnAliases(runState.runs as RunRecord[]);
+  const builder = new ItemBuilder(new Set(), new Set(), { rootAgentId: row.id, turnOf: (id) => aliases.get(id) ?? id });
+  for (const m of history) builder.add(m);
+  return builder.items.map((b) => b.item);
+}
+
+async function subagentTurns(ctx: Ctx, doc: SessionDoc, row: ChildAgentRow): Promise<Json[]> {
+  const stub = getAgentStub(ctx.env, row.childAgentId);
+  const [runState, history] = await Promise.all([stub.getRunState(), childHistory(ctx, row)]);
+  return turnsOf(doc.id, row.id, runState.runs as RunRecord[], history, row.id, turnAliases(runState.runs as RunRecord[]));
+}
+
+/**
+ * One trace per root turn that ended (camelRun's recent-run window), oldest first: OTLP JSON built from the run, its
+ * history and the runs of the children its delegate calls started (`buildTrace`).
+ */
+async function sessionTraces(ctx: Ctx, doc: SessionDoc): Promise<Json[]> {
+  const stub = stubOf(ctx, doc);
+  const [state, history, rows] = await Promise.all([
+    readState(ctx, doc),
+    (async () => {
+      const out: HistoryMessage[] = [];
+      let after = 0;
+      for (let page = 0; page < 200; page++) {
+        const res = await stub.getHistory({ after, limit: 500, usage: true });
+        for (const m of res.messages) out.push(m as unknown as HistoryMessage);
+        if (res.messages.length < 500 || res.nextAfter <= after) break;
+        after = res.nextAfter;
+      }
+      return out;
+    })(),
+    doc.config.multi_agent.enabled ? childRows(ctx, doc) : Promise.resolve([] as ChildAgentRow[]),
+  ]);
+  const { functionNames, mcpLabels } = toolNameSets(doc.config.tools);
+  const known = new Map(rows.map((r) => [r.id, r]));
+  // Delegate results name the child (`id`) and its run (`runId`); only children in this agent's table are followed.
+  const delegated = new Map<string, { sub: ChildAgentRow; runId: string }>();
+  if (known.size > 0) {
+    const byRef = (ref: unknown) =>
+      typeof ref === "string" ? (known.get(ref) ?? rows.find((r) => r.childAgentId === ref || r.childAgentKey === ref)) : undefined;
+    const callArgs = new Map<string, Record<string, unknown>>();
+    for (const m of history) {
+      if (m.role === "assistant") for (const call of m.content.toolCalls ?? []) callArgs.set(call.id, call.args ?? {});
+      if (m.role !== "tool" || !m.content.toolCallId || m.content.isError === true) continue;
+      const name = String(m.content.toolName);
+      if (name !== "delegate" && name !== "wait_agent") continue;
+      let res: { id?: unknown; runId?: unknown };
+      try {
+        res = JSON.parse(String(m.content.text ?? "")) as { id?: unknown; runId?: unknown };
+      } catch {
+        continue;
+      }
+      // `delegate` answers with the child's handle and run; `wait_agent` with the run record of the child it named.
+      const sub = name === "delegate" ? byRef(res.id) : byRef(callArgs.get(m.content.toolCallId)?.childId);
+      const runId = name === "delegate" ? res.runId : res.id;
+      if (sub && typeof runId === "string") delegated.set(m.content.toolCallId, { sub, runId });
+    }
+  }
+  // A steering run is folded into its turn: no trace of its own, and its messages are in its turn's trace.
+  const aliases = turnAliases(state.runs, doc.steered);
+  const folded = history.map((m) => (m.runId && aliases.has(m.runId) ? { ...m, runId: aliases.get(m.runId)! } : m));
+  const ended = state.runs.filter((r) => (r.status === "completed" || r.status === "failed" || r.status === "cancelled") && !aliases.has(r.id));
+  const out: Json[] = [];
+  for (const run of ended) {
+    const children: TraceChild[] = [];
+    for (const m of folded) {
+      if (m.runId !== run.id || m.role !== "tool" || !m.content.toolCallId) continue;
+      const d = delegated.get(m.content.toolCallId);
+      if (!d) continue;
+      const childRun = await getAgentStub(ctx.env, d.sub.childAgentId).getRun(d.runId).catch(() => null);
+      children.push({ callId: m.content.toolCallId, subagentId: d.sub.id, run: childRun as RunRecord | null });
+    }
+    out.push(buildTrace({ run, history: folded, sessionId: doc.id, agentId: doc.agent_id, model: doc.config.model, children, functionNames, mcpLabels }));
+  }
+  return out.sort((a, b) => Number(a.created_at) - Number(b.created_at) || String(a.id).localeCompare(String(b.id)));
 }
 
 // ---- The app ----
@@ -975,6 +1290,12 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
     if (Array.isArray(body.vault_ids) && body.vault_ids.length > 0) throw unsupported("Vaults (vault_ids)", "vault_ids");
     const env = body.environment as Json | undefined;
     if (!env || env.type !== "openai_hosted") throw invalid("`environment.type` must be openai_hosted.", "environment.type");
+    if (Array.isArray(env.files) && env.files.length > 0) {
+      throw unsupported(
+        "`files` on a stored environment (camelRun writes inline files into one session's workspace: pass them in the session's inline `environment`)",
+        "environment.files",
+      );
+    }
     const resource = normalizeHostedEnvironment(env, randomId("env", 12), "environment");
     await docPut(ctx, KIND_ENV, String(resource.id), { environment: resource });
     return json(environmentInfo(resource));
@@ -1095,8 +1416,9 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
       if (!ev || typeof ev !== "object") throw invalid("Each event is an object.", param);
       switch (ev.type) {
         case "agent.session.input.message": {
-          const prompt = promptFromInput(ev.input, `${param}.input`);
-          await startTurn(ctx, doc, state, prompt, idem ? (events.length > 1 ? `${idem}:${index}` : idem) : undefined);
+          const { prompt, images } = parseInput(ev.input, `${param}.input`);
+          const files = await attachInputImages(ctx, doc, await readInputImages(ctx, camelModel(doc.config.model), images, `${param}.input`));
+          await startTurn(ctx, doc, state, prompt, idem ? (events.length > 1 ? `${idem}:${index}` : idem) : undefined, files);
           state = await readState(ctx, doc);
           break;
         }
@@ -1207,22 +1529,53 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
     return json({ id: art.id, deleted: true, object: "agent.session.artifact.deleted" });
   }));
 
-  // -- Traces and subagents: camelRun keeps neither for a session; lists are empty. --
+  // -- Subagents (the children the session agent delegated to) and traces (one per ended root turn) --
   app.get("/agents/sessions/:id/traces", h(async (ctx, c) => {
-    await loadSession(ctx, param(c, "id"));
-    return json(listOf([], false));
+    const q = listQuery(c);
+    const doc = await loadSession(ctx, param(c, "id"));
+    return json(pageOf(await sessionTraces(ctx, doc), q));
   }));
   app.get("/agents/sessions/:id/subagents", h(async (ctx, c) => {
-    await loadSession(ctx, param(c, "id"));
-    return json(listOf([], false));
+    const q = listQuery(c);
+    const doc = await loadSession(ctx, param(c, "id"));
+    return json(pageOf(await listSubagents(ctx, doc), q));
   }));
   app.get("/agents/sessions/:id/subagents/:subId", h(async (ctx, c) => {
-    await loadSession(ctx, param(c, "id"));
-    throw notFound("subagent", param(c, "subId"));
+    const doc = await loadSession(ctx, param(c, "id"));
+    const { row } = await loadSubagent(ctx, doc, param(c, "subId"));
+    return json(renderSubagent(row, doc.id, doc.agent_id, await childFirstTask(ctx, doc, row)));
+  }));
+  app.get("/agents/sessions/:id/subagents/:subId/items", h(async (ctx, c) => {
+    const q = listQuery(c);
+    const doc = await loadSession(ctx, param(c, "id"));
+    const sub = await loadSubagent(ctx, doc, param(c, "subId"));
+    return json(pageOf(await subagentItems(ctx, sub.row), q));
+  }));
+  app.get("/agents/sessions/:id/subagents/:subId/turns", h(async (ctx, c) => {
+    const q = listQuery(c);
+    const doc = await loadSession(ctx, param(c, "id"));
+    const sub = await loadSubagent(ctx, doc, param(c, "subId"));
+    return json(pageOf(await subagentTurns(ctx, doc, sub.row), q));
+  }));
+  app.get("/agents/sessions/:id/subagents/:subId/turns/:turnId", h(async (ctx, c) => {
+    const doc = await loadSession(ctx, param(c, "id"));
+    const sub = await loadSubagent(ctx, doc, param(c, "subId"));
+    const turn = (await subagentTurns(ctx, doc, sub.row)).find((t) => t.id === param(c, "turnId"));
+    if (!turn) throw notFound("turn", param(c, "turnId"));
+    return json(turn);
+  }));
+  app.get("/agents/sessions/:id/subagents/:subId/turns/:turnId/items", h(async (ctx, c) => {
+    const q = listQuery(c);
+    const doc = await loadSession(ctx, param(c, "id"));
+    const sub = await loadSubagent(ctx, doc, param(c, "subId"));
+    const turnId = param(c, "turnId");
+    const items = (await subagentItems(ctx, sub.row)).filter((i) => i.turn_id === turnId);
+    if (items.length === 0 && !(await subagentTurns(ctx, doc, sub.row)).some((t) => t.id === turnId)) throw notFound("turn", turnId);
+    return json(pageOf(items, q));
   }));
   app.all("/agents/sessions/:id/subagents/:subId/*", h(async (ctx, c) => {
     await loadSession(ctx, param(c, "id"));
-    throw notFound("subagent", param(c, "subId"));
+    throw new OpenAICompatError(404, "invalid_request_error", `Unknown route: ${c.req.method} ${new URL(c.req.url).pathname}.`, "unknown_url");
   }));
 
   // -- Automations --
