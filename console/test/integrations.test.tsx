@@ -1046,6 +1046,10 @@ describe("webhooks", () => {
     expect(row.getByText("Ready").getAttribute("data-slot")).toBe("status-text");
     expect(lastDeliveryText(element)).toBe("Delivered · 4m ago");
     expect(row.queryByText("Failed")).toBeNull();
+    // Phones have no Last delivery column: the name's second line says it, before the events.
+    const meta = element.querySelector<HTMLElement>("[data-slot=table-meta].sm\\:hidden")!.cloneNode(true) as HTMLElement;
+    meta.querySelectorAll(".sr-only").forEach(node => node.remove());
+    expect(meta.textContent).toMatch(/^Delivered 4m ago · /);
   });
 
   it("puts a failing webhook first, with a Failed badge, the problem in words, and how long it has failed", async () => {

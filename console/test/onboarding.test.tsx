@@ -380,6 +380,18 @@ describe("Get started page", () => {
     }
   });
 
+  it("says out of credit in step 3 too, above its waiting line, since the code's run can't go through", () => {
+    renderGetStarted("/console/start?start=code", { balanceUsd: 0 });
+
+    const note = screen.getByText(
+      (_, element) => element?.tagName === "P"
+        && element.textContent === "You're out of credit. Add credit or use your own model key to run models.",
+    );
+    expect(note.compareDocumentPosition(screen.getByText("Waiting for a run from your code…")) & Node.DOCUMENT_POSITION_FOLLOWING)
+      .toBeTruthy();
+    expect(screen.getAllByRole("link", { name: "Add credit" })).toHaveLength(1);
+  });
+
   it("turns Send and the suggestions off at $0, with the credit note as the reason", () => {
     const fetchMock = vi.fn(async () => json({}));
     vi.stubGlobal("fetch", fetchMock);
@@ -398,7 +410,11 @@ describe("Get started page", () => {
     // Step 1's note is the one place that says it.
     expect(screen.getAllByRole("link", { name: "Add credit" })).toHaveLength(1);
 
+    // The composer is off too, and says what would turn it on.
     const box = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
+    expect(box.disabled).toBe(true);
+    expect(box.placeholder).toBe("Add credit to send a message");
+    expect(box.getAttribute("aria-describedby")).toBe(note.id);
     fireEvent.change(box, { target: { value: "Hello?" } });
     const send = screen.getByRole<HTMLButtonElement>("button", { name: "Send" });
     expect(send.disabled).toBe(true);
@@ -491,7 +507,7 @@ describe("Get started page", () => {
     fireEvent.click(screen.getByRole("button", { name: firstMessage }));
 
     expect(await screen.findByText("agent", { selector: "strong" })).toBeTruthy();
-    expect(container.textContent).toContain("This reply cost $0.0021 from your $5.00 credit.");
+    expect(container.textContent).toContain("This reply cost $0.0021. $5.00 of credit left.");
     expect(screen.getByRole("button", { name: "What did I just ask you?" })).toBeTruthy();
     expect(screen.getByText("Agents remember. Try a follow-up.")).toBeTruthy();
     expect(reload).toHaveBeenCalled();
@@ -551,15 +567,23 @@ describe("Get started page", () => {
     expect(screen.getByRole("button", { name: /^Call your agent from code/, expanded: true })).toBeTruthy();
   });
 
-  it("says, under the code, how to skip the wait and that there are SDKs", () => {
+  it("keeps not waiting under a closed Advanced, and names each language's SDK under its code", async () => {
     renderGetStarted("/console/start?start=code");
 
-    const asyncLine = screen.getByText((_, element) => element?.tagName === "LI"
-      && element.textContent === "With \"wait\": false the call returns at once, and the reply comes by webhook or when you read the run.");
+    const line = "With \"wait\": false the call returns at once, and the reply comes by webhook or when you read the run.";
+    const isLine = (_: string, element: Element | null) => element?.tagName === "P" && element.textContent === line;
+    expect(screen.queryByText(isLine)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Advanced · not waiting for the reply" }));
+    const asyncLine = await screen.findByText(isLine);
     expect(within(asyncLine).getByRole("link", { name: "webhook" }).getAttribute("href")).toBe("/console/integrations/webhooks");
-    const sdkLine = screen.getByText((_, element) => element?.tagName === "LI" && !!element.textContent?.startsWith("There are SDKs too"));
-    expect(sdkLine.textContent).toContain("npm install @camelai/run@^2 and pip install camelai-run. This code doesn't need them.");
-    expect(within(sdkLine).getByRole("link", { name: /^Quickstart docs\b/ }).getAttribute("href")).toBe("https://camelai.com/docs/camelrun/quickstart");
+
+    const sdkLine = () => screen.getByText((_, element) => element?.tagName === "P" && !!element.textContent?.startsWith("There's an SDK too"));
+    expect(screen.queryByText(/There's an SDK too/)).toBeNull();
+    fireEvent.click(screen.getByRole("tab", { name: "TypeScript" }));
+    expect(sdkLine().textContent).toContain("There's an SDK too: npm install @camelai/run@^2.");
+    expect(within(sdkLine()).getByRole("link", { name: /^Quickstart docs\b/ }).getAttribute("href")).toBe("https://camelai.com/docs/camelrun/quickstart");
+    fireEvent.click(screen.getByRole("tab", { name: "Python" }));
+    expect(sdkLine().textContent).toContain("There's an SDK too: pip install camelai-run.");
     // The snippets themselves stay dependency-free.
     for (const code of Object.values(snippets(location.origin))) {
       expect(JSON.stringify(code)).not.toMatch(/@camelai\/run|camelai_run|camelai-run/);
@@ -635,7 +659,7 @@ describe("Get started page", () => {
     const next = within(screen.getByRole("region", { name: "Next" }));
     // Built-ins are turned on in the agent's own Settings; MCP servers and your own API come from code.
     expect(next.getByRole("link", { name: "Give it tools" }).getAttribute("href")).toBe(`/console/agents/${firstAgent.id}/settings`);
-    expect(next.getByText(": built-ins like web search in its Settings; MCP servers and your own API from your code")).toBeTruthy();
+    expect(next.getByText(": web search and other built-ins in its Settings, or your own API and MCP servers from code")).toBeTruthy();
     expect(next.getByRole("link", { name: /^Tools docs\b/ }).getAttribute("href")).toBe("https://camelai.com/docs/camelrun/tools");
     expect(next.queryByRole("link", { name: /definitions/i })).toBeNull();
     expect(next.getByRole("link", { name: "Connect Telegram, Slack or email" }).getAttribute("href")).toBe("/console/integrations/channels");
@@ -672,7 +696,7 @@ describe("Get started page", () => {
 
     expect(screen.getByText("YOU'RE SET UP")).toBeTruthy();
     expect(screen.getByRole("heading", { level: 1, name: "Every step is done" })).toBeTruthy();
-    expect(screen.getByText("Open any of them to go through it again.")).toBeTruthy();
+    expect(screen.getByText("Open a step to go through it again.")).toBeTruthy();
     expect(screen.queryByText("Run your first agent")).toBeNull();
     expect(screen.queryByText(/^GET STARTED/)).toBeNull();
     expect(screen.queryByRole("status")).toBeNull();

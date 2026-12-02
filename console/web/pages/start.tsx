@@ -131,7 +131,7 @@ export function GetStartedPage({ billing, onboarding, reloadBilling }: {
         : fromCode
           ? <>Your code ran <span className="font-mono">{agent.key}</span>.</>
           : <>Your agents have run, most recently <span className="font-mono">{agent.key}</span>.</>,
-      body: <CallFromCode apiKey={apiKey} hasKeys={tokenCount > 0} done={done.code} agent={agent} fromCode={fromCode} />,
+      body: <CallFromCode apiKey={apiKey} hasKeys={tokenCount > 0} done={done.code} agent={agent} fromCode={fromCode} billing={billing} />,
     },
   ];
 
@@ -140,7 +140,7 @@ export function GetStartedPage({ billing, onboarding, reloadBilling }: {
       {finished ? (
         // CamelCool has no apostrophe of its own, so "You're set up" is the eyebrow, as on "Your agent is live".
         <SetupBand eyebrow="YOU'RE SET UP" title="Every step is done">
-          Open any of them to go through it again.
+          Open a step to go through it again.
         </SetupBand>
       ) : (
         <SetupBand eyebrow={index ? `GET STARTED · STEP ${index} OF 3` : "GET STARTED"} title="Run your first agent">
@@ -236,7 +236,7 @@ function StepHeading({ n, title, line, state }: { n: number; title: string; line
 const next = (agent?: AgentSummary): { title: string; text: string; to: string; docs?: DocsPage }[] => [
   {
     title: "Give it tools",
-    text: "built-ins like web search in its Settings; MCP servers and your own API from your code",
+    text: "web search and other built-ins in its Settings, or your own API and MCP servers from code",
     to: agent ? `agents/${agent.id}/settings` : "agents",
     docs: "tools",
   },

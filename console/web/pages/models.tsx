@@ -114,7 +114,7 @@ function AccessCell({ access, onAddKey }: { access: Access; onAddKey: () => void
 
 /**
  * A searchable list of providers in a popover: type to filter, arrows to move, Enter to choose. A provider with two
- * kinds of key says which each is ("OpenAI · API key", "ChatGPT plan · Codex models").
+ * kinds of key says which each is ("OpenAI · API key", "ChatGPT plan · access token").
  */
 function ProviderPicker({ id, value, onChange, configured, invalid }: {
   id: string;
@@ -620,9 +620,9 @@ function ModelList({ models, own, keySet, onAddKey }: {
             <TableHeader className="hidden sm:table-header-group">
               <TableRow className="hover:bg-transparent">
                 <TableHead>Model</TableHead>
-                <TableHead numeric className="w-28">Max output</TableHead>
+                <TableHead numeric className="hidden w-24 lg:table-cell">Max output</TableHead>
                 <TableHead numeric className="w-36">Per 1M tokens</TableHead>
-                <TableHead className="w-56">
+                <TableHead className="w-44">
                   <span className="inline-flex items-center gap-1">
                     Access
                     <InfoTip label="About access" docs="models-and-keys">
@@ -651,6 +651,8 @@ function ModelList({ models, own, keySet, onAddKey }: {
                       </div>
                       <TableMeta>
                         {[providerName(model.provider), model.reasoning && "Reasoning", model.input.includes("image") && "Reads images"].filter(Boolean).join(" · ")}
+                        {/* Below 1024px the Max output column gives its width to the id, and says it here. */}
+                        {model.maxTokens ? <span className="lg:hidden"> · {formatTokens(model.maxTokens)} max output</span> : null}
                       </TableMeta>
                       <div className="text-[13px]/[18px] sm:hidden">
                         {model.cost && (
@@ -661,7 +663,7 @@ function ModelList({ models, own, keySet, onAddKey }: {
                         <AccessCell access={access} onAddKey={() => onAddKey(model.provider)} />
                       </div>
                     </TableCell>
-                    <TableCell numeric className="text-muted-foreground hidden font-mono text-xs sm:table-cell">
+                    <TableCell numeric className="text-muted-foreground hidden font-mono text-xs lg:table-cell">
                       {model.maxTokens ? formatTokens(model.maxTokens) : <EmptyCell className="font-sans" />}
                     </TableCell>
                     <TableCell numeric className="hidden font-mono text-xs sm:table-cell"><PriceCell model={model} /></TableCell>

@@ -150,7 +150,7 @@ describe("API key settings", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Actions for ci-pr-reviewer" }));
     fireEvent.click(await screen.findByRole("menuitem", { name: /^Rotate key/ }));
 
-    const dialog = within(await screen.findByRole("dialog", { name: "New API key" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Rotate ci-pr-reviewer" }));
     expect(dialog.getByRole<HTMLInputElement>("textbox", { name: "Name" }).value).toBe("ci-pr-reviewer (new)");
     expect(dialog.getByRole("radio", { name: /^Limited/, checked: true })).toBeTruthy();
     expect(dialog.getByRole("checkbox", { name: /^Manage agents/, checked: true })).toBeTruthy();
@@ -187,7 +187,7 @@ describe("API key settings", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: "Actions for Backend" }));
     fireEvent.click(await screen.findByRole("menuitem", { name: /^Rotate key/ }));
-    const dialog = within(await screen.findByRole("dialog", { name: "New API key" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "Rotate Backend" }));
     expect(dialog.getByRole("radio", { name: /^Full access/, checked: true })).toBeTruthy();
     fireEvent.click(dialog.getByRole("button", { name: "Create key" }));
 

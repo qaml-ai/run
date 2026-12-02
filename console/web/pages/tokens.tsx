@@ -218,7 +218,7 @@ function CreateKeyDialog({ rotating, onClose, onCreated, onRevoke }: {
         ) : (
           <form onSubmit={create} noValidate className="grid gap-5">
             <DialogHeader>
-              <DialogTitle>New API key</DialogTitle>
+              <DialogTitle>{rotating ? `Rotate ${rotating.name}` : "New API key"}</DialogTitle>
               <DialogDescription>
                 {rotating
                   ? `It starts with the same access as ${rotating.name}. You'll see the key once, then you can revoke the old one.`
@@ -416,14 +416,15 @@ export function TokensPage(_props: { tenant?: string }) {
     <>
       <PageHeader
         title="API keys"
+        // Two plain sentences: there's no test mode (every key is cr_live_, the API has no test keys, and a key's runs
+        // spend real credit), and what a browser or app uses instead (PUT /v2/agents/:key returns the agent's token).
         info={<>
-          <p>Send a key as <code>Bearer cr_live_…</code> in each request's <code>Authorization</code> header. Keep keys on your server, never in a browser or phone app.</p>
-          <p>An app uses an agent token (<code>agt_tok_…</code>) instead. Your server gets one back when it creates an agent (<code>PUT /v2/agents/:key</code>), and it reaches only that agent.</p>
+          <p>{NO_TEST_MODE}</p>
+          <p>A browser or phone app uses an agent token (<code>agt_tok_…</code>) instead: your server gets one when it creates an agent, and it reaches only that agent.</p>
         </>}
         docs="authentication"
-        // The first-key panel says what a key is; the sentence would say it twice. Both say there's no test mode: every
-        // key is cr_live_ (the API has no test keys), and a key's runs spend real credit.
-        description={empty ? undefined : `Your server sends a key with every request. ${NO_TEST_MODE}`}
+        // The first-key panel says what a key is; the sentence would say it twice.
+        description={empty ? undefined : "Your server sends a key with every request. Keep it there, never in a browser or app."}
       />
       <ErrorAlert error={tokensRes.error ?? error} />
       {!tokens ? (

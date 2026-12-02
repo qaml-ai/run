@@ -156,8 +156,13 @@ export function redirectFor(path: string, search: string): string | undefined {
 
 /** The browser tab's title: the page's place, then camelRun ("API keys · Settings · camelRun"). */
 export function documentTitle(path: string, home = false, name?: string) {
-  return [name, home ? "Get started" : routeFor(path).title, "camelRun"].filter(Boolean).join(" · ");
+  const route = routeFor(path);
+  // A named page's tab leads, so its browser tabs tell apart: "Runs · support-triage · Agents · camelRun".
+  const tab = name && route.tab ? TAB_TITLES[route.tab] : undefined;
+  return [tab, name, home ? "Get started" : route.title, "camelRun"].filter(Boolean).join(" · ");
 }
+
+const TAB_TITLES: Record<string, string> = { runs: "Runs", files: "Files", schedules: "Schedules", settings: "Settings", history: "History" };
 
 export const PageNameContext = createContext<((name?: string) => void) | undefined>(undefined);
 
