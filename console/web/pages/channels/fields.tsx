@@ -159,7 +159,7 @@ export function AccessField({ kind, value, onChange, error, idPrefix, created, d
 
 export function ScopeField({ kind, value, onChange, id }: { kind: Kind; value: ChannelScope; onChange: (scope: ChannelScope) => void; id: string }) {
   const scopes = CHANNEL_SCOPES[kind].includes(value) ? CHANNEL_SCOPES[kind] : [...CHANNEL_SCOPES[kind], value];
-  const items = scopes.map(scope => ({ value: scope, label: scopeLabel(scope) }));
+  const items = scopes.map(scope => ({ value: scope, label: scopeLabel(scope, kind) }));
   return (
     <Field
       id={id}

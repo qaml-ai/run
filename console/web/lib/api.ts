@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 /** Base prefix proxied by camelrun-v2-ingress to camelrun-v2-prod (/v2/*) using the HttpOnly console session cookie. */
 export const V2_API_BASE = "/console/v2";
@@ -77,12 +77,22 @@ export function useApi<T>(path: string | undefined, intervalMs?: number) {
   const [data, setData] = useState<T>();
   const [error, setError] = useState<ApiError>();
   const [loading, setLoading] = useState(!!path);
+  // Reads can land out of order (a poll that started before a save, then the save's own reload): a read that started
+  // before the last one applied is dropped, so an older answer never replaces a newer one.
+  const started = useRef(0);
+  const applied = useRef(0);
   const reload = useCallback(async () => {
     if (!path) return;
+    const mine = ++started.current;
     try {
-      setData(await api<T>(path));
+      const value = await api<T>(path);
+      if (mine < applied.current) return;
+      applied.current = mine;
+      setData(value);
       setError(undefined);
     } catch (caught) {
+      if (mine < applied.current) return;
+      applied.current = mine;
       setError(caught instanceof ApiError ? caught : new ApiError(0, String(caught)));
     } finally {
       setLoading(false);

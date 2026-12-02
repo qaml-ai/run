@@ -8,9 +8,9 @@ import { cn } from "@/lib/utils"
 
 /**
  * A panel that slides in from an edge: right (520px) for create and edit forms longer than three fields, left for the
- * phone navigation. On phones a right sheet rises from the bottom instead (max 90% of the screen), so a form keeps its
- * full width. Built on Base UI's Dialog: focus is trapped inside, Escape and a click outside close it, and focus goes
- * back to the trigger.
+ * phone navigation. On phones a right sheet rises from the bottom instead (90% of the screen, whatever its contents), so
+ * a form keeps its full width. Built on Base UI's Dialog: focus is trapped inside, Escape and a click outside close it,
+ * and focus goes back to the trigger.
  *
  * Long forms: put the fields in `SheetBody` (it scrolls) and the buttons in `SheetFooter` (it stays put).
  */
@@ -42,9 +42,10 @@ function SheetOverlay({ className, ...props }: Omit<SheetPrimitive.Backdrop.Prop
 type SheetSide = "right" | "left" | "bottom" | "top"
 
 const sides: Record<SheetSide, string> = {
-  // Phones: a bottom sheet. From 640px: a 520px panel on the right.
+  // Phones: a bottom sheet, always 90% of the screen tall, so it doesn't jump when its contents change (a form that
+  // becomes the thing it made). From 640px: a 520px panel on the right.
   right:
-    "inset-x-0 bottom-0 max-h-[90dvh] border-t data-starting-style:translate-y-full data-ending-style:translate-y-full sm:inset-x-auto sm:inset-y-0 sm:right-0 sm:h-dvh sm:max-h-none sm:w-full sm:max-w-[520px] sm:border-t-0 sm:border-l sm:data-starting-style:translate-x-full sm:data-starting-style:translate-y-0 sm:data-ending-style:translate-x-full sm:data-ending-style:translate-y-0",
+    "inset-x-0 bottom-0 h-[90dvh] border-t data-starting-style:translate-y-full data-ending-style:translate-y-full sm:inset-x-auto sm:inset-y-0 sm:right-0 sm:h-dvh sm:max-h-none sm:w-full sm:max-w-[520px] sm:border-t-0 sm:border-l sm:data-starting-style:translate-x-full sm:data-starting-style:translate-y-0 sm:data-ending-style:translate-x-full sm:data-ending-style:translate-y-0",
   left: "inset-y-0 left-0 h-dvh w-[300px] max-w-[85vw] border-r data-starting-style:-translate-x-full data-ending-style:-translate-x-full",
   bottom: "inset-x-0 bottom-0 max-h-[90dvh] border-t data-starting-style:translate-y-full data-ending-style:translate-y-full",
   top: "inset-x-0 top-0 max-h-[90dvh] border-b data-starting-style:-translate-y-full data-ending-style:-translate-y-full",

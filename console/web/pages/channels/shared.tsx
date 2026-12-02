@@ -1,9 +1,10 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useState, type ComponentProps, type ReactNode } from "react";
 import {
-  AlertTriangle, ArrowUpRight, Check, ExternalLink, Globe, Mail, Send, Slack, type LucideIcon,
+  AlertTriangle, ArrowUpRight, Check, ExternalLink, Eye, EyeOff, Globe, Link2, Mail, Send, Slack, type LucideIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
+import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { CopyButton } from "@/components/common";
 import {
@@ -93,10 +94,6 @@ export function accountLine(channel: Channel): string | undefined {
 export const botLink = (channel: Channel) => (channel.adapter === "telegram" && channel.account?.username ? `https://t.me/${channel.account.username}` : undefined);
 
 export const isHttpUrl = (value: string) => /^https?:\/\/\S+$/i.test(value.trim());
-
-/** "Support Slack" → "support-slack", for the definition a copied agent setup is saved as. */
-export const slugPart = (value: string) =>
-  value.trim().toLowerCase().replace(/[^a-z0-9_.-]+/g, "-").replace(/-{2,}/g, "-").replace(/^-+|-+$/g, "");
 
 /** 48 hex characters. No `whsec_` prefix: the API would read such a secret as base64, and signing code would not. */
 export function randomSecret() {
@@ -190,9 +187,20 @@ export function slackReachLine(channel: Channel, team: string) {
   }
 }
 
-/** What being off means for the people who write to it. */
+/** "Copy link" in a channel's menus: its page here, `integrations/channels?channel=<id>`, to send a teammate. */
+export function copyLinkItem(channel: Channel) {
+  const href = `${location.origin}/console/integrations/channels?channel=${encodeURIComponent(channel.id)}`;
+  return { label: "Copy link", description: "To this channel, here in the console.", icon: <Link2 />, onSelect: () => void navigator.clipboard?.writeText(href) };
+}
+
+/**
+ * What being off means for the people who write to it, said with "until you turn it on" (the menus' Turn off swaps
+ * that for "while it's off"). A channel anyone can use names the customers it leaves without an answer.
+ */
 export function offSentence(channel: Channel) {
-  if (channel.adapter === "email") return "Mail to it bounces until you turn it on.";
+  const anyone = channel.access?.mode === "anyone";
+  if (channel.adapter === "email") return anyone ? "Mail to it bounces until you turn it on, your customers' included." : "Mail to it bounces until you turn it on.";
+  if (anyone && (channel.adapter === "telegram" || channel.adapter === "slack")) return "Anyone who writes to it, customers included, gets no answer until you turn it on.";
   return "Messages to it get no answer until you turn it on.";
 }
 
@@ -213,6 +221,9 @@ export function accessHelp(kind: Kind, mode: ChannelAccessMode, options: { creat
       if (!options.created) return kind === "email" ? "Only the address that paired with it." : `Only the ${kind === "slack" ? "Slack" : "Telegram"} account that paired with it.`;
       return kind === "email" ? "Only your own address. You pair from it after you add the channel." : `Only you. You pair with the ${thingOf(kind)} after you add it.`;
     case "allowlist":
+      if (kind === "email" && options.created) {
+        return "Any sender can reach an address, so email starts on Allowlist: you, and the addresses or @domains you list. Forwarded customer mail is answered only when its sender is on the list.";
+      }
       return kind === "email"
         ? "You, and the addresses or @domains you list. Forwarded customer mail is answered only when its sender is on the list."
         : kind === "slack" ? "You, and the people you list by Slack member ID." : "You, and the people you list by @username or user ID.";
@@ -282,17 +293,26 @@ const SCOPE_LABEL: Record<ChannelScope, string> = {
   key: "Your own rule",
 };
 
-export const scopeLabel = (scope: ChannelScope) => SCOPE_LABEL[scope] ?? scope;
+/** Telegram has no threads: a direct message is one chat, and a group's topics are what split it. */
+const TELEGRAM_SCOPE_LABEL: Partial<Record<ChannelScope, string>> = {
+  thread: "One agent per chat or topic",
+  chat: "One agent per chat, across topics",
+};
+
+/** A scope's name. Pass the channel's kind: Telegram names its own. */
+export const scopeLabel = (scope: ChannelScope, kind?: string) =>
+  (kind === "telegram" ? TELEGRAM_SCOPE_LABEL[scope] : undefined) ?? SCOPE_LABEL[scope] ?? scope;
 
 /** What a scope means for whoever writes in, in one sentence, in the platform's own words. */
 export function scopeLine(kind: string, scope: ChannelScope) {
   switch (scope) {
     case "thread":
-      if (kind === "telegram") return "Each chat gets its own agent (each topic, in a group with topics), so it remembers that conversation.";
+      if (kind === "telegram") return "Each chat gets its own agent, and so does each topic in a group with topics, so it remembers that conversation.";
       if (kind === "slack") return "Each thread gets its own agent: an @mention starts a thread, and the agent remembers it.";
       if (kind === "email") return "Each email thread gets its own agent, which remembers it.";
       return "Messages with the same threadId share an agent, which remembers the conversation.";
     case "chat":
+      if (kind === "telegram") return "Each chat gets one agent, which remembers everything said there, in every topic.";
       return kind === "slack"
         ? "Each Slack channel or direct message gets one agent, which remembers everything said there."
         : "Each chat gets one agent, which remembers everything said there.";
@@ -370,6 +390,107 @@ export function limitsLine(limits: ChannelLimits) {
 }
 
 export const CREDENTIAL_LABEL: Record<string, string> = { botToken: "Bot token", signingSecret: "Signing secret" };
+
+// ---- pasted keys: a bot token, Slack's signing secret
+
+export type CredentialField = "botToken" | "signingSecret";
+
+/** What was wrong with pasted keys, for the field it's about; no field when the platform couldn't be asked. */
+export interface CredentialRefusal {
+  field?: CredentialField;
+  message: string;
+}
+
+/** The API's own check on a Telegram bot token (v2/worker/src/channels/adapters/telegram.ts). */
+const TELEGRAM_TOKEN = /^\d{1,20}:[A-Za-z0-9_-]{20,100}$/;
+const TELEGRAM_TOKEN_SHAPE = "That doesn't look like a bot token from @BotFather. It's a number, a colon, then a long run of letters and digits.";
+const SLACK_TOKEN_SHAPE = "That isn't a bot token. Bot tokens start with xoxb-.";
+/** The API's own check on a Slack bot token (v2/worker/src/channels/adapters/slack.ts). */
+const SLACK_TOKEN = /^xoxb-[A-Za-z0-9-]{10,250}$/;
+const SLACK_TOKEN_CUT = "That bot token looks cut short, or has spaces or other characters in it. Copy it again from OAuth & Permissions.";
+
+/**
+ * What's wrong with a pasted bot token or signing secret, checked before it's sent; undefined when it looks right. An
+ * empty value gets `missing` (each form asks in its own words), or nothing where the form then sends nothing.
+ */
+export function credentialProblem(kind: string, field: CredentialField, input: string, missing?: string): string | undefined {
+  const value = input.trim();
+  if (!value) return missing;
+  if (kind === "telegram") return TELEGRAM_TOKEN.test(value) ? undefined : TELEGRAM_TOKEN_SHAPE;
+  if (kind !== "slack") return undefined;
+  if (field === "signingSecret") {
+    return /^[a-f0-9]{16,128}$/.test(value) ? undefined : "That isn't a signing secret: it's a string of letters a–f and digits, under Basic Information › App Credentials.";
+  }
+  if (value.startsWith("xapp-")) return "That's an app-level token (xapp-). Paste the bot token: it starts with xoxb-, under OAuth & Permissions.";
+  if (value.startsWith("xoxp-")) return "That's a user token (xoxp-). Paste the bot token: it starts with xoxb-.";
+  if (!value.startsWith("xoxb-")) return SLACK_TOKEN_SHAPE;
+  if (!SLACK_TOKEN.test(value)) return SLACK_TOKEN_CUT;
+  return undefined;
+}
+
+/**
+ * An API error about pasted keys, in plain words for the field it's about: the API's own check (400 "credentials.botToken
+ * does not look like …") or the platform's refusal (422 "Slack rejected the bot token (…)"). Without a field when the
+ * platform couldn't be asked (the form says so above its fields); undefined for an error that isn't about the keys.
+ */
+export function credentialRefusal(kind: string, message: string): CredentialRefusal | undefined {
+  if (!/credential|bot token|signing ?secret|auth\.test|getMe/i.test(message)) return undefined;
+  const slack = kind === "slack";
+  if (slack && /signingSecret|signing secret/i.test(message)) {
+    return { field: "signingSecret", message: "That signing secret wasn't accepted. Copy it again from Basic Information › App Credentials." };
+  }
+  if (/does not look like/i.test(message)) return { field: "botToken", message: slack ? SLACK_TOKEN_SHAPE : TELEGRAM_TOKEN_SHAPE };
+  // The API wraps every failed check in "rejected the bot token (…)", a dropped connection or a busy platform too: only
+  // an answer about the token itself means the token is wrong.
+  const refusedToken = /invalid_auth|not_authed|account_inactive|token_revoked|token_expired|not_allowed_token_type|the bot token was rejected|HTTP 40[134]\b|did not name the bot|did not return a bot/i;
+  if (/rejected the bot token/i.test(message) && !refusedToken.test(message)) {
+    return { message: `${slack ? "Slack" : "Telegram"} couldn't check the bot token just now. Try again in a moment.` };
+  }
+  if (refusedToken.test(message)) {
+    return {
+      field: "botToken",
+      message: slack
+        ? "Slack didn't accept that bot token. Copy it again from OAuth & Permissions, after you install the app."
+        : "Telegram didn't accept that bot token. Copy it again from @BotFather.",
+    };
+  }
+  return { field: "botToken", message: `${slack ? "Slack" : "Telegram"} didn't accept the bot token: ${message.replace(/^credentials\.\w+\s+/i, "")}` };
+}
+
+/**
+ * A bot token or signing secret: masked, with a button inside its right edge that shows what was pasted (and hides it
+ * again). Not for a secret that's shown in clear on purpose, like an HTTP channel's.
+ */
+export function SecretInput({ label = "bot token", className, ...props }: Omit<ComponentProps<typeof Input>, "type"> & {
+  /** What it holds, for the button: "Show bot token". */
+  label?: string;
+}) {
+  const [shown, setShown] = useState(false);
+  return (
+    <div className="relative min-w-0">
+      <Input
+        autoComplete="off"
+        autoCapitalize="none"
+        autoCorrect="off"
+        spellCheck={false}
+        {...props}
+        type={shown ? "text" : "password"}
+        className={cn("pr-9 font-mono", className)}
+      />
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon-sm"
+        aria-label={`Show ${label}`}
+        aria-pressed={shown}
+        className="text-muted-foreground hover:text-foreground focus-visible:ring-offset-0 focus-visible:ring-inset absolute top-0.5 right-0.5"
+        onClick={() => setShown(value => !value)}
+      >
+        {shown ? <EyeOff /> : <Eye />}
+      </Button>
+    </div>
+  );
+}
 
 /** How each kind works, in two sentences: the header's InfoTip. */
 export function howItWorks(channel: Channel): string {
@@ -598,6 +719,23 @@ export const readFlag = (key: string) => {
 export const writeFlag = (key: string) => {
   try {
     localStorage.setItem(key, "1");
+  } catch {
+    // Private mode: it's remembered for this sheet only.
+  }
+};
+
+/** A per-browser number (the newest undelivered reply dismissed), 0 when storage has none or refuses. */
+export const readNumber = (key: string) => {
+  try {
+    const value = Number(localStorage.getItem(key));
+    return Number.isFinite(value) && value > 0 ? value : 0;
+  } catch {
+    return 0;
+  }
+};
+export const writeNumber = (key: string, value: number) => {
+  try {
+    localStorage.setItem(key, String(value));
   } catch {
     // Private mode: it's remembered for this sheet only.
   }

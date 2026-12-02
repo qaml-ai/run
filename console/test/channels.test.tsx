@@ -74,11 +74,15 @@ async function openTelegramForm(options?: Options) {
   const sheet = within(await screen.findByRole("dialog", { name: "Add channel" }));
   fireEvent.click(sheet.getByRole("radio", { name: /^Telegram/ }));
   fireEvent.change(sheet.getByLabelText("Name"), { target: { value: "Helper" } });
-  fireEvent.change(sheet.getByLabelText("Bot token"), { target: { value: "123456789:AAbbccdd" } });
+  fireEvent.change(sheet.getByLabelText("Bot token"), { target: { value: "123456789:AAbbccddeeffgghhiijj" } });
   // This account has a definition, so the person chooses what answers.
   await userEvent.click(sheet.getByLabelText("Answers with"));
   await userEvent.click(await screen.findByRole("option", { name: /^No definition/ }));
   return { requests, sheet, create: sheet.getByRole<HTMLButtonElement>("button", { name: "Add channel" }) };
+}
+
+async function sheetNamed(name: string) {
+  return within(await screen.findByRole("dialog", { name }));
 }
 
 it("lists channels with their kind, status, access, pairing and legacy rows", async () => {
@@ -105,7 +109,11 @@ it("lists channels with their kind, status, access, pairing and legacy rows", as
   // "Only me" with nobody paired answers no one.
   expect(row("Inbox").getAllByText("Not paired").length).toBeGreaterThan(0);
 
-  expect(row("Old webhook").getByText(/legacy/)).toBeTruthy();
+  const legacyMeta = rowOf("Old webhook").querySelector<HTMLElement>("[data-slot=table-meta]")!;
+  const kind = within(legacyMeta).getByText("HTTP", { exact: true });
+  const badge = within(legacyMeta).getByText("· legacy");
+  expect(kind.classList.contains("truncate")).toBe(true);
+  expect(kind.contains(badge)).toBe(false);
   fireEvent.click(row("Old webhook").getByRole("button", { name: "Actions for Old webhook" }));
   fireEvent.click(await screen.findByRole("menuitem", { name: /^Delete channel/ }));
   const confirm = within(await screen.findByRole("alertdialog", { name: "Delete Old webhook?" }));
@@ -157,7 +165,7 @@ it("creates an owner-only Telegram channel and shows when its pairing code is us
   expect(requests).toEqual([{
     method: "POST",
     path: "/console/v2/channels",
-    body: { kind: "telegram", name: "Helper", scope: "thread", access: { mode: "owner" }, credentials: { botToken: "123456789:AAbbccdd" } },
+    body: { kind: "telegram", name: "Helper", scope: "thread", access: { mode: "owner" }, credentials: { botToken: "123456789:AAbbccddeeffgghhiijj" } },
   }]);
 });
 
@@ -210,7 +218,7 @@ it("requires the confirm checkbox before sending access mode anyone", async () =
   fireEvent.click(create);
 
   await waitFor(() => expect(requests).toHaveLength(1));
-  expect(requests[0]!.body).toEqual({ kind: "telegram", name: "Helper", scope: "thread", credentials: { botToken: "123456789:AAbbccdd" }, access: { mode: "anyone", confirm: true } });
+  expect(requests[0]!.body).toEqual({ kind: "telegram", name: "Helper", scope: "thread", credentials: { botToken: "123456789:AAbbccddeeffgghhiijj" }, access: { mode: "anyone", confirm: true } });
   expect(await screen.findByText(/nothing to pair/)).toBeTruthy();
 });
 
@@ -288,17 +296,17 @@ it("blocks another channel's name in Edit and accepts its own name with new casi
   const requests = renderChannels({ routes: { [`PATCH ${path}`]: () => ({ ...telegram, name: "SUPPORT BOT" }) } });
   fireEvent.click(await screen.findByRole("button", { name: "Actions for Support bot" }));
   fireEvent.click(await screen.findByRole("menuitem", { name: "Edit" }));
-  const sheet = within(await screen.findByRole("dialog", { name: "Edit Support bot" }));
+  const sheet = await sheetNamed("Edit Support bot");
   const name = sheet.getByRole("textbox", { name: "Name" });
   fireEvent.change(name, { target: { value: "inBOX" } });
   expect(sheet.getByRole("alert").textContent).toBe("A channel named Inbox already exists.");
   expect(name.getAttribute("aria-describedby")).toBe(sheet.getByRole("alert").id);
-  fireEvent.click(sheet.getByRole("button", { name: "Save changes" }));
+  fireEvent.click(sheet.getByRole("button", { name: "Save" }));
   expect(requests).toEqual([]);
 
   fireEvent.change(name, { target: { value: "SUPPORT BOT" } });
   expect(sheet.queryByRole("alert")).toBeNull();
-  fireEvent.click(sheet.getByRole("button", { name: "Save changes" }));
+  fireEvent.click(sheet.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(requests).toEqual([{ method: "PATCH", path, body: { name: "SUPPORT BOT" } }]);
 });
@@ -309,11 +317,11 @@ it("clears the previous allowlist when Edit switches a channel to Only me", asyn
   const requests = renderChannels({ channels: [channel], routes: { [`PATCH ${path}`]: () => telegram } });
   fireEvent.click(await screen.findByRole("button", { name: "Actions for Support bot" }));
   fireEvent.click(await screen.findByRole("menuitem", { name: "Edit" }));
-  const form = within(await screen.findByRole("dialog", { name: "Edit Support bot" }));
+  const form = await sheetNamed("Edit Support bot");
   expect(form.getByLabelText<HTMLTextAreaElement>("Allowlist").value).toBe("@alice");
   fireEvent.click(form.getByRole("button", { name: "Only me" }));
   expect(form.getByText(/Saving removes the person on its list \(@alice\)\./)).toBeTruthy();
-  fireEvent.click(form.getByRole("button", { name: "Save changes" }));
+  fireEvent.click(form.getByRole("button", { name: "Save" }));
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   expect(requests).toEqual([{ method: "PATCH", path, body: { access: { mode: "owner", allow: [] } } }]);
 });
@@ -330,9 +338,9 @@ it("shows who still has access to an Only me channel and clears that list on an 
   expect(sheet.getByText("Only me and 2 listed")).toBeTruthy();
   expect(sheet.getByText("@alice, 77")).toBeTruthy();
   fireEvent.click(sheet.getByRole("button", { name: "Edit" }));
-  const form = within(await screen.findByRole("dialog", { name: "Edit Support bot" }));
+  const form = await sheetNamed("Edit Support bot");
   expect(form.getByText(/Saving removes the 2 people on its list \(@alice, 77\)\./)).toBeTruthy();
-  fireEvent.click(form.getByRole("button", { name: "Save changes" }));
+  fireEvent.click(form.getByRole("button", { name: "Save" }));
   expect(await screen.findByText("Saved.")).toBeTruthy();
   expect(requests).toEqual([{ method: "PATCH", path, body: { access: { mode: "owner", allow: [] } } }]);
 });
@@ -352,14 +360,14 @@ it("keeps the pairing code from saving a new bot token on a disabled Only me cha
   const sheet = within(await screen.findByRole("dialog", { name: off.name }));
   expect(sheet.getByText("It's off")).toBeTruthy();
   fireEvent.click(sheet.getByRole("button", { name: "Edit" }));
-  const form = within(await screen.findByRole("dialog", { name: "Edit Support bot" }));
+  const form = await sheetNamed("Edit Support bot");
   fireEvent.click(form.getByRole("button", { name: /^Advanced/ }));
-  fireEvent.change(form.getByLabelText(/^New bot token/), { target: { value: "123456789:AAnewtoken" } });
-  fireEvent.click(form.getByRole("button", { name: "Save changes" }));
-  const saved = within(await screen.findByRole("dialog", { name: off.name }));
+  fireEvent.change(form.getByLabelText(/^New bot token/), { target: { value: "123456789:AAnewtokennewtokennewtok" } });
+  fireEvent.click(form.getByRole("button", { name: "Save" }));
+  const saved = await sheetNamed(off.name);
   const pairing = within(await saved.findByLabelText("Pairing code"));
   expect(pairing.getByText("pair SAVED42")).toBeTruthy();
-  expect(requests).toEqual([{ method: "PATCH", path, body: { credentials: { botToken: "123456789:AAnewtoken" } } }]);
+  expect(requests).toEqual([{ method: "PATCH", path, body: { credentials: { botToken: "123456789:AAnewtokennewtokennewtok" } } }]);
 });
 
 it("keeps an unexpired pairing code when reopening the sheet", async () => {
