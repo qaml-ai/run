@@ -223,7 +223,7 @@ export function AgentPage({ id }: { id: string }) {
           />
         }
       />
-      {testAgent && <TestConversationNote channel={fromChannel?.channel.name} />}
+      {testAgent && <TestConversationNote channel={fromChannel?.channel} />}
       {notice && (
         <p role="status" className="bg-card mb-4 flex items-center gap-2 border px-3.5 py-2.5 text-[13px]/5">
           <Check className="text-muted-foreground size-4 shrink-0" aria-hidden="true" />
