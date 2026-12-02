@@ -3,6 +3,7 @@ import { isMockModel } from "./lib/runtime-env.ts";
 import { useCloudflareCamelfsBackend } from "./camelfs.ts";
 import { deepHealth, type DeepHealthReport } from "./health-deep.ts";
 import { capChangeEffect, CAP_WARN_FRACTION, isConfiguredFirstPartyTenant, type FundingHeadroom } from "./funding-guard.ts";
+import { browserLimitEffect } from "./browser.ts";
 import {
   ADMIN_ACCOUNT_AGENTS,
   ADMIN_COHORT_WEEKS,
@@ -1708,12 +1709,13 @@ export async function buildAccountDetail(
       ]);
   const abuse = live ? await getTenantStub(env, tenantId).getAbuseStatus() : null;
   // Older TenantDO code (a deferred update) lacks these: show the account without them.
-  const [funding, audit] = live
+  const [funding, audit, browserSessions] = live
     ? await Promise.all([
         Promise.resolve().then(() => getTenantStub(env, tenantId).getFundingHeadroom({})).catch(() => null),
         Promise.resolve().then(() => getTenantStub(env, tenantId).listOpsAudit(100)).catch(() => []),
+        Promise.resolve().then(() => getTenantStub(env, tenantId).openBrowserSessions()).catch(() => null),
       ])
-    : [null, []];
+    : [null, [], null];
   let accountTenant: OpsHistoryTenant | undefined;
   if (live) {
     reg ??= historical?.reg ?? {
@@ -1881,6 +1883,7 @@ export async function buildAccountDetail(
       concurrency_limit: snapshot.profile.concurrencyLimit,
       rate_limit_rpm: snapshot.profile.rateLimitRpm,
       browser_session_limit: snapshot.profile.browserSessionLimit,
+      ...(browserSessions ? { browser_sessions_open: browserSessions.open } : {}),
       busy_agents: snapshot.busyAgents,
       ...(abuse ? { abuse } : {}),
       ...(funding ? { funding } : {}),
@@ -1902,6 +1905,8 @@ export async function buildAccountDetail(
     counts: {
       api_keys: snapshot.counts.apiKeys,
       definitions: snapshot.counts.definitions,
+      repos: snapshot.counts.repos,
+      /** Deprecated alias of `repos`, kept for one release. */
       volumes: snapshot.counts.repos,
       schedules: totalSchedules,
     },
@@ -2488,8 +2493,9 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
   /**
    * Billing, cap and limits of one tenant. Only the fields sent change, and each change is audited (`ops_audit`).
    * A change that would refuse the tenant's work at once or within a day at its trailing rate (a cap at or below its
-   * month-to-date spend, a hard cap, leaving internal billing) answers 409 `confirmation_required` with what it
-   * would block, unless the body has `confirm: true` and a `reason`. `dryRun: true` answers the effect only.
+   * month-to-date spend, a hard cap, leaving internal billing), and a browser session cap of 0 or under the sessions
+   * open now, answers 409 `confirmation_required` with what it would block, unless the body has `confirm: true` and a
+   * `reason`. `dryRun: true` answers the effects only (`effect` for funding, `browserEffect` for the browser cap).
    */
   app.patch("/v2/admin/ops/account", async (c) => {
     requireAdmin(c.env, c.req.raw);
@@ -2545,19 +2551,24 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     const hardMonthlyCap = body.hardMonthlyCap as boolean | undefined;
     const fundingChange = monthlyCapUsd !== undefined || hardMonthlyCap !== undefined || billingMode !== undefined;
     let effect: ReturnType<typeof capChangeEffect> | null = null;
+    let headroom: FundingHeadroom | null = null;
     if (fundingChange) {
-      const headroom = await tenant.getFundingHeadroom({});
+      headroom = await tenant.getFundingHeadroom({});
       if (!headroom) throw new ApiError(404, "account_not_found", "Account not found");
       effect = capChangeEffect(headroom, { monthlyCapUsd, hardMonthlyCap, billingMode },
         isOperatorReserveTenant(c.env, tenantId), profile.hardMonthlyCap === true, Date.now());
-      if (body.dryRun === true) {
-        return c.json({ ok: true, dryRun: true, effect, headroom }, 200, { "Cache-Control": "no-store" });
-      }
-      if (effect.requiresConfirmation && !confirm) {
-        return c.json({ error: { code: "confirmation_required", message: effect.message }, effect, headroom }, 409, { "Cache-Control": "no-store" });
-      }
-    } else if (body.dryRun === true) {
-      return c.json({ ok: true, dryRun: true, effect: null }, 200, { "Cache-Control": "no-store" });
+    }
+    // A browser session cap of 0, or under the sessions open now, refuses browser work: confirmed like a funding change.
+    const browserEffect = browserSessionLimit !== undefined
+      ? browserLimitEffect(await tenant.openBrowserSessions(), browserSessionLimit)
+      : null;
+    if (body.dryRun === true) {
+      return c.json({ ok: true, dryRun: true, effect, browserEffect, ...(headroom ? { headroom } : {}) }, 200, { "Cache-Control": "no-store" });
+    }
+    const needsConfirmation = effect?.requiresConfirmation === true || browserEffect?.requiresConfirmation === true;
+    if (needsConfirmation && !confirm) {
+      const message = [effect, browserEffect].filter((e) => e?.requiresConfirmation).map((e) => e!.message).join(" ");
+      return c.json({ error: { code: "confirmation_required", message }, effect, browserEffect, ...(headroom ? { headroom } : {}) }, 409, { "Cache-Control": "no-store" });
     }
 
     const updated = await tenant.updateTenantLimits({
@@ -2569,9 +2580,9 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
       name: typeof body.name === "string" ? body.name : undefined,
       billingMode,
       hardMonthlyCap,
-      audit: { actor: c.req.header("x-ops-viewer")?.trim() || "operator", reason: confirm && effect?.requiresConfirmation ? `confirmed: ${reason}` : reason },
+      audit: { actor: c.req.header("x-ops-viewer")?.trim() || "operator", reason: confirm && needsConfirmation ? `confirmed: ${reason}` : reason },
     });
-    return c.json({ ok: true, profile: updated, ...(effect ? { effect } : {}) }, 200, { "Cache-Control": "no-store" });
+    return c.json({ ok: true, profile: updated, ...(effect ? { effect } : {}), ...(browserEffect ? { browserEffect } : {}) }, 200, { "Cache-Control": "no-store" });
   });
 
   /**

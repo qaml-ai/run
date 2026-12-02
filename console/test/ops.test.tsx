@@ -56,7 +56,7 @@ const ann: AdminAccountDetail = {
     openapi: 0, app_tools: 0, code_mode: true, schedules: 1, channel: null, responses: 300, end_users: 1, last_at: "2026-10-16T10:00:00Z",
     system_prompt: `You are Ann's research helper. ${"Read carefully. ".repeat(200)}`.slice(0, 1500), system_prompt_length: 3231,
   }],
-  live_agents: 1, channels: [], counts: { api_keys: 1, definitions: 0, volumes: 0, schedules: 1 }, provider_keys: [], mcp_clients: ["Claude"],
+  live_agents: 1, channels: [], counts: { api_keys: 1, definitions: 0, repos: 2, volumes: 2, schedules: 1 }, provider_keys: [], mcp_clients: ["Claude"],
 };
 const revenue = (days: number): AdminRevenue => ({
   schema_version: 1, range: range(days), generated_at: NOW,
@@ -443,4 +443,50 @@ test("operators can mint and revoke invites; secret code is only displayed after
   await user.click(screen.getByRole("button", { name: "Revoke" }));
   await waitFor(() => expect(mutations).toHaveLength(2));
   expect(mutations[1]).toEqual({ path: "/api/invites/revoke", csrf: "1", body: { id: "inv_test" } });
+});
+
+test("AccountDialog sets the browser session cap: only that field, a dry run, and a confirmation when it refuses work", async () => {
+  const user = userEvent.setup();
+  const mutations: Array<{ method: string; body: Record<string, unknown> }> = [];
+  const browserEffect = (after: number) => ({
+    requiresConfirmation: after === 0, open: 3, before: 20, after,
+    message: after === 0 ? "A browser session cap of 0 refuses every browser_open on this tenant (all its agents and users) with 429 browser_session_limit." : `A cap of ${after} open browser sessions.`,
+  });
+  vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const { pathname } = new URL(url, "https://ops.example.test");
+    if (init?.method && init.method !== "GET") {
+      const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+      mutations.push({ method: init.method, body });
+      if (body.dryRun) return Response.json({ ok: true, dryRun: true, effect: null, browserEffect: browserEffect(Number(body.browserSessionLimit)) });
+      return Response.json({ ok: true });
+    }
+    if (pathname === "/api/account") return Response.json({ ...ann, account: { ...ann.account, tier: "pro", browser_session_limit: 20, browser_sessions_open: 3 } });
+    return Response.json({ error: "not_found" }, { status: 404 });
+  }));
+  render(<TooltipProvider><AccountDialog tenant="ann" days={30} refresh={0} onClose={() => {}} /></TooltipProvider>);
+  const dialog = await screen.findByRole("dialog");
+  expect(await within(dialog).findByText("3 sessions open now")).toBeTruthy();
+  expect(within(dialog).getByText("2 repos")).toBeTruthy();
+
+  const input = within(dialog).getByLabelText("Browser session cap");
+  await user.clear(input);
+  await user.type(input, "25");
+  await user.click(within(dialog).getByRole("button", { name: "Save changes" }));
+  await waitFor(() => expect(mutations).toHaveLength(2));
+  expect(mutations[0]!.body).toEqual({ tenantId: "ann", browserSessionLimit: 25, dryRun: true });
+  expect(mutations[1]!.body).toEqual({ tenantId: "ann", browserSessionLimit: 25 });
+
+  await user.clear(input);
+  await user.type(input, "0");
+  await user.click(within(dialog).getByRole("button", { name: "Save changes" }));
+  expect(await within(dialog).findByText(/cap of 0 refuses every browser_open/)).toBeTruthy();
+  expect(mutations).toHaveLength(3);
+  const apply = within(dialog).getByRole("button", { name: "Apply anyway" });
+  expect((apply as HTMLButtonElement).disabled).toBe(true);
+  await user.click(within(dialog).getByLabelText(/I understand what this refuses/));
+  await user.type(within(dialog).getByLabelText("Reason for the change"), "runaway browser use");
+  await user.click(apply);
+  await waitFor(() => expect(mutations).toHaveLength(4));
+  expect(mutations[3]!.body).toEqual({ tenantId: "ann", browserSessionLimit: 0, reason: "runaway browser use", confirm: true });
 });

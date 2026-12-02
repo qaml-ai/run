@@ -405,6 +405,35 @@ export const BROWSER_PRICE_USD_PER_HOUR: Record<BrowserEngine, number> = {
  */
 export const BROWSER_TENANT_SESSION_LIMIT_DEFAULT = 20;
 
+export interface BrowserLimitEffect {
+  /** The change needs `confirm: true` (and a reason). */
+  requiresConfirmation: boolean;
+  /** Sessions open now, across the tenant's agents. */
+  open: number;
+  before: number;
+  after: number;
+  message: string;
+}
+
+/**
+ * What a new browser session cap would refuse: 0 refuses every `browser_open` on the tenant, and a cap under the
+ * sessions open now refuses new ones until enough close. Either needs confirmation; `null` is the default cap.
+ */
+export function browserLimitEffect(current: { open: number; limit: number }, next: number | null): BrowserLimitEffect {
+  const after = next ?? BROWSER_TENANT_SESSION_LIMIT_DEFAULT;
+  const parts: string[] = [];
+  if (after === 0) {
+    parts.push("A browser session cap of 0 refuses every browser_open on this tenant (all its agents and users) with 429 browser_session_limit.");
+  } else if (after < current.open) {
+    parts.push(`A browser session cap of ${after} is under the ${current.open} sessions open now: new browser sessions on this tenant are refused with 429 browser_session_limit until fewer than ${after} are open. Open sessions are not closed.`);
+  } else {
+    parts.push(`A cap of ${after} open browser sessions across this tenant's agents (was ${current.limit}; ${current.open} open now).`);
+  }
+  const requiresConfirmation = after === 0 || after < current.open;
+  if (requiresConfirmation) parts.push("Send confirm: true with a reason to apply it.");
+  return { requiresConfirmation, open: current.open, before: current.limit, after, message: parts.join(" ") };
+}
+
 /**
  * MONEY: the Chromium rate before 2026-12-02, for a session opened before its rate was captured on its row (it is
  * billed at the price it opened at, never repriced mid-session).

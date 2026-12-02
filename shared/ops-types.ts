@@ -428,6 +428,15 @@ export interface AdminCapChangeEffect {
   message: string;
 }
 
+/** `PATCH /v2/admin/ops/account`'s effect of a browser session cap change (`browserEffect`). */
+export interface AdminBrowserLimitEffect {
+  requiresConfirmation: boolean;
+  open: number;
+  before: number;
+  after: number;
+  message: string;
+}
+
 export interface AdminAccountDetail {
   schema_version: 1;
   range: AdminWindow;
@@ -454,6 +463,8 @@ export interface AdminAccountDetail {
     rate_limit_rpm?: number;
     /** Open Chromium (Browser Run) sessions the account may hold across its agents. */
     browser_session_limit?: number;
+    /** Chromium sessions open now across its agents (unexpired leases). */
+    browser_sessions_open?: number;
     busy_agents?: number;
     abuse?: AdminAbuseStatus;
   };
@@ -468,7 +479,14 @@ export interface AdminAccountDetail {
   agents: AdminAccountAgent[];
   live_agents: number;
   channels: { type: string; name: string }[];
-  counts: { api_keys: number; definitions: number; volumes: number; schedules: number };
+  counts: {
+    api_keys: number;
+    definitions: number;
+    repos: number;
+    /** @deprecated The same count as `repos`; removed in the release after next. */
+    volumes: number;
+    schedules: number;
+  };
   provider_keys: string[];
   mcp_clients: string[];
   /** Newest first. Absent from older Workers. */

@@ -313,6 +313,10 @@ test("v2-native /v2/admin/ops/* aggregates DO tenants, probes camelfsd, inspects
   assert.ok(!acct.agents[0]?.system_prompt.includes("1234567890"));
   assert.equal(acct.account.abuse?.verified, true);
   assert.equal(acct.account.abuse?.provider, "github");
+  // `repos` is the repo count; `volumes` is its deprecated alias for one release.
+  assert.equal(acct.counts.repos, acct.counts.volumes);
+  assert.equal(typeof acct.counts.repos, "number");
+  assert.equal(acct.account.browser_sessions_open, 0);
 
   const quota = await adminReq("/v2/admin/ops/account/abuse-quota", {
     method: "POST", body: JSON.stringify({ tenantId: ann.tenantId, vmMinutesPerDay: 120, runsPerDay: 400 }),

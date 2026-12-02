@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useState, type FormEvent, type ReactNode, type WheelEvent } from "react";
 import { ChevronRight, XIcon } from "lucide-react";
-import type { AdminAccountAgent, AdminAccountDetail, AdminAuditEntry, AdminCapChangeEffect, AdminVmRecovery } from "../../../../shared/ops-types";
+import type { AdminAccountAgent, AdminAccountDetail, AdminAuditEntry, AdminBrowserLimitEffect, AdminCapChangeEffect, AdminVmRecovery } from "../../../../shared/ops-types";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -117,7 +117,7 @@ function Detail({ data, onMutated }: { data: AdminAccountDetail; onMutated?: () 
             <dt className="text-muted-foreground">MCP clients</dt>
             <dd>{data.mcp_clients.length ? data.mcp_clients.join(", ") : "None"}</dd>
             <dt className="text-muted-foreground">Also</dt>
-            <dd>{[plural(data.counts.api_keys, "API key"), plural(data.counts.definitions, "definition"), plural(data.counts.volumes, "volume"), plural(data.counts.schedules, "schedule")]
+            <dd>{[plural(data.counts.api_keys, "API key"), plural(data.counts.definitions, "definition"), plural(data.counts.repos ?? data.counts.volumes, "repo"), plural(data.counts.schedules, "schedule")]
               .map((text, index) => <Fragment key={text}>{index ? " · " : ""}<span className="whitespace-nowrap">{text}</span></Fragment>)}</dd>
             {account.tier && <>
               <dt className="text-muted-foreground">Tier &amp; tenant cap</dt>
@@ -233,7 +233,8 @@ function AbuseControls({ account, onMutated }: { account: AdminAccountDetail["ac
  * Credit and limits. The cap is the tenant-wide monthly spend cap: it covers every user of the tenant (for an app
  * tenant, all of the app's end users together), never one person. The 2026-12-01 outage was a $5 cap saved here that
  * went unnoticed until enforcement shipped, so the form shows month-to-date spend and what a cap would refuse, sends
- * only the fields that changed, and asks the server what a funding change would block before saving it.
+ * only the fields that changed, and asks the server what a funding change would block before saving it. The browser
+ * session cap is confirmed the same way: 0, or a cap under the sessions open now, refuses browser work.
  */
 function OperatorControls({ account, onMutated }: { account: AdminAccountDetail["account"]; onMutated?: () => void }) {
   const [amount, setAmount] = useState("");
@@ -241,12 +242,14 @@ function OperatorControls({ account, onMutated }: { account: AdminAccountDetail[
   const savedCap = account.monthly_cap_usd !== undefined ? String(account.monthly_cap_usd) : "";
   const savedBilling = account.billing_mode ?? "prepaid";
   const savedHard = account.hard_monthly_cap === true;
+  const savedBrowser = account.browser_session_limit !== undefined ? String(account.browser_session_limit) : "";
   const [tier, setTier] = useState(account.tier ?? "pro");
   const [monthlyCap, setMonthlyCap] = useState(savedCap);
   const [billingMode, setBillingMode] = useState(savedBilling);
   const [hardCap, setHardCap] = useState(savedHard);
+  const [browserLimit, setBrowserLimit] = useState(savedBrowser);
   const [reason, setReason] = useState("");
-  const [pending, setPending] = useState<{ payload: Record<string, unknown>; effect: AdminCapChangeEffect } | null>(null);
+  const [pending, setPending] = useState<{ payload: Record<string, unknown>; message: string } | null>(null);
   const [acknowledged, setAcknowledged] = useState(false);
   const [busy, setBusy] = useState<"credits" | "limits" | null>(null);
   const [status, setStatus] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
@@ -256,10 +259,11 @@ function OperatorControls({ account, onMutated }: { account: AdminAccountDetail[
     setMonthlyCap(savedCap);
     setBillingMode(savedBilling);
     setHardCap(savedHard);
+    setBrowserLimit(savedBrowser);
     setPending(null);
     setAcknowledged(false);
     setStatus(null);
-  }, [account.tenant, account.tier, savedCap, savedBilling, savedHard]);
+  }, [account.tenant, account.tier, savedCap, savedBilling, savedHard, savedBrowser]);
 
   const funding = account.funding;
   const internal = billingMode === "internal" || account.configured_first_party === true;
@@ -301,6 +305,11 @@ function OperatorControls({ account, onMutated }: { account: AdminAccountDetail[
     }
     if (billingMode !== savedBilling) payload.billingMode = billingMode;
     if (hardCap !== savedHard) payload.hardMonthlyCap = hardCap;
+    if (browserLimit.trim() !== savedBrowser) {
+      const parsed = Number(browserLimit);
+      if (browserLimit.trim() === "" || !Number.isInteger(parsed) || parsed < 0 || parsed > 1000) return "Browser sessions must be a whole number from 0 to 1000.";
+      payload.browserSessionLimit = parsed;
+    }
     return payload;
   };
 
@@ -326,15 +335,16 @@ function OperatorControls({ account, onMutated }: { account: AdminAccountDetail[
     const payload = changedFields();
     if (typeof payload === "string") { setStatus({ kind: "error", text: payload }); return; }
     if (!Object.keys(payload).length) { setStatus({ kind: "error", text: "Nothing changed." }); return; }
-    const fundingChange = "monthlyCapUsd" in payload || "billingMode" in payload || "hardMonthlyCap" in payload;
-    if (!fundingChange) { await save(payload, false); return; }
+    const guarded = "monthlyCapUsd" in payload || "billingMode" in payload || "hardMonthlyCap" in payload || "browserSessionLimit" in payload;
+    if (!guarded) { await save(payload, false); return; }
     setBusy("limits");
     setStatus(null);
     try {
       // Ask what the change would refuse before writing it.
-      const preview = await opsMutate<{ effect: AdminCapChangeEffect }>("/api/account", { tenantId: account.tenant, ...payload, dryRun: true }, "PATCH");
-      if (preview.effect.requiresConfirmation) {
-        setPending({ payload, effect: preview.effect });
+      const preview = await opsMutate<{ effect: AdminCapChangeEffect | null; browserEffect?: AdminBrowserLimitEffect | null }>("/api/account", { tenantId: account.tenant, ...payload, dryRun: true }, "PATCH");
+      const blocking = [preview.effect, preview.browserEffect].filter(effect => effect?.requiresConfirmation);
+      if (blocking.length) {
+        setPending({ payload, message: blocking.map(effect => effect!.message).join(" ") });
         setBusy(null);
         return;
       }
@@ -382,7 +392,7 @@ function OperatorControls({ account, onMutated }: { account: AdminAccountDetail[
         </form>
 
         <form onSubmit={submitLimits} className="grid gap-2 border-t pt-3">
-          <p className="font-medium">Billing, tier and tenant-wide monthly cap</p>
+          <p className="font-medium">Billing, tier, tenant-wide monthly cap and browser sessions</p>
           <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1">
             <dt className="text-muted-foreground">Billing</dt>
             <dd>{account.billing === "internal" ? "Internal: usage is recorded, funding never refuses work" : "Prepaid: work is refused when the balance is spent"}{account.configured_first_party ? " (configured first-party tenant)" : ""}</dd>
@@ -424,6 +434,23 @@ function OperatorControls({ account, onMutated }: { account: AdminAccountDetail[
                 <option value="internal">Internal (our own products)</option>
               </select>
             </label>
+            <label className="grid gap-1">
+              Browser sessions open at once, whole tenant (0 refuses all)
+              <Input
+                type="number"
+                step="1"
+                min="0"
+                max="1000"
+                value={browserLimit}
+                onChange={e => { setBrowserLimit(e.target.value); setPending(null); }}
+                onWheel={noWheel}
+                aria-label="Browser session cap"
+                aria-describedby="browser-help"
+                className="h-8 font-mono text-xs"
+                disabled={busy !== null}
+              />
+              {account.browser_sessions_open !== undefined && <span id="browser-help" className="text-muted-foreground">{plural(account.browser_sessions_open, "session")} open now</span>}
+            </label>
             {internal && <label className="flex items-center gap-2 self-end">
               <input type="checkbox" checked={hardCap} onChange={e => { setHardCap(e.target.checked); setPending(null); }} disabled={busy !== null} />
               Cap refuses work when reached (otherwise it only alerts)
@@ -436,7 +463,7 @@ function OperatorControls({ account, onMutated }: { account: AdminAccountDetail[
             aria-label="Reason for the change" className="h-8 text-xs" disabled={busy !== null} />
           {pending && (
             <div role="alert" className="border-destructive grid gap-2 border p-2.5">
-              <p className="text-destructive">{pending.effect.message}</p>
+              <p className="text-destructive">{pending.message}</p>
               <label className="flex items-center gap-2">
                 <input type="checkbox" checked={acknowledged} onChange={e => setAcknowledged(e.target.checked)} disabled={busy !== null} />
                 I understand what this refuses and want to apply it.
