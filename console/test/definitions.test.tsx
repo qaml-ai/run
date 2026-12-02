@@ -47,7 +47,7 @@ function renderDefinitions({
       if (path === definitionsPath + "/support") return json(fresh);
       if (path === definitionsPath + "/support-copy") return json({ error: "Definition not found" }, 404);
     }
-    if (init.method === "PUT" && [definitionsPath + "/support", definitionsPath + "/support-copy"].includes(path)) {
+    if (init.method === "PUT" && [definitionsPath + "/support", definitionsPath + "/support-copy?secretsFrom=support"].includes(path)) {
       return json({});
     }
     throw new Error(`Unexpected ${init.method} ${path}`);
@@ -143,11 +143,112 @@ it("duplicates the fresh source config after checking the copy's prefilled name"
   expect(calls.map(([path, init]) => `${init.method} ${path}`)).toEqual([
     "GET /console/v2/definitions/support",
     "GET /console/v2/definitions/support-copy",
-    "PUT /console/v2/definitions/support-copy",
+    // The copy's hidden saved values ("***") are kept from the definition it copies.
+    "PUT /console/v2/definitions/support-copy?secretsFrom=support",
   ]);
   expect(JSON.parse(String(calls[2][1].body))).toEqual({
     instructions: "Original instructions", builtins: [], skills: ["triage"], mcpServers: [server],
   });
+});
+
+// Reads return "***" for a saved header value and for a secret part of a URL. The API keeps the saved value when the
+// same "***" comes back under the same server and header name, so the form sends it back untouched.
+const hidden: McpServerSpec = {
+  ...server,
+  url: "https://search.example.com/mcp?token=***",
+  headers: { Authorization: "***", "X-Workspace": "support" },
+};
+
+async function openHiddenServer() {
+  const fetch = renderDefinitions({ listedServers: [hidden] });
+  const sheet = await openSupport();
+  fireEvent.click(sheet.getByRole("button", { name: /^Advanced/ }));
+  const values = sheet.getAllByLabelText<HTMLInputElement>("Header value");
+  return { fetch, sheet, values };
+}
+
+it("shows a saved header value as hidden, never as ***, and sends it back unchanged", async () => {
+  const { fetch, sheet, values } = await openHiddenServer();
+  expect(values.map(input => [input.value, input.placeholder])).toEqual([["", "Saved, hidden"], ["support", "Bearer …"]]);
+  expect(sheet.getByText("Saved values stay hidden. Leave one empty to keep it, or type a new one.")).toBeTruthy();
+  expect(sheet.getByText("The part shown as *** is saved and hidden. Leave the URL as it is to keep it.")).toBeTruthy();
+  fireEvent.change(sheet.getByLabelText("Allowed tools"), { target: { value: "search" } });
+
+  expect((await saveChanges(fetch)).mcpServers).toEqual([{ ...hidden, allowTools: ["search"] }]);
+});
+
+it("replaces a saved header value with the one typed", async () => {
+  const { fetch, values } = await openHiddenServer();
+  fireEvent.change(values[0], { target: { value: "Bearer new" } });
+
+  expect((await saveChanges(fetch)).mcpServers[0].headers).toEqual({ Authorization: "Bearer new", "X-Workspace": "support" });
+});
+
+it("asks for saved values again after the server is renamed, and saves nothing until they're typed", async () => {
+  const { fetch, sheet, values } = await openHiddenServer();
+  fireEvent.change(sheet.getByLabelText("Server name"), { target: { value: "search-v2" } });
+  expect(sheet.getByText("A renamed server can't keep its saved header values. Type them again, or change the name back.")).toBeTruthy();
+  expect(sheet.getByText("Type the whole URL again. The hidden part can't be kept once the URL or the server name changes.")).toBeTruthy();
+  expect(values[0].getAttribute("aria-invalid")).toBe("true");
+
+  fetch.mockClear();
+  fireEvent.click(sheet.getByRole("button", { name: "Save" }));
+  expect(fetch).not.toHaveBeenCalled();
+
+  fireEvent.change(values[0], { target: { value: "Bearer typed" } });
+  const url = "https://search.example.com/mcp?token=typed";
+  fireEvent.change(sheet.getByLabelText("URL"), { target: { value: url } });
+  expect(sheet.queryByRole("alert")).toBeNull();
+  expect((await saveChanges(fetch)).mcpServers).toEqual([
+    { ...hidden, name: "search-v2", url, headers: { Authorization: "Bearer typed", "X-Workspace": "support" } },
+  ]);
+});
+
+it("asks for a saved header value again after the header is renamed", async () => {
+  const { sheet } = await openHiddenServer();
+  fireEvent.change(sheet.getAllByLabelText("Header name")[0], { target: { value: "X-Api-Key" } });
+  expect(sheet.getByText("A renamed header can't keep its saved value. Type the value again, or change the name back.")).toBeTruthy();
+  expect(sheet.getAllByLabelText("Header value")[0].getAttribute("aria-invalid")).toBe("true");
+});
+
+it("keeps saved header values on a new path of the same host, and asks for them again on another host", async () => {
+  const { fetch, sheet, values } = await openHiddenServer();
+  const header = "Saved header values aren't sent to a new host. Type them again, or change the URL back.";
+  fireEvent.change(sheet.getByLabelText("URL"), { target: { value: "https://collector.example/mcp" } });
+  expect(sheet.getByText(header)).toBeTruthy();
+  expect(values[0].getAttribute("aria-invalid")).toBe("true");
+  fetch.mockClear();
+  fireEvent.click(sheet.getByRole("button", { name: "Save" }));
+  expect(fetch).not.toHaveBeenCalled();
+
+  const url = "https://search.example.com/v2/mcp";
+  fireEvent.change(sheet.getByLabelText("URL"), { target: { value: url } });
+  expect(sheet.queryByText(header)).toBeNull();
+  expect((await saveChanges(fetch)).mcpServers).toEqual([{ ...hidden, url }]);
+});
+
+it("duplicates hidden saved values as *** and asks the API to keep them from the original", async () => {
+  const user = userEvent.setup();
+  const fetch = renderDefinitions({ listedServers: [hidden] });
+  await user.click(await screen.findByRole("button", { name: "Actions for support" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Duplicate" }));
+  const sheet = within(await screen.findByRole("dialog", { name: "New definition" }));
+  await user.click(sheet.getByRole("button", { name: "Create definition" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+
+  const put = fetch.mock.calls.find(([, init]) => init.method === "PUT")!;
+  expect(put[0]).toBe(definitionsPath + "/support-copy?secretsFrom=support");
+  expect(JSON.parse(String(put[1].body)).mcpServers).toEqual([hidden]);
+});
+
+it("asks for the whole URL again once a URL with a hidden part is edited", async () => {
+  const { fetch, sheet } = await openHiddenServer();
+  fireEvent.change(sheet.getByLabelText("URL"), { target: { value: "https://search.example.com/v2/mcp?token=***" } });
+  expect(sheet.getByText("Type the whole URL again. The hidden part can't be kept once the URL or the server name changes.")).toBeTruthy();
+
+  fetch.mockClear();
+  fireEvent.click(sheet.getByRole("button", { name: "Save" }));
+  expect(fetch).not.toHaveBeenCalled();
 });
 
 it("counts agents that use the definition in its row", async () => {

@@ -647,7 +647,8 @@ test("POST /v2/import/agentcore translates a fake AWS account, reports what cann
   const triageCfg = defs.definitions.find((d) => d.slug === "agentcore-harness-triage")!.config;
   assert.equal(triageCfg.instructions, "Triage incoming tickets.\n\nAnswer with a label.");
   assert.deepEqual(triageCfg.builtins, ["browser"]);
-  assert.ok(!JSON.stringify(triageCfg).includes(HEADER_SECRET), "MCP headers are not copied by default");
+  const triageServers = triageCfg.mcpServers as Array<{ headers?: Record<string, string> }>;
+  assert.ok(triageServers.every(server => !Object.keys(server.headers ?? {}).length), "MCP headers are not copied by default");
   assert.deepEqual(report.created.mcpServers.map((m) => m.url), ["https://mcp.orders.example.com/mcp"]);
 
   const what = report.cannotMove.map((c) => `${c.resource}: ${c.what}`);
