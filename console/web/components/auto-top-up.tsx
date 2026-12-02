@@ -19,14 +19,13 @@ import { RowMenu } from "@/components/row-menu";
 import { RelativeTime } from "@/components/relative-time";
 import { SettingsRow, SettingsRows, SettingsSection } from "@/components/settings-section";
 import { StatusBadge } from "@/components/status";
-import { api, ApiError, type AutoTopUp, type AutoTopUpOff, type Billing, type BillingControls, type CapChange } from "@/lib/api";
+import { api, ApiError, type AutoTopUp, type AutoTopUpOff, type Billing, type BillingConfirmationEffect, type BillingControls, type CapChange } from "@/lib/api";
 import {
   autoTopUpOf, CARD_PAUSES, capReached, capRoom, cardExpiry, cardKey, cardName, chargeNow, chargeUsd, feeUsd, nextMonthStart,
   remainingTopUps, suggestedSettings, timesUsd, wholeDollars, type ChargeNow,
 } from "@/lib/billing";
 import { revealFirstInvalid } from "@/lib/focus";
 import { formatDate, formatDay, formatUsd } from "@/lib/format";
-import { Link } from "@/lib/router";
 
 /** The dialogs Billing opens: auto top-up, the monthly cap, a card to save, remove or confirm, and Add credit. */
 export type BillingDialog = "auto" | "cap" | "card" | "remove" | "confirm" | "credit";
@@ -52,7 +51,7 @@ const forPeople = (message: string) => message.replace(/\s*Send confirm: true to
 /** The 409 that asks to confirm a consequence, with what the API worked out. */
 function confirmation(error: unknown) {
   if (!(error instanceof ApiError) || error.code !== "confirmation_required") return undefined;
-  const effect = (error.body as { effect?: { chargesNow?: { topUps: number; chargeUsd: number }; message?: string } } | undefined)?.effect;
+  const effect = (error.body as { effect?: BillingConfirmationEffect } | undefined)?.effect;
   return { chargesNow: effect?.chargesNow, message: forPeople(effect?.message ?? error.message) };
 }
 
@@ -144,10 +143,9 @@ function AutoTopUpRow({ auto, billing, spend, busy, onOpen, onTurnOff }: {
     <>
       Auto top-up
       <InfoTip label="About auto top-up">
-        When your credit falls below the amount you set, auto top-up charges your card and adds credit. It stops for the
-        month once your spend plus your credit reaches the monthly cap. If a charge fails, auto top-up pauses and the console
-        says why; for alerts elsewhere, add a webhook for billing.auto_top_up.paused.
-        <p className="mt-3"><Link to="integrations/webhooks" className={LINK}>Webhooks</Link></p>
+        When your credit falls below your chosen level, auto top-up adds credit and charges your card for it, plus a 5.5% fee.
+        In a calendar month it adds at most your monthly cap in credit, and it stops for the month once your spend plus your
+        credit reaches the cap. If a charge fails, auto top-up pauses and this page says why.
       </InfoTip>
     </>
   );
@@ -447,7 +445,7 @@ interface DialogProps {
 }
 
 function Chain({ charge }: { charge: ChargeNow }) {
-  return charge.topUps > 1 ? <> ({charge.topUps} top-ups of <Money usd={charge.eachUsd} />)</> : null;
+  return charge.topUps > 1 ? <> ({charge.topUps} top-ups of <Money usd={charge.eachUsd} />, adding <Money usd={charge.creditAddedUsd} /> of credit)</> : null;
 }
 
 function SaveCardDescription({ charge, credit, below, resumes }: {
@@ -459,9 +457,8 @@ function SaveCardDescription({ charge, credit, below, resumes }: {
 }
 
 function chargeSentence(credit: number, below: number, charge: ChargeNow, turningOn: boolean, name: string) {
-  return <>Your credit (<Money usd={credit} />) is below <Money usd={below} />, so {turningOn ? "turning this on" : "saving"} charges {charge.topUps > 1
-    ? <>{name} <Money usd={charge.totalUsd} /> now: {charge.topUps} top-ups of <Money usd={charge.eachUsd} />.</>
-    : <><Money usd={charge.totalUsd} /> to {name} now.</>}</>;
+  return <>Your credit (<Money usd={credit} />) is below <Money usd={below} />, so {turningOn ? "turning this on" : "saving"} charges <Money usd={charge.totalUsd} /> to {name} now{charge.topUps > 1 &&
+    <>: {charge.topUps} top-ups of <Money usd={charge.eachUsd} /></>}, adding <Money usd={charge.creditAddedUsd} /> of credit.</>;
 }
 
 function AmountAboveCap({ cap }: { cap: number }) {
@@ -493,7 +490,11 @@ function AutoTopUpDialog({ billing, auto, spend, perDay, onOpen, onClose, reload
   const credit = billing.balanceUsd;
   const cap = billing.monthlyCapUsd;
   const aboveCap = cap > 0 && amountUsd !== undefined && amountUsd > cap;
-  const amountOk = amountUsd !== undefined && amountUsd >= 5 && amountUsd <= 1000 && !aboveCap;
+  const amountInRange = amountUsd !== undefined && amountUsd >= 5 && amountUsd <= 1000;
+  const underThreshold = belowOk && amountUsd !== undefined && amountUsd < belowUsd;
+  const minimum = underThreshold ? `$${belowUsd.toLocaleString("en-US")}` : undefined;
+  const thresholdHelp = minimum && `Add at least ${minimum}, so one top-up brings your credit back to ${minimum} or more, even from $0.`;
+  const amountOk = amountInRange && !aboveCap && !underThreshold;
   const spent = spend ?? 0;
   const name = card ? cardName(card) : "your card";
   // After saving it's on and not paused, unless it's paused now (editing keeps a pause). A charge already under way
@@ -515,6 +516,13 @@ function AutoTopUpDialog({ billing, auto, spend, perDay, onOpen, onClose, reload
     if (!checked || ok) return undefined;
     return wholeDollars(value) === undefined && value.includes(".") ? "Use whole dollars, like 50." : rangeError;
   };
+
+  function amountError() {
+    const rangeError = fieldError(add, amountInRange, "Enter whole dollars from $5 to $1,000.");
+    if (rangeError) return rangeError;
+    if (aboveCap) return <AmountAboveCap cap={cap} />;
+    if (checked) return thresholdHelp;
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -549,9 +557,11 @@ function AutoTopUpDialog({ billing, auto, spend, perDay, onOpen, onClose, reload
       const asking = confirmation(caught);
       if (asking) {
         // Credit or spend moved since this page loaded: show what the API worked out, and let the next click confirm it.
-        const each = chargeUsd(amountUsd);
         setAsked({
-          charge: asking.chargesNow ? { topUps: asking.chargesNow.topUps, eachUsd: each, totalUsd: asking.chargesNow.chargeUsd } : undefined,
+          charge: asking.chargesNow ? {
+            topUps: asking.chargesNow.topUps, eachUsd: chargeUsd(amountUsd), totalUsd: asking.chargesNow.chargeUsd,
+            creditAddedUsd: timesUsd(asking.chargesNow.topUps, amountUsd),
+          } : undefined,
           message: asking.message,
         });
         void reload();
@@ -596,8 +606,8 @@ function AutoTopUpDialog({ billing, auto, spend, perDay, onOpen, onClose, reload
                 value={add}
                 onChange={value => { setAdd(value); setAsked(undefined); setError(undefined); }}
                 disabled={busy}
-                help={helper(amountUsd, amountOk, "From $5 to $1,000.", false)}
-                error={aboveCap ? <AmountAboveCap cap={cap} /> : fieldError(add, amountOk, "Enter whole dollars from $5 to $1,000.")}
+                help={thresholdHelp ?? helper(amountUsd, amountOk, "From $5 to $1,000.", false)}
+                error={amountError()}
               />
             </div>
             <Reveal show={!!charge || !!asked}>
@@ -684,23 +694,31 @@ function CapDialog({ billing, spend, perDay, onClose, reload }: Omit<DialogProps
   const withinMonth = projected < Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1);
   const soon = daysToCap !== undefined && daysToCap < 1;
   const warning = withinMonth && (kind === "lower" || (kind === "set" && soon));
+  const inProgress = auto?.status === "charging" && auto.charging?.sentToStripe
+    ? <><Money usd={auto.charging.chargeUsd} /> charge to add <Money usd={auto.charging.amountUsd} /> is already under way and can't be stopped.</>
+    : null;
+  let topUpNote: ReactNode;
+  if (kind === "lower" && inProgress) {
+    topUpNote = <> A {inProgress} After it, auto top-up {topUps === 0 ? "won't charge again this month." : <>can {topUpEffect}</>}</>;
+  } else if (canTopUp) {
+    topUpNote = warning && topUps === 0 && !soon ? " Auto top-up won't charge again this month." : <> Auto top-up can {topUpEffect}</>;
+  }
 
   let consequence: ReactNode;
   if (kind === "blocks") {
     consequence = <>You've spent <Money usd={spent} /> this month, so new runs can't start until {nextMonthStart()} (UTC).
-      {auto?.enabled && " Auto top-up stops too."}</>;
+      {inProgress ? <> Auto top-up stops too, but a {inProgress}</> : auto?.enabled && " Auto top-up stops too."}</>;
   } else if (warning) {
     consequence = <>
       {soon
         ? <>At your recent spend, agents reach this cap in {spanWords(daysToCap)}.</>
         : <>At your recent spend you'll reach it around {formatDay(new Date(projected).toISOString().slice(0, 10))}.</>}
       {" "}New runs then can't start until {nextMonthStart()} (UTC).
-      {canTopUp && (topUps === 0 && !soon ? " Auto top-up won't charge again this month." : <> Auto top-up can {topUpEffect}</>)}
+      {topUpNote}
     </>;
   } else if (kind !== "none") {
-    const ending = canTopUp
-      ? <>{kind === "lower" ? ". Auto top-up can " : ", and auto top-up can "}{topUpEffect}</>
-      : ".";
+    const ending = kind === "lower" ? <>.{topUpNote}</>
+      : canTopUp ? <>, and auto top-up can {topUpEffect}</> : ".";
     consequence = <>Your agents can spend up to <Money usd={room} /> more this month{ending}</>;
   }
   const block = consequence && (

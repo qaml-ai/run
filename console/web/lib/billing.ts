@@ -34,6 +34,7 @@ export interface ChargeNow {
   /** One top-up's charge: the amount plus the fee. */
   eachUsd: number;
   totalUsd: number;
+  creditAddedUsd: number;
 }
 
 /**
@@ -49,7 +50,7 @@ export function chargeNow({ creditUsd, capUsd, spendUsd, monthCreditUsd, belowUs
   const topUps = Math.min(needed, remainingTopUps(capUsd, spendUsd, creditUsd, monthCreditUsd, amountUsd));
   if (topUps <= 0) return undefined;
   const eachUsd = chargeUsd(amountUsd);
-  return { topUps, eachUsd, totalUsd: timesUsd(topUps, eachUsd) };
+  return { topUps, eachUsd, totalUsd: timesUsd(topUps, eachUsd), creditAddedUsd: timesUsd(topUps, amountUsd) };
 }
 
 /**

@@ -262,6 +262,11 @@ describe("credit on Billing and in the sidebar", () => {
     expect(screen.getByText(/, about 4 days at your recent spend\. Add credit/)).toBeTruthy();
   });
 
+  it.each([[0, "$0.00"], [-75.4, "−$75.40"]] as const)("shows a balance of %s in the empty-credit notice", (balanceUsd, amount) => {
+    renderPage(billingWith({ balanceUsd, monthSpendUsd: 0 }));
+    expect(screen.getByRole("status").textContent).toBe(`Your credit is ${amount}. Agents on included models can't run until you add credit.`);
+  });
+
   it("leaves out only the out-of-credit notice where Get started says it, never the starter-credit warning", () => {
     render(<BalanceAlert billing={billingWith({ balanceUsd: 0 })} hideEmpty />);
     expect(screen.queryByText("You're out of credit")).toBeNull();
@@ -373,8 +378,8 @@ describe("auto top-up arithmetic", () => {
 
   it("charges now only under the amount with room left, chaining top-ups until credit clears it or the room runs out", () => {
     const base = { creditUsd: 8.4, capUsd: 500, spendUsd: 412.3, amountUsd: 50 };
-    expect(chargeNow({ ...base, belowUsd: 10 })).toEqual({ topUps: 1, eachUsd: 52.75, totalUsd: 52.75 });
-    expect(chargeNow({ ...base, belowUsd: 100 })).toEqual({ topUps: 2, eachUsd: 52.75, totalUsd: 105.5 });
+    expect(chargeNow({ ...base, belowUsd: 10 })).toEqual({ topUps: 1, eachUsd: 52.75, totalUsd: 52.75, creditAddedUsd: 50 });
+    expect(chargeNow({ ...base, belowUsd: 100 })).toEqual({ topUps: 2, eachUsd: 52.75, totalUsd: 105.5, creditAddedUsd: 100 });
     // The cap's room ($79.30) stops a longer chain.
     expect(chargeNow({ ...base, belowUsd: 400 })?.topUps).toBe(2);
     expect(chargeNow({ ...base, belowUsd: 400, monthCreditUsd: 450 })?.topUps).toBe(1);
@@ -388,6 +393,13 @@ describe("auto top-up arithmetic", () => {
     expect(suggestedSettings(undefined)).toEqual({ belowUsd: 10, amountUsd: 25 });
     expect(suggestedSettings(9.6)).toEqual({ belowUsd: 10, amountUsd: 50 });
     expect(suggestedSettings(42)).toEqual({ belowUsd: 45, amountUsd: 250 });
+  });
+
+  it("suggests an Add amount at least as large as the threshold from $0.01 to $2,000 a day", () => {
+    for (let cents = 1; cents <= 200_000; cents++) {
+      const { belowUsd, amountUsd } = suggestedSettings(cents / 100);
+      if (amountUsd < belowUsd) throw new Error(`At ${cents} cents a day, Add ${amountUsd} is below ${belowUsd}`);
+    }
   });
 });
 
@@ -543,8 +555,9 @@ describe("Billing's auto top-up and monthly cap section", () => {
       expect(row(label).querySelector("dd")?.className).toContain("max-sm:[&>div]:basis-full");
     }
     fireEvent.click(screen.getByRole("button", { name: "About auto top-up" }));
-    expect(screen.getByText(/for alerts elsewhere, add a webhook for billing.auto_top_up.paused/)).toBeTruthy();
-    expect(screen.getByRole("link", { name: "Webhooks" }).getAttribute("href")).toBe("/console/integrations/webhooks");
+    const tip = screen.getByRole("dialog");
+    expect(within(tip).getByText("When your credit falls below your chosen level, auto top-up adds credit and charges your card for it, plus a 5.5% fee. In a calendar month it adds at most your monthly cap in credit, and it stops for the month once your spend plus your credit reaches the cap. If a charge fails, auto top-up pauses and this page says why.")).toBeTruthy();
+    expect(text(tip)).not.toMatch(/webhook/i);
     fireEvent.click(screen.getByRole("button", { name: "About the monthly cap" }));
     expect(screen.getByText("When this month's spend reaches the cap, new runs can't start until the 1st (UTC). The cap also bounds auto top-up: it adds credit only while your spend plus your credit is under the cap.")).toBeTruthy();
     expect(screen.getByRole("link", { name: /Pricing docs/ })).toBeTruthy();
@@ -636,7 +649,7 @@ describe("auto top-up paused", () => {
     stubApi();
     renderPage(paused("card_declined", { balanceUsd: 0 }, { thresholdUsd: 100 }));
     expect(screen.getByText("Auto top-up is paused").closest("[data-slot=alert]")!.getAttribute("data-variant")).toBe("destructive");
-    expect(alertText()).toContain("Try again charges $105.50 now (2 top-ups of $52.75), or replace the card below.");
+    expect(alertText()).toContain("Try again charges $105.50 now (2 top-ups of $52.75, adding $100.00 of credit), or replace the card below.");
   });
 
   it("resumes without a charge when credit is over the amount, and always confirms what it said", async () => {
@@ -732,13 +745,15 @@ describe("the auto top-up dialog", () => {
     fireEvent.click(screen.getByRole("button", { name: "Turn on" }));
     set("When credit falls below", "10");
     set("Add", "50");
-    expect(within(dialog()).getByText(copy("Your credit ($8.40) is below $10.00, so turning this on charges $52.75 to Visa •• 4242 now."))).toBeTruthy();
+    expect(within(dialog()).getByText(copy("Your credit ($8.40) is below $10.00, so turning this on charges $52.75 to Visa •• 4242 now, adding $50.00 of credit."))).toBeTruthy();
     expect(within(dialog()).getByRole("button", { name: "Turn on and charge $52.75" })).toBeTruthy();
-    set("When credit falls below", "100");
-    expect(within(dialog()).getByText(copy("Your credit ($8.40) is below $100.00, so turning this on charges Visa •• 4242 $105.50 now: 2 top-ups of $52.75."))).toBeTruthy();
+    cleanup();
+    renderLive(off({ balanceUsd: -75.4 }, { thresholdUsd: 10, amountUsd: 50 }));
+    fireEvent.click(screen.getByRole("button", { name: "Turn on" }));
+    expect(within(dialog()).getByText(copy("Your credit (−$75.40) is below $10.00, so turning this on charges $105.50 to Visa •• 4242 now: 2 top-ups of $52.75, adding $100.00 of credit."))).toBeTruthy();
     fireEvent.click(within(dialog()).getByRole("button", { name: "Turn on and charge $105.50" }));
     await waitFor(() => expect(writes(calls)).toHaveLength(1));
-    expect(writes(calls)[0].body).toEqual({ autoTopUp: { enabled: true, thresholdUsd: 100, amountUsd: 50 }, confirm: true });
+    expect(writes(calls)[0].body).toEqual({ autoTopUp: { enabled: true, thresholdUsd: 10, amountUsd: 50 }, confirm: true });
   });
 
   it("saving an edit says when it charges now", () => {
@@ -748,7 +763,7 @@ describe("the auto top-up dialog", () => {
     expect(within(dialog()).getByText("Auto top-up")).toBeTruthy();
     expect(within(dialog()).getByRole("button", { name: "Save" })).toBeTruthy();
     set("When credit falls below", "15");
-    expect(within(dialog()).getByText(copy("Your credit ($12.00) is below $15.00, so saving charges $52.75 to Visa •• 4242 now."))).toBeTruthy();
+    expect(within(dialog()).getByText(copy("Your credit ($12.00) is below $15.00, so saving charges $52.75 to Visa •• 4242 now, adding $50.00 of credit."))).toBeTruthy();
     expect(within(dialog()).getByRole("button", { name: "Save and charge $52.75" })).toBeTruthy();
   });
 
@@ -812,6 +827,34 @@ describe("the auto top-up dialog", () => {
     await waitFor(() => expect(writes(calls)[1]?.body).toEqual({ autoTopUp: { thresholdUsd: 10, amountUsd: 20 } }));
   });
 
+  it("explains an Add below the threshold while typing and marks it invalid on submit, after range and cap errors", async () => {
+    const calls = stubApi();
+    renderPage(account({ monthlyCapUsd: 50 }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    set("When credit falls below", "60");
+    const add = within(dialog()).getByLabelText("Add");
+    const help = () => text(document.getElementById(add.getAttribute("aria-describedby")!));
+    const rule = "Add at least $60, so one top-up brings your credit back to $60 or more, even from $0.";
+    expect(add.hasAttribute("aria-invalid")).toBe(false);
+    expect(help()).toBe(rule);
+    await waitFor(() => expect(within(dialog()).queryByText("Each charge")).toBeNull());
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Save" }));
+    expect(add.getAttribute("aria-invalid")).toBe("true");
+    expect(help()).toBe(rule);
+    await waitFor(() => expect(document.activeElement).toBe(add));
+    set("When credit falls below", "1000");
+    expect(help()).toBe("Add at least $1,000, so one top-up brings your credit back to $1,000 or more, even from $0.");
+    set("Add", "55");
+    expect(help()).toBe("Auto top-up can't add more than your monthly cap ($50.00) in a month. Lower the amount or raise the cap.");
+    for (const value of ["2", "1001"]) {
+      set("Add", value);
+      expect(help()).toBe("Enter whole dollars from $5 to $1,000.");
+    }
+    set("Add", "5.5");
+    expect(help()).toBe("Use whole dollars, like 50.");
+    expect(writes(calls)).toHaveLength(0);
+  });
+
   it("explains an amount_above_monthly_cap conflict with the refreshed cap in the dialog error", async () => {
     const calls = stubApi(() => json({ error: { code: "amount_above_monthly_cap", message: "Amount exceeds cap." } }, 409));
     const { server } = renderLive(account({ balanceUsd: 40 }));
@@ -826,7 +869,7 @@ describe("the auto top-up dialog", () => {
   });
 
   it("uses this month's automatic credit for the row, bound and charge preview", () => {
-    renderPage(account({ autoTopUp: autoWith({ monthCreditUsd: 450, thresholdUsd: 200 }) }));
+    renderPage(account({ balanceUsd: -75.4, autoTopUp: autoWith({ monthCreditUsd: 450 }) }));
     expect(text(row("Auto top-up"))).toContain("Up to 1 more top-up this month");
     fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     expect(text(dialog())).toContain("1 more top-up this month: $50.00 of credit, $52.75 charged with fees.");
@@ -876,18 +919,20 @@ describe("the auto top-up dialog", () => {
       if (first) {
         first = false;
         return json({
-          error: { code: "confirmation_required", message: "Your credit is $4.00, under $10.00, so this charges $52.75 to your card now. Send confirm: true to apply it." },
-          effect: { chargesNow: { topUps: 1, chargeUsd: 52.75 }, chargesNowUsd: 52.75, message: "Your credit is $4.00, under $10.00, so this charges $52.75 to your card now." },
+          error: { code: "confirmation_required", message: "Send confirm: true to apply it." },
+          effect: { chargesNow: { topUps: 2, chargeUsd: 52.76 }, chargesNowUsd: 52.76, message: "Two top-ups are needed." },
         }, 409);
       }
       return json({});
     });
-    renderLive(off({ balanceUsd: 47.83 }));
+    const { server } = renderLive(off({ balanceUsd: 47.83 }));
     fireEvent.click(screen.getByRole("button", { name: "Turn on" }));
     set("When credit falls below", "10");
-    set("Add", "50");
+    set("Add", "25");
+    server.data = { ...server.data, balanceUsd: -25.4 };
     fireEvent.click(within(dialog()).getByRole("button", { name: "Turn on" }));
-    const confirm = await within(dialog()).findByRole("button", { name: "Turn on and charge $52.75" });
+    const confirm = await within(dialog()).findByRole("button", { name: "Turn on and charge $52.76" });
+    expect(within(dialog()).getByText(copy("Your credit (−$25.40) is below $10.00, so turning this on charges $52.76 to Visa •• 4242 now: 2 top-ups of $26.38, adding $50.00 of credit."))).toBeTruthy();
     fireEvent.click(confirm);
     await waitFor(() => expect(writes(calls)).toHaveLength(2));
     expect(writes(calls)[1].body).toMatchObject({ confirm: true });
@@ -953,6 +998,27 @@ describe("the monthly cap dialog", () => {
     expect(block()).toContain("auto top-up can add up to 2 more top-ups ($100.00 of credit, $105.50 with fees).");
     type("450");
     expect(block()).toContain("Auto top-up can add no more top-ups this month.");
+  });
+
+  it.each([true, false, undefined])("describes the open charge when lowering the cap with sentToStripe=%s", sentToStripe => {
+    const charging = { amountUsd: 25, chargeUsd: 26.38, since: Date.now(), ...(sentToStripe === undefined ? {} : { sentToStripe }) };
+    open(account({ usage: ninePixty(), autoTopUp: autoWith({ status: "charging", charging }) }));
+    const charge = "$26.38 charge to add $25.00 is already under way and can't be stopped.";
+    const stops = sentToStripe ? ` Auto top-up stops too, but a ${charge}` : " Auto top-up stops too.";
+    const topUps = sentToStripe ? ` A ${charge} After it, auto top-up can ` : " Auto top-up can ";
+    const noTopUps = sentToStripe ? ` A ${charge} After it, auto top-up won't charge again this month.` : " Auto top-up can add no more top-ups this month.";
+    function check(value: string, variant: string, words: string) {
+      type(value);
+      expect(within(dialog()).getByRole("alert").getAttribute("data-variant")).toBe(variant);
+      expect(block()).toBe(words);
+    }
+    check("400", "destructive", `You've spent $412.30 this month, so new runs can't start until Jan 1 (UTC).${stops}`);
+    check("450", "warning", `At your recent spend you'll reach it around Dec 6. New runs then can't start until Jan 1 (UTC).${topUps}add up to 1 more top-up ($50.00 of credit, $52.75 with fees).`);
+    check("420", "warning", `At your recent spend, agents reach this cap in about 19 hours. New runs then can't start until Jan 1 (UTC).${noTopUps}`);
+    check("1000", "default", "Your agents can spend up to $587.70 more this month, and auto top-up can add up to 12 more top-ups ($600.00 of credit, $633.00 with fees).");
+    vi.setSystemTime(Date.UTC(2026, 11, 31, 12));
+    check("480", "default", `Your agents can spend up to $67.70 more this month.${topUps}add up to 2 more top-ups ($100.00 of credit, $105.50 with fees).`);
+    check("420", "default", `Your agents can spend up to $7.70 more this month.${noTopUps}`);
   });
 
   it("stops at $10,000 and points to support, and checks the value on submit", () => {
@@ -1071,7 +1137,7 @@ describe("the card", () => {
   it("names a chain before saving the replacement card and the runway before removal", async () => {
     renderPage(account({ autoTopUp: autoWith({ status: "paused", pausedReason: "card_declined", thresholdUsd: 100 }) }));
     fireEvent.click(screen.getByRole("button", { name: "Replace" }));
-    expect(text(screen.getByRole("dialog"))).toContain("Once it's saved, auto top-up turns back on and charges it $105.50 (2 top-ups of $52.75), because your credit ($8.40) is under $100.00.");
+    expect(within(screen.getByRole("dialog")).getByText(copy("You'll save a card on Stripe's page. Once it's saved, auto top-up turns back on and charges it $105.50 (2 top-ups of $52.75, adding $100.00 of credit), because your credit ($8.40) is under $100.00."))).toBeTruthy();
     expect(screen.getByRole("button", { name: "Save card, then charge $105.50" })).toBeTruthy();
     cleanup();
     renderPage(account({ balanceUsd: 47.83, usage: ninePixty() }));
@@ -1236,6 +1302,43 @@ describe("back from Stripe", () => {
     at("checkout=success&card=saved&session=cs_confirm");
     renderLive(account({ autoTopUp: autoWith({ status: "paused", pausedReason: "authentication_required" }) }));
     expect(await screen.findByText("Your card is confirmed. Auto top-up turns back on once this payment's credit arrives.")).toBeTruthy();
+  });
+
+  it.each([
+    [false, false], [false, true], [true, false], [true, true],
+  ])("stops waiting for a superseded card setup (paid checkout=%s, has card=%s)", async (checkout, hasCard) => {
+    vi.useFakeTimers();
+    stubApi(() => json({ error: { code: "card_setup_superseded", message: "A newer card setup replaced this one, so its card wasn't saved." } }, 409));
+    sessionStorage.setItem("camelrun:billing:stripe-exit", JSON.stringify({ status: "off", card: null, balanceUsd: 8.4, setupWithSettings: true }));
+    at(`${checkout ? "checkout=success&" : ""}card=saved&session=cs_mock_superseded`);
+    const { server, reload } = renderLive(account({ autoTopUp: autoWith({ enabled: false, status: "off", card: hasCard ? VISA : null }) }));
+    expect(text(screen.getByRole("status"))).not.toContain("Your auto top-up settings are saved");
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(21_000); });
+    const notice = screen.getByRole("status");
+    const title = checkout ? "Payment received, card not saved" : "Card not saved";
+    const message = checkout ? "Another card setup was started after this one, so this card wasn't saved for auto top-up."
+      : "Another card setup was started after this one, so this card wasn't saved. Nothing was charged.";
+    expect(within(notice).getByText(title)).toBeTruthy();
+    expect(text(notice.querySelector("[data-slot=alert-description]"))).toBe(checkout ? `${message} Your payment's credit appears once Stripe confirms it.` : message);
+    expect(notice.querySelector(".lucide-info")).toBeTruthy();
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText("Your card isn't showing yet")).toBeNull();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    if (checkout) {
+      server.data = { ...server.data, balanceUsd: 33.4 };
+      await act(async () => { fireEvent.click(within(notice).getByRole("button", { name: "Refresh" })); });
+      expect(text(notice.querySelector("[data-slot=alert-description]"))).toBe(`${message} Your payment's credit has been added.`);
+    }
+    expect(within(notice).queryByRole("button", { name: "Refresh" })).toBeNull();
+    expect(within(notice).getAllByRole("button").map(button => button.textContent)).toEqual(hasCard ? ["Dismiss"] : ["Turn on auto top-up", "Dismiss"]);
+    if (!hasCard) {
+      fireEvent.click(within(notice).getByRole("button", { name: "Turn on auto top-up" }));
+      const dialog = screen.getByRole("dialog", { name: "Turn on auto top-up" });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    }
+    fireEvent.click(within(notice).getByRole("button", { name: "Dismiss" }));
+    expect(window.location.search).toBe("");
   });
 
   it("says nothing was charged when the card wasn't saved", () => {

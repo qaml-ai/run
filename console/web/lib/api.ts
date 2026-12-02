@@ -758,7 +758,7 @@ export interface AutoTopUp {
   /** Why it's off, when the system or an API key turned it off. */
   offReason?: AutoTopUpOff;
   offAt?: number;
-  charging?: { amountUsd: number; chargeUsd: number; since: number };
+  charging?: { amountUsd: number; chargeUsd: number; since: number; sentToStripe?: boolean };
   lastCharge?: { at: number; amountUsd: number; chargeUsd: number; status: "succeeded" | "failed" };
   /** Credit from succeeded and open auto top-ups in this UTC month. */
   monthCreditUsd?: number;
@@ -770,6 +770,12 @@ export interface AutoTopUp {
 export interface BillingControls {
   monthlyCapControl: MonthlyCapControl;
   autoTopUp: AutoTopUp;
+}
+
+export interface BillingConfirmationEffect {
+  chargesNow?: { topUps: number; chargeUsd: number };
+  inProgressTopUp?: { amountUsd: number; chargeUsd: number };
+  message?: string;
 }
 
 // ---- Formatting ----

@@ -244,7 +244,7 @@ const CARD_POLL_MS = 2_000;
  * The notice back from Stripe, worded from what the page finds: a checkout (credit appears once Stripe confirms it), a
  * card saved (on its way, saved, or auto top-up now on or back on), or a page left without saving.
  */
-function StripeReturn({ arrival, auto, before, cardShown, waitedOut, disputed, credited, onRefresh, onTurnOn, onDismiss }: {
+function StripeReturn({ arrival, auto, before, cardShown, waitedOut, disputed, superseded, settingsPending, credited, onRefresh, onTurnOn, onDismiss }: {
   arrival: Arrival;
   auto: AutoTopUp | undefined;
   /** Auto top-up as this tab left for Stripe, when it remembers. */
@@ -254,6 +254,8 @@ function StripeReturn({ arrival, auto, before, cardShown, waitedOut, disputed, c
   /** Waited long enough for the card without seeing it. */
   waitedOut: boolean;
   disputed: boolean;
+  superseded: boolean;
+  settingsPending: boolean;
   credited: boolean;
   onRefresh(): void;
   onTurnOn(): void;
@@ -274,6 +276,18 @@ function StripeReturn({ arrival, auto, before, cardShown, waitedOut, disputed, c
     icon = <TriangleAlert />;
     title = "Card not saved";
     description = <>This card has a payment dispute, so auto top-up can't use it. Save a different card, or email <a href={`mailto:${SUPPORT}`}>{SUPPORT}</a>.</>;
+  } else if (superseded) {
+    icon = <Info />;
+    turnOn = auto?.status === "off" && !auto.card;
+    if (arrival.checkout === "success") {
+      title = "Payment received, card not saved";
+      description = <>Another card setup was started after this one, so this card wasn't saved for auto top-up. {credited
+        ? "Your payment's credit has been added." : "Your payment's credit appears once Stripe confirms it."}</>;
+      refresh = !credited;
+    } else {
+      title = "Card not saved";
+      description = "Another card setup was started after this one, so this card wasn't saved. Nothing was charged.";
+    }
   } else if (arrival.checkout === "success") {
     title = "Credit added";
     refresh = !credited;
@@ -321,11 +335,11 @@ function StripeReturn({ arrival, auto, before, cardShown, waitedOut, disputed, c
       {icon}
       <AlertTitle>{title}</AlertTitle>
       {description && <AlertDescription>{description}
-        {!cardShown && arrival.card === "saved" && !disputed && before?.setupWithSettings && " Your auto top-up settings are saved; it turns on when the card shows."}
+        {settingsPending && " Your auto top-up settings are saved; it turns on when the card shows."}
       </AlertDescription>}
       <AlertAction>
-        {turnOn && <Button size="sm" variant="outline" onClick={onTurnOn}>Turn on auto top-up</Button>}
         {refresh && <Button size="sm" variant="outline" onClick={onRefresh}>Refresh</Button>}
+        {turnOn && <Button size="sm" variant="outline" onClick={onTurnOn}>Turn on auto top-up</Button>}
         <Button size="sm" variant="ghost" onClick={onDismiss}>Dismiss</Button>
       </AlertAction>
     </Alert>
@@ -421,7 +435,7 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
   // event; then billing is read again and the notice says what it finds.
   const [arrival, setArrival] = useState(() => arrivalFrom(window.location.search));
   const [before] = useState(() => (arrival ? readStripeExit() : undefined));
-  const [synced, setSynced] = useState<"pending" | "ok" | "failed" | "disputed">(() => (arrival?.card === "saved" ? "pending" : "failed"));
+  const [synced, setSynced] = useState<"pending" | "ok" | "failed" | "disputed" | "superseded">(() => (arrival?.card === "saved" ? "pending" : "failed"));
   const syncing = useRef(false);
   useEffect(() => {
     if (!arrival || syncing.current) return;
@@ -436,7 +450,11 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
       try {
         await api("/v2/billing/card/sync", { body: { session: arrival.session } });
       } catch (error) {
-        result = error instanceof ApiError && error.status === 409 && error.code === "card_disputed" ? "disputed" : "failed";
+        result = "failed";
+        if (error instanceof ApiError && error.status === 409) {
+          if (error.code === "card_disputed") result = "disputed";
+          if (error.code === "card_setup_superseded") result = "superseded";
+        }
       }
       await reload();
       setSynced(result);
@@ -456,7 +474,8 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
     if (arrival?.checkout === "success" && before?.balanceUsd != null && data && data.balanceUsd > before.balanceUsd) setCredited(true);
   }, [arrival, before, data]);
   const [waitedOut, setWaitedOut] = useState(false);
-  const waiting = arrival?.card === "saved" && synced !== "pending" && synced !== "disputed" && !cardShown && !waitedOut;
+  const cardPending = arrival?.card === "saved" && (synced === "ok" || synced === "failed") && !cardShown;
+  const waiting = cardPending && !waitedOut;
   useEffect(() => {
     if (!waiting) return;
     const started = Date.now();
@@ -557,6 +576,8 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
           cardShown={cardShown}
           waitedOut={waitedOut}
           disputed={synced === "disputed"}
+          superseded={synced === "superseded"}
+          settingsPending={cardPending && !!before?.setupWithSettings}
           credited={credited}
           onRefresh={() => void reload()}
           onTurnOn={() => setDialog("auto")}
@@ -632,7 +653,7 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
                       <span>
                         {infra > 0
                           ? "Included models need credit. Agents on your own model key still run."
-                          : <>Your credit is <Money usd={0} />. Agents on included models can't run until you add credit.</>}
+                          : <>Your credit is <Money usd={data.balanceUsd} />. Agents on included models can't run until you add credit.</>}
                       </span>
                     </p>
                   ))}
