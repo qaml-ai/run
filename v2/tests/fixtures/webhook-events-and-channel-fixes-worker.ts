@@ -18,6 +18,34 @@ interface QuietState {
 }
 
 export class ChannelDO extends RuntimeChannelDO {
+  private alarmRuns = 0;
+
+  override async alarm() {
+    this.alarmRuns++;
+    await super.alarm();
+  }
+
+  async finishRunWithPendingReply(tenantId: string, channelId: string, nextAt: number) {
+    const sql = this.ctx.storage.sql;
+    const now = Date.now();
+    sql.exec("INSERT INTO threads (target_key, conversation, updated_at) VALUES ('42|', '42', ?1)", now);
+    sql.exec("INSERT INTO outbox (target_key, body_json, attempts, next_at, created_at) VALUES ('42|', ?1, 2, ?2, ?3)",
+      JSON.stringify({ op: "send", part: { type: "text", markdown: "Held retry" } }), nextAt, now);
+    sql.exec(`INSERT INTO turns (run_id, agent_id, target_key, asker, status, started_at)
+      VALUES ('run_fixture', 'agent_fixture', '42|', '42', 'running', ?1)`, now);
+    await this.onRunEvent({ channelId, tenantId, agentId: "agent_fixture", runId: "run_fixture", type: "completed", text: "Finished while disabled" });
+  }
+
+  async outboxState() {
+    return {
+      rows: this.ctx.storage.sql.exec<{ state: string; attempts: number; next_at: number }>(
+        "SELECT state, attempts, next_at FROM outbox ORDER BY id",
+      ).toArray(),
+      alarm: await this.ctx.storage.getAlarm(),
+      alarmRuns: this.alarmRuns,
+    };
+  }
+
   async seedQuiet(seed: QuietState) {
     await this.ctx.storage.deleteAlarm();
     const sql = this.ctx.storage.sql;
@@ -69,7 +97,7 @@ export default {
     if (!match) return app.fetch(request, env, ctx);
     const [, tenantId, action] = match;
     const tenant = env.TENANT_DO.getByName(tenantId) as DurableObjectStub<TenantDO>;
-    const body = await request.json<{ id: string; url: string; json: string; seed: QuietState }>();
+    const body = await request.json<{ id: string; url: string; json: string; seed: QuietState; nextAt: number }>();
     const channel = () => env.CHANNEL_DO!.getByName(body.id) as DurableObjectStub<ChannelDO>;
     try {
       switch (action) {
@@ -90,6 +118,8 @@ export default {
           await channel().configure((await tenant.getChannelRuntime(body.id))!);
           break;
         case "status": return Response.json(await channel().storedStatus());
+        case "finish-run": await channel().finishRunWithPendingReply(tenantId, body.id, body.nextAt); break;
+        case "outbox": return Response.json(await channel().outboxState());
         case "seed": await channel().seedQuiet(body.seed); break;
         case "state": return Response.json(await channel().retentionState());
         case "record-test": await channel().recordTest({ runId: "run_fixture", status: "completed", ms: 1 }); break;
