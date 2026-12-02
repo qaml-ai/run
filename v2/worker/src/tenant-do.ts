@@ -878,6 +878,10 @@ export class TenantDO extends DurableObject<Env> {
         sql.exec("INSERT OR IGNORE INTO tenant_kv (k, v) VALUES ('usage_by_agent_since', ?1)", String(Date.now()));
       });
     }
+    // V2-L17: GET /v2/usage?agent= reads one agent's days through this index. Outside the block above so a table from
+    // before it gets it too: built once, one written row per existing row. Then one written row when a settlement
+    // starts a row and one when pruning removes it. A revert must keep readUsageByAgent's `GROUP BY +agent_id`.
+    sql.exec("CREATE INDEX IF NOT EXISTS idx_usage_agent_daily_agent_day ON usage_agent_daily (agent_id, day)");
     const usageColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(usage_daily)").toArray();
     if (!usageColumns.some(({ name }) => name === "cache_read_tokens")) {
       this.ctx.storage.sql.exec("ALTER TABLE usage_daily ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0");
