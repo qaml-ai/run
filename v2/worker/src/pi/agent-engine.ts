@@ -480,6 +480,8 @@ export class PiAgentEngine {
   private historyIndexesReady = false;
   private installedCustomFingerprint = "";
   private installedMcpFingerprint = "";
+  /** The MCP server list the installed `camelrun-mcp` tools were discovered from (set even when discovery failed). */
+  private mcpToolsFingerprint = "";
   private lastAppliedAgentConfigFp = "";
   private readonly tmpEntries = new Map<string, TmpScratchEntry>();
   private readonly activeBillingWork = new Set<Promise<unknown>>();
@@ -836,6 +838,7 @@ export class PiAgentEngine {
     this.rootReady = false;
     this.lastAppliedAgentConfigFp = "";
     this.installedMcpFingerprint = "";
+    this.mcpToolsFingerprint = "";
     this.installedCustomFingerprint = "";
     this.tmpEntries.clear();
     await this.harness.dispose().catch(() => {});
@@ -2089,6 +2092,14 @@ export class PiAgentEngine {
     const deferByDefault = true;
     const mcpFp = JSON.stringify({ servers: cfg.mcpServers ?? [], deferByDefault });
     if (mcpFp === this.installedMcpFingerprint) return;
+    // Installed MCP tools hold the server, URL, headers and tool lists they were discovered with. When any of those
+    // changed, drop them before discovering again: a server that was removed or changed is never called through its
+    // earlier tools, and one whose discovery now fails simply has no tools this run (with the run_warning below).
+    if (mcpFp !== this.mcpToolsFingerprint) {
+      this.registry.install(defineExtension({ name: "camelrun-mcp", tools: [] }));
+      this.mcpToolsFingerprint = mcpFp;
+      this.installedMcpFingerprint = "";
+    }
     if ((cfg.mcpServers ?? []).length > 0) {
       let hadDiscoveryError = false;
       const unreachable: Array<{ name: string; error: string }> = [];
@@ -2126,6 +2137,9 @@ export class PiAgentEngine {
           message: `MCP server${unreachable.length > 1 ? "s" : ""} unreachable, ${unreachable.length > 1 ? "their" : "its"} tools are not available this run: ${describe(unreachable)}`,
         });
       }
+      // Another call with a newer server list started while this one was discovering: its tools win.
+      if (this.mcpToolsFingerprint !== mcpFp) return;
+      // A failed rediscovery of the same server list keeps the tools found before; any change dropped them above.
       const existingToolsCount =
         this.registry.snapshot().extension("camelrun-mcp")?.tools?.length ?? 0;
       if (!hadDiscoveryError || (mcpExt.tools?.length ?? 0) > 0 || existingToolsCount === 0) {
