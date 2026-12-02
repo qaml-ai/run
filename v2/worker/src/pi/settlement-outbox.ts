@@ -323,6 +323,7 @@ async function deliverSettlementRows(
           attempt,
           nextAttemptAt,
           error,
+          analytics: env.ANALYTICS,
         });
       }
     }),

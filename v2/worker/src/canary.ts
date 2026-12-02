@@ -17,6 +17,7 @@
  */
 import { recordCamelRunAnalytics } from "./analytics.ts";
 import { randomId } from "./crypto.ts";
+import { isCriticalSignal, recordCriticalSignal, type CriticalSignal } from "./critical-signal.ts";
 import { deliverWebhookMessage } from "./webhooks.ts";
 import { runFundingMonitor } from "./funding-guard.ts";
 import type { Env, QueueMessagePayload } from "./types.ts";
@@ -241,6 +242,7 @@ export async function sendOpsAlert(
     else await deliverWebhookMessage(env, message, true);
   } catch {
     console.error(JSON.stringify({ event: "ops_alert_delivery_failed", eventType, eventId }));
+    recordCriticalSignal(env.ANALYTICS, "ops_alert_delivery_failed", { detail: `${eventType} ${eventId}` });
   }
 }
 
@@ -285,17 +287,31 @@ export async function runCanary(env: Env, call: Call, scheduledTime: number): Pr
 export const ANALYTICS_DATASET = "camelrun_runs_prod";
 export const DEFAULT_ACCOUNT_ID = "85bbd288051330fb51ee1c86031a299b";
 
-/** Platform-key failure classes and how many in 15 minutes page. One missing key or deployment is already a gap. */
+/**
+ * Failure classes and how many in 15 minutes page. One missing key or deployment is already a gap. The critical
+ * signals (`critical-signal.ts`) and an unresolved model cost page on the first one: they are money, abuse or
+ * delivery losses that Workers Logs, sampled in production, may not have kept.
+ */
 export const ANALYTICS_ALERT_THRESHOLDS = {
   missing_provider_key: 3,
   model_price_unknown: 5,
   provider_auth: 3,
   provider_credit: 1,
   deployment_not_found: 1,
-} as const;
+  model_cost_unresolved: 1,
+  settlement_stuck: 1,
+  settlement_dropped: 1,
+  abuse_alert_delivery_failed: 1,
+  outbound_delivery_dropped: 1,
+  auth_limiter_fail_open: 1,
+  ops_alert_delivery_failed: 1,
+} as const satisfies Record<string, number> & Record<CriticalSignal, number>;
 export type AlertClass = keyof typeof ANALYTICS_ALERT_THRESHOLDS;
 
-export function classifyFailure(code: string, summary: string): AlertClass | null {
+/** `event` is the row's blob1: a critical signal or unresolved cost is classed by its event, a run failure by code and summary. */
+export function classifyFailure(code: string, summary: string, event = "run_failed"): AlertClass | null {
+  if (event === "critical_signal") return isCriticalSignal(code) ? code : null;
+  if (event === "model_cost_unresolved") return "model_cost_unresolved";
   if (code === "missing_provider_key") return "missing_provider_key";
   if (code === "model_price_unknown") return "model_price_unknown";
   if (/DeploymentNotFound/i.test(summary)) return "deployment_not_found";
@@ -309,12 +325,13 @@ export function classifyFailure(code: string, summary: string): AlertClass | nul
 /** The SQL the alert runs (also in MONITORING.md for by-hand use). Tenant ids are `[A-Za-z0-9_-]`. */
 export function analyticsAlertSql(excludeTenantId: string | null): string {
   const exclude = excludeTenantId && /^[A-Za-z0-9_-]+$/.test(excludeTenantId) ? `\n  AND index1 != '${excludeTenantId}'` : "";
-  return `SELECT blob7 AS code, blob8 AS summary, blob6 AS model, SUM(_sample_interval) AS n
+  return `SELECT blob1 AS event, blob7 AS code, blob8 AS summary, blob6 AS model, SUM(_sample_interval) AS n
 FROM ${ANALYTICS_DATASET}
 WHERE timestamp >= NOW() - INTERVAL '15' MINUTE
-  AND blob1 IN ('run_failed', 'model_stream_error')
-  AND blob10 != 'byok'${exclude}
-GROUP BY code, summary, model
+  AND ((blob1 IN ('run_failed', 'model_stream_error')
+    AND blob10 != 'byok'${exclude.replace("\n  ", "\n    ")})
+    OR blob1 IN ('critical_signal', 'model_cost_unresolved'))
+GROUP BY event, code, summary, model
 ORDER BY n DESC
 LIMIT 500`;
 }
@@ -324,16 +341,20 @@ export interface AlertSpike {
   count: number;
   threshold: number;
   models: string[];
+  /** Critical signals and unresolved costs: up to 5 of their (sanitized) summaries, which name the refs. */
+  examples?: string[];
 }
 
-export function analyticsSpikes(rows: Array<{ code?: unknown; summary?: unknown; model?: unknown; n?: unknown }>): AlertSpike[] {
-  const byClass = new Map<AlertClass, { count: number; models: Map<string, number> }>();
+export function analyticsSpikes(rows: Array<{ event?: unknown; code?: unknown; summary?: unknown; model?: unknown; n?: unknown }>): AlertSpike[] {
+  const byClass = new Map<AlertClass, { count: number; models: Map<string, number>; examples: string[] }>();
   for (const row of rows) {
-    const cls = classifyFailure(String(row.code ?? ""), String(row.summary ?? ""));
+    const cls = classifyFailure(String(row.code ?? ""), String(row.summary ?? ""), row.event === undefined ? undefined : String(row.event));
     if (!cls) continue;
     const n = Number(row.n) || 0;
-    const entry = byClass.get(cls) ?? { count: 0, models: new Map() };
+    const entry = byClass.get(cls) ?? { count: 0, models: new Map(), examples: [] as string[] };
     entry.count += n;
+    const summary = String(row.summary ?? "");
+    if ((row.event === "critical_signal" || row.event === "model_cost_unresolved") && summary && entry.examples.length < 5) entry.examples.push(summary);
     const model = String(row.model ?? "");
     if (model) entry.models.set(model, (entry.models.get(model) ?? 0) + n);
     byClass.set(cls, entry);
@@ -345,6 +366,7 @@ export function analyticsSpikes(rows: Array<{ code?: unknown; summary?: unknown;
       count: e.count,
       threshold: ANALYTICS_ALERT_THRESHOLDS[cls],
       models: [...e.models].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([m]) => m),
+      ...(e.examples.length ? { examples: e.examples } : {}),
     }));
 }
 

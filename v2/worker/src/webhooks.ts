@@ -4,6 +4,7 @@ import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { openSecret, randomId, signWebhookPayload, vaultSecret } from "./crypto.ts";
 import { getTenantStub, type WebhookDeliveryResult, type WebhookView } from "./tenant-do.ts";
 import { ApiError, type Env, type QueueMessagePayload } from "./types.ts";
+import { recordCriticalSignal } from "./critical-signal.ts";
 
 export type { WebhookView };
 
@@ -84,6 +85,7 @@ export async function enqueueWebhookEvent(
       eventType,
       error: error instanceof Error ? error.message : String(error),
     });
+    recordCriticalSignal(env.ANALYTICS, "outbound_delivery_dropped", { tenantId, detail: `webhook ${eventType}: enqueue failed` });
   }
 }
 

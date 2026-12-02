@@ -3429,6 +3429,7 @@ export class PiAgentEngine {
             refId: `run:${tracker.runId}`,
             costUsd: usage.costUsd,
             error: new Error("agent config missing at run end"),
+            analytics: this.host.env.ANALYTICS,
           });
         }
       }

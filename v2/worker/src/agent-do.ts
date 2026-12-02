@@ -80,6 +80,7 @@ import { isRestricted, normalizeWorkspaceAccess, workspaceAccessKey } from "./li
 import { assertEnvironmentNetwork } from "./lib/sandbox-env.ts";
 import { SANDBOX_POLICY_VERSION } from "./lib/sandbox-policy.ts";
 import { reconcileMemoryMounts, type MemoryMountsState } from "./compat/anthropic/memory.ts";
+import { recordCriticalSignal } from "./critical-signal.ts";
 
 export { computeNextScheduleDue } from "./schedules.ts";
 
@@ -637,6 +638,7 @@ export class AgentDO extends DurableObject<Env> {
       this.ctx.waitUntil(
         (this.env.EVENTS_QUEUE ? this.env.EVENTS_QUEUE.send(event) : deliverWebhookMessage(this.env, event, required === true)).catch((error) => {
           console.error({ message: "Webhook event dropped", tenantId, eventType, eventId: event.eventId, error: error instanceof Error ? error.message : String(error) });
+          recordCriticalSignal(this.env.ANALYTICS, "outbound_delivery_dropped", { tenantId, agentId: this.readConfigOrNull()?.id ?? "", detail: `webhook ${eventType} ${event.eventId}: enqueue failed at agent deletion` });
         }),
       );
       return;
@@ -3026,6 +3028,8 @@ export class AgentDO extends DurableObject<Env> {
           // (its other 4xx were final in deliverWebhookMessage); 0 retries 5xx/429/transport up to the cap.
           if (required === 0 && attempts + 1 >= APP_WEBHOOK_MAX_ATTEMPTS) {
             console.error({ message: "Outbound delivery dropped after retries", ...delivery });
+            const cfg = this.readConfigOrNull();
+            recordCriticalSignal(this.env.ANALYTICS, "outbound_delivery_dropped", { tenantId: cfg?.tenantId ?? "", agentId: cfg?.id ?? "", detail: `app delivery ${id} after ${delivery.attempt} attempts${delivery.code ? `: ${delivery.code}` : ""}` });
             this.ctx.storage.sql.exec("DELETE FROM app_webhook_deliveries WHERE id = ?", id);
             return;
           }
