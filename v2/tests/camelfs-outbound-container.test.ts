@@ -139,7 +139,7 @@ test("limited networking: allowed hosts are reachable, everything else is blocke
   const call = await startRuntime(t, ["carol", "dave"]);
   const curl = (url: string) => `curl --silent --show-error --max-time 15 --output /dev/null --write-out '%{http_code}' ${url}`;
   // carol: allowedHosts ["example.com"] (fixtures/camelfs-outbound-worker.ts); dave: unrestricted.
-  const [httpsAllowed, httpAllowed, otherHost, subdomain, httpIp, httpsIp, otherPort, rawTcp, udpDns, sshPort, hostSpoof] =
+  const [httpsAllowed, httpAllowed, otherHost, subdomain, httpIp, httpsIp, otherPort, rawTcp, udpDns, sshPort, hostSpoof, pyHttps, nodeHttps] =
     await call<Array<{ exitCode: number; stdout: string; stderr: string }>>("carol", "shell", {
       commands: [
         curl("https://example.com/"),
@@ -156,6 +156,9 @@ test("limited networking: allowed hosts are reachable, everything else is blocke
         "timeout 10 bash -c 'echo > /dev/tcp/github.com/22' && echo open",
         // The TLS name is allowed but the Host header (what the gateway forwards to) is not.
         `curl --silent --show-error --max-time 15 --output /dev/null --write-out '%{http_code}' --connect-to example.org:443:example.com:443 https://example.org/`,
+        // Runtimes with their own TLS stacks trust the interception CA too (the system bundle, NODE_EXTRA_CA_CERTS).
+        `timeout 20 python3 -c "import urllib.request;print(urllib.request.urlopen('https://example.com/',timeout=15).status)"`,
+        `timeout 20 node -e "fetch('https://example.com/').then(r=>console.log(r.status),e=>{console.error(e.cause??e);process.exit(1)})"`,
       ],
     });
   assert.equal(httpsAllowed!.stdout, "200", `HTTPS to an allowed host verifies through the interception CA: ${httpsAllowed!.stderr}`);
@@ -170,6 +173,8 @@ test("limited networking: allowed hosts are reachable, everything else is blocke
   assert.ok(udpDns!.exitCode !== 0 || !/rcode 3 answers 0/.test(udpDns!.stdout), `DNS reached a public resolver: ${udpDns!.stdout}`);
   assert.ok(!sshPort!.stdout.includes("open"), "ssh (git over ssh) has no route");
   assert.equal(hostSpoof!.stdout, "403", "the forwarded host is checked, not the TLS server name");
+  assert.equal(pyHttps!.stdout.trim(), "200", `Python verifies HTTPS through the interception CA: ${pyHttps!.stderr}`);
+  assert.equal(nodeHttps!.stdout.trim(), "200", `Node verifies HTTPS through the interception CA: ${nodeHttps!.stderr}`);
 
   const [open] = await call<Array<{ exitCode: number; stdout: string; stderr: string }>>("dave", "shell", {
     commands: [curl("https://example.org/")],
