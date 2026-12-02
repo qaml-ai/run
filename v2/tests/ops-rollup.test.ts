@@ -26,7 +26,7 @@ async function startRollupWorker(t: TestContext, opts: { main?: string; tenantCl
   writeFileSync(config, JSON.stringify({
     name: "ops-rollup-test",
     main: opts.main ?? join(v2, "worker/src/index.ts"),
-    compatibility_date: "2026-03-01",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: {
       ADMIN_SECRET: ADMIN_KEY,

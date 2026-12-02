@@ -62,7 +62,7 @@ describe("Claude Managed Agents compatibility: multiagent", () => {
       JSON.stringify({
         name: "camelrun-anthropic-multiagent-test",
         main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
-        compatibility_date: "2026-03-24",
+        compatibility_date: "2026-11-05",
         compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
         vars: { ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "", DEFAULT_MODEL: "mock/default" },
         r2_buckets: [

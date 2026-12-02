@@ -88,7 +88,7 @@ export default {
   writeFileSync(config, JSON.stringify({
     name: "speech-billing-test",
     main: wrapperPath,
-    compatibility_date: "2026-03-01",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: {
       ADMIN_SECRET: adminKey,

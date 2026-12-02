@@ -312,7 +312,7 @@ describe("web_search in a run: billed per search at the provider's price", () =>
       JSON.stringify({
         name: "camelrun-web-search-test",
         main: fileURLToPath(new URL("./fixtures/web-search-worker.ts", import.meta.url)),
-        compatibility_date: "2026-03-24",
+        compatibility_date: "2026-11-05",
         compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
         vars: {
           ADMIN_SECRET,

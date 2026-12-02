@@ -113,7 +113,7 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
   writeFileSync(config, JSON.stringify({
     name: "camelrun-sql-budget-test",
     main: fileURLToPath(new URL("./fixtures/sql-write-budget-worker.ts", import.meta.url)),
-    compatibility_date: "2026-03-24",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: { ADMIN_SECRET, VAULT_SECRET: "test-vault-secret-32-bytes-minimum!!", DEFAULT_MODEL: "openrouter/openai/gpt-4o-mini" },
     durable_objects: {

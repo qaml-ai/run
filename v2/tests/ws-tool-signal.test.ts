@@ -100,7 +100,7 @@ test("WebSocket tool results ride a signal: delivered after eviction, failed on 
   writeFileSync(config, JSON.stringify({
     name: "camelrun-ws-tool-signal-test",
     main: fileURLToPath(new URL("./fixtures/pi-signal-waits-worker.ts", import.meta.url)),
-    compatibility_date: "2026-03-24",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: { ADMIN_SECRET, VAULT_SECRET: "test-vault-secret-32-bytes-minimum!!", DEFAULT_MODEL: "mock/default" },
     durable_objects: { bindings: [

@@ -430,7 +430,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
           {
             config: {
               name: "camelrun-worker-v2",
-              compatibilityDate: "2026-03-24",
+              compatibilityDate: "2026-11-05",
               compatibilityFlags: ["nodejs_compat", "enhanced_error_serialization"],
               manifest: {
                 mainModule: "alarm-worker.js",
@@ -479,7 +479,7 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
           {
             config: {
               name: "camelrun-v2-codemode-sandbox",
-              compatibilityDate: "2026-03-24",
+              compatibilityDate: "2026-11-05",
               compatibilityFlags: ["nodejs_compat"],
               manifest: {
                 mainModule: "index.js",

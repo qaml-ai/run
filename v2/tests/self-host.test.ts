@@ -77,7 +77,7 @@ describe("self-host: the Worker with the AI and BROWSER shims bound (self-host/i
     writeFileSync(config, JSON.stringify({
       name,
       main: fileURLToPath(new URL("../self-host/index.ts", import.meta.url)),
-      compatibility_date: "2026-03-24",
+      compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: {
         ADMIN_SECRET: admin,
@@ -175,7 +175,7 @@ describe("self-host: the Worker with the AI and BROWSER shims bound (self-host/i
     writeFileSync(config, JSON.stringify({
       name,
       main: fileURLToPath(new URL("../self-host/index.ts", import.meta.url)),
-      compatibility_date: "2026-03-24",
+      compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: {
         ADMIN_SECRET: admin,

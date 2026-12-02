@@ -116,7 +116,7 @@ test("AgentDO history seeks small pages in a long Pi transcript and reads only p
   writeFileSync(config, JSON.stringify({
     name: "pi-history-pagination",
     main: fileURLToPath(new URL("./fixtures/pi-history-worker.ts", import.meta.url)),
-    compatibility_date: "2026-03-01",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     durable_objects: { bindings: [{ name: "TEST_HISTORY", class_name: "AgentDO" }] },
     migrations: [{ tag: "v1", new_sqlite_classes: ["AgentDO"] }],

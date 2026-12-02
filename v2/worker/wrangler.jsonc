@@ -3,7 +3,7 @@
   "name": "camelrun-worker-v2",
   "main": "src/index.ts",
   "minify": true,
-  "compatibility_date": "2026-03-24",
+  "compatibility_date": "2026-11-05",
   "compatibility_flags": ["nodejs_compat", "enhanced_error_serialization"],
   // Optional Worker secrets: STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET.
   "vars": {

@@ -52,9 +52,7 @@ test("scan admin MCP reaches the runtime through the ingress service binding", {
     compatibility_date: string;
     compatibility_flags?: string[];
   };
-  // Match the workerd version cap used by ops-mcp-worker.test.ts.
-  const ingressDate = ingressConfig.compatibility_date < "2026-11-10" ? ingressConfig.compatibility_date : "2026-11-10";
-  t.diagnostic(`workerd ingress date: ${ingressDate}; configured ingress date: ${ingressConfig.compatibility_date}`);
+  const ingressDate = ingressConfig.compatibility_date;
 
   const runtimeName = "scan-admin-runtime-test";
   const runtimeDate = "2026-11-05";

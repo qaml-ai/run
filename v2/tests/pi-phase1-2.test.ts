@@ -246,7 +246,7 @@ test("Phase 1: Multi-worker Miniflare RPC — RemoteCodemodeSandbox invokes host
     JSON.stringify({
       name: "codemode-rpc-client",
       main: join(ROOT, "tests/fixtures/codemode-rpc-client-worker.ts"),
-      compatibility_date: "2026-03-24",
+      compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat"],
       durable_objects: {
         bindings: [
@@ -302,7 +302,7 @@ test("Phase 1: Multi-worker Miniflare RPC — RemoteCodemodeSandbox invokes host
       {
         config: {
           name: "codemode-rpc-client",
-          compatibilityDate: "2026-03-24",
+          compatibilityDate: "2026-11-05",
           compatibilityFlags: ["nodejs_compat"],
           manifest: {
             mainModule: "codemode-rpc-client-worker.js",
@@ -320,7 +320,7 @@ test("Phase 1: Multi-worker Miniflare RPC — RemoteCodemodeSandbox invokes host
       {
         config: {
           name: "camelrun-v2-codemode-sandbox",
-          compatibilityDate: "2026-03-24",
+          compatibilityDate: "2026-11-05",
           compatibilityFlags: ["nodejs_compat"],
           manifest: {
             mainModule: "index.js",

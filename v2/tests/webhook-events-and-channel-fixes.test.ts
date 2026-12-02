@@ -47,7 +47,7 @@ test("V2-L20 webhook events, HTTP channel status and quiet channel retention", {
   writeFileSync(config, JSON.stringify({
     name: "webhook-events-and-channel-fixes",
     main: fileURLToPath(new URL("./fixtures/webhook-events-and-channel-fixes-worker.ts", import.meta.url)),
-    compatibility_date: "2026-03-01",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: { ADMIN_SECRET: "fixture-admin", VAULT_SECRET: "fixture-vault" },
     durable_objects: { bindings: [

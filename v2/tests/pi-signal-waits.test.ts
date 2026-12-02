@@ -116,7 +116,7 @@ test("a delegating parent parks, its DO can be evicted, and the child's answer w
   writeFileSync(config, JSON.stringify({
     name: "camelrun-signal-waits-test",
     main: fileURLToPath(new URL("./fixtures/pi-signal-waits-worker.ts", import.meta.url)),
-    compatibility_date: "2026-03-24",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: { ADMIN_SECRET, VAULT_SECRET: "test-vault-secret-32-bytes-minimum!!", DEFAULT_MODEL: "mock/default" },
     durable_objects: { bindings: [

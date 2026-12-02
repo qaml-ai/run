@@ -36,7 +36,7 @@ export async function reportFixture(t: TestContext, oldAgent = false) {
   writeFileSync(config, JSON.stringify({
     name: "run-report-test",
     main: fileURLToPath(new URL("../fixtures/run-report-worker.ts", import.meta.url)),
-    compatibility_date: "2026-03-24", compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+    compatibility_date: "2026-11-05", compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: { ADMIN_SECRET: "fixture", VAULT_SECRET: "run-report-fixture", DEFAULT_MODEL: "mock/default" },
     durable_objects: { bindings: [{ name: "TENANT_DO", class_name: "TenantDO" }, { name: "AGENT_DO", class_name: agentClass }] },
     migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", agentClass] }],

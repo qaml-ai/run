@@ -348,7 +348,7 @@ test("Phase 3: Dual-engine AgentDO (pi-durable + Lifecycle + Remote CodemodeSand
       {
         config: {
           name: "camelrun-worker-v2",
-          compatibilityDate: "2026-03-24",
+          compatibilityDate: "2026-11-05",
           compatibilityFlags: ["nodejs_compat", "enhanced_error_serialization"],
           manifest: {
             mainModule: "index.js",
@@ -379,7 +379,7 @@ test("Phase 3: Dual-engine AgentDO (pi-durable + Lifecycle + Remote CodemodeSand
       {
         config: {
           name: "camelrun-v2-codemode-sandbox",
-          compatibilityDate: "2026-03-24",
+          compatibilityDate: "2026-11-05",
           compatibilityFlags: ["nodejs_compat"],
           manifest: {
             mainModule: "index.js",

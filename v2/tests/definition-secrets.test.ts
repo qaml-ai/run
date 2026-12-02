@@ -146,7 +146,7 @@ test("HTTP and hosted MCP edits preserve credentials inherited by new agents", {
   writeFileSync(config, JSON.stringify({
     name: "definition-secrets",
     main: fileURLToPath(new URL("./fixtures/definition-secrets-worker.ts", import.meta.url)),
-    compatibility_date: "2026-03-24",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: {
       ADMIN_SECRET: "fake-definition-admin",

@@ -129,6 +129,9 @@ Start here when you pick this repo up on a fresh machine.
 - **Pi comes from npm**: `@earendil-works/pi-ai`, `pi-durable`, `pi-codemode`, `pi-mcp` and `chord`, pinned together in
   `v2/package.json`. Bump them together and run the v2 suite; `vendor/pi/` and `scripts/vendor-pi.sh` are gone.
 - **Never print a secret**: no tokens, keys or `.env` values in output, logs, tests, commits or PR text.
+- **One compatibility date** (2026-11-05, `worker/wrangler.production.jsonc`): every `wrangler*.jsonc`, the workerd
+  self-host build and every test's Miniflare/wrangler setup use it, and `tests/config-docs.test.ts` fails on drift.
+  Move them all at once, with the full suite run. See `v2/docs/COMPATIBILITY_DATE.md` for the upcoming defaults.
 - **Durable Object deferred code updates**: every `wrangler*.jsonc` with `durable_objects` MUST set `"code_update_strategy": { "mode": "deferred", "max_delay": 86400 }` so deploys never kill or restart active Durable Objects (or their containers) until they hibernate/sleep.
 - **Settings stay documented**: a change that adds or changes a setting, binding or secret updates
   `v2/config/settings.json` and `docs/operations/deploy-your-own-cloudflare.md` in the same PR, and its note in

@@ -66,7 +66,7 @@ test("POST /v2/runs/text and /v2/runs support optional images and model with str
     JSON.stringify({
       name: "text-runs-test",
       main: fileURLToPath(new URL("./fixtures/alarm-worker.ts", import.meta.url)),
-      compatibility_date: "2026-03-01",
+      compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: {
         ADMIN_SECRET: adminKey,

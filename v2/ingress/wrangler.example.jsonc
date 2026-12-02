@@ -7,7 +7,7 @@
   // The docs it serves (/SKILL.md, /llms-full.txt) are bundled as text modules.
   "rules": [{ "type": "Text", "globs": ["**/SKILL.md", "**/llms-full.txt"], "fallthrough": true }],
   "minify": true,
-  "compatibility_date": "2026-11-19",
+  "compatibility_date": "2026-11-05",
   "workers_dev": false,
   "preview_urls": false,
   "keep_vars": true,

@@ -35,7 +35,7 @@ test("legacy webhook callers and email-only admin provisioning work through ingr
   writeFileSync(config, JSON.stringify({
     name: "channel-compatibility-test",
     main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
-    compatibility_date: "2026-03-01",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: {
       ADMIN_SECRET: ADMIN,

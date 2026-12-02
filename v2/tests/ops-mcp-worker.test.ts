@@ -26,11 +26,8 @@ test("ops MCP runs in workerd with the ingress compatibility flags", async (t) =
     compatibility_date: string;
     compatibility_flags?: string[];
   };
-  // The locked local runtime supports dates only through 2026-11-10. Keep the
-  // ingress flags (including no nodejs_compat) and disclose the date difference.
-  const compatibilityDate = ingressConfig.compatibility_date < "2026-11-10"
-    ? ingressConfig.compatibility_date : "2026-11-10";
-  t.diagnostic(`workerd date: ${compatibilityDate}; ingress date: ${ingressConfig.compatibility_date}`);
+  // The ingress's own date and flags (including no nodejs_compat): every config shares one date (config-docs test).
+  const compatibilityDate = ingressConfig.compatibility_date;
   const mf = new Miniflare({
     workers: [
       {

@@ -7,7 +7,9 @@
  * - a list entry is no longer read anywhere, or an entry marked `coming` is now read (drop `status`);
  * - a checked-in wrangler config declares a var or binding the list does not have, or a binding type this test does
  *   not know;
- * - an example config (`wrangler.example.jsonc`) drifts from the production config it stands for.
+ * - an example config (`wrangler.example.jsonc`) drifts from the production config it stands for;
+ * - any wrangler config, the workerd self-host build or a test's Miniflare/wrangler setup uses a compatibility date
+ *   other than the production Worker's (one date everywhere, so tests run on what production runs).
  */
 import assert from "node:assert/strict";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
@@ -256,5 +258,31 @@ interface WidgetEnv {
     assert.deepEqual([...names].sort(), ["FIVE", "FOUR", "ONE", "THREE", "TWO"]);
     const dynamic = envNamesIn(`const K = { exa: "SIX_KEY" }; const v = env[K.exa];`);
     assert.ok(dynamic.has("SIX_KEY"));
+  });
+});
+
+describe("one compatibility date", () => {
+  const pinned = configOf("worker/wrangler.production.jsonc").compatibility_date as string;
+  it(`every wrangler config, the workerd build and every test use ${pinned}`, () => {
+    const problems: string[] = [];
+    for (const { file, config } of configs) {
+      if (config.compatibility_date !== pinned) problems.push(`${file}: compatibility_date ${String(config.compatibility_date)}`);
+    }
+    const literal = /(?:"compatibility_date"|compatibility_date|compatibilityDate)\s*[:=]\s*["'](\d{4}-\d\d-\d\d)["']/g;
+    const scan = (dir: string) => {
+      for (const entry of readdirSync(join(v2, dir))) {
+        const rel = `${dir}/${entry}`;
+        if (entry === "node_modules" || entry === "dist") continue;
+        if (statSync(join(v2, rel)).isDirectory()) { scan(rel); continue; }
+        if (!/\.(ts|mjs|js|jsonc?)$/.test(entry)) continue;
+        for (const m of readFileSync(join(v2, rel), "utf8").matchAll(literal)) {
+          if (m[1] !== pinned) problems.push(`${rel}: compatibility date ${m[1]}`);
+        }
+      }
+    };
+    for (const dir of ["tests", "scripts", "self-host/workerd"]) scan(dir);
+    const workerd = readFileSync(join(v2, "self-host/workerd/build.mjs"), "utf8").match(/const COMPAT_DATE = "([\d-]+)"/)?.[1];
+    if (workerd !== pinned) problems.push(`self-host/workerd/build.mjs: COMPAT_DATE ${workerd}`);
+    assert.deepEqual(problems, [], `Use ${pinned} (worker/wrangler.production.jsonc) everywhere, or move every one together:\n${problems.join("\n")}`);
   });
 });

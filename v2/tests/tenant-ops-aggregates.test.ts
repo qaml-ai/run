@@ -31,7 +31,7 @@ test("TenantDO ops aggregates: running totals via trigger, one-time backfill, da
     JSON.stringify({
       name: "tenant-ops-aggregates-test",
       main: fileURLToPath(new URL("./fixtures/tenant-ops-aggregates-worker.ts", import.meta.url)),
-      compatibility_date: "2026-03-01",
+      compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       durable_objects: { bindings: [{ name: "TEST_TENANT", class_name: "OpsAggregatesTestTenant" }] },
       migrations: [{ tag: "v1", new_sqlite_classes: ["OpsAggregatesTestTenant"] }],

@@ -72,7 +72,7 @@ test("AgentDO settlement outbox: charges are committed with the terminal state a
   writeFileSync(config, JSON.stringify({
     name: "settlement-outbox-test",
     main: fileURLToPath(new URL("./fixtures/settlement-outbox-worker.ts", import.meta.url)),
-    compatibility_date: "2026-03-01",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: {
       ADMIN_SECRET: adminKey,

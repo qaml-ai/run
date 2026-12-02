@@ -370,7 +370,7 @@ test("End-to-end Miniflare R2 skills CRUD (including large customMetadata fallba
     JSON.stringify({
       name: "camelrun-v2-pi-read-test",
       main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
-      compatibility_date: "2026-03-01",
+      compatibility_date: "2026-11-05",
       compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
       vars: {
         ADMIN_SECRET: adminSecret,

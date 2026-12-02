@@ -22,7 +22,7 @@ async function startWorker(mode: string) {
   writeFileSync(config, JSON.stringify({
     name: `sandbox-rollout-${mode}`,
     main: fileURLToPath(new URL("./fixtures/old-agent-do-worker.ts", import.meta.url)),
-    compatibility_date: "2026-03-24",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: { ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "http://127.0.0.1:9", DEFAULT_MODEL: "mock/echo", ALLOW_MOCK_MODELS: "1", OLD_AGENT_MODE: mode },
     durable_objects: {

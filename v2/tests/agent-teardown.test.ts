@@ -12,7 +12,7 @@ test("agent deletion fences stale queue continuations", async (t) => {
   writeFileSync(config, JSON.stringify({
     name: "agent-teardown-test",
     main: fileURLToPath(new URL("./fixtures/agent-teardown-worker.ts", import.meta.url)),
-    compatibility_date: "2026-03-01",
+    compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     durable_objects: { bindings: [{ name: "TEST_AGENT", class_name: "TeardownTestAgent" },{name:"TENANT_DO",class_name:"TenantDO"}] },
     migrations: [{ tag: "v1", new_sqlite_classes: ["TeardownTestAgent","TenantDO"] }],

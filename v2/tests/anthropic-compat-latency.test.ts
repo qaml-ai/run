@@ -125,7 +125,7 @@ describe("Managed Agents facade hot paths: one TenantDO call, no stale reads", (
       JSON.stringify({
         name: "camelrun-anthropic-latency-test",
         main: fileURLToPath(new URL("../worker/src/index.ts", import.meta.url)),
-        compatibility_date: "2026-03-24",
+        compatibility_date: "2026-11-05",
         compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
         vars: { ADMIN_SECRET, VAULT_SECRET, CAMELFS_URL: "http://127.0.0.1:9", DEFAULT_MODEL: "mock/default" },
         durable_objects: {

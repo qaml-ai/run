@@ -378,7 +378,7 @@ async function main() {
           {
             name: workerName,
             main: resolve(ROOT, "worker/src/index.ts"),
-            compatibility_date: "2026-03-01",
+            compatibility_date: "2026-11-05",
             compatibility_flags: ["nodejs_compat"],
             vars: {
               ADMIN_SECRET: adminSecret,
@@ -432,7 +432,7 @@ async function main() {
         name: workerName,
         account_id: ACCOUNT_ID,
         main: resolve(ROOT, "worker/src/index.ts"),
-        compatibility_date: "2026-03-01",
+        compatibility_date: "2026-11-05",
         compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
         workers_dev: true,
         preview_urls: false,
