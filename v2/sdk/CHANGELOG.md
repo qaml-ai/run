@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- A tool's `deferred` flag is sent: `toWireToolDefinition` (and `agents.upsert`) dropped it, so the server never
+  saw it.
+
 ## 2.0.0
 
 The v2 SDK: a new client for the camelRun v2 API (`/v2`), replacing the v1 client that was 0.x.
