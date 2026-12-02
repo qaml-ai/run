@@ -1,0 +1,286 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer as createNetServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, before, describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+import { unstable_startWorker } from "wrangler";
+import { CamelRun } from "../sdk/src/index.ts";
+import { startLocalCamelfsHarness } from "./helpers/local-camelfs.ts";
+
+/**
+ * camelFS checkpoints stay consistent with the live workspace (Cloudflare backend, local daemon):
+ *   - a file-tool write that lands after a command's workspace was collected is not overwritten by that checkpoint;
+ *   - a VM lost after the command finished, while its changes were being collected, keeps the command's result and
+ *     VM time, and the command does not run again;
+ *   - a commit whose ack never reached the daemon still lets a later delete of the new file reach the repo;
+ *   - a write that would give a file a descendant is refused and the head stays.
+ */
+
+const ROOT = fileURLToPath(new URL("../", import.meta.url));
+const ADMIN_SECRET = "test-cf-camelfs-vm-admin";
+const VAULT_SECRET = "test-cf-camelfs-vm-vault-secret-32b!";
+const DAEMON_TOKEN = "test-camelfs-daemon-token-32-bytes-long";
+const IDLE_TIMEOUT_S = 30;
+
+async function getFreePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = createNetServer();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close((err) => (err ? reject(err) : resolve(port)));
+    });
+  });
+}
+
+async function waitForHealth(url: string, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let lastErr: unknown;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(url, { headers: { "X-Camelfs-Daemon-Token": DAEMON_TOKEN } });
+      if (res.ok) return;
+    } catch (err) {
+      lastErr = err;
+    }
+    await new Promise((r) => setTimeout(r, 60));
+  }
+  throw new Error(`Timed out waiting for ${url}: ${String(lastErr)}`);
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+interface VmRowView {
+  vmId: string;
+  state: string;
+  headCommit: string;
+  createdAt: number;
+  execInFlight: boolean;
+  busyUntil: number;
+  idleTimeoutS: number;
+  billedMs: number;
+}
+
+describe("camelRun v2 camelFS checkpoint consistency (file-tool races, lost VM after exec, missed ack, invalid trees)", () => {
+  let tempDir: string;
+  let binPath: string;
+  let containers: Awaited<ReturnType<typeof startLocalCamelfsHarness>>;
+  let containerUrl: string;
+  let worker: Awaited<ReturnType<typeof unstable_startWorker>>;
+  let workerUrl: string;
+  async function adminVms(lineage: string): Promise<VmRowView[]> {
+    const res = await fetch(`${workerUrl}/v2/internal/camelfs/lineages/${encodeURIComponent(lineage)}/vms`, {
+      headers: { "X-Admin-Key": ADMIN_SECRET },
+    });
+    assert.equal(res.status, 200);
+    return ((await res.json()) as { vms: VmRowView[] }).vms;
+  }
+
+  async function daemonCollect(vmId: string): Promise<{ puts: unknown[]; deletes: string[]; deltaId?: string }> {
+    const res = await fetch(`${containerUrl}/collect_delta`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Camelfs-Daemon-Token": DAEMON_TOKEN, "X-Camel-Vm-Id": vmId },
+      body: JSON.stringify({ vmId, twoPhase: true }),
+    });
+    assert.equal(res.status, 200);
+    return (await res.json()) as { puts: unknown[]; deletes: string[]; deltaId?: string };
+  }
+
+  before(async () => {
+    tempDir = mkdtempSync(join(tmpdir(), "camelrun-v2-cf-consistency-"));
+    chmodSync(tempDir, 0o711); // A root-run daemon starts tenant shells as UID 1000.
+
+    binPath = join(tempDir, "camelfs-cf-containerd");
+    execFileSync("go", ["build", "-o", binPath, "./cmd/camelfs-cf-containerd"], {
+      cwd: join(ROOT, "camelfsd"),
+      stdio: "pipe",
+    });
+    containers = await startLocalCamelfsHarness({
+      binaryPath: binPath,
+      dataDir: tempDir,
+      controlToken: DAEMON_TOKEN,
+      readBlob: (vmId, hash) => fetch(`${workerUrl}/_test/container-blobs/${encodeURIComponent(vmId)}/${hash}`),
+    });
+    containerUrl = containers.controlUrl;
+
+    const workerPort = await getFreePort();
+    workerUrl = `http://127.0.0.1:${workerPort}`;
+    const baseConfig = JSON.parse(
+      readFileSync(join(ROOT, "worker/wrangler.jsonc"), "utf8").replace(/^\s*\/\/.*$/gm, ""),
+    );
+    const testConfigPath = join(tempDir, "wrangler.cf-consistency-test.json");
+    writeFileSync(
+      testConfigPath,
+      JSON.stringify(
+        {
+          ...baseConfig,
+          name: "camelrun-v2-cf-camelfs-consistency-test",
+          main: join(ROOT, "tests/fixtures/camelfs-container-worker.ts"),
+          vars: {
+            ADMIN_SECRET,
+            VAULT_SECRET,
+            CAMELFS_BACKEND: "cloudflare",
+            ALLOW_MOCK_MODELS: "1",
+            CAMELFS_URL: "",
+            CAMELFS_CONTAINER_URL: containerUrl,
+            CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
+            CAMELFS_VM_IDLE_TIMEOUT_S: String(IDLE_TIMEOUT_S),
+            CAMELFS_TEST_HOOKS: "true",
+            DEFAULT_MODEL: "mock/default",
+          },
+          r2_buckets: [
+            ...(baseConfig.r2_buckets ?? []),
+            { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-v2-consistency-test" },
+          ],
+          durable_objects: {
+            bindings: [
+              ...(baseConfig.durable_objects?.bindings ?? []).filter(
+                (b: { name?: string }) => b.name !== "CODEMODE_SANDBOX",
+              ),
+              { name: "CAMELFS_LINEAGE_DO", class_name: "CamelfsLineageDO" },
+              { name: "CAMELFS_CONTAINER_DO", class_name: "CamelfsContainerDO" },
+            ],
+          },
+          migrations: [
+            {
+              tag: "v1",
+              new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO", "CamelfsLineageDO", "CamelfsContainerDO"],
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+    );
+
+    worker = await unstable_startWorker({
+      config: testConfigPath,
+      dev: {
+        persist: join(tempDir, "wrangler-state"),
+        server: { hostname: "127.0.0.1", port: workerPort },
+        logLevel: "none",
+      },
+    });
+    await waitForHealth(`${workerUrl}/healthz`);
+  });
+
+  after(async () => {
+    await worker?.dispose().catch(() => {});
+    await containers?.close();
+    try {
+      rmSync(tempDir, { recursive: true, force: true });
+    } catch (err) {
+      console.warn("camelfs-checkpoint-consistency: temp dir not fully removed:", err instanceof Error ? err.message : err);
+    }
+  });
+
+  async function testPost<T>(path: string, body: unknown): Promise<T> {
+    const res = await fetch(`${workerUrl}${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const json = (await res.json()) as T & { error?: { code?: string; message?: string } };
+    assert.equal(res.status, 200, `${path}: ${JSON.stringify(json.error ?? json).slice(0, 400)}`);
+    return json;
+  }
+  type Exec = { exitCode: number; stdout: string; stderr: string; commit: { changed: boolean; filesChanged: string[]; error?: { code: string } } };
+
+  async function setup(name: string) {
+    const { apiKey } = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name, initialCreditsUsd: 50 });
+    const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
+    const repo = await camel.repos.create({ name: `${name}-repo` });
+    const lineage = encodeURIComponent(repo.lineage);
+    const holder = `${name}-holder`;
+    const boot = () => testPost<{ vmId: string }>(`/_test/boot-vm/${lineage}`, { holder, ref: "refs/heads/main" });
+    const exec = (vmId: string, command: string) => testPost<Exec>(`/_test/exec-vm/${lineage}/${encodeURIComponent(vmId)}`, { command });
+    const stop = (vmId: string) => testPost<{ state: string }>(`/_test/stop-vm/${lineage}/${encodeURIComponent(vmId)}`, {});
+    const hook = (at: string, ms = 0) => testPost(`/_test/checkpoint-hook/${lineage}`, { at, ms });
+    const read = async (path: string) => (await camel.repos.read(repo.repoId, { path })).content;
+    return { camel, repo, holder, boot, exec, stop, hook, read };
+  }
+
+  it("a file-tool write after the collect wins over the checkpoint, live and after a fresh mount", async () => {
+    const t = await setup("cf-stale-checkpoint");
+    const { vmId } = await t.boot();
+    // The command writes A; its checkpoint is held after the collect, and the file tool writes B meanwhile.
+    await t.hook("before_commit", 2500);
+    const running = t.exec(vmId, "echo A > p.txt");
+    await sleep(1000);
+    await t.camel.repos.write(t.repo.repoId, { holder: t.holder, message: "file tool", puts: [{ path: "p.txt", content: "B\n" }] });
+    const done = await running;
+    assert.equal(done.exitCode, 0);
+    assert.equal(done.commit.error, undefined, JSON.stringify(done.commit));
+    assert.equal(await t.read("p.txt"), "B\n", "the checkpoint published the older bytes");
+    assert.equal((await t.exec(vmId, "cat p.txt")).stdout, "B\n");
+    await t.stop(vmId);
+    const next = await t.boot();
+    assert.equal((await t.exec(next.vmId, "cat p.txt")).stdout, "B\n");
+    await t.camel.close();
+  });
+
+  it("a VM lost while a finished command's changes are collected keeps its result and VM time, and the command runs once", async () => {
+    const { apiKey } = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name: "cf-lost-after-exec", initialCreditsUsd: 50 });
+    const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
+    const repo = await camel.repos.create({ name: "lost-after-exec-repo" });
+    const agent = await camel.agents.upsert("cf-lost-after-exec", { model: "mock/default", repoId: repo.repoId, builtins: ["files", "bash"] });
+    const marker = join(tempDir, `dispatches-${Date.now()}.log`);
+    writeFileSync(marker, "");
+    chmodSync(marker, 0o666);
+    await testPost(`/_test/checkpoint-hook/${encodeURIComponent(repo.lineage)}`, { at: "after_first_chunk", ms: 6000 });
+    // 450 files: more than one chunk (400 puts), so the Worker comes back for a second one.
+    const run = agent.run(`Many [CALL:bash ${JSON.stringify({
+      command: `echo run >> ${marker}; mkdir -p many && for i in $(seq 1 450); do echo $i > many/f$i.txt; done; echo made`,
+    })}]`);
+    // During the hold: the session goes away, as when the container restarts.
+    let vmId = "";
+    for (const deadline = Date.now() + 10_000; !vmId; await sleep(100)) {
+      vmId = (await adminVms(repo.lineage)).find((v) => v.state === "running")?.vmId ?? "";
+      assert.ok(Date.now() < deadline, "no running vm");
+    }
+    await sleep(3000);
+    const unmount = await fetch(`${containerUrl}/unmount`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Camelfs-Daemon-Token": DAEMON_TOKEN, "X-Camel-Vm-Id": vmId },
+      body: JSON.stringify({ vmId }),
+    });
+    assert.equal(unmount.status, 200);
+    const r = await run;
+    assert.equal(r.status, "completed");
+    assert.match(r.text, /made/, "the command's output is kept");
+    assert.match(r.text, /sandbox was lost/);
+    assert.equal(readFileSync(marker, "utf8"), "run\n", "the command ran more than once");
+    assert.ok(r.usage.vmMs > 0, "the command's VM time was charged");
+    await camel.close();
+  });
+
+  it("a commit whose ack never reached the daemon still lets a later delete reach the repo", async () => {
+    const t = await setup("cf-missed-ack");
+    const { vmId } = await t.boot();
+    await t.hook("drop_ack");
+    assert.deepEqual((await t.exec(vmId, "echo n > new.txt")).commit.filesChanged, ["new.txt"]);
+    const removed = await t.exec(vmId, "rm new.txt");
+    assert.deepEqual(removed.commit.filesChanged, ["new.txt"], JSON.stringify(removed.commit));
+    await t.stop(vmId);
+    const next = await t.boot();
+    assert.match((await t.exec(next.vmId, "ls new.txt; echo rc=$?")).stdout, /rc=[1-9]/, "the deleted file came back");
+    await assert.rejects(t.read("new.txt"), /not.found|404/i);
+    await t.camel.close();
+  });
+
+  it("refuses a write that would give a file a descendant and keeps the head", async () => {
+    const t = await setup("cf-invalid-tree");
+    await t.camel.repos.write(t.repo.repoId, { message: "file", puts: [{ path: "a.txt", content: "a\n" }] });
+    const before = (await t.camel.repos.history(t.repo.repoId, { limit: 1 })).commits[0]!.commit;
+    await assert.rejects(
+      t.camel.repos.write(t.repo.repoId, { message: "child of a file", puts: [{ path: "a.txt/b.txt", content: "b\n" }] }),
+      (err: Error & { code?: string }) => err.code === "invalid_tree" && /inside "a\.txt", which is a file/.test(err.message),
+    );
+    assert.equal((await t.camel.repos.history(t.repo.repoId, { limit: 1 })).commits[0]!.commit, before);
+    assert.equal(await t.read("a.txt"), "a\n");
+    // A fresh mount of the head works.
+    const { vmId } = await t.boot();
+    assert.equal((await t.exec(vmId, "cat a.txt")).stdout, "a\n");
+    await t.camel.close();
+  });
+});

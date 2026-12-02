@@ -323,6 +323,7 @@ All in the example configs; you only change resource names.
 | `CAMELFS_VM_IDLE_TIMEOUT_S` | `60` | Idle seconds before a workspace container is stopped |
 | `CAMELFS_BASE` | `image` | What a workspace container boots from: `image` (the camelFS image) or `snapshot` (a snapshot of Cloudflare's stock image with our daemon and tools, faster on hosts that have not pulled our image). See [Base snapshot](#base-snapshot). Any other value is refused |
 | `CAMELFS_BASE_TEST_HOOKS` | unset | Test only (the pilot): `true` lets `POST /v2/internal/camelfs/base/test-invalidate` point the base at a missing snapshot, adds `bench-boot` (one timed container start), and lets any tenant key call the base routes. Never set it in production |
+| `CAMELFS_TEST_HOOKS` | unset | Test only (the E2E suite's own Worker config): `true` lets a test hold a lineage's next checkpoint at a named step or drop its next delta ack. Never set it in a deployment |
 | `CAMELFS_URL` | `http://127.0.0.1:8790` | An external camelfsd, with `CAMELFS_BACKEND=http` (self-hosting) |
 | `AGENTCORE_COMPAT_ENABLED` | on | `false`, `0`, `off` or `no` answers 404 on the AgentCore routes |
 | `V1_MIGRATION` | `off` | camelAI's own v1 account claims (`claim`). Leave it `off` |

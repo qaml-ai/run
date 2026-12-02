@@ -53,8 +53,19 @@ export default {
     if (exec && request.method === "POST") {
       const namespace = env.CAMELFS_LINEAGE_DO!;
       const stub = namespace.get(namespace.idFromName(decodeURIComponent(exec[1]!)));
-      const body = (await request.json()) as { command: string; networkKey?: string; accessKey?: string };
+      const body = (await request.json()) as { command: string; networkKey?: string; accessKey?: string; execId?: string };
       return asJson(() => (stub as unknown as CamelfsLineageDO).execVm(decodeURIComponent(exec[2]!), { execId: `t${Date.now()}`, ...body }));
+    }
+    // Holds a lineage's next checkpoint at a step, or drops its next delta ack (CAMELFS_TEST_HOOKS=true only).
+    const hook = /^\/_test\/checkpoint-hook\/([^/]+)$/.exec(url.pathname);
+    if (hook && request.method === "POST") {
+      const namespace = env.CAMELFS_LINEAGE_DO!;
+      const stub = namespace.get(namespace.idFromName(decodeURIComponent(hook[1]!)));
+      const { at, ms } = (await request.json()) as { at: "after_first_chunk" | "before_commit" | "drop_ack"; ms?: number };
+      return asJson(async () => {
+        await (stub as unknown as CamelfsLineageDO).setTestHook(at, ms);
+        return { ok: true };
+      });
     }
     // A codemode script's `await fs.writeFile(path, content)` as the agent (the global its codemode tool exposes).
     const codemodeWrite = /^\/_test\/codemode-write\/([^/]+)$/.exec(url.pathname);

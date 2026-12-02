@@ -164,6 +164,8 @@ export interface Env {
   CAMELFS_ENV_WORKFLOW?: Workflow<EnvironmentWorkflowParams>;
   /** "true": the admin route may point the base at an invalid snapshot id, to test the canary (pilot only). */
   CAMELFS_BASE_TEST_HOOKS?: string;
+  /** "true": test runs may hold a lineage's checkpoint at a named step or drop one delta ack (tests only). */
+  CAMELFS_TEST_HOOKS?: string;
   /** Idle seconds before a workspace VM is reaped (default 60). */
   CAMELFS_VM_IDLE_TIMEOUT_S?: string;
   /** Test-only overrides of the lineage DO storage maintenance budgets (bytes). */

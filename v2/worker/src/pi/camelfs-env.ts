@@ -1317,11 +1317,16 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           // The command ran, but its file changes are not committed yet. They are still in the live
           // workspace and the next command re-collects them; the model must know not to trust the
           // repo view for these files and to stop if it keeps happening.
-          const note =
-            `\ncamelfs: the file changes from this command were NOT committed ` +
-            `(${execRes.commit.error.code}: ${execRes.commit.error.message}). ` +
-            `They are still in the live workspace and will be committed with the next command; ` +
-            `if this repeats, stop and report it.\n`;
+          const lost = execRes.commit.error.code === "vm_lost";
+          if (lost) opts.clearVmSession?.(branch, session.vmId);
+          const note = lost
+            ? `\ncamelfs: the command ran, but the sandbox was lost before its file changes were committed ` +
+              `(${execRes.commit.error.code}). Those changes are gone: the workspace is back at the last commit. ` +
+              `Do not assume the command's files exist; check, and redo what is needed.\n`
+            : `\ncamelfs: the file changes from this command were NOT committed ` +
+              `(${execRes.commit.error.code}: ${execRes.commit.error.message}). ` +
+              `They are still in the live workspace and will be committed with the next command; ` +
+              `if this repeats, stop and report it.\n`;
           execRes = { ...execRes, stderr: `${execRes.stderr ?? ""}${note}` };
         }
 
