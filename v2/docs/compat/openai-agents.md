@@ -43,8 +43,8 @@ with a function tool through the Python SDK. Code: `v2/worker/src/compat/openai/
 | `spend_control.limit` (USD) | Each turn gets `spendLimitUsd` = limit − consumed. At the limit the session is `budget_reached` |
 | Model name | `gpt-5.5` → `openai/gpt-5.5`. A name with a `/` (`azure/…`, `openrouter/…`) passes through. A model with no known price fails its turn with `model_price_unknown` |
 | Artifact | An immutable snapshot of a file under `/workspace/outputs` that a turn changed, at the commit the turn ended at (see Artifacts) |
-| Automation (`existing_session`) | A camelRun schedule on the target session's agent (cron with time zone, or a one-time `runAt`) |
-| Automation (`new_session`) | A facade timer in the tenant's TenantDO (`compat_timers`). Each occurrence runs once as a durable task (`auto-<tenant>-<automation>-<dueAt>`, Cloudflare Workflows or the self-host `durable_object` engine) that creates a session through `POST /agents/sessions` (see Automations) |
+| Automation | A facade timer in the tenant's TenantDO (`compat_timers`). Each occurrence runs once as a durable task (`auto-<tenant>-<automation>-<dueAt>`, Cloudflare Workflows or the self-host `durable_object` engine): `new_session` creates a session through `POST /agents/sessions`, `existing_session` starts a turn on the session within its spend limit (see Automations) |
+| Automation invocation | A facade document of its own (`oai.automation_invocation`, parent the automation); the last 50 are kept |
 
 ### Function tools
 
@@ -74,7 +74,7 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 | Endpoint | Status | Notes |
 | --- | --- | --- |
 | `POST/GET /agents`, `GET/POST/DELETE /agents/{id}` | Supported | Cursor pages (`after`, `limit` ≤ 100, `order`) |
-| `POST /agents/sessions` | Supported | `agent_id` and/or inline `agent`, `environment` (with `inline` and `file_id` `files`), `input` (text and `input_image`), `stream`, `metadata`, `spend_control`, `prompt_cache_options` (recorded), `vault_ids` (see Vaults). `review: auto_review` is 400. A first turn that cannot start fails the request, and no session is created. `Server-Timing` (`authorize`, `prepare`, `init`, and `files` when files or images were written) |
+| `POST /agents/sessions` | Supported | `agent_id` and/or inline `agent`, `environment` (with `inline` and `file_id` `files`), `input` (text and `input_image`), `stream`, `metadata`, `spend_control`, `prompt_cache_options` (recorded), `vault_ids` (see Vaults). `review: auto_review` is 400. A first turn that cannot start fails the request, and no session is created. An `Idempotency-Key` names the session (see Idempotent session creation). `Server-Timing` (`authorize`, `prepare`, `init`, and `files` when files or images were written) |
 | `POST /agents/sessions` with `stream: true` | Supported | Starts with `agent.session.created`, ends with `data: [DONE]` once the session is idle. `toolHandlers` work |
 | `GET /agents/sessions`, `GET/DELETE /agents/sessions/{id}` | Supported | `agent_id` and `metadata[key]=value` filters. `has_more` is true exactly when another session follows (see Pages) |
 | `POST /agents/sessions/{id}` (update) | Partial | `agent.{model, reasoning, service_tier, tools}`, `metadata`, `spend_control`, `prompt_cache_options`, `vault_ids` (replaces them; `null` or `[]` clears). Any other parameter, top level or in `agent` (also `agent.instructions`), is `400 unknown_parameter` naming it (`Unknown parameter: 'x'.`), as at OpenAI. `access_programs` is `400 unsupported_parameter` |
@@ -86,7 +86,7 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 | `GET /agents/sessions/{id}/traces` | Supported | One OTLP JSON trace per root turn that ended, built from camelRun's run, history and child runs |
 | `POST/GET /agents/environments`, `GET /agents/environments/{id}` | Partial | `openai_hosted`, with `network` enforced (see Network policy) and up to 10 `vault_ids` (see Vaults). Usable as `environment_id`. `files` on a stored environment are 400 (pass them inline in the session's `environment`) |
 | `/agents/environments/templates`, `/agents/environments/{id}/files` | Not supported | 400 |
-| `/agents/automations` (CRUD, pause, resume), `…/invocations` | Partial | `existing_session` and `new_session` targets (see Automations). A manual invocation delivers now. Scheduled fires of `existing_session` automations are not listed as invocations |
+| `/agents/automations` (CRUD, pause, resume), `…/invocations` | Partial | `existing_session` and `new_session` targets (see Automations). A manual invocation delivers now |
 | `POST/GET /files`, `GET/DELETE /files/{id}`, `GET /files/{id}/content` | Supported | Purposes `user_data`, `vision`, `assistants`; up to 20 MiB per file; `expires_after`. See Files API |
 | `POST/GET /vaults`, `GET/POST/DELETE /vaults/{id}`, `…/credentials[/{id}]` | Partial | `static_bearer` credentials only; `mcp_oauth` and `environment_variable` are 400 (see Vaults) |
 | `/assistants` | Gone | 410, as at OpenAI since 2026-08-26 |
@@ -331,6 +331,16 @@ bare image.
 - A backend without container snapshots (a local daemon override) refuses an environment with packages or setup
   commands with `501 environment_unsupported`.
 
+## Idempotent session creation
+
+OpenAI does not document `Idempotency-Key` on `POST /agents/sessions`. camelRun takes the safest reading: the key
+names the session (its id is derived from the tenant and the key), so a retried create cannot make a second session
+or start a second first turn. A create whose key already names a session returns that session as a create does (with
+`stream: true`, its stream from the start) and changes nothing; if that session's first turn never started (the
+first attempt failed between the two), it is started then, under the same key. A create racing one with the same key
+that is still being undone gets `503 idempotent_create_in_progress`; retry it. A key is never reused for another
+session while its session exists: deleting the session frees the key.
+
 ## Automations
 
 `POST /agents/automations` takes OpenAI's two schedule types and both targets:
@@ -341,8 +351,12 @@ bare image.
 Bad cron expressions, unknown time zones, a past `run_at` and a field of the other type are 400s that name the field.
 Creating an automation makes it `active`; it does not run it.
 
-**`existing_session`** delivers `instructions` to that session: it is a camelRun schedule on the session's agent, and
-each occurrence starts a turn there (queued behind a running one). `session_id` filters the list to these.
+**`existing_session`** delivers `instructions` to that session: each occurrence starts a turn there (queued behind a
+running one), as a manual invocation would. The session's spend limit is read when the occurrence runs, not when it
+was scheduled: a session at its limit is refused (a `failed` invocation with `session_budget_exceeded`, no turn), and
+an admitted turn gets the rest of the limit as its own (`spendLimitUsd` = limit − consumed). A turn already running
+when the limit is lowered is not stopped by that, so a session can end one turn's spend past a lowered limit.
+`session_id` filters the list to these.
 
 **`new_session`** creates a new session on each occurrence. The target takes exactly one of `agent_id` and `agent`, plus
 `environment`, `input` (user messages: `input_text`, `input_image`) and `metadata`:
@@ -354,7 +368,9 @@ each occurrence starts a turn there (queued behind a running one). `session_id` 
   credentials as `"[redacted]"`. `environment` shows what was given (`null` for what was not), and leaves out setup
   commands, variables and file contents (inline files show `path`, `size_bytes` and `type`).
 - **Each fire.** A fire sends the saved request to the worker's own `POST /openai/v1/agents/sessions`, with the
-  invocation id as its `Idempotency-Key`. A fired session is therefore created as a client's would be:
+  invocation id as its `Idempotency-Key`, which names the session: a retried fire whose first attempt created the
+  session (and lost the answer) gets that session back, not a second one. A fired session is created as a client's
+  would be:
   - the agent's current config (for `agent_id`) is copied in;
   - the environment's network policy is enforced, its build is used, and its files are written;
   - admission, credits and billing apply;
@@ -364,9 +380,12 @@ each occurrence starts a turn there (queued behind a running one). `session_id` 
   variables and file data. At most 300,000 bytes of JSON.
 - **How an occurrence runs.** The tenant's TenantDO keeps the timer; when it is due, the alarm only starts the
   occurrence's Workflow (`OpenAIAutomationWorkflow`, instance `auto-<tenant>-<automation>-<dueAt>`), so an alarm that
-  fires twice for one occurrence finds the instance already there and nothing runs twice. The Workflow records the
-  invocation `queued`, creates the session and starts its run (idempotent by the invocation id; a 429 or 5xx is
-  retried, four times with backoff), and records the outcome (`completed`, or `failed` with the last error). The
+  fires twice for one occurrence finds the instance already there and nothing runs twice. A start that fails (or whose
+  answer is lost) is retried a minute later for the same occurrence time, so the retry finds the same instance. The
+  Workflow records the invocation `queued`, delivers it (idempotent by the invocation id; a 429 or 5xx is retried, four
+  times with backoff), and records the outcome (`completed`, or `failed` with the last error). If the invocation
+  cannot be recorded at all, the Workflow records a `failed` invocation with `invocation_record_failed` (and
+  `source.automation: null`) instead, delivers nothing, and a one-time automation is `completed`. The
   occurrence is a durable task, so it runs on the deployment's engine (`DURABLE_TASK_ENGINE`): Cloudflare Workflows,
   or the `durable_object` engine of the self-host configs. A deployment with no engine for it refuses to create or
   resume a `new_session` automation with that engine's `503` (`workflows_not_configured`,
@@ -382,7 +401,9 @@ each occurrence starts a turn there (queued behind a running one). `session_id` 
     `error.message`, for example `insufficient_credits`).
 
   `completed` means the session accepted its input, not that the agent finished. A fire that is retried for the same
-  occurrence finds its invocation and does not create a second session. The last 50 invocations are kept.
+  occurrence finds its invocation and does not create a second session. Each invocation is its own document, so a
+  large target (up to the 300,000-byte request) does not grow the automation's document. The last 50 invocations are
+  kept.
 - **Manual invocations** (`POST …/invocations`, no body) deliver now, also while paused, with `source: { type: "manual" }`
   and `scheduled_at: null`. They do not change the schedule or use up a one-time run.
 - **Status.**
@@ -571,9 +592,12 @@ Dropped tools and environment settings are listed in `warnings`, and so is each 
 - **Not implemented:** files on stored environments, skills, plugins,
   `container_size` (recorded only); `mcp_oauth` and `environment_variable` vault credentials; environment templates; network denylists;
   `review: auto_review`; self-hosted environments; the Responses API (`/openai/v1/responses`).
-- **Automations on an existing session** fire as camelRun schedules on the session's agent, so their scheduled
-  occurrences are not listed as invocations (manual ones are), and a once automation of this kind stays `active` after
-  it ran.
+- **Automations on an existing session armed before 2026-12-02** were camelRun schedules on the session's agent,
+  which skipped the session's spend limit and were not listed as invocations. A TenantDO that loads code from
+  2026-12-02 on gives each active one a timer due at once; that fire removes the agent's schedule and re-arms the
+  automation on its timer (a past one-time automation becomes `completed`). While a TenantDO still runs older code (a
+  deferred update, up to 24 hours), an `existing_session` automation created or re-armed there stays a schedule until
+  that adoption.
 - **Steering:** a message sent while a turn runs steers it, and so does one sent while the turn waits for function
   results (OpenAI answers `202` there too). The message joins the parked turn (`whileRunning: "steer"` with
   `supersedeInputs: false`): the function call stays pending, and pi places the message after the tool round, so the
