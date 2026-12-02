@@ -1650,6 +1650,7 @@ async function discoverStandardMcpTools(
 
     for (const remoteTool of listed) {
       if (server.allowTools && !server.allowTools.includes(remoteTool.name)) continue;
+      if (server.denyTools?.includes(remoteTool.name)) continue;
       const qualifiedName = `${server.name}__${remoteTool.name}`;
       const parameters = normalizeMcpInputSchema(remoteTool.inputSchema) as unknown as JsonObject;
       const remoteName = remoteTool.name;

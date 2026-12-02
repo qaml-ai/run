@@ -165,6 +165,7 @@ import {
   type BlockedImagesStore,
 } from "./models.ts";
 import { modelErrorFromProvider, scrubProviderError } from "./provider-errors.ts";
+import { approvalListMatches } from "../lib/approval.ts";
 
 // Concurrency lease: TenantDO.acquireSlot grants SLOT_LEASE_TTL_MS; the run renews it while active.
 const SLOT_LEASE_TTL_MS = 600_000;
@@ -393,11 +394,8 @@ function tryParseStructuredOutput(text: string): unknown {
   return parsed.ok ? parsed.value : null;
 }
 
-/** `approvalRequired` entries are exact tool names, or a prefix ending in `*` (`docs__*` covers an MCP server). */
-export function approvalListMatches(list: readonly string[] | undefined, toolName: string): boolean {
-  if (!list?.length) return false;
-  return list.some((entry) => (entry.endsWith("*") ? toolName.startsWith(entry.slice(0, -1)) : entry === toolName));
-}
+/** `approvalRequired` matching (exact names, `prefix*`, `!name` exemptions): `lib/approval.ts`. */
+export { approvalListMatches };
 
 function formatCustomToolOutput(result: unknown): ToolExecutionResult {
   if (

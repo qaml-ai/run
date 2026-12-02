@@ -1292,15 +1292,22 @@ app.post("/v2/repos/:repoId/restore", async (c) => {
 
 // ---- 3. Durable Keyed Agents (`/v2/agents`, Native AgentDO RPC) ----
 
-/** `approvalRequired`: up to 256 tool names (or `prefix*`), each 1-128 characters of `[A-Za-z0-9_.:*-]`. */
+/**
+ * `approvalRequired`: up to 256 tool names, `prefix*` entries or `!name` exemptions (one exact tool taken out of a
+ * prefix entry), each 1-128 characters of `[A-Za-z0-9_.:*!-]`. Matching: `lib/approval.ts`.
+ */
 function normalizeApprovalRequired(raw: unknown): string[] {
   if (!Array.isArray(raw) || raw.length > 256) {
     throw new ApiError(400, "invalid_request", "`approvalRequired` must be an array of at most 256 tool names");
   }
   const out = new Set<string>();
   for (const entry of raw) {
-    if (typeof entry !== "string" || !/^[A-Za-z0-9_.:-]{1,127}\*?$|^\*$/.test(entry)) {
-      throw new ApiError(400, "invalid_request", "`approvalRequired` entries are tool names, optionally ending in `*`");
+    if (typeof entry !== "string" || !/^[A-Za-z0-9_.:-]{1,127}\*?$|^\*$|^![A-Za-z0-9_.:-]{1,127}$/.test(entry)) {
+      throw new ApiError(
+        400,
+        "invalid_request",
+        "`approvalRequired` entries are tool names, optionally ending in `*`, or `!name` to exempt one tool from a `*` entry",
+      );
     }
     out.add(entry);
   }

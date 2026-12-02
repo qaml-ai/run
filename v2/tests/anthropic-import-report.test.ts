@@ -259,7 +259,9 @@ describe("Claude Managed Agents import report", () => {
     has("permission", "honoured", /always_ask honoured for write/);
     // A restriction camelRun cannot enforce disables the tool rather than dropping the restriction.
     has("toolset", "dropped", /web_search imported disabled: its allowed_domains cannot be enforced/);
-    has("permission", "changed", /MCP server crm: always_ask by default with exceptions \(search\)/);
+    // The always_ask default still covers every tool but the always_allow exception, as at Anthropic.
+    has("permission", "honoured", /MCP server crm: always_ask on every tool except search \(always_allow\)/);
+    assert.ok(!t.some((d) => d.kind === "permission" && d.status === "changed"), JSON.stringify(t));
     has("mcp_server", "changed", /credential/);
     has("skill", "dropped", /xlsx/);
     has("skill", "needs_action", /skill_01QUARTERLY/);

@@ -5,6 +5,7 @@
  */
 import { ApiError, type AgentUpsertInput, type BuiltinSuite, type CustomToolSpec, type McpServerSpec, type RunRecord } from "../../types.ts";
 import { REDACTED, redactUrl } from "../../lib/redact.ts";
+import { approvalListMatches } from "../../lib/approval.ts";
 export { REDACTED, redactUrl };
 import { invalid, notSupported } from "./errors.ts";
 
@@ -394,26 +395,52 @@ export function camelConfigFor(agent: Json, opts: { model: ModelRoute }): AgentU
       });
     }
   }
+  const mcpServerNames = ((agent.mcp_servers as Json[]) ?? []).map((s) => s.name as string);
   for (const s of (agent.mcp_servers as Json[]) ?? []) {
-    const toolset = mcpToolsets.get(s.name as string);
+    const server = s.name as string;
+    const toolset = mcpToolsets.get(server);
     // An MCP server with no mcp_toolset is declared but exposes no tools, as in Managed Agents.
     if (!toolset) continue;
     const def = toolset.default_config as { enabled: boolean; permission_policy: Policy };
     const configs = (toolset.configs as Array<{ enabled: boolean; name: string; permission_policy: Policy }>) ?? [];
     // An agent stored before 'auto' was refused: refuse it here too rather than run it as always_allow.
     if ([def, ...configs].some((c) => (c.permission_policy as { type?: string }).type === "auto")) {
-      throw invalid(`mcp_toolset '${s.name as string}': permission_policy 'auto' is not supported by camelRun; use 'always_allow' or 'always_ask'`);
+      throw invalid(`mcp_toolset '${server}': permission_policy 'auto' is not supported by camelRun; use 'always_allow' or 'always_ask'`);
     }
-    const spec: McpServerSpec = { name: s.name as string, url: s.url as string };
+    const spec: McpServerSpec = { name: server, url: s.url as string };
+    // A configs entry overrides default_config for that tool; every other tool the server reports (now or later) gets
+    // default_config. Disabled tools are never registered, so their policy does not matter.
     if (!def.enabled) spec.allowTools = configs.filter((c) => c.enabled).map((c) => c.name);
+    else {
+      const denied = configs.filter((c) => !c.enabled).map((c) => c.name);
+      if (denied.length) spec.denyTools = denied;
+    }
     mcpServers.push(spec);
+    const qualified = (tool: string) => {
+      const name = `${server}__${tool}`;
+      if (!/^[A-Za-z0-9_.:-]{1,127}$/.test(name)) {
+        throw invalid(
+          `mcp_toolset '${server}': tool '${tool}' has its own permission_policy, but camelRun can only apply one to ` +
+            "tool names of letters, digits, '_', '.', ':' and '-' (127 characters with the server name)",
+        );
+      }
+      return name;
+    };
+    const enabled = configs.filter((c) => c.enabled);
     if (def.permission_policy.type === "always_ask") {
-      const allowed = configs.filter((c) => c.permission_policy.type !== "always_ask").map((c) => c.name);
-      // Per-tool always_allow exceptions under an always_ask default are not expressible as a prefix rule.
-      if (allowed.length === 0) approvalRequired.push(`${s.name as string}__*`);
-      else for (const c of configs) if (c.permission_policy.type === "always_ask") approvalRequired.push(`${s.name as string}__${c.name}`);
+      // Ask for every tool of the server, listed or not (deferred tools and tools the server adds later included)...
+      approvalRequired.push(`${server}__*`);
+      // ...except the ones explicitly set to always_allow. An exemption that another server's prefix also covers
+      // (server 'a' tool 'b__c' and server 'a__b' tool 'c' are both 'a__b__c') is not emitted: it keeps asking.
+      for (const c of enabled) {
+        if (c.permission_policy.type !== "always_allow") continue;
+        const name = qualified(c.name);
+        const shadowed = mcpServerNames.some((o) => o !== server && name.startsWith(`${o}__`));
+        if (!shadowed) approvalRequired.push(`!${name}`);
+      }
     } else {
-      for (const c of configs) if (c.permission_policy.type === "always_ask") approvalRequired.push(`${s.name as string}__${c.name}`);
+      // Only the tools explicitly set to always_ask wait; every other tool runs, as under Managed Agents.
+      for (const c of enabled) if (c.permission_policy.type === "always_ask") approvalRequired.push(qualified(c.name));
     }
   }
   const model = agent.model as Json;
@@ -497,11 +524,7 @@ export function toolClassifier(agent: Json): ToolClassifier {
   const customTools = new Set((cfg.tools ?? []).map((t) => t.name));
   const mcpServers = new Set(((agent.mcp_servers as Json[]) ?? []).map((s) => s.name as string));
   const approvals = cfg.approvalRequired ?? [];
-  return {
-    customTools,
-    mcpServers,
-    askTools: (name) => approvals.some((e) => (e.endsWith("*") ? name.startsWith(e.slice(0, -1)) : e === name)),
-  };
+  return { customTools, mcpServers, askTools: (name) => approvalListMatches(approvals, name) };
 }
 
 function textBlocks(text: unknown): Json[] {

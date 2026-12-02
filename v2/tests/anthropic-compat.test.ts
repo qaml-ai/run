@@ -913,6 +913,30 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     });
     assert.ok((await client.beta.sessions.create({ agent: withMcp.id, environment_id: mcpOk.id })).id);
 
+    // A mixed MCP policy reaches the camelRun agent whole: the always_ask default covers every unlisted tool (and
+    // tools the server reports later), only the always_allow tool is exempt, and a disabled tool is never registered.
+    const mixed = await client.beta.agents.create({
+      name: "mcp mixed",
+      model: "mock/echo",
+      mcp_servers: [{ type: "url", name: "docs", url: "https://mcp.example.net/sse" }],
+      tools: [
+        {
+          type: "mcp_toolset",
+          mcp_server_name: "docs",
+          configs: [
+            { name: "search", permission_policy: { type: "always_allow" } },
+            { name: "purge", enabled: false },
+          ],
+        },
+      ],
+    });
+    const mixedSession = await client.beta.sessions.create({ agent: mixed.id, environment_id: mcpOk.id });
+    const mixedCamel = await fetch(`${workerUrl}/v2/agents/cma_${mixedSession.id}`, { headers: { authorization: `Bearer ${tenantKey}` } });
+    assert.equal(mixedCamel.status, 200, await mixedCamel.clone().text());
+    const mixedState = (await mixedCamel.json()) as { approvalRequired: string[]; mcpServers: Array<{ name: string; denyTools?: string[] }> };
+    assert.deepEqual(mixedState.approvalRequired, ["docs__*", "!docs__search"]);
+    assert.deepEqual(mixedState.mcpServers.map((m) => [m.name, m.denyTools]), [["docs", ["purge"]]]);
+
     // On /v2 a browser cannot be kept to the allowed hosts (pages load subresources from anywhere): refused, not partial.
     const browserLimited = await fetch(`${workerUrl}/v2/agents/net-browser`, {
       method: "PUT",
