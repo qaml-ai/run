@@ -35,9 +35,9 @@ export function NewAgentSheet({ open, onOpenChange, agents }: {
   agents?: AgentSummary[];
 }) {
   // The form says whether it holds edits: Escape, a click outside and the close button then ask before dropping them.
-  const [dirty, setDirty] = useState(false);
+  const [form, setForm] = useState<FormState>(IDLE);
   const close = () => onOpenChange(false);
-  const guard = useSheetGuard(open && dirty, close, "Your new agent hasn't been created.");
+  const guard = useSheetGuard(open && form.dirty, close, "Your new agent hasn't been created.", { busy: form.busy });
   return (
     <Sheet open={open} onOpenChange={(next, details) => (next ? onOpenChange(true) : guard.onOpenChange(next, details))}>
       <SheetContent>
@@ -45,7 +45,7 @@ export function NewAgentSheet({ open, onOpenChange, agents }: {
           <SheetTitle>New agent</SheetTitle>
           <SheetDescription>An agent is a conversation that keeps its memory and files. You can change all of this later.</SheetDescription>
         </SheetHeader>
-        <NewAgentForm agents={agents} onDirtyChange={setDirty} onCancel={close} onCreated={id => {
+        <NewAgentForm agents={agents} onState={setForm} onLeave={guard.release} onCancel={close} onCreated={id => {
           guard.release();
           close();
           navigate(`agents/${id}`);
@@ -56,9 +56,15 @@ export function NewAgentSheet({ open, onOpenChange, agents }: {
   );
 }
 
-function NewAgentForm({ agents, onDirtyChange, onCancel, onCreated }: {
+type FormState = { dirty: boolean; busy: boolean };
+const IDLE: FormState = { dirty: false, busy: false };
+
+function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
   agents?: AgentSummary[];
-  onDirtyChange: (dirty: boolean) => void;
+  /** Whether it holds edits, and whether creating is on its way. */
+  onState: (state: FormState) => void;
+  /** Leaving for a taken name's agent with nothing else typed: nothing to ask about. */
+  onLeave: () => void;
   onCancel: () => void;
   onCreated: (id: string) => void;
 }) {
@@ -87,10 +93,10 @@ function NewAgentForm({ agents, onDirtyChange, onCancel, onCreated }: {
   const conflict = listed ? { name, id: listed.id } : taken?.name === name ? taken : undefined;
 
   // Anything typed or picked is an edit.
-  const dirty = !!name || definition !== NONE || !!model.trim() || !!instructions.trim() || !sameItems(builtins, DEFAULT_TOOLS)
-    || repoId !== NONE;
-  useEffect(() => onDirtyChange(dirty), [dirty]);
-  useEffect(() => () => onDirtyChange(false), []);
+  const edited = definition !== NONE || !!model.trim() || !!instructions.trim() || !sameItems(builtins, DEFAULT_TOOLS) || repoId !== NONE;
+  const dirty = !!name || edited;
+  useEffect(() => onState({ dirty, busy }), [dirty, busy]);
+  useEffect(() => () => onState(IDLE), []);
 
   const chosen = definition === NONE ? undefined : definitions.data?.definitions.find(def => def.slug === definition);
   // With a definition, the agent takes its model, instructions and tools unless you customize them here.
@@ -179,7 +185,13 @@ function NewAgentForm({ agents, onDirtyChange, onCancel, onCreated }: {
           {conflict ? (
             <p id="agent-name-taken" role="alert" className="text-destructive text-[13px]/5">
               An agent named {conflict.name} already exists.{" "}
-              <Link to={`agents/${conflict.id}`} className="text-foreground font-medium underline underline-offset-4">Open it</Link>
+              <Link
+                to={`agents/${conflict.id}`}
+                className="text-foreground font-medium underline underline-offset-4"
+                onClick={() => { if (!edited) onLeave(); }}
+              >
+                Open it
+              </Link>
             </p>
           ) : missingName && !name ? (
             <p id="agent-name-missing" role="alert" className="text-destructive text-[13px]/5">Give the agent a name.</p>

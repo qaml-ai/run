@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import {
   AlertTriangle, ArrowRight, Copy, MessageSquare, KeyRound, Pencil, PlugZap, Plus, Power, Trash2,
 } from "lucide-react";
@@ -14,6 +14,7 @@ import { EmptyCell, RefLink, Table, TableBody, TableCell, TableFrame, TableHead,
 import { EmptyState, ErrorAlert, TabIntro } from "@/components/common";
 import { RelativeTime } from "@/components/relative-time";
 import { RowMenu, type RowMenuItem } from "@/components/row-menu";
+import { SheetEditsProvider, useSheetGuard } from "@/components/sheet-guard";
 import { Status, StatusBadge } from "@/components/status";
 import { api, isLegacyChannel, useApi, type AgentSummary, type Channel, type Definition } from "@/lib/api";
 import { revealSoon } from "@/lib/focus";
@@ -245,20 +246,21 @@ export function ChannelsPage() {
         </TableFrame>
       )}
       {open && (
-        <Sheet open onOpenChange={value => { if (!value) setOpen(undefined); }}>
-          <SheetContent initialFocus={() => (open.from === "edit" ? document.getElementById(`edit-${open.channel.id}`) : null) ?? true}>
-            <ChannelView
-              key={open.channel.id}
-              listed={open.channel}
-              intent={open.intent}
-              notice={open.notice}
-              pairing={pairings[open.channel.id]}
-              onPairing={pairing => setPairing(open.channel.id, pairing)}
-              onClose={() => setOpen(undefined)}
-              {...handlers}
-            />
-          </SheetContent>
-        </Sheet>
+        <ChannelSheet
+          onClose={() => setOpen(undefined)}
+          initialFocus={() => (open.from === "edit" ? document.getElementById(`edit-${open.channel.id}`) : null) ?? true}
+        >
+          <ChannelView
+            key={open.channel.id}
+            listed={open.channel}
+            intent={open.intent}
+            notice={open.notice}
+            pairing={pairings[open.channel.id]}
+            onPairing={pairing => setPairing(open.channel.id, pairing)}
+            onClose={() => setOpen(undefined)}
+            {...handlers}
+          />
+        </ChannelSheet>
       )}
       {editing && (
         <EditChannelSheet
@@ -310,6 +312,23 @@ export function ChannelsPage() {
         </AlertDialogContent>
       </AlertDialog>
     </>
+  );
+}
+
+/** A channel's own sheet. Keys pasted in a step inside it (Slack's) ask before Escape or a click outside drops them. */
+function ChannelSheet({ onClose, initialFocus, children }: {
+  onClose: () => void;
+  initialFocus: () => HTMLElement | true;
+  children: ReactNode;
+}) {
+  const guard = useSheetGuard(false, onClose, "");
+  return (
+    <Sheet open onOpenChange={guard.onOpenChange}>
+      <SheetContent initialFocus={initialFocus}>
+        {guard.prompt}
+        <SheetEditsProvider value={guard.report}>{children}</SheetEditsProvider>
+      </SheetContent>
+    </Sheet>
   );
 }
 

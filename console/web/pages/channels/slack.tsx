@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "rea
 import { AlertTriangle, ExternalLink, Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { useSheetEdits } from "@/components/sheet-guard";
 import { api, type Channel, type ChannelEvent } from "@/lib/api";
 import { slackAppMade } from "@/lib/channel-activity";
 import { revealFirstInvalid, revealSoon } from "@/lib/focus";
@@ -41,6 +42,8 @@ function SlackConnect({ channel, onConnected }: { channel: Channel; onConnected:
   const [checked, setChecked] = useState(false);
   const [busy, setBusy] = useState(false);
   const [refused, setRefused] = useState<{ field: "token" | "secret"; message: string }>();
+  // Pasted keys are edits: closing the sheet asks before dropping them.
+  useSheetEdits(!!botToken.trim() || !!signingSecret.trim(), "The Slack keys you pasted haven't been saved.");
   const tokenId = `slack-token-${channel.id}`;
   const secretId = `slack-secret-${channel.id}`;
   const tokenError = (checked ? slackTokenProblem(botToken) : undefined) ?? (refused?.field === "token" ? refused.message : undefined);

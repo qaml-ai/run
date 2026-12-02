@@ -73,8 +73,9 @@ edited; motifs pause offscreen and paint a still frame under reduced motion.
   ("Discard unsaved changes?" · Keep editing · Discard), Back and Forward included, and closing the tab asks through
   the browser. An agent's own tabs keep its draft and never ask. A sheet with unsaved edits asks the same way
   (`useSheetGuard`, `web/components/sheet-guard.tsx`) when Escape, a click outside or its close button would close it,
-  and when you leave the page; Cancel and Save close it without asking. Anything typed or picked is an edit, a pasted
-  token included; picking a kind alone is not.
+  and when you leave the page; Cancel and Save close it without asking, and a save on its way keeps it open. Anything
+  typed or picked is an edit, a pasted token included (a step inside a sheet, like Slack's keys, reports its own with
+  `useSheetEdits`); picking a kind alone is not.
 - Lists that can grow are paged on the server or in the page; only the page in view is polled, and list pages never
   make a request per row.
 

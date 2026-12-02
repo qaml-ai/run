@@ -1,7 +1,11 @@
+import { useState } from "react";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { NavigationPrompt } from "../web/components/navigation-prompt";
+import { SheetEditsProvider, useSheetEdits, useSheetGuard } from "../web/components/sheet-guard";
+import { Input } from "../web/components/ui/input";
+import { Sheet, SheetContent, SheetTitle } from "../web/components/ui/sheet";
 import type { Channel } from "../web/lib/api";
 import { navigate } from "../web/lib/router";
 import { AgentsPage } from "../web/pages/agents";
@@ -200,4 +204,103 @@ it("Add channel: picking a kind alone isn't an edit; a pasted token is", async (
   fireEvent.click(asked.getByRole("button", { name: "Discard" }));
   await waitFor(() => expect(screen.queryByRole("dialog", { name: "Add channel" })).toBeNull());
   expect(writes).toEqual([]);
+});
+
+it("New agent opened from agents?new=1: Back with edits asks, and Keep editing leaves the address as the page tidied it", async () => {
+  stubApi();
+  history.replaceState(null, "", "/console/usage");
+  render(<><AgentsPage /><NavigationPrompt /></>);
+  navigate("agents?new=1");
+  const sheet = within(await screen.findByRole("dialog", { name: "New agent" }));
+  await waitFor(() => expect(location.search).toBe(""));
+  fireEvent.change(sheet.getByLabelText("Name"), { target: { value: "draft-bot" } });
+
+  history.back();
+  const asked = within(await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" }));
+  fireEvent.click(asked.getByRole("button", { name: "Keep editing" }));
+  await waitFor(() => expect(prompt()).toBeNull());
+  // Not agents?new=1 again: creating and then going Back mustn't open New agent a second time.
+  expect(location.pathname + location.search).toBe("/console/agents");
+  expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Name" }).value).toBe("draft-bot");
+});
+
+it("Escape on the prompt keeps the sheet and its edits", async () => {
+  stubApi();
+  render(<AgentsPage />);
+  await screen.findByRole("link", { name: agent.key });
+  fireEvent.click(screen.getByRole("button", { name: "New agent" }));
+  const sheet = within(await screen.findByRole("dialog", { name: "New agent" }));
+  fireEvent.change(sheet.getByLabelText("Name"), { target: { value: "draft-bot" } });
+  await escape();
+  await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
+  await escape();
+  await waitFor(() => expect(prompt()).toBeNull());
+  expect(screen.getByRole("dialog", { name: "New agent" })).toBeTruthy();
+  expect(screen.getByRole<HTMLInputElement>("textbox", { name: "Name" }).value).toBe("draft-bot");
+});
+
+it("New agent: a taken name's Open it asks only when more than the name was typed", async () => {
+  stubApi();
+  history.replaceState(null, "", "/console/agents");
+  render(<><AgentsPage /><NavigationPrompt /></>);
+  await screen.findByRole("link", { name: agent.key });
+  fireEvent.click(screen.getByRole("button", { name: "New agent" }));
+  const sheet = within(await screen.findByRole("dialog", { name: "New agent" }));
+  fireEvent.change(sheet.getByLabelText(/^Instructions/), { target: { value: "Be brief." } });
+  fireEvent.change(sheet.getByLabelText("Name"), { target: { value: agent.key } });
+  fireEvent.click(sheet.getByRole("link", { name: "Open it" }));
+  fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Keep editing" }));
+  await waitFor(() => expect(prompt()).toBeNull());
+  expect(location.pathname).toBe("/console/agents");
+
+  fireEvent.change(sheet.getByLabelText(/^Instructions/), { target: { value: "" } });
+  fireEvent.click(sheet.getByRole("link", { name: "Open it" }));
+  await waitFor(() => expect(location.pathname).toBe(`/console/agents/${agent.id}`));
+  expect(prompt()).toBeNull();
+});
+
+it("Duplicate: an untouched copy closes at once", async () => {
+  stubApi();
+  render(<DefinitionsPage />);
+  fireEvent.click(await screen.findByRole("button", { name: `Actions for ${definition.slug}` }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: /^Duplicate/ }));
+  await screen.findByRole("dialog", { name: "New definition" });
+  await escape();
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "New definition" })).toBeNull());
+  expect(prompt()).toBeNull();
+});
+
+function StepSheet({ onClose }: { onClose: () => void }) {
+  const guard = useSheetGuard(false, onClose, "");
+  return (
+    <Sheet open onOpenChange={guard.onOpenChange}>
+      <SheetContent>
+        <SheetTitle>Channel</SheetTitle>
+        {guard.prompt}
+        <SheetEditsProvider value={guard.report}><KeysStep /></SheetEditsProvider>
+      </SheetContent>
+    </Sheet>
+  );
+}
+
+function KeysStep() {
+  const [key, setKey] = useState("");
+  useSheetEdits(!!key.trim(), "The Slack keys you pasted haven't been saved.");
+  return <label>Bot token<Input value={key} onChange={event => setKey(event.target.value)} /></label>;
+}
+
+it("a step inside a sheet reports its own edits, with its own sentence", async () => {
+  const onClose = vi.fn();
+  render(<StepSheet onClose={onClose} />);
+  fireEvent.change(await screen.findByLabelText("Bot token"), { target: { value: "xoxb-1" } });
+  await escape();
+  const asked = within(await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" }));
+  expect(asked.getByText("The Slack keys you pasted haven't been saved.")).toBeTruthy();
+  fireEvent.click(asked.getByRole("button", { name: "Keep editing" }));
+  await waitFor(() => expect(prompt()).toBeNull());
+
+  fireEvent.change(screen.getByLabelText("Bot token"), { target: { value: "" } });
+  await escape();
+  expect(onClose).toHaveBeenCalledTimes(1);
+  expect(prompt()).toBeNull();
 });

@@ -11,7 +11,7 @@ import { Advanced } from "@/components/advanced";
 import { ErrorAlert } from "@/components/common";
 import { InfoTip } from "@/components/info-tip";
 import { SecretReveal } from "@/components/secret-reveal";
-import { isDismissal, useSheetGuard } from "@/components/sheet-guard";
+import { isDismissal, SheetEditsProvider, useSheetGuard } from "@/components/sheet-guard";
 import {
   api, CHANNEL_ACCESS, CHANNEL_SCOPES, isLegacyChannel, type AgentSummary, type Channel, type ChannelScope,
   type Definition,
@@ -64,10 +64,11 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
   const hasAccess = !legacy && kind !== "http";
   const secrets = !legacy && (kind === "telegram" || kind === "slack");
   // Anything typed or picked is an edit, a pasted token included: Escape, a click outside and the close button ask first.
-  const dirty = name !== channel.name || definition !== (channel.definition ?? NONE) || scope !== (channel.scope ?? CHANNEL_SCOPES[kind][0])
-    || access.mode !== initialMode || access.allow !== (channel.access?.allow ?? []).join(", ")
-    || limitsEdited(limits, limitInputs(channel.limits)) || !!botToken.trim() || !!signingSecret.trim();
-  const guard = useSheetGuard(dirty, onClose, `Your edits to ${channel.name} haven't been saved.`);
+  const dirty = name.trim() !== channel.name || definition !== (channel.definition ?? NONE)
+    || scope !== (channel.scope ?? CHANNEL_SCOPES[kind][0]) || access.mode !== initialMode
+    || access.allow.trim() !== (channel.access?.allow ?? []).join(", ") || limitsEdited(limits, limitInputs(channel.limits))
+    || !!botToken.trim() || !!signingSecret.trim();
+  const guard = useSheetGuard(dirty, onClose, `Your edits to ${channel.name} haven't been saved.`, { busy });
   const clash = name.trim() ? takenName(name, channels, channel.id) : undefined;
   const nameError = !name.trim() ? "Give the channel a name." : clash ? `A channel named ${clash.name} already exists.` : undefined;
   const accessError = hasAccess ? accessProblem(access) : undefined;
@@ -332,14 +333,16 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
   const limitError = kind && limitFields(kind).some(field => badLimit(limits[field.key])) ? "Limits are whole numbers from 1." : undefined;
   const invalid = !!(nameError || answerError || tokenError || accessError || replyError || limitError);
 
-  // Anything typed or picked is an edit, a pasted token included, until the channel is made. Picking a kind alone isn't.
+  // Anything typed or picked is an edit, a pasted token included, until the channel is made. Picking a kind alone isn't,
+  // nor "No definition" when it's the only choice (it's picked for you). Once made, the Slack keys step reports its own.
+  const choosable = !!definitions?.length || startable.length > 0;
   const dirty = !created && (
-    name.trim() !== (starting.name ?? "").trim() || (!!definition && definition !== NONE && definition !== (starting.definition ?? ""))
+    name.trim() !== (starting.name ?? "").trim() || (choosable && definition !== (starting.definition ?? ""))
     || !!botToken.trim() || !!address.trim() || !!fromName.trim() || !!replyUrl.trim() || secret !== startSecret || !!access.allow.trim()
     || (!!kind && (access.mode !== (kind === "email" ? "allowlist" : "owner") || scope !== CHANNEL_SCOPES[kind][0]
       || limitsEdited(limits, limitInputs(DEFAULT_LIMITS[kind]))))
   );
-  const guard = useSheetGuard(dirty, onClose, "Your new channel hasn't been added.");
+  const guard = useSheetGuard(dirty, onClose, "Your new channel hasn't been added.", { busy });
 
   function choose(next: Kind) {
     setKind(next);
@@ -747,7 +750,7 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
         initialFocus={() => (starting.kind ? document.getElementById("channel-name") : document.querySelector<HTMLElement>("#channel-kind [role=radio]")) ?? true}
       >
         {guard.prompt}
-        {content}
+        <SheetEditsProvider value={guard.report}>{content}</SheetEditsProvider>
       </SheetContent>
     </Sheet>
   );
