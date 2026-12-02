@@ -1,5 +1,7 @@
-import { useEffect, useState } from "react";
-import { Check, CircleStop, Copy, Eraser, Minimize2, Trash2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Check, CircleStop, Code, Copy, Eraser, Minimize2, Trash2 } from "lucide-react";
+import { ChannelAgentInfo, ChannelOrigin, DefinitionChannels, TestConversationNote } from "@/components/agent-channels";
+import { CallFromCodeDialog } from "@/components/agent-code";
 import { ConfirmDialog, DeleteAgentDialog, DuplicateAgentDialog } from "@/components/agent-dialogs";
 import { StatusPanel } from "@/components/brand";
 import { ErrorAlert } from "@/components/common";
@@ -11,7 +13,9 @@ import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbP
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { RefLink } from "@/components/ui/table";
-import { api, useApi, type AgentDetail } from "@/lib/api";
+import { refreshAgentIndex, reloadAgentIndex } from "@/lib/agent-index";
+import { AGENT_IS, channelAgentName, channelConversation, isChannelTestAgent } from "@/lib/agents";
+import { api, useApi, type AgentDetail, type Channel } from "@/lib/api";
 import { followsDefault, useAccountDefault } from "@/lib/default-model";
 import { routeFor } from "@/lib/nav";
 import { Link, navigate, useNavigationGuard, usePath } from "@/lib/router";
@@ -32,11 +36,12 @@ const TABS = [
   { tab: "settings", label: "Settings" },
 ] as const;
 
-type Dialog = "duplicate" | "summarize" | "clear" | "delete" | "stop";
+type Dialog = "code" | "duplicate" | "summarize" | "clear" | "delete" | "stop";
 
 /**
  * One agent, as a page with URL tabs: Chat (no tab), Runs, Files, Schedules and Settings. The header names it, says
- * whether it's running, and holds the lifecycle actions: Stop run while it runs, the rest in the `…` menu.
+ * whether it's running, and holds the actions: Stop run while it runs, the rest in the `…` menu, Call from code first.
+ * An agent a channel made is named by its channel and conversation; a channel's test agent says so, with the way back.
  */
 export function AgentPage({ id }: { id: string }) {
   const current = routeFor(usePath()).tab;
@@ -46,6 +51,28 @@ export function AgentPage({ id }: { id: string }) {
   const data = agent.data;
   const accountDefault = useAccountDefault();
   useEffect(() => setRunning(data?.status === "running"), [data?.status]);
+  // Moving to another tab reads the agent again, so the header is current where you land (Run again opens Chat).
+  const { reload: reloadAgent } = agent;
+  const shownTab = useRef(current);
+  useEffect(() => {
+    if (shownTab.current === current) return;
+    shownTab.current = current;
+    void reloadAgent();
+  }, [current, reloadAgent]);
+  // When this agent's state changes (a run starts or ends, an answer goes in), the shared agent list reads again, so
+  // the sidebar's Needs you count follows without waiting for its next poll.
+  const state = data ? `${data.status}:${data.lastRun?.id ?? ""}:${data.lastRun?.status ?? ""}` : undefined;
+  const seenState = useRef(state);
+  useEffect(() => {
+    if (!state || seenState.current === state) return;
+    const first = seenState.current === undefined;
+    seenState.current = state;
+    if (!first) void refreshAgentIndex();
+  }, [state]);
+  // Channels, read once: to name an agent a channel made (`ch_…`), and to show the ones that use this agent's definition.
+  const madeByChannel = !!data?.key.startsWith("ch_");
+  const channelsRes = useApi<{ channels?: Channel[] }>(madeByChannel || data?.definition ? "/v2/channels" : undefined);
+  const channels = channelsRes.data?.channels;
 
   const [dialog, setDialog] = useState<Dialog>();
   const [notice, setNotice] = useState<string>();
@@ -65,7 +92,10 @@ export function AgentPage({ id }: { id: string }) {
     allows: own,
   });
   useEffect(() => {
-    if (deleted) navigate("agents");
+    if (!deleted) return;
+    // The lists (and the sidebar's count) drop it now, not at their next read.
+    void reloadAgentIndex();
+    navigate("agents");
   }, [deleted]);
 
   useEffect(() => {
@@ -84,7 +114,8 @@ export function AgentPage({ id }: { id: string }) {
       />
     );
   }
-  if (!data) {
+  // A channel's agent waits for its channel's name rather than flash its key.
+  if (!data || (madeByChannel && !channelsRes.data && !channelsRes.error)) {
     return (
       <>
         <ErrorAlert error={agent.error} />
@@ -95,6 +126,12 @@ export function AgentPage({ id }: { id: string }) {
 
   const isRunning = data.status === "running";
   const base = `/v2/agents/${encodeURIComponent(data.id)}`;
+  // A channel's agent goes by its channel and conversation ("support-bot · Test conversation"); with its channel not
+  // found (deleted since), by its key.
+  const fromChannel = channelConversation(data.key, channels);
+  const named = channelAgentName(data.key, channels);
+  const name = named ? `${named.channel} · ${named.conversation}` : data.key;
+  const testAgent = isChannelTestAgent(data.key);
 
   // The run Stop would end: the agent's latest run while one is active.
   const active = isRunning && data.lastRun && (data.lastRun.status === "running" || data.lastRun.id === data.activeRunId) ? data.lastRun : undefined;
@@ -105,17 +142,28 @@ export function AgentPage({ id }: { id: string }) {
         breadcrumb={
           <Breadcrumb>
             <BreadcrumbList>
-              <BreadcrumbItem><BreadcrumbLink render={<Link to="agents" />}>Agents</BreadcrumbLink></BreadcrumbItem>
+              {/* A test agent isn't listed under Agents: it belongs to its channel. */}
+              <BreadcrumbItem>
+                {testAgent
+                  ? <BreadcrumbLink render={<Link to="integrations/channels" />}>Channels</BreadcrumbLink>
+                  : <BreadcrumbLink render={<Link to="agents" />}>Agents</BreadcrumbLink>}
+              </BreadcrumbItem>
               <BreadcrumbSeparator />
-              <BreadcrumbItem><BreadcrumbPage>{data.key}</BreadcrumbPage></BreadcrumbItem>
+              <BreadcrumbItem><BreadcrumbPage>{name}</BreadcrumbPage></BreadcrumbItem>
             </BreadcrumbList>
           </Breadcrumb>
         }
-        title={data.key}
-        info="Your code reaches this agent by its name. Its history and files stay between runs."
+        title={named ? (
+          <>
+            {named.channel}
+            {/* The conversation wraps whole, with its "·", and breaks anywhere only when it's longer than a line. */}
+            <span className="text-muted-foreground font-normal"> <span className="inline-block max-w-full break-all">· {named.conversation}</span></span>
+          </>
+        ) : data.key}
+        info={fromChannel ? <ChannelAgentInfo found={fromChannel} agentKey={data.key} /> : `${AGENT_IS} Your code reaches it by its name.`}
         infoLabel="About this agent"
-        docs="concepts"
-        docsLabel="Agents docs"
+        docs={fromChannel ? "channels" : "concepts"}
+        docsLabel={fromChannel ? "Channels docs" : "Agents docs"}
         status={<Status status={headerStatus(data)} />}
         actions={
           <>
@@ -128,8 +176,9 @@ export function AgentPage({ id }: { id: string }) {
             )}
             <RowMenu
               size="icon"
-              label={`More actions for ${data.key}`}
+              label={`More actions for ${name}`}
               items={[
+                { label: "Call from code", description: "Code that sends it a message and prints the reply.", icon: <Code />, onSelect: () => setDialog("code") },
                 { label: "Duplicate", description: "Copy this agent with its history and files.", icon: <Copy />, onSelect: () => setDialog("duplicate") },
                 { label: "Summarize history", description: "Replaces old messages with a summary to save tokens.", icon: <Minimize2 />, onSelect: () => setDialog("summarize") },
                 { label: "Clear conversation", description: "Deletes every message. Files, settings and schedules stay.", icon: <Eraser />, onSelect: () => setDialog("clear") },
@@ -144,11 +193,18 @@ export function AgentPage({ id }: { id: string }) {
             <AgentModel agent={{ model: data.model, effectiveModel: followsDefault(data.model) ? accountDefault : undefined }} />
           </RefLink>,
           data.definition && (
-            <span key="definition" className="flex min-w-0 items-baseline gap-1">
-              from
-              <RefLink to={`definitions?edit=${encodeURIComponent(data.definition)}`}>{data.definition}</RefLink>
+            <span key="definition" className="min-w-0">
+              from <RefLink to={`definitions?edit=${encodeURIComponent(data.definition)}`}>{data.definition}</RefLink>
+              {/* Channels answer with a definition, never with this agent: say which use the same one. */}
+              {!fromChannel && channels?.some(channel => channel.definition === data.definition) && (
+                <>
+                  {" · "}<DefinitionChannels definition={data.definition} channels={channels} />{" "}
+                  {channels.filter(channel => channel.definition === data.definition).length === 1 ? "answers" : "answer"} with it too
+                </>
+              )}
             </span>
           ),
+          fromChannel && !testAgent && <ChannelOrigin key="channel" found={fromChannel} />,
         ]}
         tabs={
           <LinkTabs
@@ -167,6 +223,7 @@ export function AgentPage({ id }: { id: string }) {
           />
         }
       />
+      {testAgent && <TestConversationNote channel={fromChannel?.channel.name} />}
       {notice && (
         <p role="status" className="bg-card mb-4 flex items-center gap-2 border px-3.5 py-2.5 text-[13px]/5">
           <Check className="text-muted-foreground size-4 shrink-0" aria-hidden="true" />
@@ -193,10 +250,9 @@ export function AgentPage({ id }: { id: string }) {
         <ConsoleAgentChat
           key={`${data.id}:${chatEpoch}`}
           agentId={data.id}
-          agentName={data.key}
+          agentName={named?.channel ?? data.key}
           repoId={data.repoId}
           branch={data.branch}
-          instructions={data.instructions}
           onAgentChanged={agent.reload}
         />
       )}
@@ -217,6 +273,7 @@ export function AgentPage({ id }: { id: string }) {
           await agent.reload();
         }}
       />
+      <CallFromCodeDialog agentKey={data.key} name={name} open={dialog === "code"} onOpenChange={open => setDialog(open ? "code" : undefined)} />
       <DuplicateAgentDialog agent={data} open={dialog === "duplicate"} onOpenChange={open => setDialog(open ? "duplicate" : undefined)} />
       <ConfirmDialog
         open={dialog === "summarize"}

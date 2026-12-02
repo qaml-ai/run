@@ -1,7 +1,9 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Loader2 } from "lucide-react";
+import { ArrowUpRight, Loader2 } from "lucide-react";
 import { Advanced } from "@/components/advanced";
+import { AgentCode } from "@/components/agent-code";
 import { ErrorAlert } from "@/components/common";
+import { Disclosure } from "@/components/disclosure";
 import { InfoTip } from "@/components/info-tip";
 import { ModelCombobox } from "@/components/model-combobox";
 import { useSheetGuard } from "@/components/sheet-guard";
@@ -12,8 +14,10 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Textarea } from "@/components/ui/textarea";
+import { createAgentSnippets, newAgentBody } from "@/lib/agent-code";
+import { AGENT_IS, AGENT_PATTERNS } from "@/lib/agents";
 import {
-  api, ApiError, useApi, type AgentSummary, type BuiltinSuite, type Definition, type Model, type RepoRecord,
+  api, ApiError, canonicalApiOrigin, useApi, type AgentSummary, type BuiltinSuite, type Definition, type Model, type RepoRecord,
 } from "@/lib/api";
 import { Link, navigate } from "@/lib/router";
 import { useAccountDefault } from "@/lib/default-model";
@@ -25,8 +29,9 @@ const NONE = "none";
 /**
  * New agent, in a right sheet (a bottom sheet on phones): Name, an optional definition to start from ("Start blank"
  * without one), then Model, Instructions and Tools (files and web_fetch to begin with), with the repository under
- * "Advanced · repository". A name that's taken never overwrites: the agents already loaded are checked as you type,
- * and the API is asked once more right before creating. On success it opens the new agent's chat.
+ * "Advanced · repository", and "Create from code" closed at the foot: the request that makes this same agent, kept in
+ * step with the form. A name that's taken never overwrites: the agents already loaded are checked as you type, and the
+ * API is asked once more right before creating. On success it opens the new agent's chat.
  */
 export function NewAgentSheet({ open, onOpenChange, agents }: {
   open: boolean;
@@ -43,7 +48,7 @@ export function NewAgentSheet({ open, onOpenChange, agents }: {
       <SheetContent>
         <SheetHeader>
           <SheetTitle>New agent</SheetTitle>
-          <SheetDescription>An agent is a conversation that keeps its memory and files. You can change all of this later.</SheetDescription>
+          <SheetDescription>{AGENT_IS} {AGENT_PATTERNS}</SheetDescription>
         </SheetHeader>
         <NewAgentForm agents={agents} onState={setForm} onLeave={guard.release} onCancel={() => guard.confirm(close)} onCreated={id => {
           guard.release();
@@ -101,6 +106,15 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
   const chosen = definition === NONE ? undefined : definitions.data?.definitions.find(def => def.slug === definition);
   // With a definition, the agent takes its model, instructions and tools unless you customize them here.
   const ownSetup = definition === NONE || customize;
+  // What Create agent sends, and what "Create from code" shows.
+  const body = newAgentBody({
+    definition: definition === NONE ? undefined : definition,
+    ownSetup,
+    model,
+    instructions,
+    builtins,
+    repoId: repoId === NONE ? undefined : repoId,
+  });
 
   function pickDefinition(slug: string) {
     setDefinition(slug);
@@ -138,13 +152,6 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
       } catch (caught) {
         if (!(caught instanceof ApiError && caught.status === 404)) throw caught;
       }
-      const body: Record<string, unknown> = {
-        ...(definition !== NONE ? { definition } : {}),
-        ...(repoId !== NONE ? { repoId } : {}),
-        ...(ownSetup && model.trim() ? { model: model.trim() } : {}),
-        ...(ownSetup && instructions.trim() ? { instructions: instructions.trim() } : {}),
-        ...(ownSetup ? { builtins } : {}),
-      };
       const created = await api<{ id: string }>(path, { method: "PUT", body });
       onCreated(created.id);
     } catch (caught) {
@@ -172,7 +179,7 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
             autoFocus
             autoComplete="off"
             spellCheck={false}
-            placeholder="e.g. support-bot"
+            placeholder="e.g. support-triage or ticket-123"
             className="font-mono"
             value={key}
             aria-invalid={nameNote ? true : undefined}
@@ -215,10 +222,22 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
             <div className="bg-card flex items-start justify-between gap-3 border px-3 py-2.5">
               <div className="min-w-0">
                 <p className="text-[13px]/5">Uses this definition's model, instructions and tools.</p>
-                <p className="text-muted-foreground text-xs/5 break-words">
-                  {chosen?.config.model ? <span className="font-mono">{chosen.config.model}</span> : "Account default"}
+                <p className="text-muted-foreground text-[13px]/5 break-words">
+                  {chosen?.config.model ? <span className="font-mono text-xs">{chosen.config.model}</span> : "Account default"}
                   {" · "}
-                  {toolCount(chosen?.config.builtins?.length ?? 0)}
+                  <span className="whitespace-nowrap">{toolCount(chosen?.config.builtins?.length ?? 0)}</span>
+                  {" · "}
+                  {/* A new tab, so the agent you're making stays as you left it. */}
+                  <a
+                    href={`/console/definitions?edit=${encodeURIComponent(definition)}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-foreground inline-flex items-center gap-0.5 whitespace-nowrap underline underline-offset-4"
+                  >
+                    Edit definition
+                    <ArrowUpRight className="size-3.5" aria-hidden="true" />
+                    <span className="sr-only"> (opens in a new tab)</span>
+                  </a>
                 </p>
               </div>
               <Button type="button" variant="outline" size="sm" onClick={startCustomizing}>Customize</Button>
@@ -281,6 +300,22 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
             <p className="text-muted-foreground text-xs/4">Where the agent keeps its files. Pick an existing one to share files with other agents.</p>
           </div>
         </Advanced>
+
+        <Disclosure title="Create from code" meta="curl, TypeScript, Python" reveal>
+          {/* The request is a PUT, which replaces a taken name's setup: it shows only for a name that's free. */}
+          {!name ? (
+            <p className="text-muted-foreground text-[13px]/5">Give the agent a name, and the request that makes it shows here.</p>
+          ) : conflict ? (
+            <p className="text-muted-foreground text-[13px]/5">
+              This request would replace {conflict.name}'s setup, so it shows once the name is free.
+            </p>
+          ) : (
+            <>
+              <p className="text-muted-foreground text-[13px]/5">One request that makes this agent, as the form stands.</p>
+              <AgentCode code={createAgentSnippets(canonicalApiOrigin(), name, body)} prints="the agent's ID" />
+            </>
+          )}
+        </Disclosure>
       </SheetBody>
       <SheetFooter>
         <Button type="button" variant="outline" onClick={onCancel}>Cancel</Button>

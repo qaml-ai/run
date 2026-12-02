@@ -1,3 +1,6 @@
+import { afterEach } from "vitest";
+import { resetAgentIndex } from "@/lib/agent-index";
+
 // jsdom lacks the browser APIs the console's animated motifs use.
 window.matchMedia ??= (query: string) => ({
   matches: false, media: query, onchange: null,
@@ -20,3 +23,6 @@ window.PointerEvent ??= class PointerEvent extends MouseEvent {
     this.pointerType = init.pointerType ?? "";
   }
 } as typeof PointerEvent;
+
+// The console keeps one agent list for every page and the sidebar: each test starts without one.
+afterEach(() => resetAgentIndex());

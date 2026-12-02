@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { AlertTriangle, Check, ChevronRight, History, Link2, X } from "lucide-react";
+import { AlertTriangle, Check, ChevronRight, History, Link2, Loader2, RotateCcw, X } from "lucide-react";
 import { AgentMarkdown } from "@/components/agent-markdown";
 import { CodeBlock, CopyButton, EmptyState, ErrorAlert } from "@/components/common";
 import { RelativeTime } from "@/components/relative-time";
@@ -7,7 +7,7 @@ import { Status, Tag } from "@/components/status";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { Sheet, SheetBody, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
+import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
@@ -104,7 +104,7 @@ export function AgentRuns({ agent }: { agent: AgentDetail }) {
         </>
       )}
       <RunSheet
-        agentId={agent.id}
+        agent={agent}
         runId={openId}
         listed={runs.find(run => run.id === openId)}
         transcript={openId ? transcripts.get(openId) : undefined}
@@ -147,7 +147,8 @@ function RunRow({ run, transcript, onOpen }: { run: RunRecord; transcript?: RunT
         </TableMeta>
       </TableCell>
       <TableCell className="max-sm:block max-sm:p-0 max-sm:text-right">
-        <div className="flex flex-col items-start gap-1 max-sm:items-end">
+        {/* The badge, 2px, then the class: 38px, inside the 52px of a two-line row. */}
+        <div className="flex flex-col items-start gap-0.5 max-sm:items-end">
           <Status status={runStatus(run.status)} />
           {run.status === "failed" && <span className="text-destructive text-xs/4 font-medium">{errorLabel(run.error?.code)}</span>}
         </div>
@@ -180,15 +181,16 @@ function Money({ value }: { value: number }) {
 
 /**
  * One run, in full: the error first when it failed, then the prompt, the reply as the chat renders it, each tool call
- * (open one to see what went in and came out), files it changed, and the numbers.
+ * (open one to see what went in and came out), files it changed, and the numbers. A failed run can be run again.
  */
-function RunSheet({ agentId, runId, listed, transcript, onClose }: {
-  agentId: string;
+function RunSheet({ agent, runId, listed, transcript, onClose }: {
+  agent: AgentDetail;
   runId?: string;
   listed?: RunRecord;
   transcript?: RunTranscript;
   onClose: () => void;
 }) {
+  const agentId = agent.id;
   // A shared link can name a run older than the recent list: read that one by its id.
   const [fetched, setFetched] = useState<RunRecord>();
   const [error, setError] = useState<string>();
@@ -207,7 +209,7 @@ function RunSheet({ agentId, runId, listed, transcript, onClose }: {
   return (
     <Sheet open={!!runId} onOpenChange={open => { if (!open) onClose(); }}>
       <SheetContent className="sm:max-w-[560px]">
-        {run ? <RunDetail run={run} transcript={transcript} /> : (
+        {run ? <RunDetail agent={agent} run={run} transcript={transcript} /> : (
           <>
             <SheetHeader>
               <SheetTitle>Run</SheetTitle>
@@ -223,9 +225,11 @@ function RunSheet({ agentId, runId, listed, transcript, onClose }: {
   );
 }
 
-function RunDetail({ run, transcript }: { run: RunRecord; transcript?: RunTranscript }) {
+function RunDetail({ agent, run, transcript }: { agent: AgentDetail; run: RunRecord; transcript?: RunTranscript }) {
   const status = runStatus(run.status);
   const took = runDuration(run);
+  const failed = run.status === "failed";
+  const live = run.status === "running" || run.status === "queued" || run.status === "input_required";
   const reply = run.text || transcript?.reply;
   const tools: RunToolCall[] = transcript?.toolCalls.length
     ? transcript.toolCalls
@@ -254,26 +258,29 @@ function RunDetail({ run, transcript }: { run: RunRecord; transcript?: RunTransc
           </Alert>
         )}
 
-        <Part label="Prompt">
-          {transcript?.prompt ? (
-            <div className="bg-card border px-3.5 py-3 text-sm/5 break-words whitespace-pre-wrap">{transcript.prompt}</div>
-          ) : (
-            <p className="text-muted-foreground text-[13px]/5">Not in the agent's recent history.</p>
-          )}
-          {transcript && transcript.files.length > 0 && (
-            <div className="mt-2 flex flex-wrap gap-1.5">{transcript.files.map(path => <Tag key={path}>{path}</Tag>)}</div>
-          )}
-        </Part>
+        {/* A failed run shows only what it has: the footer says why a prompt it doesn't know can't be sent again. */}
+        {(transcript?.prompt || transcript?.files.length || !failed) && (
+          <Part label="Prompt">
+            {transcript?.prompt ? (
+              <div className="bg-card border px-3.5 py-3 text-sm/5 break-words whitespace-pre-wrap">{transcript.prompt}</div>
+            ) : !transcript?.files.length && (
+              <p className="text-muted-foreground text-[13px]/5">Not in the agent's recent history.</p>
+            )}
+            {transcript && transcript.files.length > 0 && (
+              <div className={cn("flex flex-wrap gap-1.5", transcript.prompt && "mt-2")}>{transcript.files.map(path => <Tag key={path}>{path}</Tag>)}</div>
+            )}
+          </Part>
+        )}
 
-        <Part label="Reply">
-          {reply ? (
-            <AgentMarkdown text={reply} />
-          ) : (
-            <p className="text-muted-foreground text-[13px]/5">
-              {run.status === "running" || run.status === "queued" ? "No reply yet." : "No reply."}
-            </p>
-          )}
-        </Part>
+        {(reply || !failed) && (
+          <Part label="Reply">
+            {reply ? (
+              <AgentMarkdown text={reply} />
+            ) : (
+              <p className="text-muted-foreground text-[13px]/5">{live ? "No reply yet." : "No reply."}</p>
+            )}
+          </Part>
+        )}
 
         {tools.length > 0 && (
           <Part label={`Tool calls · ${tools.length}`}>
@@ -327,7 +334,74 @@ function RunDetail({ run, transcript }: { run: RunRecord; transcript?: RunTransc
           </dl>
         </Part>
       </SheetBody>
+      {failed && <RunAgain agent={agent} transcript={transcript} />}
     </>
+  );
+}
+
+/**
+ * A failed run's way forward: send its prompt to the agent again, as a new message in its conversation (queued behind
+ * a run in progress), then open Chat, where the reply shows. The footer says so before the click. A prompt the recent
+ * history doesn't hold can't be sent, and an agent waiting on a person would have that question cancelled by a new
+ * message: both say why instead of offering it.
+ */
+function RunAgain({ agent, transcript }: { agent: AgentDetail; transcript?: RunTranscript }) {
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState<string>();
+  const prompt = transcript?.prompt;
+  const attachments = transcript?.attachments ?? [];
+  const asks = agent.lastRun?.status === "input_required" ? agent.lastRun.inputs?.filter(input => input.status === "pending") ?? [] : [];
+  const waiting = agent.lastRun?.status === "input_required";
+  const waitsOn = asks.length > 0 && asks.every(input => input.kind === "question") ? "answer" : "approval";
+  const chat = <Link to={`agents/${agent.id}`} className="text-foreground font-medium underline underline-offset-4">Chat</Link>;
+
+  async function send() {
+    if (!prompt || sending || waiting) return;
+    setSending(true);
+    setError(undefined);
+    try {
+      await api<RunRecord>(`/v2/agents/${encodeURIComponent(agent.id)}/runs`, {
+        method: "POST",
+        body: { prompt, whileRunning: "queue", wait: false, ...(attachments.length ? { files: attachments } : {}) },
+      });
+      navigate(`agents/${agent.id}`);
+    } catch (caught) {
+      setError((caught as Error).message);
+      setSending(false);
+    }
+  }
+
+  if (!prompt) {
+    return (
+      <SheetFooter>
+        <p className="text-muted-foreground text-[13px]/5">
+          This run's prompt is no longer among the conversation's recent messages, so it can't be sent again from here.
+        </p>
+      </SheetFooter>
+    );
+  }
+
+  const files = attachments.length === 1 ? "its file" : `its ${attachments.length} files`;
+  return (
+    <SheetFooter className="max-sm:flex-col sm:items-center sm:gap-4">
+      <div id="run-again-about" className="grid min-w-0 flex-1 gap-1 text-[13px]/5">
+        {waiting ? (
+          <p className="text-muted-foreground">
+            {agent.key} is waiting for your {waitsOn} in {chat}. Answer it first: a new message would cancel it.
+          </p>
+        ) : (
+          <p className="text-muted-foreground">
+            Sends the prompt above{attachments.length ? `, with ${files},` : ""} to {agent.key} again, as a new message in its
+            conversation{agent.status === "running" ? "; it starts when the current run ends" : ""}. Chat opens to show the reply.
+          </p>
+        )}
+        {error && <p role="alert" className="text-destructive">{error}</p>}
+      </div>
+      <Button className="shrink-0" aria-describedby="run-again-about" disabled={sending || waiting} onClick={() => void send()}>
+        {sending ? <Loader2 className="animate-spin" data-icon="inline-start" /> : <RotateCcw data-icon="inline-start" />}
+        Run again
+      </Button>
+    </SheetFooter>
   );
 }
 

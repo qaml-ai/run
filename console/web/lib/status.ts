@@ -48,10 +48,14 @@ export const needsYou = (agent: Pick<AgentSummary, "running" | "latestRun">) => 
   return label === STATUS.needsInput.label || label === STATUS.failed.label;
 };
 
-/** Needs input, Running, Failed first, then the most recently active. */
+/**
+ * Needs input, Running, Failed first, then by last run, newest first, as lists' "Last run" column reads; agents that
+ * haven't reported a run go last, by when they were last active (all of them, from a server without run status).
+ */
 export function byAttention(a: AgentSummary, b: AgentSummary) {
   const rank = (agent: AgentSummary) => ({ [STATUS.needsInput.label]: 0, [STATUS.running.label]: 1, [STATUS.failed.label]: 2 } as Record<string, number>)[agentStatus(agent).label] ?? 3;
-  return rank(a) - rank(b) || b.updatedAt - a.updatedAt;
+  const ran = (agent: AgentSummary) => agent.latestRun?.at ?? -Infinity;
+  return rank(a) - rank(b) || (ran(b) === ran(a) ? 0 : ran(b) > ran(a) ? 1 : -1) || b.updatedAt - a.updatedAt;
 }
 
 /** A run's state. Completed ("Done") and cancelled runs get no badge; a cancelled run reads "Stopped", as "Stop run" does. */

@@ -4,6 +4,9 @@ import { formatUsd } from "@/lib/format";
 /** A UTC day (YYYY-MM-DD), `back` days before `now`'s: usage is kept by UTC day. */
 export const utcDay = (now: number, back = 0) => new Date(now - back * 86_400_000).toISOString().slice(0, 10);
 
+/** The first UTC day of a range of `days` days ending on `today`. */
+export const rangeStart = (today: string, days: number) => utcDay(Date.parse(`${today}T00:00:00Z`), days - 1);
+
 /** The type of spend recorded by a usage line. */
 export type UsageLineKind = "model" | "sandbox" | "image" | "other";
 
@@ -39,6 +42,8 @@ export interface UsageSummary {
   days: string[];
   totals: UsageTotals;
   prior: number;
+  /** Model calls in the `range` days before, counted as `totals.calls` is. */
+  priorCalls: number;
   /** Spend per line key in the `range` days before, so each line can say how it moved. */
   priorByLine: Record<string, number>;
   callsToday: number;
@@ -105,13 +110,15 @@ export function summarizeUsage(usage: UsageResponse, range: number, now = Date.n
   const rows: UsageDay[] = [];
   const priorByLine: Record<string, number> = {};
   let prior = 0;
+  let priorCalls = 0;
   let callsToday = 0;
 
   for (const row of usage.days ?? []) {
     if (row.day < first) {
       if (row.day >= priorFirst) {
         prior += row.cost;
-        const { key } = identifyLine(row);
+        const { key, kind } = identifyLine(row);
+        if (kind === "model") priorCalls += row.responses;
         priorByLine[key] = (priorByLine[key] ?? 0) + row.cost;
       }
       continue;
@@ -137,6 +144,7 @@ export function summarizeUsage(usage: UsageResponse, range: number, now = Date.n
     days,
     totals,
     prior,
+    priorCalls,
     priorByLine,
     callsToday,
     daily: [...byDay.values()].map(({ lines, ...day }) => ({ ...day, lines: sortedLines(lines) })),
@@ -201,10 +209,59 @@ export function agentUsageCsv(data: UsageByAgentResponse): string {
  */
 export function changeWords(spend: number, prior: number, range: number): string {
   if (range === 1) return prior > 0 ? `So far · yesterday ${formatUsd(prior)}` : "So far · no spend yesterday";
-  const change = percentChange(spend, prior);
-  if (change === undefined) return `No spend in the prior ${range} days`;
+  return againstPrior(spend, prior, range, `No spend in the prior ${range} days`);
+}
+
+/** How model calls moved against the period before, in the same words. A one-day range says when today's count began. */
+export function callsChangeWords(calls: number, prior: number, range: number): string {
+  if (range === 1) return "Since 00:00 UTC";
+  return againstPrior(calls, prior, range, `No model calls in the prior ${range} days`);
+}
+
+/** "↑ 55% vs prior 30 days", "Same as the prior 30 days", or `none` when the days before had nothing to compare. */
+function againstPrior(current: number, prior: number, range: number, none: string): string {
+  const change = percentChange(current, prior);
+  if (change === undefined) return none;
   if (change === 0) return `Same as the prior ${range} days`;
   return `${change > 0 ? "↑" : "↓"} ${Math.abs(change)}% vs prior ${range} days`;
+}
+
+/** What agents spent in the `range` days before this range, where that can be known (see `agentPriorSpend`). */
+export interface AgentPrior {
+  /** By agent id. An agent missing here has no fair figure to compare with: a dash, never "New". */
+  agents: Map<string, number>;
+  /** Spend with no agent in the days before, unless the two reads disagree. */
+  unattributed?: number;
+}
+
+/**
+ * Spend in the `range` days before this one, from a read of twice the range (`doubled`): what an agent spent over both,
+ * less what it spent in this one. The API only sums agents over a range, so this is the one honest way to get it.
+ *
+ * Undefined when nothing can be compared fairly: a one-day range (today isn't over), or a split by agent that began on
+ * or after the first day before (spend before the split has no agent, so every agent would seem to jump). An agent has
+ * no figure when the doubled read doesn't list it (it ranks past the limit over the longer range) or the reads disagree
+ * (spend landed between them).
+ */
+export function agentPriorSpend(
+  current: UsageByAgentResponse, doubled: UsageByAgentResponse | undefined, range: number, today: string,
+): AgentPrior | undefined {
+  const since = current.attributedSince;
+  if (range < 2 || !since || !hasAgentSplit(doubled) || since >= rangeStart(today, 2 * range)) return undefined;
+  const both = new Map(doubled.agents.map(agent => [agent.agentId, agent.cost]));
+  const agents = new Map<string, number>();
+  for (const agent of current.agents) {
+    const prior = less(both.get(agent.agentId), agent.cost);
+    if (prior !== undefined) agents.set(agent.agentId, prior);
+  }
+  return { agents, unattributed: less(doubled.unattributed.cost, current.unattributed.cost) };
+}
+
+/** `total - part` to the ledger's 8 places; undefined without a total, or when the total is the smaller. */
+function less(total: number | undefined, part: number): number | undefined {
+  if (total === undefined) return undefined;
+  const value = Number((total - part).toFixed(8));
+  return value < 0 ? undefined : value;
 }
 
 /** A line's move against the period before, short enough for a table cell: "↑ 78%", "↓ 12%", "New", or "–". */

@@ -12,6 +12,9 @@ import { IntegrationsHeader } from "@/components/console-nav";
 import { NavigationPrompt } from "@/components/navigation-prompt";
 import { NotFound } from "@/components/not-found";
 import { api, useApi, type Billing, type Me } from "@/lib/api";
+import { setAgentIndexAccount, useAgentIndex } from "@/lib/agent-index";
+import { listedAgents } from "@/lib/agents";
+import { needsYou } from "@/lib/status";
 import { documentTitle, redirectFor, routeFor, type Route } from "@/lib/nav";
 import { finishSetup, homePage, setSetupAccount, startFrom, useOnboarding, useSetupClosed } from "@/lib/onboarding";
 import { navigate, usePath, useSearch } from "@/lib/router";
@@ -102,6 +105,7 @@ const pageWidth = (route: Route, starting: boolean) =>
 
 function Console({ me }: { me: Me }) {
   setSetupAccount(me.tenantId);
+  setAgentIndexAccount(me.tenantId);
   const path = usePath();
   const search = useSearch();
   const [navOpen, setNavOpen] = useState(false);
@@ -114,6 +118,13 @@ function Console({ me }: { me: Me }) {
 
   const route = routeFor(path);
   const billing = useApi<Billing>("/v2/billing", 30_000);
+  // The Agents item's count of agents that need you, from the console's one agent list. The shell reads it once a
+  // minute; pages that show agents read it faster, and nothing ever polls it twice. A server from before run status
+  // can't tell what needs you: no count.
+  const agentIndex = useAgentIndex({ pollMs: 60_000 });
+  const attention = agentIndex.agents && agentIndex.failures24h !== undefined
+    ? listedAgents(agentIndex.agents).filter(needsYou).length
+    : undefined;
 
   // Home is Get started until its steps are done or skipped. `/start` (and `?start=code`) always open it.
   const closed = useSetupClosed();
@@ -186,6 +197,7 @@ function Console({ me }: { me: Me }) {
     overviewTo: closed ? "" : "overview",
     setup: !closed && onboarding.loaded ? onboarding.code : undefined,
     starting,
+    needsYou: attention,
   };
 
   return (
@@ -203,7 +215,7 @@ function Console({ me }: { me: Me }) {
       <aside className="bg-sidebar text-sidebar-foreground border-sidebar-border sticky top-0 hidden h-dvh w-60 shrink-0 border-r lg:block">
         <SidebarContent {...sidebar} />
       </aside>
-      <MobileTopBar billing={billing.data} onOpenNav={() => setNavOpen(true)} />
+      <MobileTopBar billing={billing.data} needsYou={attention} onOpenNav={() => setNavOpen(true)} />
       <NavSheet {...sidebar} open={navOpen} onOpenChange={setNavOpen} />
       <main id="main" tabIndex={-1} className="min-w-0 flex-1 outline-none">
         <div className="px-4 py-6 sm:px-6 lg:px-10 lg:py-8">

@@ -1,0 +1,248 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AgentDetail, RunRecord, StoredMessage } from "@/lib/api";
+import { AgentPage } from "@/pages/agent";
+import { firstLine, transcriptsByRun } from "@/pages/agent/run-history";
+
+// Round 3: Run again from a failed run's sheet (O12), no empty sections on a failed run (O14), and run previews that
+// read a leading table as the Agents list does (O16).
+
+const agentUrl = "/console/agents/agt_1";
+const agentApi = "/console/v2/agents/agt_1";
+const startedAt = Date.parse("2026-11-27T09:00:00Z");
+const agent: AgentDetail = {
+  id: "agt_1",
+  key: "data-janitor",
+  tenantId: "tenant_1",
+  model: "openai/gpt-5-mini",
+  builtins: ["files", "bash"],
+  spendLimitUsd: 10,
+  instructions: "Clean data.",
+  mcpServers: [],
+  tools: [],
+  status: "idle",
+  definition: null,
+  repoId: "repo_1",
+  lineage: "lin_1",
+  branch: "refs/heads/main",
+  queue: { mode: "each", windowMs: 0 },
+  idleTtlSeconds: 60,
+  dreaming: { enabled: false, idleSeconds: 600 },
+  activeRunId: null,
+  messageCount: 3,
+  lastRun: null,
+  createdAt: startedAt,
+  updatedAt: startedAt,
+};
+
+const base: RunRecord = {
+  id: "run_x",
+  agentId: agent.id,
+  actor: "api",
+  idempotencyKey: null,
+  startedAt,
+  endedAt: startedAt + 1000,
+  status: "completed",
+  text: "",
+  output: null,
+  batchedInto: null,
+  inputs: [],
+  toolCalls: [],
+  filesChanged: [],
+  usage: { inputTokens: 10, outputTokens: 5, costUsd: 0, vmMs: 0 },
+  error: null,
+};
+const failure = { code: "model_error", message: "Upstream model returned 529 overloaded after 3 retries." };
+/** Failed, and its prompt (with a file) is in the recent history. */
+const failedKnown: RunRecord = { ...base, id: "run_known", startedAt: startedAt + 5000, endedAt: startedAt + 6000, status: "failed", error: failure };
+/** Failed long ago: its prompt isn't in the history the page reads. */
+const failedOld: RunRecord = { ...base, id: "run_old", startedAt: startedAt - 86_400_000, endedAt: startedAt - 86_399_000, status: "failed", error: failure };
+/** A finished run whose reply starts with a table. */
+const tableFirst: RunRecord = {
+  ...base,
+  id: "run_table",
+  startedAt: startedAt + 2000,
+  endedAt: startedAt + 3000,
+  text: "| Queue | Open |\n|---|---|\n| billing | 14 |\n| outage | 3 |\n\nThe security ticket mentions a 2FA bypass.",
+};
+const attachment = { path: "uploads/leads.csv", commit: "c0ffee", contentType: "text/csv" };
+const messages: StoredMessage[] = [
+  { seq: 1, runId: tableFirst.id, role: "user", content: { text: "What's the queue look like?" }, tokensEst: 5, createdAt: startedAt + 2000 },
+  { seq: 2, runId: tableFirst.id, role: "assistant", content: { text: tableFirst.text }, tokensEst: 20, createdAt: startedAt + 3000 },
+  { seq: 3, runId: failedKnown.id, role: "user", content: { text: "Run the same cleanup on leads.csv.", files: [attachment] }, tokensEst: 9, createdAt: startedAt + 5000 },
+];
+
+const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
+
+function renderRuns(suffix: string, overrides: Partial<AgentDetail> = {}) {
+  history.replaceState(null, "", `${agentUrl}/runs${suffix}`);
+  const writes: { method: string; path: string; body: unknown }[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (path: string, init?: RequestInit) => {
+    const method = init?.method ?? "GET";
+    if (method !== "GET") {
+      writes.push({ method, path, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      return json({ ...base, id: "run_new", status: "queued" });
+    }
+    if (path === agentApi) return json({ ...agent, ...overrides });
+    if (path === `${agentApi}/runs`) return json({ cursor: 1, activeRunId: null, runs: [failedOld, tableFirst, failedKnown] });
+    if (path === `${agentApi}/history?before=latest&limit=200`) return json({ messages });
+    return json({});
+  }));
+  render(<AgentPage id="agt_1" />);
+  return writes;
+}
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  history.replaceState(null, "", "/");
+});
+
+describe("firstLine (O16)", () => {
+  it("skips a leading table and reads the prose after it", () => {
+    expect(firstLine(tableFirst.text)).toBe("The security ticket mentions a 2FA bypass.");
+  });
+
+  it("reads a reply that is only a table as the Agents list does, without pipes", () => {
+    const line = firstLine("| Queue | Open |\n|---|---|\n| billing | 14 |");
+    expect(line).toBe("Queue Open billing 14");
+    expect(line).not.toContain("|");
+  });
+
+  it("skips a leading code block too", () => {
+    expect(firstLine("```sh\nnpm test\n```\n\nAll 12 tests pass.")).toBe("All 12 tests pass.");
+  });
+
+  it("keeps the first line only, without heading or list marks, emphasis or a trailing colon", () => {
+    expect(firstLine("# Weekly digest - 2025-W48\n\n## Highlights\n- Signups up 12%")).toBe("Weekly digest - 2025-W48");
+    expect(firstLine("Current queue (last 24h):\n\n| Queue | Open |\n|---|---|\n| billing | 14 |")).toBe("Current queue (last 24h)");
+    expect(firstLine("1. Classified: `billing`, priority **high**\n2. Drafted a reply")).toBe("Classified: billing, priority high");
+    expect(firstLine("> Quoted line\n> more")).toBe("Quoted line");
+  });
+
+  it("keeps underscores in names", () => {
+    expect(firstLine("The migration drops `rate_limits` without a backfill.")).toBe("The migration drops rate_limits without a backfill.");
+  });
+
+  it("is empty for nothing", () => {
+    expect(firstLine(undefined)).toBe("");
+    expect(firstLine("  \n ")).toBe("");
+  });
+});
+
+describe("transcriptsByRun", () => {
+  it("keeps a prompt's files whole, so the prompt can be sent again with them", () => {
+    const transcript = transcriptsByRun(messages).get(failedKnown.id);
+    expect(transcript?.prompt).toBe("Run the same cleanup on leads.csv.");
+    expect(transcript?.files).toEqual(["uploads/leads.csv"]);
+    expect(transcript?.attachments).toEqual([attachment]);
+  });
+});
+
+describe("Runs tab, round 3", () => {
+  it("shows a reply that starts with a table without its pipes (O16)", async () => {
+    renderRuns("");
+
+    const row = await screen.findByRole("row", { name: "Open run: What's the queue look like?" });
+    expect(within(row).getByText("The security ticket mentions a 2FA bypass.")).toBeTruthy();
+    expect(row.textContent).not.toContain("|");
+  });
+
+  it("shows a failed run's error and prompt but no empty Reply, and says what Run again does (O12, O14)", async () => {
+    renderRuns(`?run=${failedKnown.id}`);
+
+    const sheet = within(await screen.findByRole("dialog", { name: "Run" }));
+    expect(sheet.getByText(failure.message)).toBeTruthy();
+    expect(sheet.getByText("Prompt")).toBeTruthy();
+    expect(sheet.getByText("Run the same cleanup on leads.csv.")).toBeTruthy();
+    expect(sheet.queryByText("Reply")).toBeNull();
+    expect(sheet.queryByText("No reply.")).toBeNull();
+
+    const button = sheet.getByRole<HTMLButtonElement>("button", { name: "Run again" });
+    expect(button.disabled).toBe(false);
+    const about = document.getElementById(button.getAttribute("aria-describedby")!);
+    expect(about?.textContent).toBe(
+      "Sends the prompt above, with its file, to data-janitor again, as a new message in its conversation. Chat opens to show the reply.",
+    );
+  });
+
+  it("sends the prompt again, queued and without waiting, then opens Chat (O12)", async () => {
+    const writes = renderRuns(`?run=${failedKnown.id}`);
+
+    const sheet = within(await screen.findByRole("dialog", { name: "Run" }));
+    fireEvent.click(sheet.getByRole("button", { name: "Run again" }));
+
+    await waitFor(() => expect(location.pathname).toBe(agentUrl));
+    expect(location.search).toBe("");
+    expect(writes).toEqual([{
+      method: "POST",
+      path: `${agentApi}/runs`,
+      body: { prompt: "Run the same cleanup on leads.csv.", whileRunning: "queue", wait: false, files: [attachment] },
+    }]);
+  });
+
+  it("says a running agent takes the prompt after its current run", async () => {
+    renderRuns(`?run=${failedKnown.id}`, { status: "running" });
+
+    const sheet = within(await screen.findByRole("dialog", { name: "Run" }));
+    const button = sheet.getByRole("button", { name: "Run again" });
+    expect(document.getElementById(button.getAttribute("aria-describedby")!)?.textContent).toContain(
+      "as a new message in its conversation; it starts when the current run ends.",
+    );
+  });
+
+  it("doesn't send while the agent waits on an approval, and says why (a new message would cancel it)", async () => {
+    const waiting: RunRecord = {
+      ...base,
+      id: "run_waiting",
+      status: "input_required",
+      endedAt: undefined,
+      inputs: [{ id: "inp_1", runId: "run_waiting", toolCallId: "tc_1", kind: "approval", prompt: { tool: "merge" }, status: "pending", expiresAt: startedAt + 86_400_000 }],
+    };
+    const writes = renderRuns(`?run=${failedKnown.id}`, { lastRun: waiting });
+
+    const sheet = within(await screen.findByRole("dialog", { name: "Run" }));
+    const button = sheet.getByRole<HTMLButtonElement>("button", { name: "Run again" });
+    expect(button.disabled).toBe(true);
+    const about = document.getElementById(button.getAttribute("aria-describedby")!)!;
+    expect(about.textContent).toBe("data-janitor is waiting for your approval in Chat. Answer it first: a new message would cancel it.");
+    expect(within(about).getByRole("link", { name: "Chat" }).getAttribute("href")).toBe(agentUrl);
+    fireEvent.click(button);
+    expect(writes).toEqual([]);
+  });
+
+  it("shows only what a failed run has when its prompt isn't kept, and says why it can't run again (O12, O14)", async () => {
+    renderRuns(`?run=${failedOld.id}`);
+
+    const sheet = within(await screen.findByRole("dialog", { name: "Run" }));
+    expect(sheet.getByText(failure.message)).toBeTruthy();
+    expect(sheet.queryByText("Prompt")).toBeNull();
+    expect(sheet.queryByText("Reply")).toBeNull();
+    expect(sheet.queryByText("Not in the agent's recent history.")).toBeNull();
+    expect(sheet.queryByRole("button", { name: "Run again" })).toBeNull();
+    expect(sheet.getByText(
+      "This run's prompt is no longer among the conversation's recent messages, so it can't be sent again from here.",
+    )).toBeTruthy();
+    // The details stay.
+    expect(sheet.getByText(failedOld.id)).toBeTruthy();
+  });
+
+  it("offers Run again only on a failed run", async () => {
+    renderRuns(`?run=${tableFirst.id}`);
+
+    const sheet = within(await screen.findByRole("dialog", { name: "Run" }));
+    expect(sheet.getByText("Reply")).toBeTruthy();
+    expect(sheet.queryByRole("button", { name: "Run again" })).toBeNull();
+  });
+
+  it("keeps the error class on a failed row, in a stack short enough for a two-line row (O17)", async () => {
+    renderRuns("");
+
+    const row = await screen.findByRole("row", { name: `Open run: ${failure.message}` });
+    expect(within(row).getByText("Failed")).toBeTruthy();
+    const label = within(row).getByText("Model error");
+    // The 20px badge, a 2px gap and a 16px line: 38px, inside the 40px a 52px row leaves.
+    expect(label.className).toContain("text-xs/4");
+    expect(label.parentElement?.className).toContain("gap-0.5");
+  });
+});

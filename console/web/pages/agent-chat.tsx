@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, ty
 import { AlertTriangle, ArrowUp, Check, ChevronRight, Loader2, Paperclip, X } from "lucide-react";
 import { AgentMarkdown } from "@/components/agent-markdown";
 import { InfoTip } from "@/components/info-tip";
+import { RelativeTime } from "@/components/relative-time";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { StatusBadge, Tag } from "@/components/status";
 import { Button } from "@/components/ui/button";
@@ -9,6 +10,7 @@ import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/component
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   api,
   v2Path,
@@ -17,7 +19,7 @@ import {
   type RunRecord,
   type StoredMessage,
 } from "@/lib/api";
-import { formatDateTime } from "@/lib/format";
+import { formatDateTime, formatUsd, formatUsdPrecise } from "@/lib/format";
 import { STATUS } from "@/lib/status";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
@@ -64,14 +66,46 @@ function DecisionLine({ decision }: { decision: Decision }) {
   );
 }
 
-export function suggestedPrompts(instructions?: string): string[] {
-  const context = instructions?.replace(/\s+/g, " ").trim();
-  return [
-    context ? `Help me get started: ${context.slice(0, 140)}` : "What can you help me with?",
-    "What information do you need from me?",
-    "Suggest a first step",
-  ];
+/** The empty chat's suggestions: first messages that suit any agent, whatever its instructions say. */
+export const CHAT_STARTERS = [
+  "Explain what you do in two sentences",
+  "List the tools you can use",
+  "Walk me through a typical task",
+];
+
+/** Two decimals, with the exact figure in a tooltip when rounding hides it (as the Runs tab shows a cost). */
+function Money({ value }: { value: number }) {
+  const short = formatUsd(value);
+  const exact = formatUsdPrecise(value);
+  if (short === exact) return <span className="font-mono text-xs tabular-nums">{short}</span>;
+  return (
+    <Tooltip>
+      <TooltipTrigger delay={300} render={<span />} className="cursor-default font-mono text-xs tabular-nums">{short}</TooltipTrigger>
+      <TooltipContent side="top">{exact}</TooltipContent>
+    </Tooltip>
+  );
 }
+
+/** Under a finished run's last reply: what the run cost, when it ended, and a link to it in Runs. */
+function RunLine({ agentId, run }: { agentId: string; run: RunRecord }) {
+  return (
+    <p data-run-line={run.id} className="text-muted-foreground -mt-4 flex flex-wrap items-center gap-x-1.5 text-[13px]/5">
+      <span className="sr-only">Cost</span>
+      <Money value={run.usage?.costUsd ?? 0} />
+      <span aria-hidden="true">·</span>
+      <RelativeTime value={run.endedAt ?? run.startedAt} />
+      <span aria-hidden="true">·</span>
+      <Link
+        to={`agents/${agentId}/runs?run=${encodeURIComponent(run.id)}`}
+        className="text-foreground font-medium whitespace-nowrap underline underline-offset-4"
+      >
+        Open run
+      </Link>
+    </p>
+  );
+}
+
+const FINISHED = new Set<RunRecord["status"]>(["completed", "failed", "cancelled"]);
 
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -270,7 +304,6 @@ export function ConsoleAgentChat({
   agentName = "The agent",
   repoId,
   branch,
-  instructions,
   onAgentChanged,
 }: {
   agentId: string;
@@ -278,7 +311,7 @@ export function ConsoleAgentChat({
   agentName?: string;
   repoId: string | null;
   branch: string;
-  instructions?: string;
+  /** Called when the agent's state may have changed (a run started or ended, an answer went in), so its header reloads. */
   onAgentChanged?: () => void;
 }) {
   const frame = useRef<HTMLDivElement>(null);
@@ -317,6 +350,8 @@ export function ConsoleAgentChat({
   // Approvals answered or denied, from the runs; and the ones answered here that the runs don't show yet.
   const [decided, setDecided] = useState<Decision[]>([]);
   const [justDecided, setJustDecided] = useState<Decision[]>([]);
+  // The runs the snapshot listed (the recent finished ones and any open), for each reply's cost and link.
+  const [runs, setRuns] = useState<RunRecord[]>([]);
   const [streamingText, setStreamingText] = useState("");
   const [liveTools, setLiveTools] = useState<LiveToolCall[]>([]);
   const [isRunning, setIsRunning] = useState(false);
@@ -360,6 +395,7 @@ export function ConsoleAgentChat({
       setLastFailed(latest?.status === "failed" ? latest : null);
       setPendingInputs((inputsRes.runs ?? []).flatMap(r => r.inputs ?? []).filter(i => i.status === "pending"));
       setDecided(decisionsFrom(runState.runs ?? []));
+      setRuns(runState.runs ?? []);
       if (runState.cursor > cursorRef.current) cursorRef.current = runState.cursor;
       setLoadError(undefined);
     } catch (caught) {
@@ -383,6 +419,8 @@ export function ConsoleAgentChat({
           setIsRunning(true);
           setStreamingText("");
           setLiveTools([]);
+          // The header says Running as soon as the run starts, not at its next poll.
+          agentChanged.current?.();
           break;
         case "run_queued":
           setQueuedCount(c => c + 1);
@@ -562,13 +600,23 @@ export function ConsoleAgentChat({
   }
   const toolName = (decision: Decision) => decision.tool
     ?? visibleMessages.flatMap(m => m.content.toolCalls ?? []).find(call => call.id === decision.toolCallId)?.name;
-  const starters = suggestedPrompts(instructions);
   const working = isRunning && pendingInputs.length === 0;
+  // The failed-run alert below links its run, so that run's reply doesn't link it again.
+  const alerted = lastFailed && !isRunning && !streamingText ? lastFailed.id : undefined;
+  // A finished run's cost and link go once, under its last reply (by that reply's seq).
+  const lastReply = new Map<string, number>();
+  for (const m of visibleMessages) if (m.role === "assistant" && m.runId) lastReply.set(m.runId, m.seq);
+  const runLines = new Map<number, RunRecord>();
+  for (const run of runs) {
+    const seq = lastReply.get(run.id);
+    if (seq !== undefined && FINISHED.has(run.status) && run.id !== alerted) runLines.set(seq, run);
+  }
 
   return (
     <div ref={frame} className="console-agent-chat flex min-h-0 flex-col">
-      <div ref={scroller} className="min-h-0 flex-1 overflow-y-auto">
-        <div className="flex w-full max-w-[720px] flex-col gap-6 pt-2 pb-6">
+      <div ref={scroller} className="relative min-h-0 flex-1 overflow-y-auto">
+        {/* One reading column, centred under the tabs; the composer below shares it. */}
+        <div className="mx-auto flex w-full max-w-3xl flex-col gap-6 pt-2 pb-6">
           {loadError && <p role="alert" className="text-destructive border-destructive/50 bg-card border px-3.5 py-3 text-[13px]/5">{loadError}</p>}
 
           {compaction?.summary && (
@@ -599,7 +647,7 @@ export function ConsoleAgentChat({
               <p className="text-sm/5 font-medium">Start a conversation</p>
               <p className="text-muted-foreground mt-1 text-[13px]/5">It remembers everything you say here, run after run.</p>
               <div className="mt-5 flex flex-wrap justify-center gap-2">
-                {starters.map(prompt => (
+                {CHAT_STARTERS.map(prompt => (
                   <Button
                     key={prompt}
                     variant="outline"
@@ -650,6 +698,7 @@ export function ConsoleAgentChat({
                 )}
               </div>
               {linesAfter.get(msg.seq)?.map(decision => <DecisionLine key={decision.id} decision={{ ...decision, tool: toolName(decision) }} />)}
+              {runLines.has(msg.seq) && <RunLine agentId={agentId} run={runLines.get(msg.seq)!} />}
             </Fragment>
           ))}
 
@@ -725,7 +774,7 @@ export function ConsoleAgentChat({
       </div>
 
       <form
-        className="w-full max-w-[720px] shrink-0 pb-1"
+        className="mx-auto w-full max-w-3xl shrink-0 pb-1"
         onSubmit={event => {
           event.preventDefault();
           void sendPrompt();

@@ -267,8 +267,10 @@ it("omits the channel test agent from Used by while keeping the real conversatio
     channels: [{ id: "ch_support", name: "Support bot", kind: "telegram", definition: "support" }],
   });
   const row = within(await screen.findByRole("row", { name: /support/ }));
-  const cell = await row.findByRole("cell", { name: new RegExp(conversation + ".*1 channel") });
-  expect(within(cell).getByRole("link", { name: conversation }).getAttribute("href")).toBe("/console/agents/agt_chat");
+  // The conversation's agent goes by its channel and conversation (the rest of its key), as on the Agents list.
+  const named = `Support bot · ${conversation.slice("ch_ch_support_t_".length)}`;
+  const cell = await row.findByRole("cell", { name: new RegExp(`${named}.*1 channel`) });
+  expect(within(cell).getByRole("link", { name: named }).getAttribute("href")).toBe("/console/agents/agt_chat");
 });
 
 it("links the one agent that uses it and counts the channels that answer with it, from one list request each", async () => {

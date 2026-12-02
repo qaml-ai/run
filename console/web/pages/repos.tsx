@@ -17,7 +17,9 @@ import { RelativeTime } from "@/components/relative-time";
 import { RepoBrowser } from "@/components/repo-browser";
 import { RowMenu } from "@/components/row-menu";
 import { UsedByCell, type UsedByAgent } from "@/components/used-by";
-import { api, useApi, type AgentSummary, type RepoCommit, type RepoRecord } from "@/lib/api";
+import { useAgentIndex } from "@/lib/agent-index";
+import { listedAgents } from "@/lib/agents";
+import { api, useApi, type RepoCommit, type RepoRecord } from "@/lib/api";
 import { routeFor } from "@/lib/nav";
 import { Link, navigate, usePath } from "@/lib/router";
 
@@ -80,18 +82,25 @@ function NameDialog({
   );
 }
 
-/** Which agents use each repository, from one request for the whole agent list. */
+/**
+ * Which agents use each repository, from the console's one agent list (no request per repository). A large account's
+ * agents load in pages: nothing shows until the last one, and `partial` says when the list holds only the most recent.
+ */
 function useRepoUsers() {
-  const agentsRes = useApi<{ agents: AgentSummary[] }>("/v2/agents");
+  const index = useAgentIndex();
   return useMemo(() => {
-    const agents = agentsRes.data?.agents;
-    if (!agents) return undefined;
+    if (!index.agents || index.walking) return undefined;
+    const agents = listedAgents(index.agents);
     const byRepo = new Map<string, UsedByAgent[]>();
     for (const agent of agents) {
       if (agent.repoId) byRepo.set(agent.repoId, [...(byRepo.get(agent.repoId) ?? []), { id: agent.id, key: agent.key }]);
     }
-    return { byRepo, keyById: new Map(agents.map(agent => [agent.id, agent.key])) };
-  }, [agentsRes.data]);
+    return {
+      byRepo,
+      keyById: new Map(agents.map(agent => [agent.id, agent.key])),
+      partial: !index.complete ? { loaded: agents.length, total: index.total ?? agents.length } : undefined,
+    };
+  }, [index.agents, index.walking, index.complete, index.total]);
 }
 
 function DeleteRepoDialog({ repo, users, onClose, onConfirm }: {
@@ -206,6 +215,12 @@ export function ReposPage() {
             </TableBody>
           </Table>
         </TableFrame>
+      )}
+      {users?.partial && !!repos?.length && (
+        <p className="text-muted-foreground mt-3 text-[13px]/5">
+          Used by counts your {users.partial.loaded.toLocaleString("en-US")} most recently active agents, of{" "}
+          {users.partial.total.toLocaleString("en-US")}.
+        </p>
       )}
       {creating && (
         <NameDialog

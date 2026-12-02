@@ -21,7 +21,10 @@ import { RelativeTime } from "@/components/relative-time";
 import { RowMenu } from "@/components/row-menu";
 import { useSheetGuard } from "@/components/sheet-guard";
 import { ToolPicker } from "@/components/tool-picker";
+import { agentNameText } from "@/components/agent-name";
 import { UsedByCell, type UsedByAgent } from "@/components/used-by";
+import { useAgentIndex } from "@/lib/agent-index";
+import { isChannelTestAgent, listedAgents } from "@/lib/agents";
 import {
   api, ApiError, useApi,
   type AgentDetail, type AgentSummary, type BuiltinSuite, type Channel, type Definition, type DefinitionConfig, type McpServerSpec,
@@ -100,11 +103,8 @@ function rowsToServers(rows: ServerRow[], fresh?: McpServerSpec[]): McpServerSpe
 
 const isHttpUrl = (value: string) => /^https?:\/\/\S+$/i.test(value.trim());
 
-/**
- * The agent a channel's test panel runs on: `ch_<channel>_console-test_<hash>` (adapterAgentKey in
- * v2/worker/src/channels/agents.ts, for the conversation key "console-test").
- */
-export const isChannelTestAgent = (key: string) => /^ch_.+_console-test(?:_[0-9a-f]{10})?$/.test(key);
+/** The agent a channel's test panel runs on (it lives in lib/agents; still exported here for older imports). */
+export { isChannelTestAgent };
 
 /** A header left as its hidden saved value. */
 const keepsSaved = (header: HeaderRow) => header.saved !== undefined && header.value === "";
@@ -441,12 +441,12 @@ export function DefinitionSheet({
               ref={advancedRef}
               open={advanced}
               onOpenChange={openAdvanced}
-              contents="spend limit, model key set, MCP servers"
+              contents="helper agent spend limit, model key set, MCP servers"
               className="scroll-mt-5 border-t pt-4"
             >
               <div className="grid gap-5 sm:grid-cols-2">
                 <div className="grid content-start gap-2">
-                  <Label htmlFor="definition-spend" optional>Spend limit</Label>
+                  <Label htmlFor="definition-spend" optional>Helper agent spend limit</Label>
                   <div className="relative">
                     <span aria-hidden="true" className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 font-mono text-[13px]">$</span>
                     <Input
@@ -460,7 +460,7 @@ export function DefinitionSheet({
                     />
                   </div>
                   <p className={cn("text-xs/4", spendInvalid ? "text-destructive" : "text-muted-foreground")}>
-                    {spendInvalid ? "Use an amount of $0 or more." : "Leave it empty for the default, $10."}
+                    {spendInvalid ? "Use an amount of $0 or more." : "What each task it hands to a helper agent may spend. Empty is $10."}
                   </p>
                 </div>
                 <div className="grid content-start gap-2">
@@ -723,9 +723,9 @@ function ToolsCell({ config }: { config: DefinitionConfig }) {
 
 export function DefinitionsPage() {
   const definitionsRes = useApi<{ definitions: Definition[] }>("/v2/definitions");
-  // One request for each whole list (no per-item calls): which agents each definition made, and which channels
-  // answer with it.
-  const agentsRes = useApi<{ agents: AgentSummary[] }>("/v2/agents");
+  // Each whole list once (no per-item calls): which agents each definition made, from the console's one agent list,
+  // and which channels answer with it.
+  const index = useAgentIndex();
   const channelsRes = useApi<{ channels: Channel[] }>("/v2/channels");
   const [editing, setEditing] = useState<Editing>();
   const [deleting, setDeleting] = useState<Definition>();
@@ -734,19 +734,24 @@ export function DefinitionsPage() {
   const list = definitionsRes.data?.definitions;
   const usedBy = useMemo(() => {
     const agents = new Map<string, UsedByAgent[]>();
-    for (const agent of agentsRes.data?.agents ?? []) {
+    const named = channelsRes.data?.channels;
+    for (const agent of index.agents ?? []) {
       // A channel's "Send a test message" makes an agent of its own; it isn't something the definition is used by.
       if (isChannelTestAgent(agent.key)) continue;
-      if (agent.definition) agents.set(agent.definition, [...(agents.get(agent.definition) ?? []), { id: agent.id, key: agent.key }]);
+      // A channel's conversation reads as its channel and conversation, as on the Agents list.
+      const user = { id: agent.id, key: agentNameText(agent.key, named) };
+      if (agent.definition) agents.set(agent.definition, [...(agents.get(agent.definition) ?? []), user]);
     }
     const channels = new Map<string, string[]>();
     for (const channel of channelsRes.data?.channels ?? []) {
       if (channel.definition) channels.set(channel.definition, [...(channels.get(channel.definition) ?? []), channel.name]);
     }
     return { agents, channels };
-  }, [agentsRes.data, channelsRes.data]);
+  }, [index.agents, channelsRes.data]);
   // Channels that can't be listed only leave the count out; agents are what "Used by" waits for.
-  const known = !!agentsRes.data && (!!channelsRes.data || !!channelsRes.error);
+  // A large account's agents load in pages: the counts wait for the last one, so they never climb while you read.
+  const known = !!index.agents && !index.walking && (!!channelsRes.data || !!channelsRes.error);
+  const partial = known && !index.complete;
   const users = (slug: string) => (known ? { agents: usedBy.agents.get(slug) ?? [], channels: usedBy.channels.get(slug) ?? [] } : undefined);
 
   // `?edit=<slug>` (an agent's Details link here) opens that definition's sheet once the list is in, then leaves the URL.
@@ -852,13 +857,19 @@ export function DefinitionsPage() {
           </Table>
         </TableFrame>
       )}
+      {partial && !!list?.length && (
+        <p className="text-muted-foreground mt-3 text-[13px]/5">
+          Used by counts your {listedAgents(index.agents ?? []).length.toLocaleString("en-US")} most recently active agents, of{" "}
+          {(index.total ?? 0).toLocaleString("en-US")}.
+        </p>
+      )}
       {editing && (
         <DefinitionSheet
           // A new key remounts the sheet, so "Edit it" opens the edit form with that definition's values.
           key={editing.mode === "new" ? "new" : `${editing.mode}:${editing.definition.slug}`}
           editing={editing}
           definitions={list}
-          agents={agentsRes.data?.agents}
+          agents={index.agents && listedAgents(index.agents)}
           usedBy={editing.mode === "edit" ? count(users(editing.definition.slug)) : undefined}
           onClose={() => setEditing(undefined)}
           onSaved={() => void definitionsRes.reload()}

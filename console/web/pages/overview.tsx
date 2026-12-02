@@ -2,44 +2,55 @@ import { useMemo, type MouseEvent, type ReactNode } from "react";
 import { Activity, ArrowRight, Plus } from "lucide-react";
 import { DailyBars, LineLabel, ShareBar, shortModel } from "@/components/charts";
 import { AgentModel } from "@/components/agent-model";
+import { AgentName } from "@/components/agent-name";
 import { EmptyState, ErrorAlert, PageHeader, Stats } from "@/components/common";
-import { InfoTip } from "@/components/info-tip";
 import { RelativeTime } from "@/components/relative-time";
 import { Status } from "@/components/status";
 import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import { Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
-import { useApi, type AgentList, type AgentSummary, type Billing, type UsageResponse } from "@/lib/api";
+import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
+import { useApi, type AgentList, type AgentSummary, type Billing, type Channel, type UsageResponse } from "@/lib/api";
+import { useAgentIndex } from "@/lib/agent-index";
+import { listedAgents } from "@/lib/agents";
 import { formatUsd } from "@/lib/format";
 import { useSetupClosed } from "@/lib/onboarding";
 import { Link, navigate } from "@/lib/router";
-import { agentStatus, byAttention } from "@/lib/status";
+import { STATUS, agentStatus, byAttention, needsYou } from "@/lib/status";
 import { changeWords, shortChange, summarizeUsage, type UsageLine } from "@/lib/usage";
 import { cn } from "@/lib/utils";
+import { errorLabel } from "@/pages/agent/errors";
 
 const RANGE = 30;
 const WEEK = 7 * 86_400_000;
 /** Rows in Top models, running time and "N more models" included: as many as fit beside the chart. */
 const TOP_ROWS = 6;
 const AGENT_ROWS = 8;
+/** Rows in Needs you before "All N" takes over. */
+const NEEDS_ROWS = 5;
 
 const count = new Intl.NumberFormat("en-US");
 
 /**
- * Home once setup is done: is everything OK, and what is it costing. Four figures, the last 30 days of spend beside
- * the models behind it, then the agents, running first. Credit lives in the sidebar, not here.
+ * Home once setup is done: is everything OK, and what is it costing. First what needs you (only while something
+ * does), then four figures, the last 30 days of spend beside the models behind it, then the agents, running first.
+ * Credit lives in the sidebar, not here.
  */
 export function OverviewPage({ billing }: { billing?: Billing }) {
   const usage = useApi<UsageResponse>(`/v2/usage?days=${2 * RANGE}`);
-  const agentsRes = useApi<AgentList>("/v2/agents", 10_000);
+  // The console's one agent list, shared with the Agents page and the sidebar; a channel's test agent isn't listed.
+  const index = useAgentIndex({ pollMs: 10_000 });
+  // Channel names, so an agent a channel made reads as its channel and conversation.
+  const channels = useApi<{ channels: Channel[] }>("/v2/channels").data?.channels;
   const setupClosed = useSetupClosed();
-  const agents = agentsRes.data?.agents;
+  const agents = useMemo(() => index.agents && listedAgents(index.agents), [index.agents]);
   const summary = useMemo(() => (usage.data ? summarizeUsage(usage.data, RANGE) : undefined), [usage.data]);
   const sorted = useMemo(() => agents && [...agents].sort(byAttention), [agents]);
+  // A server from before run status can't tell what needs you: then there's no panel.
+  const attention = index.failures24h !== undefined ? sorted?.filter(needsYou) : undefined;
 
   // Figures wait for both reads, so spend never flashes $0.00 before the page knows the account is quiet.
-  const ready = summary && (agents || agentsRes.error) ? summary : undefined;
+  const ready = summary && (agents || index.error) ? summary : undefined;
   // Nothing at all in 60 days of usage: there is nothing to chart yet.
   const quiet = ready && agents && ready.lines.length === 0 && ready.prior <= 0;
 
@@ -52,13 +63,14 @@ export function OverviewPage({ billing }: { billing?: Billing }) {
         docsLabel="Pricing docs"
         description={`What's running now, and what your agents cost over the last ${RANGE} days.`}
       />
-      <ErrorAlert error={usage.error ?? agentsRes.error} />
+      <ErrorAlert error={usage.error ?? index.error} />
+      {!!attention?.length && <NeedsYouPanel agents={attention} channels={channels} loaded={index.complete ? undefined : agents?.length} />}
 
       {quiet ? (
         <QuietAccount setupClosed={setupClosed} dormant={!!agents?.some(agent => Date.now() - agent.createdAt > 2 * RANGE * 86_400_000)} />
       ) : (
         <>
-          <Figures summary={ready} agents={agents} failures={agentsRes.data?.failures24h} billing={billing} />
+          <Figures summary={ready} agents={agents} total={index.complete ? undefined : index.total} failures={index.failures24h} billing={billing} />
           <div className="mb-4 grid grid-cols-1 gap-4 lg:grid-cols-3">
             <SpendPanel summary={ready} />
             <TopModels summary={ready} />
@@ -66,16 +78,18 @@ export function OverviewPage({ billing }: { billing?: Billing }) {
         </>
       )}
 
-      {(!quiet || !!agents?.length) && <AgentsPanel agents={sorted} />}
+      {(!quiet || !!agents?.length) && <AgentsPanel agents={attention?.length ? sorted?.filter(agent => !attention.includes(agent)) : sorted} channels={channels} needsYou={!!attention?.length} />}
     </>
   );
 }
 
 type Summary = ReturnType<typeof summarizeUsage>;
 
-function Figures({ summary, agents, failures, billing }: {
+function Figures({ summary, agents, total, failures, billing }: {
   summary?: Summary;
   agents?: AgentSummary[];
+  /** Every agent the account has, from the server; `agents` can hold fewer. */
+  total?: number;
   failures?: AgentList["failures24h"];
   billing?: Billing;
 }) {
@@ -106,16 +120,8 @@ function Figures({ summary, agents, failures, billing }: {
               {limit != null && <span className="text-muted-foreground text-base font-normal"> of {count.format(limit)}</span>}
             </>
           ),
-          extra: limit != null && (
-            // The (i) follows the last word, even when the line wraps on a phone.
-            <Meta>
-              Your plan runs up to {count.format(limit)} at once{" "}
-              <InfoTip label="About running at once" docs="limits" docsLabel="Limits docs" className="-my-1 align-middle">
-                An agent counts while a run is in progress. When all {count.format(limit)} are busy, new runs wait in line
-                and start as others finish.
-              </InfoTip>
-            </Meta>
-          ),
+          // What "of 10" means, in the line itself: no (i) to open for it.
+          extra: limit != null && <Meta>Your plan runs up to {count.format(limit)} at once</Meta>,
         },
         // Agents with a failed run in the last day, in alert red above 0 and linking to them. A server from before run
         // status reports no failures: the slot shows the agent count, as it did.
@@ -138,7 +144,7 @@ function Figures({ summary, agents, failures, billing }: {
           label: "Agents",
           value: agents ? (
             <Link to="agents" className="decoration-foreground/30 underline-offset-4 hover:underline">
-              {count.format(agents.length)}
+              {count.format(total ?? agents.length)}
             </Link>
           ) : loading,
           extra: active !== undefined && agents?.length ? <Meta>{active ? `${count.format(active)} active this week` : "None active this week"}</Meta> : undefined,
@@ -245,8 +251,81 @@ function ModelRow({ children, cost, total, change, className }: {
   );
 }
 
-/** A table's panel: its title row sits at the table's own 12px inset, so the title lines up with the first column. */
-function AgentsPanel({ agents }: { agents?: AgentSummary[] }) {
+/** "Waiting · 2h ago", or a failure's class and time: "Model error · 9d ago". */
+function attentionDetail(agent: AgentSummary) {
+  const latest = agent.latestRun;
+  if (!latest) return undefined;
+  const waiting = agentStatus(agent).label === STATUS.needsInput.label;
+  return <>{waiting ? "Waiting" : errorLabel(latest.error?.code)} · <RelativeTime value={latest.at} /></>;
+}
+
+/**
+ * First on the page, only while something needs you: agents waiting for an answer, then those whose latest run failed,
+ * each with the one thing to do (answer it in Chat, or open the run that failed). Past five, "All N" opens the Agents
+ * list's Needs you.
+ */
+function NeedsYouPanel({ agents, channels, loaded }: { agents: AgentSummary[]; channels?: readonly Channel[]; loaded?: number }) {
+  const waiting = agents.filter(agent => agentStatus(agent).label === STATUS.needsInput.label).length;
+  const failing = agents.length - waiting;
+  const summary = [
+    waiting ? `${count.format(waiting)} waiting for an answer` : "",
+    failing ? `${count.format(failing)} whose latest run failed` : "",
+  ].filter(Boolean).join(", ");
+  return (
+    <TableFrame className="mb-4">
+      <div className="flex items-start justify-between gap-3 border-b px-3 py-3.5">
+        <div className="grid gap-0.5">
+          <h2 className="flex items-center gap-2 text-[15px]/[22px] font-semibold">
+            <span aria-hidden="true" className="bg-foreground size-1.5 shrink-0" />
+            Needs you
+          </h2>
+          <p className="text-muted-foreground text-[13px]/[18px]">{summary}.{loaded !== undefined && ` Among your ${count.format(loaded)} most recently active agents.`}</p>
+        </div>
+        {agents.length > NEEDS_ROWS && <MoreLink to="agents?show=needs-you">All {count.format(agents.length)}</MoreLink>}
+      </div>
+      <Table>
+        <TableBody>
+          {agents.slice(0, NEEDS_ROWS).map(agent => {
+            const answer = agentStatus(agent).label === STATUS.needsInput.label;
+            const run = agent.latestRun;
+            const to = answer || !run ? `agents/${agent.id}` : `agents/${agent.id}/runs?run=${encodeURIComponent(run.id)}`;
+            return (
+              <TableRow
+                key={agent.id}
+                lines={2}
+                className="cursor-pointer"
+                onClick={event => {
+                  if ((event.target as HTMLElement).closest("a, button")) return;
+                  navigate(to);
+                }}
+              >
+                <TableCell className="max-w-0">
+                  <TableName to={`agents/${agent.id}`}><AgentName agentKey={agent.key} channels={channels} /></TableName>
+                  <TableMeta>{attentionDetail(agent)}</TableMeta>
+                </TableCell>
+                <TableCell className="w-0 whitespace-nowrap max-sm:hidden"><Status status={agentStatus(agent)} /></TableCell>
+                <TableCell className="w-0 text-right whitespace-nowrap">
+                  <MoreLink to={to}>{answer ? "Answer" : "Open run"}</MoreLink>
+                </TableCell>
+              </TableRow>
+            );
+          })}
+        </TableBody>
+      </Table>
+    </TableFrame>
+  );
+}
+
+/**
+ * A table's panel: its title row sits at the table's own 12px inset, so the title lines up with the first column.
+ * While Needs you shows above it, the agents there aren't repeated here.
+ */
+function AgentsPanel({ agents, channels, needsYou: above }: {
+  agents?: AgentSummary[];
+  channels?: readonly Channel[];
+  /** Needs you is on the page, holding the agents that need you. */
+  needsYou?: boolean;
+}) {
   const open = (event: MouseEvent<HTMLTableRowElement>, agent: AgentSummary) => {
     if ((event.target as HTMLElement).closest("a, button")) return;
     navigate(`agents/${agent.id}`);
@@ -256,7 +335,9 @@ function AgentsPanel({ agents }: { agents?: AgentSummary[] }) {
       <div className="flex items-start justify-between gap-3 border-b px-3 py-3.5">
         <div className="grid gap-0.5">
           <h2 className="text-[15px]/[22px] font-semibold">Agents</h2>
-          <p className="text-muted-foreground text-[13px]/[18px]">What needs you and what's running first, then by last activity.</p>
+          <p className="text-muted-foreground text-[13px]/[18px]">
+            {above ? "The rest: what's running first, then by last run." : "What needs you and what's running first, then by last run."}
+          </p>
         </div>
         <MoreLink to="agents">All agents</MoreLink>
       </div>
@@ -266,6 +347,8 @@ function AgentsPanel({ agents }: { agents?: AgentSummary[] }) {
           <Skeleton className="h-5 w-full" />
           <Skeleton className="h-5 w-2/3" />
         </div>
+      ) : agents.length === 0 && above ? (
+        <p className="text-muted-foreground px-3 py-5 text-[13px]/5">Every agent is in Needs you, above.</p>
       ) : agents.length === 0 ? (
         <div className="flex flex-col items-start gap-3 px-3 py-5 sm:flex-row sm:items-center sm:justify-between">
           <p className="text-muted-foreground text-[13px]/5">No agents right now. Ones you create here or from your code show up in this list.</p>
@@ -278,7 +361,7 @@ function AgentsPanel({ agents }: { agents?: AgentSummary[] }) {
               <TableHead>Agent</TableHead>
               <TableHead className="w-36">Status</TableHead>
               <TableHead>Model</TableHead>
-              <TableHead numeric className="w-32">Last active</TableHead>
+              <TableHead numeric className="w-32">Last run</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -286,10 +369,11 @@ function AgentsPanel({ agents }: { agents?: AgentSummary[] }) {
               // On phones the row carries a second line (last active · model), so it is 52px there.
               <TableRow key={agent.id} className="cursor-pointer max-sm:h-13" onClick={event => open(event, agent)}>
                 <TableCell className="max-w-0 sm:w-[36%]">
-                  <TableName to={`agents/${agent.id}`}>{agent.key}</TableName>
-                  {/* The Agents list's order: model, then when. */}
+                  <TableName to={`agents/${agent.id}`}><AgentName agentKey={agent.key} channels={channels} /></TableName>
+                  {/* The Agents list's order: model, then when it last ran. */}
                   <TableMeta className="sm:hidden">
-                    <span className="font-mono text-xs"><AgentModel agent={agent} short={shortModel} suffix={false} /></span> · <RelativeTime value={agent.updatedAt} />
+                    <span className="font-mono text-xs"><AgentModel agent={agent} short={shortModel} suffix={false} /></span>
+                    {agent.latestRun && <> · <RelativeTime value={agent.latestRun.at} /></>}
                   </TableMeta>
                 </TableCell>
                 <TableCell className="w-0 text-right sm:w-auto sm:text-left">
@@ -299,7 +383,7 @@ function AgentsPanel({ agents }: { agents?: AgentSummary[] }) {
                   <AgentModel agent={agent} />
                 </TableCell>
                 <TableCell numeric className="text-muted-foreground hidden sm:table-cell">
-                  <RelativeTime value={agent.updatedAt} />
+                  {agent.latestRun ? <RelativeTime value={agent.latestRun.at} /> : <EmptyCell label="No run reported yet" />}
                 </TableCell>
               </TableRow>
             ))}

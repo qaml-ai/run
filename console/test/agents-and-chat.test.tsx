@@ -325,8 +325,8 @@ describe("agents list: each agent's latest run", () => {
     render(<AgentsPage />);
     await screen.findByRole("row", { name: /digest-writer/ });
 
-    // Needs input, Running, Failed first, then the most recently active.
-    expect(names()).toEqual(["pr-reviewer", "queue-worker", "invoice-bot", "digest-writer", "fresh-agent", "support-triage"]);
+    // Needs input, Running, Failed first, then by last run (as the column reads), one that hasn't reported a run last.
+    expect(names()).toEqual(["pr-reviewer", "queue-worker", "invoice-bot", "digest-writer", "support-triage", "fresh-agent"]);
     expect(within(statusCell("pr-reviewer")).getByText("Needs input").closest("[data-slot=status-badge]")?.getAttribute("data-tone")).toBe("attention");
     expect(statusCell("pr-reviewer").textContent).toContain("Waiting · 2h ago");
     expect(within(statusCell("queue-worker")).getByText("Running").closest("[data-slot=status-badge]")?.getAttribute("data-tone")).toBe("live");

@@ -1,0 +1,133 @@
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ToolPicker } from "@/components/tool-picker";
+import type { AgentDetail } from "@/lib/api";
+import { TOOLS } from "@/lib/tools";
+import { AgentPage } from "@/pages/agent";
+import { queueText } from "@/pages/agent/settings";
+
+// Round 3: Settings › Details without what the page already says (O15), and plain words for the queue, the helper
+// agent spend limit and the tools (O75).
+
+const agentUrl = "/console/agents/agt_1";
+const agentApi = "/console/v2/agents/agt_1";
+const createdAt = Date.parse("2026-11-27T09:00:00Z");
+const agent: AgentDetail = {
+  id: "agt_22ec0f5a9b48735",
+  key: "support-triage",
+  tenantId: "tenant_1",
+  model: "anthropic/claude-sonnet-4-5",
+  builtins: ["files", "web_fetch"],
+  spendLimitUsd: 10,
+  instructions: "Be brief.",
+  mcpServers: [],
+  tools: [],
+  status: "idle",
+  definition: "support-agent",
+  repoId: null,
+  lineage: null,
+  branch: "refs/heads/main",
+  queue: { mode: "each", windowMs: 0 },
+  idleTtlSeconds: 60,
+  dreaming: { enabled: false, idleSeconds: 600 },
+  activeRunId: null,
+  messageCount: 14,
+  lastRun: null,
+  createdAt,
+  updatedAt: createdAt,
+};
+
+const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
+
+function renderSettings(overrides: Partial<AgentDetail> = {}) {
+  history.replaceState(null, "", `${agentUrl}/settings`);
+  vi.stubGlobal("fetch", vi.fn(async (path: string) => {
+    if (path === agentApi) return json({ ...agent, ...overrides });
+    if (path === "/console/v2/me") return json({ defaultModel: "azure/gpt-6.1-terra" });
+    if (path === "/console/v2/models") return json([]);
+    return json({});
+  }));
+  render(<AgentPage id="agt_1" />);
+}
+
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+  history.replaceState(null, "", "/");
+});
+
+/** The Details card's rows, as label: value. */
+function details() {
+  const card = screen.getByText("Details").closest("[data-slot=card]") as HTMLElement;
+  return [...card.querySelectorAll("dl > div")].map(row => `${row.querySelector("dt")?.textContent}: ${row.querySelector("dd")?.textContent}`);
+}
+
+describe("Settings › Details (O15)", () => {
+  it("keeps the agent ID to copy and drops what the page already says: the name and the definition", async () => {
+    renderSettings();
+
+    await screen.findByText("Details");
+    expect(details()).toEqual([
+      "Agent ID: agt_22ec…48735",
+      expect.stringMatching(/^Repository: /),
+      "While running: New messages wait, one run each",
+      "Messages: 14",
+      expect.stringMatching(/^Created: Nov 27/),
+    ]);
+    expect(screen.getByRole("button", { name: "Copy agent ID" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Copy name" })).toBeNull();
+    // The definition is still linked: by the header and the Settings intro, not a third time.
+    const links = screen.getAllByRole("link", { name: "support-agent" });
+    expect(links.length).toBe(2);
+    expect(screen.getByText(/^Started from the/)).toBeTruthy();
+  });
+});
+
+describe("queueText (O75)", () => {
+  it("says what happens to messages sent while the agent runs", () => {
+    expect(queueText({ mode: "each", windowMs: 0 })).toBe("New messages wait, one run each");
+    expect(queueText({ mode: "batch", windowMs: 0 })).toBe("New messages wait, then run as one");
+    expect(queueText({ mode: "batch", windowMs: 2000 })).toBe("New messages wait, then run as one, gathered for 2s");
+    expect(queueText({ mode: "batch", windowMs: 1500 })).toBe("New messages wait, then run as one, gathered for 1.5s");
+    expect(queueText({ mode: "batch", windowMs: 250 })).toBe("New messages wait, then run as one, gathered for 250ms");
+    // The agent gathers for 5 seconds at most, whatever the window says.
+    expect(queueText({ mode: "batch", windowMs: 30_000 })).toBe("New messages wait, then run as one, gathered for 5s");
+  });
+});
+
+describe("Helper agent spend limit (O75)", () => {
+  it("names the limit for what it caps, and ties it to the delegate tool as the form has it", async () => {
+    renderSettings();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Advanced · helper agent spend limit" }));
+    const field = await screen.findByLabelText<HTMLInputElement>("Helper agent spend limit");
+    expect(field.value).toBe("10");
+    expect(screen.queryByText(/sub-agent/i)).toBeNull();
+    expect(screen.getByText(/^It starts helper agents only with the/)).toBeTruthy();
+
+    // Turning delegate on in the form answers the note at once, before Save.
+    fireEvent.click(screen.getByRole("button", { name: /^More tools/ }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /^delegate/ }));
+    expect(screen.queryByText(/^It starts helper agents only with the/)).toBeNull();
+  });
+});
+
+describe("Tool picker words (O75)", () => {
+  it("describes every tool in plain words, with no infrastructure or sub-agent jargon", () => {
+    for (const tool of TOOLS) {
+      expect(tool.description).toMatch(/^[A-Z][^.]*\.$/);
+      expect(tool.description).not.toMatch(/sandbox|workspace|sub-agent|script(s)? that call|codemode|delegate|workflow/i);
+    }
+  });
+
+  it("shows each More tools id with its line", () => {
+    render(<ToolPicker value={["files"]} onChange={() => {}} />);
+
+    fireEvent.click(screen.getByRole("button", { name: /^More tools/ }));
+    const line = (id: string) => within(screen.getByRole("checkbox", { name: new RegExp(`^${id}`) }).closest("label")!).getByText(TOOLS.find(tool => tool.id === id)!.description);
+    expect(line("codemode").textContent).toBe("Write a short program that uses its other tools, to do many steps in one go.");
+    expect(line("delegate").textContent).toBe("Hand parts of a task to helper agents and use their answers.");
+    expect(line("workflows").textContent).toBe("Run a long job as a script of steps that can pick up where it stopped.");
+    expect(line("human").textContent).toBe("Stop and ask a person a question, or for approval, then go on with the answer.");
+  });
+});
