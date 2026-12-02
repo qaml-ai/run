@@ -158,6 +158,7 @@ import {
   assertModelCostResolved,
   getModelContextWindow,
   parsePiModelRef,
+  prefetchedCredentialsFor,
   PI_COMPACT_RESERVE_TOKENS,
   compactReserveTokens,
   resolveTenantByokProvider,
@@ -2687,11 +2688,7 @@ export class PiAgentEngine {
       if (!resolved.isByok) throw new ApiError(409, "missing_provider_key", "The original run's BYOK credentials are unavailable");
       opts = { hints: { prefetchedProvider: resolved.prefetchedProvider } };
     }
-    const prefetchedCredentials: Record<string, import("../types.ts").ProviderCredentials | null> = {};
-    if (opts?.hints?.prefetchedProvider) {
-      const ref = parsePiModelRef(opts.hints.prefetchedProvider.model, this.host.env);
-      prefetchedCredentials[ref.provider] = opts.hints.prefetchedProvider.credentials;
-    }
+    const prefetchedCredentials = prefetchedCredentialsFor(this.host.env, cfg.model, keyScope, opts?.hints?.prefetchedProvider);
     this.currentModels = await buildPiModels({
       env: this.host.env,
       tenantId: cfg.tenantId,
@@ -2702,7 +2699,7 @@ export class PiAgentEngine {
       getBillingMode: () => this.activeTracker ? (this.activeTracker.usage.byok ? "byok" : "platform") : "",
       keyScope,
       rawModel: cfg.model,
-      prefetchedCredentials: Object.keys(prefetchedCredentials).length > 0 ? prefetchedCredentials : undefined,
+      prefetchedCredentials,
       getOutputSchema: () => this.getOrRehydrateActiveTracker()?.outputSchema ?? null,
       blockedImages: this.getBlockedImagesStore(),
       onImagesOmitted: (reasons) => this.warnImagesOmitted(reasons),
@@ -3561,7 +3558,7 @@ export class PiAgentEngine {
       await this.ensureStarted();
       await this.refreshModels(cfg, {
         keyScope: effectiveScope,
-        hints: prefetchedProvider ? { ...(hints ?? {}), prefetchedProvider } : hints,
+        hints: { ...(hints ?? {}), prefetchedProvider },
       });
       if (!isMockModel(cfg.model)) {
         const ref = parsePiModelRef(cfg.model, this.host.env);
@@ -4950,9 +4947,7 @@ export class PiAgentEngine {
     }
     const transcript = lines.join("\n\n").slice(-160_000);
 
-    const prefetchedCredentials = prefetchedProvider
-      ? { [parsePiModelRef(cfg.model, this.host.env).provider]: prefetchedProvider.credentials }
-      : undefined;
+    const prefetchedCredentials = prefetchedCredentialsFor(this.host.env, cfg.model, cfg.keyScope, prefetchedProvider);
 
     const completion = await completePiModel({
       env: this.host.env,

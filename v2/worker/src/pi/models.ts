@@ -65,6 +65,7 @@ import {
   type ProviderCredentials,
   type RpcStub,
   type RunUsage,
+  type StartRunHints,
 } from "../types.ts";
 import {
   ensureOpenRouterPrices,
@@ -474,8 +475,7 @@ export function getProviderLookupCandidates(
   explicitProvider: string | null;
   candidates: string[];
 } {
-  const candidateModel = (rawModel || env.DEFAULT_MODEL || DEFAULT_MODEL_ID).trim();
-  const model = expandModelAlias(candidateModel, env);
+  const model = concreteModelId(rawModel, env);
 
   if (model === "mock" || model.startsWith("mock/")) {
     return { isMock: true, modelId: model, explicitProvider: null, candidates: [] };
@@ -545,6 +545,40 @@ export function hasByokCredentials(
   return Boolean(creds && (creds.apiKey || hasCustomAuthHeaders(creds.headers)));
 }
 
+type PrefetchedProvider = StartRunHints["prefetchedProvider"];
+
+export function acceptPrefetchedProvider(
+  env: Env,
+  rawModel: string | undefined,
+  keyScope: string | null | undefined,
+  prefetched: PrefetchedProvider,
+): PrefetchedProvider {
+  const concrete = concreteModelId(rawModel, env);
+  const scope = keyScope?.trim() || null;
+  if (!prefetched || prefetched.model !== concrete || (prefetched.keyScope?.trim() || null) !== scope) {
+    return undefined;
+  }
+  const { isMock, candidates } = getProviderLookupCandidates(env, concrete, scope);
+  if (isMock || candidates.length === 0) return undefined;
+  const { credentials } = prefetched;
+  if (credentials !== null && (
+    typeof credentials?.provider !== "string" || !candidates.includes(credentials.provider.toLowerCase())
+  )) {
+    return undefined;
+  }
+  return { ...prefetched, model: concrete };
+}
+
+export function prefetchedCredentialsFor(
+  env: Env,
+  rawModel: string | undefined,
+  keyScope: string | null | undefined,
+  prefetched: PrefetchedProvider,
+): Record<string, ProviderCredentials | null> | undefined {
+  const accepted = acceptPrefetchedProvider(env, rawModel, keyScope, prefetched);
+  return accepted ? { [parsePiModelRef(accepted.model, env).provider]: accepted.credentials } : undefined;
+}
+
 /**
  * Resolves BYOK and, for platform-billed `openrouter/<id>` models outside the static catalog, warms the OpenRouter
  * price table so the sync price helpers (`hasKnownModelPrice`, `calculatePiCostUsd`, `getModelContextWindow`) work.
@@ -553,11 +587,11 @@ export async function resolveTenantByokProvider(
   env: Env,
   tenantId: string,
   rawModel: string,
-  prefetchedProvider?: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null },
+  prefetchedProvider?: PrefetchedProvider,
   keyScope?: string | null,
 ): Promise<{
   isByok: boolean;
-  prefetchedProvider: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null } | undefined;
+  prefetchedProvider: PrefetchedProvider;
 }> {
   const resolved = await resolveTenantByokProviderInner(env, tenantId, rawModel, prefetchedProvider, keyScope);
   if (!resolved.isByok) await warmOpenRouterPrice(rawModel);
@@ -574,32 +608,27 @@ async function resolveTenantByokProviderInner(
   env: Env,
   tenantId: string,
   rawModel: string,
-  prefetchedProvider?: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null },
+  prefetchedProvider?: PrefetchedProvider,
   keyScope?: string | null,
 ): Promise<{
   isByok: boolean;
-  prefetchedProvider: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null } | undefined;
+  prefetchedProvider: PrefetchedProvider;
 }> {
   const normScope = keyScope?.trim() || null;
-  const { isMock, candidates } = getProviderLookupCandidates(env, rawModel, normScope);
+  const concrete = concreteModelId(rawModel, env);
+  const { isMock, candidates } = getProviderLookupCandidates(env, concrete, normScope);
   if (isMock) {
-    return { isByok: false, prefetchedProvider };
+    return { isByok: false, prefetchedProvider: undefined };
   }
   if (candidates.length === 0) {
     return {
       isByok: false,
-      prefetchedProvider: { model: rawModel, keyScope: normScope, credentials: null },
+      prefetchedProvider: { model: concrete, keyScope: normScope, credentials: null },
     };
   }
-  if (
-    prefetchedProvider !== undefined &&
-    prefetchedProvider.model === rawModel &&
-    (prefetchedProvider.keyScope ?? null) === normScope
-  ) {
-    return {
-      isByok: hasByokCredentials(prefetchedProvider.credentials),
-      prefetchedProvider,
-    };
+  const accepted = acceptPrefetchedProvider(env, concrete, normScope, prefetchedProvider);
+  if (accepted) {
+    return { isByok: hasByokCredentials(accepted.credentials), prefetchedProvider: accepted };
   }
   const stub = tenantStub(env, tenantId);
   let stored: ProviderCredentials | null = null;
@@ -609,7 +638,7 @@ async function resolveTenantByokProviderInner(
   }
   return {
     isByok: hasByokCredentials(stored),
-    prefetchedProvider: { model: rawModel, keyScope: normScope, credentials: stored },
+    prefetchedProvider: { model: concrete, keyScope: normScope, credentials: stored },
   };
 }
 
@@ -633,6 +662,10 @@ const VIRTUAL_MODEL_ALIASES: Record<string, string> = {
   // Only camelrun/* and the bare name: a provider/ id is never aliased to another provider.
   "muse-ember": "openrouter/meta/muse-ember",
 };
+
+export function concreteModelId(rawModel: string | undefined, env?: Pick<Env, "DEFAULT_MODEL">): string {
+  return expandModelAlias((rawModel || env?.DEFAULT_MODEL || DEFAULT_MODEL_ID).trim(), env);
+}
 
 /**
  * An `amazon-bedrock` record with no `apiStyle` whose `baseUrl` is a region's bedrock-runtime root
@@ -725,8 +758,7 @@ export function parsePiModelRef(
   rawModel: string | undefined,
   env?: Pick<Env, "DEFAULT_MODEL">,
 ): ModelRef {
-  const candidate = (rawModel || env?.DEFAULT_MODEL || DEFAULT_MODEL_ID).trim();
-  const expanded = expandModelAlias(candidate, env);
+  const expanded = concreteModelId(rawModel, env);
 
   if (expanded === "mock" || expanded.startsWith("mock/")) {
     return {
