@@ -156,7 +156,7 @@
       "feature": "webhooks",
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#bindings",
-      "note": "Queue producer and consumer for webhook delivery; without it deliveries run inline"
+      "note": "Queue producer and consumer for webhook delivery, with a dead-letter queue <queue>-dlq the Worker also consumes; without it deliveries run inline"
     },
     {
       "name": "ANALYTICS",

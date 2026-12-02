@@ -87,6 +87,27 @@ export async function enqueueWebhookEvent(
   }
 }
 
+/**
+ * The events queue consumer's `max_retries` in every wrangler config (tests/config-docs.test.ts checks it). A message is
+ * delivered at most this many times plus one; after that the platform moves it to the dead-letter queue (`<queue>-dlq`).
+ */
+export const EVENTS_QUEUE_MAX_RETRIES = 5;
+/** Backoff between attempts: 30 s, doubling, at most 15 minutes. A receiver's Retry-After (at most 5 minutes) wins. */
+export const EVENTS_QUEUE_RETRY_BASE_SECONDS = 30;
+export const EVENTS_QUEUE_RETRY_MAX_SECONDS = 900;
+
+export function eventsQueueRetryDelaySeconds(attempts: number): number {
+  const n = Math.max(1, Math.floor(attempts));
+  return Math.min(EVENTS_QUEUE_RETRY_MAX_SECONDS, EVENTS_QUEUE_RETRY_BASE_SECONDS * 2 ** (n - 1));
+}
+
+/** What a log line or alert may say about a queued message: ids and kinds, never its payload or reply text. */
+export function describeQueueMessage(body: QueueMessagePayload): Record<string, string> {
+  if (body.kind === "webhook") return { kind: body.kind, tenantId: body.tenantId, eventType: body.eventType, eventId: body.eventId };
+  if (body.kind === "channel_reply") return { kind: body.kind, tenantId: body.tenantId, channelId: body.channelId, runId: body.runId };
+  return { kind: body.kind, tenantId: body.tenantId };
+}
+
 export async function processEventsQueueBatch(
   batch: MessageBatch<QueueMessagePayload>,
   env: Env,
@@ -101,11 +122,20 @@ export async function processEventsQueueBatch(
       }
       msg.ack();
     } catch (error) {
-      if (error instanceof WebhookRetryableError && error.retryAfterMs !== undefined) {
-        msg.retry({ delaySeconds: Math.max(1, Math.ceil(error.retryAfterMs / 1_000)) });
-      } else {
-        msg.retry();
+      const delaySeconds = error instanceof WebhookRetryableError && error.retryAfterMs !== undefined
+        ? Math.max(1, Math.ceil(error.retryAfterMs / 1_000))
+        : eventsQueueRetryDelaySeconds(msg.attempts);
+      if (msg.attempts > EVENTS_QUEUE_MAX_RETRIES) {
+        // The last attempt: the platform moves the message to the dead-letter queue (or drops it where none is set).
+        console.error(JSON.stringify({
+          event: "event_delivery_exhausted",
+          ...describeQueueMessage(msg.body),
+          messageId: msg.id,
+          attempts: msg.attempts,
+          error: error instanceof Error ? error.message : String(error),
+        }));
       }
+      msg.retry({ delaySeconds });
     }
   }
 }

@@ -156,6 +156,22 @@ Canary and analytics alerts go where abuse alerts go: the webhooks of the ops al
 delivered through the events queue with retries and signed like every camelRun webhook (`X-CamelRun-Signature`). Each
 alert is also a `console.error` JSON line with `event: "ops_alert"` in Workers Logs.
 
+### Events queue retries and the dead-letter queue
+
+The events consumer tries a message 6 times (`max_retries: 5`), 30 s apart and doubling (30 s, 1, 2, 4 and 8 minutes;
+a receiver's `Retry-After` wins, at most 5 minutes). The last failure logs `event_delivery_exhausted` at error level, and
+the platform moves the message to `<queue>-dlq` (`camelrun-v2-prod-events-dlq` in production). The Worker consumes that
+queue too (`events-dlq.ts`): it logs `event_dead_lettered`, writes an `event_dead_lettered` point to Analytics Engine
+and sends `ops.event_dead_lettered` inline. If that inline alert fails 4 times, it logs `event_dead_letter_alert_failed`
+and drops the message. The dead-lettered message's payload is never logged.
+
+```sql
+SELECT blob2 AS tenant, blob7 AS what, count() AS n
+FROM camelrun_runs_prod
+WHERE timestamp >= NOW() - INTERVAL '7' DAY AND blob1 = 'event_dead_lettered'
+GROUP BY tenant, what ORDER BY n DESC LIMIT 50
+```
+
 | Event | Sent when | `data` |
 |---|---|---|
 | `ops.canary_failed` | a canary tick had a failed check | `tick`, `failed: [{ check, model, httpStatus, code, detail }]`, `passed` |
@@ -164,6 +180,7 @@ alert is also a `console.error` JSON line with `event: "ops_alert"` in Workers L
 | `ops.funding_warning` | the cron found an operator tenant at 80% or 100% of its cap (once per month per cap value), a day's spend over 3x its trailing rate (once a day), or an operator tenant on prepaid billing (once a day) | `tenantId`, `warnings: [{ kind, detail }]`, `headroom` |
 | `ops.customer_attention` | the hourly cron found an account that signed up in the last 14 days (not staff, not an operator account) whose first 3 finished runs include a failure, or whose runs failed twice in a row; at most once a day per account and never twice for the same evidence | `tenantId`, `signedUpAt`, `reasons`, `runs`, `firstRuns: [{ status, errorCode }]`, `consecutiveFailures`, `failedByCode`, `toolFailures`, `endedAfterToolFailure`, `lastRunAt`; no names or content (`docs/operations/customer-health.md`) |
 | `tenant.suspension_detected`, `tenant.suspended`, `tenant.vm_recovery_required` | abuse controls (`docs/SIGNUP_ABUSE.md`) | as before |
+| `ops.event_dead_lettered` | an events-queue message (any webhook, an abuse or ops alert, a channel reply) failed all 6 attempts and reached the dead-letter queue. Delivered inline, never through the queue; not raised for a message to the ops alert tenant itself | `queue`, `messageId`, `kind`, `tenantId`, and `eventType` and `eventId` (webhook) or `channelId` and `runId` (channel reply) |
 
 ### Set up the ops alert tenant (a human, once)
 
