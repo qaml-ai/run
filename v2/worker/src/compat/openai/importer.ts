@@ -2,6 +2,8 @@
  * `POST /openai/v1/_camelrun/import`: copies a customer's OpenAI Agents API data into camelRun, so sessions continue
  * with their history and the same ids.
  *
+ *   files        → Files API files (user_data, vision, assistants) with their original ids, so `file_id`s keep working
+ *                  (at most 20 MiB each and 256 MiB per import)
  *   agents       → facade agents with their original ids (an id that already exists here is skipped)
  *   sessions     → camelRun keyed agents + facade sessions; items become history through `import-history`
  *   artifacts    → files in the session agent's repository (at most 5 MiB each, 50 MiB per import)
@@ -18,6 +20,7 @@ import { randomId } from "../../crypto.ts";
 import { invalid, OpenAICompatError } from "./errors.ts";
 import { normalizeEnvironmentNetwork, type Json } from "./mapping.ts";
 import { createAgentDoc, createSessionDoc, v2, type Ctx } from "./routes.ts";
+import { MAX_FILE_BYTES, putFile, USABLE_PURPOSES } from "./files.ts";
 
 const OPENAI_API = "https://api.openai.com/v1";
 const PAGE_LIMIT = 100;
@@ -25,6 +28,7 @@ const MAX_PAGES = 50;
 const MAX_RESPONSE_BYTES = 16 * 1024 * 1024;
 const MAX_ARTIFACT_BYTES = 5 * 1024 * 1024;
 const MAX_ARTIFACT_TOTAL = 50 * 1024 * 1024;
+const MAX_FILES_TOTAL = 256 * 1024 * 1024;
 const IMPORT_CHUNK = 400;
 const SUPPORTED_TOOL_TYPES = new Set(["function", "mcp", "web_search", "tool_search", "programmatic_tool_calling"]);
 
@@ -40,7 +44,7 @@ class UpstreamError extends Error {
 }
 
 interface Upstream {
-  get(path: string, opts?: { binary?: boolean }): Promise<unknown>;
+  get(path: string, opts?: { binary?: boolean; max?: number }): Promise<unknown>;
 }
 
 /**
@@ -57,7 +61,7 @@ export function openaiApiBase(env: { CAMELFS_BACKEND?: string; STRIPE_MODE?: str
 
 function upstream(base: string, key: string, headers: Record<string, string>): Upstream {
   return {
-    async get(path: string, opts?: { binary?: boolean }) {
+    async get(path: string, opts?: { binary?: boolean; max?: number }) {
       let res: Response;
       try {
         res = await fetch(`${base}${path}`, {
@@ -82,7 +86,7 @@ function upstream(base: string, key: string, headers: Record<string, string>): U
         await res.body?.cancel().catch(() => {});
         throw new UpstreamError(res.status, describe(path));
       }
-      const buf = await readBounded(res, opts?.binary ? MAX_ARTIFACT_BYTES : MAX_RESPONSE_BYTES);
+      const buf = await readBounded(res, opts?.max ?? (opts?.binary ? MAX_ARTIFACT_BYTES : MAX_RESPONSE_BYTES));
       if (buf === null) throw new UpstreamError(413, describe(path));
       if (opts?.binary) return buf;
       try {
@@ -366,6 +370,16 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(bin);
 }
 
+/** The stored type of an imported file, from its name (OpenAI's list does not say; images are checked by their bytes). */
+function mimeOf(filename: string): string {
+  const ext = /\.([A-Za-z0-9]+)$/.exec(filename)?.[1]?.toLowerCase() ?? "";
+  const types: Record<string, string> = {
+    png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", pdf: "application/pdf",
+    txt: "text/plain", md: "text/markdown", csv: "text/csv", json: "application/json", jsonl: "application/jsonl", html: "text/html",
+  };
+  return types[ext] ?? "application/octet-stream";
+}
+
 function upstreamFailure(err: unknown): string {
   if (err instanceof UpstreamError) return err.status === 0 ? `${err.what}: api.openai.com could not be reached` : err.message;
   if (err instanceof OpenAICompatError) return err.message;
@@ -404,6 +418,7 @@ export async function importFromOpenAI(ctx: Ctx, body: Json): Promise<Json> {
     object: "camelrun.import",
     id: randomId("import", 8),
     dry_run: dryRun,
+    files: { imported: [] as string[], skipped: [] as Json[] },
     agents: { imported: [] as string[], skipped: [] as Json[] },
     sessions: { imported: [] as Json[], skipped: [] as Json[] },
     automations: { imported: [] as string[], skipped: [] as Json[] },
@@ -424,6 +439,61 @@ export async function importFromOpenAI(ctx: Ctx, body: Json): Promise<Json> {
       throw new OpenAICompatError(400, "invalid_request_error", `OpenAI rejected the key (HTTP ${err.status}).`, "openai_key_rejected", "openai_api_key");
     }
     throw new OpenAICompatError(502, "server_error", upstreamFailure(err), "openai_unavailable");
+  }
+
+  // -- Files (first: sessions and code name them by id) --
+  if (want("files")) {
+    const files = report.files as { imported: string[]; skipped: Json[] };
+    const list = await listAll(api, "/files", "&order=asc").catch((err) => {
+      warnings.push(`files: ${upstreamFailure(err)}`);
+      return [] as Json[];
+    });
+    let fileBytes = 0;
+    const nowSec = Math.floor(Date.now() / 1000);
+    for (const f of list) {
+      const id = typeof f.id === "string" && /^file-[A-Za-z0-9_-]{1,128}$/.test(f.id) ? f.id : null;
+      const size = typeof f.bytes === "number" ? f.bytes : 0;
+      const skip = (reason: string) => files.skipped.push({ id: f.id ?? null, reason });
+      if (!id) {
+        skip("invalid id");
+        continue;
+      }
+      if (typeof f.purpose !== "string" || !USABLE_PURPOSES.has(f.purpose)) {
+        skip(`purpose '${String(f.purpose)}' is not used by agents (camelRun keeps user_data, vision and assistants files)`);
+        continue;
+      }
+      if (typeof f.expires_at === "number" && f.expires_at <= nowSec) {
+        skip("expired");
+        continue;
+      }
+      if (size > MAX_FILE_BYTES || fileBytes + size > MAX_FILES_TOTAL) {
+        skip(`over the import size limits (${MAX_FILE_BYTES} bytes per file, ${MAX_FILES_TOTAL} per import)`);
+        continue;
+      }
+      if (dryRun) {
+        files.imported.push(id);
+        continue;
+      }
+      try {
+        const bytes = (await api.get(`/files/${id}/content`, { binary: true, max: MAX_FILE_BYTES })) as Uint8Array;
+        fileBytes += bytes.byteLength;
+        const created = typeof f.created_at === "number" ? f.created_at : nowSec;
+        const filename = typeof f.filename === "string" && f.filename && f.filename.length <= 255 && !/[\\/\u0000-\u001f\u007f]/.test(f.filename) ? f.filename : id;
+        const { written } = await putFile(ctx.env, ctx.tenant, ctx.auth.tenantId, {
+          bytes,
+          filename,
+          purpose: f.purpose,
+          mimeType: mimeOf(filename),
+          expiresInS: typeof f.expires_at === "number" ? f.expires_at - created : null,
+          id,
+          createdAtSec: created,
+        });
+        if (written) files.imported.push(id);
+        else skip("a file with this id already exists in camelRun");
+      } catch (err) {
+        skip(upstreamFailure(err));
+      }
+    }
   }
 
   // -- Agents --

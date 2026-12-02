@@ -391,17 +391,18 @@ export function environmentNetworkPolicy(env: EnvironmentResource | { type: "non
 export const MAX_ENVIRONMENT_FILES = 100;
 const WORKSPACE = "/workspace/";
 
-/** An inline environment file, decoded enough to write: its repo path (below `/workspace`) and base64 data. */
-export interface EnvironmentFilePut {
-  path: string;
-  base64: string;
-}
+/**
+ * An environment file to write: its repo path (below `/workspace`) and either its base64 data (`inline`) or the id of
+ * the uploaded file whose bytes it copies (`file_id`, read from the Files API storage when the session is created).
+ */
+export type EnvironmentFilePut = { path: string; base64: string } | { path: string; fileId: string };
 
 /**
  * `environment.files` of a session's inline `openai_hosted` environment: `{ type: "inline", path, data }` files,
  * written into the session's workspace (`/workspace` is the root of the session's camelRun repository) before its
  * first turn. Returns the files as the session shows them (`{ id, path, size_bytes, type }`, no data) and the writes.
- * `file_id` files (OpenAI Files) are a 400: camelRun has no OpenAI Files API.
+ * A `{ type: "file_id", file_id, path }` file copies a file uploaded to `POST /files`; it is shown with its `file_id`,
+ * and its `size_bytes` is 0 here until the routes read the file (`resolveEnvironmentFileIds`).
  */
 export function parseEnvironmentFiles(raw: unknown, param: string): { files: Json[]; puts: EnvironmentFilePut[] } {
   if (raw === undefined || raw === null) return { files: [], puts: [] };
@@ -412,9 +413,8 @@ export function parseEnvironmentFiles(raw: unknown, param: string): { files: Jso
   const seen = new Set<string>();
   raw.forEach((f, i) => {
     const at = `${param}[${i}]`;
-    if (!isObj(f)) throw invalid("Each file is `{ type: 'inline', path, data }`.", at);
-    if (f.type === "file_id") throw unsupported("Environment files of type 'file_id' (OpenAI Files; send them as type 'inline' with base64 `data`)", `${at}.type`);
-    if (f.type !== "inline") throw invalid("`type` must be inline.", `${at}.type`);
+    if (!isObj(f)) throw invalid("Each file is `{ type: 'inline', path, data }` or `{ type: 'file_id', path, file_id }`.", at);
+    if (f.type !== "inline" && f.type !== "file_id") throw invalid("`type` must be inline or file_id.", `${at}.type`);
     const path = f.path;
     if (typeof path !== "string" || !path.startsWith(WORKSPACE) || path.length > 1024) {
       throw invalid("`path` must be an absolute path inside /workspace, such as /workspace/data/input.csv.", `${at}.path`);
@@ -427,6 +427,16 @@ export function parseEnvironmentFiles(raw: unknown, param: string): { files: Jso
     if (parts[0] === ".git" || rel.startsWith(UPLOAD_PATH_PREFIX)) throw invalid("`path` is reserved.", `${at}.path`);
     if (seen.has(rel)) throw invalid(`Two files have the path ${path}.`, `${at}.path`);
     seen.add(rel);
+    if (f.type === "file_id") {
+      if (f.data !== undefined) throw invalid("A file of type file_id takes `file_id`, not `data`.", `${at}.data`);
+      if (typeof f.file_id !== "string" || !/^file-[A-Za-z0-9_-]{1,128}$/.test(f.file_id)) {
+        throw invalid("`file_id` must be the id of a file uploaded to the Files API (file-...).", `${at}.file_id`);
+      }
+      files.push({ id: `file_${fileIdOf(rel)}`, file_id: f.file_id, path, size_bytes: 0, type: "file_id" });
+      puts.push({ path: rel, fileId: f.file_id });
+      return;
+    }
+    if (f.file_id !== undefined) throw invalid("A file of type inline takes `data`, not `file_id`.", `${at}.file_id`);
     const data = f.data;
     if (typeof data !== "string" || (data !== "" && !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) || data.length % 4 !== 0) {
       throw invalid("`data` must be standard base64.", `${at}.data`);
@@ -637,22 +647,36 @@ export function camelAgentBody(cfg: AgentConfigShape, secrets: McpSecrets, envir
 
 // ---- Input ----
 
-/** An `input_image` of a message: inline (a `data:` URL) or an https URL the facade fetches. */
-export type InputImage = { type: "base64"; mediaType: string; data: string } | { type: "url"; url: string };
+/**
+ * An `input_image` of a message: inline (a `data:` URL), an https URL the facade fetches, or a file uploaded to the
+ * Files API (`file_id`, as the Responses API's `input_image` takes it).
+ */
+export type InputImage =
+  | { type: "base64"; mediaType: string; data: string }
+  | { type: "url"; url: string }
+  | { type: "file"; fileId: string; param: string };
 
 /** At most this many images per input (camelRun's per-run attachment limit). */
 export const MAX_INPUT_IMAGES = 20;
 
 const DATA_URL_RE = /^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/]+={0,2})$/;
 
-/** One `input_image` part → where its bytes come from. `file_id` (OpenAI Files) and other forms are a 400. */
+/** One `input_image` part → where its bytes come from: `image_url` (a data: or https URL) or `file_id`, not both. */
 function inputImage(c: Json, param: string): InputImage {
-  if (c.file_id !== undefined && c.file_id !== null) throw unsupported("input_image `file_id` (OpenAI Files; send `image_url` as a data: or https URL)", `${param}.file_id`);
+  const hasFile = c.file_id !== undefined && c.file_id !== null;
+  const hasUrl = c.image_url !== undefined && c.image_url !== null;
+  if (hasFile && hasUrl) throw invalid("Pass `image_url` or `file_id`, not both.", `${param}.file_id`);
   if (c.detail !== undefined && c.detail !== null && !["auto", "low", "high", "original"].includes(String(c.detail))) {
     throw invalid("`detail` must be auto, low, high or original.", `${param}.detail`);
   }
+  if (hasFile) {
+    if (typeof c.file_id !== "string" || !/^file-[A-Za-z0-9_-]{1,128}$/.test(c.file_id)) {
+      throw invalid("`file_id` must be the id of a file uploaded to the Files API (file-...).", `${param}.file_id`);
+    }
+    return { type: "file", fileId: c.file_id, param: `${param}.file_id` };
+  }
   const url = c.image_url;
-  if (typeof url !== "string" || !url) throw invalid("`image_url` is required: a data: URL (base64 PNG, JPEG, GIF or WebP) or an https URL.", `${param}.image_url`);
+  if (typeof url !== "string" || !url) throw invalid("`image_url` (a data: URL with base64 PNG, JPEG, GIF or WebP, or an https URL) or `file_id` is required.", `${param}.image_url`);
   if (url.startsWith("data:")) {
     const m = DATA_URL_RE.exec(url);
     if (!m) throw invalid("`image_url` data URLs are `data:image/<png|jpeg|gif|webp>;base64,<data>`.", `${param}.image_url`);
@@ -697,30 +721,46 @@ export function parseInput(raw: unknown, param: string): { prompt: string; image
   return { prompt: text, images };
 }
 
-/** A function result as the tool result camelRun gives the model. */
-export function toolResultAnswer(ev: Json): unknown {
+/**
+ * A function result (`agent.session.input.tool_result`): either the answer camelRun gives the model as it is (`answer`:
+ * text, or `{ is_error, error }`), or text and `input_image`s (`AgentFunctionCallOutputParam` is a string or an array
+ * of `input_text` and `input_image` parts) whose bytes the routes read and check before answering.
+ */
+export type ToolOutput = { answer: unknown } | { text: string; images: InputImage[] };
+
+export function parseToolOutput(ev: Json, param = "events[].output"): ToolOutput {
   if (ev.success === false) {
     const err = typeof ev.error === "string" && ev.error ? ev.error : "The function failed.";
-    return { is_error: true, error: err.slice(0, 16_000) };
+    return { answer: { is_error: true, error: err.slice(0, 16_000) } };
   }
   const out = ev.output;
-  if (out === undefined || out === null) return "";
+  if (out === undefined || out === null) return { answer: "" };
   if (typeof out === "string") {
-    if (out.length > MAX_TOOL_OUTPUT_CHARS) throw invalid(`A tool output is at most ${MAX_TOOL_OUTPUT_CHARS} characters.`, "events[].output");
-    return out;
+    if (out.length > MAX_TOOL_OUTPUT_CHARS) throw invalid(`A tool output is at most ${MAX_TOOL_OUTPUT_CHARS} characters.`, param);
+    return { answer: out };
   }
-  if (!Array.isArray(out)) throw invalid("`output` must be a string or an array of input_text parts.", "events[].output");
+  if (!Array.isArray(out)) throw invalid("`output` must be a string or an array of input_text and input_image parts.", param);
   const parts: string[] = [];
-  for (const c of out) {
-    if (!isObj(c)) throw invalid("Invalid output part.", "events[].output");
+  const images: InputImage[] = [];
+  out.forEach((c, i) => {
+    if (!isObj(c)) throw invalid("Invalid output part.", `${param}[${i}]`);
     if (c.type === "input_text" && typeof c.text === "string") parts.push(c.text);
-    else if (c.type === "input_image") throw unsupported("input_image tool output", "events[].output");
-    else throw invalid("Output parts are input_text.", "events[].output");
-  }
+    else if (c.type === "input_image") images.push(inputImage(c, `${param}[${i}]`));
+    else throw invalid("Output parts are input_text or input_image.", `${param}[${i}]`);
+  });
   const text = parts.join("\n");
-  if (text.length > MAX_TOOL_OUTPUT_CHARS) throw invalid(`A tool output is at most ${MAX_TOOL_OUTPUT_CHARS} characters.`, "events[].output");
-  return text;
+  if (text.length > MAX_TOOL_OUTPUT_CHARS) throw invalid(`A tool output is at most ${MAX_TOOL_OUTPUT_CHARS} characters.`, param);
+  if (images.length > MAX_INPUT_IMAGES) throw invalid(`A tool output carries at most ${MAX_INPUT_IMAGES} images.`, param);
+  return images.length > 0 ? { text, images } : { answer: text };
 }
+
+/** The repo path (on `UPLOAD_REF`) of the n-th image a function call's output carried. */
+export function toolOutputImagePath(callId: string, index: number, contentType: string): string {
+  const safe = callId.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 128) || "call";
+  return `${UPLOAD_PATH_PREFIX}tool-output/${safe}/${index}.${IMAGE_EXT[contentType] ?? "img"}`;
+}
+
+const IMAGE_EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" };
 
 // ---- Usage, turns, required actions ----
 
@@ -1036,6 +1076,10 @@ export interface HistoryMessage {
     files?: Array<{ path?: string; commit?: string; contentType?: string }>;
     /** Set by the routes: the `image_url` of each uploaded image (`UPLOAD_PATH_PREFIX`), read back from the workspace. */
     imageUrls?: Record<string, string>;
+    /** A tool result's images (their types only; the bytes are not in history). */
+    toolImages?: Array<{ contentType?: string }>;
+    /** Set by the routes: the `image_url` of each image a function output carried (`toolOutputImagePath`). */
+    toolImageUrls?: string[];
     toolCalls?: Array<{ id: string; name: string; argumentsJson?: string; args?: Record<string, unknown> }>;
     toolCallId?: string;
     toolName?: string;
@@ -1188,7 +1232,7 @@ export class ItemBuilder {
         push({
           type: "function_call_output",
           call_id: c.toolCallId,
-          output: failed ? null : text,
+          output: failed ? null : functionOutput(text, c.toolImageUrls),
           error: failed ? text : null,
           status: failed ? "failed" : "completed",
         });
@@ -1280,6 +1324,20 @@ export class ItemBuilder {
     // A camelRun builtin (files, codemode, delegate, ...): shown as a call on the "camelrun" server.
     return { type: "mcp_call", server_label: "camelrun", name, arguments: args ?? {}, output: null, error: null, status: "in_progress" };
   }
+}
+
+/**
+ * A function output with images → `input_text` and `input_image` parts, as the client sent them (text first). The
+ * runtime added a line per image to the result text (`[image <w>×<h>]`, what a model that cannot see it reads); it
+ * is taken out again. Without images the output is the text, as before.
+ */
+function functionOutput(text: string, imageUrls: string[] | undefined): string | Json[] {
+  if (!imageUrls || imageUrls.length === 0) return text;
+  const clean = text
+    .split("\n")
+    .filter((line) => !/^\[image \d+×\d+\]$/.test(line))
+    .join("\n");
+  return [...(clean ? [{ type: "input_text", text: clean }] : []), ...imageUrls.map((url) => ({ type: "input_image", image_url: url }))];
 }
 
 /**

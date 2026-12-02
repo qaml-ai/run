@@ -86,7 +86,8 @@ describe("pure mapping", () => {
       }
       return null;
     };
-    assert.deepEqual(param(() => parseInput([{ role: "user", content: [{ type: "input_image", file_id: "file_1" }] }], "input")), ["unsupported_parameter", "input[0].content[0].file_id"]);
+    // `file_id` names a Files API upload (`file-…`); anything else is a 400 naming it (openai-files-compat.test.ts).
+    assert.deepEqual(param(() => parseInput([{ role: "user", content: [{ type: "input_image", file_id: "file_1" }] }], "input")), ["invalid_request_error", "input[0].content[0].file_id"]);
     assert.deepEqual(param(() => parseInput([{ role: "user", content: [{ type: "input_image", image_url: "data:image/tiff;base64,AAAA" }] }], "input")), ["invalid_request_error", "input[0].content[0].image_url"]);
     assert.deepEqual(param(() => parseInput([{ role: "user", content: [{ type: "input_image", image_url: "ftp://x/a.png" }] }], "input")), ["invalid_request_error", "input[0].content[0].image_url"]);
   });
@@ -103,7 +104,7 @@ describe("pure mapping", () => {
       [{ type: "inline", path: "/workspace/", data: "" }, "environment.files[0].path"],
       [{ type: "inline", path: "/workspace/.git/config", data: "" }, "environment.files[0].path"],
       [{ type: "inline", path: "/workspace/a", data: "not base64" }, "environment.files[0].data"],
-      [{ type: "file_id", path: "/workspace/a", file_id: "file_1" }, "environment.files[0].type"],
+      [{ type: "file_id", path: "/workspace/a", file_id: "file_1" }, "environment.files[0].file_id"],
     ] as const) {
       assert.throws(() => parseEnvironmentFiles([file], "environment.files"), (err: unknown) => (err as { param?: string }).param === param, JSON.stringify(file));
     }
@@ -477,7 +478,7 @@ describe("compatibility observability and inputs against the Worker", () => {
         assert.equal((e.error as { param?: string }).param, param);
         return true;
       });
-    await bad({ type: "openai_hosted", files: [{ type: "file_id", file_id: "file_1", path: "/workspace/a" }] }, "environment.files[0].type");
+    await bad({ type: "openai_hosted", files: [{ type: "file_id", file_id: "file_1", path: "/workspace/a" }] }, "environment.files[0].file_id");
     await bad({ type: "openai_hosted", files: [{ type: "inline", path: "/tmp/a", data: "" }] }, "environment.files[0].path");
     const env = await agents.environments.create({ environment: { type: "openai_hosted" } } as never);
     await bad({ type: "openai_hosted", environment_id: env.id, files }, "environment.files");

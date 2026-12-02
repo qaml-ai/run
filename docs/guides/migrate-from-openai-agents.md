@@ -72,11 +72,15 @@ The following work as they do at OpenAI:
 - A model camelRun has no price for fails its turn with `model_price_unknown`.
 
 **Sandbox.** `environment: { type: "openai_hosted" }` gives the agent camelRun's sandbox, with files and a shell. Its
-files persist across the session's turns in the session's repository. Inline `files` (`{ type: "inline", path:
-"/workspace/…", data: "<base64>" }`) in the session's environment are written there before the first turn.
+files persist across the session's turns in the session's repository. The session environment's `files` are written
+there before the first turn: inline (`{ type: "inline", path: "/workspace/…", data: "<base64>" }`) or uploaded
+(`{ type: "file_id", file_id: "file-…", path: "/workspace/…" }`).
 
-**Images.** `input_image` parts with a data URL or an https URL reach the model, in a session's first input and in
-later messages.
+**Files.** `client.files.create({ file, purpose: "user_data" })` (or `"vision"`, `"assistants"`) uploads a file to
+camelRun, and `retrieve`, `list`, `content` and `delete` work as at OpenAI. Uploads are up to 20 MiB each.
+
+**Images.** `input_image` parts with a data URL, an https URL or a `file_id` reach the model, in a session's first
+input, in later messages and in function tool outputs.
 
 **Delegation.** With `multi_agent: { enabled: true }`, each child the agent delegates to is a subagent:
 `sessions.subagents.list`, its items and turns work, and the session's items show `create_subagent_call` and
@@ -94,12 +98,10 @@ OTLP trace per finished turn.
   `transport: { type: "http", server_url, authorization: "<token>" }` or `headers`. camelRun encrypts it and never
   returns it: reads show `"[redacted]"`. Model keys belong in camelRun provider keys.
 - **Not supported (400):**
-  - `file_id` environment files and files on stored environments, packages, skills, plugins, setup commands and
-    templates;
+  - files on stored environments, skills, plugins and templates;
   - self-hosted environments;
   - computer use;
   - stdio MCP servers;
-  - `input_image` with `file_id`, and images in function tool outputs;
   - `review: "auto_review"`.
 - **Absent:** reasoning items are not produced. Trace spans use OpenTelemetry's GenAI attributes, not OpenAI's.
 
@@ -108,8 +110,8 @@ before. The full list is in `v2/docs/compat/openai-agents.md`.
 
 ## Bring your data
 
-`POST /openai/v1/_camelrun/import` copies your agents, sessions (with their history), artifacts and automations from
-OpenAI to camelRun, with the same ids. Your code keeps working against the ids it stored.
+`POST /openai/v1/_camelrun/import` copies your Files API files, agents, sessions (with their history), artifacts and
+automations from OpenAI to camelRun, with the same ids. Your code keeps working against the ids it stored.
 
 ```sh
 curl -s https://run.camelai.com/openai/v1/_camelrun/import \
