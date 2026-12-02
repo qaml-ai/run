@@ -755,6 +755,71 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     assert.deepEqual(onlyUpdates.map((e) => e.id), updates);
   });
 
+  it("spends a session budget once: every earlier turn counts, and a turn queued behind another sees what it spent (#1439)", async () => {
+    type Run = { id: string; status: string; prompt?: string; error?: { code?: string; message?: string } | null; usage: { costUsd: number } };
+    const budget = (cents: number) => ({ type: "limit", max_list_cost: { amount: String(cents), currency: "USD" } }) as const;
+    const open = async (cents: number) =>
+      (await client.beta.sessions.create({ agent: agentId, environment_id: envId, budget: budget(cents) } as never)) as unknown as { id: string; camelrun_agent_key: string };
+    const native = async (key: string, path = "", init?: RequestInit) => {
+      const res = await fetch(`${workerUrl}/v2/agents/${key}/runs${path}`, {
+        ...init,
+        headers: { authorization: `Bearer ${tenantKey}`, "content-type": "application/json" },
+      });
+      assert.equal(res.status, 200, await res.clone().text());
+      return res.json();
+    };
+    /** The session agent's runs (the newest 64 finished ones and any open), oldest first, once none is open. */
+    const settled = async (key: string, count: number): Promise<Run[]> => {
+      const deadline = Date.now() + 30_000;
+      for (;;) {
+        const { runs } = (await native(key)) as { runs: Run[] };
+        if (runs.length >= Math.min(count, 64) && runs.every((r) => !["queued", "running", "input_required"].includes(r.status))) return runs;
+        assert.ok(Date.now() < deadline, `runs did not settle: ${JSON.stringify(runs.map((r) => r.status))}`);
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    };
+    const message = (text: string) => ({ type: "user.message" as const, content: [{ type: "text" as const, text }] });
+    /** A turn refused for the budget: failed before any model call, so nothing spent. */
+    const refused = (run: Run | undefined) => {
+      assert.equal(run?.status, "failed", JSON.stringify(run));
+      assert.equal(run?.error?.code, "spend_limit_exceeded", JSON.stringify(run));
+      assert.match(run?.error?.message ?? "", /\(\$0\.000000 >= \$0\.000000\)/, "stopped before the first model call");
+      assert.equal(run?.usage.costUsd, 0);
+    };
+    // A run's cost is the mock's [COST] plus a little agent time, so each turn spends at least what it names.
+
+    // 65 finished turns against $1: one at $0.50, then 64 at 1/128 dollar. The 64 newest alone sum to $0.50.
+    const long = await open(100);
+    await client.beta.sessions.events.send(long.id, { events: [message("[COST:0.5] first")] });
+    await settled(long.camelrun_agent_key, 1);
+    for (let i = 0; i < 64; i++) {
+      const run = (await native(long.camelrun_agent_key, "", { method: "POST", body: JSON.stringify({ prompt: `[COST:0.0078125] turn ${i}`, wait: true }) })) as Run;
+      assert.equal(run.status, "completed", JSON.stringify(run));
+    }
+    await client.beta.sessions.events.send(long.id, { events: [message("[COST:0.5] one too many")] });
+    const longRuns = await settled(long.camelrun_agent_key, 66);
+    refused(longRuns.at(-1));
+    assert.ok((longRuns.at(-2)?.usage.costUsd ?? 0) >= 0.0078125, "the turns before it were billed");
+
+    // Two turns queued against the last $0.25: the first spends it while the second waits, so the second gets nothing.
+    const queued = await open(25);
+    await client.beta.sessions.events.send(queued.id, { events: [message("[COST:0.25] [DELAY:1500] first"), message("[COST:0.25] second")] });
+    const queuedRuns = await settled(queued.camelrun_agent_key, 2);
+    // The first turn's model call finishes and is billed, a few micros of agent time past the budget at most.
+    assert.ok(queuedRuns[0]!.usage.costUsd >= 0.25, JSON.stringify(queuedRuns[0]));
+    refused(queuedRuns[1]);
+
+    // An outcome queued behind a turn that spends the rest: the same.
+    const outcome = await open(25);
+    await client.beta.sessions.events.send(outcome.id, { events: [message("[COST:0.25] [DELAY:1500] first")] });
+    await client.beta.sessions.events.send(outcome.id, {
+      events: [{ type: "user.define_outcome", description: "[COST:0.25] Write a haiku", rubric: { type: "text", content: "Three lines." }, max_iterations: 1 } as never],
+    });
+    const outcomeRuns = await settled(outcome.camelrun_agent_key, 2);
+    assert.ok(outcomeRuns[0]!.usage.costUsd >= 0.25, JSON.stringify(outcomeRuns[0]));
+    refused(outcomeRuns[1]);
+  });
+
   it("streams agent.message previews (event_start, event_delta) only when asked, and leaves the buffered message and history unchanged", async () => {
     const session = await client.beta.sessions.create({ agent: agentId, environment_id: envId });
     // Two connections on the same session: one opts in, one does not.
