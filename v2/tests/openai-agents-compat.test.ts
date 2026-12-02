@@ -108,6 +108,43 @@ function fakeOpenAI(outbound: Outbound[]) {
     { id: "rs_1", type: "reasoning", summary: [], turn_id: "turn_a", status: "completed" },
     { id: "msg_2", type: "message", role: "assistant", content: [{ type: "output_text", text: "Order 42 has shipped." }], turn_id: "turn_a", status: "completed", phase: "final_answer" },
   ];
+  // As OpenAI returns them: no setup commands, variables, file contents or MCP credentials.
+  const automations = [
+    {
+      id: "auto_imported01",
+      object: "agent.automation",
+      type: "periodic",
+      name: "weekly digest",
+      expression: "0 8 * * 1",
+      timezone: "America/New_York",
+      status: "paused",
+      pause_reason: null,
+      created_at: 1_790_000_300,
+      created_by: { type: "developer" },
+      metadata: { kind: "digest" },
+      target: {
+        type: "new_session",
+        agent: { instructions: "Write the digest.", model: "mock/default", multi_agent: { enabled: false, max_concurrent_subagents: null }, reasoning: { effort: null, summary: null }, service_tier: "auto", text: { format: { type: "text" }, verbosity: "medium" }, tools: [] },
+        agent_id: null,
+        environment: { type: "openai_hosted", capability_directories: null, container_size: null, desktop: null, environment_id: null, environment_template_id: null, files: null, network: { access: "restricted", allowed_domains: ["example.com"] }, packages: null, plugins: null, skills: null },
+        input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "This week's digest." }] }],
+        metadata: { origin: "digest" },
+        vault_ids: [],
+      },
+    },
+    {
+      id: "auto_imported02",
+      object: "agent.automation",
+      type: "once",
+      name: "done already",
+      run_at: 1_790_000_000,
+      status: "completed",
+      created_at: 1_790_000_000,
+      created_by: { type: "developer" },
+      metadata: {},
+      target: { type: "existing_session", session_id: "sess_imported01", instructions: "x" },
+    },
+  ];
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     outbound.push({ url: request.url, authorization: request.headers.get("authorization") });
@@ -122,7 +159,7 @@ function fakeOpenAI(outbound: Outbound[]) {
     if (p === "/v1/agents/sessions/sess_imported01/items") return page(items);
     if (p === "/v1/agents/sessions/sess_imported01/turns") return page([{ id: "turn_a", object: "agent.session.turn", created_at: 1_790_000_200, status: "completed" }]);
     if (p === "/v1/agents/sessions/sess_imported01/artifacts") return page([]);
-    if (p === "/v1/agents/automations") return page([]);
+    if (p === "/v1/agents/automations") return page(automations);
     if (p === "/v1/vaults") return page([{ id: "vault_1", object: "vault", name: "prod", created_at: 1, metadata: {} }]);
     if (p === "/v1/vaults/vault_1/credentials") {
       return page([{ id: "cred_1", object: "vault.credential", name: "crm-token", vault_id: "vault_1", created_at: 1, updated_at: 1, metadata: {}, auth: { type: "static_bearer", mcp_server_url: "https://mcp.example.com/mcp" } }]);
@@ -570,6 +607,227 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
     assert.ok(seen.items.includes("function_call") && seen.items.includes("function_call_output"), seen.items.join(","));
   });
 
+  await t.test("automations: new_session targets create a session on each fire, exactly as sessions.create", async () => {
+    const plain = await agents.create({ model: "mock/default", name: "scheduled", instructions: "Answer briefly." });
+    const runAt = Math.ceil(Date.now() / 1000) + 3;
+    const fileData = Buffer.from("hello").toString("base64");
+    const input = [{ type: "message" as const, role: "user" as const, content: [{ type: "input_text" as const, text: "Daily report, please." }] }];
+    const once = await agents.automations.create({
+      name: "daily report",
+      type: "once",
+      run_at: runAt,
+      metadata: { team: "ops" },
+      target: {
+        type: "new_session",
+        agent_id: plain.id,
+        environment: { type: "openai_hosted", network: { access: "disabled" } } as never,
+        input,
+        metadata: { source: "automation" },
+      },
+    });
+    // Inline files are saved with the target and shown without their contents (this test worker has no camelFS
+    // signing key to write them, so this one is not fired).
+    const withFiles = await agents.automations.create({
+      name: "with files",
+      type: "once",
+      run_at: runAt + 3600,
+      target: {
+        type: "new_session",
+        agent_id: plain.id,
+        environment: { type: "openai_hosted", files: [{ type: "inline", path: "/workspace/in.txt", data: fileData }] } as never,
+        input,
+      },
+    });
+    assert.deepEqual((withFiles.target as { environment: { files: unknown } }).environment.files, [{ path: "/workspace/in.txt", size_bytes: 5, type: "inline" }]);
+    assert.ok(!JSON.stringify(withFiles).includes(fileData), "file contents are not returned");
+    await agents.automations.delete(withFiles.id);
+    // The vendor's create response keys (Dec 2 audit: POST /agents/automations, new_session, 201).
+    assert.deepEqual(Object.keys(once).sort(), ["created_at", "created_by", "id", "metadata", "name", "object", "pause_reason", "run_at", "status", "target", "type"]);
+    assert.match(once.id, /^auto_/);
+    assert.equal(once.object, "agent.automation");
+    assert.equal(once.status, "active");
+    assert.equal(once.pause_reason, null);
+    assert.deepEqual(once.created_by, { type: "developer" });
+    assert.deepEqual(once.target, {
+      type: "new_session",
+      agent: null,
+      agent_id: plain.id,
+      environment: {
+        type: "openai_hosted",
+        capability_directories: null,
+        container_size: null,
+        desktop: null,
+        environment_id: null,
+        environment_template_id: null,
+        files: null,
+        network: { access: "disabled", allowed_domains: [] },
+        packages: null,
+        plugins: null,
+        skills: null,
+      },
+      input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "Daily report, please." }] }],
+      metadata: { source: "automation" },
+      vault_ids: [],
+    });
+    // The automation owns a tenant key for its fires, listed by name.
+    const keys = async () => {
+      const res = await fetch(`${base}/v2/tokens`, { headers: { authorization: `Bearer ${keyA}` } });
+      assert.equal(res.status, 200, await res.clone().text());
+      return ((await res.json()) as { tokens: Array<{ name: string }> }).tokens.map((k) => k.name);
+    };
+    assert.ok((await keys()).includes(`openai-automation:${once.id}`));
+
+    // The fire: one invocation, completed, with the session it created.
+    const invocations = await waitFor(
+      async () => {
+        const out = [];
+        for await (const inv of agents.automations.invocations.list(once.id)) out.push(inv);
+        return out;
+      },
+      (list) => list.length === 1 && list[0]!.status !== "queued",
+      60_000,
+    );
+    const inv = invocations[0]!;
+    assert.deepEqual(Object.keys(inv).sort(), ["automation_id", "created_at", "error", "id", "object", "scheduled_at", "session_id", "skip_reason", "source", "status"]);
+    assert.equal(inv.status, "completed", JSON.stringify(inv));
+    assert.equal(inv.object, "agent.automation.invocation");
+    assert.equal(inv.automation_id, once.id);
+    assert.equal(inv.scheduled_at, runAt);
+    assert.equal(inv.error, null);
+    assert.equal(inv.skip_reason, null);
+    assert.equal(inv.source.type, "automation");
+    assert.equal((inv.source as { automation: { id: string } }).automation.id, once.id);
+    assert.match(String(inv.session_id), /^sess_/);
+    assert.deepEqual(await agents.automations.invocations.retrieve(inv.id, { automation_id: once.id }), inv);
+
+    // The session is the one sessions.create would make: the agent's config, the environment and its network policy,
+    // the metadata, and the input as its first turn.
+    const session = await agents.sessions.retrieve(String(inv.session_id));
+    assert.deepEqual(session.metadata, { source: "automation" });
+    assert.equal((session.agent as unknown as { id: string; instructions: string }).id, plain.id);
+    assert.equal((session.agent as unknown as { instructions: string }).instructions, "Answer briefly.");
+    assert.deepEqual((session.environment as { network?: unknown }).network, { access: "disabled", allowed_domains: [] });
+    const policy = await fetch(`${base}/v2/agents/oai_${session.id}`, { headers: { authorization: `Bearer ${keyA}` } });
+    assert.deepEqual(((await policy.json()) as { network?: unknown }).network, { allowedHosts: [] });
+    const items = await waitFor(
+      async () => {
+        const out = [];
+        for await (const item of agents.sessions.items.list(session.id, { order: "asc" })) out.push(item);
+        return out;
+      },
+      (list) => list.some((i) => i.type === "message" && (i as { role?: string }).role === "assistant"),
+    );
+    assert.equal(items[0]?.type, "message");
+    assert.match(JSON.stringify(items[0]), /Daily report, please\./);
+
+    // A one-time automation that ran is completed: no pause, no resume, no new run_at.
+    const done = await agents.automations.retrieve(once.id);
+    assert.equal(done.status, "completed");
+    for (const call of [() => agents.automations.pause(once.id), () => agents.automations.resume(once.id), () => agents.automations.update(once.id, { run_at: runAt + 3600 })]) {
+      await assert.rejects(call(), (err: unknown) => err instanceof OpenAI.BadRequestError);
+    }
+
+    // Periodic, inline agent: the target shows the agent's config without credentials; manual invocations run while
+    // paused and leave the schedule alone.
+    const periodic = await agents.automations.create({
+      name: "new year",
+      type: "periodic",
+      expression: "0 0 1 1 *",
+      timezone: "Europe/Paris",
+      target: {
+        type: "new_session",
+        agent: {
+          model: "mock/default",
+          instructions: "Inline.",
+          tools: [{ type: "mcp", server_label: "docs", transport: { type: "http", server_url: "https://mcp.example.com/mcp", authorization: "tok-auto-SECRET" } } as never],
+        },
+        environment: { type: "none" },
+        input,
+      },
+    });
+    assert.deepEqual(Object.keys(periodic).sort(), ["created_at", "created_by", "expression", "id", "metadata", "name", "object", "pause_reason", "status", "target", "timezone", "type"]);
+    const inlineAgent = (periodic.target as { agent: { model: string; instructions: string } }).agent;
+    assert.equal(inlineAgent.model, "mock/default");
+    assert.equal(inlineAgent.instructions, "Inline.");
+    assert.ok(!JSON.stringify(periodic).includes("tok-auto-SECRET"), "MCP credentials are not returned");
+    assert.ok(JSON.stringify(periodic).includes("[redacted]"));
+    const updated = await agents.automations.update(periodic.id, {
+      name: "new year (no tools)",
+      target: { type: "new_session", agent: { model: "mock/default", instructions: "Inline." }, environment: { type: "none" }, input },
+    });
+    assert.equal(updated.name, "new year (no tools)");
+    assert.deepEqual((updated.target as { agent: { tools: unknown[] } }).agent.tools, []);
+    assert.equal((await agents.automations.pause(periodic.id)).status, "paused");
+    const manual = await agents.automations.invocations.create(periodic.id);
+    assert.equal(manual.status, "completed", JSON.stringify(manual));
+    assert.deepEqual(manual.source, { type: "manual" });
+    assert.equal(manual.scheduled_at, null);
+    assert.match(String(manual.session_id), /^sess_/);
+    assert.equal((await agents.automations.retrieve(periodic.id)).status, "paused");
+    assert.equal((await agents.automations.resume(periodic.id)).status, "active");
+
+    // OpenAI's rules, as 400s naming the field.
+    const bad = async (body: Record<string, unknown>, param: string, code?: string) => {
+      await assert.rejects(agents.automations.create(body as never), (err: unknown) => {
+        assert.ok(err instanceof OpenAI.BadRequestError, String(err));
+        assert.equal((err.error as { param?: string }).param, param, err.message);
+        if (code) assert.equal((err.error as { code?: string }).code, code);
+        return true;
+      });
+    };
+    const target = { type: "new_session", agent_id: plain.id, environment: { type: "none" }, input };
+    await bad({ name: "x", type: "once", run_at: Math.floor(Date.now() / 1000) - 60, target }, "run_at");
+    await bad({ name: "x", type: "periodic", expression: "0 0 * *", timezone: "UTC", target }, "expression");
+    await bad({ name: "x", type: "periodic", expression: "0 0 * * *", timezone: "Mars/Olympus", target }, "timezone");
+    await bad({ name: "x", type: "periodic", expression: "0 0 * * *", timezone: "UTC", run_at: runAt + 60, target }, "run_at");
+    await bad({ name: "x", type: "once", run_at: runAt + 60, target: { ...target, agent: { model: "mock/default" } } }, "target.agent_id");
+    await bad({ name: "x", type: "once", run_at: runAt + 60, target: { ...target, input: [] } }, "target.input");
+    await bad({ name: "x", type: "once", run_at: runAt + 60, target: { ...target, vault_ids: ["vault_1"] } }, "target.vault_ids", "unsupported_parameter");
+    await bad(
+      { name: "x", type: "once", run_at: runAt + 60, target: { ...target, environment: { type: "openai_hosted", network: { access: "restricted", blocked_domains: ["example.com"] } } } },
+      "target.environment.network.blocked_domains",
+      "unsupported_parameter",
+    );
+    await bad({ name: "x", type: "once", run_at: runAt + 60, target: { ...target, agent_id: "agent_doesnotexist" } }, "target.agent_id");
+    await assert.rejects(
+      agents.automations.update(periodic.id, { target: { type: "existing_session", session_id: "sess_x", instructions: "x" } }),
+      (err: unknown) => err instanceof OpenAI.BadRequestError && (err.error as { param?: string }).param === "target.type",
+    );
+
+    // Another tenant cannot see or fire it.
+    await assert.rejects(other.beta.agents.automations.retrieve(periodic.id), (err: unknown) => err instanceof OpenAI.NotFoundError);
+    await assert.rejects(other.beta.agents.automations.invocations.create(periodic.id), (err: unknown) => err instanceof OpenAI.NotFoundError);
+
+    // Delete: the automation and its key go; the sessions it created stay.
+    for (const id of [once.id, periodic.id]) {
+      const del = await agents.automations.delete(id);
+      assert.deepEqual(del, { id, deleted: true, object: "agent.automation.deleted" });
+      assert.ok(!(await keys()).includes(`openai-automation:${id}`));
+    }
+    await assert.rejects(agents.automations.retrieve(once.id), (err: unknown) => err instanceof OpenAI.NotFoundError);
+    assert.equal((await agents.sessions.retrieve(String(inv.session_id))).id, inv.session_id);
+  });
+
+  await t.test("automations: existing_session targets start a turn on that session", async () => {
+    const plain = await agents.create({ model: "mock/default", instructions: "Answer briefly." });
+    const session = await agents.sessions.create({ agent_id: plain.id, environment: { type: "none" } });
+    const auto = await agents.automations.create({
+      name: "nudge",
+      type: "periodic",
+      expression: "0 9 * * 1",
+      timezone: "UTC",
+      target: { type: "existing_session", session_id: session.id, instructions: "Weekly check-in." },
+    });
+    assert.deepEqual(auto.target, { type: "existing_session", session_id: session.id, instructions: "Weekly check-in." });
+    const listed = [];
+    for await (const a of agents.automations.list({ session_id: session.id })) listed.push(a.id);
+    assert.deepEqual(listed, [auto.id]);
+    const manual = await agents.automations.invocations.create(auto.id);
+    assert.equal(manual.status, "completed", JSON.stringify(manual));
+    assert.equal(manual.session_id, session.id);
+    await agents.automations.delete(auto.id);
+  });
+
   await t.test("tenant isolation: another tenant's key sees none of it", async () => {
     await assert.rejects(other.beta.agents.retrieve(agentId), (err: unknown) => err instanceof OpenAI.NotFoundError);
     await assert.rejects(other.beta.agents.sessions.retrieve(sessionId), (err: unknown) => err instanceof OpenAI.NotFoundError);
@@ -614,6 +872,7 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
     const report = JSON.parse(text) as {
       agents: { imported: string[] };
       sessions: { imported: Array<{ id: string; history_messages: number }> };
+      automations: { imported: string[]; skipped: Array<{ id: string; reason: string }> };
       vaults: Array<{ id: string; needs_reentry: boolean; credentials: Array<{ name: string }> }>;
       needs_reentry: Array<{ object: string; server_label: string }>;
       assistants: { importable: boolean };
@@ -627,6 +886,21 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
     assert.equal(report.assistants.importable, false);
     assert.ok(report.warnings.some((w) => w.includes("computer_use")));
     assert.ok(report.warnings.some((w) => w.includes("network access 'restricted' to 1 domain(s) is enforced")), JSON.stringify(report.warnings));
+
+    // A new_session automation is imported (paused, as it was); a completed one-time one is not.
+    assert.equal(report.automations.imported.length, 1, JSON.stringify(report.automations));
+    assert.deepEqual(report.automations.skipped.map((s) => s.id), ["auto_imported02"]);
+    const digest = await agents.automations.retrieve(report.automations.imported[0]!);
+    assert.equal(digest.status, "paused");
+    assert.equal(digest.name, "weekly digest");
+    assert.equal((digest as { expression?: string }).expression, "0 8 * * 1");
+    const digestTarget = digest.target as { type: string; agent: { instructions: string }; environment: { network: unknown }; metadata: unknown };
+    assert.equal(digestTarget.type, "new_session");
+    assert.equal(digestTarget.agent.instructions, "Write the digest.");
+    assert.deepEqual(digestTarget.environment.network, { access: "restricted", allowed_domains: ["example.com"] });
+    assert.deepEqual(digestTarget.metadata, { origin: "digest" });
+    assert.ok(report.warnings.some((w) => w.includes("setup commands")), JSON.stringify(report.warnings));
+    await agents.automations.delete(digest.id);
 
     const imported = await agents.retrieve("agent_imported01");
     assert.equal(imported.name, "Imported helper");

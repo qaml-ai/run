@@ -61,7 +61,7 @@ The following work as they do at OpenAI:
   - structured output (`text.format: json_schema`);
   - `spend_control` budgets in USD;
   - `Idempotency-Key`;
-  - automations on an existing session;
+  - automations, on an existing session or creating a new session on each run;
   - artifacts, which are the files a turn changed.
 
 **Models.**
@@ -98,8 +98,7 @@ later messages.
   - computer use;
   - stdio MCP servers;
   - `input_image` with `file_id`, and images in function tool outputs;
-  - `review: "auto_review"`;
-  - automations that create a new session.
+  - `review: "auto_review"`.
 - **Absent:** reasoning items are not produced. Trace spans use OpenTelemetry's GenAI attributes, not OpenAI's.
 
 Every error has OpenAI's shape (`{ error: { message, type, code, param } }`), so the SDK's error classes work as

@@ -104,7 +104,8 @@ import { bridgeEvents } from "./sse-bridge.ts";
 import { receiveChannelEmail } from "./channels/email-inbound.ts";
 import { createAnthropicCompatApp } from "./compat/anthropic/routes.ts";
 import { startPreparedRun } from "./agent-run-start.ts";
-import { createOpenAICompatApp } from "./compat/openai/routes.ts";
+import { createOpenAICompatApp, fireOpenAIAutomation } from "./compat/openai/routes.ts";
+import { registerCompatTimer } from "./lib/compat-timers.ts";
 import { concreteModelId, DEFAULT_MODEL_ID } from "./pi/models.ts";
 import { getSkillStore, normalizeSkillSelectors, type SkillUpsertInput } from "./skills.ts";
 import { correctDefaultModelSnapshot, isMissingRpcMethod } from "./tenant-rpc.ts";
@@ -3073,6 +3074,10 @@ registerOpsRoutes(app);
 app.route("/anthropic", createAnthropicCompatApp((request, env, ctx) => app.fetch(request, env, ctx), { upsertKeyedAgent }));
 // OpenAI Agents API compatibility: `new OpenAI({ baseURL: "<origin>/openai/v1", apiKey: "<camelRun key>" })`.
 app.route("/openai/v1", createOpenAICompatApp((request, env, ctx) => app.fetch(request, env, ctx), { upsertKeyedAgent }));
+// `new_session` automations fire from TenantDO's alarm and create their session through the routes above.
+registerCompatTimer("oai.automation", (env, exec, tenantId, id, dueAt) =>
+  fireOpenAIAutomation(env, exec, (request, e, x) => app.fetch(request, e, x), tenantId, id, dueAt),
+);
 
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext): Response | Promise<Response> {
