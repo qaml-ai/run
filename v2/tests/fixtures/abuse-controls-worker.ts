@@ -22,6 +22,13 @@ export class AbuseTestTenant extends TenantDO {
       return this.getAbuseStatus();
     }
     if(op==="status") return this.getAbuseStatus();
+    if(op==="owe-cost") { await this.owePendingCost({refId:String(body.refId),model:"openrouter/openrouter/auto",generationId:"gen-lagging"}); return {}; }
+    if(op==="alarm-jobs") return {
+      now:Date.now(),
+      alarm:await this.ctx.storage.getAlarm(),
+      jobs:Object.fromEntries(this.alarmJobs.list().map(job=>[job.id,job.time])),
+      attempts:this.ctx.storage.sql.exec<{attempts:number}>("SELECT attempts FROM pending_costs WHERE ref_id=?",String(body.refId??"")).toArray()[0]?.attempts??null,
+    };
     if(op==="alerts") return this.ctx.storage.kv.get<unknown[]>("fixture-alerts")??[];
     if(op==="suspend") { this.ctx.storage.sql.exec("UPDATE abuse_state SET reason='Fixture suspension',suspended_at=?",Date.now()); return this.getAbuseStatus(); }
     if(op==="grant") { await this.addCredits({amountUsd:10,refId:"admin:grant",kind:"grant"}); return this.getAbuseStatus(); }
@@ -29,7 +36,7 @@ export class AbuseTestTenant extends TenantDO {
     if(op==="expire-pending") { this.ctx.storage.sql.exec("UPDATE abuse_storage_writes SET expires_at=?",Date.now()-1); return this.getAbuseStatus(); }
     if(op==="age-pending") { this.ctx.storage.sql.exec("UPDATE abuse_storage_writes SET expires_at=?",Date.now()-1); return {}; }
     if(op==="maintenance-state" || op==="alarm-step") {
-      if(op==="alarm-step") await this.alarm();
+      if(op==="alarm-step") { await this.makeAlarmJobsDue(); await this.alarm(); }
       return {
         pending:this.ctx.storage.sql.exec<{n:number}>("SELECT COUNT(*) n FROM abuse_storage_writes").one().n,
         bytes:this.ctx.storage.sql.exec<{bytes:number}>("SELECT bytes FROM abuse_storage_totals WHERE id=1").one().bytes,
@@ -98,13 +105,13 @@ export class AbuseTestTenant extends TenantDO {
     if(op==="manual-suspend") return this.suspendAbuse(String(body.reason??""), "operator@example.com");
     if(op==="add-repo") { this.ctx.storage.sql.exec("INSERT INTO repos(id,name,lineage,created_at) VALUES(?,?,?,?)",String(body.id),String(body.id),String(body.lineage),Date.now()); return {}; }
     if(op==="raise") return this.raiseAbuseQuota(body as Partial<AbuseQuotas>,"operator@example.com");
-    if(op==="alarm") { await this.alarm(); return this.getAbuseStatus(); }
+    if(op==="alarm") { await this.makeAlarmJobsDue(); await this.alarm(); return this.getAbuseStatus(); }
     if(op==="alarm-disabled") {
       const before=this.env.NEW_TENANT_QUOTAS_ENABLED;
       const autoBefore=this.env.AUTO_SUSPEND_ENABLED;
       this.env.NEW_TENANT_QUOTAS_ENABLED="false";
       this.env.AUTO_SUSPEND_ENABLED="false";
-      try { await this.alarm(); return await this.getAbuseStatus(); }
+      try { await this.makeAlarmJobsDue(); await this.alarm(); return await this.getAbuseStatus(); }
       finally { this.env.NEW_TENANT_QUOTAS_ENABLED=before; this.env.AUTO_SUSPEND_ENABLED=autoBefore; }
     }
     if(op==="sample") {

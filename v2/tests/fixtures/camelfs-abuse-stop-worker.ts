@@ -16,7 +16,7 @@ export class TenantDO extends RuntimeTenantDO {
     if (action === "mode-log") this.env.AUTO_SUSPEND_MODE="log";
     if (action === "mode-enforce") this.env.AUTO_SUSPEND_MODE="enforce";
     if (action === "exhaust-vm-quota") this.ctx.storage.sql.exec("INSERT INTO abuse_daily(day,vm_ms) VALUES(?,?) ON CONFLICT(day) DO UPDATE SET vm_ms=excluded.vm_ms",new Date().toISOString().slice(0,10),60_000);
-    if (action === "alarm") await this.alarm();
+    if (action === "alarm") { await this.makeAlarmJobsDue(); await this.alarm(); }
     if (action === "purchase") this.ctx.storage.sql.exec("INSERT INTO credit_ledger(id,ref_id,amount_usd,kind,created_at) VALUES('fixture-payment','stripe:fixture',10,'purchase',?)",Date.now());
     if (action === "operator") await this.configureAbuseIdentity({kind:"operator_made",email:"operator@example.com",verified:true,provider:"github"});
     if (action === "self-serve") {
