@@ -200,6 +200,7 @@ name an API term when someone needs it. En dash "–" for an empty value.
 | usage tier | **Plan** |
 | concurrency | **Running at once** ("2 of 10") |
 | balance | **Credit** |
+| buying credit, a checkout | **Add credit**; once paid, **Credit added**. "Top-up" means only the automatic kind |
 | a channel, a webhook | **Add channel**, **Add webhook** (never "New"); who may write is **Who can use it** (Only me, Allowlist, Workspace, Anyone); **pair** to become its owner; **Turn off / Turn on**; an old JSON-posting row is **legacy** (webhooks are events out) |
 | a channel's scope | **Conversations** ("One agent per thread"; Telegram has no threads: "One agent per chat or topic") |
 | camelRun v2 | **camelRun**, never "v2" |

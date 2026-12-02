@@ -89,14 +89,22 @@ export function daysLeft(billing: Billing, amount: number, now = Date.now()): nu
   return rate.kind === "rate" ? amount / rate.perDayUsd : undefined;
 }
 
+/**
+ * Whether the account's own credit refills before it runs out, so it's never called low (the sidebar's "· low",
+ * Billing's "Running low"). Nothing refills it yet: auto top-up answers here once `/v2/billing` reports it on.
+ */
+export const refillsItself = (_billing: Billing) => false;
+
 type CreditState = "ok" | "low" | "empty";
 /**
  * Empty at $0 (unless starter credit is left). Low under a floor ($2, or 20 cents of starter credit), or when the
  * credit shown lasts less than a week at the recent spend: a fast spend makes it low sooner, a slow one never later.
+ * Credit that refills itself is never low.
  */
 export function creditState(billing: Billing, now = Date.now()): CreditState {
   const starter = onStarterCredit(billing);
   if (!starter && billing.balanceUsd <= 0) return "empty";
+  if (!starter && refillsItself(billing)) return "ok";
   const amount = starter ? starterCredit(billing) : billing.balanceUsd;
   const underFloor = starter ? amount <= STARTER_LOW_USD : amount < LOW_USD;
   const days = daysLeft(billing, amount, now);

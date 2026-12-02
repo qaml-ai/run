@@ -21,10 +21,11 @@ import { Link, useSearch } from "@/lib/router";
 import { planLabel } from "@/lib/status";
 import { cn } from "@/lib/utils";
 
+// A checkout (or credit support adds) is "Credit added": "top-up" is kept for the automatic kind.
 const KIND_LABELS: Record<string, string> = {
   grant: "Credit grant",
-  topup: "Credit top-up",
-  purchase: "Purchase",
+  topup: "Credit added",
+  purchase: "Credit added",
   usage: "Agent usage",
   adjustment: "Adjustment",
   refund: "Refund",

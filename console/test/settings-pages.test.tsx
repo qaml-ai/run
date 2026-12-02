@@ -383,6 +383,17 @@ describe("billing settings", () => {
     expect(row.getByRole("cell", { name: "−$3.00" })).toBeTruthy();
   });
 
+  it("names a checkout \"Credit added\", keeping \"top-up\" for the automatic kind", () => {
+    renderBilling({
+      recent: [
+        { id: "led_1", refId: "stripe:pi_1", amountUsd: 20, kind: "topup", note: null, createdAt: new Date(2026, 10, 30, 12).getTime() },
+      ],
+    });
+
+    expect(within(screen.getByRole("row", { name: /\+\$20\.00/ })).getByText("Credit added")).toBeTruthy();
+    expect(screen.queryByText(/top-up/i)).toBeNull();
+  });
+
   it("says at $0 that included models need credit, and shows the free credit for own keys", () => {
     renderBilling({ balanceUsd: 0, infraCreditUsd: 5 });
 
