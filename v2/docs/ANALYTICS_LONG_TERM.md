@@ -1,0 +1,79 @@
+# Long-term analytics (Basin Pipelines into R2 Iceberg)
+
+Analytics Engine keeps the `camelrun_runs_prod` points for 3 months. With `ANALYTICS_PIPELINE_ENABLED=true` and the
+stream bound as `ANALYTICS_PIPELINE`, `recordCamelRunAnalytics` (`worker/src/analytics.ts`) also sends every point to
+a Basin Pipelines stream, and a pipeline writes it into the Iceberg table `camelrun.runs` in the R2 bucket
+`camelrun-v2-analytics` (Basin Catalog). The table keeps what we keep; nothing expires it. Setup:
+`docs/operations/deploy-your-own-cloudflare.md#long-term-analytics`.
+
+## What is sent
+
+The same point Analytics Engine gets, with names instead of positions, one record per point:
+
+| Column | Analytics Engine | Type |
+| --- | --- | --- |
+| `schema_version` | (none) | int32, 1 |
+| `ts` | `timestamp` | timestamp (the Worker's clock at the write) |
+| `event`, `tenant_id`, `agent_id`, `run_id`, `status`, `model`, `error_code`, `error_summary`, `definition_slug`, `billing_mode` | `blob1`..`blob10` | string |
+| `duration_ms`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `vm_ms`, `tool_call_count`, `files_changed_count`, `image_count`, `agent_ms` | `double1`..`double11` | float64 |
+| `extra` | `double12`..`double20` | list of float64 (run_report_flush: `[itemCount]`; vm_boot: the phase ms) |
+
+The stream's schema is `v2/config/analytics-pipeline-schema.json`; `tests/analytics.test.ts` checks it has the
+record's fields. A new column is added to both, with a `schema_version` bump; a structured stream drops records that
+do not match its schema, so the stream is recreated with the new schema before the Worker sends the new field.
+
+Analytics Engine samples at high volume (`_sample_interval`); the Iceberg copy is not sampled, so a count there is
+`count(*)`, not `sum(_sample_interval)`.
+
+## Failures
+
+The send is not awaited and never delays or fails the caller. A failed send is counted per isolate
+(`analyticsPipelineStats()`), logged as `analytics_pipeline_failed` (the first, then every 100th) and written to
+Analytics Engine as the event `analytics_pipeline_failed`, with the lost event's name in `blob7` (error_code) and the
+redacted error in `blob8`. How many were lost in a day:
+
+```sql
+SELECT blob7 AS lost_event, sum(_sample_interval) AS lost
+FROM camelrun_runs_prod
+WHERE blob1 = 'analytics_pipeline_failed' AND timestamp > NOW() - INTERVAL '1' DAY
+GROUP BY lost_event
+```
+
+## Querying
+
+Basin SQL, with an R2 API token that has Admin Read & Write (it includes Basin SQL Read). The warehouse name is
+printed by `wrangler basin catalog enable`, and shown under R2 > `camelrun-v2-analytics` > Settings > Basin Catalog.
+
+```sh
+export WRANGLER_BASIN_SQL_AUTH_TOKEN=...   # never commit it
+npx wrangler basin sql query "<warehouse>" "
+  SELECT model, count(*) AS runs, sum(cost_usd) AS cost_usd
+  FROM camelrun.runs
+  WHERE event = 'run_completed' AND ts >= '2026-01-01T00:00:00Z'
+  GROUP BY model"
+```
+
+Basin SQL runs a subset of SQL (filters, aggregates, `GROUP BY`, `ORDER BY`, `LIMIT`; see
+https://developers.cloudflare.com/basin-pipelines/sql-reference/select-statements/). For joins or window functions,
+use an Iceberg engine.
+
+Any Iceberg REST engine reads the same table (Spark, Snowflake, PyIceberg, DuckDB's Iceberg extension) with the
+catalog URI and warehouse name from `wrangler basin catalog enable` and the same token; see
+https://developers.cloudflare.com/basin-catalog/.
+
+For files to stay few and large, turn on compaction and snapshot expiration once:
+
+```sh
+npx wrangler basin catalog compaction enable camelrun-v2-analytics --target-size 128 --token "$R2_CATALOG_TOKEN"
+npx wrangler basin catalog snapshot-expiration enable camelrun-v2-analytics --token "$R2_CATALOG_TOKEN" --older-than-days 7 --retain-last 10
+```
+
+## Self-host
+
+Optional. Without the binding, or with `ANALYTICS_PIPELINE_ENABLED` unset, only Analytics Engine is written (and
+without `ANALYTICS`, nothing). Under `wrangler dev`, Miniflare simulates the `pipelines` binding locally.
+
+## Cost and limits
+
+One Pipelines send per point (a run writes a few). A stream takes 5 MB per request and 1 GB/s; an account has 20
+streams, sinks and pipelines. The sink rolls a file every 300 s by default.

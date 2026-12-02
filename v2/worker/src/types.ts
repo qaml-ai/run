@@ -57,6 +57,10 @@ export interface Env {
   /** The account whose Analytics Engine the analytics alerts query (default camelRun's). */
   CF_ANALYTICS_ACCOUNT_ID?: string;
   ANALYTICS?: AnalyticsEngineDataset;
+  /** Basin Pipelines stream for the long-term copy of every ANALYTICS point (`analytics.ts`, docs/ANALYTICS_LONG_TERM.md). */
+  ANALYTICS_PIPELINE?: import("cloudflare:pipelines").Pipeline<import("./analytics.ts").CamelRunAnalyticsRecord>;
+  /** "true": send each ANALYTICS point to ANALYTICS_PIPELINE as well. Off by default and when unbound. */
+  ANALYTICS_PIPELINE_ENABLED?: string;
   MEDIA_BUCKET?: R2Bucket;
   CAMELFS_BUCKET?: R2Bucket;
   IMAGES?: ImagesBinding;

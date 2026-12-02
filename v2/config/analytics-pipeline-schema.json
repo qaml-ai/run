@@ -1,0 +1,127 @@
+{
+  "fields": [
+    {
+      "name": "schema_version",
+      "type": "int32",
+      "required": true
+    },
+    {
+      "name": "ts",
+      "type": "timestamp",
+      "required": true
+    },
+    {
+      "name": "event",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "tenant_id",
+      "type": "string",
+      "required": true
+    },
+    {
+      "name": "agent_id",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "run_id",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "status",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "model",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "error_code",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "error_summary",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "definition_slug",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "billing_mode",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "duration_ms",
+      "type": "float64",
+      "required": false
+    },
+    {
+      "name": "input_tokens",
+      "type": "float64",
+      "required": false
+    },
+    {
+      "name": "output_tokens",
+      "type": "float64",
+      "required": false
+    },
+    {
+      "name": "cache_read_tokens",
+      "type": "float64",
+      "required": false
+    },
+    {
+      "name": "cache_write_tokens",
+      "type": "float64",
+      "required": false
+    },
+    {
+      "name": "cost_usd",
+      "type": "float64",
+      "required": false
+    },
+    {
+      "name": "vm_ms",
+      "type": "float64",
+      "required": false
+    },
+    {
+      "name": "tool_call_count",
+      "type": "float64",
+      "required": false
+    },
+    {
+      "name": "files_changed_count",
+      "type": "float64",
+      "required": false
+    },
+    {
+      "name": "image_count",
+      "type": "float64",
+      "required": false
+    },
+    {
+      "name": "agent_ms",
+      "type": "float64",
+      "required": false
+    },
+    {
+      "name": "extra",
+      "type": "list",
+      "required": false,
+      "items": {
+        "type": "float64"
+      }
+    }
+  ]
+}

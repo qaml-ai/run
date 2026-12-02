@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
+  analyticsPipelineStats,
   recordCamelRunAnalytics,
+  resetAnalyticsPipelineStatsForTest,
+  type CamelRunAnalyticsRecord,
   sanitizeAnalyticsError,
   type CamelRunAnalyticsEventName,
   type CamelRunAnalyticsStatus,
@@ -141,4 +145,89 @@ test("analytics failures are swallowed and an absent binding is a no-op", () => 
   assert.doesNotThrow(() => recordCamelRunAnalytics(analytics, input));
   assert.equal(calls, 1);
   assert.doesNotThrow(() => recordCamelRunAnalytics(undefined, input));
+});
+
+// ---- The long-term copy to Basin Pipelines (ANALYTICS_PIPELINE) ----
+
+function pipeline(behaviour: "ok" | "reject" | "throw" | "hang" = "ok") {
+  const sent: CamelRunAnalyticsRecord[] = [];
+  return {
+    sent,
+    binding: {
+      send(records: CamelRunAnalyticsRecord[]): Promise<void> {
+        if (behaviour === "throw") throw new Error("binding broke");
+        sent.push(...records);
+        if (behaviour === "reject") return Promise.reject(new Error("stream unavailable for sk-live-secret"));
+        if (behaviour === "hang") return new Promise<void>(() => {});
+        return Promise.resolve();
+      },
+    },
+  };
+}
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+const RUN = {
+  event: "run_completed" as const, tenantId: "ten_9", agentId: "agt_9", runId: "run_9", model: "azure/gpt-6.1-terra",
+  durationMs: 1200, inputTokens: 10, outputTokens: 20, costUsd: 0.002, agentMs: 1100,
+};
+
+test("pipeline: off unless ANALYTICS_PIPELINE_ENABLED=true and the stream is bound", async () => {
+  resetAnalyticsPipelineStatsForTest();
+  const { analytics, points } = collector();
+  const p = pipeline();
+  recordCamelRunAnalytics({ ANALYTICS: analytics, ANALYTICS_PIPELINE: p.binding }, RUN);
+  recordCamelRunAnalytics({ ANALYTICS: analytics, ANALYTICS_PIPELINE: p.binding, ANALYTICS_PIPELINE_ENABLED: "false" }, RUN);
+  recordCamelRunAnalytics({ ANALYTICS: analytics, ANALYTICS_PIPELINE_ENABLED: "true" }, RUN);
+  recordCamelRunAnalytics(analytics, RUN);
+  await flush();
+  assert.equal(points.length, 4, "Analytics Engine is written either way");
+  assert.equal(p.sent.length, 0);
+});
+
+test("pipeline: the same point, named, with the stream schema's fields", async () => {
+  resetAnalyticsPipelineStatsForTest();
+  const { analytics, points } = collector();
+  const p = pipeline();
+  recordCamelRunAnalytics({ ANALYTICS: analytics, ANALYTICS_PIPELINE: p.binding, ANALYTICS_PIPELINE_ENABLED: "true" },
+    { event: "run_report_flush", tenantId: "ten_9", agentId: "agt_9", itemCount: 4, durationMs: 3 });
+  recordCamelRunAnalytics({ ANALYTICS: analytics, ANALYTICS_PIPELINE: p.binding, ANALYTICS_PIPELINE_ENABLED: "true" }, RUN);
+  await flush();
+  assert.equal(p.sent.length, 2);
+  const [flushRecord, run] = p.sent;
+  assert.deepEqual(flushRecord!.extra, [4]);
+  const point = points[1]!;
+  assert.deepEqual(
+    [run!.event, run!.tenant_id, run!.agent_id, run!.run_id, run!.status, run!.model, run!.error_code, run!.error_summary, run!.definition_slug, run!.billing_mode],
+    point.blobs,
+  );
+  assert.deepEqual(
+    [run!.duration_ms, run!.input_tokens, run!.output_tokens, run!.cache_read_tokens, run!.cache_write_tokens, run!.cost_usd, run!.vm_ms,
+      run!.tool_call_count, run!.files_changed_count, run!.image_count, run!.agent_ms, ...run!.extra],
+    point.doubles,
+  );
+  assert.equal(run!.schema_version, 1);
+  assert.ok(!Number.isNaN(Date.parse(run!.ts)));
+  const schema = JSON.parse(readFileSync(new URL("../config/analytics-pipeline-schema.json", import.meta.url), "utf8")) as { fields: Array<{ name: string }> };
+  assert.deepEqual(schema.fields.map((f) => f.name).sort(), Object.keys(run!).sort(), "the stream schema and the record have the same fields");
+  assert.equal(analyticsPipelineStats().sent, 2);
+});
+
+test("pipeline: a failed or hung send never blocks or throws; it is counted and written to Analytics Engine", async () => {
+  for (const behaviour of ["reject", "throw"] as const) {
+    resetAnalyticsPipelineStatsForTest();
+    const { analytics, points } = collector();
+    const p = pipeline(behaviour);
+    assert.doesNotThrow(() => recordCamelRunAnalytics({ ANALYTICS: analytics, ANALYTICS_PIPELINE: p.binding, ANALYTICS_PIPELINE_ENABLED: "true" }, RUN));
+    await flush();
+    assert.equal(analyticsPipelineStats().failed, 1, behaviour);
+    assert.equal(points.length, 2, `${behaviour}: the point and the failure`);
+    assert.equal(points[1]!.blobs![0], "analytics_pipeline_failed");
+    assert.equal(points[1]!.blobs![6], "run_completed");
+    assert.ok(!String(points[1]!.blobs![7]).includes("sk-live-secret"), "the error is redacted");
+  }
+  resetAnalyticsPipelineStatsForTest();
+  const p = pipeline("hang");
+  const started = Date.now();
+  recordCamelRunAnalytics({ ANALYTICS: collector().analytics, ANALYTICS_PIPELINE: p.binding, ANALYTICS_PIPELINE_ENABLED: "true" }, RUN);
+  assert.ok(Date.now() - started < 50, "the caller does not wait for the send");
+  assert.equal(p.sent.length, 1);
 });

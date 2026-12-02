@@ -1,3 +1,5 @@
+import type { Pipeline } from "cloudflare:pipelines";
+
 export type CamelRunAnalyticsEventName =
   | "run_completed"
   | "run_failed"
@@ -16,7 +18,9 @@ export type CamelRunAnalyticsEventName =
   /** A 402 monthly_cap_exceeded or insufficient_credits: agentId is `funding:<surface>`, errorCode the code. */
   | "funding_blocked"
   /** A workspace VM boot: status is its warm-pool result (hit, miss, off) or `reused`; durationMs is the boot's total. */
-  | "vm_boot";
+  | "vm_boot"
+  /** A Basin Pipelines send of the long-term copy failed (`ANALYTICS_PIPELINE`); errorSummary is the error. */
+  | "analytics_pipeline_failed";
 
 export type CamelRunAnalyticsStatus =
   | "completed" | "failed" | "cancelled" | "error" | "quarantined" | "created"
@@ -67,6 +71,7 @@ const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatu
   canary_check: "completed",
   funding_blocked: "blocked",
   vm_boot: "miss",
+  analytics_pipeline_failed: "error",
 };
 
 /** Clip complete Unicode characters to a UTF-8 byte budget, including the 96-byte index limit. */
@@ -111,6 +116,87 @@ function finite(value: number | undefined): number {
 }
 
 /**
+ * Where a point goes: the Analytics Engine dataset (`ANALYTICS`, 3 months of retention) and, when
+ * `ANALYTICS_PIPELINE_ENABLED=true` and the stream is bound, the same point to Basin Pipelines (`ANALYTICS_PIPELINE`),
+ * which a pipeline writes into an Iceberg table in R2 (Basin Catalog) for as long as we keep it. Callers pass their
+ * `env`; passing the dataset alone (older callers, tests) writes Analytics Engine only.
+ */
+export interface AnalyticsSinks {
+  ANALYTICS?: AnalyticsEngineDataset;
+  ANALYTICS_PIPELINE?: Pipeline<CamelRunAnalyticsRecord>;
+  ANALYTICS_PIPELINE_ENABLED?: string;
+}
+export type AnalyticsTarget = AnalyticsSinks | AnalyticsEngineDataset | undefined;
+
+/**
+ * One point as a Basin Pipelines record: the Analytics Engine blobs and doubles under names, with the time it was
+ * written. The stream's schema is `v2/config/analytics-pipeline-schema.json`; keep the two in step (and the AE
+ * positions below stable). A type, not an interface: `Pipeline<T>` needs T assignable to `PipelineRecord`.
+ */
+export type CamelRunAnalyticsRecord = {
+  schema_version: number;
+  ts: string;
+  event: string;
+  tenant_id: string;
+  agent_id: string;
+  run_id: string;
+  status: string;
+  model: string;
+  error_code: string;
+  error_summary: string;
+  definition_slug: string;
+  billing_mode: string;
+  duration_ms: number;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  cost_usd: number;
+  vm_ms: number;
+  tool_call_count: number;
+  files_changed_count: number;
+  image_count: number;
+  agent_ms: number;
+  /** double12..double20 in order (event-specific: run_report_flush itemCount, vm_boot phaseMs). */
+  extra: number[];
+};
+
+export const ANALYTICS_RECORD_SCHEMA_VERSION = 1;
+
+/** This isolate's long-term copy sends (`analyticsPipelineStats`); failures are also written to Analytics Engine. */
+const pipelineStats = { sent: 0, failed: 0, lastError: "" as string };
+let warnedUnbound = false;
+
+export function analyticsPipelineStats(): { sent: number; failed: number; lastError: string } {
+  return { ...pipelineStats };
+}
+
+export function resetAnalyticsPipelineStatsForTest(): void {
+  pipelineStats.sent = 0;
+  pipelineStats.failed = 0;
+  pipelineStats.lastError = "";
+  warnedUnbound = false;
+}
+
+function isDataset(target: AnalyticsTarget): target is AnalyticsEngineDataset {
+  return !!target && typeof (target as AnalyticsEngineDataset).writeDataPoint === "function";
+}
+
+/** The pipeline when the setting turns it on; a setting without a binding is logged once, never an error. */
+function pipelineOf(target: AnalyticsTarget): Pipeline<CamelRunAnalyticsRecord> | undefined {
+  if (!target || isDataset(target)) return undefined;
+  if ((target.ANALYTICS_PIPELINE_ENABLED ?? "").trim().toLowerCase() !== "true") return undefined;
+  if (!target.ANALYTICS_PIPELINE) {
+    if (!warnedUnbound) {
+      warnedUnbound = true;
+      console.warn(JSON.stringify({ event: "analytics_pipeline_unbound", message: "ANALYTICS_PIPELINE_ENABLED=true without an ANALYTICS_PIPELINE binding: only Analytics Engine is written" }));
+    }
+    return undefined;
+  }
+  return target.ANALYTICS_PIPELINE;
+}
+
+/**
  * Fixed Analytics Engine schema. Keep these positions stable for SQL queries.
  * index1: tenantId (96 UTF-8 bytes).
  * blob1..10: event, tenantId, agentId, runId, status, model, errorCode,
@@ -122,15 +208,24 @@ function finite(value: number | undefined): number {
  *               (see logVmBoot).
  * String limits below are UTF-8 bytes except errorSummary (240 Unicode
  * characters, at most 960 bytes). The full blob payload is under 1.8 KiB.
+ *
+ * The Basin Pipelines copy (`AnalyticsSinks`) is the same point. Its send is not awaited: it never delays or fails
+ * the caller, and a failure is counted, logged (the first, then every 100th) and written to Analytics Engine as
+ * `analytics_pipeline_failed`.
  */
-export function recordCamelRunAnalytics(
-  analytics: AnalyticsEngineDataset | undefined,
-  input: CamelRunAnalyticsEvent,
-): void {
-  if (!analytics) return;
+export function recordCamelRunAnalytics(target: AnalyticsTarget, input: CamelRunAnalyticsEvent): void {
+  const analytics = isDataset(target) ? target : target?.ANALYTICS;
+  let pipeline: Pipeline<CamelRunAnalyticsRecord> | undefined;
+  try {
+    pipeline = pipelineOf(target);
+  } catch {
+    pipeline = undefined;
+  }
+  if (!analytics && !pipeline) return;
+  let point: { indexes: string[]; blobs: string[]; doubles: number[] };
   try {
     const tenantId = clipUtf8(input.tenantId, 96);
-    analytics.writeDataPoint({
+    point = {
       indexes: [tenantId],
       blobs: [
         input.event,
@@ -160,8 +255,70 @@ export function recordCamelRunAnalytics(
           ? [finite(input.itemCount)]
           : (input.phaseMs ?? []).slice(0, 9).map((v) => finite(v))),
       ],
-    });
+    };
+  } catch {
+    return;
+  }
+  try {
+    analytics?.writeDataPoint(point);
   } catch {
     // Analytics is best-effort and must never affect execution or settlement.
+  }
+  if (pipeline && input.event !== "analytics_pipeline_failed") sendToPipeline(pipeline, analytics, point);
+}
+
+/** The Analytics Engine point as a named record (`CamelRunAnalyticsRecord`). */
+export function analyticsRecordOf(point: { blobs: string[]; doubles: number[] }, now = Date.now()): CamelRunAnalyticsRecord {
+  const [event, tenant, agent, run, status, model, code, summary, slug, billing] = point.blobs;
+  const d = point.doubles;
+  return {
+    schema_version: ANALYTICS_RECORD_SCHEMA_VERSION,
+    ts: new Date(now).toISOString(),
+    event: event ?? "",
+    tenant_id: tenant ?? "",
+    agent_id: agent ?? "",
+    run_id: run ?? "",
+    status: status ?? "",
+    model: model ?? "",
+    error_code: code ?? "",
+    error_summary: summary ?? "",
+    definition_slug: slug ?? "",
+    billing_mode: billing ?? "",
+    duration_ms: d[0] ?? 0,
+    input_tokens: d[1] ?? 0,
+    output_tokens: d[2] ?? 0,
+    cache_read_tokens: d[3] ?? 0,
+    cache_write_tokens: d[4] ?? 0,
+    cost_usd: d[5] ?? 0,
+    vm_ms: d[6] ?? 0,
+    tool_call_count: d[7] ?? 0,
+    files_changed_count: d[8] ?? 0,
+    image_count: d[9] ?? 0,
+    agent_ms: d[10] ?? 0,
+    extra: d.slice(11),
+  };
+}
+
+function sendToPipeline(
+  pipeline: Pipeline<CamelRunAnalyticsRecord>,
+  analytics: AnalyticsEngineDataset | undefined,
+  point: { blobs: string[]; doubles: number[] },
+): void {
+  const failed = (error: unknown) => {
+    pipelineStats.failed++;
+    const message = sanitizeAnalyticsError(error instanceof Error ? error.message : String(error));
+    pipelineStats.lastError = message;
+    if (pipelineStats.failed === 1 || pipelineStats.failed % 100 === 0) {
+      console.error(JSON.stringify({ event: "analytics_pipeline_failed", failures: pipelineStats.failed, error: message }));
+    }
+    recordCamelRunAnalytics(analytics, {
+      event: "analytics_pipeline_failed", tenantId: point.blobs[1] ?? "", agentId: point.blobs[2] ?? "",
+      runId: point.blobs[3], errorCode: point.blobs[0], errorSummary: message,
+    });
+  };
+  try {
+    pipeline.send([analyticsRecordOf(point)]).then(() => { pipelineStats.sent++; }, failed);
+  } catch (error) {
+    failed(error);
   }
 }

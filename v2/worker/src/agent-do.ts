@@ -209,7 +209,7 @@ export class AgentDO extends DurableObject<Env> {
     const message = error instanceof Error ? error.message : String(error);
     console.error({ message: event === "alarm_job_dropped" ? "Alarm job dropped" : "Alarm job failing", event, jobId: job.id, fn: job.fn, failures, error: message });
     const cfg = this.readConfigOrNull();
-    recordCamelRunAnalytics(this.env.ANALYTICS, {
+    recordCamelRunAnalytics(this.env, {
       event,
       tenantId: cfg?.tenantId ?? "",
       agentId: cfg?.id ?? "",
@@ -1548,7 +1548,7 @@ export class AgentDO extends DurableObject<Env> {
       const usage = JSON.parse(row.usage_json) as RunUsage;
       const error = row.error_json ? JSON.parse(row.error_json) as { code?: string; message?: string } : null;
       const status = row.status;
-      const record = (model: string) => recordCamelRunAnalytics(this.env.ANALYTICS, {
+      const record = (model: string) => recordCamelRunAnalytics(this.env, {
         event: status === "completed" ? "run_completed" : status === "failed" ? "run_failed" : "run_cancelled",
         tenantId: cfg.tenantId,
         agentId: cfg.id,
@@ -2567,7 +2567,7 @@ export class AgentDO extends DurableObject<Env> {
       .exec<{ id: string }>(`SELECT id FROM runs WHERE status IN ('running', 'input_required') AND batched_into IS NULL`)
       .toArray();
     const cfg = this.readConfigOrNull();
-    recordCamelRunAnalytics(this.env.ANALYTICS, {
+    recordCamelRunAnalytics(this.env, {
       event: "pi_recovery_crash_loop",
       tenantId: cfg?.tenantId ?? "",
       agentId: cfg?.id ?? "",
@@ -3232,7 +3232,7 @@ export class AgentDO extends DurableObject<Env> {
     if (incoming.workspace !== undefined && merged.repoId) await this.ensureAgentRepository();
     if (!existing && this.env.ANALYTICS) {
       const resolved = this.ensurePiEngine().resolveDefaultConfig(merged, initialRun?.hints?.defaultModel ?? incoming.defaultModel);
-      this.ctx.waitUntil(resolved.then(({ model }) => recordCamelRunAnalytics(this.env.ANALYTICS, {
+      this.ctx.waitUntil(resolved.then(({ model }) => recordCamelRunAnalytics(this.env, {
         event: "agent_created",
         tenantId: merged.tenantId,
         agentId: merged.id,

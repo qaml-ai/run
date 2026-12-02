@@ -1258,7 +1258,7 @@ export class PiAgentEngine {
     const ms = usage.browserMsUsed;
     if (ms === undefined && usage.billing === "platform") {
       console.warn(JSON.stringify({ event: "browser_ms_unreported", engine: usage.engine, agentId: cfg.id, runId: tracker?.runId ?? null, callId }));
-      recordCamelRunAnalytics(this.host.env.ANALYTICS, {
+      recordCamelRunAnalytics(this.host.env, {
         event: "browser_ms_unreported",
         tenantId: cfg.tenantId,
         agentId: cfg.id,
@@ -2794,7 +2794,7 @@ export class PiAgentEngine {
     this.currentModels = await buildPiModels({
       env: this.host.env,
       tenantId: cfg.tenantId,
-      analytics: this.host.env.ANALYTICS,
+      analytics: this.host.env,
       agentId: cfg.id,
       definitionSlug: cfg.definition ?? "",
       getRunId: () => this.activeTracker?.runId,
@@ -3558,7 +3558,7 @@ export class PiAgentEngine {
       try {
         const cfg = this.host.readConfigOrNull();
         if (!cfg) return;
-        recordCamelRunAnalytics(this.host.env.ANALYTICS, {
+        recordCamelRunAnalytics(this.host.env, {
           event: completed ? "run_completed" : terminal.status === "cancelled" ? "run_cancelled" : "run_failed",
           tenantId: cfg.tenantId,
           agentId: cfg.id,

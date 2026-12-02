@@ -48,7 +48,7 @@ import {
   type JsonObject,
   type ModelRef,
 } from "@earendil-works/pi-durable";
-import { recordCamelRunAnalytics } from "../analytics.ts";
+import { recordCamelRunAnalytics, type AnalyticsTarget } from "../analytics.ts";
 import { randomId } from "../crypto.ts";
 import { FILE_LIMITS } from "../lib/limits.ts";
 import { lookupJevCost } from "../decision-classifiers.ts";
@@ -1044,7 +1044,7 @@ interface RequestImageStorage {
   tenantId: string;
   mediaBucket: Env["MEDIA_BUCKET"];
   blockedImages?: BlockedImagesStore;
-  analytics?: AnalyticsEngineDataset;
+  analytics?: AnalyticsTarget;
   agentId?: string;
   definitionSlug?: string;
   getRunId?: () => string | undefined;
@@ -2114,7 +2114,7 @@ export interface BuildPiModelsOptions {
   /** Persistent per-agent quarantine store for images rejected by provider content/format policies. */
   blockedImages?: BlockedImagesStore;
   /** Optional binding and context for model error and image quarantine analytics. */
-  analytics?: AnalyticsEngineDataset;
+  analytics?: AnalyticsTarget;
   agentId?: string;
   definitionSlug?: string;
   getRunId?: () => string | undefined;
@@ -2128,7 +2128,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
   const imageStorage: RequestImageStorage = {
     tenantId,
     mediaBucket: env.MEDIA_BUCKET,
-    analytics: options.analytics ?? env.ANALYTICS,
+    analytics: options.analytics ?? env,
     agentId: options.agentId,
     definitionSlug: options.definitionSlug,
     getRunId: options.getRunId,

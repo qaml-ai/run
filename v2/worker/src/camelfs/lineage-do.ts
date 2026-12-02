@@ -295,7 +295,7 @@ function logVmBoot(
 ): void {
   const { vmId, reused } = boot;
   console.log(JSON.stringify({ event: "camelfs_vm_boot", vmId, reused, ...(warmPool ? { warmPool } : {}), ...marks, totalMs }));
-  recordCamelRunAnalytics(env.ANALYTICS, {
+  recordCamelRunAnalytics(env, {
     event: "vm_boot",
     tenantId: boot.tenantId,
     agentId: boot.holder,

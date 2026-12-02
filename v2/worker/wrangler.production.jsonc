@@ -58,6 +58,9 @@
       "dataset": "camelrun_runs_prod"
     }
   ],
+  // Long-term analytics (v2/docs/ANALYTICS_LONG_TERM.md): once the Basin Pipelines stream exists, add
+  //   "pipelines": [{ "binding": "ANALYTICS_PIPELINE", "stream": "<stream id>" }],
+  // and the var "ANALYTICS_PIPELINE_ENABLED": "true". Until then only Analytics Engine (3 months) is written.
   "r2_buckets": [
     {
       "binding": "MEDIA_BUCKET",
