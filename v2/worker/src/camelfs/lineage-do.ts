@@ -23,6 +23,7 @@ import {
   destroyContainerInstance,
   EXEC_CALL_GRACE_MS,
   LIMITED_EGRESS_SHELL_ENV,
+  prestartContainer,
   PROXY_MAX_TIMEOUT_MS,
 } from "./container-do.ts";
 import { normalizeNetworkPolicy, sandboxNetworkKey, type NetworkPolicy } from "../lib/network-policy.ts";
@@ -258,13 +259,26 @@ export interface CamelFsLineageStorageStats {
   errorBytes: number;
 }
 
-/** One line per VM boot or reuse with its phase durations (see bootOrReuseVmOnRef), for `wrangler tail` and Logs. */
 /**
  * One line per VM boot or reuse with its phase durations (see bootOrReuseVmOnRef), for `wrangler tail` and Logs, and one
- * Analytics Engine point (`vm_boot`: status hit | miss | off | reused, durationMs = totalMs) for the warm-pool hit rate:
- *   SELECT blob5 AS result, count() AS boots, quantileWeighted(0.5)(double1, _sample_interval) AS p50_ms
+ * Analytics Engine point (`vm_boot`: status hit | miss | off | limited | reused, double1 = totalMs) with the phases in
+ * double12.. (VM_BOOT_PHASES order; 0 when a boot had no such phase), since production logs are sampled:
+ *   SELECT blob5 AS result, sum(_sample_interval) AS boots, quantileExactWeighted(0.5)(double1, _sample_interval) AS p50_ms,
+ *          quantileExactWeighted(0.5)(double12, _sample_interval) AS start_p50_ms
  *   FROM camelrun_runs_prod WHERE blob1 = 'vm_boot' AND timestamp > NOW() - INTERVAL '1' DAY GROUP BY result
  */
+export const VM_BOOT_PHASES = [
+  "containerStartMs", // double12: prestart RPC (bind + cold start), overlapped with the flush and admission
+  "containerBootMs", // double13: container.start to an authenticated /healthz, inside containerStartMs
+  "execReadyMs", // double14: container.start to the first exec (the platform's own start)
+  "mountMs", // double15: the daemon's mount (a pool hit also binds its slot here)
+  "outboxFlushMs", // double16
+  "poolClaimMs", // double17
+  "admitVmMs", // double18
+  "parallelMs", // double19: wall time of the lease, flush, claim/start and admission step
+  "admissionMs", // double20
+] as const;
+
 function logVmBoot(
   env: Env,
   boot: { vmId: string; tenantId: string; holder: string; reused: boolean },
@@ -281,6 +295,7 @@ function logVmBoot(
     runId: vmId,
     status: reused ? "reused" : warmPool ?? "off",
     durationMs: totalMs,
+    phaseMs: VM_BOOT_PHASES.map((name) => marks[name] ?? 0),
   });
 }
 
@@ -2066,29 +2081,51 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       }
     }
 
-    // Flush any pending async blobs to R2 so the container's lazy FUSE fetcher finds every object.
-    if (this.countOutbox() > 0) {
-      await this.flushOutboxToR2();
-    }
-    lap("outboxFlushMs");
-
-    const lease = await this.leaseRef({ ref: refName, holder, ttlMs: leaseS * 1000 });
-    const tree = await this.getTreeFast(lease.tree);
-    lap("leaseMs");
-    // A warm-pool slot (already started, never mounted) makes this boot only a mount. A miss boots cold, as before.
-    // Pool containers start with open egress, so a limited-network VM never claims one: it boots cold with its
-    // internet off and the egress intercepts set before start ("limited" in the vm_boot point).
-    const warm = network ? ({ result: "limited" } as const) : await claimWarmContainer(this.env);
-    lap("poolClaimMs");
-    const vmId = encodeVmId(meta.lineage, warm.result === "hit" ? warm.slot : undefined);
+    // Everything a boot needs before its mount runs at once, each timed on its own (the marks overlap; parallelMs is
+    // the wall time of the whole step), after the ref lease (DO-local, so a conflicting holder costs no container):
+    //   - flush pending blobs to R2, so the container's lazy FUSE fetcher finds every object;
+    //   - claim a warm-pool slot, or start a container of its own (`prestartContainer`) while the rest runs. A limited
+    //     VM never claims one: pool containers start with open egress, so it starts its own with its internet off and
+    //     its egress intercepts set before start ("limited" in the vm_boot point);
+    //   - admit the VM (abuse controls). A refused VM's container is destroyed: it was never mounted, so it holds
+    //     nothing of the tenant.
+    const parallelAt = Date.now();
+    const timed = <T>(name: string, work: () => Promise<T>): Promise<T> => {
+      const t = Date.now();
+      return work().finally(() => { marks[name] = Date.now() - t; });
+    };
+    const flushing = timed("outboxFlushMs", async () => { if (this.countOutbox() > 0) await this.flushOutboxToR2(); });
+    flushing.catch(() => {});
+    let lease: Awaited<ReturnType<CamelfsLineageDO["leaseRef"]>>;
+    let tree: TreeEntry[];
     try {
-      await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(vmId,meta.lineage);
-      lap("admitVmMs");
-    } catch (error) {
-      await this.leaseRef({ ref: refName, holder, release: true, expectedEpoch: lease.epoch });
-      // A claimed slot never returns to the pool: destroy it rather than leave it running unowned.
-      if (warm.result === "hit") await destroyContainerInstance(this.env, vmId).catch(() => {});
-      throw error;
+      lease = await this.leaseRef({ ref: refName, holder, ttlMs: leaseS * 1000 });
+      tree = await this.getTreeFast(lease.tree);
+    } catch (err) {
+      await flushing.catch(() => {});
+      throw err;
+    }
+    marks.leaseMs = Date.now() - parallelAt;
+    const warm = network ? ({ result: "limited" } as const) : await timed("poolClaimMs", () => claimWarmContainer(this.env));
+    const vmId = encodeVmId(meta.lineage, warm.result === "hit" ? warm.slot : undefined);
+    const starting = warm.result === "hit" ? null : timed("containerStartMs", () => prestartContainer(this.env, vmId, network));
+    const admitting = timed("admitVmMs", () => getTenantStub(this.env, meta.tenant_id).admitAbuseVm(vmId, meta.lineage));
+    const [flushed, admitted, started] = await Promise.allSettled([flushing, admitting, starting]);
+    marks.parallelMs = Date.now() - parallelAt;
+    mark = Date.now();
+    if (started.status === "fulfilled" && started.value?.coldStarted) {
+      marks.containerBootMs = started.value.bootMs;
+      marks.execReadyMs = started.value.execReadyMs;
+    }
+    if (flushed.status === "rejected" || admitted.status === "rejected" || started.status === "rejected") {
+      // A claimed slot never returns to the pool, and a started container is billed until destroyed: destroy either.
+      await destroyContainerInstance(this.env, vmId).catch(() => {
+        console.error("camelfs: failed boot container destruction pending", { vmId });
+      });
+      if (admitted.status === "fulfilled") await getTenantStub(this.env, meta.tenant_id).finishAbuseVm(vmId).catch(() => {});
+      await this.leaseRef({ ref: refName, holder, release: true, expectedEpoch: lease.epoch }).catch(() => {});
+      // The admission's refusal says why a VM may not start; report it before a start or flush failure.
+      for (const r of [admitted, flushed, started]) if (r.status === "rejected") throw r.reason;
     }
 
     try {
@@ -2102,14 +2139,15 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         env: network ? { ...(req.env ?? {}), ...LIMITED_EGRESS_SHELL_ENV } : (req.env ?? {}),
         ...(access.readOnly ? { readOnly: true } : {}),
         ...(access.readOnlyPaths?.length ? { readOnlyPaths: access.readOnlyPaths } : {}),
-      }, { network });
+      }, { network, prestarted: starting !== null });
       // The daemon echoes the access it mounted. An image from before read-only workspaces ignores the fields and
       // mounts writable: refuse it (the catch below destroys the container) rather than run writable.
       assertSandboxPolicyConfirmed("the workspace container", { networkKey, accessKey }, {
         networkKey,
         accessKey: mounted && typeof mounted === "object" && mounted.access ? workspaceAccessKey(normalizeWorkspaceAccess(mounted.access)) : accessKey === "" ? "" : undefined,
       });
-      // Includes the container cold start (camelfs_container_start has its own split) and the daemon's mount.
+      // A pool hit binds its slot here; a cold boot's container is already running (containerStartMs), so this is the
+      // daemon's mount.
       lap("mountMs");
       // Admission may have been revoked by the tenant alarm during a slow cold boot.
       await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(vmId,meta.lineage);
