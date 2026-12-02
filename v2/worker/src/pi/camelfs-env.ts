@@ -155,6 +155,7 @@ export interface CamelFsClientLike {
     env?: Record<string, string>;
     network?: NetworkPolicy;
     access?: WorkspaceAccess;
+    environment?: { envKey: string; snapshotId: string };
   }): Promise<CamelFsVmInfo>;
   execVm(vmId: string, lineage: string, req: CamelFsVmExecRequest): Promise<CamelFsVmExecResult>;
   /** Throws when the backend cannot limit a VM's network (see `CamelFsClient.assertCanLimitNetwork`). */
@@ -181,6 +182,11 @@ export interface CamelFsExecutionEnvOptions {
    * everything the command runs); the file tools here refuse writes to read-only paths with `workspace_read_only`.
    */
   getWorkspaceAccess?: () => WorkspaceAccess | undefined;
+  /**
+   * The ready environment bash boots from (lib/sandbox-env.ts), resolved per command: waits for a pending build and
+   * throws on a failed one, never falls back to the bare image. Absent or resolving to null: the bare image.
+   */
+  resolveEnvironment?: () => Promise<{ envKey: string; snapshotId: string } | null>;
   getResolvedSkills?: () => Promise<SkillRecord[]>;
   /** Optional pre-built or mocked CamelFS client (defaults to `new CamelFsClient(env, tenantId)`). */
   client?: CamelFsClientLike;
@@ -1194,10 +1200,11 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         let bootServerMs: number | undefined;
 
         const access = opts.getWorkspaceAccess?.();
-        const vmAccess = isRestricted(access) ? { access } : {};
+        const environment = (await opts.resolveEnvironment?.()) ?? null;
+        const vmAccess = { ...(isRestricted(access) ? { access } : {}), ...(environment ? { environment } : {}) };
         // The policy a VM must run under, confirmed by the lineage DO on every boot; a cached VM is reused only when it
         // was booted under the same one (a cache entry from before policies counts as unrestricted and writable).
-        const policy = sandboxPolicyKeys(network, access);
+        const policy = sandboxPolicyKeys(network, access, environment?.envKey);
         const policyKey = sandboxPolicyKey(policy);
         let session = opts.getVmSession?.(branch, policyKey) ?? null;
         let bootMs = 0;
@@ -1236,6 +1243,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           timeoutS: options?.timeout ? Math.min(Math.ceil(options.timeout), MAX_VM_EXEC_TIMEOUT_S) : 60,
           networkKey: sandboxNetworkKey(network),
           accessKey: workspaceAccessKey(access),
+          envKey: environment?.envKey ?? "",
           commit: {
             author: `agent:${opts.agentId}`,
             message: `bash: ${commandStr.slice(0, 72)}`,

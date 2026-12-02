@@ -156,7 +156,7 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
     }
     const allowed = await fetch(`${containerUrl}/healthz`, { headers: { "X-Camelfs-Daemon-Token": DAEMON_TOKEN } });
     assert.equal(allowed.status, 200);
-    assert.equal(allowed.headers.get("X-Camelfs-Daemon-Protocol"), "4");
+    assert.equal(allowed.headers.get("X-Camelfs-Daemon-Protocol"), "5");
   });
 
   it("1. Repo CRUD, hot DO SQLite cache, async R2 archival, history, restore, and O(1) fork work natively on Cloudflare DO + R2", async () => {

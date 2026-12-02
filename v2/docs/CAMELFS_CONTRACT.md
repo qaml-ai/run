@@ -166,10 +166,37 @@ fallback the FUSE server refuses the writes itself (`EROFS`). A policy that cann
 - The mount response carries `"access": { "readOnly"?, "readOnlyPaths"? }`, the policy it applied. The Worker refuses
   a restricted mount whose response does not echo the same policy (`503 sandbox_policy_unconfirmed`), so an older
   image can never mount a read-only workspace writable.
-- The daemon reports `X-Camelfs-Daemon-Protocol: 4` (read-only workspaces). The Worker replaces a container whose
-  daemon reports another protocol, warm-pool containers included, before mounting anything on it.
+- The daemon reports `X-Camelfs-Daemon-Protocol: 5` (4: read-only workspaces; 5: environments, below). The Worker
+  replaces a container whose daemon reports another protocol, warm-pool containers included, before mounting anything
+  on it.
 - With `readOnly` the shell's `HOME` is `<session>/home`, tenant-owned, beside the workspace and never collected.
   `/tmp` is the container's own and is never collected either.
+
+### Environments (protocol 5)
+
+An agent's `sandbox` (packages and setup commands) is built once per account, environment and image, in a container
+of its own that never mounts a VM, then the container's root filesystem is snapshotted (`snapshotContainer`) and VMs
+start from the snapshot (`start({ containerSnapshot })`). The holder is a `CamelfsContainerDO` named
+`env:<tenant>:<envKey>`; it keys its snapshot by the image reference and the daemon protocol, so a deploy of another
+image builds again.
+
+- `POST /env/install` `{ envKey, packages: { pip, npm, cargo, go, gem }, setup: [{ command, cwd? }], files: [{ path,
+  data }], env, shellEnv, timeoutS }` starts the build and answers `202` with the status. Refused with `409
+  container_occupied` once a VM is mounted (the snapshot must hold nothing of a workspace) and `409
+  environment_build_started` for a second build. Every step runs as uid 1000 with `no_new_privs`, never as root and
+  never apt: pip into a venv at `/opt/camelrun/env/python`, `npm install -g --prefix /opt/camelrun/env/npm`, `cargo
+  install --root` (bootstrapping rustup from `static.rust-lang.org` when the image has no cargo), `go install` (fetching
+  the Go toolchain module from `proxy.golang.org` when the image has no go), gem only when the image has Ruby. Setup
+  commands run with `bash -e` in a scratch directory that stands in for `/workspace` (with the `files`), deleted after.
+- `GET /env/status` → `{ state: idle | running | ready | failed, envKey, step, exitCode, error, logTail, durationMs }`
+  (`logTail`: the last 8 KiB of the install's output).
+- On success the daemon (as root) writes `/etc/camelrun/env.json` `{ envKey, env, pathPrefix }`, outside the tenant's
+  prefix. A daemon started on a snapshot with that manifest prepends `pathPrefix` to every tenant command's `PATH`, adds
+  its `env` (then the mount's own `env` wins), and answers `"envKey"` in every `/mount` response ("" on the bare image).
+  A manifest that exists but does not parse stops the daemon.
+- The Worker binds an environment's VM to its snapshot in `initializeLineage` (`envKey` echoed), never gives it a pool
+  container, and refuses a `/mount` whose `envKey` differs (`503 sandbox_policy_unconfirmed`). A container that fails to
+  start from the snapshot (expired after 30 days without a restore) makes the holder build again; that boot fails.
 
 `v2/camelfsd/scripts/readonly-e2e.sh` runs the attack list (writes, `git`, remount, unmount, user-namespace
 remounts, the overlay upper and FUSE lower, the setuid `fusermount3`) in the real image.

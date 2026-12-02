@@ -131,7 +131,7 @@ So a support trace goes: SDK `request_id` → log line → `run_id` → `GET /v2
 | Managed Agents | camelRun |
 |---|---|
 | Agent (versioned) | Facade documents in TenantDO `compat_docs`: `cma.agent` holds the latest, `cma.agent_version` one row per version (no cap) |
-| Environment | A facade document (`cma.env`). `networking: limited` becomes the session agent's `network` policy and **is enforced** (see Networking below). Non-empty `packages` are refused. `metadata["camelrun.workspace"] = "read_only"` (or `metadata["camelrun.read_only_paths"] = "ref,vendor/lib"`) gives every session created in it a sandbox-enforced read-only workspace (see below) |
+| Environment | A facade document (`cma.env`). `networking: limited` becomes the session agent's `network` policy and **is enforced** (see Networking below). `packages` become the session agent's `sandbox` environment (see Packages below). `metadata["camelrun.workspace"] = "read_only"` (or `metadata["camelrun.read_only_paths"] = "ref,vendor/lib"`) gives every session created in it a sandbox-enforced read-only workspace (see below) |
 | Session | A keyed agent `cma_<session id>` plus a `cma.session` document. The agent version is copied into the session when it is created, as in Managed Agents |
 | `model: "claude-…"` | `anthropic/<id>`, straight to Anthropic with prompt caching (`cache_control`), when the tenant has an Anthropic key (BYOK) or the platform has `ANTHROPIC_API_KEY` (billed at the catalog's Anthropic price; an id the catalog cannot price uses its undated form, else OpenRouter). Otherwise `openrouter/anthropic/<id with dots>`, priced from OpenRouter. The route is chosen when the session is created. Any id containing `/` (`azure/gpt-6.1-terra`, `mock/echo`) is a camelRun model and passes through, so one field moves an agent to another provider. A platform-billed model with no price fails the run with `model_price_unknown` (a `session.error`) |
 | `model.effort` | `thinkingLevel` (`xhigh` and `max` map to `high`) |
@@ -528,9 +528,23 @@ As on Anthropic it covers the sandbox and the web tools:
   hosts, never as unrestricted). An imported session runs under its environment's networking, or with no network
   access when its environment is unknown, and the report says so.
 
-`packages` are not installed, so an environment with any is refused with `400` (an imported one is stored and
-reported, and refuses new sessions until they are removed). Install packages from bash in the session; with
-`limited` networking that needs `allow_package_managers: true`.
+### Packages
+
+`config.packages.{pip,npm,cargo,go}` install once per environment (and image), as the sandbox user (uid 1000, with
+`no_new_privs`; never as root), into `/opt/camelrun/env`, which is on `PATH` in every session: pip into a venv, npm
+globally under the prefix, cargo and go into it (camelRun fetches rustup or the Go toolchain when the image has none).
+The container is then snapshotted and every session's VM boots from the snapshot, so only the first session waits for
+the install. A build that fails fails the session's commands with `409 environment_failed` and the install log's tail;
+nothing runs on the bare image instead.
+
+- `limited` networking needs `allow_package_managers: true` (`400` otherwise), as on Anthropic: the install reaches
+  only the package-manager hosts.
+- `apt`: camelRun never runs apt (it needs root). An `apt` list is accepted only when every package is already in the
+  sandbox image (`git`, `curl`, `jq`, `build-essential`, `python3`, `ripgrep`, …); otherwise `400` names the missing
+  packages and lists the image's.
+- `gem`: `400`: the image has no Ruby.
+- Imported environments with packages camelRun cannot install are stored and reported `needs_action`, and refuse new
+  sessions until they change; the imported sessions' transcripts are still copied.
 
 ## Coverage
 
@@ -542,7 +556,7 @@ reported, and refuses new sessions until they are removed). Install packages fro
 | `GET /v1/agents` | Supported | `limit`, `page`, `include_archived`. `created_at` filters are ignored |
 | `POST /v1/agents/:id/archive` | Supported | |
 | `GET /v1/agents/:id/versions` | Supported | Newest first, paged |
-| `POST/GET /v1/environments`, `GET/POST/DELETE /v1/environments/:id`, `…/archive` | Supported | `cloud` only (`self_hosted` is a 400); `limited` networking enforced; non-empty `packages` refused |
+| `POST/GET /v1/environments`, `GET/POST/DELETE /v1/environments/:id`, `…/archive` | Supported | `cloud` only (`self_hosted` is a 400); `limited` networking enforced; `packages` installed (pip, npm, cargo, go; apt only for image packages) |
 | `/v1/environments/:id/work/*` | Not supported | Self-hosted workers |
 | `POST /v1/sessions` | Partial | `agent` as id, `{type:"agent",version}` or `agent_with_overrides`; `initial_events`, `budget`, `metadata`, `title`, file `resources`. GitHub and memory-store resources, `vault_ids` and `deployment_id` are rejected |
 | `GET /v1/sessions/:id`, `GET /v1/sessions` | Supported | `agent_id`, `include_archived`, `statuses`, `order`. `usage` covers camelRun's recent runs (last 64) |
@@ -563,7 +577,7 @@ reported, and refuses new sessions until they are removed). Install packages fro
 
 ### Known gaps
 
-- **No environment packages.** `packages` are refused, not installed (above).
+- **No system packages.** `apt` packages the image lacks and `gem` packages are refused (above).
 - **No vaults.** MCP servers that need credentials cannot get them from a vault. Today the route is camelRun's
   native MCP headers or `auth: runtime`, which this API does not expose; a URL with a key in its query string works
   and is masked on read.

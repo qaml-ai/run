@@ -23,7 +23,7 @@ func TestEveryDaemonEndpointRequiresAuthentication(t *testing.T) {
 		"GET /healthz", "GET /probe", "POST /mount", "POST /exec",
 		"POST /collect_delta", "POST /ack_delta", "POST /apply_ops",
 		"POST /read_file", "POST /list_files", "POST /grep_files",
-		"GET /stats", "POST /unmount", "POST /pause", "POST /resume", "GET /unknown",
+		"GET /stats", "POST /unmount", "POST /pause", "POST /resume", "POST /env/install", "GET /env/status", "GET /unknown",
 	} {
 		method, path, _ := strings.Cut(endpoint, " ")
 		for _, presented := range []string{"", "wrong-control-secret", token[:len(token)-1] + "x"} {

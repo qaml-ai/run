@@ -9,6 +9,7 @@
  *   function tool→ camelRun custom tool with `client: true` (parks on a pending input until the tool result arrives)
  */
 import { MAX_ALLOWED_HOSTS, normalizeHostPattern, type NetworkPolicy } from "../../lib/network-policy.ts";
+import { assertSystemPackagesInImage, normalizeSandboxEnvironment, validEnvName, type SandboxEnvironment, type SandboxEnvStatus } from "../../lib/sandbox-env.ts";
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../../lib/webhook-url.ts";
 import type { McpServerSpec, RunRecord, RunUsage } from "../../types.ts";
 import { invalid, unsupported } from "./errors.ts";
@@ -457,7 +458,7 @@ function fileIdOf(rel: string): string {
  */
 export function normalizeHostedEnvironment(raw: Json, id: string, param: string, opts: { allowFiles?: boolean } = {}): EnvironmentResource {
   const inline = opts.allowFiles ? parseEnvironmentFiles(raw.files, `${param}.files`).files : [];
-  for (const field of ["files", "plugins", "skills", "setup_commands", "packages", "env", "capability_directories"] as const) {
+  for (const field of ["files", "plugins", "skills", "capability_directories"] as const) {
     if (field === "files" && opts.allowFiles) continue;
     const v = raw[field];
     if (v !== undefined && v !== null && !(Array.isArray(v) && v.length === 0) && !(isObj(v) && Object.keys(v).length === 0)) {
@@ -467,24 +468,106 @@ export function normalizeHostedEnvironment(raw: Json, id: string, param: string,
   if (raw.environment_template_id !== undefined) throw unsupported("Environment templates", `${param}.environment_template_id`);
   if (isObj(raw.desktop) && raw.desktop.enabled === true) throw unsupported("environment.desktop", `${param}.desktop`);
   const network = normalizeEnvironmentNetwork(raw.network, `${param}.network`);
-  if (raw.container_size !== undefined && raw.container_size !== "small" && raw.container_size !== "medium" && raw.container_size !== "large") {
+  if (raw.container_size !== undefined && raw.container_size !== null && raw.container_size !== "small" && raw.container_size !== "medium" && raw.container_size !== "large") {
     throw invalid("Unknown `container_size`.", `${param}.container_size`);
   }
-  return {
+  const packages = normalizeHostedPackages(raw.packages, `${param}.packages`);
+  const setup_commands = normalizeSetupCommands(raw.setup_commands, `${param}.setup_commands`);
+  const env = normalizeHostedEnv(raw.env, `${param}.env`);
+  const resource: EnvironmentResource = {
     id,
     type: "openai_hosted",
     capability_directories: [],
     files: inline,
     network,
-    packages: { npm: [], python: [], system: [] },
+    packages,
     plugins: [],
     skills: [],
     container_size: (raw.container_size as string | undefined) ?? null,
+    ...(setup_commands.length ? { setup_commands } : {}),
+    ...(Object.keys(env).length ? { env } : {}),
   };
+  // Validated as camelRun builds it: refused here, not at the first command.
+  const sandbox = environmentSandbox(resource);
+  const policy = environmentNetworkPolicy(resource);
+  if (sandbox && policy && sandbox.packages) {
+    throw invalid(
+      "Packages under `network.access: restricted` cannot be installed: camelRun's install reaches only the environment's allowed domains. Add the registries to `allowed_domains` or use `access: enabled`.",
+      `${param}.packages`,
+    );
+  }
+  return resource;
 }
 
-export function environmentInfo(env: EnvironmentResource): Json {
-  return { id: env.id, object: "agent.environment", files: Array.isArray(env.files) ? env.files : [], plugins: [], skills: [], status: "ready", type: "openai_hosted" };
+function strList(raw: unknown, param: string): string[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || raw.some((p) => typeof p !== "string")) throw invalid("Expected an array of strings.", param);
+  return raw as string[];
+}
+
+function normalizeHostedPackages(raw: unknown, param: string): Json {
+  if (raw !== undefined && raw !== null && !isObj(raw)) throw invalid("`packages` must be an object.", param);
+  const pk = (raw ?? {}) as Json;
+  for (const k of Object.keys(pk)) if (!["npm", "python", "system"].includes(k)) throw invalid(`Unknown package list \`${k}\`.`, `${param}.${k}`);
+  const system = strList(pk.system, `${param}.system`);
+  if (system.length) {
+    try {
+      assertSystemPackagesInImage(system, "packages.system");
+    } catch (err) {
+      throw invalid((err as Error).message, `${param}.system`);
+    }
+  }
+  return { npm: strList(pk.npm, `${param}.npm`), python: strList(pk.python, `${param}.python`), system };
+}
+
+function normalizeSetupCommands(raw: unknown, param: string): Json[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) throw invalid("`setup_commands` must be an array.", param);
+  return raw.map((c, i) => {
+    if (!isObj(c) || typeof c.command !== "string") throw invalid("Each setup command is `{ command, cwd? }`.", `${param}[${i}]`);
+    if (c.cwd !== undefined && c.cwd !== null && typeof c.cwd !== "string") throw invalid("`cwd` must be a string.", `${param}[${i}].cwd`);
+    return { command: c.command, ...(typeof c.cwd === "string" ? { cwd: c.cwd } : {}) };
+  });
+}
+
+/** OpenAI's own variable names (`OPENAI_*`) and camelRun's (`CAMELFS_*`, PATH and the environment's layout) are refused. */
+function normalizeHostedEnv(raw: unknown, param: string): Record<string, string> {
+  if (raw === undefined || raw === null) return {};
+  if (!isObj(raw)) throw invalid("`env` must be an object of strings.", param);
+  for (const [k, v] of Object.entries(raw)) {
+    if (k.startsWith("OPENAI_") || !validEnvName(k)) throw invalid(`\`env.${k.slice(0, 100)}\` is a reserved or invalid variable name.`, `${param}.${k.slice(0, 100)}`);
+    if (typeof v !== "string") throw invalid("Environment values are strings.", `${param}.${k}`);
+  }
+  return raw as Record<string, string>;
+}
+
+/** The camelRun sandbox environment of an `openai_hosted` environment (null: none; validated by normalizeSandboxEnvironment). */
+export function environmentSandbox(env: EnvironmentResource | { type: "none" }): SandboxEnvironment | null {
+  if (env.type !== "openai_hosted") return null;
+  const pk = (env.packages ?? {}) as Json;
+  try {
+    return normalizeSandboxEnvironment({
+      packages: { pip: (pk.python as string[] | undefined) ?? [], npm: (pk.npm as string[] | undefined) ?? [] },
+      setup: (env.setup_commands as Json[] | undefined) ?? [],
+      env: (env.env as Record<string, string> | undefined) ?? {},
+    }, "environment");
+  } catch (err) {
+    throw invalid((err as Error).message, "environment");
+  }
+}
+
+export function environmentInfo(env: EnvironmentResource, status?: SandboxEnvStatus | null): Json {
+  const state = !environmentSandbox(env) ? "ready" : status?.state === "ready" ? "ready" : status?.state === "failed" ? "failed" : "pending";
+  return {
+    id: env.id,
+    object: "agent.environment",
+    files: Array.isArray(env.files) ? env.files : [],
+    plugins: [],
+    skills: [],
+    status: state,
+    ...(state === "failed" && status?.error ? { last_error: { code: status.error.code, message: status.error.message, ...(status.error.logTail ? { log_tail: status.error.logTail } : {}) } } : {}),
+    type: "openai_hosted",
+  };
 }
 
 // ---- camelRun agent upsert ----
@@ -496,6 +579,7 @@ export interface CamelAgentBody extends Json {
   mcpServers: McpServerSpec[];
   builtins: string[];
   network?: NetworkPolicy;
+  sandbox?: SandboxEnvironment;
 }
 
 const THINKING: Record<string, string> = { none: "off", minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "xhigh" };
@@ -538,7 +622,9 @@ export function camelAgentBody(cfg: AgentConfigShape, secrets: McpSecrets, envir
   if (cfg.multi_agent.enabled) builtins.add("delegate");
   const effort = cfg.reasoning.effort;
   const network = environmentNetworkPolicy(environment);
+  const sandbox = environmentSandbox(environment);
   return {
+    ...(sandbox ? { sandbox } : {}),
     model: camelModel(cfg.model),
     instructions: cfg.instructions ?? "",
     tools,

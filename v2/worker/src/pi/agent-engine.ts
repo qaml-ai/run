@@ -98,6 +98,11 @@ import { closeRunAgentSegmentSql, deliverDueSettlements, enqueueSettlement, reco
 import { callWebhookTool, createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
 import { urlHostAllowed } from "../lib/network-policy.ts";
 import { assertSandboxPolicyConfirmed, sandboxPolicyKey, sandboxPolicyKeys } from "../lib/sandbox-policy.ts";
+import { readySandboxEnvironment } from "../camelfs/environments.ts";
+import type { VmEnvironment } from "../camelfs/container-do.ts";
+
+/** How long a bash command waits for its environment's build (packages install once, then every VM boots ready). */
+const ENVIRONMENT_COMMAND_WAIT_MS = 10 * 60_000;
 import {
   executeAsyncWebhookTool,
   executeClientTool,
@@ -877,6 +882,7 @@ export class PiAgentEngine {
       getNetwork: () => this.host.getConfig().network,
       // Read per call: a config change takes effect at the next command (the VM is replaced, never reused).
       getWorkspaceAccess: () => this.host.getConfig().workspace,
+      resolveEnvironment: () => this.resolveSandboxEnvironment(ENVIRONMENT_COMMAND_WAIT_MS),
       getResolvedSkills: () => this.getResolvedSkills(),
       onFilesChanged: (files) => this.recordFilesChanged(files),
       onRepoCommit: (repoId, commit) => this.updateRepoCommit(cfg.tenantId, repoId, commit),
@@ -940,6 +946,13 @@ export class PiAgentEngine {
     return { started: this.vmPrewarm !== null };
   }
 
+  /** The ready environment of this agent's `sandbox` (null: none, the bare image); see readySandboxEnvironment. */
+  private async resolveSandboxEnvironment(waitMs: number): Promise<VmEnvironment | null> {
+    const cfg = this.host.getConfig();
+    if (!cfg.sandbox) return null;
+    return readySandboxEnvironment(this.host.env, cfg.tenantId, cfg.sandbox, cfg.network, waitMs);
+  }
+
   /** Within an idle timeout of the last boot or command the VM is still up (the reaper counts from then). */
   private vmRecentlyWarm(): boolean {
     return Date.now() - this.vmWarmAt < defaultVmIdleTimeoutS(this.host.env) * 1000;
@@ -962,6 +975,8 @@ export class PiAgentEngine {
     const startedAt = Date.now();
     const work = (async () => {
       const { lineage, branch } = await this.host.ensureAgentRepository();
+      // A prewarm never waits for an environment's build: a pending one fails this prewarm and the command waits.
+      const environment = await this.resolveSandboxEnvironment(0);
       const repoReadyAt = Date.now();
       const booted = await new CamelFsClient(this.host.env, cfg.tenantId).ensureVm({
         lineage,
@@ -970,8 +985,9 @@ export class PiAgentEngine {
         leaseS: 600,
         ...(cfg.network ? { network: cfg.network } : {}),
         ...(isRestricted(cfg.workspace) ? { access: cfg.workspace } : {}),
+        ...(environment ? { environment } : {}),
       });
-      const policy = sandboxPolicyKeys(cfg.network, isRestricted(cfg.workspace) ? cfg.workspace : undefined);
+      const policy = sandboxPolicyKeys(cfg.network, isRestricted(cfg.workspace) ? cfg.workspace : undefined, environment?.envKey);
       assertSandboxPolicyConfirmed("the workspace VM", policy, booted);
       this.host.ctx.storage.sql.exec(
         `INSERT INTO vm_session (branch, vm_id, lease_expires_at, policy_key)

@@ -195,6 +195,24 @@ export interface AgentConfig {
   search?: SearchConfig | null;
   /** Read-only workspace or read-only subtrees, enforced by the sandbox's mounts (bash included); `null` clears it. */
   workspace?: WorkspaceAccess | null;
+  /** Packages and setup commands installed once as the sandbox user; every VM boots from the result. `null` clears it. */
+  sandbox?: SandboxEnvironment | null;
+}
+/** A sandbox environment (see API_V2.md, `sandbox`). */
+export interface SandboxEnvironment {
+  packages?: { pip?: string[]; npm?: string[]; cargo?: string[]; go?: string[] };
+  setup?: Array<string | { command: string; cwd?: string }>;
+  env?: Record<string, string>;
+  files?: Array<{ path: string; data: string }>;
+}
+/** An environment's build: `pending` until built, then `ready` or `failed` (with the install log's tail). */
+export interface SandboxEnvStatus {
+  envKey?: string;
+  state: "pending" | "ready" | "failed";
+  error?: { code: string; message: string; logTail?: string };
+  updatedAt?: number;
+  snapshotBytes?: number;
+  buildMs?: number;
 }
 /** `readOnly`: nothing the agent runs can change /workspace. `readOnlyPaths`: only those subtrees are read-only. */
 export interface WorkspaceAccess { readOnly?: boolean; readOnlyPaths?: string[]; }
@@ -284,6 +302,8 @@ export interface AgentSummary {
   browser?: BrowserConfig;
   search?: SearchConfig;
   workspace?: WorkspaceAccess;
+  sandbox?: SandboxEnvironment;
+  sandboxStatus?: SandboxEnvStatus;
   status?: "idle" | "running" | (string & {});
   activeRunId?: string | null;
   messageCount?: number;
