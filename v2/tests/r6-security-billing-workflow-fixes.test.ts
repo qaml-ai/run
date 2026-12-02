@@ -1655,7 +1655,7 @@ describe("B8: HTTP 429 webhook retries, Slack v0:ts:body signatures, and async c
 
     let nextWait = true;
     const agentStub = {
-      async initAgent() {},
+      async initAgent() { return { config: {} }; },
       async startRun(input: { wait?: boolean }) {
         nextWait = input.wait ?? true;
         if (!nextWait) {

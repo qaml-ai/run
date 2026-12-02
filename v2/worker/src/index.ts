@@ -31,8 +31,8 @@ import { objectKey } from "./camelfs/objects.ts";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
-import { normalizeNetworkPolicy, sandboxNetworkKey } from "./lib/network-policy.ts";
-import { assertSandboxPolicyConfirmed, requiredSandboxPolicyVersion, sandboxPolicyKeys } from "./lib/sandbox-policy.ts";
+import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
+import { assertAgentPolicyStored, assertAgentPolicySupported, normalizeApprovalRequired, normalizeBuiltinTools, resolveAgentPolicy } from "./lib/agent-policy.ts";
 import { normalizeSandboxEnvironment } from "./lib/sandbox-env.ts";
 import { normalizeDelegateRoster } from "./lib/delegate-roster.ts";
 import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "./camelfs/environments.ts";
@@ -90,7 +90,7 @@ import { deepHealth } from "./health-deep.ts";
 import { getAccountSettings, updateAccountSettings } from "./account-settings.ts";
 import { listV2Models } from "./models.ts";
 import { normalizeBrowserConfig } from "./browser.ts";
-import { hasWorkspacePolicy, normalizeWorkspaceAccess, workspaceAccessKey } from "./lib/workspace-access.ts";
+import { normalizeWorkspaceAccess } from "./lib/workspace-access.ts";
 import { normalizeSearchConfig } from "./pi/web-search.ts";
 import { SCAN_LOGIN_PATH } from "../../shared/scan-login.ts";
 import { registerOAuthRoutes } from "./oauth.ts";
@@ -1391,44 +1391,6 @@ app.post("/v2/repos/:repoId/restore", async (c) => {
 
 // ---- 3. Durable Keyed Agents (`/v2/agents`, Native AgentDO RPC) ----
 
-/**
- * `approvalRequired`: up to 256 tool names, `prefix*` entries or `!name` exemptions (one exact tool taken out of a
- * prefix entry), each 1-128 characters of `[A-Za-z0-9_.:*!-]`. Matching: `lib/approval.ts`.
- */
-function normalizeApprovalRequired(raw: unknown): string[] {
-  if (!Array.isArray(raw) || raw.length > 256) {
-    throw new ApiError(400, "invalid_request", "`approvalRequired` must be an array of at most 256 tool names");
-  }
-  const out = new Set<string>();
-  for (const entry of raw) {
-    if (typeof entry !== "string" || !/^[A-Za-z0-9_.:-]{1,127}\*?$|^\*$|^![A-Za-z0-9_.:-]{1,127}$/.test(entry)) {
-      throw new ApiError(
-        400,
-        "invalid_request",
-        "`approvalRequired` entries are tool names, optionally ending in `*`, or `!name` to exempt one tool from a `*` entry",
-      );
-    }
-    out.add(entry);
-  }
-  return [...out];
-}
-
-/** `builtinTools`: up to 256 builtin tool names; `null` clears the list. */
-function normalizeBuiltinTools(raw: unknown): string[] | null {
-  if (raw === null) return null;
-  if (!Array.isArray(raw) || raw.length > 256) {
-    throw new ApiError(400, "invalid_request", "`builtinTools` must be an array of at most 256 tool names, or null");
-  }
-  const out = new Set<string>();
-  for (const entry of raw) {
-    if (typeof entry !== "string" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(entry)) {
-      throw new ApiError(400, "invalid_request", "`builtinTools` entries are builtin tool names");
-    }
-    out.add(entry);
-  }
-  return [...out];
-}
-
 async function getAgentTarget(
   env: Env,
   req: Request,
@@ -1610,12 +1572,11 @@ export async function upsertKeyedAgent(
         }
       : undefined;
 
-  // Sandbox policies are confirmed before anything runs (lib/sandbox-policy.ts). An unconfirmed one leaves nothing
-  // runnable: the agent's object is asked first, before any config is written, and anything this upsert created is
-  // removed again if the stored config does not confirm the policy.
-  const wantNetwork = input.network !== undefined ? input.network : defCfg?.network !== undefined ? normalizeNetworkPolicy(defCfg.network) : undefined;
-  const wantWorkspace = input.workspace !== undefined && input.workspace !== null && hasWorkspacePolicy(input.workspace) ? input.workspace : undefined;
-  const wantSandbox = input.sandbox ?? undefined;
+  // The policy fields as the definition and the request resolve them (lib/agent-policy.ts): the policy check, the
+  // stored config and the environment build all use these. Sandbox policies are confirmed before anything runs
+  // (lib/sandbox-policy.ts): an unconfirmed one leaves nothing runnable. The agent's object is asked first, before any
+  // config is written, and anything this upsert created is removed again if the stored config does not confirm it.
+  const policy = resolveAgentPolicy(defCfg, input);
   const agentStub = getAgentStub(env, prep.agentId);
   const undoUnconfirmed = async () => {
     if (prep.slotAcquired && preacquireRunId) await tenantStub.releaseSlot(preacquireRunId).catch(() => {});
@@ -1624,18 +1585,14 @@ export async function upsertKeyedAgent(
       await tenantStub.deleteAgentIndex(prep.agentId).catch(() => {});
     }
   };
-  if (wantNetwork || wantWorkspace || wantSandbox) {
-    const support = await agentStub.sandboxPolicySupport().catch(() => null);
-    // Environments need version 2, workspace.sessionDir version 3; network and workspace policies were version 1.
-    if (!support || !(support.version >= requiredSandboxPolicyVersion(wantWorkspace, wantSandbox))) {
-      await undoUnconfirmed();
-      throw new ApiError(
-        503,
-        "sandbox_policy_unconfirmed",
-        `The agent's object runs code from before sandbox policies (a rollout is in progress), so its ${wantSandbox ? "sandbox environment" : wantNetwork ? "network" : "workspace"} ` +
-          "policy cannot be applied; nothing was changed. Retry shortly",
-      );
+  try {
+    if (policy.sandbox && (env.CAMELFS_CONTAINER_URL || !env.CAMELFS_CONTAINER_DO)) {
+      throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
     }
+    await assertAgentPolicySupported(agentStub, policy);
+  } catch (err) {
+    await undoUnconfirmed();
+    throw err;
   }
 
   let initResult: Awaited<ReturnType<ReturnType<typeof getAgentStub>["initAgent"]>>;
@@ -1659,19 +1616,7 @@ export async function upsertKeyedAgent(
         mcpServers: input.mcpServers ?? defCfg?.mcpServers,
         toolIdentity: identity,
         builtins: input.builtins ?? defCfg?.builtins,
-        approvalRequired: input.approvalRequired ?? defCfg?.approvalRequired,
-        builtinTools:
-          input.builtinTools !== undefined
-            ? input.builtinTools
-            : defCfg?.builtinTools !== undefined
-              ? normalizeBuiltinTools(defCfg.builtinTools)
-              : undefined,
-        network:
-          input.network !== undefined
-            ? input.network
-            : defCfg?.network !== undefined
-              ? normalizeNetworkPolicy(defCfg.network)
-              : undefined,
+        ...policy,
         skills: input.skills !== undefined ? input.skills : defCfg?.skills,
         queue: queueCfg,
         repoId: prep.repoId,
@@ -1702,8 +1647,6 @@ export async function upsertKeyedAgent(
             : defCfg?.search !== undefined && defCfg.search !== null
               ? normalizeSearchConfig(defCfg.search)
               : undefined,
-        ...(input.workspace !== undefined ? { workspace: input.workspace } : {}),
-        ...(input.sandbox !== undefined ? { sandbox: input.sandbox } : {}),
         ...(input.delegateRoster !== undefined ? { delegateRoster: input.delegateRoster } : {}),
       },
       hasInitialPrompt
@@ -1738,24 +1681,11 @@ export async function upsertKeyedAgent(
   opts.mark?.("init");
   // The agent's object must have stored the sandbox policy it was given. An AgentDO still on code from before
   // network or workspace policies drops the field and would run unrestricted (lib/sandbox-policy.ts).
-  {
-    const stored = initResult.config;
-    try {
-      assertSandboxPolicyConfirmed(
-        "the agent",
-        sandboxPolicyKeys(wantNetwork ?? null, wantWorkspace),
-        {
-          networkKey: wantNetwork ? (stored.network ? sandboxNetworkKey(stored.network) : undefined) : "",
-          accessKey: wantWorkspace ? (stored.workspace ? workspaceAccessKey(stored.workspace) : undefined) : "",
-        },
-      );
-      if (wantSandbox && !stored.sandbox) {
-        throw new ApiError(503, "sandbox_policy_unconfirmed", "The agent's object did not store the sandbox environment (a rollout is in progress); retry shortly");
-      }
-    } catch (err) {
-      await undoUnconfirmed();
-      throw err;
-    }
+  try {
+    assertAgentPolicyStored(policy, initResult.config);
+  } catch (err) {
+    await undoUnconfirmed();
+    throw err;
   }
   // The environment builds once per account and image; saving the agent starts it (and retries a failed build).
   const sandboxStatus = initResult.config.sandbox

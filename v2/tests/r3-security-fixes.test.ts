@@ -227,6 +227,7 @@ describe("F3: delegate extension strict child ownership", () => {
         {
           async initAgent() {
             mutated.push("initAgent:my-child");
+            return { config: {} };
           },
           async startRun() {
             mutated.push("startRun:my-child");
@@ -570,7 +571,7 @@ describe("F5: webhook/channel SSRF protection, no-redirect, and signed-only repl
       async updateAgentRepo() {},
     };
     const agentStub = {
-      async initAgent() {},
+      async initAgent() { return { config: {} }; },
       async startRun() {
         return { id: "run_ch01", status: "completed", text: "agent reply" };
       },
