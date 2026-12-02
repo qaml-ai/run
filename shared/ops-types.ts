@@ -6,6 +6,8 @@
  * bundle and Cloudflare Workers can import it directly.
  */
 
+import type { BillingControls } from "../v2/sdk/src/types.ts";
+
 export const DAY_MS = 86_400_000;
 export const USD_MICROS = 1_000_000;
 export const ADMIN_WINDOW_DAYS = [7, 30, 90] as const;
@@ -463,6 +465,7 @@ export interface AdminBrowserLimitEffect {
 }
 
 export interface AdminAccountDetail {
+  autoTopUp?: BillingControls["autoTopUp"];
   schema_version: 1;
   range: AdminWindow;
   generated_at: string;

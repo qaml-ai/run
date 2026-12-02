@@ -1561,6 +1561,18 @@
       }
     },
     {
+      "name": "STRIPE_AUTO_TOP_UP",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "billing",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#billing-stripe",
+      "note": "on turns on auto top-up and saved cards; anything else is off"
+    },
+    {
       "name": "STRIPE_BILLING_URL",
       "kind": "var",
       "workers": [

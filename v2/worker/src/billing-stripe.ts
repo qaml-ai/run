@@ -1,74 +1,14 @@
-import { authenticateRequest, assertTenantScope } from "./auth.ts";
-import { getTenantStub } from "./tenant-do.ts";
-import { ApiError, type Env } from "./types.ts";
+import { configured, creditPrice, stripeRequest, type StripeObject } from "./stripe-client.ts";
+export { creditPrice, stripeRequest } from "./stripe-client.ts";
+import { authenticateRequest, assertTenantScope, parseRequestCredentials } from "./auth.ts";
+import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
+import { billingError, billingPatch, billingRpcError, invalidBillingInput, objectInput, readBillingControls, validateConfirm, type BillingActor } from "./billing-controls.ts";
+import { CONSOLE_ACCOUNTS_DO_NAME, type TenantDO } from "./tenant-do.ts";
+import { ApiError, type AuthContext, type Env } from "./types.ts";
 
 const PURPOSE = "agent-runtime-credit";
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
-const STRIPE_VERSION = "2026-08-26.dahlia";
-type StripeObject = Record<string, any>;
-type StripeEnv = Pick<Env, "STRIPE_MODE" | "STRIPE_SECRET_KEY" | "STRIPE_WEBHOOK_SECRET">;
-
-function configured(env: StripeEnv): { key: string; live: boolean } {
-  const key = env.STRIPE_SECRET_KEY;
-  if (!key || !["test", "live"].includes(env.STRIPE_MODE ?? "") ||
-      !new RegExp(`^(sk|rk)_${env.STRIPE_MODE}_`).test(key) || !env.STRIPE_WEBHOOK_SECRET?.startsWith("whsec_")) {
-    throw new ApiError(503, "stripe_unavailable", "Stripe billing is not configured for this environment");
-  }
-  return { key, live: env.STRIPE_MODE === "live" };
-}
-
-export function creditPrice(amountUsd: unknown): { creditMicros: number; totalCents: number; feeCents: number } {
-  if (typeof amountUsd !== "number" || !Number.isFinite(amountUsd) || amountUsd < 5 || amountUsd > 1000 ||
-      Math.abs(amountUsd * 100 - Math.round(amountUsd * 100)) > 1e-8) {
-    throw new ApiError(400, "invalid_request", "Credit purchases must be $5–$1,000 in whole cents");
-  }
-  const cents = Math.round(amountUsd * 100);
-  const feeCents = Math.round(cents * 550 / 10_000);
-  return { creditMicros: cents * 10_000, totalCents: cents + feeCents, feeCents };
-}
-
-async function stripeRequest(env: StripeEnv, path: string, body?: URLSearchParams, idempotencyKey?: string): Promise<StripeObject> {
-  const { key } = configured(env);
-  // Never include Stripe's response body in an error: it can contain customer/card data.
-  try {
-    const response = await fetch(`https://api.stripe.com/v1/${path}`, {
-      method: body ? "POST" : "GET",
-      headers: {
-        Authorization: `Bearer ${key}`,
-        "Stripe-Version": STRIPE_VERSION,
-        ...(body ? { "Content-Type": "application/x-www-form-urlencoded" } : {}),
-        ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}),
-      },
-      body,
-      redirect: "manual",
-      signal: AbortSignal.timeout(20_000),
-    });
-    if (!response.ok) throw new Error("Stripe request failed");
-    const value: unknown = await response.json();
-    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid Stripe response");
-    return value;
-  } catch {
-    throw new ApiError(502, "stripe_unavailable", "Stripe request failed; retry later");
-  }
-}
-
-export async function createStripeCheckout(env: Env, request: Request): Promise<StripeObject> {
-  const auth = await authenticateRequest(env, request);
-  assertTenantScope(auth, "billing:write", { disallowOAuth: true });
-  const { live } = configured(env);
-  let body: { amountUsd?: unknown; requestId?: unknown };
-  try {
-    const value: unknown = await request.json();
-    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("invalid shape");
-    body = value;
-  } catch {
-    throw new ApiError(400, "invalid_request", "Expected a JSON object");
-  }
-  const { creditMicros, totalCents, feeCents } = creditPrice(body.amountUsd);
-  const requestId = body.requestId ?? crypto.randomUUID();
-  if (typeof requestId !== "string" || !UUID.test(requestId)) {
-    throw new ApiError(400, "invalid_request", "requestId must be a UUID");
-  }
+function billingUrl(env: Env, request: Request) {
   let page: URL;
   try { page = new URL(env.STRIPE_BILLING_URL ?? new URL("/console/billing", env.VOICE_PUBLIC_URL ?? request.url)); }
   catch { throw new ApiError(503, "stripe_unavailable", "The billing return URL is invalid"); }
@@ -76,19 +16,44 @@ export async function createStripeCheckout(env: Env, request: Request): Promise<
       !(page.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(page.hostname)))) {
     throw new ApiError(503, "stripe_unavailable", "The billing return URL must use HTTPS");
   }
+  return page;
+}
+
+export async function createStripeCheckout(env: Env, request: Request): Promise<StripeObject> {
+  const auth = await authenticateRequest(env, request);
+  assertTenantScope(auth, "billing:write", { disallowOAuth: true });
+  const body = await readBillingObject(request);
+  const { creditMicros, totalCents, feeCents } = creditPrice(body.amountUsd);
+  const requestId = body.requestId ?? crypto.randomUUID();
+  if (typeof requestId !== "string" || !UUID.test(requestId)) {
+    throw new ApiError(400, "invalid_request", "requestId must be a UUID");
+  }
+  if (body.saveCard !== undefined && body.saveCard !== true) invalidBillingInput("`saveCard` must be true.");
+  if (body.saveCard) await requireCardAccess(env, request, auth, true);
+  const { live } = configured(env);
+  let customer: string | undefined;
+  if (body.saveCard) {
+    customer = await ensureCustomer(env, auth.tenantId, live);
+  }
+  const page = billingUrl(env, request);
   // MONEY: persist the request identity before external I/O. Retries reuse Stripe's key and exact parameters.
   const order = await getTenantStub(env, auth.tenantId).prepareStripeCheckout({
-    requestId, creditMicros, live, billingUrl: page.toString(),
+    requestId, creditMicros, live, billingUrl: page.toString(), saveCard: body.saveCard === true,
   });
   const success = new URL(order.billingUrl);
   success.searchParams.set("checkout", "success");
+  if (customer) {
+    success.hash = "";
+    success.searchParams.delete("session");
+    success.searchParams.set("card", "saved");
+  }
   const cancel = new URL(order.billingUrl);
   cancel.searchParams.set("checkout", "cancelled");
   const params = new URLSearchParams({
     mode: "payment",
     "payment_method_types[0]": "card",
     client_reference_id: order.orderId,
-    success_url: success.toString(),
+    success_url: customer ? `${success}&session={CHECKOUT_SESSION_ID}` : success.toString(),
     cancel_url: cancel.toString(),
     "line_items[0][price_data][currency]": "usd",
     "line_items[0][price_data][product_data][name]": "camelRun credit",
@@ -99,18 +64,20 @@ export async function createStripeCheckout(env: Env, request: Request): Promise<
     "line_items[1][price_data][unit_amount]": String(feeCents),
     "line_items[1][quantity]": "1",
   });
-  const metadata = { purpose: PURPOSE, credit: String(creditMicros), order: order.orderId, tenant: auth.tenantId };
+  if (customer) {
+    params.set("customer", customer);
+    params.set("payment_intent_data[setup_future_usage]", "off_session");
+  }
+  const metadata = { ...(customer ? { save_card: "1" } : {}), purpose: PURPOSE, credit: String(creditMicros), order: order.orderId, tenant: auth.tenantId };
   for (const [key, value] of Object.entries(metadata)) {
     params.set(`metadata[${key}]`, value);
     params.set(`payment_intent_data[metadata][${key}]`, value);
   }
   const session = await stripeRequest(env, "checkout/sessions", params, `camelrun:checkout:${order.orderId}`);
-  let checkoutUrl: URL | undefined;
-  try { if (typeof session.url === "string") checkoutUrl = new URL(session.url); } catch { /* Rejected below. */ }
   if (session.livemode !== live || session.mode !== "payment" || session.currency !== "usd" ||
       session.amount_total !== totalCents || session.client_reference_id !== order.orderId ||
-      session.metadata?.order !== order.orderId || checkoutUrl?.origin !== "https://checkout.stripe.com" ||
-      checkoutUrl.username || checkoutUrl.password) {
+      session.metadata?.order !== order.orderId || (customer && (session.customer !== customer || session.metadata.save_card !== "1")) ||
+      !validCheckoutUrl(session.url)) {
     throw new ApiError(502, "stripe_unavailable", "Unexpected Stripe Checkout response");
   }
   return { url: session.url, amountUsd: creditMicros / 1e6, feeUsd: feeCents / 100, totalUsd: totalCents / 100 };
@@ -156,9 +123,9 @@ function purchase(object: StripeObject, live: boolean): { tenant: string; credit
   return { tenant: metadata.tenant, creditMicros: price.creditMicros, totalCents: price.totalCents };
 }
 
-async function paymentIntent(env: Env, value: unknown): Promise<StripeObject> {
+async function paymentIntent(env: Env, value: unknown, expandCard: boolean): Promise<StripeObject> {
   const id = stripeId(value, "pi");
-  const object = await stripeRequest(env, `payment_intents/${encodeURIComponent(id)}`);
+  const object = await stripeRequest(env, `payment_intents/${encodeURIComponent(id)}${expandCard ? "?expand[]=payment_method" : ""}`);
   if (object.id !== id) throw new ApiError(502, "invalid_stripe_event", "Stripe payment lookup mismatch");
   return object;
 }
@@ -179,6 +146,10 @@ export async function handleStripeWebhook(env: Env, request: Request): Promise<{
   } catch { throw new ApiError(400, "invalid_stripe_event", "Invalid Stripe JSON"); }
   if (event.livemode !== live) throw new ApiError(400, "stripe_mode_mismatch", "Stripe event mode mismatch");
   const object: StripeObject = event.data?.object ?? {};
+  if (event.type === "checkout.session.completed" && object.mode === "setup" && object.metadata?.purpose === "agent-runtime-card") {
+    if (env.STRIPE_AUTO_TOP_UP === "on") await recordCard(env, object.metadata.tenant, object.id, "setup");
+    return { received: true };
+  }
   if (["checkout.session.completed", "checkout.session.async_payment_succeeded", "payment_intent.succeeded"].includes(event.type)) {
     const info = purchase(object, live);
     if (!info) return { received: true };
@@ -190,23 +161,54 @@ export async function handleStripeWebhook(env: Env, request: Request): Promise<{
     }
     const intent = stripeId(checkout ? object.payment_intent : object.id, "pi");
     // MONEY: both paid event types use the same durable ref; retries cannot add the credit twice.
-    await getTenantStub(env, info.tenant).addCredits({ amountUsd: info.creditMicros / 1e6, refId: `stripe:${intent}`, kind: "topup" });
-  } else if (event.type === "charge.refunded" || event.type === "charge.dispute.closed" || event.type === "refund.updated") {
+    await getTenantStub(env, info.tenant).addCredits({ amountUsd: info.creditMicros / 1e6, refId: `stripe:${intent}`, kind: "topup",
+      ...(object.metadata.save_card === "1" && { savedCardOrder: object.metadata.order }),
+      ...(object.metadata.source === "auto_top_up" && { note: "Auto top-up", autoTopUpAttemptId: object.metadata.order,
+        autoTopUpCustomerId: stripeId(object.customer, "cus"), autoTopUpLive: live }) });
+    if (env.STRIPE_AUTO_TOP_UP === "on" && event.type === "checkout.session.completed" && object.metadata.save_card === "1") {
+      await recordCard(env, info.tenant, object.id, "payment");
+    }
+  } else if (event.type === "charge.dispute.created" || event.type === "charge.refunded" || event.type === "charge.dispute.closed" || event.type === "refund.updated") {
     if (event.type === "charge.dispute.closed" && object.status !== "lost") return { received: true };
     if (event.type === "refund.updated" && object.status !== "succeeded") return { received: true };
-    const intent = await paymentIntent(env, object.payment_intent);
+    const dispute = event.type.startsWith("charge.dispute.");
+    // If Stripe cannot expand the card, identify the purchase from the unexpanded intent.
+    const intent = dispute ? await paymentIntent(env, object.payment_intent, true)
+      .catch(() => paymentIntent(env, object.payment_intent, false)) : await paymentIntent(env, object.payment_intent, false);
     const info = purchase(intent, live);
     if (!info) return { received: true };
     if (intent.currency !== "usd" || intent.amount !== info.totalCents || intent.amount_received !== info.totalCents || intent.status !== "succeeded") {
       throw new ApiError(502, "invalid_stripe_event", "Stripe reversal payment does not match the purchase");
     }
     const tenant = getTenantStub(env, info.tenant);
+    let fingerprint = dispute ? intent.payment_method?.card?.fingerprint ?? object.charge?.payment_method_details?.card?.fingerprint : undefined;
+    let fingerprintError: unknown;
+    if (dispute && !fingerprint && object.charge) {
+      try {
+        const chargeId = stripeId(object.charge, "ch");
+        const charge = await stripeRequest(env, `charges/${chargeId}`);
+        if (charge.id !== chargeId || stripeId(charge.payment_intent, "pi") !== intent.id || !charge.payment_method_details?.card?.fingerprint) {
+          throw new ApiError(502, "invalid_stripe_event", "Stripe reversal payment does not match the purchase");
+        }
+        fingerprint = charge.payment_method_details.card.fingerprint;
+      } catch (error) {
+        // Stop on this delivery even when Stripe must retry the fingerprint lookup.
+        fingerprintError = error;
+      }
+    }
+    if (dispute && !fingerprint && !fingerprintError) fingerprintError = new ApiError(502, "stripe_unavailable", "Stripe request failed; retry later");
+    if (event.type === "charge.dispute.created") {
+      await tenant.stripeDisputeCreated(stripeId(object.id, "dp"), live, fingerprint).catch(error => billingRpcError(error, "stripeDisputeCreated"));
+      if (fingerprintError) throw fingerprintError;
+      return { received: true };
+    }
     const reverse = async (item: StripeObject, kind: "refund" | "dispute") => {
       if (item.currency !== "usd" || (item.livemode !== undefined && item.livemode !== live) || !Number.isSafeInteger(item.amount) || item.amount <= 0 || item.amount > info.totalCents) {
         throw new ApiError(502, "invalid_stripe_event", "Stripe reversal amount is invalid");
       }
       await tenant.reverseStripeCredit({
-        paymentIntent: stripeId(intent.id, "pi"), refId: `stripe:${kind}:${stripeId(item.id, kind === "refund" ? "re" : "dp")}`,
+        live, fingerprint, paymentIntent: stripeId(intent.id, "pi"), refId: `stripe:${kind}:${stripeId(item.id, kind === "refund" ? "re" : "dp")}`,
+        ...(intent.metadata.source === "auto_top_up" && { autoTopUpAttemptId: intent.metadata.order }),
         creditMicros: info.creditMicros, totalCents: info.totalCents, amountCents: item.amount,
       });
     };
@@ -230,7 +232,170 @@ export async function handleStripeWebhook(env: Env, request: Request): Promise<{
       } while (cursor);
     } else {
       await reverse(object, event.type === "refund.updated" ? "refund" : "dispute");
+      if (fingerprintError) throw fingerprintError;
     }
   }
   return { received: true };
+}
+async function writeAuth(env: Env, request: Request) {
+  const auth = await authenticateRequest(env, request);
+  assertTenantScope(auth, "billing:write", { disallowOAuth: true });
+  return auth;
+}
+
+async function actorFor(env: Env, request: Request, auth: AuthContext): Promise<{ actor: BillingActor; lookupUnavailable: boolean }> {
+  const credentials = await parseRequestCredentials(env, request);
+  if (auth.kind !== "tenant" || credentials.kind !== "tenant") throw billingError("console_required");
+  const consoleKey = await getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).isConsoleSessionToken(credentials)
+    .catch(() => undefined);
+  const keyId = auth.keyId!;
+  if (consoleKey) return { actor: { kind: "console", keyId, keyPrefix: "" }, lookupUnavailable: false };
+  const key = (await getTenantStub(env, auth.tenantId).listApiKeys()).find(k => k.id === keyId);
+  if (!key) throw new ApiError(401, "unauthorized", "Invalid API key");
+  return { actor: { kind: "api_key", keyId, keyPrefix: key.prefix }, lookupUnavailable: consoleKey === undefined };
+}
+
+async function requireCardAccess(env: Env, request: Request, auth: AuthContext, consoleOnly: boolean) {
+  const controls = await readBillingControls(env, auth.tenantId, false);
+  if (env.STRIPE_AUTO_TOP_UP !== "on" || !controls?.autoTopUp.available) throw billingError("auto_top_up_unavailable");
+  if (consoleOnly) {
+    const { actor, lookupUnavailable } = await actorFor(env, request, auth);
+    if (actor.kind !== "console") throw billingError(lookupUnavailable ? "billing_settings_unavailable" : "console_required");
+    return actor;
+  }
+}
+
+type CustomerReservation = Awaited<ReturnType<TenantDO["prepareStripeCustomer"]>>;
+async function ensureCustomer(env: Env, tenantId: string, live: boolean, reservation?: CustomerReservation) {
+  const tenant = getTenantStub(env, tenantId);
+  let row = reservation ?? await tenant.prepareStripeCustomer({ live }).catch(error => billingRpcError(error, "prepareStripeCustomer"));
+  if (row.customerId && row.checkMissing) {
+    const customer = await stripeRequest(env, `customers/${row.customerId}`, undefined, undefined, true);
+    if (customer.code === "resource_missing" || (customer.id === row.customerId && customer.deleted === true)) {
+      row = await tenant.prepareStripeCustomer({ live, missingCustomerId: row.customerId });
+    } else if (customer.id !== row.customerId) {
+      throw new ApiError(502, "stripe_unavailable", "Unexpected Stripe customer response.");
+    }
+  }
+  if (row.customerId) return row.customerId;
+  const params = new URLSearchParams({ "metadata[tenant]": tenantId, "metadata[purpose]": PURPOSE });
+  const customer = await stripeRequest(env, "customers", params, row.createKey);
+  if (!/^cus_[A-Za-z0-9]+$/.test(customer.id ?? "") || (customer.livemode !== undefined && customer.livemode !== live)) {
+    throw new ApiError(502, "stripe_unavailable", "Unexpected Stripe customer response.");
+  }
+  return tenant.recordStripeCustomer({ live, createKey: row.createKey!, customerId: customer.id });
+}
+
+async function readBillingObject(request: Request) {
+  return objectInput(await request.json().catch(() => invalidBillingInput("Expected a JSON object.")));
+}
+
+export async function patchBilling(env: Env, request: Request) {
+  const auth = await writeAuth(env, request);
+  const patch = billingPatch(await readBillingObject(request));
+  await readBillingControls(env, auth.tenantId, false);
+  if (patch.autoTopUp?.enabled && env.STRIPE_AUTO_TOP_UP !== "on") throw billingError("auto_top_up_unavailable");
+  const { actor, lookupUnavailable } = await actorFor(env, request, auth);
+  const result = await getTenantStub(env, auth.tenantId).updateBillingControls({ ...patch, actor })
+    .catch(error => billingRpcError(error, "updateBillingControls"));
+  if (!result.ok && result.code === "console_required" && lookupUnavailable) throw billingError("billing_settings_unavailable");
+  if (result.ok) return Response.json(result.controls);
+  return Response.json({ error: { code: result.code, message: result.message }, effect: result.effect }, { status: result.status });
+}
+
+function confirmationResponse(result: { code: string; message: string; effect: unknown; status: number }) {
+  return Response.json({ error: { code: result.code, message: result.message }, effect: result.effect }, { status: result.status });
+}
+
+export async function createCardSetup(env: Env, request: Request) {
+  const auth = await writeAuth(env, request);
+  const actor = await requireCardAccess(env, request, auth, true);
+  const body = await readBillingObject(request);
+  const confirm = validateConfirm(body.confirm);
+  const autoTopUp = body.autoTopUp === undefined ? undefined : objectInput(body.autoTopUp);
+  if (autoTopUp && (autoTopUp.thresholdUsd === undefined || autoTopUp.amountUsd === undefined || autoTopUp.enabled !== undefined)) {
+    invalidBillingInput("Auto top-up needs `thresholdUsd` and `amountUsd`.");
+  }
+  const settings = autoTopUp && billingPatch({ autoTopUp }).autoTopUp;
+  const page = billingUrl(env, request);
+  const { live } = configured(env), tenant = getTenantStub(env, auth.tenantId);
+  const checked = await tenant.prepareStripeCardSetupCustomer({ ...settings, confirm, live })
+    .catch(error => billingRpcError(error, "prepareStripeCardSetupCustomer"));
+  if (!checked.ok) return confirmationResponse(checked);
+  const customer = await ensureCustomer(env, auth.tenantId, live, checked.reservation);
+  const prepared = await tenant.prepareConfirmedStripeCardSetup({ ...settings, confirm, actor: actor!, live, customerId: customer })
+    .catch(error => billingRpcError(error, "prepareConfirmedStripeCardSetup"));
+  if (!prepared.ok) return confirmationResponse(prepared);
+  const order = prepared.order;
+  page.hash = "";
+  const join = page.search ? "&" : "?";
+  const params = new URLSearchParams({ mode: "setup", customer, currency: "usd", "payment_method_types[0]": "card",
+    client_reference_id: order, success_url: `${page}${join}card=saved&session={CHECKOUT_SESSION_ID}`, cancel_url: `${page}${join}card=cancelled` });
+  for (const [key, value] of Object.entries({ purpose: "agent-runtime-card", order, tenant: auth.tenantId })) {
+    params.set(`metadata[${key}]`, value);
+    params.set(`setup_intent_data[metadata][${key}]`, value);
+  }
+  const session = await stripeRequest(env, "checkout/sessions", params, `camelrun:card-setup:${order}`);
+  if (!validCheckoutUrl(session.url) || session.mode !== "setup" || session.livemode !== live ||
+      session.client_reference_id !== order || session.metadata?.order !== order || session.customer !== customer) {
+    throw new ApiError(502, "stripe_unavailable", "Unexpected Stripe Checkout response");
+  }
+  return Response.json({ url: session.url as string });
+}
+
+function validCheckoutUrl(url: unknown) {
+  try {
+    const checkout = new URL(typeof url === "string" ? url : "");
+    return checkout.origin === "https://checkout.stripe.com" && !checkout.username && !checkout.password;
+  } catch { return false; }
+}
+
+async function detach(env: Env, id: string | undefined) {
+  if (id) await stripeRequest(env, `payment_methods/${encodeURIComponent(id)}/detach`, new URLSearchParams(), `camelrun:detach:${id}`)
+    .catch(() => console.warn({ event: "stripe_card_detach_failed", paymentMethodId: id }));
+}
+
+async function recordCard(env: Env, tenantId: string, id: unknown, mode?: string) {
+  if (typeof id !== "string" || !/^cs_[A-Za-z0-9_]+$/.test(id)) throw billingError("card_session_not_found");
+  const tenant = getTenantStub(env, tenantId);
+  const sync = mode === undefined;
+  if (await tenant.hasSavedStripeSession(id, sync).catch(error => billingRpcError(error, "hasSavedStripeSession"))) return tenant.getBillingControls();
+  const expand = new URLSearchParams();
+  if (mode !== "payment") expand.append("expand[]", "setup_intent.payment_method");
+  if (mode !== "setup") expand.append("expand[]", "payment_intent.payment_method");
+  const s = await stripeRequest(env, `checkout/sessions/${id}?${expand}`, undefined, undefined, true);
+  const live = configured(env).live, m = s.metadata;
+  const setup = s.mode === "setup" && m?.purpose === "agent-runtime-card";
+  const payment = s.mode === "payment" && m?.purpose === PURPOSE && m.save_card === "1";
+  if (s.id !== id || s.livemode !== live || (!setup && !payment) || m.tenant !== tenantId ||
+      !UUID.test(m.order) || s.client_reference_id !== m.order || typeof s.customer !== "string") throw billingError("card_session_not_found");
+  if (s.status !== "complete" || (payment && s.payment_status !== "paid")) throw billingError("card_session_incomplete");
+  const pm = (setup ? s.setup_intent : s.payment_intent)?.payment_method;
+  if (pm?.type !== "card" || !/^pm_[A-Za-z0-9]+$/.test(pm.id ?? "") || (pm.customer && pm.customer !== s.customer) ||
+      !pm.card || typeof pm.card.brand !== "string" || !/^\d{4}$/.test(pm.card.last4) || !Number.isInteger(pm.card.exp_month) ||
+      !Number.isInteger(pm.card.exp_year) || typeof pm.card.fingerprint !== "string" || !pm.card.fingerprint) throw billingError("card_session_incomplete");
+  const result = await tenant.saveStripeCard({ live, order: m.order, sessionId: id, customerId: s.customer,
+    paymentMethodId: pm.id, fingerprint: pm.card.fingerprint, brand: pm.card.brand, last4: pm.card.last4, expMonth: pm.card.exp_month, expYear: pm.card.exp_year,
+    email: s.customer_details?.email ?? null, ...(setup ? { source: "setup" } : { source: "checkout", paymentIntentId: stripeId(s.payment_intent, "pi") }) });
+  await detach(env, result.detachPaymentMethodId);
+  if (result.cardDisputed && sync) throw billingError("card_disputed");
+  return result.controls;
+}
+
+export async function syncCard(env: Env, request: Request) {
+  const auth = await writeAuth(env, request);
+  await requireCardAccess(env, request, auth, false);
+  const body = await readBillingObject(request);
+  if (typeof body.session !== "string" || !/^cs_[A-Za-z0-9_]+$/.test(body.session)) invalidBillingInput("`session` must be a Stripe Checkout session id.");
+  return recordCard(env, auth.tenantId, body.session);
+}
+
+export async function removeCard(env: Env, request: Request) {
+  const auth = await writeAuth(env, request);
+  await readBillingControls(env, auth.tenantId, false);
+  const { actor } = await actorFor(env, request, auth);
+  const result = await getTenantStub(env, auth.tenantId).removeStripeCard({ live: env.STRIPE_MODE === "live", actor })
+    .catch(error => billingRpcError(error, "removeStripeCard"));
+  await detach(env, result.detachPaymentMethodId);
+  return result.controls;
 }

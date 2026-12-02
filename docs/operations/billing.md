@@ -68,6 +68,92 @@ The v1 route is retired. Register the v2 URL before enabling purchases in the
 production console. Deployment, secret provisioning and Stripe account changes
 are operator actions.
 
+### v2 auto top-up and self-serve cap
+
+A prepaid account can set a whole-dollar monthly cap from $1 to $10,000. A signed-in person must confirm a raise.
+A billing:write API key can lower the cap. A lower that stops work now or within a day at the recent rate needs
+confirmation too. An operator manages cap removal, higher caps, internal accounts and reserve tenants.
+
+A person can save a card in Stripe Checkout, either on its own or with a credit purchase. When enabled, auto top-up
+buys $5–$1,000 of credit if the balance falls below the $1–$1,000 threshold. The total includes the same 5.5% fee
+as a manual purchase. Stripe receives the cardholder's email for the receipt.
+In a calendar month (UTC), auto top-up adds at most your monthly cap in credit, plus the 5.5% fee on each top-up. It charges only while the cap leaves spend room that your credit doesn't cover.
+Each open attempt reserves its credit in the UTC month it was created. With `D = cap − month-to-date spend − balance`,
+the remaining count is the smaller of `ceil(D / amount)` and the number of whole top-ups that still fit in the monthly cap.
+It is zero once spend reaches the cap. A capped account under its threshold checks again at 00:00 UTC on the first of the month.
+An active run keeps its starting credit clamp (V2-L25).
+
+When one purchase leaves the balance below the threshold, the next purchase can start as soon as the credit lands.
+Before a settings change or card replacement starts that chain, the confirmation shows `effect.chargesNow: { topUps, chargeUsd }`.
+The count is the smaller of `ceil((threshold − balance) / amount)` and the remaining count above.
+Both `chargeUsd` and `effect.chargesNowUsd` include the fees on every purchase.
+Each paid card-saving Checkout holds new automatic charges and confirmations until its credit lands, for up to one hour.
+A replacement clears a card pause after the last outstanding purchase is credited or its hold expires.
+
+| Result | What happens |
+| --- | --- |
+| Paid | The alarm or signed webhook credits the account once by `stripe:<pi>`. |
+| Processing or awaiting capture | Poll the same PaymentIntent every five minutes. At 23 hours, pause for review and alert ops once. Polling continues and settlement clears the review pause. |
+| Network failure, 429 or 5xx | Back off at 30 seconds, 2, 10 and 30 minutes, then hourly. While still eligible and under 22 hours old, retry with the same key. After that, list the customer's PaymentIntents and adopt a matching order. An empty list keeps the attempt open until a lookup at least 23 hours after creation and 30 minutes after the last create request also finds nothing. Then close it as `not_created`. A failed lookup at that deadline pauses it for review. |
+| Processing error | Confirm the same intent after 1 and 10 minutes. A further failure pauses automatic purchases. |
+| Decline or insufficient funds | Pause with `card_declined` or `insufficient_funds`. The cardholder can resume or replace the card. |
+| Authentication required | Pause with `authentication_required`. Confirm the card with a Stripe-hosted credit purchase that saves it again. |
+| Expired card or missing payment method/customer | Pause with `card_expired` or `card_missing`. Replace the card. |
+| Operator removes the cap | Set `no_cap` if no pause exists. Restoring a positive cap clears only `no_cap`. |
+| Automatic purchase refunded | Turn off on the first verified refund, even if the credit has yet to arrive. Stripe retries the debit after the receipt lands. |
+| Purchase disputed | The first opened or lost event forgets the saved card and turns off auto top-up. A lost close reverses the purchase once. If Stripe cannot identify the fingerprint, charging stays blocked and Stripe retries. Redelivery removes a replacement with the disputed fingerprint. Saving the disputed fingerprint again returns `409 card_disputed` on sync. The webhook acknowledges the refused save and the new payment method is detached. Use a different card or email support@camelai.com. |
+
+For `needs_review`, find the tenant and attempt in `auto_top_up_reconcile_required` or `ops.auto_top_up_paused`.
+Inspect the customer, order metadata and amount in Stripe. Send
+`POST /v2/admin/ops/auto-top-up/resolve` with admin credentials, your identity in `X-Ops-Viewer`, and
+`{ tenantId, attemptId, reason }`. The resolver retrieves a known PaymentIntent or lists the customer's intents
+and matches the order. Use the result to decide when to retry.
+
+| Stripe result | Operator resolution |
+| --- | --- |
+| Succeeded | Credit once by `stripe:<pi>`. |
+| Processing | `409 auto_top_up_attempt_processing`. Resolve again after the payment finishes. |
+| Awaiting capture | Cancel the intent and close the attempt after Stripe confirms cancellation. |
+| Payment method required with a recorded decline | Close as failed, apply the same card pause as a live decline, and cancel the intent best effort. |
+| Requires a payment method without a decline, confirmation or action | Cancel in Stripe. Only a confirmed `canceled` result closes the attempt as failed. A cancellation error returns 502 and keeps the review open. |
+| Already canceled | Close the attempt as failed. |
+| Empty lookup | Until both deadlines pass (creation + 23 hours and last create request + 30 minutes), `409 auto_top_up_attempt_too_new` gives the UTC retry time. At or after that time, a complete empty lookup closes the attempt as cancelled with `not_created`. |
+
+Resolution clears the review pause, applies any decline pause and records the outcome, actor and reason in `ops_audit` under
+`auto_top_up_resolve`. Retry after a Stripe error. Never insert a manual credit to resolve a review.
+Both tenant events require explicit
+webhook subscriptions. Failure email follows once v2 has an email sender.
+
+#### Turning on auto top-up: checklist for a person with the Stripe account
+
+1. Give the restricted key Customers (write), Checkout Sessions (write), SetupIntents (read), PaymentIntents (write),
+   PaymentMethods (write, for detach) and Charges (read, to recover the disputed card fingerprint when the payment method is missing).
+2. Subscribe the webhook endpoint to `charge.dispute.created`, keeping the six events listed above. Optionally subscribe
+   to `payment_method.automatically_updated`.
+3. In test mode, set `STRIPE_AUTO_TOP_UP=on` on a test Worker and verify each Stripe test card.
+   - `4242 4242 4242 4242` saves. One automatic purchase charges once, credits once and Stripe emails a receipt.
+   - `4000 0025 0000 3155` completes 3D Secure when saved. A later off-session top-up succeeds.
+   - `4000 0000 0000 0341` saves, then declines an automatic purchase. Check for `card_declined`. Replacing it with 4242 resumes purchases.
+   - `4000 0027 6000 3184` requires authentication on each charge. Check for `authentication_required`. Confirm card pays on Stripe and resumes auto top-up.
+   - Refund one automatic charge in the Dashboard. Verify that auto top-up turns off and the ledger has one credit and one reversal.
+4. Locate PaymentIntents write access for the restricted key in the Stripe Dashboard. For the **immediate emergency stop**,
+   remove write access and keep read access for reconciliation.
+   Stripe rejects new automatic charges and confirmations as API errors. The attempts back off and unresolved errors go to review.
+   Payments Stripe accepted before the stop can still be credited.
+5. Only after those checks, set `STRIPE_AUTO_TOP_UP=on` in production with the live key and webhook configured.
+6. Before rolling back an enabled Worker, remove PaymentIntents write from the restricted key. After rolling forward,
+   replay the rollback window's `charge.refunded` and `charge.dispute.*` events before restoring PaymentIntents write.
+
+#### Rollback after enabling auto top-up
+
+First remove PaymentIntents write from the restricted key. The old Worker lacks `PATCH /v2/billing`, and a TenantDO
+can run its previous code and gate for up to 24 hours. The old Worker acknowledges `charge.dispute.created` without
+stopping the card. An older billing object can also record a refund or lost dispute without stopping auto top-up.
+After rolling forward, replay the window's `charge.refunded` and `charge.dispute.*` events from the Stripe Dashboard.
+Verify delivery before restoring PaymentIntents write. Each alarm checks the latest successful automatic purchase for a recorded reversal.
+Once the account has handled that reversal, later alarms honor a customer's decision to re-enable auto top-up with an eligible card.
+Previously accepted payments can still settle.
+
 ## v2 funding: prepaid and internal billing
 
 Every v2 tenant has a billing mode in its `TenantDO` (`tenant_profile.billing_mode`):

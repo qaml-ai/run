@@ -1,3 +1,4 @@
+import { billingRpcError, readBillingControls } from "./billing-controls.ts";
 import type { Hono } from "hono";
 import { isMockModel } from "./lib/runtime-env.ts";
 import { useCloudflareCamelfsBackend } from "./camelfs.ts";
@@ -1766,13 +1767,14 @@ export async function buildAccountDetail(
       ]);
   const abuse = live ? await getTenantStub(env, tenantId).getAbuseStatus() : null;
   // Older TenantDO code (a deferred update) lacks these: show the account without them.
-  const [funding, audit, browserSessions] = live
+  const [funding, audit, browserSessions, controls] = live
     ? await Promise.all([
         Promise.resolve().then(() => getTenantStub(env, tenantId).getFundingHeadroom({})).catch(() => null),
         Promise.resolve().then(() => getTenantStub(env, tenantId).listOpsAudit(100)).catch(() => []),
         Promise.resolve().then(() => getTenantStub(env, tenantId).openBrowserSessions()).catch(() => null),
+        readBillingControls(env, tenantId, true).catch(() => null),
       ])
-    : [null, [], null];
+    : [null, [], null, undefined];
   let accountTenant: OpsHistoryTenant | undefined;
   if (live) {
     reg ??= historical?.reg ?? {
@@ -1945,6 +1947,7 @@ export async function buildAccountDetail(
       ...(abuse ? { abuse } : {}),
       ...(funding ? { funding } : {}),
     },
+    ...(controls && { autoTopUp: controls.autoTopUp }),
     audit: audit.map((a) => ({ at: new Date(a.at).toISOString(), actor: a.actor, action: a.action, field: a.field, old_value: a.oldValue, new_value: a.newValue, reason: a.reason })),
     usage: {
       responses,
@@ -2257,6 +2260,21 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     const tenant = getTenantStub(c.env, tenantId);
     if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
     return c.json({ tenantId, pendingCosts: await tenant.listPendingCosts() }, 200, { "Cache-Control": "no-store" });
+  });
+
+  app.post("/v2/admin/ops/auto-top-up/resolve", async (c) => {
+    requireAdmin(c.env, c.req.raw);
+    const body = await c.req.json().catch(() => ({})) as { tenantId?: unknown; attemptId?: unknown; reason?: unknown };
+    const tenantId = operatorTenantId(body?.tenantId);
+    if (typeof body.attemptId !== "string" || !body.attemptId.trim()) throw new ApiError(400, "invalid_request", "Give an auto top-up attempt ID.");
+    if (typeof body.reason !== "string" || !body.reason.trim()) throw new ApiError(400, "invalid_request", "Give a reason");
+    const actor = c.req.header("x-ops-viewer")?.trim();
+    if (!actor) throw new ApiError(400, "invalid_request", "Supply X-Ops-Viewer.");
+    const tenant = getTenantStub(c.env, tenantId);
+    if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
+    const result = await tenant.resolveAutoTopUpAttempt({ attemptId: body.attemptId.trim(), actor, reason: body.reason.trim() })
+      .catch(error => billingRpcError(error, "resolveAutoTopUpAttempt"));
+    return c.json({ ok: true, tenantId, result }, 200, { "Cache-Control": "no-store" });
   });
 
   app.post("/v2/admin/ops/account/pending-cost", async (c) => {
@@ -2619,6 +2637,7 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
       tier?: unknown;
       monthlyCapUsd?: unknown;
       hardMonthlyCap?: unknown;
+      autoTopUp?: unknown;
       billingMode?: unknown;
       concurrencyLimit?: unknown;
       rateLimitRpm?: unknown;
@@ -2632,6 +2651,8 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     if (!tenantId || !/^[A-Za-z0-9_.:@-]{1,200}$/.test(tenantId)) {
       throw new ApiError(400, "invalid_request", "`tenantId` is required");
     }
+    if (body.autoTopUp !== undefined && body.autoTopUp !== false) throw new ApiError(400, "invalid_request", "autoTopUp must be false.");
+    if (body.autoTopUp === false) await readBillingControls(c.env, tenantId, false);
     const monthlyCapUsd = body.monthlyCapUsd !== undefined ? Number(body.monthlyCapUsd) : undefined;
     if (monthlyCapUsd !== undefined && (!Number.isFinite(monthlyCapUsd) || monthlyCapUsd < 0)) {
       throw new ApiError(400, "invalid_request", "`monthlyCapUsd` must be 0 or greater");
@@ -2687,6 +2708,7 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     }
 
     const updated = await tenant.updateTenantLimits({
+      autoTopUp: body.autoTopUp,
       tier: typeof body.tier === "string" ? body.tier : undefined,
       monthlyCapUsd,
       concurrencyLimit,

@@ -774,7 +774,9 @@ test("Hosted MCP and REST agree on billing and resolve the configured default fo
   const ctx = objectState(t).ctx as unknown as ExecutionContext;
   const rest = await app.fetch(new Request("https://test/v2/billing", { headers }), env, ctx);
   assert.equal(rest.status, 200);
-  const summary = await rest.json();
+  const summary = await rest.json() as Record<string, unknown>;
+  assert.ok(summary.monthlyCapControl);
+  assert.ok(summary.autoTopUp);
   const callTool = async (name: string, args: Record<string, unknown>) => {
     const mcp = await app.fetch(new Request("https://test/v2/mcp", {
       method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
@@ -1253,7 +1255,7 @@ test("paid tools use their owning run's funding and direct tools require cash", 
   for (const run of ["luna", "byok"]) {
     state.db.prepare(`INSERT INTO browser_sessions
       (id, provider, engine, remote_id, status, run_id, emulation_json, idle_ms, created_at, acquired_at, last_used_at)
-      VALUES (?, 'cloudflare', 'chromium', ?, 'open', ?, '{}', 1000, ?4, ?4, ?4)`).run(run, run, run, openedAt);
+      VALUES (?, 'cloudflare', 'chromium', ?, 'open', ?, '{}', 1000, ?, ?, ?)`).run(run, run, run, openedAt, openedAt, openedAt);
   }
   const before = await tenant.getBillingSummary();
   await manager.reap();
@@ -1266,7 +1268,7 @@ test("paid tools use their owning run's funding and direct tools require cash", 
   // A session that captured $0.12 at open is billed at it: one hour, $0.12.
   state.db.prepare(`INSERT INTO browser_sessions
     (id, provider, engine, remote_id, status, run_id, emulation_json, idle_ms, created_at, acquired_at, last_used_at, usd_per_hour)
-    VALUES ('luna-new', 'cloudflare', 'chromium', 'luna-new', 'open', 'luna', '{}', 1000, ?1, ?1, ?1, 0.12)`).run(openedAt);
+    VALUES ('luna-new', 'cloudflare', 'chromium', 'luna-new', 'open', 'luna', '{}', 1000, ?, ?, ?, 0.12)`).run(openedAt, openedAt, openedAt);
   await manager.reap();
   await state.drain();
   const later = await tenant.getBillingSummary();

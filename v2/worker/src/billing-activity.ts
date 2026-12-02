@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { readBillingControls } from "./billing-controls.ts";
 import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 import { ApiError, type Env } from "./types.ts";
 
@@ -145,5 +146,6 @@ export async function readBillingView(env: Env, tenantId: string, input: { limit
     return { ...legacy, recent: legacy.recent.slice(0, input.limit) };
   });
   const [summary, infra] = await Promise.all([page, tenant.getInfraCredit()]);
-  return { ...summary, ...(infra ? { infraCreditUsd: infra.remainingUsd } : {}) };
+  const controls = await readBillingControls(env, tenantId, true);
+  return { ...summary, ...controls, ...(infra ? { infraCreditUsd: infra.remainingUsd } : {}) };
 }

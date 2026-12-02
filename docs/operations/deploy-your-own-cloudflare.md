@@ -562,6 +562,7 @@ console's buy button answers `stripe_unavailable`. To sell credit (`docs/operati
 | `STRIPE_SECRET_KEY` | secret | A Stripe secret or restricted key (Checkout Sessions write) |
 | `STRIPE_WEBHOOK_SECRET` | secret | The signing secret of the webhook endpoint below |
 | `STRIPE_MODE` | var | `test` or `live`, matching the key |
+| `STRIPE_AUTO_TOP_UP` | optional var | `on` enables auto top-up and saved cards. Any other value disables them. Complete the Stripe checklist in `docs/operations/billing.md` first. |
 | `STRIPE_BILLING_URL` | var | The console billing page for Stripe's return URLs (default `/console/billing` on `VOICE_PUBLIC_URL`) |
 
 Register the endpoint `https://<host>/v2/billing/stripe/webhook` in the Stripe dashboard (**Developers > Webhooks**),

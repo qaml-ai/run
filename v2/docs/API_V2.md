@@ -63,7 +63,7 @@ Standard error envelope:
     (`https://app.example.com`, no path); `headers` are added to requests to that origin only (and removed from any
     other request, so a redirect off the origin loses them); `apiKey` holds cookies as a `Cookie` header value
     (`a=1; b=2`), set as host-only httpOnly cookies. Sealed like every record; the model never sees the values.
-- `GET /v2/billing`: `{ balanceUsd, monthlyCapUsd, monthSpendUsd, starterCreditUsd, starterCreditModel, defaultModel, infraCreditUsd?, usage: [...], recent: [...], nextCursor? }`
+- `GET /v2/billing`: `{ balanceUsd, monthlyCapUsd, monthSpendUsd, starterCreditUsd, starterCreditModel, defaultModel, infraCreditUsd?, usage: [...], recent: [...], nextCursor?, monthlyCapControl?, autoTopUp? }`
   - `recent` is one page of the credit ledger, newest first in the order entries were recorded (V2-L18): `{ id,
     refId, amountUsd, kind, note, createdAt, agentId?, agentKey? }`, `kind` one of `usage`, `topup`, `purchase`,
     `grant`, `refund`. `?limit=` sets the page size (1–200, default 50). `nextCursor` is opaque: pass it back as
@@ -78,6 +78,88 @@ Standard error envelope:
     without agent fields: up to `limit` of its newest 50 entries, by `createdAt`. Treat a missing `nextCursor` as
     "unknown", not as "no more", and the agent as unknown on every entry. A `cursor` on such an account is
     `503 billing_paging_unavailable`; retry later.
+  - Billing control times are Unix milliseconds unless specified.
+  - `monthlyCapControl` has `selfServe`, `minUsd: 1`, `maxUsd: 10000` and `lastChange` (null or
+    `{ at, by: "console" | "api_key" | "support", keyPrefix? }`). Internal and reserve accounts have managed caps.
+  - `autoTopUp` has `available`, `enabled`, `status` (off, on, charging, capped or paused), and
+    `thresholdUsd`, `amountUsd` and `chargeUsd` (null before configuration). The charge includes the 5.5% fee.
+    `card` is null or `{ brand, last4, expMonth, expYear }`. `remainingThisMonth: { topUps, chargeUsd }`
+    gives the maximum additional automatic purchases and their total price. `monthCreditUsd` counts credit, excluding fees,
+    for succeeded and open attempts created this UTC month. Attempts awaiting review still reserve their credit.
+    In a calendar month (UTC), auto top-up adds at most your monthly cap in credit, plus the 5.5% fee on each top-up. It charges only while the cap leaves spend room that your credit doesn't cover.
+    Each additional purchase must fit in full.
+  - While charging, `charging: { amountUsd, chargeUsd, since }`. After a charge,
+    `lastCharge: { at, amountUsd, chargeUsd, status: "succeeded" | "failed" }`. While paused, `pausedAt` and
+    `pausedReason` (card_declined, insufficient_funds, authentication_required, card_expired, card_missing,
+    needs_review or no_cap). When a system action or API key turned it off, `offAt` and `offReason`
+    (card_removed, refund, dispute, api_key or support).
+- `PATCH /v2/billing` (billing:write) takes `{ monthlyCapUsd?, autoTopUp?: { enabled?, thresholdUsd?, amountUsd? }, confirm? }`
+  and returns both controls. Supply at least one change. Use whole dollars, $1–$10,000 for the cap, $1–$1,000 for
+  the threshold and $5–$1,000 for credit per purchase. Turning on for the first time needs a saved card and both amounts.
+  Saving settings or enabling with an amount above the positive cap returns `409 amount_above_monthly_cap`.
+  The comparison uses the cap requested in the same PATCH, if supplied. The cap can still be lowered on its own.
+  Raises, enabling and resuming require the account's console sign-in key. Other billing:write keys may lower or turn off.
+  OAuth and agent tokens cannot use billing controls. If the console directory is unavailable, cap lowers, disabling
+  and card removal use the authenticated API-key actor. A change requiring console sign-in returns
+  `503 billing_settings_unavailable` until the directory can verify the key.
+  - `409 confirmation_required` includes `effect` beside `error`. Its `message` describes the change.
+    `monthlyCap?: { fromUsd, toUsd, direction, monthSpendUsd, trailingDailyUsd, roomUsd, blocksNow, blocksInDays, resetsAt }`
+    describes a raise or lower and the next reset (ISO UTC). `autoTopUp?: { maxChargeUsd, maxTopUps }` gives the
+    maximum remaining after a raise. When the change starts immediate purchases, `effect.chargesNow: { topUps, chargeUsd }`
+    quotes the whole chain, including fees. `effect.chargesNowUsd` gives the same total. Purchases continue one at a
+    time until the threshold is reached or the cap is covered. Enabling, resuming, raising the threshold above the
+    balance or restoring cap headroom can start a chain. A positive cap clears a `no_cap` pause.
+    Send the same patch with `confirm: true` to apply it against current spend.
+  - Errors include `400 invalid_request`, `400 cap_above_self_serve_max`, `403 console_required`,
+    `409 cap_managed_by_camelrun`, `409 card_required`, `409 monthly_cap_required` and `409 auto_top_up_unavailable`.
+- `POST /v2/billing/card` (console sign-in, billing:write) takes `{ autoTopUp?: { thresholdUsd, amountUsd }, confirm? }`
+  and returns `{ url }` for Stripe Checkout. Saving applies the order's settings unless the account settings changed after it was created.
+  A completion is ignored if the current card's setup order was created later. When saving would charge immediately, including a
+  card-only replacement that resumes stored settings, the route returns the same `409 confirmation_required` and effect as PATCH.
+  Send `confirm: true` to proceed. The same `409 amount_above_monthly_cap` rule applies to setup settings.
+- `POST /v2/billing/card/sync` (billing:write) takes `{ session }` on return from Stripe and returns both controls.
+  A purchase with `saveCard: true` returns the browser to the billing URL with
+  `?checkout=success&card=saved&session={CHECKOUT_SESSION_ID}`. Sync saves the card. Only a verified paid webhook
+  credits the purchase. Each paid card-saving purchase holds automatic charges and confirmations until its receipt lands or
+  one hour passes. A replacement clears a card pause after the last hold ends. The completion webhook also records the session. Errors include `404 card_session_not_found`,
+  `409 card_session_incomplete` and `409 card_disputed`. A disputed fingerprint makes the order ineligible even
+  with a new payment-method ID. The webhook acknowledges the refusal and the payment method is detached.
+- `DELETE /v2/billing/card` (billing:write) removes the card, turns auto top-up off and returns both controls.
+  An account without a saved card gets `404 card_not_found`.
+- Card setup, sync, saving a card with a purchase and enabling auto top-up require `STRIPE_AUTO_TOP_UP=on`.
+  With the gate off they return `409 auto_top_up_unavailable`. Cap changes, disabling and card removal still work.
+  Each TenantDO reads the gate from its own code version, so a gate deploy can take up to 24 hours to stop new charges.
+  With the gate off, alarms still reconcile earlier attempts by reading Stripe. During rollback to a Worker without
+  PATCH, customers cannot turn auto top-up off. For an immediate emergency stop, remove PaymentIntents write access
+  from the restricted key in the Stripe Dashboard. New charges fail as API errors. Attempts retry and persistent
+  reconciliation errors go to review. Remove write access before rollback. After rolling forward, resend the
+  rollback window's `charge.refunded` and `charge.dispute.*` events from the Stripe Dashboard before restoring write access.
+  The old Worker acknowledges opened disputes without acting. A rolled-back billing object can record a reversal without stopping auto top-up.
+  During a deferred runtime update (up to 24 hours), GET omits both controls on old accounts, and the new writes
+  return `503 billing_settings_unavailable` before contacting Stripe. Old Workers still credit automatic payments
+  by PaymentIntent. A return-page sync can recover a setup session acknowledged by an old Worker.
+- Opt in explicitly to `billing.auto_top_up.paused` for `{ reason, amountUsd, chargeUsd, attemptId }` or
+  `billing.auto_top_up.charged` for `{ amountUsd, chargeUsd, paymentIntent, balanceUsd }`.
+- `GET /v2/admin/ops/account` includes `autoTopUp` after the tenant updates. An operator can send
+  `autoTopUp: false` with the tenant ID and reason to `PATCH /v2/admin/ops/account`. The audit records the operator.
+- An opened or lost dispute on any purchase forgets the saved card for that Stripe mode and turns auto top-up off
+  with `offReason: "dispute"`. If Stripe cannot identify the fingerprint, the webhook returns 5xx after stopping charges.
+  Redelivery removes an active card with the disputed fingerprint. A replacement must have a different fingerprint.
+- An ambiguous create blocks replacement attempts. While eligible, the alarm retries with the same idempotency key.
+  Once ineligible or 22 hours old, it lists the customer's PaymentIntents and matches `metadata.order` to the attempt.
+  An empty lookup releases the attempt as `not_created` only at least 23 hours after creation and 30 minutes after the last create request. A lookup failure at that point results in `needs_review`. An unsent attempt can be cancelled immediately.
+- `POST /v2/admin/ops/auto-top-up/resolve` (admin) takes `{ tenantId, attemptId, reason }` and the operator's
+  `X-Ops-Viewer` header. It credits a succeeded match once. At 23 hours, a processing intent or one awaiting capture pauses for review
+  and alerts ops once. Polling continues until settlement. Processing returns `409 auto_top_up_attempt_processing`.
+  A recorded decline closes as failed with its card pause and a best-effort cancellation.
+  For `requires_capture`, `requires_payment_method` without a decline, `requires_confirmation` or `requires_action`,
+  it requests cancellation and closes the attempt as failed only after Stripe confirms `canceled`. An already canceled
+  intent closes immediately. A cancellation failure returns 502 and leaves the pause in place. An empty lookup before
+  the later of creation + 23 hours and the last create request + 30 minutes returns `409 auto_top_up_attempt_too_new` with the ISO retry time. A later empty lookup cancels
+  the attempt. Resolution clears the review pause and
+  audits `auto_top_up_resolve`. The response includes `result: { attemptId, status, paymentIntent }`. A terminal
+  attempt returns its recorded outcome. An open attempt returns `409 attempt_open`. An unknown ID returns
+  `404 attempt_not_found`.
 - `GET /v2/usage?days=30` (scope `billing:read`): `{ days: [{ day, model, kind, cost, platformCost, responses, input,
   output, vmMs, agentMs }] }`, one row per UTC day and model over 1–365 days.
   - `&by=agent` (with `&limit=`, 1–1000, default 100) also returns spend by agent (V2-L13): `agents`, the top `limit`
@@ -93,8 +175,8 @@ Standard error envelope:
   - For up to a day after a deploy, an account whose data still runs older code answers both with
     `503 usage_by_agent_unavailable`. Without `by` or `agent` the response is exactly as before.
 - `POST /v2/billing/credits` (admin/topup): `{ amountUsd, refId, note? }` -> `{ balanceUsd }`
-- `POST /v2/billing/checkout` (tenant authentication): `{ amountUsd }` -> `{ url }`. Buys $5–$1,000 in whole cents, plus a 5.5% fee rounded to cents. Redirect to Stripe's returned Checkout URL; only the paid webhook adds credit.
-- `POST /v2/billing/stripe/webhook` (Stripe signature authentication): receives paid Checkout/PaymentIntent events, refunds and lost disputes. Purchase credit is idempotent by PaymentIntent. See [v2 billing setup](../../docs/operations/billing.md#v2-credit-purchases) for secrets and event subscriptions.
+- `POST /v2/billing/checkout` (tenant authentication): `{ amountUsd, requestId?, saveCard?: true }` -> `{ url, amountUsd, feeUsd, totalUsd }`. With console sign-in, `saveCard: true` also saves the card for future off-session payments. Buys $5–$1,000 in whole cents, plus a 5.5% fee rounded to cents. Redirect to Stripe's returned Checkout URL; only the paid webhook adds credit.
+- `POST /v2/billing/stripe/webhook` (Stripe signature authentication): receives paid Checkout/PaymentIntent events, card setup, refunds and disputes. A new dispute turns auto top-up off. Losing a dispute reverses credit. Purchase credit is idempotent by PaymentIntent. See [v2 billing setup](../../docs/operations/billing.md#v2-credit-purchases) for secrets and event subscriptions.
 - `PUT /v2/definitions/:slug` / `GET /v2/definitions` / `GET /v2/definitions/:slug` / `DELETE /v2/definitions/:slug`
   - MCP server and webhook tool `headers` are write-only, as on agents. Reads and the `PUT` echo return each header
     value as `***`, mask credential-looking URL parts (`?api_key=***`, userinfo) and secret-named fields.

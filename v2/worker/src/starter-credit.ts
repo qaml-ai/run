@@ -26,7 +26,7 @@ export interface PlatformBilling {
  * Internal billing: the tenant's own `billingMode`, or one of the configured first-party reserve tenants
  * (`BUILDER_CUTOVER_CREDIT_TENANT_ID`, `APP_RUNTIME_CREDIT_TENANT_IDS`). Both are explicit; nothing is inferred.
  */
-export function isInternalBilling(billing: PlatformBilling | null | undefined, configuredFirstParty = false): boolean {
+export function isInternalBilling(billing: Pick<PlatformBilling, "billingMode"> | null | undefined, configuredFirstParty = false): boolean {
   return configuredFirstParty || billing?.billingMode === "internal";
 }
 

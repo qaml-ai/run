@@ -4,7 +4,7 @@ import { createChannelsApi } from "./channels.ts";
 import { verifyWebhook } from "./webhooks.ts";
 import {
   CamelRunError, type AccountSettings, type AddCreditsInput, type AgentConfig, type AgentDeleteOptions, type AgentDeletion, type AgentDefinition, type AgentListPage, type AgentSummary, type ListAgentsOptions,
-  type ApiToken, type BillingInfo, type BillingOptions, type CamelRunAdminOptions, type CamelRunOptions, type CreatedTenant, type CreateTenantOptions, type CreateTokenInput,
+  type ApiToken, type BillingControls, type BillingInfo, type BillingOptions, type BillingPatch, type CamelRunAdminOptions, type CamelRunOptions, type CreatedTenant, type CreateTenantOptions, type CreateTokenInput,
   type DecisionRequest, type DecisionResult, type DefinitionConfig, type FetchLike,
   type GenerateImageInput, type ImageRecord, type ListModelsOptions, type ListSkillsOptions, type ModelInfo, type RenderImageOptions, type RenderedImage, type LocalTool, type ProviderConfig, type RepoCommit,
   type RepoDiffOptions, type RepoDiffResult, type RepoEntry, type RepoGrepMatch, type RepoInfo, type RepoLeaseRefInput,
@@ -135,6 +135,7 @@ export class CamelRun {
   readonly billing = {
     get: (options?: BillingOptions): Promise<BillingInfo> =>
       this.requestJson("GET", `/v2/billing${buildQuery({ limit: options?.limit, cursor: options?.cursor ?? undefined })}`),
+    update: (patch: BillingPatch): Promise<BillingControls> => this.requestJson("PATCH", "/v2/billing", patch),
     addCredits: ({ adminKey, refId, ...rest }: AddCreditsInput): Promise<{ balanceUsd: number }> =>
       this.requestJson("POST", "/v2/billing/credits", { ...rest, refId: refId ?? crypto.randomUUID() }, { headers: { "X-Admin-Key": adminKey } }),
   };

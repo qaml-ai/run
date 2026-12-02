@@ -1,3 +1,6 @@
+import { TenantBilling, type SavedCardInput } from "./tenant-billing.ts";
+import { billingRpcError, type BillingActor } from "./billing-controls.ts";
+import type { BillingPatch } from "../../sdk/src/types.ts";
 import { DurableObject } from "cloudflare:workers";
 import { createConsoleSessionCookie } from "../../shared/console-session.ts";
 import { SCAN_LOGIN_TTL_SECONDS } from "../../shared/scan-login.ts";
@@ -8,11 +11,11 @@ import { isRunReport, type RunReport } from "./pi/run-report-outbox.ts";
 import { DEFAULT_LIMITS, type ChannelRuntimeConfig } from "./channels/types.ts";
 export { getTenantStub } from "./tenant-rpc.ts";
 import { CamelFsClient } from "./camelfs.ts";
-import { deliverWebhookMessage, parseWebhookEvents, storedWebhookEvents } from "./webhooks.ts";
+import { deliverWebhookMessage, enqueueWebhookEvent, parseWebhookEvents, storedWebhookEvents } from "./webhooks.ts";
 import { TenantAbuseControls, assertNotManuallySuspended, isSuspensionEnforced, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseSuspendResult, type AbuseUnsuspendResult, type AbuseWorkflowRef } from "./abuse-controls.ts";
 import { ABUSE_WORKFLOW_VERSION, type AbuseStopParams, type AbuseUnsuspendParams, type AbuseVmOutcome, type AbuseWorkflowRecord, type AbuseWorkflowVm } from "./abuse-workflow-record.ts";
 import { durableTask, durableTaskEngine, durableTaskId, isDurableTaskEngine } from "./lib/durable-task.ts";
-import { mintChannelId, mintTenantApiKey, openSecret, parseChannelTenantId, randomId, sealSecret, vaultSecret } from "./crypto.ts";
+import { constantTimeEqual, sha256Hex, mintChannelId, mintTenantApiKey, openSecret, parseChannelTenantId, randomId, sealSecret, vaultSecret } from "./crypto.ts";
 import { configJsonNeedsSealing, configJsonSealState, headerSealState, needsHeaderSealing, openConfigHeaders, sealConfigHeaders, sealConfigJson } from "./lib/tool-header-seal.ts";
 import { languageInput } from "./lib/language.ts";
 import { COMPAT_TIMER_RETRY_MS, COMPAT_TIMERS_PER_ALARM, compatTimerHandler } from "./lib/compat-timers.ts";
@@ -631,12 +634,65 @@ function channelRuntimeOf(row: ChannelRow, tenantId: string): ChannelRuntimeConf
 export const TENANT_ABUSE_JOB = "tenant:abuse";
 export const TENANT_PENDING_COSTS_JOB = "tenant:pending-costs";
 export const TENANT_COMPAT_TIMERS_JOB = "tenant:compat-timers";
-export const TENANT_ALARM_JOBS = [TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB] as const;
+export const TENANT_AUTO_TOP_UP_JOB = "tenant:auto-top-up";
+export const TENANT_ALARM_JOBS = [TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB, TENANT_AUTO_TOP_UP_JOB] as const;
 export type TenantAlarmJobId = (typeof TENANT_ALARM_JOBS)[number];
 /** A job that threw runs again this much later (or sooner, when a caller asked for it while it ran). */
 const TENANT_JOB_RETRY_MS = 60_000;
 
 export class TenantDO extends DurableObject<Env> {
+  private billingState?: TenantBilling;
+  private billing() {
+    return this.billingState ??= new TenantBilling(this.ctx.storage, this.env, {
+      profile: () => this.requireProfile(), spend: () => this.getMonthSpendUsd(), headroom: () => this.fundingHeadroomSync(),
+      internal: (profile = this.requireProfile()) => isInternalBilling(profile, !!platformCreditReserve(this.env, profile.id)),
+      suspended: () => this.abuseControls().status().suspended,
+      audit: (rows, actor, reason) => this.recordOpsAuditSync(rows, actor, reason),
+      alarm: at => this.scheduleJob(TENANT_AUTO_TOP_UP_JOB, at), waitUntil: task => this.ctx.waitUntil(task),
+      claimAlert: () => this.claimFundingAlertSync("auto_top_up_paused", Date.now(), 86_400_000),
+      credit: (id, intent, amountUsd, resolution) => this.addCredits({ resolution, autoTopUpAttemptId: id, amountUsd, refId: `stripe:${intent}`, kind: "topup", note: "Auto top-up" }),
+    });
+  }
+
+  async getBillingControls() { return this.billing().controls(); }
+  async updateBillingControls(input: BillingPatch & { actor: BillingActor }) { return this.billing().update(input); }
+  async prepareStripeCustomer({ live, missingCustomerId }: { live: boolean; missingCustomerId?: string }) {
+    return this.billing().prepareCustomer(live, missingCustomerId);
+  }
+  async recordStripeCustomer(input: Parameters<TenantBilling["recordCustomer"]>[0]) { return this.billing().recordCustomer(input); }
+  async prepareStripeCardSetup(input: Parameters<TenantBilling["prepareSetup"]>[0]) {
+    const result = this.billing().prepareSetup(input);
+    if (!result.ok) throw new ApiError(result.status, result.code, result.message);
+    return result.order;
+  }
+  async prepareStripeCardSetupCustomer(input: Parameters<TenantBilling["prepareSetupCustomer"]>[0]) { return this.billing().prepareSetupCustomer(input); }
+  async prepareConfirmedStripeCardSetup(input: Parameters<TenantBilling["prepareSetup"]>[0]) { return this.billing().prepareSetup(input); }
+  async resolveAutoTopUpAttempt(input: Parameters<TenantBilling["resolve"]>[0]) { return this.billing().resolve(input); }
+  async saveStripeCard(input: SavedCardInput) { return this.billing().save(input); }
+  async hasSavedStripeSession(session: string, rejectDisputed?: boolean) { return this.billing().recorded(session, rejectDisputed); }
+  async removeStripeCard(input: { live: boolean; actor: BillingActor }) { return this.billing().remove(input.live, input.actor); }
+  async stripeDisputeCreated(id: string, live?: boolean, fingerprint?: string) {
+    this.billing().dispute(id, live, fingerprint);
+    await this.billing().check();
+  }
+
+  private async matchesConsoleKey(sealed: string | undefined, tokenHash: string) {
+    return !!sealed && constantTimeEqual(await sha256Hex(await openSecret(sealed, vaultSecret(this.env))), tokenHash);
+  }
+
+  async matchesOwnedConsoleKey(tokenHash: string) {
+    return this.matchesConsoleKey(this.ctx.storage.kv.get<{ sealed: string }>("console_session_key")?.sealed, tokenHash);
+  }
+
+  async isConsoleSessionToken(input: { tenantId: string; tokenHash: string }) {
+    this.ensureConsoleAccountTables();
+    const rows = this.ctx.storage.sql.exec<{ sealed_console_key: string }>(
+      "SELECT sealed_console_key FROM console_accounts WHERE tenant_id=? AND sealed_console_key IS NOT NULL", input.tenantId);
+    for (const row of rows.toArray()) if (await this.matchesConsoleKey(row.sealed_console_key, input.tokenHash)) return true;
+    return getTenantStub(this.env, `__console_session_key__:${input.tenantId}`).matchesOwnedConsoleKey(input.tokenHash)
+      .catch(error => billingRpcError(error, "matchesOwnedConsoleKey"));
+  }
+
   private schemaReady = false;
   protected readonly alarmJobs = new AlarmJobs(this.ctx.storage);
   /** Jobs running in this isolate, with the earliest time a caller asked for while each ran. */
@@ -1832,8 +1888,7 @@ export class TenantDO extends DurableObject<Env> {
 
   override async alarm(): Promise<void> {
     this.alarmJobs.noteAlarmFired();
-    // An alarm set by hand before the jobs existed (the release before 2026-12-02) finds no job rows: run both once,
-    // as that alarm did; each reschedules itself if it has more to do.
+    // An alarm set before the jobs existed finds no job rows. Run the jobs once so any pending work is rescheduled.
     if(this.alarmJobs.list().length===0 && this.readProfileOrNull()) {
       for(const id of TENANT_ALARM_JOBS) this.alarmJobs.pushSync({id,fn:id,time:Date.now(),retry:"retry"});
     }
@@ -1843,18 +1898,22 @@ export class TenantDO extends DurableObject<Env> {
   private async runAlarmJob(job:AlarmJob):Promise<AlarmJobOutcome> {
     const id=job.id as TenantAlarmJobId;
     this.runningJobs.set(id,null);
-    let next:number|null;
+    let next:number|null=null;
     try {
       if(id===TENANT_ABUSE_JOB) next=await this.abuseAlarm();
       else if(id===TENANT_PENDING_COSTS_JOB) next=await this.resolvePendingCosts();
       else if(id===TENANT_COMPAT_TIMERS_JOB) next=await this.fireCompatTimers();
+      else if(id===TENANT_AUTO_TOP_UP_JOB) await this.billing().alarm();
       else {
         console.error(JSON.stringify({ event: "tenant_alarm_job_unknown", jobId: job.id, fn: job.fn }));
-        next=null;
       }
     } catch(error) {
-      const event=id===TENANT_PENDING_COSTS_JOB?"pending_cost_resolve_failed":id===TENANT_COMPAT_TIMERS_JOB?"compat_timers_failed":"tenant_alarm_job_failed";
-      console.error(JSON.stringify({ event, jobId: job.id, error: error instanceof Error ? error.message : String(error) }));
+      if(id===TENANT_AUTO_TOP_UP_JOB) {
+        console.error({ event: "auto_top_up_alarm_failed" });
+      } else {
+        const event=id===TENANT_PENDING_COSTS_JOB?"pending_cost_resolve_failed":id===TENANT_COMPAT_TIMERS_JOB?"compat_timers_failed":"tenant_alarm_job_failed";
+        console.error(JSON.stringify({ event, jobId: job.id, error: error instanceof Error ? error.message : String(error) }));
+      }
       next=Date.now()+TENANT_JOB_RETRY_MS;
     }
     const asked=this.runningJobs.get(id) ?? null;
@@ -2772,11 +2831,11 @@ export class TenantDO extends DurableObject<Env> {
     return readUsageDays(this.ctx.storage.sql, days, agentId);
   }
 
-  async prepareStripeCheckout(input: { requestId: string; live: boolean; creditMicros: number; billingUrl: string }): Promise<{ orderId: string; billingUrl: string }> {
+  async prepareStripeCheckout(input: { requestId: string; live: boolean; creditMicros: number; billingUrl: string; saveCard?: boolean }): Promise<{ orderId: string; billingUrl: string }> {
     this.requireProfile();
     return this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
-      sql.exec(`INSERT OR IGNORE INTO stripe_checkout_orders (request_id, live, order_id, credit_micros, billing_url, created_at)
+      const inserted = sql.exec(`INSERT OR IGNORE INTO stripe_checkout_orders (request_id, live, order_id, credit_micros, billing_url, created_at)
         VALUES (?1, ?2, ?3, ?4, ?5, ?6)`, input.requestId, Number(input.live), crypto.randomUUID(), input.creditMicros, input.billingUrl, Date.now());
       const row = sql.exec<{ order_id: string; credit_micros: number; billing_url: string; created_at: number }>(
         `SELECT order_id, credit_micros, billing_url, created_at FROM stripe_checkout_orders WHERE request_id = ?1 AND live = ?2`, input.requestId, Number(input.live),
@@ -2784,19 +2843,31 @@ export class TenantDO extends DurableObject<Env> {
       if (row.credit_micros !== input.creditMicros) throw new ApiError(409, "checkout_conflict", "requestId was already used for another credit amount");
       // Stripe can forget idempotency keys after 24h. An ambiguous old create must never be repeated.
       if (Date.now() - row.created_at >= 23 * 60 * 60_000) throw new ApiError(409, "checkout_expired", "Refresh your balance and start a new purchase");
+      this.billing().bindCheckout(row.order_id, inserted.rowsWritten > 0, input.saveCard === true, input.live);
       return { orderId: row.order_id, billingUrl: row.billing_url };
     });
   }
 
-  async reverseStripeCredit(input: { paymentIntent: string; refId: string; creditMicros: number; totalCents: number; amountCents: number }): Promise<{ balanceUsd: number }> {
+  async reverseStripeCredit(input: { live?: boolean; fingerprint?: string; autoTopUpAttemptId?: string; paymentIntent: string; refId: string; creditMicros: number; totalCents: number; amountCents: number }): Promise<{ balanceUsd: number }> {
     this.requireProfile();
+    const dispute = input.refId.startsWith("stripe:dispute:");
+    // Stop charges even when the lost-dispute event overtakes the original payment receipt.
+    if (dispute) this.billing().dispute(input.refId.slice("stripe:dispute:".length), input.live, input.fingerprint);
+    const sql = this.ctx.storage.sql;
+    const paid = sql.exec<{ amount_usd: number }>(`SELECT amount_usd FROM credit_ledger WHERE ref_id = ?1 AND kind = 'topup'`, `stripe:${input.paymentIntent}`).toArray()[0];
+    if (!paid) {
+      this.ctx.storage.transactionSync(() => {
+        this.billing().pendingReversal(input.paymentIntent, dispute ? "dispute" : "refund");
+        if (!dispute) this.billing().refunded(input.paymentIntent, input.refId, input.autoTopUpAttemptId);
+      });
+      throw new ApiError(503, "stripe_payment_pending", "The original Stripe credit has not arrived; retry");
+    }
     // MONEY: receipt, cumulative proportional debit and balance commit together. Out-of-order refunds retry.
     this.ctx.storage.transactionSync(() => {
-      const sql = this.ctx.storage.sql;
-      const paid = sql.exec<{ amount_usd: number }>(`SELECT amount_usd FROM credit_ledger WHERE ref_id = ?1 AND kind = 'topup'`, `stripe:${input.paymentIntent}`).toArray()[0];
-      if (!paid) throw new ApiError(503, "stripe_payment_pending", "The original Stripe credit has not arrived; retry");
       if (Math.round(paid.amount_usd * 1e6) !== input.creditMicros) throw new ApiError(502, "stripe_credit_conflict", "The original Stripe credit amount differs");
       const existing = sql.exec<{ payment_intent: string; amount_cents: number }>(`SELECT payment_intent, amount_cents FROM stripe_credit_reversals WHERE ref_id = ?1`, input.refId).toArray()[0];
+      if (!dispute) this.billing().refunded(input.paymentIntent, input.refId, input.autoTopUpAttemptId);
+      this.billing().reversalRecorded(input.paymentIntent);
       if (existing) {
         if (existing.payment_intent !== input.paymentIntent || existing.amount_cents !== input.amountCents) throw new ApiError(502, "stripe_credit_conflict", "Stripe reversal differs from its receipt");
         return;
@@ -2810,10 +2881,16 @@ export class TenantDO extends DurableObject<Env> {
         randomId("led", 8), input.refId, -debitMicros / 1e6, `Stripe reversal of ${input.paymentIntent}`, Date.now());
       sql.exec(`UPDATE tenant_profile SET balance_usd = balance_usd - ?1 WHERE id = 1`, debitMicros / 1e6);
     });
+    if (dispute && input.fingerprint) await this.billing().check();
     return { balanceUsd: this.requireProfile().balanceUsd };
   }
 
   async addCredits(input: {
+    autoTopUpAttemptId?: string;
+    autoTopUpCustomerId?: string;
+    autoTopUpLive?: boolean;
+    savedCardOrder?: string;
+    resolution?: { actor: string; reason: string };
     amountUsd: number;
     refId: string;
     note?: string;
@@ -2828,7 +2905,7 @@ export class TenantDO extends DurableObject<Env> {
     if (reserve && refId.startsWith(reserve.prefix)) {
       throw new ApiError(400, "invalid_credit_ref", "The credit reserve reference is reserved");
     }
-    this.ctx.storage.transactionSync(() => {
+    const automatic = this.ctx.storage.transactionSync(() => {
       const existing = this.ctx.storage.sql
         .exec<{ id: string; amount_usd: number; kind: string }>(`SELECT id, amount_usd, kind FROM credit_ledger WHERE ref_id = ?1 LIMIT 1`, refId)
         .toArray();
@@ -2859,7 +2936,13 @@ export class TenantDO extends DurableObject<Env> {
           }], input.audit.actor, input.audit.reason ?? `${input.amountUsd > 0 ? "+" : ""}${input.amountUsd} USD (${refId})`);
         }
       }
+      if (input.autoTopUpAttemptId) return this.billing().succeeded(input.autoTopUpAttemptId, refId.slice("stripe:".length), input.amountUsd, input.autoTopUpCustomerId, input.autoTopUpLive, input.resolution);
+      if (kind === "topup" && refId.startsWith("stripe:pi_")) return { alarm: this.billing().purchaseCredited(refId.slice(7), input.savedCardOrder), payload: undefined };
     });
+    if (automatic) {
+      if (automatic.alarm !== undefined) await this.scheduleJob(TENANT_AUTO_TOP_UP_JOB, automatic.alarm);
+      if (automatic.payload) await enqueueWebhookEvent(this.env, profile.id, "billing.auto_top_up.charged", automatic.payload);
+    }
     return { balanceUsd: this.requireProfile().balanceUsd };
   }
 
@@ -3219,7 +3302,7 @@ export class TenantDO extends DurableObject<Env> {
     }
 
     let infraCoveredUsd = 0;
-    this.ctx.storage.transactionSync(() => {
+    const topUpAlarm = this.ctx.storage.transactionSync(() => {
       const existing = this.ctx.storage.sql
         .exec(`SELECT 1 FROM credit_ledger WHERE ref_id = ?1
                UNION ALL SELECT 1 FROM starter_credit_refs WHERE kind = 'usage' AND ref_id = ?1 LIMIT 1`, input.refId)
@@ -3314,9 +3397,11 @@ export class TenantDO extends DurableObject<Env> {
           this.ctx.storage.sql.exec(`UPDATE tenant_profile SET balance_usd = 25 WHERE id = 1`);
         } else if (charge > 0) {
           this.ctx.storage.sql.exec(`UPDATE tenant_profile SET balance_usd = balance_usd - ?1 WHERE id = 1`, charge);
+          if (this.env.STRIPE_AUTO_TOP_UP === "on") return this.billing().trigger();
         }
       }
     });
+    if (topUpAlarm !== undefined) await this.scheduleJob(TENANT_AUTO_TOP_UP_JOB, topUpAlarm);
     return { settled: true, ...(isByok ? { infraCoveredUsd } : {}) };
   }
 
@@ -6029,6 +6114,7 @@ export class TenantDO extends DurableObject<Env> {
       DROP INDEX IF EXISTS idx_console_accounts_email;
       CREATE INDEX IF NOT EXISTS idx_console_accounts_email_lookup
         ON console_accounts(email) WHERE email IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_console_accounts_tenant ON console_accounts(tenant_id);
       CREATE INDEX IF NOT EXISTS idx_console_accounts_normalized_email ON console_accounts(lower(trim(email))) WHERE email IS NOT NULL;
       CREATE TABLE IF NOT EXISTS console_identities (
         identity_key TEXT PRIMARY KEY,
@@ -7223,6 +7309,7 @@ export class TenantDO extends DurableObject<Env> {
    * (`capChangeEffect`); this only applies it.
    */
   async updateTenantLimits(input: {
+    autoTopUp?: false;
     tier?: string;
     monthlyCapUsd?: number;
     concurrencyLimit?: number;
@@ -7268,9 +7355,9 @@ export class TenantDO extends DurableObject<Env> {
         ["browser_session_limit", storedBrowserLimit, nextBrowserLimit],
       ] as Array<[string, unknown, unknown]>
     ).filter(([, before, after]) => before !== after);
-    if (!changes.length) return profile;
+    if (!changes.length && input.autoTopUp !== false) return profile;
     const now = Date.now();
-    this.ctx.storage.transactionSync(() => {
+    const paused = this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec(
         `UPDATE tenant_profile
          SET name = ?1, tier = ?2, monthly_cap_usd = ?3, concurrency_limit = ?4, rate_limit_rpm = ?5,
@@ -7289,7 +7376,12 @@ export class TenantDO extends DurableObject<Env> {
       this.recordOpsAuditSync(changes.map(([field, oldValue, newValue]) => ({
         action: "update_limits", field, oldValue, newValue,
       })), input.audit?.actor ?? "system", input.audit?.reason ?? null, now);
+      if (input.autoTopUp === false) this.billing().turnOff("support", input.audit?.actor ?? "operator", input.audit?.reason ?? null);
+      if (profile.monthlyCapUsd === 0 && nextCap > 0) this.billing().capRestored();
+      if (nextCap === 0 && nextCap !== profile.monthlyCapUsd) return this.billing().capRemoved();
     });
+    if (paused) await this.billing().notifyPaused("no_cap", paused.attemptId, paused.amountUsd, paused.chargeUsd);
+    if (nextCap !== profile.monthlyCapUsd) await this.billing().check();
     console.info(JSON.stringify({
       event: "tenant_limits_updated", tenantId: profile.id, operator: input.audit?.actor ?? "system",
       changes: changes.map(([field, oldValue, newValue]) => ({ field, oldValue, newValue })),
@@ -7439,6 +7531,7 @@ export class TenantDO extends DurableObject<Env> {
     console.warn(JSON.stringify({ event: "funding_blocked", tenantId: input.tenantId, code: input.code, model: input.model ?? null, billing: input.billing, surface: input.surface }));
     if (this.neverInitialized() || !this.readProfileOrNull()) return { alerted: false };
     const now = Date.now();
+    await this.billing().check();
     const headroom = this.fundingHeadroomSync(false, now);
     if (!headroom.operator || !this.claimFundingAlertSync("blocked", now, BLOCK_ALERT_INTERVAL_MS)) return { alerted: false };
     await sendOpsAlert(this.env, "ops.funding_blocked", `funding_blocked:${input.tenantId}:${Math.floor(now / BLOCK_ALERT_INTERVAL_MS)}`, {

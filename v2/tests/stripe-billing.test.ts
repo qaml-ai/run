@@ -286,6 +286,9 @@ export default {
     await ok(await post("charge.dispute.closed", dispute));
     assert.equal((await account.billing()).balanceUsd, 8);
     dispute.status = "lost";
+    assert.equal((await post("charge.dispute.closed", dispute)).status, 502);
+    assert.equal((await account.billing()).balanceUsd, 0);
+    Object.assign(intent, { payment_method: { card: { fingerprint: "fp_disputed_fixture" } } });
     await ok(await post("charge.dispute.closed", dispute));
     await ok(await post("charge.dispute.closed", dispute));
     const state = await account.billing();

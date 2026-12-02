@@ -110,7 +110,33 @@ export interface BillingActivityEntry {
 }
 /** `limit`: entries per page, 1-200 (default 50). `cursor`: the previous page's `nextCursor` (`null` reads page one). */
 export interface BillingOptions { limit?: number; cursor?: string | null; }
-export interface BillingInfo {
+
+export interface BillingPatch {
+  monthlyCapUsd?: number;
+  autoTopUp?: { enabled?: boolean; thresholdUsd?: number; amountUsd?: number };
+  confirm?: boolean;
+}
+
+export type BillingPause = "card_declined" | "insufficient_funds" | "authentication_required" | "card_expired" | "card_missing" | "needs_review" | "no_cap";
+export type BillingOffReason = "card_removed" | "refund" | "dispute" | "api_key" | "support";
+export interface BillingControls {
+  monthlyCapControl: {
+    selfServe: boolean; minUsd: number; maxUsd: number;
+    lastChange: { at: number; by: "console" | "api_key" | "support"; keyPrefix?: string } | null;
+  };
+  autoTopUp: {
+    available: boolean; enabled: boolean; status: "off" | "on" | "charging" | "capped" | "paused";
+    thresholdUsd: number | null; amountUsd: number | null; chargeUsd: number | null;
+    pausedReason?: BillingPause; pausedAt?: number; offReason?: BillingOffReason; offAt?: number;
+    charging?: { amountUsd: number; chargeUsd: number; since: number };
+    lastCharge?: { amountUsd: number; chargeUsd: number; status: "succeeded" | "failed"; at: number };
+    /** Automatic credit in USD, including open reservations, for attempts created this UTC month. */
+    monthCreditUsd: number;
+    remainingThisMonth: { topUps: number; chargeUsd: number };
+    card: { brand: string; last4: string; expMonth: number; expYear: number } | null;
+  };
+}
+export interface BillingInfo extends Partial<BillingControls> {
   /** One page of the credit ledger, newest first. */
   recent?: BillingActivityEntry[];
   /** Pass as `cursor` for the next page; `null` when there is no more. Absent while the account runs older code. */

@@ -135,6 +135,7 @@ export interface Env {
   SCAN_LOGIN_IPS?: string;
   STRIPE_SECRET_KEY?: string;
   STRIPE_WEBHOOK_SECRET?: string;
+  STRIPE_AUTO_TOP_UP?: string;
   STRIPE_MODE?: "test" | "live";
   /** Full console billing page URL used for Stripe return URLs. */
   STRIPE_BILLING_URL?: string;
