@@ -216,7 +216,7 @@ describe("channels", () => {
     fireEvent.change(sheet.getByLabelText("Name"), { target: { value: http.name } });
     expect(sheet.getByLabelText("Answers with").textContent).toBe("No definition");
     fireEvent.click(sheet.getByRole("button", { name: /^Advanced/ }));
-    const warning = "Without a secret, anyone who has this channel's URL can start runs on your account.";
+    const warning = "Without a secret, only requests with your API key get in: you can't sign requests to this URL.";
     expect(sheet.queryByText(warning)).toBeNull();
     fireEvent.change(sheet.getByLabelText(/^Signing secret/), { target: { value: "" } });
     expect(sheet.getByText(warning)).toBeTruthy();
@@ -225,7 +225,7 @@ describe("channels", () => {
     const setup = within(await screen.findByRole("dialog", { name: http.name }));
     expect(setup.queryByText("SHOWN ONCE")).toBeNull();
     expect(setup.getByText(inbound(http.id))).toBeTruthy();
-    expect(setup.getByText("It has no signing secret, so anyone who has this URL can start runs on your account. Keep it private, or add a new channel with a secret.")).toBeTruthy();
+    expect(setup.getByText("It has no signing secret, so requests need your API key. To sign requests instead, add a new channel with a secret.")).toBeTruthy();
     expect(writes).toEqual([{ method: "POST", path: channelsPath, body: { kind: "http", name: http.name, scope: "thread" } }]);
   });
 

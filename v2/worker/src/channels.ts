@@ -772,6 +772,12 @@ export async function handleChannelInbound(
   if (row.adapter && row.adapter !== "http") {
     throw new ApiError(400, "invalid_request", `This is a ${row.adapter} channel; its platform posts to it`);
   }
+  // An http channel made through the channels API takes the tenant's API key or its signature (checked where the
+  // delivery is processed). Only legacy rows (no adapter) take unsigned deliveries. Checked here, in the Worker,
+  // so it holds while a ChannelDO still runs the previous release.
+  if (row.adapter === "http" && !authenticatedTenantId && !row.sealedSecret) {
+    throw new ApiError(401, "channel_auth_required", "This channel takes requests with your API key (Authorization: Bearer), or signed with the channel's secret");
+  }
   // Legacy rows keep today's semantics exactly (tests pin them): the Slack app channel is the one that acknowledges
   // first and runs after, within Slack's 3 seconds.
   const wait = options?.wait ?? true;
