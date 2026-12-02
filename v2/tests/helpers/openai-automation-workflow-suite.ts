@@ -24,7 +24,7 @@ export function automationWorkflowSuite(engine: DurableTaskEngine): void {
     { name: "automation-test-agent-deletion", binding: "AGENT_DELETION_WORKFLOW", class_name: "AgentDeletionWorkflow" },
   ]);
   writeFileSync(config, JSON.stringify({
-    name: "automation-workflow-test",
+    name: `automation-workflow-test-${engine}`,
     main: fileURLToPath(new URL("../fixtures/openai-automation-workflow-worker.ts", import.meta.url)),
     compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],

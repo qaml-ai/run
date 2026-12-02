@@ -73,7 +73,7 @@ export function camelfsAbuseStopSuite(engine: DurableTaskEngine): void {
     { name: "camelfs-abuse-stop-abuse-unsuspend", binding: "ABUSE_UNSUSPEND_WORKFLOW", class_name: "AbuseUnsuspendWorkflow" },
   ]);
   writeFileSync(config, JSON.stringify({
-    name: "camelfs-abuse-stop-test",
+    name: `camelfs-abuse-stop-test-${engine}`,
     main: fileURLToPath(new URL("../fixtures/camelfs-abuse-stop-worker.ts", import.meta.url)),
     compatibility_date: "2026-11-05", compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: { ADMIN_SECRET: "test", VAULT_SECRET: "fixture-vault-secret-32-bytes-min!!", CAMELFS_CONTAINER_URL: `http://127.0.0.1:${address.port}`, CAMELFS_CONTAINER_TOKEN: "fixture-token", CAMELFS_SELF_URL: "https://fixture.test", DEFAULT_MODEL: "mock/default", AUTO_SUSPEND_MODE:"enforce",NEW_TENANT_VM_MINUTES_PER_DAY:"1", ...tasks.vars },
