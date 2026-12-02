@@ -452,6 +452,13 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       -- V2-L1: durable ownership, independent of the prunable blob/tree caches.
       CREATE TABLE IF NOT EXISTS blob_index (hash TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS indexed_blob_trees (hash TEXT PRIMARY KEY);
+
+      -- The read-only workspace policy each holder (an agent id) writes under: workspaceAccessKey, never "".
+      CREATE TABLE IF NOT EXISTS holder_access (
+        holder TEXT PRIMARY KEY,
+        access_key TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
     `);
     const metaColumns = new Set(
       (this.sql.exec(`PRAGMA table_info(meta_objects)`).toArray() as unknown as Array<{ name: string }>).map(
@@ -993,6 +1000,21 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     return rows[0] ?? null;
   }
 
+  /**
+   * The read-only policies a write by `holder` must satisfy: the one its agent recorded (setHolderAccess) and the one
+   * its running VM was mounted with. Restricted ones only; a write with no holder is not an agent's.
+   */
+  private holderPolicies(holder: string, runningVm: VmRow | null): WorkspaceAccess[] {
+    if (!holder) return [];
+    const out: WorkspaceAccess[] = [];
+    const row = this.sql
+      .exec<{ access_key: string }>(`SELECT access_key FROM holder_access WHERE holder = ?`, holder)
+      .toArray()[0];
+    if (row) out.push(accessFromKey(row.access_key));
+    if (runningVm && runningVm.holder === holder) out.push(accessFromKey(runningVm.access_key));
+    return out.filter(isRestricted);
+  }
+
   private getVmRow(vmId: string): VmRow | null {
     const rows = this.sql
       .exec(`SELECT * FROM vms WHERE vm_id = ?`, vmId)
@@ -1307,6 +1329,34 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     return { refs };
   }
 
+  /**
+   * Records the read-only workspace policy `holder` (an agent id) runs under, `accessKey` as workspaceAccessKey
+   * makes it ("" clears it). Every write, restore and ref move by that holder is then checked here, whether or not
+   * a VM is running: the one check no Worker-side write path can skip. The AgentDO records it before handing out its
+   * repository (ensureAgentRepository).
+   */
+  async setHolderAccess(req: { holder: string; accessKey: string }): Promise<{ holder: string; accessKey: string }> {
+    this.requireLineage();
+    const holder = (req.holder ?? "").trim();
+    if (!holder) throw new ApiError(400, "invalid_request", "holder is required");
+    const accessKey = req.accessKey ?? "";
+    const access = normalizeWorkspaceAccess(accessFromKey(accessKey));
+    if (workspaceAccessKey(access) !== accessKey) {
+      throw new ApiError(400, "invalid_request", "accessKey: not a workspace access key");
+    }
+    if (accessKey) {
+      this.sql.exec(
+        `INSERT OR REPLACE INTO holder_access (holder, access_key, updated_at) VALUES (?, ?, ?)`,
+        holder,
+        accessKey,
+        Date.now(),
+      );
+    } else {
+      this.sql.exec(`DELETE FROM holder_access WHERE holder = ?`, holder);
+    }
+    return { holder, accessKey };
+  }
+
   async setRef(req: {
     ref: string;
     commit?: string;
@@ -1329,6 +1379,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
     const now = Date.now();
     const runningVm = this.getRunningVmByRef(refName);
+    // A read-only agent moves no ref: a checkpoint or a branch reset is a write it must not make.
+    if (this.holderPolicies((req.holder ?? "").trim(), runningVm).length > 0) throw workspaceReadOnlyError();
     if (runningVm && runningVm.lease_expires_at > now && runningVm.holder !== (req.holder ?? "")) {
       throw new ApiError(409, "ref_leased", `ref "${refName}" has an active VM leased by "${runningVm.holder}"`);
     }
@@ -1502,9 +1554,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
 
     const runningVm = this.getRunningVmByRef(refName);
-    if (runningVm && runningVm.holder === holder) {
-      // The holder's sandbox is read-only (in whole or in part): its file tools cannot write there either.
-      const denied = deniedWritePath(accessFromKey(runningVm.access_key), req);
+    // The holder's workspace is read-only (in whole or in part), VM or no VM: nothing it writes may change that part.
+    for (const access of this.holderPolicies(holder, runningVm)) {
+      const denied = deniedWritePath(access, req);
       if (denied !== null) throw workspaceReadOnlyError(denied || undefined);
     }
     if (runningVm && runningVm.holder !== holder) {
@@ -1914,7 +1966,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
 
     const runningVm = this.getRunningVmByRef(refName);
-    if (runningVm?.holder === holder && isRestricted(accessFromKey(runningVm.access_key))) {
+    if (this.holderPolicies(holder, runningVm).length > 0) {
       // A restore rewrites the whole tree, read-only paths included.
       throw workspaceReadOnlyError();
     }

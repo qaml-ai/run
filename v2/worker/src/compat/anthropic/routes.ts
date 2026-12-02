@@ -34,7 +34,7 @@ import { randomId } from "../../crypto.ts";
 import type { upsertKeyedAgent } from "../../index.ts";
 import { assertSafeWebhookUrl } from "../../lib/webhook-url.ts";
 import { assertSandboxPolicyConfirmed, sandboxPolicyKeys } from "../../lib/sandbox-policy.ts";
-import type { WorkspaceAccess } from "../../lib/workspace-access.ts";
+import { deniedWritePath, type WorkspaceAccess } from "../../lib/workspace-access.ts";
 import { CamelFsClient, vmPrewarmEnabled } from "../../camelfs.ts";
 import { DEFAULT_MODEL_ID, hasKnownModelPrice, modelImageInput, warmOpenRouterPrice } from "../../pi/models.ts";
 import { getTenantStub } from "../../tenant-do.ts";
@@ -1224,10 +1224,26 @@ function parseResourceInput(raw: unknown): ResourceInput {
  * workspace branch (as the agent itself, so a running workspace gets it live). The first file adds `MOUNT_NOTE` to
  * the agent's instructions, so the model knows where Managed Agents paths are.
  */
+/** Where a mounted file goes in the session agent's workspace repo. */
+function resourceRepoPath(input: ResourceInput): string {
+  const rel = input.mountPath ? input.mountPath.split("/").filter(Boolean).join("/") : input.fileId;
+  return `${UPLOADS_DIR.slice(1)}/${rel}`;
+}
+
+/**
+ * A file mount is written as the session agent, so its read-only workspace refuses it like any write of the agent
+ * (the lineage checks every one): refused here first, with the path, before a session or a write is made.
+ */
+function assertResourcesWritable(workspace: WorkspaceAccess | undefined, inputs: ResourceInput[]): void {
+  const denied = deniedWritePath(workspace, { puts: inputs.map((r) => ({ path: resourceRepoPath(r) })) });
+  if (denied !== null) {
+    throw new CompatError(403, "permission_error", `workspace_read_only: this session's environment makes '/${denied}' read-only, so a file cannot be mounted there`);
+  }
+}
+
 async function addFileResource(cma: Cma, doc: SessionDoc, input: ResourceInput): Promise<Json> {
   const { file, bytes } = await readFileBytes(cma.env, cma.tenant, cma.auth.tenantId, input.fileId);
-  const rel = input.mountPath ? input.mountPath.split("/").filter(Boolean).join("/") : (file.id as string);
-  const repoPath = `${UPLOADS_DIR.slice(1)}/${rel}`;
+  const repoPath = resourceRepoPath(input);
   const stub = getAgentStub(cma.env, doc.camelAgentId);
   const repo = await stub.ensureAgentRepository();
   const out = await new CamelFsClient(cma.env, cma.auth.tenantId).write(repo.lineage, {
@@ -1954,6 +1970,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     // config is kept.
     const network = sessionNetwork(env, snapshot);
     const workspace = sessionWorkspace(env);
+    assertResourcesWritable(workspace, resourceInputs);
     const sandbox = environmentSandbox(((env.config ?? {}) as Json));
     const config = {
       ...camelConfigFor(snapshot, { model: await modelRoute(cma, authorized) }),

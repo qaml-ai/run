@@ -233,6 +233,108 @@ describe("camelRun v2 read-only workspaces (SDK <-> workerd <-> CamelfsLineageDO
     assert.equal(await read("ref/a.txt"), "reference\n");
   });
 
+  /** A codemode script's `fs.writeFile` as the agent (tests/fixtures/camelfs-container-worker.ts). */
+  async function codemodeWrite(agentId: string, path: string, content = "pwned") {
+    const res = await fetch(`${workerUrl}/_test/codemode-write/${encodeURIComponent(agentId)}`, {
+      method: "POST",
+      body: JSON.stringify({ path, content }),
+    });
+    return { status: res.status, body: (await res.json()) as { error?: { code?: string; message?: string } } };
+  }
+
+  it("writes that skip the sandbox's mounts are refused by the lineage too, with no VM and with one", async () => {
+    const { camel, repo, commits, read } = await setup("ro-outside");
+    let agent = await camel.agents.upsert("ro-outside", {
+      model: "mock/default",
+      repoId: repo.repoId,
+      builtins: ["files", "bash", "delegate"],
+      workspace: { readOnly: true },
+    });
+    agent = await camel.agents.get("ro-outside");
+    const agentId = agent.summary.id;
+    const head = (await camel.repos.history(repo.repoId, { limit: 1 })).commits[0]!.commit;
+    const before = await commits();
+
+    const assertRefused = async (when: string) => {
+      const cm = await codemodeWrite(agentId, "README.md");
+      assert.equal(cm.status, 403, `${when}: codemode fs.writeFile ${JSON.stringify(cm.body)}`);
+      assert.equal(cm.body.error?.code, "workspace_read_only");
+      // The lineage itself, for anything that writes as the agent (codemode, dreaming, the facades' uploads).
+      await assert.rejects(
+        camel.repos.write(repo.repoId, { holder: agentId, message: "as the agent", puts: [{ path: "README.md", content: "pwned" }] }),
+        /workspace_read_only/,
+        `${when}: a write as the agent`,
+      );
+      await assert.rejects(
+        camel.repos.write(repo.repoId, { holder: agentId, message: "as the agent", puts: [{ path: "new.txt", content: "pwned" }] }),
+        /workspace_read_only/,
+        `${when}: a new file as the agent`,
+      );
+      await assert.rejects(camel.repos.restore(repo.repoId, { targetCommit: head, holder: agentId }), /workspace_read_only/, `${when}: restore`);
+      await assert.rejects(
+        camel.repos.updateRef(repo.repoId, { ref: "refs/checkpoints/x", commit: head, holder: agentId }),
+        /workspace_read_only/,
+        `${when}: a ref move as the agent`,
+      );
+      for (const call of [
+        `[CALL:write {"path":"README.md","content":"pwned"}]`,
+        `[CALL:edit {"path":"README.md","oldText":"seed","newText":"pwned"}]`,
+      ]) {
+        assert.match((await agent.run(`Try ${call}`)).text, /workspace_read_only/, `${when}: ${call}`);
+      }
+      // A delegated child shares the workspace and its policy: its writes are refused the same way.
+      const child = await agent.run(`Delegate [CALL:delegate(${JSON.stringify({
+        key: "ro-outside-child",
+        prompt: `Try [CALL:write ${JSON.stringify({ path: "README.md", content: "pwned" })}]`,
+      })})]`);
+      assert.match(child.text, /workspace_read_only/, `${when}: the delegated child's write: ${child.text}`);
+      const childAgent = await camel.agents.get("ro-outside-child");
+      assert.deepEqual(childAgent.summary.workspace, { readOnly: true });
+      assert.equal((await codemodeWrite(childAgent.summary.id, "README.md")).status, 403, `${when}: the child's codemode write`);
+    };
+
+    await assertRefused("no VM");
+    const booted = await agent.run(`Read [CALL:bash {"command":"cat README.md"}]`);
+    assert.match(booted.text, /seed readme/);
+    await assertRefused("VM running");
+
+    assert.equal(await commits(), before, "a read-only workspace produced a commit");
+    assert.equal(await read("README.md"), "seed readme\n");
+    // Other holders (the tenant itself) are not the agent: the policy is the agent's.
+    await camel.agents.upsert("ro-outside", { workspace: null });
+    await camel.agents.upsert("ro-outside-child", { workspace: null });
+    // Writable again: the lineage forgets the policy, and the next command replaces the read-only VM.
+    assert.match((await agent.run(`Write [CALL:bash {"command":"echo z > README.md && cat README.md"}]`)).text, /\bz\b/);
+    const ok = await codemodeWrite(agentId, "codemode.txt", "ok");
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.equal(await read("codemode.txt"), "ok");
+  });
+
+  it("read-only paths outside the sandbox: codemode and writes as the agent keep to the writable part", async () => {
+    const { camel, repo, read } = await setup("ro-outside-paths");
+    let agent = await camel.agents.upsert("ro-outside-paths", {
+      model: "mock/default",
+      repoId: repo.repoId,
+      builtins: ["files"],
+      workspace: { readOnlyPaths: ["ref"] },
+    });
+    agent = await camel.agents.get("ro-outside-paths");
+    const agentId = agent.summary.id;
+    assert.equal((await codemodeWrite(agentId, "ref/a.txt")).status, 403);
+    assert.equal((await codemodeWrite(agentId, "/workspace/./ref/new.txt")).status, 403, "a respelled path is the same path");
+    const ok = await codemodeWrite(agentId, "scratch/c.txt", "ok");
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    const asAgent = (req: { deletes?: string[]; moves?: Array<{ from: string; to: string }> }) =>
+      camel.repos.write(repo.repoId, { holder: agentId, message: "as the agent", ...req });
+    await assert.rejects(asAgent({ deletes: ["ref"] }), /workspace_read_only/, "removing an ancestor of a read-only path");
+    await assert.rejects(asAgent({ moves: [{ from: "ref/a.txt", to: "scratch/a.txt" }] }), /workspace_read_only/);
+    await assert.rejects(asAgent({ moves: [{ from: "scratch/s.txt", to: "ref/s.txt" }] }), /workspace_read_only/);
+    await asAgent({ moves: [{ from: "scratch/s.txt", to: "scratch/t.txt" }] });
+    assert.equal(await read("ref/a.txt"), "reference\n");
+    assert.equal(await read("scratch/c.txt"), "ok");
+    assert.equal(await read("scratch/t.txt"), "scratch\n");
+  });
+
   it("rejects an invalid workspace policy", async () => {
     const { camel, repo } = await setup("ro-invalid");
     await assert.rejects(

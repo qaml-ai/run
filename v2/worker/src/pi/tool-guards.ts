@@ -10,6 +10,7 @@ import {
 } from "../lib/no-redirect.ts";
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../lib/webhook-url.ts";
 import { assertUrlHostAllowed, type NetworkPolicy } from "../lib/network-policy.ts";
+import { assertWorkspaceWritable } from "../lib/workspace-access.ts";
 import { ApiError, type AgentConfig, type CustomToolSpec, type Env } from "../types.ts";
 
 const MAX_WEB_FETCH_REDIRECTS = 5;
@@ -190,6 +191,8 @@ export function createCodemodeFsGlobals(opts: CodemodeFsGlobalsOptions): Codemod
         const tuple = Array.isArray(rawArgs) ? rawArgs : [rawArgs];
         const filePath = normalizeRepoPath(String(tuple[0] ?? ""));
         const content = String(tuple[1] ?? "");
+        // The lineage refuses it too (every write by this agent is checked there); this names the path first.
+        assertWorkspaceWritable(cfg.workspace, { puts: [{ path: filePath }] });
         const { repoId, lineage, branch } = await opts.ensureAgentRepository();
         const cfs = new CamelFsClient(opts.env, cfg.tenantId);
         const out = await cfs.write(lineage, {

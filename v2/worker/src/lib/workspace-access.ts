@@ -2,9 +2,12 @@
  * Read-only workspaces: what an agent's sandbox may change in `/workspace`.
  *
  * Enforced in the container (camelfsd mounts the overlay, or bind mounts each read-only path,
- * MS_RDONLY), so it holds for `bash` and everything it runs, not only for the file tools. The
- * Worker-side file tools and the lineage DO check the same policy so they fail fast with a clear
- * `workspace_read_only` error and never commit read-only content.
+ * MS_RDONLY), so it holds for `bash` and everything it runs, not only for the file tools. Writes
+ * that do not go through the container (the file tools, codemode `fs.*`, browser screenshots,
+ * dreaming, the facades' uploads as the agent) are checked by the lineage DO: the AgentDO records
+ * its policy there per holder (`CamelfsLineageDO.setHolderAccess`, from `ensureAgentRepository`),
+ * and every write, restore and ref move by that holder is checked against it, VM or no VM. The
+ * Worker-side tools check the same policy first so the model reads a clear `workspace_read_only`.
  *
  * Mirrors `NormalizeAccess` in v2/camelfsd/internal/cfcontainer/access.go.
  */
@@ -86,10 +89,24 @@ function cleanRel(path: string): string {
     .join("/");
 }
 
+/**
+ * Workspace subtrees that stay writable under any policy. Empty today. This is the hook for one that must (for
+ * example Managed Agents' `/mnt/session/outputs` under a read-only workspace): add it here, which every Worker-side
+ * check and the lineage DO use, and give it a writable mount in camelfsd (`internal/cfcontainer/access.go`), or bash
+ * and the file tools disagree about it.
+ */
+export const WRITABLE_UNDER_READ_ONLY: readonly string[] = [];
+
+function alwaysWritable(rel: string): boolean {
+  return WRITABLE_UNDER_READ_ONLY.some((p) => rel === p || rel.startsWith(`${p}/`));
+}
+
 /** Whether changing the repo-relative `path` is refused. */
 export function deniesWrite(access: WorkspaceAccess | undefined, path: string): boolean {
-  if (access?.readOnly) return true;
+  if (!isRestricted(access)) return false;
   const rel = cleanRel(path);
+  if (alwaysWritable(rel)) return false;
+  if (access?.readOnly) return true;
   return (access?.readOnlyPaths ?? []).some((p) => rel === p || rel.startsWith(`${p}/`));
 }
 

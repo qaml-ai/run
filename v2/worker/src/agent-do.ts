@@ -75,7 +75,7 @@ import {
   webhookSubscribes,
 } from "./webhooks.ts";
 import { executeAgentWorkflow, type WorkflowExecutionSummary } from "./workflows.ts";
-import { isRestricted, normalizeWorkspaceAccess } from "./lib/workspace-access.ts";
+import { isRestricted, normalizeWorkspaceAccess, workspaceAccessKey } from "./lib/workspace-access.ts";
 import { assertEnvironmentNetwork } from "./lib/sandbox-env.ts";
 import { SANDBOX_POLICY_VERSION } from "./lib/sandbox-policy.ts";
 
@@ -952,7 +952,39 @@ export class AgentDO extends DurableObject<Env> {
     this.ctx.waitUntil(new Promise<void>(resolve => setTimeout(() => { void push().finally(resolve); }, wait)));
   }
 
+  /**
+   * The agent's repository, after recording its read-only workspace policy in that lineage (syncWorkspaceAccess):
+   * every write path an agent has goes through here first, so the lineage refuses read-only content VM or no VM.
+   */
   async ensureAgentRepository(): Promise<{
+    repoId: string;
+    lineage: string;
+    branch: string;
+  }> {
+    const repo = await this.resolveAgentRepository();
+    await this.syncWorkspaceAccess(repo.lineage);
+    return repo;
+  }
+
+  /**
+   * Records `workspace` (agent config) as this agent's holder policy in `lineage`, once per change of either. A
+   * failure throws: a write must not proceed when the lineage may not know the agent is read-only.
+   */
+  private async syncWorkspaceAccess(lineage: string): Promise<void> {
+    const cfg = this.requireConfig();
+    const sql = this.ctx.storage.sql;
+    const want = `${lineage}\n${workspaceAccessKey(cfg.workspace)}`;
+    const have = sql
+      .exec<{ v: string }>("SELECT v FROM runtime_kv WHERE k = 'workspace_access_synced'")
+      .toArray()[0]?.v;
+    if (have === want) return;
+    // A writable agent that never recorded a policy has nothing to clear.
+    if (have === undefined && !isRestricted(cfg.workspace)) return;
+    await new CamelFsClient(this.env, cfg.tenantId).setHolderAccess(lineage, cfg.id, cfg.workspace);
+    sql.exec("INSERT OR REPLACE INTO runtime_kv (k, v) VALUES ('workspace_access_synced', ?1)", want);
+  }
+
+  private async resolveAgentRepository(): Promise<{
     repoId: string;
     lineage: string;
     branch: string;
@@ -3107,6 +3139,8 @@ export class AgentDO extends DurableObject<Env> {
       );
     }
     this.writeConfig(merged);
+    // A changed read-only policy is recorded in the agent's lineage now, not only before its next write.
+    if (incoming.workspace !== undefined && merged.repoId) await this.ensureAgentRepository();
     if (!existing && this.env.ANALYTICS) {
       const resolved = this.ensurePiEngine().resolveDefaultConfig(merged, initialRun?.hints?.defaultModel ?? incoming.defaultModel);
       this.ctx.waitUntil(resolved.then(({ model }) => recordCamelRunAnalytics(this.env.ANALYTICS, {

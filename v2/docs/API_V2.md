@@ -176,7 +176,11 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     workspace; neither is ever persisted. A changed policy takes effect at the next command: the VM is replaced, never
     reused. Only the Cloudflare Containers backend mounts read-only workspaces; an external `CAMELFS_URL` backend fails
     the command with `501 workspace_read_only_unsupported`. The owner's own repo API (`/v2/repos/:id/write`) is
-    unaffected. Read-only is a mount option, so a read-only VM may boot on a warm-pool container; a VM is never
+    unaffected, except for a write that names the agent as its `holder`. Writes that do not go through the VM's mounts
+    (the file tools, codemode `fs.writeFile`, screenshots, dreaming, a facade's upload into the session agent's
+    workspace, a repo API call with `holder` set to the agent's id) are checked by the lineage itself, VM or no VM: the
+    agent records its policy there (per holder) before it touches its repo, and every write, restore and ref move it
+    makes into read-only content is `403 workspace_read_only`. Dreaming checks `MEMORY.md` before its model call. Read-only is a mount option, so a read-only VM may boot on a warm-pool container; a VM is never
     reused or resumed (keep-warm) under another workspace or network policy. Delegated children inherit the parent's
     workspace policy, as they do its network policy.
   - `sandbox: { packages?: { pip?, npm?, cargo?, go? }, setup?: (string | { command, cwd? })[], env?: Record<string,

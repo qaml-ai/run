@@ -157,6 +157,9 @@ keeps that by default and adds an environment-level, sandbox-enforced mode (`v2/
   true }`. Nothing it runs, `bash` included, can change `/workspace`, and nothing is committed. `/tmp` and `$HOME` stay
   writable scratch that is never persisted.
 - `metadata["camelrun.read_only_paths"] = "ref,vendor/lib"`: only those subtrees are read-only.
+- A file resource is written into the workspace as the session agent, so it is refused in a read-only part:
+  `sessions.create` with such a resource is `403 permission_error` (`workspace_read_only`) before the session is made,
+  and `resources.add` is refused the same way. With `read_only_paths`, mounts outside those paths work.
 - `metadata["camelrun.workspace"] = "read_write"` (or neither key): writable, as in Managed Agents.
 
 Tool flags never imply a read-only workspace: they select tools only (Tool selection below). An agent without `write`

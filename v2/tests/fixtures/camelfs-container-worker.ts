@@ -1,7 +1,9 @@
 import app, { type CamelfsLineageDO, type CamelfsContainerDO } from "../../worker/src/index.ts";
-import type { Env } from "../../worker/src/types.ts";
+import type { AgentConfig, Env } from "../../worker/src/types.ts";
 import { ApiError, extractApiError } from "../../worker/src/types.ts";
 import type { NetworkPolicy } from "../../worker/src/lib/network-policy.ts";
+import { getAgentStub } from "../../worker/src/agent-do.ts";
+import { createCodemodeFsGlobals } from "../../worker/src/pi/tool-guards.ts";
 
 export * from "../../worker/src/index.ts";
 
@@ -53,6 +55,23 @@ export default {
       const stub = namespace.get(namespace.idFromName(decodeURIComponent(exec[1]!)));
       const body = (await request.json()) as { command: string; networkKey?: string; accessKey?: string };
       return asJson(() => (stub as unknown as CamelfsLineageDO).execVm(decodeURIComponent(exec[2]!), { execId: `t${Date.now()}`, ...body }));
+    }
+    // A codemode script's `await fs.writeFile(path, content)` as the agent (the global its codemode tool exposes).
+    const codemodeWrite = /^\/_test\/codemode-write\/([^/]+)$/.exec(url.pathname);
+    if (codemodeWrite && request.method === "POST") {
+      const stub = getAgentStub(env, decodeURIComponent(codemodeWrite[1]!));
+      const { path, content } = (await request.json()) as { path: string; content: string };
+      return asJson(async () => {
+        const cfg = await stub.getState();
+        const writeFile = createCodemodeFsGlobals({
+          env,
+          getConfig: () => cfg as unknown as AgentConfig,
+          ensureAgentRepository: () => stub.ensureAgentRepository(),
+          onFilesChanged() {},
+          async onRepoCommit() {},
+        }).find((g) => g.name === "fs.writeFile")!;
+        return writeFile.execute([path, content], {} as never, {} as never);
+      });
     }
     return app.fetch(request, env, ctx);
   },
