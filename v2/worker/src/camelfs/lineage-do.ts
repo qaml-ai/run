@@ -156,6 +156,8 @@ interface ContainerExecResponse {
   stderrTruncated?: boolean;
   stdoutBytes?: number;
   stderrBytes?: number;
+  /** The first delta chunk after the command, when the exec asked for it (`collect`); absent from older images. */
+  delta?: ContainerDeltaResponse;
 }
 
 interface WorkspaceFileOp {
@@ -2350,6 +2352,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       vm.lease_epoch,
     );
 
+    // The exec also returns the workspace's first delta chunk, so a command and its commit take one daemon round trip
+    // (a read-only workspace has nothing to collect). An image without it answers without `delta`: collected below.
+    const collect = !req.commit?.skip && !accessFromKey(vm.access_key).readOnly;
     const execOut = await this.vmDaemon<ContainerExecResponse>(vmId, "/exec", {
       vmId,
       execId,
@@ -2357,6 +2362,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       cwd: req.cwd ?? "",
       env: req.env ?? {},
       timeoutS,
+      ...(collect ? { collect: { maxBytes: DELTA_CHUNK_MAX_BYTES, maxPuts: DELTA_CHUNK_MAX_PUTS } } : {}),
     });
     const durationMs = Math.max(Date.now() - startedAt, 1);
     // Collecting and committing a large delta takes its own time; stay "active" through it.
@@ -2376,7 +2382,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const collectAt = Date.now();
     if (!req.commit?.skip) {
       try {
-        staged = await this.collectWorkspaceDelta(vmId);
+        staged = await this.collectWorkspaceDelta(vmId, false, execOut.delta);
         if (staged.updates.length > 0) {
           const author = (req.commit?.author ?? "").trim() || `agent:${vm.holder}`;
           const message =
@@ -2478,7 +2484,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
    * arrive (small ones through the SQLite write-through + outbox, large ones straight to R2), so
    * only one chunk of file data is ever in memory and the subrequest count stays bounded.
    */
-  private async collectWorkspaceDelta(vmId: string, preserve=false): Promise<StagedWorkspaceDelta> {
+  /** `first`: the first chunk, when the exec already returned it (`/exec` with `collect`); later chunks are fetched. */
+  private async collectWorkspaceDelta(vmId: string, preserve=false, first?: ContainerDeltaResponse): Promise<StagedWorkspaceDelta> {
     const staged: StagedWorkspaceDelta = { updates: [], deltaIds: [], chunks: 0, twoPhase: true };
     // A read-only workspace is mounted read-only: it never has changes and never produces a commit.
     // (Its daemon would refuse the collect with 409 workspace_read_only.)
@@ -2486,8 +2493,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const seen = new Set<string>();
     let directR2Puts = 0;
     let afterPath = "";
-    for (;;) {
-      const chunk = await this.vmDaemon<ContainerDeltaResponse>(vmId, "/collect_delta", {
+    for (let pending = first?.deltaId ? first : undefined; ; pending = undefined) {
+      const chunk = pending ?? await this.vmDaemon<ContainerDeltaResponse>(vmId, "/collect_delta", {
         vmId,
         twoPhase: true,
         afterPath,
