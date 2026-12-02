@@ -1081,7 +1081,6 @@ async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, ru
             }
             return { approved: ev.result === "allow", wait: false as const, ...(denyMessage ? { message: denyMessage } : {}) };
           });
-          await answerOrRefusal("approval", body);
           const logged: LoggedEvent = {
             id: `sevt_c${(ref as string).slice("sevt_t".length)}`,
             processed_at: now,
@@ -1090,7 +1089,26 @@ async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, ru
             type: "user.tool_confirmation",
             ...(denyMessage ? { deny_message: denyMessage } : {}),
           };
-          doc.logged.push(logged);
+          // The confirmation is in the session document before the tool call is answered: the run resumes at once,
+          // and a stream that reads the tool result must find the confirmation that precedes it (`stream.ts`, rule
+          // 3). A confirmation the agent does not take is removed again. One already logged for the call is not
+          // written twice (the agent refuses the second answer).
+          const prelog = body.ok && !doc.logged.some((e) => e.id === logged.id);
+          if (prelog) {
+            doc.logged.push(logged);
+            doc.logged = doc.logged.slice(-MAX_LOGGED_EVENTS);
+            await saveSession(cma, doc);
+          }
+          try {
+            await answerOrRefusal("approval", body);
+          } catch (err) {
+            if (prelog) {
+              doc.logged = doc.logged.filter((e) => e !== logged);
+              await saveSession(cma, doc);
+            }
+            throw err;
+          }
+          if (!prelog) doc.logged.push(logged);
           logChanged = true;
           out.push({ ...logged });
         }

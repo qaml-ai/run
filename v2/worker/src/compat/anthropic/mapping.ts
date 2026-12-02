@@ -697,7 +697,8 @@ export function buildSessionEvents(input: {
       }
     }
     if (status === "input_required") {
-      const waiting = input.pending.filter((p) => p.runId === runId);
+      // A call already confirmed is not waiting: the facade logs a confirmation just before the agent takes it.
+      const waiting = input.pending.filter((p) => p.runId === runId && !confirmations.has(`sevt_t${encodeCallId(p.toolCallId)}`));
       if (waiting.length > 0) {
         idle(
           `a${encodeCallId(waiting[0]!.toolCallId)}`,
