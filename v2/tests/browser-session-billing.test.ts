@@ -43,6 +43,9 @@ interface Harness {
   /** `at` fixes the clock (exact billed times); otherwise it is real time plus `skew`. */
   clock: { skew: number; at?: number };
   recorded: { times: { startTime?: number; endTime?: number } | null };
+  /** Browser Run sessions acquired and not yet released (Chromium). */
+  browsers: Set<string>;
+  sql: SqlStorage;
 }
 
 function harness(opts: {
@@ -50,6 +53,10 @@ function harness(opts: {
   settings?: Partial<BrowserSessionSettings>;
   connectionIdleMs?: number;
   tenantSessions?: SessionManagerHost["tenantSessions"];
+  /** The object's SQLite, shared to model a restart (a new manager on the same storage). */
+  sql?: SqlStorage;
+  /** Runs before a driver release (it can hang, to model a restart mid-release). */
+  onRelease?: (remoteId: string | null) => Promise<void>;
 } = {}): Harness {
   const engine = opts.engine ?? "chromium";
   const browser = new FakeBrowser({ pages: structuredClone(PAGES), persistent: engine === "chromium", unsupported: engine === "kitesurf" ? ["Cloudflare.getLiveView"] : [] });
@@ -58,19 +65,29 @@ function harness(opts: {
   const clock: Harness["clock"] = { skew: 0 };
   const recorded: Harness["recorded"] = { times: null };
   let remote = 0;
+  const browsers = new Set<string>();
+  const sql = opts.sql ?? nodeSqlStorage();
   const driver = (provider: "cloudflare" | "cdp", eng: string): SessionDriver => ({
     provider,
     engine: eng as SessionDriver["engine"],
     billing: "platform",
     persistent: eng === "chromium",
     liveView: eng === "chromium",
-    acquire: async () => (eng === "chromium" ? `remote-${++remote}` : null),
+    acquire: async () => {
+      if (eng !== "chromium") return null;
+      const id = `remote-${++remote}`;
+      browsers.add(id);
+      return id;
+    },
     connect: async () => browser.socket(),
-    release: async () => {},
+    release: async (remoteId) => {
+      await opts.onRelease?.(remoteId);
+      if (remoteId) browsers.delete(remoteId);
+    },
     recordedTimes: async () => recorded.times,
   });
   const manager = new BrowserSessionManager({
-    sql: nodeSqlStorage(),
+    sql,
     env: { VAULT_SECRET: "browser-session-test-vault-secret-32b", BROWSER: undefined as never },
     now: () => clock.at ?? Date.now() + clock.skew,
     settings: () => settings,
@@ -84,7 +101,7 @@ function harness(opts: {
     ...(opts.connectionIdleMs !== undefined ? { connectionIdleMs: opts.connectionIdleMs } : {}),
     ...(opts.tenantSessions ? { tenantSessions: opts.tenantSessions } : {}),
   });
-  return { manager, browser, usage, clock, recorded };
+  return { manager, browser, usage, clock, recorded, browsers, sql };
 }
 
 async function code(p: Promise<unknown>): Promise<string> {
@@ -349,5 +366,124 @@ describe("browser session billing: the tenant's open Chromium cap", () => {
     assert.equal((await tenant.getProfile())?.browserSessionLimit, 20);
     await b.manager.closeAll("t");
     assert.equal(await open(), 0);
+  });
+});
+
+describe("browser session billing: reopen and an interrupted close (#1443)", () => {
+  it("reopens a closed name within 24 hours: a new session with one browser and one lease, the old one kept under its own id", async (t) => {
+    const { tenant } = await tenantObject(t);
+    const leases = {
+      acquire: (sessionId: string, ttlMs: number) => tenant.acquireBrowserSessionLease("agent-r", sessionId, ttlMs),
+      release: (sessionId: string) => tenant.releaseBrowserSessionLease("agent-r", sessionId),
+    };
+    const h = harness({ tenantSessions: leases });
+    h.clock.at = 1_000_000;
+    await h.manager.open({ name: "r" }, ctx);
+    h.clock.at += 10 * 60_000;
+    await executeSessionTool(h.manager, "browser_close", { session: "r" }, ctx);
+    assert.equal(h.browsers.size, 0);
+    assert.equal((await tenant.openBrowserSessions()).open, 0);
+
+    h.clock.at += 60_000;
+    await h.manager.open({ name: "r" }, ctx);
+    const rows = h.manager.list().sessions;
+    const archived = rows.find((r) => r.id !== "r")!;
+    assert.match(String(archived.id), /^r~[0-9a-f]{8}$/, "the earlier session keeps its own id");
+    assert.equal(archived.status, "closed");
+    assert.equal(h.manager.store.get("r")?.status, "open");
+    assert.equal(h.browsers.size, 1, "one live browser");
+    assert.equal((await tenant.openBrowserSessions()).open, 1, "one lease");
+    // Its pending reconciliation moved with it.
+    assert.ok(h.manager.store.getPendingBill(String(archived.id)));
+
+    h.clock.at += 5 * 60_000;
+    await h.manager.closeAll("t");
+    assert.equal(h.usage.length, 2, "each session billed once");
+    assert.deepEqual(h.usage.map((u) => u.usage.browserMsUsed), [10 * 60_000, 5 * 60_000]);
+    assert.equal(h.browsers.size, 0);
+    assert.equal((await tenant.openBrowserSessions()).open, 0);
+  });
+
+  it("releases the browser and the lease when the open fails after Browser Run gave a browser", async (t) => {
+    const { tenant } = await tenantObject(t);
+    const h = harness({
+      tenantSessions: {
+        acquire: (sessionId, ttlMs) => tenant.acquireBrowserSessionLease("agent-f", sessionId, ttlMs),
+        release: (sessionId) => tenant.releaseBrowserSessionLease("agent-f", sessionId),
+      },
+    });
+    const store = h.manager.store as unknown as { insert: (row: unknown) => void };
+    const insert = store.insert.bind(store);
+    store.insert = () => {
+      store.insert = insert;
+      throw new Error("injected: insert failed");
+    };
+    assert.equal(await code(h.manager.open({ name: "f" }, ctx)), "Error: injected: insert failed");
+    assert.equal(h.browsers.size, 0, "the browser was released");
+    assert.equal((await tenant.openBrowserSessions()).open, 0, "the lease was released");
+    await h.manager.open({ name: "f" }, ctx);
+    assert.equal(h.browsers.size, 1);
+    await h.manager.closeAll("t");
+  });
+
+  it("finishes a close a restart interrupted: the lease is released and a 4-hour session is billed $0.48 once", async (t) => {
+    const { tenant } = await tenantObject(t);
+    const leases = {
+      acquire: (sessionId: string, ttlMs: number) => tenant.acquireBrowserSessionLease("agent-c", sessionId, ttlMs),
+      release: (sessionId: string) => tenant.releaseBrowserSessionLease("agent-c", sessionId),
+    };
+    const sql = nodeSqlStorage();
+    // Before the restart: the release never comes back (the object is evicted while waiting on it).
+    const before = harness({
+      sql,
+      tenantSessions: { acquire: leases.acquire, release: () => new Promise<void>(() => {}) },
+    });
+    before.clock.at = 1_000_000;
+    await before.manager.open({ name: "c", idleTimeoutSeconds: 1200 }, ctx);
+    for (let at = 15 * 60_000; at < SESSION_LIMITS.maxLifetimeMs; at += 15 * 60_000) {
+      before.clock.at = 1_000_000 + at;
+      await before.manager.snapshot("c", ctx, {});
+    }
+    before.clock.at = 1_000_000 + SESSION_LIMITS.maxLifetimeMs;
+    void before.manager.reap();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(before.manager.store.get("c")?.status, "closed");
+    assert.equal(before.usage.length, 0, "the restart came before the bill");
+    assert.equal((await tenant.openBrowserSessions()).open, 1, "the lease is still held");
+
+    // After the restart: a new manager on the same storage, its alarm due.
+    const after = harness({ sql, tenantSessions: leases });
+    after.clock.at = 1_000_000 + SESSION_LIMITS.maxLifetimeMs + SESSION_LIMITS.pendingBillRetryMs;
+    await after.manager.reap();
+    await after.manager.reap();
+    assert.equal((await tenant.openBrowserSessions()).open, 0, "the lease is gone");
+    assert.equal(after.usage.length, 1, "billed once across two recoveries");
+    const { usage, bill } = after.usage[0]!;
+    assert.equal(usage.browserMsUsed, SESSION_LIMITS.maxLifetimeMs);
+    assert.equal(bill.closedBy, "max_lifetime");
+    assert.equal(browserCostUsd("chromium", usage.browserMsUsed!, bill.usdPerHour), 0.48);
+    // What is left is the reconciliation, which charges nothing.
+    const pending = after.manager.store.getPendingBill("c")!;
+    assert.equal((pending.input as { releaseOwed?: boolean }).releaseOwed, undefined);
+    assert.equal((pending.input as { billedMs?: number }).billedMs, SESSION_LIMITS.maxLifetimeMs);
+  });
+
+  it("bills a close that finishes in this object once, even when the alarm runs recovery during its release", async () => {
+    let unblock!: () => void;
+    const gate = new Promise<void>((r) => (unblock = r));
+    const h = harness({ onRelease: () => gate });
+    h.clock.at = 1_000_000;
+    await h.manager.open({ name: "g" }, ctx);
+    h.clock.at += 60 * 60_000;
+    const closing = h.manager.close("g", "close");
+    await new Promise((r) => setTimeout(r, 10));
+    h.clock.at += SESSION_LIMITS.pendingBillRetryMs + 1;
+    await h.manager.reap();
+    assert.equal(h.usage.length, 0, "recovery leaves an in-progress close alone");
+    unblock();
+    await closing;
+    await h.manager.reap();
+    assert.equal(h.usage.length, 1);
+    assert.equal(h.usage[0]!.usage.browserMsUsed, 60 * 60_000 + SESSION_LIMITS.pendingBillRetryMs + 1);
   });
 });
