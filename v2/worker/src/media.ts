@@ -10,10 +10,11 @@ import { getTenantStub, platformCreditReserve } from "./tenant-do.ts";
 import { assertMockModelAllowed, isMockModel, requireProductionBinding, testOverrideUrl } from "./lib/runtime-env.ts";
 import { ApiError, jsonResponse, type Env } from "./types.ts";
 
+// MONEY: configured first-party reserve tenants skip the balance check but not a hard monthly cap (#1442).
 async function assertPlatformBalance(env: Env, tenantId: string): Promise<void> {
-  if (platformCreditReserve(env, tenantId)) return;
   const profile = await getTenantStub(env, tenantId).getProfile();
-  await withFundingReport(env, { tenantId, billing: "platform", surface: "media" }, () => assertPlatformFunds(profile));
+  const firstParty = Boolean(platformCreditReserve(env, tenantId));
+  await withFundingReport(env, { tenantId, billing: "platform", surface: "media" }, () => assertPlatformFunds(profile, undefined, firstParty));
 }
 
 // Minimal valid 1x1 transparent PNG: the canned output of a mock image model (refused in production)
@@ -682,6 +683,33 @@ export async function handleImageGenerateRequest(
       const msg = err instanceof Error ? err.message : "Failed to read upstream image response";
       throw new ApiError(502, "image_generation_failed", msg);
     }
+    // Billed per token from the provider's usage; a platform image without usage is not billed at a guess.
+    const billed = imagePrice ? imageCostUsd(imagePrice, json.usage) : null;
+    if (platformKey && billed === null) {
+      console.error(JSON.stringify({ event: "image_cost_unreported", tenantId, model, refId: `img:${imageId}` }));
+      throw new ApiError(502, "image_cost_unreported", "The provider reported no token usage for the image, so it cannot be billed");
+    }
+    costUsd = billed?.costUsd ?? 0;
+    usageTokens = billed ? { inputTokens: billed.inputTokens, outputTokens: billed.outputTokens } : usageTokens;
+    if (costUsd > 0) {
+      // MONEY: the response is the terminal state; it is not sent until TenantDO acknowledged the charge.
+      // The provider bills the generation once it answered with usage, so the charge settles here, before the image is
+      // downloaded, validated or written to R2: a later failure still bills what was used (#1442). A client retry is
+      // a new generation and a new charge.
+      // Tenants on their own OpenAI key pay the provider directly: the platform charge is $0 (catalog cost
+      // stays in the response for the caller's information), and usage is recorded as own-key.
+      await settleUsageNow(env, tenantId, {
+        responseCount: 0,
+        refId: `img:${imageId}`,
+        model,
+        inputTokens: usageTokens.inputTokens,
+        outputTokens: usageTokens.outputTokens,
+        vmMs: 0,
+        costUsd: platformKey ? costUsd : 0,
+        note: referenceImages.length > 0 ? "POST /v2/images (edit)" : "POST /v2/images",
+        ...(platformKey ? {} : { byok: true }),
+      }, "POST /v2/images");
+    }
     const first = json.data?.[0];
     if (typeof first?.b64_json === "string" && first.b64_json.trim()) {
       imageBytes = decodeBase64(first.b64_json, "upstream image b64_json");
@@ -708,14 +736,6 @@ export async function handleImageGenerateRequest(
     } else {
       throw new ApiError(502, "image_generation_failed", "Upstream image response contained neither b64_json nor url");
     }
-    // Billed per token from the provider's usage; a platform image without usage is not billed at a guess.
-    const billed = imagePrice ? imageCostUsd(imagePrice, json.usage) : null;
-    if (platformKey && billed === null) {
-      console.error(JSON.stringify({ event: "image_cost_unreported", tenantId, model, refId: `img:${imageId}` }));
-      throw new ApiError(502, "image_cost_unreported", "The provider reported no token usage for the image, so it cannot be billed");
-    }
-    costUsd = billed?.costUsd ?? 0;
-    usageTokens = billed ? { inputTokens: billed.inputTokens, outputTokens: billed.outputTokens } : usageTokens;
   }
 
   // Provider output can come from a tenant-configured endpoint. Inspect bytes before writing to public media storage.
@@ -736,23 +756,6 @@ export async function handleImageGenerateRequest(
         createdAt: String(Date.now()),
       },
     });
-  }
-
-  if (costUsd > 0) {
-    // MONEY: the response is the terminal state; it is not sent until TenantDO acknowledged the charge.
-    // Tenants on their own OpenAI key pay the provider directly: the platform charge is $0 (catalog cost
-    // stays in the response for the caller's information), and usage is recorded as own-key.
-    await settleUsageNow(env, tenantId, {
-      responseCount: 0,
-      refId: `img:${imageId}`,
-      model,
-      inputTokens: usageTokens.inputTokens,
-      outputTokens: usageTokens.outputTokens,
-      vmMs: 0,
-      costUsd: platformKey ? costUsd : 0,
-      note: referenceImages.length > 0 ? "POST /v2/images (edit)" : "POST /v2/images",
-      ...(platformKey ? {} : { byok: true }),
-    }, "POST /v2/images");
   }
 
   return jsonResponse({

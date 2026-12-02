@@ -729,9 +729,9 @@ describe("B5: ElevenLabs ask_agent budget tracking & settlement preserves agentC
         settledCharges.push(input);
         return { settled: true };
       },
-      async addCredits(input: { amountUsd: number; refId: string }) {
+      async correctUsageCharge(input: { amountUsd: number; refId: string }) {
         refundedCredits.push(input);
-        return { balanceUsd: 10 };
+        return { creditedUsd: input.amountUsd, balanceUsd: 10 };
       },
       async upsertVoiceCallIndex() {},
       async updateVoiceCallIndex() {},
@@ -885,8 +885,8 @@ describe("B5: ElevenLabs ask_agent budget tracking & settlement preserves agentC
         async settleUsage() {
           return { settled: true };
         },
-        async addCredits() {
-          return { balanceUsd: 100 };
+        async correctUsageCharge() {
+          return { creditedUsd: 0, balanceUsd: 100 };
         },
         async upsertVoiceCallIndex() {},
         async updateVoiceCallIndex() {},

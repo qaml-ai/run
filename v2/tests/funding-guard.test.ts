@@ -325,3 +325,36 @@ test("a browser session cap of 0 or under the open sessions is confirmed and aud
     ["browser_session_limit", null, "0", "confirmed: runaway browser use"],
   ]);
 });
+
+test("#1442: a voice usage correction credits once and takes the amount off the original day's spend, so the cap admits again", async t => {
+  const { db, tenant } = await setup(t, { cash: 10, cap: 10, today: 9 });
+  const model = "elevenlabs/gemini-2.5-flash-lite";
+  await tenant.settleUsage({ refId: "voice_elevenlabs:vc_fix", model, inputTokens: 0, outputTokens: 0, vmMs: 0, costUsd: 1, agentId: "agt_voice", note: "voice:vc_fix", responseCount: 0 });
+  assert.equal((await tenant.getProfile())!.monthSpendUsd, 10);
+  await assert.rejects(async () => assertPlatformFunds(await tenant.getProfile()), (e: unknown) => e instanceof ApiError && e.code === "monthly_cap_exceeded");
+
+  const correction = { originalRefId: "voice_elevenlabs:vc_fix", refId: "voice_elevenlabs:vc_fix:refund", amountUsd: 0.8, model, agentId: "agt_voice", note: "voice:vc_fix:reconcile_refund" };
+  assert.equal((await tenant.correctUsageCharge(correction)).creditedUsd, 0.8);
+  assert.equal((await tenant.correctUsageCharge(correction)).creditedUsd, 0.8, "a retry returns the first credit");
+
+  const credits = db.prepare("SELECT amount_usd FROM credit_ledger WHERE ref_id = ?").all(correction.refId);
+  assert.deepEqual(credits.map((r) => r.amount_usd), [0.8], "one credit");
+  const profile = (await tenant.getProfile())!;
+  assert.equal(Math.round(profile.balanceUsd * 1e6) / 1e6, 9.8);
+  assert.equal(profile.monthSpendUsd, 9.2);
+  const today = new Date().toISOString().slice(0, 10);
+  const daily = db.prepare("SELECT cost_usd FROM usage_daily WHERE day = ? AND model = ?").get(today, model) as { cost_usd: number };
+  assert.equal(Math.round(daily.cost_usd * 1e6) / 1e6, 0.2);
+  const agentDaily = db.prepare("SELECT cost_usd FROM usage_agent_daily WHERE day = ? AND agent_id = 'agt_voice' AND model = ?").get(today, model) as { cost_usd: number };
+  assert.equal(Math.round(agentDaily.cost_usd * 1e6) / 1e6, 0.2);
+  assert.ok(assertPlatformFunds(profile) > 0, "admitted again under the $10 cap");
+
+  // All corrections of one charge together never return more than it, and none applies to a charge that does not exist.
+  const rest = await tenant.correctUsageCharge({ ...correction, refId: "voice_elevenlabs:vc_fix:refund2", amountUsd: 5 });
+  assert.equal(rest.creditedUsd, 0.2);
+  assert.equal((await tenant.correctUsageCharge({ ...correction, refId: "voice_elevenlabs:vc_fix:refund3" })).creditedUsd, 0);
+  await assert.rejects(() => tenant.correctUsageCharge({ ...correction, originalRefId: "voice_elevenlabs:missing", refId: "voice_elevenlabs:missing:refund" }),
+    (e: unknown) => e instanceof ApiError && e.code === "usage_charge_not_found");
+  await assert.rejects(() => tenant.correctUsageCharge({ ...correction, refId: "elsewhere" }),
+    (e: unknown) => e instanceof ApiError && e.code === "invalid_credit_ref");
+});

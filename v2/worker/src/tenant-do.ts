@@ -2817,6 +2817,57 @@ export class TenantDO extends DurableObject<Env> {
   }
 
   /**
+   * MONEY: a downward correction of a usage charge already settled under `originalRefId` (an ElevenLabs estimate
+   * replaced by the provider's shorter duration, #1442). In one transaction: one credit under `refId`
+   * (`<originalRefId>:<suffix>`; a retry is a no-op), all corrections of a charge together capped at the charge, and
+   * the same amount taken off the original charge's UTC day for `model` (and `agentId`) in usage_daily, so the
+   * monthly cap and /v2/usage see the corrected spend. A missing original charge is an error the caller retries,
+   * never a credit against nothing. Writes: the ledger row, the balance and one or two usage rows, once per refund.
+   */
+  async correctUsageCharge(input: {
+    originalRefId: string;
+    refId: string;
+    amountUsd: number;
+    model: string;
+    agentId?: string;
+    note?: string;
+  }): Promise<{ creditedUsd: number; balanceUsd: number }> {
+    this.requireProfile();
+    if (!Number.isFinite(input.amountUsd) || input.amountUsd < 0) {
+      throw new ApiError(400, "invalid_amount", "A usage correction must be a non-negative amount");
+    }
+    if (!input.refId.startsWith(`${input.originalRefId}:`)) {
+      throw new ApiError(400, "invalid_credit_ref", "A usage correction's refId extends the original charge's refId");
+    }
+    const creditedUsd = this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const prior = sql.exec<{ amount_usd: number }>(`SELECT amount_usd FROM credit_ledger WHERE ref_id = ?1`, input.refId).toArray()[0];
+      if (prior) return roundUsd(prior.amount_usd);
+      const original = sql.exec<{ amount_usd: number; created_at: number }>(
+        `SELECT amount_usd, created_at FROM credit_ledger WHERE ref_id = ?1 AND kind = 'usage'`, input.originalRefId,
+      ).toArray()[0];
+      if (!original) throw new ApiError(409, "usage_charge_not_found", `No usage charge ${input.originalRefId} to correct`);
+      const corrected = sql.exec<{ total: number }>(
+        `SELECT COALESCE(SUM(amount_usd), 0) AS total FROM credit_ledger WHERE kind = 'grant' AND ref_id GLOB ?1`,
+        `${input.originalRefId.replace(/[*?[]/g, "[$&]")}:*`,
+      ).one().total;
+      const credit = roundUsd(Math.min(input.amountUsd, Math.max(0, -original.amount_usd - corrected)));
+      if (credit <= 0) return 0;
+      sql.exec(`INSERT INTO credit_ledger (id, ref_id, amount_usd, kind, note, created_at) VALUES (?1, ?2, ?3, 'grant', ?4, ?5)`,
+        randomId("led", 8), input.refId, credit, input.note ?? null, Date.now());
+      sql.exec(`UPDATE tenant_profile SET balance_usd = balance_usd + ?1 WHERE id = 1`, credit);
+      const day = new Date(original.created_at).toISOString().slice(0, 10);
+      sql.exec(`UPDATE usage_daily SET cost_usd = MAX(0, cost_usd - ?1) WHERE day = ?2 AND model = ?3`, credit, day, input.model);
+      if (input.agentId) {
+        sql.exec(`UPDATE usage_agent_daily SET cost_usd = MAX(0, cost_usd - ?1) WHERE day = ?2 AND agent_id = ?3 AND model = ?4`,
+          credit, day, input.agentId, input.model);
+      }
+      return credit;
+    });
+    return { creditedUsd, balanceUsd: this.requireProfile().balanceUsd };
+  }
+
+  /**
    * v1 migration credit, once per v1 tenant (refIds `v1-migrate:<v1>:paid` and `:grant`), in one transaction so
    * concurrent claims into this tenant cannot exceed the cap. Unused paid credit moves in full. The unused free grant
    * moves only when this tenant never received a v2 starter grant (cash or Luna), and all v1 grants into this
