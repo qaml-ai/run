@@ -3,7 +3,6 @@ import { actorLabel, billingError, billingErrors, invalidBillingInput, type Bill
 import { capChangeEffect, fmtUsd, nextMonthStartUtc, type FundingHeadroom } from "./funding-guard.ts";
 import { configured, creditPrice, stripeRequest, type StripeObject } from "./stripe-client.ts";
 import { sendOpsAlert } from "./canary.ts";
-import { enqueueWebhookEvent } from "./webhooks.ts";
 import { ApiError, type Env } from "./types.ts";
 import type { TenantProfile } from "./tenant-do.ts";
 
@@ -641,16 +640,13 @@ export class TenantBilling {
     const reversal = this.sql.exec<{ ref_id: string }>("SELECT ref_id FROM stripe_credit_reversals WHERE payment_intent=? ORDER BY rowid DESC LIMIT 1", intent).toArray()[0];
     if (reversal) this.applyRecordedReversal(reversal.ref_id, !!row.live);
     if (row.status === "needs_review") this.finishReview(row, "succeeded", resolution);
-    return { payload: { ...amounts(row), paymentIntent: intent, balanceUsd: this.account.profile().balanceUsd }, alarm: this.trigger() };
+    return { alarm: this.trigger() };
   }
 
-  async notifyPaused(reason: BillingPause, attemptId: string | null, amountUsd: number, chargeUsd: number) {
+  async notifyPaused(reason: BillingPause, attemptId: string | null) {
     const tenantId = this.account.profile().id;
     const alert = this.storage.transactionSync(() => this.account.claimAlert());
-    await Promise.all([
-      enqueueWebhookEvent(this.env, tenantId, "billing.auto_top_up.paused", { reason, amountUsd, chargeUsd, attemptId }),
-      alert && sendOpsAlert(this.env, "ops.auto_top_up_paused", `auto_top_up:${tenantId}:${attemptId ?? Date.now()}`, { tenantId, reason, attemptId }),
-    ]);
+    if (alert) await sendOpsAlert(this.env, "ops.auto_top_up_paused", `auto_top_up:${tenantId}:${attemptId ?? Date.now()}`, { tenantId, reason, attemptId });
   }
 
   capRestored() {
@@ -664,8 +660,7 @@ export class TenantBilling {
     this.sql.exec("UPDATE auto_top_up SET paused_reason='no_cap',paused_at=?,updated_at=? WHERE id=1", Date.now(), Date.now());
     const open = this.open();
     if (open && !open.tries) this.sql.exec("UPDATE auto_top_up_attempts SET status='cancelled',updated_at=? WHERE id=?", Date.now(), open.id);
-    const amountUsd = s.amount_cents! / 100;
-    return { attemptId: open?.id ?? null, amountUsd, chargeUsd: creditPrice(amountUsd).totalCents / 100 };
+    return { attemptId: open?.id ?? null };
   }
 
   private async pause(a: Attempt, reason: BillingPause, code: string | null, decline: string | null, pi: string | null,
@@ -685,7 +680,7 @@ export class TenantBilling {
     });
     if (options.poll) await this.account.alarm(next);
     if (reason === "needs_review" && changed) console.error({ event: "auto_top_up_reconcile_required", tenantId: this.account.profile().id, attemptId: a.id });
-    if (changed) await this.notifyPaused(reason, a.id, a.credit_micros / 1e6, a.total_cents / 100);
+    if (changed) await this.notifyPaused(reason, a.id);
   }
 
   private async retry(a: Attempt, delay: number, status: "pending" | "processing",

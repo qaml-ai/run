@@ -527,7 +527,7 @@ export default {
     assert.equal(secondBillingPage.recent[0].id, balance.recent[1].id);
     assert.deepEqual(secondBillingPage.monthlyCapControl, firstBillingPage.monthlyCapControl);
     assert.deepEqual(secondBillingPage.autoTopUp, firstBillingPage.autoTopUp);
-    assert.equal((await state()).events.filter((e: Json) => e.tenantId === busy.id && e.eventType === "billing.auto_top_up.charged").length, 1);
+    assert.equal((await state()).events.some((e: Json) => e.tenantId === busy.id && e.eventType.startsWith("billing.auto_top_up.")), false);
     for (const event of ["billing.auto_top_up.charged", "billing.auto_top_up.paused"]) {
       assert.equal(webhookSubscribes(["*"], event), false);
       assert.equal(webhookSubscribes([event], event), true);
@@ -728,7 +728,7 @@ export default {
       assert.equal(attempt.failure_code, problem.code);
       assert.equal(attempt.decline_code, "decline_code" in problem ? problem.decline_code : null);
       assert.equal(attempt.status, "failed");
-      assert.equal((await state()).events.filter((e: Json) => e.tenantId === failed.id && e.eventType === "billing.auto_top_up.paused")[0].payload.reason, reason);
+      assert.equal((await state()).events.some((e: Json) => e.tenantId === failed.id && e.eventType.startsWith("billing.auto_top_up.")), false);
       await failed.stub.tick();
       assert.equal((await failed.stub.attempts()).length, 1);
       if (reason === "card_declined") {
@@ -945,7 +945,7 @@ export default {
         await subject.stub.makeDue();
       }
       const events = (await state()).events;
-      assert.equal(events.filter((e: Json) => e.tenantId === subject.id && e.eventType === "billing.auto_top_up.paused").length, 1);
+      assert.equal(events.some((e: Json) => e.tenantId === subject.id && e.eventType.startsWith("billing.auto_top_up.")), false);
       assert.equal(events.filter((e: Json) => e.payload.tenantId === subject.id && e.eventType === "ops.auto_top_up_paused").length, 1);
       const [attempt] = await subject.stub.attempts();
       await fake("_outcomes", [{ status }]);

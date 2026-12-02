@@ -121,8 +121,7 @@ and matches the order. Use the result to decide when to retry.
 
 Resolution clears the review pause, applies any decline pause and records the outcome, actor and reason in `ops_audit` under
 `auto_top_up_resolve`. Retry after a Stripe error. Never insert a manual credit to resolve a review.
-Both tenant events require explicit
-webhook subscriptions. Failure email follows once v2 has an email sender.
+The Billing page shows the pause reason. Failure email follows once v2 has an email sender.
 
 #### Turning on auto top-up: checklist for a person with the Stripe account
 

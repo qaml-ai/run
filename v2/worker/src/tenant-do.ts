@@ -11,7 +11,7 @@ import { isRunReport, type RunReport } from "./pi/run-report-outbox.ts";
 import { DEFAULT_LIMITS, type ChannelRuntimeConfig } from "./channels/types.ts";
 export { getTenantStub } from "./tenant-rpc.ts";
 import { CamelFsClient } from "./camelfs.ts";
-import { deliverWebhookMessage, enqueueWebhookEvent, parseWebhookEvents, storedWebhookEvents } from "./webhooks.ts";
+import { deliverWebhookMessage, parseWebhookEvents, storedWebhookEvents } from "./webhooks.ts";
 import { TenantAbuseControls, assertNotManuallySuspended, isSuspensionEnforced, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseSuspendResult, type AbuseUnsuspendResult, type AbuseWorkflowRef } from "./abuse-controls.ts";
 import { ABUSE_WORKFLOW_VERSION, type AbuseStopParams, type AbuseUnsuspendParams, type AbuseVmOutcome, type AbuseWorkflowRecord, type AbuseWorkflowVm } from "./abuse-workflow-record.ts";
 import { durableTask, durableTaskEngine, durableTaskId, isDurableTaskEngine } from "./lib/durable-task.ts";
@@ -2937,12 +2937,9 @@ export class TenantDO extends DurableObject<Env> {
         }
       }
       if (input.autoTopUpAttemptId) return this.billing().succeeded(input.autoTopUpAttemptId, refId.slice("stripe:".length), input.amountUsd, input.autoTopUpCustomerId, input.autoTopUpLive, input.resolution);
-      if (kind === "topup" && refId.startsWith("stripe:pi_")) return { alarm: this.billing().purchaseCredited(refId.slice(7), input.savedCardOrder), payload: undefined };
+      if (kind === "topup" && refId.startsWith("stripe:pi_")) return { alarm: this.billing().purchaseCredited(refId.slice(7), input.savedCardOrder) };
     });
-    if (automatic) {
-      if (automatic.alarm !== undefined) await this.scheduleJob(TENANT_AUTO_TOP_UP_JOB, automatic.alarm);
-      if (automatic.payload) await enqueueWebhookEvent(this.env, profile.id, "billing.auto_top_up.charged", automatic.payload);
-    }
+    if (automatic?.alarm !== undefined) await this.scheduleJob(TENANT_AUTO_TOP_UP_JOB, automatic.alarm);
     return { balanceUsd: this.requireProfile().balanceUsd };
   }
 
@@ -7380,7 +7377,7 @@ export class TenantDO extends DurableObject<Env> {
       if (profile.monthlyCapUsd === 0 && nextCap > 0) this.billing().capRestored();
       if (nextCap === 0 && nextCap !== profile.monthlyCapUsd) return this.billing().capRemoved();
     });
-    if (paused) await this.billing().notifyPaused("no_cap", paused.attemptId, paused.amountUsd, paused.chargeUsd);
+    if (paused) await this.billing().notifyPaused("no_cap", paused.attemptId);
     if (nextCap !== profile.monthlyCapUsd) await this.billing().check();
     console.info(JSON.stringify({
       event: "tenant_limits_updated", tenantId: profile.id, operator: input.audit?.actor ?? "system",

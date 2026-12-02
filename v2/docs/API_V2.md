@@ -138,8 +138,6 @@ Standard error envelope:
   During a deferred runtime update (up to 24 hours), GET omits both controls on old accounts, and the new writes
   return `503 billing_settings_unavailable` before contacting Stripe. Old Workers still credit automatic payments
   by PaymentIntent. A return-page sync can recover a setup session acknowledged by an old Worker.
-- Opt in explicitly to `billing.auto_top_up.paused` for `{ reason, amountUsd, chargeUsd, attemptId }` or
-  `billing.auto_top_up.charged` for `{ amountUsd, chargeUsd, paymentIntent, balanceUsd }`.
 - `GET /v2/admin/ops/account` includes `autoTopUp` after the tenant updates. An operator can send
   `autoTopUp: false` with the tenant ID and reason to `PATCH /v2/admin/ops/account`. The audit records the operator.
 - An opened or lost dispute on any purchase forgets the saved card for that Stripe mode and turns auto top-up off
