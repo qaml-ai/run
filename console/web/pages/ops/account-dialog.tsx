@@ -462,15 +462,17 @@ function OperatorControls({ account, onMutated }: { account: AdminAccountDetail[
   );
 }
 
-/** Who changed this tenant's billing, cap, limits or credit, when, from what to what, and why. */
+/** Who changed this tenant's billing, cap, limits or credit (or read its transcripts), when, what, and why. */
 function AuditTrail({ entries }: { entries: AdminAuditEntry[] }) {
   return (
-    <Block title="Billing and limits changes">
+    <Block title="Operator changes and transcript reads">
       {entries.length ? (
         <ul className="grid border text-xs">
           {entries.map((entry, index) => (
             <li key={`${entry.at}-${entry.field}-${index}`} className="grid gap-0.5 border-b px-3 py-2 last:border-b-0">
-              <span><span className="font-mono">{entry.field}</span>: {entry.old_value ?? "unset"} → <span className="font-medium">{entry.new_value ?? "unset"}</span></span>
+              {entry.action.startsWith("transcript_")
+                ? <span><span className="font-mono">{entry.field}</span>: <span className="font-medium">{entry.new_value}</span></span>
+                : <span><span className="font-mono">{entry.field}</span>: {entry.old_value ?? "unset"} → <span className="font-medium">{entry.new_value ?? "unset"}</span></span>}
               <span className="text-muted-foreground">{when(entry.at)} · {entry.actor} · {entry.action.replaceAll("_", " ")}{entry.reason ? ` · ${entry.reason}` : ""}</span>
             </li>
           ))}

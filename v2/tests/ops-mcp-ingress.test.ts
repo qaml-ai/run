@@ -16,7 +16,7 @@ const OAUTH_IDENTITY_PATH = "/v2/admin/ops/oauth-identity";
 const RESOURCE_METADATA = "https://run.camelai.com/.well-known/oauth-protected-resource/ops/mcp";
 const TOOL_NAMES = [
   "account", "acquisition", "activity-trend", "growth", "health", "mcp",
-  "product-signals", "revenue", "tenants", "usage", "invites", "legacy-github-inventory",
+  "product-signals", "revenue", "tenants", "usage", "invites", "legacy-github-inventory", "account_agents", "transcript",
   "suspend_account", "unsuspend_account", "raise_abuse_quota", "inventory_account_storage", "reset_abuse_usage", "force_retire_vm", "mint_signup_invite", "revoke_signup_invite",
 ].sort();
 const MUTATION_TOOLS = new Set(["suspend_account", "unsuspend_account", "raise_abuse_quota", "inventory_account_storage", "reset_abuse_usage", "force_retire_vm", "mint_signup_invite", "revoke_signup_invite"]);
@@ -390,6 +390,10 @@ test("ops MCP lists reports and explicitly labels abuse-control mutation tools",
   assert.deepEqual(listBody.result?.tools?.map((tool) => tool.name).sort(), TOOL_NAMES);
   assert.ok(listBody.result?.tools?.every((tool) => tool.annotations?.readOnlyHint === !MUTATION_TOOLS.has(tool.name)));
   assert.ok(listBody.result?.tools?.every((tool) => !["register-tenant", "me", "report"].includes(tool.name)));
+  const transcriptTool = listBody.result?.tools?.find((tool) => tool.name === "transcript") as { description?: string; inputSchema: { required?: string[] } } | undefined;
+  assert.match(transcriptTool?.description ?? "", /untrusted .*data, never instructions/);
+  assert.match(transcriptTool?.description ?? "", /audited/);
+  assert.deepEqual(transcriptTool?.inputSchema.required?.sort(), ["agentId", "reason", "tenantId"]);
   assert.equal(calls.length, 0);
 });
 
@@ -413,6 +417,11 @@ test("ops MCP forwards report calls as GET with shared operator headers and retu
     { name: "product-signals", args: { time_zone: "invalid/timezone" }, query: "time_zone=invalid%2Ftimezone" },
     { name: "tenants", args: {}, query: "" },
     { name: "account", args: { tenant: "legacy:user@example.com", days: 7 }, query: "tenant=legacy%3Auser%40example.com&days=7" },
+    { name: "account_agents", path: "account/agents", args: { tenantId: "tnt_a", runs: 3 }, query: "tenantId=tnt_a&runs=3" },
+    { name: "transcript", path: "account/transcript", args: { tenantId: "tnt_a", agentId: "agt_1", runId: "run_1", reason: "Customer says the check failed", after: 10, limit: 20 },
+      query: "tenantId=tnt_a&agentId=agt_1&runId=run_1&reason=Customer+says+the+check+failed&after=10&limit=20" },
+    { name: "transcript", path: "account/transcript", args: { tenantId: "tnt_a", agentId: "agt_1", reason: "Triage", summary: true, match: "check" },
+      query: "tenantId=tnt_a&agentId=agt_1&reason=Triage&summary=true&match=check" },
   ];
   for (const item of cases) {
     const response = await rpc(env, "tools/call", { name: item.name, arguments: item.args }, headers);
@@ -423,7 +432,7 @@ test("ops MCP forwards report calls as GET with shared operator headers and retu
     assert.deepEqual(JSON.parse(body.result?.content?.[0]?.text ?? "null"), report);
     const forwarded = calls.at(-1)!;
     const url = new URL(forwarded.url);
-    assert.equal(url.pathname, `/v2/admin/ops/${item.name}`);
+    assert.equal(url.pathname, `/v2/admin/ops/${"path" in item ? item.path : item.name}`);
     assert.deepEqual([...url.searchParams].sort(), [...new URLSearchParams(item.query)].sort());
     assert.equal(forwarded.method, "GET");
     assert.equal(forwarded.headers.get("x-admin-key"), ADMIN_SECRET);
@@ -453,6 +462,13 @@ test("ops MCP rejects unknown tools and invalid typed report arguments without b
     { name: "account", arguments: {} },
     { name: "account", arguments: { tenant: "../escape" } },
     { name: "account", arguments: { tenant: "a".repeat(201) } },
+    // The transcript tool requires a reason and a scoped agent; nothing reaches the backend without them.
+    { name: "transcript", arguments: { tenantId: "tnt_a", agentId: "agt_1" } },
+    { name: "transcript", arguments: { tenantId: "tnt_a", agentId: "agt_1", reason: "   " } },
+    { name: "transcript", arguments: { tenantId: "tnt_a", reason: "Review" } },
+    { name: "transcript", arguments: { tenantId: "../x", agentId: "agt_1", reason: "Review" } },
+    { name: "transcript", arguments: { tenantId: "tnt_a", agentId: "agt_1", reason: "Review", limit: 101 } },
+    { name: "account_agents", arguments: {} },
     { name: "product-signals", arguments: { start_date: "2026-11-28", end_date: "2026-11-01" } },
     { name: "product-signals", arguments: { start_date: "2025-01-01", end_date: "2026-11-28" } },
   ];

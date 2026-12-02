@@ -318,7 +318,7 @@ test("AccountDialog operator controls adjust credits and update limits with CSRF
   expect(await within(dialog).findByText(/Updated balance to \$29\.40/)).toBeTruthy();
   // Month-to-date spend and the audit trail sit next to the cap.
   expect(within(dialog).getByText(/\$120\.00 · \$40\.00\/day over 7 days/)).toBeTruthy();
-  expect(within(dialog).getByText("Billing and limits changes")).toBeTruthy();
+  expect(within(dialog).getByText("Operator changes and transcript reads")).toBeTruthy();
 
   // Editing the tier sends the tier only: the cap is never rewritten by another field's save.
   const tierInput = within(dialog).getByLabelText("Tenant tier");

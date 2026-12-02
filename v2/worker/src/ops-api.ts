@@ -74,6 +74,7 @@ import {
 import { ApiError, type Env } from "./types.ts";
 import { isStripePurchase, isStripeRefund, stripeFundingSummary } from "./stripe-ledger.ts";
 import { listSignupInvites, mintSignupInvite, revokeSignupInvite } from "./signup-guard.ts";
+import { registerOpsTranscriptRoutes } from "./ops-transcripts.ts";
 
 export const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
 
@@ -2056,6 +2057,9 @@ export async function recordOpsTenantRegistration(
 }
 
 export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
+  // Audited, redacted transcript reads and run outcomes (`ops-transcripts.ts`).
+  registerOpsTranscriptRoutes(app);
+
   // V2-L3: ingress owns the operator allowlist; this admin-only bridge uses the
   // same token resolver as hosted MCP and returns only its verified identity.
   app.get("/v2/admin/ops/oauth-identity", async (c) => {
