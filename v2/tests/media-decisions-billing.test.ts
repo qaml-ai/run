@@ -69,6 +69,8 @@ function sseOpenAIResponses(text: string, inputTokens = 200, outputTokens = 40):
 
 interface MockTenantOptions {
   balanceUsd: number;
+  /** Extra profile fields (monthly cap, month spend, hard cap). */
+  profile?: Record<string, unknown>;
   providers?: Record<string, ProviderCredentials>;
   extraEnv?: Record<string, unknown>;
 }
@@ -78,7 +80,11 @@ function makeMockEnv(opts: MockTenantOptions) {
   const providers = opts.providers ?? {};
   const testTenant = {
     async getProfile() {
-      return { id: "t_test", balanceUsd: opts.balanceUsd };
+      return { id: "t_test", balanceUsd: opts.balanceUsd, ...(opts.profile ?? {}) };
+    },
+    // abuseMeteredBucket: no quota reservation, so a put goes straight to the bucket.
+    async beginAbuseStorageWrite() {
+      return null;
     },
     async getProviderSecret(provider: string) {
       return providers[provider] ?? null;
@@ -240,6 +246,92 @@ test("media endpoints enforce platform balance gate and settle BYOK at $0 with b
   assert.equal(fundedSettlements[0]!.byok, undefined);
   assert.equal(fundedSettlements[1]!.costUsd, 0.0301);
   assert.equal(fundedSettlements[1]!.byok, undefined);
+});
+
+test("#1442: a configured first-party tenant at its hard monthly cap is refused before any media provider call", async (t) => {
+  let upstreamCalls = 0;
+  const upstream = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* drain */ }
+    upstreamCalls++;
+    res.writeHead(500);
+    res.end();
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    upstream.closeAllConnections();
+    upstream.close();
+  });
+  const baseUrl = `http://127.0.0.1:${(upstream.address() as { port: number }).port}/v1`;
+  const jsonReq = (path: string, body: unknown) =>
+    new Request(`https://media.test${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const { env, settlements } = makeMockEnv({
+    balanceUsd: 25,
+    profile: { monthlyCapUsd: 100, monthSpendUsd: 100, hardMonthlyCap: true },
+    extraEnv: { OPENAI_API_KEY: "sk-platform", MEDIA_OPENAI_BASE_URL: baseUrl, BUILDER_CUTOVER_CREDIT_TENANT_ID: "t_reserve" },
+  });
+  for (const fn of [
+    () => handleTranscriptionRequest(env, "t_reserve", jsonReq("/v2/transcriptions", { audioBase64: SAMPLE_AUDIO_B64 })),
+    () => handleSpeechRequest(env, "t_reserve", jsonReq("/v2/speech", { input: "hello" })),
+    () => handleImageGenerateRequest(env, "t_reserve", jsonReq("/v2/images", { prompt: "a camel" })),
+  ]) {
+    await assert.rejects(fn, (err: unknown) => err instanceof ApiError && err.status === 402 && err.code === "monthly_cap_exceeded");
+  }
+  assert.equal(upstreamCalls, 0, "the hard cap must refuse before the provider is paid");
+  assert.equal(settlements.length, 0);
+});
+
+test("#1442: a paid image is charged once even when its delivery or validation fails afterwards", async (t) => {
+  let upstreamCalls = 0;
+  let image = PNG_1X1_B64;
+  const upstream = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* drain */ }
+    upstreamCalls++;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: [{ b64_json: image }], usage: { input_tokens: 20, output_tokens: 1000, input_tokens_details: { text_tokens: 20, image_tokens: 0 } } }));
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    upstream.closeAllConnections();
+    upstream.close();
+  });
+  const baseUrl = `http://127.0.0.1:${(upstream.address() as { port: number }).port}/v1`;
+  const puts: string[] = [];
+  const { env, settlements } = makeMockEnv({
+    balanceUsd: 5,
+    extraEnv: {
+      OPENAI_API_KEY: "sk-platform",
+      MEDIA_OPENAI_BASE_URL: baseUrl,
+      MEDIA_BUCKET: {
+        async put(key: string) {
+          puts.push(key);
+          throw new Error("R2 unavailable");
+        },
+      },
+    },
+  });
+  const request = () => new Request("https://media.test/v2/images", {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ prompt: "a camel" }),
+  });
+
+  // The R2 write fails after the provider returned a valid image with usage: the generation is still billed.
+  await assert.rejects(() => handleImageGenerateRequest(env, "t_funded", request()), /R2 unavailable/);
+  assert.equal(upstreamCalls, 1);
+  assert.equal(puts.length, 1);
+  assert.equal(settlements.length, 1, "the paid generation must be charged although delivery failed");
+  assert.equal(settlements[0]!.costUsd, 0.0301);
+  assert.match(String(settlements[0]!.refId), /^img:img_/);
+  assert.equal(settlements[0]!.refId, `img:${puts[0]!.slice("images/".length)}`, "one image id for the charge and the object");
+
+  // The provider returns bytes that fail validation: the generation was paid for, so it is billed and nothing is stored.
+  image = Buffer.from("not an image").toString("base64");
+  await assert.rejects(
+    () => handleImageGenerateRequest(env, "t_funded", request()),
+    (err: unknown) => err instanceof ApiError && err.status === 502 && err.code === "image_generation_failed",
+  );
+  assert.equal(upstreamCalls, 2);
+  assert.equal(puts.length, 1, "an invalid image is never written");
+  assert.equal(settlements.length, 2);
+  assert.notEqual(settlements[1]!.refId, settlements[0]!.refId, "each generation is its own charge");
 });
 
 test("decisions enforce balance gate, avoid BYOK double-charge, and settle invalid-JSON 502 usage", async (t) => {

@@ -438,6 +438,15 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
 - `POST /v2/voice/sessions`: `{ agentIdOrKey, provider: "openai | elevenlabs", voice?: string }` -> `{ sessionId, provider, clientSecret, wsUrl }` (backed by `VoiceDO`, plus `POST /v2/voice/sessions/:id/tool` bridge to `AgentDO`).
 - Channels: see [Channels](#channels) below.
 - `POST /v2/transcriptions`, `POST /v2/speech`, `POST /v2/images`, `GET /v2/images/:id` (backed by R2).
+  On the platform's key all three check funds before calling the provider: `402 insufficient_credits` at no balance and
+  `402 monthly_cap_exceeded` at an enforced monthly cap, including a configured first-party reserve tenant's hard cap.
+  `POST /v2/images` charges a generation as soon as the provider answers with its token usage, before the image is
+  downloaded, checked or stored, so a later 502 or storage error still bills the image the provider made. A retry is
+  a new generation and a new charge (no `Idempotency-Key`). Accepted limit: a 402 is decided before the request, so
+  one request in flight can take a tenant past its cap by its own cost.
+- ElevenLabs voice calls are charged at the call's end on the elapsed time; when the provider's final duration is
+  shorter, the difference is credited once and taken off the original charge's day in `GET /v2/usage`, so it no longer
+  counts toward the monthly cap.
 - `POST /v2/media`: upload a raster image once (raw `image/png`, `image/jpeg`, `image/webp`, or `image/gif`, or JSON `{ data: "<base64>", contentType?: string }`, up to 10 MiB and 4096×4096 px; WebP and GIF first frames are converted to PNG). Returns `{ id, url: "/v2/images/:id?exp=...&sig=...", expiresAt, contentType, width, height, sizeBytes }` where `id` (`img_...`) can be referenced in `POST /v2/images/render` `files`. Uploaded media requires either the owning tenant's bearer token or the short-lived HMAC-signed URL (`Cache-Control: private`; unauthenticated requests return `401` and cross-tenant requests return `404`).
 - `GET /v2/media/:id` / `GET /v2/images/:id`: serves tenant media; generated images from `POST /v2/images` remain publicly cacheable, while `POST /v2/media` uploads require tenant bearer auth or a valid signed `?exp=...&sig=...` link.
 - `DELETE /v2/media/:id`: deletes a tenant-owned `img_...` object from R2, returning `{ ok: true, id, deleted: true }` (`404 media_not_found` if missing or owned by another tenant).

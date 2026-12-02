@@ -967,11 +967,17 @@ export class VoiceCallDO extends DurableObject<Env> {
     refund: { refId: string; refundUsd: number; authoritativeCostUsd: number; totalDuration: number },
   ): Promise<void> {
     if (row.platform && refund.refundUsd > 0) {
-      await getTenantStub(this.env, row.tenant).addCredits({
-        amountUsd: refund.refundUsd,
+      // MONEY: credit the balance and take the same amount off the original charge's day in one TenantDO transaction,
+      // so the monthly cap sees the corrected spend (#1442). An older TenantDO without the method throws; the
+      // persisted refund retries on the CHARGE_RETRY_MS alarm. A refund an older release already granted under the
+      // same refId is not credited again.
+      await getTenantStub(this.env, row.tenant).correctUsageCharge({
+        originalRefId: `voice_elevenlabs:${row.call.id}`,
         refId: refund.refId,
+        amountUsd: refund.refundUsd,
+        model: `${row.call.provider}/${row.call.model}`,
+        ...(row.v2AgentId ? { agentId: row.v2AgentId } : {}),
         note: `voice:${row.call.id}:reconcile_refund`,
-        kind: "grant",
       });
     }
     this.migrateLegacyCostBreakdown(row);
