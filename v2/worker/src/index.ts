@@ -697,7 +697,22 @@ app.get("/v2/usage", async (c) => {
   assertTenantScope(auth, "billing:read", { disallowOAuth: true });
   const rawDays = Number(c.req.query("days") ?? 30);
   const days = Number.isFinite(rawDays) ? Math.min(365, Math.max(1, Math.floor(rawDays))) : 30;
-  const rows = await getTenantStub(c.env, auth.tenantId).getUsageDays(days);
+  const by = c.req.query("by");
+  const agent = c.req.query("agent");
+  const tenant = getTenantStub(c.env, auth.tenantId);
+  if (by !== undefined) {
+    if (by !== "agent") throw new ApiError(400, "invalid_request", "by must be agent");
+    if (agent !== undefined) throw new ApiError(400, "invalid_request", "Supply only one of by and agent");
+    // Only read with by=agent: a request without the opt-ins answers exactly as before, whatever else it carries.
+    const rawLimit = c.req.query("limit");
+    const limit = Number(rawLimit ?? 100);
+    if (rawLimit !== undefined && (!/^\d+$/.test(rawLimit) || limit < 1 || limit > 1000)) {
+      throw new ApiError(400, "invalid_request", "limit must be an integer from 1 to 1000");
+    }
+    // One call reads the days and the split together, so the parts add up to the days.
+    return c.json(await tenant.getUsageByAgent(days, limit));
+  }
+  const rows = agent === undefined ? await tenant.getUsageDays(days) : await tenant.getAgentUsageDays(agent, days);
   return c.json({ days: rows });
 });
 

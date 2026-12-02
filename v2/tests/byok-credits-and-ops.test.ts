@@ -385,6 +385,14 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
   assert.ok(byokUsageRow, "BYOK run must still be recorded in usage_daily");
   assert.equal(byokUsageRow.runsCount, anthropicCalls, "each of the two BYOK model responses must be counted");
   assert.equal(byokUsageRow.costUsd, 0, "BYOK platform ledger costUsd must be $0 when infra credit covers VM");
+  const agentUsage = await tenantReq(googleUser.apiKey, `/v2/usage?agent=${byokAgent.id}`);
+  assert.equal(agentUsage.status, 200);
+  const { days } = await agentUsage.json() as { days: Array<{ model: string; responses: number; cost: number; vmMs: number }> };
+  const attributed = days.find(row => row.model === byokUsageRow.model);
+  assert.ok(attributed);
+  assert.equal(attributed.cost, byokUsageRow.costUsd);
+  assert.equal(attributed.responses, byokUsageRow.runsCount);
+  assert.equal(attributed.vmMs, byokAgent.run.usage.vmMs);
 
   // 4. Verify Ops Growth + Health accurately count BYOK activation and own_key_responses
   const growth = (await (await adminReq("/v2/admin/ops/growth?days=30")).json()) as AdminGrowth;

@@ -1,10 +1,10 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tickIndices } from "../web/components/charts";
-import type { AgentSummary, UsageDay } from "../web/lib/api";
+import type { AgentSummary, AgentUsage, UsageByAgentResponse, UsageDay } from "../web/lib/api";
 import { formatDay } from "../web/lib/format";
 import { resetSetupMemory, skipSetup } from "../web/lib/onboarding";
-import { changeWords, percentChange, shortChange, summarizeUsage, usageCsv, utcDay } from "../web/lib/usage";
+import { agentUsageCsv, changeWords, percentChange, shortChange, summarizeUsage, usageCsv, utcDay } from "../web/lib/usage";
 import { OverviewPage } from "../web/pages/overview";
 import { UsagePage } from "../web/pages/usage";
 
@@ -318,7 +318,7 @@ describe("overview & usage v2", () => {
     render(<OverviewPage />);
     fireEvent.click(screen.getByRole("button", { name: "About overview" }));
     const tip = await screen.findByText(/Figures cover all your agents/);
-    expect(tip.textContent).toContain("Usage breaks spend down by model and by day");
+    expect(tip.textContent).toContain("Usage breaks spend down by agent, by model and by day");
     expect(tip.textContent).not.toMatch(/agent time/i);
   });
 
@@ -359,6 +359,7 @@ describe("overview & usage v2", () => {
   });
 
   it("shows Usage by model with image renders excluded from model calls", async () => {
+    history.replaceState(null, "", "/console/usage?tab=model");
     stubUsage(usageDays);
     render(<UsagePage />);
 
@@ -374,6 +375,7 @@ describe("overview & usage v2", () => {
   });
 
   it("ends Usage's model list with running time, set apart and with dashes where a model would have figures", async () => {
+    history.replaceState(null, "", "/console/usage?tab=model");
     stubUsage([...usageDays, usageRow({ model: "firecracker", kind: "vm", cost: 9, platformCost: 9, responses: 2, input: 5 })]);
     render(<UsagePage />);
 
@@ -455,5 +457,103 @@ describe("overview & usage v2", () => {
     expect((await screen.findByRole("link", { name: "New agent" })).getAttribute("href")).toBe("/console/agents?new=1");
     expect(screen.queryByRole("button", { name: "Export CSV" })).toBeNull();
     expect(screen.queryByRole("group", { name: "Range" })).toBeNull();
+  });
+});
+
+describe("usage by agent", () => {
+  const zero = { cost: 0, responses: 0, input: 0, output: 0, vmMs: 0, agentMs: 0 };
+  const agent = (key: string, cost: number, extra: Partial<AgentUsage> = {}): AgentUsage => ({
+    ...zero, agentId: `agt_${key}`, agentKey: key, deleted: false, cost, responses: 10, input: 1000, output: 200,
+    models: [{ ...zero, model: "openai/gpt-5", kind: "turn", cost, responses: 10, input: 1000, output: 200 }],
+    ...extra,
+  });
+  const days = [usageRow({ model: "openai/gpt-5", cost: 100, platformCost: 100, responses: 70, input: 7000, output: 1400 })];
+  const split = (overrides: Partial<UsageByAgentResponse> = {}): UsageByAgentResponse => ({
+    days,
+    agents: [agent("support", 40), agent("billing", 20), agent("triage", 10), agent("digest", 8), agent("sales", 6), agent("janitor", 4)],
+    otherAgents: null,
+    unattributed: { ...zero, cost: 12, responses: 10 },
+    attributedSince: utcDay(NOW, 60),
+    ...overrides,
+  });
+  function stubSplit(body: UsageByAgentResponse | (() => Response)) {
+    const fetch = vi.fn(async (path: string) =>
+      path.includes("by=agent") ? (typeof body === "function" ? body() : json(body)) : json({ days }));
+    vi.stubGlobal("fetch", fetch);
+    return fetch;
+  }
+  /** A row's cells as they read. */
+  const cells = (row: HTMLElement) => within(row).getAllByRole("cell").map(cell => cell.textContent);
+
+  it("opens on By agent: the top five with their share, each linked to its page, then what had no agent", async () => {
+    history.replaceState(null, "", "/console/usage");
+    const fetch = stubSplit(split());
+    render(<UsagePage />);
+
+    const panel = within(await screen.findByRole("tabpanel", { name: "By agent" }));
+    expect(fetch).toHaveBeenCalledWith(expect.stringContaining("/v2/usage?days=30&by=agent&limit=100"), expect.anything());
+    const rows = await panel.findAllByRole("row");
+    // Header, five agents, Show all, then Not tied to an agent.
+    expect(rows).toHaveLength(8);
+    expect(panel.getByRole("link", { name: "support" }).getAttribute("href")).toBe("/console/agents/agt_support");
+    // Wide screens show the models; the phone line (hidden there) says the calls.
+    expect(cells(rows[1])).toEqual(["supportopenai/gpt-510 calls", "10", "1.2K", "40%", "$40.0040%"]);
+    expect(cells(rows[7])[0]).toBe("Not tied to an agent");
+    expect(panel.queryByText("janitor")).toBeNull();
+
+    fireEvent.click(panel.getByRole("button", { name: "Show all 6 agents" }));
+    expect(panel.getByRole("link", { name: "janitor" })).toBeTruthy();
+    expect(panel.getByRole("button", { name: "Show the top 5" })).toBeTruthy();
+    expect(screen.getByText("Not tied to an agent: one-off runs, decisions, images and transcriptions.")).toBeTruthy();
+  });
+
+  it("says when the split starts inside the range, so no agent reads $0 for the days before", async () => {
+    history.replaceState(null, "", "/console/usage");
+    stubSplit(split({ agents: [], unattributed: { ...zero, cost: 100, responses: 70 }, attributedSince: utcDay(NOW) }));
+    render(<UsagePage />);
+
+    const panel = within(await screen.findByRole("tabpanel", { name: "By agent" }));
+    const today = formatDay(utcDay(NOW));
+    expect(await panel.findByText(`No agent has spent since ${today}.`)).toBeTruthy();
+    expect(screen.getByText(`Spend is split by agent from ${today}. Spend before that is under Not tied to an agent, with one-off runs, decisions, images and transcriptions.`)).toBeTruthy();
+    expect(panel.queryByText("$0.00")).toBeNull();
+  });
+
+  it("names deleted agents by id and sums the agents past the list", async () => {
+    history.replaceState(null, "", "/console/usage");
+    stubSplit(split({
+      agents: [agent("gone", 30, { agentKey: null, deleted: true })],
+      otherAgents: { ...zero, count: 812, cost: 5, responses: 9 },
+    }));
+    render(<UsagePage />);
+
+    const panel = within(await screen.findByRole("tabpanel", { name: "By agent" }));
+    expect(await panel.findByText("agt_gone")).toBeTruthy();
+    expect(panel.getByText("Deleted agent")).toBeTruthy();
+    expect(panel.queryByRole("link")).toBeNull();
+    expect(panel.getByText("812 more agents")).toBeTruthy();
+  });
+
+  it("says plainly when the account's data can't split by agent yet", async () => {
+    history.replaceState(null, "", "/console/usage");
+    const message = "Spend by agent isn't available on this account yet. Try again later today.";
+    stubSplit(() => new Response(JSON.stringify({ error: { code: "usage_by_agent_unavailable", message } }), {
+      status: 503, headers: { "Content-Type": "application/json" },
+    }));
+    render(<UsagePage />);
+
+    expect(await screen.findByText(message)).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("exports By agent as CSV: a line per agent and model, the rest summed, then what had no agent", () => {
+    const csv = agentUsageCsv(split({ agents: [agent("support", 40)], otherAgents: { ...zero, count: 2, cost: 1.5, responses: 3 } }));
+    expect(csv).toBe([
+      "agent,agent_id,model,responses,input,output,cost_usd",
+      "support,agt_support,openai/gpt-5,10,1000,200,40.000000",
+      "(2 more agents),,,3,0,0,1.500000",
+      "(not tied to an agent),,,10,0,0,12.000000",
+      "",
+    ].join("\n"));
   });
 });

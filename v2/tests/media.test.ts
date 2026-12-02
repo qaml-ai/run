@@ -941,15 +941,22 @@ test("POST /v2/transcriptions and POST /v2/images harden OpenAI media handling",
     // Poll briefly for waitUntil to finish recording in TenantDO.
     let row: { model: string; kind: string; responses: number; vmMs: number; cost: number } | undefined;
     for (let attempt = 0; attempt < 20; attempt++) {
-      const usageRes = await worker.fetch(`${origin}/v2/usage?days=7`, {
+      const usageRes = await worker.fetch(`${origin}/v2/usage?days=7&by=agent`, {
         headers: { authorization: `Bearer ${noKey.apiKey}` },
       });
       assert.equal(usageRes.status, 200);
       const usage = (await usageRes.json()) as {
         days: Array<{ model: string; kind: string; responses: number; vmMs: number; cost: number }>;
+        agents: unknown[];
+        unattributed: { responses: number; vmMs: number };
       };
       row = usage.days.find(d => d.model === "image:resvg:failed:svg_renderer_unavailable");
-      if (row) break;
+      if (row) {
+        assert.deepEqual(usage.agents, []);
+        assert.equal(usage.unattributed.responses, usage.days.reduce((n, day) => n + day.responses, 0));
+        assert.equal(usage.unattributed.vmMs, usage.days.reduce((n, day) => n + day.vmMs, 0));
+        break;
+      }
       await new Promise(resolve => setTimeout(resolve, 25));
     }
     assert.ok(row, "expected image:resvg:failed:svg_renderer_unavailable row in GET /v2/usage");

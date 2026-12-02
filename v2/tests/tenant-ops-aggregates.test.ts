@@ -17,6 +17,12 @@ interface ReadState {
   };
 }
 
+interface UsageState {
+  daily: Array<Record<string, string | number>>;
+  agents: Array<Record<string, string | number> & { agent_id: string }>;
+  since: string;
+}
+
 test("TenantDO ops aggregates: running totals via trigger, one-time backfill, daily-row pruning (usage-row prune off by default)", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "camelrun-tenant-ops-agg-"));
   const config = join(dir, "wrangler.json");
@@ -47,6 +53,9 @@ test("TenantDO ops aggregates: running totals via trigger, one-time backfill, da
   };
 
   await send("init", { amount: 100 });
+  const { since } = await send<UsageState>("usage");
+  assert.match(since, /^\d{13}$/);
+  assert.equal(await send<number>("schema-wake"), 0, "reopening the current schema writes no rows");
 
   // Rows from before the trigger existed: an old agent (120 days, past the 90-day usage retention),
   // a recent agent, and a purchase that must survive pruning.
@@ -66,7 +75,14 @@ test("TenantDO ops aggregates: running totals via trigger, one-time backfill, da
   // Live charges go through settleUsage and the trigger (before any backfill ran).
   await send("settle", { ref: "live:1", amount: 0.5, note: "Agent gamma (agt_c)", agentId: "agt_c", actor: "u1" });
   await send("settle", { ref: "live:2", amount: 0.5, note: "Agent gamma (agt_c)", agentId: "agt_c", actor: "u2" });
+  const usage = await send<UsageState>("usage");
+  assert.equal(usage.since, since, "the second schema initialization preserves the original start");
+  assert.equal(usage.daily.length, 1);
+  assert.deepEqual(usage.agents, [{ ...usage.daily[0], agent_id: "agt_c" }]);
+  assert.equal(usage.agents[0].runs_count, 2);
+  assert.equal(usage.agents[0].cost_usd, 1);
   await send("settle", { ref: "live:1", amount: 0.5, note: "Agent gamma (agt_c)", agentId: "agt_c", actor: "u1" }); // replay
+  assert.deepEqual(await send("usage"), usage, "the refId replay changes neither daily table");
 
   const beforeOps = await send<ReadState>("read");
   assert.equal(beforeOps.aggregates.pendingBackfill, true, "legacy rows are folded in lazily, by the first ops load");
@@ -127,4 +143,27 @@ test("TenantDO ops aggregates: running totals via trigger, one-time backfill, da
   const ops3 = await send<TenantOpsSnapshot>("ops", { lookbackDays: 30 });
   assert.equal(ops3.ledgerSummary.usageUsd, 9);
   assert.equal(ops3.topAgentUsage?.find((u) => u.agentId === "agt_c")?.responses, 3);
+
+  await t.test("only nonempty agent IDs are attributed, including free skipLedger events", async () => {
+    const before = await send<UsageState>("usage");
+    await send("settle", { ref: "stateless", amount: 1 });
+    await send("settle", { ref: "empty-id", amount: 1, agentId: "" });
+    const unowned = await send<UsageState>("usage");
+    assert.deepEqual(unowned.agents, before.agents);
+    assert.equal(Number(unowned.daily[0].runs_count), Number(before.daily[0].runs_count) + 2);
+    await send("settle", { ref: "free", agentId: "agt_c", model: "image:free", skipLedger: true });
+    const free = await send<UsageState>("usage");
+    const row = free.daily.find(row => row.model === "image:free");
+    assert.ok(row);
+    assert.equal(row.cost_usd, 0);
+    assert.equal(row.runs_count, 1);
+    assert.deepEqual(free.agents.filter(row => row.model === "image:free"), [{ ...row, agent_id: "agt_c" }]);
+    assert.ok(!(await send<ReadState>("read")).ledger.some(row => row.ref_id === "free"));
+  });
+
+  await t.test("ops pruning keeps the 400th UTC day and removes older agent usage", async () => {
+    await send("prune-retention");
+    const after = await send<UsageState>("usage");
+    assert.deepEqual(after.agents.filter(row => row.agent_id === "agt_old").map(row => row.model), ["age-400"]);
+  });
 });

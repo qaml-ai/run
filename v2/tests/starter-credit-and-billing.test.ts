@@ -109,7 +109,7 @@ async function setup(t: TestContext, cash = 0, cap = 0, reserve = false) {
   const settle = (refId: string, costUsd: number, model = STARTER_CREDIT_MODEL, byok = false) => tenant.settleUsage({
     refId, costUsd, model, byok, inputTokens: 100, outputTokens: 20, vmMs: 1200, agentMs: 1500,
   });
-  return { db, tenant, env, settle };
+  return { db, ctx, tenant, env, settle };
 }
 
 test("Luna starter draws are atomic, idempotent and only waive spillover on the final draw at zero cash", async t => {
@@ -163,6 +163,96 @@ test("billing includes every recent model and sums only the current UTC month", 
   assert.equal(billing.usage.length, 98);
   assert.ok(billing.usage.some(row => row.day === "2026-02-28"));
   assert.equal(billing.monthSpendUsd, 97 * 0.125);
+});
+
+test("agent spend keeps starter and BYOK cash semantics and leaves pre-split usage unattributed", async t => {
+  const { db, ctx, env } = await setup(t, 2);
+  const epoch = Date.UTC(2026, 11, 1, 12);
+  t.mock.method(Date, "now", () => epoch);
+  const today = "2026-12-01";
+  db.exec("DROP TABLE usage_agent_daily; DELETE FROM tenant_kv WHERE k = 'usage_by_agent_since'");
+  db.prepare("INSERT INTO usage_daily(day,model,runs_count,cost_usd) VALUES(?,?,3,0.45)").run(today, "legacy");
+  const tenant = new TenantDO(ctx, env);
+  const migrated = await tenant.getUsageByAgent(1, 1);
+  assert.deepEqual(migrated.agents, []);
+  assert.equal(migrated.unattributed.cost, 0.45);
+  assert.equal(db.prepare("SELECT v FROM tenant_kv WHERE k = 'usage_by_agent_since'").get()?.v, String(epoch));
+  const agentId = "agt_billing";
+  const input = { agentId, inputTokens: 13, outputTokens: 3, cacheReadTokens: 2, vmMs: 5, agentMs: 7 };
+  await tenant.settleUsage({ ...input, refId: "starter", model: STARTER_CREDIT_MODEL, costUsd: 0.75 });
+  // $10 of infra, with $5 in infra credit and only $2 in cash.
+  const byok = { ...input, refId: "byok", model: "own/key", costUsd: 10, byok: true };
+  await tenant.settleUsage(byok);
+  await tenant.settleUsage(byok);
+  await tenant.settleUsage({ ...input, refId: "free", model: "image:free", costUsd: 0, skipLedger: true });
+  const { agents, otherAgents, unattributed, attributedSince } = await tenant.getUsageByAgent(1, 1);
+  assert.equal(attributedSince, today);
+  assert.equal(otherAgents, null);
+  assert.deepEqual(unattributed, { cost: 0.45, responses: 3, input: 0, output: 0, vmMs: 0, agentMs: 0 });
+  assert.equal(agents.length, 1);
+  assert.equal(agents[0].cost, 2.75);
+  assert.deepEqual(agents[0].models.map(m => [m.model, m.kind, m.cost]), [
+    ["own/key", "turn", 2], [STARTER_CREDIT_MODEL, "turn", 0.75], ["image:free", "image", 0],
+  ]);
+  assert.deepEqual(await tenant.getAgentUsageDays(agentId, 1), (await tenant.getUsageDays(1)).filter(row => row.model !== "legacy"));
+});
+
+test("agent spend uses UTC day windows, deterministic ranks and key lookups across 100 IDs", async t => {
+  const { db, ctx, tenant } = await setup(t);
+  t.mock.method(Date, "now", () => Date.UTC(2026, 11, 1));
+  const addAgent = db.prepare(`INSERT INTO agents_index(id,agent_key,token_hash,sealed_token,model,created_at,updated_at)
+    VALUES(?,?,?,'fixture','fixture/model',0,0)`);
+  const addUsage = db.prepare(`INSERT INTO usage_agent_daily(day,agent_id,model,cost_usd,runs_count) VALUES(?,?,'fixture/model',?,?)`);
+  for (let i = 100; i >= 0; i--) {
+    const id = `agt_${String(i).padStart(3, "0")}`;
+    addAgent.run(id, `key-${i}`, id);
+    addUsage.run("2026-12-01", id, 1, i === 1 ? 2 : 1);
+  }
+  addUsage.run("2026-11-30", "agt_100", 2, 3);
+  addUsage.run("2025-12-01", "agt_old", 8, 1);
+  db.exec(`INSERT INTO usage_daily(day,model,cost_usd,runs_count)
+    SELECT day,model,SUM(cost_usd),SUM(runs_count) FROM usage_agent_daily GROUP BY day,model`);
+  const today = await tenant.getUsageByAgent(0, 0);
+  assert.deepEqual(today.agents.map(a => a.agentKey), ["key-1"]);
+  assert.deepEqual(today.otherAgents, { count: 100, cost: 100, responses: 100, input: 0, output: 0, vmMs: 0, agentMs: 0 });
+  const exec = ctx.storage.sql.exec.bind(ctx.storage.sql);
+  t.mock.method(ctx.storage.sql, "exec", (query: string, ...params: unknown[]) => {
+    assert.ok(params.length <= 100, "a DO SQLite statement accepts at most 100 bound parameters");
+    return exec(query, ...params);
+  });
+  const full = await tenant.getUsageByAgent(500, 1000);
+  assert.equal(full.agents.length, 101);
+  assert.deepEqual(full.agents.map(a => a.agentKey), ["key-100", "key-1", "key-0",
+    ...Array.from({ length: 98 }, (_, i) => `key-${i + 2}`)]);
+  assert.equal(full.agents[0].cost, 3);
+  assert.equal(full.agents[0].models[0].responses, 4);
+  assert.deepEqual((await tenant.getAgentUsageDays("key-100", 1)).map(d => d.cost), [1]);
+  assert.deepEqual((await tenant.getAgentUsageDays("agt_100", 2)).map(d => d.cost), [1, 2]);
+  assert.deepEqual(await tenant.getAgentUsageDays("agt_old", 500), []);
+  db.exec("DELETE FROM tenant_kv WHERE k = 'usage_by_agent_since'");
+  assert.equal((await tenant.getUsageByAgent(1, 1)).attributedSince, null);
+});
+
+test("agent spend ranks thousands of agents in SQLite, keeps only the top ones, and its parts add up to the days", async t => {
+  const { db, tenant } = await setup(t);
+  t.mock.method(Date, "now", () => Date.UTC(2026, 11, 1));
+  const addUsage = db.prepare(`INSERT INTO usage_agent_daily(day,agent_id,model,cost_usd,runs_count) VALUES(?,?,?,?,1)`);
+  // 3,000 agents with two models each: more than the busiest account's ~1,200 agent and model pairs a day.
+  for (let i = 0; i < 3000; i++) {
+    for (const model of ["a/x", "b/y"]) addUsage.run("2026-12-01", `agt_${String(i).padStart(4, "0")}`, model, ((i * 37) % 1000) / 1000);
+  }
+  db.exec(`INSERT INTO usage_daily(day,model,cost_usd,runs_count)
+    SELECT day,model,SUM(cost_usd) + 1,SUM(runs_count) + 2 FROM usage_agent_daily GROUP BY day,model`);
+  const split = await tenant.getUsageByAgent(1, 5);
+  assert.equal(split.agents.length, 5);
+  // The three agents at 0.999 a model (ids 27, 1027, 2027), then the next highest, each with both models.
+  assert.deepEqual(split.agents.map(agent => agent.agentId).slice(0, 3), ["agt_0027", "agt_1027", "agt_2027"]);
+  assert.ok(split.agents.every((agent, at) => agent.models.length === 2 && (at === 0 || agent.cost <= split.agents[at - 1].cost)));
+  assert.equal(split.otherAgents?.count, 2995);
+  assert.deepEqual(split.unattributed, { cost: 2, responses: 4, input: 0, output: 0, vmMs: 0, agentMs: 0 });
+  const daysTotal = split.days.reduce((sum, day) => sum + day.cost, 0);
+  const parts = split.agents.reduce((sum, agent) => sum + agent.cost, split.otherAgents!.cost + split.unattributed.cost);
+  assert.equal(parts.toFixed(6), daysTotal.toFixed(6));
 });
 
 test("Hosted MCP and REST agree on billing and resolve the configured default for starter-only agents", async t => {

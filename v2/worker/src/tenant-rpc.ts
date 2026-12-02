@@ -26,7 +26,8 @@ export function unavailableAbuseStatus(): AbuseStatus {
 export function compatibleTenantStub(stub: RpcStub<TenantDO>, tenantId: string): RpcStub<TenantDO> {
   return new Proxy(stub, {
     get(target, property, receiver) {
-      if(typeof property!=="string" || !abuseMethods.has(property)) {
+      const agentUsage = property === "getUsageByAgent" || property === "getAgentUsageDays";
+      if(typeof property!=="string" || (!agentUsage && !abuseMethods.has(property))) {
         const value=Reflect.get(target,property,target);
         return typeof value==="function"?(...args:unknown[])=>Reflect.apply(value,target,args):value;
       }
@@ -34,13 +35,19 @@ export function compatibleTenantStub(stub: RpcStub<TenantDO>, tenantId: string):
         let absent=false;
         try {
           const method=Reflect.get(target,property,target);
-          if(typeof method!=="function") { absent=true; throw new Error("Abuse method unavailable"); }
+          if(typeof method!=="function") { absent=true; throw new Error("Tenant method unavailable"); }
           return await Reflect.apply(method,target,args);
         } catch(error) {
           const api=extractApiError(error);
           const message=api?.message??(error instanceof Error?error.message:"");
           const knownMissing=absent || api?.code==="method_not_found" || api?.code==="rpc_method_not_found";
           const namedRpcMissing=new RegExp(`RPC receiver does not implement the method ["']${property}["']`,"i").test(message);
+          if (agentUsage) {
+            if (knownMissing || (!api && namedRpcMissing)) {
+              throw new ApiError(503, "usage_by_agent_unavailable", "Spend by agent isn't available on this account yet. Try again later today.");
+            }
+            throw error;
+          }
           // Structured backend failures are not evidence of an old TenantDO.
           // Workerd's native missing-RPC error names the requested method.
           const missing=knownMissing || (operatorAbuseMethods.has(property)
