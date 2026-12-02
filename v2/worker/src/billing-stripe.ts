@@ -1,13 +1,12 @@
-import { configured, creditPrice, stripeRequest, type StripeObject } from "./stripe-client.ts";
+import { detachCard, fetchCardSession, PURPOSE, UUID, verifiedCard } from "./stripe-card-session.ts";
+import { configured, creditPrice, stripeId, stripeRequest, type StripeObject } from "./stripe-client.ts";
 export { creditPrice, stripeRequest } from "./stripe-client.ts";
 import { authenticateRequest, assertTenantScope, parseRequestCredentials } from "./auth.ts";
 import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
-import { billingError, billingPatch, billingRpcError, invalidBillingInput, objectInput, readBillingControls, validateConfirm, type BillingActor } from "./billing-controls.ts";
+import { billingError, billingPatch, billingRpcError, invalidBillingInput, objectInput, maskBillingControls, readBillingControls, validateConfirm, type BillingActor } from "./billing-controls.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME, type TenantDO } from "./tenant-do.ts";
 import { ApiError, type AuthContext, type Env } from "./types.ts";
 
-const PURPOSE = "agent-runtime-credit";
-const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 function billingUrl(env: Env, request: Request) {
   let page: URL;
   try { page = new URL(env.STRIPE_BILLING_URL ?? new URL("/console/billing", env.VOICE_PUBLIC_URL ?? request.url)); }
@@ -115,14 +114,6 @@ export async function verifyStripeSignature(raw: string, signature: string | nul
     if (await crypto.subtle.verify("HMAC", key, bytes, data)) return true;
   }
   return false;
-}
-
-function stripeId(value: unknown, prefix: string): string {
-  const id = typeof value === "string" ? value : (value as StripeObject | null)?.id;
-  if (typeof id !== "string" || !new RegExp(`^${prefix}_[A-Za-z0-9]+$`).test(id)) {
-    throw new ApiError(502, "invalid_stripe_event", "Stripe event has an invalid object id");
-  }
-  return id;
 }
 
 function purchase(object: StripeObject, live: boolean): { tenant: string; creditMicros: number; totalCents: number } | null {
@@ -339,7 +330,7 @@ export async function patchBilling(env: Env, request: Request) {
   const result = await getTenantStub(env, auth.tenantId).applyBillingPatch({ ...patch, actor })
     .catch(error => billingRpcError(error, "applyBillingPatch"));
   if (!result.ok && result.code === "console_required" && lookupUnavailable) throw billingError("billing_settings_unavailable");
-  if (result.ok) return Response.json(result.controls);
+  if (result.ok) return Response.json(maskBillingControls(env, result.controls));
   return Response.json({ error: { code: result.code, message: result.message }, effect: result.effect }, { status: result.status });
 }
 
@@ -390,35 +381,16 @@ function validCheckoutUrl(url: unknown) {
   } catch { return false; }
 }
 
-async function detach(env: Env, id: string | undefined, tenantId: string, order: string | undefined) {
-  if (id) await stripeRequest(env, `payment_methods/${encodeURIComponent(id)}/detach`, new URLSearchParams(), `camelrun:detach:${id}`)
-    .catch(() => console.warn({ event: "auto_top_up_detach_failed", tenantId, order }));
-}
-
 async function recordCard(env: Env, tenantId: string, id: unknown, mode?: string) {
   if (typeof id !== "string" || !/^cs_[A-Za-z0-9_]+$/.test(id)) throw billingError("card_session_not_found");
   const tenant = getTenantStub(env, tenantId);
   const sync = mode === undefined;
   if (await tenant.hasCompletedCardOrder(id, sync).catch(error => billingRpcError(error, "hasCompletedCardOrder"))) return tenant.getBillingControls();
-  const expand = new URLSearchParams();
-  if (mode !== "payment") expand.append("expand[]", "setup_intent.payment_method");
-  if (mode !== "setup") expand.append("expand[]", "payment_intent.payment_method");
-  const s = await stripeRequest(env, `checkout/sessions/${id}?${expand}`, undefined, undefined, true);
-  const live = configured(env).live, m = s.metadata;
-  const setup = s.mode === "setup" && m?.purpose === "agent-runtime-card";
-  const payment = s.mode === "payment" && m?.purpose === PURPOSE && m.save_card === "1";
-  if (s.id !== id || s.livemode !== live || (!setup && !payment) || m.tenant !== tenantId ||
-      !UUID.test(m.order) || s.client_reference_id !== m.order || typeof s.customer !== "string") throw billingError("card_session_not_found");
-  if (s.status !== "complete" || (payment && s.payment_status !== "paid")) throw billingError("card_session_incomplete");
-  const pm = (setup ? s.setup_intent : s.payment_intent)?.payment_method;
-  if (pm?.type !== "card" || !/^pm_[A-Za-z0-9]+$/.test(pm.id ?? "") || (pm.customer && pm.customer !== s.customer) ||
-      !pm.card || typeof pm.card.brand !== "string" || !/^\d{4}$/.test(pm.card.last4) || !Number.isInteger(pm.card.exp_month) ||
-      !Number.isInteger(pm.card.exp_year) || typeof pm.card.fingerprint !== "string" || !pm.card.fingerprint) throw billingError("card_session_incomplete");
-  const result = await tenant.completeStripeCardOrder({ live, order: m.order, sessionId: id, customerId: s.customer,
-    paymentMethodId: pm.id, fingerprint: pm.card.fingerprint, brand: pm.card.brand, last4: pm.card.last4, expMonth: pm.card.exp_month, expYear: pm.card.exp_year,
-    email: s.customer_details?.email ?? null, ...(setup ? { source: "setup" } : { source: "checkout", paymentIntentId: stripeId(s.payment_intent, "pi") }) })
+  const session = await fetchCardSession(env, id, mode);
+  const input = verifiedCard(env, tenantId, id, session);
+  const result = await tenant.completeStripeCardOrder(input)
     .catch(error => billingRpcError(error, "completeStripeCardOrder"));
-  await detach(env, result.detachPaymentMethodId, tenantId, m.order);
+  await detachCard(env, result.detachPaymentMethodId, tenantId, input.order);
   if (result.superseded && sync) throw billingError("card_setup_superseded");
   if (result.cardDisputed && sync) throw billingError("card_disputed");
   return result.controls;
@@ -438,6 +410,6 @@ export async function removeCard(env: Env, request: Request) {
   const { actor } = await actorFor(env, request, auth);
   const result = await getTenantStub(env, auth.tenantId).removeSavedStripeCard({ live: env.STRIPE_MODE === "live", actor })
     .catch(error => billingRpcError(error, "removeSavedStripeCard"));
-  await detach(env, result.detachPaymentMethodId, auth.tenantId, result.order);
+  await detachCard(env, result.detachPaymentMethodId, auth.tenantId, result.order);
   return result.controls;
 }

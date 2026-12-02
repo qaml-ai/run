@@ -1,4 +1,4 @@
-import type { BillingPatch } from "../../sdk/src/types.ts";
+import type { BillingControls, BillingPatch } from "../../sdk/src/types.ts";
 import { ApiError, type Env } from "./types.ts";
 import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 
@@ -29,11 +29,15 @@ export function billingRpcError(error: unknown, method: string): never {
   throw error;
 }
 
+export function maskBillingControls(env: Env, controls: BillingControls) {
+  if (env.STRIPE_AUTO_TOP_UP !== "on") controls.autoTopUp.available = false;
+  return controls;
+}
+
 export async function readBillingControls(env: Env, tenantId: string, optional: boolean) {
   try {
     const controls = await getTenantStub(env, tenantId).getBillingControls();
-    if (env.STRIPE_AUTO_TOP_UP !== "on") controls.autoTopUp.available = false;
-    return controls;
+    return maskBillingControls(env, controls);
   } catch (error) {
     if (optional && isMissingRpcMethod(error, "getBillingControls")) return undefined;
     billingRpcError(error, "getBillingControls");

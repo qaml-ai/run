@@ -50,7 +50,7 @@ export class StripeServer extends WorkerEntrypoint<Env> {
       return Response.json({});
     }
     if (path === "/_session") {
-      const { session, status, fingerprint } = await request.json() as Json;
+      const { session, status, fingerprint, expYear, last4 } = await request.json() as Json;
       const saved = sessions.get(session)!;
       if (status) {
         saved.status = status;
@@ -61,7 +61,10 @@ export class StripeServer extends WorkerEntrypoint<Env> {
           pi.amount_received = status === "complete" ? pi.amount : 0;
         }
       }
-      if (fingerprint) (saved.setup_intent ?? saved.payment_intent).payment_method.card.fingerprint = fingerprint;
+      const card = (saved.setup_intent ?? saved.payment_intent).payment_method.card;
+      if (fingerprint) card.fingerprint = fingerprint;
+      if (expYear) card.exp_year = expYear;
+      if (last4) card.last4 = last4;
       return Response.json({});
     }
     if (path === "/_lateIntent") {

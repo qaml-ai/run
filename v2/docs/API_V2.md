@@ -119,10 +119,14 @@ Standard error envelope:
   If more than one card setup is open, only the one started last can save a card. A partial edit uses the saved value for the other amount. When saving would charge immediately, including a
   card-only replacement that resumes stored settings, the route returns the same `409 confirmation_required` and effect as PATCH.
   Send `confirm: true` to proceed. The same `409 amount_above_monthly_cap` rule applies to setup settings.
+  Confirmation covers a charge the request itself causes. If credit falls below the threshold while Stripe's page is open, the top-up that follows is auto top-up working as set.
 - `POST /v2/billing/card/sync` (billing:write) takes `{ session }` on return from Stripe and returns both controls.
   A purchase with `saveCard: true` returns the browser to the billing URL with
   `?checkout=success&card=saved&session={CHECKOUT_SESSION_ID}`. Sync saves the card. Only a verified paid webhook
-  credits the purchase. Starting a payment that saves a card pauses automatic charges until that payment settles: its credit lands, or its Stripe checkout expires unpaid (after an hour). A replacement clears a card pause after the last hold ends. The completion webhook also records the session. Errors include `404 card_session_not_found`,
+  credits the purchase. Starting a payment that saves a card pauses automatic charges until both the credit and
+  the card order's outcome are recorded, or the Stripe checkout expires unpaid (after an hour).
+  Only a card order started after a card pause can clear it. Recovery takes effect after the last hold ends.
+  The completion webhook also records the session. Errors include `404 card_session_not_found`,
   `409 card_session_incomplete`, `409 card_setup_superseded` and `409 card_disputed`. A disputed fingerprint makes the order ineligible even
   with a new payment-method ID. The webhook acknowledges the refusal and the payment method is detached.
 - `DELETE /v2/billing/card` (billing:write) removes the card, turns auto top-up off and returns both controls.
@@ -133,8 +137,8 @@ Standard error envelope:
   With the gate off, alarms still reconcile earlier attempts by reading Stripe. During rollback to a Worker without
   PATCH, customers cannot turn auto top-up off. For an immediate emergency stop, remove PaymentIntents write access
   from the restricted key in the Stripe Dashboard. New charges fail as API errors. Attempts retry and persistent
-  reconciliation errors go to review. Remove write access before rollback. After rolling forward, resend the
-  rollback window's `charge.refunded` and `charge.dispute.*` events from the Stripe Dashboard before restoring write access.
+  reconciliation errors go to review. Remove write access before rollback.
+  After rolling forward, resend the `charge.refunded`, `refund.updated` and `charge.dispute.*` events from the rollback window before giving the key PaymentIntents (write) again.
   The old Worker acknowledges opened disputes without acting. A rolled-back billing object can record a reversal without stopping auto top-up.
   During a deferred runtime update (up to 24 hours), GET omits both controls on old accounts, and the new writes
   return `503 billing_settings_unavailable` before contacting Stripe. Old Workers still credit automatic payments

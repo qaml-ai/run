@@ -132,7 +132,7 @@ export class TenantDO extends BaseTenantDO {
   }
   legacySettings() { this.ctx.storage.sql.exec("UPDATE auto_top_up SET threshold_cents=2500,amount_cents=1000"); }
   previousBillingSchema() {
-    this.ctx.storage.sql.exec(`DROP INDEX stripe_pending_refunds_by_intent; DROP INDEX stripe_checkout_holds_ready; DROP INDEX auto_top_up_month; DROP INDEX auto_top_up_latest_success; DROP INDEX auto_top_up_review;
+    this.ctx.storage.sql.exec(`DROP INDEX auto_top_up_failed_card; ALTER TABLE auto_top_up_attempts DROP COLUMN confirm_count; ALTER TABLE auto_top_up_attempts DROP COLUMN first_threshold_cents; DROP INDEX stripe_pending_refunds_by_intent; DROP INDEX stripe_checkout_holds_ready; DROP INDEX auto_top_up_month; DROP INDEX auto_top_up_latest_success; DROP INDEX auto_top_up_review;
       DROP TABLE stripe_pending_purchases; DROP TABLE stripe_pending_reversals; ALTER TABLE stripe_cards DROP COLUMN order_created_at;
       ALTER TABLE stripe_cards DROP COLUMN fingerprint; ALTER TABLE auto_top_up_attempts DROP COLUMN last_create_at;
       ALTER TABLE auto_top_up_attempts DROP COLUMN stripe_request_id; ALTER TABLE auto_top_up_attempts DROP COLUMN held_retry_at; ALTER TABLE auto_top_up_attempts DROP COLUMN first_cap_usd;
@@ -147,6 +147,7 @@ export class TenantDO extends BaseTenantDO {
   forgetOwnedConsoleKey() { this.ctx.storage.kv.delete("console_session_key"); }
   shiftSpend(day: string) { this.ctx.storage.sql.exec("UPDATE usage_daily SET day=?", day); }
   deadline() { return this.ctx.storage.getAlarm(); }
+  reserveTenants(ids: string) { this.env.APP_RUNTIME_CREDIT_TENANT_IDS = ids; }
   gate(on: boolean) { this.env.STRIPE_AUTO_TOP_UP = on ? "on" : undefined; }
   async clearDeadline() { await this.alarmJobs.cancel(TENANT_AUTO_TOP_UP_JOB); }
   async admission() {
@@ -456,7 +457,8 @@ export default {
     assert.deepEqual(thresholdPreview.effect.chargesNow, { topUps: 1, chargeUsd: 15.83 });
     assert.equal(thresholdPreview.effect.message, "Your credit is $10.00, under $11.00, so this charges $15.83 to your card now.");
     ok(await threshold.patch({ autoTopUp: { thresholdUsd: 11 }, confirm: true }));
-    ok(await threshold.patch({ autoTopUp: { thresholdUsd: 12 } })); // An open attempt already exists.
+    error(await threshold.patch({ autoTopUp: { thresholdUsd: 12 } }), 409, "confirmation_required");
+    ok(await threshold.patch({ autoTopUp: { thresholdUsd: 12 }, confirm: true }));
 
     // Paid Checkout keeps the card pause across alarms, settlements and funding checks until its receipt arrives.
     for (const [thresholdUsd, syncFirst, event] of [[7, true, "checkout.session.completed"], [20, true, "legacy credit"],

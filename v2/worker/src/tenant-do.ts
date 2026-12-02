@@ -645,7 +645,7 @@ export class TenantDO extends DurableObject<Env> {
   private billing() {
     return this.billingState ??= new TenantBilling(this.ctx.storage, this.env, {
       profile: () => this.requireProfile(), spend: () => this.getMonthSpendUsd(), headroom: () => this.fundingHeadroomSync(),
-      internal: (profile = this.requireProfile()) => isInternalBilling(profile, !!platformCreditReserve(this.env, profile.id)),
+      internal: (profile = this.requireProfile()) => isInternalBilling(profile, isConfiguredFirstPartyTenant(this.env, profile.id)),
       suspended: () => this.abuseControls().status().suspended,
       audit: (rows, actor, reason) => this.recordOpsAuditSync(rows, actor, reason),
       alarm: at => this.scheduleJob(TENANT_AUTO_TOP_UP_JOB, at), waitUntil: task => this.ctx.waitUntil(task),

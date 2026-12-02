@@ -13,6 +13,14 @@ export function configured(env: StripeEnv): { key: string; live: boolean } {
   return { key, live: env.STRIPE_MODE === "live" };
 }
 
+export function stripeId(value: unknown, prefix: string): string {
+  const id = typeof value === "string" ? value : (value as StripeObject | null)?.id;
+  if (typeof id !== "string" || !new RegExp(`^${prefix}_[A-Za-z0-9]+$`).test(id)) {
+    throw new ApiError(502, "invalid_stripe_event", "Stripe event has an invalid object id");
+  }
+  return id;
+}
+
 export function creditPrice(amountUsd: unknown): { creditMicros: number; totalCents: number; feeCents: number } {
   if (typeof amountUsd !== "number" || !Number.isFinite(amountUsd) || amountUsd < 5 || amountUsd > 1000 ||
       Math.abs(amountUsd * 100 - Math.round(amountUsd * 100)) > 1e-8) {

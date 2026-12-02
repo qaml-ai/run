@@ -87,9 +87,9 @@ The amount must be at least the threshold, so one fall below the threshold makes
 Before a settings change or card replacement starts that chain, the confirmation shows `effect.chargesNow: { topUps, chargeUsd }`.
 The count is the smaller of `ceil((threshold − balance) / amount)` and the remaining count above.
 Both `chargeUsd` and `effect.chargesNowUsd` include the fees on every purchase.
-Starting a payment that saves a card pauses automatic charges until that payment settles: its credit lands, or its Stripe checkout expires unpaid (after an hour).
+Starting a payment that saves a card pauses automatic charges until both the credit and the card order's outcome are recorded, or the Stripe checkout expires unpaid (after an hour).
 If more than one card setup is open, only the one started last can save a card.
-A replacement clears a card pause after the last outstanding purchase is credited or its hold expires.
+Only a card order started after a card pause can clear it. Recovery takes effect after the last hold ends.
 
 | Result | What happens |
 | --- | --- |
@@ -99,7 +99,7 @@ A replacement clears a card pause after the last outstanding purchase is credite
 | Processing error without a decline code | Confirm the same intent after 1 and 10 minutes. A further failure pauses automatic purchases. |
 | Decline or insufficient funds | Pause with `card_declined` or `insufficient_funds`. The cardholder can resume or replace the card. |
 | Authentication required | Pause with `authentication_required`. Confirm the card with a Stripe-hosted credit purchase that saves it again. |
-| Expired card or missing payment method/customer | Pause with `card_expired` or `card_missing`. Replace the card. |
+| Expired card or missing payment method/customer | Pause with `card_expired` or `card_missing`. A renewed card with a future expiry clears an expiry pause. Saving any card clears a missing-card pause. |
 | Operator removes the cap | Set `no_cap` if no pause exists. Restoring a positive cap clears only `no_cap`. |
 | Automatic purchase refunded | Turn off on the first verified refund, even if the credit has yet to arrive. Stripe retries the debit after the receipt lands. |
 | Purchase disputed | The first opened or lost event forgets the saved card and turns off auto top-up. A lost close reverses the purchase once. If the account has card-protection state, an unavailable fingerprint blocks charging and Stripe retries. Otherwise the webhook records the disputed purchase and card setup resolves its fingerprint before creating an order. Redelivery removes a replacement with the disputed fingerprint. Saving the disputed fingerprint again returns `409 card_disputed` on sync. The webhook acknowledges the refused save and the new payment method is detached. Use a different card or email support@camelai.com. |
@@ -146,16 +146,16 @@ With the var off, disputes follow the original purchase reversal path. Opened di
    Stripe rejects new automatic charges and confirmations as API errors. The attempts back off and unresolved errors go to review.
    Payments Stripe accepted before the stop can still be credited.
 5. Only after those checks, set `STRIPE_AUTO_TOP_UP=on` in production with the live key and webhook configured.
-6. Before rolling back an enabled Worker, remove PaymentIntents write from the restricted key. After rolling forward,
-   replay the rollback window's `charge.refunded` and `charge.dispute.*` events before restoring PaymentIntents write.
+6. Before rolling back an enabled Worker, remove PaymentIntents write from the restricted key.
+   After rolling forward, resend the `charge.refunded`, `refund.updated` and `charge.dispute.*` events from the rollback window before giving the key PaymentIntents (write) again.
 
 #### Rollback after enabling auto top-up
 
 First remove PaymentIntents write from the restricted key. The old Worker lacks `PATCH /v2/billing`, and a TenantDO
 can run its previous code and gate for up to 24 hours. The old Worker acknowledges `charge.dispute.created` without
 stopping the card. An older billing object can also record a refund or lost dispute without stopping auto top-up.
-After rolling forward, replay the window's `charge.refunded` and `charge.dispute.*` events from the Stripe Dashboard.
-Verify delivery before restoring PaymentIntents write. Each alarm checks the latest successful automatic purchase for a recorded reversal.
+After rolling forward, resend the `charge.refunded`, `refund.updated` and `charge.dispute.*` events from the rollback window before giving the key PaymentIntents (write) again.
+Verify delivery before restoring PaymentIntents write. The billing object checks all recorded reversals of automatic purchases on wake and before charging.
 Once the account has handled that reversal, later alarms honor a customer's decision to re-enable auto top-up with an eligible card.
 Previously accepted payments can still settle.
 
