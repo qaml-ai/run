@@ -163,8 +163,24 @@ export async function agentSetup(agentId: string): Promise<{ key: string; config
     if (masked(agent.tools)) skipped.push("custom tools");
     else config.tools = agent.tools;
   }
+  // The agent's limits come along as they are (an empty tool list included), so an agent made from the copy has no
+  // more tools, hosts or write access than this one and asks for the same approvals.
+  for (const [field, label] of POLICY_FIELDS) {
+    const value = agent[field];
+    if (value === undefined || value === null) continue;
+    if (masked(value)) skipped.push(label);
+    else (config as Record<string, unknown>)[field] = value;
+  }
   return { key: agent.key, config, skipped };
 }
+
+const POLICY_FIELDS = [
+  ["builtinTools", "tool list"],
+  ["approvalRequired", "approval list"],
+  ["network", "network policy"],
+  ["workspace", "workspace access"],
+  ["sandbox", "sandbox environment"],
+] as const satisfies ReadonlyArray<readonly [keyof AgentDetail & keyof DefinitionConfig, string]>;
 
 // ---- the form
 
@@ -373,7 +389,7 @@ export function DefinitionSheet({
                 <p className="text-muted-foreground text-xs/4">
                   {skipped.length
                     ? `Copied its model, instructions and tools. Its ${skipped.join(" and ")} weren't copied, because their keys can't be read back: add them under Advanced.`
-                    : "Copies an agent's model, instructions and tools. Later changes to that agent won't apply here."}
+                    : "Copies an agent's model, instructions, tools and limits. Later changes to that agent won't apply here."}
                 </p>
               </div>
             )}

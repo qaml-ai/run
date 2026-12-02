@@ -349,6 +349,16 @@ export interface AgentDetail {
   tools: CustomToolSpec[];
   mcpServers: McpServerSpec[];
   builtins: BuiltinSuite[];
+  /** Only these tools of the enabled suites (absent: every tool). */
+  builtinTools?: string[];
+  /** Tools that wait for a person's approval before they run. */
+  approvalRequired?: string[];
+  /** The hosts the sandbox can reach (absent: unrestricted). */
+  network?: NetworkPolicy;
+  /** Read-only parts of the workspace (absent: writable). */
+  workspace?: WorkspaceAccess;
+  /** Packages and setup the sandbox is built with (absent: the bare image). */
+  sandbox?: Record<string, unknown>;
   /** Skills the agent can load, by slug (`/v2/skills`). */
   skills?: string[];
   queue: { mode: "each" | "batch"; windowMs: number };
@@ -402,6 +412,17 @@ export interface ScheduleRecord {
   enabled: boolean;
 }
 
+export interface NetworkPolicy {
+  allowedHosts: string[];
+  packageManagers?: boolean;
+}
+
+export interface WorkspaceAccess {
+  readOnly?: boolean;
+  readOnlyPaths?: string[];
+  sessionDir?: boolean;
+}
+
 export interface DefinitionConfig {
   model?: string;
   /** Migrated from camelRun v1 with a model v2 doesn't offer (the v1 id); saving with a model clears it. */
@@ -409,6 +430,11 @@ export interface DefinitionConfig {
   keyScope?: string | null;
   instructions?: string;
   builtins?: BuiltinSuite[];
+  builtinTools?: string[] | null;
+  approvalRequired?: string[];
+  network?: NetworkPolicy | null;
+  workspace?: WorkspaceAccess | null;
+  sandbox?: Record<string, unknown> | null;
   skills?: string[];
   mcpServers?: McpServerSpec[];
   tools?: CustomToolSpec[];
