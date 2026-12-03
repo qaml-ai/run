@@ -90,6 +90,7 @@ import { isStripePurchase, isStripeRefund, stripeFundingSummary } from "./stripe
 import { listSignupInvites, mintSignupInvite, revokeSignupInvite } from "./signup-guard.ts";
 import { registerOpsTranscriptRoutes } from "./ops-transcripts.ts";
 import { registerCustomerHealthRoutes } from "./customer-health.ts";
+import { OPS_ALERT_NOT_CONFIGURED, opsAlertDestination } from "./canary.ts";
 
 export const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
 
@@ -1337,6 +1338,19 @@ function fundingCheck(f: FundingHeadroom): AdminCheck {
   };
 }
 
+/**
+ * Whether ops alerts (canary, analytics, funding, abuse, customer attention, new customers) reach a receiver. Without
+ * `OPS_ABUSE_ALERT_TENANT_ID` each alert is only a Workers Logs line (`ops_alert_undelivered`), which is sampled.
+ */
+export function opsAlertCheck(env: Pick<Env, "OPS_ABUSE_ALERT_TENANT_ID">): AdminCheck {
+  const destination = opsAlertDestination(env);
+  return destination
+    ? { key: "ops_alerts", label: "Ops alert delivery", status: "ok", value: "Configured",
+      detail: "Ops alerts go to the webhooks of the ops alert tenant (OPS_ABUSE_ALERT_TENANT_ID)." }
+    : { key: "ops_alerts", label: "Ops alert delivery", status: "bad", value: "Not configured",
+      detail: `${OPS_ALERT_NOT_CONFIGURED}. Each alert logs ops_alert_undelivered. Setup: v2/docs/MONITORING.md#alerts.` };
+}
+
 /** `GET /v2/health/deep` as Health tab checks: one per provider family, plus config and bindings. */
 function deepHealthChecks(deep: DeepHealthReport): AdminCheck[] {
   const age = `checked ${Math.round(deep.ageMs / 60_000)} min ago`;
@@ -1580,6 +1594,7 @@ export async function buildHealth(
         : "No active tenants are blocked on zero credit balance.",
     },
     capPressureCheck(nearCap),
+    opsAlertCheck(env),
     ...deepHealthChecks(deep),
   ];
 

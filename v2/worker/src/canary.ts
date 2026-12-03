@@ -217,6 +217,13 @@ function managedAgentsCheck(api: Api): Promise<CanaryResult> {
   });
 }
 
+export const OPS_ALERT_NOT_CONFIGURED = "OPS_ABUSE_ALERT_TENANT_ID is not set: ops alerts reach no receiver, only Workers Logs";
+
+/** The tenant whose webhooks receive ops alerts, or null when none is configured. */
+export function opsAlertDestination(env: Pick<Env, "OPS_ABUSE_ALERT_TENANT_ID">): string | null {
+  return env.OPS_ABUSE_ALERT_TENANT_ID?.trim() || null;
+}
+
 /**
  * Sends one ops alert: a structured error line always, and the ops alert tenant's webhooks when it is configured.
  * `inline` delivers to those webhooks now instead of through the events queue, and throws when that fails: the
@@ -230,8 +237,12 @@ export async function sendOpsAlert(
   options: { inline?: boolean } = {},
 ): Promise<void> {
   console.error(JSON.stringify({ event: "ops_alert", eventType, eventId, ...payload }));
-  const tenantId = env.OPS_ABUSE_ALERT_TENANT_ID?.trim();
-  if (!tenantId) return;
+  const tenantId = opsAlertDestination(env);
+  if (!tenantId) {
+    // Not a silent drop: the line above is all there is, so say so at error level. The ops `health` report flags it too.
+    console.error(JSON.stringify({ event: "ops_alert_undelivered", eventType, eventId, reason: OPS_ALERT_NOT_CONFIGURED }));
+    return;
+  }
   const message: Extract<QueueMessagePayload, { kind: "webhook" }> = { kind: "webhook", tenantId, eventType, eventId, createdAt: Date.now(), payload };
   if (options.inline) {
     await deliverWebhookMessage(env, message, true);

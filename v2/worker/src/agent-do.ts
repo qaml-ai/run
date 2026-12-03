@@ -4420,6 +4420,12 @@ export class AgentDO extends DurableObject<Env> {
     endedAfterToolFailure: { runs: number; failed: number };
     costUsd: number;
     activeDays: string[];
+    /** Runs started per UTC day in the window. */
+    runsByDay: Record<string, number>;
+    /** Runs, failed runs and cost per model in the window (the model billed, else the agent's, default resolved). */
+    models: Record<string, { runs: number; failed: number; costUsd: number }>;
+    /** Any run of this agent ever completed. */
+    everCompleted: boolean;
     firstRunAt: number | null;
     lastRunAt: number | null;
     first: OpsHealthRun[];
@@ -4467,6 +4473,29 @@ export class AgentDO extends DurableObject<Env> {
       `SELECT DISTINCT strftime('%Y-%m-%d', started_at / 1000, 'unixepoch') AS day FROM runs
        WHERE batched_into IS NULL AND started_at >= ?1 ORDER BY day LIMIT 400`, since,
     ).toArray().map((row) => row.day);
+    const runsByDay: Record<string, number> = {};
+    for (const row of sql.exec<{ day: string; n: number }>(
+      `SELECT strftime('%Y-%m-%d', started_at / 1000, 'unixepoch') AS day, COUNT(*) AS n FROM runs
+       WHERE batched_into IS NULL AND started_at >= ?1 GROUP BY day ORDER BY day LIMIT 400`, since,
+    )) runsByDay[row.day] = Number(row.n);
+    const models: Record<string, { runs: number; failed: number; costUsd: number }> = {};
+    const agentModel = !requestsDefaultModel(cfg.model) ? cfg.model : null;
+    for (const row of sql.exec<{ model: string | null; runs: number; failed: number; cost: number | null }>(
+      `SELECT billing_model AS model, COUNT(*) AS runs, SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+              SUM(COALESCE(json_extract(usage_json, '$.costUsd'), 0)) AS cost
+       FROM runs WHERE batched_into IS NULL AND started_at >= ?1 GROUP BY billing_model`, since,
+    )) {
+      const known = !requestsDefaultModel(row.model) ? row.model! : agentModel;
+      const name = known ? concreteModelId(known, this.env) : "camelrun/default";
+      const entry = models[name] ?? { runs: 0, failed: 0, costUsd: 0 };
+      entry.runs += Number(row.runs);
+      entry.failed += Number(row.failed ?? 0);
+      entry.costUsd += Number(row.cost ?? 0);
+      models[name] = entry;
+    }
+    const everCompleted = sql.exec<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM (SELECT 1 FROM runs WHERE batched_into IS NULL AND status = 'completed' LIMIT 1)",
+    ).one().n > 0;
     const sequence = (order: "ASC" | "DESC", from: number) => sql.exec<{ id: string; started_at: number; status: string; code: string | null; last_tool_failed: number }>(
       `SELECT id, started_at, status, json_extract(error_json, '$.code') AS code,
               CASE WHEN json_array_length(tool_calls_json) > 0 AND NOT json_extract(tool_calls_json, '$[#-1].ok') THEN 1 ELSE 0 END AS last_tool_failed
@@ -4482,6 +4511,9 @@ export class AgentDO extends DurableObject<Env> {
       endedAfterToolFailure: { runs: Number(after.runs), failed: Number(after.failed) },
       costUsd: Number(totals.cost ?? 0),
       activeDays,
+      runsByDay,
+      models,
+      everCompleted,
       firstRunAt: firstEver.first_at === null ? null : Number(firstEver.first_at),
       lastRunAt: totals.last_at === null ? null : Number(totals.last_at),
       first: sequence("ASC", 0),
