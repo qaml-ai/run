@@ -697,6 +697,26 @@ function pageParam(c: C): string | undefined {
   return page;
 }
 
+/**
+ * A list's `created_at[...]` bounds (RFC 3339) → a test of an object's `created_at`. Only the bounds the endpoint takes
+ * are read; one that is not a date is a 400 rather than ignored.
+ */
+function createdAtParam(c: C, bounds: ReadonlyArray<"gt" | "gte" | "lt" | "lte">): (createdAt: unknown) => boolean {
+  const tests: Array<(t: number) => boolean> = [];
+  for (const b of bounds) {
+    const raw = c.req.query(`created_at[${b}]`);
+    if (raw === undefined) continue;
+    const at = Date.parse(raw);
+    if (!raw || !Number.isFinite(at)) throw invalid(`created_at[${b}] must be an RFC 3339 time`);
+    tests.push(b === "gt" ? (t) => t > at : b === "gte" ? (t) => t >= at : b === "lt" ? (t) => t < at : (t) => t <= at);
+  }
+  return (createdAt) => {
+    if (tests.length === 0) return true;
+    const t = Date.parse(String(createdAt ?? ""));
+    return Number.isFinite(t) && tests.every((test) => test(t));
+  };
+}
+
 function boolParam(c: C, name: string): boolean {
   const v = c.req.query(name);
   return v === "true" || v === "1";
@@ -2381,12 +2401,16 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
   app.get("/v1/agents", route(READ, async (c, cma) => {
     const limit = limitParam(c, 20, 100);
     const includeArchived = boolParam(c, "include_archived");
+    const created = createdAtParam(c, ["gte", "lte"]);
     const data: Json[] = [];
     let after = pageParam(c);
-    // Archived agents are filtered after the page read, so keep reading until the page is full.
+    // Archived agents and the created_at bounds are filtered after the page read, so keep reading until the page is full.
     for (let i = 0; i < 20 && data.length < limit; i++) {
       const page = await cma.tenant.compatList(NS_AGENT, { limit: limit - data.length, after, order: "desc" });
-      for (const d of page.docs) if (includeArchived || !(d.agent as Json).archived_at) data.push(redactAgentForRead(d.agent as Json));
+      for (const d of page.docs) {
+        const agent = d.agent as Json;
+        if ((includeArchived || !agent.archived_at) && created(agent.created_at)) data.push(redactAgentForRead(agent));
+      }
       after = page.next ?? undefined;
       if (!page.next) break;
     }
@@ -2454,7 +2478,8 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     return envResponse(c, environment);
   }));
   app.get("/v1/environments", route(READ, async (c, cma) => {
-    const limit = limitParam(c, 20, 100);
+    // Managed Agents takes up to 1,000 environments a page (agents and sessions: 100).
+    const limit = limitParam(c, 20, 1000);
     const includeArchived = boolParam(c, "include_archived");
     const page = await cma.tenant.compatList(NS_ENV, { limit, after: pageParam(c), order: "desc" });
     const data = page.docs.map((d) => d.environment as Json).filter((e) => includeArchived || !e.archived_at);
@@ -2724,13 +2749,35 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     const includeArchived = boolParam(c, "include_archived");
     const agentId = c.req.query("agent_id");
     const order = c.req.query("order") === "asc" ? "asc" : "desc";
-    const page = await cma.tenant.compatList(NS_SESSION, { limit, after: pageParam(c), order, ...(agentId ? { parent: agentId } : {}) });
-    const docs = (page.docs as SessionDoc[]).filter((d) => includeArchived || !d.session.archived_at);
+    const created = createdAtParam(c, ["gt", "gte", "lt", "lte"]);
+    // `agent_version` applies only with `agent_id`, as at Anthropic.
+    const rawVersion = agentId ? c.req.query("agent_version") : undefined;
+    const agentVersion = rawVersion === undefined ? undefined : Number(rawVersion);
+    if (agentVersion !== undefined && (!Number.isInteger(agentVersion) || agentVersion < 1)) throw invalid("agent_version must be a positive integer");
+    const memoryStoreId = c.req.query("memory_store_id");
+    // camelRun has no deployments: no session was created by one.
+    if (c.req.query("deployment_id")) return c.json({ data: [], next_page: null, prev_page: null });
+    const keep = (d: SessionDoc) =>
+      (includeArchived || !d.session.archived_at) &&
+      created(d.session.created_at) &&
+      (agentVersion === undefined || (d.session.agent as Json | undefined)?.version === agentVersion) &&
+      (!memoryStoreId || (d.resources ?? []).some((r) => r.resource.type === "memory_store" && r.resource.memory_store_id === memoryStoreId));
+    // The filters above are applied after the page read, so keep reading until the page is full.
+    const docs: SessionDoc[] = [];
+    let after = pageParam(c);
+    let more = false;
+    for (let i = 0; i < 20 && docs.length < limit; i++) {
+      const page = await cma.tenant.compatList(NS_SESSION, { limit: limit - docs.length, after, order, ...(agentId ? { parent: agentId } : {}) });
+      for (const d of page.docs as SessionDoc[]) if (keep(d)) docs.push(d);
+      after = page.next ?? undefined;
+      more = Boolean(page.next);
+      if (!page.next) break;
+    }
     const sessions = await Promise.all(docs.map(async (d) => renderSessionFull(cma, d, await readSessionState(cma, d))));
     const url = new URL(c.req.url);
     const statuses = [...url.searchParams.getAll("statuses"), ...url.searchParams.getAll("statuses[]")].flatMap((s) => s.split(","));
     const data = statuses.length > 0 ? sessions.filter((s) => statuses.includes(s.status as string)) : sessions;
-    return c.json({ data, next_page: page.next, prev_page: null });
+    return c.json({ data, next_page: more ? (after ?? null) : null, prev_page: null });
   }));
   app.get("/v1/sessions/:id", fastRoute(async (c, cma) => {
     const timing = new ServerTiming();
