@@ -44,7 +44,7 @@ export type Dispatch = (request: Request) => Promise<Response>;
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
-const decodeJson = Schema.decodeUnknownEffect(Schema.UnknownFromJsonString);
+const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_SOURCE_REQUESTS = 600;

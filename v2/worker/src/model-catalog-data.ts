@@ -681,3 +681,27 @@ export function lookupCatalogModel(rawModel: string): V2ModelCatalogEntry | unde
   // another provider, is never priced or sized as some other provider's model.
   return undefined;
 }
+
+/**
+ * Anthropic's catalog ids (`claude-opus-5-5`, ...), longest first, for `declaredModelCatalogBase`. Lowercase.
+ */
+const ANTHROPIC_CATALOG_IDS: readonly string[] = Object.keys(ANTHROPIC_MODELS)
+  .map((id) => id.toLowerCase())
+  .sort((a, b) => b.length - a.length);
+
+/**
+ * The catalog entry a tenant's declared model inherits its thinking-level map and its undeclared capabilities
+ * (`reasoning`, `input`) from: a declared id that ends in a known Anthropic catalog id after a `.` or `/`
+ * (`us-gov.anthropic.claude-opus-5-5`, Bedrock GovCloud's id for Claude Opus 5.5, which pi-ai's Bedrock catalog does
+ * not list). It is the same provider's `anthropic.<id>` entry when that provider lists one (Bedrock's
+ * `anthropic.claude-opus-5-5`, so a GovCloud id is called exactly as the commercial one), else `anthropic/<id>`.
+ * Undefined for anything else, and for an id the catalog knows exactly (that entry is used as it is). Its price is
+ * never inherited: a declared model is the tenant's own, not billed by camelRun.
+ */
+export function declaredModelCatalogBase(provider: string, modelId: string): V2ModelCatalogEntry | undefined {
+  const lower = modelId.trim().toLowerCase();
+  if (!lower || CATALOG_BY_ID.has(`${provider}/${lower}`.toLowerCase())) return undefined;
+  const id = ANTHROPIC_CATALOG_IDS.find((a) => lower.endsWith(`.${a}`) || lower.endsWith(`/${a}`));
+  if (!id) return undefined;
+  return CATALOG_BY_ID.get(`${provider}/anthropic.${id}`.toLowerCase()) ?? CATALOG_BY_ID.get(`anthropic/${id}`);
+}

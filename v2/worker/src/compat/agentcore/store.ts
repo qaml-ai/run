@@ -91,15 +91,18 @@ export interface MemoryMutable {
 
 const CountRow = Schema.Struct({ n: Schema.Number });
 const JsonObjectSchema = Schema.Record(Schema.String, Schema.MutableJson);
-const decodeMemory = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Struct({
-  id: Schema.String, arn: Schema.String, name: Schema.String,
-  description: Schema.optionalKey(Schema.String),
-  eventExpiryDuration: Schema.Number,
-  strategies: Schema.mutable(Schema.Array(JsonObjectSchema)),
-  status: Schema.Literals(["ACTIVE", "DELETING"]),
-  createdAt: Schema.Number, updatedAt: Schema.Number,
-  importedFrom: Schema.optionalKey(Schema.String),
-})), { onExcessProperty: "preserve" });
+const decodeMemory = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.StructWithRest(
+  Schema.Struct({
+    id: Schema.String, arn: Schema.String, name: Schema.String,
+    description: Schema.optionalKey(Schema.String),
+    eventExpiryDuration: Schema.Number,
+    strategies: Schema.mutable(Schema.Array(JsonObjectSchema)),
+    status: Schema.Literals(["ACTIVE", "DELETING"]),
+    createdAt: Schema.Number, updatedAt: Schema.Number,
+    importedFrom: Schema.optionalKey(Schema.String),
+  }),
+  [JsonObjectSchema],
+)));
 const decodePayload = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.mutable(Schema.Array(Schema.MutableJson))));
 const decodeMetadata = Schema.decodeUnknownSync(Schema.fromJsonString(JsonObjectSchema));
 

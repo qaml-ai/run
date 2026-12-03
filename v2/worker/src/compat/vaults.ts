@@ -2,9 +2,10 @@
  * Vaults for the compatibility facades (`/anthropic/v1/vaults`, `/openai/v1/vaults`): a vault holds credentials for MCP
  * servers, and a session that names the vault (`vault_ids`) sends each credential to the MCP server it is bound to.
  *
- * camelRun supports two credential types, each bound to one MCP server URL: a static bearer token (`static_bearer`)
- * and an OAuth access token that camelRun refreshes (`mcp_oauth`, `compat/vault-oauth.ts`). Each facade refuses
- * environment-variable credentials with an explicit 400 (they need an egress proxy that substitutes secrets).
+ * camelRun supports three credential types: two bound to one MCP server URL, a static bearer token (`static_bearer`)
+ * and an OAuth access token that camelRun refreshes (`mcp_oauth`, `compat/vault-oauth.ts`); and `environment_variable`,
+ * a secret the sandbox sees only as a placeholder in an environment variable, which the egress gateway replaces with
+ * the secret on requests to the credential's allowed hosts (`lib/egress-secrets.ts`).
  *
  * Storage: facade documents in the caller's own TenantDO (`compat_docs`), so a vault id never resolves in another
  * tenant. `<prefix>.vault` holds a vault, `<prefix>.vault_credential` a credential (parent: its vault), and
@@ -13,7 +14,8 @@
  * secret) is sealed with VAULT_SECRET (AES-GCM) bound to the tenant, the credential id and the secret's role: the
  * ciphertext opens only for that record and that field. Reads never return one; archiving a credential drops them.
  * An `mcp_oauth` credential is written compare-and-set on its `updated_at` (`TenantDO.vaultCredentialCas`), so an
- * update and a refresh running at once never overwrite each other's tokens.
+ * update and a refresh running at once never overwrite each other's tokens. An `environment_variable` credential
+ * claims `env:<secret_name>` in `<prefix>.vault_key`, so its name is unique among a vault's active credentials.
  *
  * Use: when a session starts (and again before each turn the facade starts, so a rotated, refreshed, archived or
  * deleted credential takes effect at the next turn), the session's MCP servers are matched to the active credentials
@@ -29,6 +31,15 @@ import * as Schema from "effect/Schema";
 import { legacy } from "../api/support.ts";
 import { openSecretBound, sealSecretBound, vaultSecret } from "../crypto.ts";
 import { isDomainError, toApiError } from "../effect/errors.ts";
+import {
+  MAX_EGRESS_SECRETS,
+  newEgressPlaceholder,
+  secretNameProblem,
+  type CredentialNetworking,
+  type EgressCredentialState,
+  type EgressSecretBinding,
+  type InjectionLocation,
+} from "../lib/egress-secrets.ts";
 import { assertSafeWebhookUrl } from "../lib/webhook-url.ts";
 import type { getTenantStub } from "../tenant-do.ts";
 import type { Env, McpServerSpec } from "../types.ts";
@@ -47,6 +58,8 @@ import {
 export const MAX_CREDENTIALS_PER_VAULT = 20;
 /** camelRun's limit of vaults one session names (neither vendor documents one). */
 export const MAX_SESSION_VAULTS = 20;
+/** Both vendors: at most 16 hosts on a credential's `networking.allowed_hosts`. */
+export const MAX_CREDENTIAL_HOSTS = 16;
 const MAX_TOKEN_CHARS = 8192;
 const isBearerToken = Schema.is(Schema.String.check(
   Schema.isMinLength(1), Schema.isMaxLength(MAX_TOKEN_CHARS), Schema.makeFilter((token) => !/[\r\n\0]/.test(token)),
@@ -88,11 +101,15 @@ export interface CredentialRecord {
   vault_id: string;
   name: string | null;
   metadata: Record<string, string>;
-  auth_type: "static_bearer" | "mcp_oauth";
-  /** As the caller wrote it (after the SSRF check). */
+  auth_type: "static_bearer" | "mcp_oauth" | "environment_variable";
+  /** As the caller wrote it (after the SSRF check); "" for an `environment_variable` credential. */
   mcp_server_url: string;
-  /** The URL as matched (`mcpUrlKey`). */
+  /** The URL as matched (`mcpUrlKey`), or `env:<secret_name>`: the key claimed in `<prefix>.vault_key`. */
   url_key: string;
+  /** `environment_variable` only: the sandbox variable, where the secret may go, and where in a request. */
+  secret_name?: string;
+  networking?: CredentialNetworking;
+  injection_location?: InjectionLocation;
   created_at: number;
   updated_at: number;
   archived_at: number | null;
@@ -106,7 +123,10 @@ const nsVault = (s: VaultScope) => `${s.prefix}.vault`;
 const nsCredential = (s: VaultScope) => `${s.prefix}.vault_credential`;
 const nsKey = (s: VaultScope) => `${s.prefix}.vault_key`;
 const keyId = (vaultId: string, urlKey: string) => `${vaultId} ${urlKey}`;
-const aad = (s: VaultScope, credentialId: string) => `vault-credential:${s.tenantId}:${s.prefix}:${credentialId}`;
+const credentialAad = (tenantId: string, prefix: string, credentialId: string) => `vault-credential:${tenantId}:${prefix}:${credentialId}`;
+const aad = (s: VaultScope, credentialId: string) => credentialAad(s.tenantId, s.prefix, credentialId);
+export const envKeyOf = (secretName: string) => `env:${secretName}`;
+const isEnvCredential = (c: CredentialRecord) => c.auth_type === "environment_variable";
 const CAS_ATTEMPTS = 5;
 
 // Keep the facade's own error object so its envelope keeps the vendor's fields.
@@ -152,6 +172,52 @@ export function parseBearerToken(s: VaultScope, raw: unknown, param: string): st
     throw s.errors.invalid(`${param} must be a string of 1 to ${MAX_TOKEN_CHARS} characters without line breaks`, param);
   }
   return raw;
+}
+
+/** An `environment_variable` credential's `secret_name` (`lib/egress-secrets.ts` `secretNameProblem`). */
+export function parseSecretName(s: VaultScope, raw: unknown, param: string): string {
+  const problem = secretNameProblem(raw);
+  if (problem) throw s.errors.invalid(`${param} ${problem}`, param);
+  return raw as string;
+}
+
+const HOST_LABEL = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?";
+const CRED_HOST_RE = new RegExp(`^${HOST_LABEL}(?:\\.${HOST_LABEL})+$`);
+const CRED_IPV4_RE = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+
+/**
+ * A credential's `networking`: `{type: "unrestricted"}`, or `{type: "limited", allowed_hosts}` with 1 to 16 distinct
+ * entries, each a bare host name or an IPv4 address (lowercased), and with `wildcards` (Claude) `*.example.com` for
+ * its subdomains. No scheme, port, path or IPv6.
+ */
+export function parseCredentialNetworking(s: VaultScope, raw: unknown, param: string, opts: { wildcards: boolean }): CredentialNetworking {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw s.errors.invalid(`${param} is required`, param);
+  const r = raw as Record<string, unknown>;
+  if (r.type === "unrestricted") return { type: "unrestricted" };
+  if (r.type !== "limited") throw s.errors.invalid(`${param}.type must be 'unrestricted' or 'limited'`, `${param}.type`);
+  const list = r.allowed_hosts;
+  if (!Array.isArray(list) || list.length === 0 || list.length > MAX_CREDENTIAL_HOSTS) {
+    throw s.errors.invalid(`${param}.allowed_hosts must hold 1 to ${MAX_CREDENTIAL_HOSTS} hosts`, `${param}.allowed_hosts`);
+  }
+  const hosts: string[] = [];
+  for (const h of list) {
+    const host = typeof h === "string" ? h.trim().toLowerCase() : "";
+    const wildcard = host.startsWith("*.");
+    const bare = wildcard ? host.slice(2) : host;
+    const ok = host.length <= 253 && (
+      (!wildcard && CRED_IPV4_RE.test(host)) ||
+      ((!wildcard || opts.wildcards) && CRED_HOST_RE.test(bare) && !/^[\d.]+$/.test(bare))
+    );
+    if (!ok) {
+      throw s.errors.invalid(
+        `${param}.allowed_hosts: '${String(h).slice(0, 100)}' is not a host (use a bare host name${opts.wildcards ? ", '*.example.com'" : ""} or an IPv4 address; no scheme, port, path or IPv6)`,
+        `${param}.allowed_hosts`,
+      );
+    }
+    if (hosts.includes(host)) throw s.errors.invalid(`${param}.allowed_hosts repeats '${host}'`, `${param}.allowed_hosts`);
+    hosts.push(host);
+  }
+  return { type: "limited", allowed_hosts: hosts };
 }
 
 // ---- Vaults ----
@@ -377,14 +443,21 @@ export const assertVaultOAuthSupportedEffect = Effect.fn("Vault.assertOAuthSuppo
 
 type CredentialCreate =
   | { id: string; name: string | null; metadata: Record<string, string>; url: { url: string; key: string }; token: string }
-  | { id: string; name: string | null; metadata: Record<string, string>; url: { url: string; key: string }; oauth: OAuthCreateInput };
+  | { id: string; name: string | null; metadata: Record<string, string>; url: { url: string; key: string }; oauth: OAuthCreateInput }
+  | {
+    id: string;
+    name: string | null;
+    metadata: Record<string, string>;
+    token: string;
+    /** `environment_variable`: keyed by `secret_name` (unique per vault), no URL. */
+    env: { secretName: string; networking: CredentialNetworking; injection: InjectionLocation };
+  };
 
 /** Creates a credential: the vault must be active, under 20 active credentials, and its URL free. */
 export async function createCredential(
   s: VaultScope,
   vault: VaultRecord,
-  input: { id: string; name: string | null; metadata: Record<string, string>; url: { url: string; key: string }; token: string } |
-    { id: string; name: string | null; metadata: Record<string, string>; url: { url: string; key: string }; oauth: OAuthCreateInput },
+  input: CredentialCreate,
 ): Promise<CredentialRecord> {
   return runVault(createCredentialEffect(s, vault, input));
 }
@@ -396,9 +469,12 @@ export const createCredentialEffect = Effect.fn("Vault.createCredential")(functi
   if (active.length >= MAX_CREDENTIALS_PER_VAULT) {
     return yield* Effect.fail(s.errors.invalid(`A vault holds at most ${MAX_CREDENTIALS_PER_VAULT} active credentials`));
   }
-  const claimed = yield* legacy(() => s.tenant.compatPut(nsKey(s), keyId(vault.id, input.url.key), { credential_id: input.id }, vault.id, { ifAbsent: true }));
+  const key = "env" in input ? envKeyOf(input.env.secretName) : input.url.key;
+  const claimed = yield* legacy(() => s.tenant.compatPut(nsKey(s), keyId(vault.id, key), { credential_id: input.id }, vault.id, { ifAbsent: true }));
   if (!claimed.written) {
-    return yield* Effect.fail(s.errors.conflict(`The vault already has an active credential for ${input.url.url}; archive it to replace it`, "mcp_server_url"));
+    return yield* Effect.fail("env" in input
+      ? s.errors.conflict(`The vault already has an active credential with secret_name '${input.env.secretName}'; archive it to replace it`, "secret_name")
+      : s.errors.conflict(`The vault already has an active credential for ${input.url.url}; archive it to replace it`, "mcp_server_url"));
   }
   const now = yield* Clock.currentTimeMillis;
   const secret = yield* legacy(() => vaultSecret(s.env));
@@ -408,9 +484,10 @@ export const createCredentialEffect = Effect.fn("Vault.createCredential")(functi
     vault_id: vault.id,
     name: input.name,
     metadata: input.metadata,
-    auth_type: "oauth" in input ? "mcp_oauth" : "static_bearer",
-    mcp_server_url: input.url.url,
-    url_key: input.url.key,
+    auth_type: "oauth" in input ? "mcp_oauth" : "env" in input ? "environment_variable" : "static_bearer",
+    mcp_server_url: "env" in input ? "" : input.url.url,
+    url_key: key,
+    ...("env" in input ? { secret_name: input.env.secretName, networking: input.env.networking, injection_location: input.env.injection } : {}),
     created_at: now,
     updated_at: now,
     archived_at: null,
@@ -428,7 +505,7 @@ export const createCredentialEffect = Effect.fn("Vault.createCredential")(functi
     };
   }
   yield* putCredential(s, cred).pipe(Effect.tapError(() =>
-    legacy(() => s.tenant.compatDelete(nsKey(s), keyId(vault.id, input.url.key))).pipe(Effect.ignore),
+    legacy(() => s.tenant.compatDelete(nsKey(s), keyId(vault.id, key))).pipe(Effect.ignore),
   ));
   return cred;
 });
@@ -456,13 +533,24 @@ const applyOAuthPatch = Effect.fn("Vault.applyOAuthPatch")(function*(s: VaultSco
   return { sealed, oauth };
 });
 
-type CredentialPatch = { token?: string; oauth?: OAuthPatch; name?: string | null; metadata?: Record<string, string> };
+type CredentialPatch = {
+  token?: string;
+  oauth?: OAuthPatch;
+  name?: string | null;
+  metadata?: Record<string, string>;
+  networking?: CredentialNetworking;
+  injection?: InjectionLocation;
+};
 
-/** Updates a credential's token (or OAuth secrets and settings), name or metadata. An archived credential cannot be updated. */
+/**
+ * Updates a credential's token (or OAuth secrets and settings, or an environment variable's secret, `networking` and
+ * `injection_location`), name or metadata. An archived credential cannot be updated. The egress gateway reads an
+ * environment variable credential on each request, so a change reaches a running session's next request.
+ */
 export async function updateCredential(
   s: VaultScope,
   cred: CredentialRecord,
-  patch: { token?: string; oauth?: OAuthPatch; name?: string | null; metadata?: Record<string, string> },
+  patch: CredentialPatch,
 ): Promise<CredentialRecord> {
   return runVault(updateCredentialEffect(s, cred, patch));
 }
@@ -473,6 +561,8 @@ export const updateCredentialEffect = Effect.fn("Vault.updateCredential")(functi
     const next: CredentialRecord = { ...cred, updated_at: yield* Clock.currentTimeMillis };
     if (patch.name !== undefined) next.name = patch.name;
     if (patch.metadata !== undefined) next.metadata = patch.metadata;
+    if (patch.networking !== undefined) next.networking = patch.networking;
+    if (patch.injection !== undefined) next.injection_location = patch.injection;
     if (patch.token !== undefined) next.sealed = yield* legacy(() => sealSecretBound(patch.token!, vaultSecret(s.env), aad(s, cred.id)));
     yield* putCredential(s, next);
     return next;
@@ -592,7 +682,7 @@ export const bindSessionCredentialsEffect = Effect.fn("Vault.bindSessionCredenti
   const pools: CredentialRecord[][] = [];
   for (const id of vaultIds) {
     const vault = yield* findVaultEffect(s, id);
-    pools.push(vault && !vault.archived_at ? (yield* allCredentials(s, id)).filter((c) => !c.archived_at && c.sealed) : []);
+    pools.push(vault && !vault.archived_at ? (yield* allCredentials(s, id)).filter((c) => !c.archived_at && c.sealed && !isEnvCredential(c)) : []);
   }
   const all = pools.flat();
   for (const sv of servers) {
@@ -715,3 +805,105 @@ export function applyVaultHeaders(
     return { ...rest, ...(Object.keys(headers).length > 0 ? { headers } : {}), ...(value !== undefined && ref ? { vaultOAuth: ref } : {}) };
   });
 }
+
+// ---- Environment variable credentials ----
+
+/**
+ * The `environment_variable` credentials a session's sandbox gets, by `secret_name`, from the active credentials of
+ * its vaults: `first` (Claude): the first vault in `vault_ids` order with a credential of that name wins; `unique`
+ * (OpenAI): each name must be unique among the attached credentials (two are a 400, `strict` only; when re-resolving,
+ * that name gets none). A vault deleted or archived after the session started is skipped.
+ */
+export async function bindSessionEnvCredentials(
+  s: VaultScope,
+  vaultIds: string[],
+  opts: { rule: "first" | "unique"; strict: boolean; param?: string },
+): Promise<Map<string, CredentialRecord>> {
+  return runVault(bindSessionEnvCredentialsEffect(s, vaultIds, opts));
+}
+
+export const bindSessionEnvCredentialsEffect = Effect.fn("Vault.bindSessionEnvCredentials")(function*(
+  s: VaultScope,
+  vaultIds: string[],
+  opts: { rule: "first" | "unique"; strict: boolean; param?: string },
+) {
+  const bound = new Map<string, CredentialRecord>();
+  const dup = new Set<string>();
+  for (const id of vaultIds) {
+    const vault = yield* findVaultEffect(s, id);
+    if (!vault || vault.archived_at) continue;
+    for (const c of yield* allCredentials(s, id)) {
+      if (!isEnvCredential(c) || c.archived_at || !c.sealed || !c.secret_name) continue;
+      if (!bound.has(c.secret_name)) bound.set(c.secret_name, c);
+      else if (opts.rule === "unique" && bound.get(c.secret_name)!.id !== c.id) dup.add(c.secret_name);
+    }
+  }
+  for (const name of dup) {
+    if (opts.strict) {
+      return yield* Effect.fail(s.errors.invalid(`Several environment_variable credentials of the session's vaults have secret_name '${name}'; each attached secret_name must be unique`, opts.param));
+    }
+    bound.delete(name);
+  }
+  if (bound.size > MAX_EGRESS_SECRETS) {
+    return yield* Effect.fail(s.errors.invalid(`A session's vaults hold at most ${MAX_EGRESS_SECRETS} environment_variable credentials (these hold ${bound.size})`, opts.param));
+  }
+  return bound;
+});
+
+/**
+ * The agent's `egressSecrets` for `bound`: a credential bound before (in `previous`, same name and credential) keeps
+ * its placeholder, so a process that read it keeps working; a new one gets a new placeholder.
+ */
+export function egressBindingsFor(s: VaultScope, bound: Map<string, CredentialRecord>, previous: readonly EgressSecretBinding[] = []): EgressSecretBinding[] {
+  const prev = new Map(previous.filter((b) => b.facade === s.prefix).map((b) => [`${b.name}\n${b.credentialId}`, b.placeholder]));
+  return [...bound]
+    .map(([name, c]) => ({ name, placeholder: prev.get(`${name}\n${c.id}`) ?? newEgressPlaceholder(), facade: s.prefix, credentialId: c.id }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
+/** What a session records of its environment variable binding (no secret, no placeholder): name → credential id. */
+export function envBindingFingerprint(bound: Map<string, CredentialRecord>): Record<string, string> {
+  return Object.fromEntries([...bound].map(([name, c]) => [name, c.id]).sort(([a], [b]) => a.localeCompare(b)));
+}
+
+/**
+ * The gateway's view of bound credentials (`lib/egress-secrets.ts` `EgressResolver`), read from the tenant's vaults now:
+ * a credential that is gone, archived, not an environment variable or renamed is not usable; `open()` decrypts its
+ * secret, bound to the tenant, facade and credential id. Throws when the tenant cannot be read.
+ */
+export async function resolveEgressCredentials(
+  env: Env,
+  tenant: TenantStub,
+  tenantId: string,
+  bindings: readonly EgressSecretBinding[],
+): Promise<Map<string, EgressCredentialState>> {
+  return runVault(resolveEgressCredentialsEffect(env, tenant, tenantId, bindings));
+}
+
+export const resolveEgressCredentialsEffect = Effect.fn("Vault.resolveEgressCredentials")(function*(
+  env: Env,
+  tenant: TenantStub,
+  tenantId: string,
+  bindings: readonly EgressSecretBinding[],
+) {
+  const out = new Map<string, EgressCredentialState>();
+  for (const prefix of ["cma", "oai"] as const) {
+    const mine = bindings.filter((b) => b.facade === prefix);
+    if (mine.length === 0) continue;
+    const docs = yield* legacy(() => tenant.compatGetMany(`${prefix}.vault_credential`, mine.map((b) => b.credentialId)));
+    mine.forEach((b, i) => {
+      const c = (docs[i]?.credential ?? null) as CredentialRecord | null;
+      if (!c) return out.set(b.placeholder, { ok: false, reason: "the credential was deleted" });
+      if (!isEnvCredential(c) || c.secret_name !== b.name) return out.set(b.placeholder, { ok: false, reason: "the credential is not this environment variable" });
+      if (c.archived_at || !c.sealed) return out.set(b.placeholder, { ok: false, reason: "the credential was archived" });
+      const sealed = c.sealed;
+      out.set(b.placeholder, {
+        ok: true,
+        networking: c.networking ?? { type: "limited", allowed_hosts: [] },
+        injection: c.injection_location ?? { header: true, body: false },
+        open: () => openSecretBound(sealed, vaultSecret(env), credentialAad(tenantId, prefix, c.id)),
+      });
+    });
+  }
+  return out;
+});

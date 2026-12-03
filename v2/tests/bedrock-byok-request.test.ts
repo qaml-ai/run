@@ -95,6 +95,28 @@ test("bedrock-runtime root with no apiStyle: Anthropic Messages on <root>/anthro
   assert.equal(text, "pong");
 });
 
+test("GovCloud: a declared us-gov Claude id goes to the GovCloud host with no thinking field", async () => {
+  for (const id of ["us-gov.anthropic.claude-opus-5-5", "us-gov.anthropic.claude-sonnet-5-5", "us-gov.anthropic.claude-fable-5-1"]) {
+    const { req, text } = await run(
+      {
+        provider: "amazon-bedrock",
+        apiKey: KEY,
+        baseUrl: "https://bedrock-runtime.us-gov-west-1.amazonaws.com",
+        // Not in pi-ai's Bedrock catalog: the tenant declares it. Its thinking-level map comes from Bedrock's
+        // `anthropic.<id>` entry, so an unset level is not sent as thinking.type "disabled" (refused by Claude 5.5).
+        models: { [id]: { contextWindow: 200_000, maxTokens: 64_000, reasoning: true } },
+      },
+      id,
+    );
+    assert.equal(req.url, "https://bedrock-runtime.us-gov-west-1.amazonaws.com/anthropic/v1/messages?beta=true");
+    assert.equal(req.headers["x-api-key"], KEY);
+    assert.equal(req.body.model, id);
+    assert.equal(req.body.max_tokens, 64);
+    assert.equal("thinking" in req.body, false, id);
+    assert.equal(text, "pong");
+  }
+});
+
 test("only a bare bedrock-runtime root is mapped; any other base URL keeps its own API", () => {
   assert.equal(bedrockRuntimeAnthropicBaseUrl("https://bedrock-runtime.eu-west-1.amazonaws.com/"), "https://bedrock-runtime.eu-west-1.amazonaws.com/anthropic");
   assert.equal(bedrockRuntimeAnthropicBaseUrl("https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1"), null);

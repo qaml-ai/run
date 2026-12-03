@@ -93,6 +93,7 @@ import type { ToolApproval } from "../tool-identity.ts";
 import { ApiError } from "../types.ts";
 import { assertAgentPolicyStored, assertAgentPolicySupported } from "../lib/agent-policy.ts";
 import { combineWebTools } from "../lib/web-tool-policy.ts";
+import { assertEgressSecretsStored } from "../lib/egress-secrets.ts";
 import { ChildRunSettled } from "./park-signals.ts";
 import type {
   AgentConfig,
@@ -994,8 +995,11 @@ export function createCamelRunHumanExtension(
 
       const val = sig.value;
       const answerVal = val.answer !== undefined ? val.answer : val.approved;
-      const answerText =
-        typeof answerVal === "string"
+      // A decline may carry the responder's reason (`message`); the model reads it in place of a bare `false`.
+      const reason = val.approved === false && typeof val.message === "string" ? val.message.trim() : "";
+      const answerText = reason
+        ? `The user declined to answer: ${reason}`
+        : typeof answerVal === "string"
           ? answerVal
           : JSON.stringify(answerVal ?? { approved: val.approved });
 
@@ -1006,6 +1010,7 @@ export function createCamelRunHumanExtension(
           answered: true,
           ...(val.answer !== undefined ? { answer: val.answer } : {}),
           ...(val.approved !== undefined ? { approved: val.approved } : {}),
+          ...(reason ? { message: reason } : {}),
         }),
       };
     },
@@ -2263,6 +2268,8 @@ async function upsertChildAgent(
     webTools?: AgentConfig["webTools"];
     workspace?: AgentConfig["workspace"];
     instanceType?: AgentConfig["instanceType"];
+    /** The parent's vault environment variables: a session's credentials apply to every thread, as at Anthropic. */
+    egressSecrets?: AgentConfig["egressSecrets"];
     skills?: string[];
     compactThresholdTokens?: number;
     compactOnIdle?: Partial<CompactOnIdleConfig> | null;
@@ -2329,6 +2336,7 @@ async function upsertChildAgent(
     // The parent's network policy (null clears a stale one), and its workspace policy: on the parent's repo a
     // writable child could change what the parent may not.
     ...policy,
+    egressSecrets: opts.egressSecrets ?? null,
     skills: opts.skills,
     compactThresholdTokens: opts.compactThresholdTokens,
     compactOnIdle: opts.compactOnIdle,
@@ -2342,6 +2350,7 @@ async function upsertChildAgent(
     branch: opts.branch,
   });
   assertAgentPolicyStored(policy, result.config);
+  assertEgressSecretsStored(opts.egressSecrets ?? null, result.config.egressSecrets);
   if (!existingId && followsDefault) await correctDefaultModelSnapshot(tenantStub, result.config);
 
   return { id, key };
@@ -2559,6 +2568,7 @@ export function createCamelRunDelegateExtension(
         })(),
         ...(hasWorkspacePolicy(config.workspace) ? { workspace: config.workspace } : hasWorkspacePolicy(defCfg?.workspace ?? undefined) ? { workspace: defCfg!.workspace! } : {}),
         ...(config.instanceType ? { instanceType: config.instanceType } : {}),
+        ...(config.egressSecrets?.length ? { egressSecrets: config.egressSecrets } : {}),
         skills: defCfg?.skills ?? config.skills,
         compactThresholdTokens: defCfg?.compactThresholdTokens ?? config.compactThresholdTokens,
         compactOnIdle:

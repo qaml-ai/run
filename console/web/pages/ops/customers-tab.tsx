@@ -9,6 +9,9 @@ const REASONS: Record<AdminAttentionReason, string> = {
   first_runs_failed: "First runs failed",
   consecutive_failures: "Failed in a row",
   abandoned_after_error: "Left after an error",
+  no_successful_run: "Never succeeded",
+  high_failure_rate: "Mostly failing",
+  activity_dropping: "Dropping off",
   failed_runs: "Failed runs",
   tool_failures: "Tool failures",
   no_second_session: "No second day",
@@ -91,6 +94,8 @@ function AccountHealth({ tenant, days, refresh, onAccount }: { tenant: string; d
           <Fact label="Runs" value={count(h.runs.total)} detail={`${count(h.runs.completed)} completed · ${count(h.runs.failed)} failed · ${count(h.runs.cancelled)} cancelled${h.runs.open ? ` · ${count(h.runs.open)} open` : ""}`} />
           <Fact label="Completed" value={rate(h)} detail={`${plural(h.active_days, "active day")} · longest failure streak ${count(h.consecutive_failures)}`} />
           <Fact label="Ended on a failed tool" value={count(h.ended_after_tool_failure.runs)} detail={`${count(h.ended_after_tool_failure.failed)} of them failed`} />
+          <Fact label="Agents that ever succeeded" value={`${count(h.agents.ever_succeeded)} / ${count(h.agents.listed)}`} detail={`${count(h.agents.with_runs)} ran${h.first_api_run ? ` · first API run ${ago(h.first_api_run.at)}` : " · no API-key run yet"}`} />
+          <Fact label="Models" value={count(h.models.length)} detail={h.models.slice(0, 3).map(m => `${m.model} (${count(m.runs)})`).join(", ") || "No runs"} />
           <Fact label="Spend" value={micros(h.spend)} detail={h.sandbox_boot ? `${plural(h.sandbox_boot.boots, "VM boot")} · p50 ${ms(h.sandbox_boot.p50_ms)} · p95 ${ms(h.sandbox_boot.p95_ms)}` : `Boot times: ${report.data?.sandbox_boot.reason ?? "unavailable"}`} />
         </dl>
         <div className="grid gap-4 sm:grid-cols-3">

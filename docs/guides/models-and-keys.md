@@ -70,7 +70,12 @@ Only `camelrun/*` and `muse-ember` are aliases; `meta/muse-ember` is the `meta` 
 does not know runs only with what you declare for it on your provider record (`PUT /v2/providers/:provider` with
 `models: {"<id>": {"contextWindow": 131072, "maxTokens": 8192, "input": ["text"], "reasoning": false}}`); without
 it a run fails with `400 model_context_unknown`, and `GET /v2/models` lists such an alias with
-`unavailableReason: "context_unknown"`. `azure/gpt-6-luna` needs its own Azure deployment: without it,
+`unavailableReason: "context_unknown"`. A declared id that ends in a known Anthropic catalog id after a `.` or `/`
+(Bedrock GovCloud's `us-gov.anthropic.claude-opus-5-5`) is called as that catalog model's thinking settings say: with
+no thinking level it sends no `thinking` field (Claude Opus 5.5, Sonnet 5.5 and Fable 5.1 refuse
+`thinking: {type: "disabled"}`), and it takes the model's `reasoning` and image `input` when you leave them out. On
+Bedrock the catalog entry is Bedrock's own (`anthropic.claude-opus-5-5`), so a GovCloud id runs as the commercial one
+does. What you declare wins, and it is never priced from the catalog. `azure/gpt-6-luna` needs its own Azure deployment: without it,
 `model_key_missing` (it is not served from Sol's). `mock/*` models are test models: on a deployed runtime only operator-made accounts may run them; others get
 `mock_model_disabled`.
 

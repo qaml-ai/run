@@ -1,7 +1,7 @@
 import { isTerminalAgentEvent, normalizeAgentEvent, streamAgentEvents } from "./sse.ts";
 import { ToolSession, type ToolEventSubscriber } from "./tools.ts";
 import {
-  CamelRunError, type AgentDeleteOptions, type AgentDeletion, type AgentEvent, type AgentSchedule, type AgentSummary, type HistoryMessage,
+  CamelRunError, type AgentDeleteOptions, type AnswerInputPayload, type AgentDeletion, type AgentEvent, type AgentSchedule, type AgentSummary, type HistoryMessage,
   type LocalTool, type ResponseLike, type RunOptions, type RunRecord, type ScheduleCreateInput,
   type WebSocketConstructorLike, type WorkflowRunResult,
 } from "./types.ts";
@@ -251,7 +251,7 @@ export class AgentHandle {
     return this.transport.requestJson("POST", `${this.basePath}/abort`, { keepQueued: options?.keepQueued, supersedeInputs: options?.supersedeInputs });
   }
 
-  async answerInput<TOutput = unknown>(inputId: string, payload: { approved?: boolean; answer?: unknown; wait?: boolean; actor?: string }): Promise<RunRecord<TOutput>> {
+  async answerInput<TOutput = unknown>(inputId: string, payload: AnswerInputPayload): Promise<RunRecord<TOutput>> {
     await this.ensureToolSession();
     return this.transport.requestJson("POST", `${this.basePath}/inputs/${encodeURIComponent(inputId)}`, payload);
   }
@@ -290,8 +290,17 @@ export class AgentHandle {
     return handle;
   }
 
+  /**
+   * Runs a workflow script. By default it answers when the script ends; with `wait: false` it answers at once with
+   * the `running` record (`workflowId`), which `getWorkflow` reads until it is `completed` or `failed`.
+   */
   runWorkflow<TResult = unknown>(code: string, options?: { idempotencyKey?: string; wait?: boolean }): Promise<WorkflowRunResult<TResult>> {
     return this.transport.requestJson("POST", `${this.basePath}/workflows`, { code, idempotencyKey: options?.idempotencyKey, wait: options?.wait ?? true });
+  }
+
+  /** A workflow's record: `running` until its script ends, then `completed` or `failed`. */
+  getWorkflow<TResult = unknown>(workflowId: string): Promise<WorkflowRunResult<TResult>> {
+    return this.transport.requestJson("GET", `${this.basePath}/workflows/${encodeURIComponent(workflowId)}`);
   }
 
   dream(): Promise<Record<string, unknown>> { return this.transport.requestJson("POST", `${this.basePath}/dream`, {}); }
