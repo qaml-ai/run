@@ -1,39 +1,29 @@
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import { legacy, runLegacy } from "./api/support.ts";
+import { BadRequestError } from "./effect/errors.ts";
 import { assertMockModelAllowed, isMockModel } from "./lib/runtime-env.ts";
 import { assertModelNotRetired } from "./model-availability.ts";
-import { listV2Models } from "./models.ts";
+import { Models } from "./models.ts";
 import { expandModelAlias } from "./pi/models.ts";
 import type { TenantDO } from "./tenant-do.ts";
 import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 import { accountSettingsPatch, ApiError, type Env } from "./types.ts";
 
-async function unavailableReason(env: Env, tenantId: string, model: string) {
-  if (isMockModel(model)) {
-    try {
-      await assertMockModelAllowed(env, model, () => getTenantStub(env, tenantId).mockModelsAllowed());
-    } catch (error) {
-      if (error instanceof ApiError && error.code === "mock_model_disabled") return error.code;
-      throw error;
-    }
-    return undefined;
-  }
-  const id = model === "camelrun/fast" || model === "camelrun/strong" ? expandModelAlias(model, env) : model;
-  const row = (await listV2Models(env, tenantId)).find(m => m.id === id);
-  if (!row) return "model_not_found";
-  return row.available ? undefined : row.unavailableReason ?? "model_unavailable";
-}
+export const SettingsPatch = Schema.Struct({ defaultModel: Schema.optionalKey(Schema.NullOr(Schema.String)) });
+export const SettingsView = Schema.Struct({
+  agents: Schema.Struct({ followDefault: Schema.Number, ownModel: Schema.Number, ownModelInKeySet: Schema.Number }),
+  defaultModel: Schema.NullOr(Schema.String),
+  platformDefaultModel: Schema.String,
+  effectiveDefaultModel: Schema.String,
+  starterCreditModel: Schema.optionalKey(Schema.String),
+  defaultModelAvailable: Schema.optionalKey(Schema.Boolean),
+  defaultModelUnavailableReason: Schema.optionalKey(Schema.String),
+});
 
 type Settings = Awaited<ReturnType<TenantDO["getSettings"]>>;
-
-async function withAvailability(env: Env, tenantId: string, { defaultModelBlockedByStarterCredit, ...settings }: Settings, catalogChecked = false) {
-  if (defaultModelBlockedByStarterCredit) return { ...settings, defaultModelAvailable: false, defaultModelUnavailableReason: "starter_credit_only" };
-  if (catalogChecked) return { ...settings, defaultModelAvailable: true };
-  try {
-    const reason = await unavailableReason(env, tenantId, settings.defaultModel ?? settings.effectiveDefaultModel);
-    return { ...settings, defaultModelAvailable: !reason, ...(reason && { defaultModelUnavailableReason: reason }) };
-  } catch {
-    return settings;
-  }
-}
 
 function settingsRpcError(error: unknown, method: string): never {
   if (isMissingRpcMethod(error, method)) {
@@ -42,27 +32,70 @@ function settingsRpcError(error: unknown, method: string): never {
   throw error;
 }
 
+function settingsService(models: Models["Service"]) {
+  const unavailableReason = Effect.fn("AccountSettings.unavailableReason")(function*(env: Env, tenantId: string, model: string) {
+    if (isMockModel(model)) {
+      return yield* legacy(() => assertMockModelAllowed(env, model, () => getTenantStub(env, tenantId).mockModelsAllowed())).pipe(
+        Effect.as(undefined),
+        Effect.catchTag("BadRequestError", (error) =>
+          error.code === "mock_model_disabled" ? Effect.succeed(error.code) : Effect.fail(error)),
+      );
+    }
+    const id = model === "camelrun/fast" || model === "camelrun/strong" ? expandModelAlias(model, env) : model;
+    const row = (yield* models.list(env, tenantId)).find(m => m.id === id);
+    if (!row) return "model_not_found";
+    return row.available ? undefined : row.unavailableReason ?? "model_unavailable";
+  });
+
+  const withAvailability = Effect.fn("AccountSettings.withAvailability")(function*(
+    env: Env, tenantId: string, { defaultModelBlockedByStarterCredit, ...settings }: Settings, catalogChecked = false,
+  ) {
+    if (defaultModelBlockedByStarterCredit) return { ...settings, defaultModelAvailable: false, defaultModelUnavailableReason: "starter_credit_only" };
+    if (catalogChecked) return { ...settings, defaultModelAvailable: true };
+    return yield* unavailableReason(env, tenantId, settings.defaultModel ?? settings.effectiveDefaultModel).pipe(
+      Effect.map(reason => ({ ...settings, defaultModelAvailable: !reason, ...(reason && { defaultModelUnavailableReason: reason }) })),
+      Effect.catchCause(() => Effect.as(Effect.logWarning("Account settings model availability check failed"), settings)),
+    );
+  });
+
+  return {
+    get: Effect.fn("AccountSettings.get")(function*(env: Env, tenantId: string) {
+      const settings = yield* legacy(() =>
+        getTenantStub(env, tenantId).getSettings().catch(error => settingsRpcError(error, "getSettings")));
+      return yield* withAvailability(env, tenantId, settings);
+    }),
+    update: Effect.fn("AccountSettings.update")(function*(env: Env, tenantId: string, body: unknown) {
+      const patch = yield* legacy(() => accountSettingsPatch(body));
+      if (patch.defaultModel === "camelrun/default") {
+        return yield* new BadRequestError({ code: "invalid_request", message: "Use null to follow the platform default." });
+      }
+      if (patch.defaultModel) {
+        yield* legacy(() => assertModelNotRetired(patch.defaultModel, env));
+        const reason = yield* unavailableReason(env, tenantId, patch.defaultModel);
+        if (reason === "model_not_found" || reason === "mock_model_disabled") {
+          return yield* new BadRequestError({ code: reason, message: `Model '${patch.defaultModel}' is not available to this account` });
+        }
+        if (reason) {
+          return yield* new BadRequestError({
+            code: "model_unavailable", message: `Model '${patch.defaultModel}' is unavailable`, unavailableReason: reason,
+          });
+        }
+      }
+      const settings = yield* legacy(() =>
+        getTenantStub(env, tenantId).updateSettings(patch).catch(error => settingsRpcError(error, "updateSettings")));
+      return yield* withAvailability(env, tenantId, settings, Boolean(patch.defaultModel));
+    }),
+  };
+}
+
+export class AccountSettings extends Context.Service<AccountSettings, ReturnType<typeof settingsService>>()("camelrun/AccountSettings") {
+  static readonly layer = Layer.effect(this, Effect.map(Models, settingsService)).pipe(Layer.provide(Models.layer));
+}
+
 export async function getAccountSettings(env: Env, tenantId: string) {
-  const settings = await getTenantStub(env, tenantId).getSettings().catch(error => settingsRpcError(error, "getSettings"));
-  return withAvailability(env, tenantId, settings);
+  return runLegacy(AccountSettings.use((settings) => settings.get(env, tenantId)).pipe(Effect.provide(AccountSettings.layer)));
 }
 
 export async function updateAccountSettings(env: Env, tenantId: string, body: unknown) {
-  const patch = accountSettingsPatch(body);
-  if (patch.defaultModel === "camelrun/default") {
-    throw new ApiError(400, "invalid_request", "Use null to follow the platform default.");
-  }
-  if (patch.defaultModel) {
-    // A retired default would fail every agent that follows it: refused with the replacement, never swapped for it.
-    assertModelNotRetired(patch.defaultModel, env);
-    const reason = await unavailableReason(env, tenantId, patch.defaultModel);
-    if (reason === "model_not_found" || reason === "mock_model_disabled") {
-      throw new ApiError(400, reason, `Model '${patch.defaultModel}' is not available to this account`);
-    }
-    if (reason) {
-      throw new ApiError(400, "model_unavailable", `Model '${patch.defaultModel}' is unavailable`, { unavailableReason: reason });
-    }
-  }
-  const settings = await getTenantStub(env, tenantId).updateSettings(patch).catch(error => settingsRpcError(error, "updateSettings"));
-  return withAvailability(env, tenantId, settings, Boolean(patch.defaultModel));
+  return runLegacy(AccountSettings.use((settings) => settings.update(env, tenantId, body)).pipe(Effect.provide(AccountSettings.layer)));
 }

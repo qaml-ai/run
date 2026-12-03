@@ -8,6 +8,14 @@
  * The probes run at most once per 10 minutes per isolate (a forced refresh at most once a minute), concurrent callers
  * share one run, and nothing calls them on ordinary requests. The ops Health tab shows the same report as checks.
  */
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
+import { FetchHttpClient, HttpBody, HttpClientRequest } from "effect/http";
+import { EgressHttpClient } from "./effect/egress.ts";
 import { durableTaskEngines, type DurableTaskEngineReport, type DurableTaskName } from "./lib/durable-task.ts";
 import { missingWorkerConfig } from "./production-config.ts";
 import { operatorFundingHeadroom, type FundingHeadroom } from "./funding-guard.ts";
@@ -172,7 +180,11 @@ function failureDetail(status: number, body: string): string {
   return `HTTP ${status}`;
 }
 
-async function runProbe(spec: ProbeSpec, fetchImpl: typeof fetch): Promise<ProviderProbe> {
+const decodeProbeBody = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+
+const runProbe = Effect.fn("DeepHealth.probe")(function*(
+  spec: ProbeSpec, egress: EgressHttpClient["Service"], fetchImpl: typeof fetch,
+): Effect.fn.Return<ProviderProbe> {
   const base = { family: spec.family, label: spec.label };
   let request;
   try {
@@ -181,68 +193,113 @@ async function runProbe(spec: ProbeSpec, fetchImpl: typeof fetch): Promise<Provi
     return { ...base, configured: true, status: "failed", detail: "invalid endpoint" };
   }
   if (!request) return { ...base, configured: false, status: "not_configured" };
+
+  const { url, init, okStatuses } = request;
   const started = Date.now();
+  let outgoing;
   try {
-    const res = await fetchImpl(request.url, { ...request.init, redirect: "manual", signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
-    const latencyMs = Date.now() - started;
-    let ok = res.ok || Boolean(request.okStatuses?.includes(res.status));
-    let detail: string | undefined;
-    if (ok && res.ok && spec.checkBody) {
-      detail = spec.checkBody(await res.json().catch(() => null)) ?? undefined;
-      ok = !detail;
-    } else if (ok) {
-      await res.body?.cancel().catch(() => {});
-    } else {
-      detail = failureDetail(res.status, (await res.text().catch(() => "")).slice(0, 4096));
+    const headers: Record<string, string> = {};
+    new Headers(init.headers).forEach((value, name) => { headers[name] = value; });
+    outgoing = HttpClientRequest.make(init.method === "POST" ? "POST" : "GET")(url, {
+      headers, body: init.body ? HttpBody.raw(init.body) : undefined,
+    });
+  } catch {
+    return { ...base, configured: true, status: "failed", latencyMs: Date.now() - started, detail: "unreachable" };
+  }
+  const observed: { headers?: { status: number; latencyMs: number; accepted: boolean; checkBody: boolean }; timedOut?: boolean } = {};
+  const fetchProbe: typeof fetch = async (input, options) => {
+    const response = await fetchImpl(input, { ...options, redirect: "manual" }).catch((error: unknown) => {
+      observed.timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+      throw error;
+    });
+    const accepted = response.ok || Boolean(okStatuses?.includes(response.status));
+    const checkBody = response.ok && Boolean(spec.checkBody);
+    observed.headers = { status: response.status, latencyMs: Date.now() - started, accepted, checkBody };
+    if (accepted && !checkBody && response.body) {
+      await response.body.cancel();
+      return new Response(null, { status: response.status, headers: response.headers });
     }
-    return { ...base, configured: true, status: ok ? "ok" : "failed", httpStatus: res.status, latencyMs, ...(detail ? { detail } : {}) };
-  } catch (error) {
-    const timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+    return response;
+  };
+  const result = yield* egress.fetchWithPolicy(outgoing, {
+    attemptTimeoutMs: PROBE_TIMEOUT_MS,
+    totalTimeoutMs: PROBE_TIMEOUT_MS,
+    // Keep the diagnostic response behavior of existing probes, including full JSON for searches.
+    maxResponseBytes: Infinity,
+  }).pipe(Effect.provideService(FetchHttpClient.Fetch, fetchProbe), Effect.withTracerEnabled(false), Effect.result);
+
+  if (!observed.headers) {
+    const timedOut = observed.timedOut || (Result.isFailure(result) && result.failure._tag === "UpstreamTimeoutError");
     return { ...base, configured: true, status: "failed", latencyMs: Date.now() - started, detail: timedOut ? "timed out" : "unreachable" };
   }
-}
+  const { status: httpStatus, latencyMs, accepted, checkBody } = observed.headers;
+  const body = Result.isSuccess(result) ? new TextDecoder().decode(result.success.bytes) : "";
+  const detail = !accepted ? failureDetail(httpStatus, body.slice(0, 4096))
+    : checkBody ? spec.checkBody?.(Option.getOrNull(decodeProbeBody(body))) ?? undefined : undefined;
+  return { ...base, configured: true, status: accepted && !detail ? "ok" : "failed", httpStatus, latencyMs, ...(detail ? { detail } : {}) };
+});
 
-export async function buildDeepHealth(env: Env, fetchImpl: typeof fetch = fetch, now = Date.now()): Promise<DeepHealthReport> {
-  const [providers, funding] = await Promise.all([
-    Promise.all(providerProbes(env).map((spec) => runProbe(spec, fetchImpl))),
-    env.TENANT_DO ? operatorFundingHeadroom(env, now).catch(() => [] as FundingHeadroom[]) : Promise.resolve([] as FundingHeadroom[]),
-  ]);
-  const bindings = Object.fromEntries(BINDINGS.map((name) => [name, Boolean((env as unknown as Record<string, unknown>)[name])]));
-  const missing = missingWorkerConfig(env);
-  const ok = providers.every((p) => p.status !== "failed") &&
-    missing.required.length === 0 &&
-    [...REQUIRED_BINDINGS].every((name) => bindings[name]) &&
-    funding.every((f) => f.status !== "blocked");
-  return {
-    ok,
-    checkedAt: new Date(now).toISOString(),
-    ageMs: 0,
-    providers,
-    bindings,
-    config: { missingRequired: missing.required, missingPending: missing.optional },
-    funding,
-    durableTasks: durableTaskEngines(env),
-  };
-}
+type DeepHealthOptions = { refresh?: boolean; fetchImpl?: typeof fetch };
 
 let cached: { at: number; report: DeepHealthReport } | null = null;
 let inflight: Promise<DeepHealthReport> | null = null;
 
+function deepHealthService(egress: EgressHttpClient["Service"]) {
+  const build = Effect.fn("DeepHealth.build")(function*(
+    env: Env, fetchImpl: typeof fetch = fetch, now = Date.now(),
+  ): Effect.fn.Return<DeepHealthReport> {
+    const [providers, funding] = yield* Effect.all([
+      Effect.forEach(providerProbes(env), (spec) => runProbe(spec, egress, fetchImpl), { concurrency: "unbounded" }),
+      env.TENANT_DO ? Effect.tryPromise(() => operatorFundingHeadroom(env, now)).pipe(
+        Effect.catch(() => Effect.as(Effect.logWarning("Deep health could not read operator funding"), [])),
+      ) : Effect.succeed([]),
+    ], { concurrency: "unbounded" });
+    const bindings = Object.fromEntries(BINDINGS.map((name) => [name, Boolean(env[name])]));
+    const missing = missingWorkerConfig(env);
+    return {
+      ok: providers.every((p) => p.status !== "failed") && missing.required.length === 0 &&
+        [...REQUIRED_BINDINGS].every((name) => bindings[name]) && funding.every((f) => f.status !== "blocked"),
+      checkedAt: new Date(now).toISOString(),
+      ageMs: 0,
+      providers,
+      bindings,
+      config: { missingRequired: missing.required, missingPending: missing.optional },
+      funding,
+      durableTasks: durableTaskEngines(env),
+    };
+  });
+  const get = Effect.fn("DeepHealth.get")((env: Env, options: DeepHealthOptions = {}) => Effect.promise(async () => {
+    const now = Date.now();
+    const maxAge = options.refresh ? DEEP_HEALTH_MIN_REFRESH_MS : DEEP_HEALTH_TTL_MS;
+    if (cached && now - cached.at < maxAge) return { ...cached.report, ageMs: now - cached.at };
+    // The shared probe run can outlive a caller that stops waiting for it.
+    inflight ??= Effect.runPromise(build(env, options.fetchImpl))
+      .then((report) => {
+        cached = { at: Date.now(), report };
+        return report;
+      })
+      .finally(() => {
+        inflight = null;
+      });
+    const report = await inflight;
+    return { ...report, ageMs: Math.max(0, Date.now() - Date.parse(report.checkedAt)) };
+  }));
+  return { build, get };
+}
+
+export class DeepHealth extends Context.Service<DeepHealth, ReturnType<typeof deepHealthService>>()("camelrun/DeepHealth") {
+  static readonly layer = Layer.effect(DeepHealth)(Effect.map(EgressHttpClient, deepHealthService)).pipe(
+    Layer.provide(EgressHttpClient.layer),
+  );
+}
+
+export async function buildDeepHealth(env: Env, fetchImpl: typeof fetch = fetch, now = Date.now()): Promise<DeepHealthReport> {
+  return Effect.runPromise(DeepHealth.use((service) => service.build(env, fetchImpl, now)).pipe(Effect.provide(DeepHealth.layer)));
+}
+
 /** The cached report, probing again when it is older than 10 minutes (or 1 minute with `refresh`). */
-export async function deepHealth(env: Env, options: { refresh?: boolean; fetchImpl?: typeof fetch } = {}): Promise<DeepHealthReport> {
-  const now = Date.now();
-  const maxAge = options.refresh ? DEEP_HEALTH_MIN_REFRESH_MS : DEEP_HEALTH_TTL_MS;
-  if (cached && now - cached.at < maxAge) return { ...cached.report, ageMs: now - cached.at };
-  inflight ??= buildDeepHealth(env, options.fetchImpl)
-    .then((report) => {
-      cached = { at: Date.now(), report };
-      return report;
-    })
-    .finally(() => {
-      inflight = null;
-    });
-  const report = await inflight;
-  return { ...report, ageMs: Math.max(0, Date.now() - Date.parse(report.checkedAt)) };
+export async function deepHealth(env: Env, options: DeepHealthOptions = {}): Promise<DeepHealthReport> {
+  return Effect.runPromise(DeepHealth.use((service) => service.get(env, options)).pipe(Effect.provide(DeepHealth.layer)));
 }
 
 /** Tests only. */

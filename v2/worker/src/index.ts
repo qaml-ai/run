@@ -1,6 +1,5 @@
-import { CREDENTIAL_PROVIDER_PREFIX, validateCredentialRecordUpsert } from "./browser-session/origin-credentials.ts";
 import { SVG_RENDER_LIMITS } from "../../svg-renderer/limits.ts";
-import { redactAgentConfigFields, redactDefinition, restoreDefinitionForWrite } from "./lib/redact.ts";
+import { redactAgentConfigFields } from "./lib/redact.ts";
 import {
   handleMediaDeleteRequest,
   handleMediaUploadRequest,
@@ -10,14 +9,13 @@ import {
   resolveRenderFiles,
 } from "./svg-render.ts";
 import { Hono } from "hono";
-import { parseBillingLimit, readBillingView } from "./billing-activity.ts";
-import { billingError, billingPatch } from "./billing-controls.ts";
-import { createStripeCheckout, handleStripeWebhook } from "./billing-stripe.ts";
 import { cors } from "hono/cors";
+import { getAgentTarget } from "./api/agent-target.ts";
+import { tryCamelRunApi } from "./api/index.ts";
+import { readBoundedRequestText } from "./api/support.ts";
 import { AgentDO, getAgentStub } from "./agent-do.ts";
 import {
   assertAgentAccess,
-  assertCanMintScopes,
   assertTenantScope,
   authenticateRequest,
   canReceiveAgentToken,
@@ -25,7 +23,6 @@ import {
   parseRequestCredentials,
   verifyAdminHeader,
 } from "./auth.ts";
-import { CamelFsClient } from "./camelfs.ts";
 import { CamelfsBlobGateway, CamelfsContainerDO, CamelfsEgressGateway } from "./camelfs/container-do.ts";
 import { CamelfsLineageDO, getCamelfsLineageStub } from "./camelfs/lineage-do.ts";
 import { objectKey } from "./camelfs/objects.ts";
@@ -39,12 +36,6 @@ import { normalizeWebTools } from "./lib/web-tool-policy.ts";
 import { normalizeSandboxEnvironment } from "./lib/sandbox-env.ts";
 import { normalizeDelegateRoster } from "./lib/delegate-roster.ts";
 import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "./camelfs/environments.ts";
-import {
-  computeRepoDiff,
-  DIFF_DEFAULT_CONTEXT_LINES,
-  DIFF_DEFAULT_MAX_BYTES,
-  validateRefName,
-} from "./lib/repo-diff.ts";
 import {
   channelEvents,
   channelUsesAuthorizationSignature,
@@ -87,9 +78,6 @@ import {
 } from "./hosted-mcp.ts";
 import { runScheduledMonitoring } from "./canary.ts";
 import { runCustomerAttentionMonitor } from "./customer-health.ts";
-import { deepHealth } from "./health-deep.ts";
-import { getAccountSettings, updateAccountSettings } from "./account-settings.ts";
-import { listV2Models } from "./models.ts";
 import { normalizeBrowserConfig } from "./browser.ts";
 import { normalizeWorkspaceAccess } from "./lib/workspace-access.ts";
 import { normalizeSearchConfig } from "./pi/web-search.ts";
@@ -112,7 +100,7 @@ import { createOpenAICompatApp, fireOpenAIAutomation } from "./compat/openai/rou
 import { registerCompatTimer } from "./lib/compat-timers.ts";
 import { registerAutomationInternalFetch } from "./compat/openai/automation-workflow.ts";
 import { concreteModelId, DEFAULT_MODEL_ID } from "./pi/models.ts";
-import { getSkillStore, normalizeSkillSelectors, type SkillUpsertInput } from "./skills.ts";
+import { normalizeSkillSelectors } from "./skills.ts";
 import { correctDefaultModelSnapshot, isMissingRpcMethod } from "./tenant-rpc.ts";
 import { readAgentDeletion, startAgentDeletion } from "./agent-deletion.ts";
 import { getTenantStub, isScanLoginTenantId, legacyGithubMissingEmail, TenantDO } from "./tenant-do.ts";
@@ -145,7 +133,7 @@ import {
   handleUpdateVoiceCall,
   handleVoiceCallTranscript,
 } from "./voice-api.ts";
-import { toolIdentityKeys, verifyToolCallbackToken } from "./tool-identity.ts";
+import { verifyToolCallbackToken } from "./tool-identity.ts";
 import {
   ApiError,
   errorResponse,
@@ -154,7 +142,6 @@ import {
   toApiErrorResponse,
   type AgentUpsertInput,
   type ChannelWebhookSettings,
-  type DeclaredModelSpec,
   type Env,
   type QueueMessagePayload,
   type StartRunInput,
@@ -220,17 +207,9 @@ app.notFound((c) => {
   return errorResponse(404, "not_found", `Route not found: ${c.req.method} ${c.req.path}`);
 });
 
-app.get("/healthz", (c) => c.json({ ok: true, service: "camelrun-worker-v2" }));
-app.get("/v2", (c) => c.json({ ok: true, service: "camelrun-worker-v2" }));
-app.get("/v2/health", (c) => c.json({ ok: true, service: "camelrun-worker-v2" }));
-app.get("/v2/health/deep", async (c) => {
-  if (!verifyAdminHeader(c.env, c.req.raw)) {
-    throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
-  }
-  const report = await deepHealth(c.env, { refresh: c.req.query("refresh") === "1" });
-  return c.json(report, report.ok ? 200 : 503, { "Cache-Control": "no-store" });
-});
-app.get("/v2/.well-known/jwks.json", (c) => c.json(toolIdentityKeys(c.env), 200, { "Cache-Control": "public, max-age=60" }));
+async function fetchRoutes(request: Request, env: Env, ctx: Parameters<typeof app.fetch>[2]): Promise<Response> {
+  return await tryCamelRunApi(request, env) ?? app.fetch(request, env, ctx);
+}
 
 // ---- Internal Native Cloudflare camelFS Admin Endpoints ----
 app.get("/v2/internal/camelfs/lineages/:lineage/outbox", async (c) => {
@@ -433,945 +412,10 @@ const createTenantHandler = async (c: { env: Env; req: { raw: Request; json: () 
 app.post("/v2/tenants", createTenantHandler);
 app.post("/v2/admin/tenants", createTenantHandler);
 
-app.get("/v2/me", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth, "tenant:read", { disallowOAuth: true });
-  const me = await getTenantStub(c.env, auth.tenantId).getMe();
-  return c.json(me);
-});
-
-app.get("/v2/settings", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth, "tenant:read", { disallowOAuth: true });
-  return c.json(await getAccountSettings(c.env, auth.tenantId));
-});
-
-app.patch("/v2/settings", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth, "*", { disallowOAuth: true });
-  return c.json(await updateAccountSettings(c.env, auth.tenantId, await c.req.json().catch(() => null)));
-});
-
-app.post("/v2/tokens", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth, ["tokens:write", "admin"], { disallowOAuth: true });
-  const body = (await c.req.json().catch(() => ({}))) as {
-    name?: string;
-    scopes?: unknown;
-  };
-  let scopes: string[];
-  if (body.scopes === undefined || (Array.isArray(body.scopes) && body.scopes.length === 0)) {
-    scopes = ["*"];
-  } else if (
-    Array.isArray(body.scopes) &&
-    body.scopes.every((s): s is string => typeof s === "string" && s.trim().length > 0)
-  ) {
-    scopes = body.scopes.map((s) => s.trim());
-  } else {
-    throw new ApiError(400, "invalid_request", "`scopes` must be an array of non-empty strings");
-  }
-  assertCanMintScopes(auth, scopes);
-  const minted = await mintTenantApiKey(auth.tenantId);
-  const name = body.name?.trim() || "api-key";
-  const created = await getTenantStub(c.env, auth.tenantId).createApiKey({
-    id: minted.id,
-    name,
-    prefix: minted.prefix,
-    keyHash: minted.keyHash,
-    scopes,
-  });
-
-  return c.json(
-    {
-      id: created.id,
-      name: created.name,
-      token: minted.token,
-      prefix: created.prefix,
-      scopes: created.scopes,
-      createdAt: created.createdAt,
-    },
-    201,
-  );
-});
-
-app.get("/v2/tokens", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth, ["tokens:read", "tokens:write", "admin"], { disallowOAuth: true });
-  const tokens = await getTenantStub(c.env, auth.tenantId).listApiKeys();
-  return c.json({ tokens: tokens.map(t => ({ ...t, current: auth.kind === "tenant" && t.id === auth.keyId })) });
-});
-
-app.delete("/v2/tokens/:id", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth, ["tokens:write", "admin"], { disallowOAuth: true });
-  const id = c.req.param("id");
-  if (auth.kind === "tenant" && auth.keyId === id) {
-    throw new ApiError(409, "cannot_revoke_active_key", "Cannot revoke the API key authenticating this request.");
-  }
-  const deleted = await getTenantStub(c.env, auth.tenantId).deleteApiKey(id);
-  if (!deleted) {
-    throw new ApiError(404, "not_found", `Token '${id}' not found`);
-  }
-  return c.json({ deleted: true });
-});
-
-const ALLOWED_API_STYLES = new Set([
-  "openai-chat",
-  "openai-responses",
-  "openai-codex",
-  "anthropic",
-  "gemini",
-]);
-
-function parseProviderUpsertBody(provider: string, body: {
-  apiKey?: unknown;
-  baseUrl?: unknown;
-  modelAliases?: unknown;
-  headers?: unknown;
-  apiStyle?: unknown;
-  models?: unknown;
-}) {
-  const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
-  const headersRaw = body.headers;
-  let headers: Record<string, string> | null | undefined = undefined;
-  if (headersRaw !== undefined) {
-    if (headersRaw === null) {
-      headers = null;
-    } else if (typeof headersRaw !== "object" || Array.isArray(headersRaw)) {
-      throw new ApiError(400, "invalid_request", "`headers` must be a map of header names to string values");
-    } else {
-      headers = {};
-      for (const [k, v] of Object.entries(headersRaw as Record<string, unknown>)) {
-        if (!k.trim() || typeof v !== "string" || !v.trim()) {
-          throw new ApiError(400, "invalid_request", "`headers` must map non-empty header names to non-empty strings");
-        }
-        headers[k.trim()] = v.trim();
-      }
-    }
-  }
-  const baseUrlText = typeof body.baseUrl === "string" ? body.baseUrl.trim() : "";
-  if (provider === "exa" || provider === "brave" || provider === "parallel") {
-    // A web_search provider: a key (or headers) and optionally an https endpoint of the tenant's own; nothing model-shaped.
-    if (body.modelAliases !== undefined || body.apiStyle !== undefined) {
-      throw new ApiError(400, "invalid_request", `${provider} is a web_search provider: \`modelAliases\` and \`apiStyle\` do not apply`);
-    }
-    if (baseUrlText && !/^https:\/\//i.test(baseUrlText) && !/^http:\/\/127\.0\.0\.1:\d+/.test(baseUrlText)) {
-      throw new ApiError(400, "invalid_request", `${provider}'s \`baseUrl\` must be an https URL`);
-    }
-  }
-  if (provider.startsWith(CREDENTIAL_PROVIDER_PREFIX)) {
-    // A per-origin browser credential (browser-session/credentials.ts): the exact origin, headers, cookies in apiKey.
-    validateCredentialRecordUpsert(provider, body);
-  }
-  if (provider === "cdp") {
-    // A tenant's own browser: the DevTools WebSocket URL is the record; a token goes in apiKey (as {apiKey} in the
-    // URL, or Bearer) or headers, both sealed. An unauthenticated endpoint (a private Chrome container) needs neither.
-    if (!baseUrlText) throw new ApiError(400, "invalid_request", "a cdp provider needs `baseUrl`: the browser's DevTools WebSocket URL");
-  } else if (!apiKey && (!headers || Object.keys(headers).length === 0)) {
-    throw new ApiError(400, "invalid_request", "`apiKey` or non-empty `headers` is required");
-  }
-  const aliases = body.modelAliases;
-  if (aliases !== undefined && (
-    aliases === null || typeof aliases !== "object" || Array.isArray(aliases) ||
-    Object.entries(aliases as Record<string, unknown>).some(([model, deployment]) =>
-      !model.trim() || model !== model.trim() || typeof deployment !== "string" ||
-      !deployment.trim() || deployment !== deployment.trim())
-  )) {
-    throw new ApiError(400, "invalid_request", "`modelAliases` must map model IDs to non-empty upstream model names");
-  }
-  let apiStyle: "openai-chat" | "openai-responses" | "openai-codex" | "anthropic" | "gemini" | null | undefined = undefined;
-  if (body.apiStyle !== undefined) {
-    if (body.apiStyle === null || body.apiStyle === "") {
-      apiStyle = null;
-    } else if (typeof body.apiStyle === "string" && ALLOWED_API_STYLES.has(body.apiStyle)) {
-      apiStyle = body.apiStyle as "openai-chat" | "openai-responses" | "openai-codex" | "anthropic" | "gemini";
-    } else {
-      throw new ApiError(400, "invalid_request", "`apiStyle` must be one of openai-chat, openai-responses, openai-codex, anthropic, gemini");
-    }
-  }
-  return {
-    apiKey,
-    baseUrl: typeof body.baseUrl === "string" ? body.baseUrl.trim() || null : null,
-    modelAliases: aliases as Record<string, string> | undefined,
-    headers,
-    apiStyle,
-    models: parseDeclaredModels(body.models),
-  };
-}
-
+// Provider settings are served by `api/groups/providers.ts`.
 /** `models`: `{ "<model id>": { contextWindow, maxTokens, input?, reasoning? } }` for models the catalog lacks. */
-function parseDeclaredModels(raw: unknown): Record<string, DeclaredModelSpec> | undefined {
-  if (raw === undefined) return undefined;
-  const bad = () => new ApiError(400, "invalid_request", "`models` must map model IDs to { contextWindow, maxTokens, input?, reasoning? } with positive integer contextWindow and maxTokens");
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw bad();
-  const out: Record<string, DeclaredModelSpec> = {};
-  for (const [id, spec] of Object.entries(raw as Record<string, unknown>)) {
-    if (!id.trim() || id !== id.trim() || !spec || typeof spec !== "object" || Array.isArray(spec)) throw bad();
-    const { contextWindow, maxTokens, input, reasoning } = spec as Record<string, unknown>;
-    const posInt = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v > 0;
-    if (!posInt(contextWindow) || !posInt(maxTokens) || (maxTokens as number) > (contextWindow as number)) throw bad();
-    if (input !== undefined && (!Array.isArray(input) || input.length === 0 || input.some((m) => m !== "text" && m !== "image"))) throw bad();
-    if (reasoning !== undefined && typeof reasoning !== "boolean") throw bad();
-    out[id] = {
-      contextWindow: contextWindow as number,
-      maxTokens: maxTokens as number,
-      ...(input ? { input: input as Array<"text" | "image"> } : {}),
-      ...(reasoning !== undefined ? { reasoning: reasoning as boolean } : {}),
-    };
-  }
-  return out;
-}
-
-app.put("/v2/providers/:provider", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
-  const provider = c.req.param("provider").toLowerCase();
-  const parsed = parseProviderUpsertBody(provider, await c.req.json());
-  const out = await getTenantStub(c.env, auth.tenantId).setProviderSecret(
-    provider,
-    parsed.apiKey,
-    parsed.baseUrl,
-    parsed.modelAliases,
-    {
-      ...(parsed.headers !== undefined ? { headers: parsed.headers } : {}),
-      ...(parsed.apiStyle !== undefined ? { apiStyle: parsed.apiStyle } : {}),
-      ...(parsed.models !== undefined ? { models: parsed.models } : {}),
-    },
-  );
-  return c.json(out);
-});
-
-app.get("/v2/providers", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
-  const providers = await getTenantStub(c.env, auth.tenantId).listProviders();
-  return c.json({ providers });
-});
-
-app.delete("/v2/providers/:provider", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
-  await getTenantStub(c.env, auth.tenantId).deleteProvider(c.req.param("provider"));
-  return c.json({ deleted: true });
-});
-
-app.put("/v2/key-scopes/:scope/providers/:provider", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
-  const scope = c.req.param("scope").trim();
-  if (!scope || scope.length > 100) {
-    throw new ApiError(400, "invalid_request", "Key scope must be 1-100 characters");
-  }
-  const provider = c.req.param("provider").toLowerCase();
-  const parsed = parseProviderUpsertBody(provider, await c.req.json());
-  const out = await getTenantStub(c.env, auth.tenantId).setProviderSecret(
-    provider,
-    parsed.apiKey,
-    parsed.baseUrl,
-    parsed.modelAliases,
-    {
-      scope,
-      ...(parsed.headers !== undefined ? { headers: parsed.headers } : {}),
-      ...(parsed.apiStyle !== undefined ? { apiStyle: parsed.apiStyle } : {}),
-      ...(parsed.models !== undefined ? { models: parsed.models } : {}),
-    },
-  );
-  return c.json(out);
-});
-
-app.get("/v2/key-scopes/:scope/providers", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
-  const scope = c.req.param("scope").trim();
-  if (!scope) throw new ApiError(400, "invalid_request", "Key scope is required");
-  const providers = await getTenantStub(c.env, auth.tenantId).listProviders(scope);
-  return c.json({ scope, providers });
-});
-
-app.delete("/v2/key-scopes/:scope/providers/:provider", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
-  const scope = c.req.param("scope").trim();
-  await getTenantStub(c.env, auth.tenantId).deleteProvider(c.req.param("provider"), scope);
-  return c.json({ deleted: true });
-});
-
-app.delete("/v2/key-scopes/:scope", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
-  const scope = c.req.param("scope").trim();
-  await getTenantStub(c.env, auth.tenantId).deleteKeyScope(scope);
-  return c.json({ deleted: true });
-});
-
-app.get("/v2/models", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth, ["models:read", "agent:read"]);
-  // Usable models only by default; `?include=unavailable` (or `?available=false`) adds the rest, each with its
-  // `unavailableReason`.
-  const include = (c.req.query("include") ?? "").split(",").map((v) => v.trim().toLowerCase());
-  const filtered = await listV2Models(c.env, auth.tenantId, {
-    provider: c.req.query("provider"),
-    availableOnly: !include.includes("unavailable") && c.req.query("available") !== "false",
-    keyScope: c.req.query("keyScope"),
-  });
-  return c.json(filtered);
-});
-
-app.get("/v2/usage", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth, "billing:read", { disallowOAuth: true });
-  const rawDays = Number(c.req.query("days") ?? 30);
-  const days = Number.isFinite(rawDays) ? Math.min(365, Math.max(1, Math.floor(rawDays))) : 30;
-  const by = c.req.query("by");
-  const agent = c.req.query("agent");
-  const tenant = getTenantStub(c.env, auth.tenantId);
-  if (by !== undefined) {
-    if (by !== "agent") throw new ApiError(400, "invalid_request", "by must be agent");
-    if (agent !== undefined) throw new ApiError(400, "invalid_request", "Supply only one of by and agent");
-    // Only read with by=agent: a request without the opt-ins answers exactly as before, whatever else it carries.
-    const rawLimit = c.req.query("limit");
-    const limit = Number(rawLimit ?? 100);
-    if (rawLimit !== undefined && (!/^\d+$/.test(rawLimit) || limit < 1 || limit > 1000)) {
-      throw new ApiError(400, "invalid_request", "limit must be an integer from 1 to 1000");
-    }
-    // One call reads the days and the split together, so the parts add up to the days.
-    return c.json(await tenant.getUsageByAgent(days, limit));
-  }
-  const rows = agent === undefined ? await tenant.getUsageDays(days) : await tenant.getAgentUsageDays(agent, days);
-  return c.json({ days: rows });
-});
-
-app.get("/v2/billing", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth, "billing:read", { disallowOAuth: true });
-  const page = await readBillingView(c.env, auth.tenantId, {
-    limit: parseBillingLimit(c.req.query("limit")), cursor: c.req.query("cursor"),
-  });
-  try {
-    const { monthlyCapControl } = await getTenantStub(c.env, auth.tenantId).getBillingControls();
-    return c.json({ ...page, monthlyCapControl });
-  } catch {
-    return c.json(page);
-  }
-});
-
-app.patch("/v2/billing", async c => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth, "billing:write", { disallowOAuth: true });
-  const raw = await readBoundedRequestText(c.req.raw, 16 * 1024);
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw new ApiError(400, "invalid_request", "Expected a JSON object.");
-  }
-  const body = billingPatch(parsed);
-  const tenant = getTenantStub(c.env, auth.tenantId);
-  const result = await tenant.applyBillingPatch(body, auth.keyId ?? "").catch(error => {
-    if (isMissingRpcMethod(error, "applyBillingPatch")) throw billingError("billing_settings_unavailable");
-    throw error;
-  });
-  return c.json(result, "effect" in result ? 409 : 200);
-});
-app.post("/v2/billing/checkout", async (c) => c.json(await createStripeCheckout(c.env, c.req.raw)));
-app.post("/v2/billing/stripe/webhook", async (c) => c.json(await handleStripeWebhook(c.env, c.req.raw)));
-
-app.post("/v2/billing/credits", async (c) => {
-  if (!verifyAdminHeader(c.env, c.req.raw)) {
-    throw new ApiError(403, "forbidden", "Only an admin can add credits");
-  }
-  const body = (await c.req.json()) as {
-    tenantId?: string;
-    amountUsd: number;
-    refId: string;
-    note?: string;
-  };
-  let targetTenantId = body.tenantId?.trim();
-  if (!targetTenantId) {
-    const caller = await authenticateRequest(c.env, c.req.raw).catch(() => null);
-    if (!caller) throw new ApiError(400, "invalid_request", "`tenantId` is required with X-Admin-Key");
-    targetTenantId = caller.tenantId;
-  }
-
-  const amountUsd = Number(body.amountUsd);
-  if (!Number.isFinite(amountUsd) || amountUsd === 0) {
-    throw new ApiError(400, "invalid_request", "`amountUsd` must be a non-zero number");
-  }
-  if (!body.refId?.trim()) {
-    throw new ApiError(400, "invalid_request", "`refId` is required");
-  }
-  if (body.refId.trim().startsWith("stripe:")) {
-    throw new ApiError(400, "invalid_credit_ref", "Stripe references are reserved for verified payment events");
-  }
-
-  const out = await getTenantStub(c.env, targetTenantId).addCredits({
-    amountUsd,
-    refId: body.refId.trim(),
-    note: body.note,
-  });
-  return c.json(out);
-});
-
-app.put("/v2/definitions/:slug", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw, { allowAdmin: true });
-  assertTenantScope(auth);
-  if (!auth.tenantId.trim()) throw new ApiError(400, "invalid_request", "X-Tenant-Id is required");
-  const slug = c.req.param("slug");
-  const config = (await c.req.json()) as AgentUpsertInput;
-  if (config.language !== undefined) {
-    const normalizedLanguage = languageInput(config.language);
-    if (normalizedLanguage === null) {
-      delete config.language;
-    } else {
-      config.language = normalizedLanguage;
-    }
-  }
-  if (config.browser !== undefined) {
-    const normalized = normalizeBrowserConfig(config.browser);
-    if (normalized === null) delete config.browser;
-    else config.browser = normalized;
-  }
-  if (config.search !== undefined) {
-    const normalized = normalizeSearchConfig(config.search);
-    if (normalized === null) delete config.search;
-    else config.search = normalized;
-  }
-  // Validated here too: a delegated child applies its definition's lists as stored (combineWebTools).
-  if (config.webTools !== undefined) {
-    const normalized = normalizeWebTools(config.webTools);
-    if (normalized === null) delete config.webTools;
-    else config.webTools = normalized;
-  }
-  if (config.compactOnIdle !== undefined) {
-    const normalized = normalizeCompactOnIdleConfig(config.compactOnIdle);
-    if (normalized === null || normalized === undefined) {
-      delete config.compactOnIdle;
-    } else {
-      config.compactOnIdle = normalized;
-    }
-  }
-  const tenant = getTenantStub(c.env, auth.tenantId);
-  const restored = await restoreDefinitionForWrite(tenant, slug, config, c.req.query("secretsFrom"));
-  const saved = await tenant.upsertDefinition(slug, restored);
-  return c.json(redactDefinition(saved));
-});
-
-app.get("/v2/definitions", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
-  const definitions = await getTenantStub(c.env, auth.tenantId).listDefinitions();
-  return c.json({ definitions: definitions.map(redactDefinition) });
-});
-
-app.get("/v2/definitions/:slug", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
-  const slug = c.req.param("slug");
-  const def = await getTenantStub(c.env, auth.tenantId).getDefinition(slug);
-  if (!def) {
-    throw new ApiError(404, "not_found", `Definition '${slug}' not found`);
-  }
-  return c.json(redactDefinition(def));
-});
-
-app.delete("/v2/definitions/:slug", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
-  const slug = c.req.param("slug");
-  const deleted = await getTenantStub(c.env, auth.tenantId).deleteDefinition(slug);
-  if (!deleted) {
-    throw new ApiError(404, "not_found", `Definition '${slug}' not found`);
-  }
-  return c.json({ deleted: true });
-});
-
-// ---- 1b. Tenant-Scoped Skills (`/v2/skills`) ----
-
-function extractSkillSlugParam(raw: string): string {
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    return raw;
-  }
-}
-
-app.get("/v2/skills", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
-  const skills = await getSkillStore(c.env).listSkills(auth.tenantId, {
-    prefix: c.req.query("prefix") || undefined,
-    tag: c.req.query("tag") || undefined,
-  });
-  return c.json({ skills });
-});
-
-app.put("/v2/skills/:slug{.+}", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
-  const slug = extractSkillSlugParam(c.req.param("slug"));
-  const body = (await c.req.json().catch(() => null)) as SkillUpsertInput | null;
-  if (!body || typeof body !== "object") {
-    throw new ApiError(400, "invalid_request", "JSON request body is required");
-  }
-  const out = await getSkillStore(c.env).upsertSkill(auth.tenantId, slug, body);
-  return c.json(out);
-});
-
-app.get("/v2/skills/:slug{.+}", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
-  const slug = extractSkillSlugParam(c.req.param("slug"));
-  const skill = await getSkillStore(c.env).getSkill(auth.tenantId, slug);
-  if (!skill) {
-    throw new ApiError(404, "skill_not_found", `Skill '${slug}' not found`);
-  }
-  return c.json(skill);
-});
-
-app.delete("/v2/skills/:slug{.+}", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
-  const slug = extractSkillSlugParam(c.req.param("slug"));
-  const res = await getSkillStore(c.env).deleteSkill(auth.tenantId, slug);
-  return c.json({ ok: true, deleted: res.deleted });
-});
-
-// ---- 2. Repos (`/v2/repos`) ----
-
-app.post("/v2/repos", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth, "repo:write");
-  const body = (await c.req.json().catch(() => ({}))) as { name?: string };
-  const created = await getTenantStub(c.env, auth.tenantId).createRepo({ name: body.name });
-  return c.json(created, 201);
-});
-
-app.get("/v2/repos", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth, "repo:read");
-  const repos = await getTenantStub(c.env, auth.tenantId).listRepos();
-  return c.json({ repos });
-});
-
-app.get("/v2/repos/:repoId", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth, "repo:read");
-  const repoId = c.req.param("repoId");
-  const repo = await getTenantStub(c.env, auth.tenantId).getRepo(repoId);
-  const cfs = new CamelFsClient(c.env, auth.tenantId);
-  let refs: unknown[] = [];
-  try {
-    const r = await cfs.listRefs(repo.lineage);
-    refs = r.refs;
-  } catch {
-    refs = [];
-  }
-  return c.json({ ...repo, refs });
-});
-
-app.delete("/v2/repos/:repoId", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth, "repo:write");
-  const out = await getTenantStub(c.env, auth.tenantId).deleteRepo(c.req.param("repoId"));
-  return c.json(out);
-});
-
-app.get("/v2/repos/:repoId/files", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth, "repo:read");
-  const repo = await getTenantStub(c.env, auth.tenantId).getRepo(c.req.param("repoId"));
-  const cfs = new CamelFsClient(c.env, auth.tenantId);
-  const path = c.req.query("path") ?? "";
-  if (!path) {
-    throw new ApiError(400, "invalid_request", "`path` query parameter is required");
-  }
-  const at = c.req.query("at") || repo.defaultRef;
-  const offset = c.req.query("offset") ? Number(c.req.query("offset")) : undefined;
-  const limit = c.req.query("limit") ? Number(c.req.query("limit")) : undefined;
-  const out = await cfs.read(repo.lineage, { at, path, offset, limit });
-  return c.json(out);
-});
-
-const READ_ALL_MAX_FILES = 1_000;
-const READ_ALL_MAX_BYTES = 16 * 1024 * 1024;
-const READ_ALL_CONCURRENCY = 16;
-
-app.get("/v2/repos/:repoId/read-all", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth, "repo:read");
-  const repo = await getTenantStub(c.env, auth.tenantId).getRepo(c.req.param("repoId"));
-  const cfs = new CamelFsClient(c.env, auth.tenantId);
-  const at = c.req.query("at") || repo.defaultRef;
-  const prefix = c.req.query("path") || "";
-  const listed = await cfs.ls(repo.lineage, { at, path: prefix, recursive: true });
-  const fileEntries = listed.entries.filter((e) => e.type === "file");
-  if (fileEntries.length > READ_ALL_MAX_FILES) {
-    throw new ApiError(413, "repo_too_many_files", `Repository has ${fileEntries.length} files (limit ${READ_ALL_MAX_FILES})`);
-  }
-  let totalBytes = 0;
-  for (const e of fileEntries) totalBytes += e.size;
-  if (totalBytes > READ_ALL_MAX_BYTES) {
-    throw new ApiError(413, "repo_too_large", `Repository total size ${totalBytes} exceeds ${READ_ALL_MAX_BYTES} bytes`);
-  }
-  const files: Array<{
-    path: string;
-    size: number;
-    mode: number;
-    hash: string;
-    binary: boolean;
-    content: string | null;
-    base64: string | null;
-  }> = new Array(fileEntries.length);
-  let cursor = 0;
-  const workers = Array.from({ length: Math.min(READ_ALL_CONCURRENCY, fileEntries.length) }, async () => {
-    while (cursor < fileEntries.length) {
-      const idx = cursor++;
-      const entry = fileEntries[idx]!;
-      const read = await cfs.read(repo.lineage, { at: listed.commit, path: entry.path });
-      files[idx] = {
-        path: entry.path,
-        size: read.size,
-        mode: read.mode,
-        hash: entry.hash,
-        binary: read.binary,
-        content: read.content,
-        base64: read.base64,
-      };
-    }
-  });
-  await Promise.all(workers);
-  return c.json({ commit: listed.commit, files });
-});
-
-app.post("/v2/repos/:repoId/write", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth, "repo:write");
-  const tenantStub = getTenantStub(c.env, auth.tenantId);
-  const repo = await tenantStub.getRepo(c.req.param("repoId"));
-  const cfs = new CamelFsClient(c.env, auth.tenantId);
-  const body = (await c.req.json()) as {
-    ref?: string;
-    expectedCommit?: string;
-    holder?: string;
-    author?: string;
-    message?: string;
-    puts?: Array<{ path: string; content?: string; base64?: string; mode?: number }>;
-    deletes?: string[];
-    moves?: Array<{ from: string; to: string }>;
-  };
-  const out = await cfs.write(repo.lineage, {
-    ref: body.ref || repo.defaultRef,
-    expectedCommit: body.expectedCommit,
-    holder: body.holder,
-    author: body.author || `tenant:${auth.tenantId}`,
-    message: body.message || "api write",
-    puts: body.puts,
-    deletes: body.deletes,
-    moves: body.moves,
-  });
-  await tenantStub.updateRepoCommit(repo.repoId, out.commit);
-  return c.json(out);
-});
-
-app.get("/v2/repos/:repoId/ls", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth, "repo:read");
-  const repo = await getTenantStub(c.env, auth.tenantId).getRepo(c.req.param("repoId"));
-  const cfs = new CamelFsClient(c.env, auth.tenantId);
-  const out = await cfs.ls(repo.lineage, {
-    at: c.req.query("at") || repo.defaultRef,
-    path: c.req.query("path") || "",
-    recursive: c.req.query("recursive") !== "0",
-    glob: c.req.query("glob") || undefined,
-  });
-  return c.json(out);
-});
-
-app.post("/v2/repos/:repoId/grep", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth, "repo:read");
-  const repo = await getTenantStub(c.env, auth.tenantId).getRepo(c.req.param("repoId"));
-  const cfs = new CamelFsClient(c.env, auth.tenantId);
-  const body = (await c.req.json()) as {
-    at?: string;
-    pattern: string;
-    pathPrefix?: string;
-    maxMatches?: number;
-  };
-  const out = await cfs.grep(repo.lineage, {
-    at: body.at || repo.defaultRef,
-    pattern: body.pattern,
-    pathPrefix: body.pathPrefix,
-    maxMatches: body.maxMatches,
-  });
-  return c.json(out);
-});
-
-app.get("/v2/repos/:repoId/history", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth, "repo:read");
-  const repo = await getTenantStub(c.env, auth.tenantId).getRepo(c.req.param("repoId"));
-  const cfs = new CamelFsClient(c.env, auth.tenantId);
-  const out = await cfs.history(repo.lineage, {
-    ref: c.req.query("ref") || repo.defaultRef,
-    limit: c.req.query("limit") ? Number(c.req.query("limit")) : 20,
-  });
-  return c.json(out);
-});
-
-app.post("/v2/repos/:repoId/fork", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth, "repo:write");
-  const tenantStub = getTenantStub(c.env, auth.tenantId);
-  const repo = await tenantStub.getRepo(c.req.param("repoId"));
-  const body = (await c.req.json().catch(() => ({}))) as {
-    name?: string;
-    sourceRef?: string;
-    atCommit?: string;
-  };
-  const cfs = new CamelFsClient(c.env, auth.tenantId);
-  const forked = await cfs.forkLineage(repo.lineage, {
-    sourceRef: body.sourceRef || repo.defaultRef,
-    atCommit: body.atCommit,
-  });
-  const newRepo = await tenantStub.createRepo({
-    name: body.name || `${repo.name}-fork`,
-    existingLineage: forked.lineage,
-    defaultRef: forked.ref,
-    commit: forked.commit,
-  });
-  return c.json(newRepo, 201);
-});
-
-function rethrowConflictAs409(err: unknown): never {
-  const apiErr = extractApiError(err);
-  if (
-    apiErr &&
-    (apiErr.status === 409 ||
-      apiErr.code === "cas_conflict" ||
-      apiErr.code === "ref_conflict" ||
-      apiErr.code === "ref_leased" ||
-      apiErr.code === "conflict")
-  ) {
-    throw new ApiError(409, apiErr.code, apiErr.message);
-  }
-  throw err;
-}
-
-app.post("/v2/repos/:repoId/refs", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth, "repo:write");
-  const tenantStub = getTenantStub(c.env, auth.tenantId);
-  const repo = await tenantStub.getRepo(c.req.param("repoId"));
-  const body = (await c.req.json().catch(() => ({}))) as {
-    ref?: unknown;
-    commit?: unknown;
-    expectedCommit?: unknown;
-    holder?: unknown;
-    delete?: unknown;
-  };
-  const ref = validateRefName(body.ref);
-  const isDelete = Boolean(body.delete);
-  const commit = typeof body.commit === "string" ? body.commit.trim() : undefined;
-  if (!isDelete && !commit) {
-    throw new ApiError(400, "invalid_request", "`commit` is required unless `delete` is true");
-  }
-  const expectedCommit =
-    typeof body.expectedCommit === "string" && body.expectedCommit.trim()
-      ? body.expectedCommit.trim()
-      : undefined;
-  const holder =
-    typeof body.holder === "string" && body.holder.trim() ? body.holder.trim() : undefined;
-
-  const cfs = new CamelFsClient(c.env, auth.tenantId);
-  try {
-    const out = await cfs.updateRef(repo.lineage, {
-      ref,
-      ...(commit ? { commit } : {}),
-      ...(expectedCommit ? { expectedCommit } : {}),
-      ...(holder ? { holder } : {}),
-      ...(isDelete ? { delete: true } : {}),
-    });
-    if (!isDelete && out.ref === repo.defaultRef && out.commit) {
-      await tenantStub.updateRepoCommit(repo.repoId, out.commit);
-    }
-    return c.json(out);
-  } catch (err) {
-    rethrowConflictAs409(err);
-  }
-});
-
-app.post("/v2/repos/:repoId/lease", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth, "repo:write");
-  const repo = await getTenantStub(c.env, auth.tenantId).getRepo(c.req.param("repoId"));
-  const body = (await c.req.json().catch(() => ({}))) as {
-    ref?: unknown;
-    holder?: unknown;
-    ttlMs?: unknown;
-    release?: unknown;
-  };
-  const ref = body.ref !== undefined ? validateRefName(body.ref) : repo.defaultRef;
-  const holder = typeof body.holder === "string" ? body.holder.trim() : "";
-  if (!holder) {
-    throw new ApiError(400, "invalid_request", "`holder` is required");
-  }
-  const release = Boolean(body.release);
-  let ttlMs: number | undefined;
-  if (body.ttlMs !== undefined) {
-    const parsedTtl = Number(body.ttlMs);
-    if (!Number.isFinite(parsedTtl) || parsedTtl <= 0) {
-      throw new ApiError(400, "invalid_request", "`ttlMs` must be a positive number");
-    }
-    ttlMs = Math.floor(parsedTtl);
-  }
-
-  const cfs = new CamelFsClient(c.env, auth.tenantId);
-  try {
-    const out = await cfs.leaseRef(repo.lineage, {
-      ref,
-      holder,
-      ...(ttlMs !== undefined ? { ttlMs } : {}),
-      ...(release ? { release: true } : {}),
-    });
-    return c.json(out);
-  } catch (err) {
-    rethrowConflictAs409(err);
-  }
-});
-
-app.get("/v2/repos/:repoId/diff", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth, "repo:read");
-  const repo = await getTenantStub(c.env, auth.tenantId).getRepo(c.req.param("repoId"));
-  const from = c.req.query("from")?.trim() ?? "";
-  if (!from) {
-    throw new ApiError(400, "invalid_request", "`from` query parameter is required");
-  }
-  const to = c.req.query("to")?.trim() || repo.defaultRef;
-  const path = c.req.query("path") || undefined;
-  const statRaw = (c.req.query("statOnly") ?? "").trim().toLowerCase();
-  const statOnly = statRaw === "1" || statRaw === "true";
-
-  const maxBytesRaw = c.req.query("maxBytes");
-  let maxBytes = DIFF_DEFAULT_MAX_BYTES;
-  if (maxBytesRaw !== undefined && maxBytesRaw !== "") {
-    maxBytes = Number(maxBytesRaw);
-    if (!Number.isFinite(maxBytes) || maxBytes < 0) {
-      throw new ApiError(400, "invalid_request", "`maxBytes` must be a non-negative integer");
-    }
-  }
-
-  const ctxRaw = c.req.query("contextLines");
-  let contextLines = DIFF_DEFAULT_CONTEXT_LINES;
-  if (ctxRaw !== undefined && ctxRaw !== "") {
-    contextLines = Number(ctxRaw);
-    if (!Number.isFinite(contextLines) || contextLines < 0 || contextLines > 20) {
-      throw new ApiError(400, "invalid_request", "`contextLines` must be between 0 and 20");
-    }
-  }
-
-  const cfs = new CamelFsClient(c.env, auth.tenantId);
-  const diff = await computeRepoDiff(cfs, repo.lineage, {
-    from,
-    to,
-    defaultRef: repo.defaultRef,
-    path,
-    statOnly,
-    maxBytes,
-    contextLines,
-  });
-  return c.json(diff);
-});
-
-app.post("/v2/repos/:repoId/restore", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth, "repo:write");
-  const tenantStub = getTenantStub(c.env, auth.tenantId);
-  const repo = await tenantStub.getRepo(c.req.param("repoId"));
-  const body = (await c.req.json()) as {
-    ref?: string;
-    targetCommit: string;
-    expectedCommit?: string;
-    holder?: string;
-    message?: string;
-  };
-  if (!body.targetCommit || typeof body.targetCommit !== "string" || !body.targetCommit.trim()) {
-    throw new ApiError(400, "invalid_request", "`targetCommit` is required");
-  }
-  const targetRef = body.ref?.trim() || repo.defaultRef;
-  const expectedCommit =
-    typeof body.expectedCommit === "string" && body.expectedCommit.trim()
-      ? body.expectedCommit.trim()
-      : undefined;
-  const holder =
-    typeof body.holder === "string" && body.holder.trim() ? body.holder.trim() : undefined;
-
-  const cfs = new CamelFsClient(c.env, auth.tenantId);
-  if (expectedCommit) {
-    const refsRes = await cfs.listRefs(repo.lineage, targetRef);
-    const current = refsRes.refs.find((r) => r.name === targetRef);
-    if (!current || current.commit !== expectedCommit) {
-      throw new ApiError(
-        409,
-        "conflict",
-        `Expected commit '${expectedCommit}' on ref '${targetRef}', got '${current?.commit ?? "missing"}'`,
-      );
-    }
-  }
-
-  let out: { commit: string; tree: string };
-  try {
-    out = await cfs.restore(repo.lineage, {
-      ref: targetRef,
-      targetCommit: body.targetCommit.trim(),
-      ...(expectedCommit ? { expectedCommit } : {}),
-      ...(holder ? { holder } : {}),
-      author: `tenant:${auth.tenantId}`,
-      message: body.message || "restore",
-    });
-  } catch (err) {
-    const apiErr = extractApiError(err);
-    if (apiErr && (apiErr.status === 409 || apiErr.code === "cas_conflict")) {
-      throw new ApiError(409, apiErr.code === "ref_leased" ? "ref_leased" : "conflict", apiErr.message);
-    }
-    throw err;
-  }
-  await tenantStub.updateRepoCommit(repo.repoId, out.commit);
-  return c.json(out);
-});
 
 // ---- 3. Durable Keyed Agents (`/v2/agents`, Native AgentDO RPC) ----
-
-async function getAgentTarget(
-  env: Env,
-  req: Request,
-  idOrKey: string,
-  operation: "read" | "run" | "input" | "admin",
-  allowQueryToken = false,
-  allowAdmin = false,
-) {
-  const creds = await parseRequestCredentials(env, req, { allowQueryToken, allowAdmin });
-  if (!creds.tenantId.trim()) throw new ApiError(400, "invalid_request", "X-Tenant-Id is required");
-  const prep = await getTenantStub(env, creds.tenantId).authorizeAndPrepareRun({
-    credKind: creds.kind,
-    tokenHash: creds.kind === "admin" ? undefined : creds.tokenHash,
-    agentIdFromToken: creds.kind === "agent" ? creds.agentId : undefined,
-    idOrKey,
-    defaultModel: env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
-    operation,
-    includeProviderCredentials: false,
-  });
-  return {
-    auth: prep.auth,
-    agentId: prep.agentId,
-    balanceUsd: prep.balanceUsd,
-    modelIndexUpdates: prep.modelIndexUpdates,
-    defaultModel: prep.defaultModel,
-    stub: getAgentStub(env, prep.agentId),
-  };
-}
 
 app.put("/v2/agents/:key", async (c) => {
   const creds = await parseRequestCredentials(c.env, c.req.raw, { allowAdmin: true });
@@ -1874,7 +918,7 @@ app.get("/v2/agents/:idOrKey/history", async (c) => {
 // LangGraph Agent Server / Deep Agents importer (compat/langgraph). It writes through these same /v2 routes with the
 // caller's own key, so it gets their auth, scopes and quotas.
 app.post("/v2/import/langgraph", (c) =>
-  handleLanggraphImport(c.req.raw, c.env, (request) => Promise.resolve(app.fetch(request, c.env, c.executionCtx))),
+  handleLanggraphImport(c.req.raw, c.env, (request) => fetchRoutes(request, c.env, c.executionCtx)),
 );
 
 app.post("/v2/agents/:idOrKey/import-history", async (c) => {
@@ -1970,31 +1014,6 @@ app.post("/v2/agents/:idOrKey/inputs/:inputId", async (c) => {
 app.get("/v2/agents/:idOrKey/inputs", async (c) => {
   const { stub } = await getAgentTarget(c.env, c.req.raw, c.req.param("idOrKey"), "read");
   return c.json({ runs: await stub.getRunsWithPendingInputs() });
-});
-
-app.post("/v2/agents/:idOrKey/schedules", async (c) => {
-  const { stub } = await getAgentTarget(c.env, c.req.raw, c.req.param("idOrKey"), "admin", false, true);
-  const body = (await c.req.json()) as {
-    id?: string;
-    intervalSeconds?: number;
-    cron?: string;
-    cronExpr?: string;
-    timeZone?: string;
-    runAt?: string | number;
-    enabled?: boolean;
-    prompt: string;
-  };
-  return c.json(await stub.createSchedule(body), 201);
-});
-
-app.get("/v2/agents/:idOrKey/schedules", async (c) => {
-  const { stub } = await getAgentTarget(c.env, c.req.raw, c.req.param("idOrKey"), "read");
-  return c.json(await stub.listSchedules());
-});
-
-app.delete("/v2/agents/:idOrKey/schedules/:scheduleId", async (c) => {
-  const { stub } = await getAgentTarget(c.env, c.req.raw, c.req.param("idOrKey"), "admin");
-  return c.json(await stub.deleteSchedule(c.req.param("scheduleId")));
 });
 
 app.post("/v2/agents/:idOrKey/workflows", async (c) => {
@@ -2199,38 +1218,6 @@ app.post("/v2/channels/:id/test", async (c) => {
 });
 
 const MAX_CHANNEL_WEBHOOK_BYTES = 1024 * 1024; // 1 MiB
-
-async function readBoundedRequestText(request: Request, maxBytes: number): Promise<string> {
-  const declared = Number(request.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    throw new ApiError(413, "payload_too_large", `Request body exceeds ${maxBytes} bytes`);
-  }
-  if (!request.body) return "";
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new ApiError(413, "payload_too_large", `Request body exceeds ${maxBytes} bytes`);
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder().decode(merged);
-}
 
 /**
  * The callback of an async webhook tool: the tool's server POSTs the result of a call it answered with `202 Accepted`.
@@ -2974,7 +1961,7 @@ app.post("/v2/admin/console/link", async (c) => {
 // ---- v1 account migration (worker/src/v1-migration.ts, docs/V1_MIGRATION.md) ----
 
 function selfFetcher(c: { env: Env; executionCtx: Parameters<typeof app.fetch>[2] }) {
-  return (request: Request) => Promise.resolve(app.fetch(request, c.env, c.executionCtx));
+  return (request: Request) => fetchRoutes(request, c.env, c.executionCtx);
 }
 
 // "Link a previous camelRun account": the console proves another provider identity while signed in; the same claim
@@ -2997,19 +1984,6 @@ app.post("/v2/admin/console/v1-link", async (c) => {
   // Excluded accounts look the same as no match to the person.
   const visible = outcomes.filter(outcome => outcome.result !== "excluded");
   return c.json({ matched: visible.length, results: visible.map(outcome => outcome.result) });
-});
-
-app.get("/v2/me/v1-migration", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
-  const notice = await getTenantStub(c.env, auth.tenantId).getV1MigrationNotice();
-  return c.json({ notice: notice && !notice.dismissedAt && notice.entries.length ? notice : null }, 200, { "Cache-Control": "no-store" });
-});
-
-app.post("/v2/me/v1-migration/dismiss", async (c) => {
-  const auth = await authenticateRequest(c.env, c.req.raw);
-  assertTenantScope(auth);
-  return c.json({ dismissed: await getTenantStub(c.env, auth.tenantId).dismissV1MigrationNotice() });
 });
 
 async function v1MigrationTarget(env: Env, keys: string[]): Promise<string | null> {
@@ -3078,13 +2052,13 @@ app.post("/v2/admin/ops/v1-migration/:v1tenant", async (c) => {
 registerOpsRoutes(app);
 
 // Claude Managed Agents compatibility API: `new Anthropic({ baseURL: "<origin>/anthropic" })`.
-app.route("/anthropic", createAnthropicCompatApp((request, env, ctx) => app.fetch(request, env, ctx), { upsertKeyedAgent }));
+app.route("/anthropic", createAnthropicCompatApp(fetchRoutes, { upsertKeyedAgent }));
 // OpenAI Agents API compatibility: `new OpenAI({ baseURL: "<origin>/openai/v1", apiKey: "<camelRun key>" })`.
-app.route("/openai/v1", createOpenAICompatApp((request, env, ctx) => app.fetch(request, env, ctx), { upsertKeyedAgent }));
+app.route("/openai/v1", createOpenAICompatApp(fetchRoutes, { upsertKeyedAgent }));
 // `new_session` automations fire from TenantDO's alarm and create their session through the routes above.
 registerCompatTimer("oai.automation", (env, _exec, tenantId, id, dueAt) => fireOpenAIAutomation(env, tenantId, id, dueAt));
 // ...each occurrence in its own Workflow (compat/openai/automation-workflow.ts), which creates the session through them.
-registerAutomationInternalFetch((request, env, ctx) => app.fetch(request, env, ctx));
+registerAutomationInternalFetch(fetchRoutes);
 
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext): Response | Promise<Response> {
@@ -3094,10 +2068,10 @@ export default {
     if (pathname === SCAN_LOGIN_ADMIN_PATH) return handleScanLoginAdmin(request, env);
     // AWS Bedrock AgentCore compatibility; AGENTCORE_COMPAT_ENABLED=false turns every route into a 404.
     if (isAgentCorePath(pathname)) {
-      const agentCore = handleAgentCore(request, env, ctx, (req, e, c) => app.fetch(req, e, c));
+      const agentCore = handleAgentCore(request, env, ctx, fetchRoutes);
       if (agentCore) return agentCore;
     }
-    return app.fetch(request, env, ctx);
+    return fetchRoutes(request, env, ctx);
   },
   /** Email channels: Cloudflare Email Routing hands each message for a channel address to this handler. */
   async email(message: ForwardableEmailMessage, env: Env, _ctx: ExecutionContext): Promise<void> {
@@ -3117,7 +2091,7 @@ export default {
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     const hourly = new Date(controller.scheduledTime).getUTCMinutes() < 15;
     await Promise.all([
-      runScheduledMonitoring(env, async (request) => app.fetch(request, env, ctx), controller.scheduledTime),
+      runScheduledMonitoring(env, (request) => fetchRoutes(request, env, ctx), controller.scheduledTime),
       hourly
         ? runCustomerAttentionMonitor(env, controller.scheduledTime).catch((error: unknown) => {
           console.error(JSON.stringify({ event: "customer_attention_monitor_crashed", error: error instanceof Error ? error.message : String(error) }));
