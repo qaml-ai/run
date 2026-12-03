@@ -3,7 +3,10 @@
  * `__type` and `message` (botocore and the JS v3 SDK read either). `ValidationException` also carries `reason`,
  * which the service model marks required.
  */
-import { extractApiError } from "../../types.ts";
+import {
+  fromApiError, InternalDefectError, isDomainError, toApiError, type DomainError,
+} from "../../effect/errors.ts";
+import { ApiError, extractApiError } from "../../types.ts";
 
 export type AwsErrorType =
   | "AccessDeniedException"
@@ -65,9 +68,21 @@ export function fromCamelRun(status: number, code: string, message: string): Aws
   return new AwsError(status, "ValidationException", text, "CannotParse");
 }
 
+export function compatFailure(cause: unknown): AwsError | DomainError {
+  if (cause instanceof AwsError || isDomainError(cause)) return cause;
+  const api = extractApiError(cause);
+  if (api) return fromApiError(new ApiError(api.status, api.code, api.message, api));
+  return new InternalDefectError({ code: "agentcore_internal_defect", message: "Internal error", cause });
+}
+
+export function extractCompatError(err: unknown): ReturnType<typeof extractApiError> {
+  if (err instanceof InternalDefectError && err.code === "agentcore_internal_defect") return null;
+  return extractApiError(isDomainError(err) ? toApiError(err) : err);
+}
+
 export function toAwsError(err: unknown): AwsError {
   if (err instanceof AwsError) return err;
-  const api = extractApiError(err);
+  const api = extractCompatError(err);
   if (api) return fromCamelRun(api.status, api.code, api.message);
   return new AwsError(500, "InternalServerException", "Internal error");
 }

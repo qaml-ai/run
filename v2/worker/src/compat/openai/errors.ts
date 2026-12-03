@@ -1,4 +1,6 @@
 import { extractApiError } from "../../types.ts";
+import { isDomainError, toApiError } from "../../effect/errors.ts";
+import { HttpServerResponse } from "effect/http";
 
 /**
  * OpenAI-style errors for the `/openai/v1/*` facade: `{ "error": { "message", "type", "code", "param" } }`.
@@ -69,15 +71,25 @@ export function errorBody(status: number, type: OpenAIErrorType, message: string
   return { error: { message, type, code, param } };
 }
 
-export function errorResponse(err: unknown): Response {
+function renderError(err: unknown) {
   if (err instanceof OpenAICompatError) {
-    return Response.json(errorBody(err.status, err.type, err.message, err.nullCode ? null : (err.code ?? err.type), err.param), { status: err.status });
+    return { status: err.status, body: errorBody(err.status, err.type, err.message, err.nullCode ? null : (err.code ?? err.type), err.param) };
   }
   // camelRun's own ApiError (status + code), also when it comes back from a TenantDO/AgentDO RPC.
-  const api = extractApiError(err);
+  const api = extractApiError(isDomainError(err) ? toApiError(err) : err);
   if (api && api.status >= 400 && api.status < 600) {
-    return Response.json(errorBody(api.status, typeForStatus(api.status), api.message, api.code, null), { status: api.status });
+    return { status: api.status, body: errorBody(api.status, typeForStatus(api.status), api.message, api.code, null) };
   }
   console.error({ message: "openai compat: unhandled error", error: err instanceof Error ? err.message : String(err) });
-  return Response.json(errorBody(500, "server_error", "The server had an error while processing your request.", "server_error", null), { status: 500 });
+  return { status: 500, body: errorBody(500, "server_error", "The server had an error while processing your request.", "server_error", null) };
+}
+
+export function errorResponse(err: unknown): Response {
+  const { status, body } = renderError(err);
+  return Response.json(body, { status });
+}
+
+export function errorHttpResponse(err: unknown): HttpServerResponse.HttpServerResponse {
+  const { status, body } = renderError(err);
+  return HttpServerResponse.jsonUnsafe(body, { status, contentType: "application/json" });
 }

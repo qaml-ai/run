@@ -18,18 +18,30 @@
  * We cannot verify signatures made with real AWS credentials (we do not have the secret); those get
  * `UnrecognizedClientException`.
  */
-import { authenticateRequest } from "../../auth.ts";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { Auth } from "../../auth.ts";
+import type { DomainError } from "../../effect/errors.ts";
 import { openSecretBound, sealSecretBound, vaultMacHex, vaultSecret } from "../../crypto.ts";
 import type { AuthContext, Env, RpcStub } from "../../types.ts";
-import { AwsError } from "./errors.ts";
+import { AwsError, compatFailure } from "./errors.ts";
 import { assertFacadeCaller } from "./policy.ts";
-import { PRESIGN_PARAMS, parseSigV4Authorization, timingSafeEqualHex, verifySigV4 } from "./sigv4.ts";
+import { PRESIGN_PARAMS, parseSigV4Authorization, timingSafeEqualHex, verifySigV4Effect } from "./sigv4.ts";
 import type { AgentCoreDO } from "./store.ts";
 
 export const SIGNING_SERVICE = "bedrock-agentcore";
 const AKID_RE = /^CRAK_([A-Za-z0-9_-]{1,64})_([0-9a-f]{16})([0-9a-f]{24})$/;
 const AKID_MAC_PURPOSE = "agentcore-access-key-id-v1";
 const SEAL_VERSION = 1;
+const decodeAccessKey = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Struct({
+  v: Schema.Literal(SEAL_VERSION),
+  tenantId: Schema.String,
+  accessKeyId: Schema.String,
+  secret: Schema.String,
+  apiKey: Schema.String,
+})));
 /** Only touch `last_used_at` once a minute per key. */
 const TOUCH_INTERVAL_MS = 60_000;
 
@@ -99,57 +111,66 @@ export async function sealAccessKey(env: Env, tenantId: string, accessKeyId: str
  */
 export async function openAccessKey(env: Env, tenantId: string, accessKeyId: string, sealed: string): Promise<{ secret: string; apiKey: string }> {
   if (!sealed.startsWith("b1.")) throw new Error("unsupported sealed record format");
-  const v = JSON.parse(await openSecretBound(sealed, vaultSecret(env), sealAad(tenantId, accessKeyId))) as Record<string, unknown>;
-  if (v.v !== SEAL_VERSION || v.tenantId !== tenantId || v.accessKeyId !== accessKeyId || typeof v.secret !== "string" || typeof v.apiKey !== "string") {
+  const v = Option.getOrUndefined(decodeAccessKey(await openSecretBound(sealed, vaultSecret(env), sealAad(tenantId, accessKeyId))));
+  if (!v || v.tenantId !== tenantId || v.accessKeyId !== accessKeyId) {
     throw new Error("sealed record identity mismatch");
   }
   return { secret: v.secret, apiKey: v.apiKey };
 }
 
 /** Authenticate a facade request whose body has already been read into `body`. */
-export async function identifyCaller(env: Env, req: Request, url: URL, body: Uint8Array): Promise<CallerIdentity> {
+export const identifyCallerEffect = Effect.fn("AgentCore.identifyCaller")(function*(
+  env: Env, req: Request, url: URL, body: Uint8Array,
+): Effect.fn.Return<CallerIdentity, AwsError | DomainError, Auth> {
+  const authService = yield* Auth;
   for (const p of PRESIGN_PARAMS) {
-    if (url.searchParams.has(p)) throw new AwsError(403, "AccessDeniedException", "Presigned (query-string) SigV4 requests are not accepted; sign the Authorization header.");
+    if (url.searchParams.has(p)) {
+      return yield* Effect.fail(new AwsError(403, "AccessDeniedException", "Presigned (query-string) SigV4 requests are not accepted; sign the Authorization header."));
+    }
   }
   const header = req.headers.get("authorization") ?? "";
   if (header.startsWith("AWS4-HMAC-SHA256 ")) {
     const parsed = parseSigV4Authorization(header);
-    if (!parsed) throw new AwsError(400, "InvalidSignatureException", "Malformed SigV4 Authorization header");
+    if (!parsed) return yield* Effect.fail(new AwsError(400, "InvalidSignatureException", "Malformed SigV4 Authorization header"));
     if (req.headers.has("x-amz-security-token")) {
-      throw new AwsError(403, "UnrecognizedClientException", "X-Amz-Security-Token is not accepted: camelRun access keys have no session token. AWS credentials are not accepted here.");
+      return yield* Effect.fail(new AwsError(403, "UnrecognizedClientException", "X-Amz-Security-Token is not accepted: camelRun access keys have no session token. AWS credentials are not accepted here."));
     }
-    const tenantId = await verifiedAccessKeyTenant(env, parsed.accessKeyId);
+    const tenantId = yield* Effect.tryPromise({ try: () => verifiedAccessKeyTenant(env, parsed.accessKeyId), catch: compatFailure });
     if (!tenantId) {
-      throw new AwsError(403, "UnrecognizedClientException",
-        "The security token included in the request is invalid. Sign with a camelRun-issued access key (POST /v2/agentcore/access-keys); AWS credentials are not accepted here.");
+      return yield* Effect.fail(new AwsError(403, "UnrecognizedClientException",
+        "The security token included in the request is invalid. Sign with a camelRun-issued access key (POST /v2/agentcore/access-keys); AWS credentials are not accepted here."));
     }
     const stub = agentCoreStub(env, tenantId);
-    const row = await stub.getAccessKey(parsed.accessKeyId);
-    if (!row) throw invalidToken();
-    let sealed: { secret: string; apiKey: string };
-    try {
-      sealed = await openAccessKey(env, tenantId, parsed.accessKeyId, row.sealed);
-    } catch {
-      throw invalidToken();
-    }
-    const check = await verifySigV4({ method: req.method, url, headers: req.headers, body, parsed, secret: sealed.secret, expectedService: SIGNING_SERVICE });
-    if (!check.ok) throw new AwsError(403, "InvalidSignatureException", check.reason);
-    const auth = await authenticateRequest(env, authRequest(url.origin, sealed.apiKey)).catch(() => {
-      throw new AwsError(403, "UnrecognizedClientException", "The camelRun API key behind this access key was revoked.");
+    const row = yield* Effect.tryPromise({ try: () => stub.getAccessKey(parsed.accessKeyId), catch: compatFailure });
+    if (!row) return yield* Effect.fail(invalidToken());
+    const sealed = yield* Effect.tryPromise({
+      try: () => openAccessKey(env, tenantId, parsed.accessKeyId, row.sealed),
+      catch: invalidToken,
     });
-    if (auth.tenantId !== tenantId) throw invalidToken();
-    const now = Date.now();
-    if (row.lastUsedAt === null || now - row.lastUsedAt > TOUCH_INTERVAL_MS) await stub.touchAccessKey(parsed.accessKeyId, now);
+    const check = yield* verifySigV4Effect({ method: req.method, url, headers: req.headers, body, parsed, secret: sealed.secret, expectedService: SIGNING_SERVICE });
+    if (!check.ok) return yield* Effect.fail(new AwsError(403, "InvalidSignatureException", check.reason));
+    const auth = yield* authService.authenticate(env, authRequest(url.origin, sealed.apiKey)).pipe(Effect.catchCause(() =>
+      Effect.fail(new AwsError(403, "UnrecognizedClientException", "The camelRun API key behind this access key was revoked.")),
+    ));
+    if (auth.tenantId !== tenantId) return yield* Effect.fail(invalidToken());
+    const now = yield* Clock.currentTimeMillis;
+    if (row.lastUsedAt === null || now - row.lastUsedAt > TOUCH_INTERVAL_MS) {
+      yield* Effect.tryPromise({ try: () => stub.touchAccessKey(parsed.accessKeyId, now), catch: compatFailure });
+    }
     return { auth, bearer: sealed.apiKey, via: "sigv4" };
   }
   const bearer = bearerToken(req);
   if (!bearer) {
-    throw new AwsError(403, "AccessDeniedException", "Missing Authentication Token. Sign with SigV4 using a camelRun access key, or send Authorization: Bearer <camelRun API key>.");
+    return yield* Effect.fail(new AwsError(403, "AccessDeniedException", "Missing Authentication Token. Sign with SigV4 using a camelRun access key, or send Authorization: Bearer <camelRun API key>."));
   }
-  const auth = await authenticateRequest(env, authRequest(url.origin, bearer)).catch(() => {
-    throw new AwsError(403, "UnrecognizedClientException", "The bearer token is invalid.");
-  });
+  const auth = yield* authService.authenticate(env, authRequest(url.origin, bearer)).pipe(Effect.catchCause(() =>
+    Effect.fail(new AwsError(403, "UnrecognizedClientException", "The bearer token is invalid.")),
+  ));
   return { auth, bearer, via: "bearer" };
+});
+
+export function identifyCaller(env: Env, req: Request, url: URL, body: Uint8Array): Promise<CallerIdentity> {
+  return Effect.runPromise(identifyCallerEffect(env, req, url, body).pipe(Effect.provide(Auth.layer)));
 }
 
 /** Facade operations need a tenant API key (not an agent, OAuth or admin credential) holding the agentcore scope. */

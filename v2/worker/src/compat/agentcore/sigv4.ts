@@ -11,6 +11,9 @@
  * not accepted.
  */
 
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+
 const enc = new TextEncoder();
 
 export const SIGV4_ALGORITHM = "AWS4-HMAC-SHA256";
@@ -157,6 +160,17 @@ export type VerifyResult = { ok: true } | { ok: false; reason: string };
 /** Query parameters that mark a presigned (query-string) SigV4 request, which we do not accept. */
 export const PRESIGN_PARAMS = ["X-Amz-Algorithm", "X-Amz-Credential", "X-Amz-Signature", "X-Amz-SignedHeaders", "X-Amz-Date", "X-Amz-Security-Token"];
 
+type VerifyInput = {
+  method: string;
+  url: URL;
+  headers: Headers;
+  body: Uint8Array;
+  parsed: ParsedAuthorization;
+  secret: string;
+  expectedService: string;
+  now?: number;
+};
+
 /**
  * Verify a SigV4-signed request against a known secret. `body` is the exact request bytes. The caller has already
  * looked up the secret for `parsed.accessKeyId`.
@@ -166,16 +180,7 @@ export const PRESIGN_PARAMS = ["X-Amz-Algorithm", "X-Amz-Credential", "X-Amz-Sig
  * refused, so one signature can never cover two bodies. camelRun access keys have no session token, so a request
  * carrying `x-amz-security-token` is refused.
  */
-export async function verifySigV4(input: {
-  method: string;
-  url: URL;
-  headers: Headers;
-  body: Uint8Array;
-  parsed: ParsedAuthorization;
-  secret: string;
-  expectedService: string;
-  now?: number;
-}): Promise<VerifyResult> {
+export const verifySigV4Effect = Effect.fn("AgentCore.verifySigV4")(function*(input: VerifyInput): Effect.fn.Return<VerifyResult> {
   const { parsed, headers } = input;
   if (parsed.service !== input.expectedService) return { ok: false, reason: `Credential scope service must be ${input.expectedService}` };
   for (const p of PRESIGN_PARAMS) {
@@ -187,11 +192,11 @@ export async function verifySigV4(input: {
   const ts = parseAmzDate(amzDate);
   if (!Number.isFinite(ts)) return { ok: false, reason: "Malformed X-Amz-Date" };
   if (amzDate.slice(0, 8) !== parsed.date) return { ok: false, reason: "Credential scope date does not match X-Amz-Date" };
-  const now = input.now ?? Date.now();
+  const now = input.now ?? (yield* Clock.currentTimeMillis);
   if (Math.abs(now - ts) > MAX_SKEW_MS) return { ok: false, reason: "Signature expired: request time is more than 15 minutes from server time" };
   if (!parsed.signedHeaders.includes("x-amz-date") || !parsed.signedHeaders.includes("host")) return { ok: false, reason: "Host and X-Amz-Date must be signed" };
 
-  const bodyHash = await sha256Hex(input.body);
+  const bodyHash = yield* Effect.promise(() => sha256Hex(input.body));
   const declared = headers.get("x-amz-content-sha256");
   if (declared !== null) {
     if (declared === "UNSIGNED-PAYLOAD") return { ok: false, reason: "UNSIGNED-PAYLOAD is not accepted" };
@@ -216,9 +221,15 @@ export async function verifySigV4(input: {
     bodyHash,
   ].join("\n");
   const scope = `${parsed.date}/${parsed.region}/${parsed.service}/aws4_request`;
-  const key = await signingKey(input.secret, parsed.date, parsed.region, parsed.service);
-  const expected = hex(await hmac(key, await stringToSign(amzDate, scope, canonicalRequest)));
+  const expected = yield* Effect.promise(async () => {
+    const key = await signingKey(input.secret, parsed.date, parsed.region, parsed.service);
+    return hex(await hmac(key, await stringToSign(amzDate, scope, canonicalRequest)));
+  });
   return timingSafeEqualHex(expected, parsed.signature) ? { ok: true } : { ok: false, reason: "The request signature we calculated does not match the signature you provided" };
+});
+
+export function verifySigV4(input: VerifyInput): Promise<VerifyResult> {
+  return Effect.runPromise(verifySigV4Effect(input));
 }
 
 /** Constant-time comparison of two strings (no content-dependent early exit). */
@@ -234,8 +245,7 @@ export interface AwsCredentials {
   sessionToken?: string;
 }
 
-/** Sign an outbound request (importer). Returns the headers to send, including Authorization. */
-export async function signSigV4(input: {
+type SignInput = {
   method: string;
   url: URL;
   headers?: Record<string, string>;
@@ -244,12 +254,15 @@ export async function signSigV4(input: {
   region: string;
   service: string;
   now?: Date;
-}): Promise<Record<string, string>> {
-  const now = input.now ?? new Date();
+};
+
+/** Sign an outbound request (importer). Returns the headers to send, including Authorization. */
+export const signSigV4Effect = Effect.fn("AgentCore.signSigV4")(function*(input: SignInput) {
+  const now = input.now ?? new Date(yield* Clock.currentTimeMillis);
   const amzDate = now.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
   const date = amzDate.slice(0, 8);
   const body = input.body ?? "";
-  const bodyHash = await sha256Hex(body);
+  const bodyHash = yield* Effect.promise(() => sha256Hex(body));
   const headers: Record<string, string> = {};
   for (const [k, v] of Object.entries(input.headers ?? {})) headers[k.toLowerCase()] = v;
   headers.host = input.url.host;
@@ -266,9 +279,15 @@ export async function signSigV4(input: {
     bodyHash,
   ].join("\n");
   const scope = `${date}/${input.region}/${input.service}/aws4_request`;
-  const key = await signingKey(input.credentials.secretAccessKey, date, input.region, input.service);
-  const signature = hex(await hmac(key, await stringToSign(amzDate, scope, canonicalRequest)));
+  const signature = yield* Effect.promise(async () => {
+    const key = await signingKey(input.credentials.secretAccessKey, date, input.region, input.service);
+    return hex(await hmac(key, await stringToSign(amzDate, scope, canonicalRequest)));
+  });
   headers.authorization = `${SIGV4_ALGORITHM} Credential=${input.credentials.accessKeyId}/${scope}, SignedHeaders=${names.join(";")}, Signature=${signature}`;
   delete headers.host; // fetch sets Host itself
   return headers;
+});
+
+export function signSigV4(input: SignInput): Promise<Record<string, string>> {
+  return Effect.runPromise(signSigV4Effect(input));
 }

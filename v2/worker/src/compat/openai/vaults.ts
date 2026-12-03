@@ -12,29 +12,31 @@
  * 400 asking for `credential_id`. The credential becomes the server's `Authorization: Bearer …` on the session's
  * camelRun agent, replacing a `transport.authorization` the tool may also carry.
  */
-import type { Context, Hono } from "hono";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import { HttpServerResponse } from "effect/http";
 import { randomId } from "../../crypto.ts";
-import type { Env, McpServerSpec } from "../../types.ts";
+import type { McpServerSpec } from "../../types.ts";
 import {
   bearerHeaders,
   bindingFingerprint,
   bindSessionCredentials,
-  createCredential,
-  deleteCredential,
-  deleteVault,
-  getCredential,
-  getVault,
-  listCredentials,
-  listVaults,
+  createCredentialEffect,
+  deleteCredentialEffect,
+  deleteVaultEffect,
+  getCredentialEffect,
+  getVaultEffect,
+  listCredentialsEffect,
+  listVaultsEffect,
   MAX_SESSION_VAULTS,
   parseBearerToken,
   parseExpiresAt,
   parseMcpServerUrl,
   parseOAuthCreate,
   renderRefresh,
-  putVault,
+  putVaultEffect,
   resolveSessionVaults,
-  updateCredential,
+  updateCredentialEffect,
   vaultOAuthRefs,
   type CredentialRecord,
   type OAuthPatch,
@@ -43,9 +45,7 @@ import {
 } from "../vaults.ts";
 import { invalid, notFound, OpenAICompatError, unsupported } from "./errors.ts";
 import { nowSec, normalizeMetadata, type AgentConfigShape, type Json, type McpSecrets } from "./mapping.ts";
-import type { Ctx } from "./routes.ts";
-
-type C = Context<{ Bindings: Env }>;
+import type { Ctx, OpenAIRequest, OpenAIRoute } from "./routes.ts";
 
 export function vaultScope(ctx: Ctx): VaultScope {
   return {
@@ -147,13 +147,13 @@ function vaultName(raw: unknown, param: string, required: boolean): string | nul
   return name;
 }
 
-function listParams(c: C): { after: string | null; limit: number; order: "asc" | "desc"; statuses: Set<string>; metadata: Record<string, string> } {
-  const rawLimit = c.req.query("limit");
-  const limit = rawLimit === undefined ? 20 : Number(rawLimit);
+function listParams(c: OpenAIRequest): { after: string | null; limit: number; order: "asc" | "desc"; statuses: Set<string>; metadata: Record<string, string> } {
+  const rawLimit = c.url.searchParams.get("limit");
+  const limit = rawLimit === null ? 20 : Number(rawLimit);
   if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw invalid("`limit` must be an integer from 1 to 100.", "limit");
-  const order = c.req.query("order") ?? "desc";
+  const order = c.url.searchParams.get("order") ?? "desc";
   if (order !== "asc" && order !== "desc") throw invalid("`order` must be asc or desc.", "order");
-  const url = new URL(c.req.url);
+  const url = c.url;
   const statuses = new Set([...url.searchParams.getAll("status"), ...url.searchParams.getAll("status[]")]);
   for (const s of statuses) if (s !== "active" && s !== "archived") throw invalid("`status` must be active or archived.", "status");
   const metadata: Record<string, string> = {};
@@ -161,7 +161,7 @@ function listParams(c: C): { after: string | null; limit: number; order: "asc" |
     const m = /^metadata\[(.{1,64})\]$/.exec(k);
     if (m) metadata[m[1]!] = v;
   }
-  return { after: c.req.query("after") || null, limit, order, statuses, metadata };
+  return { after: url.searchParams.get("after") || null, limit, order, statuses, metadata };
 }
 
 function matches(item: { archived_at: number | null; metadata: Record<string, string> }, q: ReturnType<typeof listParams>): boolean {
@@ -174,15 +174,15 @@ function listOf(data: Json[], hasMore: boolean): Json {
 }
 
 /** Reads pages until `limit` items pass `keep` (filters apply after the read). */
-async function filteredPage<T extends { id: string }>(
-  read: (afterId: string | null, limit: number) => Promise<{ items: T[]; next: string | null }>,
+const filteredPage = Effect.fn("OpenAIVault.filteredPage")(function*<T extends { id: string }, E>(
+  read: (afterId: string | null, limit: number) => Effect.Effect<{ items: T[]; next: string | null }, E>,
   q: ReturnType<typeof listParams>,
   keep: (item: T) => boolean,
-): Promise<{ items: T[]; hasMore: boolean }> {
+) {
   const out: T[] = [];
   let after = q.after;
   for (let i = 0; i < 20; i++) {
-    const page = await read(after, 100);
+    const page = yield* read(after, 100);
     for (const item of page.items) {
       if (!keep(item)) continue;
       if (out.length === q.limit) return { items: out, hasMore: true };
@@ -192,30 +192,29 @@ async function filteredPage<T extends { id: string }>(
     after = page.items.at(-1)!.id;
   }
   return { items: out, hasMore: false };
-}
+});
 
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 export function registerVaultRoutes(
-  app: Hono<{ Bindings: Env }>,
-  h: (fn: (ctx: Ctx, c: C) => Promise<Response>) => (c: C) => Promise<Response>,
-  readBody: (c: C) => Promise<Json>,
+  route: OpenAIRoute,
+  readBody: (c: OpenAIRequest) => Effect.Effect<Json, unknown>,
 ): void {
-  const json = (data: unknown) => Response.json(data);
-  const vid = (c: C) => {
-    const id = c.req.param("id") ?? "";
+  const json = HttpServerResponse.jsonUnsafe;
+  const vid = (c: OpenAIRequest) => {
+    const id = c.params.id ?? "";
     if (!ID_RE.test(id)) throw notFound("vault", id);
     return id;
   };
-  const cid = (c: C) => {
-    const id = c.req.param("cid") ?? "";
+  const cid = (c: OpenAIRequest) => {
+    const id = c.params.cid ?? "";
     if (!ID_RE.test(id)) throw notFound("credential", id);
     return id;
   };
 
-  app.post("/vaults", h(async (ctx, c) => {
-    const body = await readBody(c);
-    const now = Date.now();
+  route("POST", "/vaults", Effect.fn("OpenAIVault.create")(function*(ctx: Ctx, c: OpenAIRequest) {
+    const body = yield* readBody(c);
+    const now = yield* Clock.currentTimeMillis;
     const vault: VaultRecord = {
       id: randomId("vault", 12),
       name: vaultName(body.name, "name", false) ?? null,
@@ -224,45 +223,47 @@ export function registerVaultRoutes(
       updated_at: now,
       archived_at: null,
     };
-    await putVault(vaultScope(ctx), vault);
+    yield* putVaultEffect(vaultScope(ctx), vault);
     return json(renderVault(vault));
   }));
-  app.get("/vaults", h(async (ctx, c) => {
+  route("GET", "/vaults", Effect.fn("OpenAIVault.list")(function*(ctx: Ctx, c: OpenAIRequest) {
     const q = listParams(c);
     const s = vaultScope(ctx);
-    const page = await filteredPage(
-      async (afterId, limit) => {
-        const p = await listVaults(s, { afterId, limit, order: q.order });
-        return { items: p.vaults, next: p.next };
-      },
+    const page = yield* filteredPage(
+      (afterId, limit) => listVaultsEffect(s, { afterId, limit, order: q.order }).pipe(
+        Effect.map((page) => ({ items: page.vaults, next: page.next })),
+      ),
       q,
       (v) => matches(v, q),
     );
     return json(listOf(page.items.map(renderVault), page.hasMore));
   }));
-  app.get("/vaults/:id", h(async (ctx, c) => json(renderVault(await getVault(vaultScope(ctx), vid(c))))));
-  app.post("/vaults/:id", h(async (ctx, c) => {
+  route("GET", "/vaults/:id", Effect.fn("OpenAIVault.get")(function*(ctx: Ctx, c: OpenAIRequest) {
+    const vault = yield* getVaultEffect(vaultScope(ctx), vid(c));
+    return json(renderVault(vault));
+  }));
+  route("POST", "/vaults/:id", Effect.fn("OpenAIVault.update")(function*(ctx: Ctx, c: OpenAIRequest) {
     const s = vaultScope(ctx);
-    const vault = await getVault(s, vid(c));
-    const body = await readBody(c);
-    const next: VaultRecord = { ...vault, updated_at: Date.now() };
+    const vault = yield* getVaultEffect(s, vid(c));
+    const body = yield* readBody(c);
+    const next: VaultRecord = { ...vault, updated_at: yield* Clock.currentTimeMillis };
     const name = vaultName(body.name, "name", false);
     if (name !== undefined) next.name = name;
     if (body.metadata !== undefined) next.metadata = normalizeMetadata(body.metadata);
-    await putVault(s, next);
+    yield* putVaultEffect(s, next);
     return json(renderVault(next));
   }));
-  app.delete("/vaults/:id", h(async (ctx, c) => {
+  route("DELETE", "/vaults/:id", Effect.fn("OpenAIVault.delete")(function*(ctx: Ctx, c: OpenAIRequest) {
     const s = vaultScope(ctx);
-    const vault = await getVault(s, vid(c));
-    await deleteVault(s, vault);
+    const vault = yield* getVaultEffect(s, vid(c));
+    yield* deleteVaultEffect(s, vault);
     return json({ id: vault.id, deleted: true, object: "vault.deleted" });
   }));
 
-  app.post("/vaults/:id/credentials", h(async (ctx, c) => {
+  route("POST", "/vaults/:id/credentials", Effect.fn("OpenAIVault.createCredential")(function*(ctx: Ctx, c: OpenAIRequest) {
     const s = vaultScope(ctx);
-    const vault = await getVault(s, vid(c));
-    const body = await readBody(c);
+    const vault = yield* getVaultEffect(s, vid(c));
+    const body = yield* readBody(c);
     const auth = body.auth as Json | undefined;
     if (!auth || typeof auth !== "object" || Array.isArray(auth)) throw invalid("`auth` is required.", "auth");
     if (auth.type !== "static_bearer" && auth.type !== "mcp_oauth") refuseAuthType(auth.type);
@@ -273,29 +274,31 @@ export function registerVaultRoutes(
       url: parseMcpServerUrl(s, auth.mcp_server_url, "auth.mcp_server_url"),
     };
     const cred = auth.type === "mcp_oauth"
-      ? await createCredential(s, vault, { ...common, oauth: parseOAuthCreate(s, auth, { futureExpiry: false }) })
-      : await createCredential(s, vault, { ...common, token: parseBearerToken(s, auth.token, "auth.token") });
+      ? yield* createCredentialEffect(s, vault, { ...common, oauth: parseOAuthCreate(s, auth, { futureExpiry: false }) })
+      : yield* createCredentialEffect(s, vault, { ...common, token: parseBearerToken(s, auth.token, "auth.token") });
     return json(renderCredential(cred));
   }));
-  app.get("/vaults/:id/credentials", h(async (ctx, c) => {
+  route("GET", "/vaults/:id/credentials", Effect.fn("OpenAIVault.listCredentials")(function*(ctx: Ctx, c: OpenAIRequest) {
     const s = vaultScope(ctx);
-    const vault = await getVault(s, vid(c));
+    const vault = yield* getVaultEffect(s, vid(c));
     const q = listParams(c);
-    const page = await filteredPage(
-      async (afterId, limit) => {
-        const p = await listCredentials(s, vault.id, { afterId, limit, order: q.order });
-        return { items: p.credentials, next: p.next };
-      },
+    const page = yield* filteredPage(
+      (afterId, limit) => listCredentialsEffect(s, vault.id, { afterId, limit, order: q.order }).pipe(
+        Effect.map((page) => ({ items: page.credentials, next: page.next })),
+      ),
       q,
       (cr) => matches(cr, q),
     );
     return json(listOf(page.items.map(renderCredential), page.hasMore));
   }));
-  app.get("/vaults/:id/credentials/:cid", h(async (ctx, c) => json(renderCredential(await getCredential(vaultScope(ctx), vid(c), cid(c))))));
-  app.post("/vaults/:id/credentials/:cid", h(async (ctx, c) => {
+  route("GET", "/vaults/:id/credentials/:cid", Effect.fn("OpenAIVault.getCredential")(function*(ctx: Ctx, c: OpenAIRequest) {
+    const credential = yield* getCredentialEffect(vaultScope(ctx), vid(c), cid(c));
+    return json(renderCredential(credential));
+  }));
+  route("POST", "/vaults/:id/credentials/:cid", Effect.fn("OpenAIVault.updateCredential")(function*(ctx: Ctx, c: OpenAIRequest) {
     const s = vaultScope(ctx);
-    const cred = await getCredential(s, vid(c), cid(c));
-    const body = await readBody(c);
+    const cred = yield* getCredentialEffect(s, vid(c), cid(c));
+    const body = yield* readBody(c);
     const patch: { token?: string; oauth?: OAuthPatch; metadata?: Record<string, string> } = {};
     if (body.auth !== undefined && body.auth !== null) {
       const auth = body.auth as Json;
@@ -308,12 +311,12 @@ export function registerVaultRoutes(
       else patch.token = parseBearerToken(s, auth.token, "auth.token");
     }
     if (body.metadata !== undefined) patch.metadata = normalizeMetadata(body.metadata);
-    return json(renderCredential(await updateCredential(s, cred, patch)));
+    return json(renderCredential(yield* updateCredentialEffect(s, cred, patch)));
   }));
-  app.delete("/vaults/:id/credentials/:cid", h(async (ctx, c) => {
+  route("DELETE", "/vaults/:id/credentials/:cid", Effect.fn("OpenAIVault.deleteCredential")(function*(ctx: Ctx, c: OpenAIRequest) {
     const s = vaultScope(ctx);
-    const cred = await getCredential(s, vid(c), cid(c));
-    await deleteCredential(s, cred);
+    const cred = yield* getCredentialEffect(s, vid(c), cid(c));
+    yield* deleteCredentialEffect(s, cred);
     return json({ id: cred.id, deleted: true, object: "vault.credential.deleted" });
   }));
 }
