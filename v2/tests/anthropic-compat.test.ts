@@ -1133,10 +1133,14 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
       assert.equal(body.error.type, "invalid_request_error");
       return body.error.message;
     };
-    // Packages install as the sandbox user: apt only for packages the image has, gem needs Ruby (not in the image), and
+    // apt takes Debian package names (optionally =version) and nothing else, gem needs Ruby (not in the image), and
     // limited networking needs allow_package_managers, as at Anthropic.
-    assert.match(await bad({ type: "cloud", packages: { apt: ["git", "libpq-dev"] } }), /config\.packages\.apt.*libpq-dev.*does not install system packages/);
-    assert.doesNotMatch(await bad({ type: "cloud", packages: { apt: ["git", "libpq-dev"] } }), /\(git,/);
+    assert.match(await bad({ type: "cloud", packages: { apt: ["git", "libpq-dev:amd64"] } }), /config\.packages\.system.*libpq-dev:amd64.*not a Debian package/);
+    assert.match(await bad({ type: "cloud", packages: { apt: ["https://evil.example/x.deb"] } }), /not a Debian package/);
+    assert.match(
+      await bad({ type: "cloud", networking: { type: "limited", allowed_hosts: [] }, packages: { apt: ["units"] } }),
+      /allow_package_managers: true/,
+    );
     assert.match(await bad({ type: "cloud", packages: { gem: ["rails"] } }), /no Ruby/);
     assert.match(await bad({ type: "cloud", packages: { pip: ["--index-url=https://evil.example"] } }), /not a package name/);
     assert.match(
@@ -1145,9 +1149,11 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     );
     const withPackages = await client.beta.environments.create({
       name: "pkgs",
-      config: { type: "cloud", networking: { type: "limited", allowed_hosts: [], allow_package_managers: true }, packages: { pip: ["requests"], npm: ["typescript"], apt: ["git"] } },
+      config: { type: "cloud", networking: { type: "limited", allowed_hosts: [], allow_package_managers: true }, packages: { pip: ["requests"], npm: ["typescript"], apt: ["git", "units=2.24-1"] } },
     });
-    assert.deepEqual((withPackages.config as { packages?: unknown }).packages, { apt: ["git"], cargo: [], gem: [], go: [], npm: ["typescript"], pip: ["requests"], type: "packages" });
+    assert.deepEqual((withPackages.config as { packages?: unknown }).packages, { apt: ["git", "units=2.24-1"], cargo: [], gem: [], go: [], npm: ["typescript"], pip: ["requests"], type: "packages" });
+    // The environment is returned in Anthropic's shape only: nothing of camelRun's build in it.
+    assert.doesNotMatch(JSON.stringify(await client.beta.environments.retrieve(withPackages.id)), /snapshot|debian|pins/i);
     // This test worker's camelfs backend has no container snapshots: a session on it is refused, never run without them.
     await assert.rejects(
       client.beta.sessions.create({ agent: agent.id, environment_id: withPackages.id }),
@@ -1159,7 +1165,7 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     const upd = await fetch(`${workerUrl}/anthropic/v1/environments/${narrow.id}`, {
       method: "POST",
       headers: { "x-api-key": tenantKey, "content-type": "application/json" },
-      body: JSON.stringify({ config: { type: "cloud", packages: { apt: ["libpq-dev"] } } }),
+      body: JSON.stringify({ config: { type: "cloud", packages: { apt: ["libpq-dev:amd64"] } } }),
     });
     assert.equal(upd.status, 400);
 

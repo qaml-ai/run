@@ -381,15 +381,21 @@ packages it needs without installing them on every run. The environment is built
 and every VM of the agent boots from a snapshot of it. Agents of the account with the same environment and network
 policy share the build.
 
-- Every step runs as the sandbox user (uid 1000), never as root, into `/opt/camelrun/env`, which is on every
+- `packages.system` installs Debian packages (`"units"`, or pinned `"units=2.24-1"`) from Debian trixie's signed
+  archive on the Debian CDN (`deb.debian.org`). The exact versions the first build installed are recorded with the
+  environment (`systemPackages` in its status) and pinned on every rebuild. apt runs as root at build time only, first, in a build container that reaches only the Debian mirror;
+  setuid bits the packages add are stripped, and every command still runs as uid 1000. Packages the image already has
+  (`git`, `curl`, `jq`, `python3`, ...) need no install. A package Debian does not have fails the build with
+  `environment_package_not_found`.
+- Every other step runs as the sandbox user (uid 1000), never as root, into `/opt/camelrun/env`, which is on every
   command's `PATH`: `pip` into a virtualenv, `npm install -g` under the prefix, `cargo install`, `go install`
-  (camelRun fetches rustup or the Go toolchain when the image has none). There is no `apt`: system packages need
-  root, and `gem` is refused (the image has no Ruby).
+  (camelRun fetches rustup or the Go toolchain when the image has none). `gem` is refused (the image has no Ruby).
 - `setup` commands (strings, or `{ command, cwd? }`) run in order with `bash -e`; a nonzero exit fails the build. They
   run in a scratch `/workspace` that holds `files` (`{ path, data }`, base64) and is not kept.
 - `env` (not secret) is set for the build and for every command. `PATH`, `HOME`, `CAMELFS_*` and the layout's own
   variables are refused.
-- Under a limited `network`, packages need `packageManagers: true` (the build runs under the agent's policy).
+- Under a limited `network`, pip, npm, cargo and go packages need `packageManagers: true` (those steps run under the
+  agent's policy).
 
 Saving the agent starts the build and answers `sandboxStatus`; `GET /v2/agents/:idOrKey` reports it too:
 `{ envKey, state: "pending" | "ready" | "failed", error?: { code, message, logTail }, snapshotBytes?, buildMs? }`. A

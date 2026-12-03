@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   assertEnvironmentNetwork,
-  assertSystemPackagesInImage,
+  confirmedHolder,
+  DEBIAN_MIRROR_HOSTS,
   normalizeSandboxEnvironment,
+  validDebianPackage,
   sandboxEnvKey,
 } from "../worker/src/lib/sandbox-env.ts";
-import { assertSandboxPolicyConfirmed, sandboxPolicyKey, sandboxPolicyKeys } from "../worker/src/lib/sandbox-policy.ts";
+import { assertSandboxPolicyConfirmed, requiredSandboxPolicyVersion, SANDBOX_POLICY_VERSION, sandboxPolicyKey, sandboxPolicyKeys } from "../worker/src/lib/sandbox-policy.ts";
 import { ApiError } from "../worker/src/types.ts";
 
 /**
@@ -38,7 +40,7 @@ describe("normalizeSandboxEnvironment", () => {
     );
   });
   it("refuses what camelRun cannot install, naming the field", () => {
-    bad(() => normalizeSandboxEnvironment({ packages: { apt: ["libpq-dev"] } }), /packages\.apt.*no system packages/);
+    bad(() => normalizeSandboxEnvironment({ packages: { apt: ["libpq-dev"] } }), /packages\.apt.*packages\.system/);
     bad(() => normalizeSandboxEnvironment({ packages: { gem: ["rails"] } }), /no Ruby/);
     bad(() => normalizeSandboxEnvironment({ packages: { brew: ["x"] } }), /not a package manager/);
     bad(() => normalizeSandboxEnvironment({ packages: { pip: ["--extra-index-url=https://evil"] } }), /not a package name/);
@@ -50,9 +52,38 @@ describe("normalizeSandboxEnvironment", () => {
     bad(() => normalizeSandboxEnvironment({ files: [{ path: "../x", data: "" }] }), /inside \/workspace/);
     bad(() => normalizeSandboxEnvironment({ image: "custom" }), /not a sandbox field/);
   });
-  it("accepts system packages only when the image already has every one", () => {
-    assertSystemPackagesInImage(["git", "curl", "build-essential"], "packages.system");
-    bad(() => assertSystemPackagesInImage(["git", "ffmpeg"], "packages.system"), /\(ffmpeg\).*default image already has: .*git/);
+  it("takes Debian system packages from the Debian CDN, and drops the ones the image has", () => {
+    assert.deepEqual(normalizeSandboxEnvironment({ packages: { system: ["units", "git", "graphviz=2.42.4-3", "units"] } }), {
+      packages: { system: ["units", "graphviz=2.42.4-3"] },
+    });
+    assert.deepEqual(DEBIAN_MIRROR_HOSTS, ["deb.debian.org"]);
+    // Only image packages: nothing to install, no environment.
+    assert.equal(normalizeSandboxEnvironment({ packages: { system: ["git", "curl"] } }), null);
+    // There is no timestamp to give: the exact versions a build installed are recorded by its builder and pinned.
+    bad(() => normalizeSandboxEnvironment({ packages: { system: ["units"] }, debianSnapshot: "20260301T000000Z" }), /not a sandbox field/);
+    // A pinned version of an image package installs (it may differ from the image's).
+    assert.deepEqual(normalizeSandboxEnvironment({ packages: { system: ["git=1:2.47.2-0.2"] } })?.packages, { system: ["git=1:2.47.2-0.2"] });
+    for (const p of ["Units", "units:amd64", "units/trixie", "units*", "-units", "units=", "units=latest", "https://evil/x.deb", "./x.deb", "u"]) {
+      assert.equal(validDebianPackage(p), false, p);
+      bad(() => normalizeSandboxEnvironment({ packages: { system: [p] } }), /packages\.system.*not a Debian package/);
+    }
+    bad(() => normalizeSandboxEnvironment({ packages: { system: Array.from({ length: 501 }, (_, i) => `p${i}x`) } }), /at most 500/);
+  });
+  it("needs no package-manager hosts for system packages: their build reaches only the Debian mirror", () => {
+    assertEnvironmentNetwork(normalizeSandboxEnvironment({ packages: { system: ["units"] } }), { allowedHosts: [] });
+  });
+  it("stores system packages only in an agent object that confirms them (policy 6)", () => {
+    assert.equal(SANDBOX_POLICY_VERSION, 6);
+    assert.equal(requiredSandboxPolicyVersion(null, normalizeSandboxEnvironment({ packages: { system: ["units"] } })), 6);
+    assert.equal(requiredSandboxPolicyVersion(null, normalizeSandboxEnvironment({ packages: { pip: ["x"] } })), 2);
+  });
+  it("refuses a builder on code from before system packages", () => {
+    const spec = normalizeSandboxEnvironment({ packages: { system: ["units"] } })!;
+    const status = { envKey: "env-0123456789abcdef0123456789abcdef", state: "ready" as const, updatedAt: 1 };
+    assert.throws(() => confirmedHolder(spec, status), (err: unknown) => err instanceof ApiError && err.status === 503 && err.code === "sandbox_policy_unconfirmed");
+    assert.equal(confirmedHolder(spec, { ...status, envProtocol: 2 }).state, "ready");
+    // An environment without system packages does not need it.
+    assert.equal(confirmedHolder({ packages: { pip: ["x"] } }, status).state, "ready");
   });
   it("needs the package-manager hosts under a limited network, as Managed Agents needs allow_package_managers", () => {
     const env = normalizeSandboxEnvironment({ packages: { pip: ["requests"] } });
@@ -93,5 +124,24 @@ describe("the environment is part of the confirmed sandbox policy", () => {
     assert.equal(sandboxPolicyKey(sandboxPolicyKeys(null, null)), "");
     assert.notEqual(sandboxPolicyKey(sandboxPolicyKeys(null, null, "env-a")), sandboxPolicyKey(sandboxPolicyKeys(null, null, "env-b")));
     assert.equal(sandboxPolicyKey(sandboxPolicyKeys({ allowedHosts: ["example.com"] }, null)), "limited:example.com|");
+  });
+});
+
+describe("the OpenAI facade's system packages", async () => {
+  const { environmentInfo, environmentSandbox, normalizeHostedEnvironment } = await import("../worker/src/compat/openai/mapping.ts");
+  it("builds the system packages the image lacks and reports a named build failure", () => {
+    const env = normalizeHostedEnvironment({ type: "openai_hosted", packages: { system: ["units", "git"] } }, "env_test", "environment");
+    assert.deepEqual(environmentSandbox(env), { packages: { system: ["units"] } });
+    const failed = environmentInfo(env, {
+      envKey: "env-0123456789abcdef0123456789abcdef",
+      state: "failed",
+      updatedAt: 1,
+      error: { code: "environment_package_not_found", message: "not in Debian trixie (https://deb.debian.org): Unable to locate package nosuch" },
+    });
+    assert.equal(failed.status, "failed");
+    assert.deepEqual((failed.last_error as { code: string }).code, "environment_package_not_found");
+    // Only image packages: nothing to build, ready at once.
+    const imageOnly = normalizeHostedEnvironment({ type: "openai_hosted", packages: { system: ["git"] } }, "env_t2", "environment");
+    assert.equal(environmentInfo(imageOnly).status, "ready");
   });
 });

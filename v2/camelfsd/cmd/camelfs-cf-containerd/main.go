@@ -399,7 +399,7 @@ type daemonServer struct {
 
 func newDaemonServer(rootDir string) *daemonServer {
 	return &daemonServer{
-		env:      envBuilder{paths: defaultEnvPaths},
+		env:      envBuilder{paths: defaultEnvPaths, sys: defaultSystemPaths, egressCA: defaultEgressCAPaths},
 		rootDir:  rootDir,
 		sessions: make(map[string]*vmSession),
 		mounting: make(map[string]struct{}),

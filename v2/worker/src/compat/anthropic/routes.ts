@@ -125,7 +125,7 @@ import {
 } from "./multiagent.ts";
 import * as memory from "./memory.ts";
 import { bindingOf, prefixBinding, registerVaultRoutes, sessionVaultIds, vaultBindingChanged, withVaultCredentials, type SessionVaults } from "./vaults.ts";
-import { assertSystemPackagesInImage, normalizeSandboxEnvironment, type SandboxEnvironment } from "../../lib/sandbox-env.ts";
+import { normalizeSandboxEnvironment, type SandboxEnvironment } from "../../lib/sandbox-env.ts";
 
 export type InternalFetch = (req: Request, env: Env, ctx: ExecutionContext) => Response | Promise<Response>;
 
@@ -813,22 +813,21 @@ function normalizeEnvConfig(raw: unknown): Json {
   if (cfg.type !== "cloud") throw invalid("config.type must be 'cloud'");
   const networking = normalizeNetworking(cfg.networking);
   const packages = recordedPackages(cfg.packages);
-  // Validated as camelRun builds them (pip, npm, cargo, go; gem needs Ruby, which the image lacks); apt only for
-  // packages the image already has (camelRun never runs apt: it needs root).
+  // Validated as camelRun builds them (apt from Debian's signed archive; pip, npm, cargo, go; gem needs Ruby, which
+  // the image lacks).
   environmentSandbox({ packages, networking });
   return { networking, packages, type: "cloud" };
 }
 
 /**
- * The camelRun sandbox environment of an environment's `packages` (null: none). Its packages install once, as the
- * sandbox user, and every session's VM boots from the snapshot. Under `limited` networking the install needs
- * `allow_package_managers`, as at Anthropic.
+ * The camelRun sandbox environment of an environment's `packages` (null: none). Its packages install once (apt as
+ * root in a build container that reaches only the Debian mirror, the others as the sandbox user), and every session's
+ * VM boots from the snapshot. Under `limited` networking packages need `allow_package_managers`, as at Anthropic.
  */
 function environmentSandbox(cfg: Json): SandboxEnvironment | null {
   const packages = recordedPackages(cfg.packages);
-  if (packages.apt.length > 0) assertSystemPackagesInImage(packages.apt, "config.packages.apt");
   const sandbox = normalizeSandboxEnvironment({
-    packages: { pip: packages.pip, npm: packages.npm, cargo: packages.cargo, go: packages.go, gem: packages.gem },
+    packages: { system: packages.apt, pip: packages.pip, npm: packages.npm, cargo: packages.cargo, go: packages.go, gem: packages.gem },
   }, "config");
   const net = (cfg.networking ?? {}) as Json;
   if (sandbox && net.type === "limited" && !net.allow_package_managers) {

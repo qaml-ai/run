@@ -136,6 +136,25 @@ func TestInstallEgressCA(t *testing.T) {
 	if !bytes.HasPrefix(bundle, []byte("existing\n\n")) || !bytes.HasSuffix(bundle, ca) {
 		t.Fatalf("bundle: %q", bundle)
 	}
+	// The system packages' build removes it again before its snapshot.
+	if err := removeEgressCA(p); err != nil {
+		t.Fatal(err)
+	}
+	bundle, _ = os.ReadFile(p.Bundle)
+	if bytes.Contains(bundle, bytes.TrimSpace(ca)) || !bytes.HasPrefix(bundle, []byte("existing\n")) {
+		t.Fatalf("bundle after removal: %q", bundle)
+	}
+	for _, name := range []string{p.Install, filepath.Join(p.CertsDir, egressCALinkName), filepath.Join(p.CertsDir, fmt.Sprintf("%08x.1", hash))} {
+		if _, err := os.Lstat(name); !os.IsNotExist(err) {
+			t.Fatalf("%s is still there", name)
+		}
+	}
+	if target, _ := os.Readlink(filepath.Join(p.CertsDir, fmt.Sprintf("%08x.0", hash))); target != "other.pem" {
+		t.Fatal("another certificate's hash link was removed")
+	}
+	if err := removeEgressCA(p); err != nil {
+		t.Fatalf("a second removal: %v", err)
+	}
 }
 
 func TestProbeCommands(t *testing.T) {

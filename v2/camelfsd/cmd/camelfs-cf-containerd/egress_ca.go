@@ -271,3 +271,38 @@ func derTLV(tag byte, content []byte) []byte {
 	}
 	return append(hdr, content...)
 }
+
+// removeEgressCA undoes installEgressCA (no-op when it never ran): the system packages' build container trusts the
+// interception CA to reach the Debian mirror, and its snapshot must not carry that trust into VMs that boot from it
+// under another network policy (a limited VM's readiness probe installs it again).
+func removeEgressCA(p egressCAPaths) error {
+	raw, err := os.ReadFile(p.Install)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read installed CA: %w", err)
+	}
+	cert := bytes.TrimSpace(raw)
+	entries, _ := os.ReadDir(p.CertsDir)
+	for _, e := range entries {
+		name := filepath.Join(p.CertsDir, e.Name())
+		if cur, err := os.Readlink(name); err == nil && (cur == egressCALinkName || cur == filepath.Join(p.CertsDir, egressCALinkName) || cur == p.Install) {
+			_ = os.Remove(name)
+		}
+	}
+	if bundle, err := os.ReadFile(p.Bundle); err == nil && len(cert) > 0 && bytes.Contains(bundle, cert) {
+		next := bytes.ReplaceAll(bundle, append([]byte("\n"), cert...), nil)
+		next = bytes.ReplaceAll(next, cert, nil)
+		if err := writeFileAtomic(p.Bundle, next, 0o644); err != nil {
+			return fmt.Errorf("rewrite CA bundle: %w", err)
+		}
+	}
+	if err := os.Remove(p.Install); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("remove installed CA: %w", err)
+	}
+	if got, err := os.ReadFile(p.Bundle); err == nil && len(cert) > 0 && bytes.Contains(got, cert) {
+		return fmt.Errorf("CA bundle %s still holds the platform CA", p.Bundle)
+	}
+	return nil
+}

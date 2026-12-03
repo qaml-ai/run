@@ -166,7 +166,8 @@ fallback the FUSE server refuses the writes itself (`EROFS`). A policy that cann
 - The mount response carries `"access": { "readOnly"?, "readOnlyPaths"? }`, the policy it applied. The Worker refuses
   a restricted mount whose response does not echo the same policy (`503 sandbox_policy_unconfirmed`), so an older
   image can never mount a read-only workspace writable.
-- The daemon reports `X-Camelfs-Daemon-Protocol: 5` (4: read-only workspaces; 5: environments, below). The Worker
+- The daemon reports `X-Camelfs-Daemon-Protocol: 8` (4: read-only workspaces; 5: environments, below; 6: the session
+  directory; 7: memory store mounts; 8: system packages, below). The Worker
   replaces a container whose daemon reports another protocol before mounting anything on it.
 - With `readOnly` the shell's `HOME` is `<session>/home`, tenant-owned, beside the workspace and never collected.
   `/tmp` is the container's own and is never collected either.
@@ -182,8 +183,8 @@ image builds again.
 - `POST /env/install` `{ envKey, packages: { pip, npm, cargo, go, gem }, setup: [{ command, cwd? }], files: [{ path,
   data }], env, shellEnv, timeoutS }` starts the build and answers `202` with the status. Refused with `409
   container_occupied` once a VM is mounted (the snapshot must hold nothing of a workspace) and `409
-  environment_build_started` for a second build. Every step runs as uid 1000 with `no_new_privs`, never as root and
-  never apt: pip into a venv at `/opt/camelrun/env/python`, `npm install -g --prefix /opt/camelrun/env/npm`, `cargo
+  environment_build_started` for a second build. Every tenant step runs as uid 1000 with `no_new_privs`, never as
+  root (system packages, below, are the one root step): pip into a venv at `/opt/camelrun/env/python`, `npm install -g --prefix /opt/camelrun/env/npm`, `cargo
   install --root` (bootstrapping rustup from `static.rust-lang.org` when the image has no cargo), `go install` (fetching
   the Go toolchain module from `proxy.golang.org` when the image has no go), gem only when the image has Ruby. Setup
   commands run with `bash -e` in a scratch directory that stands in for `/workspace` (with the `files`), deleted after.
@@ -191,8 +192,10 @@ image builds again.
   never the daemon's, so `cargo` and `go` run from the prefix right after their bootstrap installed them; a program
   that is on neither fails the step with exit 127 and names the `PATH` it searched. The Go toolchain's module zip keeps
   no file modes: the programs in its `bin` and `pkg/tool` are made executable when it is unpacked.
-- `GET /env/status` → `{ state: idle | running | ready | failed, envKey, step, exitCode, error, logTail, durationMs }`
-  (`logTail`: the last 8 KiB of the install's output).
+- `GET /env/status` → `{ state: idle | running | ready | failed, envKey, step, exitCode, error, code, logTail,
+  durationMs, stage?, systemInstalled? }` (`logTail`: the last 8 KiB of the install's output; `code` names a failure:
+  `environment_package_not_found`, `environment_package_install_failed`, `environment_package_unsafe`,
+  `environment_build_timeout`, `environment_build_failed`).
 - On success the daemon (as root) writes `/etc/camelrun/env.json` `{ envKey, env, pathPrefix }`, outside the tenant's
   prefix. A daemon started on a snapshot with that manifest prepends `pathPrefix` to every tenant command's `PATH`, adds
   its `env` (then the mount's own `env` wins), and answers `"envKey"` in every `/mount` response ("" on the bare image).
@@ -200,6 +203,51 @@ image builds again.
 - The Worker binds an environment's VM to its snapshot in `initializeLineage` (`envKey` echoed), never gives it a pool
   container, and refuses a `/mount` whose `envKey` differs (`503 sandbox_policy_unconfirmed`). A container that fails to
   start from the snapshot (expired after 30 days without a restore) makes the holder build again; that boot fails.
+
+### System packages (protocol 8)
+
+`/env/install` also takes `system: { packages, pins?, pinnedAt? }` (Debian names, `name` or `name=version`; `pins`:
+the `name=version` list an earlier build of the environment installed, and `pinnedAt` its time, `YYYYMMDDTHHMMSSZ`),
+`stage: "system"` and `systemInstalled: true`. `/env/status` reports `systemInstalled`: every package the step
+installed or changed, `name=version`.
+
+- The system step runs first and is the daemon's only run of an image program as root: `apt-get update` and
+  `apt-get install -y --no-install-recommends --no-remove`, with no_new_privs, `DEBIAN_FRONTEND=noninteractive` and no
+  tenant variable. Its sources (`/etc/camelrun/apt/sources.list`, the image's own are not read) are trixie, trixie-updates
+  and trixie-security from `https://deb.debian.org/{debian,debian-security}`, each
+  `[signed-by=/usr/share/keyrings/debian-archive-keyring.pgp]` (deb.debian.org answers itself, through its CDN; no
+  redirect to another host). With `pins`, the same three at `https://snapshot.debian.org/archive/{debian,debian-security}/<pinnedAt>/`
+  follow, `[signed-by=… check-valid-until=no]` (a past snapshot's Release file has expired by design; its signature is
+  still checked), for pinned versions the CDN no longer has. apt is given the requested packages, each at its pinned
+  version when a pin names it, and every other pinned package the image does not have, at its pinned version; the
+  image's own packages keep the image's version. Insecure, weak and unauthenticated repositories are
+  refused (`Acquire::AllowInsecureRepositories=false`, `AllowWeakRepositories=false`,
+  `AllowDowngradeToInsecureRepositories=false`, `APT::Get::AllowUnauthenticated=false`, `update --error-on=any`).
+  Unpinned packages dpkg already has installed are skipped (no network then).
+- It is refused (`environment_build_failed`) unless the daemon runs as root in a container where no tenant process has
+  started and no environment is active.
+- After apt: processes the install left are killed; `/etc/ld.so.preload` fails the build with
+  `environment_package_unsafe` naming the file and the package that owns it (or the maintainer scripts of the packages
+  just installed); a changed or group/world-writable daemon binary fails it the same way; the setuid, setgid and
+  `security.capability` bits of every file that was not privileged before the install (on the root filesystem's own
+  device) are stripped and named in the log; the egress CA the build trusted is removed; apt's lists and downloads are
+  deleted. `/etc/camelrun/env-system.json` (root-owned) records `{ envKey, packages, pins, installed, stripped }`.
+- `stage: "system"` stops there (no manifest; status `stage: "system"`). Another tenant step in that request is a 400.
+  `systemInstalled: true` (a container restored from that stage's snapshot) never runs apt: the record must name the
+  same `envKey` and packages, or the build fails.
+- Errors: apt's "Unable to locate package", "has no installation candidate", "Version … was not found" →
+  `environment_package_not_found`; any other apt failure (a dependency, the mirror unreachable) →
+  `environment_package_install_failed`; both carry apt's `E:`/`W:` lines, clipped to 1500 bytes.
+
+The holder (`CamelfsContainerDO`, role environment) runs an environment with system packages and tenant steps in two
+containers, in one alarm when the second has at least 6 of its 14 minutes left (else the next alarm; a build whose
+alarm was lost resumes at the second container on its next use): the first from the image with egress limited to
+`deb.debian.org` (`DEBIAN_MIRROR_HOSTS`; plus `snapshot.debian.org` on a pinned rebuild), snapshotted as
+`<envKey>-system`; the second restored from it under the agent's network policy, snapshotted for VMs. The holder keeps
+the first successful build's `systemInstalled` and its time (`env-system-pins-v1`, across image changes) and sends them
+as `pins` and `pinnedAt` on every rebuild. An environment of system packages alone is one container under the mirror's egress. Its
+status carries `envProtocol: 2`; the Worker refuses a holder status without it for such an environment
+(`503 sandbox_policy_unconfirmed`), and the agent's object must report sandbox policy 6 before such a config is stored.
 
 ### Workspace deltas (Cloudflare container daemon)
 
