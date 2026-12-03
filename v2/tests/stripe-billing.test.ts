@@ -1,38 +1,25 @@
 import assert from "node:assert/strict";
-import { createHmac, randomUUID } from "node:crypto";
-import { createServer } from "node:http";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { randomUUID } from "node:crypto";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
-import { unstable_startWorker } from "wrangler";
+import { adminKey, origin, startStripeBilling, webhookPath } from "./helpers/stripe-billing.ts";
 
 type ObjectData = Record<string, any>;
-const signingSecret = "whsec_stripe_billing_fixture";
-const origin = "https://stripe-billing.test";
-const webhookPath = "/v2/billing/stripe/webhook";
-const signature = (raw: string, timestamp = Math.floor(Date.now() / 1000)) =>
-  `t=${timestamp},v1=${createHmac("sha256", signingSecret).update(`${timestamp}.${raw}`).digest("hex")}`;
 
 test("Stripe checkout and signed webhook settle through TenantDO", { timeout: 90_000 }, async (t) => {
   const intents = new Map<string, ObjectData>();
   const refunds = new Map<string, ObjectData[]>();
   const requests: Array<{ method: string; path: string; params: URLSearchParams; idempotencyKey?: string }> = [];
   let failNextCheckout = false;
-  const upstream = createServer(async (req, res) => {
-    const url = new URL(req.url ?? "/", "http://127.0.0.1");
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) chunks.push(chunk as Buffer);
-    const params = new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
-    requests.push({ method: req.method ?? "GET", path: url.pathname, params, idempotencyKey: req.headers["idempotency-key"] as string | undefined });
+  const { worker, tenant, signature, deliver } = await startStripeBilling(t, async req => {
+    const url = new URL(req.url);
+    assert.equal(url.origin, "https://api.stripe.com");
+    const params = new URLSearchParams(await req.text());
+    requests.push({ method: req.method, path: url.pathname, params, idempotencyKey: req.headers.get("idempotency-key") ?? undefined });
     let data: ObjectData | undefined;
     if (url.pathname === "/v1/checkout/sessions" && req.method === "POST") {
       if (failNextCheckout) {
         failNextCheckout = false;
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: { message: "Synthetic checkout failure" } }));
-        return;
+        return Response.json({ error: { message: "Synthetic checkout failure" } }, { status: 500 });
       }
       const metadata = Object.fromEntries(["purpose", "credit", "order", "tenant"].map(key => [key, params.get(`metadata[${key}]`)]));
       data = { id: "cs_fixture", livemode: false, mode: params.get("mode"), currency: params.get("line_items[0][price_data][currency]"),
@@ -47,98 +34,11 @@ test("Stripe checkout and signed webhook settle through TenantDO", { timeout: 90
       // Small pages exercise the production pagination even with a tiny fixture.
       data = { data: items.slice(start, start + 2), has_more: start + 2 < items.length };
     }
-    res.writeHead(data ? 200 : 404, { "Content-Type": "application/json" });
-    res.end(JSON.stringify(data ?? { error: { message: "No fixture for request" } }));
+    return Response.json(data ?? { error: { message: "No fixture for request" } }, { status: data ? 200 : 404 });
   });
-  await new Promise<void>(resolve => upstream.listen(0, "127.0.0.1", resolve));
-  t.after(() => { upstream.closeAllConnections(); upstream.close(); });
-  const mockOrigin = `http://127.0.0.1:${(upstream.address() as { port: number }).port}`;
-  const dir = mkdtempSync(join(tmpdir(), "camelrun-stripe-billing-"));
-  const indexEntry = fileURLToPath(new URL("../worker/src/index.ts", import.meta.url));
-  const wrapperPath = join(dir, "wrapper.ts");
-  writeFileSync(wrapperPath, `
-import app, { AgentDO, VoiceCallDO, TenantDO as BaseTenantDO } from ${JSON.stringify(indexEntry)};
-export { AgentDO, VoiceCallDO };
-const nativeFetch = globalThis.fetch.bind(globalThis);
-globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
-  const request = new Request(input, init);
-  const url = new URL(request.url);
-  if (url.hostname === "api.stripe.com") return nativeFetch(new Request(${JSON.stringify(mockOrigin)} + url.pathname + url.search, request));
-  return nativeFetch(request);
-}) as typeof fetch;
-export class TenantDO extends BaseTenantDO {
-  private creditFailures = 0;
-  private reversalFailures = 0;
-  failNextCredits(count: number): void { this.creditFailures = count; }
-  failNextReversals(count: number): void { this.reversalFailures = count; }
-  override async addCredits(input: Parameters<BaseTenantDO["addCredits"]>[0]) {
-    if (this.creditFailures-- > 0) throw new Error("Synthetic credit storage failure");
-    return super.addCredits(input);
-  }
-  override async reverseStripeCredit(input: Parameters<BaseTenantDO["reverseStripeCredit"]>[0]) {
-    if (this.reversalFailures-- > 0) throw new Error("Synthetic reversal storage failure");
-    return super.reverseStripeCredit(input);
-  }
-}
-export default {
-  ...app,
-  async fetch(request: Request, env: Record<string, any>, ctx: ExecutionContext): Promise<Response> {
-    const url = new URL(request.url);
-    if (url.pathname === "/_test/fail-credit" || url.pathname === "/_test/fail-reversal") {
-      const stub = env.TENANT_DO.get(env.TENANT_DO.idFromName(url.searchParams.get("tenant")));
-      if (url.pathname.endsWith("fail-credit")) await stub.failNextCredits(1);
-      else await stub.failNextReversals(1);
-      return new Response(null, { status: 204 });
-    }
-    if (request.headers.get("x-test-wrong-key") === "1") env = { ...env, STRIPE_SECRET_KEY: "sk_live_fixture_wrong_mode" };
-    if (request.headers.get("x-test-no-webhook") === "1") env = { ...env, STRIPE_WEBHOOK_SECRET: undefined };
-    return app.fetch(request, env, ctx);
-  },
-};
-`);
-  const config = join(dir, "wrangler.json");
-  const adminKey = "stripe-fixture-admin";
-  writeFileSync(config, JSON.stringify({
-    name: "stripe-billing-test", main: wrapperPath, compatibility_date: "2026-11-05",
-    compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
-    vars: { ADMIN_SECRET: adminKey, VAULT_SECRET: "stripe-fixture-vault-secret-32b!!", STRIPE_MODE: "test",
-      STRIPE_SECRET_KEY: "sk_test_stripe_billing_fixture", STRIPE_WEBHOOK_SECRET: signingSecret,
-      STRIPE_BILLING_URL: `${origin}/console/billing` },
-    r2_buckets: [{ binding: "MEDIA_BUCKET", bucket_name: "stripe-test-bucket" }],
-    durable_objects: { code_update_strategy: { mode: "deferred", max_delay: 86400 }, bindings: [
-      { name: "TENANT_DO", class_name: "TenantDO" }, { name: "AGENT_DO", class_name: "AgentDO" },
-      { name: "VOICE_CALL_DO", class_name: "VoiceCallDO" },
-    ] },
-    migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "VoiceCallDO"] }],
-  }));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
-  t.after(() => worker.dispose());
-  const tenant = async () => {
-    const res = await worker.fetch(`${origin}/v2/tenants`, {
-      method: "POST", headers: { "Content-Type": "application/json", "X-Admin-Key": adminKey },
-      body: JSON.stringify({ name: "Stripe fixture", initialCreditsUsd: 0 }),
-    });
-    assert.equal(res.status, 201, await res.clone().text());
-    const { tenantId, apiKey } = await res.json() as { tenantId: string; apiKey: string };
-    const headers = { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" };
-    return {
-      tenantId, headers,
-      checkout: (body: ObjectData, extra: Record<string, string> = {}) => worker.fetch(`${origin}/v2/billing/checkout`, {
-        method: "POST", headers: { ...headers, ...extra }, body: JSON.stringify(body),
-      }),
-      billing: async () => {
-        const response = await worker.fetch(`${origin}/v2/billing`, { headers });
-        assert.equal(response.status, 200);
-        return response.json() as Promise<{ balanceUsd: number; recent: Array<{ refId: string; kind: string; amountUsd: number }> }>;
-      },
-    };
-  };
   const post = async (type: string, object: ObjectData, customSignature?: (raw: string) => string, live = false) => {
     const raw = JSON.stringify({ id: `evt_${randomUUID().replaceAll("-", "")}`, type, livemode: live, data: { object } });
-    return worker.fetch(`${origin}${webhookPath}`, {
-      method: "POST", headers: { "Content-Type": "application/json", "Stripe-Signature": customSignature?.(raw) ?? signature(raw) }, body: raw,
-    });
+    return deliver(raw, customSignature);
   };
   const paid = (tenantId: string) => {
     const id = `pi_${randomUUID().replaceAll("-", "")}`;
