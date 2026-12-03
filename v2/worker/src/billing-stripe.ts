@@ -1,11 +1,12 @@
 import { authenticateRequest, assertTenantScope } from "./auth.ts";
-import { getTenantStub } from "./tenant-do.ts";
+import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
+import type { AutoTopUpAction } from "./auto-top-up.ts";
 import { ApiError, type Env } from "./types.ts";
 
-const PURPOSE = "agent-runtime-credit";
+export const PURPOSE = "agent-runtime-credit";
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 const STRIPE_VERSION = "2026-08-26.dahlia";
-type StripeObject = Record<string, any>;
+export type StripeObject = Record<string, any>;
 type StripeEnv = Pick<Env, "STRIPE_MODE" | "STRIPE_SECRET_KEY" | "STRIPE_WEBHOOK_SECRET">;
 
 function configured(env: StripeEnv): { key: string; live: boolean } {
@@ -27,10 +28,10 @@ export function creditPrice(amountUsd: unknown): { creditMicros: number; totalCe
   return { creditMicros: cents * 10_000, totalCents: cents + feeCents, feeCents };
 }
 
-async function stripeRequest(env: StripeEnv, path: string, body?: URLSearchParams, idempotencyKey?: string): Promise<StripeObject> {
-  const { key } = configured(env);
+export async function stripeFetch(env: StripeEnv, path: string, body?: URLSearchParams, idempotencyKey?: string) {
   // Never include Stripe's response body in an error: it can contain customer/card data.
   try {
+    const { key } = configured(env);
     const response = await fetch(`https://api.stripe.com/v1/${path}`, {
       method: body ? "POST" : "GET",
       headers: {
@@ -43,13 +44,63 @@ async function stripeRequest(env: StripeEnv, path: string, body?: URLSearchParam
       redirect: "manual",
       signal: AbortSignal.timeout(20_000),
     });
-    if (!response.ok) throw new Error("Stripe request failed");
     const value: unknown = await response.json();
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid Stripe response");
-    return value;
-  } catch {
+    return { status: response.status, body: value as StripeObject };
+  } catch { return null; }
+}
+
+export async function stripeRequest(env: StripeEnv, path: string, body?: URLSearchParams, idempotencyKey?: string): Promise<StripeObject> {
+  const result = await stripeFetch(env, path, body, idempotencyKey);
+  if (!result || result.status < 200 || result.status >= 300) {
+    configured(env); // Preserve the configuration error for Checkout and webhook callers.
     throw new ApiError(502, "stripe_unavailable", "Stripe request failed; retry later");
   }
+  return result.body;
+}
+
+export function billingPage(env: Env, requestUrl: string): URL {
+  let page: URL;
+  try { page = new URL(env.STRIPE_BILLING_URL ?? new URL("/console/billing", env.VOICE_PUBLIC_URL ?? requestUrl)); }
+  catch { throw new ApiError(503, "stripe_unavailable", "The billing return URL is invalid"); }
+  if (page.username || page.password || (page.protocol !== "https:" &&
+      !(page.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(page.hostname)))) {
+    throw new ApiError(503, "stripe_unavailable", "The billing return URL must use HTTPS");
+  }
+  return page;
+}
+
+const autoTopUpUnavailable = () => new ApiError(503, "auto_top_up_unavailable", "Auto top-up isn't available on this account yet. Try again later.");
+
+export function autoTopUpRpcError(error: unknown, method: string, flagOn = true) {
+  if (!isMissingRpcMethod(error, method)) throw error;
+  if (flagOn) throw autoTopUpUnavailable();
+  return null;
+}
+
+export function isAutoTopUpReadOrOff(action: AutoTopUpAction, body: unknown) {
+  return action === "read" || (action === "settings" && body !== null && typeof body === "object" &&
+    "enabled" in body && body.enabled === false && Object.keys(body).length === 1);
+}
+
+export async function changeAutoTopUp(env: Env, request: Request, action: AutoTopUpAction) {
+  const on = env.STRIPE_AUTO_TOP_UP === "on";
+  const readBody = () => request.json().catch(() => null);
+  let body: unknown = {};
+  if (!on) {
+    if (request.method !== "GET" && request.method !== "PATCH") return null;
+    if (action === "settings") body = await readBody();
+    if (!isAutoTopUpReadOrOff(action, body)) return null;
+  }
+  const credentials = authenticateRequest(env, request);
+  const auth = on ? await credentials : await credentials.catch(() => null);
+  if (!auth || (!on && auth.kind !== "tenant")) return null;
+  if (auth.kind !== "tenant") throw new ApiError(403, "forbidden", auth.kind === "oauth"
+    ? "OAuth tokens cannot access this endpoint" : "Agent-scoped tokens cannot access tenant management routes");
+  const { kind, keyId, scopes } = auth;
+  if (on && (action === "settings" || action === "complete")) body = await readBody();
+  return getTenantStub(env, auth.tenantId).changeAutoTopUp({ kind, keyId, scopes }, action, body, request.url)
+    .catch(error => autoTopUpRpcError(error, "changeAutoTopUp", on));
 }
 
 export async function createStripeCheckout(env: Env, request: Request): Promise<StripeObject> {
@@ -69,13 +120,7 @@ export async function createStripeCheckout(env: Env, request: Request): Promise<
   if (typeof requestId !== "string" || !UUID.test(requestId)) {
     throw new ApiError(400, "invalid_request", "requestId must be a UUID");
   }
-  let page: URL;
-  try { page = new URL(env.STRIPE_BILLING_URL ?? new URL("/console/billing", env.VOICE_PUBLIC_URL ?? request.url)); }
-  catch { throw new ApiError(503, "stripe_unavailable", "The billing return URL is invalid"); }
-  if (page.username || page.password || (page.protocol !== "https:" &&
-      !(page.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(page.hostname)))) {
-    throw new ApiError(503, "stripe_unavailable", "The billing return URL must use HTTPS");
-  }
+  const page = billingPage(env, request.url);
   // MONEY: persist the request identity before external I/O. Retries reuse Stripe's key and exact parameters.
   const order = await getTenantStub(env, auth.tenantId).prepareStripeCheckout({
     requestId, creditMicros, live, billingUrl: page.toString(),
@@ -189,25 +234,37 @@ export async function handleStripeWebhook(env: Env, request: Request): Promise<{
       throw new ApiError(502, "invalid_stripe_event", "Stripe paid amount does not match the credit purchase");
     }
     const intent = stripeId(checkout ? object.payment_intent : object.id, "pi");
+    const automatic = object.metadata.auto_top_up === "1";
+    const customer = automatic && checkout ? (await paymentIntent(env, intent)).customer : object.customer;
     // MONEY: both paid event types use the same durable ref; retries cannot add the credit twice.
-    await getTenantStub(env, info.tenant).addCredits({ amountUsd: info.creditMicros / 1e6, refId: `stripe:${intent}`, kind: "topup" });
-  } else if (event.type === "charge.refunded" || event.type === "charge.dispute.closed" || event.type === "refund.updated") {
+    await getTenantStub(env, info.tenant).addCredits({ amountUsd: info.creditMicros / 1e6, refId: `stripe:${intent}`, kind: "topup",
+      ...(automatic ? { note: "Auto top-up", autoTopUpCustomer: typeof customer === "string" ? customer : customer?.id ?? null } : {}) });
+  } else if (event.type === "charge.refunded" || event.type === "charge.dispute.closed" || event.type === "refund.updated" ||
+      event.type === "charge.dispute.created") {
     if (event.type === "charge.dispute.closed" && object.status !== "lost") return { received: true };
     if (event.type === "refund.updated" && object.status !== "succeeded") return { received: true };
+    if (event.type === "charge.dispute.created" && object.payment_intent == null) return { received: true };
     const intent = await paymentIntent(env, object.payment_intent);
     const info = purchase(intent, live);
     if (!info) return { received: true };
+    if (event.type === "charge.dispute.created") {
+      const recorded = await getTenantStub(env, info.tenant).disputeAutoTopUp()
+        .catch(error => autoTopUpRpcError(error, "disputeAutoTopUp", false));
+      if (!recorded && env.STRIPE_AUTO_TOP_UP === "on") throw autoTopUpUnavailable();
+      return { received: true };
+    }
     if (intent.currency !== "usd" || intent.amount !== info.totalCents || intent.amount_received !== info.totalCents || intent.status !== "succeeded") {
       throw new ApiError(502, "invalid_stripe_event", "Stripe reversal payment does not match the purchase");
     }
     const tenant = getTenantStub(env, info.tenant);
+    const automatic = intent.metadata.auto_top_up === "1";
     const reverse = async (item: StripeObject, kind: "refund" | "dispute") => {
       if (item.currency !== "usd" || (item.livemode !== undefined && item.livemode !== live) || !Number.isSafeInteger(item.amount) || item.amount <= 0 || item.amount > info.totalCents) {
         throw new ApiError(502, "invalid_stripe_event", "Stripe reversal amount is invalid");
       }
       await tenant.reverseStripeCredit({
         paymentIntent: stripeId(intent.id, "pi"), refId: `stripe:${kind}:${stripeId(item.id, kind === "refund" ? "re" : "d[pu]")}`,
-        creditMicros: info.creditMicros, totalCents: info.totalCents, amountCents: item.amount,
+        creditMicros: info.creditMicros, totalCents: info.totalCents, amountCents: item.amount, automatic,
       });
     };
     if (event.type === "charge.refunded") {

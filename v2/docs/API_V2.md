@@ -84,7 +84,7 @@ Standard error envelope:
     (`https://app.example.com`, no path); `headers` are added to requests to that origin only (and removed from any
     other request, so a redirect off the origin loses them); `apiKey` holds cookies as a `Cookie` header value
     (`a=1; b=2`), set as host-only httpOnly cookies. Sealed like every record; the model never sees the values.
-- `GET /v2/billing`: `{ balanceUsd, monthlyCapUsd, monthSpendUsd, starterCreditUsd, starterCreditModel, defaultModel, infraCreditUsd?, usage: [...], recent: [...], nextCursor?, monthlyCapControl? }`
+- `GET /v2/billing`: `{ balanceUsd, monthlyCapUsd, monthSpendUsd, starterCreditUsd, starterCreditModel, defaultModel, infraCreditUsd?, autoTopUp?, usage: [...], recent: [...], nextCursor?, monthlyCapControl? }`
   - `recent` is one page of the credit ledger, newest first in the order entries were recorded (V2-L18): `{ id,
     refId, amountUsd, kind, note, createdAt, agentId?, agentKey? }`, `kind` one of `usage`, `topup`, `purchase`,
     `grant`, `refund`. `?limit=` sets the page size (1–200, default 50). `nextCursor` is opaque: pass it back as
@@ -135,7 +135,60 @@ Standard error envelope:
     `503 usage_by_agent_unavailable`. Without `by` or `agent` the response is exactly as before.
 - `POST /v2/billing/credits` (admin/topup): `{ amountUsd, refId, note? }` -> `{ balanceUsd }`
 - `POST /v2/billing/checkout` (tenant authentication): `{ amountUsd }` -> `{ url }`. Buys $5–$1,000 in whole cents, plus a 5.5% fee rounded to cents. Redirect to Stripe's returned Checkout URL; only the paid webhook adds credit.
-- `POST /v2/billing/stripe/webhook` (Stripe signature authentication): receives paid Checkout/PaymentIntent events, refunds and lost disputes. Purchase credit is idempotent by PaymentIntent. See [v2 billing setup](../../docs/operations/billing.md#v2-credit-purchases) for secrets and event subscriptions.
+- The billing summary includes `autoTopUp` when the tenant's Durable Object has `STRIPE_AUTO_TOP_UP=on` or has an auto top-up row.
+  With the flag on and no row, reads return defaults with revision 0 and create no table or row.
+  The fields are `revision`, `enabled`, `thresholdUsd`, `amountUsd`, `card` (brand and last4, or null), `offReason`, `locked`,
+  `pending` (null, `charging` or `unconfirmed`), and `capReached`. The last field is true while enabled and this
+  month's spend is at or above a positive monthly cap. Read with a tenant key with `billing:read`.
+  `offReason` is null when charging is on, or when it is off with nothing to report. Otherwise it is `turned_off`, `declined`,
+  `authentication_required`, `expired_card`, `charge_failed`, `unconfirmed`, `card_removed`, `cap_removed`,
+  `refunded`, `disputed` or `suspended` (an operator or automatic suspension turned it off; an earlier reason is kept
+  when it was already off).
+- `GET /v2/billing/auto-top-up` returns that same state object. Any tenant API key can read it, regardless of scope.
+- `PATCH /v2/billing/auto-top-up` accepts `enabled?`, `thresholdUsd?`, `amountUsd?`, and `revision?` and returns the state.
+  To turn on from off, send `{"enabled":true,"revision":N}` with the revision you read. You may include settings in the same PATCH.
+  Settings, card and lock writes advance the revision. A missing or stale revision on turn-on returns `409 auto_top_up_changed`
+  with the message “Auto top-up changed since this page loaded. Reload it and try again.” Turning off requires no revision.
+  Use whole cents. The threshold is $1–$1,000 (default $5). The purchase is $5–$1,000 (default $20), at least the
+  threshold. Stripe adds the usual 5.5% purchase fee. Turning on from off can charge the card immediately.
+  Repeating turn-on or saving settings while on starts no charge. Each new usage ledger entry checks the balance.
+  An unsent charge uses the amount and card saved at send time. Manual suspension blocks new charges. A credit landing never starts a charge.
+  Any tenant API key, regardless of scope, may send `{"enabled":false}` alone.
+- `POST /v2/billing/auto-top-up/card` returns `{url}` for a separate Stripe card setup page.
+  `POST /v2/billing/auto-top-up/card/complete` accepts `{sessionId}` from the return URL. Only the latest page can
+  complete. Saving a card clears any card-failure reason and preserves the settings and enabled state. `DELETE /v2/billing/auto-top-up/card` removes the
+  saved card and turns charging off. Complete and delete return the state.
+- These routes require a tenant API key. Turning on, changing the threshold or amount, and all three card routes
+  require a caller that `TenantDO.canEnableCharges` accepts. It refuses every caller until the founder decides who
+  may enable charges. Keep `STRIPE_AUTO_TOP_UP` unset until that rule lands. Errors include `400 invalid_request`, `403 auto_top_up_forbidden`,
+  and `409` with `card_required`, `monthly_cap_required`, `charge_unconfirmed`, `auto_top_up_locked` or
+  `card_setup_mismatch` (also when auto top-up changed while the card page was opening, so a slow Stripe answer can't
+  replace a newer card page). Card setup returns `stripe_unavailable` for an unavailable Stripe configuration (503)
+  or an unexpected Stripe response (502). With the flag on, a tenant awaiting the new RPCs returns `503 auto_top_up_unavailable`.
+- With the Worker flag unset, only the GET and an exact `{"enabled":false}` PATCH are forwarded for a tenant key.
+  Failed authentication and all other auto top-up routes, including ops unlock, return the usual route 404.
+  A tenant object with the flag unset serves these two requests only if its row exists. A `{"enabled":false}` on an
+  account with no row returns the default state and creates nothing, whatever the flags say.
+  A dispute is recorded whatever the flags say: with no row it waits in the tenant object, invisible, and locks the
+  row when one is created. It still reconciles outstanding
+  attempts, records dispute locks and turns charging off for an automatic refund or cap removal. New charges stop as
+  each object updates, within 24 hours. Keep the dispute subscription while any account might be enrolled. After
+  the first enrollment, use the flag to stop charging and keep this release as the oldest supported code version.
+- `POST /v2/admin/ops/account/auto-top-up/unlock` accepts `{tenantId, reason, revision, attemptId?}` with admin authentication.
+  `revision` is the one you read; a different one returns `409 auto_top_up_changed`, so a replayed unlock can't clear
+  the lock of a newer dispute. It clears the dispute lock. After checking the charge in Stripe, ops can also clear the unconfirmed attempt by
+  supplying its exact `attemptId`. A missing or different ID preserves the attempt and its lookup. An open charge
+  stays pending. The audit records the operator, reason, previous lock and any cleared attempt ID. Unlock returns
+  the state and leaves charging off.
+- `POST /v2/billing/stripe/webhook` (Stripe signature authentication): receives paid Checkout/PaymentIntent events, refunds and disputes.
+  A purchase dispute opening locks the tenant if its object has the flag on or already has an auto top-up row.
+  If the object skips the lock or lacks the dispute method, the webhook returns 503 with the Worker flag on and acknowledges
+  delivery with it unset. An opening without a PaymentIntent is acknowledged.
+  A verified automatic refund or lost dispute turns charging off even before the original credit arrives. Stripe receives
+  `503 stripe_payment_pending` until the debit can be recorded. Automatic purchases accept both `dp_` and `du_` dispute IDs for debits.
+  Manual purchases require `dp_`.
+  Purchase credit is idempotent by PaymentIntent. An automatic payment's customer must match the saved or attempt customer,
+  otherwise the DO refuses the credit with `502 stripe_credit_conflict` and alerts ops. See [v2 billing setup](../../docs/operations/billing.md#v2-credit-purchases) for secrets and event subscriptions.
 - `PUT /v2/definitions/:slug` / `GET /v2/definitions` / `GET /v2/definitions/:slug` / `DELETE /v2/definitions/:slug`
   - MCP server and webhook tool `headers` are write-only, as on agents. Reads and the `PUT` echo return each header
     value as `***`, mask credential-looking URL parts (`?api_key=***`, userinfo) and secret-named fields.
