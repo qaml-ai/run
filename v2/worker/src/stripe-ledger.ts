@@ -1,27 +1,39 @@
-/** Revenue is credit funded by Stripe, not operator or migration adjustments. */
-export interface FundingEntry {
-  refId: string;
-  kind: string;
-  amountUsd: number;
-  createdAt: number;
-}
+import * as Schema from "effect/Schema";
+import type { Mutable } from "effect/Types";
 
-export interface FundingSummary {
-  purchasedUsd: number;
-  grantedUsd: number;
-  refundedUsd: number;
-  usageUsd: number;
-  firstTopupAt: number | null;
+const stripePrefix = "stripe:";
+
+export const FundingEntrySchema = Schema.Struct({
+  refId: Schema.String,
+  kind: Schema.String,
+  amountUsd: Schema.Number,
+  createdAt: Schema.Number,
+});
+
+export const FundingSummarySchema = Schema.Struct({
+  purchasedUsd: Schema.Number,
+  grantedUsd: Schema.Number,
+  refundedUsd: Schema.Number,
+  usageUsd: Schema.Number,
+  firstTopupAt: Schema.NullOr(Schema.Number),
   /** Set by snapshots whose complete funding history has already been classified. */
-  stripePurchasesOnly?: true;
+  stripePurchasesOnly: Schema.optionalKey(Schema.Literal(true)),
+});
+
+/** Revenue is credit funded by Stripe, not operator or migration adjustments. */
+export interface FundingEntry extends Mutable<typeof FundingEntrySchema.Type> {}
+export interface FundingSummary extends Mutable<typeof FundingSummarySchema.Type> {}
+
+export function stripeLedgerRef(id: string): string {
+  return `${stripePrefix}${id}`;
 }
 
 export function isStripePurchase(entry: FundingEntry): boolean {
-  return (entry.kind === "topup" || entry.kind === "purchase") && entry.amountUsd > 0 && entry.refId.startsWith("stripe:");
+  return (entry.kind === "topup" || entry.kind === "purchase") && entry.amountUsd > 0 && entry.refId.startsWith(stripePrefix);
 }
 
 export function isStripeRefund(entry: FundingEntry): boolean {
-  return entry.kind === "refund" && entry.amountUsd < 0 && entry.refId.startsWith("stripe:");
+  return entry.kind === "refund" && entry.amountUsd < 0 && entry.refId.startsWith(stripePrefix);
 }
 
 /** Classify older snapshots and the read-only v1 archive without rewriting their ledger. */
