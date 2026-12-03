@@ -117,6 +117,7 @@ export interface BillingInfo {
   nextCursor?: string | null;
   balanceUsd: number;
   monthlyCapUsd: number | null;
+  monthlyCapControl?: { selfServe: boolean; minUsd: number; maxUsd: number };
   usage: BillingUsageEntry[];
   starterCreditUsd?: number;
   starterCreditModel?: string;

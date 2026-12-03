@@ -420,8 +420,8 @@ Standard error envelope:
     Setting a cap on an unlimited account counts as lowering it.
     OAuth and agent tokens receive `403 forbidden`. The key must still have write access when the change is applied.
     A key revoked before then receives `401 unauthorized`. Each change writes one ops audit entry.
-  - Lowering the cap needs confirmation only when the proposed cap is at or below month-to-date spend, rounded to
-    the nearest micro-dollar. In that case, `blocksNow` is true. At the cap, new runs on included models stop
+  - Lowering the cap needs confirmation only when the proposed cap is at or below the eight-decimal month-to-date
+    spend used for funding admission. In that case, `blocksNow` is true. At the cap, new runs on included models stop
     until 00:00 UTC on the first of the next month. Agents on the account's own model key keep running.
     `409 confirmation_required` includes `effect` beside `error`. Its `message` describes the change and
     `monthlyCap: { fromUsd, toUsd, direction, roomUsd, monthSpendUsd, blocksNow, resetsAt }`
