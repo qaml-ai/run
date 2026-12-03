@@ -30,8 +30,12 @@
  */
 import { DurableObject, type WorkflowEvent, type WorkflowSleepDuration, type WorkflowStep, type WorkflowStepConfig } from "cloudflare:workers";
 import { NonRetryableError } from "cloudflare:workflows";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Schedule from "effect/Schedule";
+import { DoSqlite } from "../effect/do-sqlite.ts";
 import { durableWorkflowClass, isValidDurableTaskId, type DurableTaskState, type DurableTaskStatus } from "./durable-task.ts";
-import { durableObjectEngineContext } from "./durable-workflow.ts";
+import { durableObjectEngineContext, runDurableWorkflow } from "./durable-workflow.ts";
 
 const INSTANCE = "instance";
 /** How soon an evicted drive is woken again, and how often a running drive pushes that deadman forward. */
@@ -172,6 +176,43 @@ function rebuildError(info: ErrorInfo): Error {
 
 const fatal = (message: string): ErrorInfo => ({ name: "WorkflowFatalError", message });
 
+const call = <A>(run: () => PromiseLike<A>) => Effect.tryPromise({ try: run, catch: (error) => error });
+
+class TaskRecords {
+  private readonly storage: DurableObjectStorage;
+  private readonly db: DoSqlite["Service"];
+
+  constructor(storage: DurableObjectStorage) {
+    this.storage = storage;
+    this.db = Effect.runSync(DoSqlite.pipe(Effect.provide(DoSqlite.fromStorage(storage))));
+  }
+
+  get<A>(key: string): A | undefined {
+    return this.storage.kv.get<A>(key);
+  }
+
+  /** SQLite transactions also cover KV, which keeps existing keys and structured-clone payloads. */
+  transaction<A>(run: (kv: DurableObjectStorage["kv"]) => A & (A extends PromiseLike<unknown> ? never : unknown)) {
+    return this.db.transactionSync<A>(() => run(this.storage.kv)).pipe(Effect.mapError((error) => error.cause));
+  }
+
+  /** Writes `entries` if this replay's generation is still the instance's (a restart supersedes it). */
+  readonly write = Effect.fn("DurableTask.write")(function*(
+    this: TaskRecords, generation: number, entries: Record<string, unknown>, patch?: Partial<DurableTaskInstanceRecord>,
+  ) {
+    const updatedAt = yield* Clock.currentTimeMillis;
+    const written = yield* this.transaction((kv) => {
+      const current = kv.get<DurableTaskInstanceRecord>(INSTANCE);
+      if (!current || current.generation !== generation) return false;
+      for (const [key, value] of Object.entries(entries)) kv.put(key, value);
+      if (patch) kv.put(INSTANCE, { ...current, ...patch, updatedAt });
+      return true;
+    });
+    if (written) yield* call(() => this.storage.sync());
+    return written;
+  });
+}
+
 // ---- One replay of `run` -----------------------------------------------------------------------------------------
 
 type Stop =
@@ -188,16 +229,16 @@ class Replay {
   private readonly counts = new Map<string, number>();
   private readonly attempts = new Set<Promise<unknown>>();
   readonly step: WorkflowStep;
-  private readonly storage: DurableObjectStorage;
+  private readonly records: TaskRecords;
   private readonly instance: DurableTaskInstanceRecord;
   private readonly beforeAttempt: (attempt: DurableTaskAttempt) => Promise<void>;
 
   constructor(
-    storage: DurableObjectStorage,
+    records: TaskRecords,
     instance: DurableTaskInstanceRecord,
     beforeAttempt: (attempt: DurableTaskAttempt) => Promise<void>,
   ) {
-    this.storage = storage;
+    this.records = records;
     this.instance = instance;
     this.beforeAttempt = beforeAttempt;
     this.stopped = new Promise((resolve) => (this.stop = resolve));
@@ -234,15 +275,8 @@ class Replay {
     return `${kind}:${this.instance.generation}:${name}#${count}`;
   }
 
-  /** Writes `entries` if this replay's generation is still the instance's (a restart supersedes it). */
-  private async write(entries: Record<string, unknown>, instancePatch?: Partial<DurableTaskInstanceRecord>): Promise<boolean> {
-    const current = await this.storage.get<DurableTaskInstanceRecord>(INSTANCE);
-    if (!current || current.generation !== this.instance.generation) return false;
-    const all: Record<string, unknown> = { ...entries };
-    if (instancePatch) all[INSTANCE] = { ...current, ...instancePatch, updatedAt: Date.now() };
-    await this.storage.put(all);
-    await this.storage.sync();
-    return true;
+  private write(entries: Record<string, unknown>, instancePatch?: Partial<DurableTaskInstanceRecord>): Promise<boolean> {
+    return Effect.runPromise(this.records.write(this.instance.generation, entries, instancePatch));
   }
 
   private async do(name: string, configOrCallback: unknown, maybeCallback?: unknown): Promise<unknown> {
@@ -263,7 +297,7 @@ class Replay {
     }
     const count = this.nextCount("step", name);
     const key = this.key("step", name, count);
-    let rec: StepRecord = (await this.storage.get<StepRecord>(key)) ?? {
+    let rec: StepRecord = this.records.get<StepRecord>(key) ?? {
       v: 1, name, count, attempts: 0, inFlight: false, status: "pending",
     };
     if (rec.status === "complete") return rec.value;
@@ -298,11 +332,11 @@ class Replay {
       if (!(await this.write({ [key]: rec }))) return this.halt({ kind: "superseded" });
       const run = (async () => {
         await this.beforeAttempt({ task: this.instance.task, instanceId: this.instance.id, step: name, count, attempt });
-        return await withTimeout(
-          Promise.resolve().then(() => callback({ attempt, step: { name, count }, config: rawConfig ?? {} })),
+        return await Effect.runPromise(withTimeout(
+          () => Promise.resolve().then(() => callback({ attempt, step: { name, count }, config: rawConfig ?? {} })),
           config.timeoutMs,
           name,
-        );
+        ));
       })();
       this.attempts.add(run);
       let value: unknown;
@@ -328,7 +362,7 @@ class Replay {
     if (this.closed) return never();
     const count = this.nextCount("sleep", name);
     const key = this.key("sleep", name, count);
-    let rec = await this.storage.get<SleepRecord>(key);
+    let rec = this.records.get<SleepRecord>(key);
     if (!rec) {
       let wakeAt: number;
       try {
@@ -346,20 +380,15 @@ class Replay {
   }
 }
 
-async function withTimeout<T>(promise: Promise<T>, ms: number, step: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(
-      () => reject(Object.assign(new Error(`step "${step}" timed out after ${ms} ms`), { name: "WorkflowTimeoutError" })),
-      ms,
-    );
+const withTimeout = Effect.fn("DurableTask.attempt")(function*<T>(run: () => Promise<T>, ms: number, step: string): Effect.fn.Return<T, unknown> {
+  const timeout = Effect.callback<never, Error>((resume) => {
+    const timer = setTimeout(() => resume(Effect.fail(
+      Object.assign(new Error(`step "${step}" timed out after ${ms} ms`), { name: "WorkflowTimeoutError" }),
+    )), ms);
+    return Effect.sync(() => clearTimeout(timer));
   });
-  try {
-    return await Promise.race([promise, timeout]);
-  } finally {
-    clearTimeout(timer);
-  }
-}
+  return yield* Effect.raceFirst(call(run), timeout);
+});
 
 // ---- The object ------------------------------------------------------------------------------------------------
 
@@ -368,13 +397,15 @@ const ACTIVE = new Set<InstanceState>(["queued", "running", "waiting"]);
 export class DurableTaskDO<E = unknown> extends DurableObject<E> {
   /** A drive runs in this object now (an overlapping alarm leaves it alone). */
   private driving = false;
+  private readonly records: TaskRecords;
 
   constructor(ctx: DurableObjectState, env: E) {
     super(ctx, env);
+    this.records = new TaskRecords(ctx.storage);
     // A fresh object whose instance is still active (its last drive was cut short, or an alarm was lost) arms the
     // alarm for when it is due, so it resumes without waiting for the deadman.
     void ctx.blockConcurrencyWhile(async () => {
-      const r = await this.record();
+      const r = this.record();
       if (!r || !ACTIVE.has(r.state)) return;
       const due = Math.max(Date.now(), r.wakeAt ?? 0);
       const armed = await ctx.storage.getAlarm();
@@ -385,32 +416,40 @@ export class DurableTaskDO<E = unknown> extends DurableObject<E> {
   /** Called before each step attempt runs; a test fixture overrides it to simulate an eviction mid-flow. */
   protected async beforeAttempt(_attempt: DurableTaskAttempt): Promise<void> {}
 
-  private record(): Promise<DurableTaskInstanceRecord | undefined> {
-    return this.ctx.storage.get<DurableTaskInstanceRecord>(INSTANCE);
+  private record(): DurableTaskInstanceRecord | undefined {
+    return this.records.get<DurableTaskInstanceRecord>(INSTANCE);
   }
 
   /** Starts the instance once; `created: false` when this object already holds it (in any state). */
   async start(task: string, id: string, params: unknown): Promise<{ created: boolean }> {
     if (!isValidDurableTaskId(id)) throw new Error(`invalid_request: durable task id "${String(id).slice(0, 120)}" is not valid`);
     if (!durableWorkflowClass(task)) throw new Error(`durable_task_class_not_registered: ${task} has no durable_object class`);
-    const existing = await this.record();
-    if (existing) {
-      if (existing.task !== task || existing.id !== id) throw new Error(`this object holds ${existing.task}/${existing.id}, not ${task}/${id}`);
-      return { created: false };
-    }
-    const now = Date.now();
-    const record: DurableTaskInstanceRecord = {
-      v: 1, task, id, params, state: "queued", generation: 1, createdAt: now, startedAt: null, updatedAt: now,
-      finishedAt: null, error: null, output: null, wakeAt: null,
-    };
-    await this.ctx.storage.put(INSTANCE, record);
-    await this.ctx.storage.setAlarm(now);
-    await this.ctx.storage.sync();
-    return { created: true };
+    return Effect.runPromise(this.startInstance(task, id, params));
   }
 
+  private readonly startInstance = Effect.fn("DurableTask.startInstance")(function*(this: DurableTaskDO<E>, task: string, id: string, params: unknown) {
+    const now = yield* Clock.currentTimeMillis;
+    const created = yield* this.records.transaction((kv) => {
+      const existing = kv.get<DurableTaskInstanceRecord>(INSTANCE);
+      if (existing) {
+        if (existing.task !== task || existing.id !== id) throw new Error(`this object holds ${existing.task}/${existing.id}, not ${task}/${id}`);
+        return false;
+      }
+      kv.put(INSTANCE, {
+        v: 1, task, id, params, state: "queued", generation: 1, createdAt: now, startedAt: null, updatedAt: now,
+        finishedAt: null, error: null, output: null, wakeAt: null,
+      } satisfies DurableTaskInstanceRecord);
+      return true;
+    });
+    if (created) {
+      yield* call(() => this.ctx.storage.setAlarm(now));
+      yield* call(() => this.ctx.storage.sync());
+    }
+    return { created };
+  });
+
   async status(): Promise<DurableTaskStatus | null> {
-    const r = await this.record();
+    const r = this.record();
     if (!r) return null;
     const state: DurableTaskState = r.state;
     return { id: r.id, state, error: r.error ? { ...r.error } : null, output: r.output ?? null };
@@ -418,7 +457,7 @@ export class DurableTaskDO<E = unknown> extends DurableObject<E> {
 
   /** The instance and its steps (this generation), for tests and operators. */
   async describe(): Promise<{ instance: DurableTaskInstanceRecord; steps: DurableTaskStepSummary[] } | null> {
-    const instance = await this.record();
+    const instance = this.record();
     if (!instance) return null;
     const rows = await this.ctx.storage.list<StepRecord>({ prefix: `step:${instance.generation}:` });
     const steps = [...rows.values()].map((s) => ({
@@ -429,39 +468,52 @@ export class DurableTaskDO<E = unknown> extends DurableObject<E> {
   }
 
   /** Runs the instance again from the top with the same params; earlier step results are discarded. */
-  async restart(): Promise<void> {
-    const r = await this.record();
-    if (!r) throw new Error("instance.not_found: no durable task instance with this id");
-    const old = r.generation;
-    const now = Date.now();
-    await this.ctx.storage.put(INSTANCE, {
-      ...r, generation: old + 1, state: "queued", startedAt: null, finishedAt: null, error: null, output: null, wakeAt: null, updatedAt: now,
-    } satisfies DurableTaskInstanceRecord);
-    // A drive running now ends superseded and sets the alarm from this record; otherwise this alarm starts it.
-    if (!this.driving) await this.ctx.storage.setAlarm(now);
-    await this.ctx.storage.sync();
-    for (const prefix of [`step:${old}:`, `sleep:${old}:`]) {
-      const keys = [...(await this.ctx.storage.list({ prefix })).keys()];
-      for (let i = 0; i < keys.length; i += 128) await this.ctx.storage.delete(keys.slice(i, i + 128));
-    }
+  restart(): Promise<void> {
+    return Effect.runPromise(this.restartInstance());
   }
+
+  private readonly restartInstance = Effect.fn("DurableTask.restartInstance")(function*(this: DurableTaskDO<E>) {
+    const now = yield* Clock.currentTimeMillis;
+    const old = yield* this.records.transaction((kv) => {
+      const r = kv.get<DurableTaskInstanceRecord>(INSTANCE);
+      if (!r) throw new Error("instance.not_found: no durable task instance with this id");
+      kv.put(INSTANCE, {
+        ...r, generation: r.generation + 1, state: "queued", startedAt: null, finishedAt: null, error: null, wakeAt: null,
+        output: null, updatedAt: now,
+      } satisfies DurableTaskInstanceRecord);
+      return r.generation;
+    });
+    // A drive running now ends superseded and sets the alarm from this record; otherwise this alarm starts it.
+    if (!this.driving) yield* call(() => this.ctx.storage.setAlarm(now));
+    yield* call(() => this.ctx.storage.sync());
+    for (const prefix of [`step:${old}:`, `sleep:${old}:`]) {
+      const rows = yield* call(() => this.ctx.storage.list({ prefix }));
+      const keys = [...rows.keys()];
+      for (let i = 0; i < keys.length; i += 128) yield* call(() => this.ctx.storage.delete(keys.slice(i, i + 128)));
+    }
+  });
 
   async alarm(): Promise<void> {
     if (this.driving) return; // the running drive sets the next alarm when it ends
     this.driving = true;
-    const heartbeat = setInterval(() => {
-      this.ctx.storage.setAlarm(Date.now() + DEADMAN_MS).catch(() => {});
-    }, HEARTBEAT_MS);
+    const heartbeat = new AbortController();
+    const pulse = Effect.gen({ self: this }, function*() {
+      const now = yield* Clock.currentTimeMillis;
+      void this.ctx.storage.setAlarm(now + DEADMAN_MS).catch(() => {});
+    });
+    void Effect.runPromise(pulse.pipe(Effect.repeat(Schedule.spaced(HEARTBEAT_MS)), Effect.delay(HEARTBEAT_MS)), {
+      signal: heartbeat.signal,
+    }).catch(() => {});
     try {
       await this.ctx.storage.setAlarm(Date.now() + DEADMAN_MS);
       await this.ctx.storage.sync();
-      await this.drive();
+      await Effect.runPromise(this.drive());
     } catch (error) {
       // A storage failure: the deadman (or the platform's alarm retry) runs the drive again.
       console.error(JSON.stringify({ event: "durable_task_drive_failed", error: errorInfo(error).message }));
       throw error;
     } finally {
-      clearInterval(heartbeat);
+      heartbeat.abort();
       this.driving = false;
     }
     await this.scheduleNext();
@@ -469,66 +521,56 @@ export class DurableTaskDO<E = unknown> extends DurableObject<E> {
 
   /** The alarm the stored instance needs: its wake time (or now), or none once it has finished. */
   private async scheduleNext(): Promise<void> {
-    const r = await this.record();
+    const r = this.record();
     if (!r || !ACTIVE.has(r.state)) await this.ctx.storage.deleteAlarm();
     else await this.ctx.storage.setAlarm(Math.max(Date.now(), r.wakeAt ?? 0));
     await this.ctx.storage.sync();
   }
 
-  private async finish(generation: number, patch: Partial<DurableTaskInstanceRecord>): Promise<void> {
-    const r = await this.record();
-    if (!r || r.generation !== generation) return;
-    await this.ctx.storage.put(INSTANCE, { ...r, ...patch, updatedAt: Date.now() });
-    await this.ctx.storage.sync();
-  }
-
   /** One replay of the instance's `run`, up to its end or its next wait. */
-  private async drive(): Promise<void> {
-    const r = await this.record();
+  private readonly drive = Effect.fn("DurableTask.drive")(function*(this: DurableTaskDO<E>) {
+    const r = this.record();
     if (!r || !ACTIVE.has(r.state)) return;
-    const now = Date.now();
+    const now = yield* Clock.currentTimeMillis;
     if (r.wakeAt !== null && r.wakeAt > now) return; // an early alarm (the deadman): scheduleNext re-arms at wakeAt
     const cls = durableWorkflowClass(r.task);
     if (!cls) {
       const message = `${r.task} has no durable_object class in this code (registerDurableWorkflow); retrying`;
-      await this.finish(r.generation, { error: { name: "DurableTaskClassMissing", message }, wakeAt: now + CLASS_MISSING_RETRY_MS });
+      yield* this.records.write(r.generation, {}, { error: { name: "DurableTaskClassMissing", message }, wakeAt: now + CLASS_MISSING_RETRY_MS });
       return;
     }
-    await this.finish(r.generation, { state: "running", startedAt: r.startedAt ?? now, wakeAt: null });
-    const replay = new Replay(this.ctx.storage, r, (attempt) => this.beforeAttempt(attempt));
-    type End = { kind: "done"; value: unknown } | { kind: "error"; error: unknown } | Stop;
-    const end: End = await Promise.race([
-      Promise.resolve()
-        .then(() => {
-          const flow = new cls(durableObjectEngineContext((p) => this.ctx.waitUntil(p)) as unknown as ExecutionContext, this.env as never);
-          const event = { payload: structuredClone(r.params), timestamp: new Date(r.createdAt), instanceId: r.id } as WorkflowEvent<unknown>;
-          return flow.run(event, replay.step);
-        })
-        .then((value): End => ({ kind: "done", value }), (error): End => ({ kind: "error", error })),
-      replay.stopped,
-    ]);
-    await replay.settled();
+    if (!(yield* this.records.write(r.generation, {}, { state: "running", startedAt: r.startedAt ?? now, wakeAt: null }))) return;
+    const replay = new Replay(this.records, r, (attempt) => this.beforeAttempt(attempt));
+    const flow = runDurableWorkflow(cls, durableObjectEngineContext((p) => this.ctx.waitUntil(p)), this.env, () => ({
+      payload: structuredClone(r.params), timestamp: new Date(r.createdAt), instanceId: r.id,
+    }) as WorkflowEvent<unknown>, replay.step).pipe(
+      Effect.match({
+        onSuccess: (value) => ({ kind: "done" as const, value }),
+        onFailure: (error) => ({ kind: "error" as const, error }),
+      }),
+    );
+    const end = yield* Effect.raceFirst(flow, Effect.promise(() => replay.stopped));
+    yield* call(() => replay.settled());
+    const finishedAt = yield* Clock.currentTimeMillis;
+    const finish = (patch: Partial<DurableTaskInstanceRecord>) => this.records.write(r.generation, {}, patch);
     switch (end.kind) {
       case "superseded":
         return;
       case "suspend":
-        await this.finish(r.generation, { state: end.state, wakeAt: end.until });
+        yield* finish({ state: end.state, wakeAt: end.until });
         return;
       case "fatal":
-        await this.finish(r.generation, { state: "errored", error: end.error, finishedAt: Date.now(), wakeAt: null });
+        yield* finish({ state: "errored", error: end.error, finishedAt, wakeAt: null });
         return;
       case "error":
-        await this.finish(r.generation, { state: "errored", error: errorInfo(end.error), finishedAt: Date.now(), wakeAt: null });
+        yield* finish({ state: "errored", error: errorInfo(end.error), finishedAt, wakeAt: null });
         return;
       case "done":
-        try {
-          await this.finish(r.generation, { state: "complete", output: end.value ?? null, error: null, finishedAt: Date.now(), wakeAt: null });
-        } catch (error) {
-          await this.finish(r.generation, {
-            state: "errored", error: fatal(`the output cannot be stored: ${errorInfo(error).message}`), finishedAt: Date.now(), wakeAt: null,
-          });
-        }
-        return;
+        yield* finish({ state: "complete", output: end.value ?? null, error: null, finishedAt, wakeAt: null }).pipe(
+          Effect.catch((error) => Clock.currentTimeMillis.pipe(Effect.flatMap((at) => finish({
+            state: "errored", error: fatal(`the output cannot be stored: ${errorInfo(error).message}`), finishedAt: at, wakeAt: null,
+          })))),
+        );
     }
-  }
+  });
 }

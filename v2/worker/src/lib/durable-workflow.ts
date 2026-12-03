@@ -11,7 +11,9 @@
  * A flow writes `class MyWorkflow extends DurableWorkflow<Env, Params>` and its `run(event, step)` exactly as for
  * Workflows; nothing in it knows which engine runs it.
  */
-import { WorkflowEntrypoint } from "cloudflare:workers";
+import { WorkflowEntrypoint, type WorkflowEvent, type WorkflowStep } from "cloudflare:workers";
+import * as Effect from "effect/Effect";
+import type { DurableWorkflowClass } from "./durable-task.ts";
 
 const DO_ENGINE = Symbol.for("camelrun.durable-task.do-engine");
 
@@ -44,3 +46,10 @@ export abstract class DurableWorkflow<E = unknown, P = unknown> extends Workflow
     super(ctx, env);
   }
 }
+
+export const runDurableWorkflow = Effect.fn("DurableWorkflow.run")((
+  cls: DurableWorkflowClass, ctx: DurableObjectEngineContext, env: unknown, event: () => WorkflowEvent<unknown>, step: WorkflowStep,
+) => Effect.tryPromise({
+  try: async () => new cls(ctx as unknown as ExecutionContext, env as never).run(event(), step),
+  catch: (error) => error,
+}));

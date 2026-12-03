@@ -18,10 +18,12 @@
  * Webhook and custom-tool calls still refuse every redirect (`fetchWithoutRedirects`): they carry sealed headers too,
  * and their URL is the contract.
  */
-import { ApiError } from "../types.ts";
-import { assertUrlHostAllowed, type NetworkPolicy } from "./network-policy.ts";
-import { REDIRECT_STATUSES, type Fetcher } from "./no-redirect.ts";
-import { assertSafeWebhookUrl, type WebhookUrlEnv } from "./webhook-url.ts";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import { ProviderError, toApiError } from "../effect/errors.ts";
+import { assertUrlHostAllowedEffect, type NetworkPolicy } from "./network-policy.ts";
+import { discardRedirectBody, fetchManual, hasRedirectLocation, REDIRECT_STATUSES, RedirectFetchError, type Fetcher } from "./no-redirect.ts";
+import { assertSafeWebhookUrlEffect, type WebhookUrlEnv } from "./webhook-url.ts";
 
 export const MAX_MCP_REDIRECTS = 5;
 
@@ -56,41 +58,35 @@ export class McpRedirectError extends Error {
 }
 
 /** Refuses a hop the SSRF guard or the agent's network policy refuses, naming the server and the hop. */
-function validateHop(raw: string, opts: McpRedirectOptions, serverHost: string, hop: number): URL {
-  let url: URL;
-  try {
-    url = assertSafeWebhookUrl(raw, opts.env);
-  } catch (err) {
-    if (hop === 0) throw err;
-    const reason = err instanceof Error ? err.message : String(err);
-    throw new McpRedirectError("mcp_redirect_refused", `MCP server '${opts.server.name}' redirected to a URL the outbound guard refuses: ${reason}`);
-  }
+const validateHop = Effect.fn("McpRedirect.validateHop")(function*(raw: string, opts: McpRedirectOptions, serverHost: string, hop: number) {
+  const url = yield* assertSafeWebhookUrlEffect(raw, opts.env).pipe(Effect.mapError((error) =>
+    hop === 0 ? error : new McpRedirectError("mcp_redirect_refused",
+      `MCP server '${opts.server.name}' redirected to a URL the outbound guard refuses: ${error.message}`)));
   if (hop > 0 && opts.network && url.hostname !== serverHost) {
-    try {
-      assertUrlHostAllowed(url, opts.network);
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
-      throw new McpRedirectError("mcp_redirect_refused", `MCP server '${opts.server.name}' redirected off its host: ${reason}`);
-    }
+    yield* assertUrlHostAllowedEffect(url, opts.network).pipe(Effect.mapError((error) =>
+      new McpRedirectError("mcp_redirect_refused", `MCP server '${opts.server.name}' redirected off its host: ${error.message}`)));
   }
   return url;
-}
+});
+
+const isSafeRedirectMethod = Schema.is(Schema.Literals(["GET", "HEAD"]));
+const isMethodPreservingRedirect = Schema.is(Schema.Literals([307, 308]));
 
 function replayable(body: RequestInit["body"]): boolean {
   return body == null || typeof body === "string" || body instanceof ArrayBuffer || ArrayBuffer.isView(body) || body instanceof URLSearchParams;
 }
 
-export async function fetchMcpWithRedirects(
+const fetchMcpWithRedirectsEffect = Effect.fn("McpRedirect.fetch")(function*(
   fetcher: Fetcher,
   input: string | URL | Request,
   init: RequestInit,
   opts: McpRedirectOptions,
-): Promise<Response> {
+) {
   const maxRedirects = opts.maxRedirects ?? MAX_MCP_REDIRECTS;
   const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-  let current = validateHop(rawUrl, opts, "", 0);
+  let current = yield* validateHop(rawUrl, opts, "", 0);
   // The configured server's origin holds the credentials; its host is the one a network policy need not list.
-  const configured = opts.server.url === rawUrl ? current : assertSafeWebhookUrl(opts.server.url, opts.env);
+  const configured = opts.server.url === rawUrl ? current : yield* assertSafeWebhookUrlEffect(opts.server.url, opts.env);
   const method = (init.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
   const headers = new Headers(init.headers ?? (input instanceof Request ? input.headers : undefined));
   const body = init.body;
@@ -98,48 +94,45 @@ export async function fetchMcpWithRedirects(
   let dropped: string[] = [];
 
   for (let hop = 0; ; hop++) {
-    const response = await fetcher(current.toString(), { ...init, method, headers: sendHeaders, body, redirect: "manual" });
+    const response = yield* fetchManual(fetcher, current.toString(), { ...init, method, headers: sendHeaders, body });
     if ((response.type as string) === "opaqueredirect") {
-      await response.body?.cancel().catch(() => {});
-      throw new McpRedirectError("mcp_redirect_refused", `MCP server '${opts.server.name}' sent a redirect without a readable Location`);
+      yield* discardRedirectBody(response);
+      return yield* Effect.fail(new McpRedirectError("mcp_redirect_refused", `MCP server '${opts.server.name}' sent a redirect without a readable Location`));
     }
     if (!REDIRECT_STATUSES.has(response.status)) {
       if (dropped.length > 0 && (response.status === 401 || response.status === 403)) {
-        await response.body?.cancel().catch(() => {});
-        throw new ApiError(
-          502,
-          "mcp_redirect_credentials_dropped",
-          `MCP server '${opts.server.name}' redirected to another origin (${current.origin}), which answered HTTP ${response.status}: ` +
+        yield* discardRedirectBody(response);
+        return yield* new ProviderError({
+          code: "mcp_redirect_credentials_dropped",
+          message: `MCP server '${opts.server.name}' redirected to another origin (${current.origin}), which answered HTTP ${response.status}: ` +
             `its credentials (${dropped.join(", ")}) are sent only to ${configured.origin}. Set the server's URL to the new endpoint.`,
-        );
+        });
       }
       return response;
     }
     const location = response.headers.get("location");
-    await response.body?.cancel().catch(() => {});
-    if (!location) {
-      throw new McpRedirectError("mcp_redirect_refused", `MCP server '${opts.server.name}' sent HTTP ${response.status} without a Location header`);
+    yield* discardRedirectBody(response);
+    if (!hasRedirectLocation(location)) {
+      return yield* Effect.fail(new McpRedirectError("mcp_redirect_refused", `MCP server '${opts.server.name}' sent HTTP ${response.status} without a Location header`));
     }
     if (hop >= maxRedirects) {
-      throw new McpRedirectError("mcp_redirect_limit", `MCP server '${opts.server.name}' redirected more than ${maxRedirects} times`);
+      return yield* Effect.fail(new McpRedirectError("mcp_redirect_limit", `MCP server '${opts.server.name}' redirected more than ${maxRedirects} times`));
     }
-    let next: URL;
-    try {
-      next = new URL(location, current);
-    } catch {
-      throw new McpRedirectError("mcp_redirect_refused", `MCP server '${opts.server.name}' sent an invalid redirect Location`);
-    }
-    if (method !== "GET" && method !== "HEAD" && response.status !== 307 && response.status !== 308) {
-      throw new McpRedirectError(
+    const next = yield* Effect.try({
+      try: () => new URL(location, current),
+      catch: () => new McpRedirectError("mcp_redirect_refused", `MCP server '${opts.server.name}' sent an invalid redirect Location`),
+    });
+    if (!isSafeRedirectMethod(method) && !isMethodPreservingRedirect(response.status)) {
+      return yield* Effect.fail(new McpRedirectError(
         "mcp_redirect_refused",
         `MCP server '${opts.server.name}' answered ${method} with HTTP ${response.status} to ${next.origin}${next.pathname}; ` +
           "only 307 and 308 keep the request body. Set the server's URL to the new endpoint.",
-      );
+      ));
     }
     if (!replayable(body)) {
-      throw new McpRedirectError("mcp_redirect_refused", `MCP server '${opts.server.name}' redirected a streamed request body, which cannot be sent again`);
+      return yield* Effect.fail(new McpRedirectError("mcp_redirect_refused", `MCP server '${opts.server.name}' redirected a streamed request body, which cannot be sent again`));
     }
-    current = validateHop(next.toString(), opts, configured.hostname, hop + 1);
+    current = yield* validateHop(next.toString(), opts, configured.hostname, hop + 1);
     if (current.origin === configured.origin) {
       sendHeaders = headers;
       dropped = [];
@@ -162,4 +155,16 @@ export async function fetchMcpWithRedirects(
       }
     }
   }
+});
+
+export function fetchMcpWithRedirects(
+  fetcher: Fetcher,
+  input: string | URL | Request,
+  init: RequestInit,
+  opts: McpRedirectOptions,
+): Promise<Response> {
+  return Effect.runPromise(fetchMcpWithRedirectsEffect(fetcher, input, init, opts).pipe(
+    Effect.mapError((error) => error instanceof RedirectFetchError ? error.cause
+      : error instanceof McpRedirectError ? error : toApiError(error)),
+  ));
 }

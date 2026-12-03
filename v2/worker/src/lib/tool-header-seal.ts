@@ -13,6 +13,10 @@
 // for a run (lazy, no mass wake-up). TOOL_HEADER_SEALING=read stores plain values (deploy 1 of 2: every object first
 // runs code that can open sealed values, so a rollback never leaves values old code can't read).
 
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { BadRequestError, ConfigError, fromApiError, toApiError, type DomainError } from "../effect/errors.ts";
 import { openSecretBound, sealSecretBound, vaultSecret, type VaultEnv } from "../crypto.ts";
 import { ApiError, type CustomToolSpec, type McpServerSpec } from "../types.ts";
 
@@ -33,20 +37,44 @@ const TOOL_HEADER_KEY_SOURCES: Readonly<Record<string, (env: ToolHeaderSealEnv) 
 };
 export const CURRENT_TOOL_HEADER_KEY_ID = "vs1";
 
-export async function toolHeaderKey(env: ToolHeaderSealEnv, kid: string): Promise<string> {
+class HeaderCryptoError extends Schema.TaggedError<HeaderCryptoError>()("HeaderCryptoError", { cause: Schema.Unknown }) {}
+
+type HeaderError = DomainError | HeaderCryptoError;
+
+const headerError = (cause: unknown): HeaderError =>
+  cause instanceof ApiError ? fromApiError(cause) : new HeaderCryptoError({ cause });
+
+const run = <A>(effect: Effect.Effect<A, HeaderError>): Promise<A> =>
+  Effect.runPromise(effect.pipe(Effect.mapError((error) =>
+    error._tag === "HeaderCryptoError" ? error.cause : toApiError(error))));
+
+const getKey = Effect.fn("ToolHeaderSeal.getKey")(function*(env: ToolHeaderSealEnv, kid: string) {
   const source = Object.hasOwn(TOOL_HEADER_KEY_SOURCES, kid) ? TOOL_HEADER_KEY_SOURCES[kid] : undefined;
   if (!source) {
-    throw new ApiError(500, "tool_header_key_unknown", `A stored header was sealed with key "${kid}", which this deployment does not have`);
+    return yield* new ConfigError({
+      code: "tool_header_key_unknown",
+      message: `A stored header was sealed with key "${kid}", which this deployment does not have`,
+    });
   }
-  return source(env);
+  return yield* Effect.tryPromise({ try: () => source(env), catch: headerError });
+});
+
+export function toolHeaderKey(env: ToolHeaderSealEnv, kid: string): Promise<string> {
+  return run(getKey(env, kid));
+}
+
+function sealingMode(env: ToolHeaderSealEnv): "seal" | "read" | ConfigError {
+  const raw = env.TOOL_HEADER_SEALING;
+  if (raw === undefined || raw === "" || raw === "seal") return "seal";
+  if (raw === "read") return "read";
+  return new ConfigError({ code: "invalid_setting", message: 'TOOL_HEADER_SEALING must be "seal" or "read"' });
 }
 
 /** `seal` (default): new and old plain values are sealed when stored. `read`: values are stored as given; sealed ones still open. */
 export function toolHeaderSealingMode(env: ToolHeaderSealEnv): "seal" | "read" {
-  const raw = env.TOOL_HEADER_SEALING;
-  if (raw === undefined || raw === "" || raw === "seal") return "seal";
-  if (raw === "read") return "read";
-  throw new ApiError(500, "invalid_setting", 'TOOL_HEADER_SEALING must be "seal" or "read"');
+  const mode = sealingMode(env);
+  if (mode instanceof ConfigError) throw toApiError(mode);
+  return mode;
 }
 
 export function isSealedHeaderValue(value: unknown): value is string {
@@ -71,117 +99,128 @@ function label(owner: HeaderOwner, header: string): string {
   return `${owner.kind === "mcp" ? "MCP server" : "Webhook tool"} "${owner.name}" header "${header}"`;
 }
 
-async function openValue(env: ToolHeaderSealEnv, tenantId: string, owner: HeaderOwner, header: string, value: string): Promise<string> {
+const openValue = Effect.fn("ToolHeaderSeal.open")(function*(
+  env: ToolHeaderSealEnv, tenantId: string, owner: HeaderOwner, header: string, value: string,
+) {
   const parsed = parseSealed(value);
-  if (!parsed) throw new ApiError(500, "tool_header_unsealable", `${label(owner, header)} is a malformed sealed value`);
-  let key: string;
-  try {
-    key = await toolHeaderKey(env, parsed.kid);
-  } catch (error) {
-    if (error instanceof ApiError && error.code === "tool_header_key_unknown") {
-      throw new ApiError(500, "tool_header_key_unknown", `${label(owner, header)} was sealed with key "${parsed.kid}", which this deployment does not have`);
-    }
-    throw error;
+  if (!parsed) return yield* new ConfigError({ code: "tool_header_unsealable", message: `${label(owner, header)} is a malformed sealed value` });
+  const key = yield* getKey(env, parsed.kid).pipe(Effect.mapError((error) =>
+    error._tag === "ConfigError" && error.code === "tool_header_key_unknown"
+      ? new ConfigError({
+        code: error.code,
+        message: `${label(owner, header)} was sealed with key "${parsed.kid}", which this deployment does not have`,
+      })
+      : error));
+  return yield* Effect.tryPromise({
+    try: () => openSecretBound(parsed.sealed, key, aad(parsed.kid, tenantId, header)),
+    catch: () => new ConfigError({
+      code: "tool_header_unsealable",
+      message: `${label(owner, header)} can't be decrypted with key "${parsed.kid}" (was VAULT_SECRET changed?). Set the header again`,
+    }),
+  });
+});
+
+const openHeaders = Effect.fn("ToolHeaderSeal.openHeaders")(function*(
+  env: ToolHeaderSealEnv, tenantId: string, owner: HeaderOwner, headers: Record<string, string> | undefined,
+) {
+  if (!headers) return headers;
+  const entries = Object.entries(headers);
+  if (!entries.some(([, v]) => isSealedHeaderValue(v))) return headers;
+  const out: Record<string, string> = {};
+  for (const [name, value] of entries) {
+    out[name] = isSealedHeaderValue(value) ? yield* openValue(env, tenantId, owner, name, value) : value;
   }
-  try {
-    return await openSecretBound(parsed.sealed, key, aad(parsed.kid, tenantId, header));
-  } catch {
-    throw new ApiError(500, "tool_header_unsealable", `${label(owner, header)} can't be decrypted with key "${parsed.kid}" (was VAULT_SECRET changed?). Set the header again`);
-  }
-}
+  return out;
+});
 
 /**
  * The headers as the outbound request sends them. Sealed values are opened; a plain value (a row from before sealing,
  * or a stateless run's own spec) is sent as stored. A value that can't be opened throws `tool_header_unsealable` or
  * `tool_header_key_unknown`, naming the server or tool and the header.
  */
-export async function openToolHeaders(
+export function openToolHeaders(
   env: ToolHeaderSealEnv,
   tenantId: string,
   owner: HeaderOwner,
   headers: Record<string, string> | undefined,
 ): Promise<Record<string, string> | undefined> {
-  if (!headers) return headers;
-  const entries = Object.entries(headers);
-  if (!entries.some(([, v]) => isSealedHeaderValue(v))) return headers;
-  const out: Record<string, string> = {};
-  for (const [name, value] of entries) {
-    out[name] = isSealedHeaderValue(value) ? await openValue(env, tenantId, owner, name, value) : value;
-  }
-  return out;
+  return run(openHeaders(env, tenantId, owner, headers));
 }
 
-async function sealValue(env: ToolHeaderSealEnv, tenantId: string, owner: HeaderOwner, header: string, value: string): Promise<string> {
+const sealValue = Effect.fn("ToolHeaderSeal.seal")(function*(
+  env: ToolHeaderSealEnv, tenantId: string, owner: HeaderOwner, header: string, value: string,
+) {
   if (isSealedHeaderValue(value)) {
     // A sealed value given back (a config read and written again): kept when it opens for this header and tenant.
-    try {
-      await openValue(env, tenantId, owner, header, value);
-    } catch (error) {
-      if (error instanceof ApiError && error.code === "tool_header_key_unknown") throw error;
-      throw new ApiError(400, "invalid_request", `${label(owner, header)}: a value starting with "${SEALED_HEADER_PREFIX}" is reserved for sealed values`);
-    }
+    yield* openValue(env, tenantId, owner, header, value).pipe(Effect.mapError((error) =>
+      error._tag === "ConfigError" && error.code === "tool_header_key_unknown"
+        ? error
+        : new BadRequestError({
+          code: "invalid_request",
+          message: `${label(owner, header)}: a value starting with "${SEALED_HEADER_PREFIX}" is reserved for sealed values`,
+        })));
     return value;
   }
-  if (toolHeaderSealingMode(env) === "read") return value;
+  const mode = sealingMode(env);
+  if (mode instanceof ConfigError) return yield* mode;
+  if (mode === "read") return value;
   const kid = CURRENT_TOOL_HEADER_KEY_ID;
-  return `${SEALED_HEADER_PREFIX}${kid}.${await sealSecretBound(value, await toolHeaderKey(env, kid), aad(kid, tenantId, header))}`;
-}
+  const key = yield* getKey(env, kid);
+  const sealed = yield* Effect.tryPromise({ try: () => sealSecretBound(value, key, aad(kid, tenantId, header)), catch: headerError });
+  return `${SEALED_HEADER_PREFIX}${kid}.${sealed}`;
+});
 
 type WithHeaders = { mcpServers?: McpServerSpec[] | null; tools?: CustomToolSpec[] | null };
 
-async function mapHeaders<T extends WithHeaders>(
+const mapHeaders = Effect.fn("ToolHeaderSeal.mapHeaders")(function*<T extends WithHeaders>(
   cfg: T,
-  fn: (owner: HeaderOwner, headers: Record<string, string>) => Promise<Record<string, string>>,
-): Promise<T> {
+  fn: (owner: HeaderOwner, headers: Record<string, string>) => Effect.Effect<Record<string, string>, HeaderError>,
+) {
   const servers = Array.isArray(cfg.mcpServers) ? cfg.mcpServers : null;
   const tools = Array.isArray(cfg.tools) ? cfg.tools : null;
   const hasHeaders = (items: Array<{ headers?: unknown }> | null) =>
-    items?.some((i) => i && typeof i.headers === "object" && i.headers !== null && Object.keys(i.headers).length > 0);
+    items?.some((item) => item && typeof item.headers === "object" && item.headers !== null && Object.keys(item.headers).length > 0);
   if (!hasHeaders(servers) && !hasHeaders(tools)) return cfg;
-  const each = async <S extends { name: string; headers?: Record<string, string> }>(items: S[], kind: HeaderOwner["kind"]) =>
-    Promise.all(items.map(async (item) =>
+  const each = <S extends { name: string; headers?: Record<string, string> }>(items: S[], kind: HeaderOwner["kind"]) =>
+    Effect.forEach(items, (item) =>
       item && item.headers && typeof item.headers === "object" && Object.keys(item.headers).length > 0
-        ? { ...item, headers: await fn({ kind, name: String(item.name) }, item.headers) }
-        : item));
+        ? fn({ kind, name: String(item.name) }, item.headers).pipe(Effect.map((headers) => ({ ...item, headers })))
+        : Effect.succeed(item), { concurrency: "unbounded" });
   return {
     ...cfg,
-    ...(servers ? { mcpServers: await each(servers, "mcp") } : {}),
-    ...(tools ? { tools: await each(tools, "tool") } : {}),
+    ...(servers ? { mcpServers: yield* each(servers, "mcp") } : {}),
+    ...(tools ? { tools: yield* each(tools, "tool") } : {}),
   };
-}
+});
 
-/** The config with every header value sealed (or, with TOOL_HEADER_SEALING=read, as given). Inputs are not changed. */
-export async function sealConfigHeaders<T extends WithHeaders>(env: ToolHeaderSealEnv, tenantId: string, cfg: T): Promise<T> {
-  return mapHeaders(cfg, async (owner, headers) => {
+const sealConfig = <T extends WithHeaders>(env: ToolHeaderSealEnv, tenantId: string, cfg: T) =>
+  mapHeaders(cfg, (owner, headers) => Effect.gen(function*() {
     const out: Record<string, string> = {};
     for (const [name, value] of Object.entries(headers)) {
-      out[name] = typeof value === "string" ? await sealValue(env, tenantId, owner, name, value) : value;
+      out[name] = typeof value === "string" ? yield* sealValue(env, tenantId, owner, name, value) : value;
     }
     return out;
-  });
+  }));
+
+/** The config with every header value sealed (or, with TOOL_HEADER_SEALING=read, as given). Inputs are not changed. */
+export function sealConfigHeaders<T extends WithHeaders>(env: ToolHeaderSealEnv, tenantId: string, cfg: T): Promise<T> {
+  return run(sealConfig(env, tenantId, cfg));
 }
 
 /**
  * The config with every header value opened, for an RPC result another object or the Worker reads. A value that
  * can't be opened stays sealed: reads (redacted) still work, and the run or write that needs it fails by name.
  */
-export async function openConfigHeaders<T extends WithHeaders>(env: ToolHeaderSealEnv, tenantId: string, cfg: T): Promise<T> {
-  return mapHeaders(cfg, async (owner, headers) => {
+export function openConfigHeaders<T extends WithHeaders>(env: ToolHeaderSealEnv, tenantId: string, cfg: T): Promise<T> {
+  return run(mapHeaders(cfg, (owner, headers) => Effect.gen(function*() {
     const out: Record<string, string> = {};
     for (const [name, value] of Object.entries(headers)) {
-      if (!isSealedHeaderValue(value)) {
-        out[name] = value;
-        continue;
-      }
-      try {
-        out[name] = await openValue(env, tenantId, owner, name, value);
-      } catch (error) {
-        if (!(error instanceof ApiError) || !error.code.startsWith("tool_header_")) throw error;
-        out[name] = value;
-      }
+      out[name] = !isSealedHeaderValue(value) ? value : yield* openValue(env, tenantId, owner, name, value).pipe(
+        Effect.catchIf((error) => error._tag !== "HeaderCryptoError" && error.code.startsWith("tool_header_"), () => Effect.succeed(value)),
+      );
     }
     return out;
-  });
+  })));
 }
 
 /**
@@ -205,21 +244,23 @@ export function needsHeaderSealing(env: ToolHeaderSealEnv, cfg: WithHeaders): bo
   return toolHeaderSealingMode(env) === "seal" && headerSealState(cfg).split(",").includes("plain");
 }
 
+const decodeConfigJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+
 function parseConfigJson(json: string): WithHeaders | null {
-  try {
-    const parsed = JSON.parse(json) as unknown;
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as WithHeaders : null;
-  } catch {
-    return null;
-  }
+  const parsed = Option.getOrUndefined(decodeConfigJson(json));
+  return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as WithHeaders : null;
 }
 
-/** A channel's stored agent config (JSON text) with its header values sealed; text that isn't a config is kept. */
-export async function sealConfigJson(env: ToolHeaderSealEnv, tenantId: string, json: string): Promise<string> {
+const sealJson = Effect.fn("ToolHeaderSeal.sealConfigJson")(function*(env: ToolHeaderSealEnv, tenantId: string, json: string) {
   const cfg = parseConfigJson(json);
   if (!cfg) return json;
-  const sealed = await sealConfigHeaders(env, tenantId, cfg);
+  const sealed = yield* sealConfig(env, tenantId, cfg);
   return sealed === cfg ? json : JSON.stringify(sealed);
+});
+
+/** A channel's stored agent config (JSON text) with its header values sealed; text that isn't a config is kept. */
+export function sealConfigJson(env: ToolHeaderSealEnv, tenantId: string, json: string): Promise<string> {
+  return run(sealJson(env, tenantId, json));
 }
 
 export function configJsonNeedsSealing(env: ToolHeaderSealEnv, json: string): boolean {

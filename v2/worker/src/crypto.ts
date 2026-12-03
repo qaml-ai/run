@@ -1,5 +1,9 @@
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { importPKCS8, SignJWT } from "jose";
-import { ApiError, type Env } from "./types.ts";
+import { ServiceUnavailableError, toApiError, type DomainError } from "./effect/errors.ts";
+import type { Env } from "./types.ts";
 import { isProductionRuntime } from "./lib/runtime-env.ts";
 
 const encoder = new TextEncoder();
@@ -12,6 +16,15 @@ const ED25519_PKCS8_PREFIX = new Uint8Array([
 
 const vaultKeyCache = new Map<string, Promise<CryptoKey>>();
 const ed25519KeyCache = new Map<string, Promise<{ kid: string; key: CryptoKey }>>();
+
+class CryptoOperationError extends Schema.TaggedError<CryptoOperationError>()("CryptoOperationError", { cause: Schema.Unknown }) {}
+
+const cryptoOperation = <A>(operation: () => Promise<A>) =>
+  Effect.tryPromise({ try: operation, catch: (cause) => new CryptoOperationError({ cause }) });
+
+const runCrypto = <A>(effect: Effect.Effect<A, DomainError | CryptoOperationError>): Promise<A> =>
+  Effect.runPromise(effect.pipe(Effect.mapError((error) =>
+    error._tag === "CryptoOperationError" ? error.cause : toApiError(error))));
 
 export function bytesToHex(bytes: Uint8Array): string {
   let out = "";
@@ -177,8 +190,11 @@ export interface VaultEnv {
   STRIPE_MODE?: string;
 }
 
-function vaultSecretMissing(): ApiError {
-  return new ApiError(503, "vault_secret_missing", "VAULT_SECRET is not set on this deployment: set it as a Worker secret (wrangler secret put VAULT_SECRET)");
+function vaultSecretMissing(): ServiceUnavailableError {
+  return new ServiceUnavailableError({
+    code: "vault_secret_missing",
+    message: "VAULT_SECRET is not set on this deployment: set it as a Worker secret (wrangler secret put VAULT_SECRET)",
+  });
 }
 
 /**
@@ -189,115 +205,102 @@ function vaultSecretMissing(): ApiError {
 export function vaultSecret(env: VaultEnv): string {
   if (env.VAULT_SECRET) return env.VAULT_SECRET;
   if (env.ALLOW_DEV_VAULT_SECRET === "1" && !isProductionRuntime(env)) return DEV_VAULT_SECRET;
-  throw vaultSecretMissing();
+  throw toApiError(vaultSecretMissing());
 }
 
-async function deriveVaultKey(vaultSecret: string): Promise<CryptoKey> {
-  if (!vaultSecret) throw vaultSecretMissing();
-  const effective = vaultSecret;
-  let cached = vaultKeyCache.get(effective);
+function cachedVaultKey(secret: string): Promise<CryptoKey> {
+  let cached = vaultKeyCache.get(secret);
   if (!cached) {
     cached = (async () => {
-      const hash = await crypto.subtle.digest("SHA-256", encoder.encode(`camelrun-vault-v2:${effective}`));
+      const hash = await crypto.subtle.digest("SHA-256", encoder.encode(`camelrun-vault-v2:${secret}`));
       return crypto.subtle.importKey("raw", hash, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
     })();
-    vaultKeyCache.set(effective, cached);
+    vaultKeyCache.set(secret, cached);
   }
   return cached;
 }
 
-export async function sealSecret(plaintext: string, vaultSecret: string): Promise<string> {
-  const key = await deriveVaultKey(vaultSecret);
-  const iv = new Uint8Array(12);
-  crypto.getRandomValues(iv);
-  const ciphertext = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv },
-    key,
-    encoder.encode(plaintext),
-  );
-  return `v1.${toBase64Url(iv)}.${toBase64Url(new Uint8Array(ciphertext))}`;
+const deriveVaultKey = Effect.fn("Crypto.deriveVaultKey")(function*(secret: string) {
+  if (!secret) return yield* vaultSecretMissing();
+  return yield* cryptoOperation(() => cachedVaultKey(secret));
+});
+
+const isVaultEnvelope = Schema.is(Schema.Tuple([Schema.Literals(["v1", "b1"]), Schema.String, Schema.String]));
+
+const seal = Effect.fn("Crypto.seal")(function*(version: "v1" | "b1", plaintext: string, secret: string, aad?: string) {
+  const key = yield* deriveVaultKey(secret);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const options = { name: "AES-GCM", iv, ...(version === "v1" ? {} : { additionalData: encoder.encode(aad) }) };
+  const bytes = yield* cryptoOperation(() => crypto.subtle.encrypt(options, key, encoder.encode(plaintext)));
+  return `${version}.${toBase64Url(iv)}.${toBase64Url(new Uint8Array(bytes))}`;
+});
+
+const open = Effect.fn("Crypto.open")(function*(version: "v1" | "b1", sealed: string, secret: string, aad?: string) {
+  const parts = sealed.split(".");
+  if (!isVaultEnvelope(parts) || parts[0] !== version) {
+    return yield* new CryptoOperationError({ cause: new Error("Malformed sealed secret") });
+  }
+  const key = yield* deriveVaultKey(secret);
+  const [, iv, ciphertext] = parts;
+  const bytes = yield* cryptoOperation(() => crypto.subtle.decrypt({
+    name: "AES-GCM",
+    iv: fromBase64Url(iv) as BufferSource,
+    ...(version === "v1" ? {} : { additionalData: encoder.encode(aad) }),
+  }, key, fromBase64Url(ciphertext) as BufferSource));
+  return decoder.decode(bytes);
+});
+
+export function sealSecret(plaintext: string, vaultSecret: string): Promise<string> {
+  return runCrypto(seal("v1", plaintext, vaultSecret));
 }
 
-export async function openSecret(sealed: string, vaultSecret: string): Promise<string> {
-  const parts = sealed.split(".");
-  if (parts.length !== 3 || parts[0] !== "v1") {
-    throw new Error("Malformed sealed secret");
-  }
-  const key = await deriveVaultKey(vaultSecret);
-  const iv = fromBase64Url(parts[1]!);
-  const cipher = fromBase64Url(parts[2]!);
-  const plainBuf = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: iv as BufferSource },
-    key,
-    cipher as BufferSource,
-  );
-  return decoder.decode(plainBuf);
+export function openSecret(sealed: string, vaultSecret: string): Promise<string> {
+  return runCrypto(open("v1", sealed, vaultSecret));
 }
 
 /**
  * Like `sealSecret`, with `aad` authenticated as AES-GCM additional data: the ciphertext opens only with the same
  * `aad`, so a sealed value moved to another record (whose identity is the aad) fails to decrypt. Format `b1.<iv>.<ct>`.
  */
-export async function sealSecretBound(plaintext: string, vaultSecret: string, aad: string): Promise<string> {
-  const key = await deriveVaultKey(vaultSecret);
-  const iv = new Uint8Array(12);
-  crypto.getRandomValues(iv);
-  const ciphertext = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: encoder.encode(aad) }, key, encoder.encode(plaintext));
-  return `b1.${toBase64Url(iv)}.${toBase64Url(new Uint8Array(ciphertext))}`;
+export function sealSecretBound(plaintext: string, vaultSecret: string, aad: string): Promise<string> {
+  return runCrypto(seal("b1", plaintext, vaultSecret, aad));
 }
 
-export async function openSecretBound(sealed: string, vaultSecret: string, aad: string): Promise<string> {
-  const parts = sealed.split(".");
-  if (parts.length !== 3 || parts[0] !== "b1") throw new Error("Malformed sealed secret");
-  const key = await deriveVaultKey(vaultSecret);
-  const plainBuf = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: fromBase64Url(parts[1]!) as BufferSource, additionalData: encoder.encode(aad) },
-    key,
-    fromBase64Url(parts[2]!) as BufferSource,
-  );
-  return decoder.decode(plainBuf);
+export function openSecretBound(sealed: string, vaultSecret: string, aad: string): Promise<string> {
+  return runCrypto(open("b1", sealed, vaultSecret, aad));
 }
+
+const hmacHex = Effect.fn("Crypto.hmacHex")(function*(message: string, secret: BufferSource) {
+  const key = yield* cryptoOperation(() => crypto.subtle.importKey(
+    "raw", secret, { name: "HMAC", hash: "SHA-256" }, false, ["sign"],
+  ));
+  const mac = yield* cryptoOperation(() => crypto.subtle.sign("HMAC", key, encoder.encode(message)));
+  return bytesToHex(new Uint8Array(mac));
+});
+
+const vaultMac = Effect.fn("Crypto.vaultMac")(function*(secret: string, purpose: string, message: string) {
+  if (!secret) return yield* vaultSecretMissing();
+  const raw = yield* cryptoOperation(() => crypto.subtle.digest("SHA-256", encoder.encode(`camelrun-vault-mac:${purpose}:${secret}`)));
+  return yield* hmacHex(message, raw);
+});
 
 /** HMAC-SHA256(key derived from the vault secret and `purpose`, message), hex. For self-authenticating ids. */
-export async function vaultMacHex(vaultSecret: string, purpose: string, message: string): Promise<string> {
-  if (!vaultSecret) throw vaultSecretMissing();
-  const effective = vaultSecret;
-  const raw = await crypto.subtle.digest("SHA-256", encoder.encode(`camelrun-vault-mac:${purpose}:${effective}`));
-  const key = await crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
-  return bytesToHex(new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(message))));
+export function vaultMacHex(vaultSecret: string, purpose: string, message: string): Promise<string> {
+  return runCrypto(vaultMac(vaultSecret, purpose, message));
 }
 
-export async function signWebhookPayload(
-  payloadText: string,
-  secret: string,
-  timestamp?: number,
-): Promise<{ signature: string; timestamp: number }> {
-  const ts = timestamp ?? Math.floor(Date.now() / 1000);
-  const signingInput = `${ts}.${payloadText}`;
-  const key = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const mac = await crypto.subtle.sign("HMAC", key, encoder.encode(signingInput));
-  return {
-    signature: `t=${ts},v1=${bytesToHex(new Uint8Array(mac))}`,
-    timestamp: ts,
-  };
+const signWebhook = Effect.fn("Crypto.signWebhook")(function*(payloadText: string, secret: string, timestamp?: number) {
+  const ts = timestamp ?? Math.floor((yield* Clock.currentTimeMillis) / 1000);
+  const mac = yield* hmacHex(`${ts}.${payloadText}`, encoder.encode(secret));
+  return { signature: `t=${ts},v1=${mac}`, timestamp: ts };
+});
+
+export function signWebhookPayload(payloadText: string, secret: string, timestamp?: number): Promise<{ signature: string; timestamp: number }> {
+  return runCrypto(signWebhook(payloadText, secret, timestamp));
 }
 
-export async function computeRawHmacHex(payloadText: string, secret: string): Promise<string> {
-  const key = await crypto.subtle.importKey(
-    "raw",
-    encoder.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"],
-  );
-  const mac = await crypto.subtle.sign("HMAC", key, encoder.encode(payloadText));
-  return bytesToHex(new Uint8Array(mac));
+export function computeRawHmacHex(payloadText: string, secret: string): Promise<string> {
+  return runCrypto(hmacHex(payloadText, encoder.encode(secret)));
 }
 
 function decodeKeyMaterial(raw: string): Uint8Array {
@@ -354,18 +357,18 @@ async function importCamelfsSigningKey(spec: string): Promise<{ kid: string; key
   return cached;
 }
 
-export async function mintCamelfsToken(
+const mintCamelfs = Effect.fn("Crypto.mintCamelfsToken")(function*(
   env: Pick<Env, "CAMELFS_SIGNING_KEY" | "CAMELFS_DEV_TOKEN">,
   tenantId: string,
   lineage = "*",
   scopes: string[] = ["repo:read", "repo:write", "vm:exec"],
   ttlSeconds = 300,
-): Promise<string> {
+) {
   const signingSpec = env.CAMELFS_SIGNING_KEY?.trim();
   if (signingSpec) {
-    const { kid, key } = await importCamelfsSigningKey(signingSpec);
-    const nowSec = Math.floor(Date.now() / 1000);
-    return new SignJWT({
+    const { kid, key } = yield* cryptoOperation(() => importCamelfsSigningKey(signingSpec));
+    const nowSec = Math.floor((yield* Clock.currentTimeMillis) / 1000);
+    return yield* cryptoOperation(() => new SignJWT({
       lin: lineage,
       scopes,
     })
@@ -374,10 +377,20 @@ export async function mintCamelfsToken(
       .setSubject(tenantId)
       .setIssuedAt(nowSec)
       .setExpirationTime(nowSec + ttlSeconds)
-      .sign(key);
+      .sign(key));
   }
   if (env.CAMELFS_DEV_TOKEN) {
     return env.CAMELFS_DEV_TOKEN;
   }
-  throw new Error("Neither CAMELFS_SIGNING_KEY nor CAMELFS_DEV_TOKEN is configured");
+  return yield* new CryptoOperationError({ cause: new Error("Neither CAMELFS_SIGNING_KEY nor CAMELFS_DEV_TOKEN is configured") });
+});
+
+export function mintCamelfsToken(
+  env: Pick<Env, "CAMELFS_SIGNING_KEY" | "CAMELFS_DEV_TOKEN">,
+  tenantId: string,
+  lineage?: string,
+  scopes?: string[],
+  ttlSeconds?: number,
+): Promise<string> {
+  return runCrypto(mintCamelfs(env, tenantId, lineage, scopes, ttlSeconds));
 }

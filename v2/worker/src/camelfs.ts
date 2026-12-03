@@ -1,3 +1,5 @@
+import * as Effect from "effect/Effect";
+import { containerIo, daemonHttpError, parseDaemonJson, runContainer } from "./camelfs/container-effect.ts";
 import { mintCamelfsToken, randomId } from "./crypto.ts";
 import type { CamelfsLineageDO } from "./camelfs/lineage-do.ts";
 import { decodeVmLineage, type WriteDurabilityMode } from "./camelfs/objects.ts";
@@ -201,6 +203,70 @@ export function useCloudflareCamelfsBackend(env: CamelFsClientEnv): boolean {
   return Boolean(env.CAMELFS_LINEAGE_DO && env.CAMELFS_BUCKET && !env.CAMELFS_URL);
 }
 
+interface CamelFsHttpOptions {
+  lineage?: string;
+  scopes?: string[];
+  query?: Record<string, string | number | boolean | undefined | null>;
+  body?: unknown;
+}
+
+const requestCamelfs = Effect.fn("CamelFsClient.request")(function*<T>(
+  env: CamelFsClientEnv,
+  baseUrl: string,
+  tenantId: string,
+  method: string,
+  path: string,
+  options?: CamelFsHttpOptions,
+) {
+  const token = yield* containerIo(() => mintCamelfsToken(
+    env,
+    tenantId,
+    options?.lineage ?? "*",
+    options?.scopes ?? ["repo:read", "repo:write", "vm:exec"],
+  ));
+
+  const url = new URL(`${baseUrl}${path}`);
+  if (options?.query) {
+    for (const [k, v] of Object.entries(options.query)) {
+      if (v !== undefined && v !== null && v !== "") {
+        url.searchParams.set(k, String(v));
+      }
+    }
+  }
+
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+    Accept: "application/json",
+    "X-Camel-Tenant": tenantId,
+  };
+  let bodyStr: string | undefined;
+  if (options?.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    bodyStr = JSON.stringify(options.body);
+  }
+
+  const res = yield* Effect.promise(() => fetch(url.toString(), {
+    method,
+    headers,
+    body: bodyStr,
+  }));
+
+  const text = yield* Effect.promise(() => res.text());
+  const parsed = parseDaemonJson(text);
+  if (!res.ok) {
+    return yield* daemonHttpError(parsed, res.status, `camelfs_${res.status}`, text || `camelfsd HTTP ${res.status}`);
+  }
+  return parsed as T;
+});
+
+const camelfsHealth = Effect.fn("CamelFsClient.healthz")(function*(baseUrl: string) {
+  const res = yield* Effect.promise(() => fetch(`${baseUrl}/healthz`));
+  if (!res.ok) {
+    return yield* daemonHttpError(null, res.status, "camelfs_unhealthy", `camelfsd healthz returned ${res.status}`);
+  }
+  return yield* Effect.promise(() => res.json() as Promise<{ ok: boolean }>);
+});
+
 export class CamelFsClient {
   private readonly baseUrl: string;
   private readonly env: CamelFsClientEnv;
@@ -232,81 +298,15 @@ export class CamelFsClient {
     return decoded;
   }
 
-  private async request<T>(
-    method: string,
-    path: string,
-    options?: {
-      lineage?: string;
-      scopes?: string[];
-      query?: Record<string, string | number | boolean | undefined | null>;
-      body?: unknown;
-    },
-  ): Promise<T> {
-    const token = await mintCamelfsToken(
-      this.env,
-      this.tenantId,
-      options?.lineage ?? "*",
-      options?.scopes ?? ["repo:read", "repo:write", "vm:exec"],
-    );
-
-    const url = new URL(`${this.baseUrl}${path}`);
-    if (options?.query) {
-      for (const [k, v] of Object.entries(options.query)) {
-        if (v !== undefined && v !== null && v !== "") {
-          url.searchParams.set(k, String(v));
-        }
-      }
-    }
-
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${token}`,
-      Accept: "application/json",
-      "X-Camel-Tenant": this.tenantId,
-    };
-    let bodyStr: string | undefined;
-    if (options?.body !== undefined) {
-      headers["Content-Type"] = "application/json";
-      bodyStr = JSON.stringify(options.body);
-    }
-
-    const res = await fetch(url.toString(), {
-      method,
-      headers,
-      body: bodyStr,
-    });
-
-    const text = await res.text();
-    let parsed: unknown = null;
-    if (text) {
-      try {
-        parsed = JSON.parse(text);
-      } catch {
-        parsed = null;
-      }
-    }
-
-    if (!res.ok) {
-      const errObj =
-        parsed && typeof parsed === "object" && "error" in parsed
-          ? (parsed as { error?: { code?: string; message?: string } }).error
-          : undefined;
-      const code = errObj?.code ?? `camelfs_${res.status}`;
-      const message = errObj?.message ?? (text || `camelfsd HTTP ${res.status}`);
-      throw new ApiError(res.status, code, message);
-    }
-
-    return parsed as T;
+  private request<T>(method: string, path: string, options?: CamelFsHttpOptions): Promise<T> {
+    return runContainer(requestCamelfs<T>(this.env, this.baseUrl, this.tenantId, method, path, options));
   }
 
   async healthz(): Promise<{ ok: boolean }> {
     if (this.nativeCloudflare) {
       return { ok: Boolean(this.env.CAMELFS_LINEAGE_DO && this.env.CAMELFS_BUCKET) };
     }
-    const res = await fetch(`${this.baseUrl}/healthz`);
-    if (!res.ok) {
-      throw new ApiError(res.status, "camelfs_unhealthy", `camelfsd healthz returned ${res.status}`);
-    }
-    return (await res.json()) as { ok: boolean };
+    return runContainer(camelfsHealth(this.baseUrl));
   }
 
   async createLineage(lineage?: string): Promise<{
