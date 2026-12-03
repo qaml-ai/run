@@ -110,18 +110,19 @@ export function scrubber(apiKey: string): (text: string) => string {
 /** The most one collection (an account's sessions, or one session's events) may total, so an import fits in memory. */
 const MAX_COLLECTION_BYTES = 32 * 1024 * 1024;
 
-type Get = (path: string) => Effect.Effect<{ body: Json; bytes: number }, CompatError>;
+type CollectionPage = { body: Json; bytes: number };
+type Get = (path: string) => Effect.Effect<CollectionPage, CompatError>;
 /** One object by id: `null` when Anthropic answers 404. */
 type GetOne = (path: string) => Effect.Effect<Json | null, CompatError>;
 
 /** Lists every page of a Managed Agents collection (`{ data, next_page }`, cursor in `page`). */
-const listAll = Effect.fn("AnthropicImport.listAll")(function*(get: Get, path: string) {
+const listAll = Effect.fn("AnthropicImport.listAll")(function*(get: Get, path: string): Effect.fn.Return<Json[], CompatError> {
   const out: Json[] = [];
   let page: string | null = null;
   let total = 0;
   for (let i = 0; i < MAX_PAGES; i++) {
     const sep = path.includes("?") ? "&" : "?";
-    const { body, bytes } = yield* get(page ? `${path}${sep}page=${encodeURIComponent(page)}` : path);
+    const { body, bytes }: CollectionPage = yield* get(page ? `${path}${sep}page=${encodeURIComponent(page)}` : path);
     total += bytes;
     if (total > MAX_COLLECTION_BYTES) {
       return yield* new CompatError(413, "request_too_large", `Anthropic ${path.split("?")[0]} is larger than ${MAX_COLLECTION_BYTES} bytes; import it in parts with session_ids`);
@@ -875,8 +876,9 @@ export const importFromAnthropicEffect = Effect.fn("AnthropicImport.run")(functi
           status: "needs_action",
           reason: `vault '${name}': its credentials are write-only at Anthropic, so none were copied`,
           next_step:
-            "Create the vault in camelRun (POST /v1/vaults) and re-enter each static_bearer and mcp_oauth credential (POST /v1/vaults/:id/credentials); " +
-            "environment_variable credentials are refused. Model keys go in PUT /v2/providers/:provider",
+            "Create the vault in camelRun (POST /v1/vaults) and re-enter each static_bearer, mcp_oauth and environment_variable " +
+            "credential (POST /v1/vaults/:id/credentials; an environment_variable with the same secret_name, networking and " +
+            "injection_location). Model keys go in PUT /v2/providers/:provider",
           docs: DOCS.secrets,
         });
       }

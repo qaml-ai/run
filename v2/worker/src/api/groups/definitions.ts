@@ -8,7 +8,7 @@ import { normalizeWebTools } from "../../lib/web-tool-policy.ts";
 import { redactDefinition, restoreDefinitionForWrite } from "../../lib/redact.ts";
 import { normalizeBrowserConfig } from "../../browser.ts";
 import { normalizeSearchConfig } from "../../pi/web-search.ts";
-import { getTenantStub } from "../../tenant-do.ts";
+import { getTenantStub, isMissingRpcMethod } from "../../tenant-rpc.ts";
 import { ApiError, normalizeCompactOnIdleConfig, type AgentUpsertInput } from "../../types.ts";
 import type { CamelRunApi } from "../contract.ts";
 import { CamelRunAuthMiddleware, CurrentAuth, TenantScope } from "../middleware.ts";
@@ -27,8 +27,8 @@ const definition = Schema.Struct({
 export const DefinitionsGroup = HttpApiGroup.make("definitions").add(
   HttpApiEndpoint.put("putDefinition", item, {
     params, query: optionalQuery("secretsFrom"),
-    headers: { "x-tenant-id": Schema.optionalKey(Schema.String) },
-    payload: Schema.Record(Schema.String, Schema.Unknown), success: definition, error: apiErrors(400, 500),
+    headers: { "x-tenant-id": Schema.optionalKey(Schema.String), "if-none-match": Schema.optionalKey(Schema.String) },
+    payload: Schema.Record(Schema.String, Schema.Unknown), success: definition, error: apiErrors(400, 412, 500, 503),
   })
     .annotate(TenantScope, { scope: "*", allowAdmin: true })
     .annotate(OpenApi.Override, { security: [{ bearer: [] }, { adminKey: [] }] }),
@@ -84,10 +84,22 @@ export function definitionsHandlers(api: typeof CamelRunApi) {
       const { tenantId } = yield* CurrentAuth;
       return yield* legacy(async () => {
         if (!tenantId.trim()) throw new ApiError(400, "invalid_request", "X-Tenant-Id is required");
+        const ifNoneMatch = request.headers["if-none-match"];
+        if (ifNoneMatch !== undefined && ifNoneMatch.trim() !== "*") {
+          throw new ApiError(400, "invalid_request", "`If-None-Match` must be `*` (create only); this API has no ETags");
+        }
         const config = normalizeDefinition(await readJson<AgentUpsertInput>(request));
         const tenant = getTenantStub(env, tenantId);
         const restored = await restoreDefinitionForWrite(tenant, slug, config, query(request, "secretsFrom"));
-        return json(redactDefinition(await tenant.upsertDefinition(slug, restored)));
+        const saved = ifNoneMatch === undefined
+          ? await tenant.upsertDefinition(slug, restored)
+          : await tenant.createDefinition(slug, restored).catch(error => {
+            if (isMissingRpcMethod(error, "createDefinition")) {
+              throw new ApiError(503, "create_only_unavailable", "Create-only writes aren't available on this account yet, so nothing was saved. Try again later today.");
+            }
+            throw error;
+          });
+        return json(redactDefinition(saved));
       });
     }))
     .handle("listDefinitions", Effect.fn("Definitions.list")(function* () {

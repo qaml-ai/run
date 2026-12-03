@@ -69,7 +69,7 @@ describe("Anthropic compatibility handler", () => {
     const key = await mintTenantApiKey(tenantId);
     const sessionId = "sesn_effect_test";
     const doc = {
-      session: { id: sessionId, agent: { tools: [], mcp_servers: [] } },
+      session: { id: sessionId, agent: { model: { id: "mock/echo" }, tools: [], mcp_servers: [] } },
       camelKey: `cma_${sessionId}`,
       camelAgentId: "agt_compatsse",
       logged: [],

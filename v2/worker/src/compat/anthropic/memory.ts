@@ -312,7 +312,7 @@ type ImportedMemory = { path: string; content: string; created_at?: unknown };
  */
 export const importStoreEffect = Effect.fn("AnthropicMemory.importStore")(function*(ctx: MemCtx, src: Json, memories: ImportedMemory[], actor: Actor) {
   const id = String(src.id ?? "");
-  if (!isStoreId(id)) return yield* Effect.fail(invalid(`memory store id '${id.slice(0, 64)}' is not a memory store id`));
+  if (!isStoreId(id)) return yield* Effect.fail(invalid(`memory store id '${String(id).slice(0, 64)}' is not a memory store id`));
   if (memories.length > MAX_MEMORIES_PER_STORE) return yield* Effect.fail(invalid(`memory store ${id} has more than ${MAX_MEMORIES_PER_STORE} memories`));
   const name = yield* compatSync(() => storeName(typeof src.name === "string" && src.name ? src.name : id));
   const description = typeof src.description === "string" ? src.description.slice(0, 1024) : "";

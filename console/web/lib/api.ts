@@ -145,6 +145,10 @@ const AccountSettingsSchema = Struct({
   starterCreditModel: optionalKey(String),
   /** Every agent of the account, counted on the server (no cap): following the default, or with a model of its own. */
   agents: optionalKey(Struct({ followDefault: Number, ownModel: Number, ownModelInKeySet: Number })),
+  /** Get started skipped or finished on the account, `null` when neither. Absent on an older server. */
+  setup: optionalKey(NullOr(Literals(["skipped", "done"]))),
+  /** First run started with an API key or agent token (ms); `null`: none since it was recorded. Absent on an older server. */
+  firstApiKeyRunAt: optionalKey(NullOr(Number)),
 });
 /** `GET` and `PATCH /v2/settings` (V2-L15). Older servers answer 503 `settings_unavailable`. */
 export interface AccountSettings extends Mutable<typeof AccountSettingsSchema.Type> {}
@@ -510,6 +514,32 @@ const MonthlyCapControlSchema = Struct({
 });
 export interface MonthlyCapControl extends Mutable<typeof MonthlyCapControlSchema.Type> {}
 
+const AutoTopUpOffReasonSchema = Literals([
+  "turned_off", "declined", "authentication_required", "expired_card", "charge_failed", "unconfirmed",
+  "card_removed", "cap_removed", "refunded", "disputed", "suspended",
+]);
+export type AutoTopUpOffReason = typeof AutoTopUpOffReasonSchema.Type;
+
+const AutoTopUpSchema = Struct({
+  enabled: Boolean,
+  thresholdUsd: Number,
+  /** Credit each top-up adds; the charge adds the 5.5% processing fee. */
+  amountUsd: Number,
+  card: NullOr(Struct({ brand: String, last4: String })),
+  /** Why it's off; null when on, or never turned on. */
+  offReason: NullOr(AutoTopUpOffReasonSchema),
+  /** Off after a disputed charge until support unlocks it. */
+  locked: Boolean,
+  /** A charge in flight, or one Stripe hasn't confirmed yet (turning on waits for it). */
+  pending: NullOr(Literals(["charging", "unconfirmed"])),
+  /** On, but this month's spend reached the monthly cap, so it isn't charging. */
+  capReached: Boolean,
+  /** Changes with every change to it; turning on sends the one on screen, so a stale page can't turn it back on. */
+  revision: Number,
+});
+/** GET /v2/billing's `autoTopUp`: one saved card, charged once when credit falls below `thresholdUsd`. */
+export interface AutoTopUp extends Mutable<typeof AutoTopUpSchema.Type> {}
+
 const BillingUsageSchema = Struct({
   day: String, model: String, runsCount: Number, inputTokens: Number, outputTokens: Number, vmMs: Number, costUsd: Number,
 });
@@ -529,6 +559,8 @@ const BillingSchema = Struct({
   recent: optionalKey(List(LedgerEntrySchema)),
   /** The self-serve monthly cap; missing from older servers. */
   monthlyCapControl: optionalKey(MonthlyCapControlSchema),
+  /** Present only where auto top-up is available (the server flag is on and the account's object runs the new code). */
+  autoTopUp: optionalKey(AutoTopUpSchema),
 });
 export interface Billing extends Mutable<typeof BillingSchema.Type> {}
 

@@ -17,6 +17,8 @@ const hooks = registerHooks({
   },
 });
 const ch = await import("../worker/src/customer-health.ts");
+const nca = await import("../worker/src/new-customer-alerts.ts");
+const { opsAlertCheck } = await import("../worker/src/ops-api.ts");
 const { TenantDO } = await import("../worker/src/tenant-do.ts");
 hooks.deregister();
 
@@ -65,7 +67,9 @@ test("two agents merge into one account: counts, codes, tools per name, ordering
     run("r4", NOW - 2 * DAY + 1000, "running"),
   ], { tools: { bash: { calls: 1, failed: 1 }, web_search: { calls: 2, failed: 0 } }, costUsd: 0.5 }));
   const h = ch.toCustomerHealth(who(), stats, { listed: 2, with_runs: 2, truncated: false }, null, 30, NOW);
-  assert.deepEqual(h.runs, { total: 4, completed: 1, failed: 2, cancelled: 0, open: 1, completion_rate: 0.3333 });
+  assert.deepEqual(h.runs, { total: 4, completed: 1, failed: 2, cancelled: 0, open: 1, completion_rate: 0.3333, failure_rate: 0.6667, cancelled_rate: 0 });
+  assert.deepEqual(h.agents, { listed: 2, with_runs: 2, read: 2, ever_succeeded: 1, truncated: false }, "an older AgentDO's completed count stands in");
+  assert.equal(h.first_api_run, null);
   assert.deepEqual(h.failed_by_code, [{ code: "max_steps_exceeded", runs: 1 }, { code: "missing_provider_key", runs: 1 }]);
   assert.deepEqual(h.tools, [{ name: "bash", calls: 4, failed: 2 }, { name: "web_search", calls: 2, failed: 0 }]);
   assert.equal(h.tool_calls, 6);
@@ -242,6 +246,7 @@ test("the hourly monitor alerts new customers' failing first runs once, leaving 
   });
   const env = {
     OPS_INTERNAL_DOMAINS: "camelai.com",
+    OPS_ABUSE_ALERT_TENANT_ID: "tnt_ops",
     TENANT_DO: { idFromName: (name: string) => name, get: (name: string) => tenantStub(name) },
     AGENT_DO: {
       idFromName: (name: string) => name,
@@ -265,4 +270,261 @@ test("the hourly monitor alerts new customers' failing first runs once, leaving 
   assert.deepEqual(list.accounts.map((a) => a.account.tenant), ["tnt_fail", "tnt_ok"]);
   assert.deepEqual(list.excluded, { staff: 2, operator: 2, unreadable: 0, over_limit: 0 });
   assert.deepEqual(list.sandbox_boot, { available: false, reason: "not requested" });
+});
+
+// ---- Rates, models, agents that ever succeeded, activity drop-off ----
+
+test("models, rates, per-day runs and agents that ever succeeded merge from each agent's figures", () => {
+  const stats = ch.emptyRunStats();
+  ch.mergeAgentStats(stats, {
+    ...agentStats("tnt_a", [run("a1", NOW - 2 * DAY, "completed"), run("a2", NOW - DAY, "failed", "provider_error")]),
+    runsByDay: { "2026-11-30": 1, "2026-12-01": 1 },
+    models: { "azure/gpt-6-luna": { runs: 2, failed: 1, costUsd: 0.5 } },
+    everCompleted: true,
+  });
+  ch.mergeAgentStats(stats, {
+    ...agentStats("tnt_a", [run("b1", NOW - DAY, "cancelled"), run("b2", NOW - DAY + 5, "failed", "provider_error")]),
+    runsByDay: { "2026-12-01": 2 },
+    models: { "azure/gpt-6-luna": { runs: 1, failed: 1, costUsd: 0.25 }, "anthropic/claude-sonnet-5-5": { runs: 1, failed: 0, costUsd: 0.125 } },
+    everCompleted: false,
+  });
+  const h = ch.toCustomerHealth(who(), stats, { listed: 5, with_runs: 2, truncated: false }, null, 30, NOW,
+    { at: new Date(NOW - 2 * DAY).toISOString(), credential: "api_key" });
+  assert.deepEqual(h.runs, { total: 4, completed: 1, failed: 2, cancelled: 1, open: 0, completion_rate: 0.25, failure_rate: 0.5, cancelled_rate: 0.25 });
+  assert.deepEqual(h.models, [
+    { model: "azure/gpt-6-luna", runs: 3, failed: 2, spend: 750_000 },
+    { model: "anthropic/claude-sonnet-5-5", runs: 1, failed: 0, spend: 125_000 },
+  ]);
+  assert.deepEqual(h.agents, { listed: 5, with_runs: 2, read: 2, ever_succeeded: 1, truncated: false });
+  assert.deepEqual(h.activity, { last_7_days: 4, previous_7_days: 0 });
+  assert.deepEqual(h.first_api_run, { at: new Date(NOW - 2 * DAY).toISOString(), credential: "api_key" });
+});
+
+test("struggling accounts: never succeeded, mostly failing, and activity dropping off", () => {
+  const failing = ch.emptyRunStats();
+  const runs = Array.from({ length: 6 }, (_, i) => run(`f${i}`, NOW - 3 * DAY + i * 60_000, i % 3 === 0 ? "completed" : "failed", "provider_error"));
+  ch.mergeAgentStats(failing, { ...agentStats("t", runs), everCompleted: true });
+  const f = ch.toCustomerHealth(who(), failing, { listed: 1, with_runs: 1, truncated: false }, null, 30, NOW);
+  assert.ok(f.attention.reasons.includes("high_failure_rate"), "4 of 6 finished runs failed");
+  assert.ok(!f.attention.reasons.includes("no_successful_run"));
+  const few = ch.emptyRunStats();
+  ch.mergeAgentStats(few, { ...agentStats("t", runs.slice(0, 4)), everCompleted: true });
+  assert.ok(!ch.toCustomerHealth(who(), few, { listed: 1, with_runs: 1, truncated: false }, null, 30, NOW).attention.reasons.includes("high_failure_rate"),
+    "under 5 finished runs is too few to call a rate");
+
+  const never = ch.emptyRunStats();
+  ch.mergeAgentStats(never, { ...agentStats("t", [run("n1", NOW - 2 * DAY, "failed", "missing_provider_key")]), everCompleted: false });
+  const n = ch.toCustomerHealth(who(), never, { listed: 3, with_runs: 1, truncated: false }, null, 30, NOW);
+  assert.ok(n.attention.reasons.includes("no_successful_run"));
+  const unread = ch.emptyRunStats();
+  ch.mergeAgentStats(unread, { ...agentStats("t", [run("u1", NOW - 2 * DAY, "failed", "x")]), everCompleted: false });
+  assert.ok(!ch.toCustomerHealth(who(), unread, { listed: 3, with_runs: 2, truncated: true }, null, 30, NOW).attention.reasons.includes("no_successful_run"),
+    "an agent left unread may have succeeded");
+  const running = ch.emptyRunStats();
+  ch.mergeAgentStats(running, { ...agentStats("t", [run("r1", NOW - 60_000, "running")]), everCompleted: false });
+  assert.ok(!ch.toCustomerHealth(who(), running, { listed: 1, with_runs: 1, truncated: false }, null, 30, NOW).attention.reasons.includes("no_successful_run"),
+    "a first run still running is not a failure to succeed");
+
+  const dropping = ch.emptyRunStats();
+  ch.mergeAgentStats(dropping, { ...agentStats("t", [run("d1", NOW - 10 * DAY, "completed"), run("d2", NOW - DAY, "completed")]),
+    runsByDay: { "2026-11-22": 6, "2026-11-25": 4, "2026-12-01": 2 }, everCompleted: true });
+  const d = ch.toCustomerHealth(who({ signedUpAt: NOW - 20 * DAY }), dropping, { listed: 1, with_runs: 1, truncated: false }, null, 30, NOW);
+  assert.deepEqual(d.activity, { last_7_days: 2, previous_7_days: 10 });
+  assert.ok(d.attention.reasons.includes("activity_dropping"));
+  assert.equal(ch.activityTrend({ "2026-11-25": 10 }, 7, NOW), null, "a 7-day window cannot compare two weeks");
+  assert.deepEqual(ch.activityTrend({ "2026-11-25": 10, "2026-12-02": 6 }, 14, NOW), { last_7_days: 6, previous_7_days: 10 });
+  const steady = ch.emptyRunStats();
+  ch.mergeAgentStats(steady, { ...agentStats("t", [run("s1", NOW - DAY, "completed")]), runsByDay: { "2026-11-25": 10, "2026-12-01": 6 }, everCompleted: true });
+  assert.ok(!ch.toCustomerHealth(who({ signedUpAt: NOW - 20 * DAY }), steady, { listed: 1, with_runs: 1, truncated: false }, null, 30, NOW)
+    .attention.reasons.includes("activity_dropping"), "6 of 10 is not half");
+});
+
+// ---- Alert destination ----
+
+test("a missing alert destination is a bad health check, and the attention monitor claims nothing and logs the loss", async () => {
+  assert.equal(opsAlertCheck({}).status, "bad");
+  assert.match(opsAlertCheck({}).detail, /OPS_ABUSE_ALERT_TENANT_ID is not set/);
+  assert.equal(opsAlertCheck({ OPS_ABUSE_ALERT_TENANT_ID: "tnt_ops" }).status, "ok");
+
+  const registry = [{ tenantId: "tnt_fail", kind: "self_serve", login: "newdev", email: null, name: null, signIn: "github", createdAt: NOW - 2 * DAY, updatedAt: NOW }];
+  let claimed = 0;
+  const env = {
+    TENANT_DO: { idFromName: (n: string) => n, get: (n: string) => ({
+      listOpsTenants: async () => registry,
+      getProfile: async () => ({ id: n, createdAt: NOW - 2 * DAY, billingMode: "prepaid" }),
+      listAgents: async () => [{ id: "agent:tnt_fail", latestRun: { at: NOW - DAY } }],
+      claimCustomerAttentionAlert: async () => { claimed++; return true; },
+    }) },
+    AGENT_DO: { idFromName: (n: string) => n, get: () => ({
+      getOpsHealthStats: async () => agentStats("tnt_fail", [run("f1", NOW - DAY, "failed", "x"), run("f2", NOW - DAY + 1, "failed", "x")]),
+    }) },
+  } as unknown as Env;
+  const logged = await captureErrors(() => ch.runCustomerAttentionMonitor(env, NOW, async () => assert.fail("nothing is sent")));
+  assert.deepEqual(logged.result, []);
+  assert.equal(claimed, 0, "not claimed: it alerts once a destination is set");
+  assert.deepEqual(logged.lines.map((l) => JSON.parse(l)), [{
+    event: "ops_alert_undelivered", eventType: "ops.customer_attention", due: 1,
+    reason: "OPS_ABUSE_ALERT_TENANT_ID is not set: ops alerts reach no receiver, only Workers Logs",
+  }]);
+});
+
+async function captureErrors<T>(fn: () => Promise<T>): Promise<{ result: T; lines: string[] }> {
+  const lines: string[] = [];
+  const original = console.error;
+  console.error = (line: string) => void lines.push(line);
+  try {
+    return { result: await fn(), lines };
+  } finally {
+    console.error = original;
+  }
+}
+
+// ---- New-customer alerts ----
+
+type Recorder = { recordFirstApiKeyRun(c: "agent_token" | { auth: object; isConsoleSignInKey: boolean; isLegacyConsoleKeyCandidate: boolean }): void };
+const apiKey = { auth: { tenantId: "tnt_a", keyId: "k", scopes: ["*"] }, isConsoleSignInKey: false, isLegacyConsoleKeyCandidate: false };
+const profileColumn = (state: DurableObjectState) => (state.storage.sql.exec(
+  "SELECT first_api_key_run_at AS at, first_api_key_run_credential AS credential FROM tenant_profile WHERE id = 1",
+) as unknown as { toArray(): Array<{ at: number | null; credential: string | null }> }).toArray().map((row) => ({ ...row }))[0];
+
+test("the first API-key run is one record: what GET /v2/settings answers is what the alert reads and claims once", async t => {
+  const state = objectState(t);
+  const tenant = new TenantDO(state, {} as Env);
+  await tenant.initTenant({ tenantId: "tnt_a", name: "a", keyId: "k", keyPrefix: "k", keyHash: "h" });
+  assert.equal(await tenant.getFirstApiRun(), null);
+  assert.deepEqual(await tenant.claimNewCustomerAlerts({ signup: false, now: NOW }), { signup: false, firstApiRun: null });
+
+  (tenant as unknown as Recorder).recordFirstApiKeyRun({ ...apiKey, isConsoleSignInKey: true });
+  assert.equal(await tenant.getFirstApiRun(), null, "a console sign-in key's run is not an API-key run");
+  (tenant as unknown as Recorder).recordFirstApiKeyRun(apiKey);
+  (tenant as unknown as Recorder).recordFirstApiKeyRun("agent_token");
+  const mark = await tenant.getFirstApiRun();
+  assert.equal(mark?.credential, "api_key", "the first one stays");
+  assert.deepEqual(profileColumn(state), { at: mark!.at, credential: "api_key" }, "tenant_profile.first_api_key_run_at, which GET /v2/settings reads");
+
+  assert.deepEqual(await tenant.claimNewCustomerAlerts({ signup: true, now: NOW, dryRun: true }), { signup: true, firstApiRun: mark });
+  assert.deepEqual(await tenant.claimNewCustomerAlerts({ signup: true, now: NOW }), { signup: true, firstApiRun: mark }, "a dry run claims nothing");
+  assert.deepEqual(await tenant.claimNewCustomerAlerts({ signup: true, now: NOW + 1 }), { signup: false, firstApiRun: null }, "each event once ever");
+});
+
+test("a mark #1510's TenantDO kept in KV moves into the column once at the next start, and never overrides the column", async t => {
+  const state = objectState(t);
+  const first = new TenantDO(state, {} as Env);
+  await first.initTenant({ tenantId: "tnt_a", name: "a", keyId: "k", keyPrefix: "k", keyHash: "h" });
+  // What an object on #1510's code alone wrote.
+  state.storage.kv.put("first_api_run", { at: NOW - DAY, credential: "agent_token", runId: "run_old" });
+  const restarted = new TenantDO(state, {} as Env);
+  assert.deepEqual(await restarted.getFirstApiRun(), { at: NOW - DAY, credential: "agent_token" });
+  assert.equal(state.storage.kv.get("first_api_run"), undefined, "read once, then gone: nothing writes it twice");
+  (restarted as unknown as Recorder).recordFirstApiKeyRun(apiKey);
+  assert.deepEqual(profileColumn(state), { at: NOW - DAY, credential: "agent_token" }, "the migrated mark is the first run");
+
+  const both = objectState(t);
+  const a = new TenantDO(both, {} as Env);
+  await a.initTenant({ tenantId: "tnt_b", name: "b", keyId: "k", keyPrefix: "k", keyHash: "h" });
+  (a as unknown as Recorder).recordFirstApiKeyRun(apiKey);
+  const kept = await a.getFirstApiRun();
+  both.storage.kv.put("first_api_run", { at: 1, credential: "agent_token", runId: "x" });
+  assert.deepEqual(await new TenantDO(both, {} as Env).getFirstApiRun(), kept, "the column wins");
+  assert.equal(both.storage.kv.get("first_api_run"), undefined);
+});
+
+test("an internal-billing account is never a new customer", async t => {
+  const tenant = new TenantDO(objectState(t), {} as Env);
+  await tenant.initTenant({ tenantId: "tnt_i", name: "i", keyId: "k", keyPrefix: "k", keyHash: "h", billingMode: "internal" });
+  (tenant as unknown as Recorder).recordFirstApiKeyRun(apiKey);
+  assert.deepEqual(await tenant.claimNewCustomerAlerts({ signup: true, now: NOW }), { signup: false, firstApiRun: null });
+});
+
+function newCustomerFixture(registry: Array<Record<string, unknown>>, due: Record<string, { firstApiRunAt?: number }>) {
+  const claimed = new Set<string>();
+  const calls: Array<{ tenant: string; signup: boolean; dryRun?: boolean }> = [];
+  const env = {
+    OPS_INTERNAL_DOMAINS: "camelai.com",
+    OPS_ABUSE_ALERT_TENANT_ID: "tnt_ops",
+    TENANT_DO: { idFromName: (n: string) => n, get: (n: string) => ({
+      listOpsTenants: async () => registry,
+      claimNewCustomerAlerts: async ({ signup, dryRun }: { signup: boolean; dryRun?: boolean }) => {
+        calls.push({ tenant: n, signup, dryRun });
+        if (n === "tnt_broken") throw new Error("old code");
+        const at = due[n]?.firstApiRunAt;
+        const take = (key: string) => { if (claimed.has(key)) return false; if (!dryRun) claimed.add(key); return true; };
+        return {
+          signup: signup && take(`${n}:signup`),
+          firstApiRun: at !== undefined && take(`${n}:api`) ? { at, credential: "api_key" as const } : null,
+        };
+      },
+    }) },
+  } as unknown as Env;
+  const sent: Array<{ type: string; id: string; payload: Record<string, unknown> }> = [];
+  const send = async (_env: Env, type: string, id: string, payload: Record<string, unknown>) => void sent.push({ type, id, payload });
+  return { env, sent, send, calls };
+}
+
+const reg = (tenantId: string, createdAt: number, over: Record<string, unknown> = {}) =>
+  ({ tenantId, kind: "self_serve", login: `${tenantId}-login`, email: `${tenantId}@example.com`, name: "Pat Doe", signIn: "github", createdAt, updatedAt: createdAt, ...over });
+
+test("new-customer alerts: a fresh signup and a first API-key run alert once each, staff, operators and old accounts never", async () => {
+  const f = newCustomerFixture([
+    reg("tnt_new", NOW - 3_600_000),
+    reg("tnt_ran", NOW - 3 * DAY),
+    reg("tnt_quiet", NOW - 3 * DAY),
+    reg("tnt_staff", NOW - 60_000, { login: "illianaa" }),
+    reg("tnt_domain", NOW - 60_000, { login: null, email: "dev@camelai.com", signIn: "google" }),
+    reg("tnt_op", NOW - 60_000, { kind: "operator" }),
+    reg("tnt_old", NOW - 30 * DAY),
+    reg("tnt_broken", NOW - 60_000),
+  ], { tnt_ran: { firstApiRunAt: NOW - 600_000 }, tnt_old: { firstApiRunAt: NOW - 60_000 }, tnt_staff: { firstApiRunAt: NOW } });
+  const result = await captureErrors(() => nca.runNewCustomerAlerts(f.env, NOW, f.send));
+  assert.equal(result.result.status, "sent");
+  assert.equal(result.result.checked, 4, "new, broken, ran and quiet: staff, operator and old accounts left out");
+  assert.deepEqual(f.calls.find((c) => c.tenant === "tnt_quiet"), { tenant: "tnt_quiet", signup: false, dryRun: false }, "a 3-day-old signup is not news");
+  assert.deepEqual(f.sent.map((s) => [s.type, s.id]), [
+    ["ops.new_customer", "new_customer:tnt_new:signup"],
+    ["ops.new_customer", "new_customer:tnt_ran:first_api_run"],
+  ]);
+  assert.deepEqual(f.sent[1]!.payload, {
+    tenantId: "tnt_ran", events: ["first_api_run"], kind: "self_serve", signIn: "github", signedUpAt: new Date(NOW - 3 * DAY).toISOString(),
+    firstApiRun: { at: new Date(NOW - 600_000).toISOString(), credential: "api_key" },
+  });
+  const raw = JSON.stringify(f.sent);
+  assert.ok(!raw.includes("Pat") && !raw.includes("example.com") && !raw.includes("-login"), "no names, emails or logins");
+  assert.equal(JSON.parse(result.lines[0]!).event, "new_customer_alert_check_failed", "a TenantDO that cannot answer is logged, not fatal");
+
+  await nca.runNewCustomerAlerts(f.env, NOW + 900_000, f.send);
+  assert.equal(f.sent.length, 2, "nothing twice");
+});
+
+test("new-customer alerts are rate limited: five a tick, the rest in one digest", async () => {
+  const registry = Array.from({ length: 8 }, (_, i) => reg(`tnt_${i}`, NOW - (i + 1) * 60_000));
+  const f = newCustomerFixture(registry, { tnt_0: { firstApiRunAt: NOW - 1000 } });
+  const result = await nca.runNewCustomerAlerts(f.env, NOW, f.send);
+  assert.equal(result.alerts.length, nca.NEW_CUSTOMER_ALERTS_PER_TICK);
+  assert.equal(result.digest, 3);
+  assert.equal(f.sent.length, 6);
+  assert.deepEqual(f.sent.slice(0, 5).map((s) => s.payload.tenantId), ["tnt_7", "tnt_6", "tnt_5", "tnt_4", "tnt_3"], "oldest events first");
+  const digest = f.sent[5]!;
+  assert.equal(digest.type, "ops.new_customer_digest");
+  assert.equal(digest.id, "new_customer_digest:2026-12-02T12:00");
+  assert.deepEqual(digest.payload, {
+    tick: "2026-12-02T12:00", count: 3, signups: 3, firstApiRuns: 1,
+    accounts: [{ tenantId: "tnt_2", events: ["signup"] }, { tenantId: "tnt_1", events: ["signup"] }, { tenantId: "tnt_0", events: ["signup", "first_api_run"] }],
+  });
+  assert.deepEqual(nca.splitForRateLimit([]), { individual: [], digest: [] });
+});
+
+test("new-customer alerts without a destination: nothing claimed or sent, an error line counts what was due", async () => {
+  const f = newCustomerFixture([reg("tnt_new", NOW - 60_000), reg("tnt_quiet", NOW - 2 * DAY)], {});
+  delete (f.env as { OPS_ABUSE_ALERT_TENANT_ID?: string }).OPS_ABUSE_ALERT_TENANT_ID;
+  const result = await captureErrors(() => nca.runNewCustomerAlerts(f.env, NOW, f.send));
+  assert.deepEqual(result.result, { status: "not_configured", checked: 2, alerts: [], digest: 0, due: 1 });
+  assert.equal(f.sent.length, 0);
+  assert.ok(f.calls.every((c) => c.dryRun === true), "dry runs only");
+  assert.deepEqual(JSON.parse(result.lines[0]!), {
+    event: "ops_alert_undelivered", eventType: "ops.new_customer", due: 1,
+    reason: "OPS_ABUSE_ALERT_TENANT_ID is not set: ops alerts reach no receiver, only Workers Logs",
+  });
+  (f.env as { OPS_ABUSE_ALERT_TENANT_ID?: string }).OPS_ABUSE_ALERT_TENANT_ID = "tnt_ops";
+  await nca.runNewCustomerAlerts(f.env, NOW + 900_000, f.send);
+  assert.deepEqual(f.sent.map((s) => s.id), ["new_customer:tnt_new:signup"], "sent once the destination is set");
 });

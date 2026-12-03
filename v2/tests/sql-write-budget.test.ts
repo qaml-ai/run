@@ -195,6 +195,12 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
   report("tools-5", 6, tools); // 5 tool calls + the final answer = 6 model turns
   assert.ok(tools.agent.stats.some((s) => s.sql.includes("pi_")), "pi tables were exercised");
 
+  // Warm-up recorded the first API-key run, so later runs spend no SQL on that timestamp.
+  for (const run of [textBefore, toolsBefore, text, tools]) {
+    assert.deepEqual(run.tenant.stats.filter(s => s.sql.includes("first_api_key_run_at")), []);
+  }
+  assert.equal(typeof (await camel.settings.get()).firstApiKeyRunAt, "number");
+
   // Rows by table, so a change in the scheduler's or pi's share shows up directly.
   const byTable = (stats: Stat[]) => {
     const out: Record<string, { w: number; r: number }> = {};

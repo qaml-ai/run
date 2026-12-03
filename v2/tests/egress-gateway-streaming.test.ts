@@ -20,6 +20,21 @@ const CHUNK = 1 << 20;
 const CHUNKS = 48;
 
 let mf: Miniflare;
+
+/** Chunk i of the origin's body: every byte depends on its offset, so a reordered or shifted region changes the hash. */
+function patternChunk(i: number): Uint8Array {
+  const out = new Uint8Array(CHUNK);
+  for (let j = 0; j < CHUNK; j++) {
+    const o = i * CHUNK + j;
+    out[j] = (o ^ (o >>> 8) ^ (o >>> 16) ^ (o >>> 24)) & 0xff;
+  }
+  return out;
+}
+const expectedSha256 = (() => {
+  const h = createHash("sha256");
+  for (let i = 0; i < CHUNKS; i++) h.update(patternChunk(i));
+  return h.digest("hex");
+})();
 let release: () => void = () => {};
 let released = Promise.resolve();
 let originDone = false;
@@ -68,7 +83,7 @@ before(() => {
               async pull(controller) {
                 if (i === 1) await released;
                 if (i === CHUNKS) { originDone = true; controller.close(); return; }
-                controller.enqueue(new Uint8Array(CHUNK).fill(i++ & 0xff));
+                controller.enqueue(patternChunk(i++));
               },
             }, { highWaterMark: 0 });
             return new Response(body, { headers: { "Content-Type": "application/octet-stream", "Content-Length": String(CHUNK * CHUNKS) } });
@@ -93,16 +108,19 @@ test("a large response streams through the gateway: its first bytes arrive befor
   assert.equal(res.headers.get("content-length"), String(CHUNK * CHUNKS));
   const reader = res.body!.getReader();
   let got = 0;
+  const received = createHash("sha256");
   // A buffering gateway would wait for the whole body, which the origin holds back: this read would never return.
   const first = await Promise.race([
-    (async () => { while (got < CHUNK) { const { value, done } = await reader.read(); if (done) break; got += value.byteLength; } return got; })(),
+    (async () => { while (got < CHUNK) { const { value, done } = await reader.read(); if (done) break; got += value.byteLength; received.update(value); } return got; })(),
     new Promise<number>((_, reject) => setTimeout(() => reject(new Error(`no streamed bytes after 10 s (got ${got})`)), 10_000)),
   ]);
   assert.ok(first >= CHUNK, `read ${first} bytes before the origin was released`);
   assert.equal(originDone, false, "the origin had not finished when the first megabyte arrived");
   release();
-  for (;;) { const { value, done } = await reader.read(); if (done) break; got += value.byteLength; }
+  for (;;) { const { value, done } = await reader.read(); if (done) break; got += value.byteLength; received.update(value); }
   assert.equal(got, CHUNK * CHUNKS);
+  // The bytes, not just their count: a region out of order (as seen on the pilot) has the right length.
+  assert.equal(received.digest("hex"), expectedSha256, "the body arrived with the origin's bytes in order");
   assert.equal(originDone, true);
 });
 

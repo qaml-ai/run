@@ -2,10 +2,12 @@
  * Managed Agents vaults (`/anthropic/v1/vaults`, `…/credentials`) in the shapes of `@anthropic-ai/sdk` 1.14.0
  * (`resources/beta/vaults/`), on the shared vault core (`compat/vaults.ts`).
  *
- * Supported: `static_bearer` credentials (a token bound to one `mcp_server_url`). Refused with a 400, never stored:
- * `mcp_oauth` (camelRun does not run the OAuth refresh flow for vault credentials) and `environment_variable` (camelRun's
- * sandbox has no egress proxy that substitutes a secret, and putting the value in the sandbox would hand it to the code
- * the agent runs). Reads never return a token: the vendor's read shapes have no secret field.
+ * Supported: `static_bearer` (a token bound to one `mcp_server_url`), `mcp_oauth` (an access token camelRun refreshes,
+ * `compat/vault-oauth.ts`) and `environment_variable` credentials (`secret_name`, `secret_value`, `networking`,
+ * `injection_location`): the session's sandbox gets a placeholder in `secret_name`, and camelRun's egress gateway puts
+ * the secret in its place only on requests to the credential's `networking.allowed_hosts`, in the request parts
+ * `injection_location` enables (`lib/egress-secrets.ts`). Reads never return a secret: the vendor's read shapes have
+ * no secret field.
  */
 import { json } from "../../api/support.ts";
 import type { AddCompatRoute, AuthenticatedRoute, CompatRequest as C } from "./routes.ts";
@@ -27,6 +29,11 @@ import {
   parseBearerToken,
   parseExpiresAt,
   parseOAuthCreate,
+  bindSessionEnvCredentials,
+  egressBindingsFor,
+  envBindingFingerprint,
+  parseCredentialNetworking,
+  parseSecretName,
   renderRefresh,
   vaultOAuthRefs,
   type OAuthPatch,
@@ -39,7 +46,8 @@ import {
   type VaultRecord,
   type VaultScope,
 } from "../vaults.ts";
-import { CompatError, invalid, notFound, notSupported } from "./errors.ts";
+import type { EgressSecretBinding, InjectionLocation } from "../../lib/egress-secrets.ts";
+import { CompatError, invalid, notFound } from "./errors.ts";
 import { newId, normalizeMetadata, type Json } from "./mapping.ts";
 import { askVaultOAuthToken, probeMcpServer } from "../vault-oauth.ts";
 import { openSecretBound, vaultSecret } from "../../crypto.ts";
@@ -87,7 +95,14 @@ export function renderCredential(c: CredentialRecord): Json {
     archived_at: iso(c.archived_at),
     auth: c.auth_type === "mcp_oauth"
       ? { expires_at: iso(c.oauth?.expires_at ?? null), mcp_server_url: c.mcp_server_url, refresh: renderRefresh(c), type: "mcp_oauth" }
-      : { mcp_server_url: c.mcp_server_url, type: "static_bearer" },
+      : c.auth_type === "environment_variable"
+        ? {
+          injection_location: { body: c.injection_location?.body ?? false, header: c.injection_location?.header ?? true },
+          networking: c.networking ?? { type: "limited", allowed_hosts: [] },
+          secret_name: c.secret_name ?? "",
+          type: "environment_variable",
+        }
+        : { mcp_server_url: c.mcp_server_url, type: "static_bearer" },
     created_at: iso(c.created_at),
     display_name: c.name,
     metadata: c.metadata,
@@ -97,15 +112,34 @@ export function renderCredential(c: CredentialRecord): Json {
   };
 }
 
-const ENV_VAR_REFUSED =
-  "environment_variable vault credentials (camelRun's sandbox has no egress proxy that substitutes a secret at egress, " +
-  "and putting the value in the sandbox would expose it to the code the agent runs; reach the service through an MCP " +
-  "server with a static_bearer or mcp_oauth credential)";
-
-function refuseAuthType(type: unknown): never {
-  if (type === "environment_variable") throw notSupported(ENV_VAR_REFUSED);
+function refuseAuthType(_type: unknown): never {
   throw invalid("auth.type must be 'static_bearer', 'mcp_oauth' or 'environment_variable'");
 }
+
+/**
+ * `injection_location` as Anthropic documents it. On create: omitted, both locations; an object, its omitted fields are
+ * false. On update: each given field replaces the stored one. An explicit null (object or field) is a 400 ("omit the
+ * field instead"), and so is a result with neither location.
+ */
+function parseInjectionLocation(raw: unknown, current: InjectionLocation | null): InjectionLocation {
+  if (raw === undefined) return current ?? { header: true, body: true };
+  if (raw === null) throw invalid("auth.injection_location cannot be null; omit the field instead");
+  if (typeof raw !== "object" || Array.isArray(raw)) throw invalid("auth.injection_location must be an object with boolean header and body");
+  const r = raw as Record<string, unknown>;
+  for (const k of Object.keys(r)) if (k !== "header" && k !== "body") throw invalid(`auth.injection_location.${k} is not a field`);
+  const field = (k: "header" | "body"): boolean => {
+    const v = r[k];
+    if (v === undefined) return current ? current[k] : false;
+    if (v === null) throw invalid(`auth.injection_location.${k} cannot be null; omit the field instead`);
+    if (typeof v !== "boolean") throw invalid(`auth.injection_location.${k} must be a boolean`);
+    return v;
+  };
+  const out = { header: field("header"), body: field("body") };
+  if (!out.header && !out.body) throw invalid("auth.injection_location must enable header or body (or both)");
+  return out;
+}
+
+const SECRET_VALUE = (s: VaultScope, raw: unknown) => parseBearerToken(s, raw, "auth.secret_value");
 
 /**
  * `BetaManagedAgentsMCPOAuthUpdateParams`: a new `access_token` keeps the stored expiry unless `expires_at` is sent
@@ -232,6 +266,19 @@ export function registerVaultRoutes(add: AddCompatRoute, h: Helpers): void {
     const body = await h.readJson(c);
     const auth = body.auth as Json | undefined;
     if (!auth || typeof auth !== "object" || Array.isArray(auth)) throw invalid("auth is required");
+    if (auth.type === "environment_variable") {
+      const secretName = parseSecretName(s, auth.secret_name, "auth.secret_name");
+      const networking = parseCredentialNetworking(s, auth.networking, "auth.networking", { wildcards: true });
+      const injection = parseInjectionLocation(auth.injection_location, null);
+      const token = SECRET_VALUE(s, auth.secret_value);
+      return json(renderCredential(await createCredential(s, vault, {
+        id: newId("vcrd"),
+        name: displayName(body.display_name, "display_name", false) ?? null,
+        metadata: normalizeMetadata(body.metadata),
+        token,
+        env: { secretName, networking, injection },
+      })));
+    }
     if (auth.type !== "static_bearer" && auth.type !== "mcp_oauth") refuseAuthType(auth.type);
     const url = parseMcpServerUrl(s, auth.mcp_server_url, "auth.mcp_server_url");
     const common = { id: newId("vcrd"), name: displayName(body.display_name, "display_name", false) ?? null, metadata: normalizeMetadata(body.metadata), url };
@@ -262,19 +309,31 @@ export function registerVaultRoutes(add: AddCompatRoute, h: Helpers): void {
     const s = vaultScope(cma);
     const cred = await getCredential(s, vid(c), cid(c));
     const body = await h.readJson(c);
-    const patch: { token?: string; oauth?: OAuthPatch; name?: string | null; metadata?: Record<string, string> } = {};
+    const patch: Parameters<typeof updateCredential>[2] = {};
     if (body.auth !== undefined && body.auth !== null) {
       const auth = body.auth as Json;
       if (typeof auth !== "object" || Array.isArray(auth)) throw invalid("auth must be an object");
       if (auth.type !== cred.auth_type) {
-        if (auth.type === "environment_variable") refuseAuthType(auth.type);
         throw invalid(`auth.type must match the credential's type ('${cred.auth_type}')`);
       }
-      if (auth.mcp_server_url !== undefined) {
-        throw invalid("auth.mcp_server_url cannot be changed: archive the credential and create a new one");
+      if (cred.auth_type === "environment_variable") {
+        if (auth.secret_name !== undefined) {
+          throw invalid("auth.secret_name cannot be changed: archive the credential and create a new one");
+        }
+        if (auth.secret_value !== undefined && auth.secret_value !== null) patch.token = SECRET_VALUE(s, auth.secret_value);
+        if (auth.networking !== undefined && auth.networking !== null) {
+          patch.networking = parseCredentialNetworking(s, auth.networking, "auth.networking", { wildcards: true });
+        }
+        if (auth.injection_location !== undefined) {
+          patch.injection = parseInjectionLocation(auth.injection_location, cred.injection_location ?? { header: true, body: false });
+        }
+      } else {
+        if (auth.mcp_server_url !== undefined) {
+          throw invalid("auth.mcp_server_url cannot be changed: archive the credential and create a new one");
+        }
+        if (cred.auth_type === "mcp_oauth") patch.oauth = oauthPatch(s, auth);
+        else if (auth.token !== undefined && auth.token !== null) patch.token = parseBearerToken(s, auth.token, "auth.token");
       }
-      if (cred.auth_type === "mcp_oauth") patch.oauth = oauthPatch(s, auth);
-      else if (auth.token !== undefined && auth.token !== null) patch.token = parseBearerToken(s, auth.token, "auth.token");
     }
     const name = displayName(body.display_name, "display_name", false);
     if (name !== undefined) patch.name = name;
@@ -338,6 +397,8 @@ export interface SessionVaults {
   ids: string[];
   /** Server name → `credential id@updated_at` (`bindingFingerprint`). */
   bound: Record<string, string>;
+  /** `environment_variable` credentials in the session's sandbox: secret_name → credential id (`envBindingFingerprint`). */
+  env?: Record<string, string>;
 }
 
 /** `vault_ids` on `POST /v1/sessions`: validated (404 for an unknown vault, 400 for an archived one). */
@@ -383,4 +444,25 @@ export function bindingOf(bound: Record<string, string>, slug: string | null): R
 export async function vaultBindingChanged(cma: VaultCtx, vaults: SessionVaults, servers: Array<{ name: string; url: string }>): Promise<boolean> {
   const bound = await bindSessionCredentials(vaultScope(cma), vaults.ids, servers, { rule: "first", strict: false });
   return JSON.stringify(bindingFingerprint(bound)) !== JSON.stringify(vaults.bound);
+}
+
+/**
+ * The `environment_variable` credentials of `vaultIds` for the session agent's sandbox (first vault with a name wins,
+ * as for MCP URLs), as the agent's `egressSecrets` (placeholders kept from `previous` for the same credential), and
+ * the binding to record.
+ */
+export async function withVaultEnv(
+  cma: VaultCtx,
+  vaultIds: string[],
+  previous: readonly EgressSecretBinding[] = [],
+): Promise<{ egressSecrets: EgressSecretBinding[]; env: Record<string, string> }> {
+  const s = vaultScope(cma);
+  const bound = await bindSessionEnvCredentials(s, vaultIds, { rule: "first", strict: false });
+  return { egressSecrets: egressBindingsFor(s, bound, previous), env: envBindingFingerprint(bound) };
+}
+
+/** Whether the session's environment variable credentials changed since recorded (one added, archived or deleted). */
+export async function vaultEnvChanged(cma: VaultCtx, vaults: SessionVaults): Promise<boolean> {
+  const bound = await bindSessionEnvCredentials(vaultScope(cma), vaults.ids, { rule: "first", strict: false });
+  return JSON.stringify(envBindingFingerprint(bound)) !== JSON.stringify(vaults.env ?? {});
 }
