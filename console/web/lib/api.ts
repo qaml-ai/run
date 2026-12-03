@@ -709,6 +709,8 @@ export interface Billing {
   recent?: LedgerEntry[];
   /** The self-serve monthly cap; missing from older servers. */
   monthlyCapControl?: MonthlyCapControl;
+  /** Present only where auto top-up is available (the server flag is on and the account's object runs the new code). */
+  autoTopUp?: AutoTopUp;
 }
 
 export interface MonthlyCapControl {
@@ -716,6 +718,29 @@ export interface MonthlyCapControl {
   selfServe: boolean;
   minUsd: number;
   maxUsd: number;
+}
+
+export type AutoTopUpOffReason =
+  | "turned_off" | "declined" | "authentication_required" | "expired_card" | "charge_failed" | "unconfirmed"
+  | "card_removed" | "cap_removed" | "refunded" | "disputed" | "suspended";
+
+/** GET /v2/billing's `autoTopUp`: one saved card, charged once when credit falls below `thresholdUsd`. */
+export interface AutoTopUp {
+  enabled: boolean;
+  thresholdUsd: number;
+  /** Credit each top-up adds; the charge adds the 5.5% processing fee. */
+  amountUsd: number;
+  card: { brand: string; last4: string } | null;
+  /** Why it's off; null when on, or never turned on. */
+  offReason: AutoTopUpOffReason | null;
+  /** Off after a disputed charge until support unlocks it. */
+  locked: boolean;
+  /** A charge in flight, or one Stripe hasn't confirmed yet (turning on waits for it). */
+  pending: "charging" | "unconfirmed" | null;
+  /** On, but this month's spend reached the monthly cap, so it isn't charging. */
+  capReached: boolean;
+  /** Changes with every change to it; turning on sends the one on screen, so a stale page can't turn it back on. */
+  revision: number;
 }
 
 // ---- Formatting ----

@@ -5,7 +5,8 @@ import { Button } from "@/components/ui/button";
 import { RunLogo } from "@/components/ui/logo";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { MobileTopBar, NavSheet, SidebarContent, type SidebarProps } from "@/components/app-sidebar";
-import { BalanceAlert } from "@/components/billing-banner";
+import { AutoTopUpAlert } from "@/components/auto-top-up";
+import { BalanceAlert, balanceNoticeShows } from "@/components/billing-banner";
 import { V1MigrationBanner } from "@/components/v1-migration";
 import { ErrorAlert, PageErrorBoundary } from "@/components/common";
 import { IntegrationsHeader } from "@/components/console-nav";
@@ -234,6 +235,8 @@ function Console({ me }: { me: Me }) {
                 hide={route.page === "billing" && !starting}
                 hideEmpty={starting && !onboarding.code[0].done}
               />
+              {/* One notice at a time: out of credit already says Add credit, and Billing explains why auto top-up is off. */}
+              <AutoTopUpAlert billing={billing.data} hide={route.page === "billing" || (!!billing.data && balanceNoticeShows(billing.data))} onChanged={billing.reload} />
               <V1MigrationBanner />
               {route.tabs === "integrations" && !starting && <IntegrationsHeader active={path} />}
               {/* Tabs inside one agent or repository keep the page mounted. */}
