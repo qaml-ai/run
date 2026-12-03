@@ -1,3 +1,4 @@
+import * as Schema from "effect/Schema";
 import { ApiError } from "./types.ts";
 
 const MINUTE_MS = 60_000;
@@ -8,6 +9,7 @@ const CRON_SEARCH_MAX_YEARS = 8;
 const MAX_DAYS_IN_MONTH = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const;
 const UINT_RE = /^\d+$/;
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+const isNonBlankString = Schema.is(Schema.String.check(Schema.makeFilter((value) => value.trim().length > 0)));
 
 interface ParsedCronField {
   values: ReadonlySet<number>;
@@ -25,7 +27,7 @@ interface ParsedCron {
 
 export function validateScheduleTimeZone(timeZone: unknown): string | undefined {
   if (timeZone === undefined) return undefined;
-  if (typeof timeZone !== "string" || !timeZone.trim()) {
+  if (!isNonBlankString(timeZone)) {
     throw new ApiError(400, "invalid_request", "`timeZone` must be a valid IANA timezone");
   }
   try {
@@ -161,7 +163,7 @@ function parseCronExpression(cronExpr: string): ParsedCron {
 }
 
 export function validateCronExpression(cronExpr: unknown): string {
-  if (typeof cronExpr !== "string" || !cronExpr.trim()) {
+  if (!isNonBlankString(cronExpr)) {
     throw invalidCronError("expression must be a non-empty 5-field cron string");
   }
   const trimmed = cronExpr.trim();

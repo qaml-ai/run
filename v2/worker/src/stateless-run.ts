@@ -1,4 +1,7 @@
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { assertPlatformFunds, requestsDefaultModel } from "./starter-credit.ts";
+import { domainFailure } from "./api/support.ts";
 import { withFundingReport } from "./funding-guard.ts";
 import type { ImageContent, Message as PiAiMessage, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
 import { randomId } from "./crypto.ts";
@@ -37,6 +40,7 @@ export const DEFAULT_STATELESS_RUN_MAX_STEPS = 25;
 export const MAX_STATELESS_RUN_MAX_STEPS = 100;
 const MAX_TOOL_WEBHOOK_RESPONSE_BYTES = 1024 * 1024;
 const toolResponseDecoder = new TextDecoder();
+const decodeStatelessOutput = Schema.decodeUnknownSync(Schema.UnknownFromJsonString);
 const IMAGE_MEDIA_TYPE_RE = /^image\/[a-z0-9][a-z0-9!#$&^_.+-]*$/;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 
@@ -105,19 +109,46 @@ export async function executeStatelessRun(
   onCacheRead?: (tokens: number) => void,
   defaultModel?: string,
 ) {
-  if (typeof body.input !== "string") {
-    throw new ApiError(400, "invalid_request", "`input` must be a string");
-  }
-  const language = body.language !== undefined ? languageInput(body.language) : null;
-  const parsedImages = parseStatelessRunImages(body.images);
-  const effectiveInstructions = composeInstructionsWithLanguage(body.instructions, language) ?? undefined;
+  return Effect.runPromise(runStateless(env, tenantId, body, signal, confirmUsage, onCacheRead, defaultModel));
+}
 
+export function executeStatelessRunEffect(
+  env: Env,
+  tenantId: string,
+  body: StatelessRunInput,
+  signal?: AbortSignal,
+  confirmUsage = false,
+  onCacheRead?: (tokens: number) => void,
+  defaultModel?: string,
+) {
+  return runStateless(env, tenantId, body, signal, confirmUsage, onCacheRead, defaultModel).pipe(Effect.mapError(domainFailure));
+}
+
+const io = <A>(run: () => PromiseLike<A>) =>
+  Effect.tryPromise({ try: async () => run(), catch: (cause) => cause });
+const attempt = <A>(run: () => A) => Effect.try({ try: run, catch: (cause) => cause });
+
+const prepareStatelessRun = Effect.fn("StatelessRun.prepare")(function*(
+  env: Env, tenantId: string, body: StatelessRunInput, defaultModel?: string,
+) {
+  const { parsedImages, effectiveInstructions } = yield* attempt(() => {
+    if (typeof body.input !== "string") {
+      throw new ApiError(400, "invalid_request", "`input` must be a string");
+    }
+    const language = body.language !== undefined ? languageInput(body.language) : null;
+    return {
+      parsedImages: parseStatelessRunImages(body.images),
+      effectiveInstructions: composeInstructionsWithLanguage(body.instructions, language) ?? undefined,
+    };
+  });
   const runId = randomId("run", 8);
   const tenant = getTenantStub(env, tenantId);
-  await tenant.admitAbuseRun(runId);
+  yield* io(() => tenant.admitAbuseRun(runId));
   const useDefault = requestsDefaultModel(body.model);
-  const profile = useDefault && !defaultModel ? await tenant.getProfile() : undefined;
-  const model = concreteModelId(useDefault ? defaultModel ?? profile?.effectiveDefaultModel ?? profile?.defaultModel : body.model, env);
+  const profile = useDefault && !defaultModel ? yield* io(() => tenant.getProfile()) : undefined;
+  const model = yield* attempt(() =>
+    concreteModelId(useDefault ? defaultModel ?? profile?.effectiveDefaultModel ?? profile?.defaultModel : body.model, env),
+  );
   const parsedMaxSteps =
     body.maxSteps !== undefined && body.maxSteps !== null ? Number(body.maxSteps) : Number.NaN;
   const maxSteps = Number.isFinite(parsedMaxSteps)
@@ -127,14 +158,14 @@ export async function executeStatelessRun(
   if (body.spendLimitUsd !== undefined && body.spendLimitUsd !== null) {
     const parsedSpendLimit = Number(body.spendLimitUsd);
     if (!Number.isFinite(parsedSpendLimit) || parsedSpendLimit < 0) {
-      throw new ApiError(400, "invalid_request", "`spendLimitUsd` must be a finite non-negative number");
+      return yield* Effect.fail(new ApiError(400, "invalid_request", "`spendLimitUsd` must be a finite non-negative number"));
     }
     if (parsedSpendLimit <= 0) {
-      throw new ApiError(
+      return yield* Effect.fail(new ApiError(
         402,
         "spend_limit_exceeded",
         `Run spend limit exceeded ($0.000000 >= $${parsedSpendLimit.toFixed(6)})`,
-      );
+      ));
     }
     spendLimitUsd = parsedSpendLimit;
   }
@@ -143,25 +174,59 @@ export async function executeStatelessRun(
   // MONEY: admission, exactly as an agent run (`executeRun`). A BYOK tenant's own key is resolved once here and
   // handed to the model loop, so the run can never fall back to a platform key; a platform-paid run needs a
   // positive balance (a charge may still take it negative: no holds, by policy).
-  const ref = parsePiModelRef(model, env);
+  const ref = yield* attempt(() => parsePiModelRef(model, env));
   // Before any key lookup or charge: a retired model is refused (400 model_retired), not run as another.
-  assertModelNotRetired(model, env);
+  yield* attempt(() => assertModelNotRetired(model, env));
   let isByok = false;
   let admittedBalanceUsd: number | null = null;
   let prefetchedCredentials: Record<string, ProviderCredentials | null> | undefined;
   if (ref.provider !== "mock") {
-    const resolved = await resolveTenantByokProvider(env, tenantId, model, undefined, null);
+    const resolved = yield* io(() => resolveTenantByokProvider(env, tenantId, model, undefined, null));
     isByok = resolved.isByok;
     prefetchedCredentials = { [ref.provider]: resolved.prefetchedProvider?.credentials ?? null };
-    if (isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId, profile?.balanceUsd);
+    if (isByok && !platformCreditReserve(env, tenantId)) yield* io(() => assertByokInfraFunds(env, tenantId, profile?.balanceUsd));
     if (!isByok) {
-      const billing = profile ?? await tenant.getProfile();
-      admittedBalanceUsd = await withFundingReport(env, { tenantId, model, billing: "platform", surface: "stateless_run" },
-        () => assertPlatformFunds(billing, model, Boolean(platformCreditReserve(env, tenantId))));
+      const billing = profile ?? (yield* io(() => tenant.getProfile()));
+      admittedBalanceUsd = yield* io(() =>
+        withFundingReport(env, { tenantId, model, billing: "platform", surface: "stateless_run" },
+          () => assertPlatformFunds(billing, model, Boolean(platformCreditReserve(env, tenantId)))),
+      );
     }
-    assertPlatformModelPriced(model, isByok, env);
-    await assertModelCostResolved(env, tenantId, model, isByok);
+    yield* attempt(() => assertPlatformModelPriced(model, isByok, env));
+    yield* io(() => assertModelCostResolved(env, tenantId, model, isByok));
   }
+  return {
+    parsedImages, effectiveInstructions, runId, model, maxSteps, spendLimitUsd, isByok, admittedBalanceUsd, prefetchedCredentials,
+    customTools,
+  };
+});
+
+const runStateless = Effect.fn("StatelessRun.execute")(function*(
+  env: Env,
+  tenantId: string,
+  body: StatelessRunInput,
+  signal: AbortSignal | undefined,
+  confirmUsage: boolean,
+  onCacheRead: ((tokens: number) => void) | undefined,
+  defaultModel: string | undefined,
+) {
+  const prepared = yield* prepareStatelessRun(env, tenantId, body, defaultModel);
+  return yield* io(() => runStatelessSteps(env, tenantId, body, prepared, signal, confirmUsage, onCacheRead));
+});
+
+async function runStatelessSteps(
+  env: Env,
+  tenantId: string,
+  body: StatelessRunInput,
+  prepared: Effect.Success<ReturnType<typeof prepareStatelessRun>>,
+  signal: AbortSignal | undefined,
+  confirmUsage: boolean,
+  onCacheRead: ((tokens: number) => void) | undefined,
+) {
+  const {
+    parsedImages, effectiveInstructions, runId, model, maxSteps, spendLimitUsd,
+    isByok, admittedBalanceUsd, prefetchedCredentials, customTools,
+  } = prepared;
 
   const toolSchemas: LlmToolSchema[] = customTools.map((t) => ({
     name: t.name,
@@ -274,7 +339,7 @@ export async function executeStatelessRun(
       if (stepCalls.length === 0) {
         if (body.outputSchema) {
           try {
-            structuredOutput = JSON.parse(finalText.trim());
+            structuredOutput = decodeStatelessOutput(finalText.trim());
             if (confirmUsage && (!structuredOutput || typeof structuredOutput !== "object" || Array.isArray(structuredOutput))) {
               error = { code: "output_missing", message: "The model returned no structured output" };
             }
@@ -319,27 +384,7 @@ export async function executeStatelessRun(
         }
 
         try {
-          const safeUrl = assertSafeWebhookUrl(spec.url, env).toString();
-          const res = await fetchWithoutRedirects(fetch, safeUrl, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              ...(spec.headers ?? {}),
-            },
-            body: JSON.stringify({
-              callId: tc.id,
-              runId,
-              name: tc.name,
-              args: tc.args,
-            }),
-            signal: withDeadline(EGRESS_DEADLINES.webhookMs, signal),
-          });
-          const text = toolResponseDecoder.decode(
-            await readResponseBytesBounded(res, MAX_TOOL_WEBHOOK_RESPONSE_BYTES),
-          );
-          if (!res.ok) {
-            throw new Error(`HTTP ${res.status}: ${text}`);
-          }
+          const text = await Effect.runPromise(callToolWebhook(env, spec.url, spec.headers, tc, runId, signal));
           toolCallsSummary.push({ id: tc.id, name: tc.name, ok: true });
           messages.push({
             role: "toolResult",
@@ -405,3 +450,35 @@ export async function executeStatelessRun(
     error,
   };
 }
+
+const callToolWebhook = Effect.fn("StatelessRun.callToolWebhook")((
+  env: Env,
+  url: string,
+  headers: CustomToolSpec["headers"],
+  tc: ToolCallInvocation,
+  runId: string,
+  signal?: AbortSignal,
+) => io(async () => {
+  const safeUrl = assertSafeWebhookUrl(url, env).toString();
+  const res = await fetchWithoutRedirects(fetch, safeUrl, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(headers ?? {}),
+    },
+    body: JSON.stringify({
+      callId: tc.id,
+      runId,
+      name: tc.name,
+      args: tc.args,
+    }),
+    signal: withDeadline(EGRESS_DEADLINES.webhookMs, signal),
+  });
+  const text = toolResponseDecoder.decode(
+    await readResponseBytesBounded(res, MAX_TOOL_WEBHOOK_RESPONSE_BYTES),
+  );
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}: ${text}`);
+  }
+  return text;
+}));

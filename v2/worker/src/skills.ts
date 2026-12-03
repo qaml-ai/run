@@ -1,5 +1,10 @@
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { sha256Hex } from "./crypto.ts";
 import { abuseMeteredBucket } from "./abuse-storage.ts";
+import { fromApiError, InternalDefectError, toApiError, type DomainError } from "./effect/errors.ts";
 import { ApiError, type Env } from "./types.ts";
 
 export const SKILL_SLUG_REGEX = /^[a-z0-9][a-z0-9/_-]{0,127}$/;
@@ -329,12 +334,29 @@ export interface NormalizedSkillPayload {
   contentHash: string;
 }
 
-export async function normalizeAndValidateSkill(
+function skillIoError(cause: unknown) {
+  return new InternalDefectError({ code: "internal_error", message: "Skill storage operation failed", cause });
+}
+
+function skillValidationError(cause: unknown): DomainError {
+  return cause instanceof ApiError && cause.status !== 500 ? fromApiError(cause) : skillIoError(cause);
+}
+
+const skillIo = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: skillIoError });
+
+function runSkillOperation<A>(effect: Effect.Effect<A, DomainError>): Promise<A> {
+  return Effect.runPromise(effect.pipe(Effect.mapError((error) =>
+    error._tag === "InternalDefectError" && error.legacyStatus === undefined ? error.cause : toApiError(error))));
+}
+
+const hasMarkdown = Schema.is(Schema.Struct({ markdown: Schema.String }));
+
+function validateSkillPayload(
   rawSlug: string,
   input: SkillUpsertInput,
-): Promise<NormalizedSkillPayload> {
+): Omit<NormalizedSkillPayload, "contentHash"> {
   const slug = validateSkillSlug(rawSlug);
-  if (!input || typeof input !== "object" || typeof input.markdown !== "string") {
+  if (!input || typeof input !== "object" || !hasMarkdown(input)) {
     throw new ApiError(400, "invalid_skill", "`markdown` string is required");
   }
   const markdown = input.markdown;
@@ -397,24 +419,31 @@ export async function normalizeAndValidateSkill(
     );
   }
 
-  const contentHash = await computeSkillContentHash({
-    name,
-    description,
-    tags,
-    markdown,
-    files,
-  });
-
-  return { slug, name, description, tags, markdown, files, contentHash };
+  return { slug, name, description, tags, markdown, files };
 }
 
-export async function computeSkillContentHash(payload: {
+export const normalizeAndValidateSkillEffect = Effect.fn("Skills.normalizeAndValidate")(function*(
+  slug: string,
+  input: SkillUpsertInput,
+) {
+  const payload = yield* Effect.try({ try: () => validateSkillPayload(slug, input), catch: skillValidationError });
+  const contentHash = yield* computeSkillContentHashEffect(payload);
+  return { ...payload, contentHash };
+});
+
+export async function normalizeAndValidateSkill(rawSlug: string, input: SkillUpsertInput): Promise<NormalizedSkillPayload> {
+  return runSkillOperation(normalizeAndValidateSkillEffect(rawSlug, input));
+}
+
+type SkillContent = {
   name: string;
   description: string;
   tags: string[];
   markdown: string;
   files: Record<string, string>;
-}): Promise<string> {
+};
+
+const computeSkillContentHashEffect = Effect.fn("Skills.contentHash")((payload: SkillContent) => {
   const sortedFiles = Object.entries(payload.files).sort(([a], [b]) => compareSlug(a, b));
   const canonical = JSON.stringify({
     name: payload.name,
@@ -423,7 +452,11 @@ export async function computeSkillContentHash(payload: {
     markdown: payload.markdown,
     files: sortedFiles,
   });
-  return sha256Hex(canonical);
+  return skillIo(() => sha256Hex(canonical));
+});
+
+export async function computeSkillContentHash(payload: SkillContent): Promise<string> {
+  return runSkillOperation(computeSkillContentHashEffect(payload));
 }
 
 /**
@@ -905,6 +938,8 @@ function buildSkillCustomMetadata(record: SkillRecord): Record<string, string> {
   };
 }
 
+const decodeMetadataList = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Array(Schema.Unknown)));
+
 function parseSkillSummaryFromCustomMetadata(
   meta: Record<string, string> | undefined,
 ): SkillSummary | null {
@@ -923,66 +958,57 @@ function parseSkillSummaryFromCustomMetadata(
   ) {
     return null;
   }
-  try {
-    const parsedTags = tags ? (JSON.parse(tags) as unknown) : [];
-    const parsedFiles = files ? (JSON.parse(files) as unknown) : [];
-    if (!Array.isArray(parsedTags) || !Array.isArray(parsedFiles)) return null;
-    return {
-      slug,
-      name,
-      description,
-      tags: parsedTags.filter((t): t is string => typeof t === "string"),
-      version: parsedVersion,
-      contentHash,
-      files: parsedFiles.filter((f): f is string => typeof f === "string").sort(compareSlug),
-      createdAt: parsedCreatedAt,
-      updatedAt: parsedUpdatedAt,
-    };
-  } catch {
-    return null;
-  }
+  const parsedTags = tags ? Option.getOrNull(decodeMetadataList(tags)) : [];
+  const parsedFiles = files ? Option.getOrNull(decodeMetadataList(files)) : [];
+  if (!parsedTags || !parsedFiles) return null;
+  return {
+    slug,
+    name,
+    description,
+    tags: parsedTags.filter((t): t is string => typeof t === "string"),
+    version: parsedVersion,
+    contentHash,
+    files: parsedFiles.filter((f): f is string => typeof f === "string").sort(compareSlug),
+    createdAt: parsedCreatedAt,
+    updatedAt: parsedUpdatedAt,
+  };
 }
+
+const decodeStoredSkill = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Struct({
+  slug: Schema.String,
+  markdown: Schema.String,
+  name: Schema.optionalKey(Schema.Unknown),
+  description: Schema.optionalKey(Schema.Unknown),
+  tags: Schema.optionalKey(Schema.Unknown),
+  version: Schema.optionalKey(Schema.Unknown),
+  contentHash: Schema.optionalKey(Schema.Unknown),
+  files: Schema.optionalKey(Schema.Unknown),
+  createdAt: Schema.optionalKey(Schema.Unknown),
+  updatedAt: Schema.optionalKey(Schema.Unknown),
+})));
 
 function parseSkillRecordJson(raw: string): SkillRecord | null {
-  try {
-    const obj = JSON.parse(raw) as Partial<SkillRecord> | null;
-    if (!obj || typeof obj !== "object" || typeof obj.slug !== "string" || typeof obj.markdown !== "string") {
-      return null;
-    }
-    return {
-      slug: obj.slug,
-      name: typeof obj.name === "string" ? obj.name : obj.slug,
-      description: typeof obj.description === "string" ? obj.description : "",
-      tags: Array.isArray(obj.tags) ? obj.tags.filter((t): t is string => typeof t === "string") : [],
-      version: typeof obj.version === "number" && Number.isFinite(obj.version) ? obj.version : 1,
-      contentHash: typeof obj.contentHash === "string" ? obj.contentHash : "",
-      markdown: obj.markdown,
-      files:
-        obj.files && typeof obj.files === "object" && !Array.isArray(obj.files)
-          ? (obj.files as Record<string, string>)
-          : {},
-      createdAt: typeof obj.createdAt === "number" && Number.isFinite(obj.createdAt) ? obj.createdAt : 0,
-      updatedAt: typeof obj.updatedAt === "number" && Number.isFinite(obj.updatedAt) ? obj.updatedAt : 0,
-    };
-  } catch {
-    return null;
-  }
+  const obj = Option.getOrNull(decodeStoredSkill(raw));
+  if (!obj) return null;
+  return {
+    slug: obj.slug,
+    name: typeof obj.name === "string" ? obj.name : obj.slug,
+    description: typeof obj.description === "string" ? obj.description : "",
+    tags: Array.isArray(obj.tags) ? obj.tags.filter((t): t is string => typeof t === "string") : [],
+    version: typeof obj.version === "number" && Number.isFinite(obj.version) ? obj.version : 1,
+    contentHash: typeof obj.contentHash === "string" ? obj.contentHash : "",
+    markdown: obj.markdown,
+    files:
+      obj.files && typeof obj.files === "object" && !Array.isArray(obj.files)
+        ? (obj.files as Record<string, string>)
+        : {},
+    createdAt: typeof obj.createdAt === "number" && Number.isFinite(obj.createdAt) ? obj.createdAt : 0,
+    updatedAt: typeof obj.updatedAt === "number" && Number.isFinite(obj.updatedAt) ? obj.updatedAt : 0,
+  };
 }
 
-/**
- * Tenant-isolated R2 skill storage backed by `env.MEDIA_BUCKET` under `skills/${tenantId}/${slug}.json`.
- * Falls back to an in-memory map ONLY when `MEDIA_BUCKET` is absent in minimal unit test harnesses.
- */
-export class R2SkillStore {
-  private readonly bucket: R2Bucket | undefined;
-  private readonly meterEnv: Pick<Env, "TENANT_DO"> | undefined;
-
-  constructor(bucket?: R2Bucket, meterEnv?: Pick<Env, "TENANT_DO">) {
-    this.bucket = bucket;
-    this.meterEnv = meterEnv;
-  }
-
-  private memoryMap(tenantId: string): Map<string, SkillRecord> {
+function skillStore(bucket?: R2Bucket, meterEnv?: Pick<Env, "TENANT_DO">) {
+  function memoryMap(tenantId: string): Map<string, SkillRecord> {
     let map = fallbackMemorySkills.get(tenantId);
     if (!map) {
       map = new Map<string, SkillRecord>();
@@ -991,15 +1017,22 @@ export class R2SkillStore {
     return map;
   }
 
-  async upsertSkill(tenantId: string, slug: string, input: SkillUpsertInput): Promise<SkillSummary> {
-    const normalized = await normalizeAndValidateSkill(slug, input);
-    const existing = await this.getSkill(tenantId, normalized.slug);
+  const getSkill = Effect.fn("Skills.get")(function*(tenantId: string, slug: string) {
+    const clean = yield* Effect.try({ try: () => validateSkillSlug(slug), catch: skillValidationError });
+    if (!bucket) return memoryMap(tenantId).get(clean) ?? null;
+    const obj = yield* skillIo(() => bucket.get(skillObjectKey(tenantId, clean)));
+    return obj ? parseSkillRecordJson(yield* skillIo(() => obj.text())) : null;
+  });
+
+  const upsertSkill = Effect.fn("Skills.upsert")(function*(tenantId: string, slug: string, input: SkillUpsertInput) {
+    const normalized = yield* normalizeAndValidateSkillEffect(slug, input);
+    const existing = yield* getSkill(tenantId, normalized.slug);
 
     if (existing && existing.contentHash === normalized.contentHash) {
       return toSkillSummary(existing);
     }
 
-    const now = Date.now();
+    const now = yield* Clock.currentTimeMillis;
     const record: SkillRecord = {
       slug: normalized.slug,
       name: normalized.name,
@@ -1013,40 +1046,30 @@ export class R2SkillStore {
       updatedAt: now,
     };
 
-    if (!this.bucket) {
-      this.memoryMap(tenantId).set(record.slug, record);
+    if (!bucket) {
+      memoryMap(tenantId).set(record.slug, record);
       return toSkillSummary(record);
     }
 
-    const writer = this.meterEnv ? abuseMeteredBucket(this.meterEnv, tenantId, this.bucket) : this.bucket;
-    await writer.put(skillObjectKey(tenantId, record.slug), JSON.stringify(record), {
+    const writer = meterEnv ? abuseMeteredBucket(meterEnv, tenantId, bucket) : bucket;
+    yield* skillIo(() => writer.put(skillObjectKey(tenantId, record.slug), JSON.stringify(record), {
       httpMetadata: { contentType: "application/json; charset=utf-8" },
       customMetadata: buildSkillCustomMetadata(record),
-    });
+    }));
 
     return toSkillSummary(record);
-  }
+  });
 
-  async getSkill(tenantId: string, slug: string): Promise<SkillRecord | null> {
-    const clean = validateSkillSlug(slug);
-    if (!this.bucket) {
-      return this.memoryMap(tenantId).get(clean) ?? null;
-    }
-    const obj = await this.bucket.get(skillObjectKey(tenantId, clean));
-    if (!obj) return null;
-    return parseSkillRecordJson(await obj.text());
-  }
-
-  async listSkills(
+  const listSkills = Effect.fn("Skills.list")(function*(
     tenantId: string,
     opts?: { prefix?: string; tag?: string },
-  ): Promise<SkillSummary[]> {
+  ) {
     const prefixFilter = opts?.prefix?.trim() || "";
     const tagFilter = opts?.tag?.trim() || "";
 
-    if (!this.bucket) {
+    if (!bucket) {
       const out: SkillSummary[] = [];
-      for (const rec of this.memoryMap(tenantId).values()) {
+      for (const rec of memoryMap(tenantId).values()) {
         if (prefixFilter && !rec.slug.startsWith(prefixFilter)) continue;
         if (tagFilter && !rec.tags.includes(tagFilter)) continue;
         out.push(toSkillSummary(rec));
@@ -1063,27 +1086,25 @@ export class R2SkillStore {
     const objects: R2Object[] = [];
     let cursor: string | undefined;
     do {
-      const page = await this.bucket.list({
+      const page: R2Objects = yield* skillIo(() => bucket.list({
         prefix: listPrefix,
         cursor,
         limit: 1000,
         include: ["customMetadata"],
-      });
+      }));
       objects.push(...page.objects);
       cursor = page.truncated ? page.cursor : undefined;
     } while (cursor);
 
     const jsonObjects = objects.filter((obj) => obj.key.startsWith(basePrefix) && obj.key.endsWith(".json"));
-    const summaries = await Promise.all(
-      jsonObjects.map(async (obj): Promise<SkillSummary | null> => {
-        const fromMeta = parseSkillSummaryFromCustomMetadata(obj.customMetadata);
-        if (fromMeta) return fromMeta;
-        const bodyObj = await this.bucket!.get(obj.key);
-        if (!bodyObj) return null;
-        const rec = parseSkillRecordJson(await bodyObj.text());
-        return rec ? toSkillSummary(rec) : null;
-      }),
-    );
+    const summaries = yield* Effect.forEach(jsonObjects, (obj) => Effect.gen(function*() {
+      const fromMeta = parseSkillSummaryFromCustomMetadata(obj.customMetadata);
+      if (fromMeta) return fromMeta;
+      const bodyObj = yield* skillIo(() => bucket.get(obj.key));
+      if (!bodyObj) return null;
+      const rec = parseSkillRecordJson(yield* skillIo(() => bodyObj.text()));
+      return rec ? toSkillSummary(rec) : null;
+    }), { concurrency: "unbounded" });
 
     const out: SkillSummary[] = [];
     for (const s of summaries) {
@@ -1094,49 +1115,79 @@ export class R2SkillStore {
     }
     out.sort((a, b) => compareSlug(a.slug, b.slug));
     return out;
-  }
+  });
 
-  async deleteSkill(tenantId: string, slug: string): Promise<{ deleted: boolean }> {
-    const clean = validateSkillSlug(slug);
-    if (!this.bucket) {
-      return { deleted: this.memoryMap(tenantId).delete(clean) };
+  const deleteSkill = Effect.fn("Skills.delete")(function*(tenantId: string, slug: string) {
+    const clean = yield* Effect.try({ try: () => validateSkillSlug(slug), catch: skillValidationError });
+    if (!bucket) {
+      return { deleted: memoryMap(tenantId).delete(clean) };
     }
     const key = skillObjectKey(tenantId, clean);
-    const existing = await this.bucket.head(key);
+    const existing = yield* skillIo(() => bucket.head(key));
     if (!existing) {
       return { deleted: false };
     }
-    const writer = this.meterEnv ? abuseMeteredBucket(this.meterEnv, tenantId, this.bucket) : this.bucket;
-    await writer.delete(key);
+    const writer = meterEnv ? abuseMeteredBucket(meterEnv, tenantId, bucket) : bucket;
+    yield* skillIo(() => writer.delete(key));
     return { deleted: true };
-  }
+  });
 
-  async resolveSkills(tenantId: string, selectors: string[]): Promise<SkillRecord[]> {
+  const resolveSkills = Effect.fn("Skills.resolve")(function*(tenantId: string, selectors: string[]) {
     const cleaned = selectors.map((s) => s.trim()).filter(Boolean);
     if (cleaned.length === 0) return [];
 
     const hasGlob = cleaned.some((s) => s.includes("*"));
     if (!hasGlob) {
       const uniqueSlugs = [...new Set(cleaned)];
-      const records = await Promise.all(
-        uniqueSlugs.map(async (slug) => {
-          if (!SKILL_SLUG_REGEX.test(slug)) return null;
-          return this.getSkill(tenantId, slug);
-        }),
-      );
+      const records = yield* Effect.forEach(uniqueSlugs, (slug) =>
+        SKILL_SLUG_REGEX.test(slug) ? getSkill(tenantId, slug) : Effect.succeed(null), { concurrency: "unbounded" });
       return records
         .filter((r): r is SkillRecord => r !== null)
         .sort((a, b) => compareSlug(a.slug, b.slug));
     }
 
-    const summaries = await this.listSkills(tenantId);
+    const summaries = yield* listSkills(tenantId);
     const matched = selectSkillsBySelectors(summaries, cleaned);
     if (matched.length === 0) return [];
 
-    const records = await Promise.all(matched.map((m) => this.getSkill(tenantId, m.slug)));
+    const records = yield* Effect.forEach(matched, (m) => getSkill(tenantId, m.slug), { concurrency: "unbounded" });
     return records
       .filter((r): r is SkillRecord => r !== null)
       .sort((a, b) => compareSlug(a.slug, b.slug));
+  });
+
+  return { getSkill, upsertSkill, listSkills, deleteSkill, resolveSkills };
+}
+
+/**
+ * Tenant-isolated R2 skill storage backed by `env.MEDIA_BUCKET` under `skills/${tenantId}/${slug}.json`.
+ * Falls back to an in-memory map ONLY when `MEDIA_BUCKET` is absent in minimal unit test harnesses.
+ */
+export class R2SkillStore {
+  private readonly store: ReturnType<typeof skillStore>;
+
+  constructor(bucket?: R2Bucket, meterEnv?: Pick<Env, "TENANT_DO">) {
+    this.store = skillStore(bucket, meterEnv);
+  }
+
+  async upsertSkill(tenantId: string, slug: string, input: SkillUpsertInput): Promise<SkillSummary> {
+    return runSkillOperation(this.store.upsertSkill(tenantId, slug, input));
+  }
+
+  async getSkill(tenantId: string, slug: string): Promise<SkillRecord | null> {
+    return runSkillOperation(this.store.getSkill(tenantId, slug));
+  }
+
+  async listSkills(tenantId: string, opts?: { prefix?: string; tag?: string }): Promise<SkillSummary[]> {
+    return runSkillOperation(this.store.listSkills(tenantId, opts));
+  }
+
+  async deleteSkill(tenantId: string, slug: string): Promise<{ deleted: boolean }> {
+    return runSkillOperation(this.store.deleteSkill(tenantId, slug));
+  }
+
+  async resolveSkills(tenantId: string, selectors: string[]): Promise<SkillRecord[]> {
+    return runSkillOperation(this.store.resolveSkills(tenantId, selectors));
   }
 }
 

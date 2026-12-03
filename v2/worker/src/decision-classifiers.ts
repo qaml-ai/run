@@ -17,6 +17,9 @@
 import type { ClassifierModel, ClassifierQuestion, ClassifierResult, JsonObject } from "@earendil-works/pi-ai";
 import * as workersAiSystemOne from "@earendil-works/pi-ai/api/cloudflare-workers-ai-system-one";
 import * as systemOne from "@earendil-works/pi-ai/api/typesafe-system-one";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import { domainFailure } from "./api/support.ts";
 import type { ModelCostSpec } from "./model-catalog-data.ts";
 import { ApiError, type Env } from "./types.ts";
 
@@ -110,19 +113,30 @@ export interface JevResult {
   costUsd: number;
 }
 
+const hostIo = <A>(run: () => PromiseLike<A>) =>
+  Effect.tryPromise({ try: async () => run(), catch: (cause) => cause });
+
+const runWorkersAiRequest = Effect.fn("DecisionClassifiers.runWorkersAi")(function*(
+  env: Pick<Env, "AI">, model: string, input: unknown,
+) {
+  const ai = (env as { AI?: Partial<Env["AI"]> }).AI;
+  // A self-host shim that implements only websearch has no `run`: unavailable, never another model.
+  if (!ai || typeof ai.run !== "function") {
+    return yield* Effect.fail(new ApiError(503, "decision_model_unavailable", `${model}: this deployment's Workers AI binding does not run models`));
+  }
+  return yield* hostIo(() => ai.run!(model as never, input as never));
+});
+
 /**
  * The one place decisions call Workers AI: `env.AI.run(model, input)` with the exact model id. `AI` is always bound
  * (on plain workerd a shim binding implements this call); a deployment that lacks it anyway answers
  * decision_model_unavailable rather than another model.
  */
 export async function runWorkersAi(env: Pick<Env, "AI">, model: string, input: unknown): Promise<unknown> {
-  const ai = (env as { AI?: Partial<Env["AI"]> }).AI;
-  // A self-host shim that implements only websearch has no `run`: unavailable, never another model.
-  if (!ai || typeof ai.run !== "function") {
-    throw new ApiError(503, "decision_model_unavailable", `${model}: this deployment's Workers AI binding does not run models`);
-  }
-  return ai.run(model as never, input as never);
+  return Effect.runPromise(runWorkersAiRequest(env, model, input));
 }
+
+const decodeBindingBody = Schema.decodeUnknownSync(Schema.UnknownFromJsonString);
 
 /**
  * A fetch that answers pi-ai's Workers AI REST call from the `AI` binding: `{model, input}` is run with the exact
@@ -130,7 +144,7 @@ export async function runWorkersAi(env: Pick<Env, "AI">, model: string, input: u
  */
 function bindingFetch(env: Pick<Env, "AI">, spec: DecisionModelSpec): typeof fetch {
   return (async (_input: RequestInfo | URL, init?: RequestInit) => {
-    const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string; input?: unknown };
+    const body = decodeBindingBody(String(init?.body ?? "{}")) as { model?: string; input?: unknown };
     if (body.model !== spec.wireId) throw new Error(`unexpected Workers AI model ${String(body.model)}`);
     const output = await runWorkersAi(env, spec.wireId, body.input);
     const reported = output && typeof output === "object" ? (output as { model?: unknown }).model : undefined;
@@ -145,8 +159,7 @@ function bindingFetch(env: Pick<Env, "AI">, spec: DecisionModelSpec): typeof fet
   }) as typeof fetch;
 }
 
-/** One classification on the model's own host. Throws the host's error (the caller maps it to `model_error`). */
-export async function classifyWithJev(params: {
+interface JevParams {
   canonicalModel: string;
   /** OpenRouter models: the key and the tenant's endpoint overrides. */
   apiKey?: string;
@@ -157,9 +170,22 @@ export async function classifyWithJev(params: {
   state: unknown;
   questions: Record<string, JevQuestion>;
   signal?: AbortSignal;
-}): Promise<JevResult> {
+}
+
+/** One classification on the model's own host. Throws the host's error (the caller maps it to `model_error`). */
+export async function classifyWithJev(params: JevParams): Promise<JevResult> {
+  return Effect.runPromise(classify(params));
+}
+
+export function classifyWithJevEffect(params: JevParams) {
+  return classify(params).pipe(Effect.mapError(domainFailure));
+}
+
+const classify = Effect.fn("DecisionClassifiers.classifyWithJev")(function*(
+  params: JevParams,
+): Effect.fn.Return<JevResult, unknown> {
   const spec = DECISION_MODELS[params.canonicalModel];
-  if (!spec) throw new ApiError(400, "decision_model_unavailable", `'${params.canonicalModel}' is not a decision model`);
+  if (!spec) return yield* Effect.fail(new ApiError(400, "decision_model_unavailable", `'${params.canonicalModel}' is not a decision model`));
   const questions: Record<string, ClassifierQuestion> = {};
   for (const [id, q] of Object.entries(params.questions)) {
     // The public `bool` type is System One's `noul` on the wire; pi-ai maps it back.
@@ -170,7 +196,7 @@ export async function classifyWithJev(params: {
   let result: ClassifierResult;
   if (spec.host === "cloudflare") {
     const fetchImpl = bindingFetch(params.env ?? {} as Pick<Env, "AI">, spec);
-    result = await workersAiSystemOne.classify(classifierModel(spec, WORKERS_AI_BINDING_BASE_URL), context, {
+    result = yield* hostIo(() => workersAiSystemOne.classify(classifierModel(spec, WORKERS_AI_BINDING_BASE_URL), context, {
       apiKey: "workers-ai-binding",
       fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
         try {
@@ -182,20 +208,20 @@ export async function classifyWithJev(params: {
       }) as typeof fetch,
       maxRetries: 0,
       ...(params.signal ? { signal: params.signal } : {}),
-    });
+    }));
   } else {
-    result = await systemOne.classify(classifierModel(spec, params.baseUrl || OPENROUTER_BASE_URL), context, {
+    result = yield* hostIo(() => systemOne.classify(classifierModel(spec, params.baseUrl || OPENROUTER_BASE_URL), context, {
       apiKey: params.apiKey ?? "",
       ...(params.headers ? { headers: params.headers } : {}),
       ...(params.signal ? { signal: params.signal } : {}),
-    });
+    }));
   }
-  if (mismatch) throw mismatch;
+  if (mismatch) return yield* Effect.fail(mismatch);
   if (result.stopReason !== "stop") {
     if (params.signal?.aborted) {
-      throw params.signal.reason instanceof Error ? params.signal.reason : new DOMException("Aborted", "AbortError");
+      return yield* Effect.fail(params.signal.reason instanceof Error ? params.signal.reason : new DOMException("Aborted", "AbortError"));
     }
-    throw new Error(result.errorMessage || "System One API returned an error");
+    return yield* Effect.fail(new Error(result.errorMessage || "System One API returned an error"));
   }
   const answers: Record<string, JevAnswer> = {};
   for (const [id, a] of Object.entries(result.answers)) {
@@ -212,4 +238,4 @@ export async function classifyWithJev(params: {
     ? result.usage.cost.total
     : Number(((inputTokens * spec.cost.input + outputTokens * spec.cost.output) / 1_000_000).toFixed(8));
   return { answers, inputTokens, outputTokens, costUsd };
-}
+});

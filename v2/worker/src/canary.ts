@@ -15,10 +15,18 @@
  * Every alert is also a structured `console.error` line (`event: "ops_alert"`), so a Workers Logs alert or a
  * Logpush filter can page without that tenant. Setup and cost: `v2/docs/MONITORING.md`.
  */
-import { recordCamelRunAnalytics } from "./analytics.ts";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
+import { HttpBody, HttpClient, HttpClientRequest } from "effect/http";
+import { recordCamelRunAnalyticsEffect } from "./analytics.ts";
 import { randomId } from "./crypto.ts";
 import { isCriticalSignal, recordCriticalSignal, type CriticalSignal } from "./critical-signal.ts";
-import { deliverWebhookMessage } from "./webhooks.ts";
+import { EgressHttpClient } from "./effect/egress.ts";
+import { ProviderError } from "./effect/errors.ts";
+import { deliverWebhookMessageEffect } from "./webhooks.ts";
 import { runFundingMonitor } from "./funding-guard.ts";
 import type { Env, QueueMessagePayload } from "./types.ts";
 
@@ -65,6 +73,8 @@ class CheckFailure extends Error {
   }
 }
 
+const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
+
 /** `cr_live_<tenantId>.<…>` → tenantId. */
 export function canaryTenantId(key: string | undefined): string | null {
   const match = /^cr_live_([A-Za-z0-9_-]+)\./.exec(key?.trim() ?? "");
@@ -102,34 +112,37 @@ function costOf(run: Json): number | undefined {
   return typeof cost === "number" ? cost : undefined;
 }
 
-async function timed(check: string, model: string | undefined, fn: () => Promise<{ costUsd?: number } | void>): Promise<CanaryResult> {
-  const started = Date.now();
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const out = await Promise.race([
-      fn(),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new CheckFailure(`timed out after ${CHECK_TIMEOUT_MS / 1000} s`, undefined, "timeout")), CHECK_TIMEOUT_MS);
-      }),
-    ]);
-    return { check, ok: true, durationMs: Date.now() - started, ...(model ? { model } : {}), ...(out?.costUsd !== undefined ? { costUsd: out.costUsd } : {}) };
-  } catch (error) {
-    const failure = error instanceof CheckFailure ? error : null;
+const timed = Effect.fn("Canary.check")(function*(
+  check: string, model: string | undefined, fn: () => Promise<{ costUsd?: number } | void>,
+): Effect.fn.Return<CanaryResult> {
+  const started = yield* Clock.currentTimeMillis;
+  const result = yield* Effect.tryPromise({
+    try: fn,
+    catch: (error) => error instanceof CheckFailure ? error : new CheckFailure(errorMessage(error)),
+  }).pipe(
+    Effect.timeoutOrElse({ duration: CHECK_TIMEOUT_MS, orElse: () => Effect.fail(
+      new CheckFailure(`timed out after ${CHECK_TIMEOUT_MS / 1000} s`, undefined, "timeout"),
+    ) }),
+    Effect.result,
+  );
+  const durationMs = (yield* Clock.currentTimeMillis) - started;
+  if (Result.isFailure(result)) {
+    const failure = result.failure;
     return {
       check,
       ok: false,
-      durationMs: Date.now() - started,
+      durationMs,
       ...(model ? { model } : {}),
-      ...(failure?.httpStatus ? { httpStatus: failure.httpStatus } : {}),
-      ...(failure?.code ? { code: failure.code } : {}),
-      detail: (error instanceof Error ? error.message : String(error)).slice(0, 240),
+      ...(failure.httpStatus ? { httpStatus: failure.httpStatus } : {}),
+      ...(failure.code ? { code: failure.code } : {}),
+      detail: failure.message.slice(0, 240),
     };
-  } finally {
-    clearTimeout(timer);
   }
-}
+  const costUsd = result.success?.costUsd;
+  return { check, ok: true, durationMs, ...(model ? { model } : {}), ...(costUsd !== undefined ? { costUsd } : {}) };
+});
 
-function modelCheck(api: Api, model: string): Promise<CanaryResult> {
+function modelCheck(api: Api, model: string) {
   return timed(`model:${model}`, model, async () => {
     const run = await api("POST", "/v2/runs", { model, input: "Reply with the single word OK.", maxSteps: 1, spendLimitUsd: 0.02 });
     const failure = runFailure(run);
@@ -139,7 +152,7 @@ function modelCheck(api: Api, model: string): Promise<CanaryResult> {
   });
 }
 
-function decisionsCheck(api: Api): Promise<CanaryResult> {
+function decisionsCheck(api: Api) {
   return timed("decisions", undefined, async () => {
     const out = await api("POST", "/v2/decisions", { input: "I was charged twice for my subscription.", choices: ["billing", "technical"] });
     if (out.choice !== "billing" && out.choice !== "technical") throw new CheckFailure("no choice in the answer", undefined, "bad_answer");
@@ -164,7 +177,7 @@ function toolCalled(run: Json, pattern: RegExp): boolean {
   return calls.some((c) => pattern.test(c.name ?? "") && c.ok !== false);
 }
 
-function webSearchCheck(api: Api): Promise<CanaryResult> {
+function webSearchCheck(api: Api) {
   return timed("web_search", CANARY_AGENT_MODEL, async () => {
     const run = await agentRun(api, "canary-web-search", ["web_search"],
       "Call web_search once with the query \"Cloudflare Workers documentation\". Reply with only the URL of the first result.");
@@ -174,7 +187,7 @@ function webSearchCheck(api: Api): Promise<CanaryResult> {
   });
 }
 
-function bashCheck(api: Api): Promise<CanaryResult> {
+function bashCheck(api: Api) {
   return timed("bash", CANARY_AGENT_MODEL, async () => {
     const nonce = randomId("ok", 6);
     const run = await agentRun(api, "canary-bash", ["bash"], `Run \`echo ${nonce}\` with the bash tool. Reply with only its output.`);
@@ -185,7 +198,7 @@ function bashCheck(api: Api): Promise<CanaryResult> {
 }
 
 /** A Managed Agents turn: find or create the canary agent and environment, open a session, send one message. */
-function managedAgentsCheck(api: Api): Promise<CanaryResult> {
+function managedAgentsCheck(api: Api) {
   return timed("managed_agents", CANARY_CLAUDE_MODEL, async () => {
     const h = { "anthropic-version": "2023-06-01", "anthropic-beta": "managed-agents-2026-04-01" };
     const cma = (method: string, path: string, body?: unknown) => api(method, `/anthropic/v1${path}`, body, h);
@@ -208,7 +221,7 @@ function managedAgentsCheck(api: Api): Promise<CanaryResult> {
         }
         const replied = events.some((e) => e.type === "agent.message");
         if (replied && events.at(-1)?.type === "session.status_idle") return;
-        await new Promise((resolve) => setTimeout(resolve, 2_000));
+        await Effect.runPromise(Effect.sleep(2_000));
       }
       throw new CheckFailure("no agent.message before the session went idle", undefined, "no_reply");
     } finally {
@@ -222,6 +235,34 @@ function managedAgentsCheck(api: Api): Promise<CanaryResult> {
  * `inline` delivers to those webhooks now instead of through the events queue, and throws when that fails: the
  * dead-letter consumer uses it so an alert about a lost message can never be lost into the same queue.
  */
+export const sendOpsAlertEffect = Effect.fn("Canary.sendOpsAlert")(function*(
+  env: Env,
+  eventType: string,
+  eventId: string,
+  payload: Record<string, unknown>,
+  options: { inline?: boolean } = {},
+) {
+  console.error(JSON.stringify({ event: "ops_alert", eventType, eventId, ...payload }));
+  const tenantId = env.OPS_ABUSE_ALERT_TENANT_ID?.trim();
+  if (!tenantId) return;
+  const message: Extract<QueueMessagePayload, { kind: "webhook" }> = {
+    kind: "webhook", tenantId, eventType, eventId, createdAt: yield* Clock.currentTimeMillis, payload,
+  };
+  if (options.inline) {
+    yield* deliverWebhookMessageEffect(env, message, true);
+    return;
+  }
+  const send = Effect.gen(function*() {
+    const queue = env.EVENTS_QUEUE;
+    if (queue) yield* Effect.tryPromise(() => queue.send(message));
+    else yield* deliverWebhookMessageEffect(env, message, true);
+  });
+  yield* send.pipe(Effect.catchCause(() => Effect.sync(() => {
+    console.error(JSON.stringify({ event: "ops_alert_delivery_failed", eventType, eventId }));
+    recordCriticalSignal(env.ANALYTICS, "ops_alert_delivery_failed", { detail: `${eventType} ${eventId}` });
+  })));
+});
+
 export async function sendOpsAlert(
   env: Env,
   eventType: string,
@@ -229,36 +270,24 @@ export async function sendOpsAlert(
   payload: Record<string, unknown>,
   options: { inline?: boolean } = {},
 ): Promise<void> {
-  console.error(JSON.stringify({ event: "ops_alert", eventType, eventId, ...payload }));
-  const tenantId = env.OPS_ABUSE_ALERT_TENANT_ID?.trim();
-  if (!tenantId) return;
-  const message: Extract<QueueMessagePayload, { kind: "webhook" }> = { kind: "webhook", tenantId, eventType, eventId, createdAt: Date.now(), payload };
-  if (options.inline) {
-    await deliverWebhookMessage(env, message, true);
-    return;
-  }
-  try {
-    if (env.EVENTS_QUEUE) await env.EVENTS_QUEUE.send(message);
-    else await deliverWebhookMessage(env, message, true);
-  } catch {
-    console.error(JSON.stringify({ event: "ops_alert_delivery_failed", eventType, eventId }));
-    recordCriticalSignal(env.ANALYTICS, "ops_alert_delivery_failed", { detail: `${eventType} ${eventId}` });
-  }
+  return Effect.runPromise(sendOpsAlertEffect(env, eventType, eventId, payload, options).pipe(
+    Effect.mapError((error) => error.cause),
+  ));
 }
 
-export async function runCanary(env: Env, call: Call, scheduledTime: number): Promise<CanaryResult[]> {
+export const runCanaryEffect = Effect.fn("Canary.run")(function*(env: Env, call: Call, scheduledTime: number) {
   const key = env.CANARY_TENANT_KEY?.trim();
   const tenantId = canaryTenantId(key);
   if (!key || !tenantId) return [];
   const api = client(call, key);
   const hourly = new Date(scheduledTime).getUTCMinutes() < 15;
-  const results = await Promise.all([
+  const results = yield* Effect.all([
     ...CANARY_MODELS.map((model) => modelCheck(api, model)),
     decisionsCheck(api),
     ...(hourly ? [webSearchCheck(api), bashCheck(api), managedAgentsCheck(api)] : []),
-  ]);
+  ], { concurrency: "unbounded" });
   for (const r of results) {
-    recordCamelRunAnalytics(env, {
+    yield* recordCamelRunAnalyticsEffect(env, {
       event: "canary_check",
       tenantId,
       agentId: `canary:${r.check}`,
@@ -273,13 +302,17 @@ export async function runCanary(env: Env, call: Call, scheduledTime: number): Pr
   const failed = results.filter((r) => !r.ok);
   if (failed.length) {
     const tick = new Date(scheduledTime).toISOString().slice(0, 16);
-    await sendOpsAlert(env, "ops.canary_failed", `canary:${tick}`, {
+    yield* sendOpsAlertEffect(env, "ops.canary_failed", `canary:${tick}`, {
       tick,
       failed: failed.map(({ check, model, httpStatus, code, detail }) => ({ check, model, httpStatus, code, detail })),
       passed: results.length - failed.length,
     });
   }
   return results;
+});
+
+export async function runCanary(env: Env, call: Call, scheduledTime: number): Promise<CanaryResult[]> {
+  return Effect.runPromise(runCanaryEffect(env, call, scheduledTime).pipe(Effect.mapError((error) => error.cause)));
 }
 
 // ---- Analytics alerts ----
@@ -370,30 +403,61 @@ export function analyticsSpikes(rows: Array<{ event?: unknown; code?: unknown; s
     }));
 }
 
-export async function checkAnalyticsAlerts(env: Env, scheduledTime: number, fetchImpl: typeof fetch = fetch): Promise<AlertSpike[]> {
+const decodeAnalyticsRows = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Struct({
+  data: Schema.optionalKey(Schema.NullOr(Schema.Array(Schema.Unknown))),
+})));
+
+const queryAnalyticsRows = Effect.fn("Canary.queryAnalyticsRows")(function*(
+  account: string, token: Redacted.Redacted<string>, sql: string,
+) {
+  const client = yield* EgressHttpClient;
+  const request = HttpClientRequest.post(`https://api.cloudflare.com/client/v4/accounts/${account}/analytics_engine/sql`).pipe(
+    HttpClientRequest.setHeader("authorization", `Bearer ${Redacted.value(token)}`),
+    HttpClientRequest.setBody(HttpBody.raw(sql)),
+  );
+  const { response, bytes } = yield* client.fetchWithPolicy(request, {
+    attemptTimeoutMs: 20_000, totalTimeoutMs: 20_000, maxResponseBytes: Infinity,
+  }).pipe(Effect.provideService(HttpClient.TracerPropagationEnabled, false));
+  if (response.status < 200 || response.status >= 300) {
+    return yield* Effect.fail(new ProviderError({ code: "analytics_query_failed", message: `HTTP ${response.status}` }));
+  }
+  return yield* decodeAnalyticsRows(new TextDecoder().decode(bytes)).pipe(
+    Effect.mapError(() => new ProviderError({ code: "analytics_query_failed", message: "Invalid Analytics Engine response" })),
+  );
+});
+
+export const checkAnalyticsAlertsEffect = Effect.fn("Canary.checkAnalyticsAlerts")(function*(env: Env, scheduledTime: number) {
   const token = env.CF_ANALYTICS_API_TOKEN?.trim();
   if (!token) return [];
   const account = env.CF_ANALYTICS_ACCOUNT_ID?.trim() || DEFAULT_ACCOUNT_ID;
-  let rows: Array<Record<string, unknown>>;
-  try {
-    const res = await fetchImpl(`https://api.cloudflare.com/client/v4/accounts/${account}/analytics_engine/sql`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${token}` },
-      body: analyticsAlertSql(canaryTenantId(env.CANARY_TENANT_KEY)),
-      signal: AbortSignal.timeout(20_000),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    rows = ((await res.json()) as { data?: Array<Record<string, unknown>> }).data ?? [];
-  } catch (error) {
-    console.error(JSON.stringify({ event: "analytics_alert_query_failed", error: error instanceof Error ? error.message : String(error) }));
+  const result = yield* queryAnalyticsRows(account, Redacted.make(token), analyticsAlertSql(canaryTenantId(env.CANARY_TENANT_KEY)))
+    .pipe(Effect.result);
+  if (Result.isFailure(result)) {
+    console.error(JSON.stringify({ event: "analytics_alert_query_failed", error: result.failure.message }));
     return [];
   }
+  const rows = (result.success.data ?? []).filter((row): row is Record<string, unknown> =>
+    typeof row === "object" && row !== null);
   const spikes = analyticsSpikes(rows);
   if (spikes.length) {
     const tick = new Date(scheduledTime).toISOString().slice(0, 16);
-    await sendOpsAlert(env, "ops.analytics_alert", `analytics:${tick}`, { tick, window: "15m", dataset: ANALYTICS_DATASET, spikes });
+    yield* sendOpsAlertEffect(env, "ops.analytics_alert", `analytics:${tick}`, { tick, window: "15m", dataset: ANALYTICS_DATASET, spikes });
   }
   return spikes;
+});
+
+export async function checkAnalyticsAlerts(env: Env, scheduledTime: number, fetchImpl: typeof fetch = fetch): Promise<AlertSpike[]> {
+  const fetchAnalytics: typeof fetch = async (input, init) => {
+    const response = await fetchImpl(input instanceof URL ? input.href : input, init);
+    if (response.ok || !response.body) return response;
+    // Report the HTTP status even when an error body hangs or fails to decode.
+    void response.body.cancel().catch(() => undefined);
+    return new Response(null, { status: response.status, statusText: response.statusText, headers: response.headers });
+  };
+  return Effect.runPromise(checkAnalyticsAlertsEffect(env, scheduledTime).pipe(
+    Effect.provide(EgressHttpClient.testLayer(fetchAnalytics)),
+    Effect.mapError((error) => error.cause),
+  ));
 }
 
 export async function runScheduledMonitoring(env: Env, call: Call, scheduledTime: number): Promise<void> {

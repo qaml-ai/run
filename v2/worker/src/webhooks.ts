@@ -1,3 +1,7 @@
+import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { fetchWithoutRedirects, UnexpectedRedirect } from "./lib/no-redirect.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
@@ -22,6 +26,35 @@ export class WebhookRetryableError extends Error {
   }
 }
 
+class WebhookIoError extends Schema.TaggedError<WebhookIoError>()("WebhookIoError", {
+  cause: Schema.Unknown,
+}) {}
+
+const webhookError = (cause: unknown) => new WebhookIoError({ cause });
+const webhookIo = <A>(call: () => PromiseLike<A>) => Effect.tryPromise({ try: async () => call(), catch: webhookError });
+function webhookCause(cause: Cause.Cause<WebhookIoError>): WebhookIoError {
+  const error = Cause.squash(cause);
+  return error instanceof WebhookIoError ? error : webhookError(error);
+}
+const runWebhook = <A>(effect: Effect.Effect<A, WebhookIoError>) =>
+  Effect.runPromise(effect.pipe(Effect.mapError((error) => error.cause)));
+
+// Delivery decides from the headers alone and retains the original timeout and redirect errors for classification.
+const postWebhook = Effect.fn("Webhooks.post")(function*(
+  url: string, headers: Record<string, string>, body: string, signal: AbortSignal,
+) {
+  return yield* webhookIo(() => fetchWithoutRedirects(fetch, url, { method: "POST", headers, body, signal }));
+});
+
+function retryableStatus(response: Response, required: boolean, sender: string): WebhookRetryableError | undefined {
+  const status = response.status;
+  if (response.ok || (!required && status < 500 && status !== 429)) return;
+  const retryAfter = status === 429 || status === 503
+    ? parseRetryAfterMs(response.headers.get("retry-after"))
+    : undefined;
+  return new WebhookRetryableError(`${sender} failed with HTTP ${status}`, status, retryAfter);
+}
+
 export function parseRetryAfterMs(headerValue: string | null, now = Date.now()): number | undefined {
   const trimmed = headerValue?.trim();
   if (!trimmed) return undefined;
@@ -35,48 +68,65 @@ export function parseRetryAfterMs(headerValue: string | null, now = Date.now()):
   return Math.min(MAX_WEBHOOK_RETRY_AFTER_MS, Math.max(1_000, parsedAt - now));
 }
 
+const createWebhookRecordEffect = Effect.fn("Webhooks.create")(function*(
+  env: Env,
+  tenantId: string,
+  input: { url: string; events?: unknown; secret?: string },
+): Effect.fn.Return<WebhookView & { secret: string }, WebhookIoError> {
+  yield* Effect.try({ try: () => assertSafeWebhookUrl(input.url, env), catch: webhookError });
+  return yield* webhookIo(() => getTenantStub(env, tenantId).createWebhook(input));
+});
+
 export async function createWebhookRecord(
   env: Env,
   tenantId: string,
   input: { url: string; events?: unknown; secret?: string },
 ): Promise<WebhookView & { secret: string }> {
-  assertSafeWebhookUrl(input.url, env);
-  return getTenantStub(env, tenantId).createWebhook(input);
+  return runWebhook(createWebhookRecordEffect(env, tenantId, input));
 }
 
+const listWebhookRecordsEffect = Effect.fn("Webhooks.list")((env: Env, tenantId: string) =>
+  webhookIo(() => getTenantStub(env, tenantId).listWebhooks()));
+
 export async function listWebhookRecords(env: Env, tenantId: string): Promise<WebhookView[]> {
-  return getTenantStub(env, tenantId).listWebhooks();
+  return runWebhook(listWebhookRecordsEffect(env, tenantId));
 }
+
+const deleteWebhookRecordEffect = Effect.fn("Webhooks.delete")((env: Env, tenantId: string, webhookId: string) =>
+  webhookIo(() => getTenantStub(env, tenantId).deleteWebhook(webhookId)));
 
 export async function deleteWebhookRecord(
   env: Env,
   tenantId: string,
   webhookId: string,
 ): Promise<boolean> {
-  return getTenantStub(env, tenantId).deleteWebhook(webhookId);
+  return runWebhook(deleteWebhookRecordEffect(env, tenantId, webhookId));
 }
 
-export async function enqueueWebhookEvent(
+const enqueueWebhookEventEffect = Effect.fn("Webhooks.enqueue")(function*(
   env: Env,
   tenantId: string,
   eventType: string,
   payload: Record<string, unknown>,
-): Promise<void> {
-  try {
+): Effect.fn.Return<void> {
+  const enqueue = Effect.gen(function*() {
     const msg: Extract<QueueMessagePayload, { kind: "webhook" }> = {
       kind: "webhook",
       tenantId,
       eventType,
-      eventId: randomId("evt", 8),
-      createdAt: Date.now(),
+      eventId: yield* Effect.try({ try: () => randomId("evt", 8), catch: webhookError }),
+      createdAt: yield* Clock.currentTimeMillis,
       payload,
     };
-    if (env.EVENTS_QUEUE) {
-      await env.EVENTS_QUEUE.send(msg);
+    const queue = env.EVENTS_QUEUE;
+    if (queue) {
+      yield* webhookIo(() => queue.send(msg));
     } else {
-      await deliverWebhookMessage(env, msg);
+      yield* deliverWebhookMessageEffect(env, msg);
     }
-  } catch (error) {
+  });
+  yield* enqueue.pipe(Effect.catchCause((cause) => Effect.sync(() => {
+    const { cause: error } = webhookCause(cause);
     // Best effort by design (voice session events, admin notices); the loss is logged, never silent.
     // Run-terminal and channel-reply deliveries go through the AgentDO outbox instead.
     console.error({
@@ -86,7 +136,16 @@ export async function enqueueWebhookEvent(
       error: error instanceof Error ? error.message : String(error),
     });
     recordCriticalSignal(env.ANALYTICS, "outbound_delivery_dropped", { tenantId, detail: `webhook ${eventType}: enqueue failed` });
-  }
+  })));
+});
+
+export async function enqueueWebhookEvent(
+  env: Env,
+  tenantId: string,
+  eventType: string,
+  payload: Record<string, unknown>,
+): Promise<void> {
+  return Effect.runPromise(enqueueWebhookEventEffect(env, tenantId, eventType, payload));
 }
 
 /**
@@ -110,20 +169,22 @@ export function describeQueueMessage(body: QueueMessagePayload): Record<string, 
   return { kind: body.kind, tenantId: body.tenantId };
 }
 
-export async function processEventsQueueBatch(
+export const processEventsQueueBatchEffect = Effect.fn("Webhooks.processEventsQueueBatch")(function*(
   batch: MessageBatch<QueueMessagePayload>,
   env: Env,
-): Promise<void> {
+): Effect.fn.Return<void> {
   for (const msg of batch.messages) {
-    try {
+    const deliver = Effect.gen(function*() {
       const body = msg.body;
       if (body.kind === "webhook") {
-        await deliverWebhookMessage(env, body, false, msg.attempts);
+        yield* deliverWebhookMessageEffect(env, body, false, msg.attempts);
       } else if (body.kind === "channel_reply") {
-        await deliverChannelReplyMessage(env, body);
+        yield* deliverChannelReplyMessageEffect(env, body);
       }
-      msg.ack();
-    } catch (error) {
+      yield* Effect.try({ try: () => msg.ack(), catch: webhookError });
+    });
+    yield* deliver.pipe(Effect.catchCause((cause) => Effect.sync(() => {
+      const { cause: error } = webhookCause(cause);
       const delaySeconds = error instanceof WebhookRetryableError && error.retryAfterMs !== undefined
         ? Math.max(1, Math.ceil(error.retryAfterMs / 1_000))
         : eventsQueueRetryDelaySeconds(msg.attempts);
@@ -138,8 +199,12 @@ export async function processEventsQueueBatch(
         }));
       }
       msg.retry({ delaySeconds });
-    }
+    })));
   }
+});
+
+export async function processEventsQueueBatch(batch: MessageBatch<QueueMessagePayload>, env: Env): Promise<void> {
+  return Effect.runPromise(processEventsQueueBatchEffect(batch, env));
 }
 
 /**
@@ -185,100 +250,79 @@ export function webhookSubscribes(events: unknown, eventType: string): boolean {
   return !OPT_IN_WEBHOOK_EVENTS.has(eventType) && subscribed.includes("*");
 }
 
-export async function deliverWebhookMessage(
+export const deliverWebhookMessageEffect = Effect.fn("Webhooks.deliver")(function*(
   env: Env,
   item: Extract<QueueMessagePayload, { kind: "webhook" }>,
   required = false,
   attempt = 1,
-): Promise<void> {
-  const tenant = getTenantStub(env, item.tenantId);
-  const hooks = await tenant.listEnabledWebhookTargets();
+): Effect.fn.Return<void, WebhookIoError> {
+  const tenant = yield* Effect.try({ try: () => getTenantStub(env, item.tenantId), catch: webhookError });
+  const hooks = yield* webhookIo(() => tenant.listEnabledWebhookTargets());
   if (hooks.length === 0) return;
 
-  const envelope = JSON.stringify({
+  const envelope = yield* Effect.try({ try: () => JSON.stringify({
     id: item.eventId,
     type: item.eventType,
     tenantId: item.tenantId,
     createdAt: item.createdAt,
     data: item.payload,
-  });
+  }), catch: webhookError });
 
   const results: WebhookDeliveryResult[] = [];
   // The error thrown is the first to happen, as with Promise.all before delivery results were recorded: it decides the
   // retry (a 429's Retry-After). Every send is awaited, so each result is recorded.
-  let first: { error: unknown } | undefined;
-  const sendOne = async (hook: (typeof hooks)[number]) => {
-      const events = hook.events === undefined ? [] : storedWebhookEvents(hook.events);
-      if (events === null) {
-        console.warn({ message: "Webhook skipped: its events are not a list of event types", webhookId: hook.id,
-          tenantId: item.tenantId, eventId: item.eventId, eventType: item.eventType });
-        return;
-      }
-      if (!webhookSubscribes(events, item.eventType)) return;
-      const startedAt = Date.now();
-      const record = (status: number | null, error: WebhookDeliveryResult["error"]) => {
-        const at = Date.now();
-        results.push({
-          webhookId: hook.id, eventId: item.eventId, eventType: item.eventType, at,
-          ok: error === null, status, error, attempt, durationMs: Math.max(0, at - startedAt),
-        });
-      };
-      let safeUrl: string;
-      try {
-        safeUrl = assertSafeWebhookUrl(hook.url, env).toString();
-      } catch (error) {
-        if (error instanceof ApiError && error.code === "invalid_webhook_url") record(null, "invalid_webhook_url");
-        throw error;
-      }
-      const secret = await openSecret(hook.sealedSecret, vaultSecret(env));
-      const { signature, timestamp } = await signWebhookPayload(envelope, secret);
+  let first: WebhookIoError | undefined;
+  const sendOne = Effect.fn("Webhooks.deliverToTarget")(function*(hook: (typeof hooks)[number]) {
+    const events = hook.events === undefined ? [] : storedWebhookEvents(hook.events);
+    if (events === null) {
+      console.warn({ message: "Webhook skipped: its events are not a list of event types", webhookId: hook.id,
+        tenantId: item.tenantId, eventId: item.eventId, eventType: item.eventType });
+      return;
+    }
+    if (!webhookSubscribes(events, item.eventType)) return;
+    const startedAt = Date.now();
+    const record = (status: number | null, error: WebhookDeliveryResult["error"]) => {
+      const at = Date.now();
+      results.push({
+        webhookId: hook.id, eventId: item.eventId, eventType: item.eventType, at,
+        ok: error === null, status, error, attempt, durationMs: Math.max(0, at - startedAt),
+      });
+    };
+    const safeUrl = yield* Effect.try({ try: () => assertSafeWebhookUrl(hook.url, env).toString(), catch: (error) => {
+      if (error instanceof ApiError && error.code === "invalid_webhook_url") record(null, "invalid_webhook_url");
+      return webhookError(error);
+    } });
+    const secret = yield* webhookIo(() => openSecret(hook.sealedSecret, vaultSecret(env)));
+    const { signature, timestamp } = yield* webhookIo(() => signWebhookPayload(envelope, secret));
 
-      const signal = withDeadline(EGRESS_DEADLINES.webhookMs);
-      let res: Response;
-      try {
-        res = await fetchWithoutRedirects(fetch, safeUrl, {
-          method: "POST",
-          signal,
-          headers: {
-            "Content-Type": "application/json",
-            "X-CamelRun-Signature": signature,
-            "X-CamelRun-Event": item.eventType,
-            "X-CamelRun-Delivery": item.eventId,
-            "X-CamelRun-Timestamp": String(timestamp),
-          },
-          body: envelope,
-        });
-      } catch (error) {
-        if (error instanceof TypeError && error.cause instanceof UnexpectedRedirect) {
-          record(error.cause.status, "redirect");
-        } else if (signal.aborted && (error === signal.reason ||
-            (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")))) {
-          record(null, "timeout");
-        } else {
-          record(null, "network");
-        }
-        throw error;
+    const signal = withDeadline(EGRESS_DEADLINES.webhookMs);
+    const res = yield* postWebhook(safeUrl, {
+      "Content-Type": "application/json",
+      "X-CamelRun-Signature": signature,
+      "X-CamelRun-Event": item.eventType,
+      "X-CamelRun-Delivery": item.eventId,
+      "X-CamelRun-Timestamp": String(timestamp),
+    }, envelope, signal).pipe(Effect.tapError(({ cause: error }) => Effect.sync(() => {
+      if (error instanceof TypeError && error.cause instanceof UnexpectedRedirect) {
+        record(error.cause.status, "redirect");
+      } else if (signal.aborted && (error === signal.reason ||
+          (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")))) {
+        record(null, "timeout");
+      } else {
+        record(null, "network");
       }
-      record(res.status, res.ok ? null : `http_${res.status}`);
-      if (!res.ok && !required && res.status < 500 && res.status !== 429) {
-        // A client error on a delivery that is not required is final: it is not retried.
-        console.warn({ message: "Webhook delivery refused; not retried", webhookId: hook.id, eventType: item.eventType, eventId: item.eventId, status: res.status });
-      }
-      if (!res.ok && (required || res.status >= 500 || res.status === 429)) {
-        const retryAfterMs =
-          res.status === 429 || res.status === 503
-            ? parseRetryAfterMs(res.headers.get("retry-after"))
-            : undefined;
-        throw new WebhookRetryableError(
-          `Webhook ${hook.id} failed with HTTP ${res.status}`,
-          res.status,
-          retryAfterMs,
-        );
-      }
-  };
-  await Promise.allSettled(hooks.map((hook) => sendOne(hook).catch((error: unknown) => {
-    first ??= { error };
-  })));
+    })));
+    record(res.status, res.ok ? null : `http_${res.status}`);
+    const retryable = retryableStatus(res, required, `Webhook ${hook.id}`);
+    if (retryable) return yield* Effect.fail(webhookError(retryable));
+    if (!res.ok) {
+      // A client error on a delivery that is not required is final: it is not retried.
+      console.warn({ message: "Webhook delivery refused; not retried", webhookId: hook.id, eventType: item.eventType, eventId: item.eventId, status: res.status });
+    }
+  });
+  yield* Effect.forEach(hooks, (hook) => sendOne(hook).pipe(Effect.catchCause((cause) => Effect.sync(() => {
+    first ??= webhookCause(cause);
+  }))), { concurrency: "unbounded", discard: true });
 
   // usage.recorded can go out on every model response: a working endpoint's success is recorded at most once a
   // minute (its "Delivered · 1m ago" is that late at worst). A failure, and the first success after one, always are.
@@ -289,24 +333,32 @@ export async function deliverWebhookMessage(
     return !result.ok || !lastWorked || result.at - hook!.lastSuccessAt! >= WEBHOOK_SUCCESS_RECORD_MS;
   });
   if (recordable.length) {
-    try {
-      await tenant.recordWebhookDeliveries(recordable);
-    } catch {
+    yield* webhookIo(() => tenant.recordWebhookDeliveries(recordable)).pipe(Effect.catch(() => Effect.sync(() => {
       console.warn({ message: "Webhook delivery record failed", tenantId: item.tenantId, eventId: item.eventId });
-    }
+    })));
   }
-  if (first) throw first.error;
+  if (first) return yield* Effect.fail(first);
+});
+
+export async function deliverWebhookMessage(
+  env: Env,
+  item: Extract<QueueMessagePayload, { kind: "webhook" }>,
+  required = false,
+  attempt = 1,
+): Promise<void> {
+  return runWebhook(deliverWebhookMessageEffect(env, item, required, attempt));
 }
 
 /** How often a webhook that keeps working has its success recorded (V2-L12). */
 export const WEBHOOK_SUCCESS_RECORD_MS = 60_000;
 
-export async function deliverChannelReplyMessage(
+export const deliverChannelReplyMessageEffect = Effect.fn("Webhooks.deliverChannelReply")(function*(
   env: Env,
   item: Extract<QueueMessagePayload, { kind: "channel_reply" }>,
-): Promise<void> {
+): Effect.fn.Return<void, WebhookIoError> {
   if (!item.outboundUrl) return;
-  const safeUrl = assertSafeWebhookUrl(item.outboundUrl, env).toString();
+  const outboundUrl = item.outboundUrl;
+  const safeUrl = yield* Effect.try({ try: () => assertSafeWebhookUrl(outboundUrl, env).toString(), catch: webhookError });
 
   const payload =
     item.channelKind === "slack"
@@ -329,26 +381,20 @@ export async function deliverChannelReplyMessage(
   };
 
   if (item.sealedSecret) {
-    const secret = await openSecret(item.sealedSecret, vaultSecret(env));
-    const { signature } = await signWebhookPayload(payload, secret);
+    const sealedSecret = item.sealedSecret;
+    const secret = yield* webhookIo(() => openSecret(sealedSecret, vaultSecret(env)));
+    const { signature } = yield* webhookIo(() => signWebhookPayload(payload, secret));
     headers["X-CamelRun-Signature"] = signature;
   }
 
-  const res = await fetchWithoutRedirects(fetch, safeUrl, {
-    method: "POST",
-    headers,
-    body: payload,
-    signal: withDeadline(EGRESS_DEADLINES.webhookMs),
-  });
-  if (!res.ok && (res.status >= 500 || res.status === 429)) {
-    const retryAfterMs =
-      res.status === 429 || res.status === 503
-        ? parseRetryAfterMs(res.headers.get("retry-after"))
-        : undefined;
-    throw new WebhookRetryableError(
-      `Channel outbound ${item.channelId} failed with HTTP ${res.status}`,
-      res.status,
-      retryAfterMs,
-    );
-  }
+  const res = yield* postWebhook(safeUrl, headers, payload, withDeadline(EGRESS_DEADLINES.webhookMs));
+  const retryable = retryableStatus(res, false, `Channel outbound ${item.channelId}`);
+  if (retryable) return yield* Effect.fail(webhookError(retryable));
+});
+
+export async function deliverChannelReplyMessage(
+  env: Env,
+  item: Extract<QueueMessagePayload, { kind: "channel_reply" }>,
+): Promise<void> {
+  return runWebhook(deliverChannelReplyMessageEffect(env, item));
 }

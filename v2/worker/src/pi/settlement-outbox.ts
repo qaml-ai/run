@@ -1,3 +1,7 @@
+import {
+  deliverDueOutbox, OUTBOX_CLAIM_MS, OUTBOX_MAX_BACKOFF_EXPONENT, OUTBOX_MAX_BACKOFF_MS, outboxBackoffMs,
+  outboxTable, runOutbox,
+} from "../effect/outbox.ts";
 import { logSettlementFailure, type SettleUsageInput } from "../settlement.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
 import { getTenantStub } from "../tenant-do.ts";
@@ -54,18 +58,19 @@ type SettlementRow = {
 };
 
 /** Deliveries claimed by one drain are invisible to another for this long (an in-flight RPC never runs twice). */
-export const SETTLEMENT_CLAIM_MS = 60_000;
+export const SETTLEMENT_CLAIM_MS = OUTBOX_CLAIM_MS;
 /**
  * Retry backoff: 1 s · 2^attempts, capped at one hour. During a long TenantDO outage every AgentDO holding an owed
  * row wakes at most hourly (a billed alarm per wake), and the charge is never dropped.
  */
-export const SETTLEMENT_MAX_BACKOFF_EXPONENT = 12;
-export const SETTLEMENT_MAX_BACKOFF_MS = 3_600_000;
+export const SETTLEMENT_MAX_BACKOFF_EXPONENT = OUTBOX_MAX_BACKOFF_EXPONENT;
+export const SETTLEMENT_MAX_BACKOFF_MS = OUTBOX_MAX_BACKOFF_MS;
 /** A row that reached this many failed attempts (~1.1 h of retries) is reported once as `settlement_stuck`. */
 export const SETTLEMENT_STUCK_ATTEMPTS = 12;
+const settlementOutbox = outboxTable("settlements", "ref_id");
 
 export function settlementBackoffMs(attempts: number): number {
-  return Math.min(SETTLEMENT_MAX_BACKOFF_MS, 1_000 * 2 ** Math.min(Math.max(0, attempts), SETTLEMENT_MAX_BACKOFF_EXPONENT));
+  return outboxBackoffMs(attempts);
 }
 
 /**
@@ -94,15 +99,9 @@ export function closeRunAgentSegmentSql(sql: SqlStorage, runId: string, now = Da
 
 /** Write a charge-owed row. Call it inside the transaction that commits the terminal state it bills. */
 export function enqueueSettlement(sql: SqlStorage, owed: OwedSettlement, now = Date.now()): void {
-  sql.exec(
-    `INSERT OR IGNORE INTO settlements (ref_id, tenant_id, kind, input_json, created_at, next_attempt_at, attempts)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?5, 0)`,
-    owed.refId,
-    owed.tenantId,
-    owed.kind,
-    JSON.stringify(owed.input),
-    now,
-  );
+  settlementOutbox.enqueue(sql, {
+    ref_id: owed.refId, tenant_id: owed.tenantId, kind: owed.kind, input_json: JSON.stringify(owed.input),
+  }, now);
 }
 
 /**
@@ -235,8 +234,7 @@ export async function reconcileUnsettledRuns(
 }
 
 export function settlementDueAt(sql: SqlStorage): number | null {
-  const row = sql.exec<{ due: number | null }>("SELECT MIN(next_attempt_at) AS due FROM settlements").one();
-  return row.due;
+  return settlementOutbox.dueAt(sql);
 }
 
 export function hasDueSettlement(sql: SqlStorage, now: number): boolean {
@@ -288,15 +286,6 @@ export async function deliverSettlement(env: Env, owed: OwedSettlement, sql?: Sq
   await tenantStub.settleUsage({ ...input, model, refId: owed.refId, costUsd });
 }
 
-function parseRow(row: SettlementRow): OwedSettlement {
-  return {
-    refId: row.ref_id,
-    tenantId: row.tenant_id,
-    kind: row.kind as SettlementKind,
-    input: JSON.parse(row.input_json) as OwedSettlement["input"],
-  };
-}
-
 async function deliverSettlementRows(
   env: Env,
   sql: SqlStorage,
@@ -304,40 +293,28 @@ async function deliverSettlementRows(
   now: number,
   stopping: () => boolean,
 ): Promise<void> {
-  if (rows.length === 0) return;
-  for (const row of rows) {
-    sql.exec(
-      "UPDATE settlements SET next_attempt_at = ?1, attempts = attempts + 1 WHERE ref_id = ?2",
-      now + SETTLEMENT_CLAIM_MS,
-      row.ref_id,
-    );
-  }
-  await Promise.all(
-    rows.map(async (row) => {
-      const owed = parseRow(row);
-      const attempt = row.attempts + 1;
-      try {
-        await deliverSettlement(env, owed, sql, stopping);
-        if (!stopping()) sql.exec("DELETE FROM settlements WHERE ref_id = ?1", row.ref_id);
-      } catch (error) {
-        if (stopping()) return;
-        const nextAttemptAt = Date.now() + settlementBackoffMs(attempt);
-        sql.exec("UPDATE settlements SET next_attempt_at = ?1 WHERE ref_id = ?2", nextAttemptAt, row.ref_id);
-        logSettlementFailure({
-          // `attempts` only grows, so the stuck report fires exactly once per row; hourly retries continue.
-          event: attempt === SETTLEMENT_STUCK_ATTEMPTS ? "settlement_stuck" : "settlement_retry_scheduled",
-          source: `agent:${owed.kind}`,
-          tenantId: owed.tenantId,
-          refId: owed.refId,
-          costUsd: owed.input.costUsd,
-          attempt,
-          nextAttemptAt,
-          error,
-          analytics: env.ANALYTICS,
-        });
-      }
+  await runOutbox(sql, db => deliverDueOutbox(db, settlementOutbox, rows, now, stopping, {
+    prepare: (row): OwedSettlement => ({
+      refId: row.ref_id, tenantId: row.tenant_id, kind: row.kind as SettlementKind, input: JSON.parse(row.input_json),
     }),
-  );
+    send: (owed) => deliverSettlement(env, owed, sql, stopping),
+    onRetry: (owed, attempt, nextAttemptAt, error) => logSettlementFailure({
+      // `attempts` only grows, so the stuck report fires exactly once per row; hourly retries continue.
+      event: attempt === SETTLEMENT_STUCK_ATTEMPTS ? "settlement_stuck" : "settlement_retry_scheduled",
+      source: `agent:${owed.kind}`,
+      tenantId: owed.tenantId,
+      refId: owed.refId,
+      costUsd: owed.input.costUsd,
+      attempt,
+      nextAttemptAt,
+      error,
+      analytics: env.ANALYTICS,
+    }),
+  }));
+}
+
+function settlementRows(sql: SqlStorage, filter: string, ...bindings: SqlStorageValue[]): SettlementRow[] {
+  return sql.exec<SettlementRow>(`SELECT ref_id, tenant_id, kind, input_json, attempts FROM settlements ${filter}`, ...bindings).toArray();
 }
 
 /**
@@ -352,22 +329,9 @@ export async function deliverDueSettlements(
   stopping: () => boolean,
   options: { refId?: string; limit?: number } = {},
 ): Promise<void> {
-  const limit = options.limit ?? 10;
   const rows = options.refId
-    ? sql
-        .exec<SettlementRow>(
-          "SELECT ref_id, tenant_id, kind, input_json, attempts FROM settlements WHERE ref_id = ?1 AND next_attempt_at <= ?2",
-          options.refId,
-          now,
-        )
-        .toArray()
-    : sql
-        .exec<SettlementRow>(
-          "SELECT ref_id, tenant_id, kind, input_json, attempts FROM settlements WHERE next_attempt_at <= ?1 ORDER BY next_attempt_at LIMIT ?2",
-          now,
-          limit,
-        )
-        .toArray();
+    ? settlementRows(sql, "WHERE ref_id = ?1 AND next_attempt_at <= ?2", options.refId, now)
+    : settlementRows(sql, "WHERE next_attempt_at <= ?1 ORDER BY next_attempt_at LIMIT ?2", now, options.limit ?? 10);
   await deliverSettlementRows(env, sql, rows, now, stopping);
 }
 
@@ -382,11 +346,7 @@ export async function flushAllSettlements(
   now = Date.now(),
   batchSize = 10,
 ): Promise<{ remaining: number }> {
-  const rows = sql
-    .exec<SettlementRow>(
-      "SELECT ref_id, tenant_id, kind, input_json, attempts FROM settlements ORDER BY created_at",
-    )
-    .toArray();
+  const rows = settlementRows(sql, "ORDER BY created_at");
   for (let i = 0; i < rows.length; i += batchSize) {
     await deliverSettlementRows(env, sql, rows.slice(i, i + batchSize), now, () => false);
   }
