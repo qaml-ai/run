@@ -1,3 +1,8 @@
+import * as Cause from "effect/Cause";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Scope from "effect/Scope";
+import { FetchHttpClient, HttpClient } from "effect/http";
 import type { OnDemandScriptId } from "./fonts/coverage.ts";
 
 /**
@@ -55,15 +60,12 @@ interface InFlightLoad {
   task: Promise<FontBytes | undefined>;
 }
 
-function withDeadline<T>(task: Promise<T>, ms: number, label: string): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms} ms`)), ms);
-    task.then(
-      value => { clearTimeout(timer); resolve(value); },
-      error => { clearTimeout(timer); reject(error); },
-    );
-  });
-}
+const asError = (cause: unknown) => cause instanceof Error ? cause : new Error(String(cause));
+const read = <A>(task: () => Promise<A>) => Effect.tryPromise({ try: task, catch: asError });
+const withDeadline = <A, E, R>(task: Effect.Effect<A, E, R>, ms: number, label: string) => task.pipe(
+  Effect.timeout(ms),
+  Effect.mapError(error => Cause.isTimeoutError(error) ? new Error(`${label} timed out after ${ms} ms`) : asError(error)),
+);
 
 export class OnDemandFontLoader {
   private readonly cache = new Map<OnDemandScriptId, FontBytes>();
@@ -73,9 +75,9 @@ export class OnDemandFontLoader {
   private readonly now: () => number;
   private readonly log: (event: string, fields: Record<string, unknown>) => void;
   private readonly specs: Record<OnDemandScriptId, OnDemandFontSpec>;
-  private readonly deps: OnDemandFontDeps;
+  private readonly deps: Partial<OnDemandFontDeps>;
 
-  constructor(specs: Record<OnDemandScriptId, OnDemandFontSpec>, deps: OnDemandFontDeps) {
+  constructor(specs: Record<OnDemandScriptId, OnDemandFontSpec>, deps: Partial<OnDemandFontDeps>) {
     this.specs = specs;
     this.deps = deps;
     this.timeouts = { ...ON_DEMAND_FONT_TIMEOUTS, ...deps.timeouts };
@@ -115,129 +117,116 @@ export class OnDemandFontLoader {
       this.inFlight.delete(id);
       load = undefined;
     }
-    load ??= this.start(id, request);
-
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const waitCap = new Promise<undefined>(resolve => {
-      timer = setTimeout(() => resolve(undefined), this.timeouts.waitMs);
-    });
-    try {
-      return await Promise.race([load.task, waitCap]);
-    } finally {
-      clearTimeout(timer);
-    }
+    const { task } = load ?? this.start(id, request);
+    return Effect.runPromise(Effect.timeoutOrElse(Effect.promise(() => task), {
+      duration: this.timeouts.waitMs,
+      orElse: () => Effect.succeed(undefined),
+    }));
   }
 
   private start(id: OnDemandScriptId, request: OnDemandFontRequest): InFlightLoad {
     const startedAt = this.now();
     const load: InFlightLoad = { startedAt, task: Promise.resolve(undefined) };
-    const fetchTask = this.fetchBytes(id, request.bucket).then(bytes => {
-      if (bytes && bytes.byteLength > 0) {
+    const fetch = this.deps.fetch;
+    const fetchBytes = this.fetchBytes(id, request.bucket).pipe(
+      Effect.provide(FetchHttpClient.layer),
+      Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+      Effect.tap(bytes => Effect.sync(() => {
         // Populate the isolate cache and clear any failure memo even if `loadMs` expired just before the fetch settled.
         this.cache.set(id, bytes);
         this.failedAt.delete(id);
-        return bytes;
-      }
-      return undefined;
-    });
+      })),
+    );
+    const fetchTask = Effect.runPromise(fetch ? fetchBytes.pipe(
+      Effect.provideService(FetchHttpClient.Fetch, (url, init) => fetch(String(url), { signal: init!.signal! })),
+    ) : fetchBytes);
     // Keep the underlying fetch handled and protected by waitUntil so late mirror bytes finishing after `loadMs`
     // still populate the isolate cache instead of being cut off when `load.task` settles at `loadMs`.
     const fetchSettled = fetchTask.catch(() => undefined);
 
-    load.task = withDeadline(fetchTask, this.timeouts.loadMs, `font ${id} load`)
-      .then(bytes => {
-        if (!bytes) throw new Error("no source returned the font");
-        return bytes;
-      })
-      .catch((error: unknown) => {
+    load.task = Effect.runPromise(withDeadline(read(() => fetchTask), this.timeouts.loadMs, `font ${id} load`).pipe(
+      Effect.catch(error => Effect.sync(() => {
         if (!this.cache.has(id)) {
           this.failedAt.set(id, this.now());
         }
         this.log("svg_font_load_failed", {
           font: id,
           durationMs: this.now() - startedAt,
-          error: error instanceof Error ? error.message : String(error),
+          error: error.message,
         });
         return undefined;
-      })
-      .finally(() => {
+      })),
+      Effect.ensuring(Effect.sync(() => {
         if (this.inFlight.get(id) === load) this.inFlight.delete(id);
-      });
+      })),
+    ));
     this.inFlight.set(id, load);
     request.waitUntil?.(Promise.all([load.task, fetchSettled]));
     return load;
   }
 
-  private async fetchBytes(id: OnDemandScriptId, bucket: OnDemandFontBucket | undefined): Promise<FontBytes | undefined> {
-    const spec = this.specs[id];
-    const sourceErrors: string[] = [];
+  private fetchBytes(id: OnDemandScriptId, bucket: OnDemandFontBucket | undefined) {
+    return Effect.gen({ self: this }, function*() {
+      const spec = this.specs[id];
+      const sourceErrors: string[] = [];
+      const fallback = <A, R>(label: string, task: Effect.Effect<A, Error, R>) => Effect.catch(task, error => {
+        sourceErrors.push(`${label}: ${error.message}`);
+        return Effect.succeed(undefined);
+      });
 
-    // 1. The R2 bucket, when bound and seeded.
-    if (bucket) {
-      try {
-        const bytes = await withDeadline(
-          bucket.get(spec.r2Key).then(async object => object ? new Uint8Array(await object.arrayBuffer()) : undefined),
-          this.timeouts.r2Ms,
-          `R2 ${spec.r2Key}`,
-        );
-        if (bytes && bytes.byteLength > 0) return bytes;
-        sourceErrors.push("r2: missing");
-      } catch (error) {
-        sourceErrors.push(`r2: ${error instanceof Error ? error.message : String(error)}`);
+      // 1. The R2 bucket, when bound and seeded.
+      if (bucket) {
+        const bytes = yield* fallback("r2", withDeadline(read(async () => {
+          const object = await bucket.get(spec.r2Key);
+          const bytes = object && new Uint8Array(await object.arrayBuffer());
+          if (bytes?.byteLength) return bytes;
+          throw new Error("missing");
+        }), this.timeouts.r2Ms, `R2 ${spec.r2Key}`));
+        if (bytes) return bytes;
       }
-    }
 
-    // 2. The edge cache.
-    const cacheKey = `https://svg-fonts.camelrun.internal/${spec.r2Key}`;
-    let edgeCache: Cache | undefined;
-    try {
-      edgeCache = this.deps.cache?.();
-      if (edgeCache) {
-        const hit = await withDeadline(edgeCache.match(cacheKey), this.timeouts.r2Ms, "edge cache");
-        if (hit && hit.ok) {
-          const bytes = new Uint8Array(await withDeadline(hit.arrayBuffer(), this.timeouts.r2Ms, "edge cache body"));
-          if (bytes.byteLength > 0) return bytes;
-        }
+      // 2. The edge cache.
+      const cacheKey = `https://svg-fonts.camelrun.internal/${spec.r2Key}`;
+      const cached = yield* fallback("cache", Effect.gen({ self: this }, function*() {
+        const cache = yield* Effect.try({ try: () => this.deps.cache?.(), catch: asError });
+        if (!cache) return;
+        const hit = yield* withDeadline(read(() => cache.match(cacheKey)), this.timeouts.r2Ms, "edge cache");
+        if (!hit?.ok) return { cache };
+        const body = yield* withDeadline(read(() => hit.arrayBuffer()), this.timeouts.r2Ms, "edge cache body");
+        return { cache, bytes: body.byteLength ? new Uint8Array(body) : undefined };
+      }));
+      if (cached?.bytes) return cached.bytes;
+
+      // 3. Pinned immutable CDN mirrors, filling the edge cache on success.
+      const edgeCache = cached?.cache;
+      for (const url of spec.urls) {
+        const bytes = yield* fallback(url, this.fetchMirror(url).pipe(Effect.tap(bytes => Effect.try({
+          try: () => {
+            void edgeCache?.put(cacheKey, new Response(bytes, {
+              headers: { "content-type": "font/otf", "cache-control": "public, max-age=31536000, immutable" },
+            })).catch(() => {});
+          },
+          catch: asError,
+        }))));
+        if (bytes) return bytes;
       }
-    } catch (error) {
-      sourceErrors.push(`cache: ${error instanceof Error ? error.message : String(error)}`);
-      edgeCache = undefined;
-    }
+      return yield* Effect.fail(new Error(sourceErrors.join("; ") || "no font source configured"));
+    });
+  }
 
-    // 3. Pinned immutable CDN mirrors, filling the edge cache on success.
-    for (const url of spec.urls) {
-      const controller = new AbortController();
-      const timer = setTimeout(
-        () => controller.abort(new Error(`${url} timed out after ${this.timeouts.cdnMs} ms`)),
-        this.timeouts.cdnMs,
-      );
-      try {
-        const startedMirror = this.now();
-        const response = await this.deps.fetch(url, { signal: controller.signal });
-        if (!response.ok) {
-          sourceErrors.push(`${url}: HTTP ${response.status}`);
-          continue;
-        }
-        const remaining = Math.max(1, this.timeouts.cdnMs - Math.max(0, this.now() - startedMirror));
-        const bytes = new Uint8Array(await withDeadline(response.arrayBuffer(), remaining, `${url} body`));
-        if (bytes.byteLength === 0) {
-          sourceErrors.push(`${url}: empty body`);
-          continue;
-        }
-        if (edgeCache) {
-          const stored = edgeCache.put(cacheKey, new Response(bytes, {
-            headers: { "content-type": "font/otf", "cache-control": "public, max-age=31536000, immutable" },
-          })).catch(() => {});
-          void stored;
-        }
-        return bytes;
-      } catch (error) {
-        sourceErrors.push(`${url}: ${error instanceof Error ? error.message : String(error)}`);
-      } finally {
-        clearTimeout(timer);
-      }
-    }
-
-    throw new Error(sourceErrors.join("; ") || "no font source configured");
+  private fetchMirror(url: string) {
+    return Effect.flatMap(Scope.make(), scope => Effect.gen({ self: this }, function*() {
+      const client = HttpClient.withScope(yield* HttpClient.HttpClient);
+      const ms = this.timeouts.cdnMs;
+      // Abort the transport at the deadline. An injected fetch that ignores its signal can still settle later.
+      yield* Effect.forkChild(Effect.sleep(ms).pipe(Effect.andThen(Scope.close(scope, Exit.void))));
+      const started = this.now();
+      const response = yield* client.get(url);
+      if (response.status < 200 || response.status >= 300) return yield* Effect.fail(new Error(`HTTP ${response.status}`));
+      const remaining = Math.max(1, ms - Math.max(0, this.now() - started));
+      const body = yield* withDeadline(response.arrayBuffer, remaining, `${url} body`);
+      if (body.byteLength === 0) return yield* Effect.fail(new Error("empty body"));
+      return new Uint8Array(body);
+    }).pipe(Scope.use(scope)));
   }
 }
