@@ -9,7 +9,7 @@
  *   function tool→ camelRun custom tool with `client: true` (parks on a pending input until the tool result arrives)
  */
 import { MAX_ALLOWED_HOSTS, normalizeHostPattern, type NetworkPolicy } from "../../lib/network-policy.ts";
-import { assertSystemPackagesInImage, normalizeSandboxEnvironment, validEnvName, type SandboxEnvironment, type SandboxEnvStatus } from "../../lib/sandbox-env.ts";
+import { DEBIAN_SNAPSHOT, installsPackages, normalizeSandboxEnvironment, normalizeSystemPackages, validEnvName, type SandboxEnvironment, type SandboxEnvStatus } from "../../lib/sandbox-env.ts";
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../../lib/webhook-url.ts";
 import type { McpServerSpec, RunRecord, RunUsage } from "../../types.ts";
 import { invalid, unsupported } from "./errors.ts";
@@ -503,10 +503,13 @@ export function normalizeHostedEnvironment(raw: Json, id: string, param: string,
     ...(setup_commands.length ? { setup_commands } : {}),
     ...(Object.keys(env).length ? { env } : {}),
   };
+  // System packages install from the Debian snapshot recorded here, with the environment (camelRun's; not returned).
+  if (normalizeSystemPackages(packages.system, "packages.system").length > 0) resource.debian_snapshot = DEBIAN_SNAPSHOT;
   // Validated as camelRun builds it: refused here, not at the first command.
   const sandbox = environmentSandbox(resource);
   const policy = environmentNetworkPolicy(resource);
-  if (sandbox && policy && sandbox.packages) {
+  // System packages are not refused: their build reaches only the Debian mirror, whatever the network.
+  if (sandbox && policy && installsPackages(sandbox)) {
     throw invalid(
       "Packages under `network.access: restricted` cannot be installed: camelRun's install reaches only the environment's allowed domains. Add the registries to `allowed_domains` or use `access: enabled`.",
       `${param}.packages`,
@@ -526,12 +529,10 @@ function normalizeHostedPackages(raw: unknown, param: string): Json {
   const pk = (raw ?? {}) as Json;
   for (const k of Object.keys(pk)) if (!["npm", "python", "system"].includes(k)) throw invalid(`Unknown package list \`${k}\`.`, `${param}.${k}`);
   const system = strList(pk.system, `${param}.system`);
-  if (system.length) {
-    try {
-      assertSystemPackagesInImage(system, "packages.system");
-    } catch (err) {
-      throw invalid((err as Error).message, `${param}.system`);
-    }
+  try {
+    normalizeSystemPackages(system, "packages.system");
+  } catch (err) {
+    throw invalid((err as Error).message, `${param}.system`);
   }
   return { npm: strList(pk.npm, `${param}.npm`), python: strList(pk.python, `${param}.python`), system };
 }
@@ -563,7 +564,12 @@ export function environmentSandbox(env: EnvironmentResource | { type: "none" }):
   const pk = (env.packages ?? {}) as Json;
   try {
     return normalizeSandboxEnvironment({
-      packages: { pip: (pk.python as string[] | undefined) ?? [], npm: (pk.npm as string[] | undefined) ?? [] },
+      packages: {
+        system: (pk.system as string[] | undefined) ?? [],
+        pip: (pk.python as string[] | undefined) ?? [],
+        npm: (pk.npm as string[] | undefined) ?? [],
+      },
+      ...(typeof env.debian_snapshot === "string" ? { debianSnapshot: env.debian_snapshot } : {}),
       setup: (env.setup_commands as Json[] | undefined) ?? [],
       env: (env.env as Record<string, string> | undefined) ?? {},
     }, "environment");

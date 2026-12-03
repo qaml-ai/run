@@ -137,7 +137,7 @@ func TestEnvironmentBuildTimesOut(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := waitEnv(t, b)
-	if s.State != "failed" || !strings.Contains(s.Error, "timed out") {
+	if s.State != "failed" || !strings.Contains(s.Error, "timed out") || s.Code != "environment_build_timeout" {
 		t.Fatalf("timed-out build: %+v", s)
 	}
 }

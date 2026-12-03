@@ -210,16 +210,31 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     makes into read-only content is `403 workspace_read_only`. Dreaming checks `MEMORY.md` before its model call. A VM is never reused under another workspace or network
     policy. Delegated children inherit the parent's
     workspace policy, as they do its network policy.
-  - `sandbox: { packages?: { pip?, npm?, cargo?, go? }, setup?: (string | { command, cwd? })[], env?: Record<string,
-    string>, files?: { path, data }[] } | null` gives the agent's VMs an environment. It is built once per account,
-    definition, network policy and image, in a container of its own: every step runs **as the sandbox user (uid 1000,
+  - `sandbox: { packages?: { system?, pip?, npm?, cargo?, go? }, setup?: (string | { command, cwd? })[], env?: Record<string,
+    string>, files?: { path, data }[], debianSnapshot?: string } | null` gives the agent's VMs an environment. It is built once per account,
+    definition, network policy and image, in a container of its own: every step but `system` runs **as the sandbox user (uid 1000,
     `no_new_privs`), never as root**, into `/opt/camelrun/env`, which is on every command's `PATH` (pip into a venv,
     `npm install -g` under the prefix, `cargo install`, `go install`; camelRun fetches rustup or the Go toolchain when
     the image has none). Setup commands then run in order with `bash -e` (a nonzero exit fails the build) in a scratch
     directory standing in for `/workspace`, which holds `files` and is not kept. The container is snapshotted, and every
     VM of the agent boots from the snapshot. `env` (not secret) is set for the build and every command; `PATH`, `HOME`,
-    `CAMELFS_*` and the layout's variables are refused. There is no `apt`: system packages need root (`gem` is refused,
-    the image has no Ruby). Under a limited `network` packages need `packageManagers: true`. The upsert starts the build
+    `CAMELFS_*` and the layout's variables are refused. `gem` is refused (the image has no Ruby). Under a limited `network`
+    pip, npm, cargo and go packages need `packageManagers: true`.
+  - `sandbox.packages.system` installs Debian packages (`"units"`, or pinned `"units=2.24-1"`; Debian's name and version
+    grammar, nothing else: no `:arch`, `/release`, URL, `.deb`, PPA or option, `400` otherwise; at most 500). They come
+    only from Debian trixie's signed archive at one snapshot.debian.org timestamp, `debianSnapshot`
+    (`YYYYMMDDTHHMMSSZ`), which defaults to the platform's current one and is stored with the agent's config, so a
+    rebuild (another image, an expired snapshot) installs the same versions. `apt-get install --no-install-recommends`
+    runs **as root, at build time only**, first, in a build container whose egress reaches only `snapshot.debian.org`
+    (whatever the agent's `network`, which still applies to the other steps and to every VM); the other steps then run
+    as uid 1000 in a container restored from it. Setuid, setgid and file-capability bits the packages add are stripped.
+    Packages the image already has (`git`, `curl`, `jq`, `python3`, `build-essential`, …) are dropped when unpinned:
+    an environment of only those builds nothing. A failed build's `error.code` is `environment_package_not_found` (a
+    package or version Debian does not have), `environment_package_install_failed` (apt failed: a dependency, the
+    mirror), `environment_package_unsafe` (a package wrote `/etc/ld.so.preload` or changed the sandbox daemon; the
+    message names the file and package), `environment_build_timeout` or `environment_build_failed`, with apt's message
+    clipped; nothing is left half-installed. Its build is billed as any other environment build is. See
+    `v2/docs/CAMELFS_SECURITY.md` for the root-at-build-time trade-off. The upsert starts the build
     (saving again retries a failed one, at most every 10 minutes) and answers `sandboxStatus`; `GET /v2/agents/:idOrKey` reports it too:
     `{ envKey, state: pending | ready | failed, error?: { code, message, logTail }, snapshotBytes?, buildMs? }`. A
     command waits up to 10 minutes for a pending build and fails with `409 environment_failed` (with the install log's

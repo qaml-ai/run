@@ -860,8 +860,8 @@ As on Anthropic it covers the sandbox and the web tools:
 
 ### Packages
 
-`config.packages.{pip,npm,cargo,go}` install once per environment (and image), as the sandbox user (uid 1000, with
-`no_new_privs`; never as root), into `/opt/camelrun/env`, which is on `PATH` in every session: pip into a venv, npm
+`config.packages.{apt,pip,npm,cargo,go}` install once per environment (and image), in Anthropic's order (apt first).
+pip, npm, cargo and go install as the sandbox user (uid 1000, with `no_new_privs`; never as root), into `/opt/camelrun/env`, which is on `PATH` in every session: pip into a venv, npm
 globally under the prefix, cargo and go into it (camelRun fetches rustup or the Go toolchain when the image has none).
 The container is then snapshotted and every session's VM boots from the snapshot, so only the first session waits for
 the install. A build that fails fails the session's commands with `409 environment_failed` and the install log's tail;
@@ -869,9 +869,17 @@ nothing runs on the bare image instead.
 
 - `limited` networking needs `allow_package_managers: true` (`400` otherwise), as on Anthropic: the install reaches
   only the package-manager hosts.
-- `apt`: camelRun never runs apt (it needs root). An `apt` list is accepted only when every package is already in the
-  sandbox image (`git`, `curl`, `jq`, `build-essential`, `python3`, `ripgrep`, …); otherwise `400` names the missing
-  packages and lists the image's.
+- `apt`: any Debian trixie package, pinned as at Anthropic with `"name=version"` (`400` for anything outside Debian's
+  name and version grammar: an architecture, release, URL, `.deb`, PPA or option). They come only from Debian's signed
+  archive at a snapshot.debian.org timestamp camelRun records with the environment when its config is written (never
+  returned), so a rebuild installs the same versions. `apt-get install --no-install-recommends` runs as root **at build
+  time only**, in a build container that reaches only `snapshot.debian.org`; sessions run as uid 1000 under the
+  environment's networking, unchanged. Setuid bits the packages add are stripped. Packages the image already has
+  (`git`, `curl`, `jq`, `build-essential`, `python3`, `ripgrep`, …) need no install. A package Debian does not have
+  fails the build with `environment_package_not_found`, an apt failure with `environment_package_install_failed`, a
+  package that would break the sandbox (writing `/etc/ld.so.preload`) with `environment_package_unsafe`: a session's
+  commands then fail with `409 environment_failed`, the code and apt's message clipped. See
+  `v2/docs/CAMELFS_SECURITY.md`.
 - `gem`: `400`: the image has no Ruby.
 - Imported environments with packages camelRun cannot install are stored and reported `needs_action`, and refuse new
   sessions until they change; the imported sessions' transcripts are still copied.
@@ -920,7 +928,7 @@ echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRu
 | `GET /v1/agents` | Supported | `limit`, `page`, `include_archived`. `created_at` filters are ignored |
 | `POST /v1/agents/:id/archive` | Supported | |
 | `GET /v1/agents/:id/versions` | Supported | Newest first, paged |
-| `POST/GET /v1/environments`, `GET/POST/DELETE /v1/environments/:id`, `…/archive` | Supported | `cloud` only (`self_hosted` is a 400); `limited` networking enforced; `packages` installed (pip, npm, cargo, go; apt only for image packages) |
+| `POST/GET /v1/environments`, `GET/POST/DELETE /v1/environments/:id`, `…/archive` | Supported | `cloud` only (`self_hosted` is a 400); `limited` networking enforced; `packages` installed (apt from Debian trixie, pip, npm, cargo, go) |
 | `/v1/environments/:id/work/*` | Not supported | Self-hosted workers |
 | `POST /v1/sessions` | Partial | `agent` as id, `{type:"agent",version}` or `agent_with_overrides`; `initial_events`, `budget`, `metadata`, `title`, file and `memory_store` `resources`. `vault_ids` (Vaults above). GitHub resources and `deployment_id` are rejected |
 | `GET /v1/sessions/:id`, `GET /v1/sessions` | Supported | `agent_id`, `include_archived`, `statuses`, `order`. `usage` covers camelRun's recent runs (last 64) |
@@ -948,7 +956,7 @@ echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRu
 
 - **Multiagent: roster only.** No dynamic workflow runs and no advisor; threads that would need the session's client
   (custom tools, `always_ask`) are refused, and so are environments with packages (Multiagent sessions).
-- **No system packages.** `apt` packages the image lacks and `gem` packages are refused (above).
+- **No `gem` packages** (the image has no Ruby; above). `apt` installs from Debian trixie only, not Ubuntu.
 - **Vaults hold static bearer tokens only.** `mcp_oauth` credentials (no OAuth refresh flow in camelRun) and
   `environment_variable` credentials (no secret-substituting egress proxy) are refused with a 400. A rotated or
   archived credential reaches a session at its next event, not inside a turn already running.

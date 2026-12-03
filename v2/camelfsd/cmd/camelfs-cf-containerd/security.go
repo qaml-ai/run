@@ -77,6 +77,13 @@ func configureTenantCommandWith(cmd *exec.Cmd, home string, env *envManifest, in
 // the goroutine returns still locked, so the Go runtime ends that thread, and the flag
 // never reaches the daemon's other threads or the trusted helpers they start.
 func startTenantCommand(cmd *exec.Cmd) error {
+	tenantCommandsStarted.Store(true)
+	return startNoNewPrivs(cmd)
+}
+
+// startNoNewPrivs is startTenantCommand without marking the container as having run tenant code: the system
+// packages' apt step (root, no_new_privs) uses it.
+func startNoNewPrivs(cmd *exec.Cmd) error {
 	errc := make(chan error, 1)
 	go func() {
 		runtime.LockOSThread()
@@ -93,7 +100,8 @@ func startTenantCommand(cmd *exec.Cmd) error {
 // daemonProtocol 5: environments (/env/install, /env/status, `envKey` in the mount response).
 // daemonProtocol 6: the session directory (`sessionDir` in the mount request and response, /mnt/session).
 // daemonProtocol 7: memory store mounts (`memoryDir` in the mount request and response, /mnt/memory).
-const daemonProtocol = "7"
+// daemonProtocol 8: system packages in /env/install (`system`, `stage`, `systemInstalled`; `code` in /env/status).
+const daemonProtocol = "8"
 
 func (d *daemonServer) handler(token string) http.Handler {
 	mux := http.NewServeMux()

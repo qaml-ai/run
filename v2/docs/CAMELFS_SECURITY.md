@@ -112,6 +112,35 @@ processes lack raw-socket/network-admin capabilities. Kernel vulnerabilities and
 resource exhaustion remain outside this fix. Do not grant tenant processes root
 or additional capabilities.
 
+### System packages: root at build time only (2026-12-03)
+
+An environment's `packages.system` (Claude Managed Agents `apt`, OpenAI `packages.system`) is the one place the daemon
+runs programs from the image as root: `apt-get` and dpkg, and the packages' maintainer scripts. The trade-off and its
+limits:
+
+- **When.** Only in an environment build container started from the bare image, before any tenant process has run
+  there (the daemon refuses otherwise), never in a VM. VMs boot from the finished snapshot; their tenant commands are
+  uid 1000 with `no_new_privs` as before.
+- **What.** Only Debian trixie's signed archive at one snapshot.debian.org timestamp recorded with the environment;
+  `signed-by` the image's `debian-archive-keyring`; unsigned, weak or unauthenticated sources refused; the image's own
+  apt sources are not read. Names and versions are validated against Debian's grammar (no URLs, files, PPAs,
+  architectures, globs or options), so the root step's inputs are Debian packages and nothing else. No `.deb` uploads,
+  third-party repositories or `apt-key`.
+- **Network.** That container's egress reaches only `snapshot.debian.org` (the platform's egress gateway, as for a
+  limited agent). The tenant's own steps run in a second container under the agent's network policy, restored from the
+  first one's snapshot, where apt never runs. The interception CA the apt container trusted is removed before its
+  snapshot.
+- **After.** A package that writes `/etc/ld.so.preload` (which the image-trust check would refuse at every boot) or
+  changes the daemon binary fails the build with `environment_package_unsafe` at build time, naming the file and the
+  package. Setuid, setgid and file-capability bits on files that were not privileged before the install are
+  **stripped** (decided over refusing: `sudo`, `cron` (a setgid `crontab`) and other common packages ship them, and under
+  `no_new_privs` they never take effect anyway; stripping keeps that true if the flag were ever lost). The image's own
+  setuid programs are unchanged. Processes a maintainer script left running are killed. A failure at any step leaves
+  nothing: the build container is discarded and no snapshot is taken.
+- **Residual.** A Debian package's maintainer scripts can change anything in that container's filesystem, and the
+  snapshot keeps it; the checks above cover the known escalation paths into tenant or daemon code. Trust is Debian's
+  archive signing key, as for the image itself.
+
 ## Validation
 
 Regression coverage includes credential-free mount payloads, the real Worker
@@ -130,6 +159,14 @@ FUSE suites also run as UID 1000, which exercises the setuid `fusermount3` path
 (an unprivileged local daemon only). As root, `TestRootMountNeverRunsMountHelper`
 puts a `fusermount3` and a `fusermount` first on `PATH` and proves neither runs, and
 `TestImageWithLoaderPreloadIsRefused` covers the `/etc/ld.so.preload` refusal.
+System packages: `environment_system_test.go` (as root, against a recording `apt-get`) checks the signature options,
+the sources, apt as root with `no_new_privs` and without tenant variables, the setuid/setgid/capability stripping,
+`environment_package_unsafe` for `/etc/ld.so.preload` (by a package and by a maintainer script) and for the daemon
+binary, the refusal after tenant code, and that tenant commands afterwards are uid 1000 with `no_new_privs`.
+`camelfsd/scripts/env-system-e2e.sh` runs the real image with real apt against snapshot.debian.org: units, tree and
+sudo install and run as uid 1000, sudo's setuid bit is stripped and `sudo -n` fails, an unknown package is
+`environment_package_not_found`, a build without network is `environment_package_install_failed`, and the two-stage
+build's second container runs setup commands without apt.
 
 The 2026-11-29 CI regression reproduced in both native FUSE suites under a local
 UID-1000 Docker runner: setting `no_new_privs` on the daemon prevented setuid

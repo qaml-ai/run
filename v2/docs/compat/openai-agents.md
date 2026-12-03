@@ -98,7 +98,7 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
   `connection_origin: environment`, and `web_search.allowed_domains`.
 - **Environment fields:** `self_hosted`, `plugins`, `skills`, `capability_directories`, `desktop` and
   `environment_template_id`. `files` on a stored environment (`POST /agents/environments`) and `files` alongside
-  `environment_id`. `packages.system` packages the image lacks (see Environments below).
+  `environment_id`. `packages.system` outside Debian's name grammar (see Environments below).
 - **Network denylists.** `network.blocked_domains`: camelRun's network policy is an allowlist. Use
   `access: restricted` with `allowed_domains`.
 - **Files:** uploads with purpose `batch`, `fine-tune` or `evals` (camelRun has no Batch, Fine-tuning or Evals API).
@@ -316,8 +316,15 @@ bare image.
 
 - **`packages.python`, `packages.npm`** install as the sandbox user (uid 1000, `no_new_privs`) into
   `/opt/camelrun/env`, on `PATH`: pip into a venv, `npm install -g` under the prefix.
-- **`packages.system`**: camelRun never runs apt (it needs root). It is accepted only when every package is already in
-  the image (`git`, `curl`, `jq`, `build-essential`, `python3`, `ripgrep`, …); otherwise a 400 names the missing ones.
+- **`packages.system`**: any Debian trixie package (`"name"` or `"name=version"`; anything outside Debian's grammar is a
+  400 naming `packages.system`). Installed first, by `apt-get install --no-install-recommends` as root **at build time
+  only**, in a build container that reaches only `snapshot.debian.org`, from Debian's signed archive at a snapshot
+  timestamp recorded with the environment (so a rebuild installs the same versions). Sessions keep the environment's
+  network, and run as uid 1000. Setuid bits the packages add are stripped. Packages the image already has (`git`,
+  `curl`, `jq`, `build-essential`, `python3`, `ripgrep`, …) need no install: an environment of only those is `ready` at
+  once. A failed install is `status: failed` with `last_error.code` `environment_package_not_found` (Debian has no such
+  package or version), `environment_package_install_failed` or `environment_package_unsafe` (a package that would break
+  the sandbox, such as one writing `/etc/ld.so.preload`), and apt's message, clipped. See `v2/docs/CAMELFS_SECURITY.md`.
 - **`setup_commands`** run in order with `bash -e`, **as uid 1000, not root** (no `sudo`, no apt), once, at the build.
   A nonzero exit fails the environment (`failed`, with the log's tail). `/workspace`, the default `cwd`, is an empty
   scratch directory during the build, and is not kept: install into `$HOME`,
@@ -327,8 +334,9 @@ bare image.
   `HOME` and the variables the environment's layout sets (`VIRTUAL_ENV`, `NODE_PATH`, `GOPATH`, ...).
 - **`files`** (`inline` or `file_id`, on a session's inline environment) are written into the session's workspace
   before its first turn; they are not part of the build (setup commands run in an empty scratch `/workspace`).
-- **Network:** the build runs under the environment's network. With `access: restricted`, packages are refused (the
-  install could reach only `allowed_domains`); setup commands still run.
+- **Network:** the build runs under the environment's network. With `access: restricted`, python and npm packages are
+  refused (the install could reach only `allowed_domains`); system packages and setup commands still run (system
+  packages reach only the Debian mirror, in their own build container).
 - **`container_size`** is accepted and recorded; every session runs on the deployment's instance type
   (`CAMELFS_CONTAINER_INSTANCE`, `standard-1` in production: 4 GiB memory, 8 GB disk). Cloudflare's sizes do
   not match OpenAI's `small`/`medium`/`large`.

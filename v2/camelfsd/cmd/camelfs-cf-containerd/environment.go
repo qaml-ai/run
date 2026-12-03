@@ -23,7 +23,8 @@ import (
 
 // Environments: packages and setup commands installed once, as the tenant (uid 1000, no_new_privs), into a
 // tenant-owned prefix. The Worker then snapshots the container's root filesystem and boots later VMs from that
-// snapshot. Nothing here runs as root but the daemon's own Go code: no apt, no root installs.
+// snapshot. The one exception to "nothing from the image runs as root" is system packages (environment_system.go):
+// apt-get, as root, first, in a fresh build container whose egress reaches only the Debian snapshot mirror.
 //
 // The manifest (/etc/camelrun/env.json) is written by the daemon, as root, only after every step succeeded. It is
 // what a VM restored from the snapshot reports in its mount response (`envKey`), so the Worker can confirm the VM
@@ -76,6 +77,12 @@ type envSpec struct {
 	// ShellEnv is applied to the install only (for example the CA variables of a limited network).
 	ShellEnv map[string]string `json:"shellEnv"`
 	TimeoutS int               `json:"timeoutS"`
+	// System packages (apt, as root, before everything else). Stage "system" stops after them (the holder
+	// snapshots that container and builds the rest from the snapshot); SystemInstalled says this container was
+	// restored from that snapshot, so apt must not run again and the stage's record must match.
+	System          *envSystemSpec `json:"system,omitempty"`
+	Stage           string         `json:"stage,omitempty"`
+	SystemInstalled bool           `json:"systemInstalled,omitempty"`
 }
 
 // envManifest is what a VM restored from the environment's snapshot applies to tenant commands.
@@ -154,6 +161,9 @@ func validateEnvSpec(s *envSpec) error {
 			}
 		}
 	}
+	if err := validateSystemSpec(s); err != nil {
+		return err
+	}
 	if len(s.Setup) > 50 {
 		return fmt.Errorf("too many setup commands")
 	}
@@ -198,16 +208,24 @@ type envBuildStatus struct {
 	Step     string `json:"step,omitempty"`
 	ExitCode int    `json:"exitCode,omitempty"`
 	Error    string `json:"error,omitempty"`
-	LogTail  string `json:"logTail,omitempty"`
+	// Code names a failure: environment_package_not_found, environment_package_install_failed,
+	// environment_package_unsafe, environment_build_timeout or environment_build_failed.
+	Code    string `json:"code,omitempty"`
+	LogTail string `json:"logTail,omitempty"`
+	// Stage echoes a system stage; SystemInstalled the system packages this build installed (name=version).
+	Stage           string   `json:"stage,omitempty"`
+	SystemInstalled []string `json:"systemInstalled,omitempty"`
 	// DurationMs is the build's wall time once it ended.
 	DurationMs int64 `json:"durationMs,omitempty"`
 }
 
 type envBuilder struct {
-	mu     sync.Mutex
-	paths  envPaths
-	status envBuildStatus
-	log    *lockedTail
+	mu       sync.Mutex
+	paths    envPaths
+	sys      systemPaths
+	egressCA egressCAPaths
+	status   envBuildStatus
+	log      *lockedTail
 }
 
 const envLogTailBytes = 8 * 1024
@@ -279,21 +297,43 @@ func (b *envBuilder) run(spec envSpec) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	manifest, code, err := b.install(ctx, spec)
-	if err == nil {
-		err = writeEnvManifest(b.paths.Manifest, manifest)
+	var manifest *envManifest
+	var marker *systemMarker
+	var code int
+	var err error
+	if spec.System != nil && !spec.SystemInstalled {
+		marker, code, err = b.installSystem(ctx, spec)
+	} else if spec.System != nil {
+		err = checkSystemMarker(b.sys.Marker, spec)
+	}
+	if err == nil && spec.Stage != "system" {
+		manifest, code, err = b.install(ctx, spec)
+		if err == nil {
+			err = writeEnvManifest(b.paths.Manifest, manifest)
+		}
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.status.DurationMs = time.Since(t0).Milliseconds()
 	if err != nil {
+		b.status.Code = errBuildFailed
+		var ee *envError
 		if ctx.Err() != nil {
 			err = fmt.Errorf("%s: timed out after %s", b.status.Step, timeout)
+			b.status.Code = errBuildTimeout
+		} else if errors.As(err, &ee) {
+			b.status.Code = ee.code
 		}
 		b.status.State, b.status.ExitCode, b.status.Error = "failed", code, err.Error()
 		return
 	}
-	setActiveEnv(manifest)
+	if marker != nil {
+		b.status.SystemInstalled = marker.Installed
+	}
+	b.status.Stage = spec.Stage
+	if manifest != nil {
+		setActiveEnv(manifest)
+	}
 	b.status.State, b.status.Step = "ready", ""
 }
 

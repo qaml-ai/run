@@ -333,7 +333,8 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
         return true;
       });
     };
-    await badEnv({ packages: { system: ["git", "libpq-dev"] } }, /packages\.system/, /libpq-dev.*does not install system packages/);
+    await badEnv({ packages: { system: ["git", "libpq-dev:amd64"] } }, /packages\.system/, /libpq-dev:amd64.*not a Debian package/);
+    await badEnv({ packages: { system: ["ppa:deadsnakes/ppa"] } }, /packages\.system/, /not a Debian package/);
     await badEnv({ packages: { python: ["-r/etc/passwd"] } }, /environment/, /not a package name/);
     await badEnv({ env: { OPENAI_API_KEY: "x" } }, /env/, /reserved/);
     await badEnv({ env: { CAMELFS_DAEMON_TOKEN: "x" } }, /env/, /reserved/);
@@ -342,6 +343,12 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
     // Accepted, then refused where it would run: this test worker's camelfs backend has no container snapshots.
     await assert.rejects(
       agents.environments.create({ environment: { type: "openai_hosted", packages: { python: ["requests"], system: ["git"] }, setup_commands: [{ command: "echo hi" }], env: { MODE: "test" } } } as never),
+      (err: unknown) => err instanceof OpenAI.APIError && err.status === 501 && /snapshots/.test(err.message),
+    );
+    // System packages the image lacks build too (apt, from Debian's archive), even under a restricted network: the
+    // build reaches only the Debian mirror.
+    await assert.rejects(
+      agents.environments.create({ environment: { type: "openai_hosted", network: { access: "restricted", allowed_domains: [] }, packages: { system: ["units"] } } } as never),
       (err: unknown) => err instanceof OpenAI.APIError && err.status === 501 && /snapshots/.test(err.message),
     );
     // System packages the image already has need no build: the environment is ready at once.

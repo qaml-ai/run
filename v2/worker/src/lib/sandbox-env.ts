@@ -3,10 +3,16 @@
  * every VM of every agent of the account with the same environment.
  *
  * The build runs in a container of its own, as the tenant (uid 1000, no_new_privs), into a tenant-owned prefix on PATH
- * (`/opt/camelrun/env`): pip into a venv, npm globally under the prefix, cargo, go and gem into it. Nothing installs as
- * root and there is no apt. The container's root filesystem is then snapshotted (Cloudflare `snapshotContainer`), and
- * VMs boot from that snapshot. The build runs under the agent's network policy: a limited agent's install reaches its
- * allowed hosts and, with `packageManagers: true` (required when it installs packages), the package-manager hosts.
+ * (`/opt/camelrun/env`): pip into a venv, npm globally under the prefix, cargo, go and gem into it. The container's
+ * root filesystem is then snapshotted (Cloudflare `snapshotContainer`), and VMs boot from that snapshot. The build runs
+ * under the agent's network policy: a limited agent's install reaches its allowed hosts and, with
+ * `packageManagers: true` (required when it installs packages), the package-manager hosts.
+ *
+ * System packages (`packages.system`, Debian) are the exception: apt-get installs them as root, first, in a build
+ * container of their own that starts from the bare image and reaches only the Debian snapshot mirror
+ * (`DEBIAN_MIRROR_HOSTS`), from the release's signed archive at one snapshot.debian.org timestamp recorded with the
+ * environment (`debianSnapshot`). The tenant's own steps then run in a container restored from that one's snapshot,
+ * under the agent's network policy (camelfs/container-do.ts, camelfsd environment_system.go).
  *
  * An environment is `pending` until built, then `ready` or `failed` (with the install log's tail). A command never
  * falls back to the bare image: it waits for a pending environment and fails on a failed one.
@@ -30,8 +36,15 @@ export interface SandboxFile {
   data: string;
 }
 
+export type SandboxPackages = Partial<Record<PackageKind, string[]>> & {
+  /** Debian packages, `name` or `name=version`; those the image already has (unpinned) are dropped. */
+  system?: string[];
+};
+
 export interface SandboxEnvironment {
-  packages?: Partial<Record<PackageKind, string[]>>;
+  packages?: SandboxPackages;
+  /** The snapshot.debian.org timestamp system packages install from (YYYYMMDDTHHMMSSZ); set with `packages.system`. */
+  debianSnapshot?: string;
   setup?: SandboxSetupCommand[];
   /** Non-secret variables for every command (and the build). */
   env?: Record<string, string>;
@@ -53,6 +66,68 @@ export const RESERVED_ENV_NAMES = new Set([
   "PATH", "HOME", "USER", "LOGNAME", "LANG", "PWD", "SHELL", "CAMELRUN_ENV", "NODE_PATH", "VIRTUAL_ENV", "CARGO_HOME",
   "RUSTUP_HOME", "GOPATH", "GOBIN", "GOTOOLCHAIN", "GEM_HOME", "GEM_PATH",
 ]);
+
+/** System packages per environment. */
+export const MAX_SYSTEM_PACKAGES = 500;
+
+/**
+ * The snapshot.debian.org timestamp a new environment's system packages install from, recorded with the environment
+ * so its rebuilds (a new image, an expired snapshot) install the same versions. Move it forward deliberately: an
+ * environment saved later records the new one; one saved before keeps its own.
+ */
+export const DEBIAN_SNAPSHOT = "20261201T000000Z";
+/** trixie's release; the image's Debian. An older timestamp is another release's archive. */
+const DEBIAN_SNAPSHOT_MIN = "20250809T000000Z";
+/** The only hosts the system packages' build container reaches. */
+export const DEBIAN_MIRROR_HOSTS: readonly string[] = ["snapshot.debian.org"];
+
+// Debian policy 5.6.1 (names) and 5.6.12 (versions: [epoch:]upstream[-revision], upstream starting with a digit).
+const DEB_NAME_RE = /^[a-z0-9][a-z0-9+.-]+$/;
+const DEB_VERSION_RE = /^(?:[0-9]+:)?[0-9][A-Za-z0-9.+~-]*$/;
+const DEB_SNAPSHOT_RE = /^[0-9]{8}T[0-9]{6}Z$/;
+
+/** `name` or `name=version` in Debian's grammar; nothing else (no `:arch`, `/release`, glob, path or option). */
+export function validDebianPackage(p: unknown): p is string {
+  if (typeof p !== "string" || p.length > 256) return false;
+  const eq = p.indexOf("=");
+  const name = eq < 0 ? p : p.slice(0, eq);
+  return DEB_NAME_RE.test(name) && (eq < 0 || DEB_VERSION_RE.test(p.slice(eq + 1)));
+}
+
+function snapshotTime(ts: string): number {
+  return Date.UTC(+ts.slice(0, 4), +ts.slice(4, 6) - 1, +ts.slice(6, 8), +ts.slice(9, 11), +ts.slice(11, 13), +ts.slice(13, 15));
+}
+
+/** A snapshot.debian.org timestamp for trixie: YYYYMMDDTHHMMSSZ, from its release to now. */
+export function validDebianSnapshot(ts: unknown): ts is string {
+  if (typeof ts !== "string" || !DEB_SNAPSHOT_RE.test(ts) || ts < DEBIAN_SNAPSHOT_MIN) return false;
+  const t = snapshotTime(ts);
+  return Number.isFinite(t) && new Date(t).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "") === ts && t <= Date.now() + 86_400_000;
+}
+
+/**
+ * Validates a system package list (`field` names it in errors) and drops the unpinned packages the image already has
+ * (they need no install, so an environment of only those builds nothing). Throws 400 on a name outside Debian's
+ * grammar.
+ */
+export function normalizeSystemPackages(list: unknown, field: string): string[] {
+  if (list === null || list === undefined) return [];
+  if (!Array.isArray(list) || list.length > MAX_SYSTEM_PACKAGES) {
+    throw invalid(`\`${field}\` must be an array of at most ${MAX_SYSTEM_PACKAGES} Debian package names`);
+  }
+  const out: string[] = [];
+  for (const p of list) {
+    if (!validDebianPackage(p)) {
+      throw invalid(
+        `\`${field}\`: '${String(p).slice(0, 100)}' is not a Debian package (a name of lower-case letters, digits, '+', '-' and '.', ` +
+          "optionally `=version`; no architecture, release, URL or file)",
+      );
+    }
+    if (!p.includes("=") && DEFAULT_IMAGE_SYSTEM_PACKAGES.includes(p)) continue;
+    if (!out.includes(p)) out.push(p);
+  }
+  return out;
+}
 
 /** Toolchains the default image lacks and cannot install as the tenant: such packages are refused, never accepted. */
 export const DEFAULT_IMAGE_MISSING_TOOLCHAINS: Partial<Record<PackageKind, string>> = {
@@ -86,7 +161,10 @@ export function normalizeSandboxEnvironment(raw: unknown, field = "sandbox"): Sa
   }
   const r = raw as Record<string, unknown>;
   for (const k of Object.keys(r)) {
-    if (!["packages", "setup", "env", "files"].includes(k)) throw invalid(`\`${field}.${k}\` is not a sandbox field`);
+    if (!["packages", "setup", "env", "files", "debianSnapshot"].includes(k)) throw invalid(`\`${field}.${k}\` is not a sandbox field`);
+  }
+  if (r.debianSnapshot !== undefined && r.debianSnapshot !== null && !validDebianSnapshot(r.debianSnapshot)) {
+    throw invalid(`\`${field}.debianSnapshot\` must be a snapshot.debian.org timestamp (YYYYMMDDTHHMMSSZ) from ${DEBIAN_SNAPSHOT_MIN} to now`);
   }
   const out: SandboxEnvironment = {};
   if (r.packages !== undefined && r.packages !== null) {
@@ -94,12 +172,15 @@ export function normalizeSandboxEnvironment(raw: unknown, field = "sandbox"): Sa
       throw invalid(`\`${field}.packages\` must be an object of package lists (${PACKAGE_KINDS.join(", ")})`);
     }
     const pk = r.packages as Record<string, unknown>;
-    const packages: Partial<Record<PackageKind, string[]>> = {};
+    const packages: SandboxPackages = {};
     for (const [kind, list] of Object.entries(pk)) {
-      if (kind === "apt") {
-        throw invalid(`\`${field}.packages.apt\`: camelRun installs no system packages (they need root); use pip, npm, cargo or go packages, or setup commands that install as the sandbox user`);
+      if (kind === "apt") throw invalid(`\`${field}.packages.apt\`: Debian packages are \`${field}.packages.system\``);
+      if (kind === "system") {
+        const system = normalizeSystemPackages(list, `${field}.packages.system`);
+        if (system.length) packages.system = system;
+        continue;
       }
-      if (!(PACKAGE_KINDS as readonly string[]).includes(kind)) throw invalid(`\`${field}.packages.${kind}\` is not a package manager (${PACKAGE_KINDS.join(", ")})`);
+      if (!(PACKAGE_KINDS as readonly string[]).includes(kind)) throw invalid(`\`${field}.packages.${kind}\` is not a package manager (system, ${PACKAGE_KINDS.join(", ")})`);
       if (list === null || list === undefined) continue;
       if (!Array.isArray(list) || list.length > MAX_PACKAGES) throw invalid(`\`${field}.packages.${kind}\` must be an array of at most ${MAX_PACKAGES} package names`);
       const names: string[] = [];
@@ -117,6 +198,7 @@ export function normalizeSandboxEnvironment(raw: unknown, field = "sandbox"): Sa
       packages[kind as PackageKind] = names;
     }
     if (Object.keys(packages).length) out.packages = packages;
+    if (packages.system) out.debianSnapshot = typeof r.debianSnapshot === "string" ? r.debianSnapshot : DEBIAN_SNAPSHOT;
   }
   if (r.setup !== undefined && r.setup !== null) {
     if (!Array.isArray(r.setup) || r.setup.length > MAX_SETUP_COMMANDS) {
@@ -174,9 +256,17 @@ export function normalizeSandboxEnvironment(raw: unknown, field = "sandbox"): Sa
   return Object.keys(out).length ? out : null;
 }
 
-/** Whether `env` installs anything that needs the network (packages; setup commands may too). */
+/**
+ * Whether `env` installs tenant packages (pip, npm, cargo, go, gem), which reach the package-manager hosts under the
+ * agent's network. System packages are not counted: their build container reaches only the Debian mirror.
+ */
 export function installsPackages(env: SandboxEnvironment | null | undefined): boolean {
-  return Boolean(env?.packages && Object.values(env.packages).some((l) => (l?.length ?? 0) > 0));
+  return PACKAGE_KINDS.some((k) => (env?.packages?.[k]?.length ?? 0) > 0);
+}
+
+/** The system packages `env` installs (none: []). */
+export function systemPackages(env: SandboxEnvironment | null | undefined): string[] {
+  return env?.packages?.system ?? [];
 }
 
 /**
@@ -211,7 +301,12 @@ export async function sandboxEnvKey(env: SandboxEnvironment, network: NetworkPol
 export interface SandboxEnvStatus {
   envKey: string;
   state: "pending" | "ready" | "failed";
-  /** failed: what failed (`environment_build_failed`, a timeout, a snapshot error). */
+  /**
+   * failed: what failed. `environment_package_not_found` (a system package or version Debian does not have),
+   * `environment_package_install_failed` (apt failed: a dependency, the mirror), `environment_package_unsafe` (a
+   * package broke the sandbox's hardening, such as writing /etc/ld.so.preload), `environment_build_timeout`,
+   * `environment_build_failed` (a tenant step), or a snapshot error.
+   */
   error?: { code: string; message: string; logTail?: string };
   updatedAt: number;
   /** ready: the snapshot's size, and how long the build took. */
@@ -221,8 +316,7 @@ export interface SandboxEnvStatus {
 
 /**
  * The system (Debian) packages the default sandbox image installs (`camelfsd/Dockerfile.cf-container`), plus the base
- * image's essentials. A request for system packages (Claude Managed Agents `apt`, OpenAI `packages.system`) is accepted
- * only when every package is already in the image: camelRun never runs apt (it needs root).
+ * image's essentials. An unpinned request for one of these needs no install (normalizeSystemPackages drops it).
  */
 export const DEFAULT_IMAGE_SYSTEM_PACKAGES: readonly string[] = [
   "bash", "build-essential", "ca-certificates", "coreutils", "curl", "fuse3", "g++", "gcc", "gh", "git", "gzip", "jq",
@@ -230,13 +324,19 @@ export const DEFAULT_IMAGE_SYSTEM_PACKAGES: readonly string[] = [
   "util-linux",
 ];
 
-/** Throws unless every requested system package is in the image (a version suffix `pkg=1.2` is not accepted). */
-export function assertSystemPackagesInImage(names: readonly string[], field: string): void {
-  const missing = names.filter((n) => !DEFAULT_IMAGE_SYSTEM_PACKAGES.includes(n));
-  if (missing.length === 0) return;
-  throw invalid(
-    `\`${field}\` (${missing.slice(0, 20).join(", ")}): camelRun does not install system packages (apt needs root, and ` +
-      "sandbox installs run as the sandbox user). The default image already has: " +
-      `${DEFAULT_IMAGE_SYSTEM_PACKAGES.join(", ")}. Use pip, npm, cargo or go packages instead`,
-  );
+/**
+ * What an environment holder's status confirms it applies: 2 = system packages, built in their own container under
+ * the Debian mirror's egress. Code from before it would build such an environment without them.
+ */
+export const ENV_HOLDER_PROTOCOL = 2;
+
+/**
+ * A holder on code from before system packages would build the environment without them: its status is refused for
+ * such an environment (`503 sandbox_policy_unconfirmed`, as other unconfirmed policies), never used.
+ */
+export function confirmedHolder<T extends SandboxEnvStatus & { envProtocol?: number }>(spec: SandboxEnvironment, status: T): T {
+  if (systemPackages(spec).length > 0 && (status.envProtocol ?? 1) < ENV_HOLDER_PROTOCOL) {
+    throw new ApiError(503, "sandbox_policy_unconfirmed", "The environment's builder runs code from before system packages (a deploy is rolling out); retry shortly");
+  }
+  return status;
 }

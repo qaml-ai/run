@@ -4,7 +4,7 @@ import { EXEC_OUTPUT_LIMITS, readResponseTextBounded, ResponseTooLargeError } fr
 import { decodeVmLineage, getObject } from "./objects.ts";
 import { hostMatches, sandboxAllowedHosts, sandboxNetworkKey, type NetworkPolicy } from "../lib/network-policy.ts";
 import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
-import type { SandboxEnvironment, SandboxEnvStatus } from "../lib/sandbox-env.ts";
+import { DEBIAN_MIRROR_HOSTS, ENV_HOLDER_PROTOCOL, installsPackages, systemPackages, type SandboxEnvironment, type SandboxEnvStatus } from "../lib/sandbox-env.ts";
 
 declare global {
   namespace Cloudflare {
@@ -21,6 +21,9 @@ const STARTED_EGRESS_KEY = "egress-started-v1";
 const ENV_BIND_KEY = "env-bound-v1";
 /** An environment holder's row (`environmentEnsure`): one per (account, environment). */
 const ENV_HOLDER_KEY = "env-holder-v1";
+/** A holder's build container that continues from its system packages' snapshot ({ id }); absent: the bare image. */
+const ENV_BUILD_BASE_KEY = "env-build-base-v1";
+
 /** The install's own deadline inside the daemon, and the build's (an alarm handler runs at most 15 minutes). */
 const ENV_INSTALL_TIMEOUT_S = 12 * 60;
 const ENV_BUILD_DEADLINE_MS = 13 * 60_000;
@@ -47,6 +50,8 @@ interface EnvHolderRow {
   scope: string;
   state: SandboxEnvStatus["state"];
   snapshot?: { id: string; size: number };
+  /** The system packages' stage, done: the snapshot the tenant stage's container starts from. */
+  systemBase?: { id: string; size: number };
   error?: SandboxEnvStatus["error"];
   updatedAt: number;
   buildStartedAt?: number;
@@ -61,9 +66,10 @@ const BLOB_HEADERS = { "Cache-Control": "private, no-store" };
 /**
  * 4: read-only workspaces; 5: environments (/env/install, `envKey` in the mount); 6: Claude Managed Agents' session
  * directory (sessionDir: /mnt/session) and `/workspace` as the workspace root; 7: Claude Managed Agents' memory store
- * mounts (memoryDir: /mnt/memory). The Worker replaces a container on another daemon.
+ * mounts (memoryDir: /mnt/memory); 8: system packages (`system`, `stage`, `systemInstalled` in /env/install, `code` in
+ * /env/status). The Worker replaces a container on another daemon.
  */
-const DAEMON_PROTOCOL = 7;
+const DAEMON_PROTOCOL = 8;
 
 /** Only the platform's outbound binding supplies props; HTTP callers cannot select a DO. */
 export class CamelfsBlobGateway extends WorkerEntrypoint<Env, { containerId: string }> {
@@ -353,10 +359,14 @@ export class CamelfsContainerDO extends DurableObject<Env> {
         env: { CAMELFS_DAEMON_TOKEN: controlToken },
       };
       const environment = await this.ctx.storage.get<VmEnvironment>(ENV_BIND_KEY);
-      const bootFrom: "environment" | "image" = environment ? "environment" : "image";
+      const buildBase = environment ? undefined : await this.ctx.storage.get<{ id: string }>(ENV_BUILD_BASE_KEY);
+      const bootFrom: "environment" | "image" = environment || buildBase ? "environment" : "image";
       if (environment) {
         // An environment's VM boots from its snapshot, never from the bare image (the platform takes one or the other).
         startOpts.containerSnapshot = { id: environment.snapshotId };
+      } else if (buildBase) {
+        // An environment's tenant stage continues from its system packages' snapshot.
+        startOpts.containerSnapshot = { id: buildBase.id };
       } else if (imageRef) {
         startOpts.image = imageRef;
       }
@@ -560,7 +570,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     return `${this.imageRef() ?? "unnamed-image"}|daemon-${DAEMON_PROTOCOL}`;
   }
 
-  private static envStatus(row: EnvHolderRow): SandboxEnvStatus & { snapshotId?: string } {
+  private static envStatus(row: EnvHolderRow): SandboxEnvStatus & { snapshotId?: string; envProtocol: number } {
     return {
       envKey: row.envKey,
       state: row.state,
@@ -568,6 +578,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       ...(row.error ? { error: row.error } : {}),
       ...(row.state === "ready" && row.snapshot ? { snapshotBytes: row.snapshot.size, snapshotId: row.snapshot.id } : {}),
       ...(row.buildMs !== undefined ? { buildMs: row.buildMs } : {}),
+      envProtocol: ENV_HOLDER_PROTOCOL,
     };
   }
 
@@ -618,7 +629,8 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     const row = await this.ctx.storage.get<EnvHolderRow>(ENV_HOLDER_KEY);
     if (!row || row.snapshot?.id !== snapshotId) return;
     console.warn(JSON.stringify({ event: "camelfs_env_restore_failed", envKey, error: error.slice(0, 300) }));
-    await this.ctx.storage.put(ENV_HOLDER_KEY, { ...row, state: "pending", snapshot: undefined, updatedAt: Date.now() } satisfies EnvHolderRow);
+    // The system stage's snapshot is as old as the environment's: built again too.
+    await this.ctx.storage.put(ENV_HOLDER_KEY, { ...row, state: "pending", snapshot: undefined, systemBase: undefined, updatedAt: Date.now() } satisfies EnvHolderRow);
     await this.ctx.storage.setAlarm(Date.now() + 10);
     this.orphanAlarmAt = null;
   }
@@ -637,34 +649,59 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     return true;
   }
 
+  /**
+   * Builds a pending environment, one stage per alarm. Without system packages: one container from the image, under
+   * the agent's network. With them: first a container from the image whose egress reaches only the Debian mirror runs
+   * apt (as root, before any tenant process), then, when the environment also has tenant steps, a second container
+   * restored from that one's snapshot runs them under the agent's network (the daemon refuses to run apt there). An
+   * environment of only system packages is one container under the mirror's egress. A failure at any stage fails the
+   * environment; only a finished build is snapshotted for VMs.
+   */
   private async buildEnvironment(row: EnvHolderRow): Promise<void> {
     const t0 = Date.now();
     await this.ctx.storage.put(ENV_HOLDER_KEY, { ...row, buildStartedAt: t0 } satisfies EnvHolderRow);
     const finish = async (update: Partial<EnvHolderRow>) => {
       const current = await this.ctx.storage.get<EnvHolderRow>(ENV_HOLDER_KEY);
       // A newer build (another image) replaced this one meanwhile: keep its row.
-      if (!current || current.scope !== row.scope || current.envKey !== row.envKey) return;
-      await this.ctx.storage.put(ENV_HOLDER_KEY, { ...current, ...update, updatedAt: Date.now(), buildMs: Date.now() - t0 } satisfies EnvHolderRow);
+      if (!current || current.scope !== row.scope || current.envKey !== row.envKey) return false;
+      await this.ctx.storage.put(ENV_HOLDER_KEY, {
+        ...current,
+        ...update,
+        updatedAt: Date.now(),
+        buildMs: (current.buildMs && update.state !== undefined && current.systemBase ? current.buildMs : 0) + Date.now() - t0,
+      } satisfies EnvHolderRow);
+      return true;
     };
     const fail = (code: string, message: string, logTail?: string) =>
-      finish({ state: "failed", snapshot: undefined, error: { code, message: message.slice(0, 2000), ...(logTail ? { logTail: logTail.slice(-8192) } : {}) } });
+      finish({ state: "failed", snapshot: undefined, systemBase: undefined, error: { code, message: message.slice(0, 2000), ...(logTail ? { logTail: logTail.slice(-8192) } : {}) } });
+    const system = systemPackages(row.spec);
+    const tenantSteps = installsPackages(row.spec) || (row.spec.setup?.length ?? 0) > 0;
+    // "system": the apt stage of a two-stage build; "tenant": its second stage; "single": everything in one container.
+    const stage: "system" | "tenant" | "single" = system.length && tenantSteps ? (row.systemBase ? "tenant" : "system") : "single";
+    const mirrorOnly = system.length > 0 && stage !== "tenant";
     try {
-      // The build runs under the agent's own network policy (with the package-manager hosts when it installs packages).
-      await this.ctx.storage.put(NETWORK_KEY, row.network ? sandboxAllowedHosts(row.network) : null);
+      // The apt stage reaches only the Debian mirror; every other stage runs under the agent's own network policy
+      // (with the package-manager hosts when it installs packages).
+      await this.ctx.storage.put(NETWORK_KEY, mirrorOnly ? [...DEBIAN_MIRROR_HOSTS] : row.network ? sandboxAllowedHosts(row.network) : null);
+      if (stage === "tenant") await this.ctx.storage.put(ENV_BUILD_BASE_KEY, { id: row.systemBase!.id });
+      else await this.ctx.storage.delete(ENV_BUILD_BASE_KEY);
       const install = await this.proxy("/env/install", "POST", JSON.stringify({
         envKey: row.envKey,
-        packages: row.spec.packages ?? {},
-        setup: row.spec.setup ?? [],
-        files: row.spec.files ?? [],
+        packages: stage === "system" ? {} : (({ system: _s, ...rest }) => rest)(row.spec.packages ?? {}),
+        setup: stage === "system" ? [] : row.spec.setup ?? [],
+        files: stage === "system" ? [] : row.spec.files ?? [],
         env: row.spec.env ?? {},
-        shellEnv: row.network ? LIMITED_EGRESS_SHELL_ENV : {},
+        shellEnv: row.network && !mirrorOnly ? LIMITED_EGRESS_SHELL_ENV : {},
         timeoutS: ENV_INSTALL_TIMEOUT_S,
+        ...(system.length ? { system: { packages: system, snapshot: row.spec.debianSnapshot } } : {}),
+        ...(stage === "system" ? { stage: "system" } : {}),
+        ...(stage === "tenant" ? { systemInstalled: true } : {}),
       }), 60_000);
       if (install.status !== 202) {
         await fail("environment_build_failed", `The sandbox refused the environment build (HTTP ${install.status}): ${install.text.slice(0, 500)}`);
         return;
       }
-      let status: { state: string; error?: string; logTail?: string; exitCode?: number; step?: string } = { state: "running" };
+      let status: { state: string; error?: string; code?: string; logTail?: string; exitCode?: number; step?: string; stage?: string } = { state: "running" };
       while (status.state === "running") {
         if (Date.now() - t0 > ENV_BUILD_DEADLINE_MS) {
           await fail("environment_build_timeout", `The environment build did not finish within ${Math.round(ENV_BUILD_DEADLINE_MS / 60_000)} minutes (at: ${status.step ?? "start"})`, status.logTail);
@@ -676,7 +713,11 @@ export class CamelfsContainerDO extends DurableObject<Env> {
         status = JSON.parse(res.text) as typeof status;
       }
       if (status.state !== "ready") {
-        await fail("environment_build_failed", status.error ?? `The environment build ended ${status.state}`, status.logTail);
+        await fail(status.code || "environment_build_failed", status.error ?? `The environment build ended ${status.state}`, status.logTail);
+        return;
+      }
+      if (stage === "system" && status.stage !== "system") {
+        await fail("environment_build_failed", "The sandbox did not stop after the system packages (daemon too old?)", status.logTail);
         return;
       }
       const snapshotter = this.ctx.container as unknown as { snapshotContainer?: (o?: { name?: string }) => Promise<{ id: string; size: number }> };
@@ -684,14 +725,25 @@ export class CamelfsContainerDO extends DurableObject<Env> {
         await fail("environment_snapshot_unavailable", "This runtime cannot snapshot containers (snapshotContainer)");
         return;
       }
+      if (stage === "system") {
+        const base = await snapshotter.snapshotContainer({ name: `${row.envKey}-system` });
+        // Still pending: the next alarm runs the tenant stage from this snapshot.
+        if (await finish({ systemBase: { id: base.id, size: base.size }, buildStartedAt: Date.now() })) {
+          await this.ctx.storage.setAlarm(Date.now() + 10);
+          this.orphanAlarmAt = null;
+        }
+        console.log(JSON.stringify({ event: "camelfs_env_build_system_ready", envKey: row.envKey, buildMs: Date.now() - t0, snapshotBytes: base.size }));
+        return;
+      }
       const snap = await snapshotter.snapshotContainer({ name: row.envKey });
       await finish({ state: "ready", snapshot: { id: snap.id, size: snap.size }, error: undefined });
-      console.log(JSON.stringify({ event: "camelfs_env_build_ready", envKey: row.envKey, buildMs: Date.now() - t0, snapshotBytes: snap.size }));
+      console.log(JSON.stringify({ event: "camelfs_env_build_ready", envKey: row.envKey, buildMs: Date.now() - t0, snapshotBytes: snap.size, stage }));
     } catch (err) {
       await fail("environment_build_error", err instanceof Error ? err.message : String(err));
     } finally {
       await this.destroyContainer().catch((err) => console.error("camelfs env build: destroy failed", err));
       await this.ctx.storage.delete(NETWORK_KEY);
+      await this.ctx.storage.delete(ENV_BUILD_BASE_KEY);
     }
   }
 
