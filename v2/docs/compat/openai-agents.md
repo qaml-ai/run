@@ -87,7 +87,7 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 | `POST/GET /agents/environments`, `GET /agents/environments/{id}` | Partial | `openai_hosted`, with `network` enforced (see Network policy) and up to 10 `vault_ids` (see Vaults). Usable as `environment_id`. `files` on a stored environment are 400 (pass them inline in the session's `environment`) |
 | `/agents/environments/templates`, `/agents/environments/{id}/files` | Not supported | 400 |
 | `/agents/automations` (CRUD, pause, resume), `…/invocations` | Partial | `existing_session` and `new_session` targets (see Automations). A manual invocation delivers now |
-| `POST/GET /files`, `GET/DELETE /files/{id}`, `GET /files/{id}/content` | Supported | Purposes `user_data`, `vision`, `assistants`; up to 20 MiB per file; `expires_after`. See Files API |
+| `POST/GET /files`, `GET/DELETE /files/{id}`, `GET /files/{id}/content` | Supported | Purposes `user_data`, `vision`, `assistants`; up to 20 MiB per file; `expires_after`; a `user_data` file's content is a 400, as at OpenAI. See Files API |
 | `POST/GET /vaults`, `GET/POST/DELETE /vaults/{id}`, `…/credentials[/{id}]` | Partial | `static_bearer` credentials only; `mcp_oauth` and `environment_variable` are 400 (see Vaults) |
 | `/assistants` | Gone | 410, as at OpenAI since 2026-08-26 |
 | `POST /_camelrun/import` | camelRun only | Copies files, agents, sessions (with history), artifacts and automations from OpenAI. See below |
@@ -197,7 +197,11 @@ provider request. Turns older than camelRun's recent-run window (64 runs) and im
   `oai-files/<tenant>/<file id>` (metered as every tenant upload), the `File` object a facade document (`oai.file`)
   in the tenant's own TenantDO. Another tenant's key gets 404 for every route, and its `file_id`s are 404 in inputs.
 - **Retrieve, content, delete.** `GET /files/{id}`, `GET /files/{id}/content` (the bytes, with the type they were
-  uploaded with) and `DELETE /files/{id}` (`{ id, object: "file", deleted: true }`). An unknown or expired id is
+  uploaded with) and `DELETE /files/{id}` (`{ id, object: "file", deleted: true }`). As at OpenAI, a `user_data` file
+  cannot be downloaded: its content is OpenAI's `400`
+  `{ "error": { "message": "Not allowed to download files of purpose: user_data", "type": "invalid_request_error", "code": null, "param": null } }`.
+  It still works as an input (`environment.files`, `input_image`). `vision` and `assistants` files download, and
+  session outputs download as artifacts (`/agents/sessions/{id}/artifacts/{id}/content`). An unknown or expired id is
   OpenAI's `404 No such File object: <id>` (`param: "id"`). Deleting a file does not change sessions it was copied
   into or turns that already read it.
 - **List.** `GET /files` with `after`, `limit` (1 to 10000; a page holds at most 1000, then `has_more` pages on),
@@ -508,7 +512,9 @@ It reads the customer's data through the real API (`OpenAI-Beta: agents=v1`), wi
 - **Files** (`include.files`) are copied first, with their original ids, `created_at`, `filename` and `expires_at`,
   so `file_id`s in your code keep working: purposes `user_data`, `vision` and `assistants`, at most 20 MiB each and
   256 MiB per import. Others (`batch`, `fine-tune`, …), expired files, and ids that already exist are listed in
-  `files.skipped` with the reason.
+  `files.skipped` with the reason. OpenAI refuses to download `user_data` files, so an import cannot copy them:
+  each is listed in `files.skipped` with OpenAI's error (a dry run downloads nothing and lists them as imported).
+  Upload them to camelRun again.
 - **Agents** are recreated with their original ids. An id that already exists is skipped.
 - **Sessions** become camelRun agents. Their items become history through `import-history`:
   - user and assistant messages carry over;
