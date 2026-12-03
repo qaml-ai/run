@@ -1542,11 +1542,15 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     assert.equal(mcpRun.status, "completed");
     assert.match(mcpRun.text, /72F and sunny in San Francisco/);
 
-    const dreamRes = await mcpAgent.dream();
+    // A dream folds the history into MEMORY.md (the mock model echoes its prompt, so the file holds the history). Its
+    // own agent: the MCP agent's history holds a [CALL:...] directive the mock would answer with a tool call.
+    const dreamer = await camel.agents.upsert("plain-dreamer", { model: "mock/default", builtins: ["files"] });
+    assert.equal((await dreamer.run("Remember that my favourite city is San Francisco.")).status, "completed");
+    const dreamRes = await dreamer.dream();
     assert.ok(dreamRes);
-    const refreshedAgent = await camel.agents.get(mcpAgent.id);
+    const refreshedAgent = await camel.agents.get(dreamer.id);
     const memoryDoc = await camel.repos.read(refreshedAgent.repoId!, { path: "MEMORY.md" });
-    assert.match(memoryDoc.content ?? "", /Consolidated Agent Memory/);
+    assert.match(memoryDoc.content ?? "", /favourite city is San Francisco/);
 
     // Stateless run with JSON outputSchema
     const stateless = await camel.runs.create<{ urgency: string; score: number }>({
