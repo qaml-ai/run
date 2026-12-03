@@ -74,7 +74,9 @@ The following work as they do at OpenAI:
 **Sandbox.** `environment: { type: "openai_hosted" }` gives the agent camelRun's sandbox, with files and a shell. Its
 files persist across the session's turns in the session's repository. The session environment's `files` are written
 there before the first turn: inline (`{ type: "inline", path: "/workspace/…", data: "<base64>" }`) or uploaded
-(`{ type: "file_id", file_id: "file-…", path: "/workspace/…" }`).
+(`{ type: "file_id", file_id: "file-…", path: "/workspace/…" }`). Between turns,
+`client.beta.agents.environments.files.create(session.environment.id, …)` (or `.upload`) writes one more file, and
+`.list` lists the workspace's files.
 
 **Files.** `client.files.create({ file, purpose: "user_data" })` (or `"vision"`, `"assistants"`) uploads a file to
 camelRun, and `retrieve`, `list`, `content` and `delete` work as at OpenAI. Uploads are up to 20 MiB each.
@@ -104,7 +106,7 @@ OTLP trace per finished turn.
   "<token>" }` or `headers`. camelRun encrypts it and never returns it: reads show `"[redacted]"`. Model keys belong
   in camelRun provider keys.
 - **Not supported (400):**
-  - files on stored environments, skills and plugins (also in templates);
+  - files on stored environments before a session uses them, skills and plugins (also in templates);
   - self-hosted environments;
   - computer use;
   - stdio MCP servers;
