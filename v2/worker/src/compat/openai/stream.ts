@@ -23,6 +23,12 @@
  * A function_call item is only announced once its pending input exists, so a tool result posted the moment the SDK
  * sees the call is never "Unknown pending tool call".
  */
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import { HttpServerResponse } from "effect/http";
 import { randomId } from "../../crypto.ts";
 import type { RunRecord } from "../../types.ts";
 import {
@@ -126,17 +132,20 @@ function mergeSteps(lists: Step[][]): Step[] {
   }
 }
 
-type Frame = { type?: string; runId?: string | null; event?: { type?: string; data?: Json } };
+const Frame = Schema.Struct({
+  type: Schema.Literal("event"),
+  runId: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  event: Schema.Struct({
+    type: Schema.String,
+    data: Schema.optionalKey(Schema.NullOr(Schema.Record(Schema.String, Schema.Unknown))),
+  }),
+});
+const decodeFrame = Schema.decodeUnknownOption(Schema.fromJsonString(Frame));
 
 /** An AgentDO event WebSocket frame carrying an agent event, or null. */
-function parseFrame(data: unknown): Frame | null {
-  let frame: Frame;
-  try {
-    frame = JSON.parse(String(data)) as Frame;
-  } catch {
-    return null;
-  }
-  return frame.type === "event" && frame.event?.type ? frame : null;
+function parseFrame(data: unknown): typeof Frame.Type | null {
+  const decoded = decodeFrame(String(data));
+  return Option.isSome(decoded) && decoded.value.event.type ? decoded.value : null;
 }
 
 const TERMINAL_RUN = new Set(["completed", "failed", "cancelled"]);
@@ -165,6 +174,18 @@ interface ChildTrack {
 const rowKeyOf = (row: ChildAgentRow) => `${row.status}\n${JSON.stringify(row.result ?? null)}`;
 
 export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions): Promise<Response> {
+  return HttpServerResponse.toWeb(await Effect.runPromise(sessionEventStreamEffect(deps, opts)));
+}
+
+export const sessionEventStreamEffect = Effect.fn("OpenAISession.events")(function*(deps: StreamDeps, opts: StreamOptions) {
+  const clock = yield* Clock.Clock;
+  return yield* Effect.tryPromise({
+    try: () => openSessionEventStream(deps, opts, () => clock.currentTimeMillisUnsafe()),
+    catch: (err) => err,
+  });
+});
+
+async function openSessionEventStream(deps: StreamDeps, opts: StreamOptions, now: () => number): Promise<HttpServerResponse.HttpServerResponse> {
   const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
   const writer = writable.getWriter();
   let ended = false;
@@ -269,6 +290,7 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
   };
   const onAbort = () => finish();
   opts.signal.addEventListener("abort", onAbort);
+  if (opts.signal.aborted) finish();
 
   // Every read and write goes through one queue, so events keep their order.
   let queue: Promise<void> = Promise.resolve();
@@ -401,15 +423,15 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
         ws.addEventListener("message", ({ data }) => {
           const frame = parseFrame(data);
           if (!frame) return;
-          if (frame.event!.type === "text_delta") {
+          if (frame.event.type === "text_delta") {
             const runId = frame.runId;
-            const text = String(frame.event!.data?.delta ?? "");
+            const text = String(frame.event.data?.delta ?? "");
             if (runId) enqueue(async () => childDelta(t, runId, text));
             return;
           }
           t.dirty = true;
           enqueue(resync);
-          if (/^(run_|input_)/.test(frame.event!.type!)) {
+          if (/^(run_|input_)/.test(frame.event.type)) {
             for (const ms of [50, 250]) setTimeout(() => enqueue(resync), ms);
           }
         });
@@ -477,7 +499,7 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
       const first =
         firstMsg && firstMsg.role === "user"
           ? { text: typeof firstMsg.content.text === "string" ? firstMsg.content.text : "", at: firstMsg.createdAt }
-          : { text: "", at: Math.min(...runs.map((r) => r.startedAt), Date.now()) };
+          : { text: "", at: Math.min(...runs.map((r) => r.startedAt), now()) };
       announced = true;
       const subagent = deps.subagents!.render(t.row, first);
       announce = { at: first.at, run: () => write({ type: "agent.session.subagent.created", subagent }) };
@@ -515,7 +537,7 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
         steps.push({ at: r.startedAt, run: () => write({ type: "agent.session.turn.in_progress", session_id: deps.sessionId, turn_id: r.id, turn }) });
       } else if (isTerminalTurn(String(turn.status))) {
         steps.push({
-          at: r.endedAt ?? Date.now(),
+          at: r.endedAt ?? now(),
           run: () => {
             closeLive(r.id, r.status, t.open);
             write({ type: `agent.session.turn.${String(turn.status)}`, session_id: deps.sessionId, turn_id: r.id, turn, usage: turn.usage });
@@ -666,12 +688,21 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
 
   // ---- Live events ----
   const attach = async () => {
+    if (ended) return;
     const ws = await deps.connect().catch(() => null);
-    if (!ws || ended) return;
+    if (!ws) return;
+    if (ended) {
+      try {
+        ws.close(1000, "stream closed");
+      } catch {
+        // already closed
+      }
+      return;
+    }
     socket = ws;
     ws.addEventListener("message", ({ data }) => {
       const frame = parseFrame(data);
-      if (!frame?.event?.type) return;
+      if (!frame) return;
       if (frame.event.type === "text_delta") {
         const runId = frame.runId;
         const text = String(frame.event.data?.delta ?? "");
@@ -699,12 +730,18 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
 
   // The baseline is in place: write the prelude, then (after the response is out) start the work and follow. The
   // socket opens before `start`, so the stream sees all of the turn it starts.
-  const prelude = opts.prelude ? await opts.prelude(baseline) : [];
-  for (const ev of prelude) write(ev);
-  // A client that opens `GET …/events` and then posts its input (the SDK's `sessions.stream`) needs the socket open
-  // when the response arrives. A known baseline (a session this request created, its turn already started) does not
-  // wait for it.
-  if (!known) await attach();
+  try {
+    const prelude = opts.prelude ? await opts.prelude(baseline) : [];
+    for (const ev of prelude) write(ev);
+    // A client that opens `GET …/events` and then posts its input (the SDK's `sessions.stream`) needs the socket open
+    // when the response arrives. A known baseline (a session this request created, its turn already started) does not
+    // wait for it.
+    if (!known) await attach();
+  } catch (err) {
+    finish();
+    await readable.cancel().catch(() => {});
+    throw err;
+  }
   const follow = async () => {
     if (known) {
       // The turn may already run: read it at once, alongside the socket.
@@ -737,7 +774,10 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
     finish(true);
   });
 
-  return new Response(readable, {
+  const stream = Stream.fromReadableStream({ evaluate: () => readable, onError: (err) => err }).pipe(
+    Stream.ensuring(Effect.sync(() => finish())),
+  );
+  return HttpServerResponse.stream(stream, {
     status: 200,
     headers: {
       "Content-Type": "text/event-stream; charset=utf-8",

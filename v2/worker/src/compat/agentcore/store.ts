@@ -21,6 +21,12 @@
  * bounded batches (this is not AgentDO, so it does not go through AlarmJobs).
  */
 import { DurableObject } from "cloudflare:workers";
+import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Schema from "effect/Schema";
+import { DoSqlite, SqlStorageError } from "../../effect/do-sqlite.ts";
 import type { Env } from "../../types.ts";
 import { decodeCursor, encodeCursor, encodeOffset } from "./cursor.ts";
 
@@ -82,6 +88,23 @@ export interface MemoryMutable {
   strategies: JsonObject[];
   updatedAt: number;
 }
+
+const CountRow = Schema.Struct({ n: Schema.Number });
+const JsonObjectSchema = Schema.Record(Schema.String, Schema.MutableJson);
+const decodeMemory = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.StructWithRest(
+  Schema.Struct({
+    id: Schema.String, arn: Schema.String, name: Schema.String,
+    description: Schema.optionalKey(Schema.String),
+    eventExpiryDuration: Schema.Number,
+    strategies: Schema.mutable(Schema.Array(JsonObjectSchema)),
+    status: Schema.Literals(["ACTIVE", "DELETING"]),
+    createdAt: Schema.Number, updatedAt: Schema.Number,
+    importedFrom: Schema.optionalKey(Schema.String),
+  }),
+  [JsonObjectSchema],
+)));
+const decodePayload = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.mutable(Schema.Array(Schema.MutableJson))));
+const decodeMetadata = Schema.decodeUnknownSync(Schema.fromJsonString(JsonObjectSchema));
 
 const newEtag = () => hexId(12);
 const withoutEtag = (mem: MemoryResource): MemoryResource => { const { etag: _e, ...rest } = mem; return rest; };
@@ -224,26 +247,43 @@ const RECORD_COLS = "r.seq, r.record_id, r.strategy_id, r.namespace, r.text, r.m
 interface QueryStats { rowsRead: number; rowsReturned: number; bytes: number }
 
 export class AgentCoreDO extends DurableObject<Env> {
-  private readonly sql: SqlStorage;
+  private readonly db: DoSqlite["Service"];
+  private readonly clock = Effect.runSync(Clock.Clock);
   private schemaReady = false;
   private alarmArmed = false;
   private stats: QueryStats = { rowsRead: 0, rowsReturned: 0, bytes: 0 };
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    this.sql = ctx.storage.sql;
+    this.db = Effect.runSync(DoSqlite.pipe(Effect.provide(DoSqlite.fromStorage(ctx.storage))));
+  }
+
+  private runSql<A, E>(effect: Effect.Effect<A, E>): A {
+    const exit = Effect.runSyncExit(effect);
+    if (Exit.isSuccess(exit)) return exit.value;
+    const error = Cause.squash(exit.cause);
+    throw error instanceof SqlStorageError ? error.cause : error;
+  }
+
+  private exec(query: string, ...binds: SqlStorageValue[]): ReadonlyArray<Row> {
+    return this.runSql(this.db.exec(query, ...binds));
+  }
+
+  private count(query: string, ...binds: SqlStorageValue[]): number {
+    const [row] = this.runSql(this.db.queryDecoded(CountRow, query, ...binds));
+    return row!.n;
   }
 
   private hasSchema(): boolean {
     if (this.schemaReady) return true;
-    const found = this.sql.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ac_memories'`).toArray().length > 0;
+    const found = this.exec(`SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ac_memories'`).length > 0;
     if (found) this.schemaReady = true;
     return found;
   }
 
   private schema(): void {
     if (this.schemaReady) return;
-    this.sql.exec(`
+    this.exec(`
       CREATE TABLE IF NOT EXISTS ac_access_keys (access_key_id TEXT PRIMARY KEY, name TEXT NOT NULL, api_key_id TEXT NOT NULL, sealed TEXT NOT NULL, created_at INTEGER NOT NULL, last_used_at INTEGER);
       CREATE TABLE IF NOT EXISTS ac_memories (memory_id TEXT PRIMARY KEY, json TEXT NOT NULL, created_at INTEGER NOT NULL, etag TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS ac_events (
@@ -279,8 +319,10 @@ export class AgentCoreDO extends DurableObject<Env> {
   }
 
   /** Run a read and account for the work it did (SQLite rows read, rows and bytes pulled into JavaScript). */
-  private q(query: string, ...binds: SqlStorageValue[]): Row[] {
-    const cursor = this.sql.exec<Row>(query, ...binds);
+  private q(query: string, ...binds: SqlStorageValue[]): ReadonlyArray<Row> {
+    if (this.env.AGENTCORE_QUERY_STATS !== "1") return this.exec(query, ...binds);
+    // DoSqlite materializes the results and does not expose the Workerd cursor counters.
+    const cursor = this.ctx.storage.sql.exec<Row>(query, ...binds);
     const rows = cursor.toArray();
     this.stats.rowsRead += cursor.rowsRead;
     this.stats.rowsReturned += rows.length;
@@ -304,7 +346,7 @@ export class AgentCoreDO extends DurableObject<Env> {
 
   private async armCleanup(): Promise<void> {
     if (this.alarmArmed) return;
-    if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(Date.now() + CLEANUP_INTERVAL_MS);
+    if ((await this.ctx.storage.getAlarm()) === null) await this.ctx.storage.setAlarm(this.clock.currentTimeMillisUnsafe() + CLEANUP_INTERVAL_MS);
     this.alarmArmed = true;
   }
 
@@ -312,9 +354,9 @@ export class AgentCoreDO extends DurableObject<Env> {
     this.alarmArmed = false;
     if (!this.hasSchema()) return;
     const more = this.pruneExpired(CLEANUP_BATCH);
-    const hasData = this.sql.exec(`SELECT EXISTS(SELECT 1 FROM ac_events) OR EXISTS(SELECT 1 FROM ac_records) AS x`).one().x === 1;
+    const hasData = this.exec(`SELECT EXISTS(SELECT 1 FROM ac_events) OR EXISTS(SELECT 1 FROM ac_records) AS x`)[0]?.x === 1;
     if (more || hasData) {
-      await this.ctx.storage.setAlarm(Date.now() + (more ? CLEANUP_RETRY_MS : CLEANUP_INTERVAL_MS));
+      await this.ctx.storage.setAlarm(this.clock.currentTimeMillisUnsafe() + (more ? CLEANUP_RETRY_MS : CLEANUP_INTERVAL_MS));
       this.alarmArmed = true;
     }
   }
@@ -324,13 +366,13 @@ export class AgentCoreDO extends DurableObject<Env> {
    * own budget, so an event backlog cannot starve record cleanup. Returns true if more may remain.
    */
   private pruneExpired(budget: number): boolean {
-    const seqs = this.sql.exec<{ seq: number }>(`SELECT seq FROM ac_records WHERE expires_at IS NOT NULL AND expires_at <= ? LIMIT ?`, Date.now(), budget).toArray().map((r) => r.seq);
-    if (seqs.length) this.sql.exec(`DELETE FROM ac_records WHERE seq IN (SELECT value FROM json_each(?))`, JSON.stringify(seqs));
+    const seqs = this.exec(`SELECT seq FROM ac_records WHERE expires_at IS NOT NULL AND expires_at <= ? LIMIT ?`, this.clock.currentTimeMillisUnsafe(), budget).map((r) => Number(r.seq));
+    if (seqs.length) this.exec(`DELETE FROM ac_records WHERE seq IN (SELECT value FROM json_each(?))`, JSON.stringify(seqs));
     let more = seqs.length >= budget;
     let left = budget;
-    for (const m of this.sql.exec<Row>(`SELECT memory_id, json FROM ac_memories`).toArray()) {
+    for (const m of this.exec(`SELECT memory_id, json FROM ac_memories`)) {
       if (left <= 0) return true;
-      const cutoff = Date.now() - (JSON.parse(String(m.json)) as MemoryResource).eventExpiryDuration * 86_400_000;
+      const cutoff = this.clock.currentTimeMillisUnsafe() - decodeMemory(m.json).eventExpiryDuration * 86_400_000;
       left -= this.pruneEvents(String(m.memory_id), cutoff, left);
     }
     if (left <= 0) more = true;
@@ -338,8 +380,8 @@ export class AgentCoreDO extends DurableObject<Env> {
   }
 
   private pruneEvents(memoryId: string, cutoff: number, limit: number): number {
-    const seqs = this.sql.exec<{ seq: number }>(`SELECT seq FROM ac_events WHERE memory_id = ? AND created_at < ? LIMIT ?`, memoryId, cutoff, limit).toArray().map((r) => r.seq);
-    if (seqs.length) this.sql.exec(`DELETE FROM ac_events WHERE seq IN (SELECT value FROM json_each(?))`, JSON.stringify(seqs));
+    const seqs = this.exec(`SELECT seq FROM ac_events WHERE memory_id = ? AND created_at < ? LIMIT ?`, memoryId, cutoff, limit).map((r) => Number(r.seq));
+    if (seqs.length) this.exec(`DELETE FROM ac_events WHERE seq IN (SELECT value FROM json_each(?))`, JSON.stringify(seqs));
     return seqs.length;
   }
 
@@ -347,9 +389,9 @@ export class AgentCoreDO extends DurableObject<Env> {
 
   async putAccessKey(row: AccessKeyRow): Promise<void> {
     this.schema();
-    const n = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ac_access_keys`).one().n;
+    const n = this.count(`SELECT COUNT(*) AS n FROM ac_access_keys`);
     if (n >= LIMITS.accessKeysPerTenant) throw new Error("access_key_limit");
-    this.sql.exec(
+    this.exec(
       `INSERT INTO ac_access_keys (access_key_id, name, api_key_id, sealed, created_at) VALUES (?, ?, ?, ?, ?)`,
       row.accessKeyId, row.name, row.apiKeyId, row.sealed, row.createdAt,
     );
@@ -358,7 +400,7 @@ export class AgentCoreDO extends DurableObject<Env> {
   /** Read-only: creates no schema and writes nothing (it runs before the request is authenticated). */
   async getAccessKey(accessKeyId: string): Promise<AccessKeyRow | null> {
     if (!this.hasSchema()) return null;
-    const r = this.sql.exec<Row>(`SELECT * FROM ac_access_keys WHERE access_key_id = ?`, accessKeyId).toArray()[0];
+    const r = this.exec(`SELECT * FROM ac_access_keys WHERE access_key_id = ?`, accessKeyId)[0];
     if (!r) return null;
     return { accessKeyId, name: String(r.name), apiKeyId: String(r.api_key_id), sealed: String(r.sealed), createdAt: Number(r.created_at), lastUsedAt: r.last_used_at === null ? null : Number(r.last_used_at) };
   }
@@ -366,21 +408,21 @@ export class AgentCoreDO extends DurableObject<Env> {
   /** Record use of an access key. Called only after its signature and wrapped API key verified. */
   async touchAccessKey(accessKeyId: string, at: number): Promise<void> {
     if (!this.hasSchema()) return;
-    this.sql.exec(`UPDATE ac_access_keys SET last_used_at = ? WHERE access_key_id = ?`, at, accessKeyId);
+    this.exec(`UPDATE ac_access_keys SET last_used_at = ? WHERE access_key_id = ?`, at, accessKeyId);
   }
 
   async listAccessKeys(): Promise<Array<Omit<AccessKeyRow, "sealed">>> {
     if (!this.hasSchema()) return [];
-    return this.sql.exec<Row>(`SELECT access_key_id, name, api_key_id, created_at, last_used_at FROM ac_access_keys ORDER BY created_at`).toArray().map((r) => ({
+    return this.exec(`SELECT access_key_id, name, api_key_id, created_at, last_used_at FROM ac_access_keys ORDER BY created_at`).map((r) => ({
       accessKeyId: String(r.access_key_id), name: String(r.name), apiKeyId: String(r.api_key_id), createdAt: Number(r.created_at), lastUsedAt: r.last_used_at === null ? null : Number(r.last_used_at),
     }));
   }
 
   async deleteAccessKey(accessKeyId: string): Promise<{ apiKeyId: string } | null> {
     if (!this.hasSchema()) return null;
-    const r = this.sql.exec<Row>(`SELECT api_key_id FROM ac_access_keys WHERE access_key_id = ?`, accessKeyId).toArray()[0];
+    const r = this.exec(`SELECT api_key_id FROM ac_access_keys WHERE access_key_id = ?`, accessKeyId)[0];
     if (!r) return null;
-    this.sql.exec(`DELETE FROM ac_access_keys WHERE access_key_id = ?`, accessKeyId);
+    this.exec(`DELETE FROM ac_access_keys WHERE access_key_id = ?`, accessKeyId);
     return { apiKeyId: String(r.api_key_id) };
   }
 
@@ -388,12 +430,12 @@ export class AgentCoreDO extends DurableObject<Env> {
 
   async createMemory(mem: MemoryResource): Promise<{ memory: MemoryResource; created: boolean }> {
     this.schema();
-    const existing = this.sql.exec<Row>(`SELECT json FROM ac_memories WHERE memory_id = ?`, mem.id).toArray()[0];
-    if (existing) return { memory: JSON.parse(String(existing.json)) as MemoryResource, created: false };
-    const n = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ac_memories`).one().n;
+    const existing = this.exec(`SELECT json FROM ac_memories WHERE memory_id = ?`, mem.id)[0];
+    if (existing) return { memory: decodeMemory(existing.json), created: false };
+    const n = this.count(`SELECT COUNT(*) AS n FROM ac_memories`);
     if (n >= LIMITS.memoriesPerTenant) throw new Error("memory_limit");
     if (jsonBytes(mem) > LIMITS.memoryResourceBytes) throw new Error("memory_resource_too_large");
-    this.sql.exec(`INSERT INTO ac_memories (memory_id, json, created_at, etag) VALUES (?, ?, ?, ?)`, mem.id, JSON.stringify(withoutEtag(mem)), mem.createdAt, newEtag());
+    this.exec(`INSERT INTO ac_memories (memory_id, json, created_at, etag) VALUES (?, ?, ?, ?)`, mem.id, JSON.stringify(withoutEtag(mem)), mem.createdAt, newEtag());
     await this.armCleanup();
     return { memory: mem, created: true };
   }
@@ -406,26 +448,26 @@ export class AgentCoreDO extends DurableObject<Env> {
    */
   async claimImportedMemory(mem: MemoryResource & { importedFrom: string }): Promise<{ status: "created" | "same" } | { status: "conflict"; importedFrom: string | null }> {
     this.schema();
-    const result = this.ctx.storage.transactionSync(() => {
-      const existing = this.sql.exec<Row>(`SELECT json FROM ac_memories WHERE memory_id = ?`, mem.id).toArray()[0];
+    const result = this.runSql(this.db.transactionSync(() => {
+      const existing = this.exec(`SELECT json FROM ac_memories WHERE memory_id = ?`, mem.id)[0];
       if (existing) {
-        const from = (JSON.parse(String(existing.json)) as MemoryResource).importedFrom ?? null;
+        const from = decodeMemory(existing.json).importedFrom ?? null;
         return from === mem.importedFrom ? { status: "same" as const } : { status: "conflict" as const, importedFrom: from };
       }
-      const n = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ac_memories`).one().n;
+      const n = this.count(`SELECT COUNT(*) AS n FROM ac_memories`);
       if (n >= LIMITS.memoriesPerTenant) throw new Error("memory_limit");
       if (jsonBytes(mem) > LIMITS.memoryResourceBytes) throw new Error("memory_resource_too_large");
-      this.sql.exec(`INSERT INTO ac_memories (memory_id, json, created_at, etag) VALUES (?, ?, ?, ?)`, mem.id, JSON.stringify(withoutEtag(mem)), mem.createdAt, newEtag());
+      this.exec(`INSERT INTO ac_memories (memory_id, json, created_at, etag) VALUES (?, ?, ?, ?)`, mem.id, JSON.stringify(withoutEtag(mem)), mem.createdAt, newEtag());
       return { status: "created" as const };
-    });
+    }));
     if (result.status === "created") await this.armCleanup();
     return result;
   }
 
   /** The memory's import source, or undefined if it does not exist (null if it was not imported). */
   private memorySource(memoryId: string): string | null | undefined {
-    const r = this.sql.exec<Row>(`SELECT json FROM ac_memories WHERE memory_id = ?`, memoryId).toArray()[0];
-    return r ? ((JSON.parse(String(r.json)) as MemoryResource).importedFrom ?? null) : undefined;
+    const r = this.exec(`SELECT json FROM ac_memories WHERE memory_id = ?`, memoryId)[0];
+    return r ? (decodeMemory(r.json).importedFrom ?? null) : undefined;
   }
 
   async findMemoryByName(name: string): Promise<MemoryResource | null> {
@@ -442,11 +484,11 @@ export class AgentCoreDO extends DurableObject<Env> {
   async updateMemoryMutable(memoryId: string, etag: string, patch: MemoryMutable):
     Promise<{ ok: true; memory: MemoryResource } | { ok: false; reason: "memory_changed" | "memory_not_found" }> {
     this.schema();
-    return this.ctx.storage.transactionSync(() => {
-      const r = this.sql.exec<Row>(`SELECT json, etag FROM ac_memories WHERE memory_id = ?`, memoryId).toArray()[0];
+    return this.runSql(this.db.transactionSync(() => {
+      const r = this.exec(`SELECT json, etag FROM ac_memories WHERE memory_id = ?`, memoryId)[0];
       if (!r) return { ok: false as const, reason: "memory_not_found" as const };
       if (String(r.etag) !== etag) return { ok: false as const, reason: "memory_changed" as const };
-      const current = JSON.parse(String(r.json)) as MemoryResource;
+      const current = decodeMemory(r.json);
       const next: MemoryResource = {
         ...current,
         eventExpiryDuration: patch.eventExpiryDuration,
@@ -456,30 +498,30 @@ export class AgentCoreDO extends DurableObject<Env> {
       };
       if (jsonBytes(next) > LIMITS.memoryResourceBytes) throw new Error("memory_resource_too_large");
       const nextEtag = newEtag();
-      this.sql.exec(`UPDATE ac_memories SET json = ?, etag = ? WHERE memory_id = ?`, JSON.stringify(next), nextEtag, memoryId);
+      this.exec(`UPDATE ac_memories SET json = ?, etag = ? WHERE memory_id = ?`, JSON.stringify(next), nextEtag, memoryId);
       return { ok: true as const, memory: { ...next, etag: nextEtag } };
-    });
+    }));
   }
 
   async getMemory(memoryId: string): Promise<MemoryResource | null> {
     if (!this.hasSchema()) return null;
-    const r = this.sql.exec<Row>(`SELECT json, etag FROM ac_memories WHERE memory_id = ?`, memoryId).toArray()[0];
-    return r ? { ...(JSON.parse(String(r.json)) as MemoryResource), etag: String(r.etag) } : null;
+    const r = this.exec(`SELECT json, etag FROM ac_memories WHERE memory_id = ?`, memoryId)[0];
+    return r ? { ...decodeMemory(r.json), etag: String(r.etag) } : null;
   }
 
   async listMemories(): Promise<MemoryResource[]> {
     if (!this.hasSchema()) return [];
-    return this.sql.exec<Row>(`SELECT json FROM ac_memories ORDER BY created_at, memory_id`).toArray().map((r) => JSON.parse(String(r.json)) as MemoryResource);
+    return this.exec(`SELECT json FROM ac_memories ORDER BY created_at, memory_id`).map((r) => decodeMemory(r.json));
   }
 
   async deleteMemory(memoryId: string): Promise<boolean> {
     if (!this.hasSchema()) return false;
-    const had = this.sql.exec<Row>(`SELECT 1 FROM ac_memories WHERE memory_id = ?`, memoryId).toArray().length > 0;
-    this.ctx.storage.transactionSync(() => {
-      this.sql.exec(`DELETE FROM ac_events WHERE memory_id = ?`, memoryId);
-      this.sql.exec(`DELETE FROM ac_records WHERE memory_id = ?`, memoryId);
-      this.sql.exec(`DELETE FROM ac_memories WHERE memory_id = ?`, memoryId);
-    });
+    const had = this.exec(`SELECT 1 FROM ac_memories WHERE memory_id = ?`, memoryId).length > 0;
+    this.runSql(this.db.transactionSync(() => {
+      this.exec(`DELETE FROM ac_events WHERE memory_id = ?`, memoryId);
+      this.exec(`DELETE FROM ac_records WHERE memory_id = ?`, memoryId);
+      this.exec(`DELETE FROM ac_memories WHERE memory_id = ?`, memoryId);
+    }));
     return had;
   }
 
@@ -487,19 +529,19 @@ export class AgentCoreDO extends DurableObject<Env> {
 
   private expiryCutoff(memoryId: string): number | null {
     if (!this.hasSchema()) return null;
-    const r = this.sql.exec<Row>(`SELECT json FROM ac_memories WHERE memory_id = ?`, memoryId).toArray()[0];
+    const r = this.exec(`SELECT json FROM ac_memories WHERE memory_id = ?`, memoryId)[0];
     if (!r) return null;
-    const days = (JSON.parse(String(r.json)) as MemoryResource).eventExpiryDuration;
-    return Date.now() - days * 86_400_000;
+    const days = decodeMemory(r.json).eventExpiryDuration;
+    return this.clock.currentTimeMillisUnsafe() - days * 86_400_000;
   }
 
   private rowToEvent(r: Row): StoredEvent {
     const ev: StoredEvent = {
       memoryId: String(r.memory_id), actorId: String(r.actor_id), sessionId: String(r.session_id), eventId: String(r.event_id),
-      eventTimestamp: Number(r.event_ts), payload: r.payload === undefined ? [] : (JSON.parse(String(r.payload)) as Json[]),
+      eventTimestamp: Number(r.event_ts), payload: r.payload === undefined ? [] : decodePayload(r.payload),
     };
     if (r.branch_name !== null) ev.branch = { name: String(r.branch_name), ...(r.branch_root !== null ? { rootEventId: String(r.branch_root) } : {}) };
-    if (r.metadata !== null) ev.metadata = JSON.parse(String(r.metadata)) as JsonObject;
+    if (r.metadata !== null) ev.metadata = decodeMetadata(r.metadata);
     return ev;
   }
 
@@ -516,19 +558,19 @@ export class AgentCoreDO extends DurableObject<Env> {
     if (size > LIMITS.eventPayloadBytes) throw new Error("event_too_large");
     // Expired rows: a bounded batch for this memory, plus any expired row this insert would collide with.
     this.pruneEvents(ev.memoryId, cutoff, WRITE_PRUNE_BATCH);
-    this.sql.exec(`DELETE FROM ac_events WHERE memory_id = ? AND event_id = ? AND created_at < ?`, ev.memoryId, ev.eventId, cutoff);
+    this.exec(`DELETE FROM ac_events WHERE memory_id = ? AND event_id = ? AND created_at < ?`, ev.memoryId, ev.eventId, cutoff);
     if (ev.clientToken) {
-      const dup = this.sql.exec<Row>(`SELECT * FROM ac_events WHERE memory_id = ? AND client_token = ? AND created_at >= ?`, ev.memoryId, ev.clientToken, cutoff).toArray()[0];
+      const dup = this.exec(`SELECT * FROM ac_events WHERE memory_id = ? AND client_token = ? AND created_at >= ?`, ev.memoryId, ev.clientToken, cutoff)[0];
       if (dup) return { event: this.rowToEvent(dup), created: false };
     }
-    const existing = this.sql.exec<Row>(`SELECT * FROM ac_events WHERE memory_id = ? AND event_id = ?`, ev.memoryId, ev.eventId).toArray()[0];
+    const existing = this.exec(`SELECT * FROM ac_events WHERE memory_id = ? AND event_id = ?`, ev.memoryId, ev.eventId)[0];
     if (existing) return { event: this.rowToEvent(existing), created: false };
-    const perSession = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ac_events WHERE memory_id = ? AND actor_id = ? AND session_id = ? AND +created_at >= ?`, ev.memoryId, ev.actorId, ev.sessionId, cutoff).one().n;
+    const perSession = this.count(`SELECT COUNT(*) AS n FROM ac_events WHERE memory_id = ? AND actor_id = ? AND session_id = ? AND +created_at >= ?`, ev.memoryId, ev.actorId, ev.sessionId, cutoff);
     if (perSession >= LIMITS.eventsPerSession) throw new Error("session_event_limit");
-    const perMemory = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ac_events WHERE memory_id = ? AND created_at >= ?`, ev.memoryId, cutoff).one().n;
+    const perMemory = this.count(`SELECT COUNT(*) AS n FROM ac_events WHERE memory_id = ? AND created_at >= ?`, ev.memoryId, cutoff);
     if (perMemory >= LIMITS.eventsPerMemory) throw new Error("memory_event_limit");
-    const now = Date.now();
-    this.sql.exec(
+    const now = this.clock.currentTimeMillisUnsafe();
+    this.exec(
       `INSERT INTO ac_events (memory_id, actor_id, session_id, event_id, event_ts, branch_name, branch_root, payload, metadata, created_at, client_token)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ev.memoryId, ev.actorId, ev.sessionId, ev.eventId, ev.eventTimestamp, ev.branch?.name ?? null, ev.branch?.rootEventId ?? null,
@@ -568,8 +610,8 @@ export class AgentCoreDO extends DurableObject<Env> {
 
   async deleteEvent(memoryId: string, actorId: string, sessionId: string, eventId: string): Promise<boolean> {
     if (!this.hasSchema()) return false;
-    const had = this.sql.exec<Row>(`SELECT 1 FROM ac_events WHERE memory_id = ? AND actor_id = ? AND session_id = ? AND event_id = ?`, memoryId, actorId, sessionId, eventId).toArray().length > 0;
-    this.sql.exec(`DELETE FROM ac_events WHERE memory_id = ? AND actor_id = ? AND session_id = ? AND event_id = ?`, memoryId, actorId, sessionId, eventId);
+    const had = this.exec(`SELECT 1 FROM ac_events WHERE memory_id = ? AND actor_id = ? AND session_id = ? AND event_id = ?`, memoryId, actorId, sessionId, eventId).length > 0;
+    this.exec(`DELETE FROM ac_events WHERE memory_id = ? AND actor_id = ? AND session_id = ? AND event_id = ?`, memoryId, actorId, sessionId, eventId);
     return had;
   }
 
@@ -652,7 +694,7 @@ export class AgentCoreDO extends DurableObject<Env> {
       content: { text: String(r.text) }, createdAt: Number(r.created_at),
     };
     if (r.ts !== null) rec.timestamp = Number(r.ts);
-    if (r.metadata !== null) rec.metadata = JSON.parse(String(r.metadata)) as JsonObject;
+    if (r.metadata !== null) rec.metadata = decodeMetadata(r.metadata);
     if (r.expires_at !== null) rec.expiresAt = Number(r.expires_at);
     return rec;
   }
@@ -664,10 +706,10 @@ export class AgentCoreDO extends DurableObject<Env> {
     if (source !== undefined && this.memorySource(memoryId) !== source) return { ok: [], failed: [], conflict: true };
     const ok: Array<{ memoryRecordId: string; requestIdentifier?: string }> = [];
     const failed: Array<{ memoryRecordId: string; requestIdentifier?: string; errorCode: number; errorMessage: string }> = [];
-    const now = Date.now();
-    let count = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ac_records WHERE memory_id = ? AND (expires_at IS NULL OR expires_at > ?)`, memoryId, now).one().n;
+    const now = this.clock.currentTimeMillisUnsafe();
+    let count = this.count(`SELECT COUNT(*) AS n FROM ac_records WHERE memory_id = ? AND (expires_at IS NULL OR expires_at > ?)`, memoryId, now);
     for (const rec of records) {
-      const existing = this.sql.exec<Row>(`SELECT ${RECORD_COLS} FROM ac_records r WHERE r.record_id = ? AND r.memory_id = ? AND (r.expires_at IS NULL OR r.expires_at > ?)`, rec.memoryRecordId, memoryId, now).toArray()[0];
+      const existing = this.exec(`SELECT ${RECORD_COLS} FROM ac_records r WHERE r.record_id = ? AND r.memory_id = ? AND (r.expires_at IS NULL OR r.expires_at > ?)`, rec.memoryRecordId, memoryId, now)[0];
       if (mode === "update") {
         if (!existing) { failed.push({ memoryRecordId: rec.memoryRecordId, errorCode: 404, errorMessage: "Memory record not found" }); continue; }
         const prev = this.rowToRecord(existing);
@@ -678,7 +720,7 @@ export class AgentCoreDO extends DurableObject<Env> {
           metadata: rec.metadata ?? prev.metadata ?? null,
         };
         if (jsonBytes(merged) > LIMITS.recordBytes) { failed.push({ memoryRecordId: rec.memoryRecordId, errorCode: 400, errorMessage: `Memory record over ${LIMITS.recordBytes} bytes` }); continue; }
-        this.sql.exec(
+        this.exec(
           `UPDATE ac_records SET strategy_id = ?, namespace = ?, text = ?, metadata = ?, ts = ? WHERE record_id = ? AND memory_id = ?`,
           merged.strategy, merged.namespace, merged.text, merged.metadata ? JSON.stringify(merged.metadata) : null,
           rec.timestamp ?? now, rec.memoryRecordId, memoryId,
@@ -687,10 +729,10 @@ export class AgentCoreDO extends DurableObject<Env> {
         continue;
       }
       if (existing) { ok.push({ memoryRecordId: rec.memoryRecordId, requestIdentifier: rec.requestIdentifier }); continue; }
-      const taken = this.sql.exec<Row>(`SELECT memory_id, expires_at FROM ac_records WHERE record_id = ?`, rec.memoryRecordId).toArray()[0];
+      const taken = this.exec(`SELECT memory_id, expires_at FROM ac_records WHERE record_id = ?`, rec.memoryRecordId)[0];
       if (taken && String(taken.memory_id) === memoryId) {
         // An expired copy of this id: replace it.
-        this.sql.exec(`DELETE FROM ac_records WHERE record_id = ?`, rec.memoryRecordId);
+        this.exec(`DELETE FROM ac_records WHERE record_id = ?`, rec.memoryRecordId);
       } else if (taken) {
         failed.push({ memoryRecordId: rec.memoryRecordId, requestIdentifier: rec.requestIdentifier, errorCode: 409, errorMessage: "Record id belongs to another memory" });
         continue;
@@ -701,7 +743,7 @@ export class AgentCoreDO extends DurableObject<Env> {
         continue;
       }
       if (count >= LIMITS.recordsPerMemory) { failed.push({ memoryRecordId: rec.memoryRecordId, requestIdentifier: rec.requestIdentifier, errorCode: 402, errorMessage: "Memory record limit reached" }); continue; }
-      this.sql.exec(
+      this.exec(
         `INSERT INTO ac_records (record_id, memory_id, strategy_id, namespace, text, metadata, created_at, ts, expires_at, mtoken) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         rec.memoryRecordId, memoryId, rec.memoryStrategyId, namespace, rec.content.text,
         rec.metadata ? JSON.stringify(rec.metadata) : null, rec.createdAt || now, rec.timestamp ?? null, rec.expiresAt ?? null, memoryToken(memoryId),
@@ -718,22 +760,22 @@ export class AgentCoreDO extends DurableObject<Env> {
     const ok: string[] = [];
     const missing: string[] = [];
     for (const id of ids) {
-      const had = this.sql.exec<Row>(`SELECT 1 FROM ac_records WHERE record_id = ? AND memory_id = ?`, id, memoryId).toArray().length > 0;
-      if (had) { this.sql.exec(`DELETE FROM ac_records WHERE record_id = ? AND memory_id = ?`, id, memoryId); ok.push(id); } else missing.push(id);
+      const had = this.exec(`SELECT 1 FROM ac_records WHERE record_id = ? AND memory_id = ?`, id, memoryId).length > 0;
+      if (had) { this.exec(`DELETE FROM ac_records WHERE record_id = ? AND memory_id = ?`, id, memoryId); ok.push(id); } else missing.push(id);
     }
     return { ok, missing };
   }
 
   async getRecord(memoryId: string, recordId: string): Promise<StoredRecord | null> {
     if (!this.hasSchema()) return null;
-    const r = this.q(`SELECT ${RECORD_COLS} FROM ac_records r WHERE r.record_id = ? AND r.memory_id = ? AND (r.expires_at IS NULL OR r.expires_at > ?)`, recordId, memoryId, Date.now())[0];
+    const r = this.q(`SELECT ${RECORD_COLS} FROM ac_records r WHERE r.record_id = ? AND r.memory_id = ? AND (r.expires_at IS NULL OR r.expires_at > ?)`, recordId, memoryId, this.clock.currentTimeMillisUnsafe())[0];
     this.report("GetMemoryRecord");
     return r ? this.rowToRecord(r) : null;
   }
 
   private recordWhere(memoryId: string, f: { namespace?: string; namespacePath?: string; memoryStrategyId?: string; metadataFilters?: MetadataFilter[] }): { where: string[]; binds: SqlStorageValue[] } {
     const where = ["r.memory_id = ?", "(r.expires_at IS NULL OR r.expires_at > ?)"];
-    const binds: SqlStorageValue[] = [memoryId, Date.now()];
+    const binds: SqlStorageValue[] = [memoryId, this.clock.currentTimeMillisUnsafe()];
     const ns = namespaceSql(f.namespace, f.namespacePath, "r.namespace");
     if (ns) { where.push(ns.where); binds.push(...ns.binds); }
     if (f.memoryStrategyId) { where.push("r.strategy_id = ?"); binds.push(f.memoryStrategyId); }

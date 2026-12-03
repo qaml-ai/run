@@ -16,7 +16,13 @@
  * nowhere else (no redirects followed; `openaiApiBase` has the local test override), it is never stored, logged or
  * returned, and errors from OpenAI are reported by HTTP status only (OpenAI's error text can echo a masked key).
  */
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
+import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import { randomId } from "../../crypto.ts";
+import { EgressHttpClient } from "../../effect/egress.ts";
 import { vmSizesSupported } from "../../lib/vm-size.ts";
 import { invalid, OpenAICompatError } from "./errors.ts";
 import { normalizeEnvironmentNetwork, type Json } from "./mapping.ts";
@@ -61,72 +67,57 @@ export function openaiApiBase(env: { CAMELFS_BACKEND?: string; STRIPE_MODE?: str
   return OPENAI_API;
 }
 
-function upstream(base: string, key: string, headers: Record<string, string>): Upstream {
-  return {
-    async get(path: string, opts?: { binary?: boolean; max?: number }) {
-      let res: Response;
-      try {
-        res = await fetch(`${base}${path}`, {
-          method: "GET",
-          headers: {
-            authorization: `Bearer ${key}`,
-            "OpenAI-Beta": "agents=v1",
-            accept: opts?.binary ? "application/octet-stream" : "application/json",
-            ...headers,
-          },
-          redirect: "manual",
-          signal: AbortSignal.timeout(30_000),
-        });
-      } catch {
-        throw new UpstreamError(0, describe(path));
-      }
-      if (res.status >= 300 && res.status < 400) {
-        await res.body?.cancel().catch(() => {});
-        throw new UpstreamError(res.status, describe(path));
-      }
-      if (!res.ok) {
-        await res.body?.cancel().catch(() => {});
-        throw new UpstreamError(res.status, describe(path));
-      }
-      const buf = await readBounded(res, opts?.max ?? (opts?.binary ? MAX_ARTIFACT_BYTES : MAX_RESPONSE_BYTES));
-      if (buf === null) throw new UpstreamError(413, describe(path));
-      if (opts?.binary) return buf;
-      try {
-        return JSON.parse(new TextDecoder().decode(buf));
-      } catch {
-        throw new UpstreamError(502, describe(path));
-      }
-    },
+const decodeUpstreamJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+
+const readOpenAIImportResponse = Effect.fn("OpenAIImport.get")(function*(
+  base: string, key: Redacted.Redacted<string>, headers: Record<string, string>, path: string,
+  opts?: { binary?: boolean; max?: number },
+) {
+  const client = yield* EgressHttpClient;
+  const transport = yield* FetchHttpClient.Fetch;
+  const maxResponseBytes = opts?.max ?? (opts?.binary ? MAX_ARTIFACT_BYTES : MAX_RESPONSE_BYTES);
+  let receivedHeaders = false;
+  const fetch: typeof globalThis.fetch = async (input, init) => {
+    const response = await transport(input, { ...init, redirect: "manual" });
+    receivedHeaders = true;
+    if (!response.body) return response;
+    if (!response.ok) {
+      await response.body.cancel().catch(() => {});
+      return new Response(null, { status: response.status });
+    }
+    // Import limits count the returned bytes, including when fetch decodes a compressed response.
+    if (Number(response.headers.get("content-length")) > maxResponseBytes) {
+      const body = new Response(response.body, response);
+      body.headers.delete("content-length");
+      return body;
+    }
+    return response;
   };
-}
+  const request = HttpClientRequest.get(`${base}${path}`, { headers: {
+    authorization: `Bearer ${Redacted.value(key)}`,
+    "OpenAI-Beta": "agents=v1",
+    accept: opts?.binary ? "application/octet-stream" : "application/json",
+    ...headers,
+  } });
+  const failure = (status: number) => new UpstreamError(status, describe(path));
+  const { response, bytes } = yield* client.fetchWithPolicy(request, {
+    attemptTimeoutMs: 30_000,
+    totalTimeoutMs: 30_000,
+    maxResponseBytes,
+  }).pipe(
+    Effect.provideService(FetchHttpClient.Fetch, fetch),
+    Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+    Effect.withTracerEnabled(false),
+    Effect.mapError((err) => err._tag === "PayloadTooLargeError" ? failure(413) : receivedHeaders ? err : failure(0)),
+  );
+  if (response.status < 200 || response.status >= 300) return yield* Effect.fail(failure(response.status));
+  if (opts?.binary) return bytes;
+  return yield* decodeUpstreamJson(new TextDecoder().decode(bytes)).pipe(Effect.mapError(() => failure(502)));
+});
 
 /** A path without its query, for reports (no ids of the customer's are hidden; the key never appears in a path). */
 function describe(path: string): string {
   return `GET /v1${path.split("?")[0]}`;
-}
-
-async function readBounded(res: Response, max: number): Promise<Uint8Array | null> {
-  const reader = res.body?.getReader();
-  if (!reader) return new Uint8Array();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > max) {
-      await reader.cancel().catch(() => {});
-      return null;
-    }
-    chunks.push(value);
-  }
-  const out = new Uint8Array(total);
-  let at = 0;
-  for (const c of chunks) {
-    out.set(c, at);
-    at += c.byteLength;
-  }
-  return out;
 }
 
 async function listAll(api: Upstream, path: string, query = ""): Promise<Json[]> {
@@ -394,6 +385,26 @@ function upstreamFailure(err: unknown): string {
 }
 
 export async function importFromOpenAI(ctx: Ctx, body: Json): Promise<Json> {
+  return Effect.runPromise(importFromOpenAIEffect(ctx, body).pipe(Effect.provide(EgressHttpClient.layer)));
+}
+
+const importFromOpenAIEffect = Effect.fn("OpenAIImport.import")(function*(ctx: Ctx, body: Json) {
+  const base = openaiApiBase(ctx.env as unknown as Parameters<typeof openaiApiBase>[0]);
+  const context = yield* Effect.context<EgressHttpClient>();
+  const run = Effect.runPromiseWith(context);
+  const clock = yield* Clock.Clock;
+  return yield* Effect.tryPromise({
+    try: () => importOpenAIResources(ctx, body, () => clock.currentTimeMillisUnsafe(), (key, headers) => {
+      const secret = Redacted.make(key);
+      return { get: (path, opts) => run(readOpenAIImportResponse(base, secret, headers, path, opts)) };
+    }),
+    catch: (err) => err,
+  });
+});
+
+async function importOpenAIResources(
+  ctx: Ctx, body: Json, now: () => number, upstream: (key: string, headers: Record<string, string>) => Upstream,
+): Promise<Json> {
   const key = body.openai_api_key;
   if (typeof key !== "string" || key.length < 20 || key.length > 512 || /[\s\0-\x1f\x7f]/.test(key)) {
     throw invalid("`openai_api_key` must be an OpenAI API key.", "openai_api_key");
@@ -418,7 +429,7 @@ export async function importFromOpenAI(ctx: Ctx, body: Json): Promise<Json> {
     sessionIds = body.session_ids as string[];
   }
 
-  const api = upstream(openaiApiBase(ctx.env as unknown as Parameters<typeof openaiApiBase>[0]), key, extra);
+  const api = upstream(key, extra);
   const warnings: string[] = [];
   const reentry: Json[] = [];
   const report: Json = {
@@ -456,7 +467,7 @@ export async function importFromOpenAI(ctx: Ctx, body: Json): Promise<Json> {
       return [] as Json[];
     });
     let fileBytes = 0;
-    const nowSec = Math.floor(Date.now() / 1000);
+    const nowSec = Math.floor(now() / 1000);
     for (const f of list) {
       const id = typeof f.id === "string" && /^file-[A-Za-z0-9_-]{1,128}$/.test(f.id) ? f.id : null;
       const size = typeof f.bytes === "number" ? f.bytes : 0;
@@ -564,7 +575,7 @@ export async function importFromOpenAI(ctx: Ctx, body: Json): Promise<Json> {
         ]);
         const turnTimes = new Map<string, number>();
         for (const t of turns) if (typeof t.id === "string" && typeof t.created_at === "number") turnTimes.set(t.id, t.created_at * 1000);
-        const createdMs = typeof s.created_at === "number" ? s.created_at * 1000 : Date.now();
+        const createdMs = typeof s.created_at === "number" ? s.created_at * 1000 : now();
         const history = itemsToHistory(items, turnTimes, createdMs);
         if (s.status === "in_progress" || s.status === "requires_action") {
           warnings.push(`${what}: was ${String(s.status)} in OpenAI; it is imported idle with its history so far`);

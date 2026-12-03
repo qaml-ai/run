@@ -8,11 +8,17 @@
  * is sent as `x-api-key` and scrubbed from any error text.
  */
 
-import { ApiError } from "../../types.ts";
-import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../../lib/webhook-url.ts";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import { FetchHttpClient, HttpBody, HttpClient, HttpClientRequest } from "effect/http";
+import { runLegacy } from "../../api/support.ts";
+import { EgressHttpClient } from "../../effect/egress.ts";
+import { BadRequestError, InternalDefectError, ProviderError, RateLimitError, toApiError } from "../../effect/errors.ts";
+import { assertSafeWebhookUrl, assertSafeWebhookUrlEffect, type WebhookUrlEnv } from "../../lib/webhook-url.ts";
 
 const REQUEST_TIMEOUT_MS = 20_000;
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 
 export class AgentServerClient {
   readonly origin: string;
@@ -32,10 +38,10 @@ export class AgentServerClient {
       base = assertSafeWebhookUrl(rawUrl, env);
     } catch (error) {
       const message = error instanceof Error ? error.message.replace(/^Webhook URL/, "The Agent Server URL") : "invalid URL";
-      throw new ApiError(400, "invalid_source_url", message);
+      throw toApiError(new BadRequestError({ code: "invalid_source_url", message }));
     }
     if (base.search || base.hash) {
-      throw new ApiError(400, "invalid_source_url", "The Agent Server URL must not have a query string or fragment");
+      throw toApiError(new BadRequestError({ code: "invalid_source_url", message: "The Agent Server URL must not have a query string or fragment" }));
     }
     this.origin = base.origin;
     this.basePath = base.pathname.replace(/\/+$/, "");
@@ -51,72 +57,92 @@ export class AgentServerClient {
   }
 
   async request<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
-    if (this.requests >= this.maxRequests) {
-      throw new ApiError(429, "import_budget_exhausted", `This import call reached its budget of ${this.maxRequests} source requests`);
-    }
-    this.requests++;
-    const url = assertSafeWebhookUrl(`${this.origin}${this.basePath}${path}`, this.env).toString();
-    let res: Response;
-    try {
-      res = await fetch(url, {
-        method,
-        redirect: "manual",
-        headers: {
-          "x-api-key": this.apiKey,
-          accept: "application/json",
-          ...(body !== undefined ? { "content-type": "application/json" } : {}),
-        },
-        ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-      });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      throw new ApiError(502, "source_unreachable", this.scrub(`${method} ${path} failed: ${message}`).slice(0, 300));
-    }
-    if (res.status >= 300 && res.status < 400) {
-      await res.body?.cancel();
-      throw new ApiError(502, "source_redirect_refused", `${method} ${path} answered with a redirect (${res.status}); redirects are not followed`);
-    }
-    const text = await readBounded(res);
-    if (res.status === 401 || res.status === 403) {
-      throw new ApiError(400, "source_unauthorized", `The Agent Server refused the API key (${res.status})`);
-    }
-    if (!res.ok) {
-      throw new ApiError(502, "source_error", this.scrub(`${method} ${path} returned ${res.status}: ${text}`).slice(0, 300));
-    }
-    try {
-      return JSON.parse(text) as T;
-    } catch {
-      throw new ApiError(502, "source_error", `${method} ${path} did not return JSON`);
-    }
+    return runLegacy(this.requestEffect<T>(method, path, body).pipe(Effect.provide(EgressHttpClient.layer)));
   }
-}
 
-async function readBounded(res: Response): Promise<string> {
-  if (!res.body) return "";
-  const declared = Number(res.headers.get("content-length") ?? 0);
-  if (declared > MAX_RESPONSE_BYTES) {
-    await res.body.cancel();
-    throw new ApiError(502, "source_response_too_large", `A source response exceeded ${MAX_RESPONSE_BYTES} bytes`);
+  requestEffect<T>(method: "GET" | "POST", path: string, body?: unknown) {
+    return AgentServerClient.sourceRequestEffect<T>(this, method, path, body);
   }
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > MAX_RESPONSE_BYTES) {
-      await reader.cancel();
-      throw new ApiError(502, "source_response_too_large", `A source response exceeded ${MAX_RESPONSE_BYTES} bytes`);
+
+  private static readonly sourceRequestEffect = Effect.fn("LangGraph.sourceRequest")(function*<T>(
+    client: AgentServerClient, method: "GET" | "POST", path: string, body?: unknown,
+  ) {
+    if (client.requests >= client.maxRequests) {
+      return yield* new RateLimitError({
+        code: "import_budget_exhausted",
+        message: `This import call reached its budget of ${client.maxRequests} source requests`,
+      });
     }
-    chunks.push(value);
-  }
-  const all = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    all.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return new TextDecoder().decode(all);
+    client.requests++;
+    const url = yield* assertSafeWebhookUrlEffect(`${client.origin}${client.basePath}${path}`, client.env);
+    const outgoing = HttpClientRequest.make(method)(url, {
+      headers: { "x-api-key": client.apiKey, accept: "application/json" },
+    });
+    const sourceUnreachable = (message: string) => new ProviderError({
+      code: "source_unreachable",
+      message: client.scrub(`${method} ${path} failed: ${message}`).slice(0, 300),
+    });
+    const request = body === undefined ? outgoing : yield* Effect.try({
+      try: () => HttpClientRequest.setBody(outgoing, HttpBody.raw(JSON.stringify(body), { contentType: "application/json" })),
+      catch: (error) => sourceUnreachable(error instanceof Error ? error.message : String(error)),
+    });
+    const baseFetch = yield* FetchHttpClient.Fetch;
+    let transportMessage: string | undefined;
+    let receivedHeaders = false;
+    const fetchSource: typeof globalThis.fetch = async (input, init) => {
+      try {
+        const res = await baseFetch(String(input), { ...init, redirect: "manual" });
+        receivedHeaders = true;
+        if (res.status < 300 || res.status >= 400) return res;
+        // Refuse redirects from the response status, before considering their body size.
+        await res.body?.cancel();
+        return new Response(null, { status: res.status });
+      } catch (error) {
+        transportMessage = error instanceof Error ? error.message : String(error);
+        throw error;
+      }
+    };
+    const egress = yield* EgressHttpClient;
+    const { response, bytes } = yield* egress.fetchWithPolicy(request, {
+      attemptTimeoutMs: REQUEST_TIMEOUT_MS,
+      totalTimeoutMs: REQUEST_TIMEOUT_MS,
+      maxResponseBytes: MAX_RESPONSE_BYTES,
+    }).pipe(
+      Effect.provideService(FetchHttpClient.Fetch, fetchSource),
+      Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
+      Effect.mapError((error) => {
+        if (error._tag === "PayloadTooLargeError") {
+          return new ProviderError({ code: "source_response_too_large", message: `A source response exceeded ${MAX_RESPONSE_BYTES} bytes` });
+        }
+        const message = transportMessage ?? error.message;
+        if (!receivedHeaders) return sourceUnreachable(message);
+        const sanitized = client.scrub(message).slice(0, 300);
+        return new InternalDefectError({ code: "internal_error", message: sanitized, cause: new Error(sanitized) });
+      }),
+    );
+    const { status } = response;
+    if (status >= 300 && status < 400) {
+      return yield* new ProviderError({
+        code: "source_redirect_refused",
+        message: `${method} ${path} answered with a redirect (${status}); redirects are not followed`,
+      });
+    }
+    if (status === 401 || status === 403) {
+      return yield* new BadRequestError({
+        code: "source_unauthorized",
+        message: `The Agent Server refused the API key (${status})`,
+      });
+    }
+    const text = new TextDecoder().decode(bytes);
+    if (status < 200 || status >= 300) {
+      return yield* new ProviderError({
+        code: "source_error",
+        message: client.scrub(`${method} ${path} returned ${status}: ${text}`).slice(0, 300),
+      });
+    }
+    return (yield* decodeJson(text).pipe(Effect.mapError(() => new ProviderError({
+      code: "source_error",
+      message: `${method} ${path} did not return JSON`,
+    })))) as T;
+  });
 }

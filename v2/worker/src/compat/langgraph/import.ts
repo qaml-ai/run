@@ -13,7 +13,15 @@
  * agent schedules (crons).
  */
 
+import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Schema from "effect/Schema";
+import { domainFailure, legacy, runLegacy } from "../../api/support.ts";
 import { authenticateRequest, assertTenantScope } from "../../auth.ts";
+import { EgressHttpClient } from "../../effect/egress.ts";
+import { BadRequestError, ForbiddenError, fromApiError, isDomainError, PayloadTooLargeError, type DomainError } from "../../effect/errors.ts";
 import { getTenantStub } from "../../tenant-rpc.ts";
 import { ApiError, type BuiltinSuite, type Env } from "../../types.ts";
 import { AgentServerClient } from "./remote.ts";
@@ -36,6 +44,7 @@ export type Dispatch = (request: Request) => Promise<Response>;
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
+const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_SOURCE_REQUESTS = 600;
@@ -154,51 +163,55 @@ interface Report {
 }
 
 export async function handleLanggraphImport(req: Request, env: Env, dispatch: Dispatch): Promise<Response> {
-  const auth = await authenticateRequest(env, req);
+  return runLegacy(handleLanggraphImportEffect(req, env, dispatch).pipe(Effect.provide(EgressHttpClient.layer)));
+}
+
+export const handleLanggraphImportEffect = Effect.fn("LangGraph.import")(function*(req: Request, env: Env, dispatch: Dispatch) {
+  const auth = yield* legacy(() => authenticateRequest(env, req));
   if (auth.kind !== "tenant") {
-    throw new ApiError(403, "forbidden", "The LangGraph importer needs a tenant API key (cr_live_...)");
+    return yield* new ForbiddenError({ code: "forbidden", message: "The LangGraph importer needs a tenant API key (cr_live_...)" });
   }
-  assertTenantScope(auth);
+  yield* Effect.try({ try: () => assertTenantScope(auth), catch: domainFailure });
   const tenant = getTenantStub(env, auth.tenantId);
-  const readLedger = async (agentKey: string): Promise<ThreadLedger | null> =>
-    ((await tenant.compatGet(THREAD_LEDGER_NS, agentKey)) as ThreadLedger | null) ?? null;
-  const saveLedger = async (ledger: ThreadLedger) => {
-    await tenant.compatPut(THREAD_LEDGER_NS, ledger.agentKey, ledger as unknown as Record<string, unknown>);
-  };
+  const readLedger = Effect.fn("LangGraph.readLedger")(function*(agentKey: string) {
+    const doc = yield* legacy(() => tenant.compatGet(THREAD_LEDGER_NS, agentKey));
+    return (doc as ThreadLedger | null) ?? null;
+  });
+  const saveLedger = Effect.fn("LangGraph.saveLedger")(function*(ledger: ThreadLedger) {
+    yield* legacy(() => tenant.compatPut(THREAD_LEDGER_NS, ledger.agentKey, ledger as unknown as Record<string, unknown>));
+  });
   const authorization = req.headers.get("authorization") ?? "";
 
+  const tooLarge = () => new PayloadTooLargeError({ code: "request_too_large", message: `The request body is limited to ${MAX_BODY_BYTES} bytes` });
   const length = Number(req.headers.get("content-length") ?? 0);
-  if (length > MAX_BODY_BYTES) throw new ApiError(413, "request_too_large", `The request body is limited to ${MAX_BODY_BYTES} bytes`);
-  const text = await req.text();
-  if (text.length > MAX_BODY_BYTES) throw new ApiError(413, "request_too_large", `The request body is limited to ${MAX_BODY_BYTES} bytes`);
-  let raw: unknown;
-  try {
-    raw = JSON.parse(text);
-  } catch {
-    throw new ApiError(400, "invalid_request", "Request body must be JSON");
-  }
-  const opts = parseOptions(raw);
-  const source = new AgentServerClient(opts.url, opts.apiKey, env, MAX_SOURCE_REQUESTS);
+  if (length > MAX_BODY_BYTES) return yield* tooLarge();
+  const text = yield* legacy(() => req.text());
+  if (text.length > MAX_BODY_BYTES) return yield* tooLarge();
+  const raw = yield* decodeJson(text).pipe(
+    Effect.mapError(() => new BadRequestError({ code: "invalid_request", message: "Request body must be JSON" })),
+  );
+  const opts = yield* Effect.try({ try: () => parseOptions(raw), catch: domainFailure });
+  const source = yield* Effect.try({ try: () => new AgentServerClient(opts.url, opts.apiKey, env, MAX_SOURCE_REQUESTS), catch: domainFailure });
 
-  const api = async (method: string, path: string, body?: unknown): Promise<{ status: number; json: Obj }> => {
-    const res = await dispatch(
+  const api = Effect.fn("LangGraph.dispatch")(function*(method: string, path: string, body?: unknown) {
+    const res = yield* legacy(() => dispatch(
       new Request(new URL(path, req.url), {
         method,
         headers: { authorization, "content-type": "application/json" },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       }),
-    );
-    const json = (await res.json().catch(() => ({}))) as Obj;
+    ));
+    const json = (yield* legacy(() => res.json()).pipe(Effect.orElseSucceed(() => ({})))) as Obj;
     return { status: res.status, json };
-  };
-  const apiOk = async (method: string, path: string, body?: unknown): Promise<Obj> => {
-    const out = await api(method, path, body);
+  });
+  const apiOk = Effect.fn("LangGraph.dispatchOk")(function*(method: string, path: string, body?: unknown) {
+    const out = yield* api(method, path, body);
     if (out.status >= 400) {
       const err = isObj(out.json.error) ? out.json.error : {};
-      throw new ApiError(out.status, String(err.code ?? "import_write_failed"), `${method} ${path.split("?")[0]}: ${String(err.message ?? out.status)}`);
+      return yield* fromApiError(new ApiError(out.status, String(err.code ?? "import_write_failed"), `${method} ${path.split("?")[0]}: ${String(err.message ?? out.status)}`));
     }
     return out.json;
-  };
+  });
 
   const report: Report = {
     dryRun: opts.dryRun,
@@ -214,26 +227,27 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
   };
   const note = (n: ReportNote) => (ACTION_KINDS.has(n.kind) ? report.actionRequired : report.notImported).push(n);
   const errorText = (error: unknown) => source.scrub(error instanceof Error ? error.message : String(error)).slice(0, 300);
+  const budgetExhausted = (error: unknown) => isDomainError(error) && error.code === "import_budget_exhausted";
 
-  const paginate = async (path: string, body: Obj, cap: number): Promise<Obj[]> => {
+  const paginate = Effect.fn("LangGraph.paginate")(function*(path: string, body: Obj, cap: number) {
     const out: Obj[] = [];
     for (let offset = 0; out.length < cap; offset += PAGE) {
-      const page = await source.request<unknown>("POST", path, { ...body, limit: PAGE, offset });
+      const page = yield* source.requestEffect<unknown>("POST", path, { ...body, limit: PAGE, offset });
       const rows = Array.isArray(page) ? page : isObj(page) && Array.isArray(page.items) ? page.items : [];
       for (const row of rows) if (isObj(row) && out.length < cap) out.push(row);
       if (rows.length < PAGE) break;
     }
     return out;
-  };
+  });
 
-  try {
+  const importAll = Effect.gen(function*() {
     // ---- Assistants -> definitions ----
     const plans = new Map<string, DefinitionPlan & { graphId: string }>();
     const blockedGraphs = new Map<string, string>();
     const skippedAssistants = new Set<string>();
     const translateOpts = { prefix: opts.prefix, modelMap: opts.modelMap, defaultModel: opts.defaultModel, extraBuiltins: opts.builtins };
     if (opts.include.assistants || opts.include.threads || opts.include.crons) {
-      const assistants = await paginate("/assistants/search", {}, MAX_ASSISTANTS);
+      const assistants = yield* paginate("/assistants/search", {}, MAX_ASSISTANTS);
       const verdicts = new Map<string, ReturnType<typeof stateSchemaVerdict>>();
       for (const assistant of assistants) {
         const assistantId = typeof assistant.assistant_id === "string" ? assistant.assistant_id : "";
@@ -241,10 +255,14 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
         if (!assistantId) continue;
         if (!verdicts.has(graphId)) {
           let verdict: ReturnType<typeof stateSchemaVerdict> = { importable: true, extraKeys: [] };
-          try {
-            verdict = stateSchemaVerdict(await source.request("GET", `/assistants/${encodeURIComponent(assistantId)}/schemas`));
-          } catch (error) {
-            if (error instanceof ApiError && error.code === "import_budget_exhausted") throw error;
+          const schema = yield* Effect.exit(source.requestEffect("GET", `/assistants/${encodeURIComponent(assistantId)}/schemas`).pipe(
+            Effect.map(stateSchemaVerdict),
+          ));
+          if (Exit.isSuccess(schema)) {
+            verdict = schema.value;
+          } else {
+            const error = Cause.squash(schema.cause);
+            if (budgetExhausted(error)) return yield* Effect.failCause(schema.cause);
             note({ kind: "graph", id: graphId, reason: `state schema unavailable (${errorText(error)}); imported as a Deep Agent` });
           }
           verdicts.set(graphId, verdict);
@@ -270,8 +288,8 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
         plans.set(assistantId, { ...plan, graphId });
         for (const n of plan.notes) note(n);
         if (opts.include.assistants && !opts.dryRun) {
-          for (const sub of plan.subagents) await apiOk("PUT", `/v2/definitions/${encodeURIComponent(sub.slug)}`, sub.config);
-          await apiOk("PUT", `/v2/definitions/${encodeURIComponent(plan.slug)}`, plan.config);
+          for (const sub of plan.subagents) yield* apiOk("PUT", `/v2/definitions/${encodeURIComponent(sub.slug)}`, sub.config);
+          yield* apiOk("PUT", `/v2/definitions/${encodeURIComponent(plan.slug)}`, plan.config);
         }
         if (opts.include.assistants) {
           report.imported.definitions.push({ assistantId, graphId, slug: plan.slug, subagents: plan.subagents.map((s) => s.slug) });
@@ -280,44 +298,46 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
     }
 
     let defaultPlan: DefinitionPlan | null = null;
-    const definitionFor = async (assistantId: string | undefined): Promise<DefinitionPlan> => {
+    const definitionFor = Effect.fn("LangGraph.definitionFor")(function*(assistantId: string | undefined) {
       const plan = assistantId ? plans.get(assistantId) : undefined;
       if (plan) {
-        if (!opts.include.assistants && !opts.dryRun) await apiOk("PUT", `/v2/definitions/${encodeURIComponent(plan.slug)}`, plan.config);
+        if (!opts.include.assistants && !opts.dryRun) yield* apiOk("PUT", `/v2/definitions/${encodeURIComponent(plan.slug)}`, plan.config);
         return plan;
       }
       if (!defaultPlan) {
         defaultPlan = translateAssistant({ assistant_id: "default" }, translateOpts);
-        if (!opts.dryRun) await apiOk("PUT", `/v2/definitions/${encodeURIComponent(defaultPlan.slug)}`, defaultPlan.config);
+        if (!opts.dryRun) yield* apiOk("PUT", `/v2/definitions/${encodeURIComponent(defaultPlan.slug)}`, defaultPlan.config);
       }
       return defaultPlan;
-    };
+    });
 
-    const writeRepo = async (repoId: string, puts: RepoPut[], message: string): Promise<string | null> => {
+    const writeRepo = Effect.fn("LangGraph.writeRepo")(function*(
+      repoId: string, puts: RepoPut[], message: string,
+    ): Effect.fn.Return<string | null, DomainError> {
       let batch: RepoPut[] = [];
       let bytes = 0;
       let commit: string | null = null;
-      const flush = async () => {
+      const flush = Effect.gen(function*() {
         if (!batch.length) return;
-        const out = await apiOk("POST", `/v2/repos/${encodeURIComponent(repoId)}/write`, { puts: batch, message, author: "langgraph-import" });
+        const out = yield* apiOk("POST", `/v2/repos/${encodeURIComponent(repoId)}/write`, { puts: batch, message, author: "langgraph-import" });
         if (typeof out.commit === "string") commit = out.commit;
         batch = [];
         bytes = 0;
-      };
+      });
       for (const put of puts) {
         const size = (put.content ?? put.base64 ?? "").length;
-        if (bytes + size > WRITE_BATCH_BYTES) await flush();
+        if (bytes + size > WRITE_BATCH_BYTES) yield* flush;
         batch.push(put);
         bytes += size;
       }
-      await flush();
+      yield* flush;
       return commit;
-    };
+    });
 
     // ---- Threads -> keyed agents ----
     const importedKeys = new Set<string>();
     if (opts.include.threads && opts.threadLimit > 0) {
-      const page = await source.request<unknown>("POST", "/threads/search", {
+      const page = yield* source.requestEffect<unknown>("POST", "/threads/search", {
         limit: opts.threadLimit,
         offset: opts.threadOffset,
         sort_by: "created_at",
@@ -329,13 +349,13 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
         const thread = threads[i]!;
         const threadId = typeof thread.thread_id === "string" ? thread.thread_id.slice(0, 128) : "";
         if (!threadId) continue;
-        try {
+        const imported = yield* Effect.exit(Effect.gen(function*() {
           const agentKey = `${opts.prefix}${slugPart(threadId)}`;
           // A finished thread is reported from its ledger: no source reads, no writes to its agent or repo.
-          let done = await readLedger(agentKey);
-          if (done?.completedAt && done.threadId === threadId && (await api("GET", `/v2/agents/${encodeURIComponent(agentKey)}`)).status === 404) {
+          let done = yield* readLedger(agentKey);
+          if (done?.completedAt && done.threadId === threadId && (yield* api("GET", `/v2/agents/${encodeURIComponent(agentKey)}`)).status === 404) {
             // The agent was deleted after its import: the ledger no longer describes anything, so import it again.
-            await tenant.compatDelete(THREAD_LEDGER_NS, agentKey);
+            yield* legacy(() => tenant.compatDelete(THREAD_LEDGER_NS, agentKey));
             done = null;
           }
           if (done?.completedAt && done.threadId === threadId) {
@@ -350,31 +370,31 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
               status: "already_imported",
             });
             importedKeys.add(agentKey);
-            continue;
+            return;
           }
           if (done && done.threadId !== threadId) {
             note({ kind: "thread", id: threadId, reason: `import failed: its agent key ${agentKey} already holds thread ${done.threadId}; import it with another prefix` });
-            continue;
+            return;
           }
           const enc = encodeURIComponent(threadId);
-          const state = await source.request<Obj>("GET", `/threads/${enc}/state`);
-          const history = await source.request<unknown>("POST", `/threads/${enc}/history`, { limit: 1 });
+          const state = yield* source.requestEffect<Obj>("GET", `/threads/${enc}/state`);
+          const history = yield* source.requestEffect<unknown>("POST", `/threads/${enc}/history`, { limit: 1 });
           const head = Array.isArray(history) && isObj(history[0]) ? history[0] : {};
           const metas = [thread.metadata, state.metadata, head.metadata].filter(isObj);
           const assistantId = metas.map((m) => m.assistant_id).find((v): v is string => typeof v === "string");
           const graphId = metas.map((m) => m.graph_id).find((v): v is string => typeof v === "string");
           if (graphId && blockedGraphs.has(graphId)) {
             note({ kind: "thread", id: threadId, reason: `graph '${graphId}': ${blockedGraphs.get(graphId)}` });
-            continue;
+            return;
           }
           if (assistantId && skippedAssistants.has(assistantId)) {
             note({ kind: "thread", id: threadId, reason: `its assistant ${assistantId} was not imported (not a Deep Agent graph)` });
-            continue;
+            return;
           }
           const values = state.values;
           if (!isObj(values)) {
             note({ kind: "thread", id: threadId, reason: "thread values are not an object with `messages` (not a Deep Agent state)" });
-            continue;
+            return;
           }
           const extra = Object.keys(values).filter((k) => !["messages", "todos", "files"].includes(k));
           if (extra.length) note({ kind: "state", id: threadId, reason: `state keys not imported: ${extra.slice(0, 20).join(", ")}` });
@@ -386,8 +406,8 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
             note({ kind: "thread", id: threadId, reason: "a pending interrupt is not imported: its tool call gets an error result and the agent continues from the next message" });
           }
 
-          const plan = await definitionFor(assistantId);
-          const { messages, notes: msgNotes } = translateMessages(threadId, values.messages, Date.now());
+          const plan = yield* definitionFor(assistantId);
+          const { messages, notes: msgNotes } = translateMessages(threadId, values.messages, yield* Clock.currentTimeMillis);
           const { puts, notes: fileNotes } = translateFiles(threadId, values.files, plan.skillSources);
           for (const n of [...msgNotes, ...fileNotes]) note(n);
           const todos = todosMarkdown(values.todos);
@@ -406,9 +426,9 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
           if (opts.dryRun) {
             report.imported.agents.push(record);
             importedKeys.add(agentKey);
-            continue;
+            return;
           }
-          const existing = await api("GET", `/v2/agents/${encodeURIComponent(agentKey)}`);
+          const existing = yield* api("GET", `/v2/agents/${encodeURIComponent(agentKey)}`);
           const existingRepo = existing.status === 200 && typeof existing.json.repoId === "string" ? existing.json.repoId : null;
           const messageCount = existing.status === 200 ? Number(existing.json.messageCount ?? 0) : 0;
           let ledger: ThreadLedger;
@@ -418,12 +438,12 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
             // Imported before this ledger existed (files were written before history then): finished.
             ledger = {
               threadId, agentKey, definition: plan.slug, repoId: existingRepo, agent: true, filesWritten: true, filesCommit: null,
-              history: true, messages: messages.length, files: puts.length, todos: Boolean(todos), completedAt: Date.now(),
+              history: true, messages: messages.length, files: puts.length, todos: Boolean(todos), completedAt: yield* Clock.currentTimeMillis,
             };
-            await saveLedger(ledger);
+            yield* saveLedger(ledger);
             report.imported.agents.push({ ...record, repoId: existingRepo, status: "already_imported" });
             importedKeys.add(agentKey);
-            continue;
+            return;
           } else {
             ledger = {
               threadId, agentKey, definition: plan.slug, repoId: existingRepo, agent: false, filesWritten: false, filesCommit: null,
@@ -432,39 +452,41 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
           }
           let wrote = false;
           if (!ledger.repoId) {
-            const repo = await apiOk("POST", "/v2/repos", { name: `langgraph-${threadId}`.slice(0, 100) });
+            const repo = yield* apiOk("POST", "/v2/repos", { name: `langgraph-${threadId}`.slice(0, 100) });
             ledger.repoId = String(repo.repoId);
-            await saveLedger(ledger);
+            yield* saveLedger(ledger);
             wrote = true;
           }
           const repoId = ledger.repoId;
           if (!ledger.agent) {
-            await apiOk("PUT", `/v2/agents/${encodeURIComponent(agentKey)}`, { definition: ledger.definition, repoId });
+            yield* apiOk("PUT", `/v2/agents/${encodeURIComponent(agentKey)}`, { definition: ledger.definition, repoId });
             ledger.agent = true;
-            await saveLedger(ledger);
+            yield* saveLedger(ledger);
             wrote = true;
           }
           if (!ledger.filesWritten) {
             if (puts.length) {
-              ledger.filesCommit = await writeRepo(repoId, puts, `Import LangGraph thread ${threadId}`);
+              ledger.filesCommit = yield* writeRepo(repoId, puts, `Import LangGraph thread ${threadId}`);
               wrote = true;
             }
             ledger.filesWritten = true;
-            await saveLedger(ledger);
+            yield* saveLedger(ledger);
           }
           if (!ledger.history) {
             if (messages.length && messageCount === 0) {
-              const out = await apiOk("POST", `/v2/agents/${encodeURIComponent(agentKey)}/import-history`, { messages, append: false });
+              const out = yield* apiOk("POST", `/v2/agents/${encodeURIComponent(agentKey)}/import-history`, { messages, append: false });
               if (out.alreadyImported !== true) wrote = true;
             }
             ledger.history = true;
           }
-          ledger.completedAt = Date.now();
-          await saveLedger(ledger);
+          ledger.completedAt = yield* Clock.currentTimeMillis;
+          yield* saveLedger(ledger);
           report.imported.agents.push({ ...record, definition: ledger.definition, repoId, status: wrote ? "imported" : "already_imported" });
           importedKeys.add(agentKey);
-        } catch (error) {
-          if (error instanceof ApiError && error.code === "import_budget_exhausted") {
+        }));
+        if (Exit.isFailure(imported)) {
+          const error = Cause.squash(imported.cause);
+          if (budgetExhausted(error)) {
             report.next = { threads: { offset: opts.threadOffset + i } };
             note({ kind: "thread", id: threadId, reason: "source request budget reached; call again with `next`" });
             break;
@@ -476,7 +498,7 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
 
     // ---- Store -> one JSON file per namespace ----
     if (opts.include.store) {
-      const nsPage = await source.request<unknown>("POST", "/store/namespaces", { limit: MAX_NAMESPACES, offset: 0 });
+      const nsPage = yield* source.requestEffect<unknown>("POST", "/store/namespaces", { limit: MAX_NAMESPACES, offset: 0 });
       const namespaces = (Array.isArray(nsPage) ? nsPage : isObj(nsPage) && Array.isArray(nsPage.namespaces) ? nsPage.namespaces : [])
         .filter((ns): ns is string[] => Array.isArray(ns) && ns.every((l) => typeof l === "string"))
         .slice(0, MAX_NAMESPACES);
@@ -488,7 +510,7 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
         if (full) break;
         const found: Record<string, { value: unknown; created_at?: unknown; updated_at?: unknown }> = {};
         for (let offset = 0; ; offset += PAGE) {
-          const res = await source.request<Obj>("POST", "/store/items/search", { namespace_prefix: ns, limit: PAGE, offset });
+          const res = yield* source.requestEffect<Obj>("POST", "/store/items/search", { namespace_prefix: ns, limit: PAGE, offset });
           const rows = Array.isArray(res.items) ? res.items.filter(isObj) : [];
           for (const item of rows) {
             // A prefix search also returns child namespaces; keep this namespace's own items.
@@ -515,46 +537,46 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
       }
       let repoId: string | null = null;
       if (!opts.dryRun && puts.length) {
-        const repos = await apiOk("GET", "/v2/repos");
+        const repos = yield* apiOk("GET", "/v2/repos");
         const existing = (Array.isArray(repos.repos) ? repos.repos : []).find((r) => isObj(r) && r.name === STORE_REPO_NAME) as Obj | undefined;
-        repoId = existing ? String(existing.repoId) : String((await apiOk("POST", "/v2/repos", { name: STORE_REPO_NAME })).repoId);
-        await writeRepo(repoId, puts, "Import LangGraph store");
+        repoId = existing ? String(existing.repoId) : String((yield* apiOk("POST", "/v2/repos", { name: STORE_REPO_NAME })).repoId);
+        yield* writeRepo(repoId, puts, "Import LangGraph store");
       }
       report.imported.store = { repoId, namespaces: puts.length, items, files: puts.map((p) => p.path) };
     }
 
     // ---- Crons -> schedules ----
     if (opts.include.crons) {
-      const crons = await paginate("/runs/crons/search", {}, MAX_CRONS);
+      const crons = yield* paginate("/runs/crons/search", {}, MAX_CRONS);
       for (const cron of crons) {
         const cronId = typeof cron.cron_id === "string" ? cron.cron_id : "";
         if (!cronId) continue;
-        try {
+        const imported = yield* Effect.exit(Effect.gen(function*() {
           const payload = isObj(cron.payload) ? cron.payload : {};
           const prompt = cronPrompt(payload);
           const schedule = typeof cron.schedule === "string" ? cron.schedule.trim() : "";
           if (!prompt || !schedule) {
             note({ kind: "cron", id: cronId, reason: "no schedule or no human message in the cron input" });
-            continue;
+            return;
           }
           const assistantId = [cron.assistant_id, payload.assistant_id].find((v): v is string => typeof v === "string");
           if (assistantId && skippedAssistants.has(assistantId)) {
             note({ kind: "cron", id: cronId, reason: `its assistant ${assistantId} was not imported (not a Deep Agent graph)` });
-            continue;
+            return;
           }
           const threadId = typeof cron.thread_id === "string" && cron.thread_id ? cron.thread_id : null;
           let agentKey: string;
           if (threadId) {
             agentKey = `${opts.prefix}${slugPart(threadId)}`;
-            const known = importedKeys.has(agentKey) || (!opts.dryRun && (await api("GET", `/v2/agents/${encodeURIComponent(agentKey)}`)).status === 200);
+            const known = importedKeys.has(agentKey) || (!opts.dryRun && (yield* api("GET", `/v2/agents/${encodeURIComponent(agentKey)}`)).status === 200);
             if (!known) {
               note({ kind: "cron", id: cronId, reason: `its thread ${threadId} is not imported yet; import that thread, then run the import again` });
-              continue;
+              return;
             }
           } else {
             agentKey = `${opts.prefix}cron-${slugPart(cronId)}`;
-            const plan = await definitionFor(assistantId);
-            if (!opts.dryRun) await apiOk("PUT", `/v2/agents/${encodeURIComponent(agentKey)}`, { definition: plan.slug });
+            const plan = yield* definitionFor(assistantId);
+            if (!opts.dryRun) yield* apiOk("PUT", `/v2/agents/${encodeURIComponent(agentKey)}`, { definition: plan.slug });
             note({ kind: "cron", id: cronId, reason: "a stateless cron started a new thread on each run; on camelRun it runs on one agent that keeps its history" });
           }
           if (cron.end_time) note({ kind: "cron", id: cronId, reason: "end_time is not imported: delete the schedule when it should stop" });
@@ -563,7 +585,7 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
           );
           const scheduleId = `lg_${slugPart(cronId)}`;
           if (!opts.dryRun) {
-            await apiOk("POST", `/v2/agents/${encodeURIComponent(agentKey)}/schedules`, {
+            yield* apiOk("POST", `/v2/agents/${encodeURIComponent(agentKey)}/schedules`, {
               id: scheduleId,
               cronExpr: schedule,
               ...(timeZone ? { timeZone } : {}),
@@ -572,17 +594,19 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
             });
           }
           report.imported.schedules.push({ cronId, agentKey, scheduleId, cron: schedule });
-        } catch (error) {
-          if (error instanceof ApiError && error.code === "import_budget_exhausted") throw error;
+        }));
+        if (Exit.isFailure(imported)) {
+          const error = Cause.squash(imported.cause);
+          if (budgetExhausted(error)) return yield* Effect.failCause(imported.cause);
           note({ kind: "cron", id: cronId, reason: `import failed: ${errorText(error)}` });
         }
       }
     }
-  } finally {
-    report.source.requests = source.requestCount;
-  }
+  });
+  yield* importAll;
+  report.source.requests = source.requestCount;
 
   // Belt and braces: nothing in the report may carry the source key.
   const body = source.scrub(JSON.stringify(report));
   return new Response(body, { status: 200, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
-}
+});

@@ -15,9 +15,14 @@
  * the report or error messages (every outbound error string is scrubbed). Outbound calls go only to
  * `https://<service>.<region>.amazonaws.com`, without redirects.
  */
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import { FetchHttpClient, HttpBody, HttpClientRequest } from "effect/http";
+import * as Schema from "effect/Schema";
+import { EgressHttpClient } from "../../effect/egress.ts";
 import type { Env } from "../../types.ts";
-import { AwsError, validation } from "./errors.ts";
-import { BodyTooLargeError, jsonBytes, readBytesLimited, readTextLimited } from "./body.ts";
+import { AwsError, compatFailure, validation } from "./errors.ts";
+import { BodyTooLargeError, jsonBytes, readTextLimitedEffect } from "./body.ts";
 import { agentCoreStub } from "./caller.ts";
 import { signSigV4, type AwsCredentials } from "./sigv4.ts";
 import { LIMITS, newEventId, type Json, type JsonObject, type MemoryResource, type StoredEvent, type StoredRecord } from "./store.ts";
@@ -37,6 +42,9 @@ const LIST_BYTES = 8 * 1024 * 1024;
 const MEMORY_RECORD_BYTES = 24 * 1024 * 1024;
 const DEFAULT_LIMITS = { sessions: 200, eventsPerSession: 1000, records: 5000, pages: 50 };
 const SKILL_BYTES = 480 * 1024;
+const AWS_TIMEOUT_MS = 30_000;
+const JsonText = Schema.fromJsonString(Schema.Unknown);
+const decodeJson = Schema.decodeUnknownSync(JsonText);
 
 interface ImportOptions {
   region: string;
@@ -111,10 +119,12 @@ class AwsClient {
   private creds: AwsCredentials;
   private readonly region: string;
   private readonly scrub: Scrubber;
-  constructor(creds: AwsCredentials, region: string, scrub: Scrubber) {
+  private readonly egress: EgressHttpClient["Service"];
+  constructor(creds: AwsCredentials, region: string, scrub: Scrubber, egress: EgressHttpClient["Service"]) {
     this.creds = creds;
     this.region = region;
     this.scrub = scrub;
+    this.egress = egress;
   }
 
   setCredentials(creds: AwsCredentials) {
@@ -125,7 +135,7 @@ class AwsClient {
    * One signed JSON call. `maxBytes` (default 16 MiB) is the most of the response body that will be read; a budget
    * smaller than the per-response cap that runs out raises `BudgetExceeded`, which callers report as truncation.
    */
-  async call(host: "control" | "data", method: string, path: string, opts: { query?: Record<string, string | undefined>; body?: unknown; maxBytes?: number } = {}): Promise<JsonObject> {
+  async call(host: "control" | "data", method: "GET" | "POST", path: string, opts: { query?: Record<string, string | undefined>; body?: unknown; maxBytes?: number } = {}): Promise<JsonObject> {
     const service = host === "control" ? "bedrock-agentcore-control" : "bedrock-agentcore";
     const url = new URL(`https://${service}.${this.region}.amazonaws.com${path}`);
     for (const [k, v] of Object.entries(opts.query ?? {})) if (v !== undefined) url.searchParams.set(k, v);
@@ -145,13 +155,8 @@ class AwsClient {
     if (externalId) form.set("ExternalId", externalId);
     const body = form.toString();
     const headers = await signSigV4({ method: "POST", url, body, credentials: this.creds, region: this.region, service: "sts", headers: { "content-type": "application/x-www-form-urlencoded; charset=utf-8" } });
-    const res = await this.fetchOnce(url, "POST", headers, body);
-    if (res.status >= 300 && res.status < 400) {
-      await res.body?.cancel().catch(() => {});
-      throw new AwsCallError(502, "UnexpectedRedirect", `${url.hostname} answered with a redirect; not followed`);
-    }
-    const text = await this.readLimited(res, MAX_STS_RESPONSE, "STS");
-    if (!res.ok) {
+    const { response: res, text } = await Effect.runPromise(this.fetchText(url, "POST", headers, body, MAX_STS_RESPONSE, "STS"));
+    if (res.status < 200 || res.status >= 300) {
       const code = /<Code>([^<]+)<\/Code>/.exec(text)?.[1] ?? `HTTP${res.status}`;
       const msg = /<Message>([^<]*)<\/Message>/.exec(text)?.[1] ?? "AssumeRole failed";
       throw new AwsCallError(res.status, code, this.scrub.clean(msg));
@@ -165,44 +170,63 @@ class AwsClient {
     return { accessKeyId, secretAccessKey, sessionToken };
   }
 
-  private async fetchOnce(url: URL, method: string, headers: Record<string, string>, body?: string): Promise<Response> {
-    try {
-      return await fetch(url.toString(), { method, headers, body, redirect: "manual", signal: AbortSignal.timeout(30_000) });
-    } catch {
-      throw new AwsCallError(502, "NetworkError", `Could not reach ${url.hostname}`);
-    }
-  }
-
   /** Bytes of AWS response bodies read so far (budgets for one session / one memory are taken from this). */
   bytesRead = 0;
 
-  private async readLimited(res: Response, max: number, what: string, cap = max): Promise<string> {
-    try {
-      const bytes = await readBytesLimited(res, max);
-      this.bytesRead += bytes.byteLength;
-      return new TextDecoder().decode(bytes);
-    } catch (err) {
-      if (err instanceof BodyTooLargeError && max < cap) throw new AwsCallError(502, "BudgetExceeded", `${what} response over the remaining ${max} byte budget; not read`);
-      if (err instanceof BodyTooLargeError) throw new AwsCallError(502, "ResponseTooLarge", `${what} response over ${max} bytes; not read`);
-      throw new AwsCallError(502, "NetworkError", `${what} response could not be read`);
+  private readonly fetchText = Effect.fn("AgentCore.fetchAwsText")(function*(
+    this: AwsClient,
+    url: URL, method: "GET" | "POST", headers: Record<string, string>, body: string | undefined,
+    maxBytes: number, what: "AWS" | "STS", cap = maxBytes,
+  ) {
+    const request = HttpClientRequest.make(method)(url.toString(), {
+      headers,
+      body: body === undefined ? undefined : HttpBody.raw(body, { contentType: headers["content-type"] }),
+    });
+    let receivedHeaders = false;
+    const fetchWithoutRedirects: typeof fetch = async (input, init) => {
+      const response = await fetch(input, { ...init, redirect: "manual" });
+      receivedHeaders = true;
+      if (response.status >= 300 && response.status < 400 && response.body) {
+        await response.body.cancel().catch(() => {});
+        return new Response(null, { status: response.status, headers: response.headers });
+      }
+      return response;
+    };
+    const result = yield* this.egress.fetchWithPolicy(request, {
+      attemptTimeoutMs: AWS_TIMEOUT_MS,
+      totalTimeoutMs: AWS_TIMEOUT_MS,
+      maxResponseBytes: maxBytes,
+    }).pipe(
+      Effect.provideService(FetchHttpClient.Fetch, fetchWithoutRedirects),
+      Effect.withTracerEnabled(false),
+      Effect.mapError((error) => {
+        if (error._tag === "PayloadTooLargeError") {
+          if (maxBytes < cap) return new AwsCallError(502, "BudgetExceeded", `${what} response over the remaining ${maxBytes} byte budget; not read`);
+          return new AwsCallError(502, "ResponseTooLarge", `${what} response over ${maxBytes} bytes; not read`);
+        }
+        return new AwsCallError(502, "NetworkError", receivedHeaders
+          ? `${what} response could not be read`
+          : `Could not reach ${url.hostname}`);
+      }),
+    );
+    if (result.response.status >= 300 && result.response.status < 400) {
+      return yield* Effect.fail(new AwsCallError(502, "UnexpectedRedirect", `${url.hostname} answered with a redirect; not followed`));
     }
-  }
+    this.bytesRead += result.bytes.byteLength;
+    return { response: result.response, text: new TextDecoder().decode(result.bytes) };
+  });
 
-  private async send(url: URL, method: string, headers: Record<string, string>, body: string | undefined, maxBytes: number): Promise<JsonObject> {
-    const res = await this.fetchOnce(url, method, headers, body);
-    if (res.status >= 300 && res.status < 400) {
-      await res.body?.cancel().catch(() => {});
-      throw new AwsCallError(502, "UnexpectedRedirect", `${url.hostname} answered with a redirect; not followed`);
-    }
-    const text = await this.readLimited(res, maxBytes, "AWS", MAX_AWS_RESPONSE);
+  private async send(url: URL, method: "GET" | "POST", headers: Record<string, string>, body: string | undefined, maxBytes: number): Promise<JsonObject> {
+    const { response: res, text } = await Effect.runPromise(this.fetchText(url, method, headers, body, maxBytes, "AWS", MAX_AWS_RESPONSE));
+    const ok = res.status >= 200 && res.status < 300;
     let json: JsonObject = {};
     try {
-      json = text ? (JSON.parse(text) as JsonObject) : {};
+      json = text ? (decodeJson(text) as JsonObject) : {};
     } catch {
-      if (res.ok) throw new AwsCallError(502, "MalformedResponse", "AWS returned non-JSON");
+      if (ok) throw new AwsCallError(502, "MalformedResponse", "AWS returned non-JSON");
     }
-    if (!res.ok) {
-      const type = (res.headers.get("x-amzn-errortype") ?? String(json.__type ?? json.code ?? `HTTP${res.status}`)).split(":")[0]!.split("#").pop()!;
+    if (!ok) {
+      const type = (res.headers["x-amzn-errortype"] ?? String(json.__type ?? json.code ?? `HTTP${res.status}`)).split(":")[0]!.split("#").pop()!;
       const message = String(json.message ?? json.Message ?? "AWS request failed");
       throw new AwsCallError(res.status, this.scrub.clean(type), this.scrub.clean(message));
     }
@@ -551,8 +575,21 @@ export function instructionsFor(opts: Pick<ImportOptions, "placeholderInstructio
   return placeholder;
 }
 
-export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<ImportReport> {
-  const opts = parseImportRequest(rawBody);
+export const runAgentCoreImportEffect = Effect.fn("AgentCore.import")(function*(ctx: Ctx, rawBody: unknown) {
+  const opts = yield* Effect.try({ try: () => parseImportRequest(rawBody), catch: compatFailure });
+  const egress = yield* EgressHttpClient;
+  const clock = yield* Clock.Clock;
+  return yield* Effect.tryPromise({
+    try: () => importResources(ctx, opts, egress, () => clock.currentTimeMillisUnsafe()),
+    catch: compatFailure,
+  });
+});
+
+export function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<ImportReport> {
+  return Effect.runPromise(runAgentCoreImportEffect(ctx, rawBody).pipe(Effect.provide(EgressHttpClient.layer)));
+}
+
+async function importResources(ctx: Ctx, opts: ImportOptions, egress: EgressHttpClient["Service"], nowMillis: () => number): Promise<ImportReport> {
   const scrub = new Scrubber();
   scrub.add(opts.credentials.accessKeyId, opts.credentials.secretAccessKey, opts.credentials.sessionToken);
   const report: ImportReport = {
@@ -561,7 +598,7 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
     created: { definitions: [], memories: [], sessions: [], skills: [], mcpServers: [] },
     cannotMove: [], manualSteps: [], warnings: [], errors: [], truncated: [],
   };
-  const aws = new AwsClient(opts.credentials, opts.region, scrub);
+  const aws = new AwsClient(opts.credentials, opts.region, scrub, egress);
   const fail = (step: string, err: unknown) => {
     if (err instanceof ImportRefusal) report.errors.push({ step, type: err.code, message: scrub.clean(err.message) });
     else if (err instanceof AwsCallError) report.errors.push({ step, type: err.type, message: scrub.clean(err.message) });
@@ -762,7 +799,7 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
           accountFrom(mem.arn);
           const name = String(mem.name ?? memoryId.replace(/-[A-Za-z0-9]{10}$/, "")).slice(0, 48);
           const sourceArn = sourceMemoryArn(mem.arn, opts.region, report.source.accountId, memoryId);
-          const now = Date.now();
+          const now = nowMillis();
           const strat = importedStrategies(mem.strategies);
           if (strat.dropped) report.warnings.push(`memory/${name}: ${strat.dropped} strategies were malformed or over camelRun limits and were not copied`);
           const resource: MemoryResource = {
@@ -823,7 +860,7 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
               const events: StoredEvent[] = [];
               for (const e of raw.slice(0, opts.limits.eventsPerSession)) {
                 try {
-                  const ts = e.eventTimestamp === undefined ? Date.now() : parseTimestamp(e.eventTimestamp, "eventTimestamp");
+                  const ts = e.eventTimestamp === undefined ? nowMillis() : parseTimestamp(e.eventTimestamp, "eventTimestamp");
                   const branch = e.branch as JsonObject | undefined;
                   const ev: StoredEvent = {
                     memoryId, actorId, sessionId,
@@ -912,7 +949,7 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
                   const id = String(r.memoryRecordId);
                   const ns = Array.isArray(r.namespaces) && typeof r.namespaces[0] === "string" ? r.namespaces[0] : "/";
                   if (!/^mem-[a-zA-Z0-9_-]{36,46}$/.test(id) || ns.length > 1024 || !NAMESPACE_RE.test(ns)) throw new Error("invalid");
-                  const createdAt = r.createdAt === undefined ? Date.now() : parseTimestamp(r.createdAt, "createdAt");
+                  const createdAt = r.createdAt === undefined ? nowMillis() : parseTimestamp(r.createdAt, "createdAt");
                   const metadata = validateMetadataMap(r.metadata ?? undefined, "metadata", 20, "record");
                   seen.set(id, {
                     memoryRecordId: id, memoryStrategyId: String(r.memoryStrategyId ?? "imported").slice(0, 100),
@@ -963,17 +1000,17 @@ export async function runAgentCoreImport(ctx: Ctx, rawBody: unknown): Promise<Im
   return report;
 }
 
-export async function readImportBody(req: Request): Promise<unknown> {
-  let text: string;
-  try {
-    text = await readTextLimited(req, MAX_BODY);
-  } catch (err) {
-    if (err instanceof BodyTooLargeError) throw new AwsError(413, "PayloadTooLargeException", `Body over ${MAX_BODY} bytes`);
-    throw err;
-  }
-  try {
-    return JSON.parse(text);
-  } catch {
-    throw validation("Body must be JSON", "CannotParse");
-  }
+export const readImportBodyEffect = Effect.fn("AgentCore.readImportBody")(function*(req: Request) {
+  const text = yield* readTextLimitedEffect(req, MAX_BODY).pipe(Effect.mapError((err) =>
+    err instanceof BodyTooLargeError
+      ? new AwsError(413, "PayloadTooLargeException", `Body over ${MAX_BODY} bytes`)
+      : compatFailure(err),
+  ));
+  return yield* Schema.decodeUnknownEffect(JsonText)(text).pipe(
+    Effect.mapError(() => validation("Body must be JSON", "CannotParse")),
+  );
+});
+
+export function readImportBody(req: Request): Promise<unknown> {
+  return Effect.runPromise(readImportBodyEffect(req));
 }

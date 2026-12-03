@@ -7,8 +7,11 @@
  * strategies. Records arrive through BatchCreateMemoryRecords (self-managed strategies) or the importer, and
  * RetrieveMemoryRecords ranks them lexically (BM25), not by embeddings.
  */
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import type { DomainError } from "../../effect/errors.ts";
 import type { RpcStub } from "../../types.ts";
-import { validation, notFound, AwsError } from "./errors.ts";
+import { validation, notFound, AwsError, compatFailure } from "./errors.ts";
 import { jsonBytes } from "./body.ts";
 import {
   decodeToken,
@@ -115,11 +118,15 @@ function memoryId(ctx: OpContext): string {
   return str(id, "memoryId", { min: 12, max: 112 });
 }
 
-async function requireMemory(ctx: OpContext): Promise<MemoryResource> {
-  const mem = await ctx.stub.getMemory(memoryId(ctx));
-  if (!mem) throw notFound(`Memory ${ctx.params.memoryId} not found`);
-  return mem;
+function rpc<A>(call: () => Promise<A>, mapError = compatFailure) {
+  return Effect.tryPromise({ try: call, catch: mapError });
 }
+
+const requireMemory = Effect.fn("AgentCore.requireMemory")(function*(ctx: OpContext) {
+  const mem = yield* rpc(() => ctx.stub.getMemory(memoryId(ctx)));
+  if (!mem) return yield* Effect.fail(notFound(`Memory ${ctx.params.memoryId} not found`));
+  return mem;
+});
 
 function memoryNotFound(ctx: OpContext): AwsError {
   return notFound(`Memory ${ctx.params.memoryId} not found`);
@@ -248,19 +255,19 @@ function withToken<T extends JsonObject>(body: T, next?: string): T {
   return body;
 }
 
-function mapLimit(err: unknown): never {
+function mapLimit(err: unknown): AwsError | DomainError {
   const msg = err instanceof Error ? err.message : "";
-  if (msg.endsWith("_limit")) throw new AwsError(402, "ServiceQuotaExceededException", `camelRun limit reached: ${msg}`);
-  if (msg === "invalid_token") throw validation("Invalid nextToken", "CannotParse");
-  if (msg === "memory_changed") throw new AwsError(409, "ConflictException", "The memory changed (or was deleted and recreated) while this update was applied; read it again and retry");
-  if (msg === "memory_not_found") throw notFound("Memory not found");
-  if (msg === "event_too_large" || msg === "memory_resource_too_large") throw new AwsError(413, "ValidationException", `camelRun limit reached: ${msg}`, "FieldValidationFailed");
-  throw err;
+  if (msg.endsWith("_limit")) return new AwsError(402, "ServiceQuotaExceededException", `camelRun limit reached: ${msg}`);
+  if (msg === "invalid_token") return validation("Invalid nextToken", "CannotParse");
+  if (msg === "memory_changed") return new AwsError(409, "ConflictException", "The memory changed (or was deleted and recreated) while this update was applied; read it again and retry");
+  if (msg === "memory_not_found") return notFound("Memory not found");
+  if (msg === "event_too_large" || msg === "memory_resource_too_large") return new AwsError(413, "ValidationException", `camelRun limit reached: ${msg}`, "FieldValidationFailed");
+  return compatFailure(err);
 }
 
 // ---------------- data plane ----------------
 
-async function createEvent(ctx: OpContext): Promise<OpResult> {
+const createEvent = Effect.fn("AgentCore.createEvent")(function*(ctx: OpContext): Effect.fn.Return<OpResult, AwsError | DomainError> {
   const b = ctx.body;
   const actorId = str(b.actorId, "actorId", { min: 1, max: 255, re: ACTOR_RE });
   // sessionId is optional in the model; AgentCore groups session-less events under the actor.
@@ -283,21 +290,21 @@ async function createEvent(ctx: OpContext): Promise<OpResult> {
     throw new AwsError(413, "ValidationException", `Event (payload, metadata and branch) exceeds ${LIMITS.eventPayloadBytes} bytes`, "FieldValidationFailed");
   }
   const clientToken = b.clientToken === undefined ? undefined : str(b.clientToken, "clientToken", { min: 1, max: 256 });
-  const res = await ctx.stub.putEvent({
+  const res = yield* rpc(() => ctx.stub.putEvent({
     memoryId: memoryId(ctx), actorId, sessionId, eventId: newEventId(ts), eventTimestamp: ts, payload, branch, metadata, clientToken,
-  }).catch(mapLimit);
-  if (!res) throw memoryNotFound(ctx);
+  }), mapLimit);
+  if (!res) return yield* Effect.fail(memoryNotFound(ctx));
   return { status: 201, body: { event: eventOut(res.event) } };
-}
+});
 
-async function listEvents(ctx: OpContext): Promise<OpResult> {
+const listEvents = Effect.fn("AgentCore.listEvents")(function*(ctx: OpContext): Effect.fn.Return<OpResult, AwsError | DomainError> {
   const b = ctx.body;
   const filter = isObj(b.filter) ? b.filter : undefined;
   let branch: { name: string; includeParentBranches?: boolean } | undefined;
   if (filter && isObj(filter.branch)) {
     branch = { name: str(filter.branch.name, "filter.branch.name", { min: 1, max: 100 }), includeParentBranches: filter.branch.includeParentBranches === true };
   }
-  const res = await ctx.stub.listEvents({
+  const res = yield* rpc(() => ctx.stub.listEvents({
     memoryId: memoryId(ctx),
     actorId: str(ctx.params.actorId, "actorId", { min: 1, max: 255 }),
     sessionId: str(ctx.params.sessionId, "sessionId", { min: 1, max: 100 }),
@@ -306,36 +313,36 @@ async function listEvents(ctx: OpContext): Promise<OpResult> {
     nextToken: cursor(b.nextToken),
     branch,
     metadata: validateFilters(filter?.eventMetadata, "filter.eventMetadata", "event"),
-  }).catch(mapLimit);
-  if (!res) throw memoryNotFound(ctx);
+  }), mapLimit);
+  if (!res) return yield* Effect.fail(memoryNotFound(ctx));
   return { status: 200, body: withToken({ events: res.events.map(eventOut) }, res.nextToken) };
-}
+});
 
-async function getEvent(ctx: OpContext): Promise<OpResult> {
-  const e = await ctx.stub.getEvent(memoryId(ctx), ctx.params.actorId!, ctx.params.sessionId!, ctx.params.eventId!);
-  if (!e) throw notFound(`Event ${ctx.params.eventId} not found`);
+const getEvent = Effect.fn("AgentCore.getEvent")(function*(ctx: OpContext): Effect.fn.Return<OpResult, AwsError | DomainError> {
+  const e = yield* rpc(() => ctx.stub.getEvent(memoryId(ctx), ctx.params.actorId!, ctx.params.sessionId!, ctx.params.eventId!));
+  if (!e) return yield* Effect.fail(notFound(`Event ${ctx.params.eventId} not found`));
   return { status: 200, body: { event: eventOut(e) } };
-}
+});
 
-async function deleteEvent(ctx: OpContext): Promise<OpResult> {
-  await requireMemory(ctx);
-  const ok = await ctx.stub.deleteEvent(memoryId(ctx), ctx.params.actorId!, ctx.params.sessionId!, ctx.params.eventId!);
-  if (!ok) throw notFound(`Event ${ctx.params.eventId} not found`);
+const deleteEvent = Effect.fn("AgentCore.deleteEvent")(function*(ctx: OpContext): Effect.fn.Return<OpResult, AwsError | DomainError> {
+  yield* requireMemory(ctx);
+  const ok = yield* rpc(() => ctx.stub.deleteEvent(memoryId(ctx), ctx.params.actorId!, ctx.params.sessionId!, ctx.params.eventId!));
+  if (!ok) return yield* Effect.fail(notFound(`Event ${ctx.params.eventId} not found`));
   return { status: 200, body: { eventId: ctx.params.eventId } };
-}
+});
 
-async function listActors(ctx: OpContext): Promise<OpResult> {
-  const res = await ctx.stub.listActors(memoryId(ctx), cursor(ctx.body.nextToken), int(ctx.body.maxResults, "maxResults", 1, 100, 20)).catch(mapLimit);
-  if (!res) throw memoryNotFound(ctx);
+const listActors = Effect.fn("AgentCore.listActors")(function*(ctx: OpContext): Effect.fn.Return<OpResult, AwsError | DomainError> {
+  const res = yield* rpc(() => ctx.stub.listActors(memoryId(ctx), cursor(ctx.body.nextToken), int(ctx.body.maxResults, "maxResults", 1, 100, 20)), mapLimit);
+  if (!res) return yield* Effect.fail(memoryNotFound(ctx));
   return { status: 200, body: withToken({ actorSummaries: res.actors.map((actorId) => ({ actorId })) }, res.nextToken) };
-}
+});
 
-async function listSessions(ctx: OpContext): Promise<OpResult> {
+const listSessions = Effect.fn("AgentCore.listSessions")(function*(ctx: OpContext): Effect.fn.Return<OpResult, AwsError | DomainError> {
   const actorId = str(ctx.params.actorId, "actorId", { min: 1, max: 255 });
-  const res = await ctx.stub.listSessions(memoryId(ctx), actorId, cursor(ctx.body.nextToken), int(ctx.body.maxResults, "maxResults", 1, 100, 20)).catch(mapLimit);
-  if (!res) throw memoryNotFound(ctx);
+  const res = yield* rpc(() => ctx.stub.listSessions(memoryId(ctx), actorId, cursor(ctx.body.nextToken), int(ctx.body.maxResults, "maxResults", 1, 100, 20)), mapLimit);
+  if (!res) return yield* Effect.fail(memoryNotFound(ctx));
   return { status: 200, body: withToken({ sessionSummaries: res.sessions.map((s) => ({ sessionId: s.sessionId, actorId, createdAt: secs(s.createdAt) })) }, res.nextToken) };
-}
+});
 
 function nsFilter(b: JsonObject): { namespace?: string; namespacePath?: string } {
   const namespace = b.namespace === undefined ? undefined : str(b.namespace, "namespace", { min: 1, max: 1024, re: NAMESPACE_RE });
@@ -344,24 +351,24 @@ function nsFilter(b: JsonObject): { namespace?: string; namespacePath?: string }
   return { namespace, namespacePath };
 }
 
-async function listMemoryRecords(ctx: OpContext): Promise<OpResult> {
+const listMemoryRecords = Effect.fn("AgentCore.listMemoryRecords")(function*(ctx: OpContext): Effect.fn.Return<OpResult, AwsError | DomainError> {
   const b = ctx.body;
-  const res = await ctx.stub.listRecords(memoryId(ctx), {
+  const res = yield* rpc(() => ctx.stub.listRecords(memoryId(ctx), {
     ...nsFilter(b),
     memoryStrategyId: b.memoryStrategyId === undefined ? undefined : str(b.memoryStrategyId, "memoryStrategyId", { min: 1, max: 100 }),
     metadataFilters: validateFilters(b.metadataFilters, "metadataFilters", "record"),
     nextToken: cursor(b.nextToken),
     maxResults: int(b.maxResults, "maxResults", 1, 100, 20),
-  }).catch(mapLimit);
-  if (!res) throw memoryNotFound(ctx);
+  }), mapLimit);
+  if (!res) return yield* Effect.fail(memoryNotFound(ctx));
   return { status: 200, body: withToken({ memoryRecordSummaries: res.records.map((r) => recordOut(r, false)) }, res.nextToken) };
-}
+});
 
-async function retrieveMemoryRecords(ctx: OpContext): Promise<OpResult> {
+const retrieveMemoryRecords = Effect.fn("AgentCore.retrieveMemoryRecords")(function*(ctx: OpContext): Effect.fn.Return<OpResult, AwsError | DomainError> {
   const b = ctx.body;
-  if (!isObj(b.searchCriteria)) throw validation("searchCriteria is required");
+  if (!isObj(b.searchCriteria)) return yield* Effect.fail(validation("searchCriteria is required"));
   const sc = b.searchCriteria;
-  const res = await ctx.stub.retrieveRecords(memoryId(ctx), {
+  const res = yield* rpc(() => ctx.stub.retrieveRecords(memoryId(ctx), {
     ...nsFilter(b),
     query: str(sc.searchQuery, "searchCriteria.searchQuery", { min: 1, max: 10_000 }),
     memoryStrategyId: sc.memoryStrategyId === undefined ? undefined : str(sc.memoryStrategyId, "searchCriteria.memoryStrategyId", { min: 1, max: 100 }),
@@ -369,23 +376,23 @@ async function retrieveMemoryRecords(ctx: OpContext): Promise<OpResult> {
     metadataFilters: validateFilters(sc.metadataFilters, "searchCriteria.metadataFilters", "record"),
     offset: token(b.nextToken),
     maxResults: int(b.maxResults, "maxResults", 1, 100, 20),
-  });
-  if (!res) throw memoryNotFound(ctx);
+  }));
+  if (!res) return yield* Effect.fail(memoryNotFound(ctx));
   return { status: 200, body: withToken({ memoryRecordSummaries: res.records.map((r) => recordOut(r, true)) }, res.nextToken) };
-}
+});
 
-async function getMemoryRecord(ctx: OpContext): Promise<OpResult> {
-  const r = await ctx.stub.getRecord(memoryId(ctx), ctx.params.memoryRecordId!);
-  if (!r) throw notFound(`Memory record ${ctx.params.memoryRecordId} not found`);
+const getMemoryRecord = Effect.fn("AgentCore.getMemoryRecord")(function*(ctx: OpContext): Effect.fn.Return<OpResult, AwsError | DomainError> {
+  const r = yield* rpc(() => ctx.stub.getRecord(memoryId(ctx), ctx.params.memoryRecordId!));
+  if (!r) return yield* Effect.fail(notFound(`Memory record ${ctx.params.memoryRecordId} not found`));
   return { status: 200, body: { memoryRecord: recordOut(r, false) } };
-}
+});
 
-async function deleteMemoryRecord(ctx: OpContext): Promise<OpResult> {
-  const res = await ctx.stub.deleteRecords(memoryId(ctx), [ctx.params.memoryRecordId!]);
-  if (!res) throw memoryNotFound(ctx);
-  if (res.ok.length === 0) throw notFound(`Memory record ${ctx.params.memoryRecordId} not found`);
+const deleteMemoryRecord = Effect.fn("AgentCore.deleteMemoryRecord")(function*(ctx: OpContext): Effect.fn.Return<OpResult, AwsError | DomainError> {
+  const res = yield* rpc(() => ctx.stub.deleteRecords(memoryId(ctx), [ctx.params.memoryRecordId!]));
+  if (!res) return yield* Effect.fail(memoryNotFound(ctx));
+  if (res.ok.length === 0) return yield* Effect.fail(notFound(`Memory record ${ctx.params.memoryRecordId} not found`));
   return { status: 200, body: { memoryRecordId: ctx.params.memoryRecordId } };
-}
+});
 
 function recordInput(raw: unknown, i: number, mode: "create" | "update"): StoredRecord & { requestIdentifier?: string } {
   if (!isObj(raw)) throw validation(`records[${i}] must be an object`, "CannotParse");
@@ -415,25 +422,25 @@ function batchOut(res: { ok: Array<{ memoryRecordId: string; requestIdentifier?:
   };
 }
 
-async function batchRecords(ctx: OpContext, mode: "create" | "update"): Promise<OpResult> {
+const batchRecords = Effect.fn("AgentCore.batchRecords")(function*(ctx: OpContext, mode: "create" | "update"): Effect.fn.Return<OpResult, AwsError | DomainError> {
   const list = ctx.body.records;
-  if (!Array.isArray(list) || list.length > 100) throw validation("records must be a list of at most 100 items");
+  if (!Array.isArray(list) || list.length > 100) return yield* Effect.fail(validation("records must be a list of at most 100 items"));
   const records = list.map((r, i) => recordInput(r, i, mode));
-  const res = await ctx.stub.putRecords(memoryId(ctx), records, mode);
-  if (!res) throw memoryNotFound(ctx);
+  const res = yield* rpc(() => ctx.stub.putRecords(memoryId(ctx), records, mode));
+  if (!res) return yield* Effect.fail(memoryNotFound(ctx));
   return { status: mode === "create" ? 201 : 200, body: batchOut(res) };
-}
+});
 
-async function batchDeleteRecords(ctx: OpContext): Promise<OpResult> {
+const batchDeleteRecords = Effect.fn("AgentCore.batchDeleteRecords")(function*(ctx: OpContext): Effect.fn.Return<OpResult, AwsError | DomainError> {
   const list = ctx.body.records;
-  if (!Array.isArray(list) || list.length > 100) throw validation("records must be a list of at most 100 items");
+  if (!Array.isArray(list) || list.length > 100) return yield* Effect.fail(validation("records must be a list of at most 100 items"));
   const ids = list.map((r, i) => str(isObj(r) ? r.memoryRecordId : undefined, `records[${i}].memoryRecordId`, { min: 40, max: 50 }));
-  const res = await ctx.stub.deleteRecords(memoryId(ctx), ids);
-  if (!res) throw memoryNotFound(ctx);
+  const res = yield* rpc(() => ctx.stub.deleteRecords(memoryId(ctx), ids));
+  if (!res) return yield* Effect.fail(memoryNotFound(ctx));
   return { status: 200, body: batchOut({ ok: res.ok.map((memoryRecordId) => ({ memoryRecordId })), failed: res.missing.map((memoryRecordId) => ({ memoryRecordId, errorCode: 404, errorMessage: "Memory record not found" })) }) };
-}
+});
 
-export const DATA_PLANE_HANDLERS: Record<string, { write: boolean; run: (ctx: OpContext) => Promise<OpResult> }> = {
+export const DATA_PLANE_HANDLERS: Record<string, { write: boolean; run: (ctx: OpContext) => Effect.Effect<OpResult, AwsError | DomainError> }> = {
   CreateEvent: { write: true, run: createEvent },
   ListEvents: { write: false, run: listEvents },
   GetEvent: { write: false, run: getEvent },
@@ -544,50 +551,50 @@ export function memoryOut(m: MemoryResource): JsonObject {
   };
 }
 
-async function createMemory(ctx: OpContext): Promise<OpResult> {
+const createMemory = Effect.fn("AgentCore.createMemory")(function*(ctx: OpContext): Effect.fn.Return<OpResult, AwsError | DomainError> {
   const b = ctx.body;
   const name = str(b.name, "name", { re: NAME_RE });
   const days = int(b.eventExpiryDuration, "eventExpiryDuration", 3, 3650, -1);
-  if (days < 0) throw validation("eventExpiryDuration is required");
+  if (days < 0) return yield* Effect.fail(validation("eventExpiryDuration is required"));
   const description = b.description === undefined ? undefined : str(b.description, "description", { min: 1, max: 4096 });
-  const existing = await ctx.stub.findMemoryByName(name);
-  if (existing) throw new AwsError(409, "ConflictException", `Memory with name ${name} already exists`);
-  const now = Date.now();
+  const existing = yield* rpc(() => ctx.stub.findMemoryByName(name));
+  if (existing) return yield* Effect.fail(new AwsError(409, "ConflictException", `Memory with name ${name} already exists`));
+  const now = yield* Clock.currentTimeMillis;
   const id = newMemoryId(name);
   const mem: MemoryResource = {
     id, arn: memoryArn(ctx.region, ctx.accountId, id), name, description, eventExpiryDuration: days,
     strategies: strategiesFromInput(b.memoryStrategies, now), status: "ACTIVE", createdAt: now, updatedAt: now,
   };
   assertMemoryLimits(mem);
-  const res = await ctx.stub.createMemory(mem).catch(mapLimit);
+  const res = yield* rpc(() => ctx.stub.createMemory(mem), mapLimit);
   return { status: 202, body: { memory: memoryOut(res.memory) } };
-}
+});
 
-async function getMemory(ctx: OpContext): Promise<OpResult> {
-  return { status: 200, body: { memory: memoryOut(await requireMemory(ctx)) } };
-}
+const getMemory = Effect.fn("AgentCore.getMemory")(function*(ctx: OpContext): Effect.fn.Return<OpResult, AwsError | DomainError> {
+  return { status: 200, body: { memory: memoryOut(yield* requireMemory(ctx)) } };
+});
 
-async function listMemories(ctx: OpContext): Promise<OpResult> {
-  const all = await ctx.stub.listMemories();
+const listMemories = Effect.fn("AgentCore.listMemories")(function*(ctx: OpContext): Effect.fn.Return<OpResult, AwsError | DomainError> {
+  const all = yield* rpc(() => ctx.stub.listMemories());
   const offset = token(ctx.body.nextToken);
   const max = int(ctx.body.maxResults, "maxResults", 1, 100, 20);
   const items = all.slice(offset, offset + max).map((m) => ({ arn: m.arn, id: m.id, status: m.status, createdAt: secs(m.createdAt), updatedAt: secs(m.updatedAt) }));
   const body: JsonObject = { memories: items };
   if (offset + max < all.length) body.nextToken = encodeOffset(offset + max);
   return { status: 200, body };
-}
+});
 
-async function deleteMemory(ctx: OpContext): Promise<OpResult> {
+const deleteMemory = Effect.fn("AgentCore.deleteMemory")(function*(ctx: OpContext): Effect.fn.Return<OpResult, AwsError | DomainError> {
   const id = memoryId(ctx);
-  const had = await ctx.stub.deleteMemory(id);
-  if (!had) throw memoryNotFound(ctx);
+  const had = yield* rpc(() => ctx.stub.deleteMemory(id));
+  if (!had) return yield* Effect.fail(memoryNotFound(ctx));
   return { status: 202, body: { memoryId: id, status: "DELETING" } };
-}
+});
 
-async function updateMemory(ctx: OpContext): Promise<OpResult> {
-  const mem = await requireMemory(ctx);
+const updateMemory = Effect.fn("AgentCore.updateMemory")(function*(ctx: OpContext): Effect.fn.Return<OpResult, AwsError | DomainError> {
+  const mem = yield* requireMemory(ctx);
   const b = ctx.body;
-  const now = Date.now();
+  const now = yield* Clock.currentTimeMillis;
   if (b.memoryStrategies !== undefined) {
     const mod = b.memoryStrategies;
     if (!isObj(mod)) throw validation("memoryStrategies must be an object", "CannotParse");
@@ -621,14 +628,14 @@ async function updateMemory(ctx: OpContext): Promise<OpResult> {
   mem.updatedAt = now;
   assertMemoryLimits(mem);
   // Applied in the DO against the row we read (etag): only the mutable fields, never importedFrom or identity.
-  const updated = await ctx.stub.updateMemoryMutable(mem.id, mem.etag ?? "", {
+  const updated = yield* rpc(() => ctx.stub.updateMemoryMutable(mem.id, mem.etag ?? "", {
     description: mem.description, eventExpiryDuration: mem.eventExpiryDuration, strategies: mem.strategies, updatedAt: mem.updatedAt,
-  }).catch(mapLimit);
-  if (!updated.ok) mapLimit(new Error(updated.reason));
+  }), mapLimit);
+  if (!updated.ok) return yield* Effect.fail(mapLimit(new Error(updated.reason)));
   return { status: 202, body: { memory: memoryOut(updated.memory) } };
-}
+});
 
-export const CONTROL_PLANE_HANDLERS: Record<string, { write: boolean; run: (ctx: OpContext) => Promise<OpResult> }> = {
+export const CONTROL_PLANE_HANDLERS: Record<string, { write: boolean; run: (ctx: OpContext) => Effect.Effect<OpResult, AwsError | DomainError> }> = {
   CreateMemory: { write: true, run: createMemory },
   GetMemory: { write: false, run: getMemory },
   ListMemories: { write: false, run: listMemories },
