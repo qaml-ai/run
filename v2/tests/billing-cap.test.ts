@@ -22,7 +22,7 @@ test("self-serve monthly cap in workerd", { timeout: 120_000 }, async t => {
     { cwd: root, env: { ...process.env, WRANGLER_LOG_PATH: join(dir, "logs"), XDG_CONFIG_HOME: dir }, stdio: "pipe" });
 
   const bindings = { TENANT_DO: "TenantDO", SIGNUP_GUARD_DO: "SignupGuardDO", LEGACY: "LegacyTenantDO", READ_ONLY: "ReadOnlyTenantDO" };
-  for (const name of ["issuers", "confirmation", "validation", "managed", "audit", "rollout"] satisfies BillingCase[]) {
+  for (const name of ["issuers", "recheck", "ownerSkew", "confirmation", "reset", "validation", "managed", "audit", "rollout"] satisfies BillingCase[]) {
     await t.test(name, () => {
       const config = `using Workerd = import "/workerd/workerd.capnp";
         const config :Workerd.Config = (services = [

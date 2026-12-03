@@ -1,7 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { createConsoleSessionCookie } from "../../shared/console-session.ts";
 import { SCAN_LOGIN_TTL_SECONDS } from "../../shared/scan-login.ts";
-import { actorLabel, billingError, billingPatch, capConfirmation, monthlyCapControl, type BillingActor } from "./billing-controls.ts";
+import { billingError, billingPatch, capConfirmation, monthlyCapControl, type BillingActor } from "./billing-controls.ts";
 import { decodeBillingCursor, readBillingActivity, validateBillingLimit } from "./billing-activity.ts";
 import { recordDailyUsage, readUsageDays, readUsageByAgent } from "./tenant-usage.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
@@ -2289,22 +2289,35 @@ export class TenantDO extends DurableObject<Env> {
   }
 
 
-  private verifyApiKeySync(
-    profile: TenantProfile,
-    keyHash: string,
-  ): { tenantId: string; keyId: string; scopes: string[] } | null {
+  private activeApiKeySync(keyHash: string) {
     const row = this.ctx.storage.sql
-      .exec<{ id: string; scopes_json: string; last_used_at: number | null }>(
-        `SELECT id, scopes_json, last_used_at FROM api_keys WHERE key_hash = ?1 LIMIT 1`,
+      .exec<{ id: string; prefix: string; scopes_json: string; last_used_at: number | null }>(
+        `SELECT id, prefix, scopes_json, last_used_at FROM api_keys WHERE key_hash = ?1 LIMIT 1`,
         keyHash,
       )
       .toArray()[0];
     if (!row) return null;
     // A valid key of an operator-suspended account is refused (403), never treated as unknown.
     assertNotManuallySuspended(this.ctx.storage.sql);
+    let scopes: string[] = [];
+    try {
+      const parsed: unknown = JSON.parse(row.scopes_json);
+      if (Array.isArray(parsed)) scopes = parsed.filter((s): s is string => typeof s === "string" && s.trim().length > 0);
+    } catch {
+      // Unreadable scopes fall back below, as verification always has.
+    }
+    // A key stored without usable scopes is a full-access key: the same rule for authentication and for the cap write.
+    return { id: row.id, prefix: row.prefix, lastUsedAt: row.last_used_at, scopes: scopes.length ? scopes : ["*"] };
+  }
 
+  private verifyApiKeySync(
+    profile: TenantProfile,
+    keyHash: string,
+  ): { tenantId: string; keyId: string; scopes: string[] } | null {
+    const row = this.activeApiKeySync(keyHash);
+    if (!row) return null;
     const now = Date.now();
-    const lastTouched = this.lastKeyTouchAt.get(row.id) ?? row.last_used_at ?? 0;
+    const lastTouched = this.lastKeyTouchAt.get(row.id) ?? row.lastUsedAt ?? 0;
     if (now - lastTouched >= 300_000) {
       this.lastKeyTouchAt.set(row.id, now);
       this.ctx.waitUntil(
@@ -2322,20 +2335,10 @@ export class TenantDO extends DurableObject<Env> {
       );
     }
 
-    let scopes = ["*"];
-    try {
-      const parsed: unknown = JSON.parse(row.scopes_json);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        const cleaned = parsed.filter((s): s is string => typeof s === "string" && s.trim().length > 0);
-        if (cleaned.length > 0) scopes = cleaned;
-      }
-    } catch {
-      scopes = ["*"];
-    }
     return {
       tenantId: profile.id,
       keyId: row.id,
-      scopes,
+      scopes: row.scopes,
     };
   }
 
@@ -2782,23 +2785,37 @@ export class TenantDO extends DurableObject<Env> {
     return { monthlyCapControl: monthlyCapControl(this.ctx.storage.sql, this.selfServeCap(this.requireProfile())) };
   }
 
+  async getBillingPageWithControls(input: { limit: number; cursor?: string }) {
+    const page = await this.getBillingPage(input);
+    try {
+      return { ...page, ...await this.getBillingControls() };
+    } catch (error) {
+      console.error(JSON.stringify({ event: "billing_controls_read_failed", tenantId: this.ctx.id?.name, message: String(error) }));
+      return page;
+    }
+  }
+
   // V2-L24. Recheck spend and record both the limit and its actor in the same transaction.
   async applyBillingPatch(body: unknown, actor: BillingActor) {
     return this.ctx.storage.transactionSync(() => {
-      const { monthlyCapUsd, confirm } = billingPatch(body);
-      const profile = this.requireProfile();
+      const profile = this.readProfileOrNull();
+      const key = profile && this.activeApiKeySync(actor.tokenHash);
+      if (!profile || !key) throw new ApiError(401, "unauthorized", "Invalid API key");
+      assertScope({ kind: "tenant", tenantId: profile.id, scopes: key.scopes }, "billing:write");
       if (!this.selfServeCap(profile)) throw billingError("cap_managed_by_camelrun");
+      const { monthlyCapUsd, confirm } = billingPatch(body);
       const previous = profile.monthlyCapUsd;
       if (monthlyCapUsd !== previous) {
-        const raise = monthlyCapUsd > (previous || Infinity);
+        // Funding treats a nonpositive stored cap as unlimited. Setting a finite cap then lowers it.
+        const raise = previous > 0 && monthlyCapUsd > previous;
         if (raise && actor.kind !== "console") throw billingError("console_required");
         const now = Date.now();
-        const preview = capConfirmation(this.fundingHeadroomSync(false, now), monthlyCapUsd, raise, profile.hardMonthlyCap, now);
+        const preview = capConfirmation(previous, monthlyCapUsd, raise, this.fundingSpendSync(now), now);
         if (preview && !confirm) return preview;
 
         this.ctx.storage.sql.exec("UPDATE tenant_profile SET monthly_cap_usd=?, limits_updated_at=? WHERE id=1", monthlyCapUsd, now);
         this.recordOpsAuditSync([{ action: "self_serve", field: "monthly_cap_usd", oldValue: previous, newValue: monthlyCapUsd }],
-          actorLabel(actor), null);
+          actor.kind === "console" ? "console" : `api_key:${key.prefix}`, null);
       }
       return { monthlyCapUsd, monthlyCapControl: monthlyCapControl(this.ctx.storage.sql, true) };
     });
@@ -7400,8 +7417,7 @@ export class TenantDO extends DurableObject<Env> {
     }
   }
 
-  private fundingHeadroomSync(operatorHint = false, now = Date.now()): FundingHeadroom {
-    const profile = this.requireProfile();
+  private fundingSpendSync(now: number) {
     const today = new Date(now).toISOString().slice(0, 10);
     const weekAgo = new Date(now - 7 * 86_400_000).toISOString().slice(0, 10);
     const spend = this.ctx.storage.sql.exec<{ today: number; week: number }>(
@@ -7409,6 +7425,11 @@ export class TenantDO extends DurableObject<Env> {
               COALESCE(SUM(CASE WHEN day >= ?2 AND day < ?1 THEN cost_usd END), 0) AS week
        FROM usage_daily WHERE day >= ?2`, today, weekAgo,
     ).one();
+    return { monthSpendUsd: this.getMonthSpendUsd(now), todaySpendUsd: Number(spend.today), trailingDailyUsd: Number(spend.week) / 7 };
+  }
+
+  private fundingHeadroomSync(operatorHint = false, now = Date.now()): FundingHeadroom {
+    const profile = this.requireProfile();
     return computeFundingHeadroom({
       tenantId: profile.id,
       billingMode: profile.billingMode,
@@ -7417,9 +7438,7 @@ export class TenantDO extends DurableObject<Env> {
       hardMonthlyCap: profile.hardMonthlyCap,
       balanceUsd: profile.balanceUsd,
       monthlyCapUsd: profile.monthlyCapUsd,
-      monthSpendUsd: this.getMonthSpendUsd(now),
-      todaySpendUsd: Number(spend.today),
-      trailingDailyUsd: Number(spend.week) / 7,
+      ...this.fundingSpendSync(now),
       now,
     });
   }

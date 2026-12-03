@@ -69,7 +69,8 @@ Standard error envelope:
     `grant`, `refund`. `?limit=` sets the page size (1–200, default 50). `nextCursor` is opaque: pass it back as
     `?cursor=` for the next page; `null` means there is no more. An entry recorded while you page lands on a new first
     page, so a cursor never repeats or skips one. A bad `limit` is `400 invalid_request`; an empty or altered
-    `cursor` is `400 invalid_cursor`. Hosted MCP `get_billing` takes the same `limit` and `cursor` and returns the same ledger page.
+    `cursor` is `400 invalid_cursor`. Hosted MCP `get_billing` takes the same `limit` and `cursor` and returns the
+    same ledger page. Only REST includes the optional `monthlyCapControl` field.
   - A `usage` entry charged to an agent has `agentId` and `agentKey`, the agent's key now (`null` once it is deleted):
     its model calls, workflow VMs, web searches, browser time, compaction, dreaming and voice calls, past entries
     included. When the response has `nextCursor` (a string or `null`), an entry without `agentId` has no agent on
@@ -87,14 +88,17 @@ Standard error envelope:
   When supplied, `confirm` must be a boolean. Unknown fields and invalid values return `400 invalid_request`.
   - Raising the cap requires the console sign-in key and `confirm: true`. Other billing keys receive
     `403 console_required` on a raise. Any `billing:write` key can lower the cap, including setting a cap on an
-    unlimited account. OAuth and agent tokens receive `403 forbidden`.
-  - A lower needs confirmation when it stops new runs now or leaves less than a day at the trailing seven-day rate.
+    unlimited account (a stored cap of zero or less). OAuth and agent tokens receive `403 forbidden`. The key must
+    still have write access when the change is applied. A key revoked before then receives `401 unauthorized`.
+  - A lower needs confirmation if spend has reached the proposed cap or is less than one cent below it. It also
+    needs confirmation if the trailing seven-day rate would reach the cap in less than a day and before the next
+    monthly reset at 00:00 UTC on the first. The projection uses unrounded days. `blocksInDays` is rounded to hundredths.
     `409 confirmation_required` includes `effect` beside `error`. Its `message` describes the change and
     `monthlyCap: { fromUsd, toUsd, direction, roomUsd, monthSpendUsd, blocksNow, blocksInDays, trailingDailyUsd, resetsAt }`
     gives the spend room and next monthly reset (ISO UTC). Send the same cap with `confirm: true` to apply it against
     current spend. Sending the current cap returns 200 without an audit entry.
-  - Above $10,000, PATCH returns `400 cap_above_self_serve_max`. Managed accounts receive `409 cap_managed_by_camelrun`.
-    Contact support@camelai.com for either change.
+  - Whole-dollar caps above $10,000 return `400 cap_above_self_serve_max`. Managed accounts receive
+    `409 cap_managed_by_camelrun` before the issuer lookup. Contact support@camelai.com for either change.
   - For up to a day after deploy, an older account object omits `monthlyCapControl` on GET and PATCH returns
     `503 billing_settings_unavailable`. PATCH also returns this error when it cannot verify the key's issuer.
 - `GET /v2/usage?days=30` (scope `billing:read`): `{ days: [{ day, model, kind, cost, platformCost, responses, input,

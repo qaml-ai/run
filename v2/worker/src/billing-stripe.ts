@@ -1,5 +1,5 @@
 import { authenticateRequest, assertTenantScope, parseRequestCredentials } from "./auth.ts";
-import { billingError, readBillingControls, type BillingActor } from "./billing-controls.ts";
+import { billingError, type BillingActor } from "./billing-controls.ts";
 import { isMissingRpcMethod } from "./tenant-rpc.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME, getTenantStub } from "./tenant-do.ts";
 import { ApiError, type AuthContext, type Env } from "./types.ts";
@@ -14,21 +14,22 @@ async function actorFor(env: Env, request: Request, auth: AuthContext): Promise<
   } catch {
     throw billingError("billing_settings_unavailable");
   }
-  if (issuedByConsole === true) return { kind: "console" };
-  if (issuedByConsole !== false) throw billingError("billing_settings_unavailable");
-  const keys = await getTenantStub(env, auth.tenantId).listApiKeys();
-  const key = keys.find(key => key.id === auth.keyId);
-  if (!key) throw new ApiError(401, "unauthorized", "Invalid API key");
-  return { kind: "api_key", keyPrefix: key.prefix };
+  if (typeof issuedByConsole !== "boolean") throw billingError("billing_settings_unavailable");
+  return { kind: issuedByConsole ? "console" : "api_key", tokenHash };
 }
 
 export async function patchBilling(env: Env, request: Request) {
   const auth = await authenticateRequest(env, request);
   assertTenantScope(auth, "billing:write", { disallowOAuth: true });
   const body = await request.json().catch(() => null);
-  await readBillingControls(env, auth.tenantId, false);
+  const tenant = getTenantStub(env, auth.tenantId);
+  const { monthlyCapControl } = await tenant.getBillingControls().catch(error => {
+    if (isMissingRpcMethod(error, "getBillingControls")) throw billingError("billing_settings_unavailable");
+    throw error;
+  });
+  if (!monthlyCapControl.selfServe) throw billingError("cap_managed_by_camelrun");
   const actor = await actorFor(env, request, auth);
-  const result = await getTenantStub(env, auth.tenantId).applyBillingPatch(body, actor).catch(error => {
+  const result = await tenant.applyBillingPatch(body, actor).catch(error => {
     if (isMissingRpcMethod(error, "applyBillingPatch")) throw billingError("billing_settings_unavailable");
     throw error;
   });
