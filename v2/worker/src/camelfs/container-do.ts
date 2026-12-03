@@ -54,6 +54,10 @@ const ENV_TENANT_STAGE_MIN_MS = 6 * 60_000;
 const ENV_BUILD_STALE_MS = 16 * 60_000;
 /** A failed build is retried on request (saving the agent) at most this often: sessions on a broken one must not rebuild it each time. */
 const ENV_RETRY_MIN_MS = 10 * 60_000;
+/** How often the build asks the daemon whether the install ended (a request to its own container, a few ms). */
+const ENV_STATUS_POLL_MS = 500;
+/** The longest one `environmentAwait` call holds; the caller asks again until its own deadline. */
+const ENV_AWAIT_MAX_MS = 60_000;
 /**
  * How long a starting container may take to run the readiness probe and answer `/healthz`, from the image or from an
  * environment's snapshot. On the pilot some starts took the platform 13-51 s (an environment snapshot on a host that
@@ -637,6 +641,8 @@ export class CamelfsContainerDO extends DurableObject<Env> {
   // ---- Environments: one holder per (account, environment) builds and keeps its snapshot ----
 
   private envBuilding = false;
+  /** Callers of `environmentAwait` waiting in this instance for the pending build to end (woken by `buildEnvironment`). */
+  private envWaiters = new Set<() => void>();
 
   private assertHolder(tenantId: string, envKey: string): void {
     const ns = this.env.CAMELFS_CONTAINER_DO;
@@ -699,6 +705,36 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       console.log(JSON.stringify({ event: "camelfs_env_build_queued", envKey: input.envKey, scope }));
     }
     return CamelfsContainerDO.envStatus(row);
+  }
+
+  /**
+   * `environmentEnsure`, then, while the build is pending, waits here until it ends (ready, failed or on to its next
+   * stage) or `waitMs` (at most ENV_AWAIT_MAX_MS) passes, and answers the state then. A command waiting for its
+   * environment boots its VM as soon as the snapshot is ready instead of on its next poll.
+   */
+  async environmentAwait(
+    input: Parameters<CamelfsContainerDO["environmentEnsure"]>[0],
+    waitMs: number,
+  ): Promise<SandboxEnvStatus & { snapshotId?: string }> {
+    const deadline = Date.now() + Math.min(Math.max(waitMs, 0), ENV_AWAIT_MAX_MS);
+    for (;;) {
+      const status = await this.environmentEnsure(input);
+      const left = deadline - Date.now();
+      if (status.state !== "pending" || left <= 0) return status;
+      await new Promise<void>((resolve) => {
+        const wake = () => {
+          clearTimeout(timer);
+          this.envWaiters.delete(wake);
+          resolve();
+        };
+        const timer = setTimeout(wake, left);
+        this.envWaiters.add(wake);
+      });
+    }
+  }
+
+  protected wakeEnvWaiters(): void {
+    for (const wake of [...this.envWaiters]) wake();
   }
 
   async environmentStatus(tenantId: string, envKey: string): Promise<(SandboxEnvStatus & { snapshotId?: string }) | null> {
@@ -771,6 +807,8 @@ export class CamelfsContainerDO extends DurableObject<Env> {
         updatedAt: Date.now(),
         buildMs: (current.buildMs && update.state !== undefined && current.systemBase ? current.buildMs : 0) + Date.now() - t0,
       } satisfies EnvHolderRow);
+      // Ready, failed, or on to the tenant stage: a waiting command looks again now.
+      if (update.state !== undefined || update.systemBase !== undefined) this.wakeEnvWaiters();
       return true;
     };
     const fail = (code: string, message: string, logTail?: string) =>
@@ -816,7 +854,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
           await fail("environment_build_timeout", `The environment build did not finish within ${Math.round((deadlineAt - t0) / 60_000)} minutes (at: ${status.step ?? "start"})`, status.logTail);
           return false;
         }
-        await new Promise((r) => setTimeout(r, 2_000));
+        await new Promise((r) => setTimeout(r, ENV_STATUS_POLL_MS));
         const res = await this.proxy("/env/status", "GET", undefined, 30_000);
         if (res.status !== 200) throw new Error(`/env/status answered ${res.status}`);
         status = JSON.parse(res.text) as typeof status;
