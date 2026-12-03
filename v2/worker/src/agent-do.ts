@@ -5231,10 +5231,13 @@ export class AgentDO extends DurableObject<Env> {
   private readDeletion(): AgentDeletionRecord | null {
     const sql = this.ctx.storage.sql;
     if (sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_deletion'").toArray().length === 0) return null;
+    // keep_repo came later: a marker written by older code has no such column (its keepRepo is unknown).
+    const hasKeepRepo = sql.exec<{ name: string }>("PRAGMA table_info(agent_deletion)").toArray().some((c) => c.name === "keep_repo");
     const row = sql.exec<{
       tenant_id: string; agent_id: string; agent_key: string | null; instance_id: string; state: string;
-      requested_at: number; wiped_at: number | null; completed_at: number | null;
-    }>("SELECT tenant_id, agent_id, agent_key, instance_id, state, requested_at, wiped_at, completed_at FROM agent_deletion WHERE id = 1").toArray()[0];
+      requested_at: number; wiped_at: number | null; completed_at: number | null; keep_repo?: number | null;
+    }>(`SELECT tenant_id, agent_id, agent_key, instance_id, state, requested_at, wiped_at, completed_at${hasKeepRepo ? ", keep_repo" : ""}
+        FROM agent_deletion WHERE id = 1`).toArray()[0];
     if (!row) return null;
     return {
       v: 1,
@@ -5246,6 +5249,7 @@ export class AgentDO extends DurableObject<Env> {
       requestedAt: row.requested_at,
       wipedAt: row.wiped_at,
       completedAt: row.completed_at,
+      ...(row.keep_repo !== undefined && row.keep_repo !== null ? { keepRepo: row.keep_repo === 1 } : {}),
     };
   }
 
@@ -5259,13 +5263,16 @@ export class AgentDO extends DurableObject<Env> {
       state TEXT NOT NULL,
       requested_at INTEGER NOT NULL,
       wiped_at INTEGER,
-      completed_at INTEGER
+      completed_at INTEGER,
+      keep_repo INTEGER
     )`);
+    const columns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(agent_deletion)").toArray();
+    if (!columns.some((c) => c.name === "keep_repo")) this.ctx.storage.sql.exec("ALTER TABLE agent_deletion ADD COLUMN keep_repo INTEGER");
     this.ctx.storage.sql.exec(
-      `INSERT OR REPLACE INTO agent_deletion (id, tenant_id, agent_id, agent_key, instance_id, state, requested_at, wiped_at, completed_at)
-       VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
+      `INSERT OR REPLACE INTO agent_deletion (id, tenant_id, agent_id, agent_key, instance_id, state, requested_at, wiped_at, completed_at, keep_repo)
+       VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
       record.tenantId, record.agentId, record.agentKey, record.instanceId, record.state, record.requestedAt,
-      record.wipedAt, record.completedAt,
+      record.wipedAt, record.completedAt, record.keepRepo === undefined ? null : record.keepRepo ? 1 : 0,
     );
   }
 
@@ -5280,7 +5287,7 @@ export class AgentDO extends DurableObject<Env> {
    * schedule is refused with `409 agent_deleting`, and active runs are cancelled. Idempotent: a second call returns
    * the first marker. The deletion Workflow does the rest.
    */
-  async beginDeletion(input: { v: 1; tenantId: string; agentId: string; instanceId: string; requestedAt: number }): Promise<AgentDeletionRecord> {
+  async beginDeletion(input: { v: 1; tenantId: string; agentId: string; instanceId: string; requestedAt: number; keepRepo?: boolean }): Promise<AgentDeletionRecord> {
     const existing = this.readDeletion();
     if (existing) {
       if (existing.tenantId !== input.tenantId) throw new ApiError(404, "not_found", "Agent not found");
@@ -5293,6 +5300,7 @@ export class AgentDO extends DurableObject<Env> {
     const record: AgentDeletionRecord = {
       v: 1, tenantId: cfg.tenantId, agentId: cfg.id, agentKey: cfg.key ?? null, instanceId: input.instanceId,
       state: "deleting", requestedAt: input.requestedAt, wipedAt: null, completedAt: null,
+      keepRepo: input.keepRepo === true,
     };
     this.writeDeletion(record);
     this.destroying = true;

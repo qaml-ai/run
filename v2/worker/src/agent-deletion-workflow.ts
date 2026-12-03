@@ -51,8 +51,9 @@ export class AgentDeletionWorkflow extends DurableWorkflow<Env, AgentDeletionPar
       }
       return { v: 1 as const };
     });
-    // After the index entry is gone: the repos provisioned for this agent that nothing else uses (tenant-do.ts).
-    await step.do("delete owned repos", this.retries.repos, async () => {
+    // After the index entry is gone: the repos provisioned for this agent that nothing else uses (tenant-do.ts), unless
+    // the caller kept them (`keepRepo`, fixed in the params when the deletion started).
+    if (!p.keepRepo) await step.do("delete owned repos", this.retries.repos, async () => {
       try {
         return await plain(getTenantStub(this.env, p.tenantId).deleteAgentOwnedRepos(p.agentId));
       } catch (error) {

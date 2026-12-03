@@ -93,12 +93,12 @@ test("agent deletion deletes the repo provisioned for it, and only that", { time
     assert.equal(res.status, 200, JSON.stringify(res.body));
     return res.body as { repoId: string; lineage: string };
   };
-  const deleteAgent = async (id: string) => {
-    const accepted = await api("DELETE", `/v2/agents/${id}`);
+  const deleteAgent = async (id: string, query = "", body?: unknown, accepted?: { status: number; body: Record<string, any> }) => {
+    accepted ??= await api("DELETE", `/v2/agents/${id}${query}`, body);
     assert.equal(accepted.status, 202, JSON.stringify(accepted.body));
     const end = Date.now() + 60_000;
     for (;;) {
-      const s = (await api("GET", accepted.body.statusUrl)).body;
+      const s: Record<string, any> = (await api("GET", accepted!.body.statusUrl)).body;
       if (s.status !== "deleting") {
         assert.equal(s.status, "deleted", JSON.stringify(s));
         return s;
@@ -140,6 +140,51 @@ test("agent deletion deletes the repo provisioned for it, and only that", { time
     // The other agent never owned it: deleting it keeps the repo too (only an owner's deletion removes a repo).
     await deleteAgent(d.id);
     assert.equal(await repoStatus(repo.repoId), 200);
+  });
+
+  await t.test("keepRepo (query, body or SDK) keeps the provisioned repo, and the choice is fixed for the deletion", async () => {
+    const f = await upsert("kept-by-query");
+    const repoF = await provision("kept-by-query");
+    // A step that fails a few times keeps the deletion under way long enough to try to change its choice.
+    await fixture(`fail?key=agent/${f.id}/deletionListVms&count=3`);
+    const started = await api("DELETE", `/v2/agents/${f.id}?keepRepo=true`);
+    assert.equal(started.status, 202, JSON.stringify(started.body));
+    assert.equal(started.body.keepRepo, true);
+    // The deletion keeps its choice: a repeated DELETE asking otherwise is refused, not silently joined.
+    const again = await api("DELETE", `/v2/agents/${f.id}`);
+    assert.equal(again.status, 409, JSON.stringify(again.body));
+    assert.equal(again.body.error.code, "deletion_keep_repo_conflict");
+    const done = await deleteAgent(f.id, "", undefined, started);
+    assert.equal(done.keepRepo, true);
+    assert.equal(await repoStatus(repoF.repoId), 200, "kept on request");
+    assert.ok(!deletedLineages.includes(repoF.lineage));
+    const attempts = await fixture<Record<string, number[]>>(`attempts?task=agent_deletion&id=delete-agent-${f.id}`);
+    assert.equal(attempts["delete owned repos"], undefined, "the step never ran");
+
+    const g = await upsert("kept-by-body");
+    const repoG = await provision("kept-by-body");
+    await deleteAgent(g.id, "", { keepRepo: true });
+    assert.equal(await repoStatus(repoG.repoId), 200);
+    const stays = await upsert("bad-keep-repo");
+    const bad = await api("DELETE", `/v2/agents/${stays.id}?keepRepo=maybe`);
+    assert.equal(bad.status, 400, JSON.stringify(bad.body));
+    const clash = await api("DELETE", `/v2/agents/${stays.id}?keepRepo=true`, { keepRepo: false });
+    assert.equal(clash.status, 400, JSON.stringify(clash.body));
+    assert.equal((await api("GET", `/v2/agents/${stays.id}`)).status, 200, "a refused DELETE starts nothing");
+
+    const camel = new CamelRun({ baseUrl: origin, fetch: fetcher, apiKey: owner.apiKey });
+    t.after(() => camel.close());
+    const h = await upsert("kept-by-sdk");
+    const repoH = await provision("kept-by-sdk");
+    const viaSdk = await camel.agents.delete(h.id, { keepRepo: true, wait: true });
+    assert.equal(viaSdk.status, "deleted");
+    assert.equal(viaSdk.keepRepo, true);
+    assert.equal(await repoStatus(repoH.repoId), 200);
+    // The default deletes it.
+    const i = await upsert("deleted-by-sdk");
+    const repoI = await provision("deleted-by-sdk");
+    assert.equal((await camel.agents.delete(i.id, { wait: true })).keepRepo, false);
+    assert.equal(await repoStatus(repoI.repoId), 404);
   });
 
   await t.test("version skew: a TenantDO without the step is waited for, then the repo is deleted", async () => {

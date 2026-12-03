@@ -496,13 +496,18 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   `durable_object` engine), does the rest, each step retried on
   its own: close the browser sessions, deliver every owed usage charge to the account (retried until all are
   delivered; no charge is dropped), stop each VM with its final checkpoint (a VM that keeps failing is reported in
-  `error`), wipe the agent's storage, remove it from the agent list, and delete the repo provisioned for it.
+  `error`), wipe the agent's storage, remove it from the agent list, and delete the repo provisioned for it (unless
+  `?keepRepo=true`, or a JSON body `{ "keepRepo": true }`; both given must agree, anything else is `400`).
   That repo is the one camelRun made when the agent first needed a workspace (`<key>-repo`; `GET /v2/repos` shows it
   with `ownerAgentId`). It is deleted with its lineage only when no other agent, definition or channel names it, and
   kept otherwise. A repo the caller supplied (`repoId` on the upsert, or one made with `POST /v2/repos`) is never
   deleted with an agent, nor is a repo provisioned before owned repos existed (2026-12): `scripts/orphan-agent-repos.mjs`
   lists those for an account, dry run only. While the account's object still runs code from before this step, the
-  deletion waits for it (retried once a minute for up to 26 hours) instead of skipping it. The answer is `202` with a `Location`
+  deletion waits for it (retried once a minute for up to 26 hours) instead of skipping it. `keepRepo` is fixed when
+  the deletion starts (kept in its params and on the agent's tombstone, so retries and restarts follow it) and the
+  status answers it as `keepRepo`; a repeated `DELETE` with the other choice while one is under way is
+  `409 deletion_keep_repo_conflict`. The SDK takes it as `agent.delete({ keepRepo: true })` and
+  `camel.agents.delete(idOrKey, { keepRepo: true })`. The answer is `202` with a `Location`
   header and
   ```json
   { "object": "agent_deletion", "agentId": "agt_...", "agentKey": "support", "status": "deleting",
