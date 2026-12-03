@@ -8,6 +8,9 @@
  * options are not implemented and throw, rather than being ignored.
  */
 import { DurableObject } from "cloudflare:workers";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import { DoSqlite } from "../worker/src/effect/do-sqlite.ts";
 
 const CHUNK_BYTES = 1 << 20;
 
@@ -21,40 +24,45 @@ type StoredMeta = {
   customMetadata: Record<string, string>;
 };
 
-type Row = {
-  key: string;
-  size: number;
-  etag: string;
-  version: string;
-  uploaded: number;
-  http_metadata: string;
-  custom_metadata: string;
-};
+const ObjectRow = Schema.Struct({
+  key: Schema.String,
+  size: Schema.Number,
+  etag: Schema.String,
+  version: Schema.String,
+  uploaded: Schema.Number,
+  http_metadata: Schema.String,
+  custom_metadata: Schema.String,
+});
+const decodeHttpMetadata = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)));
+const decodeCustomMetadata = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Record(Schema.String, Schema.String)));
 
-function rowMeta(row: Row): StoredMeta {
+function rowMeta(row: typeof ObjectRow.Type): StoredMeta {
   return {
     key: row.key,
     size: row.size,
     etag: row.etag,
     version: row.version,
     uploaded: row.uploaded,
-    httpMetadata: JSON.parse(row.http_metadata) as R2HTTPMetadata,
-    customMetadata: JSON.parse(row.custom_metadata) as Record<string, string>,
+    httpMetadata: decodeHttpMetadata(row.http_metadata) as R2HTTPMetadata,
+    customMetadata: decodeCustomMetadata(row.custom_metadata),
   };
 }
 
 export class R2ShimDO extends DurableObject<Record<string, unknown>> {
+  readonly #db;
+
   constructor(ctx: DurableObjectState, env: Record<string, unknown>) {
     super(ctx, env);
-    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS r2_objects(
+    this.#db = Effect.runSync(Effect.provide(DoSqlite, DoSqlite.fromStorage(ctx.storage)));
+    Effect.runSync(this.#db.exec(`CREATE TABLE IF NOT EXISTS r2_objects(
       key TEXT PRIMARY KEY, size INTEGER NOT NULL, etag TEXT NOT NULL, version TEXT NOT NULL,
-      uploaded INTEGER NOT NULL, http_metadata TEXT NOT NULL, custom_metadata TEXT NOT NULL)`);
-    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS r2_chunks(
-      key TEXT NOT NULL, idx INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(key, idx))`);
+      uploaded INTEGER NOT NULL, http_metadata TEXT NOT NULL, custom_metadata TEXT NOT NULL)`));
+    Effect.runSync(this.#db.exec(`CREATE TABLE IF NOT EXISTS r2_chunks(
+      key TEXT NOT NULL, idx INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY(key, idx))`));
   }
 
   head(key: string): StoredMeta | null {
-    const row = this.ctx.storage.sql.exec<Row>("SELECT * FROM r2_objects WHERE key = ?", key).toArray()[0];
+    const [row] = Effect.runSync(this.#db.queryDecoded(ObjectRow, "SELECT * FROM r2_objects WHERE key = ?", key));
     return row ? rowMeta(row) : null;
   }
 
@@ -62,13 +70,16 @@ export class R2ShimDO extends DurableObject<Record<string, unknown>> {
     const meta = this.head(key);
     if (!meta) return null;
     const out = new Uint8Array(meta.size);
-    let offset = 0;
-    for (const chunk of this.ctx.storage.sql.exec<{ data: ArrayBuffer }>(
-      "SELECT data FROM r2_chunks WHERE key = ? ORDER BY idx", key,
-    )) {
-      out.set(new Uint8Array(chunk.data), offset);
-      offset += chunk.data.byteLength;
-    }
+    const offset = Effect.runSync(this.#db.transactionSync((sql) => {
+      let offset = 0;
+      for (const chunk of sql.exec<{ data: ArrayBuffer }>(
+        "SELECT data FROM r2_chunks WHERE key = ? ORDER BY idx", key,
+      )) {
+        out.set(new Uint8Array(chunk.data), offset);
+        offset += chunk.data.byteLength;
+      }
+      return offset;
+    }));
     if (offset !== meta.size) throw new Error(`R2 shim object "${key}" is truncated (${offset}/${meta.size} bytes)`);
     return { meta, bytes: out.buffer };
   }
@@ -80,8 +91,7 @@ export class R2ShimDO extends DurableObject<Record<string, unknown>> {
       version: crypto.randomUUID().replaceAll("-", ""),
       uploaded: Date.now(),
     };
-    this.ctx.storage.transactionSync(() => {
-      const sql = this.ctx.storage.sql;
+    Effect.runSync(this.#db.transactionSync((sql) => {
       sql.exec("DELETE FROM r2_chunks WHERE key = ?", meta.key);
       for (let i = 0, idx = 0; i < bytes.byteLength || idx === 0; i += CHUNK_BYTES, idx++) {
         sql.exec("INSERT INTO r2_chunks(key, idx, data) VALUES(?, ?, ?)", meta.key, idx, bytes.slice(i, i + CHUNK_BYTES));
@@ -91,17 +101,17 @@ export class R2ShimDO extends DurableObject<Record<string, unknown>> {
         stored.key, stored.size, stored.etag, stored.version, stored.uploaded,
         JSON.stringify(stored.httpMetadata), JSON.stringify(stored.customMetadata),
       );
-    });
+    }));
     return stored;
   }
 
   delete(keys: string[]): void {
-    this.ctx.storage.transactionSync(() => {
+    Effect.runSync(this.#db.transactionSync((sql) => {
       for (const key of keys) {
-        this.ctx.storage.sql.exec("DELETE FROM r2_chunks WHERE key = ?", key);
-        this.ctx.storage.sql.exec("DELETE FROM r2_objects WHERE key = ?", key);
+        sql.exec("DELETE FROM r2_chunks WHERE key = ?", key);
+        sql.exec("DELETE FROM r2_objects WHERE key = ?", key);
       }
-    });
+    }));
   }
 
   list(opts: { prefix: string; cursor: string; limit: number; delimiter?: string }): {
@@ -110,16 +120,20 @@ export class R2ShimDO extends DurableObject<Record<string, unknown>> {
     truncated: boolean;
     cursor?: string;
   } {
+    return Effect.runSync(this.#list(opts));
+  }
+
+  readonly #list = Effect.fn("R2ShimDO.list")(function*(this: R2ShimDO, opts: Parameters<R2ShimDO["list"]>[0]) {
     const objects: StoredMeta[] = [];
     const prefixes = new Set<string>();
     let after = opts.cursor;
     let truncated = false;
     // The cursor is the last key returned; keys sort as SQLite TEXT (bytewise UTF-8), as R2 does.
     for (;;) {
-      const rows = this.ctx.storage.sql.exec<Row>(
+      const rows = yield* this.#db.queryDecoded(ObjectRow,
         "SELECT * FROM r2_objects WHERE key > ? AND substr(key, 1, ?) = ? ORDER BY key LIMIT ?",
         after, opts.prefix.length, opts.prefix, opts.limit + 1,
-      ).toArray();
+      );
       if (rows.length === 0) break;
       for (const row of rows) {
         if (objects.length + prefixes.size >= opts.limit) { truncated = true; break; }
@@ -132,7 +146,7 @@ export class R2ShimDO extends DurableObject<Record<string, unknown>> {
       if (truncated || rows.length <= opts.limit) break;
     }
     return { objects, delimitedPrefixes: [...prefixes], truncated, ...(truncated ? { cursor: after } : {}) };
-  }
+  });
 }
 
 function httpMetadataFrom(input: R2HTTPMetadata | Headers | undefined): R2HTTPMetadata {

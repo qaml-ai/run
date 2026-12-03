@@ -10,6 +10,11 @@
  *   and Durable Object gets those bindings from the shim. A runtime with real R2 (wrangler dev, celld, Cloudflare)
  *   keeps its own: the shim only fills names that are absent, and without `R2_SHIM` the env passes through unchanged.
  */
+import * as Config from "effect/Config";
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import { HttpBody, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import app, * as runtime from "../worker/src/index.ts";
 import type { Env, QueueMessagePayload } from "../worker/src/types.ts";
 import { R2ShimBucket, R2ShimDO } from "./r2-shim.ts";
@@ -18,6 +23,7 @@ import { registerDurableWorkflows } from "../worker/src/lib/durable-task.ts";
 type ShimEnv = Env & { R2_SHIM?: DurableObjectNamespace<R2ShimDO>; R2_SHIM_BUCKETS?: string };
 
 const patched = new WeakMap<object, Env>();
+const bucketMappings = Config.String("R2_SHIM_BUCKETS");
 
 export function withSelfHostShims<E extends object>(env: E): E {
   const source = env as unknown as ShimEnv;
@@ -25,7 +31,8 @@ export function withSelfHostShims<E extends object>(env: E): E {
   const cached = patched.get(env);
   if (cached) return cached as unknown as E;
   const out: Record<string, unknown> = { ...(env as Record<string, unknown>) };
-  for (const pair of source.R2_SHIM_BUCKETS.split(",").map((s) => s.trim()).filter(Boolean)) {
+  const mappings = Effect.runSync(bucketMappings.parse(ConfigProvider.fromUnknown({ R2_SHIM_BUCKETS: source.R2_SHIM_BUCKETS })));
+  for (const pair of mappings.split(",").map((s) => s.trim()).filter(Boolean)) {
     const [binding, bucket] = pair.split("=").map((s) => s.trim());
     if (!binding || !bucket) throw new Error(`R2_SHIM_BUCKETS entry "${pair}" must be BINDING=bucket`);
     if (out[binding]) continue;
@@ -91,9 +98,34 @@ registerDurableWorkflows({
   abuse_stop: AbuseStopWorkflow, abuse_unsuspend: AbuseUnsuspendWorkflow,
 });
 
+class SelfHostRequest extends Context.Service<SelfHostRequest, {
+  env: Env;
+  ctx: ExecutionContext;
+  nativeResponse?: Response;
+}>()("camelrun/SelfHostRequest") {}
+
+const forward = HttpRouter.middleware((next) => Effect.gen(function* () {
+  const { source } = yield* HttpServerRequest.HttpServerRequest;
+  if (!(source instanceof Request)) return yield* next;
+  const state = yield* SelfHostRequest;
+  const response = yield* Effect.promise(async () => app.fetch(source, state.env, state.ctx));
+  if (response.status === 101 || response.headers.has("set-cookie")) {
+    // Preserve workerd WebSockets and Set-Cookie fields across the proxy boundary.
+    state.nativeResponse = response;
+    return HttpServerResponse.empty();
+  }
+  const converted = HttpServerResponse.fromWeb(response);
+  return response.body
+    ? HttpServerResponse.setBodyKeepHeaders(converted, HttpBody.raw(response.body))
+    : converted;
+}), { global: true });
+const { handler } = HttpRouter.toWebHandler(forward, { disableLogger: true });
+
 export default {
-  fetch(request: Request, env: Env, ctx: ExecutionContext) {
-    return app.fetch(request, withSelfHostShims(env), ctx);
+  async fetch(request: Request, env: Env, ctx: ExecutionContext) {
+    const state: SelfHostRequest["Service"] = { env: withSelfHostShims(env), ctx };
+    const response = await handler(request, Context.make(SelfHostRequest, state));
+    return state.nativeResponse ?? response;
   },
   queue(batch: MessageBatch<QueueMessagePayload>, env: Env, ctx: ExecutionContext) {
     return app.queue(batch, withSelfHostShims(env), ctx);
