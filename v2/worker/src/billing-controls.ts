@@ -1,9 +1,7 @@
-import { capChangeEffect, fmtUsd, nextMonthStartUtc, type FundingHeadroom } from "./funding-guard.ts";
-import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
-import { ApiError, type Env } from "./types.ts";
+import { CAP_AT_SPEND_EPSILON_USD, CAP_CONFIRM_DAYS, fmtUsd, nextMonthStartUtc } from "./funding-guard.ts";
+import { ApiError } from "./types.ts";
 
-export type BillingActor = { kind: "console" } | { kind: "api_key"; keyPrefix: string };
-export const actorLabel = (actor: BillingActor) => actor.kind === "console" ? "console" : `api_key:${actor.keyPrefix}`;
+export type BillingActor = { kind: "console" | "api_key"; tokenHash: string };
 
 const minUsd = 1;
 const maxUsd = 10000;
@@ -32,7 +30,7 @@ export function billingPatch(value: unknown) {
   }
   const { monthlyCapUsd, confirm } = body;
   if (monthlyCapUsd === undefined) invalid("Send `monthlyCapUsd`.");
-  if (typeof monthlyCapUsd !== "number" || !Number.isSafeInteger(monthlyCapUsd) || monthlyCapUsd < minUsd) {
+  if (typeof monthlyCapUsd !== "number" || !Number.isInteger(monthlyCapUsd) || monthlyCapUsd < minUsd) {
     invalid("`monthlyCapUsd` must be whole dollars from $1 to $10,000.");
   }
   if (monthlyCapUsd > maxUsd) throw billingError("cap_above_self_serve_max");
@@ -51,46 +49,40 @@ function lastChange(row?: CapAudit) {
   return { at, by: "support" as const };
 }
 
+export const latestCapChangeSql = "SELECT at, actor, action FROM ops_audit WHERE field='monthly_cap_usd' ORDER BY id DESC LIMIT 1";
+
 export function monthlyCapControl(sql: SqlStorage, selfServe: boolean) {
-  const audit = sql.exec<CapAudit>(
-    "SELECT at, actor, action FROM ops_audit WHERE field='monthly_cap_usd' ORDER BY id DESC LIMIT 1",
-  ).toArray()[0];
+  sql.exec("CREATE INDEX IF NOT EXISTS idx_ops_audit_monthly_cap ON ops_audit(id) WHERE field='monthly_cap_usd'");
+  const audit = sql.exec<CapAudit>(latestCapChangeSql).toArray()[0];
   return { selfServe, minUsd, maxUsd, lastChange: lastChange(audit) };
 }
 
-export async function readBillingControls(env: Env, tenantId: string, optional: boolean) {
-  try {
-    return await getTenantStub(env, tenantId).getBillingControls();
-  } catch (error) {
-    const missing = isMissingRpcMethod(error, "getBillingControls");
-    if (!optional) {
-      if (missing) throw billingError("billing_settings_unavailable");
-      throw error;
-    }
-    if (!missing) console.error(JSON.stringify({ event: "billing_controls_read_failed", tenantId, message: String(error) }));
-  }
-}
-
-export function capConfirmation(current: FundingHeadroom, toUsd: number, raise: boolean, hardMonthlyCap: boolean, now: number) {
-  const { blocksNow, blocksInDays, requiresConfirmation, monthSpendUsd, trailingDailyUsd } =
-    capChangeEffect(current, { monthlyCapUsd: toUsd }, false, hardMonthlyCap, now);
-  if (!raise && !requiresConfirmation && !blocksNow) return;
+export function capConfirmation(
+  fromUsd: number, toUsd: number, raise: boolean, spend: { monthSpendUsd: number; trailingDailyUsd: number }, now: number,
+) {
+  // Keep the funding preview's display precision and its within-a-cent definition of at-cap.
+  const monthSpendUsd = Number(spend.monthSpendUsd.toFixed(6));
+  const trailingDailyUsd = Number(Math.max(0, spend.trailingDailyUsd).toFixed(6));
   const roomUsd = Math.max(0, toUsd - monthSpendUsd);
+  const blocksNow = roomUsd < CAP_AT_SPEND_EPSILON_USD;
+  const blocksInDays = blocksNow ? 0 : trailingDailyUsd > 0 ? Number((roomUsd / trailingDailyUsd).toFixed(2)) : null;
   const date = nextMonthStartUtc(now);
+  const daysToCap = spend.trailingDailyUsd > 0 ? (toUsd - spend.monthSpendUsd) / spend.trailingDailyUsd : Infinity;
+  const blocksSoon = daysToCap < CAP_CONFIRM_DAYS && now + daysToCap * 86_400_000 < Date.parse(date);
+  if (!raise && !blocksNow && !blocksSoon) return;
   const parts: string[] = [];
   if (raise) parts.push(`A ${fmtUsd(toUsd)} monthly cap lets your agents spend ${fmtUsd(roomUsd)} more this month.`);
   if (blocksNow) {
     parts.push(`You've spent ${fmtUsd(monthSpendUsd)} this month, so a ${fmtUsd(toUsd)} monthly cap stops new runs now, until 00:00 UTC on ${date}.`);
-  } else if (requiresConfirmation) {
-    // blocksInDays is already rounded to hundredths of a day. Round only once for the hourly estimate.
-    const hours = Math.round(24 * roomUsd / trailingDailyUsd);
+  } else if (blocksSoon) {
+    const hours = Math.round(24 * daysToCap);
     const when = hours < 1 ? "in less than an hour" : hours === 1 ? "in about an hour" : `in about ${hours} hours`;
     parts.push(`At your recent rate of ${fmtUsd(trailingDailyUsd)} a day, a ${fmtUsd(toUsd)} monthly cap is reached ${when}. New runs then stop until 00:00 UTC on ${date}.`);
   }
   const message = parts.join(" ");
   return {
     error: { code: "confirmation_required", message: `${message} Send confirm: true to apply it.` },
-    effect: { message, monthlyCap: { fromUsd: current.monthlyCapUsd, toUsd, direction: raise ? "raise" : "lower",
+    effect: { message, monthlyCap: { fromUsd, toUsd, direction: raise ? "raise" : "lower",
       roomUsd, monthSpendUsd, blocksNow, blocksInDays, trailingDailyUsd, resetsAt: new Date(date).toISOString() } },
   };
 }

@@ -1,5 +1,4 @@
 import { Buffer } from "node:buffer";
-import { readBillingControls } from "./billing-controls.ts";
 import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 import { ApiError, type Env } from "./types.ts";
 
@@ -137,15 +136,25 @@ export async function readBillingView(env: Env, tenantId: string, input: { limit
   validateBillingLimit(input.limit);
   decodeBillingCursor(input.cursor);
   const tenant = getTenantStub(env, tenantId);
-  const page = tenant.getBillingPage(input).catch(async error => {
-    if (!isMissingRpcMethod(error, "getBillingPage")) throw error;
+  async function readPage() {
+    if (includeControls) {
+      try {
+        return await tenant.getBillingPageWithControls(input);
+      } catch (error) {
+        if (!isMissingRpcMethod(error, "getBillingPageWithControls")) throw error;
+      }
+    }
+    try {
+      return await tenant.getBillingPage(input);
+    } catch (error) {
+      if (!isMissingRpcMethod(error, "getBillingPage")) throw error;
+    }
     if (input.cursor !== undefined) {
       throw new ApiError(503, "billing_paging_unavailable", "Paging billing activity isn't available on this account yet. Try again later today.");
     }
     const legacy = await tenant.getBillingSummary();
     return { ...legacy, recent: legacy.recent.slice(0, input.limit) };
-  });
-  const [summary, infra, controls] = await Promise.all([page, tenant.getInfraCredit(),
-    includeControls ? readBillingControls(env, tenantId, true) : undefined]);
-  return { ...summary, ...(infra ? { infraCreditUsd: infra.remainingUsd } : {}), ...controls };
+  }
+  const [summary, infra] = await Promise.all([readPage(), tenant.getInfraCredit()]);
+  return { ...summary, ...(infra ? { infraCreditUsd: infra.remainingUsd } : {}) };
 }

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { DurableObject } from "cloudflare:workers";
 import app, { TenantDO as BaseTenantDO } from "../../worker/src/index.ts";
+import { latestCapChangeSql } from "../../worker/src/billing-controls.ts";
 import { openSecret, sha256Hex, vaultSecret } from "../../worker/src/crypto.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME } from "../../worker/src/tenant-do.ts";
 import type { Env } from "../../worker/src/types.ts";
@@ -11,23 +12,45 @@ Date.now = () => Date.UTC(2026, 11, 2, 12);
 type FixtureEnv = Env & { BILLING_CASE: BillingCase; LEGACY: DurableObjectNamespace; READ_ONLY: DurableObjectNamespace };
 type Reply = { status: number; body: Record<string, any> };
 
+function withTenant(env: FixtureEnv, id: string, replacement: unknown): Env {
+  return { ...env, TENANT_DO: {
+    idFromName: (name: string) => name, get: (name: string) => name === id ? replacement : env.TENANT_DO.getByName(name),
+  } } as unknown as Env;
+}
+
+const skewOwner = "__console_session_key__:owner-skew";
+
 export class TenantDO extends BaseTenantDO {
+  constructor(ctx: DurableObjectState, env: FixtureEnv) {
+    // The directory resolves the owner through its own binding, in a separate RPC from the Worker.
+    super(ctx, env.BILLING_CASE === "ownerSkew" && ctx.id.name === CONSOLE_ACCOUNTS_DO_NAME
+      ? withTenant(env, skewOwner, env.LEGACY.getByName(skewOwner)) : env);
+  }
+  setTime(now: number) { Date.now = () => now; }
   capWrites() {
     return this.ctx.storage.sql.exec<{ writes: number; updatedAt: number | null }>(
       "SELECT total_changes() AS writes, limits_updated_at AS updatedAt FROM tenant_profile WHERE id=1",
     ).one();
   }
-  failNextAuditInsert() {
+  failNextSql(fragment: string) {
     const sql = this.ctx.storage.sql;
     const exec = sql.exec.bind(sql);
     sql.exec = <T extends Record<string, SqlStorageValue>>(query: string, ...params: SqlStorageValue[]) => {
-      if (query.includes("INSERT INTO ops_audit")) {
+      if (query.includes(fragment)) {
         sql.exec = exec;
-        throw new Error("fixture audit unavailable");
+        throw new Error("fixture SQL failure");
       }
       return exec<T>(query, ...params);
     };
   }
+  hasSchemaObject(name: string) {
+    return this.ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name=?", name).toArray().length > 0;
+  }
+  capAuditPlan() {
+    return this.ctx.storage.sql.exec<{ detail: string }>(`EXPLAIN QUERY PLAN ${latestCapChangeSql}`).toArray().map(row => row.detail);
+  }
+  restrictKey(id: string) { this.ctx.storage.sql.exec(`UPDATE api_keys SET scopes_json='["billing:read"]' WHERE id=?`, id); }
+  storeNegativeCap() { this.ctx.storage.sql.exec("UPDATE tenant_profile SET monthly_cap_usd=-1 WHERE id=1"); }
   renameKey(id: string, name: string) { this.ctx.storage.sql.exec("UPDATE api_keys SET name=? WHERE id=?", name, id); }
   forgetOwnedKey() { this.ctx.storage.kv.delete("console_session_key"); }
   addUsage(day: string, usd: number) {
@@ -43,6 +66,7 @@ export class LegacyTenantDO extends DurableObject {
 
 export class ReadOnlyTenantDO extends LegacyTenantDO {
   getBillingControls() { return { monthlyCapControl: { selfServe: true, minUsd: 1, maxUsd: 10000, lastChange: null } }; }
+  getBillingPage() { return { recent: [{ id: "paged" }], nextCursor: null }; }
 }
 
 function expect(reply: Reply, status: number) {
@@ -59,6 +83,7 @@ function error(reply: Reply, status: number, code: string, message?: string) {
 
 function fixture(env: FixtureEnv, ctx: ExecutionContext) {
   const stub = (id: string) => env.TENANT_DO.getByName(id) as unknown as DurableObjectStub<TenantDO>;
+  const mixed = (id: string, replacement: unknown) => withTenant(env, id, replacement);
   const route = async (path: string, method: string, token: string, body?: unknown, bindings: Env = env): Promise<Reply> => {
     const response = await app.fetch(new Request("https://billing.test/v2/" + path, {
       method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
@@ -68,13 +93,14 @@ function fixture(env: FixtureEnv, ctx: ExecutionContext) {
   };
   const account = async (id: string = crypto.randomUUID()) => {
     const owner = stub("__console_session_key__:" + id);
-    const token = await openSecret(await owner.ensureConsoleSessionKey(id, "cap fixture", {}), vaultSecret(env));
+    const sealed = await owner.ensureConsoleSessionKey(id, "cap fixture", {});
+    const token = await openSecret(sealed, vaultSecret(env));
     const patch = (body: unknown, key = token, bindings: Env = env) => route("billing", "PATCH", key, body, bindings);
     const get = async () => expect(await route("billing", "GET", token), 200);
     const mint = async (name: string, scopes = ["billing:write"]) => expect(await route("tokens", "POST", token, { name, scopes }), 201);
-    return { id, stub: stub(id), token, get, patch, mint };
+    return { id, stub: stub(id), token, sealed, get, patch, mint };
   };
-  return { env, ctx, stub, route, account };
+  return { env, ctx, stub, mixed, route, account };
 }
 
 type Fixture = ReturnType<typeof fixture>;
@@ -115,6 +141,47 @@ const cases = {
     expect(await route("billing", "PATCH", apiKey, raise), 200);
   },
 
+  async recheck({ account, mixed }: Fixture) {
+    const a = await account();
+    // Change the tenant after HTTP authentication, preflight and issuer lookup, immediately before the real write RPC.
+    const beforeWrite = (change: () => Promise<unknown>) => mixed(a.id, {
+      verifyApiKey: (hash: string) => a.stub.verifyApiKey(hash),
+      getBillingControls: () => a.stub.getBillingControls(),
+      async applyBillingPatch(...args: Parameters<BaseTenantDO["applyBillingPatch"]>) {
+        await change();
+        return a.stub.applyBillingPatch(...args);
+      },
+    });
+    const key = await a.mint("integration");
+    const lower = { monthlyCapUsd: 90 };
+    error(await a.patch(lower, key.token, beforeWrite(() => a.stub.restrictKey(key.id))), 403, "forbidden",
+      "Missing required scope: billing:write");
+    const revoked = await a.mint("revoked");
+    error(await a.patch(lower, revoked.token, beforeWrite(() => a.stub.deleteApiKey(revoked.id))), 401, "unauthorized", "Invalid API key");
+    error(await a.patch(lower, a.token, beforeWrite(() => a.stub.suspendAbuse("fixture"))), 403, "tenant_suspended");
+    await a.stub.unsuspendAbuse();
+    error(await a.patch(lower, a.token, beforeWrite(() => a.stub.updateTenantLimits({ billingMode: "internal" }))),
+      409, "cap_managed_by_camelrun");
+    await a.stub.updateTenantLimits({ billingMode: "prepaid" });
+    const consoleKey = await a.stub.verifyApiKey(await sha256Hex(a.token));
+    error(await a.patch({ monthlyCapUsd: 1100, confirm: true }, a.token, beforeWrite(() => a.stub.deleteApiKey(consoleKey!.keyId))),
+      401, "unauthorized", "Invalid API key");
+    assert.equal((await a.stub.getBillingPage({ limit: 1 })).monthlyCapUsd, 1000);
+    assert.deepEqual((await a.stub.listOpsAudit()).map(row => row.field), ["billing_mode", "billing_mode"]);
+  },
+
+  async ownerSkew({ account, stub }: Fixture) {
+    const a = await account("owner-skew");
+    const directory = stub(CONSOLE_ACCOUNTS_DO_NAME);
+    await directory.linkConsoleAccountToTenant({ tenantId: a.id, identityKeys: [], sealedConsoleKey: a.sealed });
+    const api = await a.mint("integration");
+    error(await a.patch({ monthlyCapUsd: 50 }, api.token), 503, "billing_settings_unavailable", unavailable);
+    assert.equal((await a.get()).monthlyCapUsd, 1000);
+    assert.deepEqual(await a.stub.listOpsAudit(), []);
+    expect(await a.patch({ monthlyCapUsd: 1100, confirm: true }), 200);
+    assert.equal((await a.get()).monthlyCapControl.lastChange.by, "console");
+  },
+
   async confirmation({ account }: Fixture) {
     const a = await account();
     await a.stub.addUsage("2026-11-30", 67.20);
@@ -140,6 +207,32 @@ const cases = {
     expect(await a.patch({ monthlyCapUsd: 100 }, key), 200);
     expect(await a.patch({ monthlyCapUsd: 20, confirm: true }, key), 200);
     assert.equal((await a.get()).monthlyCapUsd, 20);
+
+    const edge = await account();
+    await edge.stub.addUsage("2026-11-30", 70); // $10/day
+    await edge.stub.addUsage("2026-12-02", 0.04);
+    const rounded = error(await edge.patch({ monthlyCapUsd: 10 }), 409, "confirmation_required");
+    assert.equal(rounded.effect.monthlyCap.blocksInDays, 1); // 0.996 days rounds to one.
+    expect(await edge.patch({ monthlyCapUsd: 11 }), 200);
+    const epsilon = await account();
+    await epsilon.stub.addUsage("2026-12-02", 9.995);
+    assert.equal(error(await epsilon.patch({ monthlyCapUsd: 10 }), 409, "confirmation_required").effect.monthlyCap.blocksNow, true);
+  },
+
+  async reset({ account }: Fixture) {
+    const a = await account();
+    await a.stub.setTime(Date.UTC(2026, 11, 31, 23, 59));
+    await a.stub.addUsage("2026-12-30", 315); // $45/day, or $0.03125 in the minute left.
+    await a.stub.addUsage("2026-12-31", 0.96875);
+    expect(await a.patch({ monthlyCapUsd: 317 }), 200); // Crosses after reset.
+    expect(await a.patch({ monthlyCapUsd: 316 }), 200); // Crosses exactly at reset.
+    const raise = error(await a.patch({ monthlyCapUsd: 317 }), 409, "confirmation_required");
+    assert.equal(raise.effect.message, "A $317.00 monthly cap lets your agents spend $1.03 more this month.");
+    await a.stub.addUsage("2026-12-01", 0.015625);
+    await a.stub.updateTenantLimits({ monthlyCapUsd: 400 });
+    const lower = error(await a.patch({ monthlyCapUsd: 316 }), 409, "confirmation_required");
+    assert.equal(lower.effect.monthlyCap.blocksNow, false);
+    assert.match(lower.effect.message, /New runs then stop until 00:00 UTC on 2027-01-01/);
   },
 
   async validation({ account }: Fixture) {
@@ -153,24 +246,31 @@ const cases = {
       error(await a.patch(body), 400, "invalid_request", "`PATCH /v2/billing` takes only `monthlyCapUsd` and `confirm`.");
     }
     error(await a.patch({ monthlyCapUsd: 100, confirm: 1 }), 400, "invalid_request", "`confirm` must be true or false.");
-    error(await a.patch({ monthlyCapUsd: 10001 }), 400, "cap_above_self_serve_max",
-      "Monthly caps above $10,000 are set by camelRun support: email support@camelai.com.");
+    for (const monthlyCapUsd of [10001, 10000000000000000]) {
+      error(await a.patch({ monthlyCapUsd }), 400, "cap_above_self_serve_max",
+        "Monthly caps above $10,000 are set by camelRun support: email support@camelai.com.");
+    }
     assert.deepEqual(await a.stub.listOpsAudit(), []);
     await a.stub.updateTenantLimits({ monthlyCapUsd: 0 });
     const key = (await a.mint("funding")).token;
     expect(await a.patch({ monthlyCapUsd: 10000 }, key), 200);
     expect(await a.patch({ monthlyCapUsd: 1 }, key), 200);
+    await a.stub.storeNegativeCap();
+    expect(await a.patch({ monthlyCapUsd: 100 }, key), 200);
   },
 
-  async managed({ account }: Fixture) {
+  async managed({ account, mixed }: Fixture) {
     for (const id of ["internal", "reserve"]) {
       const a = await account(id);
       if (id === "internal") await a.stub.updateTenantLimits({ billingMode: "internal" });
       const before = await a.get();
       assert.deepEqual(before.monthlyCapControl, { ...initialControl, selfServe: false });
       const audit = await a.stub.listOpsAudit();
-      error(await a.patch({ monthlyCapUsd: 100, confirm: true }), 409, "cap_managed_by_camelrun",
+      let issuerCalls = 0;
+      const bindings = mixed(CONSOLE_ACCOUNTS_DO_NAME, { isConsoleSessionToken() { issuerCalls++; throw new Error("issuer unavailable"); } });
+      error(await a.patch({ monthlyCapUsd: 100, confirm: true }, a.token, bindings), 409, "cap_managed_by_camelrun",
         "camelRun manages this account's billing. To change the monthly cap, email support@camelai.com.");
+      assert.equal(issuerCalls, 0);
       assert.deepEqual(await a.get(), before);
       assert.deepEqual(await a.stub.listOpsAudit(), audit);
     }
@@ -181,7 +281,9 @@ const cases = {
     await a.stub.addCredits({ refId: "grant:cap", amountUsd: 3, kind: "grant" });
     const page = await a.stub.getBillingPage({ limit: 50 });
     const infra = await a.stub.getInfraCredit();
+    assert.equal(await a.stub.hasSchemaObject("idx_ops_audit_monthly_cap"), false);
     assert.deepEqual(await a.get(), { ...page, ...(infra && { infraCreditUsd: infra.remainingUsd }), monthlyCapControl: initialControl });
+    assert.match((await a.stub.capAuditPlan()).join("\n"), /USING INDEX idx_ops_audit_monthly_cap/);
 
     const api = await a.mint("integration");
     for (const [from, to, token, actor, by] of [
@@ -211,7 +313,7 @@ const cases = {
     assert.deepEqual(before.monthlyCapControl.lastChange, { at: operator.at, by: "support" });
 
     const rows = await a.stub.listOpsAudit();
-    await a.stub.failNextAuditInsert();
+    await a.stub.failNextSql("INSERT INTO ops_audit");
     error(await a.patch({ monthlyCapUsd: 60 }, api.token), 500, "internal_error");
     assert.deepEqual(await a.get(), before);
     assert.deepEqual(await a.stub.listOpsAudit(), rows);
@@ -221,30 +323,43 @@ const cases = {
     const [change, ...old] = await a.stub.listOpsAudit();
     assert.equal(change.newValue, "60");
     assert.deepEqual(old, rows);
+
+    const fresh = await account();
+    const original = await fresh.get();
+    assert.equal(await fresh.stub.hasSchemaObject("abuse_state"), false);
+    await fresh.stub.failNextSql("INSERT INTO ops_audit");
+    error(await fresh.patch({ monthlyCapUsd: 10 }), 500, "internal_error");
+    assert.equal((await fresh.stub.getAbuseStatus()).suspended, false);
+    assert.deepEqual(await fresh.get(), original);
+    assert.deepEqual(await fresh.stub.listOpsAudit(), []);
   },
 
-  async rollout({ env, account, stub, route }: Fixture) {
+  async rollout({ env, account, stub, mixed, route }: Fixture) {
     const a = await account("skew");
     const key = (await a.mint("funding")).token;
-    const mixed = (id: string, replacement: unknown) => ({ ...env, TENANT_DO: {
-      idFromName: (name: string) => name, get: (name: string) => name === id ? replacement : stub(name),
-    } }) as unknown as Env;
     const legacy = env.LEGACY.getByName("skew");
     const old = mixed(a.id, legacy);
     assert.deepEqual(expect(await route("billing", "GET", a.token, undefined, old), 200),
       { balanceUsd: 42, infraCreditUsd: 5, recent: [{ id: "entry" }] });
     error(await a.patch({ monthlyCapUsd: 90 }, a.token, old), 503, "billing_settings_unavailable", unavailable);
-    error(await a.patch({ monthlyCapUsd: 90 }, a.token, mixed(a.id, env.READ_ONLY.getByName(a.id))),
+    const readOnly = mixed(a.id, env.READ_ONLY.getByName(a.id));
+    assert.deepEqual(expect(await route("billing", "GET", a.token, undefined, readOnly), 200),
+      { recent: [{ id: "paged" }], nextCursor: null, infraCreditUsd: 5 });
+    error(await a.patch({ monthlyCapUsd: 90 }, a.token, readOnly),
       503, "billing_settings_unavailable", unavailable);
 
     const before = await a.get();
     const outage = () => { throw new Error("fixture outage"); };
-    const brokenRead = new Proxy(stub(a.id), { get(target, prop) {
-      return prop === "getBillingControls" ? outage : Reflect.get(target, prop, target);
-    } });
+    const calls: string[] = [];
+    const observed = mixed(a.id, new Proxy(stub(a.id), { get(target, prop) {
+      calls.push(String(prop));
+      return Reflect.get(target, prop, target);
+    } }));
     const { monthlyCapControl, ...page } = before;
     assert.deepEqual(monthlyCapControl, initialControl);
-    assert.deepEqual(expect(await route("billing", "GET", a.token, undefined, mixed(a.id, brokenRead)), 200), page);
+    await a.stub.failNextSql(latestCapChangeSql);
+    assert.deepEqual(expect(await route("billing", "GET", a.token, undefined, observed), 200), page);
+    assert.deepEqual(calls.filter(name => name.startsWith("getBilling")), ["getBillingPageWithControls"]);
 
     for (const directory of [legacy, { isConsoleSessionToken: outage }]) {
       const bindings = mixed(CONSOLE_ACCOUNTS_DO_NAME, directory);
