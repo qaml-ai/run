@@ -10,7 +10,8 @@
  */
 import * as Effect from "effect/Effect";
 import { ServiceUnavailableError, toApiError } from "../effect/errors.ts";
-import { isDenylist, sandboxNetworkKey, type NetworkPolicy } from "./network-policy.ts";
+import { vmEgressKey, type EgressSecretBinding } from "./egress-secrets.ts";
+import { isDenylist, type NetworkPolicy } from "./network-policy.ts";
 import { isRestricted, workspaceAccessKey, type WorkspaceAccess } from "./workspace-access.ts";
 
 /**
@@ -46,7 +47,7 @@ export function requiredSandboxPolicyVersion(
 }
 
 export interface SandboxPolicyKeys {
-  /** `sandboxNetworkKey` ("" unrestricted). */
+  /** `vmEgressKey`: the network policy's key and any bound vault variables ("" unrestricted, none). */
   networkKey: string;
   /** `workspaceAccessKey` ("" writable). */
   accessKey: string;
@@ -67,9 +68,11 @@ export function sandboxPolicyKeys(
   access: WorkspaceAccess | null | undefined,
   envKey?: string | null,
   sizeKey?: string | null,
+  /** A VM's bound vault environment variables: part of its egress key (`vmEgressKey`). */
+  egressSecrets?: readonly EgressSecretBinding[] | null,
 ): SandboxPolicyKeys {
   return {
-    networkKey: sandboxNetworkKey(network),
+    networkKey: vmEgressKey(network, egressSecrets),
     accessKey: workspaceAccessKey(access ?? {}),
     ...(envKey ? { envKey } : {}),
     ...(sizeKey ? { sizeKey } : {}),

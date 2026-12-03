@@ -199,10 +199,10 @@ await client.beta.vaults.credentials.create(vault.id, {
 const session = await client.beta.sessions.create({ agent: agent.id, environment_id: env.id, vault_ids: [vault.id] });
 ```
 
-camelRun stores `static_bearer` credentials only. `mcp_oauth` credentials are refused (camelRun does not run the OAuth
-refresh flow): store the current access token as `static_bearer` and rotate it. `environment_variable` credentials are
-refused too (no egress proxy substitutes secrets in camelRun's sandbox). For an imported session, you can instead put
-each token on the server it belongs to:
+camelRun stores `static_bearer`, `mcp_oauth` (refreshed by camelRun) and `environment_variable` credentials. An
+`environment_variable` credential works as at Anthropic: the sandbox sees only a placeholder in `secret_name`, and
+camelRun's egress gateway puts the secret in its place on HTTPS requests to the credential's `allowed_hosts`, in the
+parts `injection_location` enables. For an imported session, you can instead put each token on the server it belongs to:
 
 ```sh
 curl -X PUT https://run.camelai.com/v2/agents/cma_$SESSION_ID -H "authorization: Bearer $CAMELRUN_API_KEY" \
@@ -273,7 +273,7 @@ changes.
 - **`packages` are not installed.** An environment with any is refused with `400`; install them from bash in the
   session. `networking: limited` is enforced, as on Anthropic: the sandbox, `web_fetch` and `web_search` reach only
   `allowed_hosts` (plus the package registries with `allow_package_managers`), and everything else is blocked.
-- **Vaults hold `static_bearer` credentials only.** `mcp_oauth` and `environment_variable` credentials are a `400`.
+- **Vaults hold `static_bearer`, `mcp_oauth` and `environment_variable` credentials.**
 - **No prebuilt skills, deployments or self-hosted
   environments.** These answer with a clear `400`. Use camelRun repos, skills and `delegate` instead.
 - **Multiagent: the subagents roster only.** `multiagent` runs its roster on camelRun's `delegate` builtin, with

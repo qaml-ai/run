@@ -150,7 +150,7 @@ jobs:
         run: |
           XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=v2/.wrangler/logs \
             node --experimental-strip-types --disable-warning=ExperimentalWarning \
-            --test --test-shard=${{ matrix.shard }}/4 --test-concurrency=1 --test-timeout=180000 v2/tests/*.test.ts
+            --test --test-shard=${{ matrix.shard }}/4 --test-concurrency=1 --test-timeout=180000 --test-force-exit v2/tests/*.test.ts
 
   ci:
     name: CI success

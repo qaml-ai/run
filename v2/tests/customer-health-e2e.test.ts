@@ -115,14 +115,22 @@ test("customer health counts a real account's runs, failed tool calls and errors
   const [h] = report.accounts;
   assert.equal(h!.account.tenant, customer.tenantId);
   assert.equal(h!.account.kind, "self_serve");
-  assert.deepEqual(h!.runs, { total: 3, completed: 2, failed: 1, cancelled: 0, open: 0, completion_rate: 0.6667 });
+  assert.deepEqual(h!.runs, { total: 3, completed: 2, failed: 1, cancelled: 0, open: 0, completion_rate: 0.6667, failure_rate: 0.3333, cancelled_rate: 0 });
   assert.deepEqual(h!.failed_by_code, [{ code: failedCode, runs: 1 }]);
   assert.deepEqual(h!.tools, [{ name: "no_such_tool", calls: 1, failed: 1 }]);
   assert.equal(h!.tool_failures, 1);
   assert.deepEqual(h!.ended_after_tool_failure, { runs: 1, failed: 0 });
   assert.deepEqual(h!.first_runs.map((r) => r.status), ["completed", "completed", "failed"]);
   assert.equal(h!.active_days, 1);
-  assert.deepEqual(h!.agents, { listed: 2, with_runs: 2, truncated: false });
+  assert.deepEqual(h!.agents, { listed: 2, with_runs: 2, read: 2, ever_succeeded: 1, truncated: false }, "the keyless agent never succeeded");
+  // Runs per model: the mock agent's two and the keyless agent's failed one.
+  assert.equal(h!.models.reduce((n, m) => n + m.runs, 0), 3);
+  const keylessModel = h!.models.find((m) => m.model.includes("gpt-5"));
+  assert.deepEqual(keylessModel && { runs: keylessModel.runs, failed: keylessModel.failed }, { runs: 1, failed: 1 }, JSON.stringify(h!.models));
+  assert.equal(h!.models.filter((m) => m.failed > 0).length, 1);
+  // The runs used the account's own API key (named "default"), not the console's session key.
+  assert.equal(h!.first_api_run?.credential, "api_key");
+  assert.equal(h!.activity, null, "a 7-day window");
   assert.ok(h!.first_run_at && h!.last_run_at);
   assert.deepEqual(h!.attention.reasons, ["first_runs_failed", "failed_runs", "tool_failures"]);
 

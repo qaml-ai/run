@@ -893,6 +893,7 @@ export class PiAgentEngine {
       tmpEntries: this.tmpEntries,
       ensureRepo: () => this.host.ensureAgentRepository(),
       getNetwork: () => this.host.getConfig().network,
+      getEgressSecrets: () => this.host.getConfig().egressSecrets,
       // Read per call: a config change takes effect at the next command (the VM is replaced, never reused).
       getWorkspaceAccess: () => this.host.getConfig().workspace,
       resolveEnvironment: () => this.resolveSandboxEnvironment(ENVIRONMENT_COMMAND_WAIT_MS),
@@ -934,6 +935,13 @@ export class PiAgentEngine {
         opts?.onStandaloneSettlement?.(pending);
       },
       onVmExecStart: (timeoutS) => this.renewConcurrencySlotForCommand(timeoutS),
+      onVmWait: ({ environmentWaitMs, bootMs }) => {
+        const tracker = this.getOrRehydrateActiveTracker();
+        if (!tracker) return;
+        if (environmentWaitMs > 0) tracker.usage.environmentWaitMs = (tracker.usage.environmentWaitMs ?? 0) + environmentWaitMs;
+        if (bootMs > 0) tracker.usage.vmBootMs = (tracker.usage.vmBootMs ?? 0) + bootMs;
+        this.persistTrackerProgress(tracker);
+      },
     });
   }
 
@@ -4058,6 +4066,10 @@ export class PiAgentEngine {
     const approved = body?.approved ?? true;
     if (body?.message !== undefined && (typeof body.message !== "string" || body.message.length > 4_000)) {
       throw new ApiError(400, "invalid_request", "`message` must be a string of at most 4000 characters");
+    }
+    // `message` is the reason for a decline; the model sees it with the denial. Refused, not dropped, elsewhere.
+    if (body?.message !== undefined && approved) {
+      throw new ApiError(400, "invalid_request", "`message` is a reason for a decline: send it with `approved: false`");
     }
     // The answer lives in the parked task's record (a SQLite cell holds 2 MB): bound it like a parked tool result.
     const answerBytes = body?.answer === undefined ? 0 : (JSON.stringify(body.answer)?.length ?? 0);

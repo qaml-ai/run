@@ -14,7 +14,7 @@ type blobTransportFunc func(*http.Request) (*http.Response, error)
 func (f blobTransportFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 func TestBlobFetcherUsesFixedHostWithoutCredentials(t *testing.T) {
-	hash := strings.Repeat("a", 64)
+	hash := objectHash([]byte("owned blob"))
 	calls := 0
 	client := &http.Client{Transport: blobTransportFunc(func(r *http.Request) (*http.Response, error) {
 		calls++
@@ -62,5 +62,36 @@ func TestDaemonBlobClientDoesNotFollowRedirects(t *testing.T) {
 	_, err := (&httpBlobFetcher{client: daemon.httpCli}).FetchBlob(context.Background(), strings.Repeat("b", 64))
 	if err == nil || calls != 1 {
 		t.Fatalf("blob client followed redirect: calls=%d error=%v", calls, err)
+	}
+}
+
+// Bytes that do not hash to the blob's address are fetched again and never served (the platform's interception
+// once delivered a right-sized body with a region out of order).
+func TestBlobFetcherVerifiesContentHash(t *testing.T) {
+	good := []byte("the workspace file's real bytes")
+	hash := objectHash(good)
+	bodies := []string{"the workspace file's REAL bytes", string(good)}
+	calls := 0
+	client := &http.Client{Transport: blobTransportFunc(func(r *http.Request) (*http.Response, error) {
+		body := bodies[min(calls, len(bodies)-1)]
+		calls++
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}, nil
+	})}
+	before := blobHashMismatches.Load()
+	got, err := (&httpBlobFetcher{client: client}).FetchBlob(context.Background(), hash)
+	if err != nil || string(got) != string(good) || calls != 2 {
+		t.Fatalf("corrupted blob not refetched: calls=%d got=%q err=%v", calls, got, err)
+	}
+	if n := blobHashMismatches.Load() - before; n != 1 {
+		t.Fatalf("mismatches counted %d, want 1", n)
+	}
+
+	calls = 0
+	bodies = []string{"never the right bytes"}
+	if got, err := (&httpBlobFetcher{client: client}).FetchBlob(context.Background(), hash); err == nil || got != nil || calls != blobFetchAttempts {
+		t.Fatalf("corrupted blob served: calls=%d got=%q err=%v", calls, got, err)
+	}
+	if n := blobHashMismatches.Load() - before; n != 1+int64(blobFetchAttempts) {
+		t.Fatalf("mismatches counted %d, want %d", n, 1+blobFetchAttempts)
 	}
 }

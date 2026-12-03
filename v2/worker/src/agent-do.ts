@@ -76,13 +76,17 @@ import {
   WebhookRetryableError,
   webhookSubscribes,
 } from "./webhooks.ts";
-import { executeAgentWorkflow, type WorkflowExecutionSummary } from "./workflows.ts";
+import { executeAgentWorkflow, type WorkflowExecutionSummary, type WorkflowRecord } from "./workflows.ts";
+
+/** A stored workflow record (`workflow_runs.record_json`) stays well under the 2 MB DO SQLite row limit. */
+const WORKFLOW_RECORD_MAX_CHARS = 1_000_000;
 import { AGENT_DELETION_VERSION, type AgentDeletionRecord } from "./agent-deletion-record.ts";
 import { startAgentDeletion } from "./agent-deletion.ts";
 import { hasWorkspacePolicy, isRestricted, normalizeWorkspaceAccess, workspaceAccessKey } from "./lib/workspace-access.ts";
 import { assertEnvironmentNetwork } from "./lib/sandbox-env.ts";
 import { SANDBOX_POLICY_VERSION } from "./lib/sandbox-policy.ts";
 import { WEB_TOOLS_POLICY_VERSION } from "./lib/web-tool-policy.ts";
+import { normalizeEgressSecrets } from "./lib/egress-secrets.ts";
 import { reconcileMemoryMounts, type MemoryMountsState } from "./compat/anthropic/memory.ts";
 import { recordCriticalSignal } from "./critical-signal.ts";
 import { headerSealState, needsHeaderSealing, openConfigHeaders, sealConfigHeaders } from "./lib/tool-header-seal.ts";
@@ -216,6 +220,8 @@ export class AgentDO extends DurableObject<Env> {
   private importingHistory = false;
   private inputResumeWork: Promise<RunRecord> | null = null;
   private readonly auxiliaryWork = new Set<Promise<unknown>>();
+  /** Workflows executing in this isolate. A `running` row not in here was cut off by a restart. */
+  private readonly activeWorkflows = new Set<string>();
   /** Set for good once a deletion begins: the marker is persisted (`agent_deletion`), so it survives eviction. */
   private destroying = AgentDO.deletionMarked(this.ctx.storage.sql);
   private storageGeneration = 0;
@@ -460,6 +466,15 @@ export class AgentDO extends DurableObject<Env> {
         status TEXT NOT NULL,
         result_json TEXT
       );
+      CREATE TABLE IF NOT EXISTS workflow_runs (
+        id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        status TEXT NOT NULL,
+        record_json TEXT NOT NULL,
+        started_at INTEGER NOT NULL,
+        ended_at INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_workflow_runs_scope ON workflow_runs(scope, status);
       CREATE TABLE IF NOT EXISTS step_cache (
         scope TEXT NOT NULL,
         step_key TEXT NOT NULL,
@@ -3270,7 +3285,9 @@ export class AgentDO extends DurableObject<Env> {
   // ---- Native Durable Object RPC Methods ----
 
   async initAgent(
-    incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "instanceType">> & {
+    incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "instanceType" | "egressSecrets">> & {
+      /** The facades' vault environment variables (`lib/egress-secrets.ts`); `null` removes them. */
+      egressSecrets?: AgentConfig["egressSecrets"] | null;
       /** `null` returns to the bare image. */
       sandbox?: AgentConfig["sandbox"] | null;
       /** `null` returns to the deployment's default instance type. */
@@ -3406,6 +3423,10 @@ export class AgentDO extends DurableObject<Env> {
         // change applies at the agent's next command: a VM at the old size is synced and replaced, not resized.
         const instanceType = incoming.instanceType !== undefined ? incoming.instanceType : existing?.instanceType;
         return instanceType ? { instanceType } : {};
+      })(),
+      ...(() => {
+        const secrets = incoming.egressSecrets !== undefined ? normalizeEgressSecrets(incoming.egressSecrets) : existing?.egressSecrets;
+        return secrets?.length ? { egressSecrets: secrets } : {};
       })(),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
@@ -3894,6 +3915,8 @@ export class AgentDO extends DurableObject<Env> {
       ...(cfg.builtinTools ? { builtinTools: cfg.builtinTools } : {}),
       ...(cfg.network ? { network: cfg.network } : {}),
       ...(cfg.webTools ? { webTools: cfg.webTools } : {}),
+      // Vault environment variables: names, placeholders and credential ids only (never a secret).
+      ...(cfg.egressSecrets?.length ? { egressSecrets: cfg.egressSecrets } : {}),
       skills: cfg.skills ?? [],
       queue: cfg.queue,
       repoId: cfg.repoId,
@@ -4411,6 +4434,12 @@ export class AgentDO extends DurableObject<Env> {
     endedAfterToolFailure: { runs: number; failed: number };
     costUsd: number;
     activeDays: string[];
+    /** Runs started per UTC day in the window. */
+    runsByDay: Record<string, number>;
+    /** Runs, failed runs and cost per model in the window (the model billed, else the agent's, default resolved). */
+    models: Record<string, { runs: number; failed: number; costUsd: number }>;
+    /** Any run of this agent ever completed. */
+    everCompleted: boolean;
     firstRunAt: number | null;
     lastRunAt: number | null;
     first: OpsHealthRun[];
@@ -4458,6 +4487,29 @@ export class AgentDO extends DurableObject<Env> {
       `SELECT DISTINCT strftime('%Y-%m-%d', started_at / 1000, 'unixepoch') AS day FROM runs
        WHERE batched_into IS NULL AND started_at >= ?1 ORDER BY day LIMIT 400`, since,
     ).toArray().map((row) => row.day);
+    const runsByDay: Record<string, number> = {};
+    for (const row of sql.exec<{ day: string; n: number }>(
+      `SELECT strftime('%Y-%m-%d', started_at / 1000, 'unixepoch') AS day, COUNT(*) AS n FROM runs
+       WHERE batched_into IS NULL AND started_at >= ?1 GROUP BY day ORDER BY day LIMIT 400`, since,
+    )) runsByDay[row.day] = Number(row.n);
+    const models: Record<string, { runs: number; failed: number; costUsd: number }> = {};
+    const agentModel = !requestsDefaultModel(cfg.model) ? cfg.model : null;
+    for (const row of sql.exec<{ model: string | null; runs: number; failed: number; cost: number | null }>(
+      `SELECT billing_model AS model, COUNT(*) AS runs, SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+              SUM(COALESCE(json_extract(usage_json, '$.costUsd'), 0)) AS cost
+       FROM runs WHERE batched_into IS NULL AND started_at >= ?1 GROUP BY billing_model`, since,
+    )) {
+      const known = !requestsDefaultModel(row.model) ? row.model! : agentModel;
+      const name = known ? concreteModelId(known, this.env) : "camelrun/default";
+      const entry = models[name] ?? { runs: 0, failed: 0, costUsd: 0 };
+      entry.runs += Number(row.runs);
+      entry.failed += Number(row.failed ?? 0);
+      entry.costUsd += Number(row.cost ?? 0);
+      models[name] = entry;
+    }
+    const everCompleted = sql.exec<{ n: number }>(
+      "SELECT COUNT(*) AS n FROM (SELECT 1 FROM runs WHERE batched_into IS NULL AND status = 'completed' LIMIT 1)",
+    ).one().n > 0;
     const sequence = (order: "ASC" | "DESC", from: number) => sql.exec<{ id: string; started_at: number; status: string; code: string | null; last_tool_failed: number }>(
       `SELECT id, started_at, status, json_extract(error_json, '$.code') AS code,
               CASE WHEN json_array_length(tool_calls_json) > 0 AND NOT json_extract(tool_calls_json, '$[#-1].ok') THEN 1 ELSE 0 END AS last_tool_failed
@@ -4473,6 +4525,9 @@ export class AgentDO extends DurableObject<Env> {
       endedAfterToolFailure: { runs: Number(after.runs), failed: Number(after.failed) },
       costUsd: Number(totals.cost ?? 0),
       activeDays,
+      runsByDay,
+      models,
+      everCompleted,
       firstRunAt: firstEver.first_at === null ? null : Number(firstEver.first_at),
       lastRunAt: totals.last_at === null ? null : Number(totals.last_at),
       first: sequence("ASC", 0),
@@ -4875,12 +4930,111 @@ export class AgentDO extends DurableObject<Env> {
     return { deleted: true };
   }
 
+  /**
+   * `POST /v2/agents/:id/workflows`. With `wait: false` the workflow starts in the background and the answer is its
+   * `running` record, read later with `getWorkflow`; a `running` workflow under the same `idempotencyKey` is returned
+   * instead of starting a second one. Otherwise (the default) the call answers when the script ends.
+   */
   async runWorkflow(body: {
     code: string;
     idempotencyKey?: string;
     wait?: boolean;
-  }): Promise<WorkflowExecutionSummary> {
-    return this.executeWorkflowInternal(body, false);
+  }): Promise<WorkflowRecord> {
+    if (body.wait !== undefined && typeof body.wait !== "boolean") {
+      throw new ApiError(400, "invalid_request", "`wait` must be a boolean");
+    }
+    if (body.wait !== false) {
+      return this.executeWorkflowInternal(body, false);
+    }
+    this.ensureSql();
+    const key = typeof body.idempotencyKey === "string" ? body.idempotencyKey.trim() : "";
+    if (key) {
+      const running = this.ctx.storage.sql
+        .exec<{ id: string }>(
+          `SELECT id FROM workflow_runs WHERE scope = ?1 AND status = 'running' ORDER BY started_at DESC LIMIT 1`,
+          `wf:${key}`,
+        )
+        .toArray()[0];
+      if (running) {
+        const existing = this.readWorkflowRecord(running.id);
+        if (existing?.status === "running") return existing;
+      }
+    }
+    let started: WorkflowRecord | undefined;
+    const done = this.executeWorkflowInternal(body, false, (record) => {
+      started = record;
+    });
+    // Failures are recorded on the workflow's row; nothing waits on this promise.
+    done.catch(() => {});
+    if (!started) {
+      // executeWorkflowInternal records the row synchronously before its first await, or throws before it.
+      await done;
+      throw new ApiError(500, "workflow_not_started", "The workflow did not record a start");
+    }
+    return started;
+  }
+
+  /** `GET /v2/agents/:id/workflows/:workflowId`: a workflow's record, `running` until its script ends. */
+  async getWorkflow(workflowId: string): Promise<WorkflowRecord> {
+    this.ensureSql();
+    const record = this.readWorkflowRecord(workflowId);
+    if (!record) throw new ApiError(404, "workflow_not_found", "No workflow with that id on this agent");
+    return record;
+  }
+
+  private readWorkflowRecord(workflowId: string): WorkflowRecord | null {
+    const row = this.ctx.storage.sql
+      .exec<{ status: string; record_json: string }>(
+        `SELECT status, record_json FROM workflow_runs WHERE id = ?1`,
+        workflowId,
+      )
+      .toArray()[0];
+    if (!row) return null;
+    const record = JSON.parse(row.record_json) as WorkflowRecord;
+    if (row.status === "running" && !this.activeWorkflows.has(workflowId)) {
+      // The object restarted while the script ran (a deploy or an eviction): the script is gone. Say so.
+      const interrupted: WorkflowRecord = {
+        ...record,
+        status: "failed",
+        endedAt: Date.now(),
+        error: {
+          code: "workflow_interrupted",
+          message: "The agent restarted while this workflow ran; run it again (with the same idempotencyKey, finished steps replay from the cache)",
+        },
+      };
+      this.writeWorkflowRecord(interrupted);
+      return interrupted;
+    }
+    return record;
+  }
+
+  private writeWorkflowRecord(record: WorkflowRecord): void {
+    let json = JSON.stringify(record);
+    if (json.length > WORKFLOW_RECORD_MAX_CHARS) {
+      // A DO SQLite row holds at most 2 MB. Keep the record and say what was left out.
+      json = JSON.stringify({
+        ...record,
+        result: null,
+        output: null,
+        logs: [],
+        status: "failed",
+        error: {
+          code: "workflow_result_too_large",
+          message: `The workflow's result and logs are ${json.length} characters as JSON; a stored workflow record holds at most ${WORKFLOW_RECORD_MAX_CHARS}. Run it with wait: true to receive the result in the response.`,
+        },
+      } satisfies WorkflowRecord);
+    }
+    this.ctx.storage.sql.exec(
+      `INSERT INTO workflow_runs (id, scope, status, record_json, started_at, ended_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+       ON CONFLICT(id) DO UPDATE SET status = excluded.status, record_json = excluded.record_json, ended_at = excluded.ended_at`,
+      record.workflowId,
+      record.scope,
+      record.status,
+      json,
+      record.startedAt,
+      record.endedAt,
+    );
   }
 
   private async executeWorkflowInternal(
@@ -4890,7 +5044,8 @@ export class AgentDO extends DurableObject<Env> {
       wait?: boolean;
     },
     insideActiveRun: boolean,
-  ): Promise<WorkflowExecutionSummary> {
+    onStarted?: (record: WorkflowRecord) => void,
+  ): Promise<WorkflowRecord> {
     if (this.destroying) {
       throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
     }
@@ -4904,6 +5059,45 @@ export class AgentDO extends DurableObject<Env> {
       ? `wf:${body.idempotencyKey.trim()}`
       : `wf:${workflowId}`;
     const engine = this.ensurePiEngine();
+    const startedAt = Date.now();
+    const runningRecord: WorkflowRecord = {
+      workflowId,
+      scope,
+      status: "running",
+      result: null,
+      output: null,
+      logs: [],
+      stepsExecuted: 0,
+      cachedSteps: 0,
+      error: null,
+      startedAt,
+      endedAt: null,
+    };
+    this.activeWorkflows.add(workflowId);
+    this.writeWorkflowRecord(runningRecord);
+    onStarted?.(runningRecord);
+
+    const settle = (summary: WorkflowExecutionSummary): WorkflowRecord => {
+      const record: WorkflowRecord = { ...summary, startedAt, endedAt: Date.now() };
+      this.activeWorkflows.delete(workflowId);
+      if (!this.destroying) this.writeWorkflowRecord(record);
+      return record;
+    };
+    const fail = (err: unknown): never => {
+      this.activeWorkflows.delete(workflowId);
+      if (!this.destroying) {
+        this.writeWorkflowRecord({
+          ...runningRecord,
+          status: "failed",
+          endedAt: Date.now(),
+          error: {
+            code: err instanceof ApiError ? err.code : "workflow_failed",
+            message: err instanceof Error ? err.message : String(err),
+          },
+        });
+      }
+      throw err;
+    };
 
     return this.trackAuxiliaryWork(() => executeAgentWorkflow(
       workflowId,
@@ -4963,7 +5157,7 @@ export class AgentDO extends DurableObject<Env> {
         env: this.env,
         instanceName: `${cfg.id}:wf:${workflowId}`,
       },
-    ));
+    ).then(settle, fail));
   }
 
   async triggerDream(): Promise<{

@@ -27,6 +27,10 @@ const agent = await client.agents.upsert("user-123", { instructions, model, tool
   (`DELETE /v2/agents/:key`).
 - **Upsert creates the agent** if there's none. Otherwise it applies the
   configuration you pass, and the history carries over.
+- **Create only**: with the header `If-None-Match: *` the `PUT` fails with
+  `412 agent_exists` when the key is taken, and changes nothing. Use it when
+  a new name must not replace an agent made meanwhile
+  (`{ createOnly: true }` in the TypeScript SDK, `create_only=True` in Python).
 - **The response** is `{ id, key, agentToken, repoId, branch, model, created }`.
 - **The agent token** (`agt_tok_…`) lets its holder run that one agent, read
   it, and answer its inputs. It can't delete it or change its configuration.

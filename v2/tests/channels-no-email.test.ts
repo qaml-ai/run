@@ -97,6 +97,7 @@ test("without email config, Telegram, Slack and http work and email is refused e
       assert.match(error.message, /CHANNEL_EMAIL send_email binding/);
     }
     const listed = await json(await request("/v2/channels", "GET", undefined, auth));
+    assert.equal(listed.emailDomain, null);
     assert.equal(listed.channels.length, 0, "nothing half-made is left behind");
   });
 

@@ -33,7 +33,7 @@ jobs=(
 add_shards() {
   local s
   for (( s = 1; s <= $1; s++ )); do
-    jobs+=("v2-test-$s|.|--setup '(cd v2 && $camelfsd)'|XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=v2/.wrangler/logs $strip --test --test-shard=$s/$1 --test-concurrency=1 --test-timeout=180000 v2/tests/*.test.ts")
+    jobs+=("v2-test-$s|.|--setup '(cd v2 && $camelfsd)'|XDG_CONFIG_HOME=/tmp/xdg WRANGLER_LOG_PATH=v2/.wrangler/logs $strip --test --test-shard=$s/$1 --test-concurrency=1 --test-timeout=180000 --test-force-exit v2/tests/*.test.ts")
   done
 }
 

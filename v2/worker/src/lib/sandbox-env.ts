@@ -336,6 +336,24 @@ export interface SandboxEnvStatus {
   /** ready: the snapshot's size, and how long the build took. */
   snapshotBytes?: number;
   buildMs?: number;
+  /** Where the build's time went, one entry per stage that ended (ready, failed, or on to the next stage). */
+  buildPhases?: SandboxEnvBuildPhase[];
+}
+
+/**
+ * One build stage's timeline, in ms: `single` (one container), or `system` (apt) then `tenant` (the other packages and
+ * setup, from the system stage's snapshot). `queueMs` from the stage being due to it starting; `containerStartMs` the
+ * build container's cold start; `installMs` the install as the sandbox timed it; `statusWaitMs` how much later the
+ * builder saw it end; `snapshotMs` the snapshot; `totalMs` the stage's wall time.
+ */
+export interface SandboxEnvBuildPhase {
+  stage: "single" | "system" | "tenant";
+  queueMs: number;
+  containerStartMs?: number;
+  installMs?: number;
+  statusWaitMs?: number;
+  snapshotMs?: number;
+  totalMs?: number;
 }
 
 /**

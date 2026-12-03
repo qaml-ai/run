@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { AutoTopUp, AUTO_TOP_UP_JOB, type AutoTopUpAction, type AutoTopUpAuth } from "./auto-top-up.ts";
 import { createConsoleSessionCookie } from "../../shared/console-session.ts";
 import { SCAN_LOGIN_TTL_SECONDS } from "../../shared/scan-login.ts";
 import { billingError, billingPatch, capConfirmation, monthlyCapControl } from "./billing-controls.ts";
@@ -42,9 +43,13 @@ import {
 } from "./skills.ts";
 import {
   ApiError,
+  CONSOLE_SESSION_KEY_NAME,
+  SCAN_LOGIN_SESSION_KEY_NAME,
   accountSettingsPatch,
   extractApiError,
+  isConsoleSignInKeyName,
   normalizeCompactOnIdleConfig,
+  type AccountSettingsPatch,
   type AgentUpsertInput,
   type AuthContext,
   type ChannelWebhookSettings,
@@ -52,6 +57,7 @@ import {
   type DeclaredModelSpec,
   type ProviderApiStyle,
   type ProviderCredentials,
+  type SetupState,
 } from "./types.ts";
 
 export interface TenantProfile {
@@ -102,6 +108,12 @@ export interface ApiKeyView {
   lastUsedAt: number | null;
 }
 
+interface VerifiedApiKey {
+  auth: { tenantId: string; keyId: string; scopes: string[] };
+  isConsoleSignInKey: boolean;
+  isLegacyConsoleKeyCandidate: boolean;
+}
+
 export interface AgentIndexEntry {
   id: string;
   tenantId: string;
@@ -115,6 +127,46 @@ export interface AgentIndexEntry {
   definition: string | null;
   createdAt: number;
   updatedAt: number;
+}
+
+interface PrepareAgentParams {
+  credKind: "tenant" | "agent" | "admin";
+  tokenHash?: string;
+  agentIdFromToken?: string;
+  key: string;
+  input: AgentUpsertInput;
+  defaultModel: string;
+  candidateAgentId: string;
+  candidateTokenHash: string;
+  candidateSealedToken: string;
+  preacquireRunId?: string;
+  /**
+   * A compat document written in the same transaction as the index row (a Managed Agents session), with the
+   * resolved agent id at `agentIdField`. Refused (409) unless the agent is new.
+   */
+  compatPut?: { namespace: string; id: string; parent?: string | null; doc: Record<string, unknown>; agentIdField: string };
+}
+
+interface PreparedAgent {
+  tenantId: string;
+  balanceUsd: number;
+  billing?: PlatformBilling;
+  created: boolean;
+  agentId: string;
+  canReceiveAgentToken: boolean;
+  sealedToken?: string;
+  effectiveModel?: string;
+  followsDefault?: true;
+  defaultModel?: string;
+  model: string;
+  keyScope: string | null;
+  repoId: string | null;
+  lineage: string | null;
+  branch: string;
+  definitionSlug: string | null;
+  definitionConfig: AgentUpsertInput | null;
+  slotAcquired: boolean;
+  prefetchedProvider?: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null };
 }
 
 interface AgentListEntry {
@@ -195,7 +247,34 @@ export interface WebhookDelivery {
 
 export interface WebhookDeliveryResult extends WebhookDelivery {
   webhookId: string;
+  url?: string;
 }
+
+export type WebhookPatch = Partial<Pick<WebhookView, "url" | "events" | "enabled">>;
+
+type WebhookViewRow = {
+  id: string;
+  url: string;
+  events_json: string;
+  enabled: number;
+  created_at: number;
+  last_delivery_json: string | null;
+  last_success_at: number | null;
+  consecutive_failures: number;
+};
+
+const webhookViewColumns = "id, url, events_json, enabled, created_at, last_delivery_json, last_success_at, consecutive_failures";
+
+type WebhookTargetRow = {
+  id: string;
+  url: string;
+  events_json: string;
+  sealed_secret: string;
+  last_delivery_at: number | null;
+  last_success_at: number | null;
+};
+
+const webhookTargetColumns = "id, url, events_json, sealed_secret, last_delivery_at, last_success_at";
 
 export interface WebhookTargetRecord {
   id: string;
@@ -213,6 +292,8 @@ export interface ChannelView {
   name: string;
   definition: string | null;
   outboundUrl: string | null;
+  /** Whether an http or legacy webhook channel has a signing secret. */
+  hasSecret?: boolean;
   webhookSettings?: ChannelWebhookSettings;
   createdAt: number;
   /** Adapter channels (telegram, slack, email, and http created with a scope): their adapter. Legacy rows: absent. */
@@ -312,6 +393,20 @@ export interface V1MigrationNotice {
 }
 
 export const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
+/**
+ * Where #1510's TenantDO kept the first API-key run (KV, `{ at, credential, runId }`) before it moved to
+ * `tenant_profile.first_api_key_run_at`. An object that wrote it is migrated once, at its next start (`ensureSql`).
+ */
+const LEGACY_FIRST_API_RUN_KV = "first_api_run";
+
+/**
+ * An account's first run started with its own API key or an agent token (`TenantDO.getFirstApiRun`): the same record
+ * as `GET /v2/settings` `firstApiKeyRunAt`. `credential` is null for a mark written before it was kept.
+ */
+export interface FirstApiRun {
+  at: number;
+  credential: "api_key" | "agent_token" | null;
+}
 
 export interface OpsRegisteredTenant {
   tenantId: string;
@@ -476,6 +571,8 @@ const LEDGER_PRUNE_BATCH_ROWS = 5_000;
 /** Longest `lookbackDays` getOpsSnapshot accepts (730); daily aggregates past it are pruned. */
 const OPS_DAILY_RETENTION_DAYS = 730;
 const USAGE_AGENT_RETENTION_DAYS = 400;
+// Before #1327, self-serve console signups used the default key that initTenant created at the profile's timestamp.
+const LEGACY_CONSOLE_KEY_CUTOFF = Date.UTC(2026, 11, 2);
 
 function parseAgentUsageNote(note: string): { agentKey: string; agentId: string } | null {
   const match = /^Agent (.+) \(([^()]+)\)$/.exec(note);
@@ -576,6 +673,7 @@ function channelViewOf(row: ChannelRow): ChannelView {
     name: row.name,
     definition: row.definition_slug,
     outboundUrl: row.outbound_url,
+    ...(!row.adapter || row.adapter === "http" ? { hasSecret: Boolean(row.sealed_secret) } : {}),
     ...(row.webhook_settings_json === null ? {} : { webhookSettings: JSON.parse(row.webhook_settings_json) as ChannelWebhookSettings }),
     createdAt: row.created_at,
   };
@@ -634,11 +732,45 @@ export const TENANT_ABUSE_JOB = "tenant:abuse";
 export const TENANT_PENDING_COSTS_JOB = "tenant:pending-costs";
 export const TENANT_COMPAT_TIMERS_JOB = "tenant:compat-timers";
 export const TENANT_ALARM_JOBS = [TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB] as const;
-export type TenantAlarmJobId = (typeof TENANT_ALARM_JOBS)[number];
+export type TenantAlarmJobId = (typeof TENANT_ALARM_JOBS)[number] | typeof AUTO_TOP_UP_JOB;
 /** A job that threw runs again this much later (or sooner, when a caller asked for it while it ran). */
 const TENANT_JOB_RETRY_MS = 60_000;
 
 export class TenantDO extends DurableObject<Env> {
+  private readonly autoTopUp = new AutoTopUp(this.env, this.ctx.storage, () => this.requireProfile(),
+    () => this.getMonthSpendUsd(), async time => {
+      // An existing attempt already owns its job. Restore a lost lookup without pulling a retry forward.
+      const due = this.alarmJobs.dueAt(AUTO_TOP_UP_JOB);
+      if (due === undefined || time !== undefined && (time < due || this.runningJobs.has(AUTO_TOP_UP_JOB))) {
+        await this.alarmJobs.push({ id: AUTO_TOP_UP_JOB, fn: AUTO_TOP_UP_JOB, time: Math.min(time ?? Date.now(), due ?? Infinity), retry: "retry" });
+      }
+    }, input => this.addCreditsSync(input), auth => this.canEnableCharges(auth));
+
+  protected canEnableCharges(_auth: AutoTopUpAuth): boolean {
+    // No caller may enable charges until the founder decides who can.
+    return false;
+  }
+
+  async changeAutoTopUp(auth: AutoTopUpAuth, action: AutoTopUpAction, body: unknown, requestUrl: string) {
+    return this.autoTopUp.change(auth, action, body, requestUrl);
+  }
+
+  async disputeAutoTopUp() { return this.autoTopUp.dispute(); }
+
+  async unlockAutoTopUp(actor: string, reason: string, attemptId: string | undefined, revision: number) {
+    if (this.env.STRIPE_AUTO_TOP_UP !== "on") return null;
+    this.requireProfile();
+    const cleared = this.ctx.storage.transactionSync(() => {
+      const { locked, clearedAttempt } = this.autoTopUp.unlock(revision, attemptId);
+      const action = "auto_top_up_unlock";
+      this.recordOpsAuditSync([{ action, field: "locked", oldValue: locked, newValue: 0 },
+        ...(clearedAttempt ? [{ action, field: "unknown_attempt", oldValue: clearedAttempt, newValue: null }] : [])], actor, reason);
+      return clearedAttempt;
+    });
+    if (cleared) await this.alarmJobs.cancel(AUTO_TOP_UP_JOB);
+    return this.autoTopUp.summary();
+  }
+
   private schemaReady = false;
   protected readonly alarmJobs = new AlarmJobs(this.ctx.storage);
   /** Jobs running in this isolate, with the earliest time a caller asked for while each ran. */
@@ -649,6 +781,9 @@ export class TenantDO extends DurableObject<Env> {
   private voiceSchemaReady = false;
   private consoleAccountsSchemaReady = false;
   private scanLoginSchemaReady = false;
+  private firstApiKeyRunKnown = false;
+  /** The abuse identity kind, once known, for a legacy console key (`recordFirstApiKeyRun`). */
+  private legacyKeyIdentityKind?: "self_serve" | "operator_made" | "operator";
   private lastKeyTouchAt = new Map<string, number>();
   private channelMutation: Promise<unknown> = Promise.resolve();
   /** Vault OAuth refreshes running in this object, one per credential (`compat/vault-oauth.ts`). */
@@ -1000,6 +1135,32 @@ export class TenantDO extends DurableObject<Env> {
     if (!profileColumns.some(({ name }) => name === "browser_session_limit")) {
       this.ctx.storage.sql.exec("ALTER TABLE tenant_profile ADD COLUMN browser_session_limit INTEGER");
     }
+    // Get started (2026-12-02, V2-L20): when a run was first started with an API key or agent token. No backfill.
+    if (!profileColumns.some(({ name }) => name === "first_api_key_run_at")) {
+      this.ctx.storage.sql.exec("ALTER TABLE tenant_profile ADD COLUMN first_api_key_run_at INTEGER");
+    }
+    // Which credential that first run used ('api_key' or 'agent_token'), for the ops new-customer alert.
+    if (!profileColumns.some(({ name }) => name === "first_api_key_run_credential")) {
+      this.ctx.storage.sql.exec("ALTER TABLE tenant_profile ADD COLUMN first_api_key_run_credential TEXT");
+    }
+    // An object that ran #1510's code alone kept the mark in KV: move it into the column once (the column wins when
+    // both are set; an object runs one code version at a time and never goes back, so nothing writes the KV again).
+    // `kv?`: SQLite-backed objects always have it; some unit-test storages don't.
+    const legacyMark = this.ctx.storage.kv?.get<{ at?: unknown; credential?: unknown }>(LEGACY_FIRST_API_RUN_KV);
+    if (legacyMark) {
+      if (typeof legacyMark.at === "number" && Number.isFinite(legacyMark.at)) {
+        const credential = legacyMark.credential === "api_key" || legacyMark.credential === "agent_token" ? legacyMark.credential : null;
+        this.ctx.storage.sql.exec(
+          `UPDATE tenant_profile SET first_api_key_run_at = ?1, first_api_key_run_credential = ?2
+           WHERE id = 1 AND first_api_key_run_at IS NULL`, legacyMark.at, credential,
+        );
+      }
+      this.ctx.storage.kv.delete(LEGACY_FIRST_API_RUN_KV);
+    }
+    // Get started (2026-12-02, V2-L20): 'skipped' or 'done' (PATCH /v2/settings), null before or once cleared.
+    if (!profileColumns.some(({ name }) => name === "setup_state")) {
+      this.ctx.storage.sql.exec("ALTER TABLE tenant_profile ADD COLUMN setup_state TEXT");
+    }
     this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS ops_audit (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1188,10 +1349,12 @@ export class TenantDO extends DurableObject<Env> {
         hard_monthly_cap: number | null;
         default_model: string | null;
         browser_session_limit?: number | null;
+        first_api_key_run_at?: number | null;
       }>(`SELECT * FROM tenant_profile WHERE id = 1`)
       .toArray()[0];
     if (!row) return null;
     if (isScanLoginTenantId(row.tenant_id) && this.scanLoginAccountStatus() === "removed") return null;
+    this.firstApiKeyRunKnown = row.first_api_key_run_at != null;
     return {
       defaultModel: row.default_model,
       id: row.tenant_id,
@@ -1214,6 +1377,31 @@ export class TenantDO extends DurableObject<Env> {
       throw new ApiError(404, "tenant_not_found", "Tenant not found");
     }
     return profile;
+  }
+
+  /**
+   * The account's first run started with an API key or agent token, not the console's own sign-in key (V2-L20). One
+   * row written per account, ever. `readProfileOrNull`, which every run authorization calls, sets the flag from the
+   * column, so later runs run no statement for it, an evicted object included. A legacy console key reads the
+   * identity kind once per object life while the fact is unset (a reclassification shows after the object restarts).
+   */
+  private recordFirstApiKeyRun(credential: "agent_token" | VerifiedApiKey): void {
+    if (this.firstApiKeyRunKnown) return;
+    if (credential !== "agent_token") {
+      if (credential.isConsoleSignInKey) return;
+      if (credential.isLegacyConsoleKeyCandidate) {
+        const kind = this.legacyKeyIdentityKind ?? this.abuseControls().identityKind();
+        if (kind === null) return;
+        this.legacyKeyIdentityKind = kind;
+        if (kind === "self_serve") return;
+      }
+    }
+    this.ctx.storage.sql.exec(
+      `UPDATE tenant_profile SET first_api_key_run_at = ?1, first_api_key_run_credential = ?2
+       WHERE id = 1 AND first_api_key_run_at IS NULL`,
+      Date.now(), credential === "agent_token" ? "agent_token" : "api_key",
+    );
+    this.firstApiKeyRunKnown = true;
   }
 
   private pruneExpiredLeases(now = Date.now()): void {
@@ -1282,7 +1470,7 @@ export class TenantDO extends DurableObject<Env> {
         input.keyPrefix,
         input.keyHash,
         now,
-        input.consoleSession ? "console-session" : "default",
+        input.consoleSession ? CONSOLE_SESSION_KEY_NAME : "default",
       );
       if (initialCredits !== 0) {
         this.ctx.storage.sql.exec(
@@ -1364,6 +1552,11 @@ export class TenantDO extends DurableObject<Env> {
               COUNT(*) FILTER (WHERE model <> 'camelrun/default' AND key_scope IS NOT NULL) AS ownModelInKeySet
        FROM agents_index`,
     ).one();
+    const { setup_state, first_api_key_run_at } = this.ctx.storage.sql.exec<{ setup_state: string | null; first_api_key_run_at: number | null }>(
+      "SELECT setup_state, first_api_key_run_at FROM tenant_profile WHERE id = 1",
+    ).one();
+    const setup: SetupState | null = setup_state === "skipped" || setup_state === "done" ? setup_state : null;
+    if (first_api_key_run_at !== null) this.firstApiKeyRunKnown = true;
     return {
       agents,
       defaultModelBlockedByStarterCredit,
@@ -1371,17 +1564,28 @@ export class TenantDO extends DurableObject<Env> {
       defaultModel: settings.accountDefaultModel,
       platformDefaultModel: settings.platformDefaultModel,
       effectiveDefaultModel: settings.defaultModel,
+      setup,
+      firstApiKeyRunAt: first_api_key_run_at,
     };
   }
 
-  async updateSettings(patch: { defaultModel?: string | null }) {
+  async patchSettings(patch: AccountSettingsPatch) {
     this.requireProfile();
-    const { defaultModel } = accountSettingsPatch(patch);
+    const { defaultModel, setup } = accountSettingsPatch(patch);
     assertModelNotRetired(defaultModel, this.env);
-    if (defaultModel !== undefined) {
-      this.ctx.storage.sql.exec("UPDATE tenant_profile SET default_model = ?1 WHERE id = 1", defaultModel);
-    }
+    this.ctx.storage.transactionSync(() => {
+      if (defaultModel !== undefined) {
+        this.ctx.storage.sql.exec("UPDATE tenant_profile SET default_model = ?1 WHERE id = 1", defaultModel);
+      }
+      if (setup !== undefined) {
+        this.ctx.storage.sql.exec("UPDATE tenant_profile SET setup_state = ?1 WHERE id = 1", setup);
+      }
+    });
     return this.getSettings();
+  }
+
+  async updateSettings(patch: { defaultModel?: string | null }) {
+    return this.patchSettings(patch);
   }
 
   async getMe(): Promise<{
@@ -1648,6 +1852,7 @@ export class TenantDO extends DurableObject<Env> {
     if(!note) throw new ApiError(400,"invalid_request","Give a reason for suspending the account");
     const controls=await this.ensureAbuseIdentity();
     controls.suspendManually(note,operator);
+    this.autoTopUp.turnOff("suspended",true);
     // Exempt accounts register no VMs at admission. Register every running VM so the alarm stops it.
     let vmLookupFailures=0;
     const namespace=this.env.CAMELFS_LINEAGE_DO;
@@ -1850,6 +2055,7 @@ export class TenantDO extends DurableObject<Env> {
     let next:number|null;
     try {
       if(id===TENANT_ABUSE_JOB) next=await this.abuseAlarm();
+      else if (id === AUTO_TOP_UP_JOB) next = await this.autoTopUp.run();
       else if(id===TENANT_PENDING_COSTS_JOB) next=await this.resolvePendingCosts();
       else if(id===TENANT_COMPAT_TIMERS_JOB) next=await this.fireCompatTimers();
       else {
@@ -2294,8 +2500,8 @@ export class TenantDO extends DurableObject<Env> {
 
   private activeApiKeySync(column: "key_hash" | "id", value: string) {
     const row = this.ctx.storage.sql
-      .exec<{ id: string; prefix: string; scopes_json: string; last_used_at: number | null }>(
-        `SELECT id, prefix, scopes_json, last_used_at FROM api_keys WHERE ${column} = ?1 LIMIT 1`,
+      .exec<{ id: string; name: string; prefix: string; scopes_json: string; created_at: number; last_used_at: number | null }>(
+        `SELECT id, name, prefix, scopes_json, created_at, last_used_at FROM api_keys WHERE ${column} = ?1 LIMIT 1`,
         value,
       )
       .toArray()[0];
@@ -2310,13 +2516,13 @@ export class TenantDO extends DurableObject<Env> {
       // Unreadable scopes fall back below, as verification always has.
     }
     // A key stored without usable scopes is a full-access key: the same rule for authentication and for the cap write.
-    return { id: row.id, prefix: row.prefix, lastUsedAt: row.last_used_at, scopes: scopes.length ? scopes : ["*"] };
+    return { id: row.id, name: row.name, createdAt: row.created_at, prefix: row.prefix, lastUsedAt: row.last_used_at, scopes: scopes.length ? scopes : ["*"] };
   }
 
   private verifyApiKeySync(
     profile: TenantProfile,
     keyHash: string,
-  ): { tenantId: string; keyId: string; scopes: string[] } | null {
+  ): VerifiedApiKey | null {
     const row = this.activeApiKeySync("key_hash", keyHash);
     if (!row) return null;
     const now = Date.now();
@@ -2339,9 +2545,9 @@ export class TenantDO extends DurableObject<Env> {
     }
 
     return {
-      tenantId: profile.id,
-      keyId: row.id,
-      scopes: row.scopes,
+      auth: { tenantId: profile.id, keyId: row.id, scopes: row.scopes },
+      isConsoleSignInKey: isConsoleSignInKeyName(row.name),
+      isLegacyConsoleKeyCandidate: row.name === "default" && row.createdAt === profile.createdAt && profile.createdAt < LEGACY_CONSOLE_KEY_CUTOFF,
     };
   }
 
@@ -2351,7 +2557,7 @@ export class TenantDO extends DurableObject<Env> {
     if (this.neverInitialized()) return null;
     const profile = this.readProfileOrNull();
     if (!profile) return null;
-    return this.verifyApiKeySync(profile, keyHash);
+    return this.verifyApiKeySync(profile, keyHash)?.auth ?? null;
   }
 
   private verifyAgentTokenSync(
@@ -2435,7 +2641,7 @@ export class TenantDO extends DurableObject<Env> {
         const keys = await tenant.listApiKeys();
         const active = saved && keys.some(key => key.id === saved.id);
         for (const key of keys) {
-          if (key.name === "console-session" && key.id !== saved?.id) await tenant.deleteApiKey(key.id);
+          if (key.name === CONSOLE_SESSION_KEY_NAME && key.id !== saved?.id) await tenant.deleteApiKey(key.id);
         }
         if (saved && active) return saved.sealed;
       }
@@ -2444,7 +2650,7 @@ export class TenantDO extends DurableObject<Env> {
       // Save first. After interruption, membership in api_keys decides whether this key was issued.
       this.ctx.storage.kv.put("console_session_key", { id: key.id, sealed });
       if (profile) {
-        await tenant.createApiKey({ id: key.id, name: "console-session", prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
+        await tenant.createApiKey({ id: key.id, name: CONSOLE_SESSION_KEY_NAME, prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
       } else {
         await tenant.initTenant({
           tenantId, name, tier: "pro", initialCreditsUsd: 0, ...credits, starterCreditModel: STARTER_CREDIT_MODEL,
@@ -2660,6 +2866,7 @@ export class TenantDO extends DurableObject<Env> {
   // ---- 3. Billing, Credits, Concurrency Slots & Rate Limits ----
 
   private billingSummarySync(): {
+    autoTopUp?: ReturnType<AutoTopUp["summary"]>;
     starterCreditUsd: number;
     starterCreditModel: string;
     defaultModel: string;
@@ -2702,10 +2909,12 @@ export class TenantDO extends DurableObject<Env> {
         cost_usd: number;
       }>(`SELECT * FROM usage_daily WHERE day >= ?1 ORDER BY day DESC, model ASC`, new Date(now - 30 * 86_400_000).toISOString().slice(0, 10))
       .toArray();
+    const monthSpendUsd = this.getMonthSpendUsd(now);
     return {
+      ...(this.autoTopUp.tracksCharges() ? { autoTopUp: this.autoTopUp.summary(p.monthlyCapUsd, monthSpendUsd) } : {}),
       balanceUsd: p.balanceUsd,
       monthlyCapUsd: p.monthlyCapUsd,
-      monthSpendUsd: this.getMonthSpendUsd(now),
+      monthSpendUsd,
       ...this.starterModelSettings(p),
       tier: p.tier,
       rateLimitRpm: p.rateLimitRpm,
@@ -2828,13 +3037,16 @@ export class TenantDO extends DurableObject<Env> {
     });
   }
 
-  async reverseStripeCredit(input: { paymentIntent: string; refId: string; creditMicros: number; totalCents: number; amountCents: number }): Promise<{ balanceUsd: number }> {
+  async reverseStripeCredit(input: { paymentIntent: string; refId: string; creditMicros: number; totalCents: number; amountCents: number; automatic?: boolean }): Promise<{ balanceUsd: number }> {
     this.requireProfile();
+    const sql = this.ctx.storage.sql;
+    const paid = sql.exec<{ amount_usd: number }>(`SELECT amount_usd FROM credit_ledger WHERE ref_id = ?1 AND kind = 'topup'`, `stripe:${input.paymentIntent}`).toArray()[0];
+    if (!paid) {
+      if (input.automatic) this.autoTopUp.turnOff("refunded");
+      throw new ApiError(503, "stripe_payment_pending", "The original Stripe credit has not arrived; retry");
+    }
     // MONEY: receipt, cumulative proportional debit and balance commit together. Out-of-order refunds retry.
     this.ctx.storage.transactionSync(() => {
-      const sql = this.ctx.storage.sql;
-      const paid = sql.exec<{ amount_usd: number }>(`SELECT amount_usd FROM credit_ledger WHERE ref_id = ?1 AND kind = 'topup'`, `stripe:${input.paymentIntent}`).toArray()[0];
-      if (!paid) throw new ApiError(503, "stripe_payment_pending", "The original Stripe credit has not arrived; retry");
       if (Math.round(paid.amount_usd * 1e6) !== input.creditMicros) throw new ApiError(502, "stripe_credit_conflict", "The original Stripe credit amount differs");
       const existing = sql.exec<{ payment_intent: string; amount_cents: number }>(`SELECT payment_intent, amount_cents FROM stripe_credit_reversals WHERE ref_id = ?1`, input.refId).toArray()[0];
       if (existing) {
@@ -2849,6 +3061,7 @@ export class TenantDO extends DurableObject<Env> {
       sql.exec(`INSERT INTO credit_ledger (id, ref_id, amount_usd, kind, note, created_at) VALUES (?1, ?2, ?3, 'refund', ?4, ?5)`,
         randomId("led", 8), input.refId, -debitMicros / 1e6, `Stripe reversal of ${input.paymentIntent}`, Date.now());
       sql.exec(`UPDATE tenant_profile SET balance_usd = balance_usd - ?1 WHERE id = 1`, debitMicros / 1e6);
+      if (input.automatic) this.autoTopUp.turnOff("refunded");
     });
     return { balanceUsd: this.requireProfile().balanceUsd };
   }
@@ -2856,51 +3069,55 @@ export class TenantDO extends DurableObject<Env> {
   async addCredits(input: {
     amountUsd: number;
     refId: string;
+    autoTopUpCustomer?: string | null;
     note?: string;
     kind?: "topup" | "grant";
     /** An operator's adjustment: recorded in ops_audit with the balance before and after. */
     audit?: { actor: string; reason?: string | null };
   }): Promise<{ balanceUsd: number }> {
+    this.ctx.storage.transactionSync(() => this.addCreditsSync(input));
+    return { balanceUsd: this.requireProfile().balanceUsd };
+  }
+
+  private addCreditsSync(input: Parameters<TenantDO["addCredits"]>[0]) {
     const profile = this.requireProfile();
     const refId = input.refId.trim();
+    if (input.autoTopUpCustomer !== undefined) this.autoTopUp.assertCreditCustomer(input.autoTopUpCustomer, refId);
     const kind = input.kind === "grant" ? "grant" : "topup";
     const reserve = platformCreditReserve(this.env, profile.id);
     if (reserve && refId.startsWith(reserve.prefix)) {
       throw new ApiError(400, "invalid_credit_ref", "The credit reserve reference is reserved");
     }
-    this.ctx.storage.transactionSync(() => {
-      const existing = this.ctx.storage.sql
-        .exec<{ id: string; amount_usd: number; kind: string }>(`SELECT id, amount_usd, kind FROM credit_ledger WHERE ref_id = ?1 LIMIT 1`, refId)
-        .toArray();
-      if (refId.startsWith("stripe:") && existing.length && (existing[0].amount_usd !== input.amountUsd || existing[0].kind !== kind)) {
-        throw new ApiError(502, "stripe_credit_conflict", "Stripe payment differs from its receipt");
+    const existing = this.ctx.storage.sql
+      .exec<{ id: string; amount_usd: number; kind: string }>(`SELECT id, amount_usd, kind FROM credit_ledger WHERE ref_id = ?1 LIMIT 1`, refId)
+      .toArray();
+    if (refId.startsWith("stripe:") && existing.length && (existing[0].amount_usd !== input.amountUsd || existing[0].kind !== kind)) {
+      throw new ApiError(502, "stripe_credit_conflict", "Stripe payment differs from its receipt");
+    }
+    if (existing.length === 0) {
+      if (reserve && input.amountUsd < 0 && profile.balanceUsd + input.amountUsd <= 0) {
+        throw new ApiError(409, reserve.code, "The reserve tenant must retain a positive balance");
       }
-      if (existing.length === 0) {
-        if (reserve && input.amountUsd < 0 && profile.balanceUsd + input.amountUsd <= 0) {
-          throw new ApiError(409, reserve.code, "The reserve tenant must retain a positive balance");
-        }
-        this.ctx.storage.sql.exec(
-          `INSERT INTO credit_ledger (id, ref_id, amount_usd, kind, note, created_at)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
-          randomId("led", 8),
-          refId,
-          input.amountUsd,
-          kind,
-          input.note ?? null,
-          Date.now(),
-        );
-        this.ctx.storage.sql.exec(
-          `UPDATE tenant_profile SET balance_usd = balance_usd + ?1 WHERE id = 1`,
-          input.amountUsd,
-        );
-        if (input.audit) {
-          this.recordOpsAuditSync([{
-            action: `credit_${kind}`, field: "balance_usd", oldValue: profile.balanceUsd, newValue: roundUsd(profile.balanceUsd + input.amountUsd),
-          }], input.audit.actor, input.audit.reason ?? `${input.amountUsd > 0 ? "+" : ""}${input.amountUsd} USD (${refId})`);
-        }
+      this.ctx.storage.sql.exec(
+        `INSERT INTO credit_ledger (id, ref_id, amount_usd, kind, note, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
+        randomId("led", 8),
+        refId,
+        input.amountUsd,
+        kind,
+        input.note ?? null,
+        Date.now(),
+      );
+      this.ctx.storage.sql.exec(
+        `UPDATE tenant_profile SET balance_usd = balance_usd + ?1 WHERE id = 1`,
+        input.amountUsd,
+      );
+      if (input.audit) {
+        this.recordOpsAuditSync([{
+          action: `credit_${kind}`, field: "balance_usd", oldValue: profile.balanceUsd, newValue: roundUsd(profile.balanceUsd + input.amountUsd),
+        }], input.audit.actor, input.audit.reason ?? `${input.amountUsd > 0 ? "+" : ""}${input.amountUsd} USD (${refId})`);
       }
-    });
-    return { balanceUsd: this.requireProfile().balanceUsd };
+    }
   }
 
   /**
@@ -3259,7 +3476,7 @@ export class TenantDO extends DurableObject<Env> {
     }
 
     let infraCoveredUsd = 0;
-    this.ctx.storage.transactionSync(() => {
+    const wroteLedgerRow = this.ctx.storage.transactionSync(() => {
       const existing = this.ctx.storage.sql
         .exec(`SELECT 1 FROM credit_ledger WHERE ref_id = ?1
                UNION ALL SELECT 1 FROM starter_credit_refs WHERE kind = 'usage' AND ref_id = ?1 LIMIT 1`, input.refId)
@@ -3355,8 +3572,10 @@ export class TenantDO extends DurableObject<Env> {
         } else if (charge > 0) {
           this.ctx.storage.sql.exec(`UPDATE tenant_profile SET balance_usd = balance_usd - ?1 WHERE id = 1`, charge);
         }
+        return true;
       }
     });
+    if (wroteLedgerRow && this.env.STRIPE_AUTO_TOP_UP === "on") await this.autoTopUp.maybeTopUp();
     return { settled: true, ...(isByok ? { infraCoveredUsd } : {}) };
   }
 
@@ -3568,11 +3787,7 @@ export class TenantDO extends DurableObject<Env> {
 
   // ---- 4. Definitions ----
 
-  async upsertDefinition(
-    slug: string,
-    config: AgentUpsertInput,
-  ): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> {
-    this.requireProfile();
+  private normalizeDefinitionConfig(config: AgentUpsertInput): AgentUpsertInput {
     const normalizedConfig: AgentUpsertInput = { ...config };
     if (normalizedConfig.language !== undefined) {
       const normalizedLanguage = languageInput(normalizedConfig.language);
@@ -3592,6 +3807,15 @@ export class TenantDO extends DurableObject<Env> {
     }
     // A definition's model is every new agent's default: a retired one is refused here, not at each agent's first run.
     assertModelNotRetired(normalizedConfig.model, this.env);
+    return normalizedConfig;
+  }
+
+  async upsertDefinition(
+    slug: string,
+    config: AgentUpsertInput,
+  ): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> {
+    this.requireProfile();
+    const normalizedConfig = this.normalizeDefinitionConfig(config);
     // Stored with its header values sealed; the result carries them as given.
     const stored = await sealConfigHeaders(this.env, this.requireProfile().id, normalizedConfig);
     const now = Date.now();
@@ -3627,6 +3851,28 @@ export class TenantDO extends DurableObject<Env> {
       );
     }
     return openConfigHeaders(this.env, tenantId, config);
+  }
+
+  /** `PUT /v2/definitions/:slug` with `If-None-Match: *` (V2-L22): an existing slug is `412 definition_exists`. */
+  async createDefinition(
+    slug: string,
+    config: AgentUpsertInput,
+  ): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> {
+    this.requireProfile();
+    const normalizedConfig = this.normalizeDefinitionConfig(config);
+    const stored = await sealConfigHeaders(this.env, this.requireProfile().id, normalizedConfig);
+    // The check and the insert run with no await between them, so two create-only PUTs for one slug get one 412.
+    const existing = this.ctx.storage.sql.exec(`SELECT 1 FROM definitions WHERE slug = ?1 LIMIT 1`, slug).toArray();
+    if (existing.length) throw new ApiError(412, "definition_exists", `Definition '${slug}' already exists`);
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO definitions (slug, config_json, created_at, updated_at, headers_sealed_by) VALUES (?1, ?2, ?3, ?3, ?4)`,
+      slug,
+      JSON.stringify(stored),
+      now,
+      headerSealState(stored),
+    );
+    return { slug, config: await openConfigHeaders(this.env, this.requireProfile().id, stored), updatedAt: now };
   }
 
   async getDefinition(slug: string): Promise<{
@@ -4303,43 +4549,20 @@ export class TenantDO extends DurableObject<Env> {
    * verifies tenant API key + loads optional definition & repo + upserts `agents_index`
    * inside one `transactionSync()`, plus pre-reads provider secret if `preacquireRunId` is set.
    */
-  async authorizeAndPrepareAgent(params: {
-    credKind: "tenant" | "agent" | "admin";
-    tokenHash?: string;
-    agentIdFromToken?: string;
-    key: string;
-    input: AgentUpsertInput;
-    defaultModel: string;
-    candidateAgentId: string;
-    candidateTokenHash: string;
-    candidateSealedToken: string;
-    preacquireRunId?: string;
-    /**
-     * A compat document written in the same transaction as the index row (a Managed Agents session), with the
-     * resolved agent id at `agentIdField`. Refused (409) unless the agent is new.
-     */
-    compatPut?: { namespace: string; id: string; parent?: string | null; doc: Record<string, unknown>; agentIdField: string };
-  }): Promise<{
-    tenantId: string;
-    balanceUsd: number;
-    billing?: PlatformBilling;
-    created: boolean;
-    agentId: string;
-    canReceiveAgentToken: boolean;
-    sealedToken?: string;
-    effectiveModel?: string;
-    followsDefault?: true;
-    defaultModel?: string;
-    model: string;
-    keyScope: string | null;
-    repoId: string | null;
-    lineage: string | null;
-    branch: string;
-    definitionSlug: string | null;
-    definitionConfig: AgentUpsertInput | null;
-    slotAcquired: boolean;
-    prefetchedProvider?: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null };
-  }> {
+  async authorizeAndPrepareAgent(params: PrepareAgentParams): Promise<PreparedAgent> {
+    return this.prepareAgentUpsert(params, false);
+  }
+
+  /**
+   * The create-only form of `authorizeAndPrepareAgent`, for `If-None-Match: *` (V2-L22): an existing key or id is
+   * `412 agent_exists`, checked in the same transaction that claims the key, so nothing is written. A separate name,
+   * so a Worker never asks an older TenantDO for create-only and gets an upsert.
+   */
+  async authorizeAndPrepareNewAgent(params: PrepareAgentParams): Promise<PreparedAgent> {
+    return this.prepareAgentUpsert(params, true);
+  }
+
+  private async prepareAgentUpsert(params: PrepareAgentParams, createOnly: boolean): Promise<PreparedAgent> {
     const profile = this.neverInitialized() ? null : this.readProfileOrNull();
     if (!profile) {
       throw new ApiError(401, "unauthorized", "Invalid API key");
@@ -4361,17 +4584,13 @@ export class TenantDO extends DurableObject<Env> {
 
     // The HTTP boundary verifies the admin secret before making this RPC.
     let allowAgentToken = true;
+    let verifiedKey: VerifiedApiKey | null = null;
     if (params.credKind !== "admin") {
-      const verified = this.verifyApiKeySync(profile, params.tokenHash ?? "");
-      if (!verified) {
+      verifiedKey = this.verifyApiKeySync(profile, params.tokenHash ?? "");
+      if (!verifiedKey) {
         throw new ApiError(401, "unauthorized", "Invalid API key");
       }
-      const callerAuth: AuthContext = {
-        kind: "tenant",
-        tenantId: verified.tenantId,
-        keyId: verified.keyId,
-        scopes: verified.scopes,
-      };
+      const callerAuth: AuthContext = { kind: "tenant", ...verifiedKey.auth };
       assertScope(callerAuth, "agent:admin");
       if (params.preacquireRunId || typeof params.input.prompt === "string") {
         assertScope(callerAuth, "agent:run");
@@ -4400,6 +4619,7 @@ export class TenantDO extends DurableObject<Env> {
       }
 
       const existing = this.resolveAgentSync(profile, params.key);
+      if (createOnly && existing) throw new ApiError(412, "agent_exists", `Agent '${params.key}' already exists`);
       const created = !existing;
       if (created && !params.input.model && defCfg?.modelNeedsChoosing) {
         throw new ApiError(
@@ -4527,6 +4747,7 @@ export class TenantDO extends DurableObject<Env> {
         concrete,
       };
     });
+    if (txResult.slotAcquired && verifiedKey) this.recordFirstApiKeyRun(verifiedKey);
 
     let prefetchedProvider: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null } | undefined;
     if (params.preacquireRunId) {
@@ -4603,18 +4824,14 @@ export class TenantDO extends DurableObject<Env> {
     }
 
     let auth: AuthContext;
+    let verifiedKey: VerifiedApiKey | null = null;
     if (params.credKind === "admin") {
       // The HTTP boundary verifies the admin secret before making this RPC.
       auth = { kind: "admin", tenantId: profile.id, scopes: ["*"] };
     } else if (params.credKind === "tenant") {
-      const verified = this.verifyApiKeySync(profile, params.tokenHash ?? "");
-      if (!verified) throw new ApiError(401, "unauthorized", "Invalid API key");
-      auth = {
-        kind: "tenant",
-        tenantId: verified.tenantId,
-        keyId: verified.keyId,
-        scopes: verified.scopes,
-      };
+      verifiedKey = this.verifyApiKeySync(profile, params.tokenHash ?? "");
+      if (!verifiedKey) throw new ApiError(401, "unauthorized", "Invalid API key");
+      auth = { kind: "tenant", ...verifiedKey.auth };
       if (params.operation) {
         assertScope(auth, `agent:${params.operation}`);
       }
@@ -4676,6 +4893,8 @@ export class TenantDO extends DurableObject<Env> {
     let slotAcquired = false;
     if (params.preacquireRunId) {
       this.acquireSlotSync(profile, params.preacquireRunId, agentId);
+      if (runAdmitted && auth.kind === "agent") this.recordFirstApiKeyRun("agent_token");
+      else if (runAdmitted && verifiedKey) this.recordFirstApiKeyRun(verifiedKey);
       slotAcquired = true;
     }
 
@@ -5232,22 +5451,8 @@ export class TenantDO extends DurableObject<Env> {
     return { id, url: input.url, events, enabled: true, createdAt, secret };
   }
 
-  async listWebhooks(): Promise<WebhookView[]> {
-    this.requireProfile();
-    const rows = this.ctx.storage.sql
-      .exec<{
-        id: string;
-        url: string;
-        events_json: string;
-        enabled: number;
-        created_at: number;
-        last_delivery_json: string | null;
-        last_success_at: number | null;
-        consecutive_failures: number;
-      }>(`SELECT id, url, events_json, enabled, created_at, last_delivery_json, last_success_at, consecutive_failures
-          FROM webhooks ORDER BY created_at DESC`)
-      .toArray();
-    return rows.map((r) => ({
+  private webhookView(r: WebhookViewRow): WebhookView {
+    return {
       id: r.id,
       url: r.url,
       events: readWebhookEvents(r.events_json),
@@ -5256,7 +5461,51 @@ export class TenantDO extends DurableObject<Env> {
       lastDelivery: r.last_delivery_json === null ? null : JSON.parse(r.last_delivery_json) as WebhookDelivery,
       lastSuccessAt: r.last_success_at,
       consecutiveFailures: r.consecutive_failures,
-    }));
+    };
+  }
+
+  async listWebhooks(): Promise<WebhookView[]> {
+    this.requireProfile();
+    return this.ctx.storage.sql.exec<WebhookViewRow>(
+      `SELECT ${webhookViewColumns} FROM webhooks ORDER BY created_at DESC`,
+    ).toArray().map(row => this.webhookView(row));
+  }
+
+  async updateWebhook(webhookId: string, patch: WebhookPatch): Promise<WebhookView | null> {
+    this.requireProfile();
+    if (typeof webhookId !== "string") throw new ApiError(400, "invalid_request", "Webhook id must be a string");
+    if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+      throw new ApiError(400, "invalid_request", "Send a JSON object with url, events or enabled");
+    }
+    const updates: string[] = [];
+    const bindings: SqlStorageValue[] = [];
+    if (patch.url !== undefined) {
+      if (typeof patch.url !== "string") throw new ApiError(400, "invalid_request", "url must be a string");
+      updates.push("url = ?");
+      bindings.push(patch.url);
+    }
+    if (patch.events !== undefined) {
+      const events = parseWebhookEvents(patch.events);
+      updates.push("events_json = ?");
+      bindings.push(JSON.stringify(events.length ? events : ["*"]));
+    }
+    if (patch.enabled !== undefined) {
+      if (typeof patch.enabled !== "boolean") throw new ApiError(400, "invalid_request", "enabled must be true or false");
+      updates.push("enabled = ?");
+      bindings.push(Number(patch.enabled));
+    }
+    if (!updates.length) throw new ApiError(400, "invalid_request", "Send at least one of url, events or enabled");
+
+    const sql = this.ctx.storage.sql;
+    const existing = sql.exec<{ url: string }>("SELECT url FROM webhooks WHERE id = ?", webhookId).toArray()[0];
+    if (!existing) return null;
+    if (patch.url !== undefined && patch.url !== existing.url) {
+      updates.push("last_delivery_json = NULL", "last_delivery_at = NULL", "last_success_at = NULL", "consecutive_failures = 0");
+    }
+    const row = sql.exec<WebhookViewRow>(
+      `UPDATE webhooks SET ${updates.join(", ")} WHERE id = ? RETURNING ${webhookViewColumns}`, ...bindings, webhookId,
+    ).one();
+    return this.webhookView(row);
   }
 
   async recordWebhookDeliveries(results: WebhookDeliveryResult[]): Promise<void> {
@@ -5264,8 +5513,9 @@ export class TenantDO extends DurableObject<Env> {
     this.ctx.storage.transactionSync(() => {
       for (const result of results.slice(0, 100)) {
         if (!result || typeof result !== "object") continue;
-        const { webhookId, at, eventId, eventType, ok, status, error, attempt, durationMs } = result;
+        const { webhookId, url, at, eventId, eventType, ok, status, error, attempt, durationMs } = result;
         if (
+          (url !== undefined && typeof url !== "string") ||
           typeof webhookId !== "string" || typeof eventId !== "string" || typeof eventType !== "string" ||
           typeof ok !== "boolean" || !Number.isSafeInteger(at) || !Number.isSafeInteger(attempt) || attempt < 1 ||
           !Number.isSafeInteger(durationMs) || durationMs < 0 || (status !== null && !Number.isSafeInteger(status))
@@ -5278,21 +5528,30 @@ export class TenantDO extends DurableObject<Env> {
           `UPDATE webhooks SET last_delivery_json = ?1, last_delivery_at = ?2,
              last_success_at = CASE WHEN ?3 THEN ?2 ELSE last_success_at END,
              consecutive_failures = CASE WHEN ?3 THEN 0 ELSE consecutive_failures + 1 END
-           WHERE id = ?4 AND (last_delivery_at IS NULL OR last_delivery_at <= ?2)`,
-          JSON.stringify({ at, eventId, eventType, ok, status, error, attempt, durationMs }), at, Number(ok), webhookId,
+           WHERE id = ?4 AND (?5 IS NULL OR url = ?5) AND (last_delivery_at IS NULL OR last_delivery_at <= ?2)`,
+          JSON.stringify({ at, eventId, eventType, ok, status, error, attempt, durationMs }), at, Number(ok), webhookId, url ?? null,
         );
       }
     });
   }
 
+  private webhookTarget(r: WebhookTargetRow, events: string[]): WebhookTargetRecord {
+    return {
+      id: r.id,
+      url: r.url,
+      events,
+      sealedSecret: r.sealed_secret,
+      lastDeliveryAt: r.last_delivery_at,
+      lastSuccessAt: r.last_success_at,
+    };
+  }
+
   async listEnabledWebhookTargets(): Promise<WebhookTargetRecord[]> {
     const profile = this.readProfileOrNull();
     if (!profile) return [];
-    const rows = this.ctx.storage.sql
-      .exec<{ id: string; url: string; events_json: string; sealed_secret: string; last_delivery_at: number | null; last_success_at: number | null }>(
-        `SELECT id, url, events_json, sealed_secret, last_delivery_at, last_success_at FROM webhooks WHERE enabled = 1`,
-      )
-      .toArray();
+    const rows = this.ctx.storage.sql.exec<WebhookTargetRow>(
+      `SELECT ${webhookTargetColumns} FROM webhooks WHERE enabled = 1`,
+    ).toArray();
     const targets: WebhookTargetRecord[] = [];
     for (const r of rows) {
       const events = readWebhookEvents(r.events_json);
@@ -5301,10 +5560,18 @@ export class TenantDO extends DurableObject<Env> {
         console.warn({ message: "Webhook skipped: its events are not a list of event types", webhookId: r.id, tenantId: profile.id });
         continue;
       }
-      targets.push({ id: r.id, url: r.url, events, sealedSecret: r.sealed_secret,
-        lastDeliveryAt: r.last_delivery_at, lastSuccessAt: r.last_success_at });
+      targets.push(this.webhookTarget(r, events));
     }
     return targets;
+  }
+
+  /** One webhook, paused or not, for `POST /v2/webhooks/:id/test`. A test ignores `events`, so unusable ones are []. */
+  async getWebhookTarget(webhookId: string): Promise<(WebhookTargetRecord & { enabled: boolean }) | null> {
+    this.requireProfile();
+    const row = this.ctx.storage.sql.exec<WebhookTargetRow & { enabled: number }>(
+      `SELECT ${webhookTargetColumns}, enabled FROM webhooks WHERE id = ?`, webhookId,
+    ).toArray()[0];
+    return row ? { ...this.webhookTarget(row, readWebhookEvents(row.events_json) ?? []), enabled: Boolean(row.enabled) } : null;
   }
 
   async deleteWebhook(webhookId: string): Promise<boolean> {
@@ -5517,6 +5784,18 @@ export class TenantDO extends DurableObject<Env> {
       patch.adapterRecord ? patch.adapterRecord.statusReason ?? null : row.status_reason,
       configJsonSealState(agentConfigJson),
     );
+    const updated = this.readChannelRow(channelId)!;
+    return { view: channelViewOf(updated), runtime: channelRuntimeOf(updated, profile.id) };
+  }
+
+  /** A new signing secret for an http channel, sealed by the Worker. The old one stops verifying at once. */
+  async replaceChannelSecret(channelId: string, sealedSecret: string): Promise<{ view: ChannelView; runtime: ChannelRuntimeConfig } | null> {
+    const profile = this.requireProfile();
+    if (typeof sealedSecret !== "string" || !sealedSecret) throw new ApiError(400, "invalid_request", "sealedSecret must be a non-empty string");
+    const row = this.readChannelRow(channelId);
+    if (!row) return null;
+    if (row.kind !== "http") throw new ApiError(400, "invalid_request", "secret can't be changed; create a new channel");
+    this.ctx.storage.sql.exec("UPDATE channels SET sealed_secret = ?2 WHERE id = ?1", channelId, sealedSecret);
     const updated = this.readChannelRow(channelId)!;
     return { view: channelViewOf(updated), runtime: channelRuntimeOf(updated, profile.id) };
   }
@@ -6085,7 +6364,7 @@ export class TenantDO extends DurableObject<Env> {
         "DELETE FROM scan_login_tokens WHERE token_hash = ?1 AND expires_at > ?2 RETURNING id", hash, now,
       ).toArray();
       if (!redeemed.length) return null;
-      this.insertApiKey({ id: key.id, name: "scan-login-session", prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
+      this.insertApiKey({ id: key.id, name: SCAN_LOGIN_SESSION_KEY_NAME, prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
       sql.exec(
         "INSERT INTO scan_login_audit (account_id, ip, token_hash_prefix, created_at) VALUES (?1, ?2, ?3, ?4)",
         account.id, ip, hash.slice(0, 12), now,
@@ -7380,6 +7659,7 @@ export class TenantDO extends DurableObject<Env> {
         now,
         nextBrowserLimit,
       );
+      if (nextCap === 0 && profile.monthlyCapUsd !== 0) this.autoTopUp.turnOff("cap_removed");
       this.recordOpsAuditSync(changes.map(([field, oldValue, newValue]) => ({
         action: "update_limits", field, oldValue, newValue,
       })), input.audit?.actor ?? "system", input.audit?.reason ?? null, now);
@@ -7500,6 +7780,47 @@ export class TenantDO extends DurableObject<Env> {
     this.claimFundingAlertSync("customer_attention", now, 0);
     this.claimFundingAlertSync(evidenceKey, now, Infinity);
     return true;
+  }
+
+  /**
+   * The account's first run with its own API key or agent token (`recordFirstApiKeyRun`), or null: none yet, or only
+   * before it was recorded. The same row `getSettings` answers `firstApiKeyRunAt` from.
+   */
+  async getFirstApiRun(): Promise<FirstApiRun | null> {
+    this.ensureSql();
+    return this.firstApiRunSync();
+  }
+
+  private firstApiRunSync(): FirstApiRun | null {
+    const row = this.ctx.storage.sql.exec<{ at: number | null; credential: string | null }>(
+      "SELECT first_api_key_run_at AS at, first_api_key_run_credential AS credential FROM tenant_profile WHERE id = 1",
+    ).toArray()[0];
+    if (!row || row.at === null) return null;
+    return { at: Number(row.at), credential: row.credential === "api_key" || row.credential === "agent_token" ? row.credential : null };
+  }
+
+  /**
+   * The new-customer alerts' dedupe (`new-customer-alerts.ts`): which of this account's once-ever events are due, each
+   * claimed as it is returned so it is never reported twice. `signup` asks for the signup event (the caller decides
+   * whether the signup is recent enough to report); the first API-key run is due once it was recorded. `dryRun`
+   * answers what is due without claiming it (the alert destination is missing, so nothing will be sent).
+   */
+  async claimNewCustomerAlerts(input: { signup: boolean; now?: number; dryRun?: boolean }): Promise<{ signup: boolean; firstApiRun: FirstApiRun | null }> {
+    this.ensureSql();
+    const profile = this.neverInitialized() ? null : this.readProfileOrNull();
+    // Internal billing is an operator account: never a new customer.
+    if (!profile || profile.billingMode === "internal") return { signup: false, firstApiRun: null };
+    const now = input.now ?? Date.now();
+    const claimedEver = (key: string) => {
+      const seen = this.ctx.storage.kv.get<number>(key);
+      if (seen) return false;
+      if (!input.dryRun) this.ctx.storage.kv.put(key, now);
+      return true;
+    };
+    const signup = input.signup && claimedEver("new_customer_alert:signup");
+    const mark = this.firstApiRunSync();
+    const firstApiRun = mark && claimedEver("new_customer_alert:first_api_run") ? mark : null;
+    return { signup, firstApiRun };
   }
 
   /** The monitor's check: warnings for an operator tenant, each sent once (per month or day, by its key). */
