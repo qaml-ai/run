@@ -92,7 +92,8 @@ func startTenantCommand(cmd *exec.Cmd) error {
 
 // daemonProtocol 5: environments (/env/install, /env/status, `envKey` in the mount response).
 // daemonProtocol 6: the session directory (`sessionDir` in the mount request and response, /mnt/session).
-const daemonProtocol = "6"
+// daemonProtocol 7: memory store mounts (`memoryDir` in the mount request and response, /mnt/memory).
+const daemonProtocol = "7"
 
 func (d *daemonServer) handler(token string) http.Handler {
 	mux := http.NewServeMux()

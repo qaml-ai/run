@@ -9,6 +9,7 @@ export { default } from "../../worker/src/index.ts";
  *   - "no-method": it has no `sandboxPolicySupport` (the Worker's probe fails);
  *   - "drop-fields": it answers the probe but stores the config without `network` and `workspace` (the post-check).
  *   - "v3": it answers the probe with version 3 (sessionDir, but no holder policy in the lineage);
+ *   - "v4": it answers the probe with version 4 (holder policy, but no memoryDir);
  *   - "old-children": an agent whose key starts with `old-child` answers version 3 once it has a config (a known
  *     child on older code); others are current;
  *   - "drop-child-fields": an agent whose key starts with `drop-child` stores its config without `network` and
@@ -24,6 +25,7 @@ export class AgentDO extends CurrentAgentDO {
   override async sandboxPolicySupport(): Promise<{ version: number }> {
     if (this.mode() === "no-method") throw new TypeError("The RPC receiver does not implement the method \"sandboxPolicySupport\".");
     if (this.mode() === "v3") return { version: 3 };
+    if (this.mode() === "v4") return { version: 4 };
     if (this.mode() === "old-children" && this.storedKey()?.startsWith("old-child")) return { version: 3 };
     return super.sandboxPolicySupport();
   }

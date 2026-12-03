@@ -8,9 +8,11 @@
  * (`cma.memver`, its metadata and the commit that holds its content). Every write to a store takes a lease on the
  * store repo's branch first, so writers (the API and sessions) are serialized and a path is never claimed twice.
  *
- * Attached to a session, a store is copied into the session agent's workspace at `mnt/memory/<slug>/` (the agent sees
- * `/workspace/mnt/memory/<slug>/`; Managed Agents' `/mnt/memory/<slug>/` is that path below `/workspace`), and a
- * `read_only` store's directory is a read-only workspace path (enforced by the sandbox). `reconcileMemoryMounts`
+ * Attached to a session, a store is copied into the session agent's workspace at `mnt/memory/<slug>/`, and the
+ * session's sandbox links `/mnt/memory` to the workspace's `mnt/memory/` (`workspace.memoryDir`), so the store is at
+ * Managed Agents' `mount_path`, `/mnt/memory/<slug>/`, in `bash` and the file tools alike (and at
+ * `/workspace/mnt/memory/<slug>/`). A `read_only` store's directory is a read-only workspace path (enforced by the
+ * sandbox, through the link too). `reconcileMemoryMounts`
  * keeps the two in step: when a run of the session settles (turn end, AgentDO alarm job `camelrun_memory_sync`) the
  * agent's changes under the mount are written to the store as memory versions by the session, then the store's
  * current files are written back into the mount; before a new turn starts the mount is refreshed the same way when
@@ -853,8 +855,10 @@ export async function prepareMemoryMounts(ctx: MemCtx, inputs: MemoryAttachInput
 }
 
 /**
- * The session's workspace policy with each `read_only` store's directory read-only. A `read_write` store in a
- * workspace (or path) the environment makes read-only is refused: the agent could not write to it.
+ * The session's workspace policy with each `read_only` store's directory read-only, and `memoryDir` (the sandbox's
+ * `/mnt/memory` link) when the backend can link the session directories (`base.sessionDir`, see `sessionWorkspace`).
+ * A `read_write` store in a workspace (or path) the environment makes read-only is refused: the agent could not write
+ * to it. A session without stores keeps `base` unchanged.
  */
 export function memoryWorkspace(base: WorkspaceAccess | undefined, mounts: PreparedMount[]): WorkspaceAccess | undefined {
   if (mounts.length === 0) return base;
@@ -866,29 +870,38 @@ export function memoryWorkspace(base: WorkspaceAccess | undefined, mounts: Prepa
       );
     }
   }
-  if (base?.readOnly) return base;
+  // The session directory (`sessionWorkspace`) stays: the stores add to the policy, never replace it.
+  const links = { ...(base?.sessionDir ? { sessionDir: true, memoryDir: true } : {}) };
+  if (base?.readOnly) return { ...base, ...links };
   const readOnlyPaths = [...(base?.readOnlyPaths ?? []), ...mounts.filter((m) => m.readOnly).map((m) => m.prefix)];
-  if (readOnlyPaths.length === 0) return base;
   try {
-    // Keep the session directory (`sessionWorkspace`): the stores' paths add to the policy, never replace it.
-    return normalizeWorkspaceAccess({ readOnlyPaths, ...(base?.sessionDir ? { sessionDir: true } : {}) });
+    const access = normalizeWorkspaceAccess({ ...(readOnlyPaths.length ? { readOnlyPaths } : {}), ...links });
+    return Object.keys(access).length ? access : base;
   } catch (err) {
     throw invalid(`The session's read-only paths (environment and read_only memory stores): ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 
-/** The system prompt section that says where the stores are (Managed Agents adds one; this one gives camelRun's paths). */
-export function memoryNote(resources: Json[]): string {
+/**
+ * The system prompt section that says where the stores are (Managed Agents adds one; this one gives camelRun's paths).
+ * `linked`: the sandbox has `/mnt/memory` (`workspace.memoryDir`), so each store is at its `mount_path`; without it (a
+ * camelfs backend that cannot link) the stores are only below `/workspace`.
+ */
+export function memoryNote(resources: Json[], linked: boolean): string {
   const lines = resources.map((r) => {
-    const parts = [`- ${String(r.name)}: /workspace${String(r.mount_path)}/ (${String(r.access)})`];
+    const parts = [`- ${String(r.name)}: ${linked ? "" : "/workspace"}${String(r.mount_path)}/ (${String(r.access)})`];
     if (r.description) parts.push(`  Description: ${String(r.description)}`);
     if (r.instructions) parts.push(`  Instructions: ${String(r.instructions)}`);
     return parts.join("\n");
   });
-  return [
-    "Memory stores are attached to this session. Managed Agents mounts them under /mnt/memory/; here each one is a directory " +
+  const where = linked
+    ? "Memory stores are attached to this session, each a directory under /mnt/memory/ (the same files are in your " +
+      "workspace at /workspace/mnt/memory/<name>/). Read and write them with your file tools or the shell. "
+    : "Memory stores are attached to this session. Managed Agents mounts them under /mnt/memory/; here each one is a directory " +
       "in your workspace at /workspace/mnt/memory/<name>/ (the same path below /workspace). Read and write them with your " +
-      "file tools. A memory is a UTF-8 text file of at most 100 kB; other files are not kept. Changes in a read_write store " +
+      "file tools. ";
+  return [
+    where + "A memory is a UTF-8 text file of at most 100 kB; other files are not kept. Changes in a read_write store " +
       "are saved to the store when your turn ends; changes others made to the store appear here when a turn starts. " +
       "Never store secrets in them.",
     ...lines,

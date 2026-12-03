@@ -24,6 +24,13 @@ export interface WorkspaceAccess {
    * so a VM booted without it is never reused for an agent that needs it.
    */
   sessionDir?: boolean;
+  /**
+   * Claude Managed Agents' memory stores: in the sandbox `/mnt/memory` is the workspace's `mnt/memory/`, so each
+   * attached store is at its `mount_path` (`/mnt/memory/<slug>/`). Not a restriction (a `read_only` store is a
+   * `readOnlyPaths` entry, which holds through the link); like `sessionDir` it is part of the VM's policy. Only a
+   * dedicated container can link it: anywhere else the mount is refused (`memory_dir_unsupported`).
+   */
+  memoryDir?: boolean;
 }
 
 export const MAX_READ_ONLY_PATHS = 16;
@@ -32,14 +39,24 @@ export const MAX_READ_ONLY_PATHS = 16;
 export function normalizeWorkspaceAccess(raw: unknown): WorkspaceAccess {
   if (raw === undefined || raw === null) return {};
   if (typeof raw !== "object" || Array.isArray(raw)) {
-    throw new ApiError(400, "invalid_request", "workspace: expected an object { readOnly?, readOnlyPaths?, sessionDir? }");
+    throw new ApiError(400, "invalid_request", "workspace: expected an object { readOnly?, readOnlyPaths?, sessionDir?, memoryDir? }");
   }
-  const input = raw as { readOnly?: unknown; readOnlyPaths?: unknown; sessionDir?: unknown };
-  if (input.sessionDir !== undefined && input.sessionDir !== null && typeof input.sessionDir !== "boolean") {
-    throw new ApiError(400, "invalid_request", "workspace.sessionDir: expected a boolean");
+  const input = raw as { readOnly?: unknown; readOnlyPaths?: unknown; sessionDir?: unknown; memoryDir?: unknown };
+  for (const k of ["sessionDir", "memoryDir"] as const) {
+    if (input[k] !== undefined && input[k] !== null && typeof input[k] !== "boolean") {
+      throw new ApiError(400, "invalid_request", `workspace.${k}: expected a boolean`);
+    }
   }
-  const restriction = normalizeRestriction(input);
-  return input.sessionDir === true ? { ...restriction, sessionDir: true } : restriction;
+  return withLinks(normalizeRestriction(input), input as WorkspaceAccess);
+}
+
+/** `restriction` plus the session and memory directory flags of `from` (only when true). */
+function withLinks(restriction: WorkspaceAccess, from: WorkspaceAccess | undefined): WorkspaceAccess {
+  return {
+    ...restriction,
+    ...(from?.sessionDir === true ? { sessionDir: true } : {}),
+    ...(from?.memoryDir === true ? { memoryDir: true } : {}),
+  };
 }
 
 function normalizeRestriction(input: { readOnly?: unknown; readOnlyPaths?: unknown }): WorkspaceAccess {
@@ -79,23 +96,32 @@ export function isRestricted(access: WorkspaceAccess | undefined): boolean {
   return Boolean(access?.readOnly || access?.readOnlyPaths?.length);
 }
 
-/** Whether the policy asks anything of the VM (a restriction or the session directory): it must be sent and kept. */
+/**
+ * Whether the policy asks anything of the VM (a restriction, the session or the memory directory): it must be sent
+ * and kept.
+ */
 export function hasWorkspacePolicy(access: WorkspaceAccess | undefined): boolean {
-  return isRestricted(access) || access?.sessionDir === true;
+  return isRestricted(access) || access?.sessionDir === true || access?.memoryDir === true;
 }
 
-/** Stable identity of a policy: a VM booted under one key is never reused under another. "" = writable, plain. */
+/**
+ * Stable identity of a policy: a VM booted under one key is never reused under another. "" = writable, plain.
+ * `sd;` (session directory) then `md;` (memory directory) prefix the restriction.
+ */
 export function workspaceAccessKey(access: WorkspaceAccess | undefined): string {
   const base = access?.readOnly ? "ro" : access?.readOnlyPaths?.length ? `rop:${access.readOnlyPaths.join("\n")}` : "";
-  return access?.sessionDir ? `sd;${base}` : base;
+  return `${access?.sessionDir ? "sd;" : ""}${access?.memoryDir ? "md;" : ""}${base}`;
 }
 
 export function accessFromKey(key: string | null | undefined): WorkspaceAccess {
-  const sessionDir = Boolean(key?.startsWith("sd;"));
-  const base = sessionDir ? key!.slice(3) : key;
+  let base = key ?? "";
+  const sessionDir = base.startsWith("sd;");
+  if (sessionDir) base = base.slice(3);
+  const memoryDir = base.startsWith("md;");
+  if (memoryDir) base = base.slice(3);
   const out: WorkspaceAccess =
-    base === "ro" ? { readOnly: true } : base?.startsWith("rop:") ? { readOnlyPaths: base.slice(4).split("\n").filter(Boolean) } : {};
-  return sessionDir ? { ...out, sessionDir: true } : out;
+    base === "ro" ? { readOnly: true } : base.startsWith("rop:") ? { readOnlyPaths: base.slice(4).split("\n").filter(Boolean) } : {};
+  return withLinks(out, { sessionDir, memoryDir });
 }
 
 /** Same canonical form as normalizeRelPath (camelfs/objects.ts), so a check cannot be dodged by spelling. */

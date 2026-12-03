@@ -29,26 +29,8 @@ const sessionWorkspaceDir = "mnt/session"
 // symlink at linkPath (a remount) is replaced; anything else there is an error.
 func prepareSessionDir(mountDir, linkPath string, owner cfcontainer.FileOwner, writable, link bool) error {
 	if writable {
-		cur := mountDir
-		for _, part := range []string{"mnt", "session", "outputs"} {
-			cur = filepath.Join(cur, part)
-			info, err := os.Lstat(cur)
-			switch {
-			case err == nil && info.IsDir():
-				continue
-			case err == nil:
-				return fmt.Errorf("session dir: %s exists in the workspace and is not a directory", filepath.ToSlash(cur[len(mountDir)+1:]))
-			case !errors.Is(err, fs.ErrNotExist):
-				return fmt.Errorf("session dir: %w", err)
-			}
-			if err := os.Mkdir(cur, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
-				return fmt.Errorf("session dir: %w", err)
-			}
-			if os.Geteuid() == 0 {
-				if err := os.Lchown(cur, int(owner.UID), int(owner.GID)); err != nil {
-					return fmt.Errorf("session dir: %w", err)
-				}
-			}
+		if err := ensureTenantDirs(mountDir, owner, "mnt", "session", "outputs"); err != nil {
+			return fmt.Errorf("session dir: %w", err)
 		}
 	}
 	if !link {
@@ -56,6 +38,34 @@ func prepareSessionDir(mountDir, linkPath string, owner cfcontainer.FileOwner, w
 	}
 	if err := replaceOwnSymlink(linkPath, filepath.Join(mountDir, sessionWorkspaceDir)); err != nil {
 		return fmt.Errorf("session link: %w", err)
+	}
+	return nil
+}
+
+// ensureTenantDirs makes mountDir/parts[0]/parts[1]/... as tenant-owned directories where they are missing. An
+// existing non-directory on the way is an error. Empty directories are not workspace changes (collect_delta skips
+// them), so making them never shows up in a checkpoint.
+func ensureTenantDirs(mountDir string, owner cfcontainer.FileOwner, parts ...string) error {
+	cur := mountDir
+	for _, part := range parts {
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		switch {
+		case err == nil && info.IsDir():
+			continue
+		case err == nil:
+			return fmt.Errorf("%s exists in the workspace and is not a directory", filepath.ToSlash(cur[len(mountDir)+1:]))
+		case !errors.Is(err, fs.ErrNotExist):
+			return err
+		}
+		if err := os.Mkdir(cur, 0o755); err != nil && !errors.Is(err, fs.ErrExist) {
+			return err
+		}
+		if os.Geteuid() == 0 {
+			if err := os.Lchown(cur, int(owner.UID), int(owner.GID)); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -92,4 +102,6 @@ type mountedAccess struct {
 	SessionDir bool `json:"sessionDir,omitempty"`
 	// SessionLink is false when a shared (non-dedicated) daemon made the outputs directory but not /mnt/session.
 	SessionLink bool `json:"sessionLink,omitempty"`
+	// MemoryDir: /mnt/memory links to the workspace's mnt/memory (memory_dir.go). Echoed only when the link was made.
+	MemoryDir bool `json:"memoryDir,omitempty"`
 }

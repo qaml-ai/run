@@ -438,9 +438,15 @@ describe("Managed Agents compatibility: memory stores", () => {
 
     const key = `cma_${session.id}`;
     const state = (await v2(`/v2/agents/${key}`)).body;
-    // The stores' read-only paths add to the session's policy; the session directory (/mnt/session) stays.
-    assert.deepEqual(state.workspace, { readOnlyPaths: ["mnt/memory/reference-docs"], sessionDir: true }, "a read_only store is a read-only workspace path");
-    assert.match(state.instructions as string, /\/workspace\/mnt\/memory\/team-notes\/ \(read_write\)/);
+    // The stores' read-only paths add to the session's policy; the session directory (/mnt/session) stays, and the
+    // sandbox links /mnt/memory (memoryDir), so each store is at the mount_path returned above.
+    assert.deepEqual(
+      state.workspace,
+      { readOnlyPaths: ["mnt/memory/reference-docs"], sessionDir: true, memoryDir: true },
+      "a read_only store is a read-only workspace path",
+    );
+    assert.match(state.instructions as string, /^- Team Notes: \/mnt\/memory\/team-notes\/ \(read_write\)$/m);
+    assert.match(state.instructions as string, /^- Reference Docs: \/mnt\/memory\/reference-docs\/ \(read_only\)$/m);
     assert.match(state.instructions as string, /Check before starting any task\./);
     const repoId = state.repoId as string;
     assert.equal((await readRepo(repoId, "mnt/memory/team-notes/prefs.md")).body.content, "Use tabs.");
@@ -457,12 +463,16 @@ describe("Managed Agents compatibility: memory stores", () => {
       return { isError: r.is_error === true, text: (r.content ?? []).map((c) => c.text ?? "").join("") };
     };
 
-    // Reads.
+    // Reads, at the mount_path and below /workspace alike.
+    assert.match(toolResult(await turn('[CALL:read {"path":"/mnt/memory/team-notes/prefs.md"}]')).text, /Use tabs\./);
+    assert.match(toolResult(await turn('[CALL:read {"path":"/mnt/memory/reference-docs/guide.md"}]')).text, /Write short sentences\./);
     assert.match(toolResult(await turn('[CALL:read {"path":"mnt/memory/team-notes/prefs.md"}]')).text, /Use tabs\./);
-    // A write to the read_only store is refused by the workspace policy; the store is unchanged.
-    const refused = toolResult(await turn('[CALL:write {"path":"mnt/memory/reference-docs/guide.md","content":"pwned"}]'));
-    assert.equal(refused.isError, true);
-    assert.match(refused.text, /workspace_read_only/);
+    // A write to the read_only store is refused by the workspace policy, by either path; the store is unchanged.
+    for (const path of ["/mnt/memory/reference-docs/guide.md", "mnt/memory/reference-docs/guide.md"]) {
+      const refused = toolResult(await turn(`[CALL:write {"path":"${path}","content":"pwned"}]`));
+      assert.equal(refused.isError, true, path);
+      assert.match(refused.text, /workspace_read_only/, path);
+    }
     // The lineage refuses it too, whatever the write path (holder policy, lib/workspace-access.ts): a write as the
     // session's agent to the read_only mount is refused, the same write to the read_write mount is not.
     const holder = (session as unknown as { camelrun_agent_id: string }).camelrun_agent_id;
@@ -475,14 +485,15 @@ describe("Managed Agents compatibility: memory stores", () => {
     assert.equal((await readRepo(repoId, "mnt/memory/reference-docs/guide.md")).body.content, "Write short sentences.");
     assert.equal((await asAgent("mnt/memory/team-notes/probe.md")).status, 200);
     await v2(`/v2/repos/${repoId}/write`, { method: "POST", body: JSON.stringify({ holder, message: "probe", deletes: ["mnt/memory/team-notes/probe.md"] }) });
-    // A write to the read_write store becomes a memory when the turn ends, written by the session.
-    const wrote = toolResult(await turn('[CALL:write {"path":"mnt/memory/team-notes/learned.md","content":"Likes short answers."}]'));
+    // A write to the read_write store at its mount_path becomes a memory when the turn ends, written by the session.
+    const wrote = toolResult(await turn('[CALL:write {"path":"/mnt/memory/team-notes/learned.md","content":"Likes short answers."}]'));
     assert.equal(wrote.isError, false, wrote.text);
     const learned = await until("the session's write to reach the store", async () =>
       (await client.beta.memoryStores.memories.list(notes.id, { view: "full" })).data.find((m) => m.path === "/learned.md") as
         | Anthropic.Beta.MemoryStores.BetaManagedAgentsMemory
         | undefined);
     assert.equal(learned.content, "Likes short answers.");
+    assert.equal((await readRepo(repoId, "mnt/memory/team-notes/learned.md")).body.content, "Likes short answers.", "the same workspace file");
     const byAgent = (await client.beta.memoryStores.memoryVersions.list(notes.id, { session_id: session.id })).data;
     assert.deepEqual(byAgent.map((v) => [v.operation, v.path, v.created_by]), [["created", "/learned.md", { type: "session_actor", session_id: session.id }]]);
     assert.deepEqual((await client.beta.memoryStores.memories.list(reference.id, { view: "full" })).data.map((m) => (m as { content?: string }).content), ["Write short sentences."]);
@@ -509,7 +520,14 @@ describe("Managed Agents compatibility: memory stores", () => {
     const nextRepo = (await v2(`/v2/agents/cma_${next.id}`)).body.repoId as string;
     assert.equal((await readRepo(nextRepo, "mnt/memory/team-notes/later.md")).body.content, "For the next session.");
     assert.equal((await readRepo(nextRepo, "mnt/memory/team-notes/prefs.md")).body.content, "Use spaces now.");
-    assert.deepEqual((await v2(`/v2/agents/cma_${next.id}`)).body.workspace, { sessionDir: true }, "only read_write stores: the workspace stays writable");
+    assert.deepEqual(
+      (await v2(`/v2/agents/cma_${next.id}`)).body.workspace,
+      { sessionDir: true, memoryDir: true },
+      "only read_write stores: the workspace stays writable",
+    );
+    // A session without memory stores gets no /mnt/memory.
+    const bare = await client.beta.sessions.create({ agent: agentId, environment_id: envId });
+    assert.deepEqual((await v2(`/v2/agents/cma_${bare.id}`)).body.workspace, { sessionDir: true }, "no stores: no memoryDir");
   });
 
   it("refuses what Managed Agents refuses, and what camelRun cannot do, at attach time", async () => {
@@ -555,7 +573,7 @@ describe("Managed Agents compatibility: memory stores", () => {
       environment_id: roEnv.id,
       resources: [{ type: "memory_store", memory_store_id: store.id, access: "read_only" }],
     });
-    assert.deepEqual((await v2(`/v2/agents/cma_${ro.id}`)).body.workspace, { readOnly: true, sessionDir: true });
+    assert.deepEqual((await v2(`/v2/agents/cma_${ro.id}`)).body.workspace, { readOnly: true, sessionDir: true, memoryDir: true });
   });
 
   it("the importer copies a Managed Agents memory store with its memories, keeping the store id", async () => {

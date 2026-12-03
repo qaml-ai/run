@@ -235,6 +235,11 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     Agents facade sets it for its sessions and publishes `mnt/session/outputs/` through its Files API). It is part of
     the VM's policy (a VM is never reused across it) and is confirmed by the daemon. Only the Cloudflare Containers
     backend links it; an external `CAMELFS_URL` backend fails the command with `501 workspace_session_dir_unsupported`.
+  - `workspace: { memoryDir: true }` (with or without `sessionDir` and a read-only policy) links `/mnt/memory` to the
+    workspace's `mnt/memory/`: Claude Managed Agents' memory store path (the facade sets it for sessions with memory
+    stores). The link is root-owned; a read-only path below `mnt/memory/` stays read-only through it. It needs sandbox
+    policy 5 and daemon protocol 7, and is confirmed by the daemon; only the Cloudflare Containers backend links it (an
+    external `CAMELFS_URL` backend answers `501 workspace_memory_dir_unsupported`).
   - Sandbox policies are confirmed, never assumed. The agent's object, the lineage, the container and the daemon each
     echo the `network`, `workspace` and `sandbox` environment they applied; a missing or different echo (code from before the policy,
     during a rollout) is refused with `503 sandbox_policy_unconfirmed`, before any command runs. An unrestricted,

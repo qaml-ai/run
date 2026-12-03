@@ -55,7 +55,9 @@ async function startWorker(mode: string) {
 const delegateTo = (key: string) => `Go [CALL:delegate ${JSON.stringify({ prompt: "hello child", key })}]`;
 
 describe("holder-policy capability version", () => {
-  it("a read-only workspace needs version 4; sessionDir alone 3, an environment 2, a network 1", () => {
+  it("memoryDir needs version 5; a read-only workspace 4; sessionDir alone 3, an environment 2, a network 1", () => {
+    assert.equal(requiredSandboxPolicyVersion({ sessionDir: true, memoryDir: true }), 5);
+    assert.equal(requiredSandboxPolicyVersion({ readOnlyPaths: ["mnt/memory/ref"], sessionDir: true, memoryDir: true }), 5);
     assert.equal(requiredSandboxPolicyVersion({ readOnly: true }), 4);
     assert.equal(requiredSandboxPolicyVersion({ readOnlyPaths: ["ref"], sessionDir: true }), 4);
     assert.equal(requiredSandboxPolicyVersion({ sessionDir: true }), 3);
@@ -75,6 +77,25 @@ describe("holder-policy capability version", () => {
       // What version 3 does apply still works on it.
       assert.equal((await w.call("PUT", "/v2/agents/sd-v3", { model: "mock/echo", workspace: { sessionDir: true } })).status, 201);
       assert.equal((await w.call("PUT", "/v2/agents/net-v3", { model: "mock/echo", network: { allowedHosts: ["example.com"] } })).status, 201);
+    } finally {
+      await w.close();
+    }
+  });
+
+  it("a create with memoryDir on a version-4 object answers 503 and leaves no agent", { timeout: 120_000 }, async () => {
+    const w = await startWorker("v4");
+    try {
+      for (const [key, workspace] of [
+        ["md-v4", { sessionDir: true, memoryDir: true }],
+        ["mdro-v4", { readOnlyPaths: ["mnt/memory/ref"], sessionDir: true, memoryDir: true }],
+      ] as const) {
+        const put = await w.call("PUT", `/v2/agents/${key}`, { model: "mock/echo", builtins: ["files"], workspace });
+        assert.equal(put.status, 503, put.text);
+        assert.equal(put.body.error?.code, "sandbox_policy_unconfirmed");
+        assert.equal((await w.call("GET", `/v2/agents/${key}`)).status, 404, "no agent left behind");
+      }
+      // What version 4 does apply still works on it.
+      assert.equal((await w.call("PUT", "/v2/agents/rop-v4", { model: "mock/echo", workspace: { readOnlyPaths: ["ref"], sessionDir: true } })).status, 201);
     } finally {
       await w.close();
     }
