@@ -65,7 +65,7 @@ import {
 } from "../lib/egress.ts";
 import { imageHeader } from "../lib/image-header.ts";
 import { FILE_LIMITS } from "../lib/limits.ts";
-import { fetchWithoutRedirects } from "../lib/no-redirect.ts";
+import { fetchMcpWithRedirects, type McpCredentialsDropped } from "../lib/mcp-redirect.ts";
 import { computeRepoDiff } from "../lib/repo-diff.ts";
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../lib/webhook-url.ts";
 import { openToolHeaders } from "../lib/tool-header-seal.ts";
@@ -1616,6 +1616,11 @@ export interface CamelRunMcpExtensionOptions {
   onInputRequired?: (event: HumanInputRequiredEvent) => void | Promise<void>;
   /** Called when a parked MCP input wakes expired (pi owns expiry; the call returns an `input_expired` error). */
   onInputExpired?: (inputId: string) => void | Promise<void>;
+  /**
+   * Called when an MCP request was redirected to another origin and its credentials (`Authorization`, vault and custom
+   * headers) were dropped from that hop. Once per run, server and origin; the run records a warning.
+   */
+  onCredentialsDropped?: (event: McpCredentialsDropped) => void;
   /** Called if MCP tool discovery fails for any server (so callers do not cache an empty toolset). */
   onDiscoveryError?: (serverName: string, error: unknown) => void;
   fetch?: typeof globalThis.fetch;
@@ -1661,12 +1666,22 @@ function formatMcpCallResult(res: unknown): ToolExecutionResult {
   return textOutput(res);
 }
 
+/**
+ * The fetch of an MCP transport: the SSRF guard and the agent's network policy on every redirect hop, at most
+ * `MAX_MCP_REDIRECTS` hops, credentials only on the server's own origin (`lib/mcp-redirect.ts`), a deadline and a
+ * bounded body.
+ */
 export function createSafeMcpFetch(
   env: WebhookUrlEnv,
   ms: number,
   base: typeof globalThis.fetch = globalThis.fetch,
   signal?: AbortSignal | null,
   maxBytes = EGRESS_DEADLINES.mcpResponseBytes,
+  redirects?: {
+    server: { name: string; url: string };
+    network?: AgentConfig["network"];
+    onCredentialsDropped?: (event: McpCredentialsDropped) => void;
+  },
 ): typeof globalThis.fetch {
   return async (input, init) => {
     const rawUrl =
@@ -1675,12 +1690,31 @@ export function createSafeMcpFetch(
         : input instanceof URL
           ? input.toString()
           : input.url;
-    assertSafeWebhookUrl(rawUrl, env);
-    const res = await fetchWithoutRedirects(base, input, {
-      ...init,
-      signal: withDeadline(ms, init?.signal ?? signal),
-    });
+    const res = await fetchMcpWithRedirects(
+      base,
+      input,
+      { ...init, signal: withDeadline(ms, init?.signal ?? signal) },
+      {
+        env,
+        server: redirects?.server ?? { name: "mcp", url: rawUrl },
+        network: redirects?.network ?? null,
+        onCredentialsDropped: redirects?.onCredentialsDropped,
+      },
+    );
     return boundResponseBody(res, maxBytes);
+  };
+}
+
+/** One `onCredentialsDropped` call per run, server and target origin. */
+function credentialsDroppedOnce(options: CamelRunMcpExtensionOptions): ((event: McpCredentialsDropped) => void) | undefined {
+  const report = options.onCredentialsDropped;
+  const seen = new Set<string>();
+  return (event) => {
+    const key = `${options.getRunId?.() ?? ""} ${event.server} ${event.toOrigin}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    console.warn("MCP redirect to another origin: credentials dropped", event);
+    report?.(event);
   };
 }
 
@@ -1691,6 +1725,7 @@ async function discoverStandardMcpTools(
 ): Promise<ToolRegistration[]> {
   const safeUrl = assertSafeWebhookUrl(server.url, options.env).toString();
   const fetchImpl = options.fetch;
+  const redirects = { server, network: options.agent.network, onCredentialsDropped: options.onCredentialsDropped };
   const client = new McpClient({ name: "camelrun-v2", version: "2.0.0" });
   // Sealed header values (V2-L16) are opened for each transport only; one that can't be opened fails the turn by name.
   const headers = await openToolHeaders(options.env, options.agent.tenantId, { kind: "mcp", name: server.name }, server.headers);
@@ -1699,7 +1734,7 @@ async function discoverStandardMcpTools(
     url: safeUrl,
     headers,
     openGetStream: false,
-    fetch: createSafeMcpFetch(options.env, EGRESS_DEADLINES.mcpDiscoveryMs, fetchImpl, signal),
+    fetch: createSafeMcpFetch(options.env, EGRESS_DEADLINES.mcpDiscoveryMs, fetchImpl, signal, undefined, redirects),
   });
 
   try {
@@ -1733,6 +1768,8 @@ async function discoverStandardMcpTools(
                 EGRESS_DEADLINES.mcpCallMs,
                 fetchImpl,
                 context.abortSignal,
+                undefined,
+                redirects,
               ),
             });
             try {
@@ -1788,6 +1825,7 @@ async function discoverStandardMcpTools(
         options.env,
         { ...options.agent, mcpServers: [server] },
         signal,
+        { onCredentialsDropped: options.onCredentialsDropped },
       );
       if (discovered.length === 0) {
         // Note: `discoverMcpTools` swallows errors for non-auth servers and returns `[]`.
@@ -1811,6 +1849,7 @@ async function discoverStandardMcpTools(
                 env: options.env,
                 agent: options.agent,
                 call: { runId, callId: api.callId, actor, origin: options.getOrigin?.() },
+                onCredentialsDropped: options.onCredentialsDropped,
               },
               context.abortSignal,
             );
@@ -1917,6 +1956,7 @@ function buildSignedRuntimeMcpTool(
             env: options.env,
             agent: options.agent,
             call: { runId, callId: api.callId, actor, approval, origin: options.getOrigin?.() },
+            onCredentialsDropped: options.onCredentialsDropped,
           },
           context.abortSignal,
           mcpInput,
@@ -2006,6 +2046,7 @@ export async function createCamelRunMcpExtension(
   options: CamelRunMcpExtensionOptions,
   signal?: AbortSignal,
 ): Promise<Extension> {
+  options = { ...options, onCredentialsDropped: credentialsDroppedOnce(options) };
   const servers = options.agent.mcpServers ?? [];
   const genericServers = servers.filter((s) => s.auth?.type !== "runtime");
   const signedServers = servers.filter((s) => s.auth?.type === "runtime");
@@ -2015,7 +2056,9 @@ export async function createCamelRunMcpExtension(
       genericServers.map((server) => discoverStandardMcpTools(server, options, signal)),
     ),
     signedServers.length > 0
-      ? discoverMcpTools(options.env, { ...options.agent, mcpServers: signedServers }, signal)
+      ? discoverMcpTools(options.env, { ...options.agent, mcpServers: signedServers }, signal, {
+          onCredentialsDropped: options.onCredentialsDropped,
+        })
       : Promise.resolve([]),
   ]);
 

@@ -314,10 +314,14 @@ the run goes on. Workflows and other direct calls of a gated tool are refused wi
 
 Webhook tools, MCP servers and `web_fetch` are called from camelRun, not from the agent's sandbox. Webhook and MCP
 URLs must be `https://` on a public host name, with no credentials in the URL and no private, reserved, loopback or
-internal address (`invalid_webhook_url`); redirects are refused. `web_fetch` takes HTTP and HTTPS URLs on public
+internal address (`invalid_webhook_url`). Webhook tools refuse redirects. MCP servers follow up to 5 redirects (a
+`307` for a trailing slash, a moved endpoint), each hop checked by the same guard and, under a `network` policy, on
+the server's own host or `allowedHosts`; a POST follows only `307` and `308`. The `Authorization` header, vault
+credentials and every custom header go only to the server's own origin: a hop to another origin carries only the MCP
+protocol headers, and the run records a `run_warning` (`mcp_redirect_credentials_dropped`). `web_fetch` takes HTTP and HTTPS URLs on public
 hosts, checks each of up to 5 redirects, has 30 seconds, and returns up to `maxChars` characters of the body (default
-16,000), reading at most 2 MiB. The agent's `network` policy limits `web_fetch` and `web_search`, but
-not webhook tools or MCP servers.
+16,000), reading at most 2 MiB. The agent's `network` policy limits `web_fetch`, `web_search` and MCP redirects,
+but not webhook tools or an MCP server's configured URL.
 
 ## Network policy: `network`
 

@@ -2128,6 +2128,18 @@ export class PiAgentEngine {
         },
         onInputRequired: (ev) => this.handleInputRequired(ev),
         onInputExpired: (inputId) => this.handleInputExpired(inputId),
+        // A redirect to another origin drops the server's credentials: visible, never silent.
+        onCredentialsDropped: (event) => {
+          const runId = this.getOrRehydrateActiveTracker()?.runId ?? null;
+          this.host.recordAndBroadcastEvent(runId, "run_warning", {
+            ...(runId ? { runId } : {}),
+            code: "mcp_redirect_credentials_dropped",
+            servers: [event.server],
+            message:
+              `MCP server '${event.server}' redirected from ${event.fromOrigin} to ${event.toOrigin}; ` +
+              `its credentials (${event.headers.join(", ")}) were not sent there. Set the server's URL to the new endpoint.`,
+          });
+        },
         onDiscoveryError: (name, error) => {
           hadDiscoveryError = true;
           unreachable.push({ name, error: scrubProviderError(error instanceof Error ? error.message : String(error), 200) });

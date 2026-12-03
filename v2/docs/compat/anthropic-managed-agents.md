@@ -804,8 +804,9 @@ camelRun's choices (Anthropic documents none):
   credential; a child thread already started keeps the header it was created with until the session ends.
 - **Where the token goes.** It becomes the MCP server's `Authorization` header on the session's camelRun agent
   (replacing one set through `/v2`), exactly like an MCP header set through `/v2`: stored with the agent, redacted on
-  every read (`"***"`), sent only to that server's URL, never into the sandbox, never logged. MCP calls refuse
-  redirects, so the header never follows one to another host.
+  every read (`"***"`), sent only to that server's origin, never into the sandbox, never logged. MCP calls follow
+  up to 5 redirects, but the header goes only to the server's own origin: a hop to another origin is sent without
+  it, and the run records a `run_warning` (`mcp_redirect_credentials_dropped`).
 - **Storage.** Vaults and credentials are facade documents in the caller's TenantDO (`cma.vault`,
   `cma.vault_credential`, and `cma.vault_key`, one row per active (vault, URL) pair, written only if absent, which
   makes the 409 exact). The token is sealed with `VAULT_SECRET` (AES-GCM) with the tenant and credential id as
