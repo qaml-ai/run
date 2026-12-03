@@ -150,7 +150,7 @@ const cases = {
         resetsAt: "2027-01-01T00:00:00.000Z" } });
     };
     await preview(2000, "This leaves $1,952.17 under your monthly cap.", false);
-    await preview(20, "New runs and new paid calls are refused until the 1st (UTC) or until you raise the cap. Work already running can finish within the budget it started with.", true);
+    await preview(20, "New runs and paid calls on camelRun models are refused until the 1st (UTC) or until you raise the cap. Runs on your own model keys can still start and use running time, and work already running can finish within the budget it started with.", true);
     assert.equal((await a.get()).monthlyCapUsd, 1000);
     assert.deepEqual(await a.stub.listOpsAudit(), []);
     expect(await a.patch({ monthlyCapUsd: 51 }, key), 200);
