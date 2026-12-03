@@ -1,3 +1,7 @@
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import { DoSqlite } from "./effect/do-sqlite.ts";
 import type { SettleUsageInput } from "./settlement.ts";
 
 const usageColumns = "day, model, runs_count, own_key_runs, input_tokens, output_tokens, cache_read_tokens, vm_ms, agent_ms, cost_usd";
@@ -23,37 +27,46 @@ export function recordDailyUsage(sql: SqlStorage, day: string, input: SettleUsag
   }
 }
 
-function firstUsageDay(days: number) {
+function firstUsageDay(days: number, now: number) {
   const clamped = Math.min(365, Math.max(1, Math.floor(days)));
-  return new Date(Date.now() - (clamped - 1) * 86_400_000).toISOString().slice(0, 10);
+  return new Date(now - (clamped - 1) * 86_400_000).toISOString().slice(0, 10);
 }
 
 function usageKind(model: string) {
   return model.startsWith("image:") ? "image" : "turn";
 }
 
-type UsageTotals = {
-  cost: number;
-  responses: number;
-  input: number;
-  output: number;
-  vmMs: number;
-  agentMs: number;
+const usageTotals = {
+  cost: Schema.Number,
+  responses: Schema.Number,
+  input: Schema.Number,
+  output: Schema.Number,
+  vmMs: Schema.Number,
+  agentMs: Schema.Number,
 };
+const totalRow = Schema.Struct(usageTotals);
+type UsageTotals = { -readonly [K in keyof typeof totalRow.Type]: (typeof totalRow.Type)[K] };
+const dailyRow = Schema.Struct({ ...usageTotals, day: Schema.String, model: Schema.String, agentMs: Schema.NullOr(Schema.Number) });
+const agentModelRow = Schema.Struct({ ...usageTotals, agentId: Schema.String, model: Schema.String });
+const attributedRow = Schema.Struct({ ...usageTotals, count: Schema.Number });
+const agentKeyRow = Schema.Struct({ id: Schema.String, agent_key: Schema.String });
+const stampRow = Schema.Struct({ v: Schema.String });
 
-export function readUsageDays(sql: SqlStorage, days: number, agentId?: string) {
+export const readUsageDaysEffect = Effect.fn("TenantUsage.readDays")(function*(days: number, agentId?: string) {
+  const sqlite = yield* DoSqlite;
+  const since = firstUsageDay(days, yield* Clock.currentTimeMillis);
   const source = agentId === undefined ? "usage_daily WHERE day >= ?" : "usage_agent_daily WHERE agent_id = ? AND day >= ?";
-  const rows = sql.exec<UsageTotals & { day: string; model: string }>(
+  const rows = yield* sqlite.queryDecoded(dailyRow,
     `SELECT day, model, cost_usd AS cost, runs_count AS responses, input_tokens AS input, output_tokens AS output,
        vm_ms AS vmMs, agent_ms AS agentMs FROM ${source} ORDER BY day DESC, model ASC`,
-    ...(agentId === undefined ? [] : [agentId]), firstUsageDay(days),
+    ...(agentId === undefined ? [] : [agentId]), since,
   );
   // Preserve the original /v2/usage field order for both daily views.
-  return rows.toArray().map(({ day, model, cost, responses, input, output, vmMs, agentMs }) => ({
+  return rows.map(({ day, model, cost, responses, input, output, vmMs, agentMs }) => ({
     day, model, kind: usageKind(model), cost: Number(cost), platformCost: Number(cost),
     responses: Number(responses), input: Number(input), output: Number(output), vmMs: Number(vmMs), agentMs: Number(agentMs ?? 0),
   }));
-}
+});
 
 const sumUsage = `COALESCE(SUM(cost_usd), 0) AS cost, COALESCE(SUM(runs_count), 0) AS responses,
   COALESCE(SUM(input_tokens), 0) AS input, COALESCE(SUM(output_tokens), 0) AS output,
@@ -89,15 +102,16 @@ function remainder(total: UsageTotals, part: UsageTotals): UsageTotals {
  * SQLite ranks the agents and only the top `limit` are held here: a large account has thousands of agents in a range
  * (about 1,200 agent and model pairs a day on the busiest one, measured 2026-12-01).
  */
-export function readUsageByAgent(sql: SqlStorage, days: number, limit: number) {
-  const since = firstUsageDay(days);
+export const readUsageByAgentEffect = Effect.fn("TenantUsage.readByAgent")(function*(days: number, limit: number) {
+  const sqlite = yield* DoSqlite;
+  const since = firstUsageDay(days, yield* Clock.currentTimeMillis);
   const top = Math.min(1000, Math.max(1, Math.floor(limit)));
   // V2-L17: the unary + keeps the ranking on the primary key's day range. Grouping by a bare agent_id makes SQLite
   // walk the whole (agent_id, day) index instead, every day kept (400), to skip a sort. The outer read then seeks that
   // index once per ranked agent, so it reads only the top agents' rows.
   const ranked = `SELECT agent_id FROM usage_agent_daily WHERE day >= ?1 GROUP BY +agent_id
     ORDER BY SUM(cost_usd) DESC, SUM(runs_count) DESC, agent_id ASC LIMIT ?2`;
-  const rows = sql.exec<UsageTotals & { agentId: string; model: string }>(
+  const rows = yield* sqlite.queryDecoded(agentModelRow,
     `SELECT agent_id AS agentId, model, ${sumUsage} FROM usage_agent_daily
      WHERE day >= ?1 AND agent_id IN (${ranked}) GROUP BY agent_id, model`, since, top,
   );
@@ -117,7 +131,7 @@ export function readUsageByAgent(sql: SqlStorage, days: number, limit: number) {
   // DO SQLite accepts at most 100 bound parameters per statement.
   for (let i = 0; i < shown.length; i += 100) {
     const ids = shown.slice(i, i + 100).map(agent => agent.agentId);
-    const entries = sql.exec<{ id: string; agent_key: string }>(
+    const entries = yield* sqlite.queryDecoded(agentKeyRow,
       `SELECT id, agent_key FROM agents_index WHERE id IN (${ids.map(() => "?").join(", ")})`, ...ids,
     );
     for (const { id, agent_key } of entries) keys.set(id, agent_key);
@@ -127,19 +141,20 @@ export function readUsageByAgent(sql: SqlStorage, days: number, limit: number) {
     models: agent.models.sort((a, b) => b.cost - a.cost || a.model.localeCompare(b.model)),
   }));
 
-  const { count, ...attributed } = sql.exec<UsageTotals & { count: number }>(
+  const [rollup] = yield* sqlite.queryDecoded(attributedRow,
     `SELECT COUNT(DISTINCT agent_id) AS count, ${sumUsage} FROM usage_agent_daily WHERE day >= ?1`, since,
-  ).one();
+  );
+  const { count, ...attributed } = rollup!;
   const shownTotals = { ...zeroUsage };
   for (const agent of agents) addTotals(shownTotals, agent);
   const others = Number(count) - agents.length;
-  const total = sql.exec<UsageTotals>(`SELECT ${sumUsage} FROM usage_daily WHERE day >= ?1`, since).one();
-  const stamp = sql.exec<{ v: string }>("SELECT v FROM tenant_kv WHERE k = 'usage_by_agent_since'").toArray()[0];
+  const [total] = yield* sqlite.queryDecoded(totalRow, `SELECT ${sumUsage} FROM usage_daily WHERE day >= ?1`, since);
+  const [stamp] = yield* sqlite.queryDecoded(stampRow, "SELECT v FROM tenant_kv WHERE k = 'usage_by_agent_since'");
   return {
-    days: readUsageDays(sql, days),
+    days: yield* readUsageDaysEffect(days),
     agents,
     otherAgents: others > 0 ? { count: others, ...remainder(attributed, shownTotals) } : null,
-    unattributed: remainder(total, attributed),
+    unattributed: remainder(total!, attributed),
     attributedSince: stamp ? new Date(Number(stamp.v)).toISOString().slice(0, 10) : null,
   };
-}
+});

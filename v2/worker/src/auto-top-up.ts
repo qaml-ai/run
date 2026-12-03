@@ -1,8 +1,19 @@
-import { billingPage, creditPrice, isAutoTopUpReadOrOff, PURPOSE, stripeFetch, stripeRequest, type StripeObject } from "./billing-stripe.ts";
+import * as Clock from "effect/Clock";
+import * as Config from "effect/Config";
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { billingPage, creditPrice, isAutoTopUpReadOrOff, PURPOSE, StripeBillingService, type StripeObject } from "./billing-stripe.ts";
 import { nextMonthStartUtc } from "./funding-guard.ts";
 import { isSuspended } from "./abuse-controls.ts";
 import { recordCriticalSignal } from "./critical-signal.ts";
-import { ApiError, type AuthContext, type Env } from "./types.ts";
+import { BillingConfig } from "./effect/config-billing.ts";
+import { DoSqlite } from "./effect/do-sqlite.ts";
+import { EgressHttpClient } from "./effect/egress.ts";
+import { BadRequestError, ConflictError, ForbiddenError, ProviderError, ServiceUnavailableError, toApiError, type DomainError } from "./effect/errors.ts";
+import type { AuthContext, Env } from "./types.ts";
 import type { TenantProfile } from "./tenant-do.ts";
 
 export const AUTO_TOP_UP_JOB = "tenant:auto-top-up";
@@ -24,8 +35,65 @@ type Row = {
   attempt_created_at: number | null;
 };
 
-const invalid = (message: string) => new ApiError(400, "invalid_request", message);
-const badStripe = () => new ApiError(502, "stripe_unavailable", "Stripe didn't save the card as expected. Try adding it again.");
+const invalid = (message: string) => new BadRequestError({ code: "invalid_request", message });
+const conflict = (code: string, message: string) => new ConflictError({ code, message });
+const badStripe = () => new ProviderError({
+  code: "stripe_unavailable", message: "Stripe didn't save the card as expected. Try adding it again.",
+});
+
+const readFields = Schema.decodeUnknownOption(Schema.Record(Schema.String, Schema.Unknown));
+const validThreshold = Schema.is(Schema.Finite.check(
+  Schema.isBetween({ minimum: 1, maximum: 1000 }),
+  Schema.makeFilter((usd) => Math.abs(usd * 100 - Math.round(usd * 100)) <= 1e-8),
+));
+const readCustomer = Schema.decodeUnknownOption(Schema.Struct({
+  id: Schema.String.check(Schema.isPattern(/^cus_[a-zA-Z0-9]+$/)),
+  livemode: Schema.Boolean,
+}));
+const readSetupSession = Schema.decodeUnknownOption(Schema.Struct({
+  id: Schema.NonEmptyString, livemode: Schema.Boolean, mode: Schema.Literal("setup"), url: Schema.String,
+}));
+const readCompletedSetup = Schema.decodeUnknownOption(Schema.Struct({
+  id: Schema.String, livemode: Schema.Boolean, mode: Schema.Literal("setup"), status: Schema.Literal("complete"),
+  customer: Schema.NullOr(Schema.String),
+  setup_intent: Schema.Struct({
+    status: Schema.Literal("succeeded"),
+    payment_method: Schema.Struct({
+      id: Schema.NonEmptyString,
+      type: Schema.Literal("card"),
+      card: Schema.Struct({ brand: Schema.String, last4: Schema.String.check(Schema.isPattern(/^\d{4}$/)) }),
+    }),
+  }),
+}));
+const readSucceededIntent = Schema.decodeUnknownOption(Schema.Struct({
+  id: Schema.String.check(Schema.isPattern(/^pi_[a-zA-Z0-9]+$/)),
+  status: Schema.Literal("succeeded"), livemode: Schema.Boolean, currency: Schema.Literal("usd"),
+  amount: Schema.Number, amount_received: Schema.Number,
+  customer: Schema.NullOr(Schema.String), payment_method: Schema.NullOr(Schema.String),
+  metadata: Schema.Struct({ order: Schema.String }),
+}));
+
+function withStripe<A>(env: Env, request: Effect.Effect<A, DomainError, StripeBillingService>) {
+  let provider = ConfigProvider.fromUnknown(env);
+  if (env.STRIPE_BILLING_URL === "") {
+    provider = ConfigProvider.orElse(provider, ConfigProvider.fromUnknown({ STRIPE_BILLING_URL: "" }, { preserveEmptyStrings: true }));
+  }
+  const config = BillingConfig.layer.pipe(Layer.provide(ConfigProvider.layer(provider)));
+  return request.pipe(
+    Effect.provide(StripeBillingService.layer.pipe(Layer.provide(Layer.mergeAll(config, EgressHttpClient.layer)))),
+    Effect.mapError((error) => error instanceof Config.ConfigError
+      ? new ServiceUnavailableError({ code: "stripe_unavailable", message: "Stripe billing is not configured for this environment" })
+      : error),
+  );
+}
+
+const requestStripe = Effect.fn("AutoTopUp.requestStripe")((env: Env, path: string, body?: URLSearchParams, key?: string) =>
+  withStripe(env, StripeBillingService.use((stripe) => stripe.stripeRequest(path, body, key))));
+
+const fetchStripe = Effect.fn("AutoTopUp.fetchStripe")((env: Env, path: string, body?: URLSearchParams, key?: string) =>
+  withStripe(env, StripeBillingService.use((stripe) => stripe.stripeFetch(path, body, key))).pipe(
+    Effect.catchCause(() => Effect.succeed(null)),
+  ));
 
 // V2-L28. The tenant owns the card and the single outstanding charge. Only the alarm sends money.
 export class AutoTopUp {
@@ -109,7 +177,9 @@ export class AutoTopUp {
   /** Ops unlock names the revision it read, so a replayed unlock can't clear a lock from a newer dispute. */
   unlock(revision: number, attemptId?: string) {
     const r = this.row();
-    if (revision !== this.revisionOf(r)) throw new ApiError(409, "auto_top_up_changed", "Auto top-up changed since you read it. Read it again and retry.");
+    if (revision !== this.revisionOf(r)) {
+      throw toApiError(conflict("auto_top_up_changed", "Auto top-up changed since you read it. Read it again and retry."));
+    }
     const locked = r ? r.locked : Number(this.isLocked(r));
     if (!r && locked) this.storage.kv.put(PENDING, { revision: revision + 1, locked: false } satisfies Pending);
     const clearedAttempt = r?.attempt_state === "unknown" && r.attempt_id === attemptId ? r.attempt_id : null;
@@ -122,7 +192,7 @@ export class AutoTopUp {
     const r = this.row();
     if (customer && (customer === r?.customer_id || customer === r?.attempt_customer_id)) return;
     this.alert("stripe_credit_conflict", { refId });
-    throw new ApiError(502, "stripe_credit_conflict", "The Stripe customer does not match this account");
+    throw toApiError(new ProviderError({ code: "stripe_credit_conflict", message: "The Stripe customer does not match this account" }));
   }
 
   private alert(event: "auto_top_up_unconfirmed" | "auto_top_up_disputed" | "stripe_credit_conflict", fields: { attempt?: string; refId?: string } = {}) {
@@ -132,59 +202,71 @@ export class AutoTopUp {
   }
 
   async change(auth: AutoTopUpAuth, action: AutoTopUpAction, body: unknown, requestUrl: string) {
+    return Effect.runPromise(this.changeEffect(auth, action, body, requestUrl).pipe(Effect.mapError(toApiError)));
+  }
+
+  private readonly changeEffect = Effect.fn("AutoTopUp.change")({ self: this }, function*(
+    this: AutoTopUp, auth: AutoTopUpAuth, action: AutoTopUpAction, body: unknown, requestUrl: string,
+  ) {
     const readOrOff = isAutoTopUpReadOrOff(action, body);
     if (this.env.STRIPE_AUTO_TOP_UP !== "on" && (!readOrOff || !this.row())) return null;
     if (action === "read") return this.summary();
     if (!readOrOff && !this.canEnableCharges(auth)) {
-      throw new ApiError(403, "auto_top_up_forbidden", "This sign-in can't turn on auto top-up, change it or add a card. Any API key can read it or turn it off.");
+      return yield* new ForbiddenError({
+        code: "auto_top_up_forbidden",
+        message: "This sign-in can't turn on auto top-up, change it or add a card. Any API key can read it or turn it off.",
+      });
     }
-    const fields = body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : null;
-    if (!fields) throw invalid("Expected a JSON object");
+    const fields = Option.getOrUndefined(readFields(body));
+    if (!fields) return yield* invalid("Expected a JSON object");
     const r = this.row();
     // A turn-off on an account with no row (never enrolled, or the flag going off) has nothing to turn off: no row.
     if (readOrOff && !r) return this.summary();
-    if (action === "card") return this.setup(r, requestUrl);
-    if (action === "complete") await this.complete(r, fields.sessionId);
+    if (action === "card") return yield* this.setup(r, requestUrl);
+    if (action === "complete") yield* this.complete(r, fields.sessionId);
     if (action === "remove" && r) this.write("payment_method_id=NULL, card_brand=NULL, card_last4=NULL, setup_session_id=NULL, enabled=0, off_reason='card_removed'");
     if (action === "settings") {
       const { enabled, thresholdUsd, amountUsd, revision } = fields;
       if ((enabled === undefined && thresholdUsd === undefined && amountUsd === undefined) || Object.keys(fields).some(k => !["enabled", "thresholdUsd", "amountUsd", "revision"].includes(k)) ||
-          (enabled !== undefined && typeof enabled !== "boolean")) throw invalid("Expected enabled, thresholdUsd or amountUsd");
+          (enabled !== undefined && typeof enabled !== "boolean")) return yield* invalid("Expected enabled, thresholdUsd or amountUsd");
       const turningOn = enabled === true && !r?.enabled;
       // Any request that says enabled:true, or names a revision, must match the current one: a replayed turn-on
       // that also carries settings can't overwrite newer settings while it's already on.
-      if ((enabled === true || revision !== undefined) && revision !== this.revisionOf(r)) throw new ApiError(409, "auto_top_up_changed", "Auto top-up changed since this page loaded. Reload it and try again.");
+      if ((enabled === true || revision !== undefined) && revision !== this.revisionOf(r)) {
+        return yield* conflict("auto_top_up_changed", "Auto top-up changed since this page loaded. Reload it and try again.");
+      }
       const threshold = thresholdUsd === undefined ? (r?.threshold_cents ?? 500) / 100 : thresholdUsd;
       const amount = amountUsd === undefined ? (r?.amount_cents ?? 2000) / 100 : amountUsd;
       const cents = creditPrice(amount).creditMicros / 10_000;
-      if (typeof threshold !== "number" || !Number.isFinite(threshold) || threshold < 1 || threshold > 1000 ||
-          Math.abs(threshold * 100 - Math.round(threshold * 100)) > 1e-8 || cents < Math.round(threshold * 100))
-        throw invalid("The threshold must be $1 to $1,000 in whole cents, and no more than the amount.");
+      if (!validThreshold(threshold) || cents < Math.round(threshold * 100)) {
+        return yield* invalid("The threshold must be $1 to $1,000 in whole cents, and no more than the amount.");
+      }
       if (enabled === true) {
         if (r?.attempt_id) {
-          await this.schedule();
-          throw new ApiError(409, "charge_unconfirmed", "We're still checking the last charge with Stripe. Try again in a few minutes.");
+          yield* Effect.promise(() => this.schedule());
+          return yield* conflict("charge_unconfirmed", "We're still checking the last charge with Stripe. Try again in a few minutes.");
         }
-        if (this.isLocked(r)) throw new ApiError(409, "auto_top_up_locked", "Auto top-up is locked after a disputed charge. Email support@camelai.com to unlock it.");
-        if (!r?.payment_method_id) throw new ApiError(409, "card_required", "Add a card before turning on auto top-up.");
-        if (!this.profile().monthlyCapUsd) throw new ApiError(409, "monthly_cap_required", "Auto top-up needs a monthly cap. Email support@camelai.com to set one.");
+        if (this.isLocked(r)) return yield* conflict("auto_top_up_locked", "Auto top-up is locked after a disputed charge. Email support@camelai.com to unlock it.");
+        if (!r?.payment_method_id) return yield* conflict("card_required", "Add a card before turning on auto top-up.");
+        if (!this.profile().monthlyCapUsd) return yield* conflict("monthly_cap_required", "Auto top-up needs a monthly cap. Email support@camelai.com to set one.");
       }
       this.write("threshold_cents=?, amount_cents=?, enabled=?, off_reason=?", Math.round(threshold * 100), cents,
         Number(enabled ?? r?.enabled ?? 0), enabled === false ? "turned_off" : enabled === true ? null : r?.off_reason ?? null);
-      if (turningOn) await this.maybeTopUp();
+      if (turningOn) yield* Effect.promise(() => this.maybeTopUp());
     }
     return this.summary();
-  }
+  });
 
-  private async setup(r: Row | undefined, requestUrl: string) {
+  private readonly setup = Effect.fn("AutoTopUp.setup")({ self: this }, function*(this: AutoTopUp, r: Row | undefined, requestUrl: string) {
     const tenant = this.profile().id;
     const page = billingPage(this.env, requestUrl);
     let customer = r?.customer_id;
     if (!customer) {
-      const result = await stripeRequest(this.env, "customers", new URLSearchParams({ "metadata[tenant]": tenant }),
+      const result = yield* requestStripe(this.env, "customers", new URLSearchParams({ "metadata[tenant]": tenant }),
         `camelrun:auto-top-up:customer:${tenant}`);
-      if (result.livemode !== (this.env.STRIPE_MODE === "live") || !/^cus_[a-zA-Z0-9]+$/.test(result.id)) throw badStripe();
-      customer = result.id as string;
+      const saved = Option.getOrUndefined(readCustomer(result));
+      if (!saved || saved.livemode !== (this.env.STRIPE_MODE === "live")) return yield* badStripe();
+      customer = saved.id;
       this.write("customer_id=?", customer);
     }
     // A slow Stripe answer must not replace a newer card page (or undo a removal) that landed meanwhile.
@@ -193,32 +275,34 @@ export class AutoTopUp {
     const cancel = page.toString();
     page.searchParams.set("card", "saved");
     page.searchParams.set("session_id", "{CHECKOUT_SESSION_ID}");
-    const session = await stripeRequest(this.env, "checkout/sessions", new URLSearchParams({
+    const result = yield* requestStripe(this.env, "checkout/sessions", new URLSearchParams({
       mode: "setup", currency: "usd", customer, "payment_method_types[0]": "card",
       "metadata[tenant]": tenant, "metadata[purpose]": "auto-top-up-card", cancel_url: cancel,
       success_url: page.toString().replace("session_id=%7BCHECKOUT_SESSION_ID%7D", "session_id={CHECKOUT_SESSION_ID}"),
     }));
+    const session = Option.getOrUndefined(readSetupSession(result));
+    if (!session || session.livemode !== (this.env.STRIPE_MODE === "live")) return yield* badStripe();
     const url = URL.canParse(session.url) ? new URL(session.url) : null;
-    if (session.livemode !== (this.env.STRIPE_MODE === "live") || session.mode !== "setup" || typeof session.id !== "string" || !session.id ||
-        url?.origin !== "https://checkout.stripe.com" || url.username || url.password) throw badStripe();
+    if (url?.origin !== "https://checkout.stripe.com" || url.username || url.password) return yield* badStripe();
     if (!this.write("setup_session_id=? WHERE revision=?", session.id, revision).rowsWritten) {
-      throw new ApiError(409, "card_setup_mismatch", "Auto top-up changed while the card page was opening. Add the card again.");
+      return yield* conflict("card_setup_mismatch", "Auto top-up changed while the card page was opening. Add the card again.");
     }
     return { url: url.href };
-  }
+  });
 
-  private async complete(r: Row | undefined, id: unknown) {
-    const stale = () => new ApiError(409, "card_setup_mismatch", "This card page is out of date. Add the card again.");
-    if (typeof id !== "string" || id !== r?.setup_session_id) throw stale();
-    const s = await stripeRequest(this.env, `checkout/sessions/${encodeURIComponent(id)}?expand[]=setup_intent.payment_method`);
-    const pm = s.setup_intent?.payment_method;
-    if (s.id !== id || s.mode !== "setup" || s.status !== "complete" || s.livemode !== (this.env.STRIPE_MODE === "live") ||
-        s.customer !== r.customer_id || s.setup_intent?.status !== "succeeded" || pm?.type !== "card" || typeof pm.id !== "string" || !pm.id ||
-        typeof pm.card?.brand !== "string" || typeof pm.card.last4 !== "string" || !/^\d{4}$/.test(pm.card.last4)) throw badStripe();
+  private readonly complete = Effect.fn("AutoTopUp.complete")({ self: this }, function*(this: AutoTopUp, r: Row | undefined, id: unknown) {
+    const stale = () => conflict("card_setup_mismatch", "This card page is out of date. Add the card again.");
+    if (typeof id !== "string" || id !== r?.setup_session_id) return yield* stale();
+    const result = yield* requestStripe(this.env, `checkout/sessions/${encodeURIComponent(id)}?expand[]=setup_intent.payment_method`);
+    const session = Option.getOrUndefined(readCompletedSetup(result));
+    if (!session || session.id !== id || session.livemode !== (this.env.STRIPE_MODE === "live") || session.customer !== r.customer_id) {
+      return yield* badStripe();
+    }
+    const pm = session.setup_intent.payment_method;
     if (!this.write(`payment_method_id=?, card_brand=?, card_last4=?, setup_session_id=NULL,
       off_reason=CASE WHEN off_reason IN ('declined','authentication_required','expired_card','charge_failed','card_removed')
-                      THEN NULL ELSE off_reason END WHERE setup_session_id=?`, pm.id, pm.card.brand, pm.card.last4, id).rowsWritten) throw stale();
-  }
+                      THEN NULL ELSE off_reason END WHERE setup_session_id=?`, pm.id, pm.card.brand, pm.card.last4, id).rowsWritten) return yield* stale();
+  });
 
   private chargeTime(r: Row, now: number) {
     if (!r.enabled || r.locked || !r.payment_method_id) return null;
@@ -233,13 +317,17 @@ export class AutoTopUp {
   }
 
   async maybeTopUp() {
+    return Effect.runPromise(this.maybeTopUpEffect());
+  }
+
+  private readonly maybeTopUpEffect = Effect.fn("AutoTopUp.maybeTopUp")({ self: this }, function*(this: AutoTopUp) {
     if (this.env.STRIPE_AUTO_TOP_UP !== "on") return;
     const r = this.row();
     if (!r) return;
-    if (r.attempt_id) return this.schedule();
-    const time = this.chargeTime(r, Date.now());
-    if (time !== null) await this.schedule(time);
-  }
+    if (r.attempt_id) return yield* Effect.promise(() => this.schedule());
+    const time = this.chargeTime(r, yield* Clock.currentTimeMillis);
+    if (time !== null) yield* Effect.promise(() => this.schedule(time));
+  });
 
   private markUnknown(order: string, reason = "unconfirmed") {
     this.turnOff(reason);
@@ -253,6 +341,13 @@ export class AutoTopUp {
   }
 
   async run(): Promise<number | null> {
+    return Effect.runPromise(this.runEffect().pipe(
+      Effect.provide(DoSqlite.fromStorage(this.storage)),
+      Effect.mapError((error) => error.cause),
+    ));
+  }
+
+  private readonly runEffect = Effect.fn("AutoTopUp.run")({ self: this }, function*(this: AutoTopUp) {
     let r = this.row();
     if (!r) return null;
     const lookup = !!r.attempt_id;
@@ -260,7 +355,8 @@ export class AutoTopUp {
       if (r.attempt_state === "open") this.markUnknown(r.attempt_id!);
     } else {
       if (this.env.STRIPE_AUTO_TOP_UP !== "on") return null;
-      const now = Date.now(), time = this.chargeTime(r, now);
+      const now = yield* Clock.currentTimeMillis;
+      const time = this.chargeTime(r, now);
       if (time !== now) return time;
       r = this.sql.exec<Row>(`UPDATE auto_top_up SET attempt_id=?, attempt_state='open', attempt_amount_cents=amount_cents,
         attempt_customer_id=customer_id, attempt_payment_method_id=payment_method_id, attempt_created_at=? RETURNING *`,
@@ -272,40 +368,43 @@ export class AutoTopUp {
     let intent: StripeObject | undefined, error: StripeObject | undefined;
     let definite = false;
     if (lookup) {
-      if (Date.now() < created + LOOKUP_DELAY) return created + LOOKUP_DELAY;
+      if ((yield* Clock.currentTimeMillis) < created + LOOKUP_DELAY) return created + LOOKUP_DELAY;
       const query = new URLSearchParams({ customer, "created[gte]": String(Math.floor(created / 1000) - 300), limit: "100" });
       for (;;) {
-        const result = await stripeFetch(this.env, `payment_intents?${query}`);
+        const result = yield* fetchStripe(this.env, `payment_intents?${query}`);
         if (this.row()?.attempt_id !== order) return null; // Ops cleared it while Stripe answered.
-        if (result?.status !== 200 || !Array.isArray(result.body.data)) return Date.now() + LOOKUP_DELAY;
+        if (result?.status !== 200 || !Array.isArray(result.body.data)) return (yield* Clock.currentTimeMillis) + LOOKUP_DELAY;
         intent = result.body.data.find((pi: StripeObject) => pi.metadata?.order === order);
         if (intent) break;
         const cursor = result.body.data.at(-1)?.id;
-        if (!result.body.has_more || !cursor || cursor === query.get("starting_after")) return Date.now() + LOOKUP_DELAY;
+        if (!result.body.has_more || !cursor || cursor === query.get("starting_after")) return (yield* Clock.currentTimeMillis) + LOOKUP_DELAY;
         query.set("starting_after", cursor);
       }
       definite = true;
     } else {
-      const result = await stripeFetch(this.env, "payment_intents", new URLSearchParams({
+      const body = new URLSearchParams({
         amount: String(price.totalCents), currency: "usd", customer, payment_method: method, confirm: "true", off_session: "true",
         "payment_method_types[0]": "card", "metadata[purpose]": PURPOSE, "metadata[credit]": String(price.creditMicros),
         "metadata[order]": order, "metadata[tenant]": this.profile().id, "metadata[auto_top_up]": "1",
-      }), `camelrun:auto-top-up:${order}`);
-      error = result?.body.error;
+      });
+      const result = yield* fetchStripe(this.env, "payment_intents", body, `camelrun:auto-top-up:${order}`);
+      error = Option.getOrUndefined(readFields(result?.body.error));
       intent = result?.status === 200 ? result.body : error?.payment_intent;
       definite = !!result && (result.status === 200 || (result.status >= 400 && result.status < 500 && result.status !== 409 && intent?.status !== "succeeded"));
     }
     const succeeded = intent?.status === "succeeded";
-    const matches = succeeded && /^pi_[a-zA-Z0-9]+$/.test(intent!.id) && intent!.amount === price.totalCents &&
-      intent!.amount_received === price.totalCents && intent!.livemode === (this.env.STRIPE_MODE === "live") &&
-      intent!.currency === "usd" && intent!.customer === customer && intent!.payment_method === method && intent!.metadata?.order === order;
-    if (!definite || intent?.status === "processing" || (succeeded && !matches)) {
+    const paid = succeeded ? Option.getOrUndefined(readSucceededIntent(intent)) : undefined;
+    const receipt = paid && paid.amount === price.totalCents && paid.amount_received === price.totalCents &&
+      paid.livemode === (this.env.STRIPE_MODE === "live") && paid.customer === customer &&
+      paid.payment_method === method && paid.metadata.order === order ? paid : undefined;
+    if (!definite || intent?.status === "processing" || (succeeded && !receipt)) {
       if (!lookup) this.markUnknown(order);
-      return Date.now() + LOOKUP_DELAY;
+      return (yield* Clock.currentTimeMillis) + LOOKUP_DELAY;
     }
-    if (matches) {
-      this.storage.transactionSync(() => {
-        this.credit({ refId: `stripe:${intent!.id}`, amountUsd: amount, note: "Auto top-up" });
+    if (receipt) {
+      const db = yield* DoSqlite;
+      yield* db.transactionSync(() => {
+        this.credit({ refId: `stripe:${receipt.id}`, amountUsd: amount, note: "Auto top-up" });
         this.clearAttempt(order);
       });
       return null;
@@ -317,15 +416,17 @@ export class AutoTopUp {
     if (intent && intent.status !== "canceled") {
       const pi = typeof intent === "string" ? intent : intent.id;
       // A lookup can retry a cancellation even if Stripe cached the first cancellation's 500.
-      const cancel = /^pi_[a-zA-Z0-9]+$/.test(pi) ? await stripeFetch(this.env, `payment_intents/${pi}/cancel`,
-        new URLSearchParams(), lookup ? undefined : `camelrun:auto-top-up:cancel:${pi}`) : null;
+      const cancel = /^pi_[a-zA-Z0-9]+$/.test(pi)
+        ? yield* fetchStripe(this.env, `payment_intents/${pi}/cancel`,
+          new URLSearchParams(), lookup ? undefined : `camelrun:auto-top-up:cancel:${pi}`)
+        : null;
       if (cancel?.status !== 200 || cancel.body.status !== "canceled") {
         if (!lookup) this.markUnknown(order, reason);
-        return Date.now() + LOOKUP_DELAY;
+        return (yield* Clock.currentTimeMillis) + LOOKUP_DELAY;
       }
     }
     if (!lookup) this.turnOff(reason);
     this.clearAttempt(order);
     return null;
-  }
+  });
 }
