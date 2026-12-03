@@ -1,3 +1,6 @@
+import { Cause, Deferred, Effect, Result, Stream } from "effect";
+import { Sse } from "effect/encoding";
+import { decodeJson } from "./json.ts";
 import type { AgentEvent, ByteStreamLike } from "./types.ts";
 
 export interface SSEMessage { id?: string; event: string; data: string; }
@@ -41,66 +44,91 @@ export function isTerminalAgentEvent(ev: AgentEvent): boolean {
   return st !== undefined && TERMINAL_STATUSES.has(st);
 }
 
+function readBytes(stream: ByteStreamLike, signal?: AbortSignal): Stream.Stream<Uint8Array, unknown> {
+  return Stream.unwrap(Effect.gen(function* () {
+    const aborted = signal ? yield* Deferred.make<void>() : undefined;
+    const { reader } = yield* Effect.acquireRelease(
+      Effect.try({
+        try: () => {
+          const reader = stream.getReader();
+          const cancel = async () => { try { await reader.cancel?.(); } catch {} };
+          const onAbort = () => {
+            if (aborted) Deferred.doneUnsafe(aborted, Effect.void);
+            void cancel();
+          };
+          signal?.addEventListener("abort", onAbort, { once: true });
+          return { reader, cancel, onAbort };
+        },
+        catch: (cause) => cause,
+      }),
+      ({ reader, cancel, onAbort }) => Effect.promise(async () => {
+        signal?.removeEventListener("abort", onAbort);
+        await cancel();
+        try { reader.releaseLock(); } catch {}
+      }),
+    );
+    const read = Effect.tryPromise({ try: () => reader.read(), catch: (cause) => cause }).pipe(
+      Effect.flatMap(({ done, value }) => done ? Cause.done() : Effect.succeed(value ?? new Uint8Array())),
+    );
+    const next = aborted ? Effect.raceFirst(read, Effect.andThen(Deferred.await(aborted), Cause.done())) : read;
+    return Stream.fromEffectRepeat(Effect.suspend(() => signal?.aborted ? Cause.done() : next));
+  }));
+}
+
+const restoreCR = (text: string) => text.replace(/\u0001[rs]/g, (escape) => escape[1] === "r" ? "\r" : "\u0001");
+
+export function parseSSEStream(stream: ByteStreamLike, signal?: AbortSignal): Stream.Stream<SSEMessage, unknown> {
+  return Stream.suspend(() => {
+    let buffer = "";
+    let messages: SSEMessage[] = [];
+    const parser = Sse.makeParser((message) => {
+      if (message._tag === "Event") messages.push({
+        id: message.id === undefined ? undefined : restoreCR(message.id),
+        event: restoreCR(message.event),
+        data: restoreCR(message.data),
+      });
+    }, { maxEventSize: Infinity });
+    // TextDecoder handles the BOM. Seed the parser before forwarding the decoded text.
+    parser.feed(":\n");
+    // Preserve literal CR inside a line when handing off to the WHATWG parser.
+    const feed = (text: string) => parser.feed(text.replace(/\r\n|[\r\u0001]/g, (char) =>
+      char === "\r\n" ? "\n" : char === "\r" ? "\u0001r" : "\u0001s"));
+    return Stream.decodeText(readBytes(stream, signal)).pipe(
+      Stream.concat(Stream.make(null)),
+      Stream.map((chunk) => {
+        // Preserve LF/CRLF framing and flush an unterminated data line at EOF.
+        if (chunk === null) {
+          feed(buffer.startsWith("data:") ? buffer + "\n\n" : "\n");
+        } else {
+          buffer += chunk;
+          const end = buffer.lastIndexOf("\n") + 1;
+          feed(buffer.slice(0, end));
+          buffer = buffer.slice(end);
+        }
+        const batch = messages;
+        messages = [];
+        return batch;
+      }),
+      Stream.flattenIterable,
+    );
+  });
+}
+
+export function normalizeSSEMessage({ data, id, event }: SSEMessage): AgentEvent {
+  return normalizeAgentEvent(Result.getOrElse(decodeJson(data), () => data), id, event);
+}
+
+export function streamAgentEventsEffect(stream: ByteStreamLike, signal?: AbortSignal): Stream.Stream<AgentEvent, unknown> {
+  return parseSSEStream(stream, signal).pipe(
+    Stream.filter((msg) => msg.data !== "" && msg.data !== "[DONE]"),
+    Stream.map(normalizeSSEMessage),
+  );
+}
+
 export async function* parseSSE(stream: ByteStreamLike, signal?: AbortSignal): AsyncGenerator<SSEMessage, void, void> {
-  const reader = stream.getReader();
-  const decoder = new TextDecoder("utf-8");
-  let buffer = "";
-  let eventName = "message";
-  let eventId: string | undefined;
-  let dataLines: string[] = [];
-
-  const onAbort = () => { void reader.cancel?.().catch(() => {}); };
-  signal?.addEventListener("abort", onAbort, { once: true });
-
-  const flush = (): SSEMessage | null => {
-    if (dataLines.length === 0) { eventName = "message"; return null; }
-    const msg: SSEMessage = { id: eventId, event: eventName, data: dataLines.join("\n") };
-    eventName = "message";
-    dataLines = [];
-    return msg;
-  };
-
-  try {
-    while (!signal?.aborted) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) buffer += decoder.decode(value, { stream: true });
-
-      let nl: number;
-      while ((nl = buffer.indexOf("\n")) !== -1) {
-        let line = buffer.slice(0, nl);
-        buffer = buffer.slice(nl + 1);
-        if (line.endsWith("\r")) line = line.slice(0, -1);
-        if (line === "") { const msg = flush(); if (msg) yield msg; continue; }
-        if (line.startsWith(":")) continue;
-
-        const colon = line.indexOf(":");
-        const field = colon === -1 ? line : line.slice(0, colon);
-        let val = colon === -1 ? "" : line.slice(colon + 1);
-        if (val.startsWith(" ")) val = val.slice(1);
-        if (field === "event") eventName = val || "message";
-        else if (field === "data") dataLines.push(val);
-        else if (field === "id" && !val.includes("\0")) eventId = val;
-      }
-    }
-    buffer += decoder.decode();
-    if (buffer.startsWith("data:")) {
-      const val = buffer.endsWith("\r") ? buffer.slice(5, -1) : buffer.slice(5);
-      dataLines.push(val.startsWith(" ") ? val.slice(1) : val);
-    }
-    const tail = flush();
-    if (tail) yield tail;
-  } finally {
-    signal?.removeEventListener("abort", onAbort);
-    try { await reader.cancel?.(); } catch {}
-    try { reader.releaseLock(); } catch {}
-  }
+  yield* Stream.toAsyncIterable(parseSSEStream(stream, signal));
 }
 
 export async function* streamAgentEvents(stream: ByteStreamLike, signal?: AbortSignal): AsyncGenerator<AgentEvent, void, void> {
-  for await (const msg of parseSSE(stream, signal)) {
-    if (!msg.data || msg.data === "[DONE]") continue;
-    try { yield normalizeAgentEvent(JSON.parse(msg.data) as unknown, msg.id, msg.event); }
-    catch { yield normalizeAgentEvent(msg.data, msg.id, msg.event); }
-  }
+  yield* Stream.toAsyncIterable(streamAgentEventsEffect(stream, signal));
 }
