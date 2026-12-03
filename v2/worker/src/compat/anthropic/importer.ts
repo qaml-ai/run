@@ -699,6 +699,22 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
 
   // 3. Environments: every environment, or with session_ids only those the sessions name.
   const environments: Json[] = [];
+  /** Environment ids already asked for one by one: each is fetched (or found missing) once per import. */
+  const lookedUp = new Set<string>();
+  /** One environment by id, or null (with a warning and a report item) when Anthropic does not have it. */
+  const fetchEnvironment = async (id: string): Promise<Json | null> => {
+    lookedUp.add(id);
+    const env = await getOne(`/v1/environments/${encodeURIComponent(id)}`);
+    if (env && safeId(env.id) === id) return env;
+    legacy.warnings.push(`environment ${id}: not found at Anthropic`);
+    rb.item({
+      kind: "environment",
+      id,
+      status: "skipped",
+      reason: "not found at Anthropic; sessions that name it are imported without it and take no new messages until it is imported",
+    });
+    return null;
+  };
   if (onlySessions) {
     const wanted = new Set<string>();
     for (const session of sessions) {
@@ -706,12 +722,8 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
       if (id) wanted.add(id);
     }
     for (const id of wanted) {
-      const env = await getOne(`/v1/environments/${encodeURIComponent(id)}`);
-      if (env && safeId(env.id) === id) environments.push(env);
-      else {
-        legacy.warnings.push(`environment ${id}: not found at Anthropic`);
-        rb.item({ kind: "environment", id, status: "skipped", reason: "not found at Anthropic; sessions that name it are imported without it" });
-      }
+      const env = await fetchEnvironment(id);
+      if (env) environments.push(env);
     }
   } else {
     const seen = new Set<string>();
@@ -722,12 +734,12 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
       environments.push(env);
     }
   }
-  for (const env of environments) {
+  const importEnvironment = async (env: Json): Promise<void> => {
     const id = env.id as string;
     if (await sink.exists("environment", id)) {
       legacy.environments.skipped.push(id);
       rb.item({ kind: "environment", id, status: "skipped", reason: "already in camelRun (imported earlier); left as it is" });
-      continue;
+      return;
     }
     const config = (env.config ?? {}) as Json;
     const changes: string[] = [];
@@ -786,7 +798,8 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
     } else {
       rb.item({ kind: "environment", id, status: "imported", reason: "imported", changes });
     }
-  }
+  };
+  for (const env of environments) await importEnvironment(env);
 
   // Vaults are account-wide: listed for a whole-account import. With session_ids, each session's vault_ids are named.
   if (!onlySessions) {
@@ -1098,10 +1111,20 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
     rb.toolsFor(subject, () => toolDifferences(subject, snapshot.agent, snapshot.drops));
     await noteModel(modelOf(snapshot.agent), id);
     const envId = safeId(session.environment_id);
+    // A session's environment comes first, also one a whole-account import did not list (archived at Anthropic): its
+    // networking and packages are what the session runs under.
+    const alreadyImported = await sink.exists("session", id);
+    if (envId && !knownEnvs.has(envId) && !lookedUp.has(envId) && !alreadyImported) {
+      const env = await fetchEnvironment(envId);
+      if (env) {
+        await importEnvironment(env);
+        knownEnvs.add(envId);
+      }
+    }
     rb.useSession(id, subject, modelOf(snapshot.agent), envId);
     const refs = sessionRefs(session, id);
 
-    if (await sink.exists("session", id)) {
+    if (alreadyImported) {
       legacy.sessions.skipped.push(id);
       rb.item({ kind: "session", id, agent_id: String(snapshot.agent.id), environment_id: envId ?? undefined, status: "skipped", reason: "already in camelRun (imported earlier); its transcript and workspace were left as they are" });
       for (const r of refs) rb.item(r);
@@ -1120,7 +1143,6 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
       }
       const changes = transcriptChanges(events);
       if (refs.some((r) => r.kind === "vault_reference")) changes.push("vault_ids cleared: vault secrets cannot be exported, so its vaults are not in camelRun");
-      if (!envId || !knownEnvs.has(envId)) changes.push(`its environment ${envId ?? "(none)"} is not in this import`);
       const files = await sessionFiles(session, id, events, false);
       const downloads: ImportFile[] = [];
       if (!dryRun) {
@@ -1132,7 +1154,9 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
           }
         }
       }
-      if (!envId || !knownEnvs.has(envId)) changes.push("its environment is unknown, so it is imported with no network access");
+      // Without its environment camelRun does not know the session's networking or packages: it takes no new messages
+      // (the event is refused, naming why) until the environment is in camelRun, rather than run with no network.
+      const noEnvironment = !envId || !knownEnvs.has(envId);
       const now = new Date().toISOString();
       const imported: Json = {
         id,
@@ -1168,8 +1192,20 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
         id,
         agent_id: String(snapshot.agent.id),
         environment_id: envId ?? undefined,
-        status: "imported",
-        reason: `transcript copied (${messages.length} message(s)); the session continues with its context on its next message`,
+        ...(noEnvironment
+          ? {
+              status: "needs_action" as const,
+              reason:
+                `transcript copied (${messages.length} message(s)), but its environment ${envId ?? "(none)"} is not in camelRun ` +
+                "(not found at Anthropic), so its networking and packages are unknown: the session takes no new messages until the environment is imported",
+              next_step: envId
+                ? `If ${envId} exists at Anthropic (unarchive or restore it), import again with session_ids: ["${id}"]; otherwise start a new session on an environment in camelRun`
+                : "Start a new session on an environment in camelRun",
+            }
+          : {
+              status: "imported" as const,
+              reason: `transcript copied (${messages.length} message(s)); the session continues with its context on its next message`,
+            }),
         changes,
       });
       for (const r of refs) rb.item(r);

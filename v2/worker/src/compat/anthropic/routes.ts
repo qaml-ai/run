@@ -193,6 +193,17 @@ interface SessionDoc extends Json {
   policy?: number;
   /** A multiagent session's roster: one camelRun definition per entry (`multiagent.ts`). */
   roster?: SessionRosterEntry[];
+  /**
+   * An imported session whose environment was not in camelRun (not found at Anthropic): its networking and packages
+   * are unknown, so it takes no new messages (`resolveImportedEnvironment`) until the environment is imported, when
+   * its policy is applied and this is cleared. Absent: the session has its environment's policy.
+   */
+  environmentMissing?: true;
+  /**
+   * An imported session's environment was found in camelRun when it was imported (or at its first event since). Absent
+   * on a session imported before `environmentMissing` existed: its first event checks once.
+   */
+  environmentChecked?: true;
   /** The session's vaults and what its MCP servers are bound to (no secret): `compat/anthropic/vaults.ts`. */
   vaults?: SessionVaults;
   /**
@@ -839,7 +850,8 @@ function environmentSandbox(cfg: Json): SandboxEnvironment | null {
 /**
  * The camelRun policy (networking, workspace access, packages) of a session on `environment`, for new and imported
  * sessions alike. An imported session whose environment is unknown gets no network (limited, no hosts) rather than
- * unrestricted egress, and the bare image. An imported environment's packages camelRun cannot install are reported on
+ * unrestricted egress, and the bare image, and takes no new messages until the environment is imported
+ * (`resolveImportedEnvironment`). An imported environment's packages camelRun cannot install are reported on
  * the environment (needs_action, refusing new sessions); the imported transcript is still copied without them.
  */
 function sessionPolicy(
@@ -1086,7 +1098,65 @@ function renderSession(doc: SessionDoc, state: SessionState, outcomes: Map<strin
     // camelRun extension fields: the native agent behind the session (open it with /v2/agents/<key>).
     camelrun_agent_id: doc.camelAgentId,
     camelrun_agent_key: doc.camelKey,
+    ...(doc.environmentMissing ? { camelrun_needs_action: { type: "environment_missing", message: environmentMissingMessage(doc) } } : {}),
   };
+}
+
+/** Why an imported session without its environment takes no new messages, and what to do. */
+function environmentMissingMessage(doc: SessionDoc): string {
+  const id = doc.session.id as string;
+  const envId = typeof doc.session.environment_id === "string" && doc.session.environment_id ? doc.session.environment_id : null;
+  return (
+    `Session ${id} was imported from Claude Managed Agents without its environment ${envId ?? "(none)"}, which is not in camelRun, ` +
+    "so the network access and packages it runs with are unknown and it takes no new messages. " +
+    (envId
+      ? `If ${envId} exists at Anthropic, import it: POST /v1/_camelrun/import with session_ids: ["${id}"]. Otherwise start a new session on an environment in camelRun.`
+      : "Start a new session on an environment in camelRun.")
+  );
+}
+
+/**
+ * Before an imported session without its environment takes an event: once the environment is in camelRun (a later
+ * import brought it), apply its policy to the session's agent, as a new session on it gets, and clear the mark;
+ * otherwise refuse with what to do. Applied on the agent's object directly, so a run-scoped key can still send events.
+ */
+async function resolveImportedEnvironment(cma: Cma, doc: SessionDoc): Promise<void> {
+  const imported = (doc.session.metadata as Json | undefined)?.["camelrun.imported_from"] === "anthropic";
+  // A session imported before the mark existed is checked once: it may have been given no network for a missing
+  // environment, and must not keep running that way unannounced.
+  const legacy = imported && !doc.environmentMissing && !doc.environmentChecked;
+  if (!doc.environmentMissing && !legacy) return;
+  const envId = String(doc.session.environment_id ?? "");
+  const envDoc = envId ? await cma.tenant.compatGet(NS_ENV, envId) : null;
+  if (legacy && envDoc) {
+    doc.environmentChecked = true;
+    await saveSession(cma, doc);
+    return;
+  }
+  if (!envDoc) {
+    if (legacy) {
+      doc.environmentMissing = true;
+      await saveSession(cma, doc);
+    }
+    throw invalid(environmentMissingMessage(doc));
+  }
+  const { network, workspace, sandbox } = sessionPolicy(cma.env, envDoc.environment as Json, doc.session.agent as Json, { imported: true });
+  const stub = getAgentStub(cma.env, doc.camelAgentId);
+  const current = await stub.getState();
+  if (current.tenantId !== cma.auth.tenantId || current.key !== doc.camelKey) throw notFound("Session", doc.session.id as string);
+  const { config } = await stub.initAgent({
+    id: doc.camelAgentId,
+    tenantId: cma.auth.tenantId,
+    key: doc.camelKey,
+    network,
+    workspace: workspace ?? null,
+    sandbox,
+  });
+  assertSandboxPolicyConfirmed("The session's agent", sandboxPolicyKeys(network, workspace), sandboxPolicyKeys(config.network, config.workspace));
+  console.log({ message: "anthropic compat imported session got its environment", request_id: cma.requestId, session_id: doc.session.id, environment_id: envId });
+  delete doc.environmentMissing;
+  doc.environmentChecked = true;
+  await saveSession(cma, doc);
 }
 
 function resolveAgentVersion(cma: Cma, doc: AgentDoc, version: unknown, prefetched?: Json | null): Promise<Json> | Json {
@@ -1231,6 +1301,7 @@ async function sendEvents(cma: Cma, doc: SessionDoc, events: unknown, runIds: st
 async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, runIds: string[], takePrepared: () => PreparedEvent | undefined, timing?: ServerTiming): Promise<Json[]> {
   if (!Array.isArray(events) || events.length === 0) throw invalid("events must be a non-empty array");
   if (events.length > MAX_EVENTS_PER_SEND) throw invalid(`At most ${MAX_EVENTS_PER_SEND} events per request`);
+  await resolveImportedEnvironment(cma, doc);
   await repairSessionPolicy(cma, doc);
   await syncSessionVaults(cma, doc);
   const out: Json[] = [];
@@ -2834,7 +2905,8 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       },
       createSession: async (session, messages, files) => {
         const camelKey = `cma_${session.id as string}`;
-        // An imported session runs under its environment's policy, as a new session on it does (sessionPolicy).
+        // An imported session runs under its environment's policy, as a new session on it does (sessionPolicy). Without
+        // it (not found at Anthropic) the session is marked and takes no new messages until it is imported.
         const envDoc = await cma.tenant.compatGet(NS_ENV, String(session.environment_id ?? ""));
         const { network, workspace, sandbox } = sessionPolicy(cma.env, (envDoc?.environment as Json | undefined) ?? null, session.agent as Json, { imported: true });
         const config: AgentUpsertInput = {
@@ -2873,7 +2945,10 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
         if (messages.length > 0) {
           await v2(cma, "POST", `/v2/agents/${encodeURIComponent(camelKey)}/import-history`, { messages });
         }
-        await saveSession(cma, { session, camelKey, camelAgentId: created.id, logged: [], ids: 2, policy: SESSION_POLICY });
+        await saveSession(cma, {
+          session, camelKey, camelAgentId: created.id, logged: [], ids: 2, policy: SESSION_POLICY,
+          ...(envDoc ? { environmentChecked: true as const } : { environmentMissing: true as const }),
+        });
         return written;
       },
       putMemoryStore: (store, memories) => memory.importStore(memCtx(cma), store, memories, apiActor(cma)),
