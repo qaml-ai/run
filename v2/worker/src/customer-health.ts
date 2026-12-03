@@ -10,20 +10,22 @@
  *
  * Runs counted are agent runs. Stateless `/v2/runs` calls and decisions have no agent and show in usage only.
  */
-import type { Hono } from "hono";
+import * as Effect from "effect/Effect";
+import type { HttpServerRequest } from "effect/http";
 import type {
   AdminAttentionReason,
   AdminCustomerHealth,
   AdminCustomerHealthReport,
 } from "../../../shared/ops-types.ts";
 import { getAgentStub, type OpsHealthRun } from "./agent-do.ts";
-import { verifyAdminHeader } from "./auth.ts";
+import { json, legacy, webRequest } from "./api/support.ts";
 import { ANALYTICS_DATASET, DEFAULT_ACCOUNT_ID, OPS_ALERT_NOT_CONFIGURED, opsAlertDestination, sendOpsAlert } from "./canary.ts";
+import { BadRequestError, NotFoundError } from "./effect/errors.ts";
 import { isConfiguredFirstPartyTenant } from "./funding-guard.ts";
 import { getStaffDomains, isStaffAccount } from "./ops-metadata.ts";
+import { loadRollupCustomerHealthEffect, opsReportSource } from "./ops-rollup.ts";
 import { getTenantStub, type OpsRegisteredTenant } from "./tenant-do.ts";
-import { ApiError, type Env } from "./types.ts";
-import { loadRollupCustomerHealth, opsReportSource } from "./ops-rollup.ts";
+import type { Env } from "./types.ts";
 
 const DAY_MS = 86_400_000;
 const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
@@ -578,40 +580,41 @@ export async function runCustomerAttentionMonitor(
 
 // ---- Route ----
 
-function intParam(raw: string | undefined, name: string, fallback: number, min: number, max: number): number {
-  if (raw === undefined || raw === "") return fallback;
+const intParam = Effect.fnUntraced(function*(raw: string | null, name: string, fallback: number, min: number, max: number) {
+  if (raw === null || raw === "") return fallback;
   const value = Number(raw);
   if (!Number.isSafeInteger(value) || value < min || value > max) {
-    throw new ApiError(400, "invalid_request", `\`${name}\` must be an integer from ${min} to ${max}`);
+    return yield* new BadRequestError({ code: "invalid_request", message: `\`${name}\` must be an integer from ${min} to ${max}` });
   }
   return value;
-}
+});
 
-export function registerCustomerHealthRoutes(app: Hono<{ Bindings: Env }>): void {
-  /**
+/**
    * With `tenantId`: that account's figures over the last `days` days (default 30). Without: accounts that signed up
    * in the last `days` days (default 14), staff and operator accounts left out, most in need of a look first.
    */
-  app.get("/v2/admin/ops/customer-health", async (c) => {
-    if (!verifyAdminHeader(c.env, c.req.raw)) throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
-    const rawTenant = c.req.query("tenantId");
-    if (rawTenant !== undefined && rawTenant !== "") {
-      const tenantId = rawTenant.trim();
-      if (!ID.test(tenantId)) throw new ApiError(400, "invalid_request", "`tenantId` must be an id");
-      const days = intParam(c.req.query("days"), "days", HEALTH_DAYS_DEFAULT, 1, HEALTH_DAYS_MAX);
-      const report = await buildAccountHealth(c.env, tenantId, days);
-      if (!report) throw new ApiError(404, "account_not_found", "Account not found");
-      return c.json(report, 200, { "Cache-Control": "no-store" });
-    }
-    const days = intParam(c.req.query("days"), "days", NEW_CUSTOMER_DAYS_DEFAULT, 1, HEALTH_DAYS_MAX);
-    const limit = intParam(c.req.query("limit"), "limit", NEW_CUSTOMER_LIMIT_DEFAULT, 1, NEW_CUSTOMER_LIMIT_MAX);
-    // The list reads the hourly ops rollup (ops-rollup.ts) unless reports read live, or `source=live` asks once.
-    const source = c.req.query("source");
-    if (source !== undefined && source !== "live" && source !== "d1") throw new ApiError(400, "invalid_request", "`source` must be live or d1");
-    if ((source ?? opsReportSource(c.env)) === "d1") {
-      const report = await loadRollupCustomerHealth(c.env, days, limit);
-      return c.json(report, 200, { "Cache-Control": "no-store", "X-Ops-Report-Source": "d1", "X-Ops-Snapshot-At": report.snapshot!.as_of });
-    }
-    return c.json(await buildNewCustomers(c.env, days, limit), 200, { "Cache-Control": "no-store", "X-Ops-Report-Source": "live" });
-  });
-}
+export const opsCustomerHealth = Effect.fn("CustomerHealth.report")(function*(env: Env, request: HttpServerRequest.HttpServerRequest) {
+  const params = new URL(webRequest(request).url).searchParams;
+  const rawTenant = params.get("tenantId");
+  if (rawTenant) {
+    const tenantId = rawTenant.trim();
+    if (!ID.test(tenantId)) return yield* new BadRequestError({ code: "invalid_request", message: "`tenantId` must be an id" });
+    const days = yield* intParam(params.get("days"), "days", HEALTH_DAYS_DEFAULT, 1, HEALTH_DAYS_MAX);
+    const report = yield* legacy(() => buildAccountHealth(env, tenantId, days));
+    if (!report) return yield* new NotFoundError({ code: "account_not_found", message: "Account not found" });
+    return json(report, 200, { "Cache-Control": "no-store" });
+  }
+  const days = yield* intParam(params.get("days"), "days", NEW_CUSTOMER_DAYS_DEFAULT, 1, HEALTH_DAYS_MAX);
+  const limit = yield* intParam(params.get("limit"), "limit", NEW_CUSTOMER_LIMIT_DEFAULT, 1, NEW_CUSTOMER_LIMIT_MAX);
+  // The list reads the hourly ops rollup (ops-rollup.ts) unless reports read live, or `source=live` asks once.
+  const source = params.get("source");
+  if (source !== null && source !== "live" && source !== "d1") {
+    return yield* new BadRequestError({ code: "invalid_request", message: "`source` must be live or d1" });
+  }
+  if ((source ?? opsReportSource(env)) === "d1") {
+    const report = yield* loadRollupCustomerHealthEffect(env, days, limit);
+    return json(report, 200, { "Cache-Control": "no-store", "X-Ops-Report-Source": "d1", "X-Ops-Snapshot-At": report.snapshot!.as_of });
+  }
+  const report = yield* legacy(() => buildNewCustomers(env, days, limit));
+  return json(report, 200, { "Cache-Control": "no-store", "X-Ops-Report-Source": "live" });
+});

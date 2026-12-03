@@ -1,6 +1,9 @@
 // Pure half of the v1 -> v2 account migration: export shapes, identity matching, model mapping and the plan of what
 // a claim creates. No Durable Object or binding access, so it is unit-tested directly. See worker/src/v1-migration.ts.
 
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import { legacy, runLegacy } from "./api/support.ts";
 import { sha256Hex } from "./crypto.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { lookupCatalogModel, modelRetirement } from "./model-catalog-data.ts";
@@ -13,41 +16,71 @@ export const V1_GRANT_CAP_USD = 5;
 
 // ---- Export shapes (written by the one-time export; see docs/V1_MIGRATION.md) ----
 
-export type V1TenantStatus = "eligible" | "excluded" | "premigrated" | "operator";
+const tenantStatusSchema = Schema.Literals(["eligible", "excluded", "premigrated", "operator"]);
+export type V1TenantStatus = typeof tenantStatusSchema.Type;
+const strings = Schema.mutable(Schema.Array(Schema.String));
+const nullableString = Schema.NullOr(Schema.String);
 
-export interface V1ExportIndex {
-  version: 1;
-  exportedAt: number;
-  sourceSnapshot: string;
+const exportIndexSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  exportedAt: Schema.Finite,
+  sourceSnapshot: Schema.String,
   /** `google:<sub>`, `v1_tenant:<u-id>`, `github:<id>`, `github_login:<login>`, `email:<lowercased>` -> v1 tenants. */
-  keys: Record<string, string[]>;
-  tenants: Record<string, { status: V1TenantStatus; premigratedTo?: string; staff?: boolean; paidUsd: number; freeUsd: number }>;
-}
+  keys: Schema.Record(Schema.String, strings),
+  tenants: Schema.Record(Schema.String, Schema.Struct({
+    status: tenantStatusSchema,
+    premigratedTo: Schema.optionalKey(Schema.String),
+    staff: Schema.optionalKey(Schema.Boolean),
+    paidUsd: Schema.Finite,
+    freeUsd: Schema.Finite,
+  })),
+});
+export type V1ExportIndex = typeof exportIndexSchema.Type;
 
 type V1Model = string | { provider?: string; id?: string } | null | undefined;
 
-export interface V1ExportTenant {
-  version: 1;
-  v1Tenant: string;
-  status: V1TenantStatus;
-  excludedReason?: string;
-  premigratedTo?: string;
-  staff?: boolean;
-  identity: {
-    signIn: string; githubLogin: string | null; githubId: string | null; googleSub: string | null; createdAt: number; billing: string;
+const agentSpec = Schema.Record(Schema.String, Schema.Unknown);
+const exportTenantSchema = Schema.Struct({
+  version: Schema.Literal(1),
+  v1Tenant: Schema.String,
+  status: tenantStatusSchema,
+  excludedReason: Schema.optionalKey(Schema.String),
+  premigratedTo: Schema.optionalKey(Schema.String),
+  staff: Schema.optionalKey(Schema.Boolean),
+  identity: Schema.Struct({
+    signIn: Schema.String, githubLogin: nullableString, githubId: nullableString, googleSub: nullableString,
+    createdAt: Schema.Finite, billing: Schema.String,
     /** `google`: verified by Google at v1 sign-in; `password_signup`: typed at a v1 email signup, never verified. */
-    emails: Array<{ email: string; source: "google" | "password_signup" }>;
-  };
-  identityKeys: string[];
-  credit: { paidRemainingUsd: number; freeRemainingUsd: number; disputed: boolean; ledgerMatchesBalance: boolean };
-  definitions: Array<{ id: string; name: string; revision: number; spec: Record<string, unknown> }>;
-  agents: Array<{ id: string; key: string | null; name: string | null; type: string; definition: string | null; config: Record<string, unknown> }>;
-  schedules: Array<{ id: string; agent: string; text: string | null; has_code: boolean; every_seconds: number | null; cron: unknown; has_calendar: boolean; has_email: boolean }>;
-  channels: Array<{ id: string; type: string; name: string | null; definition: string | null; has_secret: boolean }>;
-  webhooks: Array<{ id: string; url: string; events: string[] }>;
-  triggers: number;
-  providerKeys: Array<{ provider: string }>;
-}
+    emails: Schema.mutable(Schema.Array(Schema.Struct({ email: Schema.String, source: Schema.Literals(["google", "password_signup"]) }))),
+  }),
+  identityKeys: strings,
+  credit: Schema.Struct({
+    paidRemainingUsd: Schema.Finite, freeRemainingUsd: Schema.Finite, disputed: Schema.Boolean, ledgerMatchesBalance: Schema.Boolean,
+  }),
+  definitions: Schema.mutable(Schema.Array(Schema.Struct({
+    id: Schema.String, name: Schema.String, revision: Schema.Finite, spec: agentSpec,
+  }))),
+  agents: Schema.mutable(Schema.Array(Schema.Struct({
+    id: Schema.String, key: nullableString, name: nullableString, type: Schema.String, definition: nullableString, config: agentSpec,
+  }))),
+  schedules: Schema.mutable(Schema.Array(Schema.Struct({
+    id: Schema.String, agent: Schema.String, text: nullableString, has_code: Schema.Boolean,
+    every_seconds: Schema.NullOr(Schema.Finite), cron: Schema.Unknown, has_calendar: Schema.Boolean, has_email: Schema.Boolean,
+  }))),
+  channels: Schema.mutable(Schema.Array(Schema.Struct({
+    id: Schema.String, type: Schema.String, name: nullableString, definition: nullableString, has_secret: Schema.Boolean,
+  }))),
+  webhooks: Schema.mutable(Schema.Array(Schema.Struct({ id: Schema.String, url: Schema.String, events: strings }))),
+  triggers: Schema.Finite,
+  providerKeys: Schema.mutable(Schema.Array(Schema.Struct({ provider: Schema.String }))),
+});
+export type V1ExportTenant = typeof exportTenantSchema.Type;
+
+// Keep additional export metadata intact while validating the known fields.
+const indexJson = Schema.fromJsonString(Schema.NullOr(Schema.declare<V1ExportIndex>(Schema.is(exportIndexSchema))));
+const tenantJson = Schema.fromJsonString(Schema.declare<V1ExportTenant>(Schema.is(exportTenantSchema)));
+export const decodeV1ExportIndex = Schema.decodeUnknownEffect(indexJson);
+export const decodeV1ExportTenant = Schema.decodeUnknownEffect(tenantJson);
 
 // ---- Identity matching ----
 
@@ -63,11 +96,15 @@ export interface V1SignInIdentity {
  * username alone never merges. Google sign-ins also prove the deterministic v1 tenant id
  * (`u-` + sha256("google:" + sub)[:16], v1 accounts.ts `tenantForGoogle`).
  */
-export async function v1IdentityKeys(identity: V1SignInIdentity): Promise<string[]> {
+export function v1IdentityKeys(identity: V1SignInIdentity): Promise<string[]> {
+  return runLegacy(identityKeysEffect(identity));
+}
+
+const identityKeysEffect = Effect.fn("V1Migration.identityKeys")(function*(identity: V1SignInIdentity) {
   const keys: string[] = [];
   if (identity.provider === "google") {
     keys.push(`google:${identity.externalId}`);
-    keys.push(`v1_tenant:u-${(await sha256Hex(`google:${identity.externalId}`)).slice(0, 16)}`);
+    keys.push(`v1_tenant:u-${yield* digest(`google:${identity.externalId}`, 16)}`);
   } else {
     keys.push(`github:${identity.externalId}`);
   }
@@ -76,7 +113,7 @@ export async function v1IdentityKeys(identity: V1SignInIdentity): Promise<string
     if (normalized) keys.push(`email:${normalized}`);
   }
   return [...new Set(keys)];
-}
+});
 
 export interface V1Match {
   v1Tenant: string;
@@ -143,9 +180,7 @@ export function v1DefinitionSlug(name: string): string {
   return slug || "v1-definition";
 }
 
-async function digest(value: string, length = 16): Promise<string> {
-  return (await sha256Hex(value)).slice(0, length);
-}
+const digest = (value: string, length: number) => legacy(() => sha256Hex(value)).pipe(Effect.map((hash) => hash.slice(0, length)));
 
 export interface V1PlannedDefinition { slug: string; v1Id: string; config: AgentUpsertInput; modelNeedsChoosing: string | null; dropped: string[] }
 export interface V1PlannedAgent { key: string; v1Id: string; input: AgentUpsertInput | null; definition: string | null; waitingForModel: string | null; skipped: string | null }
@@ -215,7 +250,11 @@ function translateConfig(spec: Record<string, unknown>, where: string, env: Env,
 }
 
 /** What migrating `record` would create. Pure apart from hashing; the admin dry-run returns it as is. */
-export async function planV1Migration(record: V1ExportTenant, env: Env): Promise<V1MigrationPlan> {
+export function planV1Migration(record: V1ExportTenant, env: Env): Promise<V1MigrationPlan> {
+  return runLegacy(planV1MigrationEffect(record, env));
+}
+
+export const planV1MigrationEffect = Effect.fn("V1Migration.plan")(function*(record: V1ExportTenant, env: Env) {
   const secrets: string[] = [];
   const plan: V1MigrationPlan = {
     v1Tenant: record.v1Tenant,
@@ -237,7 +276,7 @@ export async function planV1Migration(record: V1ExportTenant, env: Env): Promise
   for (const definition of [...record.definitions].sort((a, b) => a.name.localeCompare(b.name))) {
     if (definition.spec.channel || channelDefinitions.has(definition.id)) continue;
     let slug = v1DefinitionSlug(definition.name);
-    if (taken.has(slug)) slug = `${slug}-${await digest(definition.id, 6)}`;
+    if (taken.has(slug)) slug = `${slug}-${yield* digest(definition.id, 6)}`;
     taken.add(slug);
     slugs.set(definition.id, slug);
     const { config, model, dropped } = translateConfig(definition.spec, `definition ${slug}`, env, secrets);
@@ -275,7 +314,7 @@ export async function planV1Migration(record: V1ExportTenant, env: Env): Promise
 
   for (const schedule of record.schedules) {
     const agentKey = byV1Agent.get(schedule.agent);
-    const id = `sch_v1${await digest(`${record.v1Tenant}:${schedule.id}`, 12)}`;
+    const id = `sch_v1${yield* digest(`${record.v1Tenant}:${schedule.id}`, 12)}`;
     const planned = agentKey ? plan.agents.find(a => a.key === agentKey && a.input) : undefined;
     const cron = schedule.cron && typeof schedule.cron === "object" ? (schedule.cron as Record<string, unknown>) : null;
     const cronExpr = cron ? [cron.expression, cron.expr, cron.cron].find((v): v is string => typeof v === "string") : undefined;
@@ -294,7 +333,7 @@ export async function planV1Migration(record: V1ExportTenant, env: Env): Promise
   plan.channelsToRecreate = record.channels.map(channel => ({ name: channel.name ?? channel.id, type: channel.type }));
   plan.webhooksToRecreate = record.webhooks.map(webhook => ({ host: URL.parse(webhook.url)?.host ?? "unknown host", events: webhook.events }));
   return plan;
-}
+});
 
 /** Excluded and previously migrated accounts cannot receive another self-serve grant at sign-in. */
 export function v1MatchesExcluded(matches: V1Match[]): boolean {
