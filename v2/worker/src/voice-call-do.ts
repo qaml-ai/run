@@ -73,13 +73,18 @@ const RealtimeRate = Schema.Union([
   }),
 ]);
 const optionalNumber = Schema.optional(Schema.Finite);
+const StoredVoiceCallOptions = Schema.Struct({
+  ...VoiceCallOptions.fields,
+  agent: Schema.optional(Schema.String),
+  provider: Schema.optional(Schema.Literals(["openai", "elevenlabs"])),
+}).mapFields(Struct.map(Schema.mutableKey));
 const Row = Schema.Struct({
   /** The price at admission: a call is billed at the rate it started under (P9). Absent on rows from before. */
   rate: Schema.optional(RealtimeRate),
   call: Call,
   tenant: Schema.String,
   v2AgentId: Schema.String,
-  options: VoiceCallOptions,
+  options: StoredVoiceCallOptions,
   providerCall: Schema.optional(Schema.String),
   providerAgent: Schema.optional(Schema.String),
   platform: Schema.Boolean,

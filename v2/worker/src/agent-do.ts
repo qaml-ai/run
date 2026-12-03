@@ -253,7 +253,7 @@ export class AgentDO extends DurableObject<Env> {
   });
 
   private readonly workflows = new AgentWorkflows({
-    env: this.env,
+    env: () => this.env,
     sql: () => this.ctx.storage.sql,
     isDeleting: () => this.destroying,
     ensureSql: () => this.ensureSql(),

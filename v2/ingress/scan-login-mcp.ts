@@ -14,7 +14,7 @@ export interface ScanLoginMcpEnv {
 
 const headers = { ...SCAN_LOGIN_HEADERS, "X-Content-Type-Options": "nosniff" };
 
-const empty = Schema.Struct({});
+const empty = Schema.Record(Schema.String, Schema.Never);
 const tokenId = Schema.String.check(Schema.isPattern(/^[a-f0-9]{32}$/u));
 const revoke = Schema.Struct({ id: tokenId });
 const decodeMintResult = Schema.decodeUnknownResult(Schema.Struct({

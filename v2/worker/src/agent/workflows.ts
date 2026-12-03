@@ -16,7 +16,7 @@ export interface WorkflowInput {
 }
 
 interface WorkflowHost {
-  env: Env;
+  env(): Env;
   sql(): SqlStorage;
   isDeleting(): boolean;
   ensureSql(): void;
@@ -253,7 +253,7 @@ export class AgentWorkflows {
         runToolStep: (name, args) => engine.executeRegisteredTool(name, args, randomId("wftool", 6), insideActiveRun),
       },
       {
-        env: this.host.env,
+        env: this.host.env(),
         instanceName: `${cfg.id}:wf:${workflowId}`,
       },
     ).then(settle, fail)));

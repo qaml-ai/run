@@ -56,6 +56,9 @@ export class TenantDO extends DurableObject<Env> {
   private get schemaReady() { return this.#tenant.schemaReady; }
   private ensureSql(): void { ensureSql(this.#tenant); }
   private fireCompatTimers(): Promise<number | null> { return timers.fireCompatTimers(this.#tenant); }
+  private recordFirstApiKeyRun(...args: TenantArgs<typeof profile.recordFirstApiKeyRun>): void {
+    profile.recordFirstApiKeyRun(this.#tenant, ...args);
+  }
 
   // Tenant profile and settings
   initTenant(...args: TenantArgs<typeof profile.initTenant>) {

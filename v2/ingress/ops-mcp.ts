@@ -21,7 +21,7 @@ const date = Schema.String.check(
   Schema.makeFilter((value: string) => Number.isFinite(Date.parse(`${value}T00:00:00Z`)) || "Invalid date"),
   Schema.isPattern(/^\d{4}-\d{2}-\d{2}$/u),
 );
-const empty = Schema.Struct({});
+const empty = Schema.Record(Schema.String, Schema.Never);
 const windowInput = Schema.Struct({ days });
 const signalInput = Schema.Struct({
   start_date: optional(described(date, "First date, inclusive. Defaults to today in time_zone.")),
