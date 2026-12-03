@@ -1,26 +1,17 @@
 import { useEffect, useId, useRef, useState } from "react";
 import type { AdminTrend } from "../../../shared/ops-types";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { opsUrl } from "@/lib/ops";
+import { useOpsQuery } from "@/hooks/use-query-atom";
 
 const number = (n:number) => new Intl.NumberFormat("en-US").format(n);
 const label = (day:string) => new Intl.DateTimeFormat("en-US",{timeZone:"UTC",month:"short",day:"numeric"}).format(new Date(day+"T12:00:00Z"));
 
 /** This chart always covers the most recent 14 UTC days. The calendar controls above apply to the other reports. */
 export function AdminActivityTrend({refresh}:{refresh:number}) {
-  const [state,setState]=useState<{refresh:number;data:AdminTrend|null;error:boolean}>({refresh:-1,data:null,error:false});
-  useEffect(()=>{
-    const abort=new AbortController();
-    fetch(opsUrl("/api/activity-trend?days=14"),{credentials:"same-origin",cache:"no-store",signal:abort.signal})
-      .then(async response=>{if(!response.ok)throw new Error("unavailable");return await response.json() as AdminTrend;})
-      .then(data=>{if(!abort.signal.aborted)setState({refresh,data,error:false});})
-      .catch(()=>{if(!abort.signal.aborted)setState({refresh,data:null,error:true});});
-    return ()=>abort.abort();
-  },[refresh]);
-  const current=state.refresh===refresh;
+  const trend = useOpsQuery<AdminTrend>("/api/activity-trend?days=14", refresh);
   return <section className="panel activity-trend" aria-label="14-day activity trend">
     <div className="panel-heading"><h2>Sign-ups & returning activity</h2><span>Rolling 14 days · UTC days</span></div>
-    {!current?<p className="trend-message" role="status">Loading activity trend…</p>:state.error?<p className="trend-message" role="status">The activity trend could not be loaded. Use Refresh to try again.</p>:state.data&&<TrendPlot key={state.data.generated_at} data={state.data}/>}
+    {trend._tag==="Initial"?<p className="trend-message" role="status">Loading activity trend…</p>:trend._tag==="Failure"?<p className="trend-message" role="status">The activity trend could not be loaded. Use Refresh to try again.</p>:trend.value&&<TrendPlot key={trend.value.generated_at} data={trend.value}/>}
     <p className="trend-note">Always the latest 14 UTC days, independent of the calendar filter. Returning active accounts were created before that day and received at least one model response; scheduled and channel runs count. Opening the console does not. UTC boundaries differ from the Central Time reports.</p>
   </section>;
 }
