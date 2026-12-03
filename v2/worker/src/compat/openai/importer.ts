@@ -315,12 +315,12 @@ function environmentFor(env: Json | undefined, what: string, warnings: string[],
       const network = normalizeEnvironmentNetwork(env.network, "environment.network");
       if (network.access !== "enabled") {
         warnings.push(
-          `${what}: network access '${network.access}'${network.access === "restricted" ? ` to ${network.allowed_domains.length} domain(s)` : ""} is enforced for the imported session`,
+          `${what}: network access '${network.access}'${network.access === "restricted" ? (network.blocked_domains?.length ? ` except ${network.blocked_domains.length} blocked domain(s)` : ` to ${network.allowed_domains.length} domain(s)`) : ""} is enforced for the imported session`,
         );
       }
       return { type: "openai_hosted", network, ...sized };
     } catch {
-      warnings.push(`${what}: network policy cannot be expressed in camelRun (blocked_domains or an invalid domain); the imported session has no network access`);
+      warnings.push(`${what}: network policy cannot be expressed in camelRun (an invalid domain); the imported session has no network access`);
       return { type: "openai_hosted", network: { access: "disabled" }, ...sized };
     }
   }

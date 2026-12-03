@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  assertUrlHostAllowed,
+  hostAllowed,
   hostMatches,
   normalizeNetworkPolicy,
+  sandboxEgress,
   PACKAGE_MANAGER_HOSTS,
   sandboxAllowedHosts,
   sandboxNetworkKey,
@@ -99,5 +102,81 @@ describe("web_fetch under a network policy", () => {
     assert.deepEqual(calls, []);
     const open = await executeWebFetch({ url: "https://example.com/" }, { fetcher: fetcher as never });
     assert.equal(open.status, 200);
+  });
+});
+
+// OpenAI's `network.blocked_domains` (camelRun `blockedHosts`): every host but these exact names.
+describe("network denylist (blockedHosts)", () => {
+  it("normalizes exact host names and refuses wildcards, mixing with an allowlist, and package managers", () => {
+    assert.deepEqual(normalizeNetworkPolicy({ blockedHosts: ["Ads.Example.com.", "tracker.example.net", "ads.example.com"] }), {
+      allowedHosts: [],
+      blockedHosts: ["ads.example.com", "tracker.example.net"],
+    });
+    assert.deepEqual(normalizeNetworkPolicy({ allowedHosts: [], blockedHosts: ["a.example.com"] }), { allowedHosts: [], blockedHosts: ["a.example.com"] });
+    // An empty denylist is no denylist: the allowlist it comes with (here: none) applies.
+    assert.deepEqual(normalizeNetworkPolicy({ blockedHosts: [] }), { allowedHosts: [] });
+    for (const bad of ["*.example.com", "https://example.com", "example.com:443", "example.com/x", "10.0.0.1", "com", "*", 7]) {
+      assert.throws(() => normalizeNetworkPolicy({ blockedHosts: [bad] }), /not an exact host name/, String(bad));
+    }
+    assert.throws(() => normalizeNetworkPolicy({ allowedHosts: ["a.example.com"], blockedHosts: ["b.example.com"] }), /cannot be combined/);
+    assert.throws(() => normalizeNetworkPolicy({ blockedHosts: ["b.example.com"], packageManagers: true }), /does not apply to a denylist/);
+    assert.throws(() => normalizeNetworkPolicy({ blockedHosts: Array.from({ length: 101 }, (_, i) => `h${i}.example.com`) }), /at most 100/);
+  });
+
+  it("blocks exactly the listed hosts, ignoring case and a trailing dot, and nothing else", () => {
+    const policy = { allowedHosts: [], blockedHosts: ["example.com"] };
+    assert.ok(!hostAllowed("example.com", policy));
+    assert.ok(!hostAllowed("EXAMPLE.COM.", policy));
+    assert.ok(hostAllowed("www.example.com", policy), "an exact host does not cover its subdomains (OpenAI: exact hosts)");
+    assert.ok(hostAllowed("example.org", policy));
+    assert.ok(hostAllowed("notexample.com", policy));
+    assert.ok(!hostAllowed("", policy));
+    assert.ok(urlHostAllowed("https://other.example.net/", policy));
+    assert.ok(!urlHostAllowed("https://Example.com/a", policy));
+    assert.throws(() => assertUrlHostAllowed("https://example.com/", policy), (err: unknown) =>
+      err instanceof ApiError && err.status === 403 && err.code === "url_not_allowed" && /example\.com is in this agent's blocked hosts/.test(err.message));
+  });
+
+  it("keys a denylist VM apart from every allowlist and from unrestricted, and gives old code no allowed host", () => {
+    const deny = { allowedHosts: [], blockedHosts: ["example.com"] };
+    assert.equal(sandboxNetworkKey(deny), "blocked:example.com");
+    assert.notEqual(sandboxNetworkKey(deny), sandboxNetworkKey({ allowedHosts: [] }));
+    assert.notEqual(sandboxNetworkKey(deny), sandboxNetworkKey({ allowedHosts: [], blockedHosts: ["example.org"] }));
+    assert.notEqual(sandboxNetworkKey(deny), "");
+    assert.deepEqual(sandboxEgress(deny), { allowedHosts: [], blockedHosts: ["example.com"] });
+    assert.deepEqual(sandboxAllowedHosts(deny), [], "code that knows only allowlists blocks everything");
+    assert.deepEqual(sandboxEgress({ allowedHosts: ["a.example.com"] }), { allowedHosts: ["a.example.com"] });
+  });
+});
+
+describe("web_fetch under a denylist", () => {
+  const calls: string[] = [];
+  const fetcher = (async (input: RequestInfo | URL) => {
+    const url = String(input instanceof Request ? input.url : input);
+    calls.push(url);
+    if (url === "https://ok.example.net/redirect") return new Response(null, { status: 302, headers: { location: "https://blocked.example.com/" } });
+    return new Response("hello", { status: 200, headers: { "content-type": "text/plain" } });
+  }) as typeof fetch;
+  const network = { allowedHosts: [], blockedHosts: ["blocked.example.com"] };
+
+  it("fetches any other host, subdomains of a blocked host included", async () => {
+    calls.length = 0;
+    assert.equal((await executeWebFetch({ url: "https://ok.example.net/" }, { fetcher: fetcher as never, network })).status, 200);
+    assert.equal((await executeWebFetch({ url: "https://a.blocked.example.com/" }, { fetcher: fetcher as never, network })).status, 200);
+    assert.deepEqual(calls, ["https://ok.example.net/", "https://a.blocked.example.com/"]);
+  });
+
+  it("refuses a blocked host before any request, and a redirect to one", async () => {
+    calls.length = 0;
+    await assert.rejects(
+      executeWebFetch({ url: "https://Blocked.Example.com/x" }, { fetcher: fetcher as never, network }),
+      (err: unknown) => err instanceof ApiError && err.code === "url_not_allowed",
+    );
+    assert.deepEqual(calls, []);
+    await assert.rejects(
+      executeWebFetch({ url: "https://ok.example.net/redirect" }, { fetcher: fetcher as never, network }),
+      (err: unknown) => err instanceof ApiError && err.code === "url_not_allowed",
+    );
+    assert.deepEqual(calls, ["https://ok.example.net/redirect"], "the blocked hop is never requested");
   });
 });

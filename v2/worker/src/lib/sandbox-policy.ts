@@ -9,7 +9,7 @@
  * the caller refuses a missing or different echo with `503 sandbox_policy_unconfirmed` instead of running.
  */
 import { ApiError } from "../types.ts";
-import { sandboxNetworkKey, type NetworkPolicy } from "./network-policy.ts";
+import { isDenylist, sandboxNetworkKey, type NetworkPolicy } from "./network-policy.ts";
 import { isRestricted, workspaceAccessKey, type WorkspaceAccess } from "./workspace-access.ts";
 
 /**
@@ -17,18 +17,25 @@ import { isRestricted, workspaceAccessKey, type WorkspaceAccess } from "./worksp
  * 3 = `workspace.sessionDir`, 4 = a read-only `workspace` is also the agent's holder policy in its lineage
  * (`setHolderAccess`), so writes as the agent outside its VM are refused there too, 5 = `workspace.memoryDir`, 6 =
  * `sandbox.packages.system` (its environment checks that the builder confirms system packages), 7 =
- * `sandbox.instanceType` (lib/vm-size.ts). The Worker asks the agent's object
+ * `sandbox.instanceType` (lib/vm-size.ts), 8 = a denylist `network` (`blockedHosts`: open egress except those hosts,
+ * enforced by the gateway, web_fetch and web_search). The Worker asks the agent's object
  * (`sandboxPolicySupport`) before writing a config that carries a policy, on a direct create or update and on a
  * delegated child's, so an object still on older code (with no such method, or a lower version) is refused before
  * anything is stored, rather than storing a weaker config that could run.
  */
-export const SANDBOX_POLICY_VERSION = 7;
+export const SANDBOX_POLICY_VERSION = 8;
 
 /**
- * The oldest AgentDO policy version that stores a config with this workspace policy, environment and instance type
- * (`instanceType`: a non-default size; the deployment's default needs nothing new).
+ * The oldest AgentDO policy version that stores a config with this workspace policy, environment, instance type
+ * (`instanceType`: a non-default size; the deployment's default needs nothing new) and network.
  */
-export function requiredSandboxPolicyVersion(access: WorkspaceAccess | null | undefined, sandbox?: unknown, instanceType?: string | null): number {
+export function requiredSandboxPolicyVersion(
+  access: WorkspaceAccess | null | undefined,
+  sandbox?: unknown,
+  instanceType?: string | null,
+  network?: NetworkPolicy | null,
+): number {
+  if (isDenylist(network)) return 8;
   if (instanceType) return 7;
   if (((sandbox as { packages?: { system?: unknown[] } } | null | undefined)?.packages?.system?.length ?? 0) > 0) return 6;
   if (access?.memoryDir) return 5;

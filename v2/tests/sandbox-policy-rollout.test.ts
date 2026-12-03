@@ -87,3 +87,23 @@ for (const mode of ["no-method", "drop-fields"]) {
     });
   });
 }
+
+describe("an AgentDO on code from before network denylists (policy version 7)", () => {
+  it("a denylist answers 503 and leaves no agent behind; an allowlist still works", { timeout: 120_000 }, async () => {
+    const w = await startWorker("v7");
+    try {
+      const put = await w.call("PUT", "/v2/agents/deny-new", { model: "mock/echo", builtins: ["bash", "web_fetch"], network: { blockedHosts: ["example.com"] } });
+      assert.equal(put.status, 503, put.text);
+      assert.match(put.text, /sandbox_policy_unconfirmed/);
+      assert.equal((await w.call("GET", "/v2/agents/deny-new")).status, 404, "no agent left behind");
+      const allow = await w.call("PUT", "/v2/agents/allow-new", { model: "mock/echo", builtins: ["bash"], network: { allowedHosts: ["example.com"] } });
+      assert.equal(allow.status, 201, allow.text);
+      // An update that turns an allowlist into a denylist is refused and leaves the allowlist.
+      const upd = await w.call("PUT", "/v2/agents/allow-new", { network: { blockedHosts: ["example.com"] } });
+      assert.equal(upd.status, 503, upd.text);
+      assert.deepEqual((await w.call("GET", "/v2/agents/allow-new")).body.network, { allowedHosts: ["example.com"] });
+    } finally {
+      await w.close();
+    }
+  });
+});

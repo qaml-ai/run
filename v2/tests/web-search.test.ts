@@ -428,6 +428,24 @@ describe("web_search in a run: billed per search at the provider's price", () =>
     await camel.close();
   });
 
+  // OpenAI's network.blocked_domains (camelRun `network.blockedHosts`): results on a blocked host are left out; the
+  // search still runs (a denylist's empty allowedHosts is not "no host").
+  it("leaves out results on a denylist's blocked hosts, and keeps the rest", async () => {
+    const baseUrl = workerUrl;
+    const { apiKey } = await CamelRun.createTenant({ baseUrl, adminKey: ADMIN_SECRET, name: "web-search-denylist", initialCreditsUsd: 5 });
+    const camel = new CamelRun({ baseUrl, apiKey });
+    const blocked = await camel.agents.upsert("deny-searcher", { model: "mock/default", builtins: ["web_search"], search: { provider: "exa" }, network: { blockedHosts: ["Example.com"] } } as AgentInput);
+    const hidden = await blocked.run('find it [CALL:web_search {"query":"denylist hidden"}]');
+    assert.equal(hidden.status, "completed", JSON.stringify(hidden.error));
+    assert.equal(seen.at(-1)!.query, "denylist hidden", "the search ran");
+    assert.doesNotMatch(hidden.text, /Exa result title/);
+    assert.match(hidden.text, /"results":\[\]/);
+    const other = await camel.agents.upsert("deny-other-searcher", { model: "mock/default", builtins: ["web_search"], search: { provider: "exa" }, network: { blockedHosts: ["www.example.com"] } } as AgentInput);
+    const kept = await other.run('find it [CALL:web_search {"query":"denylist kept"}]');
+    assert.match(kept.text, /Exa result title/, "an exact host blocks only itself, not its parent");
+    await camel.close();
+  });
+
   it("uses the tenant's own Exa, Brave or Parallel key at $0, and a key scope never borrows the platform's", async () => {
     const baseUrl = workerUrl;
     const { apiKey } = await CamelRun.createTenant({ baseUrl, adminKey: ADMIN_SECRET, name: "web-search-tenant-keys", initialCreditsUsd: 5 });

@@ -15,6 +15,8 @@ export { CamelfsBlobGateway, CamelfsEgressGateway, CamelfsLineageDO, TenantDO };
 /** Lineages whose VM runs under limited networking; the others are unrestricted. */
 const NETWORK: Record<string, NetworkPolicy> = {
   carol: { allowedHosts: ["example.com"] },
+  // A denylist (OpenAI's network.blocked_domains): every host but example.org.
+  erin: { allowedHosts: [], blockedHosts: ["example.org"] },
 };
 
 /** Exercises the real container start and egress path without mounting FUSE. */

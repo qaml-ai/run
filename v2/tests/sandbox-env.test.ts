@@ -72,8 +72,14 @@ describe("normalizeSandboxEnvironment", () => {
   it("needs no package-manager hosts for system packages: their build reaches only the Debian mirror", () => {
     assertEnvironmentNetwork(normalizeSandboxEnvironment({ packages: { system: ["units"] } }), { allowedHosts: [] });
   });
+  it("installs packages under a denylist: the registries are reachable unless it blocks them", () => {
+    assertEnvironmentNetwork(normalizeSandboxEnvironment({ packages: { pip: ["requests"] } }), { allowedHosts: [], blockedHosts: ["example.com"] });
+  });
   it("stores system packages only in an agent object that confirms them (policy 6)", () => {
-    assert.ok(SANDBOX_POLICY_VERSION >= 6); // 7 added sandbox.instanceType
+    assert.equal(SANDBOX_POLICY_VERSION, 8); // 7 added sandbox.instanceType, 8 a network denylist
+    // A network denylist needs policy 8, whatever else the agent has.
+    assert.equal(requiredSandboxPolicyVersion(null, null, null, { allowedHosts: [], blockedHosts: ["example.com"] }), 8);
+    assert.equal(requiredSandboxPolicyVersion(null, normalizeSandboxEnvironment({ packages: { system: ["units"] } }), null, { allowedHosts: [] }), 6);
     assert.equal(requiredSandboxPolicyVersion(null, normalizeSandboxEnvironment({ packages: { system: ["units"] } })), 6);
     assert.equal(requiredSandboxPolicyVersion(null, normalizeSandboxEnvironment({ packages: { pip: ["x"] } })), 2);
   });

@@ -312,6 +312,10 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     refuses to boot a limited VM (`501 network_policy_unsupported`). With the `browser` builtin it is refused
     (`400`): a browser's pages load from any host, so its egress cannot be limited yet. `null` clears it
     (unrestricted).
+    A denylist is `network: { blockedHosts: string[] }` (up to 100 exact host names, no wildcard; `allowedHosts`
+    empty or absent, no `packageManagers`): every host but those, over HTTP and HTTPS through the same gateway, and
+    `web_fetch` and `web_search` leave them out. It needs an agent object on policy version 8 (`503
+    sandbox_policy_unconfirmed` during a rollout).
   - `webTools: { search?: { allowedDomains?, blockedDomains?, userLocation? }, fetch?: { allowedDomains?,
     blockedDomains?, maxContentTokens? } } | null` narrows `web_search` and `web_fetch` further, on top of `network`.
     A domain covers itself and every subdomain, case-insensitively (`example.com` covers `docs.example.com`; no

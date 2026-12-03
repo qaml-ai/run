@@ -99,8 +99,6 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 - **Environment fields:** `self_hosted`, `plugins`, `skills`, `capability_directories`, `desktop` and
   `environment_template_id`. `files` on a stored environment (`POST /agents/environments`) and `files` alongside
   `environment_id`. `packages.system` outside Debian's name grammar (see Environments below).
-- **Network denylists.** `network.blocked_domains`: camelRun's network policy is an allowlist. Use
-  `access: restricted` with `allowed_domains`.
 - **Files:** uploads with purpose `batch`, `fine-tune` or `evals` (camelRun has no Batch, Fine-tuning or Evals API).
 
 ## Subagents and traces
@@ -282,7 +280,7 @@ immutable artifacts when a turn ends (`v2/worker/src/compat/openai/routes.ts`):
 ## Network policy
 
 An `openai_hosted` environment's `network` becomes the session agent's camelRun network policy, the same one native
-`/v2` agents (`network: { allowedHosts, packageManagers }`) and the Managed Agents facade enforce
+`/v2` agents (`network: { allowedHosts, packageManagers }` or `{ blockedHosts }`) and the Managed Agents facade enforce
 (`v2/worker/src/lib/network-policy.ts`):
 
 | `network` | camelRun policy |
@@ -291,19 +289,34 @@ An `openai_hosted` environment's `network` becomes the session agent's camelRun 
 | `access: disabled` | `{ allowedHosts: [] }`: no egress |
 | `access: restricted`, `allowed_domains: [...]` | `{ allowedHosts: [...] }`: only those hosts |
 | `access: restricted` with no lists | `{ allowedHosts: [] }` |
-| `blocked_domains` (non-empty) | 400 `unsupported_parameter` |
+| `access: restricted`, `blocked_domains: [...]` | `{ allowedHosts: [], blockedHosts: [...] }`: every host but those |
+
+`blocked_domains` follows OpenAI's rules: a nonempty list needs `access: restricted` (with `enabled` or `disabled` it is
+a 400) and cannot be combined with a nonempty `allowed_domains` (400). At most 100. Each entry is an exact host name,
+matched ignoring case and a trailing dot: `example.com` blocks only `example.com`, not `www.example.com` (OpenAI's
+network entries are exact hosts, and subdomains need their own). A wildcard (`*.example.com`), scheme, port, path or IP
+address is a 400 naming `network.blocked_domains`. The session and a saved automation show it back as
+`blocked_domains` (a field only a denylist has; other environments keep `{ access, allowed_domains }`).
 
 - **The sandbox** (`bash` and the file tools) starts with its internet off. Every HTTP and HTTPS request goes through
-  camelRun's egress gateway, which forwards only allowed hosts. No other protocol, raw IP or public DNS gets out.
-- **`web_search` and `web_fetch`** are held to the same hosts. That is stricter than OpenAI, whose environment policy
-  does not cover its hosted web search.
+  camelRun's egress gateway, which forwards only allowed hosts (under `blocked_domains`: every host but the blocked
+  ones, with a `403` naming the host for those). No other protocol, raw IP or public DNS gets out, under a denylist
+  too: `ssh`, raw TCP and other ports have no route, which is narrower than open access with a few hosts removed.
+- **`web_search` and `web_fetch`** are held to the same hosts: `web_fetch` refuses a blocked host (each redirect hop
+  too) with `url_not_allowed`, and `web_search` leaves out results on one. That is stricter than OpenAI, whose
+  environment policy does not cover its hosted web search.
 - **Domains** are host names: `example.com` matches only itself, `*.example.com` only its subdomains. A scheme, port,
   path or IP address is a 400. At most 256.
 - **Packages.** OpenAI's environment has no package-manager switch, so package registries are not added. An
   allowlist that needs `pypi.org` or `registry.npmjs.org` names them.
 - **Fixed per session.** The policy is read once, when the session is created, as at OpenAI.
-- **Import.** `POST /_camelrun/import` carries the policy over and lists it in `warnings`. A policy camelRun cannot
-  express (a denylist) is imported as `access: disabled`: narrower, never wider.
+- **Packages under a denylist** install: the registries are reachable unless `blocked_domains` names them.
+- **Rollout.** A session agent whose object still runs code from before denylists (deferred updates, up to a day) is
+  refused with `503 sandbox_policy_unconfirmed` rather than stored or run without the list; so is a VM whose container
+  did not confirm it.
+- **Import.** `POST /_camelrun/import` carries the policy over, `blocked_domains` included, and lists it in
+  `warnings`. A policy camelRun cannot express (an invalid domain) is imported as `access: disabled`: narrower, never
+  wider.
 
 ## Environments
 
@@ -334,8 +347,9 @@ bare image.
   `HOME` and the variables the environment's layout sets (`VIRTUAL_ENV`, `NODE_PATH`, `GOPATH`, ...).
 - **`files`** (`inline` or `file_id`, on a session's inline environment) are written into the session's workspace
   before its first turn; they are not part of the build (setup commands run in an empty scratch `/workspace`).
-- **Network:** the build runs under the environment's network. With `access: restricted`, python and npm packages are
-  refused (the install could reach only `allowed_domains`); system packages and setup commands still run (system
+- **Network:** the build runs under the environment's network. With `access: restricted` and `allowed_domains`, python
+  and npm packages are refused (the install could reach only `allowed_domains`); with `blocked_domains` they install
+  (every other host is reachable); system packages and setup commands still run (system
   packages reach only the Debian mirror, in their own build container).
 - **`container_size`** sizes the session's VM (see Container size below).
 - A backend without container snapshots (a local daemon override) refuses an environment with packages or setup
@@ -631,7 +645,8 @@ Dropped tools and environment settings are listed in `warnings`, and so is each 
 
 ## Gaps
 
-- **No network denylist:** `blocked_domains` is a 400 (see Network policy).
+- **A denylist is HTTP and HTTPS only.** Under `blocked_domains` the sandbox reaches every other host over HTTP and
+  HTTPS through the gateway, but no other protocol, port or raw IP (see Network policy).
 - **Files API limits.** Uploads are at most 20 MiB (OpenAI: 512 MB); only the `user_data`, `vision` and `assistants`
   purposes. Environment-level file routes (`/agents/environments/{id}/files`) are still 400.
 - **No MCP approvals.** OpenAI's MCP tools have no approval setting in this API version, and camelRun never issues
@@ -651,7 +666,7 @@ Dropped tools and environment settings are listed in `warnings`, and so is each 
   produced; the stream has no `agent.session.subagent.active` or `agent.session.subagent.closed` (a camelRun child is
   never closed); traces use GenAI span conventions, not OpenAI's.
 - **Not implemented:** files on stored environments, skills, plugins,
-  `environment_variable` vault credentials; environment templates; network denylists;
+  `environment_variable` vault credentials; environment templates;
   `review: auto_review`; self-hosted environments; the Responses API (`/openai/v1/responses`).
 - **Automations on an existing session armed before 2026-12-02** were camelRun schedules on the session's agent,
   which skipped the session's spend limit and were not listed as invocations. A TenantDO that loads code from

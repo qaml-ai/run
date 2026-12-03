@@ -1195,7 +1195,9 @@ function renderAutomationEnvironment(raw: Json, resolved: EnvironmentResource | 
     environment_id: ref ? raw.environment_id : null,
     environment_template_id: null,
     files: given("files") ? (res.files as Json[]).map((f) => ({ path: f.path, size_bytes: f.size_bytes, type: "inline" })) : null,
-    network: given("network") ? { access: net.access, allowed_domains: net.allowed_domains ?? [] } : null,
+    network: given("network")
+      ? { access: net.access, allowed_domains: net.allowed_domains ?? [], ...(Array.isArray(net.blocked_domains) && net.blocked_domains.length ? { blocked_domains: net.blocked_domains } : {}) }
+      : null,
     packages: given("packages") ? { npm: pk.npm ?? [], python: pk.python ?? [], system: pk.system ?? [] } : null,
     plugins: null,
     skills: null,
