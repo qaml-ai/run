@@ -1,7 +1,8 @@
+import { recordCamelRunAnalytics } from "./analytics.ts";
 import { authenticateRequest, assertTenantScope } from "./auth.ts";
 import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 import type { AutoTopUpAction } from "./auto-top-up.ts";
-import { ApiError, type Env } from "./types.ts";
+import { ApiError, extractApiError, type Env } from "./types.ts";
 
 export const PURPOSE = "agent-runtime-credit";
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
@@ -178,9 +179,14 @@ export async function verifyStripeSignature(raw: string, signature: string | nul
   return false;
 }
 
-function stripeId(value: unknown, prefix: string): string {
+function stripeObjectId(value: unknown): string | undefined {
   const id = typeof value === "string" ? value : (value as StripeObject | null)?.id;
-  if (typeof id !== "string" || !new RegExp(`^${prefix}_[A-Za-z0-9]+$`).test(id)) {
+  return typeof id === "string" ? id : undefined;
+}
+
+function stripeId(value: unknown, prefix: string): string {
+  const id = stripeObjectId(value);
+  if (!id || !new RegExp(`^${prefix}_[A-Za-z0-9]+$`).test(id)) {
     throw new ApiError(502, "invalid_stripe_event", "Stripe event has an invalid object id");
   }
   return id;
@@ -239,6 +245,12 @@ export async function handleStripeWebhook(env: Env, request: Request): Promise<{
     // MONEY: both paid event types use the same durable ref; retries cannot add the credit twice.
     await getTenantStub(env, info.tenant).addCredits({ amountUsd: info.creditMicros / 1e6, refId: `stripe:${intent}`, kind: "topup",
       ...(automatic ? { note: "Auto top-up", autoTopUpCustomer: typeof customer === "string" ? customer : customer?.id ?? null } : {}) });
+  } else if (event.type === "charge.dispute.funds_reinstated" || (event.type === "charge.dispute.closed" && object.status === "won")) {
+    recordCamelRunAnalytics(env.ANALYTICS, {
+      event: "stripe_dispute_reinstated", tenantId: "", agentId: "",
+      stripeWebhook: { eventId: stripeObjectId(event.id), eventType: event.type,
+        paymentIntentId: stripeObjectId(object.payment_intent), objectId: stripeObjectId(object.id) },
+    });
   } else if (event.type === "charge.refunded" || event.type === "charge.dispute.closed" || event.type === "refund.updated" ||
       event.type === "charge.dispute.created") {
     if (event.type === "charge.dispute.closed" && object.status !== "lost") return { received: true };
@@ -262,9 +274,19 @@ export async function handleStripeWebhook(env: Env, request: Request): Promise<{
       if (item.currency !== "usd" || (item.livemode !== undefined && item.livemode !== live) || !Number.isSafeInteger(item.amount) || item.amount <= 0 || item.amount > info.totalCents) {
         throw new ApiError(502, "invalid_stripe_event", "Stripe reversal amount is invalid");
       }
+      const paymentIntentId = stripeId(intent.id, "pi");
+      const objectId = stripeId(item.id, kind === "refund" ? "re" : "d[pu]");
       await tenant.reverseStripeCredit({
-        paymentIntent: stripeId(intent.id, "pi"), refId: `stripe:${kind}:${stripeId(item.id, kind === "refund" ? "re" : "d[pu]")}`,
+        paymentIntent: paymentIntentId, refId: `stripe:${kind}:${objectId}`,
         creditMicros: info.creditMicros, totalCents: info.totalCents, amountCents: item.amount, automatic,
+      }).catch(error => {
+        if (extractApiError(error)?.code === "stripe_payment_pending") {
+          recordCamelRunAnalytics(env.ANALYTICS, {
+            event: "stripe_reversal_unmatched", tenantId: info.tenant, agentId: "",
+            stripeWebhook: { eventId: stripeObjectId(event.id), eventType: event.type, paymentIntentId, objectId },
+          });
+        }
+        throw error;
       });
     };
     if (event.type === "charge.refunded") {

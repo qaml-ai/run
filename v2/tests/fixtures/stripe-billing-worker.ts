@@ -30,6 +30,14 @@ export default {
     }
     if (request.headers.get("x-test-wrong-key") === "1") env = { ...env, STRIPE_SECRET_KEY: "sk_live_fixture_wrong_mode" };
     if (request.headers.get("x-test-no-webhook") === "1") env = { ...env, STRIPE_WEBHOOK_SECRET: undefined };
+    if (request.headers.has("stripe-signature")) {
+      const points: NonNullable<AnalyticsEngineDataPoint["blobs"]>[] = [];
+      const response = await app.fetch(request, { ...env, ANALYTICS: {
+        writeDataPoint(point) { if (point?.blobs) points.push(point.blobs); },
+      } }, ctx);
+      response.headers.set("x-test-analytics", JSON.stringify(points));
+      return response;
+    }
     return app.fetch(request, env, ctx);
   },
 };

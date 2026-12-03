@@ -54,6 +54,10 @@ test("Stripe checkout and signed webhook settle through TenantDO", { timeout: 90
     return charge;
   };
   const ok = async (response: Awaited<ReturnType<typeof worker.fetch>>) => assert.equal(response.status, 200, await response.clone().text());
+  const deliverEvent = (id: string, type: string, object: ObjectData) =>
+    deliver(JSON.stringify({ id, type, livemode: false, data: { object } }));
+  const points = (response: Awaited<ReturnType<typeof worker.fetch>>) =>
+    (JSON.parse(response.headers.get("x-test-analytics")!) as string[][]).map(blobs => [blobs[0], ...blobs.slice(10)]);
 
   await t.test("valid, rotated, invalid and stale signatures; unknown events are no-ops", async () => {
     await ok(await post("future.unknown", {}));
@@ -222,15 +226,49 @@ test("Stripe checkout and signed webhook settle through TenantDO", { timeout: 90
       [["stripe:dispute:dp_first", -2], ["stripe:dispute:du_second", -4]]);
   });
 
-  await t.test("refund before payment retries with 503 and settles after the original credit", async () => {
+  await t.test("an unmatched reversal records the Stripe IDs and retries until the credit arrives", async () => {
     const account = await tenant();
     const intent = paid(account.tenantId);
-    const charge = chargeFor(intent, [{ id: "re_early", amount: 1055 }]);
-    assert.equal((await post("charge.refunded", charge)).status, 503);
+    const refund = { id: "re_early", amount: 1055 };
+    const charge = chargeFor(intent, [refund]);
+    const dispute = { id: "du_early", payment_intent: intent.id, currency: "usd", amount: 1055, status: "lost" };
+    for (const [type, object, objectId] of [
+      ["charge.refunded", charge, refund.id], ["refund.updated", refund, refund.id], ["charge.dispute.closed", dispute, dispute.id],
+    ] as const) {
+      const eventId = `evt_${type.replaceAll(".", "")}`;
+      const response = await deliverEvent(eventId, type, object);
+      assert.equal(response.status, 503);
+      assert.equal((await response.json() as ObjectData).error.code, "stripe_payment_pending");
+      assert.deepEqual(points(response), [["stripe_reversal_unmatched", eventId, type, intent.id, objectId]]);
+    }
     assert.equal((await account.billing()).balanceUsd, 0);
     await ok(await post("payment_intent.succeeded", intent));
-    await ok(await post("charge.refunded", charge));
+    const retry = await post("charge.refunded", charge);
+    await ok(retry);
+    assert.deepEqual(points(retry), []);
     assert.equal((await account.billing()).balanceUsd, 0);
+  });
+
+  await t.test("reinstated funds and a won dispute each record one point and acknowledge the event", async () => {
+    const account = await tenant();
+    const intent = paid(account.tenantId);
+    const dispute = { id: "dp_reinstated", payment_intent: intent.id, amount: 1055, currency: "usd", status: "lost" };
+    await ok(await post("payment_intent.succeeded", intent));
+    await ok(await post("charge.dispute.closed", dispute));
+    const before = await account.billing();
+    const requestCount = requests.length;
+    for (const [type, object] of [
+      ["charge.dispute.funds_reinstated", dispute],
+      ["charge.dispute.closed", { ...dispute, status: "won", payment_intent: { id: intent.id } }],
+    ] as const) {
+      const eventId = `evt_${type.replaceAll(".", "")}`;
+      const response = await deliverEvent(eventId, type, object);
+      await ok(response);
+      assert.deepEqual(await response.json(), { received: true });
+      assert.deepEqual(points(response), [["stripe_dispute_reinstated", eventId, type, intent.id, dispute.id]]);
+    }
+    assert.equal(requests.length, requestCount);
+    assert.deepEqual(await account.billing(), before);
   });
 
   await t.test("credit and reversal storage failures remain retryable without lost or duplicate money", async () => {
@@ -243,7 +281,9 @@ test("Stripe checkout and signed webhook settle through TenantDO", { timeout: 90
     assert.equal((await account.billing()).balanceUsd, 10);
     const charge = chargeFor(intent, [{ id: "re_retry", amount: 1055 }]);
     await worker.fetch(`${origin}/_test/fail-reversal?tenant=${account.tenantId}`, { method: "POST" });
-    assert.equal((await post("charge.refunded", charge)).status, 500);
+    const failure = await post("charge.refunded", charge);
+    assert.equal(failure.status, 500);
+    assert.deepEqual(points(failure), []);
     assert.equal((await account.billing()).balanceUsd, 10);
     await ok(await post("charge.refunded", charge));
     await ok(await post("payment_intent.succeeded", intent));
