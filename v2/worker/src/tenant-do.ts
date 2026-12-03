@@ -2830,12 +2830,12 @@ export class TenantDO extends DurableObject<Env> {
 
   async reverseStripeCredit(input: { paymentIntent: string; refId: string; creditMicros: number; totalCents: number; amountCents: number }): Promise<{ balanceUsd: number }> {
     this.requireProfile();
-    // MONEY: receipt, cumulative proportional debit and balance commit together. Out-of-order refunds retry.
+    // MONEY: receipt, cumulative proportional debit and balance commit together. A verified refund can debit before its topup.
     this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
       const paid = sql.exec<{ amount_usd: number }>(`SELECT amount_usd FROM credit_ledger WHERE ref_id = ?1 AND kind = 'topup'`, `stripe:${input.paymentIntent}`).toArray()[0];
-      if (!paid) throw new ApiError(503, "stripe_payment_pending", "The original Stripe credit has not arrived; retry");
-      if (Math.round(paid.amount_usd * 1e6) !== input.creditMicros) throw new ApiError(502, "stripe_credit_conflict", "The original Stripe credit amount differs");
+      if (!paid && !input.refId.startsWith("stripe:refund:")) throw new ApiError(503, "stripe_payment_pending", "The original Stripe credit has not arrived; retry");
+      if (paid && Math.round(paid.amount_usd * 1e6) !== input.creditMicros) throw new ApiError(502, "stripe_credit_conflict", "The original Stripe credit amount differs");
       const existing = sql.exec<{ payment_intent: string; amount_cents: number }>(`SELECT payment_intent, amount_cents FROM stripe_credit_reversals WHERE ref_id = ?1`, input.refId).toArray()[0];
       if (existing) {
         if (existing.payment_intent !== input.paymentIntent || existing.amount_cents !== input.amountCents) throw new ApiError(502, "stripe_credit_conflict", "Stripe reversal differs from its receipt");
