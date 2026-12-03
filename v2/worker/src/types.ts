@@ -657,17 +657,37 @@ export interface StartRunInput {
   channelWatch?: { channelId: string; tenantId: string; stream: boolean };
 }
 
-export function accountSettingsPatch(body: unknown): { defaultModel?: string | null } {
+export const CONSOLE_SESSION_KEY_NAME = "console-session";
+export const SCAN_LOGIN_SESSION_KEY_NAME = "scan-login-session";
+
+export function isConsoleSignInKeyName(name: string): boolean {
+  return name === CONSOLE_SESSION_KEY_NAME || name === SCAN_LOGIN_SESSION_KEY_NAME;
+}
+
+export type SetupState = "skipped" | "done";
+
+export type AccountSettingsPatch = { defaultModel?: string | null; setup?: SetupState | null };
+
+export function accountSettingsPatch(body: unknown): AccountSettingsPatch {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     throw new ApiError(400, "invalid_request", "Settings must be an object");
   }
-  if (!("defaultModel" in body)) return {};
-  const value = body.defaultModel;
-  if (value === null) return { defaultModel: null };
-  if (typeof value !== "string" || !value.trim() || value.trim().length > 200) {
-    throw new ApiError(400, "invalid_request", "defaultModel must be a non-empty string of at most 200 characters or null");
+  const patch: AccountSettingsPatch = {};
+  if ("defaultModel" in body) {
+    const value = body.defaultModel;
+    if (value !== null && (typeof value !== "string" || !value.trim() || value.trim().length > 200)) {
+      throw new ApiError(400, "invalid_request", "defaultModel must be a non-empty string of at most 200 characters or null");
+    }
+    patch.defaultModel = value === null ? null : value.trim();
   }
-  return { defaultModel: value.trim() };
+  if ("setup" in body) {
+    const value = body.setup;
+    if (value !== "skipped" && value !== "done" && value !== null) {
+      throw new ApiError(400, "invalid_request", 'setup must be "skipped", "done" or null');
+    }
+    patch.setup = value;
+  }
+  return patch;
 }
 
 export interface StartRunHints {

@@ -35,9 +35,13 @@ async function withAvailability(env: Env, tenantId: string, { defaultModelBlocke
   }
 }
 
-function settingsRpcError(error: unknown, method: string): never {
+function settingsRpcError(
+  error: unknown,
+  method: string,
+  message = "Account settings aren't available on this account yet. Try again later today.",
+): never {
   if (isMissingRpcMethod(error, method)) {
-    throw new ApiError(503, "settings_unavailable", "Account settings aren't available on this account yet. Try again later today.");
+    throw new ApiError(503, "settings_unavailable", message);
   }
   throw error;
 }
@@ -63,6 +67,10 @@ export async function updateAccountSettings(env: Env, tenantId: string, body: un
       throw new ApiError(400, "model_unavailable", `Model '${patch.defaultModel}' is unavailable`, { unavailableReason: reason });
     }
   }
-  const settings = await getTenantStub(env, tenantId).updateSettings(patch).catch(error => settingsRpcError(error, "updateSettings"));
+  const tenant = getTenantStub(env, tenantId);
+  const settings = patch.setup !== undefined
+    ? await tenant.patchSettings(patch).catch(error =>
+      settingsRpcError(error, "patchSettings", "Saving setup isn't available on this account yet. Try again later today."))
+    : await tenant.updateSettings(patch).catch(error => settingsRpcError(error, "updateSettings"));
   return withAvailability(env, tenantId, settings, Boolean(patch.defaultModel));
 }

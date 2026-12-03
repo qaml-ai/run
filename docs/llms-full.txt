@@ -358,11 +358,12 @@ Standard error envelope:
   starter credit's model while the account has only starter credit, else the platform default. `accountDefaultModel`
   is the account default as set (`null` when none), `platformDefaultModel` the platform's.
 - `GET /v2/settings` (scope `tenant:read`) / `PATCH /v2/settings` (full access): account settings, OAuth refused as on
-  `/v2/me`. Today one: the account default model (V2-L15).
+  `/v2/me`. Today: the account default model (V2-L15) and Get started's state (V2-L20).
   ```json
   { "defaultModel": "anthropic/claude-sonnet-5-5", "platformDefaultModel": "azure/gpt-6-luna",
     "effectiveDefaultModel": "anthropic/claude-sonnet-5-5", "defaultModelAvailable": true,
-    "agents": { "followDefault": 12, "ownModel": 430, "ownModelInKeySet": 3 } }
+    "agents": { "followDefault": 12, "ownModel": 430, "ownModelInKeySet": 3 },
+    "setup": "done", "firstApiKeyRunAt": 1796310245000 }
   ```
   `defaultModel: null` follows the platform default, or, while the account has only starter credit, the model that
   credit pays for (`starterCreditModel` is set then). `agents` counts every agent of the account: those that follow
@@ -378,7 +379,27 @@ Standard error envelope:
   its provider) is `defaultModelUnavailableReason: "starter_credit_only"`; `PATCH` still accepts it.
   The default applies to agents that follow it and to `POST /v2/runs` and `POST /v2/runs/text` without a `model`; not
   to `/v2/decisions`, which keeps its own default.
-- `POST /v2/tokens` / `GET /v2/tokens` / `DELETE /v2/tokens/:id`
+
+  Get started (V2-L20). `setup` is `"skipped"` or `"done"` once the account skipped or finished Get started, and
+  `null` before that or once cleared. `PATCH` takes `{ "setup": "skipped" | "done" | null }` (with or without
+  `defaultModel`) and keeps it on the account, so every browser and device sees it; anything else is
+  `400 invalid_request`. The response carries the stored `setup`: a `PATCH` saved it only if that equals what it sent
+  (a Worker rolled back to an older release answers 200 and drops the field). `firstApiKeyRunAt` (ms) is when the
+  account first started a run with an API key or an agent token, `null` when it hasn't since this field was added:
+  runs before that aren't counted, so an account made before it reads `null` until its next such run (keep inferring
+  from its agents there). It is set once and never changes. It marks the request, not the run's outcome: a run that
+  then fails (no credit, a provider error, a `PUT` refused by the daily run quota) still sets it.
+  What counts is a run the request starts and takes a run slot for: `POST /v2/agents/:idOrKey/runs`,
+  `PUT /v2/agents/:key` with a `prompt`, the Claude Managed Agents API, the OpenAI Agents API and Hosted MCP, called
+  with an API key or, where the route takes one, an agent token. What doesn't: the console's own sign-in keys (named
+  `console-session` and `scan-login-session`, and on a self-serve account made before 2026-12-02 the `default` key
+  made with the account), OAuth (MCP clients), the admin key, `whileRunning: "steer"`, `POST /v2/runs` and
+  `/v2/runs/text`, `/v2/decisions`, voice calls, and runs an agent starts on its own (channels, schedules, triggers,
+  workflows, sub-agents). While the account's runtime is still updating after a deploy, both fields are absent
+  (unknown, not `null`), and a `PATCH` with `setup` answers `503 settings_unavailable` and stores nothing. Each `GET`
+  also counts the account's agents and checks its default model, so it isn't meant for tight polling.
+- `POST /v2/tokens` / `GET /v2/tokens` / `DELETE /v2/tokens/:id`. A new key can't be named `console-session` or
+  `scan-login-session` (`400 invalid_request`): those name the console's own sign-in keys.
 - `PUT /v2/providers/:provider`: `{ apiKey, baseUrl?: string }`. Provider secrets are sealed with AES-GCM using `VAULT_SECRET` and stored in TenantDO SQLite.
   - `PUT /v2/providers/exa` / `brave` / `parallel` (or `/v2/key-scopes/:scope/providers/...`): the account's own key
     (or `headers`, and an optional https `baseUrl` of its own) for that `web_search` provider. A search on it uses

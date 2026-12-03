@@ -156,6 +156,7 @@ test("account settings validate account-wide availability and override starter c
     defaultModel: null, platformDefaultModel: env.DEFAULT_MODEL,
     effectiveDefaultModel: STARTER_CREDIT_MODEL, defaultModelAvailable: true,
     starterCreditModel: STARTER_CREDIT_MODEL, agents: { followDefault: 0, ownModel: 0, ownModelInKeySet: 0 },
+    setup: null, firstApiKeyRunAt: null,
   };
   assert.deepEqual(await sdk.settings.get(), initial);
   const readKey = await mintTenantApiKey("test");
@@ -204,6 +205,7 @@ test("account settings validate account-wide availability and override starter c
   const catalog = t.mock.method(tenant, "listProviders", async () => { throw new Error("catalog unavailable"); });
   assert.deepEqual(await sdk.settings.get(), {
     defaultModel: null, effectiveDefaultModel: initial.platformDefaultModel, platformDefaultModel: initial.platformDefaultModel, agents: initial.agents,
+    setup: null, firstApiKeyRunAt: null,
   });
   catalog.mock.restore();
   env.CAMELFS_BACKEND = "cloudflare";

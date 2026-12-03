@@ -8,8 +8,10 @@
  *
  * - `signup`: reported only for a signup in the last `SIGNUP_ALERT_FRESH_MS`, so turning this on does not page about
  *   every account of the last two weeks, and a missed tick is still caught.
- * - `first_api_run`: the account's first run started with its own API key (not the console's session key) or an agent
- *   token, recorded by `TenantDO.authorizeAndPrepareRun`.
+ * - `first_api_run`: the account's first run started with its own API key or an agent token: the TenantDO's one record
+ *   of it (`tenant_profile.first_api_key_run_at`, `recordFirstApiKeyRun`), the same one `GET /v2/settings` answers
+ *   `firstApiKeyRunAt` from. Console and scan-login sign-in keys, a pre-2026-12-02 console `default` key, OAuth and the
+ *   admin key don't count.
  *
  * Rate limit: one alert per account per tick (its due events together), at most `NEW_CUSTOMER_ALERTS_PER_TICK` alerts a
  * tick, and the rest in one `ops.new_customer_digest`. Each event is reported once ever. Payloads carry ids, sign-in

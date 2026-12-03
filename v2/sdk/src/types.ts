@@ -51,6 +51,10 @@ export interface AccountSettings {
   effectiveDefaultModel: string;
   defaultModelAvailable?: boolean;
   defaultModelUnavailableReason?: string;
+  /** Get started skipped or finished on the account, `null` when neither. Absent on an older server. */
+  setup?: "skipped" | "done" | null;
+  /** First run started with an API key or agent token (ms); `null`: none since it was recorded. Absent on an older server. */
+  firstApiKeyRunAt?: number | null;
 }
 
 export interface TenantInfo {

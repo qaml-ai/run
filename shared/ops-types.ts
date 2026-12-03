@@ -678,8 +678,8 @@ export interface AdminCustomerHealth {
   spend: number;
   /** Runs, failed runs and spend (USD micros) per model in the window, most runs first. */
   models: { model: string; runs: number; failed: number; spend: number }[];
-  /** The account's first run with its own API key (not the console's session key) or an agent token; null if none recorded. */
-  first_api_run: { at: string; credential: "api_key" | "agent_token" } | null;
+  /** The account's first run with its own API key or an agent token (not a console or scan-login sign-in key, not admin), as `GET /v2/settings` `firstApiKeyRunAt`; null if none recorded. `credential` is null for a mark from before it was kept. */
+  first_api_run: { at: string; credential: "api_key" | "agent_token" | null } | null;
   /** Workspace VM boots in the window (Analytics Engine `vm_boot`); null when analytics is not readable. */
   sandbox_boot: { boots: number; reused: number; p50_ms: number | null; p95_ms: number | null } | null;
   /**

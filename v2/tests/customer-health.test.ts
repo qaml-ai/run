@@ -381,31 +381,58 @@ async function captureErrors<T>(fn: () => Promise<T>): Promise<{ result: T; line
 
 // ---- New-customer alerts ----
 
-test("the TenantDO marks the first run made with the account's own API key once, never the console's key", async t => {
-  const tenant = new TenantDO(objectState(t), {} as Env);
-  await tenant.initTenant({ tenantId: "tnt_a", name: "a", keyId: "k_default", keyPrefix: "k", keyHash: "h" });
-  await tenant.createApiKey({ id: "k_console", name: "console-session", prefix: "c", keyHash: "hc", scopes: ["*"] });
-  const note = (auth: object, runId: string) => (tenant as unknown as { noteFirstApiRunSync(a: object, r: string): void }).noteFirstApiRunSync(auth, runId);
-  note({ kind: "admin", tenantId: "tnt_a", scopes: ["*"] }, "run_admin");
-  note({ kind: "tenant", tenantId: "tnt_a", keyId: "k_console", scopes: ["*"] }, "run_console");
-  assert.equal(await tenant.getFirstApiRun(), null, "console and admin runs are not API runs");
+type Recorder = { recordFirstApiKeyRun(c: "agent_token" | { auth: object; isConsoleSignInKey: boolean; isLegacyConsoleKeyCandidate: boolean }): void };
+const apiKey = { auth: { tenantId: "tnt_a", keyId: "k", scopes: ["*"] }, isConsoleSignInKey: false, isLegacyConsoleKeyCandidate: false };
+const profileColumn = (state: DurableObjectState) => (state.storage.sql.exec(
+  "SELECT first_api_key_run_at AS at, first_api_key_run_credential AS credential FROM tenant_profile WHERE id = 1",
+) as unknown as { toArray(): Array<{ at: number | null; credential: string | null }> }).toArray().map((row) => ({ ...row }))[0];
+
+test("the first API-key run is one record: what GET /v2/settings answers is what the alert reads and claims once", async t => {
+  const state = objectState(t);
+  const tenant = new TenantDO(state, {} as Env);
+  await tenant.initTenant({ tenantId: "tnt_a", name: "a", keyId: "k", keyPrefix: "k", keyHash: "h" });
+  assert.equal(await tenant.getFirstApiRun(), null);
   assert.deepEqual(await tenant.claimNewCustomerAlerts({ signup: false, now: NOW }), { signup: false, firstApiRun: null });
 
-  note({ kind: "tenant", tenantId: "tnt_a", keyId: "k_default", scopes: ["*"] }, "run_api");
-  note({ kind: "agent", tenantId: "tnt_a", agentId: "agt", scopes: [] }, "run_later");
+  (tenant as unknown as Recorder).recordFirstApiKeyRun({ ...apiKey, isConsoleSignInKey: true });
+  assert.equal(await tenant.getFirstApiRun(), null, "a console sign-in key's run is not an API-key run");
+  (tenant as unknown as Recorder).recordFirstApiKeyRun(apiKey);
+  (tenant as unknown as Recorder).recordFirstApiKeyRun("agent_token");
   const mark = await tenant.getFirstApiRun();
-  assert.equal(mark?.credential, "api_key");
-  assert.equal(mark?.runId, "run_api", "the first one stays");
+  assert.equal(mark?.credential, "api_key", "the first one stays");
+  assert.deepEqual(profileColumn(state), { at: mark!.at, credential: "api_key" }, "tenant_profile.first_api_key_run_at, which GET /v2/settings reads");
 
   assert.deepEqual(await tenant.claimNewCustomerAlerts({ signup: true, now: NOW, dryRun: true }), { signup: true, firstApiRun: mark });
   assert.deepEqual(await tenant.claimNewCustomerAlerts({ signup: true, now: NOW }), { signup: true, firstApiRun: mark }, "a dry run claims nothing");
   assert.deepEqual(await tenant.claimNewCustomerAlerts({ signup: true, now: NOW + 1 }), { signup: false, firstApiRun: null }, "each event once ever");
 });
 
+test("a mark #1510's TenantDO kept in KV moves into the column once at the next start, and never overrides the column", async t => {
+  const state = objectState(t);
+  const first = new TenantDO(state, {} as Env);
+  await first.initTenant({ tenantId: "tnt_a", name: "a", keyId: "k", keyPrefix: "k", keyHash: "h" });
+  // What an object on #1510's code alone wrote.
+  state.storage.kv.put("first_api_run", { at: NOW - DAY, credential: "agent_token", runId: "run_old" });
+  const restarted = new TenantDO(state, {} as Env);
+  assert.deepEqual(await restarted.getFirstApiRun(), { at: NOW - DAY, credential: "agent_token" });
+  assert.equal(state.storage.kv.get("first_api_run"), undefined, "read once, then gone: nothing writes it twice");
+  (restarted as unknown as Recorder).recordFirstApiKeyRun(apiKey);
+  assert.deepEqual(profileColumn(state), { at: NOW - DAY, credential: "agent_token" }, "the migrated mark is the first run");
+
+  const both = objectState(t);
+  const a = new TenantDO(both, {} as Env);
+  await a.initTenant({ tenantId: "tnt_b", name: "b", keyId: "k", keyPrefix: "k", keyHash: "h" });
+  (a as unknown as Recorder).recordFirstApiKeyRun(apiKey);
+  const kept = await a.getFirstApiRun();
+  both.storage.kv.put("first_api_run", { at: 1, credential: "agent_token", runId: "x" });
+  assert.deepEqual(await new TenantDO(both, {} as Env).getFirstApiRun(), kept, "the column wins");
+  assert.equal(both.storage.kv.get("first_api_run"), undefined);
+});
+
 test("an internal-billing account is never a new customer", async t => {
   const tenant = new TenantDO(objectState(t), {} as Env);
   await tenant.initTenant({ tenantId: "tnt_i", name: "i", keyId: "k", keyPrefix: "k", keyHash: "h", billingMode: "internal" });
-  (tenant as unknown as { noteFirstApiRunSync(a: object, r: string): void }).noteFirstApiRunSync({ kind: "tenant", tenantId: "tnt_i", keyId: "k", scopes: ["*"] }, "r");
+  (tenant as unknown as Recorder).recordFirstApiKeyRun(apiKey);
   assert.deepEqual(await tenant.claimNewCustomerAlerts({ signup: true, now: NOW }), { signup: false, firstApiRun: null });
 });
 
@@ -424,7 +451,7 @@ function newCustomerFixture(registry: Array<Record<string, unknown>>, due: Recor
         const take = (key: string) => { if (claimed.has(key)) return false; if (!dryRun) claimed.add(key); return true; };
         return {
           signup: signup && take(`${n}:signup`),
-          firstApiRun: at !== undefined && take(`${n}:api`) ? { at, credential: "api_key" as const, runId: "run_x" } : null,
+          firstApiRun: at !== undefined && take(`${n}:api`) ? { at, credential: "api_key" as const } : null,
         };
       },
     }) },
