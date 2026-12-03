@@ -119,9 +119,15 @@ function wanted(policy: AgentPolicy) {
  * (`lib/sandbox-policy.ts`). Code from before policies has no `sandboxPolicySupport` and would store a weaker config.
  */
 export async function assertAgentPolicySupported(
-  stub: { sandboxPolicySupport(): Promise<{ version: number }>; webToolsSupport?(): Promise<{ version: number }> },
+  stub: {
+    sandboxPolicySupport(): Promise<{ version: number }>;
+    webToolsSupport?(): Promise<{ version: number }>;
+    historySupport?(): Promise<{ version: number }>;
+  },
   policy: AgentPolicy,
+  history?: unknown,
 ): Promise<void> {
+  await assertHistorySupported(stub, history);
   const want = wanted(policy);
   if (want.webTools) await assertWebToolsSupported(stub);
   if (!want.network && !want.workspace && !want.sandbox && !want.instanceType) return;
@@ -176,4 +182,43 @@ export function assertAgentPolicyStored(
     // An object on code from before sizes drops the field: refused, never run at another size.
     throw new ApiError(503, "sandbox_policy_unconfirmed", "The agent's object did not store the instance type (a rollout is in progress); retry shortly");
   }
+}
+
+/** What `historySupport()` answers on code that has the history tools (`pi/history-extension.ts`). */
+export const HISTORY_BUILTIN_VERSION = 1;
+
+/** `history`: `{ enabled?: boolean }` or `null` (the default: on). Anything else is a 400. */
+export function normalizeHistoryConfig(raw: unknown): { enabled: boolean } {
+  if (raw === null) return { enabled: true };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new ApiError(400, "invalid_request", "`history` must be an object like { \"enabled\": false }, or null");
+  }
+  const enabled = (raw as { enabled?: unknown }).enabled;
+  if (enabled !== undefined && typeof enabled !== "boolean") {
+    throw new ApiError(400, "invalid_request", "`history.enabled` must be a boolean");
+  }
+  return { enabled: enabled !== false };
+}
+
+/**
+ * Throws `503 history_unconfirmed` when `history` is given explicitly and the agent's object runs code from before
+ * the history tools. Durable Objects take a deploy up to a day later; an older object would drop the field, so an
+ * opt-out would be lost (and the tools would appear once it updates). Without the field nothing is asked: such an
+ * object just has no history tools until it updates.
+ */
+export async function assertHistorySupported(
+  stub: { historySupport?(): Promise<{ version: number }> },
+  history: unknown,
+): Promise<void> {
+  if (history === undefined) return;
+  const support = await Promise.resolve()
+    .then(() => stub.historySupport!())
+    .catch(() => null);
+  if (support && support.version >= HISTORY_BUILTIN_VERSION) return;
+  throw new ApiError(
+    503,
+    "history_unconfirmed",
+    "The agent's object runs code from before the history tools (a rollout is in progress, up to 24 hours), so " +
+      "it would not keep the `history` setting; nothing was changed. Retry later, or leave `history` out",
+  );
 }

@@ -23,7 +23,7 @@ import {
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
 import { getSkillStore, normalizeSkillSelectors } from "./skills.ts";
 import { startAgentDeletion } from "./agent-deletion.ts";
-import { assertAgentPolicyStored, assertAgentPolicySupported, resolveAgentPolicy } from "./lib/agent-policy.ts";
+import { assertAgentPolicyStored, assertAgentPolicySupported, assertHistorySupported, resolveAgentPolicy } from "./lib/agent-policy.ts";
 import { getTenantStub, type RepoRecord } from "./tenant-do.ts";
 import {
   ApiError,
@@ -79,6 +79,7 @@ const BUILTIN_SUITES = [
   "human",
   "skills",
   "tool_search",
+  "history",
 ] as const satisfies readonly BuiltinSuite[];
 
 const customToolSchema = z.object({
@@ -1274,6 +1275,7 @@ function createTenantMcpServer(
       mcpServers: z.array(mcpServerSchema).optional().describe("External MCP servers to attach"),
       queue: queueConfigSchema.optional().describe("Queue mode configuration (each or batch)"),
       dreaming: dreamingConfigSchema.optional().describe("Idle dreaming consolidation settings"),
+      history: z.object({ enabled: z.boolean().optional() }).nullable().optional().describe("History tools (on for every agent): { enabled: false } opts out"),
       compactThresholdTokens: z.number().int().min(1).optional().describe("Context compaction threshold in tokens"),
       compactOnIdle: compactOnIdleConfigSchema
         .optional()
@@ -1528,6 +1530,7 @@ function createTenantMcpServer(
       mcpServers: z.array(mcpServerSchema).optional().describe("External MCP servers to attach"),
       queue: queueConfigSchema.optional().describe("Queue mode configuration (each or batch)"),
       dreaming: dreamingConfigSchema.optional().describe("Idle dreaming consolidation settings"),
+      history: z.object({ enabled: z.boolean().optional() }).nullable().optional().describe("History tools (on for every agent): { enabled: false } opts out"),
       compactThresholdTokens: z.number().int().min(1).optional().describe("Context compaction threshold in tokens"),
       compactOnIdle: compactOnIdleConfigSchema
         .optional()
@@ -1674,7 +1677,7 @@ function createTenantMcpServer(
           throw err;
         }
       };
-      await confirmed(() => assertAgentPolicySupported(agentStub, policy));
+      await confirmed(() => assertAgentPolicySupported(agentStub, policy, input.history !== undefined ? input.history : defCfg?.history));
       const initResult = await agentStub.initAgent({
         id: prep.agentId,
         tenantId: prep.tenantId,
@@ -1710,6 +1713,9 @@ function createTenantMcpServer(
               ? normalizeCompactOnIdleConfig(defCfg.compactOnIdle)
               : undefined,
         dreaming: dreamingCfg,
+        ...((input.history !== undefined ? input.history : defCfg?.history) !== undefined
+          ? { history: (input.history !== undefined ? input.history : defCfg?.history)! }
+          : {}),
       });
       await confirmed(() => assertAgentPolicyStored(policy, initResult.config));
       if (followsDefault) await correctDefaultModelSnapshot(tenantStub, initResult.config);
@@ -1751,6 +1757,7 @@ function createTenantMcpServer(
       mcpServers: z.array(mcpServerSchema).optional().describe("External MCP servers to attach"),
       queue: queueConfigSchema.optional().describe("Queue mode configuration"),
       dreaming: dreamingConfigSchema.optional().describe("Idle dreaming consolidation settings"),
+      history: z.object({ enabled: z.boolean().optional() }).nullable().optional().describe("History tools (on for every agent): { enabled: false } opts out"),
     },
     destructiveAnn,
     async ({ agent, ...patch }) => {
@@ -1759,6 +1766,7 @@ function createTenantMcpServer(
         throw new ApiError(400, "invalid_request", "Provide at least one configuration field to update");
       }
       const { entry, stub } = await resolveAgentOrThrow(agent);
+      await assertHistorySupported(stub, patch.history);
 
       let nextRepoId: string | null | undefined;
       let nextLineage: string | null | undefined;
@@ -1806,6 +1814,7 @@ function createTenantMcpServer(
         ...(patch.queue !== undefined
           ? { queue: { mode: patch.queue.mode ?? "each", windowMs: patch.queue.windowMs ?? 0 } }
           : {}),
+        ...(patch.history !== undefined ? { history: patch.history } : {}),
         ...(patch.dreaming !== undefined
           ? {
               dreaming: {

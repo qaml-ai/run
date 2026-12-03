@@ -74,7 +74,8 @@ test("customer health counts a real account's runs, failed tool calls and errors
   const operator = await createTenant("operator", "operator");
   const headers = { authorization: `Bearer ${customer.apiKey}`, "content-type": "application/json" };
 
-  const agentRes = await fetcher(`${origin}/v2/agents/helper`, { method: "PUT", headers, body: JSON.stringify({ model: "mock/default" }) });
+  // No tools at all (history off too): the mock model then calls whatever a prompt names, a missing tool included.
+  const agentRes = await fetcher(`${origin}/v2/agents/helper`, { method: "PUT", headers, body: JSON.stringify({ model: "mock/default", history: { enabled: false } }) });
   assert.equal(agentRes.status, 201);
   const agent = (await agentRes.json()) as { id: string };
   const runOnce = async (prompt: string) => {

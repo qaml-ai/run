@@ -7,7 +7,8 @@
  * Anthropic key, whose base URL is a fake Messages API here that records every request body.
  *
  * A Managed Agents or OpenAI Agents user wrote `system` / `instructions` for a platform that sends it as is: the model
- * gets exactly that, and the tools the agent was configured with. Nothing of camelRun's.
+ * gets exactly that, and the tools the agent was configured with, plus camelRun's history tools, which every agent has
+ * (`docs/guides/tools.md#history`). Nothing else of camelRun's: no history line in the system prompt either.
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -22,6 +23,7 @@ import { fileURLToPath } from "node:url";
 import Anthropic from "@anthropic-ai/sdk";
 import { Miniflare } from "miniflare";
 import OpenAI from "openai";
+import { HISTORY_PROMPT_LINE, HISTORY_TOOL_NAMES } from "../worker/src/pi/history-core.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const ADMIN = "facade-prompt-admin";
@@ -89,7 +91,10 @@ const systemOf = (body: MessagesBody): string[] =>
 const toolsOf = (body: MessagesBody): string[] => {
   const tools = (body.tools ?? []) as Array<{ name: string; defer_loading?: boolean }>;
   assert.deepEqual(tools.filter((t) => t.defer_loading === true).map((t) => t.name).filter((n) => n !== "__pi_deferred_placeholder__"), []);
-  return tools.filter((t) => t.defer_loading !== true).map((t) => t.name);
+  const names = tools.filter((t) => t.defer_loading !== true).map((t) => t.name);
+  // Every agent has the history tools, facade agents included: checked here, and left out of what a test compares.
+  assert.deepEqual(names.filter((n) => (HISTORY_TOOL_NAMES as readonly string[]).includes(n)), [...HISTORY_TOOL_NAMES]);
+  return names.filter((n) => !(HISTORY_TOOL_NAMES as readonly string[]).includes(n));
 };
 
 test("facade agents: the model gets the user's system prompt verbatim and only the tools it has", { timeout: 600_000 }, async (t) => {
@@ -261,7 +266,12 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
     const up = await native("/v2/agents/native-plain", "PUT", { model: "anthropic/claude-haiku-5-5", instructions: SYSTEM, builtins: [] });
     assert.ok(up.ok, await up.clone().text());
     const body = await oneRequest(() => native("/v2/agents/native-plain/runs", "POST", { prompt: "Return {\"ok\":true}.", wait: true }));
-    assert.deepEqual(systemOf(body), [`<instructions>\n${SYSTEM}\n</instructions>`]);
+    // A native agent's system prompt starts with the history line, then pi's tagged instructions.
+    const [system] = systemOf(body);
+    assert.equal(systemOf(body).length, 1);
+    assert.ok(system!.startsWith(HISTORY_PROMPT_LINE), system);
+    assert.ok(system!.endsWith(`<instructions>\n${SYSTEM}\n</instructions>`), system);
+    assert.equal(system!.replace(HISTORY_PROMPT_LINE, "").replace(`<instructions>\n${SYSTEM}\n</instructions>`, "").trim(), "");
     assert.deepEqual(toolsOf(body), []);
   });
 
@@ -330,8 +340,9 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
     );
     assert.deepEqual(systemOf(body), [SYSTEM]);
     assert.deepEqual(toolsOf(body), ["get_reference"]);
-    assert.equal(body.tools?.[0]?.description, GET_REFERENCE.description);
-    assert.deepEqual(body.tools?.[0]?.input_schema, GET_REFERENCE.schema);
+    const ref = body.tools?.find((tl) => tl.name === "get_reference");
+    assert.equal(ref?.description, GET_REFERENCE.description);
+    assert.deepEqual(ref?.input_schema, GET_REFERENCE.schema);
   });
 
   await t.test("Managed Agents, toolset with bash only: the system prompt as written, bash alone", async () => {
@@ -367,7 +378,10 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
     });
     const beta = betas[before]!;
     console.log("CMA_USGS_REQUEST " + JSON.stringify({ beta, body }));
-    assert.deepEqual(body, {
+    // The history tools (every agent's) are the request's only tools; the rest is the request as before.
+    assert.deepEqual(toolsOf(body), []);
+    const { tools: _historyTools, ...rest } = body as MessagesBody & { tools?: unknown };
+    assert.deepEqual(rest, {
       model: "claude-sonnet-5-5",
       messages: [
         { role: "user", content: [{ type: "text", text: USGS_PROMPT, cache_control: { type: "ephemeral" } }] },
@@ -379,7 +393,8 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
       thinking: { type: "adaptive", display: "summarized", block_binding: { prefix_mismatch_behavior: "drop_block" } },
       output_config: { effort: "low" },
     });
-    assert.equal(beta, "mid-conversation-output-config-2026-07-01,thinking-binding-controls-2026-08-01");
+    // With tools in the request (the history tools), pi-ai also sends the inline-tools beta.
+    assert.equal(beta, "mid-conversation-output-config-2026-07-01,thinking-binding-controls-2026-08-01,inline-tools-2026-09-15");
   });
 
   /**
@@ -452,7 +467,7 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
     const body = await oaiTurn(await oai.beta.agents.create({ model: "anthropic/claude-haiku-5-5", name: "tool", instructions: SYSTEM, tools: [fn] }));
     assert.deepEqual(systemOf(body), [SYSTEM]);
     assert.deepEqual(toolsOf(body), ["get_reference"]);
-    assert.deepEqual(body.tools?.[0]?.input_schema, GET_REFERENCE.schema);
+    assert.deepEqual(body.tools?.find((tl) => tl.name === "get_reference")?.input_schema, GET_REFERENCE.schema);
   });
 
   await t.test("OpenAI Agents, hosted environment (files and bash): the instructions as written, those tools", async () => {
@@ -474,7 +489,9 @@ test("facade agents: the model gets the user's system prompt verbatim and only t
     assert.ok(system!.endsWith(`</codemode>\n\n${SYSTEM}`), system);
     assert.match(system!, /^<codemode>\nTools scripts can call \(`await tools\.<name>\(args\)`\):\n\n### `get_reference`\n/);
     // No namespace of a tool the agent does not have.
-    assert.doesNotMatch(system!, /^## /m, system);
+    // The only namespace is the history tools' (every agent's; scripts can call them too).
+    assert.match(system!, /^## history\nSearch and read this agent's full conversation history$/m);
+    assert.doesNotMatch(system!, /^## (?!history$)/m, system);
     assert.deepEqual(toolsOf(body).sort(), ["codemode", "get_reference"]);
   });
 });

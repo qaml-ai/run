@@ -86,6 +86,7 @@ import { hasWorkspacePolicy, isRestricted, normalizeWorkspaceAccess, workspaceAc
 import { assertEnvironmentNetwork } from "./lib/sandbox-env.ts";
 import { SANDBOX_POLICY_VERSION } from "./lib/sandbox-policy.ts";
 import { WEB_TOOLS_POLICY_VERSION } from "./lib/web-tool-policy.ts";
+import { HISTORY_BUILTIN_VERSION, normalizeHistoryConfig } from "./lib/agent-policy.ts";
 import { normalizeEgressSecrets } from "./lib/egress-secrets.ts";
 import { reconcileMemoryMounts, type MemoryMountsState } from "./compat/anthropic/memory.ts";
 import { recordCriticalSignal } from "./critical-signal.ts";
@@ -3285,7 +3286,9 @@ export class AgentDO extends DurableObject<Env> {
   // ---- Native Durable Object RPC Methods ----
 
   async initAgent(
-    incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "instanceType" | "egressSecrets">> & {
+    incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "instanceType" | "egressSecrets" | "history">> & {
+      /** `{ enabled: false }` opts out of the history tools; `{ enabled: true }` or `null` is the default (on). */
+      history?: { enabled?: boolean } | null;
       /** The facades' vault environment variables (`lib/egress-secrets.ts`); `null` removes them. */
       egressSecrets?: AgentConfig["egressSecrets"] | null;
       /** `null` returns to the bare image. */
@@ -3397,6 +3400,11 @@ export class AgentDO extends DurableObject<Env> {
         enabled: incoming.dreaming?.enabled ?? existing?.dreaming.enabled ?? false,
         idleSeconds: incoming.dreaming?.idleSeconds ?? existing?.dreaming.idleSeconds ?? 3600,
       },
+      // The history tools are on unless opted out: only `{ enabled: false }` is stored.
+      ...((() => {
+        const h = incoming.history !== undefined ? normalizeHistoryConfig(incoming.history) : existing?.history;
+        return h && h.enabled === false ? { history: { enabled: false } } : {};
+      })()),
       ...((incoming.browser !== undefined ? incoming.browser : existing?.browser)
         ? { browser: (incoming.browser !== undefined ? incoming.browser : existing?.browser)! }
         : {}),
@@ -3881,6 +3889,8 @@ export class AgentDO extends DurableObject<Env> {
       activeRunId: string | null;
       messageCount: number;
       lastRun: RunRecord | null;
+      /** With the `history` builtin: what its index holds, and the SQLite rows written to build it. */
+      historyIndex?: { messages: number; scannedThrough: number; rowsWritten: number };
     }
   > {
     this.ensureSql();
@@ -3894,7 +3904,9 @@ export class AgentDO extends DurableObject<Env> {
       .exec<{ id: string }>(`SELECT id FROM runs ORDER BY started_at DESC LIMIT 1`)
       .toArray()[0];
     const messageCount = (await this.ensurePiEngine().getMessageCount()) ?? 0;
+    const historyIndex = cfg.history?.enabled !== false ? this.ensurePiEngine().historyIndexStats() : undefined;
     return {
+      ...(historyIndex ? { historyIndex } : {}),
       id: cfg.id,
       key: cfg.key,
       tenantId: cfg.tenantId,
@@ -3929,6 +3941,7 @@ export class AgentDO extends DurableObject<Env> {
         : {}),
       ...(cfg.compactOnIdle !== undefined ? { compactOnIdle: cfg.compactOnIdle } : {}),
       dreaming: cfg.dreaming,
+      history: { enabled: cfg.history?.enabled !== false },
       ...(cfg.browser ? { browser: cfg.browser } : {}),
       ...(cfg.search ? { search: cfg.search } : {}),
       ...(hasWorkspacePolicy(cfg.workspace) ? { workspace: cfg.workspace } : {}),
@@ -5196,6 +5209,14 @@ export class AgentDO extends DurableObject<Env> {
   /** The sandbox policies this code applies (`lib/sandbox-policy.ts`); code from before them has no such method. */
   async sandboxPolicySupport(): Promise<{ version: number }> {
     return { version: SANDBOX_POLICY_VERSION };
+  }
+
+  /**
+   * 1: the history tools, on for every agent unless `history: { enabled: false }` (`lib/agent-policy.ts` asks before
+   * sending an explicit `history`); code from before has no such method and would drop the field.
+   */
+  async historySupport(): Promise<{ version: number }> {
+    return { version: HISTORY_BUILTIN_VERSION };
   }
 
   /** The per-tool web options this code applies (`lib/web-tool-policy.ts`); code from before them has no such method. */

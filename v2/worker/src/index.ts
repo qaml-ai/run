@@ -1626,7 +1626,7 @@ export async function upsertKeyedAgent(
     if (policy.sandbox && (env.CAMELFS_CONTAINER_URL || !env.CAMELFS_CONTAINER_DO)) {
       throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
     }
-    await assertAgentPolicySupported(agentStub, policy);
+    await assertAgentPolicySupported(agentStub, policy, input.history !== undefined ? input.history : defCfg?.history);
   } catch (err) {
     await undoUnconfirmed();
     throw err;
@@ -1672,6 +1672,9 @@ export async function upsertKeyedAgent(
               ? normalizeCompactOnIdleConfig(defCfg.compactOnIdle)
               : undefined,
         dreaming: dreamingCfg,
+        ...((input.history !== undefined ? input.history : defCfg?.history) !== undefined
+          ? { history: (input.history !== undefined ? input.history : defCfg?.history)! }
+          : {}),
         browser:
           input.browser !== undefined
             ? input.browser

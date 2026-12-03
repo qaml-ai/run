@@ -250,7 +250,9 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
   // 92 / 414 and 577 / 1286 (cf_agents_jobs 10 written / 72 read, sqlite_master 120 read).
   // Re-measured 2026-12-02 after run reports, alarm jobs and the compat features: text 90 / 239 read, 5 tools
   // 575 / 1112. Reads jitter by a few rows run to run (pi_submissions queue timing), so textRead had no slack left.
-  const BUDGET = { text: 95, tools: 630, textRead: 265, toolsRead: 1225 };
+  // Re-measured 2026-12-03 with the history tools on for every agent: text 97 / 263 read, 5 tools 602 / 1194. The
+  // index's own share: 7 rows written per text run (2 messages, 2 rows each, plus 3 state rows), 27 per 5-tool run.
+  const BUDGET = { text: 107, tools: 660, textRead: 290, toolsRead: 1300 };
   for (const [before, after] of [[textBefore, text], [toolsBefore, tools]]) {
     const reportWrites = after.agent.stats.filter(s => /^(?:INSERT INTO|UPDATE|DELETE FROM) run_reports\b/i.test(s.sql))
       .reduce((sum, s) => sum + s.rowsWritten, 0);
@@ -259,6 +261,7 @@ test("DO SQLite rows written and read per run stay within budget", { timeout: 18
     assert.ok(after.tenant.written <= before.tenant.written + 3, `TenantDO rows before/after reports: ${before.tenant.written}/${after.tenant.written}`);
     assert.ok(after.tenant.written <= 32, `TenantDO rows per run: ${after.tenant.written}`);
   }
+  console.log(`SQL_BUDGET measured: text ${text.agent.written} written / ${text.agent.read} read, 5 tools ${tools.agent.written} / ${tools.agent.read}`);
   assert.ok(text.agent.written <= BUDGET.text, `text turn agent rows written: ${text.agent.written}`);
   assert.ok(tools.agent.written <= BUDGET.tools, `5-tool run agent rows written: ${tools.agent.written}`);
   assert.ok(text.agent.read <= BUDGET.textRead, `text turn agent rows read: ${text.agent.read}`);

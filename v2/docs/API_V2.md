@@ -677,6 +677,15 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
 - `POST /v2/moderations/images`: raw `image/jpeg` or `image/png` body (up to 5 MiB). Wraps OpenAI `omni-moderation-latest` fail-closed and returns `{ id, model, flagged, categories, category_scores, category_applied_input_types }`.
 - Agent builtins for images: `images` suite provides `render_image` (`{ svg, files?: Record<string, repoPath>, path }`, auto-converting WebP/GIF repo inputs and showing the rendered PNG back to the model); `files` suite provides `view_image` (`{ path, at? }`) for inspecting PNG, JPEG, GIF, or WebP files in the agent repository.
 - Agent skills & builtins: attaching `skills: ["camel-bots/*", ...]` (exact slugs, prefix globs, or `"*"`) on an agent or definition resolves matching tenant skills once per turn (repo-local skill folders such as `.agents/skills/*/SKILL.md` are not supported: nothing reads them; upload them with `PUT /v2/skills/:slug`), appends a compact deterministically sorted `<skills>` index to system instructions for prompt-cache stability, and automatically enables the `read_skill` (`{ name, file?, start_line?, end_line? }`) and `search_skills` (`{ query, skill?, max_results? }`) tools (also selectable via `builtins: ["skills"]`).
+- History tools (`history_search`, `history_read`, `history_list`) are on for every agent, whatever `builtins` holds,
+  facade agents and delegated children included (`docs/guides/tools.md#history`). `history: { "enabled": false }` on
+  an agent or definition opts out (a child keeps its parent's opt-out); `null` or `{ "enabled": true }` is the
+  default; anything else is `400`. `builtins: ["history"]` is accepted as a no-op. The index is camelRun's own tables
+  in the AgentDO (`camelrun_history_turns`, a contentless FTS5 table `camelrun_history_fts`, `camelrun_history_state`),
+  filled from pi's entry pages after each run and lazily on a tool call; pi's own tables are untouched. Two rows
+  written per indexed message plus three per page. An object on code from before the tools has none until it updates;
+  an explicit `history` sent to it (upsert, MCP `upsert_agent`/`configure_agent`, a channel, a delegated child) is
+  `503 history_unconfirmed`, nothing stored.
 - `POST /v2/webhooks` / `GET /v2/webhooks` / `PATCH /v2/webhooks/:id` / `DELETE /v2/webhooks/:id` /
   `POST /v2/webhooks/:id/test` (HMAC-SHA256 `X-CamelRun-Signature` via Cloudflare Queue). An endpoint's `events` lists the types it gets; none (the default, or `null`, or `[]`) is `["*"]`, every type except opt-in ones.
   - `events` must be an array of event type strings, none blank, kept as sent (V2-L20). Anything else is
