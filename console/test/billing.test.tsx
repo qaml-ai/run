@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BalanceAlert, CreditChip, CreditRow, creditState, lasts, spendRate } from "../web/components/billing-banner";
-import type { Billing } from "../web/lib/api";
+import { useApi, type Billing, type MonthlyCapControl } from "../web/lib/api";
 import { BillingPage } from "../web/pages/billing";
 
 function renderBilling() {
@@ -286,5 +286,282 @@ describe("credit on Billing and in the sidebar", () => {
     fireEvent.click(screen.getByRole("button", { name: "Add credit" }));
     const amounts = within(screen.getByRole("group", { name: "Amount" })).getAllByRole("button").map(button => button.textContent);
     expect(amounts).toEqual(["$10", "$20", "$50", "$100"]);
+  });
+});
+
+describe("the monthly cap", () => {
+  const now = Date.UTC(2026, 11, 2, 15);
+  const support = "support@camelai.com";
+  const unavailable = "Billing settings aren't available on this account yet. Try again later today.";
+  const capControl = (overrides: Partial<MonthlyCapControl> = {}): MonthlyCapControl =>
+    ({ selfServe: true, minUsd: 1, maxUsd: 10_000, ...overrides });
+  const capAccount = (overrides: Partial<Billing> = {}) => billingWith({
+    monthlyCapUsd: 500, monthSpendUsd: 412.3, monthlyCapControl: capControl(), ...overrides,
+  });
+  const recentUsage = () => [1, 2, 3, 4, 5, 6, 7].map(back => spend(back, 9.6));
+  const normalizedText = (node: Element | null) => node?.textContent?.replace(/\s+/g, " ").trim();
+  const capRow = () => screen.getByText("Monthly cap", { selector: "dt" }).closest("div")!;
+  const capValue = () => capRow().querySelector("dd")!;
+  const spending = () => within(screen.getByRole("region", { name: "Spending" }));
+  const credit = () => within(screen.getByRole("region", { name: "Credit" }));
+
+  beforeEach(() => { vi.useFakeTimers({ now, toFake: ["Date"] }); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  describe("the Spending row", () => {
+    it("shows the cap and month-to-date spend in Spending", () => {
+      renderPage(capAccount());
+      expect(normalizedText(spending().getByText(/spent this month/))).toBe("$412.30 of $500.00 spent this month");
+      expect(spending().getByRole("button", { name: "Change" }).getAttribute("data-variant")).toBe("outline");
+      expect(credit().queryByText(/spent this month/)).toBeNull();
+      fireEvent.click(spending().getByRole("button", { name: "About the monthly cap" }));
+      expect(screen.getByText("When this month's spend reaches the cap, new runs can't start until the 1st (UTC). You can also change it with an API key that has billing access.")).toBeTruthy();
+      expect(screen.getByRole("link", { name: "Pricing docs (opens in a new tab)" })).toBeTruthy();
+    });
+
+    it("shows the spend and offers Set cap when there is no cap", () => {
+      renderPage(capAccount({ monthlyCapUsd: 0 }));
+      expect(normalizedText(spending().getByText(/No monthly cap/))).toBe("No monthly cap · $412.30 spent this month");
+      expect(spending().getByRole("button", { name: "Set cap" })).toBeTruthy();
+    });
+
+    it("shows the reset date and makes Raise cap the primary action at the cap", () => {
+      renderPage(capAccount({ monthlyCapUsd: 20, monthSpendUsd: 20 }));
+      expect(normalizedText(spending().getByText(/spent this month/))).toBe("$20.00 of $20.00 spent this month");
+      expect(spending().getByText("Reached").getAttribute("data-tone")).toBe("attention");
+      expect(spending().getByText("New runs can't start until Jan 1 (UTC)")).toBeTruthy();
+      expect(spending().getByRole("button", { name: "Raise cap" }).getAttribute("data-variant")).toBe("default");
+    });
+
+    it("shows the amount spent and the cap separately when spend exceeds the cap", () => {
+      renderPage(capAccount({ monthlyCapUsd: 20, monthSpendUsd: 52.49 }));
+      expect(normalizedText(spending().getByText(/spent this month/))).toBe("$52.49 spent this month · $20.00 cap");
+    });
+
+    it("leaves the cap read-only for a camelRun-managed account", () => {
+      renderPage(capAccount({ monthlyCapControl: capControl({ selfServe: false }) }));
+      expect(within(capValue()).queryByRole("button")).toBeNull();
+      expect(normalizedText(capValue())).toContain(`Managed by camelRun. To change it, email ${support}.`);
+      expect(within(capValue()).getByRole("link", { name: support }).getAttribute("href")).toBe(`mailto:${support}`);
+      fireEvent.click(spending().getByRole("button", { name: "About the monthly cap" }));
+      expect(screen.getByText("camelRun manages this account's billing, so camelRun support sets its cap.")).toBeTruthy();
+    });
+
+    it("keeps the Credit footer and omits Spending on older servers", () => {
+      renderPage(billingWith({ monthlyCapUsd: 500, monthSpendUsd: 412.3 }));
+      expect(screen.queryByRole("region", { name: "Spending" })).toBeNull();
+      expect(normalizedText(credit().getByText("spent this month"))).toBe("$412.30 spent this month");
+      expect(normalizedText(credit().getByText("Monthly cap"))).toBe("Monthly cap $500.00");
+    });
+  });
+
+  describe("the Credit card", () => {
+    it("shows the reached status below the runway and gives Add credit an outline", () => {
+      renderPage(capAccount({ monthlyCapUsd: 20, monthSpendUsd: 52.49, usage: recentUsage() }));
+      const status = credit().getByRole("status");
+      expect(normalizedText(status)).toBe("Your monthly cap is reached, so new runs can't start until Jan 1 (UTC). Raise it under Spending.");
+      expect(normalizedText(status.previousElementSibling)).toBe("Lasts about 4 days at your recent spend");
+      expect(credit().getByRole("button", { name: "Add credit" }).getAttribute("data-variant")).toBe("outline");
+    });
+
+    it("keeps the runway and primary Add credit action while under the cap", () => {
+      renderPage(capAccount({ usage: recentUsage() }));
+      expect(credit().getByText("Lasts about 4 days at your recent spend")).toBeTruthy();
+      expect(credit().queryByRole("status")).toBeNull();
+      expect(credit().getByRole("button", { name: "Add credit" }).getAttribute("data-variant")).toBe("default");
+    });
+  });
+
+  describe("the dialog", () => {
+    const dialog = () => within(screen.getByRole("dialog", { name: "Monthly cap" }));
+    const field = () => dialog().getByRole("textbox", { name: "Monthly cap" });
+    const enter = (value: string) => fireEvent.change(field(), { target: { value } });
+    const submit = (name: string) => fireEvent.click(dialog().getByRole("button", { name }));
+    const open = (data: Billing, action = "Change") => {
+      renderPage(data);
+      fireEvent.click(spending().getByRole("button", { name: action }));
+    };
+    const checkConsequence = (variant: string, message: string, button: string) => {
+      const alert = dialog().getByRole("alert");
+      expect(alert.getAttribute("data-variant")).toBe(variant);
+      expect(normalizedText(alert)).toBe(message);
+      expect(dialog().getByRole("button", { name: button })).toBeTruthy();
+      return alert;
+    };
+
+    it("previews raising and lowering the cap and names the action", () => {
+      open(capAccount({ usage: recentUsage() }));
+      expect(dialog().getByText("The most your agents can spend in a calendar month. When spend reaches it, new runs can't start until the 1st (UTC).")).toBeTruthy();
+      expect(normalizedText(dialog().getByText(/^Spent this month/))).toBe("Spent this month: $412.30 · recent spend $9.60 a day");
+      expect(dialog().getByRole("button", { name: "Save" })).toBeTruthy();
+      expect(dialog().queryByRole("alert")).toBeNull();
+
+      enter("1000");
+      checkConsequence("default", "Your agents can spend up to $587.70 more this month. Your credit ($40.00) runs out first, in about 4 days.", "Raise to $1,000.00");
+      enter("450");
+      checkConsequence("warning", "Your agents can spend up to $37.70 more this month. At your recent spend, they reach it around Dec 6, and new runs then can't start until Jan 1 (UTC).", "Lower to $450.00");
+      enter("420");
+      checkConsequence("warning", "Your agents can spend up to $7.70 more this month. At your recent spend, they reach it around Dec 3, and new runs then can't start until Jan 1 (UTC).", "Lower to $420.00");
+      enter("400");
+      checkConsequence("destructive", "You've already spent $412.30 this month. Saving stops new runs now, until Jan 1 (UTC).", "Lower and stop new runs");
+    });
+
+    it("previews setting a first cap and warns at exactly the month's spend", () => {
+      open(capAccount({ monthlyCapUsd: 0, monthSpendUsd: 20, usage: recentUsage() }), "Set cap");
+      expect((field() as HTMLInputElement).value).toBe("");
+      enter("50");
+      checkConsequence("default", "Your agents can spend up to $30.00 more this month. At your recent spend, they reach it around Dec 5, and new runs then can't start until Jan 1 (UTC).", "Set to $50.00");
+      enter("21");
+      checkConsequence("default", "Your agents can spend up to $1.00 more this month. At your recent spend, they reach it around Dec 2, and new runs then can't start until Jan 1 (UTC).", "Set to $21.00");
+      enter("20");
+      checkConsequence("destructive", "You've already spent $20.00 this month. Saving stops new runs now, until Jan 1 (UTC).", "Set and stop new runs");
+    });
+
+    it("suggests a cap through month end and distinguishes raises below and above spend", () => {
+      open(capAccount({ monthlyCapUsd: 20, monthSpendUsd: 52.49, usage: recentUsage() }), "Raise cap");
+      const warning = checkConsequence("warning", "Your agents reached this cap, so new runs can't start until Jan 1 (UTC) unless you raise it above $52.49. At your recent spend, a cap of $335.00 lasts to the end of the month.", "Save");
+      const spendLine = dialog().getByText(/^Spent this month/);
+      expect(spendLine.compareDocumentPosition(warning) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+      enter("50");
+      checkConsequence("warning", "This month's spend is already $52.49, so new runs stay stopped until Jan 1 (UTC). Enter more than $52.49 to let them start.", "Raise to $50.00");
+      enter("100");
+      checkConsequence("default", "Your agents can spend up to $47.51 more this month. At your recent spend, they reach it around Dec 7, and new runs then can't start until Jan 1 (UTC). Your credit ($40.00) runs out before that, in about 4 days.", "Raise to $100.00");
+    });
+
+    it("only projects the warning before the next UTC reset", () => {
+      vi.setSystemTime(Date.UTC(2026, 11, 31, 12));
+      open(capAccount({ usage: recentUsage() }));
+      enter("420");
+      checkConsequence("default", "Your agents can spend up to $7.70 more this month.", "Lower to $420.00");
+    });
+
+    it("validates the field, focuses it on Save, and links to support above $10,000", async () => {
+      const fetch = vi.fn();
+      vi.stubGlobal("fetch", fetch);
+      open(capAccount());
+      const cases = [
+        ["", "Enter a cap, like 50."],
+        ["20.5", "Use whole dollars, like 50."],
+        ["0", "Use whole dollars, like 50."],
+        ["10,001", `The most you can set here is $10,000. For more, email ${support}.`],
+      ];
+      for (const [value, message] of cases) {
+        enter(value);
+        dialog().getByRole("button", { name: "Save" }).focus();
+        submit("Save");
+        expect(normalizedText(dialog().getByRole("alert"))).toBe(message);
+        expect(field().getAttribute("aria-invalid")).toBe("true");
+        await waitFor(() => expect(document.activeElement).toBe(field()));
+      }
+      expect(within(dialog().getByRole("alert")).getByRole("link", { name: support }).getAttribute("href")).toBe(`mailto:${support}`);
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it("explains that a support-set cap above $10,000 can be lowered", () => {
+      open(capAccount({ monthlyCapUsd: 25_000 }));
+      const help = dialog().getByText(/camelRun support set this cap/);
+      expect(normalizedText(help)).toBe(`camelRun support set this cap. You can set it to $10,000 or less here; to go above $10,000 again, email ${support}.`);
+      expect(within(help).getByRole("link", { name: support }).getAttribute("href")).toBe(`mailto:${support}`);
+      enter("5000");
+      const alert = checkConsequence("default", `Your agents can spend up to $4,587.70 more this month. Your credit ($40.00) runs out first. To go back above $10,000, email ${support}.`, "Lower to $5,000.00");
+      expect(within(alert).getByRole("link", { name: support }).getAttribute("href")).toBe(`mailto:${support}`);
+      enter("400");
+      checkConsequence("destructive", `You've already spent $412.30 this month. Saving stops new runs now, until Jan 1 (UTC). To go back above $10,000, email ${support}.`, "Lower and stop new runs");
+    });
+
+    it("reloads Billing once on open and again after a confirmed whole-dollar PATCH", async () => {
+      let data = capAccount();
+      const calls: { path: string; method: string; body?: unknown }[] = [];
+      vi.stubGlobal("fetch", vi.fn(async (path: string, init: RequestInit = {}) => {
+        const method = init.method ?? "GET";
+        const body = init.body ? JSON.parse(String(init.body)) : undefined;
+        calls.push({ path, method, body });
+        if (method === "PATCH") {
+          const monthlyCapUsd = body.monthlyCapUsd;
+          data = { ...data, monthlyCapUsd };
+          return Response.json({ monthlyCapUsd, monthlyCapControl: data.monthlyCapControl });
+        }
+        if (calls.length === 2) data = { ...data, monthSpendUsd: 420.5 };
+        return Response.json(data);
+      }));
+      function LiveBilling() {
+        const billing = useApi<Billing>("/v2/billing");
+        return <BillingPage
+          me={{ tenantId: "tnt_1", tenant: "tnt_1", name: "Acme", balanceUsd: 40, tier: "pro", busyAgents: { active: 0, limit: 25 } }}
+          billing={billing}
+        />;
+      }
+      render(<LiveBilling />);
+      fireEvent.click(await screen.findByRole("button", { name: "Change" }));
+      await waitFor(() => expect(normalizedText(dialog().getByText(/^Spent this month/))).toBe("Spent this month: $420.50"));
+      expect(calls).toEqual([
+        { path: "/console/v2/billing", method: "GET" },
+        { path: "/console/v2/billing", method: "GET" },
+      ]);
+      enter("1,000.00");
+      submit("Raise to $1,000.00");
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(calls).toEqual([
+        { path: "/console/v2/billing", method: "GET" },
+        { path: "/console/v2/billing", method: "GET" },
+        { path: "/console/v2/billing", method: "PATCH", body: { monthlyCapUsd: 1000, confirm: true } },
+        { path: "/console/v2/billing", method: "GET" },
+      ]);
+      expect(normalizedText(capValue())).toContain("$420.50 of $1,000.00 spent this month");
+    });
+
+    it.each([
+      [21, "Lower to $21.00", false],
+      [20, "Lower and stop new runs", true],
+      [19, "Lower and stop new runs", true],
+    ] as const)("saves a $%i cap with $20 spent", async (monthlyCapUsd, button, confirm) => {
+      const fetch = vi.fn(async (_path: string, _init: RequestInit) => Response.json({ monthlyCapUsd, monthlyCapControl: capControl() }));
+      vi.stubGlobal("fetch", fetch);
+      open(capAccount({ monthSpendUsd: 20, usage: recentUsage() }));
+      enter(String(monthlyCapUsd));
+      submit(button);
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(String(fetch.mock.calls[0][1].body))).toEqual({ monthlyCapUsd, confirm });
+    });
+
+    it("shows the API message in the error alert and leaves the dialog open", async () => {
+      const fetch = vi.fn(async () => Response.json({
+        error: { code: "billing_settings_unavailable", message: unavailable },
+      }, { status: 503 }));
+      vi.stubGlobal("fetch", fetch);
+      open(capAccount());
+      enter("450");
+      submit("Lower to $450.00");
+      const title = await dialog().findByText("The monthly cap wasn't changed");
+      const alert = title.closest("[role=alert]")!;
+      expect(alert.getAttribute("data-variant")).toBe("destructive");
+      expect(within(alert as HTMLElement).getByText(unavailable)).toBeTruthy();
+      expect((field() as HTMLInputElement).value).toBe("450");
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it("cancels without saving the edited value", () => {
+      const fetch = vi.fn();
+      vi.stubGlobal("fetch", fetch);
+      open(capAccount());
+      enter("1000");
+      submit("Cancel");
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(normalizedText(capValue())).toContain("$412.30 of $500.00 spent this month");
+      expect(fetch).not.toHaveBeenCalled();
+    });
+
+    it("closes on Save when the whole-dollar value is unchanged without sending a PATCH", () => {
+      const fetch = vi.fn();
+      vi.stubGlobal("fetch", fetch);
+      open(capAccount());
+      enter("500.00");
+      submit("Save");
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(normalizedText(capValue())).toContain("$412.30 of $500.00 spent this month");
+      expect(fetch).not.toHaveBeenCalled();
+    });
   });
 });

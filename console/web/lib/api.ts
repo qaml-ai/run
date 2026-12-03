@@ -707,6 +707,15 @@ export interface Billing {
     costUsd: number;
   }[];
   recent?: LedgerEntry[];
+  /** The self-serve monthly cap; missing from older servers. */
+  monthlyCapControl?: MonthlyCapControl;
+}
+
+export interface MonthlyCapControl {
+  /** False when camelRun manages the account's billing (internal billing): the cap is read-only. */
+  selfServe: boolean;
+  minUsd: number;
+  maxUsd: number;
 }
 
 // ---- Formatting ----
