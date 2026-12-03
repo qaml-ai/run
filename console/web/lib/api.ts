@@ -711,19 +711,11 @@ export interface Billing {
   monthlyCapControl?: MonthlyCapControl;
 }
 
-/** Who last changed the monthly cap: the console, an API key (by its prefix), or camelRun support. */
-export interface CapChange {
-  at: number;
-  by: "console" | "api_key" | "support";
-  keyPrefix?: string;
-}
-
 export interface MonthlyCapControl {
   /** False when camelRun manages the account's billing (internal billing): the cap is read-only. */
   selfServe: boolean;
   minUsd: number;
   maxUsd: number;
-  lastChange: CapChange | null;
 }
 
 // ---- Formatting ----

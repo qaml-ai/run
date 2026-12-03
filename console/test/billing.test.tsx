@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BalanceAlert, CreditChip, CreditRow, creditState, lasts, spendRate } from "../web/components/billing-banner";
-import { useApi, type Billing, type CapChange, type MonthlyCapControl } from "../web/lib/api";
+import { useApi, type Billing, type MonthlyCapControl } from "../web/lib/api";
 import { BillingPage } from "../web/pages/billing";
 
 function renderBilling() {
@@ -294,7 +294,7 @@ describe("the monthly cap", () => {
   const support = "support@camelai.com";
   const unavailable = "Billing settings aren't available on this account yet. Try again later today.";
   const capControl = (overrides: Partial<MonthlyCapControl> = {}): MonthlyCapControl =>
-    ({ selfServe: true, minUsd: 1, maxUsd: 10_000, lastChange: null, ...overrides });
+    ({ selfServe: true, minUsd: 1, maxUsd: 10_000, ...overrides });
   const capAccount = (overrides: Partial<Billing> = {}) => billingWith({
     monthlyCapUsd: 500, monthSpendUsd: 412.3, monthlyCapControl: capControl(), ...overrides,
   });
@@ -336,20 +336,6 @@ describe("the monthly cap", () => {
     it("shows the amount spent and the cap separately when spend exceeds the cap", () => {
       renderPage(capAccount({ monthlyCapUsd: 20, monthSpendUsd: 52.49 }));
       expect(normalizedText(spending().getByText(/spent this month/))).toBe("$52.49 spent this month · $20.00 cap");
-    });
-
-    const changes: { change: CapChange; actor: string; time: string }[] = [
-      { change: { by: "console", at: now - 3 * DAY }, actor: "you", time: "3d ago" },
-      { change: { by: "api_key", at: now - 2 * DAY, keyPrefix: "cr_live_tnt_1.7c1e9a20b4d3_abcd..." }, actor: "an API key (…abcd)", time: "2d ago" },
-      { change: { by: "support", at: Date.UTC(2026, 10, 12, 15) }, actor: "camelRun support", time: "Nov 12" },
-    ];
-
-    it.each(changes)("shows cap history for $actor", ({ change, actor, time }) => {
-      renderPage(capAccount({ monthlyCapControl: capControl({ lastChange: change }) }));
-      expect(normalizedText(capValue())).toContain(`Changed by ${actor} ${time}`);
-      const timestamp = capValue().querySelector("time");
-      expect(timestamp?.getAttribute("datetime")).toBe(new Date(change.at).toISOString());
-      expect(timestamp?.querySelector("[aria-hidden=true]")?.textContent).toBe(time);
     });
 
     it("leaves the cap read-only for a camelRun-managed account", () => {
@@ -415,7 +401,7 @@ describe("the monthly cap", () => {
       enter("450");
       checkConsequence("warning", "Your agents can spend up to $37.70 more this month. At your recent spend, they reach it around Dec 6, and new runs then can't start until Jan 1 (UTC).", "Lower to $450.00");
       enter("420");
-      checkConsequence("warning", "Your agents can spend up to $7.70 more this month. At your recent spend, they reach the cap in about 19 hours, and new runs then can't start until Jan 1 (UTC).", "Lower to $420.00");
+      checkConsequence("warning", "Your agents can spend up to $7.70 more this month. At your recent spend, they reach it around Dec 3, and new runs then can't start until Jan 1 (UTC).", "Lower to $420.00");
       enter("400");
       checkConsequence("destructive", "You've already spent $412.30 this month. Saving stops new runs now, until Jan 1 (UTC).", "Lower and stop new runs");
     });
@@ -425,6 +411,8 @@ describe("the monthly cap", () => {
       expect((field() as HTMLInputElement).value).toBe("");
       enter("50");
       checkConsequence("default", "Your agents can spend up to $30.00 more this month. At your recent spend, they reach it around Dec 5, and new runs then can't start until Jan 1 (UTC).", "Set to $50.00");
+      enter("21");
+      checkConsequence("default", "Your agents can spend up to $1.00 more this month. At your recent spend, they reach it around Dec 2, and new runs then can't start until Jan 1 (UTC).", "Set to $21.00");
       enter("20");
       checkConsequence("destructive", "You've already spent $20.00 this month. Saving stops new runs now, until Jan 1 (UTC).", "Set and stop new runs");
     });
@@ -490,10 +478,9 @@ describe("the monthly cap", () => {
         const body = init.body ? JSON.parse(String(init.body)) : undefined;
         calls.push({ path, method, body });
         if (method === "PATCH") {
-          const monthlyCapControl = capControl({ lastChange: { by: "console", at: now } });
           const monthlyCapUsd = body.monthlyCapUsd;
-          data = { ...data, monthlyCapUsd, monthlyCapControl };
-          return Response.json({ monthlyCapUsd, monthlyCapControl });
+          data = { ...data, monthlyCapUsd };
+          return Response.json({ monthlyCapUsd, monthlyCapControl: data.monthlyCapControl });
         }
         if (calls.length === 2) data = { ...data, monthSpendUsd: 420.5 };
         return Response.json(data);
@@ -522,7 +509,21 @@ describe("the monthly cap", () => {
         { path: "/console/v2/billing", method: "GET" },
       ]);
       expect(normalizedText(capValue())).toContain("$420.50 of $1,000.00 spent this month");
-      expect(normalizedText(capValue())).toContain("Changed by you just now");
+    });
+
+    it.each([
+      [21, "Lower to $21.00", false],
+      [20, "Lower and stop new runs", true],
+      [19, "Lower and stop new runs", true],
+    ] as const)("saves a $%i cap with $20 spent", async (monthlyCapUsd, button, confirm) => {
+      const fetch = vi.fn(async (_path: string, _init: RequestInit) => Response.json({ monthlyCapUsd, monthlyCapControl: capControl() }));
+      vi.stubGlobal("fetch", fetch);
+      open(capAccount({ monthSpendUsd: 20, usage: recentUsage() }));
+      enter(String(monthlyCapUsd));
+      submit(button);
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(String(fetch.mock.calls[0][1].body))).toEqual({ monthlyCapUsd, confirm });
     });
 
     it("shows the API message in the error alert and leaves the dialog open", async () => {
