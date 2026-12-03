@@ -130,6 +130,12 @@ describe("Billing auto top-up status", () => {
     expectNoTurnOnControl();
   });
 
+  it("says a suspension turned it off and offers to turn it on again", () => {
+    renderSection(stateWith({ offReason: "suspended" }));
+    expect(screen.getByText("Off: the account was suspended.")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Turn on again" })).toBeTruthy();
+  });
+
   it("points to the monthly cap above when the account sets its own cap", () => {
     renderSection(stateWith(), { monthlyCapUsd: 0, monthlyCapControl: { selfServe: true, minUsd: 1, maxUsd: 10_000 } });
     expect(screen.getByText("Off: it needs a monthly cap. Set one under Spending above.")).toBeTruthy();
@@ -338,7 +344,7 @@ describe("AutoTopUpAlert", () => {
     await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
   });
 
-  it.each(["turned_off", "card_removed", "cap_removed", "refunded"] as const)("hides the alert for %s", (offReason) => {
+  it.each(["turned_off", "card_removed", "cap_removed", "refunded", "suspended"] as const)("hides the alert for %s", (offReason) => {
     render(<AutoTopUpAlert billing={billingWith({ autoTopUp: stateWith({ offReason }) })} onChanged={vi.fn()} />);
     expect(screen.queryByRole("alert")).toBeNull();
   });

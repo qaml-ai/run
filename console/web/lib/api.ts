@@ -722,7 +722,7 @@ export interface MonthlyCapControl {
 
 export type AutoTopUpOffReason =
   | "turned_off" | "declined" | "authentication_required" | "expired_card" | "charge_failed" | "unconfirmed"
-  | "card_removed" | "cap_removed" | "refunded" | "disputed";
+  | "card_removed" | "cap_removed" | "refunded" | "disputed" | "suspended";
 
 /** GET /v2/billing's `autoTopUp`: one saved card, charged once when credit falls below `thresholdUsd`. */
 export interface AutoTopUp {

@@ -32,6 +32,7 @@ const REASONS: Record<Exclude<AutoTopUpOffReason, "turned_off">, string> = {
   card_removed: "the card was removed",
   cap_removed: "it needs a monthly cap",
   refunded: "a top-up was refunded",
+  suspended: "the account was suspended",
   disputed: "a charge was disputed",
 };
 
@@ -42,6 +43,7 @@ const NEXT: Partial<Record<AutoTopUpOffReason, { text: string; retry: boolean }>
   expired_card: { text: "Replace it to turn it back on.", retry: false },
   charge_failed: { text: "", retry: true },
   refunded: { text: "", retry: true },
+  suspended: { text: "", retry: true },
   disputed: { text: "", retry: true },
 };
 
