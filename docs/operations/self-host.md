@@ -51,16 +51,14 @@ config turns on and fails on one that cannot work.
 
 Some work outlives the request that asks for it and runs as a durable task (`v2/worker/src/lib/durable-task.ts`):
 agent deletion (`DELETE /v2/agents/:idOrKey` answers `202` and the `AgentDeletionWorkflow` finishes it), the ops
-rollup ([Ops reports](#ops-reports)), the base snapshot's builds (`CamelfsBaseWorkflow`, `CamelfsEnvironmentWorkflow`;
-`CAMELFS_BASE=snapshot` only, which needs Cloudflare Containers, so they never start on the self-host runtimes),
-each occurrence of an OpenAI Agents `new_session` automation (`OpenAIAutomationWorkflow`), and the abuse stop and
+rollup ([Ops reports](#ops-reports)), each occurrence of an OpenAI Agents `new_session` automation (`OpenAIAutomationWorkflow`), and the abuse stop and
 operator recovery of a tenant's VMs (`AbuseStopWorkflow`, `AbuseUnsuspendWorkflow`). Each is a class with a
 `run(event, step)` of
 retried steps, and two engines run the same classes:
 
 | Engine (`DURABLE_TASK_ENGINE`) | What runs it | Bindings | Where |
 | --- | --- | --- | --- |
-| `cloudflare_workflows` | Cloudflare Workflows | One Workflow per task (`AGENT_DELETION_WORKFLOW`, `OPS_ROLLUP_WORKFLOW`, `CAMELFS_BASE_WORKFLOW`, `CAMELFS_ENV_WORKFLOW`, `OPENAI_AUTOMATION_WORKFLOW`, `ABUSE_STOP_WORKFLOW`, `ABUSE_UNSUSPEND_WORKFLOW`); `wrangler deploy` creates them | camelRun's own deploys, and your Cloudflare account (`deploy-your-own-cloudflare.md`) |
+| `cloudflare_workflows` | Cloudflare Workflows | One Workflow per task (`AGENT_DELETION_WORKFLOW`, `OPS_ROLLUP_WORKFLOW`, `OPENAI_AUTOMATION_WORKFLOW`, `ABUSE_STOP_WORKFLOW`, `ABUSE_UNSUSPEND_WORKFLOW`); `wrangler deploy` creates them | camelRun's own deploys, and your Cloudflare account (`deploy-your-own-cloudflare.md`) |
 | `durable_object` | camelRun's engine: one `DurableTaskDO` per task instance, driven by its alarm | `DURABLE_TASK_DO` (class `DurableTaskDO`, a SQLite Durable Object) | Every self-host config: plain workerd (`npm run build:self-host:workerd`), `wrangler dev -c self-host/wrangler.jsonc`, `wrangler.celld.jsonc` |
 
 Set `DURABLE_TASK_ENGINE` in every config; there is no default and nothing is inferred from the bindings. Each
@@ -97,8 +95,7 @@ Where they differ: `step.waitForEvent`, a delay function, and pausing or termina
 (none of camelRun's tasks use them; a flow that calls `waitForEvent` ends `errored`); a `NonRetryableError` the flow
 does not catch is reported with its own name and message (Workflows says the instance was terminated by one); and the
 status of an instance whose step is waiting to retry carries that step's last error, which Workflows does not report.
-Every task is registered on both engines, so a deployment runs all of its durable tasks on the one engine it selects
-(the snapshot builds too, for a `durable_object` deploy to your own Cloudflare account with `CAMELFS_BASE=snapshot`).
+Every task is registered on both engines, so a deployment runs all of its durable tasks on the one engine it selects.
 There is no dashboard or `wrangler workflows` CLI: read an instance with `GET /v2/agents/:idOrKey/deletion` (agent
 deletion) or `/v2/health/deep`.
 

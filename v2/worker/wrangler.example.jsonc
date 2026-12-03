@@ -35,8 +35,6 @@
     "STRIPE_MODE": "test",
     "CAMELFS_BACKEND": "cloudflare",
     "CAMELFS_CONTAINER_INSTANCE": "standard-1",
-    // image (our container image) or snapshot (a snapshot of Cloudflare's stock image; faster first boots).
-    "CAMELFS_BASE": "image",
     // A model one of your platform keys serves (GET /v2/models lists them).
     "DEFAULT_MODEL": "anthropic/claude-sonnet-5-5",
     "TOOL_IDENTITY_ISSUER": "https://run.example.com/v2",
@@ -63,9 +61,6 @@
   ],
   "workflows": [
     { "binding": "OPS_ROLLUP_WORKFLOW", "name": "camelrun-v2-ops-rollup", "class_name": "OpsRollupWorkflow" },
-    // CAMELFS_BASE=snapshot builds (src/camelfs/snapshot-workflows.ts; v2/docs/COLD_BOOT.md#base-snapshot); unused with image.
-    { "binding": "CAMELFS_BASE_WORKFLOW", "name": "camelrun-v2-camelfs-base", "class_name": "CamelfsBaseWorkflow" },
-    { "binding": "CAMELFS_ENV_WORKFLOW", "name": "camelrun-v2-camelfs-env", "class_name": "CamelfsEnvironmentWorkflow" },
     // Agent deletion (worker/src/agent-deletion.ts): DELETE /v2/agents/:idOrKey answers 202 and this Workflow finishes it.
     { "name": "camelrun-v2-agent-deletion", "binding": "AGENT_DELETION_WORKFLOW", "class_name": "AgentDeletionWorkflow" },
     // One occurrence of an OpenAI Agents new_session automation (worker/src/compat/openai/automation-workflow.ts).
@@ -76,9 +71,7 @@
   ],
   "r2_buckets": [
     { "binding": "MEDIA_BUCKET", "bucket_name": "camelrun-v2-media" },
-    { "binding": "CAMELFS_BUCKET", "bucket_name": "camelrun-v2-camelfs" },
-    // Written only by the deploy: the base snapshot's artifacts (CAMELFS_BASE=snapshot; docs/operations/deploy-your-own-cloudflare.md).
-    { "binding": "CAMELFS_BASE_BUCKET", "bucket_name": "camelrun-v2-camelfs-base" }
+    { "binding": "CAMELFS_BUCKET", "bucket_name": "camelrun-v2-camelfs" }
   ],
   "queues": {
     "producers": [

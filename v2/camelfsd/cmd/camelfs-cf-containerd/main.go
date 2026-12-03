@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -1075,31 +1074,8 @@ func runProbeCommand(args []string) (handled bool, code int) {
 			return true, 1
 		}
 		return true, 0
-	case "digest":
-		// The base snapshot's canary checks the daemon a restored snapshot holds without running anything else from it.
-		sum, err := executableDigest("/proc/self/exe")
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "digest: %v\n", err)
-			return true, 1
-		}
-		fmt.Println(sum)
-		return true, 0
 	}
 	return false, 0
-}
-
-// executableDigest is the hex sha256 of the file at path (the running daemon's own binary for /proc/self/exe).
-func executableDigest(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func main() {

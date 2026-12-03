@@ -4,7 +4,6 @@ import { abuseMeteredBucket } from "../abuse-storage.ts";
 import { isSuspensionEnforced, suspensionError } from "../abuse-controls.ts";
 import { randomId } from "../crypto.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
-import { usesBaseSnapshot } from "./base-snapshot.ts";
 import { ApiError, type Env, type RpcStub } from "../types.ts";
 import type {
   CamelFsCommitInfo,
@@ -309,7 +308,7 @@ function logVmBoot(
   totalMs: number,
   /** The kind of boot; absent for a reuse of a running VM, which logs but writes no point. */
   kind?: "cold" | "limited" | "environment",
-  /** What the container started from (`blob6` of the point): image, base_snapshot or environment. */
+  /** What the container started from (`blob6` of the point): image or environment (an environment's snapshot). */
   bootFrom?: VmBootFrom,
 ): void {
   const { vmId } = boot;
@@ -327,11 +326,15 @@ function logVmBoot(
   });
 }
 
-type VmBootFrom = "image" | "base_snapshot" | "environment";
+/**
+ * `blob6` of a `vm_boot` point. Until the camelFS base snapshot was removed (2026-12) it could also be `base_snapshot`
+ * (`CAMELFS_BASE=snapshot`); every boot since is `image` or `environment`.
+ */
+type VmBootFrom = "image" | "environment";
 
 /**
  * A boot that failed (its container did not start or mount): a `vm_boot` point with status `failed`, the error's code
- * (`blob7`) and what it started from (`blob6`), so boot failure rates compare across `CAMELFS_BASE` modes.
+ * (`blob7`) and what it started from (`blob6`), so boot failure rates compare between the image and environments.
  */
 function logVmBootFailed(env: Env, boot: { vmId: string; tenantId: string; holder: string }, totalMs: number, bootFrom: VmBootFrom, err: unknown): void {
   const code = err instanceof ApiError ? err.code : "error";
@@ -2277,7 +2280,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const tree = await this.getTreeFast(lease.tree);
     marks.leaseMs = Date.now() - parallelAt;
     const kind = network ? "limited" : environment ? "environment" : "cold";
-    const bootFrom: VmBootFrom = environment ? "environment" : usesBaseSnapshot(this.env) ? "base_snapshot" : "image";
+    const bootFrom: VmBootFrom = environment ? "environment" : "image";
     const vmId = encodeVmId(meta.lineage);
     const starting = timed("containerStartMs", () => prestartContainer(this.env, vmId, network, environment));
     const admitting = timed("admitVmMs", () => getTenantStub(this.env, meta.tenant_id).admitAbuseVm(vmId, meta.lineage));
@@ -2291,8 +2294,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (started.status === "fulfilled" && started.value) {
       marks.containerHopMs = started.value.hopMs;
       marks.containerInitMs = started.value.initMs;
-      // CAMELFS_BASE=snapshot: resolving the base (0 from the isolate cache; a build in progress is waited for).
-      if (started.value.baseWaitMs !== undefined) marks.baseWaitMs = started.value.baseWaitMs;
     }
     if (admitted.status === "rejected" || started.status === "rejected") {
       // A started container is billed until destroyed: destroy it.

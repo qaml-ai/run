@@ -1,6 +1,6 @@
 ### Durable tasks: an explicit engine, and one for self-hosting
 
-Durable tasks (agent deletion, the ops rollup and the base snapshot builds) now run on the engine the new var `DURABLE_TASK_ENGINE` selects
+Durable tasks (agent deletion, the ops rollup, OpenAI automations, and the abuse stop and recovery) now run on the engine the new var `DURABLE_TASK_ENGINE` selects
 ([Durable tasks](self-host.md#durable-tasks)):
 
 - `cloudflare_workflows`: Cloudflare Workflows, as before. Every Cloudflare config (production, the pilot, staging, the
