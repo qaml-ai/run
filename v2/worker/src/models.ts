@@ -1,3 +1,8 @@
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import { legacy, runLegacy } from "./api/support.ts";
 import {
   modelRetirement,
   V2_MODEL_CATALOG,
@@ -26,24 +31,39 @@ export interface V2ModelView extends Omit<V2ModelCatalogEntry, "contextWindow" |
   retiredOn?: string;
 }
 
-export async function listV2Models(
-  env: Env,
-  tenantId: string,
-  options?: {
-    provider?: string | null;
-    availableOnly?: boolean;
-    keyScope?: string | null;
-  },
-): Promise<V2ModelView[]> {
+const costFields = {
+  input: Schema.Number, output: Schema.Number,
+  cacheRead: Schema.optionalKey(Schema.Number), cacheWrite: Schema.optionalKey(Schema.Number),
+};
+
+export const ModelView = Schema.Struct({
+  id: Schema.String, provider: Schema.String, modelId: Schema.String, reasoning: Schema.Boolean,
+  contextWindow: Schema.NullOr(Schema.Number), maxTokens: Schema.NullOr(Schema.Number), input: Schema.Array(Schema.String),
+  cost: Schema.NullOr(Schema.Struct({
+    ...costFields,
+    tiers: Schema.optionalKey(Schema.Array(Schema.Struct({ inputTokensAbove: Schema.Number, ...costFields }))),
+  })),
+  available: Schema.Boolean,
+  unavailableReason: Schema.optionalKey(Schema.String),
+  replacement: Schema.optionalKey(Schema.String), retiredOn: Schema.optionalKey(Schema.String),
+});
+
+interface ModelFilters {
+  provider?: string | null;
+  availableOnly?: boolean;
+  keyScope?: string | null;
+}
+
+const list = Effect.fn("Models.list")(function*(env: Env, tenantId: string, options?: ModelFilters) {
   const rawFilter = options?.provider?.trim().toLowerCase() || null;
   const providerFilter = rawFilter === "google" ? "gemini" : rawFilter === "openai-responses" ? "openai" : rawFilter;
   const availableOnly = Boolean(options?.availableOnly);
   const keyScope = options?.keyScope?.trim() || null;
-  const [tenantProviders] = await Promise.all([
+  const [tenantProviders] = yield* legacy(() => Promise.all([
     getTenantStub(env, tenantId).listProviders(keyScope),
     // OpenRouter's live list (cached 6h, never throws) marks ids OpenRouter no longer serves.
     !providerFilter || providerFilter === "openrouter" ? ensureOpenRouterPrices() : Promise.resolve(),
-  ]);
+  ]));
   const configured = new Set(tenantProviders.map((p) => p.provider.toLowerCase()));
 
   const models: V2ModelView[] = V2_MODEL_CATALOG.map((m) => {
@@ -82,4 +102,12 @@ export async function listV2Models(
   return models.filter(
     (m) => (!providerFilter || m.provider === providerFilter) && (!availableOnly || m.available),
   );
+});
+
+export class Models extends Context.Service<Models, { readonly list: typeof list }>()("camelrun/Models") {
+  static readonly layer = Layer.succeed(this)({ list });
+}
+
+export async function listV2Models(env: Env, tenantId: string, options?: ModelFilters): Promise<V2ModelView[]> {
+  return runLegacy(Models.use((models) => models.list(env, tenantId, options)).pipe(Effect.provide(Models.layer)));
 }

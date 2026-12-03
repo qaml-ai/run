@@ -1,0 +1,143 @@
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import type { HttpServerRequest } from "effect/http";
+import { HttpApiBuilder, HttpApiEndpoint, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/http-api";
+import { authenticateRequest } from "../../auth.ts";
+import { parseBillingLimit, readBillingView } from "../../billing-activity.ts";
+import { billingError, billingPatch } from "../../billing-controls.ts";
+import { createStripeCheckout, handleStripeWebhook } from "../../billing-stripe.ts";
+import { WorkerEnv } from "../../effect/config.ts";
+import { getTenantStub, isMissingRpcMethod } from "../../tenant-rpc.ts";
+import { ApiError } from "../../types.ts";
+import type { CamelRunApi } from "../contract.ts";
+import { AdminAuthMiddleware, AdminFailure, CamelRunAuthMiddleware, CurrentAuth, TenantScope } from "../middleware.ts";
+import { apiErrors, json, legacy, optionalQuery, query, readBoundedRequestText, readJson, webRequest } from "../support.ts";
+
+const capControl = Schema.Struct({ selfServe: Schema.Boolean, minUsd: Schema.Number, maxUsd: Schema.Number });
+const balanceUsd = Schema.Number;
+const amountUsd = Schema.Number;
+const billingView = Schema.Struct({
+  balanceUsd,
+  monthlyCapUsd: Schema.Number, monthSpendUsd: Schema.Number, monthlyCapControl: Schema.optionalKey(capControl),
+  starterCreditUsd: Schema.Number, starterCreditModel: Schema.String, infraCreditUsd: Schema.optionalKey(Schema.Number),
+  defaultModel: Schema.String, accountDefaultModel: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  platformDefaultModel: Schema.optionalKey(Schema.String), tier: Schema.String, rateLimitRpm: Schema.Number,
+  busyAgents: Schema.Struct({ busy: Schema.Number, limit: Schema.NullOr(Schema.Number) }),
+  usage: Schema.Array(Schema.Struct({
+    day: Schema.String, model: Schema.String, runsCount: Schema.Number, inputTokens: Schema.Number,
+    outputTokens: Schema.Number, cacheReadTokens: Schema.Number, vmMs: Schema.Number, agentMs: Schema.Number, costUsd: Schema.Number,
+  })),
+  recent: Schema.Array(Schema.Struct({
+    id: Schema.String, refId: Schema.String, amountUsd, kind: Schema.String, note: Schema.NullOr(Schema.String),
+    createdAt: Schema.Number, agentId: Schema.optionalKey(Schema.String), agentKey: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  })),
+  nextCursor: Schema.optionalKey(Schema.NullOr(Schema.String)),
+});
+const capUpdated = Schema.Struct({ monthlyCapUsd: Schema.Number, monthlyCapControl: capControl });
+const capPreview = Schema.Struct({
+  error: Schema.Struct({ code: Schema.Literal("confirmation_required"), message: Schema.String }),
+  effect: Schema.Struct({
+    message: Schema.String,
+    monthlyCap: Schema.Struct({
+      fromUsd: Schema.Number, toUsd: Schema.Number, direction: Schema.Literals(["raise", "lower"]),
+      roomUsd: Schema.Number, monthSpendUsd: Schema.Number, blocksNow: Schema.Boolean, resetsAt: Schema.String,
+    }),
+  }),
+}).pipe(HttpApiSchema.status(409));
+
+export const BillingGroup = HttpApiGroup.make("billing").add(
+  HttpApiEndpoint.get("billing", "/v2/billing", {
+    query: optionalQuery("limit", "cursor"), success: billingView, error: apiErrors(400, 500, 503),
+  }).annotate(TenantScope, { scope: "billing:read", disallowOAuth: true }).middleware(CamelRunAuthMiddleware),
+  HttpApiEndpoint.patch("update", "/v2/billing", {
+    payload: Schema.Struct({ monthlyCapUsd: Schema.Number, confirm: Schema.optionalKey(Schema.Boolean) }),
+    success: capUpdated, error: [...apiErrors(400, 409, 413, 500, 503), capPreview],
+  }).annotate(TenantScope, { scope: "billing:write", disallowOAuth: true }).middleware(CamelRunAuthMiddleware),
+  HttpApiEndpoint.post("checkout", "/v2/billing/checkout", {
+    payload: Schema.Struct({ amountUsd, requestId: Schema.optionalKey(Schema.String) }),
+    success: Schema.Struct({ url: Schema.String, amountUsd, feeUsd: Schema.Number, totalUsd: Schema.Number }),
+    error: apiErrors(400, 401, 403, 409, 500, 502, 503),
+  }).annotate(OpenApi.Description, "Requires a Bearer token with billing:write. OAuth tokens cannot use checkout.")
+    .annotate(OpenApi.Override, { security: [{ bearer: [] }] }),
+  HttpApiEndpoint.post("stripeWebhook", "/v2/billing/stripe/webhook", {
+    headers: { "stripe-signature": Schema.optionalKey(Schema.String) },
+    payload: Schema.Struct({
+      type: Schema.String, livemode: Schema.Boolean,
+      data: Schema.optionalKey(Schema.Struct({ object: Schema.Unknown })),
+    }),
+    success: Schema.Struct({ received: Schema.Literal(true) }), error: apiErrors(400, 500, 502, 503),
+  }),
+  HttpApiEndpoint.post("credits", "/v2/billing/credits", {
+    payload: Schema.Struct({
+      tenantId: Schema.optionalKey(Schema.String), amountUsd: Schema.Union([Schema.Number, Schema.String]),
+      refId: Schema.String, note: Schema.optionalKey(Schema.String),
+    }),
+    success: Schema.Struct({ balanceUsd }), error: apiErrors(400, 404, 409, 500),
+  }).annotate(AdminFailure, { status: 403, code: "forbidden", message: "Only an admin can add credits" })
+    .middleware(AdminAuthMiddleware),
+);
+
+export function billingHandlers(api: typeof CamelRunApi) {
+  return HttpApiBuilder.group(api, "billing", (handlers) => handlers
+    .handleRaw("billing", Effect.fn("Billing.get")(function*({ request }: { request: HttpServerRequest.HttpServerRequest }) {
+      const env = yield* WorkerEnv;
+      const { tenantId } = yield* CurrentAuth;
+      const page = yield* legacy(() => readBillingView(env, tenantId, {
+        limit: parseBillingLimit(query(request, "limit")), cursor: query(request, "cursor"),
+      }));
+      return yield* legacy(() => getTenantStub(env, tenantId).getBillingControls()).pipe(
+        Effect.map(({ monthlyCapControl }) => json({ ...page, monthlyCapControl })),
+        Effect.catch(() => Effect.as(Effect.logWarning("Billing controls unavailable"), json(page))),
+      );
+    }))
+    .handleRaw("update", Effect.fn("Billing.update")(function*({ request }: { request: HttpServerRequest.HttpServerRequest }) {
+      const env = yield* WorkerEnv;
+      const auth = yield* CurrentAuth;
+      return yield* legacy(async () => {
+        const raw = await readBoundedRequestText(webRequest(request), 16 * 1024);
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(raw);
+        } catch {
+          throw new ApiError(400, "invalid_request", "Expected a JSON object.");
+        }
+        const body = billingPatch(parsed);
+        const result = await getTenantStub(env, auth.tenantId).applyBillingPatch(body, auth.keyId ?? "").catch(error => {
+          if (isMissingRpcMethod(error, "applyBillingPatch")) throw billingError("billing_settings_unavailable");
+          throw error;
+        });
+        return json(result, "effect" in result ? 409 : 200);
+      });
+    }))
+    .handleRaw("checkout", Effect.fn("Billing.checkout")(function*({ request }: { request: HttpServerRequest.HttpServerRequest }) {
+      const env = yield* WorkerEnv;
+      return json(yield* legacy(() => createStripeCheckout(env, webRequest(request))));
+    }))
+    .handleRaw("stripeWebhook", Effect.fn("Billing.stripeWebhook")(function*({ request }: { request: HttpServerRequest.HttpServerRequest }) {
+      const env = yield* WorkerEnv;
+      return json(yield* legacy(() => handleStripeWebhook(env, webRequest(request))));
+    }))
+    .handleRaw("credits", Effect.fn("Billing.credits")(function*({ request }: { request: HttpServerRequest.HttpServerRequest }) {
+      const env = yield* WorkerEnv;
+      return yield* legacy(async () => {
+        const raw = webRequest(request);
+        const body = await readJson<{ tenantId?: string; amountUsd: number; refId: string; note?: string }>(request);
+        let targetTenantId = body.tenantId?.trim();
+        if (!targetTenantId) {
+          const caller = await authenticateRequest(env, raw).catch(() => null);
+          if (!caller) throw new ApiError(400, "invalid_request", "`tenantId` is required with X-Admin-Key");
+          targetTenantId = caller.tenantId;
+        }
+        const amountUsd = Number(body.amountUsd);
+        if (!Number.isFinite(amountUsd) || amountUsd === 0) {
+          throw new ApiError(400, "invalid_request", "`amountUsd` must be a non-zero number");
+        }
+        const refId = body.refId?.trim();
+        if (!refId) throw new ApiError(400, "invalid_request", "`refId` is required");
+        if (refId.startsWith("stripe:")) {
+          throw new ApiError(400, "invalid_credit_ref", "Stripe references are reserved for verified payment events");
+        }
+        return json(await getTenantStub(env, targetTenantId).addCredits({ amountUsd, refId, note: body.note }));
+      });
+    })));
+}

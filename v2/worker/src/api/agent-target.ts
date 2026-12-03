@@ -1,0 +1,34 @@
+import { getAgentStub } from "../agent-do.ts";
+import { parseRequestCredentials } from "../auth.ts";
+import { DEFAULT_MODEL_ID } from "../pi/models.ts";
+import { getTenantStub } from "../tenant-do.ts";
+import { ApiError, type Env } from "../types.ts";
+
+export async function getAgentTarget(
+  env: Env,
+  req: Request,
+  idOrKey: string,
+  operation: "read" | "run" | "input" | "admin",
+  allowQueryToken = false,
+  allowAdmin = false,
+) {
+  const creds = await parseRequestCredentials(env, req, { allowQueryToken, allowAdmin });
+  if (!creds.tenantId.trim()) throw new ApiError(400, "invalid_request", "X-Tenant-Id is required");
+  const prep = await getTenantStub(env, creds.tenantId).authorizeAndPrepareRun({
+    credKind: creds.kind,
+    tokenHash: creds.kind === "admin" ? undefined : creds.tokenHash,
+    agentIdFromToken: creds.kind === "agent" ? creds.agentId : undefined,
+    idOrKey,
+    defaultModel: env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
+    operation,
+    includeProviderCredentials: false,
+  });
+  return {
+    auth: prep.auth,
+    agentId: prep.agentId,
+    balanceUsd: prep.balanceUsd,
+    modelIndexUpdates: prep.modelIndexUpdates,
+    defaultModel: prep.defaultModel,
+    stub: getAgentStub(env, prep.agentId),
+  };
+}

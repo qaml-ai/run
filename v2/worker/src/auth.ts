@@ -1,3 +1,8 @@
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import { legacy, runLegacy } from "./api/support.ts";
+import { UnauthorizedError, type DomainError } from "./effect/errors.ts";
 import {
   constantTimeEqual,
   parseAgentTokenIds,
@@ -44,105 +49,97 @@ export type ParsedRequestCredentials =
   | { kind: "tenant"; tenantId: string; tokenHash: string }
   | { kind: "agent"; tenantId: string; agentId: string; tokenHash: string };
 
-export async function parseRequestCredentials(
-  env: Env,
-  req: Request,
-  options?: { allowQueryToken?: boolean; allowAdmin?: boolean; adminTenantId?: string },
-): Promise<ParsedRequestCredentials> {
+interface CredentialOptions {
+  allowQueryToken?: boolean;
+  allowAdmin?: boolean;
+  adminTenantId?: string;
+}
+
+const unauthorized = (message: string) => new UnauthorizedError({ code: "unauthorized", message });
+
+const parseCredentials = Effect.fn("Auth.parseCredentials")(function*(
+  env: Env, req: Request, options?: CredentialOptions,
+): Effect.fn.Return<ParsedRequestCredentials, DomainError> {
   if (options?.allowAdmin && verifyAdminHeader(env, req)) {
-    return {
-      kind: "admin",
-      tenantId: options.adminTenantId ?? req.headers.get("x-tenant-id") ?? "",
-    };
+    return { kind: "admin", tenantId: options.adminTenantId ?? req.headers.get("x-tenant-id") ?? "" };
   }
 
   const token = extractRawToken(req, options?.allowQueryToken ?? false);
-  if (!token) {
-    throw new ApiError(401, "unauthorized", "Missing Bearer token");
-  }
-
-  const tokenHash = await sha256Hex(token);
+  if (!token) return yield* unauthorized("Missing Bearer token");
+  const tokenHash = yield* legacy(() => sha256Hex(token));
 
   if (token.startsWith("cr_live_")) {
     const tenantId = parseTenantApiKeyTenant(token);
-    if (!tenantId) {
-      throw new ApiError(401, "unauthorized", "Invalid API key");
-    }
+    if (!tenantId) return yield* unauthorized("Invalid API key");
     return { kind: "tenant", tenantId, tokenHash };
   }
-
   if (token.startsWith("agt_tok_")) {
     const ids = parseAgentTokenIds(token);
-    if (!ids) {
-      throw new ApiError(401, "unauthorized", "Invalid agent token");
-    }
+    if (!ids) return yield* unauthorized("Invalid agent token");
     return { kind: "agent", tenantId: ids.tenantId, agentId: ids.agentId, tokenHash };
   }
+  return yield* unauthorized("Unrecognized token format");
+});
 
-  throw new ApiError(401, "unauthorized", "Unrecognized token format");
-}
-
-export async function authenticateRequest(
-  env: Env,
-  req: Request,
-  options?: { allowQueryToken?: boolean; allowAdmin?: boolean; adminTenantId?: string },
-): Promise<AuthContext> {
+const authenticate = Effect.fn("Auth.authenticate")(function*(
+  env: Env, req: Request, options?: CredentialOptions,
+): Effect.fn.Return<AuthContext, DomainError> {
   if (!(options?.allowAdmin && verifyAdminHeader(env, req))) {
     const raw = extractRawToken(req, options?.allowQueryToken ?? false);
     if (raw?.startsWith(OAUTH_ACCESS_PREFIX)) {
-      const oauth = await resolveOAuthAccessToken(env, raw);
-      if (!oauth) {
-        throw new ApiError(401, "unauthorized", "Invalid or expired OAuth token");
-      }
+      const oauth = yield* legacy(() => resolveOAuthAccessToken(env, raw));
+      if (!oauth) return yield* unauthorized("Invalid or expired OAuth token");
       const tenant = getTenantStub(env, oauth.tenantId);
-      const [profile] = await Promise.all([tenant.getProfile(), tenant.assertAccountAccess()]);
-      if (!profile) {
-        throw new ApiError(401, "unauthorized", "Account no longer exists");
-      }
-      return {
-        kind: "oauth",
-        tenantId: oauth.tenantId,
-        keyId: oauth.grantId,
-        scopes: oauth.scopes,
-      };
+      const [profile] = yield* legacy(() => Promise.all([tenant.getProfile(), tenant.assertAccountAccess()]));
+      if (!profile) return yield* unauthorized("Account no longer exists");
+      return { kind: "oauth", tenantId: oauth.tenantId, keyId: oauth.grantId, scopes: oauth.scopes };
     }
   }
 
-  const creds = await parseRequestCredentials(env, req, options);
-  if (creds.kind === "admin") {
-    return {
-      kind: "admin",
-      tenantId: creds.tenantId,
-      scopes: ["*"],
-    };
-  }
-
+  const creds = yield* parseCredentials(env, req, options);
+  if (creds.kind === "admin") return { ...creds, scopes: ["*"] };
+  const tenant = getTenantStub(env, creds.tenantId);
   if (creds.kind === "tenant") {
-    const verified = await getTenantStub(env, creds.tenantId).verifyApiKey(creds.tokenHash);
-    if (!verified) {
-      throw new ApiError(401, "unauthorized", "Invalid API key");
-    }
+    const verified = yield* legacy(() => tenant.verifyApiKey(creds.tokenHash));
+    if (!verified) return yield* unauthorized("Invalid API key");
     return {
-      kind: "tenant",
-      tenantId: verified.tenantId,
-      keyId: verified.keyId,
-      scopes: verified.scopes,
+      kind: "tenant", tenantId: verified.tenantId, keyId: verified.keyId, scopes: verified.scopes,
     };
   }
 
-  const verified = await getTenantStub(env, creds.tenantId).verifyAgentToken(
-    creds.agentId,
-    creds.tokenHash,
-  );
-  if (!verified) {
-    throw new ApiError(401, "unauthorized", "Invalid agent token");
-  }
+  const verified = yield* legacy(() => tenant.verifyAgentToken(creds.agentId, creds.tokenHash));
+  if (!verified) return yield* unauthorized("Invalid agent token");
   return {
     kind: "agent",
     tenantId: verified.tenantId,
     agentId: verified.agentId,
     scopes: ["agent:run", "agent:read", "agent:input"],
   };
+});
+
+const auth = {
+  authenticate,
+  parseCredentials,
+  verifyAdmin: Effect.fn("Auth.verifyAdmin")((env: Env, req: Request) =>
+    Effect.sync(() => verifyAdminHeader(env, req))),
+  assertTenantScope: Effect.fn("Auth.assertTenantScope")((...args: Parameters<typeof assertTenantScope>) =>
+    legacy(() => assertTenantScope(...args))),
+};
+
+export class Auth extends Context.Service<Auth, typeof auth>()("camelrun/Auth") {
+  static readonly layer = Layer.succeed(this, auth);
+}
+
+export function parseRequestCredentials(
+  env: Env, req: Request, options?: CredentialOptions,
+): Promise<ParsedRequestCredentials> {
+  return runLegacy(parseCredentials(env, req, options));
+}
+
+export function authenticateRequest(
+  env: Env, req: Request, options?: CredentialOptions,
+): Promise<AuthContext> {
+  return runLegacy(authenticate(env, req, options));
 }
 
 export function assertTenantScope(
