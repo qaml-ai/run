@@ -339,7 +339,7 @@ function mergeTenant(live: OpsHistoryTenant, historical: V1OpsHistoryTenant, cut
   for (const row of historical.snapshot.ledger) {
     if ((row.id && ids.has(row.id)) || (row.refId && refs.has(row.refId))) {
       if (isStripePurchase(row)) duplicatePurchases += row.amountUsd;
-      if (isStripeRefund(row)) duplicateRefunds -= row.amountUsd;
+      if (isStripeRefund(row)) duplicateRefunds += Math.abs(row.amountUsd);
     } else {
       additions.push(row);
       if (row.id) ids.add(row.id);

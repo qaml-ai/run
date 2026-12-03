@@ -56,10 +56,9 @@ The paid webhook grants the purchase credit, then checks Stripe for earlier
 reversals. If that lookup fails, it logs `stripe_reversal_lookup_failed`. The
 refund and dispute webhooks can still apply the debit. A failed credit-time debit
 returns 503 so Stripe retries. If Stripe truncates the expanded refund list,
-`charge.refunded` reads the remaining refunds. A win releases the dispute's
-share of the reversal. A partial reinstatement releases only the principal
-Stripe returned. Refunds and other losses on the payment still count. Ops
-reports restored credit as an offset to refunds on the day of reinstatement.
+`charge.refunded` reads the remaining refunds. If a dispute has a reversal receipt, a win or
+reinstatement sends `ops.stripe_dispute_reinstated` with the actual credit
+debited. Ops reviews the payment and restores credit manually.
 
 Ops revenue counts positive `topup` rows with `stripe:` references as purchases.
 Signup grants, migrated balances and administrative additions do not count as

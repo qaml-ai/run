@@ -112,6 +112,7 @@ function scenario(name: string, paymentMethod: string, settle?: Settlement, refu
         assert.equal(balanceUsd, reversalRef ? 0 : creditUsd);
         const rows = recent.map(({ refId, kind, amountUsd }) => ({ refId, kind, amountUsd }));
         assert.deepEqual(rows.sort((a, b) => a.refId.localeCompare(b.refId)), expected.sort((a, b) => a.refId.localeCompare(b.refId)));
+        return recent;
       }
 
       const paid = await waitForEvent(intent, "payment_intent.succeeded", object => object.id === intent.id);
@@ -126,9 +127,13 @@ function scenario(name: string, paymentMethod: string, settle?: Settlement, refu
           assert.equal(early.status, 503);
           await deliverAndCheck(paid, refId);
         }
+        // DISPUTE_WON keeps every original ledger row through both notifications and their retries.
+        const originalLedger = refId ? undefined : (await account.billing()).recent;
         for (const event of events) {
-          await deliverAndCheck(event, refId);
-          await deliverAndCheck(event, refId);
+          for (let delivery = 0; delivery < 2; delivery++) {
+            const ledger = await deliverAndCheck(event, refId);
+            if (originalLedger) assert.deepEqual(ledger, originalLedger);
+          }
         }
       }
       console.log(`PASS ${name}`);
