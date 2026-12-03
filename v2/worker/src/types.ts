@@ -1,4 +1,3 @@
-import type { BaseWorkflowParams, EnvironmentWorkflowParams } from "./camelfs/snapshot-workflows.ts";
 import type { DurableObject } from "cloudflare:workers";
 import type { AgentChange } from "@earendil-works/pi-durable";
 import type { OutputGrade } from "./pi/output-grader.ts";
@@ -152,18 +151,6 @@ export interface Env {
   /** Authentication for the local daemon override only; production uses a per-container DO token. */
   CAMELFS_CONTAINER_TOKEN?: string;
   CAMELFS_CONTAINER_INSTANCE?: string;
-  /**
-   * What a workspace container boots from: `image` (default; our image) or `snapshot` (the base snapshot of Cloudflare's
-   * stock image with our daemon and tools; camelfs/base-snapshot.ts). Anything else is refused.
-   */
-  CAMELFS_BASE?: string;
-  /** R2, written only by the deploy: the base snapshot's daemon and tools tarball by sha256 (`CAMELFS_BASE=snapshot`). */
-  CAMELFS_BASE_BUCKET?: R2Bucket;
-  /** Workflows building the base snapshot and environments on it (`CAMELFS_BASE=snapshot` only). */
-  CAMELFS_BASE_WORKFLOW?: Workflow<BaseWorkflowParams>;
-  CAMELFS_ENV_WORKFLOW?: Workflow<EnvironmentWorkflowParams>;
-  /** "true": the admin route may point the base at an invalid snapshot id, to test the canary (pilot only). */
-  CAMELFS_BASE_TEST_HOOKS?: string;
   /** "true": test runs may hold a lineage's checkpoint at a named step or drop one delta ack (tests only). */
   CAMELFS_TEST_HOOKS?: string;
   /** Idle seconds before a workspace VM is reaped (default 60). */

@@ -28,10 +28,6 @@ on:
         description: Force deploy camelrun-v2-codemode-sandbox
         type: boolean
         default: false
-      deploy_camelfs_base:
-        description: Force rebuild and publish the camelFS base snapshot artifacts (daemon, tools tarball)
-        type: boolean
-        default: false
 
 concurrency:
   group: deploy-production
@@ -116,7 +112,6 @@ jobs:
           FORCE_INGRESS: ${{ inputs.deploy_ingress == true }}
           FORCE_SVG_RENDERER: ${{ inputs.deploy_svg_renderer == true }}
           FORCE_CODEMODE_SANDBOX: ${{ inputs.deploy_codemode_sandbox == true }}
-          FORCE_CAMELFS_BASE: ${{ inputs.deploy_camelfs_base == true }}
         run: |
           skip=false
           any=false
@@ -126,7 +121,6 @@ jobs:
           ingress=false
           svg_renderer=false
           codemode_sandbox=false
-          camelfs_base=false
           write_outputs() {
             {
               echo "skip=$skip"
@@ -137,7 +131,6 @@ jobs:
               echo "ingress=$ingress"
               echo "svg_renderer=$svg_renderer"
               echo "codemode_sandbox=$codemode_sandbox"
-              echo "camelfs_base=$camelfs_base"
             } >> "$GITHUB_OUTPUT"
           }
 
@@ -192,12 +185,7 @@ jobs:
             || grep -Eq '^v2/camelfsd/|^v2/worker/wrangler\.production\.jsonc$' <<< "$files"; then
             containers=true
           fi
-          # The base snapshot's artifacts (v2/docs/COLD_BOOT.md#base-snapshot): published before the Worker naming them.
-          if [[ "$deploy_all" == "true" || "$FORCE_CAMELFS_BASE" == "true" ]] \
-            || grep -Eq '^v2/camelfsd/|^v2/worker/src/camelfs/base-manifest\.ts$' <<< "$files"; then
-            camelfs_base=true
-          fi
-          if [[ "$deploy_all" == "true" || "$FORCE_WORKER" == "true" || "$containers" == "true" || "$camelfs_base" == "true" ]] \
+          if [[ "$deploy_all" == "true" || "$FORCE_WORKER" == "true" || "$containers" == "true" ]] \
             || grep -Eq '^(v2/worker/|v2/shared/|shared/|v2/package(-lock)?\.json$)' <<< "$files"; then
             worker=true
           fi
@@ -270,18 +258,6 @@ jobs:
         if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.worker == 'true'
         working-directory: v2
         run: npx wrangler d1 migrations apply OPS_DB --remote -c worker/wrangler.production.jsonc
-
-      - uses: actions/setup-go@v6
-        if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.camelfs_base == 'true'
-        with: { go-version-file: v2/camelfsd/go.mod, cache-dependency-path: v2/camelfsd/go.sum }
-
-      # Reproducible: the build must give the digests compiled into the Worker (base-manifest.ts), or the deploy stops.
-      - name: Build and publish the camelFS base snapshot artifacts
-        if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.camelfs_base == 'true'
-        working-directory: v2
-        run: |
-          python3 camelfsd/base/camelfs_base.py build --out dist/camelfs-base
-          camelfsd/base/publish.sh camelrun-v2-prod-camelfs-base dist/camelfs-base worker/wrangler.production.jsonc
 
       - name: Deploy production Worker
         if: steps.changes.outputs.skip != 'true' && steps.changes.outputs.worker == 'true'

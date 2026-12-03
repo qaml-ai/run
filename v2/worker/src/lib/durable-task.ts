@@ -1,6 +1,6 @@
 /**
  * Durable multi-step work that must finish even if the request that asked for it does not: agent deletion today, and
- * the other flows that move onto it (automations, abuse stops, base snapshots, ops rollups).
+ * the other flows that move onto it (automations, abuse stops, ops rollups).
  *
  * Each deployment selects one engine with the var `DURABLE_TASK_ENGINE` (docs/operations/self-host.md#durable-tasks):
  * - `cloudflare_workflows`: Cloudflare Workflows, through the Worker's `workflows` bindings (`DURABLE_TASKS`).
@@ -29,10 +29,6 @@ import { ApiError } from "../types.ts";
 export const DURABLE_TASKS = {
   agent_deletion: "AGENT_DELETION_WORKFLOW",
   ops_rollup: "OPS_ROLLUP_WORKFLOW",
-  /** The base snapshot's build (camelfs/snapshot-workflows.ts; CAMELFS_BASE=snapshot only). */
-  camelfs_base: "CAMELFS_BASE_WORKFLOW",
-  /** A sandbox environment's build on the base snapshot (CAMELFS_BASE=snapshot only). */
-  camelfs_environment: "CAMELFS_ENV_WORKFLOW",
   openai_automation: "OPENAI_AUTOMATION_WORKFLOW",
   abuse_stop: "ABUSE_STOP_WORKFLOW",
   abuse_unsuspend: "ABUSE_UNSUSPEND_WORKFLOW",
