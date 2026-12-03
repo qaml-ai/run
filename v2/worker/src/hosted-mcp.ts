@@ -1,11 +1,10 @@
+import * as Effect from "effect/Effect";
+import * as JsonSchema from "effect/JsonSchema";
+import * as Schema from "effect/Schema";
 import { DEFAULT_BILLING_LIMIT, MAX_BILLING_LIMIT, readBillingView } from "./billing-activity.ts";
 import { requestsDefaultModel } from "./starter-credit.ts";
 import { correctDefaultModelSnapshot } from "./tenant-rpc.ts";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { redactAgentConfigFields, redactDefinition, restoreDefinitionForWrite } from "./lib/redact.ts";
-import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
-import { z } from "zod";
 import { getAgentStub, type AgentDO } from "./agent-do.ts";
 import { assertTenantScope, hasScope, parseRequestCredentials } from "./auth.ts";
 import { CamelFsClient } from "./camelfs.ts";
@@ -52,6 +51,10 @@ export const AGENT_MCP_CORS: Record<string, string> = {
 };
 
 const MAX_BODY = 8 * 1024 * 1024;
+const MAX_RPC_BODY = 4 * 1024 * 1024;
+const MAX_RPC_BATCH = 100;
+const SSE_KEEPALIVE_MS = 15_000;
+const MCP_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"];
 const MAX_RESULT = 100_000;
 const HEARTBEAT_MS = 20_000;
 const TEXT_EVERY_MS = 1_000;
@@ -81,47 +84,63 @@ const BUILTIN_SUITES = [
   "tool_search",
 ] as const satisfies readonly BuiltinSuite[];
 
-const customToolSchema = z.object({
-  name: z.string().min(1),
-  description: z.string().optional(),
-  parameters: z.record(z.string(), z.unknown()).optional(),
-  url: z.string().url().optional(),
-  headers: z.record(z.string(), z.string()).optional(),
-  requiresApproval: z.boolean().optional(),
-  deferred: z.boolean().optional(),
-  async: z.boolean().optional(),
-  callbackTimeoutMs: z.number().int().min(1_000).max(86_400_000).optional(),
+const optional = Schema.optionalKey;
+const text = Schema.String;
+const nonEmptyText = Schema.NonEmptyString;
+const textUpTo = (maximum: number) => text.check(Schema.isBetweenLength(1, maximum));
+const positiveInt = Schema.Int.check(Schema.isGreaterThanOrEqualTo(1));
+const positiveIntUpTo = (maximum: number) => Schema.Int.check(Schema.isBetween({ minimum: 1, maximum }));
+const nonNegativeNumber = Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0));
+const textArray = Schema.mutable(Schema.Array(text));
+const builtinArray = Schema.mutable(Schema.Array(Schema.Literals(BUILTIN_SUITES)));
+const object = Schema.Record(text, Schema.Unknown);
+const headersSchema = Schema.Record(text, text);
+const url = text.check(Schema.makeFilter((value) => URL.canParse(value), {
+  expected: "a URL",
+  toJsonSchema: () => ({ format: "uri" }),
+}));
+
+const customToolSchema = Schema.Struct({
+  name: nonEmptyText,
+  description: optional(text),
+  parameters: optional(object),
+  url: optional(url),
+  headers: optional(headersSchema),
+  requiresApproval: optional(Schema.Boolean),
+  deferred: optional(Schema.Boolean),
+  async: optional(Schema.Boolean),
+  callbackTimeoutMs: optional(Schema.Int.check(Schema.isBetween({ minimum: 1_000, maximum: 86_400_000 }))),
 });
 
-const mcpServerSchema = z.object({
-  name: z.string().min(1),
-  url: z.string().url(),
-  headers: z.record(z.string(), z.string()).optional(),
-  deferred: z.boolean().optional(),
-  auth: z.object({ type: z.literal("runtime") }).optional(),
-  audience: z.string().optional(),
-  allowTools: z.array(z.string()).optional(),
-  denyTools: z.array(z.string()).optional(),
+const mcpServerSchema = Schema.Struct({
+  name: nonEmptyText,
+  url,
+  headers: optional(headersSchema),
+  deferred: optional(Schema.Boolean),
+  auth: optional(Schema.Struct({ type: Schema.Literal("runtime") })),
+  audience: optional(text),
+  allowTools: optional(textArray),
+  denyTools: optional(textArray),
 });
 
-const queueConfigSchema = z.object({
-  mode: z.enum(["each", "batch"]).optional(),
-  windowMs: z.number().int().min(0).optional(),
+const queueConfigSchema = Schema.Struct({
+  mode: optional(Schema.Literals(["each", "batch"])),
+  windowMs: optional(Schema.Natural),
 });
 
-const dreamingConfigSchema = z.object({
-  enabled: z.boolean().optional(),
-  idleSeconds: z.number().int().min(0).optional(),
+const dreamingConfigSchema = Schema.Struct({
+  enabled: optional(Schema.Boolean),
+  idleSeconds: optional(Schema.Natural),
 });
 
-const compactOnIdleConfigSchema = z
-  .object({
-    enabled: z.boolean().optional(),
-    idleSeconds: z.number().int().min(1).optional(),
-    minTokens: z.number().int().min(0).optional(),
-    keepRecentTokens: z.number().int().min(0).optional(),
-  })
-  .nullable();
+const compactOnIdleConfigSchema = Schema.NullOr(Schema.Struct({
+  enabled: optional(Schema.Boolean),
+  idleSeconds: optional(positiveInt),
+  minTokens: optional(Schema.Natural),
+  keepRecentTokens: optional(Schema.Natural),
+}));
+const customTools = Schema.mutable(Schema.Array(customToolSchema));
+const mcpServers = Schema.mutable(Schema.Array(mcpServerSchema));
 
 function parseMcpCursor(cursor?: string): number {
   if (cursor === undefined || cursor === null || cursor === "") return 0;
@@ -222,13 +241,19 @@ interface McpExtra {
   requestId: string | number;
   signal: AbortSignal;
   _meta?: { progressToken?: string | number };
-  sendNotification(notification: Record<string, unknown>): Promise<void>;
+  sendMessage(message: Record<string, unknown>): Promise<void>;
+}
+
+interface CallToolResult {
+  content: Array<{ type: "text"; text: string }>;
+  isError?: true;
+  structuredContent?: Record<string, unknown>;
 }
 
 interface WaitingElicitation {
   agentId: string;
   requireTrusted: boolean;
-  reply: (message: Record<string, unknown>, trustedResponder: boolean) => void;
+  reply: (message: RpcReply, trustedResponder: boolean) => void;
 }
 
 const waitingElicitations = new Map<string, WaitingElicitation>();
@@ -342,7 +367,7 @@ function tooLargeResponse(): Response {
   );
 }
 
-async function readBoundedBody(request: Request): Promise<{ ok: true; body: string } | { ok: false; response: Response }> {
+async function readBoundedBody(request: Request): Promise<{ ok: true; body: string; bytes: number } | { ok: false; response: Response }> {
   if (Number(request.headers.get("Content-Length") ?? 0) > MAX_BODY) {
     return { ok: false, response: tooLargeResponse() };
   }
@@ -371,70 +396,271 @@ async function readBoundedBody(request: Request): Promise<{ ok: true; body: stri
     encoded.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return { ok: true, body: new TextDecoder().decode(encoded) };
+  return { ok: true, body: new TextDecoder().decode(encoded), bytes };
 }
 
-function parseJsonRpcMessages(body: string): Array<Record<string, any>> {
-  try {
-    const parsed = JSON.parse(body);
-    return Array.isArray(parsed) ? parsed : [parsed];
-  } catch {
-    return [];
+const rpcId = Schema.Union([text, Schema.Int]);
+const jsonrpc = Schema.Literal("2.0");
+const rpcMeta = Schema.StructWithRest(
+  Schema.Struct({ progressToken: optional(rpcId) }),
+  [object],
+);
+const rpcParams = Schema.StructWithRest(Schema.Struct({ _meta: optional(rpcMeta) }), [object]);
+const rpcRequest = Schema.Struct({ jsonrpc, method: text, id: optional(rpcId), params: optional(rpcParams) });
+const rpcResult = Schema.Struct({ jsonrpc, id: rpcId, result: object });
+const rpcErrorReply = Schema.Struct({
+  jsonrpc,
+  id: optional(rpcId),
+  error: Schema.StructWithRest(Schema.Struct({ code: Schema.Int, message: text }), [object]),
+});
+const rpcMessage = Schema.Union([rpcRequest, rpcResult, rpcErrorReply]);
+const decodeRpcMessages = Schema.decodeUnknownResult(Schema.Array(rpcMessage), { onExcessProperty: "error" });
+const decodeJson = Schema.decodeUnknownResult(Schema.fromJsonString(Schema.Unknown));
+const decodeInitialize = Schema.decodeUnknownResult(Schema.Struct({
+  protocolVersion: text,
+  capabilities: Schema.Struct({ elicitation: optional(Schema.Struct({ form: optional(object), url: optional(object) })) }),
+  clientInfo: Schema.Struct({ name: text, version: text }),
+}));
+const decodeToolCall = Schema.decodeUnknownResult(Schema.Struct({
+  name: text,
+  arguments: optional(object),
+  task: optional(Schema.Struct({ ttl: optional(Schema.Finite) })),
+}));
+const decodeObject = Schema.decodeUnknownResult(object);
+type RpcRequest = typeof rpcRequest.Type;
+type RpcMessage = typeof rpcMessage.Type;
+type RpcReply = typeof rpcResult.Type | typeof rpcErrorReply.Type;
+type RpcId = typeof rpcId.Type;
+
+const rpcFailure = (id: RpcId | null, code: number, message: string) => ({
+  jsonrpc: "2.0",
+  id,
+  error: { code, message },
+});
+
+async function readMcpMessages(request: Request): Promise<
+  | { ok: true; messages: readonly RpcMessage[] }
+  | { ok: false; response: Response }
+> {
+  const read = await readBoundedBody(request);
+  if (!read.ok) return read;
+  const fail = (status: number, code: number, message: string) => ({
+    ok: false as const,
+    response: Response.json(rpcFailure(null, code, message), { status, headers: AGENT_MCP_CORS }),
+  });
+
+  const accept = request.headers.get("accept");
+  if (!accept?.includes("application/json") || !accept.includes("text/event-stream")) {
+    return fail(406, -32000, "Not Acceptable: Client must accept both application/json and text/event-stream");
   }
+  const contentType = request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+  if (contentType !== "application/json") {
+    return fail(415, -32000, "Unsupported Media Type: Content-Type must be application/json");
+  }
+  if (read.bytes > MAX_RPC_BODY) {
+    return fail(413, -32000, "Payload Too Large: Request body must not exceed " + MAX_RPC_BODY + " bytes");
+  }
+
+  const parsed = decodeJson(read.body);
+  if (parsed._tag === "Failure") return fail(400, -32700, "Parse error: Invalid JSON");
+  const batch = Array.isArray(parsed.success) ? parsed.success : [parsed.success];
+  if (batch.length > MAX_RPC_BATCH) {
+    return fail(400, -32600, "Invalid Request: Batch must not exceed " + MAX_RPC_BATCH + " messages");
+  }
+  const decoded = decodeRpcMessages(batch);
+  if (decoded._tag === "Failure") return fail(400, -32700, "Parse error: Invalid JSON-RPC message");
+
+  const messages = decoded.success;
+  const initialize = messages.some((item) =>
+    "method" in item && item.method === "initialize" && decodeInitialize(item.params)._tag === "Success",
+  );
+  if (initialize && messages.length > 1) {
+    return fail(400, -32600, "Invalid Request: Only one initialization request is allowed");
+  }
+  const protocol = request.headers.get("mcp-protocol-version");
+  if (!initialize && protocol !== null && !MCP_PROTOCOL_VERSIONS.includes(protocol)) {
+    return fail(400, -32000, "Bad Request: Unsupported protocol version: " + protocol +
+      " (supported versions: " + MCP_PROTOCOL_VERSIONS.join(", ") + ")");
+  }
+  return { ok: true, messages };
 }
+
+interface McpToolDefinition {
+  name: string;
+  title: string;
+  description: string;
+  annotations: {
+    title: string;
+    readOnlyHint: boolean;
+    destructiveHint: boolean;
+    openWorldHint: boolean;
+    idempotentHint?: boolean;
+  };
+}
+
+interface McpTool {
+  describe(): McpToolDefinition & { inputSchema: JsonSchema.JsonSchema };
+  call(args: unknown, extra: McpExtra): Promise<CallToolResult>;
+}
+
+interface HostedMcpServer {
+  info: { name: string; title: string; version: string };
+  instructions?: string;
+  tools: ReadonlyMap<string, McpTool>;
+}
+
+type ToolFields = Record<string, Schema.ConstraintDecoder<unknown>>;
+
+function mcpTool<S extends ToolFields>(
+  definition: McpToolDefinition,
+  fields: S,
+  handler: (args: Schema.Struct.Type<S>, extra: McpExtra) => Promise<CallToolResult>,
+): McpTool {
+  const schema = Schema.Struct(fields);
+  const decode = Schema.decodeUnknownResult(schema);
+  return {
+    describe() {
+      const document = JsonSchema.toDocumentDraft07(Schema.toJsonSchemaDocument(schema));
+      const inputSchema = {
+        $schema: "http://json-schema.org/draft-07/schema#",
+        ...(Object.keys(fields).length ? document.schema : { type: "object", properties: {} }),
+        ...(Object.keys(document.definitions).length ? { definitions: document.definitions } : {}),
+      };
+      return { ...definition, inputSchema };
+    },
+    async call(raw, extra) {
+      const args = decode(raw ?? {});
+      if (args._tag === "Failure") {
+        return toolTextResult("MCP error -32602: Input validation error: Invalid arguments for tool " + definition.name, true);
+      }
+      return handler(args.success, extra);
+    },
+  };
+}
+
+// The request-scoped Effect MCP layer does not support the legacy reverse requests used by per-agent elicitation.
+const dispatchMcpRequest = Effect.fn("HostedMcp.dispatch")(function* (
+  message: RpcRequest,
+  server: HostedMcpServer,
+  extra: McpExtra,
+) {
+  const id = extra.requestId;
+  const result = (value: unknown) => ({ jsonrpc: "2.0", id, result: value });
+  switch (message.method) {
+    case "initialize": {
+      const initialize = decodeInitialize(message.params);
+      if (initialize._tag === "Failure") return rpcFailure(id, -32602, "Invalid initialize request");
+      const requested = initialize.success.protocolVersion;
+      return result({
+        protocolVersion: MCP_PROTOCOL_VERSIONS.includes(requested) ? requested : MCP_PROTOCOL_VERSIONS[0],
+        capabilities: { tools: { listChanged: true } },
+        serverInfo: server.info,
+        ...(server.instructions ? { instructions: server.instructions } : {}),
+      });
+    }
+    case "ping":
+      return result({});
+    case "tools/list":
+      return result({ tools: Array.from(server.tools.values(), (tool) => tool.describe()) });
+    case "tools/call": {
+      const call = decodeToolCall(message.params);
+      if (call._tag === "Failure") return rpcFailure(id, -32602, "Invalid tools/call request");
+      if (call.success.task) return rpcFailure(id, -32603, "Server does not support task-augmented tools/call");
+      const { name, arguments: args } = call.success;
+      const tool = server.tools.get(name);
+      if (!tool) return result(toolTextResult("MCP error -32602: Tool " + name + " not found", true));
+      return result(yield* Effect.tryPromise({
+        try: () => tool.call(args, extra),
+        catch: errorText,
+      }).pipe(Effect.catch((error) => Effect.succeed(toolTextResult(error, true)))));
+    }
+    default:
+      return rpcFailure(id, -32601, "Method not found");
+  }
+});
 
 async function handleStatelessTransport(
   request: Request,
-  server: McpServer,
-  body: string,
-  stream: boolean,
+  server: HostedMcpServer,
+  messages: readonly RpcMessage[],
+  streamEveryToolCall: boolean,
   extraHeaders: Record<string, string>,
 ): Promise<Response> {
-  const headers = new Headers(request.headers);
-  headers.delete("content-length");
-  const incoming = new Request(request.url, { method: "POST", headers, body });
-  const transport = new WebStandardStreamableHTTPServerTransport({
-    sessionIdGenerator: undefined,
-    enableJsonResponse: !stream,
-  });
-  await server.connect(transport);
-  let streaming = false;
-  try {
-    const response = await transport.handleRequest(incoming);
-    const answer = new Headers(response.headers);
-    for (const [key, value] of Object.entries({ ...AGENT_MCP_CORS, ...extraHeaders })) {
-      answer.set(key, value);
-    }
-    if (!response.body || !response.headers.get("content-type")?.includes("text/event-stream")) {
-      return new Response(response.body && (await response.arrayBuffer()), {
-        status: response.status,
-        headers: answer,
-      });
-    }
-    const reader = response.body.getReader();
-    const close = () => void server.close().catch(() => {});
-    streaming = true;
-    return new Response(
-      new ReadableStream<Uint8Array>({
-        async pull(controller) {
-          const { value, done } = await reader.read();
-          if (done) {
-            controller.close();
-            close();
-          } else {
-            controller.enqueue(value);
-          }
+  const headers = { ...AGENT_MCP_CORS, ...extraHeaders };
+  const calls = messages.flatMap((message) =>
+    "method" in message && message.id !== undefined ? [{ message, id: message.id }] : [],
+  );
+  if (!calls.length) return new Response(null, { status: 202, headers });
+  const stream = calls.some(({ message }) =>
+    message.method === "tools/call" && (streamEveryToolCall || message.params?._meta?.progressToken !== undefined),
+  );
+
+  const dispatch = (signal: AbortSignal, send: (value: unknown) => void) =>
+    calls.map(async ({ message, id }) => {
+      const extra: McpExtra = {
+        requestId: id,
+        signal,
+        _meta: message.params?._meta,
+        async sendMessage(value) {
+          if (!signal.aborted) send({ jsonrpc: "2.0", ...value });
         },
-        cancel() {
-          void reader.cancel().catch(() => {});
-          close();
-        },
-      }),
-      { status: response.status, headers: answer },
-    );
-  } finally {
-    if (!streaming) await server.close();
+      };
+      const reply = await Effect.runPromise(dispatchMcpRequest(message, server, extra))
+        .catch(() => rpcFailure(id, -32603, "Internal error"));
+      if (!signal.aborted) send(reply);
+      return reply;
+    });
+
+  if (!stream) {
+    const replies = await Promise.all(dispatch(request.signal, () => {}));
+    return Response.json(replies.length === 1 ? replies[0] : replies, { headers });
   }
+
+  const abort = new AbortController();
+  const encoder = new TextEncoder();
+  let cleanup = () => {};
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      const onAbort = () => {
+        abort.abort(request.signal.reason);
+        cleanup();
+        controller.close();
+      };
+      const heartbeat = setInterval(() => controller.enqueue(encoder.encode(": keepalive\n\n")), SSE_KEEPALIVE_MS);
+      cleanup = () => {
+        clearInterval(heartbeat);
+        request.signal.removeEventListener("abort", onAbort);
+      };
+      request.signal.addEventListener("abort", onAbort, { once: true });
+      if (request.signal.aborted) {
+        onAbort();
+        return;
+      }
+      void Promise.all(dispatch(abort.signal, (value) => {
+        controller.enqueue(encoder.encode("event: message\ndata: " + JSON.stringify(value) + "\n\n"));
+      })).then(
+        () => {
+          if (!abort.signal.aborted) controller.close();
+        },
+        (error) => {
+          if (!abort.signal.aborted) controller.error(error);
+        },
+      ).finally(cleanup);
+    },
+    cancel() {
+      abort.abort();
+      cleanup();
+    },
+  });
+  return new Response(body, {
+    headers: {
+      ...headers,
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    },
+  });
 }
 
 function clip(text: string, max: number): string {
@@ -476,7 +702,7 @@ function createProgressReporter(extra: McpExtra) {
     if (token === undefined) return;
     lastSent = Date.now();
     void extra
-      .sendNotification({
+      .sendMessage({
         method: "notifications/progress",
         params: { progressToken: token, progress: ++count, message },
       })
@@ -515,7 +741,7 @@ function createProgressReporter(extra: McpExtra) {
 
 type FollowItem =
   | { kind: "event"; runId: string | null; event: { type: string; data: Record<string, unknown> } }
-  | { kind: "reply"; input: PendingInputView; message: Record<string, unknown>; trustedResponder: boolean }
+  | { kind: "reply"; input: PendingInputView; message: RpcReply; trustedResponder: boolean }
   | { kind: "poll" }
   | { kind: "aborted" };
 
@@ -824,12 +1050,15 @@ function buildElicitationParams(
 async function settleElicitationReply(
   stub: RpcStub<AgentDO>,
   input: PendingInputView,
-  reply: Record<string, any>,
+  reply: RpcReply,
   trustedResponder: boolean,
 ): Promise<boolean> {
-  const action = reply?.result?.action;
-  if (reply?.error || (action !== "accept" && action !== "decline")) return false;
-  const content = (reply.result?.content ?? {}) as Record<string, unknown>;
+  if (!("result" in reply)) return false;
+  const { action } = reply.result;
+  if (action !== "accept" && action !== "decline") return false;
+  const parsed = decodeObject(reply.result.content ?? {});
+  if (parsed._tag === "Failure") return false;
+  const content = parsed.success;
   const mcpElicit = input.prompt?.elicitation as { mode?: string } | undefined;
 
   let body: { approved: boolean; answer?: unknown; wait: boolean };
@@ -1020,24 +1249,16 @@ export async function serveHostedTenantMcp(
 
   if (request.method !== "POST") return mcpMethodNotAllowed();
 
-  const read = await readBoundedBody(request);
+  const read = await readMcpMessages(request);
   if (!read.ok) return read.response;
-  const messages = parseJsonRpcMessages(read.body);
-
-  const server = createTenantMcpServer(env, ctx, session);
-
-  const shouldStream = messages.some(
-    (m) => m?.method === "tools/call" && m?.params?._meta?.progressToken !== undefined,
-  );
-
-  return handleStatelessTransport(request, server, read.body, shouldStream, {});
+  return handleStatelessTransport(request, createTenantMcpServer(env, ctx, session), read.messages, false, {});
 }
 
 function createTenantMcpServer(
   env: Env,
   ctx: Pick<ExecutionContext, "waitUntil">,
   session: TenantMcpSession,
-): McpServer {
+): HostedMcpServer {
   const { tenantId, publicOrigin } = session;
   const auth: AuthContext =
     session.kind === "oauth"
@@ -1056,10 +1277,7 @@ function createTenantMcpServer(
   const tenantStub = getTenantStub(env, tenantId);
   const cfs = new CamelFsClient(env, tenantId);
 
-  const server = new McpServer(
-    { name: "camelrun", title: "CamelRun", version: MCP_SERVER_VERSION },
-    { instructions: withBaseUrl(HOSTED_MCP_INSTRUCTIONS, publicOrigin) },
-  );
+  const tools = new Map<string, McpTool>();
 
   const readAnn = { readOnlyHint: true, destructiveHint: false, openWorldHint: false };
   const addAnn = { readOnlyHint: false, destructiveHint: false, openWorldHint: false };
@@ -1073,50 +1291,31 @@ function createTenantMcpServer(
     return { entry, stub: getAgentStub(env, entry.id) };
   };
 
-  function register<S extends z.ZodRawShape>(
+  function register<S extends ToolFields>(
     name: string,
     title: string,
     description: string,
     inputSchema: S,
-    annotations: {
-      readOnlyHint: boolean;
-      destructiveHint: boolean;
-      openWorldHint: boolean;
-      idempotentHint?: boolean;
-    },
-    handler: (args: z.infer<z.ZodObject<S>>, extra: McpExtra) => Promise<unknown>,
+    annotations: Omit<McpToolDefinition["annotations"], "title">,
+    handler: (args: Schema.Struct.Type<S>, extra: McpExtra) => Promise<unknown>,
     options: { scope: string | readonly string[]; disallowOAuth?: boolean; skipCap?: boolean },
   ) {
-    server.registerTool(
-      name,
-      { title, description, inputSchema, annotations: { title, ...annotations } },
-      (async (args: z.infer<z.ZodObject<S>>, extra: McpExtra) => {
-        try {
-          // OAuth grants only issue "agents" or "mcp" (consent: manage agents and MCP tools);
-          // non-billing Hosted MCP tools accept those scopes for OAuth sessions while tenant
-          // API keys retain strict per-tool scope checks and disallowOAuth blocks get_billing.
-          assertTenantScope(
-            auth,
-            session.kind === "oauth" ? ["agents", "mcp"] : options.scope,
-            options.disallowOAuth ? { disallowOAuth: true } : undefined,
-          );
-          const result = await handler(args, extra);
-          return {
-            content: [
-              {
-                type: "text" as const,
-                text: options.skipCap ? JSON.stringify(result) : cappedResultText(result),
-              },
-            ],
-          };
-        } catch (err) {
-          return {
-            isError: true,
-            content: [{ type: "text" as const, text: errorText(err) }],
-          };
-        }
-      }) as any,
-    );
+    tools.set(name, mcpTool(
+      { name, title, description, annotations: { title, ...annotations } },
+      inputSchema,
+      async (args, extra) => {
+        // OAuth grants only issue "agents" or "mcp" (consent: manage agents and MCP tools);
+        // non-billing Hosted MCP tools accept those scopes for OAuth sessions while tenant
+        // API keys retain strict per-tool scope checks and disallowOAuth blocks get_billing.
+        assertTenantScope(
+          auth,
+          session.kind === "oauth" ? ["agents", "mcp"] : options.scope,
+          options.disallowOAuth ? { disallowOAuth: true } : undefined,
+        );
+        const result = await handler(args, extra);
+        return toolTextResult(options.skipCap ? JSON.stringify(result) : cappedResultText(result));
+      },
+    ));
   }
 
   // ---- Account & Billing ----
@@ -1143,8 +1342,8 @@ function createTenantMcpServer(
     "Get billing summary",
     "Get the account's credit balance, monthly cap, active agent concurrency, recent daily usage, and a page of ledger entries. Pass nextCursor to read the next page.",
     {
-      limit: z.number().int().min(1).max(MAX_BILLING_LIMIT).optional().describe("Ledger entries per page, 1-200 (default 50)"),
-      cursor: z.string().min(1).optional().describe("nextCursor from the previous call, for the next page"),
+      limit: optional(positiveIntUpTo(MAX_BILLING_LIMIT)).annotate({ description: "Ledger entries per page, 1-200 (default 50)" }),
+      cursor: optional(nonEmptyText).annotate({ description: "nextCursor from the previous call, for the next page" }),
     },
     readAnn,
     async ({ limit, cursor }) => readBillingView(env, tenantId, { limit: limit ?? DEFAULT_BILLING_LIMIT, cursor }),
@@ -1156,12 +1355,9 @@ function createTenantMcpServer(
     "List models",
     "List available LLM models with provider, reasoning support, max tokens, pricing, and availability for this account. Note: starter credit on new accounts covers only starterCreditModel from whoami; omit model in upsert_agent to use the account default.",
     {
-      available: z
-        .boolean()
-        .optional()
-        .describe("Only models available to this account (default true); false adds the rest, each with its unavailableReason"),
-      provider: z.string().min(1).optional().describe("Filter by provider, e.g. openai, anthropic, openrouter"),
-      keyScope: z.string().min(1).optional().describe("Optional BYOK key scope"),
+      available: optional(Schema.Boolean).annotate({ description: "Only models available to this account (default true); false adds the rest, each with its unavailableReason" }),
+      provider: optional(nonEmptyText).annotate({ description: "Filter by provider, e.g. openai, anthropic, openrouter" }),
+      keyScope: optional(nonEmptyText).annotate({ description: "Optional BYOK key scope" }),
     },
     readAnn,
     async ({ available, provider, keyScope }) =>
@@ -1178,14 +1374,8 @@ function createTenantMcpServer(
     "Read CamelRun docs",
     "Read concise CamelRun v2 API and Hosted MCP documentation. Omit topic for the documentation index.",
     {
-      topic: z
-        .string()
-        .optional()
-        .describe("Topic name: overview, mcp, agents, schedules, camelfs, skills, auth (default: index)"),
-      path: z
-        .string()
-        .optional()
-        .describe("Alias for topic (v1 compatibility, e.g. 'llms.txt' or 'guides/definitions.md')"),
+      topic: optional(text).annotate({ description: "Topic name: overview, mcp, agents, schedules, camelfs, skills, auth (default: index)" }),
+      path: optional(text).annotate({ description: "Alias for topic (v1 compatibility, e.g. 'llms.txt' or 'guides/definitions.md')" }),
     },
     readAnn,
     async ({ topic, path }) => {
@@ -1220,7 +1410,7 @@ function createTenantMcpServer(
 
   // ---- Definitions ----
 
-  const definitionIdParam = z.string().min(1).describe("Definition slug");
+  const definitionIdParam = nonEmptyText.annotate({ description: "Definition slug" });
 
   register(
     "list_definitions",
@@ -1240,9 +1430,9 @@ function createTenantMcpServer(
     "Get definition",
     "Get a reusable agent definition by slug (credentials redacted).",
     {
-      idOrSlug: definitionIdParam.optional().describe("Definition slug"),
-      slug: definitionIdParam.optional().describe("Alias for idOrSlug"),
-      definition: definitionIdParam.optional().describe("Alias for idOrSlug (v1 compatibility)"),
+      idOrSlug: optional(definitionIdParam).annotate({ description: "Definition slug" }),
+      slug: optional(definitionIdParam).annotate({ description: "Alias for idOrSlug" }),
+      definition: optional(definitionIdParam).annotate({ description: "Alias for idOrSlug (v1 compatibility)" }),
     },
     readAnn,
     async ({ idOrSlug, slug, definition }) => {
@@ -1264,25 +1454,23 @@ function createTenantMcpServer(
     "Upsert definition",
     "Create or update a reusable agent definition by slug. Header values read back as \"***\"; sending \"***\" back keeps the saved value (same server or tool name and host).",
     {
-      slug: z.string().min(1).max(80).describe("Definition slug identifier"),
-      model: z.string().optional().describe("Optional model ID from list_models. Omit so agents follow the account default model."),
-      instructions: z.string().optional().describe("System prompt / instructions"),
-      language: z.string().nullable().optional().describe("Primary reply language (BCP 47 tag such as 'es-ES', or null to clear)"),
-      builtins: z.array(z.enum(BUILTIN_SUITES)).optional().describe("Enabled built-in tool suites"),
-      skills: z.array(z.string()).optional().describe("Attached tenant skill slugs or globs (e.g. ['camel-bots/*'])"),
-      tools: z.array(customToolSchema).optional().describe("Custom HTTP/webhook tools"),
-      mcpServers: z.array(mcpServerSchema).optional().describe("External MCP servers to attach"),
-      queue: queueConfigSchema.optional().describe("Queue mode configuration (each or batch)"),
-      dreaming: dreamingConfigSchema.optional().describe("Idle dreaming consolidation settings"),
-      compactThresholdTokens: z.number().int().min(1).optional().describe("Context compaction threshold in tokens"),
-      compactOnIdle: compactOnIdleConfigSchema
-        .optional()
-        .describe("Warm-cache idle alarm compaction settings (or null to disable)"),
-      spendLimitUsd: z.number().min(0).optional().describe("Maximum USD spend per agent"),
-      idleTtlSeconds: z.number().int().min(0).optional().describe("Accepted for compatibility; has no effect. Idle agents are never expired"),
-      repoId: z.string().nullable().optional().describe("Default CamelFS repo ID"),
-      branch: z.string().optional().describe("Default CamelFS branch"),
-      keyScope: z.string().nullable().optional().describe("Optional BYOK key scope"),
+      slug: textUpTo(80).annotate({ description: "Definition slug identifier" }),
+      model: optional(text).annotate({ description: "Optional model ID from list_models. Omit so agents follow the account default model." }),
+      instructions: optional(text).annotate({ description: "System prompt / instructions" }),
+      language: optional(Schema.NullOr(text)).annotate({ description: "Primary reply language (BCP 47 tag such as 'es-ES', or null to clear)" }),
+      builtins: optional(builtinArray).annotate({ description: "Enabled built-in tool suites" }),
+      skills: optional(textArray).annotate({ description: "Attached tenant skill slugs or globs (e.g. ['camel-bots/*'])" }),
+      tools: optional(customTools).annotate({ description: "Custom HTTP/webhook tools" }),
+      mcpServers: optional(mcpServers).annotate({ description: "External MCP servers to attach" }),
+      queue: optional(queueConfigSchema).annotate({ description: "Queue mode configuration (each or batch)" }),
+      dreaming: optional(dreamingConfigSchema).annotate({ description: "Idle dreaming consolidation settings" }),
+      compactThresholdTokens: optional(positiveInt).annotate({ description: "Context compaction threshold in tokens" }),
+      compactOnIdle: optional(compactOnIdleConfigSchema).annotate({ description: "Warm-cache idle alarm compaction settings (or null to disable)" }),
+      spendLimitUsd: optional(nonNegativeNumber).annotate({ description: "Maximum USD spend per agent" }),
+      idleTtlSeconds: optional(Schema.Natural).annotate({ description: "Accepted for compatibility; has no effect. Idle agents are never expired" }),
+      repoId: optional(Schema.NullOr(text)).annotate({ description: "Default CamelFS repo ID" }),
+      branch: optional(text).annotate({ description: "Default CamelFS branch" }),
+      keyScope: optional(Schema.NullOr(text)).annotate({ description: "Optional BYOK key scope" }),
     },
     { ...destructiveAnn, idempotentHint: true },
     async ({ slug, ...config }) => {
@@ -1305,9 +1493,9 @@ function createTenantMcpServer(
     "Delete definition",
     "Delete a reusable agent definition by slug. Existing agents keep running with their current config.",
     {
-      idOrSlug: definitionIdParam.optional().describe("Definition slug to delete"),
-      slug: definitionIdParam.optional().describe("Alias for idOrSlug"),
-      definition: definitionIdParam.optional().describe("Alias for idOrSlug (v1 compatibility)"),
+      idOrSlug: optional(definitionIdParam).annotate({ description: "Definition slug to delete" }),
+      slug: optional(definitionIdParam).annotate({ description: "Alias for idOrSlug" }),
+      definition: optional(definitionIdParam).annotate({ description: "Alias for idOrSlug (v1 compatibility)" }),
     },
     destructiveAnn,
     async ({ idOrSlug, slug, definition }) => {
@@ -1333,8 +1521,8 @@ function createTenantMcpServer(
     "List tenant skills",
     "List reusable tenant-scoped markdown skills, optionally filtered by slug prefix or tag.",
     {
-      prefix: z.string().optional().describe("Optional slug prefix filter (e.g. 'team/')"),
-      tag: z.string().optional().describe("Optional tag filter"),
+      prefix: optional(text).annotate({ description: "Optional slug prefix filter (e.g. 'team/')" }),
+      tag: optional(text).annotate({ description: "Optional tag filter" }),
     },
     readAnn,
     async ({ prefix, tag }) => ({
@@ -1351,7 +1539,7 @@ function createTenantMcpServer(
     "Get tenant skill",
     "Get a tenant skill by slug including its markdown body and reference files.",
     {
-      slug: z.string().min(1).max(128).describe("Skill slug (e.g. 'team/deploy-guide')"),
+      slug: textUpTo(128).annotate({ description: "Skill slug (e.g. 'team/deploy-guide')" }),
     },
     readAnn,
     async ({ slug }) => {
@@ -1369,12 +1557,12 @@ function createTenantMcpServer(
     "Upsert tenant skill",
     "Create or update a tenant-scoped markdown skill by slug.",
     {
-      slug: z.string().min(1).max(128).describe("Skill slug (lowercase segments separated by '/', '-', '_')"),
-      markdown: z.string().min(1).describe("Skill markdown content (optional YAML frontmatter)"),
-      name: z.string().optional().describe("Optional display name"),
-      description: z.string().optional().describe("Optional short description"),
-      tags: z.array(z.string()).optional().describe("Optional discovery tags"),
-      files: z.record(z.string(), z.string()).optional().describe("Optional relative reference files map"),
+      slug: textUpTo(128).annotate({ description: "Skill slug (lowercase segments separated by '/', '-', '_')" }),
+      markdown: nonEmptyText.annotate({ description: "Skill markdown content (optional YAML frontmatter)" }),
+      name: optional(text).annotate({ description: "Optional display name" }),
+      description: optional(text).annotate({ description: "Optional short description" }),
+      tags: optional(textArray).annotate({ description: "Optional discovery tags" }),
+      files: optional(headersSchema).annotate({ description: "Optional relative reference files map" }),
     },
     { ...destructiveAnn, idempotentHint: true },
     async ({ slug, markdown, name, description, tags, files }) =>
@@ -1393,7 +1581,7 @@ function createTenantMcpServer(
     "Delete tenant skill",
     "Delete a tenant skill by slug.",
     {
-      slug: z.string().min(1).max(128).describe("Skill slug to delete"),
+      slug: textUpTo(128).annotate({ description: "Skill slug to delete" }),
     },
     destructiveAnn,
     async ({ slug }) => {
@@ -1406,7 +1594,7 @@ function createTenantMcpServer(
 
   // ---- Agents & Messaging ----
 
-  const agentParam = z.string().min(1).describe("Agent key or id (agt_...)");
+  const agentParam = nonEmptyText.annotate({ description: "Agent key or id (agt_...)" });
 
   const listAgentsPaginated = async (opts: {
     limit?: number;
@@ -1465,10 +1653,10 @@ function createTenantMcpServer(
     "List a definition's agents",
     "List agents associated with a given definition slug (paginated).",
     {
-      definitionId: definitionIdParam.optional().describe("Definition slug to filter agents by"),
-      definition: definitionIdParam.optional().describe("Alias for definitionId (v1 compatibility)"),
-      limit: z.number().int().min(1).max(200).optional().describe("Maximum agents to return (default 50, max 200)"),
-      cursor: z.string().optional().describe("Pagination cursor from previous response"),
+      definitionId: optional(definitionIdParam).annotate({ description: "Definition slug to filter agents by" }),
+      definition: optional(definitionIdParam).annotate({ description: "Alias for definitionId (v1 compatibility)" }),
+      limit: optional(positiveIntUpTo(200)).annotate({ description: "Maximum agents to return (default 50, max 200)" }),
+      cursor: optional(text).annotate({ description: "Pagination cursor from previous response" }),
     },
     readAnn,
     async ({ definitionId, definition, limit, cursor }) => {
@@ -1487,10 +1675,10 @@ function createTenantMcpServer(
     "List agents",
     "List durable keyed agents in this account with optional pagination and prefix/definition filtering.",
     {
-      limit: z.number().int().min(1).max(200).optional().describe("Maximum agents to return (default 50, max 200)"),
-      cursor: z.string().optional().describe("Pagination cursor from a previous list_agents call"),
-      prefix: z.string().optional().describe("Filter agents whose key starts with this prefix, ignoring case, or whose id does"),
-      definitionId: z.string().optional().describe("Filter agents by definition slug"),
+      limit: optional(positiveIntUpTo(200)).annotate({ description: "Maximum agents to return (default 50, max 200)" }),
+      cursor: optional(text).annotate({ description: "Pagination cursor from a previous list_agents call" }),
+      prefix: optional(text).annotate({ description: "Filter agents whose key starts with this prefix, ignoring case, or whose id does" }),
+      definitionId: optional(text).annotate({ description: "Filter agents by definition slug" }),
     },
     readAnn,
     async ({ limit, cursor, prefix, definitionId }) =>
@@ -1517,26 +1705,24 @@ function createTenantMcpServer(
     "Create or update agent",
     "Create a durable keyed agent or update an existing agent with the same key (keeping its history).",
     {
-      key: z.string().min(1).max(80).describe("Durable key for the agent"),
-      definition: z.string().optional().describe("Definition slug to inherit configuration from"),
-      model: z.string().optional().describe("Optional model ID from list_models. Omit to use the account default model (covered by starter credit on new accounts)."),
-      instructions: z.string().optional().describe("System prompt / instructions"),
-      language: z.string().nullable().optional().describe("Primary reply language (BCP 47 tag such as 'es-ES', or null to clear)"),
-      builtins: z.array(z.enum(BUILTIN_SUITES)).optional().describe("Enabled built-in tool suites"),
-      skills: z.array(z.string()).optional().describe("Attached tenant skill slugs or globs (e.g. ['camel-bots/*'])"),
-      tools: z.array(customToolSchema).optional().describe("Custom HTTP/webhook tools"),
-      mcpServers: z.array(mcpServerSchema).optional().describe("External MCP servers to attach"),
-      queue: queueConfigSchema.optional().describe("Queue mode configuration (each or batch)"),
-      dreaming: dreamingConfigSchema.optional().describe("Idle dreaming consolidation settings"),
-      compactThresholdTokens: z.number().int().min(1).optional().describe("Context compaction threshold in tokens"),
-      compactOnIdle: compactOnIdleConfigSchema
-        .optional()
-        .describe("Warm-cache idle alarm compaction settings (or null to disable)"),
-      repoId: z.string().nullable().optional().describe("CamelFS repository ID to attach"),
-      branch: z.string().optional().describe("CamelFS branch ref"),
-      spendLimitUsd: z.number().min(0).optional().describe("Spend limit in USD"),
-      idleTtlSeconds: z.number().int().min(0).optional().describe("Accepted for compatibility; has no effect. Idle agents are never expired"),
-      keyScope: z.string().nullable().optional().describe("Optional BYOK key scope"),
+      key: textUpTo(80).annotate({ description: "Durable key for the agent" }),
+      definition: optional(text).annotate({ description: "Definition slug to inherit configuration from" }),
+      model: optional(text).annotate({ description: "Optional model ID from list_models. Omit to use the account default model (covered by starter credit on new accounts)." }),
+      instructions: optional(text).annotate({ description: "System prompt / instructions" }),
+      language: optional(Schema.NullOr(text)).annotate({ description: "Primary reply language (BCP 47 tag such as 'es-ES', or null to clear)" }),
+      builtins: optional(builtinArray).annotate({ description: "Enabled built-in tool suites" }),
+      skills: optional(textArray).annotate({ description: "Attached tenant skill slugs or globs (e.g. ['camel-bots/*'])" }),
+      tools: optional(customTools).annotate({ description: "Custom HTTP/webhook tools" }),
+      mcpServers: optional(mcpServers).annotate({ description: "External MCP servers to attach" }),
+      queue: optional(queueConfigSchema).annotate({ description: "Queue mode configuration (each or batch)" }),
+      dreaming: optional(dreamingConfigSchema).annotate({ description: "Idle dreaming consolidation settings" }),
+      compactThresholdTokens: optional(positiveInt).annotate({ description: "Context compaction threshold in tokens" }),
+      compactOnIdle: optional(compactOnIdleConfigSchema).annotate({ description: "Warm-cache idle alarm compaction settings (or null to disable)" }),
+      repoId: optional(Schema.NullOr(text)).annotate({ description: "CamelFS repository ID to attach" }),
+      branch: optional(text).annotate({ description: "CamelFS branch ref" }),
+      spendLimitUsd: optional(nonNegativeNumber).annotate({ description: "Spend limit in USD" }),
+      idleTtlSeconds: optional(Schema.Natural).annotate({ description: "Accepted for compatibility; has no effect. Idle agents are never expired" }),
+      keyScope: optional(Schema.NullOr(text)).annotate({ description: "Optional BYOK key scope" }),
     },
     { ...destructiveAnn, idempotentHint: true },
     async ({ key, ...rest }) => {
@@ -1733,24 +1919,22 @@ function createTenantMcpServer(
     "Patch an existing agent's configuration (model, instructions, spendLimitUsd, compactThresholdTokens, skills, builtins, repoId, branch, etc.) while keeping its history.",
     {
       agent: agentParam,
-      model: z.string().min(1).optional().describe("Model ID from list_models"),
-      instructions: z.string().optional().describe("Replace system prompt / instructions"),
-      language: z.string().nullable().optional().describe("Primary reply language (BCP 47 tag such as 'es-ES', or null to clear)"),
-      spendLimitUsd: z.number().min(0).optional().describe("Spend limit in USD"),
-      compactThresholdTokens: z.number().int().min(1).optional().describe("Context compaction threshold in tokens"),
-      compactOnIdle: compactOnIdleConfigSchema
-        .optional()
-        .describe("Warm-cache idle alarm compaction settings (or null to disable)"),
-      skills: z.array(z.string()).optional().describe("Attached tenant skill slugs or globs"),
-      builtins: z.array(z.enum(BUILTIN_SUITES)).optional().describe("Enabled built-in tool suites"),
-      repoId: z.string().nullable().optional().describe("CamelFS repository ID to attach, or null to detach"),
-      branch: z.string().min(1).optional().describe("CamelFS branch ref"),
-      keyScope: z.string().nullable().optional().describe("Optional BYOK key scope"),
-      idleTtlSeconds: z.number().int().min(0).optional().describe("Accepted for compatibility; has no effect. Idle agents are never expired"),
-      tools: z.array(customToolSchema).optional().describe("Custom HTTP/webhook tools"),
-      mcpServers: z.array(mcpServerSchema).optional().describe("External MCP servers to attach"),
-      queue: queueConfigSchema.optional().describe("Queue mode configuration"),
-      dreaming: dreamingConfigSchema.optional().describe("Idle dreaming consolidation settings"),
+      model: optional(nonEmptyText).annotate({ description: "Model ID from list_models" }),
+      instructions: optional(text).annotate({ description: "Replace system prompt / instructions" }),
+      language: optional(Schema.NullOr(text)).annotate({ description: "Primary reply language (BCP 47 tag such as 'es-ES', or null to clear)" }),
+      spendLimitUsd: optional(nonNegativeNumber).annotate({ description: "Spend limit in USD" }),
+      compactThresholdTokens: optional(positiveInt).annotate({ description: "Context compaction threshold in tokens" }),
+      compactOnIdle: optional(compactOnIdleConfigSchema).annotate({ description: "Warm-cache idle alarm compaction settings (or null to disable)" }),
+      skills: optional(textArray).annotate({ description: "Attached tenant skill slugs or globs" }),
+      builtins: optional(builtinArray).annotate({ description: "Enabled built-in tool suites" }),
+      repoId: optional(Schema.NullOr(text)).annotate({ description: "CamelFS repository ID to attach, or null to detach" }),
+      branch: optional(nonEmptyText).annotate({ description: "CamelFS branch ref" }),
+      keyScope: optional(Schema.NullOr(text)).annotate({ description: "Optional BYOK key scope" }),
+      idleTtlSeconds: optional(Schema.Natural).annotate({ description: "Accepted for compatibility; has no effect. Idle agents are never expired" }),
+      tools: optional(customTools).annotate({ description: "Custom HTTP/webhook tools" }),
+      mcpServers: optional(mcpServers).annotate({ description: "External MCP servers to attach" }),
+      queue: optional(queueConfigSchema).annotate({ description: "Queue mode configuration" }),
+      dreaming: optional(dreamingConfigSchema).annotate({ description: "Idle dreaming consolidation settings" }),
     },
     destructiveAnn,
     async ({ agent, ...patch }) => {
@@ -1837,14 +2021,11 @@ function createTenantMcpServer(
     "Fork an existing agent into a new agent with a copy of its configuration, conversation history (optionally up to atSeq), and optionally its CamelFS repository.",
     {
       agent: agentParam,
-      newKey: z.string().min(1).max(80).optional().describe("Durable key for the forked agent"),
-      key: z.string().min(1).max(80).optional().describe("Alias for newKey (v1 compatibility)"),
-      name: z.string().min(1).max(80).optional().describe("Optional fallback key name if newKey/key is omitted"),
-      atSeq: z.number().int().min(0).optional().describe("Copy messages up to this sequence number (default latest)"),
-      forkRepo: z
-        .boolean()
-        .optional()
-        .describe("Also fork the attached CamelFS repository (default true)"),
+      newKey: optional(textUpTo(80)).annotate({ description: "Durable key for the forked agent" }),
+      key: optional(textUpTo(80)).annotate({ description: "Alias for newKey (v1 compatibility)" }),
+      name: optional(textUpTo(80)).annotate({ description: "Optional fallback key name if newKey/key is omitted" }),
+      atSeq: optional(Schema.Natural).annotate({ description: "Copy messages up to this sequence number (default latest)" }),
+      forkRepo: optional(Schema.Boolean).annotate({ description: "Also fork the attached CamelFS repository (default true)" }),
     },
     addAnn,
     async ({ agent, newKey, key, name, atSeq, forkRepo }) => {
@@ -1882,21 +2063,13 @@ function createTenantMcpServer(
     "Send a prompt to an agent and wait for its turn to settle (streaming progress when requested). Returns reply text, structured output, usage, filesChanged, and pending inputs if status is input_required.",
     {
       agent: agentParam,
-      message: z.string().min(1).describe("Message / prompt to send to the agent"),
-      requestId: z
-        .string()
-        .min(1)
-        .max(120)
-        .optional()
-        .describe("Optional idempotency key; retrying with the same requestId returns the same run"),
-      whileRunning: z
-        .enum(["queue", "steer"])
-        .optional()
-        .describe("Queue behind or steer an active run (default queue)"),
-      wait: z.boolean().optional().describe("Wait for the turn to settle (default true)"),
-      maxSteps: z.number().int().min(1).optional(),
-      spendLimitUsd: z.number().min(0).optional(),
-      outputSchema: z.record(z.string(), z.unknown()).optional(),
+      message: nonEmptyText.annotate({ description: "Message / prompt to send to the agent" }),
+      requestId: optional(textUpTo(120)).annotate({ description: "Optional idempotency key; retrying with the same requestId returns the same run" }),
+      whileRunning: optional(Schema.Literals(["queue", "steer"])).annotate({ description: "Queue behind or steer an active run (default queue)" }),
+      wait: optional(Schema.Boolean).annotate({ description: "Wait for the turn to settle (default true)" }),
+      maxSteps: optional(positiveInt),
+      spendLimitUsd: optional(nonNegativeNumber),
+      outputSchema: optional(object),
     },
     { ...addAnn, openWorldHint: true },
     async (
@@ -1959,20 +2132,10 @@ function createTenantMcpServer(
     "Fetch a run's status, reply text, structured output, usage, pending inputs, or error. Useful after send_message with wait: false.",
     {
       agent: agentParam,
-      runId: z.string().min(1).optional().describe("Run ID (run_...)"),
-      requestId: z
-        .string()
-        .min(1)
-        .optional()
-        .describe("Idempotency key / requestId (alternative to runId)"),
-      byIdempotencyKey: z
-        .boolean()
-        .optional()
-        .describe("Look up runId as an idempotency key (default false unless requestId is used)"),
-      wait: z
-        .boolean()
-        .optional()
-        .describe("Wait for the run to settle if still running (default false)"),
+      runId: optional(nonEmptyText).annotate({ description: "Run ID (run_...)" }),
+      requestId: optional(nonEmptyText).annotate({ description: "Idempotency key / requestId (alternative to runId)" }),
+      byIdempotencyKey: optional(Schema.Boolean).annotate({ description: "Look up runId as an idempotency key (default false unless requestId is used)" }),
+      wait: optional(Schema.Boolean).annotate({ description: "Wait for the run to settle if still running (default false)" }),
     },
     readAnn,
     async ({ agent, runId, requestId, byIdempotencyKey, wait }, extra) => {
@@ -2017,8 +2180,8 @@ function createTenantMcpServer(
     "Read an agent's conversation messages (role, text, tool calls, tool results).",
     {
       agent: agentParam,
-      limit: z.number().int().min(1).max(500).optional().describe("Maximum messages to return (default 50)"),
-      after: z.number().int().min(0).optional().describe("Return messages after this sequence number"),
+      limit: optional(positiveIntUpTo(500)).annotate({ description: "Maximum messages to return (default 50)" }),
+      after: optional(Schema.Natural).annotate({ description: "Return messages after this sequence number" }),
     },
     readAnn,
     async ({ agent, limit, after }) => {
@@ -2066,23 +2229,15 @@ function createTenantMcpServer(
     "Answer a pending approval or human question on an agent and resume its paused run. Supports both v2 (inputId, approved, answer) and v1/alias (id, value) parameters.",
     {
       agent: agentParam,
-      inputId: z.string().min(1).optional().describe("Pending input ID (inp_...)"),
-      id: z.string().min(1).optional().describe("Alias for inputId"),
-      approved: z
-        .boolean()
-        .optional()
-        .describe("Approve (true) or decline (false). Required for approval inputs; defaults to true for questions."),
-      answer: z.unknown().optional().describe("Answer value for question or form inputs"),
-      value: z
-        .unknown()
-        .optional()
-        .describe("Alias for approved/answer (v1 compatibility: boolean approves/declines, 'decline' declines, else sets answer)"),
-      message: z
-        .string()
-        .max(4000)
-        .optional()
-        .describe("Reason for a decline (with approved: false); the agent's model sees it with the denial"),
-      wait: z.boolean().optional().describe("Wait for the resumed run to settle (default true)"),
+      inputId: optional(nonEmptyText).annotate({ description: "Pending input ID (inp_...)" }),
+      id: optional(nonEmptyText).annotate({ description: "Alias for inputId" }),
+      approved: optional(Schema.Boolean).annotate({ description: "Approve (true) or decline (false). Required for approval inputs; defaults to true for questions." }),
+      answer: optional(Schema.Unknown).annotate({ description: "Answer value for question or form inputs" }),
+      value: optional(Schema.Unknown).annotate({ description: "Alias for approved/answer (v1 compatibility: boolean approves/declines, 'decline' declines, else sets answer)" }),
+      message: optional(text.check(Schema.isMaxLength(4000))).annotate({
+        description: "Reason for a decline (with approved: false); the agent's model sees it with the denial",
+      }),
+      wait: optional(Schema.Boolean).annotate({ description: "Wait for the resumed run to settle (default true)" }),
     },
     { ...destructiveAnn, openWorldHint: true },
     async ({ agent, inputId, id, approved, answer, value, message, wait }) => {
@@ -2118,7 +2273,7 @@ function createTenantMcpServer(
     "Abort an agent's running turn (and optionally its queued runs). History is kept.",
     {
       agent: agentParam,
-      keepQueued: z.boolean().optional().describe("Keep queued runs instead of cancelling them"),
+      keepQueued: optional(Schema.Boolean).annotate({ description: "Keep queued runs instead of cancelling them" }),
     },
     destructiveAnn,
     async ({ agent, keepQueued }) => {
@@ -2151,21 +2306,18 @@ function createTenantMcpServer(
     "Create or upsert a scheduled wake-up on an agent using cron (5-field, UTC by default or in timeZone), intervalSeconds, or one-shot runAt.",
     {
       agent: agentParam,
-      id: z.string().min(1).max(80).optional().describe("Optional schedule ID to upsert"),
-      name: z.string().min(1).max(80).optional().describe("Alias for id"),
-      prompt: z.string().min(1).optional().describe("Prompt / message to send when the schedule fires"),
-      text: z.string().min(1).optional().describe("Alias for prompt (v1 compatibility)"),
-      cron: z.string().min(1).optional().describe("5-field cron expression, e.g. '0 9 * * 1-5' (UTC unless timeZone is set)"),
-      cronExpr: z.string().min(1).optional().describe("Alias for cron"),
-      intervalSeconds: z.number().int().min(1).optional().describe("Repeat interval in seconds"),
-      everySeconds: z.number().int().min(1).optional().describe("Alias for intervalSeconds"),
-      runAt: z
-        .union([z.string(), z.number()])
-        .optional()
-        .describe("One-shot ISO-8601 timestamp or Unix ms"),
-      timeZone: z.string().optional().describe("IANA timezone for cron, e.g. America/Chicago (default UTC)"),
-      timezone: z.string().optional().describe("Alias for timeZone"),
-      enabled: z.boolean().optional().describe("Whether the schedule is enabled (default true)"),
+      id: optional(textUpTo(80)).annotate({ description: "Optional schedule ID to upsert" }),
+      name: optional(textUpTo(80)).annotate({ description: "Alias for id" }),
+      prompt: optional(nonEmptyText).annotate({ description: "Prompt / message to send when the schedule fires" }),
+      text: optional(nonEmptyText).annotate({ description: "Alias for prompt (v1 compatibility)" }),
+      cron: optional(nonEmptyText).annotate({ description: "5-field cron expression, e.g. '0 9 * * 1-5' (UTC unless timeZone is set)" }),
+      cronExpr: optional(nonEmptyText).annotate({ description: "Alias for cron" }),
+      intervalSeconds: optional(positiveInt).annotate({ description: "Repeat interval in seconds" }),
+      everySeconds: optional(positiveInt).annotate({ description: "Alias for intervalSeconds" }),
+      runAt: optional(Schema.Union([text, Schema.Finite])).annotate({ description: "One-shot ISO-8601 timestamp or Unix ms" }),
+      timeZone: optional(text).annotate({ description: "IANA timezone for cron, e.g. America/Chicago (default UTC)" }),
+      timezone: optional(text).annotate({ description: "Alias for timeZone" }),
+      enabled: optional(Schema.Boolean).annotate({ description: "Whether the schedule is enabled (default true)" }),
     },
     { ...addAnn, openWorldHint: true },
     async ({
@@ -2210,7 +2362,7 @@ function createTenantMcpServer(
     "Delete a schedule from an agent by scheduleId.",
     {
       agent: agentParam,
-      scheduleId: z.string().min(1).describe("Schedule ID (sch_... or custom id)"),
+      scheduleId: nonEmptyText.annotate({ description: "Schedule ID (sch_... or custom id)" }),
     },
     destructiveAnn,
     async ({ agent, scheduleId }) => {
@@ -2223,16 +2375,16 @@ function createTenantMcpServer(
 
   // ---- CamelFS Repositories ----
 
-  const repoIdParam = z.string().min(1).describe("CamelFS repository ID");
+  const repoIdParam = nonEmptyText.annotate({ description: "CamelFS repository ID" });
 
   register(
     "list_repos",
     "List repositories",
     "List the account's versioned CamelFS repositories with pagination and optional prefix filtering.",
     {
-      limit: z.number().int().min(1).max(200).optional().describe("Maximum repositories to return (default 50, max 200)"),
-      cursor: z.string().optional().describe("Pagination cursor from a previous list_repos call"),
-      prefix: z.string().optional().describe("Filter repositories whose repoId or name starts with this prefix"),
+      limit: optional(positiveIntUpTo(200)).annotate({ description: "Maximum repositories to return (default 50, max 200)" }),
+      cursor: optional(text).annotate({ description: "Pagination cursor from a previous list_repos call" }),
+      prefix: optional(text).annotate({ description: "Filter repositories whose repoId or name starts with this prefix" }),
     },
     readAnn,
     async ({ limit, cursor, prefix }) => {
@@ -2279,10 +2431,10 @@ function createTenantMcpServer(
     "List files and directories in a CamelFS repository.",
     {
       repoId: repoIdParam,
-      path: z.string().optional().describe("Optional directory path prefix"),
-      at: z.string().optional().describe("Ref or commit (default repo defaultRef)"),
-      recursive: z.boolean().optional().describe("List recursively (default true)"),
-      glob: z.string().optional().describe("Optional glob filter"),
+      path: optional(text).annotate({ description: "Optional directory path prefix" }),
+      at: optional(text).annotate({ description: "Ref or commit (default repo defaultRef)" }),
+      recursive: optional(Schema.Boolean).annotate({ description: "List recursively (default true)" }),
+      glob: optional(text).annotate({ description: "Optional glob filter" }),
     },
     readAnn,
     async ({ repoId, path, at, recursive, glob }) => {
@@ -2303,10 +2455,10 @@ function createTenantMcpServer(
     "Read a file from a CamelFS repository.",
     {
       repoId: repoIdParam,
-      path: z.string().min(1).describe("File path within the repository"),
-      at: z.string().optional().describe("Ref or commit (default repo defaultRef)"),
-      offset: z.number().int().min(0).optional(),
-      limit: z.number().int().min(1).optional(),
+      path: nonEmptyText.annotate({ description: "File path within the repository" }),
+      at: optional(text).annotate({ description: "Ref or commit (default repo defaultRef)" }),
+      offset: optional(Schema.Natural),
+      limit: optional(positiveInt),
     },
     readAnn,
     async ({ repoId, path, at, offset, limit }) => {
@@ -2327,12 +2479,12 @@ function createTenantMcpServer(
     "Write or update a file in a CamelFS repository, creating a new commit.",
     {
       repoId: repoIdParam,
-      path: z.string().min(1).describe("File path within the repository"),
-      content: z.string().optional().describe("UTF-8 text file content"),
-      base64: z.string().optional().describe("Base64-encoded binary content (alternative to content)"),
-      ref: z.string().optional().describe("Target branch ref (default repo defaultRef)"),
-      message: z.string().optional().describe("Commit message"),
-      expectedCommit: z.string().optional().describe("Optional optimistic concurrency commit hash"),
+      path: nonEmptyText.annotate({ description: "File path within the repository" }),
+      content: optional(text).annotate({ description: "UTF-8 text file content" }),
+      base64: optional(text).annotate({ description: "Base64-encoded binary content (alternative to content)" }),
+      ref: optional(text).annotate({ description: "Target branch ref (default repo defaultRef)" }),
+      message: optional(text).annotate({ description: "Commit message" }),
+      expectedCommit: optional(text).annotate({ description: "Optional optimistic concurrency commit hash" }),
     },
     destructiveAnn,
     async ({ repoId, path, content, base64, ref, message, expectedCommit }) => {
@@ -2359,10 +2511,10 @@ function createTenantMcpServer(
     "Search for a pattern across files in a CamelFS repository.",
     {
       repoId: repoIdParam,
-      pattern: z.string().min(1).describe("Search pattern"),
-      pathPrefix: z.string().optional().describe("Optional path prefix to restrict search"),
-      at: z.string().optional().describe("Ref or commit (default repo defaultRef)"),
-      maxMatches: z.number().int().min(1).max(500).optional(),
+      pattern: nonEmptyText.annotate({ description: "Search pattern" }),
+      pathPrefix: optional(text).annotate({ description: "Optional path prefix to restrict search" }),
+      at: optional(text).annotate({ description: "Ref or commit (default repo defaultRef)" }),
+      maxMatches: optional(positiveIntUpTo(500)),
     },
     readAnn,
     async ({ repoId, pattern, pathPrefix, at, maxMatches }) => {
@@ -2377,7 +2529,11 @@ function createTenantMcpServer(
     { scope: "repo:read" },
   );
 
-  return server;
+  return {
+    info: { name: "camelrun", title: "CamelRun", version: MCP_SERVER_VERSION },
+    instructions: withBaseUrl(HOSTED_MCP_INSTRUCTIONS, publicOrigin),
+    tools,
+  };
 }
 
 // ============================================================================
@@ -2503,15 +2659,16 @@ export async function servePerAgentMcp(
 
   if (request.method !== "POST") return mcpMethodNotAllowed();
 
-  const read = await readBoundedBody(request);
+  const read = await readMcpMessages(request);
   if (!read.ok) return read.response;
-  const messages = parseJsonRpcMessages(read.body);
+  const { messages } = read;
 
   const stub = getAgentStub(env, agentId);
 
   // Handle client JSON-RPC responses to server-initiated elicitation requests (`id: "input:<inputId>"`).
   const elicitationReplies = messages.filter(
-    (m) => typeof m?.id === "string" && m.id.startsWith(ELICIT_PREFIX) && m.method === undefined,
+    (m): m is RpcReply & { id: string } =>
+      !("method" in m) && typeof m.id === "string" && m.id.startsWith(ELICIT_PREFIX),
   );
   if (elicitationReplies.length > 0) {
     if (!hasScope(auth, "agent:input")) {
@@ -2542,7 +2699,7 @@ export async function servePerAgentMcp(
         pending.reply(reply, trustedResponder);
         continue;
       }
-      const inputId = (reply.id as string).slice(ELICIT_PREFIX.length);
+      const inputId = reply.id.slice(ELICIT_PREFIX.length);
       const runsWithInputs = await stub.getRunsWithPendingInputs().catch(() => [] as RunRecord[]);
       const matchingInput = runsWithInputs
         .flatMap((r) => r.inputs ?? [])
@@ -2558,10 +2715,9 @@ export async function servePerAgentMcp(
     return new Response(null, { status: 202, headers: AGENT_MCP_CORS });
   }
 
-  const initialize = messages.find((m) => m?.method === "initialize");
-  const elicitationCap = initialize?.params?.capabilities?.elicitation as
-    | { form?: unknown; url?: unknown }
-    | undefined;
+  const initialize = messages.find((m): m is RpcRequest => "method" in m && m.method === "initialize");
+  const params = decodeInitialize(initialize?.params);
+  const elicitationCap = params._tag === "Success" ? params.success.capabilities.elicitation : undefined;
   const sessionId = initialize
     ? crypto.randomUUID().replaceAll("-", "") +
       "." +
@@ -2575,42 +2731,30 @@ export async function servePerAgentMcp(
     .resolveAgent(agentId)
     .catch(() => null);
   const agentName = agentEntry?.key || idOrKey;
+  const title = agentName ? `Message ${agentName}` : "Message the agent";
 
-  const server = new McpServer({
-    name: "camelrun-agent",
-    title: agentName ? `CamelRun agent (${agentName})` : "CamelRun agent",
-    version: MCP_SERVER_VERSION,
-  });
-
-  server.registerTool(
-    "message",
+  const messageTool = mcpTool(
     {
-      title: agentName ? `Message ${agentName}` : "Message the agent",
+      name: "message",
+      title,
       description: [
         `Send a message to the agent "${agentName}" and get its reply.`,
         "It keeps one conversation with everyone who messages it, so it remembers what was said before. A reply can take minutes.",
       ].join("\n\n"),
-      inputSchema: {
-        text: z.string().min(1).describe("Your message"),
-        requestId: z
-          .string()
-          .regex(/^[A-Za-z0-9_-]{1,80}$/)
-          .optional()
-          .describe(
-            "Sending again with the same requestId is the same message: it is not sent twice, and the call returns its reply",
-          ),
-      },
       annotations: {
-        title: agentName ? `Message ${agentName}` : "Message the agent",
+        title,
         readOnlyHint: false,
         destructiveHint: false,
         openWorldHint: true,
       },
     },
-    (async (
-      { text, requestId }: { text: string; requestId?: string },
-      extra: McpExtra,
-    ): Promise<CallToolResult> => {
+    {
+      text: nonEmptyText.annotate({ description: "Your message" }),
+      requestId: optional(text.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,80}$/))).annotate({
+        description: "Sending again with the same requestId is the same message: it is not sent twice, and the call returns its reply",
+      }),
+    },
+    async ({ text, requestId }, extra) => {
       const derivedId = sessionId
         ? `mcp_${(await sha256Hex(`${sessionId}:${String(extra.requestId)}`)).slice(0, 40)}`
         : `mcp_${crypto.randomUUID().replaceAll("-", "")}`;
@@ -2624,23 +2768,26 @@ export async function servePerAgentMcp(
         stub,
         publicOrigin,
         can,
-        elicit: (id, params, ex) =>
-          server.server.transport!.send(
-            { jsonrpc: "2.0", id, method: "elicitation/create", params } as any,
-            { relatedRequestId: ex.requestId },
-          ),
         text,
         requestId: effectiveRequestId,
         extra,
       });
-    }) as any,
+    },
   );
+  const server: HostedMcpServer = {
+    info: {
+      name: "camelrun-agent",
+      title: agentName ? `CamelRun agent (${agentName})` : "CamelRun agent",
+      version: MCP_SERVER_VERSION,
+    },
+    tools: new Map([["message", messageTool]]),
+  };
 
   return handleStatelessTransport(
     request,
     server,
-    read.body,
-    messages.some((m) => m?.method === "tools/call"),
+    messages,
+    true,
     initialize && sessionId ? { "Mcp-Session-Id": sessionId } : {},
   );
 }
@@ -2653,7 +2800,6 @@ async function conversePerAgent(opts: {
   stub: RpcStub<AgentDO>;
   publicOrigin: string;
   can: { form: boolean; url: boolean };
-  elicit: (id: string, params: Record<string, unknown>, extra: McpExtra) => Promise<void>;
   text: string;
   requestId: string;
   extra: McpExtra;
@@ -2666,7 +2812,6 @@ async function conversePerAgent(opts: {
     stub,
     publicOrigin,
     can,
-    elicit,
     text,
     requestId,
     extra,
@@ -2769,7 +2914,7 @@ async function conversePerAgent(opts: {
               "Waiting for your input",
           );
           progress.send(`Asking you: ${label}`);
-          await elicit(elicitId, params, extra);
+          await extra.sendMessage({ id: elicitId, method: "elicitation/create", params });
         }
       }
 

@@ -1,12 +1,17 @@
-import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
-import { readResponseTextBounded } from "./lib/exec-output.ts";
+import * as Cause from "effect/Cause";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { FetchHttpClient, HttpBody, HttpClientRequest } from "effect/http";
+import { EgressHttpClient } from "./effect/egress.ts";
+import { EGRESS_DEADLINES, ResponseTooLargeError } from "./lib/egress.ts";
 import { fetchMcpWithRedirects, type McpCredentialsDropped } from "./lib/mcp-redirect.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { openToolHeaders } from "./lib/tool-header-seal.ts";
 import { authorizationAfter401, vaultOAuthRefOf } from "./compat/vault-oauth.ts";
 import { mcpUrlKey } from "./compat/vaults.ts";
 import { toolImageContent } from "./tool-images.ts";
-import { z } from "zod";
 import { signToolIdentity, type ToolCallIdentity } from "./tool-identity.ts";
 import { ApiError, type AgentConfig, type Env, type LlmToolSchema, type McpServerSpec } from "./types.ts";
 
@@ -18,35 +23,39 @@ type McpIdentity = {
   onCredentialsDropped?: (event: McpCredentialsDropped) => void;
 };
 
-const elicitationRequestSchema = z.object({
-  method: z.literal("elicitation/create"),
-  params: z.discriminatedUnion("mode", [
-    z.object({
-      mode: z.literal("form"),
-      message: z.string(),
-      requestedSchema: z.record(z.string(), z.unknown()),
+const unknownRecord = Schema.Record(Schema.String, Schema.Unknown);
+const httpsUrl = Schema.String.check(Schema.makeFilter((url: string) => URL.canParse(url) && new URL(url).protocol === "https:"));
+const elicitationRequestSchema = Schema.Struct({
+  method: Schema.Literal("elicitation/create"),
+  params: Schema.Union([
+    Schema.Struct({
+      mode: Schema.Literal("form"),
+      message: Schema.String,
+      requestedSchema: unknownRecord,
     }),
-    z.object({
-      mode: z.literal("url"),
-      message: z.string(),
-      url: z.url({ protocol: /^https$/ }),
-      elicitationId: z.string(),
+    Schema.Struct({
+      mode: Schema.Literal("url"),
+      message: Schema.String,
+      url: httpsUrl,
+      elicitationId: Schema.String,
     }),
   ]),
 });
-const inputRequestSchema = z.discriminatedUnion("method", [
+const inputRequestSchema = Schema.Union([
   elicitationRequestSchema,
-  z.object({ method: z.literal("agent-runtime/approval") }),
+  Schema.Struct({ method: Schema.Literal("agent-runtime/approval") }),
 ]);
+const decodeInputRequests = Schema.decodeUnknownEffect(Schema.Record(Schema.String, inputRequestSchema));
+const decodeRequestState = Schema.decodeUnknownEffect(Schema.UndefinedOr(Schema.String.check(Schema.isMaxLength(65_536))));
 
 export class McpInputRequired extends Error {
   readonly key: string;
-  readonly input: z.infer<typeof inputRequestSchema>;
+  readonly input: typeof inputRequestSchema.Type;
   readonly requestState?: string;
 
   constructor(
     key: string,
-    input: z.infer<typeof inputRequestSchema>,
+    input: typeof inputRequestSchema.Type,
     requestState?: string,
   ) {
     super("MCP tool is waiting for input");
@@ -58,99 +67,144 @@ export class McpInputRequired extends Error {
 
 export type McpInputResponse = { key: string; requestState?: string; response: { action: "accept" | "decline"; content?: unknown } };
 
-interface JsonRpcResponse {
-  jsonrpc?: string;
-  id?: string | number | null;
-  result?: Record<string, unknown>;
-  error?: { code?: number; message?: string; data?: unknown };
-}
+const rpcResponseSchema = Schema.fromJsonString(Schema.NullOr(Schema.Struct({
+  result: Schema.optionalKey(Schema.NullOr(unknownRecord)),
+  error: Schema.optionalKey(Schema.NullOr(Schema.Struct({
+    code: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+    message: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  }))),
+})));
+const decodeRpcResponse = Schema.decodeUnknownEffect(rpcResponseSchema);
+const decodeRpcFrame = Schema.decodeUnknownOption(rpcResponseSchema);
+const decodeRemoteTool = Schema.decodeUnknownOption(Schema.Struct({
+  name: Schema.String,
+  description: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  inputSchema: Schema.optionalKey(Schema.NullOr(unknownRecord)),
+}));
+const decodeToolText = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+const decoder = new TextDecoder();
 
-async function mcpRpcCall(
+const mcpRpcCall = Effect.fn("Mcp.rpcCall")(function*(
   server: McpServerSpec,
   method: string,
   params: Record<string, unknown>,
   identity: McpIdentity,
-  signal?: AbortSignal,
-): Promise<Record<string, unknown>> {
+): Effect.fn.Return<Record<string, unknown>, unknown, EgressHttpClient> {
+  const egress = yield* EgressHttpClient;
+  // Opened here, for this request only (V2-L16).
+  const opened = yield* Effect.tryPromise({
+    try: () => openToolHeaders(identity.env, identity.agent.tenantId, { kind: "mcp", name: server.name }, server.headers),
+    catch: (cause) => cause,
+  });
   const headers = new Headers({
     "Content-Type": "application/json",
     Accept: "application/json, text/event-stream",
-    // Opened here, for this request only (V2-L16).
-    ...(await openToolHeaders(identity.env, identity.agent.tenantId, { kind: "mcp", name: server.name }, server.headers) ?? {}),
+    ...opened,
   });
-  const safeUrl = assertSafeWebhookUrl(server.url, identity.env);
+  const safeUrl = yield* Effect.try({
+    try: () => assertSafeWebhookUrl(server.url, identity.env),
+    catch: (cause) => cause,
+  });
   if (server.auth) {
-    if (server.auth.type !== "runtime") throw new ApiError(400, "invalid_tool_auth", "Unsupported MCP authentication");
+    if (server.auth.type !== "runtime") {
+      return yield* Effect.fail(new ApiError(400, "invalid_tool_auth", "Unsupported MCP authentication"));
+    }
     const audience = server.audience ?? `${safeUrl.origin}${safeUrl.pathname}`;
-    headers.set("Authorization", `Bearer ${await signToolIdentity(identity.env, identity.agent, audience, identity.call)}`);
+    const token = yield* Effect.tryPromise({
+      try: () => signToolIdentity(identity.env, identity.agent, audience, identity.call),
+      catch: (cause) => cause,
+    });
+    headers.set("Authorization", `Bearer ${token}`);
   }
 
-  // Redirects are followed with every hop checked; the Authorization and custom headers stay on the server's origin.
-  // A 401 from another origin is an error there (lib/mcp-redirect.ts), so a 401 here is the configured server's own.
-  const send = () => fetchMcpWithRedirects(fetch, safeUrl.toString(), {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: 1,
-      method,
-      params,
-    }),
-    signal: withDeadline(
-      method === "tools/call" ? EGRESS_DEADLINES.mcpCallMs : EGRESS_DEADLINES.mcpDiscoveryMs,
-      signal,
-    ),
-  }, {
-    env: identity.env,
-    server,
-    network: identity.agent.network,
-    onCredentialsDropped: identity.onCredentialsDropped,
-  });
-  let res = await send();
-  // A vault `mcp_oauth` server that rejects the token: ask for a refreshed one and retry once (compat/vault-oauth.ts).
+  const deadline = method === "tools/call" ? EGRESS_DEADLINES.mcpCallMs : EGRESS_DEADLINES.mcpDiscoveryMs;
+  const maxResponseBytes = EGRESS_DEADLINES.mcpResponseBytes;
   const oauthRef = !server.auth ? vaultOAuthRefOf(server.vaultOAuth) : null;
   const urlKey = oauthRef ? mcpUrlKey(server.url) : null;
-  if (res.status === 401 && oauthRef && urlKey) {
-    await res.body?.cancel().catch(() => {});
-    headers.set("Authorization", await authorizationAfter401(identity.env, identity.agent.tenantId, oauthRef, urlKey, headers.get("Authorization") ?? undefined));
-    res = await send();
+  const body = HttpBody.raw(JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }));
+  const send = (refreshable: boolean) => {
+    let transportFailure: { cause: unknown } | undefined;
+    // Redirects are followed with every hop checked; the Authorization and custom headers stay on the server's origin.
+    // A 401 from another origin is an error there (lib/mcp-redirect.ts), so a 401 here is the configured server's own.
+    const fetchMcp: typeof fetch = async (input, init) => {
+      const response = await fetchMcpWithRedirects(fetch, input, init ?? {}, {
+        env: identity.env,
+        server,
+        network: identity.agent.network,
+        onCredentialsDropped: identity.onCredentialsDropped,
+      }).catch((cause: unknown) => {
+        transportFailure = { cause };
+        throw cause;
+      });
+      if (refreshable && response.status === 401) {
+        await response.body?.cancel().catch(() => {});
+        return new Response(null, { status: 401, headers: response.headers });
+      }
+      return response;
+    };
+    const request = HttpClientRequest.post(safeUrl.toString(), { body }).pipe(HttpClientRequest.setHeaders(headers));
+    return egress.fetchWithPolicy(request, {
+      attemptTimeoutMs: deadline,
+      totalTimeoutMs: deadline,
+      maxResponseBytes,
+    }).pipe(
+      Effect.provideService(FetchHttpClient.Fetch, fetchMcp),
+      Effect.withTracerEnabled(false),
+      Effect.mapError((error) => {
+        if (error._tag === "PayloadTooLargeError") return new ResponseTooLargeError(maxResponseBytes);
+        return error._tag === "ProviderError" && transportFailure ? transportFailure.cause : error;
+      }),
+    );
+  };
+
+  let { response, bytes } = yield* send(Boolean(oauthRef && urlKey));
+  // A vault `mcp_oauth` server that rejects the token: ask for a refreshed one and retry once (compat/vault-oauth.ts).
+  if (response.status === 401 && oauthRef && urlKey) {
+    const authorization = yield* Effect.tryPromise({
+      try: () => authorizationAfter401(identity.env, identity.agent.tenantId, oauthRef, urlKey, headers.get("Authorization") ?? undefined),
+      catch: (cause) => cause,
+    });
+    headers.set("Authorization", authorization);
+    ({ response, bytes } = yield* send(false));
   }
 
-  if (!res.ok) {
-    const errText = await readResponseTextBounded(res, EGRESS_DEADLINES.mcpResponseBytes);
-    throw new Error(`MCP server '${server.name}' HTTP ${res.status}: ${errText}`);
+  const raw = decoder.decode(bytes);
+  if (response.status < 200 || response.status >= 300) {
+    return yield* Effect.fail(new Error(`MCP server '${server.name}' HTTP ${response.status}: ${raw}`));
   }
 
-  const ct = res.headers.get("content-type") ?? "";
-  let rpc: JsonRpcResponse | null = null;
-  const raw = await readResponseTextBounded(res, EGRESS_DEADLINES.mcpResponseBytes);
-
-  if (ct.includes("text/event-stream")) {
+  let rpc: typeof rpcResponseSchema.Type = null;
+  if (response.headers["content-type"]?.includes("text/event-stream")) {
     for (const line of raw.split(/\r?\n/)) {
       if (line.startsWith("data:")) {
         const candidate = line.slice(5).trim();
         if (!candidate || candidate === "[DONE]") continue;
-        try {
-          const parsed = JSON.parse(candidate) as JsonRpcResponse;
-          if (parsed.result || parsed.error) {
-            rpc = parsed;
-          }
-        } catch {
+        const parsed = Option.getOrUndefined(decodeRpcFrame(candidate));
+        if (parsed === undefined) {
           // ignore partial frames
+          continue;
         }
+        if (parsed?.result || parsed?.error) rpc = parsed;
       }
     }
   } else {
-    rpc = JSON.parse(raw) as JsonRpcResponse;
+    rpc = yield* decodeRpcResponse(raw);
   }
 
   if (!rpc) {
-    throw new Error(`MCP server '${server.name}' returned empty JSON-RPC response`);
+    return yield* Effect.fail(new Error(`MCP server '${server.name}' returned empty JSON-RPC response`));
   }
   if (rpc.error) {
-    throw new Error(`MCP error (${rpc.error.code ?? -1}): ${rpc.error.message ?? "unknown"}`);
+    return yield* Effect.fail(new Error(`MCP error (${rpc.error.code ?? -1}): ${rpc.error.message ?? "unknown"}`));
   }
   return rpc.result ?? {};
+});
+
+async function runMcp<A>(effect: Effect.Effect<A, unknown, EgressHttpClient>, signal?: AbortSignal): Promise<A> {
+  const exit = await Effect.runPromiseExit(effect.pipe(Effect.provide(EgressHttpClient.layer)), { signal });
+  if (Exit.isSuccess(exit)) return exit.value;
+  if (signal?.aborted && Cause.hasInterruptsOnly(exit.cause)) throw signal.reason;
+  throw Cause.squash(exit.cause);
 }
 
 export interface DiscoveredMcpTool {
@@ -173,16 +227,13 @@ export async function discoverMcpTools(
   await Promise.all(
     servers.map(async (server) => {
       try {
-        const result = await mcpRpcCall(server, "tools/list", {}, { env, agent, onCredentialsDropped: opts?.onCredentialsDropped }, signal);
+        const result = await runMcp(
+          mcpRpcCall(server, "tools/list", {}, { env, agent, onCredentialsDropped: opts?.onCredentialsDropped }), signal,
+        );
         const tools = Array.isArray(result.tools) ? result.tools : [];
         for (const rawTool of tools) {
-          if (!rawTool || typeof rawTool !== "object") continue;
-          const t = rawTool as {
-            name?: string;
-            description?: string;
-            inputSchema?: Record<string, unknown>;
-          };
-          if (!t.name || (server.allowTools && !server.allowTools.includes(t.name))) continue;
+          const t = Option.getOrUndefined(decodeRemoteTool(rawTool));
+          if (!t?.name || (server.allowTools && !server.allowTools.includes(t.name))) continue;
           if (server.denyTools?.includes(t.name)) continue;
           const qualifiedName = `${server.name}__${t.name}`;
           discovered.push({
@@ -208,15 +259,14 @@ export async function discoverMcpTools(
   return discovered;
 }
 
-export async function invokeMcpTool(
+const invokeMcpToolEffect = Effect.fn("Mcp.invokeTool")(function*(
   tool: DiscoveredMcpTool,
   args: Record<string, unknown>,
   identity: McpIdentity,
-  signal?: AbortSignal,
   input?: McpInputResponse,
-): Promise<unknown> {
+): Effect.fn.Return<unknown, unknown, EgressHttpClient> {
   const call = identity.call;
-  const result = await mcpRpcCall(
+  const result = yield* mcpRpcCall(
     tool.server,
     "tools/call",
     {
@@ -231,33 +281,35 @@ export async function invokeMcpTool(
       ...(input ? { inputResponses: { [input.key]: input.response }, requestState: input.requestState } : {}),
     },
     identity,
-    signal,
   );
   if (result.resultType === "input_required") {
-    const requests = Object.entries(z.record(z.string(), inputRequestSchema).parse(result.inputRequests));
+    const requests = Object.entries(yield* decodeInputRequests(result.inputRequests));
     const entry = requests[0];
     if (!tool.server.auth || requests.length !== 1 || !entry) {
-      throw new Error(`MCP tool '${tool.remoteName}' returned an unsupported input request`);
+      return yield* Effect.fail(new Error(`MCP tool '${tool.remoteName}' returned an unsupported input request`));
     }
-    const state = z.string().max(65_536).optional().parse(result.requestState);
-    throw new McpInputRequired(entry[0], entry[1], state);
+    const state = yield* decodeRequestState(result.requestState);
+    return yield* Effect.fail(new McpInputRequired(entry[0], entry[1], state));
   }
   if (Array.isArray(result.content)) {
-    const texts = (result.content as Array<{ type?: string; text?: string }>)
-      .filter((c) => typeof c.text === "string")
-      .map((c) => c.text!);
+    const texts = result.content.flatMap((item: unknown) =>
+      item && typeof item === "object" && "text" in item && typeof item.text === "string" ? [item.text] : []);
     if (result.isError) {
-      throw new Error(texts.join("\n") || "MCP tool returned error");
+      return yield* Effect.fail(new Error(texts.join("\n") || "MCP tool returned error"));
     }
     if (toolImageContent(result)) return result;
-    if (texts.length === 1) {
-      try {
-        return JSON.parse(texts[0]!);
-      } catch {
-        return texts[0]!;
-      }
-    }
+    if (texts.length === 1) return Option.getOrElse(decodeToolText(texts[0]!), () => texts[0]!);
     if (texts.length > 1) return texts.join("\n");
   }
   return result;
+});
+
+export function invokeMcpTool(
+  tool: DiscoveredMcpTool,
+  args: Record<string, unknown>,
+  identity: McpIdentity,
+  signal?: AbortSignal,
+  input?: McpInputResponse,
+): Promise<unknown> {
+  return runMcp(invokeMcpToolEffect(tool, args, identity, input), signal);
 }

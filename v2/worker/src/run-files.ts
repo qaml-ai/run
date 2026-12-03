@@ -1,30 +1,40 @@
 import { abuseMeteredBucket } from "./abuse-storage.ts";
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import * as SchemaTransformation from "effect/SchemaTransformation";
 import { imageHeader, imageIntact } from "./lib/image-header.ts";
 import { toolImageKey, type ToolImageRef } from "./tool-images.ts";
-import { z } from "zod";
 import { fitImage } from "@earendil-works/pi-durable/images/fit";
 import type { ImageLimits, ImageProcessor } from "@earendil-works/pi-durable/tools";
 import { FILE_LIMITS } from "./lib/limits.ts";
 import { CamelFsClient, normalizeRepoPath } from "./camelfs.ts";
 import { ApiError, type Env, type RunFile, type StoredRunFile } from "./types.ts";
 
-const runFilesSchema = z.array(z.object({
-  path: z.string().transform(normalizeRepoPath).refine(
-    (path) => path.split("/").every((part) => part && part !== "." && part !== ".." && !/[\\\x00-\x1f]/.test(part)),
-  ),
-  commit: z.string().regex(/^[a-f0-9]{64}$/),
-  contentType: z.string().toLowerCase().regex(/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/),
-})).max(FILE_LIMITS.attachments);
+const RunFileSchema = Schema.Struct({
+  path: Schema.String.pipe(Schema.decodeTo(
+    Schema.String.check(Schema.makeFilter((path: string) =>
+      path.split("/").every((part) => part && part !== "." && part !== ".." && !/[\\\x00-\x1f]/.test(part)))),
+    SchemaTransformation.transform({ decode: normalizeRepoPath, encode: (path: string) => path }),
+  )),
+  commit: Schema.String.check(Schema.isPattern(/^[a-f0-9]{64}$/)),
+  contentType: Schema.String.pipe(Schema.decodeTo(
+    Schema.String.check(Schema.isPattern(/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/)),
+    SchemaTransformation.toLowerCase(),
+  )),
+});
+const decodeRunFiles = Schema.decodeUnknownOption(
+  Schema.mutable(Schema.Array(RunFileSchema)).check(Schema.isMaxLength(FILE_LIMITS.attachments)),
+);
 
 export function parseRunFiles(input: unknown): RunFile[] {
   if (input === undefined) return [];
-  const parsed = runFilesSchema.safeParse(input);
-  if (!parsed.success) {
+  const parsed = decodeRunFiles(input);
+  if (Option.isNone(parsed)) {
     throw new ApiError(400, "invalid_attachments", "Each attachment requires a workspace file path, a commit hash, and a media type");
   }
-  return parsed.data;
+  return parsed.value;
 }
 
 export function isImageAttachment(file: RunFile): boolean {
