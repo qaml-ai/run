@@ -11,7 +11,7 @@ import {
 } from "./svg-render.ts";
 import { Hono } from "hono";
 import { parseBillingLimit, readBillingView } from "./billing-activity.ts";
-import { createStripeCheckout, handleStripeWebhook } from "./billing-stripe.ts";
+import { createStripeCheckout, handleStripeWebhook, patchBilling } from "./billing-stripe.ts";
 import { cors } from "hono/cors";
 import { AgentDO, getAgentStub } from "./agent-do.ts";
 import {
@@ -745,9 +745,10 @@ app.get("/v2/billing", async (c) => {
   assertTenantScope(auth, "billing:read", { disallowOAuth: true });
   return c.json(await readBillingView(c.env, auth.tenantId, {
     limit: parseBillingLimit(c.req.query("limit")), cursor: c.req.query("cursor"),
-  }));
+  }, true));
 });
 
+app.patch("/v2/billing", c => patchBilling(c.env, c.req.raw));
 app.post("/v2/billing/checkout", async (c) => c.json(await createStripeCheckout(c.env, c.req.raw)));
 app.post("/v2/billing/stripe/webhook", async (c) => c.json(await handleStripeWebhook(c.env, c.req.raw)));
 

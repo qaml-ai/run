@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { readBillingControls } from "./billing-controls.ts";
 import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 import { ApiError, type Env } from "./types.ts";
 
@@ -132,7 +133,7 @@ export function readBillingActivity(
  * its 50 newest entries without nextCursor (unknown), and a cursor is refused, since that object would ignore it and
  * answer page one again.
  */
-export async function readBillingView(env: Env, tenantId: string, input: { limit: number; cursor?: string }) {
+export async function readBillingView(env: Env, tenantId: string, input: { limit: number; cursor?: string }, includeControls = false) {
   validateBillingLimit(input.limit);
   decodeBillingCursor(input.cursor);
   const tenant = getTenantStub(env, tenantId);
@@ -144,6 +145,7 @@ export async function readBillingView(env: Env, tenantId: string, input: { limit
     const legacy = await tenant.getBillingSummary();
     return { ...legacy, recent: legacy.recent.slice(0, input.limit) };
   });
-  const [summary, infra] = await Promise.all([page, tenant.getInfraCredit()]);
-  return { ...summary, ...(infra ? { infraCreditUsd: infra.remainingUsd } : {}) };
+  const [summary, infra, controls] = await Promise.all([page, tenant.getInfraCredit(),
+    includeControls ? readBillingControls(env, tenantId, true) : undefined]);
+  return { ...summary, ...(infra ? { infraCreditUsd: infra.remainingUsd } : {}), ...controls };
 }

@@ -28,7 +28,7 @@ async function start(t: TestContext, legacy = false) {
   return worker;
 }
 
-type Page = { recent: BillingActivityEntry[]; nextCursor: string | null; infraCreditUsd?: number };
+type Page = { monthlyCapControl?: unknown; recent: BillingActivityEntry[]; nextCursor: string | null; infraCreditUsd?: number };
 const origin = "https://billing.test";
 const cursorError = { code: "invalid_cursor", message: "cursor must be the nextCursor of a previous billing page" };
 const limitError = { code: "invalid_request", message: "limit must be an integer from 1 to 200" };
@@ -179,7 +179,9 @@ test("TenantDO pages billing activity and the real billing routes agree", { time
       const reply = JSON.parse(mcp.headers.get("content-type")?.includes("text/event-stream")
         ? raw.split("\n").find(line => line.startsWith("data: "))!.slice(6) : raw);
       assert.ok(!reply.result.isError, reply.result.content[0].text);
-      assert.deepEqual(JSON.parse(reply.result.content[0].text), page);
+      const { monthlyCapControl, ...ledgerPage } = page;
+      assert.ok(monthlyCapControl);
+      assert.deepEqual(JSON.parse(reply.result.content[0].text), ledgerPage);
       return page;
     };
     let cursor: string | undefined;

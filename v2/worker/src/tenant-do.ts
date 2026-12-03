@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { createConsoleSessionCookie } from "../../shared/console-session.ts";
 import { SCAN_LOGIN_TTL_SECONDS } from "../../shared/scan-login.ts";
+import { actorLabel, billingError, billingPatch, capConfirmation, monthlyCapControl, type BillingActor } from "./billing-controls.ts";
 import { decodeBillingCursor, readBillingActivity, validateBillingLimit } from "./billing-activity.ts";
 import { recordDailyUsage, readUsageDays, readUsageByAgent } from "./tenant-usage.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
@@ -12,7 +13,7 @@ import { deliverWebhookMessage, parseWebhookEvents, storedWebhookEvents } from "
 import { TenantAbuseControls, assertNotManuallySuspended, isSuspensionEnforced, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseSuspendResult, type AbuseUnsuspendResult, type AbuseWorkflowRef } from "./abuse-controls.ts";
 import { ABUSE_WORKFLOW_VERSION, type AbuseStopParams, type AbuseUnsuspendParams, type AbuseVmOutcome, type AbuseWorkflowRecord, type AbuseWorkflowVm } from "./abuse-workflow-record.ts";
 import { durableTask, durableTaskEngine, durableTaskId, isDurableTaskEngine } from "./lib/durable-task.ts";
-import { mintChannelId, mintTenantApiKey, openSecret, parseChannelTenantId, randomId, sealSecret, vaultSecret } from "./crypto.ts";
+import { constantTimeEqual, mintChannelId, mintTenantApiKey, openSecret, parseChannelTenantId, randomId, sealSecret, sha256Hex, vaultSecret } from "./crypto.ts";
 import { configJsonNeedsSealing, configJsonSealState, headerSealState, needsHeaderSealing, openConfigHeaders, sealConfigHeaders, sealConfigJson } from "./lib/tool-header-seal.ts";
 import { languageInput } from "./lib/language.ts";
 import { COMPAT_TIMER_RETRY_MS, COMPAT_TIMERS_PER_ALARM, compatTimerHandler } from "./lib/compat-timers.ts";
@@ -2448,6 +2449,24 @@ export class TenantDO extends DurableObject<Env> {
     });
   }
 
+  private async matchesConsoleKey(sealed: string | undefined, tokenHash: string) {
+    return !!sealed && constantTimeEqual(await sha256Hex(await openSecret(sealed, vaultSecret(this.env))), tokenHash);
+  }
+
+  async matchesOwnedConsoleKey(tokenHash: string) {
+    return this.matchesConsoleKey(this.ctx.storage.kv.get<{ sealed: string }>("console_session_key")?.sealed, tokenHash);
+  }
+
+  async isConsoleSessionToken({ tenantId, tokenHash }: { tenantId: string; tokenHash: string }) {
+    this.ensureConsoleAccountTables();
+    const rows = this.ctx.storage.sql.exec<{ sealed_console_key: string }>(
+      "SELECT sealed_console_key FROM console_accounts WHERE tenant_id=? AND sealed_console_key IS NOT NULL", tenantId);
+    for (const row of rows.toArray()) {
+      if (await this.matchesConsoleKey(row.sealed_console_key, tokenHash)) return true;
+    }
+    return getTenantStub(this.env, `__console_session_key__:${tenantId}`).matchesOwnedConsoleKey(tokenHash);
+  }
+
   async listApiKeys(): Promise<ApiKeyView[]> {
     this.requireProfile();
     const rows = this.ctx.storage.sql
@@ -2753,6 +2772,36 @@ export class TenantDO extends DurableObject<Env> {
       ...this.billingSummarySync(),
       ...readBillingActivity(this.ctx.storage.sql, { limit, before }, () => this.ensureVoiceTables()),
     };
+  }
+
+  private selfServeCap(profile: TenantProfile) {
+    return !isInternalBilling(profile, isConfiguredFirstPartyTenant(this.env, profile.id));
+  }
+
+  async getBillingControls() {
+    return { monthlyCapControl: monthlyCapControl(this.ctx.storage.sql, this.selfServeCap(this.requireProfile())) };
+  }
+
+  // V2-L24. Recheck spend and record both the limit and its actor in the same transaction.
+  async applyBillingPatch(body: unknown, actor: BillingActor) {
+    return this.ctx.storage.transactionSync(() => {
+      const { monthlyCapUsd, confirm } = billingPatch(body);
+      const profile = this.requireProfile();
+      if (!this.selfServeCap(profile)) throw billingError("cap_managed_by_camelrun");
+      const previous = profile.monthlyCapUsd;
+      if (monthlyCapUsd !== previous) {
+        const raise = monthlyCapUsd > (previous || Infinity);
+        if (raise && actor.kind !== "console") throw billingError("console_required");
+        const now = Date.now();
+        const preview = capConfirmation(this.fundingHeadroomSync(false, now), monthlyCapUsd, raise, profile.hardMonthlyCap, now);
+        if (preview && !confirm) return preview;
+
+        this.ctx.storage.sql.exec("UPDATE tenant_profile SET monthly_cap_usd=?, limits_updated_at=? WHERE id=1", monthlyCapUsd, now);
+        this.recordOpsAuditSync([{ action: "self_serve", field: "monthly_cap_usd", oldValue: previous, newValue: monthlyCapUsd }],
+          actorLabel(actor), null);
+      }
+      return { monthlyCapUsd, monthlyCapControl: monthlyCapControl(this.ctx.storage.sql, true) };
+    });
   }
 
   async getUsageDays(days = 30) {
@@ -6032,6 +6081,7 @@ export class TenantDO extends DurableObject<Env> {
       DROP INDEX IF EXISTS idx_console_accounts_email;
       CREATE INDEX IF NOT EXISTS idx_console_accounts_email_lookup
         ON console_accounts(email) WHERE email IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS idx_console_accounts_tenant ON console_accounts(tenant_id);
       CREATE INDEX IF NOT EXISTS idx_console_accounts_normalized_email ON console_accounts(lower(trim(email))) WHERE email IS NOT NULL;
       CREATE TABLE IF NOT EXISTS console_identities (
         identity_key TEXT PRIMARY KEY,
