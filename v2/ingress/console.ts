@@ -8,6 +8,13 @@
  * - Proxies `/console/v2/*` -> `/v2/*` on `env.V2` with Bearer injection and CSRF protection (`X-Agent-Runtime-Console: 1` + same-origin)
  */
 
+import * as Config from "effect/Config";
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
+import { Cookies, FetchHttpClient, HttpBody, HttpClient, HttpClientRequest, HttpClientResponse, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
 import {
   buildCookie, COOKIE_NAME, createConsoleSessionCookie, deriveSessionKey, fromBase64Url,
@@ -42,6 +49,27 @@ const SIGNUP_COOKIE = "cr_oauth_signup";
 const CONSOLE_HEADER = "x-agent-runtime-console";
 const OAUTH_STATE_TTL_SECONDS = 600;
 const GOOGLE_DEFAULT_ISSUER = "https://accounts.google.com";
+
+export const secret = (name: string) => Config.Redacted(name).pipe(
+  Config.option, Config.map(Option.getOrUndefined),
+);
+const consoleSecrets = Config.all({
+  admin: secret("ADMIN_SECRET"),
+  session: secret("CONSOLE_SESSION_SECRET"),
+  github: secret("GITHUB_CLIENT_SECRET"),
+  google: secret("GOOGLE_CLIENT_SECRET"),
+  turnstile: secret("TURNSTILE_SECRET"),
+});
+const readConsoleJson = HttpServerRequest.schemaBodyJson(Schema.Record(Schema.String, Schema.Unknown));
+
+type ConsoleResponse = HttpServerResponse.HttpServerResponse;
+
+export function jsonResponse(body: unknown, init?: ResponseInit): ConsoleResponse {
+  const headers = new Headers(init?.headers);
+  const cookies = Cookies.fromSetCookie(headers.getSetCookie());
+  headers.delete("set-cookie");
+  return HttpServerResponse.jsonUnsafe(body, { ...init, headers, cookies, contentType: "application/json" });
+}
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -82,7 +110,7 @@ async function sha256Base64Url(value: string): Promise<string> {
   return toBase64Url(new Uint8Array(digest));
 }
 
-function constantTimeEqual(a: string, b: string): boolean {
+export function constantTimeEqual(a: string, b: string): boolean {
   const ba = encoder.encode(a);
   const bb = encoder.encode(b);
   const len = Math.max(ba.length, bb.length);
@@ -91,22 +119,24 @@ function constantTimeEqual(a: string, b: string): boolean {
   return diff === 0;
 }
 
-interface OAuthSignupContext {
-  type: "oauth_signup";
-  provider: "github" | "google";
-  state: string;
-  inviteCode?: string;
+const OAuthSignupContext = Schema.Struct({
+  type: Schema.Literal("oauth_signup"),
+  provider: Schema.Literals(["github", "google"]),
+  state: Schema.String,
+  inviteCode: Schema.optionalKey(Schema.String),
   /** "Link a previous camelRun account": the signed-in tenant the proven identity's v1 accounts migrate into. */
-  link?: { tenantId: string };
-  exp: number;
-}
+  link: Schema.optionalKey(Schema.Struct({ tenantId: Schema.String })),
+  exp: Schema.Number,
+});
+type OAuthSignupContext = typeof OAuthSignupContext.Type;
+const parseOAuthSignup = Schema.decodeUnknownSync(Schema.fromJsonString(OAuthSignupContext));
 
 /** The signed-in tenant for a link start (POST only, so the same-origin check applies), or a refusal. */
-async function v1LinkStart(request: Request, env: ConsoleEnv, input: Record<string, unknown>): Promise<{ tenantId: string } | Response | null> {
+async function v1LinkStart(request: Request, sessionSecret: string | undefined, input: Record<string, unknown>): Promise<{ tenantId: string } | ConsoleResponse | null> {
   if (input.link !== "v1") return null;
   if (request.method !== "POST") return jsonError(405, "method_not_allowed", "Start account linking from the console");
   const raw = parseCookies(request.headers.get("cookie"))[COOKIE_NAME];
-  const session = raw && env.CONSOLE_SESSION_SECRET ? await openConsoleSession(raw, env.CONSOLE_SESSION_SECRET) : null;
+  const session = raw && sessionSecret ? await openConsoleSession(raw, sessionSecret) : null;
   if (!session?.tenantId) return jsonError(401, "unauthorized", "Sign in before linking a previous account");
   return { tenantId: session.tenantId };
 }
@@ -119,7 +149,7 @@ async function finishV1Link(
   clear: string[],
   link: { tenantId: string },
   identity: { provider: "github" | "google"; externalId: string; verifiedEmails: string[] },
-): Promise<Response> {
+): Promise<ConsoleResponse> {
   const raw = parseCookies(request.headers.get("cookie"))[COOKIE_NAME];
   const session = raw ? await openConsoleSession(raw, env.CONSOLE_SESSION_SECRET!) : null;
   if (session?.tenantId !== link.tenantId) return failAuthRedirect("Your session changed while linking; sign in and try again", clear, "/console/account");
@@ -141,6 +171,22 @@ async function sealOAuthSignup(context: OAuthSignupContext, secret: string): Pro
   return `v2.${toBase64Url(iv)}.${toBase64Url(new Uint8Array(cipher))}`;
 }
 
+function clearOAuthCookies(name: string, url: URL): string[] {
+  return [name, NEXT_COOKIE, SOURCE_COOKIE, SIGNUP_COOKIE].map((cookie) => buildCookie(cookie, "", url, 0, "/console/auth"));
+}
+
+async function oauthCookies(
+  name: string, value: string, url: URL, source: KeptSignupSource, context: Omit<OAuthSignupContext, "type" | "exp">,
+  secret: string, next: string | undefined,
+): Promise<string[]> {
+  const signup = await sealOAuthSignup({
+    ...context, type: "oauth_signup", exp: Date.now() + OAUTH_STATE_TTL_SECONDS * 1000,
+  }, secret);
+  const cookies: [string, string][] = [[name, value], [SOURCE_COOKIE, encodeURIComponent(JSON.stringify(source))], [SIGNUP_COOKIE, signup]];
+  if (next) cookies.push([NEXT_COOKIE, encodeURIComponent(next)]);
+  return cookies.map(([key, val]) => buildCookie(key, val, url, OAUTH_STATE_TTL_SECONDS, "/console/auth"));
+}
+
 async function openOAuthSignup(raw: string | undefined, secret: string, provider: "github" | "google", state: string): Promise<OAuthSignupContext | null> {
   if (!raw) return null;
   try {
@@ -150,7 +196,7 @@ async function openOAuthSignup(raw: string | undefined, secret: string, provider
       { name: "AES-GCM", iv: fromBase64Url(iv) as BufferSource },
       await deriveSessionKey(secret), fromBase64Url(cipher) as BufferSource,
     );
-    const context = JSON.parse(decoder.decode(plain)) as OAuthSignupContext;
+    const context = parseOAuthSignup(decoder.decode(plain));
     if (context.type !== "oauth_signup" || context.provider !== provider || context.state !== state || context.exp <= Date.now()) return null;
     return context;
   } catch {
@@ -163,22 +209,20 @@ function authContext(request: Request, url: URL) {
   return { ip: request.headers.get("cf-connecting-ip") ?? "unknown", asn: cf?.asn, hostname: url.hostname };
 }
 
-async function oauthStartInput(request: Request, url: URL): Promise<Record<string, unknown>> {
-  if (request.method === "POST") {
-    const value: unknown = await request.json().catch(() => ({}));
-    return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-  }
-  return Object.fromEntries(url.searchParams.entries());
+function readInput(request: HttpServerRequest.HttpServerRequest): Promise<Record<string, unknown>> {
+  return Effect.runPromise(readConsoleJson.pipe(
+    Effect.provideService(HttpServerRequest.HttpServerRequest, request), Effect.orElseSucceed(() => ({})),
+  ));
 }
 
-function oauthStartResponse(request: Request, location: string, cookies: string[]): Response {
+function oauthStartResponse(request: Request, location: string, cookies: string[]): ConsoleResponse {
   if (request.method === "GET") return redirectWithCookies(location, cookies);
   const headers = new Headers({ "Cache-Control": "no-store" });
   for (const cookie of cookies) headers.append("Set-Cookie", cookie);
-  return Response.json({ url: location }, { headers });
+  return jsonResponse({ url: location }, { headers });
 }
 
-function parseCookies(header: string | null): Record<string, string> {
+export function parseCookies(header: string | null): Record<string, string> {
   if (!header) return {};
   const out: Record<string, string> = {};
   for (const part of header.split(";")) {
@@ -353,7 +397,7 @@ function safeNextPath(raw: string | null | undefined): string | undefined {
   return undefined;
 }
 
-function isSameOriginMutation(request: Request, url: URL): boolean {
+export function isSameOriginMutation(request: Request, url: URL): boolean {
   if (request.headers.get(CONSOLE_HEADER) !== "1") return false;
   const origin = request.headers.get("origin");
   if (origin) return origin === url.origin;
@@ -361,20 +405,20 @@ function isSameOriginMutation(request: Request, url: URL): boolean {
   return secFetchSite === "same-origin";
 }
 
-function jsonError(status: number, code: string, message: string, extraHeaders?: Record<string, string>): Response {
-  return Response.json(
+function jsonError(status: number, code: string, message: string, extraHeaders?: Record<string, string>): ConsoleResponse {
+  return jsonResponse(
     { error: { code, message } },
     { status, headers: { "Cache-Control": "no-store", ...(extraHeaders ?? {}) } },
   );
 }
 
-function redirectWithCookies(location: string, setCookies: string[] = []): Response {
-  const headers = new Headers({ Location: location, "Cache-Control": "no-store" });
-  for (const c of setCookies) headers.append("Set-Cookie", c);
-  return new Response(null, { status: 302, headers });
+function redirectWithCookies(location: string, setCookies: string[] = []): ConsoleResponse {
+  return HttpServerResponse.redirect(location, {
+    headers: { "Cache-Control": "no-store" }, cookies: Cookies.fromSetCookie(setCookies),
+  });
 }
 
-function failAuthRedirect(message: string, setCookies: string[] = [], next?: string): Response {
+function failAuthRedirect(message: string, setCookies: string[] = [], next?: string): ConsoleResponse {
   const query = new URLSearchParams({ error: message });
   if (next) query.set("next", next);
   return redirectWithCookies(`/console/sign-in?${query}`, setCookies);
@@ -382,10 +426,35 @@ function failAuthRedirect(message: string, setCookies: string[] = [], next?: str
 
 class GitHubVerificationUnavailable extends Error {}
 
+export function fetchIdentityProvider(url: string | URL, init: {
+  method?: "GET" | "POST";
+  headers?: HeadersInit;
+  body?: string | URLSearchParams;
+  signal?: AbortSignal;
+  redirect?: RequestInit["redirect"];
+} = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  const request = HttpClientRequest.make(init.method ?? "GET")(url, {
+    headers,
+    body: init.body === undefined ? undefined : HttpBody.raw(init.body, { contentType: headers.get("content-type") ?? undefined }),
+  });
+  return Effect.runPromise(HttpClient.execute(request).pipe(
+    Effect.map((response) => Option.getOrThrow(HttpClientResponse.toWeb(response))),
+    Effect.mapError((error) => error.reason._tag === "TransportError" ? error.reason.cause ?? error : error),
+    Effect.provide(FetchHttpClient.layer),
+    Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+    Effect.provideService(FetchHttpClient.RequestInit, { redirect: init.redirect }),
+    Effect.provideService(FetchHttpClient.Fetch, (input, options) => fetch(input, {
+      ...options,
+      signal: init.signal && options?.signal ? AbortSignal.any([init.signal, options.signal]) : init.signal ?? options?.signal,
+    })),
+  ));
+}
+
 async function fetchGitHubJson<T>(url: string, headers: Record<string, string>, description: string): Promise<T> {
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const response = await fetch(url, { headers, signal: AbortSignal.timeout(10_000) });
+      const response = await fetchIdentityProvider(url, { headers, signal: AbortSignal.timeout(10_000) });
       if (response.status >= 500 || response.status === 429) throw new Error("GitHub unavailable");
       if (!response.ok) throw new Error(`GitHub could not verify your ${description}. Check your GitHub authorization and try again.`);
       return await response.json() as T;
@@ -401,7 +470,7 @@ async function discoverGoogleOidc(issuer: string): Promise<OidcDiscovery> {
   const now = Date.now();
   const cached = oidcCache.get(issuer);
   if (cached && cached.expiresAt > now) return cached.value;
-  const res = await fetch(`${issuer.replace(/\/+$/, "")}/.well-known/openid-configuration`, {
+  const res = await fetchIdentityProvider(`${issuer.replace(/\/+$/, "")}/.well-known/openid-configuration`, {
     headers: { Accept: "application/json" },
     signal: AbortSignal.timeout(10_000),
   });
@@ -471,9 +540,27 @@ interface AdminAccountResult {
   previouslyVerifiedEmails?: string[];
 }
 
+export const consoleRoute = Effect.fn("IngressConsole.handle")(function*(request: HttpServerRequest.HttpServerRequest, env: ConsoleEnv) {
+  const secrets = yield* consoleSecrets;
+  return yield* Effect.promise(() => routeConsole(request, env, secrets));
+});
+
 export async function handleConsoleRequest(request: Request, env: ConsoleEnv): Promise<Response | null> {
+  const response = await Effect.runPromise(consoleRoute(HttpServerRequest.fromWeb(request), env).pipe(
+    Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromUnknown(env, { preserveEmptyStrings: true })),
+  ));
+  return HttpServerResponse.isHttpServerResponse(response) ? HttpServerResponse.toWeb(response) : response;
+}
+
+async function routeConsole(
+  httpRequest: HttpServerRequest.HttpServerRequest, env: ConsoleEnv, secrets: Config.Success<typeof consoleSecrets>,
+): Promise<Response | ConsoleResponse | null> {
   if (!env.ASSETS) return null;
 
+  const request = httpRequest.source as Request;
+  const sessionSecret = secrets.session && Redacted.value(secrets.session);
+  const githubSecret = secrets.github && Redacted.value(secrets.github);
+  const googleSecret = secrets.google && Redacted.value(secrets.google);
   const url = new URL(request.url);
   const { pathname, search } = url;
   const rawPathname = extractRawPathname(request.url) ?? pathname;
@@ -495,13 +582,13 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
 
   if (!pathname.startsWith("/console/") && !rawPathname.startsWith("/console/")) return null;
 
-  const hasAuthBackend = Boolean(env.ADMIN_SECRET && env.CONSOLE_SESSION_SECRET);
+  const hasAuthBackend = Boolean(secrets.admin && Redacted.value(secrets.admin) && sessionSecret);
 
   // ---- 1. Console Auth endpoints (/console/auth/*) ----
 
   if (pathname === "/console/auth/methods" && request.method === "GET") {
     let signupMode: "open" | "oauth_only" | "invite" = env.SIGNUP_MODE === "oauth_only" || env.SIGNUP_MODE === "invite" ? env.SIGNUP_MODE : "open";
-    let turnstileSiteKey: string | null = env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET ? env.TURNSTILE_SITE_KEY : null;
+    let turnstileSiteKey: string | null = env.TURNSTILE_SITE_KEY && secrets.turnstile && Redacted.value(secrets.turnstile) ? env.TURNSTILE_SITE_KEY : null;
     if (hasAuthBackend) {
       try {
         const result = await callV2AdminAccount<{ signupMode?: string; turnstileSiteKey?: string | null }>(env, url.origin, "/v2/admin/console/auth-config", {});
@@ -513,10 +600,10 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         // Keep sign-in reachable while configuration is temporarily unavailable.
       }
     }
-    return Response.json(
+    return jsonResponse(
       {
-        github: Boolean(hasAuthBackend && env.GITHUB_CLIENT_ID && env.GITHUB_CLIENT_SECRET),
-        google: Boolean(hasAuthBackend && env.GOOGLE_CLIENT_ID && env.GOOGLE_CLIENT_SECRET),
+        github: Boolean(hasAuthBackend && env.GITHUB_CLIENT_ID && githubSecret),
+        google: Boolean(hasAuthBackend && env.GOOGLE_CLIENT_ID && googleSecret),
         password: hasAuthBackend,
         signup: hasAuthBackend && signupMode !== "oauth_only",
         signup_mode: signupMode,
@@ -532,12 +619,12 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     if (request.method === "POST" && !isSameOriginMutation(request, url)) {
       return jsonError(403, "forbidden", "Cross-origin console mutation rejected");
     }
-    const input = await oauthStartInput(request, url);
-    if (!hasAuthBackend || !env.GITHUB_CLIENT_ID || !env.GITHUB_CLIENT_SECRET) {
+    const input = request.method === "POST" ? await readInput(httpRequest) : Object.fromEntries(url.searchParams);
+    if (!hasAuthBackend || !env.GITHUB_CLIENT_ID || !githubSecret) {
       return failAuthRedirect("GitHub sign-in is not configured");
     }
-    const link = await v1LinkStart(request, env, input);
-    if (link instanceof Response) return link;
+    const link = await v1LinkStart(request, sessionSecret, input);
+    if (HttpServerResponse.isHttpServerResponse(link)) return link;
     const state = randomBase64Url(24);
     const authorize = new URL("/login/oauth/authorize", env.GITHUB_WEB_URL ?? "https://github.com");
     authorize.searchParams.set("client_id", env.GITHUB_CLIENT_ID);
@@ -551,30 +638,17 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       { ref: input.ref, from: input.from },
       browserRefusedMeasurement(request),
     );
-    const cookiesToSet = [
-      buildCookie(GITHUB_STATE_COOKIE, state, url, OAUTH_STATE_TTL_SECONDS, "/console/auth"),
-      buildCookie(SOURCE_COOKIE, encodeURIComponent(JSON.stringify(source)), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"),
-    ];
-    cookiesToSet.push(buildCookie(SIGNUP_COOKIE, await sealOAuthSignup({
-      type: "oauth_signup", provider: "github", state, ...(link ? { link } : {}),
+    const cookiesToSet = await oauthCookies(GITHUB_STATE_COOKIE, state, url, source, {
+      provider: "github", state, ...(link ? { link } : {}),
       inviteCode: typeof input.inviteCode === "string" ? input.inviteCode.slice(0, 512) : undefined,
-      exp: Date.now() + OAUTH_STATE_TTL_SECONDS * 1000,
-    }, env.CONSOLE_SESSION_SECRET!), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"));
-    if (next) {
-      cookiesToSet.push(buildCookie(NEXT_COOKIE, encodeURIComponent(next), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"));
-    }
+    }, sessionSecret!, next);
     return oauthStartResponse(request, authorize.href, cookiesToSet);
   }
 
   // GitHub OAuth callback
   if (pathname === "/console/auth/callback" && request.method === "GET") {
-    const clear = [
-      buildCookie(GITHUB_STATE_COOKIE, "", url, 0, "/console/auth"),
-      buildCookie(NEXT_COOKIE, "", url, 0, "/console/auth"),
-      buildCookie(SOURCE_COOKIE, "", url, 0, "/console/auth"),
-      buildCookie(SIGNUP_COOKIE, "", url, 0, "/console/auth"),
-    ];
-    if (!hasAuthBackend || !env.GITHUB_CLIENT_ID || !env.GITHUB_CLIENT_SECRET) {
+    const clear = clearOAuthCookies(GITHUB_STATE_COOKIE, url);
+    if (!hasAuthBackend || !env.GITHUB_CLIENT_ID || !githubSecret) {
       return failAuthRedirect("GitHub sign-in is not configured", clear);
     }
     const reqCookies = parseCookies(request.headers.get("cookie"));
@@ -583,7 +657,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     const code = url.searchParams.get("code") ?? "";
     const next = decodeNextCookie(reqCookies[NEXT_COOKIE]);
     const signupSource = decodeSourceCookie(reqCookies[SOURCE_COOKIE]);
-    const signupContext = await openOAuthSignup(reqCookies[SIGNUP_COOKIE], env.CONSOLE_SESSION_SECRET!, "github", state);
+    const signupContext = await openOAuthSignup(reqCookies[SIGNUP_COOKIE], sessionSecret!, "github", state);
 
     if (!state || !expected || !constantTimeEqual(state, expected)) {
       return failAuthRedirect("Sign-in expired or was tampered with; try again", clear, next);
@@ -595,12 +669,12 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     try {
       const webBase = env.GITHUB_WEB_URL ?? "https://github.com";
       const apiBase = (env.GITHUB_API_URL ?? "https://api.github.com").replace(/\/+$/, "");
-      const exchange = await fetch(new URL("/login/oauth/access_token", webBase), {
+      const exchange = await fetchIdentityProvider(new URL("/login/oauth/access_token", webBase), {
         method: "POST",
         headers: { Accept: "application/json", "Content-Type": "application/json" },
         body: JSON.stringify({
           client_id: env.GITHUB_CLIENT_ID,
-          client_secret: env.GITHUB_CLIENT_SECRET,
+          client_secret: githubSecret,
           code,
           redirect_uri: new URL("/console/auth/callback", url.origin).href,
         }),
@@ -652,7 +726,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       if (!acct.ok) throw new Error(acct.message);
 
       if (emailVerificationUnavailable && acct.data.existingByProvider && reqCookies[COOKIE_NAME]) {
-        const prior = await openConsoleSession(reqCookies[COOKIE_NAME]!, env.CONSOLE_SESSION_SECRET!);
+        const prior = await openConsoleSession(reqCookies[COOKIE_NAME]!, sessionSecret!);
         if (prior?.tenantId === acct.data.tenantId && prior.provider === "github" && prior.identityVerified === true) {
           // Keep the still-valid proof and its original expiry during the outage.
           return redirectWithCookies(next ?? "/console/", [...clear, buildCookie(COOKIE_NAME, reqCookies[COOKIE_NAME]!, url, Math.max(1, Math.floor((prior.exp - Date.now()) / 1000)), "/")]);
@@ -674,7 +748,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
           providerId: String(user.id),
           verifiedEmails: sessionVerifiedEmails,
         },
-        env.CONSOLE_SESSION_SECRET!,
+        sessionSecret!,
         url,
       );
       const nextUrl = next ? new URL(next, url.origin) : null;
@@ -695,12 +769,12 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     if (request.method === "POST" && !isSameOriginMutation(request, url)) {
       return jsonError(403, "forbidden", "Cross-origin console mutation rejected");
     }
-    const input = await oauthStartInput(request, url);
-    if (!hasAuthBackend || !env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) {
+    const input = request.method === "POST" ? await readInput(httpRequest) : Object.fromEntries(url.searchParams);
+    if (!hasAuthBackend || !env.GOOGLE_CLIENT_ID || !googleSecret) {
       return failAuthRedirect("Google sign-in is not configured");
     }
-    const link = await v1LinkStart(request, env, input);
-    if (link instanceof Response) return link;
+    const link = await v1LinkStart(request, sessionSecret, input);
+    if (HttpServerResponse.isHttpServerResponse(link)) return link;
     try {
       const issuer = env.GOOGLE_ISSUER ?? GOOGLE_DEFAULT_ISSUER;
       const oidc = await discoverGoogleOidc(issuer);
@@ -725,18 +799,10 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         { ref: input.ref, from: input.from },
         browserRefusedMeasurement(request),
       );
-      const cookiesToSet = [
-        buildCookie(GOOGLE_STATE_COOKIE, `${state}.${nonce}.${verifier}`, url, OAUTH_STATE_TTL_SECONDS, "/console/auth"),
-        buildCookie(SOURCE_COOKIE, encodeURIComponent(JSON.stringify(source)), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"),
-      ];
-      cookiesToSet.push(buildCookie(SIGNUP_COOKIE, await sealOAuthSignup({
-        type: "oauth_signup", provider: "google", state, ...(link ? { link } : {}),
+      const cookiesToSet = await oauthCookies(GOOGLE_STATE_COOKIE, `${state}.${nonce}.${verifier}`, url, source, {
+        provider: "google", state, ...(link ? { link } : {}),
         inviteCode: typeof input.inviteCode === "string" ? input.inviteCode.slice(0, 512) : undefined,
-        exp: Date.now() + OAUTH_STATE_TTL_SECONDS * 1000,
-      }, env.CONSOLE_SESSION_SECRET!), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"));
-      if (next) {
-        cookiesToSet.push(buildCookie(NEXT_COOKIE, encodeURIComponent(next), url, OAUTH_STATE_TTL_SECONDS, "/console/auth"));
-      }
+      }, sessionSecret!, next);
       return oauthStartResponse(request, authorize.href, cookiesToSet);
     } catch (caught) {
       return failAuthRedirect(caught instanceof Error ? caught.message : "Google sign-in failed");
@@ -745,13 +811,8 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
 
   // Google (Gmail) OIDC callback
   if (pathname === "/console/auth/google/callback" && request.method === "GET") {
-    const clear = [
-      buildCookie(GOOGLE_STATE_COOKIE, "", url, 0, "/console/auth"),
-      buildCookie(NEXT_COOKIE, "", url, 0, "/console/auth"),
-      buildCookie(SOURCE_COOKIE, "", url, 0, "/console/auth"),
-      buildCookie(SIGNUP_COOKIE, "", url, 0, "/console/auth"),
-    ];
-    if (!hasAuthBackend || !env.GOOGLE_CLIENT_ID || !env.GOOGLE_CLIENT_SECRET) {
+    const clear = clearOAuthCookies(GOOGLE_STATE_COOKIE, url);
+    if (!hasAuthBackend || !env.GOOGLE_CLIENT_ID || !googleSecret) {
       return failAuthRedirect("Google sign-in is not configured", clear);
     }
     const reqCookies = parseCookies(request.headers.get("cookie"));
@@ -760,7 +821,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     const code = url.searchParams.get("code") ?? "";
     const next = decodeNextCookie(reqCookies[NEXT_COOKIE]);
     const signupSource = decodeSourceCookie(reqCookies[SOURCE_COOKIE]);
-    const signupContext = await openOAuthSignup(reqCookies[SIGNUP_COOKIE], env.CONSOLE_SESSION_SECRET!, "google", state);
+    const signupContext = await openOAuthSignup(reqCookies[SIGNUP_COOKIE], sessionSecret!, "google", state);
 
     if (!state || !expected || !nonce || !verifier || !constantTimeEqual(state, expected)) {
       return failAuthRedirect("Sign-in expired or was tampered with; try again", clear, next);
@@ -772,7 +833,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     try {
       const issuer = env.GOOGLE_ISSUER ?? GOOGLE_DEFAULT_ISSUER;
       const oidc = await discoverGoogleOidc(issuer);
-      const exchange = await fetch(oidc.token_endpoint, {
+      const exchange = await fetchIdentityProvider(oidc.token_endpoint, {
         method: "POST",
         headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({
@@ -780,7 +841,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
           code,
           code_verifier: verifier,
           client_id: env.GOOGLE_CLIENT_ID,
-          client_secret: env.GOOGLE_CLIENT_SECRET,
+          client_secret: googleSecret,
           redirect_uri: new URL("/console/auth/google/callback", url.origin).href,
         }),
         signal: AbortSignal.timeout(10_000),
@@ -790,7 +851,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         throw new Error("Google did not complete sign-in; try again");
       }
 
-      const jwksRes = await fetch(oidc.jwks_uri, { signal: AbortSignal.timeout(10_000) });
+      const jwksRes = await fetchIdentityProvider(oidc.jwks_uri, { signal: AbortSignal.timeout(10_000) });
       if (!jwksRes.ok) throw new Error("Could not load Google signing keys");
       const jwks = (await jwksRes.json()) as JSONWebKeySet;
 
@@ -843,7 +904,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
           provider: "google",
           identityVerified: true,
         },
-        env.CONSOLE_SESSION_SECRET!,
+        sessionSecret!,
         url,
       );
       return redirectWithCookies(next ?? "/console/", [
@@ -863,17 +924,17 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     if (!hasAuthBackend) {
       return jsonError(503, "console_auth_unconfigured", "Console authentication is not configured on this deployment.");
     }
-    const body = (await request.json().catch(() => null)) as { email?: unknown; password?: unknown; next?: unknown; turnstileToken?: unknown } | null;
+    const body = await readInput(httpRequest);
     const acct = await callV2AdminAccount<AdminAccountResult>(env, url.origin, "/v2/admin/console/password-login", {
-      email: body?.email,
-      password: body?.password,
-      turnstileToken: body?.turnstileToken,
+      email: body.email,
+      password: body.password,
+      turnstileToken: body.turnstileToken,
       authContext: authContext(request, url),
     });
     if (!acct.ok) {
       return jsonError(acct.status === 401 ? 401 : acct.status, acct.code, acct.message);
     }
-    const next = typeof body?.next === "string" ? safeNextPath(body.next) : undefined;
+    const next = typeof body.next === "string" ? safeNextPath(body.next) : undefined;
     const sessionCookie = await createConsoleSessionCookie(
       {
         tenantId: acct.data.tenantId,
@@ -883,10 +944,10 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         name: acct.data.name,
         provider: "password",
       },
-      env.CONSOLE_SESSION_SECRET!,
+      sessionSecret!,
       url,
     );
-    return Response.json(
+    return jsonResponse(
       { ok: true, tenant: acct.data.tenantId, ...(next ? { next } : {}) },
       {
         headers: {
@@ -905,33 +966,24 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     if (!hasAuthBackend) {
       return jsonError(503, "console_auth_unconfigured", "Console authentication is not configured on this deployment.");
     }
-    const body = (await request.json().catch(() => null)) as {
-      email?: unknown;
-      password?: unknown;
-      name?: unknown;
-      next?: unknown;
-      ref?: unknown;
-      from?: unknown;
-      turnstileToken?: unknown;
-      inviteCode?: unknown;
-    } | null;
+    const body = await readInput(httpRequest);
     const signupSource = parseSignupSource(
-      { ref: body?.ref, from: body?.from },
+      { ref: body.ref, from: body.from },
       browserRefusedMeasurement(request),
     );
     const acct = await callV2AdminAccount<AdminAccountResult>(env, url.origin, "/v2/admin/console/password-signup", {
-      email: body?.email,
-      password: body?.password,
-      name: body?.name,
+      email: body.email,
+      password: body.password,
+      name: body.name,
       signupSource,
-      turnstileToken: body?.turnstileToken,
-      inviteCode: body?.inviteCode,
+      turnstileToken: body.turnstileToken,
+      inviteCode: body.inviteCode,
       authContext: authContext(request, url),
     });
     if (!acct.ok) {
       return jsonError(acct.status, acct.code, acct.message);
     }
-    const next = typeof body?.next === "string" ? safeNextPath(body.next) : undefined;
+    const next = typeof body.next === "string" ? safeNextPath(body.next) : undefined;
     const sessionCookie = await createConsoleSessionCookie(
       {
         tenantId: acct.data.tenantId,
@@ -941,10 +993,10 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
         name: acct.data.name,
         provider: "password",
       },
-      env.CONSOLE_SESSION_SECRET!,
+      sessionSecret!,
       url,
     );
-    return Response.json(
+    return jsonResponse(
       { ok: true, tenant: acct.data.tenantId, ...(next ? { next } : {}) },
       {
         status: 201,
@@ -963,7 +1015,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     }
     const headers = new Headers({ "Cache-Control": "no-store" });
     for (const c of clearSessionCookies(url)) headers.append("Set-Cookie", c);
-    return Response.json({ ok: true }, { headers });
+    return jsonResponse({ ok: true }, { headers });
   }
 
   // ---- 2. Authenticated v2 API proxy (/console/v2/* -> env.V2 /v2/*) ----
@@ -981,8 +1033,8 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     let session: SessionPayload | null = null;
     let bearerToken: string | null = null;
     const rawCookie = parseCookies(request.headers.get("cookie"))[COOKIE_NAME];
-    if (rawCookie && env.CONSOLE_SESSION_SECRET) {
-      session = await openConsoleSession(rawCookie, env.CONSOLE_SESSION_SECRET);
+    if (rawCookie && sessionSecret) {
+      session = await openConsoleSession(rawCookie, sessionSecret);
       if (session) bearerToken = session.apiKey;
     }
     if (!bearerToken) {
@@ -995,7 +1047,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
       if (rawCookie) {
         for (const c of clearSessionCookies(url)) headers.append("Set-Cookie", c);
       }
-      return Response.json({ error: { code: "unauthorized", message: "Not signed in" } }, { status: 401, headers });
+      return jsonResponse({ error: { code: "unauthorized", message: "Not signed in" } }, { status: 401, headers });
     }
 
     const rawTargetPath =
@@ -1032,7 +1084,7 @@ export async function handleConsoleRequest(request: Request, env: ConsoleEnv): P
     if (targetPath === "/v2/me" && request.method === "GET" && upstream.ok && session) {
       const me = (await upstream.json().catch(() => null)) as Record<string, unknown> | null;
       if (me && typeof me === "object") {
-        return Response.json(
+        return jsonResponse(
           {
             ...me,
             ...(session.email ? { email: session.email } : {}),
