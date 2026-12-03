@@ -1,4 +1,4 @@
-import { CAP_AT_SPEND_EPSILON_USD, CAP_CONFIRM_DAYS, fmtUsd, nextMonthStartUtc } from "./funding-guard.ts";
+import { fmtUsd, nextMonthStartUtc } from "./funding-guard.ts";
 import { ApiError } from "./types.ts";
 
 const minUsd = 1;
@@ -35,52 +35,29 @@ export function billingPatch(value: unknown) {
   return { monthlyCapUsd, confirm };
 }
 
-type CapAudit = { at: number; actor: string; action: string };
-function lastChange(row?: CapAudit) {
-  if (!row) return null;
-  const { at, actor, action } = row;
-  if (action === "self_serve") {
-    if (actor === "console") return { at, by: "console" as const };
-    if (actor.startsWith("api_key:")) return { at, by: "api_key" as const, keyPrefix: actor.slice("api_key:".length) };
-  }
-  return { at, by: "support" as const };
+export function monthlyCapControl(selfServe: boolean) {
+  return { selfServe, minUsd, maxUsd };
 }
 
-export const latestCapChangeSql = "SELECT at, actor, action FROM ops_audit WHERE field='monthly_cap_usd' ORDER BY id DESC LIMIT 1";
+export function capConfirmation(fromUsd: number, toUsd: number, monthSpendUsd: number, now: number) {
+  // Setting a finite cap on an unlimited account lowers it.
+  const raise = fromUsd > 0 && toUsd > fromUsd;
+  const capMicros = toUsd * 1_000_000;
+  const spendMicros = Math.round(monthSpendUsd * 1_000_000);
+  const blocksNow = capMicros <= spendMicros;
+  if (!raise && !blocksNow) return;
 
-export function monthlyCapControl(sql: SqlStorage, selfServe: boolean) {
-  const audit = sql.exec<CapAudit>(latestCapChangeSql).toArray()[0];
-  return { selfServe, minUsd, maxUsd, lastChange: lastChange(audit) };
-}
-
-export function capConfirmation(
-  fromUsd: number, toUsd: number, raise: boolean, spend: { monthSpendUsd: number; trailingDailyUsd: number }, now: number,
-) {
-  const { monthSpendUsd } = spend;
-  const roomUsd = Number(Math.max(0, toUsd - monthSpendUsd).toFixed(8));
-  const blocksNow = monthSpendUsd >= toUsd;
-  const trailingDailyUsd = Number(Math.max(0, spend.trailingDailyUsd).toFixed(6));
+  const roomUsd = Math.max(0, capMicros - spendMicros) / 1_000_000;
   const date = nextMonthStartUtc(now);
-  const daysToCap = blocksNow ? 0 : spend.trailingDailyUsd > 0 ? roomUsd / spend.trailingDailyUsd : Infinity;
-  const beforeReset = daysToCap < (Date.parse(date) - now) / 86_400_000;
-  const blocksInDays = beforeReset ? Number(daysToCap.toFixed(2)) : null;
-  const blocksSoon = blocksInDays !== null && blocksInDays < CAP_CONFIRM_DAYS;
   const parts: string[] = [];
   if (raise) parts.push(`A ${fmtUsd(toUsd)} monthly cap lets your agents spend ${fmtUsd(roomUsd)} more this month.`);
   if (blocksNow) {
     parts.push(`You've spent ${fmtUsd(monthSpendUsd)} this month, so a ${fmtUsd(toUsd)} monthly cap stops new runs on included models now, until 00:00 UTC on ${date}.`);
-  } else if (roomUsd < CAP_AT_SPEND_EPSILON_USD) {
-    parts.push(`A ${fmtUsd(toUsd)} monthly cap leaves less than a cent to spend this month.`);
-  } else if (blocksSoon) {
-    const hours = Math.round(24 * daysToCap);
-    const when = hours < 1 ? "in less than an hour" : hours === 1 ? "in about an hour" : `in about ${hours} hours`;
-    parts.push(`At your recent rate of ${fmtUsd(trailingDailyUsd)} a day, a ${fmtUsd(toUsd)} monthly cap is reached ${when}. New runs on included models then stop until 00:00 UTC on ${date}.`);
   }
-  if (!parts.length) return;
   const message = parts.join(" ");
   return {
     error: { code: "confirmation_required", message: `${message} Send confirm: true to apply it.` },
     effect: { message, monthlyCap: { fromUsd, toUsd, direction: raise ? "raise" : "lower",
-      roomUsd, monthSpendUsd, blocksNow, blocksInDays, trailingDailyUsd, resetsAt: new Date(date).toISOString() } },
+      roomUsd, monthSpendUsd, blocksNow, resetsAt: new Date(date).toISOString() } },
   };
 }

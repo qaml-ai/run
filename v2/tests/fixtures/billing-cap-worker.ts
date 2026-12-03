@@ -1,15 +1,13 @@
 import assert from "node:assert/strict";
 import { DurableObject } from "cloudflare:workers";
 import app, { TenantDO as BaseTenantDO } from "../../worker/src/index.ts";
-import { latestCapChangeSql } from "../../worker/src/billing-controls.ts";
 import { mintTenantApiKey, sha256Hex } from "../../worker/src/crypto.ts";
 import type { Env } from "../../worker/src/types.ts";
 export { SignupGuardDO } from "../../worker/src/index.ts";
 
-// Keep the previous seven days and the current month reproducible, including the next UTC reset.
+// Fix the billing month and its next UTC reset.
 Date.now = () => Date.UTC(2026, 11, 2, 12);
 type FixtureEnv = Env & { BILLING_CASE: BillingCase; LEGACY: DurableObjectNamespace; READ_ONLY: DurableObjectNamespace };
-type Alert = { eventType: string; tenantId: string; payload: Record<string, string | number> };
 type Reply = { status: number; body: Record<string, any> };
 
 function withTenant(env: FixtureEnv, id: string, replacement: unknown): Env {
@@ -19,14 +17,6 @@ function withTenant(env: FixtureEnv, id: string, replacement: unknown): Env {
 }
 
 export class TenantDO extends BaseTenantDO {
-  private readonly alerts: Alert[];
-  constructor(ctx: DurableObjectState, env: FixtureEnv) {
-    const alerts: Alert[] = [];
-    super(ctx, { ...env, OPS_ABUSE_ALERT_TENANT_ID: "ops",
-      EVENTS_QUEUE: { send: async (message: Alert) => { alerts.push(message); } } as unknown as Env["EVENTS_QUEUE"] });
-    this.alerts = alerts;
-  }
-  opsAlerts() { return this.alerts; }
   setTime(now: number) { Date.now = () => now; }
   capWrites() {
     return this.ctx.storage.sql.exec<{ writes: number; updatedAt: number | null }>(
@@ -47,9 +37,6 @@ export class TenantDO extends BaseTenantDO {
   hasSchemaObject(name: string) {
     return this.ctx.storage.sql.exec("SELECT 1 FROM sqlite_master WHERE name=?", name).toArray().length > 0;
   }
-  capAuditPlan() {
-    return this.ctx.storage.sql.exec<{ detail: string }>(`EXPLAIN QUERY PLAN ${latestCapChangeSql}`).toArray().map(row => row.detail);
-  }
   restrictKey(id: string) { this.ctx.storage.sql.exec(`UPDATE api_keys SET scopes_json='["billing:read"]' WHERE id=?`, id); }
   storeNegativeCap() { this.ctx.storage.sql.exec("UPDATE tenant_profile SET monthly_cap_usd=-1 WHERE id=1"); }
   addUsage(day: string, usd: number) {
@@ -65,6 +52,7 @@ export class LegacyTenantDO extends DurableObject {
 
 export class ReadOnlyTenantDO extends LegacyTenantDO {
   getBillingPage() { return { recent: [{ id: "paged" }], nextCursor: null }; }
+  getBillingControls() { throw new Error("fixture controls unavailable"); }
 }
 
 function expect(reply: Reply, status: number) {
@@ -103,14 +91,17 @@ function fixture(env: FixtureEnv, ctx: ExecutionContext) {
 
 type Fixture = ReturnType<typeof fixture>;
 const unavailable = "Billing settings aren't available on this account yet. Try again later today.";
-const initialControl = { selfServe: true, minUsd: 1, maxUsd: 10000, lastChange: null };
+const initialControl = { selfServe: true, minUsd: 1, maxUsd: 10000 };
 
 const cases = {
-  async permissions({ env, account }: Fixture) {
+  async permissions({ env, account, routeRaw }: Fixture) {
     const a = await account();
     const raise = { monthlyCapUsd: 2000, confirm: true };
     const readOnly = await a.mint("reader", ["billing:read"]);
     error(await a.patch({ monthlyCapUsd: 90 }, readOnly.token), 403, "forbidden");
+    const oversized = " ".repeat(16 * 1024 + 1);
+    error(await routeRaw("billing", "PATCH", "", oversized), 401, "unauthorized");
+    error(await routeRaw("billing", "PATCH", readOnly.token, oversized), 403, "forbidden");
     const oauth = "aro_" + crypto.randomUUID();
     const grant = { grantId: "cap", tenantId: a.id, scope: "billing:write", usedAt: Date.now() };
     const records = new Map<string, unknown>([
@@ -151,69 +142,44 @@ const cases = {
     await a.stub.addUsage("2026-11-30", 67.20);
     await a.stub.addUsage("2026-12-02", 47.83);
     const key = (await a.mint("funding")).token;
-    const preview = async (cap: number, message: string, blocksNow: boolean, blocksInDays: number | null, token: string) => {
-      const body = error(await a.patch({ monthlyCapUsd: cap, confirm: false }, token), 409, "confirmation_required",
+    const preview = async (cap: number, message: string, blocksNow: boolean) => {
+      const body = error(await a.patch({ monthlyCapUsd: cap, confirm: false }, key), 409, "confirmation_required",
         message + " Send confirm: true to apply it.");
       assert.deepEqual(body.effect, { message, monthlyCap: { fromUsd: 1000, toUsd: cap, direction: cap > 1000 ? "raise" : "lower",
-        roomUsd: Math.max(0, cap * 100 - 4783) / 100, monthSpendUsd: 47.83, blocksNow, blocksInDays, trailingDailyUsd: 9.6,
+        roomUsd: Math.max(0, cap * 100 - 4783) / 100, monthSpendUsd: 47.83, blocksNow,
         resetsAt: "2027-01-01T00:00:00.000Z" } });
     };
-    await preview(2000, "A $2,000.00 monthly cap lets your agents spend $1,952.17 more this month.", false, null, key);
-    await preview(20, "You've spent $47.83 this month, so a $20.00 monthly cap stops new runs on included models now, until 00:00 UTC on 2027-01-01.", true, 0, key);
-    await preview(50, "At your recent rate of $9.60 a day, a $50.00 monthly cap is reached in about 5 hours. New runs on included models then stop until 00:00 UTC on 2027-01-01.", false, 0.23, key);
+    await preview(2000, "A $2,000.00 monthly cap lets your agents spend $1,952.17 more this month.", false);
+    await preview(20, "You've spent $47.83 this month, so a $20.00 monthly cap stops new runs on included models now, until 00:00 UTC on 2027-01-01.", true);
     assert.equal((await a.get()).monthlyCapUsd, 1000);
     assert.deepEqual(await a.stub.listOpsAudit(), []);
-    // Spend can change after a preview. Reevaluate the same request against the latest usage.
+    expect(await a.patch({ monthlyCapUsd: 51 }, key), 200);
     await a.stub.addUsage("2026-12-01", 2.17);
     const atSpend = error(await a.patch({ monthlyCapUsd: 50 }, key), 409, "confirmation_required");
     assert.equal(atSpend.effect.monthlyCap.monthSpendUsd, 50);
     assert.equal(atSpend.effect.monthlyCap.blocksNow, true);
-    assert.equal(atSpend.effect.monthlyCap.blocksInDays, 0);
-    expect(await a.patch({ monthlyCapUsd: 100 }, key), 200);
     expect(await a.patch({ monthlyCapUsd: 20, confirm: true }, key), 200);
     assert.equal((await a.get()).monthlyCapUsd, 20);
 
-    const edge = await account();
-    await edge.stub.addUsage("2026-11-30", 70); // $10/day
-    await edge.stub.addUsage("2026-12-02", 0.04);
-    expect(await edge.patch({ monthlyCapUsd: 10 }), 200); // Ops rounds 0.996 days to one.
     const near = await account();
-    await near.stub.addUsage("2026-12-02", 0.99000001);
-    const almost = error(await near.patch({ monthlyCapUsd: 1 }), 409, "confirmation_required");
-    assert.equal(almost.effect.message, "A $1.00 monthly cap leaves less than a cent to spend this month.");
-    assert.equal(almost.effect.monthlyCap.blocksNow, false);
-    assert.equal(almost.effect.monthlyCap.blocksInDays, null);
-    await near.stub.addUsage("2026-12-01", 0.00999998);
-    const fraction = error(await near.patch({ monthlyCapUsd: 1 }), 409, "confirmation_required");
-    assert.equal(fraction.effect.monthlyCap.blocksNow, false);
-    assert.ok(fraction.effect.monthlyCap.roomUsd > 0);
-    const cent = await account();
-    await cent.stub.addUsage("2026-12-02", 9.99);
-    expect(await cent.patch({ monthlyCapUsd: 10 }), 200);
-    const over = await account();
-    await over.stub.addUsage("2026-12-02", 9.989);
-    expect(await over.patch({ monthlyCapUsd: 10 }), 200);
+    await near.stub.addUsage("2026-12-01", 0.999999);
+    expect(await near.patch({ monthlyCapUsd: 1 }), 200);
+    expect(await near.patch({ monthlyCapUsd: 2, confirm: true }), 200);
+    await near.stub.addUsage("2026-12-02", 0.0000009); // Total rounds to the cap in micro-dollars.
+    const rounded = error(await near.patch({ monthlyCapUsd: 1 }), 409, "confirmation_required");
+    assert.equal(rounded.effect.monthlyCap.blocksNow, true);
+    assert.equal(rounded.effect.monthlyCap.roomUsd, 0);
   },
 
   async reset({ account }: Fixture) {
     const a = await account();
     await a.stub.setTime(Date.UTC(2026, 11, 31, 23, 59));
-    await a.stub.addUsage("2026-12-30", 315); // $45/day, or $0.03125 in the minute left.
-    await a.stub.addUsage("2026-12-31", 0.96875);
-    expect(await a.patch({ monthlyCapUsd: 317 }), 200); // Crosses after reset.
-    expect(await a.patch({ monthlyCapUsd: 316 }), 200); // Crosses exactly at reset.
-    const raise = error(await a.patch({ monthlyCapUsd: 317 }), 409, "confirmation_required");
-    assert.equal(raise.effect.message, "A $317.00 monthly cap lets your agents spend $1.03 more this month.");
-    assert.equal(raise.effect.monthlyCap.blocksInDays, null);
-    expect(await a.patch({ monthlyCapUsd: 315, confirm: true }), 200);
-    const atReset = error(await a.patch({ monthlyCapUsd: 316 }), 409, "confirmation_required");
-    assert.equal(atReset.effect.monthlyCap.blocksInDays, null);
-    await a.stub.addUsage("2026-12-01", 0.015625);
-    await a.stub.updateTenantLimits({ monthlyCapUsd: 400 });
-    const lower = error(await a.patch({ monthlyCapUsd: 316 }), 409, "confirmation_required");
-    assert.equal(lower.effect.monthlyCap.blocksNow, false);
-    assert.equal(lower.effect.monthlyCap.blocksInDays, 0); // Positive time before reset, rounded to hundredths.
-    assert.match(lower.effect.message, /in less than an hour\. New runs on included models then stop until 00:00 UTC on 2027-01-01/);
+    await a.stub.addUsage("2026-12-31", 6);
+    const lower = { monthlyCapUsd: 6 };
+    const preview = error(await a.patch(lower), 409, "confirmation_required");
+    assert.equal(preview.effect.monthlyCap.resetsAt, "2027-01-01T00:00:00.000Z");
+    await a.stub.setTime(Date.UTC(2027, 0, 1));
+    expect(await a.patch(lower), 200);
   },
 
   async validation({ account, mixed, routeRaw }: Fixture) {
@@ -271,9 +237,7 @@ const cases = {
     await a.stub.addCredits({ refId: "grant:cap", amountUsd: 3, kind: "grant" });
     const page = await a.stub.getBillingPage({ limit: 50 });
     const infra = await a.stub.getInfraCredit();
-    assert.equal(await a.stub.hasSchemaObject("idx_ops_audit_monthly_cap"), true);
     assert.deepEqual(await a.get(), { ...page, ...(infra && { infraCreditUsd: infra.remainingUsd }), monthlyCapControl: initialControl });
-    assert.match((await a.stub.capAuditPlan()).join("\n"), /USING INDEX idx_ops_audit_monthly_cap/);
 
     const api = await a.mint("integration");
     for (const [from, to] of [[1000, 1200], [1200, 80]]) {
@@ -281,38 +245,28 @@ const cases = {
       if (to > from) {
         const preview = error(await a.patch({ monthlyCapUsd: to }, api.token), 409, "confirmation_required");
         assert.equal(preview.effect.monthlyCap.direction, "raise");
-        assert.deepEqual(await a.stub.opsAlerts(), []);
       }
       const saved = expect(await a.patch({ monthlyCapUsd: to, confirm: true }, api.token), 200);
       const [row, ...earlier] = await a.stub.listOpsAudit();
       assert.deepEqual(earlier, auditBefore);
       assert.deepEqual(row, { id: row.id, at: row.at, action: "self_serve", field: "monthly_cap_usd", actor: `api_key:${api.prefix}`,
         oldValue: String(from), newValue: String(to), reason: null });
-      const control = { ...initialControl, lastChange: { at: row.at, by: "api_key", keyPrefix: api.prefix } };
-      assert.deepEqual(saved, { monthlyCapUsd: to, monthlyCapControl: control });
-      assert.deepEqual((await a.get()).monthlyCapControl, control);
+      assert.deepEqual(saved, { monthlyCapUsd: to, monthlyCapControl: initialControl });
+      assert.deepEqual((await a.get()).monthlyCapControl, initialControl);
       const writes = await a.stub.capWrites();
       assert.equal(writes.updatedAt, Date.now());
       assert.deepEqual(expect(await a.patch({ monthlyCapUsd: to }, api.token), 200), saved);
       assert.deepEqual(await a.stub.capWrites(), writes);
       assert.deepEqual(await a.stub.listOpsAudit(), [row, ...earlier]);
     }
-    const alerts = await a.stub.opsAlerts();
-    assert.equal(alerts.length, 1);
-    const [alert] = alerts;
-    assert.equal(alert.eventType, "ops.monthly_cap_raised");
-    assert.equal(alert.tenantId, "ops");
-    assert.deepEqual(alert.payload, { tenantId: a.id, fromUsd: 1000, toUsd: 1200, keyPrefix: api.prefix });
     await a.stub.updateTenantLimits({ monthlyCapUsd: 75, audit: { actor: "console", reason: "support request" } });
     const [operator] = await a.stub.listOpsAudit();
     assert.equal(operator.action, "update_limits");
     const before = await a.get();
-    assert.deepEqual(before.monthlyCapControl.lastChange, { at: operator.at, by: "support" });
 
     const rows = await a.stub.listOpsAudit();
     await a.stub.failNextSql("INSERT INTO ops_audit");
     error(await a.patch({ monthlyCapUsd: 100, confirm: true }, api.token), 500, "internal_error");
-    assert.deepEqual(await a.stub.opsAlerts(), alerts);
     assert.deepEqual(await a.get(), before);
     assert.deepEqual(await a.stub.listOpsAudit(), rows);
     const lower = () => a.patch({ monthlyCapUsd: 60 }, api.token);
@@ -347,13 +301,10 @@ const cases = {
 
     await a.stub.addCredits({ refId: "grant:first", amountUsd: 1, kind: "grant" });
     await a.stub.addCredits({ refId: "grant:second", amountUsd: 2, kind: "grant" });
-    const { monthlyCapControl, ...page } = await a.get();
-    assert.deepEqual(monthlyCapControl, initialControl);
+    assert.deepEqual((await a.get()).monthlyCapControl, initialControl);
     await a.stub.failNextSql("ORDER BY rowid DESC LIMIT");
     error(await route("billing?limit=1", "GET", a.token), 500, "internal_error", "fixture SQL failure");
 
-    await a.stub.failNextSql(latestCapChangeSql);
-    assert.deepEqual(expect(await route("billing", "GET", a.token), 200), page);
     assert.deepEqual(await a.stub.listOpsAudit(), []);
   },
 };

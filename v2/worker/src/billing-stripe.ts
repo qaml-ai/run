@@ -1,27 +1,6 @@
 import { authenticateRequest, assertTenantScope } from "./auth.ts";
-import { billingError, billingPatch } from "./billing-controls.ts";
-import { isMissingRpcMethod } from "./tenant-rpc.ts";
 import { getTenantStub } from "./tenant-do.ts";
 import { ApiError, type Env } from "./types.ts";
-
-export async function patchBilling(env: Env, request: Request, raw: string) {
-  // Authenticate first (401/403 before any 400), then validate before any RPC.
-  const auth = await authenticateRequest(env, request);
-  assertTenantScope(auth, "billing:write", { disallowOAuth: true });
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    throw new ApiError(400, "invalid_request", "Expected a JSON object.");
-  }
-  const body = billingPatch(parsed);
-  const tenant = getTenantStub(env, auth.tenantId);
-  const result = await tenant.applyBillingPatch(body, auth.keyId ?? "").catch(error => {
-    if (isMissingRpcMethod(error, "applyBillingPatch")) throw billingError("billing_settings_unavailable");
-    throw error;
-  });
-  return Response.json(result, { status: "effect" in result ? 409 : 200 });
-}
 
 const PURPOSE = "agent-runtime-credit";
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
