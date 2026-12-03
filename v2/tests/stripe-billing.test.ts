@@ -10,6 +10,7 @@ test("Stripe checkout and signed webhook settle through TenantDO", { timeout: 90
   const refunds = new Map<string, ObjectData[]>();
   const disputes = new Map<string, ObjectData>();
   const deniedIntents = new Set<string>();
+  let onPaidLookup: (() => Promise<void>) | undefined;
   const requests: Array<{ method: string; path: string; params: URLSearchParams; idempotencyKey?: string }> = [];
   let failNextCheckout = false;
   const { worker, tenant, signature, deliver } = await startStripeBilling(t, async req => {
@@ -36,6 +37,7 @@ test("Stripe checkout and signed webhook settle through TenantDO", { timeout: 90
         const charge = data.latest_charge;
         data = { ...data, latest_charge: { id: charge, payment_intent: data.id,
           refunds: { data: refunds.get(charge) ?? [], has_more: false }, dispute: disputes.get(charge) ?? null } };
+        await onPaidLookup?.();
       }
     } else if (url.pathname === "/v1/refunds") {
       const items = refunds.get(url.searchParams.get("charge") ?? "") ?? [];
@@ -65,6 +67,15 @@ test("Stripe checkout and signed webhook settle through TenantDO", { timeout: 90
     return charge;
   };
   const ok = async (response: Awaited<ReturnType<typeof worker.fetch>>) => assert.equal(response.status, 200, await response.clone().text());
+  const loss = (intent: ObjectData, amount = 1055) => ({
+    id: "dp_review", status: "lost", payment_intent: intent.id, currency: "usd", amount,
+  });
+  const pausePaidLookup = () => {
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    onPaidLookup = () => { started.resolve(); return release.promise; };
+    return { started: started.promise, finish() { onPaidLookup = undefined; release.resolve(); } };
+  };
 
   await t.test("valid, rotated, invalid and stale signatures; unknown events are no-ops", async () => {
     await ok(await post("future.unknown", {}));
@@ -300,13 +311,14 @@ test("Stripe checkout and signed webhook settle through TenantDO", { timeout: 90
       const dispute = { id: "dp_restore", status: "lost", amount: 1055, payment_intent: intent.id, currency: "usd" };
       await ok(await post("charge.dispute.closed", dispute));
       assert.equal((await account.billing()).balanceUsd, 0);
-      if (event === "charge.dispute.closed") dispute.status = "won";
       if (event === "charge.dispute.closed") {
+        dispute.status = "won";
         await account.failNext("receipt");
         assert.equal((await post(event, dispute)).status, 503);
       }
-      await ok(await post(event, dispute));
-      await ok(await post(event, dispute));
+      const restored = { ...dispute, balance_transactions: [{ amount: 1055, currency: "usd" }] };
+      await ok(await post(event, restored));
+      await ok(await post(event, restored));
       await ok(await post("charge.dispute.closed", { ...dispute, status: "won" }));
       const { balanceUsd, recent } = await account.billing();
       assert.equal(balanceUsd, 8);
@@ -333,12 +345,114 @@ test("Stripe checkout and signed webhook settle through TenantDO", { timeout: 90
     await ok(await post("payment_intent.succeeded", intent));
     const dispute = { id: "dp_reinstated", status: "lost", payment_intent: intent.id, amount: 1055, currency: "usd" };
     await ok(await post("charge.dispute.closed", dispute));
-    await ok(await post("charge.dispute.funds_reinstated", dispute));
+    await ok(await post("charge.dispute.funds_reinstated", { ...dispute, status: "won" }));
     assert.equal((await account.billing()).balanceUsd, 10);
     const charge = chargeFor(intent, [{ id: "re_afterrestore", amount: 1055 }]);
     await ok(await post("charge.refunded", charge));
     await ok(await post("charge.dispute.closed", dispute));
     assert.equal((await account.billing()).balanceUsd, 0);
+  });
+
+  await t.test("a still-lost dispute returns only reinstated principal after overlapping refunds", async () => {
+    const account = await tenant();
+    const intent = paid(account.tenantId);
+    const dispute = loss(intent);
+    await ok(await post("payment_intent.succeeded", intent));
+    await ok(await post("charge.refunded", chargeFor(intent, [{ id: "re_partial", amount: 211 }])));
+    await ok(await post("charge.dispute.closed", dispute));
+    const reinstate = (cents: number) => post("charge.dispute.funds_reinstated", { ...dispute, balance_transactions: [
+      { amount: -1055, currency: "usd" }, { amount: cents, currency: "usd", net: cents + 1500 },
+    ] });
+    for (const [cents, balance] of [[211, 0], [422, 2], [422, 2], [211, 2]]) {
+      await ok(await reinstate(cents));
+      assert.equal((await account.billing()).balanceUsd, balance);
+    }
+    await ok(await post("charge.dispute.closed", { ...dispute, status: "won" }));
+    await ok(await reinstate(211));
+    assert.equal((await account.billing()).balanceUsd, 8);
+  });
+
+  await t.test("a refund capped by a lost dispute remains effective after the win", async () => {
+    const account = await tenant();
+    const intent = paid(account.tenantId);
+    const dispute = loss(intent);
+    await ok(await post("payment_intent.succeeded", intent));
+    await ok(await post("charge.dispute.closed", dispute));
+    const charge = chargeFor(intent, [{ id: "re_capped", amount: 1055 }]);
+    for (let delivery = 0; delivery < 2; delivery++) {
+      await ok(await post("charge.refunded", charge));
+      await ok(await post("charge.dispute.closed", { ...dispute, status: "won" }));
+      assert.equal((await account.billing()).balanceUsd, 0);
+    }
+  });
+
+  await t.test("a rolled-back TenantDO can refund a restored purchase", async () => {
+    const account = await tenant();
+    const intent = paid(account.tenantId);
+    const dispute = loss(intent);
+    await ok(await post("payment_intent.succeeded", intent));
+    await ok(await post("charge.dispute.closed", dispute));
+    await ok(await post("charge.dispute.closed", { ...dispute, status: "won" }));
+    const refund = { id: "re_legacy", amount: 1055 };
+    chargeFor(intent, [refund]);
+    await ok(await worker.fetch(`${origin}/_test/legacy-refund?tenant=${account.tenantId}&intent=${intent.id}`, { method: "POST" }));
+    await ok(await post("refund.updated", refund));
+    assert.equal((await account.billing()).balanceUsd, 0);
+  });
+
+  await t.test("a delayed paid lookup cannot debit a loss after both win notifications", async () => {
+    const account = await tenant();
+    const intent = paid(account.tenantId);
+    const dispute = loss(intent, 844);
+    disputes.set(intent.latest_charge, dispute);
+    assert.equal((await post("charge.dispute.closed", dispute)).status, 503);
+    const pause = pausePaidLookup();
+    const delivery = post("payment_intent.succeeded", intent);
+    try {
+      await pause.started;
+      const won = { ...dispute, status: "won" };
+      disputes.set(intent.latest_charge, won);
+      await ok(await post("charge.dispute.closed", won));
+      await ok(await post("charge.dispute.funds_reinstated", won));
+    } finally { pause.finish(); }
+    const response = await delivery;
+    assert.ok([200, 503].includes(response.status));
+    await ok(await post("payment_intent.succeeded", intent));
+    assert.equal((await account.billing()).balanceUsd, 10);
+  });
+
+  await t.test("the purchase is durable while its optional Stripe lookup is pending", async () => {
+    const account = await tenant();
+    const intent = paid(account.tenantId);
+    const pause = pausePaidLookup();
+    const delivery = post("payment_intent.succeeded", intent);
+    try {
+      await pause.started;
+      assert.equal((await account.billing()).balanceUsd, 10);
+    } finally {
+      pause.finish();
+      await ok(await delivery);
+    }
+  });
+
+  await t.test("Ops counts reinstated funds as purchased credit and offsets dated refunds", async () => {
+    const account = await tenant();
+    const intent = paid(account.tenantId);
+    const dispute = loss(intent);
+    await ok(await post("payment_intent.succeeded", intent));
+    await ok(await post("charge.dispute.closed", dispute));
+    await ok(await post("charge.dispute.closed", { ...dispute, status: "won" }));
+    const response = await worker.fetch(`${origin}/_test/revenue?tenant=${account.tenantId}`);
+    await ok(response);
+    const report = await response.json() as import("../../shared/ops-types.ts").AdminRevenue;
+    assert.equal(report.tiles.outstanding_free, 0);
+    assert.equal(report.tiles.outstanding_purchased, 10_000_000);
+    assert.equal(report.tiles.paying_accounts, 1);
+    assert.equal(report.tiles.revenue.current, 10_000_000);
+    assert.equal(report.tiles.refunds.current, 0);
+    assert.equal(report.daily.reduce((n, day) => n + day.purchases, 0), 1);
+    assert.equal(report.daily.reduce((n, day) => n + day.refunds, 0), 0);
+    assert.equal(report.monthly.at(-1)!.refunds, 0);
   });
 
   await t.test("Stripe permission failure at credit time still grants the original purchase once", async () => {

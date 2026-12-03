@@ -21,7 +21,8 @@ export function isStripePurchase(entry: FundingEntry): boolean {
 }
 
 export function isStripeRefund(entry: FundingEntry): boolean {
-  return entry.kind === "refund" && entry.amountUsd < 0 && entry.refId.startsWith("stripe:");
+  return entry.kind === "refund" && entry.refId.startsWith("stripe:") &&
+    (entry.amountUsd < 0 || entry.refId.startsWith("stripe:restore:"));
 }
 
 /** Classify older snapshots and the read-only v1 archive without rewriting their ledger. */
@@ -35,7 +36,7 @@ export function stripeFundingSummary(summary: FundingSummary, ledger: FundingEnt
       purchasedUsd += entry.amountUsd;
       firstTopupAt = Math.min(firstTopupAt ?? Infinity, entry.createdAt);
     } else if (isStripeRefund(entry)) {
-      refundedUsd += Math.abs(entry.amountUsd);
+      refundedUsd -= entry.amountUsd;
     }
   }
   // Old snapshots may contain only the newest 500 funding rows. Without the complete

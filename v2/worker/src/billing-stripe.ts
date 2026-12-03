@@ -145,6 +145,7 @@ function stripeId(value: unknown, prefix: string): string {
 }
 
 type Purchase = { tenant: string; creditMicros: number; totalCents: number };
+export type StripeReversal = { paymentIntent: string; refId: string; creditMicros: number; totalCents: number; amountCents: number };
 
 function purchase(object: StripeObject, live: boolean): Purchase | null {
   if (object.metadata?.purpose !== PURPOSE) return null;
@@ -168,7 +169,7 @@ async function paymentIntent(env: Env, value: unknown): Promise<StripeObject> {
   return object;
 }
 
-function reversalInput(info: Purchase, live: boolean, intent: string, item: StripeObject, kind: "refund" | "dispute") {
+function reversalInput(info: Purchase, live: boolean, intent: string, item: StripeObject, kind: "refund" | "dispute"): StripeReversal {
   if (item.currency !== "usd" || (item.livemode !== undefined && item.livemode !== live) ||
       !Number.isSafeInteger(item.amount) || item.amount <= 0 || item.amount > info.totalCents) {
     throw new ApiError(502, "invalid_stripe_event", "Stripe reversal amount is invalid");
@@ -178,6 +179,21 @@ function reversalInput(info: Purchase, live: boolean, intent: string, item: Stri
   }
   return { paymentIntent: intent, refId: `stripe:${kind}:${stripeId(item.id, kind === "refund" ? "re" : "d[pu]")}`,
     creditMicros: info.creditMicros, totalCents: info.totalCents, amountCents: item.amount };
+}
+
+function reinstatedCents(dispute: StripeObject): number {
+  if (dispute.status === "won") return dispute.amount;
+  // Stripe reports a partial win as lost. Balance transaction amounts exclude fees.
+  let cents = 0;
+  for (const tx of dispute.balance_transactions ?? []) {
+    if (tx.amount <= 0) continue;
+    const rate = tx.currency === dispute.currency ? 1 : tx.exchange_rate;
+    if (!Number.isSafeInteger(tx.amount) || !Number.isFinite(rate) || rate <= 0) {
+      throw new ApiError(502, "invalid_stripe_event", "Invalid reinstated principal");
+    }
+    cents += Math.round(tx.amount / rate);
+  }
+  return Math.min(cents, dispute.amount);
 }
 
 // V2-L28. This read uses the Stripe version that exposes the expandable Charge.dispute alongside refunds.
@@ -192,15 +208,15 @@ async function paidReversals(env: Env, info: Purchase, live: boolean, intent: st
         (charge.dispute == null ? charge.disputed : typeof charge.dispute !== "object")) {
       throw new Error("Invalid expanded charge");
     }
-    const reversals = refunds.filter(item => item.status === "succeeded")
+    const refundsToReverse = refunds.filter(item => item.status === "succeeded")
       .map(item => reversalInput(info, live, intent, item, "refund"));
-    if (charge.dispute?.status === "lost") reversals.push(reversalInput(info, live, intent, charge.dispute, "dispute"));
+    const dispute = charge.dispute?.status === "lost" ? reversalInput(info, live, intent, charge.dispute, "dispute") : null;
     // The charge.refunded webhook pages through any refunds outside Stripe's embedded list.
     if (charge.refunds?.has_more) console.warn({ event: "stripe_refunds_truncated", paymentIntent: intent });
-    return reversals;
+    return { refunds: refundsToReverse, dispute, reinstated: dispute ? reinstatedCents(charge.dispute) : 0 };
   } catch {
     console.warn({ event: "stripe_reversal_lookup_failed", paymentIntent: intent });
-    return [];
+    return { refunds: [], dispute: null, reinstated: 0 };
   }
 }
 
@@ -231,13 +247,13 @@ export async function handleStripeWebhook(env: Env, request: Request): Promise<{
     }
     const intent = stripeId(checkout ? object.payment_intent : object.id, "pi");
     // MONEY: both paid event types use the same durable ref; retries cannot add the credit twice.
-    const reversals = await paidReversals(env, info, live, intent);
     const tenant = getTenantStub(env, info.tenant);
-    await tenant.addCredits({ amountUsd: info.creditMicros / 1e6, refId: `stripe:${intent}`, kind: "topup" });
-    for (const reversal of reversals) {
-      try { await tenant.reverseStripeCredit(reversal); }
-      catch { throw new ApiError(503, "stripe_reversal_pending", "Retry the paid event to finish reversing credit"); }
-    }
+    const { stripeRestoreVersion } = await tenant.addCredits({ amountUsd: info.creditMicros / 1e6, refId: `stripe:${intent}`, kind: "topup" });
+    const { refunds, dispute, reinstated } = await paidReversals(env, info, live, intent);
+    try {
+      for (const refund of refunds) await tenant.reverseStripeCredit(refund);
+      if (dispute) await tenant.reversePaidStripeDispute(dispute, stripeRestoreVersion, reinstated);
+    } catch { throw new ApiError(503, "stripe_reversal_pending", "Retry the paid event to finish reversing credit"); }
   } else if (["charge.refunded", "refund.updated", "charge.dispute.closed", "charge.dispute.funds_reinstated"].includes(event.type)) {
     if (event.type === "charge.dispute.closed" && !["lost", "won"].includes(object.status)) return { received: true };
     if (event.type === "refund.updated" && object.status !== "succeeded") return { received: true };
@@ -249,14 +265,12 @@ export async function handleStripeWebhook(env: Env, request: Request): Promise<{
     }
     const tenant = getTenantStub(env, info.tenant);
     if (event.type === "charge.dispute.funds_reinstated" || (event.type === "charge.dispute.closed" && object.status === "won")) {
-      const id = stripeId(object.id, "d[pu]");
-      let debit: number | null;
-      try { debit = await tenant.getStripeDisputeDebit(id); }
+      const input = reversalInput(info, live, intent.id, object, "dispute");
+      try { await tenant.restoreStripeDispute(input, reinstatedCents(object)); }
       catch (error) {
-        if (!isMissingRpcMethod(error, "getStripeDisputeDebit")) throw error;
-        throw new ApiError(503, "stripe_restore_pending", "Retry after the account upgrades to read the dispute receipt");
+        if (!isMissingRpcMethod(error, "restoreStripeDispute")) throw error;
+        throw new ApiError(503, "stripe_restore_pending", "Retry after the account upgrades to restore the dispute");
       }
-      if (debit !== null) await tenant.addCredits({ amountUsd: debit, refId: `stripe:restore:${id}`, kind: "grant", note: "Stripe dispute funds reinstated" });
       return { received: true };
     }
     const reverse = async (item: StripeObject, kind: "refund" | "dispute") => {

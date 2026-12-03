@@ -1115,9 +1115,8 @@ export function buildRevenue(tenants: HydratedTenant[], rawDays: string, now = D
     for (const entry of t.snapshot.ledger) {
       const entryDate = utcDate(entry.createdAt);
       const entryMonth = entryDate.slice(0, 7);
-      const amtMicros = toMicros(Math.abs(entry.amountUsd));
-
       if (isStripePurchase(entry)) {
+        const amtMicros = toMicros(entry.amountUsd);
         if (entry.createdAt >= win.from && entry.createdAt < win.until) {
           revCur += amtMicros;
           buyersCur.add(t.reg.tenantId);
@@ -1136,6 +1135,7 @@ export function buildRevenue(tenants: HydratedTenant[], rawDays: string, now = D
           mRow.buyers.add(t.reg.tenantId);
         }
       } else if (isStripeRefund(entry)) {
+        const amtMicros = toMicros(-entry.amountUsd);
         if (entry.createdAt >= win.from && entry.createdAt < win.until) {
           refCur += amtMicros;
           const dRow = dailyMap.get(entryDate);

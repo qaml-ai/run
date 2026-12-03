@@ -3,6 +3,7 @@ import { createConsoleSessionCookie } from "../../shared/console-session.ts";
 import { SCAN_LOGIN_TTL_SECONDS } from "../../shared/scan-login.ts";
 import { billingError, billingPatch, capConfirmation, monthlyCapControl } from "./billing-controls.ts";
 import { decodeBillingCursor, readBillingActivity, validateBillingLimit } from "./billing-activity.ts";
+import type { StripeReversal } from "./billing-stripe.ts";
 import { recordDailyUsage, readUsageDays, readUsageByAgent } from "./tenant-usage.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
 import { isRunReport, type RunReport } from "./pi/run-report-outbox.ts";
@@ -2828,41 +2829,62 @@ export class TenantDO extends DurableObject<Env> {
     });
   }
 
-  async getStripeDisputeDebit(id: string): Promise<number | null> {
-    // The ledger holds the actual debit after proportional rounding and the cap on overlapping reversals.
-    const [row] = this.ctx.storage.sql.exec<{ debit: number }>(
-      `SELECT -amount_usd AS debit FROM stripe_credit_reversals JOIN credit_ledger USING (ref_id)
-       WHERE ref_id = ? AND kind = 'refund'`, `stripe:dispute:${id}`).toArray();
-    return row?.debit ?? null;
+  // A win during the paid Stripe read (or a DO restart) invalidates its loss snapshot.
+  private stripeRestoreVersion?: string;
+
+  async reversePaidStripeDispute(input: StripeReversal, version: string | undefined, reinstated: number) {
+    if (!version || version !== this.stripeRestoreVersion) {
+      throw new ApiError(503, "stripe_reversal_pending", "Retry the paid event with the current dispute outcome");
+    }
+    await this.reverseStripeCredit(input);
+    if (reinstated > 0) this.applyStripeReversal(input, reinstated);
   }
 
-  async reverseStripeCredit(input: { paymentIntent: string; refId: string; creditMicros: number; totalCents: number; amountCents: number }): Promise<{ balanceUsd: number }> {
+  async restoreStripeDispute(input: StripeReversal, reinstated: number) {
+    this.stripeRestoreVersion = undefined;
+    this.applyStripeReversal(input, reinstated);
+  }
+
+  async reverseStripeCredit(input: StripeReversal): Promise<{ balanceUsd: number }> {
     this.requireProfile();
+    this.applyStripeReversal(input);
+    return { balanceUsd: this.requireProfile().balanceUsd };
+  }
+
+  private applyStripeReversal(input: StripeReversal, reinstated?: number): void {
+    this.ensureSql();
     // MONEY: receipt, cumulative proportional debit and balance commit together. Out-of-order refunds retry.
     this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
+      let { refId, amountCents } = input;
+      const existing = sql.exec<{ payment_intent: string; amount_cents: number }>(`SELECT payment_intent, amount_cents FROM stripe_credit_reversals WHERE ref_id = ?1`, refId).toArray()[0];
+      if (reinstated !== undefined && !existing) return;
       const paid = sql.exec<{ amount_usd: number }>(`SELECT amount_usd FROM credit_ledger WHERE ref_id = ?1 AND kind = 'topup'`, `stripe:${input.paymentIntent}`).toArray()[0];
       if (!paid) throw new ApiError(503, "stripe_payment_pending", "The original Stripe credit has not arrived; retry");
       if (Math.round(paid.amount_usd * 1e6) !== input.creditMicros) throw new ApiError(502, "stripe_credit_conflict", "The original Stripe credit amount differs");
-      const existing = sql.exec<{ payment_intent: string; amount_cents: number }>(`SELECT payment_intent, amount_cents FROM stripe_credit_reversals WHERE ref_id = ?1`, input.refId).toArray()[0];
       if (existing) {
         if (existing.payment_intent !== input.paymentIntent || existing.amount_cents !== input.amountCents) throw new ApiError(502, "stripe_credit_conflict", "Stripe reversal differs from its receipt");
-        return;
+        if (reinstated === undefined) return;
       }
-      // Reinstated funds are available to a later refund. Keep the dispute receipt for duplicate deliveries.
-      const before = sql.exec<{ cents: number }>(`SELECT COALESCE(SUM(amount_cents), 0) AS cents FROM stripe_credit_reversals r
-        WHERE payment_intent = ?1 AND NOT EXISTS (SELECT 1 FROM credit_ledger
-          WHERE r.ref_id LIKE 'stripe:dispute:%' AND ref_id = replace(r.ref_id, 'stripe:dispute:', 'stripe:restore:'))`,
-        input.paymentIntent).one().cents;
+      if (reinstated !== undefined) {
+        refId = refId.replace("stripe:dispute:", "stripe:restore:");
+        const { restored } = sql.exec<{ restored: number }>(`SELECT -COALESCE(SUM(amount_cents), 0) AS restored
+          FROM stripe_credit_reversals WHERE payment_intent = ? AND (ref_id = ? OR ref_id GLOB ?)`,
+          input.paymentIntent, refId, `${refId}:*`).one();
+        if (reinstated <= restored) return;
+        // Signed cents offset the dispute in the same SUM that older TenantDOs use.
+        if (restored > 0) refId += `:${reinstated}`;
+        amountCents = restored - reinstated;
+      }
+      const before = sql.exec<{ cents: number }>(`SELECT COALESCE(SUM(amount_cents), 0) AS cents FROM stripe_credit_reversals WHERE payment_intent = ?1`, input.paymentIntent).one().cents;
       const proportional = (cents: number) => Number((BigInt(input.creditMicros) * BigInt(Math.min(cents, input.totalCents)) + BigInt(Math.floor(input.totalCents / 2))) / BigInt(input.totalCents));
-      const debitMicros = proportional(before + input.amountCents) - proportional(before);
-      sql.exec(`INSERT INTO stripe_credit_reversals (ref_id, payment_intent, amount_cents) VALUES (?1, ?2, ?3)`, input.refId, input.paymentIntent, input.amountCents);
+      const debitMicros = proportional(before + amountCents) - proportional(before);
+      sql.exec(`INSERT INTO stripe_credit_reversals (ref_id, payment_intent, amount_cents) VALUES (?1, ?2, ?3)`, refId, input.paymentIntent, amountCents);
       // A lost dispute overlapping a refund cannot remove more than the originally purchased credit.
       sql.exec(`INSERT INTO credit_ledger (id, ref_id, amount_usd, kind, note, created_at) VALUES (?1, ?2, ?3, 'refund', ?4, ?5)`,
-        randomId("led", 8), input.refId, -debitMicros / 1e6, `Stripe reversal of ${input.paymentIntent}`, Date.now());
+        randomId("led", 8), refId, -debitMicros / 1e6, reinstated === undefined ? `Stripe reversal of ${input.paymentIntent}` : "Stripe dispute funds reinstated", Date.now());
       sql.exec(`UPDATE tenant_profile SET balance_usd = balance_usd - ?1 WHERE id = 1`, debitMicros / 1e6);
     });
-    return { balanceUsd: this.requireProfile().balanceUsd };
   }
 
   async addCredits(input: {
@@ -2872,7 +2894,7 @@ export class TenantDO extends DurableObject<Env> {
     kind?: "topup" | "grant";
     /** An operator's adjustment: recorded in ops_audit with the balance before and after. */
     audit?: { actor: string; reason?: string | null };
-  }): Promise<{ balanceUsd: number }> {
+  }): Promise<{ balanceUsd: number; stripeRestoreVersion?: string }> {
     const profile = this.requireProfile();
     const refId = input.refId.trim();
     const kind = input.kind === "grant" ? "grant" : "topup";
@@ -2912,7 +2934,12 @@ export class TenantDO extends DurableObject<Env> {
         }
       }
     });
-    return { balanceUsd: this.requireProfile().balanceUsd };
+    const balanceUsd = this.requireProfile().balanceUsd;
+    if (refId.startsWith("stripe:pi_")) {
+      this.stripeRestoreVersion ??= crypto.randomUUID();
+      return { balanceUsd, stripeRestoreVersion: this.stripeRestoreVersion };
+    }
+    return { balanceUsd };
   }
 
   /**
@@ -7091,7 +7118,7 @@ export class TenantDO extends DurableObject<Env> {
     }>(`SELECT
       COALESCE(SUM(CASE WHEN kind IN ('topup', 'purchase') AND amount_usd > 0 AND ref_id GLOB 'stripe:*' THEN amount_usd ELSE 0 END), 0) AS purchased,
       COALESCE(SUM(CASE WHEN kind IN ('topup', 'purchase') AND amount_usd > 0 AND ref_id NOT GLOB 'stripe:*' THEN amount_usd ELSE 0 END), 0) AS adjustments,
-      COALESCE(SUM(CASE WHEN kind = 'refund' AND amount_usd < 0 AND ref_id GLOB 'stripe:*' THEN -amount_usd ELSE 0 END), 0) AS refunded,
+      COALESCE(SUM(CASE WHEN kind = 'refund' AND ref_id GLOB 'stripe:*' AND (amount_usd < 0 OR ref_id GLOB 'stripe:restore:*') THEN -amount_usd ELSE 0 END), 0) AS refunded,
       MIN(CASE WHEN kind IN ('topup', 'purchase') AND amount_usd > 0 AND ref_id GLOB 'stripe:*' THEN created_at END) AS first_at
       FROM credit_ledger WHERE kind IN ('topup', 'purchase', 'refund')`).one();
     const purchasedUsd = Number(funding.purchased);
