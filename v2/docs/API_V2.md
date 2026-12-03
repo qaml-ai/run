@@ -279,7 +279,10 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     clipped; nothing is left half-installed. Its build is billed as any other environment build is. See
     `v2/docs/CAMELFS_SECURITY.md` for the root-at-build-time trade-off. The upsert starts the build
     (saving again retries a failed one, at most every 10 minutes) and answers `sandboxStatus`; `GET /v2/agents/:idOrKey` reports it too:
-    `{ envKey, state: pending | ready | failed, error?: { code, message, logTail }, snapshotBytes?, buildMs? }`. A
+    `{ envKey, state: pending | ready | failed, error?: { code, message, logTail }, snapshotBytes?, buildMs?, buildPhases? }`;
+    `buildPhases` has one entry per build stage that ended (`stage`: `single`, or `system` then `tenant`), in ms:
+    `queueMs`, `containerStartMs` (the build container's cold start), `installMs` (as the sandbox timed it),
+    `statusWaitMs` (until the builder saw it end), `snapshotMs`, `totalMs`. A
     command waits up to 10 minutes for a pending build and fails with `409 environment_failed` (with the install log's
     tail) on a failed one, or `503 environment_pending` after the wait: it never runs on the bare image. A VM is never
     reused under another environment. A backend without container snapshots (a local daemon override) refuses it
@@ -497,6 +500,8 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   }
   ```
   `usage.inputTokens` counts all input, cache reads and writes included (`cacheReadTokens`, `cacheWriteTokens`).
+  A run whose commands waited before running has `environmentWaitMs` (for its sandbox environment's build to finish)
+  and `vmBootMs` (for VMs to boot, from the environment's snapshot when it has one); neither is billed as VM time.
   A run that searched has `webSearches` and `webSearchUsd` (per search: `cloudflare-ceramic` $0.00025,
   `cloudflare-exa` $0.007, `cloudflare-linkup` $0.005, `exa` $0.007, `brave` $0.005, `parallel` $0.001; $0 on the
   tenant's own key; included in `costUsd`). A run that used the browser tools has `browserCalls`, `browserMs` (the browser time Browser

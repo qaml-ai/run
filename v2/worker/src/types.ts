@@ -540,6 +540,13 @@ export interface RunUsage {
   vmUsd?: number;
   /** `vmMs` by the instance type the VM ran at (`standard-1`...): the effective size of the run's VM time. */
   vmMsByInstanceType?: Partial<Record<VmSize, number>>;
+  /**
+   * Time the run's commands waited before running: for the agent's sandbox environment to finish building
+   * (`environmentWaitMs`), and for VMs to boot (`vmBootMs`, from the environment's snapshot when it has one). Neither is
+   * billed as VM time.
+   */
+  environmentWaitMs?: number;
+  vmBootMs?: number;
   /** Wall-clock ms the run spent in `running` status (not queued / input_required); billed at AGENT_TIME_USD_PER_HOUR (not metered while parked on a signal). */
   agentMs?: number;
   /** web_search calls a provider answered, and what they cost (included in `costUsd`; $0 on the tenant's own key). */

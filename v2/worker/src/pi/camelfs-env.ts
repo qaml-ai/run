@@ -233,6 +233,8 @@ export interface CamelFsExecutionEnvOptions {
   onVmExecStart?: (timeoutS: number) => void;
   /** A command's billable VM time and the instance type it is billed at (`billedInstanceType`). */
   onVmBillableMs?: (billableMs: number, size: VmSize) => void;
+  /** A command waited for its environment's build and/or a VM boot before it ran (RunUsage.environmentWaitMs, vmBootMs). */
+  onVmWait?: (wait: { environmentWaitMs: number; bootMs: number }) => void;
 }
 
 const WORKSPACE_ROOT = "/workspace";
@@ -1229,7 +1231,9 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         let bootServerMs: number | undefined;
 
         const access = opts.getWorkspaceAccess?.();
+        const envWaitStartedAt = Date.now();
         const environment = (await opts.resolveEnvironment?.()) ?? null;
+        const environmentWaitMs = environment ? Date.now() - envWaitStartedAt : 0;
         // The agent's own instance type (absent: the deployment's default), applied when its VM boots.
         const size = opts.getInstanceType?.() ?? null;
         const vmAccess = {
@@ -1260,6 +1264,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           assertSandboxPolicyConfirmed("the workspace VM", policy, booted);
           opts.saveVmSession?.(branch, booted.vmId, booted.leaseExpiresAt, policyKey);
         }
+        if (environmentWaitMs > 0 || bootMs > 0) opts.onVmWait?.({ environmentWaitMs, bootMs });
         // How long this command waited for a VM before it could run: its repository and its own boot.
         if (repoMs + bootMs >= 100) {
           console.log(JSON.stringify({

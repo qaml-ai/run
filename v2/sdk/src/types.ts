@@ -240,6 +240,16 @@ export interface SandboxEnvStatus {
   updatedAt?: number;
   snapshotBytes?: number;
   buildMs?: number;
+  /** Where the build's time went, per stage (`single`, or `system` then `tenant`), in ms. */
+  buildPhases?: Array<{
+    stage: "single" | "system" | "tenant";
+    queueMs: number;
+    containerStartMs?: number;
+    installMs?: number;
+    statusWaitMs?: number;
+    snapshotMs?: number;
+    totalMs?: number;
+  }>;
 }
 /** `readOnly`: nothing the agent runs can change /workspace. `readOnlyPaths`: only those subtrees are read-only. */
 export interface WorkspaceAccess { readOnly?: boolean; readOnlyPaths?: string[]; }
@@ -442,6 +452,9 @@ export interface RunUsage {
   browserCalls?: number;
   browserMs?: number;
   browserUsd?: number;
+  /** ms the run's commands waited for the sandbox environment's build, and for VMs to boot (not billed as VM time). */
+  environmentWaitMs?: number;
+  vmBootMs?: number;
   byok?: boolean;
 }
 
