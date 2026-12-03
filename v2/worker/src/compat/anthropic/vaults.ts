@@ -9,7 +9,8 @@
  * `injection_location` enables (`lib/egress-secrets.ts`). Reads never return a secret: the vendor's read shapes have
  * no secret field.
  */
-import type { Context, Hono } from "hono";
+import { json } from "../../api/support.ts";
+import type { AddCompatRoute, AuthenticatedRoute, CompatRequest as C } from "./routes.ts";
 import type { AuthContext, Env, McpServerSpec } from "../../types.ts";
 import {
   applyVaultHeaders,
@@ -50,8 +51,6 @@ import { CompatError, invalid, notFound } from "./errors.ts";
 import { newId, normalizeMetadata, type Json } from "./mapping.ts";
 import { askVaultOAuthToken, probeMcpServer } from "../vault-oauth.ts";
 import { openSecretBound, vaultSecret } from "../../crypto.ts";
-
-type C = Context<{ Bindings: Env }>;
 
 /** What a vault route needs of the facade's request context (`Cma` in routes.ts). */
 export interface VaultCtx {
@@ -191,7 +190,7 @@ function displayName(raw: unknown, field: string, required: boolean): string | n
 const VAULT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 interface Helpers {
-  route: (scope: string, handler: (c: C, cma: VaultCtx) => Promise<Response>) => (c: C) => Promise<Response>;
+  route: AuthenticatedRoute<VaultCtx>;
   READ: string;
   WRITE: string;
   readJson: (c: C) => Promise<Json>;
@@ -200,28 +199,28 @@ interface Helpers {
   boolParam: (c: C, name: string) => boolean;
 }
 
-export function registerVaultRoutes(app: Hono<{ Bindings: Env }>, h: Helpers): void {
+export function registerVaultRoutes(add: AddCompatRoute, h: Helpers): void {
   const { route, READ, WRITE } = h;
   const vid = (c: C) => {
-    const id = c.req.param("id") ?? "";
+    const id = c.params.id ?? "";
     if (!VAULT_ID_RE.test(id)) throw notFound("Vault", id);
     return id;
   };
   const cid = (c: C) => {
-    const id = c.req.param("cid") ?? "";
+    const id = c.params.cid ?? "";
     if (!VAULT_ID_RE.test(id)) throw notFound("Credential", id);
     return id;
   };
 
-  app.post("/v1/vaults", route(WRITE, async (c, cma) => {
+  add("POST", "/v1/vaults", route(WRITE, async (c, cma) => {
     const body = await h.readJson(c);
     const name = displayName(body.display_name, "display_name", true) as string;
     const now = Date.now();
     const vault: VaultRecord = { id: newId("vlt"), name, metadata: normalizeMetadata(body.metadata), created_at: now, updated_at: now, archived_at: null };
     await putVault(vaultScope(cma), vault);
-    return c.json(renderVault(vault));
+    return json(renderVault(vault));
   }));
-  app.get("/v1/vaults", route(READ, async (c, cma) => {
+  add("GET", "/v1/vaults", route(READ, async (c, cma) => {
     const limit = h.limitParam(c, 20, 100);
     const includeArchived = h.boolParam(c, "include_archived");
     const s = vaultScope(cma);
@@ -234,10 +233,10 @@ export function registerVaultRoutes(app: Hono<{ Bindings: Env }>, h: Helpers): v
       after = page.next ?? undefined;
       if (!page.next) break;
     }
-    return c.json({ data, next_page: data.length >= limit ? (after ?? null) : null });
+    return json({ data, next_page: data.length >= limit ? (after ?? null) : null });
   }));
-  app.get("/v1/vaults/:id", route(READ, async (c, cma) => c.json(renderVault(await getVault(vaultScope(cma), vid(c))))));
-  app.post("/v1/vaults/:id", route(WRITE, async (c, cma) => {
+  add("GET", "/v1/vaults/:id", route(READ, async (c, cma) => json(renderVault(await getVault(vaultScope(cma), vid(c))))));
+  add("POST", "/v1/vaults/:id", route(WRITE, async (c, cma) => {
     const s = vaultScope(cma);
     const vault = await getVault(s, vid(c));
     const body = await h.readJson(c);
@@ -247,21 +246,21 @@ export function registerVaultRoutes(app: Hono<{ Bindings: Env }>, h: Helpers): v
     if (typeof name === "string") next.name = name;
     if (body.metadata !== undefined) next.metadata = normalizeMetadata(body.metadata, vault.metadata);
     await putVault(s, next);
-    return c.json(renderVault(next));
+    return json(renderVault(next));
   }));
-  app.delete("/v1/vaults/:id", route(WRITE, async (c, cma) => {
+  add("DELETE", "/v1/vaults/:id", route(WRITE, async (c, cma) => {
     const s = vaultScope(cma);
     const vault = await getVault(s, vid(c));
     await deleteVault(s, vault);
-    return c.json({ id: vault.id, type: "vault_deleted" });
+    return json({ id: vault.id, type: "vault_deleted" });
   }));
-  app.post("/v1/vaults/:id/archive", route(WRITE, async (c, cma) => {
+  add("POST", "/v1/vaults/:id/archive", route(WRITE, async (c, cma) => {
     const s = vaultScope(cma);
-    return c.json(renderVault(await archiveVault(s, await getVault(s, vid(c)))));
+    return json(renderVault(await archiveVault(s, await getVault(s, vid(c)))));
   }));
 
   // Credentials
-  app.post("/v1/vaults/:id/credentials", route(WRITE, async (c, cma) => {
+  add("POST", "/v1/vaults/:id/credentials", route(WRITE, async (c, cma) => {
     const s = vaultScope(cma);
     const vault = await getVault(s, vid(c));
     const body = await h.readJson(c);
@@ -272,7 +271,7 @@ export function registerVaultRoutes(app: Hono<{ Bindings: Env }>, h: Helpers): v
       const networking = parseCredentialNetworking(s, auth.networking, "auth.networking", { wildcards: true });
       const injection = parseInjectionLocation(auth.injection_location, null);
       const token = SECRET_VALUE(s, auth.secret_value);
-      return c.json(renderCredential(await createCredential(s, vault, {
+      return json(renderCredential(await createCredential(s, vault, {
         id: newId("vcrd"),
         name: displayName(body.display_name, "display_name", false) ?? null,
         metadata: normalizeMetadata(body.metadata),
@@ -286,9 +285,9 @@ export function registerVaultRoutes(app: Hono<{ Bindings: Env }>, h: Helpers): v
     const cred = auth.type === "mcp_oauth"
       ? await createCredential(s, vault, { ...common, oauth: parseOAuthCreate(s, auth, { futureExpiry: true }) })
       : await createCredential(s, vault, { ...common, token: parseBearerToken(s, auth.token, "auth.token") });
-    return c.json(renderCredential(cred));
+    return json(renderCredential(cred));
   }));
-  app.get("/v1/vaults/:id/credentials", route(READ, async (c, cma) => {
+  add("GET", "/v1/vaults/:id/credentials", route(READ, async (c, cma) => {
     const s = vaultScope(cma);
     const vault = await getVault(s, vid(c));
     const limit = h.limitParam(c, 20, 100);
@@ -301,12 +300,12 @@ export function registerVaultRoutes(app: Hono<{ Bindings: Env }>, h: Helpers): v
       after = page.next ?? undefined;
       if (!page.next) break;
     }
-    return c.json({ data, next_page: data.length >= limit ? (after ?? null) : null });
+    return json({ data, next_page: data.length >= limit ? (after ?? null) : null });
   }));
-  app.get("/v1/vaults/:id/credentials/:cid", route(READ, async (c, cma) => {
-    return c.json(renderCredential(await getCredential(vaultScope(cma), vid(c), cid(c))));
+  add("GET", "/v1/vaults/:id/credentials/:cid", route(READ, async (c, cma) => {
+    return json(renderCredential(await getCredential(vaultScope(cma), vid(c), cid(c))));
   }));
-  app.post("/v1/vaults/:id/credentials/:cid", route(WRITE, async (c, cma) => {
+  add("POST", "/v1/vaults/:id/credentials/:cid", route(WRITE, async (c, cma) => {
     const s = vaultScope(cma);
     const cred = await getCredential(s, vid(c), cid(c));
     const body = await h.readJson(c);
@@ -339,24 +338,24 @@ export function registerVaultRoutes(app: Hono<{ Bindings: Env }>, h: Helpers): v
     const name = displayName(body.display_name, "display_name", false);
     if (name !== undefined) patch.name = name;
     if (body.metadata !== undefined) patch.metadata = normalizeMetadata(body.metadata, cred.metadata);
-    return c.json(renderCredential(await updateCredential(s, cred, patch)));
+    return json(renderCredential(await updateCredential(s, cred, patch)));
   }));
-  app.delete("/v1/vaults/:id/credentials/:cid", route(WRITE, async (c, cma) => {
+  add("DELETE", "/v1/vaults/:id/credentials/:cid", route(WRITE, async (c, cma) => {
     const s = vaultScope(cma);
     const cred = await getCredential(s, vid(c), cid(c));
     await deleteCredential(s, cred);
-    return c.json({ id: cred.id, type: "vault_credential_deleted" });
+    return json({ id: cred.id, type: "vault_credential_deleted" });
   }));
-  app.post("/v1/vaults/:id/credentials/:cid/archive", route(WRITE, async (c, cma) => {
+  add("POST", "/v1/vaults/:id/credentials/:cid/archive", route(WRITE, async (c, cma) => {
     const s = vaultScope(cma);
-    return c.json(renderCredential(await archiveCredential(s, await getCredential(s, vid(c), cid(c)))));
+    return json(renderCredential(await archiveCredential(s, await getCredential(s, vid(c), cid(c)))));
   }));
-  app.post("/v1/vaults/:id/credentials/:cid/mcp_oauth_validate", route(WRITE, async (c, cma) => {
+  add("POST", "/v1/vaults/:id/credentials/:cid/mcp_oauth_validate", route(WRITE, async (c, cma) => {
     const s = vaultScope(cma);
-    return c.json(await validateOAuthCredential(s, await getCredential(s, vid(c), cid(c))));
+    return json(await validateOAuthCredential(s, await getCredential(s, vid(c), cid(c))));
   }));
-  app.all("/v1/vaults/*", route(READ, async (c) => {
-    throw new CompatError(404, "not_found_error", `Route not found: ${c.req.method} ${c.req.path.slice(0, 200)}`);
+  add("*", "/v1/vaults/*", route(READ, async (c) => {
+    throw new CompatError(404, "not_found_error", `Route not found: ${c.raw.method} ${c.path.slice(0, 200)}`);
   }));
 }
 

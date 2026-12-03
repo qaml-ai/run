@@ -10,14 +10,18 @@
  *
  * A model that takes no image input gets a 400 before anything is stored.
  */
+import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
+import { FetchHttpClient, HttpClientRequest } from "effect/http";
 import { Buffer } from "node:buffer";
 import { CamelFsClient } from "../../camelfs.ts";
+import { EgressHttpClient } from "../../effect/egress.ts";
 import { FILE_LIMITS } from "../../lib/limits.ts";
 import { imageHeader, imageIntact, RASTER_IMAGE_MIME_TYPES } from "../../lib/image-header.ts";
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../../lib/webhook-url.ts";
 import type { RunFile } from "../../types.ts";
-import { CompatError, invalid, notSupported } from "./errors.ts";
-import { UPLOAD_PATH_PREFIX, type Json } from "./mapping.ts";
+import { CompatError, compatIO, compatSync, invalid, notSupported, runCompat, toCompatFailure } from "./errors.ts";
+import { isObj, UPLOAD_PATH_PREFIX } from "./mapping.ts";
 
 /** The ref of the session lineage that holds `user.message` images. */
 export const UPLOAD_REF = "refs/cma/uploads";
@@ -33,10 +37,6 @@ export type ImageSource =
 export interface ParsedUserContent {
   prompt: string;
   images: ImageSource[];
-}
-
-function isObj(v: unknown): v is Json {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
 /** Validates `user.message` content: text and image blocks. Documents and other blocks are refused by name. */
@@ -95,64 +95,59 @@ export function checkImage(bytes: Uint8Array, declared: string | null, where: st
  * Fetches a URL image as Anthropic does on its side: https only, through the runtime's SSRF guard (checked again on
  * each of at most `FILE_LIMITS.urlRedirects` redirects), 15 s, at most 5 MB read.
  */
-export async function fetchImageUrl(
+export const fetchImageUrlEffect = Effect.fn("AnthropicCompat.fetchImageUrl")(function*(
   rawUrl: string,
   env: WebhookUrlEnv,
-  fetchImpl: typeof fetch = fetch,
-): Promise<Uint8Array> {
-  const guard = (u: string) => {
-    try {
-      return assertSafeWebhookUrl(u, env);
-    } catch (err) {
-      throw invalid(`Image URL refused: ${(err as Error).message.replace(/^Webhook URL/, "the URL")}`);
-    }
-  };
-  let url = guard(rawUrl);
-  const signal = AbortSignal.timeout(URL_FETCH_MS);
+  fetchImpl?: typeof fetch,
+) {
+  const guard = (u: string) => Effect.try({
+    try: () => assertSafeWebhookUrl(u, env),
+    catch: (err) => invalid(`Image URL refused: ${(err as Error).message.replace(/^Webhook URL/, "the URL")}`),
+  });
+  let url = yield* guard(rawUrl);
+  const egress = yield* EgressHttpClient;
+  const transport = fetchImpl ?? (yield* FetchHttpClient.Fetch);
+  const deadline = Date.now() + URL_FETCH_MS;
   for (let hop = 0; ; hop++) {
-    let res: Response;
-    try {
-      res = await fetchImpl(url.toString(), { redirect: "manual", signal, headers: { accept: "image/*" } });
-    } catch {
-      throw invalid(`Could not fetch the image at ${url.origin}`);
-    }
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) return yield* invalid(`Could not fetch the image at ${url.origin}`);
+    const observed: { response?: Response } = {};
+    const fetchHop: typeof fetch = async (input, init) => {
+      const response = await transport(input instanceof URL ? input.toString() : input, { ...init, redirect: "manual" });
+      observed.response = response;
+      if (!response.ok || !response.body) {
+        await response.body?.cancel().catch(() => {});
+        return new Response(null, { status: response.status || 502 });
+      }
+      return response;
+    };
+    const result = yield* egress.fetchWithPolicy(HttpClientRequest.get(url.toString(), { headers: { accept: "image/*" } }), {
+      attemptTimeoutMs: remainingMs,
+      totalTimeoutMs: remainingMs,
+      maxResponseBytes: MAX_IMAGE_BYTES,
+    }).pipe(Effect.provideService(FetchHttpClient.Fetch, fetchHop), Effect.withTracerEnabled(false), Effect.result);
+    const res = observed.response;
+    if (!res) return yield* invalid(`Could not fetch the image at ${url.origin}`);
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get("location");
-      await res.body?.cancel().catch(() => {});
-      if (!loc || hop >= FILE_LIMITS.urlRedirects) throw invalid(`The image URL redirected too many times`);
-      url = guard(new URL(loc, url).toString());
+      if (!loc || hop >= FILE_LIMITS.urlRedirects) return yield* invalid("The image URL redirected too many times");
+      const next = yield* compatSync(() => new URL(loc, url).toString());
+      url = yield* guard(next);
       continue;
     }
     if (!res.ok || !res.body) {
-      await res.body?.cancel().catch(() => {});
-      throw invalid(`Could not fetch the image at ${url.origin}: HTTP ${res.status}`);
+      return yield* invalid(`Could not fetch the image at ${url.origin}: HTTP ${res.status}`);
     }
-    const declared = Number(res.headers.get("content-length"));
-    if (Number.isFinite(declared) && declared > MAX_IMAGE_BYTES) {
-      await res.body.cancel().catch(() => {});
-      throw invalid(`The image at ${url.origin} exceeds ${MAX_IMAGE_BYTES} bytes`);
+    if (Result.isSuccess(result)) return result.success.bytes;
+    if (result.failure._tag === "PayloadTooLargeError") {
+      return yield* invalid(`The image at ${url.origin} exceeds ${MAX_IMAGE_BYTES} bytes`);
     }
-    const reader = res.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > MAX_IMAGE_BYTES) {
-        await reader.cancel().catch(() => {});
-        throw invalid(`The image at ${url.origin} exceeds ${MAX_IMAGE_BYTES} bytes`);
-      }
-      chunks.push(value);
-    }
-    const out = new Uint8Array(total);
-    let off = 0;
-    for (const c of chunks) {
-      out.set(c, off);
-      off += c.byteLength;
-    }
-    return out;
+    return yield* toCompatFailure(result.failure);
   }
+});
+
+export function fetchImageUrl(rawUrl: string, env: WebhookUrlEnv, fetchImpl?: typeof fetch): Promise<Uint8Array> {
+  return runCompat(fetchImageUrlEffect(rawUrl, env, fetchImpl).pipe(Effect.provide(EgressHttpClient.layer)));
 }
 
 const EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" };
@@ -168,7 +163,7 @@ export interface StoredImage {
  * Writes the images to the session lineage's upload ref and returns them as run attachments. The ref is created
  * from the workspace branch the first time. Both facades use it.
  */
-export async function attachImages(
+export const attachImagesEffect = Effect.fn("AnthropicCompat.attachImages")(function*(
   cfs: CamelFsClient,
   repo: { lineage: string; branch: string },
   images: StoredImage[],
@@ -180,23 +175,27 @@ export async function attachImages(
     author: "anthropic-compat",
     message: `user.message images (${eventLabel})`,
   },
-): Promise<RunFile[]> {
+) {
   if (images.length === 0) return [];
-  const { refs } = await cfs.listRefs(repo.lineage, where.ref);
+  const { refs } = yield* compatIO(() => cfs.listRefs(repo.lineage, where.ref));
   if (!refs.some((r) => r.name === where.ref)) {
-    const branch = (await cfs.listRefs(repo.lineage, repo.branch)).refs.find((r) => r.name === repo.branch);
-    if (!branch) throw new CompatError(500, "api_error", "The session's workspace has no branch to attach images to");
-    await cfs.updateRef(repo.lineage, { ref: where.ref, commit: branch.commit });
+    const branch = (yield* compatIO(() => cfs.listRefs(repo.lineage, repo.branch))).refs.find((r) => r.name === repo.branch);
+    if (!branch) return yield* new CompatError(500, "api_error", "The session's workspace has no branch to attach images to");
+    yield* compatIO(() => cfs.updateRef(repo.lineage, { ref: where.ref, commit: branch.commit }));
   }
   const puts = images.map((img) => ({
     path: `${where.pathPrefix}${img.fileId}.${EXT[img.mimeType] ?? "img"}`,
     base64: Buffer.from(img.bytes.buffer, img.bytes.byteOffset, img.bytes.byteLength).toString("base64"),
   }));
-  const out = await cfs.write(repo.lineage, {
+  const out = yield* compatIO(() => cfs.write(repo.lineage, {
     ref: where.ref,
     author: where.author,
     message: where.message,
     puts,
-  });
+  }));
   return images.map((img, i) => ({ path: puts[i]!.path, commit: out.commit, contentType: img.mimeType }));
+});
+
+export function attachImages(...args: Parameters<typeof attachImagesEffect>): Promise<RunFile[]> {
+  return runCompat(attachImagesEffect(...args));
 }

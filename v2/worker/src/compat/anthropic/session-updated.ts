@@ -3,6 +3,7 @@
  * Carries only the fields that changed"). camelRun history has no trace of a session update, so the facade logs the
  * event in the session document (`doc.logged`) and the event list and stream place it among the turns by its time.
  */
+import * as Equivalence from "effect/Equivalence";
 import type { Json, LoggedEvent } from "./mapping.ts";
 
 /** The session fields an update can change, as the session object shows them. */
@@ -23,9 +24,7 @@ function canonical(v: unknown): string {
   return JSON.stringify(v ?? null);
 }
 
-function same(a: unknown, b: unknown): boolean {
-  return canonical(a) === canonical(b);
-}
+const same = Equivalence.mapInput(Equivalence.String, canonical);
 
 /**
  * The `session.updated` event for an update from `before` to `after`, or null when nothing changed (Managed Agents

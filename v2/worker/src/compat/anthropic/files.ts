@@ -20,10 +20,13 @@
  * the path and the content hash, and its bytes are read from that commit, so an id always downloads the bytes it was
  * published with. Writing the path again publishes a new file next to the old one, as Files API files are immutable.
  */
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { abuseMeteredBucket } from "../../abuse-storage.ts";
 import { CamelFsClient } from "../../camelfs.ts";
+import { sha256Hex } from "../../crypto.ts";
 import type { Env } from "../../types.ts";
-import { CompatError, invalid, notFound } from "./errors.ts";
+import { CompatError, compatIO, compatSync, invalid, notFound, runCompat } from "./errors.ts";
 import { newId, type Json } from "./mapping.ts";
 
 export const NS_FILE = "cma.file";
@@ -75,10 +78,16 @@ function bucket(env: Env, tenantId: string): R2Bucket {
 }
 
 const fileKey = (tenantId: string, fileId: string) => `cma-files/${tenantId}/${fileId}`;
+const isFilename = Schema.is(Schema.String.check(
+  Schema.isMinLength(1),
+  Schema.isMaxLength(255),
+  Schema.makeFilter((name: string) => !/[<>:"|?*\\/\u0000-\u001f]/.test(name)),
+));
+const isExpiresIn = Schema.is(Schema.Int.check(Schema.isBetween({ minimum: MIN_EXPIRES_S, maximum: MAX_EXPIRES_S })));
 
 /** Anthropic's filename rule: 1-255 characters, none of `< > : " | ? * \ /` or control characters. */
 export function validateFilename(name: unknown): string {
-  if (typeof name !== "string" || name.length < 1 || name.length > 255 || /[<>:"|?*\\/\u0000-\u001f]/.test(name)) {
+  if (!isFilename(name)) {
     throw invalid("Invalid file name: 1-255 characters, without < > : \" | ? * \\ / or control characters");
   }
   return name;
@@ -87,7 +96,7 @@ export function validateFilename(name: unknown): string {
 export function parseExpiresIn(raw: unknown): number | null {
   if (raw === undefined || raw === null || raw === "") return null;
   const n = Number(raw);
-  if (!Number.isInteger(n) || n < MIN_EXPIRES_S || n > MAX_EXPIRES_S) {
+  if (!isExpiresIn(n)) {
     throw invalid(`expires_in_seconds must be an integer from ${MIN_EXPIRES_S} to ${MAX_EXPIRES_S}`);
   }
   return n;
@@ -97,19 +106,23 @@ export function isExpired(file: Json, now = Date.now()): boolean {
   return typeof file.expires_at === "string" && Date.parse(file.expires_at) <= now;
 }
 
+interface FileInput { bytes: Uint8Array; filename: string; mimeType: string; scopeSessionId?: string; expiresInS?: number | null }
+
 /** Stores a file and returns its metadata (the Files API object). */
-export async function putFile(
+export const putFileEffect = Effect.fn("AnthropicFiles.putFile")(function*(
   env: Env,
   tenant: Tenant,
   tenantId: string,
-  input: { bytes: Uint8Array; filename: string; mimeType: string; scopeSessionId?: string; expiresInS?: number | null },
-): Promise<Json> {
+  input: FileInput,
+) {
   if (input.bytes.byteLength > MAX_FILE_BYTES) {
-    throw new CompatError(413, "request_too_large", `File exceeds ${MAX_FILE_BYTES} bytes`);
+    return yield* Effect.fail(new CompatError(413, "request_too_large", `File exceeds ${MAX_FILE_BYTES} bytes`));
   }
   const id = newId("file");
   const now = Date.now();
-  await bucket(env, tenantId).put(fileKey(tenantId, id), input.bytes, { httpMetadata: { contentType: input.mimeType } });
+  const storage = yield* compatSync(() => bucket(env, tenantId));
+  const key = fileKey(tenantId, id);
+  yield* compatIO(() => storage.put(key, input.bytes, { httpMetadata: { contentType: input.mimeType } }));
   const file: Json = {
     id,
     type: "file",
@@ -121,48 +134,57 @@ export async function putFile(
     scope: input.scopeSessionId ? { id: input.scopeSessionId, type: "session" } : null,
     size_bytes: input.bytes.byteLength,
   };
-  try {
-    await tenant.compatPut(NS_FILE, id, { file }, input.scopeSessionId ?? null);
-  } catch (err) {
-    await bucket(env, tenantId).delete(fileKey(tenantId, id)).catch(() => {});
-    throw err;
-  }
+  yield* compatIO(() => tenant.compatPut(NS_FILE, id, { file }, input.scopeSessionId ?? null)).pipe(
+    Effect.onError(() => compatIO(() => storage.delete(key)).pipe(Effect.ignore)),
+  );
   return file;
+}, Effect.uninterruptible);
+
+export function putFile(env: Env, tenant: Tenant, tenantId: string, input: FileInput): Promise<Json> {
+  return runCompat(putFileEffect(env, tenant, tenantId, input));
 }
 
 /** A file's metadata, or Anthropic's not-found error (`File \`file_…\` not found.`). */
-export async function loadFile(tenant: Tenant, id: string): Promise<Json> {
-  const doc = /^file_[A-Za-z0-9_-]{1,128}$/.test(id) ? ((await tenant.compatGet(NS_FILE, id)) as FileDoc | null) : null;
-  if (!doc) throw new CompatError(404, "not_found_error", `File \`${id.slice(0, 128)}\` not found.`);
+export const loadFileEffect = Effect.fn("AnthropicFiles.loadFile")(function*(tenant: Pick<Tenant, "compatGet">, id: string) {
+  const doc = /^file_[A-Za-z0-9_-]{1,128}$/.test(id) ? (yield* compatIO(() => tenant.compatGet(NS_FILE, id))) as FileDoc | null : null;
+  if (!doc) return yield* Effect.fail(new CompatError(404, "not_found_error", `File \`${id.slice(0, 128)}\` not found.`));
   return doc.file;
+});
+
+export function loadFile(tenant: Pick<Tenant, "compatGet">, id: string): Promise<Json> {
+  return runCompat(loadFileEffect(tenant, id));
 }
 
 /**
  * The bytes of a file that is not expired (an expired one reads as not found, as at Anthropic): an upload's from R2, a
  * session output's or a mounted copy's from the workspace commit they were made at.
  */
-export async function readFileBytes(env: Env, tenant: Tenant, tenantId: string, id: string): Promise<{ file: Json; bytes: Uint8Array }> {
-  const file = await loadFile(tenant, id);
-  if (isExpired(file)) throw new CompatError(404, "not_found_error", `File \`${id}\` has expired.`);
-  const doc = (await tenant.compatGet(NS_FILE, String(file.id))) as FileDoc | null;
+export const readFileBytesEffect = Effect.fn("AnthropicFiles.readFileBytes")(function*(env: Env, tenant: Pick<Tenant, "compatGet">, tenantId: string, id: string) {
+  const file = yield* loadFileEffect(tenant, id);
+  if (isExpired(file)) return yield* Effect.fail(new CompatError(404, "not_found_error", `File \`${id}\` has expired.`));
+  const doc = (yield* compatIO(() => tenant.compatGet(NS_FILE, String(file.id)))) as FileDoc | null;
   const committed = doc?.output ?? doc?.mounted;
-  if (committed) return { file, bytes: await readCommittedBytes(env, tenantId, file, committed) };
-  const obj = await bucket(env, tenantId).get(fileKey(tenantId, id));
-  if (!obj) throw notFound("File content", id);
-  return { file, bytes: new Uint8Array(await obj.arrayBuffer()) };
+  if (committed) return { file, bytes: yield* readCommittedBytes(env, tenantId, file, committed) };
+  const obj = yield* compatIO(() => bucket(env, tenantId).get(fileKey(tenantId, id)));
+  if (!obj) return yield* Effect.fail(notFound("File content", id));
+  return { file, bytes: new Uint8Array(yield* compatIO(() => obj.arrayBuffer())) };
+});
+
+export function readFileBytes(env: Env, tenant: Pick<Tenant, "compatGet">, tenantId: string, id: string): Promise<{ file: Json; bytes: Uint8Array }> {
+  return runCompat(readFileBytesEffect(env, tenant, tenantId, id));
 }
 
-export async function deleteFile(env: Env, tenant: Tenant, tenantId: string, id: string): Promise<void> {
-  await loadFile(tenant, id);
-  const doc = (await tenant.compatGet(NS_FILE, id)) as FileDoc | null;
+export const deleteFileEffect = Effect.fn("AnthropicFiles.deleteFile")(function*(env: Env, tenant: Tenant, tenantId: string, id: string) {
+  yield* loadFileEffect(tenant, id);
+  const doc = (yield* compatIO(() => tenant.compatGet(NS_FILE, id))) as FileDoc | null;
   if (doc?.output) {
     // The bytes are the workspace's; deleting the file only unpublishes it, for good.
-    await tenant.compatPut(NS_FILE_DELETED, id, { deleted_at: new Date().toISOString() });
+    yield* compatIO(() => tenant.compatPut(NS_FILE_DELETED, id, { deleted_at: new Date().toISOString() }));
   } else if (!doc?.mounted) {
-    await bucket(env, tenantId).delete(fileKey(tenantId, id));
+    yield* compatIO(() => bucket(env, tenantId).delete(fileKey(tenantId, id)));
   }
-  await tenant.compatDelete(NS_FILE, id);
-}
+  yield* compatIO(() => tenant.compatDelete(NS_FILE, id));
+}, Effect.uninterruptible);
 
 const MIME_BY_EXT: Record<string, string> = {
   txt: "text/plain", md: "text/markdown", csv: "text/csv", tsv: "text/tab-separated-values", json: "application/json",
@@ -180,10 +202,10 @@ function mimeFor(filename: string): string {
   return (dot > 0 && MIME_BY_EXT[filename.slice(dot + 1).toLowerCase()]) || "application/octet-stream";
 }
 
-async function outputFileId(sessionId: string, path: string, hash: string): Promise<string> {
-  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${sessionId}\n${path}\n${hash}`)));
-  return `file_${[...digest.slice(0, 12)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
-}
+const outputFileId = Effect.fn("AnthropicFiles.outputFileId")(function*(sessionId: string, path: string, hash: string) {
+  const digest = yield* compatIO(() => sha256Hex(`${sessionId}\n${path}\n${hash}`));
+  return `file_${digest.slice(0, 24)}`;
+});
 
 /**
  * Publishes the files committed under the session workspace's `mnt/session/outputs/` (subdirectories included) as
@@ -191,31 +213,31 @@ async function outputFileId(sessionId: string, path: string, hash: string): Prom
  * the command or tool that wrote it has committed, which bash and the file tools do as they finish. Idempotent: a
  * version already published (or deleted by the client) is left alone.
  */
-export async function publishSessionOutputs(
+export const publishSessionOutputsEffect = Effect.fn("AnthropicFiles.publishSessionOutputs")(function*(
   env: Env,
   tenant: Tenant,
   tenantId: string,
   sessionId: string,
   repo: { lineage: string; branch: string },
-): Promise<void> {
+) {
   const cfs = new CamelFsClient(env, tenantId);
-  const head = (await cfs.history(repo.lineage, { ref: repo.branch, limit: 1 })).commits[0]?.commit;
+  const head = (yield* compatIO(() => cfs.history(repo.lineage, { ref: repo.branch, limit: 1 }))).commits[0]?.commit;
   if (!head) return;
   // At the commit, not the branch: a ref with a running VM lists the live (uncommitted) workspace.
-  const listed = await cfs.ls(repo.lineage, { at: head, path: OUTPUTS_REPO_DIR, recursive: true });
+  const listed = yield* compatIO(() => cfs.ls(repo.lineage, { at: head, path: OUTPUTS_REPO_DIR, recursive: true }));
   const files = listed.entries
     .filter((e) => e.type === "file" && e.path.startsWith(`${OUTPUTS_REPO_DIR}/`))
     .sort((a, b) => a.path.localeCompare(b.path));
   if (files.length > MAX_SESSION_OUTPUTS) {
-    throw new CompatError(
+    return yield* Effect.fail(new CompatError(
       413,
       "request_too_large",
       `The session has ${files.length} files in /mnt/session/outputs/; at most ${MAX_SESSION_OUTPUTS} can be published`,
-    );
+    ));
   }
   for (const entry of files) {
-    const id = await outputFileId(sessionId, entry.path, entry.hash);
-    if (await tenant.compatGet(NS_FILE_DELETED, id)) continue;
+    const id = yield* outputFileId(sessionId, entry.path, entry.hash);
+    if (yield* compatIO(() => tenant.compatGet(NS_FILE_DELETED, id))) continue;
     const filename = entry.path.slice(entry.path.lastIndexOf("/") + 1);
     const doc: FileDoc = {
       file: {
@@ -231,15 +253,19 @@ export async function publishSessionOutputs(
       },
       output: { lineage: repo.lineage, commit: listed.commit, path: entry.path, hash: entry.hash },
     };
-    await tenant.compatPut(NS_FILE, id, doc, sessionId, { ifAbsent: true });
+    yield* compatIO(() => tenant.compatPut(NS_FILE, id, doc, sessionId, { ifAbsent: true }));
   }
+});
+
+export function publishSessionOutputs(env: Env, tenant: Tenant, tenantId: string, sessionId: string, repo: { lineage: string; branch: string }): Promise<void> {
+  return runCompat(publishSessionOutputsEffect(env, tenant, tenantId, sessionId, repo));
 }
 
 /**
  * A session's copy of a file mounted into it (`resources`): a new session-scoped file with its own id, the uploaded
  * file's name, type and size, not downloadable, its bytes read from the commit that mounted it.
  */
-export async function putMountedCopy(tenant: Tenant, sessionId: string, original: Json, source: CommittedSource): Promise<Json> {
+export const putMountedCopyEffect = Effect.fn("AnthropicFiles.putMountedCopy")(function*(tenant: Tenant, sessionId: string, original: Json, source: CommittedSource) {
   const id = newId("file");
   const file: Json = {
     id,
@@ -252,26 +278,30 @@ export async function putMountedCopy(tenant: Tenant, sessionId: string, original
     scope: { id: sessionId, type: "session" },
     size_bytes: original.size_bytes,
   };
-  await tenant.compatPut(NS_FILE, id, { file, mounted: source } satisfies FileDoc, sessionId);
+  yield* compatIO(() => tenant.compatPut(NS_FILE, id, { file, mounted: source } satisfies FileDoc, sessionId));
   return file;
+});
+
+export function putMountedCopy(tenant: Tenant, sessionId: string, original: Json, source: CommittedSource): Promise<Json> {
+  return runCompat(putMountedCopyEffect(tenant, sessionId, original, source));
 }
 
 /** The bytes of a published session output, read from the commit it was published at. */
-export async function readOutputBytes(env: Env, tenantId: string, doc: FileDoc): Promise<Uint8Array> {
-  return readCommittedBytes(env, tenantId, doc.file, doc.output!);
-}
+export const readOutputBytesEffect = Effect.fn("AnthropicFiles.readOutputBytes")(function*(env: Env, tenantId: string, doc: FileDoc) {
+  return yield* readCommittedBytes(env, tenantId, doc.file, doc.output!);
+});
 
-async function readCommittedBytes(env: Env, tenantId: string, file: Json, src: CommittedSource): Promise<Uint8Array> {
+const readCommittedBytes = Effect.fn("AnthropicFiles.readCommittedBytes")(function*(env: Env, tenantId: string, file: Json, src: CommittedSource) {
   const size = Number(file.size_bytes);
   if (size > MAX_FILE_BYTES) {
-    throw new CompatError(413, "request_too_large", `File \`${String(file.id)}\` is ${size} bytes; downloads here are at most ${MAX_FILE_BYTES}`);
+    return yield* Effect.fail(new CompatError(413, "request_too_large", `File \`${String(file.id)}\` is ${size} bytes; downloads here are at most ${MAX_FILE_BYTES}`));
   }
-  const read = await new CamelFsClient(env, tenantId).read(src.lineage, { at: src.commit, path: src.path, limit: size + 1 });
+  const read = yield* compatIO(() => new CamelFsClient(env, tenantId).read(src.lineage, { at: src.commit, path: src.path, limit: size + 1 }));
   const bytes = read.base64 !== null && read.base64 !== undefined
     ? Uint8Array.from(atob(read.base64), (ch) => ch.charCodeAt(0))
     : new TextEncoder().encode(read.content ?? "");
   if (bytes.byteLength !== size) {
-    throw new CompatError(500, "api_error", `File \`${String(file.id)}\`: read ${bytes.byteLength} bytes at ${src.commit}, expected ${size}`);
+    return yield* Effect.fail(new CompatError(500, "api_error", `File \`${String(file.id)}\`: read ${bytes.byteLength} bytes at ${src.commit}, expected ${size}`));
   }
   return bytes;
-}
+});

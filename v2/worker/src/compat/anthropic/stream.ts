@@ -25,7 +25,10 @@
  *    whatever it finds (a confirmation answered through `/v2`, not the facade, is never logged). Without this the
  *    stream sent `agent.tool_result` and the next model request before the confirmation it followed.
  */
+import * as Effect from "effect/Effect";
+import * as Stream from "effect/Stream";
 import type { RunRecord } from "../../types.ts";
+import { compatIO, runCompat, toCompatFailure, type CompatFailure } from "./errors.ts";
 import type { ChildRow, SessionRosterEntry } from "./multiagent.ts";
 import {
   advanceTail,
@@ -41,6 +44,14 @@ import {
   type ToolRevision,
 } from "./mapping.ts";
 import { attributeOutcomeRun } from "./outcomes.ts";
+
+export function sessionEventStream(readable: ReadableStream<Uint8Array>): Stream.Stream<Uint8Array, CompatFailure> {
+  return Stream.fromReadableStream({ evaluate: () => readable, onError: toCompatFailure });
+}
+
+export function sessionEventFrame(type: string, data: Json): string {
+  return `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
+}
 
 export interface StreamSessionState {
   runs: RunRecord[];
@@ -81,6 +92,14 @@ export type StreamRead =
       held: boolean;
     };
 
+interface CursorOptions {
+  sessionId: string;
+  messageIds: MessageIdScheme;
+  sinceMs: number;
+}
+
+type OpenOptions = CursorOptions & { doc: StreamSessionDoc; seen?: Set<string> };
+
 export class SessionEventCursor {
   /** Event ids this connection sent (or that already existed when it opened). The caller adds what it sends. */
   readonly seen: Set<string>;
@@ -92,11 +111,11 @@ export class SessionEventCursor {
   private readonly waited = new Set<string>();
 
   private readonly src: SessionEventSource;
-  private readonly opts: { sessionId: string; messageIds: MessageIdScheme; sinceMs: number };
+  private readonly opts: CursorOptions;
 
   private constructor(
     src: SessionEventSource,
-    opts: { sessionId: string; messageIds: MessageIdScheme; sinceMs: number },
+    opts: CursorOptions,
     tail: HistoryTail | null,
     seen: Set<string>,
   ) {
@@ -112,12 +131,16 @@ export class SessionEventCursor {
    * The baseline: what already happened is not replayed. The state is read before the tail (rule 1), so a stop the
    * baseline seeds as seen has its tool use at or before the tail, and a tool use after the tail is sent with its stop.
    */
-  static async open(
+  static open(
     src: SessionEventSource,
-    opts: { sessionId: string; messageIds: MessageIdScheme; sinceMs: number; doc: StreamSessionDoc; seen?: Set<string> },
+    opts: OpenOptions,
   ): Promise<{ cursor: SessionEventCursor; state: StreamSessionState }> {
-    const state = await src.readState();
-    const tail = await src.readTail();
+    return runCompat(SessionEventCursor.openEffect(src, opts));
+  }
+
+  private static readonly openEffect = Effect.fn("SessionEventCursor.open")(function*(src: SessionEventSource, opts: OpenOptions) {
+    const state = yield* compatIO(() => src.readState());
+    const tail = yield* compatIO(() => src.readTail());
     const cursor = new SessionEventCursor(src, opts, tail, opts.seen ?? new Set());
     for (const ev of buildSessionEvents({
       history: [],
@@ -144,15 +167,22 @@ export class SessionEventCursor {
       cursor.seen.add(`sevt_hr_${run.id}`);
     }
     return { cursor, state };
-  }
+  });
 
   /** One rebuild: the events written since the last one that can go out now. */
-  async read(): Promise<StreamRead> {
+  read(): Promise<StreamRead> {
+    return runCompat(this.readEffect());
+  }
+
+  private readonly readEffect = Effect.fn("SessionEventCursor.read")(function*(this: SessionEventCursor): Effect.fn.Return<StreamRead, CompatFailure> {
     // The document is TenantDO's, independent of the agent's order: it is read alongside the state.
-    const [doc, state] = await Promise.all([this.src.readDoc(), this.src.readState()]);
+    const [doc, state] = yield* Effect.all([
+      compatIO(() => this.src.readDoc()),
+      compatIO(() => this.src.readState()),
+    ], { concurrency: "unbounded" });
     if (!doc) return { deleted: true };
     // Rule 1: history after the state.
-    const history = await this.src.readHistory(this.cursor);
+    const history = yield* compatIO(() => this.src.readHistory(this.cursor));
     const all = buildSessionEvents({
       history: history.messages,
       runs: state.runs,
@@ -211,5 +241,5 @@ export class SessionEventCursor {
       this.tail = advanceTail(this.tail, history.messages.map((m) => attributeOutcomeRun(m, state.runs)));
     }
     return { deleted: false, state, events, held };
-  }
+  });
 }

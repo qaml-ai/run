@@ -1,33 +1,77 @@
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import type { HttpServerResponse } from "effect/http";
+import { json } from "../../api/support.ts";
+
 /** Anthropic API error envelope: `{ type: "error", error: { type, message }, request_id }`. */
 
-export type AnthropicErrorType =
-  | "invalid_request_error"
-  | "authentication_error"
-  | "billing_error"
-  | "permission_error"
-  | "not_found_error"
-  | "request_too_large"
-  | "rate_limit_error"
-  | "api_error"
-  | "overloaded_error"
+const AnthropicErrorType = Schema.Literals([
+  "invalid_request_error",
+  "authentication_error",
+  "billing_error",
+  "permission_error",
+  "not_found_error",
+  "request_too_large",
+  "rate_limit_error",
+  "api_error",
+  "overloaded_error",
   // Memory stores (`memory.ts`): 409s with their own error types, as Managed Agents returns them.
-  | "conflict_error"
-  | "memory_path_conflict_error"
-  | "memory_precondition_failed_error";
+  "conflict_error",
+  "memory_path_conflict_error",
+  "memory_precondition_failed_error",
+]);
+export type AnthropicErrorType = typeof AnthropicErrorType.Type;
 
-export class CompatError extends Error {
-  readonly status: number;
-  readonly type: AnthropicErrorType;
+const CompatErrorFields = Schema.Struct({
+  status: Schema.Number,
+  type: AnthropicErrorType,
+  message: Schema.String,
   /** More fields of the error object (`conflicting_memory_id`, `conflicting_path`). */
-  readonly extra?: Record<string, string>;
+  extra: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
+});
+type CompatErrorFields = typeof CompatErrorFields.Type;
 
-  constructor(status: number, type: AnthropicErrorType, message: string, extra?: Record<string, string>) {
-    super(message);
-    this.name = "CompatError";
-    this.status = status;
-    this.type = type;
-    if (extra) this.extra = extra;
+export class CompatError extends Schema.TaggedError<CompatError>()("CompatError", CompatErrorFields) {
+  constructor(fields: CompatErrorFields, options?: Schema.MakeOptions);
+  constructor(status: number, type: AnthropicErrorType, message: string, extra?: Record<string, string>);
+  constructor(
+    fields: CompatErrorFields | number,
+    typeOrOptions?: AnthropicErrorType | Schema.MakeOptions,
+    message?: string,
+    extra?: Record<string, string>,
+  ) {
+    if (typeof fields === "object") {
+      super(fields, typeof typeOrOptions === "object" ? typeOrOptions : undefined);
+    } else {
+      super({ status: fields, type: typeOrOptions as AnthropicErrorType, message: message!, ...(extra ? { extra } : {}) });
+    }
   }
+}
+
+export class CompatOperationError extends Schema.TaggedError<CompatOperationError>()("CompatOperationError", {
+  cause: Schema.Unknown,
+}) {}
+
+export type CompatFailure = CompatError | CompatOperationError;
+
+export function toCompatFailure(cause: unknown): CompatFailure {
+  return cause instanceof CompatError || cause instanceof CompatOperationError ? cause : new CompatOperationError({ cause });
+}
+
+export function compatFailureCause(error: unknown): unknown {
+  return error instanceof CompatOperationError ? error.cause : error;
+}
+
+export function compatIO<A>(run: () => PromiseLike<A>): Effect.Effect<A, CompatFailure> {
+  return Effect.tryPromise({ try: run, catch: toCompatFailure });
+}
+
+export function compatSync<A>(run: () => A): Effect.Effect<A, CompatFailure> {
+  return Effect.try({ try: run, catch: toCompatFailure });
+}
+
+export function runCompat<A>(effect: Effect.Effect<A, CompatFailure>): Promise<A> {
+  return Effect.runPromise(Effect.mapError(effect, compatFailureCause));
 }
 
 export function invalid(message: string): CompatError {
@@ -65,24 +109,35 @@ export function errorResponse(
   message: string,
   requestId = newRequestId(),
   extra?: Record<string, string>,
-): Response {
-  return Response.json(
-    { type: "error", error: { type, message, ...extra }, request_id: requestId },
-    { status, headers: { "request-id": requestId } },
-  );
+): HttpServerResponse.HttpServerResponse {
+  return respond(status, envelope(type, message, requestId, extra));
+}
+
+function envelope(type: AnthropicErrorType, message: string, requestId: string, extra?: Record<string, string>) {
+  return { type: "error", error: { type, message, ...extra }, request_id: requestId } as const;
 }
 
 /**
  * Any thrown value (CompatError, camelRun ApiError, or unknown) to an Anthropic-shaped error response. Unknown errors
  * are logged by name only and answered with a generic message: their text may carry request data.
  */
-export function toErrorResponse(err: unknown, requestId?: string): Response {
-  if (err instanceof CompatError) return errorResponse(err.status, err.type, err.message, requestId, err.extra);
+export function errorEnvelope(error: unknown, requestId = newRequestId()): { status: number; body: ReturnType<typeof envelope> } {
+  const err = compatFailureCause(error);
+  if (err instanceof CompatError) return { status: err.status, body: envelope(err.type, err.message, requestId, err.extra) };
   const e = err as { status?: unknown; code?: unknown; message?: unknown } | null;
   if (e && typeof e.status === "number" && e.status >= 400 && e.status < 600) {
     const code = typeof e.code === "string" ? `${e.code}: ` : "";
-    return errorResponse(e.status, typeForStatus(e.status), `${code}${typeof e.message === "string" ? e.message : "Request failed"}`, requestId);
+    return { status: e.status, body: envelope(typeForStatus(e.status), `${code}${typeof e.message === "string" ? e.message : "Request failed"}`, requestId) };
   }
   console.error({ message: "anthropic compat: unhandled error", error: err instanceof Error ? err.name : typeof err });
-  return errorResponse(500, "api_error", "Internal error", requestId);
+  return { status: 500, body: envelope("api_error", "Internal error", requestId) };
+}
+
+export function toErrorResponse(err: unknown, requestId?: string): HttpServerResponse.HttpServerResponse {
+  const { status, body } = errorEnvelope(err, requestId);
+  return respond(status, body);
+}
+
+function respond(status: number, body: ReturnType<typeof envelope>): HttpServerResponse.HttpServerResponse {
+  return json(body, status, { "request-id": body.request_id });
 }

@@ -10,10 +10,12 @@
  * The description and the rubric are kept in a facade document per outcome (`cma.outcome`, child of the session), not
  * in the session document (which holds at most 512 KB) and not in run records (read in bulk on every stream read).
  */
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { MAX_OUTCOME_DESCRIPTION_CHARS, MAX_OUTCOME_ITERATIONS, MAX_OUTCOME_RUBRIC_CHARS, OUTCOME_MARKER, type OutcomeEvaluation } from "../../pi/outcome-grader.ts";
 import type { Env, RunRecord } from "../../types.ts";
-import { invalid, notSupported } from "./errors.ts";
-import { readFileBytes } from "./files.ts";
+import { compatIO, invalid, notSupported, runCompat } from "./errors.ts";
+import { readFileBytesEffect } from "./files.ts";
 import { iso, isObj, type Json } from "./mapping.ts";
 
 export const NS_OUTCOME = "cma.outcome";
@@ -47,6 +49,7 @@ type Tenant = {
 };
 
 const EVENT_FIELDS = new Set(["type", "description", "rubric", "max_iterations"]);
+const isOutcomeIterations = Schema.is(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: MAX_OUTCOME_ITERATIONS })));
 
 /** Validates a `user.define_outcome` event. Every refusal is a 400 naming the field. */
 export function parseDefineOutcome(ev: Json): DefineOutcome {
@@ -71,7 +74,7 @@ export function parseDefineOutcome(ev: Json): DefineOutcome {
     throw invalid(`user.define_outcome: rubric.type must be 'text' or 'file', not '${String(r.type).slice(0, 64)}'`);
   }
   const max = ev.max_iterations;
-  if (max !== undefined && max !== null && (typeof max !== "number" || !Number.isInteger(max) || max < 1 || max > MAX_OUTCOME_ITERATIONS)) {
+  if (max !== undefined && max !== null && !isOutcomeIterations(max)) {
     throw invalid(`user.define_outcome: max_iterations must be an integer from 1 to ${MAX_OUTCOME_ITERATIONS}`);
   }
   return { description: ev.description, rubric, maxIterations: typeof max === "number" ? max : null };
@@ -89,18 +92,22 @@ export function checkInitialOutcomes(events: unknown): void {
 }
 
 /** The rubric's text: inline, or a Files API file that must be UTF-8 text. */
-export async function rubricText(env: Env, tenant: Tenant, tenantId: string, rubric: RubricParam): Promise<string> {
+export const rubricTextEffect = Effect.fn("AnthropicOutcomes.rubricText")(function*(env: Env, tenant: Pick<Tenant, "compatGet">, tenantId: string, rubric: RubricParam) {
   if (rubric.type === "text") return rubric.content;
-  const { bytes } = await readFileBytes(env, tenant as never, tenantId, rubric.file_id);
-  let text: string;
-  try {
-    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes);
-  } catch {
-    throw notSupported(`rubric file '${rubric.file_id}' is not UTF-8 text (send a Markdown or plain-text rubric)`);
+  const { bytes } = yield* readFileBytesEffect(env, tenant, tenantId, rubric.file_id);
+  const text = yield* Effect.try({
+    try: () => new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes),
+    catch: () => notSupported(`rubric file '${rubric.file_id}' is not UTF-8 text (send a Markdown or plain-text rubric)`),
+  });
+  if (!text.trim()) return yield* Effect.fail(invalid(`user.define_outcome: rubric file '${rubric.file_id}' is empty`));
+  if (text.length > MAX_OUTCOME_RUBRIC_CHARS) {
+    return yield* Effect.fail(invalid(`user.define_outcome: rubric file '${rubric.file_id}' is longer than camelRun's limit of ${MAX_OUTCOME_RUBRIC_CHARS} characters`));
   }
-  if (!text.trim()) throw invalid(`user.define_outcome: rubric file '${rubric.file_id}' is empty`);
-  if (text.length > MAX_OUTCOME_RUBRIC_CHARS) throw invalid(`user.define_outcome: rubric file '${rubric.file_id}' is longer than camelRun's limit of ${MAX_OUTCOME_RUBRIC_CHARS} characters`);
   return text;
+});
+
+export function rubricText(env: Env, tenant: Pick<Tenant, "compatGet">, tenantId: string, rubric: RubricParam): Promise<string> {
+  return runCompat(rubricTextEffect(env, tenant, tenantId, rubric));
 }
 
 /** The agent's prompt for an outcome: the task, and the rubric it will be graded on. */
@@ -138,25 +145,38 @@ export function outcomeInputIteration(text: string): number | null {
   return m ? Number(m[1]) - 1 : null;
 }
 
-export async function saveOutcome(tenant: Tenant, doc: OutcomeDoc): Promise<void> {
-  await tenant.compatPut(NS_OUTCOME, doc.outcome_id, doc, doc.session_id);
+export const saveOutcomeEffect = Effect.fn("AnthropicOutcomes.saveOutcome")(function*(tenant: Tenant, doc: OutcomeDoc) {
+  yield* compatIO(() => tenant.compatPut(NS_OUTCOME, doc.outcome_id, doc, doc.session_id));
+});
+
+export function saveOutcome(tenant: Tenant, doc: OutcomeDoc): Promise<void> {
+  return runCompat(saveOutcomeEffect(tenant, doc));
 }
 
 /** The session's outcome documents by outcome id (only read when its runs have outcomes). */
-export async function loadOutcomes(tenant: Tenant, sessionId: string): Promise<Map<string, OutcomeDoc>> {
+export const loadOutcomesEffect = Effect.fn("AnthropicOutcomes.loadOutcomes")(function*(tenant: Tenant, sessionId: string) {
   const out = new Map<string, OutcomeDoc>();
   let after: string | undefined;
   for (let page = 0; page < 50; page++) {
-    const res = await tenant.compatList(NS_OUTCOME, { parent: sessionId, limit: 200, order: "asc", ...(after ? { after } : {}) });
+    const res = yield* compatIO(() => tenant.compatList(NS_OUTCOME, { parent: sessionId, limit: 200, order: "asc", ...(after ? { after } : {}) }));
     for (const d of res.docs as OutcomeDoc[]) out.set(d.outcome_id, d);
     if (!res.next) break;
     after = res.next;
   }
   return out;
+});
+
+export function loadOutcomes(tenant: Tenant, sessionId: string): Promise<Map<string, OutcomeDoc>> {
+  return runCompat(loadOutcomesEffect(tenant, sessionId));
 }
 
-export async function deleteOutcomes(tenant: Tenant, sessionId: string): Promise<void> {
-  for (const id of (await loadOutcomes(tenant, sessionId)).keys()) await tenant.compatDelete(NS_OUTCOME, id);
+export const deleteOutcomesEffect = Effect.fn("AnthropicOutcomes.deleteOutcomes")(function*(tenant: Tenant, sessionId: string) {
+  const outcomes = yield* loadOutcomesEffect(tenant, sessionId);
+  for (const id of outcomes.keys()) yield* compatIO(() => tenant.compatDelete(NS_OUTCOME, id));
+});
+
+export function deleteOutcomes(tenant: Tenant, sessionId: string): Promise<void> {
+  return runCompat(deleteOutcomesEffect(tenant, sessionId));
 }
 
 /** Fills the description, rubric and `max_iterations` of `user.define_outcome` events built from run records. */

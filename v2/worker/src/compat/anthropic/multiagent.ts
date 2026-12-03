@@ -14,8 +14,10 @@
  * camelRun's child agents cannot hand a custom tool call or a confirmation to the session's client yet, and a child
  * that ran an `always_ask` tool without asking would widen the agent's policy.
  */
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { DELEGATE_TOOL_NAMES, delegateHandleId, definitionOfChildKey, type DelegateRoster } from "../../lib/delegate-roster.ts";
-import { invalid, notSupported } from "./errors.ts";
+import { compatIO, invalid, notSupported, runCompat } from "./errors.ts";
 import { sessionAgentSnapshot, TOOLSET_TYPE, type Json } from "./mapping.ts";
 
 export const MULTIAGENT_TYPE = "multiagent_20261001";
@@ -25,7 +27,7 @@ export const MAX_ROSTER = 20;
 /** At most 25 child threads per session (Managed Agents' limit; idle ones count until archived). */
 export const MAX_CHILD_THREADS = 25;
 
-const AGENT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const isAgentId = Schema.is(Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,128}$/)));
 
 function isObj(v: unknown): v is Json {
   return typeof v === "object" && v !== null && !Array.isArray(v);
@@ -34,7 +36,7 @@ function isObj(v: unknown): v is Json {
 /** A roster entry as stored before resolution: `{type: "agent", id, version?}` or `{type: "self"}`. */
 function parseEntry(raw: unknown, where: string, allowAdvisor: boolean): Json {
   if (typeof raw === "string") {
-    if (!AGENT_ID_RE.test(raw)) throw invalid(`${where}: '${raw}' is not an agent id`);
+    if (!isAgentId(raw)) throw invalid(`${where}: '${raw}' is not an agent id`);
     return { type: "agent", id: raw };
   }
   if (!isObj(raw)) throw invalid(`${where}: expected an agent id, {type: "agent", id, version?} or {type: "self"}`);
@@ -43,7 +45,7 @@ function parseEntry(raw: unknown, where: string, allowAdvisor: boolean): Json {
     return { type: "self" };
   }
   if (raw.type === "agent") {
-    if (typeof raw.id !== "string" || !AGENT_ID_RE.test(raw.id)) throw invalid(`${where}.id: expected an agent id`);
+    if (!isAgentId(raw.id)) throw invalid(`${where}.id: expected an agent id`);
     if (raw.version !== undefined && raw.version !== null && (!Number.isInteger(raw.version) || (raw.version as number) < 1)) {
       throw invalid(`${where}.version: expected a positive integer`);
     }
@@ -193,11 +195,19 @@ const BLOCKER_HINT =
  * `multiagent` of its own, is not the coordinator itself (that is `{type: "self"}`), and can run as a camelRun child;
  * names are unique across the roster (a `self` entry is listed under the coordinator's name).
  */
-export async function resolveMultiagent(
+export function resolveMultiagent(
   block: Json | null,
   agent: Json,
   lookup: (id: string, version?: number) => Promise<Json | null>,
 ): Promise<Json | null> {
+  return runCompat(resolveRoster(block, agent, lookup));
+}
+
+const resolveRoster = Effect.fn("Multiagent.resolveRoster")(function*(
+  block: Json | null,
+  agent: Json,
+  lookup: (id: string, version?: number) => Promise<Json | null>,
+) {
   if (!block) return null;
   const { entries, inline } = rosterOf(block);
   const where = block.type === COORDINATOR_TYPE ? "multiagent.agents" : "multiagent.subagents.predefined_agents";
@@ -205,34 +215,34 @@ export async function resolveMultiagent(
   const resolved: Json[] = [];
   for (const [i, e] of entries.entries()) {
     if (e.type === "self") {
-      if (names.has(String(agent.name))) throw invalid(`${where}[${i}]: agent names must be unique across the roster ('${String(agent.name)}', the coordinator's name, is listed for {type: "self"})`);
+      if (names.has(String(agent.name))) return yield* Effect.fail(invalid(`${where}[${i}]: agent names must be unique across the roster ('${String(agent.name)}', the coordinator's name, is listed for {type: "self"})`));
       names.add(String(agent.name));
       resolved.push({ type: "self" });
       continue;
     }
-    if (agent.id && e.id === agent.id) throw invalid(`${where}[${i}]: list the agent itself as {type: "self"}`);
-    const found = await lookup(e.id as string, e.version as number | undefined);
-    if (!found) throw invalid(`${where}[${i}]: agent '${String(e.id)}'${e.version ? ` version ${String(e.version)}` : ""} not found`);
+    if (agent.id && e.id === agent.id) return yield* Effect.fail(invalid(`${where}[${i}]: list the agent itself as {type: "self"}`));
+    const found = yield* compatIO(() => lookup(e.id as string, e.version as number | undefined));
+    if (!found) return yield* Effect.fail(invalid(`${where}[${i}]: agent '${String(e.id)}'${e.version ? ` version ${String(e.version)}` : ""} not found`));
     if (found.multiagent) {
-      throw invalid(`${where}[${i}]: agent '${String(e.id)}' has its own multiagent configuration; only one level of delegation is allowed`);
+      return yield* Effect.fail(invalid(`${where}[${i}]: agent '${String(e.id)}' has its own multiagent configuration; only one level of delegation is allowed`));
     }
     const blocker = delegationBlocker(found);
-    if (blocker) throw notSupported(`${where}[${i}]: agent '${String(e.id)}' has ${blocker}; ${BLOCKER_HINT}`);
+    if (blocker) return yield* Effect.fail(notSupported(`${where}[${i}]: agent '${String(e.id)}' has ${blocker}; ${BLOCKER_HINT}`));
     const name = String(found.name);
-    if (name === "self") throw invalid(`${where}[${i}]: an agent in the roster cannot be named 'self'`);
-    if (names.has(name)) throw invalid(`${where}[${i}]: agent names must be unique across the roster ('${name}')`);
+    if (name === "self") return yield* Effect.fail(invalid(`${where}[${i}]: an agent in the roster cannot be named 'self'`));
+    if (names.has(name)) return yield* Effect.fail(invalid(`${where}[${i}]: agent names must be unique across the roster ('${name}')`));
     names.add(name);
     resolved.push({ id: found.id, type: "agent", version: found.version });
   }
   if (entries.some((e) => e.type === "self") || inline) {
     const blocker = delegationBlocker(agent);
     if (blocker) {
-      throw notSupported(`multiagent: the coordinator has ${blocker}, and its {type: "self"} copies and inline agents run its tools; ${BLOCKER_HINT}`);
+      return yield* Effect.fail(notSupported(`multiagent: the coordinator has ${blocker}, and its {type: "self"} copies and inline agents run its tools; ${BLOCKER_HINT}`));
     }
   }
   if (block.type === COORDINATOR_TYPE) return { agents: resolved, type: COORDINATOR_TYPE };
   return { ...block, subagents: { ...(block.subagents as Json), predefined_agents: resolved } };
-}
+});
 
 /** One roster entry of a session: the definition its threads are made from. */
 export interface SessionRosterEntry {
