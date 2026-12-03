@@ -13,6 +13,8 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { creditState, creditUsage, lasts, onStarterCredit, spendRate, STARTER_MODEL, starterCredit } from "@/components/billing-banner";
 import { ErrorAlert, PageHeader } from "@/components/common";
 import { InfoTip } from "@/components/info-tip";
+import { MonthlyCapSection } from "@/components/monthly-cap";
+import { capReached, nextMonthStart } from "@/lib/billing";
 import { SettingsEmpty, SettingsRow, SettingsRows, SettingsSection, SettingsSections } from "@/components/settings-section";
 import { StatusBadge } from "@/components/status";
 import { api, useApi, type Billing, type LedgerEntry, type Me, type UsageResponse } from "@/lib/api";
@@ -275,6 +277,8 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
   }
 
   const monthSpend = data?.monthSpendUsd ?? spentThisMonth(usage.data);
+  // The cap, not credit, stops new runs: Raise cap (under Spending) is then the one primary action.
+  const reached = !!data && capReached(data, monthSpend);
   const tier = data?.tier ?? me.tier;
   const infra = Math.max(0, data?.infraCreditUsd ?? 0);
   const starter = data ? starterCredit(data) : 0;
@@ -331,6 +335,13 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
                     </p>
                   )}
                   {!empty && <Runway billing={data} amount={onStarter ? starter : data.balanceUsd} />}
+                  {reached && (
+                    // Credit isn't what stops runs now: say so here, beside Add credit.
+                    <p role="status" className="mt-3 flex items-start gap-2 text-[13px]/5">
+                      <TriangleAlert aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
+                      <span>Your monthly cap is reached, so new runs can't start until {nextMonthStart()} (UTC). Raise it under Spending.</span>
+                    </p>
+                  )}
                   {!onStarter && starter > 0 && (
                     <p className="mt-1 flex items-center gap-1 text-[13px]/5">
                       <span>
@@ -360,32 +371,35 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
                       </span>
                     </p>
                   )}
-                  <div className="text-muted-foreground mt-3 flex flex-wrap items-center gap-x-1 text-[13px]/[18px]">
-                    {monthSpend !== undefined ? (
-                      <>
-                        <span><span className="font-mono tabular-nums">{formatUsd(monthSpend)}</span> spent this month</span>
-                        <span aria-hidden="true">·</span>
-                      </>
-                    ) : !usage.error && (
-                      <>
-                        <Skeleton className="h-3.5 w-32" />
-                        <span aria-hidden="true">·</span>
-                      </>
-                    )}
-                    {data.monthlyCapUsd > 0 ? (
-                      <>
-                        <span>Monthly cap <span className="font-mono tabular-nums">{formatUsd(data.monthlyCapUsd)}</span></span>
-                        <InfoTip label="About the monthly cap">
-                          Once this month's spend reaches the cap, new runs stop until next month. To change it, email <a href={`mailto:${SUPPORT}`} className={LINK}>{SUPPORT}</a>.
-                        </InfoTip>
-                      </>
-                    ) : (
-                      <span>No monthly cap</span>
-                    )}
-                  </div>
+                  {/* Without the cap section (older servers), the cap stays here. */}
+                  {!data.monthlyCapControl && (
+                    <div className="text-muted-foreground mt-3 flex flex-wrap items-center gap-x-1 text-[13px]/[18px]">
+                      {monthSpend !== undefined ? (
+                        <>
+                          <span><span className="font-mono tabular-nums">{formatUsd(monthSpend)}</span> spent this month</span>
+                          <span aria-hidden="true">·</span>
+                        </>
+                      ) : !usage.error && (
+                        <>
+                          <Skeleton className="h-3.5 w-32" />
+                          <span aria-hidden="true">·</span>
+                        </>
+                      )}
+                      {data.monthlyCapUsd > 0 ? (
+                        <>
+                          <span>Monthly cap <span className="font-mono tabular-nums">{formatUsd(data.monthlyCapUsd)}</span></span>
+                          <InfoTip label="About the monthly cap">
+                            Once this month's spend reaches the cap, new runs stop until next month. To change it, email <a href={`mailto:${SUPPORT}`} className={LINK}>{SUPPORT}</a>.
+                          </InfoTip>
+                        </>
+                      ) : (
+                        <span>No monthly cap</span>
+                      )}
+                    </div>
+                  )}
                 </div>
                 <div className="flex shrink-0 flex-col items-start gap-2 sm:items-end">
-                  <Button onClick={() => setAddingCredit(true)}><Plus data-icon="inline-start" />Add credit</Button>
+                  <Button variant={reached ? "outline" : "default"} onClick={() => setAddingCredit(true)}><Plus data-icon="inline-start" />Add credit</Button>
                   {empty && (
                     <Link to="settings/models" className={cn(LINK, "text-[13px]/5")}>
                       {infra > 0 ? "or add a model key" : "or use your own model key"}
@@ -395,6 +409,7 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
               </CardContent>
             </Card>
           </SettingsSection>
+          <MonthlyCapSection billing={data} spend={monthSpend} reload={billing.reload} />
           <SettingsSection
             title="Plan and limits"
             description={<>What your account can run. To raise a limit, email <a href={`mailto:${SUPPORT}`} className={LINK}>{SUPPORT}</a>.</>}
