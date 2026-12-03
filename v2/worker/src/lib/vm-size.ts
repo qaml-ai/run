@@ -33,10 +33,16 @@
  *
  * Price: VM time is billed at Cloudflare's own cost for the size, with no margin (`vmUsdPerSecond`).
  */
-import { ApiError, type Env } from "../types.ts";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import { ConfigError, InternalDefectError, toApiError, ValidationError } from "../effect/errors.ts";
+import type { Env } from "../types.ts";
 
 export const VM_SIZES = ["standard-1", "standard-2", "standard-3", "standard-4"] as const;
-export type VmSize = (typeof VM_SIZES)[number];
+export const VmSizeSchema = Schema.Literals(VM_SIZES);
+export type VmSize = typeof VmSizeSchema.Type;
+export const isVmSize = Schema.is(VmSizeSchema);
+const decodeVmSize = Schema.decodeUnknownEffect(VmSizeSchema);
 
 /** The size VMs start at when an agent names none, unless the deployment's `CAMELFS_CONTAINER_INSTANCE` says otherwise. */
 export const DEFAULT_VM_SIZE: VmSize = "standard-2";
@@ -88,43 +94,50 @@ export function vmUsdPerSecond(size: VmSize): number {
   return Number((spec.vcpu * r.vcpuSecondUsd + spec.memoryGib * r.memoryGibSecondUsd + spec.diskGb * r.diskGbSecondUsd).toFixed(12));
 }
 
-export function isVmSize(v: unknown): v is VmSize {
-  return typeof v === "string" && (VM_SIZES as readonly string[]).includes(v);
-}
+type DefaultSizeEnv = Pick<Env, "CAMELFS_CONTAINER_INSTANCE">;
+type SizesEnv = Pick<Env, "CAMELFS_VM_SIZES" | "CAMELFS_CONTAINER_URL" | "CAMELFS_CONTAINER_DO" | "CAMELFS_TEST_HOOKS">;
+
+export const deploymentVmSizeEffect = Effect.fn("VmSize.deploymentDefault")((env: DefaultSizeEnv) => {
+  const v = env.CAMELFS_CONTAINER_INSTANCE || DEFAULT_VM_SIZE;
+  return decodeVmSize(v).pipe(Effect.mapError(() => new ConfigError({
+    code: "instance_type_misconfigured",
+    message: `CAMELFS_CONTAINER_INSTANCE '${v}' is not one of ${VM_SIZES.join(", ")}`,
+  })));
+});
 
 /** The deployment's default size (`CAMELFS_CONTAINER_INSTANCE`, else `standard-1`); another value is a config error. */
-export function deploymentVmSize(env: Pick<Env, "CAMELFS_CONTAINER_INSTANCE">): VmSize {
-  const v = env.CAMELFS_CONTAINER_INSTANCE || DEFAULT_VM_SIZE;
-  if (!isVmSize(v)) {
-    throw new ApiError(500, "instance_type_misconfigured", `CAMELFS_CONTAINER_INSTANCE '${v}' is not one of ${VM_SIZES.join(", ")}`);
-  }
-  return v;
+export function deploymentVmSize(env: DefaultSizeEnv): VmSize {
+  return Effect.runSync(deploymentVmSizeEffect(env).pipe(Effect.mapError(toApiError)));
 }
 
 /** The size an agent's VMs run at: its own, else the deployment's. */
-export function effectiveVmSize(size: VmSize | null | undefined, env: Pick<Env, "CAMELFS_CONTAINER_INSTANCE">): VmSize {
+export function effectiveVmSize(size: VmSize | null | undefined, env: DefaultSizeEnv): VmSize {
   return size ?? deploymentVmSize(env);
 }
+
+export const normalizeInstanceTypeEffect = Effect.fn("VmSize.normalize")(function*(
+  raw: unknown,
+  env: DefaultSizeEnv & SizesEnv,
+  field = "sandbox.instanceType",
+) {
+  if (raw == null) return null;
+  const defaultSize = yield* deploymentVmSizeEffect(env);
+  const size = yield* decodeVmSize(raw).pipe(Effect.mapError(() => new ValidationError({
+    code: "invalid_instance_type",
+    message: `\`${field}\` must be one of ${VM_SIZES.join(", ")}, or null for the default (${defaultSize})`,
+  })));
+  if (size === defaultSize) return null;
+  yield* assertVmSizesSupportedEffect(env);
+  return size;
+});
 
 /**
  * Validates `sandbox.instanceType` on an agent upsert: one of `VM_SIZES`, or null/absent for the deployment's default.
  * The default itself is stored as null (it needs no policy), and any other size is `501` where sizes are off.
  */
-export function normalizeInstanceType(
-  raw: unknown,
-  env: Pick<Env, "CAMELFS_CONTAINER_INSTANCE"> & SizesEnv,
-  field = "sandbox.instanceType",
-): VmSize | null {
-  if (raw === null || raw === undefined) return null;
-  if (!isVmSize(raw)) {
-    throw new ApiError(400, "invalid_instance_type", `\`${field}\` must be one of ${VM_SIZES.join(", ")}, or null for the default (${deploymentVmSize(env)})`);
-  }
-  if (raw === deploymentVmSize(env)) return null;
-  assertVmSizesSupported(env);
-  return raw;
+export function normalizeInstanceType(raw: unknown, env: DefaultSizeEnv & SizesEnv, field = "sandbox.instanceType"): VmSize | null {
+  return Effect.runSync(normalizeInstanceTypeEffect(raw, env, field).pipe(Effect.mapError(toApiError)));
 }
-
-type SizesEnv = Pick<Env, "CAMELFS_VM_SIZES" | "CAMELFS_CONTAINER_URL" | "CAMELFS_CONTAINER_DO" | "CAMELFS_TEST_HOOKS">;
 
 /**
  * Whether this deployment starts VMs at a chosen size (`CAMELFS_VM_SIZES=on`, Cloudflare Containers only). A local
@@ -136,14 +149,17 @@ export function vmSizesSupported(env: SizesEnv): boolean {
   return !env.CAMELFS_CONTAINER_URL || env.CAMELFS_TEST_HOOKS === "true";
 }
 
-export function assertVmSizesSupported(env: SizesEnv): void {
+export const assertVmSizesSupportedEffect = Effect.fn("VmSize.assertSupported")(function*(env: SizesEnv) {
   if (!vmSizesSupported(env)) {
-    throw new ApiError(
-      501,
-      "instance_type_unsupported",
-      "This camelRun deployment runs every workspace VM at its one instance type (choosing another needs Cloudflare Containers with CAMELFS_VM_SIZES=on)",
-    );
+    const message = "This camelRun deployment runs every workspace VM at its one instance type (choosing another needs Cloudflare Containers with CAMELFS_VM_SIZES=on)";
+    return yield* new InternalDefectError({
+      code: "instance_type_unsupported", legacyStatus: 501, message, cause: new Error(message),
+    });
   }
+});
+
+export function assertVmSizesSupported(env: SizesEnv): void {
+  Effect.runSync(assertVmSizesSupportedEffect(env).pipe(Effect.mapError(toApiError)));
 }
 
 /** The policy key of a stored size ("" for none: the deployment's default). */
@@ -152,6 +168,6 @@ export function vmSizeKey(size: VmSize | null | undefined): string {
 }
 
 /** What `ctx.container.start({ instance })` gets: the VM's own size, else the deployment's. */
-export function vmStartInstance(size: VmSize | null, env: Pick<Env, "CAMELFS_CONTAINER_INSTANCE">): VmSize {
-  return size ?? deploymentVmSize(env);
+export function vmStartInstance(size: VmSize | null, env: DefaultSizeEnv): VmSize {
+  return effectiveVmSize(size, env);
 }

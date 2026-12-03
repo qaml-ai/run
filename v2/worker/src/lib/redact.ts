@@ -2,15 +2,16 @@
 // secrets: a read returns each header name with the value "***", and secret-named fields are masked the same way.
 // URLs keep their shape but lose userinfo and credential-looking query values (`?api_key=…`).
 
+import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
+import { BadRequestError, NotFoundError, toApiError } from "../effect/errors.ts";
 import type { TenantDO } from "../tenant-do.ts";
-import { ApiError, type AgentUpsertInput } from "../types.ts";
+import type { AgentUpsertInput } from "../types.ts";
 
 const SECRET_KEY_RE = /^(token|agentToken|sealedToken|apiKey|secret|password|authorization)$/i;
+const parseUrl = Schema.decodeUnknownOption(Schema.URLFromString);
 export const REDACTED = "***";
-
-function redactHeaderRecord(headers: Record<string, unknown>): Record<string, string> {
-  return Object.fromEntries(Object.keys(headers).map((k) => [k, REDACTED]));
-}
 
 export function redactSecretObject(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(redactSecretObject);
@@ -20,7 +21,7 @@ export function redactSecretObject(value: unknown): unknown {
     if (key === "url" && typeof item === "string") {
       out[key] = redactUrl(item);
     } else if (key === "headers" && item && typeof item === "object" && !Array.isArray(item)) {
-      out[key] = redactHeaderRecord(item as Record<string, unknown>);
+      out[key] = Object.fromEntries(Object.keys(item).map((name) => [name, REDACTED]));
     } else if (SECRET_KEY_RE.test(key)) {
       out[key] = REDACTED;
     } else {
@@ -59,12 +60,9 @@ export function redactUrl(raw: unknown): unknown {
 
 // A previously saved placeholder cannot supply the credential for a new write.
 function maskUrl(raw: string, requireSavedValues: boolean): string | undefined {
-  let u: URL;
-  try {
-    u = new URL(raw);
-  } catch {
-    return REDACTED;
-  }
+  const parsed = parseUrl(raw);
+  if (parsed._tag === "None") return REDACTED;
+  const u = parsed.value;
   let changed = false;
   if (u.username || u.password) {
     if (requireSavedValues && (u.username === REDACTED || u.password === REDACTED)) return undefined;
@@ -73,7 +71,7 @@ function maskUrl(raw: string, requireSavedValues: boolean): string | undefined {
     changed = true;
   }
   for (const k of [...new Set(u.searchParams.keys())]) {
-    if (SECRET_PARAM_RE.test(k) || /^(apikey|api_key|access_token|key|token)$/i.test(k)) {
+    if (SECRET_PARAM_RE.test(k)) {
       if (requireSavedValues && u.searchParams.getAll(k).includes(REDACTED)) return undefined;
       u.searchParams.set(k, REDACTED);
       changed = true;
@@ -93,12 +91,8 @@ function savedValueAt(value: unknown, path: (string | number)[]): unknown {
 }
 
 function urlOrigin(url: unknown): string | null {
-  if (typeof url !== "string") return null;
-  try {
-    return new URL(url).origin;
-  } catch {
-    return null;
-  }
+  const parsed = parseUrl(url);
+  return parsed._tag === "Some" ? parsed.value.origin : null;
 }
 
 /**
@@ -110,6 +104,16 @@ export function restoreRedactedSecrets(
   incoming: AgentUpsertInput,
   sources: ReadonlyArray<AgentUpsertInput | null | undefined>,
 ): AgentUpsertInput {
+  return Effect.runSync(restoreRedactedSecretsEffect(incoming, sources).pipe(
+    Effect.map((config) => Redacted.value(config)), Effect.mapError(toApiError),
+  ));
+}
+
+/** Keep the result redacted in Effect logs until the write unwraps it. */
+export const restoreRedactedSecretsEffect = Effect.fn("Definition.restoreRedactedSecrets")(function*(
+  incoming: AgentUpsertInput,
+  sources: ReadonlyArray<AgentUpsertInput | null | undefined>,
+) {
   const errors: string[] = [];
   const named = (items: unknown, name: string) =>
     Array.isArray(items) ? items.filter(candidate => candidate?.name === name) : [];
@@ -163,26 +167,39 @@ export function restoreRedactedSecrets(
   if (Array.isArray(incoming.tools)) result.tools = incoming.tools.map(item => restoreItem(item, "tools"));
   if (errors.length) {
     const suffix = errors.length > 1 ? ` (${errors.length - 1} more like it)` : "";
-    throw new ApiError(400, "redacted_value_unmatched", errors[0] + suffix);
+    return yield* new BadRequestError({ code: "redacted_value_unmatched", message: errors[0] + suffix });
   }
-  return result;
-}
+  return Redacted.make(result);
+});
 
-export async function restoreDefinitionForWrite(
+export const restoreDefinitionForWriteEffect = Effect.fn("Definition.restoreForWrite")(function*(
+  tenant: Pick<TenantDO, "getDefinition">,
+  slug: string,
+  incoming: AgentUpsertInput,
+  secretsFrom?: string,
+) {
+  if (!JSON.stringify([incoming.mcpServers, incoming.tools]).includes(REDACTED)) return Redacted.make(incoming);
+  // Separate RPCs work with older TenantDOs. A concurrent write can restore a prior saved value, never a placeholder.
+  const [current, source] = yield* Effect.promise(() => Promise.all([
+    tenant.getDefinition(slug),
+    secretsFrom === undefined ? null : tenant.getDefinition(secretsFrom),
+  ]));
+  if (secretsFrom !== undefined && !source) {
+    return yield* new NotFoundError({
+      code: "definition_not_found", message: `Definition '${secretsFrom}' (secretsFrom) not found`,
+    });
+  }
+  return yield* restoreRedactedSecretsEffect(incoming, [current?.config, source?.config]);
+});
+
+export function restoreDefinitionForWrite(
   tenant: Pick<TenantDO, "getDefinition">,
   slug: string,
   incoming: AgentUpsertInput,
   secretsFrom?: string,
 ): Promise<AgentUpsertInput> {
-  if (!JSON.stringify([incoming.mcpServers, incoming.tools]).includes(REDACTED)) return incoming;
-  // Separate RPCs work with older TenantDOs. A concurrent write can restore a prior saved value, never a placeholder.
-  const [current, source] = await Promise.all([
-    tenant.getDefinition(slug),
-    secretsFrom === undefined ? null : tenant.getDefinition(secretsFrom),
-  ]);
-  if (secretsFrom !== undefined && !source) {
-    throw new ApiError(404, "definition_not_found", `Definition '${secretsFrom}' (secretsFrom) not found`);
-  }
-  return restoreRedactedSecrets(incoming, [current?.config, source?.config]);
+  return Effect.runPromise(restoreDefinitionForWriteEffect(tenant, slug, incoming, secretsFrom).pipe(
+    Effect.map((config) => Redacted.value(config)), Effect.mapError(toApiError),
+  ));
 }
 

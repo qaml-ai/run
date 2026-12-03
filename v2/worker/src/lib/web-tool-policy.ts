@@ -22,7 +22,12 @@
  * web tools unrestricted. The Worker asks it first (`webToolsSupport`, `lib/agent-policy.ts`) and checks the stored
  * config afterwards, as for sandbox policies.
  */
-import { ApiError } from "../types.ts";
+import * as Effect from "effect/Effect";
+import * as Predicate from "effect/Predicate";
+import * as Schema from "effect/Schema";
+import * as SchemaGetter from "effect/SchemaGetter";
+import { ForbiddenError, ValidationError, toApiError } from "../effect/errors.ts";
+import type { ApiError } from "../types.ts";
 
 /** What `webToolsSupport()` answers on code that applies these options. */
 export const WEB_TOOLS_POLICY_VERSION = 1;
@@ -85,21 +90,24 @@ export interface DomainEntry {
   path: string;
 }
 
+function splitDomain(raw: string): DomainEntry {
+  const entry = raw.endsWith("/") ? raw.slice(0, -1) : raw;
+  const slash = entry.indexOf("/");
+  return slash < 0 ? { host: entry, path: "" } : { host: entry.slice(0, slash), path: entry.slice(slash) };
+}
+
 /**
  * Why `raw` is not a valid domain entry (a message to prefix with the list and position), or null when it is. A
  * single trailing `/` is ignored. `withPath`: a `web_search` entry, which may carry a path.
  */
 export function domainEntryProblem(raw: unknown, withPath: boolean): string | null {
-  if (typeof raw !== "string") return "expected a string";
+  if (!Predicate.isString(raw)) return "expected a string";
   if (raw.length < 1 || raw.length > 255) return "a domain is 1 to 255 characters";
   if (/\s/.test(raw)) return "whitespace is not allowed in a domain";
   if (/[^\x21-\x7e]/.test(raw)) return 'non-ASCII characters are not supported; use the "xn--" (Punycode) form';
   if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) return 'a scheme is not allowed; provide a plain hostname like "example.com"';
   if (raw.includes("@")) return "credentials are not allowed in a domain";
-  const s = raw.endsWith("/") ? raw.slice(0, -1) : raw;
-  const slash = s.indexOf("/");
-  const hostPart = slash === -1 ? s : s.slice(0, slash);
-  const path = slash === -1 ? "" : s.slice(slash);
+  const { host: hostPart, path } = splitDomain(raw);
   if (hostPart.includes("*")) return 'wildcards are not supported; a domain already covers its subdomains (use "example.com")';
   if (hostPart.startsWith("[") || hostPart.split(":").length > 2) return 'IP addresses are not supported; provide a plain hostname like "example.com"';
   if (hostPart.includes(":")) return 'a port is not allowed; provide a plain hostname like "example.com"';
@@ -127,9 +135,8 @@ export function domainEntryProblem(raw: unknown, withPath: boolean): string | nu
 
 /** Parses an entry `domainEntryProblem` accepted. */
 export function parseDomainEntry(raw: string): DomainEntry {
-  const s = raw.endsWith("/") ? raw.slice(0, -1) : raw;
-  const slash = s.indexOf("/");
-  return slash === -1 ? { host: s.toLowerCase(), path: "" } : { host: s.slice(0, slash).toLowerCase(), path: s.slice(slash) };
+  const { host, path } = splitDomain(raw);
+  return { host: host.toLowerCase(), path };
 }
 
 /** An entry as stored: lowercased host, the path as given, no trailing `/`. */
@@ -175,7 +182,7 @@ export function domainRefusal(rules: WebDomainRules | undefined, url: string | U
 
 /** The error a web tool throws for a URL its lists exclude: code `url_not_allowed`, the code first in the text too. */
 export function urlNotAllowed(reason: string): ApiError {
-  return new ApiError(403, "url_not_allowed", `url_not_allowed: ${reason}`);
+  return toApiError(new ForbiddenError({ code: "url_not_allowed", message: `url_not_allowed: ${reason}` }));
 }
 
 /**
@@ -226,25 +233,24 @@ export function combineWebTools(parent: WebToolsPolicy | undefined, child: WebTo
   return normalizedOrUndefined(out);
 }
 
-function normalizedOrUndefined(p: WebToolsPolicy): WebToolsPolicy | undefined {
-  const empty = (o: object | undefined) => !o || Object.keys(o).length === 0;
-  const out: WebToolsPolicy = {};
-  if (!empty(p.search)) out.search = p.search;
-  if (!empty(p.fetch)) out.fetch = p.fetch;
-  return empty(out.search) && empty(out.fetch) ? undefined : out;
+function normalizedOrUndefined({ search, fetch }: WebToolsPolicy): WebToolsPolicy | undefined {
+  const present = (o: object | undefined) => o && Object.keys(o).length > 0;
+  const out = { ...(present(search) ? { search } : {}), ...(present(fetch) ? { fetch } : {}) };
+  return Object.keys(out).length ? out : undefined;
 }
+
+const locationFields = ["city", "region", "country", "timezone"] as const;
+const isLocationString = Schema.is(Schema.String.check(Schema.isBetweenLength(1, 255)));
 
 /** Validates `userLocation` (also the facades' `user_location` without `type`). */
 export function userLocationProblem(raw: unknown): string | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "expected an object";
-  const r = raw as Record<string, unknown>;
-  for (const k of ["city", "region", "country", "timezone"] as const) {
-    const v = r[k];
-    if (v === undefined || v === null) continue;
-    if (typeof v !== "string" || v.length < 1 || v.length > 255) return `${k}: expected a string of 1 to 255 characters`;
+  if (!Predicate.isObject(raw)) return "expected an object";
+  for (const k of locationFields) {
+    const v = raw[k];
+    if (v != null && !isLocationString(v)) return `${k}: expected a string of 1 to 255 characters`;
   }
-  if (typeof r.country === "string" && !/^[A-Z]{2}$/.test(r.country)) return "country: expected a two-letter ISO 3166-1 country code in uppercase, such as \"US\"";
-  if (typeof r.timezone === "string" && !validTimeZone(r.timezone)) return `timezone: '${r.timezone.slice(0, 64)}' is not an IANA time zone name`;
+  if (Predicate.isString(raw.country) && !/^[A-Z]{2}$/.test(raw.country)) return "country: expected a two-letter ISO 3166-1 country code in uppercase, such as \"US\"";
+  if (Predicate.isString(raw.timezone) && !validTimeZone(raw.timezone)) return `timezone: '${raw.timezone.slice(0, 64)}' is not an IANA time zone name`;
   return null;
 }
 
@@ -260,57 +266,78 @@ export function validTimeZone(tz: string): boolean {
 /** The location fields that are set, without `type` or nulls. */
 export function pickUserLocation(raw: Record<string, unknown>): UserLocation | undefined {
   const out: UserLocation = {};
-  for (const k of ["city", "region", "country", "timezone"] as const) if (typeof raw[k] === "string") out[k] = raw[k] as string;
+  for (const k of locationFields) {
+    const value = raw[k];
+    if (Predicate.isString(value)) out[k] = value;
+  }
   return Object.keys(out).length ? out : undefined;
 }
 
+const domainSchema = (withPath: boolean) => Schema.String.annotate({ message: "expected a string" }).check(
+  Schema.makeFilter((entry) => domainEntryProblem(entry, withPath) ?? true),
+).pipe(Schema.decodeTo(Schema.String, {
+  decode: SchemaGetter.transform(canonicalDomain), encode: SchemaGetter.passthrough<string>(),
+}));
+export const SearchDomainSchema = domainSchema(true);
+export const FetchDomainSchema = domainSchema(false);
+const decodeSearchDomain = Schema.decodeUnknownEffect(SearchDomainSchema);
+const decodeFetchDomain = Schema.decodeUnknownEffect(FetchDomainSchema);
+const isDomainList = Schema.is(Schema.declare<readonly unknown[]>(Array.isArray).check(Schema.isMaxLength(MAX_WEB_DOMAINS)));
+const isContentLimit = Schema.is(Schema.Number.check(Schema.makeFilter(Number.isInteger), Schema.isGreaterThanOrEqualTo(1)));
+const tools = {
+  search: ["allowedDomains", "blockedDomains", "userLocation"],
+  fetch: ["allowedDomains", "blockedDomains", "maxContentTokens"],
+} as const;
+
 /** Validates `webTools` on a native agent upsert. `null` clears it. */
-export function normalizeWebTools(raw: unknown, field = "webTools"): WebToolsPolicy | null {
+export const normalizeWebTools = (raw: unknown, field = "webTools"): WebToolsPolicy | null =>
+  Effect.runSync(normalizeWebToolsEffect(raw, field).pipe(Effect.mapError(toApiError)));
+
+export const normalizeWebToolsEffect = Effect.fn("WebToolsPolicy.normalize")(function*(raw: unknown, field = "webTools") {
   if (raw === null) return null;
-  const bad = (msg: string) => new ApiError(400, "invalid_request", `\`${field}\`${msg}`);
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw bad(" must be an object ({ search?, fetch? }) or null");
-  const r = raw as Record<string, unknown>;
-  for (const k of Object.keys(r)) if (k !== "search" && k !== "fetch") throw bad(`.${k} is not a web tool (search or fetch)`);
-  const list = (v: unknown, at: string, withPath: boolean): string[] | undefined => {
-    if (v === undefined || v === null) return undefined;
-    if (!Array.isArray(v) || v.length > MAX_WEB_DOMAINS) throw bad(`.${at} must be an array of at most ${MAX_WEB_DOMAINS} domains`);
-    const out = new Set<string>();
-    v.forEach((d, i) => {
-      const problem = domainEntryProblem(d, withPath);
-      if (problem) throw bad(`.${at}.${i}: ${problem}`);
-      out.add(canonicalDomain(d as string));
-    });
-    return [...out].sort();
+  const bad = (msg: string) => new ValidationError({ code: "invalid_request", message: `\`${field}\`${msg}` });
+  if (!Predicate.isObject(raw)) return yield* bad(" must be an object ({ search?, fetch? }) or null");
+  const extra = Object.keys(raw).find((key) => !Object.hasOwn(tools, key));
+  if (extra !== undefined) return yield* bad(`.${extra} is not a web tool (search or fetch)`);
+  const list = function*(value: unknown, at: string, withPath: boolean) {
+    if (value == null) return undefined;
+    if (!isDomainList(value)) return yield* bad(`.${at} must be an array of at most ${MAX_WEB_DOMAINS} domains`);
+    const decode = withPath ? decodeSearchDomain : decodeFetchDomain;
+    const domains = new Set<string>();
+    for (let i = 0, length = value.length; i < length; i++) {
+      if (i in value) domains.add(yield* decode(value[i]).pipe(Effect.mapError((error) => bad(`.${at}.${i}: ${error.message}`))));
+    }
+    return [...domains].sort();
   };
   const out: WebToolsPolicy = {};
   for (const tool of ["search", "fetch"] as const) {
-    const t = r[tool];
-    if (t === undefined || t === null) continue;
-    if (typeof t !== "object" || Array.isArray(t)) throw bad(`.${tool} must be an object`);
-    const o = t as Record<string, unknown>;
-    const allowedFields = tool === "search" ? ["allowedDomains", "blockedDomains", "userLocation"] : ["allowedDomains", "blockedDomains", "maxContentTokens"];
-    for (const k of Object.keys(o)) if (!allowedFields.includes(k)) throw bad(`.${tool}.${k} is not a ${tool} option (${allowedFields.join(", ")})`);
-    const allowedDomains = list(o.allowedDomains, `${tool}.allowedDomains`, tool === "search");
-    const blockedDomains = list(o.blockedDomains, `${tool}.blockedDomains`, tool === "search");
+    const options = raw[tool];
+    if (options == null) continue;
+    if (!Predicate.isObject(options)) return yield* bad(`.${tool} must be an object`);
+    const fields: readonly string[] = tools[tool];
+    const extra = Object.keys(options).find((key) => !fields.includes(key));
+    if (extra !== undefined) return yield* bad(`.${tool}.${extra} is not a ${tool} option (${fields.join(", ")})`);
+    const allowedDomains = yield* list(options.allowedDomains, `${tool}.allowedDomains`, tool === "search");
+    const blockedDomains = yield* list(options.blockedDomains, `${tool}.blockedDomains`, tool === "search");
     const rules: WebDomainRules = { ...(allowedDomains ? { allowedDomains } : {}), ...(blockedDomains ? { blockedDomains } : {}) };
     if (tool === "search") {
       let userLocation: UserLocation | undefined;
-      if (o.userLocation !== undefined && o.userLocation !== null) {
-        const problem = userLocationProblem(o.userLocation);
-        if (problem) throw bad(`.search.userLocation.${problem}`);
-        userLocation = pickUserLocation(o.userLocation as Record<string, unknown>);
+      if (options.userLocation != null) {
+        const problem = userLocationProblem(options.userLocation);
+        if (problem) return yield* bad(`.search.userLocation.${problem}`);
+        userLocation = pickUserLocation(options.userLocation as Record<string, unknown>);
       }
       out.search = { ...rules, ...(userLocation ? { userLocation } : {}) };
     } else {
-      const m = o.maxContentTokens;
-      if (m !== undefined && m !== null && (typeof m !== "number" || !Number.isInteger(m) || m < 1)) {
-        throw bad(".fetch.maxContentTokens must be a positive integer");
+      const maxContentTokens = options.maxContentTokens;
+      if (maxContentTokens != null && !isContentLimit(maxContentTokens)) {
+        return yield* bad(".fetch.maxContentTokens must be a positive integer");
       }
-      out.fetch = { ...rules, ...(typeof m === "number" ? { maxContentTokens: m } : {}) };
+      out.fetch = { ...rules, ...(maxContentTokens == null ? {} : { maxContentTokens }) };
     }
   }
   return normalizedOrUndefined(out) ?? null;
-}
+});
 
 /** A stable key for a policy ("" for none): what the Worker compares with what the agent's object stored. */
 export function webToolsKey(p: WebToolsPolicy | null | undefined): string {

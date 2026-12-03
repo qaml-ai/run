@@ -11,7 +11,11 @@
  *
  * Mirrors `NormalizeAccess` in v2/camelfsd/internal/cfcontainer/access.go.
  */
-import { ApiError } from "../types.ts";
+import * as Effect from "effect/Effect";
+import * as Predicate from "effect/Predicate";
+import * as Schema from "effect/Schema";
+import { ForbiddenError, toApiError, ValidationError } from "../effect/errors.ts";
+import type { ApiError } from "../types.ts";
 
 export interface WorkspaceAccess {
   /** Nothing the agent runs can change `/workspace`, and nothing is checkpointed. */
@@ -35,52 +39,49 @@ export interface WorkspaceAccess {
 
 export const MAX_READ_ONLY_PATHS = 16;
 
+const linkFlag = Schema.optional(Schema.NullOr(Schema.Boolean));
+export const WorkspaceAccessFlagsSchema = Schema.Struct({
+  sessionDir: linkFlag, memoryDir: linkFlag, readOnly: Schema.optional(Schema.Boolean),
+});
+const decodeFlags = Schema.decodeUnknownEffect(WorkspaceAccessFlagsSchema);
+const isString = Schema.is(Schema.String);
+const isPathList = Schema.is(Schema.declare<string[]>((value): value is string[] =>
+  Array.isArray(value) && !value.some((path) => !isString(path)),
+));
+const invalid = (message: string) => new ValidationError({ code: "invalid_request", message });
+
+export const normalizeWorkspaceAccessEffect = Effect.fn("WorkspaceAccess.normalize")(function*(raw: unknown) {
+  if (raw == null) return {};
+  if (!Predicate.isObject(raw)) {
+    return yield* invalid("workspace: expected an object { readOnly?, readOnlyPaths?, sessionDir?, memoryDir? }");
+  }
+  const flags = yield* decodeFlags(raw).pipe(Effect.mapError(({ issue }) => {
+    const field = issue._tag === "Composite" ? issue.issues[0] : issue;
+    return invalid(`workspace.${field._tag === "Pointer" ? String(field.path[0]) : "readOnly"}: expected a boolean`);
+  }));
+  const restriction = flags.readOnly ? { readOnly: true } : yield* normalizeReadOnlyPaths(raw.readOnlyPaths);
+  return withLinks(restriction, flags);
+});
+
 /** Cleans, dedupes and sorts; a path nested under another listed path is dropped. Throws 400 on a bad path. */
 export function normalizeWorkspaceAccess(raw: unknown): WorkspaceAccess {
-  if (raw === undefined || raw === null) return {};
-  if (typeof raw !== "object" || Array.isArray(raw)) {
-    throw new ApiError(400, "invalid_request", "workspace: expected an object { readOnly?, readOnlyPaths?, sessionDir?, memoryDir? }");
-  }
-  const input = raw as { readOnly?: unknown; readOnlyPaths?: unknown; sessionDir?: unknown; memoryDir?: unknown };
-  for (const k of ["sessionDir", "memoryDir"] as const) {
-    if (input[k] !== undefined && input[k] !== null && typeof input[k] !== "boolean") {
-      throw new ApiError(400, "invalid_request", `workspace.${k}: expected a boolean`);
-    }
-  }
-  return withLinks(normalizeRestriction(input), input as WorkspaceAccess);
+  return Effect.runSync(normalizeWorkspaceAccessEffect(raw).pipe(Effect.mapError(toApiError)));
 }
 
-/** `restriction` plus the session and memory directory flags of `from` (only when true). */
-function withLinks(restriction: WorkspaceAccess, from: WorkspaceAccess | undefined): WorkspaceAccess {
-  return {
-    ...restriction,
-    ...(from?.sessionDir === true ? { sessionDir: true } : {}),
-    ...(from?.memoryDir === true ? { memoryDir: true } : {}),
-  };
-}
-
-function normalizeRestriction(input: { readOnly?: unknown; readOnlyPaths?: unknown }): WorkspaceAccess {
-  if (input.readOnly !== undefined && typeof input.readOnly !== "boolean") {
-    throw new ApiError(400, "invalid_request", "workspace.readOnly: expected a boolean");
-  }
-  if (input.readOnly) return { readOnly: true };
-  if (input.readOnlyPaths === undefined || input.readOnlyPaths === null) return {};
-  if (!Array.isArray(input.readOnlyPaths) || input.readOnlyPaths.some((p) => typeof p !== "string")) {
-    throw new ApiError(400, "invalid_request", "workspace.readOnlyPaths: expected an array of strings");
-  }
-  if (input.readOnlyPaths.length > MAX_READ_ONLY_PATHS) {
-    throw new ApiError(400, "invalid_request", `workspace.readOnlyPaths: at most ${MAX_READ_ONLY_PATHS} paths`);
+function* normalizeReadOnlyPaths(paths: unknown): Effect.fn.Return<WorkspaceAccess, ValidationError> {
+  if (paths == null) return {};
+  if (!isPathList(paths)) return yield* invalid("workspace.readOnlyPaths: expected an array of strings");
+  if (paths.length > MAX_READ_ONLY_PATHS) {
+    return yield* invalid(`workspace.readOnlyPaths: at most ${MAX_READ_ONLY_PATHS} paths`);
   }
   const cleaned: string[] = [];
-  for (const raw of input.readOnlyPaths as string[]) {
-    let p = raw.trim().replace(/\\/g, "/");
-    if (p === "/workspace" || p.startsWith("/workspace/")) p = p.slice("/workspace".length);
-    const parts = p.split("/").filter((s) => s && s !== ".");
-    if (parts.length === 0) return { readOnly: true };
-    if (parts.includes("..") || p.includes("\0")) {
-      throw new ApiError(400, "invalid_request", `workspace.readOnlyPaths: invalid path '${raw}'`);
+  for (const raw of paths) {
+    const path = cleanRel(raw);
+    if (!path) return { readOnly: true };
+    if (/(^|\/)\.\.(\/|$)|\0/.test(path)) {
+      return yield* invalid(`workspace.readOnlyPaths: invalid path '${raw}'`);
     }
-    cleaned.push(parts.join("/"));
+    cleaned.push(path);
   }
   cleaned.sort();
   const out: string[] = [];
@@ -90,6 +91,15 @@ function normalizeRestriction(input: { readOnly?: unknown; readOnlyPaths?: unkno
     out.push(p);
   }
   return out.length ? { readOnlyPaths: out } : {};
+}
+
+/** `restriction` plus the session and memory directory flags of `from` (only when true). */
+function withLinks(restriction: WorkspaceAccess, flags: { sessionDir?: boolean | null; memoryDir?: boolean | null }): WorkspaceAccess {
+  return {
+    ...restriction,
+    ...(flags.sessionDir === true ? { sessionDir: true } : {}),
+    ...(flags.memoryDir === true ? { memoryDir: true } : {}),
+  };
 }
 
 export function isRestricted(access: WorkspaceAccess | undefined): boolean {
@@ -163,33 +173,36 @@ export function deniesRemove(access: WorkspaceAccess | undefined, path: string):
   return (access?.readOnlyPaths ?? []).some((p) => rel === "" || p.startsWith(`${rel}/`));
 }
 
+const workspaceReadOnly = (path?: string) => new ForbiddenError({
+  code: "workspace_read_only",
+  message: path
+    ? `workspace_read_only: '${path}' is in a read-only part of the workspace`
+    : "workspace_read_only: the workspace is read-only; write to /tmp instead",
+});
+
 export function workspaceReadOnlyError(path?: string): ApiError {
-  return new ApiError(
-    403,
-    "workspace_read_only",
-    path
-      ? `workspace_read_only: '${path}' is in a read-only part of the workspace`
-      : "workspace_read_only: the workspace is read-only; write to /tmp instead",
-  );
+  return toApiError(workspaceReadOnly(path));
 }
 
-/** Throws `workspace_read_only` (403) when an agent tool's write would change read-only content. */
-export function assertWorkspaceWritable(
-  access: WorkspaceAccess | undefined,
-  req: { puts?: Array<{ path: string }>; deletes?: string[]; moves?: Array<{ from: string; to: string }>; wholeTree?: boolean },
-): void {
+type WorkspaceChanges = { puts?: Array<{ path: string }>; deletes?: string[]; moves?: Array<{ from: string; to: string }> };
+type WriteRequest = WorkspaceChanges & { wholeTree?: boolean };
+export const assertWorkspaceWritableEffect = Effect.fn("WorkspaceAccess.assertWritable")(function*(
+  access: WorkspaceAccess | undefined, req: WriteRequest,
+) {
   if (!isRestricted(access)) return;
   // A restore or checkpoint acts on the whole tree, read-only paths included.
-  if (req.wholeTree) throw workspaceReadOnlyError();
+  if (req.wholeTree) return yield* workspaceReadOnly();
   const denied = deniedWritePath(access, req);
-  if (denied !== null) throw workspaceReadOnlyError(denied || undefined);
+  if (denied !== null) return yield* workspaceReadOnly(denied);
+});
+
+/** Throws `workspace_read_only` (403) when an agent tool's write would change read-only content. */
+export function assertWorkspaceWritable(access: WorkspaceAccess | undefined, req: WriteRequest): void {
+  Effect.runSync(assertWorkspaceWritableEffect(access, req).pipe(Effect.mapError(toApiError)));
 }
 
 /** First path of a write request that the policy refuses, or null. */
-export function deniedWritePath(
-  access: WorkspaceAccess | undefined,
-  req: { puts?: Array<{ path: string }>; deletes?: string[]; moves?: Array<{ from: string; to: string }> },
-): string | null {
+export function deniedWritePath(access: WorkspaceAccess | undefined, req: WorkspaceChanges): string | null {
   if (!isRestricted(access)) return null;
   for (const p of req.puts ?? []) if (deniesWrite(access, p.path)) return p.path;
   for (const p of req.deletes ?? []) if (deniesRemove(access, p)) return p;
