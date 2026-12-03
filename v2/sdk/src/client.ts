@@ -1,11 +1,12 @@
 import { AgentHandle, waitForAgentDeletion, type AgentTransport } from "./agent.ts";
 import { isLocalTool, toWireToolDefinition } from "./tools.ts";
 import { createChannelsApi } from "./channels.ts";
+import { makeTransport, missingApiKey, resolveClientOptions, runRequest } from "./http.ts";
 import { verifyWebhook } from "./webhooks.ts";
 import {
-  CamelRunError, type AccountSettings, type AddCreditsInput, type AgentConfig, type AgentDeleteOptions, type AgentDeletion, type AgentDefinition, type AgentListPage, type AgentSummary, type ListAgentsOptions,
+  type AccountSettings, type AddCreditsInput, type AgentConfig, type AgentDeleteOptions, type AgentDeletion, type AgentDefinition, type AgentListPage, type AgentSummary, type ListAgentsOptions,
   type ApiToken, type BillingInfo, type BillingOptions, type CamelRunAdminOptions, type CamelRunOptions, type CreatedTenant, type CreateTenantOptions, type CreateTokenInput,
-  type DecisionRequest, type DecisionResult, type DefinitionConfig, type FetchLike,
+  type DecisionRequest, type DecisionResult, type DefinitionConfig,
   type GenerateImageInput, type ImageRecord, type ListModelsOptions, type ListSkillsOptions, type ModelInfo, type RenderImageOptions, type RenderedImage, type LocalTool, type ProviderConfig, type RepoCommit,
   type RepoDiffOptions, type RepoDiffResult, type RepoEntry, type RepoGrepMatch, type RepoInfo, type RepoLeaseRefInput,
   type RepoLeaseRefResult, type RepoReadResult, type RepoUpdateRefInput, type RepoUpdateRefResult,
@@ -14,13 +15,7 @@ import {
   type TranscriptionResult, type WebhookEndpoint, type WebSocketConstructorLike,
 } from "./types.ts";
 
-export const DEFAULT_BASE_URL = "https://run.camelai.com";
-
-/** `process.env` where there is one (Node, Bun, Deno); nothing in browsers and Workers. */
-function readEnv(): Record<string, string | undefined> {
-  const proc = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process;
-  return proc?.env ?? {};
-}
+export { DEFAULT_BASE_URL } from "./http.ts";
 
 function buildQuery(params: Record<string, string | number | boolean | undefined>): string {
   const qs = new URLSearchParams();
@@ -59,41 +54,20 @@ function base64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
-async function throwHttpError(res: ResponseLike, fallbackPath: string): Promise<never> {
-  const raw = await res.text().catch(() => "");
-  let code = `http_${res.status}`;
-  let message = raw || `Request to ${fallbackPath} failed with status ${res.status}`;
-  if (raw) {
-    try {
-      const parsed = JSON.parse(raw) as { error?: { code?: string; message?: string } | string; message?: string };
-      if (parsed.error && typeof parsed.error === "object") {
-        if (parsed.error.code) code = parsed.error.code;
-        if (parsed.error.message) message = parsed.error.message;
-      } else if (typeof parsed.error === "string") message = parsed.error;
-      else if (typeof parsed.message === "string") message = parsed.message;
-    } catch {}
-  }
-  throw new CamelRunError(message, { code, status: res.status });
-}
-
 export class CamelRunAdmin {
   readonly baseUrl: string;
-  private readonly adminKey: string;
-  private readonly fetchImpl: FetchLike;
+  private readonly http: ReturnType<typeof makeTransport>;
 
   constructor(options: CamelRunAdminOptions) {
     this.baseUrl = options.baseUrl.replace(/\/+$/, "");
-    this.adminKey = options.adminKey;
-    this.fetchImpl = options.fetch ?? (globalThis.fetch.bind(globalThis) as unknown as FetchLike);
+    this.http = makeTransport(this.baseUrl, { "X-Admin-Key": options.adminKey }, options.fetch);
   }
 
   async createTenant(input: { name: string; initialCreditsUsd?: number }): Promise<CreatedTenant> {
-    const res = await this.fetchImpl(`${this.baseUrl}/v2/tenants`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Admin-Key": this.adminKey },
+    const res = await runRequest(this.http.requestRaw("POST", "/v2/tenants", {
+      headers: { "Content-Type": "application/json" },
       body: JSON.stringify(input),
-    });
-    if (!res.ok) await throwHttpError(res, "/v2/tenants");
+    }));
     return (await res.json()) as CreatedTenant;
   }
 }
@@ -105,7 +79,7 @@ export class CamelRun {
 
   readonly baseUrl: string;
   readonly apiKey: string;
-  private readonly fetchImpl: FetchLike;
+  private readonly http: ReturnType<typeof makeTransport>;
   private readonly customFetch: boolean;
   private readonly wsImpl?: WebSocketConstructorLike;
   private readonly activeHandles = new Set<AgentHandle>();
@@ -297,15 +271,12 @@ export class CamelRun {
   };
 
   constructor(options: CamelRunOptions = {}) {
-    const env = readEnv();
-    const apiKey = options.apiKey ?? env.CAMELRUN_API_KEY;
-    if (apiKey === undefined) {
-      throw new CamelRunError("No API key: pass apiKey, or set CAMELRUN_API_KEY", { code: "missing_api_key" });
-    }
-    this.baseUrl = (options.baseUrl ?? env.CAMELRUN_URL ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
+    const { apiKey, baseUrl } = resolveClientOptions(options);
+    if (apiKey === undefined) throw missingApiKey().toCamelRunError();
+    this.baseUrl = baseUrl;
     this.apiKey = apiKey;
     this.customFetch = Boolean(options.fetch);
-    this.fetchImpl = options.fetch ?? (globalThis.fetch.bind(globalThis) as unknown as FetchLike);
+    this.http = makeTransport(baseUrl, { Authorization: `Bearer ${apiKey}` }, options.fetch);
     this.wsImpl = options.WebSocket;
     this.transport = {
       baseUrl: this.baseUrl, apiKey: this.apiKey, WebSocket: this.wsImpl,
@@ -332,22 +303,11 @@ export class CamelRun {
     return handle;
   }
 
-  private async requestRaw(method: string, path: string, init?: { headers?: Record<string, string>; body?: string; signal?: AbortSignal }): Promise<ResponseLike> {
-    const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
-      method,
-      headers: { Authorization: `Bearer ${this.apiKey}`, ...(init?.headers ?? {}) },
-      ...(init?.body !== undefined ? { body: init.body } : {}),
-      ...(init?.signal ? { signal: init.signal } : {}),
-    });
-    if (!res.ok) await throwHttpError(res, path);
-    return res;
+  private requestRaw(method: string, path: string, init?: { headers?: Record<string, string>; body?: string; signal?: AbortSignal }): Promise<ResponseLike> {
+    return runRequest(this.http.requestRaw(method, path, init));
   }
 
-  private async requestJson<T>(method: string, path: string, body?: unknown, init?: { headers?: Record<string, string>; signal?: AbortSignal }): Promise<T> {
-    const headers: Record<string, string> = { ...(init?.headers ?? {}) };
-    const encoded = body !== undefined ? ((headers["Content-Type"] = "application/json"), JSON.stringify(body)) : undefined;
-    const res = await this.requestRaw(method, path, { headers, body: encoded, signal: init?.signal });
-    const text = await res.text();
-    return text ? (JSON.parse(text) as T) : ({} as T);
+  private requestJson<T>(method: string, path: string, body?: unknown, init?: { headers?: Record<string, string>; signal?: AbortSignal }): Promise<T> {
+    return runRequest(this.http.requestJson(method, path, body, init)) as Promise<T>;
   }
 }

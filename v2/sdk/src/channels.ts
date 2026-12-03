@@ -1,4 +1,4 @@
-import { normalizeAgentEvent, parseSSE } from "./sse.ts";
+import { normalizeSSEMessage, parseSSE } from "./sse.ts";
 import type { AgentConfig, AgentEvent, ResponseLike } from "./types.ts";
 
 /**
@@ -139,10 +139,7 @@ export function createChannelsApi(transport: ChannelsTransport) {
         ...(options?.signal ? { signal: options.signal } : {}),
       });
       if (!res.body) throw new Error("The channel returned no stream");
-      for await (const msg of parseSSE(res.body, options?.signal)) {
-        try { yield normalizeAgentEvent(JSON.parse(msg.data) as unknown, msg.id, msg.event); }
-        catch { yield normalizeAgentEvent(msg.data, msg.id, msg.event); }
-      }
+      for await (const msg of parseSSE(res.body, options?.signal)) yield normalizeSSEMessage(msg);
     },
   });
   return {
