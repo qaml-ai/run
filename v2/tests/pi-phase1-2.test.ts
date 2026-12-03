@@ -596,7 +596,7 @@ test("Phase 2: pi/models.ts resolves Azure Luna vs Sol endpoints, BYOK overrides
   // Virtual alias parsing
   assert.deepEqual(parsePiModelRef("camelrun/default"), {
     provider: "azure",
-    modelId: "gpt-6.1-terra",
+    modelId: "gpt-6-luna",
   });
   assert.deepEqual(parsePiModelRef("mock/echo"), {
     provider: "mock",

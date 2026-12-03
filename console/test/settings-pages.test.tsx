@@ -533,6 +533,11 @@ describe("default model", () => {
     expect(screen.getByRole("status").textContent).toBe("Your starter credit pays for azure/gpt-6-luna, so that's what agents that follow the default run on. Once you add credit, they move to azure/gpt-6.1-terra.");
     cleanup();
 
+    renderDefault({ ...platform, platformDefaultModel: "azure/gpt-6-luna", effectiveDefaultModel: "azure/gpt-6-luna", starterCreditModel: "azure/gpt-6-luna" });
+    await waitFor(() => expect(picker()?.textContent).toBe("Platform default (azure/gpt-6-luna)"));
+    expect(screen.getByRole("status").textContent).toBe("Your starter credit pays for azure/gpt-6-luna, which is the platform default. Add credit or a provider key to run other models.");
+    cleanup();
+
     renderDefault({ ...platform, defaultModel: "openai/gpt-5", effectiveDefaultModel: "openai/gpt-5", starterCreditModel: "azure/gpt-6-luna", defaultModelAvailable: false, defaultModelUnavailableReason: "starter_credit_only" });
     const warning = await screen.findByText(/only pays for/);
     expect(warning.closest("p")?.textContent).toBe("Your starter credit only pays for azure/gpt-6-luna. Agents that follow the default can't run on openai/gpt-5 until you add credit or a key.");

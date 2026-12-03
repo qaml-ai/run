@@ -1529,3 +1529,95 @@ test("a decision batch counts each metered response, one with invalid output inc
   assert.equal(usage.reduce((sum, row) => sum + row.responses, 0), 100);
   assert.equal(Number(usage.reduce((sum, row) => sum + row.cost, 0).toFixed(8)), Number(settled[0]!.costUsd.toFixed(8)));
 });
+
+test("built-in platform default is azure/gpt-6-luna so default runs use starter credit without payment upfront while explicit models stay unchanged", async t => {
+  const makeTenant = async (cash: number) => {
+    const { ctx, drain } = objectState(t);
+    const env = {
+      AZURE_OPENAI_LUNA_ENDPOINT: "https://luna.example.test",
+      AZURE_OPENAI_LUNA_API_KEY: "test-luna",
+      ALLOW_DEV_VAULT_SECRET: "1",
+      TENANT_DO: { idFromName: (name: string) => name, get: () => tenant },
+    } as unknown as Env;
+    const tenant = new TenantDO(ctx, env);
+    await tenant.initTenant({
+      tenantId: "test", name: "fixture", initialCreditsUsd: cash, initialStarterCreditUsd: 1,
+      initialInfraCreditUsd: 5, monthlyCapUsd: 0, keyId: "test", keyPrefix: "test", keyHash: "fixture-hash",
+    });
+    await tenant.configureAbuseIdentity({ kind: "self_serve", email: "user@example.test", verified: true, provider: "github" });
+    const agents = bindTestAgents(t, env);
+    const key = await mintTenantApiKey("test");
+    await tenant.createApiKey({ id: key.id, name: "owner", prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
+    return { ctx, drain, env, tenant, agents, key };
+  };
+
+  // Both a $0 starter-credit tenant and a paid tenant default to azure/gpt-6-luna when DEFAULT_MODEL is unset.
+  for (const cash of [0, 5]) {
+    const { env, ctx, key } = await makeTenant(cash);
+    const headers = { authorization: `Bearer ${key.token}` };
+    const me = await (await app.fetch(new Request("https://test/v2/me", { headers }), env, ctx as unknown as ExecutionContext)).json() as Record<string, unknown>;
+    assert.equal(me.defaultModel, "azure/gpt-6-luna");
+    assert.equal(me.platformDefaultModel, "azure/gpt-6-luna");
+    const settings = await (await app.fetch(new Request("https://test/v2/settings", { headers }), env, ctx as unknown as ExecutionContext)).json() as Record<string, unknown>;
+    assert.equal(settings.defaultModel, null);
+    assert.equal(settings.platformDefaultModel, "azure/gpt-6-luna");
+    assert.equal(settings.effectiveDefaultModel, "azure/gpt-6-luna");
+  }
+
+  const { env, ctx, drain, agents, key } = await makeTenant(0);
+  const headers = { authorization: `Bearer ${key.token}`, "content-type": "application/json" };
+  const lunaModelsSeen: string[] = [];
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const req = new Request(input, init);
+    assert.equal(new URL(req.url).hostname, "luna.example.test");
+    assert.equal(new URL(req.url).pathname, "/openai/v1/responses");
+    const body = JSON.parse(await req.text()) as { model: string };
+    lunaModelsSeen.push(body.model);
+    return azureText("hi from luna", 100, 20);
+  });
+
+  // Agent created without model follows camelrun/default -> azure/gpt-6-luna and runs on starter credit with $0 cash.
+  const upsertDefault = await app.fetch(new Request("https://test/v2/agents/starter-default", {
+    method: "PUT", headers, body: JSON.stringify({ instructions: "Help fast." }),
+  }), env, ctx as unknown as ExecutionContext);
+  assert.equal(upsertDefault.status, 201);
+  const createdDefault = await upsertDefault.json() as { model: string };
+  assert.equal(createdDefault.model, "camelrun/default");
+
+  const runDefault = await app.fetch(new Request("https://test/v2/agents/starter-default/runs", {
+    method: "POST", headers, body: JSON.stringify({ prompt: "hello", wait: true }),
+  }), env, ctx as unknown as ExecutionContext);
+  assert.equal(runDefault.status, 200);
+  const runResult = await runDefault.json() as { status: string; text: string };
+  assert.equal(runResult.status, "completed");
+  assert.equal(runResult.text, "hi from luna");
+  for (const s of agents.states.values()) await s.drain();
+
+  const statelessDefault = await app.fetch(new Request("https://test/v2/runs", {
+    method: "POST", headers, body: JSON.stringify({ input: "hello" }),
+  }), env, ctx as unknown as ExecutionContext);
+  assert.equal(statelessDefault.status, 200);
+  assert.deepEqual(lunaModelsSeen, ["gpt-6-luna", "gpt-6-luna"]);
+  await drain();
+
+  const meAfter = await (await app.fetch(new Request("https://test/v2/me", {
+    headers: { authorization: `Bearer ${key.token}` },
+  }), env, ctx as unknown as ExecutionContext)).json() as { starterCreditUsd: number; balanceUsd: number };
+  assert.equal(meAfter.balanceUsd, 0);
+  assert.ok(meAfter.starterCreditUsd < 1);
+
+  // Explicit model requests for Terra still reject without cash and still preserve explicit configs.
+  const statelessTerra = await app.fetch(new Request("https://test/v2/runs", {
+    method: "POST", headers, body: JSON.stringify({ model: "azure/gpt-6.1-terra", input: "hello" }),
+  }), env, ctx as unknown as ExecutionContext);
+  assert.equal(statelessTerra.status, 402);
+  const errBody = await statelessTerra.json() as { error: { code: string; message: string } };
+  assert.equal(errBody.error.code, "insufficient_credits");
+  assert.match(errBody.error.message, /azure\/gpt-6-luna/);
+
+  const upsertExplicit = await app.fetch(new Request("https://test/v2/agents/explicit-terra", {
+    method: "PUT", headers, body: JSON.stringify({ model: "azure/gpt-6.1-terra", instructions: "Keep Terra." }),
+  }), env, ctx as unknown as ExecutionContext);
+  assert.equal(upsertExplicit.status, 201);
+  assert.equal((await upsertExplicit.json() as { model: string }).model, "azure/gpt-6.1-terra");
+});

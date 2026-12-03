@@ -130,7 +130,7 @@ Then, in each `wrangler.mine.jsonc`:
   `SVG_RENDERER`'s `service` in the API Worker, and `V2`'s `service` in the ingress. The container's `name` is the
   API Worker's name. If you rename a bucket, queue or dataset, change `bucket_name` (also `FONT_BUCKET` in the SVG
   renderer, which shares the media bucket), `queue` (producer and consumer) or `dataset`.
-- **`DEFAULT_MODEL`.** The built-in default, `azure/gpt-6.1-terra`, needs camelAI's Azure deployments. The example
+- **`DEFAULT_MODEL`.** The built-in default, `azure/gpt-6-luna`, needs camelAI's Azure deployments. The example
   sets `anthropic/claude-sonnet-5-5`; set it to a model one of your platform keys serves (`GET /v2/models` lists
   the usable ones; `?include=unavailable` adds the rest, each with its `unavailableReason`).
 - **Sign-up.** The example sets `SIGNUP_MODE` to `invite` on both Workers. Keep the two equal.
@@ -320,7 +320,7 @@ All in the example configs; you only change resource names.
 | `PUBLIC_HOSTNAMES` | none | Your public hostnames, comma separated, the first primary. Required on the ingress (which answers only on them, and 503 `public_hostnames_not_configured` without them); on the API Worker, OAuth accepts them as resource aliases and scan login answers on the primary |
 | `TOOL_IDENTITY_ISSUER` | none | `https://<host>/v2`, the `iss` of tool identity tokens. With `TOOL_IDENTITY_PRIVATE_JWK`, needed for webhook tools and MCP runtime auth |
 | `VOICE_PUBLIC_URL` | the request's origin | The public origin: OAuth issuer and resource, Stripe return URLs, voice callbacks |
-| `DEFAULT_MODEL` | `azure/gpt-6.1-terra` | The model of agents that name none. Set one your keys serve |
+| `DEFAULT_MODEL` | `azure/gpt-6-luna` | The model of agents that name none. Set one your keys serve |
 | `DURABLE_TASK_ENGINE` | none (required) | The engine of durable tasks (agent deletion, the ops rollup, OpenAI automations, the abuse stop and recovery): `cloudflare_workflows`, the Workflow bindings above (the example config), or `durable_object`, camelRun's own engine on a `DURABLE_TASK_DO` Durable Object (the self-host configs; [Durable tasks](self-host.md#durable-tasks)). Unset or unknown: those tasks answer `503 durable_task_engine_not_selected` / `durable_task_engine_unknown` |
 | `CAMELFS_BACKEND` | `cloudflare` when the camelFS DO and bucket are bound and `CAMELFS_URL` is unset | `cloudflare` (native, this guide) or `http` (an external camelfsd). Set it explicitly |
 | `CAMELFS_CONTAINER_INSTANCE` | `standard-2` | The default Containers instance type of a workspace (`standard-1` to `standard-4`), for agents that name none. On a fixed machine (a self-hosted or local daemon) it declares that machine's size, which is reported and billed; the self-host configs set `standard-1` |

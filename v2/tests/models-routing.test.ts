@@ -269,10 +269,10 @@ test("OpenAI /v1/responses routing, BYOK provider defaults, pricing, and full v1
     assert.equal(rOpenRouter.body.temperature, 0.5);
   });
 
-  await t.test("DEFAULT_MODEL_ID is azure/gpt-6.1-terra and both platform Azure models route to Responses with reasoning low", async () => {
+  await t.test("DEFAULT_MODEL_ID is azure/gpt-6-luna and both platform Azure models route to Responses with reasoning low", async () => {
     const defRes = await worker.fetch(`${origin}/_test/default-model`);
     assert.equal(defRes.status, 200);
-    assert.deepEqual(await defRes.json(), { defaultModelId: "azure/gpt-6.1-terra" });
+    assert.deepEqual(await defRes.json(), { defaultModelId: "azure/gpt-6-luna" });
 
     for (const model of ["azure/gpt-6.1-terra", "camelrun/default", ""]) {
       const resolved = await resolveEndpoint({ model, credentials: null });

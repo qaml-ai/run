@@ -438,7 +438,7 @@ export function assertPlatformModelPriced(rawModel: string, isByok: boolean, env
 }
 
 export const PLATFORM_AZURE_MODELS = new Set(["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"]);
-export const DEFAULT_MODEL_ID = "azure/gpt-6.1-terra";
+export const DEFAULT_MODEL_ID = "azure/gpt-6-luna";
 export const calculateCostUsd = calculatePiCostUsd;
 
 export function isUnscopedPlatformAzureModel(modelId: string, keyScope?: string | null): boolean {

@@ -237,6 +237,7 @@ const HOSTED_MCP_INSTRUCTIONS = `Manage durable agents, definitions, skills, sch
 
 - An agent is durable and keyed: the same key refers to the same agent and its conversation history until deleted. Agent tools accept either the agent's key or its id (agt_...).
 - Use upsert_agent to create or update an agent, configure_agent to patch specific settings, fork_agent to branch an agent's history/repo, and send_message to run a prompt (or pass wait: false and check progress with get_run).
+- Omit model in upsert_agent or upsert_definition to use the account default (whoami shows defaultModel and any starterCreditUsd/starterCreditModel; starter credit covers azure/gpt-6-luna with no payment upfront).
 - If a run pauses with status "input_required", inspect pending items with list_inputs and call answer_input with the inputId to resume the turn.
 - Use list_schedules, add_schedule, and delete_schedule to manage cron, interval, or one-shot wake-ups.
 - Use list_repos (paginated), list_files, read_file, write_file, and grep_files to inspect and edit versioned CamelFS repositories, and read_docs for concise API/MCP reference.`;
@@ -1153,7 +1154,7 @@ function createTenantMcpServer(
   register(
     "list_models",
     "List models",
-    "List available LLM models with provider, reasoning support, max tokens, pricing, and availability for this account.",
+    "List available LLM models with provider, reasoning support, max tokens, pricing, and availability for this account. Note: starter credit on new accounts covers only starterCreditModel from whoami; omit model in upsert_agent to use the account default.",
     {
       available: z
         .boolean()
@@ -1264,7 +1265,7 @@ function createTenantMcpServer(
     "Create or update a reusable agent definition by slug. Header values read back as \"***\"; sending \"***\" back keeps the saved value (same server or tool name and host).",
     {
       slug: z.string().min(1).max(80).describe("Definition slug identifier"),
-      model: z.string().optional().describe("Model ID from list_models"),
+      model: z.string().optional().describe("Optional model ID from list_models. Omit so agents follow the account default model."),
       instructions: z.string().optional().describe("System prompt / instructions"),
       language: z.string().nullable().optional().describe("Primary reply language (BCP 47 tag such as 'es-ES', or null to clear)"),
       builtins: z.array(z.enum(BUILTIN_SUITES)).optional().describe("Enabled built-in tool suites"),
@@ -1518,7 +1519,7 @@ function createTenantMcpServer(
     {
       key: z.string().min(1).max(80).describe("Durable key for the agent"),
       definition: z.string().optional().describe("Definition slug to inherit configuration from"),
-      model: z.string().optional().describe("Model ID from list_models"),
+      model: z.string().optional().describe("Optional model ID from list_models. Omit to use the account default model (covered by starter credit on new accounts)."),
       instructions: z.string().optional().describe("System prompt / instructions"),
       language: z.string().nullable().optional().describe("Primary reply language (BCP 47 tag such as 'es-ES', or null to clear)"),
       builtins: z.array(z.enum(BUILTIN_SUITES)).optional().describe("Enabled built-in tool suites"),

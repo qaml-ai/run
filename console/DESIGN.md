@@ -192,7 +192,7 @@ name an API term when someone needs it. En dash "–" for an empty value.
 | model providers | their proper names (`web/lib/providers.ts`); `openai` is **OpenAI** (an API key), `openai-codex` is **ChatGPT plan** (Codex models, a ChatGPT access token) |
 | API key prefix `cr_live_` | every key is **live**: "there's no test mode" |
 | key scope | **Model key set** |
-| `camelrun/default`, the account's default model | **Account default**, with the model it runs on today: "Account default (azure/gpt-6.1-terra)"; an agent on it **follows the default** (in lists, "azure/gpt-6.1-terra · default"); one with its own model **has a model of its own**. With none set, **Platform default**. Never show the alias |
+| `camelrun/default`, the account's default model | **Account default**, with the model it runs on today: "Account default (azure/gpt-6-luna)"; an agent on it **follows the default** (in lists, "azure/gpt-6-luna · default"); one with its own model **has a model of its own**. With none set, **Platform default**. Never show the alias |
 | platform key | **Included** ("billed from your credit") |
 | vm time, sandbox time, agent time | **Running time** ("agents at work"), the last row of any model list, under a rule |
 | responses | **Model calls** |

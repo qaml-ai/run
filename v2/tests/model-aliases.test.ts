@@ -28,7 +28,7 @@ test("camelrun/default is env.DEFAULT_MODEL, else DEFAULT_MODEL_ID", () => {
     provider: "openrouter",
     modelId: "meta/muse-ember",
   });
-  assert.deepEqual(parsePiModelRef("camelrun/default"), { provider: "azure", modelId: "gpt-6.1-terra" });
+  assert.deepEqual(parsePiModelRef("camelrun/default"), { provider: "azure", modelId: "gpt-6-luna" });
   assert.deepEqual(parsePiModelRef("camelrun/strong"), { provider: "openrouter", modelId: "google/gemini-4-carbon" });
   // The key lookup follows the same model.
   const env = { DEFAULT_MODEL: "openrouter/meta/muse-ember" } as never;

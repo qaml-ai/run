@@ -71,7 +71,7 @@ test("POST /v2/runs/text and /v2/runs support optional images and model with str
       vars: {
         ADMIN_SECRET: adminKey,
         VAULT_SECRET: "fixture-text-runs-vault-32-bytes!",
-        // Not DEFAULT_MODEL_ID (azure/gpt-6.1-terra): a text run with no model must take the configured default.
+        // Not DEFAULT_MODEL_ID (azure/gpt-6-luna): a text run with no model must take the configured default.
         DEFAULT_MODEL: "azure/gpt-6.2-sol",
         AZURE_OPENAI_SOL_ENDPOINT: mockUrl,
         AZURE_OPENAI_SOL_API_KEY: "fixture-azure-key",

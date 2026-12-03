@@ -83,7 +83,7 @@ Start here when you pick this repo up on a fresh machine.
 - `run.camelai.com/*` and `agents.camelai.dev/*` hit the ingress Worker (`v2/ingress`), which forwards `/v2`, the
   compatibility APIs and `/mcp` (v2 Hosted MCP) to the production Worker. Ingress serves the console and `/ops`
   and answers `410 V1_OPERATION_RETIRED` on `/v1` and `/clients`.
-  The production default model is `azure/gpt-6.1-terra`.
+  The production default model is `azure/gpt-6-luna`.
 - The agent engine is pi-durable only (Phase 5 and 6, 2026-11-24): the legacy turn loop, tools, providers and the
   QuickJS-wasi sandbox are gone. Codemode runs in its own Worker (`v2/codemode-sandbox`) on
   `@earendil-works/pi-codemode/cloudflare`. Compaction is pi-durable's native `CompactionTask`; `tool_search` is on by

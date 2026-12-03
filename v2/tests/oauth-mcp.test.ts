@@ -470,8 +470,9 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
   assert.equal(whoamiRes.status, 200);
   const whoamiMsg = await readMcpJson(whoamiRes);
   assert.equal(whoamiMsg?.result?.isError, undefined);
-  const whoamiData = JSON.parse(whoamiMsg?.result?.content?.[0]?.text ?? "{}") as { tenantId: string };
+  const whoamiData = JSON.parse(whoamiMsg?.result?.content?.[0]?.text ?? "{}") as { tenantId: string; defaultModel: string };
   assert.equal(whoamiData.tenantId, alice.tenantId);
+  assert.equal(whoamiData.defaultModel, "azure/gpt-6-luna");
 
   // Create an agent and run a turn via OAuth token (uses zero new TenantDO RPCs!)
   const upsertRes = await postMcp(
@@ -500,6 +501,33 @@ test("v2 OAuth 2.1 Authorization Server + Hosted MCP + Ops Attribution end-to-en
     jsonrpc: "2.0", id: 31, method: "tools/call", params: { name: "list_agents", arguments: { prefix: "chatgpt-helper" } },
   }, tokens.access_token));
   assert.equal(JSON.parse(listed?.result?.content[0].text).agents[0].keyScope, "oauth-keys");
+
+  // OAuth upsert_agent omitting model follows the account default (azure/gpt-6-luna)
+  const defaultUpsertRes = await postMcp(
+    "/mcp",
+    {
+      jsonrpc: "2.0",
+      id: 32,
+      method: "tools/call",
+      params: {
+        name: "upsert_agent",
+        arguments: {
+          key: "chatgpt-default",
+          instructions: "Helpful default OAuth agent",
+        },
+      },
+    },
+    tokens.access_token,
+  );
+  assert.equal(defaultUpsertRes.status, 200);
+  const defaultUpsertMsg = await readMcpJson(defaultUpsertRes);
+  assert.equal(defaultUpsertMsg?.result?.isError, undefined, JSON.stringify(defaultUpsertMsg));
+  const listedDefault = await readMcpJson(await postMcp("/mcp", {
+    jsonrpc: "2.0", id: 33, method: "tools/call", params: { name: "list_agents", arguments: { prefix: "chatgpt-default" } },
+  }, tokens.access_token));
+  const defaultAgentRow = JSON.parse(listedDefault?.result?.content[0].text).agents[0] as { model: string; effectiveModel: string };
+  assert.equal(defaultAgentRow.model, "camelrun/default");
+  assert.equal(defaultAgentRow.effectiveModel, "azure/gpt-6-luna");
 
   const sendRes = await postMcp(
     "/mcp",

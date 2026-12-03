@@ -360,7 +360,7 @@ Standard error envelope:
 - `GET /v2/settings` (scope `tenant:read`) / `PATCH /v2/settings` (full access): account settings, OAuth refused as on
   `/v2/me`. Today one: the account default model (V2-L15).
   ```json
-  { "defaultModel": "anthropic/claude-sonnet-5-5", "platformDefaultModel": "azure/gpt-6.1-terra",
+  { "defaultModel": "anthropic/claude-sonnet-5-5", "platformDefaultModel": "azure/gpt-6-luna",
     "effectiveDefaultModel": "anthropic/claude-sonnet-5-5", "defaultModelAvailable": true,
     "agents": { "followDefault": 12, "ownModel": 430, "ownModelInKeySet": 3 } }
   ```

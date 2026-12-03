@@ -461,6 +461,7 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   assert.equal(initRes.status, 200);
   const initParsed = await readMcpResponse(initRes);
   assert.equal(initParsed.resultMsg?.result?.serverInfo?.name, "camelrun");
+  assert.match(String(initParsed.resultMsg?.result?.instructions ?? ""), /Omit model in upsert_agent.*azure\/gpt-6-luna/);
 
   const listToolsRes = await postMcp(
     "/v2/mcp",
@@ -470,12 +471,16 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   assert.equal(listToolsRes.status, 200);
   const listedTools = (await readMcpResponse(listToolsRes)).resultMsg?.result?.tools as Array<{
     name: string;
+    description?: string;
     inputSchema: { properties: Record<string, { description?: string }> };
   }>;
   for (const name of ["upsert_definition", "upsert_agent", "configure_agent"]) {
     assert.equal(listedTools.find(tool => tool.name === name)?.inputSchema.properties.idleTtlSeconds?.description,
       "Accepted for compatibility; has no effect. Idle agents are never expired");
   }
+  assert.match(listedTools.find(tool => tool.name === "list_models")?.description ?? "", /starterCreditModel/);
+  assert.match(listedTools.find(tool => tool.name === "upsert_definition")?.inputSchema.properties.model?.description ?? "", /Omit/);
+  assert.match(listedTools.find(tool => tool.name === "upsert_agent")?.inputSchema.properties.model?.description ?? "", /Omit.*starter credit/);
   const toolNames = new Set(listedTools.map((tool) => tool.name));
   for (const expected of [
     "whoami",
@@ -554,6 +559,7 @@ test("v2 hosted tenant MCP (/v2/mcp) and per-agent MCP (/v2/agents/:idOrKey/mcp)
   const whoami = await callTenantTool("whoami", {});
   assert.equal(whoami.isError, false);
   assert.equal(whoami.json().tenantId, tenant.tenantId);
+  assert.ok(typeof whoami.json().defaultModel === "string" && whoami.json().defaultModel.length > 0);
 
   const billing = await callTenantTool("get_billing", {});
   assert.equal(billing.isError, false);

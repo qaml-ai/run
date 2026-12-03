@@ -148,7 +148,13 @@ export function DefaultModelSection({ onAddKey }: { onAddKey: (provider: string)
                     setError(undefined);
                     setSaved(false);
                   }}
-                  defaultOption={{ label: settings.starterCreditModel ? "Starter credit's model" : "Platform default", model: fallback, value: "" }}
+                  defaultOption={{
+                    label: settings.starterCreditModel && settings.starterCreditModel !== settings.platformDefaultModel
+                      ? "Starter credit's model"
+                      : "Platform default",
+                    model: fallback,
+                    value: "",
+                  }}
                 />
                 {dirty && (
                   <div className="flex gap-2 max-sm:order-last max-sm:*:flex-1">
@@ -241,7 +247,10 @@ function statusText({ error, dirty, saved, following, target, starter }: {
   }
   if (saved) return <span className="inline-flex items-center gap-1"><Check className="size-3.5" aria-hidden="true" />Saved. Agents that follow the default use it from their next run.</span>;
   if (starter?.starterCreditModel) {
-    return <>Your starter credit pays for <Id>{starter.starterCreditModel}</Id>, so that's what agents that follow the default run on. Once you add credit, they move to <Id>{starter.platformDefaultModel}</Id>.</>;
+    if (starter.platformDefaultModel && starter.platformDefaultModel !== starter.starterCreditModel) {
+      return <>Your starter credit pays for <Id>{starter.starterCreditModel}</Id>, so that's what agents that follow the default run on. Once you add credit, they move to <Id>{starter.platformDefaultModel}</Id>.</>;
+    }
+    return <>Your starter credit pays for <Id>{starter.starterCreditModel}</Id>, which is the platform default. Add credit or a provider key to run other models.</>;
   }
   return null;
 }

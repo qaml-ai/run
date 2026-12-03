@@ -22,7 +22,7 @@ function typedModel(id: string): Model {
 const TYPED = "__typed__";
 const DEFAULT = "__default__";
 
-/** The default the field can stand for, shown as "Account default (azure/gpt-6.1-terra)". */
+/** The default the field can stand for, shown as "Account default (azure/gpt-6-luna)". */
 export interface DefaultOption {
   /** "Account default" or "Platform default". */
   label: string;

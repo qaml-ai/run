@@ -115,8 +115,8 @@ function searchProbe(env: Env, id: DirectSearchProviderId): ProbeSpec {
 export function providerProbes(env: Env): ProbeSpec[] {
   return [
     ...DIRECT_SEARCH_PROVIDERS.map((id) => searchProbe(env, id)),
-    azureProbe("azure_sol", "Azure Sol (default model)", env.AZURE_OPENAI_SOL_ENDPOINT, env.AZURE_OPENAI_SOL_API_KEY, "gpt-6.1-terra"),
-    azureProbe("azure_luna", "Azure Luna (decisions)", env.AZURE_OPENAI_LUNA_ENDPOINT, env.AZURE_OPENAI_LUNA_API_KEY, "gpt-6-luna"),
+    azureProbe("azure_sol", "Azure Sol (gpt-6.1-terra)", env.AZURE_OPENAI_SOL_ENDPOINT, env.AZURE_OPENAI_SOL_API_KEY, "gpt-6.1-terra"),
+    azureProbe("azure_luna", "Azure Luna (default model)", env.AZURE_OPENAI_LUNA_ENDPOINT, env.AZURE_OPENAI_LUNA_API_KEY, "gpt-6-luna"),
     {
       family: "openai",
       label: "OpenAI",

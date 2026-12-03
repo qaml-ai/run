@@ -479,7 +479,7 @@
       ],
       "required": "optional",
       "feature": "models",
-      "default": "azure/gpt-6.1-terra",
+      "default": "azure/gpt-6-luna",
       "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
       "note": "Model for agents that name none; set one your platform keys serve"
     },
