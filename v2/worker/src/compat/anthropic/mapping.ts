@@ -591,7 +591,7 @@ export interface PendingInput {
 /** Events the facade itself records because camelRun history has no trace of them. */
 export interface LoggedEvent {
   id: string;
-  type: "user.interrupt" | "user.tool_confirmation" | "session.updated" | "system.message";
+  type: "user.interrupt" | "user.tool_confirmation" | "session.updated" | "system.message" | "session.status_terminated";
   processed_at: string;
   /** `system.message`: its text items (`system-message.ts`). */
   content?: Json[];
@@ -1191,7 +1191,7 @@ export function buildSessionEvents(input: {
     }
   }
   // Session updates go among the turns by their time.
-  const placed = placeSessionUpdates(events, input.logged.filter((e) => e.type === "session.updated" || e.type === "system.message"));
+  const placed = placeSessionUpdates(events, input.logged.filter((e) => e.type === "session.updated" || e.type === "system.message" || e.type === "session.status_terminated"));
   // In the stream a confirmation is older than the history read with it (the tool result it allowed or denied).
   return input.sinceMs !== undefined ? [...late, ...placed] : [...placed, ...late];
 }
