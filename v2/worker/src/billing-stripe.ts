@@ -246,7 +246,7 @@ export async function handleStripeWebhook(env: Env, request: Request): Promise<{
     await getTenantStub(env, info.tenant).addCredits({ amountUsd: info.creditMicros / 1e6, refId: `stripe:${intent}`, kind: "topup",
       ...(automatic ? { note: "Auto top-up", autoTopUpCustomer: typeof customer === "string" ? customer : customer?.id ?? null } : {}) });
   } else if (event.type === "charge.dispute.funds_reinstated" || (event.type === "charge.dispute.closed" && object.status === "won")) {
-    recordCamelRunAnalytics(env.ANALYTICS, {
+    recordCamelRunAnalytics(env, {
       event: "stripe_dispute_reinstated", tenantId: "", agentId: "",
       stripeWebhook: { eventId: stripeObjectId(event.id), eventType: event.type,
         paymentIntentId: stripeObjectId(object.payment_intent), objectId: stripeObjectId(object.id) },
@@ -281,7 +281,7 @@ export async function handleStripeWebhook(env: Env, request: Request): Promise<{
         creditMicros: info.creditMicros, totalCents: info.totalCents, amountCents: item.amount, automatic,
       }).catch(error => {
         if (extractApiError(error)?.code === "stripe_payment_pending") {
-          recordCamelRunAnalytics(env.ANALYTICS, {
+          recordCamelRunAnalytics(env, {
             event: "stripe_reversal_unmatched", tenantId: info.tenant, agentId: "",
             stripeWebhook: { eventId: stripeObjectId(event.id), eventType: event.type, paymentIntentId, objectId },
           });

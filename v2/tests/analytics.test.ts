@@ -204,7 +204,7 @@ test("pipeline: the same point, named, with the stream schema's fields", async (
       run!.tool_call_count, run!.files_changed_count, run!.image_count, run!.agent_ms, ...run!.extra],
     point.doubles,
   );
-  assert.equal(run!.schema_version, 1);
+  assert.equal(run!.schema_version, 2);
   assert.ok(!Number.isNaN(Date.parse(run!.ts)));
   const schema = JSON.parse(readFileSync(new URL("../config/analytics-pipeline-schema.json", import.meta.url), "utf8")) as { fields: Array<{ name: string }> };
   assert.deepEqual(schema.fields.map((f) => f.name).sort(), Object.keys(run!).sort(), "the stream schema and the record have the same fields");
