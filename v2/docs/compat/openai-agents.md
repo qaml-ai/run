@@ -84,11 +84,12 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 | `GET/DELETE /agents/sessions/{id}/artifacts[/{id}]`, `…/content` | Supported | Immutable snapshots of `/workspace/outputs`, published per turn (see Artifacts). `limit`, `after`, `order`, `environment_id`. Downloads up to 25 MiB. Delete removes the artifact; the file stays in the workspace |
 | `GET /agents/sessions/{id}/subagents[/{id}]`, `…/subagents/{id}/items`, `…/subagents/{id}/turns[/{id}[/items]]` | Supported | The session agent's delegated children (see Subagents and traces) |
 | `GET /agents/sessions/{id}/traces` | Supported | One OTLP JSON trace per root turn that ended, built from camelRun's run, history and child runs |
-| `POST/GET /agents/environments`, `GET /agents/environments/{id}` | Partial | `openai_hosted`, with `network` enforced (see Network policy) and up to 10 `vault_ids` (see Vaults). Usable as `environment_id`. `files` on a stored environment are 400 (pass them inline in the session's `environment`) |
-| `/agents/environments/templates`, `/agents/environments/{id}/files` | Not supported | 400 |
+| `POST/GET /agents/environments`, `GET /agents/environments/{id}` | Partial | `openai_hosted`, with `network` enforced (see Network policy) and up to 10 `vault_ids` (see Vaults). Usable as `environment_id`. `files` on a stored environment are 400 (pass them inline in the session's `environment`). `GET …/{id}` also takes a session's own environment id |
+| `POST/GET /agents/environments/{id}/files` | Supported | Writes into and lists a session's live workspace (see Environment files after creation) |
+| `POST/GET /agents/environments/templates`, `GET/POST/DELETE /agents/environments/templates/{id}` | Partial | `name`, `network`, `packages`, `files`, `env`, `setup_commands`; usable as `environment_template_id` (see Environment templates). Skills, plugins, capability directories and the desktop are 400, as everywhere |
 | `/agents/automations` (CRUD, pause, resume), `…/invocations` | Partial | `existing_session` and `new_session` targets (see Automations). A manual invocation delivers now |
 | `POST/GET /files`, `GET/DELETE /files/{id}`, `GET /files/{id}/content` | Supported | Purposes `user_data`, `vision`, `assistants`; up to 20 MiB per file; `expires_after`; a `user_data` file's content is a 400, as at OpenAI. See Files API |
-| `POST/GET /vaults`, `GET/POST/DELETE /vaults/{id}`, `…/credentials[/{id}]` | Partial | `static_bearer` and `mcp_oauth` credentials (refreshed by camelRun); `environment_variable` is 400 (see Vaults) |
+| `POST/GET /vaults`, `GET/POST/DELETE /vaults/{id}`, `…/credentials[/{id}]` | Partial | `static_bearer`, `mcp_oauth` (refreshed by camelRun) and `environment_variable` credentials (see Vaults) |
 | `/assistants` | Gone | 410, as at OpenAI since 2026-08-26 |
 | `POST /_camelrun/import` | camelRun only | Copies files, agents, sessions (with history), artifacts and automations from OpenAI. See below |
 
@@ -96,8 +97,8 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 
 - **Tools:** `computer_use`, the `automations` tool, stdio MCP servers, and MCP
   `connection_origin: environment`.
-- **Environment fields:** `self_hosted`, `plugins`, `skills`, `capability_directories`, `desktop` and
-  `environment_template_id`. `files` on a stored environment (`POST /agents/environments`) and `files` alongside
+- **Environment fields:** `self_hosted`, `plugins`, `skills`, `capability_directories` and `desktop` (also on a
+  template). `files` on a stored environment, or from the template of one, (`POST /agents/environments`) and `files` alongside
   `environment_id`. `packages.system` outside Debian's name grammar (see Environments below).
 - **Files:** uploads with purpose `batch`, `fine-tune` or `evals` (camelRun has no Batch, Fine-tuning or Evals API).
 
@@ -253,6 +254,74 @@ files; inline ones within the 4 MiB request body, uploaded ones up to 128 MiB in
 - Files on a stored environment, or alongside `environment_id`, are a 400 `unsupported_parameter`: the facade writes
   files into one session's workspace, and a stored environment is shared by many sessions.
 - A write that fails leaves no session, as a first turn that cannot start.
+
+### Environment files after creation
+
+`client.beta.agents.environments.files` (`POST` and `GET /agents/environments/{environment_id}/files`, and the SDK's
+`upload` helper, which uploads to `POST /files` first) writes into and lists the live workspace of the session whose
+`environment.id` it names:
+
+- **Create** takes `{ type: "inline", path, data }` or `{ type: "file_id", file_id, path }` (`type` defaults from the
+  fields given) and answers `201` with OpenAI's `EnvironmentFile`: `{ environment_id, object:
+  "agent.environment.file", path, size_bytes }`. The file is committed to the session's repository on its workspace
+  branch, and written into its running sandbox when one is up (the session agent is the write's holder), so the next
+  turn sees it. As at OpenAI, an existing regular file at the path is replaced; upload between turns. An inline file
+  is at most 5 MiB before base64 (OpenAI's limit; the request body may be 8 MiB); a `file_id` file is at most the
+  Files API's 20 MiB. Errors name the field: `path`, `data`, or `file_id` (404 for a file that is not the tenant's,
+  expired or deleted).
+- **List** is OpenAI's token page `{ object: "page", data, has_more, next }`: the workspace's files (not `.git` or the
+  facade's own upload area), ordered by case-sensitive path components, `desc` by default. `limit` 1 to 100 (default
+  20), `order`, `path` (an absolute directory inside `/workspace`: the files anywhere below it; one that does not exist
+  lists nothing), and `page` (the previous page's `next`; keep `path`, `order` and `limit`). These are the files of the
+  workspace as last committed: a turn's changes once it ends.
+- **Which environment.** A session with an inline `environment` has an id of its own (`env_…`), the one to use. A
+  session created with `environment_id` shows the stored environment's id; camelRun gives each such session its own
+  workspace, so that id works here while exactly one session uses it. Before any session uses a stored environment,
+  or once several do, it is a 400 `unsupported_parameter` (`param: environment_id`) saying so: camelRun does not
+  prewarm one sandbox per stored environment. An unknown id, or another tenant's, is OpenAI's 404.
+- **Not shown in `environment.files`.** A session's `environment.files` stays the list it was created with; the list
+  route shows what is in the workspace now.
+- Which session an environment id names is recorded (`oai.env_session` documents) when the session is created; the
+  first request for a session made before this release finds it by reading up to 2,000 sessions once.
+
+## Environment templates
+
+`client.beta.agents.environments.templates` (`/agents/environments/templates`) keeps reusable `openai_hosted`
+configuration, OpenAI's `EnvironmentTemplate`:
+
+- **Create** (`201`) and **update** take `name` (1 to 256 characters), `network`, `packages`, `files` (`inline` and
+  `file_id`, at most 50), `env` and `setup_commands`, validated as an environment's are. An update replaces each field
+  it gives and keeps the others; `null` resets a field (`name: null` clears the name, `network: null` is the default
+  policy). Any other parameter is `400 unknown_parameter`; `skills`, `plugins`, `capability_directories` and
+  `desktop.enabled: true` are `400 unsupported_parameter`. A `file_id` must be the tenant's live file (404 naming
+  `files[i].file_id`).
+- **Reads** (retrieve, list with `after`, `limit`, `order`, create and update answers) never show `env`, setup
+  commands or inline file contents: an inline file is `{ path, size_bytes, type: "inline" }`, an uploaded one
+  `{ file_id, path, type: "file_id" }`. `capability_directories`, `plugins` and `skills` are `[]`, `desktop` is
+  `{ enabled: false }`. Ids are `envtpl_…`.
+- **Delete** answers `{ id, deleted: true, object: "agent.environment.template.deleted" }`. Sessions already created
+  from the template keep their configuration.
+- **Storage.** A facade document (`oai.environment_template`) in the tenant's TenantDO, contents of inline files
+  included: at most 256 KiB of inline file contents per template (OpenAI allows 10 MiB). Larger files go in as Files
+  API files (`file_id`), which the template references; it is a 400 naming `files[i].data` otherwise.
+
+`environment_template_id` on a session's inline `environment` (and on `POST /agents/environments`, and in an
+automation's `new_session` target) starts from the template as it is at that moment:
+
+- Each field the request gives (present and not `null`) replaces the template's; the others are the template's. A
+  list replaces the list (`files` given replace the template's files, as OpenAI's plugins do).
+- A request's `network` may not be broader than the template's (`400` naming `environment.network`): under
+  `disabled` only `disabled`; under an allowlist, `disabled` or an allowlist each of whose domains the template's
+  allows; under a denylist, `disabled`, a denylist holding all of its domains, or an allowlist that reaches none of
+  them; under `enabled`, anything.
+- The template's files are written into the session's workspace before its first turn, as inline environment files
+  are, and its `file_id` files are read for each session.
+- An unknown template, or another tenant's, is OpenAI's 404 naming `environment.environment_template_id`; with
+  `environment_id` as well it is a 400.
+- A stored environment (`POST /agents/environments`) from a template with files is a `400 unsupported_parameter`
+  naming `environment.environment_template_id`, as files on a stored environment are.
+- An automation's target shows `environment_template_id`, and each fire expands the template as it is then (a fire
+  after the template is deleted fails with its 404, recorded on the invocation).
 
 ## Artifacts
 
@@ -477,22 +546,36 @@ when the limit is lowered is not stopped by that, so a session can end one turn'
 ## Vaults
 
 `client.beta.agents.vaults` and `vaults.credentials` (create, retrieve, update, list, delete) work for `static_bearer`
-credentials (a token bound to one HTTPS `mcp_server_url`) and `mcp_oauth` credentials (an OAuth access token camelRun
-refreshes, below). A session's `vault_ids` sends each credential to the MCP tool it binds as
-`Authorization: Bearer <token>`. Code: `worker/src/compat/vaults.ts` (shared with the Claude facade),
-`worker/src/compat/vault-oauth.ts` (the refresh) and `worker/src/compat/openai/vaults.ts`.
+credentials (a token bound to one HTTPS `mcp_server_url`), `mcp_oauth` credentials (an OAuth access token camelRun
+refreshes, below) and `environment_variable` credentials (below). A session's `vault_ids` sends each MCP credential to
+the MCP tool it binds as `Authorization: Bearer <token>`. Code: `worker/src/compat/vaults.ts` (shared with the Claude
+facade), `worker/src/compat/vault-oauth.ts` (the refresh), `worker/src/compat/openai/vaults.ts` and
+`worker/src/lib/egress-secrets.ts`.
 
 - **Binding, as OpenAI documents it.** An MCP tool's `credential_id` names an attached credential, which must be bound
   to the tool's `server_url` (else `400`). Without one, the tool uses the attached credential whose URL matches, when
   exactly one does; several are a `400` asking for `credential_id`. URLs match after lowercasing scheme and host and
   dropping a default port and trailing slashes. The vault credential replaces a `transport.authorization` the tool
   also carries.
-- **Refused (400 `unsupported_parameter`, `param: "auth.type"`).** `environment_variable` (camelRun's sandbox has no
-  egress proxy that substitutes a secret, and putting it in the sandbox would expose it to the code the agent runs).
-- **Write-only secrets.** Reads show `auth: { type, mcp_server_url }`; an `mcp_oauth` read adds `expires_at` and
+- **`environment_variable` credentials** (`secret_name`, `secret_value`, `networking`), as OpenAI documents them: the
+  session's sandbox gets a placeholder in `secret_name` (`camelrun_ph_` and 43 random characters, one per credential
+  and session), never the secret. camelRun's egress gateway replaces the placeholder with the secret in the headers
+  of HTTPS requests to the credential's `networking.allowed_hosts` (1 to 16 exact host names or IPv4 addresses,
+  lowercased; no scheme, port, path, wildcard or IPv6), or to any host the environment reaches with `unrestricted`.
+  Elsewhere (another host, plain HTTP, the body) the placeholder goes out as it is. A rotation (`auth: { type:
+  "environment_variable", secret_value }`) replaces the secret only; `secret_name` and `networking` are fixed (`400`:
+  create a new credential). Session rules: the environment is `openai_hosted`, its `network.access` is not
+  `disabled`, `environment.env` does not also set the name, each attached `secret_name` is unique (all `400`), and a
+  credential with `unrestricted` networking needs `network.access: restricted` with explicit `allowed_domains`. Names
+  the sandbox needs are a `400` (`PATH`, `HOME`, the proxy and CA variables, and the `CAMELFS_`, `CAMELRUN_` and
+  `CODEX_` prefixes). Unlike OpenAI (which needs a new session), a rotation reaches a running session's next request:
+  the gateway reads the secret for each request. When the gateway cannot substitute (the credential was deleted, its
+  secret does not decrypt), the request is not sent and the sandbox gets `502` naming the variable. Details:
+  `anthropic-managed-agents.md`, Environment variable credentials (the same gateway).
+- **Write-only secrets.** Reads show `auth: { type, mcp_server_url }` (`{ type, secret_name, networking }` for an environment variable); an `mcp_oauth` read adds `expires_at` and
   `refresh` (`client_id`, `resource`, `scope`, `token_endpoint`, `token_endpoint_auth: { type }`), never the access
-  token, refresh token or client secret. An update rotates `auth.token` and replaces `metadata`; the URL and type are
-  fixed.
+  token, refresh token or client secret. An update rotates `auth.token` (`auth.secret_value`) and replaces `metadata`; the URL,
+  name, networking and type are fixed.
 - **`mcp_oauth`, as OpenAI documents it.** Create: `access_token`, `expires_at` (RFC 3339, if known), `refresh`
   (`client_id`, `refresh_token`, `token_endpoint`, `token_endpoint_auth` `none`, `client_secret_basic` or
   `client_secret_post`, `scope`, `resource`). Update (rotate): a new `access_token` without `expires_at` clears the
@@ -512,7 +595,7 @@ refreshes, below). A session's `vault_ids` sends each credential to the MCP tool
   next call. While the account's object runs code from before this feature (deferred updates, up to 24 hours), an
   `mcp_oauth` create or update is a `503` and nothing is stored. The details are shared with the Claude facade
   (`anthropic-managed-agents.md`, OAuth refresh).
-- **Limits.** `mcp_server_url` is unique among a vault's credentials (`409`); 20 credentials per vault; 20 vaults per
+- **Limits.** `mcp_server_url` and `secret_name` are each unique among a vault's credentials (`409`); 20 credentials per vault; 20 vaults per
   session (camelRun's limit). An unknown vault in `vault_ids` is a `404` and nothing is created. Deleting a vault
   deletes its credentials. `status` and `metadata[key]` list filters work; there is no archive in this API, so every
   vault and credential is `active`.
@@ -648,7 +731,8 @@ Dropped tools and environment settings are listed in `warnings`, and so is each 
 - **A denylist is HTTP and HTTPS only.** Under `blocked_domains` the sandbox reaches every other host over HTTP and
   HTTPS through the gateway, but no other protocol, port or raw IP (see Network policy).
 - **Files API limits.** Uploads are at most 20 MiB (OpenAI: 512 MB); only the `user_data`, `vision` and `assistants`
-  purposes. Environment-level file routes (`/agents/environments/{id}/files`) are still 400.
+  purposes. The environment files routes work on a session's environment, not on a stored environment no session or
+  several sessions use (see Environment files after creation).
 - **No MCP approvals.** OpenAI's MCP tools have no approval setting in this API version, and camelRun never issues
   `mcp_approval_request`, so the approval results are 400.
 - **Long sessions are expensive to read.**
@@ -665,8 +749,7 @@ Dropped tools and environment settings are listed in `warnings`, and so is each 
 - **Not shown for now:** the console does not show facade objects; reasoning items and reasoning summaries are not
   produced; the stream has no `agent.session.subagent.active` or `agent.session.subagent.closed` (a camelRun child is
   never closed); traces use GenAI span conventions, not OpenAI's.
-- **Not implemented:** files on stored environments, skills, plugins,
-  `environment_variable` vault credentials; environment templates;
+- **Not implemented:** files on stored environments (before a session uses one), skills, plugins;
   `review: auto_review`; self-hosted environments; the Responses API (`/openai/v1/responses`).
 - **Automations on an existing session armed before 2026-12-02** were camelRun schedules on the session's agent,
   which skipped the session's spend limit and were not listed as invocations. A TenantDO that loads code from

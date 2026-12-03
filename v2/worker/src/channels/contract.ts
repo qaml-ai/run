@@ -201,6 +201,11 @@ export interface ChannelAdapter {
   verify(ctx: Ctx, req: RawRequest, webhookSecret: string): Promise<boolean>;
   /** `respond` is a handshake body (Slack url_verification) or a platform-specific acknowledgement. */
   parse(ctx: Ctx, req: RawRequest): Promise<{ events: InboundEvent[]; respond?: RawResponse }>;
+  /**
+   * A display name the platform's events don't carry (Slack sends ids only): a user's, or a conversation's (a channel
+   * name; null for DMs and group DMs). Called after the acknowledgement; the core caches answers, failures too, a day.
+   */
+  lookupName?(ctx: Ctx, what: { user: string } | { conversation: string }, signal: AbortSignal): Promise<string | null>;
   /** Download an inbound file, only ever from the platform's own file host. */
   fetchFile(ctx: Ctx, ref: Ref): Promise<Response>;
   send(ctx: Ctx, to: Target, part: OutboundPart): Promise<SendResult>;

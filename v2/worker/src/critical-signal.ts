@@ -9,6 +9,9 @@ import { recordCamelRunAnalytics } from "./analytics.ts";
 export const CRITICAL_SIGNALS = [
   "settlement_stuck",
   "settlement_dropped",
+  "auto_top_up_unconfirmed",
+  "auto_top_up_disputed",
+  "stripe_credit_conflict",
   "abuse_alert_delivery_failed",
   "outbound_delivery_dropped",
   "auth_limiter_fail_open",

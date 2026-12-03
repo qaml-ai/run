@@ -3,9 +3,11 @@
  * (`resources/beta/agents/vaults/`), on the shared vault core (`compat/vaults.ts`), and a session's `vault_ids`.
  *
  * Supported: `static_bearer` credentials (a token bound to one `mcp_server_url`) and `mcp_oauth` credentials (an access
- * token camelRun refreshes with the credential's refresh token, `compat/vault-oauth.ts`). Refused with a 400, never
- * stored: `environment_variable` (camelRun's sandbox has no egress proxy that substitutes a secret). Reads never return
- * a token, refresh token or client secret.
+ * token camelRun refreshes with the credential's refresh token, `compat/vault-oauth.ts`), and `environment_variable`
+ * credentials (`secret_name`, `secret_value`, `networking`): the session's sandbox gets a placeholder in `secret_name`,
+ * and camelRun's egress gateway puts the secret in its place in HTTPS request headers to the credential's
+ * `networking.allowed_hosts` only (`lib/egress-secrets.ts`), as OpenAI documents its proxy. Reads never return a
+ * token, refresh token, client secret or secret value.
  *
  * Binding, as OpenAI documents it: an MCP tool uses the attached credential its `credential_id` names (it must be bound
  * to the tool's `server_url`), or, without one, the only attached credential whose URL matches; several matches are a
@@ -31,6 +33,11 @@ import {
   parseExpiresAt,
   parseMcpServerUrl,
   parseOAuthCreate,
+  bindSessionEnvCredentials,
+  egressBindingsFor,
+  envBindingFingerprint,
+  parseCredentialNetworking,
+  parseSecretName,
   renderRefresh,
   putVault,
   resolveSessionVaults,
@@ -41,7 +48,8 @@ import {
   type VaultRecord,
   type VaultScope,
 } from "../vaults.ts";
-import { invalid, notFound, OpenAICompatError, unsupported } from "./errors.ts";
+import type { EgressSecretBinding } from "../../lib/egress-secrets.ts";
+import { invalid, notFound, OpenAICompatError } from "./errors.ts";
 import { nowSec, normalizeMetadata, type AgentConfigShape, type Json, type McpSecrets } from "./mapping.ts";
 import type { Ctx } from "./routes.ts";
 
@@ -78,7 +86,9 @@ export function renderCredential(c: CredentialRecord): Json {
           mcp_server_url: c.mcp_server_url,
           refresh: renderRefresh(c),
         }
-      : { type: "static_bearer", mcp_server_url: c.mcp_server_url },
+      : c.auth_type === "environment_variable"
+        ? { type: "environment_variable", secret_name: c.secret_name ?? "", networking: c.networking ?? { type: "limited", allowed_hosts: [] } }
+        : { type: "static_bearer", mcp_server_url: c.mcp_server_url },
     created_at: nowSec(c.created_at),
     metadata: c.metadata,
     name: c.name ?? "",
@@ -87,13 +97,7 @@ export function renderCredential(c: CredentialRecord): Json {
   };
 }
 
-function refuseAuthType(type: unknown): never {
-  if (type === "environment_variable") {
-    throw unsupported(
-      "environment_variable vault credentials (camelRun's sandbox has no egress proxy that substitutes a secret, and putting the value in the sandbox would expose it to the code the agent runs)",
-      "auth.type",
-    );
-  }
+function refuseAuthType(_type: unknown): never {
   throw invalid("`auth.type` must be static_bearer, mcp_oauth or environment_variable.", "auth.type");
 }
 
@@ -265,6 +269,22 @@ export function registerVaultRoutes(
     const body = await readBody(c);
     const auth = body.auth as Json | undefined;
     if (!auth || typeof auth !== "object" || Array.isArray(auth)) throw invalid("`auth` is required.", "auth");
+    if (auth.type === "environment_variable") {
+      for (const k of Object.keys(auth)) {
+        if (!["type", "secret_name", "secret_value", "networking"].includes(k)) throw invalid(`Unknown parameter: 'auth.${k}'.`, `auth.${k}`);
+      }
+      const secretName = parseSecretName(s, auth.secret_name, "auth.secret_name");
+      const networking = parseCredentialNetworking(s, auth.networking, "auth.networking", { wildcards: false });
+      const token = parseBearerToken(s, auth.secret_value, "auth.secret_value");
+      // OpenAI's proxy substitutes in request headers only.
+      return json(renderCredential(await createCredential(s, vault, {
+        id: randomId("cred", 12),
+        name: vaultName(body.name, "name", true) as string,
+        metadata: normalizeMetadata(body.metadata),
+        token,
+        env: { secretName, networking, injection: { header: true, body: false } },
+      })));
+    }
     if (auth.type !== "static_bearer" && auth.type !== "mcp_oauth") refuseAuthType(auth.type);
     const common = {
       id: randomId("cred", 12),
@@ -301,11 +321,17 @@ export function registerVaultRoutes(
       const auth = body.auth as Json;
       if (typeof auth !== "object" || Array.isArray(auth)) throw invalid("`auth` must be an object.", "auth");
       if (auth.type !== cred.auth_type) {
-        if (auth.type === "environment_variable") refuseAuthType(auth.type);
         throw invalid(`\`auth.type\` must be the credential's type (${cred.auth_type}).`, "auth.type");
       }
       if (cred.auth_type === "mcp_oauth") patch.oauth = oauthPatch(s, cred, auth);
-      else patch.token = parseBearerToken(s, auth.token, "auth.token");
+      else if (cred.auth_type === "environment_variable") {
+        // A rotation replaces the secret only; the name and networking stay (OpenAI: create a new credential).
+        for (const k of Object.keys(auth)) {
+          if (k === "secret_name" || k === "networking") throw invalid(`\`auth.${k}\` cannot be changed; create a new credential.`, `auth.${k}`);
+          if (k !== "type" && k !== "secret_value") throw invalid(`Unknown parameter: 'auth.${k}'.`, `auth.${k}`);
+        }
+        patch.token = parseBearerToken(s, auth.secret_value, "auth.secret_value");
+      } else patch.token = parseBearerToken(s, auth.token, "auth.token");
     }
     if (body.metadata !== undefined) patch.metadata = normalizeMetadata(body.metadata);
     return json(renderCredential(await updateCredential(s, cred, patch)));
@@ -331,6 +357,8 @@ export interface SessionVaults {
   environment_ids?: string[];
   /** MCP tool label → the `mcp_oauth` credential bound to it (no secret). */
   oauth?: Record<string, string>;
+  /** `environment_variable` credentials in the session's sandbox: secret_name → credential id (`envBindingFingerprint`). */
+  env?: Record<string, string>;
 }
 
 /** `vault_ids` on a session create or update: active vaults of this tenant (404 for an unknown one). */
@@ -435,4 +463,50 @@ export async function vaultBindingChanged(ctx: Ctx, doc: { config: AgentConfigSh
   if (!doc.vaults?.ids.length) return false;
   const bound = await bindSessionCredentials(vaultScope(ctx), doc.vaults.ids, mcpTools(doc.config), { rule: "unique", strict: false });
   return JSON.stringify(bindingFingerprint(bound)) !== JSON.stringify(doc.vaults.bound);
+}
+
+/** What `withVaultEnv` needs of a session document. */
+interface EnvSessionDoc {
+  vaults?: SessionVaults;
+  environment: { type: string; network?: unknown; env?: Record<string, string> };
+}
+
+/**
+ * The session's `environment_variable` credentials as its agent's `egressSecrets` (placeholders kept from `previous`
+ * for the same credential), recording the binding on `doc.vaults.env`; null when it has none. OpenAI's rules, `strict`
+ * only (a create or update; when re-resolving before a turn a broken name is dropped): each `secret_name` is unique
+ * among the attached credentials and is not also in `environment.env`; the environment's network is not `disabled`;
+ * a credential with `unrestricted` networking needs `restricted` access with explicit `allowed_domains`.
+ */
+export async function withVaultEnv(ctx: Ctx, doc: EnvSessionDoc, previous: readonly EgressSecretBinding[], strict: boolean): Promise<EgressSecretBinding[] | null> {
+  const ids = doc.vaults?.ids ?? [];
+  if (ids.length === 0) return null;
+  const s = vaultScope(ctx);
+  const bound = await bindSessionEnvCredentials(s, ids, { rule: "unique", strict, param: "vault_ids" });
+  const net = (doc.environment.network ?? { access: "enabled" }) as { access?: string; allowed_domains?: string[] };
+  for (const [name, c] of [...bound]) {
+    const problem =
+      Object.hasOwn(doc.environment.env ?? {}, name)
+        ? [`\`environment.env\` also sets '${name}', the secret_name of vault credential '${c.id}'.`, "environment.env"]
+        : doc.environment.type !== "openai_hosted"
+          ? ["environment_variable vault credentials need an `openai_hosted` environment.", "environment"]
+          : net.access === "disabled"
+            ? [`\`network.access\` is disabled, so vault credential '${c.id}' (${name}) could never be used.`, "environment.network.access"]
+            : c.networking?.type === "unrestricted" && !(net.access === "restricted" && (net.allowed_domains?.length ?? 0) > 0)
+              ? [`Vault credential '${c.id}' (${name}) has unrestricted networking, which needs \`network.access: restricted\` with explicit \`allowed_domains\`.`, "environment.network"]
+              : null;
+    if (!problem) continue;
+    if (strict) throw invalid(problem[0]!, problem[1]!);
+    bound.delete(name);
+  }
+  if (doc.vaults) doc.vaults = { ...doc.vaults, env: envBindingFingerprint(bound) };
+  return bound.size > 0 ? egressBindingsFor(s, bound, previous) : null;
+}
+
+/** Whether the session's environment variable credentials changed since recorded (one added or deleted). */
+export async function vaultEnvChanged(ctx: Ctx, doc: EnvSessionDoc): Promise<boolean> {
+  if (!doc.vaults?.ids.length) return Object.keys(doc.vaults?.env ?? {}).length > 0;
+  const copy: EnvSessionDoc = { vaults: { ...doc.vaults }, environment: doc.environment };
+  await withVaultEnv(ctx, copy, [], false);
+  return JSON.stringify(copy.vaults!.env ?? {}) !== JSON.stringify(doc.vaults.env ?? {});
 }

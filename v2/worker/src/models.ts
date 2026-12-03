@@ -4,6 +4,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import { legacy, runLegacy } from "./api/support.ts";
 import {
+  declaredModelCatalogBase,
   modelRetirement,
   V2_MODEL_CATALOG,
   type ModelCostSpec,
@@ -85,14 +86,16 @@ const list = Effect.fn("Models.list")(function*(env: Env, tenantId: string, opti
       // A tenant's own alias: listed with what the tenant declared about it (`models`), nothing guessed. Without a
       // declaration it cannot run (model_context_unknown), so it is listed as unavailable.
       const declared = tp.models?.[alias];
+      // What the declaration leaves out comes from the Anthropic catalog entry its id ends in, as a run takes it.
+      const base = declared ? declaredModelCatalogBase(tp.provider, alias) : undefined;
       models.push({
         id,
         provider: tp.provider,
         modelId: alias,
-        reasoning: declared?.reasoning ?? false,
+        reasoning: declared?.reasoning ?? base?.reasoning ?? false,
         contextWindow: declared?.contextWindow ?? null,
         maxTokens: declared?.maxTokens ?? null,
-        input: declared?.input ?? ["text"],
+        input: declared?.input ?? base?.input ?? ["text"],
         cost: null,
         available: Boolean(declared),
         ...(declared ? {} : { unavailableReason: "context_unknown" as const }),

@@ -3,10 +3,12 @@ import * as Schema from "effect/Schema";
 import type { HttpServerRequest } from "effect/http";
 import { HttpApiBuilder, HttpApiEndpoint, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/http-api";
 import { authenticateRequest } from "../../auth.ts";
+import type { AutoTopUpAction } from "../../auto-top-up.ts";
 import { parseBillingLimit, readBillingView } from "../../billing-activity.ts";
 import { billingError, billingPatch } from "../../billing-controls.ts";
-import { createStripeCheckout, handleStripeWebhook } from "../../billing-stripe.ts";
+import { changeAutoTopUp, createStripeCheckout, handleStripeWebhook } from "../../billing-stripe.ts";
 import { WorkerEnv } from "../../effect/config.ts";
+import { NotFoundError } from "../../effect/errors.ts";
 import { getTenantStub, isMissingRpcMethod } from "../../tenant-rpc.ts";
 import { ApiError } from "../../types.ts";
 import type { CamelRunApi } from "../contract.ts";
@@ -16,9 +18,24 @@ import { apiErrors, json, legacy, optionalQuery, query, readBoundedRequestText, 
 const capControl = Schema.Struct({ selfServe: Schema.Boolean, minUsd: Schema.Number, maxUsd: Schema.Number });
 const balanceUsd = Schema.Number;
 const amountUsd = Schema.Number;
+const autoTopUp = Schema.Struct({
+  revision: Schema.Int,
+  enabled: Schema.Boolean,
+  thresholdUsd: Schema.Number,
+  amountUsd,
+  card: Schema.NullOr(Schema.Struct({ brand: Schema.String, last4: Schema.String })),
+  offReason: Schema.NullOr(Schema.Literals([
+    "turned_off", "declined", "authentication_required", "expired_card", "charge_failed", "unconfirmed",
+    "card_removed", "cap_removed", "refunded", "disputed", "suspended",
+  ])),
+  locked: Schema.Boolean,
+  pending: Schema.NullOr(Schema.Literals(["charging", "unconfirmed"])),
+  capReached: Schema.Boolean,
+});
 const billingView = Schema.Struct({
   balanceUsd,
   monthlyCapUsd: Schema.Number, monthSpendUsd: Schema.Number, monthlyCapControl: Schema.optionalKey(capControl),
+  autoTopUp: Schema.optionalKey(autoTopUp),
   starterCreditUsd: Schema.Number, starterCreditModel: Schema.String, infraCreditUsd: Schema.optionalKey(Schema.Number),
   defaultModel: Schema.String, accountDefaultModel: Schema.optionalKey(Schema.NullOr(Schema.String)),
   platformDefaultModel: Schema.optionalKey(Schema.String), tier: Schema.String, rateLimitRpm: Schema.Number,
@@ -45,6 +62,9 @@ const capPreview = Schema.Struct({
   }),
 }).pipe(HttpApiSchema.status(409));
 
+const autoTopUpPath = "/v2/billing/auto-top-up";
+const bearerSecurity = { security: [{ bearer: [] }] };
+
 export const BillingGroup = HttpApiGroup.make("billing").add(
   HttpApiEndpoint.get("billing", "/v2/billing", {
     query: optionalQuery("limit", "cursor"), success: billingView, error: apiErrors(400, 500, 503),
@@ -53,6 +73,26 @@ export const BillingGroup = HttpApiGroup.make("billing").add(
     payload: Schema.Struct({ monthlyCapUsd: Schema.Number, confirm: Schema.optionalKey(Schema.Boolean) }),
     success: capUpdated, error: [...apiErrors(400, 409, 413, 500, 503), capPreview],
   }).annotate(TenantScope, { scope: "billing:write", disallowOAuth: true }).middleware(CamelRunAuthMiddleware),
+  HttpApiEndpoint.get("autoTopUp", autoTopUpPath, {
+    success: autoTopUp, error: apiErrors(401, 403, 404, 500, 503),
+  }).annotate(OpenApi.Override, bearerSecurity),
+  HttpApiEndpoint.patch("updateAutoTopUp", autoTopUpPath, {
+    payload: Schema.Struct({
+      enabled: Schema.optionalKey(Schema.Boolean), thresholdUsd: Schema.optionalKey(Schema.Number),
+      amountUsd: Schema.optionalKey(amountUsd), revision: Schema.optionalKey(Schema.Int),
+    }),
+    success: autoTopUp, error: apiErrors(400, 401, 403, 404, 409, 500, 503),
+  }).annotate(OpenApi.Override, bearerSecurity),
+  HttpApiEndpoint.post("setupAutoTopUpCard", `${autoTopUpPath}/card`, {
+    success: Schema.Struct({ url: Schema.String }), error: apiErrors(401, 403, 404, 409, 500, 502, 503),
+  }).annotate(OpenApi.Override, bearerSecurity),
+  HttpApiEndpoint.post("completeAutoTopUpCard", `${autoTopUpPath}/card/complete`, {
+    payload: Schema.Struct({ sessionId: Schema.String }),
+    success: autoTopUp, error: apiErrors(400, 401, 403, 404, 409, 500, 502, 503),
+  }).annotate(OpenApi.Override, bearerSecurity),
+  HttpApiEndpoint.delete("removeAutoTopUpCard", `${autoTopUpPath}/card`, {
+    success: autoTopUp, error: apiErrors(401, 403, 404, 500, 503),
+  }).annotate(OpenApi.Override, bearerSecurity),
   HttpApiEndpoint.post("checkout", "/v2/billing/checkout", {
     payload: Schema.Struct({ amountUsd, requestId: Schema.optionalKey(Schema.String) }),
     success: Schema.Struct({ url: Schema.String, amountUsd, feeUsd: Schema.Number, totalUsd: Schema.Number }),
@@ -76,6 +116,19 @@ export const BillingGroup = HttpApiGroup.make("billing").add(
   }).annotate(AdminFailure, { status: 403, code: "forbidden", message: "Only an admin can add credits" })
     .middleware(AdminAuthMiddleware),
 );
+
+function autoTopUpHandler(action: AutoTopUpAction) {
+  return Effect.fn("Billing.autoTopUp")(function*({ request }: { request: HttpServerRequest.HttpServerRequest }) {
+    const env = yield* WorkerEnv;
+    const raw = webRequest(request);
+    const state = yield* legacy(() => changeAutoTopUp(env, raw, action));
+    if (state === null) {
+      const path = new URL(request.url, raw.url).pathname;
+      return yield* new NotFoundError({ code: "not_found", message: `Route not found: ${raw.method} ${path}` });
+    }
+    return json(state);
+  });
+}
 
 export function billingHandlers(api: typeof CamelRunApi) {
   return HttpApiBuilder.group(api, "billing", (handlers) => handlers
@@ -109,6 +162,11 @@ export function billingHandlers(api: typeof CamelRunApi) {
         return json(result, "effect" in result ? 409 : 200);
       });
     }))
+    .handleRaw("autoTopUp", autoTopUpHandler("read"))
+    .handleRaw("updateAutoTopUp", autoTopUpHandler("settings"))
+    .handleRaw("setupAutoTopUpCard", autoTopUpHandler("card"))
+    .handleRaw("completeAutoTopUpCard", autoTopUpHandler("complete"))
+    .handleRaw("removeAutoTopUpCard", autoTopUpHandler("remove"))
     .handleRaw("checkout", Effect.fn("Billing.checkout")(function*({ request }: { request: HttpServerRequest.HttpServerRequest }) {
       const env = yield* WorkerEnv;
       return json(yield* legacy(() => createStripeCheckout(env, webRequest(request))));

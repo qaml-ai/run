@@ -135,7 +135,7 @@ function parseUpdate(update: any, account: Record<string, string>): InboundEvent
     return {
       id,
       kind: "action",
-      conversation: { id: String(message.chat.id), type: message.chat.type === "private" ? "dm" : "group" },
+      conversation: { id: String(message.chat.id), type: message.chat.type === "private" ? "dm" : "group", ...(typeof message.chat.title === "string" ? { title: message.chat.title } : {}) },
       ...(message.is_topic_message && message.message_thread_id ? { thread: { id: String(message.message_thread_id), isNew: false } } : {}),
       sender: {
         id: String(callback.from.id), ...(callback.from.username ? { handle: `@${callback.from.username}` } : {}),

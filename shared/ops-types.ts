@@ -710,6 +710,9 @@ export const AdminAttentionReasonSchema = Literals([
   "first_runs_failed",
   "consecutive_failures",
   "abandoned_after_error",
+  "no_successful_run",
+  "high_failure_rate",
+  "activity_dropping",
   "failed_runs",
   "tool_failures",
   "no_second_session",
@@ -730,8 +733,12 @@ export const AdminCustomerHealthSchema = Struct({
     cancelled: Numeric,
     /** Not finished yet: queued, running or waiting for input. */
     open: Numeric,
-    /** completed / (completed + failed + cancelled); null with no finished run. */
+    /** completed / (completed + failed + cancelled); null with no finished run. The success rate. */
     completion_rate: NullableNumber,
+    /** failed / finished; null with no finished run. */
+    failure_rate: NullableNumber,
+    /** cancelled / finished; null with no finished run. */
+    cancelled_rate: NullableNumber,
   }),
   failed_by_code: array(Struct({ code: Text, runs: Numeric })),
   tools: array(Struct({ name: Text, calls: Numeric, failed: Numeric })),
@@ -744,7 +751,13 @@ export const AdminCustomerHealthSchema = Struct({
   /** The account's first finished runs (oldest first): status and error code only. */
   first_runs: array(Struct({ status: Text, error_code: NullableText, at: Text })),
   active_days: Numeric,
+  /** Runs in the last 7 UTC days (today included) and the 7 before; null when the window is under 14 days. */
+  activity: NullOr(Struct({ last_7_days: Numeric, previous_7_days: Numeric })),
   spend: Numeric,
+  /** Runs, failed runs and spend (USD micros) per model in the window, most runs first. */
+  models: array(Struct({ model: Text, runs: Numeric, failed: Numeric, spend: Numeric })),
+  /** The account's first run with its own API key or an agent token (not a console or scan-login sign-in key, not admin), as `GET /v2/settings` `firstApiKeyRunAt`; null if none recorded. `credential` is null for a mark from before it was kept. */
+  first_api_run: NullOr(Struct({ at: Text, credential: NullOr(Literals(["api_key", "agent_token"])) })),
   /** Workspace VM boots in the window (Analytics Engine `vm_boot`); null when analytics is not readable. */
   sandbox_boot: NullOr(Struct({
     boots: Numeric,
@@ -752,7 +765,11 @@ export const AdminCustomerHealthSchema = Struct({
     p50_ms: NullableNumber,
     p95_ms: NullableNumber,
   })),
-  agents: Struct({ listed: Numeric, with_runs: Numeric, truncated: Boolean }),
+  /**
+   * Agents created (listed, at most 200), those with any run, those read for this report, and those of the read ones
+   * with a completed run ever.
+   */
+  agents: Struct({ listed: Numeric, with_runs: Numeric, read: Numeric, ever_succeeded: Numeric, truncated: Boolean }),
   attention: Struct({ score: Numeric, reasons: array(AdminAttentionReasonSchema) }),
 });
 /**

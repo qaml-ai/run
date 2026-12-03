@@ -8,23 +8,25 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
+import type { AutoTopUpAction } from "./auto-top-up.ts";
 import { BillingConfig } from "./effect/config-billing.ts";
-import { workerConfigProvider } from "./effect/config.ts";
 import { EgressHttpClient } from "./effect/egress.ts";
 import {
   fromApiError, InternalDefectError, ProviderError, ServiceUnavailableError, toApiError, ValidationError, type DomainError,
 } from "./effect/errors.ts";
 import { stripeLedgerRef } from "./stripe-ledger.ts";
 import type { TenantDO } from "./tenant-do.ts";
-import { getTenantStub } from "./tenant-rpc.ts";
+import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 import { ApiError, extractApiError, type Env } from "./types.ts";
 
-const PURPOSE = "agent-runtime-credit";
+export const PURPOSE = "agent-runtime-credit";
 const STRIPE_VERSION = "2026-08-26.dahlia";
-const StripeObject = Schema.Record(Schema.String, Schema.Unknown);
-const decodeObject = Schema.decodeUnknownOption(StripeObject);
+export type StripeObject = Record<string, any>;
+const StripeRecord = Schema.Record(Schema.String, Schema.Unknown);
+type StripeEnv = Pick<Env, "STRIPE_MODE" | "STRIPE_SECRET_KEY" | "STRIPE_WEBHOOK_SECRET" | "STRIPE_BILLING_URL">;
+const decodeObject = Schema.decodeUnknownOption(StripeRecord);
 const readObject = (value: unknown) => Option.getOrUndefined(decodeObject(value));
-const stripeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(StripeObject));
+const stripeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(StripeRecord));
 const uuid = Schema.String.check(Schema.isPattern(/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i));
 const amount = Schema.Finite.check(
   Schema.isBetween({ minimum: 5, maximum: 1000 }),
@@ -51,6 +53,7 @@ const PurchaseMetadata = Schema.Struct({
   tenant: Schema.String.check(Schema.makeFilter((tenant) => tenant.trim().length > 0)),
   order: uuid,
   credit: Schema.String.check(Schema.isPattern(/^\d+$/), Schema.makeFilter((credit) => Number.isSafeInteger(Number(credit)))),
+  auto_top_up: Schema.optionalKey(Schema.Unknown),
 });
 const Refunds = Schema.Struct({ data: Schema.Array(Schema.Unknown), has_more: Schema.optionalKey(Schema.Unknown) });
 const timestampSchema = Schema.String.check(Schema.isPattern(/^\d+$/));
@@ -63,6 +66,9 @@ const invalidAmount = () => invalidRequest("Credit purchases must be $5–$1,000
 const unavailable = (message = "Stripe billing is not configured for this environment") =>
   new ServiceUnavailableError({ code: "stripe_unavailable", message });
 const requestFailed = () => new ProviderError({ code: "stripe_unavailable", message: "Stripe request failed; retry later" });
+const autoTopUpUnavailable = () => new ServiceUnavailableError({
+  code: "auto_top_up_unavailable", message: "Auto top-up isn't available on this account yet. Try again later.",
+});
 const invalidEvent = (message: string) => new ProviderError({ code: "invalid_stripe_event", message });
 const internalError = (cause: unknown) => new InternalDefectError({
   code: "internal_error", message: "Stripe billing operation failed", cause,
@@ -84,6 +90,54 @@ function price(usd: number) {
 export function creditPrice(amountUsd: unknown): { creditMicros: number; totalCents: number; feeCents: number } {
   if (!Schema.is(amount)(amountUsd)) throw toApiError(invalidAmount());
   return price(amountUsd);
+}
+
+const billingPageEffect = Effect.fn("StripeBillingService.billingPage")(function*(billingUrl: string | undefined, publicUrl: string) {
+  const page = yield* Effect.try({
+    try: () => new URL(billingUrl ?? new URL("/console/billing", publicUrl)),
+    catch: () => unavailable("The billing return URL is invalid"),
+  });
+  if (page.username || page.password || (page.protocol !== "https:" &&
+      !(page.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(page.hostname)))) {
+    return yield* unavailable("The billing return URL must use HTTPS");
+  }
+  return page;
+});
+
+export function billingPage(env: Env, requestUrl: string): URL {
+  return Effect.runSync(billingPageEffect(env.STRIPE_BILLING_URL, env.VOICE_PUBLIC_URL ?? requestUrl).pipe(Effect.mapError(toApiError)));
+}
+
+export function autoTopUpRpcError(error: unknown, method: string, flagOn = true) {
+  if (!isMissingRpcMethod(error, method)) throw error;
+  if (flagOn) throw toApiError(autoTopUpUnavailable());
+  return null;
+}
+
+export function isAutoTopUpReadOrOff(action: AutoTopUpAction, body: unknown) {
+  return action === "read" || (action === "settings" && body !== null && typeof body === "object" &&
+    "enabled" in body && body.enabled === false && Object.keys(body).length === 1);
+}
+
+export async function changeAutoTopUp(env: Env, request: Request, action: AutoTopUpAction) {
+  const on = env.STRIPE_AUTO_TOP_UP === "on";
+  const readBody = () => request.json().catch(() => null);
+  let body: unknown = {};
+  if (!on) {
+    if (request.method !== "GET" && request.method !== "PATCH") return null;
+    if (action === "settings") body = await readBody();
+    if (!isAutoTopUpReadOrOff(action, body)) return null;
+  }
+  const { authenticateRequest } = await import("./auth.ts");
+  const credentials = authenticateRequest(env, request);
+  const auth = on ? await credentials : await credentials.catch(() => null);
+  if (!auth || (!on && auth.kind !== "tenant")) return null;
+  if (auth.kind !== "tenant") throw new ApiError(403, "forbidden", auth.kind === "oauth"
+    ? "OAuth tokens cannot access this endpoint" : "Agent-scoped tokens cannot access tenant management routes");
+  const { kind, keyId, scopes } = auth;
+  if (on && (action === "settings" || action === "complete")) body = await readBody();
+  return getTenantStub(env, auth.tenantId).changeAutoTopUp({ kind, keyId, scopes }, action, body, request.url)
+    .catch(error => autoTopUpRpcError(error, "changeAutoTopUp", on));
 }
 
 const verifySignature = Effect.fn("StripeBillingService.verifyStripeSignature")(function*(
@@ -122,21 +176,21 @@ const stripeId = Effect.fn("StripeBillingService.objectId")((value: unknown, pre
     typeof value === "string" ? value : readObject(value)?.id,
   ).pipe(Effect.mapError(() => invalidEvent("Stripe event has an invalid object id"))));
 
-const purchase = Effect.fn("StripeBillingService.purchase")(function*(object: typeof StripeObject.Type, live: boolean) {
+const purchase = Effect.fn("StripeBillingService.purchase")(function*(object: typeof StripeRecord.Type, live: boolean) {
   const metadata = readObject(object.metadata);
   if (metadata?.purpose !== PURPOSE) return null;
   const badMetadata = () => invalidEvent("Stripe purchase metadata is invalid");
   if (object.livemode !== live) return yield* badMetadata();
-  const { tenant, credit } = yield* Schema.decodeUnknownEffect(PurchaseMetadata)(metadata).pipe(Effect.mapError(badMetadata));
+  const { tenant, credit, auto_top_up } = yield* Schema.decodeUnknownEffect(PurchaseMetadata)(metadata).pipe(Effect.mapError(badMetadata));
   const usd = yield* Schema.decodeUnknownEffect(amount)(Number(credit) / 1e6).pipe(
     Effect.mapError(() => invalidEvent("Stripe purchase credit amount is invalid")),
   );
   const { creditMicros, totalCents } = price(usd);
-  return { tenant, creditMicros, totalCents };
+  return { tenant, creditMicros, totalCents, automatic: auto_top_up === "1" };
 });
 
 type Checkout = Pick<TenantDO, "prepareStripeCheckout"> & { tenantId: string; publicUrl?: string };
-type CreditLedger = Pick<TenantDO, "addCredits" | "reverseStripeCredit">;
+type CreditLedger = Pick<TenantDO, "addCredits" | "reverseStripeCredit" | "disputeAutoTopUp">;
 
 function stripeBilling(config: BillingConfig["Service"], egress: EgressHttpClient["Service"]) {
   const { stripeMode: mode, stripeSecretKey: secretKey, stripeWebhookSecret: secret } = config;
@@ -145,7 +199,7 @@ function stripeBilling(config: BillingConfig["Service"], egress: EgressHttpClien
     ? Effect.succeed({ key: secretKey, webhookSecret: secret, live: mode === "live" })
     : Effect.fail(unavailable());
 
-  const stripeRequest = Effect.fn("StripeBillingService.request")(function*(
+  const fetchStripe = Effect.fn("StripeBillingService.fetch")(function*(
     key: Redacted.Redacted<string>, path: string, body?: URLSearchParams, idempotencyKey?: string,
   ) {
     const url = `https://api.stripe.com/v1/${path}`;
@@ -162,12 +216,34 @@ function stripeBilling(config: BillingConfig["Service"], egress: EgressHttpClien
       Effect.mapError(requestFailed),
     );
     // Never include Stripe's response body in an error: it can contain customer/card data.
-    if (response.status < 200 || response.status >= 300) return yield* requestFailed();
-    return yield* stripeJson(new TextDecoder().decode(bytes)).pipe(Effect.mapError(requestFailed));
+    const result = yield* stripeJson(new TextDecoder().decode(bytes)).pipe(Effect.mapError(requestFailed));
+    return { status: response.status, body: result };
+  });
+
+  const requestStripe = Effect.fn("StripeBillingService.request")(function*(
+    key: Redacted.Redacted<string>, path: string, body?: URLSearchParams, idempotencyKey?: string,
+  ) {
+    const result = yield* fetchStripe(key, path, body, idempotencyKey);
+    if (result.status < 200 || result.status >= 300) return yield* requestFailed();
+    return result.body;
+  });
+
+  const paymentIntent = Effect.fn("StripeBillingService.paymentIntent")(function*(key: Redacted.Redacted<string>, id: string) {
+    const intent = yield* requestStripe(key, `payment_intents/${encodeURIComponent(id)}`);
+    if (intent.id !== id) return yield* invalidEvent("Stripe payment lookup mismatch");
+    return intent;
   });
 
   return {
     verifyStripeSignature: verifySignature,
+    stripeFetch: Effect.fn("StripeBillingService.stripeFetch")(function*(path: string, body?: URLSearchParams, idempotencyKey?: string) {
+      const { key } = yield* connection;
+      return yield* fetchStripe(key, path, body, idempotencyKey);
+    }),
+    stripeRequest: Effect.fn("StripeBillingService.stripeRequest")(function*(path: string, body?: URLSearchParams, idempotencyKey?: string) {
+      const { key } = yield* connection;
+      return yield* requestStripe(key, path, body, idempotencyKey);
+    }),
     createStripeCheckout: Effect.fn("StripeBillingService.createStripeCheckout")(function*(
       request: Request, { tenantId, prepareStripeCheckout, publicUrl }: Checkout,
     ) {
@@ -180,14 +256,7 @@ function stripeBilling(config: BillingConfig["Service"], egress: EgressHttpClien
       const requestId = yield* Schema.decodeUnknownEffect(uuid)(body.requestId ?? crypto.randomUUID()).pipe(
         Effect.mapError(() => invalidRequest("requestId must be a UUID")),
       );
-      const page = yield* Effect.try({
-        try: () => new URL(config.stripeBillingUrl ?? new URL("/console/billing", publicUrl ?? request.url)),
-        catch: () => unavailable("The billing return URL is invalid"),
-      });
-      if (page.username || page.password || (page.protocol !== "https:" &&
-          !(page.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(page.hostname)))) {
-        return yield* unavailable("The billing return URL must use HTTPS");
-      }
+      const page = yield* billingPageEffect(config.stripeBillingUrl, publicUrl ?? request.url);
       // MONEY: persist the request identity before external I/O. Retries reuse Stripe's key and exact parameters.
       const order = yield* tenantCall(() => prepareStripeCheckout({ requestId, creditMicros, live, billingUrl: page.toString() }));
       const returnUrl = new URL(order.billingUrl);
@@ -215,7 +284,7 @@ function stripeBilling(config: BillingConfig["Service"], egress: EgressHttpClien
         params.set(`payment_intent_data[metadata][${name}]`, value);
       }
       const unexpectedSession = () => new ProviderError({ code: "stripe_unavailable", message: "Unexpected Stripe Checkout response" });
-      const result = yield* stripeRequest(key, "checkout/sessions", params, `camelrun:checkout:${order.orderId}`);
+      const result = yield* requestStripe(key, "checkout/sessions", params, `camelrun:checkout:${order.orderId}`);
       const session = yield* Schema.decodeUnknownEffect(CheckoutSession)(result).pipe(Effect.mapError(unexpectedSession));
       const checkoutUrl = yield* Schema.decodeUnknownEffect(Schema.URLFromString)(session.url).pipe(Effect.mapError(unexpectedSession));
       if (session.livemode !== live || session.amount_total !== totalCents || session.client_reference_id !== order.orderId ||
@@ -225,7 +294,7 @@ function stripeBilling(config: BillingConfig["Service"], egress: EgressHttpClien
     }),
 
     handleStripeWebhook: Effect.fn("StripeBillingService.handleStripeWebhook")(function*(
-      request: Request, tenantFor: (tenantId: string) => CreditLedger,
+      request: Request, tenantFor: (tenantId: string) => CreditLedger, autoTopUpOn = false,
     ) {
       const { key, live, webhookSecret } = yield* connection;
       const raw = yield* Effect.tryPromise({ try: () => request.text(), catch: internalError });
@@ -247,23 +316,32 @@ function stripeBilling(config: BillingConfig["Service"], egress: EgressHttpClien
           return yield* invalidEvent("Stripe paid amount does not match the credit purchase");
         }
         const intent = yield* stripeId(checkout ? object.payment_intent : object.id, "pi");
+        const customer = info.automatic && checkout ? (yield* paymentIntent(key, intent)).customer : object.customer;
+        const customerId = typeof customer === "string" ? customer : readObject(customer)?.id;
         // MONEY: both paid event types use the same durable ref; retries cannot add the credit twice.
         yield* tenantCall(() => tenantFor(info.tenant).addCredits({
           amountUsd: info.creditMicros / 1e6, refId: stripeLedgerRef(intent), kind: "topup",
+          ...(info.automatic ? { note: "Auto top-up", autoTopUpCustomer: typeof customerId === "string" ? customerId : null } : {}),
         }));
-      } else if (type === "charge.refunded" || type === "charge.dispute.closed" || type === "refund.updated") {
+      } else if (type === "charge.refunded" || type === "charge.dispute.closed" || type === "refund.updated" || type === "charge.dispute.created") {
         if (type === "charge.dispute.closed" && object.status !== "lost") return received;
         if (type === "refund.updated" && object.status !== "succeeded") return received;
-        const paymentIntent = yield* stripeId(object.payment_intent, "pi");
-        const intent = yield* stripeRequest(key, `payment_intents/${encodeURIComponent(paymentIntent)}`);
-        if (intent.id !== paymentIntent) return yield* invalidEvent("Stripe payment lookup mismatch");
+        if (type === "charge.dispute.created" && object.payment_intent == null) return received;
+        const intentId = yield* stripeId(object.payment_intent, "pi");
+        const intent = yield* paymentIntent(key, intentId);
         const info = yield* purchase(intent, live);
         if (!info) return received;
+        const tenant = tenantFor(info.tenant);
+        if (type === "charge.dispute.created") {
+          const recorded = yield* tenantCall(() => tenant.disputeAutoTopUp()
+            .catch(error => autoTopUpRpcError(error, "disputeAutoTopUp", false)));
+          if (!recorded && autoTopUpOn) return yield* autoTopUpUnavailable();
+          return received;
+        }
         if (intent.currency !== "usd" || intent.amount !== info.totalCents || intent.amount_received !== info.totalCents || intent.status !== "succeeded") {
           return yield* invalidEvent("Stripe reversal payment does not match the purchase");
         }
-        const tenant = tenantFor(info.tenant);
-        const reverse = Effect.fn("StripeBillingService.reverseCredit")(function*(item: typeof StripeObject.Type, kind: "refund" | "dispute") {
+        const reverse = Effect.fn("StripeBillingService.reverseCredit")(function*(item: typeof StripeRecord.Type, kind: "refund" | "dispute") {
           const amountCents = item.amount;
           if (item.currency !== "usd" || (item.livemode !== undefined && item.livemode !== live) ||
               !Schema.is(Schema.Int)(amountCents) || amountCents <= 0 || amountCents > info.totalCents) {
@@ -271,7 +349,8 @@ function stripeBilling(config: BillingConfig["Service"], egress: EgressHttpClien
           }
           const id = yield* stripeId(item.id, kind === "refund" ? "re" : "d[pu]");
           yield* tenantCall(() => tenant.reverseStripeCredit({
-            paymentIntent, refId: stripeLedgerRef(`${kind}:${id}`), creditMicros: info.creditMicros, totalCents: info.totalCents, amountCents,
+            paymentIntent: intentId, refId: stripeLedgerRef(`${kind}:${id}`), creditMicros: info.creditMicros,
+            totalCents: info.totalCents, amountCents, automatic: info.automatic,
           }));
         });
         if (type !== "charge.refunded") {
@@ -283,14 +362,14 @@ function stripeBilling(config: BillingConfig["Service"], egress: EgressHttpClien
         let cursor: string | undefined;
         do {
           const query: URLSearchParams = new URLSearchParams({ charge, limit: "100", ...(cursor ? { starting_after: cursor } : {}) });
-          const result = yield* stripeRequest(key, `refunds?${query}`);
+          const result = yield* requestStripe(key, `refunds?${query}`);
           const invalidList = () => invalidEvent("Invalid Stripe refund list");
           const page = yield* Schema.decodeUnknownEffect(Refunds)(result).pipe(Effect.mapError(invalidList));
           if (page.has_more && page.data.length === 0) return yield* invalidList();
           for (const item of page.data) {
             const refund = readObject(item) ?? {};
             if ((yield* stripeId(refund.charge, "ch")) !== charge ||
-                (yield* stripeId(refund.payment_intent, "pi")) !== paymentIntent) {
+                (yield* stripeId(refund.payment_intent, "pi")) !== intentId) {
               return yield* invalidEvent("Stripe refund payment mismatch");
             }
             if (refund.status === "succeeded") yield* reverse(refund, "refund");
@@ -311,8 +390,8 @@ export class StripeBillingService extends Context.Service<StripeBillingService, 
   }));
 }
 
-function runStripe<A>(env: Env, effect: Effect.Effect<A, DomainError, StripeBillingService>): Promise<A> {
-  let provider = workerConfigProvider(env);
+function runStripe<A>(env: StripeEnv, effect: Effect.Effect<A, DomainError, StripeBillingService>): Promise<A> {
+  let provider = ConfigProvider.fromUnknown(env);
   if (env.STRIPE_BILLING_URL === "") {
     provider = ConfigProvider.orElse(provider, ConfigProvider.fromUnknown({ STRIPE_BILLING_URL: "" }, { preserveEmptyStrings: true }));
   }
@@ -326,7 +405,17 @@ function runStripe<A>(env: Env, effect: Effect.Effect<A, DomainError, StripeBill
   ));
 }
 
-export async function createStripeCheckout(env: Env, request: Request): Promise<Record<string, any>> {
+export async function stripeFetch(env: StripeEnv, path: string, body?: URLSearchParams, idempotencyKey?: string): Promise<{
+  status: number; body: StripeObject;
+} | null> {
+  return runStripe(env, StripeBillingService.use((stripe) => stripe.stripeFetch(path, body, idempotencyKey))).catch(() => null);
+}
+
+export async function stripeRequest(env: StripeEnv, path: string, body?: URLSearchParams, idempotencyKey?: string): Promise<StripeObject> {
+  return runStripe(env, StripeBillingService.use((stripe) => stripe.stripeRequest(path, body, idempotencyKey)));
+}
+
+export async function createStripeCheckout(env: Env, request: Request): Promise<StripeObject> {
   const { authenticateRequest, assertTenantScope } = await import("./auth.ts");
   const auth = await authenticateRequest(env, request);
   assertTenantScope(auth, "billing:write", { disallowOAuth: true });
@@ -337,5 +426,7 @@ export async function createStripeCheckout(env: Env, request: Request): Promise<
 }
 
 export async function handleStripeWebhook(env: Env, request: Request): Promise<{ received: true }> {
-  return runStripe(env, StripeBillingService.use((stripe) => stripe.handleStripeWebhook(request, (tenantId) => getTenantStub(env, tenantId))));
+  return runStripe(env, StripeBillingService.use((stripe) => stripe.handleStripeWebhook(
+    request, (tenantId) => getTenantStub(env, tenantId), env.STRIPE_AUTO_TOP_UP === "on",
+  )));
 }

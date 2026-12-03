@@ -86,13 +86,15 @@ const health = (days: number): AdminHealth => ({
 const bob: AdminCustomerHealth = {
   account: { tenant: "tnt_bob", name: "bob", kind: "self_serve", sign_in: "github", signed_up_at: "2026-10-14T10:00:00Z", staff: false },
   window_days: 7, first_run_at: "2026-10-14T11:00:00Z", last_run_at: "2026-10-14T12:00:00Z",
-  runs: { total: 3, completed: 1, failed: 2, cancelled: 0, open: 0, completion_rate: 0.3333 },
+  runs: { total: 3, completed: 1, failed: 2, cancelled: 0, open: 0, completion_rate: 0.3333, failure_rate: 0.6667, cancelled_rate: 0 },
   failed_by_code: [{ code: "missing_provider_key", runs: 2 }],
   tools: [{ name: "bash", calls: 4, failed: 3 }, { name: "web_search", calls: 1, failed: 0 }], tool_calls: 5, tool_failures: 3,
   ended_after_tool_failure: { runs: 1, failed: 1 }, consecutive_failures: 2,
   first_runs: [{ status: "failed", error_code: "missing_provider_key", at: "2026-10-14T11:00:00Z" }, { status: "failed", error_code: "missing_provider_key", at: "2026-10-14T11:30:00Z" }, { status: "completed", error_code: null, at: "2026-10-14T12:00:00Z" }],
-  active_days: 1, spend: 120_000, sandbox_boot: { boots: 2, reused: 0, p50_ms: 1800, p95_ms: 3200 },
-  agents: { listed: 1, with_runs: 1, truncated: false },
+  active_days: 1, activity: null, spend: 120_000, sandbox_boot: { boots: 2, reused: 0, p50_ms: 1800, p95_ms: 3200 },
+  models: [{ model: "azure/gpt-6-luna", runs: 3, failed: 2, spend: 120_000 }],
+  first_api_run: { at: "2026-10-14T11:00:00Z", credential: "api_key" },
+  agents: { listed: 2, with_runs: 1, read: 1, ever_succeeded: 1, truncated: false },
   attention: { score: 20, reasons: ["first_runs_failed", "consecutive_failures", "failed_runs"] },
 };
 const customers = (mode: "account" | "new_customers"): AdminCustomerHealthReport => ({
@@ -524,4 +526,7 @@ test("the customers tab lists new accounts by attention and opens one account's 
   expect(await screen.findByText("Tool calls (failed / all)")).toBeTruthy();
   expect(screen.getByText("3 / 4")).toBeTruthy();
   expect(screen.getByText(/2 VM boots · p50 1\.8 s · p95 3\.2 s/)).toBeTruthy();
+  expect(screen.getByText("Agents that ever succeeded")).toBeTruthy();
+  expect(screen.getByText("1 / 2")).toBeTruthy();
+  expect(screen.getByText(/azure\/gpt-6-luna \(3\)/)).toBeTruthy();
 });

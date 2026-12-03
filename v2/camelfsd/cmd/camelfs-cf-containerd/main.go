@@ -43,6 +43,33 @@ func (f *httpBlobFetcher) FetchBlob(ctx context.Context, hash string) ([]byte, e
 	if _, err := hex.DecodeString(hash); err != nil {
 		return nil, fmt.Errorf("invalid blob hash")
 	}
+	// The blob arrives through the platform's outbound interception, which on the pilot (2026-12-03) sometimes
+	// delivered a body of the right size with a region out of order. A blob is its content address: bytes that do not
+	// hash to it are fetched again, and never served.
+	for attempt := 1; ; attempt++ {
+		data, err := f.fetchOnce(ctx, hash)
+		if err != nil {
+			return nil, err
+		}
+		if objectHash(data) == hash {
+			return data, nil
+		}
+		blobHashMismatches.Add(1)
+		if attempt >= blobFetchAttempts || ctx.Err() != nil {
+			return nil, fmt.Errorf("blob %s: %d bytes arrived that do not hash to it (%d attempts)", hash, len(data), attempt)
+		}
+		log.Printf(`{"event":"camelfs_blob_hash_mismatch","hash":%q,"bytes":%d,"attempt":%d}`, hash, len(data), attempt)
+	}
+}
+
+// blobFetchAttempts is how often a blob whose bytes do not match its hash is fetched.
+const blobFetchAttempts = 3
+
+// blobHashMismatches counts blob bodies that arrived not hashing to their address (each refetch or failed read),
+// reported in GET /stats as blobHashMismatches.
+var blobHashMismatches atomic.Int64
+
+func (f *httpBlobFetcher) fetchOnce(ctx context.Context, hash string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, blobBaseURL+"/"+hash, nil)
 	if err != nil {
 		return nil, err
@@ -117,7 +144,13 @@ func (p *persistentShell) ensureStartedLocked() error {
 	}
 
 	cmd := exec.Command("bash", "--noprofile", "--norc")
-	cmd.Dir = p.baseDir
+	// The shell starts outside the workspace and changes into it as its first command (below).
+	// The workspace is this daemon's own FUSE mount, and Go starts a child with vfork: the
+	// forking thread stays in clone, where the runtime cannot stop it, until the child execs.
+	// A child that changed into the workspace first waited for a FUSE request this process
+	// serves; a garbage collection starting then deadlocked the daemon (the stop waited for the
+	// forking thread, the FUSE worker holding the request waited for the stop).
+	cmd.Dir = "/"
 	configureTenantCommand(cmd, p.home, p.initEnv)
 	cmd.Stdin = stdinR
 	cmd.Stdout = stdoutW
@@ -132,6 +165,16 @@ func (p *persistentShell) ensureStartedLocked() error {
 		_ = stdoutR.Close()
 		_ = stderrR.Close()
 		return startErr
+	}
+	// Now a separate program, the shell changes into the workspace without holding up the daemon.
+	// It exits if it cannot, as a failed start did; OLDPWD stays unset, as in a shell started there.
+	if _, err := io.WriteString(stdinW, "cd -- "+shellQuote(p.baseDir)+" || exit 125\nunset OLDPWD\n"); err != nil {
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = cmd.Wait()
+		return fmt.Errorf("enter the workspace: %w", err)
 	}
 	p.cmd = cmd
 	p.processPID.Store(int64(cmd.Process.Pid))
@@ -1046,8 +1089,9 @@ func (d *daemonServer) handleStats(w http.ResponseWriter, r *http.Request) {
 	// A failure omits the measurement; missing telemetry must never trigger suspension.
 	response := struct {
 		cfcontainer.Stats
-		EgressBytes *uint64 `json:"egressBytes,omitempty"`
-	}{Stats: sess.fuse.Server.Stats()}
+		EgressBytes        *uint64 `json:"egressBytes,omitempty"`
+		BlobHashMismatches int64   `json:"blobHashMismatches"`
+	}{Stats: sess.fuse.Server.Stats(), BlobHashMismatches: blobHashMismatches.Load()}
 	if n, err := d.egressBytes(); err == nil {
 		response.EgressBytes = &n
 	}
@@ -1176,4 +1220,9 @@ func main() {
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
+}
+
+// shellQuote quotes s as one POSIX shell word.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }

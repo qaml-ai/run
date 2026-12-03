@@ -92,7 +92,7 @@ function createOpsMcpTools(env: OpsEnv, origin: string, viewer: string, canMutat
   }));
   report("product-signals", "Signups, activations, payments and paying accounts, daily totals and activation coverage for an inclusive date range of at most 366 days. amount_minor is USD cents, not micros.", signalInput);
   report("tenants", "Registered tenant IDs, names, account kinds, sign-in providers, email/login metadata and timestamps, including configured operator tenants.", empty);
-  report("account", "One account's identity, limits, balances, usage by model/day, agents, masked system-prompt previews, channels, integration counts and MCP clients. Money is integer USD micros except monthly_cap_usd, which is USD. Provider names are returned without credentials.", Schema.Struct({
+  report("account", "One account's identity, limits (concurrency, rate limit, monthly cap, browser_session_limit: open Chromium sessions across its agents, default 20, and browser_sessions_open), balances, usage by model/day, agents, masked system-prompt previews, channels, counts (API keys, definitions, repos, schedules; volumes is a deprecated alias of repos), integration counts and MCP clients. Money is integer USD micros except monthly_cap_usd, which is USD. Provider names are returned without credentials.", Schema.Struct({
     tenant: described(opsId, "Account (tenant) ID from tenants or another ops report."),
     days,
   }));
@@ -104,7 +104,7 @@ function createOpsMcpTools(env: OpsEnv, origin: string, viewer: string, canMutat
     limit: optional(described(integer(1, 200), "Agents to return, newest first. Defaults to 50.")),
     runs: optional(described(integer(1, 20), "Recent runs per agent. Defaults to 5.")),
   }), "account/agents");
-  report("customer_health", "Did each customer's agents work? Without tenantId: accounts that signed up in the last `days` days (default 14), staff and operator accounts left out, sorted by an attention score (first runs failed, failures in a row, abandoned after an error, failed runs and tool calls, no second day, no runs). The list comes from the hourly ops rollup (snapshot.as_of): days and limit must be 7/100, 14/100, 30/100, 90/100 or 14/50. With tenantId: that account over the last `days` days (default 30), live. Each account: runs by status and completion rate, failed runs by error code, tool calls and failed calls per tool name (a nonzero shell exit is a failed call), runs that ended right after a failed tool call, sandbox boot p50/p95, spend (integer USD micros), active days, first and last run times. Counts only, no prompts, answers or tool output and no audit row; use transcript to read what happened.", Schema.Struct({
+  report("customer_health", "Did each customer's agents work? Without tenantId: accounts that signed up in the last `days` days (default 14), staff and operator accounts left out, sorted by an attention score (first runs failed, failures in a row, abandoned after an error, no agent ever succeeded, failure rate of 50% or more, activity dropping, failed runs and tool calls, no second day, no runs). The list comes from the hourly ops rollup (snapshot.as_of): days and limit must be 7/100, 14/100, 30/100, 90/100 or 14/50. With tenantId: that account over the last `days` days (default 30), live. Each account: runs by status with completion (success), failure and cancelled rates, failed runs by error code, runs, failures and spend per model, agents created vs with runs vs ever succeeded, first runs (the first is the first-run outcome), the first run made with its own API key, runs in the last 7 days vs the 7 before, tool calls and failed calls per tool name (a nonzero shell exit is a failed call), runs that ended right after a failed tool call, sandbox boot p50/p95, spend (integer USD micros), active days, first and last run times. Counts only, no prompts, answers or tool output and no audit row; use transcript to read what happened.", Schema.Struct({
     tenantId: optional(described(opsId, "One account (tenant) ID. Omit for the new-customers list.")),
     days: optional(described(integer(1, 90), "Without tenantId, the signup window (default 14); with it, the runs window (default 30).")),
     limit: optional(described(integer(1, 100), "New-customers list only: accounts to read, newest signups first (default 50).")),
@@ -198,7 +198,7 @@ const decodeInitialize = Schema.decodeUnknownResult(Schema.Struct({
 const decodeToolCall = Schema.decodeUnknownResult(Schema.Struct({
   name: Schema.String, arguments: optional(object), task: optional(Schema.Struct({ ttl: optional(Schema.Finite) })),
 }));
-const decodeJson = Schema.decodeUnknownResult(Schema.UnknownFromJsonString);
+const decodeJson = Schema.decodeUnknownResult(Schema.fromJsonString(Schema.Unknown));
 const isObject = Schema.is(object);
 
 interface McpTool {

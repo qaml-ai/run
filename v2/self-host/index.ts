@@ -14,7 +14,7 @@ import * as Config from "effect/Config";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import { HttpBody, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import app, * as runtime from "../worker/src/index.ts";
 import type { Env, QueueMessagePayload } from "../worker/src/types.ts";
 import { R2ShimBucket, R2ShimDO } from "./r2-shim.ts";
@@ -114,10 +114,9 @@ const forward = HttpRouter.middleware((next) => Effect.gen(function* () {
     state.nativeResponse = response;
     return HttpServerResponse.empty();
   }
-  const converted = HttpServerResponse.fromWeb(response);
-  return response.body
-    ? HttpServerResponse.setBodyKeepHeaders(converted, HttpBody.raw(response.body))
-    : converted;
+  return HttpServerResponse.raw(response.body, {
+    status: response.status, statusText: response.statusText, headers: response.headers,
+  });
 }), { global: true });
 const { handler } = HttpRouter.toWebHandler(forward, { disableLogger: true });
 

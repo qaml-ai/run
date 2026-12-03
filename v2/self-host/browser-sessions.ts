@@ -58,8 +58,9 @@ class BrowserSessionRequest extends Context.Service<BrowserSessionRequest, {
   upgrade?: Response;
 }>()("camelrun/BrowserSessionRequest") {}
 
-const sessionUpgrade = HttpRouter.middleware(() => Effect.gen(function* () {
+const sessionUpgrade = HttpRouter.middleware((next) => Effect.gen(function* () {
   const request = yield* HttpServerRequest.HttpServerRequest;
+  if (!(request.source instanceof Request)) return yield* next;
   if (request.headers.upgrade?.toLowerCase() !== "websocket") {
     return HttpServerResponse.text("expected a WebSocket upgrade", { status: 426 });
   }
