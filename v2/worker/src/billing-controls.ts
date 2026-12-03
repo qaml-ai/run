@@ -1,13 +1,10 @@
-import { capChangeProjection, CAP_CONFIRM_DAYS, fmtUsd, nextMonthStartUtc } from "./funding-guard.ts";
+import { CAP_AT_SPEND_EPSILON_USD, CAP_CONFIRM_DAYS, fmtUsd, nextMonthStartUtc } from "./funding-guard.ts";
 import { ApiError } from "./types.ts";
-
-export type BillingActor = { kind: "console" | "api_key"; tokenHash: string; consoleKeyRevision: number };
 
 const minUsd = 1;
 const maxUsd = 10000;
 
 const billingErrors = {
-  console_required: [403, "Only a signed-in person can raise the monthly cap. Use Settings › Billing in the console."],
   cap_above_self_serve_max: [400, "Monthly caps above $10,000 are set by camelRun support: email support@camelai.com."],
   cap_managed_by_camelrun: [409, "camelRun manages this account's billing. To change the monthly cap, email support@camelai.com."],
   billing_settings_unavailable: [503, "Billing settings aren't available on this account yet. Try again later today."],
@@ -63,19 +60,17 @@ export function capConfirmation(
   const roomUsd = Number(Math.max(0, toUsd - monthSpendUsd).toFixed(8));
   const blocksNow = monthSpendUsd >= toUsd;
   const trailingDailyUsd = Number(Math.max(0, spend.trailingDailyUsd).toFixed(6));
-  const projection = capChangeProjection(toUsd, Number(monthSpendUsd.toFixed(6)), trailingDailyUsd);
   const date = nextMonthStartUtc(now);
   const daysToCap = blocksNow ? 0 : spend.trailingDailyUsd > 0 ? roomUsd / spend.trailingDailyUsd : Infinity;
   const beforeReset = daysToCap < (Date.parse(date) - now) / 86_400_000;
   const blocksInDays = beforeReset ? Number(daysToCap.toFixed(2)) : null;
-  const blocksSoon = beforeReset && projection.days !== null && projection.days < CAP_CONFIRM_DAYS;
+  const blocksSoon = blocksInDays !== null && blocksInDays < CAP_CONFIRM_DAYS;
   const parts: string[] = [];
   if (raise) parts.push(`A ${fmtUsd(toUsd)} monthly cap lets your agents spend ${fmtUsd(roomUsd)} more this month.`);
   if (blocksNow) {
     parts.push(`You've spent ${fmtUsd(monthSpendUsd)} this month, so a ${fmtUsd(toUsd)} monthly cap stops new runs on included models now, until 00:00 UTC on ${date}.`);
-  } else if (projection.headroom === 0) {
-    const remaining = roomUsd < 0.01 ? "less than a cent" : fmtUsd(roomUsd);
-    parts.push(`A ${fmtUsd(toUsd)} monthly cap leaves ${remaining} to spend this month.`);
+  } else if (roomUsd < CAP_AT_SPEND_EPSILON_USD) {
+    parts.push(`A ${fmtUsd(toUsd)} monthly cap leaves less than a cent to spend this month.`);
   } else if (blocksSoon) {
     const hours = Math.round(24 * daysToCap);
     const when = hours < 1 ? "in less than an hour" : hours === 1 ? "in about an hour" : `in about ${hours} hours`;
