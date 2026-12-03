@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import type { AutoTopUp } from "../auto-top-up.ts";
 import { DoSqlite } from "../effect/do-sqlite.ts";
 import type { TenantState } from "./runtime.ts";
 import { billingError, billingPatch, capConfirmation, monthlyCapControl } from "../billing-controls.ts";
@@ -107,6 +108,7 @@ export function starterModelSettings(runtime: TenantState, profile: TenantProfil
 // ---- 3. Billing, Credits, Concurrency Slots & Rate Limits ----
 
 function billingSummarySync(runtime: TenantState): {
+  autoTopUp?: ReturnType<AutoTopUp["summary"]>;
   starterCreditUsd: number;
   starterCreditModel: string;
   defaultModel: string;
@@ -149,10 +151,12 @@ function billingSummarySync(runtime: TenantState): {
       cost_usd: number;
     }>(`SELECT * FROM usage_daily WHERE day >= ?1 ORDER BY day DESC, model ASC`, new Date(now - 30 * 86_400_000).toISOString().slice(0, 10))
     .toArray();
+  const monthSpendUsd = runtime.rpc.getMonthSpendUsd(now);
   return {
+    ...(runtime.autoTopUp.tracksCharges() ? { autoTopUp: runtime.autoTopUp.summary(p.monthlyCapUsd, monthSpendUsd) } : {}),
     balanceUsd: p.balanceUsd,
     monthlyCapUsd: p.monthlyCapUsd,
-    monthSpendUsd: runtime.rpc.getMonthSpendUsd(now),
+    monthSpendUsd,
     ...starterModelSettings(runtime, p),
     tier: p.tier,
     rateLimitRpm: p.rateLimitRpm,
@@ -282,13 +286,16 @@ export async function prepareStripeCheckout(runtime: TenantState, input: { reque
   });
 }
 
-export async function reverseStripeCredit(runtime: TenantState, input: { paymentIntent: string; refId: string; creditMicros: number; totalCents: number; amountCents: number }): Promise<{ balanceUsd: number }> {
+export async function reverseStripeCredit(runtime: TenantState, input: { paymentIntent: string; refId: string; creditMicros: number; totalCents: number; amountCents: number; automatic?: boolean }): Promise<{ balanceUsd: number }> {
   requireProfile(runtime);
+  const sql = runtime.sql;
+  const paid = sql.exec<{ amount_usd: number }>(`SELECT amount_usd FROM credit_ledger WHERE ref_id = ?1 AND kind = 'topup'`, `stripe:${input.paymentIntent}`).toArray()[0];
+  if (!paid) {
+    if (input.automatic) runtime.autoTopUp.turnOff("refunded");
+    throw new ServiceUnavailableError({ code: "stripe_payment_pending", message: "The original Stripe credit has not arrived; retry" });
+  }
   // MONEY: receipt, cumulative proportional debit and balance commit together. Out-of-order refunds retry.
   runtime.transactionSync(() => {
-    const sql = runtime.sql;
-    const paid = sql.exec<{ amount_usd: number }>(`SELECT amount_usd FROM credit_ledger WHERE ref_id = ?1 AND kind = 'topup'`, `stripe:${input.paymentIntent}`).toArray()[0];
-    if (!paid) throw new ServiceUnavailableError({ code: "stripe_payment_pending", message: "The original Stripe credit has not arrived; retry" });
     if (Math.round(paid.amount_usd * 1e6) !== input.creditMicros) throw new ProviderError({ code: "stripe_credit_conflict", message: "The original Stripe credit amount differs" });
     const existing = sql.exec<{ payment_intent: string; amount_cents: number }>(`SELECT payment_intent, amount_cents FROM stripe_credit_reversals WHERE ref_id = ?1`, input.refId).toArray()[0];
     if (existing) {
@@ -303,6 +310,7 @@ export async function reverseStripeCredit(runtime: TenantState, input: { payment
     sql.exec(`INSERT INTO credit_ledger (id, ref_id, amount_usd, kind, note, created_at) VALUES (?1, ?2, ?3, 'refund', ?4, ?5)`,
       randomId("led", 8), input.refId, -debitMicros / 1e6, `Stripe reversal of ${input.paymentIntent}`, runtime.now());
     sql.exec(`UPDATE tenant_profile SET balance_usd = balance_usd - ?1 WHERE id = 1`, debitMicros / 1e6);
+    if (input.automatic) runtime.autoTopUp.turnOff("refunded");
   });
   return { balanceUsd: requireProfile(runtime).balanceUsd };
 }
@@ -310,51 +318,56 @@ export async function reverseStripeCredit(runtime: TenantState, input: { payment
 export async function addCredits(runtime: TenantState, input: {
   amountUsd: number;
   refId: string;
+  autoTopUpCustomer?: string | null;
   note?: string;
   kind?: "topup" | "grant";
   /** An operator's adjustment: recorded in ops_audit with the balance before and after. */
   audit?: { actor: string; reason?: string | null };
 }): Promise<{ balanceUsd: number }> {
+  ensureSql(runtime);
+  runtime.transactionSync(() => addCreditsSync(runtime, input));
+  return { balanceUsd: requireProfile(runtime).balanceUsd };
+}
+
+export function addCreditsSync(runtime: TenantState, input: Parameters<typeof addCredits>[1]): void {
   const profile = requireProfile(runtime);
   const refId = input.refId.trim();
+  if (input.autoTopUpCustomer !== undefined) runtime.autoTopUp.assertCreditCustomer(input.autoTopUpCustomer, refId);
   const kind = input.kind === "grant" ? "grant" : "topup";
   const reserve = platformCreditReserve(runtime.env, profile.id);
   if (reserve && refId.startsWith(reserve.prefix)) {
     throw new BadRequestError({ code: "invalid_credit_ref", message: "The credit reserve reference is reserved" });
   }
-  runtime.transactionSync(() => {
-    const existing = runtime.sql
-      .exec<{ id: string; amount_usd: number; kind: string }>(`SELECT id, amount_usd, kind FROM credit_ledger WHERE ref_id = ?1 LIMIT 1`, refId)
-      .toArray();
-    if (refId.startsWith("stripe:") && existing.length && (existing[0].amount_usd !== input.amountUsd || existing[0].kind !== kind)) {
-      throw new ProviderError({ code: "stripe_credit_conflict", message: "Stripe payment differs from its receipt" });
+  const existing = runtime.sql
+    .exec<{ id: string; amount_usd: number; kind: string }>(`SELECT id, amount_usd, kind FROM credit_ledger WHERE ref_id = ?1 LIMIT 1`, refId)
+    .toArray();
+  if (refId.startsWith("stripe:") && existing.length && (existing[0].amount_usd !== input.amountUsd || existing[0].kind !== kind)) {
+    throw new ProviderError({ code: "stripe_credit_conflict", message: "Stripe payment differs from its receipt" });
+  }
+  if (existing.length === 0) {
+    if (reserve && input.amountUsd < 0 && profile.balanceUsd + input.amountUsd <= 0) {
+      throw new ConflictError({ code: reserve.code, message: "The reserve tenant must retain a positive balance" });
     }
-    if (existing.length === 0) {
-      if (reserve && input.amountUsd < 0 && profile.balanceUsd + input.amountUsd <= 0) {
-        throw new ConflictError({ code: reserve.code, message: "The reserve tenant must retain a positive balance" });
-      }
-      runtime.sql.exec(
-        `INSERT INTO credit_ledger (id, ref_id, amount_usd, kind, note, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
-        randomId("led", 8),
-        refId,
-        input.amountUsd,
-        kind,
-        input.note ?? null,
-        runtime.now(),
-      );
-      runtime.sql.exec(
-        `UPDATE tenant_profile SET balance_usd = balance_usd + ?1 WHERE id = 1`,
-        input.amountUsd,
-      );
-      if (input.audit) {
-        recordOpsAuditSync(runtime, [{
-          action: `credit_${kind}`, field: "balance_usd", oldValue: profile.balanceUsd, newValue: roundUsd(profile.balanceUsd + input.amountUsd),
-        }], input.audit.actor, input.audit.reason ?? `${input.amountUsd > 0 ? "+" : ""}${input.amountUsd} USD (${refId})`);
-      }
+    runtime.sql.exec(
+      `INSERT INTO credit_ledger (id, ref_id, amount_usd, kind, note, created_at)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
+      randomId("led", 8),
+      refId,
+      input.amountUsd,
+      kind,
+      input.note ?? null,
+      runtime.now(),
+    );
+    runtime.sql.exec(
+      `UPDATE tenant_profile SET balance_usd = balance_usd + ?1 WHERE id = 1`,
+      input.amountUsd,
+    );
+    if (input.audit) {
+      recordOpsAuditSync(runtime, [{
+        action: `credit_${kind}`, field: "balance_usd", oldValue: profile.balanceUsd, newValue: roundUsd(profile.balanceUsd + input.amountUsd),
+      }], input.audit.actor, input.audit.reason ?? `${input.amountUsd > 0 ? "+" : ""}${input.amountUsd} USD (${refId})`);
     }
-  });
-  return { balanceUsd: requireProfile(runtime).balanceUsd };
+  }
 }
 
 /**
@@ -680,7 +693,7 @@ export async function settleUsage(runtime: TenantState, input: {
   }
 
   let infraCoveredUsd = 0;
-  runtime.transactionSync(() => {
+  const wroteLedgerRow = runtime.transactionSync(() => {
     const existing = runtime.sql
       .exec(`SELECT 1 FROM credit_ledger WHERE ref_id = ?1
              UNION ALL SELECT 1 FROM starter_credit_refs WHERE kind = 'usage' AND ref_id = ?1 LIMIT 1`, input.refId)
@@ -776,7 +789,9 @@ export async function settleUsage(runtime: TenantState, input: {
       } else if (charge > 0) {
         runtime.sql.exec(`UPDATE tenant_profile SET balance_usd = balance_usd - ?1 WHERE id = 1`, charge);
       }
+      return true;
     }
   });
+  if (wroteLedgerRow && runtime.env.STRIPE_AUTO_TOP_UP === "on") await runtime.autoTopUp.maybeTopUp();
   return { settled: true, ...(isByok ? { infraCoveredUsd } : {}) };
 }

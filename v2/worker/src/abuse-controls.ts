@@ -69,6 +69,12 @@ export const assertNotManuallySuspendedEffect = Effect.fn("AbuseControls.assertN
   if (row && row.reason !== null && row.suspension_kind === "manual") return yield* manualSuspension();
 });
 
+/** Any suspension in force, manual or automatic (log mode records none). Read-only, like the check above. */
+export function isSuspended(sql:SqlStorage):boolean {
+  const hasTable=sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='abuse_state'").toArray().length>0;
+  return hasTable && sql.exec<{reason:string|null}>("SELECT reason FROM abuse_state WHERE id=1").toArray()[0]?.reason!=null;
+}
+
 /** Computed from the reported fields so a status from an older TenantDO still enforces automatic suspension. */
 export function isSuspensionEnforced(status:Pick<AbuseStatus,"suspended"|"suspensionKind"|"anomalyEligible"|"autoSuspendMode">):boolean {
   if(!status.suspended) return false;

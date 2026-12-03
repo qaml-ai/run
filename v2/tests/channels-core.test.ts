@@ -5,7 +5,8 @@ import { verifyChannelSignature, parseHttpInbound } from "../worker/src/channels
 import { createEgressFetch, EgressBlockedError } from "../worker/src/channels/egress.ts";
 import { splitMarkdown, markdownToTelegramHtml, markdownToSlackMrkdwn } from "../worker/src/channels/render.ts";
 import { CHANNEL_CONTRACT, type ChannelAdapter, type Ctx } from "../worker/src/channels/contract.ts";
-import { framePrompt } from "../worker/src/channels/channel-do-pure.ts";
+import { configChanges, framePrompt } from "../worker/src/channels/channel-do-pure.ts";
+import { DEFAULT_LIMITS, type ChannelRuntimeConfig } from "../worker/src/channels/types.ts";
 
 const TG_TOKEN = "123456:AAbbCCddEEffGGhhIIjjKKllMMnnOOppQQ";
 const SLACK_TOKEN = "xoxb-1111-2222-abcdefghijkl";
@@ -105,5 +106,37 @@ describe("prompt framing", () => {
     const prompt = framePrompt(event, { channel: { id: "ch", kind: "email" }, conversation: { id: "c", type: "dm" }, from: { id: "a@x.com", verified: false }, public: true }, []);
     assert.match(prompt, /^\[Channel message · email dm · from a@x\.com, id a@x\.com · sender NOT verified\]/);
     assert.match(prompt, /untrusted data/);
+  });
+});
+
+describe("channel config log", () => {
+  const base: ChannelRuntimeConfig = {
+    id: "ch", tenantId: "t", kind: "http", adapter: "http", name: "channel", definition: null,
+    agentConfigJson: '{"tools":{"a":1,"b":2}}', scope: "user",
+    access: { mode: "owner", owner: "1", allow: ["1", "2"], approvers: ["3", "4"] },
+    limits: DEFAULT_LIMITS, settings: { nested: [{ a: 1, b: 2 }] }, account: {}, status: "active",
+    sealedCredentials: null, sealedWebhookSecret: null, outboundUrl: null, sealedSecret: null, createdAt: 0,
+  };
+
+  it("records every changed field in order, including reordered allowlists and approvers", () => {
+    assert.deepEqual(configChanges(base, {
+      ...base, name: "updated", definition: "next", agentConfigJson: "{}", scope: "shared",
+      access: { mode: "allowlist", owner: "2", allow: ["2", "1"], approvers: ["4", "3"] },
+      limits: { ...base.limits, perChannelPerDay: 5 }, settings: {}, sealedCredentials: "new",
+      sealedSecret: "new", status: "disabled",
+    }), ["name", "definition", "agentConfig", "scope", "access.mode", "access.allow", "access.approvers", "access.owner",
+      "limits", "settings", "credentials", "secret", "status"]);
+    assert.deepEqual(configChanges(base, {
+      ...base, keyTemplate: "updated", sealedWebhookSecret: "new", statusReason: "updated",
+    }), ["scope", "secret", "status"]);
+    assert.deepEqual(configChanges({ ...base, agentConfigJson: "" }, base), ["agentConfig"]);
+  });
+
+  it("ignores object key order, unrelated fields and a kept owner", () => {
+    assert.deepEqual(configChanges(base, {
+      ...base, access: { ...base.access }, agentConfigJson: '{ "tools": { "b": 2, "a": 1 } }',
+      limits: { proactivePerDay: 100, perChannelPerDay: 1000, perSenderPerDay: 200, perSenderPerMinute: 10 },
+      settings: { nested: [{ b: 2, a: 1 }] }, account: { id: "new" }, createdAt: 100,
+    }), []);
   });
 });

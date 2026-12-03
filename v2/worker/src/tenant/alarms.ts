@@ -1,3 +1,5 @@
+import { AUTO_TOP_UP_JOB } from "../auto-top-up.ts";
+import { autoTopUpAlarm } from "./auto-top-up.ts";
 import type { TenantState } from "./runtime.ts";
 import { type AlarmJob, type AlarmJobOutcome } from "../lib/alarm-jobs.ts";
 import { readProfileOrNull } from "./profile.ts";
@@ -18,7 +20,7 @@ export const TENANT_COMPAT_TIMERS_JOB = "tenant:compat-timers";
 
 export const TENANT_ALARM_JOBS = [TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB] as const;
 
-export type TenantAlarmJobId = (typeof TENANT_ALARM_JOBS)[number];
+export type TenantAlarmJobId = (typeof TENANT_ALARM_JOBS)[number] | typeof AUTO_TOP_UP_JOB;
 
 /** A job that threw runs again this much later (or sooner, when a caller asked for it while it ran). */
 const TENANT_JOB_RETRY_MS = 60_000;
@@ -59,6 +61,7 @@ async function runAlarmJob(runtime: TenantState, job:AlarmJob):Promise<AlarmJobO
   let next:number|null;
   try {
     if(id===TENANT_ABUSE_JOB) next=await abuseAlarm(runtime);
+    else if (id === AUTO_TOP_UP_JOB) next = await autoTopUpAlarm(runtime);
     else if(id===TENANT_PENDING_COSTS_JOB) next=await resolvePendingCosts(runtime);
     else if(id===TENANT_COMPAT_TIMERS_JOB) next=await fireCompatTimers(runtime);
     else {

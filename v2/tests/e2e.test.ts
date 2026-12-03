@@ -1467,6 +1467,45 @@ describe("camelRun v2 end-to-end (SDK <-> workerd <-> Ed25519 JWT <-> Go camelfs
     if (typeof wf2.cachedSteps === "number") {
       assert.ok(wf2.cachedSteps >= 3, `expected >= 3 cached steps on replay, got ${wf2.cachedSteps}`);
     }
+    // A waited workflow is stored too: GET returns the same record.
+    assert.equal(typeof wf2.workflowId, "string");
+    const wf2Stored = await coordinator.getWorkflow(wf2.workflowId as string);
+    assert.equal(wf2Stored.status, "completed");
+    assert.deepEqual(wf2Stored.output, wf2.output);
+
+    // `wait: false` answers 202 at once with the running record; GET follows it to the end.
+    const slowCode = `const sh = await wf.bash("sleep 3 && echo slow-done"); return sh.stdout.trim();`;
+    const wfHeaders = { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" };
+    const noWait = await fetch(`${workerUrl}/v2/agents/coordinator/workflows`, {
+      method: "POST",
+      headers: wfHeaders,
+      body: JSON.stringify({ code: slowCode, idempotencyKey: "wf-no-wait-1", wait: false }),
+    });
+    assert.equal(noWait.status, 202);
+    const started = (await noWait.json()) as { workflowId: string; scope: string; status: string; endedAt: number | null };
+    assert.equal(started.status, "running");
+    assert.equal(started.scope, "wf:wf-no-wait-1");
+    assert.equal(started.endedAt, null);
+    // The same idempotencyKey while it runs returns that workflow, not a second one.
+    const again = await coordinator.runWorkflow(slowCode, { idempotencyKey: "wf-no-wait-1", wait: false });
+    assert.equal(again.workflowId, started.workflowId);
+    assert.equal(again.status, "running");
+    const finished = await until(
+      () => coordinator.getWorkflow<string>(started.workflowId),
+      (r) => r.status !== "running",
+      "the background workflow to finish",
+    );
+    assert.equal(finished.status, "completed", JSON.stringify(finished.error));
+    assert.equal(finished.output, "slow-done");
+    assert.equal(typeof finished.endedAt, "number");
+    await assert.rejects(coordinator.getWorkflow("wf_missing"), (error: unknown) =>
+      error instanceof CamelRunError && error.status === 404 && error.code === "workflow_not_found");
+    const badWait = await fetch(`${workerUrl}/v2/agents/coordinator/workflows`, {
+      method: "POST",
+      headers: wfHeaders,
+      body: JSON.stringify({ code: slowCode, wait: "no" }),
+    });
+    assert.equal(badWait.status, 400);
 
     await camel.close();
   });

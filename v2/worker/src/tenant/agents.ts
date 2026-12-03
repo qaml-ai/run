@@ -10,9 +10,9 @@ import { requestsDefaultModel, type PlatformBilling } from "../starter-credit.ts
 import { concreteModelId, getProviderLookupCandidates } from "../pi/models.ts";
 import { assertModelNotRetired } from "../model-availability.ts";
 import { foldAgentKey, prefixRangeEnd } from "../lib/agent-key-prefix.ts";
-import { normalizeCompactOnIdleConfig, type AgentUpsertInput, type AuthContext, type ProviderCredentials } from "../types.ts";
-import { type TenantProfile, requireProfile, readProfileOrNull } from "./profile.ts";
-import { verifyAgentTokenSync, verifyApiKeySync } from "./keys.ts";
+import { ApiError, normalizeCompactOnIdleConfig, type AgentUpsertInput, type AuthContext, type ProviderCredentials } from "../types.ts";
+import { type TenantProfile, requireProfile, readProfileOrNull, recordFirstApiKeyRun } from "./profile.ts";
+import { type VerifiedApiKey, verifyAgentTokenSync, verifyApiKeySync } from "./keys.ts";
 import { type SealedProviderRow, findSealedProviderRow, openProviderCredentials } from "./providers.ts";
 import { starterModelSettings } from "./ledger.ts";
 import { acquireSlotSync, pruneExpiredLeases } from "./slots.ts";
@@ -117,12 +117,7 @@ const readDefinitions = Effect.fn("TenantAgents.readDefinitions")(function*(filt
     : db.queryDecoded(DefinitionRow, "SELECT slug, config_json, created_at, updated_at FROM definitions WHERE slug = ?1 LIMIT 1", filter.slug));
 });
 
-export async function upsertDefinition(
-  runtime: TenantState,
-  slug: string,
-  config: AgentUpsertInput,
-): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> {
-  requireProfile(runtime);
+function normalizeDefinitionConfig(runtime: TenantState, config: AgentUpsertInput): AgentUpsertInput {
   const normalizedConfig: AgentUpsertInput = { ...config };
   if (normalizedConfig.language !== undefined) {
     const normalizedLanguage = languageInput(normalizedConfig.language);
@@ -142,6 +137,16 @@ export async function upsertDefinition(
   }
   // A definition's model is every new agent's default: a retired one is refused here, not at each agent's first run.
   assertModelNotRetired(normalizedConfig.model, runtime.env);
+  return normalizedConfig;
+}
+
+export async function upsertDefinition(
+  runtime: TenantState,
+  slug: string,
+  config: AgentUpsertInput,
+): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> {
+  requireProfile(runtime);
+  const normalizedConfig = normalizeDefinitionConfig(runtime, config);
   // Stored with its header values sealed; the result carries them as given.
   const stored = await sealConfigHeaders(runtime.env, requireProfile(runtime).id, normalizedConfig);
   const now = runtime.now();
@@ -177,6 +182,29 @@ async function definitionForRpc(runtime: TenantState, row: { slug: string; confi
     );
   }
   return openConfigHeaders(runtime.env, tenantId, config);
+}
+
+/** `PUT /v2/definitions/:slug` with `If-None-Match: *` (V2-L22): an existing slug is `412 definition_exists`. */
+export async function createDefinition(
+  runtime: TenantState,
+  slug: string,
+  config: AgentUpsertInput,
+): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> {
+  requireProfile(runtime);
+  const normalizedConfig = normalizeDefinitionConfig(runtime, config);
+  const stored = await sealConfigHeaders(runtime.env, requireProfile(runtime).id, normalizedConfig);
+  // The check and the insert run with no await between them, so two create-only PUTs for one slug get one 412.
+  const existing = runtime.exec(`SELECT 1 FROM definitions WHERE slug = ?1 LIMIT 1`, slug);
+  if (existing.length) throw new ApiError(412, "definition_exists", `Definition '${slug}' already exists`);
+  const now = runtime.now();
+  runtime.exec(
+    `INSERT INTO definitions (slug, config_json, created_at, updated_at, headers_sealed_by) VALUES (?1, ?2, ?3, ?3, ?4)`,
+    slug,
+    JSON.stringify(stored),
+    now,
+    headerSealState(stored),
+  );
+  return { slug, config: await openConfigHeaders(runtime.env, requireProfile(runtime).id, stored), updatedAt: now };
 }
 
 export async function getDefinition(runtime: TenantState, slug: string): Promise<{
@@ -264,12 +292,7 @@ export async function resolveAgent(runtime: TenantState, idOrKey: string): Promi
   return resolveAgentSync(runtime, profile, idOrKey);
 }
 
-/**
- * Single-RPC fast path for `PUT /v2/agents/:key`:
- * verifies tenant API key + loads optional definition & repo + upserts `agents_index`
- * inside one `transactionSync()`, plus pre-reads provider secret if `preacquireRunId` is set.
- */
-export async function authorizeAndPrepareAgent(runtime: TenantState, params: {
+interface PrepareAgentParams {
   credKind: "tenant" | "agent" | "admin";
   tokenHash?: string;
   agentIdFromToken?: string;
@@ -285,7 +308,9 @@ export async function authorizeAndPrepareAgent(runtime: TenantState, params: {
    * resolved agent id at `agentIdField`. Refused (409) unless the agent is new.
    */
   compatPut?: { namespace: string; id: string; parent?: string | null; doc: Record<string, unknown>; agentIdField: string };
-}): Promise<{
+}
+
+interface PreparedAgent {
   tenantId: string;
   balanceUsd: number;
   billing?: PlatformBilling;
@@ -305,7 +330,27 @@ export async function authorizeAndPrepareAgent(runtime: TenantState, params: {
   definitionConfig: AgentUpsertInput | null;
   slotAcquired: boolean;
   prefetchedProvider?: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null };
-}> {
+}
+
+/**
+ * Single-RPC fast path for `PUT /v2/agents/:key`:
+ * verifies tenant API key + loads optional definition & repo + upserts `agents_index`
+ * inside one `transactionSync()`, plus pre-reads provider secret if `preacquireRunId` is set.
+ */
+export async function authorizeAndPrepareAgent(runtime: TenantState, params: PrepareAgentParams): Promise<PreparedAgent> {
+  return prepareAgentUpsert(runtime, params, false);
+}
+
+/**
+ * The create-only form of `authorizeAndPrepareAgent`, for `If-None-Match: *` (V2-L22): an existing key or id is
+ * `412 agent_exists`, checked in the same transaction that claims the key, so nothing is written. A separate name,
+ * so a Worker never asks an older TenantDO for create-only and gets an upsert.
+ */
+export async function authorizeAndPrepareNewAgent(runtime: TenantState, params: PrepareAgentParams): Promise<PreparedAgent> {
+  return prepareAgentUpsert(runtime, params, true);
+}
+
+async function prepareAgentUpsert(runtime: TenantState, params: PrepareAgentParams, createOnly: boolean): Promise<PreparedAgent> {
   const profile = neverInitialized(runtime) ? null : readProfileOrNull(runtime);
   if (!profile) {
     throw new UnauthorizedError({ code: "unauthorized", message: "Invalid API key" });
@@ -323,17 +368,13 @@ export async function authorizeAndPrepareAgent(runtime: TenantState, params: {
 
   // The HTTP boundary verifies the admin secret before making this RPC.
   let allowAgentToken = true;
+  let verifiedKey: VerifiedApiKey | null = null;
   if (params.credKind !== "admin") {
-    const verified = verifyApiKeySync(runtime, profile, params.tokenHash ?? "");
-    if (!verified) {
+    verifiedKey = verifyApiKeySync(runtime, profile, params.tokenHash ?? "");
+    if (!verifiedKey) {
       throw new UnauthorizedError({ code: "unauthorized", message: "Invalid API key" });
     }
-    const callerAuth: AuthContext = {
-      kind: "tenant",
-      tenantId: verified.tenantId,
-      keyId: verified.keyId,
-      scopes: verified.scopes,
-    };
+    const callerAuth: AuthContext = { kind: "tenant", ...verifiedKey.auth };
     assertScope(callerAuth, "agent:admin");
     if (params.preacquireRunId || typeof params.input.prompt === "string") {
       assertScope(callerAuth, "agent:run");
@@ -358,6 +399,7 @@ export async function authorizeAndPrepareAgent(runtime: TenantState, params: {
     }
 
     const existing = resolveAgentSync(runtime, profile, params.key);
+    if (createOnly && existing) throw new ApiError(412, "agent_exists", `Agent '${params.key}' already exists`);
     const created = !existing;
     if (created && !params.input.model && defCfg?.modelNeedsChoosing) {
       throw new ConflictError({ code: "model_required", message: `Definition '${params.input.definition}' came from camelRun v1 with model '${defCfg.modelNeedsChoosing}', which v2 does not offer. Choose a model for the definition or pass \`model\`.` });
@@ -481,6 +523,7 @@ export async function authorizeAndPrepareAgent(runtime: TenantState, params: {
       concrete,
     };
   });
+  if (txResult.slotAcquired && verifiedKey) recordFirstApiKeyRun(runtime, verifiedKey);
 
   let prefetchedProvider: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null } | undefined;
   if (params.preacquireRunId) {
@@ -553,18 +596,14 @@ export async function authorizeAndPrepareRun(runtime: TenantState, params: {
   }
 
   let auth: AuthContext;
+  let verifiedKey: VerifiedApiKey | null = null;
   if (params.credKind === "admin") {
     // The HTTP boundary verifies the admin secret before making this RPC.
     auth = { kind: "admin", tenantId: profile.id, scopes: ["*"] };
   } else if (params.credKind === "tenant") {
-    const verified = verifyApiKeySync(runtime, profile, params.tokenHash ?? "");
-    if (!verified) throw new UnauthorizedError({ code: "unauthorized", message: "Invalid API key" });
-    auth = {
-      kind: "tenant",
-      tenantId: verified.tenantId,
-      keyId: verified.keyId,
-      scopes: verified.scopes,
-    };
+    verifiedKey = verifyApiKeySync(runtime, profile, params.tokenHash ?? "");
+    if (!verifiedKey) throw new UnauthorizedError({ code: "unauthorized", message: "Invalid API key" });
+    auth = { kind: "tenant", ...verifiedKey.auth };
     if (params.operation) {
       assertScope(auth, `agent:${params.operation}`);
     }
@@ -626,6 +665,8 @@ export async function authorizeAndPrepareRun(runtime: TenantState, params: {
   let slotAcquired = false;
   if (params.preacquireRunId) {
     acquireSlotSync(runtime, profile, params.preacquireRunId, agentId);
+    if (runAdmitted && auth.kind === "agent") recordFirstApiKeyRun(runtime, "agent_token");
+    else if (runAdmitted && verifiedKey) recordFirstApiKeyRun(runtime, verifiedKey);
     slotAcquired = true;
   }
 

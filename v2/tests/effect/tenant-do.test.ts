@@ -7,10 +7,13 @@ import { nodeSqlStorage } from "../helpers/node-sql.ts";
 
 vi.mock("cloudflare:workers", () => ({
   DurableObject: class {
-    constructor(
-      protected readonly ctx: DurableObjectState,
-      protected readonly env: Env,
-    ) {}
+    protected readonly ctx: DurableObjectState;
+    protected readonly env: Env;
+
+    constructor(ctx: DurableObjectState, env: Env) {
+      this.ctx = ctx;
+      this.env = env;
+    }
   },
   WorkerEntrypoint: class {},
   WorkflowEntrypoint: class {},

@@ -4,7 +4,7 @@ import type { TenantState } from "./runtime.ts";
 import { createConsoleSessionCookie } from "../../../shared/console-session.ts";
 import { SCAN_LOGIN_TTL_SECONDS } from "../../../shared/scan-login.ts";
 import { mintTenantApiKey, randomId } from "../crypto.ts";
-import { ApiError } from "../types.ts";
+import { ApiError, SCAN_LOGIN_SESSION_KEY_NAME } from "../types.ts";
 import { requireProfile, readProfileOrNull } from "./profile.ts";
 import { insertApiKey } from "./keys.ts";
 import { ensureSql } from "./schema.ts";
@@ -227,7 +227,7 @@ export async function redeemScanLoginToken(runtime: TenantState, hash: string, i
       "DELETE FROM scan_login_tokens WHERE token_hash = ?1 AND expires_at > ?2 RETURNING id", hash, now,
     ).toArray();
     if (!redeemed.length) return null;
-    insertApiKey(runtime, { id: key.id, name: "scan-login-session", prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
+    insertApiKey(runtime, { id: key.id, name: SCAN_LOGIN_SESSION_KEY_NAME, prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
     sql.exec(
       "INSERT INTO scan_login_audit (account_id, ip, token_hash_prefix, created_at) VALUES (?1, ?2, ?3, ?4)",
       account.id, ip, hash.slice(0, 12), now,

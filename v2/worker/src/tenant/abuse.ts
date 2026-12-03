@@ -245,6 +245,7 @@ export async function suspendAbuse(runtime: TenantState, reason:string,operator?
   if(!note) throw new BadRequestError({ code: "invalid_request", message: "Give a reason for suspending the account" });
   const controls=await ensureAbuseIdentity(runtime);
   controls.suspendManually(note,operator);
+  runtime.autoTopUp.turnOff("suspended",true);
   // Exempt accounts register no VMs at admission. Register every running VM so the alarm stops it.
   let vmLookupFailures=0;
   const namespace=runtime.env.CAMELFS_LINEAGE_DO;

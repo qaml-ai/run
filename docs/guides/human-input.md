@@ -32,11 +32,17 @@ curl -X POST "$CAMELRUN_URL/v2/agents/support/inputs/$INPUT_ID" \
 The body is `{ approved?, answer?, message?, wait? }`:
 
 - `approved` answers an approval. `false` blocks the call, and the model reads `Tool 'x' was denied by human`, with
-  `message` (up to 4,000 characters) added as the reason.
+  `message` added as the reason. `approved: false` on a question declines it.
+- `message` is the reason for a decline (a string of at most 4,000 characters), sent only with `approved: false`;
+  with anything else it is `400 invalid_request`. The model reads it with the denial: `Tool 'x' was denied by human:
+  <message>` for an approval, `The user declined to answer: <message>` for a question, `Client tool 'x' was declined by
+  the client: <message>` for a client tool.
 - `answer` answers a question (any JSON, at most 1,000,000 bytes, else `413 input_answer_too_large`).
 - `wait` (default `true`) returns the run record once the resumed run settles; `false` returns at once.
 
-With the SDK: `await agent.answerInput(inputId, { approved: true })`, or `{ answer: "..." }`.
+With the SDK: `await agent.answerInput(inputId, { approved: true })`, `{ answer: "..." }`, or
+`{ approved: false, message: "Not on production." }`. The hosted MCP server's `answer_input` tool takes the same
+`message`.
 
 `GET /v2/agents/:idOrKey/inputs` lists the runs that wait on input, each with its `inputs`. The event stream has
 `input_required` (with the input) when one opens and `input_resolved` (`{ id, status }`) when it closes.

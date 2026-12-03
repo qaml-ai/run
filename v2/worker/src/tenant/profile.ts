@@ -7,13 +7,15 @@ import { STARTER_CREDIT_MODEL, isStarterCreditModel, type PlatformBilling } from
 import { getProviderLookupCandidates } from "../pi/models.ts";
 import { assertModelNotRetired } from "../model-availability.ts";
 import { BROWSER_TENANT_SESSION_LIMIT_DEFAULT } from "../browser.ts";
-import { accountSettingsPatch } from "../types.ts";
+import { accountSettingsPatch, CONSOLE_SESSION_KEY_NAME, type AccountSettingsPatch, type SetupState } from "../types.ts";
 import { isScanLoginTenantId, scanLoginAccountStatus } from "./console-auth.ts";
 import { findSealedProviderRow } from "./providers.ts";
 import { roundUsd, applyInfraCreditGrantSync, starterModelSettings, starterOnly } from "./ledger.ts";
 import { countBusyAgents } from "./slots.ts";
 import { ensureSql, neverInitialized } from "./schema.ts";
 import { BadRequestError, NotFoundError } from "../effect/errors.ts";
+import { abuseControls } from "./abuse.ts";
+import type { VerifiedApiKey } from "./keys.ts";
 
 export interface TenantProfile {
   defaultModel: string | null;
@@ -42,6 +44,15 @@ export interface TenantProfile {
 
 export type BillingMode = "prepaid" | "internal";
 
+/**
+ * An account's first run started with its own API key or an agent token (`TenantDO.getFirstApiRun`): the same record
+ * as `GET /v2/settings` `firstApiKeyRunAt`. `credential` is null for a mark written before it was kept.
+ */
+export interface FirstApiRun {
+  at: number;
+  credential: "api_key" | "agent_token" | null;
+}
+
 /** One operator change to a tenant's billing, cap, limits or credit (`ops_audit`). Values are as stored, as text. */
 export interface OpsAuditEntry {
   id: number;
@@ -68,6 +79,7 @@ const ProfileRow = Schema.Struct({
   hard_monthly_cap: Schema.NullOr(ProfileNumber),
   default_model: Schema.NullOr(Schema.String),
   browser_session_limit: Schema.optionalKey(Schema.NullOr(ProfileNumber)),
+  first_api_key_run_at: Schema.optionalKey(Schema.NullOr(ProfileNumber)),
 });
 
 const readProfileRow = Effect.fn("TenantProfile.readRow")(function*() {
@@ -81,6 +93,7 @@ export function readProfileOrNull(runtime: TenantState): TenantProfile | null {
   const row = runtime.runSync(readProfileRow());
   if (!row) return null;
   if (isScanLoginTenantId(row.tenant_id) && scanLoginAccountStatus(runtime) === "removed") return null;
+  runtime.firstApiKeyRunKnown = row.first_api_key_run_at != null;
   return {
     defaultModel: row.default_model,
     id: row.tenant_id,
@@ -103,6 +116,54 @@ export function requireProfile(runtime: TenantState): TenantProfile {
     throw new NotFoundError({ code: "tenant_not_found", message: "Tenant not found" });
   }
   return profile;
+}
+
+/**
+ * The account's first run started with an API key or agent token, not the console's own sign-in key (V2-L20). One
+ * row written per account, ever. `readProfileOrNull`, which every run authorization calls, sets the flag from the
+ * column, so later runs run no statement for it, an evicted object included. A legacy console key reads the
+ * identity kind once per object life while the fact is unset (a reclassification shows after the object restarts).
+ */
+export function recordFirstApiKeyRun(runtime: TenantState, credential: "agent_token" | VerifiedApiKey): void {
+  if (runtime.firstApiKeyRunKnown) return;
+  if (credential !== "agent_token") {
+    if (credential.isConsoleSignInKey) return;
+    if (credential.isLegacyConsoleKeyCandidate) {
+      const kind = runtime.legacyKeyIdentityKind ?? abuseControls(runtime).identityKind();
+      if (kind === null) return;
+      runtime.legacyKeyIdentityKind = kind;
+      if (kind === "self_serve") return;
+    }
+  }
+  runtime.exec(
+    `UPDATE tenant_profile SET first_api_key_run_at = ?1, first_api_key_run_credential = ?2
+     WHERE id = 1 AND first_api_key_run_at IS NULL`,
+    runtime.now(), credential === "agent_token" ? "agent_token" : "api_key",
+  );
+  runtime.firstApiKeyRunKnown = true;
+}
+
+/**
+ * The account's first run with its own API key or agent token (`recordFirstApiKeyRun`), or null: none yet, or only
+ * before it was recorded. The same row `getSettings` answers `firstApiKeyRunAt` from.
+ */
+export async function getFirstApiRun(runtime: TenantState): Promise<FirstApiRun | null> {
+  ensureSql(runtime);
+  return readFirstApiRun(runtime);
+}
+
+const FirstApiRunRow = Schema.Struct({ at: Schema.NullOr(ProfileNumber), credential: Schema.NullOr(Schema.String) });
+const loadFirstApiRun = Effect.fn("TenantProfile.readFirstApiRun")(function*() {
+  const db = yield* DoSqlite;
+  const [row] = yield* db.queryDecoded(FirstApiRunRow,
+    "SELECT first_api_key_run_at AS at, first_api_key_run_credential AS credential FROM tenant_profile WHERE id = 1",
+  );
+  if (!row || row.at === null) return null;
+  return { at: Number(row.at), credential: row.credential === "api_key" || row.credential === "agent_token" ? row.credential : null } satisfies FirstApiRun;
+});
+
+export function readFirstApiRun(runtime: TenantState): FirstApiRun | null {
+  return runtime.runSync(loadFirstApiRun());
 }
 
 // ---- 1. Tenant Lifecycle & Auth ----
@@ -159,7 +220,7 @@ export async function initTenant(runtime: TenantState, input: {
       input.keyPrefix,
       input.keyHash,
       now,
-      input.consoleSession ? "console-session" : "default",
+      input.consoleSession ? CONSOLE_SESSION_KEY_NAME : "default",
     );
     if (initialCredits !== 0) {
       runtime.sql.exec(
@@ -208,6 +269,11 @@ export async function getSettings(runtime: TenantState) {
             COUNT(*) FILTER (WHERE model <> 'camelrun/default' AND key_scope IS NOT NULL) AS ownModelInKeySet
      FROM agents_index`,
   ).one();
+  const { setup_state, first_api_key_run_at } = runtime.sql.exec<{ setup_state: string | null; first_api_key_run_at: number | null }>(
+    "SELECT setup_state, first_api_key_run_at FROM tenant_profile WHERE id = 1",
+  ).one();
+  const setup: SetupState | null = setup_state === "skipped" || setup_state === "done" ? setup_state : null;
+  if (first_api_key_run_at !== null) runtime.firstApiKeyRunKnown = true;
   return {
     agents,
     defaultModelBlockedByStarterCredit,
@@ -215,17 +281,28 @@ export async function getSettings(runtime: TenantState) {
     defaultModel: settings.accountDefaultModel,
     platformDefaultModel: settings.platformDefaultModel,
     effectiveDefaultModel: settings.defaultModel,
+    setup,
+    firstApiKeyRunAt: first_api_key_run_at,
   };
 }
 
-export async function updateSettings(runtime: TenantState, patch: { defaultModel?: string | null }) {
+export async function patchSettings(runtime: TenantState, patch: AccountSettingsPatch) {
   requireProfile(runtime);
-  const { defaultModel } = accountSettingsPatch(patch);
+  const { defaultModel, setup } = accountSettingsPatch(patch);
   assertModelNotRetired(defaultModel, runtime.env);
-  if (defaultModel !== undefined) {
-    runtime.sql.exec("UPDATE tenant_profile SET default_model = ?1 WHERE id = 1", defaultModel);
-  }
+  runtime.transactionSync(() => {
+    if (defaultModel !== undefined) {
+      runtime.sql.exec("UPDATE tenant_profile SET default_model = ?1 WHERE id = 1", defaultModel);
+    }
+    if (setup !== undefined) {
+      runtime.sql.exec("UPDATE tenant_profile SET setup_state = ?1 WHERE id = 1", setup);
+    }
+  });
   return runtime.rpc.getSettings();
+}
+
+export async function updateSettings(runtime: TenantState, patch: { defaultModel?: string | null }) {
+  return runtime.rpc.patchSettings(patch);
 }
 
 export async function getMe(runtime: TenantState): Promise<{

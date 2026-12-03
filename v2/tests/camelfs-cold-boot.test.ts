@@ -9,7 +9,7 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
-import { startLocalCamelfsHarness } from "./helpers/local-camelfs.ts";
+import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
 
 /**
  * Workspace cold boots on the Cloudflare camelFS backend (local daemon harness, one daemon per container key): every VM
@@ -125,11 +125,12 @@ describe("camelRun v2 workspace cold boot", () => {
     await waitFor("worker health", async () => (await fetch(`${workerUrl}/healthz`).catch(() => null))?.ok);
   });
 
-  after(async () => {
-    await worker?.dispose().catch(() => {});
-    await containers?.close();
-    try { rmSync(tempDir, { recursive: true, force: true }); } catch { /* FUSE leftovers */ }
-  });
+  // Every step runs, each bounded, even when one fails or stalls (helpers/local-camelfs.ts).
+  after(() => teardownAll([
+    ["dispose the Worker", () => worker?.dispose()],
+    ["stop the camelfs daemons", () => containers?.close()],
+    ["remove the temp dir", () => { try { rmSync(tempDir, { recursive: true, force: true }); } catch { /* FUSE leftovers */ } }],
+  ]));
 
   it("boots each VM on a container of its own: it serves that VM only and reads its own lineage's blobs only", async () => {
     const a = await bashAgent("cold-a");

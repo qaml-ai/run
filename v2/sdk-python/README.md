@@ -128,7 +128,7 @@ same function.
 | `client.me()` | tenant, balance, tier |
 | `client.models.list(provider=None, include_unavailable=False)` | `GET /v2/models` |
 | `client.tokens.create(name=None, scopes=None)` / `.list()` / `.delete(id)` | API keys |
-| `client.agents.upsert(key, config=None, **options)` / `.get(id_or_key)` / `.list()` / `.delete(id_or_key)` | keyed agents |
+| `client.agents.upsert(key, config=None, create_only=False, **options)` / `.get(id_or_key)` / `.list()` / `.delete(id_or_key)` | keyed agents; `create_only=True` fails with `412 agent_exists` if the key is taken |
 | `agent.run(prompt, ...)` / `.submit(prompt, ...)` / `.stream(prompt, ...)` / `.get_run(run_id)` | runs |
 | `agent.events(after=0, run_id=None)` / `.events_page(...)` | stored events (JSON) |
 | `agent.history(after=None, before=None, limit=None)` / `.history_page(...)` | conversation messages |
@@ -136,7 +136,7 @@ same function.
 | `agent.fork(key=None, at_seq=None)` / `.delete()` | lifecycle |
 | `client.runs.create(input, model=None, instructions=None, output_schema=None, tools=None)` | `POST /v2/runs` |
 | `client.decisions.decide(input, choices, instructions=None, model=None)` | `POST /v2/decisions` |
-| `client.webhooks.create(url, events=None, secret=None)` / `.list()` / `.delete(id)` / `.verify(...)` | webhooks |
+| `client.webhooks.create(url, events=None, secret=None)` / `.list()` / `.update(id, url=None, events=None, enabled=None)` / `.delete(id)` / `.test(id)` / `.verify(...)` | webhooks; `enabled=False` pauses one, `test` sends one signed `webhook.test` event |
 
 Results are plain dicts typed with `TypedDict`s (`RunRecord`, `AgentSummary`, `AgentEvent`,
 `HistoryMessage`, `DecisionResult`, `WebhookEvent`, `Model`, ...) using the API's camelCase keys.

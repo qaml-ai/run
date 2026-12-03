@@ -74,7 +74,9 @@ The following work as they do at OpenAI:
 **Sandbox.** `environment: { type: "openai_hosted" }` gives the agent camelRun's sandbox, with files and a shell. Its
 files persist across the session's turns in the session's repository. The session environment's `files` are written
 there before the first turn: inline (`{ type: "inline", path: "/workspace/…", data: "<base64>" }`) or uploaded
-(`{ type: "file_id", file_id: "file-…", path: "/workspace/…" }`).
+(`{ type: "file_id", file_id: "file-…", path: "/workspace/…" }`). Between turns,
+`client.beta.agents.environments.files.create(session.environment.id, …)` (or `.upload`) writes one more file, and
+`.list` lists the workspace's files.
 
 **Files.** `client.files.create({ file, purpose: "user_data" })` (or `"vision"`, `"assistants"`) uploads a file to
 camelRun, and `retrieve`, `list`, `content` and `delete` work as at OpenAI. Uploads are up to 20 MiB each.
@@ -94,15 +96,17 @@ OTLP trace per finished turn.
   `"restricted"` with `allowed_domains` lets it reach only those hosts (`*.example.com` for subdomains). The same
   hosts bound `web_search` and `web_fetch`. `blocked_domains` (a denylist) is rejected with a 400. See
   "Network policy" in `v2/docs/compat/openai-agents.md`.
-- **Vaults hold `static_bearer` credentials only.** `client.beta.agents.vaults` and its `credentials` work, and a
-  session's `vault_ids` sends each credential to the MCP tool whose `server_url` it is bound to (or the one its
-  `credential_id` names). A stored environment's `vault_ids` (up to 10) apply to every session created from it. `mcp_oauth` credentials (camelRun does not run the OAuth refresh flow) and
-  `environment_variable` credentials (no egress proxy substitutes secrets in camelRun's sandbox) are a 400. You can
+- **Vaults hold `static_bearer`, `mcp_oauth` and `environment_variable` credentials.** `client.beta.agents.vaults` and its
+  `credentials` work, and a session's `vault_ids` sends each MCP credential to the MCP tool whose
+  `server_url` it is bound to (or the one its `credential_id` names). An `environment_variable` credential is a
+  placeholder in the sandbox that camelRun's egress gateway replaces with the secret in HTTPS request headers to its
+  `allowed_hosts`, as OpenAI's proxy does. A stored environment's `vault_ids` (up to 10) apply to every session created
+  from it. You can
   also put an MCP server's credential in the tool itself: `transport: { type: "http", server_url, authorization:
   "<token>" }` or `headers`. camelRun encrypts it and never returns it: reads show `"[redacted]"`. Model keys belong
   in camelRun provider keys.
 - **Not supported (400):**
-  - files on stored environments, skills, plugins and templates;
+  - files on stored environments before a session uses them, skills and plugins (also in templates);
   - self-hosted environments;
   - computer use;
   - stdio MCP servers;

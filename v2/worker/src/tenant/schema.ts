@@ -7,6 +7,12 @@ import { foldAgentKey } from "../lib/agent-key-prefix.ts";
 import { ensureOpsAggregates } from "./ops.ts";
 import { adoptLegacyAutomationSchedules } from "./timers.ts";
 
+/**
+ * Where #1510's TenantDO kept the first API-key run (KV, `{ at, credential, runId }`) before it moved to
+ * `tenant_profile.first_api_key_run_at`. An object that wrote it is migrated once, at its next start (`ensureSql`).
+ */
+const LEGACY_FIRST_API_RUN_KV = "first_api_run";
+
 const ColumnName = Schema.Struct({ name: Schema.String });
 
 const columnsOf = Effect.fn("TenantSchema.columnsOf")(function*(table: string) {
@@ -334,6 +340,28 @@ export function ensureSql(runtime: TenantState): void {
   adoptLegacyAutomationSchedules(runtime);
   // Browser billing (2026-12-02): null is the default cap (BROWSER_TENANT_SESSION_LIMIT_DEFAULT).
   runtime.runSync(addMissingColumns("tenant_profile", profileColumns, [["browser_session_limit", "INTEGER"]]));
+  runtime.runSync(addMissingColumns("tenant_profile", profileColumns, [
+    // Get started (2026-12-02, V2-L20): when a run was first started with an API key or agent token. No backfill.
+    ["first_api_key_run_at", "INTEGER"],
+    // Which credential that first run used ('api_key' or 'agent_token'), for the ops new-customer alert.
+    ["first_api_key_run_credential", "TEXT"],
+  ]));
+  // An object that ran #1510's code alone kept the mark in KV: move it into the column once (the column wins when
+  // both are set; an object runs one code version at a time and never goes back, so nothing writes the KV again).
+  // `kv?`: SQLite-backed objects always have it; some unit-test storages don't.
+  const legacyMark = runtime.ctx.storage.kv?.get<{ at?: unknown; credential?: unknown }>(LEGACY_FIRST_API_RUN_KV);
+  if (legacyMark) {
+    if (typeof legacyMark.at === "number" && Number.isFinite(legacyMark.at)) {
+      const credential = legacyMark.credential === "api_key" || legacyMark.credential === "agent_token" ? legacyMark.credential : null;
+      runtime.exec(
+        `UPDATE tenant_profile SET first_api_key_run_at = ?1, first_api_key_run_credential = ?2
+         WHERE id = 1 AND first_api_key_run_at IS NULL`, legacyMark.at, credential,
+      );
+    }
+    runtime.ctx.storage.kv.delete(LEGACY_FIRST_API_RUN_KV);
+  }
+  // Get started (2026-12-02, V2-L20): 'skipped' or 'done' (PATCH /v2/settings), null before or once cleared.
+  runtime.runSync(addMissingColumns("tenant_profile", profileColumns, [["setup_state", "TEXT"]]));
   runtime.exec(`
     CREATE TABLE IF NOT EXISTS ops_audit (
       id INTEGER PRIMARY KEY AUTOINCREMENT,

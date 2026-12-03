@@ -271,6 +271,17 @@ class DecisionResult(TypedDict, total=False):
     fallbackFrom: List[JSONObject]
 
 
+class WebhookDelivery(TypedDict):
+    at: int
+    eventId: str
+    eventType: str
+    ok: bool
+    status: Optional[int]
+    error: Optional[str]
+    attempt: int
+    durationMs: int
+
+
 class WebhookEndpoint(TypedDict, total=False):
     id: str
     url: str
@@ -278,6 +289,13 @@ class WebhookEndpoint(TypedDict, total=False):
     enabled: bool
     secret: str
     createdAt: int
+    lastDelivery: Optional[WebhookDelivery]
+    lastSuccessAt: Optional[int]
+    consecutiveFailures: int
+
+
+class WebhookTestResult(TypedDict):
+    delivery: WebhookDelivery
 
 
 class WebhookEvent(TypedDict):

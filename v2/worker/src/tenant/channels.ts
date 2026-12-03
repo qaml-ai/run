@@ -18,6 +18,8 @@ export interface ChannelView {
   name: string;
   definition: string | null;
   outboundUrl: string | null;
+  /** Whether an http or legacy webhook channel has a signing secret. */
+  hasSecret?: boolean;
   webhookSettings?: ChannelWebhookSettings;
   createdAt: number;
   /** Adapter channels (telegram, slack, email, and http created with a scope): their adapter. Legacy rows: absent. */
@@ -116,6 +118,7 @@ function channelViewOf(row: ChannelRow): ChannelView {
     name: row.name,
     definition: row.definition_slug,
     outboundUrl: row.outbound_url,
+    ...(!row.adapter || row.adapter === "http" ? { hasSecret: Boolean(row.sealed_secret) } : {}),
     ...(row.webhook_settings_json === null ? {} : { webhookSettings: JSON.parse(row.webhook_settings_json) as ChannelWebhookSettings }),
     createdAt: row.created_at,
   };
@@ -367,6 +370,20 @@ export async function updateChannel(runtime: TenantState, channelId: string, pat
     patch.adapterRecord ? patch.adapterRecord.statusReason ?? null : row.status_reason,
     configJsonSealState(agentConfigJson),
   );
+  const updated = readChannelRow(runtime, channelId)!;
+  return { view: channelViewOf(updated), runtime: channelRuntimeOf(updated, profile.id) };
+}
+
+/** A new signing secret for an http channel, sealed by the Worker. The old one stops verifying at once. */
+export async function replaceChannelSecret(runtime: TenantState, channelId: string, sealedSecret: string): Promise<{ view: ChannelView; runtime: ChannelRuntimeConfig } | null> {
+  const profile = requireProfile(runtime);
+  if (typeof sealedSecret !== "string" || !sealedSecret) {
+    throw new BadRequestError({ code: "invalid_request", message: "sealedSecret must be a non-empty string" });
+  }
+  const row = readChannelRow(runtime, channelId);
+  if (!row) return null;
+  if (row.kind !== "http") throw new BadRequestError({ code: "invalid_request", message: "secret can't be changed; create a new channel" });
+  runtime.exec("UPDATE channels SET sealed_secret = ?2 WHERE id = ?1", channelId, sealedSecret);
   const updated = readChannelRow(runtime, channelId)!;
   return { view: channelViewOf(updated), runtime: channelRuntimeOf(updated, profile.id) };
 }

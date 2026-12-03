@@ -6,6 +6,7 @@ import { getTenantStub } from "../tenant-rpc.ts";
 import { assertNotManuallySuspendedEffect } from "../abuse-controls.ts";
 import { mintTenantApiKey, sealSecret, vaultSecret } from "../crypto.ts";
 import { STARTER_CREDIT_MODEL } from "../starter-credit.ts";
+import { CONSOLE_SESSION_KEY_NAME, isConsoleSignInKeyName } from "../types.ts";
 import { type TenantProfile, requireProfile, readProfileOrNull } from "./profile.ts";
 import { neverInitialized } from "./schema.ts";
 
@@ -18,10 +19,21 @@ export interface ApiKeyView {
   lastUsedAt: number | null;
 }
 
+export interface VerifiedApiKey {
+  auth: { tenantId: string; keyId: string; scopes: string[] };
+  isConsoleSignInKey: boolean;
+  isLegacyConsoleKeyCandidate: boolean;
+}
+
+// Before #1327, self-serve console signups used the default key that initTenant created at the profile's timestamp.
+const LEGACY_CONSOLE_KEY_CUTOFF = Date.UTC(2026, 11, 2);
+
 const ApiKeyRow = Schema.Struct({
   id: Schema.String,
+  name: Schema.String,
   prefix: Schema.String,
   scopes_json: Schema.String,
+  created_at: Schema.Number,
   last_used_at: Schema.NullOr(Schema.Number),
 });
 
@@ -31,7 +43,7 @@ const readActiveApiKey = Effect.fn("TenantKeys.readActiveApiKey")(function*(
   const db = yield* DoSqlite;
   const [row] = yield* db.queryDecoded(
     ApiKeyRow,
-    `SELECT id, prefix, scopes_json, last_used_at FROM api_keys WHERE ${column} = ?1 LIMIT 1`,
+    `SELECT id, name, prefix, scopes_json, created_at, last_used_at FROM api_keys WHERE ${column} = ?1 LIMIT 1`,
     value,
   );
   if (!row) return null;
@@ -51,14 +63,17 @@ export function activeApiKeySync(runtime: TenantState, column: "key_hash" | "id"
     // Unreadable scopes fall back below, as verification always has.
   }
   // A key stored without usable scopes is a full-access key: the same rule for authentication and for the cap write.
-  return { id: row.id, prefix: row.prefix, lastUsedAt: row.last_used_at, scopes: scopes.length ? scopes : ["*"] };
+  return {
+    id: row.id, name: row.name, createdAt: row.created_at, prefix: row.prefix,
+    lastUsedAt: row.last_used_at, scopes: scopes.length ? scopes : ["*"],
+  };
 }
 
 export function verifyApiKeySync(
   runtime: TenantState,
   profile: TenantProfile,
   keyHash: string,
-): { tenantId: string; keyId: string; scopes: string[] } | null {
+): VerifiedApiKey | null {
   const row = activeApiKeySync(runtime, "key_hash", keyHash);
   if (!row) return null;
   const now = runtime.now();
@@ -81,9 +96,9 @@ export function verifyApiKeySync(
   }
 
   return {
-    tenantId: profile.id,
-    keyId: row.id,
-    scopes: row.scopes,
+    auth: { tenantId: profile.id, keyId: row.id, scopes: row.scopes },
+    isConsoleSignInKey: isConsoleSignInKeyName(row.name),
+    isLegacyConsoleKeyCandidate: row.name === "default" && row.createdAt === profile.createdAt && profile.createdAt < LEGACY_CONSOLE_KEY_CUTOFF,
   };
 }
 
@@ -94,7 +109,7 @@ export async function verifyApiKey(
   if (neverInitialized(runtime)) return null;
   const profile = readProfileOrNull(runtime);
   if (!profile) return null;
-  return verifyApiKeySync(runtime, profile, keyHash);
+  return verifyApiKeySync(runtime, profile, keyHash)?.auth ?? null;
 }
 
 const AgentTokenRow = Schema.Struct({ id: Schema.String });
@@ -184,7 +199,7 @@ export async function ensureConsoleSessionKey(
       const keys = await tenant.listApiKeys();
       const active = saved && keys.some(key => key.id === saved.id);
       for (const key of keys) {
-        if (key.name === "console-session" && key.id !== saved?.id) await tenant.deleteApiKey(key.id);
+        if (key.name === CONSOLE_SESSION_KEY_NAME && key.id !== saved?.id) await tenant.deleteApiKey(key.id);
       }
       if (saved && active) return saved.sealed;
     }
@@ -193,7 +208,7 @@ export async function ensureConsoleSessionKey(
     // Save first. After interruption, membership in api_keys decides whether this key was issued.
     runtime.ctx.storage.kv.put("console_session_key", { id: key.id, sealed });
     if (profile) {
-      await tenant.createApiKey({ id: key.id, name: "console-session", prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
+      await tenant.createApiKey({ id: key.id, name: CONSOLE_SESSION_KEY_NAME, prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
     } else {
       await tenant.initTenant({
         tenantId, name, tier: "pro", initialCreditsUsd: 0, ...credits, starterCreditModel: STARTER_CREDIT_MODEL,

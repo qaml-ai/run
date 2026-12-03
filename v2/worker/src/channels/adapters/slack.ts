@@ -33,6 +33,7 @@ const TS = /^\d{1,12}\.\d{1,9}$/;
 export const SLACK_BOT_SCOPES = [
   "app_mentions:read", "chat:write", "im:history", "im:read", "im:write",
   "channels:history", "groups:history", "files:read", "files:write", "assistant:write", "users:read",
+  "channels:read", "groups:read",
 ];
 export const SLACK_BOT_EVENTS = ["app_mention", "message.im", "message.channels", "message.groups", "app_uninstalled", "tokens_revoked"];
 
@@ -95,7 +96,7 @@ function base(ctx: Ctx): string {
   return (ctx.apiBase ?? API).replace(/\/+$/, "");
 }
 
-async function call(ctx: Ctx, method: string, body: Record<string, unknown> | URLSearchParams = {}): Promise<any> {
+async function call(ctx: Ctx, method: string, body: Record<string, unknown> | URLSearchParams = {}, signal?: AbortSignal): Promise<any> {
   const form = body instanceof URLSearchParams;
   let response: Response;
   try {
@@ -106,6 +107,7 @@ async function call(ctx: Ctx, method: string, body: Record<string, unknown> | UR
         Authorization: `Bearer ${ctx.secret("botToken")}`,
       },
       body: form ? body : JSON.stringify(body),
+      signal,
     });
   } catch (error) {
     if ((error as Error)?.name === "EgressBlockedError") throw new SendError((error as Error).message, { permanent: true });
@@ -258,6 +260,19 @@ export const slackAdapter: ChannelAdapter = {
 
   async disconnect() {
     // The app belongs to the user; deleting the channel makes its request URL answer 404.
+  },
+
+  async lookupName(ctx, what, signal) {
+    if ("user" in what) {
+      const { user } = await call(ctx, "users.info", new URLSearchParams(what), signal);
+      for (const name of [user?.profile?.display_name, user?.profile?.real_name, user?.real_name]) {
+        if (typeof name === "string" && name.trim()) return name.trim();
+      }
+      return null;
+    }
+    const { channel } = await call(ctx, "conversations.info", new URLSearchParams({ channel: what.conversation }), signal);
+    if (channel?.is_im || channel?.is_mpim) return null;
+    return typeof channel?.name === "string" ? channel.name.trim() || null : null;
   },
 
   async verify(_ctx, req, signingSecret) {

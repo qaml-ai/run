@@ -5,6 +5,8 @@ import { isDomainError, toApiError } from "../effect/errors.ts";
 import type { AlarmJobs } from "../lib/alarm-jobs.ts";
 import type { VaultOAuthTokenResult } from "../compat/vault-oauth.ts";
 import type { TenantAbuseControls } from "../abuse-controls.ts";
+import type { AutoTopUp, AutoTopUpAuth } from "../auto-top-up.ts";
+import { makeAutoTopUp } from "./auto-top-up.ts";
 import type { Env } from "../types.ts";
 import type { TenantDO } from "../tenant-do.ts";
 
@@ -13,14 +15,19 @@ export type TenantArgs<F> = F extends (runtime: TenantState, ...args: infer Args
 // Intra-object calls that originally dispatched on the DO still go through its methods.
 type TenantRpc = Pick<TenantDO,
   "authorizeAndPrepareRun" | "compatGet" | "createChannel" | "deleteChannel" | "getMonthSpendUsd"
-  | "getOpsSnapshot" | "getRepo" | "getSettings" | "listAgents" | "listProviders" | "settleUsage" | "verifyApiKey"
+  | "getOpsSnapshot" | "getRepo" | "getSettings" | "listAgents" | "listProviders" | "patchSettings" | "settleUsage" | "verifyApiKey"
 >;
 
 export class TenantState {
   readonly #context;
   readonly #clock = Effect.runSync(Clock.clockWith(Effect.succeed));
+  readonly ctx: DurableObjectState;
+  readonly env: Env;
+  readonly alarmJobs: AlarmJobs;
+  readonly rpc: TenantRpc;
   // Operations that use rowsWritten, raw iteration, or a cursor within a transaction use the native cursor.
   readonly sql: SqlStorage;
+  readonly autoTopUp: AutoTopUp;
   /** Jobs running in this isolate, with the earliest time a caller asked for while each ran. */
   readonly runningJobs = new Map<string, number | null>();
   readonly lastKeyTouchAt = new Map<string, number>();
@@ -31,18 +38,27 @@ export class TenantState {
   voiceSchemaReady = false;
   consoleAccountsSchemaReady = false;
   scanLoginSchemaReady = false;
+  firstApiKeyRunKnown = false;
+  /** The abuse identity kind, once known, for a legacy console key (`recordFirstApiKeyRun`). */
+  legacyKeyIdentityKind?: "self_serve" | "operator_made" | "operator";
   abuseState?: TenantAbuseControls;
   abuseInventoryStep?: ReturnType<typeof import("./abuse.ts").inventoryAbuseStorage>;
   channelMutation: Promise<unknown> = Promise.resolve();
 
   constructor(
-    readonly ctx: DurableObjectState,
-    readonly env: Env,
-    readonly alarmJobs: AlarmJobs,
-    readonly rpc: TenantRpc,
+    ctx: DurableObjectState,
+    env: Env,
+    alarmJobs: AlarmJobs,
+    rpc: TenantRpc,
+    canEnableCharges: (auth: AutoTopUpAuth) => boolean,
   ) {
+    this.ctx = ctx;
+    this.env = env;
+    this.alarmJobs = alarmJobs;
+    this.rpc = rpc;
     this.sql = ctx.storage.sql;
     this.#context = Effect.runSync(Effect.context<DoSqlite>().pipe(Effect.provide(DoSqlite.fromStorage(ctx.storage))));
+    this.autoTopUp = makeAutoTopUp(this, canEnableCharges);
   }
 
   now(): number {

@@ -1,9 +1,11 @@
 import { DurableObject } from "cloudflare:workers";
+import type { AutoTopUpAuth } from "./auto-top-up.ts";
 import { AlarmJobs } from "./lib/alarm-jobs.ts";
 import type { Env } from "./types.ts";
 import { TenantState, runTenantRpc, runTenantRpcSync, type TenantArgs } from "./tenant/runtime.ts";
 import * as profile from "./tenant/profile.ts";
 import * as ledger from "./tenant/ledger.ts";
+import * as autoTopUp from "./tenant/auto-top-up.ts";
 import * as alarms from "./tenant/alarms.ts";
 import * as abuse from "./tenant/abuse.ts";
 import * as timers from "./tenant/timers.ts";
@@ -26,11 +28,11 @@ import type { AgentListEntry, AgentListOptions, AgentListPage } from "./tenant/a
 import type { RepoRecord } from "./tenant/repos.ts";
 
 export { getTenantStub } from "./tenant-rpc.ts";
-export { type TenantProfile, type BillingMode, type OpsAuditEntry } from "./tenant/profile.ts";
+export { type TenantProfile, type BillingMode, type OpsAuditEntry, type FirstApiRun } from "./tenant/profile.ts";
 export { type ApiKeyView } from "./tenant/keys.ts";
 export { type AgentIndexEntry } from "./tenant/agents.ts";
 export { type RepoRecord } from "./tenant/repos.ts";
-export { type WebhookView, type WebhookDelivery, type WebhookDeliveryResult, type WebhookTargetRecord } from "./tenant/webhooks.ts";
+export { type WebhookView, type WebhookDelivery, type WebhookDeliveryResult, type WebhookTargetRecord, type WebhookPatch } from "./tenant/webhooks.ts";
 export { type ChannelView, type ChannelInternalRecord, type ChannelCreateInput, type ChannelAdapterRecord } from "./tenant/channels.ts";
 export { type V1MigrationClaim, type V1MigrationNoticeEntry, type V1MigrationNotice, CONSOLE_ACCOUNTS_DO_NAME, legacyGithubMissingEmail, isScanLoginTenantId } from "./tenant/console-auth.ts";
 export { type OpsRegisteredTenant, type TenantOpsSnapshot, type OpsWindowStats, OPS_ROLLUP_VERSION, type OpsRollupWindow, type OpsRollupCapture } from "./tenant/ops.ts";
@@ -40,7 +42,14 @@ export { TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB, T
 
 export class TenantDO extends DurableObject<Env> {
   protected readonly alarmJobs = new AlarmJobs(this.ctx.storage);
-  readonly #tenant = new TenantState(this.ctx, this.env, this.alarmJobs, this);
+  readonly #tenant = new TenantState(this.ctx, this.env, this.alarmJobs, this, (auth) => this.canEnableCharges(auth));
+
+  private get autoTopUp() { return this.#tenant.autoTopUp; }
+
+  protected canEnableCharges(_auth: AutoTopUpAuth): boolean {
+    // No caller may enable charges until the founder decides who can.
+    return false;
+  }
 
   // Kept for subclasses that replay a migration or drive one alarm job.
   private set schemaReady(ready: boolean) { this.#tenant.schemaReady = ready; }
@@ -55,8 +64,14 @@ export class TenantDO extends DurableObject<Env> {
   getSettings() {
     return runTenantRpc(() => profile.getSettings(this.#tenant));
   }
+  patchSettings(...args: TenantArgs<typeof profile.patchSettings>) {
+    return runTenantRpc(() => profile.patchSettings(this.#tenant, ...args));
+  }
   updateSettings(...args: TenantArgs<typeof profile.updateSettings>) {
     return runTenantRpc(() => profile.updateSettings(this.#tenant, ...args));
+  }
+  getFirstApiRun() {
+    return runTenantRpc(() => profile.getFirstApiRun(this.#tenant));
   }
   getMe() {
     return runTenantRpc(() => profile.getMe(this.#tenant));
@@ -68,6 +83,15 @@ export class TenantDO extends DurableObject<Env> {
   // Ledger, credits and usage
   getMonthSpendUsd(...args: TenantArgs<typeof ledger.getMonthSpendUsd>) {
     return runTenantRpcSync(() => ledger.getMonthSpendUsd(this.#tenant, ...args));
+  }
+  changeAutoTopUp(...args: TenantArgs<typeof autoTopUp.changeAutoTopUp>) {
+    return runTenantRpc(() => autoTopUp.changeAutoTopUp(this.#tenant, ...args));
+  }
+  disputeAutoTopUp() {
+    return runTenantRpc(() => autoTopUp.disputeAutoTopUp(this.#tenant));
+  }
+  unlockAutoTopUp(...args: TenantArgs<typeof autoTopUp.unlockAutoTopUp>) {
+    return runTenantRpc(() => autoTopUp.unlockAutoTopUp(this.#tenant, ...args));
   }
   getBillingSummary() {
     return runTenantRpc(() => ledger.getBillingSummary(this.#tenant));
@@ -386,6 +410,9 @@ export class TenantDO extends DurableObject<Env> {
   upsertDefinition(...args: TenantArgs<typeof agents.upsertDefinition>) {
     return runTenantRpc(() => agents.upsertDefinition(this.#tenant, ...args));
   }
+  createDefinition(...args: TenantArgs<typeof agents.createDefinition>) {
+    return runTenantRpc(() => agents.createDefinition(this.#tenant, ...args));
+  }
   getDefinition(...args: TenantArgs<typeof agents.getDefinition>) {
     return runTenantRpc(() => agents.getDefinition(this.#tenant, ...args));
   }
@@ -400,6 +427,9 @@ export class TenantDO extends DurableObject<Env> {
   }
   authorizeAndPrepareAgent(...args: TenantArgs<typeof agents.authorizeAndPrepareAgent>) {
     return runTenantRpc(() => agents.authorizeAndPrepareAgent(this.#tenant, ...args));
+  }
+  authorizeAndPrepareNewAgent(...args: TenantArgs<typeof agents.authorizeAndPrepareNewAgent>) {
+    return runTenantRpc(() => agents.authorizeAndPrepareNewAgent(this.#tenant, ...args));
   }
   authorizeAndPrepareRun(...args: TenantArgs<typeof agents.authorizeAndPrepareRun>) {
     return runTenantRpc(() => agents.authorizeAndPrepareRun(this.#tenant, ...args));
@@ -524,11 +554,17 @@ export class TenantDO extends DurableObject<Env> {
   listWebhooks() {
     return runTenantRpc(() => webhooks.listWebhooks(this.#tenant));
   }
+  updateWebhook(...args: TenantArgs<typeof webhooks.updateWebhook>) {
+    return runTenantRpc(() => webhooks.updateWebhook(this.#tenant, ...args));
+  }
   recordWebhookDeliveries(...args: TenantArgs<typeof webhooks.recordWebhookDeliveries>) {
     return runTenantRpc(() => webhooks.recordWebhookDeliveries(this.#tenant, ...args));
   }
   listEnabledWebhookTargets() {
     return runTenantRpc(() => webhooks.listEnabledWebhookTargets(this.#tenant));
+  }
+  getWebhookTarget(...args: TenantArgs<typeof webhooks.getWebhookTarget>) {
+    return runTenantRpc(() => webhooks.getWebhookTarget(this.#tenant, ...args));
   }
   deleteWebhook(...args: TenantArgs<typeof webhooks.deleteWebhook>) {
     return runTenantRpc(() => webhooks.deleteWebhook(this.#tenant, ...args));
@@ -558,6 +594,9 @@ export class TenantDO extends DurableObject<Env> {
   }
   updateChannel(...args: TenantArgs<typeof channels.updateChannel>) {
     return runTenantRpc(() => channels.updateChannel(this.#tenant, ...args));
+  }
+  replaceChannelSecret(...args: TenantArgs<typeof channels.replaceChannelSecret>) {
+    return runTenantRpc(() => channels.replaceChannelSecret(this.#tenant, ...args));
   }
   setChannelOwner(...args: TenantArgs<typeof channels.setChannelOwner>) {
     return runTenantRpc(() => channels.setChannelOwner(this.#tenant, ...args));
@@ -672,6 +711,9 @@ export class TenantDO extends DurableObject<Env> {
   }
   claimCustomerAttentionAlert(...args: TenantArgs<typeof funding.claimCustomerAttentionAlert>) {
     return runTenantRpc(() => funding.claimCustomerAttentionAlert(this.#tenant, ...args));
+  }
+  claimNewCustomerAlerts(...args: TenantArgs<typeof ops.claimNewCustomerAlerts>) {
+    return runTenantRpc(() => ops.claimNewCustomerAlerts(this.#tenant, ...args));
   }
   checkFundingAlerts(...args: TenantArgs<typeof funding.checkFundingAlerts>) {
     return runTenantRpc(() => funding.checkFundingAlerts(this.#tenant, ...args));

@@ -53,7 +53,7 @@ import { randomId } from "../crypto.ts";
 import { FILE_LIMITS } from "../lib/limits.ts";
 import { DEFAULT_VM_SIZE, vmUsdPerSecond, type VmSize } from "../lib/vm-size.ts";
 import { lookupJevCost } from "../decision-classifiers.ts";
-import { catalogThinkingLevelMap, lookupCatalogModel, modelRetiredError, modelRetirement, V2_MODEL_CATALOG, type ModelCostSpec } from "../model-catalog-data.ts";
+import { catalogThinkingLevelMap, declaredModelCatalogBase, lookupCatalogModel, modelRetiredError, modelRetirement, V2_MODEL_CATALOG, type ModelCostSpec } from "../model-catalog-data.ts";
 import type { TenantDO } from "../tenant-do.ts";
 import {
   ApiError,
@@ -762,7 +762,7 @@ export function modelImageInput(
   const dyn = ref.provider === "openrouter" ? getDynamicOpenRouterPrice(ref.modelId) : undefined;
   if (dyn) return dyn.inputModalities.includes("image");
   const spec = declared?.[ref.provider]?.[ref.modelId];
-  if (spec) return (spec.input ?? ["text"]).includes("image");
+  if (spec) return (spec.input ?? declaredModelCatalogBase(ref.provider, ref.modelId)?.input ?? ["text"]).includes("image");
   return null;
 }
 
@@ -957,15 +957,22 @@ function buildFallbackModel(
     };
   }
   if (declared) {
-    // A tenant's own model on its own key: not billed by camelRun, so pi-ai's cost stays 0.
+    // A tenant's own model on its own key: not billed by camelRun, so pi-ai's cost stays 0. A declared id ending in an
+    // Anthropic catalog id (Bedrock GovCloud's `us-gov.anthropic.claude-opus-5-5`) takes that entry's thinking-level
+    // map, so an unset level sends what the catalog model sends (no `thinking: {type: "disabled"}`, which Claude 5.5
+    // refuses), and its reasoning and image input where the declaration leaves them out.
+    const base = declaredModelCatalogBase(provider, modelId);
+    const thinkingLevelMap = base ? catalogThinkingLevelMap(base.id) : undefined;
+    const baseInput = base?.input.filter((m): m is "text" | "image" => m === "text" || m === "image");
     return {
       id: modelId,
       name: modelId,
       api,
       provider,
       baseUrl,
-      reasoning: declared.reasoning ?? false,
-      input: declared.input ?? ["text"],
+      reasoning: declared.reasoning ?? base?.reasoning ?? false,
+      ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
+      input: declared.input ?? (baseInput?.length ? baseInput : ["text"]),
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow: declared.contextWindow,
       maxTokens: declared.maxTokens,

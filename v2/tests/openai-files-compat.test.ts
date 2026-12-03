@@ -7,6 +7,7 @@
  * - `file_id` in `input_image` (session input and `agent.session.input.message`): the model gets the image and the
  *   item shows it as a data URL, as an inline image does;
  * - `environment.files` of type `file_id`: copied into the session's workspace before its first turn;
+ * - the environment files API (`/agents/environments/{id}/files`): writes into and lists a session's live workspace;
  * - function tool outputs with `input_image` parts (`file_id` or a data URL): the model sees the image, and the
  *   `function_call_output` item shows the parts again;
  * - the importer copies Files API files with their ids.
@@ -424,6 +425,89 @@ describe("the Files API against the Worker", () => {
       },
     );
     assert.equal((await all(agents.sessions.list())).length, count, "no session was left behind");
+  });
+
+  it("environment files: writes into a session's live workspace and lists it (client.beta.agents.environments.files)", async () => {
+    const agents = openai.beta.agents;
+    const session = await agents.sessions.create({
+      agent: { model: "mock/default" } as never,
+      environment: { type: "openai_hosted", files: [{ type: "inline", path: "/workspace/start.txt", data: Buffer.from("s\n").toString("base64") }] } as never,
+      input: "Hello.",
+    });
+    await idle(session.id);
+    const envId = (session.environment as { id: string }).id;
+    assert.match(envId, /^env_/);
+
+    // Inline bytes, between turns: OpenAI's EnvironmentFile, 201.
+    const raw = await fetch(`${workerUrl}/openai/v1/agents/environments/${envId}/files`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${tenantKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ type: "inline", path: "/workspace/data/notes.md", data: Buffer.from("# notes\n").toString("base64") }),
+    });
+    assert.equal(raw.status, 201);
+    assert.deepEqual(await raw.json(), { environment_id: envId, object: "agent.environment.file", path: "/workspace/data/notes.md", size_bytes: 8 });
+    // A Files API file, through the SDK's own helper (files.create, then environments.files.create).
+    const up = await agents.environments.files.upload(envId, { file: (await toFile(Buffer.from("id,total\n42,9.50\n"), "orders.csv", { type: "text/csv" })) as never, path: "/workspace/data/orders.csv" });
+    assert.equal(up.uploadedFile.purpose, "user_data");
+    assert.deepEqual(up.environmentFile as object, { environment_id: envId, object: "agent.environment.file", path: "/workspace/data/orders.csv", size_bytes: 17 });
+    // Writing again replaces the file.
+    assert.equal((await agents.environments.files.create(envId, { type: "inline", path: "/workspace/data/notes.md", data: Buffer.from("v2").toString("base64") })).size_bytes, 2);
+
+    const agent = await v2(`/v2/agents/oai_${session.id}`);
+    const repoId = agent.body.repoId as string;
+    assert.equal((await v2(`/v2/repos/${repoId}/files?path=${encodeURIComponent("data/orders.csv")}`)).body.content, "id,total\n42,9.50\n");
+    assert.equal((await v2(`/v2/repos/${repoId}/files?path=${encodeURIComponent("data/notes.md")}`)).body.content, "v2");
+
+    // List: by path components, desc by default; `path` keeps a directory; token pages (`next` → `page`).
+    const listed = await all(agents.environments.files.list(envId));
+    assert.deepEqual(listed.map((f) => [f.path, f.size_bytes]), [["/workspace/start.txt", 2], ["/workspace/data/orders.csv", 17], ["/workspace/data/notes.md", 2]]);
+    assert.ok(listed.every((f) => f.object === "agent.environment.file" && f.environment_id === envId));
+    const first = await agents.environments.files.list(envId, { order: "asc", limit: 1, path: "/workspace/data" });
+    assert.deepEqual([first.data.map((f) => f.path), first.has_more, typeof first.next], [["/workspace/data/notes.md"], true, "string"]);
+    assert.deepEqual((await all(agents.environments.files.list(envId, { order: "asc", limit: 1, path: "/workspace/data" }))).map((f) => f.path), ["/workspace/data/notes.md", "/workspace/data/orders.csv"]);
+    const rawList = await fetch(`${workerUrl}/openai/v1/agents/environments/${envId}/files?path=/workspace/nothing`, { headers: { authorization: `Bearer ${tenantKey}` } });
+    assert.deepEqual(await rawList.json(), { object: "page", data: [], has_more: false, next: null });
+
+    // The session's own environment is retrievable by its id.
+    const info = await agents.environments.retrieve(envId);
+    assert.equal(info.id, envId);
+    assert.equal(info.object, "agent.environment");
+
+    // The next turn runs with the files in place.
+    await agents.sessions.events.create(session.id, { events: [{ type: "agent.session.input.message", input: [{ role: "user", content: [{ type: "input_text", text: "Again." }] }] }] });
+    await idle(session.id);
+
+    // Errors: OpenAI's shapes, named by the field.
+    const bad = async (p: Promise<unknown>, cls: abstract new (...args: never[]) => InstanceType<typeof OpenAI.APIError>, param: string | null, code?: string) =>
+      assert.rejects(p, (e: unknown) => {
+        assert.ok(e instanceof cls, String(e));
+        assert.equal((e.error as { param?: string | null }).param, param);
+        if (code) assert.equal((e.error as { code?: string }).code, code);
+        return true;
+      });
+    await bad(agents.environments.files.create(envId, { type: "inline", path: "/tmp/x", data: "" }), OpenAI.BadRequestError, "path");
+    await bad(agents.environments.files.create(envId, { type: "inline", path: "/workspace/x", data: "not base64!" }), OpenAI.BadRequestError, "data");
+    await bad(agents.environments.files.create(envId, { type: "file_id", path: "/workspace/x", file_id: "file-doesNotExist00000000" }), OpenAI.NotFoundError, "file_id", "not_found");
+    await bad(agents.environments.files.list(envId, { path: "/etc" }), OpenAI.BadRequestError, "path");
+    await bad(agents.environments.files.list(envId, { page: "garbage" } as never), OpenAI.BadRequestError, "page");
+    await bad(agents.environments.files.create("env_doesNotExist", { type: "inline", path: "/workspace/x", data: "" }), OpenAI.NotFoundError, null, "not_found");
+    // Another tenant cannot name the environment.
+    await bad(otherOpenai.beta.agents.environments.files.list(envId), OpenAI.NotFoundError, null, "not_found");
+    await bad(otherOpenai.beta.agents.environments.files.create(envId, { type: "inline", path: "/workspace/x", data: "" }), OpenAI.NotFoundError, null, "not_found");
+
+    // A stored environment: a 400 before a session uses it, then the one session's workspace.
+    const stored = await agents.environments.create({ environment: { type: "openai_hosted" } });
+    await bad(agents.environments.files.create(stored.id, { type: "inline", path: "/workspace/x", data: "" }), OpenAI.BadRequestError, "environment_id", "unsupported_parameter");
+    const fromStored = await agents.sessions.create({ agent: { model: "mock/default" } as never, environment: { type: "openai_hosted", environment_id: stored.id } as never });
+    await waitFor(() => all(agents.environments.files.list(stored.id)).catch(() => null), (v) => v !== null);
+    await agents.environments.files.create(stored.id, { type: "inline", path: "/workspace/in.txt", data: Buffer.from("x").toString("base64") });
+    const fromStoredRepo = (await v2(`/v2/agents/oai_${fromStored.id}`)).body.repoId as string;
+    assert.equal((await v2(`/v2/repos/${fromStoredRepo}/files?path=in.txt`)).body.content, "x");
+    await agents.sessions.create({ agent: { model: "mock/default" } as never, environment: { type: "openai_hosted", environment_id: stored.id } as never });
+    await waitFor(
+      () => agents.environments.files.list(stored.id).then(() => null, (e: unknown) => e),
+      (e) => e instanceof OpenAI.BadRequestError && (e.error as { code?: string }).code === "unsupported_parameter",
+    );
   });
 
   it("a function output's input_image parts (file_id and data URL) reach the model and show in the item", async () => {

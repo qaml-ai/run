@@ -2,12 +2,12 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { DoSqlite } from "../effect/do-sqlite.ts";
 import type { TenantState } from "./runtime.ts";
-import { type TenantProfile, type BillingMode, type OpsAuditEntry, requireProfile, readProfileOrNull } from "./profile.ts";
+import { type TenantProfile, type BillingMode, type OpsAuditEntry, type FirstApiRun, requireProfile, readProfileOrNull, readFirstApiRun } from "./profile.ts";
 import { extractAgentFeatureKeys } from "./agents.ts";
 import { isScanLoginTenantId, ensureConsoleAccountTables } from "./console-auth.ts";
 import { readStarterCredit } from "./ledger.ts";
 import { pruneExpiredLeases } from "./slots.ts";
-import { ensureSql } from "./schema.ts";
+import { ensureSql, neverInitialized } from "./schema.ts";
 import { BadRequestError, ForbiddenError } from "../effect/errors.ts";
 
 export interface OpsRegisteredTenant {
@@ -933,6 +933,7 @@ export async function updateTenantLimits(runtime: TenantState, input: {
       now,
       nextBrowserLimit,
     );
+    if (nextCap === 0 && profile.monthlyCapUsd !== 0) runtime.autoTopUp.turnOff("cap_removed");
     recordOpsAuditSync(runtime, changes.map(([field, oldValue, newValue]) => ({
       action: "update_limits", field, oldValue, newValue,
     })), input.audit?.actor ?? "system", input.audit?.reason ?? null, now);
@@ -942,6 +943,33 @@ export async function updateTenantLimits(runtime: TenantState, input: {
     changes: changes.map(([field, oldValue, newValue]) => ({ field, oldValue, newValue })),
   }));
   return requireProfile(runtime);
+}
+
+/**
+ * The new-customer alerts' dedupe (`new-customer-alerts.ts`): which of this account's once-ever events are due, each
+ * claimed as it is returned so it is never reported twice. `signup` asks for the signup event (the caller decides
+ * whether the signup is recent enough to report); the first API-key run is due once it was recorded. `dryRun`
+ * answers what is due without claiming it (the alert destination is missing, so nothing will be sent).
+ */
+export async function claimNewCustomerAlerts(
+  runtime: TenantState,
+  input: { signup: boolean; now?: number; dryRun?: boolean },
+): Promise<{ signup: boolean; firstApiRun: FirstApiRun | null }> {
+  ensureSql(runtime);
+  const profile = neverInitialized(runtime) ? null : readProfileOrNull(runtime);
+  // Internal billing is an operator account: never a new customer.
+  if (!profile || profile.billingMode === "internal") return { signup: false, firstApiRun: null };
+  const now = input.now ?? runtime.now();
+  const claimedEver = (key: string) => {
+    const seen = runtime.ctx.storage.kv.get<number>(key);
+    if (seen) return false;
+    if (!input.dryRun) runtime.ctx.storage.kv.put(key, now);
+    return true;
+  };
+  const signup = input.signup && claimedEver("new_customer_alert:signup");
+  const mark = readFirstApiRun(runtime);
+  const firstApiRun = mark && claimedEver("new_customer_alert:first_api_run") ? mark : null;
+  return { signup, firstApiRun };
 }
 
 export function recordOpsAuditSync(
