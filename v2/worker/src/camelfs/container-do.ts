@@ -2,7 +2,7 @@ import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { ApiError, type Env } from "../types.ts";
 import { EXEC_OUTPUT_LIMITS, readResponseTextBounded, ResponseTooLargeError } from "../lib/exec-output.ts";
 import { decodeVmLineage, getObject } from "./objects.ts";
-import { hostMatches, sandboxAllowedHosts, sandboxNetworkKey, type NetworkPolicy } from "../lib/network-policy.ts";
+import { hostMatches, sandboxEgress, sandboxEgressKey, sandboxNetworkKey, type NetworkPolicy, type SandboxEgress } from "../lib/network-policy.ts";
 import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
 import { DEBIAN_MIRROR_HOSTS, DEBIAN_SNAPSHOT_HOST, ENV_HOLDER_PROTOCOL, installsPackages, systemPackages, type SandboxEnvironment, type SandboxEnvStatus } from "../lib/sandbox-env.ts";
 import { deploymentVmSize, isVmSize, VM_SIZES, vmSizeKey, vmSizesSupported, vmStartInstance, type VmSize } from "../lib/vm-size.ts";
@@ -16,6 +16,11 @@ declare global {
 const BLOB_HOST = "camelfs.internal";
 /** The VM's sandbox allowed hosts (sorted), or null for unrestricted; fixed by `initializeLineage`. */
 const NETWORK_KEY = "egress-allowed-hosts-v1";
+/**
+ * A denylist VM's blocked hosts (sorted; absent for an allowlist or unrestricted). NETWORK_KEY is then [], so code from
+ * before denylists, which reads only NETWORK_KEY, starts the container with no host allowed: closed, never open.
+ */
+const BLOCKED_KEY = "egress-blocked-hosts-v1";
 /** The egress the running container was started with ("" unrestricted, `limited:<hosts>`). */
 const STARTED_EGRESS_KEY = "egress-started-v1";
 /** The environment a VM's container boots from ({ envKey, snapshotId }), fixed by `initializeLineage`; absent: bare image. */
@@ -113,6 +118,18 @@ function egressBlocked(host: string, why: string): Response {
   });
 }
 
+/** Props of CamelfsEgressGateway: the allowlist, or (`blockedHosts` nonempty) a denylist with `allowedHosts` empty. */
+type EgressProps = { allowedHosts: string[]; blockedHosts?: string[] };
+
+/**
+ * Why the gateway refuses `host` under a denylist (null: forward it). An exact, case-insensitive match, as OpenAI's
+ * `network.blocked_domains`: a blocked host does not cover its subdomains.
+ */
+function deniedByBlocklist(host: string, blockedHosts: readonly string[]): string | null {
+  const h = host.replace(/\.$/, "");
+  return blockedHosts.includes(h) ? "host is in this environment's blocked hosts" : null;
+}
+
 /**
  * Every HTTP and HTTPS request a limited-network container makes lands here (`interceptAllOutboundHttp` and
  * `interceptOutboundHttps("*")` with the container's internet off). It forwards a request only when the URL's host
@@ -120,7 +137,7 @@ function egressBlocked(host: string, why: string): Response {
  * TLS server name). Redirects go back to the container, whose next request is checked again. The allowed hosts come
  * from props, which only the platform's outbound binding supplies.
  */
-export class CamelfsEgressGateway extends WorkerEntrypoint<Env, { allowedHosts: string[] }> {
+export class CamelfsEgressGateway extends WorkerEntrypoint<Env, EgressProps> {
   async fetch(request: Request): Promise<Response> {
     let url: URL;
     try {
@@ -132,7 +149,11 @@ export class CamelfsEgressGateway extends WorkerEntrypoint<Env, { allowedHosts: 
     if (url.protocol !== "http:" && url.protocol !== "https:") return egressBlocked(host, "only HTTP and HTTPS can leave the sandbox");
     if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.startsWith("[")) return egressBlocked(host, "IP addresses are not allowed hosts");
     if (url.username || url.password) return egressBlocked(host, "URLs with credentials are not allowed");
-    if (!hostMatches(host, this.ctx.props.allowedHosts ?? [])) {
+    const blocked = this.ctx.props.blockedHosts;
+    if (blocked && blocked.length > 0) {
+      const why = deniedByBlocklist(host, blocked);
+      if (why) return egressBlocked(host, why);
+    } else if (!hostMatches(host, this.ctx.props.allowedHosts ?? [])) {
       return egressBlocked(host, "host is not in this environment's allowed hosts");
     }
     return fetch(new Request(request, { redirect: "manual" }));
@@ -236,7 +257,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     if (bound && bound !== vmId) {
       throw new ApiError(409, "container_already_used", "A container serves one VM only; this one already served another");
     }
-    const hosts = network ? sandboxAllowedHosts(network) : null;
+    const egress = network ? sandboxEgress(network) : null;
     if (size !== undefined && size !== null && !isVmSize(size)) throw new ApiError(400, "invalid_instance_type", `instance type must be one of ${VM_SIZES.join(", ")}`);
     // The deployment's default runs anywhere; another size needs CAMELFS_VM_SIZES=on.
     if (size && size !== deploymentVmSize(this.env) && !vmSizesSupported(this.env)) {
@@ -251,15 +272,15 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     }
     const previous = await this.ctx.storage.get<string>("blob-lineage-v1");
     if (previous && previous !== lineage) throw new Error("Container lineage cannot change");
-    const keyOf = (h: string[] | null) => (h ? `limited:${h.join(",")}` : "");
-    if (bound && keyOf(await this.allowedHosts()) !== keyOf(hosts)) {
+    if (bound && sandboxEgressKey(await this.egress()) !== sandboxEgressKey(egress)) {
       throw new ApiError(409, "vm_network_changed", "A VM's network policy cannot change; boot a new VM");
     }
     if (!previous) await this.ctx.storage.put("blob-lineage-v1", lineage);
     if (!bound) {
       await this.ctx.storage.put({
         "bound-vm-v1": vmId,
-        [NETWORK_KEY]: hosts,
+        [NETWORK_KEY]: egress ? egress.allowedHosts : null,
+        ...(egress?.blockedHosts?.length ? { [BLOCKED_KEY]: egress.blockedHosts } : {}),
         ...(environment ? { [ENV_BIND_KEY]: environment } : {}),
         ...(size ? { [SIZE_BIND_KEY]: size } : {}),
       });
@@ -267,7 +288,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     // The egress, environment and size this container will start with, echoed so the caller can confirm them
     // (lib/sandbox-policy.ts). A caller that names no size confirms only what it names.
     const env = await this.ctx.storage.get<VmEnvironment>(ENV_BIND_KEY);
-    return { egressKey: keyOf(await this.allowedHosts()), envKey: env?.envKey ?? "", sizeKey: vmSizeKey(await this.boundSize()) };
+    return { egressKey: sandboxEgressKey(await this.egress()), envKey: env?.envKey ?? "", sizeKey: vmSizeKey(await this.boundSize()) };
   }
 
   /**
@@ -304,9 +325,19 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     return isVmSize(size) ? size : null;
   }
 
-  /** The hosts this VM's sandbox may reach, or null for unrestricted egress. */
-  private async allowedHosts(): Promise<string[] | null> {
-    return (await this.ctx.storage.get<string[] | null>(NETWORK_KEY)) ?? null;
+  /** What this VM's egress gateway enforces (its allowed hosts, or a denylist's blocked hosts), or null for unrestricted. */
+  private async egress(): Promise<SandboxEgress | null> {
+    const allowedHosts = (await this.ctx.storage.get<string[] | null>(NETWORK_KEY)) ?? null;
+    if (allowedHosts === null) return null;
+    const blockedHosts = await this.ctx.storage.get<string[]>(BLOCKED_KEY);
+    return blockedHosts?.length ? { allowedHosts: [], blockedHosts } : { allowedHosts };
+  }
+
+  /** Stores the egress a container of this DO starts with (the environment build's, which changes per stage). */
+  private async putEgress(egress: SandboxEgress | null): Promise<void> {
+    await this.ctx.storage.put(NETWORK_KEY, egress ? egress.allowedHosts : null);
+    if (egress?.blockedHosts?.length) await this.ctx.storage.put(BLOCKED_KEY, egress.blockedHosts);
+    else await this.ctx.storage.delete(BLOCKED_KEY);
   }
 
   /**
@@ -316,9 +347,10 @@ export class CamelfsContainerDO extends DurableObject<Env> {
    */
   protected async interceptEgress(
     container: Pick<Container, "interceptAllOutboundHttp" | "interceptOutboundHttps">,
-    allowedHosts: string[],
+    egress: SandboxEgress,
   ): Promise<void> {
-    const gateway = this.ctx.exports.CamelfsEgressGateway({ props: { allowedHosts } });
+    const props: EgressProps = { allowedHosts: egress.allowedHosts, ...(egress.blockedHosts?.length ? { blockedHosts: egress.blockedHosts } : {}) };
+    const gateway = this.ctx.exports.CamelfsEgressGateway({ props });
     await container.interceptAllOutboundHttp(gateway);
     await container.interceptOutboundHttps("*", gateway);
   }
@@ -380,8 +412,8 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     const protocol = await this.ctx.storage.get<number>("daemon-protocol");
     // A container started by older code (no token, or another daemon protocol) is replaced.
     if (container.running && (!controlToken || protocol !== DAEMON_PROTOCOL)) await container.destroy();
-    const allowedHosts = await this.allowedHosts();
-    const egressKey = allowedHosts ? `limited:${allowedHosts.join(",")}` : "";
+    const egress = await this.egress();
+    const egressKey = sandboxEgressKey(egress);
     // A container started under other egress settings (enableInternet is fixed at start) is replaced.
     if (container.running && (await this.ctx.storage.get<string>(STARTED_EGRESS_KEY) ?? "") !== egressKey) {
       await container.destroy();
@@ -390,7 +422,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     // Only the platform supplies this DO's identity; VM requests cannot change it.
     if (!container.running || !this.blobInterceptorRegistered) {
       await this.interceptBlobRequests(container);
-      if (allowedHosts) await this.interceptEgress(container, allowedHosts);
+      if (egress) await this.interceptEgress(container, egress);
       this.blobInterceptorRegistered = true;
     }
     if (!container.running) {
@@ -401,7 +433,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       const startOpts: Record<string, unknown> = {
         // Limited egress: nothing leaves but what an intercept handles (no other protocol, no raw IP, and DNS answers
         // only intercepted names).
-        enableInternet: allowedHosts === null,
+        enableInternet: egress === null,
         env: { CAMELFS_DAEMON_TOKEN: controlToken },
       };
       const environment = await this.ctx.storage.get<VmEnvironment>(ENV_BIND_KEY);
@@ -425,7 +457,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       try {
         // Limited egress: the readiness probe is the CA install itself, so the container is trusted before the daemon
         // counts as ready and the boot pays one exec round trip, not two.
-        const execReadyMs = await this.waitForDaemon(container, t0, controlToken, allowedHosts ? EGRESS_CA_PROBE : null);
+        const execReadyMs = await this.waitForDaemon(container, t0, controlToken, egress ? EGRESS_CA_PROBE : null);
         await this.ctx.storage.put("daemon-protocol", DAEMON_PROTOCOL);
         const bootMs = Date.now() - t0;
         // Cold-start latency (container.start to an authenticated daemon /healthz): the largest part of a first bash
@@ -757,7 +789,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       // (with the package-manager hosts when it installs packages).
       // A rebuild that pins versions may need the snapshot archive for those the CDN no longer has.
       const mirror = pins ? [...DEBIAN_MIRROR_HOSTS, DEBIAN_SNAPSHOT_HOST] : [...DEBIAN_MIRROR_HOSTS];
-      await this.ctx.storage.put(NETWORK_KEY, mirrorOnly ? mirror : row.network ? sandboxAllowedHosts(row.network) : null);
+      await this.putEgress(mirrorOnly ? { allowedHosts: mirror } : row.network ? sandboxEgress(row.network) : null);
       if (stage === "tenant") await this.ctx.storage.put(ENV_BUILD_BASE_KEY, { id: row.systemBase!.id });
       else await this.ctx.storage.delete(ENV_BUILD_BASE_KEY);
       const install = await this.proxy("/env/install", "POST", JSON.stringify({
@@ -826,6 +858,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     } finally {
       await this.destroyContainer().catch((err) => console.error("camelfs env build: destroy failed", err));
       await this.ctx.storage.delete(NETWORK_KEY);
+      await this.ctx.storage.delete(BLOCKED_KEY);
       await this.ctx.storage.delete(ENV_BUILD_BASE_KEY);
     }
     return nextStage;

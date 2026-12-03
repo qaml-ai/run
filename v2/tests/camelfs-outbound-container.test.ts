@@ -17,7 +17,7 @@ const blobHash = (content: string) => createHash("sha256").update(`blob ${Buffer
 type Call = <T = { exitCode: number; stdout: string; stderr: string }>(lineage: string, action: string, body?: unknown) => Promise<T>;
 
 /** Bundles the fixture worker and starts it in Miniflare with real containers; stops `lineages` when the test ends. */
-async function startRuntime(t: import("node:test").TestContext, lineages: string[]): Promise<Call> {
+async function startRuntime(t: import("node:test").TestContext, lineages: string[], name = "camelfs-real-outbound-test"): Promise<Call> {
   execFileSync("docker", ["image", "inspect", image!], { stdio: "pipe" });
   const dir = mkdtempSync(join(tmpdir(), "camelfs-real-outbound-"));
   let worker: Miniflare | undefined;
@@ -36,7 +36,7 @@ async function startRuntime(t: import("node:test").TestContext, lineages: string
   const config = join(dir, "wrangler.json");
   const output = join(dir, "worker");
   writeFileSync(config, JSON.stringify({
-    name: "camelfs-real-outbound-test",
+    name,
     main: fileURLToPath(new URL("./fixtures/camelfs-outbound-worker.ts", import.meta.url)),
     compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
@@ -51,7 +51,7 @@ async function startRuntime(t: import("node:test").TestContext, lineages: string
   const runtime = worker = new Miniflare({
     workers: [{
       config: {
-        name: "camelfs-real-outbound-test",
+        name,
         compatibilityDate: "2026-11-05",
         compatibilityFlags: ["nodejs_compat", "enhanced_error_serialization"],
         manifest: {
@@ -77,9 +77,9 @@ async function startRuntime(t: import("node:test").TestContext, lineages: string
           ALLOW_MOCK_MODELS: { type: "text", value: "1" },
           VAULT_SECRET: { type: "text", value: "fixture-vault" },
           CAMELFS_BUCKET: { type: "r2", name: "camelfs-real-outbound" },
-          TENANT_DO: { type: "durable-object", worker: "camelfs-real-outbound-test", exportName: "TenantDO" },
-          CAMELFS_LINEAGE_DO: { type: "durable-object", worker: "camelfs-real-outbound-test", exportName: "CamelfsLineageDO" },
-          CAMELFS_CONTAINER_DO: { type: "durable-object", worker: "camelfs-real-outbound-test", exportName: "CamelfsContainerDO" },
+          TENANT_DO: { type: "durable-object", worker: name, exportName: "TenantDO" },
+          CAMELFS_LINEAGE_DO: { type: "durable-object", worker: name, exportName: "CamelfsLineageDO" },
+          CAMELFS_CONTAINER_DO: { type: "durable-object", worker: name, exportName: "CamelfsContainerDO" },
         },
       },
     }],
@@ -180,4 +180,50 @@ test("limited networking: allowed hosts are reachable, everything else is blocke
     commands: [curl("https://example.org/")],
   });
   assert.equal(open!.stdout, "200", `unrestricted VMs keep today's egress: ${open!.stderr}`);
+});
+
+// OpenAI's network.blocked_domains: open egress except the blocked hosts. The VM still starts with its internet off and
+// every HTTP and HTTPS request goes through CamelfsEgressGateway, which refuses only the blocked hosts.
+test("network denylist: every host but the blocked ones, through the gateway (HTTP and HTTPS only)", {
+  skip: image ? false : "set CAMELFS_TEST_CONTAINER_IMAGE to a local Dockerfile.cf-container image",
+  timeout: 240_000,
+}, async (t) => {
+  const call = await startRuntime(t, ["erin"], "camelfs-real-denylist-test");
+  const curl = (url: string) => `curl --silent --show-error --max-time 15 --output /dev/null --write-out '%{http_code}' ${url}`;
+  // erin: blockedHosts ["example.org"] (fixtures/camelfs-outbound-worker.ts).
+  const [httpsOpen, httpOpen, httpsBlocked, httpBlocked, upperBlocked, subdomain, hostSpoof, blockedBody, httpIp, rawTcp, pyBlocked, nodeOpen] =
+    await call<Array<{ exitCode: number; stdout: string; stderr: string }>>("erin", "shell", {
+      commands: [
+        curl("https://example.com/"),
+        curl("http://example.com/"),
+        curl("https://example.org/"),
+        curl("http://example.org/"),
+        curl("https://EXAMPLE.ORG./"),
+        // An exact host does not cover its subdomains, as OpenAI's network entries.
+        curl("https://www.example.org/"),
+        // The TLS name is not blocked but the Host header (what the gateway forwards to) is.
+        `curl --silent --show-error --max-time 15 --output /dev/null --write-out '%{http_code}' --connect-to example.org:443:example.com:443 -H 'Host: example.org' https://example.com/`,
+        "curl --silent --max-time 15 https://example.org/",
+        curl("http://1.1.1.1/"),
+        "timeout 10 bash -c 'echo > /dev/tcp/1.1.1.1/53' && echo open",
+        `timeout 20 python3 -c "import urllib.request,urllib.error
+try:
+  urllib.request.urlopen('https://example.org/',timeout=15)
+except urllib.error.HTTPError as e:
+  print(e.code)"`,
+        `timeout 20 node -e "fetch('https://example.com/').then(r=>console.log(r.status),e=>{console.error(e.cause??e);process.exit(1)})"`,
+      ],
+    });
+  assert.equal(httpsOpen!.stdout, "200", `HTTPS to another host goes through and verifies: ${httpsOpen!.stderr}`);
+  assert.equal(httpOpen!.stdout, "200", httpOpen!.stderr);
+  assert.equal(httpsBlocked!.stdout, "403", "a blocked host gets the gateway's 403");
+  assert.equal(httpBlocked!.stdout, "403", "over plain HTTP too");
+  assert.equal(upperBlocked!.stdout, "403", "case and a trailing dot do not get around it");
+  assert.notEqual(subdomain!.stdout, "403", `a subdomain of a blocked host is not blocked: ${subdomain!.stdout} ${subdomain!.stderr}`);
+  assert.equal(hostSpoof!.stdout, "403", "the forwarded host is checked, not the TLS server name");
+  assert.match(blockedBody!.stdout, /blocked hosts \(example\.org\)/);
+  assert.equal(httpIp!.stdout, "403", "raw IP addresses are refused (a denylist cannot be dodged by IP)");
+  assert.equal(pyBlocked!.stdout.trim(), "403", `Python sees the gateway's 403: ${pyBlocked!.stderr}`);
+  assert.equal(nodeOpen!.stdout.trim(), "200", `Node verifies HTTPS through the interception CA: ${nodeOpen!.stderr}`);
+  assert.ok(!rawTcp!.stdout.includes("open"), "raw TCP has no route under a denylist either");
 });

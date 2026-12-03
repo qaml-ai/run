@@ -318,11 +318,6 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
       assert.equal((err.error as { code?: string }).code, "unsupported_parameter");
       return true;
     });
-    // A denylist cannot be expressed as camelRun's allowlist: refused, never ignored.
-    await assert.rejects(
-      agents.sessions.create({ agent_id: agentId, environment: { type: "openai_hosted", network: { access: "restricted", blocked_domains: ["example.com"] } } }),
-      (err: unknown) => err instanceof OpenAI.BadRequestError && (err.error as { code?: string }).code === "unsupported_parameter" && /blocked_domains/.test(err.message),
-    );
     // Environment packages, setup commands and env are accepted and built once (as the sandbox user);
     // what camelRun cannot install is a 400 naming the field.
     const badEnv = async (environment: Record<string, unknown>, param: RegExp, message: RegExp) => {
@@ -388,12 +383,39 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
     const env = await agents.environments.create({ environment: { type: "openai_hosted", network: { access: "restricted", allowed_domains: ["pypi.org"] } } } as never);
     const onEnv = await agents.sessions.create({ agent_id: agentId, environment: { type: "openai_hosted", environment_id: env.id } as never });
     assert.deepEqual(await policyOf(onEnv.id), { allowedHosts: ["pypi.org"] });
+    // blocked_domains: every host but those exact names (camelRun's denylist), shown back on the session.
+    const deny = await agents.sessions.create({
+      agent_id: agentId,
+      environment: hosted({ access: "restricted", allowed_domains: [], blocked_domains: ["Ads.Example.com", "tracker.example.net", "ads.example.com."] }),
+    });
+    assert.deepEqual(await policyOf(deny.id), { allowedHosts: [], blockedHosts: ["ads.example.com", "tracker.example.net"] });
+    assert.deepEqual((deny.environment as { network?: unknown }).network, { access: "restricted", allowed_domains: [], blocked_domains: ["ads.example.com", "tracker.example.net"] });
+    assert.deepEqual(((await agents.sessions.retrieve(deny.id)).environment as { network?: unknown }).network, { access: "restricted", allowed_domains: [], blocked_domains: ["ads.example.com", "tracker.example.net"] });
+    // A stored environment with a denylist, and packages, which install under it (the registries are reachable).
+    const denyEnv = await agents.environments.create({ environment: { type: "openai_hosted", network: { access: "restricted", blocked_domains: ["example.com"] } } } as never);
+    const onDenyEnv = await agents.sessions.create({ agent_id: agentId, environment: { type: "openai_hosted", environment_id: denyEnv.id } as never });
+    assert.deepEqual(await policyOf(onDenyEnv.id), { allowedHosts: [], blockedHosts: ["example.com"] });
+    await assert.rejects(
+      agents.environments.create({ environment: { type: "openai_hosted", network: { access: "restricted", blocked_domains: ["example.com"] }, packages: { python: ["requests"] } } } as never),
+      (err: unknown) => err instanceof OpenAI.APIError && err.status === 501 && /snapshots/.test(err.message),
+      "accepted, then refused only because this test backend has no snapshots",
+    );
     // Bad policies are 400s naming the field.
     for (const [network, param] of [
       [{ access: "enabled", allowed_domains: ["example.com"] }, "environment.network.allowed_domains"],
       [{ access: "restricted", allowed_domains: ["https://example.com/x"] }, "environment.network.allowed_domains"],
       [{ access: "restricted", allowed_domains: ["10.0.0.1"] }, "environment.network.allowed_domains"],
       [{ access: "sometimes" }, "environment.network.access"],
+      // OpenAI: a nonempty blocked_domains needs access: restricted, cannot be combined with nonempty allowed_domains,
+      // and takes no wildcard.
+      [{ access: "enabled", blocked_domains: ["example.com"] }, "environment.network.blocked_domains"],
+      [{ access: "disabled", blocked_domains: ["example.com"] }, "environment.network.blocked_domains"],
+      [{ access: "restricted", allowed_domains: ["a.example.com"], blocked_domains: ["b.example.com"] }, "environment.network.blocked_domains"],
+      [{ access: "restricted", blocked_domains: ["*.example.com"] }, "environment.network.blocked_domains"],
+      [{ access: "restricted", blocked_domains: ["https://example.com"] }, "environment.network.blocked_domains"],
+      [{ access: "restricted", blocked_domains: ["example.com:443"] }, "environment.network.blocked_domains"],
+      [{ access: "restricted", blocked_domains: ["1.2.3.4"] }, "environment.network.blocked_domains"],
+      [{ access: "restricted", blocked_domains: Array.from({ length: 101 }, (_, i) => `h${i}.example.com`) }, "environment.network.blocked_domains"],
     ] as const) {
       await assert.rejects(agents.sessions.create({ agent_id: agentId, environment: hosted(network) }), (err: unknown) => {
         assert.ok(err instanceof OpenAI.BadRequestError, String(err));
@@ -401,7 +423,7 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
         return true;
       });
     }
-    for (const s of [open, none, some, empty, onEnv]) await agents.sessions.delete(s.id);
+    for (const s of [open, none, some, empty, onEnv, deny, onDenyEnv]) await agents.sessions.delete(s.id);
   });
 
   await t.test("sessions: create with input, wait for idle, items and turns", async () => {
@@ -887,9 +909,9 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
     await bad({ name: "x", type: "once", run_at: runAt + 60, target: { ...target, input: [] } }, "target.input");
     await bad({ name: "x", type: "once", run_at: runAt + 60, target: { ...target, vault_ids: ["vault_1"] } }, "target.vault_ids"); // no such vault in this tenant
     await bad(
-      { name: "x", type: "once", run_at: runAt + 60, target: { ...target, environment: { type: "openai_hosted", network: { access: "restricted", blocked_domains: ["example.com"] } } } },
+      { name: "x", type: "once", run_at: runAt + 60, target: { ...target, environment: { type: "openai_hosted", network: { access: "enabled", blocked_domains: ["example.com"] } } } },
       "target.environment.network.blocked_domains",
-      "unsupported_parameter",
+      "invalid_request_error",
     );
     await bad({ name: "x", type: "once", run_at: runAt + 60, target: { ...target, agent_id: "agent_doesnotexist" } }, "target.agent_id");
     await assert.rejects(

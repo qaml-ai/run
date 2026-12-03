@@ -98,7 +98,7 @@ import { createCamelRunOutcomeGraderExtension, type OutcomeEvaluation } from "./
 import { readRunOutcome, recordOutcomeEvaluation } from "./run-outcome.ts";
 import { closeRunAgentSegmentSql, deliverDueSettlements, enqueueSettlement, reconcileUnsettledRuns, readRunBilling, type OwedSettlement } from "./settlement-outbox.ts";
 import { callWebhookTool, createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
-import { urlHostAllowed } from "../lib/network-policy.ts";
+import { allowsNoHost, urlHostAllowed } from "../lib/network-policy.ts";
 import { domainRefusal, urlNotAllowed, webToolsNote } from "../lib/web-tool-policy.ts";
 import { readySandboxEnvironment } from "../camelfs/environments.ts";
 import type { VmEnvironment } from "../camelfs/container-do.ts";
@@ -1568,7 +1568,7 @@ export class PiAgentEngine {
           // message) when the listed providers failed.
           const network = this.host.getConfig().network;
           // Limited networking with no allowed host: no search can return a result, so none is run (or billed).
-          if (network && network.allowedHosts.length === 0) {
+          if (network && allowsNoHost(network)) {
             return {
               output: [{ type: "text", text: JSON.stringify({ query: (args as { query?: unknown }).query, results: [], note: "network.allowedHosts is empty: web_search returns no results" }) }],
             };
@@ -1594,7 +1594,8 @@ export class PiAgentEngine {
               : {}),
           });
           this.recordWebSearch(searched, api.callId, tracker);
-          // Results on hosts outside the agent's allowed hosts are left out, as in Claude Managed Agents.
+          // Results on hosts outside the agent's allowed hosts (or on its blocked hosts) are left out, as in Claude
+          // Managed Agents and OpenAI's blocked_domains.
           const outcome = network
             ? { ...searched, results: searched.results.filter((r) => urlHostAllowed(r.url, network)) }
             : searched;

@@ -8,7 +8,7 @@
  *   item         → built from the camelRun agent's history, ids `item_<turn>_<n>` (n = position in the turn)
  *   function tool→ camelRun custom tool with `client: true` (parks on a pending input until the tool result arrives)
  */
-import { MAX_ALLOWED_HOSTS, normalizeHostPattern, type NetworkPolicy } from "../../lib/network-policy.ts";
+import { isDenylist, MAX_ALLOWED_HOSTS, MAX_BLOCKED_HOSTS, normalizeExactHost, normalizeHostPattern, type NetworkPolicy } from "../../lib/network-policy.ts";
 import { installsPackages, normalizeSandboxEnvironment, normalizeSystemPackages, validEnvName, type SandboxEnvironment, type SandboxEnvStatus } from "../../lib/sandbox-env.ts";
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../../lib/webhook-url.ts";
 import type { VmSize } from "../../lib/vm-size.ts";
@@ -392,10 +392,14 @@ export type EnvironmentResource = Json & { type: "none" | "openai_hosted" };
  * - `restricted` with `allowed_domains`: those hosts only (an exact name, or `*.example.com` for its subdomains).
  *   `restricted` with no lists allows no host.
  *
- * OpenAI's environment has no package-manager switch, so package registries are not added. `blocked_domains` (a
- * denylist) cannot be expressed as an allowlist and stays a 400.
+ * - `restricted` with `blocked_domains`: every host but those exact names (OpenAI: a nonempty list needs
+ *   `access: restricted`, cannot be combined with nonempty `allowed_domains`, and takes no wildcard; at most 100). The
+ *   sandbox's HTTP and HTTPS go through the egress gateway, which refuses those hosts; `web_fetch` and `web_search`
+ *   leave them out too. Shown back as `blocked_domains` only when set, so other environments keep their shape.
+ *
+ * OpenAI's environment has no package-manager switch, so package registries are not added.
  */
-export function normalizeEnvironmentNetwork(raw: unknown, param: string): { access: "enabled" | "disabled" | "restricted"; allowed_domains: string[] } {
+export function normalizeEnvironmentNetwork(raw: unknown, param: string): { access: "enabled" | "disabled" | "restricted"; allowed_domains: string[]; blocked_domains?: string[] } {
   if (raw === undefined || raw === null) return { access: "enabled", allowed_domains: [] };
   if (!isObj(raw)) throw invalid("`network` must be an object.", param);
   const access = raw.access ?? "enabled";
@@ -410,10 +414,25 @@ export function normalizeEnvironmentNetwork(raw: unknown, param: string): { acce
   const allowed = list(raw.allowed_domains, "allowed_domains");
   const blocked = list(raw.blocked_domains, "blocked_domains");
   if (blocked.length > 0) {
-    throw unsupported(
-      "`network.blocked_domains` (camelRun's network policy is an allowlist: use `access: restricted` with `allowed_domains`)",
-      `${param}.blocked_domains`,
-    );
+    if (access !== "restricted") throw invalid("`network.blocked_domains` needs `access: restricted`.", `${param}.blocked_domains`);
+    if (allowed.length > 0) {
+      throw invalid("`network.blocked_domains` cannot be combined with nonempty `network.allowed_domains`.", `${param}.blocked_domains`);
+    }
+    if (blocked.length > MAX_BLOCKED_HOSTS) {
+      throw invalid(`\`network.blocked_domains\` holds at most ${MAX_BLOCKED_HOSTS} domains.`, `${param}.blocked_domains`);
+    }
+    const hosts: string[] = [];
+    blocked.forEach((h, i) => {
+      const host = normalizeExactHost(h);
+      if (!host) {
+        throw invalid(
+          `\`network.blocked_domains[${i}]\`: '${String(h).slice(0, 100)}' is not a domain (use 'example.com'; no wildcard, scheme, port, path or IP address).`,
+          `${param}.blocked_domains`,
+        );
+      }
+      if (!hosts.includes(host)) hosts.push(host);
+    });
+    return { access, allowed_domains: [], blocked_domains: hosts };
   }
   if (access !== "restricted" && allowed.length > 0) {
     throw invalid("`network.allowed_domains` needs `access: restricted`.", `${param}.allowed_domains`);
@@ -440,6 +459,10 @@ export function environmentNetworkPolicy(env: EnvironmentResource | { type: "non
   if (env.type !== "openai_hosted") return null;
   const net = (env.network ?? { access: "enabled" }) as Json;
   if (net.access === "enabled") return null;
+  // A stored denylist: every host but its blocked ones.
+  if (net.access === "restricted" && Array.isArray(net.blocked_domains) && net.blocked_domains.length > 0) {
+    return { allowedHosts: [], blockedHosts: [...(net.blocked_domains as string[])].sort() };
+  }
   // Anything but `enabled`, including a value this version does not know, allows no more than its list.
   return { allowedHosts: net.access === "restricted" && Array.isArray(net.allowed_domains) ? (net.allowed_domains as string[]) : [] };
 }
@@ -558,7 +581,8 @@ export function normalizeHostedEnvironment(raw: Json, id: string, param: string,
   const sandbox = environmentSandbox(resource);
   const policy = environmentNetworkPolicy(resource);
   // System packages are not refused: their build reaches only the Debian mirror, whatever the network.
-  if (sandbox && policy && installsPackages(sandbox)) {
+  // A denylist (`blocked_domains`) reaches the registries unless it blocks them.
+  if (sandbox && policy && !isDenylist(policy) && installsPackages(sandbox)) {
     throw invalid(
       "Packages under `network.access: restricted` cannot be installed: camelRun's install reaches only the environment's allowed domains. Add the registries to `allowed_domains` or use `access: enabled`.",
       `${param}.packages`,

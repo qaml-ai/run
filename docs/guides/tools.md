@@ -342,6 +342,10 @@ itself, `*.example.com` only its subdomains; no scheme, port, path or IP address
   results.
 - `browser` is refused (`400`) under a network policy, because a page loads from any host. Leave the `browser` suite
   out, or exclude every `browser_*` tool with `builtinTools`.
+- A denylist instead: `{ "network": { "blockedHosts": ["ads.example.com"] } }` reaches every host but those (up to
+  100 exact host names, no wildcard: `example.com` does not block `www.example.com`). It cannot be combined with
+  `allowedHosts` or `packageManagers`. The VM still sends only HTTP and HTTPS, through the gateway; `web_fetch` refuses
+  a blocked host and `web_search` leaves out its results.
 
 A VM booted under another policy is replaced, never reused, and delegated children inherit the parent's policy. A
 camelfs backend that cannot limit egress refuses to boot a limited VM (`501 network_policy_unsupported`).

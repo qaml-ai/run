@@ -9,6 +9,12 @@
  *   The package-manager hosts do not apply to these tools, as in Claude Managed Agents.
  *
  * Host patterns: an exact host name (`example.com` matches only itself) or `*.example.com` (its subdomains only).
+ *
+ * A denylist (`blockedHosts`, OpenAI's `network.blocked_domains`): every host except these exact names. It cannot be
+ * combined with `allowedHosts` (which stays empty) or `packageManagers`, as at OpenAI. The sandbox still runs with its
+ * internet off and egress through `CamelfsEgressGateway`, which forwards any host but these; `web_fetch` refuses them
+ * (each redirect hop too) and `web_search` leaves out results on them. Code from before denylists reads such a policy
+ * as "no allowed host" and so blocks everything: it fails closed, and the policy version and key echoes refuse it.
  */
 import { ApiError } from "../types.ts";
 
@@ -16,6 +22,25 @@ export interface NetworkPolicy {
   allowedHosts: string[];
   /** Adds PACKAGE_MANAGER_HOSTS to what the sandbox can reach (not web_fetch or web_search). */
   packageManagers?: boolean;
+  /**
+   * A denylist: every host but these exact names (lowercased, sorted), with `allowedHosts` empty. Absent or empty: the
+   * policy is the allowlist `allowedHosts`.
+   */
+  blockedHosts?: string[];
+}
+
+/** At most this many blocked hosts (OpenAI's `network.blocked_domains` limit). */
+export const MAX_BLOCKED_HOSTS = 100;
+
+/** True when `policy` is a denylist (open egress except `blockedHosts`). */
+export function isDenylist(policy: NetworkPolicy | null | undefined): policy is NetworkPolicy & { blockedHosts: string[] } {
+  return Boolean(policy && Array.isArray(policy.blockedHosts) && policy.blockedHosts.length > 0);
+}
+
+/** An exact host name, lowercased (no wildcard), or null. */
+export function normalizeExactHost(raw: unknown): string | null {
+  const host = normalizeHostPattern(raw);
+  return host && !host.startsWith("*.") ? host : null;
 }
 
 /**
@@ -90,11 +115,11 @@ export function normalizeHostPattern(raw: unknown): string | null {
 export function normalizeNetworkPolicy(raw: unknown, field = "network"): NetworkPolicy | null {
   if (raw === null) return null;
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new ApiError(400, "invalid_request", `\`${field}\` must be an object ({ allowedHosts, packageManagers? }) or null`);
+    throw new ApiError(400, "invalid_request", `\`${field}\` must be an object ({ allowedHosts, packageManagers? } or { blockedHosts }) or null`);
   }
   const r = raw as Record<string, unknown>;
   for (const k of Object.keys(r)) {
-    if (k !== "allowedHosts" && k !== "packageManagers") {
+    if (k !== "allowedHosts" && k !== "packageManagers" && k !== "blockedHosts") {
       throw new ApiError(400, "invalid_request", `\`${field}.${k}\` is not a network policy field`);
     }
   }
@@ -117,7 +142,38 @@ export function normalizeNetworkPolicy(raw: unknown, field = "network"): Network
   if (r.packageManagers !== undefined && typeof r.packageManagers !== "boolean") {
     throw new ApiError(400, "invalid_request", `\`${field}.packageManagers\` must be a boolean`);
   }
+  const blocked = normalizeBlockedHosts(r.blockedHosts, field);
+  if (blocked.length > 0) {
+    if (hosts.size > 0) {
+      throw new ApiError(400, "invalid_request", `\`${field}.blockedHosts\` cannot be combined with a nonempty \`${field}.allowedHosts\`: a policy is an allowlist or a denylist`);
+    }
+    if (r.packageManagers) {
+      throw new ApiError(400, "invalid_request", `\`${field}.packageManagers\` does not apply to a denylist (\`${field}.blockedHosts\`): every other host is reachable`);
+    }
+    return { allowedHosts: [], blockedHosts: blocked };
+  }
   return { allowedHosts: [...hosts].sort(), ...(r.packageManagers ? { packageManagers: true } : {}) };
+}
+
+/** `blockedHosts`: up to MAX_BLOCKED_HOSTS exact host names (no wildcard), lowercased, sorted, deduplicated. */
+function normalizeBlockedHosts(raw: unknown, field: string): string[] {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > MAX_BLOCKED_HOSTS) {
+    throw new ApiError(400, "invalid_request", `\`${field}.blockedHosts\` must be an array of at most ${MAX_BLOCKED_HOSTS} host names`);
+  }
+  const out = new Set<string>();
+  for (const h of raw) {
+    const host = normalizeExactHost(h);
+    if (!host) {
+      throw new ApiError(
+        400,
+        "invalid_request",
+        `\`${field}.blockedHosts\`: '${String(h).slice(0, 100)}' is not an exact host name (use 'example.com'; no wildcard, scheme, port, path or IP address)`,
+      );
+    }
+    out.add(host);
+  }
+  return [...out].sort();
 }
 
 /** True when `host` matches a pattern: exact, or `*.suffix` for strict subdomains of `suffix`. */
@@ -134,26 +190,57 @@ export function hostMatches(host: string, patterns: readonly string[]): boolean 
   return false;
 }
 
-/** The hosts the sandbox may reach under `policy`. */
+/** The hosts the sandbox may reach under an allowlist `policy` (a denylist has none: see `sandboxEgress`). */
 export function sandboxAllowedHosts(policy: NetworkPolicy): string[] {
+  if (isDenylist(policy)) return [];
   const hosts = new Set(policy.allowedHosts);
   if (policy.packageManagers) for (const h of PACKAGE_MANAGER_HOSTS) hosts.add(h);
   return [...hosts].sort();
 }
 
-/** A stable key for the sandbox side of a policy: "" for unrestricted. VMs booted under one key are never reused under another. */
-export function sandboxNetworkKey(policy: NetworkPolicy | null | undefined): string {
-  return policy ? `limited:${sandboxAllowedHosts(policy).join(",")}` : "";
+/**
+ * What the sandbox's egress gateway enforces for `policy`: the hosts it forwards (`allowedHosts`), or for a denylist
+ * the hosts it refuses (`blockedHosts`, and `allowedHosts` empty, so code that knows only allowlists blocks all).
+ */
+export type SandboxEgress = { allowedHosts: string[]; blockedHosts?: string[] };
+
+export function sandboxEgress(policy: NetworkPolicy): SandboxEgress {
+  return isDenylist(policy)
+    ? { allowedHosts: [], blockedHosts: [...policy.blockedHosts].sort() }
+    : { allowedHosts: sandboxAllowedHosts(policy) };
 }
 
-/** Throws the error `web_fetch` reports when `url` is not on an allowed host. */
+/** The key of a sandbox egress ("" for none): `limited:<allowed>` or `blocked:<blocked>`. */
+export function sandboxEgressKey(egress: SandboxEgress | null | undefined): string {
+  if (!egress) return "";
+  if (egress.blockedHosts && egress.blockedHosts.length > 0) return `blocked:${egress.blockedHosts.join(",")}`;
+  return `limited:${egress.allowedHosts.join(",")}`;
+}
+
+/** A stable key for the sandbox side of a policy: "" for unrestricted. VMs booted under one key are never reused under another. */
+export function sandboxNetworkKey(policy: NetworkPolicy | null | undefined): string {
+  return policy ? sandboxEgressKey(sandboxEgress(policy)) : "";
+}
+
+/** True when `host` may be reached under `policy`: on the allowlist, or (a denylist) not on the blocked hosts. */
+export function hostAllowed(host: string, policy: NetworkPolicy): boolean {
+  if (isDenylist(policy)) {
+    const h = host.trim().toLowerCase().replace(/\.$/, "");
+    return h.length > 0 && !policy.blockedHosts.includes(h);
+  }
+  return hostMatches(host, policy.allowedHosts);
+}
+
+/** Throws the error `web_fetch` reports when `url` is not on an allowed host (or is on a blocked one). */
 export function assertUrlHostAllowed(url: string | URL, policy: NetworkPolicy): void {
   const parsed = typeof url === "string" ? new URL(url) : url;
-  if (!hostMatches(parsed.hostname, policy.allowedHosts)) {
+  if (!hostAllowed(parsed.hostname, policy)) {
     throw new ApiError(
       403,
       "url_not_allowed",
-      `${parsed.hostname} is not in this agent's allowed hosts (network.allowedHosts)`,
+      isDenylist(policy)
+        ? `${parsed.hostname} is in this agent's blocked hosts (network.blockedHosts)`
+        : `${parsed.hostname} is not in this agent's allowed hosts (network.allowedHosts)`,
     );
   }
 }
@@ -162,8 +249,13 @@ export function assertUrlHostAllowed(url: string | URL, policy: NetworkPolicy): 
 export function urlHostAllowed(url: unknown, policy: NetworkPolicy): boolean {
   if (typeof url !== "string") return false;
   try {
-    return hostMatches(new URL(url).hostname, policy.allowedHosts);
+    return hostAllowed(new URL(url).hostname, policy);
   } catch {
     return false;
   }
+}
+
+/** True when `policy` lets no host through (an allowlist with no host): nothing need be fetched or searched. */
+export function allowsNoHost(policy: NetworkPolicy): boolean {
+  return !isDenylist(policy) && policy.allowedHosts.length === 0;
 }

@@ -19,7 +19,7 @@
  * falls back to the bare image: it waits for a pending environment and fails on a failed one.
  */
 import { ApiError } from "../types.ts";
-import { sandboxNetworkKey, type NetworkPolicy } from "./network-policy.ts";
+import { isDenylist, sandboxNetworkKey, type NetworkPolicy } from "./network-policy.ts";
 
 export const PACKAGE_KINDS = ["pip", "npm", "cargo", "go", "gem"] as const;
 export type PackageKind = (typeof PACKAGE_KINDS)[number];
@@ -254,7 +254,8 @@ export function systemPackages(env: SandboxEnvironment | null | undefined): stri
  * Agents requires `allow_package_managers`: the install runs under the agent's own network policy.
  */
 export function assertEnvironmentNetwork(env: SandboxEnvironment | null | undefined, network: NetworkPolicy | null | undefined, field = "sandbox.packages"): void {
-  if (network && installsPackages(env) && !network.packageManagers) {
+  // A denylist reaches every host but its blocked ones, the registries included (unless it blocks them).
+  if (network && !isDenylist(network) && installsPackages(env) && !network.packageManagers) {
     throw invalid(`\`${field}\` under a limited network needs \`network.packageManagers: true\`: the install reaches only the package-manager hosts`);
   }
 }

@@ -126,7 +126,7 @@ export async function assertAgentPolicySupported(
   if (want.webTools) await assertWebToolsSupported(stub);
   if (!want.network && !want.workspace && !want.sandbox && !want.instanceType) return;
   const support = await stub.sandboxPolicySupport().catch(() => null);
-  if (support && support.version >= requiredSandboxPolicyVersion(want.workspace, want.sandbox, want.instanceType)) return;
+  if (support && support.version >= requiredSandboxPolicyVersion(want.workspace, want.sandbox, want.instanceType, want.network)) return;
   throw new ApiError(
     503,
     "sandbox_policy_unconfirmed",
