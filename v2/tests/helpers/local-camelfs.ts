@@ -1,7 +1,90 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createServer, type Server, type ServerResponse } from "node:http";
-import { readdirSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+
+/** How long any one teardown step may take before it is reported as stuck and the next one runs. */
+const TEARDOWN_STEP_MS = 30_000;
+
+/** `p`, or a named failure once `ms` pass: a stuck step fails instead of hanging the test file. */
+async function within<T>(p: Promise<T>, what: string, ms = TEARDOWN_STEP_MS): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what}: not done within ${ms} ms`)), ms);
+  });
+  try {
+    return await Promise.race([p, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Runs every teardown step in order, each bounded, even when an earlier one fails or stalls, and reports their errors
+ * together. A test file's `after` hook used to stop at the first step that threw or never settled (the Worker's
+ * dispose, the daemons' stop, the temp dir's removal), which left daemons, servers or pipes open and the test file's
+ * process alive until CI cancelled the shard.
+ */
+export async function teardownAll(steps: Array<[string, () => unknown]>): Promise<void> {
+  const errors: unknown[] = [];
+  for (const [what, step] of steps) {
+    try {
+      await within(Promise.resolve().then(step), `teardown: ${what}`);
+    } catch (err) {
+      errors.push(err);
+    }
+  }
+  if (errors.length) throw new AggregateError(errors, `teardown failed: ${errors.map(String).join("; ")}`);
+}
+
+/** Every process descended from `pid` (children before their parents' siblings), read from /proc. */
+function descendants(pid: number): number[] {
+  const children = new Map<number, number[]>();
+  let entries: string[] = [];
+  try { entries = readdirSync("/proc"); } catch { return []; }
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    let stat: string;
+    try { stat = readFileSync(`/proc/${name}/stat`, "utf8"); } catch { continue; }
+    // "pid (comm) state ppid ...": comm may contain spaces and parentheses.
+    const ppid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+    if (!Number.isInteger(ppid)) continue;
+    const list = children.get(ppid) ?? [];
+    list.push(Number(name));
+    children.set(ppid, list);
+  }
+  const out: number[] = [];
+  const walk = (p: number) => {
+    for (const c of children.get(p) ?? []) { walk(c); out.push(c); }
+  };
+  walk(pid);
+  return out;
+}
+
+/**
+ * Aborts the FUSE connections of mounts under `dir` (root only: /sys/fs/fuse/connections/N/abort is root's). A
+ * request a killed daemon read but never answered leaves its caller in uninterruptible sleep, unkillable by PID; the
+ * abort fails the request and lets it die. Without root the stuck process stays, but no handle of ours waits on it.
+ */
+function abortFuseConnections(dir: string): void {
+  if (process.getuid?.() !== 0) return;
+  let mountinfo = "";
+  try { mountinfo = readFileSync("/proc/self/mountinfo", "utf8"); } catch { return; }
+  for (const line of mountinfo.split("\n")) {
+    // "id parent major:minor root mountpoint options ... - fstype source superoptions"
+    const fields = line.split(" ");
+    const sep = fields.indexOf("-");
+    if (sep < 0 || !fields[sep + 1]?.startsWith("fuse")) continue;
+    const mountPoint = fields[4]?.replace(/\\040/g, " ");
+    if (!mountPoint?.startsWith(`${dir}/`)) continue;
+    const minor = fields[2]?.split(":")[1];
+    try { writeFileSync(`/sys/fs/fuse/connections/${minor}/abort`, "1"); } catch { /* already gone */ }
+  }
+}
+
+function killPid(pid: number): void {
+  try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+}
 
 interface LocalDaemon {
   vmId: string;
@@ -36,8 +119,11 @@ async function listen(server: Server): Promise<number> {
 }
 
 async function closeServer(server: Server): Promise<void> {
-  server.closeIdleConnections();
-  await new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
+  if (!server.listening) return;
+  const closed = new Promise<void>((resolve, reject) => server.close((err) => err ? reject(err) : resolve()));
+  // A request still in flight (a daemon call the Worker gave up on) would hold close() open for good.
+  server.closeAllConnections();
+  await closed;
 }
 
 async function sendResponse(res: ServerResponse, response: Response): Promise<void> {
@@ -46,13 +132,33 @@ async function sendResponse(res: ServerResponse, response: Response): Promise<vo
   res.end(body);
 }
 
+/**
+ * Stops a daemon and everything it started, by PID, and closes its stderr pipe. The daemon's own exit is not enough:
+ * a tenant shell or a child it was forking runs in its own process group, can outlive it (blocked in the daemon's
+ * FUSE mount, holding /dev/fuse open so the mount never aborts) and keeps the inherited stderr pipe open, which kept
+ * the test file's process alive.
+ */
 async function stopProcess(process: ChildProcess, force: boolean): Promise<void> {
-  if (!process.pid || process.exitCode !== null || process.signalCode !== null) return;
-  await new Promise<void>((resolve) => {
-    const timeout = setTimeout(() => process.kill("SIGKILL"), 3_000);
-    process.once("exit", () => { clearTimeout(timeout); resolve(); });
-    process.kill(force ? "SIGKILL" : "SIGTERM");
-  });
+  const pid = process.pid;
+  const running = () => process.exitCode === null && process.signalCode === null;
+  try {
+    if (pid && running()) {
+      const exited = new Promise<void>((resolve) => process.once("exit", () => resolve()));
+      // Its descendants first, while they are still linked to it.
+      for (const child of descendants(pid)) killPid(child);
+      if (!force) {
+        process.kill("SIGTERM");
+        await within(exited, "daemon exit after SIGTERM", 3_000).catch(() => {});
+      }
+      if (running()) {
+        for (const child of descendants(pid)) killPid(child);
+        killPid(pid);
+        await within(exited, `daemon ${pid} exit after SIGKILL`, 10_000);
+      }
+    }
+  } finally {
+    process.stderr?.destroy();
+  }
 }
 
 /** Each daemon has a fixed VM identity in its own egress proxy, like internalhost in production. */
@@ -149,8 +255,15 @@ export async function startLocalCamelfsHarness(options: HarnessOptions): Promise
     return daemon;
   }
 
+  // Daemon calls in flight. A call the Worker gave up on is cancelled, and close() cancels the rest: an unanswered
+  // call's socket would otherwise keep the test file's process alive (a stuck child of a killed daemon can hold the
+  // daemon's end open).
+  const inflight = new Set<AbortController>();
   const control = createServer(async (req, res) => {
     if (closing) { res.writeHead(503); res.end(); return; }
+    const upstream = new AbortController();
+    inflight.add(upstream);
+    res.once("close", () => { if (!res.writableEnded) upstream.abort(); });
     try {
       const vmHeader = req.headers["x-camel-vm-id"];
       const vmId = typeof vmHeader === "string" ? vmHeader : "__health_probe__";
@@ -168,10 +281,13 @@ export async function startLocalCamelfsHarness(options: HarnessOptions): Promise
         method: req.method,
         headers,
         body: bytes.length ? new Uint8Array(bytes) : undefined,
+        signal: upstream.signal,
       });
       await sendResponse(res, response);
     } catch {
-      res.writeHead(502); res.end("test control proxy failed");
+      if (!res.headersSent && !res.destroyed) { res.writeHead(502); res.end("test control proxy failed"); }
+    } finally {
+      inflight.delete(upstream);
     }
   });
   const controlPort = await listen(control);
@@ -185,26 +301,38 @@ export async function startLocalCamelfsHarness(options: HarnessOptions): Promise
         await daemons.get(vmId);
       }
     },
+    /** Stops every daemon, closes every server and unmounts what the daemons left, each step bounded; never stops early. */
     async close() {
       closing = true;
-      for (const pending of daemons.values()) {
-        const daemon = await pending.catch(() => undefined);
-        if (!daemon) continue;
-        await stopProcess(daemon.process, false);
-        await closeServer(daemon.proxy);
+      for (const call of inflight) call.abort();
+      const steps: Array<[string, () => unknown]> = [];
+      for (const [vmId, pending] of daemons) {
+        steps.push([`stop the daemon for ${vmId}`, async () => {
+          const daemon = await within(pending, `start of the daemon for ${vmId}`).catch(() => undefined);
+          if (!daemon) return;
+          try {
+            await stopProcess(daemon.process, false);
+          } finally {
+            await closeServer(daemon.proxy);
+          }
+        }]);
       }
-      await closeServer(control);
-      // A forced restart leaves dead FUSE mounts. Unmount only this harness's paths.
-      for (const dataDir of dataDirs) {
-        let vmDirs: string[] = [];
-        try { vmDirs = readdirSync(dataDir); } catch { continue; }
-        for (const vmDir of vmDirs) {
-          for (const path of ["workspace", "state/lower", "state/ovstate"]) {
-            try { execFileSync("fusermount3", ["-uz", join(dataDir, vmDir, path)], { stdio: "ignore" }); }
-            catch { /* already unmounted, or not a FUSE mount */ }
+      steps.push(["close the control server", () => closeServer(control)]);
+      // A forced restart or a killed daemon leaves dead FUSE mounts. Unmount only this harness's paths.
+      steps.push(["abort the daemons' FUSE connections", () => abortFuseConnections(options.dataDir)]);
+      steps.push(["unmount the daemons' FUSE mounts", () => {
+        for (const dataDir of dataDirs) {
+          let vmDirs: string[] = [];
+          try { vmDirs = readdirSync(dataDir); } catch { continue; }
+          for (const vmDir of vmDirs) {
+            for (const path of ["workspace", "state/lower", "state/ovstate"]) {
+              try { execFileSync("fusermount3", ["-uz", join(dataDir, vmDir, path)], { stdio: "ignore", timeout: 10_000 }); }
+              catch { /* already unmounted, or not a FUSE mount */ }
+            }
           }
         }
-      }
+      }]);
+      await teardownAll(steps);
     },
   };
 }

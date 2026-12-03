@@ -129,7 +129,7 @@ test("a failing check is recorded with its code and sends one ops.canary_failed 
   assert.ok(!JSON.stringify(alert).includes("secretsecret"), "the key never reaches an alert");
 });
 
-test("without CANARY_TENANT_KEY the canary does nothing; without the ops tenant an alert is only logged", async () => {
+test("without CANARY_TENANT_KEY the canary does nothing; without the ops tenant an alert is logged and its loss is an error line", async () => {
   const w = worker();
   assert.deepEqual(await canary.runCanary(harness({ CANARY_TENANT_KEY: undefined }).env, w.call, ON_THE_HOUR), []);
   assert.equal(w.requests.length, 0);
@@ -144,6 +144,9 @@ test("without CANARY_TENANT_KEY the canary does nothing; without the ops tenant 
   }
   assert.deepEqual(sent, []);
   assert.deepEqual(JSON.parse(logged[0]!), { event: "ops_alert", eventType: "ops.canary_failed", eventId: "canary:x", tick: "x" });
+  assert.deepEqual(JSON.parse(logged[1]!), { event: "ops_alert_undelivered", eventType: "ops.canary_failed", eventId: "canary:x", reason: canary.OPS_ALERT_NOT_CONFIGURED });
+  assert.equal(canary.opsAlertDestination({ OPS_ABUSE_ALERT_TENANT_ID: "  " }), null, "blank is not configured");
+  assert.equal(canary.opsAlertDestination({ OPS_ABUSE_ALERT_TENANT_ID: " tnt_ops " }), "tnt_ops");
 });
 
 test("analytics alerts classify platform-key failures and page on spikes only", () => {

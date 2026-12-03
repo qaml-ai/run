@@ -3,6 +3,7 @@ import type { CamelfsLineageDO } from "./camelfs/lineage-do.ts";
 import { decodeVmLineage, type WriteDurabilityMode } from "./camelfs/objects.ts";
 import { ApiError, type Env, type RpcStub } from "./types.ts";
 import type { NetworkPolicy } from "./lib/network-policy.ts";
+import type { EgressSecretBinding } from "./lib/egress-secrets.ts";
 import { isRestricted, workspaceAccessKey, type WorkspaceAccess } from "./lib/workspace-access.ts";
 import { vmSizesSupported, type VmSize } from "./lib/vm-size.ts";
 
@@ -596,8 +597,10 @@ export class CamelFsClient {
     environment?: { envKey: string; snapshotId: string };
     /** The VM's instance type (lib/vm-size.ts); absent: the deployment's default. Only Cloudflare Containers apply one. */
     size?: VmSize;
+    /** Vault environment variables, substituted by the egress gateway (`lib/egress-secrets.ts`): native Cloudflare only. */
+    egressSecrets?: EgressSecretBinding[];
   }): Promise<CamelFsVmInfo> {
-    if (req.network) this.assertCanLimitNetwork();
+    if (req.network || req.egressSecrets?.length) this.assertCanLimitNetwork();
     if (req.size && (!this.nativeCloudflare || !vmSizesSupported(this.env))) {
       throw new ApiError(501, "instance_type_unsupported", "This camelfs backend cannot start a VM at a chosen instance type (it needs Cloudflare Containers with CAMELFS_VM_SIZES=on)");
     }

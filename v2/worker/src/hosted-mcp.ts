@@ -2234,10 +2234,13 @@ function createTenantMcpServer(
       approved: optional(Schema.Boolean).annotate({ description: "Approve (true) or decline (false). Required for approval inputs; defaults to true for questions." }),
       answer: optional(Schema.Unknown).annotate({ description: "Answer value for question or form inputs" }),
       value: optional(Schema.Unknown).annotate({ description: "Alias for approved/answer (v1 compatibility: boolean approves/declines, 'decline' declines, else sets answer)" }),
+      message: optional(text.check(Schema.isMaxLength(4000))).annotate({
+        description: "Reason for a decline (with approved: false); the agent's model sees it with the denial",
+      }),
       wait: optional(Schema.Boolean).annotate({ description: "Wait for the resumed run to settle (default true)" }),
     },
     { ...destructiveAnn, openWorldHint: true },
-    async ({ agent, inputId, id, approved, answer, value, wait }) => {
+    async ({ agent, inputId, id, approved, answer, value, message, wait }) => {
       const resolvedInputId = (inputId ?? id)?.trim();
       if (!resolvedInputId) {
         throw new ApiError(400, "invalid_request", "Provide `inputId` (or `id`)");
@@ -2256,7 +2259,7 @@ function createTenantMcpServer(
       const { entry, stub } = await resolveAgentOrThrow(agent);
       const run = await stub.respondToInput(
         resolvedInputId,
-        { approved: resolvedApproved, answer: resolvedAnswer, wait: wait !== false },
+        { approved: resolvedApproved, answer: resolvedAnswer, wait: wait !== false, ...(message !== undefined ? { message } : {}) },
         true,
       );
       return summarizeRun({ id: entry.id, key: entry.key }, run);

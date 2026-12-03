@@ -358,11 +358,12 @@ Standard error envelope:
   starter credit's model while the account has only starter credit, else the platform default. `accountDefaultModel`
   is the account default as set (`null` when none), `platformDefaultModel` the platform's.
 - `GET /v2/settings` (scope `tenant:read`) / `PATCH /v2/settings` (full access): account settings, OAuth refused as on
-  `/v2/me`. Today one: the account default model (V2-L15).
+  `/v2/me`. Today: the account default model (V2-L15) and Get started's state (V2-L20).
   ```json
   { "defaultModel": "anthropic/claude-sonnet-5-5", "platformDefaultModel": "azure/gpt-6-luna",
     "effectiveDefaultModel": "anthropic/claude-sonnet-5-5", "defaultModelAvailable": true,
-    "agents": { "followDefault": 12, "ownModel": 430, "ownModelInKeySet": 3 } }
+    "agents": { "followDefault": 12, "ownModel": 430, "ownModelInKeySet": 3 },
+    "setup": "done", "firstApiKeyRunAt": 1796310245000 }
   ```
   `defaultModel: null` follows the platform default, or, while the account has only starter credit, the model that
   credit pays for (`starterCreditModel` is set then). `agents` counts every agent of the account: those that follow
@@ -378,7 +379,27 @@ Standard error envelope:
   its provider) is `defaultModelUnavailableReason: "starter_credit_only"`; `PATCH` still accepts it.
   The default applies to agents that follow it and to `POST /v2/runs` and `POST /v2/runs/text` without a `model`; not
   to `/v2/decisions`, which keeps its own default.
-- `POST /v2/tokens` / `GET /v2/tokens` / `DELETE /v2/tokens/:id`
+
+  Get started (V2-L20). `setup` is `"skipped"` or `"done"` once the account skipped or finished Get started, and
+  `null` before that or once cleared. `PATCH` takes `{ "setup": "skipped" | "done" | null }` (with or without
+  `defaultModel`) and keeps it on the account, so every browser and device sees it; anything else is
+  `400 invalid_request`. The response carries the stored `setup`: a `PATCH` saved it only if that equals what it sent
+  (a Worker rolled back to an older release answers 200 and drops the field). `firstApiKeyRunAt` (ms) is when the
+  account first started a run with an API key or an agent token, `null` when it hasn't since this field was added:
+  runs before that aren't counted, so an account made before it reads `null` until its next such run (keep inferring
+  from its agents there). It is set once and never changes. It marks the request, not the run's outcome: a run that
+  then fails (no credit, a provider error, a `PUT` refused by the daily run quota) still sets it.
+  What counts is a run the request starts and takes a run slot for: `POST /v2/agents/:idOrKey/runs`,
+  `PUT /v2/agents/:key` with a `prompt`, the Claude Managed Agents API, the OpenAI Agents API and Hosted MCP, called
+  with an API key or, where the route takes one, an agent token. What doesn't: the console's own sign-in keys (named
+  `console-session` and `scan-login-session`, and on a self-serve account made before 2026-12-02 the `default` key
+  made with the account), OAuth (MCP clients), the admin key, `whileRunning: "steer"`, `POST /v2/runs` and
+  `/v2/runs/text`, `/v2/decisions`, voice calls, and runs an agent starts on its own (channels, schedules, triggers,
+  workflows, sub-agents). While the account's runtime is still updating after a deploy, both fields are absent
+  (unknown, not `null`), and a `PATCH` with `setup` answers `503 settings_unavailable` and stores nothing. Each `GET`
+  also counts the account's agents and checks its default model, so it isn't meant for tight polling.
+- `POST /v2/tokens` / `GET /v2/tokens` / `DELETE /v2/tokens/:id`. A new key can't be named `console-session` or
+  `scan-login-session` (`400 invalid_request`): those name the console's own sign-in keys.
 - `PUT /v2/providers/:provider`: `{ apiKey, baseUrl?: string }`. Provider secrets are sealed with AES-GCM using `VAULT_SECRET` and stored in TenantDO SQLite.
   - `PUT /v2/providers/exa` / `brave` / `parallel` (or `/v2/key-scopes/:scope/providers/...`): the account's own key
     (or `headers`, and an optional https `baseUrl` of its own) for that `web_search` provider. A search on it uses
@@ -683,7 +704,8 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
 - `POST /v2/moderations/images`: raw `image/jpeg` or `image/png` body (up to 5 MiB). Wraps OpenAI `omni-moderation-latest` fail-closed and returns `{ id, model, flagged, categories, category_scores, category_applied_input_types }`.
 - Agent builtins for images: `images` suite provides `render_image` (`{ svg, files?: Record<string, repoPath>, path }`, auto-converting WebP/GIF repo inputs and showing the rendered PNG back to the model); `files` suite provides `view_image` (`{ path, at? }`) for inspecting PNG, JPEG, GIF, or WebP files in the agent repository.
 - Agent skills & builtins: attaching `skills: ["camel-bots/*", ...]` (exact slugs, prefix globs, or `"*"`) on an agent or definition resolves matching tenant skills once per turn (plus optional repo-local `.agents/skills/*/SKILL.md` when `files` is enabled), appends a compact deterministically sorted `<skills>` index to system instructions for prompt-cache stability, and automatically enables the `read_skill` (`{ name, file?, start_line?, end_line? }`) and `search_skills` (`{ query, skill?, max_results? }`) tools (also selectable via `builtins: ["skills"]`).
-- `POST /v2/webhooks` / `GET /v2/webhooks` / `DELETE /v2/webhooks/:id` (HMAC-SHA256 `X-CamelRun-Signature` via Cloudflare Queue). An endpoint's `events` lists the types it gets; none (the default, or `null`, or `[]`) is `["*"]`, every type except opt-in ones.
+- `POST /v2/webhooks` / `GET /v2/webhooks` / `PATCH /v2/webhooks/:id` / `DELETE /v2/webhooks/:id` /
+  `POST /v2/webhooks/:id/test` (HMAC-SHA256 `X-CamelRun-Signature` via Cloudflare Queue). An endpoint's `events` lists the types it gets; none (the default, or `null`, or `[]`) is `["*"]`, every type except opt-in ones.
   - `events` must be an array of event type strings, none blank, kept as sent (V2-L20). Anything else is
     `400 invalid_request` and nothing is created. Webhooks created before this check can hold a string or an array
     with other entries: delivery reads a string as the one type it names, keeps an array's non-blank strings, and
@@ -697,6 +719,27 @@ refresh fails). With no known price the run fails with `400 model_price_unknown`
     10 seconds), `redirect` (redirects are not followed), `invalid_webhook_url` (the URL was refused) or `network`. A
     non-2xx that is not retried (a 4xx other than 429) now shows here too. Only the latest attempt is kept: every
     failure is recorded, and a webhook that keeps working has its success recorded at most once a minute.
+  - `PATCH /v2/webhooks/:id` (V2-L19) takes `{ url?, events?, enabled? }`, at least one; a field left out is
+    unchanged. `url` and `events` are checked as on create (`400 invalid_webhook_url`, `400 invalid_request`) and
+    `enabled` is a boolean. `secret` is refused (`400 invalid_request`): for a new secret, delete the webhook and add it
+    again. Returns the webhook as `GET /v2/webhooks` lists it. `404 not_found` for an unknown id.
+    - `enabled: false` pauses the webhook. Every delivery attempt checks it, so from then on it gets no events,
+      retries of earlier events included, and an event that skipped it is not sent to it later. `enabled: true`
+      resumes it, and an event still waiting to be sent or being retried at that moment can then reach it.
+    - A different `url` resets `lastDelivery`, `lastSuccessAt` and `consecutiveFailures` to `null`, `null` and `0`:
+      they described the old URL, and a delivery to the old URL still in flight is not recorded (for up to a day
+      after a deploy, one sent by an agent still on older code can be). Retries of earlier events go to the new URL.
+      The secret stays the same. `events` and `enabled` leave the delivery status alone.
+    - `503 webhook_update_unavailable`, with nothing changed, while the account's runtime is still updating after a
+      deploy (up to a day).
+  - `POST /v2/webhooks/:id/test` (V2-L19) sends one `webhook.test` event to that webhook only, paused or not and
+    whatever its `events`: the same envelope, headers and signature as other events, a new `id`, and
+    `data: { webhookId }`. One attempt with no retry, the same URL checks, 10-second limit and no redirects. Returns
+    `200 { delivery }`, `delivery` in the `lastDelivery` shape with `attempt: 1`, whether the endpoint accepted it or
+    not: a failed delivery is `ok: false` with its `status` and `error`, not an API error. The result also becomes the
+    webhook's `lastDelivery` (a failure adds to `consecutiveFailures`, a success resets it); recording it is best
+    effort and never changes the answer. No other event has the type `webhook.test`, so `*` never gets it.
+    `404 not_found`; `503 webhook_test_unavailable` while the account's runtime is still updating after a deploy.
   - `usage.recorded` (for a run with an `actor`, from the agent's durable outbox: signed, retried on any non-2xx without a cap) comes once per model response: `agentId`, `runId`, `actor`, `context`, `model`, `kind` (`response` or `compaction`), `input`, `output`, `cacheRead`, `cost: { usd, source: "catalog" }`. It never includes a web search's or browser call's cost.
   - `usage.tool_recorded` (opt-in: only an endpoint whose `events` names it gets it; `*` does not) comes once per answered web search, per browser tool call of a run with an `actor`, and once per interactive browser session opened by a run with an `actor` (its browser time, billed when it closes, wherever it closes), from the same outbox and signing. It is retried on 5xx, 429 and transport failures without a cap; any other 4xx is final (logged, not retried). `data`:
     - `kind: "search"`: `agentId`, `runId`, `actor`, `context`, `keyScope?`, `model` (`web_search:<provider>`), `provider` (the one that answered), `fallbackFrom?` (`[{ provider, code }]`: what failed first when a listed fallback answered), `searches: 1`, `billingMode` (`platform`; `byok` when the tenant's own search key answered, at `costUsd: 0`), `costUsd`, `callId`, `cost: { usd: costUsd, source: "catalog" }`. A search that failed on every provider is no event.
@@ -756,26 +799,67 @@ Telegram, Slack (one workspace, your own app), email (Cloudflare Email Service) 
 - The channel object: `{ id, kind, name, definition, createdAt, webhookUrl, adapter?, scope?, keyTemplate?, access?,
   limits?, settings?, account?, status?: "active" | "pending_credentials" | "disabled", statusReason?, credentials?
   (masked: "1234:…abcd", "xoxb-…abcd"), installUrl? (Slack manifest link), address? (email), outboundUrl,
-  webhookSettings?, legacy?, deprecation? }`. Create (and the `PATCH` that activates a Slack channel) also returns
-  `pairUrl` (Telegram `https://t.me/<bot>?start=<code>`, email `mailto:`; Slack has none), `pairingCode` and
+  webhookSettings?, hasSecret?, legacy?, deprecation? }`. Create (and the `PATCH` that activates a Slack channel) also
+  returns `pairUrl` (Telegram `https://t.me/<bot>?start=<code>`, email `mailto:`; Slack has none), `pairingCode` and
   `pairingExpiresAt` unless access is `anyone`.
-- `GET /v2/channels` -> `{ channels }`. `GET /v2/channels/:id` -> the channel plus `summary: { owner, paired, pairing,
-  conversations, uncertain, failed, pending }`. `uncertain` and `failed` count the last 14 days, as the event log.
+  - `hasSecret` (http channels and the legacy kinds, whose own secret verifies their inbound requests): whether the
+    channel has a signing secret, so a request must be signed with it or carry a tenant bearer. Never the secret.
+    Absent on Telegram, Slack and email channels, and from a TenantDO still on older code (up to a day after a
+    deploy): unknown there, not `false`.
+- `GET /v2/channels` -> `{ channels, emailDomain }`. `emailDomain`: the domain a new email channel's address is on
+  (`agent-…@<emailDomain>`, or `settings.address` without a domain), or `null` when this deployment can't make email
+  channels (no `CHANNEL_EMAIL_DOMAIN`, `CHANNEL_EMAIL` or `CHANNEL_DO`: create would answer `503`). Absent from an
+  older Worker: unknown.
+- `GET /v2/channels/:id` -> the channel plus `summary: { owner, ownerName?, paired, pairing, conversations, uncertain,
+  failed, pending }`. `uncertain` and `failed` count the last 14 days, as the event log. `ownerName`: the paired
+  owner's display name, as the platform gave it at pairing (Telegram `@username`, else first and last name; Slack
+  display name, else real name; email the From name). Absent when unknown: an owner set with `PATCH`, a pairing from
+  before this field, a platform that gave no name, or an older ChannelDO. It is dropped when the owner changes.
 - `PATCH /v2/channels/:id`: `name`, `definition`, `agentConfig`, `credentials` (re-checked; Telegram's webhook is
-  registered again), `scope`, `keyTemplate`, `access`, `limits`, `settings.fromName`, `status: "active" | "disabled"`.
-  `kind`, `outboundUrl`, `secret`, `webhookSettings` and an email `address` can't change.
+  registered again), `scope`, `keyTemplate`, `access`, `limits`, `settings.fromName`, `status: "active" | "disabled"`,
+  and `secret` on http channels. `kind`, `outboundUrl`, `webhookSettings`, an email `address`, and `secret` on other
+  kinds can't change.
   - An `http` channel can't be turned off yet: `status: "disabled"` is `400 invalid_request` (V2-L20); delete the
     channel, or stop sending to its URL. Before this release it was stored but never checked, so an `http` channel that
     shows `disabled` still takes requests. `status: "active"` sets it back to `active` and clears `statusReason`.
+  - `secret` (http channels, adapter or legacy): a new signing secret, with create's rules (a non-empty string;
+    `whsec_` keys decode as on create). A channel without one may get one. `null` or `""` is `400 invalid_request`: a
+    secret can't be removed, make a new channel. The old secret stops working when the `PATCH` returns; there is no
+    grace period (the usual reason to replace a secret is that it leaked, and the sender is your own server, which
+    can switch at once). Requests with a tenant bearer keep working throughout. Replies to an `outboundUrl` for runs
+    accepted before the change are still signed with the old secret, retries included. `503
+    channel_secret_unavailable` while the account's TenantDO is on older code (up to a day after a deploy); nothing
+    is changed then. A `PATCH` that fails later with a `5xx` may already have stored the new secret: send it again.
+    The response has `hasSecret: true`, never the secret.
 - `DELETE /v2/channels/:id` -> `{ deleted, disconnected?, disconnectError? }` (Telegram's webhook is deleted; the email
   address is released).
 - `POST /v2/channels/:id/pair` -> `201 { code, expiresAt, pairUrl }`: a new single-use code for 24 hours. The first
   sender to send `/start <code>` (Telegram) or `pair <code>` (a Slack DM, an email subject from a verified sender)
   becomes `access.owner`.
-- `GET /v2/channels/:id/events?limit=&before=` -> `{ events: [{ id, at, type, eventId, conversation, outcome, detail
-  }], undelivered: [{ id, conversation, runId, state: "uncertain" | "failed", attempts, error, createdAt }] }`. 14
-  days, never message bodies. Older rows are never returned, even before the channel's daily cleanup deletes them
-  (V2-L20). Each channel runs that cleanup while it holds anything to expire, and a write that logs a row arms it.
+- `GET /v2/channels/:id/events?limit=&before=` -> `{ events: [{ id, at, type, eventId, conversation, outcome, detail,
+  sender?, place?, thread?, changed? }], undelivered: [{ id, conversation, runId, state: "uncertain" | "failed",
+  attempts, error, createdAt }] }`. 14 days, never message bodies. Older rows are never returned, even before the
+  channel's daily cleanup deletes them (V2-L20). Each channel runs that cleanup while it holds anything to expire, and
+  a write that logs a row arms it.
+  - `sender?: { id, name? }` on the rows about an inbound event (`received`, `duplicate`, `dropped`, `context_note`,
+    `access_denied`, `rate_limited`, `run_started`, a turn's `failed` and `retry`, pairing, button and answer rows): the
+    platform's sender id (Telegram user id, Slack user id, email address) and one display name (Telegram `@username`,
+    else first and last name; Slack display name, else real name; email the From name). `place?`: the Slack channel's
+    name (no `#`; not for DMs) or the Telegram group's title; never for email. `thread?`: the Slack thread ts (a
+    mention's own ts when it opens the thread) or the Telegram topic id, the value the `thread` scope keys agents by.
+    HTTP channels' rows have none of the three.
+  - Slack events carry only ids. Names come from `users.info` and `conversations.info` after the request is
+    acknowledged, cached for a day per id (failures too), and a failed or slow (over 2 s) lookup only leaves the name
+    out. So an event's `received` row can lack a name its later rows have: take `sender.name` and `place` from any
+    row with the same `eventId` that has them. `conversations.info` needs the `channels:read` and `groups:read` scopes,
+    in the manifest link from this change on; an app made from an older manifest gets `missing_scope`, and its rows
+    have no `place` until the owner adds both scopes and reinstalls the app (then within a day).
+  - `changed?: string[]` on `config` rows: the names of the settings the change touched, never their values, from
+    `name`, `definition`, `agentConfig`, `scope` (with `keyTemplate`), `access.mode`, `access.allow`,
+    `access.approvers`, `access.owner`, `limits`, `settings`, `credentials`, `secret`, `status`. `[]` when it changed
+    nothing; the create's row has none. `detail` stays `status=<status>`.
+  - A missing field is unknown, not empty: rows from before this change, and rows from a ChannelDO still on older code
+    (up to a day after a deploy), have none.
 - `POST /v2/channels/:id/test` `{ text }` -> `{ agentKey, agentId, runId, status, reply, ms, costUsd }`: the channel's
   definition on a private test conversation; nothing is posted to the platform. `costUsd` is the run record's
   `usage.costUsd`, the figure the run is billed (as `GET /v2/agents/:agentId/runs/:runId` returns it): final when

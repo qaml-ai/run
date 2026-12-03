@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -431,7 +432,35 @@ var rootSystemEnv = []string{
 var (
 	aptNotFoundRE = regexp.MustCompile(`(?m)^E: (Unable to locate package .*|Package '[^']*' has no installation candidate|Version '[^']*' for '[^']*' was not found|Couldn't find any package by .*)$`)
 	aptErrorRE    = regexp.MustCompile(`(?m)^(E|Err|W): .*$`)
+	// aptFetchFailedRE: a download failed (a mirror error, a dropped connection, or a file whose hash did not match:
+	// apt checks every index and package against the signed Release). apt fails such a step before dpkg runs.
+	aptFetchFailedRE = regexp.MustCompile(`(?m)^E: (Failed to fetch .*|Some index files failed to download.*|Unable to fetch some archives.*)$`)
 )
+
+// aptFetchAttempts is how often an apt step whose download failed is run (each attempt fetches only what is missing
+// or failed); aptFetchRetryDelay the pause before the next.
+var (
+	aptFetchAttempts   = 3
+	aptFetchRetryDelay = 2 * time.Second
+)
+
+// runAptFetching runs an apt step that downloads, again when it failed only because a download did: on the
+// pilot (2026-12-03) one package or index in ~10 arrived through the limited-egress gateway with the right size and
+// the wrong bytes ("Hash Sum mismatch"), which apt rejects, and a second fetch of the same file was correct.
+func (b *envBuilder) runAptFetching(ctx context.Context, step string, argv ...string) (string, int, error) {
+	for attempt := 1; ; attempt++ {
+		out, code, err := b.runRoot(ctx, step, argv...)
+		if err == nil || ctx.Err() != nil || attempt >= aptFetchAttempts || !aptFetchFailedRE.MatchString(out) {
+			return out, code, err
+		}
+		fmt.Fprintf(b.log, "a download failed; running %s again (attempt %d of %d)\n", step, attempt+1, aptFetchAttempts)
+		select {
+		case <-ctx.Done():
+			return out, code, err
+		case <-time.After(aptFetchRetryDelay):
+		}
+	}
+}
 
 // aptMessage is apt's own error lines, clipped.
 func aptMessage(out string) string {
@@ -613,7 +642,7 @@ func (b *envBuilder) aptInstall(ctx context.Context, sys *envSystemSpec, want []
 	pids := pidSet()
 	opts := aptOptions(sp.AptDir)
 	// --error-on=any: a source that fails to download or verify fails the update (apt otherwise warns and goes on).
-	out, code, err := b.runRoot(ctx, "apt-get update", append(append([]string{aptGetPath}, opts...), "update", "-q", "--error-on=any")...)
+	out, code, err := b.runAptFetching(ctx, "apt-get update", append(append([]string{aptGetPath}, opts...), "update", "-q", "--error-on=any")...)
 	if err != nil {
 		killNew(pids)
 		if ctx.Err() != nil {
@@ -622,7 +651,7 @@ func (b *envBuilder) aptInstall(ctx context.Context, sys *envSystemSpec, want []
 		return nil, nil, code, envErr(errPackageInstallFailed, "apt-get update from %s failed: %s", debianMirror, aptMessage(out))
 	}
 	args := append(append([]string{aptGetPath}, opts...), "install", "-y", "-q", "--no-install-recommends", "--no-remove")
-	out, code, err = b.runRoot(ctx, "apt-get install "+strings.Join(want, " "), append(args, want...)...)
+	out, code, err = b.runAptFetching(ctx, "apt-get install "+strings.Join(want, " "), append(args, want...)...)
 	killed := killNew(pids)
 	if len(killed) > 0 {
 		fmt.Fprintf(b.log, "killed %d process(es) the install left running\n", len(killed))

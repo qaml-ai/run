@@ -26,11 +26,12 @@ Standard error envelope:
   starter credit's model while the account has only starter credit, else the platform default. `accountDefaultModel`
   is the account default as set (`null` when none), `platformDefaultModel` the platform's.
 - `GET /v2/settings` (scope `tenant:read`) / `PATCH /v2/settings` (full access): account settings, OAuth refused as on
-  `/v2/me`. Today one: the account default model (V2-L15).
+  `/v2/me`. Today: the account default model (V2-L15) and Get started's state (V2-L20).
   ```json
   { "defaultModel": "anthropic/claude-sonnet-5-5", "platformDefaultModel": "azure/gpt-6-luna",
     "effectiveDefaultModel": "anthropic/claude-sonnet-5-5", "defaultModelAvailable": true,
-    "agents": { "followDefault": 12, "ownModel": 430, "ownModelInKeySet": 3 } }
+    "agents": { "followDefault": 12, "ownModel": 430, "ownModelInKeySet": 3 },
+    "setup": "done", "firstApiKeyRunAt": 1796310245000 }
   ```
   `defaultModel: null` follows the platform default, or, while the account has only starter credit, the model that
   credit pays for (`starterCreditModel` is set then). `agents` counts every agent of the account: those that follow
@@ -46,7 +47,27 @@ Standard error envelope:
   its provider) is `defaultModelUnavailableReason: "starter_credit_only"`; `PATCH` still accepts it.
   The default applies to agents that follow it and to `POST /v2/runs` and `POST /v2/runs/text` without a `model`; not
   to `/v2/decisions`, which keeps its own default.
-- `POST /v2/tokens` / `GET /v2/tokens` / `DELETE /v2/tokens/:id`
+
+  Get started (V2-L20). `setup` is `"skipped"` or `"done"` once the account skipped or finished Get started, and
+  `null` before that or once cleared. `PATCH` takes `{ "setup": "skipped" | "done" | null }` (with or without
+  `defaultModel`) and keeps it on the account, so every browser and device sees it; anything else is
+  `400 invalid_request`. The response carries the stored `setup`: a `PATCH` saved it only if that equals what it sent
+  (a Worker rolled back to an older release answers 200 and drops the field). `firstApiKeyRunAt` (ms) is when the
+  account first started a run with an API key or an agent token, `null` when it hasn't since this field was added:
+  runs before that aren't counted, so an account made before it reads `null` until its next such run (keep inferring
+  from its agents there). It is set once and never changes. It marks the request, not the run's outcome: a run that
+  then fails (no credit, a provider error, a `PUT` refused by the daily run quota) still sets it.
+  What counts is a run the request starts and takes a run slot for: `POST /v2/agents/:idOrKey/runs`,
+  `PUT /v2/agents/:key` with a `prompt`, the Claude Managed Agents API, the OpenAI Agents API and Hosted MCP, called
+  with an API key or, where the route takes one, an agent token. What doesn't: the console's own sign-in keys (named
+  `console-session` and `scan-login-session`, and on a self-serve account made before 2026-12-02 the `default` key
+  made with the account), OAuth (MCP clients), the admin key, `whileRunning: "steer"`, `POST /v2/runs` and
+  `/v2/runs/text`, `/v2/decisions`, voice calls, and runs an agent starts on its own (channels, schedules, triggers,
+  workflows, sub-agents). While the account's runtime is still updating after a deploy, both fields are absent
+  (unknown, not `null`), and a `PATCH` with `setup` answers `503 settings_unavailable` and stores nothing. Each `GET`
+  also counts the account's agents and checks its default model, so it isn't meant for tight polling.
+- `POST /v2/tokens` / `GET /v2/tokens` / `DELETE /v2/tokens/:id`. A new key can't be named `console-session` or
+  `scan-login-session` (`400 invalid_request`): those name the console's own sign-in keys.
 - `PUT /v2/providers/:provider`: `{ apiKey, baseUrl?: string }`. Provider secrets are sealed with AES-GCM using `VAULT_SECRET` and stored in TenantDO SQLite.
   - `PUT /v2/providers/exa` / `brave` / `parallel` (or `/v2/key-scopes/:scope/providers/...`): the account's own key
     (or `headers`, and an optional https `baseUrl` of its own) for that `web_search` provider. A search on it uses
@@ -63,7 +84,7 @@ Standard error envelope:
     (`https://app.example.com`, no path); `headers` are added to requests to that origin only (and removed from any
     other request, so a redirect off the origin loses them); `apiKey` holds cookies as a `Cookie` header value
     (`a=1; b=2`), set as host-only httpOnly cookies. Sealed like every record; the model never sees the values.
-- `GET /v2/billing`: `{ balanceUsd, monthlyCapUsd, monthSpendUsd, starterCreditUsd, starterCreditModel, defaultModel, infraCreditUsd?, usage: [...], recent: [...], nextCursor?, monthlyCapControl? }`
+- `GET /v2/billing`: `{ balanceUsd, monthlyCapUsd, monthSpendUsd, starterCreditUsd, starterCreditModel, defaultModel, infraCreditUsd?, autoTopUp?, usage: [...], recent: [...], nextCursor?, monthlyCapControl? }`
   - `recent` is one page of the credit ledger, newest first in the order entries were recorded (V2-L18): `{ id,
     refId, amountUsd, kind, note, createdAt, agentId?, agentKey? }`, `kind` one of `usage`, `topup`, `purchase`,
     `grant`, `refund`. `?limit=` sets the page size (1–200, default 50). `nextCursor` is opaque: pass it back as
@@ -114,7 +135,60 @@ Standard error envelope:
     `503 usage_by_agent_unavailable`. Without `by` or `agent` the response is exactly as before.
 - `POST /v2/billing/credits` (admin/topup): `{ amountUsd, refId, note? }` -> `{ balanceUsd }`
 - `POST /v2/billing/checkout` (tenant authentication): `{ amountUsd }` -> `{ url }`. Buys $5–$1,000 in whole cents, plus a 5.5% fee rounded to cents. Redirect to Stripe's returned Checkout URL; only the paid webhook adds credit.
-- `POST /v2/billing/stripe/webhook` (Stripe signature authentication): receives paid Checkout/PaymentIntent events, refunds and lost disputes. Purchase credit is idempotent by PaymentIntent. See [v2 billing setup](../../docs/operations/billing.md#v2-credit-purchases) for secrets and event subscriptions.
+- The billing summary includes `autoTopUp` when the tenant's Durable Object has `STRIPE_AUTO_TOP_UP=on` or has an auto top-up row.
+  With the flag on and no row, reads return defaults with revision 0 and create no table or row.
+  The fields are `revision`, `enabled`, `thresholdUsd`, `amountUsd`, `card` (brand and last4, or null), `offReason`, `locked`,
+  `pending` (null, `charging` or `unconfirmed`), and `capReached`. The last field is true while enabled and this
+  month's spend is at or above a positive monthly cap. Read with a tenant key with `billing:read`.
+  `offReason` is null when charging is on, or when it is off with nothing to report. Otherwise it is `turned_off`, `declined`,
+  `authentication_required`, `expired_card`, `charge_failed`, `unconfirmed`, `card_removed`, `cap_removed`,
+  `refunded`, `disputed` or `suspended` (an operator or automatic suspension turned it off; an earlier reason is kept
+  when it was already off).
+- `GET /v2/billing/auto-top-up` returns that same state object. Any tenant API key can read it, regardless of scope.
+- `PATCH /v2/billing/auto-top-up` accepts `enabled?`, `thresholdUsd?`, `amountUsd?`, and `revision?` and returns the state.
+  To turn on from off, send `{"enabled":true,"revision":N}` with the revision you read. You may include settings in the same PATCH.
+  Settings, card and lock writes advance the revision. A missing or stale revision on turn-on returns `409 auto_top_up_changed`
+  with the message “Auto top-up changed since this page loaded. Reload it and try again.” Turning off requires no revision.
+  Use whole cents. The threshold is $1–$1,000 (default $5). The purchase is $5–$1,000 (default $20), at least the
+  threshold. Stripe adds the usual 5.5% purchase fee. Turning on from off can charge the card immediately.
+  Repeating turn-on or saving settings while on starts no charge. Each new usage ledger entry checks the balance.
+  An unsent charge uses the amount and card saved at send time. Manual suspension blocks new charges. A credit landing never starts a charge.
+  Any tenant API key, regardless of scope, may send `{"enabled":false}` alone.
+- `POST /v2/billing/auto-top-up/card` returns `{url}` for a separate Stripe card setup page.
+  `POST /v2/billing/auto-top-up/card/complete` accepts `{sessionId}` from the return URL. Only the latest page can
+  complete. Saving a card clears any card-failure reason and preserves the settings and enabled state. `DELETE /v2/billing/auto-top-up/card` removes the
+  saved card and turns charging off. Complete and delete return the state.
+- These routes require a tenant API key. Turning on, changing the threshold or amount, and all three card routes
+  require a caller that `TenantDO.canEnableCharges` accepts. It refuses every caller until the founder decides who
+  may enable charges. Keep `STRIPE_AUTO_TOP_UP` unset until that rule lands. Errors include `400 invalid_request`, `403 auto_top_up_forbidden`,
+  and `409` with `card_required`, `monthly_cap_required`, `charge_unconfirmed`, `auto_top_up_locked` or
+  `card_setup_mismatch` (also when auto top-up changed while the card page was opening, so a slow Stripe answer can't
+  replace a newer card page). Card setup returns `stripe_unavailable` for an unavailable Stripe configuration (503)
+  or an unexpected Stripe response (502). With the flag on, a tenant awaiting the new RPCs returns `503 auto_top_up_unavailable`.
+- With the Worker flag unset, only the GET and an exact `{"enabled":false}` PATCH are forwarded for a tenant key.
+  Failed authentication and all other auto top-up routes, including ops unlock, return the usual route 404.
+  A tenant object with the flag unset serves these two requests only if its row exists. A `{"enabled":false}` on an
+  account with no row returns the default state and creates nothing, whatever the flags say.
+  A dispute is recorded whatever the flags say: with no row it waits in the tenant object, invisible, and locks the
+  row when one is created. It still reconciles outstanding
+  attempts, records dispute locks and turns charging off for an automatic refund or cap removal. New charges stop as
+  each object updates, within 24 hours. Keep the dispute subscription while any account might be enrolled. After
+  the first enrollment, use the flag to stop charging and keep this release as the oldest supported code version.
+- `POST /v2/admin/ops/account/auto-top-up/unlock` accepts `{tenantId, reason, revision, attemptId?}` with admin authentication.
+  `revision` is the one you read; a different one returns `409 auto_top_up_changed`, so a replayed unlock can't clear
+  the lock of a newer dispute. It clears the dispute lock. After checking the charge in Stripe, ops can also clear the unconfirmed attempt by
+  supplying its exact `attemptId`. A missing or different ID preserves the attempt and its lookup. An open charge
+  stays pending. The audit records the operator, reason, previous lock and any cleared attempt ID. Unlock returns
+  the state and leaves charging off.
+- `POST /v2/billing/stripe/webhook` (Stripe signature authentication): receives paid Checkout/PaymentIntent events, refunds and disputes.
+  A purchase dispute opening locks the tenant if its object has the flag on or already has an auto top-up row.
+  If the object skips the lock or lacks the dispute method, the webhook returns 503 with the Worker flag on and acknowledges
+  delivery with it unset. An opening without a PaymentIntent is acknowledged.
+  A verified automatic refund or lost dispute turns charging off even before the original credit arrives. Stripe receives
+  `503 stripe_payment_pending` until the debit can be recorded. Automatic purchases accept both `dp_` and `du_` dispute IDs for debits.
+  Manual purchases require `dp_`.
+  Purchase credit is idempotent by PaymentIntent. An automatic payment's customer must match the saved or attempt customer,
+  otherwise the DO refuses the credit with `502 stripe_credit_conflict` and alerts ops. See [v2 billing setup](../../docs/operations/billing.md#v2-credit-purchases) for secrets and event subscriptions.
 - `PUT /v2/definitions/:slug` / `GET /v2/definitions` / `GET /v2/definitions/:slug` / `DELETE /v2/definitions/:slug`
   - MCP server and webhook tool `headers` are write-only, as on agents. Reads and the `PUT` echo return each header
     value as `***`, mask credential-looking URL parts (`?api_key=***`, userinfo) and secret-named fields.
@@ -129,6 +203,12 @@ Standard error envelope:
     from it: by `PUT /v2/agents/:key` with `definition`, by a channel (with the channel's `agentConfig` over them) and
     by the Hosted MCP `upsert_agent`. A field the request or channel sets wins, `null` and an empty list included. A
     `sandbox` where environments can't be built is `501 environment_unsupported`, as in the request.
+  - `If-None-Match: *` makes the `PUT` create-only (V2-L22). When the slug exists it is `412 definition_exists` and
+    nothing changes; otherwise the definition is saved and the answer is the same as a plain `PUT`'s. Two create-only
+    `PUT`s for one new slug get one `200` and one `412`. A deleted slug can be created again. Any other
+    `If-None-Match` value is `400 invalid_request` (there are no ETags). Without the header the `PUT` upserts, as
+    before. For up to a day after a deploy, an account whose data still runs older code answers a create-only `PUT`
+    with `503 create_only_unavailable` and saves nothing.
 
 ### Domain Skills (`/v2/skills`)
 Tenant-scoped progressive-disclosure skills stored in `TenantDO` SQLite. Slugs follow `^[a-z0-9][a-z0-9/_-]{0,127}$` (supports flat slugs like `sql-storage` and slash-namespaced slugs like `camel-bots/sql-storage`; no `..`, no leading/trailing `/`). Each skill is capped at 512 KiB total across `markdown` (`SKILL.md`) and up to 50 relative reference files in `files`.
@@ -184,6 +264,20 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   }
   ```
   Returns `{ id, key, agentToken, repoId, branch, model, effectiveModel, created: boolean }`.
+  - `If-None-Match: *` makes the `PUT` create-only (V2-L22). When an agent has that key (or that id) it is
+    `412 agent_exists` and nothing changes: not the agent's config, not its entry in `GET /v2/agents`, and no run
+    starts. Otherwise the agent is created and the answer is the same as a plain `PUT`'s (`201`, `created: true`).
+    Two create-only `PUT`s for one new key get one `201` and one `412`. A `412` on the retry of a request whose
+    answer was lost may be your own create: `GET` the key. A deleted agent's key can be created again once its
+    deletion has finished (`GET /v2/agents/:id/deletion` answers `deleted`); until then it is `412 agent_exists`.
+    Any other `If-None-Match` value is `400 invalid_request` (there are no ETags). Without the header the `PUT`
+    upserts, as before. For up to a day after a deploy, an account whose data still runs older code answers a
+    create-only `PUT` with `503 create_only_unavailable` and creates nothing.
+  - A create-only `PUT` that fails after it claimed the key (the config is refused, for example a definition's
+    invalid `network`, or the initial run cannot start) starts the new agent's deletion and frees the key before it
+    answers, so the same `PUT` can be retried once the cause is fixed (the retry makes an agent with a new id). A plain `PUT` keeps the half-made agent, and its retry completes it.
+    If the deletion cannot start, the key stays taken and a create-only retry gets `412`: `DELETE /v2/agents/:key` frees
+    it, or a `PUT` without the header completes the agent.
   - `model` names the agent's model. Without one (and without a definition that names one), or with
     `camelrun/default`, the agent stores `camelrun/default` and follows the account default (`PATCH /v2/settings`),
     then the platform default (V2-L15). `effectiveModel` is the concrete model it runs on now. A change of the default
@@ -259,7 +353,10 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     clipped; nothing is left half-installed. Its build is billed as any other environment build is. See
     `v2/docs/CAMELFS_SECURITY.md` for the root-at-build-time trade-off. The upsert starts the build
     (saving again retries a failed one, at most every 10 minutes) and answers `sandboxStatus`; `GET /v2/agents/:idOrKey` reports it too:
-    `{ envKey, state: pending | ready | failed, error?: { code, message, logTail }, snapshotBytes?, buildMs? }`. A
+    `{ envKey, state: pending | ready | failed, error?: { code, message, logTail }, snapshotBytes?, buildMs?, buildPhases? }`;
+    `buildPhases` has one entry per build stage that ended (`stage`: `single`, or `system` then `tenant`), in ms:
+    `queueMs`, `containerStartMs` (the build container's cold start), `installMs` (as the sandbox timed it),
+    `statusWaitMs` (until the builder saw it end), `snapshotMs`, `totalMs`. A
     command waits up to 10 minutes for a pending build and fails with `409 environment_failed` (with the install log's
     tail) on a failed one, or `503 environment_pending` after the wait: it never runs on the bare image. A VM is never
     reused under another environment. A backend without container snapshots (a local daemon override) refuses it
@@ -359,7 +456,7 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     `input_required` and releases its concurrency slot. Answer with `POST /v2/agents/:idOrKey/inputs/:inputId`
     `{ answer }`, where `answer` is `{ content: [{ type: "text", text } | { type: "image", data, mimeType }], is_error? }`
     or any JSON value; it becomes the tool result. `{ is_error: true, error: "message" }` fails the call with that
-    message as its text. `{ approved: false }` declines the call. The input expires after
+    message as its text. `{ approved: false, message? }` declines the call, with `message` as the reason. The input expires after
     14 days (pi owns the expiry: the model gets an error result and the run goes on).
   - `/anthropic/v1/*` serves the Claude Managed Agents API on top of these: see
     [compat/anthropic-managed-agents.md](compat/anthropic-managed-agents.md).
@@ -477,6 +574,8 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   }
   ```
   `usage.inputTokens` counts all input, cache reads and writes included (`cacheReadTokens`, `cacheWriteTokens`).
+  A run whose commands waited before running has `environmentWaitMs` (for its sandbox environment's build to finish)
+  and `vmBootMs` (for VMs to boot, from the environment's snapshot when it has one); neither is billed as VM time.
   A run that searched has `webSearches` and `webSearchUsd` (per search: `cloudflare-ceramic` $0.00025,
   `cloudflare-exa` $0.007, `cloudflare-linkup` $0.005, `exa` $0.007, `brave` $0.005, `parallel` $0.001; $0 on the
   tenant's own key; included in `costUsd`). A run that used the browser tools has `browserCalls`, `browserMs` (the browser time Browser
@@ -510,12 +609,23 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
 - `POST /v2/import/langgraph` (tenant API key): `{ url, apiKey, dryRun?, threads?: { limit, offset }, include?, modelMap?, defaultModel?, builtins?, prefix? }` -> import report. Copies a LangGraph Agent Server / Deep Agents deployment into definitions, keyed agents (history, repo files, `TODOS.md`), a `langgraph-store` repo and schedules. The source key is never stored; the URL goes through the outbound SSRF guard and redirects are refused. See [compat/langgraph.md](compat/langgraph.md).
 - `POST /v2/agents/:idOrKey/compact` & `POST /v2/agents/:idOrKey/reset-context`: `{ summary?: string, keepLast?: number }`. `/compact` without a `summary` asks the agent's model for one; when the model cannot produce it, the answer is `502 compaction_failed` (the reason, not the provider's text) and nothing is compacted. Nothing to compact is `200` with `compactedCount: 0`. Each model response of a compaction is billed and counted on its own, retries and chunks of a long history included.
 - `POST /v2/agents/:idOrKey/fork`: `{ key?: string, atSeq?: number }` -> creates forked agent + forked `camelfs` repo/lineage!
-- `POST /v2/agents/:idOrKey/inputs/:inputId`: `{ approved?: boolean, answer?: unknown, message?: string }` -> resumes paused `input_required` run!
-  An answer larger than 1,000,000 bytes (as JSON) is refused with `413 input_answer_too_large`. `message` (up to 4,000
-  characters) goes to the model with a denied approval: "Tool 'x' was denied by human: <message>".
+- `POST /v2/agents/:idOrKey/inputs/:inputId`: `{ approved?: boolean, answer?: unknown, message?: string, wait?: boolean }` -> resumes paused `input_required` run!
+  An answer larger than 1,000,000 bytes (as JSON) is refused with `413 input_answer_too_large`. `message` is the reason
+  for a decline: a string of at most 4,000 characters, only with `approved: false` (else `400 invalid_request`). It goes
+  to the model with the denial: "Tool 'x' was denied by human: <message>" for an approval, "The user declined to
+  answer: <message>" for a question, "Client tool 'x' was declined by the client: <message>" for a client tool. The
+  SDK's `answerInput` and the MCP `answer_input` tool take it as `message`.
 - `POST /v2/agents/:idOrKey/schedules` / `GET /v2/agents/:idOrKey/schedules` / `DELETE /v2/agents/:idOrKey/schedules/:scheduleId`
   - Cron schedules accept `timeZone?: string` (IANA, for example `America/Chicago`). Omit it for UTC. Local times skipped by DST do not fire; repeated local times are distinct instants. MCP `add_schedule` accepts `timeZone` and the compatibility alias `timezone`.
 - `POST /v2/agents/:idOrKey/workflows`: `{ code: "const a = await wf.agent(...); return a;", idempotencyKey?: string, wait?: boolean }` -> deterministic replay workflow execution!
+  Answers `{ workflowId, scope, status, result, output, logs, stepsExecuted, cachedSteps, error, startedAt, endedAt }`:
+  `200` completed, `422` failed. `wait` (default `true`; a non-boolean is `400`) `false` answers `202` at once with
+  `status: "running"` and runs the script in the background; with the `idempotencyKey` of a workflow still running it
+  returns that one. Every workflow is stored in the agent (`workflow_runs`).
+- `GET /v2/agents/:idOrKey/workflows/:workflowId` -> that record (`404 workflow_not_found`). A `running` row whose
+  script is no longer executing in this object (it restarted) is settled `failed` with `workflow_interrupted` when
+  read. A record over 1,000,000 characters as JSON is stored without `result`, `output` and `logs`, `failed` with
+  `workflow_result_too_large`.
 - `POST /v2/agents/:idOrKey/dream`: triggers an immediate or scheduled memory-consolidation pass writing `/workspace/MEMORY.md`.
 
 ### Stateless Runs, Decisions, Voice, Channels, Media & Webhooks
@@ -547,7 +657,8 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
 - `POST /v2/moderations/images`: raw `image/jpeg` or `image/png` body (up to 5 MiB). Wraps OpenAI `omni-moderation-latest` fail-closed and returns `{ id, model, flagged, categories, category_scores, category_applied_input_types }`.
 - Agent builtins for images: `images` suite provides `render_image` (`{ svg, files?: Record<string, repoPath>, path }`, auto-converting WebP/GIF repo inputs and showing the rendered PNG back to the model); `files` suite provides `view_image` (`{ path, at? }`) for inspecting PNG, JPEG, GIF, or WebP files in the agent repository.
 - Agent skills & builtins: attaching `skills: ["camel-bots/*", ...]` (exact slugs, prefix globs, or `"*"`) on an agent or definition resolves matching tenant skills once per turn (repo-local skill folders such as `.agents/skills/*/SKILL.md` are not supported: nothing reads them; upload them with `PUT /v2/skills/:slug`), appends a compact deterministically sorted `<skills>` index to system instructions for prompt-cache stability, and automatically enables the `read_skill` (`{ name, file?, start_line?, end_line? }`) and `search_skills` (`{ query, skill?, max_results? }`) tools (also selectable via `builtins: ["skills"]`).
-- `POST /v2/webhooks` / `GET /v2/webhooks` / `DELETE /v2/webhooks/:id` (HMAC-SHA256 `X-CamelRun-Signature` via Cloudflare Queue). An endpoint's `events` lists the types it gets; none (the default, or `null`, or `[]`) is `["*"]`, every type except opt-in ones.
+- `POST /v2/webhooks` / `GET /v2/webhooks` / `PATCH /v2/webhooks/:id` / `DELETE /v2/webhooks/:id` /
+  `POST /v2/webhooks/:id/test` (HMAC-SHA256 `X-CamelRun-Signature` via Cloudflare Queue). An endpoint's `events` lists the types it gets; none (the default, or `null`, or `[]`) is `["*"]`, every type except opt-in ones.
   - `events` must be an array of event type strings, none blank, kept as sent (V2-L20). Anything else is
     `400 invalid_request` and nothing is created. Webhooks created before this check can hold a string or an array
     with other entries: delivery reads a string as the one type it names, keeps an array's non-blank strings, and
@@ -561,6 +672,27 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     10 seconds), `redirect` (redirects are not followed), `invalid_webhook_url` (the URL was refused) or `network`. A
     non-2xx that is not retried (a 4xx other than 429) now shows here too. Only the latest attempt is kept: every
     failure is recorded, and a webhook that keeps working has its success recorded at most once a minute.
+  - `PATCH /v2/webhooks/:id` (V2-L19) takes `{ url?, events?, enabled? }`, at least one; a field left out is
+    unchanged. `url` and `events` are checked as on create (`400 invalid_webhook_url`, `400 invalid_request`) and
+    `enabled` is a boolean. `secret` is refused (`400 invalid_request`): for a new secret, delete the webhook and add it
+    again. Returns the webhook as `GET /v2/webhooks` lists it. `404 not_found` for an unknown id.
+    - `enabled: false` pauses the webhook. Every delivery attempt checks it, so from then on it gets no events,
+      retries of earlier events included, and an event that skipped it is not sent to it later. `enabled: true`
+      resumes it, and an event still waiting to be sent or being retried at that moment can then reach it.
+    - A different `url` resets `lastDelivery`, `lastSuccessAt` and `consecutiveFailures` to `null`, `null` and `0`:
+      they described the old URL, and a delivery to the old URL still in flight is not recorded (for up to a day
+      after a deploy, one sent by an agent still on older code can be). Retries of earlier events go to the new URL.
+      The secret stays the same. `events` and `enabled` leave the delivery status alone.
+    - `503 webhook_update_unavailable`, with nothing changed, while the account's runtime is still updating after a
+      deploy (up to a day).
+  - `POST /v2/webhooks/:id/test` (V2-L19) sends one `webhook.test` event to that webhook only, paused or not and
+    whatever its `events`: the same envelope, headers and signature as other events, a new `id`, and
+    `data: { webhookId }`. One attempt with no retry, the same URL checks, 10-second limit and no redirects. Returns
+    `200 { delivery }`, `delivery` in the `lastDelivery` shape with `attempt: 1`, whether the endpoint accepted it or
+    not: a failed delivery is `ok: false` with its `status` and `error`, not an API error. The result also becomes the
+    webhook's `lastDelivery` (a failure adds to `consecutiveFailures`, a success resets it); recording it is best
+    effort and never changes the answer. No other event has the type `webhook.test`, so `*` never gets it.
+    `404 not_found`; `503 webhook_test_unavailable` while the account's runtime is still updating after a deploy.
   - `usage.recorded` (for a run with an `actor`, from the agent's durable outbox: signed, retried on any non-2xx without a cap) comes once per model response: `agentId`, `runId`, `actor`, `context`, `model`, `kind` (`response` or `compaction`), `input`, `output`, `cacheRead`, `cost: { usd, source: "catalog" }`. It never includes a web search's or browser call's cost.
   - `usage.tool_recorded` (opt-in: only an endpoint whose `events` names it gets it; `*` does not) comes once per answered web search, per browser tool call of a run with an `actor`, and once per interactive browser session opened by a run with an `actor` (its browser time, billed when it closes, wherever it closes), from the same outbox and signing. It is retried on 5xx, 429 and transport failures without a cap; any other 4xx is final (logged, not retried). `data`:
     - `kind: "search"`: `agentId`, `runId`, `actor`, `context`, `keyScope?`, `model` (`web_search:<provider>`), `provider` (the one that answered), `fallbackFrom?` (`[{ provider, code }]`: what failed first when a listed fallback answered), `searches: 1`, `billingMode` (`platform`; `byok` when the tenant's own search key answered, at `costUsd: 0`), `costUsd`, `callId`, `cost: { usd: costUsd, source: "catalog" }`. A search that failed on every provider is no event.
@@ -627,26 +759,67 @@ Telegram, Slack (one workspace, your own app), email (Cloudflare Email Service) 
 - The channel object: `{ id, kind, name, definition, createdAt, webhookUrl, adapter?, scope?, keyTemplate?, access?,
   limits?, settings?, account?, status?: "active" | "pending_credentials" | "disabled", statusReason?, credentials?
   (masked: "1234:…abcd", "xoxb-…abcd"), installUrl? (Slack manifest link), address? (email), outboundUrl,
-  webhookSettings?, legacy?, deprecation? }`. Create (and the `PATCH` that activates a Slack channel) also returns
-  `pairUrl` (Telegram `https://t.me/<bot>?start=<code>`, email `mailto:`; Slack has none), `pairingCode` and
+  webhookSettings?, hasSecret?, legacy?, deprecation? }`. Create (and the `PATCH` that activates a Slack channel) also
+  returns `pairUrl` (Telegram `https://t.me/<bot>?start=<code>`, email `mailto:`; Slack has none), `pairingCode` and
   `pairingExpiresAt` unless access is `anyone`.
-- `GET /v2/channels` -> `{ channels }`. `GET /v2/channels/:id` -> the channel plus `summary: { owner, paired, pairing,
-  conversations, uncertain, failed, pending }`. `uncertain` and `failed` count the last 14 days, as the event log.
+  - `hasSecret` (http channels and the legacy kinds, whose own secret verifies their inbound requests): whether the
+    channel has a signing secret, so a request must be signed with it or carry a tenant bearer. Never the secret.
+    Absent on Telegram, Slack and email channels, and from a TenantDO still on older code (up to a day after a
+    deploy): unknown there, not `false`.
+- `GET /v2/channels` -> `{ channels, emailDomain }`. `emailDomain`: the domain a new email channel's address is on
+  (`agent-…@<emailDomain>`, or `settings.address` without a domain), or `null` when this deployment can't make email
+  channels (no `CHANNEL_EMAIL_DOMAIN`, `CHANNEL_EMAIL` or `CHANNEL_DO`: create would answer `503`). Absent from an
+  older Worker: unknown.
+- `GET /v2/channels/:id` -> the channel plus `summary: { owner, ownerName?, paired, pairing, conversations, uncertain,
+  failed, pending }`. `uncertain` and `failed` count the last 14 days, as the event log. `ownerName`: the paired
+  owner's display name, as the platform gave it at pairing (Telegram `@username`, else first and last name; Slack
+  display name, else real name; email the From name). Absent when unknown: an owner set with `PATCH`, a pairing from
+  before this field, a platform that gave no name, or an older ChannelDO. It is dropped when the owner changes.
 - `PATCH /v2/channels/:id`: `name`, `definition`, `agentConfig`, `credentials` (re-checked; Telegram's webhook is
-  registered again), `scope`, `keyTemplate`, `access`, `limits`, `settings.fromName`, `status: "active" | "disabled"`.
-  `kind`, `outboundUrl`, `secret`, `webhookSettings` and an email `address` can't change.
+  registered again), `scope`, `keyTemplate`, `access`, `limits`, `settings.fromName`, `status: "active" | "disabled"`,
+  and `secret` on http channels. `kind`, `outboundUrl`, `webhookSettings`, an email `address`, and `secret` on other
+  kinds can't change.
   - An `http` channel can't be turned off yet: `status: "disabled"` is `400 invalid_request` (V2-L20); delete the
     channel, or stop sending to its URL. Before this release it was stored but never checked, so an `http` channel that
     shows `disabled` still takes requests. `status: "active"` sets it back to `active` and clears `statusReason`.
+  - `secret` (http channels, adapter or legacy): a new signing secret, with create's rules (a non-empty string;
+    `whsec_` keys decode as on create). A channel without one may get one. `null` or `""` is `400 invalid_request`: a
+    secret can't be removed, make a new channel. The old secret stops working when the `PATCH` returns; there is no
+    grace period (the usual reason to replace a secret is that it leaked, and the sender is your own server, which
+    can switch at once). Requests with a tenant bearer keep working throughout. Replies to an `outboundUrl` for runs
+    accepted before the change are still signed with the old secret, retries included. `503
+    channel_secret_unavailable` while the account's TenantDO is on older code (up to a day after a deploy); nothing
+    is changed then. A `PATCH` that fails later with a `5xx` may already have stored the new secret: send it again.
+    The response has `hasSecret: true`, never the secret.
 - `DELETE /v2/channels/:id` -> `{ deleted, disconnected?, disconnectError? }` (Telegram's webhook is deleted; the email
   address is released).
 - `POST /v2/channels/:id/pair` -> `201 { code, expiresAt, pairUrl }`: a new single-use code for 24 hours. The first
   sender to send `/start <code>` (Telegram) or `pair <code>` (a Slack DM, an email subject from a verified sender)
   becomes `access.owner`.
-- `GET /v2/channels/:id/events?limit=&before=` -> `{ events: [{ id, at, type, eventId, conversation, outcome, detail
-  }], undelivered: [{ id, conversation, runId, state: "uncertain" | "failed", attempts, error, createdAt }] }`. 14
-  days, never message bodies. Older rows are never returned, even before the channel's daily cleanup deletes them
-  (V2-L20). Each channel runs that cleanup while it holds anything to expire, and a write that logs a row arms it.
+- `GET /v2/channels/:id/events?limit=&before=` -> `{ events: [{ id, at, type, eventId, conversation, outcome, detail,
+  sender?, place?, thread?, changed? }], undelivered: [{ id, conversation, runId, state: "uncertain" | "failed",
+  attempts, error, createdAt }] }`. 14 days, never message bodies. Older rows are never returned, even before the
+  channel's daily cleanup deletes them (V2-L20). Each channel runs that cleanup while it holds anything to expire, and
+  a write that logs a row arms it.
+  - `sender?: { id, name? }` on the rows about an inbound event (`received`, `duplicate`, `dropped`, `context_note`,
+    `access_denied`, `rate_limited`, `run_started`, a turn's `failed` and `retry`, pairing, button and answer rows): the
+    platform's sender id (Telegram user id, Slack user id, email address) and one display name (Telegram `@username`,
+    else first and last name; Slack display name, else real name; email the From name). `place?`: the Slack channel's
+    name (no `#`; not for DMs) or the Telegram group's title; never for email. `thread?`: the Slack thread ts (a
+    mention's own ts when it opens the thread) or the Telegram topic id, the value the `thread` scope keys agents by.
+    HTTP channels' rows have none of the three.
+  - Slack events carry only ids. Names come from `users.info` and `conversations.info` after the request is
+    acknowledged, cached for a day per id (failures too), and a failed or slow (over 2 s) lookup only leaves the name
+    out. So an event's `received` row can lack a name its later rows have: take `sender.name` and `place` from any
+    row with the same `eventId` that has them. `conversations.info` needs the `channels:read` and `groups:read` scopes,
+    in the manifest link from this change on; an app made from an older manifest gets `missing_scope`, and its rows
+    have no `place` until the owner adds both scopes and reinstalls the app (then within a day).
+  - `changed?: string[]` on `config` rows: the names of the settings the change touched, never their values, from
+    `name`, `definition`, `agentConfig`, `scope` (with `keyTemplate`), `access.mode`, `access.allow`,
+    `access.approvers`, `access.owner`, `limits`, `settings`, `credentials`, `secret`, `status`. `[]` when it changed
+    nothing; the create's row has none. `detail` stays `status=<status>`.
+  - A missing field is unknown, not empty: rows from before this change, and rows from a ChannelDO still on older code
+    (up to a day after a deploy), have none.
 - `POST /v2/channels/:id/test` `{ text }` -> `{ agentKey, agentId, runId, status, reply, ms, costUsd }`: the channel's
   definition on a private test conversation; nothing is posted to the platform. `costUsd` is the run record's
   `usage.costUsd`, the figure the run is billed (as `GET /v2/agents/:agentId/runs/:runId` returns it): final when

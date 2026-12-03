@@ -240,6 +240,11 @@ export function channelEmailDomains(env: Env): string[] {
   return (env.CHANNEL_EMAIL_DOMAIN ?? "").split(",").map(value => value.trim().toLowerCase()).filter(Boolean);
 }
 
+/** The domain new email addresses are on, or null when this deployment can't make email channels. */
+export function channelEmailDomain(env: Env): string | null {
+  return env.CHANNEL_EMAIL && env.CHANNEL_DO ? channelEmailDomains(env)[0] ?? null : null;
+}
+
 /**
  * Email channels need both halves of Cloudflare Email Service: a receiving domain (`CHANNEL_EMAIL_DOMAIN`, routed to
  * this Worker) and the `CHANNEL_EMAIL` send_email binding. A deployment without them refuses email channels with one
@@ -607,22 +612,52 @@ export async function updateChannelRecord(
   if (input.kind !== undefined && input.kind !== runtime.kind) throw new ApiError(400, "invalid_request", "A channel's kind can't change");
   const agentChange = await checkChannelAgentChange(env, tenantId, runtime, input);
   for (const field of ["id", "outboundUrl", "secret", "webhookSettings"] as const) {
+    if (field === "secret" && runtime.kind === "http") continue;
     if (input[field] !== undefined) throw new ApiError(400, "invalid_request", `${field} can't be changed; create a new channel`);
   }
-  if (!runtime.adapter) {
-    for (const field of ["credentials", "scope", "keyTemplate", "access", "limits", "settings", "status"] as const) {
-      if (input[field] !== undefined) throw new ApiError(400, "invalid_request", `${field} is for adapter channels; this is a legacy ${runtime.kind} channel`);
+  const { secret } = input;
+  if (secret !== undefined) {
+    if (typeof secret !== "string" || !secret.trim()) {
+      throw new ApiError(400, "invalid_request", "secret must be a non-empty string. A channel's secret can't be removed: create a new channel without one");
+    }
+    for (const field of ["name", "definition"] as const) {
+      if (input[field] != null && typeof input[field] !== "string") throw new ApiError(400, "invalid_request", `${field} must be a string`);
+    }
+  }
+  const save = async (adapterRecord?: ChannelAdapterRecord) => {
+    const channel = adapterRecord || env.CHANNEL_DO ? getChannelStub(env, channelId) : undefined;
+    if (secret !== undefined) {
+      const sealed = await sealSecret(secret, vaultSecret(env));
+      const replaced = await tenantStub.replaceChannelSecret(channelId, sealed).catch(error => {
+        if (!isMissingRpcMethod(error, "replaceChannelSecret")) throw error;
+        throw new ApiError(503, "channel_secret_unavailable", "Replacing a channel's secret isn't available on this account yet. Try again later today.");
+      });
+      if (!replaced) throw new ApiError(404, "not_found", "Channel not found");
     }
     const updated = await tenantStub.updateChannel(channelId, {
       ...(input.name !== undefined ? { name: input.name } : {}),
       ...(input.definition !== undefined ? { definition: input.definition } : {}),
       ...(input.agentConfig !== undefined ? { agentConfig: input.agentConfig } : {}),
+      ...(adapterRecord ? { adapterRecord } : {}),
     });
-    if (env.CHANNEL_DO) await getChannelStub(env, channelId).configure(updated!.runtime);
-    return finishResponse(env, updated!.view, origin, {});
+    if (!updated) throw new ApiError(404, "not_found", "Channel not found");
+    const clearOwner = input.access?.owner === null;
+    const configured = await channel?.configure(updated.runtime, { clearOwner });
+    if (adapterRecord && clearOwner && configured?.owner !== null) {
+      // A channel object still running the previous release keeps its owner: say so rather than report an unpair.
+      throw new ApiError(503, "channel_update_pending", "The channel did not drop its owner yet; send access.owner: null again in a minute");
+    }
+    return updated.view;
+  };
+  if (!runtime.adapter) {
+    for (const field of ["credentials", "scope", "keyTemplate", "access", "limits", "settings", "status"] as const) {
+      if (input[field] !== undefined) throw new ApiError(400, "invalid_request", `${field} is for adapter channels; this is a legacy ${runtime.kind} channel`);
+    }
+    return finishResponse(env, await save(), origin, {});
   }
   const adapter = runtime.adapter;
-  const view = (await tenantStub.getChannel(channelId))!;
+  const view = await tenantStub.getChannel(channelId);
+  if (!view) throw new ApiError(404, "not_found", "Channel not found");
   const scopeInput = input.scope ?? (input.keyTemplate !== undefined ? runtime.scope : undefined);
   const { scope, keyTemplate } = scopeInput !== undefined
     ? normalizeScope(adapter, scopeInput, input.keyTemplate ?? (scopeInput === "key" ? runtime.keyTemplate : undefined))
@@ -666,24 +701,13 @@ export async function updateChannelRecord(
     statusReason = "disabled_by_owner";
   }
   await applyChannelAgentChange(env, tenantId, runtime, agentChange, input.definition);
-  const updated = await tenantStub.updateChannel(channelId, {
-    ...(input.name !== undefined ? { name: input.name } : {}),
-    ...(input.definition !== undefined ? { definition: input.definition } : {}),
-    ...(input.agentConfig !== undefined ? { agentConfig: input.agentConfig } : {}),
-    adapterRecord: {
-      adapter, scope, ...(keyTemplate ? { keyTemplate } : {}), access, limits, settings, account, status,
-      ...(statusReason ? { statusReason } : {}),
-      sealedCredentials, sealedWebhookSecret: runtime.sealedWebhookSecret, maskedCredentials: masked,
-    },
+  const updated = await save({
+    adapter, scope, ...(keyTemplate ? { keyTemplate } : {}), access, limits, settings, account, status,
+    ...(statusReason ? { statusReason } : {}),
+    sealedCredentials, sealedWebhookSecret: runtime.sealedWebhookSecret, maskedCredentials: masked,
   });
-  const clearOwner = input.access?.owner === null;
-  const configured = await getChannelStub(env, channelId).configure(updated!.runtime, { clearOwner });
-  if (clearOwner && configured.owner !== null) {
-    // A channel object still running the previous release keeps its owner: say so rather than report an unpair.
-    throw new ApiError(503, "channel_update_pending", "The channel did not drop its owner yet; send access.owner: null again in a minute");
-  }
   // A channel activated just now (Slack credentials pasted) gets its pairing link.
-  return finishResponse(env, updated!.view, origin, { pair: runtime.status !== "active" && status === "active" && access.mode !== "anyone" });
+  return finishResponse(env, updated, origin, { pair: runtime.status !== "active" && status === "active" && access.mode !== "anyone" });
 }
 
 export async function deleteChannelRecord(env: Env, tenantId: string, channelId: string): Promise<{ deleted: boolean; disconnected?: boolean; disconnectError?: string }> {
