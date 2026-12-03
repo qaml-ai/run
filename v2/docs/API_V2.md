@@ -359,7 +359,7 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     `input_required` and releases its concurrency slot. Answer with `POST /v2/agents/:idOrKey/inputs/:inputId`
     `{ answer }`, where `answer` is `{ content: [{ type: "text", text } | { type: "image", data, mimeType }], is_error? }`
     or any JSON value; it becomes the tool result. `{ is_error: true, error: "message" }` fails the call with that
-    message as its text. `{ approved: false }` declines the call. The input expires after
+    message as its text. `{ approved: false, message? }` declines the call, with `message` as the reason. The input expires after
     14 days (pi owns the expiry: the model gets an error result and the run goes on).
   - `/anthropic/v1/*` serves the Claude Managed Agents API on top of these: see
     [compat/anthropic-managed-agents.md](compat/anthropic-managed-agents.md).
@@ -510,9 +510,12 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
 - `POST /v2/import/langgraph` (tenant API key): `{ url, apiKey, dryRun?, threads?: { limit, offset }, include?, modelMap?, defaultModel?, builtins?, prefix? }` -> import report. Copies a LangGraph Agent Server / Deep Agents deployment into definitions, keyed agents (history, repo files, `TODOS.md`), a `langgraph-store` repo and schedules. The source key is never stored; the URL goes through the outbound SSRF guard and redirects are refused. See [compat/langgraph.md](compat/langgraph.md).
 - `POST /v2/agents/:idOrKey/compact` & `POST /v2/agents/:idOrKey/reset-context`: `{ summary?: string, keepLast?: number }`. `/compact` without a `summary` asks the agent's model for one; when the model cannot produce it, the answer is `502 compaction_failed` (the reason, not the provider's text) and nothing is compacted. Nothing to compact is `200` with `compactedCount: 0`. Each model response of a compaction is billed and counted on its own, retries and chunks of a long history included.
 - `POST /v2/agents/:idOrKey/fork`: `{ key?: string, atSeq?: number }` -> creates forked agent + forked `camelfs` repo/lineage!
-- `POST /v2/agents/:idOrKey/inputs/:inputId`: `{ approved?: boolean, answer?: unknown, message?: string }` -> resumes paused `input_required` run!
-  An answer larger than 1,000,000 bytes (as JSON) is refused with `413 input_answer_too_large`. `message` (up to 4,000
-  characters) goes to the model with a denied approval: "Tool 'x' was denied by human: <message>".
+- `POST /v2/agents/:idOrKey/inputs/:inputId`: `{ approved?: boolean, answer?: unknown, message?: string, wait?: boolean }` -> resumes paused `input_required` run!
+  An answer larger than 1,000,000 bytes (as JSON) is refused with `413 input_answer_too_large`. `message` is the reason
+  for a decline: a string of at most 4,000 characters, only with `approved: false` (else `400 invalid_request`). It goes
+  to the model with the denial: "Tool 'x' was denied by human: <message>" for an approval, "The user declined to
+  answer: <message>" for a question, "Client tool 'x' was declined by the client: <message>" for a client tool. The
+  SDK's `answerInput` and the MCP `answer_input` tool take it as `message`.
 - `POST /v2/agents/:idOrKey/schedules` / `GET /v2/agents/:idOrKey/schedules` / `DELETE /v2/agents/:idOrKey/schedules/:scheduleId`
   - Cron schedules accept `timeZone?: string` (IANA, for example `America/Chicago`). Omit it for UTC. Local times skipped by DST do not fire; repeated local times are distinct instants. MCP `add_schedule` accepts `timeZone` and the compatibility alias `timezone`.
 - `POST /v2/agents/:idOrKey/workflows`: `{ code: "const a = await wf.agent(...); return a;", idempotencyKey?: string, wait?: boolean }` -> deterministic replay workflow execution!
