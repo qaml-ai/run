@@ -125,8 +125,10 @@ test("V2-L4: real container curl is intercepted into its own durable lineage", {
   };
   const aliceHash = blobHash("alice-private"), bobHash = blobHash("bob-private");
   assert.equal(await curl("alice", aliceHash), "alice-private\n200");
-  const upgraded = await call<{ tokenChanged: boolean; protocol: number }>("alice", "upgrade");
-  assert.deepEqual(upgraded, { tokenChanged: true, protocol: 4 }, "warm legacy containers are replaced and authenticated");
+  const upgraded = await call<{ tokenChanged: boolean; protocol: number; current: number }>("alice", "upgrade");
+  assert.ok(upgraded.current > 2, `the Worker's DAEMON_PROTOCOL is newer than the legacy 2 the fixture plants: ${upgraded.current}`);
+  assert.deepEqual(upgraded, { tokenChanged: true, protocol: upgraded.current, current: upgraded.current },
+    "warm legacy containers are replaced and authenticated on the current daemon protocol");
   assert.equal(await curl("alice", aliceHash), "alice-private\n200", "warm upgrade reinstalls the outbound interceptor");
   assert.equal(await curl("bob", bobHash), "bob-private\n200");
   assert.equal(await curl("alice", bobHash), "\n404");
@@ -136,6 +138,22 @@ test("V2-L4: real container curl is intercepted into its own durable lineage", {
   await call("alice", "stop");
   assert.equal(await curl("alice", aliceHash), "alice-private\n200", "interception is reinstalled after container restart");
 });
+
+// Raw TCP (not HTTP or HTTPS) to a public DNS resolver: a DNS query over TCP to 1.1.1.1:53. Prints "answered" only
+// when the resolver's reply (same query ID) comes back. Locally the egress sidecar (cloudflare/proxy-everything)
+// TPROXYs every TCP port to its own listener, so the connect itself succeeds on any kernel, with or without xt_socket
+// (checked 2026-12-03 on a sprite with the nftables shim and on a kernel with CONFIG_NETFILTER_XT_MATCH_SOCKET=y);
+// what "no route" means is that nothing reaches the destination and nothing comes back from it.
+const RAW_TCP_DNS = `timeout 15 python3 -c "import socket,struct,os
+q=os.urandom(2)+bytes.fromhex('01000001000000000000')+b'\\x07example\\x03com\\x00'+bytes.fromhex('00010001')
+try:
+  s=socket.create_connection(('1.1.1.1',53),timeout=5);s.settimeout(5);s.sendall(struct.pack('>H',len(q))+q);r=s.recv(4096)
+  print('answered' if len(r)>=4 and r[2:4]==q[:2] else 'no answer',len(r))
+except Exception as e:
+  print('no answer',type(e).__name__)"`;
+// The same for ssh (git over ssh): an SSH server speaks first, so its banner ("SSH-2.0-...") is the proof it was reached.
+// It has no positive control below: test hosts may block outbound port 22 themselves (Fly sprites answered nothing).
+const SSH_BANNER = "timeout 10 bash -c 'exec 3<>/dev/tcp/github.com/22 && head -c 8 <&3'";
 
 // Side-by-side finding 2026-12-01: `networking: limited` with no allowed host still let `curl example.com` through.
 // A limited VM starts with its internet off and only CamelfsEgressGateway forwards, for allowed hosts.
@@ -156,11 +174,11 @@ test("limited networking: allowed hosts are reachable, everything else is blocke
         curl("http://1.1.1.1/"),
         curl("https://1.1.1.1/"),
         curl("http://example.com:8080/"),
-        "timeout 10 bash -c 'echo > /dev/tcp/1.1.1.1/53' && echo open",
+        RAW_TCP_DNS,
         // A DNS query straight to a public resolver for a name that does not exist: the platform answers it with a
         // placeholder (a public resolver would say NXDOMAIN with no answer), so it never left the container.
         `timeout 10 python3 -c "import socket,os;n=('nx'+os.urandom(6).hex()+'.example.org').encode();q=bytes.fromhex('abcd01000001000000000000')+b''.join(bytes([len(p)])+p for p in n.split(b'.'))+bytes.fromhex('0000010001');s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(5);s.sendto(q,('8.8.8.8',53));r=s.recv(512);print('rcode',r[3]&15,'answers',int.from_bytes(r[6:8],'big'))"`,
-        "timeout 10 bash -c 'echo > /dev/tcp/github.com/22' && echo open",
+        SSH_BANNER,
         // The TLS name is allowed but the Host header (what the gateway forwards to) is not.
         `curl --silent --show-error --max-time 15 --output /dev/null --write-out '%{http_code}' --connect-to example.org:443:example.com:443 https://example.org/`,
         // Runtimes with their own TLS stacks trust the interception CA too (the system bundle, NODE_EXTRA_CA_CERTS).
@@ -175,18 +193,19 @@ test("limited networking: allowed hosts are reachable, everything else is blocke
   assert.equal(httpIp!.stdout, "403", "plain HTTP to an IP address is refused");
   assert.notEqual(httpsIp!.exitCode, 0, "HTTPS to an IP address has no route");
   assert.notEqual(otherPort!.stdout, "200", "other ports have no route");
-  assert.ok(!rawTcp!.stdout.includes("open"), "raw TCP has no route");
+  assert.ok(!rawTcp!.stdout.includes("answered"), `raw TCP has no route: ${rawTcp!.stdout} ${rawTcp!.stderr}`);
   // Either no answer at all, or the platform's synthetic one: never the public resolver's NXDOMAIN.
   assert.ok(udpDns!.exitCode !== 0 || !/rcode 3 answers 0/.test(udpDns!.stdout), `DNS reached a public resolver: ${udpDns!.stdout}`);
-  assert.ok(!sshPort!.stdout.includes("open"), "ssh (git over ssh) has no route");
+  assert.ok(!sshPort!.stdout.includes("SSH-"), `ssh (git over ssh) has no route: ${sshPort!.stdout} ${sshPort!.stderr}`);
   assert.equal(hostSpoof!.stdout, "403", "the forwarded host is checked, not the TLS server name");
   assert.equal(pyHttps!.stdout.trim(), "200", `Python verifies HTTPS through the interception CA: ${pyHttps!.stderr}`);
   assert.equal(nodeHttps!.stdout.trim(), "200", `Node verifies HTTPS through the interception CA: ${nodeHttps!.stderr}`);
 
-  const [open] = await call<Array<{ exitCode: number; stdout: string; stderr: string }>>("dave", "shell", {
-    commands: [curl("https://example.org/")],
+  const [open, openRawTcp] = await call<Array<{ exitCode: number; stdout: string; stderr: string }>>("dave", "shell", {
+    commands: [curl("https://example.org/"), RAW_TCP_DNS],
   });
   assert.equal(open!.stdout, "200", `unrestricted VMs keep today's egress: ${open!.stderr}`);
+  assert.match(openRawTcp!.stdout, /answered/, `the raw TCP probe gets its answer with direct internet: ${openRawTcp!.stdout} ${openRawTcp!.stderr}`);
 });
 
 // OpenAI's network.blocked_domains: open egress except the blocked hosts. The VM still starts with its internet off and
@@ -212,7 +231,7 @@ test("network denylist: every host but the blocked ones, through the gateway (HT
         `curl --silent --show-error --max-time 15 --output /dev/null --write-out '%{http_code}' --connect-to example.org:443:example.com:443 -H 'Host: example.org' https://example.com/`,
         "curl --silent --max-time 15 https://example.org/",
         curl("http://1.1.1.1/"),
-        "timeout 10 bash -c 'echo > /dev/tcp/1.1.1.1/53' && echo open",
+        RAW_TCP_DNS,
         `timeout 20 python3 -c "import urllib.request,urllib.error
 try:
   urllib.request.urlopen('https://example.org/',timeout=15)
@@ -232,7 +251,7 @@ except urllib.error.HTTPError as e:
   assert.equal(httpIp!.stdout, "403", "raw IP addresses are refused (a denylist cannot be dodged by IP)");
   assert.equal(pyBlocked!.stdout.trim(), "403", `Python sees the gateway's 403: ${pyBlocked!.stderr}`);
   assert.equal(nodeOpen!.stdout.trim(), "200", `Node verifies HTTPS through the interception CA: ${nodeOpen!.stderr}`);
-  assert.ok(!rawTcp!.stdout.includes("open"), "raw TCP has no route under a denylist either");
+  assert.ok(!rawTcp!.stdout.includes("answered"), `raw TCP has no route under a denylist either: ${rawTcp!.stdout} ${rawTcp!.stderr}`);
 });
 
 // Egress throughput: scripts/egress-bench.sh in a VM on limited networking (every request through

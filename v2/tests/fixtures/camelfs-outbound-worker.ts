@@ -2,6 +2,7 @@ import {
   CamelfsBlobGateway,
   CamelfsContainerDO as RuntimeContainerDO,
   CamelfsEgressGateway,
+  DAEMON_PROTOCOL,
   LIMITED_EGRESS_SHELL_ENV,
 } from "../../worker/src/camelfs/container-do.ts";
 import { CamelfsLineageDO } from "../../worker/src/camelfs/lineage-do.ts";
@@ -48,7 +49,8 @@ const secretsOf = (lineage: string): EgressSecretsProps | null =>
 
 /** Exercises the real container start and egress path without mounting FUSE. */
 export class CamelfsContainerDO extends RuntimeContainerDO {
-  async upgradeWarmContainer(): Promise<{ tokenChanged: boolean; protocol: number | undefined }> {
+  /** `current` is the Worker's DAEMON_PROTOCOL, so the test follows protocol bumps instead of pinning a number. */
+  async upgradeWarmContainer(): Promise<{ tokenChanged: boolean; protocol: number | undefined; current: number }> {
     const previousToken = await this.ctx.storage.get<string>("daemon-control-token-v1");
     if (!this.ctx.container?.running || !previousToken) throw new Error("Expected a warm authenticated container");
     await this.ctx.storage.put("daemon-protocol", 2);
@@ -57,6 +59,7 @@ export class CamelfsContainerDO extends RuntimeContainerDO {
     return {
       tokenChanged: Boolean(nextToken && nextToken !== previousToken),
       protocol: await this.ctx.storage.get<number>("daemon-protocol"),
+      current: DAEMON_PROTOCOL,
     };
   }
 
