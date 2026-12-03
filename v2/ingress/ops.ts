@@ -23,6 +23,7 @@ import {
   type ConsoleEnv,
 } from "./console.ts";
 import { handleOpsMcpRequest } from "./ops-mcp.ts";
+import { SecretSourceError } from "../shared/secret-sources.ts";
 
 export interface OpsEnv extends ConsoleEnv {
   OPS_ALLOWED_EMAILS?: string;
@@ -350,7 +351,9 @@ export async function handleOpsRequest(request: Request, env: OpsEnv): Promise<R
   let auth: OpsAuthResult;
   try {
     auth = await authorizeOpsRequest(request, env);
-  } catch {
+  } catch (error) {
+    // A secret that can't be read from Secrets Store: its own named error (ingress/index.ts answers it).
+    if (error instanceof SecretSourceError) throw error;
     // A provider/backend outage is not an invalid identity. Keep the session and
     // explain the retry instead of redirecting an operator through sign-in again.
     const headers = { "Cache-Control": "no-store", "Retry-After": "5" };

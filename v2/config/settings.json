@@ -355,6 +355,104 @@
       }
     },
     {
+      "name": "SECRET_SOURCES",
+      "kind": "var",
+      "workers": [
+        "api",
+        "ingress",
+        "scan-login-edge"
+      ],
+      "required": "optional",
+      "feature": "core",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets-store",
+      "note": "Where shared secrets come from: NAME=worker (a Worker secret, the default), NAME=store (Secrets Store binding STORE_<NAME>) or NAME=env (a self-host env var), comma separated, for ADMIN_SECRET, CONSOLE_SESSION_SECRET, SCAN_LOGIN_ADMIN_TOKEN, SCAN_LOGIN_SECRET, TURNSTILE_SECRET and TURNSTILE_SITE_KEY. No fallback: a missing binding is secret_binding_missing, a failed read secret_store_unavailable"
+    },
+    {
+      "name": "STORE_ADMIN_SECRET",
+      "kind": "binding",
+      "binding": "secrets_store_secret",
+      "workers": [
+        "api",
+        "ingress"
+      ],
+      "required": "optional",
+      "feature": "core",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets-store",
+      "note": "ADMIN_SECRET from Secrets Store, read only with SECRET_SOURCES=ADMIN_SECRET=store"
+    },
+    {
+      "name": "STORE_CONSOLE_SESSION_SECRET",
+      "kind": "binding",
+      "binding": "secrets_store_secret",
+      "workers": [
+        "api",
+        "ingress"
+      ],
+      "required": "optional",
+      "feature": "core",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets-store",
+      "note": "CONSOLE_SESSION_SECRET from Secrets Store, read only with SECRET_SOURCES=CONSOLE_SESSION_SECRET=store"
+    },
+    {
+      "name": "STORE_SCAN_LOGIN_ADMIN_TOKEN",
+      "kind": "binding",
+      "binding": "secrets_store_secret",
+      "workers": [
+        "api",
+        "ingress"
+      ],
+      "required": "optional",
+      "feature": "core",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets-store",
+      "note": "SCAN_LOGIN_ADMIN_TOKEN from Secrets Store, read only with SECRET_SOURCES=SCAN_LOGIN_ADMIN_TOKEN=store"
+    },
+    {
+      "name": "STORE_SCAN_LOGIN_SECRET",
+      "kind": "binding",
+      "binding": "secrets_store_secret",
+      "workers": [
+        "api",
+        "scan-login-edge"
+      ],
+      "required": "optional",
+      "feature": "core",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets-store",
+      "note": "SCAN_LOGIN_SECRET from Secrets Store, read only with SECRET_SOURCES=SCAN_LOGIN_SECRET=store"
+    },
+    {
+      "name": "STORE_TURNSTILE_SECRET",
+      "kind": "binding",
+      "binding": "secrets_store_secret",
+      "workers": [
+        "api",
+        "ingress"
+      ],
+      "required": "optional",
+      "feature": "core",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets-store",
+      "note": "TURNSTILE_SECRET from Secrets Store, read only with SECRET_SOURCES=TURNSTILE_SECRET=store"
+    },
+    {
+      "name": "STORE_TURNSTILE_SITE_KEY",
+      "kind": "binding",
+      "binding": "secrets_store_secret",
+      "workers": [
+        "api",
+        "ingress"
+      ],
+      "required": "optional",
+      "feature": "core",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets-store",
+      "note": "TURNSTILE_SITE_KEY from Secrets Store, read only with SECRET_SOURCES=TURNSTILE_SITE_KEY=store"
+    },
+    {
       "name": "CONSOLE_SESSION_SECRET",
       "kind": "secret",
       "workers": [
@@ -455,7 +553,32 @@
       "feature": "core",
       "default": "seal",
       "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
-      "note": "seal: MCP and webhook tool header values are sealed at rest with VAULT_SECRET; read: stored as given, sealed ones still open (the first of two rollout deploys)"
+      "note": "seal: MCP and webhook tool header values are sealed at rest (with the key TOOL_HEADER_KEY_ID names); read: stored as given, sealed ones still open (the first of two rollout deploys)"
+    },
+    {
+      "name": "TOOL_HEADER_KEY_ID",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "core",
+      "default": "vs1",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets-store",
+      "note": "The key that seals new tool header values: vs1 (VAULT_SECRET) or ss1 (the Secrets Store secret bound as STORE_TOOL_HEADER_KEY). A value opens with the key id it carries; ss1 needs its binding (else tool_header_key_unavailable)"
+    },
+    {
+      "name": "STORE_TOOL_HEADER_KEY",
+      "kind": "binding",
+      "binding": "secrets_store_secret",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "core",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#secrets-store",
+      "note": "Tool header key ss1, a Secrets Store secret (32+ random bytes). Never update it in place: values sealed with ss1 open only with this value; a new key is a new key id"
     },
     {
       "name": "PUBLIC_HOSTNAMES",

@@ -71,7 +71,10 @@ the keyed token hash.
 1. Disable the door by unsetting the edge signing secret or clearing the
    runtime IP allowlist. Rotating the scan signing secret on both Workers
    invalidates outstanding tokens. Rotate the separate MCP bearer on ingress
-   and the runtime together.
+   and the runtime together. With `SECRET_SOURCES` naming them as `store`,
+   each is one Secrets Store secret bound to every Worker that reads it, and a
+   rotation is one `wrangler secrets-store secret update` (deploy guide,
+   `docs/operations/deploy-your-own-cloudflare.md#secrets-store`).
 2. Existing sessions keep their normal lifetime when tokens are revoked or
    the door is disabled. Remove any scan-created resources using the ordinary
    tenant controls before removing the account.

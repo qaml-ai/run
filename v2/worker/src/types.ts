@@ -10,6 +10,7 @@ import type { CamelfsLineageDO } from "./camelfs/lineage-do.ts";
 import type { WorkspaceAccess } from "./lib/workspace-access.ts";
 import type { SandboxEnvironment } from "./lib/sandbox-env.ts";
 import type { DelegateRoster } from "./lib/delegate-roster.ts";
+import type { StoreSecretsEnv, SecretsStoreBinding } from "../../shared/secret-sources.ts";
 import type { CamelfsContainerDO } from "./camelfs/container-do.ts";
 import type { SignupGuardDO } from "./signup-guard-do.ts";
 import type { BrowserConfig } from "./browser.ts";
@@ -20,7 +21,7 @@ export type RpcStub<T extends DurableObject<Env>> = DurableObjectStub<undefined>
   [K in Exclude<keyof T, keyof DurableObject<Env>>]: T[K];
 };
 
-export interface Env {
+export interface Env extends StoreSecretsEnv {
   SIGNUP_GUARD_DO?: DurableObjectNamespace<SignupGuardDO>;
   SIGNUP_MODE?: "open" | "oauth_only" | "invite";
   TURNSTILE_SITE_KEY?: string;
@@ -127,6 +128,10 @@ export interface Env {
    * "read" stores them as given and still opens sealed ones (the first of the two rollout deploys).
    */
   TOOL_HEADER_SEALING?: string;
+  /** The key that seals new tool header values: vs1 (VAULT_SECRET, default) or ss1 (STORE_TOOL_HEADER_KEY). */
+  TOOL_HEADER_KEY_ID?: string;
+  /** Tool header key ss1, a Secrets Store secret. */
+  STORE_TOOL_HEADER_KEY?: SecretsStoreBinding;
   CONSOLE_SESSION_SECRET?: string;
   SCAN_LOGIN_ADMIN_TOKEN?: string;
   SCAN_LOGIN_SECRET?: string;

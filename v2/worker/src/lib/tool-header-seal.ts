@@ -12,7 +12,13 @@
 // Rows from before sealing hold plain values: reads accept both forms, and a row is sealed on its next write or read
 // for a run (lazy, no mass wake-up). TOOL_HEADER_SEALING=read stores plain values (deploy 1 of 2: every object first
 // runs code that can open sealed values, so a rollback never leaves values old code can't read).
+//
+// Keys: `vs1` is VAULT_SECRET; `ss1` is the Secrets Store secret bound as STORE_TOOL_HEADER_KEY. TOOL_HEADER_KEY_ID
+// picks the key that seals new values (default vs1); a value opens with the key id it carries, so vs1 values keep
+// opening after the switch to ss1, and a rollback to vs1 still opens ss1 values while the binding stays. A key id's
+// material never changes: a new key is a new id (ss2 and its own binding), never an update of a store value in place.
 
+import { readStoreBinding, SecretSourceError, type SecretsStoreBinding } from "../../../shared/secret-sources.ts";
 import { openSecretBound, sealSecretBound, vaultSecret, type VaultEnv } from "../crypto.ts";
 import { ApiError, type CustomToolSpec, type McpServerSpec } from "../types.ts";
 
@@ -20,25 +26,66 @@ export const SEALED_HEADER_PREFIX = "crsh1.";
 
 export interface ToolHeaderSealEnv extends VaultEnv {
   TOOL_HEADER_SEALING?: string;
+  /** The key id new values are sealed with: vs1 (default) or ss1. */
+  TOOL_HEADER_KEY_ID?: string;
+  /** Key ss1: a Secrets Store secret (`secrets_store_secrets`). */
+  STORE_TOOL_HEADER_KEY?: SecretsStoreBinding;
 }
 
+/** Key ss1's binding. */
+export const TOOL_HEADER_STORE_BINDING = "STORE_TOOL_HEADER_KEY";
+
 /**
- * The keys that seal and open headers, by key id: the one place a key comes from. Today `vs1` is VAULT_SECRET (a
- * Worker secret in production, an env var self-hosted). A new source (a Secrets Store binding, read with
- * `await env.X.get()`) is a new id here and becomes CURRENT_TOOL_HEADER_KEY_ID; values sealed under an older id still
- * open while its source stays listed. An id not listed here is `tool_header_key_unknown`, never another key.
+ * The keys that seal and open headers, by key id: the one place a key comes from. `vs1` is VAULT_SECRET (a Worker
+ * secret in production, an env var self-hosted); `ss1` is the Secrets Store binding STORE_TOOL_HEADER_KEY, read with
+ * `await env.STORE_TOOL_HEADER_KEY.get()` on each use. Values sealed under any listed id open while its source is
+ * there. An id not listed here is `tool_header_key_unknown`, never another key.
  */
-const TOOL_HEADER_KEY_SOURCES: Readonly<Record<string, (env: ToolHeaderSealEnv) => Promise<string>>> = {
-  vs1: async (env) => vaultSecret(env),
+const TOOL_HEADER_KEY_SOURCES: Readonly<Record<string, { source: string; read: (env: ToolHeaderSealEnv) => Promise<string> }>> = {
+  vs1: { source: "VAULT_SECRET", read: async (env) => vaultSecret(env) },
+  ss1: {
+    source: `the Secrets Store secret bound as ${TOOL_HEADER_STORE_BINDING}`,
+    read: (env) => readStoreBinding(env, TOOL_HEADER_STORE_BINDING, 'Tool header key "ss1"'),
+  },
 };
-export const CURRENT_TOOL_HEADER_KEY_ID = "vs1";
+/** The key id when TOOL_HEADER_KEY_ID is unset. */
+export const DEFAULT_TOOL_HEADER_KEY_ID = "vs1";
+
+/** The key id that seals new values: TOOL_HEADER_KEY_ID, vs1 when unset. Another value is `invalid_setting`. */
+export function currentToolHeaderKeyId(env: ToolHeaderSealEnv): string {
+  const raw = env.TOOL_HEADER_KEY_ID?.trim();
+  if (!raw) return DEFAULT_TOOL_HEADER_KEY_ID;
+  if (!Object.hasOwn(TOOL_HEADER_KEY_SOURCES, raw)) {
+    throw new ApiError(500, "invalid_setting", `TOOL_HEADER_KEY_ID must be one of ${Object.keys(TOOL_HEADER_KEY_SOURCES).join(", ")} (it is "${raw}")`);
+  }
+  return raw;
+}
 
 export async function toolHeaderKey(env: ToolHeaderSealEnv, kid: string): Promise<string> {
   const source = Object.hasOwn(TOOL_HEADER_KEY_SOURCES, kid) ? TOOL_HEADER_KEY_SOURCES[kid] : undefined;
   if (!source) {
     throw new ApiError(500, "tool_header_key_unknown", `A stored header was sealed with key "${kid}", which this deployment does not have`);
   }
-  return source(env);
+  try {
+    return await source.read(env);
+  } catch (error) {
+    if (error instanceof SecretSourceError) throw new ApiError(503, "tool_header_key_unavailable", `${error.message} (${error.code})`);
+    throw error;
+  }
+}
+
+/** Per call: each key id is read once however many headers a config has. */
+type KeyReader = (kid: string) => Promise<string>;
+function keyReader(env: ToolHeaderSealEnv): KeyReader {
+  const keys = new Map<string, Promise<string>>();
+  return (kid) => {
+    let key = keys.get(kid);
+    if (!key) {
+      key = toolHeaderKey(env, kid);
+      keys.set(kid, key);
+    }
+    return key;
+  };
 }
 
 /** `seal` (default): new and old plain values are sealed when stored. `read`: values are stored as given; sealed ones still open. */
@@ -71,22 +118,26 @@ function label(owner: HeaderOwner, header: string): string {
   return `${owner.kind === "mcp" ? "MCP server" : "Webhook tool"} "${owner.name}" header "${header}"`;
 }
 
-async function openValue(env: ToolHeaderSealEnv, tenantId: string, owner: HeaderOwner, header: string, value: string): Promise<string> {
+async function openValue(keys: KeyReader, tenantId: string, owner: HeaderOwner, header: string, value: string): Promise<string> {
   const parsed = parseSealed(value);
   if (!parsed) throw new ApiError(500, "tool_header_unsealable", `${label(owner, header)} is a malformed sealed value`);
   let key: string;
   try {
-    key = await toolHeaderKey(env, parsed.kid);
+    key = await keys(parsed.kid);
   } catch (error) {
     if (error instanceof ApiError && error.code === "tool_header_key_unknown") {
       throw new ApiError(500, "tool_header_key_unknown", `${label(owner, header)} was sealed with key "${parsed.kid}", which this deployment does not have`);
+    }
+    if (error instanceof ApiError && error.code === "tool_header_key_unavailable") {
+      throw new ApiError(503, "tool_header_key_unavailable", `${label(owner, header)} was sealed with key "${parsed.kid}", which can't be read now: ${error.message}`);
     }
     throw error;
   }
   try {
     return await openSecretBound(parsed.sealed, key, aad(parsed.kid, tenantId, header));
   } catch {
-    throw new ApiError(500, "tool_header_unsealable", `${label(owner, header)} can't be decrypted with key "${parsed.kid}" (was VAULT_SECRET changed?). Set the header again`);
+    const source = TOOL_HEADER_KEY_SOURCES[parsed.kid]!.source;
+    throw new ApiError(500, "tool_header_unsealable", `${label(owner, header)} can't be decrypted with key "${parsed.kid}" (was ${source} changed?). Set the header again`);
   }
 }
 
@@ -104,27 +155,28 @@ export async function openToolHeaders(
   if (!headers) return headers;
   const entries = Object.entries(headers);
   if (!entries.some(([, v]) => isSealedHeaderValue(v))) return headers;
+  const keys = keyReader(env);
   const out: Record<string, string> = {};
   for (const [name, value] of entries) {
-    out[name] = isSealedHeaderValue(value) ? await openValue(env, tenantId, owner, name, value) : value;
+    out[name] = isSealedHeaderValue(value) ? await openValue(keys, tenantId, owner, name, value) : value;
   }
   return out;
 }
 
-async function sealValue(env: ToolHeaderSealEnv, tenantId: string, owner: HeaderOwner, header: string, value: string): Promise<string> {
+async function sealValue(env: ToolHeaderSealEnv, keys: KeyReader, tenantId: string, owner: HeaderOwner, header: string, value: string): Promise<string> {
   if (isSealedHeaderValue(value)) {
     // A sealed value given back (a config read and written again): kept when it opens for this header and tenant.
     try {
-      await openValue(env, tenantId, owner, header, value);
+      await openValue(keys, tenantId, owner, header, value);
     } catch (error) {
-      if (error instanceof ApiError && error.code === "tool_header_key_unknown") throw error;
+      if (error instanceof ApiError && (error.code === "tool_header_key_unknown" || error.code === "tool_header_key_unavailable")) throw error;
       throw new ApiError(400, "invalid_request", `${label(owner, header)}: a value starting with "${SEALED_HEADER_PREFIX}" is reserved for sealed values`);
     }
     return value;
   }
   if (toolHeaderSealingMode(env) === "read") return value;
-  const kid = CURRENT_TOOL_HEADER_KEY_ID;
-  return `${SEALED_HEADER_PREFIX}${kid}.${await sealSecretBound(value, await toolHeaderKey(env, kid), aad(kid, tenantId, header))}`;
+  const kid = currentToolHeaderKeyId(env);
+  return `${SEALED_HEADER_PREFIX}${kid}.${await sealSecretBound(value, await keys(kid), aad(kid, tenantId, header))}`;
 }
 
 type WithHeaders = { mcpServers?: McpServerSpec[] | null; tools?: CustomToolSpec[] | null };
@@ -152,10 +204,11 @@ async function mapHeaders<T extends WithHeaders>(
 
 /** The config with every header value sealed (or, with TOOL_HEADER_SEALING=read, as given). Inputs are not changed. */
 export async function sealConfigHeaders<T extends WithHeaders>(env: ToolHeaderSealEnv, tenantId: string, cfg: T): Promise<T> {
+  const keys = keyReader(env);
   return mapHeaders(cfg, async (owner, headers) => {
     const out: Record<string, string> = {};
     for (const [name, value] of Object.entries(headers)) {
-      out[name] = typeof value === "string" ? await sealValue(env, tenantId, owner, name, value) : value;
+      out[name] = typeof value === "string" ? await sealValue(env, keys, tenantId, owner, name, value) : value;
     }
     return out;
   });
@@ -166,6 +219,7 @@ export async function sealConfigHeaders<T extends WithHeaders>(env: ToolHeaderSe
  * can't be opened stays sealed: reads (redacted) still work, and the run or write that needs it fails by name.
  */
 export async function openConfigHeaders<T extends WithHeaders>(env: ToolHeaderSealEnv, tenantId: string, cfg: T): Promise<T> {
+  const keys = keyReader(env);
   return mapHeaders(cfg, async (owner, headers) => {
     const out: Record<string, string> = {};
     for (const [name, value] of Object.entries(headers)) {
@@ -174,7 +228,7 @@ export async function openConfigHeaders<T extends WithHeaders>(env: ToolHeaderSe
         continue;
       }
       try {
-        out[name] = await openValue(env, tenantId, owner, name, value);
+        out[name] = await openValue(keys, tenantId, owner, name, value);
       } catch (error) {
         if (!(error instanceof ApiError) || !error.code.startsWith("tool_header_")) throw error;
         out[name] = value;

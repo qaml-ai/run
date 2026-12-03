@@ -227,7 +227,10 @@ describe("example configs (wrangler.example.jsonc) match production", () => {
       for (const key of ["main", "compatibility_date", "compatibility_flags", "migrations", "rules", "limits", "assets"]) {
         assert.deepEqual(ex[key], prod[key], `${example}: ${key} differs from ${production}`);
       }
-      assert.deepEqual(declaredNames(ex, example).bindings.sort(), declaredNames(prod, production).bindings.sort(), `${example}: bindings differ`);
+      // Secrets Store bindings (STORE_*) are a deployment's choice of where its secrets live (SECRET_SOURCES), not part of
+      // the runtime: an example deploys without them.
+      const runtime = (names: string[]) => names.filter((n) => !n.startsWith("STORE_")).sort();
+      assert.deepEqual(runtime(declaredNames(ex, example).bindings), runtime(declaredNames(prod, production).bindings), `${example}: bindings differ`);
       const dos = (c: Record<string, unknown>) => (c.durable_objects as { bindings?: unknown[]; code_update_strategy?: unknown } | undefined);
       assert.deepEqual(dos(ex)?.bindings, dos(prod)?.bindings, `${example}: durable_objects.bindings differ`);
       assert.deepEqual(dos(ex)?.code_update_strategy, dos(prod)?.code_update_strategy, `${example}: code_update_strategy differs`);

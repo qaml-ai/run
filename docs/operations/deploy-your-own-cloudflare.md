@@ -191,6 +191,60 @@ The secrets file is a flat JSON object of name to value, for example
 `{"ADMIN_SECRET": "…", "VAULT_SECRET": "…", "TOOL_IDENTITY_PRIVATE_JWK": "{\"kty\":\"OKP\",…}"}`. A deploy only adds
 or changes the secrets in the file; it never deletes others.
 
+### Secrets Store
+
+A secret that several Workers share (the table's "Worker, ingress" rows) can live once in the account's
+[Secrets Store](https://developers.cloudflare.com/secrets-store/) instead of as a copy on each Worker, so a rotation is
+one change. It is optional; Worker secrets keep working. `SECRET_SOURCES` (a var, on each Worker that reads the secret)
+says where each one comes from, as comma-separated `NAME=source` entries:
+
+- `worker`, the default for a name not listed: the Worker secret of that name.
+- `store`: the Secrets Store binding `STORE_<NAME>`, read with `await env.STORE_<NAME>.get()` on each request. An
+  updated store value is used by the next request; nothing is cached.
+- `env`: a self-host environment variable of that name (read like `worker`).
+
+It takes `ADMIN_SECRET`, `CONSOLE_SESSION_SECRET`, `SCAN_LOGIN_ADMIN_TOKEN`, `SCAN_LOGIN_SECRET`, `TURNSTILE_SECRET`
+and `TURNSTILE_SITE_KEY`. Nothing falls back: a secret set to `store` is never read from a Worker secret of the same
+name. A missing binding answers `503 secret_binding_missing` and a failed read (the store secret does not exist or
+lacks the `workers` scope) `503 secret_store_unavailable`, on the requests that need that secret; the scan login door
+answers its fixed 503. `check:config` fails a config whose `SECRET_SOURCES` names a store secret with no
+`STORE_<NAME>` binding, and the deploy check (`scripts/check-deployed-config.ts`) fails before anything ships when a
+bound store secret does not exist.
+
+```sh
+npx wrangler secrets-store store list --remote                       # an account has one store; note its id
+npx wrangler secrets-store secret create <store-id> --name CAMELRUN_ADMIN_SECRET --scopes workers --remote   # prompts for the value
+npx wrangler secrets-store secret list <store-id> --remote           # names only; a value can't be read back
+```
+
+Bind it in each Worker's config, under the binding name `STORE_<NAME>`, and name it in `SECRET_SOURCES`:
+
+```jsonc
+"secrets_store_secrets": [
+  { "binding": "STORE_ADMIN_SECRET", "store_id": "<store-id>", "secret_name": "CAMELRUN_ADMIN_SECRET" }
+],
+"vars": { "SECRET_SOURCES": "ADMIN_SECRET=store" }
+```
+
+| Name | Kind | Workers | What it is |
+| --- | --- | --- | --- |
+| `SECRET_SOURCES` | var | Worker, ingress, scan-login-edge | Where the secrets above come from (default: all Worker secrets) |
+| `STORE_ADMIN_SECRET`, `STORE_CONSOLE_SESSION_SECRET`, `STORE_SCAN_LOGIN_ADMIN_TOKEN`, `STORE_TURNSTILE_SECRET`, `STORE_TURNSTILE_SITE_KEY` | Secrets Store binding | Worker, ingress | Those secrets, with `NAME=store` |
+| `STORE_SCAN_LOGIN_SECRET` | Secrets Store binding | Worker, scan-login-edge | `SCAN_LOGIN_SECRET`, with `SCAN_LOGIN_SECRET=store` |
+| `TOOL_HEADER_KEY_ID` | var | Worker | The key that seals new MCP and webhook tool header values: `vs1` (default, `VAULT_SECRET`) or `ss1` |
+| `STORE_TOOL_HEADER_KEY` | Secrets Store binding | Worker | Tool header key `ss1`: `openssl rand -base64 32` |
+
+Tool header keys are by id: a stored value carries the id of the key that sealed it and opens only with that key, so
+values sealed with `vs1` keep opening after `TOOL_HEADER_KEY_ID=ss1`, and `ss1` values need `STORE_TOOL_HEADER_KEY`
+bound (else the run that needs one fails with `tool_header_key_unavailable`). Never update the `ss1` store secret in
+place: every value sealed with it would fail with `tool_header_unsealable`. A new key is a new id with its own
+binding, in code. Switch to `ss1` in two deploys: first bind `STORE_TOOL_HEADER_KEY` (new values still `vs1`), then,
+once that deploy is more than 24 hours old (deferred Durable Object updates), set `TOOL_HEADER_KEY_ID=ss1`.
+
+Secrets Store is in open beta: one store per account, 100 secrets per account, a value up to 65,536 bytes. A deploy
+that binds a store secret needs an API token with Account > Secrets Store > Edit. Self-hosted (`self-host/`) there is
+no Secrets Store: leave `SECRET_SOURCES` unset or use `env`, and keep `TOOL_HEADER_KEY_ID` unset.
+
 ## Deploy
 
 Deploy in this order: the API Worker binds the first two, and the ingress binds the API Worker.
@@ -321,7 +375,7 @@ All in the example configs; you only change resource names.
 | `CAMELFS_URL` | `http://127.0.0.1:8790` | An external camelfsd, with `CAMELFS_BACKEND=http` (self-hosting) |
 | `AGENTCORE_COMPAT_ENABLED` | on | `false`, `0`, `off` or `no` answers 404 on the AgentCore routes |
 | `V1_MIGRATION` | `off` | camelAI's own v1 account claims (`claim`). Leave it `off` |
-| `TOOL_HEADER_SEALING` | `seal` | MCP server and webhook tool header values (tokens) are sealed with `VAULT_SECRET` when stored, and opened only for the outbound call. `read` stores new values as given and still opens sealed ones: use it for one deploy when you upgrade a deployment from before sealing, so a rollback finds no values the old code can't read, then remove it. Any other value is refused (`invalid_setting`) |
+| `TOOL_HEADER_SEALING` | `seal` | MCP server and webhook tool header values (tokens) are sealed when stored (with the key `TOOL_HEADER_KEY_ID` names, `VAULT_SECRET` by default; [Secrets Store](#secrets-store)), and opened only for the outbound call. `read` stores new values as given and still opens sealed ones: use it for one deploy when you upgrade a deployment from before sealing, so a rollback finds no values the old code can't read, then remove it. Any other value is refused (`invalid_setting`) |
 
 ### Model provider keys
 

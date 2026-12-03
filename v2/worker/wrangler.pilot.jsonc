@@ -28,6 +28,12 @@
   },
   "images": { "binding": "IMAGES" },
   "services": [{ "binding": "SVG_RENDERER", "service": "camelrun-v2-svg-renderer" }],
+  // The rehearsal for production's Secrets Store secrets (shared/secret-sources.ts), with the pilot's own values.
+  // Unused until SECRET_SOURCES and TOOL_HEADER_KEY_ID name them.
+  "secrets_store_secrets": [
+    { "binding": "STORE_ADMIN_SECRET", "store_id": "c8c66b0210e64900864182073dcd5e09", "secret_name": "CAMELRUN_PILOT_ADMIN_SECRET" },
+    { "binding": "STORE_TOOL_HEADER_KEY", "store_id": "c8c66b0210e64900864182073dcd5e09", "secret_name": "CAMELRUN_PILOT_TOOL_HEADER_KEY_SS1" }
+  ],
   // The ops rollup (v2/docs/OPS_ROLLUP.md). The pilot has no cron and reads live (OPS_REPORT_SOURCE); create the D1
   // and POST /v2/admin/ops/rollup to try it.
   "d1_databases": [

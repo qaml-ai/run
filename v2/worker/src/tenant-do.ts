@@ -1,6 +1,7 @@
 import { DurableObject } from "cloudflare:workers";
 import { createConsoleSessionCookie } from "../../shared/console-session.ts";
 import { SCAN_LOGIN_TTL_SECONDS } from "../../shared/scan-login.ts";
+import { readSecret } from "../../shared/secret-sources.ts";
 import { decodeBillingCursor, readBillingActivity, validateBillingLimit } from "./billing-activity.ts";
 import { recordDailyUsage, readUsageDays, readUsageByAgent } from "./tenant-usage.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
@@ -5971,8 +5972,10 @@ export class TenantDO extends DurableObject<Env> {
 
   async redeemScanLoginToken(hash: string, ip: string, requestUrl: string): Promise<string | null> {
     const account = this.readScanLoginAccount();
-    const secret = this.env.CONSOLE_SESSION_SECRET;
-    if (!account || !secret) return null;
+    if (!account) return null;
+    // A Durable Object's env has the Secrets Store binding, not the value (shared/secret-sources.ts).
+    const secret = await readSecret(this.env, "CONSOLE_SESSION_SECRET");
+    if (!secret) return null;
     this.ensureScanLoginTables();
     const sql = this.ctx.storage.sql;
     if (!sql.exec(
