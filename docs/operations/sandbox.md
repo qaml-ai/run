@@ -65,7 +65,8 @@ fresh from the committed head. Details are in `v2/README.md` and
   (`v2/worker/src/lib/exec-output.ts`).
 - An idle VM is reaped after `CAMELFS_VM_IDLE_TIMEOUT_S`, 60 s by default. A
   running command keeps its VM out of every reaper.
-- VM time is metered in milliseconds and billed at $0.00005 per second (`v2/worker/src/pi/models.ts`).
+- VM time is metered in milliseconds and billed at Cloudflare's cost for the sandbox's instance type, with no margin:
+  $0.00002056 per second at `standard-1` (the default) up to $0.0001114 at `standard-4` (`v2/worker/src/lib/vm-size.ts`).
 
 **Network.** Containers start with internet access (`enableInternet: true` in
 `v2/worker/src/camelfs/container-do.ts`), and there is no egress allowlist.

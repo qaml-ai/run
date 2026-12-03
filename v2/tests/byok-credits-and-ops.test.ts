@@ -54,7 +54,7 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
       }
       if (url === "/v1/vms/vm_byok_1/exec" && req.method === "POST") {
         vmExecCalls++;
-        // 100,000 ms (100 VM seconds) @ $0.05 / 1000s = $0.005 exact VM infra charge
+        // 100,000 ms (100 VM seconds) at standard-1's $0.00002056/s (Cloudflare's cost) = $0.002056 exact VM infra charge
         res.end(
           JSON.stringify({
             execId: String(body.execId ?? "exec_1"),
@@ -368,7 +368,7 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
 
   // Check billing after BYOK run:
   // - balanceUsd stays EXACTLY $0.00 (never debited for BYOK LLM tokens, never driven negative!)
-  // - infraCreditUsd was debited by exactly $0.005 (100 VM seconds @ $0.05/1000s) -> $4.995
+  // - infraCreditUsd was debited by exactly $0.002056 (100 VM seconds at standard-1's $0.00002056/s) -> $4.997944
   const googleBilling1 = (await (await tenantReq(googleUser.apiKey, "/v2/billing")).json()) as {
     balanceUsd: number;
     infraCreditUsd?: number;
@@ -379,7 +379,7 @@ test("BYOK zero-balance bypass, dual free-credit policy, operator revenue exclus
   assert.equal(googleBilling1.balanceUsd, 0, "BYOK run must NOT debit balanceUsd or drive it negative");
   // ...plus agent time (AGENT_TIME_USD_PER_HOUR of running wall clock, BYOK included): millionths of a dollar for this short run.
   assert.ok(
-    googleBilling1.infraCreditUsd! <= 4.995 && googleBilling1.infraCreditUsd! > 4.99,
+    googleBilling1.infraCreditUsd! <= 4.997944 && googleBilling1.infraCreditUsd! > 4.997,
     `BYOK VM + agent-time infra cost must draw from infraCreditUsd, got ${googleBilling1.infraCreditUsd}`,
   );
   const byokUsageRow = googleBilling1.usage.find((u) => u.model === "anthropic/claude-sonnet-5-5");

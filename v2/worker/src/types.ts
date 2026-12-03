@@ -10,6 +10,7 @@ import type { CamelfsLineageDO } from "./camelfs/lineage-do.ts";
 import type { WorkspaceAccess } from "./lib/workspace-access.ts";
 import type { SandboxEnvironment } from "./lib/sandbox-env.ts";
 import type { DelegateRoster } from "./lib/delegate-roster.ts";
+import type { VmSize } from "./lib/vm-size.ts";
 import type { CamelfsContainerDO } from "./camelfs/container-do.ts";
 import type { SignupGuardDO } from "./signup-guard-do.ts";
 import type { BrowserConfig } from "./browser.ts";
@@ -153,6 +154,8 @@ export interface Env {
   CAMELFS_CONTAINER_INSTANCE?: string;
   /** "true": test runs may hold a lineage's checkpoint at a named step or drop one delta ack (tests only). */
   CAMELFS_TEST_HOOKS?: string;
+  /** "on": an agent's `sandbox.instanceType` starts its VM at that size (lib/vm-size.ts). Otherwise another size than the default is 501. */
+  CAMELFS_VM_SIZES?: string;
   /** Idle seconds before a workspace VM is reaped (default 60). */
   CAMELFS_VM_IDLE_TIMEOUT_S?: string;
   /** Test-only overrides of the lineage DO storage maintenance budgets (bytes). */
@@ -432,6 +435,11 @@ export interface AgentConfig {
    * facade from an agent's `multiagent` roster. Absent: any definition or none.
    */
   delegateRoster?: DelegateRoster;
+  /**
+   * The workspace VM's instance type (`sandbox.instanceType` on the API, lib/vm-size.ts). Absent: the deployment's
+   * default (`CAMELFS_CONTAINER_INSTANCE`, `standard-1`), which is never stored.
+   */
+  instanceType?: VmSize;
   createdAt: number;
   updatedAt: number;
 }
@@ -468,8 +476,11 @@ export interface AgentUpsertInput {
   search?: SearchConfig | null;
   /** `{ readOnly?: boolean, readOnlyPaths?: string[], sessionDir?: boolean, memoryDir?: boolean }`; `null` makes the workspace writable again. */
   workspace?: WorkspaceAccess | null;
-  /** `{ packages?, setup?, env?, files? }`; `null` returns to the bare image. */
-  sandbox?: SandboxEnvironment | null;
+  /**
+   * `{ packages?, setup?, env?, files?, instanceType? }`: the environment and the VM's instance type (lib/vm-size.ts),
+   * replaced together; `null` returns to the bare image at the default instance type.
+   */
+  sandbox?: (SandboxEnvironment & { instanceType?: VmSize | null }) | null;
   /** See `AgentConfig.delegateRoster`; `null` clears it. */
   delegateRoster?: DelegateRoster | null;
   /** Optional first run prompt to create + start an agent in a single HTTP request. */
@@ -504,6 +515,13 @@ export interface RunUsage {
   cacheWriteTokens?: number;
   costUsd: number;
   vmMs: number;
+  /**
+   * What `vmMs` cost (included in `costUsd`): each command's VM time at its instance type's price, Cloudflare's cost
+   * with no margin (lib/vm-size.ts). Absent on runs from before per-size prices and on runs with no VM time.
+   */
+  vmUsd?: number;
+  /** `vmMs` by the instance type the VM ran at (`standard-1`...): the effective size of the run's VM time. */
+  vmMsByInstanceType?: Partial<Record<VmSize, number>>;
   /** Wall-clock ms the run spent in `running` status (not queued / input_required); billed at AGENT_TIME_USD_PER_HOUR (not metered while parked on a signal). */
   agentMs?: number;
   /** web_search calls a provider answered, and what they cost (included in `costUsd`; $0 on the tenant's own key). */

@@ -101,6 +101,7 @@ import { callWebhookTool, createCodemodeFsGlobals, executeWebFetch, executeWebho
 import { urlHostAllowed } from "../lib/network-policy.ts";
 import { readySandboxEnvironment } from "../camelfs/environments.ts";
 import type { VmEnvironment } from "../camelfs/container-do.ts";
+import { effectiveVmSize, type VmSize } from "../lib/vm-size.ts";
 
 /** How long a bash command waits for its environment's build (packages install once, then every VM boots ready). */
 const ENVIRONMENT_COMMAND_WAIT_MS = 10 * 60_000;
@@ -159,6 +160,7 @@ import {
   hasKnownModelPrice,
   accrueAgentTime,
   calculatePiCostUsd,
+  calculateVmCostUsd,
   completePiModel,
   createProviderRequestExtension,
   agentThinkingLevel,
@@ -893,6 +895,7 @@ export class PiAgentEngine {
       // Read per call: a config change takes effect at the next command (the VM is replaced, never reused).
       getWorkspaceAccess: () => this.host.getConfig().workspace,
       resolveEnvironment: () => this.resolveSandboxEnvironment(ENVIRONMENT_COMMAND_WAIT_MS),
+      getInstanceType: () => this.host.getConfig().instanceType,
       getResolvedSkills: () => this.getResolvedSkills(),
       onFilesChanged: (files) => this.recordFilesChanged(files),
       onRepoCommit: (repoId, commit) => this.updateRepoCommit(cfg.tenantId, repoId, commit),
@@ -921,11 +924,11 @@ export class PiAgentEngine {
       clearVmSession: (branch, vmId) => {
         sql.exec("DELETE FROM vm_session WHERE branch = ?1 AND vm_id = ?2", branch, vmId);
       },
-      onVmBillableMs: (billableMs) => {
+      onVmBillableMs: (billableMs, size) => {
         if (Number.isFinite(billableMs) && billableMs > 0) {
           opts?.onBillableMs?.(billableMs);
         }
-        const pending = this.recordVmBillableMs(billableMs, opts?.standaloneByok, opts?.standaloneModel);
+        const pending = this.recordVmBillableMs(billableMs, effectiveVmSize(size, this.host.env), opts?.standaloneByok, opts?.standaloneModel);
         this.host.ctx.waitUntil(pending);
         opts?.onStandaloneSettlement?.(pending);
       },
@@ -1003,14 +1006,15 @@ export class PiAgentEngine {
     this.renewConcurrencySlotIfDue(tracker, Date.now() + boundedS * 1000 + SLOT_RENEW_INTERVAL_MS);
   }
 
-  private async recordVmBillableMs(billableMs: number, standaloneByok?: boolean, standaloneModel?: string): Promise<void> {
+  /** MONEY: a command's VM time, at the price of the instance type it ran at (lib/vm-size.ts, Cloudflare's cost). */
+  private async recordVmBillableMs(billableMs: number, size: VmSize, standaloneByok?: boolean, standaloneModel?: string): Promise<void> {
     if (!Number.isFinite(billableMs) || billableMs <= 0) return;
     const tracker = this.getOrRehydrateActiveTracker();
     const cfg = this.host.readConfigOrNull();
     if (!cfg) return;
     if (tracker?.needsLegacyDefault) await this.pinLegacyModel(tracker, cfg);
     const model = tracker?.billingModel ?? standaloneModel ?? (await this.resolveDefaultConfig(cfg)).model;
-    const addedCost = calculatePiCostUsd(model, 0, 0, billableMs, 0);
+    const addedCost = calculateVmCostUsd(billableMs, size);
     if (!tracker) {
       // MONEY: standalone VM execution (e.g. workflow bash step outside an active run) must still
       // record a durable charge-owed row in SQLite and flush it to TenantDO.
@@ -1024,8 +1028,9 @@ export class PiAgentEngine {
           inputTokens: 0,
           outputTokens: 0,
           vmMs: billableMs,
+          vmUsd: addedCost,
           costUsd: addedCost,
-          note: `Workflow VM ${cfg.key} (${cfg.id})`,
+          note: `Workflow VM ${cfg.key} (${cfg.id}) at ${size}`,
           agentId: cfg.id,
           ...(standaloneByok ? { byok: true } : {}),
         },
@@ -1034,6 +1039,8 @@ export class PiAgentEngine {
     }
     this.renewConcurrencySlotIfDue(tracker);
     tracker.usage.vmMs += billableMs;
+    tracker.usage.vmUsd = Number(((tracker.usage.vmUsd ?? 0) + addedCost).toFixed(8));
+    tracker.usage.vmMsByInstanceType = { ...tracker.usage.vmMsByInstanceType, [size]: (tracker.usage.vmMsByInstanceType?.[size] ?? 0) + billableMs };
     tracker.usage.costUsd = Number((tracker.usage.costUsd + addedCost).toFixed(8));
     this.persistTrackerProgress(tracker);
   }
@@ -3455,6 +3462,7 @@ export class PiAgentEngine {
               outputTokens: usage.outputTokens,
               cacheReadTokens: usage.cacheReadTokens ?? 0,
               vmMs: usage.vmMs,
+              ...(usage.vmUsd !== undefined ? { vmUsd: usage.vmUsd } : {}),
               agentMs: usage.agentMs ?? 0,
               costUsd: usage.costUsd,
               note: `Agent ${billingCfg.key} (${billingCfg.id})`,

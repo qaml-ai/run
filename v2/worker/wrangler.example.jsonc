@@ -35,6 +35,8 @@
     "STRIPE_MODE": "test",
     "CAMELFS_BACKEND": "cloudflare",
     "CAMELFS_CONTAINER_INSTANCE": "standard-1",
+    // "on": an agent's sandbox.instanceType (standard-1 to standard-4) starts its workspace at that size.
+    "CAMELFS_VM_SIZES": "on",
     // A model one of your platform keys serves (GET /v2/models lists them).
     "DEFAULT_MODEL": "anthropic/claude-sonnet-5-5",
     "TOOL_IDENTITY_ISSUER": "https://run.example.com/v2",

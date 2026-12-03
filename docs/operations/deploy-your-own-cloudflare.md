@@ -323,7 +323,8 @@ All in the example configs; you only change resource names.
 | `DEFAULT_MODEL` | `azure/gpt-6.1-terra` | The model of agents that name none. Set one your keys serve |
 | `DURABLE_TASK_ENGINE` | none (required) | The engine of durable tasks (agent deletion, the ops rollup, OpenAI automations, the abuse stop and recovery): `cloudflare_workflows`, the Workflow bindings above (the example config), or `durable_object`, camelRun's own engine on a `DURABLE_TASK_DO` Durable Object (the self-host configs; [Durable tasks](self-host.md#durable-tasks)). Unset or unknown: those tasks answer `503 durable_task_engine_not_selected` / `durable_task_engine_unknown` |
 | `CAMELFS_BACKEND` | `cloudflare` when the camelFS DO and bucket are bound and `CAMELFS_URL` is unset | `cloudflare` (native, this guide) or `http` (an external camelfsd). Set it explicitly |
-| `CAMELFS_CONTAINER_INSTANCE` | `standard-1` | The Containers instance type of a workspace |
+| `CAMELFS_CONTAINER_INSTANCE` | `standard-1` | The default Containers instance type of a workspace (`standard-1` to `standard-4`), for agents that name none |
+| `CAMELFS_VM_SIZES` | off | `on` starts the workspace of an agent with a `sandbox.instanceType` (the OpenAI facade's `container_size` maps onto it) at that Containers instance type, `standard-1` to `standard-4`, chosen per start under the `durable_object` scheduling policy (one container class serves every size). VM time is billed at Cloudflare's cost for the size. Off, the default is accepted and any other size is `501 instance_type_unsupported` (`400 unsupported_parameter` on the OpenAI facade). Leave it off on a self-hosted workerd (Docker containers) |
 | `CAMELFS_VM_IDLE_TIMEOUT_S` | `60` | Idle seconds before a workspace container is stopped |
 | `CAMELFS_TEST_HOOKS` | unset | Test only (the E2E suite's own Worker config): `true` lets a test hold a lineage's next checkpoint at a named step or drop its next delta ack. Never set it in a deployment |
 | `CAMELFS_URL` | `http://127.0.0.1:8790` | An external camelfsd, with `CAMELFS_BACKEND=http` (self-hosting) |
@@ -572,7 +573,7 @@ pages for current rates.
   command.
 - **Running**: Workers requests and CPU, Durable Object requests and duration, and Containers while a workspace runs,
   billed for the instance type's memory, CPU and disk (`standard-1` by default; `CAMELFS_CONTAINER_INSTANCE` picks
-  another).
+  another; with `CAMELFS_VM_SIZES=on`, an agent's `sandbox.instanceType` picks its own).
 - **Browser**: Browser Run browser-hours (Kitesurf is free while in beta; Chromium is billed per hour).
 - **Search**: AI Gateway credits for each Cloudflare Web Search (Ceramic is about $0.00025 a search); direct
   providers bill your key with them.

@@ -36,7 +36,13 @@ export interface OwedSettlement {
    * The settlement input as the engine knew it when the work finished. For a BYOK run `costUsd` is the catalog
    * cost and `byok` is set; `deliverSettlement` sends the VM-time cost instead and TenantDO applies infra credit.
    */
-  input: Omit<SettleUsageInput, "refId">;
+  input: Omit<SettleUsageInput, "refId"> & {
+    /**
+     * What `vmMs` cost at each command's instance type (lib/vm-size.ts), already in `costUsd`: a BYOK run is repriced
+     * from it. Kept here, not sent to TenantDO. Absent on rows from before per-size prices (all at the default size).
+     */
+    vmUsd?: number;
+  };
 }
 
 type SettlementRow = {
@@ -273,9 +279,12 @@ export async function deliverSettlement(env: Env, owed: OwedSettlement, sql?: Sq
   }
   let costUsd = owed.input.costUsd;
   if (owed.kind === "run" && owed.input.byok === true) {
-    costUsd = Number((calculatePiCostUsd("mock", 0, 0, owed.input.vmMs, 0) + calculateAgentTimeCostUsd(owed.input.agentMs ?? 0)).toFixed(8));
+    // VM time at each command's instance type (vmUsd); a row from before per-size prices ran at the default size.
+    const vmUsd = owed.input.vmUsd ?? calculatePiCostUsd("mock", 0, 0, owed.input.vmMs, 0);
+    costUsd = Number((vmUsd + calculateAgentTimeCostUsd(owed.input.agentMs ?? 0)).toFixed(8));
   }
-  await tenantStub.settleUsage({ ...owed.input, model, refId: owed.refId, costUsd });
+  const { vmUsd: _vmUsd, ...input } = owed.input;
+  await tenantStub.settleUsage({ ...input, model, refId: owed.refId, costUsd });
 }
 
 function parseRow(row: SettlementRow): OwedSettlement {

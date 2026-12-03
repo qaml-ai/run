@@ -245,6 +245,20 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     reused under another environment. A backend without container snapshots (a local daemon override) refuses it
     (`501 environment_unsupported`). Limits: 500 packages per manager, 50 setup commands of up to 64 KiB, 100
     variables, 100 files (768 KiB of base64), 1 MiB as JSON in all, a 12-minute install.
+  - `sandbox.instanceType` sizes the agent's VM: `standard-1` (the default: 1/2 vCPU, 4 GiB memory, 8 GB disk),
+    `standard-2` (1 vCPU, 6 GiB, 12 GB), `standard-3` (2 vCPU, 8 GiB, 16 GB) or `standard-4` (4 vCPU, 12 GiB, 20 GB),
+    Cloudflare Containers' instance types. It may stand alone (`sandbox: { instanceType: "standard-2" }`, the bare
+    image) or with an environment, whose one snapshot serves every size. `sandbox` is replaced as a whole: one without
+    `instanceType` returns to the default, `null` clears both, and an upsert without `sandbox` keeps both. Any other
+    value is `400 invalid_instance_type`. A deployment that cannot choose a size (a local or self-hosted daemon, or
+    `CAMELFS_VM_SIZES` off) accepts the default and answers `501 instance_type_unsupported` for any other size; a VM
+    never runs at a size other than the one asked for. The upsert response and `GET /v2/agents/:idOrKey` always carry
+    the effective size, `sandbox.instanceType`. The size is pinned when a VM boots: a change applies at the agent's
+    next command, which syncs the running VM's workspace, stops it (its processes end) and boots one at the new size;
+    a command already running finishes at the old size. Delegated children run at their parent's size. VM time is
+    billed per command at the size's Cloudflare cost with no margin (`docs/pricing.md`): per second $0.00002056 at
+    `standard-1`, $0.00003584 at `standard-2`, $0.00006112 at `standard-3`, $0.0001114 at `standard-4`. Run usage
+    itemizes it as `vmUsd` and `vmMsByInstanceType`.
   - In the sandbox `/workspace` is the workspace root (a link to the VM's workspace mount), for `bash` as for the
     file tools; a read-only policy holds through it.
   - `workspace: { sessionDir: true }` (alone or with a read-only policy) gives the sandbox Claude Managed Agents'
@@ -259,7 +273,7 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     policy 5 and daemon protocol 7, and is confirmed by the daemon; only the Cloudflare Containers backend links it (an
     external `CAMELFS_URL` backend answers `501 workspace_memory_dir_unsupported`).
   - Sandbox policies are confirmed, never assumed. The agent's object, the lineage, the container and the daemon each
-    echo the `network`, `workspace` and `sandbox` environment they applied; a missing or different echo (code from before the policy,
+    echo the `network`, `workspace`, `sandbox` environment and `sandbox.instanceType` they applied (the instance type needs AgentDO policy 7); a missing or different echo (code from before the policy,
     during a rollout) is refused with `503 sandbox_policy_unconfirmed`, before any command runs. An unrestricted,
     writable agent needs no echo.
   - `search: { provider?, fallback?: string[] }` (or `null`) picks `web_search`'s provider: `cloudflare-ceramic`,

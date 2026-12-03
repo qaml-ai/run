@@ -73,7 +73,7 @@ describe("normalizeSandboxEnvironment", () => {
     assertEnvironmentNetwork(normalizeSandboxEnvironment({ packages: { system: ["units"] } }), { allowedHosts: [] });
   });
   it("stores system packages only in an agent object that confirms them (policy 6)", () => {
-    assert.equal(SANDBOX_POLICY_VERSION, 6);
+    assert.ok(SANDBOX_POLICY_VERSION >= 6); // 7 added sandbox.instanceType
     assert.equal(requiredSandboxPolicyVersion(null, normalizeSandboxEnvironment({ packages: { system: ["units"] } })), 6);
     assert.equal(requiredSandboxPolicyVersion(null, normalizeSandboxEnvironment({ packages: { pip: ["x"] } })), 2);
   });

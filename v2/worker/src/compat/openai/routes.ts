@@ -27,6 +27,7 @@ import { attachImages, checkImage, fetchImageUrl, MAX_IMAGE_BYTES, type StoredIm
 import { CompatError } from "../anthropic/errors.ts";
 import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "../../camelfs/environments.ts";
 import type { SandboxEnvStatus } from "../../lib/sandbox-env.ts";
+import { vmSizesSupported } from "../../lib/vm-size.ts";
 import type { DirectHandlers } from "../anthropic/routes.ts";
 import { errorResponse, invalid, notFound, OpenAICompatError, typeForStatus, unsupported } from "./errors.ts";
 import { deleteFile, fileContent, loadFile, MAX_FILE_BYTES, NS_FILE, parseExpiresAfter, parseFilename, parsePurpose, putFile, readFileBytes, tooLarge, USABLE_PURPOSES, type OpenAIFileDoc } from "./files.ts";
@@ -347,9 +348,25 @@ async function resolveEnvironment(
     const stored = prefetched !== undefined ? prefetched : await docGet(ctx, KIND_ENV, env.environment_id);
     if (!stored) throw notFound("environment", env.environment_id);
     if (vaults && Array.isArray(stored.vault_ids)) vaults.ids = stored.vault_ids as string[];
-    return stored.environment as EnvironmentResource;
+    return withContainerSize(ctx, stored.environment as EnvironmentResource, param);
   }
-  return normalizeHostedEnvironment(env, randomId("env", 12), param, { allowFiles: true });
+  return withContainerSize(ctx, normalizeHostedEnvironment(env, randomId("env", 12), param, { allowFiles: true }), param);
+}
+
+/**
+ * The session's `container_size`: the tier asked for, which becomes the session agent's `sandbox.instanceType`
+ * (`OPENAI_CONTAINER_INSTANCE_TYPES`: small → standard-2, medium → standard-3, large → standard-4). Omitted, the session
+ * runs at camelRun's default (`standard-1`, 1/2 vCPU and 4 GiB), which is none of OpenAI's tiers, so it is reported as
+ * `null` ("unknown or outside the public tiers", as OpenAI's type allows). A deployment that cannot size VMs
+ * (`CAMELFS_VM_SIZES` off: a local or self-hosted daemon) refuses a tier with a 400, never runs it at another size.
+ */
+function withContainerSize(ctx: Ctx, env: EnvironmentResource, param: string): EnvironmentResource {
+  if (env.type !== "openai_hosted") return env;
+  const asked = (env.container_size as string | null | undefined) ?? null;
+  if (asked && !vmSizesSupported(ctx.env)) {
+    throw unsupported("`container_size` on this camelRun deployment (it needs Cloudflare Containers with CAMELFS_VM_SIZES=on)", `${param}.container_size`);
+  }
+  return { ...env, container_size: asked };
 }
 
 /** The inline `environment.files` of a session create body, ready to write (none for `environment_id` or `none`). */
@@ -2035,6 +2052,8 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
       );
     }
     const resource = normalizeHostedEnvironment(env, randomId("env", 12), "environment");
+    // Checked now (a size on a deployment without sizes is a 400); applied per session, as the session's.
+    withContainerSize(ctx, resource, "environment");
     // Up to 10 vaults: every session created from the environment gets them (with its own `vault_ids`).
     const vaultIds = await environmentVaultIds(ctx, body.vault_ids);
     await docPut(ctx, KIND_ENV, String(resource.id), { environment: resource, ...(vaultIds.length > 0 ? { vault_ids: vaultIds } : {}) });

@@ -38,6 +38,7 @@ import { randomId } from "../crypto.ts";
 import { imageHeader, imageIntact } from "../lib/image-header.ts";
 import { sandboxNetworkKey, type NetworkPolicy } from "../lib/network-policy.ts";
 import { assertSandboxPolicyConfirmed, sandboxPolicyKey, sandboxPolicyKeys } from "../lib/sandbox-policy.ts";
+import { vmSizeKey, type VmSize } from "../lib/vm-size.ts";
 import { getSkillStore, SKILL_SLUG_REGEX, type SkillRecord } from "../skills.ts";
 import { deniesRemove, deniesWrite, hasWorkspacePolicy, isRestricted, workspaceAccessKey, type WorkspaceAccess } from "../lib/workspace-access.ts";
 import { extractApiError, type Env } from "../types.ts";
@@ -156,6 +157,7 @@ export interface CamelFsClientLike {
     network?: NetworkPolicy;
     access?: WorkspaceAccess;
     environment?: { envKey: string; snapshotId: string };
+    size?: VmSize;
   }): Promise<CamelFsVmInfo>;
   execVm(vmId: string, lineage: string, req: CamelFsVmExecRequest): Promise<CamelFsVmExecResult>;
   /** Throws when the backend cannot limit a VM's network (see `CamelFsClient.assertCanLimitNetwork`). */
@@ -187,6 +189,11 @@ export interface CamelFsExecutionEnvOptions {
    * throws on a failed one, never falls back to the bare image. Absent or resolving to null: the bare image.
    */
   resolveEnvironment?: () => Promise<{ envKey: string; snapshotId: string } | null>;
+  /**
+   * The agent's instance type (lib/vm-size.ts), read per command; absent: the deployment's default. A VM booted at
+   * another size is not reused: the next command syncs and replaces it.
+   */
+  getInstanceType?: () => VmSize | undefined;
   getResolvedSkills?: () => Promise<SkillRecord[]>;
   /** Optional pre-built or mocked CamelFS client (defaults to `new CamelFsClient(env, tenantId)`). */
   client?: CamelFsClientLike;
@@ -200,7 +207,8 @@ export interface CamelFsExecutionEnvOptions {
   clearVmSession?: (branch: string, vmId: string) => void;
   /** A bash command is about to be dispatched for up to timeoutS (keeps the run's concurrency lease alive). */
   onVmExecStart?: (timeoutS: number) => void;
-  onVmBillableMs?: (billableMs: number) => void;
+  /** A command's billable VM time and the instance type its VM runs at (null: the deployment's default). */
+  onVmBillableMs?: (billableMs: number, size: VmSize | null) => void;
 }
 
 const WORKSPACE_ROOT = "/workspace";
@@ -1196,10 +1204,12 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
 
         const access = opts.getWorkspaceAccess?.();
         const environment = (await opts.resolveEnvironment?.()) ?? null;
-        const vmAccess = { ...(hasWorkspacePolicy(access) ? { access } : {}), ...(environment ? { environment } : {}) };
+        // The agent's own instance type (absent: the deployment's default), applied when its VM boots.
+        const size = opts.getInstanceType?.() ?? null;
+        const vmAccess = { ...(hasWorkspacePolicy(access) ? { access } : {}), ...(environment ? { environment } : {}), ...(size ? { size } : {}) };
         // The policy a VM must run under, confirmed by the lineage DO on every boot; a cached VM is reused only when it
         // was booted under the same one (a cache entry from before policies counts as unrestricted and writable).
-        const policy = sandboxPolicyKeys(network, access, environment?.envKey);
+        const policy = sandboxPolicyKeys(network, access, environment?.envKey, vmSizeKey(size));
         const policyKey = sandboxPolicyKey(policy);
         let session = opts.getVmSession?.(branch, policyKey) ?? null;
         let bootMs = 0;
@@ -1239,6 +1249,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           networkKey: sandboxNetworkKey(network),
           accessKey: workspaceAccessKey(access),
           envKey: environment?.envKey ?? "",
+          sizeKey: vmSizeKey(size),
           commit: {
             author: `agent:${opts.agentId}`,
             message: `bash: ${commandStr.slice(0, 72)}`,
@@ -1305,7 +1316,8 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           commandMs: execRes.durationMs,
           totalMs: Date.now() - waitStartedAt,
         }));
-        opts.onVmBillableMs?.(execRes.billableMs || execRes.durationMs || 0);
+        // Billed at the instance type this command's VM confirmed it runs at (the policy check above).
+        opts.onVmBillableMs?.(execRes.billableMs || execRes.durationMs || 0, size);
         if (execRes.commit?.filesChanged?.length) {
           opts.onFilesChanged?.(execRes.commit.filesChanged);
         }

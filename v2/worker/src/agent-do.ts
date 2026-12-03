@@ -3269,9 +3269,11 @@ export class AgentDO extends DurableObject<Env> {
   // ---- Native Durable Object RPC Methods ----
 
   async initAgent(
-    incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "workspace" | "sandbox" | "delegateRoster">> & {
+    incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "workspace" | "sandbox" | "delegateRoster" | "instanceType">> & {
       /** `null` returns to the bare image. */
       sandbox?: AgentConfig["sandbox"] | null;
+      /** `null` returns to the deployment's default instance type. */
+      instanceType?: AgentConfig["instanceType"] | null;
       /** `null` clears the roster. */
       delegateRoster?: AgentConfig["delegateRoster"] | null;
       builtinTools?: string[] | null;
@@ -3392,6 +3394,12 @@ export class AgentDO extends DurableObject<Env> {
       ...(() => {
         const roster = incoming.delegateRoster !== undefined ? incoming.delegateRoster : existing?.delegateRoster;
         return roster ? { delegateRoster: roster } : {};
+      })(),
+      ...(() => {
+        // Normalized by the Worker (lib/vm-size.ts normalizeInstanceType: the default is null); stored as given. A
+        // change applies at the agent's next command: a VM at the old size is synced and replaced, not resized.
+        const instanceType = incoming.instanceType !== undefined ? incoming.instanceType : existing?.instanceType;
+        return instanceType ? { instanceType } : {};
       })(),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
@@ -3895,6 +3903,8 @@ export class AgentDO extends DurableObject<Env> {
       ...(cfg.search ? { search: cfg.search } : {}),
       ...(hasWorkspacePolicy(cfg.workspace) ? { workspace: cfg.workspace } : {}),
       ...(cfg.sandbox ? { sandbox: cfg.sandbox } : {}),
+      // Absent: the deployment's default (the Worker reports the effective one as `sandbox.instanceType`).
+      ...(cfg.instanceType ? { instanceType: cfg.instanceType } : {}),
       ...(cfg.delegateRoster ? { delegateRoster: cfg.delegateRoster } : {}),
       // The channel it answers on (a channel's own agent, or an existing agent a channel answers as, #1388).
       ...(cfg.channel ? { channel: cfg.channel } : {}),

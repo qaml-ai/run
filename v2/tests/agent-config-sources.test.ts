@@ -27,22 +27,46 @@ const LIMITED = {
 };
 
 describe("resolveAgentPolicy", () => {
+  // A deployment without instance types (the default only), and one with them (Cloudflare Containers, sizes on).
+  const NO_SIZES = {};
+  const SIZES = { CAMELFS_VM_SIZES: "on", CAMELFS_CONTAINER_DO: {} as never };
   it("takes each field from the last layer that sets it, keeping an empty list and null", () => {
-    assert.deepEqual(resolveAgentPolicy({ ...LIMITED, sandbox: { packages: { pip: ["requests"] } } }, null, {}), {
+    assert.deepEqual(resolveAgentPolicy(NO_SIZES, { ...LIMITED, sandbox: { packages: { pip: ["requests"] } } }, null, {}), {
       builtinTools: [],
       approvalRequired: ["bash"],
       network: { allowedHosts: ["example.com"] },
       workspace: { readOnlyPaths: ["ref"] },
       sandbox: { packages: { pip: ["requests"] } },
+      instanceType: null,
     });
-    assert.deepEqual(resolveAgentPolicy(LIMITED, { network: null }, { workspace: null, builtinTools: null }), {
+    assert.deepEqual(resolveAgentPolicy(NO_SIZES, LIMITED, { network: null }, { workspace: null, builtinTools: null }), {
       builtinTools: null,
       approvalRequired: ["bash"],
       network: null,
       workspace: null,
     });
-    assert.deepEqual(resolveAgentPolicy(null, {}, {}), {});
-    assert.throws(() => resolveAgentPolicy({ network: "everything" as never }), /network/);
+    assert.deepEqual(resolveAgentPolicy(NO_SIZES, null, {}, {}), {});
+    assert.throws(() => resolveAgentPolicy(NO_SIZES, { network: "everything" as never }), /network/);
+  });
+  it("splits sandbox.instanceType from the environment; the default is stored as none", () => {
+    assert.deepEqual(resolveAgentPolicy(SIZES, { sandbox: { instanceType: "standard-3" } }), { sandbox: null, instanceType: "standard-3" });
+    assert.deepEqual(
+      resolveAgentPolicy(SIZES, { sandbox: { packages: { pip: ["requests"] }, instanceType: "standard-2" } }),
+      { sandbox: { packages: { pip: ["requests"] } }, instanceType: "standard-2" },
+    );
+    // A later layer's sandbox replaces both: naming no instance type is the default.
+    assert.deepEqual(resolveAgentPolicy(SIZES, { sandbox: { instanceType: "standard-4" } }, { sandbox: { packages: { npm: ["tsx"] } } }), {
+      sandbox: { packages: { npm: ["tsx"] } },
+      instanceType: null,
+    });
+    assert.deepEqual(resolveAgentPolicy(SIZES, { sandbox: { instanceType: "standard-1" } }), { sandbox: null, instanceType: null });
+    assert.throws(() => resolveAgentPolicy(SIZES, { sandbox: { instanceType: "large" as never } }), /instanceType/);
+    // Without sizes the default is still accepted; another size is a named 501, never the default instead.
+    assert.deepEqual(resolveAgentPolicy(NO_SIZES, { sandbox: { instanceType: "standard-1" } }), { sandbox: null, instanceType: null });
+    assert.throws(
+      () => resolveAgentPolicy(NO_SIZES, { sandbox: { instanceType: "standard-2" } }),
+      (err: unknown) => (err as { status?: number; code?: string }).status === 501 && (err as { code?: string }).code === "instance_type_unsupported",
+    );
   });
 });
 
@@ -112,7 +136,7 @@ describe("agents made from definitions, channels and imports", () => {
     const { builtinTools, approvalRequired, network, workspace, sandbox } = got.body;
     return { builtinTools, approvalRequired, network, workspace, sandbox };
   };
-  const limited = { builtinTools: [], approvalRequired: ["bash"], network: { allowedHosts: ["example.com"] }, workspace: { readOnlyPaths: ["ref"] }, sandbox: undefined };
+  const limited = { builtinTools: [], approvalRequired: ["bash"], network: { allowedHosts: ["example.com"] }, workspace: { readOnlyPaths: ["ref"] }, sandbox: { instanceType: "standard-1" } };
 
   before(async () => {
     fake = createServer((req, res) => {

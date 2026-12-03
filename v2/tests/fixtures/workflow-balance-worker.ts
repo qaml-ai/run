@@ -42,9 +42,10 @@ export class AgentDO extends RuntimeAgentDO {
 
   async invokeRecordStandaloneVmMs(billableMs: number, standaloneByok?: boolean): Promise<{ settled: true }> {
     const engine = this.getPiEngine() as unknown as {
-      recordVmBillableMs(ms: number, byok?: boolean): Promise<void> | void;
+      recordVmBillableMs(ms: number, size: string, byok?: boolean): Promise<void> | void;
     };
-    const pending = engine.recordVmBillableMs(billableMs, standaloneByok);
+    // At the default instance type (standard-1, $0.00002056 per second).
+    const pending = engine.recordVmBillableMs(billableMs, "standard-1", standaloneByok);
     if (pending) await pending;
     return { settled: true };
   }

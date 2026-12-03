@@ -1,15 +1,17 @@
 /**
- * An agent's policy fields: `builtinTools`, `approvalRequired`, `network`, `workspace` and `sandbox`.
+ * An agent's policy fields: `builtinTools`, `approvalRequired`, `network`, `workspace` and `sandbox` (its environment,
+ * and `sandbox.instanceType`, the VM's size, held apart as `instanceType`).
  *
  * An agent can be made from several layers of config: a definition, then a channel's config or an import's, then the
  * request. Every way of making an agent resolves these fields here, once, before its object is initialized, and uses
  * the result for the policy check, the stored config and provisioning alike. A layer that sets a field wins, an
  * explicit empty list and `null` included; a field no layer sets is absent (the agent keeps what it has).
  */
-import { ApiError, type AgentUpsertInput } from "../types.ts";
+import { ApiError, type AgentUpsertInput, type Env } from "../types.ts";
 import { normalizeNetworkPolicy, sandboxNetworkKey, type NetworkPolicy } from "./network-policy.ts";
 import { normalizeSandboxEnvironment, type SandboxEnvironment } from "./sandbox-env.ts";
 import { assertSandboxPolicyConfirmed, requiredSandboxPolicyVersion, sandboxPolicyKeys } from "./sandbox-policy.ts";
+import { isVmSize, normalizeInstanceType, VM_SIZES, type VmSize } from "./vm-size.ts";
 import { hasWorkspacePolicy, normalizeWorkspaceAccess, workspaceAccessKey, type WorkspaceAccess } from "./workspace-access.ts";
 
 export interface AgentPolicy {
@@ -18,6 +20,22 @@ export interface AgentPolicy {
   network?: NetworkPolicy | null;
   workspace?: WorkspaceAccess | null;
   sandbox?: SandboxEnvironment | null;
+  /** `sandbox.instanceType`: null is the deployment's default (stored as none). Set whenever `sandbox` is. */
+  instanceType?: VmSize | null;
+}
+
+/**
+ * Splits a request's `sandbox` into its environment (`packages`, `setup`, `env`, `files`) and its `instanceType`. The
+ * two are one object on the API, but only the environment is built and snapshotted: an environment's snapshot serves
+ * every size. `sandbox` replaces both: one that names no `instanceType` returns to the default, `null` clears both.
+ */
+export function splitSandboxInput(raw: unknown, field = "sandbox"): { environment: unknown; instanceType: VmSize | null } {
+  if (raw === null || raw === undefined || typeof raw !== "object" || Array.isArray(raw)) return { environment: raw ?? null, instanceType: null };
+  const { instanceType, ...environment } = raw as Record<string, unknown>;
+  if (instanceType !== undefined && instanceType !== null && !isVmSize(instanceType)) {
+    throw new ApiError(400, "invalid_instance_type", `\`${field}.instanceType\` must be one of ${VM_SIZES.join(", ")}, or null for the default`);
+  }
+  return { environment: Object.keys(environment).length ? environment : null, instanceType: (instanceType as VmSize | null | undefined) ?? null };
 }
 
 /**
@@ -58,8 +76,13 @@ export function normalizeBuiltinTools(raw: unknown): string[] | null {
   return [...out];
 }
 
-/** The policy fields of `layers` (earliest first: definition, channel or import, request), each validated. */
-export function resolveAgentPolicy(...layers: Array<Partial<AgentUpsertInput> | null | undefined>): AgentPolicy {
+type InstanceTypeEnv = Pick<Env, "CAMELFS_CONTAINER_INSTANCE" | "CAMELFS_VM_SIZES" | "CAMELFS_CONTAINER_URL" | "CAMELFS_CONTAINER_DO" | "CAMELFS_TEST_HOOKS">;
+
+/**
+ * The policy fields of `layers` (earliest first: definition, channel or import, request), each validated. A size other
+ * than `env`'s default is `501 instance_type_unsupported` where the deployment cannot apply one.
+ */
+export function resolveAgentPolicy(env: InstanceTypeEnv, ...layers: Array<Partial<AgentUpsertInput> | null | undefined>): AgentPolicy {
   const out: AgentPolicy = {};
   for (const layer of layers) {
     if (!layer) continue;
@@ -67,8 +90,13 @@ export function resolveAgentPolicy(...layers: Array<Partial<AgentUpsertInput> | 
     if (layer.approvalRequired !== undefined) out.approvalRequired = normalizeApprovalRequired(layer.approvalRequired);
     if (layer.network !== undefined) out.network = normalizeNetworkPolicy(layer.network);
     if (layer.workspace !== undefined) out.workspace = layer.workspace === null ? null : normalizeWorkspaceAccess(layer.workspace);
-    if (layer.sandbox !== undefined) out.sandbox = normalizeSandboxEnvironment(layer.sandbox);
+    if (layer.sandbox !== undefined) {
+      const { environment, instanceType } = splitSandboxInput(layer.sandbox);
+      out.sandbox = normalizeSandboxEnvironment(environment);
+      out.instanceType = instanceType;
+    }
   }
+  if (out.instanceType) out.instanceType = normalizeInstanceType(out.instanceType, env);
   return out;
 }
 
@@ -78,6 +106,7 @@ function wanted(policy: AgentPolicy) {
     network: policy.network || undefined,
     workspace: policy.workspace && hasWorkspacePolicy(policy.workspace) ? policy.workspace : undefined,
     sandbox: policy.sandbox || undefined,
+    instanceType: policy.instanceType || undefined,
   };
 }
 
@@ -90,13 +119,13 @@ export async function assertAgentPolicySupported(
   policy: AgentPolicy,
 ): Promise<void> {
   const want = wanted(policy);
-  if (!want.network && !want.workspace && !want.sandbox) return;
+  if (!want.network && !want.workspace && !want.sandbox && !want.instanceType) return;
   const support = await stub.sandboxPolicySupport().catch(() => null);
-  if (support && support.version >= requiredSandboxPolicyVersion(want.workspace, want.sandbox)) return;
+  if (support && support.version >= requiredSandboxPolicyVersion(want.workspace, want.sandbox, want.instanceType)) return;
   throw new ApiError(
     503,
     "sandbox_policy_unconfirmed",
-    `The agent's object runs code from before sandbox policies (a rollout is in progress), so its ${want.sandbox ? "sandbox environment" : want.network ? "network" : "workspace"} ` +
+    `The agent's object runs code from before sandbox policies (a rollout is in progress), so its ${want.instanceType ? "instance type" : want.sandbox ? "sandbox environment" : want.network ? "network" : "workspace"} ` +
       "policy cannot be applied; nothing was changed. Retry shortly",
   );
 }
@@ -104,7 +133,7 @@ export async function assertAgentPolicySupported(
 /** After: throws `503 sandbox_policy_unconfirmed` unless the config the object stored has `policy`'s restrictions. */
 export function assertAgentPolicyStored(
   policy: AgentPolicy,
-  stored: { network?: NetworkPolicy | null; workspace?: WorkspaceAccess | null; sandbox?: SandboxEnvironment | null },
+  stored: { network?: NetworkPolicy | null; workspace?: WorkspaceAccess | null; sandbox?: SandboxEnvironment | null; instanceType?: VmSize | null },
 ): void {
   const want = wanted(policy);
   assertSandboxPolicyConfirmed(
@@ -117,5 +146,9 @@ export function assertAgentPolicyStored(
   );
   if (want.sandbox && !stored.sandbox) {
     throw new ApiError(503, "sandbox_policy_unconfirmed", "The agent's object did not store the sandbox environment (a rollout is in progress); retry shortly");
+  }
+  if (want.instanceType && stored.instanceType !== want.instanceType) {
+    // An object on code from before sizes drops the field: refused, never run at another size.
+    throw new ApiError(503, "sandbox_policy_unconfirmed", "The agent's object did not store the instance type (a rollout is in progress); retry shortly");
   }
 }
