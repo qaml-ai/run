@@ -856,8 +856,11 @@ test("R7 (unit): async spawn_agent budget reservation, resumed child delta accou
   const s1 = JSON.parse(spawn1Out.output[0]!.text!) as { id: string; runId: string };
   const s2 = JSON.parse(spawn2Out.output[0]!.text!) as { id: string; runId: string };
 
-  assert.equal(startRunCalls[0]?.spendLimitUsd, 0.5, "first async child should get $0.50");
-  assert.equal(startRunCalls[1]?.spendLimitUsd, 0.3, "second async child must only get remaining $0.30");
+  // Each spawn reserves in call order, but their startRun calls may land in either order (token minting in
+  // upsertChildAgent is async crypto): find each child's call by its prompt.
+  const startedWith = (prompt: string) => startRunCalls.find((call) => call.prompt === prompt)?.spendLimitUsd;
+  assert.equal(startedWith("async 1"), 0.5, "first async child should get $0.50");
+  assert.equal(startedWith("async 2"), 0.3, "second async child must only get remaining $0.30");
   assert.equal(reservedTotal(), 0.8, "both async children must be reserved");
 
   // 2. Child 1 pauses at input_required ($0.12 spent) -> accounted & reservation reduced to $0.38

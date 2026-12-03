@@ -23,7 +23,7 @@ import {
   type ParentDeliveryOutcome,
   type ParentNotification,
 } from "./pi/parent-notify-outbox.ts";
-import { PiAgentEngine, type ForkEntryMeta, type ForkPage } from "./pi/agent-engine.ts";
+import { PiAgentEngine, SLOT_RELEASE_JOB_FN, type ForkEntryMeta, type ForkPage } from "./pi/agent-engine.ts";
 import { PI_ACTIVE_INTERVAL_MS, PI_ACTIVE_JOB, PI_WAKE_FN, PiCrashLoopError, PiHarnessHost } from "./pi/harness-host.ts";
 import { requestsDefaultModel } from "./starter-credit.ts";
 import { concreteModelId, getProviderLookupCandidates } from "./pi/models.ts";
@@ -1186,9 +1186,15 @@ export class AgentDO extends DurableObject<Env> {
     async function provision(stub: typeof tenantStub) {
       const startedAt = Date.now();
       // One call creates the repo and points the agent's index row at it.
-      const created = await stub.createRepo({ name: `${cfg.key}-repo`, forAgent: { agentId: cfg.id, ...(cfg.branch ? { branch: cfg.branch } : {}) } });
+      const created: { repoId: string; lineage: string; defaultRef: string; agentIndexed?: boolean } =
+        await stub.createRepo({ name: `${cfg.key}-repo`, forAgent: { agentId: cfg.id, ...(cfg.branch ? { branch: cfg.branch } : {}) } });
+      const branch = cfg.branch || created.defaultRef;
+      // A TenantDO from before forAgent (Durable Object updates are deferred up to a day) creates the repo but leaves
+      // the agent's index row without it; a later keyed upsert would then detach the workspace (#1444). Without the
+      // acknowledgement, point the row at the repo before the repo counts as provisioned. updateAgentRepo is idempotent.
+      if (created.agentIndexed !== true) await stub.updateAgentRepo(cfg.id, created.repoId, branch);
       console.log(JSON.stringify({ event: "agent_repo_provisioned", agentId: cfg.id, createRepoMs: Date.now() - startedAt }));
-      return { repoId: created.repoId, lineage: created.lineage, branch: cfg.branch || created.defaultRef };
+      return { repoId: created.repoId, lineage: created.lineage, branch };
     }
     this.repoProvisioning ??= provision(tenantStub);
     try {
@@ -2159,30 +2165,42 @@ export class AgentDO extends DurableObject<Env> {
 
         const primary = queued[0]!;
         const firstIndividual = queued.findIndex((run) => !canBatch(run) || run.billing_key_scope !== primary.billing_key_scope);
-        const followers =
+        const joining =
           cfg.queue.mode === "batch" && firstIndividual !== 0
             ? queued.slice(1, firstIndividual === -1 ? undefined : firstIndividual)
             : [];
 
-        const combinedPrompt =
-          followers.length > 0
-            ? [primary.prompt, ...followers.map((f) => f.prompt)].join("\n\n")
-            : primary.prompt;
-
-        if (followers.length > 0) {
-          for (const f of followers) {
+        if (joining.length > 0) {
+          for (const f of joining) {
             const followerHints = this.preRunHints.get(f.id);
             if (followerHints) {
               this.preRunHints.delete(f.id);
               this.releaseUnusedPreacquiredHint(cfg.tenantId, followerHints);
             }
-            this.ctx.storage.sql.exec(
-              `UPDATE runs SET status = 'running', batched_into = ?1 WHERE id = ?2`,
-              primary.id,
-              f.id,
-            );
           }
+          this.ctx.storage.transactionSync(() => {
+            for (const f of joining) {
+              this.ctx.storage.sql.exec(
+                `UPDATE runs SET status = 'running', batched_into = ?1 WHERE id = ?2`,
+                primary.id,
+                f.id,
+              );
+            }
+          });
         }
+        // The batch is what is stored, not what this isolate gathered (#1444): a leader still queued after a restart
+        // (one during its slot acquisition) keeps the followers assigned to it then, with their prompts and files.
+        const followers = this.ctx.storage.sql
+          .exec<{ id: string; prompt: string }>(
+            `SELECT id, prompt FROM runs WHERE batched_into = ?1 AND status = 'running' AND coalesce(while_running, '') <> 'steer' ORDER BY started_at ASC, rowid ASC`,
+            primary.id,
+          )
+          .toArray();
+
+        const combinedPrompt =
+          followers.length > 0
+            ? [primary.prompt, ...followers.map((f) => f.prompt)].join("\n\n")
+            : primary.prompt;
 
         await this.executeSingleRunWithLease(
           primary.id,
@@ -2772,6 +2790,17 @@ export class AgentDO extends DurableObject<Env> {
         // diffs from the same base.
         await this.syncMemoryMounts("turn_end");
         return;
+      case SLOT_RELEASE_JOB_FN: {
+        const runId = (job.payload as { runId?: unknown } | undefined)?.runId;
+        const cfg = this.readConfigOrNull();
+        if (typeof runId !== "string" || !cfg) {
+          console.error({ message: "Slot release job without a run or config", jobId: job.id });
+          return;
+        }
+        // Idempotent; a failure throws and the job retries.
+        await getTenantStub(this.env, cfg.tenantId).releaseSlot(runId);
+        return;
+      }
       case BROWSER_REAP_JOB: {
         // Idle browser sessions close, pending session bills retry (browser-session/manager.ts).
         const next = await this.ensurePiEngine().browserSessions().reap();
@@ -4218,6 +4247,8 @@ export class AgentDO extends DurableObject<Env> {
   }> {
     this.ensureSql();
     const res = await this.ensurePiEngine().abortRuns(body);
+    // A cancelled turn's admission hint goes too; its lease release is an alarm job (SLOT_RELEASE_JOB_FN).
+    for (const runId of res.cancelledRunIds) this.preRunHints.delete(runId);
     this.ctx.waitUntil(this.drainParentNotifications());
     for (const runId of res.cancelledRunIds) {
       const followers = this.followerIdsFor(runId);
