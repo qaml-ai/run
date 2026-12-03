@@ -206,7 +206,7 @@ export async function handleStripeWebhook(env: Env, request: Request): Promise<{
         throw new ApiError(502, "invalid_stripe_event", "Stripe reversal amount is invalid");
       }
       await tenant.reverseStripeCredit({
-        paymentIntent: stripeId(intent.id, "pi"), refId: `stripe:${kind}:${stripeId(item.id, kind === "refund" ? "re" : "dp")}`,
+        paymentIntent: stripeId(intent.id, "pi"), refId: `stripe:${kind}:${stripeId(item.id, kind === "refund" ? "re" : "d[pu]")}`,
         creditMicros: info.creditMicros, totalCents: info.totalCents, amountCents: item.amount,
       });
     };

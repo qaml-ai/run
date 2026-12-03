@@ -293,13 +293,43 @@ export default {
     assert.deepEqual(state.recent.filter(row => row.refId === "stripe:dispute:dp_lost").map(row => row.amountUsd), [-8]);
   });
 
-  await t.test("refund before payment retries with 503 and settles after the original credit", async () => {
+  await t.test("a lost du_ dispute reverses the purchase", async () => {
+    const account = await tenant();
+    const intent = paid(account.tenantId);
+    await ok(await post("payment_intent.succeeded", intent));
+    const dispute = { id: "du_lost", amount: 1055, currency: "usd", payment_intent: intent.id, status: "lost" };
+    await ok(await post("charge.dispute.closed", dispute));
+    const state = await account.billing();
+    assert.equal(state.balanceUsd, 0);
+    assert.deepEqual(state.recent.filter(row => row.refId === "stripe:dispute:du_lost").map(row => row.amountUsd), [-10]);
+  });
+
+  await t.test("two lost disputes on one charge each debit their share once", async () => {
+    const account = await tenant();
+    const intent = paid(account.tenantId);
+    await ok(await post("payment_intent.succeeded", intent));
+    const charge = chargeFor(intent, []);
+    const first = { id: "dp_first", charge: charge.id, amount: 211, currency: "usd", payment_intent: intent.id, status: "lost" };
+    const second = { ...first, id: "du_second", amount: 422 };
+    await ok(await post("charge.dispute.closed", first));
+    assert.equal((await account.billing()).balanceUsd, 8);
+    await ok(await post("charge.dispute.closed", second));
+    await ok(await post("charge.dispute.closed", second));
+    await ok(await post("charge.dispute.closed", first));
+    const state = await account.billing();
+    assert.equal(state.balanceUsd, 4);
+    assert.deepEqual(state.recent.filter(row => row.kind === "refund").map(row => [row.refId, row.amountUsd]).sort(),
+      [["stripe:dispute:dp_first", -2], ["stripe:dispute:du_second", -4]]);
+  });
+
+  await t.test("a refund received once offsets a later payment", async () => {
     const account = await tenant();
     const intent = paid(account.tenantId);
     const charge = chargeFor(intent, [{ id: "re_early", amount: 1055 }]);
-    assert.equal((await post("charge.refunded", charge)).status, 503);
-    assert.equal((await account.billing()).balanceUsd, 0);
+    const earlyRefund = await post("charge.refunded", charge);
     await ok(await post("payment_intent.succeeded", intent));
+    assert.equal((await account.billing()).balanceUsd, 0);
+    await ok(earlyRefund);
     await ok(await post("charge.refunded", charge));
     assert.equal((await account.billing()).balanceUsd, 0);
   });
