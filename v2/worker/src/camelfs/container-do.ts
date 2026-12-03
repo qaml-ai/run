@@ -679,6 +679,9 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     // "system": the apt stage of a two-stage build; "tenant": its second stage; "single": everything in one container.
     const stage: "system" | "tenant" | "single" = system.length && tenantSteps ? (row.systemBase ? "tenant" : "system") : "single";
     const mirrorOnly = system.length > 0 && stage !== "tenant";
+    // Set when the system stage is done: the next alarm runs the tenant stage. It is armed after the build container
+    // is destroyed (destroyContainer deletes the alarm).
+    let nextStage = false;
     try {
       // The apt stage reaches only the Debian mirror; every other stage runs under the agent's own network policy
       // (with the package-manager hosts when it installs packages).
@@ -728,10 +731,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       if (stage === "system") {
         const base = await snapshotter.snapshotContainer({ name: `${row.envKey}-system` });
         // Still pending: the next alarm runs the tenant stage from this snapshot.
-        if (await finish({ systemBase: { id: base.id, size: base.size }, buildStartedAt: Date.now() })) {
-          await this.ctx.storage.setAlarm(Date.now() + 10);
-          this.orphanAlarmAt = null;
-        }
+        nextStage = await finish({ systemBase: { id: base.id, size: base.size }, buildStartedAt: Date.now() });
         console.log(JSON.stringify({ event: "camelfs_env_build_system_ready", envKey: row.envKey, buildMs: Date.now() - t0, snapshotBytes: base.size }));
         return;
       }
@@ -744,6 +744,10 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       await this.destroyContainer().catch((err) => console.error("camelfs env build: destroy failed", err));
       await this.ctx.storage.delete(NETWORK_KEY);
       await this.ctx.storage.delete(ENV_BUILD_BASE_KEY);
+    }
+    if (nextStage) {
+      await this.ctx.storage.setAlarm(Date.now() + 10);
+      this.orphanAlarmAt = null;
     }
   }
 
