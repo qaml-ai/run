@@ -114,10 +114,10 @@ export default {
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
   t.after(() => worker.dispose());
-  const tenant = async (initialCreditsUsd = 0) => {
+  const tenant = async () => {
     const res = await worker.fetch(`${origin}/v2/tenants`, {
       method: "POST", headers: { "Content-Type": "application/json", "X-Admin-Key": adminKey },
-      body: JSON.stringify({ name: "Stripe fixture", initialCreditsUsd }),
+      body: JSON.stringify({ name: "Stripe fixture", initialCreditsUsd: 0 }),
     });
     assert.equal(res.status, 201, await res.clone().text());
     const { tenantId, apiKey } = await res.json() as { tenantId: string; apiKey: string };
@@ -140,10 +140,10 @@ export default {
       method: "POST", headers: { "Content-Type": "application/json", "Stripe-Signature": customSignature?.(raw) ?? signature(raw) }, body: raw,
     });
   };
-  const paid = (tenantId: string, order: string = randomUUID()) => {
+  const paid = (tenantId: string) => {
     const id = `pi_${randomUUID().replaceAll("-", "")}`;
     const intent = { id, livemode: false, amount: 1055, amount_received: 1055, currency: "usd", status: "succeeded",
-      metadata: { purpose: "agent-runtime-credit", tenant: tenantId, order, credit: "10000000" } };
+      metadata: { purpose: "agent-runtime-credit", tenant: tenantId, order: randomUUID(), credit: "10000000" } };
     intents.set(id, intent);
     return intent;
   };
@@ -322,40 +322,15 @@ export default {
       [["stripe:dispute:dp_first", -2], ["stripe:dispute:du_second", -4]]);
   });
 
-  await t.test("a redelivered refund cannot debit another tenant after the payment metadata changes", async () => {
+  await t.test("refund before payment retries with 503 and settles after the original credit", async () => {
     const account = await tenant();
-    const other = await tenant(10);
-    await ok(await other.checkout({ amountUsd: 10 }));
-    await ok(await account.checkout({ amountUsd: 10 }));
-    const intent = paid(account.tenantId, requests.at(-1)!.params.get("metadata[order]")!);
+    const intent = paid(account.tenantId);
+    const charge = chargeFor(intent, [{ id: "re_early", amount: 1055 }]);
+    assert.equal((await post("charge.refunded", charge)).status, 503);
+    assert.equal((await account.billing()).balanceUsd, 0);
     await ok(await post("payment_intent.succeeded", intent));
-    const charge = chargeFor(intent, [{ id: "re_rerouted", amount: 1055 }]);
     await ok(await post("charge.refunded", charge));
     assert.equal((await account.billing()).balanceUsd, 0);
-
-    intent.metadata.tenant = other.tenantId;
-    const redelivery = await post("charge.refunded", charge);
-    assert.equal((await other.billing()).balanceUsd, 10);
-    assert.equal(redelivery.status, 503);
-  });
-
-  await t.test("an early refund preserves existing credit and settles once with its top-up", async () => {
-    const account = await tenant(5);
-    await ok(await account.checkout({ amountUsd: 10 }));
-    const intent = paid(account.tenantId, requests.at(-1)!.params.get("metadata[order]")!);
-    const charge = chargeFor(intent, [{ id: "re_early", amount: 1055 }]);
-    await ok(await post("charge.refunded", charge));
-    const pending = await account.billing();
-    assert.equal(pending.balanceUsd, 5);
-    assert.equal(pending.recent.filter(row => row.kind === "refund").length, 0);
-
-    await ok(await post("payment_intent.succeeded", intent));
-    const settled = await account.billing();
-    assert.equal(settled.balanceUsd, 5);
-    assert.deepEqual(settled.recent.filter(row => row.kind === "refund").map(row => [row.refId, row.amountUsd]), [["stripe:refund:re_early", -10]]);
-    await ok(await post("charge.refunded", charge));
-    await ok(await post("payment_intent.succeeded", intent));
-    assert.equal((await account.billing()).balanceUsd, 5);
   });
 
   await t.test("credit and reversal storage failures remain retryable without lost or duplicate money", async () => {

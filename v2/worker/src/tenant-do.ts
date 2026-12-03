@@ -2,7 +2,6 @@ import { DurableObject } from "cloudflare:workers";
 import { createConsoleSessionCookie } from "../../shared/console-session.ts";
 import { SCAN_LOGIN_TTL_SECONDS } from "../../shared/scan-login.ts";
 import { billingError, billingPatch, capConfirmation, monthlyCapControl } from "./billing-controls.ts";
-import { creditPrice } from "./billing-stripe.ts";
 import { decodeBillingCursor, readBillingActivity, validateBillingLimit } from "./billing-activity.ts";
 import { recordDailyUsage, readUsageDays, readUsageByAgent } from "./tenant-usage.ts";
 import { getTenantStub } from "./tenant-rpc.ts";
@@ -2829,41 +2828,27 @@ export class TenantDO extends DurableObject<Env> {
     });
   }
 
-  #postStripeReversal(purchase: { paymentIntent: string; creditMicros: number; totalCents: number }, refId: string, beforeCents: number, amountCents: number) {
-    const { paymentIntent, creditMicros, totalCents } = purchase;
-    // Cumulative rounding caps overlapping refunds and disputes at the purchased credit.
-    const proportional = (cents: number) => Number((BigInt(creditMicros) * BigInt(Math.min(cents, totalCents)) + BigInt(Math.floor(totalCents / 2))) / BigInt(totalCents));
-    const debitUsd = (proportional(beforeCents + amountCents) - proportional(beforeCents)) / 1e6;
-    const sql = this.ctx.storage.sql;
-    sql.exec(`INSERT INTO credit_ledger (id, ref_id, amount_usd, kind, note, created_at) VALUES (?1, ?2, ?3, 'refund', ?4, ?5)`,
-      randomId("led", 8), refId, -debitUsd, `Stripe reversal of ${paymentIntent}`, Date.now());
-    sql.exec(`UPDATE tenant_profile SET balance_usd = balance_usd - ?1 WHERE id = 1`, debitUsd);
-  }
-
-  async reverseStripeCredit(input: { paymentIntent: string; refId: string; orderId: string; live: boolean; creditMicros: number; totalCents: number; amountCents: number }): Promise<{ balanceUsd: number }> {
+  async reverseStripeCredit(input: { paymentIntent: string; refId: string; creditMicros: number; totalCents: number; amountCents: number }): Promise<{ balanceUsd: number }> {
     this.requireProfile();
+    // MONEY: receipt, cumulative proportional debit and balance commit together. Out-of-order refunds retry.
     this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
       const paid = sql.exec<{ amount_usd: number }>(`SELECT amount_usd FROM credit_ledger WHERE ref_id = ?1 AND kind = 'topup'`, `stripe:${input.paymentIntent}`).toArray()[0];
-      if (!paid) {
-        const order = input.refId.startsWith("stripe:refund:") && input.orderId && sql.exec(
-          `SELECT 1 FROM stripe_checkout_orders WHERE order_id = ?1 AND live = ?2 AND credit_micros = ?3`,
-          input.orderId, Number(input.live), input.creditMicros,
-        ).toArray()[0];
-        if (!order) throw new ApiError(503, "stripe_payment_pending", "The original Stripe credit has not arrived; retry");
-      } else if (Math.round(paid.amount_usd * 1e6) !== input.creditMicros) {
-        throw new ApiError(502, "stripe_credit_conflict", "The original Stripe credit amount differs");
-      }
+      if (!paid) throw new ApiError(503, "stripe_payment_pending", "The original Stripe credit has not arrived; retry");
+      if (Math.round(paid.amount_usd * 1e6) !== input.creditMicros) throw new ApiError(502, "stripe_credit_conflict", "The original Stripe credit amount differs");
       const existing = sql.exec<{ payment_intent: string; amount_cents: number }>(`SELECT payment_intent, amount_cents FROM stripe_credit_reversals WHERE ref_id = ?1`, input.refId).toArray()[0];
       if (existing) {
         if (existing.payment_intent !== input.paymentIntent || existing.amount_cents !== input.amountCents) throw new ApiError(502, "stripe_credit_conflict", "Stripe reversal differs from its receipt");
         return;
       }
+      const before = sql.exec<{ cents: number }>(`SELECT COALESCE(SUM(amount_cents), 0) AS cents FROM stripe_credit_reversals WHERE payment_intent = ?1`, input.paymentIntent).one().cents;
+      const proportional = (cents: number) => Number((BigInt(input.creditMicros) * BigInt(Math.min(cents, input.totalCents)) + BigInt(Math.floor(input.totalCents / 2))) / BigInt(input.totalCents));
+      const debitMicros = proportional(before + input.amountCents) - proportional(before);
       sql.exec(`INSERT INTO stripe_credit_reversals (ref_id, payment_intent, amount_cents) VALUES (?1, ?2, ?3)`, input.refId, input.paymentIntent, input.amountCents);
-      if (paid) {
-        const total = sql.exec<{ cents: number }>(`SELECT SUM(amount_cents) AS cents FROM stripe_credit_reversals WHERE payment_intent = ?1`, input.paymentIntent).one().cents;
-        this.#postStripeReversal(input, input.refId, total - input.amountCents, input.amountCents);
-      }
+      // A lost dispute overlapping a refund cannot remove more than the originally purchased credit.
+      sql.exec(`INSERT INTO credit_ledger (id, ref_id, amount_usd, kind, note, created_at) VALUES (?1, ?2, ?3, 'refund', ?4, ?5)`,
+        randomId("led", 8), input.refId, -debitMicros / 1e6, `Stripe reversal of ${input.paymentIntent}`, Date.now());
+      sql.exec(`UPDATE tenant_profile SET balance_usd = balance_usd - ?1 WHERE id = 1`, debitMicros / 1e6);
     });
     return { balanceUsd: this.requireProfile().balanceUsd };
   }
@@ -2908,18 +2893,6 @@ export class TenantDO extends DurableObject<Env> {
           `UPDATE tenant_profile SET balance_usd = balance_usd + ?1 WHERE id = 1`,
           input.amountUsd,
         );
-        if (kind === "topup" && refId.startsWith("stripe:pi_")) {
-          // Before the first top-up, these receipts are pending. Post them in receipt order with the credit.
-          const paymentIntent = refId.slice("stripe:".length);
-          const pending = this.ctx.storage.sql.exec<{ ref_id: string; amount_cents: number }>(
-            `SELECT ref_id, amount_cents FROM stripe_credit_reversals WHERE payment_intent = ?1 ORDER BY rowid`, paymentIntent,
-          );
-          let beforeCents = 0;
-          for (const row of pending) {
-            this.#postStripeReversal({ paymentIntent, ...creditPrice(input.amountUsd) }, row.ref_id, beforeCents, row.amount_cents);
-            beforeCents += row.amount_cents;
-          }
-        }
         if (input.audit) {
           this.recordOpsAuditSync([{
             action: `credit_${kind}`, field: "balance_usd", oldValue: profile.balanceUsd, newValue: roundUsd(profile.balanceUsd + input.amountUsd),
