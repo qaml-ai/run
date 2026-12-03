@@ -32,6 +32,7 @@ import type { DirectHandlers } from "../anthropic/routes.ts";
 import { errorResponse, invalid, notFound, OpenAICompatError, typeForStatus, unsupported } from "./errors.ts";
 import { deleteFile, fileContent, loadFile, MAX_FILE_BYTES, NS_FILE, parseExpiresAfter, parseFilename, parsePurpose, putFile, readFileBytes, tooLarge, USABLE_PURPOSES, type OpenAIFileDoc } from "./files.ts";
 import { importFromOpenAI } from "./importer.ts";
+import { expandEnvironmentTemplate, registerTemplateRoutes } from "./templates.ts";
 import { combineSessionVaults, environmentVaultIds, registerVaultRoutes, sessionVaultIds, vaultBindingChanged, vaultEnvChanged, withVaultEnv, withVaultOAuthRefs, withVaultSecrets, type SessionVaults } from "./vaults.ts";
 import { assertEgressSecretsStored, egressSecretsKey, type EgressSecretBinding } from "../../lib/egress-secrets.ts";
 import {
@@ -861,6 +862,9 @@ async function buildSessionDoc(
   prefetched: SessionPrefetch = {},
 ): Promise<{ doc: SessionDoc; secrets: McpSecrets; egressSecrets: EgressSecretBinding[] | null }> {
   parseEnvironmentAndAgent(body);
+  // `environment_template_id`: the template's configuration, the request's fields over it. In place, so the files
+  // written into the workspace (`environmentFilePuts`) are the expanded ones.
+  body.environment = await expandEnvironmentTemplate(ctx, body.environment, "environment");
   const envVaults = { ids: [] as string[] };
   const environment = await resolveEnvironment(ctx, body.environment, "environment", prefetched.environment, envVaults);
   let base: AgentConfigShape;
@@ -1210,7 +1214,7 @@ function renderAutomationEnvironment(raw: Json, resolved: EnvironmentResource | 
     container_size: given("container_size") ? (res.container_size ?? null) : null,
     desktop: null,
     environment_id: ref ? raw.environment_id : null,
-    environment_template_id: null,
+    environment_template_id: typeof raw.environment_template_id === "string" ? raw.environment_template_id : null,
     files: given("files") ? (res.files as Json[]).map((f) => ({ path: f.path, size_bytes: f.size_bytes, type: "inline" })) : null,
     network: given("network")
       ? { access: net.access, allowed_domains: net.allowed_domains ?? [], ...(Array.isArray(net.blocked_domains) && net.blocked_domains.length ? { blocked_domains: net.blocked_domains } : {}) }
@@ -1249,12 +1253,15 @@ async function normalizeNewSessionTarget(ctx: Ctx, t: Json): Promise<{ target: J
   }
   let built: Awaited<ReturnType<typeof buildSessionDoc>>;
   try {
-    built = await buildSessionDoc(ctx, request, undefined, hasId ? { agent: stored } : {});
-    environmentFilePuts(request);
+    // A copy: the saved request keeps `environment_template_id`, so each fire uses the template as it is then.
+    const probe = structuredClone(request);
+    built = await buildSessionDoc(ctx, probe, undefined, hasId ? { agent: stored } : {});
+    environmentFilePuts(probe);
   } catch (err) {
     // The one lookup left is a stored environment (`environment_id`): a bad reference in a body is a 400, as above.
     // An unknown vault in `vault_ids` is the other.
     if (err instanceof OpenAICompatError && err.status === 404) {
+      if (err.param === "environment.environment_template_id") throw invalid(err.message, "target.environment.environment_template_id");
       throw invalid(err.message, err.param !== "environment.environment_id" && /^No vault found/.test(err.message) ? "target.vault_ids" : "target.environment.environment_id");
     }
     throw asTargetError(err);
@@ -2063,8 +2070,15 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
   // -- Environments --
   app.post("/agents/environments", h(async (ctx, c) => {
     const body = await readBody(c);
-    const env = body.environment as Json | undefined;
-    if (!env || env.type !== "openai_hosted") throw invalid("`environment.type` must be openai_hosted.", "environment.type");
+    const given = body.environment as Json | undefined;
+    if (!given || given.type !== "openai_hosted") throw invalid("`environment.type` must be openai_hosted.", "environment.type");
+    const env = (await expandEnvironmentTemplate(ctx, given, "environment")) as Json;
+    if (env !== given && Array.isArray(env.files) && env.files.length > 0 && !(Array.isArray(given.files) && given.files.length > 0)) {
+      throw unsupported(
+        "An environment template with `files` on a stored environment (camelRun writes files into one session's workspace: name the template in the session's inline `environment`)",
+        "environment.environment_template_id",
+      );
+    }
     if (Array.isArray(env.files) && env.files.length > 0) {
       throw unsupported(
         "`files` on a stored environment (camelRun writes inline files into one session's workspace: pass them in the session's inline `environment`)",
@@ -2085,12 +2099,8 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
     const infos = await Promise.all(page.docs.map(async (d) => environmentInfo(d.environment as EnvironmentResource, await environmentBuild(ctx, d.environment as EnvironmentResource))));
     return json(listOf(infos, page.hasMore));
   }));
-  app.all("/agents/environments/templates/*", h(async () => {
-    throw unsupported("Environment templates");
-  }));
-  app.all("/agents/environments/templates", h(async () => {
-    throw unsupported("Environment templates");
-  }));
+  // Before `/agents/environments/:id`, which would take `templates` for an id.
+  registerTemplateRoutes(app, h, readBody, listQuery, listOf);
   app.all("/agents/environments/:id/files", h(async () => {
     throw unsupported("Environment files");
   }));

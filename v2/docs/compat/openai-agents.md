@@ -85,7 +85,8 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 | `GET /agents/sessions/{id}/subagents[/{id}]`, `…/subagents/{id}/items`, `…/subagents/{id}/turns[/{id}[/items]]` | Supported | The session agent's delegated children (see Subagents and traces) |
 | `GET /agents/sessions/{id}/traces` | Supported | One OTLP JSON trace per root turn that ended, built from camelRun's run, history and child runs |
 | `POST/GET /agents/environments`, `GET /agents/environments/{id}` | Partial | `openai_hosted`, with `network` enforced (see Network policy) and up to 10 `vault_ids` (see Vaults). Usable as `environment_id`. `files` on a stored environment are 400 (pass them inline in the session's `environment`) |
-| `/agents/environments/templates`, `/agents/environments/{id}/files` | Not supported | 400 |
+| `POST/GET /agents/environments/templates`, `GET/POST/DELETE /agents/environments/templates/{id}` | Partial | `name`, `network`, `packages`, `files`, `env`, `setup_commands`; usable as `environment_template_id` (see Environment templates). Skills, plugins, capability directories and the desktop are 400, as everywhere |
+| `/agents/environments/{id}/files` | Not supported | 400 |
 | `/agents/automations` (CRUD, pause, resume), `…/invocations` | Partial | `existing_session` and `new_session` targets (see Automations). A manual invocation delivers now |
 | `POST/GET /files`, `GET/DELETE /files/{id}`, `GET /files/{id}/content` | Supported | Purposes `user_data`, `vision`, `assistants`; up to 20 MiB per file; `expires_after`; a `user_data` file's content is a 400, as at OpenAI. See Files API |
 | `POST/GET /vaults`, `GET/POST/DELETE /vaults/{id}`, `…/credentials[/{id}]` | Partial | `static_bearer`, `mcp_oauth` (refreshed by camelRun) and `environment_variable` credentials (see Vaults) |
@@ -96,8 +97,8 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 
 - **Tools:** `computer_use`, the `automations` tool, stdio MCP servers, and MCP
   `connection_origin: environment`.
-- **Environment fields:** `self_hosted`, `plugins`, `skills`, `capability_directories`, `desktop` and
-  `environment_template_id`. `files` on a stored environment (`POST /agents/environments`) and `files` alongside
+- **Environment fields:** `self_hosted`, `plugins`, `skills`, `capability_directories` and `desktop` (also on a
+  template). `files` on a stored environment, or from the template of one, (`POST /agents/environments`) and `files` alongside
   `environment_id`. `packages.system` outside Debian's name grammar (see Environments below).
 - **Files:** uploads with purpose `batch`, `fine-tune` or `evals` (camelRun has no Batch, Fine-tuning or Evals API).
 
@@ -253,6 +254,45 @@ files; inline ones within the 4 MiB request body, uploaded ones up to 128 MiB in
 - Files on a stored environment, or alongside `environment_id`, are a 400 `unsupported_parameter`: the facade writes
   files into one session's workspace, and a stored environment is shared by many sessions.
 - A write that fails leaves no session, as a first turn that cannot start.
+
+## Environment templates
+
+`client.beta.agents.environments.templates` (`/agents/environments/templates`) keeps reusable `openai_hosted`
+configuration, OpenAI's `EnvironmentTemplate`:
+
+- **Create** (`201`) and **update** take `name` (1 to 256 characters), `network`, `packages`, `files` (`inline` and
+  `file_id`, at most 50), `env` and `setup_commands`, validated as an environment's are. An update replaces each field
+  it gives and keeps the others; `null` resets a field (`name: null` clears the name, `network: null` is the default
+  policy). Any other parameter is `400 unknown_parameter`; `skills`, `plugins`, `capability_directories` and
+  `desktop.enabled: true` are `400 unsupported_parameter`. A `file_id` must be the tenant's live file (404 naming
+  `files[i].file_id`).
+- **Reads** (retrieve, list with `after`, `limit`, `order`, create and update answers) never show `env`, setup
+  commands or inline file contents: an inline file is `{ path, size_bytes, type: "inline" }`, an uploaded one
+  `{ file_id, path, type: "file_id" }`. `capability_directories`, `plugins` and `skills` are `[]`, `desktop` is
+  `{ enabled: false }`. Ids are `envtpl_…`.
+- **Delete** answers `{ id, deleted: true, object: "agent.environment.template.deleted" }`. Sessions already created
+  from the template keep their configuration.
+- **Storage.** A facade document (`oai.environment_template`) in the tenant's TenantDO, contents of inline files
+  included: at most 256 KiB of inline file contents per template (OpenAI allows 10 MiB). Larger files go in as Files
+  API files (`file_id`), which the template references; it is a 400 naming `files[i].data` otherwise.
+
+`environment_template_id` on a session's inline `environment` (and on `POST /agents/environments`, and in an
+automation's `new_session` target) starts from the template as it is at that moment:
+
+- Each field the request gives (present and not `null`) replaces the template's; the others are the template's. A
+  list replaces the list (`files` given replace the template's files, as OpenAI's plugins do).
+- A request's `network` may not be broader than the template's (`400` naming `environment.network`): under
+  `disabled` only `disabled`; under an allowlist, `disabled` or an allowlist each of whose domains the template's
+  allows; under a denylist, `disabled`, a denylist holding all of its domains, or an allowlist that reaches none of
+  them; under `enabled`, anything.
+- The template's files are written into the session's workspace before its first turn, as inline environment files
+  are, and its `file_id` files are read for each session.
+- An unknown template, or another tenant's, is OpenAI's 404 naming `environment.environment_template_id`; with
+  `environment_id` as well it is a 400.
+- A stored environment (`POST /agents/environments`) from a template with files is a `400 unsupported_parameter`
+  naming `environment.environment_template_id`, as files on a stored environment are.
+- An automation's target shows `environment_template_id`, and each fire expands the template as it is then (a fire
+  after the template is deleted fails with its 404, recorded on the invocation).
 
 ## Artifacts
 
@@ -679,8 +719,7 @@ Dropped tools and environment settings are listed in `warnings`, and so is each 
 - **Not shown for now:** the console does not show facade objects; reasoning items and reasoning summaries are not
   produced; the stream has no `agent.session.subagent.active` or `agent.session.subagent.closed` (a camelRun child is
   never closed); traces use GenAI span conventions, not OpenAI's.
-- **Not implemented:** files on stored environments, skills, plugins,
-  environment templates;
+- **Not implemented:** files on stored environments, skills, plugins;
   `review: auto_review`; self-hosted environments; the Responses API (`/openai/v1/responses`).
 - **Automations on an existing session armed before 2026-12-02** were camelRun schedules on the session's agent,
   which skipped the session's spend limit and were not listed as invocations. A TenantDO that loads code from

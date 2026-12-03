@@ -104,7 +104,7 @@ OTLP trace per finished turn.
   "<token>" }` or `headers`. camelRun encrypts it and never returns it: reads show `"[redacted]"`. Model keys belong
   in camelRun provider keys.
 - **Not supported (400):**
-  - files on stored environments, skills, plugins and templates;
+  - files on stored environments, skills and plugins (also in templates);
   - self-hosted environments;
   - computer use;
   - stdio MCP servers;
