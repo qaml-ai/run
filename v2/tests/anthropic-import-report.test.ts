@@ -67,7 +67,8 @@ const SESSION = {
   metadata: {},
   vault_ids: ["vlt_011CRM"],
   resources: [
-    { id: "sesrsc_011A", type: "file", file_id: "file_011INPUT", mount_path: "/data.csv" },
+    // As Anthropic returns it: the session's copy of the upload, at its path in the sandbox.
+    { id: "sesrsc_011A", type: "file", file_id: "file_011INPUTCOPY", mount_path: "/mnt/session/uploads/input/data.csv" },
     { id: "sesrsc_011B", type: "github_repository", url: "https://github.com/acme/reports" },
     { id: "sesrsc_011C", type: "memory_store", memory_store_id: "memstore_011X" },
   ],
@@ -99,7 +100,8 @@ const FILES = [
   { id: "file_011CHART", type: "file", filename: "chart.png", mime_type: "image/png", size_bytes: CHART.byteLength, downloadable: true },
   { id: "file_011HUGE", type: "file", filename: "dump.bin", mime_type: "application/octet-stream", size_bytes: MAX_COPY_FILE_BYTES + 1, downloadable: true },
   // The session's copy of the mounted upload: not downloadable, reported with the session's resources.
-  { id: "file_011INPUTCOPY", type: "file", filename: "data.csv", mime_type: "text/csv", size_bytes: 10, downloadable: false },
+  // Anthropic names the copy after the upload, not after its mount path.
+  { id: "file_011INPUTCOPY", type: "file", filename: "q3-orders.csv", mime_type: "text/csv", size_bytes: 10, downloadable: false },
 ];
 
 function fakeAnthropic(opts: { sessions?: unknown[]; agents?: unknown[] } = {}) {
@@ -204,8 +206,10 @@ describe("Claude Managed Agents import report", () => {
     assert.equal(chart.status, "needs_action");
     assert.match(chart.reason, /copy_files was not set/);
     // The mounted upload is reported once, as the resource, not again as its session copy.
-    assert.ok(!dry.report.items.some((i) => i.id === "file_011INPUTCOPY"));
-    assert.equal(find(dry.report, (i) => i.id === "file_011INPUT").source, "mounted_resource");
+    const input = dry.report.items.filter((i) => i.id === "file_011INPUTCOPY");
+    assert.equal(input.length, 1, JSON.stringify(input));
+    assert.equal(input[0]!.source, "mounted_resource");
+    assert.equal(input[0]!.path, "/mnt/session/uploads/input/data.csv");
 
     const ready = dry.report.sessions_ready.find((s) => s.id === SESSION.id);
     assert.equal(ready?.ready_to_use, false);

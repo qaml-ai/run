@@ -229,8 +229,10 @@ describe("Managed Agents compatibility: files, session resources and images", ()
     const mounted = session.resources[0] as Anthropic.Beta.Sessions.BetaManagedAgentsFileResource;
     assert.match(mounted.id, /^sesrsc_01/);
     assert.equal(mounted.type, "file");
-    assert.equal(mounted.file_id, csv.id);
-    assert.equal(mounted.mount_path, "/data/orders.csv");
+    // As at Anthropic: the session's copy of the file, at its path in the sandbox.
+    assert.match(mounted.file_id, /^file_01/);
+    assert.notEqual(mounted.file_id, csv.id);
+    assert.equal(mounted.mount_path, "/mnt/session/uploads/data/orders.csv");
 
     const key = `cma_${session.id}`;
     const agent = await v2(`/v2/agents/${key}`);
@@ -271,6 +273,51 @@ describe("Managed Agents compatibility: files, session resources and images", ()
       client.beta.sessions.resources.add(session.id, { type: "file", file_id: csv.id, mount_path: "/../etc/passwd" }),
       (e: unknown) => e instanceof Anthropic.BadRequestError,
     );
+  });
+
+  it("lists a session's mounted inputs as its own copies, as Anthropic does, with the sandbox path on the resource", async () => {
+    // The shape Anthropic returned in the 2026-12-03 parity retest: GET /v1/files?scope_id=<session> lists a new,
+    // session-scoped, non-downloadable file for each mounted input, named like the upload; the resource carries that
+    // copy's id and mount_path /mnt/session/uploads/<path>.
+    const upload = await client.files.upload({ file: await toFile(Buffer.from("FILE-ID-ROUNDTRIP-926"), "parity-source.txt", { type: "text/plain" }) });
+    const session = await client.beta.sessions.create({
+      agent: agentId,
+      environment_id: envId,
+      resources: [{ type: "file", file_id: upload.id, mount_path: "/nested/source.txt" }],
+    });
+    const resource = session.resources[0] as Anthropic.Beta.Sessions.BetaManagedAgentsFileResource;
+    assert.equal(resource.mount_path, "/mnt/session/uploads/nested/source.txt");
+    assert.deepEqual((await client.beta.sessions.resources.list(session.id)).data, [resource]);
+
+    const scoped = (await client.beta.files.list({ scope_id: session.id })).data;
+    assert.equal(scoped.length, 1, JSON.stringify(scoped));
+    const copy = scoped[0]!;
+    assert.equal(copy.id, resource.file_id);
+    assert.notEqual(copy.id, upload.id);
+    assert.match(copy.id, /^file_01/);
+    assert.deepEqual(Object.keys(copy).sort(), ["created_at", "downloadable", "expires_at", "filename", "id", "mime_type", "scope", "size_bytes", "type"]);
+    assert.equal(copy.type, "file");
+    assert.equal(copy.filename, "parity-source.txt");
+    assert.equal(copy.mime_type, "text/plain");
+    assert.equal(copy.size_bytes, "FILE-ID-ROUNDTRIP-926".length);
+    assert.equal(copy.downloadable, false);
+    assert.equal(copy.expires_at, null);
+    assert.deepEqual(copy.scope, { id: session.id, type: "session" });
+    assert.deepEqual(await client.beta.files.retrieveMetadata(copy.id), copy);
+    // Not downloadable, like the upload it copies.
+    await assert.rejects(client.files.download(copy.id), (e: unknown) => e instanceof Anthropic.BadRequestError && /not downloadable/.test(e.message));
+
+    // Files added later are listed too; the copy outlives the upload, and its bytes mount into another session.
+    const later = await client.files.upload({ file: await toFile(Buffer.from("later"), "later.txt", { type: "text/plain" }) });
+    const added = (await client.beta.sessions.resources.add(session.id, { type: "file", file_id: later.id })) as Anthropic.Beta.Sessions.BetaManagedAgentsFileResource;
+    assert.equal(added.mount_path, `/mnt/session/uploads/${later.id}`);
+    assert.deepEqual((await client.beta.files.list({ scope_id: session.id })).data.map((f) => f.id).sort(), [copy.id, added.file_id].sort());
+    await client.files.delete(upload.id);
+    assert.deepEqual(await client.beta.files.retrieveMetadata(copy.id), copy);
+    const next = await client.beta.sessions.create({ agent: agentId, environment_id: envId, resources: [{ type: "file", file_id: copy.id, mount_path: "/again.txt" }] });
+    const repoId = (await v2(`/v2/agents/cma_${next.id}`)).body.repoId as string;
+    assert.equal((await v2(`/v2/repos/${repoId}/files?path=${encodeURIComponent("mnt/session/uploads/again.txt")}`)).body.content, "FILE-ID-ROUNDTRIP-926");
+    assert.deepEqual(await sessionFiles(session.id, otherKey), []);
   });
 
   it("a read-only environment refuses file mounts into its read-only part, at create and later", async () => {

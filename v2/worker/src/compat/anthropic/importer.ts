@@ -939,8 +939,9 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
       const rid = safeId(r.id) ?? safeId(r.file_id) ?? safeId(r.memory_store_id) ?? "resource";
       if (r.type === "file") {
         const fileId = safeId(r.file_id) ?? rid;
+        // Anthropic returns where the file is in the sandbox (`/mnt/session/uploads/...`).
         const mount = typeof r.mount_path === "string" ? r.mount_path.slice(0, 512) : `/${fileId}`;
-        const path = `/mnt/session/uploads${mount.startsWith("/") ? "" : "/"}${mount}`;
+        const path = mount.startsWith("/mnt/session/uploads/") ? mount : `/mnt/session/uploads${mount.startsWith("/") ? "" : "/"}${mount}`;
         out.push({
           kind: "file",
           id: fileId,
@@ -1015,9 +1016,12 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
         docs: DOCS.workspaceFiles,
       });
     }
+    // The session's copies of its mounted files: a resource's `file_id` is the copy's id (listed, not downloadable).
     const mounted = new Set<string>();
+    const mountedIds = new Set<string>();
     for (const r of Array.isArray(session.resources) ? (session.resources as Json[]) : []) {
       if (r?.type !== "file") continue;
+      if (typeof r.file_id === "string") mountedIds.add(r.file_id);
       const base = (typeof r.mount_path === "string" ? r.mount_path : String(r.file_id ?? "")).split("/").pop();
       if (base) mounted.add(base);
     }
@@ -1029,7 +1033,7 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
       if (!fileId) continue;
       const filename = typeof f.filename === "string" && f.filename ? f.filename.slice(0, 255) : fileId;
       // The session's copy of a mounted upload: reported with the session's resources.
-      if (f.downloadable !== true && mounted.has(filename)) continue;
+      if (f.downloadable !== true && (mountedIds.has(fileId) || mounted.has(filename))) continue;
       const path = `${OUTPUTS_DIR}${filename}`;
       seenPaths.add(path);
       const size = typeof f.size_bytes === "number" && f.size_bytes >= 0 ? f.size_bytes : null;

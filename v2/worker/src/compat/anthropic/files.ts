@@ -9,6 +9,11 @@
  *
  * As at Anthropic, uploaded files are not downloadable (`downloadable: false`; the content route answers 400).
  *
+ * Session inputs: mounting a file into a session makes a session-scoped copy with its own id, as Managed Agents does
+ * ("A new `file_id` is created that references the instance of the file in the session"): the resource carries the
+ * copy's id, and the session's file list shows it, `downloadable: false`, under the uploaded file's name
+ * (`putMountedCopy`). Its bytes are the mounted file in the session workspace at the commit that mounted it.
+ *
  * Session outputs: files the agent writes to `/mnt/session/outputs/` (the workspace's `mnt/session/outputs/`, see
  * `workspace.ts`) become Files API files scoped to the session, `downloadable: true`, when the session's files are
  * listed (`publishSessionOutputs`). Each is a snapshot of one committed version: its id is derived from the session,
@@ -37,12 +42,18 @@ export interface FileDoc extends Json {
   file: Json;
   /** A session output: the committed version its bytes are read from. */
   output?: OutputSource;
+  /** A session's copy of a mounted file: the committed mount its bytes are read from. */
+  mounted?: CommittedSource;
 }
 
-interface OutputSource extends Json {
+/** A file in a workspace repository at one commit. */
+interface CommittedSource extends Json {
   lineage: string;
   commit: string;
   path: string;
+}
+
+interface OutputSource extends CommittedSource {
   hash: string;
 }
 
@@ -126,10 +137,16 @@ export async function loadFile(tenant: Tenant, id: string): Promise<Json> {
   return doc.file;
 }
 
-/** The bytes of a file that is not expired (an expired one reads as not found, as at Anthropic). */
+/**
+ * The bytes of a file that is not expired (an expired one reads as not found, as at Anthropic): an upload's from R2, a
+ * session output's or a mounted copy's from the workspace commit they were made at.
+ */
 export async function readFileBytes(env: Env, tenant: Tenant, tenantId: string, id: string): Promise<{ file: Json; bytes: Uint8Array }> {
   const file = await loadFile(tenant, id);
   if (isExpired(file)) throw new CompatError(404, "not_found_error", `File \`${id}\` has expired.`);
+  const doc = (await tenant.compatGet(NS_FILE, String(file.id))) as FileDoc | null;
+  const committed = doc?.output ?? doc?.mounted;
+  if (committed) return { file, bytes: await readCommittedBytes(env, tenantId, file, committed) };
   const obj = await bucket(env, tenantId).get(fileKey(tenantId, id));
   if (!obj) throw notFound("File content", id);
   return { file, bytes: new Uint8Array(await obj.arrayBuffer()) };
@@ -141,7 +158,7 @@ export async function deleteFile(env: Env, tenant: Tenant, tenantId: string, id:
   if (doc?.output) {
     // The bytes are the workspace's; deleting the file only unpublishes it, for good.
     await tenant.compatPut(NS_FILE_DELETED, id, { deleted_at: new Date().toISOString() });
-  } else {
+  } else if (!doc?.mounted) {
     await bucket(env, tenantId).delete(fileKey(tenantId, id));
   }
   await tenant.compatDelete(NS_FILE, id);
@@ -218,19 +235,43 @@ export async function publishSessionOutputs(
   }
 }
 
+/**
+ * A session's copy of a file mounted into it (`resources`): a new session-scoped file with its own id, the uploaded
+ * file's name, type and size, not downloadable, its bytes read from the commit that mounted it.
+ */
+export async function putMountedCopy(tenant: Tenant, sessionId: string, original: Json, source: CommittedSource): Promise<Json> {
+  const id = newId("file");
+  const file: Json = {
+    id,
+    type: "file",
+    created_at: new Date().toISOString(),
+    downloadable: false,
+    expires_at: null,
+    filename: original.filename,
+    mime_type: original.mime_type,
+    scope: { id: sessionId, type: "session" },
+    size_bytes: original.size_bytes,
+  };
+  await tenant.compatPut(NS_FILE, id, { file, mounted: source } satisfies FileDoc, sessionId);
+  return file;
+}
+
 /** The bytes of a published session output, read from the commit it was published at. */
 export async function readOutputBytes(env: Env, tenantId: string, doc: FileDoc): Promise<Uint8Array> {
-  const src = doc.output!;
-  const size = Number(doc.file.size_bytes);
+  return readCommittedBytes(env, tenantId, doc.file, doc.output!);
+}
+
+async function readCommittedBytes(env: Env, tenantId: string, file: Json, src: CommittedSource): Promise<Uint8Array> {
+  const size = Number(file.size_bytes);
   if (size > MAX_FILE_BYTES) {
-    throw new CompatError(413, "request_too_large", `File \`${String(doc.file.id)}\` is ${size} bytes; downloads here are at most ${MAX_FILE_BYTES}`);
+    throw new CompatError(413, "request_too_large", `File \`${String(file.id)}\` is ${size} bytes; downloads here are at most ${MAX_FILE_BYTES}`);
   }
   const read = await new CamelFsClient(env, tenantId).read(src.lineage, { at: src.commit, path: src.path, limit: size + 1 });
   const bytes = read.base64 !== null && read.base64 !== undefined
     ? Uint8Array.from(atob(read.base64), (ch) => ch.charCodeAt(0))
     : new TextEncoder().encode(read.content ?? "");
   if (bytes.byteLength !== size) {
-    throw new CompatError(500, "api_error", `File \`${String(doc.file.id)}\`: read ${bytes.byteLength} bytes at ${src.commit}, expected ${size}`);
+    throw new CompatError(500, "api_error", `File \`${String(file.id)}\`: read ${bytes.byteLength} bytes at ${src.commit}, expected ${size}`);
   }
   return bytes;
 }
