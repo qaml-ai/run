@@ -364,6 +364,10 @@ func aptOptions(aptDir string) []string {
 		"-o", "APT::Install-Suggests=false",
 		"-o", "Dpkg::Options::=--force-confdef",
 		"-o", "Dpkg::Options::=--force-confold",
+		// No fsync per unpacked file: the build container is thrown away if the build fails, and installSystem syncs
+		// once before the snapshot. On Cloudflare Containers an fsync took ~2.3 ms (2026-12-03), and a texlive install
+		// writes thousands of files.
+		"-o", "Dpkg::Options::=--force-unsafe-io",
 		"-o", "Dpkg::Use-Pty=false",
 	}
 }
@@ -570,6 +574,10 @@ func (b *envBuilder) installSystem(ctx context.Context, spec envSpec) (*systemMa
 	if err := writeFileAtomic(sp.Marker, raw, 0o644); err != nil {
 		return nil, 1, err
 	}
+	// dpkg ran with --force-unsafe-io: everything it wrote reaches the disk before the build reports ready (and the
+	// container is snapshotted).
+	b.setStep("sync")
+	unix.Sync()
 	return marker, 0, nil
 }
 

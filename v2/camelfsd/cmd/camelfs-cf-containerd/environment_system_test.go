@@ -159,7 +159,7 @@ func TestSystemInstallRunsAptAsRootWithSignatureChecks(t *testing.T) {
 	}
 	for _, want := range []string{"Acquire::AllowInsecureRepositories=false", "Acquire::AllowDowngradeToInsecureRepositories=false",
 		"APT::Get::AllowUnauthenticated=false", "Acquire::AllowWeakRepositories=false", "Dir::Etc::SourceParts=" + f.b.sys.AptDir + "/sources.list.d",
-		"Acquire::EnableSrvRecords=false"} {
+		"Acquire::EnableSrvRecords=false", "Dpkg::Options::=--force-unsafe-io"} {
 		for _, c := range calls {
 			if !strings.Contains(c, want) {
 				t.Errorf("apt call lacks %s: %s", want, strings.SplitN(c, "\n", 2)[0])
