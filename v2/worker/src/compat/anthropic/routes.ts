@@ -94,6 +94,7 @@ import {
   type PendingInput,
 } from "./mapping.ts";
 import { sessionUpdatedEvent, type SessionUpdateFields } from "./session-updated.ts";
+import { assertModelTakesSystemMessages, assertWithinSystemMessageLimit, parseSystemMessage, systemMessageText } from "./system-message.ts";
 import {
   checkInitialOutcomes,
   DEFAULT_MAX_ITERATIONS,
@@ -215,6 +216,11 @@ interface SessionDoc extends Json {
    * Absent: the agent was never updated, or only before its first message.
    */
   toolRevisions?: ToolRevision[];
+  /**
+   * The text of each `system.message` sent to the session, oldest first (`system-message.ts`): the end of the session
+   * agent's instructions. Absent: none was sent.
+   */
+  systemMessages?: string[];
 }
 
 const SESSION_POLICY = 2;
@@ -225,6 +231,22 @@ const SESSION_UPDATE_FIELDS = new Set(["agent", "budget", "metadata", "title", "
 const SESSION_AGENT_FIELDS = new Set(["mcp_servers", "tools"]);
 
 /** Managed Agents' error for a field its request schema does not have (`Failed to parse request body: …`). */
+/**
+ * A session's `initial_events` take `user.message` and `user.define_outcome` only, at most 50, as at Anthropic (no
+ * turn exists yet to answer or interrupt, and `system.message` is refused there). Checked before the session exists.
+ */
+function checkInitialEventTypes(events: unknown): void {
+  if (events === undefined || events === null) return;
+  if (!Array.isArray(events)) throw invalid("initial_events must be an array");
+  if (events.length > MAX_EVENTS_PER_SEND) throw invalid(`initial_events may hold at most ${MAX_EVENTS_PER_SEND} events`);
+  events.forEach((ev, i) => {
+    const type = ev && typeof ev === "object" ? (ev as Json).type : undefined;
+    if (type !== "user.message" && type !== "user.define_outcome") {
+      throw invalid(`initial_events.${i}: '${String(type).slice(0, 64)}' events are not accepted in initial_events (send user.message or user.define_outcome)`);
+    }
+  });
+}
+
 function rejectUnknownFields(body: Json, allowed: ReadonlySet<string>, where = ""): void {
   for (const k of Object.keys(body)) {
     if (!allowed.has(k)) throw invalid(`Failed to parse request body: unknown field "${where}${k}"`);
@@ -1343,6 +1365,49 @@ async function sendEvents(cma: Cma, doc: SessionDoc, events: unknown, runIds: st
   }
 }
 
+/**
+ * A send's `system.message` events, checked as Managed Agents checks them and applied before any other event of the
+ * request (a tool result in the same request resumes the turn at once, and the message must reach that turn): each one
+ * is appended to the session agent's instructions, logged at its time and saved. Returns each one's logged event by
+ * its index in `events`.
+ */
+async function applySystemMessages(cma: Cma, doc: SessionDoc, events: unknown[], timing?: ServerTiming): Promise<Map<number, LoggedEvent>> {
+  const out = new Map<number, LoggedEvent>();
+  const indexes = events.flatMap((e, i) => ((e as Json | null)?.type === "system.message" ? [i] : []));
+  if (indexes.length === 0) return out;
+  const parsed = indexes.map((i) => ({ i, content: parseSystemMessage(events[i] as Json) }));
+  assertModelTakesSystemMessages(String(((doc.session.agent as Json).model as Json | undefined)?.id ?? ""));
+  // While a call waits on the caller, each must come after a tool result or confirmation in the same request, as at
+  // Anthropic (that answer resumes the turn the message goes with).
+  const answeredBefore = (i: number) => events.slice(0, i).some((e) => {
+    const t = (e as Json | null)?.type;
+    return t === "user.custom_tool_result" || t === "user.tool_confirmation";
+  });
+  if (!parsed.every(({ i }) => answeredBefore(i)) && (await readSessionState(cma, doc)).pending.length > 0) {
+    throw invalid("The session is waiting for a custom tool result or a tool confirmation: send the system.message after the tool result or confirmation in the same request");
+  }
+  const texts = parsed.map(({ content }) => systemMessageText(content));
+  assertWithinSystemMessageLimit(doc.systemMessages ?? [], texts);
+  const before = doc.systemMessages;
+  doc.systemMessages = [...(before ?? []), ...texts];
+  try {
+    await refreshSessionInstructions(cma, doc);
+  } catch (err) {
+    doc.systemMessages = before;
+    throw err;
+  }
+  timing?.mark("system");
+  for (const { i, content } of parsed) {
+    const logged: LoggedEvent = { id: newId("sesn").replace(/^sesn_/, "sevt_y"), content, processed_at: new Date().toISOString(), type: "system.message" };
+    doc.logged.push(logged);
+    out.set(i, logged);
+  }
+  doc.logged = doc.logged.slice(-MAX_LOGGED_EVENTS);
+  doc.session.updated_at = new Date().toISOString();
+  await saveSession(cma, doc);
+  return out;
+}
+
 async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, runIds: string[], takePrepared: () => PreparedEvent | undefined, timing?: ServerTiming): Promise<Json[]> {
   if (!Array.isArray(events) || events.length === 0) throw invalid("events must be a non-empty array");
   if (events.length > MAX_EVENTS_PER_SEND) throw invalid(`At most ${MAX_EVENTS_PER_SEND} events per request`);
@@ -1352,6 +1417,10 @@ async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, ru
   const out: Json[] = [];
   const key = encodeURIComponent(doc.camelKey);
   let logChanged = false;
+  // System messages first: one that trails a tool result must reach the turn that result resumes.
+  const systemLogged = await applySystemMessages(cma, doc, events as unknown[], timing);
+  /** A `system.message` was logged: open streams read the session now (as for `session.updated`). */
+  const notify = systemLogged.size > 0;
   for (const [index, raw] of events.entries()) {
     const ev = (raw && typeof raw === "object" ? raw : {}) as Json;
     const now = new Date().toISOString();
@@ -1541,10 +1610,13 @@ async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, ru
         });
         break;
       }
+      case "system.message": {
+        // Applied before the request's other events (`applySystemMessages`): here it only takes its place in the echo.
+        out.push({ ...systemLogged.get(index)! });
+        break;
+      }
       case "user.tool_result":
         throw notSupported("user.tool_result (self-hosted tool execution)");
-      case "system.message":
-        throw notSupported("system.message events");
       default:
         throw invalid(`Unknown event type '${String(ev.type).slice(0, 64)}'`);
     }
@@ -1554,6 +1626,7 @@ async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, ru
     doc.session.updated_at = new Date().toISOString();
     await saveSession(cma, doc);
   }
+  if (notify) cma.exec.waitUntil(getAgentStub(cma.env, doc.camelAgentId).notifyCompatWatchers().catch(() => 0));
   return out;
 }
 
@@ -1700,13 +1773,28 @@ async function addFileResource(cma: Cma, doc: SessionDoc, input: ResourceInput):
 /**
  * The session agent's instructions: the agent's system prompt, a multiagent session's roster note, then where
  * Managed Agents paths are here: `filesNote` (`mountNote`) once the session has files, the memory stores' note when it
- * has stores.
+ * has stores; last, the session's `system.message` texts in the order they were sent.
  */
 function sessionInstructions(doc: SessionDoc, filesNote: string | null, linked: boolean): string {
   const system = ((doc.session.agent as Json).system as string | null) ?? "";
   const roster = doc.roster?.length ? rosterNote(doc.roster) : "";
   const stores = (doc.resources ?? []).filter((r) => r.resource.type === "memory_store").map((r) => r.resource);
-  return [system, roster, filesNote ?? "", stores.length > 0 ? memory.memoryNote(stores, linked) : ""].filter(Boolean).join("\n\n");
+  return [system, roster, filesNote ?? "", stores.length > 0 ? memory.memoryNote(stores, linked) : "", ...(doc.systemMessages ?? [])]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+/**
+ * Writes the session agent's instructions again from the session document (`sessionInstructions`), with the notes
+ * its workspace calls for: the files note once the session has file resources, and the memory note's paths as the
+ * agent's workspace has them.
+ */
+async function refreshSessionInstructions(cma: Cma, doc: SessionDoc): Promise<void> {
+  const key = encodeURIComponent(doc.camelKey);
+  const state = await v2<{ workspace?: WorkspaceAccess | null }>(cma, "GET", `/v2/agents/${key}`);
+  const hasFiles = (doc.resources ?? []).some((r) => r.resource.type === "file");
+  const filesNote = hasFiles ? mountNote(useCloudflareCamelfsBackend(cma.env)) : null;
+  await v2(cma, "PUT", `/v2/agents/${key}`, { instructions: sessionInstructions(doc, filesNote, state.workspace?.memoryDir === true) });
 }
 
 /**
@@ -2517,6 +2605,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       const parsed = resources.map((r) => parseCreateResource(r));
       const resourceInputs = parsed.filter((r): r is ResourceInput => "fileId" in r);
       const memoryInputs = parsed.filter((r): r is memory.MemoryAttachInput => "storeId" in r);
+      checkInitialEventTypes(body.initial_events);
       checkInitialOutcomes(body.initial_events);
       if (body.vault_ids !== undefined && body.vault_ids !== null && (!Array.isArray(body.vault_ids) || body.vault_ids.some((v) => typeof v !== "string"))) {
         throw invalid("vault_ids must be an array of vault ids");
@@ -2960,7 +3049,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
           },
         });
       },
-      createSession: async (session, messages, files) => {
+      createSession: async (session, messages, files, systemMessages) => {
         const camelKey = `cma_${session.id as string}`;
         // An imported session runs under its environment's policy, as a new session on it does (sessionPolicy). Without
         // it (not found at Anthropic) the session is marked and takes no new messages until it is imported.
@@ -2972,6 +3061,9 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
           ...(workspace ? { workspace } : {}),
           ...(sandbox ? { sandbox } : {}),
         };
+        // Its system messages go on at the end of the instructions, as for a session's own (`system-message.ts`).
+        const systemTexts = systemMessages.map((m) => systemMessageText(m.content));
+        if (systemTexts.length > 0) config.instructions = [config.instructions, ...systemTexts].filter(Boolean).join("\n\n");
         // copy_files: the session's outputs go into a workspace repo made for it, given to its agent below.
         const written: Array<{ path: string; error?: string }> = [];
         if (files.length > 0) {
@@ -3003,7 +3095,9 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
           await v2(cma, "POST", `/v2/agents/${encodeURIComponent(camelKey)}/import-history`, { messages });
         }
         await saveSession(cma, {
-          session, camelKey, camelAgentId: created.id, logged: [], ids: 2, policy: SESSION_POLICY,
+          session, camelKey, camelAgentId: created.id, ids: 2, policy: SESSION_POLICY,
+          logged: systemMessages.slice(-MAX_LOGGED_EVENTS).map((m) => ({ ...m, type: "system.message" as const })),
+          ...(systemTexts.length > 0 ? { systemMessages: systemTexts } : {}),
           ...(envDoc ? { environmentChecked: true as const } : { environmentMissing: true as const }),
         });
         return written;
