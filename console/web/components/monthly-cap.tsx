@@ -11,10 +11,9 @@ import { daysLeft, lasts, onStarterCredit, spendRate, starterCredit } from "@/co
 import { ErrorAlert } from "@/components/common";
 import { InfoTip } from "@/components/info-tip";
 import { Money } from "@/components/money";
-import { RelativeTime } from "@/components/relative-time";
 import { SettingsRow, SettingsRows, SettingsSection } from "@/components/settings-section";
 import { StatusBadge } from "@/components/status";
-import { api, type Billing, type CapChange } from "@/lib/api";
+import { api, type Billing } from "@/lib/api";
 import { capReached, nextMonthStart, wholeDollars } from "@/lib/billing";
 import { revealFirstInvalid } from "@/lib/focus";
 import { formatDay, formatUsd } from "@/lib/format";
@@ -56,13 +55,6 @@ function Value({ first, second }: { first: ReactNode; second?: ReactNode }) {
   );
 }
 
-function Changed({ change }: { change: CapChange }) {
-  const who = change.by === "console" ? "you"
-    : change.by === "support" ? "camelRun support"
-      : change.keyPrefix ? <>an API key (<span className="font-mono">{`…${change.keyPrefix.replace(/(\.\.\.|…)$/, "").slice(-4)}`}</span>)</> : "an API key";
-  return <>Changed by {who} <RelativeTime value={change.at} /></>;
-}
-
 function CapRow({ billing, spend, onChange }: { billing: Billing; spend: number | undefined; onChange(): void }) {
   const control = billing.monthlyCapControl;
   const cap = billing.monthlyCapUsd;
@@ -96,11 +88,7 @@ function CapRow({ billing, spend, onChange }: { billing: Billing; spend: number 
       </>}
       second={control?.selfServe === false
         ? <>Managed by camelRun. To change it, email <Support />.</>
-        : (reached || control?.lastChange) && <>
-          {reached && `New runs can't start until ${nextMonthStart()} (UTC)`}
-          {reached && control?.lastChange && " · "}
-          {control?.lastChange && <Changed change={control.lastChange} />}
-        </>}
+        : reached && `New runs can't start until ${nextMonthStart()} (UTC)`}
     />
   );
   if (!control?.selfServe) return <SettingsRow label={label}>{value}</SettingsRow>;
@@ -214,10 +202,8 @@ function CapDialog({ billing, spend, onClose, reload }: {
   const now = Date.now();
   const today = new Date(now);
   const reset = Date.UTC(today.getUTCFullYear(), today.getUTCMonth() + 1, 1);
-  const daysToCap = perDay ? room / perDay : undefined;
-  const reachAt = daysToCap !== undefined ? now + daysToCap * DAY_MS : Infinity;
+  const reachAt = perDay ? now + (room / perDay) * DAY_MS : Infinity;
   const withinMonth = reachAt < reset;
-  const soon = withinMonth && daysToCap! < 1;
   const creditFirst = creditUsd > 0 && creditUsd < room;
   const until = `${nextMonthStart()} (UTC)`;
   const backAbove = fromSupport && <> To go back above $10,000, email <Support />.</>;
@@ -241,16 +227,14 @@ function CapDialog({ billing, spend, onClose, reload }: {
     tone = "destructive";
     consequence = <>You've already spent <Money usd={spent} /> this month. Saving stops new runs now, until {until}.{backAbove}</>;
   } else {
-    if (soon || (kind === "lower" && withinMonth)) tone = "warning";
+    if (kind === "lower" && withinMonth) tone = "warning";
     const credit = creditFirst && <>
       {" "}Your credit (<Money usd={creditUsd} />) runs out {withinMonth ? "before that" : "first"}
       {creditDays !== undefined && <>, in {spanWords(creditDays)}</>}.
     </>;
     consequence = <>
       Your agents can spend up to <Money usd={room} /> more this month.
-      {withinMonth && (soon
-        ? <> At your recent spend, they reach the cap in {spanWords(daysToCap!)}, and new runs then can't start until {until}.</>
-        : <> At your recent spend, they reach it around {formatDay(new Date(reachAt).toISOString().slice(0, 10))}, and new runs then can't start until {until}.</>)}
+      {withinMonth && <> At your recent spend, they reach it around {formatDay(new Date(reachAt).toISOString().slice(0, 10))}, and new runs then can't start until {until}.</>}
       {credit}
       {backAbove}
     </>;
@@ -278,8 +262,7 @@ function CapDialog({ billing, spend, onClose, reload }: {
     setBusy(true);
     setError(undefined);
     try {
-      // The block above the button said what this does, so it's confirmed.
-      await api("/v2/billing", { method: "PATCH", body: { monthlyCapUsd: next, confirm: true } });
+      await api("/v2/billing", { method: "PATCH", body: { monthlyCapUsd: next, confirm: kind === "raise" || stops } });
       await reload();
       onClose();
     } catch (caught) {
