@@ -1008,7 +1008,6 @@ export class TenantDO extends DurableObject<Env> {
         new_value TEXT,
         reason TEXT
       );
-      CREATE INDEX IF NOT EXISTS idx_ops_audit_monthly_cap ON ops_audit(id) WHERE field='monthly_cap_usd';
       CREATE TABLE IF NOT EXISTS funding_alerts (
         key TEXT PRIMARY KEY,
         last_at INTEGER NOT NULL
@@ -2765,7 +2764,7 @@ export class TenantDO extends DurableObject<Env> {
   }
 
   async getBillingControls() {
-    return { monthlyCapControl: monthlyCapControl(this.ctx.storage.sql, this.selfServeCap(this.requireProfile())) };
+    return { monthlyCapControl: monthlyCapControl(this.selfServeCap(this.requireProfile())) };
   }
 
   // V2-L24. The key, spend and audit are checked or written before the first await.
@@ -2777,26 +2776,20 @@ export class TenantDO extends DurableObject<Env> {
     if (!this.selfServeCap(profile)) throw billingError("cap_managed_by_camelrun");
     const { monthlyCapUsd, confirm } = billingPatch(body);
     const previous = profile.monthlyCapUsd;
-    // Setting a finite cap on an unlimited account lowers it.
-    const raise = previous > 0 && monthlyCapUsd > previous;
-    const result = this.ctx.storage.transactionSync(() => {
+    return this.ctx.storage.transactionSync(() => {
       if (monthlyCapUsd !== previous) {
         const now = Date.now();
-        const preview = capConfirmation(previous, monthlyCapUsd, raise, this.fundingSpendSync(now), now);
-        if (preview && !confirm) return preview;
+        if (!confirm) {
+          const preview = capConfirmation(previous, monthlyCapUsd, this.getMonthSpendUsd(now), now);
+          if (preview) return preview;
+        }
 
         this.ctx.storage.sql.exec("UPDATE tenant_profile SET monthly_cap_usd=?, limits_updated_at=? WHERE id=1", monthlyCapUsd, now);
         this.recordOpsAuditSync([{ action: "self_serve", field: "monthly_cap_usd", oldValue: previous, newValue: monthlyCapUsd }],
           `api_key:${key.prefix}`, null);
       }
-      return { monthlyCapUsd, monthlyCapControl: monthlyCapControl(this.ctx.storage.sql, true) };
+      return { monthlyCapUsd, monthlyCapControl: monthlyCapControl(true) };
     });
-    if (raise && !("effect" in result)) {
-      await sendOpsAlert(this.env, "ops.monthly_cap_raised", crypto.randomUUID(), {
-        tenantId: profile.id, fromUsd: previous, toUsd: monthlyCapUsd, keyPrefix: key.prefix,
-      });
-    }
-    return result;
   }
 
   async getUsageDays(days = 30) {
@@ -7394,7 +7387,8 @@ export class TenantDO extends DurableObject<Env> {
     }
   }
 
-  private fundingSpendSync(now: number) {
+  private fundingHeadroomSync(operatorHint = false, now = Date.now()): FundingHeadroom {
+    const profile = this.requireProfile();
     const today = new Date(now).toISOString().slice(0, 10);
     const weekAgo = new Date(now - 7 * 86_400_000).toISOString().slice(0, 10);
     const spend = this.ctx.storage.sql.exec<{ today: number; week: number }>(
@@ -7402,11 +7396,6 @@ export class TenantDO extends DurableObject<Env> {
               COALESCE(SUM(CASE WHEN day >= ?2 AND day < ?1 THEN cost_usd END), 0) AS week
        FROM usage_daily WHERE day >= ?2`, today, weekAgo,
     ).one();
-    return { monthSpendUsd: this.getMonthSpendUsd(now), todaySpendUsd: Number(spend.today), trailingDailyUsd: Number(spend.week) / 7 };
-  }
-
-  private fundingHeadroomSync(operatorHint = false, now = Date.now()): FundingHeadroom {
-    const profile = this.requireProfile();
     return computeFundingHeadroom({
       tenantId: profile.id,
       billingMode: profile.billingMode,
@@ -7415,7 +7404,9 @@ export class TenantDO extends DurableObject<Env> {
       hardMonthlyCap: profile.hardMonthlyCap,
       balanceUsd: profile.balanceUsd,
       monthlyCapUsd: profile.monthlyCapUsd,
-      ...this.fundingSpendSync(now),
+      monthSpendUsd: this.getMonthSpendUsd(now),
+      todaySpendUsd: Number(spend.today),
+      trailingDailyUsd: Number(spend.week) / 7,
       now,
     });
   }

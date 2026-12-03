@@ -11,7 +11,8 @@ import {
 } from "./svg-render.ts";
 import { Hono } from "hono";
 import { parseBillingLimit, readBillingView } from "./billing-activity.ts";
-import { createStripeCheckout, handleStripeWebhook, patchBilling } from "./billing-stripe.ts";
+import { billingError, billingPatch } from "./billing-controls.ts";
+import { createStripeCheckout, handleStripeWebhook } from "./billing-stripe.ts";
 import { cors } from "hono/cors";
 import { AgentDO, getAgentStub } from "./agent-do.ts";
 import {
@@ -755,8 +756,22 @@ app.get("/v2/billing", async (c) => {
 });
 
 app.patch("/v2/billing", async c => {
+  const auth = await authenticateRequest(c.env, c.req.raw);
+  assertTenantScope(auth, "billing:write", { disallowOAuth: true });
   const raw = await readBoundedRequestText(c.req.raw, 16 * 1024);
-  return patchBilling(c.env, c.req.raw, raw);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new ApiError(400, "invalid_request", "Expected a JSON object.");
+  }
+  const body = billingPatch(parsed);
+  const tenant = getTenantStub(c.env, auth.tenantId);
+  const result = await tenant.applyBillingPatch(body, auth.keyId ?? "").catch(error => {
+    if (isMissingRpcMethod(error, "applyBillingPatch")) throw billingError("billing_settings_unavailable");
+    throw error;
+  });
+  return c.json(result, "effect" in result ? 409 : 200);
 });
 app.post("/v2/billing/checkout", async (c) => c.json(await createStripeCheckout(c.env, c.req.raw)));
 app.post("/v2/billing/stripe/webhook", async (c) => c.json(await handleStripeWebhook(c.env, c.req.raw)));
