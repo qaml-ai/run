@@ -1061,13 +1061,13 @@ echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRu
 | `POST /v1/agents` | Supported | Validates tools, MCP servers (SSRF guard), skills, `multiagent` (roster only); fills `configs`/`default_config` like the API |
 | `GET /v1/agents/:id` (`?version=`) | Supported | |
 | `POST /v1/agents/:id` (update) | Supported | Optimistic `version` check (409). An update that changes nothing keeps the version |
-| `GET /v1/agents` | Supported | `limit`, `page`, `include_archived`. `created_at` filters are ignored |
+| `GET /v1/agents` | Supported | `limit`, `page`, `include_archived`, `created_at[gte]`, `created_at[lte]` (a bound that is not an RFC 3339 time is a 400) |
 | `POST /v1/agents/:id/archive` | Supported | |
 | `GET /v1/agents/:id/versions` | Supported | Newest first, paged |
-| `POST/GET /v1/environments`, `GET/POST/DELETE /v1/environments/:id`, `…/archive` | Supported | `cloud` only (`self_hosted` is a 400); `limited` networking enforced; `packages` installed (apt from Debian trixie, pip, npm, cargo, go) |
+| `POST/GET /v1/environments`, `GET/POST/DELETE /v1/environments/:id`, `…/archive` | Supported | The list pages up to 1,000 (`limit`), as at Anthropic. `cloud` only (`self_hosted` is a 400); `limited` networking enforced; `packages` installed (apt from Debian trixie, pip, npm, cargo, go) |
 | `/v1/environments/:id/work/*` | Not supported | Self-hosted workers |
 | `POST /v1/sessions` | Partial | `agent` as id, `{type:"agent",version}` or `agent_with_overrides`; `initial_events`, `budget`, `metadata`, `title`, file and `memory_store` `resources`. `vault_ids` (Vaults above). GitHub resources and `deployment_id` are rejected |
-| `GET /v1/sessions/:id`, `GET /v1/sessions` | Supported | `agent_id`, `include_archived`, `statuses`, `order`. `usage` covers camelRun's recent runs (last 64) |
+| `GET /v1/sessions/:id`, `GET /v1/sessions` | Supported | `agent_id`, `agent_version` (with `agent_id`), `created_at[gt\|gte\|lt\|lte]`, `memory_store_id`, `include_archived`, `statuses`, `order`. `deployment_id` lists nothing (camelRun has no deployments). `usage` covers camelRun's recent runs (last 64) |
 | `POST /v1/sessions/:id` (update) | Supported | `title`, `metadata`, `budget`, and `agent.tools` / `agent.mcp_servers` (session-local, below). `vault_ids` is rejected (create-only at Anthropic too). Any other field, top level or in `agent`, is `400 invalid_request_error` `Failed to parse request body: unknown field "<field>"`, as at Anthropic. Emits `session.updated` with the changed fields |
 | `DELETE /v1/sessions/:id`, `…/archive` | Supported | Delete removes the camelRun agent |
 | `POST /v1/sessions/:id/events` | Partial | `user.message` (text, images: base64, URL, file), `user.interrupt` (with `session_thread_id`), `user.custom_tool_result` (text, base64 images), `user.tool_confirmation` (with `deny_message`), `user.define_outcome` (Outcomes below). Not supported: `user.tool_result`, `system.message` |
