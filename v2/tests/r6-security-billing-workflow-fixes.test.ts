@@ -1198,6 +1198,61 @@ describe("B7: workflow nested cached step replay and wf.agent() reentrant deadlo
     assert.equal(run2.cachedSteps, 2);
   });
 
+  it("wf.sleep waits the time it reports, up to WF_SLEEP_MAX_MS per call, and says when it shortened a request", async () => {
+    const { WF_SLEEP_MAX_MS } = await import("../worker/src/workflows.ts");
+    const cache = new Map<string, unknown>();
+    const callbacks = {
+      getCachedStep: (scope: string, key: string) => cache.get(`${scope}:${key}`),
+      putCachedStep: (scope: string, key: string, val: unknown) => {
+        cache.set(`${scope}:${key}`, val);
+      },
+      runAgentStep: async () => ({ text: "unused" }),
+      runBashStep: async () => ({ out: "unused" }),
+      runCommitStep: async () => ({ commit: "c1" }),
+      runToolStep: async () => ({}),
+    };
+    const code = `
+      const t0 = Date.now();
+      const short = await wf.sleep(2500);
+      const t1 = Date.now();
+      const long = await wf.sleep(${WF_SLEEP_MAX_MS + 5_000});
+      const t2 = Date.now();
+      const none = await wf.sleep(-3);
+      return { short, long, none, shortElapsed: t1 - t0, longElapsed: t2 - t1 };
+    `;
+    const run = await executeAgentWorkflow("wf_sleep_1", "wf:sleep-reported", code, callbacks, {
+      remote: makeInProcessCodemodeRemote,
+    });
+    assert.equal(run.status, "completed", run.error?.message);
+    const r = run.result as {
+      short: { sleptMs: number; requestedMs?: number };
+      long: { sleptMs: number; requestedMs?: number };
+      none: { sleptMs: number; requestedMs?: number };
+      shortElapsed: number;
+      longElapsed: number;
+    };
+    // Before: the wait was capped at 2 s while the result reported the full request.
+    assert.ok(r.short.sleptMs >= 2500, `sleptMs ${r.short.sleptMs}`);
+    assert.ok(r.shortElapsed >= 2500, `the script waited ${r.shortElapsed} ms`);
+    assert.ok(r.short.sleptMs <= r.shortElapsed, "reported no more than the script saw");
+    assert.equal(r.short.requestedMs, undefined);
+    assert.ok(r.long.sleptMs >= WF_SLEEP_MAX_MS && r.long.sleptMs < WF_SLEEP_MAX_MS + 5_000, `sleptMs ${r.long.sleptMs}`);
+    assert.ok(r.longElapsed >= WF_SLEEP_MAX_MS);
+    assert.equal(r.long.requestedMs, WF_SLEEP_MAX_MS + 5_000);
+    assert.equal(r.none.requestedMs, undefined);
+    assert.ok(r.none.sleptMs < 50);
+
+    // A replay returns the cached results without waiting again.
+    const started = Date.now();
+    const replay = await executeAgentWorkflow("wf_sleep_2", "wf:sleep-reported", code, callbacks, {
+      remote: makeInProcessCodemodeRemote,
+    });
+    assert.equal(replay.status, "completed", replay.error?.message);
+    assert.equal(replay.cachedSteps, 3);
+    assert.deepEqual((replay.result as typeof r).long, r.long);
+    assert.ok(Date.now() - started < 2_000, "a replayed sleep does not wait");
+  });
+
   it("R7: replays parallel wf.step() and sibling branches without repeating completed side effects", async () => {
     const cache = new Map<string, unknown>();
     let slowCalls = 0;

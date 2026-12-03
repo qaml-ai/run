@@ -36,6 +36,9 @@ export interface WorkflowSandboxConfig {
   memoryLimitBytes?: number;
 }
 
+/** The longest one `wf.sleep` call waits. */
+export const WF_SLEEP_MAX_MS = 10_000;
+
 const WF_STEP_ENVELOPE_KEY = "__camelrun_wf_step_v1__";
 
 interface WorkflowStepEnvelope {
@@ -161,12 +164,17 @@ export async function executeAgentWorkflow(
       }
 
       if (op === "wf:sleep") {
-        const ms = Math.max(0, Math.min(10_000, Number(payload.ms ?? 0)));
+        // One call waits at most WF_SLEEP_MAX_MS; the script's 120-second sandbox budget bounds the total. The result
+        // says how long it really waited, and `requestedMs` when that was more than the maximum.
+        const requested = Math.max(0, Number(payload.ms ?? 0) || 0);
+        const ms = Math.min(WF_SLEEP_MAX_MS, requested);
         return runCached(scopePrefix, "sleep", { ms }, async () => {
+          const started = Date.now();
           if (ms > 0) {
-            await new Promise((r) => setTimeout(r, Math.min(ms, 2_000)));
+            await new Promise((r) => setTimeout(r, ms));
           }
-          return { sleptMs: ms };
+          const sleptMs = Date.now() - started;
+          return requested > ms ? { sleptMs, requestedMs: requested } : { sleptMs };
         });
       }
 

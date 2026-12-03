@@ -23,7 +23,7 @@ The body of `code` is an async function with `wf` in scope; what it returns is t
 | `wf.bash(command, { timeoutSeconds?, cwd? })` | A command in the agent's workspace (needs the `bash` builtin); returns `{ exitCode, stdout, stderr, commit? }`. Default timeout 60 seconds. |
 | `wf.commit(message)` | Points a checkpoint ref named from the message (`refs/checkpoints/record-workflow-output`) at the branch head; returns `{ ref, commit, tree }`. |
 | `wf.tool(name, args)` | One of the agent's enabled tools, called directly. A tool that needs approval or is run by the client is refused (`409 tool_requires_input`). |
-| `wf.sleep(ms)` | Waits briefly: `ms` is capped at 10,000 and the wait itself at 2 seconds. |
+| `wf.sleep(ms)` | Waits `ms` milliseconds, at most 10,000 per call; returns `{ sleptMs }`, the time it waited, plus `requestedMs` when `ms` was over the maximum. A replay returns the cached result without waiting. |
 | `wf.step(name, fn)` | Caches what `fn(wf)` returns under `name`; steps inside it are scoped to it. |
 | `wf.parallel(tasks)` | Runs the tasks together: a function `(index, wf) => ...`, a prompt string, or `{ prompt, ...options }` for `wf.agent`. |
 
