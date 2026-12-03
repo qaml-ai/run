@@ -17,6 +17,8 @@ const NETWORK: Record<string, NetworkPolicy> = {
   carol: { allowedHosts: ["example.com"] },
   // A denylist (OpenAI's network.blocked_domains): every host but example.org.
   erin: { allowedHosts: [], blockedHosts: ["example.org"] },
+  // Egress throughput (tests/camelfs-outbound-container.test.ts): the Debian CDN through the gateway.
+  frank: { allowedHosts: ["deb.debian.org"] },
 };
 
 /** Exercises the real container start and egress path without mounting FUSE. */

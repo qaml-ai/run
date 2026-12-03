@@ -356,6 +356,10 @@ func aptOptions(aptDir string) []string {
 		"-o", "APT::Get::AllowUnauthenticated=false",
 		"-o", "Acquire::Retries=3",
 		"-o", "Acquire::Languages=none",
+		// No SRV lookup (_https._tcp.<mirror>) before connecting: under limited egress the platform's DNS does not
+		// answer SRV queries, so that one went unanswered until the resolver gave up: about 28 s before apt first reached a
+		// mirror, nearly all of an apt stage. Our mirrors (deb.debian.org, snapshot.debian.org) need no SRV lookup.
+		"-o", "Acquire::EnableSrvRecords=false",
 		"-o", "APT::Install-Recommends=false",
 		"-o", "APT::Install-Suggests=false",
 		"-o", "Dpkg::Options::=--force-confdef",

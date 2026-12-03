@@ -227,3 +227,24 @@ except urllib.error.HTTPError as e:
   assert.equal(nodeOpen!.stdout.trim(), "200", `Node verifies HTTPS through the interception CA: ${nodeOpen!.stderr}`);
   assert.ok(!rawTcp!.stdout.includes("open"), "raw TCP has no route under a denylist either");
 });
+
+// Egress throughput: scripts/egress-bench.sh in a VM on limited networking (every request through
+// CamelfsEgressGateway) and in one with direct internet, on the same host. Opt-in (it downloads ~100 MB from
+// deb.debian.org): CAMELFS_TEST_EGRESS_BENCH=1. Prints the BENCH lines; it asserts only that every case ran.
+test("egress throughput: limited networking against direct internet", {
+  skip: image && process.env.CAMELFS_TEST_EGRESS_BENCH ? false : "set CAMELFS_TEST_CONTAINER_IMAGE and CAMELFS_TEST_EGRESS_BENCH=1",
+  timeout: 900_000,
+}, async (t) => {
+  const call = await startRuntime(t, ["frank", "dave"], "camelfs-real-egress-bench-test");
+  const script = readFileSync(fileURLToPath(new URL("../scripts/egress-bench.sh", import.meta.url)), "utf8");
+  const command = `echo ${Buffer.from(script).toString("base64")} | base64 -d > /tmp/egress-bench.sh && bash /tmp/egress-bench.sh`;
+  const rounds = Number(process.env.CAMELFS_TEST_EGRESS_BENCH_ROUNDS ?? 1);
+  for (let round = 1; round <= rounds; round++) {
+    for (const lineage of ["dave", "frank"]) {
+      const [out] = await call<Array<{ exitCode: number; stdout: string; stderr: string }>>(lineage, "shell", { commands: [command] });
+      const mode = lineage === "frank" ? "limited" : "direct";
+      for (const line of out!.stdout.split("\n").filter((l) => l.startsWith("BENCH"))) console.log(`${mode.padEnd(8)} r${round} ${line}`);
+      assert.doesNotMatch(out!.stdout, /FAILED/, `${mode}: ${out!.stdout}\n${out!.stderr}`);
+    }
+  }
+});
