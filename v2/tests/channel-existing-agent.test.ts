@@ -10,7 +10,8 @@ import { unstable_startWorker } from "wrangler";
 /**
  * #1388: a channel answers as an agent you already have. Telegram end to end in workerd against a stub Bot API: the
  * channel names `agent`, every conversation goes to that one agent, its config is never re-applied, it gets the
- * channel binding, the rules (owner-only, not with a definition, not http, one channel per agent) refuse explicitly,
+ * channel binding, the rules (owner-only or confirmed named senders, not with a definition, not http, one channel per
+ * agent) refuse explicitly,
  * `agent: null` goes back to a definition, and deleting the agent turns the channel off with a reason.
  */
 
@@ -130,7 +131,7 @@ test("channels: answer as an existing agent", { timeout: 180_000 }, async t => {
   await t.test("the rules refuse explicitly", async () => {
     const tgBody = { kind: "telegram", credentials: { botToken: TG_TOKEN } };
     await refused(await request("/v2/channels", "POST", { ...tgBody, agent: "support-triage", access: { mode: "anyone", confirm: true } }, auth), 400, "agent_needs_owner_only");
-    await refused(await request("/v2/channels", "POST", { ...tgBody, agent: "support-triage", access: { mode: "allowlist", allow: ["7"] } }, auth), 400, "agent_needs_owner_only");
+    await refused(await request("/v2/channels", "POST", { ...tgBody, agent: "support-triage", access: { mode: "allowlist", allow: ["7"] } }, auth), 400, "confirmation_required");
     await refused(await request("/v2/channels", "POST", { ...tgBody, agent: "support-triage", definition: "asker" }, auth), 400, "invalid_request");
     await refused(await request("/v2/channels", "POST", { kind: "http", scope: "user", agent: "support-triage" }, auth), 400, "invalid_request");
     await refused(await request("/v2/channels", "POST", { ...tgBody, agent: "no-such-agent" }, auth), 404, "agent_not_found");

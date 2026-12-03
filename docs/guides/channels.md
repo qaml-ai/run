@@ -174,9 +174,20 @@ curl -H "Authorization: Bearer $CAMELRUN_API_KEY" -H 'Content-Type: application/
 
 - Every conversation on the channel goes to that one agent (`scope` doesn't apply). The channel never changes the
   agent's config; it only gives it `send_channel_message`.
-- Only owner-only channels ("Only me": `access.mode` `owner`, no `allow` or `approvers`) can do this for now. Everyone
-  who writes to the channel would share the agent's memory and files, so a channel open to other people keeps making
-  one agent per conversation from a definition.
+- The channel is owner-only ("Only me": `access.mode` `owner`, no `allow` or `approvers`), or open to named people:
+  `access.mode` `allowlist` with `allow` (and `approvers` if you like). Everyone on those lists talks to the same
+  agent, so they share its memory, files and tools, and can see what it learned from the others. Confirm that with
+  `access.sharedAgent: true` on the request that first lets them in (create, opening an owner-only channel, or moving a
+  shared channel to another agent); without it the request is refused with `400 confirmation_required`. Later changes
+  to the lists don't ask again. The confirmation isn't stored.
+
+  ```json
+  { "kind": "telegram", "credentials": { "botToken": "<from @BotFather>" }, "agent": "support-triage",
+    "access": { "mode": "allowlist", "allow": ["@alice", "@bob"], "sharedAgent": true } }
+  ```
+
+- `anyone` and `workspace` access stay refused (`400 agent_needs_owner_only`): anyone who finds the bot, or a whole
+  workspace, would share the agent. Such a channel keeps making one agent per conversation from a definition.
 - An agent answers on one channel at most.
 - A channel message that arrives while the agent is busy (an API run, a schedule) waits its turn. Runs you start from
   the API don't post into the channel, unless the agent calls `send_channel_message`.

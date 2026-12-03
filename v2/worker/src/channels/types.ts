@@ -69,7 +69,8 @@ export interface ChannelRuntimeConfig {
   createdAt: number;
   /**
    * An existing agent's id (#1388): every conversation goes to that one agent, whose config the channel never
-   * re-applies. Adapter channels only, owner-only access. Absent: agents made per conversation from `definition`.
+   * re-applies. Adapter channels only, owner-only or allowlist access (the Worker checks `access.sharedAgent` for named
+   * senders). Absent: agents made per conversation from `definition`.
    */
   agent?: string;
 }

@@ -522,9 +522,16 @@ Telegram, Slack (one workspace, your own app), email (Cloudflare Email Service) 
     `400 invalid_request`). Every conversation on the channel goes to that one agent, with its own instructions,
     tools, model, memory and files: the channel never re-applies a config to it and makes no agents of its own. The
     channel object returns `agent` (the agent's id) and `definition: null`.
-    - Telegram, Slack and email only (`http` is `400`: its end users would share one agent), and owner-only for now:
-      `access.mode` `owner` with no `allow` or `approvers` (`400 agent_needs_owner_only`), since everyone who writes
-      to the channel would share the agent's memory and files. A `PATCH` that would open it up is refused the same way.
+    - Telegram, Slack and email only (`http` is `400`: its end users would share one agent). Access is `owner` (only
+      the paired owner) or named senders: `allowlist` (or `owner` with `allow`), with optional `approvers`. Everyone
+      who writes shares the agent's memory, files and tools, so a request that lets named senders share an agent
+      carries `access.sharedAgent: true` (a boolean, never stored): on create, on a `PATCH` that opens an owner-only
+      agent channel, and on a `PATCH` that points a shared channel at another agent. Without it: `400
+      confirmation_required`. Changing the lists of a channel already shared with that agent needs no confirmation.
+      `anyone` and `workspace` are refused (`400 agent_needs_owner_only`), on create and on `PATCH`.
+      `access.sharedAgent` on a channel that answers with a definition is `400 invalid_request`. Unpairing
+      (`access.owner: null`) works as on every channel; on an allowlist channel the former owner is then let in only
+      if listed.
     - The agent gets the channel binding behind `send_channel_message` (its `GET /v2/agents/:idOrKey` shows
       `channel: { id, kind }`); nothing else of it changes. An agent answers on one channel at most: `409
       agent_on_another_channel`. `404 agent_not_found` for an unknown agent. Checked before any webhook is registered
