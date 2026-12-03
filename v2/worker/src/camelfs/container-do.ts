@@ -14,7 +14,7 @@ import {
 } from "../lib/egress-secrets.ts";
 import { resolveEgressCredentials } from "../compat/vaults.ts";
 import { getTenantStub } from "../tenant-do.ts";
-import { DEBIAN_MIRROR_HOSTS, DEBIAN_SNAPSHOT_HOST, ENV_HOLDER_PROTOCOL, installsPackages, systemPackages, type SandboxEnvironment, type SandboxEnvStatus } from "../lib/sandbox-env.ts";
+import { DEBIAN_MIRROR_HOSTS, DEBIAN_SNAPSHOT_HOST, ENV_HOLDER_PROTOCOL, installsPackages, systemPackages, type SandboxEnvBuildPhase, type SandboxEnvironment, type SandboxEnvStatus } from "../lib/sandbox-env.ts";
 import { deploymentVmSize, isVmSize, VM_SIZES, vmSizeKey, vmSizesSupported, vmStartInstance, type VmSize } from "../lib/vm-size.ts";
 
 declare global {
@@ -93,6 +93,8 @@ interface EnvHolderRow {
   updatedAt: number;
   buildStartedAt?: number;
   buildMs?: number;
+  /** Where each stage's time went (SandboxEnvStatus.buildPhases). */
+  buildPhases?: SandboxEnvBuildPhase[];
 }
 
 /** The holder of (tenant, environment): a CamelfsContainerDO that builds the snapshot in its own container. */
@@ -732,6 +734,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       ...(row.error ? { error: row.error } : {}),
       ...(row.state === "ready" && row.snapshot ? { snapshotBytes: row.snapshot.size, snapshotId: row.snapshot.id } : {}),
       ...(row.buildMs !== undefined ? { buildMs: row.buildMs } : {}),
+      ...(row.buildPhases?.length ? { buildPhases: row.buildPhases } : {}),
       ...(row.systemPackages?.length ? { systemPackages: row.systemPackages } : {}),
       envProtocol: ENV_HOLDER_PROTOCOL,
     };
@@ -836,13 +839,17 @@ export class CamelfsContainerDO extends DurableObject<Env> {
   private async buildEnvironment(row: EnvHolderRow, deadlineAt: number): Promise<boolean> {
     const t0 = Date.now();
     await this.ctx.storage.put(ENV_HOLDER_KEY, { ...row, buildStartedAt: t0 } satisfies EnvHolderRow);
+    // This stage's timeline, recorded with the row when the stage ends (ready, failed, or on to the tenant stage).
+    const phase: SandboxEnvBuildPhase = { stage: "single", queueMs: Math.max(0, t0 - (row.buildStartedAt ?? row.updatedAt)) };
     const finish = async (update: Partial<EnvHolderRow>) => {
       const current = await this.ctx.storage.get<EnvHolderRow>(ENV_HOLDER_KEY);
       // A newer build (another image) replaced this one meanwhile: keep its row.
       if (!current || current.scope !== row.scope || current.envKey !== row.envKey) return false;
+      const ended = update.state !== undefined || update.systemBase !== undefined;
       await this.ctx.storage.put(ENV_HOLDER_KEY, {
         ...current,
         ...update,
+        ...(ended ? { buildPhases: [...(row.buildPhases ?? []), { ...phase, totalMs: Date.now() - t0 }] } : {}),
         updatedAt: Date.now(),
         buildMs: (current.buildMs && update.state !== undefined && current.systemBase ? current.buildMs : 0) + Date.now() - t0,
       } satisfies EnvHolderRow);
@@ -854,6 +861,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     const tenantSteps = installsPackages(row.spec) || (row.spec.setup?.length ?? 0) > 0;
     // "system": the apt stage of a two-stage build; "tenant": its second stage; "single": everything in one container.
     const stage: "system" | "tenant" | "single" = system.length && tenantSteps ? (row.systemBase ? "tenant" : "system") : "single";
+    phase.stage = stage;
     const mirrorOnly = system.length > 0 && stage !== "tenant";
     // Set when the system stage is done: the tenant stage runs next (environmentAlarm).
     let nextStage = false;
@@ -879,12 +887,16 @@ export class CamelfsContainerDO extends DurableObject<Env> {
         ...(stage === "system" ? { stage: "system" } : {}),
         ...(stage === "tenant" ? { systemInstalled: true } : {}),
       }), 60_000);
+      // The build container's cold start is part of that call.
+      phase.containerStartMs = install.coldStarted ? install.bootMs : 0;
+      const installStartedAt = Date.now();
       if (install.status !== 202) {
         await fail("environment_build_failed", `The sandbox refused the environment build (HTTP ${install.status}): ${install.text.slice(0, 500)}`);
         return false;
       }
       let status: {
         state: string; error?: string; code?: string; logTail?: string; exitCode?: number; step?: string; stage?: string; systemInstalled?: string[];
+        durationMs?: number;
       } = { state: "running" };
       while (status.state === "running") {
         if (Date.now() > deadlineAt) {
@@ -896,6 +908,10 @@ export class CamelfsContainerDO extends DurableObject<Env> {
         if (res.status !== 200) throw new Error(`/env/status answered ${res.status}`);
         status = JSON.parse(res.text) as typeof status;
       }
+      // The daemon's own install time, and how much later this loop saw it end.
+      const installWallMs = Date.now() - installStartedAt;
+      phase.installMs = status.durationMs ?? installWallMs;
+      phase.statusWaitMs = Math.max(0, installWallMs - phase.installMs);
       if (status.state !== "ready") {
         await fail(status.code || "environment_build_failed", status.error ?? `The environment build ended ${status.state}`, status.logTail);
         return false;
@@ -917,8 +933,10 @@ export class CamelfsContainerDO extends DurableObject<Env> {
         await fail("environment_snapshot_unavailable", "This runtime cannot snapshot containers (snapshotContainer)");
         return false;
       }
+      const snapshotStartedAt = Date.now();
       if (stage === "system") {
         const base = await snapshotter.snapshotContainer({ name: `${row.envKey}-system` });
+        phase.snapshotMs = Date.now() - snapshotStartedAt;
         // Still pending: the next alarm runs the tenant stage from this snapshot.
         nextStage = await finish({ systemBase: { id: base.id, size: base.size }, buildStartedAt: Date.now() });
         return nextStage;
@@ -926,8 +944,9 @@ export class CamelfsContainerDO extends DurableObject<Env> {
         return false;
       }
       const snap = await snapshotter.snapshotContainer({ name: row.envKey });
+      phase.snapshotMs = Date.now() - snapshotStartedAt;
       await finish({ state: "ready", snapshot: { id: snap.id, size: snap.size }, error: undefined });
-      console.log(JSON.stringify({ event: "camelfs_env_build_ready", envKey: row.envKey, buildMs: Date.now() - t0, snapshotBytes: snap.size, stage }));
+      console.log(JSON.stringify({ event: "camelfs_env_build_ready", envKey: row.envKey, buildMs: Date.now() - t0, snapshotBytes: snap.size, stage, phase }));
     } catch (err) {
       await fail("environment_build_error", err instanceof Error ? err.message : String(err));
     } finally {

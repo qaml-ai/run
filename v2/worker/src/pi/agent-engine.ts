@@ -935,6 +935,13 @@ export class PiAgentEngine {
         opts?.onStandaloneSettlement?.(pending);
       },
       onVmExecStart: (timeoutS) => this.renewConcurrencySlotForCommand(timeoutS),
+      onVmWait: ({ environmentWaitMs, bootMs }) => {
+        const tracker = this.getOrRehydrateActiveTracker();
+        if (!tracker) return;
+        if (environmentWaitMs > 0) tracker.usage.environmentWaitMs = (tracker.usage.environmentWaitMs ?? 0) + environmentWaitMs;
+        if (bootMs > 0) tracker.usage.vmBootMs = (tracker.usage.vmBootMs ?? 0) + bootMs;
+        this.persistTrackerProgress(tracker);
+      },
     });
   }
 
