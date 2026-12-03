@@ -36,6 +36,7 @@ import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
 import { assertAgentPolicyStored, assertAgentPolicySupported, normalizeApprovalRequired, normalizeBuiltinTools, resolveAgentPolicy, splitSandboxInput } from "./lib/agent-policy.ts";
 import { effectiveVmSize, normalizeInstanceType } from "./lib/vm-size.ts";
 import { normalizeWebTools } from "./lib/web-tool-policy.ts";
+import { assertEgressSecretsStored, type EgressSecretBinding } from "./lib/egress-secrets.ts";
 import { normalizeSandboxEnvironment } from "./lib/sandbox-env.ts";
 import { normalizeDelegateRoster } from "./lib/delegate-roster.ts";
 import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "./camelfs/environments.ts";
@@ -1396,6 +1397,11 @@ export interface UpsertKeyedAgentOptions {
   mark?: (step: "prepare" | "init") => void;
   /** The initial run's own spend limit (`input.prompt`); the OpenAI Agents facade's session `spend_control`. */
   initialRunSpendLimitUsd?: number;
+  /**
+   * The facades' `environment_variable` vault credentials for the agent's sandbox (`lib/egress-secrets.ts`): never
+   * part of the public `/v2` input. Confirmed stored, like a sandbox policy.
+   */
+  egressSecrets?: EgressSecretBinding[] | null;
 }
 
 /**
@@ -1608,6 +1614,7 @@ export async function upsertKeyedAgent(
               ? normalizeSearchConfig(defCfg.search)
               : undefined,
         ...(input.delegateRoster !== undefined ? { delegateRoster: input.delegateRoster } : {}),
+        ...(opts.egressSecrets !== undefined ? { egressSecrets: opts.egressSecrets } : {}),
       },
       hasInitialPrompt
         ? {
@@ -1643,6 +1650,7 @@ export async function upsertKeyedAgent(
   // network or workspace policies drops the field and would run unrestricted (lib/sandbox-policy.ts).
   try {
     assertAgentPolicyStored(policy, initResult.config);
+    if (opts.egressSecrets !== undefined) assertEgressSecretsStored(opts.egressSecrets, initResult.config.egressSecrets);
   } catch (err) {
     await undoUnconfirmed();
     throw err;

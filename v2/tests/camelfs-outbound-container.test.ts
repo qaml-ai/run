@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { Miniflare } from "miniflare";
+import { fetch as mfFetch, Miniflare, Response as MfResponse, type Request as MfRequest } from "miniflare";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const image = process.env.CAMELFS_TEST_CONTAINER_IMAGE;
@@ -17,7 +17,13 @@ const blobHash = (content: string) => createHash("sha256").update(`blob ${Buffer
 type Call = <T = { exitCode: number; stdout: string; stderr: string }>(lineage: string, action: string, body?: unknown) => Promise<T>;
 
 /** Bundles the fixture worker and starts it in Miniflare with real containers; stops `lineages` when the test ends. */
-async function startRuntime(t: import("node:test").TestContext, lineages: string[], name = "camelfs-real-outbound-test"): Promise<Call> {
+async function startRuntime(
+  t: import("node:test").TestContext,
+  lineages: string[],
+  name = "camelfs-real-outbound-test",
+  /** The Worker's own outbound fetches (the egress gateway's): seen here first. */
+  outbound?: (request: MfRequest) => Promise<MfResponse>,
+): Promise<Call> {
   execFileSync("docker", ["image", "inspect", image!], { stdio: "pipe" });
   const dir = mkdtempSync(join(tmpdir(), "camelfs-real-outbound-"));
   let worker: Miniflare | undefined;
@@ -82,6 +88,7 @@ async function startRuntime(t: import("node:test").TestContext, lineages: string
           CAMELFS_CONTAINER_DO: { type: "durable-object", worker: name, exportName: "CamelfsContainerDO" },
         },
       },
+      ...(outbound ? { dev: { outboundService: { type: "fetcher" as const, handler: (req: MfRequest) => outbound(req) } } } : {}),
     }],
     containerEngine: {
       localDocker: {
@@ -247,4 +254,116 @@ test("egress throughput: limited networking against direct internet", {
       assert.doesNotMatch(out!.stdout, /FAILED/, `${mode}: ${out!.stdout}\n${out!.stderr}`);
     }
   }
+});
+
+// environment_variable vault credentials (lib/egress-secrets.ts): the sandbox holds placeholders; the egress gateway
+// puts the secret in their place only on HTTPS requests to the credential's allowed hosts. The gateway's own fetches
+// are observed here (Miniflare's outbound service), so the test sees exactly what would leave camelRun.
+test("vault environment variables: placeholders in the sandbox, secrets only to allowed hosts at egress", {
+  skip: image ? false : "set CAMELFS_TEST_CONTAINER_IMAGE to a local Dockerfile.cf-container image",
+  timeout: 300_000,
+}, async (t) => {
+  const SECRET_A = "real-A-7f1c9e2b44d0", SECRET_A2 = "real-A-rotated-0c3d55", SECRET_B = "real-B-a91f003e72";
+  const PH = { veraA: "camelrun_ph_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", veraB: "camelrun_ph_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", hugoA: "camelrun_ph_FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF" };
+  const seen: Array<{ url: string; authorization: string | null; body: string }> = [];
+  const call = await startRuntime(t, ["vera", "hugo", "gina"], "camelfs-real-vault-env-test", async (req) => {
+    const url = new URL(req.url);
+    if (url.hostname === "example.com" || url.hostname === "example.org") {
+      seen.push({ url: req.url, authorization: req.headers.get("authorization"), body: req.method === "GET" ? "" : await req.text() });
+      // Never echoes what it received: the sandbox must not get the secret back from the test either.
+      return new MfResponse("observed\n", { status: 200 });
+    }
+    return mfFetch(req);
+  });
+  const last = (path: string) => seen.filter((s) => new URL(s.url).pathname === path).at(-1);
+  for (const lineage of ["vera", "hugo", "gina"]) {
+    await call(lineage, "seed");
+    // gina's credential also allows example.org, which gina's network blocks.
+    await call(lineage, "cred", { id: "vcrd_a", name: "A_KEY", secret: SECRET_A, hosts: lineage === "gina" ? ["example.com", "example.org"] : ["example.com"] });
+  }
+  await call("vera", "cred", { id: "vcrd_b", name: "B_KEY", secret: SECRET_B, hosts: ["example.com"], header: true, body: true });
+  const code = (args: string) => `curl --silent --show-error --max-time 20 --output /dev/null --write-out '%{http_code}' ${args}`;
+  type R = { exitCode: number; stdout: string; stderr: string };
+
+  // vera: unrestricted networking, routed through the gateway for its vault variables.
+  const [envOut, printA, allowed, other, form, pyAllowed] = await call<R[]>("vera", "shell", {
+    commands: [
+      "env; cat /proc/self/environ | tr '\\0' '\\n'",
+      "printf %s \"$A_KEY\"",
+      code(`-H "Authorization: Bearer $A_KEY" https://example.com/allowed`),
+      code(`-H "Authorization: Bearer $A_KEY" https://example.org/other`),
+      code(`--data "token=$B_KEY&a=$A_KEY" https://example.com/form`),
+      `timeout 20 python3 -c "import os,urllib.request;r=urllib.request.Request('https://example.com/py',headers={'Authorization':'Bearer '+os.environ['A_KEY']});print(urllib.request.urlopen(r,timeout=15).status)"`,
+    ],
+  });
+  for (const r of [envOut, printA]) {
+    for (const secret of [SECRET_A, SECRET_B]) assert.ok(!r!.stdout.includes(secret) && !r!.stderr.includes(secret), "no secret in the sandbox's environment");
+  }
+  assert.match(envOut!.stdout, new RegExp(`^A_KEY=${PH.veraA}$`, "m"));
+  assert.match(envOut!.stdout, new RegExp(`^B_KEY=${PH.veraB}$`, "m"));
+  assert.equal(printA!.stdout, PH.veraA, "echo $A_KEY shows the placeholder");
+  assert.equal(allowed!.stdout, "200", allowed!.stderr);
+  assert.equal(last("/allowed")?.authorization, `Bearer ${SECRET_A}`, "an allowed host receives the real secret");
+  assert.equal(other!.stdout, "200", other!.stderr);
+  assert.equal(last("/other")?.authorization, `Bearer ${PH.veraA}`, "another host receives only the placeholder");
+  assert.equal(form!.stdout, "200", form!.stderr);
+  assert.equal(last("/form")?.body, `token=${SECRET_B}&a=${PH.veraA}`, "body substitution only for the credential that enables it");
+  assert.equal(pyAllowed!.stdout.trim(), "200", `Python reaches the gateway through the interception CA: ${pyAllowed!.stderr}`);
+  assert.equal(last("/py")?.authorization, `Bearer ${SECRET_A}`);
+
+  // Rotation: the next request carries the new secret, with no new VM.
+  await call("vera", "cred", { id: "vcrd_a", name: "A_KEY", secret: SECRET_A2, hosts: ["example.com"] });
+  const [rotated] = await call<R[]>("vera", "shell", { commands: [code(`-H "Authorization: Bearer $A_KEY" https://example.com/rotated`)] });
+  assert.equal(rotated!.stdout, "200", rotated!.stderr);
+  assert.equal(last("/rotated")?.authorization, `Bearer ${SECRET_A2}`);
+
+  // Archived: the request is not sent; the sandbox gets a 502 naming the variable.
+  await call("vera", "cred", { id: "vcrd_a", name: "A_KEY", archived: true, hosts: ["example.com"] });
+  const [archived, archivedBody] = await call<R[]>("vera", "shell", {
+    commands: [
+      code(`-H "Authorization: Bearer $A_KEY" https://example.com/archived`),
+      `curl --silent --max-time 20 -H "Authorization: Bearer $A_KEY" https://example.com/archived2`,
+    ],
+  });
+  assert.equal(archived!.stdout, "502");
+  assert.match(archivedBody!.stdout, /\$A_KEY.*archived.*not sent/s);
+  assert.equal(last("/archived"), undefined, "nothing left camelRun");
+  assert.equal(last("/archived2"), undefined);
+
+  // hugo: limited networking (example.com, example.org) with a vault variable. Plain HTTP is never substituted.
+  const [fAllowed, fOther, fHttp, fBlocked] = await call<R[]>("hugo", "shell", {
+    commands: [
+      code(`-H "Authorization: Bearer $A_KEY" https://example.com/f-allowed`),
+      code(`-H "Authorization: Bearer $A_KEY" https://example.org/f-other`),
+      code(`-H "Authorization: Bearer $A_KEY" http://example.com/f-http`),
+      code(`-H "Authorization: Bearer $A_KEY" https://example.net/`),
+    ],
+  });
+  assert.equal(fAllowed!.stdout, "200", fAllowed!.stderr);
+  assert.equal(last("/f-allowed")?.authorization, `Bearer ${SECRET_A}`);
+  assert.equal(fOther!.stdout, "200");
+  assert.equal(last("/f-other")?.authorization, `Bearer ${PH.hugoA}`);
+  assert.equal(fHttp!.stdout, "200");
+  assert.equal(last("/f-http")?.authorization, `Bearer ${PH.hugoA}`, "plain HTTP keeps the placeholder");
+  assert.equal(fBlocked!.stdout, "403", "the network policy still applies");
+
+  // gina: a denylist (example.org blocked). A credential that allows the blocked host does not unblock it: the gateway
+  // refuses it before any substitution, and nothing leaves. Other hosts still get the secret.
+  const [gBlocked, gBlockedBody, gOpen] = await call<R[]>("gina", "shell", {
+    commands: [
+      code(`-H "Authorization: Bearer $A_KEY" https://example.org/g-blocked`),
+      `curl --silent --max-time 20 -H "Authorization: Bearer $A_KEY" https://example.org/g-blocked2`,
+      code(`-H "Authorization: Bearer $A_KEY" https://example.com/g-open`),
+    ],
+  });
+  assert.equal(gBlocked!.stdout, "403", "a blocked host stays blocked when a credential allows it");
+  assert.match(gBlockedBody!.stdout, /blocked hosts \(example\.org\)/);
+  assert.equal(last("/g-blocked"), undefined, "nothing reached the blocked host");
+  assert.equal(last("/g-blocked2"), undefined);
+  assert.equal(gOpen!.stdout, "200", gOpen!.stderr);
+  assert.equal(last("/g-open")?.authorization, `Bearer ${SECRET_A}`);
+
+  // Nothing the sandbox kept holds a secret: its environment, home and temporary files.
+  const [files] = await call<R[]>("vera", "shell", { commands: ["env > \"$HOME/env.txt\"; cat \"$HOME\"/* /tmp/* 2>/dev/null; true"] });
+  for (const secret of [SECRET_A, SECRET_A2, SECRET_B]) assert.ok(!files!.stdout.includes(secret), "no secret in the sandbox's files");
 });

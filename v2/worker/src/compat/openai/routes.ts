@@ -32,7 +32,8 @@ import type { DirectHandlers } from "../anthropic/routes.ts";
 import { errorResponse, invalid, notFound, OpenAICompatError, typeForStatus, unsupported } from "./errors.ts";
 import { deleteFile, fileContent, loadFile, MAX_FILE_BYTES, NS_FILE, parseExpiresAfter, parseFilename, parsePurpose, putFile, readFileBytes, tooLarge, USABLE_PURPOSES, type OpenAIFileDoc } from "./files.ts";
 import { importFromOpenAI } from "./importer.ts";
-import { combineSessionVaults, environmentVaultIds, registerVaultRoutes, sessionVaultIds, vaultBindingChanged, withVaultOAuthRefs, withVaultSecrets, type SessionVaults } from "./vaults.ts";
+import { combineSessionVaults, environmentVaultIds, registerVaultRoutes, sessionVaultIds, vaultBindingChanged, vaultEnvChanged, withVaultEnv, withVaultOAuthRefs, withVaultSecrets, type SessionVaults } from "./vaults.ts";
+import { assertEgressSecretsStored, egressSecretsKey, type EgressSecretBinding } from "../../lib/egress-secrets.ts";
 import {
   applyConfig,
   buildTrace,
@@ -692,7 +693,21 @@ async function pushSessionAgent(ctx: Ctx, doc: SessionDoc, created: boolean, str
   if (created && !res.created) {
     throw new OpenAICompatError(409, "conflict_error", `Session '${doc.id}' already exists.`, "session_exists");
   }
+  await syncAgentEgressSecrets(ctx, doc, res.id, strictVaults);
   return res;
+}
+
+/**
+ * The session agent's `egressSecrets` (`environment_variable` credentials) set to what its vaults hold now, keeping
+ * the placeholders of credentials it already had. Confirmed stored, as a sandbox policy is (a rollout).
+ */
+async function syncAgentEgressSecrets(ctx: Ctx, doc: SessionDoc, agentId: string, strict: boolean): Promise<void> {
+  const stub = getAgentStub(ctx.env, agentId);
+  const current = await stub.getState();
+  const want = await withVaultEnv(ctx, doc, current.egressSecrets ?? [], strict);
+  if (egressSecretsKey(want) === egressSecretsKey(current.egressSecrets)) return;
+  const res = await stub.initAgent({ id: agentId, tenantId: ctx.auth.tenantId, key: doc.camel.key, egressSecrets: want });
+  assertEgressSecretsStored(want, res.config.egressSecrets);
 }
 
 export async function readAllHistory(ctx: Ctx, doc: SessionDoc): Promise<HistoryMessage[]> {
@@ -844,7 +859,7 @@ async function buildSessionDoc(
   body: Json,
   opts?: { id?: string; createdAtMs?: number; imported?: boolean; agentId?: string; agentName?: string | null },
   prefetched: SessionPrefetch = {},
-): Promise<{ doc: SessionDoc; secrets: McpSecrets }> {
+): Promise<{ doc: SessionDoc; secrets: McpSecrets; egressSecrets: EgressSecretBinding[] | null }> {
   parseEnvironmentAndAgent(body);
   const envVaults = { ids: [] as string[] };
   const environment = await resolveEnvironment(ctx, body.environment, "environment", prefetched.environment, envVaults);
@@ -908,7 +923,9 @@ async function buildSessionDoc(
   // A stored environment's vaults come first, then the session's own.
   const vaults = await combineSessionVaults(ctx, envVaults.ids, await sessionVaultIds(ctx, body.vault_ids), true);
   if (vaults) doc.vaults = vaults;
-  return { doc, secrets: await withVaultSecrets(ctx, doc, secrets, true) };
+  const mcp = await withVaultSecrets(ctx, doc, secrets, true);
+  // `environment_variable` credentials: placeholders in the sandbox, substituted by the egress gateway.
+  return { doc, secrets: mcp, egressSecrets: await withVaultEnv(ctx, doc, [], true) };
 }
 
 /** Creates a session the slow way (the importer): its own reads, `PUT /v2/agents/:key`, then the document. */
@@ -1739,7 +1756,7 @@ async function createSessionFast(c: C, internal: InternalFetch, direct: DirectHa
   const { prompt } = input.value;
   const idem = c.req.header("idempotency-key") || undefined;
   const idemId = idem ? await idempotentSessionId(creds.tenantId, idem) : null;
-  const { doc, secrets } = await buildSessionDoc(ctx, body, idemId ? { id: idemId } : undefined, {
+  const { doc, secrets, egressSecrets } = await buildSessionDoc(ctx, body, idemId ? { id: idemId } : undefined, {
     ...(agentRef ? { agent: authorized.docs[0] ?? null } : {}),
     ...(envRef ? { environment: authorized.docs[agentRef ? 1 : 0] ?? null } : {}),
   });
@@ -1783,6 +1800,7 @@ async function createSessionFast(c: C, internal: InternalFetch, direct: DirectHa
       compatPut: { namespace: ns(KIND_SESSION), id: doc.id, parent: doc.agent_id, doc, agentIdField: "camel.agentId" },
       mark: (step) => timing.mark(step),
       ...(prompt !== null && !deferFirstTurn && doc.spend_limit !== null ? { initialRunSpendLimitUsd: doc.spend_limit } : {}),
+      ...(egressSecrets ? { egressSecrets } : {}),
     });
     doc.camel.agentId = out.body.id;
     run = out.body.run as RunRecord | undefined;
@@ -2200,7 +2218,7 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
     if (idem !== undefined && idem.length > 256) throw invalid("Idempotency-Key is at most 256 characters.");
     if (idem && doc.seen_keys.some(([k]) => k === idem)) return new Response(null, { status: 202 });
     // A rotated, added or deleted vault credential takes effect at the next turn (`compat/openai/vaults.ts`).
-    if (await vaultBindingChanged(ctx, doc)) await pushSessionAgent(ctx, doc, false, false);
+    if ((await vaultBindingChanged(ctx, doc)) || (await vaultEnvChanged(ctx, doc))) await pushSessionAgent(ctx, doc, false, false);
     let state = await readState(ctx, doc);
     let index = 0;
     for (const raw of events) {

@@ -94,10 +94,12 @@ OTLP trace per finished turn.
   `"restricted"` with `allowed_domains` lets it reach only those hosts (`*.example.com` for subdomains). The same
   hosts bound `web_search` and `web_fetch`. `blocked_domains` (a denylist) is rejected with a 400. See
   "Network policy" in `v2/docs/compat/openai-agents.md`.
-- **Vaults hold `static_bearer` credentials only.** `client.beta.agents.vaults` and its `credentials` work, and a
-  session's `vault_ids` sends each credential to the MCP tool whose `server_url` it is bound to (or the one its
-  `credential_id` names). A stored environment's `vault_ids` (up to 10) apply to every session created from it. `mcp_oauth` credentials (camelRun does not run the OAuth refresh flow) and
-  `environment_variable` credentials (no egress proxy substitutes secrets in camelRun's sandbox) are a 400. You can
+- **Vaults hold `static_bearer`, `mcp_oauth` and `environment_variable` credentials.** `client.beta.agents.vaults` and its
+  `credentials` work, and a session's `vault_ids` sends each MCP credential to the MCP tool whose
+  `server_url` it is bound to (or the one its `credential_id` names). An `environment_variable` credential is a
+  placeholder in the sandbox that camelRun's egress gateway replaces with the secret in HTTPS request headers to its
+  `allowed_hosts`, as OpenAI's proxy does. A stored environment's `vault_ids` (up to 10) apply to every session created
+  from it. You can
   also put an MCP server's credential in the tool itself: `transport: { type: "http", server_url, authorization:
   "<token>" }` or `headers`. camelRun encrypts it and never returns it: reads show `"[redacted]"`. Model keys belong
   in camelRun provider keys.

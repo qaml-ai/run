@@ -83,6 +83,7 @@ import { hasWorkspacePolicy, isRestricted, normalizeWorkspaceAccess, workspaceAc
 import { assertEnvironmentNetwork } from "./lib/sandbox-env.ts";
 import { SANDBOX_POLICY_VERSION } from "./lib/sandbox-policy.ts";
 import { WEB_TOOLS_POLICY_VERSION } from "./lib/web-tool-policy.ts";
+import { normalizeEgressSecrets } from "./lib/egress-secrets.ts";
 import { reconcileMemoryMounts, type MemoryMountsState } from "./compat/anthropic/memory.ts";
 import { recordCriticalSignal } from "./critical-signal.ts";
 import { headerSealState, needsHeaderSealing, openConfigHeaders, sealConfigHeaders } from "./lib/tool-header-seal.ts";
@@ -3270,7 +3271,9 @@ export class AgentDO extends DurableObject<Env> {
   // ---- Native Durable Object RPC Methods ----
 
   async initAgent(
-    incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "instanceType">> & {
+    incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "instanceType" | "egressSecrets">> & {
+      /** The facades' vault environment variables (`lib/egress-secrets.ts`); `null` removes them. */
+      egressSecrets?: AgentConfig["egressSecrets"] | null;
       /** `null` returns to the bare image. */
       sandbox?: AgentConfig["sandbox"] | null;
       /** `null` returns to the deployment's default instance type. */
@@ -3406,6 +3409,10 @@ export class AgentDO extends DurableObject<Env> {
         // change applies at the agent's next command: a VM at the old size is synced and replaced, not resized.
         const instanceType = incoming.instanceType !== undefined ? incoming.instanceType : existing?.instanceType;
         return instanceType ? { instanceType } : {};
+      })(),
+      ...(() => {
+        const secrets = incoming.egressSecrets !== undefined ? normalizeEgressSecrets(incoming.egressSecrets) : existing?.egressSecrets;
+        return secrets?.length ? { egressSecrets: secrets } : {};
       })(),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
@@ -3894,6 +3901,8 @@ export class AgentDO extends DurableObject<Env> {
       ...(cfg.builtinTools ? { builtinTools: cfg.builtinTools } : {}),
       ...(cfg.network ? { network: cfg.network } : {}),
       ...(cfg.webTools ? { webTools: cfg.webTools } : {}),
+      // Vault environment variables: names, placeholders and credential ids only (never a secret).
+      ...(cfg.egressSecrets?.length ? { egressSecrets: cfg.egressSecrets } : {}),
       skills: cfg.skills ?? [],
       queue: cfg.queue,
       repoId: cfg.repoId,
