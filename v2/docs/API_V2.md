@@ -544,6 +544,14 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
 - `POST /v2/agents/:idOrKey/schedules` / `GET /v2/agents/:idOrKey/schedules` / `DELETE /v2/agents/:idOrKey/schedules/:scheduleId`
   - Cron schedules accept `timeZone?: string` (IANA, for example `America/Chicago`). Omit it for UTC. Local times skipped by DST do not fire; repeated local times are distinct instants. MCP `add_schedule` accepts `timeZone` and the compatibility alias `timezone`.
 - `POST /v2/agents/:idOrKey/workflows`: `{ code: "const a = await wf.agent(...); return a;", idempotencyKey?: string, wait?: boolean }` -> deterministic replay workflow execution!
+  Answers `{ workflowId, scope, status, result, output, logs, stepsExecuted, cachedSteps, error, startedAt, endedAt }`:
+  `200` completed, `422` failed. `wait` (default `true`; a non-boolean is `400`) `false` answers `202` at once with
+  `status: "running"` and runs the script in the background; with the `idempotencyKey` of a workflow still running it
+  returns that one. Every workflow is stored in the agent (`workflow_runs`).
+- `GET /v2/agents/:idOrKey/workflows/:workflowId` -> that record (`404 workflow_not_found`). A `running` row whose
+  script is no longer executing in this object (it restarted) is settled `failed` with `workflow_interrupted` when
+  read. A record over 1,000,000 characters as JSON is stored without `result`, `output` and `logs`, `failed` with
+  `workflow_result_too_large`.
 - `POST /v2/agents/:idOrKey/dream`: triggers an immediate or scheduled memory-consolidation pass writing `/workspace/MEMORY.md`.
 
 ### Stateless Runs, Decisions, Voice, Channels, Media & Webhooks

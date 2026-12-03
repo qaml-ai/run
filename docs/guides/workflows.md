@@ -40,8 +40,23 @@ The response is `200` when the script completed and `422` when it failed:
   "logs": [], "stepsExecuted": 4, "cachedSteps": 0, "error": null }
 ```
 
-A failure has `error: { code: "workflow_failed", message }`. The call always waits for the script (the `wait` field
-is accepted and has no effect). The sandbox limits the script to 120 seconds and 32 MiB.
+A failure has `error: { code: "workflow_failed", message }`. The sandbox limits the script to 120 seconds and
+32 MiB. Every response also carries `startedAt` and `endedAt` (epoch milliseconds).
+
+### Without waiting
+
+By default the call waits for the script. With `"wait": false` it answers `202` at once with the workflow's record,
+`status: "running"`, and the script goes on in the agent. Read it with
+`GET /v2/agents/:idOrKey/workflows/:workflowId` until `status` is `completed` or `failed`. A `wait: false` call
+with the `idempotencyKey` of a workflow still running returns that workflow instead of starting a second one. If the
+agent restarts while the script runs (a deploy, for example), the record turns `failed` with
+`error.code: "workflow_interrupted"`; run it again with the same `idempotencyKey` and the finished steps replay
+from the cache. A record over 1,000,000 characters as JSON is stored without its `result`, `output` and `logs`, as
+`failed` with `error.code: "workflow_result_too_large"`; a waited call still returns them in its response.
+
+With the SDK: `await agent.runWorkflow(code, { idempotencyKey, wait: false })`, then
+`await agent.getWorkflow(workflowId)`. `GET` works for waited workflows too; `404 workflow_not_found` for an unknown
+id.
 
 ## From the agent: `run_workflow`
 

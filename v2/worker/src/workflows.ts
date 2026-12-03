@@ -27,6 +27,13 @@ export interface WorkflowExecutionSummary {
   error: { code: string; message: string } | null;
 }
 
+/** A workflow as `POST`/`GET /v2/agents/:id/workflows` answer it: `running` until the script ends. */
+export interface WorkflowRecord extends Omit<WorkflowExecutionSummary, "status"> {
+  status: "running" | "completed" | "failed";
+  startedAt: number;
+  endedAt: number | null;
+}
+
 export interface WorkflowSandboxConfig {
   env?: Pick<Env, "CODEMODE_SANDBOX">;
   instanceName?: string;
