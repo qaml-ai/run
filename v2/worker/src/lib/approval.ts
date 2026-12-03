@@ -1,3 +1,5 @@
+import * as Effect from "effect/Effect";
+
 /**
  * `approvalRequired` matching. An entry is an exact tool name, a prefix ending in `*` (`docs__*` covers an MCP
  * server), or an exemption `!name` that takes one exact tool name out of a prefix entry (`docs__*` with
@@ -21,3 +23,7 @@ export function approvalListMatches(list: readonly string[] | undefined, toolNam
   }
   return prefixed && !exempt;
 }
+
+export const approvalListMatchesEffect = Effect.fn("Approval.listMatches")(
+  (list: readonly string[] | undefined, toolName: string) => Effect.sync(() => approvalListMatches(list, toolName)),
+);

@@ -1,3 +1,6 @@
+import * as Effect from "effect/Effect";
+import { PayloadTooLargeError, ProviderError } from "../effect/errors.ts";
+
 /**
  * Deadlines for the Worker's outbound calls. Every provider, media, MCP and webhook fetch carries
  * one: without it a hung peer holds the caller to the Worker wall limit (a run, a queue batch with
@@ -54,31 +57,53 @@ export class ResponseTooLargeError extends Error {
   }
 }
 
+// Cancellation is best effort. Its rejection must not replace the size error.
+function cancelOverflow(body: { cancel(): Promise<void> }): Promise<void> {
+  return body.cancel().catch(() => undefined);
+}
+
+function declaredOverflow(response: Response, maxBytes: number): boolean {
+  const length = Number(response.headers.get("content-length"));
+  return Number.isFinite(length) && length > maxBytes;
+}
+
+function boundedReader(body: ReadableStream<Uint8Array>, maxBytes: number) {
+  const reader = body.getReader();
+  let total = 0;
+  return {
+    get total() { return total; },
+    async read() {
+      const chunk = await reader.read();
+      if (chunk.done) return chunk;
+      total += chunk.value.byteLength;
+      if (total > maxBytes) {
+        await cancelOverflow(reader);
+        throw new ResponseTooLargeError(maxBytes);
+      }
+      return chunk;
+    },
+    cancel: (reason?: unknown) => reader.cancel(reason),
+  };
+}
+
 /**
  * Reads a response body, failing once it passes `maxBytes` instead of buffering it whole. The body
  * is cancelled on overflow so the connection is released.
  */
 export async function readResponseBytesBounded(res: Response, maxBytes: number): Promise<Uint8Array> {
   if (!res.body) return new Uint8Array(0);
-  const declared = Number(res.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    await res.body.cancel().catch(() => {});
+  if (declaredOverflow(res, maxBytes)) {
+    await cancelOverflow(res.body);
     throw new ResponseTooLargeError(maxBytes);
   }
-  const reader = res.body.getReader();
+  const reader = boundedReader(res.body, maxBytes);
   const chunks: Uint8Array[] = [];
-  let total = 0;
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      await reader.cancel().catch(() => {});
-      throw new ResponseTooLargeError(maxBytes);
-    }
     chunks.push(value);
   }
-  const joined = new Uint8Array(total);
+  const joined = new Uint8Array(reader.total);
   let offset = 0;
   for (const chunk of chunks) {
     joined.set(chunk, offset);
@@ -86,6 +111,19 @@ export async function readResponseBytesBounded(res: Response, maxBytes: number):
   }
   return joined;
 }
+
+export const readResponseBytesBoundedEffect = Effect.fn("Egress.readResponseBytesBounded")(
+  (response: Response, maxBytes: number) => Effect.tryPromise({
+    try: (signal) => {
+      if (!response.body || declaredOverflow(response, maxBytes)) return readResponseBytesBounded(response, maxBytes);
+      const body = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>(), { signal });
+      return readResponseBytesBounded(new Response(body, { headers: response.headers }), maxBytes);
+    },
+    catch: (error) => error instanceof ResponseTooLargeError
+      ? new PayloadTooLargeError({ code: "payload_too_large", message: error.message })
+      : new ProviderError({ code: "upstream_error", message: "Upstream request failed" }),
+  }),
+);
 
 const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
 
@@ -95,38 +133,25 @@ const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
  * Rejects declared `Content-Length > maxBytes` immediately before returning.
  */
 export function boundResponseBody(res: Response, maxBytes: number): Response {
-  const declared = Number(res.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    void res.body?.cancel().catch(() => {});
+  if (declaredOverflow(res, maxBytes)) {
+    if (res.body) void cancelOverflow(res.body);
     throw new ResponseTooLargeError(maxBytes);
   }
   if (!res.body || NULL_BODY_STATUSES.has(res.status) || res.status < 200 || res.status > 599) {
     return res;
   }
-  const reader = res.body.getReader();
-  let total = 0;
+  const reader = boundedReader(res.body, maxBytes);
   const stream = new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
         const { done, value } = await reader.read();
-        if (done) {
-          controller.close();
-          return;
-        }
-        total += value.byteLength;
-        if (total > maxBytes) {
-          await reader.cancel().catch(() => {});
-          controller.error(new ResponseTooLargeError(maxBytes));
-          return;
-        }
-        controller.enqueue(value);
+        if (done) controller.close();
+        else controller.enqueue(value);
       } catch (err) {
         controller.error(err);
       }
     },
-    cancel(reason?: unknown) {
-      return reader.cancel(reason);
-    },
+    cancel: reader.cancel,
   });
   return new Response(stream, {
     status: res.status,

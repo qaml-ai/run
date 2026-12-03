@@ -7,13 +7,18 @@
  * the result for the policy check, the stored config and provisioning alike. A layer that sets a field wins, an
  * explicit empty list and `null` included; a field no layer sets is absent (the agent keeps what it has).
  */
-import { ApiError, type AgentUpsertInput, type Env } from "../types.ts";
-import { normalizeNetworkPolicy, sandboxNetworkKey, type NetworkPolicy } from "./network-policy.ts";
-import { normalizeSandboxEnvironment, type SandboxEnvironment } from "./sandbox-env.ts";
-import { assertSandboxPolicyConfirmed, requiredSandboxPolicyVersion, sandboxPolicyKeys } from "./sandbox-policy.ts";
-import { isVmSize, normalizeInstanceType, VM_SIZES, type VmSize } from "./vm-size.ts";
-import { normalizeWebTools, WEB_TOOLS_POLICY_VERSION, webToolsKey, type WebToolsPolicy } from "./web-tool-policy.ts";
-import { hasWorkspacePolicy, normalizeWorkspaceAccess, workspaceAccessKey, type WorkspaceAccess } from "./workspace-access.ts";
+import * as Effect from "effect/Effect";
+import * as Predicate from "effect/Predicate";
+import * as Schema from "effect/Schema";
+import * as SchemaGetter from "effect/SchemaGetter";
+import { ServiceUnavailableError, ValidationError, toApiError } from "../effect/errors.ts";
+import type { AgentUpsertInput, Env } from "../types.ts";
+import { normalizeNetworkPolicyEffect, sandboxNetworkKey, type NetworkPolicy } from "./network-policy.ts";
+import { normalizeSandboxEnvironmentEffect, type SandboxEnvironment } from "./sandbox-env.ts";
+import { assertSandboxPolicyConfirmedEffect, requiredSandboxPolicyVersion, sandboxPolicyKeys } from "./sandbox-policy.ts";
+import { isVmSize, normalizeInstanceTypeEffect, VM_SIZES, type VmSize } from "./vm-size.ts";
+import { normalizeWebToolsEffect, WEB_TOOLS_POLICY_VERSION, webToolsKey, type WebToolsPolicy } from "./web-tool-policy.ts";
+import { hasWorkspacePolicy, normalizeWorkspaceAccessEffect, workspaceAccessKey, type WorkspaceAccess } from "./workspace-access.ts";
 
 export interface AgentPolicy {
   builtinTools?: string[] | null;
@@ -32,51 +37,61 @@ export interface AgentPolicy {
  * every size. `sandbox` replaces both: one that names no `instanceType` returns to the default, `null` clears both.
  */
 export function splitSandboxInput(raw: unknown, field = "sandbox"): { environment: unknown; instanceType: VmSize | null } {
-  if (raw === null || raw === undefined || typeof raw !== "object" || Array.isArray(raw)) return { environment: raw ?? null, instanceType: null };
-  const { instanceType, ...environment } = raw as Record<string, unknown>;
-  if (instanceType !== undefined && instanceType !== null && !isVmSize(instanceType)) {
-    throw new ApiError(400, "invalid_instance_type", `\`${field}.instanceType\` must be one of ${VM_SIZES.join(", ")}, or null for the default`);
-  }
-  return { environment: Object.keys(environment).length ? environment : null, instanceType: (instanceType as VmSize | null | undefined) ?? null };
+  return Effect.runSync(splitSandboxInputEffect(raw, field).pipe(Effect.mapError(toApiError)));
 }
+
+export const splitSandboxInputEffect = Effect.fn("AgentPolicy.splitSandboxInput")(function*(raw: unknown, field = "sandbox") {
+  if (!Predicate.isObject(raw)) return { environment: raw ?? null, instanceType: null };
+  const { instanceType, ...environment } = raw;
+  if (instanceType !== undefined && instanceType !== null && !isVmSize(instanceType)) {
+    return yield* new ValidationError({
+      code: "invalid_instance_type",
+      message: `\`${field}.instanceType\` must be one of ${VM_SIZES.join(", ")}, or null for the default`,
+    });
+  }
+  return { environment: Object.keys(environment).length ? environment : null, instanceType: instanceType ?? null };
+});
+
+const ToolListLimit = Schema.declare<readonly unknown[]>(Array.isArray).check(Schema.isMaxLength(256));
+const isToolList = Schema.is(ToolListLimit);
+const toolList = (pattern: RegExp) => ToolListLimit.pipe(
+  Schema.decodeTo(Schema.Array(Schema.String.check(Schema.isPattern(pattern)))),
+  Schema.decodeTo(Schema.mutable(Schema.Array(Schema.String)), {
+    decode: SchemaGetter.transform((names: readonly string[]) => [...new Set(names)]),
+    encode: SchemaGetter.passthroughSubtype<readonly string[], string[]>(),
+  }),
+);
+
+const listError = (raw: unknown, field: string, entry: string, nullable = false) =>
+  new ValidationError({
+    code: "invalid_request",
+    message: isToolList(raw)
+      ? entry
+      : `\`${field}\` must be an array of at most 256 tool names${nullable ? ", or null" : ""}`,
+  });
 
 /**
  * `approvalRequired`: up to 256 tool names, `prefix*` entries or `!name` exemptions (one exact tool taken out of a
  * prefix entry), each 1-128 characters of `[A-Za-z0-9_.:*!-]`. Matching: `lib/approval.ts`.
  */
-export function normalizeApprovalRequired(raw: unknown): string[] {
-  if (!Array.isArray(raw) || raw.length > 256) {
-    throw new ApiError(400, "invalid_request", "`approvalRequired` must be an array of at most 256 tool names");
-  }
-  const out = new Set<string>();
-  for (const entry of raw) {
-    if (typeof entry !== "string" || !/^[A-Za-z0-9_.:-]{1,127}\*?$|^\*$|^![A-Za-z0-9_.:-]{1,127}$/.test(entry)) {
-      throw new ApiError(
-        400,
-        "invalid_request",
-        "`approvalRequired` entries are tool names, optionally ending in `*`, or `!name` to exempt one tool from a `*` entry",
-      );
-    }
-    out.add(entry);
-  }
-  return [...out];
-}
+export const ApprovalRequiredSchema = toolList(/^[A-Za-z0-9_.:-]{1,127}\*?$|^\*$|^![A-Za-z0-9_.:-]{1,127}$/);
+const decodeApprovals = Schema.decodeUnknownEffect(ApprovalRequiredSchema);
+export const normalizeApprovalRequiredEffect = Effect.fn("AgentPolicy.normalizeApprovalRequired")((raw: unknown) =>
+  decodeApprovals(raw).pipe(Effect.mapError(() => listError(raw, "approvalRequired",
+    "`approvalRequired` entries are tool names, optionally ending in `*`, or `!name` to exempt one tool from a `*` entry",
+  ))),
+);
+export const normalizeApprovalRequired = (raw: unknown): string[] =>
+  Effect.runSync(normalizeApprovalRequiredEffect(raw).pipe(Effect.mapError(toApiError)));
 
 /** `builtinTools`: up to 256 builtin tool names; `null` clears the list. */
-export function normalizeBuiltinTools(raw: unknown): string[] | null {
-  if (raw === null) return null;
-  if (!Array.isArray(raw) || raw.length > 256) {
-    throw new ApiError(400, "invalid_request", "`builtinTools` must be an array of at most 256 tool names, or null");
-  }
-  const out = new Set<string>();
-  for (const entry of raw) {
-    if (typeof entry !== "string" || !/^[A-Za-z0-9_.:-]{1,128}$/.test(entry)) {
-      throw new ApiError(400, "invalid_request", "`builtinTools` entries are builtin tool names");
-    }
-    out.add(entry);
-  }
-  return [...out];
-}
+export const BuiltinToolsSchema = Schema.NullOr(toolList(/^[A-Za-z0-9_.:-]{1,128}$/));
+const decodeBuiltins = Schema.decodeUnknownEffect(BuiltinToolsSchema);
+export const normalizeBuiltinToolsEffect = Effect.fn("AgentPolicy.normalizeBuiltinTools")((raw: unknown) =>
+  decodeBuiltins(raw).pipe(Effect.mapError(() => listError(raw, "builtinTools", "`builtinTools` entries are builtin tool names", true))),
+);
+export const normalizeBuiltinTools = (raw: unknown): string[] | null =>
+  Effect.runSync(normalizeBuiltinToolsEffect(raw).pipe(Effect.mapError(toApiError)));
 
 type InstanceTypeEnv = Pick<Env, "CAMELFS_CONTAINER_INSTANCE" | "CAMELFS_VM_SIZES" | "CAMELFS_CONTAINER_URL" | "CAMELFS_CONTAINER_DO" | "CAMELFS_TEST_HOOKS">;
 
@@ -85,23 +100,29 @@ type InstanceTypeEnv = Pick<Env, "CAMELFS_CONTAINER_INSTANCE" | "CAMELFS_VM_SIZE
  * than `env`'s default is `501 instance_type_unsupported` where the deployment cannot apply one.
  */
 export function resolveAgentPolicy(env: InstanceTypeEnv, ...layers: Array<Partial<AgentUpsertInput> | null | undefined>): AgentPolicy {
+  return Effect.runSync(resolveAgentPolicyEffect(env, ...layers).pipe(Effect.mapError(toApiError)));
+}
+
+export const resolveAgentPolicyEffect = Effect.fn("AgentPolicy.resolve")(function*(
+  env: InstanceTypeEnv, ...layers: Array<Partial<AgentUpsertInput> | null | undefined>
+) {
   const out: AgentPolicy = {};
   for (const layer of layers) {
     if (!layer) continue;
-    if (layer.builtinTools !== undefined) out.builtinTools = normalizeBuiltinTools(layer.builtinTools);
-    if (layer.approvalRequired !== undefined) out.approvalRequired = normalizeApprovalRequired(layer.approvalRequired);
-    if (layer.network !== undefined) out.network = normalizeNetworkPolicy(layer.network);
-    if (layer.webTools !== undefined) out.webTools = normalizeWebTools(layer.webTools);
-    if (layer.workspace !== undefined) out.workspace = layer.workspace === null ? null : normalizeWorkspaceAccess(layer.workspace);
+    if (layer.builtinTools !== undefined) out.builtinTools = yield* normalizeBuiltinToolsEffect(layer.builtinTools);
+    if (layer.approvalRequired !== undefined) out.approvalRequired = yield* normalizeApprovalRequiredEffect(layer.approvalRequired);
+    if (layer.network !== undefined) out.network = yield* normalizeNetworkPolicyEffect(layer.network);
+    if (layer.webTools !== undefined) out.webTools = yield* normalizeWebToolsEffect(layer.webTools);
+    if (layer.workspace !== undefined) out.workspace = layer.workspace === null ? null : yield* normalizeWorkspaceAccessEffect(layer.workspace);
     if (layer.sandbox !== undefined) {
-      const { environment, instanceType } = splitSandboxInput(layer.sandbox);
-      out.sandbox = normalizeSandboxEnvironment(environment);
+      const { environment, instanceType } = yield* splitSandboxInputEffect(layer.sandbox);
+      out.sandbox = yield* normalizeSandboxEnvironmentEffect(environment);
       out.instanceType = instanceType;
     }
   }
-  if (out.instanceType) out.instanceType = normalizeInstanceType(out.instanceType, env);
+  if (out.instanceType) out.instanceType = yield* normalizeInstanceTypeEffect(out.instanceType, env);
   return out;
-}
+});
 
 /** What of `policy` the agent's object must confirm: the restrictions it sets (clearing one asks nothing of it). */
 function wanted(policy: AgentPolicy) {
@@ -114,54 +135,69 @@ function wanted(policy: AgentPolicy) {
   };
 }
 
+type WebToolsSupport = { webToolsSupport?(): Promise<{ version: number }> };
+type AgentPolicySupport = WebToolsSupport & { sandboxPolicySupport(): Promise<{ version: number }> };
+type StoredPolicy = Pick<AgentPolicy, "network" | "webTools" | "workspace" | "sandbox" | "instanceType">;
+const sandboxUnconfirmed = (message: string) => new ServiceUnavailableError({ code: "sandbox_policy_unconfirmed", message });
+const webToolsUnconfirmed = (message: string) => new ServiceUnavailableError({ code: "web_tools_unconfirmed", message });
+
 /**
  * Before an agent's object is given `policy`: throws `503 sandbox_policy_unconfirmed` unless its code applies it
  * (`lib/sandbox-policy.ts`). Code from before policies has no `sandboxPolicySupport` and would store a weaker config.
  */
-export async function assertAgentPolicySupported(
-  stub: { sandboxPolicySupport(): Promise<{ version: number }>; webToolsSupport?(): Promise<{ version: number }> },
-  policy: AgentPolicy,
-): Promise<void> {
+export const assertAgentPolicySupported = (stub: AgentPolicySupport, policy: AgentPolicy): Promise<void> =>
+  Effect.runPromise(assertAgentPolicySupportedEffect(stub, policy).pipe(Effect.mapError(toApiError)));
+
+function* assertSupported(
+  request: () => Promise<{ version: number } | undefined>,
+  version: () => number,
+  unavailable: () => ServiceUnavailableError,
+) {
+  const support = yield* Effect.tryPromise({ try: request, catch: unavailable });
+  if (!support || !(support.version >= version())) yield* unavailable();
+}
+
+export const assertAgentPolicySupportedEffect = Effect.fn("AgentPolicy.assertSupported")(function*(
+  stub: AgentPolicySupport, policy: AgentPolicy,
+) {
   const want = wanted(policy);
-  if (want.webTools) await assertWebToolsSupported(stub);
+  if (want.webTools) yield* assertWebToolsSupportedEffect(stub);
   if (!want.network && !want.workspace && !want.sandbox && !want.instanceType) return;
-  const support = await stub.sandboxPolicySupport().catch(() => null);
-  if (support && support.version >= requiredSandboxPolicyVersion(want.workspace, want.sandbox, want.instanceType, want.network)) return;
-  throw new ApiError(
-    503,
-    "sandbox_policy_unconfirmed",
+  const unavailable = () => sandboxUnconfirmed(
     `The agent's object runs code from before sandbox policies (a rollout is in progress), so its ${want.instanceType ? "instance type" : want.sandbox ? "sandbox environment" : want.network ? "network" : "workspace"} ` +
       "policy cannot be applied; nothing was changed. Retry shortly",
   );
-}
+  const pending = stub.sandboxPolicySupport();
+  yield* assertSupported(() => pending,
+    () => requiredSandboxPolicyVersion(want.workspace, want.sandbox, want.instanceType, want.network), unavailable);
+});
 
 /**
  * Throws `503 web_tools_unconfirmed` unless the agent's object applies per-tool web options (`lib/web-tool-policy.ts`).
  * Code from before them has no `webToolsSupport` and would store the config without its domain lists.
  */
-export async function assertWebToolsSupported(stub: { webToolsSupport?(): Promise<{ version: number }> }): Promise<void> {
-  const support = await Promise.resolve()
-    .then(() => stub.webToolsSupport!())
-    .catch(() => null);
-  if (support && support.version >= WEB_TOOLS_POLICY_VERSION) return;
-  throw new ApiError(
-    503,
-    "web_tools_unconfirmed",
+export const assertWebToolsSupported = (stub: WebToolsSupport): Promise<void> =>
+  Effect.runPromise(assertWebToolsSupportedEffect(stub).pipe(Effect.mapError(toApiError)));
+
+export const assertWebToolsSupportedEffect = Effect.fn("AgentPolicy.assertWebToolsSupported")(function*(stub: WebToolsSupport) {
+  const unavailable = () => webToolsUnconfirmed(
     "The agent's object runs code from before per-tool web options (a rollout is in progress), so its web_search and " +
       "web_fetch domain lists cannot be applied; nothing was changed. Retry shortly",
   );
-}
+  yield* assertSupported(() => Promise.resolve().then(() => stub.webToolsSupport?.()), () => WEB_TOOLS_POLICY_VERSION, unavailable);
+});
 
 /** After: throws `503 sandbox_policy_unconfirmed` unless the config the object stored has `policy`'s restrictions. */
-export function assertAgentPolicyStored(
-  policy: AgentPolicy,
-  stored: { network?: NetworkPolicy | null; webTools?: WebToolsPolicy | null; workspace?: WorkspaceAccess | null; sandbox?: SandboxEnvironment | null; instanceType?: VmSize | null },
-): void {
+export function assertAgentPolicyStored(policy: AgentPolicy, stored: StoredPolicy): void {
+  Effect.runSync(assertAgentPolicyStoredEffect(policy, stored).pipe(Effect.mapError(toApiError)));
+}
+
+export const assertAgentPolicyStoredEffect = Effect.fn("AgentPolicy.assertStored")(function*(policy: AgentPolicy, stored: StoredPolicy) {
   const want = wanted(policy);
   if (want.webTools && webToolsKey(stored.webTools) !== webToolsKey(want.webTools)) {
-    throw new ApiError(503, "web_tools_unconfirmed", "The agent's object did not store the per-tool web options (a rollout is in progress); retry shortly");
+    return yield* webToolsUnconfirmed("The agent's object did not store the per-tool web options (a rollout is in progress); retry shortly");
   }
-  assertSandboxPolicyConfirmed(
+  yield* assertSandboxPolicyConfirmedEffect(
     "the agent",
     sandboxPolicyKeys(want.network ?? null, want.workspace),
     {
@@ -170,10 +206,10 @@ export function assertAgentPolicyStored(
     },
   );
   if (want.sandbox && !stored.sandbox) {
-    throw new ApiError(503, "sandbox_policy_unconfirmed", "The agent's object did not store the sandbox environment (a rollout is in progress); retry shortly");
+    return yield* sandboxUnconfirmed("The agent's object did not store the sandbox environment (a rollout is in progress); retry shortly");
   }
   if (want.instanceType && stored.instanceType !== want.instanceType) {
     // An object on code from before sizes drops the field: refused, never run at another size.
-    throw new ApiError(503, "sandbox_policy_unconfirmed", "The agent's object did not store the instance type (a rollout is in progress); retry shortly");
+    return yield* sandboxUnconfirmed("The agent's object did not store the instance type (a rollout is in progress); retry shortly");
   }
-}
+});

@@ -16,7 +16,11 @@
  * (each redirect hop too) and `web_search` leaves out results on them. Code from before denylists reads such a policy
  * as "no allowed host" and so blocks everything: it fails closed, and the policy version and key echoes refuse it.
  */
-import { ApiError } from "../types.ts";
+import * as Effect from "effect/Effect";
+import * as Predicate from "effect/Predicate";
+import * as Schema from "effect/Schema";
+import * as SchemaGetter from "effect/SchemaGetter";
+import { ForbiddenError, ValidationError, toApiError } from "../effect/errors.ts";
 
 export interface NetworkPolicy {
   allowedHosts: string[];
@@ -103,89 +107,76 @@ const LABEL = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?";
 const HOST_RE = new RegExp(`^(?:\\*\\.)?${LABEL}(?:\\.${LABEL})+$`);
 const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
 
+const hostName = (host: string) => host.trim().toLowerCase().replace(/\.$/, "");
+export const HostPatternSchema = Schema.String.pipe(Schema.decodeTo(
+  Schema.String.check(Schema.isMaxLength(253), Schema.isPattern(HOST_RE), Schema.makeFilter((host: string) => !IPV4_RE.test(host))),
+  { decode: SchemaGetter.transform(hostName), encode: SchemaGetter.passthrough<string>() },
+));
+const ExactHostSchema = HostPatternSchema.check(Schema.makeFilter((host: string) => !host.startsWith("*.")));
+const decodeHostPattern = Schema.decodeUnknownOption(HostPatternSchema);
+const decodePattern = Schema.decodeUnknownEffect(HostPatternSchema);
+const decodeExactHost = Schema.decodeUnknownEffect(ExactHostSchema);
+const HostList = Schema.declare<readonly unknown[]>(Array.isArray);
+const isAllowedList = Schema.is(HostList.check(Schema.isMaxLength(MAX_ALLOWED_HOSTS)));
+const isBlockedList = Schema.is(HostList.check(Schema.isMaxLength(MAX_BLOCKED_HOSTS)));
+const networkFields = { allowedHosts: true, packageManagers: true, blockedHosts: true };
+const invalid = (message: string) => new ValidationError({ code: "invalid_request", message });
+
 /** A host pattern, lowercased, or null when it is not one (a URL, a port, an IP address, a bare TLD). */
 export function normalizeHostPattern(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
-  const host = raw.trim().toLowerCase().replace(/\.$/, "");
-  if (host.length === 0 || host.length > 253 || !HOST_RE.test(host) || IPV4_RE.test(host)) return null;
-  return host;
+  const host = decodeHostPattern(raw);
+  return host._tag === "Some" ? host.value : null;
 }
 
-/** Validates `network` on an agent upsert. `null` clears it (unrestricted). */
-export function normalizeNetworkPolicy(raw: unknown, field = "network"): NetworkPolicy | null {
-  if (raw === null) return null;
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new ApiError(400, "invalid_request", `\`${field}\` must be an object ({ allowedHosts, packageManagers? } or { blockedHosts }) or null`);
-  }
-  const r = raw as Record<string, unknown>;
-  for (const k of Object.keys(r)) {
-    if (k !== "allowedHosts" && k !== "packageManagers" && k !== "blockedHosts") {
-      throw new ApiError(400, "invalid_request", `\`${field}.${k}\` is not a network policy field`);
-    }
-  }
-  const list = r.allowedHosts ?? [];
-  if (!Array.isArray(list) || list.length > MAX_ALLOWED_HOSTS) {
-    throw new ApiError(400, "invalid_request", `\`${field}.allowedHosts\` must be an array of at most ${MAX_ALLOWED_HOSTS} host names`);
-  }
-  const hosts = new Set<string>();
-  for (const h of list) {
-    const host = normalizeHostPattern(h);
-    if (!host) {
-      throw new ApiError(
-        400,
-        "invalid_request",
-        `\`${field}.allowedHosts\`: '${String(h).slice(0, 100)}' is not a host name (use 'example.com' or '*.example.com'; no scheme, port, path or IP address)`,
-      );
-    }
-    hosts.add(host);
-  }
-  if (r.packageManagers !== undefined && typeof r.packageManagers !== "boolean") {
-    throw new ApiError(400, "invalid_request", `\`${field}.packageManagers\` must be a boolean`);
-  }
-  const blocked = normalizeBlockedHosts(r.blockedHosts, field);
-  if (blocked.length > 0) {
-    if (hosts.size > 0) {
-      throw new ApiError(400, "invalid_request", `\`${field}.blockedHosts\` cannot be combined with a nonempty \`${field}.allowedHosts\`: a policy is an allowlist or a denylist`);
-    }
-    if (r.packageManagers) {
-      throw new ApiError(400, "invalid_request", `\`${field}.packageManagers\` does not apply to a denylist (\`${field}.blockedHosts\`): every other host is reachable`);
-    }
-    return { allowedHosts: [], blockedHosts: blocked };
-  }
-  return { allowedHosts: [...hosts].sort(), ...(r.packageManagers ? { packageManagers: true } : {}) };
-}
+export const normalizeNetworkPolicy = (raw: unknown, field = "network"): NetworkPolicy | null =>
+  Effect.runSync(normalizeNetworkPolicyEffect(raw, field).pipe(Effect.mapError(toApiError)));
 
 /** `blockedHosts`: up to MAX_BLOCKED_HOSTS exact host names (no wildcard), lowercased, sorted, deduplicated. */
-function normalizeBlockedHosts(raw: unknown, field: string): string[] {
-  if (raw === undefined || raw === null) return [];
-  if (!Array.isArray(raw) || raw.length > MAX_BLOCKED_HOSTS) {
-    throw new ApiError(400, "invalid_request", `\`${field}.blockedHosts\` must be an array of at most ${MAX_BLOCKED_HOSTS} host names`);
+const normalizeHosts = Effect.fn("NetworkPolicy.normalizeHosts")(function*(raw: unknown, field: string, exact: boolean) {
+  const list = raw ?? [];
+  const isHostList = exact ? isBlockedList : isAllowedList;
+  if (!isHostList(list)) {
+    return yield* invalid(`\`${field}\` must be an array of at most ${exact ? MAX_BLOCKED_HOSTS : MAX_ALLOWED_HOSTS} host names`);
   }
-  const out = new Set<string>();
-  for (const h of raw) {
-    const host = normalizeExactHost(h);
-    if (!host) {
-      throw new ApiError(
-        400,
-        "invalid_request",
-        `\`${field}.blockedHosts\`: '${String(h).slice(0, 100)}' is not an exact host name (use 'example.com'; no wildcard, scheme, port, path or IP address)`,
-      );
-    }
-    out.add(host);
+  const decode = exact ? decodeExactHost : decodePattern;
+  const hosts = yield* Effect.forEach(list, (host) => decode(host).pipe(Effect.mapError(() =>
+    invalid(`\`${field}\`: '${String(host).slice(0, 100)}' is not ${exact
+      ? "an exact host name (use 'example.com'; no wildcard, scheme, port, path or IP address)"
+      : "a host name (use 'example.com' or '*.example.com'; no scheme, port, path or IP address)"}`),
+  )));
+  return [...new Set(hosts)].sort();
+});
+
+/** Validates `network` on an agent upsert. `null` clears it (unrestricted). */
+export const normalizeNetworkPolicyEffect = Effect.fn("NetworkPolicy.normalize")(function*(raw: unknown, field = "network") {
+  if (raw === null) return null;
+  if (!Predicate.isObject(raw)) {
+    return yield* invalid(`\`${field}\` must be an object ({ allowedHosts, packageManagers? } or { blockedHosts }) or null`);
   }
-  return [...out].sort();
-}
+  const extra = Object.keys(raw).find((key) => !Object.hasOwn(networkFields, key));
+  if (extra !== undefined) return yield* invalid(`\`${field}.${extra}\` is not a network policy field`);
+  const allowedHosts = yield* normalizeHosts(raw.allowedHosts, `${field}.allowedHosts`, false);
+  const packageManagers = raw.packageManagers;
+  if (packageManagers !== undefined && !Predicate.isBoolean(packageManagers)) {
+    return yield* invalid(`\`${field}.packageManagers\` must be a boolean`);
+  }
+  const blockedHosts = yield* normalizeHosts(raw.blockedHosts, `${field}.blockedHosts`, true);
+  if (!blockedHosts.length) return { allowedHosts, ...(packageManagers ? { packageManagers: true } : {}) };
+  if (allowedHosts.length) {
+    return yield* invalid(`\`${field}.blockedHosts\` cannot be combined with a nonempty \`${field}.allowedHosts\`: a policy is an allowlist or a denylist`);
+  }
+  if (packageManagers) {
+    return yield* invalid(`\`${field}.packageManagers\` does not apply to a denylist (\`${field}.blockedHosts\`): every other host is reachable`);
+  }
+  return { allowedHosts, blockedHosts };
+});
 
 /** True when `host` matches a pattern: exact, or `*.suffix` for strict subdomains of `suffix`. */
 export function hostMatches(host: string, patterns: readonly string[]): boolean {
-  const h = host.trim().toLowerCase().replace(/\.$/, "");
+  const h = hostName(host);
   if (!h) return false;
   for (const p of patterns) {
-    if (p.startsWith("*.")) {
-      if (h.endsWith(p.slice(1)) && h.length > p.length - 1) return true;
-    } else if (h === p) {
-      return true;
-    }
+    if (p.startsWith("*.") ? h.endsWith(p.slice(1)) && h.length > p.length - 1 : h === p) return true;
   }
   return false;
 }
@@ -224,26 +215,27 @@ export function sandboxNetworkKey(policy: NetworkPolicy | null | undefined): str
 
 /** True when `host` may be reached under `policy`: on the allowlist, or (a denylist) not on the blocked hosts. */
 export function hostAllowed(host: string, policy: NetworkPolicy): boolean {
-  if (isDenylist(policy)) {
-    const h = host.trim().toLowerCase().replace(/\.$/, "");
-    return h.length > 0 && !policy.blockedHosts.includes(h);
-  }
-  return hostMatches(host, policy.allowedHosts);
+  if (!isDenylist(policy)) return hostMatches(host, policy.allowedHosts);
+  const h = hostName(host);
+  return h.length > 0 && !policy.blockedHosts.includes(h);
 }
 
 /** Throws the error `web_fetch` reports when `url` is not on an allowed host (or is on a blocked one). */
 export function assertUrlHostAllowed(url: string | URL, policy: NetworkPolicy): void {
+  Effect.runSync(assertUrlHostAllowedEffect(url, policy).pipe(Effect.mapError(toApiError)));
+}
+
+export const assertUrlHostAllowedEffect = Effect.fn("NetworkPolicy.assertUrlHostAllowed")(function*(url: string | URL, policy: NetworkPolicy) {
   const parsed = typeof url === "string" ? new URL(url) : url;
   if (!hostAllowed(parsed.hostname, policy)) {
-    throw new ApiError(
-      403,
-      "url_not_allowed",
-      isDenylist(policy)
+    return yield* new ForbiddenError({
+      code: "url_not_allowed",
+      message: isDenylist(policy)
         ? `${parsed.hostname} is in this agent's blocked hosts (network.blockedHosts)`
         : `${parsed.hostname} is not in this agent's allowed hosts (network.allowedHosts)`,
-    );
+    });
   }
-}
+});
 
 /** True when `url` parses and its host is allowed. */
 export function urlHostAllowed(url: unknown, policy: NetworkPolicy): boolean {

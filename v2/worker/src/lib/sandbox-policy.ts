@@ -8,7 +8,8 @@
  * mount's access and environment), and
  * the caller refuses a missing or different echo with `503 sandbox_policy_unconfirmed` instead of running.
  */
-import { ApiError } from "../types.ts";
+import * as Effect from "effect/Effect";
+import { ServiceUnavailableError, toApiError } from "../effect/errors.ts";
 import { isDenylist, sandboxNetworkKey, type NetworkPolicy } from "./network-policy.ts";
 import { isRestricted, workspaceAccessKey, type WorkspaceAccess } from "./workspace-access.ts";
 
@@ -86,27 +87,23 @@ export function sandboxPolicyKey(keys: SandboxPolicyKeys): string {
  * Throws unless `applied` confirms `expected`. An unrestricted, writable expectation accepts a missing echo (code from
  * before policies applies exactly that); any restriction needs the same key echoed back.
  */
-export function assertSandboxPolicyConfirmed(
-  where: string,
-  expected: SandboxPolicyKeys,
-  applied: Partial<SandboxPolicyKeys> | null | undefined,
-): void {
-  const net = applied?.networkKey ?? "";
-  const acc = applied?.accessKey ?? "";
-  const envWant = expected.envKey ?? "";
-  const envGot = applied?.envKey ?? "";
-  const sizeWant = expected.sizeKey ?? "";
-  const sizeGot = applied?.sizeKey ?? "";
-  const missing = (want: string, got: string | undefined) => want !== "" && got === undefined;
-  if (missing(expected.networkKey, applied?.networkKey) || missing(expected.accessKey, applied?.accessKey) ||
-    missing(envWant, applied?.envKey) || missing(sizeWant, applied?.sizeKey) || net !== expected.networkKey ||
-    acc !== expected.accessKey || envGot !== envWant || sizeGot !== sizeWant) {
-    throw new ApiError(
-      503,
-      "sandbox_policy_unconfirmed",
-      `${where} did not confirm the sandbox policy (network '${expected.networkKey || "unrestricted"}', workspace ` +
-        `'${expected.accessKey || "writable"}', environment '${envWant || "bare image"}', instance type '${sizeWant || "default"}'); refused rather than run ` +
-        "without it. Retry: a rollout may be in progress",
-    );
+export const assertSandboxPolicyConfirmed = (
+  where: string, expected: SandboxPolicyKeys, applied: Partial<SandboxPolicyKeys> | null | undefined,
+): void => Effect.runSync(assertSandboxPolicyConfirmedEffect(where, expected, applied).pipe(Effect.mapError(toApiError)));
+
+export const assertSandboxPolicyConfirmedEffect = Effect.fn("SandboxPolicy.assertConfirmed")(function*(
+  where: string, expected: SandboxPolicyKeys, applied: Partial<SandboxPolicyKeys> | null | undefined,
+) {
+  const environment = expected.envKey ?? "";
+  const instanceType = expected.sizeKey ?? "";
+  if ((applied?.networkKey ?? "") === expected.networkKey && (applied?.accessKey ?? "") === expected.accessKey &&
+    (applied?.envKey ?? "") === environment && (applied?.sizeKey ?? "") === instanceType) {
+    return;
   }
-}
+  return yield* new ServiceUnavailableError({
+    code: "sandbox_policy_unconfirmed",
+    message: `${where} did not confirm the sandbox policy (network '${expected.networkKey || "unrestricted"}', workspace ` +
+      `'${expected.accessKey || "writable"}', environment '${environment || "bare image"}', instance type '${instanceType || "default"}'); refused rather than run ` +
+      "without it. Retry: a rollout may be in progress",
+  });
+});

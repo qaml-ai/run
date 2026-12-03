@@ -18,7 +18,10 @@
  * An environment is `pending` until built, then `ready` or `failed` (with the install log's tail). A command never
  * falls back to the bare image: it waits for a pending environment and fails on a failed one.
  */
-import { ApiError } from "../types.ts";
+import * as Effect from "effect/Effect";
+import * as Predicate from "effect/Predicate";
+import * as Schema from "effect/Schema";
+import { ServiceUnavailableError, toApiError, ValidationError } from "../effect/errors.ts";
 import { isDenylist, sandboxNetworkKey, type NetworkPolicy } from "./network-policy.ts";
 
 export const PACKAGE_KINDS = ["pip", "npm", "cargo", "go", "gem"] as const;
@@ -81,13 +84,39 @@ export const DEBIAN_SNAPSHOT_HOST = "snapshot.debian.org";
 const DEB_NAME_RE = /^[a-z0-9][a-z0-9+.-]+$/;
 const DEB_VERSION_RE = /^(?:[0-9]+:)?[0-9][A-Za-z0-9.+~-]*$/;
 
-/** `name` or `name=version` in Debian's grammar; nothing else (no `:arch`, `/release`, glob, path or option). */
-export function validDebianPackage(p: unknown): p is string {
-  if (typeof p !== "string" || p.length > 256) return false;
+export const DebianPackageSchema = Schema.String.check(Schema.isMaxLength(256), Schema.makeFilter((p: string) => {
   const eq = p.indexOf("=");
   const name = eq < 0 ? p : p.slice(0, eq);
   return DEB_NAME_RE.test(name) && (eq < 0 || DEB_VERSION_RE.test(p.slice(eq + 1)));
-}
+}));
+/** `name` or `name=version` in Debian's grammar; nothing else (no `:arch`, `/release`, glob, path or option). */
+export const validDebianPackage = Schema.is(DebianPackageSchema);
+
+const UnknownArray = Schema.declare<unknown[]>(Array.isArray);
+const boundedArray = (max: number) => Schema.is(UnknownArray.check(Schema.isMaxLength(max)));
+const isSystemPackageList = boundedArray(MAX_SYSTEM_PACKAGES);
+const isPackageList = boundedArray(MAX_PACKAGES);
+const isSetupList = boundedArray(MAX_SETUP_COMMANDS);
+const isFileList = boundedArray(MAX_BUILD_FILES);
+const isPackageKind = Schema.is(Schema.Literals(PACKAGE_KINDS));
+const isSandboxField = Schema.is(Schema.Literals(["packages", "setup", "env", "files"]));
+const isString = Schema.is(Schema.String);
+const utf8 = new TextEncoder();
+const isCommand = Schema.is(Schema.String.check(Schema.makeFilter((v: string) =>
+  v.trim() !== "" && utf8.encode(v).length <= MAX_SETUP_COMMAND_BYTES && !v.includes("\0"),
+)));
+const isCwd = Schema.is(Schema.NullishOr(Schema.String.check(Schema.isMaxLength(1024), Schema.makeFilter((v: string) =>
+  v.startsWith("/") && !v.includes("\0"),
+))));
+const isEnvValue = Schema.is(Schema.String.check(Schema.isMaxLength(32 * 1024), Schema.makeFilter((v: string) => !v.includes("\0"))));
+const isFileData = Schema.is(Schema.String.check(Schema.isPattern(/^[A-Za-z0-9+/]*={0,2}$/)));
+
+const invalid = (message: string) => new ValidationError({ code: "invalid_request", message });
+const checked = <A>(normalize: () => A) => Effect.sync(normalize).pipe(Effect.catchDefect(
+  (cause) => cause instanceof ValidationError ? Effect.fail(cause) : Effect.die(cause),
+));
+const run = <A>(effect: Effect.Effect<A, ValidationError | ServiceUnavailableError>): A =>
+  Effect.runSync(effect.pipe(Effect.mapError(toApiError)));
 
 /**
  * Validates a system package list (`field` names it in errors) and drops the unpinned packages the image already has
@@ -95,22 +124,38 @@ export function validDebianPackage(p: unknown): p is string {
  * grammar.
  */
 export function normalizeSystemPackages(list: unknown, field: string): string[] {
-  if (list === null || list === undefined) return [];
-  if (!Array.isArray(list) || list.length > MAX_SYSTEM_PACKAGES) {
-    throw invalid(`\`${field}\` must be an array of at most ${MAX_SYSTEM_PACKAGES} Debian package names`);
+  return run(normalizeSystemPackagesEffect(list, field));
+}
+
+export const normalizeSystemPackagesEffect = Effect.fn("SandboxEnv.normalizeSystemPackages")(
+  (list: unknown, field: string) => checked(() => packageList(list, field, "system")),
+);
+
+function packageList(list: unknown, field: string, kind: PackageKind | "system"): string[] {
+  if (list == null) return [];
+  const system = kind === "system";
+  const isList = system ? isSystemPackageList : isPackageList;
+  if (!isList(list)) {
+    const limit = system ? `${MAX_SYSTEM_PACKAGES} Debian package names` : `${MAX_PACKAGES} package names`;
+    throw invalid(`\`${field}\` must be an array of at most ${limit}`);
   }
-  const out: string[] = [];
+  const isPackage = system ? validDebianPackage : validPackageName;
+  const out = new Set<string>();
   for (const p of list) {
-    if (!validDebianPackage(p)) {
-      throw invalid(
-        `\`${field}\`: '${String(p).slice(0, 100)}' is not a Debian package (a name of lower-case letters, digits, '+', '-' and '.', ` +
-          "optionally `=version`; no architecture, release, URL or file)",
-      );
+    if (!isPackage(p)) {
+      const expected = system
+        ? "Debian package (a name of lower-case letters, digits, '+', '-' and '.', optionally `=version`; no architecture, release, URL or file)"
+        : "package name (one word, no leading '-')";
+      throw invalid(`\`${field}\`: '${String(p).slice(0, 100)}' is not a ${expected}`);
     }
-    if (!p.includes("=") && DEFAULT_IMAGE_SYSTEM_PACKAGES.includes(p)) continue;
-    if (!out.includes(p)) out.push(p);
+    if (!system || p.includes("=") || !DEFAULT_IMAGE_SYSTEM_PACKAGES.includes(p)) out.add(p);
   }
-  return out;
+  const names = [...out];
+  const missing = system ? undefined : DEFAULT_IMAGE_MISSING_TOOLCHAINS[kind];
+  if (names.length && missing) {
+    throw invalid(`\`${field}\` (${names.slice(0, 10).join(", ")}): the sandbox image has no ${missing}, which ${kind} packages need`);
+  }
+  return names;
 }
 
 /** Toolchains the default image lacks and cannot install as the tenant: such packages are refused, never accepted. */
@@ -120,15 +165,12 @@ export const DEFAULT_IMAGE_MISSING_TOOLCHAINS: Partial<Record<PackageKind, strin
 
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
-function invalid(message: string): ApiError {
-  return new ApiError(400, "invalid_request", message);
-}
-
 /** A package as its manager takes it: one printable word that cannot be read as an option. */
-export function validPackageName(p: unknown): p is string {
+export const SandboxPackageNameSchema = Schema.String.check(Schema.isBetweenLength(1, 256), Schema.makeFilter((p: string) =>
   // deno-lint-ignore no-control-regex
-  return typeof p === "string" && p.length > 0 && p.length <= 256 && !p.startsWith("-") && !/[\s\x00-\x1f\x7f]/.test(p);
-}
+  !p.startsWith("-") && !/[\s\x00-\x1f\x7f]/.test(p),
+));
+export const validPackageName = Schema.is(SandboxPackageNameSchema);
 
 export function validEnvName(name: string): boolean {
   return ENV_NAME_RE.test(name) && !RESERVED_ENV_NAMES.has(name) && !name.startsWith("CAMELFS_");
@@ -139,69 +181,59 @@ export function validEnvName(name: string): boolean {
  * clears it (the bare image). `setup` takes strings or `{ command, cwd? }`.
  */
 export function normalizeSandboxEnvironment(raw: unknown, field = "sandbox"): SandboxEnvironment | null {
-  if (raw === null || raw === undefined) return null;
-  if (typeof raw !== "object" || Array.isArray(raw)) {
+  return run(normalizeSandboxEnvironmentEffect(raw, field));
+}
+
+export const normalizeSandboxEnvironmentEffect = Effect.fn("SandboxEnv.normalize")(
+  (raw: unknown, field = "sandbox") => checked(() => normalizeEnvironment(raw, field)),
+);
+
+function normalizeEnvironment(r: unknown, field: string): SandboxEnvironment | null {
+  if (r == null) return null;
+  if (!Predicate.isObject(r)) {
     throw invalid(`\`${field}\` must be an object ({ packages?, setup? }) or null`);
   }
-  const r = raw as Record<string, unknown>;
-  for (const k of Object.keys(r)) {
-    if (!["packages", "setup", "env", "files"].includes(k)) throw invalid(`\`${field}.${k}\` is not a sandbox field`);
-  }
+  const extra = Object.keys(r).find((key) => !isSandboxField(key));
+  if (extra !== undefined) throw invalid(`\`${field}.${extra}\` is not a sandbox field`);
   const out: SandboxEnvironment = {};
-  if (r.packages !== undefined && r.packages !== null) {
-    if (typeof r.packages !== "object" || Array.isArray(r.packages)) {
+  if (r.packages != null) {
+    if (!Predicate.isObject(r.packages)) {
       throw invalid(`\`${field}.packages\` must be an object of package lists (${PACKAGE_KINDS.join(", ")})`);
     }
-    const pk = r.packages as Record<string, unknown>;
     const packages: SandboxPackages = {};
-    for (const [kind, list] of Object.entries(pk)) {
+    for (const [kind, list] of Object.entries(r.packages)) {
       if (kind === "apt") throw invalid(`\`${field}.packages.apt\`: Debian packages are \`${field}.packages.system\``);
-      if (kind === "system") {
-        const system = normalizeSystemPackages(list, `${field}.packages.system`);
-        if (system.length) packages.system = system;
-        continue;
+      if (kind !== "system" && !isPackageKind(kind)) {
+        throw invalid(`\`${field}.packages.${kind}\` is not a package manager (system, ${PACKAGE_KINDS.join(", ")})`);
       }
-      if (!(PACKAGE_KINDS as readonly string[]).includes(kind)) throw invalid(`\`${field}.packages.${kind}\` is not a package manager (system, ${PACKAGE_KINDS.join(", ")})`);
-      if (list === null || list === undefined) continue;
-      if (!Array.isArray(list) || list.length > MAX_PACKAGES) throw invalid(`\`${field}.packages.${kind}\` must be an array of at most ${MAX_PACKAGES} package names`);
-      const names: string[] = [];
-      for (const p of list) {
-        if (!validPackageName(p)) {
-          throw invalid(`\`${field}.packages.${kind}\`: '${String(p).slice(0, 100)}' is not a package name (one word, no leading '-')`);
-        }
-        if (!names.includes(p)) names.push(p);
-      }
-      if (names.length === 0) continue;
-      const missing = DEFAULT_IMAGE_MISSING_TOOLCHAINS[kind as PackageKind];
-      if (missing) {
-        throw invalid(`\`${field}.packages.${kind}\` (${names.slice(0, 10).join(", ")}): the sandbox image has no ${missing}, which ${kind} packages need`);
-      }
-      packages[kind as PackageKind] = names;
+      const names = packageList(list, `${field}.packages.${kind}`, kind);
+      if (names.length) packages[kind] = names;
     }
     if (Object.keys(packages).length) out.packages = packages;
   }
-  if (r.setup !== undefined && r.setup !== null) {
-    if (!Array.isArray(r.setup) || r.setup.length > MAX_SETUP_COMMANDS) {
+  if (r.setup != null) {
+    if (!isSetupList(r.setup)) {
       throw invalid(`\`${field}.setup\` must be an array of at most ${MAX_SETUP_COMMANDS} commands`);
     }
     const setup: SandboxSetupCommand[] = r.setup.map((c, i) => {
-      const cmd = typeof c === "string" ? { command: c } : c;
-      if (!cmd || typeof cmd !== "object" || Array.isArray(cmd)) throw invalid(`\`${field}.setup[${i}]\` must be a command string or { command, cwd? }`);
-      const { command, cwd, ...rest } = cmd as Record<string, unknown>;
-      if (Object.keys(rest).length) throw invalid(`\`${field}.setup[${i}].${Object.keys(rest)[0]}\` is not a setup command field`);
-      if (typeof command !== "string" || command.trim() === "" || new TextEncoder().encode(command).length > MAX_SETUP_COMMAND_BYTES || command.includes("\0")) {
+      const cmd = isString(c) ? { command: c } : c;
+      if (!Predicate.isObject(cmd)) throw invalid(`\`${field}.setup[${i}]\` must be a command string or { command, cwd? }`);
+      const { command, cwd, ...rest } = cmd;
+      const [extra] = Object.keys(rest);
+      if (extra !== undefined) throw invalid(`\`${field}.setup[${i}].${extra}\` is not a setup command field`);
+      if (!isCommand(command)) {
         throw invalid(`\`${field}.setup[${i}].command\` must be a non-empty command of at most ${MAX_SETUP_COMMAND_BYTES} bytes`);
       }
-      if (cwd !== undefined && cwd !== null && (typeof cwd !== "string" || !cwd.startsWith("/") || cwd.includes("\0") || cwd.length > 1024)) {
+      if (!isCwd(cwd)) {
         throw invalid(`\`${field}.setup[${i}].cwd\` must be an absolute path`);
       }
-      return { command, ...(typeof cwd === "string" && cwd !== "/workspace" ? { cwd } : {}) };
+      return { command, ...(cwd != null && cwd !== "/workspace" ? { cwd } : {}) };
     });
     if (setup.length) out.setup = setup;
   }
-  if (r.env !== undefined && r.env !== null) {
-    if (typeof r.env !== "object" || Array.isArray(r.env)) throw invalid(`\`${field}.env\` must be an object of variables`);
-    const entries = Object.entries(r.env as Record<string, unknown>);
+  if (r.env != null) {
+    if (!Predicate.isObject(r.env)) throw invalid(`\`${field}.env\` must be an object of variables`);
+    const entries = Object.entries(r.env);
     if (entries.length > MAX_ENV_VARS) throw invalid(`\`${field}.env\` holds at most ${MAX_ENV_VARS} variables`);
     // `vars`, not `env`: these are the sandbox's own variables, not Worker settings (config-docs scans `env[...]`).
     const vars: Record<string, string> = {};
@@ -209,28 +241,28 @@ export function normalizeSandboxEnvironment(raw: unknown, field = "sandbox"): Sa
       if (!validEnvName(k)) {
         throw invalid(`\`${field}.env.${k.slice(0, 100)}\`: not an allowed variable name (letters, digits and '_'; not ${[...RESERVED_ENV_NAMES].slice(0, 6).join(", ")}…, nor CAMELFS_*)`);
       }
-      if (typeof v !== "string" || v.includes("\0") || v.length > 32 * 1024) throw invalid(`\`${field}.env.${k}\` must be a string of at most 32 KiB`);
+      if (!isEnvValue(v)) throw invalid(`\`${field}.env.${k}\` must be a string of at most 32 KiB`);
       vars[k] = v;
     }
     if (entries.length) out.env = vars;
   }
-  if (r.files !== undefined && r.files !== null) {
-    if (!Array.isArray(r.files) || r.files.length > MAX_BUILD_FILES) throw invalid(`\`${field}.files\` must be an array of at most ${MAX_BUILD_FILES} files`);
+  if (r.files != null) {
+    if (!isFileList(r.files)) throw invalid(`\`${field}.files\` must be an array of at most ${MAX_BUILD_FILES} files`);
     let total = 0;
     const files: SandboxFile[] = r.files.map((f, i) => {
       const { path, data } = (f ?? {}) as Record<string, unknown>;
-      const clean = typeof path === "string" ? path.replace(/^\/workspace\/+/, "") : "";
+      const clean = isString(path) ? path.replace(/^\/workspace\/+/, "") : "";
       if (!clean || clean.startsWith("/") || clean.split("/").some((s) => s === "" || s === "." || s === "..") || clean.includes("\0")) {
         throw invalid(`\`${field}.files[${i}].path\` must be a path inside /workspace`);
       }
-      if (typeof data !== "string" || !/^[A-Za-z0-9+/]*={0,2}$/.test(data)) throw invalid(`\`${field}.files[${i}].data\` must be standard base64`);
+      if (!isFileData(data)) throw invalid(`\`${field}.files[${i}].data\` must be standard base64`);
       total += data.length;
       return { path: clean, data };
     });
     if (total > MAX_BUILD_FILES_BYTES) throw invalid(`\`${field}.files\` hold at most ${MAX_BUILD_FILES_BYTES} bytes of base64`);
     if (files.length) out.files = files;
   }
-  if (new TextEncoder().encode(JSON.stringify(out)).length > MAX_SANDBOX_JSON_BYTES) {
+  if (utf8.encode(JSON.stringify(out)).length > MAX_SANDBOX_JSON_BYTES) {
     throw invalid(`\`${field}\` is larger than ${MAX_SANDBOX_JSON_BYTES} bytes as JSON`);
   }
   return Object.keys(out).length ? out : null;
@@ -249,15 +281,21 @@ export function systemPackages(env: SandboxEnvironment | null | undefined): stri
   return env?.packages?.system ?? [];
 }
 
+export const assertEnvironmentNetworkEffect = Effect.fn("SandboxEnv.assertNetwork")(function*(
+  env: SandboxEnvironment | null | undefined, network: NetworkPolicy | null | undefined, field = "sandbox.packages",
+) {
+  // A denylist reaches every host but its blocked ones, the registries included (unless it blocks them).
+  if (network && !isDenylist(network) && installsPackages(env) && !network.packageManagers) {
+    return yield* invalid(`\`${field}\` under a limited network needs \`network.packageManagers: true\`: the install reaches only the package-manager hosts`);
+  }
+});
+
 /**
  * A limited network must allow the package-manager hosts for an environment that installs packages, as Claude Managed
  * Agents requires `allow_package_managers`: the install runs under the agent's own network policy.
  */
 export function assertEnvironmentNetwork(env: SandboxEnvironment | null | undefined, network: NetworkPolicy | null | undefined, field = "sandbox.packages"): void {
-  // A denylist reaches every host but its blocked ones, the registries included (unless it blocks them).
-  if (network && !isDenylist(network) && installsPackages(env) && !network.packageManagers) {
-    throw invalid(`\`${field}\` under a limited network needs \`network.packageManagers: true\`: the install reaches only the package-manager hosts`);
-  }
+  run(assertEnvironmentNetworkEffect(env, network, field));
 }
 
 function canonical(v: unknown): string {
@@ -273,7 +311,7 @@ function canonical(v: unknown): string {
  * daemon protocol it names a snapshot (`CamelfsContainerDO` environment holders).
  */
 export async function sandboxEnvKey(env: SandboxEnvironment, network: NetworkPolicy | null | undefined): Promise<string> {
-  const bytes = new TextEncoder().encode(canonical({ v: 1, env, network: sandboxNetworkKey(network) }));
+  const bytes = utf8.encode(canonical({ v: 1, env, network: sandboxNetworkKey(network) }));
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
   return `env-${Array.from(digest.slice(0, 16), (b) => b.toString(16).padStart(2, "0")).join("")}`;
 }
@@ -316,13 +354,22 @@ export const DEFAULT_IMAGE_SYSTEM_PACKAGES: readonly string[] = [
  */
 export const ENV_HOLDER_PROTOCOL = 2;
 
+export const confirmedHolderEffect = Effect.fn("SandboxEnv.confirmedHolder")(function*<T extends SandboxEnvStatus & { envProtocol?: number }>(
+  spec: SandboxEnvironment, status: T,
+) {
+  if (systemPackages(spec).length > 0 && (status.envProtocol ?? 1) < ENV_HOLDER_PROTOCOL) {
+    return yield* new ServiceUnavailableError({
+      code: "sandbox_policy_unconfirmed",
+      message: "The environment's builder runs code from before system packages (a deploy is rolling out); retry shortly",
+    });
+  }
+  return status;
+});
+
 /**
  * A holder on code from before system packages would build the environment without them: its status is refused for
  * such an environment (`503 sandbox_policy_unconfirmed`, as other unconfirmed policies), never used.
  */
 export function confirmedHolder<T extends SandboxEnvStatus & { envProtocol?: number }>(spec: SandboxEnvironment, status: T): T {
-  if (systemPackages(spec).length > 0 && (status.envProtocol ?? 1) < ENV_HOLDER_PROTOCOL) {
-    throw new ApiError(503, "sandbox_policy_unconfirmed", "The environment's builder runs code from before system packages (a deploy is rolling out); retry shortly");
-  }
-  return status;
+  return run(confirmedHolderEffect(spec, status));
 }
