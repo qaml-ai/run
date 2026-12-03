@@ -42,12 +42,10 @@ export function monthlyCapControl(selfServe: boolean) {
 export function capConfirmation(fromUsd: number, toUsd: number, monthSpendUsd: number, now: number) {
   // Setting a finite cap on an unlimited account lowers it.
   const raise = fromUsd > 0 && toUsd > fromUsd;
-  const capMicros = toUsd * 1_000_000;
-  const spendMicros = Math.round(monthSpendUsd * 1_000_000);
-  const blocksNow = capMicros <= spendMicros;
+  const blocksNow = monthSpendUsd >= toUsd;
   if (!raise && !blocksNow) return;
 
-  const roomUsd = Math.max(0, capMicros - spendMicros) / 1_000_000;
+  const roomUsd = Number(Math.max(0, toUsd - monthSpendUsd).toFixed(8));
   const date = nextMonthStartUtc(now);
   const parts: string[] = [];
   if (raise) parts.push(`A ${fmtUsd(toUsd)} monthly cap lets your agents spend ${fmtUsd(roomUsd)} more this month.`);
