@@ -1,10 +1,10 @@
 import { DurableObject } from "cloudflare:workers";
 import { createConsoleSessionCookie } from "../../shared/console-session.ts";
 import { SCAN_LOGIN_TTL_SECONDS } from "../../shared/scan-login.ts";
-import { billingError, billingPatch, capConfirmation, monthlyCapControl, type BillingActor } from "./billing-controls.ts";
+import { billingError, billingPatch, capConfirmation, monthlyCapControl } from "./billing-controls.ts";
 import { decodeBillingCursor, readBillingActivity, validateBillingLimit } from "./billing-activity.ts";
 import { recordDailyUsage, readUsageDays, readUsageByAgent } from "./tenant-usage.ts";
-import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
+import { getTenantStub } from "./tenant-rpc.ts";
 import { isRunReport, type RunReport } from "./pi/run-report-outbox.ts";
 import { DEFAULT_LIMITS, type ChannelRuntimeConfig } from "./channels/types.ts";
 export { getTenantStub } from "./tenant-rpc.ts";
@@ -13,7 +13,7 @@ import { deliverWebhookMessage, parseWebhookEvents, storedWebhookEvents } from "
 import { TenantAbuseControls, assertNotManuallySuspended, isSuspensionEnforced, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseSuspendResult, type AbuseUnsuspendResult, type AbuseWorkflowRef } from "./abuse-controls.ts";
 import { ABUSE_WORKFLOW_VERSION, type AbuseStopParams, type AbuseUnsuspendParams, type AbuseVmOutcome, type AbuseWorkflowRecord, type AbuseWorkflowVm } from "./abuse-workflow-record.ts";
 import { durableTask, durableTaskEngine, durableTaskId, isDurableTaskEngine } from "./lib/durable-task.ts";
-import { constantTimeEqual, mintChannelId, mintTenantApiKey, openSecret, parseChannelTenantId, randomId, sealSecret, sha256Hex, vaultSecret } from "./crypto.ts";
+import { mintChannelId, mintTenantApiKey, openSecret, parseChannelTenantId, randomId, sealSecret, vaultSecret } from "./crypto.ts";
 import { configJsonNeedsSealing, configJsonSealState, headerSealState, needsHeaderSealing, openConfigHeaders, sealConfigHeaders, sealConfigJson } from "./lib/tool-header-seal.ts";
 import { languageInput } from "./lib/language.ts";
 import { COMPAT_TIMER_RETRY_MS, COMPAT_TIMERS_PER_ALARM, compatTimerHandler } from "./lib/compat-timers.ts";
@@ -2290,11 +2290,11 @@ export class TenantDO extends DurableObject<Env> {
   }
 
 
-  private activeApiKeySync(keyHash: string) {
+  private activeApiKeySync(column: "key_hash" | "id", value: string) {
     const row = this.ctx.storage.sql
       .exec<{ id: string; prefix: string; scopes_json: string; last_used_at: number | null }>(
-        `SELECT id, prefix, scopes_json, last_used_at FROM api_keys WHERE key_hash = ?1 LIMIT 1`,
-        keyHash,
+        `SELECT id, prefix, scopes_json, last_used_at FROM api_keys WHERE ${column} = ?1 LIMIT 1`,
+        value,
       )
       .toArray()[0];
     if (!row) return null;
@@ -2315,7 +2315,7 @@ export class TenantDO extends DurableObject<Env> {
     profile: TenantProfile,
     keyHash: string,
   ): { tenantId: string; keyId: string; scopes: string[] } | null {
-    const row = this.activeApiKeySync(keyHash);
+    const row = this.activeApiKeySync("key_hash", keyHash);
     if (!row) return null;
     const now = Date.now();
     const lastTouched = this.lastKeyTouchAt.get(row.id) ?? row.lastUsedAt ?? 0;
@@ -2451,24 +2451,6 @@ export class TenantDO extends DurableObject<Env> {
       }
       return sealed;
     });
-  }
-
-  private async matchesConsoleKey(sealed: string | undefined, tokenHash: string) {
-    return !!sealed && constantTimeEqual(await sha256Hex(await openSecret(sealed, vaultSecret(this.env))), tokenHash);
-  }
-
-  async matchesOwnedConsoleKey(tokenHash: string) {
-    return this.matchesConsoleKey(this.ctx.storage.kv.get<{ sealed: string }>("console_session_key")?.sealed, tokenHash);
-  }
-
-  async isConsoleSessionToken({ tenantId, tokenHash }: { tenantId: string; tokenHash: string }) {
-    this.ensureConsoleAccountTables();
-    const rows = this.ctx.storage.sql.exec<{ sealed_console_key: string }>(
-      "SELECT sealed_console_key FROM console_accounts WHERE tenant_id=? AND sealed_console_key IS NOT NULL", tenantId);
-    for (const row of rows.toArray()) {
-      if (await this.matchesConsoleKey(row.sealed_console_key, tokenHash)) return true;
-    }
-    return getTenantStub(this.env, `__console_session_key__:${tenantId}`).matchesOwnedConsoleKey(tokenHash);
   }
 
   async listApiKeys(): Promise<ApiKeyView[]> {
@@ -2782,52 +2764,39 @@ export class TenantDO extends DurableObject<Env> {
     return !isInternalBilling(profile, isConfiguredFirstPartyTenant(this.env, profile.id));
   }
 
-  private consoleKeyRevision(hash: string) {
-    return this.ctx.storage.kv.get<number>(`console_key_revision:${hash}`) ?? 0;
+  async getBillingControls() {
+    return { monthlyCapControl: monthlyCapControl(this.ctx.storage.sql, this.selfServeCap(this.requireProfile())) };
   }
 
-  async invalidateConsoleKey(hash: string) {
-    this.ctx.storage.kv.put(`console_key_revision:${hash}`, this.consoleKeyRevision(hash) + 1);
-  }
-
-  async getBillingControls(tokenHash?: string) {
-    return { monthlyCapControl: monthlyCapControl(this.ctx.storage.sql, this.selfServeCap(this.requireProfile())),
-      consoleKeyRevision: tokenHash ? this.consoleKeyRevision(tokenHash) : 0 };
-  }
-
-  async getBillingPageWithControls(input: { limit: number; cursor?: string }) {
-    const page = await this.getBillingPage(input);
-    const { monthlyCapControl } = await this.getBillingControls();
-    return { ...page, monthlyCapControl };
-  }
-
-  // V2-L24. Recheck spend and record both the limit and its actor in the same transaction.
-  async applyBillingPatch(body: unknown, actor: BillingActor) {
-    return this.ctx.storage.transactionSync(() => {
-      const profile = this.readProfileOrNull();
-      const key = profile && this.activeApiKeySync(actor.tokenHash);
-      if (!profile || !key) throw new ApiError(401, "unauthorized", "Invalid API key");
-      assertScope({ kind: "tenant", tenantId: profile.id, scopes: key.scopes }, "billing:write");
-      if (!this.selfServeCap(profile)) throw billingError("cap_managed_by_camelrun");
-      if (actor.kind === "console" && actor.consoleKeyRevision !== this.consoleKeyRevision(actor.tokenHash)) {
-        throw billingError("console_required");
-      }
-      const { monthlyCapUsd, confirm } = billingPatch(body);
-      const previous = profile.monthlyCapUsd;
+  // V2-L24. The key, spend and audit are checked or written before the first await.
+  async applyBillingPatch(body: unknown, keyId: string) {
+    const profile = this.readProfileOrNull();
+    const key = profile && this.activeApiKeySync("id", keyId);
+    if (!profile || !key) throw new ApiError(401, "unauthorized", "Invalid API key");
+    assertScope({ kind: "tenant", tenantId: profile.id, scopes: key.scopes }, "billing:write");
+    if (!this.selfServeCap(profile)) throw billingError("cap_managed_by_camelrun");
+    const { monthlyCapUsd, confirm } = billingPatch(body);
+    const previous = profile.monthlyCapUsd;
+    // Setting a finite cap on an unlimited account lowers it.
+    const raise = previous > 0 && monthlyCapUsd > previous;
+    const result = this.ctx.storage.transactionSync(() => {
       if (monthlyCapUsd !== previous) {
-        // Funding treats a nonpositive stored cap as unlimited. Setting a finite cap then lowers it.
-        const raise = previous > 0 && monthlyCapUsd > previous;
-        if (raise && actor.kind !== "console") throw billingError("console_required");
         const now = Date.now();
         const preview = capConfirmation(previous, monthlyCapUsd, raise, this.fundingSpendSync(now), now);
         if (preview && !confirm) return preview;
 
         this.ctx.storage.sql.exec("UPDATE tenant_profile SET monthly_cap_usd=?, limits_updated_at=? WHERE id=1", monthlyCapUsd, now);
         this.recordOpsAuditSync([{ action: "self_serve", field: "monthly_cap_usd", oldValue: previous, newValue: monthlyCapUsd }],
-          actor.kind === "console" ? "console" : `api_key:${key.prefix}`, null);
+          `api_key:${key.prefix}`, null);
       }
       return { monthlyCapUsd, monthlyCapControl: monthlyCapControl(this.ctx.storage.sql, true) };
     });
+    if (raise && !("effect" in result)) {
+      await sendOpsAlert(this.env, "ops.monthly_cap_raised", crypto.randomUUID(), {
+        tenantId: profile.id, fromUsd: previous, toUsd: monthlyCapUsd, keyPrefix: key.prefix,
+      });
+    }
+    return result;
   }
 
   async getUsageDays(days = 30) {
@@ -6104,7 +6073,6 @@ export class TenantDO extends DurableObject<Env> {
       DROP INDEX IF EXISTS idx_console_accounts_email;
       CREATE INDEX IF NOT EXISTS idx_console_accounts_email_lookup
         ON console_accounts(email) WHERE email IS NOT NULL;
-      CREATE INDEX IF NOT EXISTS idx_console_accounts_tenant ON console_accounts(tenant_id);
       CREATE INDEX IF NOT EXISTS idx_console_accounts_normalized_email ON console_accounts(lower(trim(email))) WHERE email IS NOT NULL;
       CREATE TABLE IF NOT EXISTS console_identities (
         identity_key TEXT PRIMARY KEY,
@@ -6480,24 +6448,6 @@ export class TenantDO extends DurableObject<Env> {
     return null;
   }
 
-  // Fence earlier issuer checks in the tenant before publishing a replacement. Lookups arriving
-  // during the change must see the new directory entry before they can authorize the new revision.
-  private replaceConsoleKey<T>(tenantId: string, sealed: string, write: () => T) {
-    return this.ctx.blockConcurrencyWhile(async () => {
-      const previous = this.ctx.storage.sql.exec<{ sealed_console_key: string }>(
-        "SELECT sealed_console_key FROM console_accounts WHERE tenant_id=? AND sealed_console_key <> ?", tenantId, sealed);
-      const tenant = getTenantStub(this.env, tenantId);
-      for (const row of previous.toArray()) {
-        const hash = await sha256Hex(await openSecret(row.sealed_console_key, vaultSecret(this.env)));
-        await tenant.invalidateConsoleKey(hash).catch(error => {
-          // Tenants predating billing PATCH cannot have a cap write in flight.
-          if (!isMissingRpcMethod(error, "invalidateConsoleKey")) throw error;
-        });
-      }
-      return write();
-    });
-  }
-
   async saveConsoleAccount(input: {
     accountId?: string;
     tenantId: string;
@@ -6525,7 +6475,7 @@ export class TenantDO extends DurableObject<Env> {
   }> {
     this.ensureConsoleAccountTables();
     const now = Date.now();
-    const save = () => this.ctx.storage.transactionSync(() => {
+    return this.ctx.storage.transactionSync(() => {
       let existing = input.accountId ? this.readConsoleAccountById(input.accountId) : null;
       if (!existing) {
         existing = this.findConsoleAccountByIdentityKeys(input.rejectPasswordLink ? input.identityKeys.filter(key => !key.startsWith("email:")) : input.identityKeys, input.verifiedEmails);
@@ -6638,8 +6588,6 @@ export class TenantDO extends DurableObject<Env> {
         created: true,
       };
     });
-    return input.replaceConsoleKey && input.sealedConsoleKey
-      ? this.replaceConsoleKey(input.tenantId, input.sealedConsoleKey, save) : save();
   }
 
   async linkConsoleAccountToTenant(input: {
@@ -6656,7 +6604,7 @@ export class TenantDO extends DurableObject<Env> {
     this.ensureConsoleAccountTables();
     const now = Date.now();
     const keys = [...new Set(input.identityKeys.filter(Boolean))];
-    const link = () => this.ctx.storage.transactionSync(() => {
+    return this.ctx.storage.transactionSync(() => {
       const existing = this.ctx.storage.sql
         .exec<{ id: string; email: string | null; login: string | null; name: string | null; sealed_console_key: string | null }>(
           `SELECT id, email, login, name, sealed_console_key FROM console_accounts WHERE tenant_id = ?1 LIMIT 1`,
@@ -6707,7 +6655,6 @@ export class TenantDO extends DurableObject<Env> {
       }
       return { id: accountId, tenantId: input.tenantId, linkedKeys: keys };
     });
-    return input.sealedConsoleKey ? this.replaceConsoleKey(input.tenantId, input.sealedConsoleKey, link) : link();
   }
 
   // ---- 11. Ops Registry & Per-Tenant Ops Snapshot ----

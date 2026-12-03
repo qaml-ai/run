@@ -132,30 +132,18 @@ export function readBillingActivity(
  * its 50 newest entries without nextCursor (unknown), and a cursor is refused, since that object would ignore it and
  * answer page one again.
  */
-export async function readBillingView(env: Env, tenantId: string, input: { limit: number; cursor?: string }, includeControls = false) {
+export async function readBillingView(env: Env, tenantId: string, input: { limit: number; cursor?: string }) {
   validateBillingLimit(input.limit);
   decodeBillingCursor(input.cursor);
   const tenant = getTenantStub(env, tenantId);
-  async function readPage() {
-    if (includeControls) {
-      try {
-        // limit bounds the page to 200 entries, so adding controls cannot push the reply near the RPC size limit.
-        return await tenant.getBillingPageWithControls(input);
-      } catch (error) {
-        if (!isMissingRpcMethod(error, "getBillingPageWithControls")) throw error;
-      }
-    }
-    try {
-      return await tenant.getBillingPage(input);
-    } catch (error) {
-      if (!isMissingRpcMethod(error, "getBillingPage")) throw error;
-    }
+  const page = tenant.getBillingPage(input).catch(async error => {
+    if (!isMissingRpcMethod(error, "getBillingPage")) throw error;
     if (input.cursor !== undefined) {
       throw new ApiError(503, "billing_paging_unavailable", "Paging billing activity isn't available on this account yet. Try again later today.");
     }
     const legacy = await tenant.getBillingSummary();
     return { ...legacy, recent: legacy.recent.slice(0, input.limit) };
-  }
-  const [summary, infra] = await Promise.all([readPage(), tenant.getInfraCredit()]);
+  });
+  const [summary, infra] = await Promise.all([page, tenant.getInfraCredit()]);
   return { ...summary, ...(infra ? { infraCreditUsd: infra.remainingUsd } : {}) };
 }

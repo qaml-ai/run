@@ -822,9 +822,15 @@ app.get("/v2/usage", async (c) => {
 app.get("/v2/billing", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
   assertTenantScope(auth, "billing:read", { disallowOAuth: true });
-  return c.json(await readBillingView(c.env, auth.tenantId, {
+  const page = await readBillingView(c.env, auth.tenantId, {
     limit: parseBillingLimit(c.req.query("limit")), cursor: c.req.query("cursor"),
-  }, true));
+  });
+  try {
+    const { monthlyCapControl } = await getTenantStub(c.env, auth.tenantId).getBillingControls();
+    return c.json({ ...page, monthlyCapControl });
+  } catch {
+    return c.json(page);
+  }
 });
 
 app.patch("/v2/billing", async c => {
