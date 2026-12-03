@@ -144,7 +144,7 @@ So a support trace goes: SDK `request_id` → log line → `run_id` → `GET /v2
 | `skills: [{ type: "custom", skill_id, version }]` | the session agent's `skills`: the slug of that version (`latest`: the skill's newest version when the session is created). A `skill_id` that is not a Skills API skill is a camelRun tenant skill slug or glob (`PUT /v2/skills/:slug`), unpinned |
 | `user.message` | a run with `whileRunning: "queue"`. Text blocks are the prompt; image blocks (`base64`, `url`, `file`) are run attachments (see Images) |
 | Files API (`/v1/files`) | bytes in the media R2 bucket, metadata as a `cma.file` facade document (see Files and session resources) |
-| session `resources` (`type: "file"`) | the file written into the session agent's workspace at `mnt/session/uploads/<mount_path>` |
+| session `resources` (`type: "file"`) | the file written into the session agent's workspace at `mnt/session/uploads/<mount_path>`, plus a session-scoped `cma.file` copy (the resource's `file_id`) |
 | session threads | the primary thread, and in a multiagent session one child thread per agent the coordinator starts (see Multiagent sessions) |
 | `multiagent` (`multiagent_20261001`, `coordinator`) | the `delegate` builtin, restricted to one camelRun definition per roster entry (`delegateRoster`) |
 | `user.interrupt` | `POST /v2/agents/:key/abort` |
@@ -405,7 +405,17 @@ retrieve and delete (`session_resource_deleted`), at most 500 a session. Managed
 `/mnt/session/uploads/<mount_path>` (default `/mnt/session/uploads/<file_id>`); camelRun writes it to the same path
 below `/workspace`, on the session agent's workspace branch, as the agent (a running workspace gets it live). The
 first file adds a sentence to the agent's instructions saying where those paths are. Deleting a resource deletes the
-file from the workspace. `memory_store` resources are attached when the session is created (Memory stores below);
+file from the workspace.
+
+As at Anthropic, mounting makes a copy of the file for the session: the resource's `file_id` is a new file, not the
+upload's id, and its `mount_path` is where the file is in the sandbox, `/mnt/session/uploads/<mount_path>` (a
+`mount_path` of `/nested/source.txt` is returned as `/mnt/session/uploads/nested/source.txt`; no `mount_path`:
+`/mnt/session/uploads/<uploaded file_id>`), not the path the client sent. The copy is listed with the session's files
+(`GET /v1/files?scope_id=<session id>`) next to its outputs, with the upload's `filename`, `mime_type` and
+`size_bytes`, `downloadable: false` (its content is a 400, as for the upload), `expires_at: null` and
+`scope: { id: <session id>, type: "session" }`. It is a snapshot of the mount: deleting the upload leaves it, and it
+can be mounted into another session or used as an image `file` source. Deleting the resource leaves the copy listed
+(Anthropic does not document either way). `memory_store` resources are attached when the session is created (Memory stores below);
 `POST …/resources` with one is a 400, as at Anthropic. `github_repository` resources are a 400, and token rotation
 (`POST …/resources/:id`) is a 400 (only GitHub resources have tokens).
 
@@ -417,7 +427,8 @@ writable directory, for `bash` and for the file tools alike. The same files are 
 
 Files the agent writes under `/mnt/session/outputs/` (subdirectories included) are delivered through the Files API,
 scoped to the session, as at Anthropic: `GET /v1/files?scope_id=<session id>` lists them and
-`GET /v1/files/<id>/content` downloads them. The object is Anthropic's (`type: "file"`, `filename` the base name,
+`GET /v1/files/<id>/content` downloads them. (The list also has the session's copies of its mounted files, which are
+not downloadable; see above.) The object is Anthropic's (`type: "file"`, `filename` the base name,
 `mime_type` from the extension, `size_bytes`, `created_at`, `downloadable: true`, `expires_at: null`,
 `scope: { id: <session id>, type: "session" }`).
 
@@ -691,7 +702,8 @@ re-run. MCP servers whose URL fails the SSRF guard are dropped with a warning.
 container Anthropic's API exposes (`GET /v1/files?scope_id=<session id>`, then `GET /v1/files/<id>/content`), into a
 workspace repo made for the imported session (`POST /v2/repos`, one `POST /v2/repos/:id/write` per file, then the
 agent's `repoId`), at `/workspace/outputs/<name>`. Limits: 8 MiB per file, 100 files per session, 32 MiB per request.
-Files Anthropic marks not downloadable (uploads) are not copied, and a session that already exists is never written
+Files Anthropic marks not downloadable (uploads, and the session's copies of mounted files, which are reported once,
+as the session's resources at their `mount_path`) are not copied, and a session that already exists is never written
 to. A dry run lists the files and downloads nothing.
 
 **The report** (`import-report.ts`) is the same for a dry run and a real run:

@@ -51,7 +51,7 @@ import {
   type NetworkPolicy,
 } from "../../lib/network-policy.ts";
 import { attachImages, checkImage, fetchImageUrl, MAX_IMAGE_BYTES, parseUserContent, type StoredImage } from "./content.ts";
-import { deleteFile, isExpired, loadFile, MAX_FILE_BYTES, NS_FILE, parseExpiresIn, publishSessionOutputs, putFile, readFileBytes, readOutputBytes, validateFilename, type FileDoc } from "./files.ts";
+import { deleteFile, isExpired, loadFile, MAX_FILE_BYTES, NS_FILE, parseExpiresIn, publishSessionOutputs, putFile, putMountedCopy, readFileBytes, readOutputBytes, validateFilename, type FileDoc } from "./files.ts";
 import { CompatError, errorResponse, invalid, newRequestId, notFound, notSupported, toErrorResponse, typeForStatus } from "./errors.ts";
 import { anthropicApiOrigin, importFromAnthropic } from "./importer.ts";
 import { SessionEventCursor, type SessionEventSource } from "./stream.ts";
@@ -1521,12 +1521,6 @@ function parseResourceInput(raw: unknown): ResourceInput {
   return { fileId: r.file_id, mountPath };
 }
 
-/**
- * Mounts a file into the session: Managed Agents puts it at `/mnt/session/uploads/<mount_path>` (default
- * `/mnt/session/uploads/<file_id>`); camelRun writes it to the same path below `/workspace`, on the session agent's
- * workspace branch (as the agent itself, so a running workspace gets it live). The first file adds `mountNote` to
- * the agent's instructions, so the model knows where Managed Agents paths are.
- */
 /** Where a mounted file goes in the session agent's workspace repo. */
 function resourceRepoPath(input: ResourceInput): string {
   const rel = input.mountPath ? input.mountPath.split("/").filter(Boolean).join("/") : input.fileId;
@@ -1544,6 +1538,16 @@ function assertResourcesWritable(workspace: WorkspaceAccess | undefined, inputs:
   }
 }
 
+/**
+ * Mounts a file into the session: Managed Agents puts it at `/mnt/session/uploads/<mount_path>` (default
+ * `/mnt/session/uploads/<file_id>`); camelRun writes it to the same path below `/workspace`, on the session agent's
+ * workspace branch (as the agent itself, so a running workspace gets it live). The first file adds `mountNote` to
+ * the agent's instructions, so the model knows where Managed Agents paths are.
+ *
+ * As at Anthropic, the resource is the session's copy of the file (a new session-scoped file id, listed with the
+ * session's files, `putMountedCopy`), and its `mount_path` is where the file is in the sandbox,
+ * `/mnt/session/uploads/...`, not the path the client sent.
+ */
 async function addFileResource(cma: Cma, doc: SessionDoc, input: ResourceInput): Promise<Json> {
   const { file, bytes } = await readFileBytes(cma.env, cma.tenant, cma.auth.tenantId, input.fileId);
   const repoPath = resourceRepoPath(input);
@@ -1561,12 +1565,13 @@ async function addFileResource(cma: Cma, doc: SessionDoc, input: ResourceInput):
   if (!resources.some((r) => r.resource.type === "file")) {
     await v2(cma, "PUT", `/v2/agents/${encodeURIComponent(doc.camelKey)}`, { instructions: sessionInstructions(doc, mountNote(useCloudflareCamelfsBackend(cma.env)), useCloudflareCamelfsBackend(cma.env)) });
   }
+  const copy = await putMountedCopy(cma.tenant, doc.session.id as string, file, { lineage: repo.lineage, commit: out.commit, path: repoPath });
   const now = new Date().toISOString();
   const resource: Json = {
     id: newId("sesrsc"),
     created_at: now,
-    file_id: file.id,
-    mount_path: input.mountPath ?? `${UPLOADS_DIR}/${String(file.id)}`,
+    file_id: copy.id,
+    mount_path: `/${repoPath}`,
     type: "file",
     updated_at: now,
   };
