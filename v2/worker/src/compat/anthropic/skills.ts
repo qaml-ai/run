@@ -18,9 +18,9 @@
  * `name` and `description`), then as camelRun stores skills (UTF-8 text files, at most 512 KiB and 50 files besides
  * SKILL.md, path segments of letters, digits, `.`, `_` and `-`). Every refusal names its rule.
  */
-import type { Context, Hono } from "hono";
+import { json } from "../../api/support.ts";
+import type { AddCompatRoute, AuthenticatedRoute, CompatRequest as C } from "./routes.ts";
 import { parseSkillFrontmatter, SKILL_MAX_BYTES, SKILL_MAX_FILES, utf8ByteLength, validateSkillFilePath } from "../../skills.ts";
-import type { Env } from "../../types.ts";
 import { isMissingRpcMethod } from "../../tenant-rpc.ts";
 import { CompatError, invalid, notFound, notSupported } from "./errors.ts";
 import type { Json } from "./mapping.ts";
@@ -103,8 +103,8 @@ export interface ParsedUpload {
 }
 
 /** Whether the request asks for the `skills-2025-10-02` beta shapes, which camelRun does not serve. */
-function rejectBetaShapes(c: Context<{ Bindings: Env }>): void {
-  const beta = c.req.header("anthropic-beta") ?? "";
+function rejectBetaShapes(c: C): void {
+  const beta = c.raw.headers.get("anthropic-beta") ?? "";
   if (beta.split(",").some((b) => b.trim() === "skills-2025-10-02")) {
     throw notSupported(
       "the skills-2025-10-02 beta shapes (display_title, latest_version); drop the anthropic-beta header (client.skills, or client.beta.skills from SDK 1.14.0) for the current shapes",
@@ -112,8 +112,8 @@ function rejectBetaShapes(c: Context<{ Bindings: Env }>): void {
   }
 }
 
-async function readForm(c: Context<{ Bindings: Env }>): Promise<FormData> {
-  const req = c.req.raw;
+async function readForm(c: C): Promise<FormData> {
+  const req = c.raw;
   const max = ANTHROPIC_SKILL_MAX_BYTES + MULTIPART_OVERHEAD_BYTES;
   const tooLarge = () => new CompatError(413, "request_too_large", `Skill upload exceeds ${ANTHROPIC_SKILL_MAX_BYTES} bytes`);
   const declared = Number(req.headers.get("content-length"));
@@ -169,7 +169,7 @@ function checkName(name: string, where: string): void {
  * Parses and validates an upload: Anthropic's rules first (layout, SKILL.md frontmatter, `display_name`, 30 MB), then
  * what a camelRun skill can hold.
  */
-export async function parseSkillUpload(c: Context<{ Bindings: Env }>, opts: { allowDisplayName: boolean }): Promise<ParsedUpload> {
+export async function parseSkillUpload(c: C, opts: { allowDisplayName: boolean }): Promise<ParsedUpload> {
   const form = await readForm(c);
   const parts: Array<{ path: string; file: File }> = [];
   let displayName: string | null = null;
@@ -351,11 +351,8 @@ export async function resolveSkillRefs(
 
 // ---- Routes ----
 
-type C = Context<{ Bindings: Env }>;
-type Route<X> = (scope: string | readonly string[], handler: (c: C, x: X) => Promise<Response>) => (c: C) => Promise<Response>;
-
 function limitOf(c: C): number {
-  const raw = c.req.query("limit");
+  const raw = c.query("limit");
   if (raw === undefined) return 20;
   const n = Number(raw);
   if (!Number.isInteger(n) || n < 1 || n > 1000) throw invalid("limit must be 1..1000");
@@ -363,7 +360,7 @@ function limitOf(c: C): number {
 }
 
 function pageOf(c: C): string | undefined {
-  const page = c.req.query("page");
+  const page = c.query("page");
   if (!page) return undefined;
   if (page.length > 300) throw invalid("Invalid page cursor");
   return page;
@@ -374,17 +371,17 @@ function pageOf(c: C): string | undefined {
  * reads take `read`.
  */
 export function mountSkillRoutes<X>(
-  app: Hono<{ Bindings: Env }>,
-  opts: { route: Route<X>; read: string; write: string; deps: (x: X) => SkillDeps },
+  add: AddCompatRoute,
+  opts: { route: AuthenticatedRoute<X>; read: string; write: string; deps: (x: X) => SkillDeps },
 ): void {
   const { route, read, write } = opts;
   const deps = (c: C, x: X) => {
     rejectBetaShapes(c);
     return opts.deps(x);
   };
-  const id = (c: C) => c.req.param("id") ?? "";
+  const id = (c: C) => c.params.id ?? "";
 
-  app.post("/v1/skills", route(write, async (c, x) => {
+  add("POST", "/v1/skills", route(write, async (c, x) => {
     const d = deps(c, x);
     const upload = await parseSkillUpload(c, { allowDisplayName: true });
     const now = new Date().toISOString();
@@ -400,18 +397,18 @@ export function mountSkillRoutes<X>(
       updated_at: now,
     };
     await d.tenant.compatPut(NS_SKILL, skillId, { skill, name: upload.name } satisfies SkillDoc);
-    return c.json(skill);
+    return json(skill);
   }));
-  app.get("/v1/skills", route(read, async (c, x) => {
+  add("GET", "/v1/skills", route(read, async (c, x) => {
     const d = deps(c, x);
-    const source = c.req.query("source");
+    const source = c.query("source");
     if (source === "anthropic") throw notSupported("Anthropic prebuilt skills (source=anthropic); camelRun lists custom skills only");
     if (source !== undefined && source !== "" && source !== "custom") throw invalid(`source: unknown value '${source.slice(0, 64)}' (expected 'custom' or 'anthropic')`);
     const page = await d.tenant.compatList(NS_SKILL, { limit: limitOf(c), after: pageOf(c), order: "desc" });
-    return c.json({ data: page.docs.map((s) => s.skill), next_page: page.next });
+    return json({ data: page.docs.map((s) => s.skill), next_page: page.next });
   }));
-  app.get("/v1/skills/:id", route(read, async (c, x) => c.json((await loadSkill(deps(c, x), id(c))).skill)));
-  app.delete("/v1/skills/:id", route(write, async (c, x) => {
+  add("GET", "/v1/skills/:id", route(read, async (c, x) => json((await loadSkill(deps(c, x), id(c))).skill)));
+  add("DELETE", "/v1/skills/:id", route(write, async (c, x) => {
     const d = deps(c, x);
     const skill = await loadSkill(d, id(c));
     const skillId = String(skill.skill.id);
@@ -422,10 +419,10 @@ export function mountSkillRoutes<X>(
       if (batch.length < 100) break;
     }
     await d.tenant.compatDelete(NS_SKILL, skillId);
-    return c.json({ id: skillId, type: "skill_deleted" });
+    return json({ id: skillId, type: "skill_deleted" });
   }));
 
-  app.post("/v1/skills/:id/versions", route(write, async (c, x) => {
+  add("POST", "/v1/skills/:id/versions", route(write, async (c, x) => {
     const d = deps(c, x);
     const skill = await loadSkill(d, id(c));
     const upload = await parseSkillUpload(c, { allowDisplayName: false });
@@ -436,25 +433,25 @@ export function mountSkillRoutes<X>(
     const version = await putVersion(d, String(skill.skill.id), upload, now);
     skill.skill = { ...skill.skill, latest_version_id: version.version.id, updated_at: now };
     await d.tenant.compatPut(NS_SKILL, String(skill.skill.id), skill);
-    return c.json(version.version);
+    return json(version.version);
   }));
-  app.get("/v1/skills/:id/versions", route(read, async (c, x) => {
+  add("GET", "/v1/skills/:id/versions", route(read, async (c, x) => {
     const d = deps(c, x);
     const skill = await loadSkill(d, id(c));
     // Newest first, as the non-beta API lists them.
     const page = await d.tenant.compatList(NS_SKILL_VERSION, { parent: String(skill.skill.id), limit: limitOf(c), after: pageOf(c), order: "desc" });
-    return c.json({ data: page.docs.map((v) => v.version), next_page: page.next });
+    return json({ data: page.docs.map((v) => v.version), next_page: page.next });
   }));
-  app.get("/v1/skills/:id/versions/:version", route(read, async (c, x) => {
+  add("GET", "/v1/skills/:id/versions/:version", route(read, async (c, x) => {
     const d = deps(c, x);
     const skill = await loadSkill(d, id(c));
     // `latest` resolves to the newest version, as at Anthropic.
-    return c.json((await loadVersion(d, skill, c.req.param("version") ?? "")).version);
+    return json((await loadVersion(d, skill, c.params.version ?? "")).version);
   }));
-  app.delete("/v1/skills/:id/versions/:version", route(write, async (c, x) => {
+  add("DELETE", "/v1/skills/:id/versions/:version", route(write, async (c, x) => {
     const d = deps(c, x);
     const skill = await loadSkill(d, id(c));
-    const raw = c.req.param("version") ?? "";
+    const raw = c.params.version ?? "";
     if (raw === "latest") throw notFound("Skill version", raw);
     const version = await loadVersion(d, skill, raw);
     // The minimum count, the delete and moving `latest` are one TenantDO transaction: two concurrent deletes of a
@@ -494,13 +491,13 @@ export function mountSkillRoutes<X>(
         );
       }
     }
-    return c.json({ id: version.version.id, type: "skill_version_deleted" });
+    return json({ id: version.version.id, type: "skill_version_deleted" });
   }));
-  app.get("/v1/skills/:id/versions/:version/content", route(read, async (c, x) => {
+  add("GET", "/v1/skills/:id/versions/:version/content", route(read, async (c, x) => {
     deps(c, x);
     throw notSupported("downloading a skill version (camelRun keeps the files as a /v2/skills skill: GET /v2/skills/<slug>)");
   }));
-  app.all("/v1/skills/*", route(read, async () => {
+  add("*", "/v1/skills/*", route(read, async () => {
     throw notSupported("this Skills API route");
   }));
 }

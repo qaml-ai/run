@@ -19,10 +19,17 @@
  *
  * Nothing is written to Anthropic. Secrets cannot be exported: vault credentials are listed as needing re-entry.
  */
+import * as Cause from "effect/Cause";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
+import { FetchHttpClient, HttpClientRequest } from "effect/http";
+import { EgressHttpClient } from "../../effect/egress.ts";
 import type { StoredMessage } from "../../types.ts";
-import { readResponseBytesBounded, withDeadline } from "../../lib/egress.ts";
+import { boundResponseBody } from "../../lib/egress.ts";
 import { fetchWithoutRedirects } from "../../lib/no-redirect.ts";
-import { CompatError, invalid } from "./errors.ts";
+import { CompatError, compatFailureCause, compatIO, compatSync, invalid, runCompat, toCompatFailure, type CompatFailure } from "./errors.ts";
 import { DOCS, fileNextStep, ReportBuilder, type ImportReport, type ReportItem, type ToolDifference } from "./import-report.ts";
 import { normalizeMcpServers, normalizeSkills, normalizeTools, sessionAgentSnapshot, normalizeWebToolOptions, TOOLSET_TYPE, WEB_TOOL_OPTIONS, type Json } from "./mapping.ts";
 import { importMultiagent } from "./multiagent.ts";
@@ -41,6 +48,10 @@ const MAX_PAGES = 200;
 const PAGE_BYTES = 16 * 1024 * 1024;
 const PAGE_MS = 30_000;
 const KEY_RE = /^sk-ant-[A-Za-z0-9_-]{8,250}$/;
+const isKey = Schema.is(Schema.String.check(Schema.isPattern(KEY_RE)));
+const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+const decodeBody = (bytes: Uint8Array | null): Json | null =>
+  bytes ? Option.getOrNull(decodeJson(new TextDecoder().decode(bytes))) as Json | null : null;
 /** copy_files limits: one file, every file of one import request, and files per session. */
 export const MAX_COPY_FILE_BYTES = 8 * 1024 * 1024;
 export const MAX_COPY_TOTAL_BYTES = 32 * 1024 * 1024;
@@ -99,21 +110,21 @@ export function scrubber(apiKey: string): (text: string) => string {
 /** The most one collection (an account's sessions, or one session's events) may total, so an import fits in memory. */
 const MAX_COLLECTION_BYTES = 32 * 1024 * 1024;
 
-type Get = (path: string) => Promise<{ body: Json; bytes: number }>;
+type Get = (path: string) => Effect.Effect<{ body: Json; bytes: number }, CompatError>;
 /** One object by id: `null` when Anthropic answers 404. */
-type GetOne = (path: string) => Promise<Json | null>;
+type GetOne = (path: string) => Effect.Effect<Json | null, CompatError>;
 
 /** Lists every page of a Managed Agents collection (`{ data, next_page }`, cursor in `page`). */
-async function listAll(get: Get, path: string): Promise<Json[]> {
+const listAll = Effect.fn("AnthropicImport.listAll")(function*(get: Get, path: string) {
   const out: Json[] = [];
   let page: string | null = null;
   let total = 0;
   for (let i = 0; i < MAX_PAGES; i++) {
     const sep = path.includes("?") ? "&" : "?";
-    const { body, bytes } = await get(page ? `${path}${sep}page=${encodeURIComponent(page)}` : path);
+    const { body, bytes } = yield* get(page ? `${path}${sep}page=${encodeURIComponent(page)}` : path);
     total += bytes;
     if (total > MAX_COLLECTION_BYTES) {
-      throw new CompatError(413, "request_too_large", `Anthropic ${path.split("?")[0]} is larger than ${MAX_COLLECTION_BYTES} bytes; import it in parts with session_ids`);
+      return yield* new CompatError(413, "request_too_large", `Anthropic ${path.split("?")[0]} is larger than ${MAX_COLLECTION_BYTES} bytes; import it in parts with session_ids`);
     }
     for (const item of Array.isArray(body.data) ? (body.data as Json[]) : []) {
       if (item && typeof item === "object") out.push(item);
@@ -122,7 +133,7 @@ async function listAll(get: Get, path: string): Promise<Json[]> {
     if (!page) break;
   }
   return out;
-}
+});
 
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
 
@@ -434,7 +445,7 @@ export function parseImportRequest(body: Json): {
     throw invalid(`base_url is not accepted: the importer only calls ${ANTHROPIC_API_ORIGIN}`);
   }
   const apiKey = body.anthropic_api_key;
-  if (typeof apiKey !== "string" || !KEY_RE.test(apiKey)) {
+  if (!isKey(apiKey)) {
     // The message never repeats what was sent.
     throw invalid("anthropic_api_key must be an Anthropic API key (sk-ant-…)");
   }
@@ -509,65 +520,108 @@ const modelOf = (agent: Json): string => {
   return typeof (m as Json | undefined)?.id === "string" ? ((m as Json).id as string) : "";
 };
 
-export async function importFromAnthropic(body: Json, sink: ImportSink, opts: ImportOptions): Promise<ImportReport> {
-  const { apiKey, dryRun, includeArchived, onlySessions, copyFiles } = parseImportRequest(body);
+// Retain the file read error for the import report after egress normalizes it.
+function observeFileRead(response: Response, onError: (cause: unknown) => void): Response {
+  if (!response.body) return response;
+  const reader = response.body.getReader();
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { value, done } = await reader.read();
+        if (done) controller.close();
+        else controller.enqueue(value);
+      } catch (cause) {
+        onError(cause);
+        controller.error(cause);
+      }
+    },
+    cancel: (reason) => reader.cancel(reason),
+  }, { highWaterMark: 0 });
+  return new Response(body, { status: response.status, headers: response.headers });
+}
+
+function recoverImportStep(
+  work: Effect.Effect<void, CompatFailure>,
+  onError: (error: unknown) => void,
+): Effect.Effect<void, CompatFailure> {
+  return Effect.catchCause(work, (cause) => Cause.hasInterruptsOnly(cause)
+    ? Effect.failCause(cause)
+    : Effect.sync(() => onError(compatFailureCause(Cause.squash(cause)))));
+}
+
+export const importFromAnthropicEffect = Effect.fn("AnthropicImport.run")(function*(body: Json, sink: ImportSink, opts: ImportOptions) {
+  const { apiKey, dryRun, includeArchived, onlySessions, copyFiles } = yield* compatSync(() => parseImportRequest(body));
   const scrub = scrubber(apiKey);
   const origin = opts.origin ?? ANTHROPIC_API_ORIGIN;
-  const fetchImpl: Fetch = opts.fetchImpl ?? ((input, init) => fetch(input, init));
+  const fetchImpl: Fetch = opts.fetchImpl ?? (yield* FetchHttpClient.Fetch);
+  const egress = yield* EgressHttpClient;
   const headers = { "x-api-key": apiKey, "anthropic-version": "2023-06-01", "anthropic-beta": BETA };
   const errText = (err: unknown) => scrub(err instanceof Error ? err.message : String(err)).slice(0, 300);
 
   const memoryHeaders = { ...headers, "anthropic-beta": MEMORY_BETA };
-  const send = async (path: string, h: Record<string, string> = headers): Promise<Response> => {
-    try {
-      return await fetchWithoutRedirects(fetchImpl, `${origin}${path}`, { headers: h, signal: withDeadline(PAGE_MS) });
-    } catch (err) {
+  const send = Effect.fn("AnthropicImport.send")(function*(path: string, h = headers, maxFileBytes?: number) {
+    const observed: { status?: number; fetchError?: unknown; bodyError?: unknown } = {};
+    const guardedFetch: typeof fetch = async (input, init) => {
+      let response: Response;
+      try {
+        response = await fetchWithoutRedirects(fetchImpl, input instanceof URL ? input.toString() : input, init);
+      } catch (err) {
+        observed.fetchError = err;
+        throw err;
+      }
+      observed.status = response.status;
+      if (maxFileBytes === undefined) return response;
+      if (!response.ok) return boundResponseBody(response, 64 * 1024);
+      return observeFileRead(response, (err) => { observed.bodyError = err; });
+    };
+    const result = yield* egress.fetchWithPolicy(HttpClientRequest.get(`${origin}${path}`, { headers: h }), {
+      attemptTimeoutMs: PAGE_MS,
+      totalTimeoutMs: PAGE_MS,
+      maxResponseBytes: maxFileBytes ?? PAGE_BYTES,
+    }).pipe(Effect.provideService(FetchHttpClient.Fetch, guardedFetch), Effect.withTracerEnabled(false), Effect.result);
+    if (observed.status === undefined) {
+      const err = "fetchError" in observed ? observed.fetchError : Result.isFailure(result) ? result.failure : undefined;
       const cause = (err as { cause?: unknown })?.cause;
       const why = cause instanceof Error ? cause.message : err instanceof Error ? err.message : "request failed";
-      throw new CompatError(502, "api_error", scrub(`Anthropic ${path.split("?")[0]}: ${why}`).slice(0, 300));
+      return yield* new CompatError(502, "api_error", scrub(`Anthropic ${path.split("?")[0]}: ${why}`).slice(0, 300));
     }
-  };
-  const request = async (path: string, allowMissing: boolean, h: Record<string, string> = headers): Promise<{ body: Json; bytes: number } | null> => {
-    const res = await send(path, h);
-    let parsed: Json | null = null;
-    let bytes = 0;
-    try {
-      const raw = await readResponseBytesBounded(res, PAGE_BYTES);
-      bytes = raw.byteLength;
-      parsed = JSON.parse(new TextDecoder().decode(raw)) as Json;
-    } catch {
-      parsed = null;
-    }
+    return {
+      status: observed.status,
+      bytes: Result.isSuccess(result) ? result.success.bytes : null,
+      bodyError: Result.isFailure(result) && !("bodyError" in observed) ? result.failure : observed.bodyError,
+    };
+  });
+  const request = Effect.fn("AnthropicImport.request")(function*(path: string, allowMissing: boolean, h = headers) {
+    const res = yield* send(path, h);
+    const parsed = decodeBody(res.bytes);
     if (res.status === 404 && allowMissing) return null;
-    if (!res.ok) {
+    if (res.status < 200 || res.status >= 300) {
       const raw = ((parsed?.error as Json | undefined)?.message as string | undefined) ?? `HTTP ${res.status}`;
       const msg = scrub(`Anthropic ${path.split("?")[0]}: ${String(raw)}`).slice(0, 300);
-      if (res.status === 401 || res.status === 403) throw new CompatError(400, "invalid_request_error", msg);
-      throw new CompatError(502, "api_error", msg);
+      if (res.status === 401 || res.status === 403) return yield* invalid(msg);
+      return yield* new CompatError(502, "api_error", msg);
     }
-    if (!parsed || typeof parsed !== "object") {
-      throw new CompatError(502, "api_error", `Anthropic ${path.split("?")[0]}: response was not JSON or larger than ${PAGE_BYTES} bytes`);
+    if (!res.bytes || !parsed || typeof parsed !== "object") {
+      return yield* new CompatError(502, "api_error", `Anthropic ${path.split("?")[0]}: response was not JSON or larger than ${PAGE_BYTES} bytes`);
     }
-    return { body: parsed, bytes };
-  };
-  const get: Get = async (path) => (await request(path, false))!;
-  const getOne: GetOne = async (path) => (await request(path, true))?.body ?? null;
-  const memGet: Get = async (path) => (await request(path, false, memoryHeaders))!;
-  const memGetOne: GetOne = async (path) => (await request(path, true, memoryHeaders))?.body ?? null;
+    return { body: parsed, bytes: res.bytes.byteLength };
+  });
+  const get: Get = (path) => request(path, false).pipe(Effect.map((result) => result!));
+  const getOne: GetOne = (path) => request(path, true).pipe(Effect.map((result) => result?.body ?? null));
+  const memGet: Get = (path) => request(path, false, memoryHeaders).pipe(Effect.map((result) => result!));
+  const memGetOne: GetOne = (path) => request(path, true, memoryHeaders).pipe(Effect.map((result) => result?.body ?? null));
   /** One file's content, at most `max` bytes. */
-  const download = async (fileId: string, max: number): Promise<Uint8Array> => {
+  const download = Effect.fn("AnthropicImport.download")(function*(fileId: string, max: number) {
     const path = `/v1/files/${encodeURIComponent(fileId)}/content`;
-    const res = await send(path);
-    if (!res.ok) {
-      let detail = `HTTP ${res.status}`;
-      try {
-        const parsed = JSON.parse(new TextDecoder().decode(await readResponseBytesBounded(res, 64 * 1024))) as Json;
-        detail = String(((parsed.error as Json | undefined)?.message as string | undefined) ?? detail);
-      } catch {}
-      throw new Error(scrub(`Anthropic ${path}: ${detail}`).slice(0, 300));
+    const res = yield* send(path, headers, max);
+    if (res.status < 200 || res.status >= 300) {
+      const parsed = decodeBody(res.bytes);
+      const detail = (parsed?.error as Json | undefined)?.message ?? `HTTP ${res.status}`;
+      return yield* new CompatError(502, "api_error", scrub(`Anthropic ${path}: ${String(detail)}`).slice(0, 300));
     }
-    return await readResponseBytesBounded(res, max);
-  };
+    if (!res.bytes) return yield* toCompatFailure(res.bodyError);
+    return res.bytes;
+  });
 
   const rb = new ReportBuilder();
   const legacy: Pick<ImportReport, "agents" | "environments" | "sessions" | "needs_reentry" | "warnings"> = {
@@ -584,15 +638,14 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
   const live = (o: Json) => includeArchived || !o.archived_at;
 
   /** What a model id runs as here; never another model in its place. */
-  const noteModel = async (modelId: string, usedBy: string): Promise<void> => {
+  const noteModel = Effect.fn("AnthropicImport.noteModel")(function*(modelId: string, usedBy: string) {
     if (rb.hasModel(modelId)) return rb.model(modelId, null, usedBy);
     if (!modelId) {
       return rb.model(modelId, { camelrun_model: null, status: "needs_action", reason: "the agent has no model id", next_step: "Set the agent's model", docs: DOCS.models }, usedBy);
     }
-    let ref: string;
-    try {
-      ref = await opts.mapModel(modelId);
-    } catch (err) {
+    const mapped = yield* compatIO(() => opts.mapModel(modelId)).pipe(Effect.result);
+    if (Result.isFailure(mapped)) {
+      const err = compatFailureCause(mapped.failure);
       const replacement = (err as { code?: unknown; replacement?: unknown }).code === "model_retired"
         ? (err as { replacement?: unknown }).replacement
         : undefined;
@@ -606,6 +659,7 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
         docs: DOCS.models,
       }, usedBy);
     }
+    const ref = mapped.success;
     if (ref === modelId) {
       return rb.model(modelId, { camelrun_model: ref, status: "imported", reason: "a camelRun model id, used as named" }, usedBy);
     }
@@ -622,13 +676,13 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
       }, usedBy);
     }
     return rb.model(modelId, { camelrun_model: ref, status: "imported_with_changes", reason: `runs as ${ref}, not ${modelId}`, docs: DOCS.models }, usedBy);
-  };
+  });
 
   // 1. Sessions first: with session_ids they decide which agents and environments come along.
   const sessions: Json[] = [];
   if (onlySessions) {
     for (const id of onlySessions) {
-      const session = await getOne(`/v1/sessions/${encodeURIComponent(id)}`);
+      const session = yield* getOne(`/v1/sessions/${encodeURIComponent(id)}`);
       if (!session || safeId(session.id) !== id) {
         legacy.sessions.failed.push({ id, error: "not found at Anthropic" });
         rb.item({ kind: "session", id, status: "needs_action", reason: "not found at Anthropic", next_step: "Check the session id (and that the Anthropic key belongs to its workspace)" });
@@ -636,7 +690,7 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
     }
   } else {
     const seen = new Set<string>();
-    for (const session of await listAll(get, `/v1/sessions?limit=100${archived}`)) {
+    for (const session of yield* listAll(get, `/v1/sessions?limit=100${archived}`)) {
       const id = safeId(session.id);
       if (!id || seen.has(id) || !live(session)) continue;
       seen.add(id);
@@ -653,7 +707,7 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
       if (id) wanted.add(id);
     }
     for (const id of wanted) {
-      const agent = await getOne(`/v1/agents/${encodeURIComponent(id)}`);
+      const agent = yield* getOne(`/v1/agents/${encodeURIComponent(id)}`);
       if (agent && safeId(agent.id) === id) agents.push(agent);
       else {
         legacy.warnings.push(`agent ${id}: not found at Anthropic; its sessions keep their own copy of its config`);
@@ -662,7 +716,7 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
     }
   } else {
     const seen = new Set<string>();
-    for (const agent of await listAll(get, `/v1/agents?limit=100${archived}`)) {
+    for (const agent of yield* listAll(get, `/v1/agents?limit=100${archived}`)) {
       const id = safeId(agent.id);
       if (!id) {
         legacy.warnings.push("an agent with an invalid id was skipped");
@@ -676,17 +730,17 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
   }
   for (const agent of agents) {
     const id = agent.id as string;
-    if (await sink.exists("agent", id)) {
+    if (yield* compatIO(() => sink.exists("agent", id))) {
       legacy.agents.skipped.push(id);
       rb.item({ kind: "agent", id, status: "skipped", reason: "already in camelRun (imported earlier); left as it is" });
       continue;
     }
-    const versions = (await listAll(get, `/v1/agents/${encodeURIComponent(id)}/versions?limit=100`))
+    const versions = (yield* listAll(get, `/v1/agents/${encodeURIComponent(id)}/versions?limit=100`))
       .map((v) => sanitizeAgent({ ...v, id }, opts.assertMcpUrl))
       .sort((a, b) => (a.agent.version as number) - (b.agent.version as number));
     const latest = sanitizeAgent(agent, opts.assertMcpUrl);
     const all = versions.length > 0 ? versions : [latest];
-    if (!dryRun) await sink.putAgentVersions(latest.agent, all.map((v) => v.agent));
+    if (!dryRun) yield* compatIO(() => sink.putAgentVersions(latest.agent, all.map((v) => v.agent)));
     legacy.agents.imported.push(id);
     rb.item({
       kind: "agent",
@@ -698,7 +752,7 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
     for (const v of all) {
       const subject = `${id}@${String(v.agent.version)}`;
       rb.toolsFor(subject, () => toolDifferences(subject, v.agent, v.drops));
-      await noteModel(modelOf(v.agent), subject);
+      yield* noteModel(modelOf(v.agent), subject);
       rb.item({ kind: "agent_version", id: subject, agent_id: id, status: "imported", reason: `version ${String(v.agent.version)}`, changes: v.drops.map((d) => d.detail) });
     }
   }
@@ -708,9 +762,9 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
   /** Environment ids already asked for one by one: each is fetched (or found missing) once per import. */
   const lookedUp = new Set<string>();
   /** One environment by id, or null (with a warning and a report item) when Anthropic does not have it. */
-  const fetchEnvironment = async (id: string): Promise<Json | null> => {
+  const fetchEnvironment = Effect.fn("AnthropicImport.fetchEnvironment")(function*(id: string) {
     lookedUp.add(id);
-    const env = await getOne(`/v1/environments/${encodeURIComponent(id)}`);
+    const env = yield* getOne(`/v1/environments/${encodeURIComponent(id)}`);
     if (env && safeId(env.id) === id) return env;
     legacy.warnings.push(`environment ${id}: not found at Anthropic`);
     rb.item({
@@ -720,7 +774,7 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
       reason: "not found at Anthropic; sessions that name it are imported without it and take no new messages until it is imported",
     });
     return null;
-  };
+  });
   if (onlySessions) {
     const wanted = new Set<string>();
     for (const session of sessions) {
@@ -728,21 +782,21 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
       if (id) wanted.add(id);
     }
     for (const id of wanted) {
-      const env = await fetchEnvironment(id);
+      const env = yield* fetchEnvironment(id);
       if (env) environments.push(env);
     }
   } else {
     const seen = new Set<string>();
-    for (const env of await listAll(get, `/v1/environments?limit=100${archived}`)) {
+    for (const env of yield* listAll(get, `/v1/environments?limit=100${archived}`)) {
       const id = safeId(env.id);
       if (!id || seen.has(id) || !live(env)) continue;
       seen.add(id);
       environments.push(env);
     }
   }
-  const importEnvironment = async (env: Json): Promise<void> => {
+  const importEnvironment = Effect.fn("AnthropicImport.importEnvironment")(function*(env: Json) {
     const id = env.id as string;
-    if (await sink.exists("environment", id)) {
+    if (yield* compatIO(() => sink.exists("environment", id))) {
       legacy.environments.skipped.push(id);
       rb.item({ kind: "environment", id, status: "skipped", reason: "already in camelRun (imported earlier); left as it is" });
       return;
@@ -771,7 +825,7 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
     }
     const packages = (config.packages ?? {}) as Json;
     const named = ["apt", "cargo", "gem", "go", "npm", "pip"].filter((k) => Array.isArray(packages[k]) && (packages[k] as unknown[]).length > 0);
-    if (!dryRun) await sink.createEnvironment({ ...env, id });
+    if (!dryRun) yield* compatIO(() => sink.createEnvironment({ ...env, id }));
     legacy.environments.imported.push(id);
     if (named.length > 0) {
       const list = named.map((k) => `${k} (${(packages[k] as unknown[]).slice(0, 10).map(String).join(", ")})`).join("; ");
@@ -804,13 +858,13 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
     } else {
       rb.item({ kind: "environment", id, status: "imported", reason: "imported", changes });
     }
-  };
-  for (const env of environments) await importEnvironment(env);
+  });
+  for (const env of environments) yield* importEnvironment(env);
 
   // Vaults are account-wide: listed for a whole-account import. With session_ids, each session's vault_ids are named.
   if (!onlySessions) {
-    try {
-      for (const vault of await listAll(get, `/v1/vaults?limit=100`)) {
+    yield* recoverImportStep(Effect.gen(function*() {
+      for (const vault of yield* listAll(get, `/v1/vaults?limit=100`)) {
         const id = safeId(vault.id);
         if (!id) continue;
         const name = String(vault.display_name ?? vault.name ?? id).slice(0, 128);
@@ -826,7 +880,7 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
           docs: DOCS.secrets,
         });
       }
-    } catch (err) {
+    }), (err) => {
       legacy.warnings.push(`vaults could not be listed (${(err as Error).message})`);
       rb.item({
         kind: "vault",
@@ -836,14 +890,14 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
         next_step: "List your vaults in the Anthropic console and re-enter each secret in camelRun",
         docs: DOCS.secrets,
       });
-    }
+    });
   }
 
   // Memory stores: every store (with session_ids, the stores those sessions attach), each with its current memories.
   const copiedStores = new Set<string>();
   {
     const stores: Json[] = [];
-    try {
+    yield* recoverImportStep(Effect.gen(function*() {
       if (onlySessions) {
         const wanted = new Set<string>();
         for (const session of sessions) {
@@ -853,20 +907,20 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
           }
         }
         for (const id of wanted) {
-          const store = await memGetOne(`/v1/memory_stores/${encodeURIComponent(id)}`);
+          const store = yield* memGetOne(`/v1/memory_stores/${encodeURIComponent(id)}`);
           if (store && safeId(store.id) === id) stores.push(store);
           else rb.item({ kind: "memory_store", id, status: "skipped", reason: "not found at Anthropic; sessions that attached it are imported without it" });
         }
       } else {
         const seen = new Set<string>();
-        for (const store of await listAll(memGet, `/v1/memory_stores?limit=100${archived}`)) {
+        for (const store of yield* listAll(memGet, `/v1/memory_stores?limit=100${archived}`)) {
           const id = safeId(store.id);
           if (!id || seen.has(id) || !live(store)) continue;
           seen.add(id);
           stores.push(store);
         }
       }
-    } catch (err) {
+    }), (err) => {
       legacy.warnings.push(`memory stores could not be listed (${errText(err)})`);
       rb.item({
         kind: "memory_store",
@@ -876,17 +930,17 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
         next_step: "Fix the cause and import again, or copy memories with POST /v1/memory_stores/:id/memories",
         docs: DOCS.memory,
       });
-    }
+    });
     let budget = MAX_COPY_MEMORY_BYTES;
     for (const store of stores) {
       const id = store.id as string;
-      if (await sink.exists("memory_store", id)) {
+      if (yield* compatIO(() => sink.exists("memory_store", id))) {
         copiedStores.add(id);
         rb.item({ kind: "memory_store", id, status: "skipped", reason: "already in camelRun (imported earlier); left as it is" });
         continue;
       }
-      try {
-        const listed = await listAll(memGet, `/v1/memory_stores/${encodeURIComponent(id)}/memories?view=full&limit=20`);
+      yield* recoverImportStep(Effect.gen(function*() {
+        const listed = yield* listAll(memGet, `/v1/memory_stores/${encodeURIComponent(id)}/memories?view=full&limit=20`);
         const copy: Array<{ path: string; content: string; created_at?: unknown }> = [];
         const left: string[] = [];
         for (const m of listed) {
@@ -908,7 +962,7 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
           budget -= bytes;
           copy.push({ path, content: m.content, created_at: m.created_at });
         }
-        if (!dryRun) await sink.putMemoryStore({ ...store, id }, copy);
+        if (!dryRun) yield* compatIO(() => sink.putMemoryStore({ ...store, id }, copy));
         copiedStores.add(id);
         rb.item({
           kind: "memory_store",
@@ -918,7 +972,7 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
           changes: left.map((l) => `not copied: ${l}`),
           ...(left.length > 0 ? { next_step: `Copy the memories left out with POST /v1/memory_stores/${id}/memories`, docs: DOCS.memory } : {}),
         });
-      } catch (err) {
+      }), (err) => {
         legacy.warnings.push(`memory store ${id}: ${errText(err)}`);
         rb.item({
           kind: "memory_store",
@@ -928,7 +982,7 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
           next_step: `Fix the cause and import again, or recreate it with POST /v1/memory_stores and copy its memories`,
           docs: DOCS.memory,
         });
-      }
+      });
     }
   }
 
@@ -1015,13 +1069,13 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
    * The session's container files Anthropic lets us see: what its Files API lists for the session (outputs the agent
    * wrote to /mnt/session/outputs/, copied when `copy_files` allows), and paths its transcript shows the agent writing.
    */
-  const sessionFiles = async (session: Json, id: string, events: Json[] | null, existed: boolean) => {
+  const sessionFiles = Effect.fn("AnthropicImport.sessionFiles")(function*(session: Json, id: string, events: Json[] | null, existed: boolean) {
     const items: ReportItem[] = [];
     const toCopy: Array<{ item: ReportItem; fileId: string; path: string }> = [];
     let listed: Json[] = [];
-    try {
-      listed = await listAll(get, `/v1/files?scope_id=${encodeURIComponent(id)}&limit=1000`);
-    } catch (err) {
+    yield* recoverImportStep(Effect.gen(function*() {
+      listed = yield* listAll(get, `/v1/files?scope_id=${encodeURIComponent(id)}&limit=1000`);
+    }), (err) => {
       items.push({
         kind: "file",
         id: `${id}:outputs`,
@@ -1033,7 +1087,7 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
         next_step: fileNextStep(id, `${OUTPUTS_DIR}<file>`),
         docs: DOCS.workspaceFiles,
       });
-    }
+    });
     // The session's copies of its mounted files: a resource's `file_id` is the copy's id (listed, not downloadable).
     const mounted = new Set<string>();
     const mountedIds = new Set<string>();
@@ -1108,22 +1162,22 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
       });
     }
     return { items, toCopy };
-  };
+  });
 
   for (const session of sessions) {
     const id = session.id as string;
     const snapshot = sanitizeAgent((session.agent as Json) ?? {}, opts.assertMcpUrl);
     const subject = `${String(snapshot.agent.id)}@${String(snapshot.agent.version)}`;
     rb.toolsFor(subject, () => toolDifferences(subject, snapshot.agent, snapshot.drops));
-    await noteModel(modelOf(snapshot.agent), id);
+    yield* noteModel(modelOf(snapshot.agent), id);
     const envId = safeId(session.environment_id);
     // A session's environment comes first, also one a whole-account import did not list (archived at Anthropic): its
     // networking and packages are what the session runs under.
-    const alreadyImported = await sink.exists("session", id);
+    const alreadyImported = yield* compatIO(() => sink.exists("session", id));
     if (envId && !knownEnvs.has(envId) && !lookedUp.has(envId) && !alreadyImported) {
-      const env = await fetchEnvironment(envId);
+      const env = yield* fetchEnvironment(envId);
       if (env) {
-        await importEnvironment(env);
+        yield* importEnvironment(env);
         knownEnvs.add(envId);
       }
     }
@@ -1134,11 +1188,11 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
       legacy.sessions.skipped.push(id);
       rb.item({ kind: "session", id, agent_id: String(snapshot.agent.id), environment_id: envId ?? undefined, status: "skipped", reason: "already in camelRun (imported earlier); its transcript and workspace were left as they are" });
       for (const r of refs) rb.item(r);
-      for (const f of (await sessionFiles(session, id, null, true)).items) rb.item(f);
+      for (const f of (yield* sessionFiles(session, id, null, true)).items) rb.item(f);
       continue;
     }
-    try {
-      const events = await listAll(get, `/v1/sessions/${encodeURIComponent(id)}/events?limit=1000&order=asc`);
+    yield* recoverImportStep(Effect.gen(function*() {
+      const events = yield* listAll(get, `/v1/sessions/${encodeURIComponent(id)}/events?limit=1000&order=asc`);
       const messages = eventsToMessages(events);
       if (Array.isArray(session.vault_ids) && session.vault_ids.length > 0) {
         const vaults = (session.vault_ids as unknown[]).map(safeId).filter(Boolean).join(", ");
@@ -1149,15 +1203,15 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
       }
       const changes = transcriptChanges(events);
       if (refs.some((r) => r.kind === "vault_reference")) changes.push("vault_ids cleared: vault secrets cannot be exported, so its vaults are not in camelRun");
-      const files = await sessionFiles(session, id, events, false);
+      const files = yield* sessionFiles(session, id, events, false);
       const downloads: ImportFile[] = [];
       if (!dryRun) {
         for (const c of files.toCopy) {
-          try {
-            downloads.push({ fileId: c.fileId, path: c.path, base64: toBase64(await download(c.fileId, MAX_COPY_FILE_BYTES)) });
-          } catch (err) {
+          yield* recoverImportStep(Effect.gen(function*() {
+            downloads.push({ fileId: c.fileId, path: c.path, base64: toBase64(yield* download(c.fileId, MAX_COPY_FILE_BYTES)) });
+          }), (err) => {
             Object.assign(c.item, { status: "needs_action", camelrun_path: undefined, reason: `download from Anthropic failed (${errText(err)})`, next_step: fileNextStep(id, c.item.path!), docs: DOCS.workspaceFiles });
-          }
+          });
         }
       }
       // Without its environment camelRun does not know the session's networking or packages: it takes no new messages
@@ -1177,7 +1231,7 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
         vault_ids: [],
       };
       if (!dryRun) {
-        const written = await sink.createSession(imported, messages, downloads);
+        const written = yield* compatIO(() => sink.createSession(imported, messages, downloads));
         for (const c of files.toCopy) {
           if (c.item.status !== "imported") continue;
           const result = written.find((w) => w.path === c.path);
@@ -1219,15 +1273,19 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
         if (f.camelrun_path === undefined) delete f.camelrun_path;
         rb.item(f);
       }
-    } catch (err) {
+    }), (err) => {
       const error = errText(err || "import failed");
       legacy.sessions.failed.push({ id, error });
       rb.item({ kind: "session", id, status: "needs_action", reason: `import failed: ${error}`, next_step: `Fix the cause and import it again with session_ids: ["${id}"]` });
       for (const r of refs) rb.item(r);
-    }
+    });
   }
 
   const report = rb.finish({ dry_run: dryRun, ...legacy });
   // Belt and braces: nothing in the report may carry the key, whatever Anthropic echoed into a field.
   return JSON.parse(scrub(JSON.stringify(report))) as ImportReport;
+});
+
+export function importFromAnthropic(body: Json, sink: ImportSink, opts: ImportOptions): Promise<ImportReport> {
+  return runCompat(importFromAnthropicEffect(body, sink, opts).pipe(Effect.provide(EgressHttpClient.layer)));
 }

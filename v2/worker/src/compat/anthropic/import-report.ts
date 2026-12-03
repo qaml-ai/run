@@ -6,27 +6,31 @@
  *
  * Nothing here does I/O; `importer.ts` fills a `ReportBuilder` as it reads Anthropic and writes camelRun.
  */
+import * as Schema from "effect/Schema";
 
 /** What happened to one object or reference. */
-export type ItemStatus = "imported" | "imported_with_changes" | "skipped" | "needs_action";
+const ItemStatus = Schema.Literals(["imported", "imported_with_changes", "skipped", "needs_action"]);
+export type ItemStatus = typeof ItemStatus.Type;
 
-export type ItemKind =
-  | "agent"
-  | "agent_version"
-  | "environment"
-  | "session"
+const ItemKind = Schema.Literals([
+  "agent",
+  "agent_version",
+  "environment",
+  "session",
   /** An account vault: its credentials are write-only at Anthropic. */
-  | "vault"
+  "vault",
   /** A session's `vault_ids` entry. */
-  | "vault_reference"
+  "vault_reference",
   /** A file in the session's container (listed by the Files API, seen in the transcript, or mounted). */
-  | "file"
+  "file",
   /** A session resource that is a GitHub repository. */
-  | "repository_reference"
+  "repository_reference",
   /** A session resource that is a memory store. */
-  | "memory_store_reference"
+  "memory_store_reference",
   /** A memory store, copied with its current memories. */
-  | "memory_store";
+  "memory_store",
+]);
+export type ItemKind = typeof ItemKind.Type;
 
 export interface ReportItem {
   kind: ItemKind;
@@ -61,7 +65,8 @@ export interface ModelMapping {
   used_by: string[];
 }
 
-export type ToolDifferenceStatus = "honoured" | "changed" | "dropped" | "not_enforced" | "enforced" | "needs_action";
+const ToolDifferenceStatus = Schema.Literals(["honoured", "changed", "dropped", "not_enforced", "enforced", "needs_action"]);
+export type ToolDifferenceStatus = typeof ToolDifferenceStatus.Type;
 
 export interface ToolDifference {
   /** `agent_…@2` for an agent version (sessions share their version's entries), `env_…` for networking. */
@@ -212,7 +217,10 @@ export const NOT_MOVED: NotMovedNote[] = [
   },
 ];
 
-const emptyCounts = (): Counts => ({ imported: 0, imported_with_changes: 0, skipped: 0, needs_action: 0, total: 0 });
+const emptyCounts = (): Counts => ({
+  ...Object.fromEntries(ItemStatus.literals.map((status) => [status, 0])) as Record<ItemStatus, number>,
+  total: 0,
+});
 
 export class ReportBuilder {
   readonly items: ReportItem[] = [];

@@ -16,6 +16,7 @@
  *
  * Metadata, not a new `config` field, so the official SDKs send it without casts.
  */
+import * as Schema from "effect/Schema";
 import { hasWorkspacePolicy, isRestricted, normalizeWorkspaceAccess, type WorkspaceAccess } from "../../lib/workspace-access.ts";
 import { invalid } from "./errors.ts";
 
@@ -23,13 +24,14 @@ type Json = Record<string, unknown>;
 
 export const WORKSPACE_KEY = "camelrun.workspace";
 export const READ_ONLY_PATHS_KEY = "camelrun.read_only_paths";
+const isWorkspaceMode = Schema.is(Schema.Literals(["read_only", "read_write"]));
 
 /** The access an environment's metadata asks for. Throws `invalid_request_error` on a bad value. */
 export function environmentWorkspace(metadata: unknown): WorkspaceAccess {
   const md = (metadata && typeof metadata === "object" ? metadata : {}) as Record<string, unknown>;
   const mode = md[WORKSPACE_KEY];
   const paths = md[READ_ONLY_PATHS_KEY];
-  if (mode !== undefined && mode !== "read_only" && mode !== "read_write") {
+  if (mode !== undefined && !isWorkspaceMode(mode)) {
     throw invalid(`metadata.${WORKSPACE_KEY} must be 'read_only' or 'read_write'`);
   }
   try {

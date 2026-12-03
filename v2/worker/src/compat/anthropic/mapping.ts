@@ -3,6 +3,7 @@
  * `resources/beta/{agents,environments,sessions}`) and camelRun v2 agents, history and runs.
  * No I/O here: `routes.ts` reads camelRun state and passes it in.
  */
+import * as Schema from "effect/Schema";
 import { ApiError, type AgentUpsertInput, type BuiltinSuite, type CustomToolSpec, type McpServerSpec, type RunRecord } from "../../types.ts";
 import { REDACTED, redactUrl } from "../../lib/redact.ts";
 import { approvalListMatches } from "../../lib/approval.ts";
@@ -151,7 +152,9 @@ const CAMEL_TO_TOOLSET: Record<string, string> = Object.fromEntries(
   Object.entries(TOOLSET_MAP).map(([ma, { camelName }]) => [camelName, ma]),
 );
 
-type Policy = { type: "always_allow" | "always_ask" };
+const PermissionPolicyType = Schema.Literals(["always_allow", "always_ask"]);
+const isPermissionPolicyType = Schema.is(PermissionPolicyType);
+type Policy = { type: typeof PermissionPolicyType.Type };
 
 /** Tools the camelRun `files` suite adds that write, with no Managed Agents counterpart to configure them. */
 const FILES_WRITE_EXTRAS = ["delete_file", "repo_restore", "repo_checkpoint"];
@@ -159,7 +162,7 @@ const FILES_WRITE_EXTRAS = ["delete_file", "repo_restore", "repo_checkpoint"];
 function policy(input: unknown, fallback: Policy): Policy {
   if (input === null || input === undefined) return fallback;
   const t = (input as { type?: unknown }).type;
-  if (t === "always_allow" || t === "always_ask") return { type: t };
+  if (isPermissionPolicyType(t)) return { type: t };
   if (t === "auto") {
     throw invalid("permission_policy 'auto' is not supported by camelRun (there is no server-side evaluator); use 'always_allow' or 'always_ask'");
   }
