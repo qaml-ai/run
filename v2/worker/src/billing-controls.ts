@@ -47,9 +47,10 @@ export function capConfirmation(fromUsd: number, toUsd: number, monthSpendUsd: n
 
   const roomUsd = Number(Math.max(0, toUsd - monthSpendUsd).toFixed(8));
   const date = nextMonthStartUtc(now);
+  const roomText = roomUsd > 0 && roomUsd < 0.01 ? "less than $0.01" : fmtUsd(roomUsd);
   const message = raise
-    ? `This leaves ${fmtUsd(roomUsd)} under your monthly cap.`
-    : "Spending stops now: new runs and every paid call, including voice, media and paid tools in running agents, are refused until the 1st (UTC) or until you raise the cap.";
+    ? `This leaves ${roomText} under your monthly cap.`
+    : "New runs and new paid calls are refused until the 1st (UTC) or until you raise the cap. Work already running can finish within the budget it started with.";
   return {
     error: { code: "confirmation_required", message: `${message} Send confirm: true to apply it.` },
     effect: { message, monthlyCap: { fromUsd, toUsd, direction: raise ? "raise" : "lower",

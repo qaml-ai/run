@@ -150,7 +150,7 @@ const cases = {
         resetsAt: "2027-01-01T00:00:00.000Z" } });
     };
     await preview(2000, "This leaves $1,952.17 under your monthly cap.", false);
-    await preview(20, "Spending stops now: new runs and every paid call, including voice, media and paid tools in running agents, are refused until the 1st (UTC) or until you raise the cap.", true);
+    await preview(20, "New runs and new paid calls are refused until the 1st (UTC) or until you raise the cap. Work already running can finish within the budget it started with.", true);
     assert.equal((await a.get()).monthlyCapUsd, 1000);
     assert.deepEqual(await a.stub.listOpsAudit(), []);
     expect(await a.patch({ monthlyCapUsd: 51 }, key), 200);
@@ -160,6 +160,15 @@ const cases = {
     assert.equal(atSpend.effect.monthlyCap.blocksNow, true);
     expect(await a.patch({ monthlyCapUsd: 20, confirm: true }, key), 200);
     assert.equal((await a.get()).monthlyCapUsd, 20);
+    const zeroRoom = error(await a.patch({ monthlyCapUsd: 50 }), 409, "confirmation_required");
+    assert.equal(zeroRoom.effect.message, "This leaves $0.00 under your monthly cap.");
+
+    const fractional = await account();
+    expect(await fractional.patch({ monthlyCapUsd: 40 }), 200);
+    await fractional.stub.addUsage("2026-12-02", 49.996);
+    const subcent = error(await fractional.patch({ monthlyCapUsd: 50 }), 409, "confirmation_required");
+    assert.equal(subcent.effect.message, "This leaves less than $0.01 under your monthly cap.");
+    assert.equal(subcent.effect.monthlyCap.roomUsd, 0.004);
 
     const near = await account();
     await near.stub.addUsage("2026-12-01", 0.999999);
