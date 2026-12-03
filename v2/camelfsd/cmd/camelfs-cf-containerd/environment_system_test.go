@@ -30,7 +30,7 @@ func TestDebianPackageNames(t *testing.T) {
 
 func TestSystemSpecValidation(t *testing.T) {
 	good := func() envSpec {
-		return envSpec{EnvKey: "env:test-system", System: &envSystemSpec{Packages: []string{"units"}, Snapshot: "20261201T000000Z"}}
+		return envSpec{EnvKey: "env:test-system", System: &envSystemSpec{Packages: []string{"units"}}}
 	}
 	s := good()
 	if err := validateEnvSpec(&s); err != nil {
@@ -39,7 +39,9 @@ func TestSystemSpecValidation(t *testing.T) {
 	cases := map[string]func(*envSpec){
 		"bad name":                 func(s *envSpec) { s.System.Packages = []string{"units:i386"} },
 		"no packages":              func(s *envSpec) { s.System.Packages = nil },
-		"bad snapshot":             func(s *envSpec) { s.System.Snapshot = "latest" },
+		"pin without version":      func(s *envSpec) { s.System.Pins = []string{"units"}; s.System.PinnedAt = "20261201T000000Z" },
+		"pins without pinnedAt":    func(s *envSpec) { s.System.Pins = []string{"units=2.24-1"} },
+		"bad pinnedAt":             func(s *envSpec) { s.System.Pins = []string{"units=2.24-1"}; s.System.PinnedAt = "latest" },
 		"stage with tenant steps":  func(s *envSpec) { s.Stage = "system"; s.Setup = []envSetupCommand{{Command: "true"}} },
 		"stage with installed":     func(s *envSpec) { s.Stage = "system"; s.SystemInstalled = true },
 		"unknown stage":            func(s *envSpec) { s.Stage = "tenant" },
@@ -62,7 +64,7 @@ log=__LOG__
 { echo "ARGV $*"; echo "UID $(id -u)"; grep NoNewPrivs /proc/self/status; env | sort | sed 's/^/ENV /'; } >> "$log"
 for a in "$@"; do
   case "$a" in
-    update) [ -f __DIR__/update-fails ] && { echo "E: Failed to fetch https://snapshot.debian.org/archive/debian/x/dists/trixie/InRelease  Could not resolve host"; exit 100; }; exit 0 ;;
+    update) [ -f __DIR__/update-fails ] && { echo "E: Failed to fetch https://deb.debian.org/debian/dists/trixie/InRelease  Could not resolve host"; exit 100; }; exit 0 ;;
     install) sh __DIR__/install.sh; exit $? ;;
   esac
 done
@@ -138,7 +140,7 @@ echo "Setting up units (2.24-1) ..."
 `
 
 func systemSpec(pkgs ...string) envSpec {
-	return envSpec{EnvKey: "env:test-system-1", System: &envSystemSpec{Packages: pkgs, Snapshot: "20261201T000000Z"}}
+	return envSpec{EnvKey: "env:test-system-1", System: &envSystemSpec{Packages: pkgs}}
 }
 
 func TestSystemInstallRunsAptAsRootWithSignatureChecks(t *testing.T) {
@@ -184,15 +186,17 @@ func TestSystemInstallRunsAptAsRootWithSignatureChecks(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		"deb [signed-by=" + debianKeyrings[0] + "] https://snapshot.debian.org/archive/debian/20261201T000000Z/ trixie main",
-		"/archive/debian/20261201T000000Z/ trixie-updates main", "/archive/debian-security/20261201T000000Z/ trixie-security main",
+		"deb [signed-by=" + debianKeyrings[0] + "] https://deb.debian.org/debian trixie main\n",
+		"deb [signed-by=" + debianKeyrings[0] + "] https://deb.debian.org/debian trixie-updates main\n",
+		"deb [signed-by=" + debianKeyrings[0] + "] https://deb.debian.org/debian-security trixie-security main\n",
 	} {
 		if !strings.Contains(string(src), want) {
 			t.Errorf("sources.list lacks %q:\n%s", want, src)
 		}
 	}
-	if strings.Count(string(src), "deb ") != 3 || strings.Count(string(src), "signed-by=") != 3 {
-		t.Errorf("only the snapshot archive, every line signed-by:\n%s", src)
+	if strings.Count(string(src), "deb ") != 3 || strings.Count(string(src), "signed-by=") != 3 || strings.Contains(string(src), "snapshot") ||
+		strings.Contains(string(log), "Check-Valid-Until") {
+		t.Errorf("only the CDN's archive, every line signed-by, no expiry override:\n%s", src)
 	}
 	// Setuid handling: what the install added is stripped, the image's own is kept.
 	for p, want := range map[string]os.FileMode{"usr/bin/newsuid": 0o755, "usr/bin/newsgid": 0o755, "usr/bin/su": 0o755 | os.ModeSetuid} {
@@ -365,5 +369,51 @@ func TestStripNewPrivilegedCapabilities(t *testing.T) {
 	}
 	if _, err := unix.Getxattr(p, "security.capability", make([]byte, 64)); err == nil {
 		t.Fatal("the capability is still there")
+	}
+}
+
+// A rebuild installs what the first build recorded: the requested package and its dependencies at their exact
+// versions (the image's own packages keep the image's), with snapshot.debian.org at the build's time as the source of
+// versions the CDN no longer has.
+func TestSystemRebuildInstallsThePinnedVersions(t *testing.T) {
+	f := newSystemFixture(t, installUnits)
+	spec := systemSpec("units")
+	spec.System.Pins = []string{"units=2.24-1", "libreadline8t64=8.2-6", "coreutils=9.8-1"}
+	spec.System.PinnedAt = "20261203T140000Z"
+	if err := f.b.start(spec); err != nil {
+		t.Fatal(err)
+	}
+	if s := waitEnv(t, f.b); s.State != "ready" {
+		t.Fatalf("build: %+v", s)
+	}
+	log, _ := os.ReadFile(f.log)
+	calls := strings.Split(string(log), "ARGV ")[1:]
+	install := strings.SplitN(calls[len(calls)-1], "\n", 2)[0]
+	if !strings.HasSuffix(install, " units=2.24-1 libreadline8t64=8.2-6") {
+		t.Fatalf("install argv: %s", install)
+	}
+	src, _ := os.ReadFile(filepath.Join(f.b.sys.AptDir, "sources.list"))
+	for _, want := range []string{
+		"deb [signed-by=" + debianKeyrings[0] + "] https://deb.debian.org/debian trixie main\n",
+		"deb [signed-by=" + debianKeyrings[0] + " check-valid-until=no] https://snapshot.debian.org/archive/debian/20261203T140000Z/ trixie main\n",
+		"deb [signed-by=" + debianKeyrings[0] + " check-valid-until=no] https://snapshot.debian.org/archive/debian-security/20261203T140000Z/ trixie-security main\n",
+	} {
+		if !strings.Contains(string(src), want) {
+			t.Errorf("sources.list lacks %q:\n%s", want, src)
+		}
+	}
+	if strings.Count(string(src), "signed-by=") != 6 || strings.Count(string(src), "check-valid-until=no") != 3 {
+		t.Errorf("sources:\n%s", src)
+	}
+}
+
+func TestPinnedInstall(t *testing.T) {
+	image := map[string]dpkgPackage{"coreutils": {Version: "9.7-3", Installed: true}}
+	got := pinnedInstall([]string{"units", "tree=2.2.1-1"}, []string{"units=2.24-1", "tree=2.1.0-1", "libx=1", "coreutils=9.8-1"}, image)
+	if strings.Join(got, " ") != "units=2.24-1 tree=2.2.1-1 libx=1" {
+		t.Fatalf("got %v", got)
+	}
+	if got := pinnedInstall([]string{"units"}, nil, image); strings.Join(got, " ") != "units" {
+		t.Fatalf("no pins: %v", got)
 	}
 }

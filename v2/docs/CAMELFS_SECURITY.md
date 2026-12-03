@@ -121,13 +121,15 @@ limits:
 - **When.** Only in an environment build container started from the bare image, before any tenant process has run
   there (the daemon refuses otherwise), never in a VM. VMs boot from the finished snapshot; their tenant commands are
   uid 1000 with `no_new_privs` as before.
-- **What.** Only Debian trixie's signed archive at one snapshot.debian.org timestamp recorded with the environment;
-  `signed-by` the image's `debian-archive-keyring`; unsigned, weak or unauthenticated sources refused; the image's own
+- **What.** Only Debian trixie's signed archive, from the Debian CDN (`deb.debian.org`), and on a rebuild that pins the
+  first build's exact versions, from snapshot.debian.org for those the CDN dropped; `signed-by` the image's
+  `debian-archive-keyring`; unsigned, weak or unauthenticated sources refused; the image's own
   apt sources are not read. Names and versions are validated against Debian's grammar (no URLs, files, PPAs,
   architectures, globs or options), so the root step's inputs are Debian packages and nothing else. No `.deb` uploads,
   third-party repositories or `apt-key`.
-- **Network.** That container's egress reaches only `snapshot.debian.org` (the platform's egress gateway, as for a
-  limited agent). The tenant's own steps run in a second container under the agent's network policy, restored from the
+- **Network.** That container's egress reaches only `deb.debian.org` (and `snapshot.debian.org` on a pinned rebuild),
+  through the platform's egress gateway, as for a limited agent. deb.debian.org serves from its CDN without a
+  redirect to another host. The tenant's own steps run in a second container under the agent's network policy, restored from the
   first one's snapshot, where apt never runs. The interception CA the apt container trusted is removed before its
   snapshot.
 - **After.** A package that writes `/etc/ld.so.preload` (which the image-trust check would refuse at every boot) or
@@ -163,9 +165,10 @@ System packages: `environment_system_test.go` (as root, against a recording `apt
 the sources, apt as root with `no_new_privs` and without tenant variables, the setuid/setgid/capability stripping,
 `environment_package_unsafe` for `/etc/ld.so.preload` (by a package and by a maintainer script) and for the daemon
 binary, the refusal after tenant code, and that tenant commands afterwards are uid 1000 with `no_new_privs`.
-`camelfsd/scripts/env-system-e2e.sh` runs the real image with real apt against snapshot.debian.org: units, tree and
+`camelfsd/scripts/env-system-e2e.sh` runs the real image with real apt against deb.debian.org: units, tree and
 sudo install and run as uid 1000, sudo's setuid bit is stripped and `sudo -n` fails, an unknown package is
-`environment_package_not_found`, a build without network is `environment_package_install_failed`, and the two-stage
+`environment_package_not_found`, a rebuild with the first build's pins (snapshot.debian.org lines added) installs
+exactly those versions, a build without network is `environment_package_install_failed`, and the two-stage
 build's second container runs setup commands without apt.
 
 The 2026-11-29 CI regression reproduced in both native FUSE suites under a local

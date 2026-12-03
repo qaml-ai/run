@@ -3,7 +3,7 @@ import { describe, it } from "node:test";
 import {
   assertEnvironmentNetwork,
   confirmedHolder,
-  DEBIAN_SNAPSHOT,
+  DEBIAN_MIRROR_HOSTS,
   normalizeSandboxEnvironment,
   validDebianPackage,
   sandboxEnvKey,
@@ -52,23 +52,20 @@ describe("normalizeSandboxEnvironment", () => {
     bad(() => normalizeSandboxEnvironment({ files: [{ path: "../x", data: "" }] }), /inside \/workspace/);
     bad(() => normalizeSandboxEnvironment({ image: "custom" }), /not a sandbox field/);
   });
-  it("takes Debian system packages, pinned to a recorded snapshot, and drops the ones the image has", () => {
+  it("takes Debian system packages from the Debian CDN, and drops the ones the image has", () => {
     assert.deepEqual(normalizeSandboxEnvironment({ packages: { system: ["units", "git", "graphviz=2.42.4-3", "units"] } }), {
       packages: { system: ["units", "graphviz=2.42.4-3"] },
-      debianSnapshot: DEBIAN_SNAPSHOT,
     });
-    // The timestamp recorded with an environment is kept, so its rebuilds install the same versions.
-    assert.equal(normalizeSandboxEnvironment({ packages: { system: ["units"] }, debianSnapshot: "20260301T000000Z" })?.debianSnapshot, "20260301T000000Z");
-    // Only image packages: nothing to install, no environment (and no snapshot).
-    assert.equal(normalizeSandboxEnvironment({ packages: { system: ["git", "curl"] }, debianSnapshot: "20260301T000000Z" }), null);
+    assert.deepEqual(DEBIAN_MIRROR_HOSTS, ["deb.debian.org"]);
+    // Only image packages: nothing to install, no environment.
+    assert.equal(normalizeSandboxEnvironment({ packages: { system: ["git", "curl"] } }), null);
+    // There is no timestamp to give: the exact versions a build installed are recorded by its builder and pinned.
+    bad(() => normalizeSandboxEnvironment({ packages: { system: ["units"] }, debianSnapshot: "20260301T000000Z" }), /not a sandbox field/);
     // A pinned version of an image package installs (it may differ from the image's).
     assert.deepEqual(normalizeSandboxEnvironment({ packages: { system: ["git=1:2.47.2-0.2"] } })?.packages, { system: ["git=1:2.47.2-0.2"] });
     for (const p of ["Units", "units:amd64", "units/trixie", "units*", "-units", "units=", "units=latest", "https://evil/x.deb", "./x.deb", "u"]) {
       assert.equal(validDebianPackage(p), false, p);
       bad(() => normalizeSandboxEnvironment({ packages: { system: [p] } }), /packages\.system.*not a Debian package/);
-    }
-    for (const ts of ["latest", "2026-12-01", "20200101T000000Z", "20261301T000000Z", "29990101T000000Z"]) {
-      bad(() => normalizeSandboxEnvironment({ packages: { system: ["units"] }, debianSnapshot: ts }), /debianSnapshot/);
     }
     bad(() => normalizeSandboxEnvironment({ packages: { system: Array.from({ length: 501 }, (_, i) => `p${i}x`) } }), /at most 500/);
   });
@@ -132,24 +129,19 @@ describe("the environment is part of the confirmed sandbox policy", () => {
 
 describe("the OpenAI facade's system packages", async () => {
   const { environmentInfo, environmentSandbox, normalizeHostedEnvironment } = await import("../worker/src/compat/openai/mapping.ts");
-  it("records the Debian snapshot with the environment, never returns it, and reports a named build failure", () => {
+  it("builds the system packages the image lacks and reports a named build failure", () => {
     const env = normalizeHostedEnvironment({ type: "openai_hosted", packages: { system: ["units", "git"] } }, "env_test", "environment");
-    assert.equal(env.debian_snapshot, DEBIAN_SNAPSHOT);
-    assert.deepEqual(environmentSandbox(env), { packages: { system: ["units"] }, debianSnapshot: DEBIAN_SNAPSHOT });
-    // A stored environment keeps its own timestamp.
-    assert.equal(environmentSandbox({ ...env, debian_snapshot: "20260301T000000Z" })?.debianSnapshot, "20260301T000000Z");
+    assert.deepEqual(environmentSandbox(env), { packages: { system: ["units"] } });
     const failed = environmentInfo(env, {
       envKey: "env-0123456789abcdef0123456789abcdef",
       state: "failed",
       updatedAt: 1,
-      error: { code: "environment_package_not_found", message: "not in Debian trixie (snapshot 20261201T000000Z): Unable to locate package nosuch" },
+      error: { code: "environment_package_not_found", message: "not in Debian trixie (https://deb.debian.org): Unable to locate package nosuch" },
     });
     assert.equal(failed.status, "failed");
     assert.deepEqual((failed.last_error as { code: string }).code, "environment_package_not_found");
-    assert.doesNotMatch(JSON.stringify(failed), /debian_snapshot/);
-    // Only image packages: nothing to build, ready at once, no snapshot recorded.
+    // Only image packages: nothing to build, ready at once.
     const imageOnly = normalizeHostedEnvironment({ type: "openai_hosted", packages: { system: ["git"] } }, "env_t2", "environment");
-    assert.equal(imageOnly.debian_snapshot, undefined);
     assert.equal(environmentInfo(imageOnly).status, "ready");
   });
 });

@@ -211,7 +211,7 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     policy. Delegated children inherit the parent's
     workspace policy, as they do its network policy.
   - `sandbox: { packages?: { system?, pip?, npm?, cargo?, go? }, setup?: (string | { command, cwd? })[], env?: Record<string,
-    string>, files?: { path, data }[], debianSnapshot?: string } | null` gives the agent's VMs an environment. It is built once per account,
+    string>, files?: { path, data }[] } | null` gives the agent's VMs an environment. It is built once per account,
     definition, network policy and image, in a container of its own: every step but `system` runs **as the sandbox user (uid 1000,
     `no_new_privs`), never as root**, into `/opt/camelrun/env`, which is on every command's `PATH` (pip into a venv,
     `npm install -g` under the prefix, `cargo install`, `go install`; camelRun fetches rustup or the Go toolchain when
@@ -222,10 +222,13 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     pip, npm, cargo and go packages need `packageManagers: true`.
   - `sandbox.packages.system` installs Debian packages (`"units"`, or pinned `"units=2.24-1"`; Debian's name and version
     grammar, nothing else: no `:arch`, `/release`, URL, `.deb`, PPA or option, `400` otherwise; at most 500). They come
-    only from Debian trixie's signed archive at one snapshot.debian.org timestamp, `debianSnapshot`
-    (`YYYYMMDDTHHMMSSZ`), which defaults to the platform's current one and is stored with the agent's config, so a
-    rebuild (another image, an expired snapshot) installs the same versions. `apt-get install --no-install-recommends`
-    runs **as root, at build time only**, first, in a build container whose egress reaches only `snapshot.debian.org`
+    only from Debian trixie's signed archive on the Debian CDN (`deb.debian.org`: trixie, trixie-updates and
+    trixie-security). The exact versions the first build installed (the packages and their dependencies) are recorded
+    with the environment, reported as `sandboxStatus.systemPackages` (`name=version`), and pinned on every rebuild
+    (another image, an expired snapshot), so a rebuild installs the same versions; one the CDN no longer carries comes
+    from `snapshot.debian.org` at the first build's time. Packages the image already has keep the image's version.
+    `apt-get install --no-install-recommends`
+    runs **as root, at build time only**, first, in a build container whose egress reaches only the Debian mirror
     (whatever the agent's `network`, which still applies to the other steps and to every VM); the other steps then run
     as uid 1000 in a container restored from it. Setuid, setgid and file-capability bits the packages add are stripped.
     Packages the image already has (`git`, `curl`, `jq`, `python3`, `build-essential`, …) are dropped when unpinned:

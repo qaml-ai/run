@@ -10,8 +10,9 @@
  *
  * System packages (`packages.system`, Debian) are the exception: apt-get installs them as root, first, in a build
  * container of their own that starts from the bare image and reaches only the Debian snapshot mirror
- * (`DEBIAN_MIRROR_HOSTS`), from the release's signed archive at one snapshot.debian.org timestamp recorded with the
- * environment (`debianSnapshot`). The tenant's own steps then run in a container restored from that one's snapshot,
+ * (`DEBIAN_MIRROR_HOSTS`, the Debian CDN), from the release's signed archive. The exact versions a build installed are
+ * recorded with the environment (its holder) and pinned on every rebuild. The tenant's own steps then run in a
+ * container restored from that one's snapshot,
  * under the agent's network policy (camelfs/container-do.ts, camelfsd environment_system.go).
  *
  * An environment is `pending` until built, then `ready` or `failed` (with the install log's tail). A command never
@@ -43,8 +44,6 @@ export type SandboxPackages = Partial<Record<PackageKind, string[]>> & {
 
 export interface SandboxEnvironment {
   packages?: SandboxPackages;
-  /** The snapshot.debian.org timestamp system packages install from (YYYYMMDDTHHMMSSZ); set with `packages.system`. */
-  debianSnapshot?: string;
   setup?: SandboxSetupCommand[];
   /** Non-secret variables for every command (and the build). */
   env?: Record<string, string>;
@@ -70,21 +69,17 @@ export const RESERVED_ENV_NAMES = new Set([
 /** System packages per environment. */
 export const MAX_SYSTEM_PACKAGES = 500;
 
+/** The hosts the system packages' build container reaches: the Debian CDN (the release, updates and security). */
+export const DEBIAN_MIRROR_HOSTS: readonly string[] = ["deb.debian.org"];
 /**
- * The snapshot.debian.org timestamp a new environment's system packages install from, recorded with the environment
- * so its rebuilds (a new image, an expired snapshot) install the same versions. Move it forward deliberately: an
- * environment saved later records the new one; one saved before keeps its own.
+ * Added on a rebuild that pins recorded versions: a version the CDN no longer has (a later point release replaced it)
+ * comes from the snapshot archive at the time of the build that recorded it.
  */
-export const DEBIAN_SNAPSHOT = "20261201T000000Z";
-/** trixie's release; the image's Debian. An older timestamp is another release's archive. */
-const DEBIAN_SNAPSHOT_MIN = "20250809T000000Z";
-/** The only hosts the system packages' build container reaches. */
-export const DEBIAN_MIRROR_HOSTS: readonly string[] = ["snapshot.debian.org"];
+export const DEBIAN_SNAPSHOT_HOST = "snapshot.debian.org";
 
 // Debian policy 5.6.1 (names) and 5.6.12 (versions: [epoch:]upstream[-revision], upstream starting with a digit).
 const DEB_NAME_RE = /^[a-z0-9][a-z0-9+.-]+$/;
 const DEB_VERSION_RE = /^(?:[0-9]+:)?[0-9][A-Za-z0-9.+~-]*$/;
-const DEB_SNAPSHOT_RE = /^[0-9]{8}T[0-9]{6}Z$/;
 
 /** `name` or `name=version` in Debian's grammar; nothing else (no `:arch`, `/release`, glob, path or option). */
 export function validDebianPackage(p: unknown): p is string {
@@ -92,17 +87,6 @@ export function validDebianPackage(p: unknown): p is string {
   const eq = p.indexOf("=");
   const name = eq < 0 ? p : p.slice(0, eq);
   return DEB_NAME_RE.test(name) && (eq < 0 || DEB_VERSION_RE.test(p.slice(eq + 1)));
-}
-
-function snapshotTime(ts: string): number {
-  return Date.UTC(+ts.slice(0, 4), +ts.slice(4, 6) - 1, +ts.slice(6, 8), +ts.slice(9, 11), +ts.slice(11, 13), +ts.slice(13, 15));
-}
-
-/** A snapshot.debian.org timestamp for trixie: YYYYMMDDTHHMMSSZ, from its release to now. */
-export function validDebianSnapshot(ts: unknown): ts is string {
-  if (typeof ts !== "string" || !DEB_SNAPSHOT_RE.test(ts) || ts < DEBIAN_SNAPSHOT_MIN) return false;
-  const t = snapshotTime(ts);
-  return Number.isFinite(t) && new Date(t).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "") === ts && t <= Date.now() + 86_400_000;
 }
 
 /**
@@ -161,10 +145,7 @@ export function normalizeSandboxEnvironment(raw: unknown, field = "sandbox"): Sa
   }
   const r = raw as Record<string, unknown>;
   for (const k of Object.keys(r)) {
-    if (!["packages", "setup", "env", "files", "debianSnapshot"].includes(k)) throw invalid(`\`${field}.${k}\` is not a sandbox field`);
-  }
-  if (r.debianSnapshot !== undefined && r.debianSnapshot !== null && !validDebianSnapshot(r.debianSnapshot)) {
-    throw invalid(`\`${field}.debianSnapshot\` must be a snapshot.debian.org timestamp (YYYYMMDDTHHMMSSZ) from ${DEBIAN_SNAPSHOT_MIN} to now`);
+    if (!["packages", "setup", "env", "files"].includes(k)) throw invalid(`\`${field}.${k}\` is not a sandbox field`);
   }
   const out: SandboxEnvironment = {};
   if (r.packages !== undefined && r.packages !== null) {
@@ -198,7 +179,6 @@ export function normalizeSandboxEnvironment(raw: unknown, field = "sandbox"): Sa
       packages[kind as PackageKind] = names;
     }
     if (Object.keys(packages).length) out.packages = packages;
-    if (packages.system) out.debianSnapshot = typeof r.debianSnapshot === "string" ? r.debianSnapshot : DEBIAN_SNAPSHOT;
   }
   if (r.setup !== undefined && r.setup !== null) {
     if (!Array.isArray(r.setup) || r.setup.length > MAX_SETUP_COMMANDS) {
@@ -309,6 +289,11 @@ export interface SandboxEnvStatus {
    */
   error?: { code: string; message: string; logTail?: string };
   updatedAt: number;
+  /**
+   * The system packages the build installed, `name=version` (the requested ones and their dependencies). They are
+   * recorded with the environment and pinned on every rebuild of it.
+   */
+  systemPackages?: string[];
   /** ready: the snapshot's size, and how long the build took. */
   snapshotBytes?: number;
   buildMs?: number;

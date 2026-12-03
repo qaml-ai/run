@@ -382,8 +382,8 @@ and every VM of the agent boots from a snapshot of it. Agents of the account wit
 policy share the build.
 
 - `packages.system` installs Debian packages (`"units"`, or pinned `"units=2.24-1"`) from Debian trixie's signed
-  archive at one snapshot.debian.org timestamp, recorded with the agent (`debianSnapshot`) so a rebuild installs the
-  same versions. apt runs as root at build time only, first, in a build container that reaches only the Debian mirror;
+  archive on the Debian CDN (`deb.debian.org`). The exact versions the first build installed are recorded with the
+  environment (`systemPackages` in its status) and pinned on every rebuild. apt runs as root at build time only, first, in a build container that reaches only the Debian mirror;
   setuid bits the packages add are stripped, and every command still runs as uid 1000. Packages the image already has
   (`git`, `curl`, `jq`, `python3`, ...) need no install. A package Debian does not have fails the build with
   `environment_package_not_found`.

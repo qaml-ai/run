@@ -25,13 +25,18 @@ import (
 
 // System (Debian) packages: the one build step that runs as root.
 //
-// apt-get installs them from the signed Debian archive of the image's release, pinned to one snapshot.debian.org
-// timestamp (the Worker records it with the environment), with signature checks on. It runs only in a build
-// container started from the bare image, before any tenant process has run there, with the container's egress
-// limited to the mirror (the Worker's holder starts that container with only snapshot.debian.org allowed). When the
-// environment also has tenant steps (pip, npm, setup commands), the holder snapshots the container after this step
-// (`stage: "system"`) and runs those in a second container, restored from that snapshot under the agent's own
-// network policy (`systemInstalled: true`), where apt never runs.
+// apt-get installs them from the signed Debian archive of the image's release on the Debian CDN (deb.debian.org:
+// the release, its updates and its security archive), with signature checks on. It runs only in a build container
+// started from the bare image, before any tenant process has run there, with the container's egress limited to the
+// mirror hosts (the Worker's holder starts that container with only those allowed). When the environment also has
+// tenant steps (pip, npm, setup commands), the holder snapshots the container after this step (`stage: "system"`)
+// and runs those in a second container, restored from that snapshot under the agent's own network policy
+// (`systemInstalled: true`), where apt never runs.
+//
+// Rebuilds are reproducible: the Worker records the exact versions a build installed (`systemInstalled`) with the
+// environment and sends them back as `pins` on a rebuild (a new image, an expired snapshot). Each pinned package the
+// image does not have is installed at exactly its recorded version; a version the CDN no longer carries (a later
+// point release replaced it) comes from snapshot.debian.org at the time of the build that recorded it (`pinnedAt`).
 //
 // After the install the daemon checks the image's hardening still holds: no /etc/ld.so.preload (the image-trust check
 // would refuse to boot it), the daemon binary unchanged, and the setuid, setgid and file-capability bits the packages
@@ -41,8 +46,11 @@ import (
 // debianRelease is the image's Debian release (Dockerfile.cf-container: node:24-trixie-slim).
 const debianRelease = "trixie"
 
-// debianMirror is the only package source: the snapshot archive, at the environment's timestamp.
-var debianMirror = "https://snapshot.debian.org"
+// The package sources: the Debian CDN, and the snapshot archive for pinned versions the CDN no longer has.
+var (
+	debianMirror   = "https://deb.debian.org"
+	debianSnapshot = "https://snapshot.debian.org"
+)
 
 // The programs and files of the system step; tests point them at fixtures.
 var (
@@ -81,15 +89,18 @@ var tenantCommandsStarted atomic.Bool
 type envSystemSpec struct {
 	// Packages are `name` or `name=version` (Debian's grammar; validated).
 	Packages []string `json:"packages"`
-	// Snapshot is the snapshot.debian.org timestamp, YYYYMMDDTHHMMSSZ.
-	Snapshot string `json:"snapshot"`
+	// Pins are name=version from an earlier build of this environment, installed exactly (a reproducible rebuild).
+	Pins []string `json:"pins,omitempty"`
+	// PinnedAt is when that build ran (YYYYMMDDTHHMMSSZ): the snapshot.debian.org time a pinned version comes from
+	// when the CDN no longer has it.
+	PinnedAt string `json:"pinnedAt,omitempty"`
 }
 
 // systemMarker is written by a finished system stage; a container restored from its snapshot finds it.
 type systemMarker struct {
 	EnvKey    string   `json:"envKey"`
 	Packages  []string `json:"packages"`
-	Snapshot  string   `json:"snapshot"`
+	Pins      []string `json:"pins,omitempty"`
 	Installed []string `json:"installed"`
 	Stripped  []string `json:"stripped,omitempty"`
 }
@@ -149,8 +160,16 @@ func validateSystemSpec(s *envSpec) error {
 			return fmt.Errorf("invalid system package %q (a Debian package name, optionally =version)", truncate(p, 80))
 		}
 	}
-	if !debSnapshotRE.MatchString(s.System.Snapshot) {
-		return fmt.Errorf("invalid Debian snapshot timestamp %q", truncate(s.System.Snapshot, 40))
+	if len(s.System.Pins) > 5000 {
+		return fmt.Errorf("too many pins")
+	}
+	for _, p := range s.System.Pins {
+		if !strings.Contains(p, "=") || !validDebianPackage(p) {
+			return fmt.Errorf("invalid pin %q (name=version)", truncate(p, 80))
+		}
+	}
+	if len(s.System.Pins) > 0 && !debSnapshotRE.MatchString(s.System.PinnedAt) {
+		return fmt.Errorf("invalid pinnedAt %q (YYYYMMDDTHHMMSSZ)", truncate(s.System.PinnedAt, 40))
 	}
 	switch s.Stage {
 	case "":
@@ -335,8 +354,6 @@ func aptOptions(aptDir string) []string {
 		"-o", "Acquire::AllowWeakRepositories=false",
 		"-o", "Acquire::AllowDowngradeToInsecureRepositories=false",
 		"-o", "APT::Get::AllowUnauthenticated=false",
-		// A snapshot's Release file is past its Valid-Until by design (it is pinned); its signature is still checked.
-		"-o", "Acquire::Check-Valid-Until=false",
 		"-o", "Acquire::Retries=3",
 		"-o", "Acquire::Languages=none",
 		"-o", "APT::Install-Recommends=false",
@@ -347,12 +364,57 @@ func aptOptions(aptDir string) []string {
 	}
 }
 
-// aptSources is the sources list: the release, its updates and its security archive, at one snapshot timestamp.
-func aptSources(keyring, snapshot string) string {
+// aptSources is the sources list: the release, its updates and its security archive from the CDN, each signed-by the
+// archive keyring; with pins, the same three at snapshot.debian.org at pinnedAt, for versions the CDN no longer has
+// (check-valid-until=no on those lines only: a past snapshot's Release file has expired by design, and its signature
+// is still checked).
+func aptSources(keyring, pinnedAt string) string {
 	opt := "[signed-by=" + keyring + "]"
-	return fmt.Sprintf("deb %s %s/archive/debian/%s/ %s main\n", opt, debianMirror, snapshot, debianRelease) +
-		fmt.Sprintf("deb %s %s/archive/debian/%s/ %s-updates main\n", opt, debianMirror, snapshot, debianRelease) +
-		fmt.Sprintf("deb %s %s/archive/debian-security/%s/ %s-security main\n", opt, debianMirror, snapshot, debianRelease)
+	out := fmt.Sprintf("deb %s %s/debian %s main\n", opt, debianMirror, debianRelease) +
+		fmt.Sprintf("deb %s %s/debian %s-updates main\n", opt, debianMirror, debianRelease) +
+		fmt.Sprintf("deb %s %s/debian-security %s-security main\n", opt, debianMirror, debianRelease)
+	if pinnedAt != "" {
+		snap := "[signed-by=" + keyring + " check-valid-until=no]"
+		out += fmt.Sprintf("deb %s %s/archive/debian/%s/ %s main\n", snap, debianSnapshot, pinnedAt, debianRelease) +
+			fmt.Sprintf("deb %s %s/archive/debian/%s/ %s-updates main\n", snap, debianSnapshot, pinnedAt, debianRelease) +
+			fmt.Sprintf("deb %s %s/archive/debian-security/%s/ %s-security main\n", snap, debianSnapshot, pinnedAt, debianRelease)
+	}
+	return out
+}
+
+// pinnedInstall is what apt-get install is given: the requested packages, each unpinned one at its recorded version
+// when a pin names it, plus every other pinned package the image does not have, at its recorded version (the
+// dependencies the first build pulled in). Packages the image has keep the image's version.
+func pinnedInstall(want, pins []string, image map[string]dpkgPackage) []string {
+	pinned := map[string]string{}
+	var order []string
+	for _, p := range pins {
+		name, version, _ := strings.Cut(p, "=")
+		if _, dup := pinned[name]; !dup {
+			order = append(order, name)
+		}
+		pinned[name] = version
+	}
+	out := []string{}
+	named := map[string]bool{}
+	for _, p := range want {
+		name, _, hasVersion := strings.Cut(p, "=")
+		named[name] = true
+		if v, ok := pinned[name]; ok && !hasVersion {
+			p = name + "=" + v
+		}
+		out = append(out, p)
+	}
+	for _, name := range order {
+		if named[name] {
+			continue
+		}
+		if have, ok := image[name]; ok && have.Installed {
+			continue
+		}
+		out = append(out, name+"="+pinned[name])
+	}
+	return out
 }
 
 // rootSystemEnv is the environment of apt and dpkg (never the tenant's variables, never the daemon's token).
@@ -483,9 +545,9 @@ func (b *envBuilder) installSystem(ctx context.Context, spec envSpec) (*systemMa
 		}
 		want = append(want, p)
 	}
-	marker := &systemMarker{EnvKey: spec.EnvKey, Packages: sys.Packages, Snapshot: sys.Snapshot, Installed: []string{}}
+	marker := &systemMarker{EnvKey: spec.EnvKey, Packages: sys.Packages, Pins: sys.Pins, Installed: []string{}}
 	if len(want) > 0 {
-		installed, stripped, code, err := b.aptInstall(ctx, sys.Snapshot, want, status)
+		installed, stripped, code, err := b.aptInstall(ctx, sys, pinnedInstall(want, sys.Pins, status), status)
 		if err != nil {
 			return nil, code, err
 		}
@@ -507,7 +569,7 @@ func (b *envBuilder) installSystem(ctx context.Context, spec envSpec) (*systemMa
 	return marker, 0, nil
 }
 
-func (b *envBuilder) aptInstall(ctx context.Context, snapshot string, want []string, before map[string]dpkgPackage) ([]string, []string, int, error) {
+func (b *envBuilder) aptInstall(ctx context.Context, sys *envSystemSpec, want []string, before map[string]dpkgPackage) ([]string, []string, int, error) {
 	sp := b.sys
 	keyring := ""
 	for _, k := range debianKeyrings {
@@ -519,13 +581,21 @@ func (b *envBuilder) aptInstall(ctx context.Context, snapshot string, want []str
 	if keyring == "" {
 		return nil, nil, 1, envErr(errBuildFailed, "the image has no Debian archive keyring (%s)", strings.Join(debianKeyrings, ", "))
 	}
-	b.setStep("prepare apt sources (" + debianMirror + ", " + snapshot + ")")
+	pinnedAt := ""
+	if len(sys.Pins) > 0 {
+		pinnedAt = sys.PinnedAt
+	}
+	if pinnedAt != "" {
+		b.setStep("prepare apt sources (" + debianMirror + "; pinned versions also from " + debianSnapshot + " at " + pinnedAt + ")")
+	} else {
+		b.setStep("prepare apt sources (" + debianMirror + ")")
+	}
 	for _, d := range []string{sp.AptDir, filepath.Join(sp.AptDir, "sources.list.d"), filepath.Join(sp.AptDir, "apt.conf.d"), filepath.Join(sp.AptDir, "preferences.d")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return nil, nil, 1, err
 		}
 	}
-	if err := writeFileAtomic(filepath.Join(sp.AptDir, "sources.list"), []byte(aptSources(keyring, snapshot)), 0o644); err != nil {
+	if err := writeFileAtomic(filepath.Join(sp.AptDir, "sources.list"), []byte(aptSources(keyring, pinnedAt)), 0o644); err != nil {
 		return nil, nil, 1, err
 	}
 	daemonHash, err := fileSHA256(sp.Daemon)
@@ -562,7 +632,11 @@ func (b *envBuilder) aptInstall(ctx context.Context, snapshot string, want []str
 			for _, x := range m {
 				msgs = append(msgs, x[1])
 			}
-			return nil, nil, code, envErr(errPackageNotFound, "not in Debian %s (snapshot %s): %s", debianRelease, snapshot, truncate(strings.Join(msgs, "; "), 1500))
+			where := debianMirror
+			if pinnedAt != "" {
+				where += " or " + debianSnapshot + " at " + pinnedAt
+			}
+			return nil, nil, code, envErr(errPackageNotFound, "not in Debian %s (%s): %s", debianRelease, where, truncate(strings.Join(msgs, "; "), 1500))
 		}
 		return nil, nil, code, envErr(errPackageInstallFailed, "apt-get install failed: %s", aptMessage(out))
 	}
@@ -631,7 +705,7 @@ func checkSystemMarker(p string, spec envSpec) error {
 	if err := json.Unmarshal(raw, &m); err != nil {
 		return envErr(errBuildFailed, "the system packages' stage record is invalid")
 	}
-	if m.EnvKey != spec.EnvKey || m.Snapshot != spec.System.Snapshot || strings.Join(m.Packages, " ") != strings.Join(spec.System.Packages, " ") {
+	if m.EnvKey != spec.EnvKey || strings.Join(m.Packages, " ") != strings.Join(spec.System.Packages, " ") {
 		return envErr(errBuildFailed, "the system packages' stage was built for another environment (%s)", truncate(m.EnvKey, 80))
 	}
 	return nil

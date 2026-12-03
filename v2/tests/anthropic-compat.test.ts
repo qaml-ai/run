@@ -1152,8 +1152,8 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
       config: { type: "cloud", networking: { type: "limited", allowed_hosts: [], allow_package_managers: true }, packages: { pip: ["requests"], npm: ["typescript"], apt: ["git", "units=2.24-1"] } },
     });
     assert.deepEqual((withPackages.config as { packages?: unknown }).packages, { apt: ["git", "units=2.24-1"], cargo: [], gem: [], go: [], npm: ["typescript"], pip: ["requests"], type: "packages" });
-    // The Debian snapshot recorded with the environment is camelRun's: never in the environment Anthropic's shape returns.
-    assert.doesNotMatch(JSON.stringify(await client.beta.environments.retrieve(withPackages.id)), /snapshot|debian/i);
+    // The environment is returned in Anthropic's shape only: nothing of camelRun's build in it.
+    assert.doesNotMatch(JSON.stringify(await client.beta.environments.retrieve(withPackages.id)), /snapshot|debian|pins/i);
     // This test worker's camelfs backend has no container snapshots: a session on it is refused, never run without them.
     await assert.rejects(
       client.beta.sessions.create({ agent: agent.id, environment_id: withPackages.id }),

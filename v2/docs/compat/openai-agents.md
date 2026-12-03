@@ -318,8 +318,8 @@ bare image.
   `/opt/camelrun/env`, on `PATH`: pip into a venv, `npm install -g` under the prefix.
 - **`packages.system`**: any Debian trixie package (`"name"` or `"name=version"`; anything outside Debian's grammar is a
   400 naming `packages.system`). Installed first, by `apt-get install --no-install-recommends` as root **at build time
-  only**, in a build container that reaches only `snapshot.debian.org`, from Debian's signed archive at a snapshot
-  timestamp recorded with the environment (so a rebuild installs the same versions). Sessions keep the environment's
+  only**, in a build container that reaches only the Debian mirror, from Debian's signed archive on `deb.debian.org`. The
+  exact versions the first build installed are recorded with the environment and pinned on rebuilds. Sessions keep the environment's
   network, and run as uid 1000. Setuid bits the packages add are stripped. Packages the image already has (`git`,
   `curl`, `jq`, `build-essential`, `python3`, `ripgrep`, …) need no install: an environment of only those is `ready` at
   once. A failed install is `status: failed` with `last_error.code` `environment_package_not_found` (Debian has no such

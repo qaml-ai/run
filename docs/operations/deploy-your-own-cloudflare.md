@@ -84,8 +84,9 @@ npx wrangler d1 migrations apply OPS_DB --remote -c worker/wrangler.example.json
 - **Upgrading to system packages (2026-12-03, daemon protocol 8, sandbox policy 6)**: nothing to set. Deploy the Worker
   and its image together, as usual: environments are keyed by image and daemon protocol, so every sandbox environment
   builds again on its next use, and containers on the protocol-7 daemon are replaced. Environments with
-  `packages.system` reach `snapshot.debian.org` from their build container (through the platform's egress gateway);
-  a deployment whose Workers cannot reach it gets `environment_package_install_failed` on those builds. During the
+  `packages.system` reach `deb.debian.org` from their build container (through the platform's egress gateway), and
+  `snapshot.debian.org` on a rebuild that pins versions the CDN no longer has; a deployment whose Workers cannot reach
+  them gets `environment_package_install_failed` on those builds. During the
   rollout an agent object or environment builder still on the old code answers `503 sandbox_policy_unconfirmed` for
   such an environment rather than building it without its packages.
 - **Durable Objects** are created by the deploy, from each config's `migrations`.

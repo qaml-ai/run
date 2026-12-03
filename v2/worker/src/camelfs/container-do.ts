@@ -4,7 +4,7 @@ import { EXEC_OUTPUT_LIMITS, readResponseTextBounded, ResponseTooLargeError } fr
 import { decodeVmLineage, getObject } from "./objects.ts";
 import { hostMatches, sandboxAllowedHosts, sandboxNetworkKey, type NetworkPolicy } from "../lib/network-policy.ts";
 import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
-import { DEBIAN_MIRROR_HOSTS, ENV_HOLDER_PROTOCOL, installsPackages, systemPackages, type SandboxEnvironment, type SandboxEnvStatus } from "../lib/sandbox-env.ts";
+import { DEBIAN_MIRROR_HOSTS, DEBIAN_SNAPSHOT_HOST, ENV_HOLDER_PROTOCOL, installsPackages, systemPackages, type SandboxEnvironment, type SandboxEnvStatus } from "../lib/sandbox-env.ts";
 
 declare global {
   namespace Cloudflare {
@@ -23,10 +23,25 @@ const ENV_BIND_KEY = "env-bound-v1";
 const ENV_HOLDER_KEY = "env-holder-v1";
 /** A holder's build container that continues from its system packages' snapshot ({ id }); absent: the bare image. */
 const ENV_BUILD_BASE_KEY = "env-build-base-v1";
+/**
+ * The exact system package versions the environment's first successful build installed, and when it ran. Kept across
+ * rebuilds (another image, an expired snapshot), which install exactly these versions: reproducible builds from the
+ * Debian CDN, whose archive moves on.
+ */
+const ENV_SYSTEM_PINS_KEY = "env-system-pins-v1";
+interface SystemPins { packages: string[]; pins: string[]; at: string }
+
+/** YYYYMMDDTHHMMSSZ: a snapshot.debian.org timestamp. */
+function debianTimestamp(ms: number): string {
+  return new Date(ms).toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
+}
 
 /** The install's own deadline inside the daemon, and the build's (an alarm handler runs at most 15 minutes). */
 const ENV_INSTALL_TIMEOUT_S = 12 * 60;
 const ENV_BUILD_DEADLINE_MS = 13 * 60_000;
+/** One alarm's time for both stages of a build with system packages, and the least the tenant stage gets in it. */
+const ENV_ALARM_BUDGET_MS = 14 * 60_000;
+const ENV_TENANT_STAGE_MIN_MS = 6 * 60_000;
 /** A pending build that has not finished in this long is started again (its alarm was lost). */
 const ENV_BUILD_STALE_MS = 16 * 60_000;
 /** A failed build is retried on request (saving the agent) at most this often: sessions on a broken one must not rebuild it each time. */
@@ -50,6 +65,8 @@ interface EnvHolderRow {
   scope: string;
   state: SandboxEnvStatus["state"];
   snapshot?: { id: string; size: number };
+  /** The system packages this environment's build installed, `name=version`. */
+  systemPackages?: string[];
   /** The system packages' stage, done: the snapshot the tenant stage's container starts from. */
   systemBase?: { id: string; size: number };
   error?: SandboxEnvStatus["error"];
@@ -578,6 +595,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       ...(row.error ? { error: row.error } : {}),
       ...(row.state === "ready" && row.snapshot ? { snapshotBytes: row.snapshot.size, snapshotId: row.snapshot.id } : {}),
       ...(row.buildMs !== undefined ? { buildMs: row.buildMs } : {}),
+      ...(row.systemPackages?.length ? { systemPackages: row.systemPackages } : {}),
       envProtocol: ENV_HOLDER_PROTOCOL,
     };
   }
@@ -604,7 +622,14 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     const now = Date.now();
     const stale = row?.state === "pending" && !this.envBuilding && now - (row.buildStartedAt ?? row.updatedAt) > ENV_BUILD_STALE_MS;
     const retry = row?.state === "failed" && input.retry && now - row.updatedAt >= ENV_RETRY_MIN_MS;
-    if (!row || row.scope !== scope || retry || stale) {
+    if (stale && row?.scope === scope && row.systemBase) {
+      // A build whose system stage is done lost its alarm: resume at the tenant stage.
+      row = { ...row, buildStartedAt: now };
+      await this.ctx.storage.put(ENV_HOLDER_KEY, row);
+      await this.ctx.storage.setAlarm(now + 10);
+      this.orphanAlarmAt = null;
+      console.log(JSON.stringify({ event: "camelfs_env_build_resumed", envKey: input.envKey, scope }));
+    } else if (!row || row.scope !== scope || retry || stale) {
       row = { tenantId: input.tenantId, envKey: input.envKey, spec: input.spec, network: input.network, scope, state: "pending", updatedAt: now };
       await this.ctx.storage.put(ENV_HOLDER_KEY, row);
       await this.ctx.storage.setAlarm(now + 10);
@@ -641,10 +666,24 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     if (!row || this.envBuilding) return this.envBuilding;
     if (row.state !== "pending") return false;
     this.envBuilding = true;
+    const t0 = Date.now();
+    let next = false;
     try {
-      await this.buildEnvironment(row);
+      next = await this.buildEnvironment(row, t0 + ENV_BUILD_DEADLINE_MS);
+      // The tenant stage runs in this same alarm when there is time for it (an alarm runs at most 15 minutes);
+      // otherwise in the next one.
+      const left = ENV_ALARM_BUDGET_MS - (Date.now() - t0);
+      if (next && left >= ENV_TENANT_STAGE_MIN_MS) {
+        const current = await this.ctx.storage.get<EnvHolderRow>(ENV_HOLDER_KEY);
+        next = false;
+        if (current?.state === "pending" && current.systemBase) await this.buildEnvironment(current, t0 + ENV_ALARM_BUDGET_MS);
+      }
     } finally {
       this.envBuilding = false;
+    }
+    if (next) {
+      await this.ctx.storage.setAlarm(Date.now() + 10);
+      this.orphanAlarmAt = null;
     }
     return true;
   }
@@ -657,7 +696,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
    * environment of only system packages is one container under the mirror's egress. A failure at any stage fails the
    * environment; only a finished build is snapshotted for VMs.
    */
-  private async buildEnvironment(row: EnvHolderRow): Promise<void> {
+  private async buildEnvironment(row: EnvHolderRow, deadlineAt: number): Promise<boolean> {
     const t0 = Date.now();
     await this.ctx.storage.put(ENV_HOLDER_KEY, { ...row, buildStartedAt: t0 } satisfies EnvHolderRow);
     const finish = async (update: Partial<EnvHolderRow>) => {
@@ -679,13 +718,16 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     // "system": the apt stage of a two-stage build; "tenant": its second stage; "single": everything in one container.
     const stage: "system" | "tenant" | "single" = system.length && tenantSteps ? (row.systemBase ? "tenant" : "system") : "single";
     const mirrorOnly = system.length > 0 && stage !== "tenant";
-    // Set when the system stage is done: the next alarm runs the tenant stage. It is armed after the build container
-    // is destroyed (destroyContainer deletes the alarm).
+    // Set when the system stage is done: the tenant stage runs next (environmentAlarm).
     let nextStage = false;
+    const pinned = system.length ? await this.ctx.storage.get<SystemPins>(ENV_SYSTEM_PINS_KEY) : undefined;
+    const pins = pinned && pinned.packages.join(" ") === system.join(" ") ? pinned : undefined;
     try {
       // The apt stage reaches only the Debian mirror; every other stage runs under the agent's own network policy
       // (with the package-manager hosts when it installs packages).
-      await this.ctx.storage.put(NETWORK_KEY, mirrorOnly ? [...DEBIAN_MIRROR_HOSTS] : row.network ? sandboxAllowedHosts(row.network) : null);
+      // A rebuild that pins versions may need the snapshot archive for those the CDN no longer has.
+      const mirror = pins ? [...DEBIAN_MIRROR_HOSTS, DEBIAN_SNAPSHOT_HOST] : [...DEBIAN_MIRROR_HOSTS];
+      await this.ctx.storage.put(NETWORK_KEY, mirrorOnly ? mirror : row.network ? sandboxAllowedHosts(row.network) : null);
       if (stage === "tenant") await this.ctx.storage.put(ENV_BUILD_BASE_KEY, { id: row.systemBase!.id });
       else await this.ctx.storage.delete(ENV_BUILD_BASE_KEY);
       const install = await this.proxy("/env/install", "POST", JSON.stringify({
@@ -696,19 +738,21 @@ export class CamelfsContainerDO extends DurableObject<Env> {
         env: row.spec.env ?? {},
         shellEnv: row.network && !mirrorOnly ? LIMITED_EGRESS_SHELL_ENV : {},
         timeoutS: ENV_INSTALL_TIMEOUT_S,
-        ...(system.length ? { system: { packages: system, snapshot: row.spec.debianSnapshot } } : {}),
+        ...(system.length ? { system: { packages: system, ...(pins ? { pins: pins.pins, pinnedAt: pins.at } : {}) } } : {}),
         ...(stage === "system" ? { stage: "system" } : {}),
         ...(stage === "tenant" ? { systemInstalled: true } : {}),
       }), 60_000);
       if (install.status !== 202) {
         await fail("environment_build_failed", `The sandbox refused the environment build (HTTP ${install.status}): ${install.text.slice(0, 500)}`);
-        return;
+        return false;
       }
-      let status: { state: string; error?: string; code?: string; logTail?: string; exitCode?: number; step?: string; stage?: string } = { state: "running" };
+      let status: {
+        state: string; error?: string; code?: string; logTail?: string; exitCode?: number; step?: string; stage?: string; systemInstalled?: string[];
+      } = { state: "running" };
       while (status.state === "running") {
-        if (Date.now() - t0 > ENV_BUILD_DEADLINE_MS) {
-          await fail("environment_build_timeout", `The environment build did not finish within ${Math.round(ENV_BUILD_DEADLINE_MS / 60_000)} minutes (at: ${status.step ?? "start"})`, status.logTail);
-          return;
+        if (Date.now() > deadlineAt) {
+          await fail("environment_build_timeout", `The environment build did not finish within ${Math.round((deadlineAt - t0) / 60_000)} minutes (at: ${status.step ?? "start"})`, status.logTail);
+          return false;
         }
         await new Promise((r) => setTimeout(r, 2_000));
         const res = await this.proxy("/env/status", "GET", undefined, 30_000);
@@ -717,23 +761,32 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       }
       if (status.state !== "ready") {
         await fail(status.code || "environment_build_failed", status.error ?? `The environment build ended ${status.state}`, status.logTail);
-        return;
+        return false;
       }
       if (stage === "system" && status.stage !== "system") {
         await fail("environment_build_failed", "The sandbox did not stop after the system packages (daemon too old?)", status.logTail);
-        return;
+        return false;
+      }
+      // The first build's exact versions are recorded with the environment; rebuilds pin them.
+      const installed = status.systemInstalled ?? [];
+      if (stage !== "tenant" && system.length) {
+        if (!pins && installed.length) {
+          await this.ctx.storage.put(ENV_SYSTEM_PINS_KEY, { packages: system, pins: installed, at: debianTimestamp(t0) } satisfies SystemPins);
+        }
+        await finish({ systemPackages: installed });
       }
       const snapshotter = this.ctx.container as unknown as { snapshotContainer?: (o?: { name?: string }) => Promise<{ id: string; size: number }> };
       if (!snapshotter?.snapshotContainer) {
         await fail("environment_snapshot_unavailable", "This runtime cannot snapshot containers (snapshotContainer)");
-        return;
+        return false;
       }
       if (stage === "system") {
         const base = await snapshotter.snapshotContainer({ name: `${row.envKey}-system` });
         // Still pending: the next alarm runs the tenant stage from this snapshot.
         nextStage = await finish({ systemBase: { id: base.id, size: base.size }, buildStartedAt: Date.now() });
+        return nextStage;
         console.log(JSON.stringify({ event: "camelfs_env_build_system_ready", envKey: row.envKey, buildMs: Date.now() - t0, snapshotBytes: base.size }));
-        return;
+        return false;
       }
       const snap = await snapshotter.snapshotContainer({ name: row.envKey });
       await finish({ state: "ready", snapshot: { id: snap.id, size: snap.size }, error: undefined });
@@ -745,10 +798,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       await this.ctx.storage.delete(NETWORK_KEY);
       await this.ctx.storage.delete(ENV_BUILD_BASE_KEY);
     }
-    if (nextStage) {
-      await this.ctx.storage.setAlarm(Date.now() + 10);
-      this.orphanAlarmAt = null;
-    }
+    return nextStage;
   }
 
   async proxy(

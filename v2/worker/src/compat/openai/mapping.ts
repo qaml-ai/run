@@ -9,7 +9,7 @@
  *   function tool→ camelRun custom tool with `client: true` (parks on a pending input until the tool result arrives)
  */
 import { MAX_ALLOWED_HOSTS, normalizeHostPattern, type NetworkPolicy } from "../../lib/network-policy.ts";
-import { DEBIAN_SNAPSHOT, installsPackages, normalizeSandboxEnvironment, normalizeSystemPackages, validEnvName, type SandboxEnvironment, type SandboxEnvStatus } from "../../lib/sandbox-env.ts";
+import { installsPackages, normalizeSandboxEnvironment, normalizeSystemPackages, validEnvName, type SandboxEnvironment, type SandboxEnvStatus } from "../../lib/sandbox-env.ts";
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../../lib/webhook-url.ts";
 import type { McpServerSpec, RunRecord, RunUsage } from "../../types.ts";
 import { invalid, unsupported } from "./errors.ts";
@@ -503,8 +503,6 @@ export function normalizeHostedEnvironment(raw: Json, id: string, param: string,
     ...(setup_commands.length ? { setup_commands } : {}),
     ...(Object.keys(env).length ? { env } : {}),
   };
-  // System packages install from the Debian snapshot recorded here, with the environment (camelRun's; not returned).
-  if (normalizeSystemPackages(packages.system, "packages.system").length > 0) resource.debian_snapshot = DEBIAN_SNAPSHOT;
   // Validated as camelRun builds it: refused here, not at the first command.
   const sandbox = environmentSandbox(resource);
   const policy = environmentNetworkPolicy(resource);
@@ -569,7 +567,6 @@ export function environmentSandbox(env: EnvironmentResource | { type: "none" }):
         pip: (pk.python as string[] | undefined) ?? [],
         npm: (pk.npm as string[] | undefined) ?? [],
       },
-      ...(typeof env.debian_snapshot === "string" ? { debianSnapshot: env.debian_snapshot } : {}),
       setup: (env.setup_commands as Json[] | undefined) ?? [],
       env: (env.env as Record<string, string> | undefined) ?? {},
     }, "environment");

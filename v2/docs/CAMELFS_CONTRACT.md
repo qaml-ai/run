@@ -206,18 +206,24 @@ image builds again.
 
 ### System packages (protocol 8)
 
-`/env/install` also takes `system: { packages, snapshot }` (Debian names, `name` or `name=version`; a
-snapshot.debian.org timestamp `YYYYMMDDTHHMMSSZ`), `stage: "system"` and `systemInstalled: true`.
+`/env/install` also takes `system: { packages, pins?, pinnedAt? }` (Debian names, `name` or `name=version`; `pins`:
+the `name=version` list an earlier build of the environment installed, and `pinnedAt` its time, `YYYYMMDDTHHMMSSZ`),
+`stage: "system"` and `systemInstalled: true`. `/env/status` reports `systemInstalled`: every package the step
+installed or changed, `name=version`.
 
 - The system step runs first and is the daemon's only run of an image program as root: `apt-get update` and
   `apt-get install -y --no-install-recommends --no-remove`, with no_new_privs, `DEBIAN_FRONTEND=noninteractive` and no
   tenant variable. Its sources (`/etc/camelrun/apt/sources.list`, the image's own are not read) are trixie, trixie-updates
-  and trixie-security from `https://snapshot.debian.org/archive/{debian,debian-security}/<snapshot>/`, each
-  `[signed-by=/usr/share/keyrings/debian-archive-keyring.pgp]`. Insecure, weak and unauthenticated repositories are
+  and trixie-security from `https://deb.debian.org/{debian,debian-security}`, each
+  `[signed-by=/usr/share/keyrings/debian-archive-keyring.pgp]` (deb.debian.org answers itself, through its CDN; no
+  redirect to another host). With `pins`, the same three at `https://snapshot.debian.org/archive/{debian,debian-security}/<pinnedAt>/`
+  follow, `[signed-by=… check-valid-until=no]` (a past snapshot's Release file has expired by design; its signature is
+  still checked), for pinned versions the CDN no longer has. apt is given the requested packages, each at its pinned
+  version when a pin names it, and every other pinned package the image does not have, at its pinned version; the
+  image's own packages keep the image's version. Insecure, weak and unauthenticated repositories are
   refused (`Acquire::AllowInsecureRepositories=false`, `AllowWeakRepositories=false`,
   `AllowDowngradeToInsecureRepositories=false`, `APT::Get::AllowUnauthenticated=false`, `update --error-on=any`).
-  `Acquire::Check-Valid-Until=false` is set because a pinned snapshot's Release file is past its expiry by design; its
-  signature is still checked. Unpinned packages dpkg already has installed are skipped (no network then).
+  Unpinned packages dpkg already has installed are skipped (no network then).
 - It is refused (`environment_build_failed`) unless the daemon runs as root in a container where no tenant process has
   started and no environment is active.
 - After apt: processes the install left are killed; `/etc/ld.so.preload` fails the build with
@@ -225,18 +231,21 @@ snapshot.debian.org timestamp `YYYYMMDDTHHMMSSZ`), `stage: "system"` and `system
   just installed); a changed or group/world-writable daemon binary fails it the same way; the setuid, setgid and
   `security.capability` bits of every file that was not privileged before the install (on the root filesystem's own
   device) are stripped and named in the log; the egress CA the build trusted is removed; apt's lists and downloads are
-  deleted. `/etc/camelrun/env-system.json` (root-owned) records `{ envKey, packages, snapshot, installed, stripped }`.
+  deleted. `/etc/camelrun/env-system.json` (root-owned) records `{ envKey, packages, pins, installed, stripped }`.
 - `stage: "system"` stops there (no manifest; status `stage: "system"`). Another tenant step in that request is a 400.
   `systemInstalled: true` (a container restored from that stage's snapshot) never runs apt: the record must name the
-  same `envKey`, packages and snapshot, or the build fails.
+  same `envKey` and packages, or the build fails.
 - Errors: apt's "Unable to locate package", "has no installation candidate", "Version … was not found" →
   `environment_package_not_found`; any other apt failure (a dependency, the mirror unreachable) →
   `environment_package_install_failed`; both carry apt's `E:`/`W:` lines, clipped to 1500 bytes.
 
 The holder (`CamelfsContainerDO`, role environment) runs an environment with system packages and tenant steps in two
-containers, one alarm each: the first from the image with egress limited to `snapshot.debian.org`
-(`DEBIAN_MIRROR_HOSTS`), snapshotted as `<envKey>-system`; the second restored from it under the agent's network
-policy, snapshotted for VMs. An environment of system packages alone is one container under the mirror's egress. Its
+containers, in one alarm when the second has at least 6 of its 14 minutes left (else the next alarm; a build whose
+alarm was lost resumes at the second container on its next use): the first from the image with egress limited to
+`deb.debian.org` (`DEBIAN_MIRROR_HOSTS`; plus `snapshot.debian.org` on a pinned rebuild), snapshotted as
+`<envKey>-system`; the second restored from it under the agent's network policy, snapshotted for VMs. The holder keeps
+the first successful build's `systemInstalled` and its time (`env-system-pins-v1`, across image changes) and sends them
+as `pins` and `pinnedAt` on every rebuild. An environment of system packages alone is one container under the mirror's egress. Its
 status carries `envProtocol: 2`; the Worker refuses a holder status without it for such an environment
 (`503 sandbox_policy_unconfirmed`), and the agent's object must report sandbox policy 6 before such a config is stored.
 

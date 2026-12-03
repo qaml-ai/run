@@ -5,12 +5,14 @@ Run by env-system-e2e.sh beside the real daemon (the privileged container's PID 
 the daemon for an environment build through its API, as the Worker's holder does, then mounts a VM in the same
 container and runs commands in the tenant shell (uid 1000).
 
-  single:   units, tree and sudo install from snapshot.debian.org (apt, signature checks on); the tenant runs them as
+  single:   units, tree and sudo install from deb.debian.org (apt, signature checks on); the tenant runs them as
             uid 1000 with no_new_privs; sudo's setuid bit is stripped (sudo cannot raise anything); no /etc/ld.so.preload;
             the daemon binary is unchanged; the platform CA is not left trusted; apt's lists are cleaned.
   system:   the two-stage build's first stage: apt only, no manifest (the shell then commits this container).
   tenant:   the second stage, in a container from that commit: no apt, setup commands as the tenant use units.
   unknown:  a package Debian does not have fails with environment_package_not_found, apt's message clipped.
+  pinned:   a rebuild with the versions single recorded (E2E_PINS) installs exactly those, deb.debian.org first and
+            snapshot.debian.org at the recorded time for the rest.
   offline:  no network: the build fails cleanly with environment_package_install_failed; nothing is left installed.
 """
 import hashlib
@@ -26,7 +28,8 @@ import urllib.error
 import urllib.request
 
 TOKEN = os.environ["E2E_TOKEN"]
-SNAPSHOT = os.environ.get("E2E_DEBIAN_SNAPSHOT", "20261201T000000Z")
+PINS = [p for p in os.environ.get("E2E_PINS", "").split(",") if p]
+PINNED_AT = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
 DAEMON = "http://127.0.0.1:8080"
 DAEMON_BIN = "/usr/local/bin/camelfs-cf-containerd"
 BLOBS = tempfile.mkdtemp(prefix="blobs-")
@@ -135,7 +138,7 @@ def main():
         except Exception:
             time.sleep(0.1)
     key = "env-e2e-system-" + ("stage" if mode in ("system", "tenant") else mode)
-    system = {"packages": ["units", "tree", "sudo"], "snapshot": SNAPSHOT}
+    system = {"packages": ["units", "tree", "sudo"]}
     if mode == "single":
         before = sha(DAEMON_BIN)
         st = build({"envKey": key, "system": system, "env": {"MODE": "e2e"}, "timeoutS": 840}, mode)
@@ -146,8 +149,9 @@ def main():
         log = st.get("logTail", "")
         check("apt-get install units tree sudo" in log, "[single] apt-get install ran", log[-800:])
         src = open("/etc/camelrun/apt/sources.list").read()
-        check(f"https://snapshot.debian.org/archive/debian/{SNAPSHOT}/ trixie main" in src and src.count("signed-by=") == 3,
-              "[single] sources: only the signed snapshot archive", src)
+        check("https://deb.debian.org/debian trixie main" in src and "https://deb.debian.org/debian-security trixie-security main" in src
+              and src.count("signed-by=") == 3 and "snapshot" not in src, "[single] sources: only the signed CDN archive", src)
+        print("PINS=" + ",".join(installed), flush=True)
         check(sha(DAEMON_BIN) == before, "[single] the daemon binary is unchanged")
         lists = [f for f in os.listdir("/var/lib/apt/lists") if f not in ("lock", "partial", "auxfiles")]
         check(not lists, "[single] apt lists are cleaned", lists)
@@ -164,12 +168,12 @@ def main():
         works("vm_sys_single", "has the environment's variables", "echo $MODE", "e2e")
         call("/unmount", {"vmId": "vm_sys_single"})
     elif mode == "system":
-        st = build({"envKey": key, "system": {"packages": ["units"], "snapshot": SNAPSHOT}, "stage": "system", "timeoutS": 840}, mode)
+        st = build({"envKey": key, "system": {"packages": ["units"]}, "stage": "system", "timeoutS": 840}, mode)
         check(st.get("state") == "ready" and st.get("stage") == "system", "[system] the system stage is ready", st)
         check(not os.path.exists("/etc/camelrun/env.json"), "[system] no manifest after the system stage")
         check(os.path.exists("/etc/camelrun/env-system.json"), "[system] the stage's record")
     elif mode == "tenant":
-        st = build({"envKey": key, "system": {"packages": ["units"], "snapshot": SNAPSHOT}, "systemInstalled": True,
+        st = build({"envKey": key, "system": {"packages": ["units"]}, "systemInstalled": True,
                     "setup": [{"command": "units -t '2 inch' cm > \"$CAMELRUN_ENV/conv\"; id -u > \"$CAMELRUN_ENV/uid\""}], "timeoutS": 600}, mode)
         check(st.get("state") == "ready", "[tenant] the tenant stage is ready", st)
         check("apt-get" not in st.get("logTail", ""), "[tenant] apt did not run again", st.get("logTail", "")[-600:])
@@ -180,17 +184,25 @@ def main():
         works("vm_sys_tenant", "setup ran as 1000", "cat $CAMELRUN_ENV/uid", "1000")
         call("/unmount", {"vmId": "vm_sys_tenant"})
     elif mode == "unknown":
-        st = build({"envKey": key, "system": {"packages": ["units", "camelrun-no-such-package"], "snapshot": SNAPSHOT}, "timeoutS": 600}, mode)
+        st = build({"envKey": key, "system": {"packages": ["units", "camelrun-no-such-package"]}, "timeoutS": 600}, mode)
         check(st.get("state") == "failed" and st.get("code") == "environment_package_not_found"
               and "camelrun-no-such-package" in st.get("error", ""), "[unknown] environment_package_not_found", st)
         check(len(st.get("error", "")) < 2000, "[unknown] apt's message is clipped")
         check(not os.path.exists("/etc/camelrun/env.json") and not os.path.exists("/etc/camelrun/env-system.json"),
               "[unknown] nothing is left installed")
         check(not os.path.exists("/usr/bin/units"), "[unknown] units was not half-installed")
+    elif mode == "pinned":
+        check(any(p.startswith("units=") for p in PINS), "[pinned] got the first build's versions", PINS)
+        st = build({"envKey": key, "system": {"packages": ["units", "tree", "sudo"], "pins": PINS, "pinnedAt": PINNED_AT}, "timeoutS": 840}, mode)
+        check(st.get("state") == "ready", "[pinned] ready", st)
+        check(sorted(st.get("systemInstalled") or []) == sorted(PINS), "[pinned] installed exactly the recorded versions",
+              f"{st.get('systemInstalled')} vs {PINS}")
+        src = open("/etc/camelrun/apt/sources.list").read()
+        check(src.count("check-valid-until=no") == 3 and f"snapshot.debian.org/archive/debian/{PINNED_AT}/" in src, "[pinned] snapshot lines for pinned versions", src)
     elif mode == "offline":
-        st = build({"envKey": key, "system": {"packages": ["units"], "snapshot": SNAPSHOT}, "timeoutS": 300}, mode)
+        st = build({"envKey": key, "system": {"packages": ["units"]}, "timeoutS": 300}, mode)
         check(st.get("state") == "failed" and st.get("code") == "environment_package_install_failed"
-              and "snapshot.debian.org" in st.get("error", ""), "[offline] environment_package_install_failed", st)
+              and "deb.debian.org" in st.get("error", ""), "[offline] environment_package_install_failed", st)
         check(not os.path.exists("/etc/camelrun/env.json") and not os.path.exists("/etc/camelrun/env-system.json"),
               "[offline] nothing is left installed")
     return finish()

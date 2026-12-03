@@ -125,7 +125,7 @@ import {
 } from "./multiagent.ts";
 import * as memory from "./memory.ts";
 import { bindingOf, prefixBinding, registerVaultRoutes, sessionVaultIds, vaultBindingChanged, withVaultCredentials, type SessionVaults } from "./vaults.ts";
-import { DEBIAN_SNAPSHOT, normalizeSandboxEnvironment, type SandboxEnvironment } from "../../lib/sandbox-env.ts";
+import { normalizeSandboxEnvironment, type SandboxEnvironment } from "../../lib/sandbox-env.ts";
 
 export type InternalFetch = (req: Request, env: Env, ctx: ExecutionContext) => Response | Promise<Response>;
 
@@ -823,13 +823,11 @@ function normalizeEnvConfig(raw: unknown): Json {
  * The camelRun sandbox environment of an environment's `packages` (null: none). Its packages install once (apt as
  * root in a build container that reaches only the Debian mirror, the others as the sandbox user), and every session's
  * VM boots from the snapshot. Under `limited` networking packages need `allow_package_managers`, as at Anthropic.
- * `debianSnapshot` is the Debian snapshot timestamp recorded with the environment (`EnvDoc.debianSnapshot`).
  */
-function environmentSandbox(cfg: Json, debianSnapshot?: string): SandboxEnvironment | null {
+function environmentSandbox(cfg: Json): SandboxEnvironment | null {
   const packages = recordedPackages(cfg.packages);
   const sandbox = normalizeSandboxEnvironment({
     packages: { system: packages.apt, pip: packages.pip, npm: packages.npm, cargo: packages.cargo, go: packages.go, gem: packages.gem },
-    ...(debianSnapshot ? { debianSnapshot } : {}),
   }, "config");
   const net = (cfg.networking ?? {}) as Json;
   if (sandbox && net.type === "limited" && !net.allow_package_managers) {
@@ -848,14 +846,14 @@ function sessionPolicy(
   cmaEnv: Env,
   environment: Json | null,
   agent: Json,
-  opts?: { imported?: boolean; debianSnapshot?: string },
+  opts?: { imported?: boolean },
 ): { network: NetworkPolicy | null; workspace: WorkspaceAccess | undefined; sandbox: SandboxEnvironment | null } {
   const workspace = sessionWorkspace(environment, useCloudflareCamelfsBackend(cmaEnv));
   if (!environment) return { network: NO_NETWORK, workspace, sandbox: null };
   const network = sessionNetwork(environment, agent, opts);
   let sandbox: SandboxEnvironment | null = null;
   try {
-    sandbox = environmentSandbox((environment.config ?? {}) as Json, opts?.debianSnapshot);
+    sandbox = environmentSandbox((environment.config ?? {}) as Json);
   } catch (err) {
     if (!opts?.imported) throw err;
   }
@@ -950,22 +948,6 @@ function normalizeEnvConfigLenient(raw: unknown): Json {
     networking = { allow_mcp_servers: false, allow_package_managers: false, allowed_hosts: [], type: "limited" };
   }
   return { networking, packages: recordedPackages(cfg.packages), type: "cloud" };
-}
-
-/**
- * An environment's stored document: the environment as Anthropic returns it, and (camelRun's, never returned) the
- * Debian snapshot its apt packages install from, recorded when its config is written so rebuilds install the same
- * versions.
- */
-type EnvDoc = { environment: Json; debianSnapshot?: string };
-
-function envDocFor(environment: Json, debianSnapshot?: string): EnvDoc {
-  const apt = recordedPackages(((environment.config ?? {}) as Json).packages).apt;
-  return apt.length > 0 ? { environment, debianSnapshot: debianSnapshot ?? DEBIAN_SNAPSHOT } : { environment };
-}
-
-async function envSnapshotOf(cma: Cma, id: string): Promise<string | undefined> {
-  return ((await cma.tenant.compatGet(NS_ENV, id)) as EnvDoc | null)?.debianSnapshot;
 }
 
 async function loadEnv(cma: Cma, id: string): Promise<Json> {
@@ -2352,7 +2334,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       updated_at: now,
     };
     environmentWorkspace(environment.metadata); // validates camelrun.workspace / camelrun.read_only_paths
-    await cma.tenant.compatPut(NS_ENV, environment.id, envDocFor(environment));
+    await cma.tenant.compatPut(NS_ENV, environment.id, { environment });
     return envResponse(c, environment);
   }));
   app.get("/v1/environments", route(READ, async (c, cma) => {
@@ -2370,12 +2352,10 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     const next: Json = { ...env, updated_at: new Date().toISOString() };
     if (typeof body.name === "string" && body.name.trim() && body.name.length <= 256) next.name = body.name;
     if (body.description !== undefined) next.description = typeof body.description === "string" ? body.description : null;
-    const newConfig = body.config !== undefined && body.config !== null;
-    if (newConfig) next.config = normalizeEnvConfig(body.config);
+    if (body.config !== undefined && body.config !== null) next.config = normalizeEnvConfig(body.config);
     if (body.metadata !== undefined) next.metadata = normalizeMetadata(body.metadata, env.metadata as Record<string, string>);
     environmentWorkspace(next.metadata);
-    // A new config records the current Debian snapshot; otherwise the environment keeps its own.
-    await cma.tenant.compatPut(NS_ENV, env.id as string, envDocFor(next, newConfig ? undefined : await envSnapshotOf(cma, env.id as string)));
+    await cma.tenant.compatPut(NS_ENV, env.id as string, { environment: next });
     return envResponse(c, next);
   }));
   app.delete("/v1/environments/:id", route(WRITE, async (c, cma) => {
@@ -2386,7 +2366,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
   app.post("/v1/environments/:id/archive", route(WRITE, async (c, cma) => {
     const env = await loadEnv(cma, pid(c, "Environment"));
     const next = env.archived_at ? env : { ...env, archived_at: new Date().toISOString() };
-    await cma.tenant.compatPut(NS_ENV, env.id as string, envDocFor(next, await envSnapshotOf(cma, env.id as string)));
+    await cma.tenant.compatPut(NS_ENV, env.id as string, { environment: next });
     return envResponse(c, next);
   }));
   app.all("/v1/environments/:id/work/*", unsupported("self-hosted environment work queues"));
@@ -2464,7 +2444,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     // Every file and memory store exists (in this tenant) before anything is created.
     for (const r of resourceInputs) await readFileMeta(cma, r.fileId);
     const mounts = await memory.prepareMemoryMounts(memCtx(cma), memoryInputs);
-    const envDoc = authorized.docs[1] as EnvDoc | null;
+    const envDoc = authorized.docs[1] as { environment: Json } | null;
     if (!envDoc) throw notFound("Environment", body.environment_id as string);
     const env = envDoc.environment;
     if (env.archived_at) throw invalid(`Environment '${String(env.id)}' is archived`);
@@ -2493,11 +2473,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     const camelKey = `cma_${id}`;
     // The environment's networking and workspace policy are read once, here: the session keeps them, as its agent
     // config is kept.
-    const policy = sessionPolicy(cma.env, env, snapshot, { debianSnapshot: envDoc.debianSnapshot });
-    // An environment stored before its apt packages could install (an import) records its snapshot now, at first use.
-    if (policy.sandbox?.debianSnapshot && !envDoc.debianSnapshot) {
-      await cma.tenant.compatPut(NS_ENV, env.id as string, { ...envDoc, debianSnapshot: policy.sandbox.debianSnapshot });
-    }
+    const policy = sessionPolicy(cma.env, env, snapshot);
     const network = policy.network;
     // A read_only memory store's directory is a read-only path of the workspace, enforced by the sandbox and the
     // lineage (holder policy).
@@ -2841,27 +2817,26 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
         await cma.tenant.compatPut(NS_AGENT, agent.id as string, { agent });
       },
       createEnvironment: async (environment) => {
-        await cma.tenant.compatPut(NS_ENV, environment.id as string, envDocFor({
-          id: environment.id,
-          archived_at: environment.archived_at ?? null,
-          config: normalizeEnvConfigLenient(environment.config),
-          created_at: environment.created_at ?? new Date().toISOString(),
-          description: typeof environment.description === "string" ? environment.description : null,
-          metadata: normalizeMetadata(environment.metadata ?? {}),
-          name: typeof environment.name === "string" ? environment.name : String(environment.id),
-          scope: environment.scope === "account" ? "account" : "organization",
-          type: "environment",
-          updated_at: environment.updated_at ?? new Date().toISOString(),
-        }));
+        await cma.tenant.compatPut(NS_ENV, environment.id as string, {
+          environment: {
+            id: environment.id,
+            archived_at: environment.archived_at ?? null,
+            config: normalizeEnvConfigLenient(environment.config),
+            created_at: environment.created_at ?? new Date().toISOString(),
+            description: typeof environment.description === "string" ? environment.description : null,
+            metadata: normalizeMetadata(environment.metadata ?? {}),
+            name: typeof environment.name === "string" ? environment.name : String(environment.id),
+            scope: environment.scope === "account" ? "account" : "organization",
+            type: "environment",
+            updated_at: environment.updated_at ?? new Date().toISOString(),
+          },
+        });
       },
       createSession: async (session, messages, files) => {
         const camelKey = `cma_${session.id as string}`;
         // An imported session runs under its environment's policy, as a new session on it does (sessionPolicy).
         const envDoc = await cma.tenant.compatGet(NS_ENV, String(session.environment_id ?? ""));
-        const { network, workspace, sandbox } = sessionPolicy(cma.env, (envDoc?.environment as Json | undefined) ?? null, session.agent as Json, {
-          imported: true,
-          debianSnapshot: (envDoc as EnvDoc | null)?.debianSnapshot,
-        });
+        const { network, workspace, sandbox } = sessionPolicy(cma.env, (envDoc?.environment as Json | undefined) ?? null, session.agent as Json, { imported: true });
         const config: AgentUpsertInput = {
           ...camelConfigFor(session.agent as Json, { model: await modelRoute(cma) }),
           ...(network ? { network } : {}),

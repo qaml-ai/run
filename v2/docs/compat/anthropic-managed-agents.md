@@ -871,9 +871,9 @@ nothing runs on the bare image instead.
   only the package-manager hosts.
 - `apt`: any Debian trixie package, pinned as at Anthropic with `"name=version"` (`400` for anything outside Debian's
   name and version grammar: an architecture, release, URL, `.deb`, PPA or option). They come only from Debian's signed
-  archive at a snapshot.debian.org timestamp camelRun records with the environment when its config is written (never
-  returned), so a rebuild installs the same versions. `apt-get install --no-install-recommends` runs as root **at build
-  time only**, in a build container that reaches only `snapshot.debian.org`; sessions run as uid 1000 under the
+  archive on the Debian CDN (`deb.debian.org`); the exact versions the first build installed are recorded with the
+  environment and pinned on rebuilds. `apt-get install --no-install-recommends` runs as root **at build
+  time only**, in a build container that reaches only the Debian mirror; sessions run as uid 1000 under the
   environment's networking, unchanged. Setuid bits the packages add are stripped. Packages the image already has
   (`git`, `curl`, `jq`, `build-essential`, `python3`, `ripgrep`, …) need no install. A package Debian does not have
   fails the build with `environment_package_not_found`, an apt failure with `environment_package_install_failed`, a
