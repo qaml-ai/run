@@ -1,5 +1,5 @@
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
-import { createRegistry, defineExtension, type Extension, type TaskId } from "@earendil-works/pi-durable";
+import { createRegistry, defineExtension, section, type Extension, type TaskId } from "@earendil-works/pi-durable";
 import type { CodemodeGlobal } from "@earendil-works/pi-durable/codemode";
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
@@ -18,6 +18,7 @@ import type { SkillRecord } from "../skills.ts";
 import type { AgentConfig } from "../types.ts";
 import { systemPromptExtension } from "./agent-change.ts";
 import type { PiAgentHost } from "./agent-engine.ts";
+import { MEMORY_FILE_PROMPT_LINE } from "./dream-core.ts";
 import { createCloudflareImageProcessor } from "./camelfs-env.ts";
 import { createCodemodeAttachmentsExtension, sqlAttachmentStore } from "./codemode-attachments.ts";
 import { createCamelRunCodemodeExtension } from "./codemode-extension.ts";
@@ -67,6 +68,7 @@ interface RegistryDependencies {
   reservedDelegatedCostUsd(tracker: ActiveRunTracker): number;
   persistTrackerProgress(tracker: ActiveRunTracker): void;
   buildCustomAndWebExtension(cfg: AgentConfig): Extension;
+  memoryFileWritten(): boolean;
 }
 
 function registryService(deps: RegistryDependencies) {
@@ -220,6 +222,27 @@ function registryService(deps: RegistryDependencies) {
           env: host.env,
           tenantId: cfg.tenantId,
           getResolvedSkills: () => deps.getResolvedSkills(),
+        }),
+      );
+    }
+
+    if (!snap.extension("camelrun-memory-file")) {
+      // After a dream wrote /workspace/MEMORY.md, one constant line says so (prompt-cache stable), when the agent has
+      // a tool that can read it.
+      registry.install(
+        defineExtension({
+          name: "camelrun-memory-file",
+          sections: [
+            section(
+              "memory_file",
+              async () => {
+                const builtins = host.readConfigOrNull()?.builtins ?? [];
+                const canRead = builtins.includes("files") || builtins.includes("bash") || builtins.includes("codemode");
+                return canRead && deps.memoryFileWritten() ? MEMORY_FILE_PROMPT_LINE : undefined;
+              },
+              { tag: false },
+            ),
+          ],
         }),
       );
     }

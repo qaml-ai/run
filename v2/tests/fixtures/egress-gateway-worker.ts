@@ -11,6 +11,11 @@ export default {
     const url = new URL(request.url);
     const exports = (ctx as unknown as { exports: { CamelfsEgressGateway: (o: { props: { allowedHosts: string[] } }) => Fetcher } }).exports;
     const gateway = exports.CamelfsEgressGateway({ props: { allowedHosts: ["origin.test"] } });
+    // `/headers/<rest>`: the gateway's response headers for `/<rest>`, as the container's intercept receives them.
+    if (url.pathname.startsWith("/headers/")) {
+      const res = await gateway.fetch(new Request(`http://origin.test/${url.pathname.slice("/headers/".length)}`, request));
+      return Response.json({ status: res.status, headers: [...res.headers], body: await res.text() });
+    }
     const target = url.pathname === "/blocked" ? "http://other.test/" : `http://origin.test${url.pathname.replace(/^\/gw/, "")}`;
     return gateway.fetch(new Request(target, request));
   },

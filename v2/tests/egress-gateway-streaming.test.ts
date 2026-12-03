@@ -70,6 +70,9 @@ before(() => {
           handler: async (request: Request) => {
             const url = new URL(request.url);
             if (url.hostname !== "origin.test") return new Response("wrong origin", { status: 500 });
+            if (url.pathname === "/hop") {
+              return new Response("small body", { headers: { "Content-Type": "text/plain", Connection: "close", "Keep-Alive": "timeout=5", "X-Origin": "kept" } });
+            }
             if (url.pathname === "/upload") {
               const hash = createHash("sha256");
               let bytes = 0;
@@ -137,4 +140,17 @@ test("a host outside the allowed hosts is still refused", async () => {
   assert.equal(res.status, 403);
   assert.equal(res.headers.get("x-camelrun-egress"), "blocked");
   await res.arrayBuffer();
+});
+
+// The platform's interception honoured the upstream's hop-by-hop headers: every proxied response closed the container's
+// connection, and that path reordered response bytes on the pilot (2026-12-03). The gateway hands back the origin's
+// response without them; its own headers, status and body are unchanged.
+test("the gateway drops the origin's hop-by-hop headers and keeps the rest", async () => {
+  const res = await mf.dispatchFetch("http://sandbox.test/headers/hop");
+  const out = await res.json() as { status: number; headers: Array<[string, string]>; body: string };
+  const names = out.headers.map(([k]) => k);
+  assert.equal(out.status, 200);
+  assert.equal(out.body, "small body");
+  assert.ok(!names.includes("connection") && !names.includes("keep-alive"), `hop-by-hop headers reached the container: ${names}`);
+  assert.deepEqual(out.headers.filter(([k]) => k === "x-origin" || k === "content-type"), [["content-type", "text/plain"], ["x-origin", "kept"]]);
 });

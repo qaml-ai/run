@@ -104,9 +104,21 @@ import { PiHarnessHost } from "./harness-host.ts";
 import type { AlarmJobs } from "../lib/alarm-jobs.ts";
 import { persistPiImage, storedPiImage } from "./image-storage.ts";
 import {
+  cleanMemoryDoc,
+  DREAM_SYSTEM_PROMPT,
+  dreamChunkBudgetChars,
+  dreamChunks,
+  dreamItemLine,
+  dreamUserPrompt,
+} from "./dream-core.ts";
+
+/** Chunks (model requests) one dream folds at most; the rest of the history waits for the next pass. */
+const DREAM_MAX_CHUNKS = 8;
+import {
   CamelRunUserEntry,
   copyPiEntriesToConversation,
   importLegacyTranscriptToPi,
+  mapPiHistoryMessage,
   type ImportedEntryMeta,
   type LegacyCompactionRow,
   type MappedHistoryResult,
@@ -119,6 +131,7 @@ import {
   completePiModel,
   agentThinkingLevel,
   assertModelCostResolved,
+  getModelContextWindow,
   parsePiModelRef,
   prefetchedCredentialsFor,
   resolveTenantByokProvider,
@@ -308,6 +321,7 @@ export class PiAgentEngine {
         handleInputExpired: inputId => this.handleInputExpired(inputId),
         handleInputCancelled: inputId => this.handleInputCancelled(inputId),
       }),
+      memoryFileWritten: () => this.memoryFileWritten(),
     });
     const progressLayer = PiRunTracker.layer({
       host,
@@ -3021,6 +3035,12 @@ export class PiAgentEngine {
     path: string;
     commit: string;
     summary: string;
+    /** Model requests this pass made (one per chunk of new history). */
+    chunks: number;
+    /** The newest history position folded into MEMORY.md so far. */
+    consolidatedThrough: number;
+    /** History is left for the next pass (a pass folds at most `DREAM_MAX_CHUNKS` chunks). */
+    remaining: boolean;
   }> {
     const cfg = await this.resolveDefaultConfig(this.host.getConfig());
     // Before the model call: a read-only MEMORY.md would be refused by the lineage after it was paid for.
@@ -3037,48 +3057,131 @@ export class PiAgentEngine {
       // MEMORY.md doesn't exist yet
     }
 
-    const history = (await this.getHistory({ before: Number.MAX_SAFE_INTEGER, limit: 100 })) ?? {
-      messages: [],
-      compaction: null,
-      nextAfter: 0,
-    };
+    // The history this file has not seen: every message after the last pass, verbatim, oldest first (pi's public
+    // entry pages; compacted turns included). Before 2026-12, a dream read only the newest 100 messages.
+    const ref = parsePiModelRef(cfg.model, this.host.env);
+    const contextWindow = getModelContextWindow(cfg.model) ?? (ref.provider === "mock" ? 128_000 : null);
+    if (!contextWindow) {
+      throw new ApiError(502, "dream_model_window_unknown", `Dreaming needs the context window of ${cfg.model}, which is not known`);
+    }
+    const budget = dreamChunkBudgetChars({ contextWindow, maxTokens: 16_000 }, existingMemory.length);
+    const doneThrough = Number(
+      this.host.ctx.storage.sql.exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = 'dream_consolidated_through'`).toArray()[0]?.v ?? 0,
+    );
+    await this.ensureStarted();
+    const conv = await this.getRootConversation();
     const lines: string[] = [];
-    if (history.compaction?.summary) {
-      lines.push(`Prior summary:\n${history.compaction.summary}`);
+    const seqs: number[] = [];
+    let cursor: import("@earendil-works/pi-durable").Cursor | undefined;
+    let run: string | null = null;
+    let more = false;
+    if (conv) {
+      for (;;) {
+        const page = await conv.entries({ order: "ascending", minEntryId: (doneThrough + 1) as EntryId }, 128, cursor, BG);
+        for (const e of page.items) {
+          const m = mapPiHistoryMessage(e, undefined, run);
+          if (!m) continue;
+          if (m.role === "user") run = m.runId;
+          const c = m.content as { text?: string; toolCalls?: Array<{ name: string; argumentsJson: string }>; toolName?: string };
+          let text = c.text ?? "";
+          if (m.role === "assistant" && c.toolCalls?.length) {
+            text = [text, ...c.toolCalls.map((t) => `[tool call ${t.name}] ${t.argumentsJson.slice(0, 500)}`)].filter(Boolean).join("\n");
+          }
+          if (!text.trim() || (m.role !== "user" && m.role !== "assistant" && m.role !== "tool")) continue;
+          lines.push(dreamItemLine({ seq: m.seq, role: m.role, createdAt: m.createdAt, text, toolName: c.toolName }));
+          seqs.push(m.seq);
+        }
+        if (!page.next || page.items.length === 0) break;
+        cursor = page.next;
+        // Stop reading once this pass has its chunks: the rest waits for the next pass.
+        if (lines.reduce((n, l) => n + l.length + 2, 0) > budget * DREAM_MAX_CHUNKS) {
+          more = true;
+          break;
+        }
+      }
     }
-    for (const m of history.messages.slice(-80)) {
-      const text = typeof m.content.text === "string" ? m.content.text : JSON.stringify(m.content);
-      if (text) lines.push(`[${m.role}]: ${text.slice(0, 3_000)}`);
-    }
-    const transcript = lines.join("\n\n").slice(-160_000);
+    const allChunks = dreamChunks(lines, budget);
+    const chunks = allChunks.slice(0, DREAM_MAX_CHUNKS);
+    more ||= allChunks.length > chunks.length;
+    const lastSeq = chunks.length ? seqs[chunks.slice(0, chunks.length).reduce((n, c) => n + c.length, 0) - 1]! : doneThrough;
 
     const prefetchedCredentials = prefetchedCredentialsFor(this.host.env, cfg.model, cfg.keyScope, prefetchedProvider);
+    let memory = existingMemory;
+    for (let i = 0; i < chunks.length; i++) {
+      const completion = await completePiModel({
+        env: this.host.env,
+        tenantId: cfg.tenantId,
+        agentId: cfg.id,
+        definitionSlug: cfg.definition ?? "",
+        billingMode: isByok ? "byok" : "platform",
+        model: cfg.model,
+        keyScope: cfg.keyScope ?? null,
+        prefetchedCredentials,
+        instructions: DREAM_SYSTEM_PROMPT,
+        messages: [
+          {
+            role: "user",
+            content: dreamUserPrompt(memory, chunks[i]!, i + 1, chunks.length, more),
+            timestamp: Date.now(),
+          },
+        ],
+      });
+      // MONEY: each chunk's charge is recorded as soon as its call returns, before the next call or the write.
+      await this.oweDreamCompletion(cfg, completion, isByok);
+      const next = cleanMemoryDoc(completion.text);
+      if (!next) {
+        throw new ApiError(502, "dream_empty", "The model answered an empty MEMORY.md; nothing was written");
+      }
+      memory = next;
+    }
+    const finalDoc = memory.trim() || "# Consolidated Agent Memory";
 
-    const completion = await completePiModel({
-      env: this.host.env,
-      tenantId: cfg.tenantId,
-      agentId: cfg.id,
-      definitionSlug: cfg.definition ?? "",
-      billingMode: isByok ? "byok" : "platform",
-      model: cfg.model,
-      keyScope: cfg.keyScope ?? null,
-      prefetchedCredentials,
-      instructions: [
-        "Consolidate durable lessons, user preferences, and repository architecture notes into clean Markdown for /workspace/MEMORY.md.",
-        existingMemory ? `Existing MEMORY.md:\n${existingMemory}` : "",
-      ]
-        .filter(Boolean)
-        .join("\n\n"),
-      messages: [
-        {
-          role: "user",
-          content: transcript || "Consolidate agent memory.",
-          timestamp: Date.now(),
-        },
-      ],
+    const writeOut = await cfs.write(lineage, {
+      ref: branch,
+      holder: cfg.id,
+      author: `agent:${cfg.id}`,
+      message: "dream: consolidate MEMORY.md",
+      puts: [{ path: "MEMORY.md", content: finalDoc + "\n", mode: 0o644 }],
     });
 
-    const finalDoc = completion.text.trim() || "# Consolidated Agent Memory\n";
+    const tenantStub = getTenantStub(this.host.env, cfg.tenantId);
+    void tenantStub.updateRepoCommit(repoId, writeOut.commit).catch(() => {});
+
+    this.host.ctx.storage.sql.exec(
+      `INSERT OR REPLACE INTO runtime_kv (k, v) VALUES ('dream_consolidated_through', ?1)`,
+      String(lastSeq),
+    );
+    this.host.ctx.storage.sql.exec(`INSERT OR REPLACE INTO runtime_kv (k, v) VALUES ('memory_file_written', '1')`);
+
+    this.host.recordAndBroadcastEvent(null, "dream_completed", {
+      path: "MEMORY.md",
+      commit: writeOut.commit,
+      chunks: chunks.length,
+      consolidatedThrough: lastSeq,
+      remaining: more,
+    });
+
+    return {
+      ok: true,
+      path: "MEMORY.md",
+      commit: writeOut.commit,
+      summary: finalDoc,
+      chunks: chunks.length,
+      consolidatedThrough: lastSeq,
+      remaining: more,
+    };
+  }
+
+  /** True once a dream wrote MEMORY.md: the system prompt then says it exists (`MEMORY_FILE_PROMPT_LINE`). */
+  memoryFileWritten(): boolean {
+    return this.host.ctx.storage.sql.exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = 'memory_file_written'`).toArray().length > 0;
+  }
+
+  private async oweDreamCompletion(
+    cfg: AgentConfig,
+    completion: Awaited<ReturnType<typeof completePiModel>>,
+    isByok: boolean,
+  ): Promise<void> {
     const dreamCostUsd = isByok ? 0 : completion.costUsd;
     if ((completion.costPending || completion.costUnknown) && !isByok) {
       await this.owePendingCost(
@@ -3088,11 +3191,8 @@ export class PiAgentEngine {
       );
     }
     if (completion.inputTokens > 0 || completion.outputTokens > 0 || dreamCostUsd > 0) {
-      // MONEY: record the charge immediately after the LLM call, BEFORE cfs.write(),
-      // so a write conflict or transient storage error never drops spent LLM usage.
-      const refId = `dream:${cfg.id}:${randomId("drm", 8)}`;
       await this.owe({
-        refId,
+        refId: `dream:${cfg.id}:${randomId("drm", 8)}`,
         tenantId: cfg.tenantId,
         kind: "dream",
         input: {
@@ -3109,28 +3209,5 @@ export class PiAgentEngine {
         },
       });
     }
-
-    const writeOut = await cfs.write(lineage, {
-      ref: branch,
-      holder: cfg.id,
-      author: `agent:${cfg.id}`,
-      message: "dream: consolidate MEMORY.md",
-      puts: [{ path: "MEMORY.md", content: finalDoc + "\n", mode: 0o644 }],
-    });
-
-    const tenantStub = getTenantStub(this.host.env, cfg.tenantId);
-    void tenantStub.updateRepoCommit(repoId, writeOut.commit).catch(() => {});
-
-    this.host.recordAndBroadcastEvent(null, "dream_completed", {
-      path: "MEMORY.md",
-      commit: writeOut.commit,
-    });
-
-    return {
-      ok: true,
-      path: "MEMORY.md",
-      commit: writeOut.commit,
-      summary: finalDoc,
-    };
   }
 }

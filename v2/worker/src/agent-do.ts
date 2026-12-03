@@ -2656,6 +2656,9 @@ export class AgentDO extends DurableObject<Env> {
     path: string;
     commit: string;
     summary: string;
+    chunks: number;
+    consolidatedThrough: number;
+    remaining: boolean;
   }> {
     if (this.destroying) {
       throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");

@@ -286,6 +286,44 @@ poll. Two choices the vendor does not document: "changed" means the value differ
 or a metadata patch that leaves the bag as it was, is no change), and `processed_at` has millisecond precision, so a
 turn started in the same millisecond is placed after the update.
 
+Archiving a session ends it, as at Anthropic: the session and its primary thread read `status: "terminated"` from
+then on (`statuses=terminated` lists it, with `include_archived=true`), and the facade logs
+`session.status_terminated` (id `sevt_x<random>`, `processed_at` the session's `archived_at`), placed by its time
+like `session.updated`; an open stream gets it at once. Archiving an archived session logs nothing. A running session
+(a turn running or queued) cannot be archived or deleted: both are a 400 asking for a `user.interrupt` first. A
+session waiting on a custom tool result or a confirmation is idle, so it can be. A multiagent session's child threads
+are not marked: their status stays as their runs left it.
+
+### System messages
+
+`system.message` events (`{"type": "system.message", "content": [{"type": "text", "text": "…"}]}`, 1 to 1,000 text
+items) give the agent system-level context for the turn they come with and every later turn, as at Anthropic. The
+session's `agent.system` does not change. They are checked as Managed Agents checks them:
+
+- The session's primary model must take them. A Claude model that is not on Anthropic's list (Fable and Mythos 5,
+  5.1 and 5.2, Opus 5.5, 5 and 4.8, Sonnet 5.5, Haiku 5.5) is refused with a 400 whose message starts
+  `model_does_not_support_mid_conversation_system`. A camelRun model id (`provider/model`) is accepted: the text goes
+  into its system prompt whatever the model.
+- While the session waits on a custom tool result or a confirmation (`requires_action`), a system message must come
+  after the tool result or confirmation in the same request; on its own or with a `user.message` it is a 400.
+- `initial_events` on `POST /v1/sessions` does not take them (nor any event but `user.message` and
+  `user.define_outcome`), as at Anthropic.
+
+The echo, the list and the stream show the event as sent, with id `sevt_y<random>`, placed among the turns by its
+time like `session.updated`; an open stream gets it at once. camelRun history has no trace of it, so the facade keeps
+it in the session document.
+
+**How it reaches the model.** Each system message's text is added, in the order sent, to the end of the session
+agent's instructions (after the agent's `system` prompt and the facade's notes about mounted files and memory
+stores). Sent before the session's first turn, it is part of the system prompt. Later, camelRun's harness sends the
+change as a mid-conversation `role: "system"` turn ("Updated system prompt section …", restating the instructions with
+every system message so far) at the next model request, and leaves the cached top-level system prompt as it was. So a
+system message sent with a `user.message` comes right after that user turn, and one sent after a tool result comes
+after the result. A system message sent while a turn runs reaches the turn's next model request. A session's system
+messages may hold at most 100,000 characters together (a 400 past it). A session imported from Anthropic keeps its
+system messages: they are listed among its events and are at the end of its instructions (the import report says so
+under the session's `changes`).
+
 ### Usage
 
 A session's `usage` follows Anthropic's definitions, summed over camelRun's recent runs:
@@ -1061,16 +1099,16 @@ echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRu
 | `POST /v1/agents` | Supported | Validates tools, MCP servers (SSRF guard), skills, `multiagent` (roster only); fills `configs`/`default_config` like the API |
 | `GET /v1/agents/:id` (`?version=`) | Supported | |
 | `POST /v1/agents/:id` (update) | Supported | Optimistic `version` check (409). An update that changes nothing keeps the version |
-| `GET /v1/agents` | Supported | `limit`, `page`, `include_archived`. `created_at` filters are ignored |
+| `GET /v1/agents` | Supported | `limit`, `page`, `include_archived`, `created_at[gte]`, `created_at[lte]` (a bound that is not an RFC 3339 time is a 400) |
 | `POST /v1/agents/:id/archive` | Supported | |
 | `GET /v1/agents/:id/versions` | Supported | Newest first, paged |
-| `POST/GET /v1/environments`, `GET/POST/DELETE /v1/environments/:id`, `…/archive` | Supported | `cloud` only (`self_hosted` is a 400); `limited` networking enforced; `packages` installed (apt from Debian trixie, pip, npm, cargo, go) |
+| `POST/GET /v1/environments`, `GET/POST/DELETE /v1/environments/:id`, `…/archive` | Supported | The list pages up to 1,000 (`limit`), as at Anthropic. `cloud` only (`self_hosted` is a 400); `limited` networking enforced; `packages` installed (apt from Debian trixie, pip, npm, cargo, go) |
 | `/v1/environments/:id/work/*` | Not supported | Self-hosted workers |
 | `POST /v1/sessions` | Partial | `agent` as id, `{type:"agent",version}` or `agent_with_overrides`; `initial_events`, `budget`, `metadata`, `title`, file and `memory_store` `resources`. `vault_ids` (Vaults above). GitHub resources and `deployment_id` are rejected |
-| `GET /v1/sessions/:id`, `GET /v1/sessions` | Supported | `agent_id`, `include_archived`, `statuses`, `order`. `usage` covers camelRun's recent runs (last 64) |
+| `GET /v1/sessions/:id`, `GET /v1/sessions` | Supported | `agent_id`, `agent_version` (with `agent_id`), `created_at[gt\|gte\|lt\|lte]`, `memory_store_id`, `include_archived`, `statuses`, `order`. `deployment_id` lists nothing (camelRun has no deployments). `usage` covers camelRun's recent runs (last 64) |
 | `POST /v1/sessions/:id` (update) | Supported | `title`, `metadata`, `budget`, and `agent.tools` / `agent.mcp_servers` (session-local, below). `vault_ids` is rejected (create-only at Anthropic too). Any other field, top level or in `agent`, is `400 invalid_request_error` `Failed to parse request body: unknown field "<field>"`, as at Anthropic. Emits `session.updated` with the changed fields |
-| `DELETE /v1/sessions/:id`, `…/archive` | Supported | Delete removes the camelRun agent |
-| `POST /v1/sessions/:id/events` | Partial | `user.message` (text, images: base64, URL, file), `user.interrupt` (with `session_thread_id`), `user.custom_tool_result` (text, base64 images), `user.tool_confirmation` (with `deny_message`), `user.define_outcome` (Outcomes below). Not supported: `user.tool_result`, `system.message` |
+| `DELETE /v1/sessions/:id`, `…/archive` | Supported | A running session is refused (400) for both, as at Anthropic: interrupt it first. Archiving ends the session: its status (and its primary thread's) is `terminated` and `session.status_terminated` is logged. Delete removes the camelRun agent |
+| `POST /v1/sessions/:id/events` | Partial | `user.message` (text, images: base64, URL, file), `user.interrupt` (with `session_thread_id`), `user.custom_tool_result` (text, base64 images), `user.tool_confirmation` (with `deny_message`), `user.define_outcome` (Outcomes below), `system.message` (System messages above). Not supported: `user.tool_result` (self-hosted environments only) |
 | `GET /v1/sessions/:id/events` | Supported | `types`, `order`, `created_at[...]`, `limit`, `page` |
 | `GET /v1/sessions/:id/events/stream` | Supported | Anthropic's event sequence, with `session.thread_status_*`, `span.model_request_*`, `agent.thinking`, `session.usage`, `event_start`/`event_delta` previews with `event_deltas[]=agent.message`, and the `event_start` thinking marker with `event_deltas[]=agent.thinking` |
 | `POST/GET /v1/files`, `GET/DELETE /v1/files/:id` | Supported | 32 MB a file; `scope_id`, `ids[]`; uploaded files are not downloadable (as at Anthropic) |
@@ -1116,6 +1154,8 @@ echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRu
   reach the session when a turn starts (Anthropic's mount is live); files that cannot be memories are removed from
   the mount at turn end rather than refused when written; memory versions cannot be redacted (Memory stores above).
 - **Not in the console.** These facade objects are stored per tenant but not shown in the console.
+- **System messages restate the instructions.** A `system.message` reaches the model as an update of the session's
+  instructions (a mid-conversation system turn holding them all), from the next model request (System messages above).
 - **Outcomes are graded from the transcript.** The grader reads the run's work log, not the workspace files, and
   `outcome_evaluations` covers camelRun's recent-run window (Outcomes above).
 

@@ -9,6 +9,25 @@ import type { Env } from "../types.ts";
 export const BLOB_HOST = "camelfs.internal";
 export const BLOB_HEADERS = { "Cache-Control": "private, no-store" } as const;
 
+/** Hop-by-hop headers (RFC 9110 7.6.1): they describe the gateway's connection to the origin, not the container's. */
+const HOP_BY_HOP = new Set(["connection", "keep-alive", "proxy-connection", "transfer-encoding", "te", "trailer", "upgrade"]);
+
+/**
+ * The origin's response for the container, without its hop-by-hop headers. The upstream response carries hop-by-hop
+ * headers of the gateway's own connection, and the platform's interception honoured them: every proxied response
+ * closed the container's connection (`Connection: close`), so clients reconnected for each request and apt re-sent its
+ * pipelined requests. On the pilot (2026-12-03) that path delivered about 1 apt run in 10 with one file's region out of
+ * order although the Worker had received the right bytes (3 in 30 runs); without those headers the connection stays
+ * alive and 60 runs had none. The body streams through unchanged.
+ */
+function withoutHopByHop(res: Response): Response {
+  // A WebSocket upgrade is handed back as it is (a Response cannot be built with status 101).
+  if ((res as Response & { webSocket?: unknown }).webSocket) return res;
+  const headers = new Headers();
+  for (const [k, v] of res.headers) if (!HOP_BY_HOP.has(k)) headers.append(k, v);
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
+
 /** Only the platform's outbound binding supplies props; HTTP callers cannot select a DO. */
 export class CamelfsBlobGateway extends WorkerEntrypoint<Env, { containerId: string }> {
   fetch(request: Request): Promise<Response> {
@@ -88,7 +107,7 @@ const fetchEgress = Effect.fn("CamelfsEgressGateway.fetch")(function*(request: R
     }
   }
   const secrets = props.secrets;
-  if (!secrets?.bindings.length) return yield* Effect.promise(() => fetch(new Request(request, { redirect: "manual" })));
+  if (!secrets?.bindings.length) return yield* Effect.promise(async () => withoutHopByHop(await fetch(new Request(request, { redirect: "manual" }))));
   return yield* egressWithSecrets(request, env, secrets);
 });
 
@@ -104,7 +123,7 @@ const egressWithSecrets = Effect.fn("CamelfsEgressGateway.substitute")(function*
   if (out instanceof Response) return out;
   return yield* Effect.promise(async () => {
     try {
-      return await fetch(out, { redirect: "manual" });
+      return withoutHopByHop(await fetch(out, { redirect: "manual" }));
     } catch (err) {
       // A streamed body stops at a placeholder whose credential is gone (EgressSubstitutionError): not sent whole.
       if (err instanceof Error && err.name === "EgressSubstitutionError") return egressSubstitutionFailed(err.message);

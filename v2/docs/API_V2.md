@@ -627,6 +627,13 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   read. A record over 1,000,000 characters as JSON is stored without `result`, `output` and `logs`, `failed` with
   `workflow_result_too_large`.
 - `POST /v2/agents/:idOrKey/dream`: triggers an immediate or scheduled memory-consolidation pass writing `/workspace/MEMORY.md`.
+  A pass folds the history it has not seen yet into the file (compacted turns included), oldest first, in chunks
+  sized to the agent's model window: each chunk is one model request with the current file and that part of the
+  history, verbatim and dated (tool results cut to 2,000 characters), and answers the whole updated file. A pass makes
+  at most 8 requests; the rest waits for the next pass. It answers `{ ok, path, commit, summary, chunks,
+  consolidatedThrough, remaining }`. Each request is billed as it returns. Once a dream wrote the file, agents with
+  `files`, `bash` or `codemode` get one constant system prompt line naming it. Before 2026-12, a pass read only the
+  newest 100 messages and the last compaction summary.
 
 ### Stateless Runs, Decisions, Voice, Channels, Media & Webhooks
 - `POST /v2/runs`: `{ model?, instructions?, input, outputSchema?, tools? }` -> one-shot stateless run without persisting an agent.
