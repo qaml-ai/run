@@ -149,8 +149,8 @@ const cases = {
         roomUsd: Math.max(0, cap * 100 - 4783) / 100, monthSpendUsd: 47.83, blocksNow,
         resetsAt: "2027-01-01T00:00:00.000Z" } });
     };
-    await preview(2000, "A $2,000.00 monthly cap lets your agents spend $1,952.17 more this month.", false);
-    await preview(20, "You've spent $47.83 this month, so a $20.00 monthly cap stops new runs on included models now, until 00:00 UTC on 2027-01-01.", true);
+    await preview(2000, "This leaves $1,952.17 under your monthly cap.", false);
+    await preview(20, "Spending stops now: new runs and every paid call, including voice, media and paid tools in running agents, are refused until the 1st (UTC) or until you raise the cap.", true);
     assert.equal((await a.get()).monthlyCapUsd, 1000);
     assert.deepEqual(await a.stub.listOpsAudit(), []);
     expect(await a.patch({ monthlyCapUsd: 51 }, key), 200);
