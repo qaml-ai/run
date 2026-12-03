@@ -144,7 +144,13 @@ func (p *persistentShell) ensureStartedLocked() error {
 	}
 
 	cmd := exec.Command("bash", "--noprofile", "--norc")
-	cmd.Dir = p.baseDir
+	// The shell starts outside the workspace and changes into it as its first command (below).
+	// The workspace is this daemon's own FUSE mount, and Go starts a child with vfork: the
+	// forking thread stays in clone, where the runtime cannot stop it, until the child execs.
+	// A child that changed into the workspace first waited for a FUSE request this process
+	// serves; a garbage collection starting then deadlocked the daemon (the stop waited for the
+	// forking thread, the FUSE worker holding the request waited for the stop).
+	cmd.Dir = "/"
 	configureTenantCommand(cmd, p.home, p.initEnv)
 	cmd.Stdin = stdinR
 	cmd.Stdout = stdoutW
@@ -159,6 +165,16 @@ func (p *persistentShell) ensureStartedLocked() error {
 		_ = stdoutR.Close()
 		_ = stderrR.Close()
 		return startErr
+	}
+	// Now a separate program, the shell changes into the workspace without holding up the daemon.
+	// It exits if it cannot, as a failed start did; OLDPWD stays unset, as in a shell started there.
+	if _, err := io.WriteString(stdinW, "cd -- "+shellQuote(p.baseDir)+" || exit 125\nunset OLDPWD\n"); err != nil {
+		_ = stdinW.Close()
+		_ = stdoutR.Close()
+		_ = stderrR.Close()
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		_ = cmd.Wait()
+		return fmt.Errorf("enter the workspace: %w", err)
 	}
 	p.cmd = cmd
 	p.processPID.Store(int64(cmd.Process.Pid))
@@ -1204,4 +1220,9 @@ func main() {
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
+}
+
+// shellQuote quotes s as one POSIX shell word.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
