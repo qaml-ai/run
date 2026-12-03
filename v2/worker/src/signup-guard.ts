@@ -1,8 +1,13 @@
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { recordCriticalSignal } from "./critical-signal.ts";
 import { randomId, sha256Hex } from "./crypto.ts";
 import { disposableEmailDomains } from "./data/disposable-email-domains.ts";
 import { localDisposableEmailDomains } from "./data/disposable-email-domains.local.ts";
-import { ApiError, type Env } from "./types.ts";
-import { recordCriticalSignal } from "./critical-signal.ts";
+import { BadRequestError, ForbiddenError, RateLimitError, ServiceUnavailableError, toApiError, type DomainError } from "./effect/errors.ts";
+import type { Env } from "./types.ts";
 
 export type SignupMode = "open" | "oauth_only" | "invite";
 
@@ -23,7 +28,10 @@ export function assertSignupEmailAllowed(env: Pick<Env, "DISPOSABLE_DOMAINS_EXTR
   let domain = email.slice(email.lastIndexOf("@") + 1).toLowerCase().replace(/\.$/, "");
   while (domain.includes(".")) {
     if (disposable.has(domain) || extra.has(domain)) {
-      throw new ApiError(400, "disposable_email", "Disposable email addresses cannot be used to sign up. Use a permanent email address.");
+      throw toApiError(new BadRequestError({
+        code: "disposable_email",
+        message: "Disposable email addresses cannot be used to sign up. Use a permanent email address.",
+      }));
     }
     domain = domain.slice(domain.indexOf(".") + 1);
   }
@@ -37,32 +45,45 @@ export function warnAbuseConfiguration(env: Pick<Env, "TURNSTILE_SITE_KEY" | "TU
   }
 }
 
-export async function verifyTurnstile(
-  env: Pick<Env, "TURNSTILE_SITE_KEY" | "TURNSTILE_SECRET">,
-  input: { token: unknown; ip: string; hostname: string; action: "signup" | "signin" },
-): Promise<void> {
+type TurnstileEnv = Pick<Env, "TURNSTILE_SITE_KEY" | "TURNSTILE_SECRET">;
+type TurnstileInput = { token: unknown; ip: string; hostname: string; action: "signup" | "signin" };
+const SiteverifyResponse = Schema.Struct({
+  success: Schema.Boolean,
+  hostname: Schema.optionalKey(Schema.Unknown),
+  action: Schema.optionalKey(Schema.Unknown),
+  "error-codes": Schema.optionalKey(Schema.Unknown),
+});
+const serviceErrors = new Set(["missing-input-secret", "invalid-input-secret", "bad-request", "internal-error"]);
+
+const verifyTurnstileEffect = Effect.fn("SignupGuard.verifyTurnstile")(function*(env: TurnstileEnv, input: TurnstileInput) {
   warnAbuseConfiguration(env);
-  if (!env.TURNSTILE_SITE_KEY || !env.TURNSTILE_SECRET) return;
+  const secret = env.TURNSTILE_SECRET;
+  if (!env.TURNSTILE_SITE_KEY || !secret) return;
   if (typeof input.token !== "string" || !input.token || input.token.length > 2048 || !input.hostname) {
-    throw new ApiError(403, "turnstile_required", "Complete the security check and try again.");
+    return yield* new ForbiddenError({ code: "turnstile_required", message: "Complete the security check and try again." });
   }
-  let result: { success?: boolean; hostname?: string; action?: string; "error-codes"?: unknown };
-  try {
-    const response = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
-      method: "POST",
-      body: new URLSearchParams({ secret: env.TURNSTILE_SECRET, response: input.token, ...(input.ip !== "unknown" ? { remoteip: input.ip } : {}) }),
-      signal: AbortSignal.timeout(10_000),
-    });
-    if (!response.ok) throw new Error("Siteverify unavailable");
-    result = await response.json() as typeof result;
-    if (!result || typeof result.success !== "boolean") throw new Error("Invalid Siteverify response");
-  } catch {
-    console.warn({ message: "Turnstile validation unavailable; request allowed", code: "turnstile_fail_open" });
-    return;
-  }
+  const token = input.token;
+  const result = yield* Effect.tryPromise({
+    try: async () => {
+      const response = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+        method: "POST",
+        body: new URLSearchParams({ secret, response: token, ...(input.ip !== "unknown" ? { remoteip: input.ip } : {}) }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      if (!response.ok) throw new Error("Siteverify unavailable");
+      return response.json();
+    },
+    catch: () => new ServiceUnavailableError({ code: "turnstile_unavailable", message: "Siteverify unavailable" }),
+  }).pipe(
+    Effect.flatMap(Schema.decodeUnknownEffect(SiteverifyResponse)),
+    Effect.catch(() => Effect.sync(() => {
+      console.warn({ message: "Turnstile validation unavailable; request allowed", code: "turnstile_fail_open" });
+      return undefined;
+    })),
+  );
+  if (!result) return;
   // Siteverify reports a bad secret as HTTP 200 with success:false. These
   // backend configuration failures cannot be repaired by another user challenge.
-  const serviceErrors = new Set(["missing-input-secret", "invalid-input-secret", "bad-request", "internal-error"]);
   const errors = Array.isArray(result["error-codes"])
     ? result["error-codes"].filter((code): code is string => typeof code === "string" && serviceErrors.has(code))
     : [];
@@ -71,8 +92,15 @@ export async function verifyTurnstile(
     return;
   }
   if (result.success !== true || result.hostname !== input.hostname || result.action !== input.action) {
-    throw new ApiError(403, "turnstile_failed", "The security check failed or expired. Complete it again and retry.");
+    return yield* new ForbiddenError({
+      code: "turnstile_failed",
+      message: "The security check failed or expired. Complete it again and retry.",
+    });
   }
+});
+
+export function verifyTurnstile(env: TurnstileEnv, input: TurnstileInput): Promise<void> {
+  return runSignup(verifyTurnstileEffect(env, input));
 }
 
 export interface SignupInvite {
@@ -102,7 +130,8 @@ export function authRateLimitIp(ip: string): string {
   } catch { return ip; }
 }
 
-export async function enforceAuthRateLimit(env: Env, input: { kind: "signup" | "signin"; ip: string; asn?: number; account?: string; failed?: boolean }): Promise<void> {
+type RateLimitInput = { kind: "signup" | "signin"; ip: string; asn?: number; account?: string; failed?: boolean };
+const enforceAuthRateLimitEffect = Effect.fn("SignupGuard.enforceAuthRateLimit")(function*(env: Env, input: RateLimitInput) {
   if (env.AUTH_RATE_LIMIT_ENABLED === "false") return;
   const windowMs = input.kind === "signup" ? 3_600_000 : positive(env.SIGNIN_WINDOW_SECONDS, 900) * 1000;
   const dimensions: Array<[string, string, number]> = [];
@@ -111,42 +140,93 @@ export async function enforceAuthRateLimit(env: Env, input: { kind: "signup" | "
   // Successful sign-ins never consume or consult an account's failed-attempt bucket.
   if (input.kind === "signin" && input.failed && input.account) dimensions.push(["account", input.account.trim().toLowerCase(), positive(env.SIGNIN_ACCOUNT_LIMIT, 10)]);
   for (const [dimension, value, limit] of dimensions) {
-    let result: { allowed: boolean; retryAfter: number };
-    try {
-      if (!env.SIGNUP_GUARD_DO) throw new Error("Missing limiter binding");
-      const hash = await sha256Hex(`${input.kind}:${dimension}:${value}`);
-      result = await env.SIGNUP_GUARD_DO.getByName(`rate:${hash}`).take(limit, windowMs);
-    } catch {
+    const result = yield* Effect.tryPromise({
+      try: async () => {
+        if (!env.SIGNUP_GUARD_DO) throw new Error("Missing limiter binding");
+        const hash = await sha256Hex(`${input.kind}:${dimension}:${value}`);
+        return env.SIGNUP_GUARD_DO.getByName(`rate:${hash}`).take(limit, windowMs);
+      },
+      catch: () => new ServiceUnavailableError({ code: "auth_limiter_unavailable", message: "Authentication limiter storage unavailable" }),
+    }).pipe(Effect.option);
+    if (Option.isNone(result)) {
       console.error({ message: "Authentication limiter storage unavailable; request allowed", code: "auth_limiter_fail_open", kind: input.kind, dimension });
       recordCriticalSignal(env.ANALYTICS, "auth_limiter_fail_open", { detail: `${input.kind} ${dimension}` });
       continue;
     }
-    if (!result.allowed) throw new ApiError(429, "auth_rate_limited", `Too many ${input.kind === "signup" ? "signup" : "sign-in"} attempts. Try again in ${result.retryAfter} seconds.`);
+    if (!result.value.allowed) {
+      return yield* new RateLimitError({
+        code: "auth_rate_limited",
+        message: `Too many ${input.kind === "signup" ? "signup" : "sign-in"} attempts. Try again in ${result.value.retryAfter} seconds.`,
+      });
+    }
   }
+});
+
+export function enforceAuthRateLimit(env: Env, input: RateLimitInput): Promise<void> {
+  return runSignup(enforceAuthRateLimitEffect(env, input));
 }
 
-function inviteDirectory(env: Env) {
-  if (!env.SIGNUP_GUARD_DO) throw new ApiError(503, "invite_unavailable", "Invite signup is temporarily unavailable. Please try again later.");
+const inviteDirectory = Effect.fn("SignupGuard.inviteDirectory")(function*(env: Env) {
+  if (!env.SIGNUP_GUARD_DO) {
+    return yield* new ServiceUnavailableError({
+      code: "invite_unavailable",
+      message: "Invite signup is temporarily unavailable. Please try again later.",
+    });
+  }
   return env.SIGNUP_GUARD_DO.getByName("invites");
-}
+});
 
-export async function mintSignupInvite(env: Env, input: { expiresInHours?: number; uses?: number; note?: string }, actor: string): Promise<SignupInvite & { code: string }> {
+type InviteInput = { expiresInHours?: number; uses?: number; note?: string };
+const mintSignupInviteEffect = Effect.fn("SignupGuard.mintInvite")(function*(env: Env, input: InviteInput, actor: string) {
   const hours = input.expiresInHours ?? 168;
   const uses = input.uses ?? 1;
-  if (!Number.isFinite(hours) || hours <= 0 || !Number.isSafeInteger(uses) || uses <= 0 || !Number.isSafeInteger(Math.ceil(Date.now() + hours * 3_600_000))) throw new ApiError(400, "invalid_invite", "Invite lifetime and use count must be positive numbers.");
+  const clock = yield* Clock.Clock;
+  const expiresAt = () => Math.ceil(clock.currentTimeMillisUnsafe() + hours * 3_600_000);
+  if (!Number.isFinite(hours) || hours <= 0 || !Number.isSafeInteger(uses) || uses <= 0 || !Number.isSafeInteger(expiresAt())) {
+    return yield* new BadRequestError({ code: "invalid_invite", message: "Invite lifetime and use count must be positive numbers." });
+  }
   const code = randomId("invite", 24);
-  const row = await inviteDirectory(env).mint({ id: randomId("inv", 12), codeHash: await sha256Hex(code), expiresAt: Math.ceil(Date.now() + hours * 3_600_000), uses, note: input.note ?? null, actor });
+  const directory = yield* inviteDirectory(env);
+  const id = randomId("inv", 12);
+  const codeHash = yield* Effect.promise(() => sha256Hex(code));
+  const row = yield* Effect.promise(() => directory.mint({ id, codeHash, expiresAt: expiresAt(), uses, note: input.note ?? null, actor }));
   return { ...row, code };
+});
+
+export function mintSignupInvite(env: Env, input: InviteInput, actor: string): Promise<SignupInvite & { code: string }> {
+  return runSignup(mintSignupInviteEffect(env, input, actor));
 }
 
-export async function revokeSignupInvite(env: Env, codeOrId: string, actor: string): Promise<{ revoked: boolean }> {
-  return { revoked: await inviteDirectory(env).revoke(codeOrId.startsWith("inv_") ? codeOrId : await sha256Hex(codeOrId), actor) };
+const revokeSignupInviteEffect = Effect.fn("SignupGuard.revokeInvite")(function*(env: Env, codeOrId: string, actor: string) {
+  const directory = yield* inviteDirectory(env);
+  const idOrHash = codeOrId.startsWith("inv_") ? codeOrId : yield* Effect.promise(() => sha256Hex(codeOrId));
+  const revoked = yield* Effect.promise(() => directory.revoke(idOrHash, actor));
+  return { revoked };
+});
+
+export function revokeSignupInvite(env: Env, codeOrId: string, actor: string): Promise<{ revoked: boolean }> {
+  return runSignup(revokeSignupInviteEffect(env, codeOrId, actor));
 }
 
-export function listSignupInvites(env: Env): Promise<SignupInvite[]> { return inviteDirectory(env).list(); }
+export function listSignupInvites(env: Env): Promise<SignupInvite[]> {
+  const directory = Effect.runSync(inviteDirectory(env).pipe(Effect.mapError(toApiError)));
+  return directory.list();
+}
 
-export async function consumeSignupInvite(env: Env, code: unknown, claimId: string): Promise<void> {
-  if (typeof code !== "string" || !code || !await inviteDirectory(env).consume(await sha256Hex(code.trim()), await sha256Hex(claimId))) throw new ApiError(403, "invite_required", "A valid, unused operator invite code is required to create an account.");
+const inviteRequired = () => new ForbiddenError({
+  code: "invite_required",
+  message: "A valid, unused operator invite code is required to create an account.",
+});
+const consumeSignupInviteEffect = Effect.fn("SignupGuard.consumeInvite")(function*(env: Env, code: unknown, claimId: string) {
+  if (typeof code !== "string" || !code) return yield* inviteRequired();
+  const directory = yield* inviteDirectory(env);
+  const codeHash = yield* Effect.promise(() => sha256Hex(code.trim()));
+  const claimHash = yield* Effect.promise(() => sha256Hex(claimId));
+  if (!(yield* Effect.promise(() => directory.consume(codeHash, claimHash)))) return yield* inviteRequired();
+});
+
+export function consumeSignupInvite(env: Env, code: unknown, claimId: string): Promise<void> {
+  return runSignup(consumeSignupInviteEffect(env, code, claimId));
 }
 
 export type SignupReservationIdentity =
@@ -158,8 +238,24 @@ export type SignupReservationIdentity =
  * The fresh directory intentionally does not adopt ambiguous legacy reservations;
  * existing accounts resolve through the console account directory first. */
 export async function claimSignupTenant(env: Env, identity: SignupReservationIdentity, proposedTenantId: string): Promise<string> {
-  if (!env.SIGNUP_GUARD_DO) throw new ApiError(503, "signup_unavailable", "Account creation is temporarily unavailable. Please try again later.");
-  const keys = [await sha256Hex(JSON.stringify([identity.kind, "email", identity.email.trim().toLowerCase()]))];
-  if (identity.kind === "oauth") keys.push(await sha256Hex(JSON.stringify(["oauth", "provider", identity.provider, identity.externalId])));
-  return env.SIGNUP_GUARD_DO.getByName("signup-reservations-v2").claimTenantIdentities(keys, proposedTenantId);
+  return runSignup(claimSignupTenantEffect(env, identity, proposedTenantId));
+}
+
+const claimSignupTenantEffect = Effect.fn("SignupGuard.claimTenant")(function*(env: Env, identity: SignupReservationIdentity, proposedTenantId: string) {
+  const namespace = env.SIGNUP_GUARD_DO;
+  if (!namespace) {
+    return yield* new ServiceUnavailableError({
+      code: "signup_unavailable",
+      message: "Account creation is temporarily unavailable. Please try again later.",
+    });
+  }
+  const keys = [yield* Effect.promise(() => sha256Hex(JSON.stringify([identity.kind, "email", identity.email.trim().toLowerCase()])))];
+  if (identity.kind === "oauth") {
+    keys.push(yield* Effect.promise(() => sha256Hex(JSON.stringify(["oauth", "provider", identity.provider, identity.externalId]))));
+  }
+  return yield* Effect.promise(() => namespace.getByName("signup-reservations-v2").claimTenantIdentities(keys, proposedTenantId));
+});
+
+function runSignup<A, E extends DomainError>(effect: Effect.Effect<A, E>): Promise<A> {
+  return Effect.runPromise(effect.pipe(Effect.mapError(toApiError)));
 }

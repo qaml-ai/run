@@ -15,7 +15,9 @@
  */
 import type { WorkflowEvent, WorkflowStep, WorkflowStepConfig } from "cloudflare:workers";
 import { NonRetryableError } from "cloudflare:workflows";
-import { ABUSE_WORKFLOW_VERSION, type AbuseStopParams, type AbuseUnsuspendParams, type AbuseVmOutcome } from "./abuse-workflow-record.ts";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import { ABUSE_WORKFLOW_VERSION, type AbuseStopParams, type AbuseUnsuspendParams, type AbuseVmOutcome, type AbuseWorkflowVm } from "./abuse-workflow-record.ts";
 import { DurableWorkflow } from "./lib/durable-workflow.ts";
 import type { TenantDO } from "./tenant-do.ts";
 import { isMissingRpcMethod } from "./tenant-rpc.ts";
@@ -26,20 +28,20 @@ function tenantOf(env: Env, tenantId: string): RpcStub<TenantDO> {
   return env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId)) as unknown as RpcStub<TenantDO>;
 }
 
-async function capableTenant(env: Env, tenantId: string): Promise<RpcStub<TenantDO>> {
-  const tenant = tenantOf(env, tenantId);
-  let version: number;
-  try {
-    version = (await tenant.abuseWorkflowSupport()).version;
-  } catch (error) {
-    if (isMissingRpcMethod(error, "abuseWorkflowSupport")) {
-      throw new Error("The tenant's object runs code from before abuse workflows (deferred update); retrying");
-    }
-    throw error;
+const rpc = <A>(call: () => PromiseLike<A>) => Effect.tryPromise({ try: call, catch: (error) => error });
+
+const capableTenant = Effect.fn("AbuseWorkflow.capableTenant")(function*(env: Env, tenantId: string) {
+  const tenant = yield* Effect.sync(() => tenantOf(env, tenantId));
+  const { version } = yield* rpc(() => tenant.abuseWorkflowSupport()).pipe(Effect.mapError((error) =>
+    isMissingRpcMethod(error, "abuseWorkflowSupport")
+      ? new Error("The tenant's object runs code from before abuse workflows (deferred update); retrying")
+      : error,
+  ));
+  if (!(version >= ABUSE_WORKFLOW_VERSION)) {
+    return yield* Effect.fail(new Error(`The tenant's object runs abuse workflow steps v${version}; retrying`));
   }
-  if (!(version >= ABUSE_WORKFLOW_VERSION)) throw new Error(`The tenant's object runs abuse workflow steps v${version}; retrying`);
   return tenant;
-}
+});
 
 function lineageOf(env: Env, lineage: string) {
   const ns = env.CAMELFS_LINEAGE_DO;
@@ -48,15 +50,14 @@ function lineageOf(env: Env, lineage: string) {
 }
 
 /** `vm_recovery_required` is final for this run (an operator resumes or force-retires the VM); anything else retries. */
-function finalOrRetry(error: unknown): never {
+function finalOrRetry(error: unknown): unknown {
   const api = extractApiError(error);
-  if (api?.code === "vm_recovery_required") throw new NonRetryableError(`vm_recovery_required: ${api.message}`);
+  if (api?.code === "vm_recovery_required") return new NonRetryableError(`vm_recovery_required: ${api.message}`);
   if (isMissingRpcMethod(error, "stopVmForAbuse") || isMissingRpcMethod(error, "resumeVmAfterAbuse")) {
-    throw new Error("The VM's lineage runs older code (deferred update); retrying");
+    return new Error("The VM's lineage runs older code (deferred update); retrying");
   }
   // The code survives the step's retries in the message: the outcome names it.
-  if (api) throw new Error(`${api.code}: ${api.message}`);
-  throw error;
+  return api ? new Error(`${api.code}: ${api.message}`) : error;
 }
 
 const failure = (error: unknown): { code: string; message: string } => {
@@ -71,48 +72,71 @@ const RETRIES: Record<"vm" | "record", WorkflowStepConfig> = {
   record: { retries: { limit: 1_440, delay: "1 minute", backoff: "constant" }, timeout: "1 minute" },
 };
 
-function checkParams(p: { v?: unknown; tenantId?: unknown; vms?: unknown }): void {
-  if (p?.v !== 1 || typeof p.tenantId !== "string" || !Array.isArray(p.vms)) {
-    throw new NonRetryableError(`abuse workflow params v${String(p?.v)} are not understood by this code`);
+const understoodParams = Schema.is(Schema.Struct({
+  v: Schema.Literal(ABUSE_WORKFLOW_VERSION),
+  tenantId: Schema.String,
+  vms: Schema.Array(Schema.Unknown),
+}));
+
+const tenantStep = Effect.fn("AbuseWorkflow.tenantStep")(function*<A>(
+  env: Env, tenantId: string, call: (tenant: RpcStub<TenantDO>) => PromiseLike<A>,
+) {
+  const tenant = yield* capableTenant(env, tenantId);
+  yield* rpc(() => call(tenant));
+  return { v: 1 as const };
+});
+
+const vmStep = Effect.fn("AbuseWorkflow.vmStep")(function*(
+  env: Env, tenantId: string, action: "stop" | "resume", vm: AbuseWorkflowVm,
+) {
+  const tenant = yield* capableTenant(env, tenantId);
+  yield* rpc(async () => {
+    const lineage = lineageOf(env, vm.lineage);
+    if (action === "stop") await lineage.stopVmForAbuse(vm.vmId);
+    else await lineage.resumeVmAfterAbuse(vm.vmId);
+  }).pipe(Effect.mapError(finalOrRetry));
+  yield* rpc(() => action === "stop" ? tenant.abuseWorkflowVmStopped(vm.vmId) : tenant.abuseWorkflowVmResumed(vm.vmId));
+  return { v: 1 as const, vmId: vm.vmId };
+});
+
+async function runAbuseWorkflow(
+  env: Env, event: WorkflowEvent<AbuseStopParams | AbuseUnsuspendParams>, step: WorkflowStep,
+  retries: Record<"vm" | "record", WorkflowStepConfig>, action: "stop" | "resume",
+): Promise<{ v: 1; vms: AbuseVmOutcome[] }> {
+  const p = event.payload;
+  if (!understoodParams(p)) {
+    const raw = p as { v?: unknown } | null;
+    throw new NonRetryableError(`abuse workflow params v${String(raw?.v)} are not understood by this code`);
   }
+  // First, as long as it takes: the tenant's object has these steps (deferred updates), so no VM step fails on that.
+  await step.do("tenant capability", retries.record, () => Effect.runPromise(
+    capableTenant(env, p.tenantId).pipe(Effect.as({ v: 1 as const })),
+  ));
+  const outcomes: AbuseVmOutcome[] = [];
+  for (const vm of p.vms) {
+    try {
+      await step.do(`${action} vm ${vm.vmId}`, retries.vm, () => Effect.runPromise(vmStep(env, p.tenantId, action, vm)));
+      outcomes.push({ vmId: vm.vmId, lineage: vm.lineage, ok: true });
+    } catch (error) {
+      const err = failure(error);
+      outcomes.push({ vmId: vm.vmId, lineage: vm.lineage, ok: false, error: err });
+      await step.do(`mark vm ${vm.vmId} for recovery`, retries.record, () => Effect.runPromise(
+        tenantStep(env, p.tenantId, (tenant) => tenant.abuseWorkflowVmNeedsRecovery(vm.vmId, err.message)),
+      ));
+    }
+  }
+  // Last: the suspension lifts once every VM was tried, as the inline recovery did.
+  await step.do("record outcome and alert", retries.record, () => Effect.runPromise(
+    tenantStep(env, p.tenantId, (tenant) => tenant.abuseWorkflowFinished(event.instanceId, outcomes)),
+  ));
+  return { v: 1, vms: outcomes };
 }
 
 export class AbuseStopWorkflow extends DurableWorkflow<Env, AbuseStopParams> {
   protected readonly retries = RETRIES;
 
   async run(event: WorkflowEvent<AbuseStopParams>, step: WorkflowStep): Promise<{ v: 1; vms: AbuseVmOutcome[] }> {
-    const p = event.payload;
-    checkParams(p);
-    // First, as long as it takes: the tenant's object has these steps (deferred updates), so no VM step fails on that.
-    await step.do("tenant capability", this.retries.record, async () => { await capableTenant(this.env, p.tenantId); return { v: 1 as const }; });
-    const outcomes: AbuseVmOutcome[] = [];
-    for (const vm of p.vms) {
-      try {
-        await step.do(`stop vm ${vm.vmId}`, this.retries.vm, async () => {
-          const tenant = await capableTenant(this.env, p.tenantId);
-          try {
-            await lineageOf(this.env, vm.lineage).stopVmForAbuse(vm.vmId);
-          } catch (error) {
-            finalOrRetry(error);
-          }
-          await tenant.abuseWorkflowVmStopped(vm.vmId);
-          return { v: 1 as const, vmId: vm.vmId };
-        });
-        outcomes.push({ vmId: vm.vmId, lineage: vm.lineage, ok: true });
-      } catch (error) {
-        const err = failure(error);
-        outcomes.push({ vmId: vm.vmId, lineage: vm.lineage, ok: false, error: err });
-        await step.do(`mark vm ${vm.vmId} for recovery`, this.retries.record, async () => {
-          await (await capableTenant(this.env, p.tenantId)).abuseWorkflowVmNeedsRecovery(vm.vmId, err.message);
-          return { v: 1 as const };
-        });
-      }
-    }
-    await step.do("record outcome and alert", this.retries.record, async () => {
-      await (await capableTenant(this.env, p.tenantId)).abuseWorkflowFinished(event.instanceId, outcomes);
-      return { v: 1 as const };
-    });
-    return { v: 1, vms: outcomes };
+    return runAbuseWorkflow(this.env, event, step, this.retries, "stop");
   }
 }
 
@@ -123,37 +147,6 @@ export class AbuseUnsuspendWorkflow extends DurableWorkflow<Env, AbuseUnsuspendP
   };
 
   async run(event: WorkflowEvent<AbuseUnsuspendParams>, step: WorkflowStep): Promise<{ v: 1; vms: AbuseVmOutcome[] }> {
-    const p = event.payload;
-    checkParams(p);
-    await step.do("tenant capability", this.retries.record, async () => { await capableTenant(this.env, p.tenantId); return { v: 1 as const }; });
-    const outcomes: AbuseVmOutcome[] = [];
-    for (const vm of p.vms) {
-      try {
-        await step.do(`resume vm ${vm.vmId}`, this.retries.vm, async () => {
-          const tenant = await capableTenant(this.env, p.tenantId);
-          try {
-            await lineageOf(this.env, vm.lineage).resumeVmAfterAbuse(vm.vmId);
-          } catch (error) {
-            finalOrRetry(error);
-          }
-          await tenant.abuseWorkflowVmResumed(vm.vmId);
-          return { v: 1 as const, vmId: vm.vmId };
-        });
-        outcomes.push({ vmId: vm.vmId, lineage: vm.lineage, ok: true });
-      } catch (error) {
-        const err = failure(error);
-        outcomes.push({ vmId: vm.vmId, lineage: vm.lineage, ok: false, error: err });
-        await step.do(`mark vm ${vm.vmId} for recovery`, this.retries.record, async () => {
-          await (await capableTenant(this.env, p.tenantId)).abuseWorkflowVmNeedsRecovery(vm.vmId, err.message);
-          return { v: 1 as const };
-        });
-      }
-    }
-    // Last: the suspension lifts once every VM was tried, as the inline recovery did.
-    await step.do("record outcome and alert", this.retries.record, async () => {
-      await (await capableTenant(this.env, p.tenantId)).abuseWorkflowFinished(event.instanceId, outcomes);
-      return { v: 1 as const };
-    });
-    return { v: 1, vms: outcomes };
+    return runAbuseWorkflow(this.env, event, step, this.retries, "resume");
   }
 }
