@@ -72,8 +72,8 @@ function CapRow({ billing, spend, onChange }: { billing: Billing; spend: number 
       Monthly cap
       {control?.selfServe ? (
         <InfoTip label="About the monthly cap" docs="pricing">
-          When this month's spend reaches the cap, new runs can't start until the 1st (UTC). API keys that can change
-          billing can lower it; only the console can raise it.
+          When this month's spend reaches the cap, new runs can't start until the 1st (UTC). You can also change it
+          with an API key that has billing access.
         </InfoTip>
       ) : (
         <InfoTip label="About the monthly cap">

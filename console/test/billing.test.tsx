@@ -315,7 +315,7 @@ describe("the monthly cap", () => {
       expect(spending().getByRole("button", { name: "Change" }).getAttribute("data-variant")).toBe("outline");
       expect(credit().queryByText(/spent this month/)).toBeNull();
       fireEvent.click(spending().getByRole("button", { name: "About the monthly cap" }));
-      expect(screen.getByText("When this month's spend reaches the cap, new runs can't start until the 1st (UTC). API keys that can change billing can lower it; only the console can raise it.")).toBeTruthy();
+      expect(screen.getByText("When this month's spend reaches the cap, new runs can't start until the 1st (UTC). You can also change it with an API key that has billing access.")).toBeTruthy();
       expect(screen.getByRole("link", { name: "Pricing docs (opens in a new tab)" })).toBeTruthy();
     });
 
