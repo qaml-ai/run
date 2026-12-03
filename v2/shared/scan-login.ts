@@ -1,3 +1,7 @@
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+
 export const SCAN_LOGIN_PATH = "/__scan/login";
 export const SCAN_LOGIN_IP_HEADER = "x-camel-scan-ip";
 export const SCAN_LOGIN_HASH_HEADER = "x-camel-scan-hash";
@@ -8,14 +12,28 @@ export const SCAN_LOGIN_HASH = /^[0-9a-f]{64}$/;
 export const SCAN_LOGIN_TTL_SECONDS = 15 * 60;
 
 const encoder = new TextEncoder();
+const isScanLoginHash = Schema.is(Schema.String.check(Schema.isPattern(SCAN_LOGIN_HASH)));
+const decodeUrl = Schema.decodeUnknownOption(Schema.URLFromString);
+
+class ScanLoginCryptoError extends Schema.TaggedError<ScanLoginCryptoError>()("ScanLoginCryptoError", {
+  cause: Schema.Unknown,
+}) {}
+
+const runCrypto = <A>(operation: () => Promise<A>): Promise<A> =>
+  Effect.runPromise(Effect.tryPromise({
+    try: operation,
+    catch: cause => new ScanLoginCryptoError({ cause }),
+  }).pipe(Effect.mapError(({ cause }) => cause)));
 
 function hmacKey(secret: string, usage: "sign" | "verify"): Promise<CryptoKey> {
   return crypto.subtle.importKey("raw", encoder.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, [usage]);
 }
 
-async function sign(secret: string, message: string): Promise<string> {
-  const bytes = new Uint8Array(await crypto.subtle.sign("HMAC", await hmacKey(secret, "sign"), encoder.encode(message)));
-  return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+function sign(secret: string, message: string): Promise<string> {
+  return runCrypto(async () => {
+    const bytes = new Uint8Array(await crypto.subtle.sign("HMAC", await hmacKey(secret, "sign"), encoder.encode(message)));
+    return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+  });
 }
 
 export function scanLoginTokenHash(secret: string, token: string): Promise<string> {
@@ -31,9 +49,10 @@ export function scanLoginProof(secret: string, ip: string, hash: string): Promis
 }
 
 export async function verifyScanLoginProof(secret: string, ip: string, hash: string, proof: string): Promise<boolean> {
-  if (!SCAN_LOGIN_HASH.test(proof)) return false;
+  if (!isScanLoginHash(proof)) return false;
   const signature = Uint8Array.from(proof.match(/../g)!, byte => Number.parseInt(byte, 16));
-  return crypto.subtle.verify("HMAC", await hmacKey(secret, "verify"), signature, encoder.encode(proofMessage(ip, hash)));
+  return runCrypto(async () =>
+    crypto.subtle.verify("HMAC", await hmacKey(secret, "verify"), signature, encoder.encode(proofMessage(ip, hash))));
 }
 
 function normalizeIp(ip: string): string | null {
@@ -41,11 +60,7 @@ function normalizeIp(ip: string): string | null {
     return ip.split(".").every(octet => Number(octet) <= 255) ? ip : null;
   }
   if (!ip.includes(":") || !/^[0-9a-f:.]+$/i.test(ip)) return null;
-  try {
-    return new URL(`https://[${ip}]/`).hostname.slice(1, -1);
-  } catch {
-    return null;
-  }
+  return Option.getOrUndefined(decodeUrl(`https://[${ip}]/`))?.hostname.slice(1, -1) ?? null;
 }
 
 export function parseScanLoginIps(raw: string | undefined): ReadonlySet<string> {
@@ -70,7 +85,7 @@ export async function readScanLoginHandoff(
   const hash = request.headers.get(SCAN_LOGIN_HASH_HEADER) ?? "";
   const proof = request.headers.get(SCAN_LOGIN_PROOF_HEADER) ?? "";
   const normalized = normalizeIp(ip);
-  if (!normalized || !ips.has(normalized) || !SCAN_LOGIN_HASH.test(hash)) return null;
+  if (!normalized || !ips.has(normalized) || !isScanLoginHash(hash)) return null;
   if (!await verifyScanLoginProof(secret, ip, hash, proof)) return null;
   return { ip: normalized, hash };
 }

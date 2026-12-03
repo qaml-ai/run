@@ -1,8 +1,14 @@
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import Ajv2020 from "ajv/dist/2020.js";
+import * as Console from "effect/Console";
+import * as Effect from "effect/Effect";
+import { FileSystem } from "effect/FileSystem";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as Schema from "effect/Schema";
 import { parse as parseYaml } from "yaml";
 
 /**
@@ -18,7 +24,7 @@ import { parse as parseYaml } from "yaml";
 const here = fileURLToPath(new URL(".", import.meta.url));
 export const PLUGIN_ROOT = join(here, "plugin");
 
-const CATEGORIES = ["Productivity", "Creativity", "Developer Tools", "Business & Operations", "Data & Analytics", "Communication", "Education & Research", "Security", "Finance", "Healthcare", "Travel", "Entertainment", "Other"];
+const CATEGORIES = ["Productivity", "Creativity", "Developer Tools", "Business & Operations", "Data & Analytics", "Communication", "Education & Research", "Security", "Finance", "Healthcare", "Travel", "Entertainment", "Other"] as const;
 const SUBMISSION_URLS = ["websiteURL", "supportURL", "privacyPolicyURL", "termsOfServiceURL"] as const;
 const ICONS = ["logo", "logoDark", "composerIcon", "composerIconDark"] as const;
 const AI_PLATFORMS = /\b(?:ChatGPT|GPT-?\w*|OpenAI|Codex|Claude|Anthropic|Gemini|Copilot|Llama|Mistral|Grok)\b/i;
@@ -26,8 +32,39 @@ const MODEL_ID = /\b(?:openai|anthropic|openrouter|google)\/[\w.-]+|\b(?:gpt|cla
 /** API tokens, OAuth tokens and the like: none may be in the ZIP. */
 const SECRET = /\b(?:art|aro|arr|arc|sk|rk)_(?:live_|test_)?[A-Za-z0-9_-]{16,}/;
 
-const oneLine = (value: unknown, max: number) => typeof value === "string" && value.trim() !== "" && !/[\n\r\t\u2028\u2029]/.test(value) && value.length <= max;
-const https = (value: unknown) => { try { return typeof value === "string" && value.length <= 1024 && new URL(value).protocol === "https:" && !new URL(value).username; } catch { return false; } };
+const boundedText = (max: number) => Schema.String.check(Schema.isMaxLength(max), Schema.isPattern(/\S/));
+const oneLine = (max: number) => boundedText(max).check(Schema.makeFilter((value: string) => !/[\n\r\t\u2028\u2029]/.test(value)));
+const matches = (pattern: RegExp) => Schema.is(Schema.String.check(Schema.isPattern(pattern)));
+const isName = matches(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/);
+const isVersion = matches(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/);
+const isColor = matches(/^#[0-9A-Fa-f]{6}$/);
+const isDescription = Schema.is(boundedText(1024));
+const isLongDescription = Schema.is(boundedText(4000));
+const isTitle = Schema.is(oneLine(30));
+const isDeveloperName = Schema.is(oneLine(80));
+const isAuthorName = Schema.is(oneLine(120));
+const isCategory = Schema.is(Schema.Literals(CATEGORIES));
+const isCapabilityList = Schema.is(Schema.Array(oneLine(120)).check(Schema.isMaxLength(20)));
+const isSkillDescription = Schema.is(Schema.String.check(Schema.isMaxLength(1024)));
+const Https = Schema.String.check(Schema.isMaxLength(1024), Schema.makeFilter((value: string) => {
+  const url = URL.parse(value);
+  return url?.protocol === "https:" && !url.username;
+}));
+const https = Schema.is(Https);
+const Prompt = oneLine(128).check(Schema.makeFilter((value: string) => !value.includes("@")));
+const validPrompts = Schema.is(Schema.Union([Prompt, Schema.Array(Prompt).check(
+  Schema.isMaxLength(3),
+  Schema.makeFilter((prompts: readonly string[]) => new Set(prompts.map(prompt => prompt.trim().toLowerCase().replace(/\s+/g, " "))).size === prompts.length),
+)]));
+const remoteMcp = Schema.is(Schema.Tuple([Schema.Struct({ type: Schema.Literal("streamable-http"), url: Https })]));
+const isRecord = Schema.is(Schema.Record(Schema.String, Schema.Unknown));
+const record = (value: unknown): Readonly<Record<string, unknown>> => isRecord(value) ? value : {};
+const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+
+class InvalidPluginJson extends Schema.TaggedError<InvalidPluginJson>()("InvalidPluginJson", { path: Schema.String }) {}
+
+const readJson = (path: string) => Effect.suspend(() =>
+  decodeJson(readFileSync(path, "utf8")).pipe(Effect.mapError(() => new InvalidPluginJson({ path }))));
 
 /** WCAG contrast of two #RRGGBB colors. */
 function contrast(a: string, b: string) {
@@ -50,37 +87,41 @@ function files(dir: string): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap(entry => entry.isDirectory() ? files(join(dir, entry.name)) : [join(dir, entry.name)]);
 }
 
-/** Everything wrong with the package in `root` (errors), and what submission still needs (warnings). */
-export function validate(root = PLUGIN_ROOT) {
+const validatePackage = Effect.fn("ChatGptPlugin.validate")(function* (root: string) {
   const errors: string[] = [], warnings: string[] = [];
-  const json = (name: string) => JSON.parse(readFileSync(join(root, name), "utf8"));
-  const manifest = json("plugin.json"), mcp = json("mcp.json");
+  const pluginJson = yield* readJson(join(root, "plugin.json"));
+  const mcpJson = yield* readJson(join(root, "mcp.json"));
 
+  // Keep the upstream JSON schemas authoritative for the Agent Plugins format.
   const ajv = new Ajv2020({ allErrors: true, strict: false });
-  for (const [name, document] of [["plugin", manifest], ["mcp", mcp]] as const) {
-    const check = ajv.compile(JSON.parse(readFileSync(join(here, "schemas", `${name}.schema.json`), "utf8")));
+  for (const [name, document] of [["plugin", pluginJson], ["mcp", mcpJson]] as const) {
+    const path = join(here, "schemas", `${name}.schema.json`);
+    const schema = yield* readJson(path);
+    if (!isRecord(schema)) return yield* new InvalidPluginJson({ path });
+    const check = ajv.compile(schema);
     if (!check(document)) errors.push(...check.errors!.map(error => `${name}.json${error.instancePath}: ${error.message}`));
   }
 
-  if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(manifest.name ?? "")) errors.push("name: at most 64 letters, digits, _ and -");
-  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(manifest.version ?? "")) errors.push("version: a semantic version");
-  if (typeof manifest.description !== "string" || !manifest.description.trim() || manifest.description.length > 1024) errors.push("description: 1 to 1024 characters");
-  if (!oneLine(manifest.author?.name, 120)) errors.push("author.name: required");
+  const manifest = record(pluginJson);
+  if (!isName(manifest.name)) errors.push("name: at most 64 letters, digits, _ and -");
+  if (!isVersion(manifest.version)) errors.push("version: a semantic version");
+  if (!isDescription(manifest.description)) errors.push("description: 1 to 1024 characters");
+  if (!isAuthorName(record(manifest.author).name)) errors.push("author.name: required");
 
-  const openai = manifest.extensions?.["com.openai"] ?? {};
-  const ui = openai.interface ?? {};
-  if (!oneLine(ui.displayName, 30)) errors.push("interface.displayName: one line, at most 30 characters");
-  if (!oneLine(ui.shortDescription, 30)) errors.push("interface.shortDescription: one line, at most 30 characters");
-  if (typeof ui.longDescription !== "string" || !ui.longDescription.trim() || ui.longDescription.length > 4000) errors.push("interface.longDescription: 1 to 4000 characters");
-  if (!oneLine(ui.developerName, 80)) errors.push("interface.developerName: one line, at most 80 characters");
+  const openai = record(record(manifest.extensions)["com.openai"]);
+  const ui = record(openai.interface);
+  if (!isTitle(ui.displayName)) errors.push("interface.displayName: one line, at most 30 characters");
+  if (!isTitle(ui.shortDescription)) errors.push("interface.shortDescription: one line, at most 30 characters");
+  if (!isLongDescription(ui.longDescription)) errors.push("interface.longDescription: 1 to 4000 characters");
+  if (!isDeveloperName(ui.developerName)) errors.push("interface.developerName: one line, at most 80 characters");
   // The directory rejects a name or description that mentions an AI assistant, model or platform, ChatGPT included.
   for (const [field, value] of [["description", manifest.description], ["interface.displayName", ui.displayName], ["interface.shortDescription", ui.shortDescription], ["interface.longDescription", ui.longDescription]]) {
-    if (AI_PLATFORMS.test(String(value ?? ""))) errors.push(`${field}: names an AI assistant, model or platform (${AI_PLATFORMS.exec(String(value))![0]})`);
+    const platform = AI_PLATFORMS.exec(String(value ?? ""));
+    if (platform) errors.push(`${field}: names an AI assistant, model or platform (${platform[0]})`);
   }
-  if (!CATEGORIES.includes(ui.category)) errors.push(`interface.category: one of ${CATEGORIES.join(", ")}`);
-  if (!Array.isArray(ui.capabilities) || ui.capabilities.length > 20 || !ui.capabilities.every((capability: unknown) => oneLine(capability, 120))) errors.push("interface.capabilities: at most 20, each one line of at most 120 characters");
-  const prompts: unknown[] = Array.isArray(ui.defaultPrompt) ? ui.defaultPrompt : [ui.defaultPrompt];
-  if (prompts.length > 3 || !prompts.every(prompt => oneLine(prompt, 128) && !String(prompt).includes("@")) || new Set(prompts.map(prompt => String(prompt).trim().toLowerCase().replace(/\s+/g, " "))).size !== prompts.length) {
+  if (!isCategory(ui.category)) errors.push(`interface.category: one of ${CATEGORIES.join(", ")}`);
+  if (!isCapabilityList(ui.capabilities)) errors.push("interface.capabilities: at most 20, each one line of at most 120 characters");
+  if (!validPrompts(ui.defaultPrompt)) {
     errors.push("interface.defaultPrompt: at most 3 unique one-line prompts of at most 128 characters, without @mentions");
   }
   for (const field of SUBMISSION_URLS) {
@@ -88,15 +129,17 @@ export function validate(root = PLUGIN_ROOT) {
     else if (!https(ui[field])) errors.push(`interface.${field}: an https URL of at most 1024 characters`);
   }
   for (const [field, against] of [["brandColor", "#FFFFFF"], ["brandColorDark", "#212121"]] as const) {
-    if (ui[field] === undefined) continue;
-    if (!/^#[0-9A-Fa-f]{6}$/.test(ui[field])) errors.push(`interface.${field}: #RRGGBB`);
-    else if (contrast(ui[field], against) < 2) errors.push(`interface.${field}: at least 2:1 contrast against ${against}`);
+    const color = ui[field];
+    if (color === undefined) continue;
+    if (!isColor(color)) errors.push(`interface.${field}: #RRGGBB`);
+    else if (contrast(color, against) < 2) errors.push(`interface.${field}: at least 2:1 contrast against ${against}`);
   }
   for (const field of ICONS) {
     const path = ui[field];
     if (path === undefined) { if (field === "logo" || field === "composerIcon") errors.push(`interface.${field}: required`); continue; }
+    if (typeof path !== "string" || !path.startsWith("./")) { errors.push(`interface.${field}: a ./ path inside the plugin`); continue; }
     const file = resolve(root, path);
-    if (!path.startsWith("./") || relative(root, file).startsWith("..")) { errors.push(`interface.${field}: a ./ path inside the plugin`); continue; }
+    if (relative(root, file).startsWith("..")) { errors.push(`interface.${field}: a ./ path inside the plugin`); continue; }
     if (!existsSync(file)) { errors.push(`interface.${field}: ${path} does not exist`); continue; }
     const size = pngSize(file);
     if (!path.endsWith(".png") || !size) errors.push(`interface.${field}: a PNG`);
@@ -109,27 +152,30 @@ export function validate(root = PLUGIN_ROOT) {
   for (const skill of skills) {
     const text = readFileSync(join(root, "skills", skill, "SKILL.md"), "utf8");
     const [, front, body] = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(text) ?? [];
-    const meta = front === undefined ? undefined : parseYaml(front);
-    if (!meta?.name || typeof meta.description !== "string" || meta.description.length > 1024 || !body?.trim()) errors.push(`skills/${skill}/SKILL.md: front matter with name and a description of at most 1024 characters, then instructions`);
+    const meta = record(front === undefined ? undefined : parseYaml(front));
+    if (!meta.name || !isSkillDescription(meta.description) || !body?.trim()) errors.push(`skills/${skill}/SKILL.md: front matter with name and a description of at most 1024 characters, then instructions`);
     else if (`${manifest.name}:${meta.name}`.length > 64) errors.push(`skills/${skill}: ${manifest.name}:${meta.name} is longer than 64 characters`);
     const agent = join(root, "skills", skill, "agents", "openai.yaml");
     if (existsSync(agent)) {
-      const { interface: face, ...rest } = parseYaml(readFileSync(agent, "utf8")) ?? {};
-      if (!face?.display_name || !face?.short_description) errors.push(`skills/${skill}/agents/openai.yaml: interface.display_name and interface.short_description`);
+      const { interface: metadata, ...rest } = record(parseYaml(readFileSync(agent, "utf8")));
+      const face = record(metadata);
+      if (!face.display_name || !face.short_description) errors.push(`skills/${skill}/agents/openai.yaml: interface.display_name and interface.short_description`);
       if (Object.keys(rest).some(key => key !== "policy" && key !== "dependencies")) errors.push(`skills/${skill}/agents/openai.yaml: only interface, policy and dependencies`);
     }
   }
-  if (openai.onboardingSkill && !existsSync(resolve(root, openai.onboardingSkill))) errors.push(`onboardingSkill: ${openai.onboardingSkill} does not exist`);
+  const onboarding = openai.onboardingSkill;
+  if (onboarding && (typeof onboarding !== "string" || !existsSync(resolve(root, onboarding)))) errors.push(`onboardingSkill: ${onboarding} does not exist`);
 
   // One remote MCP server, over HTTPS.
-  const servers = Object.values(mcp.mcpServers ?? {}) as { type?: string; url?: string }[];
-  if (servers.length !== 1 || servers[0].type !== "streamable-http" || !https(servers[0].url)) errors.push("mcp.json: exactly one streamable-http server with an https URL");
+  if (!remoteMcp(Object.values(record(record(mcpJson).mcpServers)))) errors.push("mcp.json: exactly one streamable-http server with an https URL");
 
   // Review cases: five positive, three negative, naming tools the server has.
-  const review = openai.review ?? {};
+  const review = record(openai.review);
   const hostedMcp = readFileSync(new URL("../../v2/worker/src/hosted-mcp.ts", import.meta.url), "utf8");
   const names = new Set(Array.from(hostedMcp.matchAll(/^\s*register\(\s*"([^"]+)"/gm), match => match[1]));
-  const { positive = [], negative = [] } = review.test_cases ?? {};
+  const cases = record(review.test_cases);
+  const positive = Array.isArray(cases.positive) ? cases.positive.map(record) : [];
+  const negative = Array.isArray(cases.negative) ? cases.negative.map(record) : [];
   if (positive.length !== 5 || negative.length !== 3) errors.push(`review.test_cases: exactly 5 positive and 3 negative (has ${positive.length} and ${negative.length})`);
   for (const [index, test] of positive.entries()) {
     if (!test.description || !test.prompt || !test.tools_triggered || !test.expected_behavior) errors.push(`review.test_cases.positive[${index}]: description, prompt, tools_triggered and expected_behavior`);
@@ -148,28 +194,39 @@ export function validate(root = PLUGIN_ROOT) {
   if ("test_credentials" in review || "reviewer_instructions" in review) errors.push("review: reviewer credentials and instructions go in the dashboard, never the ZIP");
   if (!review.demo_recording_url) warnings.push("review.demo_recording_url is missing: required to submit an MCP plugin for review");
   else if (!https(review.demo_recording_url)) errors.push("review.demo_recording_url: an https URL");
-  if (!openai.publication?.release_notes) warnings.push("publication.release_notes is missing: required to submit for review");
+  if (!record(openai.publication).release_notes) warnings.push("publication.release_notes is missing: required to submit for review");
 
   for (const file of files(root)) {
     if (/\.(json|md|ya?ml|txt)$/.test(file) && SECRET.test(readFileSync(file, "utf8"))) errors.push(`${relative(root, file)}: looks like it holds a token or key`);
   }
   return { errors, warnings, name: manifest.name as string, version: manifest.version as string };
-}
+});
+
+/** Everything wrong with the package in `root` (errors), and what submission still needs (warnings). */
+export const validate = (root = PLUGIN_ROOT) => Effect.runSync(validatePackage(root));
+
+const build = Effect.gen(function* () {
+  const { errors, warnings, name, version } = yield* validatePackage(PLUGIN_ROOT);
+  for (const warning of warnings) yield* Console.warn(`warning: ${warning}`);
+  if (errors.length) {
+    for (const error of errors) yield* Console.error(`error: ${error}`);
+    process.exitCode = 1;
+    return;
+  }
+  if (process.argv.includes("--check")) return;
+  const fs = yield* FileSystem;
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const dist = join(here, "dist"), zip = join(dist, `${name}-${version}.zip`);
+  yield* fs.makeDirectory(dist, { recursive: true });
+  yield* fs.remove(zip, { force: true });
+  // The plugin's files at the archive's root; -X leaves out extra attributes, so the ZIP is the files alone.
+  const status = yield* spawner.exitCode(ChildProcess.make("zip", ["-r", "-X", "-q", zip, ".", "-x", "*.DS_Store"], {
+    cwd: PLUGIN_ROOT, stdin: "inherit", stdout: "inherit", stderr: "inherit",
+  }));
+  if (status === 0) yield* Console.log(zip);
+  process.exitCode = status;
+});
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const { errors, warnings, name, version } = validate();
-  for (const warning of warnings) console.warn(`warning: ${warning}`);
-  if (errors.length) {
-    for (const error of errors) console.error(`error: ${error}`);
-    process.exit(1);
-  }
-  if (!process.argv.includes("--check")) {
-    const dist = join(here, "dist"), zip = join(dist, `${name}-${version}.zip`);
-    mkdirSync(dist, { recursive: true });
-    rmSync(zip, { force: true });
-    // The plugin's files at the archive's root; -X leaves out extra attributes, so the ZIP is the files alone.
-    const result = spawnSync("zip", ["-r", "-X", "-q", zip, ".", "-x", "*.DS_Store"], { cwd: PLUGIN_ROOT, stdio: "inherit" });
-    if (result.status !== 0) process.exit(result.status ?? 1);
-    console.log(zip);
-  }
+  NodeRuntime.runMain(build.pipe(Effect.provide(NodeServices.layer)));
 }
