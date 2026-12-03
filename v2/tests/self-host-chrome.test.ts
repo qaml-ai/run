@@ -7,34 +7,87 @@
  *   CHROME_BIN=<that path> node --experimental-strip-types --test tests/self-host-chrome.test.ts
  */
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { type ChildProcess, spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { describe, it } from "node:test";
+import { describe, it, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 
 const CHROME = process.env.CHROME_BIN;
 
-/** One CDP command on a fresh browser connection. */
-async function cdp(wsUrl: string, method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
-  const ws = new WebSocket(wsUrl);
-  await new Promise((resolve, reject) => {
-    ws.addEventListener("open", resolve);
-    ws.addEventListener("error", reject);
+/** How long any one step (Chrome's launch, a CDP command, a teardown step) may take before the test fails naming it. */
+const STEP_MS = 30_000;
+
+/** `p`, or a named failure once `ms` pass: a stuck step fails the test instead of hanging it. */
+async function within<T>(p: Promise<T>, what: string, ms = STEP_MS): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what}: no result within ${ms} ms`)), ms);
   });
   try {
-    return await new Promise((resolve, reject) => {
-      ws.addEventListener("message", (ev: MessageEvent) => {
-        const m = JSON.parse(String(ev.data)) as { id?: number; result?: Record<string, unknown>; error?: { message: string } };
-        if (m.id !== 1) return;
-        if (m.error) reject(new Error(m.error.message));
-        else resolve(m.result ?? {});
-      });
-      ws.send(JSON.stringify({ id: 1, method, params }));
-    });
+    return await Promise.race([p, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Teardown that always finishes: steps run newest first (Chrome is dead before its profile is removed), every step
+ * runs even when an earlier one fails or stalls, and their errors are reported together. One `t.after` per resource
+ * would not do: node:test runs those oldest first and stops at the first that throws, which left Chrome and workerd
+ * running and the test file's process alive until CI cancelled the shard.
+ */
+function teardown(t: TestContext): (what: string, step: () => unknown) => void {
+  const steps: Array<[string, () => unknown]> = [];
+  t.after(async () => {
+    const errors: unknown[] = [];
+    for (const [what, step] of steps.reverse()) {
+      try {
+        await within(Promise.resolve().then(step), `teardown: ${what}`);
+      } catch (err) {
+        errors.push(err);
+      }
+    }
+    if (errors.length) throw new AggregateError(errors, `teardown failed: ${errors.map(String).join("; ")}`);
+  });
+  return (what, step) => void steps.push([what, step]);
+}
+
+/** Kills Chrome's whole process group (the google-chrome wrapper's `cat`s and Chrome's helpers too) and waits for it. */
+async function killChrome(chrome: ChildProcess): Promise<void> {
+  if (chrome.exitCode === null && chrome.signalCode === null) {
+    const exited = new Promise((resolve) => chrome.once("exit", resolve));
+    try {
+      process.kill(-chrome.pid!, "SIGKILL");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ESRCH") throw err;
+    }
+    await exited;
+  }
+  chrome.stderr?.destroy();
+}
+
+/** One CDP command on a fresh browser connection; fails rather than waits if the connection closes or stalls. */
+async function cdp(wsUrl: string, method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
+  const ws = new WebSocket(wsUrl);
+  try {
+    return await within(
+      new Promise((resolve, reject) => {
+        ws.addEventListener("error", () => reject(new Error(`CDP ${method}: WebSocket error`)));
+        ws.addEventListener("close", (ev: CloseEvent) => reject(new Error(`CDP ${method}: connection closed (${ev.code})`)));
+        ws.addEventListener("message", (ev: MessageEvent) => {
+          const m = JSON.parse(String(ev.data)) as { id?: number; result?: Record<string, unknown>; error?: { message: string } };
+          if (m.id !== 1) return;
+          if (m.error) reject(new Error(m.error.message));
+          else resolve(m.result ?? {});
+        });
+        ws.addEventListener("open", () => ws.send(JSON.stringify({ id: 1, method, params })));
+      }),
+      `CDP ${method}`,
+    );
   } finally {
     ws.close();
   }
@@ -42,25 +95,31 @@ async function cdp(wsUrl: string, method: string, params: Record<string, unknown
 
 describe("self-host BrowserShim sessions on a real Chrome", { skip: CHROME ? false : "set CHROME_BIN to a headless Chrome" }, () => {
   it("keeps a session's context and page state across runs, hides other contexts, and disposes it on close", async (t) => {
+    const cleanup = teardown(t);
     const profile = mkdtempSync(join(tmpdir(), "camelrun-chrome-"));
-    t.after(() => rmSync(profile, { recursive: true, force: true }));
-    const chrome = spawn(CHROME!, ["--headless", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
-    t.after(() => chrome.kill("SIGKILL"));
-    const browserWs = await new Promise<string>((resolve, reject) => {
-      let err = "";
-      chrome.stderr.on("data", (d: Buffer) => {
-        err += d.toString();
-        const m = /DevTools listening on (ws:\/\/\S+)/.exec(err);
-        if (m) resolve(m[1]!);
-      });
-      chrome.on("exit", (code) => reject(new Error(`chrome exited ${code}: ${err}`)));
-    });
+    cleanup("remove Chrome's profile", () => rmSync(profile, { recursive: true, force: true, maxRetries: 5 }));
+    // Its own process group, so teardown can kill everything it started by PID.
+    const chrome = spawn(CHROME!, ["--headless", "--no-sandbox", "--disable-gpu", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"], { stdio: ["ignore", "ignore", "pipe"], detached: true });
+    cleanup("kill Chrome", () => killChrome(chrome));
+    const browserWs = await within(
+      new Promise<string>((resolve, reject) => {
+        let err = "";
+        chrome.stderr!.on("data", (d: Buffer) => {
+          err += d.toString();
+          const m = /DevTools listening on (ws:\/\/\S+)/.exec(err);
+          if (m) resolve(m[1]!);
+        });
+        chrome.on("error", reject);
+        chrome.on("exit", (code, signal) => reject(new Error(`chrome exited ${code ?? signal}: ${err}`)));
+      }),
+      "Chrome's DevTools endpoint",
+    );
     const port = new URL(browserWs).port;
     // Another tenant's tab, in the default context.
     const foreign = await cdp(browserWs, "Target.createTarget", { url: "data:text/html,<title>Someone else's inbox</title>private" });
 
     const dir = mkdtempSync(join(tmpdir(), "camelrun-self-host-chrome-"));
-    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    cleanup("remove the Worker's config", () => rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
     const name = "camelrun-self-host-chrome-test";
     const admin = "self-host-admin";
     const config = join(dir, "wrangler.json");
@@ -89,13 +148,13 @@ describe("self-host BrowserShim sessions on a real Chrome", { skip: CHROME ? fal
       },
       migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", "BrowserShimSessionDO"] }],
     }));
-    const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none", inspector: false } });
-    t.after(() => worker.dispose());
+    const worker = await within(unstable_startWorker({ config, dev: { persist: false, logLevel: "none", inspector: false } }), "start the Worker");
+    cleanup("dispose the Worker", () => worker.dispose());
     const baseUrl = "https://self-host.test";
     const fetcher = worker.fetch.bind(worker) as unknown as typeof fetch;
     const { apiKey } = await CamelRun.createTenant({ baseUrl, fetch: fetcher, adminKey: admin, name: "self-host", initialCreditsUsd: 5 });
     const camel = new CamelRun({ baseUrl, fetch: fetcher, apiKey });
-    t.after(() => camel.close());
+    cleanup("close the client", () => camel.close());
 
     const page = "data:text/html,<title>Log in</title><label>Name <input aria-label=\\\"Name\\\"></label><button>Send</button>";
     const agent = await camel.agents.upsert("chrome-sessions", { model: "mock/default", builtins: ["browser"] });
