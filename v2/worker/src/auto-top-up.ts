@@ -125,7 +125,9 @@ export class AutoTopUp {
       if ((enabled === undefined && thresholdUsd === undefined && amountUsd === undefined) || Object.keys(fields).some(k => !["enabled", "thresholdUsd", "amountUsd", "revision"].includes(k)) ||
           (enabled !== undefined && typeof enabled !== "boolean")) throw invalid("Expected enabled, thresholdUsd or amountUsd");
       const turningOn = enabled === true && !r?.enabled;
-      if (turningOn && revision !== (r?.revision ?? 0)) throw new ApiError(409, "auto_top_up_changed", "Auto top-up changed since this page loaded. Reload it and try again.");
+      // Any request that says enabled:true, or names a revision, must match the current one: a replayed turn-on
+      // that also carries settings can't overwrite newer settings while it's already on.
+      if ((enabled === true || revision !== undefined) && revision !== (r?.revision ?? 0)) throw new ApiError(409, "auto_top_up_changed", "Auto top-up changed since this page loaded. Reload it and try again.");
       const threshold = thresholdUsd === undefined ? (r?.threshold_cents ?? 500) / 100 : thresholdUsd;
       const amount = amountUsd === undefined ? (r?.amount_cents ?? 2000) / 100 : amountUsd;
       const cents = creditPrice(amount).creditMicros / 10_000;

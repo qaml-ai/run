@@ -289,6 +289,20 @@ test("auto top-up through the Worker, TenantDO alarm and signed webhook", { time
     assert.equal(a.intents().length, 1);
   });
 
+  await t.test("a replayed turn-on with settings while already on is refused and changes nothing", async () => {
+    const a = await h.account(100);
+    const { revision } = await a.save();
+    const request = { enabled: true, revision, thresholdUsd: 2, amountUsd: 50 };
+    await a.settings(request);
+    const newer = await a.settings({ thresholdUsd: 10, amountUsd: 30, revision: revision + 1 }, "enabling");
+    assert.equal(newer.enabled, true);
+    for (const patch of [request, { enabled: true }, { thresholdUsd: 3, revision }]) {
+      const response = await a.settings(patch, "enabling", 409);
+      assert.equal(response.error.code, "auto_top_up_changed");
+    }
+    assert.deepEqual(await a.state(), newer);
+  });
+
   await t.test("two settlements landing exactly on the threshold leave the card alone", async () => {
     const a = await h.account(5.06);
     await a.save();
