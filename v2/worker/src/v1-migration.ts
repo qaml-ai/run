@@ -11,7 +11,10 @@
 // v2 is overwritten. Nothing is substituted silently: a v1 model with no v2 equivalent keeps its definition with
 // `modelNeedsChoosing`, and its agents wait for a model instead of getting the default.
 
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { getAgentStub } from "./agent-do.ts";
+import { domainFailure, legacy, runLegacy } from "./api/support.ts";
 import {
   CONSOLE_ACCOUNTS_DO_NAME,
   getTenantStub,
@@ -20,7 +23,9 @@ import {
 } from "./tenant-do.ts";
 import type { Env } from "./types.ts";
 import {
-  planV1Migration,
+  decodeV1ExportIndex,
+  decodeV1ExportTenant,
+  planV1MigrationEffect,
   V1_EXPORT_INDEX_KEY,
   V1_EXPORT_PREFIX,
   V1_GRANT_CAP_USD,
@@ -46,26 +51,41 @@ export function v1MigrationEnabled(env: Pick<Env, "V1_MIGRATION">): boolean {
 }
 
 /** The identity index, or null when no export is present. Read errors throw: a claim must not guess. */
-export async function loadV1ExportIndex(env: Env): Promise<V1ExportIndex | null> {
+export function loadV1ExportIndex(env: Env): Promise<V1ExportIndex | null> {
+  return runLegacy(loadExportIndex(env));
+}
+
+const loadExportIndex = Effect.fn("V1Migration.loadExportIndex")(function*(env: Env) {
   const bucket = env.MEDIA_BUCKET;
   if (!bucket) return null;
   const cached = indexCache.get(bucket);
   if (cached && Date.now() - cached.at < INDEX_CACHE_MS) return cached.index;
-  const object = await bucket.get(V1_EXPORT_INDEX_KEY);
-  const index = object ? (JSON.parse(await object.text()) as V1ExportIndex) : null;
-  if (index && (index.version !== 1 || !index.keys || !index.tenants)) throw new Error("v1 export index has an unknown shape");
+  const object = yield* legacy(() => bucket.get(V1_EXPORT_INDEX_KEY));
+  const body = object ? yield* legacy(() => object.text()) : null;
+  const index = body === null ? null : yield* decodeV1ExportIndex(body).pipe(
+    Effect.mapError((cause) => domainFailure(new Error("v1 export index has an unknown shape", { cause }))),
+  );
   indexCache.set(bucket, { at: Date.now(), index });
   return index;
+});
+
+export function loadV1ExportTenant(env: Env, v1Tenant: string): Promise<V1ExportTenant | null> {
+  return runLegacy(loadExportTenant(env, v1Tenant));
 }
 
-export async function loadV1ExportTenant(env: Env, v1Tenant: string): Promise<V1ExportTenant | null> {
-  if (!/^[A-Za-z0-9_.@-]{1,200}$/.test(v1Tenant) || !env.MEDIA_BUCKET) return null;
-  const object = await env.MEDIA_BUCKET.get(`${V1_EXPORT_PREFIX}${v1Tenant}.json`);
+const loadExportTenant = Effect.fn("V1Migration.loadExportTenant")(function*(env: Env, v1Tenant: string) {
+  const bucket = env.MEDIA_BUCKET;
+  if (!/^[A-Za-z0-9_.@-]{1,200}$/.test(v1Tenant) || !bucket) return null;
+  const object = yield* legacy(() => bucket.get(`${V1_EXPORT_PREFIX}${v1Tenant}.json`));
   if (!object) return null;
-  const record = JSON.parse(await object.text()) as V1ExportTenant;
-  if (record.version !== 1 || record.v1Tenant !== v1Tenant) throw new Error(`v1 export for ${v1Tenant} has an unknown shape`);
+  const message = `v1 export for ${v1Tenant} has an unknown shape`;
+  const body = yield* legacy(() => object.text());
+  const record = yield* decodeV1ExportTenant(body).pipe(
+    Effect.mapError((cause) => domainFailure(new Error(message, { cause }))),
+  );
+  if (record.v1Tenant !== v1Tenant) return yield* domainFailure(new Error(message));
   return record;
-}
+});
 
 // ---- Applying ----
 
@@ -78,52 +98,69 @@ export interface V1ApplyResult {
   schedules: number;
 }
 
+const decodeCreatedAgent = Schema.decodeUnknownEffect(Schema.Struct({ id: Schema.String }));
+
 /** Applies `plan` to `v2Tenant`. Every step creates only what is absent, so a repeat is a no-op. */
-export async function applyV1MigrationPlan(env: Env, v2Tenant: string, plan: V1MigrationPlan, fetchSelf: FetchSelf): Promise<V1ApplyResult> {
+export function applyV1MigrationPlan(env: Env, v2Tenant: string, plan: V1MigrationPlan, fetchSelf: FetchSelf): Promise<V1ApplyResult> {
+  return runLegacy(applyMigrationPlan(env, v2Tenant, plan, fetchSelf));
+}
+
+const applyMigrationPlan = Effect.fn("V1Migration.applyPlan")(function*(env: Env, v2Tenant: string, plan: V1MigrationPlan, fetchSelf: FetchSelf) {
   const tenant = getTenantStub(env, v2Tenant);
   const result: V1ApplyResult = { credit: { paidUsd: 0, grantUsd: 0, grantSkipped: null }, definitions: 0, agents: 0, schedules: 0 };
 
   for (const definition of plan.definitions) {
-    if (!(await tenant.getDefinition(definition.slug))) await tenant.upsertDefinition(definition.slug, definition.config);
+    if (!(yield* legacy(() => tenant.getDefinition(definition.slug)))) {
+      yield* legacy(() => tenant.upsertDefinition(definition.slug, definition.config));
+    }
     result.definitions++;
   }
 
   const agentIds = new Map<string, string>();
   for (const agent of plan.agents) {
     if (!agent.input) continue;
-    const existing = await tenant.resolveAgent(agent.key);
+    const existing = yield* legacy(() => tenant.resolveAgent(agent.key));
     if (existing) {
       agentIds.set(agent.key, existing.id);
       result.agents++;
       continue;
     }
-    const response = await fetchSelf(new Request(`https://v1-migration.internal/v2/agents/${encodeURIComponent(agent.key)}`, {
+    // Dispatch through the Worker's agent route in-process so creation follows the normal provisioning path.
+    const response = yield* legacy(() => fetchSelf(new Request(`https://v1-migration.internal/v2/agents/${encodeURIComponent(agent.key)}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json", "X-Admin-Key": env.ADMIN_SECRET ?? "", "X-Tenant-Id": v2Tenant },
       body: JSON.stringify(agent.input),
-    }));
-    if (!response.ok) throw new Error(`v1 migration: creating agent ${agent.key} failed (${response.status}): ${(await response.text()).slice(0, 300)}`);
-    agentIds.set(agent.key, ((await response.json()) as { id: string }).id);
+    })));
+    if (!response.ok) {
+      const text = yield* legacy(() => response.text());
+      return yield* domainFailure(new Error(`v1 migration: creating agent ${agent.key} failed (${response.status}): ${text.slice(0, 300)}`));
+    }
+    const body = yield* legacy(() => response.json());
+    const { id } = yield* decodeCreatedAgent(body).pipe(Effect.mapError((cause) =>
+      domainFailure(new Error(`v1 migration: creating agent ${agent.key} returned an invalid id`, { cause })),
+    ));
+    agentIds.set(agent.key, id);
     result.agents++;
   }
 
   for (const schedule of plan.schedules) {
     const agentId = agentIds.get(schedule.agentKey);
-    if (!schedule.body || !agentId) continue;
+    const { body } = schedule;
+    if (!body || !agentId) continue;
     const stub = getAgentStub(env, agentId);
-    const { schedules } = await stub.listSchedules();
-    if (!schedules.some(existing => existing.id === schedule.id)) await stub.createSchedule(schedule.body);
+    const { schedules } = yield* legacy(() => stub.listSchedules());
+    if (!schedules.some(existing => existing.id === schedule.id)) yield* legacy(() => stub.createSchedule(body));
     result.schedules++;
   }
 
   if (plan.credit.paidUsd > 0 || plan.credit.grantUsd > 0) {
-    const credit = await tenant.applyV1MigrationCredits({
+    const credit = yield* legacy(() => tenant.applyV1MigrationCredits({
       v1Tenant: plan.v1Tenant, paidUsd: plan.credit.paidUsd, grantUsd: plan.credit.grantUsd, grantCapUsd: V1_GRANT_CAP_USD,
-    });
+    }));
     result.credit = { paidUsd: credit.paidUsd, grantUsd: credit.grantUsd, grantSkipped: credit.grantSkipped };
   }
   return result;
-}
+});
 
 function noticeEntry(plan: V1MigrationPlan, applied: V1ApplyResult): V1MigrationNoticeEntry {
   return {
@@ -159,37 +196,40 @@ export interface V1ClaimOutcome {
  * Claims each matched v1 tenant for `v2Tenant`, exactly once, and applies it. An apply failure releases the lease and
  * throws, so the next sign-in retries; already-applied steps are skipped then.
  */
-export async function claimV1Migrations(env: Env, input: { v2Tenant: string; matches: V1Match[]; fetchSelf: FetchSelf }): Promise<V1ClaimOutcome[]> {
+export function claimV1Migrations(env: Env, input: { v2Tenant: string; matches: V1Match[]; fetchSelf: FetchSelf }): Promise<V1ClaimOutcome[]> {
+  return runLegacy(claimMigrations(env, input));
+}
+
+const claimMigrations = Effect.fn("V1Migration.claim")(function*(env: Env, input: { v2Tenant: string; matches: V1Match[]; fetchSelf: FetchSelf }) {
   const directory = getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME);
   const outcomes: V1ClaimOutcome[] = [];
   for (const match of input.matches) {
     if (match.status === "operator") { outcomes.push({ v1Tenant: match.v1Tenant, matchedBy: match.matchedBy, result: "operator" }); continue; }
-    const claim: V1MigrationClaim = await directory.claimV1Migration({
+    const claim: V1MigrationClaim = yield* legacy(() => directory.claimV1Migration({
       v1Tenant: match.v1Tenant,
       v2Tenant: input.v2Tenant,
       matchedBy: match.matchedBy,
       disposition: match.status === "excluded" ? "excluded" : match.status === "premigrated" ? "premigrated" : "migrate",
       premigratedTo: match.premigratedTo ?? null,
-    });
+    }));
     const base = { v1Tenant: match.v1Tenant, matchedBy: match.matchedBy };
     if (claim.state === "excluded") { outcomes.push({ ...base, result: "excluded" }); continue; }
     if (claim.state === "manual") { outcomes.push({ ...base, result: "premigrated" }); continue; }
     if (claim.v2Tenant !== input.v2Tenant) { outcomes.push({ ...base, result: "elsewhere" }); continue; }
     if (claim.state === "done") { outcomes.push({ ...base, result: "already" }); continue; }
     if (!claim.apply) { outcomes.push({ ...base, result: "busy" }); continue; }
-    try {
-      const record = await loadV1ExportTenant(env, match.v1Tenant);
-      if (!record) throw new Error(`v1 export for ${match.v1Tenant} is missing`);
-      const plan = await planV1Migration(record, env);
-      const applied = await applyV1MigrationPlan(env, input.v2Tenant, plan, input.fetchSelf);
-      await getTenantStub(env, input.v2Tenant).recordV1MigrationNotice(noticeEntry(plan, applied));
-      await directory.completeV1Migration({ v1Tenant: match.v1Tenant, v2Tenant: input.v2Tenant, summary: applied });
-      outcomes.push({ ...base, result: "migrated", applied });
-    } catch (error) {
-      await directory.releaseV1MigrationLease({ v1Tenant: match.v1Tenant, v2Tenant: input.v2Tenant }).catch(() => {});
-      throw error;
-    }
+    const owner = { v1Tenant: match.v1Tenant, v2Tenant: input.v2Tenant };
+    const applied = yield* Effect.gen(function*() {
+      const record = yield* loadExportTenant(env, match.v1Tenant);
+      if (!record) return yield* domainFailure(new Error(`v1 export for ${match.v1Tenant} is missing`));
+      const plan = yield* planV1MigrationEffect(record, env);
+      const applied = yield* applyMigrationPlan(env, input.v2Tenant, plan, input.fetchSelf);
+      yield* legacy(() => getTenantStub(env, input.v2Tenant).recordV1MigrationNotice(noticeEntry(plan, applied)));
+      yield* legacy(() => directory.completeV1Migration({ ...owner, summary: applied }));
+      return applied;
+    }).pipe(Effect.onError(() => legacy(() => directory.releaseV1MigrationLease(owner)).pipe(Effect.ignoreCause)));
+    outcomes.push({ ...base, result: "migrated", applied });
   }
   return outcomes;
-}
+});
 

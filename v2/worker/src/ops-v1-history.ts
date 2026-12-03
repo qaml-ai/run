@@ -1,4 +1,8 @@
+import * as Cause from "effect/Cause";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { DAY_MS, utcDate } from "../../../shared/ops-types.ts";
+import { legacy } from "./api/support.ts";
 import { isMockModel } from "./lib/runtime-env.ts";
 import type { OAuthGrantRecord } from "./oauth.ts";
 import type { StoredSignupSource } from "./ops-metadata.ts";
@@ -146,30 +150,36 @@ function isArchive(value: unknown): value is V1OpsHistoryArchive {
     record(row) && typeof row.tenantId === "string" && signupSource(row.source) && timestamp(row.recordedAt)));
 }
 
-/** Missing, unreadable, or malformed archives never prevent the live ops dashboard from loading. */
-export async function loadV1OpsHistory(env: Env): Promise<V1OpsHistoryArchive | null> {
+const decodeArchive = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.declare(isArchive)));
+
+const readArchive = Effect.fn("OpsV1History.readArchive")(function*(bucket: R2Bucket) {
+  const object = yield* legacy(() => bucket.get(V1_OPS_HISTORY_R2_KEY));
+  if (!object) return null;
+  const bytes = new Uint8Array(yield* legacy(() => object.arrayBuffer()));
+  const compressed = bytes[0] === 0x1f && bytes[1] === 0x8b;
+  const text = compressed
+    ? yield* legacy(() => new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).text())
+    : new TextDecoder().decode(bytes);
+  return yield* decodeArchive(text);
+});
+
+export const loadV1OpsHistoryEffect = Effect.fn("OpsV1History.load")(function*(env: Env) {
   const bucket = env.MEDIA_BUCKET;
   if (!bucket) return null;
   const now = Date.now();
   const cached = archiveCache.get(bucket);
   if (cached && now - cached.fetchedAt < CACHE_TTL_MS) return cached.archive;
-  let archive: V1OpsHistoryArchive | null = null;
-  try {
-    const object = await bucket.get(V1_OPS_HISTORY_R2_KEY);
-    if (object) {
-      const bytes = new Uint8Array(await object.arrayBuffer());
-      const compressed = bytes[0] === 0x1f && bytes[1] === 0x8b;
-      const text = compressed
-        ? await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).text()
-        : new TextDecoder().decode(bytes);
-      const parsed: unknown = JSON.parse(text);
-      if (isArchive(parsed)) archive = parsed;
-    }
-  } catch {
+  const archive = yield* readArchive(bucket).pipe(Effect.catchCause((cause) => {
     // Archive availability is independent of live TenantDO health.
-  }
+    return Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null);
+  }));
   archiveCache.set(bucket, { fetchedAt: now, archive });
   return archive;
+});
+
+/** Missing, unreadable, or malformed archives never prevent the live ops dashboard from loading. */
+export function loadV1OpsHistory(env: Env): Promise<V1OpsHistoryArchive | null> {
+  return Effect.runPromise(loadV1OpsHistoryEffect(env));
 }
 
 function earliest(a: number | null | undefined, b: number | null | undefined): number | null {

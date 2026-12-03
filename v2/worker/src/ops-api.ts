@@ -1,4 +1,16 @@
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import { FindMyWay, HttpRouter, HttpServer, HttpServerError, HttpServerRequest, HttpServerResponse } from "effect/http";
+import { HttpApi, HttpApiBuilder, HttpApiEndpoint, HttpApiGroup } from "effect/http-api";
 import type { Hono } from "hono";
+import { AdminAuthMiddleware } from "./api/middleware.ts";
+import { domainFailure, json, legacy, query, readJson, runLegacy, webRequest } from "./api/support.ts";
+import { WorkerEnv, workerConfigProvider } from "./effect/config.ts";
+import { BadRequestError, DomainError, NotFoundError, domainErrorResponse } from "./effect/errors.ts";
+import { ApiErrorEnvelope } from "./effect/http-api.ts";
 import { isMockModel } from "./lib/runtime-env.ts";
 import { useCloudflareCamelfsBackend } from "./camelfs.ts";
 import { deepHealth, type DeepHealthReport } from "./health-deep.ts";
@@ -12,6 +24,16 @@ import {
   ADMIN_TIME_ZONE,
   ADMIN_TREND_DAYS,
   ADMIN_TREND_MAX_DAYS,
+  AdminAccountDetailSchema,
+  AdminAcquisitionSchema,
+  AdminCustomerHealthReportSchema,
+  AdminGrowthSchema,
+  AdminHealthSchema,
+  AdminMcpSchema,
+  AdminRevenueSchema,
+  AdminSignalsSchema,
+  AdminTrendSchema,
+  AdminUsageSchema,
   AdminWindowError,
   DAY_MS,
   MCP_CLIENT_KINDS,
@@ -55,7 +77,7 @@ import {
   type AdminUsageKind,
 } from "../../../shared/ops-types.ts";
 import { getAgentStub } from "./agent-do.ts";
-import { verifyAdminHeader } from "./auth.ts";
+import { Auth } from "./auth.ts";
 import { listAllOAuthGrants, listTenantOAuthGrants, oauthResourceOriginFor, resolveOAuthAccessToken, type OAuthGrantRecord } from "./oauth.ts";
 import {
   getStaffDomains,
@@ -70,6 +92,7 @@ import {
   createV1OpsTenantMatcher,
   findLiveV1OpsTenant,
   loadV1OpsHistory,
+  loadV1OpsHistoryEffect,
   mergeV1OAuthGrants,
   mergeV1OpsHistory,
   mergeV1SignupSources,
@@ -77,19 +100,19 @@ import {
 } from "./ops-v1-history.ts";
 import { ApiError, type Env } from "./types.ts";
 import {
-  loadRollupTenants,
+  loadRollupTenantsEffect,
   opsReportSource,
-  loadRollupRegistry,
-  readLatestRollupSlot,
-  readRollupSlot,
-  startOpsRollup,
+  loadRollupRegistryEffect,
+  readLatestRollupSlotEffect,
+  readRollupSlotEffect,
+  startOpsRollupEffect,
   type OpsRollupParams,
 } from "./ops-rollup.ts";
 import { durableTask, durableTaskId, isDurableTaskEngine, type DurableTaskStatus } from "./lib/durable-task.ts";
 import { isStripePurchase, isStripeRefund, stripeFundingSummary } from "./stripe-ledger.ts";
 import { listSignupInvites, mintSignupInvite, revokeSignupInvite } from "./signup-guard.ts";
-import { registerOpsTranscriptRoutes } from "./ops-transcripts.ts";
-import { registerCustomerHealthRoutes } from "./customer-health.ts";
+import { opsAccountAgents, opsAccountTranscript } from "./ops-transcripts.ts";
+import { opsCustomerHealth } from "./customer-health.ts";
 
 export const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
 
@@ -295,45 +318,54 @@ export async function collectTenants(
 
   const live = settled.filter((item): item is HydratedTenant => item !== null);
   return {
-    tenants: await withV1History(env, live, lookbackDays, snapshotOpts, staffDomains),
+    tenants: await runLegacy(withV1HistoryEffect(env, live, lookbackDays, snapshotOpts, staffDomains)),
     registeredCount: registry.length,
     failedCount,
   };
 }
 
-async function withV1History(
+const withV1HistoryEffect = Effect.fn("Ops.withV1History")(function* (
   env: Env,
   live: HydratedTenant[],
   lookbackDays: number,
   snapshotOpts: { currentFromMs?: number; currentUntilMs?: number; previousFromMs?: number } | undefined,
   staffDomains: Set<string>,
-): Promise<HydratedTenant[]> {
-  const archive = await loadV1OpsHistory(env);
+) {
+  const archive = yield* loadV1OpsHistoryEffect(env);
   return !archive?.tenants.length
     ? live
     : mergeV1OpsHistory(live, archive, lookbackDays, snapshotOpts).map((tenant) => hydrateTenant(env, tenant, staffDomains));
-}
+});
 
 /**
  * The tenants a cross-tenant report is computed from, and the clock to compute it in (`now`). From the D1 rollup
  * (`ops-rollup.ts`, the default: no TenantDO is woken, `now` is the slot's as_of) or, with OPS_REPORT_SOURCE=live,
  * from every TenantDO now. `windowDays`: the usage report's window (its agent and end-user counts).
  */
-export async function collectReportTenants(
+export function collectReportTenants(
   env: Env,
   lookbackDays: number,
   windowDays?: number,
   source?: string,
 ): Promise<{ tenants: HydratedTenant[]; registeredCount: number; failedCount: number; snapshot: AdminSnapshotInfo; now: number }> {
+  return runLegacy(collectReportTenantsEffect(env, lookbackDays, windowDays, source));
+}
+
+const collectReportTenantsEffect = Effect.fn("Ops.collectReportTenants")(function* (
+  env: Env,
+  lookbackDays: number,
+  windowDays?: number,
+  source?: string,
+): Effect.fn.Return<{ tenants: HydratedTenant[]; registeredCount: number; failedCount: number; snapshot: AdminSnapshotInfo; now: number }, DomainError> {
   const staffDomains = getStaffDomains(env);
   if (source !== undefined && source !== "live" && source !== "d1") {
-    throw new ApiError(400, "invalid_request", "`source` must be live or d1");
+    return yield* new BadRequestError({ code: "invalid_request", message: "`source` must be live or d1" });
   }
   // `?source=live` asks for the fan-out once (to compare it with the rollup); the default is the configured source.
   if ((source ?? opsReportSource(env)) === "live") {
     const now = Date.now();
     const win = windowDays !== undefined ? parseAdminWindow(windowDays, now) : undefined;
-    const got = await collectTenants(env, lookbackDays, win && { currentFromMs: win.from, currentUntilMs: win.until, previousFromMs: win.previousFrom });
+    const got = yield* legacy(() => collectTenants(env, lookbackDays, win && { currentFromMs: win.from, currentUntilMs: win.until, previousFromMs: win.previousFrom }));
     return {
       ...got,
       now,
@@ -343,17 +375,19 @@ export async function collectReportTenants(
       },
     };
   }
-  const got = await loadRollupTenants(env, lookbackDays, windowDays);
+  const got = yield* loadRollupTenantsEffect(env, lookbackDays, windowDays);
   const win = windowDays !== undefined ? parseAdminWindow(windowDays, got.asOf) : undefined;
   const hydrated = got.tenants.map((tenant) => hydrateTenant(env, tenant, staffDomains));
+  const tenants = yield* withV1HistoryEffect(env, hydrated, lookbackDays,
+    win && { currentFromMs: win.from, currentUntilMs: win.until, previousFromMs: win.previousFrom }, staffDomains);
   return {
-    tenants: await withV1History(env, hydrated, lookbackDays, win && { currentFromMs: win.from, currentUntilMs: win.until, previousFromMs: win.previousFrom }, staffDomains),
+    tenants,
     registeredCount: got.registeredCount,
     failedCount: got.failedCount,
     snapshot: got.snapshot,
     now: got.asOf,
   };
-}
+});
 
 function reportJson<T extends object>(report: T, snapshot: AdminSnapshotInfo): T & { snapshot: AdminSnapshotInfo } {
   return { ...report, snapshot };
@@ -2072,12 +2106,6 @@ export function buildActivityTrend(
   };
 }
 
-function requireAdmin(env: Env, request: Request): void {
-  if (!verifyAdminHeader(env, request)) {
-    throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
-  }
-}
-
 function operatorTenantId(raw: unknown): string {
   if (typeof raw !== "string" || !/^[A-Za-z0-9_.:@-]{1,200}$/.test(raw)) {
     throw new ApiError(400, "invalid_request", "`tenantId` must be an account id");
@@ -2118,260 +2146,312 @@ export async function recordOpsTenantRegistration(
   }
 }
 
-export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
+const OpsExecutionContext = Context.Reference<ExecutionContext | undefined>("camelrun/OpsExecutionContext", {
+  defaultValue: () => undefined,
+});
+
+const opsEndpoint = { success: Schema.Unknown, error: DomainError };
+
+export const OpsGroup = HttpApiGroup.make("ops").add(
   // Audited, redacted transcript reads and run outcomes (`ops-transcripts.ts`).
-  registerOpsTranscriptRoutes(app);
-  registerCustomerHealthRoutes(app);
+  HttpApiEndpoint.get("accountAgents", "/v2/admin/ops/account/agents", opsEndpoint),
+  HttpApiEndpoint.get("accountTranscript", "/v2/admin/ops/account/transcript", opsEndpoint),
+  HttpApiEndpoint.get("customerHealth", "/v2/admin/ops/customer-health", { ...opsEndpoint, success: AdminCustomerHealthReportSchema }),
+  HttpApiEndpoint.get("oauthIdentity", "/v2/admin/ops/oauth-identity", opsEndpoint),
+  HttpApiEndpoint.get("me", "/v2/admin/ops/me", opsEndpoint),
+  HttpApiEndpoint.get("invites", "/v2/admin/ops/invites", opsEndpoint),
+  HttpApiEndpoint.post("mintInvite", "/v2/admin/ops/invites", opsEndpoint),
+  HttpApiEndpoint.post("revokeInvite", "/v2/admin/ops/invites/revoke", opsEndpoint),
+  HttpApiEndpoint.post("suspendAccount", "/v2/admin/ops/account/suspend", opsEndpoint),
+  HttpApiEndpoint.post("unsuspendAccount", "/v2/admin/ops/account/unsuspend", opsEndpoint),
+  HttpApiEndpoint.get("abuseWorkflow", "/v2/admin/ops/account/abuse-workflow", opsEndpoint),
+  HttpApiEndpoint.post("raiseAbuseQuota", "/v2/admin/ops/account/abuse-quota", opsEndpoint),
+  HttpApiEndpoint.get("pendingCosts", "/v2/admin/ops/account/pending-costs", opsEndpoint),
+  HttpApiEndpoint.post("resolvePendingCost", "/v2/admin/ops/account/pending-cost", opsEndpoint),
+  HttpApiEndpoint.post("resetAbuseUsage", "/v2/admin/ops/account/reset-usage", opsEndpoint),
+  HttpApiEndpoint.post("forceRetireVm", "/v2/admin/ops/account/force-retire", opsEndpoint),
+  HttpApiEndpoint.get("legacyGithubInventory", "/v2/admin/ops/legacy-github-inventory", opsEndpoint),
+  HttpApiEndpoint.post("storageInventory", "/v2/admin/ops/account/storage-inventory", opsEndpoint),
+  HttpApiEndpoint.post("startRollup", "/v2/admin/ops/rollup", opsEndpoint),
+  HttpApiEndpoint.get("rollupStatus", "/v2/admin/ops/rollup", opsEndpoint),
+  HttpApiEndpoint.get("tenants", "/v2/admin/ops/tenants", opsEndpoint),
+  HttpApiEndpoint.post("registerTenant", "/v2/admin/ops/register-tenant", opsEndpoint),
+  HttpApiEndpoint.get("growth", "/v2/admin/ops/growth", { ...opsEndpoint, success: AdminGrowthSchema }),
+  HttpApiEndpoint.get("acquisition", "/v2/admin/ops/acquisition", { ...opsEndpoint, success: AdminAcquisitionSchema }),
+  HttpApiEndpoint.get("usage", "/v2/admin/ops/usage", { ...opsEndpoint, success: AdminUsageSchema }),
+  HttpApiEndpoint.get("revenue", "/v2/admin/ops/revenue", { ...opsEndpoint, success: AdminRevenueSchema }),
+  HttpApiEndpoint.get("health", "/v2/admin/ops/health", { ...opsEndpoint, success: AdminHealthSchema }),
+  HttpApiEndpoint.get("mcp", "/v2/admin/ops/mcp", { ...opsEndpoint, success: AdminMcpSchema }),
+  HttpApiEndpoint.get("account", "/v2/admin/ops/account", { ...opsEndpoint, success: AdminAccountDetailSchema }),
+  HttpApiEndpoint.post("addAccountCredits", "/v2/admin/ops/account/credits", opsEndpoint),
+  HttpApiEndpoint.patch("updateAccount", "/v2/admin/ops/account", opsEndpoint),
+  HttpApiEndpoint.post("backfillInternalBilling", "/v2/admin/ops/internal-billing/backfill", opsEndpoint),
+  HttpApiEndpoint.get("productSignals", "/v2/admin/ops/product-signals", { ...opsEndpoint, success: AdminSignalsSchema }),
+  HttpApiEndpoint.get("activityTrend", "/v2/admin/ops/activity-trend", { ...opsEndpoint, success: AdminTrendSchema }),
+  HttpApiEndpoint.post("report", "/v2/admin/ops/report", opsEndpoint),
+).middleware(AdminAuthMiddleware);
+
+const OpsApi = HttpApi.make("ops").add(OpsGroup).middleware(ApiErrorEnvelope);
+
+function opsWebRoute(
+  handle: (env: Env, request: HttpServerRequest.HttpServerRequest) => Effect.Effect<HttpServerResponse.HttpServerResponse, DomainError>,
+) {
+  return ({ request }: { request: HttpServerRequest.HttpServerRequest }) =>
+    Effect.flatMap(WorkerEnv, (env) => handle(env, request));
+}
+
+function opsRoute(
+  body: (
+    env: Env, request: HttpServerRequest.HttpServerRequest,
+  ) => Effect.fn.Return<HttpServerResponse.HttpServerResponse, DomainError>,
+) {
+  return opsWebRoute(Effect.fnUntraced(body));
+}
+
+const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
+  .handleRaw("accountAgents", opsWebRoute(opsAccountAgents))
+  .handleRaw("accountTranscript", opsWebRoute(opsAccountTranscript))
+  .handleRaw("customerHealth", opsWebRoute(opsCustomerHealth))
 
   // V2-L3: ingress owns the operator allowlist; this admin-only bridge uses the
   // same token resolver as hosted MCP and returns only its verified identity.
-  app.get("/v2/admin/ops/oauth-identity", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const bearer = /^Bearer\s+(\S+)$/i.exec(c.req.header("authorization") ?? "")?.[1];
-    const identity = bearer ? await resolveOAuthAccessToken(
-      c.env, bearer, c.executionCtx, `${oauthResourceOriginFor(c.req.raw, c.env)}/ops/mcp`,
-    ) : null;
-    if (!identity || !(await getTenantStub(c.env, identity.tenantId).getProfile())) {
-      return c.json({ error: "invalid_token" }, 401, { "Cache-Control": "no-store" });
+  .handleRaw("oauthIdentity", opsRoute(function* (env, request) {
+    const executionCtx = yield* OpsExecutionContext;
+    const bearer = /^Bearer\s+(\S+)$/i.exec(request.headers["authorization"] ?? "")?.[1];
+    const identity = bearer ? (yield* legacy(() => resolveOAuthAccessToken(
+      env, bearer, executionCtx, `${oauthResourceOriginFor(webRequest(request), env)}/ops/mcp`,
+    ))) : null;
+    if (!identity || !(yield* legacy(() => getTenantStub(env, identity.tenantId).getProfile()))) {
+      return json({ error: "invalid_token" }, 401, { "Cache-Control": "no-store" });
     }
-    return c.json({
+    return json({
       tenantId: identity.tenantId,
       email: identity.email,
       login: identity.login,
       provider: identity.provider,
     }, 200, { "Cache-Control": "no-store" });
-  });
+  }))
 
-  app.get("/v2/admin/ops/me", (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const viewer = c.req.header("x-ops-viewer")?.trim() || "admin";
-    return c.json({ viewer }, 200, { "Cache-Control": "no-store" });
-  });
+  .handleRaw("me", opsRoute(function* (_env, request) {
+    const viewer = request.headers["x-ops-viewer"]?.trim() || "admin";
+    return json({ viewer }, 200, { "Cache-Control": "no-store" });
+  }))
 
-  app.get("/v2/admin/ops/invites", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    return c.json({ invites: await listSignupInvites(c.env) }, 200, { "Cache-Control": "no-store" });
-  });
+  .handleRaw("invites", opsRoute(function* (env) {
+    return json({ invites: yield* legacy(() => listSignupInvites(env)) }, 200, { "Cache-Control": "no-store" });
+  }))
 
-  app.post("/v2/admin/ops/invites", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = await c.req.json().catch(() => ({})) as { expiresInHours?: unknown; uses?: unknown; note?: unknown };
-    const expiresInHours = body.expiresInHours;
-    const uses = body.uses;
+  .handleRaw("mintInvite", opsRoute(function* (env, request) {
+    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as { expiresInHours?: unknown; uses?: unknown; note?: unknown };
+    const { expiresInHours, uses, note } = body;
     if (expiresInHours !== undefined && (typeof expiresInHours !== "number" || !Number.isFinite(expiresInHours) || expiresInHours <= 0)) {
-      throw new ApiError(400, "invalid_request", "`expiresInHours` must be a positive number");
+      return yield* new BadRequestError({ code: "invalid_request", message: "`expiresInHours` must be a positive number" });
     }
     if (uses !== undefined && (typeof uses !== "number" || !Number.isSafeInteger(uses) || uses < 1)) {
-      throw new ApiError(400, "invalid_request", "`uses` must be a positive integer");
+      return yield* new BadRequestError({ code: "invalid_request", message: "`uses` must be a positive integer" });
     }
-    if (body.note !== undefined && typeof body.note !== "string") {
-      throw new ApiError(400, "invalid_request", "`note` must be a string");
+    if (note !== undefined && typeof note !== "string") {
+      return yield* new BadRequestError({ code: "invalid_request", message: "`note` must be a string" });
     }
-    const invite = await mintSignupInvite(c.env, {
-      expiresInHours, uses, note: body.note,
-    }, c.req.header("x-ops-viewer")?.trim() || "operator");
-    return c.json({ invite }, 201, { "Cache-Control": "no-store" });
-  });
+    const invite = yield* legacy(() => mintSignupInvite(env, {
+      expiresInHours, uses, note,
+    }, request.headers["x-ops-viewer"]?.trim() || "operator"));
+    return json({ invite }, 201, { "Cache-Control": "no-store" });
+  }))
 
-  app.post("/v2/admin/ops/invites/revoke", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = await c.req.json().catch(() => ({})) as { id?: unknown };
-    if (typeof body.id !== "string" || !body.id.trim()) {
-      throw new ApiError(400, "invalid_request", "`id` must identify an invite");
+  .handleRaw("revokeInvite", opsRoute(function* (env, request) {
+    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as { id?: unknown };
+    const { id } = body;
+    if (typeof id !== "string" || !id.trim()) {
+      return yield* new BadRequestError({ code: "invalid_request", message: "`id` must identify an invite" });
     }
-    const result = await revokeSignupInvite(c.env, body.id.trim(), c.req.header("x-ops-viewer")?.trim() || "operator");
-    return c.json({ ok: true, result }, 200, { "Cache-Control": "no-store" });
-  });
+    const result = yield* legacy(() => revokeSignupInvite(env, id.trim(), request.headers["x-ops-viewer"]?.trim() || "operator"));
+    return json({ ok: true, result }, 200, { "Cache-Control": "no-store" });
+  }))
 
-  app.post("/v2/admin/ops/account/suspend", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = await c.req.json().catch(() => ({})) as { tenantId?: unknown; tenant?: unknown; reason?: unknown };
+  .handleRaw("suspendAccount", opsRoute(function* (env, request) {
+    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as { tenantId?: unknown; tenant?: unknown; reason?: unknown };
     const tenantId = operatorTenantId(body.tenantId ?? body.tenant);
-    if (typeof body.reason !== "string" || !body.reason.trim()) {
-      throw new ApiError(400, "invalid_request", "Give a reason for suspending the account");
+    const { reason } = body;
+    if (typeof reason !== "string" || !reason.trim()) {
+      return yield* new BadRequestError({ code: "invalid_request", message: "Give a reason for suspending the account" });
     }
-    const tenant = getTenantStub(c.env, tenantId);
-    if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
-    const {vmsStopping=[],vmLookupFailures=0,workflow=null,...abuse} = await tenant.suspendAbuse(body.reason.trim(), c.req.header("x-ops-viewer")?.trim() || "operator");
+    const tenant = getTenantStub(env, tenantId);
+    if (!(yield* legacy(() => tenant.getProfile()))) return yield* new NotFoundError({ code: "account_not_found", message: "Account not found" });
+    const { vmsStopping = [], vmLookupFailures = 0, workflow = null, ...abuse } = yield* legacy(() =>
+      tenant.suspendAbuse(reason.trim(), request.headers["x-ops-viewer"]?.trim() || "operator"));
     // The VMs stop in a Workflow: `workflow` names it (instanceId, status), and account/abuse-workflow reports its progress.
-    return c.json({ ok: true, tenantId, abuse, vmsStopping, vmLookupFailures, workflow }, 200, { "Cache-Control": "no-store" });
-  });
+    return json({ ok: true, tenantId, abuse, vmsStopping, vmLookupFailures, workflow }, 200, { "Cache-Control": "no-store" });
+  }))
 
-  app.post("/v2/admin/ops/account/unsuspend", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = await c.req.json().catch(() => ({})) as { tenantId?: unknown; reason?: unknown };
+  .handleRaw("unsuspendAccount", opsRoute(function* (env, request) {
+    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as { tenantId?: unknown; reason?: unknown };
     const tenantId = operatorTenantId(body.tenantId);
-    if (typeof body.reason !== "string" || !body.reason.trim()) {
-      throw new ApiError(400, "invalid_request", "Give a reason for restoring access");
+    const { reason } = body;
+    if (typeof reason !== "string" || !reason.trim()) {
+      return yield* new BadRequestError({ code: "invalid_request", message: "Give a reason for restoring access" });
     }
-    const tenant = getTenantStub(c.env, tenantId);
-    if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
-    const {vmRecovery=[],workflow=null,...abuse} = await tenant.unsuspendAbuse(body.reason.trim(), c.req.header("x-ops-viewer")?.trim() || "operator");
-    return c.json({ ok: true, tenantId, abuse, vmRecovery, workflow }, 200, { "Cache-Control": "no-store" });
-  });
+    const tenant = getTenantStub(env, tenantId);
+    if (!(yield* legacy(() => tenant.getProfile()))) return yield* new NotFoundError({ code: "account_not_found", message: "Account not found" });
+    const { vmRecovery = [], workflow = null, ...abuse } = yield* legacy(() =>
+      tenant.unsuspendAbuse(reason.trim(), request.headers["x-ops-viewer"]?.trim() || "operator"));
+    return json({ ok: true, tenantId, abuse, vmRecovery, workflow }, 200, { "Cache-Control": "no-store" });
+  }))
 
   /** One abuse Workflow (a suspension's VM stop or an operator recovery): its record, per-VM outcomes and engine state. */
-  app.get("/v2/admin/ops/account/abuse-workflow", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const tenantId = operatorTenantId(c.req.query("tenantId"));
-    const instanceId = c.req.query("instanceId")?.trim();
-    if (!instanceId) throw new ApiError(400, "invalid_request", "Give the workflow's instanceId");
-    const tenant = getTenantStub(c.env, tenantId);
-    const record = await tenant.getAbuseWorkflow(instanceId);
-    if (!record) throw new ApiError(404, "abuse_workflow_not_found", "No abuse workflow with this instance ID for the account");
+  .handleRaw("abuseWorkflow", opsRoute(function* (env, request) {
+    const tenantId = operatorTenantId(query(request, "tenantId"));
+    const instanceId = query(request, "instanceId")?.trim();
+    if (!instanceId) return yield* new BadRequestError({ code: "invalid_request", message: "Give the workflow's instanceId" });
+    const tenant = getTenantStub(env, tenantId);
+    const record = yield* legacy(() => tenant.getAbuseWorkflow(instanceId));
+    if (!record) return yield* new NotFoundError({ code: "abuse_workflow_not_found", message: "No abuse workflow with this instance ID for the account" });
     let instance: DurableTaskStatus | null = null;
     if (isDurableTaskEngine(record.engine)) {
-      instance = await durableTask(c.env, record.kind === "unsuspend" ? "abuse_unsuspend" : "abuse_stop").status(instanceId);
+      instance = yield* legacy(() => durableTask(env, record.kind === "unsuspend" ? "abuse_unsuspend" : "abuse_stop").status(instanceId));
     }
     const status = record.finishedAt !== null ? (record.outcomes?.every((vm) => vm.ok) ? "completed" : "completed_with_failures")
       : !isDurableTaskEngine(record.engine) ? "not_configured"
       : instance?.state === "errored" || instance?.state === "terminated" ? "failed" : "running";
-    return c.json({ ok: true, tenantId, status, record, instance }, 200, { "Cache-Control": "no-store" });
-  });
+    return json({ ok: true, tenantId, status, record, instance }, 200, { "Cache-Control": "no-store" });
+  }))
 
-  app.post("/v2/admin/ops/account/abuse-quota", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = await c.req.json().catch(() => ({})) as Record<string, unknown>;
+  .handleRaw("raiseAbuseQuota", opsRoute(function* (env, request) {
+    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as Record<string, unknown>;
     const tenantId = operatorTenantId(body.tenantId);
     const values: { vmMinutesPerDay?: number; r2Bytes?: number; runsPerDay?: number } = {};
     for (const key of ["vmMinutesPerDay", "r2Bytes", "runsPerDay"] as const) {
       const value = body[key];
       if (value === undefined) continue;
       if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
-        throw new ApiError(400, "invalid_request", `\`${key}\` must be a positive integer`);
+        return yield* new BadRequestError({ code: "invalid_request", message: `\`${key}\` must be a positive integer` });
       }
       values[key] = value;
     }
-    if (Object.keys(values).length === 0) throw new ApiError(400, "invalid_request", "Provide at least one quota to raise");
-    const tenant = getTenantStub(c.env, tenantId);
-    if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
-    const abuse = await tenant.raiseAbuseQuota(values, c.req.header("x-ops-viewer")?.trim() || "operator");
-    return c.json({ ok: true, tenantId, abuse }, 200, { "Cache-Control": "no-store" });
-  });
+    if (Object.keys(values).length === 0) return yield* new BadRequestError({ code: "invalid_request", message: "Provide at least one quota to raise" });
+    const tenant = getTenantStub(env, tenantId);
+    if (!(yield* legacy(() => tenant.getProfile()))) return yield* new NotFoundError({ code: "account_not_found", message: "Account not found" });
+    const abuse = yield* legacy(() => tenant.raiseAbuseQuota(values, request.headers["x-ops-viewer"]?.trim() || "operator"));
+    return json({ ok: true, tenantId, abuse }, 200, { "Cache-Control": "no-store" });
+  }))
 
   // Charges whose amount is read from the provider afterwards (OpenRouter's generation record). An unresolved one
   // pauses its model for the tenant (model_cost_unresolved) until it settles here or by itself.
-  app.get("/v2/admin/ops/account/pending-costs", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const tenantId = operatorTenantId(c.req.query("tenantId"));
-    const tenant = getTenantStub(c.env, tenantId);
-    if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
-    return c.json({ tenantId, pendingCosts: await tenant.listPendingCosts() }, 200, { "Cache-Control": "no-store" });
-  });
+  .handleRaw("pendingCosts", opsRoute(function* (env, request) {
+    const tenantId = operatorTenantId(query(request, "tenantId"));
+    const tenant = getTenantStub(env, tenantId);
+    if (!(yield* legacy(() => tenant.getProfile()))) return yield* new NotFoundError({ code: "account_not_found", message: "Account not found" });
+    return json({ tenantId, pendingCosts: yield* legacy(() => tenant.listPendingCosts()) }, 200, { "Cache-Control": "no-store" });
+  }))
 
-  app.post("/v2/admin/ops/account/pending-cost", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = await c.req.json().catch(() => ({})) as { tenantId?: unknown; refId?: unknown; action?: unknown; costUsd?: unknown; reason?: unknown };
+  .handleRaw("resolvePendingCost", opsRoute(function* (env, request) {
+    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as { tenantId?: unknown; refId?: unknown; action?: unknown; costUsd?: unknown; reason?: unknown };
     const tenantId = operatorTenantId(body.tenantId);
-    if (typeof body.refId !== "string" || !body.refId.trim()) throw new ApiError(400, "invalid_request", "`refId` must name a pending charge");
-    if (body.action !== "settle" && body.action !== "clear") throw new ApiError(400, "invalid_request", "`action` must be settle or clear");
-    if (typeof body.reason !== "string" || !body.reason.trim()) throw new ApiError(400, "invalid_request", "Give a reason");
-    if (body.action === "settle" && (typeof body.costUsd !== "number" || !Number.isFinite(body.costUsd) || body.costUsd < 0)) {
-      throw new ApiError(400, "invalid_request", "`costUsd` must be a non-negative number to settle");
+    const { refId, action, reason, costUsd } = body;
+    if (typeof refId !== "string" || !refId.trim()) return yield* new BadRequestError({ code: "invalid_request", message: "`refId` must name a pending charge" });
+    if (action !== "settle" && action !== "clear") return yield* new BadRequestError({ code: "invalid_request", message: "`action` must be settle or clear" });
+    if (typeof reason !== "string" || !reason.trim()) return yield* new BadRequestError({ code: "invalid_request", message: "Give a reason" });
+    if (action === "settle" && (typeof costUsd !== "number" || !Number.isFinite(costUsd) || costUsd < 0)) {
+      return yield* new BadRequestError({ code: "invalid_request", message: "`costUsd` must be a non-negative number to settle" });
     }
-    const tenant = getTenantStub(c.env, tenantId);
-    if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
-    const result = await tenant.operatorResolvePendingCost({
-      refId: body.refId.trim(),
-      action: body.action,
-      ...(typeof body.costUsd === "number" ? { costUsd: body.costUsd } : {}),
-      reason: body.reason.trim(),
-      operator: c.req.header("x-ops-viewer")?.trim() || "operator",
-    });
-    return c.json({ ok: true, tenantId, result }, 200, { "Cache-Control": "no-store" });
-  });
+    const tenant = getTenantStub(env, tenantId);
+    if (!(yield* legacy(() => tenant.getProfile()))) return yield* new NotFoundError({ code: "account_not_found", message: "Account not found" });
+    const result = yield* legacy(() => tenant.operatorResolvePendingCost({
+      refId: refId.trim(),
+      action,
+      ...(typeof costUsd === "number" ? { costUsd } : {}),
+      reason: reason.trim(),
+      operator: request.headers["x-ops-viewer"]?.trim() || "operator",
+    }));
+    return json({ ok: true, tenantId, result }, 200, { "Cache-Control": "no-store" });
+  }))
 
-  app.post("/v2/admin/ops/account/reset-usage", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = await c.req.json().catch(() => ({})) as { tenantId?: unknown; reason?: unknown };
+  .handleRaw("resetAbuseUsage", opsRoute(function* (env, request) {
+    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as { tenantId?: unknown; reason?: unknown };
     const tenantId = operatorTenantId(body.tenantId);
-    if (typeof body.reason !== "string" || !body.reason.trim()) throw new ApiError(400, "invalid_request", "Give a reason for resetting usage");
-    const tenant = getTenantStub(c.env, tenantId);
-    if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
-    const abuse = await tenant.resetAbuseUsage(body.reason.trim(), c.req.header("x-ops-viewer")?.trim() || "operator");
-    return c.json({ ok: true, tenantId, abuse }, 200, { "Cache-Control": "no-store" });
-  });
+    const { reason } = body;
+    if (typeof reason !== "string" || !reason.trim()) return yield* new BadRequestError({ code: "invalid_request", message: "Give a reason for resetting usage" });
+    const tenant = getTenantStub(env, tenantId);
+    if (!(yield* legacy(() => tenant.getProfile()))) return yield* new NotFoundError({ code: "account_not_found", message: "Account not found" });
+    const abuse = yield* legacy(() => tenant.resetAbuseUsage(reason.trim(), request.headers["x-ops-viewer"]?.trim() || "operator"));
+    return json({ ok: true, tenantId, abuse }, 200, { "Cache-Control": "no-store" });
+  }))
 
-  app.post("/v2/admin/ops/account/force-retire", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = await c.req.json().catch(() => ({})) as { tenantId?: unknown; vmId?: unknown; reason?: unknown; confirm?: unknown };
+  .handleRaw("forceRetireVm", opsRoute(function* (env, request) {
+    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as { tenantId?: unknown; vmId?: unknown; reason?: unknown; confirm?: unknown };
     const tenantId = operatorTenantId(body.tenantId);
-    if (typeof body.vmId !== "string" || !body.vmId.trim() || typeof body.reason !== "string" || !body.reason.trim() || body.confirm !== true) {
-      throw new ApiError(400, "invalid_request", "Provide vmId, a reason and confirm:true; force retirement may discard uncheckpointed VM data");
+    const { vmId, reason } = body;
+    if (typeof vmId !== "string" || !vmId.trim() || typeof reason !== "string" || !reason.trim() || body.confirm !== true) {
+      return yield* new BadRequestError({ code: "invalid_request", message: "Provide vmId, a reason and confirm:true; force retirement may discard uncheckpointed VM data" });
     }
-    const tenant = getTenantStub(c.env, tenantId);
-    if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
-    const result = await tenant.forceRetireAbuseVm(body.vmId.trim(), body.reason.trim(), c.req.header("x-ops-viewer")?.trim() || "operator");
-    return c.json({ ok: true, tenantId, result }, 200, { "Cache-Control": "no-store" });
-  });
+    const tenant = getTenantStub(env, tenantId);
+    if (!(yield* legacy(() => tenant.getProfile()))) return yield* new NotFoundError({ code: "account_not_found", message: "Account not found" });
+    const result = yield* legacy(() => tenant.forceRetireAbuseVm(vmId.trim(), reason.trim(), request.headers["x-ops-viewer"]?.trim() || "operator"));
+    return json({ ok: true, tenantId, result }, 200, { "Cache-Control": "no-store" });
+  }))
 
-  app.get("/v2/admin/ops/legacy-github-inventory", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const result = await getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).consoleIdentityInventory();
-    return c.json(result, 200, { "Cache-Control": "no-store" });
-  });
+  .handleRaw("legacyGithubInventory", opsRoute(function* (env) {
+    const result = yield* legacy(() => getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).consoleIdentityInventory());
+    return json(result, 200, { "Cache-Control": "no-store" });
+  }))
 
-  app.post("/v2/admin/ops/account/storage-inventory", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = await c.req.json().catch(() => ({})) as { tenantId?: unknown };
+  .handleRaw("storageInventory", opsRoute(function* (env, request) {
+    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as { tenantId?: unknown };
     const tenantId = operatorTenantId(body.tenantId);
-    const tenant = getTenantStub(c.env, tenantId);
-    if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
-    const result = await tenant.inventoryAbuseStorage();
+    const tenant = getTenantStub(env, tenantId);
+    if (!(yield* legacy(() => tenant.getProfile()))) return yield* new NotFoundError({ code: "account_not_found", message: "Account not found" });
+    const result = yield* legacy(() => tenant.inventoryAbuseStorage());
     console.info(JSON.stringify({
       event: "tenant_abuse_storage_inventory", tenantId,
-      operator: c.req.header("x-ops-viewer")?.trim() || "operator",
+      operator: request.headers["x-ops-viewer"]?.trim() || "operator",
       done: result.done, phase: result.phase, objects: result.objects, bytes: result.bytes,
     }));
-    return c.json(result, 200, { "Cache-Control": "no-store" });
-  });
+    return json(result, 200, { "Cache-Control": "no-store" });
+  }))
 
   // The ops rollup (ops-rollup.ts): start a slot now, run one again, or read a slot's state.
-  app.post("/v2/admin/ops/rollup", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = (await c.req.json().catch(() => ({}))) as { slot?: unknown; rerun?: unknown };
+  .handleRaw("startRollup", opsRoute(function* (env, request) {
+    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as { slot?: unknown; rerun?: unknown };
     if (body.slot !== undefined && typeof body.slot !== "string") {
-      return c.json({ error: "invalid_request", message: "`slot` must be a string" }, 400, { "Cache-Control": "no-store" });
+      return json({ error: "invalid_request", message: "`slot` must be a string" }, 400, { "Cache-Control": "no-store" });
     }
     if (body.rerun === true) {
       if (typeof body.slot !== "string") {
-        return c.json({ error: "invalid_request", message: "`rerun` needs the `slot` to run again" }, 400, { "Cache-Control": "no-store" });
+        return json({ error: "invalid_request", message: "`rerun` needs the `slot` to run again" }, 400, { "Cache-Control": "no-store" });
       }
-      const row = await readRollupSlot(c.env, body.slot);
-      if (!row) return c.json({ error: "slot_not_found" }, 404, { "Cache-Control": "no-store" });
+      const row = yield* readRollupSlotEffect(env, body.slot);
+      if (!row) return json({ error: "slot_not_found" }, 404, { "Cache-Control": "no-store" });
       // The same slot and clock under a new instance id: every write is an upsert, so the rows end the same.
-      const started = await startOpsRollup(c.env, { slot: row.slot, asOf: row.as_of, instanceSuffix: `rerun-${Date.now()}` });
-      return c.json({ ok: true, ...started }, 202, { "Cache-Control": "no-store" });
+      const started = yield* startOpsRollupEffect(env, { slot: row.slot, asOf: row.as_of, instanceSuffix: `rerun-${Date.now()}` });
+      return json({ ok: true, ...started }, 202, { "Cache-Control": "no-store" });
     }
-    const started = await startOpsRollup(c.env, { slot: body.slot as string | undefined });
-    return c.json({ ok: true, ...started }, 202, { "Cache-Control": "no-store" });
-  });
+    const started = yield* startOpsRollupEffect(env, { slot: body.slot as string | undefined });
+    return json({ ok: true, ...started }, 202, { "Cache-Control": "no-store" });
+  }))
 
-  app.get("/v2/admin/ops/rollup", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const slotName = c.req.query("slot");
-    const instance = c.req.query("instance");
-    const slot = slotName ? await readRollupSlot(c.env, slotName) : await readLatestRollupSlot(c.env);
-    const id = instance ?? (slot ? await durableTaskId("ops-rollup", slot.slot) : null);
-    const workflow = id ? await durableTask<OpsRollupParams>(c.env, "ops_rollup").status(id) : null;
-    return c.json({ slot, workflow }, 200, { "Cache-Control": "no-store" });
-  });
+  .handleRaw("rollupStatus", opsRoute(function* (env, request) {
+    const slotName = query(request, "slot");
+    const instance = query(request, "instance");
+    const slot = slotName ? (yield* readRollupSlotEffect(env, slotName)) : (yield* readLatestRollupSlotEffect(env));
+    const id = instance ?? (slot ? (yield* legacy(() => durableTaskId("ops-rollup", slot.slot))) : null);
+    const workflow = id ? (yield* legacy(() => durableTask<OpsRollupParams>(env, "ops_rollup").status(id))) : null;
+    return json({ slot, workflow }, 200, { "Cache-Control": "no-store" });
+  }))
 
-  app.get("/v2/admin/ops/tenants", async (c) => {
-    requireAdmin(c.env, c.req.raw);
+  .handleRaw("tenants", opsRoute(function* (env, request) {
     let snapshot: AdminSnapshotInfo | undefined;
     let registered: OpsRegisteredTenant[];
-    const source = c.req.query("source");
-    if (source !== undefined && source !== "live" && source !== "d1") throw new ApiError(400, "invalid_request", "`source` must be live or d1");
-    if ((source ?? opsReportSource(c.env)) === "d1") {
-      ({ tenants: registered, snapshot } = await loadRollupRegistry(c.env));
+    const source = query(request, "source");
+    if (source !== undefined && source !== "live" && source !== "d1") return yield* new BadRequestError({ code: "invalid_request", message: "`source` must be live or d1" });
+    if ((source ?? opsReportSource(env)) === "d1") {
+      ({ tenants: registered, snapshot } = yield* loadRollupRegistryEffect(env));
     } else {
-      registered = await getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants();
+      registered = yield* legacy(() => getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants());
     }
     const seen = new Set(registered.map((t) => t.tenantId));
     const extraIds = [
-      ...(c.env.BUILDER_CUTOVER_CREDIT_TENANT_ID ? [c.env.BUILDER_CUTOVER_CREDIT_TENANT_ID.trim()] : []),
-      ...(c.env.APP_RUNTIME_CREDIT_TENANT_IDS ?? "")
+      ...(env.BUILDER_CUTOVER_CREDIT_TENANT_ID ? [env.BUILDER_CUTOVER_CREDIT_TENANT_ID.trim()] : []),
+      ...(env.APP_RUNTIME_CREDIT_TENANT_IDS ?? "")
         .split(",")
         .map((s) => s.trim())
         .filter(Boolean),
@@ -2380,7 +2460,7 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     for (const id of extraIds) {
       if (!id || seen.has(id)) continue;
       seen.add(id);
-      const profile = await getTenantStub(c.env, id).getProfile().catch(() => null);
+      const profile = yield* legacy(() => getTenantStub(env, id).getProfile().catch(() => null));
       tenants.push({
         tenantId: id,
         name: profile?.name ?? null,
@@ -2396,12 +2476,11 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
       source: "live", as_of: new Date().toISOString(), slot: null, age_seconds: 0,
       tenants: tenants.length, stale_tenants: 0, failed_tenants: 0,
     };
-    return c.json({ tenants, snapshot }, 200, reportHeaders(snapshot));
-  });
+    return json({ tenants, snapshot }, 200, reportHeaders(snapshot));
+  }))
 
-  app.post("/v2/admin/ops/register-tenant", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = (await c.req.json().catch(() => ({}))) as {
+  .handleRaw("registerTenant", opsRoute(function* (env, request) {
+    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as {
       tenantId?: unknown;
       name?: unknown;
       kind?: unknown;
@@ -2420,27 +2499,27 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
 
     const items = Array.isArray(body.tenants) ? body.tenants : [body];
     if (items.length === 0) {
-      throw new ApiError(400, "invalid_request", "Provide `tenantId` or a non-empty `tenants` array");
+      return yield* new BadRequestError({ code: "invalid_request", message: "Provide `tenantId` or a non-empty `tenants` array" });
     }
 
     const registered: OpsRegisteredTenant[] = [];
     for (const item of items) {
       const tenantId = typeof item.tenantId === "string" ? item.tenantId.trim() : "";
       if (!tenantId || !/^[A-Za-z0-9_.:@-]{1,200}$/.test(tenantId)) {
-        throw new ApiError(400, "invalid_request", "Each entry requires a valid `tenantId`");
+        return yield* new BadRequestError({ code: "invalid_request", message: "Each entry requires a valid `tenantId`" });
       }
-      const profile = await getTenantStub(c.env, tenantId).getProfile().catch(() => null);
+      const profile = yield* legacy(() => getTenantStub(env, tenantId).getProfile().catch(() => null));
       const kind =
         item.kind === "self_serve" || item.kind === "operator_made" || item.kind === "operator"
           ? item.kind
-          : isOperatorReserveTenant(c.env, tenantId)
+          : isOperatorReserveTenant(env, tenantId)
             ? "operator"
             : "operator_made";
       const signIn =
         item.signIn === "github" || item.signIn === "google" || item.signIn === "email"
           ? item.signIn
           : null;
-      const saved = await getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).registerOpsTenant({
+      const saved = yield* legacy(() => getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).registerOpsTenant({
         tenantId,
         name: typeof item.name === "string" && item.name.trim() ? item.name.trim() : (profile?.name ?? null),
         kind,
@@ -2448,106 +2527,98 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
         email: typeof item.email === "string" && item.email.trim() ? item.email.trim().toLowerCase() : null,
         login: typeof item.login === "string" && item.login.trim() ? item.login.trim() : null,
         createdAt: profile?.createdAt,
-      });
+      }));
       if(profile && (kind==="operator" || kind==="operator_made")) {
-        await getTenantStub(c.env,tenantId).markAbuseOperator(kind,c.req.header("x-ops-viewer")?.trim()||"operator");
+        yield* legacy(() => getTenantStub(env,tenantId).markAbuseOperator(kind,request.headers["x-ops-viewer"]?.trim()||"operator"));
       }
       // Registering a tenant as one of our own products is the explicit switch to internal billing.
       if (profile && kind === "operator" && profile.billingMode !== "internal") {
-        await getTenantStub(c.env, tenantId).updateTenantLimits({
-          billingMode: "internal", audit: { actor: c.req.header("x-ops-viewer")?.trim() || "operator", reason: "registered as kind operator" },
-        });
+        yield* legacy(() => getTenantStub(env, tenantId).updateTenantLimits({
+          billingMode: "internal", audit: { actor: request.headers["x-ops-viewer"]?.trim() || "operator", reason: "registered as kind operator" },
+        }));
       }
       registered.push(saved);
     }
 
-    return c.json(
+    return json(
       Array.isArray(body.tenants) ? { ok: true, registered } : { ok: true, tenant: registered[0] },
       200,
       { "Cache-Control": "no-store" },
     );
-  });
+  }))
 
-  app.get("/v2/admin/ops/growth", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const days = parseDaysOrThrow(c.req.query("days"));
-    const { tenants, snapshot, now } = await collectReportTenants(c.env, Math.max(Number(days) * 2, ADMIN_COHORT_WEEKS * 7 + 14), undefined, c.req.query("source"));
-    return c.json(reportJson(buildGrowth(tenants, days, now), snapshot), 200, reportHeaders(snapshot));
-  });
+  .handleRaw("growth", opsRoute(function* (env, request) {
+    const days = parseDaysOrThrow(query(request, "days"));
+    const { tenants, snapshot, now } = yield* collectReportTenantsEffect(env, Math.max(Number(days) * 2, ADMIN_COHORT_WEEKS * 7 + 14), undefined, query(request, "source"));
+    return json(reportJson(buildGrowth(tenants, days, now), snapshot), 200, reportHeaders(snapshot));
+  }))
 
-  app.get("/v2/admin/ops/acquisition", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const days = parseDaysOrThrow(c.req.query("days"));
-    const [{ tenants, snapshot, now }, liveGrants, r2Sources, archive] = await Promise.all([
-      collectReportTenants(c.env, Math.max(Number(days), 90), undefined, c.req.query("source")),
-      listAllOAuthGrants(c.env).catch(() => [] as OAuthGrantRecord[]),
-      loadAllSignupSources(c.env),
-      loadV1OpsHistory(c.env),
-    ]);
+  .handleRaw("acquisition", opsRoute(function* (env, request) {
+    const days = parseDaysOrThrow(query(request, "days"));
+    const [{ tenants, snapshot, now }, liveGrants, r2Sources, archive] = yield* Effect.all([
+      collectReportTenantsEffect(env, Math.max(Number(days), 90), undefined, query(request, "source")),
+      legacy(() => listAllOAuthGrants(env).catch(() => [] as OAuthGrantRecord[])),
+      legacy(() => loadAllSignupSources(env)),
+      loadV1OpsHistoryEffect(env),
+    ], { concurrency: "unbounded" });
     const liveRegs = tenants.filter((t) => !t.historicalOnly).map((t) => t.liveRegistration ?? t.reg);
     const sources = mergeV1SignupSources(r2Sources, archive, liveRegs);
     const grants = mergeV1OAuthGrants(liveGrants, archive, liveRegs);
-    return c.json(reportJson(buildAcquisition(tenants, grants, days, sources, now), snapshot), 200, reportHeaders(snapshot));
-  });
+    return json(reportJson(buildAcquisition(tenants, grants, days, sources, now), snapshot), 200, reportHeaders(snapshot));
+  }))
 
-  app.get("/v2/admin/ops/usage", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const days = parseDaysOrThrow(c.req.query("days"));
-    const [{ tenants, snapshot, now }, liveGrants, archive] = await Promise.all([
-      collectReportTenants(c.env, Number(days) * 2 + 2, parseAdminWindow(days).days, c.req.query("source")),
-      listAllOAuthGrants(c.env).catch(() => [] as OAuthGrantRecord[]),
-      loadV1OpsHistory(c.env),
-    ]);
+  .handleRaw("usage", opsRoute(function* (env, request) {
+    const days = parseDaysOrThrow(query(request, "days"));
+    const [{ tenants, snapshot, now }, liveGrants, archive] = yield* Effect.all([
+      collectReportTenantsEffect(env, Number(days) * 2 + 2, parseAdminWindow(days).days, query(request, "source")),
+      legacy(() => listAllOAuthGrants(env).catch(() => [] as OAuthGrantRecord[])),
+      loadV1OpsHistoryEffect(env),
+    ], { concurrency: "unbounded" });
     const liveRegs = tenants.filter((t) => !t.historicalOnly).map((t) => t.liveRegistration ?? t.reg);
     const grants = mergeV1OAuthGrants(liveGrants, archive, liveRegs);
-    return c.json(reportJson(buildUsage(tenants, grants, days, now), snapshot), 200, reportHeaders(snapshot));
-  });
+    return json(reportJson(buildUsage(tenants, grants, days, now), snapshot), 200, reportHeaders(snapshot));
+  }))
 
-  app.get("/v2/admin/ops/revenue", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const days = parseDaysOrThrow(c.req.query("days"));
-    const { tenants, snapshot, now } = await collectReportTenants(c.env, Math.max(Number(days) * 2, 370), undefined, c.req.query("source"));
-    return c.json(reportJson(buildRevenue(tenants, days, now), snapshot), 200, reportHeaders(snapshot));
-  });
+  .handleRaw("revenue", opsRoute(function* (env, request) {
+    const days = parseDaysOrThrow(query(request, "days"));
+    const { tenants, snapshot, now } = yield* collectReportTenantsEffect(env, Math.max(Number(days) * 2, 370), undefined, query(request, "source"));
+    return json(reportJson(buildRevenue(tenants, days, now), snapshot), 200, reportHeaders(snapshot));
+  }))
 
-  app.get("/v2/admin/ops/health", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const days = parseDaysOrThrow(c.req.query("days"));
-    const { tenants, registeredCount, failedCount, snapshot, now } = await collectReportTenants(c.env, Math.max(Number(days) * 2, 70), undefined, c.req.query("source"));
-    const report = await buildHealth(c.env, tenants, registeredCount, failedCount, days, now);
-    return c.json(reportJson(report, snapshot), 200, reportHeaders(snapshot));
-  });
+  .handleRaw("health", opsRoute(function* (env, request) {
+    const days = parseDaysOrThrow(query(request, "days"));
+    const { tenants, registeredCount, failedCount, snapshot, now } = yield* collectReportTenantsEffect(env, Math.max(Number(days) * 2, 70), undefined, query(request, "source"));
+    const report = yield* legacy(() => buildHealth(env, tenants, registeredCount, failedCount, days, now));
+    return json(reportJson(report, snapshot), 200, reportHeaders(snapshot));
+  }))
 
-  app.get("/v2/admin/ops/mcp", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const days = parseDaysOrThrow(c.req.query("days"));
-    const [{ tenants, snapshot, now }, liveGrants, archive] = await Promise.all([
-      collectReportTenants(c.env, Math.max(Number(days), 90), undefined, c.req.query("source")),
-      listAllOAuthGrants(c.env).catch(() => [] as OAuthGrantRecord[]),
-      loadV1OpsHistory(c.env),
-    ]);
+  .handleRaw("mcp", opsRoute(function* (env, request) {
+    const days = parseDaysOrThrow(query(request, "days"));
+    const [{ tenants, snapshot, now }, liveGrants, archive] = yield* Effect.all([
+      collectReportTenantsEffect(env, Math.max(Number(days), 90), undefined, query(request, "source")),
+      legacy(() => listAllOAuthGrants(env).catch(() => [] as OAuthGrantRecord[])),
+      loadV1OpsHistoryEffect(env),
+    ], { concurrency: "unbounded" });
     const liveRegs = tenants.filter((t) => !t.historicalOnly).map((t) => t.liveRegistration ?? t.reg);
     const grants = mergeV1OAuthGrants(liveGrants, archive, liveRegs);
-    return c.json(reportJson(buildMcp(tenants, grants, days, now), snapshot), 200, reportHeaders(snapshot));
-  });
+    return json(reportJson(buildMcp(tenants, grants, days, now), snapshot), 200, reportHeaders(snapshot));
+  }))
 
-  app.get("/v2/admin/ops/account", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const days = parseDaysOrThrow(c.req.query("days"));
-    const tenant = c.req.query("tenant") ?? "";
+  .handleRaw("account", opsRoute(function* (env, request) {
+    const days = parseDaysOrThrow(query(request, "days"));
+    const tenant = query(request, "tenant") ?? "";
     if (!/^[A-Za-z0-9_.:@-]{1,200}$/.test(tenant)) {
-      return c.json({ error: "tenant must be an account id" }, 400, { "Cache-Control": "no-store" });
+      return json({ error: "tenant must be an account id" }, 400, { "Cache-Control": "no-store" });
     }
-    const detail = await buildAccountDetail(c.env, tenant, days);
+    const detail = yield* legacy(() => buildAccountDetail(env, tenant, days));
     if (!detail) {
-      return c.json({ error: "account_not_found" }, 404, { "Cache-Control": "no-store" });
+      return json({ error: "account_not_found" }, 404, { "Cache-Control": "no-store" });
     }
-    return c.json(detail, 200, { "Cache-Control": "no-store" });
-  });
+    return json(detail, 200, { "Cache-Control": "no-store" });
+  }))
 
-  app.post("/v2/admin/ops/account/credits", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = (await c.req.json().catch(() => ({}))) as {
+  .handleRaw("addAccountCredits", opsRoute(function* (env, request) {
+    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as {
       tenantId?: unknown;
       amountUsd?: unknown;
       note?: unknown;
@@ -2557,21 +2628,21 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     };
     const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
     if (!tenantId || !/^[A-Za-z0-9_.:@-]{1,200}$/.test(tenantId)) {
-      throw new ApiError(400, "invalid_request", "`tenantId` is required");
+      return yield* new BadRequestError({ code: "invalid_request", message: "`tenantId` is required" });
     }
     const amountUsd = Number(body.amountUsd);
     if (!Number.isFinite(amountUsd) || amountUsd === 0) {
-      throw new ApiError(400, "invalid_request", "`amountUsd` must be a non-zero number");
+      return yield* new BadRequestError({ code: "invalid_request", message: "`amountUsd` must be a non-zero number" });
     }
     const creditType = body.creditType === "infra" ? "infra" : "platform";
     const kind = body.kind === "grant" ? "grant" : "topup";
-    const viewer = c.req.header("x-ops-viewer")?.trim() || "operator";
+    const viewer = request.headers["x-ops-viewer"]?.trim() || "operator";
     const refId =
       typeof body.refId === "string" && body.refId.trim()
         ? body.refId.trim()
         : `ops:${Date.now()}:${crypto.randomUUID().slice(0, 8)}`;
     if (refId.startsWith("stripe:")) {
-      throw new ApiError(400, "invalid_credit_ref", "Stripe references are reserved for verified payments");
+      return yield* new BadRequestError({ code: "invalid_credit_ref", message: "Stripe references are reserved for verified payments" });
     }
     const note =
       typeof body.note === "string" && body.note.trim()
@@ -2580,8 +2651,8 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
 
     const audit = { actor: viewer, reason: typeof body.note === "string" && body.note.trim() ? body.note.trim() : null };
     if (creditType === "infra") {
-      const rec = await getTenantStub(c.env, tenantId).grantInfraCredit({ amountUsd, refId, note, audit });
-      return c.json(
+      const rec = yield* legacy(() => getTenantStub(env, tenantId).grantInfraCredit({ amountUsd, refId, note, audit }));
+      return json(
         {
           ok: true,
           tenantId,
@@ -2595,15 +2666,15 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
       );
     }
 
-    const out = await getTenantStub(c.env, tenantId).addCredits({
+    const out = yield* legacy(() => getTenantStub(env, tenantId).addCredits({
       amountUsd,
       refId,
       note,
       kind,
       audit,
-    });
-    return c.json({ ok: true, tenantId, balanceUsd: out.balanceUsd, refId }, 200, { "Cache-Control": "no-store" });
-  });
+    }));
+    return json({ ok: true, tenantId, balanceUsd: out.balanceUsd, refId }, 200, { "Cache-Control": "no-store" });
+  }))
 
   /**
    * Billing, cap and limits of one tenant. Only the fields sent change, and each change is audited (`ops_audit`).
@@ -2612,9 +2683,8 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
    * open now, answers 409 `confirmation_required` with what it would block, unless the body has `confirm: true` and a
    * `reason`. `dryRun: true` answers the effects only (`effect` for funding, `browserEffect` for the browser cap).
    */
-  app.patch("/v2/admin/ops/account", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = (await c.req.json().catch(() => ({}))) as {
+  .handleRaw("updateAccount", opsRoute(function* (env, request) {
+    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as {
       tenantId?: unknown;
       tier?: unknown;
       monthlyCapUsd?: unknown;
@@ -2630,63 +2700,63 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     };
     const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
     if (!tenantId || !/^[A-Za-z0-9_.:@-]{1,200}$/.test(tenantId)) {
-      throw new ApiError(400, "invalid_request", "`tenantId` is required");
+      return yield* new BadRequestError({ code: "invalid_request", message: "`tenantId` is required" });
     }
     const monthlyCapUsd = body.monthlyCapUsd !== undefined ? Number(body.monthlyCapUsd) : undefined;
     if (monthlyCapUsd !== undefined && (!Number.isFinite(monthlyCapUsd) || monthlyCapUsd < 0)) {
-      throw new ApiError(400, "invalid_request", "`monthlyCapUsd` must be 0 or greater");
+      return yield* new BadRequestError({ code: "invalid_request", message: "`monthlyCapUsd` must be 0 or greater" });
     }
     const concurrencyLimit = body.concurrencyLimit !== undefined ? Number(body.concurrencyLimit) : undefined;
     if (concurrencyLimit !== undefined && (!Number.isInteger(concurrencyLimit) || concurrencyLimit < 1)) {
-      throw new ApiError(400, "invalid_request", "`concurrencyLimit` must be a positive integer");
+      return yield* new BadRequestError({ code: "invalid_request", message: "`concurrencyLimit` must be a positive integer" });
     }
     const rateLimitRpm = body.rateLimitRpm !== undefined ? Number(body.rateLimitRpm) : undefined;
     if (rateLimitRpm !== undefined && (!Number.isInteger(rateLimitRpm) || rateLimitRpm < 1)) {
-      throw new ApiError(400, "invalid_request", "`rateLimitRpm` must be a positive integer");
+      return yield* new BadRequestError({ code: "invalid_request", message: "`rateLimitRpm` must be a positive integer" });
     }
     const browserSessionLimit = body.browserSessionLimit === null ? null : body.browserSessionLimit !== undefined ? Number(body.browserSessionLimit) : undefined;
     if (browserSessionLimit !== undefined && browserSessionLimit !== null && (!Number.isInteger(browserSessionLimit) || browserSessionLimit < 0 || browserSessionLimit > 1000)) {
-      throw new ApiError(400, "invalid_request", "`browserSessionLimit` must be an integer from 0 to 1000, or null for the default");
+      return yield* new BadRequestError({ code: "invalid_request", message: "`browserSessionLimit` must be an integer from 0 to 1000, or null for the default" });
     }
     if (body.hardMonthlyCap !== undefined && typeof body.hardMonthlyCap !== "boolean") {
-      throw new ApiError(400, "invalid_request", "`hardMonthlyCap` must be a boolean");
+      return yield* new BadRequestError({ code: "invalid_request", message: "`hardMonthlyCap` must be a boolean" });
     }
     if (body.billingMode !== undefined && body.billingMode !== "prepaid" && body.billingMode !== "internal") {
-      throw new ApiError(400, "invalid_request", "`billingMode` must be prepaid or internal");
+      return yield* new BadRequestError({ code: "invalid_request", message: "`billingMode` must be prepaid or internal" });
     }
     const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.trim().slice(0, 500) : null;
     const confirm = body.confirm === true;
     if (confirm && !reason) {
-      throw new ApiError(400, "invalid_request", "`reason` is required with `confirm`");
+      return yield* new BadRequestError({ code: "invalid_request", message: "`reason` is required with `confirm`" });
     }
-    const tenant = getTenantStub(c.env, tenantId);
-    const profile = await tenant.getProfile();
-    if (!profile) throw new ApiError(404, "account_not_found", "Account not found");
+    const tenant = getTenantStub(env, tenantId);
+    const profile = yield* legacy(() => tenant.getProfile());
+    if (!profile) return yield* new NotFoundError({ code: "account_not_found", message: "Account not found" });
     const billingMode = body.billingMode as "prepaid" | "internal" | undefined;
     const hardMonthlyCap = body.hardMonthlyCap as boolean | undefined;
     const fundingChange = monthlyCapUsd !== undefined || hardMonthlyCap !== undefined || billingMode !== undefined;
     let effect: ReturnType<typeof capChangeEffect> | null = null;
     let headroom: FundingHeadroom | null = null;
     if (fundingChange) {
-      headroom = await tenant.getFundingHeadroom({});
-      if (!headroom) throw new ApiError(404, "account_not_found", "Account not found");
+      headroom = yield* legacy(() => tenant.getFundingHeadroom({}));
+      if (!headroom) return yield* new NotFoundError({ code: "account_not_found", message: "Account not found" });
       effect = capChangeEffect(headroom, { monthlyCapUsd, hardMonthlyCap, billingMode },
-        isOperatorReserveTenant(c.env, tenantId), profile.hardMonthlyCap === true, Date.now());
+        isOperatorReserveTenant(env, tenantId), profile.hardMonthlyCap === true, Date.now());
     }
     // A browser session cap of 0, or under the sessions open now, refuses browser work: confirmed like a funding change.
     const browserEffect = browserSessionLimit !== undefined
-      ? browserLimitEffect(await tenant.openBrowserSessions(), browserSessionLimit)
+      ? browserLimitEffect(yield* legacy(() => tenant.openBrowserSessions()), browserSessionLimit)
       : null;
     if (body.dryRun === true) {
-      return c.json({ ok: true, dryRun: true, effect, browserEffect, ...(headroom ? { headroom } : {}) }, 200, { "Cache-Control": "no-store" });
+      return json({ ok: true, dryRun: true, effect, browserEffect, ...(headroom ? { headroom } : {}) }, 200, { "Cache-Control": "no-store" });
     }
     const needsConfirmation = effect?.requiresConfirmation === true || browserEffect?.requiresConfirmation === true;
     if (needsConfirmation && !confirm) {
       const message = [effect, browserEffect].filter((e) => e?.requiresConfirmation).map((e) => e!.message).join(" ");
-      return c.json({ error: { code: "confirmation_required", message }, effect, browserEffect, ...(headroom ? { headroom } : {}) }, 409, { "Cache-Control": "no-store" });
+      return json({ error: { code: "confirmation_required", message }, effect, browserEffect, ...(headroom ? { headroom } : {}) }, 409, { "Cache-Control": "no-store" });
     }
 
-    const updated = await tenant.updateTenantLimits({
+    const updated = yield* legacy(() => tenant.updateTenantLimits({
       tier: typeof body.tier === "string" ? body.tier : undefined,
       monthlyCapUsd,
       concurrencyLimit,
@@ -2695,57 +2765,106 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
       name: typeof body.name === "string" ? body.name : undefined,
       billingMode,
       hardMonthlyCap,
-      audit: { actor: c.req.header("x-ops-viewer")?.trim() || "operator", reason: confirm && needsConfirmation ? `confirmed: ${reason}` : reason },
-    });
-    return c.json({ ok: true, profile: updated, ...(effect ? { effect } : {}), ...(browserEffect ? { browserEffect } : {}) }, 200, { "Cache-Control": "no-store" });
-  });
+      audit: { actor: request.headers["x-ops-viewer"]?.trim() || "operator", reason: confirm && needsConfirmation ? `confirmed: ${reason}` : reason },
+    }));
+    return json({ ok: true, profile: updated, ...(effect ? { effect } : {}), ...(browserEffect ? { browserEffect } : {}) }, 200, { "Cache-Control": "no-store" });
+  }))
 
   /**
    * Marks every registered kind-operator tenant (and every configured first-party tenant) internal. The registry's
    * kind is an explicit record, so this infers nothing. `apply: true` writes; without it the answer is the plan.
    */
-  app.post("/v2/admin/ops/internal-billing/backfill", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const body = (await c.req.json().catch(() => ({}))) as { apply?: unknown };
-    const actor = c.req.header("x-ops-viewer")?.trim() || "operator";
-    const registered = await getTenantStub(c.env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants();
+  .handleRaw("backfillInternalBilling", opsRoute(function* (env, request) {
+    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as { apply?: unknown };
+    const actor = request.headers["x-ops-viewer"]?.trim() || "operator";
+    const registered = yield* legacy(() => getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants());
     const ids = new Set(registered.filter((t) => t.kind === "operator").map((t) => t.tenantId));
-    for (const id of [c.env.BUILDER_CUTOVER_CREDIT_TENANT_ID?.trim() ?? "", ...(c.env.APP_RUNTIME_CREDIT_TENANT_IDS ?? "").split(",").map((v) => v.trim())]) {
+    for (const id of [env.BUILDER_CUTOVER_CREDIT_TENANT_ID?.trim() ?? "", ...(env.APP_RUNTIME_CREDIT_TENANT_IDS ?? "").split(",").map((v) => v.trim())]) {
       if (id) ids.add(id);
     }
     const plan: Array<{ tenantId: string; from: string; changed: boolean }> = [];
     for (const id of ids) {
-      const profile = await getTenantStub(c.env, id).getProfile().catch(() => null);
+      const profile = yield* legacy(() => getTenantStub(env, id).getProfile().catch(() => null));
       if (!profile) continue;
       const from = profile.billingMode ?? "prepaid";
       if (from !== "internal" && body.apply === true) {
-        await getTenantStub(c.env, id).updateTenantLimits({ billingMode: "internal", audit: { actor, reason: "internal billing backfill: registered kind operator" } });
+        yield* legacy(() => getTenantStub(env, id).updateTenantLimits({ billingMode: "internal", audit: { actor, reason: "internal billing backfill: registered kind operator" } }));
       }
       plan.push({ tenantId: id, from, changed: from !== "internal" && body.apply === true });
     }
-    return c.json({ ok: true, applied: body.apply === true, tenants: plan }, 200, { "Cache-Control": "no-store" });
-  });
+    return json({ ok: true, applied: body.apply === true, tenants: plan }, 200, { "Cache-Control": "no-store" });
+  }))
 
-  app.get("/v2/admin/ops/product-signals", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const timeZone = c.req.query("time_zone") ?? ADMIN_TIME_ZONE;
-    const { tenants, snapshot, now } = await collectReportTenants(c.env, 370, undefined, c.req.query("source"));
+  .handleRaw("productSignals", opsRoute(function* (env, request) {
+    const timeZone = query(request, "time_zone") ?? ADMIN_TIME_ZONE;
+    const { tenants, snapshot, now } = yield* collectReportTenantsEffect(env, 370, undefined, query(request, "source"));
     const today = dateInTimeZone(now, timeZone);
-    const start = c.req.query("start_date") ?? today;
-    const end = c.req.query("end_date") ?? today;
-    return c.json(reportJson(buildSignals(tenants, start, end, timeZone, now), snapshot), 200, reportHeaders(snapshot));
-  });
+    const start = query(request, "start_date") ?? today;
+    const end = query(request, "end_date") ?? today;
+    return json(reportJson(buildSignals(tenants, start, end, timeZone, now), snapshot), 200, reportHeaders(snapshot));
+  }))
 
-  app.get("/v2/admin/ops/activity-trend", async (c) => {
-    requireAdmin(c.env, c.req.raw);
-    const days = Number(c.req.query("days") ?? ADMIN_TREND_DAYS);
-    const endDate = c.req.query("end_date") ?? undefined;
-    const { tenants, snapshot, now } = await collectReportTenants(c.env, ADMIN_TREND_MAX_DAYS + 7, undefined, c.req.query("source"));
-    return c.json(reportJson(buildActivityTrend(tenants, days, endDate, now), snapshot), 200, reportHeaders(snapshot));
-  });
+  .handleRaw("activityTrend", opsRoute(function* (env, request) {
+    const days = Number(query(request, "days") ?? ADMIN_TREND_DAYS);
+    const endDate = query(request, "end_date") ?? undefined;
+    const { tenants, snapshot, now } = yield* collectReportTenantsEffect(env, ADMIN_TREND_MAX_DAYS + 7, undefined, query(request, "source"));
+    return json(reportJson(buildActivityTrend(tenants, days, endDate, now), snapshot), 200, reportHeaders(snapshot));
+  }))
 
-  app.post("/v2/admin/ops/report", (c) => {
-    requireAdmin(c.env, c.req.raw);
-    return c.json({ error: "report_not_configured" }, 503, { "Cache-Control": "no-store" });
-  });
+  .handleRaw("report", opsRoute(function* () {
+    return json({ error: "report_not_configured" }, 503, { "Cache-Control": "no-store" });
+  })));
+
+const requestRuntime = HttpRouter.middleware((next) => Effect.gen(function* () {
+  const env = yield* WorkerEnv;
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  return yield* next.pipe(
+    Effect.provide(ConfigProvider.layer(workerConfigProvider(env))),
+    Effect.interruptible,
+    Effect.catchDefect((cause) => Effect.succeed(domainErrorResponse(domainFailure(cause)))),
+    Effect.catchIf(
+      (error) => HttpServerError.isHttpServerError(error) && error.reason._tag === "RouteNotFound",
+      () => Effect.succeed(domainErrorResponse(new NotFoundError({
+        code: "not_found", message: `Route not found: ${request.method} ${new URL(webRequest(request).url).pathname}`,
+      }))),
+    ),
+    Effect.map(HttpServerResponse.setHeader("access-control-allow-origin", "*")),
+  );
+}), { global: true });
+
+const opsRoutes = HttpApiBuilder.layer(OpsApi).pipe(
+  Layer.provide(opsHandlers),
+  Layer.provideMerge(Layer.mergeAll(
+    HttpServer.layerServices, ApiErrorEnvelope.layer, AdminAuthMiddleware.layer.pipe(Layer.provide(Auth.layer)),
+  )),
+  Layer.merge(requestRuntime),
+);
+
+const { handler } = HttpRouter.toWebHandler<
+  Layer.Success<typeof opsRoutes>, Layer.Error<typeof opsRoutes>, Layer.Services<typeof opsRoutes>, never, WorkerEnv, WorkerEnv
+>(opsRoutes, {
+  disableLogger: true,
+  routerConfig: { ...FindMyWay.strictConfig, decodeStaticPath: true },
+});
+
+export async function handleOpsApiRequest(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
+  const response = await handler(request, Context.make(WorkerEnv, env).pipe(Context.add(OpsExecutionContext, ctx)));
+  if (response.headers.get("content-type") === "application/json; charset=utf-8") {
+    response.headers.delete("content-length");
+  }
+  return response;
+}
+
+export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
+  for (const { method, path } of Object.values(OpsGroup.endpoints)) {
+    app.on(method, path, (c) => {
+      let ctx: ExecutionContext | undefined;
+      try {
+        ctx = c.executionCtx;
+      } catch {
+        // Hono's app.request() can run without a Worker execution context.
+      }
+      return handleOpsApiRequest(c.req.raw, c.env, ctx);
+    });
+  }
 }

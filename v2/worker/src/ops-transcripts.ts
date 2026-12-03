@@ -6,13 +6,15 @@
  * summary writes an `ops_audit` row (operator, agent, run, page, reason) before anything is returned; text is
  * redacted and capped here. Nothing read from a transcript is logged or sent to analytics.
  */
-import type { Hono } from "hono";
+import * as Effect from "effect/Effect";
+import type { HttpServerRequest } from "effect/http";
 import { maskSecrets } from "../../../shared/ops-types.ts";
 import { getAgentStub } from "./agent-do.ts";
 import { redactSecretText } from "./analytics.ts";
-import { verifyAdminHeader } from "./auth.ts";
+import { json, legacy, webRequest } from "./api/support.ts";
+import { BadRequestError, NotFoundError } from "./effect/errors.ts";
 import { getTenantStub } from "./tenant-do.ts";
-import { ApiError, type Env, type RunRecord } from "./types.ts";
+import type { Env, RunRecord } from "./types.ts";
 
 /** Characters of one tool result's output returned before the truncation marker. */
 export const TRANSCRIPT_TOOL_OUTPUT_CHARS = 4_000;
@@ -268,58 +270,51 @@ export function summarizeRun(run: RunRecord, messages: HistoryMessage[], pattern
   };
 }
 
-function intParam(raw: string | undefined, name: string, fallback: number, min: number, max: number): number {
-  if (raw === undefined || raw === "") return fallback;
+const intParam = Effect.fnUntraced(function*(raw: string | null, name: string, fallback: number, min: number, max: number) {
+  if (raw === null || raw === "") return fallback;
   const value = Number(raw);
   if (!Number.isSafeInteger(value) || value < min || value > max) {
-    throw new ApiError(400, "invalid_request", `\`${name}\` must be an integer from ${min} to ${max}`);
+    return yield* new BadRequestError({ code: "invalid_request", message: `\`${name}\` must be an integer from ${min} to ${max}` });
   }
   return value;
-}
+});
 
-function idParam(raw: string | undefined, name: string): string {
+const idParam = Effect.fnUntraced(function*(raw: string | null, name: string) {
   const value = raw?.trim() ?? "";
-  if (!ID.test(value)) throw new ApiError(400, "invalid_request", `\`${name}\` must be an id`);
+  if (!ID.test(value)) return yield* new BadRequestError({ code: "invalid_request", message: `\`${name}\` must be an id` });
   return value;
-}
+});
 
 /** The agent in this tenant's index, or 404; its AgentDO must agree on the tenant. */
-async function scopedAgent(env: Env, tenantId: string, agentIdOrKey: string) {
+const scopedAgent = Effect.fn("OpsTranscripts.scopedAgent")(function*(env: Env, tenantId: string, agentIdOrKey: string) {
   const tenant = getTenantStub(env, tenantId);
-  if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
-  const entry = await tenant.resolveAgent(agentIdOrKey);
-  if (!entry || entry.tenantId !== tenantId) throw new ApiError(404, "agent_not_found", "No such agent in this account");
+  if (!(yield* legacy(() => tenant.getProfile()))) return yield* accountNotFound();
+  const entry = yield* legacy(() => tenant.resolveAgent(agentIdOrKey));
+  if (!entry || entry.tenantId !== tenantId) return yield* notInTenant();
   return { tenant, entry, stub: getAgentStub(env, entry.id) };
+});
+
+function accountNotFound() {
+  return new NotFoundError({ code: "account_not_found", message: "Account not found" });
 }
 
-function notInTenant(): never {
-  throw new ApiError(404, "agent_not_found", "No such agent in this account");
+function notInTenant() {
+  return new NotFoundError({ code: "agent_not_found", message: "No such agent in this account" });
 }
 
-async function mapLimited<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
-  const out = new Array<R>(items.length);
-  let next = 0;
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (next < items.length) {
-      const index = next++;
-      out[index] = await fn(items[index]!);
-    }
-  }));
-  return out;
-}
-
-export function registerOpsTranscriptRoutes(app: Hono<{ Bindings: Env }>): void {
-  /** A tenant's agents with run counts by status and the newest runs' outcomes. No prompts, answers or tool output. */
-  app.get("/v2/admin/ops/account/agents", async (c) => {
-    if (!verifyAdminHeader(c.env, c.req.raw)) throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
-    const tenantId = idParam(c.req.query("tenantId"), "tenantId");
-    const limit = intParam(c.req.query("limit"), "limit", 50, 1, 200);
-    const recentRuns = intParam(c.req.query("runs"), "runs", 5, 1, 20);
-    const tenant = getTenantStub(c.env, tenantId);
-    if (!(await tenant.getProfile())) throw new ApiError(404, "account_not_found", "Account not found");
-    const listed = await tenant.listAgents();
-    const agents = await mapLimited(listed.slice(0, limit), 10, async (agent) => {
-      const overview = await getAgentStub(c.env, agent.id).getOpsRunsOverview(recentRuns).catch(() => null);
+/** A tenant's agents with run counts by status and the newest runs' outcomes. No prompts, answers or tool output. */
+export const opsAccountAgents = Effect.fn("OpsTranscripts.accountAgents")(function*(env: Env, request: HttpServerRequest.HttpServerRequest) {
+  const params = new URL(webRequest(request).url).searchParams;
+  const tenantId = yield* idParam(params.get("tenantId"), "tenantId");
+  const limit = yield* intParam(params.get("limit"), "limit", 50, 1, 200);
+  const recentRuns = yield* intParam(params.get("runs"), "runs", 5, 1, 20);
+  const tenant = getTenantStub(env, tenantId);
+  if (!(yield* legacy(() => tenant.getProfile()))) return yield* accountNotFound();
+  const listed = yield* legacy(() => tenant.listAgents());
+  const agents = yield* Effect.forEach(listed.slice(0, limit), (agent) =>
+    Effect.gen(function* () {
+      const stub = getAgentStub(env, agent.id);
+      const overview = yield* legacy(() => stub.getOpsRunsOverview(recentRuns).catch(() => null));
       const scoped = overview && overview.tenantId === tenantId ? overview : null;
       return {
         id: agent.id,
@@ -336,72 +331,75 @@ export function registerOpsTranscriptRoutes(app: Hono<{ Bindings: Env }>): void 
           recent: scoped.recent,
         } : null,
       };
-    });
-    return c.json({ tenantId, agents, truncated: listed.length > limit }, 200, { "Cache-Control": "no-store" });
-  });
+    }), { concurrency: 10 });
+  return json({ tenantId, agents, truncated: listed.length > limit }, 200, { "Cache-Control": "no-store" });
+});
 
-  /**
+/**
    * One audited, redacted page of an agent's transcript (or of one run), or with `summary=true` each run's structure
    * without content. `reason` is required and recorded with the operator, agent, run and page.
    */
-  app.get("/v2/admin/ops/account/transcript", async (c) => {
-    if (!verifyAdminHeader(c.env, c.req.raw)) throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
-    const tenantId = idParam(c.req.query("tenantId"), "tenantId");
-    const agentParam = idParam(c.req.query("agentId"), "agentId");
-    const runParam = c.req.query("runId");
-    const runId = runParam === undefined || runParam === "" ? null : idParam(runParam, "runId");
-    const reason = c.req.query("reason")?.trim() ?? "";
-    if (!reason) throw new ApiError(400, "reason_required", "Give a reason for reading this transcript");
-    if (reason.length > 500) throw new ApiError(400, "invalid_request", "`reason` must be at most 500 characters");
-    const summary = c.req.query("summary") === "true" || c.req.query("summary") === "1";
-    const after = intParam(c.req.query("after"), "after", 0, 0, Number.MAX_SAFE_INTEGER);
-    const limit = intParam(c.req.query("limit"), "limit", summary ? SUMMARY_RUNS_DEFAULT : TRANSCRIPT_PAGE_DEFAULT, 1,
-      summary ? SUMMARY_RUNS_MAX : TRANSCRIPT_PAGE_MAX);
-    const matchRaw = c.req.query("match")?.trim() ?? "";
-    if (matchRaw.length > 100) throw new ApiError(400, "invalid_request", "`match` must be at most 100 characters");
-    const pattern = matchRaw || null;
-    const viewer = c.req.header("x-ops-viewer")?.trim() || "operator";
+export const opsAccountTranscript = Effect.fn("OpsTranscripts.accountTranscript")(function*(env: Env, request: HttpServerRequest.HttpServerRequest) {
+  const raw = webRequest(request);
+  const params = new URL(raw.url).searchParams;
+  const tenantId = yield* idParam(params.get("tenantId"), "tenantId");
+  const agentParam = yield* idParam(params.get("agentId"), "agentId");
+  const runParam = params.get("runId");
+  const runId = runParam ? yield* idParam(runParam, "runId") : null;
+  const reason = params.get("reason")?.trim() ?? "";
+  if (!reason) return yield* new BadRequestError({ code: "reason_required", message: "Give a reason for reading this transcript" });
+  if (reason.length > 500) return yield* new BadRequestError({ code: "invalid_request", message: "`reason` must be at most 500 characters" });
+  const summaryParam = params.get("summary");
+  const summary = summaryParam === "true" || summaryParam === "1";
+  const after = yield* intParam(params.get("after"), "after", 0, 0, Number.MAX_SAFE_INTEGER);
+  const limit = yield* intParam(params.get("limit"), "limit", summary ? SUMMARY_RUNS_DEFAULT : TRANSCRIPT_PAGE_DEFAULT, 1,
+    summary ? SUMMARY_RUNS_MAX : TRANSCRIPT_PAGE_MAX);
+  const matchRaw = params.get("match")?.trim() ?? "";
+  if (matchRaw.length > 100) return yield* new BadRequestError({ code: "invalid_request", message: "`match` must be at most 100 characters" });
+  const pattern = matchRaw || null;
+  const viewer = raw.headers.get("x-ops-viewer")?.trim() || "operator";
 
-    const { tenant, entry, stub } = await scopedAgent(c.env, tenantId, agentParam);
-    // Audit first: if the row cannot be written, nothing is read or returned.
-    const detail = summary
-      ? `agent ${entry.id} · run ${runId ?? `newest ${limit}`} · summary${pattern ? " · match" : ""}`
-      : `agent ${entry.id} · run ${runId ?? "all"} · after ${after} · limit ${limit}`;
-    const audit = await tenant.recordOpsRead({
-      action: summary ? "transcript_summary" : "transcript_read", field: "transcript", detail, actor: viewer, reason,
-    });
-    const auditView = { at: new Date(audit.at).toISOString(), actor: viewer, reason };
+  const { tenant, entry, stub } = yield* scopedAgent(env, tenantId, agentParam);
+  // Audit first: if the row cannot be written, nothing is read or returned.
+  const detail = summary
+    ? `agent ${entry.id} · run ${runId ?? `newest ${limit}`} · summary${pattern ? " · match" : ""}`
+    : `agent ${entry.id} · run ${runId ?? "all"} · after ${after} · limit ${limit}`;
+  const audit = yield* legacy(() => tenant.recordOpsRead({
+    action: summary ? "transcript_summary" : "transcript_read", field: "transcript", detail, actor: viewer, reason,
+  }));
+  const auditView = { at: new Date(audit.at).toISOString(), actor: viewer, reason };
 
-    if (!summary) {
-      const page = await stub.getOpsTranscriptPage({ runId, after, limit });
-      if (page.tenantId !== tenantId) notInTenant();
-      return c.json({
-        notice: UNTRUSTED_NOTICE,
-        tenantId,
-        agent: { id: entry.id, key: entry.key },
-        run: page.run ? toOpsRun(page.run) : null,
-        messages: page.messages.map(toOpsMessage),
-        page: { after, limit, nextAfter: page.nextAfter, done: page.done },
-        audit: auditView,
-      }, 200, { "Cache-Control": "no-store" });
-    }
+  if (!summary) {
+    const page = yield* legacy(() => stub.getOpsTranscriptPage({ runId, after, limit }));
+    if (page.tenantId !== tenantId) return yield* notInTenant();
+    return json({
+      notice: UNTRUSTED_NOTICE,
+      tenantId,
+      agent: { id: entry.id, key: entry.key },
+      run: page.run ? toOpsRun(page.run) : null,
+      messages: page.messages.map(toOpsMessage),
+      page: { after, limit, nextAfter: page.nextAfter, done: page.done },
+      audit: auditView,
+    }, 200, { "Cache-Control": "no-store" });
+  }
 
-    let runIds: string[];
-    if (runId) {
-      runIds = [runId];
-    } else {
-      const overview = await stub.getOpsRunsOverview(limit);
-      if (overview.tenantId !== tenantId) notInTenant();
-      runIds = overview.recent.map((run) => run.id);
-    }
-    const runs = await mapLimited(runIds, 4, async (id) => {
+  let runIds: string[];
+  if (runId) {
+    runIds = [runId];
+  } else {
+    const overview = yield* legacy(() => stub.getOpsRunsOverview(limit));
+    if (overview.tenantId !== tenantId) return yield* notInTenant();
+    runIds = overview.recent.map((run) => run.id);
+  }
+  const runs = yield* Effect.forEach(runIds, (id) =>
+    Effect.gen(function* () {
       const messages: HistoryMessage[] = [];
       let cursor = 0;
       let run: RunRecord | null = null;
       let done = false;
       for (let pageIndex = 0; pageIndex < SUMMARY_PAGES_PER_RUN && !done; pageIndex++) {
-        const page = await stub.getOpsTranscriptPage({ runId: id, after: cursor, limit: 200 });
-        if (page.tenantId !== tenantId) notInTenant();
+        const page = yield* legacy(() => stub.getOpsTranscriptPage({ runId: id, after: cursor, limit: 200 }));
+        if (page.tenantId !== tenantId) return yield* notInTenant();
         run = page.run;
         messages.push(...page.messages);
         done = page.done || page.nextAfter === cursor;
@@ -409,13 +407,12 @@ export function registerOpsTranscriptRoutes(app: Hono<{ Bindings: Env }>): void 
         if (run?.batchedInto) break;
       }
       return summarizeRun(run!, messages, pattern, !done && !run?.batchedInto);
-    });
-    return c.json({
-      notice: "Structure only: no message text, tool arguments or tool output.",
-      tenantId,
-      agent: { id: entry.id, key: entry.key },
-      runs,
-      audit: auditView,
-    }, 200, { "Cache-Control": "no-store" });
-  });
-}
+    }), { concurrency: 4 });
+  return json({
+    notice: "Structure only: no message text, tool arguments or tool output.",
+    tenantId,
+    agent: { id: entry.id, key: entry.key },
+    runs,
+    audit: auditView,
+  }, 200, { "Cache-Control": "no-store" });
+});
