@@ -1,6 +1,13 @@
 import { Buffer } from "node:buffer";
+import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
+import { ServiceUnavailableError, ValidationError, toApiError } from "./effect/errors.ts";
+import type { TenantDO } from "./tenant-do.ts";
 import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
-import { ApiError, type Env } from "./types.ts";
+import type { Env } from "./types.ts";
 
 export const DEFAULT_BILLING_LIMIT = 50;
 export const MAX_BILLING_LIMIT = 200;
@@ -16,10 +23,25 @@ export interface BillingActivityEntry {
   agentKey?: string | null;
 }
 
+interface BillingActivityPage {
+  recent: BillingActivityEntry[];
+  nextCursor: string | null;
+}
+
+type BillingView = Omit<Awaited<ReturnType<TenantDO["getBillingSummary"]>>, "recent"> & {
+  recent: BillingActivityEntry[];
+  nextCursor?: string | null;
+  infraCreditUsd?: number;
+};
+
+const isBillingLimit = Schema.is(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: MAX_BILLING_LIMIT })));
+const limitError = () => new ValidationError({ code: "invalid_request", message: "limit must be an integer from 1 to 200" });
+const cursorError = () => new ValidationError({
+  code: "invalid_cursor", message: "cursor must be the nextCursor of a previous billing page",
+});
+
 export function validateBillingLimit(limit: number): number {
-  if (!Number.isInteger(limit) || limit < 1 || limit > MAX_BILLING_LIMIT) {
-    throw new ApiError(400, "invalid_request", "limit must be an integer from 1 to 200");
-  }
+  if (!isBillingLimit(limit)) throw toApiError(limitError());
   return limit;
 }
 
@@ -32,7 +54,7 @@ export function encodeBillingCursor(seq: number): string {
   return Buffer.from(`ledger:${seq}`).toString("base64url");
 }
 
-export function decodeBillingCursor(cursor: string | undefined): number | undefined {
+function billingCursor(cursor: string | undefined): number | undefined | null {
   if (cursor === undefined) return undefined;
   if (typeof cursor === "string") {
     const match = /^ledger:([1-9][0-9]*)$/.exec(Buffer.from(cursor, "base64url").toString());
@@ -41,7 +63,13 @@ export function decodeBillingCursor(cursor: string | undefined): number | undefi
       if (Number.isSafeInteger(seq) && encodeBillingCursor(seq) === cursor) return seq;
     }
   }
-  throw new ApiError(400, "invalid_cursor", "cursor must be the nextCursor of a previous billing page");
+  return null;
+}
+
+export function decodeBillingCursor(cursor: string | undefined): number | undefined {
+  const seq = billingCursor(cursor);
+  if (seq === null) throw toApiError(cursorError());
+  return seq;
 }
 
 /**
@@ -73,11 +101,11 @@ function lookupIds(sql: SqlStorage, select: string, ids: Set<string>): Map<strin
   return values;
 }
 
-export function readBillingActivity(
+function readActivity(
   sql: SqlStorage,
   { limit, before }: { limit: number; before?: number },
   ensureVoiceTables: () => void,
-): { recent: BillingActivityEntry[]; nextCursor: string | null } {
+): BillingActivityPage {
   // V2-L18: every writer stamps created_at with the time it inserts (a tenant's first BYOK charge can be a few ms
   // early: it takes the time before reading its legacy infra credit), so rowid order is the ledger's time order, and
   // a rowid cursor seeks straight to its page. Ordering by created_at would scan and sort the whole ledger: it has no index of
@@ -127,23 +155,70 @@ export function readBillingActivity(
   return { recent, nextCursor };
 }
 
+class BillingActivityReadError extends Schema.TaggedError<BillingActivityReadError>()("BillingActivityReadError", {
+  cause: Schema.Unknown,
+}) {}
+
+const readError = (cause: unknown) => new BillingActivityReadError({ cause });
+
+type BillingViewError = BillingActivityReadError | ServiceUnavailableError | ValidationError;
+interface BillingActivityMethods {
+  readBillingActivity(...args: Parameters<typeof readActivity>): Effect.Effect<BillingActivityPage, BillingActivityReadError>;
+  readBillingView(env: Env, tenantId: string, input: { limit: number; cursor?: string }): Effect.Effect<BillingView, BillingViewError>;
+}
+
+const readBillingActivityEffect: BillingActivityMethods["readBillingActivity"] = Effect.fn(
+  "BillingActivity.readBillingActivity", { captureStackTrace: false },
+)(
+  (...args: Parameters<typeof readActivity>) => Effect.try({ try: () => readActivity(...args), catch: readError }),
+);
+
 /**
  * GET /v2/billing and Hosted MCP get_billing. An older TenantDO has no getBillingPage: the first page falls back to
  * its 50 newest entries without nextCursor (unknown), and a cursor is refused, since that object would ignore it and
  * answer page one again.
  */
-export async function readBillingView(env: Env, tenantId: string, input: { limit: number; cursor?: string }) {
-  validateBillingLimit(input.limit);
-  decodeBillingCursor(input.cursor);
-  const tenant = getTenantStub(env, tenantId);
-  const page = tenant.getBillingPage(input).catch(async error => {
-    if (!isMissingRpcMethod(error, "getBillingPage")) throw error;
-    if (input.cursor !== undefined) {
-      throw new ApiError(503, "billing_paging_unavailable", "Paging billing activity isn't available on this account yet. Try again later today.");
-    }
-    const legacy = await tenant.getBillingSummary();
-    return { ...legacy, recent: legacy.recent.slice(0, input.limit) };
-  });
-  const [summary, infra] = await Promise.all([page, tenant.getInfraCredit()]);
+const readBillingViewEffect = Effect.fn("BillingActivity.readBillingView")(function*(
+  env: Env, tenantId: string, input: { limit: number; cursor?: string },
+): Effect.fn.Return<BillingView, BillingViewError> {
+  if (!isBillingLimit(input.limit)) return yield* limitError();
+  if (billingCursor(input.cursor) === null) return yield* cursorError();
+  yield* Effect.annotateCurrentSpan("billing.read_at_ms", yield* Clock.currentTimeMillis);
+  const tenant = yield* Effect.try({ try: () => getTenantStub(env, tenantId), catch: readError });
+  const page = Effect.tryPromise({ try: () => tenant.getBillingPage(input), catch: readError }).pipe(
+    Effect.catch(Effect.fnUntraced(function*(error: BillingActivityReadError) {
+      if (!isMissingRpcMethod(error.cause, "getBillingPage")) return yield* error;
+      if (input.cursor !== undefined) return yield* new ServiceUnavailableError({
+        code: "billing_paging_unavailable",
+        message: "Paging billing activity isn't available on this account yet. Try again later today.",
+      });
+      const legacy = yield* Effect.tryPromise({ try: () => tenant.getBillingSummary(), catch: readError });
+      return { ...legacy, recent: legacy.recent.slice(0, input.limit) };
+    })),
+  );
+  const [summary, infra] = yield* Effect.all([
+    page, Effect.tryPromise({ try: () => tenant.getInfraCredit(), catch: readError }),
+  ], { concurrency: 2 });
   return { ...summary, ...(infra ? { infraCreditUsd: infra.remainingUsd } : {}) };
+});
+
+export class BillingActivityService extends Context.Service<BillingActivityService, BillingActivityMethods>()("camelrun/BillingActivityService") {
+  static readonly layer = Layer.succeed(this)({
+    readBillingActivity: readBillingActivityEffect, readBillingView: readBillingViewEffect,
+  });
+}
+
+export function readBillingActivity(
+  sql: SqlStorage, input: { limit: number; before?: number }, ensureVoiceTables: () => void,
+): BillingActivityPage {
+  return Effect.runSync(BillingActivityService.use((service) => service.readBillingActivity(sql, input, ensureVoiceTables)).pipe(
+    Effect.provide(BillingActivityService.layer), Effect.mapError((error) => error.cause),
+  ));
+}
+
+export async function readBillingView(env: Env, tenantId: string, input: { limit: number; cursor?: string }): Promise<BillingView> {
+  return Effect.runPromise(BillingActivityService.use((service) => service.readBillingView(env, tenantId, input)).pipe(
+    Effect.provide(BillingActivityService.layer),
+    Effect.mapError((error) => error instanceof BillingActivityReadError ? error.cause : toApiError(error)),
+  ));
 }

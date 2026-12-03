@@ -1,4 +1,7 @@
-import { ApiError } from "./types.ts";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import { InsufficientCreditsError, MonthlyCapExceededError, toApiError } from "./effect/errors.ts";
 
 export const SELF_SERVE_STARTER_CREDIT_USD = 1;
 export const STARTER_CREDIT_MODEL = "azure/gpt-6-luna";
@@ -42,13 +45,15 @@ export function monthlyCapEnforced(billing: PlatformBilling | null | undefined, 
  * Prepaid tenants need cash (or Luna starter credit) and headroom under their monthly cap. Internal tenants
  * (`isInternalBilling`) are never refused for balance, and their cap only alerts unless an operator made it hard.
  */
-export function assertPlatformFunds(billing: PlatformBilling | null, model?: string, configuredFirstParty = false): number {
+const assertPlatformFundsEffect = Effect.fn("StarterCreditService.assertPlatformFunds", { captureStackTrace: false })(function*(
+  billing: PlatformBilling | null, model?: string, configuredFirstParty = false,
+) {
   const cap = billing?.monthlyCapUsd ?? 0;
   const monthlyRemaining = monthlyCapEnforced(billing, configuredFirstParty)
     ? Math.max(0, cap - (billing?.monthSpendUsd ?? 0))
     : Infinity;
   if (monthlyRemaining === 0) {
-    throw new ApiError(402, "monthly_cap_exceeded", `Monthly spending cap of $${cap} reached.`);
+    return yield* new MonthlyCapExceededError({ code: "monthly_cap_exceeded", message: `Monthly spending cap of $${cap} reached.` });
   }
   if (isInternalBilling(billing, configuredFirstParty)) return monthlyRemaining;
   const cash = Math.max(0, billing?.balanceUsd ?? 0);
@@ -56,5 +61,15 @@ export function assertPlatformFunds(billing: PlatformBilling | null, model?: str
   const available = cash + (isStarterCreditModel(model) ? starter : 0);
   if (available > 0) return Math.min(available, monthlyRemaining);
   const reason = starter > 0 ? `Starter credit covers only ${STARTER_CREDIT_MODEL}.` : "Tenant balance is exhausted.";
-  throw new ApiError(402, "insufficient_credits", `${reason} Add credits or configure a BYOK provider key.`);
+  return yield* new InsufficientCreditsError({ code: "insufficient_credits", message: `${reason} Add credits or configure a BYOK provider key.` });
+});
+
+export class StarterCreditService extends Context.Service<StarterCreditService, {
+  assertPlatformFunds: typeof assertPlatformFundsEffect;
+}>()("camelrun/StarterCreditService") {
+  static readonly layer = Layer.succeed(this)({ assertPlatformFunds: assertPlatformFundsEffect });
+}
+
+export function assertPlatformFunds(billing: PlatformBilling | null, model?: string, configuredFirstParty = false): number {
+  return Effect.runSync(assertPlatformFundsEffect(billing, model, configuredFirstParty).pipe(Effect.mapError(toApiError)));
 }
