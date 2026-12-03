@@ -49,6 +49,7 @@ import {
   normalizeHostedEnvironment,
   normalizeMetadata,
   pageOf,
+  parseEnvironmentFile,
   parseEnvironmentFiles,
   parseInput,
   renderSubagent,
@@ -83,6 +84,8 @@ const KIND_SESSION = "session";
 const KIND_ENV = "environment";
 const KIND_AUTOMATION = "automation";
 const KIND_INVOCATION = "automation_invocation";
+/** `<environment id>:<session id>`, parent the environment id: which sessions run in an environment (environment files). */
+const KIND_ENV_SESSION = "env_session";
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
 // Facade documents live in TenantDO's `compat_docs` (shared with the Anthropic facade, whose namespaces are `cma.*`),
@@ -221,11 +224,11 @@ export async function v2<T = Json>(ctx: Ctx, method: string, path: string, body?
   return parsed as T;
 }
 
-async function readBody(c: C): Promise<Json> {
+async function readBody(c: C, maxBytes = MAX_BODY_BYTES): Promise<Json> {
   const len = Number(c.req.header("content-length") ?? 0);
-  if (len > MAX_BODY_BYTES) throw new OpenAICompatError(413, "invalid_request_error", "Request body is too large.", "request_too_large");
+  if (len > maxBytes) throw new OpenAICompatError(413, "invalid_request_error", "Request body is too large.", "request_too_large");
   const text = await c.req.text();
-  if (text.length > MAX_BODY_BYTES) throw new OpenAICompatError(413, "invalid_request_error", "Request body is too large.", "request_too_large");
+  if (text.length > maxBytes) throw new OpenAICompatError(413, "invalid_request_error", "Request body is too large.", "request_too_large");
   if (!text.trim()) return {};
   let body: unknown;
   try {
@@ -418,7 +421,12 @@ async function resolveEnvironmentFileIds(ctx: Ctx, environment: SessionDoc["envi
  * mounts at `/workspace`) on the workspace branch, before its first turn starts: inline files and uploaded files
  * (`file_id`, read from the Files API storage), in commits of at most `MAX_COMMIT_BASE64`.
  */
-async function writeEnvironmentFiles(ctx: Ctx, doc: SessionDoc, puts: EnvironmentFilePut[]): Promise<void> {
+async function writeEnvironmentFiles(
+  ctx: Ctx,
+  doc: SessionDoc,
+  puts: EnvironmentFilePut[],
+  fileIdParam: (i: number) => string = (i) => `environment.files[${i}].file_id`,
+): Promise<void> {
   if (puts.length === 0) return;
   const stub = stubOf(ctx, doc);
   const repo = await stub.ensureAgentRepository();
@@ -442,7 +450,7 @@ async function writeEnvironmentFiles(ctx: Ctx, doc: SessionDoc, puts: Environmen
   for (const [i, put] of puts.entries()) {
     let base64: string;
     if ("fileId" in put) {
-      const { bytes } = await readFileBytes(ctx.env, ctx.tenant, ctx.auth.tenantId, put.fileId, `environment.files[${i}].file_id`);
+      const { bytes } = await readFileBytes(ctx.env, ctx.tenant, ctx.auth.tenantId, put.fileId, fileIdParam(i));
       base64 = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
     } else {
       base64 = put.base64;
@@ -453,6 +461,169 @@ async function writeEnvironmentFiles(ctx: Ctx, doc: SessionDoc, puts: Environmen
   }
   await flush();
   if (commit) await ctx.tenant.updateRepoCommit(repo.repoId, commit).catch(() => {});
+}
+
+// ---- Environment files (`/agents/environments/{id}/files`) ----
+//
+// OpenAI's environment files API writes into, and lists, the live workspace of a session's execution environment. Here
+// a session's environment is its camelRun agent's workspace (the root of its repository, mounted at `/workspace`), so
+// the environment id resolves to the session that runs in it: `oai.env_session` documents (`<env>:<session>`, parent
+// the environment) record that when a session is created; a session made before them is found by a scan, once.
+
+/** An inline file is at most 5 MiB before base64, as at OpenAI (`data` holds at most 6,990,508 characters). */
+const MAX_ENV_FILE_INLINE_BYTES = 5 * 1024 * 1024;
+const MAX_ENV_FILE_INLINE_BASE64 = Math.ceil(MAX_ENV_FILE_INLINE_BYTES / 3) * 4;
+/** The request body of `POST /agents/environments/{id}/files`: room for one 5 MiB inline file in base64. */
+const MAX_ENV_FILE_BODY_BYTES = 8 * 1024 * 1024;
+/** Sessions read at most by the scan that finds the session of an environment made before the index. */
+const ENV_SESSION_SCAN_MAX = 2000;
+
+/** Records that `doc` runs in its environment (a session with an `openai_hosted` environment). Best effort. */
+async function indexSessionEnvironment(ctx: Ctx, doc: SessionDoc): Promise<void> {
+  const envId = doc.environment.type === "openai_hosted" ? String((doc.environment as Json).id ?? "") : "";
+  if (!envId) return;
+  await docPut(ctx, KIND_ENV_SESSION, `${envId}:${doc.id}`, { environment_id: envId, session_id: doc.id }, { parent: envId, ifAbsent: true, createdAt: doc.created_at });
+}
+
+/** The sessions (at most `max`) that run in environment `envId`, oldest first. */
+async function environmentSessions(ctx: Ctx, envId: string, max = 2, scanOld = true): Promise<SessionDoc[]> {
+  const out: SessionDoc[] = [];
+  const page = await docList(ctx, KIND_ENV_SESSION, { parent: envId, limit: 50, order: "asc" });
+  for (const entry of page.docs) {
+    const session = (await docGet(ctx, KIND_SESSION, String(entry.session_id))) as SessionDoc | null;
+    if (session && (session.environment as Json).id === envId) out.push(session);
+    if (out.length >= max) return out;
+  }
+  if (page.docs.length > 0 || !scanOld) return out;
+  // Nothing recorded: a session created before the index (or an imported one). Scan, and record what is found.
+  let after: string | null = null;
+  for (let read = 0; read < ENV_SESSION_SCAN_MAX; ) {
+    const scan = await docList(ctx, KIND_SESSION, { after, limit: 250, order: "asc" });
+    for (const d of scan.docs) {
+      const session = d as SessionDoc;
+      if ((session.environment as Json | undefined)?.id === envId) {
+        out.push(session);
+        await indexSessionEnvironment(ctx, session).catch(() => {});
+      }
+    }
+    read += scan.docs.length;
+    if (!scan.hasMore || scan.docs.length === 0 || out.length >= max) break;
+    after = String(scan.docs[scan.docs.length - 1]!.id);
+  }
+  return out.slice(0, max);
+}
+
+/**
+ * The session whose live workspace is environment `envId`. A stored environment (`POST /agents/environments`) is a
+ * configuration each session created from it copies (camelRun does not prewarm one sandbox per environment): its files
+ * route works once exactly one session runs in it, and is a 400 before that or when several do. Unknown is a 404.
+ */
+async function liveEnvironmentSession(ctx: Ctx, envId: string): Promise<SessionDoc> {
+  const sessions = await environmentSessions(ctx, envId);
+  if (sessions.length === 1) return sessions[0]!;
+  if (sessions.length > 1) {
+    throw unsupported(
+      `Environment files on environment '${envId}', which several sessions use (camelRun gives each session created from a stored environment its own workspace with the environment's id: upload with \`environment.files\` when creating the session, or create sessions with an inline \`environment\`, whose id is the session's own)`,
+      "environment_id",
+    );
+  }
+  if (await docGet(ctx, KIND_ENV, envId)) {
+    throw unsupported(
+      `Environment files on environment '${envId}' before a session uses it (camelRun does not prewarm a sandbox for a stored environment: create the session with \`environment_id\`, then upload to it)`,
+      "environment_id",
+    );
+  }
+  throw notFound("environment", envId);
+}
+
+/** A workspace path (`/workspace` or below), as a repo path ("" for the workspace itself). */
+function workspaceDir(raw: string | undefined, param: string): string {
+  if (raw === undefined || raw === "" || raw === "/workspace" || raw === "/workspace/") return "";
+  if (!raw.startsWith("/workspace/")) throw invalid("`path` must be an absolute directory inside /workspace, such as /workspace/data.", param);
+  const rel = raw.slice("/workspace/".length).replace(/\/+$/, "");
+  if (rel.split("/").some((s) => s === "" || s === "." || s === ".." || /[\\\u0000-\u001f]/.test(s))) {
+    throw invalid("`path` must be an absolute directory inside /workspace, without '.', '..', empty segments, backslashes or control characters.", param);
+  }
+  return rel;
+}
+
+/** Orders paths by their case-sensitive components, as OpenAI's list does. */
+function comparePathComponents(a: string, b: string): number {
+  const pa = a.split("/");
+  const pb = b.split("/");
+  for (let i = 0; i < Math.min(pa.length, pb.length); i++) {
+    if (pa[i] !== pb[i]) return pa[i]! < pb[i]! ? -1 : 1;
+  }
+  return pa.length - pb.length;
+}
+
+/** Files the facade keeps in a workspace for itself, never shown as environment files. */
+function hiddenWorkspacePath(rel: string): boolean {
+  return rel === ".git" || rel.startsWith(".git/") || rel.startsWith(UPLOAD_PATH_PREFIX);
+}
+
+function envFileCursor(path: string): string {
+  return Buffer.from(JSON.stringify({ p: path }), "utf8").toString("base64url");
+}
+
+function envFileCursorPath(raw: string): string {
+  try {
+    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as { p?: unknown };
+    if (typeof parsed.p === "string") return parsed.p;
+  } catch {}
+  throw invalid("`page` is not a cursor this list returned.", "page");
+}
+
+/** `POST /agents/environments/{id}/files`: writes one file into the session's live workspace. */
+async function createEnvironmentFile(ctx: Ctx, envId: string, body: Json): Promise<Json> {
+  const { file, put } = parseEnvironmentFile({ ...body, type: body.type ?? (typeof body.file_id === "string" ? "file_id" : "inline") }, null);
+  if ("base64" in put && put.base64.length > MAX_ENV_FILE_INLINE_BASE64) {
+    throw invalid(`An inline file is at most ${MAX_ENV_FILE_INLINE_BYTES} bytes before base64.`, "data");
+  }
+  const session = await liveEnvironmentSession(ctx, envId);
+  let size = Number(file.size_bytes) || 0;
+  if ("fileId" in put) {
+    try {
+      size = Number((await loadFile(ctx.tenant, put.fileId)).file.bytes) || 0;
+    } catch (err) {
+      if (err instanceof OpenAICompatError && err.status === 404) throw new OpenAICompatError(404, "invalid_request_error", err.message, "not_found", "file_id");
+      throw err;
+    }
+  }
+  // The write lands in the session's repository on its workspace branch, and in its running sandbox if one is up (the
+  // session agent is the write's holder): the next turn sees it either way.
+  await writeEnvironmentFiles(ctx, session, [put], () => "file_id");
+  return { environment_id: envId, object: "agent.environment.file", path: String(file.path), size_bytes: size };
+}
+
+/** `GET /agents/environments/{id}/files`: the session's live workspace files, by path components, in token pages. */
+async function listEnvironmentFiles(ctx: Ctx, envId: string, c: C): Promise<Json> {
+  const rawLimit = c.req.query("limit");
+  const limit = rawLimit === undefined || rawLimit === "" ? 20 : Number(rawLimit);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw invalid("`limit` must be an integer from 1 to 100.", "limit");
+  const order = c.req.query("order") || "desc";
+  if (order !== "asc" && order !== "desc") throw invalid("`order` must be asc or desc.", "order");
+  const dir = workspaceDir(c.req.query("path") ?? undefined, "path");
+  const page = c.req.query("page");
+  const afterPath = page ? envFileCursorPath(page) : null;
+  const session = await liveEnvironmentSession(ctx, envId);
+  const repo = await stubOf(ctx, session).ensureAgentRepository();
+  const cfs = new CamelFsClient(ctx.env, ctx.auth.tenantId);
+  let entries: Array<{ path: string; type: string; size: number }> = [];
+  try {
+    entries = (await cfs.ls(repo.lineage, { at: repo.branch, path: dir, recursive: true })).entries;
+  } catch (err) {
+    // A directory that does not exist holds no files.
+    if (extractApiError(err)?.status !== 404) throw err;
+  }
+  const sign = order === "asc" ? 1 : -1;
+  const files = entries
+    .filter((e) => e.type === "file" && !hiddenWorkspacePath(e.path) && (dir === "" || e.path.startsWith(`${dir}/`)))
+    .sort((a, b) => sign * comparePathComponents(a.path, b.path))
+    .filter((e) => afterPath === null || sign * comparePathComponents(e.path, afterPath) > 0);
+  const data = files.slice(0, limit).map((e) => ({ environment_id: envId, object: "agent.environment.file", path: `/workspace/${e.path}`, size_bytes: e.size }));
+  const hasMore = files.length > limit;
+  return { object: "page", data, has_more: hasMore, next: hasMore ? envFileCursor(files[limit - 1]!.path) : null };
 }
 
 // ---- Image input ----
@@ -1839,6 +2010,8 @@ async function createSessionFast(c: C, internal: InternalFetch, direct: DirectHa
       throw err;
     }
   }
+  // Which session the environment id names (environment files), off the response's path.
+  ctx.exec.waitUntil(indexSessionEnvironment(ctx, doc).catch(() => {}));
   const headers = { "Server-Timing": timing.header() };
   if (streamed) {
     return sessionEventStream(streamDeps(ctx, doc), {
@@ -1896,6 +2069,7 @@ async function createSessionSlow(ctx: Ctx, c: C): Promise<Response> {
     await removeSession(ctx, doc);
     throw err;
   }
+  ctx.exec.waitUntil(indexSessionEnvironment(ctx, doc).catch(() => {}));
   if (body.stream === true) {
     return sessionEventStream(streamDeps(ctx, doc), {
       signal: c.req.raw.signal,
@@ -2101,13 +2275,18 @@ export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHan
   }));
   // Before `/agents/environments/:id`, which would take `templates` for an id.
   registerTemplateRoutes(app, h, readBody, listQuery, listOf);
-  app.all("/agents/environments/:id/files", h(async () => {
-    throw unsupported("Environment files");
+  app.post("/agents/environments/:id/files", h(async (ctx, c) => {
+    return json(await createEnvironmentFile(ctx, param(c, "id"), await readBody(c, MAX_ENV_FILE_BODY_BYTES)), 201);
+  }));
+  app.get("/agents/environments/:id/files", h(async (ctx, c) => {
+    return json(await listEnvironmentFiles(ctx, param(c, "id"), c));
   }));
   app.get("/agents/environments/:id", h(async (ctx, c) => {
     const doc = await docGet(ctx, KIND_ENV, param(c, "id"));
-    if (!doc) throw notFound("environment", param(c, "id"));
-    return json(environmentInfo(doc.environment as EnvironmentResource, await environmentBuild(ctx, doc.environment as EnvironmentResource)));
+    // A session's own (inline) environment is retrievable by its id too, as at OpenAI.
+    const env = doc ? (doc.environment as EnvironmentResource) : ((await environmentSessions(ctx, param(c, "id"), 1, false))[0]?.environment as EnvironmentResource | undefined);
+    if (!env) throw notFound("environment", param(c, "id"));
+    return json(environmentInfo(env, await environmentBuild(ctx, env)));
   }));
 
   // -- Sessions --

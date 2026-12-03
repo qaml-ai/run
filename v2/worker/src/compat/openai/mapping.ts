@@ -492,40 +492,48 @@ export function parseEnvironmentFiles(raw: unknown, param: string): { files: Jso
   const puts: EnvironmentFilePut[] = [];
   const seen = new Set<string>();
   raw.forEach((f, i) => {
-    const at = `${param}[${i}]`;
-    if (!isObj(f)) throw invalid("Each file is `{ type: 'inline', path, data }` or `{ type: 'file_id', path, file_id }`.", at);
-    if (f.type !== "inline" && f.type !== "file_id") throw invalid("`type` must be inline or file_id.", `${at}.type`);
-    const path = f.path;
-    if (typeof path !== "string" || !path.startsWith(WORKSPACE) || path.length > 1024) {
-      throw invalid("`path` must be an absolute path inside /workspace, such as /workspace/data/input.csv.", `${at}.path`);
-    }
-    const rel = path.slice(WORKSPACE.length);
-    const parts = rel.split("/");
-    if (!rel || parts.some((s) => s === "" || s === "." || s === ".." || /[\\\u0000-\u001f]/.test(s))) {
-      throw invalid("`path` must name a file below /workspace, without '.', '..', empty segments, backslashes or control characters.", `${at}.path`);
-    }
-    if (parts[0] === ".git" || rel.startsWith(UPLOAD_PATH_PREFIX)) throw invalid("`path` is reserved.", `${at}.path`);
-    if (seen.has(rel)) throw invalid(`Two files have the path ${path}.`, `${at}.path`);
-    seen.add(rel);
-    if (f.type === "file_id") {
-      if (f.data !== undefined) throw invalid("A file of type file_id takes `file_id`, not `data`.", `${at}.data`);
-      if (typeof f.file_id !== "string" || !/^file-[A-Za-z0-9_-]{1,128}$/.test(f.file_id)) {
-        throw invalid("`file_id` must be the id of a file uploaded to the Files API (file-...).", `${at}.file_id`);
-      }
-      files.push({ id: `file_${fileIdOf(rel)}`, file_id: f.file_id, path, size_bytes: 0, type: "file_id" });
-      puts.push({ path: rel, fileId: f.file_id });
-      return;
-    }
-    if (f.file_id !== undefined) throw invalid("A file of type inline takes `data`, not `file_id`.", `${at}.file_id`);
-    const data = f.data;
-    if (typeof data !== "string" || (data !== "" && !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) || data.length % 4 !== 0) {
-      throw invalid("`data` must be standard base64.", `${at}.data`);
-    }
-    const pad = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
-    files.push({ id: `file_${fileIdOf(rel)}`, path, size_bytes: (data.length / 4) * 3 - pad, type: "inline" });
-    puts.push({ path: rel, base64: data });
+    const one = parseEnvironmentFile(f, `${param}[${i}]`);
+    if (seen.has(one.put.path)) throw invalid(`Two files have the path ${one.file.path}.`, `${param}[${i}].path`);
+    seen.add(one.put.path);
+    files.push(one.file);
+    puts.push(one.put);
   });
   return { files, puts };
+}
+
+/**
+ * One environment file (`{ type: "inline", path, data }` or `{ type: "file_id", path, file_id }`): as a session shows
+ * it, and the write. `at` prefixes the parameter names of errors (`environment.files[0]`); `null` names the fields
+ * themselves (`path`, `data`, `file_id`), as `POST /agents/environments/{id}/files` does.
+ */
+export function parseEnvironmentFile(f: unknown, at: string | null): { file: Json; put: EnvironmentFilePut } {
+  const name = (field: string) => (at ? `${at}.${field}` : field);
+  if (!isObj(f)) throw invalid("Each file is `{ type: 'inline', path, data }` or `{ type: 'file_id', path, file_id }`.", at);
+  if (f.type !== "inline" && f.type !== "file_id") throw invalid("`type` must be inline or file_id.", name("type"));
+  const path = f.path;
+  if (typeof path !== "string" || !path.startsWith(WORKSPACE) || path.length > 1024) {
+    throw invalid("`path` must be an absolute path inside /workspace, such as /workspace/data/input.csv.", name("path"));
+  }
+  const rel = path.slice(WORKSPACE.length);
+  const parts = rel.split("/");
+  if (!rel || parts.some((s) => s === "" || s === "." || s === ".." || /[\\\u0000-\u001f]/.test(s))) {
+    throw invalid("`path` must name a file below /workspace, without '.', '..', empty segments, backslashes or control characters.", name("path"));
+  }
+  if (parts[0] === ".git" || rel.startsWith(UPLOAD_PATH_PREFIX)) throw invalid("`path` is reserved.", name("path"));
+  if (f.type === "file_id") {
+    if (f.data !== undefined) throw invalid("A file of type file_id takes `file_id`, not `data`.", name("data"));
+    if (typeof f.file_id !== "string" || !/^file-[A-Za-z0-9_-]{1,128}$/.test(f.file_id)) {
+      throw invalid("`file_id` must be the id of a file uploaded to the Files API (file-...).", name("file_id"));
+    }
+    return { file: { id: `file_${fileIdOf(rel)}`, file_id: f.file_id, path, size_bytes: 0, type: "file_id" }, put: { path: rel, fileId: f.file_id } };
+  }
+  if (f.file_id !== undefined) throw invalid("A file of type inline takes `data`, not `file_id`.", name("file_id"));
+  const data = f.data;
+  if (typeof data !== "string" || (data !== "" && !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) || data.length % 4 !== 0) {
+    throw invalid("`data` must be standard base64.", name("data"));
+  }
+  const pad = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+  return { file: { id: `file_${fileIdOf(rel)}`, path, size_bytes: (data.length / 4) * 3 - pad, type: "inline" }, put: { path: rel, base64: data } };
 }
 
 /** A stable id for an inline file (its path in the session), 24 hex characters. */
