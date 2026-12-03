@@ -128,6 +128,25 @@ export class CamelfsBlobGateway extends WorkerEntrypoint<Env, { containerId: str
   }
 }
 
+/** Hop-by-hop headers (RFC 9110 7.6.1): they describe the gateway's connection to the origin, not the container's. */
+const HOP_BY_HOP = new Set(["connection", "keep-alive", "proxy-connection", "transfer-encoding", "te", "trailer", "upgrade"]);
+
+/**
+ * The origin's response for the container, without its hop-by-hop headers. The upstream response carries hop-by-hop
+ * headers of the gateway's own connection, and the platform's interception honoured them: every proxied response
+ * closed the container's connection (`Connection: close`), so clients reconnected for each request and apt re-sent its
+ * pipelined requests. On the pilot (2026-12-03) that path delivered about 1 apt run in 10 with one file's region out of
+ * order although the Worker had received the right bytes (3 in 30 runs); without those headers the connection stays
+ * alive and 60 runs had none. The body streams through unchanged.
+ */
+function withoutHopByHop(res: Response): Response {
+  // A WebSocket upgrade is handed back as it is (a Response cannot be built with status 101).
+  if ((res as Response & { webSocket?: unknown }).webSocket) return res;
+  const headers = new Headers();
+  for (const [k, v] of res.headers) if (!HOP_BY_HOP.has(k)) headers.append(k, v);
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
+}
+
 /** The page a blocked request gets: 403 naming the host, as Claude Managed Agents answers. */
 function egressBlocked(host: string, why: string): Response {
   return new Response(`camelRun blocked this request: ${why} (${host.slice(0, 253)})\n`, {
@@ -183,7 +202,7 @@ export class CamelfsEgressGateway extends WorkerEntrypoint<Env, EgressProps> {
       }
     }
     const secrets = this.ctx.props.secrets;
-    if (!secrets?.bindings.length) return fetch(new Request(request, { redirect: "manual" }));
+    if (!secrets?.bindings.length) return withoutHopByHop(await fetch(new Request(request, { redirect: "manual" })));
     return this.egressWithSecrets(request, secrets);
   }
 
@@ -198,7 +217,7 @@ export class CamelfsEgressGateway extends WorkerEntrypoint<Env, EgressProps> {
       resolveEgressCredentials(this.env, tenant, secrets.tenantId, bindings));
     if (out instanceof Response) return out;
     try {
-      return await fetch(out, { redirect: "manual" });
+      return withoutHopByHop(await fetch(out, { redirect: "manual" }));
     } catch (err) {
       // A streamed body stops at a placeholder whose credential is gone (EgressSubstitutionError): not sent whole.
       if (err instanceof Error && err.name === "EgressSubstitutionError") return egressSubstitutionFailed(err.message);
