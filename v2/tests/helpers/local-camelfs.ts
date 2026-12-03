@@ -1,6 +1,6 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createServer, type Server, type ServerResponse } from "node:http";
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 /** How long any one teardown step may take before it is reported as stuck and the next one runs. */
@@ -59,6 +59,27 @@ function descendants(pid: number): number[] {
   };
   walk(pid);
   return out;
+}
+
+/**
+ * Aborts the FUSE connections of mounts under `dir` (root only: /sys/fs/fuse/connections/N/abort is root's). A
+ * request a killed daemon read but never answered leaves its caller in uninterruptible sleep, unkillable by PID; the
+ * abort fails the request and lets it die. Without root the stuck process stays, but no handle of ours waits on it.
+ */
+function abortFuseConnections(dir: string): void {
+  if (process.getuid?.() !== 0) return;
+  let mountinfo = "";
+  try { mountinfo = readFileSync("/proc/self/mountinfo", "utf8"); } catch { return; }
+  for (const line of mountinfo.split("\n")) {
+    // "id parent major:minor root mountpoint options ... - fstype source superoptions"
+    const fields = line.split(" ");
+    const sep = fields.indexOf("-");
+    if (sep < 0 || !fields[sep + 1]?.startsWith("fuse")) continue;
+    const mountPoint = fields[4]?.replace(/\\040/g, " ");
+    if (!mountPoint?.startsWith(`${dir}/`)) continue;
+    const minor = fields[2]?.split(":")[1];
+    try { writeFileSync(`/sys/fs/fuse/connections/${minor}/abort`, "1"); } catch { /* already gone */ }
+  }
 }
 
 function killPid(pid: number): void {
@@ -234,8 +255,15 @@ export async function startLocalCamelfsHarness(options: HarnessOptions): Promise
     return daemon;
   }
 
+  // Daemon calls in flight. A call the Worker gave up on is cancelled, and close() cancels the rest: an unanswered
+  // call's socket would otherwise keep the test file's process alive (a stuck child of a killed daemon can hold the
+  // daemon's end open).
+  const inflight = new Set<AbortController>();
   const control = createServer(async (req, res) => {
     if (closing) { res.writeHead(503); res.end(); return; }
+    const upstream = new AbortController();
+    inflight.add(upstream);
+    res.once("close", () => { if (!res.writableEnded) upstream.abort(); });
     try {
       const vmHeader = req.headers["x-camel-vm-id"];
       const vmId = typeof vmHeader === "string" ? vmHeader : "__health_probe__";
@@ -253,10 +281,13 @@ export async function startLocalCamelfsHarness(options: HarnessOptions): Promise
         method: req.method,
         headers,
         body: bytes.length ? new Uint8Array(bytes) : undefined,
+        signal: upstream.signal,
       });
       await sendResponse(res, response);
     } catch {
-      res.writeHead(502); res.end("test control proxy failed");
+      if (!res.headersSent && !res.destroyed) { res.writeHead(502); res.end("test control proxy failed"); }
+    } finally {
+      inflight.delete(upstream);
     }
   });
   const controlPort = await listen(control);
@@ -273,6 +304,7 @@ export async function startLocalCamelfsHarness(options: HarnessOptions): Promise
     /** Stops every daemon, closes every server and unmounts what the daemons left, each step bounded; never stops early. */
     async close() {
       closing = true;
+      for (const call of inflight) call.abort();
       const steps: Array<[string, () => unknown]> = [];
       for (const [vmId, pending] of daemons) {
         steps.push([`stop the daemon for ${vmId}`, async () => {
@@ -287,6 +319,7 @@ export async function startLocalCamelfsHarness(options: HarnessOptions): Promise
       }
       steps.push(["close the control server", () => closeServer(control)]);
       // A forced restart or a killed daemon leaves dead FUSE mounts. Unmount only this harness's paths.
+      steps.push(["abort the daemons' FUSE connections", () => abortFuseConnections(options.dataDir)]);
       steps.push(["unmount the daemons' FUSE mounts", () => {
         for (const dataDir of dataDirs) {
           let vmDirs: string[] = [];
