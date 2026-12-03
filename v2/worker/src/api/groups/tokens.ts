@@ -6,7 +6,7 @@ import { assertCanMintScopes } from "../../auth.ts";
 import { mintTenantApiKey } from "../../crypto.ts";
 import { WorkerEnv } from "../../effect/config.ts";
 import { getTenantStub } from "../../tenant-rpc.ts";
-import { ApiError } from "../../types.ts";
+import { ApiError, isConsoleSignInKeyName } from "../../types.ts";
 import type { CamelRunApi } from "../contract.ts";
 import { CamelRunAuthMiddleware, CurrentAuth, TenantScope } from "../middleware.ts";
 import { apiErrors, json, legacy, readJson } from "../support.ts";
@@ -48,8 +48,12 @@ export function tokensHandlers(api: typeof CamelRunApi) {
           throw new ApiError(400, "invalid_request", "`scopes` must be an array of non-empty strings");
         }
         assertCanMintScopes(auth, scopes);
-        const minted = await mintTenantApiKey(auth.tenantId);
         const name = body.name?.trim() || "api-key";
+        // The TenantDO tells the console's own keys apart by these names (a console run is not a run from code, V2-L20).
+        if (isConsoleSignInKeyName(name)) {
+          throw new ApiError(400, "invalid_request", "`name` can't be 'console-session' or 'scan-login-session': those name the console's own sign-in keys");
+        }
+        const minted = await mintTenantApiKey(auth.tenantId);
         const created = await getTenantStub(env, auth.tenantId).createApiKey({
           id: minted.id, name, prefix: minted.prefix, keyHash: minted.keyHash, scopes,
         });

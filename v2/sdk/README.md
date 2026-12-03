@@ -53,12 +53,12 @@ An agent that names no `model` uses the account's default. A new account's start
 
 | | |
 |---|---|
-| `client.agents` | `upsert(key, config)`, `get`, `list`, `delete`. An `AgentHandle` has `run`, `submit`, `steer`, `stream`, `getRun`, `history`, `events`, `eventStream`, `answerInput`, `abort`, `fork`, `compact`, `resetContext`, `schedules`, `runWorkflow` |
+| `client.agents` | `upsert(key, config, { createOnly? })` (`createOnly`: fail with `412 agent_exists` if the key is taken), `get`, `list`, `delete`. An `AgentHandle` has `run`, `submit`, `steer`, `stream`, `getRun`, `history`, `events`, `eventStream`, `answerInput`, `abort`, `fork`, `compact`, `resetContext`, `schedules`, `runWorkflow`, `getWorkflow` |
 | `client.runs.create` | one stateless run (`POST /v2/runs`) |
 | `client.decisions.decide` | a choice with confidence and scores (`POST /v2/decisions`) |
 | `client.models.list` | the models the account can use (`{ includeUnavailable: true }` for all) |
 | `client.tokens` | API keys: `create`, `list`, `delete` |
-| `client.webhooks` | `create`, `list`, `delete`, and `verify` (also exported as `verifyWebhook`) |
+| `client.webhooks` | `create`, `list`, `update` (`url`, `events`, `enabled: false` to pause), `delete`, `test` (one signed `webhook.test` event), and `verify` (also exported as `verifyWebhook`) |
 | also | `definitions`, `skills`, `repos`, `providers`, `billing`, `channels`, `media`, `images`, `me()` |
 
 Errors are `CamelRunError` with the API's `code` and the HTTP `status`.

@@ -8,7 +8,7 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
-import { startLocalCamelfsHarness } from "./helpers/local-camelfs.ts";
+import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const ADMIN_SECRET = "test-cf-camelfs-admin";
@@ -132,11 +132,12 @@ describe("camelRun v2 read-only workspaces (SDK <-> workerd <-> CamelfsLineageDO
     await waitForHealth(`${workerUrl}/healthz`);
   });
 
-  after(async () => {
-    await worker?.dispose().catch(() => {});
-    await containers?.close();
-    rmSync(tempDir, { recursive: true, force: true });
-  });
+  // Every step runs, each bounded, even when one fails or stalls (helpers/local-camelfs.ts).
+  after(() => teardownAll([
+    ["dispose the Worker", () => worker?.dispose()],
+    ["stop the camelfs daemons", () => containers?.close()],
+    ["remove the temp dir", () => tempDir && rmSync(tempDir, { recursive: true, force: true, maxRetries: 3 })],
+  ]));
 
 
   async function setup(name: string) {

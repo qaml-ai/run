@@ -4,7 +4,8 @@ import { createServer } from "node:http";
 import { registerHooks } from "node:module";
 import { after, describe, it } from "node:test";
 import type { CodemodeRemote } from "@earendil-works/pi-codemode/portable";
-import type { WebhookDeliveryResult } from "../worker/src/tenant-do.ts";
+import { verifyWebhook } from "../sdk/src/index.ts";
+import type { WebhookDeliveryResult, WebhookPatch, WebhookTargetRecord } from "../worker/src/tenant-do.ts";
 import type { AuthContext, Env, PendingInputView, QueueMessagePayload, RunRecord } from "../worker/src/types.ts";
 
 const hooks = registerHooks({
@@ -56,6 +57,8 @@ const {
   parseWebhookEvents,
   processEventsQueueBatch,
   storedWebhookEvents,
+  sendWebhookTest,
+  updateWebhookRecord,
   WEBHOOK_SUCCESS_RECORD_MS,
   WebhookRetryableError,
   webhookSubscribes,
@@ -1198,6 +1201,61 @@ describe("B7: workflow nested cached step replay and wf.agent() reentrant deadlo
     assert.equal(run2.cachedSteps, 2);
   });
 
+  it("wf.sleep waits the time it reports, up to WF_SLEEP_MAX_MS per call, and says when it shortened a request", async () => {
+    const { WF_SLEEP_MAX_MS } = await import("../worker/src/workflows.ts");
+    const cache = new Map<string, unknown>();
+    const callbacks = {
+      getCachedStep: (scope: string, key: string) => cache.get(`${scope}:${key}`),
+      putCachedStep: (scope: string, key: string, val: unknown) => {
+        cache.set(`${scope}:${key}`, val);
+      },
+      runAgentStep: async () => ({ text: "unused" }),
+      runBashStep: async () => ({ out: "unused" }),
+      runCommitStep: async () => ({ commit: "c1" }),
+      runToolStep: async () => ({}),
+    };
+    const code = `
+      const t0 = Date.now();
+      const short = await wf.sleep(2500);
+      const t1 = Date.now();
+      const long = await wf.sleep(${WF_SLEEP_MAX_MS + 5_000});
+      const t2 = Date.now();
+      const none = await wf.sleep(-3);
+      return { short, long, none, shortElapsed: t1 - t0, longElapsed: t2 - t1 };
+    `;
+    const run = await executeAgentWorkflow("wf_sleep_1", "wf:sleep-reported", code, callbacks, {
+      remote: makeInProcessCodemodeRemote,
+    });
+    assert.equal(run.status, "completed", run.error?.message);
+    const r = run.result as {
+      short: { sleptMs: number; requestedMs?: number };
+      long: { sleptMs: number; requestedMs?: number };
+      none: { sleptMs: number; requestedMs?: number };
+      shortElapsed: number;
+      longElapsed: number;
+    };
+    // Before: the wait was capped at 2 s while the result reported the full request.
+    assert.ok(r.short.sleptMs >= 2500, `sleptMs ${r.short.sleptMs}`);
+    assert.ok(r.shortElapsed >= 2500, `the script waited ${r.shortElapsed} ms`);
+    assert.ok(r.short.sleptMs <= r.shortElapsed, "reported no more than the script saw");
+    assert.equal(r.short.requestedMs, undefined);
+    assert.ok(r.long.sleptMs >= WF_SLEEP_MAX_MS && r.long.sleptMs < WF_SLEEP_MAX_MS + 5_000, `sleptMs ${r.long.sleptMs}`);
+    assert.ok(r.longElapsed >= WF_SLEEP_MAX_MS);
+    assert.equal(r.long.requestedMs, WF_SLEEP_MAX_MS + 5_000);
+    assert.equal(r.none.requestedMs, undefined);
+    assert.ok(r.none.sleptMs < 50);
+
+    // A replay returns the cached results without waiting again.
+    const started = Date.now();
+    const replay = await executeAgentWorkflow("wf_sleep_2", "wf:sleep-reported", code, callbacks, {
+      remote: makeInProcessCodemodeRemote,
+    });
+    assert.equal(replay.status, "completed", replay.error?.message);
+    assert.equal(replay.cachedSteps, 3);
+    assert.deepEqual((replay.result as typeof r).long, r.long);
+    assert.ok(Date.now() - started < 2_000, "a replayed sleep does not wait");
+  });
+
   it("R7: replays parallel wf.step() and sibling branches without repeating completed side effects", async () => {
     const cache = new Map<string, unknown>();
     let slowCalls = 0;
@@ -1322,13 +1380,23 @@ describe("B7: workflow nested cached step replay and wf.agent() reentrant deadlo
 
 describe("B8: HTTP 429 webhook retries, Slack v0:ts:body signatures, and async channel replies", () => {
   async function webhookFixture() {
-    const sealedSecret = await sealSecret("test-hook", VAULT_SECRET);
-    const targets: { id: string; url: string; events: unknown; sealedSecret: string }[] = [
-      { id: "wh_1", url: "https://hooks.example.com/events", events: ["*"], sealedSecret },
+    const secret = crypto.randomUUID();
+    const sealedSecret = await sealSecret(secret, VAULT_SECRET);
+    const targets: Array<Omit<WebhookTargetRecord, "events"> & { events: unknown; enabled?: boolean }> = [
+      { id: "wh_1", url: "https://hooks.example.com/events", events: ["*"], enabled: true, sealedSecret },
     ];
     const batches: WebhookDeliveryResult[][] = [];
+    const updates: Array<{ id: string; patch: WebhookPatch }> = [];
     const tenant = {
-      async listEnabledWebhookTargets() { return targets; },
+      async listEnabledWebhookTargets() { return targets.filter(hook => hook.enabled !== false); },
+      async getWebhookTarget(id: string) { return targets.find(hook => hook.id === id) ?? null; },
+      async updateWebhook(id: string, patch: WebhookPatch) {
+        updates.push({ id, patch });
+        const hook = targets.find(hook => hook.id === id);
+        if (!hook) return null;
+        Object.assign(hook, patch);
+        return { id, url: hook.url, enabled: hook.enabled, events: hook.events, createdAt: 1 };
+      },
       async recordWebhookDeliveries(results: WebhookDeliveryResult[]) { batches.push(results); },
     };
     const item: Extract<QueueMessagePayload, { kind: "webhook" }> = {
@@ -1336,9 +1404,9 @@ describe("B8: HTTP 429 webhook retries, Slack v0:ts:body signatures, and async c
       createdAt: Date.now(), payload: { ok: true },
     };
     const env = {
-      VAULT_SECRET, TENANT_DO: mockDoNamespace(new Map([[item.tenantId, tenant]])),
+      VAULT_SECRET, CAMELFS_BACKEND: "cloudflare", TENANT_DO: mockDoNamespace(new Map([[item.tenantId, tenant]])),
     } as unknown as Env;
-    return { env, item, tenant, targets, batches };
+    return { env, item, tenant, targets, batches, updates, secret };
   }
 
   it("delivers matching webhooks when an old TenantDO returns malformed events", async t => {
@@ -1422,6 +1490,9 @@ describe("B8: HTTP 429 webhook retries, Slack v0:ts:body signatures, and async c
     assert.equal(webhookSubscribes([7, "usage.tool_recorded"], "usage.tool_recorded"), true);
   });
 
+  const apiError = (status: number, code: string) => (err: unknown) =>
+    err instanceof ApiError && err.status === status && err.code === code;
+
   it("parseRetryAfterMs parses seconds and HTTP-dates with clamping", () => {
     assert.equal(parseRetryAfterMs("12"), 12_000);
     assert.equal(parseRetryAfterMs("0"), 1_000);
@@ -1486,7 +1557,7 @@ describe("B8: HTTP 429 webhook retries, Slack v0:ts:body signatures, and async c
     } as unknown as MessageBatch<QueueMessagePayload>, env);
     assert.equal(ack.mock.callCount(), 1);
     assert.equal(retry.mock.callCount(), 0);
-    const delivery = { webhookId: "wh_1", eventId: webhookItem.eventId, eventType: webhookItem.eventType };
+    const delivery = { webhookId: "wh_1", url: "https://hooks.example.com/events", eventId: webhookItem.eventId, eventType: webhookItem.eventType };
     assert.deepEqual(batches.map(batch => batch.map(({ at, durationMs, ...result }) => {
       assert.ok(at >= webhookItem.createdAt && at <= Date.now());
       assert.ok(Number.isInteger(durationMs) && durationMs >= 0);
@@ -1571,7 +1642,7 @@ describe("B8: HTTP 429 webhook retries, Slack v0:ts:body signatures, and async c
 
   it("records a working webhook's success at most once a minute, and every failure", async (t) => {
     const { env, item, targets, batches } = await webhookFixture();
-    const hook = targets[0] as (typeof targets)[number] & { lastDeliveryAt?: number | null; lastSuccessAt?: number | null };
+    const hook = targets[0]!;
     let status = 200;
     t.mock.method(globalThis, "fetch", async () => new Response(null, { status }));
 
@@ -1607,6 +1678,183 @@ describe("B8: HTTP 429 webhook retries, Slack v0:ts:body signatures, and async c
     await assert.rejects(() => deliverWebhookMessage(env, item), /Malformed sealed secret/);
     assert.equal(send.mock.callCount(), 0);
     assert.deepEqual(batches, []);
+  });
+
+  it("acknowledges the queue retry and finishes the outbox retry after a failing hook is paused", async (t) => {
+    const { env, item, batches } = await webhookFixture();
+    const send = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 500 }));
+    const ack = t.mock.fn();
+    const retry = t.mock.fn();
+    const consume = (attempts: number) => processEventsQueueBatch({
+      messages: [{ body: item, attempts, ack, retry }],
+    } as unknown as MessageBatch<QueueMessagePayload>, env);
+    await consume(1);
+    assert.equal(ack.mock.callCount(), 0);
+    assert.equal(retry.mock.callCount(), 1);
+    const outbox = { ...item, eventId: "evt_outbox" };
+    await assert.rejects(deliverWebhookMessage(env, outbox, true, 1),
+      err => err instanceof WebhookRetryableError && err.status === 500);
+    assert.equal(send.mock.callCount(), 2);
+    await updateWebhookRecord(env, item.tenantId, "wh_1", { enabled: false });
+    await consume(2);
+    await deliverWebhookMessage(env, outbox, true, 2);
+    assert.equal(ack.mock.callCount(), 1);
+    assert.equal(retry.mock.callCount(), 1);
+    assert.equal(send.mock.callCount(), 2);
+    assert.deepEqual(batches.flat().map(result => [result.eventId, result.attempt, result.status]), [
+      [item.eventId, 1, 500], [outbox.eventId, 1, 500],
+    ]);
+  });
+
+  it("signs a fresh test event and records every success despite pause, filters and recent delivery", async (t) => {
+    const { env, item, targets, secret, batches } = await webhookFixture();
+    const hook = targets[0]!;
+    hook.enabled = false;
+    hook.events = ["run.completed"];
+    hook.lastSuccessAt = hook.lastDeliveryAt = Date.now() - 5_000;
+    const send = t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 200 }));
+    const ids = new Set<string>();
+    for (let i = 0; i < 2; i++) {
+      const start = Date.now();
+      const result = await sendWebhookTest(env, item.tenantId, hook.id);
+      assert.equal(send.mock.callCount(), i + 1);
+      const [url, init] = send.mock.calls[i]!.arguments;
+      assert.equal(String(url), hook.url);
+      assert.equal(init?.method, "POST");
+      const headers = new Headers(init?.headers);
+      assert.equal(headers.get("X-CamelRun-Delivery"), result.eventId);
+      assert.equal(headers.get("X-CamelRun-Event"), "webhook.test");
+      const payload = init?.body;
+      assert.ok(typeof payload === "string");
+      const envelope = await verifyWebhook({ payload, signature: headers.get("X-CamelRun-Signature"), secret });
+      assert.deepEqual(envelope, {
+        id: result.eventId, type: "webhook.test", tenantId: item.tenantId,
+        createdAt: envelope.createdAt, data: { webhookId: hook.id },
+      });
+      assert.ok(Number.isSafeInteger(envelope.createdAt) && envelope.createdAt >= start && envelope.createdAt <= result.at);
+      assert.match(result.eventId, /^evt_.+/);
+      ids.add(result.eventId);
+      assert.deepEqual(result, {
+        at: result.at, eventId: result.eventId, eventType: "webhook.test", ok: true,
+        status: 200, error: null, attempt: 1, durationMs: result.durationMs,
+      });
+      assert.ok(Number.isSafeInteger(result.at) && result.at <= Date.now());
+      assert.ok(Number.isSafeInteger(result.durationMs) && result.durationMs >= 0);
+      assert.deepEqual(batches[i], [{ ...result, webhookId: hook.id, url: hook.url }]);
+    }
+    assert.equal(ids.size, 2);
+    assert.equal(batches.length, 2);
+  });
+
+  it("returns redirects, HTTP 500 and HTTP 429 from a single test request", async (t) => {
+    const { env, item, targets, batches } = await webhookFixture();
+    const hook = targets[0]!;
+    const send = t.mock.method(globalThis, "fetch");
+    for (const [status, error] of [[302, "redirect"], [500, "http_500"], [429, "http_429"]] as const) {
+      send.mock.mockImplementation(async () => new Response(null, { status, headers: { Location: "/elsewhere" } }));
+      send.mock.resetCalls();
+      const result = await sendWebhookTest(env, item.tenantId, hook.id);
+      assert.equal(send.mock.callCount(), 1);
+      assert.equal(send.mock.calls[0]!.arguments[1]?.redirect, "manual");
+      assert.deepEqual([result.ok, result.status, result.error, result.attempt], [false, status, error, 1]);
+      assert.deepEqual(batches.at(-1), [{ ...result, webhookId: hook.id, url: hook.url }]);
+    }
+  });
+
+  it("records a refused stored test URL without fetching it", async (t) => {
+    const { env, item, targets, batches } = await webhookFixture();
+    const hook = targets[0]!;
+    hook.url = "http://127.0.0.1/x";
+    const send = t.mock.method(globalThis, "fetch", async () => new Response());
+    const result = await sendWebhookTest(env, item.tenantId, hook.id);
+    assert.equal(send.mock.callCount(), 0);
+    assert.deepEqual([result.ok, result.status, result.error, result.attempt], [false, null, "invalid_webhook_url", 1]);
+    assert.deepEqual(batches, [[{ ...result, webhookId: hook.id, url: hook.url }]]);
+  });
+
+  it("returns and records a test delivery timeout", async (t) => {
+    const { env, item, targets, batches } = await webhookFixture();
+    const hook = targets[0]!;
+    t.mock.method(AbortSignal, "timeout", (ms: number) => {
+      assert.equal(ms, 10_000);
+      return AbortSignal.abort(new DOMException("deadline", "TimeoutError"));
+    });
+    const send = t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+      init.signal!.throwIfAborted();
+      return new Response();
+    });
+    const result = await sendWebhookTest(env, item.tenantId, hook.id);
+    assert.equal(send.mock.callCount(), 1);
+    assert.deepEqual([result.ok, result.status, result.error, result.attempt], [false, null, "timeout", 1]);
+    assert.deepEqual(batches, [[{ ...result, webhookId: hook.id, url: hook.url }]]);
+  });
+
+  it("returns the test result and warns when recording fails or the recording RPC is unavailable", async (t) => {
+    const { env, item, tenant } = await webhookFixture();
+    const warn = t.mock.method(console, "warn", () => {});
+    t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 204 }));
+    const record = t.mock.method(tenant, "recordWebhookDeliveries");
+    for (const message of ["storage unavailable", 'RPC receiver does not implement the method "recordWebhookDeliveries"']) {
+      record.mock.mockImplementation(async () => { throw new Error(message); });
+      const result = await sendWebhookTest(env, item.tenantId, "wh_1");
+      assert.deepEqual([result.ok, result.status, result.error], [true, 204, null]);
+    }
+    assert.deepEqual(warn.mock.calls.map(call => call.arguments[0]?.message),
+      ["Webhook delivery record failed", "Webhook delivery record failed"]);
+  });
+
+  it("reports an unknown test target or unavailable lookup without sending", async (t) => {
+    const { env, item, tenant } = await webhookFixture();
+    const send = t.mock.method(globalThis, "fetch", async () => new Response());
+    await assert.rejects(sendWebhookTest(env, item.tenantId, "missing"), apiError(404, "not_found"));
+    t.mock.method(tenant, "getWebhookTarget", async () => {
+      throw new Error('RPC receiver does not implement the method "getWebhookTarget"');
+    });
+    await assert.rejects(sendWebhookTest(env, item.tenantId, "wh_1"), apiError(503, "webhook_test_unavailable"));
+    assert.equal(send.mock.callCount(), 0);
+  });
+
+  it("rejects invalid webhook patches before calling the tenant", async () => {
+    const { env, item, updates } = await webhookFixture();
+    for (const body of [
+      null, [], "patch", {}, { foo: 1 }, { secret: "x" }, { enabled: true, secret: "x" },
+      { events: "run.completed" }, { events: [""] }, { events: ["  "] }, { events: [1] },
+      { enabled: "false" }, { enabled: null },
+    ]) {
+      await assert.rejects(updateWebhookRecord(env, item.tenantId, "wh_1", body), apiError(400, "invalid_request"));
+    }
+    for (const url of ["http://127.0.0.1/x", 5]) {
+      await assert.rejects(updateWebhookRecord(env, item.tenantId, "wh_1", { url }), apiError(400, "invalid_webhook_url"));
+    }
+    assert.equal(updates.length, 0);
+  });
+
+  it("passes only supplied webhook fields, events kept as sent, null or [] as every event, and false", async () => {
+    const { env, item, updates } = await webhookFixture();
+    const id = "wh_1";
+    const url = "https://hooks.example.com/new";
+    await updateWebhookRecord(env, item.tenantId, id, { url });
+    const updated = await updateWebhookRecord(env, item.tenantId, id, { events: [" run.completed "], enabled: false });
+    await updateWebhookRecord(env, item.tenantId, id, { events: null });
+    await updateWebhookRecord(env, item.tenantId, id, { events: [] });
+    assert.deepEqual(updates, [
+      { id, patch: { url } }, { id, patch: { events: [" run.completed "], enabled: false } },
+      { id, patch: { events: ["*"] } }, { id, patch: { events: ["*"] } },
+    ]);
+    assert.deepEqual(updated, { id, url, events: [" run.completed "], enabled: false, createdAt: 1 });
+  });
+
+  it("maps a missing webhook or update RPC and preserves other update errors", async (t) => {
+    const { env, item, tenant } = await webhookFixture();
+    const update = (id: string) => updateWebhookRecord(env, item.tenantId, id, { enabled: true });
+    await assert.rejects(update("missing"), apiError(404, "not_found"));
+    const rpc = t.mock.method(tenant, "updateWebhook", async () => {
+      throw new Error('RPC receiver does not implement the method "updateWebhook"');
+    });
+    await assert.rejects(update("wh_1"), apiError(503, "webhook_update_unavailable"));
+    const other = new Error("storage unavailable");
+    rpc.mock.mockImplementation(async () => { throw other; });
+    await assert.rejects(update("wh_1"), err => err === other);
   });
 
   it("enforces Slack v0:<timestamp>:<rawBody> signing with 300s freshness and wires async wait:false replies", async () => {

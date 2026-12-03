@@ -42,7 +42,7 @@ test("channel storage migrates old rows, isolates atomic delivery claims and pro
   await send("seed", "tenant-a", { id: first });
   await send("init", "tenant-a");
   assert.deepEqual(await send("list", "tenant-a"), [{
-    id: first, kind: "http", name: "legacy", definition: null, outboundUrl: null, createdAt: 1,
+    id: first, kind: "http", name: "legacy", definition: null, outboundUrl: null, hasSecret: false, createdAt: 1,
   }]);
   const settings = {
     signatureType: "hmac-sha256", signatureHeader: "x-trucam-signature", signatureEncoding: "base64",

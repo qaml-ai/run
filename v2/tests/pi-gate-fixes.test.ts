@@ -261,9 +261,46 @@ test("pi gate fixes", { timeout: 240_000 }, async (t) => {
     const first = (await gate<GateState>(agentId, "gateState", paused.body.id)).inputs[0]!;
     await eventually(async () => (await wakeAt(agentId)) !== undefined, "pi never parked on the gate");
     assert.equal(await wakeAt(agentId), first.expires_at);
+    // `message` is a decline's reason: with an approval it is refused, and the input stays pending.
+    const approveWithReason = await v2<{ error?: { code?: string } }>("POST", `/v2/agents/${agentId}/inputs/${input.id}`, { approved: true, message: "fine", wait: false });
+    assert.equal(approveWithReason.status, 400, JSON.stringify(approveWithReason.body));
+    const tooLong = await v2("POST", `/v2/agents/${agentId}/inputs/${input.id}`, { approved: false, message: "x".repeat(4_001), wait: false });
+    assert.equal(tooLong.status, 400);
+    const notString = await v2("POST", `/v2/agents/${agentId}/inputs/${input.id}`, { approved: false, message: 42, wait: false });
+    assert.equal(notString.status, 400);
+    assert.equal((await gate<GateState>(agentId, "gateState", paused.body.id)).inputs[0]!.status, "pending");
     const denied = await v2<Run>("POST", `/v2/agents/${agentId}/inputs/${input.id}`, { approved: false, message: "not on a Friday", wait: true });
     assert.equal(denied.body.status, "completed", JSON.stringify(denied.body));
     assert.match(denied.body.text, /denied by human: not on a Friday/);
+  });
+
+  await t.test("the SDK's answerInput sends a decline's message to the model for approvals, questions and client tools", async () => {
+    const sdkAgent = async (key: string, config: Record<string, unknown>) => {
+      const created = await v2("PUT", `/v2/agents/${key}`, { model: "mock/default", ...config });
+      assert.ok(created.status < 300, JSON.stringify(created.body));
+      return camel.agents.get(key);
+    };
+    const gated = await sdkAgent("sdk-deny-approval", { builtins: ["web_fetch"], approvalRequired: ["web_fetch"] });
+    const approval = await gated.run('Fetch [CALL:web_fetch {"url":"https://example.com"}]');
+    assert.equal(approval.status, "input_required", JSON.stringify(approval));
+    const deniedApproval = await gated.answerInput(approval.inputs[0]!.id, { approved: false, message: "needs a ticket first" });
+    assert.equal(deniedApproval.status, "completed", JSON.stringify(deniedApproval));
+    assert.match(deniedApproval.text ?? "", /Tool 'web_fetch' was denied by human: needs a ticket first/);
+
+    const asker = await sdkAgent("sdk-deny-question", { builtins: ["human"] });
+    const question = await asker.run('Choose [CALL:ask_human {"question":"A or B?"}]');
+    assert.equal(question.status, "input_required", JSON.stringify(question));
+    await assert.rejects(asker.answerInput(question.inputs[0]!.id, { answer: "A", message: "why not" }), /400|decline/i);
+    const declinedQuestion = await asker.answerInput(question.inputs[0]!.id, { approved: false, message: "I don't choose for others" });
+    assert.equal(declinedQuestion.status, "completed", JSON.stringify(declinedQuestion));
+    assert.match(declinedQuestion.text ?? "", /The user declined to answer: I don't choose for others/);
+
+    const client = await sdkAgent("sdk-deny-client", { builtins: [], tools: [clientTool] });
+    const parked = await client.run('Check [CALL:lookup {"id":"9"}]');
+    assert.equal(parked.status, "input_required", JSON.stringify(parked));
+    const declinedClient = await client.answerInput(parked.inputs[0]!.id, { approved: false, message: "order lookups are offline" });
+    assert.equal(declinedClient.status, "completed", JSON.stringify(declinedClient));
+    assert.match(declinedClient.text ?? "", /Client tool 'lookup' was declined by the client: order lookups are offline/);
   });
 
   await t.test("the crash-loop breaker trips after 3 strikes, fails the run, and resets on success", async () => {

@@ -51,6 +51,10 @@ export interface AccountSettings {
   effectiveDefaultModel: string;
   defaultModelAvailable?: boolean;
   defaultModelUnavailableReason?: string;
+  /** Get started skipped or finished on the account, `null` when neither. Absent on an older server. */
+  setup?: "skipped" | "done" | null;
+  /** First run started with an API key or agent token (ms); `null`: none since it was recorded. Absent on an older server. */
+  firstApiKeyRunAt?: number | null;
 }
 
 export interface TenantInfo {
@@ -240,10 +244,24 @@ export interface SandboxEnvStatus {
   updatedAt?: number;
   snapshotBytes?: number;
   buildMs?: number;
+  /** Where the build's time went, per stage (`single`, or `system` then `tenant`), in ms. */
+  buildPhases?: Array<{
+    stage: "single" | "system" | "tenant";
+    queueMs: number;
+    containerStartMs?: number;
+    installMs?: number;
+    statusWaitMs?: number;
+    snapshotMs?: number;
+    totalMs?: number;
+  }>;
 }
 /** `readOnly`: nothing the agent runs can change /workspace. `readOnlyPaths`: only those subtrees are read-only. */
 export interface WorkspaceAccess { readOnly?: boolean; readOnlyPaths?: string[]; }
 export type UpsertAgentInput = AgentConfig;
+export interface UpsertOptions {
+  /** Fail with HTTP 412 if the agent key (`agent_exists`) or definition slug (`definition_exists`) already exists. */
+  createOnly?: boolean;
+}
 export type DefinitionConfig = Omit<AgentConfig, "tools" | "definition" | "toolIdentity"> & { name?: string; tools?: ToolDefinition[]; };
 export interface AgentDefinition extends DefinitionConfig { slug: string; createdAt?: number; updatedAt?: number; }
 
@@ -438,6 +456,9 @@ export interface RunUsage {
   browserCalls?: number;
   browserMs?: number;
   browserUsd?: number;
+  /** ms the run's commands waited for the sandbox environment's build, and for VMs to boot (not billed as VM time). */
+  environmentWaitMs?: number;
+  vmBootMs?: number;
   byok?: boolean;
 }
 
@@ -449,6 +470,23 @@ export interface OutputGrade {
   retries: number;
   maxRetries: number;
   errors: string[];
+}
+
+/** The body of `AgentHandle.answerInput` (`POST /v2/agents/:idOrKey/inputs/:inputId`). */
+export interface AnswerInputPayload {
+  /** Approve (`true`) or decline (`false`). Required for approval inputs; defaults to `true` for questions. */
+  approved?: boolean;
+  /** The answer to a question, form or client tool input. */
+  answer?: unknown;
+  /**
+   * The reason for a decline, at most 4000 characters. Only with `approved: false` (anything else is a 400); the
+   * agent's model reads it with the denial.
+   */
+  message?: string;
+  /** Wait for the resumed run to settle (default `true`). */
+  wait?: boolean;
+  /** The run's actor, when the run has one (a tenant key only). */
+  actor?: string;
 }
 
 export interface RunRecord<TOutput = unknown> {
@@ -579,10 +617,25 @@ export interface WebhookEndpoint {
   lastSuccessAt?: number | null;
   consecutiveFailures?: number;
 }
+export interface WebhookUpdateInput {
+  url?: string;
+  events?: string[];
+  enabled?: boolean;
+}
+export interface WebhookTestResult {
+  delivery: WebhookDelivery;
+}
 
 export interface ScheduleCreateInput { prompt: string; cron?: string; cronExpr?: string; timeZone?: string; intervalSeconds?: number; enabled?: boolean; }
 export interface AgentSchedule { id: string; prompt: string; cron?: string | null; cronExpr?: string | null; timeZone?: string; intervalSeconds?: number | null; nextDueAt?: number | null; nextRunAt?: number | null; enabled?: boolean; }
-export interface WorkflowRunResult<TResult = unknown> { id?: string; status?: string; result?: TResult; output?: TResult; [key: string]: unknown; }
+export interface WorkflowRunResult<TResult = unknown> {
+  workflowId?: string; scope?: string; status?: "running" | "completed" | "failed" | (string & {});
+  result?: TResult; output?: TResult; logs?: string[]; stepsExecuted?: number; cachedSteps?: number;
+  error?: { code: string; message: string } | null; startedAt?: number; endedAt?: number | null;
+  /** @deprecated never set by the runtime; read `workflowId`. */
+  id?: string;
+  [key: string]: unknown;
+}
 
 export interface TranscribeInput {
   audioBase64?: string;

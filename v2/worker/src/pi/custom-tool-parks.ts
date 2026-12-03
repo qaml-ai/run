@@ -201,7 +201,7 @@ export interface ClientToolInputs {
   /** Reads `HumanInputSignal.key(inputId)` (kept out of this module to avoid an import cycle with extensions.ts). */
   readAnswer(
     inputId: string,
-  ): Promise<{ kind: "value"; value: { approved?: boolean; answer?: unknown } } | { kind: "expired" } | undefined>;
+  ): Promise<{ kind: "value"; value: { approved?: boolean; answer?: unknown; message?: string } } | { kind: "expired" } | undefined>;
   /** `HumanInputSignal.key(inputId)`. */
   signalKey(inputId: string): SignalKey<unknown>;
 }
@@ -265,7 +265,10 @@ export async function executeClientTool(opts: {
     };
   }
   if (sig.value.approved === false) {
-    return { isError: true, output: [{ type: "text", text: `Client tool '${name}' was declined by the client.` }] };
+    // The decline's reason (`message`), when the client gave one, goes to the model with it.
+    const reason = typeof sig.value.message === "string" ? sig.value.message.trim() : "";
+    const text = reason ? `Client tool '${name}' was declined by the client: ${reason}` : `Client tool '${name}' was declined by the client.`;
+    return { isError: true, output: [{ type: "text", text }] };
   }
   const answer = sig.value.answer;
   const isError = Boolean(answer && typeof answer === "object" && (answer as { is_error?: unknown }).is_error === true);

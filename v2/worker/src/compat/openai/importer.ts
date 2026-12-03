@@ -728,13 +728,16 @@ export async function importFromOpenAI(ctx: Ctx, body: Json): Promise<Json> {
         name: v.name ?? null,
         needs_reentry: true,
         next_step:
-          "Create the vault in camelRun (POST /vaults) and re-enter each static_bearer and mcp_oauth credential (POST /vaults/{id}/credentials); " +
-          "camelRun refuses environment_variable credentials",
+          "Create the vault in camelRun (POST /vaults) and re-enter each static_bearer, mcp_oauth and environment_variable " +
+          "credential (POST /vaults/{id}/credentials; an environment_variable with the same secret_name and networking)",
         credentials: creds.map((cr) => ({
           id: cr.id ?? null,
           name: cr.name ?? null,
           type: (cr.auth as Json | undefined)?.type ?? null,
           mcp_server_url: (cr.auth as Json | undefined)?.mcp_server_url ?? null,
+          ...((cr.auth as Json | undefined)?.type === "environment_variable"
+            ? { secret_name: (cr.auth as Json).secret_name ?? null, networking: (cr.auth as Json).networking ?? null }
+            : {}),
         })),
       });
     }

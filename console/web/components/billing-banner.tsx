@@ -91,9 +91,9 @@ export function daysLeft(billing: Billing, amount: number, now = Date.now()): nu
 
 /**
  * Whether the account's own credit refills before it runs out, so it's never called low (the sidebar's "· low",
- * Billing's "Running low"). Nothing refills it yet: auto top-up answers here once `/v2/billing` reports it on.
+ * Billing's "Running low"): auto top-up is on and not held at the monthly cap.
  */
-export const refillsItself = (_billing: Billing) => false;
+export const refillsItself = (billing: Billing) => !!billing.autoTopUp?.enabled && !billing.autoTopUp.capReached;
 
 type CreditState = "ok" | "low" | "empty";
 /**
@@ -169,6 +169,10 @@ export function CreditChip({ billing }: { billing?: Billing }) {
     </Link>
   );
 }
+
+/** Whether `BalanceAlert` has something to say (out of credit, or starter credit nearly gone). */
+export const balanceNoticeShows = (billing: Billing) =>
+  onStarterCredit(billing) ? creditState(billing) === "low" : creditState(billing) === "empty";
 
 /**
  * The one balance notice, at the top of the page's column (where the v1-migration notice sits too) when credit has run
