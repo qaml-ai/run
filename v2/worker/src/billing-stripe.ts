@@ -1,5 +1,5 @@
 import { authenticateRequest, assertTenantScope, parseRequestCredentials } from "./auth.ts";
-import { billingError, type BillingActor } from "./billing-controls.ts";
+import { billingError, billingPatch, type BillingActor } from "./billing-controls.ts";
 import { isMissingRpcMethod } from "./tenant-rpc.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME, getTenantStub } from "./tenant-do.ts";
 import { ApiError, type AuthContext, type Env } from "./types.ts";
@@ -18,10 +18,17 @@ async function actorFor(env: Env, request: Request, auth: AuthContext): Promise<
   return { kind: issuedByConsole ? "console" : "api_key", tokenHash };
 }
 
-export async function patchBilling(env: Env, request: Request) {
+export async function patchBilling(env: Env, request: Request, raw: string) {
+  // Authenticate first (401/403 before any 400), then validate before any RPC.
   const auth = await authenticateRequest(env, request);
   assertTenantScope(auth, "billing:write", { disallowOAuth: true });
-  const body = await request.json().catch(() => null);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new ApiError(400, "invalid_request", "Expected a JSON object.");
+  }
+  const body = billingPatch(parsed);
   const tenant = getTenantStub(env, auth.tenantId);
   const { monthlyCapControl } = await tenant.getBillingControls().catch(error => {
     if (isMissingRpcMethod(error, "getBillingControls")) throw billingError("billing_settings_unavailable");

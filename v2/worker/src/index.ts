@@ -748,7 +748,10 @@ app.get("/v2/billing", async (c) => {
   }, true));
 });
 
-app.patch("/v2/billing", c => patchBilling(c.env, c.req.raw));
+app.patch("/v2/billing", async c => {
+  const raw = await readBoundedRequestText(c.req.raw, 16 * 1024);
+  return patchBilling(c.env, c.req.raw, raw);
+});
 app.post("/v2/billing/checkout", async (c) => c.json(await createStripeCheckout(c.env, c.req.raw)));
 app.post("/v2/billing/stripe/webhook", async (c) => c.json(await handleStripeWebhook(c.env, c.req.raw)));
 

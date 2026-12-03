@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { DurableObject } from "cloudflare:workers";
 import app, { TenantDO as BaseTenantDO } from "../../worker/src/index.ts";
+import { readBillingView } from "../../worker/src/billing-activity.ts";
 import { latestCapChangeSql } from "../../worker/src/billing-controls.ts";
 import { openSecret, sha256Hex, vaultSecret } from "../../worker/src/crypto.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME } from "../../worker/src/tenant-do.ts";
@@ -84,13 +85,14 @@ function error(reply: Reply, status: number, code: string, message?: string) {
 function fixture(env: FixtureEnv, ctx: ExecutionContext) {
   const stub = (id: string) => env.TENANT_DO.getByName(id) as unknown as DurableObjectStub<TenantDO>;
   const mixed = (id: string, replacement: unknown) => withTenant(env, id, replacement);
-  const route = async (path: string, method: string, token: string, body?: unknown, bindings: Env = env): Promise<Reply> => {
+  const routeRaw = async (path: string, method: string, token: string, body?: string, bindings: Env = env): Promise<Reply> => {
     const response = await app.fetch(new Request("https://billing.test/v2/" + path, {
-      method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-      body: body === undefined ? undefined : JSON.stringify(body),
+      method, headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body,
     }), bindings, ctx);
     return { status: response.status, body: await response.json() };
   };
+  const route = (path: string, method: string, token: string, body?: unknown, bindings: Env = env) =>
+    routeRaw(path, method, token, JSON.stringify(body), bindings);
   const account = async (id: string = crypto.randomUUID()) => {
     const owner = stub("__console_session_key__:" + id);
     const sealed = await owner.ensureConsoleSessionKey(id, "cap fixture", {});
@@ -100,7 +102,7 @@ function fixture(env: FixtureEnv, ctx: ExecutionContext) {
     const mint = async (name: string, scopes = ["billing:write"]) => expect(await route("tokens", "POST", token, { name, scopes }), 201);
     return { id, stub: stub(id), token, sealed, get, patch, mint };
   };
-  return { env, ctx, stub, mixed, route, account };
+  return { env, ctx, stub, mixed, route, routeRaw, account };
 }
 
 type Fixture = ReturnType<typeof fixture>;
@@ -187,16 +189,16 @@ const cases = {
     await a.stub.addUsage("2026-11-30", 67.20);
     await a.stub.addUsage("2026-12-02", 47.83);
     const key = (await a.mint("funding")).token;
-    const preview = async (cap: number, message: string, blocksNow: boolean, blocksInDays: number, token: string) => {
+    const preview = async (cap: number, message: string, blocksNow: boolean, blocksInDays: number | null, token: string) => {
       const body = error(await a.patch({ monthlyCapUsd: cap, confirm: false }, token), 409, "confirmation_required",
         message + " Send confirm: true to apply it.");
       assert.deepEqual(body.effect, { message, monthlyCap: { fromUsd: 1000, toUsd: cap, direction: cap > 1000 ? "raise" : "lower",
-        roomUsd: Math.max(0, cap - 47.83), monthSpendUsd: 47.83, blocksNow, blocksInDays, trailingDailyUsd: 9.6,
+        roomUsd: Math.max(0, cap * 100 - 4783) / 100, monthSpendUsd: 47.83, blocksNow, blocksInDays, trailingDailyUsd: 9.6,
         resetsAt: "2027-01-01T00:00:00.000Z" } });
     };
-    await preview(2000, "A $2,000.00 monthly cap lets your agents spend $1,952.17 more this month.", false, 203.35, a.token);
-    await preview(20, "You've spent $47.83 this month, so a $20.00 monthly cap stops new runs now, until 00:00 UTC on 2027-01-01.", true, 0, key);
-    await preview(50, "At your recent rate of $9.60 a day, a $50.00 monthly cap is reached in about 5 hours. New runs then stop until 00:00 UTC on 2027-01-01.", false, 0.23, key);
+    await preview(2000, "A $2,000.00 monthly cap lets your agents spend $1,952.17 more this month.", false, null, a.token);
+    await preview(20, "You've spent $47.83 this month, so a $20.00 monthly cap stops new runs on included models now, until 00:00 UTC on 2027-01-01.", true, 0, key);
+    await preview(50, "At your recent rate of $9.60 a day, a $50.00 monthly cap is reached in about 5 hours. New runs on included models then stop until 00:00 UTC on 2027-01-01.", false, 0.23, key);
     assert.equal((await a.get()).monthlyCapUsd, 1000);
     assert.deepEqual(await a.stub.listOpsAudit(), []);
     // Spend can change after a preview. Reevaluate the same request against the latest usage.
@@ -204,6 +206,7 @@ const cases = {
     const atSpend = error(await a.patch({ monthlyCapUsd: 50 }, key), 409, "confirmation_required");
     assert.equal(atSpend.effect.monthlyCap.monthSpendUsd, 50);
     assert.equal(atSpend.effect.monthlyCap.blocksNow, true);
+    assert.equal(atSpend.effect.monthlyCap.blocksInDays, 0);
     expect(await a.patch({ monthlyCapUsd: 100 }, key), 200);
     expect(await a.patch({ monthlyCapUsd: 20, confirm: true }, key), 200);
     assert.equal((await a.get()).monthlyCapUsd, 20);
@@ -214,9 +217,16 @@ const cases = {
     const rounded = error(await edge.patch({ monthlyCapUsd: 10 }), 409, "confirmation_required");
     assert.equal(rounded.effect.monthlyCap.blocksInDays, 1); // 0.996 days rounds to one.
     expect(await edge.patch({ monthlyCapUsd: 11 }), 200);
-    const epsilon = await account();
-    await epsilon.stub.addUsage("2026-12-02", 9.995);
-    assert.equal(error(await epsilon.patch({ monthlyCapUsd: 10 }), 409, "confirmation_required").effect.monthlyCap.blocksNow, true);
+    const near = await account();
+    await near.stub.addUsage("2026-12-02", 9.995);
+    const almost = error(await near.patch({ monthlyCapUsd: 10 }), 409, "confirmation_required");
+    assert.equal(almost.effect.message, "A $10.00 monthly cap leaves less than a cent to spend this month, so new runs on included models stop almost at once, until 00:00 UTC on 2027-01-01.");
+    assert.equal(almost.effect.monthlyCap.blocksNow, false);
+    assert.equal(almost.effect.monthlyCap.roomUsd, 0.005);
+    assert.equal(almost.effect.monthlyCap.blocksInDays, null);
+    const cent = await account();
+    await cent.stub.addUsage("2026-12-02", 9.99);
+    expect(await cent.patch({ monthlyCapUsd: 10 }), 200);
   },
 
   async reset({ account }: Fixture) {
@@ -228,29 +238,46 @@ const cases = {
     expect(await a.patch({ monthlyCapUsd: 316 }), 200); // Crosses exactly at reset.
     const raise = error(await a.patch({ monthlyCapUsd: 317 }), 409, "confirmation_required");
     assert.equal(raise.effect.message, "A $317.00 monthly cap lets your agents spend $1.03 more this month.");
+    assert.equal(raise.effect.monthlyCap.blocksInDays, null);
+    expect(await a.patch({ monthlyCapUsd: 315, confirm: true }), 200);
+    const atReset = error(await a.patch({ monthlyCapUsd: 316 }), 409, "confirmation_required");
+    assert.equal(atReset.effect.monthlyCap.blocksInDays, null);
     await a.stub.addUsage("2026-12-01", 0.015625);
     await a.stub.updateTenantLimits({ monthlyCapUsd: 400 });
     const lower = error(await a.patch({ monthlyCapUsd: 316 }), 409, "confirmation_required");
     assert.equal(lower.effect.monthlyCap.blocksNow, false);
-    assert.match(lower.effect.message, /New runs then stop until 00:00 UTC on 2027-01-01/);
+    assert.equal(lower.effect.monthlyCap.blocksInDays, 0); // Positive time before reset, rounded to hundredths.
+    assert.match(lower.effect.message, /in less than an hour\. New runs on included models then stop until 00:00 UTC on 2027-01-01/);
   },
 
-  async validation({ account }: Fixture) {
+  async validation({ account, mixed, routeRaw }: Fixture) {
     const a = await account();
-    for (const value of [undefined, null, [], "100"]) error(await a.patch(value), 400, "invalid_request", "Expected a JSON object.");
-    error(await a.patch({ confirm: true }), 400, "invalid_request", "Send `monthlyCapUsd`.");
+    // Invalid input gets its own error with no tenant RPC beyond authenticating the key.
+    const offline = mixed(a.id, { verifyApiKey: (hash: string) => a.stub.verifyApiKey(hash) });
+    const invalid = (body: unknown) => a.patch(body, a.token, offline);
+    for (const value of [undefined, null, [], "100"]) error(await invalid(value), 400, "invalid_request", "Expected a JSON object.");
+    error(await routeRaw("billing", "PATCH", a.token, "{", offline), 400, "invalid_request", "Expected a JSON object.");
+    error(await invalid({ confirm: true }), 400, "invalid_request", "Send `monthlyCapUsd`.");
     for (const monthlyCapUsd of [0, 1.5, "100", null]) {
-      error(await a.patch({ monthlyCapUsd }), 400, "invalid_request", "`monthlyCapUsd` must be whole dollars from $1 to $10,000.");
+      error(await invalid({ monthlyCapUsd }), 400, "invalid_request", "`monthlyCapUsd` must be whole dollars from $1 to $10,000.");
     }
     for (const body of [{ extra: 1, monthlyCapUsd: 90 }, { autoTopUp: {} }]) {
-      error(await a.patch(body), 400, "invalid_request", "`PATCH /v2/billing` takes only `monthlyCapUsd` and `confirm`.");
+      error(await invalid(body), 400, "invalid_request", "`PATCH /v2/billing` takes only `monthlyCapUsd` and `confirm`.");
     }
-    error(await a.patch({ monthlyCapUsd: 100, confirm: 1 }), 400, "invalid_request", "`confirm` must be true or false.");
+    error(await invalid({ monthlyCapUsd: 100, confirm: 1 }), 400, "invalid_request", "`confirm` must be true or false.");
     for (const monthlyCapUsd of [10001, 10000000000000000]) {
-      error(await a.patch({ monthlyCapUsd }), 400, "cap_above_self_serve_max",
+      error(await invalid({ monthlyCapUsd }), 400, "cap_above_self_serve_max",
         "Monthly caps above $10,000 are set by camelRun support: email support@camelai.com.");
     }
+    const atLimit = JSON.stringify({ monthlyCapUsd: 1000 }).padEnd(16 * 1024);
+    expect(await routeRaw("billing", "PATCH", a.token, atLimit), 200);
+    error(await routeRaw("billing", "PATCH", a.token, atLimit + " ", offline), 413, "payload_too_large", "Request body exceeds 16384 bytes");
+    error(await invalid({ extra: "é".repeat(8192) }), 413, "payload_too_large");
     assert.deepEqual(await a.stub.listOpsAudit(), []);
+    await a.stub.updateTenantLimits({ monthlyCapUsd: 10001 });
+    const audit = await a.stub.listOpsAudit();
+    error(await a.patch({ monthlyCapUsd: 10001 }), 400, "cap_above_self_serve_max");
+    assert.deepEqual(await a.stub.listOpsAudit(), audit);
     await a.stub.updateTenantLimits({ monthlyCapUsd: 0 });
     const key = (await a.mint("funding")).token;
     expect(await a.patch({ monthlyCapUsd: 10000 }, key), 200);
@@ -348,6 +375,8 @@ const cases = {
     error(await a.patch({ monthlyCapUsd: 90 }, a.token, readOnly),
       503, "billing_settings_unavailable", unavailable);
 
+    await a.stub.addCredits({ refId: "grant:first", amountUsd: 1, kind: "grant" });
+    await a.stub.addCredits({ refId: "grant:second", amountUsd: 2, kind: "grant" });
     const before = await a.get();
     const outage = () => { throw new Error("fixture outage"); };
     const calls: string[] = [];
@@ -360,6 +389,12 @@ const cases = {
     await a.stub.failNextSql(latestCapChangeSql);
     assert.deepEqual(expect(await route("billing", "GET", a.token, undefined, observed), 200), page);
     assert.deepEqual(calls.filter(name => name.startsWith("getBilling")), ["getBillingPageWithControls"]);
+
+    const mainPage = await readBillingView(env, a.id, { limit: 1 });
+    calls.length = 0;
+    await a.stub.failNextSql("ORDER BY rowid DESC LIMIT");
+    assert.deepEqual(expect(await route("billing?limit=1", "GET", a.token, undefined, observed), 200), mainPage);
+    assert.deepEqual(calls.filter(name => name.startsWith("getBilling")), ["getBillingPageWithControls", "getBillingPage"]);
 
     for (const directory of [legacy, { isConsoleSessionToken: outage }]) {
       const bindings = mixed(CONSOLE_ACCOUNTS_DO_NAME, directory);
