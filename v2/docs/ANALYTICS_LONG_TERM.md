@@ -12,9 +12,10 @@ The same point Analytics Engine gets, with names instead of positions, one recor
 
 | Column | Analytics Engine | Type |
 | --- | --- | --- |
-| `schema_version` | (none) | int32, 1 |
+| `schema_version` | (none) | int32, 2 |
 | `ts` | `timestamp` | timestamp (the Worker's clock at the write) |
 | `event`, `tenant_id`, `agent_id`, `run_id`, `status`, `model`, `error_code`, `error_summary`, `definition_slug`, `billing_mode` | `blob1`..`blob10` | string |
+| `stripe_event_id`, `stripe_event_type`, `stripe_payment_intent_id`, `stripe_object_id` | `blob11`..`blob14` | string (Stripe webhooks) |
 | `duration_ms`, `input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`, `cost_usd`, `vm_ms`, `tool_call_count`, `files_changed_count`, `image_count`, `agent_ms` | `double1`..`double11` | float64 |
 | `extra` | `double12`..`double20` | list of float64 (run_report_flush: `[itemCount]`; vm_boot: the phase ms) |
 

@@ -162,6 +162,10 @@ export type CamelRunAnalyticsRecord = {
   error_summary: string;
   definition_slug: string;
   billing_mode: string;
+  stripe_event_id: string;
+  stripe_event_type: string;
+  stripe_payment_intent_id: string;
+  stripe_object_id: string;
   duration_ms: number;
   input_tokens: number;
   output_tokens: number;
@@ -177,7 +181,7 @@ export type CamelRunAnalyticsRecord = {
   extra: number[];
 };
 
-export const ANALYTICS_RECORD_SCHEMA_VERSION = 1;
+export const ANALYTICS_RECORD_SCHEMA_VERSION = 2;
 
 /** This isolate's long-term copy sends (`analyticsPipelineStats`); failures are also written to Analytics Engine. */
 const pipelineStats = { sent: 0, failed: 0, lastError: "" as string };
@@ -292,7 +296,8 @@ export function recordCamelRunAnalytics(target: AnalyticsTarget, input: CamelRun
 
 /** The Analytics Engine point as a named record (`CamelRunAnalyticsRecord`). */
 export function analyticsRecordOf(point: { blobs: string[]; doubles: number[] }, now = Date.now()): CamelRunAnalyticsRecord {
-  const [event, tenant, agent, run, status, model, code, summary, slug, billing] = point.blobs;
+  const [event, tenant, agent, run, status, model, code, summary, slug, billing,
+    stripeEventId, stripeEventType, stripePaymentIntentId, stripeObjectId] = point.blobs;
   const d = point.doubles;
   return {
     schema_version: ANALYTICS_RECORD_SCHEMA_VERSION,
@@ -307,6 +312,10 @@ export function analyticsRecordOf(point: { blobs: string[]; doubles: number[] },
     error_summary: summary ?? "",
     definition_slug: slug ?? "",
     billing_mode: billing ?? "",
+    stripe_event_id: stripeEventId ?? "",
+    stripe_event_type: stripeEventType ?? "",
+    stripe_payment_intent_id: stripePaymentIntentId ?? "",
+    stripe_object_id: stripeObjectId ?? "",
     duration_ms: d[0] ?? 0,
     input_tokens: d[1] ?? 0,
     output_tokens: d[2] ?? 0,
