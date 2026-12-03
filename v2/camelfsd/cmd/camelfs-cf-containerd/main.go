@@ -54,15 +54,20 @@ func (f *httpBlobFetcher) FetchBlob(ctx context.Context, hash string) ([]byte, e
 		if objectHash(data) == hash {
 			return data, nil
 		}
+		blobHashMismatches.Add(1)
 		if attempt >= blobFetchAttempts || ctx.Err() != nil {
 			return nil, fmt.Errorf("blob %s: %d bytes arrived that do not hash to it (%d attempts)", hash, len(data), attempt)
 		}
-		log.Printf("blob %s: %d bytes arrived that do not hash to it; fetching again", hash, len(data))
+		log.Printf(`{"event":"camelfs_blob_hash_mismatch","hash":%q,"bytes":%d,"attempt":%d}`, hash, len(data), attempt)
 	}
 }
 
 // blobFetchAttempts is how often a blob whose bytes do not match its hash is fetched.
 const blobFetchAttempts = 3
+
+// blobHashMismatches counts blob bodies that arrived not hashing to their address (each refetch or failed read),
+// reported in GET /stats as blobHashMismatches.
+var blobHashMismatches atomic.Int64
 
 func (f *httpBlobFetcher) fetchOnce(ctx context.Context, hash string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, blobBaseURL+"/"+hash, nil)
@@ -1068,8 +1073,9 @@ func (d *daemonServer) handleStats(w http.ResponseWriter, r *http.Request) {
 	// A failure omits the measurement; missing telemetry must never trigger suspension.
 	response := struct {
 		cfcontainer.Stats
-		EgressBytes *uint64 `json:"egressBytes,omitempty"`
-	}{Stats: sess.fuse.Server.Stats()}
+		EgressBytes        *uint64 `json:"egressBytes,omitempty"`
+		BlobHashMismatches int64   `json:"blobHashMismatches"`
+	}{Stats: sess.fuse.Server.Stats(), BlobHashMismatches: blobHashMismatches.Load()}
 	if n, err := d.egressBytes(); err == nil {
 		response.EgressBytes = &n
 	}

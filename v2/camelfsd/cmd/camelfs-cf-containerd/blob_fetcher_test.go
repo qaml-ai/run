@@ -77,14 +77,21 @@ func TestBlobFetcherVerifiesContentHash(t *testing.T) {
 		calls++
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: http.Header{}}, nil
 	})}
+	before := blobHashMismatches.Load()
 	got, err := (&httpBlobFetcher{client: client}).FetchBlob(context.Background(), hash)
 	if err != nil || string(got) != string(good) || calls != 2 {
 		t.Fatalf("corrupted blob not refetched: calls=%d got=%q err=%v", calls, got, err)
+	}
+	if n := blobHashMismatches.Load() - before; n != 1 {
+		t.Fatalf("mismatches counted %d, want 1", n)
 	}
 
 	calls = 0
 	bodies = []string{"never the right bytes"}
 	if got, err := (&httpBlobFetcher{client: client}).FetchBlob(context.Background(), hash); err == nil || got != nil || calls != blobFetchAttempts {
 		t.Fatalf("corrupted blob served: calls=%d got=%q err=%v", calls, got, err)
+	}
+	if n := blobHashMismatches.Load() - before; n != 1+int64(blobFetchAttempts) {
+		t.Fatalf("mismatches counted %d, want %d", n, 1+blobFetchAttempts)
 	}
 }
