@@ -5,7 +5,7 @@ from typing import Any
 import httpx
 import pytest
 
-from camelai_run import CamelRun, CamelRunError, RunStream
+from camelai_run import CamelRun, CamelRunError, RunStream, WebhookTestResult
 from conftest import API_KEY, BASE_URL, FakeAPI, json_response, run_record, sse_frame, sse_response
 
 AGENT = {"id": "agt_1", "key": "support", "agentToken": "agt_tok_x", "model": "openrouter/meta/muse-ember", "created": True}
@@ -329,6 +329,26 @@ def test_me_models_tokens_webhooks(api: FakeAPI, client: CamelRun) -> None:
     assert client.webhooks.create("https://hook.test", events=["run_completed"])["id"] == "wh_1"
     assert api.body(api.requests[-1]) == {"url": "https://hook.test", "events": ["run_completed"]}
     assert client.webhooks.list() == [{"id": "wh_1"}]
+
+    url = "https://hook.test/new"
+    path = "/v2/webhooks/wh/1"
+    paused = {"id": "wh/1", "enabled": False}
+    edited = {**paused, "url": url, "events": ["run.completed"]}
+    api.add("PATCH", path, json_response(paused), json_response(edited))
+    assert client.webhooks.update("wh/1", enabled=False) == paused
+    assert api.body(api.requests[-1]) == {"enabled": False}
+    assert client.webhooks.update("wh/1", url=url, events=("run.completed",)) == edited
+    assert api.body(api.requests[-1]) == {"url": url, "events": ["run.completed"]}
+    assert api.requests[-1].url.raw_path == b"/v2/webhooks/wh%2F1"
+
+    result: WebhookTestResult = {"delivery": {
+        "at": 100, "eventId": "evt_test", "eventType": "webhook.test", "ok": True,
+        "status": 200, "error": None, "attempt": 1, "durationMs": 2,
+    }}
+    api.add("POST", path + "/test", json_response(result))
+    assert client.webhooks.test("wh/1") == result
+    assert api.requests[-1].url.raw_path == b"/v2/webhooks/wh%2F1/test"
+    assert api.requests[-1].content == b""
     assert client.webhooks.delete("wh_1") == {"deleted": True}
 
 

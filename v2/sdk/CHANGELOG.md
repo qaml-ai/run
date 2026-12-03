@@ -13,6 +13,9 @@
   send `If-None-Match: *`: the call only creates, and fails with a `412` `CamelRunError` (`agent_exists`,
   `definition_exists`) when the key or slug is taken, changing nothing.
   A server from before this option (an older self-hosted deploy) ignores the header and upserts.
+- `webhooks.update(id, { url?, events?, enabled? })` changes or pauses a webhook (`enabled: false`), and
+  `webhooks.test(id)` sends it one signed `webhook.test` event and returns `{ delivery }`. New types
+  `WebhookUpdateInput` and `WebhookTestResult`.
 
 ## 2.0.0
 

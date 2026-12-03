@@ -107,7 +107,22 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
         return json(res, 200, { ...hook, secret: body.secret ?? "whsec_stub_secret" });
       }
       if (method === "GET" && parts.length === 1) return json(res, 200, { webhooks: [...webhooks.values()] });
+      if (method === "PATCH" && parts.length === 2) {
+        const hook = webhooks.get(parts[1]);
+        if (!hook) return error(res, 404, "not_found", "Webhook not found");
+        for (const field of ["url", "events", "enabled"]) {
+          if (field in body) hook[field] = body[field];
+        }
+        return json(res, 200, hook);
+      }
       if (method === "DELETE" && parts.length === 2) return json(res, 200, { deleted: webhooks.delete(parts[1]) });
+      if (method === "POST" && parts.length === 3 && parts[2] === "test") {
+        if (!webhooks.has(parts[1])) return error(res, 404, "not_found", "Webhook not found");
+        return json(res, 200, { delivery: {
+          at: 1_700_000_000_000, eventId: "evt_test", eventType: "webhook.test", ok: true,
+          status: 200, error: null, attempt: 1, durationMs: 3,
+        } });
+      }
     }
     if (method === "POST" && path === "/v2/runs") {
       if (typeof body.input !== "string" && !Array.isArray(body.input)) return error(res, 400, "invalid_request", "input is required");

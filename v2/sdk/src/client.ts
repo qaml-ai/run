@@ -11,7 +11,7 @@ import {
   type RepoLeaseRefResult, type RepoReadResult, type RepoUpdateRefInput, type RepoUpdateRefResult,
   type RepoWriteInput, type RepoWriteResult, type ResponseLike, type RunRecord, type SkillRecord, type SkillSummary, type SkillUpsertInput, type SpeechInput,
   type SpeechResult, type StatelessRunOptions, type TenantInfo, type TranscribeInput,
-  type TranscriptionResult, type UpsertOptions, type WebhookEndpoint, type WebSocketConstructorLike,
+  type TranscriptionResult, type UpsertOptions, type WebhookEndpoint, type WebhookTestResult, type WebhookUpdateInput, type WebSocketConstructorLike,
 } from "./types.ts";
 
 export const DEFAULT_BASE_URL = "https://run.camelai.com";
@@ -263,7 +263,9 @@ export class CamelRun {
   readonly webhooks = {
     create: (input: { url: string; events?: string[]; secret?: string }): Promise<WebhookEndpoint> => this.requestJson("POST", "/v2/webhooks", input),
     list: async (): Promise<WebhookEndpoint[]> => unwrapList<WebhookEndpoint>(await this.requestJson("GET", "/v2/webhooks"), "webhooks"),
+    update: (id: string, input: WebhookUpdateInput): Promise<WebhookEndpoint> => this.requestJson("PATCH", `/v2/webhooks/${encodeURIComponent(id)}`, input),
     delete: (id: string): Promise<{ deleted: boolean }> => this.requestJson("DELETE", `/v2/webhooks/${encodeURIComponent(id)}`),
+    test: (id: string): Promise<WebhookTestResult> => this.requestJson("POST", `/v2/webhooks/${encodeURIComponent(id)}/test`),
     /** Check a delivery's `X-CamelRun-Signature` and return its envelope (see `verifyWebhook`). */
     verify: verifyWebhook,
   };

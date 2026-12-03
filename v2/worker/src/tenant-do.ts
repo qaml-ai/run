@@ -247,7 +247,34 @@ export interface WebhookDelivery {
 
 export interface WebhookDeliveryResult extends WebhookDelivery {
   webhookId: string;
+  url?: string;
 }
+
+export type WebhookPatch = Partial<Pick<WebhookView, "url" | "events" | "enabled">>;
+
+type WebhookViewRow = {
+  id: string;
+  url: string;
+  events_json: string;
+  enabled: number;
+  created_at: number;
+  last_delivery_json: string | null;
+  last_success_at: number | null;
+  consecutive_failures: number;
+};
+
+const webhookViewColumns = "id, url, events_json, enabled, created_at, last_delivery_json, last_success_at, consecutive_failures";
+
+type WebhookTargetRow = {
+  id: string;
+  url: string;
+  events_json: string;
+  sealed_secret: string;
+  last_delivery_at: number | null;
+  last_success_at: number | null;
+};
+
+const webhookTargetColumns = "id, url, events_json, sealed_secret, last_delivery_at, last_success_at";
 
 export interface WebhookTargetRecord {
   id: string;
@@ -5424,22 +5451,8 @@ export class TenantDO extends DurableObject<Env> {
     return { id, url: input.url, events, enabled: true, createdAt, secret };
   }
 
-  async listWebhooks(): Promise<WebhookView[]> {
-    this.requireProfile();
-    const rows = this.ctx.storage.sql
-      .exec<{
-        id: string;
-        url: string;
-        events_json: string;
-        enabled: number;
-        created_at: number;
-        last_delivery_json: string | null;
-        last_success_at: number | null;
-        consecutive_failures: number;
-      }>(`SELECT id, url, events_json, enabled, created_at, last_delivery_json, last_success_at, consecutive_failures
-          FROM webhooks ORDER BY created_at DESC`)
-      .toArray();
-    return rows.map((r) => ({
+  private webhookView(r: WebhookViewRow): WebhookView {
+    return {
       id: r.id,
       url: r.url,
       events: readWebhookEvents(r.events_json),
@@ -5448,7 +5461,51 @@ export class TenantDO extends DurableObject<Env> {
       lastDelivery: r.last_delivery_json === null ? null : JSON.parse(r.last_delivery_json) as WebhookDelivery,
       lastSuccessAt: r.last_success_at,
       consecutiveFailures: r.consecutive_failures,
-    }));
+    };
+  }
+
+  async listWebhooks(): Promise<WebhookView[]> {
+    this.requireProfile();
+    return this.ctx.storage.sql.exec<WebhookViewRow>(
+      `SELECT ${webhookViewColumns} FROM webhooks ORDER BY created_at DESC`,
+    ).toArray().map(row => this.webhookView(row));
+  }
+
+  async updateWebhook(webhookId: string, patch: WebhookPatch): Promise<WebhookView | null> {
+    this.requireProfile();
+    if (typeof webhookId !== "string") throw new ApiError(400, "invalid_request", "Webhook id must be a string");
+    if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+      throw new ApiError(400, "invalid_request", "Send a JSON object with url, events or enabled");
+    }
+    const updates: string[] = [];
+    const bindings: SqlStorageValue[] = [];
+    if (patch.url !== undefined) {
+      if (typeof patch.url !== "string") throw new ApiError(400, "invalid_request", "url must be a string");
+      updates.push("url = ?");
+      bindings.push(patch.url);
+    }
+    if (patch.events !== undefined) {
+      const events = parseWebhookEvents(patch.events);
+      updates.push("events_json = ?");
+      bindings.push(JSON.stringify(events.length ? events : ["*"]));
+    }
+    if (patch.enabled !== undefined) {
+      if (typeof patch.enabled !== "boolean") throw new ApiError(400, "invalid_request", "enabled must be true or false");
+      updates.push("enabled = ?");
+      bindings.push(Number(patch.enabled));
+    }
+    if (!updates.length) throw new ApiError(400, "invalid_request", "Send at least one of url, events or enabled");
+
+    const sql = this.ctx.storage.sql;
+    const existing = sql.exec<{ url: string }>("SELECT url FROM webhooks WHERE id = ?", webhookId).toArray()[0];
+    if (!existing) return null;
+    if (patch.url !== undefined && patch.url !== existing.url) {
+      updates.push("last_delivery_json = NULL", "last_delivery_at = NULL", "last_success_at = NULL", "consecutive_failures = 0");
+    }
+    const row = sql.exec<WebhookViewRow>(
+      `UPDATE webhooks SET ${updates.join(", ")} WHERE id = ? RETURNING ${webhookViewColumns}`, ...bindings, webhookId,
+    ).one();
+    return this.webhookView(row);
   }
 
   async recordWebhookDeliveries(results: WebhookDeliveryResult[]): Promise<void> {
@@ -5456,8 +5513,9 @@ export class TenantDO extends DurableObject<Env> {
     this.ctx.storage.transactionSync(() => {
       for (const result of results.slice(0, 100)) {
         if (!result || typeof result !== "object") continue;
-        const { webhookId, at, eventId, eventType, ok, status, error, attempt, durationMs } = result;
+        const { webhookId, url, at, eventId, eventType, ok, status, error, attempt, durationMs } = result;
         if (
+          (url !== undefined && typeof url !== "string") ||
           typeof webhookId !== "string" || typeof eventId !== "string" || typeof eventType !== "string" ||
           typeof ok !== "boolean" || !Number.isSafeInteger(at) || !Number.isSafeInteger(attempt) || attempt < 1 ||
           !Number.isSafeInteger(durationMs) || durationMs < 0 || (status !== null && !Number.isSafeInteger(status))
@@ -5470,21 +5528,30 @@ export class TenantDO extends DurableObject<Env> {
           `UPDATE webhooks SET last_delivery_json = ?1, last_delivery_at = ?2,
              last_success_at = CASE WHEN ?3 THEN ?2 ELSE last_success_at END,
              consecutive_failures = CASE WHEN ?3 THEN 0 ELSE consecutive_failures + 1 END
-           WHERE id = ?4 AND (last_delivery_at IS NULL OR last_delivery_at <= ?2)`,
-          JSON.stringify({ at, eventId, eventType, ok, status, error, attempt, durationMs }), at, Number(ok), webhookId,
+           WHERE id = ?4 AND (?5 IS NULL OR url = ?5) AND (last_delivery_at IS NULL OR last_delivery_at <= ?2)`,
+          JSON.stringify({ at, eventId, eventType, ok, status, error, attempt, durationMs }), at, Number(ok), webhookId, url ?? null,
         );
       }
     });
   }
 
+  private webhookTarget(r: WebhookTargetRow, events: string[]): WebhookTargetRecord {
+    return {
+      id: r.id,
+      url: r.url,
+      events,
+      sealedSecret: r.sealed_secret,
+      lastDeliveryAt: r.last_delivery_at,
+      lastSuccessAt: r.last_success_at,
+    };
+  }
+
   async listEnabledWebhookTargets(): Promise<WebhookTargetRecord[]> {
     const profile = this.readProfileOrNull();
     if (!profile) return [];
-    const rows = this.ctx.storage.sql
-      .exec<{ id: string; url: string; events_json: string; sealed_secret: string; last_delivery_at: number | null; last_success_at: number | null }>(
-        `SELECT id, url, events_json, sealed_secret, last_delivery_at, last_success_at FROM webhooks WHERE enabled = 1`,
-      )
-      .toArray();
+    const rows = this.ctx.storage.sql.exec<WebhookTargetRow>(
+      `SELECT ${webhookTargetColumns} FROM webhooks WHERE enabled = 1`,
+    ).toArray();
     const targets: WebhookTargetRecord[] = [];
     for (const r of rows) {
       const events = readWebhookEvents(r.events_json);
@@ -5493,10 +5560,18 @@ export class TenantDO extends DurableObject<Env> {
         console.warn({ message: "Webhook skipped: its events are not a list of event types", webhookId: r.id, tenantId: profile.id });
         continue;
       }
-      targets.push({ id: r.id, url: r.url, events, sealedSecret: r.sealed_secret,
-        lastDeliveryAt: r.last_delivery_at, lastSuccessAt: r.last_success_at });
+      targets.push(this.webhookTarget(r, events));
     }
     return targets;
+  }
+
+  /** One webhook, paused or not, for `POST /v2/webhooks/:id/test`. A test ignores `events`, so unusable ones are []. */
+  async getWebhookTarget(webhookId: string): Promise<(WebhookTargetRecord & { enabled: boolean }) | null> {
+    this.requireProfile();
+    const row = this.ctx.storage.sql.exec<WebhookTargetRow & { enabled: number }>(
+      `SELECT ${webhookTargetColumns}, enabled FROM webhooks WHERE id = ?`, webhookId,
+    ).toArray()[0];
+    return row ? { ...this.webhookTarget(row, readWebhookEvents(row.events_json) ?? []), enabled: Boolean(row.enabled) } : null;
   }
 
   async deleteWebhook(webhookId: string): Promise<boolean> {

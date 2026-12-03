@@ -617,6 +617,14 @@ export interface WebhookEndpoint {
   lastSuccessAt?: number | null;
   consecutiveFailures?: number;
 }
+export interface WebhookUpdateInput {
+  url?: string;
+  events?: string[];
+  enabled?: boolean;
+}
+export interface WebhookTestResult {
+  delivery: WebhookDelivery;
+}
 
 export interface ScheduleCreateInput { prompt: string; cron?: string; cronExpr?: string; timeZone?: string; intervalSeconds?: number; enabled?: boolean; }
 export interface AgentSchedule { id: string; prompt: string; cron?: string | null; cronExpr?: string | null; timeZone?: string; intervalSeconds?: number | null; nextDueAt?: number | null; nextRunAt?: number | null; enabled?: boolean; }
