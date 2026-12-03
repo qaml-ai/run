@@ -15,6 +15,7 @@
  */
 import type { WorkflowEvent, WorkflowStep, WorkflowStepConfig } from "cloudflare:workers";
 import { NonRetryableError } from "cloudflare:workflows";
+import { runTaskWithTelemetry } from "../../effect/telemetry.ts";
 import { DurableWorkflow } from "../../lib/durable-workflow.ts";
 import { isMissingRpcMethod } from "../../tenant-rpc.ts";
 import type { Env } from "../../types.ts";
@@ -52,7 +53,11 @@ export class OpenAIAutomationWorkflow extends DurableWorkflow<Env, AutomationOcc
     deliver: { retries: { limit: 5, delay: "10 seconds", backoff: "exponential" }, timeout: "5 minutes" },
   };
 
-  async run(event: WorkflowEvent<AutomationOccurrence>, step: WorkflowStep): Promise<{ v: 1; invocationId: string | null; status: string }> {
+  run(event: WorkflowEvent<AutomationOccurrence>, step: WorkflowStep): Promise<{ v: 1; invocationId: string | null; status: string }> {
+    return runTaskWithTelemetry(this.env, "OpenAIAutomationWorkflow.run", () => this.#run(event, step));
+  }
+
+  async #run(event: WorkflowEvent<AutomationOccurrence>, step: WorkflowStep): Promise<{ v: 1; invocationId: string | null; status: string }> {
     const o = event.payload;
     if (o?.v !== 1 || !o.tenantId || !o.automationId || !Number.isFinite(o.dueAt)) {
       throw new NonRetryableError(`automation occurrence params v${String(o?.v)} are not understood by this code`);

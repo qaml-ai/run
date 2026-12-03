@@ -1,11 +1,11 @@
 import { describe, expect, it } from "@effect/vitest";
 import { Effect } from "effect";
 import { HttpServerResponse } from "effect/http";
-import { Hono } from "hono";
 import { vi } from "vitest";
-import { createAnthropicCompatApp, createAnthropicCompatHandler } from "../../worker/src/compat/anthropic/routes.ts";
+import { createAnthropicCompatHandler } from "../../worker/src/compat/anthropic/routes.ts";
 import { sessionEventFrame, sessionEventStream } from "../../worker/src/compat/anthropic/stream.ts";
 import { mintTenantApiKey } from "../../worker/src/crypto.ts";
+import worker from "../../worker/src/index.ts";
 import type { Env } from "../../worker/src/types.ts";
 
 vi.mock("cloudflare:workers", () => ({
@@ -51,10 +51,11 @@ describe("Anthropic compatibility handler", () => {
     expect(head.body).toBeNull();
   }));
 
-  it.effect("delegates through the temporary Hono mount used by the Worker", () => Effect.promise(async () => {
-    const app = new Hono<{ Bindings: Env }>().route("/anthropic", createAnthropicCompatApp(internal, direct));
-    await expectError(await app.fetch(request("/anthropic/v1/skills"), {} as Env, ctx),
+  it.effect("delegates through the Anthropic mount in the Worker", () => Effect.promise(async () => {
+    await expectError(await worker.fetch(request("/anthropic/v1/skills"), {} as Env, ctx),
       401, "authentication_error", "Send a camelRun API key as x-api-key or Authorization: Bearer");
+    await expectError(await worker.fetch(request("/anthropic/v1/sessions//events"), {} as Env, ctx),
+      404, "not_found_error", "Route not found: GET /anthropic/v1/sessions//events");
   }));
 
   it.effect("applies the memory beta guard before credentials on nested routes", () => Effect.promise(async () => {

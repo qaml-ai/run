@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { test } from "node:test";
 import { gzipSync } from "node:zlib";
-import { Hono } from "hono";
 import { DAY_MS, parseAdminWindow, utcDate } from "../../shared/ops-types.ts";
 import type { AdminAccountDetail, AdminAcquisition, AdminSignals } from "../../shared/ops-types.ts";
 import type { Env } from "../worker/src/types.ts";
@@ -469,8 +468,7 @@ test("acquisition combines archived sources with live sources winning, including
   records.set(`ops/signup-sources/${live.reg.tenantId}.json`, new TextEncoder().encode(JSON.stringify({ tenantId: live.reg.tenantId, source: { ref: "live-campaign" }, recordedAt: live.reg.createdAt })));
   const sources = mergeV1SignupSources(new Map(), data, [live.reg]);
   assert.equal(sources.get(live.reg.tenantId)?.source.ref, "archived");
-  const app = new Hono<{ Bindings: Env }>(); ops.registerOpsRoutes(app);
-  const response = await app.request("https://local.test/v2/admin/ops/acquisition?days=30", { headers: { "X-Admin-Key": "local-archive-test-admin" } }, environment([live], bucket).env);
+  const response = await ops.handleOpsApiRequest(new Request("https://local.test/v2/admin/ops/acquisition?days=30", { headers: { "X-Admin-Key": "local-archive-test-admin" } }), environment([live], bucket).env);
   assert.equal(response.status, 200);
   const report = await response.json() as AdminAcquisition;
   assert.equal(report.total.signups, 2);
@@ -493,8 +491,7 @@ test("acquisition matches original live identities before historical fields fill
   ];
   const { bucket } = bucketFor(data);
   const { env } = environment([liveA, liveB], bucket);
-  const app = new Hono<{ Bindings: Env }>(); ops.registerOpsRoutes(app);
-  const response = await app.request("https://local.test/v2/admin/ops/acquisition?days=30", { headers: { "X-Admin-Key": env.ADMIN_SECRET } }, env);
+  const response = await ops.handleOpsApiRequest(new Request("https://local.test/v2/admin/ops/acquisition?days=30", { headers: { "X-Admin-Key": env.ADMIN_SECRET } }), env);
   assert.equal(response.status, 200);
   const report = await response.json() as AdminAcquisition;
   assert.equal(report.total.signups, 2);
@@ -532,9 +529,8 @@ test("historical account links resolve canonical live IDs while exact IDs retain
   purchase(alias, 15, 15);
   const { bucket } = bucketFor(archive([oldExact, alias]));
   const { env,abuseReads } = environment([canonical, exact], bucket);
-  const app = new Hono<{ Bindings: Env }>(); ops.registerOpsRoutes(app);
   const get = async (id: string) => {
-    const response = await app.request(`https://local.test/v2/admin/ops/account?tenant=${id}&days=30`, { headers: { "X-Admin-Key": env.ADMIN_SECRET } }, env);
+    const response = await ops.handleOpsApiRequest(new Request(`https://local.test/v2/admin/ops/account?tenant=${id}&days=30`, { headers: { "X-Admin-Key": env.ADMIN_SECRET } }), env);
     assert.equal(response.status, 200);
     return await response.json() as AdminAccountDetail;
   };
@@ -560,8 +556,7 @@ test("account route falls back to historical tenants and keeps unknown accounts 
   old.snapshot.busyAgents = 1;
   const { bucket } = bucketFor(archive([old]));
   const { env, snapshotReads,abuseReads } = environment([], bucket);
-  const app = new Hono<{ Bindings: Env }>(); ops.registerOpsRoutes(app);
-  const response = await app.request(`https://local.test/v2/admin/ops/account?tenant=${old.reg.tenantId}&days=30`, { headers: { "X-Admin-Key": env.ADMIN_SECRET } }, env);
+  const response = await ops.handleOpsApiRequest(new Request(`https://local.test/v2/admin/ops/account?tenant=${old.reg.tenantId}&days=30`, { headers: { "X-Admin-Key": env.ADMIN_SECRET } }), env);
   assert.equal(response.status, 200);
   const detail = await response.json() as AdminAccountDetail;
   assert.equal(detail.account.tenant, old.reg.tenantId);
@@ -575,7 +570,7 @@ test("account route falls back to historical tenants and keeps unknown accounts 
   assert.deepEqual(detail.agents, []);
   assert.deepEqual(snapshotReads, [], "historical account reads must not initialize a TenantDO");
   assert.deepEqual(abuseReads,[],"historical account reads must not initialize abuse state");
-  const unknown = await app.request("https://local.test/v2/admin/ops/account?tenant=missing", { headers: { "X-Admin-Key": env.ADMIN_SECRET } }, env);
+  const unknown = await ops.handleOpsApiRequest(new Request("https://local.test/v2/admin/ops/account?tenant=missing", { headers: { "X-Admin-Key": env.ADMIN_SECRET } }), env);
   assert.equal(unknown.status, 404);
 });
 
@@ -626,8 +621,7 @@ test("ops revenue, buyers and product signals exclude manual and migration topup
   assert.equal(revenue.free_credit.given, 30_100_000);
 
   const { env } = environment([account]);
-  const app = new Hono<{ Bindings: Env }>(); ops.registerOpsRoutes(app);
-  const response = await app.request(`https://local.test/v2/admin/ops/product-signals?start_date=${day(2)}&end_date=${day(0)}&time_zone=UTC`, { headers: { "X-Admin-Key": env.ADMIN_SECRET } }, env);
+  const response = await ops.handleOpsApiRequest(new Request(`https://local.test/v2/admin/ops/product-signals?start_date=${day(2)}&end_date=${day(0)}&time_zone=UTC`, { headers: { "X-Admin-Key": env.ADMIN_SECRET } }), env);
   assert.equal(response.status, 200);
   const report = await response.json() as AdminSignals;
   assert.equal(report.summary.payments, 1);

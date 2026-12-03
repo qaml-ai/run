@@ -1,6 +1,6 @@
 # camelRun v2 API & WebSocket Protocol (`worker` <-> `sdk`)
 
-Clean-slate v2 HTTP + WebSocket protocol served by the Cloudflare Worker (`Hono`) at `/v2/*`.
+The Cloudflare Worker serves the v2 HTTP and WebSocket protocol at `/v2/*` through Effect.
 
 ---
 

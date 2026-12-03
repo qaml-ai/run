@@ -2,20 +2,19 @@ import { createHmac } from "node:crypto";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { HttpServerResponse, type HttpServerRequest } from "effect/http";
-import { HttpApi, HttpApiBuilder, HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api";
-import { apiErrors, json as jsonResponse, legacy, optionalQuery, runLegacy, webRequest } from "./api/support.ts";
-import { Auth, assertAgentAccess, assertScope, assertTenantScope, verifyAdminHeader } from "./auth.ts";
-import { WorkerEnv } from "./effect/config.ts";
-import { BadRequestError, ForbiddenError, NotFoundError, PayloadTooLargeError, UnauthorizedError, type DomainError } from "./effect/errors.ts";
-import { getTenantStub } from "./tenant-do.ts";
-import type { AuthContext, Env } from "./types.ts";
-import { equalVoiceSecret, getVoiceCallStub } from "./voice-call-do.ts";
+import type { HttpServerRequest, HttpServerResponse } from "effect/http";
+import { HttpApiBuilder, HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api";
+import { Auth, assertAgentAccess, assertScope, assertTenantScope, verifyAdminHeader } from "../../auth.ts";
+import { WorkerEnv } from "../../effect/config.ts";
+import { BadRequestError, ForbiddenError, NotFoundError, PayloadTooLargeError, UnauthorizedError, type DomainError } from "../../effect/errors.ts";
+import { getTenantStub } from "../../tenant-do.ts";
+import type { AuthContext, Env } from "../../types.ts";
+import { equalVoiceSecret, getVoiceCallStub } from "../../voice-call-do.ts";
 import {
   elevenlabsCalls,
   VOICE_ELEVENLABS_INDEX_DO_NAME,
   type ElevenLabsPostCall,
-} from "./voice/elevenlabs.ts";
+} from "../../voice/elevenlabs.ts";
 import {
   decodeVoiceInput,
   VoiceCall,
@@ -24,7 +23,9 @@ import {
   VoiceCallInput,
   VoiceCallUpdate,
   VoiceTranscriptInput,
-} from "./voice/schema.ts";
+} from "../../voice/schema.ts";
+import type { CamelRunApi } from "../contract.ts";
+import { apiErrors, json as jsonResponse, legacy, optionalQuery, webRequest } from "../support.ts";
 
 const NO_STORE = { "Cache-Control": "no-store" };
 const json = (data: unknown, status = 200, headers = NO_STORE) => jsonResponse(data, status, headers);
@@ -276,12 +277,8 @@ const pathHandler = <const K extends string>(key: K, op: (env: Env, request: Req
   ({ request, params }: VoiceRequest & { params: Record<K, string> }) =>
     requestHandler((env, web) => op(env, web, params[key]))({ request });
 
-export function voiceHandlers<Id extends string, Groups extends HttpApiGroup.Constraint>(
-  api: HttpApi.HttpApi<Id, Groups> & { readonly groups: { readonly voice: { readonly identifier: "voice" } } },
-) {
-  // The builder uses only this group's routes when it receives a composed API.
-  const voice = api as unknown as HttpApi.HttpApi<Id, typeof VoiceGroup>;
-  return HttpApiBuilder.group(voice, "voice", (handlers) => handlers
+export function voiceHandlers(api: typeof CamelRunApi) {
+  return HttpApiBuilder.group(api, "voice", (handlers) => handlers
     .handleRaw("create", requestHandler(createCall))
     .handleRaw("list", requestHandler(listCalls))
     .handleRaw("get", pathHandler("id", getCall))
@@ -294,18 +291,3 @@ export function voiceHandlers<Id extends string, Groups extends HttpApiGroup.Con
     .handleRaw("diagnostics", requestHandler(diagnostics))
     .handleRaw("reset", requestHandler(reset)));
 }
-
-type VoiceContext = { env: Env; req: { raw: Request } };
-type VoicePathContext = { env: Env; req: { raw: Request; param(name: string): string | undefined } };
-const run = (effect: VoiceResponse) => runLegacy(effect.pipe(Effect.provide(Auth.layer), Effect.map(HttpServerResponse.toWeb)));
-
-export const handleCreateVoiceCall = (c: VoiceContext) => run(createCall(c.env, c.req.raw));
-export const handleListVoiceCalls = (c: VoiceContext) => run(listCalls(c.env, c.req.raw));
-export const handleGetVoiceCall = (c: VoicePathContext) => run(getCall(c.env, c.req.raw, c.req.param("id") ?? ""));
-export const handleUpdateVoiceCall = (c: VoicePathContext) => run(updateCall(c.env, c.req.raw, c.req.param("id") ?? ""));
-export const handleEndVoiceCall = (c: VoicePathContext, withBody: boolean) => run(endCall(c.env, c.req.raw, c.req.param("id") ?? "", withBody));
-export const handleVoiceCallTranscript = (c: VoicePathContext) => run(transcript(c.env, c.req.raw, c.req.param("id") ?? ""));
-export const handleElevenLabsPostCall = (c: VoiceContext) => run(elevenPostCall(c.env, c.req.raw));
-export const handleElevenLabsTool = (c: VoicePathContext) => run(elevenTool(c.env, c.req.raw, c.req.param("tool") ?? ""));
-export const handleAdminElevenLabsDiagnostics = (c: VoiceContext) => run(diagnostics(c.env, c.req.raw));
-export const handleAdminElevenLabsReset = (c: VoiceContext) => run(reset(c.env, c.req.raw));

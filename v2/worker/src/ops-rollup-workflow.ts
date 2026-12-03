@@ -4,6 +4,7 @@
  */
 import type { WorkflowEvent, WorkflowStep } from "cloudflare:workers";
 import { runLegacy } from "./api/support.ts";
+import { runTaskWithTelemetry } from "./effect/telemetry.ts";
 import { DurableWorkflow } from "./lib/durable-workflow.ts";
 import {
   OPS_ROLLUP_BATCH,
@@ -20,7 +21,11 @@ import type { Env } from "./types.ts";
 const STEP = { retries: { limit: 3, delay: "10 seconds", backoff: "exponential" }, timeout: "5 minutes" } as const;
 
 export class OpsRollupWorkflow extends DurableWorkflow<Env, OpsRollupParams> {
-  async run(event: Readonly<WorkflowEvent<OpsRollupParams>>, step: WorkflowStep): Promise<OpsRollupTotals> {
+  run(event: Readonly<WorkflowEvent<OpsRollupParams>>, step: WorkflowStep): Promise<OpsRollupTotals> {
+    return runTaskWithTelemetry(this.env, "OpsRollupWorkflow.run", () => this.#run(event, step));
+  }
+
+  async #run(event: Readonly<WorkflowEvent<OpsRollupParams>>, step: WorkflowStep): Promise<OpsRollupTotals> {
     const { slot, asOf } = event.payload;
     const registered = await step.do("registry", STEP, () => runLegacy(copyRegistryEffect(this.env, slot, asOf)));
     const totals: OpsRollupTotals = { registered, captured: 0, legacy: 0, missing: 0, failed: 0 };

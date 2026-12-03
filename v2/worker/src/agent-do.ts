@@ -22,6 +22,7 @@ import { makeAgentSchedules, type CreateScheduleInput } from "./agent/schedules.
 import { toApiError } from "./effect/errors.ts";
 import { AgentSockets } from "./agent/sockets.ts";
 import { DoSqlite, type SqlStorageError } from "./effect/do-sqlite.ts";
+import { runTaskWithTelemetry } from "./effect/telemetry.ts";
 import { initializeAgentSql } from "./agent/storage.ts";
 import { recordCamelRunAnalytics } from "./analytics.ts";
 import { CamelFsClient } from "./camelfs.ts";
@@ -2919,18 +2920,20 @@ export class AgentDO extends DurableObject<Env> {
 
   // ---- Streaming & WebSocket Upgrade Endpoints ONLY ----
 
-  override async fetch(request: Request): Promise<Response> {
-    try {
-      this.ensureSql();
-      const url = new URL(request.url);
-      const path = url.pathname;
-      const method = request.method;
+  override fetch(request: Request): Promise<Response> {
+    return runTaskWithTelemetry(this.env, "AgentDO.fetch", async () => {
+      try {
+        this.ensureSql();
+        const url = new URL(request.url);
+        const path = url.pathname;
+        const method = request.method;
 
-      if (method === "GET" && path === "/ws") return this.sockets.upgrade(request, url);
+        if (method === "GET" && path === "/ws") return this.sockets.upgrade(request, url);
 
-      throw new ApiError(404, "not_found", `Unknown AgentDO stream route: ${method} ${path}`);
-    } catch (err) {
-      return toApiErrorResponse(err);
-    }
+        throw new ApiError(404, "not_found", `Unknown AgentDO stream route: ${method} ${path}`);
+      } catch (err) {
+        return toApiErrorResponse(err);
+      }
+    });
   }
 }

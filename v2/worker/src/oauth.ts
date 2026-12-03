@@ -18,7 +18,6 @@ import * as Effect from "effect/Effect";
 import type * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import { FindMyWay, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
-import type { Hono } from "hono";
 import { normalizeHostedOrigin, publicHostnames, type PublicHostsEnv } from "../../shared/public-hosts.ts";
 import { webRequest } from "./api/support.ts";
 import { verifyAdminHeader } from "./auth.ts";
@@ -1440,7 +1439,8 @@ const resourceMetadata = serveOAuthEndpoint((request, env) =>
 
 // Let credential writes finish even if the client disconnects.
 const credentialWrite = { uninterruptible: true };
-const oauthRoutes = [
+/** OAuth 2.1 metadata, DCR, authorize, token, and revoke routes for the v2 Worker. */
+export const oauthRoutes = HttpRouter.addAll([
   // 1. RFC 8414 Authorization Server Metadata
   HttpRouter.route("OPTIONS", "/.well-known/oauth-authorization-server", preflight),
   HttpRouter.route("GET", "/.well-known/oauth-authorization-server", authorizationMetadata),
@@ -1458,12 +1458,11 @@ const oauthRoutes = [
   HttpRouter.route("POST", "/oauth/token", serveOAuthEndpoint(exchangeToken, true), credentialWrite),
   HttpRouter.route("OPTIONS", "/oauth/revoke", preflight),
   HttpRouter.route("POST", "/oauth/revoke", serveOAuthEndpoint(revokeToken, true), credentialWrite),
-];
+]);
 
-const oauthApp = HttpRouter.addAll(oauthRoutes);
 const { handler } = HttpRouter.toWebHandler<
-  Layer.Success<typeof oauthApp>, Layer.Error<typeof oauthApp>, Layer.Services<typeof oauthApp>, never, WorkerEnv
->(oauthApp, {
+  Layer.Success<typeof oauthRoutes>, Layer.Error<typeof oauthRoutes>, Layer.Services<typeof oauthRoutes>, never, WorkerEnv
+>(oauthRoutes, {
   disableLogger: true,
   routerConfig: { ...FindMyWay.strictConfig, decodeStaticPath: true },
 });
@@ -1472,11 +1471,4 @@ export async function handleOAuthWebRequest(request: Request, env: Env): Promise
   const response = await handler(request, Context.make(WorkerEnv, env));
   response.headers.delete("content-length");
   return response;
-}
-
-/** Registers OAuth 2.1 metadata, DCR, authorize, token, and revoke routes on the v2 Worker Hono app. */
-export function registerOAuthRoutes(app: Hono<{ Bindings: Env }>): void {
-  for (const { method, path } of oauthRoutes) {
-    app.on(method, path, (c) => handleOAuthWebRequest(c.req.raw, c.env));
-  }
 }

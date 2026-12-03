@@ -258,6 +258,10 @@ export class AgentSockets {
       tools: [],
     } satisfies WsAttachment);
     this.host.ensureWatchingActiveRun();
-    return new Response(null, { status: 101, webSocket: client });
+    return new Response(null, {
+      status: 101,
+      webSocket: client,
+      headers: { "Access-Control-Allow-Origin": "*" },
+    });
   }
 }

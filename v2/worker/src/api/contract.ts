@@ -11,10 +11,11 @@ import { SchedulesGroup } from "./groups/schedules.ts";
 import { SkillsGroup, skillsPath, skillWildcardPath } from "./groups/skills.ts";
 import { TokensGroup } from "./groups/tokens.ts";
 import { UsageGroup } from "./groups/usage.ts";
+import { VoiceGroup } from "./groups/voice.ts";
 
 export const CamelRunApi = HttpApi.make("camelrun")
   .add(HealthGroup, AccountGroup, TokensGroup, ProvidersGroup, ModelsGroup, UsageGroup, BillingGroup,
-    DefinitionsGroup, SkillsGroup, ReposGroup, SchedulesGroup)
+    DefinitionsGroup, SkillsGroup, ReposGroup, SchedulesGroup, VoiceGroup)
   .middleware(ApiErrorEnvelope)
   .annotate(OpenApi.Title, "CamelRun API")
   .annotate(OpenApi.Version, "2")

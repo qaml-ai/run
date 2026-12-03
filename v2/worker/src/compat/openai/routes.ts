@@ -11,7 +11,6 @@
  */
 import { waitForAgentDeletion, type AgentDeletionStatus } from "../../agent-deletion.ts";
 import { Buffer } from "node:buffer";
-import type { Hono } from "hono";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -39,7 +38,7 @@ import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "../../camelf
 import type { SandboxEnvStatus } from "../../lib/sandbox-env.ts";
 import { vmSizesSupported } from "../../lib/vm-size.ts";
 import type { DirectHandlers } from "../anthropic/routes.ts";
-import { errorHttpResponse, errorResponse, invalid, notFound, OpenAICompatError, typeForStatus, unsupported } from "./errors.ts";
+import { errorHttpResponse, invalid, notFound, OpenAICompatError, typeForStatus, unsupported } from "./errors.ts";
 import { deleteFile, fileContent, loadFile, MAX_FILE_BYTES, NS_FILE, parseExpiresAfter, parseFilename, parsePurpose, putFile, readFileBytes, tooLarge, USABLE_PURPOSES, type OpenAIFileDoc } from "./files.ts";
 import { importFromOpenAI } from "./importer.ts";
 import { expandEnvironmentTemplate, expandEnvironmentTemplateEffect, registerTemplateEffectRoutes } from "./templates.ts";
@@ -2938,14 +2937,4 @@ export function createOpenAICompatHandler(internal: InternalFetch, direct: Direc
     routerConfig: { ...FindMyWay.strictConfig, decodeStaticPath: true, maxParamLength: Infinity },
   });
   return (request: Request, env: Env, exec: ExecutionContext) => handler(request, Context.make(OpenAIRequestScope, { env, exec }));
-}
-
-export function createOpenAICompatApp(internal: InternalFetch, direct: DirectHandlers): Hono<{ Bindings: Env }> {
-  const fetch = createOpenAICompatHandler(internal, direct);
-  // index.ts mounts this through Hono.route until the next cutover.
-  const route: Hono<{ Bindings: Env }>["routes"][number] = {
-    basePath: "/", method: "ALL", path: "/*",
-    handler: (c) => fetch(c.req.raw, c.env, c.executionCtx as unknown as ExecutionContext),
-  };
-  return { fetch, routes: [route], errorHandler: errorResponse } as unknown as Hono<{ Bindings: Env }>;
 }
