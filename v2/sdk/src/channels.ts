@@ -77,6 +77,8 @@ export interface Channel {
   statusReason?: string;
   /** Masked, e.g. `{ botToken: "1234:…abcd" }`. */
   credentials?: Record<string, string>;
+  /** http and the legacy kinds: whether inbound requests must be signed. Absent: unknown. */
+  hasSecret?: boolean;
   webhookUrl: string;
   installUrl?: string;
   pairUrl?: string | null;
@@ -96,6 +98,14 @@ export interface ChannelEvent {
   conversation: string | null;
   outcome: string;
   detail: string | null;
+  /** Rows about an inbound event: the platform's sender id and one display name. Absent: unknown. */
+  sender?: { id: string; name?: string };
+  /** The Slack channel's name or the Telegram group's title. */
+  place?: string;
+  /** The Slack thread ts or the Telegram topic id. */
+  thread?: string;
+  /** `config` rows: the names of the settings that changed. */
+  changed?: string[];
 }
 
 export interface HttpChannelReply {

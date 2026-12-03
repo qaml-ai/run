@@ -429,8 +429,9 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
 
   // ---------------------------------------------------------------- Email
   await t.test("email: inbound to the channel address, verified senders only, reply threaded", async () => {
+    const sender = "inbox@example.com";
     const email = await json(await request("/v2/channels", "POST", {
-      kind: "email", definition: "asker", access: { allow: ["maya@example.com"] }, settings: { fromName: "Support" },
+      kind: "email", definition: "asker", access: { allow: [sender] }, settings: { fromName: "Support" },
     }, auth), 201);
     assert.match(email.address, /^agent-[a-z0-9]+@agents\.example$/);
     assert.equal(email.access.mode, "allowlist");
@@ -441,14 +442,17 @@ test("channels: Telegram, Slack, email and http on the channel core", { timeout:
     ].join("\r\n");
     const deliver = (from: string, raw: string) =>
       fetch(`${origin}/cdn-cgi/local/email?from=${encodeURIComponent(from)}&to=${encodeURIComponent(email.address)}`, { method: "POST", body: raw });
-    const spoofed = await deliver("maya@example.com", mail("maya@example.com", "spoof-1@example.com", null));
+    const spoofed = await deliver(sender, mail(sender, "spoof-1@example.com", null));
     assert.ok(spoofed.status < 500, `local email endpoint: ${spoofed.status} ${await spoofed.clone().text()}`);
     await waitFor("unverified refused", async () => (await events(email.id)).events.some((e: any) => e.detail === "unverified_sender"));
-    const real = await deliver("maya@example.com", mail("maya@example.com", "real-1@example.com", "spf=pass smtp.mailfrom=maya@example.com; dkim=pass header.d=example.com; dmarc=pass"));
+    const real = await deliver(sender, mail(`Fixture Sender <${sender}>`, "real-1@example.com", "spf=pass smtp.mailfrom=inbox@example.com; dkim=pass header.d=example.com; dmarc=pass"));
     assert.ok(real.status < 500);
     await waitFor("email reply sent", async () => (await events(email.id)).events.some((e: any) => e.type === "outbound" && e.outcome === "sent"), 20_000);
     const log = await events(email.id);
-    assert.ok(log.events.some((e: any) => e.outcome === "run_started"));
+    assert.deepEqual(log.events.find((e: any) => e.outcome === "access_denied")?.sender, { id: sender });
+    const started = log.events.find((e: any) => e.outcome === "run_started");
+    assert.deepEqual(started?.sender, { id: sender, name: "Fixture Sender" });
+    assert.ok(!("place" in started));
     assert.equal(log.undelivered.length, 0);
   });
 
