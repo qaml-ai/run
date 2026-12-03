@@ -42,9 +42,13 @@ import {
 } from "./skills.ts";
 import {
   ApiError,
+  CONSOLE_SESSION_KEY_NAME,
+  SCAN_LOGIN_SESSION_KEY_NAME,
   accountSettingsPatch,
   extractApiError,
+  isConsoleSignInKeyName,
   normalizeCompactOnIdleConfig,
+  type AccountSettingsPatch,
   type AgentUpsertInput,
   type AuthContext,
   type ChannelWebhookSettings,
@@ -52,6 +56,7 @@ import {
   type DeclaredModelSpec,
   type ProviderApiStyle,
   type ProviderCredentials,
+  type SetupState,
 } from "./types.ts";
 
 export interface TenantProfile {
@@ -100,6 +105,12 @@ export interface ApiKeyView {
   scopes: string[];
   createdAt: number;
   lastUsedAt: number | null;
+}
+
+interface VerifiedApiKey {
+  auth: { tenantId: string; keyId: string; scopes: string[] };
+  isConsoleSignInKey: boolean;
+  isLegacyConsoleKeyCandidate: boolean;
 }
 
 export interface AgentIndexEntry {
@@ -352,15 +363,19 @@ export interface V1MigrationNotice {
 }
 
 export const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
-/** The API key the console's sign-in mints for its own calls: runs made with it are console runs, not API runs. */
-export const CONSOLE_SESSION_KEY_NAME = "console-session";
-const FIRST_API_RUN_KEY = "first_api_run";
+/**
+ * Where #1510's TenantDO kept the first API-key run (KV, `{ at, credential, runId }`) before it moved to
+ * `tenant_profile.first_api_key_run_at`. An object that wrote it is migrated once, at its next start (`ensureSql`).
+ */
+const LEGACY_FIRST_API_RUN_KV = "first_api_run";
 
-/** An account's first run started with its own API key or an agent token (`TenantDO.getFirstApiRun`). */
+/**
+ * An account's first run started with its own API key or an agent token (`TenantDO.getFirstApiRun`): the same record
+ * as `GET /v2/settings` `firstApiKeyRunAt`. `credential` is null for a mark written before it was kept.
+ */
 export interface FirstApiRun {
   at: number;
-  credential: "api_key" | "agent_token";
-  runId: string;
+  credential: "api_key" | "agent_token" | null;
 }
 
 export interface OpsRegisteredTenant {
@@ -526,6 +541,8 @@ const LEDGER_PRUNE_BATCH_ROWS = 5_000;
 /** Longest `lookbackDays` getOpsSnapshot accepts (730); daily aggregates past it are pruned. */
 const OPS_DAILY_RETENTION_DAYS = 730;
 const USAGE_AGENT_RETENTION_DAYS = 400;
+// Before #1327, self-serve console signups used the default key that initTenant created at the profile's timestamp.
+const LEGACY_CONSOLE_KEY_CUTOFF = Date.UTC(2026, 11, 2);
 
 function parseAgentUsageNote(note: string): { agentKey: string; agentId: string } | null {
   const match = /^Agent (.+) \(([^()]+)\)$/.exec(note);
@@ -699,6 +716,9 @@ export class TenantDO extends DurableObject<Env> {
   private voiceSchemaReady = false;
   private consoleAccountsSchemaReady = false;
   private scanLoginSchemaReady = false;
+  private firstApiKeyRunKnown = false;
+  /** The abuse identity kind, once known, for a legacy console key (`recordFirstApiKeyRun`). */
+  private legacyKeyIdentityKind?: "self_serve" | "operator_made" | "operator";
   private lastKeyTouchAt = new Map<string, number>();
   private channelMutation: Promise<unknown> = Promise.resolve();
   /** Vault OAuth refreshes running in this object, one per credential (`compat/vault-oauth.ts`). */
@@ -1050,6 +1070,32 @@ export class TenantDO extends DurableObject<Env> {
     if (!profileColumns.some(({ name }) => name === "browser_session_limit")) {
       this.ctx.storage.sql.exec("ALTER TABLE tenant_profile ADD COLUMN browser_session_limit INTEGER");
     }
+    // Get started (2026-12-02, V2-L20): when a run was first started with an API key or agent token. No backfill.
+    if (!profileColumns.some(({ name }) => name === "first_api_key_run_at")) {
+      this.ctx.storage.sql.exec("ALTER TABLE tenant_profile ADD COLUMN first_api_key_run_at INTEGER");
+    }
+    // Which credential that first run used ('api_key' or 'agent_token'), for the ops new-customer alert.
+    if (!profileColumns.some(({ name }) => name === "first_api_key_run_credential")) {
+      this.ctx.storage.sql.exec("ALTER TABLE tenant_profile ADD COLUMN first_api_key_run_credential TEXT");
+    }
+    // An object that ran #1510's code alone kept the mark in KV: move it into the column once (the column wins when
+    // both are set; an object runs one code version at a time and never goes back, so nothing writes the KV again).
+    // `kv?`: SQLite-backed objects always have it; some unit-test storages don't.
+    const legacyMark = this.ctx.storage.kv?.get<{ at?: unknown; credential?: unknown }>(LEGACY_FIRST_API_RUN_KV);
+    if (legacyMark) {
+      if (typeof legacyMark.at === "number" && Number.isFinite(legacyMark.at)) {
+        const credential = legacyMark.credential === "api_key" || legacyMark.credential === "agent_token" ? legacyMark.credential : null;
+        this.ctx.storage.sql.exec(
+          `UPDATE tenant_profile SET first_api_key_run_at = ?1, first_api_key_run_credential = ?2
+           WHERE id = 1 AND first_api_key_run_at IS NULL`, legacyMark.at, credential,
+        );
+      }
+      this.ctx.storage.kv.delete(LEGACY_FIRST_API_RUN_KV);
+    }
+    // Get started (2026-12-02, V2-L20): 'skipped' or 'done' (PATCH /v2/settings), null before or once cleared.
+    if (!profileColumns.some(({ name }) => name === "setup_state")) {
+      this.ctx.storage.sql.exec("ALTER TABLE tenant_profile ADD COLUMN setup_state TEXT");
+    }
     this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS ops_audit (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1238,10 +1284,12 @@ export class TenantDO extends DurableObject<Env> {
         hard_monthly_cap: number | null;
         default_model: string | null;
         browser_session_limit?: number | null;
+        first_api_key_run_at?: number | null;
       }>(`SELECT * FROM tenant_profile WHERE id = 1`)
       .toArray()[0];
     if (!row) return null;
     if (isScanLoginTenantId(row.tenant_id) && this.scanLoginAccountStatus() === "removed") return null;
+    this.firstApiKeyRunKnown = row.first_api_key_run_at != null;
     return {
       defaultModel: row.default_model,
       id: row.tenant_id,
@@ -1264,6 +1312,31 @@ export class TenantDO extends DurableObject<Env> {
       throw new ApiError(404, "tenant_not_found", "Tenant not found");
     }
     return profile;
+  }
+
+  /**
+   * The account's first run started with an API key or agent token, not the console's own sign-in key (V2-L20). One
+   * row written per account, ever. `readProfileOrNull`, which every run authorization calls, sets the flag from the
+   * column, so later runs run no statement for it, an evicted object included. A legacy console key reads the
+   * identity kind once per object life while the fact is unset (a reclassification shows after the object restarts).
+   */
+  private recordFirstApiKeyRun(credential: "agent_token" | VerifiedApiKey): void {
+    if (this.firstApiKeyRunKnown) return;
+    if (credential !== "agent_token") {
+      if (credential.isConsoleSignInKey) return;
+      if (credential.isLegacyConsoleKeyCandidate) {
+        const kind = this.legacyKeyIdentityKind ?? this.abuseControls().identityKind();
+        if (kind === null) return;
+        this.legacyKeyIdentityKind = kind;
+        if (kind === "self_serve") return;
+      }
+    }
+    this.ctx.storage.sql.exec(
+      `UPDATE tenant_profile SET first_api_key_run_at = ?1, first_api_key_run_credential = ?2
+       WHERE id = 1 AND first_api_key_run_at IS NULL`,
+      Date.now(), credential === "agent_token" ? "agent_token" : "api_key",
+    );
+    this.firstApiKeyRunKnown = true;
   }
 
   private pruneExpiredLeases(now = Date.now()): void {
@@ -1414,6 +1487,11 @@ export class TenantDO extends DurableObject<Env> {
               COUNT(*) FILTER (WHERE model <> 'camelrun/default' AND key_scope IS NOT NULL) AS ownModelInKeySet
        FROM agents_index`,
     ).one();
+    const { setup_state, first_api_key_run_at } = this.ctx.storage.sql.exec<{ setup_state: string | null; first_api_key_run_at: number | null }>(
+      "SELECT setup_state, first_api_key_run_at FROM tenant_profile WHERE id = 1",
+    ).one();
+    const setup: SetupState | null = setup_state === "skipped" || setup_state === "done" ? setup_state : null;
+    if (first_api_key_run_at !== null) this.firstApiKeyRunKnown = true;
     return {
       agents,
       defaultModelBlockedByStarterCredit,
@@ -1421,17 +1499,28 @@ export class TenantDO extends DurableObject<Env> {
       defaultModel: settings.accountDefaultModel,
       platformDefaultModel: settings.platformDefaultModel,
       effectiveDefaultModel: settings.defaultModel,
+      setup,
+      firstApiKeyRunAt: first_api_key_run_at,
     };
   }
 
-  async updateSettings(patch: { defaultModel?: string | null }) {
+  async patchSettings(patch: AccountSettingsPatch) {
     this.requireProfile();
-    const { defaultModel } = accountSettingsPatch(patch);
+    const { defaultModel, setup } = accountSettingsPatch(patch);
     assertModelNotRetired(defaultModel, this.env);
-    if (defaultModel !== undefined) {
-      this.ctx.storage.sql.exec("UPDATE tenant_profile SET default_model = ?1 WHERE id = 1", defaultModel);
-    }
+    this.ctx.storage.transactionSync(() => {
+      if (defaultModel !== undefined) {
+        this.ctx.storage.sql.exec("UPDATE tenant_profile SET default_model = ?1 WHERE id = 1", defaultModel);
+      }
+      if (setup !== undefined) {
+        this.ctx.storage.sql.exec("UPDATE tenant_profile SET setup_state = ?1 WHERE id = 1", setup);
+      }
+    });
     return this.getSettings();
+  }
+
+  async updateSettings(patch: { defaultModel?: string | null }) {
+    return this.patchSettings(patch);
   }
 
   async getMe(): Promise<{
@@ -2344,8 +2433,8 @@ export class TenantDO extends DurableObject<Env> {
 
   private activeApiKeySync(column: "key_hash" | "id", value: string) {
     const row = this.ctx.storage.sql
-      .exec<{ id: string; prefix: string; scopes_json: string; last_used_at: number | null }>(
-        `SELECT id, prefix, scopes_json, last_used_at FROM api_keys WHERE ${column} = ?1 LIMIT 1`,
+      .exec<{ id: string; name: string; prefix: string; scopes_json: string; created_at: number; last_used_at: number | null }>(
+        `SELECT id, name, prefix, scopes_json, created_at, last_used_at FROM api_keys WHERE ${column} = ?1 LIMIT 1`,
         value,
       )
       .toArray()[0];
@@ -2360,13 +2449,13 @@ export class TenantDO extends DurableObject<Env> {
       // Unreadable scopes fall back below, as verification always has.
     }
     // A key stored without usable scopes is a full-access key: the same rule for authentication and for the cap write.
-    return { id: row.id, prefix: row.prefix, lastUsedAt: row.last_used_at, scopes: scopes.length ? scopes : ["*"] };
+    return { id: row.id, name: row.name, createdAt: row.created_at, prefix: row.prefix, lastUsedAt: row.last_used_at, scopes: scopes.length ? scopes : ["*"] };
   }
 
   private verifyApiKeySync(
     profile: TenantProfile,
     keyHash: string,
-  ): { tenantId: string; keyId: string; scopes: string[] } | null {
+  ): VerifiedApiKey | null {
     const row = this.activeApiKeySync("key_hash", keyHash);
     if (!row) return null;
     const now = Date.now();
@@ -2389,9 +2478,9 @@ export class TenantDO extends DurableObject<Env> {
     }
 
     return {
-      tenantId: profile.id,
-      keyId: row.id,
-      scopes: row.scopes,
+      auth: { tenantId: profile.id, keyId: row.id, scopes: row.scopes },
+      isConsoleSignInKey: isConsoleSignInKeyName(row.name),
+      isLegacyConsoleKeyCandidate: row.name === "default" && row.createdAt === profile.createdAt && profile.createdAt < LEGACY_CONSOLE_KEY_CUTOFF,
     };
   }
 
@@ -2401,7 +2490,7 @@ export class TenantDO extends DurableObject<Env> {
     if (this.neverInitialized()) return null;
     const profile = this.readProfileOrNull();
     if (!profile) return null;
-    return this.verifyApiKeySync(profile, keyHash);
+    return this.verifyApiKeySync(profile, keyHash)?.auth ?? null;
   }
 
   private verifyAgentTokenSync(
@@ -4415,18 +4504,13 @@ export class TenantDO extends DurableObject<Env> {
 
     // The HTTP boundary verifies the admin secret before making this RPC.
     let allowAgentToken = true;
-    let callerAuth: AuthContext | null = null;
+    let verifiedKey: VerifiedApiKey | null = null;
     if (params.credKind !== "admin") {
-      const verified = this.verifyApiKeySync(profile, params.tokenHash ?? "");
-      if (!verified) {
+      verifiedKey = this.verifyApiKeySync(profile, params.tokenHash ?? "");
+      if (!verifiedKey) {
         throw new ApiError(401, "unauthorized", "Invalid API key");
       }
-      callerAuth = {
-        kind: "tenant",
-        tenantId: verified.tenantId,
-        keyId: verified.keyId,
-        scopes: verified.scopes,
-      };
+      const callerAuth: AuthContext = { kind: "tenant", ...verifiedKey.auth };
       assertScope(callerAuth, "agent:admin");
       if (params.preacquireRunId || typeof params.input.prompt === "string") {
         assertScope(callerAuth, "agent:run");
@@ -4560,7 +4644,6 @@ export class TenantDO extends DurableObject<Env> {
       if (params.preacquireRunId) {
         this.acquireSlotSync(profile, params.preacquireRunId, agentId);
         slotAcquired = true;
-        if (callerAuth) this.noteFirstApiRunSync(callerAuth, params.preacquireRunId);
         const lookup = getProviderLookupCandidates(this.env, concrete, keyScope);
         if (!lookup.isMock) {
           sealedProviderRow = this.findSealedProviderRow(lookup.candidates, keyScope);
@@ -4584,6 +4667,7 @@ export class TenantDO extends DurableObject<Env> {
         concrete,
       };
     });
+    if (txResult.slotAcquired && verifiedKey) this.recordFirstApiKeyRun(verifiedKey);
 
     let prefetchedProvider: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null } | undefined;
     if (params.preacquireRunId) {
@@ -4660,18 +4744,14 @@ export class TenantDO extends DurableObject<Env> {
     }
 
     let auth: AuthContext;
+    let verifiedKey: VerifiedApiKey | null = null;
     if (params.credKind === "admin") {
       // The HTTP boundary verifies the admin secret before making this RPC.
       auth = { kind: "admin", tenantId: profile.id, scopes: ["*"] };
     } else if (params.credKind === "tenant") {
-      const verified = this.verifyApiKeySync(profile, params.tokenHash ?? "");
-      if (!verified) throw new ApiError(401, "unauthorized", "Invalid API key");
-      auth = {
-        kind: "tenant",
-        tenantId: verified.tenantId,
-        keyId: verified.keyId,
-        scopes: verified.scopes,
-      };
+      verifiedKey = this.verifyApiKeySync(profile, params.tokenHash ?? "");
+      if (!verifiedKey) throw new ApiError(401, "unauthorized", "Invalid API key");
+      auth = { kind: "tenant", ...verifiedKey.auth };
       if (params.operation) {
         assertScope(auth, `agent:${params.operation}`);
       }
@@ -4733,9 +4813,10 @@ export class TenantDO extends DurableObject<Env> {
     let slotAcquired = false;
     if (params.preacquireRunId) {
       this.acquireSlotSync(profile, params.preacquireRunId, agentId);
+      if (runAdmitted && auth.kind === "agent") this.recordFirstApiKeyRun("agent_token");
+      else if (runAdmitted && verifiedKey) this.recordFirstApiKeyRun(verifiedKey);
       slotAcquired = true;
     }
-    if (params.operation === "run" && params.preacquireRunId) this.noteFirstApiRunSync(auth, params.preacquireRunId);
 
     const wantProvider = params.includeProviderCredentials ?? Boolean(params.preacquireRunId);
     const concrete = concreteModelId(model, { DEFAULT_MODEL: params.defaultModel });
@@ -6143,7 +6224,7 @@ export class TenantDO extends DurableObject<Env> {
         "DELETE FROM scan_login_tokens WHERE token_hash = ?1 AND expires_at > ?2 RETURNING id", hash, now,
       ).toArray();
       if (!redeemed.length) return null;
-      this.insertApiKey({ id: key.id, name: "scan-login-session", prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
+      this.insertApiKey({ id: key.id, name: SCAN_LOGIN_SESSION_KEY_NAME, prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
       sql.exec(
         "INSERT INTO scan_login_audit (account_id, ip, token_hash_prefix, created_at) VALUES (?1, ?2, ?3, ?4)",
         account.id, ip, hash.slice(0, 12), now,
@@ -7561,30 +7642,20 @@ export class TenantDO extends DurableObject<Env> {
   }
 
   /**
-   * Records this account's first run started with its own credential: an API key other than the console's session key
-   * (`console-session`), or an agent token. Once ever; the new-customer alert (`new-customer-alerts.ts`) reads it.
-   * Never throws: a run must not fail over a telemetry mark.
+   * The account's first run with its own API key or agent token (`recordFirstApiKeyRun`), or null: none yet, or only
+   * before it was recorded. The same row `getSettings` answers `firstApiKeyRunAt` from.
    */
-  private noteFirstApiRunSync(auth: AuthContext, runId: string): void {
-    try {
-      if (auth.kind !== "tenant" && auth.kind !== "agent") return;
-      if (this.ctx.storage.kv.get(FIRST_API_RUN_KEY)) return;
-      if (auth.kind === "tenant") {
-        const name = this.ctx.storage.sql
-          .exec<{ name: string }>(`SELECT name FROM api_keys WHERE id = ?1 LIMIT 1`, auth.keyId ?? "")
-          .toArray()[0]?.name;
-        if (name === undefined || name === CONSOLE_SESSION_KEY_NAME) return;
-      }
-      const mark: FirstApiRun = { at: Date.now(), credential: auth.kind === "tenant" ? "api_key" : "agent_token", runId };
-      this.ctx.storage.kv.put(FIRST_API_RUN_KEY, mark);
-    } catch (error) {
-      console.error(JSON.stringify({ event: "first_api_run_mark_failed", error: error instanceof Error ? error.message : String(error) }));
-    }
+  async getFirstApiRun(): Promise<FirstApiRun | null> {
+    this.ensureSql();
+    return this.firstApiRunSync();
   }
 
-  /** The account's first run with its own API key or agent token, or null (none yet, or before this was recorded). */
-  async getFirstApiRun(): Promise<FirstApiRun | null> {
-    return this.ctx.storage.kv.get<FirstApiRun>(FIRST_API_RUN_KEY) ?? null;
+  private firstApiRunSync(): FirstApiRun | null {
+    const row = this.ctx.storage.sql.exec<{ at: number | null; credential: string | null }>(
+      "SELECT first_api_key_run_at AS at, first_api_key_run_credential AS credential FROM tenant_profile WHERE id = 1",
+    ).toArray()[0];
+    if (!row || row.at === null) return null;
+    return { at: Number(row.at), credential: row.credential === "api_key" || row.credential === "agent_token" ? row.credential : null };
   }
 
   /**
@@ -7606,7 +7677,7 @@ export class TenantDO extends DurableObject<Env> {
       return true;
     };
     const signup = input.signup && claimedEver("new_customer_alert:signup");
-    const mark = this.ctx.storage.kv.get<FirstApiRun>(FIRST_API_RUN_KEY) ?? null;
+    const mark = this.firstApiRunSync();
     const firstApiRun = mark && claimedEver("new_customer_alert:first_api_run") ? mark : null;
     return { signup, firstApiRun };
   }

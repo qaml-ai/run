@@ -152,6 +152,7 @@ import {
   ApiError,
   errorResponse,
   extractApiError,
+  isConsoleSignInKeyName,
   normalizeCompactOnIdleConfig,
   toApiErrorResponse,
   type AgentUpsertInput,
@@ -473,8 +474,12 @@ app.post("/v2/tokens", async (c) => {
     throw new ApiError(400, "invalid_request", "`scopes` must be an array of non-empty strings");
   }
   assertCanMintScopes(auth, scopes);
-  const minted = await mintTenantApiKey(auth.tenantId);
   const name = body.name?.trim() || "api-key";
+  // The TenantDO tells the console's own keys apart by these names (a console run is not a run from code, V2-L20).
+  if (isConsoleSignInKeyName(name)) {
+    throw new ApiError(400, "invalid_request", "`name` can't be 'console-session' or 'scan-login-session': those name the console's own sign-in keys");
+  }
+  const minted = await mintTenantApiKey(auth.tenantId);
   const created = await getTenantStub(c.env, auth.tenantId).createApiKey({
     id: minted.id,
     name,

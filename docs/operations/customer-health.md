@@ -24,7 +24,7 @@ Per account, over the window:
 | `models` | per model: runs, failed runs and spend (USD micros). The model billed for the run; for a run that never got that far, the agent's model; `camelrun/default` when neither names one | run rows (`billing_model`) |
 | `agents` | `listed` (agents created, at most 200), `with_runs` (any run ever), `read` (read for this report) and `ever_succeeded` (of those read, a completed run ever) | TenantDO agent index, run rows |
 | `activity` | runs in the last 7 UTC days (today included) and in the 7 before; null when the window is under 14 days | run rows |
-| `first_api_run` | the account's first run started with its own API key (not the console's `console-session` key) or an agent token: time and `credential`. Null before one, and for runs before this was recorded (2026-12-03) | TenantDO |
+| `first_api_run` | the account's first run started with its own API key or an agent token: time and `credential`. The same record as `GET /v2/settings` `firstApiKeyRunAt` (`tenant_profile.first_api_key_run_at`), so the rule is that API's: console and scan-login sign-in keys, a pre-2026-12-02 console `default` key, OAuth, the admin key and `whileRunning: "steer"` don't count. Null before one, and for runs before this was recorded | TenantDO |
 | `failed_by_code` | failed runs by error code (`missing_provider_key`, `max_steps_exceeded`, ...) | run rows |
 | `tools` | per tool name, calls and failed calls. A call is failed when it is recorded `ok: false`; pi marks a shell command that exits nonzero that way | run rows (`tool_calls_json`) |
 | `ended_after_tool_failure` | finished runs whose last tool call failed, and how many of those failed | run rows |
@@ -93,8 +93,10 @@ Every cron tick (15 minutes) the Worker reads the tenant registry, keeps account
 - `signup`: only for a signup in the last 6 hours, so turning this on does not page about two weeks of accounts, and a
   missed tick is still caught.
 - `first_api_run`: the first run the account started with its own API key or an agent token. The TenantDO records it
-  when it admits the run (`authorizeAndPrepareRun`), once ever; runs with the console's session key and admin runs do
-  not count. An account whose first API run came before this was recorded alerts on its next one.
+  once, when it admits the run and takes its slot (`recordFirstApiKeyRun`), in the same column `GET /v2/settings`
+  reads for `firstApiKeyRunAt` (see `v2/docs/API_V2.md` for every route that counts). Console and scan-login sign-in
+  keys, a pre-2026-12-02 console `default` key, OAuth and admin runs do not count. An account whose first API run came
+  before this was recorded alerts on its next one.
 
 One alert per account per tick, carrying its due events together: `tenantId`, `events` (`signup`, `first_api_run`),
 `kind`, `signIn`, `signedUpAt`, `firstApiRun` (`at`, `credential`: `api_key` or `agent_token`). Event id
