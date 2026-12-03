@@ -1,6 +1,6 @@
 import runtime, { ChannelDO as CurrentChannelDO } from "../../worker/src/index.ts";
 import { getTenantStub } from "../../worker/src/tenant-rpc.ts";
-import { extractApiError, type Env } from "../../worker/src/types.ts";
+import type { Env } from "../../worker/src/types.ts";
 
 export * from "../../worker/src/index.ts";
 
@@ -51,18 +51,6 @@ export default {
         return Response.json(await stub.configure(cfg));
       }
       case "record-test": await stub.recordTest({ runId: "fixture", status: "ok", ms: 1 }); break;
-      case "reject": return Response.json(await stub.recordInboundRejected(await request.json()));
-      case "ingest-http": {
-        try {
-          return Response.json(await stub.ingestHttp({
-            tenantId: searchParams.get("tenant")!, channelId: channelId!, rawBody: "{}", headers: {}, wait: false,
-          }));
-        } catch (error) {
-          const api = extractApiError(error);
-          if (!api) throw error;
-          return Response.json({ code: api.code }, { status: api.status });
-        }
-      }
       default: return new Response(null, { status: 404 });
     }
     return Response.json({ ok: true });

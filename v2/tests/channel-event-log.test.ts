@@ -63,7 +63,7 @@ test("channel event log in workerd", { timeout: 120_000 }, async t => {
   const classes = { TENANT_DO: "TenantDO", SIGNUP_GUARD_DO: "SignupGuardDO", AGENT_DO: "AgentDO", CHANNEL_DO: "ChannelDO", VOICE_CALL_DO: "VoiceCallDO" };
   writeFileSync(config, JSON.stringify({
     name: "channel-event-log", main: fileURLToPath(new URL("./fixtures/channel-event-log-worker.ts", import.meta.url)),
-    compatibility_date: "2026-03-01", compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+    compatibility_date: "2026-11-05", compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: {
       ADMIN_SECRET: admin, VAULT_SECRET: randomBytes(32).toString("hex"), DEFAULT_MODEL: "mock/echo",
       CHANNEL_TELEGRAM_API_URL: `http://127.0.0.1:${port}/tg`, CHANNEL_SLACK_API_URL: `http://127.0.0.1:${port}/slack`,
@@ -192,7 +192,7 @@ test("channel event log in workerd", { timeout: 120_000 }, async t => {
     assert.deepEqual(lookups.sort(), ["c:C1", "c:C2", "u:U1", "u:U2", "u:USLOW"]);
   });
 
-  await t.test("config rows list changed fields and disabled HTTP refusals are recorded", async () => {
+  await t.test("config rows list changed fields", async () => {
     const http = await create({ kind: "http", scope: "user" });
     const path = `/v2/channels/${http.id}`;
     const latestConfig = () => waitFor("config", async () => (await events(http.id)).find(e => e.type === "config"));
@@ -201,18 +201,10 @@ test("channel event log in workerd", { timeout: 120_000 }, async t => {
     const edited = await latestConfig();
     assert.deepEqual(edited.changed, ["name", "limits"]);
     assert.equal(edited.detail, "status=active");
-    await request(path, "PATCH", { status: "disabled" });
-    assert.deepEqual((await latestConfig()).changed, ["status"]);
+    await request(path, "PATCH", { limits: { perSenderPerDay: 8 } });
+    assert.deepEqual((await latestConfig()).changed, ["limits"]);
     await request(path, "PATCH", {});
     assert.deepEqual((await latestConfig()).changed, []);
-
-    const fixture = `/__test/${http.id}`;
-    const result = await request(fixture + "/ingest-http?tenant=" + tenant.tenantId, "POST", {}, auth, 410);
-    assert.equal(result.code, "channel_disabled");
-    assert.deepEqual(await request(fixture + "/reject", "POST", { detail: "disabled:x" }), { ok: true });
-    const rejected = (await events(http.id)).filter(e => e.type === "inbound" && e.outcome === "rejected");
-    assert.deepEqual(rejected.map(e => e.detail), ["disabled:x", "disabled:disabled_by_owner"]);
-    assert.ok(rejected.every(e => !("sender" in e) && !("place" in e) && !("thread" in e)));
   });
 
   await t.test("a log write arms cleanup on a quiet object with an old schema", async () => {

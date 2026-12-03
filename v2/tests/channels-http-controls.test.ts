@@ -21,7 +21,7 @@ test("HTTP channel controls in workerd", { timeout: 120_000 }, async t => {
   writeFileSync(config, JSON.stringify({
     name: "channels-http-controls",
     main: fileURLToPath(new URL("./fixtures/channels-http-controls-worker.ts", import.meta.url)),
-    compatibility_date: "2026-03-01", compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
+    compatibility_date: "2026-11-05", compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: { ADMIN_SECRET: admin, VAULT_SECRET: newSecret(), DEFAULT_MODEL: "mock/echo", CHANNEL_EMAIL_DOMAIN: "agents.example, mail.example" },
     send_email: [{ name: "CHANNEL_EMAIL" }],
     durable_objects: { bindings: Object.entries(classes).map(([name, class_name]) => ({ name, class_name })),
@@ -142,25 +142,20 @@ test("HTTP channel controls in workerd", { timeout: 120_000 }, async t => {
     await inbound(`/v2/channels/${slack.id}/inbound`, oldSecret);
   });
 
-  await t.test("turn an HTTP adapter off and back on", async () => {
+  await t.test("an HTTP adapter still can't be turned off (V2-L20); a new secret doesn't change that", async () => {
     const secret = newSecret();
     const { id } = await create({ kind: "http", scope: "user", secret });
     const path = `/v2/channels/${id}/inbound`;
-    const disabled = await patch(id, { status: "disabled" });
-    assert.equal(disabled.status, "disabled");
-    assert.equal(disabled.statusReason, "disabled_by_owner");
-    for (const [url, sender] of [[path, secret], [path, auth], [`/channels/webhook/${id}`, secret], [path + "?stream=1", secret]] as const) {
-      const { error } = await inbound(url, sender, 410);
-      assert.equal(error?.code, "channel_disabled");
-      assert.equal(error.message, "This channel is disabled: disabled_by_owner");
+    for (const body of [{ status: "disabled" }, { status: "disabled", secret: newSecret() }]) {
+      const error = await rejectedPatch(id, body);
+      assert.equal(error.code, "invalid_request");
+      assert.match(error.message, /can't be turned off yet/);
     }
-    const rejected = (await events(id)).filter(e => e.type === "inbound" && e.outcome === "rejected");
-    assert.equal(rejected.length, 4);
-    assert.ok(rejected.every(e => e.detail === "disabled:disabled_by_owner"));
+    assert.equal((await get(id)).status, "active");
+    await inbound(path, secret);
     const active = await patch(id, { status: "active" });
     assert.equal(active.status, "active");
     assert.ok(!("statusReason" in active));
-    await inbound(path, secret);
 
     const legacy = await create({ kind: "http", secret });
     const error = await rejectedPatch(legacy.id, { status: "disabled" });
@@ -168,16 +163,6 @@ test("HTTP channel controls in workerd", { timeout: 120_000 }, async t => {
     assert.equal(error.message, "status is for adapter channels; this is a legacy http channel");
     await rejectedPatch(legacy.id, { status: "disabled", secret: newSecret() });
     await inbound(`/v2/channels/${legacy.id}/inbound`, secret);
-  });
-
-  await t.test("a disabled channel refuses inbound before an old ChannelDO can accept it", async () => {
-    const secret = newSecret();
-    const { id } = await create({ kind: "http", scope: "user", secret });
-    await request(`/__test/old-channel/${id}`, "POST");
-    await patch(id, { status: "disabled" });
-    assert.equal((await inbound(`/v2/channels/${id}/inbound`, secret, 410)).error?.code, "channel_disabled");
-    assert.equal(await request<number>(`/__test/ingest-calls/${id}`), 0);
-    assert.ok(!(await events(id)).some(e => e.type === "inbound"));
   });
 
   await t.test("an old TenantDO refuses the whole PATCH", async () => {

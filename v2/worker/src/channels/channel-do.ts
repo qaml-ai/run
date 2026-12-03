@@ -408,10 +408,6 @@ export class ChannelDO extends DurableObject<Env> {
       this.log("inbound", "rejected", { detail: "pending_credentials" });
       throw new ApiError(409, "channel_pending_credentials", "This channel is waiting for its credentials");
     }
-    if (cfg.status === "disabled") {
-      this.log("inbound", "rejected", { detail: `disabled:${cfg.statusReason ?? ""}` });
-      throw new ApiError(410, "channel_disabled", `This channel is disabled${cfg.statusReason ? `: ${cfg.statusReason}` : ""}`);
-    }
     if (!(await adapter.verify(ctx, input.request, verifySecret))) {
       this.log("inbound", "rejected", { detail: "invalid_signature" });
       throw new ApiError(401, "invalid_signature", "Channel request signature is invalid");
@@ -483,12 +479,6 @@ export class ChannelDO extends DurableObject<Env> {
       release: async key => { sql.exec("DELETE FROM dedupe WHERE event_id = ?1", `http:${key}`); },
       log: (outcome, fields) => this.log("inbound", outcome, fields),
     });
-  }
-
-  /** The Worker refused an inbound request before ingestHttp (a turned-off http channel): logged like ingest's. */
-  async recordInboundRejected(input: { detail: string }): Promise<{ ok: true }> {
-    this.log("inbound", "rejected", { detail: String(input.detail).slice(0, 300) });
-    return { ok: true };
   }
 
   /** The console's test panel ran a turn: its outcome goes in the event log too. */

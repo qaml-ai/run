@@ -147,10 +147,6 @@ for await (const event of camel.channels.http(channel.id).stream({ endUser: "use
   right after the call, or send with your API key while you switch. Replies to your `outboundUrl` for runs that
   started before the change are still signed with the old secret. A secret can't be removed: make a new channel
   without one.
-- **Off and on:** `PATCH` `{ "status": "disabled" }` makes every inbound request answer `410 channel_disabled` (the
-  event log records each one), and `{ "status": "active" }` turns it back on. This works on http channels made with a
-  `scope` (the console always sends one); an http channel made with none is a legacy row (its view has no `adapter`)
-  and can't be turned off.
 
 ## Access
 
