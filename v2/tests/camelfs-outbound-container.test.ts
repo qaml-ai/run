@@ -275,6 +275,71 @@ test("egress throughput: limited networking against direct internet", {
   }
 });
 
+// Byte integrity through the egress path (pilot, 2026-12-03: apt through limited networking got one .deb in 6-15 runs
+// with the right size and an 8-80 KiB region holding bytes of a later offset of the same file). A slow, pipelining
+// reader (tests/fixtures/egress-integrity-client.py) fetches bodies whose every 8-byte word names its own offset, over
+// HTTP and HTTPS, through the real container, its egress sidecar and CamelfsEgressGateway; the gateway's origin is this
+// process (Miniflare's outbound service). Opt-in: CAMELFS_TEST_EGRESS_INTEGRITY=1 (CAMELFS_TEST_EGRESS_INTEGRITY_FILES
+// bodies per case, default 60, ~90 MB).
+test("egress integrity: slow, pipelining readers get every byte in order through the gateway", {
+  skip: image && process.env.CAMELFS_TEST_EGRESS_INTEGRITY ? false : "set CAMELFS_TEST_CONTAINER_IMAGE and CAMELFS_TEST_EGRESS_INTEGRITY=1",
+  timeout: 3_600_000,
+}, async (t) => {
+  const bodies = new Map<string, Buffer>();
+  const pattern = (tag: number, size: number): Buffer => {
+    const buf = Buffer.alloc(Math.ceil(size / 8) * 8);
+    const base = BigInt(tag) << 40n;
+    for (let i = 0; i < buf.length; i += 8) buf.writeBigUInt64BE(base | BigInt(i), i);
+    return buf.subarray(0, size);
+  };
+  let served = 0;
+  const call = await startRuntime(t, ["carol"], "camelfs-real-egress-integrity-test", async (req) => {
+    const url = new URL(req.url);
+    const m = /^\/blob\/(\d+)\/(\d+)\/(\d+)$/.exec(url.pathname);
+    if (url.hostname === "example.com" && m) {
+      const [seed, n, size] = [Number(m[1]), Number(m[2]), Number(m[3])];
+      const key = url.pathname;
+      let body = bodies.get(key);
+      if (!body) bodies.set(key, body = pattern((seed << 12) | n, size));
+      served++;
+      // Streamed in irregular pieces with pauses, as a distant origin's body arrives.
+      let at = 0, piece = n;
+      const stream = new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (at >= body!.length) return controller.close();
+          piece = (piece * 1103515245 + 12345) & 0x7fffffff;
+          const len = 1 + (piece % 65536);
+          controller.enqueue(new Uint8Array(body!.subarray(at, at += len)));
+          if (piece % 7 === 0) await new Promise((r) => setTimeout(r, piece % 5));
+        },
+      });
+      return new MfResponse(stream as never, { status: 200, headers: { "Content-Type": "application/octet-stream", "Content-Length": String(size) } });
+    }
+    return mfFetch(req);
+  });
+  const client = readFileSync(fileURLToPath(new URL("./fixtures/egress-integrity-client.py", import.meta.url)), "utf8");
+  const install = `echo ${Buffer.from(client).toString("base64")} | base64 -d > /tmp/eic.py`;
+  const files = Number(process.env.CAMELFS_TEST_EGRESS_INTEGRITY_FILES ?? 60);
+  const rounds = Number(process.env.CAMELFS_TEST_EGRESS_INTEGRITY_ROUNDS ?? 1);
+  // [scheme, pipeline depth, SO_RCVBUF, pause in ms every 4 reads]
+  const cases: Array<[string, number, number, number]> = [
+    ["http", 1, 16384, 2], ["http", 5, 16384, 2], ["https", 1, 16384, 2], ["https", 5, 16384, 2], ["http", 5, 0, 0], ["https", 5, 0, 0],
+  ];
+  const failures: string[] = [];
+  let seed = 1;
+  for (let round = 1; round <= rounds; round++) {
+    for (const [scheme, depth, rcvbuf, delay] of cases) {
+      const [out] = await call<Array<{ exitCode: number; stdout: string; stderr: string }>>("carol", "shell", {
+        commands: [`${install} && timeout 1800 python3 /tmp/eic.py ${scheme} example.com ${files} ${depth} ${rcvbuf} ${delay} ${seed++}`],
+      });
+      for (const line of out!.stdout.split("\n").filter((l) => /^(RESULT|SUMMARY)/.test(l))) console.log(`r${round} ${line}`);
+      if (out!.exitCode !== 0) failures.push(`${scheme} depth=${depth} rcvbuf=${rcvbuf} delay=${delay}: exit ${out!.exitCode} ${out!.stdout.slice(-2000)} ${out!.stderr.slice(-2000)}`);
+    }
+  }
+  console.log(`origin served ${served} bodies`);
+  assert.deepEqual(failures, [], "every body arrived byte-for-byte");
+});
+
 // environment_variable vault credentials (lib/egress-secrets.ts): the sandbox holds placeholders; the egress gateway
 // puts the secret in their place only on HTTPS requests to the credential's allowed hosts. The gateway's own fetches
 // are observed here (Miniflare's outbound service), so the test sees exactly what would leave camelRun.
