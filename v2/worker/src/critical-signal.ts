@@ -4,7 +4,9 @@
  * is not sampled at these volumes. The 15-minute analytics alert (`canary.ts`) pages on one of them with
  * `ops.analytics_alert`. The structured `console.error` line each call site already writes stays as it is.
  */
-import { recordCamelRunAnalytics } from "./analytics.ts";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import { recordCamelRunAnalyticsEffect } from "./analytics.ts";
 
 export const CRITICAL_SIGNALS = [
   "settlement_stuck",
@@ -19,18 +21,18 @@ export const CRITICAL_SIGNALS = [
 ] as const;
 export type CriticalSignal = (typeof CRITICAL_SIGNALS)[number];
 
+const isCriticalSignalValue = Schema.is(Schema.Literals(CRITICAL_SIGNALS));
+
 export function isCriticalSignal(code: string): code is CriticalSignal {
-  return (CRITICAL_SIGNALS as readonly string[]).includes(code);
+  return isCriticalSignalValue(code);
 }
 
-/** Never throws: a failed write must not change what the caller does. */
-export function recordCriticalSignal(
+const recordCriticalSignalEffect = Effect.fn("CriticalSignal.record")(function*(
   analytics: AnalyticsEngineDataset | undefined,
   signal: CriticalSignal,
   fields: { tenantId?: string; agentId?: string; runId?: string; detail?: string; costUsd?: number } = {},
-): void {
-  try {
-    recordCamelRunAnalytics(analytics, {
+): Effect.fn.Return<void> {
+  yield* Effect.suspend(() => recordCamelRunAnalyticsEffect(analytics, {
       event: "critical_signal",
       tenantId: fields.tenantId ?? "",
       agentId: fields.agentId ?? "",
@@ -38,8 +40,17 @@ export function recordCriticalSignal(
       errorCode: signal,
       errorSummary: fields.detail ?? "",
       ...(fields.costUsd !== undefined ? { costUsd: fields.costUsd } : {}),
-    });
-  } catch {
+  })).pipe(Effect.catchDefect(() => {
     // recordCamelRunAnalytics already swallows write errors; this guards a bad argument.
-  }
+    return Effect.void;
+  }));
+});
+
+/** Never throws: a failed write must not change what the caller does. */
+export function recordCriticalSignal(
+  analytics: AnalyticsEngineDataset | undefined,
+  signal: CriticalSignal,
+  fields: { tenantId?: string; agentId?: string; runId?: string; detail?: string; costUsd?: number } = {},
+): void {
+  Effect.runSync(recordCriticalSignalEffect(analytics, signal, fields));
 }

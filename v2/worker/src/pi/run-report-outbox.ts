@@ -1,4 +1,7 @@
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
 import { recordCamelRunAnalytics } from "../analytics.ts";
+import { OUTBOX_CLAIM_MS, OUTBOX_MAX_AGE_MS, outboxBackoffMs, outboxTable, sendOutbox } from "../effect/outbox.ts";
 import { getTenantStub, isMissingRpcMethod } from "../tenant-rpc.ts";
 import type { Env, RunStatus } from "../types.ts";
 
@@ -31,9 +34,8 @@ const lifecycle = new Map<string, RunReport["status"]>([
   ["run_completed", "completed"], ["run_failed", "failed"], ["run_cancelled", "cancelled"],
 ]);
 const statuses = new Set(lifecycle.values());
-const CLAIM_MS = 60_000;
-const MAX_AGE_MS = 7 * 24 * 3_600_000;
 const BATCH = 20;
+const runReportOutbox = outboxTable("run_reports", "run_id", "seq");
 
 export function isRunReport(value: unknown): value is RunReport {
   if (!value || typeof value !== "object") return false;
@@ -67,12 +69,12 @@ export function enqueueRunReport(
      ON CONFLICT(run_id) DO UPDATE SET seq = excluded.seq, status = excluded.status, at = excluded.at,
        error_code = excluded.error_code, provider_error = excluded.provider_error, created_at = excluded.created_at,
        next_attempt_at = excluded.next_attempt_at, attempts = 0 WHERE excluded.seq > run_reports.seq`,
-    runId, seq, status, at, code, provider, at + CLAIM_MS,
+    runId, seq, status, at, code, provider, at + OUTBOX_CLAIM_MS,
   ).rowsWritten > 0;
 }
 
 export function runReportDueAt(sql: SqlStorage): number | null {
-  return sql.exec<{ due: number | null }>("SELECT MIN(next_attempt_at) AS due FROM run_reports").one().due;
+  return runReportOutbox.dueAt(sql);
 }
 
 type Row = {
@@ -81,11 +83,11 @@ type Row = {
 };
 
 /** Single-flight caller. firstNewSeq identifies the first claim made by this isolate (seq survives resets). */
-export async function deliverRunReports(
+export const deliverRunReports = Effect.fn("RunReports.deliver")(function*(
   env: Env, sql: SqlStorage, cfg: { id: string; tenantId: string }, firstNewSeq: number | null,
   stopping: () => boolean, now = Date.now(),
-): Promise<{ full: boolean; retry: boolean }> {
-  const cutoff = now - MAX_AGE_MS;
+) {
+  const cutoff = now - OUTBOX_MAX_AGE_MS;
   const dropped = sql.exec<{ run_id: string; status: string }>(
     `DELETE FROM run_reports WHERE run_id IN (SELECT run_id FROM run_reports WHERE created_at < ? LIMIT ${BATCH})
      RETURNING run_id, status`, cutoff,
@@ -101,9 +103,7 @@ export async function deliverRunReports(
   let full = rows.length === BATCH || dropped.length === BATCH;
   if (!rows.length) return { full, retry: false };
   for (const row of rows) {
-    if (row.next_attempt_at <= now) {
-      sql.exec("UPDATE run_reports SET next_attempt_at = ? WHERE run_id = ?", now + CLAIM_MS, row.run_id);
-    }
+    if (row.next_attempt_at <= now) sql.exec(...runReportOutbox.schedule(row, now + OUTBOX_CLAIM_MS));
   }
   const reports = rows.map(row => ({
     runId: row.run_id, seq: row.seq, status: row.status, at: row.at,
@@ -111,22 +111,21 @@ export async function deliverRunReports(
     ...(row.provider_error ? { providerError: row.provider_error } : {}),
   }));
 
-  const start = Date.now();
-  let failed = false;
+  const start = yield* Clock.currentTimeMillis;
+  const sent = yield* Effect.result(sendOutbox(() => getTenantStub(env, cfg.tenantId).reportRunStates(cfg.id, reports)));
+  const failed = sent._tag === "Failure";
   let errorCode: string | undefined;
-  try {
-    await getTenantStub(env, cfg.tenantId).reportRunStates(cfg.id, reports);
-  } catch (error) {
-    failed = true;
+  if (sent._tag === "Failure") {
+    const error = sent.failure;
     const code = (error as { code?: unknown } | null)?.code;
     errorCode = isMissingRpcMethod(error, "reportRunStates") ? "missing_method" : typeof code === "string" ? code : undefined;
   }
   recordCamelRunAnalytics(env, {
     event: "run_report_flush", tenantId: cfg.tenantId, agentId: cfg.id,
-    status: failed ? "error" : "completed", errorCode, durationMs: Date.now() - start, itemCount: rows.length,
+    status: failed ? "error" : "completed", errorCode, durationMs: (yield* Clock.currentTimeMillis) - start, itemCount: rows.length,
   });
   if (!stopping()) {
-    const finished = Date.now();
+    const finished = yield* Clock.currentTimeMillis;
     if (failed) {
       // One retry time for everything waiting, so a long outage (an old TenantDO) is one wake per retry, not one
       // per run: a failure joins the latest retry already waiting among the rows not sent now.
@@ -135,18 +134,15 @@ export async function deliverRunReports(
          WHERE attempts > 0 AND run_id NOT IN (SELECT value FROM json_each(?))`,
         JSON.stringify(rows.map(row => row.run_id)),
       ).one().next ?? 0;
-      const next = Math.max(waiting, finished + Math.min(3_600_000, 1000 * 2 ** Math.max(...rows.map(row => row.attempts))));
-      for (const row of rows) {
-        sql.exec("UPDATE run_reports SET attempts = attempts + 1, next_attempt_at = ? WHERE run_id = ? AND seq = ?",
-          next, row.run_id, row.seq);
-      }
+      const next = Math.max(waiting, finished + outboxBackoffMs(Math.max(...rows.map(row => row.attempts))));
+      for (const row of rows) sql.exec(...runReportOutbox.schedule(row, next, true));
       sql.exec("UPDATE run_reports SET next_attempt_at = ?1 WHERE attempts > 0 AND next_attempt_at < ?1", next);
     } else {
-      for (const row of rows) sql.exec("DELETE FROM run_reports WHERE run_id = ? AND seq = ?", row.run_id, row.seq);
+      for (const row of rows) sql.exec(...runReportOutbox.remove(row));
       // The TenantDO answers again: whatever waits on a backoff goes now, so the caller re-arms the alarm.
       const backlog = sql.exec("UPDATE run_reports SET next_attempt_at = ?1 WHERE attempts > 0 AND next_attempt_at > ?1", finished);
       if (backlog.rowsWritten > 0) full = true;
     }
   }
   return { full, retry: failed };
-}
+}, (effect) => Effect.runPromise(effect));

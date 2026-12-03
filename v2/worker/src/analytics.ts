@@ -1,4 +1,6 @@
 import type { Pipeline } from "cloudflare:pipelines";
+import * as Effect from "effect/Effect";
+import { ProviderError } from "./effect/errors.ts";
 
 export type CamelRunAnalyticsEventName =
   | "run_completed"
@@ -223,7 +225,9 @@ function pipelineOf(target: AnalyticsTarget): Pipeline<CamelRunAnalyticsRecord> 
  * the caller, and a failure is counted, logged (the first, then every 100th) and written to Analytics Engine as
  * `analytics_pipeline_failed`.
  */
-export function recordCamelRunAnalytics(target: AnalyticsTarget, input: CamelRunAnalyticsEvent): void {
+export const recordCamelRunAnalyticsEffect = Effect.fn("Analytics.record")(function*(
+  target: AnalyticsTarget, input: CamelRunAnalyticsEvent,
+) {
   const analytics = isDataset(target) ? target : target?.ANALYTICS;
   let pipeline: Pipeline<CamelRunAnalyticsRecord> | undefined;
   try {
@@ -269,12 +273,15 @@ export function recordCamelRunAnalytics(target: AnalyticsTarget, input: CamelRun
   } catch {
     return;
   }
-  try {
-    analytics?.writeDataPoint(point);
-  } catch {
-    // Analytics is best-effort and must never affect execution or settlement.
+  // Analytics is best-effort and must never affect execution or settlement.
+  yield* Effect.ignore(Effect.try(() => analytics?.writeDataPoint(point)));
+  if (pipeline && input.event !== "analytics_pipeline_failed") {
+    Effect.runFork(sendToPipeline(pipeline, analytics, point));
   }
-  if (pipeline && input.event !== "analytics_pipeline_failed") sendToPipeline(pipeline, analytics, point);
+});
+
+export function recordCamelRunAnalytics(target: AnalyticsTarget, input: CamelRunAnalyticsEvent): void {
+  Effect.runSync(recordCamelRunAnalyticsEffect(target, input));
 }
 
 /** The Analytics Engine point as a named record (`CamelRunAnalyticsRecord`). */
@@ -309,14 +316,20 @@ export function analyticsRecordOf(point: { blobs: string[]; doubles: number[] },
   };
 }
 
-function sendToPipeline(
+const sendToPipeline = Effect.fn("Analytics.sendToPipeline")((
   pipeline: Pipeline<CamelRunAnalyticsRecord>,
   analytics: AnalyticsEngineDataset | undefined,
   point: { blobs: string[]; doubles: number[] },
-): void {
-  const failed = (error: unknown) => {
+) => Effect.tryPromise({
+  try: () => pipeline.send([analyticsRecordOf(point)]),
+  catch: (error) => new ProviderError({
+    code: "analytics_pipeline_failed",
+    message: sanitizeAnalyticsError(error instanceof Error ? error.message : String(error)),
+  }),
+}).pipe(Effect.match({
+  onSuccess: () => { pipelineStats.sent++; },
+  onFailure: ({ message }) => {
     pipelineStats.failed++;
-    const message = sanitizeAnalyticsError(error instanceof Error ? error.message : String(error));
     pipelineStats.lastError = message;
     if (pipelineStats.failed === 1 || pipelineStats.failed % 100 === 0) {
       console.error(JSON.stringify({ event: "analytics_pipeline_failed", failures: pipelineStats.failed, error: message }));
@@ -325,10 +338,5 @@ function sendToPipeline(
       event: "analytics_pipeline_failed", tenantId: point.blobs[1] ?? "", agentId: point.blobs[2] ?? "",
       runId: point.blobs[3], errorCode: point.blobs[0], errorSummary: message,
     });
-  };
-  try {
-    pipeline.send([analyticsRecordOf(point)]).then(() => { pipelineStats.sent++; }, failed);
-  } catch (error) {
-    failed(error);
-  }
-}
+  },
+})));
