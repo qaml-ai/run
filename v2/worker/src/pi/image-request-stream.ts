@@ -1,3 +1,4 @@
+import * as Effect from "effect/Effect";
 import { parseMarker, type ImageReference } from "./image-request-marker.ts";
 
 export interface ImageBucket {
@@ -235,9 +236,24 @@ function generatorStream(
   }, { highWaterMark: 0 });
 }
 
-async function prepareParts(
+const checkMetadata = Effect.fn("PiImageRequest.checkMetadata")(function*(
+  bucket: ImageBucket, ref: ImageReference, signal: AbortSignal,
+) {
+  const metadata = yield* Effect.tryPromise({
+    try: (interrupted) => {
+      signal.throwIfAborted();
+      return waitFor(bucket.head(ref.key), AbortSignal.any([signal, interrupted]));
+    },
+    catch: (cause) => cause,
+  });
+  signal.throwIfAborted();
+  if (!metadata) return yield* Effect.fail(new Error("Missing image object"));
+  if (metadata.size !== ref.size) return yield* Effect.fail(new Error("Image size changed"));
+});
+
+const prepareParts = Effect.fn("PiImageRequest.prepareParts")(function*(
   parts: Part[], bucket: ImageBucket, options: StreamOptions,
-): Promise<PreparedBody & { abort: (reason: unknown) => void }> {
+) {
   const controller = new AbortController();
   const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
   signal.throwIfAborted();
@@ -250,21 +266,9 @@ async function prepareParts(
     unique.set(ref.key, ref);
   }
   // Metadata-only preflight. At most four HEADs and one open GET body.
-  const pending = unique.values();
-  try {
-    await Promise.all(Array.from({ length: Math.min(4, unique.size) }, async () => {
-      for (const ref of pending) {
-        signal.throwIfAborted();
-        const metadata = await waitFor(bucket.head(ref.key), signal);
-        signal.throwIfAborted();
-        if (!metadata) throw new Error("Missing image object");
-        if (metadata.size !== ref.size) throw new Error("Image size changed");
-      }
-    }));
-  } catch (error) {
-    controller.abort(error);
-    throw error;
-  }
+  yield* Effect.forEach(unique.values(), ref => checkMetadata(bucket, ref, signal), { concurrency: 4, discard: true }).pipe(
+    Effect.tapError(error => Effect.sync(() => controller.abort(error))),
+  );
   signal.throwIfAborted();
 
   const length = parts.reduce((sum, part) => sum + (typeof part === "string"
@@ -277,11 +281,11 @@ async function prepareParts(
   // The caller can await this rejection even if fetch fails before reading.
   void done.catch(() => {});
   return { body: fixed.readable, length, images: refs.length, done, abort };
-}
+});
 
 export async function prepareBody(body: string, bucket: ImageBucket, options: StreamOptions = {}): Promise<PreparedBody> {
   options.signal?.throwIfAborted();
-  return prepareParts(imageParts(body, options.allowReference) ?? [body], bucket, options);
+  return Effect.runPromise(prepareParts(imageParts(body, options.allowReference) ?? [body], bucket, options));
 }
 
 /** Each invocation opens fresh R2 streams, including provider SDK retries. */
@@ -301,7 +305,7 @@ export function streamingFetch(
       throw new Error("Streaming substitution must run before Bedrock SigV4 signing");
     }
 
-    const prepared = await prepareParts(parts, bucket, { ...options, signal });
+    const prepared = await Effect.runPromise(prepareParts(parts, bucket, { ...options, signal }));
     headers.set("content-length", String(prepared.length));
     headers.delete("transfer-encoding");
     // Node fetch requires duplex for streamed bodies. Workers ignores this field.

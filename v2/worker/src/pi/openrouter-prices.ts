@@ -12,6 +12,13 @@
  * when present, else tokens x this table. See `buildBillingUsageEvent` in extensions.ts.
  */
 
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import { HttpClientRequest } from "effect/http";
+import { EgressHttpClient } from "../effect/egress.ts";
+import { ProviderError } from "../effect/errors.ts";
+
 export interface DynamicOpenRouterPrice {
   input: number;
   output: number;
@@ -30,6 +37,7 @@ const REFRESH_MS = 6 * 60 * 60 * 1000;
 const RETRY_AFTER_FAILURE_MS = 5 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 8000;
 const CACHE_MAX_AGE_S = 7 * 24 * 60 * 60;
+const CatalogJson = Schema.fromJsonString(Schema.Unknown);
 
 /** How OpenRouter's live list prices a model id: 0 in and out, a positive price, or -1 / missing (variable). */
 export type OpenRouterListing = "free" | "priced" | "variable";
@@ -143,29 +151,49 @@ async function writeEdgeCache(snap: Snapshot): Promise<void> {
   }
 }
 
-async function refresh(): Promise<void> {
+const fetchPriceTable = Effect.fn("OpenRouter.fetchPriceTable")(function*() {
+  const client = yield* EgressHttpClient;
+  const { response, bytes } = yield* client.fetchWithPolicy(
+    HttpClientRequest.get(MODELS_URL, { headers: { accept: "application/json" } }),
+    {
+      attemptTimeoutMs: FETCH_TIMEOUT_MS,
+      totalTimeoutMs: FETCH_TIMEOUT_MS,
+      maxResponseBytes: Infinity,
+    },
+  ).pipe(Effect.withTracerEnabled(false));
+  const failed = (message: string) => new ProviderError({ code: "openrouter_catalog_failed", message });
+  if (response.status < 200 || response.status >= 300) return yield* failed(`openrouter models ${response.status}`);
+  const json = yield* Schema.decodeUnknownEffect(CatalogJson)(new TextDecoder().decode(bytes)).pipe(
+    Effect.mapError(() => failed("openrouter models: invalid JSON")),
+  );
+  const table = yield* Effect.try({
+    try: () => parseTable(json),
+    catch: () => failed("openrouter models: invalid table"),
+  });
+  if (Object.keys(table.models).length === 0) return yield* failed("openrouter models: empty table");
+  return table;
+});
+
+const refresh = Effect.fn("OpenRouter.refreshPrices")(function*() {
   if (!memo) {
-    const edge = await readEdgeCache();
+    const edge = yield* Effect.promise(readEdgeCache);
     if (edge) memo = edge;
   }
-  if (memo && Date.now() - memo.fetchedAt < REFRESH_MS) return;
-  if (Date.now() < nextAttemptAt) return;
-  try {
-    const res = await fetch(MODELS_URL, {
-      headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
-    if (!res.ok) throw new Error(`openrouter models ${res.status}`);
-    const { models, listed } = parseTable(await res.json());
-    if (Object.keys(models).length === 0) throw new Error("openrouter models: empty table");
-    memo = { fetchedAt: Date.now(), models, listed };
-    nextAttemptAt = 0;
-    await writeEdgeCache(memo);
-  } catch (err) {
-    nextAttemptAt = Date.now() + RETRY_AFTER_FAILURE_MS;
-    console.warn("openrouter price refresh failed; serving stale table if any", err instanceof Error ? err.message : err);
+  const now = yield* Clock.currentTimeMillis;
+  if (memo && now - memo.fetchedAt < REFRESH_MS) return;
+  if (now < nextAttemptAt) return;
+  const result = yield* Effect.result(fetchPriceTable());
+  const fetchedAt = yield* Clock.currentTimeMillis;
+  if (result._tag === "Failure") {
+    nextAttemptAt = fetchedAt + RETRY_AFTER_FAILURE_MS;
+    console.warn("openrouter price refresh failed; serving stale table if any", result.failure.message);
+    return;
   }
-}
+  const snapshot = { fetchedAt, ...result.success };
+  memo = snapshot;
+  nextAttemptAt = 0;
+  yield* Effect.promise(() => writeEdgeCache(snapshot));
+});
 
 /**
  * Warm the price table (a no-op when fresh). Never throws: failures leave the previous table in place, and with no
@@ -173,7 +201,9 @@ async function refresh(): Promise<void> {
  */
 export async function ensureOpenRouterPrices(): Promise<void> {
   if (memo && Date.now() - memo.fetchedAt < REFRESH_MS) return;
-  inflight ??= refresh().finally(() => {
+  inflight ??= Effect.runPromise(refresh().pipe(
+    Effect.provide(EgressHttpClient.layer),
+  )).finally(() => {
     inflight = null;
   });
   await inflight;

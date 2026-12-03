@@ -1,3 +1,6 @@
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import { fromApiError } from "./effect/errors.ts";
 import { modelRetiredError, modelRetirement, type V2ModelCatalogEntry } from "./model-catalog-data.ts";
 import { expandModelAlias, isUnscopedPlatformAzureModel, modelPriceStatus, parsePiModelRef, PLATFORM_AZURE_MODELS } from "./pi/models.ts";
 import { getOpenRouterListing } from "./pi/openrouter-prices.ts";
@@ -17,16 +20,18 @@ import type { Env } from "./types.ts";
  *   listing names the `replacement`. Unlike `retired`, existing agents on it fail too, with `model_retired`;
  * - `context_unknown`: a tenant's model alias with no declared context window (`models` on its provider record).
  */
-export type ModelUnavailableReason =
-  | "no_tenant_key"
-  | "platform_key_missing"
-  | "scope_excludes_platform"
-  | "unpriced"
-  | "not_offered_by_provider"
-  | "batch_only"
-  | "retired"
-  | "model_retired"
-  | "context_unknown";
+export const ModelUnavailableReason = Schema.Literals([
+  "no_tenant_key",
+  "platform_key_missing",
+  "scope_excludes_platform",
+  "unpriced",
+  "not_offered_by_provider",
+  "batch_only",
+  "retired",
+  "model_retired",
+  "context_unknown",
+]);
+export type ModelUnavailableReason = typeof ModelUnavailableReason.Type;
 
 /**
  * Ids pi-ai 1.7.0 dropped, restored in STATIC_CATALOG_ROWS for billing only (model-catalog-data.ts). They still bill
@@ -144,3 +149,11 @@ export function assertModelNotRetired(rawModel: string | null | undefined, env?:
   const retirement = retirementOf(rawModel, env);
   if (retirement) throw modelRetiredError(retirement);
 }
+
+export const assertModelNotRetiredEffect = Effect.fn("Models.assertNotRetired")(function*(
+  rawModel: string | null | undefined,
+  env?: Pick<Env, "DEFAULT_MODEL">,
+) {
+  const retirement = retirementOf(rawModel, env);
+  if (retirement) return yield* fromApiError(modelRetiredError(retirement));
+});

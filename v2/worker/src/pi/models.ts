@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import * as Effect from "effect/Effect";
+import * as Stream from "effect/Stream";
 import {
   calculateCost,
   createAssistantMessageEventStream,
@@ -49,7 +51,9 @@ import {
   type ModelRef,
 } from "@earendil-works/pi-durable";
 import { recordCamelRunAnalytics, type AnalyticsTarget } from "../analytics.ts";
+import { domainFailure, legacy, runLegacy } from "../api/support.ts";
 import { randomId } from "../crypto.ts";
+import { BadRequestError, fromApiError, ProviderError, toApiError, type DomainError } from "../effect/errors.ts";
 import { FILE_LIMITS } from "../lib/limits.ts";
 import { DEFAULT_VM_SIZE, vmUsdPerSecond, type VmSize } from "../lib/vm-size.ts";
 import { lookupJevCost } from "../decision-classifiers.ts";
@@ -76,7 +80,7 @@ import {
 } from "./openrouter-prices.ts";
 import { makeMarker, parseMarker, type ImageReference } from "./image-request-marker.ts";
 import { streamingFetch } from "./image-request-stream.ts";
-import { modelErrorFromProvider, scrubProviderError } from "./provider-errors.ts";
+import { modelFailure, scrubProviderError } from "./provider-errors.ts";
 import { assertMockModelAllowed } from "../lib/runtime-env.ts";
 import { readStoredPiImage } from "./image-storage.ts";
 
@@ -406,22 +410,39 @@ export async function owePendingModelCost(
   tenantId: string,
   input: { refId: string; model: string; generationId: string | null; note: string; agentId?: string; actor?: string },
 ): Promise<void> {
-  await tenantStub(env, tenantId).owePendingCost(input);
+  await runLegacy(owePendingModelCostEffect(env, tenantId, input));
 }
 
+const owePendingModelCostEffect = Effect.fn("Models.owePendingModelCost")(function*(
+  env: Env,
+  tenantId: string,
+  input: Parameters<typeof owePendingModelCost>[2],
+) {
+  yield* legacy(() => tenantStub(env, tenantId).owePendingCost(input));
+});
+
 /** Refuse a cost_reported model on platform credits while an earlier call's cost for it is unresolved. */
-export async function assertModelCostResolved(
+export function assertModelCostResolved(
   env: Env,
   tenantId: string,
   rawModel: string,
   isByok: boolean,
 ): Promise<void> {
+  return runLegacy(assertModelCostResolvedEffect(env, tenantId, rawModel, isByok));
+}
+
+export const assertModelCostResolvedEffect = Effect.fn("Models.assertCostResolved")(function*(
+  env: Env,
+  tenantId: string,
+  rawModel: string,
+  isByok: boolean,
+) {
   if (isByok) return;
-  const ref = parsePiModelRef(rawModel, env);
+  const ref = yield* Effect.try({ try: () => parsePiModelRef(rawModel, env), catch: domainFailure });
   const model = `${ref.provider}/${ref.modelId}`;
   if (modelPriceStatus(model) !== "cost_reported") return;
-  await tenantStub(env, tenantId).assertModelCostResolved(model);
-}
+  yield* legacy(() => tenantStub(env, tenantId).assertModelCostResolved(model));
+});
 
 /**
  * Fail closed before a platform-billed (non-BYOK) model call when the model has no known price, so a model that
@@ -595,7 +616,7 @@ export function prefetchedCredentialsFor(
  * Resolves BYOK and, for platform-billed `openrouter/<id>` models outside the static catalog, warms the OpenRouter
  * price table so the sync price helpers (`hasKnownModelPrice`, `calculatePiCostUsd`, `getModelContextWindow`) work.
  */
-export async function resolveTenantByokProvider(
+export function resolveTenantByokProvider(
   env: Env,
   tenantId: string,
   rawModel: string,
@@ -605,10 +626,20 @@ export async function resolveTenantByokProvider(
   isByok: boolean;
   prefetchedProvider: PrefetchedProvider;
 }> {
-  const resolved = await resolveTenantByokProviderInner(env, tenantId, rawModel, prefetchedProvider, keyScope);
-  if (!resolved.isByok) await warmOpenRouterPrice(rawModel);
-  return resolved;
+  return runLegacy(resolveTenantByokProviderEffect(env, tenantId, rawModel, prefetchedProvider, keyScope));
 }
+
+export const resolveTenantByokProviderEffect = Effect.fn("Models.resolveTenantByokProvider")(function*(
+  env: Env,
+  tenantId: string,
+  rawModel: string,
+  prefetchedProvider?: PrefetchedProvider,
+  keyScope?: string | null,
+) {
+  const resolved = yield* resolveTenantByokProviderInner(env, tenantId, rawModel, prefetchedProvider, keyScope);
+  if (!resolved.isByok) yield* Effect.promise(() => warmOpenRouterPrice(rawModel));
+  return resolved;
+});
 
 /** Warm the OpenRouter price table when `rawModel` is an uncatalogued `openrouter/<id>`. Never throws. */
 export async function warmOpenRouterPrice(rawModel: string): Promise<void> {
@@ -616,19 +647,22 @@ export async function warmOpenRouterPrice(rawModel: string): Promise<void> {
   if (resolved.startsWith("openrouter/") && !lookupCatalogModel(resolved)) await ensureOpenRouterPrices();
 }
 
-async function resolveTenantByokProviderInner(
+const resolveTenantByokProviderInner = Effect.fn("Models.lookupTenantProvider")(function*(
   env: Env,
   tenantId: string,
   rawModel: string,
   prefetchedProvider?: PrefetchedProvider,
   keyScope?: string | null,
-): Promise<{
+): Effect.fn.Return<{
   isByok: boolean;
   prefetchedProvider: PrefetchedProvider;
-}> {
+}, DomainError> {
   const normScope = keyScope?.trim() || null;
   const concrete = concreteModelId(rawModel, env);
-  const { isMock, candidates } = getProviderLookupCandidates(env, concrete, normScope);
+  const { isMock, candidates } = yield* Effect.try({
+    try: () => getProviderLookupCandidates(env, concrete, normScope),
+    catch: domainFailure,
+  });
   if (isMock) {
     return { isByok: false, prefetchedProvider: undefined };
   }
@@ -645,14 +679,14 @@ async function resolveTenantByokProviderInner(
   const stub = tenantStub(env, tenantId);
   let stored: ProviderCredentials | null = null;
   for (const candidate of candidates) {
-    stored = await stub.getProviderSecret(candidate, normScope);
+    stored = yield* legacy(() => stub.getProviderSecret(candidate, normScope));
     if (stored) break;
   }
   return {
     isByok: hasByokCredentials(stored),
     prefetchedProvider: { model: concrete, keyScope: normScope, credentials: stored },
   };
-}
+});
 
 /**
  * A virtual model's real id. `camelrun/default` is the runtime's configured default (env.DEFAULT_MODEL, else
@@ -982,14 +1016,13 @@ function buildFallbackModel(
 }
 
 /** The requested model, or model_context_unknown: an unknown model is never run on guessed limits. */
-function requireKnownModel(model: Model<Api> | undefined, provider: string, modelId: string): Model<Api> {
-  if (model) return model;
-  throw new ApiError(
-    400,
-    "model_context_unknown",
-    `Model '${provider}/${modelId}' is not in the catalog and has no declared context window; declare it in your ` +
+function requireKnownModel(model: Model<Api> | undefined, provider: string, modelId: string) {
+  if (model) return Effect.succeed(model);
+  return Effect.fail(new BadRequestError({
+    code: "model_context_unknown",
+    message: `Model '${provider}/${modelId}' is not in the catalog and has no declared context window; declare it in your ` +
       `provider's \`models\` (contextWindow, maxTokens), or pick one from GET /v2/models`,
-  );
+  }));
 }
 
 function createStaticAuth(
@@ -1257,15 +1290,7 @@ function failedResponseFieldNames(event: unknown): string[] {
 /** Resolves after `ms`, or as soon as `signal` aborts (the next attempt then sees the abort). */
 function abortableDelay(ms: number, signal: AbortSignal | undefined): Promise<void> {
   if (signal?.aborted) return Promise.resolve();
-  return new Promise((resolve) => {
-    const done = () => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", done);
-      resolve();
-    };
-    const timer = setTimeout(done, ms);
-    signal?.addEventListener("abort", done, { once: true });
-  });
+  return Effect.runPromise(Effect.sleep(ms), { signal }).catch(() => undefined);
 }
 
 export function wrapStreamsWithOverrides(
@@ -2156,9 +2181,17 @@ export interface BuildPiModelsOptions {
   getBillingMode?: () => "byok" | "platform" | "";
 }
 
-export async function buildPiModels(options: BuildPiModelsOptions): Promise<MutableModels & {
+type PiModels = MutableModels & {
   usesTenantKey(provider: string, modelId: string): Promise<boolean>;
-}> {
+};
+
+export function buildPiModels(options: BuildPiModelsOptions): Promise<PiModels> {
+  return runLegacy(buildPiModelsEffect(options));
+}
+
+export const buildPiModelsEffect = Effect.fn("Models.buildPiModels")(function*(
+  options: BuildPiModelsOptions,
+): Effect.fn.Return<PiModels, DomainError> {
   const { env, tenantId } = options;
   const imageStorage: RequestImageStorage = {
     tenantId,
@@ -2173,10 +2206,12 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
   };
   const normScope = options.keyScope?.trim() || null;
   const prefetched = options.prefetchedCredentials ?? {};
-  const requestedRef = options.rawModel ? parsePiModelRef(options.rawModel, env) : null;
+  const requestedRef = options.rawModel
+    ? yield* Effect.try({ try: () => parsePiModelRef(options.rawModel, env), catch: domainFailure })
+    : null;
   // A model its provider retired never gets a request (see also the per-request check in wrapStreamsWithOverrides).
   const requestedRetirement = requestedRef ? modelRetirement(`${requestedRef.provider}/${requestedRef.modelId}`) : undefined;
-  if (requestedRetirement) throw modelRetiredError(requestedRetirement);
+  if (requestedRetirement) return yield* fromApiError(modelRetiredError(requestedRetirement));
 
   const lookupSecret: ProviderCredentialLookup = async (provider, scope) => {
     if (Object.prototype.hasOwnProperty.call(prefetched, provider)) {
@@ -2230,7 +2265,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
 
   // Mock models are canned test output: refused on a production runtime (unless ALLOW_MOCK_MODELS=1).
   if (requestedRef?.provider === "mock") {
-    await assertMockModelAllowed(env, `mock/${requestedRef.modelId}`, () => tenantStub(env, tenantId).mockModelsAllowed());
+    yield* legacy(() => assertMockModelAllowed(env, `mock/${requestedRef.modelId}`, () => tenantStub(env, tenantId).mockModelsAllowed()));
   }
 
   const models = createModels();
@@ -2250,7 +2285,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     const azureByok =
       requestedAzureId && isUnscopedPlatformAzureModel(requestedAzureId, normScope)
         ? null
-        : await eagerSecret("azure");
+        : yield* legacy(() => eagerSecret("azure"));
     const azureCatalogModels: Model<Api>[] = Object.values(AZURE_MODELS).map((m) => {
       const cfg = resolveAzurePlatformConfig(env, m.id, { byok: azureByok, keyScope: normScope });
       return {
@@ -2268,7 +2303,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
         keyScope: normScope,
       });
       azureCatalogModels.push(
-        requireKnownModel(
+        yield* requireKnownModel(
           buildFallbackModel(
             "azure",
             requestedRef.modelId,
@@ -2357,7 +2392,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
 
   // 3. OpenAI
   {
-    const initialByok = await eagerSecret("openai");
+    const initialByok = yield* legacy(() => eagerSecret("openai"));
     const defaultBaseUrl = (initialByok?.baseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
     const defaultApi: Api = initialByok?.apiStyle ? apiForStyle(initialByok.apiStyle) : "openai-responses";
     const list: Model<Api>[] = Object.values(OPENAI_MODELS).map((m) => ({
@@ -2366,7 +2401,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
       baseUrl: defaultBaseUrl,
     }));
     if (requestedRef?.provider === "openai" && !list.some((m) => m.id === requestedRef.modelId)) {
-      list.push(requireKnownModel(buildFallbackModel("openai", requestedRef.modelId, defaultApi, defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "openai", requestedRef.modelId));
+      list.push(yield* requireKnownModel(buildFallbackModel("openai", requestedRef.modelId, defaultApi, defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "openai", requestedRef.modelId));
     }
     const resolveOverride = async (model: Model<Api>) => {
       const byok = await getSecret("openai");
@@ -2404,7 +2439,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
 
   // 4. Anthropic
   {
-    const initialByok = await eagerSecret("anthropic");
+    const initialByok = yield* legacy(() => eagerSecret("anthropic"));
     const defaultBaseUrl = (initialByok?.baseUrl || "https://api.anthropic.com").replace(/\/+$/, "");
     const defaultApi: Api = initialByok?.apiStyle ? apiForStyle(initialByok.apiStyle) : "anthropic-messages";
     const list: Model<Api>[] = Object.values(ANTHROPIC_MODELS).map((m) => ({
@@ -2413,7 +2448,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
       baseUrl: defaultBaseUrl,
     }));
     if (requestedRef?.provider === "anthropic" && !list.some((m) => m.id === requestedRef.modelId)) {
-      list.push(requireKnownModel(buildFallbackModel("anthropic", requestedRef.modelId, defaultApi, defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "anthropic", requestedRef.modelId));
+      list.push(yield* requireKnownModel(buildFallbackModel("anthropic", requestedRef.modelId, defaultApi, defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "anthropic", requestedRef.modelId));
     }
     const resolveOverride = async (model: Model<Api>) => {
       const byok = await getSecret("anthropic");
@@ -2451,7 +2486,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
 
   // 5. Gemini (Google Generative AI)
   {
-    const initialByok = await eagerSecret("gemini");
+    const initialByok = yield* legacy(() => eagerSecret("gemini"));
     const defaultBaseUrl = (
       initialByok?.baseUrl || "https://generativelanguage.googleapis.com/v1beta"
     ).replace(/\/+$/, "");
@@ -2463,7 +2498,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
       baseUrl: defaultBaseUrl,
     }));
     if (requestedRef?.provider === "gemini" && !list.some((m) => m.id === requestedRef.modelId)) {
-      list.push(requireKnownModel(buildFallbackModel("gemini", requestedRef.modelId, defaultApi, defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "gemini", requestedRef.modelId));
+      list.push(yield* requireKnownModel(buildFallbackModel("gemini", requestedRef.modelId, defaultApi, defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "gemini", requestedRef.modelId));
     }
     const resolveOverride = async (model: Model<Api>) => {
       const byok = await getSecret("gemini");
@@ -2505,15 +2540,15 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
 
   // 6. OpenRouter (uses lean V2_MODEL_CATALOG + dynamic requested model ID, avoiding 301 KiB openrouter.json bloat)
   {
-    const initialByok = await eagerSecret("openrouter");
-    if (requestedRef?.provider === "openrouter") await warmOpenRouterPrice(`openrouter/${requestedRef.modelId}`);
+    const initialByok = yield* legacy(() => eagerSecret("openrouter"));
+    if (requestedRef?.provider === "openrouter") yield* Effect.promise(() => warmOpenRouterPrice(`openrouter/${requestedRef.modelId}`));
     const defaultBaseUrl = (initialByok?.baseUrl || "https://openrouter.ai/api/v1").replace(/\/+$/, "");
     const defaultApi: Api = initialByok?.apiStyle ? apiForStyle(initialByok.apiStyle) : "openai-completions";
     const list: Model<Api>[] = V2_MODEL_CATALOG.filter((m) => m.provider === "openrouter").map(
       (m) => buildFallbackModel("openrouter", m.modelId, defaultApi, defaultBaseUrl)!,
     );
     if (requestedRef?.provider === "openrouter" && !list.some((m) => m.id === requestedRef.modelId)) {
-      list.push(requireKnownModel(buildFallbackModel("openrouter", requestedRef.modelId, defaultApi, defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "openrouter", requestedRef.modelId));
+      list.push(yield* requireKnownModel(buildFallbackModel("openrouter", requestedRef.modelId, defaultApi, defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "openrouter", requestedRef.modelId));
     }
     const resolveOverride = async (model: Model<Api>) => {
       const byok = await getSecret("openrouter");
@@ -2551,14 +2586,14 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
 
   // 7. OpenAI Codex (BYOK)
   {
-    const initialByok = await eagerSecret("openai-codex");
+    const initialByok = yield* legacy(() => eagerSecret("openai-codex"));
     const defaultBaseUrl = (initialByok?.baseUrl || "https://chatgpt.com/backend-api").replace(/\/+$/, "");
     const list: Model<Api>[] = Object.values(OPENAI_CODEX_MODELS).map((m) => ({
       ...m,
       baseUrl: defaultBaseUrl,
     }));
     if (requestedRef?.provider === "openai-codex" && !list.some((m) => m.id === requestedRef.modelId)) {
-      list.push(requireKnownModel(buildFallbackModel("openai-codex", requestedRef.modelId, "openai-codex-responses", defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "openai-codex", requestedRef.modelId));
+      list.push(yield* requireKnownModel(buildFallbackModel("openai-codex", requestedRef.modelId, "openai-codex-responses", defaultBaseUrl, initialByok?.models?.[requestedRef.modelId]), "openai-codex", requestedRef.modelId));
     }
     models.setProvider(
       createProvider({
@@ -2591,7 +2626,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
   }
   for (const providerId of extraProviders) {
     if (coreProviders.has(providerId)) continue;
-    const byok = await getSecret(providerId);
+    const byok = yield* legacy(() => getSecret(providerId));
     const defaults = OPENAI_COMPAT_DEFAULTS[providerId];
     if (!byok && !defaults) continue;
     const bedrockRuntime = providerId === "amazon-bedrock" && !byok?.apiStyle
@@ -2613,13 +2648,15 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
     }
 
     // Catalogued and declared ids only; the requested id must be one of them.
-    const list: Model<Api>[] = [...modelIds].flatMap((id) => {
+    const list: Model<Api>[] = [];
+    for (const id of modelIds) {
       const built = buildFallbackModel(providerId, id, api, baseUrl, byok?.models?.[id]);
-      if (!built && requestedRef?.provider === providerId && requestedRef.modelId === id) {
-        requireKnownModel(built, providerId, id);
+      if (requestedRef?.provider === providerId && requestedRef.modelId === id) {
+        list.push(yield* requireKnownModel(built, providerId, id));
+      } else if (built) {
+        list.push(built);
       }
-      return built ? [built] : [];
-    });
+    }
     models.setProvider(
       createProvider({
         id: providerId,
@@ -2646,7 +2683,7 @@ export async function buildPiModels(options: BuildPiModelsOptions): Promise<Muta
       return hasByokCredentials(await getSecret(provider));
     },
   });
-}
+});
 
 // ---- `beforeProviderRequest` Hook (outputSchema, OpenRouter privacy) ----
 
@@ -2835,8 +2872,7 @@ function hasReportedUsage(message: AssistantMessage | undefined): message is Ass
 
 /** A failed model call as the HTTP error `/v2/runs` and `/v2/decisions` return: the provider's scrubbed message. */
 function modelApiError(raw: string | undefined): ApiError {
-  const shape = modelErrorFromProvider(raw);
-  return new ApiError(502, shape.code, shape.message, shape.providerError ? { providerError: shape.providerError } : undefined);
+  return toApiError(modelFailure(raw));
 }
 
 export async function* streamPiModel(
@@ -2961,29 +2997,23 @@ export async function* streamPiModel(
   yield { type: "done", stopReason: finalMessage.stopReason, ...meteredResponse(ref, finalMessage) };
 }
 
-export async function completePiModel(
-  req: StreamPiModelRequest,
-): Promise<{
-  text: string;
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens: number;
-  costUsd: number;
-  costPending?: { generationId: string | null };
-  costUnknown?: true;
-  message: AssistantMessage;
-}> {
-  let text = "";
-  let doneChunk: Extract<PiModelStreamChunk, { type: "done" }> | null = null;
-  for await (const chunk of streamPiModel(req)) {
-    if (chunk.type === "text_delta") {
-      text += chunk.delta;
-    } else if (chunk.type === "done") {
-      doneChunk = chunk;
-    }
-  }
+export function completePiModel(req: StreamPiModelRequest) {
+  return runLegacy(completePiModelEffect(req));
+}
+
+export const completePiModelEffect = Effect.fn("Models.completePiModel")(function*(req: StreamPiModelRequest) {
+  type Done = Extract<PiModelStreamChunk, { type: "done" }>;
+  const { text, doneChunk } = yield* Stream.runFold(
+    Stream.fromAsyncIterable(streamPiModel(req), domainFailure),
+    (): { text: string; doneChunk: Done | null } => ({ text: "", doneChunk: null }),
+    (result, chunk) => {
+      if (chunk.type === "text_delta") result.text += chunk.delta;
+      else if (chunk.type === "done") result.doneChunk = chunk;
+      return result;
+    },
+  );
   if (!doneChunk) {
-    throw new ApiError(502, "model_error", "Model stream ended without a terminal message");
+    return yield* new ProviderError({ code: "model_error", message: "Model stream ended without a terminal message" });
   }
   return {
     text,
@@ -2995,4 +3025,4 @@ export async function completePiModel(
     ...(doneChunk.costUnknown ? { costUnknown: true as const } : {}),
     message: doneChunk.message,
   };
-}
+});

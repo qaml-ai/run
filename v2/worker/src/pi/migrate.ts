@@ -1,3 +1,6 @@
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import type {
   AssistantMessage,
   ImageContent,
@@ -81,6 +84,15 @@ export interface ImportedEntryMeta {
 const MAX_TOOL_CALL_ARGS_JSON_LENGTH = 512 * 1024;
 const TRUNCATED_TOOL_CALL_PREVIEW_LENGTH = 4_000;
 
+const decodeToolArguments = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
+
+class PiTranscriptWriteError extends Schema.TaggedError<PiTranscriptWriteError>()("PiTranscriptWriteError", {
+  cause: Schema.Defect(),
+}) {}
+
+const appendPiEntry = <A>(append: () => PromiseLike<A>) =>
+  Effect.tryPromise({ try: append, catch: (cause) => new PiTranscriptWriteError({ cause }) });
+
 function sanitizeLoneSurrogates(text: string): string {
   let out = "";
   for (let i = 0; i < text.length; i++) {
@@ -118,7 +130,7 @@ function safeParseToolArgs(tc: ToolCallInvocation): JsonObject {
   }
   if (tc.argumentsJson) {
     try {
-      const parsed = JSON.parse(tc.argumentsJson);
+      const parsed = decodeToolArguments(tc.argumentsJson);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
         return parsed as JsonObject;
       }
@@ -146,17 +158,13 @@ function formatUserMessageContent(msg: StoredMessage): string {
   return textParts.join("\n");
 }
 
-/**
- * Imports legacy or previously exported messages into a `pi-durable` conversation
- * with strict assistant toolCall / toolResult pairing so provider transcripts stay valid.
- */
-export async function importLegacyTranscriptToPi(
+const importLegacyTranscriptEffect = Effect.fn("PiTranscript.importLegacyTranscript")(function*(
   tx: Tx,
   conversationId: ConversationId,
   legacyCompaction: LegacyCompactionRow | null,
   legacyMessages: readonly StoredMessage[],
   modelRef: ModelRef,
-): Promise<{ importedEntries: number; maxLegacySeq: number; importedMeta: ImportedEntryMeta[] }> {
+): Effect.fn.Return<{ importedEntries: number; maxLegacySeq: number; importedMeta: ImportedEntryMeta[] }, PiTranscriptWriteError> {
   let importedEntries = 0;
   let maxLegacySeq = legacyCompaction?.upToSeq ?? 0;
   const importedMeta: ImportedEntryMeta[] = [];
@@ -177,18 +185,18 @@ export async function importLegacyTranscriptToPi(
       const summaryMsg: UserMessage = {
         role: "user",
         content: wrapCompactionSummary(trimmedSummary),
-        timestamp: legacyCompaction.createdAt || Date.now(),
+        timestamp: legacyCompaction.createdAt || (yield* Clock.currentTimeMillis),
       };
-      await tx.appendEntry(CompactionEntry, conversationId, {
+      yield* appendPiEntry(() => tx.appendEntry(CompactionEntry, conversationId, {
         head: "self",
         model: [summaryMsg],
         data: { reason: "manual" },
-      });
+      }));
       importedEntries++;
     } else {
-      await tx.appendEntry(ResetEntry, conversationId, {
+      yield* appendPiEntry(() => tx.appendEntry(ResetEntry, conversationId, {
         head: "self",
-      });
+      }));
       importedEntries++;
     }
   }
@@ -205,7 +213,7 @@ export async function importLegacyTranscriptToPi(
       const userMsg: UserMessage = {
         role: "user",
         content: formatUserMessageContent(msg),
-        timestamp: msg.createdAt || Date.now(),
+        timestamp: msg.createdAt || (yield* Clock.currentTimeMillis),
       };
       const entryData: JsonObject = {};
       if (msg.runId) entryData.runId = msg.runId;
@@ -216,14 +224,14 @@ export async function importLegacyTranscriptToPi(
         entryData.meta = JSON.parse(JSON.stringify(msg.content.meta)) as JsonValue;
       }
       if (Object.keys(entryData).length > 0) {
-        await tx.appendEntry(CamelRunUserEntry, conversationId, {
+        yield* appendPiEntry(() => tx.appendEntry(CamelRunUserEntry, conversationId, {
           model: [userMsg],
           data: entryData,
-        });
+        }));
       } else {
-        await tx.appendEntry(UserEntry, conversationId, {
+        yield* appendPiEntry(() => tx.appendEntry(UserEntry, conversationId, {
           model: [userMsg],
-        });
+        }));
       }
       importedEntries++;
       continue;
@@ -241,11 +249,11 @@ export async function importLegacyTranscriptToPi(
           model: modelRef.modelId,
           usage: ZERO_USAGE,
           stopReason: "stop",
-          timestamp: msg.createdAt || Date.now(),
+          timestamp: msg.createdAt || (yield* Clock.currentTimeMillis),
         };
-        const appended = await tx.appendEntry(AssistantEntry, conversationId, {
+        const appended = yield* appendPiEntry(() => tx.appendEntry(AssistantEntry, conversationId, {
           model: [assistantMsg],
-        });
+        }));
         recordMeta(appended.id, msg);
         importedEntries++;
         continue;
@@ -288,11 +296,11 @@ export async function importLegacyTranscriptToPi(
           model: modelRef.modelId,
           usage: ZERO_USAGE,
           stopReason: pairedCalls.length > 0 ? "toolUse" : "stop",
-          timestamp: msg.createdAt || Date.now(),
+          timestamp: msg.createdAt || (yield* Clock.currentTimeMillis),
         };
-        const appended = await tx.appendEntry(AssistantEntry, conversationId, {
+        const appended = yield* appendPiEntry(() => tx.appendEntry(AssistantEntry, conversationId, {
           model: [assistantMsg],
-        });
+        }));
         recordMeta(appended.id, msg);
         importedEntries++;
       }
@@ -313,12 +321,12 @@ export async function importLegacyTranscriptToPi(
           toolName: resMsg.content.toolName || "tool",
           content: [{ type: "text", text: textParts.join("\n") }],
           isError: Boolean(resMsg.content.isError),
-          timestamp: resMsg.createdAt || Date.now(),
+          timestamp: resMsg.createdAt || (yield* Clock.currentTimeMillis),
         };
-        const appended = await tx.appendEntry(ToolResultEntry, conversationId, {
+        const appended = yield* appendPiEntry(() => tx.appendEntry(ToolResultEntry, conversationId, {
           model: [toolResultMsg],
           data: { diagnostics: [] },
-        });
+        }));
         recordMeta(appended.id, resMsg);
         importedEntries++;
       }
@@ -326,6 +334,22 @@ export async function importLegacyTranscriptToPi(
   }
 
   return { importedEntries, maxLegacySeq, importedMeta };
+});
+
+/**
+ * Imports legacy or previously exported messages into a `pi-durable` conversation
+ * with strict assistant toolCall / toolResult pairing so provider transcripts stay valid.
+ */
+export function importLegacyTranscriptToPi(
+  tx: Tx,
+  conversationId: ConversationId,
+  legacyCompaction: LegacyCompactionRow | null,
+  legacyMessages: readonly StoredMessage[],
+  modelRef: ModelRef,
+): Promise<{ importedEntries: number; maxLegacySeq: number; importedMeta: ImportedEntryMeta[] }> {
+  return Effect.runPromise(importLegacyTranscriptEffect(tx, conversationId, legacyCompaction, legacyMessages, modelRef).pipe(
+    Effect.mapError(error => error.cause),
+  ));
 }
 
 export function wrapCompactionSummary(summary: string): string {
@@ -348,18 +372,12 @@ export function unwrapCompactionSummary(raw: string): string {
   return trimmed;
 }
 
-/**
- * Copies `pi-durable` entries from a source AgentDO into a forked AgentDO's root conversation,
- * inside `harness.root({ agent, init })` for the first page and `pi.commit` for the rest. A fork is
- * copied in pages, so a `head` that points at an entry from an earlier page is resolved through
- * `resolveHead` (the durable source→target id map the forked DO keeps while seeding).
- */
-export async function copyPiEntriesToConversation(
+const copyEntriesEffect = Effect.fn("PiTranscript.copyEntries")(function*(
   tx: Tx,
   conversationId: ConversationId,
   entries: readonly EntryRecord[],
   resolveHead?: (sourceId: number) => number | undefined,
-): Promise<Map<number, number>> {
+): Effect.fn.Return<Map<number, number>, PiTranscriptWriteError> {
   const idMap = new Map<number, EntryId>();
   const numIdMap = new Map<number, number>();
   for (const entry of entries) {
@@ -374,17 +392,34 @@ export async function copyPiEntriesToConversation(
         head = mapped ?? (earlier === undefined ? "self" : (earlier as unknown as EntryId));
       }
     }
-    const appended = await tx.appendEntry(conversationId, {
+    const appended = yield* appendPiEntry(() => tx.appendEntry(conversationId, {
       kind: entry.kind,
       ...(entry.model !== undefined ? { model: entry.model } : {}),
       ...(entry.data !== undefined ? { data: entry.data as JsonValue } : {}),
       ...(head !== undefined ? { head } : {}),
       ...(entry.edits !== undefined ? { edits: entry.edits } : {}),
-    });
+    }));
     idMap.set(Number(entry.id), appended.id);
     numIdMap.set(Number(entry.id), Number(appended.id));
   }
   return numIdMap;
+});
+
+/**
+ * Copies `pi-durable` entries from a source AgentDO into a forked AgentDO's root conversation,
+ * inside `harness.root({ agent, init })` for the first page and `pi.commit` for the rest. A fork is
+ * copied in pages, so a `head` that points at an entry from an earlier page is resolved through
+ * `resolveHead` (the durable source→target id map the forked DO keeps while seeding).
+ */
+export function copyPiEntriesToConversation(
+  tx: Tx,
+  conversationId: ConversationId,
+  entries: readonly EntryRecord[],
+  resolveHead?: (sourceId: number) => number | undefined,
+): Promise<Map<number, number>> {
+  return Effect.runPromise(copyEntriesEffect(tx, conversationId, entries, resolveHead).pipe(
+    Effect.mapError(error => error.cause),
+  ));
 }
 
 function extractTextFromUserContent(

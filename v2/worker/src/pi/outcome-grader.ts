@@ -1,7 +1,11 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 import { AgentDoc, defineExtension, GenerationTask, hook, type EntryRecord, type Extension, type HookApi } from "@earendil-works/pi-durable";
-import { countCorrections, parseStructuredAnswer } from "./output-grader.ts";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { domainFailure, legacy, runLegacy } from "../api/support.ts";
+import { countCorrectionsEffect, parseStructuredAnswer } from "./output-grader.ts";
 
 /**
  * Outcome grader: a model grades the agent's work against a rubric, and the agent revises until the rubric is met.
@@ -38,6 +42,10 @@ export const MAX_OUTCOME_RUBRIC_CHARS = 100_000;
 const MAX_ITEM_CHARS = 8_000;
 const MAX_WORK_CHARS = 120_000;
 const GRADER_MAX_TOKENS = 4_096;
+const decodeVerdict = Schema.decodeUnknownOption(Schema.Struct({
+  result: Schema.Literals(["satisfied", "needs_revision", "failed"]),
+  explanation: Schema.String,
+}));
 
 export interface OutcomeSpec {
   /** Caller's id for the outcome (the facade's `outc_…`). */
@@ -115,11 +123,11 @@ export function finalTurnMessage(iteration: number, maxIterations: number, expla
 /** Parses a grader answer. Null when it is not a verdict. */
 export function parseVerdict(text: string): { result: OutcomeVerdict; explanation: string } | null {
   const parsed = parseStructuredAnswer(text);
-  if (!parsed.ok || !parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) return null;
-  const v = parsed.value as Record<string, unknown>;
-  if (v.result !== "satisfied" && v.result !== "needs_revision" && v.result !== "failed") return null;
-  if (typeof v.explanation !== "string" || !v.explanation.trim()) return null;
-  return { result: v.result, explanation: v.explanation.trim() };
+  if (!parsed.ok) return null;
+  const verdict = decodeVerdict(parsed.value);
+  if (Option.isNone(verdict)) return null;
+  const explanation = verdict.value.explanation.trim();
+  return explanation ? { result: verdict.value.result, explanation } : null;
 }
 
 function clip(text: string, max: number): string {
@@ -173,11 +181,11 @@ const PAGE = 32;
 const MAX_PAGES = 64;
 
 /** The run's messages since its prompt (the newest user input that is not an outcome input), oldest first. */
-async function runMessages(api: HookApi, context: Context): Promise<Message[]> {
+const runMessages = Effect.fn("OutcomeGrader.runMessages")(function*(api: HookApi, context: Context) {
   const entries: EntryRecord[] = [];
   let cursor: Parameters<HookApi["entries"]>[2];
   outer: for (let pages = 0; pages < MAX_PAGES; pages++) {
-    const page = await api.entries({ order: "descending" }, PAGE, cursor, context);
+    const page = yield* legacy(() => api.entries({ order: "descending" }, PAGE, cursor, context));
     for (const entry of page.items) {
       const first = entry.model?.[0];
       if (first?.role === "user" && !partsText(first.content).startsWith(OUTCOME_MARKER)) break outer;
@@ -187,7 +195,7 @@ async function runMessages(api: HookApi, context: Context): Promise<Message[]> {
     cursor = page.next;
   }
   return entries.reverse().flatMap((e) => [...(e.model ?? [])]);
-}
+});
 
 export interface OutcomeGraderOptions {
   /** The active run's outcome, or null when the run has none. */
@@ -203,67 +211,72 @@ export function createCamelRunOutcomeGraderExtension(options: OutcomeGraderOptio
     name: "camelrun-outcome-grader",
     hooks: [
       hook(GenerationTask, {
-        async onYield(answer, api, context: Context) {
-          const active = options.getOutcome();
-          if (!active) return undefined;
-          const { runId, spec } = active;
-          const iteration = await countCorrections((query, limit, cursor) => api.entries(query, limit, cursor, context), undefined, OUTCOME_MARKER);
-          // The wrap-up turn after `max_iterations_reached` (or a run past its iterations) stands ungraded.
-          if (iteration >= spec.maxIterations) return undefined;
-          const startedAt = api.now();
-          options.onEvaluation(runId, { iteration, startedAt });
-          const ref = (await api.snapshot(AgentDoc, api.conversationId, context))?.model;
-          const model = ref ? api.models.getModel(ref.provider, ref.modelId) : undefined;
-          if (!ref || !model) {
-            options.onEvaluation(runId, { iteration, startedAt, endedAt: api.now(), error: "The agent's model is not available to the grader" });
-            return undefined;
-          }
-          const answerText = partsText(answer.content);
-          const work = workLog(workItems(await runMessages(api, context)));
-          const prompt = outcomeGraderPrompt(spec, iteration, work, answerText);
-          let verdict: ReturnType<typeof parseVerdict> = null;
-          let lastError = "";
-          let usage: NonNullable<OutcomeEvaluation["usage"]> = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-          for (let attempt = 0; attempt < 2 && !verdict; attempt++) {
-            let message: AssistantMessage;
-            try {
-              message = await api.models.completeSimple(
-                model,
-                { systemPrompt: OUTCOME_GRADER_SYSTEM_PROMPT, messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: api.now() }] },
-                {
-                  cacheRetention: "none",
-                  maxTokens: Math.min(GRADER_MAX_TOKENS, model.maxTokens || GRADER_MAX_TOKENS),
-                  ...(context.abortSignal ? { signal: context.abortSignal } : {}),
-                },
-              );
-            } catch (err) {
-              if (context.abortSignal?.aborted) throw err;
-              lastError = `The grader request failed: ${(err instanceof Error ? err.message : String(err)).slice(0, 500)}`;
-              continue;
+        onYield(answer, api, context: Context) {
+          return runLegacy(Effect.gen(function*() {
+            const active = options.getOutcome();
+            if (!active) return undefined;
+            const { runId, spec } = active;
+            const iteration = yield* countCorrectionsEffect((query, limit, cursor) => api.entries(query, limit, cursor, context), undefined, OUTCOME_MARKER);
+            // The wrap-up turn after `max_iterations_reached` (or a run past its iterations) stands ungraded.
+            if (iteration >= spec.maxIterations) return undefined;
+            const startedAt = api.now();
+            options.onEvaluation(runId, { iteration, startedAt });
+            const ref = (yield* legacy(() => api.snapshot(AgentDoc, api.conversationId, context)))?.model;
+            const model = ref ? api.models.getModel(ref.provider, ref.modelId) : undefined;
+            if (!ref || !model) {
+              options.onEvaluation(runId, { iteration, startedAt, endedAt: api.now(), error: "The agent's model is not available to the grader" });
+              return undefined;
             }
-            context.abortSignal?.throwIfAborted();
-            await options.onResponse(message, api);
-            const u = message.usage;
-            if (u) usage = { input: usage.input + u.input, output: usage.output + u.output, cacheRead: usage.cacheRead + u.cacheRead, cacheWrite: usage.cacheWrite + u.cacheWrite };
-            if (message.stopReason === "error" || message.stopReason === "aborted") {
-              lastError = `The grader request failed: ${(message.errorMessage ?? "unknown error").slice(0, 500)}`;
-              continue;
+            const answerText = partsText(answer.content);
+            const work = workLog(workItems(yield* runMessages(api, context)));
+            const prompt = outcomeGraderPrompt(spec, iteration, work, answerText);
+            let verdict: ReturnType<typeof parseVerdict> = null;
+            let lastError = "";
+            let usage: NonNullable<OutcomeEvaluation["usage"]> = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+            for (let attempt = 0; attempt < 2 && !verdict; attempt++) {
+              const response = yield* Effect.result(Effect.tryPromise({
+                try: () => api.models.completeSimple(
+                  model,
+                  { systemPrompt: OUTCOME_GRADER_SYSTEM_PROMPT, messages: [{ role: "user", content: [{ type: "text", text: prompt }], timestamp: api.now() }] },
+                  {
+                    cacheRetention: "none",
+                    maxTokens: Math.min(GRADER_MAX_TOKENS, model.maxTokens || GRADER_MAX_TOKENS),
+                    ...(context.abortSignal ? { signal: context.abortSignal } : {}),
+                  },
+                ),
+                catch: (cause) => cause,
+              }));
+              if (response._tag === "Failure") {
+                const err = response.failure;
+                if (context.abortSignal?.aborted) return yield* domainFailure(err);
+                lastError = `The grader request failed: ${(err instanceof Error ? err.message : String(err)).slice(0, 500)}`;
+                continue;
+              }
+              context.abortSignal?.throwIfAborted();
+              const message = response.success;
+              yield* legacy(() => options.onResponse(message, api));
+              const u = message.usage;
+              if (u) usage = { input: usage.input + u.input, output: usage.output + u.output, cacheRead: usage.cacheRead + u.cacheRead, cacheWrite: usage.cacheWrite + u.cacheWrite };
+              if (message.stopReason === "error" || message.stopReason === "aborted") {
+                lastError = `The grader request failed: ${(message.errorMessage ?? "unknown error").slice(0, 500)}`;
+                continue;
+              }
+              verdict = parseVerdict(partsText(message.content));
+              if (!verdict) lastError = "The grader's answer was not a verdict (a JSON object with result and explanation)";
             }
-            verdict = parseVerdict(partsText(message.content));
-            if (!verdict) lastError = "The grader's answer was not a verdict (a JSON object with result and explanation)";
-          }
-          if (!verdict) {
-            options.onEvaluation(runId, { iteration, startedAt, endedAt: api.now(), error: lastError, usage });
-            return undefined;
-          }
-          const last = iteration + 1 >= spec.maxIterations;
-          const result: OutcomeResult = verdict.result === "needs_revision" && last ? "max_iterations_reached" : verdict.result;
-          options.onEvaluation(runId, { iteration, startedAt, endedAt: api.now(), result, explanation: verdict.explanation, usage });
-          if (verdict.result !== "needs_revision") return undefined;
-          const text = last
-            ? finalTurnMessage(iteration + 1, spec.maxIterations, verdict.explanation)
-            : revisionMessage(iteration + 1, spec.maxIterations, verdict.explanation);
-          return { kind: "continue" as const, continue: text };
+            if (!verdict) {
+              options.onEvaluation(runId, { iteration, startedAt, endedAt: api.now(), error: lastError, usage });
+              return undefined;
+            }
+            const last = iteration + 1 >= spec.maxIterations;
+            const result: OutcomeResult = verdict.result === "needs_revision" && last ? "max_iterations_reached" : verdict.result;
+            options.onEvaluation(runId, { iteration, startedAt, endedAt: api.now(), result, explanation: verdict.explanation, usage });
+            if (verdict.result !== "needs_revision") return undefined;
+            const text = last
+              ? finalTurnMessage(iteration + 1, spec.maxIterations, verdict.explanation)
+              : revisionMessage(iteration + 1, spec.maxIterations, verdict.explanation);
+            return { kind: "continue" as const, continue: text };
+          }));
         },
       }),
     ],

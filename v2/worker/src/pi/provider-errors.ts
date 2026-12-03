@@ -6,13 +6,18 @@
  * only "Run ended unanswered (model_error)" (216 of 458 failed runs in the week to 2026-12-01).
  */
 
-export type ProviderErrorKind =
-  | "rate_limited"
-  | "context_length"
-  | "content_filter"
-  | "model_not_found"
-  | "reasoning_required"
-  | "auth";
+import * as Schema from "effect/Schema";
+import { ProviderError } from "../effect/errors.ts";
+
+export const ProviderErrorKind = Schema.Literals([
+  "rate_limited",
+  "context_length",
+  "content_filter",
+  "model_not_found",
+  "reasoning_required",
+  "auth",
+]);
+export type ProviderErrorKind = typeof ProviderErrorKind.Type;
 
 export const PROVIDER_ERROR_MAX_CHARS = 500;
 
@@ -77,4 +82,8 @@ export function modelErrorFromProvider(raw: string | undefined): ModelErrorShape
   if (!text) return { code: "model_error", message: "The model provider returned an error without a message" };
   const providerError = classifyProviderError(text);
   return { code: "model_error", message: scrubProviderError(text), ...(providerError ? { providerError } : {}) };
+}
+
+export function modelFailure(raw: string | undefined): ProviderError {
+  return new ProviderError(modelErrorFromProvider(raw));
 }

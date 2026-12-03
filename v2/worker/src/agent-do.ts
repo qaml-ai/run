@@ -1,6 +1,28 @@
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import { DurableObject } from "cloudflare:workers";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { EntryRecord } from "@earendil-works/pi-durable";
+import { makeAgentPeriodicAlarm } from "./agent/periodic-alarm.ts";
+import { AgentRunRecords } from "./agent/run-records.ts";
+import { AgentRunQueue } from "./agent/run-queue.ts";
+import {
+  getOpsHealthStats, getOpsRunStats, getOpsRunsOverview, getOpsTranscriptPage,
+  type OpsHealthOptions, type OpsHealthStats, type OpsRunStats, type OpsRunsOverview,
+  type OpsTranscriptOptions, type OpsTranscriptPage,
+} from "./agent/ops.ts";
+import { AgentChannelRuns, type ChannelReplyTemplate } from "./agent/channel-runs.ts";
+import { AgentHistoryImport, type ImportHistoryInput, type ImportHistoryResult } from "./agent/history-import.ts";
+import { AgentEvents, type EventPageOptions } from "./agent/events.ts";
+import { AgentWorkflows, type WorkflowInput } from "./agent/workflows.ts";
+import { AgentOutbox } from "./agent/outbox.ts";
+import { makeAgentMaintenance } from "./agent/maintenance.ts";
+import { makeAgentSchedules, type CreateScheduleInput } from "./agent/schedules.ts";
+import { toApiError } from "./effect/errors.ts";
+import { AgentSockets } from "./agent/sockets.ts";
+import { DoSqlite, type SqlStorageError } from "./effect/do-sqlite.ts";
+import { initializeAgentSql } from "./agent/storage.ts";
 import { recordCamelRunAnalytics } from "./analytics.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { assertModelNotRetired } from "./model-availability.ts";
@@ -8,18 +30,12 @@ import { parseRunBrowserCredentials } from "./browser-session/origin-credentials
 import { BROWSER_REAP_JOB, browserLoopbackAllowed } from "./browser-session/engine.ts";
 import { mintAgentToken, randomId, sealSecret, vaultSecret } from "./crypto.ts";
 import { resolveStoredLanguage } from "./lib/language.ts";
-import { MAX_OUTPUT_SCHEMA_RETRIES, type OutputGrade } from "./pi/output-grader.ts";
-import { normalizeRunOutcome, runOutcomeView } from "./pi/run-outcome.ts";
 import { AlarmJobs, takeLegacyAgentsJobs, type AlarmJob, type AlarmJobOutcome } from "./lib/alarm-jobs.ts";
 import { ChildRunSettled, ClientToolResult, WebhookToolCallback } from "./pi/park-signals.ts";
 import { boundedToolAnswer } from "./pi/custom-tool-parks.ts";
 import {
-  deliverDueParentNotifications,
   enqueueParentNotification,
-  hasDueParentNotification,
   hasParentNotifications,
-  PARENT_NOTIFY_SCHEMA,
-  parentNotificationDueAt,
   type ParentDeliveryOutcome,
   type ParentNotification,
 } from "./pi/parent-notify-outbox.ts";
@@ -28,27 +44,15 @@ import { PI_ACTIVE_INTERVAL_MS, PI_ACTIVE_JOB, PI_WAKE_FN, PiCrashLoopError, PiH
 import { requestsDefaultModel } from "./starter-credit.ts";
 import { concreteModelId, getProviderLookupCandidates } from "./pi/models.ts";
 import {
-  deliverDueSettlements,
   closeRunAgentSegmentSql,
-  ensureRunSettlementColumn,
-  flushAllSettlements,
-  hasDueSettlement,
-  hasUnreconciledRuns,
-  reconcileUnsettledRuns,
-  SETTLEMENT_OUTBOX_SCHEMA,
-  settlementDueAt,
 } from "./pi/settlement-outbox.ts";
-import { deliverRunReports, enqueueRunReport, RUN_REPORT_SCHEMA, runReportDueAt } from "./pi/run-report-outbox.ts";
-import { parseRunFiles } from "./run-files.ts";
-import { computeNextScheduleDue, validateCronExpression, validateScheduleTimeZone } from "./schedules.ts";
+import { enqueueRunReport } from "./pi/run-report-outbox.ts";
+import { computeNextScheduleDue } from "./schedules.ts";
 import { getTenantStub } from "./tenant-do.ts";
 import { correctDefaultModelSnapshot } from "./tenant-rpc.ts";
-import { getChannelStub } from "./channels/stub.ts";
-import type { ChannelRunEvent } from "./channels/types.ts";
 import {
   ApiError,
   DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS,
-  emptyUsage,
   extractApiError,
   normalizeCompactOnIdleConfig,
   toApiErrorResponse,
@@ -56,10 +60,8 @@ import {
   type AgentEventRecord,
   type CompactOnIdleConfig,
   type Env,
-  type PendingInputView,
   type QueueMessagePayload,
   type RpcStub,
-  type RunFile,
   type RunRecord,
   type RunStatus,
   type RunUsage,
@@ -67,19 +69,14 @@ import {
   type StartRunHints,
   type StartRunInput,
   type StoredMessage,
-  type ToolCallSummary,
 } from "./types.ts";
 import {
-  deliverChannelReplyMessage,
   deliverWebhookMessage,
   OPT_IN_WEBHOOK_EVENTS,
-  WebhookRetryableError,
   webhookSubscribes,
 } from "./webhooks.ts";
-import { executeAgentWorkflow, type WorkflowExecutionSummary, type WorkflowRecord } from "./workflows.ts";
+import type { WorkflowRecord } from "./workflows.ts";
 
-/** A stored workflow record (`workflow_runs.record_json`) stays well under the 2 MB DO SQLite row limit. */
-const WORKFLOW_RECORD_MAX_CHARS = 1_000_000;
 import { AGENT_DELETION_VERSION, type AgentDeletionRecord } from "./agent-deletion-record.ts";
 import { startAgentDeletion } from "./agent-deletion.ts";
 import { hasWorkspacePolicy, isRestricted, normalizeWorkspaceAccess, workspaceAccessKey } from "./lib/workspace-access.ts";
@@ -93,48 +90,6 @@ import { headerSealState, needsHeaderSealing, openConfigHeaders, sealConfigHeade
 
 export { computeNextScheduleDue } from "./schedules.ts";
 
-/** The hibernatable-socket tag of compatibility-API streams that take `notice` frames (`notifyCompatWatchers`). */
-const COMPAT_WATCH_TAG = "compat-watch";
-
-/** runtime_kv `import_source:<sourceAgentId>`: how far `importHistory` got appending that source agent's history. */
-interface SourceImportProgress {
-  state: "pending" | "done";
-  /** The last source seq appended; null before the first chunk. */
-  lastSeq: number | null;
-  /** The source's compaction summary is in. */
-  compacted: boolean;
-  /** This agent's message count after the last recorded chunk; null before the append started. */
-  count: number | null;
-}
-
-/**
- * Splits messages exactly as `PiAgentEngine.importV1Messages` batches them (100 rows or 2 MB, never before a tool
- * result), so each chunk passed to it commits in one transaction.
- */
-function importChunks(messages: readonly StoredMessage[]): StoredMessage[][] {
-  const chunks: StoredMessage[][] = [];
-  let current: StoredMessage[] = [];
-  let bytes = 0;
-  for (const msg of messages) {
-    const size = JSON.stringify(msg.content ?? {}).length;
-    if (current.length > 0 && msg.role !== "tool" && (current.length >= 100 || bytes + size > 2 * 1024 * 1024)) {
-      chunks.push(current);
-      current = [];
-      bytes = 0;
-    }
-    current.push(msg);
-    bytes += size;
-  }
-  if (current.length > 0) chunks.push(current);
-  return chunks;
-}
-
-interface WsAttachment {
-  tools: string[];
-  /** Stable for the life of the connection; a parked tool call remembers the socket it went to. */
-  id?: string;
-}
-
 export function getAgentStub(env: Env, agentId: string): RpcStub<AgentDO> {
   if (!agentId) {
     throw new ApiError(400, "missing_agent", "Missing agent identifier");
@@ -142,72 +97,29 @@ export function getAgentStub(env: Env, agentId: string): RpcStub<AgentDO> {
   return env.AGENT_DO.get(env.AGENT_DO.idFromName(agentId)) as unknown as RpcStub<AgentDO>;
 }
 
-/**
- * A run whose tool call is parked on a signal (a child agent, a client's tool result, a webhook callback) holds no
- * invocation. It stays `running` while pi is idle, which the run watch would read as a stuck run and tick every
- * minute. Each park writes a row here (task id, run id, deadline) and removes it when the call wakes or is
- * cancelled; the watch leaves a run alone while it has a row, until the deadline plus PARK_WATCH_GRACE_MS, so a
- * wake that never comes is still reported.
- */
-const PARKED_WAITS_SCHEMA = `
-  CREATE TABLE IF NOT EXISTS parked_waits (
-    task_id INTEGER PRIMARY KEY,
-    run_id TEXT NOT NULL,
-    kind TEXT NOT NULL,
-    until_at INTEGER NOT NULL,
-    call_id TEXT,
-    detail TEXT
-  );
-`;
-const PARK_WATCH_GRACE_MS = 2 * 60_000;
 /** An answered tool call's row stays this long (longer than a callback token lives), so a retried callback is a duplicate. */
 const PARKED_TOMBSTONE_MS = 25 * 3_600_000;
-const RUN_WATCH_INTERVAL_MS = 60_000;
-const RUN_STALL_AFTER_MS = 5 * RUN_WATCH_INTERVAL_MS;
 /**
  * A local tool over the hibernatable WebSocket may run as long as an MCP call. The pending call is
  * in-memory only: an eviction mid-call fails the tool call rather than losing the result silently.
  */
 /** A periodic job already due within this of the wanted time is left alone instead of rewritten. */
-const MAINTENANCE_BUSY_RETRY_MS = 60_000;
-const PERIODIC_JOB_SLACK_MS = 1_000;
-/** Durable events kept per agent (the SSE replay window), trimmed every EVENTS_TRIM_EVERY inserts. */
-const EVENTS_RETAINED = 200;
-const EVENTS_TRIM_EVERY = 32;
-/** Non-required outbox deliveries (run-terminal webhooks, channel replies) are dropped after this many attempts (~25 min). */
-const APP_WEBHOOK_MAX_ATTEMPTS = 12;
 /** The alarm job that writes a Managed Agents session's turn to its memory stores (`syncMemoryMounts`). */
 const MEMORY_SYNC_JOB = "camelrun_memory_sync";
 /** runtime_kv key set once the `agents` package's `cf_agents_jobs` rows were carried over. */
 const LEGACY_JOBS_MIGRATED_KEY = "alarm_jobs_from_cf_agents";
-const RUN_LIFECYCLE_EVENTS = new Set([
-  "run_queued", "run_started", "run_resumed", "input_required",
-  "run_completed", "run_failed", "run_cancelled",
-]);
 const isParentWaitSettled = (status: string): boolean =>
   status === "completed" || status === "failed" || status === "cancelled" || status === "input_required";
 const PARENT_NOTIFY_EVENTS = new Set(["run_completed", "run_failed", "run_cancelled", "input_required"]);
 const CHANNEL_NOTIFY_EVENTS = new Set(["run_completed", "run_failed", "run_cancelled", "input_required"]);
-/** How often a channel turn's streaming text is pushed to its ChannelDO. */
-const CHANNEL_PROGRESS_INTERVAL_MS = 900;
 const EXPECTED_RUN_FAILURES = new Set([
   "insufficient_credits", "monthly_cap_exceeded", "run_spend_limit_exceeded", "spend_limit_exceeded", "input_expired",
   "attachment_invalid", "attachment_size", "model_price_unknown", "recovery_crash_loop", "model_retired",
 ]);
 
-/** One run in `getOpsHealthStats`: when, how it ended and its error code. No content. */
-export interface OpsHealthRun {
-  id: string;
-  startedAt: number;
-  status: string;
-  errorCode: string | null;
-  /** The run's last tool call failed. */
-  lastToolFailed: boolean;
-}
+export type { OpsHealthRun } from "./agent/ops.ts";
 
 export class AgentDO extends DurableObject<Env> {
-  private static readonly MAINTENANCE_FAILURE_BACKOFF_MS = [60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000] as const;
-  private static readonly MAINTENANCE_MAX_FAILURES = 5;
   private sqlReady = false;
   private cachedConfig: AgentConfig | null = null;
   private preRunHints = new Map<string, StartRunHints & { refreshSlot?: boolean }>();
@@ -221,24 +133,9 @@ export class AgentDO extends DurableObject<Env> {
   private inputResumeWork: Promise<RunRecord> | null = null;
   private readonly auxiliaryWork = new Set<Promise<unknown>>();
   /** Workflows executing in this isolate. A `running` row not in here was cut off by a restart. */
-  private readonly activeWorkflows = new Set<string>();
   /** Set for good once a deletion begins: the marker is persisted (`agent_deletion`), so it survives eviction. */
   private destroying = AgentDO.deletionMarked(this.ctx.storage.sql);
   private storageGeneration = 0;
-  private runWaiters = new Map<string, Array<(rec: RunRecord) => void>>();
-  private lastDreamedSeq = 0;
-  private lastIdleCompactedSeq = 0;
-  private dreamFailures = 0;
-  private dreamFailedSeq = 0;
-  private dreamRetryAfter = 0;
-  private idleCompactionFailures = 0;
-  private idleCompactionFailedSeq = 0;
-  private idleCompactionRetryAfter = 0;
-  private lastEventSeq = 0;
-  private eventSeqReservedUntil = 0;
-  private eventSeqLoaded = false;
-  private ephemeralEvents: AgentEventRecord[] = [];
-  private readonly lastRunActivityAt = new Map<string, number>();
   private repoProvisioning?: Promise<{ repoId: string; lineage: string; branch: string }>;
   private piEngine: PiAgentEngine | null = null;
   private periodicRanInAlarm = false;
@@ -246,6 +143,140 @@ export class AgentDO extends DurableObject<Env> {
   private readonly alarmJobs = new AlarmJobs(this.ctx.storage, {
     onDrop: (job, failures, error) => this.reportAlarmJobFailure("alarm_job_dropped", job, failures, error),
     onRepeatedFailure: (job, failures, error) => this.reportAlarmJobFailure("alarm_job_failing", job, failures, error),
+  });
+
+  private readonly runRecords = new AgentRunRecords({
+    sql: () => this.ctx.storage.sql,
+    readConfigOrNull: () => this.readConfigOrNull(),
+    requireConfig: () => this.requireConfig(),
+    getActiveOverlay: (runId) => this.piEngine?.getActiveRunOverlay(runId) ?? null,
+  });
+
+  private readonly runQueue = new AgentRunQueue({
+    env: this.env,
+    sql: () => this.ctx.storage.sql,
+    isDeleting: () => this.destroying,
+    sqlReady: () => this.sqlReady,
+    storageGeneration: () => this.storageGeneration,
+    preRunHints: this.preRunHints,
+    activeRunId: () => this.activeRunId,
+    setActiveRunId: (id) => { this.activeRunId = id; },
+    drain: () => this.queueDrain,
+    setDrain: (pending) => { this.queueDrain = pending; },
+    startDrain: () => this.drainRunQueue(),
+    executeSingleRunWithLease: (...args) => this.executeSingleRunWithLease(...args),
+    assertNotForkSeeding: () => this.assertNotForkSeeding(),
+    readConfigOrNull: () => this.readConfigOrNull(),
+    requireConfig: () => this.requireConfig(),
+    sealStoredHeaders: () => this.sealStoredHeaders(),
+    ensurePiEngine: () => this.ensurePiEngine(),
+    waitForRunSettlement: (id) => this.runRecords.waitForRunSettlement(id),
+    notifyRunWaiters: (id) => this.runRecords.notifyRunWaiters(id),
+    releaseUnusedPreacquiredHint: (tenantId, hints) => this.releaseUnusedPreacquiredHint(tenantId, hints),
+    materializeRunRecord: (id) => this.runRecords.materializeRunRecord(id),
+    followerIdsFor: (id) => this.followerIdsFor(id),
+    finalizeFollowers: (run, ids) => this.finalizeFollowers(run, ids),
+    logRunLifecycle: (id, event, code) => this.logRunLifecycle(id, event, code),
+    runActor: (id) => this.runActor(id),
+    runSpendLimit: (id) => this.runSpendLimit(id),
+    runOutputSchemaRetries: (id) => this.runOutputSchemaRetries(id),
+    noteNewWatch: () => this.channelRuns.noteNewWatch(),
+    broadcastEphemeralEvent: (id, type, data) => this.broadcastEphemeralEvent(id, type, data),
+    recordAndBroadcastEvent: (id, type, data) => this.recordAndBroadcastEvent(id, type, data),
+    recordTerminalRunAnalytics: (id, model) => this.recordTerminalRunAnalytics(id, model),
+    transactionSync: (work) => this.transactionSync(work),
+    scheduleNextAlarm: () => this.scheduleNextAlarm(),
+    waitUntil: (work) => this.ctx.waitUntil(work),
+  });
+
+  private readonly schedules = makeAgentSchedules({
+    sql: () => this.ctx.storage.sql,
+    ensureSql: () => this.ensureSql(),
+    assertNotDeleting: () => this.assertNotDeleting(),
+    scheduleNextAlarm: () => this.scheduleNextAlarm(),
+  });
+
+  private readonly maintenance = makeAgentMaintenance({
+    sql: () => this.ctx.storage.sql,
+    sqlReady: () => this.sqlReady,
+    isDeleting: () => this.destroying,
+    activeRunId: () => this.activeRunId,
+    readConfigOrNull: () => this.readConfigOrNull(),
+    jobs: this.alarmJobs,
+    trackAuxiliaryWork: (work) => this.trackAuxiliaryWork(work),
+    getLatestMessageMeta: () => this.ensurePiEngine().getLatestMessageMeta(),
+    consolidateDream: () => this.ensurePiEngine().consolidateDream(),
+    runIdleCompaction: (cfg, latestAt) => this.ensurePiEngine().runIdleCompaction(cfg, latestAt),
+    scheduleNextAlarm: () => this.scheduleNextAlarm(),
+  });
+
+  private readonly periodicAlarm = makeAgentPeriodicAlarm({
+    sql: () => this.ctx.storage.sql,
+    isDeleting: () => this.destroying,
+    sqlReady: () => this.sqlReady,
+    readConfigOrNull: () => this.readConfigOrNull(),
+    requireConfig: () => this.requireConfig(),
+    alarmJobs: () => this.alarmJobs,
+    activeRunId: () => this.activeRunId,
+    ensurePiEngine: () => this.ensurePiEngine(),
+    parkedWaitsExist: () => this.parkedWaitsExist(),
+    parentNotificationsExist: () => this.parentNotificationsExist(),
+    hasReconcilablePendingChannelReplies: () => this.hasReconcilablePendingChannelReplies(),
+    lastActivityAt: (runId) => this.events.lastActivityAt(runId),
+    maintenance: this.maintenance,
+  });
+
+  private readonly channelRuns = new AgentChannelRuns({
+    env: this.env,
+    sql: () => this.ctx.storage.sql,
+    isDeleting: () => this.destroying,
+    sqlReady: () => this.sqlReady,
+    ensureSql: () => this.ensureSql(),
+    readConfigOrNull: () => this.readConfigOrNull(),
+    requireConfig: () => this.requireConfig(),
+    materializeRunRecordOrNull: (runId) => this.runRecords.materializeRunRecordOrNull(runId),
+    enqueueOutboundDelivery: (message) => this.enqueueOutboundDelivery(message),
+    waitUntil: (work) => this.ctx.waitUntil(work),
+    scheduleNextAlarm: () => this.scheduleNextAlarm(),
+    reconcileTransaction: (work) => {
+      if (typeof this.ctx.storage.transactionSync === "function") this.transactionSync(work);
+      else work();
+    },
+  });
+
+  private readonly historyImport = new AgentHistoryImport({
+    env: this.env,
+    sql: () => this.ctx.storage.sql,
+    engine: () => this.ensurePiEngine(),
+    source: (sourceId) => getAgentStub(this.env, sourceId),
+  });
+
+  private readonly workflows = new AgentWorkflows({
+    env: this.env,
+    sql: () => this.ctx.storage.sql,
+    isDeleting: () => this.destroying,
+    ensureSql: () => this.ensureSql(),
+    requireConfig: () => this.requireConfig(),
+    engine: () => this.ensurePiEngine(),
+    trackAuxiliaryWork: (work) => this.trackAuxiliaryWork(work),
+    startRun: (body) => this.enqueueOrRunPi(body),
+  });
+
+  private readonly sockets = new AgentSockets({
+    getContext: () => this.ctx,
+    ensureSql: () => this.ensureSql(),
+    ensureWatchingActiveRun: () => this.ensureWatchingActiveRun(),
+    parkedWaitsExist: () => this.parkedWaitsExist(),
+    deliverToolAnswer: (taskId, callId, answer) => this.ensurePiEngine().deliverSignal(taskId, ClientToolResult, callId, answer),
+  });
+
+  private readonly events = new AgentEvents({
+    sql: () => this.ctx.storage.sql,
+    dispatch: (record) => this.sockets.dispatchLiveEvent(record),
+    queueRunReport: (runId, seq, type, now, error) => this.queueRunReport(runId, seq, type, now, error),
+    onDurableEvent: (record) => this.onDurableEvent(record),
+    noteChannelProgress: (runId, type, data) => this.channelRuns.noteChannelProgress(runId, type, data),
+    logRunLifecycle: (runId, type, code) => this.logRunLifecycle(runId, type, code),
   });
 
   private reportAlarmJobFailure(
@@ -276,42 +307,42 @@ export class AgentDO extends DurableObject<Env> {
         readConfigOrNull: () => this.readConfigOrNull(),
         isDestroying: () => this.destroying,
         ensureAgentRepository: () => this.ensureAgentRepository(),
-        hasWebSocketTool: (name: string) => this.findSocketForTool(name) !== null,
+        hasWebSocketTool: (name: string) => this.sockets.findSocketForTool(name) !== null,
         dispatchWebSocketTool: (name, args, callId, onSocket) =>
-          this.dispatchWebSocketTool(name, args, callId, onSocket),
+          this.sockets.dispatchWebSocketTool(name, args, callId, onSocket),
         recordAndBroadcastEvent: (runId, type, data) =>
           this.recordAndBroadcastEvent(runId, type, data),
         broadcastEphemeralEvent: (runId, type, data) =>
           this.broadcastEphemeralEvent(runId, type, data),
-        hasEventSubscribers: () => this.ctx.getWebSockets().length > 0 || this.activeRunStreamsToChannel(),
+        hasEventSubscribers: () => this.ctx.getWebSockets().length > 0 || this.channelRuns.activeRunStreamsToChannel(this.activeRunId),
         enqueueAppWebhook: (tenantId, eventType, payload, options) =>
           this.enqueueAppWebhook(tenantId, eventType, payload, options?.retry ?? true, false, options?.eventId, options?.outlivesAgent === true),
         scheduleNextAlarm: () => this.scheduleNextAlarm(),
-        materializeRunRecord: (runId) => this.materializeRunRecord(runId),
+        materializeRunRecord: (runId) => this.runRecords.materializeRunRecord(runId),
         recordTerminalRunAnalytics: (runId) => this.recordTerminalRunAnalytics(runId),
-        waitForRunSettlement: (runId) => this.waitForRunSettlement(runId),
-        notifyRunWaiters: (runId) => this.notifyRunWaiters(runId),
+        waitForRunSettlement: (runId) => this.runRecords.waitForRunSettlement(runId),
+        notifyRunWaiters: (runId) => this.runRecords.notifyRunWaiters(runId),
         setActiveRunId: (runId) => {
           this.activeRunId = runId;
         },
         getActiveRunId: () => this.activeRunId,
         onRunTerminalInTx: (runId, replyText) => {
-          this.flushPendingChannelReplyInTx(runId, replyText);
+          this.channelRuns.flushPendingChannelReplyInTx(runId, replyText);
         },
         onRunSettled: (runId) => {
           if (this.destroying || !this.sqlReady) return;
           this.ensurePiEngine().harness.noteRunSettled();
           // Ephemeral browser sessions of the run close; its browser tokens leave every session.
           this.ctx.waitUntil(this.ensurePiEngine().browserSessions().onRunSettled(runId).catch(() => {}));
-          const rec = this.materializeRunRecordOrNull(runId);
+          const rec = this.runRecords.materializeRunRecordOrNull(runId);
           if (rec) {
-            this.flushPendingChannelReply(runId, rec.text);
+            this.channelRuns.flushPendingChannelReply(runId, rec.text);
             const followerIds = this.followerIdsFor(runId);
             if (followerIds.length > 0) {
               this.finalizeFollowers(rec, followerIds);
               for (const fid of followerIds) {
-                this.flushPendingChannelReply(fid, rec.text);
-                this.notifyRunWaiters(fid);
+                this.channelRuns.flushPendingChannelReply(fid, rec.text);
+                this.runRecords.notifyRunWaiters(fid);
               }
             }
           }
@@ -367,248 +398,38 @@ export class AgentDO extends DurableObject<Env> {
     return this.piEngine;
   }
 
+  private serviceContext?: Context.Context<DoSqlite | AgentOutbox>;
+
+  private services(): Context.Context<DoSqlite | AgentOutbox> {
+    if (this.serviceContext) return this.serviceContext;
+    const storage = DoSqlite.fromStorage(this.ctx.storage);
+    const outbox = AgentOutbox.layer(this.env, () => this.ctx.storage.sql, () => this.readConfigOrNull());
+    return this.serviceContext = Effect.runSync(
+      Effect.scoped(Effect.gen(function*() {
+        return Context.merge(yield* Layer.build(storage), yield* Layer.build(outbox));
+      })),
+    );
+  }
+
+  private get outboxStore(): typeof AgentOutbox.Service {
+    return Context.get(this.services(), AgentOutbox);
+  }
+
+  private runAgentStorage<A>(operation: Effect.Effect<A, SqlStorageError, DoSqlite>): A {
+    return Effect.runSyncWith(this.services())(operation.pipe(Effect.mapError((error) => error.cause)));
+  }
+
+  private transactionSync(operation: () => void): void {
+    this.runAgentStorage(Effect.flatMap(DoSqlite, (db) => db.transactionSync(operation)));
+  }
+
   private ensureSql(): void {
     if (this.sqlReady) return;
-    this.ctx.storage.sql.exec(`
-      CREATE TABLE IF NOT EXISTS config (
-        id INTEGER PRIMARY KEY CHECK (id = 1),
-        config_json TEXT NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS pi_entry_meta (
-        entry_id INTEGER PRIMARY KEY,
-        run_id TEXT,
-        meta_json TEXT,
-        repo_commit TEXT
-      );
-      CREATE TABLE IF NOT EXISTS runs (
-        id TEXT PRIMARY KEY,
-        idempotency_key TEXT UNIQUE,
-        status TEXT NOT NULL,
-        while_running TEXT NOT NULL DEFAULT 'queue',
-        prompt TEXT NOT NULL,
-        output_schema_json TEXT,
-        batched_into TEXT,
-        text TEXT NOT NULL DEFAULT '',
-        output_json TEXT,
-        tool_calls_json TEXT NOT NULL DEFAULT '[]',
-        files_changed_json TEXT NOT NULL DEFAULT '[]',
-        usage_json TEXT NOT NULL DEFAULT '{"inputTokens":0,"outputTokens":0,"costUsd":0,"vmMs":0,"agentMs":0}',
-        error_json TEXT,
-        max_steps INTEGER NOT NULL DEFAULT 0,
-        started_at INTEGER NOT NULL,
-        ended_at INTEGER,
-        baseline_entry_id INTEGER,
-        pi_progress_json TEXT,
-        agent_seg_started_at INTEGER,
-        billing_model TEXT,
-        billing_key_scope TEXT
-      );
-      CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, started_at ASC);
-      CREATE TABLE IF NOT EXISTS run_files (
-        run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
-        files_json TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS events (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT,
-        run_id TEXT,
-        type TEXT NOT NULL,
-        data_json TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, seq ASC);
-      CREATE TABLE IF NOT EXISTS app_webhook_deliveries (
-        id TEXT PRIMARY KEY,
-        message_json TEXT NOT NULL,
-        next_attempt_at INTEGER NOT NULL,
-        attempts INTEGER NOT NULL DEFAULT 0,
-        required INTEGER NOT NULL DEFAULT 1
-      );
-      CREATE INDEX IF NOT EXISTS idx_app_webhook_deliveries_due ON app_webhook_deliveries(next_attempt_at);
-      CREATE TABLE IF NOT EXISTS pending_channel_replies (
-        run_id TEXT PRIMARY KEY,
-        message_json TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS channel_run_watches (
-        run_id TEXT PRIMARY KEY,
-        channel_id TEXT NOT NULL,
-        tenant_id TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        stream INTEGER NOT NULL DEFAULT 0
-      );
-      CREATE TABLE IF NOT EXISTS inputs (
-        id TEXT PRIMARY KEY,
-        run_id TEXT NOT NULL,
-        tool_call_id TEXT NOT NULL,
-        kind TEXT NOT NULL,
-        prompt_json TEXT NOT NULL,
-        status TEXT NOT NULL,
-        answer_json TEXT,
-        pending_turn_json TEXT,
-        expires_at INTEGER NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS idx_inputs_run ON inputs(run_id, status);
-      CREATE TABLE IF NOT EXISTS schedules (
-        id TEXT PRIMARY KEY,
-        interval_seconds INTEGER,
-        cron_expr TEXT,
-        time_zone TEXT,
-        prompt TEXT NOT NULL,
-        next_due_at INTEGER NOT NULL,
-        enabled INTEGER NOT NULL DEFAULT 1
-      );
-      CREATE TABLE IF NOT EXISTS children (
-        id TEXT PRIMARY KEY,
-        child_agent_id TEXT NOT NULL,
-        child_agent_key TEXT NOT NULL DEFAULT '',
-        parent_run_id TEXT,
-        status TEXT NOT NULL,
-        result_json TEXT
-      );
-      CREATE TABLE IF NOT EXISTS workflow_runs (
-        id TEXT PRIMARY KEY,
-        scope TEXT NOT NULL,
-        status TEXT NOT NULL,
-        record_json TEXT NOT NULL,
-        started_at INTEGER NOT NULL,
-        ended_at INTEGER
-      );
-      CREATE INDEX IF NOT EXISTS idx_workflow_runs_scope ON workflow_runs(scope, status);
-      CREATE TABLE IF NOT EXISTS step_cache (
-        scope TEXT NOT NULL,
-        step_key TEXT NOT NULL,
-        result_json TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        PRIMARY KEY (scope, step_key)
-      );
-      CREATE TABLE IF NOT EXISTS vm_session (
-        branch TEXT PRIMARY KEY,
-        vm_id TEXT NOT NULL,
-        lease_expires_at INTEGER NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS runtime_kv (
-        k TEXT PRIMARY KEY,
-        v TEXT NOT NULL
-      );
-    `);
-    this.ctx.storage.sql.exec(SETTLEMENT_OUTBOX_SCHEMA);
-    this.ctx.storage.sql.exec(RUN_REPORT_SCHEMA);
-    this.ctx.storage.sql.exec(PARENT_NOTIFY_SCHEMA);
-    this.ctx.storage.sql.exec(PARKED_WAITS_SCHEMA);
-    const configColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(config)").toArray();
-    if (!configColumns.some((column) => column.name === "headers_sealed_by")) {
-      // `headerSealState` of config_json: the key ids that sealed its header values, "plain" while any is plain,
-      // "" none. NULL: written by code from before sealing (V2-L16), not yet checked.
-      this.ctx.storage.sql.exec("ALTER TABLE config ADD COLUMN headers_sealed_by TEXT");
-    }
-    const vmSessionColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(vm_session)").toArray();
-    if (!vmSessionColumns.some((column) => column.name === "policy_key")) {
-      // `sandboxPolicyKey` of the policy the cached VM was booted under ("": unrestricted and writable).
-      this.ctx.storage.sql.exec("ALTER TABLE vm_session ADD COLUMN policy_key TEXT NOT NULL DEFAULT ''");
-    }
-    const scheduleColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(schedules)").toArray();
-    if (!scheduleColumns.some((column) => column.name === "time_zone")) {
-      this.ctx.storage.sql.exec("ALTER TABLE schedules ADD COLUMN time_zone TEXT");
-    }
-    const deliveryColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(app_webhook_deliveries)").toArray();
-    if (!deliveryColumns.some((column) => column.name === "required")) {
-      this.ctx.storage.sql.exec("ALTER TABLE app_webhook_deliveries ADD COLUMN required INTEGER NOT NULL DEFAULT 1");
-    }
-    const runColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(runs)").toArray();
-    if (!runColumns.some((column) => column.name === "spend_limit_usd")) {
-      this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN spend_limit_usd REAL");
-    }
-    if (!runColumns.some((column) => column.name === "actor")) {
-      this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN actor TEXT");
-    }
-    if (!runColumns.some((column) => column.name === "session_budget_usd")) {
-      // A Managed Agents session's cumulative budget (startSessionRun): the run's limit is recomputed from it when the
-      // run starts (runSpendLimit), so a turn queued behind another one sees what that one spent (#1439).
-      this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN session_budget_usd REAL");
-    }
-    if (!runColumns.some((column) => column.name === "origin_json")) {
-      this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN origin_json TEXT");
-    }
-    if (!runColumns.some((column) => column.name === "baseline_entry_id")) {
-      this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN baseline_entry_id INTEGER");
-    }
-    if (!runColumns.some((column) => column.name === "pi_progress_json")) {
-      this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN pi_progress_json TEXT");
-    }
-    if (!runColumns.some((column) => column.name === "output_schema_retries")) {
-      this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN output_schema_retries INTEGER");
-    }
-    if (!runColumns.some((column) => column.name === "output_grade_json")) {
-      this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN output_grade_json TEXT");
-    }
-    if (!runColumns.some((column) => column.name === "outcome_json")) {
-      this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN outcome_json TEXT");
-    }
-    if (!runColumns.some((column) => column.name === "billing_model")) {
-      this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN billing_model TEXT");
-    }
-    if (!runColumns.some((column) => column.name === "billing_key_scope")) {
-      this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN billing_key_scope TEXT");
-      this.ctx.storage.sql.exec(`UPDATE runs SET billing_key_scope = (SELECT json_extract(config_json, '$.keyScope') FROM config WHERE id = 1)
-        WHERE status IN ('queued', 'running', 'input_required')`);
-    }
-    if (!runColumns.some((column) => column.name === "agent_seg_started_at")) {
-      this.ctx.storage.sql.exec("ALTER TABLE runs ADD COLUMN agent_seg_started_at INTEGER");
-    }
-    ensureRunSettlementColumn(this.ctx.storage.sql);
-    const metaColumns = this.ctx.storage.sql
-      .exec<{ name: string }>("PRAGMA table_info(pi_entry_meta)")
-      .toArray();
-    if (!metaColumns.some((column) => column.name === "repo_commit")) {
-      this.ctx.storage.sql.exec("ALTER TABLE pi_entry_meta ADD COLUMN repo_commit TEXT");
-    }
+    this.runAgentStorage(initializeAgentSql(this.ctx.storage.sql));
     this.sqlReady = true;
     this.startAlarmJobs();
 
-    const dreamRow = this.ctx.storage.sql
-      .exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = 'last_dreamed_seq' LIMIT 1`)
-      .toArray()[0];
-    if (dreamRow?.v) {
-      this.lastDreamedSeq = Number(dreamRow.v) || 0;
-    }
-
-    const idleCompactRow = this.ctx.storage.sql
-      .exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = 'last_idle_compacted_seq' LIMIT 1`)
-      .toArray()[0];
-    if (idleCompactRow?.v) {
-      this.lastIdleCompactedSeq = Number(idleCompactRow.v) || 0;
-    }
-
-    const failureRows = this.ctx.storage.sql
-      .exec<{ k: string; v: string }>(
-        `SELECT k, v FROM runtime_kv WHERE k IN ('maintenance_failure:dream', 'maintenance_failure:idle_compact')`,
-      )
-      .toArray();
-    for (const row of failureRows) {
-      try {
-        const parsed = JSON.parse(row.v) as { seq?: unknown; failures?: unknown; retryAfter?: unknown };
-        const seq = typeof parsed.seq === "number" && Number.isFinite(parsed.seq) && parsed.seq >= 0 ? parsed.seq : null;
-        const failures =
-          typeof parsed.failures === "number" && Number.isFinite(parsed.failures) && parsed.failures >= 0
-            ? parsed.failures
-            : null;
-        const retryAfter =
-          typeof parsed.retryAfter === "number" && Number.isFinite(parsed.retryAfter) && parsed.retryAfter >= 0
-            ? parsed.retryAfter
-            : null;
-        if (seq === null || failures === null || retryAfter === null) continue;
-        if (row.k === "maintenance_failure:dream") {
-          this.dreamFailedSeq = seq;
-          this.dreamFailures = failures;
-          this.dreamRetryAfter = retryAfter;
-        } else if (row.k === "maintenance_failure:idle_compact") {
-          this.idleCompactionFailedSeq = seq;
-          this.idleCompactionFailures = failures;
-          this.idleCompactionRetryAfter = retryAfter;
-        }
-      } catch {}
-    }
+    this.maintenance.load();
 
     // Recover queued runs and any pending channel replies for already-terminal runs persisted before an isolate restart.
     if (this.readConfigOrNull()) {
@@ -796,163 +617,19 @@ export class AgentDO extends DurableObject<Env> {
    * when the run settles, the reply text is placed on `app_webhook_deliveries` and delivered
    * with retries. If the run already settled before this RPC arrived, enqueues immediately.
    */
-  async registerChannelReplyOnRunComplete(
-    runId: string,
-    template: Omit<Extract<QueueMessagePayload, { kind: "channel_reply" }>, "replyText">,
-  ): Promise<{ queued: boolean }> {
-    this.ensureSql();
-    const existing = this.materializeRunRecordOrNull(runId);
-    if (
-      existing &&
-      (existing.status === "completed" || existing.status === "failed" || existing.status === "cancelled")
-    ) {
-      if (!existing.text) return { queued: false };
-      await this.enqueueOutboundDelivery({ ...template, replyText: existing.text });
-      return { queued: true };
-    }
-    this.ctx.storage.sql.exec(
-      `INSERT OR REPLACE INTO pending_channel_replies (run_id, message_json, created_at)
-       VALUES (?1, ?2, ?3)`,
-      runId,
-      JSON.stringify(template),
-      Date.now(),
-    );
-    return { queued: false };
-  }
-
-  private flushPendingChannelReplyInTx(runId: string, replyText: string): number {
-    if (this.destroying || !this.sqlReady) return 0;
-    const sql = this.ctx.storage.sql;
-    const rows = sql
-      .exec<{ run_id: string; message_json: string }>(
-        `SELECT p.run_id, p.message_json
-         FROM pending_channel_replies p
-         LEFT JOIN runs r ON r.id = p.run_id
-         WHERE p.run_id = ?1 OR r.batched_into = ?1`,
-        runId,
-      )
-      .toArray();
-    if (rows.length === 0) return 0;
-    let enqueued = 0;
-    const now = Date.now();
-    for (const row of rows) {
-      const deleted = sql.exec(`DELETE FROM pending_channel_replies WHERE run_id = ?1`, row.run_id);
-      if (deleted.rowsWritten === 0) continue;
-      if (!replyText) continue;
-      const template = JSON.parse(row.message_json) as Omit<
-        Extract<QueueMessagePayload, { kind: "channel_reply" }>,
-        "replyText"
-      >;
-      const msg: Extract<QueueMessagePayload, { kind: "channel_reply" }> = {
-        ...template,
-        replyText,
-      };
-      sql.exec(
-        "INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, 0)",
-        randomId("out", 16),
-        JSON.stringify(msg),
-        now,
-      );
-      enqueued++;
-    }
-    return enqueued;
-  }
-
-  private flushPendingChannelReply(runId: string, replyText: string): void {
-    const enqueued = this.flushPendingChannelReplyInTx(runId, replyText);
-    if (enqueued > 0) {
-      this.ctx.waitUntil(this.scheduleNextAlarm());
-    }
+  async registerChannelReplyOnRunComplete(runId: string, template: ChannelReplyTemplate): Promise<{ queued: boolean }> {
+    return this.channelRuns.registerChannelReplyOnRunComplete(runId, template);
   }
 
   private hasReconcilablePendingChannelReplies(): boolean {
-    if (this.destroying || !this.sqlReady) return false;
-    return (
-      this.ctx.storage.sql
-        .exec(
-          `SELECT 1
-           FROM pending_channel_replies p
-           LEFT JOIN runs r ON r.id = p.run_id
-           LEFT JOIN runs pr ON pr.id = r.batched_into
-           WHERE r.id IS NULL
-              OR r.status IN ('completed', 'failed', 'cancelled')
-              OR pr.status IN ('completed', 'failed', 'cancelled')
-           LIMIT 1`,
-        )
-        .toArray().length > 0
-    );
+    return this.channelRuns.hasReconcilablePendingChannelReplies();
   }
 
-  /**
-   * Moves any `pending_channel_replies` whose run (or `batched_into` primary run) is already
-   * terminal into `app_webhook_deliveries`, so a DO crash between terminal run commit and
-   * `onRunSettled` can never strand a completed channel reply.
-   */
   private reconcilePendingChannelReplies(scheduleAlarm = true, now = Date.now()): number {
-    if (this.destroying || !this.sqlReady) return 0;
-    const sql = this.ctx.storage.sql;
-    const rows = sql
-      .exec<{
-        run_id: string;
-        message_json: string;
-        status: string | null;
-        text: string | null;
-        primary_status: string | null;
-        primary_text: string | null;
-      }>(
-        `SELECT p.run_id, p.message_json, r.status, r.text,
-                pr.status AS primary_status, pr.text AS primary_text
-         FROM pending_channel_replies p
-         LEFT JOIN runs r ON r.id = p.run_id
-         LEFT JOIN runs pr ON pr.id = r.batched_into
-         WHERE r.id IS NULL
-            OR r.status IN ('completed', 'failed', 'cancelled')
-            OR pr.status IN ('completed', 'failed', 'cancelled')`,
-      )
-      .toArray();
-    if (rows.length === 0) return 0;
-
-    let enqueued = 0;
-    const moveRows = (): void => {
-      for (const row of rows) {
-        const deleted = sql.exec(`DELETE FROM pending_channel_replies WHERE run_id = ?1`, row.run_id);
-        if (deleted.rowsWritten === 0) continue;
-        const runIsTerminal =
-          row.status === "completed" || row.status === "failed" || row.status === "cancelled";
-        const replyText = runIsTerminal ? (row.text ?? "") : (row.primary_text ?? "");
-        if (!replyText) continue;
-        const template = JSON.parse(row.message_json) as Omit<
-          Extract<QueueMessagePayload, { kind: "channel_reply" }>,
-          "replyText"
-        >;
-        const msg: Extract<QueueMessagePayload, { kind: "channel_reply" }> = {
-          ...template,
-          replyText,
-        };
-        sql.exec(
-          "INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, 0)",
-          randomId("out", 16),
-          JSON.stringify(msg),
-          now,
-        );
-        enqueued++;
-      }
-    };
-    if (typeof this.ctx.storage.transactionSync === "function") {
-      this.ctx.storage.transactionSync(moveRows);
-    } else {
-      moveRows();
-    }
-    if (enqueued > 0 && scheduleAlarm) {
-      this.ctx.waitUntil(this.scheduleNextAlarm());
-    }
-    return enqueued;
+    return this.channelRuns.reconcilePendingChannelReplies(scheduleAlarm, now);
   }
 
   // ---- Channel turns: the ChannelDO watches its runs ----
-
-  private mayHaveChannelWatches = true;
-  private channelProgress = new Map<string, { text: string; status?: string; lastPush: number; timer: boolean }>();
 
   /**
    * #1388: a channel answers as this existing agent. Only the agent's `channel` binding changes (it gives the agent
@@ -988,116 +665,7 @@ export class AgentDO extends DurableObject<Env> {
    * settled or paused is delivered at once.
    */
   async watchRunForChannel(runId: string, watcher: { channelId: string; tenantId: string }): Promise<{ status: string }> {
-    this.ensureSql();
-    const cfg = this.requireConfig();
-    if (watcher.tenantId !== cfg.tenantId) throw new ApiError(403, "forbidden", "A channel may only watch its own tenant's runs");
-    this.mayHaveChannelWatches = true;
-    this.ctx.storage.sql.exec(
-      `INSERT INTO channel_run_watches (run_id, channel_id, tenant_id, created_at) VALUES (?1, ?2, ?3, ?4)
-       ON CONFLICT(run_id) DO NOTHING`,
-      runId, watcher.channelId, watcher.tenantId, Date.now(),
-    );
-    const record = this.materializeRunRecordOrNull(runId);
-    if (!record) return { status: "unknown" };
-    if (record.status === "completed" || record.status === "failed" || record.status === "cancelled") {
-      this.queueChannelRunEvent(runId, `run_${record.status}`, { text: record.text, error: record.error });
-    } else if (record.status === "input_required") {
-      const input = record.inputs.find(entry => entry.status === "pending");
-      if (input) {
-        this.queueChannelRunEvent(runId, "input_required", { inputId: input.id, kind: input.kind, prompt: input.prompt as Record<string, unknown> });
-      }
-    }
-    return { status: record.status };
-  }
-
-  /** A run a streaming channel watches needs its text as it is written, like a connected event subscriber. */
-  private activeRunStreamsToChannel(): boolean {
-    if (!this.mayHaveChannelWatches || !this.activeRunId || !this.sqlReady) return false;
-    return this.ctx.storage.sql
-      .exec("SELECT 1 FROM channel_run_watches WHERE run_id = ?1 AND stream = 1 LIMIT 1", this.activeRunId)
-      .toArray().length > 0;
-  }
-
-  private channelWatchesFor(runId: string): Array<{ run_id: string; channel_id: string; tenant_id: string }> {
-    if (!this.mayHaveChannelWatches || !this.sqlReady) return [];
-    const rows = this.ctx.storage.sql
-      .exec<{ run_id: string; channel_id: string; tenant_id: string }>(
-        `SELECT w.run_id, w.channel_id, w.tenant_id FROM channel_run_watches w
-         LEFT JOIN runs r ON r.id = w.run_id
-         WHERE w.run_id = ?1 OR r.batched_into = ?1`,
-        runId,
-      ).toArray();
-    if (rows.length === 0) {
-      this.mayHaveChannelWatches = this.ctx.storage.sql.exec("SELECT 1 FROM channel_run_watches LIMIT 1").toArray().length > 0;
-    }
-    return rows;
-  }
-
-  /** A watched run paused or ended: one durable `channel_event` per watcher. */
-  private queueChannelRunEvent(runId: string, type: string, data: Record<string, unknown>): void {
-    if (this.destroying) return;
-    const watches = this.channelWatchesFor(runId);
-    if (watches.length === 0) return;
-    const cfg = this.readConfigOrNull();
-    if (!cfg) return;
-    const terminal = type !== "input_required";
-    const now = Date.now();
-    for (const watch of watches) {
-      const event: ChannelRunEvent = {
-        channelId: watch.channel_id,
-        tenantId: watch.tenant_id,
-        agentId: cfg.id,
-        runId: watch.run_id,
-        type: type === "input_required" ? "input_required" : (type.slice(4) as "completed" | "failed" | "cancelled"),
-        ...(typeof data.text === "string" ? { text: data.text } : {}),
-        ...(data.error ? { error: data.error as { code?: string; message?: string } } : {}),
-        ...(type === "input_required" ? {
-          input: {
-            id: String(data.inputId ?? (data.input as { id?: string } | undefined)?.id ?? ""),
-            kind: (data.kind === "approval" ? "approval" : "question") as "approval" | "question",
-            prompt: (data.prompt ?? {}) as Record<string, unknown>,
-          },
-        } : {}),
-      };
-      this.ctx.storage.sql.exec(
-        "INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, 0)",
-        randomId("out", 16), JSON.stringify({ kind: "channel_event", tenantId: watch.tenant_id, event } satisfies QueueMessagePayload), now,
-      );
-      if (terminal) this.ctx.storage.sql.exec("DELETE FROM channel_run_watches WHERE run_id = ?1", watch.run_id);
-    }
-    if (terminal) this.channelProgress.delete(runId);
-    this.ctx.waitUntil(this.scheduleNextAlarm());
-  }
-
-  /** Streaming text and tool status for watched runs: coalesced in memory, pushed at most about once a second. */
-  private noteChannelProgress(runId: string, type: string, data: Record<string, unknown>): void {
-    if (type !== "text_delta" && type !== "tool_call_start") return;
-    if (!this.mayHaveChannelWatches) return;
-    let state = this.channelProgress.get(runId);
-    if (!state) {
-      if (this.channelWatchesFor(runId).length === 0) return;
-      state = { text: "", lastPush: 0, timer: false };
-      this.channelProgress.set(runId, state);
-    }
-    if (type === "text_delta" && typeof data.delta === "string") state.text += data.delta;
-    if (type === "tool_call_start" && typeof data.name === "string") state.status = `is using ${data.name}…`;
-    if (state.timer) return;
-    const wait = Math.max(0, state.lastPush + CHANNEL_PROGRESS_INTERVAL_MS - Date.now());
-    state.timer = true;
-    const push = async () => {
-      const current = this.channelProgress.get(runId);
-      if (!current) return;
-      current.timer = false;
-      current.lastPush = Date.now();
-      const status = current.status;
-      current.status = undefined;
-      for (const watch of this.channelWatchesFor(runId)) {
-        await getChannelStub(this.env, watch.channel_id)
-          .onRunProgress({ runId: watch.run_id, text: current.text, ...(status && !current.text ? { status } : {}) })
-          .catch(() => {});
-      }
-    };
-    this.ctx.waitUntil(new Promise<void>(resolve => setTimeout(() => { void push().finally(resolve); }, wait)));
+    return this.channelRuns.watchRunForChannel(runId, watcher);
   }
 
   /**
@@ -1222,127 +790,16 @@ export class AgentDO extends DurableObject<Env> {
     }
   }
 
-  private nextEventSeq(): number {
-    const sql = this.ctx.storage.sql;
-    if (!this.eventSeqLoaded) {
-      this.ensureSql();
-      const row = sql
-        .exec<{ seq: number }>("SELECT coalesce(max(seq), 0) AS seq FROM events")
-        .one();
-      const reserved = sql.exec<{ v: string }>(
-        "SELECT v FROM runtime_kv WHERE k = 'event_seq_reserved_until'",
-      ).toArray()[0];
-      this.lastEventSeq = Math.max(row.seq, Number(reserved?.v ?? 0));
-      this.eventSeqLoaded = true;
-    }
-    if (this.lastEventSeq >= this.eventSeqReservedUntil) {
-      // A recycled isolate must advance past even the ephemeral events sent before the reset.
-      this.eventSeqReservedUntil = this.lastEventSeq + 128;
-      sql.exec(
-        "INSERT OR REPLACE INTO runtime_kv (k, v) VALUES ('event_seq_reserved_until', ?1)",
-        String(this.eventSeqReservedUntil),
-      );
-    }
-    this.lastEventSeq += 1;
-    return this.lastEventSeq;
+  private broadcastEphemeralEvent(runId: string | null, type: string, data: Record<string, unknown>): AgentEventRecord {
+    return this.events.broadcastEphemeralEvent(runId, type, data);
   }
 
-  private dispatchLiveEvent(record: AgentEventRecord): void {
-    const wsPayload = JSON.stringify({
-      type: "event",
-      seq: record.seq,
-      runId: record.runId,
-      event: {
-        type: record.type,
-        data: record.data,
-        createdAt: record.createdAt,
-      },
-    });
-
-    for (const ws of this.ctx.getWebSockets()) {
-      try {
-        ws.send(wsPayload);
-      } catch {
-        // Closed socket
-      }
-    }
+  private recordAndBroadcastEvent(runId: string | null, type: string, data: Record<string, unknown>): AgentEventRecord {
+    return this.events.recordAndBroadcastEvent(runId, type, data);
   }
 
-  private broadcastEphemeralEvent(
-    runId: string | null,
-    type: string,
-    data: Record<string, unknown>,
-  ): AgentEventRecord {
-    const now = Date.now();
-    const seq = this.nextEventSeq();
-    const record: AgentEventRecord = {
-      seq,
-      runId,
-      type,
-      data,
-      createdAt: now,
-    };
-    this.ephemeralEvents.push(record);
-    if (this.ephemeralEvents.length > 512) {
-      this.ephemeralEvents.splice(0, this.ephemeralEvents.length - 512);
-    }
-    if (runId) {
-      this.lastRunActivityAt.set(runId, now);
-      if (this.lastRunActivityAt.size > 64) {
-        const oldest = this.lastRunActivityAt.keys().next().value;
-        if (oldest !== undefined) this.lastRunActivityAt.delete(oldest);
-      }
-      if (RUN_LIFECYCLE_EVENTS.has(type)) {
-        const code = (data.error as { code?: unknown } | undefined)?.code ?? data.code;
-        this.logRunLifecycle(runId, type, typeof code === "string" ? code : undefined);
-      }
-    }
-    this.dispatchLiveEvent(record);
-    if (runId) this.noteChannelProgress(runId, type, data);
-    return record;
-  }
-
-  private recordAndBroadcastEvent(
-    runId: string | null,
-    type: string,
-    data: Record<string, unknown>,
-  ): AgentEventRecord {
-    const now = Date.now();
-    const seq = this.nextEventSeq();
-    const dataJson = JSON.stringify(data);
-    this.ctx.storage.sql.exec(
-      `INSERT INTO events (seq, run_id, type, data_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)`,
-      seq,
-      runId,
-      type,
-      dataJson,
-      now,
-    );
-    if (runId) this.queueRunReport(runId, seq, type, now, data.error);
-    // Trim the ring every EVENTS_TRIM_EVERY inserts, not on each: the subquery reads the newest
-    // 200 rows, and the retention window only has to hold within a few dozen rows of 200.
-    if (seq % EVENTS_TRIM_EVERY === 0) {
-      this.ctx.storage.sql.exec(
-        `DELETE FROM events WHERE seq <= (SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ${EVENTS_RETAINED})`,
-      );
-    }
-    const record: AgentEventRecord = {
-      seq,
-      runId,
-      type,
-      data,
-      createdAt: now,
-    };
-    if (runId) {
-      this.lastRunActivityAt.set(runId, now);
-    }
-    if (runId && RUN_LIFECYCLE_EVENTS.has(type)) {
-      const code = (data.error as { code?: unknown } | undefined)?.code ?? data.code;
-      this.logRunLifecycle(runId, type, typeof code === "string" ? code : undefined);
-    }
-
-    this.dispatchLiveEvent(record);
-    if (runId && CHANNEL_NOTIFY_EVENTS.has(type)) this.queueChannelRunEvent(runId, type, data);
+  private onDurableEvent({ runId, type, data }: AgentEventRecord): void {
+    if (runId && CHANNEL_NOTIFY_EVENTS.has(type)) this.channelRuns.queueChannelRunEvent(runId, type, data);
 
     if (runId && PARENT_NOTIFY_EVENTS.has(type) && this.parentNotificationsExist()) {
       // A parent may be parked on this run. The status row is written around this event, so look a tick later.
@@ -1383,42 +840,6 @@ export class AgentDO extends DurableObject<Env> {
         this.enqueueAppWebhook(cfg.tenantId, webhookType, { agentId: cfg.id, agentKey: cfg.key, runId, ...data }, false);
       }
     }
-
-    return record;
-  }
-
-  private findSocketForTool(toolName: string): WebSocket | null {
-    for (const ws of this.ctx.getWebSockets()) {
-      try {
-        const attachment = ws.deserializeAttachment() as WsAttachment | null;
-        if (attachment?.tools?.includes(toolName)) {
-          return ws;
-        }
-      } catch {
-        // ignore
-      }
-    }
-    return null;
-  }
-
-  /**
-   * Sends a tool call to the client socket that registered the tool. `onSocket` runs before the frame goes out, so
-   * the park that waits for the answer is already on record when a fast client replies. Nothing waits in memory:
-   * the answer arrives in `webSocketMessage` and is delivered to the parked tool call as a signal.
-   */
-  private dispatchWebSocketTool(
-    name: string,
-    args: Record<string, unknown>,
-    callId: string,
-    onSocket: (socketId: string) => void,
-  ): void {
-    const ws = this.findSocketForTool(name);
-    if (!ws) {
-      throw new Error(`No connected WebSocket registered tool '${name}'`);
-    }
-    const attachment = ws.deserializeAttachment() as WsAttachment | null;
-    onSocket(attachment?.id ?? "");
-    ws.send(JSON.stringify({ type: "tool_call", callId, name, args }));
   }
 
   /**
@@ -1455,194 +876,16 @@ export class AgentDO extends DurableObject<Env> {
     return result === "invalid" ? "rejected" : result;
   }
 
-  /** Fails (or answers) the parked tool calls that went to one socket or are named by `callId`. */
-  private async deliverClientToolAnswers(
-    rows: Array<{ task_id: number; call_id: string }>,
-    answer: (callId: string) => { ok: boolean; result?: JsonValue; error?: string; at: number },
-  ): Promise<void> {
-    for (const row of rows) {
-      try {
-        const result = await this.ensurePiEngine().deliverSignal(row.task_id, ClientToolResult, row.call_id, answer(row.call_id));
-        if (result === "invalid") console.warn({ message: "Client tool result was invalid", callId: row.call_id });
-      } catch (error) {
-        console.warn({
-          message: "Client tool result delivery failed",
-          callId: row.call_id,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    }
+  override webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    return this.sockets.webSocketMessage(ws, message);
   }
 
-  private failParkedToolCallsOfSocket(ws: WebSocket, reason: string): Promise<void> {
-    if (!this.parkedWaitsExist()) return Promise.resolve();
-    let id: string | undefined;
-    try {
-      id = (ws.deserializeAttachment() as WsAttachment | null)?.id;
-    } catch {
-      // the attachment of a closed socket is not always readable
-    }
-    if (!id) return Promise.resolve();
-    const rows = this.ctx.storage.sql
-      .exec<{ task_id: number; call_id: string; detail: string | null }>(
-        `SELECT task_id, call_id, detail FROM parked_waits WHERE kind = 'ws_tool' AND call_id IS NOT NULL AND until_at > 0`,
-      )
-      .toArray()
-      .filter((row) => {
-        try {
-          return (JSON.parse(row.detail ?? "{}") as { socket?: string }).socket === id;
-        } catch {
-          return false;
-        }
-      });
-    return this.deliverClientToolAnswers(rows, () => ({ ok: false, error: reason, at: Date.now() }));
+  override webSocketClose(ws: WebSocket, code: number, reason: string, wasClean: boolean): Promise<void> {
+    return this.sockets.webSocketClose(ws, code, reason, wasClean);
   }
 
-  override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    this.ensureSql();
-    const raw =
-      typeof message === "string" ? message : new TextDecoder().decode(new Uint8Array(message));
-    let parsed: Record<string, unknown>;
-    try {
-      parsed = JSON.parse(raw) as Record<string, unknown>;
-    } catch {
-      ws.send(JSON.stringify({ type: "error", message: "Invalid JSON WebSocket frame" }));
-      return;
-    }
-
-    const msgType = parsed.type;
-    if (msgType === "ping") {
-      ws.send(JSON.stringify({ type: "pong", ts: Date.now() }));
-      return;
-    }
-
-    if (msgType === "register_tools") {
-      const tools = Array.isArray(parsed.tools)
-        ? parsed.tools.filter((t): t is string => typeof t === "string")
-        : [];
-      let id: string | undefined;
-      try {
-        id = (ws.deserializeAttachment() as WsAttachment | null)?.id;
-      } catch {
-        // a new socket has no attachment yet
-      }
-      ws.serializeAttachment({ tools, id: id ?? randomId("ws", 6) } satisfies WsAttachment);
-      ws.send(JSON.stringify({ type: "tools_registered", tools }));
-      return;
-    }
-
-    if (msgType === "tool_result") {
-      const callId = typeof parsed.callId === "string" ? parsed.callId : "";
-      const row = this.parkedWaitsExist()
-        ? this.ctx.storage.sql
-            .exec<{ task_id: number; call_id: string; detail: string | null }>(
-              `SELECT task_id, call_id, detail FROM parked_waits WHERE kind = 'ws_tool' AND call_id = ?1 AND until_at > 0`,
-              callId,
-            )
-            .toArray()[0]
-        : undefined;
-      if (!row) {
-        // The call timed out or was cancelled (or never existed): there is nothing parked to answer.
-        console.warn({ message: "WebSocket tool result without a parked call", callId });
-        return;
-      }
-      // Only a socket that registered the tool (or the one the call went to) may answer it.
-      let sender: WsAttachment | null = null;
-      try {
-        sender = ws.deserializeAttachment() as WsAttachment | null;
-      } catch {
-        sender = null;
-      }
-      const target = (() => {
-        try {
-          return JSON.parse(row.detail ?? "{}") as { socket?: string; tool?: string };
-        } catch {
-          return {};
-        }
-      })();
-      const allowed =
-        (target.socket && sender?.id === target.socket) || (target.tool && sender?.tools?.includes(target.tool));
-      if (!allowed) {
-        console.warn({ message: "WebSocket tool result from a socket that did not register the tool", callId });
-        return;
-      }
-      const answer = boundedToolAnswer(
-        { result: parsed.result, error: parsed.error },
-        Date.now(),
-      );
-      await this.deliverClientToolAnswers([row], () => answer);
-      return;
-    }
-  }
-
-  override async webSocketClose(
-    ws: WebSocket,
-    code: number,
-    reason: string,
-    _wasClean: boolean,
-  ): Promise<void> {
-    await this.failParkedToolCallsOfSocket(ws, `Tool WebSocket closed (${code}): ${reason || "disconnected"}`);
-    try {
-      ws.close(code, reason);
-    } catch {
-      // already closed
-    }
-  }
-
-  override async webSocketError(ws: WebSocket, error: unknown): Promise<void> {
-    await this.failParkedToolCallsOfSocket(
-      ws,
-      error instanceof Error ? error.message : "WebSocket error during tool call",
-    );
-  }
-
-  private readRunRowOrNull(runId: string) {
-    const rows = this.ctx.storage.sql
-      .exec<{
-        id: string;
-        actor: string | null;
-        idempotency_key: string | null;
-        status: string;
-        while_running: string;
-        prompt: string;
-        output_schema_json: string | null;
-        batched_into: string | null;
-        text: string;
-        output_json: string | null;
-        output_grade_json: string | null;
-        outcome_json: string | null;
-        tool_calls_json: string;
-        files_changed_json: string;
-        usage_json: string;
-        error_json: string | null;
-        max_steps: number;
-        started_at: number;
-        ended_at: number | null;
-      }>(`SELECT * FROM runs WHERE id = ?1 LIMIT 1`, runId)
-      .toArray();
-    return rows[0] ?? null;
-  }
-
-  private readRunRowOrThrow(runId: string) {
-    const row = this.readRunRowOrNull(runId);
-    if (!row) {
-      throw new ApiError(404, "run_not_found", `Run '${runId}' not found`);
-    }
-    return row;
-  }
-
-  private materializeRunRecordOrNull(runId: string): RunRecord | null {
-    const row = this.readRunRowOrNull(runId);
-    if (!row) return null;
-    const cfg = this.readConfigOrNull();
-    if (!cfg) return null;
-    return this.materializeRunRecordFromRow(row, cfg);
-  }
-
-  private materializeRunRecord(runId: string): RunRecord {
-    const row = this.readRunRowOrThrow(runId);
-    const cfg = this.requireConfig();
-    return this.materializeRunRecordFromRow(row, cfg);
+  override webSocketError(ws: WebSocket, error: unknown): Promise<void> {
+    return this.sockets.webSocketError(ws, error);
   }
 
   /** Admission failures and explicit cancellations can finish without a live Pi tracker. */
@@ -1701,87 +944,6 @@ export class AgentDO extends DurableObject<Env> {
       return this.ensurePiEngine().resolveDefaultConfig(cfg).then(({ model }) => record(model)).catch(() => {});
     } catch {
       // Optional analytics must never affect run state or delivery.
-    }
-  }
-
-  private materializeRunRecordFromRow(
-    row: NonNullable<ReturnType<AgentDO["readRunRowOrNull"]>>,
-    cfg: AgentConfig,
-  ): RunRecord {
-    const runId = row.id;
-
-    const inputRows = this.ctx.storage.sql
-      .exec<{
-        id: string;
-        run_id: string;
-        tool_call_id: string;
-        kind: "approval" | "question";
-        prompt_json: string;
-        status: PendingInputView["status"];
-        expires_at: number;
-      }>(`SELECT id, run_id, tool_call_id, kind, prompt_json, status, expires_at FROM inputs WHERE run_id = ?1 ORDER BY rowid ASC`, runId)
-      .toArray();
-
-    const inputs: PendingInputView[] = inputRows.map((ir) => ({
-      id: ir.id,
-      runId: ir.run_id,
-      toolCallId: ir.tool_call_id,
-      kind: ir.kind,
-      prompt: JSON.parse(ir.prompt_json) as Record<string, unknown>,
-      status: ir.status,
-      expiresAt: ir.expires_at,
-    }));
-
-    const liveOverlay =
-      row.status === "running" || row.status === "input_required"
-        ? this.piEngine?.getActiveRunOverlay(runId) ?? null
-        : null;
-
-    return {
-      id: row.id,
-      agentId: cfg.id,
-      ...(row.actor ? { actor: row.actor } : {}),
-      idempotencyKey: row.idempotency_key,
-      startedAt: row.started_at,
-      ...(row.ended_at === null ? {} : { endedAt: row.ended_at }),
-      status: row.status as RunStatus,
-      text: liveOverlay ? liveOverlay.text : row.text,
-      output: row.output_json ? JSON.parse(row.output_json) : null,
-      ...(row.output_grade_json ? { outputGrade: JSON.parse(row.output_grade_json) as OutputGrade } : {}),
-      ...(row.outcome_json ? { outcome: runOutcomeView(row.outcome_json) } : {}),
-      batchedInto: row.batched_into,
-      inputs,
-      toolCalls: liveOverlay ? liveOverlay.toolCalls : (JSON.parse(row.tool_calls_json) as ToolCallSummary[]),
-      filesChanged: liveOverlay ? liveOverlay.filesChanged : (JSON.parse(row.files_changed_json) as string[]),
-      usage: liveOverlay ? liveOverlay.usage : (JSON.parse(row.usage_json) as RunUsage),
-      error: row.error_json ? JSON.parse(row.error_json) : null,
-    };
-  }
-
-  private waitForRunSettlement(runId: string): Promise<RunRecord> {
-    const current = this.materializeRunRecord(runId);
-    if (
-      current.status === "completed" ||
-      current.status === "failed" ||
-      current.status === "cancelled" ||
-      current.status === "input_required"
-    ) {
-      return Promise.resolve(current);
-    }
-    return new Promise<RunRecord>((resolve) => {
-      const list = this.runWaiters.get(runId) ?? [];
-      list.push(resolve);
-      this.runWaiters.set(runId, list);
-    });
-  }
-
-  private notifyRunWaiters(runId: string): void {
-    const waiters = this.runWaiters.get(runId);
-    if (!waiters || waiters.length === 0) return;
-    this.runWaiters.delete(runId);
-    const rec = this.materializeRunRecord(runId);
-    for (const w of waiters) {
-      w(rec);
     }
   }
 
@@ -1910,338 +1072,15 @@ export class AgentDO extends DurableObject<Env> {
 
   // ---- Serialized Queue, Batching & Steering over PiAgentEngine ----
 
-  private async enqueueOrRunPi(
-    body: StartRunInput,
-    hints?: StartRunHints,
-    sessionBudgetUsd?: number,
-  ): Promise<RunRecord> {
-    this.assertNotForkSeeding();
-    if (this.destroying) {
-      throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
-    }
-    // A run is the read that seals a config from before header sealing (awaited only when there is something to seal).
-    const unsealed = this.readConfigOrNull();
-    if (unsealed && needsHeaderSealing(this.env, unsealed)) await this.sealStoredHeaders();
-    const cfg = this.requireConfig();
-    const prompt = String(body.prompt ?? "");
-    const whileRunning = body.whileRunning === "steer" ? "steer" : "queue";
-    const wait = body.wait !== undefined ? Boolean(body.wait) : true;
-    // 0 = unlimited turns (stored in NOT NULL max_steps column for backwards-compatible DO SQLite schema);
-    // explicit positive maxSteps still enforces a per-run turn cap (any positive integer).
-    const parsedMaxSteps =
-      body.maxSteps !== undefined && body.maxSteps !== null ? Number(body.maxSteps) : Number.NaN;
-    const maxSteps = Number.isFinite(parsedMaxSteps)
-      ? Math.max(1, Math.trunc(parsedMaxSteps))
-      : 0;
-    const spendLimitUsd = body.spendLimitUsd;
-    if (spendLimitUsd !== undefined && (!Number.isFinite(spendLimitUsd) || spendLimitUsd < 0)) {
-      throw new ApiError(400, "invalid_spend_limit", "spendLimitUsd must be a finite non-negative number");
-    }
-    if (spendLimitUsd !== undefined && whileRunning === "steer") {
-      throw new ApiError(400, "invalid_spend_limit", "A run with a spend limit must use whileRunning: queue");
-    }
-    const actor = body.actor;
-    if (actor !== undefined && (typeof actor !== "string" || !actor.trim() || actor.length > 200)) {
-      throw new ApiError(400, "invalid_actor", "actor must be a non-empty string of at most 200 characters");
-    }
-    const rawRetries = body.outputSchemaRetries;
-    if (
-      rawRetries !== undefined &&
-      rawRetries !== null &&
-      (typeof rawRetries !== "number" || !Number.isInteger(rawRetries) || rawRetries < 0 || rawRetries > MAX_OUTPUT_SCHEMA_RETRIES)
-    ) {
-      throw new ApiError(
-        400,
-        "invalid_output_schema_retries",
-        `outputSchemaRetries must be an integer from 0 to ${MAX_OUTPUT_SCHEMA_RETRIES}`,
-      );
-    }
-    const outputSchemaRetries = rawRetries ?? null;
-    const outcome = normalizeRunOutcome(body.outcome);
-    if (outcome && whileRunning === "steer") {
-      throw new ApiError(400, "invalid_outcome", "A run with an outcome must use whileRunning: queue");
-    }
-    const idempotencyKey = body.idempotencyKey?.trim() || null;
-
-    if (idempotencyKey) {
-      const existing = this.ctx.storage.sql
-        .exec<{ id: string }>(
-          `SELECT id FROM runs WHERE idempotency_key = ?1 LIMIT 1`,
-          idempotencyKey,
-        )
-        .toArray();
-      if (existing[0]) {
-        this.releaseUnusedPreacquiredHint(cfg.tenantId, hints);
-        if (wait) {
-          return this.waitForRunSettlement(existing[0].id);
-        }
-        return this.materializeRunRecord(existing[0].id);
-      }
-    }
-
-    const files = parseRunFiles(body.files);
-    if (files.length > 0 && (whileRunning === "steer" || !cfg.lineage)) {
-      throw new ApiError(400, "invalid_attachments", "Attachments require a queued turn and a configured repository");
-    }
-
-    const engine = this.ensurePiEngine();
-    const keyScope = (body.keyScope !== undefined ? body.keyScope : cfg.keyScope)?.trim() || null;
-    try {
-      await engine.assertRunAdmission(cfg, keyScope, hints);
-    } catch (error) {
-      this.releaseUnusedPreacquiredHint(cfg.tenantId, hints);
-      throw error;
-    }
-
-    // A steer with `supersedeInputs: false` while the turn is parked on a pending input (a client tool call or an
-    // approval) joins that turn instead of superseding it: pi places it after the current tool round, so the model
-    // reads it after the tool result, in the same run.
-    const parked =
-      whileRunning === "steer" && body.supersedeInputs === false && !engine.hasActiveRunningTurn() ? engine.pausedInputRun() : null;
-    const steerTarget =
-      whileRunning === "steer" &&
-      this.activeRunId &&
-      engine.hasActiveRunningTurn() &&
-      keyScope === engine.getActiveKeyScope() &&
-      actor === engine.getActiveActor()
-        ? this.activeRunId
-        : parked && keyScope === parked.keyScope && actor === parked.actor
-          ? parked.runId
-          : null;
-    // Mid-turn steer into an active (or parked) Pi turn
-    if (steerTarget) {
-      this.releaseUnusedPreacquiredHint(cfg.tenantId, hints);
-      const targetRunId = steerTarget;
-      const steerRunId = randomId("run", 8);
-      await getTenantStub(this.env, cfg.tenantId).admitAbuseRun(steerRunId);
-      const now = Date.now();
-
-      this.ctx.storage.sql.exec(
-        `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, batched_into, text, usage_json, max_steps, started_at, ended_at, spend_limit_usd, actor)
-         VALUES (?1, ?2, ?3, 'steer', ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11)`,
-        steerRunId,
-        idempotencyKey,
-        wait ? "running" : "completed",
-        prompt,
-        targetRunId,
-        JSON.stringify(emptyUsage()),
-        maxSteps,
-        now,
-        wait ? null : now,
-        null,
-        actor ?? null,
-      );
-      this.logRunLifecycle(steerRunId, "run_queued");
-
-      await engine.steerActiveRun(prompt, steerRunId, actor);
-
-      if (!wait) {
-        this.logRunLifecycle(steerRunId, "run_completed");
-        return this.materializeRunRecord(steerRunId);
-      }
-
-      const settledTarget = await this.waitForRunSettlement(targetRunId);
-      this.ctx.storage.sql.exec(
-        `UPDATE runs SET status = ?1, text = ?2, output_json = ?3, ended_at = ?4 WHERE id = ?5`,
-        settledTarget.status,
-        settledTarget.text,
-        JSON.stringify(settledTarget.output),
-        Date.now(),
-        steerRunId,
-      );
-      this.logRunLifecycle(steerRunId, `run_${settledTarget.status}`, settledTarget.error?.code);
-      return this.materializeRunRecord(steerRunId);
-    }
-
-    const runId = hints?.runId ?? randomId("run", 8);
-    // The Worker's authorizeAndPrepareRun admits a run it prepared; anything else is admitted here.
-    if (!(hints?.runAdmitted && hints.runId === runId)) await getTenantStub(this.env, cfg.tenantId).admitAbuseRun(runId);
-
-    // Supersede parked input_required runs unless explicitly suppressed
-    if (body.supersedeInputs !== false) {
-      const closedIds = await engine.supersedePendingInputRuns(actor);
-      for (const closedId of closedIds) {
-        const followers = this.followerIdsFor(closedId);
-        if (followers.length > 0) {
-          this.finalizeFollowers(this.materializeRunRecord(closedId), followers);
-          for (const fid of followers) this.notifyRunWaiters(fid);
-        }
-      }
-    }
-
-    if (hints) {
-      // A turn waiting behind another one takes its default and credentials when it can actually start.
-      const batchWindow = cfg.queue.mode === "batch" && cfg.queue.windowMs > 0 && spendLimitUsd == null && actor == null && !outcome;
-      const waiting = requestsDefaultModel(cfg.model) && (batchWindow || this.ctx.storage.sql.exec(
-        "SELECT 1 FROM runs WHERE status IN ('queued', 'running', 'input_required') AND batched_into IS NULL LIMIT 1",
-      ).toArray().length > 0);
-      this.preRunHints.set(runId, waiting
-        ? { runId, preacquiredSlot: hints.preacquiredSlot, refreshSlot: true }
-        : hints);
-    }
-
-    const now = Date.now();
-    this.ctx.storage.transactionSync(() => {
-      this.ctx.storage.sql.exec(
-        `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd)
-         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)`,
-        runId,
-        idempotencyKey,
-        whileRunning,
-        prompt,
-        body.outputSchema ? JSON.stringify(body.outputSchema) : null,
-        JSON.stringify(emptyUsage()),
-        maxSteps,
-        now,
-        spendLimitUsd ?? null,
-        actor ?? null,
-        outputSchemaRetries,
-        keyScope,
-        body.origin ? JSON.stringify(body.origin) : null,
-        outcome ? JSON.stringify({ ...outcome, evaluations: [] }) : null,
-        sessionBudgetUsd ?? null,
-      );
-      if (body.channelWatch) {
-        if (body.channelWatch.tenantId !== cfg.tenantId) throw new ApiError(403, "forbidden", "A channel may only watch its own tenant's runs");
-        this.mayHaveChannelWatches = true;
-        this.ctx.storage.sql.exec(
-          `INSERT INTO channel_run_watches (run_id, channel_id, tenant_id, created_at, stream) VALUES (?1, ?2, ?3, ?4, ?5)
-           ON CONFLICT(run_id) DO NOTHING`,
-          runId, body.channelWatch.channelId, body.channelWatch.tenantId, now, body.channelWatch.stream ? 1 : 0,
-        );
-      }
-      if (files.length > 0) {
-        this.ctx.storage.sql.exec(
-          `INSERT INTO run_files (run_id, files_json) VALUES (?1, ?2)`,
-          runId,
-          JSON.stringify({ lineage: cfg.lineage, files }),
-        );
-      }
-    });
-
-    this.broadcastEphemeralEvent(runId, "run_queued", {
-      runId,
-      queueMode: cfg.queue.mode,
-    });
-
-    const generation = this.storageGeneration;
-    const settlement = wait ? this.waitForRunSettlement(runId) : undefined;
-    await this.scheduleNextAlarm();
-    if (this.storageGeneration !== generation) {
-      if (settlement) return settlement;
-      throw new ApiError(409, "agent_deleting", "The agent was deleted while queuing the run");
-    }
-    this.ctx.waitUntil(this.drainRunQueue());
-    return settlement ?? this.materializeRunRecord(runId);
+  private enqueueOrRunPi(body: StartRunInput, hints?: StartRunHints, sessionBudgetUsd?: number): Promise<RunRecord> {
+    return this.runQueue.enqueueOrRunPi(body, hints, sessionBudgetUsd);
   }
 
-  private async drainRunQueue(): Promise<void> {
-    if (this.destroying || !this.sqlReady || this.queueDrain || this.activeRunId) return;
-    const drain = (async () => {
-      while (!this.destroying && this.sqlReady) {
-        const openRun = this.ctx.storage.sql
-          .exec<{ status: string }>(
-            `SELECT status FROM runs WHERE status IN ('running', 'input_required') AND batched_into IS NULL LIMIT 1`,
-          )
-          .toArray()[0];
-        if (openRun) {
-          if (openRun.status === "running") await this.ensurePiEngine().ensureStarted();
-          break;
-        }
-
-        const cfg = this.readConfigOrNull();
-        if (!cfg) break;
-
-        const readQueued = () =>
-          this.ctx.storage.sql
-            .exec<{
-              id: string;
-              prompt: string;
-              output_schema_json: string | null;
-              max_steps: number;
-              billing_key_scope: string | null;
-              spend_limit_usd: number | null;
-              actor: string | null;
-              has_outcome: number;
-            }>(
-              `SELECT id, prompt, output_schema_json, max_steps, spend_limit_usd, actor, billing_key_scope, outcome_json IS NOT NULL AS has_outcome FROM runs WHERE status = 'queued' ORDER BY started_at ASC`,
-            )
-            .toArray();
-        let queued = readQueued();
-        if (queued.length === 0) break;
-
-        const canBatch = (run: (typeof queued)[number]) =>
-          run.spend_limit_usd === null && run.actor === null && !run.has_outcome;
-        if (canBatch(queued[0]!) && cfg.queue.mode === "batch" && cfg.queue.windowMs > 0) {
-          await new Promise((r) => setTimeout(r, Math.min(cfg.queue.windowMs, 5_000)));
-          if (this.destroying || !this.sqlReady) break;
-          queued = readQueued();
-          if (queued.length === 0) break;
-        }
-
-        const primary = queued[0]!;
-        const firstIndividual = queued.findIndex((run) => !canBatch(run) || run.billing_key_scope !== primary.billing_key_scope);
-        const joining =
-          cfg.queue.mode === "batch" && firstIndividual !== 0
-            ? queued.slice(1, firstIndividual === -1 ? undefined : firstIndividual)
-            : [];
-
-        if (joining.length > 0) {
-          for (const f of joining) {
-            const followerHints = this.preRunHints.get(f.id);
-            if (followerHints) {
-              this.preRunHints.delete(f.id);
-              this.releaseUnusedPreacquiredHint(cfg.tenantId, followerHints);
-            }
-          }
-          this.ctx.storage.transactionSync(() => {
-            for (const f of joining) {
-              this.ctx.storage.sql.exec(
-                `UPDATE runs SET status = 'running', batched_into = ?1 WHERE id = ?2`,
-                primary.id,
-                f.id,
-              );
-            }
-          });
-        }
-        // The batch is what is stored, not what this isolate gathered (#1444): a leader still queued after a restart
-        // (one during its slot acquisition) keeps the followers assigned to it then, with their prompts and files.
-        const followers = this.ctx.storage.sql
-          .exec<{ id: string; prompt: string }>(
-            `SELECT id, prompt FROM runs WHERE batched_into = ?1 AND status = 'running' AND coalesce(while_running, '') <> 'steer' ORDER BY started_at ASC, rowid ASC`,
-            primary.id,
-          )
-          .toArray();
-
-        const combinedPrompt =
-          followers.length > 0
-            ? [primary.prompt, ...followers.map((f) => f.prompt)].join("\n\n")
-            : primary.prompt;
-
-        await this.executeSingleRunWithLease(
-          primary.id,
-          combinedPrompt,
-          primary.output_schema_json
-            ? (JSON.parse(primary.output_schema_json) as Record<string, unknown>)
-            : null,
-          primary.max_steps,
-          primary.billing_key_scope,
-          followers.map((f) => f.id),
-        );
-      }
-    })();
-    this.queueDrain = drain;
-    try {
-      await drain;
-    } finally {
-      this.queueDrain = null;
-      if (!this.destroying && this.sqlReady) {
-        await this.scheduleNextAlarm().catch(() => {});
-      }
-    }
+  private drainRunQueue(): Promise<void> {
+    return this.runQueue.drainRunQueue();
   }
 
-  private async executeSingleRunWithLease(
+  private executeSingleRunWithLease(
     runId: string,
     prompt: string,
     outputSchema: Record<string, unknown> | null,
@@ -2249,98 +1088,7 @@ export class AgentDO extends DurableObject<Env> {
     keyScope: string | null,
     batchedFollowerIds: string[],
   ): Promise<void> {
-    const cfg = this.requireConfig();
-    const tenantStub = getTenantStub(this.env, cfg.tenantId);
-
-    let slotAcquired = false;
-    this.activeRunId = runId;
-    let hints = this.preRunHints.get(runId);
-    this.preRunHints.delete(runId);
-
-    try {
-      slotAcquired = hints?.preacquiredSlot ?? false;
-      if (!slotAcquired || hints?.refreshSlot) {
-        try {
-          const slot = hints?.refreshSlot
-            ? await tenantStub.acquireSlot(runId, cfg.id, undefined, { keyScope })
-            : await tenantStub.acquireSlot(runId, cfg.id);
-          hints = {
-            ...hints,
-            defaultModel: slot.defaultModel,
-            prefetchedBalanceUsd: slot.balanceUsd,
-            prefetchedProvider: slot.prefetchedProvider ?? hints?.prefetchedProvider,
-          };
-          slotAcquired = true;
-        } catch (error) {
-          if (!slotAcquired || extractApiError(error)?.status !== 429) throw error;
-          // This turn was admitted before it queued. Its lease can expire while waiting.
-          hints = undefined;
-        }
-      }
-
-      const files: Array<{ lineage: string; file: RunFile }> = [];
-      for (const id of [runId, ...batchedFollowerIds]) {
-        const row = this.ctx.storage.sql
-          .exec<{ files_json: string }>(`SELECT files_json FROM run_files WHERE run_id = ?1`, id)
-          .toArray()[0];
-        if (!row) continue;
-        const queued = JSON.parse(row.files_json) as { lineage: string; files: RunFile[] };
-        for (const file of queued.files) files.push({ lineage: queued.lineage, file });
-      }
-
-      const handedOffSlot = slotAcquired;
-      slotAcquired = false; // Ownership transferred to PiAgentEngine.executeRun
-      const finalRecord = await this.ensurePiEngine().executeRun({
-        runId,
-        prompt,
-        actor: this.runActor(runId),
-        files,
-        outputSchema,
-        maxSteps: maxSteps > 0 ? maxSteps : undefined,
-        spendLimitUsd: this.runSpendLimit(runId),
-        outputSchemaRetries: this.runOutputSchemaRetries(runId),
-        keyScope,
-        hints,
-        slotAcquired: handedOffSlot,
-      });
-
-      this.finalizeFollowers(finalRecord, batchedFollowerIds);
-    } catch (err) {
-      if (slotAcquired) {
-        await tenantStub.releaseSlot(runId).catch((releaseErr: unknown) => {
-          console.warn("concurrency slot release failed", runId, releaseErr instanceof Error ? releaseErr.message : String(releaseErr));
-        });
-      }
-      const apiErr = extractApiError(err);
-      const code = apiErr ? apiErr.code : "run_failed";
-      const message = apiErr ? apiErr.message : err instanceof Error ? err.message : String(err);
-      let didFinish = false;
-      this.ctx.storage.transactionSync(() => {
-        closeRunAgentSegmentSql(this.ctx.storage.sql, runId);
-        const updated = this.ctx.storage.sql.exec(
-          `UPDATE runs SET status = 'failed', error_json = ?1, ended_at = ?2
-           WHERE id = ?3 AND status IN ('queued', 'running')`,
-          JSON.stringify({ code, message }),
-          Date.now(),
-          runId,
-        );
-        if (updated.rowsWritten > 0) {
-          didFinish = true;
-          this.recordAndBroadcastEvent(runId, "run_failed", { runId, error: { code, message } });
-        }
-      });
-      if (didFinish) this.recordTerminalRunAnalytics(runId, hints?.defaultModel);
-      const failedRecord = this.materializeRunRecord(runId);
-      this.finalizeFollowers(failedRecord, batchedFollowerIds);
-    } finally {
-      if (this.activeRunId === runId) {
-        this.activeRunId = null;
-      }
-      this.notifyRunWaiters(runId);
-      for (const fid of batchedFollowerIds) {
-        this.notifyRunWaiters(fid);
-      }
-    }
+    return this.runQueue.executeSingleRunWithLease(runId, prompt, outputSchema, maxSteps, keyScope, batchedFollowerIds);
   }
 
   private logRunLifecycle(runId: string, event: string, code?: string): void {
@@ -2349,64 +1097,6 @@ export class AgentDO extends DurableObject<Env> {
       console.error({ message: "Agent turn failed", ...fields });
     } else {
       console.info({ message: "Agent turn lifecycle", ...fields });
-    }
-  }
-
-  private watchableRuns(): Array<{ id: string; status: string; started_at: number }> {
-    const sql = this.ctx.storage.sql;
-    const parkedUntil = Date.now() - PARK_WATCH_GRACE_MS;
-    const parked = this.parkedWaitsExist();
-    const oldest = (status: string) =>
-      parked
-        ? sql
-            .exec<{ id: string; status: string; started_at: number }>(
-              `SELECT id, status, started_at FROM runs
-               WHERE status = ? AND batched_into IS NULL
-                 AND NOT EXISTS (SELECT 1 FROM parked_waits p WHERE p.run_id = runs.id AND p.until_at > ?)
-               ORDER BY started_at LIMIT 1`,
-              status,
-              parkedUntil,
-            )
-            .toArray()
-        : sql
-            .exec<{ id: string; status: string; started_at: number }>(
-              "SELECT id, status, started_at FROM runs WHERE status = ? AND batched_into IS NULL ORDER BY started_at LIMIT 1",
-              status,
-            )
-            .toArray();
-    const running = oldest("running");
-    return oldest("input_required").length > 0 ? running : [...running, ...oldest("queued")];
-  }
-
-  private reportStalledRuns(now: number): void {
-    const sql = this.ctx.storage.sql;
-    for (const run of this.watchableRuns()) {
-      if (now - run.started_at < RUN_STALL_AFTER_MS) continue;
-      const lastEvent = sql
-        .exec<{ created_at: number }>(
-          "SELECT created_at FROM events WHERE run_id = ? ORDER BY seq DESC LIMIT 1",
-          run.id,
-        )
-        .toArray()[0];
-      const lastProgressAt = Math.max(
-        lastEvent?.created_at ?? run.started_at,
-        this.lastRunActivityAt.get(run.id) ?? 0,
-      );
-      if (now - lastProgressAt < RUN_STALL_AFTER_MS) continue;
-      const key = `last_stall_${run.status}`;
-      const marker = `${run.id}:${lastProgressAt}`;
-      const previous = sql.exec<{ v: string }>("SELECT v FROM runtime_kv WHERE k = ?", key).toArray()[0];
-      if (previous?.v === marker) continue;
-      console.error({
-        message: "Agent turn stalled",
-        event: "run_stalled",
-        agentId: this.requireConfig().id,
-        runId: run.id,
-        status: run.status,
-        ageMs: now - run.started_at,
-        noProgressMs: now - lastProgressAt,
-      });
-      sql.exec("INSERT OR REPLACE INTO runtime_kv (k, v) VALUES (?, ?)", key, marker);
     }
   }
 
@@ -2431,7 +1121,7 @@ export class AgentDO extends DurableObject<Env> {
       try {
         do {
           this.runReportAgain = false;
-          const { full, retry } = await deliverRunReports(this.env, this.ctx.storage.sql, cfg, this.firstRunReportSeq, stopping);
+          const { full, retry } = await Effect.runPromise(this.outboxStore.deliverRunReports(cfg, this.firstRunReportSeq, stopping));
           if (stopping()) return;
           // Leave a backlog to the alarm so one batch cannot hold up other periodic jobs. (After a healthy send the
           // alarm may still wake once for the claim it no longer needs: cheaper than re-arming on every send.)
@@ -2444,191 +1134,8 @@ export class AgentDO extends DurableObject<Env> {
     return this.runReportDrain;
   }
 
-  private async scheduleNextAlarm(): Promise<void> {
-    if (this.destroying || !this.sqlReady) return;
-    const cfg = this.readConfigOrNull();
-    if (!cfg) return;
-
-    const now = Date.now();
-    const candidates: number[] = [];
-    // While pi has work, its recovery alarm ticks on boundaries that divide the run watch's minute, so it checks at least as often, and the alarm handler checks
-    // for due periodic work on each tick, so the run watch needs no job of its own. When pi goes idle it
-    // calls back here, and the watch takes over for a run still open.
-    if (this.watchableRuns().length > 0 && !this.alarmJobs.get(PI_ACTIVE_JOB)) {
-      candidates.push((Math.floor(now / RUN_WATCH_INTERVAL_MS) + 1) * RUN_WATCH_INTERVAL_MS);
-    }
-
-    const delivery = this.ctx.storage.sql
-      .exec<{ due: number | null }>("SELECT MIN(next_attempt_at) AS due FROM app_webhook_deliveries")
-      .one();
-    if (delivery.due !== null) candidates.push(delivery.due);
-    if (this.hasReconcilablePendingChannelReplies()) candidates.push(now);
-
-    const reportDue = runReportDueAt(this.ctx.storage.sql);
-    if (reportDue !== null) candidates.push(reportDue);
-    const settlementDue = settlementDueAt(this.ctx.storage.sql);
-    if (settlementDue !== null) candidates.push(settlementDue);
-    // A terminal run with no charge-owed row yet is reconciled by the next tick (each tick stamps a batch).
-    if (hasUnreconciledRuns(this.ctx.storage.sql)) candidates.push(now + 1_000);
-    const parentNotifyDue = this.parentNotificationsExist() ? parentNotificationDueAt(this.ctx.storage.sql) : null;
-    if (parentNotifyDue !== null) candidates.push(parentNotifyDue);
-    // A parked run's watch resumes after its deadline, so a wake that never comes is still reported.
-    const parkedDue = this.parkedWaitsExist()
-      ? this.ctx.storage.sql
-          .exec<{ until_at: number }>(`SELECT until_at FROM parked_waits WHERE until_at > 0 ORDER BY until_at LIMIT 1`)
-          .toArray()[0]?.until_at
-      : undefined;
-    if (parkedDue !== undefined) candidates.push(parkedDue + PARK_WATCH_GRACE_MS);
-
-    const schedRows = this.ctx.storage.sql
-      .exec<{ next_due_at: number }>(
-        `SELECT MIN(next_due_at) AS next_due_at FROM schedules WHERE enabled = 1`,
-      )
-      .toArray();
-    if (schedRows[0]?.next_due_at) {
-      candidates.push(Number(schedRows[0].next_due_at));
-    }
-
-    // Input expiry is pi's: its parked call's `until` is the pi:sleep job, so no inputs term here.
-
-    const vmRows = this.ctx.storage.sql
-      .exec<{ lease_expires_at: number }>(
-        `SELECT MIN(lease_expires_at) AS lease_expires_at FROM vm_session`,
-      )
-      .toArray();
-    if (vmRows[0]?.lease_expires_at) {
-      candidates.push(Number(vmRows[0].lease_expires_at));
-    }
-
-    if (cfg.dreaming?.enabled && cfg.dreaming.idleSeconds > 0) {
-      const latest = await this.ensurePiEngine().getLatestMessageMeta();
-      if (latest && latest.seq > this.lastDreamedSeq) {
-        const backoff = latest.seq === this.dreamFailedSeq || this.dreamFailedSeq === 0 ? this.dreamRetryAfter : 0;
-        candidates.push(Math.max(latest.createdAt + cfg.dreaming.idleSeconds * 1000, backoff));
-      }
-    }
-
-    if (
-      cfg.compactOnIdle?.enabled &&
-      cfg.compactOnIdle.idleSeconds > 0 &&
-      !this.activeRunId &&
-      this.ctx.storage.sql
-        .exec(`SELECT 1 FROM runs WHERE status = 'queued' LIMIT 1`)
-        .toArray().length === 0
-    ) {
-      const state = await this.ensurePiEngine().getIdleCompactionState(cfg);
-      const minTokens = cfg.compactOnIdle.minTokens ?? DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS;
-      if (
-        state &&
-        state.latestSeq > this.lastIdleCompactedSeq &&
-        state.activeTokens >= minTokens
-      ) {
-        const backoff =
-          state.latestSeq === this.idleCompactionFailedSeq || this.idleCompactionFailedSeq === 0
-            ? this.idleCompactionRetryAfter
-            : 0;
-        candidates.push(Math.max(state.latestAt + cfg.compactOnIdle.idleSeconds * 1000, backoff));
-      }
-    }
-
-    if (this.destroying || !this.sqlReady) return;
-
-    // scheduleNextAlarm runs many times per turn (run start, VM lease save, progress, outbox,
-    // run end). Only write when the due time actually moves: a job already due no later than what
-    // we need (within a second) fires in time and re-arms itself.
-    const existing = this.alarmJobs.get("camelrun:periodic");
-    if (candidates.length > 0) {
-      const earliest = Math.max(now + 250, Math.min(...candidates));
-      // Only a FUTURE row is a valid de-dup target. A row with a past time is the job that is running
-      // right now (or about to be deleted on completion), so skipping the push would leave nothing armed.
-      // It must also not be EARLIER than needed: a stale early row (its candidate gone) would wake
-      // the agent for nothing and break "never earlier than the owed row", so only a row within the
-      // slack on either side is left alone.
-      if (existing && existing.time > now && Math.abs(existing.time - earliest) <= PERIODIC_JOB_SLACK_MS) return;
-      await this.alarmJobs.push({
-        id: "camelrun:periodic",
-        fn: "camelrun_periodic",
-        time: earliest,
-        retry: "retry", // settlement delivery, input and run watch: never given up on
-      });
-    } else if (existing) {
-      await this.alarmJobs.cancel("camelrun:periodic");
-    }
-  }
-
-  private async hasDuePeriodicWork(now: number, cfg: AgentConfig): Promise<boolean> {
-    const sql = this.ctx.storage.sql;
-    if (
-      sql.exec(`SELECT 1 FROM vm_session WHERE lease_expires_at <= ?1 LIMIT 1`, now).toArray()
-        .length > 0
-    ) {
-      return true;
-    }
-    if (
-      sql
-        .exec(`SELECT 1 FROM schedules WHERE enabled = 1 AND next_due_at <= ?1 LIMIT 1`, now)
-        .toArray().length > 0
-    ) {
-      return true;
-    }
-    if (
-      sql
-        .exec(`SELECT 1 FROM app_webhook_deliveries WHERE next_attempt_at <= ?1 LIMIT 1`, now)
-        .toArray().length > 0
-    ) {
-      return true;
-    }
-    if (this.hasReconcilablePendingChannelReplies()) return true;
-    if (sql.exec("SELECT 1 FROM run_reports WHERE next_attempt_at <= ? LIMIT 1", now).toArray().length) return true;
-    if (hasDueSettlement(sql, now)) return true;
-    if (this.parentNotificationsExist() && hasDueParentNotification(sql, now)) return true;
-    if (this.watchableRuns().some((run) => now - run.started_at >= RUN_STALL_AFTER_MS)) {
-      return true;
-    }
-    if (
-      !this.activeRunId &&
-      sql.exec(`SELECT 1 FROM runs WHERE status = 'queued' LIMIT 1`).toArray().length > 0 &&
-      sql
-        .exec(`SELECT 1 FROM runs WHERE status = 'input_required' AND batched_into IS NULL LIMIT 1`)
-        .toArray().length === 0
-    ) {
-      return true;
-    }
-    if (cfg.dreaming?.enabled && cfg.dreaming.idleSeconds > 0 && !this.activeRunId) {
-      const latest = await this.ensurePiEngine().getLatestMessageMeta();
-      const backoff = latest && (latest.seq === this.dreamFailedSeq || this.dreamFailedSeq === 0) ? this.dreamRetryAfter : 0;
-      if (
-        latest &&
-        latest.seq > this.lastDreamedSeq &&
-        now - latest.createdAt >= cfg.dreaming.idleSeconds * 1000 &&
-        now >= backoff
-      ) {
-        return true;
-      }
-    }
-    if (
-      cfg.compactOnIdle?.enabled &&
-      cfg.compactOnIdle.idleSeconds > 0 &&
-      !this.activeRunId &&
-      sql.exec(`SELECT 1 FROM runs WHERE status = 'queued' LIMIT 1`).toArray().length === 0
-    ) {
-      const state = await this.ensurePiEngine().getIdleCompactionState(cfg);
-      const minTokens = cfg.compactOnIdle.minTokens ?? DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS;
-      const backoff =
-        state && (state.latestSeq === this.idleCompactionFailedSeq || this.idleCompactionFailedSeq === 0)
-          ? this.idleCompactionRetryAfter
-          : 0;
-      if (
-        state &&
-        state.latestSeq > this.lastIdleCompactedSeq &&
-        state.activeTokens >= minTokens &&
-        now - state.latestAt >= cfg.compactOnIdle.idleSeconds * 1000 &&
-        now >= backoff
-      ) {
-        return true;
-      }
-    }
-    return false;
+  private scheduleNextAlarm(): Promise<void> {
+    return Effect.runPromise(this.periodicAlarm.scheduleNextAlarm());
   }
 
   /**
@@ -2662,7 +1169,7 @@ export class AgentDO extends DurableObject<Env> {
   private migrateLegacyJobs(): void {
     const sql = this.ctx.storage.sql;
     try {
-      this.ctx.storage.transactionSync(() => {
+      this.transactionSync(() => {
         const legacy = takeLegacyAgentsJobs(sql);
         for (const job of legacy?.host ?? []) {
           const existing = this.alarmJobs.get(job.id);
@@ -2722,7 +1229,7 @@ export class AgentDO extends DurableObject<Env> {
     // as before: it re-arms whatever is owed.
     if (
       !this.periodicRanInAlarm &&
-      (ran.length === 0 || (await this.hasDuePeriodicWork(Date.now(), cfg)))
+      (ran.length === 0 || (await Effect.runPromise(this.periodicAlarm.hasDuePeriodicWork(Date.now(), cfg))))
     ) {
       await this.runPeriodicTasks();
     }
@@ -2768,11 +1275,11 @@ export class AgentDO extends DurableObject<Env> {
       if (cfg) {
         void getTenantStub(this.env, cfg.tenantId).releaseSlot(id).catch(() => {});
       }
-      const rec = this.materializeRunRecord(id);
+      const rec = this.runRecords.materializeRunRecord(id);
       const followerIds = this.followerIdsFor(id);
       this.finalizeFollowers(rec, followerIds);
-      this.notifyRunWaiters(id);
-      for (const fid of followerIds) this.notifyRunWaiters(fid);
+      this.runRecords.notifyRunWaiters(id);
+      for (const fid of followerIds) this.runRecords.notifyRunWaiters(fid);
     }
     this.activeRunId = null;
   }
@@ -2826,46 +1333,6 @@ export class AgentDO extends DurableObject<Env> {
     console.warn(`alarm job ${job.id}: unknown fn ${job.fn}; dropping it`);
   }
 
-  /**
-   * Dream consolidation and idle compaction each make a model call, so they run as their own
-   * alarm jobs: the periodic job only decides they are due and pushes them, and returns in
-   * milliseconds instead of holding the job slot (and delaying input expiry, VM lease reaping and
-   * schedules) for the length of a model call.
-   */
-  private async pushMaintenanceJob(
-    id: string,
-    fn: string,
-    payload?: unknown,
-    time: number = Date.now(),
-  ): Promise<void> {
-    // A job already deferred into the future (busy retry) must not be pulled back to "now" by the
-    // next periodic tick, or a long run would turn the retry into a busy loop.
-    const existing = this.alarmJobs.get(id);
-    if (existing && existing.time > Date.now() && existing.time >= time) return;
-    await this.alarmJobs.push({
-      id,
-      fn,
-      time,
-      ...(payload !== undefined ? { payload } : {}),
-      retry: "best-effort", // dream and idle compaction: a model call that can wait for the next tick
-    });
-  }
-
-  private setMaintenanceMarker(key: "last_dreamed_seq" | "last_idle_compacted_seq", seq: number): void {
-    if (key === "last_dreamed_seq") this.lastDreamedSeq = Math.max(this.lastDreamedSeq, seq);
-    else this.lastIdleCompactedSeq = Math.max(this.lastIdleCompactedSeq, seq);
-    this.ctx.storage.sql.exec(
-      `INSERT INTO runtime_kv (k, v) VALUES (?1, ?2)
-       ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
-      key,
-      String(key === "last_dreamed_seq" ? this.lastDreamedSeq : this.lastIdleCompactedSeq),
-    );
-  }
-
-  private hasQueuedRun(): boolean {
-    return this.ctx.storage.sql.exec(`SELECT 1 FROM runs WHERE status = 'queued' LIMIT 1`).toArray().length > 0;
-  }
-
   private trackAuxiliaryWork<T>(fn: () => Promise<T>): Promise<T> {
     const work = fn();
     const settled = work.catch(() => {});
@@ -2876,160 +1343,20 @@ export class AgentDO extends DurableObject<Env> {
     return work;
   }
 
-  private persistMaintenanceFailure(kind: "dream" | "idle_compact"): void {
-    const state =
-      kind === "dream"
-        ? { seq: this.dreamFailedSeq, failures: this.dreamFailures, retryAfter: this.dreamRetryAfter }
-        : {
-            seq: this.idleCompactionFailedSeq,
-            failures: this.idleCompactionFailures,
-            retryAfter: this.idleCompactionRetryAfter,
-          };
-    this.ctx.storage.sql.exec(
-      `INSERT OR REPLACE INTO runtime_kv (k, v) VALUES (?1, ?2)`,
-      `maintenance_failure:${kind}`,
-      JSON.stringify(state),
-    );
+  // The idle-compaction fixture simulates losing the in-memory state before reloading SQLite.
+  private get idleCompactionFailures(): number { return this.maintenance.idleFailure.failures; }
+  private set idleCompactionFailures(value: number) { this.maintenance.idleFailure.failures = value; }
+  private get idleCompactionFailedSeq(): number { return this.maintenance.idleFailure.seq; }
+  private set idleCompactionFailedSeq(value: number) { this.maintenance.idleFailure.seq = value; }
+  private get idleCompactionRetryAfter(): number { return this.maintenance.idleFailure.retryAfter; }
+  private set idleCompactionRetryAfter(value: number) { this.maintenance.idleFailure.retryAfter = value; }
+
+  private runDreamJob(): Promise<void> {
+    return Effect.runPromise(this.maintenance.runDream());
   }
 
-  private clearMaintenanceFailure(kind: "dream" | "idle_compact"): void {
-    if (kind === "dream") {
-      const wasDirty = this.dreamFailures !== 0 || this.dreamFailedSeq !== 0 || this.dreamRetryAfter !== 0;
-      this.dreamFailures = 0;
-      this.dreamFailedSeq = 0;
-      this.dreamRetryAfter = 0;
-      if (wasDirty && this.sqlReady) {
-        this.ctx.storage.sql.exec(`DELETE FROM runtime_kv WHERE k = ?1`, `maintenance_failure:${kind}`);
-      }
-      return;
-    }
-    const wasDirty =
-      this.idleCompactionFailures !== 0 ||
-      this.idleCompactionFailedSeq !== 0 ||
-      this.idleCompactionRetryAfter !== 0;
-    this.idleCompactionFailures = 0;
-    this.idleCompactionFailedSeq = 0;
-    this.idleCompactionRetryAfter = 0;
-    if (wasDirty && this.sqlReady) {
-      this.ctx.storage.sql.exec(`DELETE FROM runtime_kv WHERE k = ?1`, `maintenance_failure:${kind}`);
-    }
-  }
-
-  private recordMaintenanceFailure(
-    kind: "dream" | "idle_compact",
-    agentId: string,
-    seq: number | null,
-    err: unknown,
-  ): void {
-    const error = err instanceof Error ? err.message : String(err);
-    const label = kind === "dream" ? "Dream consolidation" : "Idle alarm compaction";
-    if (seq === null) {
-      if (kind === "dream") this.dreamRetryAfter = Date.now() + 15 * 60_000;
-      else this.idleCompactionRetryAfter = Date.now() + 15 * 60_000;
-      this.persistMaintenanceFailure(kind);
-      console.warn(`${label} job errored`, { agentId, retryInMs: 15 * 60_000, error });
-      return;
-    }
-    if (kind === "dream") {
-      if (this.dreamFailedSeq !== seq) {
-        this.dreamFailures = 0;
-        this.dreamFailedSeq = seq;
-      }
-      this.dreamFailures += 1;
-      if (this.dreamFailures >= AgentDO.MAINTENANCE_MAX_FAILURES) {
-        this.setMaintenanceMarker("last_dreamed_seq", seq);
-        this.clearMaintenanceFailure("dream");
-        console.warn(`${label} skipped for seq after repeated failures`, {
-          agentId,
-          seq,
-          failures: AgentDO.MAINTENANCE_MAX_FAILURES,
-          error,
-        });
-        return;
-      }
-      const delay = AgentDO.MAINTENANCE_FAILURE_BACKOFF_MS[
-        Math.min(this.dreamFailures - 1, AgentDO.MAINTENANCE_FAILURE_BACKOFF_MS.length - 1)
-      ]!;
-      this.dreamRetryAfter = Date.now() + delay;
-      this.persistMaintenanceFailure("dream");
-      console.warn(`${label} job errored`, { agentId, failures: this.dreamFailures, retryInMs: delay, error });
-      return;
-    }
-    if (this.idleCompactionFailedSeq !== seq) {
-      this.idleCompactionFailures = 0;
-      this.idleCompactionFailedSeq = seq;
-    }
-    this.idleCompactionFailures += 1;
-    if (this.idleCompactionFailures >= AgentDO.MAINTENANCE_MAX_FAILURES) {
-      this.setMaintenanceMarker("last_idle_compacted_seq", seq);
-      this.clearMaintenanceFailure("idle_compact");
-      console.warn(`${label} skipped for seq after repeated failures`, {
-        agentId,
-        seq,
-        failures: AgentDO.MAINTENANCE_MAX_FAILURES,
-        error,
-      });
-      return;
-    }
-    const delay = AgentDO.MAINTENANCE_FAILURE_BACKOFF_MS[
-      Math.min(this.idleCompactionFailures - 1, AgentDO.MAINTENANCE_FAILURE_BACKOFF_MS.length - 1)
-    ]!;
-    this.idleCompactionRetryAfter = Date.now() + delay;
-    this.persistMaintenanceFailure("idle_compact");
-    console.warn("Idle alarm compaction errored", {
-      agentId,
-      failures: this.idleCompactionFailures,
-      retryInMs: delay,
-      error,
-    });
-  }
-
-  private async runDreamJob(): Promise<void> {
-    if (this.destroying) return;
-    const cfg = this.readConfigOrNull();
-    if (!cfg || !cfg.dreaming?.enabled) return;
-    if (this.activeRunId || this.hasQueuedRun()) {
-      await this.pushMaintenanceJob("camelrun:dream", "camelrun_dream", undefined, Date.now() + MAINTENANCE_BUSY_RETRY_MS);
-      return;
-    }
-    const latest = await this.ensurePiEngine().getLatestMessageMeta();
-    if (this.destroying) return;
-    try {
-      await this.trackAuxiliaryWork(() => this.ensurePiEngine().consolidateDream());
-      this.clearMaintenanceFailure("dream");
-      if (latest && !this.destroying) this.setMaintenanceMarker("last_dreamed_seq", latest.seq);
-    } catch (err) {
-      if (!this.destroying) {
-        this.recordMaintenanceFailure("dream", cfg.id, latest ? latest.seq : null, err);
-      }
-    } finally {
-      if (!this.destroying) await this.scheduleNextAlarm().catch(() => {});
-    }
-  }
-
-  private async runIdleCompactionJob(payload: unknown): Promise<void> {
-    if (this.destroying) return;
-    const cfg = this.readConfigOrNull();
-    if (!cfg || !cfg.compactOnIdle?.enabled) return;
-    const p = payload as { latestAt?: unknown; latestSeq?: unknown } | undefined;
-    const latestAt = Number(p?.latestAt);
-    const latestSeq = Number(p?.latestSeq);
-    if (!Number.isFinite(latestAt)) return;
-    if (this.activeRunId || this.hasQueuedRun()) {
-      await this.pushMaintenanceJob("camelrun:idle-compact", "camelrun_idle_compact", payload, Date.now() + MAINTENANCE_BUSY_RETRY_MS);
-      return;
-    }
-    try {
-      await this.trackAuxiliaryWork(() => this.ensurePiEngine().runIdleCompaction(cfg, latestAt));
-      this.clearMaintenanceFailure("idle_compact");
-      if (Number.isFinite(latestSeq) && !this.destroying) this.setMaintenanceMarker("last_idle_compacted_seq", latestSeq);
-    } catch (err) {
-      if (!this.destroying) {
-        this.recordMaintenanceFailure("idle_compact", cfg.id, Number.isFinite(latestSeq) ? latestSeq : null, err);
-      }
-    } finally {
-      if (!this.destroying) await this.scheduleNextAlarm().catch(() => {});
-    }
+  private runIdleCompactionJob(payload: unknown): Promise<void> {
+    return Effect.runPromise(this.maintenance.runIdleCompaction(payload));
   }
 
   private async runPeriodicTasks(): Promise<void> {
@@ -3052,7 +1379,7 @@ export class AgentDO extends DurableObject<Env> {
         .toArray();
       for (const inp of expiredInputs) this.expirePendingInputRow(inp);
 
-      this.reportStalledRuns(now);
+      this.periodicAlarm.reportStalledRuns(now);
       this.ctx.waitUntil(this.drainRunQueue());
 
       // 2. Clean up expired VM session leases
@@ -3127,12 +1454,12 @@ export class AgentDO extends DurableObject<Env> {
         const latestMsg = await this.ensurePiEngine().getLatestMessageMeta();
         if (
           latestMsg &&
-          latestMsg.seq > this.lastDreamedSeq &&
+          latestMsg.seq > this.maintenance.lastCompleted("dream") &&
           now - latestMsg.createdAt >= cfg.dreaming.idleSeconds * 1000 &&
-          !((latestMsg.seq === this.dreamFailedSeq || this.dreamFailedSeq === 0) && now < this.dreamRetryAfter)
+          !this.maintenance.isInBackoff("dream", latestMsg.seq, now)
         ) {
           // The marker advances inside the job, only on success.
-          await this.pushMaintenanceJob("camelrun:dream", "camelrun_dream");
+          await this.maintenance.pushJob("camelrun:dream", "camelrun_dream");
           if (stopping()) return;
         }
       }
@@ -3149,31 +1476,30 @@ export class AgentDO extends DurableObject<Env> {
         const state = await this.ensurePiEngine().getIdleCompactionState(cfg);
         if (
           state &&
-          state.latestSeq > this.lastIdleCompactedSeq &&
+          state.latestSeq > this.maintenance.lastCompleted("idle_compact") &&
           now - state.latestAt >= cfg.compactOnIdle.idleSeconds * 1000 &&
-          !((state.latestSeq === this.idleCompactionFailedSeq || this.idleCompactionFailedSeq === 0) && now < this.idleCompactionRetryAfter)
+          !this.maintenance.isInBackoff("idle_compact", state.latestSeq, now)
         ) {
           const minTokens = cfg.compactOnIdle.minTokens ?? DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS;
           if (state.activeTokens >= minTokens) {
-            await this.pushMaintenanceJob("camelrun:idle-compact", "camelrun_idle_compact", {
+            await this.maintenance.pushJob("camelrun:idle-compact", "camelrun_idle_compact", {
               latestAt: state.latestAt,
               latestSeq: state.latestSeq,
             });
             if (stopping()) return;
           } else {
             // Below the threshold there is nothing to run; remember we looked at this seq.
-            this.setMaintenanceMarker("last_idle_compacted_seq", state.latestSeq);
+            this.maintenance.markCompleted("idle_compact", state.latestSeq);
           }
         }
       }
 
       // MONEY: give every terminal run that still has no charge-owed row one (see pi/settlement-outbox.ts), then
       // retry charge-owed rows whose delivery to TenantDO failed.
-      await reconcileUnsettledRuns(this.ctx.storage.sql, {
+      await Effect.runPromise(this.outboxStore.reconcileAndDeliver({
         tenantId: cfg.tenantId, agentId: cfg.id, agentKey: cfg.key,
         fallbackModel: async () => (await this.ensurePiEngine().resolveDefaultConfig(cfg)).model,
-      }, now);
-      await deliverDueSettlements(this.env, this.ctx.storage.sql, now, stopping);
+      }, now, stopping));
       if (stopping()) return;
       await this.flushRunReports();
       if (stopping()) return;
@@ -3186,100 +1512,8 @@ export class AgentDO extends DurableObject<Env> {
     }
   }
 
-  private async deliverDueAppWebhooks(now: number, stopping: () => boolean): Promise<void> {
-    const deliveries = this.ctx.storage.sql
-      .exec<{ id: string; message_json: string; attempts: number; required: number }>(
-        "SELECT id, message_json, attempts, required FROM app_webhook_deliveries WHERE next_attempt_at <= ? ORDER BY next_attempt_at LIMIT 10",
-        now,
-      )
-      .toArray();
-    await Promise.all(
-      deliveries.map(async ({ id, message_json, attempts, required }) => {
-        try {
-          const message = JSON.parse(message_json) as QueueMessagePayload;
-          if (message.kind === "channel_reply") {
-            await deliverChannelReplyMessage(this.env, message);
-          } else if (message.kind === "channel_event") {
-            await getChannelStub(this.env, message.event.channelId).onRunEvent(message.event);
-          } else {
-            await deliverWebhookMessage(this.env, message, required === 1, attempts + 1);
-          }
-          if (!stopping()) {
-            this.ctx.storage.sql.exec("DELETE FROM app_webhook_deliveries WHERE id = ?", id);
-          }
-        } catch (error) {
-          if (stopping()) return;
-          const delivery = { id, attempt: attempts + 1, code: extractApiError(error)?.code };
-          // required: 1 retries any non-2xx without a cap; 2 (server_errors) retries 5xx/429/transport without a cap
-          // (its other 4xx were final in deliverWebhookMessage); 0 retries 5xx/429/transport up to the cap.
-          if (required === 0 && attempts + 1 >= APP_WEBHOOK_MAX_ATTEMPTS) {
-            console.error({ message: "Outbound delivery dropped after retries", ...delivery });
-            const cfg = this.readConfigOrNull();
-            recordCriticalSignal(this.env.ANALYTICS, "outbound_delivery_dropped", { tenantId: cfg?.tenantId ?? "", agentId: cfg?.id ?? "", detail: `app delivery ${id} after ${delivery.attempt} attempts${delivery.code ? `: ${delivery.code}` : ""}` });
-            this.ctx.storage.sql.exec("DELETE FROM app_webhook_deliveries WHERE id = ?", id);
-            return;
-          }
-          if (attempts === 2) {
-            console.error({ message: "App turn webhook delivery delayed", ...delivery });
-          } else {
-            console.warn({ message: "App turn webhook delivery retry", ...delivery });
-          }
-          const backoffDelay = 1_000 * 2 ** Math.min(attempts, 8);
-          const retryAfterMs =
-            error instanceof WebhookRetryableError && error.retryAfterMs !== undefined
-              ? error.retryAfterMs
-              : undefined;
-          const delay = retryAfterMs !== undefined ? Math.max(backoffDelay, retryAfterMs) : backoffDelay;
-          this.ctx.storage.sql.exec(
-            "UPDATE app_webhook_deliveries SET attempts = attempts + 1, next_attempt_at = ? WHERE id = ?",
-            Date.now() + delay,
-            id,
-          );
-        }
-      }),
-    );
-  }
-
-  private fetchStoredEvents(afterSeq: number, runIdFilter: string | null): AgentEventRecord[] {
-    this.ensureSql();
-    const rows = runIdFilter
-      ? this.ctx.storage.sql
-          .exec<{
-            seq: number;
-            run_id: string | null;
-            type: string;
-            data_json: string;
-            created_at: number;
-          }>(
-            `SELECT * FROM events WHERE seq > ?1 AND run_id = ?2 ORDER BY seq ASC LIMIT 500`,
-            afterSeq,
-            runIdFilter,
-          )
-          .toArray()
-      : this.ctx.storage.sql
-          .exec<{
-            seq: number;
-            run_id: string | null;
-            type: string;
-            data_json: string;
-            created_at: number;
-          }>(`SELECT * FROM events WHERE seq > ?1 ORDER BY seq ASC LIMIT 500`, afterSeq)
-          .toArray();
-
-    const durable: AgentEventRecord[] = rows.map((r) => ({
-      seq: r.seq,
-      runId: r.run_id,
-      type: r.type,
-      data: JSON.parse(r.data_json) as Record<string, unknown>,
-      createdAt: r.created_at,
-    }));
-
-    const ephemeral = this.ephemeralEvents.filter(
-      (ev) => ev.seq > afterSeq && (!runIdFilter || ev.runId === runIdFilter),
-    );
-    if (ephemeral.length === 0) return durable;
-    const merged = [...durable, ...ephemeral].sort((a, b) => a.seq - b.seq);
-    return merged.slice(0, 500);
+  private deliverDueAppWebhooks(now: number, stopping: () => boolean): Promise<void> {
+    return Effect.runPromise(this.outboxStore.deliverAppWebhooks(now, stopping));
   }
 
   // ---- Native Durable Object RPC Methods ----
@@ -3614,19 +1848,7 @@ export class AgentDO extends DurableObject<Env> {
     return { seeded: true, ...(payload.followsDefault && { followsDefault: this.requireConfig().model === "camelrun/default" }) };
   }
 
-  async importHistory(body: {
-    messages?: StoredMessage[];
-    append?: boolean;
-    compaction?: { id: string; upToSeq: number; summary: string; createdAt: number } | null;
-    appendFromAgentId?: string | null;
-  }): Promise<{
-    imported: number;
-    appendedFromSource: number;
-    alreadyImported: boolean;
-    messageCount: number;
-    sourceAppend: "appended" | "already_appended" | "skipped_existing_history" | null;
-  }> {
-    this.assertNotDeleting();
+  async importHistory(body: ImportHistoryInput): Promise<ImportHistoryResult> {
     this.ensureSql();
     const cfg = this.requireConfig();
     const pending =
@@ -3642,96 +1864,10 @@ export class AgentDO extends DurableObject<Env> {
     }
     this.importingHistory = true;
     try {
-      return await this.importHistoryLocked(cfg, body);
+      return await this.historyImport.run(cfg, body);
     } finally {
       this.importingHistory = false;
     }
-  }
-
-  /**
-   * The source half of `importHistory` is tracked in runtime_kv under `import_source:<sourceAgentId>`, apart from the
-   * supplied messages: `pending` once this agent has committed to appending that source, with the last source seq
-   * appended and the destination message count after it; `done` when the whole source is in. A retry finishes a
-   * pending append from where it stopped and never appends a done one again.
-   */
-  private async importHistoryLocked(
-    cfg: AgentConfig,
-    body: {
-      messages?: StoredMessage[];
-      append?: boolean;
-      compaction?: { id: string; upToSeq: number; summary: string; createdAt: number } | null;
-      appendFromAgentId?: string | null;
-    },
-  ): Promise<{
-    imported: number;
-    appendedFromSource: number;
-    alreadyImported: boolean;
-    messageCount: number;
-    sourceAppend: "appended" | "already_appended" | "skipped_existing_history" | null;
-  }> {
-    const messages = Array.isArray(body.messages) ? body.messages : [];
-    const engine = this.ensurePiEngine();
-
-    // Resolve the source before anything is written: an unknown source is a 404 with this agent unchanged.
-    const sourceRef = body.appendFromAgentId?.trim();
-    let sourceId: string | null = null;
-    if (sourceRef && sourceRef !== cfg.id && sourceRef !== cfg.key) {
-      const sourceEntry = await getTenantStub(this.env, cfg.tenantId).resolveAgent(sourceRef);
-      if (!sourceEntry) {
-        throw new ApiError(404, "not_found", `Source agent '${sourceRef}' not found`);
-      }
-      if (sourceEntry.id !== cfg.id) sourceId = sourceEntry.id;
-    }
-
-    const sourceKey = sourceId ? `import_source:${sourceId}` : null;
-    let progress = sourceKey ? this.readSourceImport(sourceKey) : null;
-    const sourceOnly = messages.length === 0 && !body.compaction;
-    if (sourceKey && !progress) {
-      // This call writes fresh history (an empty agent, append: true or a source-only call), so it owns the source
-      // append from here on. A non-append import onto existing history leaves it untracked (see below).
-      const existing = (await engine.getMessageCount()) ?? 0;
-      if (sourceOnly || body.append || existing === 0) {
-        progress = { state: "pending", lastSeq: null, compacted: false, count: null };
-        this.writeSourceImport(sourceKey, progress);
-      }
-    }
-
-    const first = !sourceOnly || !body.appendFromAgentId
-      ? await engine.importV1Messages(cfg, messages, {
-          append: Boolean(body.append),
-          compaction: body.compaction ?? null,
-        })
-      : {
-          imported: 0,
-          alreadyImported: false,
-          messageCount: (await engine.getMessageCount()) ?? 0,
-        };
-
-    let appendedFromSource = 0;
-    let messageCount = first.messageCount;
-    let sourceAppend: "appended" | "already_appended" | "skipped_existing_history" | null = null;
-    if (sourceId && sourceKey) {
-      if (!progress) {
-        // History was here before this call and nothing records an append from this source: appending now could
-        // duplicate one an earlier import made, so it is reported, not done. `append: true` appends it explicitly.
-        sourceAppend = "skipped_existing_history";
-      } else if (progress.state === "done") {
-        sourceAppend = "already_appended";
-      } else {
-        const out = await this.appendSourceHistory(cfg, sourceId, sourceKey, progress, messageCount);
-        appendedFromSource = out.imported;
-        messageCount = out.messageCount;
-        sourceAppend = "appended";
-      }
-    }
-
-    return {
-      imported: first.imported,
-      appendedFromSource,
-      alreadyImported: first.alreadyImported,
-      messageCount,
-      sourceAppend,
-    };
   }
 
   /** The run count and up to two distinct run actors (null for a run with none): who has talked to this agent. */
@@ -3745,133 +1881,9 @@ export class AgentDO extends DurableObject<Env> {
     return { runs, actors };
   }
 
-  private readSourceImport(key: string): SourceImportProgress | null {
-    const row = this.ctx.storage.sql.exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = ?1 LIMIT 1`, key).toArray()[0];
-    return row ? (JSON.parse(row.v) as SourceImportProgress) : null;
-  }
-
-  private writeSourceImport(key: string, progress: SourceImportProgress): void {
-    this.ctx.storage.sql.exec(
-      `INSERT INTO runtime_kv (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
-      key,
-      JSON.stringify(progress),
-    );
-  }
-
-  /**
-   * Appends the source agent's history after `progress.lastSeq`, one single-commit chunk at a time, recording the
-   * progress after each. A retry resumes after the last recorded chunk; if this agent's message count no longer
-   * matches the recorded one (a chunk committed but its progress was not recorded, or a run added turns), it stops
-   * with 409 rather than risk appending a message twice.
-   */
-  private async appendSourceHistory(
-    cfg: AgentConfig,
-    sourceId: string,
-    key: string,
-    progress: SourceImportProgress,
-    currentCount: number,
-  ): Promise<{ imported: number; messageCount: number }> {
-    if (progress.count !== null && progress.count !== currentCount) {
-      throw new ApiError(
-        409,
-        "import_source_conflict",
-        `This agent has ${currentCount} messages but the interrupted append from source agent '${sourceId}' recorded ${progress.count}; it cannot be resumed without duplicating messages`,
-      );
-    }
-    const engine = this.ensurePiEngine();
-    const sourceStub = getAgentStub(this.env, sourceId);
-    const collected: StoredMessage[] = [];
-    let sourceCompaction: { id: string; upToSeq: number; summary: string } | null = null;
-    let after = 0;
-    for (let pageIdx = 0; pageIdx < 200; pageIdx++) {
-      const page = await sourceStub.getHistory({ after, limit: 500 });
-      if (page.compaction) sourceCompaction = page.compaction;
-      if (!page.messages.length) break;
-      for (const m of page.messages) {
-        collected.push({
-          seq: m.seq,
-          // Source run rows live in the source AgentDO's `runs` table; clear runId so readers never 404 looking up source runs on this DO.
-          runId: null,
-          role: m.role,
-          content: m.content as StoredMessage["content"],
-          tokensEst: m.tokensEst,
-          createdAt: m.createdAt,
-        });
-      }
-      if (page.nextAfter <= after || page.messages.length < 500) break;
-      after = page.nextAfter;
-    }
-
-    let imported = 0;
-    let messageCount = currentCount;
-    const state: SourceImportProgress = { ...progress, count: currentCount };
-    this.writeSourceImport(key, state);
-    const remaining = state.lastSeq === null ? collected : collected.filter((m) => m.seq > state.lastSeq!);
-    const commit = async (chunk: StoredMessage[], compaction: { id: string; upToSeq: number; summary: string; createdAt: number } | null) => {
-      const res = await engine.importV1Messages(cfg, chunk, { append: true, compaction });
-      imported += res.imported;
-      messageCount = res.messageCount;
-      if (chunk.length) state.lastSeq = chunk[chunk.length - 1]!.seq;
-      if (compaction) state.compacted = true;
-      state.count = res.messageCount;
-      this.writeSourceImport(key, state);
-    };
-    if (collected.length > 0) {
-      const upTo = sourceCompaction?.upToSeq;
-      const before = upTo === undefined ? remaining : remaining.filter((m) => m.seq <= upTo);
-      for (const chunk of importChunks(before)) await commit(chunk, null);
-      if (sourceCompaction && !state.compacted) {
-        const afterCompaction = remaining.filter((m) => m.seq > sourceCompaction!.upToSeq);
-        const lastBefore = collected.filter((m) => m.seq <= sourceCompaction!.upToSeq).at(-1);
-        const chunks = importChunks(afterCompaction);
-        await commit(chunks[0] ?? [], {
-          id: sourceCompaction.id,
-          upToSeq: sourceCompaction.upToSeq,
-          summary: sourceCompaction.summary,
-          createdAt: lastBefore?.createdAt ?? afterCompaction[0]?.createdAt ?? Date.now(),
-        });
-        for (const chunk of chunks.slice(1)) await commit(chunk, null);
-      } else if (sourceCompaction) {
-        for (const chunk of importChunks(remaining.filter((m) => m.seq > sourceCompaction!.upToSeq))) await commit(chunk, null);
-      }
-    }
-    this.writeSourceImport(key, { ...state, state: "done" });
-    return { imported, messageCount };
-  }
-
-  async getOpsRunStats(fromMs: number, untilMs: number): Promise<{
-    responses: number;
-    endUsers: number;
-    lastAt: number | null;
-  }> {
+  async getOpsRunStats(fromMs: number, untilMs: number): Promise<OpsRunStats> {
     this.ensureSql();
-    const row = this.ctx.storage.sql
-      .exec<{ responses: number; end_users: number; last_at: number | null }>(
-        `SELECT COUNT(*) AS responses,
-                COUNT(DISTINCT CASE WHEN actor IS NOT NULL AND actor != '' THEN actor END) AS end_users,
-                MAX(started_at) AS last_at
-         FROM runs
-         WHERE started_at >= ?1
-           AND started_at < ?2
-           AND (
-             status IN ('completed', 'input_required')
-             OR (
-               status != 'cancelled'
-               AND (
-                 COALESCE(CAST(json_extract(usage_json, '$.inputTokens') AS INTEGER), 0) > 0
-                 OR COALESCE(CAST(json_extract(usage_json, '$.outputTokens') AS INTEGER), 0) > 0
-               )
-             )
-           )`,
-        fromMs,
-        untilMs,
-      )
-      .one();
-    return {
-      responses: Number(row.responses ?? 0),
-      endUsers: Number(row.end_users ?? 0),
-      lastAt: row.last_at !== null ? Number(row.last_at) : null,
-    };
+    return Effect.runPromise(getOpsRunStats(this.ctx.storage.sql, fromMs, untilMs));
   }
 
   async getState(defaultModel?: string): Promise<
@@ -3941,7 +1953,7 @@ export class AgentDO extends DurableObject<Env> {
       status: this.activeRunId ? "running" : "idle",
       activeRunId: this.activeRunId,
       messageCount,
-      lastRun: latestRunRow ? this.materializeRunRecord(latestRunRow.id) : null,
+      lastRun: latestRunRow ? this.runRecords.materializeRunRecord(latestRunRow.id) : null,
       createdAt: cfg.createdAt,
       updatedAt: cfg.updatedAt,
     };
@@ -3953,16 +1965,7 @@ export class AgentDO extends DurableObject<Env> {
    * `{ "type": "notice", "notice": "compat_changed" }`; returns how many sockets got it.
    */
   async notifyCompatWatchers(): Promise<number> {
-    let sent = 0;
-    for (const ws of this.ctx.getWebSockets(COMPAT_WATCH_TAG)) {
-      try {
-        ws.send(JSON.stringify({ type: "notice", notice: "compat_changed" }));
-        sent++;
-      } catch {
-        // Closed socket
-      }
-    }
-    return sent;
+    return this.sockets.notifyCompatWatchers();
   }
 
   /**
@@ -4066,7 +2069,7 @@ export class AgentDO extends DurableObject<Env> {
     if (parent.tenantId !== cfg.tenantId) {
       throw new ApiError(403, "cross_tenant_delegation", "A parent agent may only watch runs within its own tenant");
     }
-    const rec = this.materializeRunRecord(runId);
+    const rec = this.runRecords.materializeRunRecord(runId);
     // A run that already settled is answered by this return value; nothing will signal the parent.
     if (!isParentWaitSettled(rec.status)) this.watchRunForParent(rec.id, parent, cfg.tenantId);
     return rec;
@@ -4118,12 +2121,11 @@ export class AgentDO extends DurableObject<Env> {
     if (!this.parentNotificationsExist()) return Promise.resolve();
     const generation = this.storageGeneration;
     const stopping = () => this.destroying || this.storageGeneration !== generation;
-    const work = deliverDueParentNotifications(
-      this.ctx.storage.sql,
+    const work = Effect.runPromise(this.outboxStore.deliverParentNotifications(
       now,
       (row) => this.deliverParentNotification(row),
       stopping,
-    )
+    ))
       .catch((error) => {
         console.warn("Parent notification drain failed", error instanceof Error ? error.message : String(error));
       })
@@ -4221,9 +2223,9 @@ export class AgentDO extends DurableObject<Env> {
         .exec<{ id: string }>("SELECT id FROM runs WHERE idempotency_key = ?1", runId)
         .toArray()[0];
       if (!row) throw new ApiError(404, "run_not_found", "No run for that idempotency key");
-      return this.materializeRunRecord(row.id);
+      return this.runRecords.materializeRunRecord(row.id);
     }
-    return this.materializeRunRecord(runId);
+    return this.runRecords.materializeRunRecord(runId);
   }
 
   async getRunState(): Promise<{ cursor: number; activeRunId: string | null; runs: RunRecord[] }> {
@@ -4240,13 +2242,11 @@ export class AgentDO extends DurableObject<Env> {
          ORDER BY started_at DESC, rowid DESC LIMIT 64`,
       )
       .toArray();
-    const sqlCursor = sql.exec<{ seq: number }>("SELECT coalesce(max(seq), 0) AS seq FROM events").one().seq;
-    const ephemeralCursor = this.ephemeralEvents.length > 0 ? this.ephemeralEvents[this.ephemeralEvents.length - 1]!.seq : 0;
-    const cursor = Math.max(sqlCursor, ephemeralCursor);
+    const cursor = this.events.cursor();
     return {
       cursor,
       activeRunId: this.activeRunId,
-      runs: [...recent.reverse(), ...open].map(({ id }) => this.materializeRunRecord(id)),
+      runs: [...recent.reverse(), ...open].map(({ id }) => this.runRecords.materializeRunRecord(id)),
     };
   }
 
@@ -4278,7 +2278,7 @@ export class AgentDO extends DurableObject<Env> {
         Date.now(),
       )
       .toArray();
-    return rows.map((row) => this.materializeRunRecord(row.run_id));
+    return rows.map((row) => this.runRecords.materializeRunRecord(row.run_id));
   }
 
   async abortRuns(body?: { keepQueued?: boolean; supersedeInputs?: boolean }): Promise<{
@@ -4293,8 +2293,8 @@ export class AgentDO extends DurableObject<Env> {
     for (const runId of res.cancelledRunIds) {
       const followers = this.followerIdsFor(runId);
       if (followers.length > 0) {
-        this.finalizeFollowers(this.materializeRunRecord(runId), followers);
-        for (const fid of followers) this.notifyRunWaiters(fid);
+        this.finalizeFollowers(this.runRecords.materializeRunRecord(runId), followers);
+        for (const fid of followers) this.runRecords.notifyRunWaiters(fid);
       }
     }
     if (body?.keepQueued && !this.destroying) {
@@ -4304,32 +2304,10 @@ export class AgentDO extends DurableObject<Env> {
     return res;
   }
 
-  async getEvents(opts?: {
-    after?: number | "latest";
-    runId?: string | null;
-  }): Promise<{ events: AgentEventRecord[]; nextAfter: number }> {
+  async getEvents(opts?: EventPageOptions): Promise<{ events: AgentEventRecord[]; nextAfter: number }> {
     this.ensureSql();
     this.ensureWatchingActiveRun();
-    if (opts?.after === "latest") {
-      const row = opts.runId
-        ? this.ctx.storage.sql
-            .exec<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM events WHERE run_id = ?1", opts.runId)
-            .one()
-        : this.ctx.storage.sql.exec<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM events").one();
-      let ephemeralMax = 0;
-      for (let i = this.ephemeralEvents.length - 1; i >= 0; i--) {
-        const ev = this.ephemeralEvents[i]!;
-        if (!opts.runId || ev.runId === opts.runId) {
-          ephemeralMax = ev.seq;
-          break;
-        }
-      }
-      return { events: [], nextAfter: Math.max(row.seq ?? 0, ephemeralMax) };
-    }
-    const after = Math.max(0, Number(opts?.after ?? 0));
-    const events = this.fetchStoredEvents(after, opts?.runId ?? null);
-    const nextAfter = events.length > 0 ? events[events.length - 1]!.seq : after;
-    return { events, nextAfter };
+    return this.events.getEvents(opts);
   }
 
   private ensureWatchingActiveRun(): void {
@@ -4375,48 +2353,10 @@ export class AgentDO extends DurableObject<Env> {
    * Operator triage (`ops-transcripts.ts`): run counts by status and the newest runs' outcomes, without prompts,
    * answers or tool output. Read-only; the caller has already scoped the agent to its tenant.
    */
-  async getOpsRunsOverview(limit = 20): Promise<{
-    tenantId: string;
-    counts: Record<string, number>;
-    recent: Array<{
-      id: string;
-      status: string;
-      startedAt: number;
-      endedAt: number | null;
-      batchedInto: string | null;
-      error: { code: string; providerError?: string } | null;
-      toolCalls: number;
-      toolErrors: number;
-      filesChanged: number;
-      costUsd: number;
-    }>;
-  }> {
+  async getOpsRunsOverview(limit = 20): Promise<OpsRunsOverview> {
     this.ensureSql();
-    const cfg = this.requireConfig();
-    const sql = this.ctx.storage.sql;
-    const counts: Record<string, number> = {};
-    for (const row of sql.exec<{ status: string; n: number }>("SELECT status, COUNT(*) AS n FROM runs GROUP BY status")) {
-      counts[row.status] = Number(row.n);
-    }
-    const ids = sql
-      .exec<{ id: string }>("SELECT id FROM runs ORDER BY started_at DESC, rowid DESC LIMIT ?1", Math.max(1, Math.min(100, Math.floor(limit))))
-      .toArray();
-    const recent = ids.map(({ id }) => {
-      const run = this.materializeRunRecord(id);
-      return {
-        id: run.id,
-        status: run.status,
-        startedAt: run.startedAt,
-        endedAt: run.endedAt ?? null,
-        batchedInto: run.batchedInto,
-        error: run.error ? { code: run.error.code, ...(run.error.providerError ? { providerError: run.error.providerError } : {}) } : null,
-        toolCalls: run.toolCalls.length,
-        toolErrors: run.toolCalls.filter((call) => !call.ok).length,
-        filesChanged: run.filesChanged.length,
-        costUsd: run.usage.costUsd,
-      };
-    });
-    return { tenantId: cfg.tenantId, counts, recent };
+    const { tenantId } = this.requireConfig();
+    return Effect.runPromise(getOpsRunsOverview(this.ctx.storage.sql, tenantId, id => this.runRecords.materializeRunRecord(id), limit));
   }
 
   /**
@@ -4426,113 +2366,9 @@ export class AgentDO extends DurableObject<Env> {
    * newest runs as status and error code. No prompts, answers, arguments or tool output. Followers (`batched_into`)
    * mirror another run and are not counted.
    */
-  async getOpsHealthStats(opts: { since: number; sequence?: number }): Promise<{
-    tenantId: string;
-    byStatus: Record<string, number>;
-    failedByCode: Record<string, number>;
-    tools: Record<string, { calls: number; failed: number }>;
-    endedAfterToolFailure: { runs: number; failed: number };
-    costUsd: number;
-    activeDays: string[];
-    /** Runs started per UTC day in the window. */
-    runsByDay: Record<string, number>;
-    /** Runs, failed runs and cost per model in the window (the model billed, else the agent's, default resolved). */
-    models: Record<string, { runs: number; failed: number; costUsd: number }>;
-    /** Any run of this agent ever completed. */
-    everCompleted: boolean;
-    firstRunAt: number | null;
-    lastRunAt: number | null;
-    first: OpsHealthRun[];
-    recent: OpsHealthRun[];
-  }> {
+  async getOpsHealthStats(opts: OpsHealthOptions): Promise<OpsHealthStats> {
     this.ensureSql();
-    const cfg = this.requireConfig();
-    const sql = this.ctx.storage.sql;
-    const since = Math.max(0, Math.floor(opts.since));
-    const take = Math.max(1, Math.min(50, Math.floor(opts.sequence ?? 10)));
-    const byStatus: Record<string, number> = {};
-    for (const row of sql.exec<{ status: string; n: number }>(
-      "SELECT status, COUNT(*) AS n FROM runs WHERE batched_into IS NULL AND started_at >= ?1 GROUP BY status", since,
-    )) byStatus[row.status] = Number(row.n);
-    const failedByCode: Record<string, number> = {};
-    for (const row of sql.exec<{ code: string | null; n: number }>(
-      `SELECT json_extract(error_json, '$.code') AS code, COUNT(*) AS n FROM runs
-       WHERE batched_into IS NULL AND started_at >= ?1 AND status = 'failed' GROUP BY code`, since,
-    )) failedByCode[row.code || "unknown"] = (failedByCode[row.code || "unknown"] ?? 0) + Number(row.n);
-    const tools: Record<string, { calls: number; failed: number }> = {};
-    for (const row of sql.exec<{ name: string | null; calls: number; failed: number }>(
-      `SELECT json_extract(tc.value, '$.name') AS name, COUNT(*) AS calls,
-              SUM(CASE WHEN json_extract(tc.value, '$.ok') THEN 0 ELSE 1 END) AS failed
-       FROM runs, json_each(runs.tool_calls_json) AS tc
-       WHERE runs.batched_into IS NULL AND runs.started_at >= ?1 GROUP BY name`, since,
-    )) {
-      const name = row.name || "unknown";
-      const entry = tools[name] ?? { calls: 0, failed: 0 };
-      entry.calls += Number(row.calls);
-      entry.failed += Number(row.failed);
-      tools[name] = entry;
-    }
-    const after = sql.exec<{ runs: number; failed: number }>(
-      `SELECT COUNT(*) AS runs, COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed FROM runs
-       WHERE batched_into IS NULL AND started_at >= ?1 AND status IN ('completed', 'failed', 'cancelled')
-         AND json_array_length(tool_calls_json) > 0 AND NOT json_extract(tool_calls_json, '$[#-1].ok')`, since,
-    ).one();
-    const totals = sql.exec<{ cost: number | null; first_at: number | null; last_at: number | null }>(
-      `SELECT SUM(COALESCE(json_extract(usage_json, '$.costUsd'), 0)) AS cost, MIN(started_at) AS first_at,
-              MAX(COALESCE(ended_at, started_at)) AS last_at
-       FROM runs WHERE batched_into IS NULL AND started_at >= ?1`, since,
-    ).one();
-    const firstEver = sql.exec<{ first_at: number | null }>("SELECT MIN(started_at) AS first_at FROM runs WHERE batched_into IS NULL").one();
-    const activeDays = sql.exec<{ day: string }>(
-      `SELECT DISTINCT strftime('%Y-%m-%d', started_at / 1000, 'unixepoch') AS day FROM runs
-       WHERE batched_into IS NULL AND started_at >= ?1 ORDER BY day LIMIT 400`, since,
-    ).toArray().map((row) => row.day);
-    const runsByDay: Record<string, number> = {};
-    for (const row of sql.exec<{ day: string; n: number }>(
-      `SELECT strftime('%Y-%m-%d', started_at / 1000, 'unixepoch') AS day, COUNT(*) AS n FROM runs
-       WHERE batched_into IS NULL AND started_at >= ?1 GROUP BY day ORDER BY day LIMIT 400`, since,
-    )) runsByDay[row.day] = Number(row.n);
-    const models: Record<string, { runs: number; failed: number; costUsd: number }> = {};
-    const agentModel = !requestsDefaultModel(cfg.model) ? cfg.model : null;
-    for (const row of sql.exec<{ model: string | null; runs: number; failed: number; cost: number | null }>(
-      `SELECT billing_model AS model, COUNT(*) AS runs, SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
-              SUM(COALESCE(json_extract(usage_json, '$.costUsd'), 0)) AS cost
-       FROM runs WHERE batched_into IS NULL AND started_at >= ?1 GROUP BY billing_model`, since,
-    )) {
-      const known = !requestsDefaultModel(row.model) ? row.model! : agentModel;
-      const name = known ? concreteModelId(known, this.env) : "camelrun/default";
-      const entry = models[name] ?? { runs: 0, failed: 0, costUsd: 0 };
-      entry.runs += Number(row.runs);
-      entry.failed += Number(row.failed ?? 0);
-      entry.costUsd += Number(row.cost ?? 0);
-      models[name] = entry;
-    }
-    const everCompleted = sql.exec<{ n: number }>(
-      "SELECT COUNT(*) AS n FROM (SELECT 1 FROM runs WHERE batched_into IS NULL AND status = 'completed' LIMIT 1)",
-    ).one().n > 0;
-    const sequence = (order: "ASC" | "DESC", from: number) => sql.exec<{ id: string; started_at: number; status: string; code: string | null; last_tool_failed: number }>(
-      `SELECT id, started_at, status, json_extract(error_json, '$.code') AS code,
-              CASE WHEN json_array_length(tool_calls_json) > 0 AND NOT json_extract(tool_calls_json, '$[#-1].ok') THEN 1 ELSE 0 END AS last_tool_failed
-       FROM runs WHERE batched_into IS NULL AND started_at >= ?1 ORDER BY started_at ${order}, rowid ${order} LIMIT ?2`, from, take,
-    ).toArray().map((row) => ({
-      id: row.id, startedAt: Number(row.started_at), status: row.status, errorCode: row.code ?? null, lastToolFailed: Number(row.last_tool_failed) === 1,
-    }));
-    return {
-      tenantId: cfg.tenantId,
-      byStatus,
-      failedByCode,
-      tools,
-      endedAfterToolFailure: { runs: Number(after.runs), failed: Number(after.failed) },
-      costUsd: Number(totals.cost ?? 0),
-      activeDays,
-      runsByDay,
-      models,
-      everCompleted,
-      firstRunAt: firstEver.first_at === null ? null : Number(firstEver.first_at),
-      lastRunAt: totals.last_at === null ? null : Number(totals.last_at),
-      first: sequence("ASC", 0),
-      recent: sequence("DESC", since).reverse(),
-    };
+    return Effect.runPromise(getOpsHealthStats(this.ctx.storage.sql, this.requireConfig(), this.env, opts));
   }
 
   /**
@@ -4541,47 +2377,13 @@ export class AgentDO extends DurableObject<Env> {
    * the next run's first message, at the end of history or after scanning a bounded number of entries; `nextAfter`
    * continues it and `done` says nothing of the run is left.
    */
-  async getOpsTranscriptPage(opts: { runId?: string | null; after?: number; limit?: number }): Promise<{
-    tenantId: string;
-    run: RunRecord | null;
-    messages: Awaited<ReturnType<AgentDO["getHistory"]>>["messages"];
-    nextAfter: number;
-    done: boolean;
-  }> {
+  async getOpsTranscriptPage(opts: OpsTranscriptOptions): Promise<OpsTranscriptPage> {
     this.ensureSql();
-    const cfg = this.requireConfig();
-    const limit = Math.max(1, Math.min(200, Math.floor(opts.limit ?? 50)));
-    const after = Math.max(0, Math.floor(opts.after ?? 0));
-    if (!opts.runId) {
-      const page = await this.getHistory({ after, limit });
-      return { tenantId: cfg.tenantId, run: null, messages: page.messages, nextAfter: page.nextAfter, done: page.messages.length < limit };
-    }
-    const run = this.materializeRunRecord(opts.runId);
-    const baseline = this.ctx.storage.sql
-      .exec<{ baseline_entry_id: number | null }>("SELECT baseline_entry_id FROM runs WHERE id = ?1", run.id)
-      .toArray()[0]?.baseline_entry_id;
-    let cursor = Math.max(after, baseline ?? 0);
-    const terminal = run.status === "completed" || run.status === "failed" || run.status === "cancelled";
-    const messages: Awaited<ReturnType<AgentDO["getHistory"]>>["messages"] = [];
-    const chunk = 200;
-    for (let scanned = 0; scanned < 2000; scanned += chunk) {
-      const page = await this.getHistory({ after: cursor, limit: chunk });
-      for (const message of page.messages) {
-        if (message.runId === run.id) {
-          messages.push(message);
-          cursor = message.seq;
-          if (messages.length >= limit) return { tenantId: cfg.tenantId, run, messages, nextAfter: cursor, done: false };
-          continue;
-        }
-        // A finished run's messages are contiguous: the next run's prompt ends it.
-        if (terminal && messages.length > 0 && message.role === "user" && message.runId) {
-          return { tenantId: cfg.tenantId, run, messages, nextAfter: cursor, done: true };
-        }
-        cursor = message.seq;
-      }
-      if (page.messages.length < chunk) return { tenantId: cfg.tenantId, run, messages, nextAfter: cursor, done: terminal };
-    }
-    return { tenantId: cfg.tenantId, run, messages, nextAfter: cursor, done: false };
+    const { tenantId } = this.requireConfig();
+    return Effect.runPromise(getOpsTranscriptPage(this.ctx.storage.sql, tenantId, {
+      materializeRunRecord: runId => this.runRecords.materializeRunRecord(runId),
+      getHistory: options => this.getHistory(options),
+    }, opts));
   }
 
   async compactHistory(body?: {
@@ -4819,115 +2621,15 @@ export class AgentDO extends DurableObject<Env> {
   }
 
   async listSchedules(): Promise<{ schedules: ScheduleRecord[] }> {
-    this.ensureSql();
-    const rows = this.ctx.storage.sql
-      .exec<{
-        id: string;
-        interval_seconds: number | null;
-        cron_expr: string | null;
-        time_zone: string | null;
-        prompt: string;
-        next_due_at: number;
-        enabled: number;
-      }>(`SELECT * FROM schedules ORDER BY next_due_at ASC`)
-      .toArray();
-    const schedules: ScheduleRecord[] = rows.map((r) => ({
-      id: r.id,
-      intervalSeconds: r.interval_seconds,
-      cronExpr: r.cron_expr,
-      ...(r.time_zone ? { timeZone: r.time_zone } : {}),
-      prompt: r.prompt,
-      nextDueAt: r.next_due_at,
-      enabled: Boolean(r.enabled),
-    }));
-    return { schedules };
+    return this.schedules.list();
   }
 
-  async createSchedule(body: {
-    id?: string;
-    intervalSeconds?: number;
-    cron?: string;
-    cronExpr?: string;
-    timeZone?: string;
-    runAt?: string | number;
-    enabled?: boolean;
-    prompt: string;
-  }): Promise<ScheduleRecord> {
-    this.assertNotDeleting();
-    this.ensureSql();
-    if (!body.prompt?.trim()) {
-      throw new ApiError(400, "invalid_request", "`prompt` is required for schedule");
-    }
-    const intervalSeconds =
-      typeof body.intervalSeconds === "number" && body.intervalSeconds > 0
-        ? Math.floor(body.intervalSeconds)
-        : null;
-    if (
-      (body.cron !== undefined && typeof body.cron !== "string") ||
-      (body.cronExpr !== undefined && typeof body.cronExpr !== "string")
-    ) {
-      throw new ApiError(400, "invalid_request", "`cron`/`cronExpr` must be a string");
-    }
-    const rawCron = (body.cronExpr ?? body.cron)?.trim() || null;
-    const cronExpr = rawCron ? validateCronExpression(rawCron) : null;
-    const timeZone = validateScheduleTimeZone(body.timeZone);
-    let parsedRunAt: number | null = null;
-    if (body.runAt !== undefined && body.runAt !== null && body.runAt !== "") {
-      const ms = typeof body.runAt === "number" ? body.runAt : Date.parse(body.runAt);
-      if (!Number.isFinite(ms) || ms <= 0) {
-        throw new ApiError(400, "invalid_request", "`runAt` must be a valid ISO timestamp or Unix ms");
-      }
-      parsedRunAt = Math.floor(ms);
-    }
-    if (!intervalSeconds && !cronExpr && parsedRunAt === null) {
-      throw new ApiError(
-        400,
-        "invalid_request",
-        "Provide `intervalSeconds`, `cron`/`cronExpr`, or `runAt`",
-      );
-    }
-
-    const id = body.id?.trim() || randomId("sch", 6);
-    const enabled = body.enabled !== false;
-    const nextDueAt =
-      parsedRunAt !== null && !intervalSeconds && !cronExpr
-        ? parsedRunAt
-        : computeNextScheduleDue(intervalSeconds, cronExpr, Date.now(), timeZone);
-    this.ctx.storage.sql.exec(
-      `INSERT INTO schedules (id, interval_seconds, cron_expr, time_zone, prompt, next_due_at, enabled)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-       ON CONFLICT(id) DO UPDATE SET
-         interval_seconds = excluded.interval_seconds,
-         cron_expr = excluded.cron_expr,
-         time_zone = excluded.time_zone,
-         prompt = excluded.prompt,
-         next_due_at = excluded.next_due_at,
-         enabled = excluded.enabled`,
-      id,
-      intervalSeconds,
-      cronExpr,
-      timeZone ?? null,
-      body.prompt.trim(),
-      nextDueAt,
-      enabled ? 1 : 0,
-    );
-    await this.scheduleNextAlarm();
-    return {
-      id,
-      intervalSeconds,
-      cronExpr,
-      ...(timeZone ? { timeZone } : {}),
-      prompt: body.prompt.trim(),
-      nextDueAt,
-      enabled,
-    };
+  async createSchedule(body: CreateScheduleInput): Promise<ScheduleRecord> {
+    return this.schedules.create(body);
   }
 
   async deleteSchedule(scheduleId: string): Promise<{ deleted: true }> {
-    this.ensureSql();
-    this.ctx.storage.sql.exec(`DELETE FROM schedules WHERE id = ?1`, scheduleId);
-    await this.scheduleNextAlarm();
-    return { deleted: true };
+    return this.schedules.delete(scheduleId);
   }
 
   /**
@@ -4935,229 +2637,17 @@ export class AgentDO extends DurableObject<Env> {
    * `running` record, read later with `getWorkflow`; a `running` workflow under the same `idempotencyKey` is returned
    * instead of starting a second one. Otherwise (the default) the call answers when the script ends.
    */
-  async runWorkflow(body: {
-    code: string;
-    idempotencyKey?: string;
-    wait?: boolean;
-  }): Promise<WorkflowRecord> {
-    if (body.wait !== undefined && typeof body.wait !== "boolean") {
-      throw new ApiError(400, "invalid_request", "`wait` must be a boolean");
-    }
-    if (body.wait !== false) {
-      return this.executeWorkflowInternal(body, false);
-    }
-    this.ensureSql();
-    const key = typeof body.idempotencyKey === "string" ? body.idempotencyKey.trim() : "";
-    if (key) {
-      const running = this.ctx.storage.sql
-        .exec<{ id: string }>(
-          `SELECT id FROM workflow_runs WHERE scope = ?1 AND status = 'running' ORDER BY started_at DESC LIMIT 1`,
-          `wf:${key}`,
-        )
-        .toArray()[0];
-      if (running) {
-        const existing = this.readWorkflowRecord(running.id);
-        if (existing?.status === "running") return existing;
-      }
-    }
-    let started: WorkflowRecord | undefined;
-    const done = this.executeWorkflowInternal(body, false, (record) => {
-      started = record;
-    });
-    // Failures are recorded on the workflow's row; nothing waits on this promise.
-    done.catch(() => {});
-    if (!started) {
-      // executeWorkflowInternal records the row synchronously before its first await, or throws before it.
-      await done;
-      throw new ApiError(500, "workflow_not_started", "The workflow did not record a start");
-    }
-    return started;
+  async runWorkflow(body: WorkflowInput): Promise<WorkflowRecord> {
+    return this.workflows.runWorkflow(body);
   }
 
   /** `GET /v2/agents/:id/workflows/:workflowId`: a workflow's record, `running` until its script ends. */
   async getWorkflow(workflowId: string): Promise<WorkflowRecord> {
-    this.ensureSql();
-    const record = this.readWorkflowRecord(workflowId);
-    if (!record) throw new ApiError(404, "workflow_not_found", "No workflow with that id on this agent");
-    return record;
+    return this.workflows.getWorkflow(workflowId);
   }
 
-  private readWorkflowRecord(workflowId: string): WorkflowRecord | null {
-    const row = this.ctx.storage.sql
-      .exec<{ status: string; record_json: string }>(
-        `SELECT status, record_json FROM workflow_runs WHERE id = ?1`,
-        workflowId,
-      )
-      .toArray()[0];
-    if (!row) return null;
-    const record = JSON.parse(row.record_json) as WorkflowRecord;
-    if (row.status === "running" && !this.activeWorkflows.has(workflowId)) {
-      // The object restarted while the script ran (a deploy or an eviction): the script is gone. Say so.
-      const interrupted: WorkflowRecord = {
-        ...record,
-        status: "failed",
-        endedAt: Date.now(),
-        error: {
-          code: "workflow_interrupted",
-          message: "The agent restarted while this workflow ran; run it again (with the same idempotencyKey, finished steps replay from the cache)",
-        },
-      };
-      this.writeWorkflowRecord(interrupted);
-      return interrupted;
-    }
-    return record;
-  }
-
-  private writeWorkflowRecord(record: WorkflowRecord): void {
-    let json = JSON.stringify(record);
-    if (json.length > WORKFLOW_RECORD_MAX_CHARS) {
-      // A DO SQLite row holds at most 2 MB. Keep the record and say what was left out.
-      json = JSON.stringify({
-        ...record,
-        result: null,
-        output: null,
-        logs: [],
-        status: "failed",
-        error: {
-          code: "workflow_result_too_large",
-          message: `The workflow's result and logs are ${json.length} characters as JSON; a stored workflow record holds at most ${WORKFLOW_RECORD_MAX_CHARS}. Run it with wait: true to receive the result in the response.`,
-        },
-      } satisfies WorkflowRecord);
-    }
-    this.ctx.storage.sql.exec(
-      `INSERT INTO workflow_runs (id, scope, status, record_json, started_at, ended_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-       ON CONFLICT(id) DO UPDATE SET status = excluded.status, record_json = excluded.record_json, ended_at = excluded.ended_at`,
-      record.workflowId,
-      record.scope,
-      record.status,
-      json,
-      record.startedAt,
-      record.endedAt,
-    );
-  }
-
-  private async executeWorkflowInternal(
-    body: {
-      code: string;
-      idempotencyKey?: string;
-      wait?: boolean;
-    },
-    insideActiveRun: boolean,
-    onStarted?: (record: WorkflowRecord) => void,
-  ): Promise<WorkflowRecord> {
-    if (this.destroying) {
-      throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
-    }
-    this.ensureSql();
-    if (typeof body.code !== "string" || !body.code.trim()) {
-      throw new ApiError(400, "invalid_request", "`code` is required");
-    }
-    const cfg = this.requireConfig();
-    const workflowId = randomId("wf", 8);
-    const scope = body.idempotencyKey?.trim()
-      ? `wf:${body.idempotencyKey.trim()}`
-      : `wf:${workflowId}`;
-    const engine = this.ensurePiEngine();
-    const startedAt = Date.now();
-    const runningRecord: WorkflowRecord = {
-      workflowId,
-      scope,
-      status: "running",
-      result: null,
-      output: null,
-      logs: [],
-      stepsExecuted: 0,
-      cachedSteps: 0,
-      error: null,
-      startedAt,
-      endedAt: null,
-    };
-    this.activeWorkflows.add(workflowId);
-    this.writeWorkflowRecord(runningRecord);
-    onStarted?.(runningRecord);
-
-    const settle = (summary: WorkflowExecutionSummary): WorkflowRecord => {
-      const record: WorkflowRecord = { ...summary, startedAt, endedAt: Date.now() };
-      this.activeWorkflows.delete(workflowId);
-      if (!this.destroying) this.writeWorkflowRecord(record);
-      return record;
-    };
-    const fail = (err: unknown): never => {
-      this.activeWorkflows.delete(workflowId);
-      if (!this.destroying) {
-        this.writeWorkflowRecord({
-          ...runningRecord,
-          status: "failed",
-          endedAt: Date.now(),
-          error: {
-            code: err instanceof ApiError ? err.code : "workflow_failed",
-            message: err instanceof Error ? err.message : String(err),
-          },
-        });
-      }
-      throw err;
-    };
-
-    return this.trackAuxiliaryWork(() => executeAgentWorkflow(
-      workflowId,
-      scope,
-      body.code,
-      {
-        getCachedStep: (s, k) => {
-          const rows = this.ctx.storage.sql
-            .exec<{ result_json: string }>(
-              `SELECT result_json FROM step_cache WHERE scope = ?1 AND step_key = ?2 LIMIT 1`,
-              s,
-              k,
-            )
-            .toArray();
-          if (!rows[0]) return undefined;
-          return JSON.parse(rows[0].result_json) as unknown;
-        },
-        putCachedStep: (s, k, v) => {
-          this.ctx.storage.sql.exec(
-            `INSERT INTO step_cache (scope, step_key, result_json, created_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(scope, step_key) DO UPDATE SET result_json = excluded.result_json`,
-            s,
-            k,
-            JSON.stringify(v ?? null),
-            Date.now(),
-          );
-        },
-        runAgentStep: async (prompt, opts) => {
-          if (insideActiveRun) {
-            throw new ApiError(
-              409,
-              "workflow_reentrant_agent",
-              "wf.agent() cannot be called from inside an active run on the same agent (would deadlock waiting for the current run). Run the workflow via POST /v2/agents/:id/workflows or delegate to a child agent instead.",
-            );
-          }
-          const run = await this.enqueueOrRunPi({
-            prompt,
-            wait: true,
-            outputSchema:
-              opts?.outputSchema && typeof opts.outputSchema === "object"
-                ? (opts.outputSchema as Record<string, unknown>)
-                : null,
-          });
-          return {
-            id: run.id,
-            status: run.status,
-            text: run.text,
-            output: run.output,
-          };
-        },
-        runBashStep: (cmd, opts) => engine.executeBashStep(cmd, opts),
-        runCommitStep: (msg) => engine.executeCommitStep(msg),
-        runToolStep: (name, args) => engine.executeRegisteredTool(name, args, randomId("wftool", 6), insideActiveRun),
-      },
-      {
-        env: this.env,
-        instanceName: `${cfg.id}:wf:${workflowId}`,
-      },
-    ).then(settle, fail));
+  private executeWorkflowInternal(body: WorkflowInput, insideActiveRun: boolean): Promise<WorkflowRecord> {
+    return this.workflows.executeWorkflowInternal(body, insideActiveRun);
   }
 
   async triggerDream(): Promise<{
@@ -5328,24 +2818,13 @@ export class AgentDO extends DurableObject<Env> {
     const cfg = this.readConfigOrNull();
     if (cfg) {
       for (const hint of this.preRunHints.values()) this.releaseUnusedPreacquiredHint(cfg.tenantId, hint);
-      const billing = {
-        tenantId: cfg.tenantId,
-        agentId: cfg.id,
-        agentKey: cfg.key,
-        fallbackModel: async () => (await this.ensurePiEngine().resolveDefaultConfig(cfg)).model,
-      };
-      while (hasUnreconciledRuns(this.ctx.storage.sql)) {
-        await reconcileUnsettledRuns(this.ctx.storage.sql, billing, Date.now());
-      }
     }
-    const { remaining } = await flushAllSettlements(this.env, this.ctx.storage.sql, Date.now());
-    if (remaining > 0) {
-      throw new ApiError(
-        503,
-        "settlement_pending",
-        `${remaining} usage charge(s) of this agent could not be delivered yet; the deletion retries until they are`,
-      );
-    }
+    await Effect.runPromise(this.outboxStore.flushSettlements(cfg ? {
+      tenantId: cfg.tenantId,
+      agentId: cfg.id,
+      agentKey: cfg.key,
+      fallbackModel: async () => (await this.ensurePiEngine().resolveDefaultConfig(cfg)).model,
+    } : null).pipe(Effect.mapError(toApiError)));
   }
 
   /** Step 2. */
@@ -5433,19 +2912,8 @@ export class AgentDO extends DurableObject<Env> {
     this.firstRunReportSeq = null;
     this.cachedConfig = null;
     this.preRunHints.clear();
-    this.lastDreamedSeq = 0;
-    this.lastIdleCompactedSeq = 0;
-    this.dreamFailures = 0;
-    this.dreamFailedSeq = 0;
-    this.dreamRetryAfter = 0;
-    this.idleCompactionFailures = 0;
-    this.idleCompactionFailedSeq = 0;
-    this.idleCompactionRetryAfter = 0;
-    this.lastEventSeq = 0;
-    this.eventSeqReservedUntil = 0;
-    this.eventSeqLoaded = false;
-    this.ephemeralEvents = [];
-    this.lastRunActivityAt.clear();
+    this.maintenance.reset();
+    this.events.reset();
     this.sqlReady = false;
   }
 
@@ -5458,23 +2926,7 @@ export class AgentDO extends DurableObject<Env> {
       const path = url.pathname;
       const method = request.method;
 
-      if (method === "GET" && path === "/ws") {
-        const upgrade = request.headers.get("upgrade") ?? request.headers.get("Upgrade") ?? "";
-        if (upgrade.toLowerCase() !== "websocket") {
-          throw new ApiError(426, "upgrade_required", "Expected WebSocket Upgrade header");
-        }
-        const pair = new WebSocketPair();
-        const client = pair[0];
-        const server = pair[1];
-        // `?notices=compat`: a compatibility-API stream (Claude Managed Agents) that also wants `notice` frames when
-        // the facade changes its session document (`notifyCompatWatchers`). Other sockets never get them.
-        this.ctx.acceptWebSocket(server, url.searchParams.get("notices") === "compat" ? [COMPAT_WATCH_TAG] : []);
-        server.serializeAttachment({
-          tools: [],
-        } satisfies WsAttachment);
-        this.ensureWatchingActiveRun();
-        return new Response(null, { status: 101, webSocket: client });
-      }
+      if (method === "GET" && path === "/ws") return this.sockets.upgrade(request, url);
 
       throw new ApiError(404, "not_found", `Unknown AgentDO stream route: ${method} ${path}`);
     } catch (err) {

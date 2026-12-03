@@ -7,6 +7,7 @@ import {
   ToolResultEntry,
   type EntryRecord,
 } from "@earendil-works/pi-durable";
+import * as Schema from "effect/Schema";
 import {
   CamelRunUserEntry,
   mapPiHistoryCompaction,
@@ -28,6 +29,7 @@ function entryConditions(record: string) {
 const entries = entryConditions("record");
 const isHistoryMessage = `(${entries.user} OR ${entries.response})`;
 const isRunBoundary = `(${entries.user} OR ${entries.marker})`;
+const decodeMarkerRecord = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 
 /**
  * Pi 1.6 stores the root transcript in pi_entries (id, conversation_id, head,
@@ -148,7 +150,7 @@ export function readPiHistoryPage(
   ).toArray()[0];
   return {
     messages,
-    compaction: marker ? mapPiHistoryCompaction(JSON.parse(marker.record) as EntryRecord) : null,
+    compaction: marker ? mapPiHistoryCompaction(decodeMarkerRecord(marker.record) as EntryRecord) : null,
     nextAfter: messages.at(-1)?.seq ?? after,
     ...(newest ? { nextBefore: hasOlder ? messages[0]!.seq : null } : {}),
   };
