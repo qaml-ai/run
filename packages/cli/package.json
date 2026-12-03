@@ -33,6 +33,8 @@
     "node": ">=22"
   },
   "dependencies": {
-    "@camelai/run": "^2.0.0"
+    "@camelai/run": "^2.0.0",
+    "@effect/platform-node": "^4.2.0",
+    "effect": "^4.2.0"
   }
 }

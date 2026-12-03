@@ -126,6 +126,11 @@ Start here when you pick this repo up on a fresh machine.
 
 ## Conventions that matter
 
+- **Effect v4.2 (`effect@4.2.0`)**: New and refactored TS code uses `effect@4.2.0`. Local source reference is at `/home/exedev/.local/share/effect-solutions/effect`.
+  - Services: `import * as Context from "effect/Context"` with `Context.Service` (`layer` / `testLayer`, `R = never` on methods, provide once at entry).
+  - Logic: `Effect.gen` + `Effect.fn("Domain.op")`, closed `Schema.TaggedError` unions, `Schema.Class` / `Schema.fromJsonString`, `Config` + `Redacted` secrets.
+  - HTTP: `effect/http-api` (`HttpApi`, `HttpApiGroup`, `HttpApiEndpoint`, `HttpApiMiddleware`, `HttpRouter.toWebHandler`), NOT `effect/unstable/http` or v3 `Context.Tag`.
+  - Cloudflare Workers invariants: **never** import `effect/schema/SchemaJITCompiler/enable`; use synchronous `DoSqlite.transactionSync` inside DOs (never async `storage.transaction()` across yields).
 - **Pi comes from npm**: `@earendil-works/pi-ai`, `pi-durable`, `pi-codemode`, `pi-mcp` and `chord`, pinned together in
   `v2/package.json`. Bump them together and run the v2 suite; `vendor/pi/` and `scripts/vendor-pi.sh` are gone.
 - **Never print a secret**: no tokens, keys or `.env` values in output, logs, tests, commits or PR text.

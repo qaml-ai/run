@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { isValidTimeZone, nextCronRun, parseCron } from "@/pages/agent/cron";
 
 // Load the worker scheduler at runtime so console typechecking does not pull in Cloudflare types.
-const workerSchedulesPath = "../../v2/worker/src/schedules.ts";
+const workerSchedulesPath = new URL("../../v2/worker/src/schedules.ts", import.meta.url).pathname;
 const { computeNextScheduleDue, validateCronExpression, validateScheduleTimeZone } = await import(workerSchedulesPath) as {
   computeNextScheduleDue: (intervalSeconds: null, expr: string, fromMs: number, timeZone?: string) => number;
   validateCronExpression: (expr: string) => string;

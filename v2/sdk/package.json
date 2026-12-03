@@ -42,6 +42,9 @@
     "CHANGELOG.md",
     "LICENSE"
   ],
+  "dependencies": {
+    "effect": "^4.2.0"
+  },
   "scripts": {
     "build": "rm -rf dist && tsc -p tsconfig.json && tsc -p tsconfig.cjs.json && node -e \"require('fs').writeFileSync('dist/cjs/package.json', JSON.stringify({ type: 'commonjs' }) + '\\n')\"",
     "test": "node --experimental-strip-types --disable-warning=ExperimentalWarning --test test/*.test.ts ../tests/sdk-client.test.ts",
