@@ -22,16 +22,26 @@
  * `http://127.0.0.1:<port>` outside production (neither `CAMELFS_BACKEND=cloudflare` nor `STRIPE_MODE=live`), as
  * `COMPAT_ANTHROPIC_API_ORIGIN` is. Redirects are refused, so a key never leaves for another host.
  */
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { FetchHttpClient, HttpBody, HttpClientRequest } from "effect/http";
+import { domainFailure } from "../api/support.ts";
 import { cloudflareWebSearch, CLOUDFLARE_SEARCH_PROVIDER, type CloudflareSearchProviderId } from "../bindings/ai-search.ts";
 import { assertSafeBrowserUrl } from "../browser.ts";
-import { readResponseBytesBounded, withDeadline } from "../lib/egress.ts";
+import { EgressHttpClient } from "../effect/egress.ts";
+import { toApiError, type DomainError } from "../effect/errors.ts";
+import { readResponseBytesBoundedEffect } from "../lib/egress.ts";
 import { fetchWithoutRedirects, type Fetcher } from "../lib/no-redirect.ts";
 import { ApiError } from "../types.ts";
 
 export const DIRECT_SEARCH_PROVIDERS = ["exa", "brave", "parallel"] as const;
 export type DirectSearchProviderId = (typeof DIRECT_SEARCH_PROVIDERS)[number];
 export const SEARCH_PROVIDERS = ["cloudflare-ceramic", "cloudflare-exa", "cloudflare-linkup", ...DIRECT_SEARCH_PROVIDERS] as const;
-export type SearchProviderId = (typeof SEARCH_PROVIDERS)[number];
+const SearchProviderId = Schema.Literals(SEARCH_PROVIDERS);
+export type SearchProviderId = typeof SearchProviderId.Type;
+const isSearchProvider = Schema.is(SearchProviderId);
+const decodeProviderJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 
 export const DEFAULT_SEARCH_PROVIDER: SearchProviderId = "cloudflare-ceramic";
 
@@ -150,7 +160,7 @@ export interface SearchCredential {
 export type SearchCredentialResolver = (id: DirectSearchProviderId) => Promise<SearchCredential>;
 
 export function isSearchProviderId(v: unknown): v is SearchProviderId {
-  return typeof v === "string" && (SEARCH_PROVIDERS as readonly string[]).includes(v);
+  return isSearchProvider(v);
 }
 
 export function isDirectSearchProvider(v: SearchProviderId): v is DirectSearchProviderId {
@@ -264,7 +274,7 @@ function day(value: unknown): string | undefined {
 
 interface ProviderRequest {
   url: string;
-  init: RequestInit;
+  init: { method: "GET" | "POST"; headers: Record<string, string>; body?: string };
 }
 
 /**
@@ -298,7 +308,7 @@ function request(endpoint: string, id: DirectSearchProviderId, query: string, co
   // A record that authenticates with its own headers sends no key header at all.
   const keyHeader = (name: string): Record<string, string> => (cred.apiKey ? { [name]: cred.apiKey } : {});
   const extra = cred.headers ?? {};
-  const json = (body: unknown, auth: Record<string, string>): RequestInit => ({
+  const json = (body: unknown, auth: Record<string, string>): ProviderRequest["init"] => ({
     method: "POST",
     headers: { accept: "application/json", "content-type": "application/json", ...auth, ...extra },
     body: JSON.stringify(body),
@@ -414,54 +424,44 @@ export function scrubProviderMessage(text: string, query: string, secrets: strin
 
 /** What a failed provider said: a Cloudflare-style `errors[].message`, an `error`/`message` field, or nothing. */
 function errorText(body: string): string {
-  try {
-    const parsed = JSON.parse(body) as { errors?: Array<{ message?: unknown }>; error?: unknown; message?: unknown };
-    const first = Array.isArray(parsed.errors) ? parsed.errors.find((e) => typeof e?.message === "string")?.message : undefined;
-    const err = parsed.error;
-    const text =
-      first ??
-      (typeof err === "string" ? err : typeof (err as { message?: unknown } | undefined)?.message === "string" ? (err as { message: string }).message : undefined) ??
-      parsed.message;
-    return typeof text === "string" ? text : "";
-  } catch {
-    return "";
-  }
+  const decoded = decodeProviderJson(body);
+  if (Option.isNone(decoded) || !decoded.value || typeof decoded.value !== "object") return "";
+  const parsed = decoded.value as { errors?: Array<{ message?: unknown }>; error?: unknown; message?: unknown };
+  const first = Array.isArray(parsed.errors) ? parsed.errors.find((e) => typeof e?.message === "string")?.message : undefined;
+  const err = parsed.error;
+  const text =
+    first ??
+    (typeof err === "string" ? err : typeof (err as { message?: unknown } | undefined)?.message === "string" ? (err as { message: string }).message : undefined) ??
+    parsed.message;
+  return typeof text === "string" ? text : "";
 }
 
-class Attempt extends Error {
-  readonly code: string;
-  constructor(code: string, message: string) {
-    super(message);
-    this.code = code;
-  }
+class Attempt extends Schema.TaggedError<Attempt>()("WebSearchAttemptError", {
+  code: Schema.String,
+  message: Schema.String,
+}) {}
+
+function providerFailed(message: string): Attempt {
+  return new Attempt({ code: "search_provider_failed", message });
 }
 
-async function readJson(res: Response, id: SearchProviderId, signal: AbortSignal | undefined): Promise<unknown> {
-  try {
-    return JSON.parse(new TextDecoder().decode(await readResponseBytesBounded(res, SEARCH_LIMITS.maxBytes)));
-  } catch (err) {
-    if (signal?.aborted) throw err;
-    throw new Attempt("search_provider_failed", `${id} answered with something other than JSON (or more than ${SEARCH_LIMITS.maxBytes} bytes)`);
-  }
+function invalidBody(id: SearchProviderId): Attempt {
+  return providerFailed(`${id} answered with something other than JSON (or more than ${SEARCH_LIMITS.maxBytes} bytes)`);
 }
 
-async function failedStatus(res: Response, id: SearchProviderId, query: string, secrets: string[]): Promise<Attempt> {
-  const body = await res.text().catch(() => "");
+function failedStatus(status: number, body: string, id: SearchProviderId, query: string, secrets: string[]): Attempt {
   const detail = scrubProviderMessage(errorText(body), query, secrets);
-  return new Attempt("search_provider_failed", `${id} answered HTTP ${res.status}${detail ? ` (${detail})` : ""}`);
+  return providerFailed(`${id} answered HTTP ${status}${detail ? ` (${detail})` : ""}`);
 }
 
 /** Resolves with `p`, or fails at `timeoutMs` or on the caller's abort (for the binding, which takes no signal). */
-function bounded<T>(p: Promise<T>, id: SearchProviderId, timeoutMs: number, signal: AbortSignal | undefined): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Attempt("search_provider_failed", `${id} did not answer within ${timeoutMs} ms`)), timeoutMs);
-    const onAbort = () => reject(signal?.reason ?? new Error("aborted"));
-    signal?.addEventListener("abort", onAbort, { once: true });
-    p.then(resolve, reject).finally(() => {
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-    });
-  });
+function bounded<T>(p: () => Promise<T>, id: SearchProviderId, timeoutMs: number) {
+  return Effect.tryPromise({ try: p, catch: (cause) => cause }).pipe(
+    Effect.timeoutOrElse({
+      duration: timeoutMs,
+      orElse: () => Effect.fail(providerFailed(`${id} did not answer within ${timeoutMs} ms`)),
+    }),
+  );
 }
 
 interface AttemptResult {
@@ -470,69 +470,102 @@ interface AttemptResult {
   answeredBy?: string;
 }
 
-async function attemptCloudflare(
+const attemptCloudflare = Effect.fn("WebSearch.attemptCloudflare")(function*(
   env: SearchEnv,
   id: CloudflareSearchProviderId,
   query: string,
   count: number,
-  signal: AbortSignal | undefined,
   timeoutMs: number,
-): Promise<AttemptResult> {
-  let res: Response;
-  try {
-    res = await bounded(Promise.resolve().then(() => cloudflareWebSearch(env, id, query, count)), id, timeoutMs, signal);
-  } catch (err) {
-    if (signal?.aborted) throw err;
-    if (err instanceof Attempt) throw err;
+) {
+  const result = yield* Effect.result(bounded(() => cloudflareWebSearch(env, id, query, count), id, timeoutMs));
+  if (result._tag === "Failure") {
+    const err = result.failure;
+    if (err instanceof Attempt) return yield* err;
     const message = err instanceof Error ? err.message : String(err);
     // A stand-in (the self-host AiShim) or the guard names its error code first: keep it.
     const coded = /^(search_[a-z_]{1,60}): ([\s\S]*)$/.exec(message);
-    if (coded) throw new Attempt(coded[1]!, scrubProviderMessage(coded[2]!, query));
-    throw new Attempt("search_provider_failed", `${id} failed (${scrubProviderMessage(message, query)})`);
+    if (coded) return yield* new Attempt({ code: coded[1]!, message: scrubProviderMessage(coded[2]!, query) });
+    return yield* providerFailed(`${id} failed (${scrubProviderMessage(message, query)})`);
   }
-  if (!res.ok) throw await failedStatus(res, id, query, []);
-  const body = (await readJson(res, id, signal)) as { metadata?: { answeredBy?: unknown } } | null;
+  const res = result.success;
+  const bytes = yield* Effect.result(readResponseBytesBoundedEffect(res, SEARCH_LIMITS.maxBytes));
+  const text = bytes._tag === "Success" ? new TextDecoder().decode(bytes.success) : "";
+  if (!res.ok) return yield* failedStatus(res.status, text, id, query, []);
+  const decoded = decodeProviderJson(text);
+  if (Option.isNone(decoded)) return yield* invalidBody(id);
+  const body = decoded.value as { metadata?: { answeredBy?: unknown } } | null;
   const answeredBy = typeof body?.metadata?.answeredBy === "string" ? body.metadata.answeredBy.slice(0, 80) : undefined;
-  return { hits: parseResults(id, body), billing: "platform", ...(answeredBy ? { answeredBy } : {}) };
-}
+  return { hits: parseResults(id, body), billing: "platform" as const, ...(answeredBy ? { answeredBy } : {}) };
+});
 
 /** One direct provider's HTTP request for a search on the platform key (the deep health probe, `health-deep.ts`). */
 export function searchRequest(env: SearchEnv, id: DirectSearchProviderId, query: string, count: number, apiKey: string): ProviderRequest {
   return request(searchEndpoint(env, id), id, query, count, { source: "platform", apiKey });
 }
 
-async function attemptDirect(
+const attemptDirect = Effect.fn("WebSearch.attemptDirect")(function*(
   env: SearchEnv,
   id: DirectSearchProviderId,
   query: string,
   count: number,
   credentials: SearchCredentialResolver,
   fetcher: Fetcher,
-  signal: AbortSignal | undefined,
   timeoutMs: number,
   restrict?: SearchRestrict,
-): Promise<AttemptResult> {
-  let cred: SearchCredential;
-  try {
-    cred = await credentials(id);
-  } catch (err) {
-    if (err instanceof WebSearchError) throw new Attempt(err.code, err.message.replace(/^[a-z_]+: /, ""));
-    throw err;
-  }
+): Effect.fn.Return<AttemptResult, unknown, EgressHttpClient> {
+  const cred = yield* Effect.tryPromise({
+    try: () => credentials(id),
+    catch: (err) => err instanceof WebSearchError
+      ? new Attempt({ code: err.code, message: err.message.replace(/^[a-z_]+: /, "") })
+      : err,
+  });
   const endpoint = cred.source === "tenant" && cred.baseUrl ? tenantEndpoint(env, id, cred.baseUrl) : searchEndpoint(env, id);
   const req = request(endpoint, id, query, count, cred, restrict);
   const secrets = [cred.apiKey, ...Object.values(cred.headers ?? {})];
-  let res: Response;
-  try {
-    res = await fetchWithoutRedirects(fetcher, req.url, { ...req.init, signal: withDeadline(timeoutMs, signal) });
-  } catch (err) {
-    if (signal?.aborted) throw err;
-    const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
-    throw new Attempt("search_provider_failed", timedOut ? `${id} did not answer within ${timeoutMs} ms` : `${id} could not be reached`);
+  const outgoing = yield* Effect.try({
+    try: () => {
+      const headers: Record<string, string> = {};
+      new Headers(req.init.headers).forEach((value, key) => { headers[key] = value; });
+      return HttpClientRequest.make(req.init.method)(req.url, {
+        ...(req.init.body === undefined ? {} : { body: HttpBody.raw(req.init.body) }),
+      }).pipe(HttpClientRequest.setHeaders(headers));
+    },
+    catch: () => providerFailed(`${id} could not be reached`),
+  });
+  const egress = yield* EgressHttpClient;
+  let status: number | undefined;
+  let transportTimedOut = false;
+  const guardedFetch: typeof fetch = async (input, init) => {
+    try {
+      const response = await fetchWithoutRedirects(fetcher, input instanceof URL ? input.toString() : input, init);
+      status = response.status;
+      return response;
+    } catch (err) {
+      transportTimedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+      throw err;
+    }
+  };
+  const result = yield* egress.fetchWithPolicy(outgoing, {
+    attemptTimeoutMs: timeoutMs,
+    totalTimeoutMs: timeoutMs,
+    maxResponseBytes: SEARCH_LIMITS.maxBytes,
+  }).pipe(Effect.provideService(FetchHttpClient.Fetch, guardedFetch), Effect.withTracerEnabled(false), Effect.result);
+  if (result._tag === "Failure") {
+    if (status !== undefined) {
+      return yield* (status >= 200 && status < 300 ? invalidBody(id) : failedStatus(status, "", id, query, secrets));
+    }
+    if (transportTimedOut || result.failure._tag === "UpstreamTimeoutError") {
+      return yield* providerFailed(`${id} did not answer within ${timeoutMs} ms`);
+    }
+    return yield* providerFailed(`${id} could not be reached`);
   }
-  if (!res.ok) throw await failedStatus(res, id, query, secrets);
-  return { hits: parseResults(id, await readJson(res, id, signal)), billing: cred.source };
-}
+  const { response, bytes } = result.success;
+  const text = new TextDecoder().decode(bytes);
+  if (response.status < 200 || response.status >= 300) return yield* failedStatus(response.status, text, id, query, secrets);
+  const decoded = decodeProviderJson(text);
+  if (Option.isNone(decoded)) return yield* invalidBody(id);
+  return { hits: parseResults(id, decoded.value), billing: cred.source };
+});
 
 /**
  * What of `user_location` the answering provider used. Never left out silently: the outcome lists the fields it did
@@ -547,26 +580,24 @@ function locationApplied(id: SearchProviderId, loc: SearchRestrict["location"]):
   return { applied, notApplied, ...(notApplied.length ? { note: `${id} does not localize by ${notApplied.join(", ")}; those fields were not used` } : {}) };
 }
 
-/**
- * Runs one search on `plan.provider`, then on each of `plan.fallback` in order while they fail. Throws `WebSearchError`
- * when the query is empty or no listed provider answered; rethrows an abort.
- */
-export async function webSearch(
+interface WebSearchOptions {
+  credentials?: SearchCredentialResolver;
+  admitPlatform?: (priceUsd: number) => Promise<void>;
+  fetcher?: Fetcher;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  /** Domain lists and location (`AgentConfig.webTools.search`). */
+  restrict?: SearchRestrict;
+}
+
+export const webSearchEffect = Effect.fn("WebSearch.run")(function*(
   env: SearchEnv,
   args: { query?: unknown; limit?: unknown },
   plan: SearchPlan,
-  opts: {
-    credentials?: SearchCredentialResolver;
-    admitPlatform?: (priceUsd: number) => Promise<void>;
-    fetcher?: Fetcher;
-    signal?: AbortSignal;
-    timeoutMs?: number;
-    /** Domain lists and location (`AgentConfig.webTools.search`). */
-    restrict?: SearchRestrict;
-  } = {},
-): Promise<SearchOutcome> {
+  opts: WebSearchOptions = {},
+): Effect.fn.Return<SearchOutcome, WebSearchError | DomainError, EgressHttpClient> {
   const query = typeof args.query === "string" ? args.query.trim().slice(0, SEARCH_LIMITS.query) : "";
-  if (!query) throw new WebSearchError("invalid_request", "web_search needs a non-empty query");
+  if (!query) return yield* Effect.fail(new WebSearchError("invalid_request", "web_search needs a non-empty query"));
   const n = Math.trunc(Number(args.limit ?? SEARCH_LIMITS.defaultCount));
   const count = Math.min(SEARCH_LIMITS.maxCount, Math.max(1, Number.isFinite(n) && n > 0 ? n : SEARCH_LIMITS.defaultCount));
   const fetcher: Fetcher = opts.fetcher ?? ((input, init) => fetch(input, init));
@@ -581,43 +612,71 @@ export async function webSearch(
   const failures: SearchFailure[] = [];
   let fundingError: ApiError | undefined;
   for (const id of order) {
-    if (opts.signal?.aborted) throw opts.signal.reason ?? new Error("aborted");
-    try {
-      if (!isDirectSearchProvider(id) && SEARCH_PRICE_USD[id] > 0) await opts.admitPlatform?.(SEARCH_PRICE_USD[id]);
-      const restrict = opts.restrict;
-      // A provider that cannot take the domain lists is asked for the most results, so filtering still leaves some.
-      const ask = restrict?.keep && !NATIVE_DOMAINS.has(id) ? SEARCH_LIMITS.maxCount : count;
-      const got = isDirectSearchProvider(id)
-        ? await attemptDirect(env, id, query, ask, credentials, fetcher, opts.signal, timeoutMs, restrict)
-        : await attemptCloudflare(env, id, query, ask, opts.signal, timeoutMs);
-      const kept = restrict?.keep ? got.hits.filter((h) => restrict.keep!(h.url)) : got.hits;
-      const location = locationApplied(id, restrict?.location);
-      return {
-        query,
-        provider: id,
-        billing: got.billing,
-        priceUsd: got.billing === "tenant" ? 0 : SEARCH_PRICE_USD[id],
-        results: withinBudget(kept.slice(0, count)),
-        ...(location ? { userLocation: location } : {}),
-        ...(failures.length ? { fallbackFrom: failures } : {}),
-        ...(got.answeredBy ? { answeredBy: got.answeredBy } : {}),
-      };
-    } catch (err) {
+    if (opts.signal?.aborted) return yield* domainFailure(opts.signal.reason ?? new Error("aborted"));
+    const restrict = opts.restrict;
+    // A provider that cannot take the domain lists is asked for the most results, so filtering still leaves some.
+    const ask = restrict?.keep && !NATIVE_DOMAINS.has(id) ? SEARCH_LIMITS.maxCount : count;
+    const result = yield* Effect.result(Effect.gen(function*() {
+      if (isDirectSearchProvider(id)) return yield* attemptDirect(env, id, query, ask, credentials, fetcher, timeoutMs, restrict);
+      if (SEARCH_PRICE_USD[id] > 0) {
+        yield* Effect.tryPromise({ try: async () => opts.admitPlatform?.(SEARCH_PRICE_USD[id]), catch: (err) => err });
+      }
+      return yield* attemptCloudflare(env, id, query, ask, timeoutMs);
+    }));
+    if (result._tag === "Failure") {
+      const err = result.failure;
       // A listed fallback may use a tenant key even when the platform provider cannot be funded.
       if (err instanceof ApiError && err.status === 402) {
         fundingError = err;
-        failures.push({ provider: id, code: err.code, message: err.message });
-        continue;
+      } else if (!(err instanceof Attempt)) {
+        return yield* domainFailure(err);
       }
-      if (!(err instanceof Attempt)) throw err;
       failures.push({ provider: id, code: err.code, message: err.message });
+      continue;
     }
+    const got = result.success;
+    const kept = restrict?.keep ? got.hits.filter((h) => restrict.keep!(h.url)) : got.hits;
+    const location = locationApplied(id, restrict?.location);
+    return {
+      query,
+      provider: id,
+      billing: got.billing,
+      priceUsd: got.billing === "tenant" ? 0 : SEARCH_PRICE_USD[id],
+      results: withinBudget(kept.slice(0, count)),
+      ...(location ? { userLocation: location } : {}),
+      ...(failures.length ? { fallbackFrom: failures } : {}),
+      ...(got.answeredBy ? { answeredBy: got.answeredBy } : {}),
+    };
   }
-  if (fundingError) throw fundingError;
-  if (failures.length === 1) throw new WebSearchError(failures[0]!.code, failures[0]!.message, failures[0]!.provider);
-  throw new WebSearchError(
+  if (fundingError) return yield* domainFailure(fundingError);
+  if (failures.length === 1) return yield* Effect.fail(new WebSearchError(failures[0]!.code, failures[0]!.message, failures[0]!.provider));
+  return yield* Effect.fail(new WebSearchError(
     "search_provider_failed",
     `every listed provider failed: ${failures.map((f) => `${f.provider} (${f.code}): ${f.message}`).join("; ")}`,
     plan.provider,
-  );
+  ));
+});
+
+/**
+ * Runs one search on `plan.provider`, then on each of `plan.fallback` in order while they fail. Throws `WebSearchError`
+ * when the query is empty or no listed provider answered; rethrows an abort.
+ */
+export async function webSearch(
+  env: SearchEnv,
+  args: { query?: unknown; limit?: unknown },
+  plan: SearchPlan,
+  opts: WebSearchOptions = {},
+): Promise<SearchOutcome> {
+  try {
+    return await Effect.runPromise(webSearchEffect(env, args, plan, opts).pipe(
+      Effect.provide(EgressHttpClient.layer),
+      Effect.mapError((err) => err instanceof WebSearchError ? err
+        : err._tag === "InternalDefectError" && err.code === "internal_error" && err.legacyStatus === undefined
+          ? err.cause
+          : toApiError(err)),
+    ), { signal: opts.signal });
+  } catch (err) {
+    if (opts.signal?.aborted) throw opts.signal.reason ?? new Error("aborted");
+    throw err;
+  }
 }

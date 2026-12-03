@@ -45,6 +45,8 @@ import {
   toLlmContent,
 } from "@earendil-works/pi-mcp";
 import { arr, bool, map, num, obj, opt, str, unknown } from "@earendil-works/pi-schema";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { SVG_RENDER_LIMITS } from "../../../svg-renderer/limits.ts";
 import type { AgentDO } from "../agent-do.ts";
 import {
@@ -105,7 +107,7 @@ import type {
   RpcStub,
 } from "../types.ts";
 import { createCloudflareImageProcessor, isTempScratchPath, isVirtualSkillsPath, resolveCamelEnvPath } from "./camelfs-env.ts";
-import { persistPiImage } from "./image-storage.ts";
+import { persistPiImageEffect } from "./image-storage.ts";
 import { assertWorkspaceWritable, deniesWrite, hasWorkspacePolicy, isRestricted, type WorkspaceAccess } from "../lib/workspace-access.ts";
 import { concreteModelId, responseCost, wasReasoningRetried } from "./models.ts";
 import { assertDelegateAllowed, delegateHandleId, rosterChildKey } from "../lib/delegate-roster.ts";
@@ -147,6 +149,28 @@ function toJsonValue(value: unknown): JsonValue {
   return JSON.parse(JSON.stringify(value ?? null)) as JsonValue;
 }
 
+const storeToolImages = Effect.fn("PiExtensions.storeToolImages")(function*(
+  content: NonNullable<ToolExecutionResult["output"]>,
+  tenantId: string,
+  bucket?: R2Bucket,
+) {
+  const output: NonNullable<ToolExecutionResult["output"]> = [];
+  let failed = false;
+  for (const block of content) {
+    if (block.type !== "image") {
+      output.push(block);
+      continue;
+    }
+    const stored = yield* Effect.exit(persistPiImageEffect(block, tenantId, bucket));
+    if (stored._tag === "Success") output.push(stored.value);
+    else {
+      failed = true;
+      output.push({ type: "text", text: "[Image omitted: could not store tool image]" });
+    }
+  }
+  return { output, failed };
+});
+
 export function createCamelRunImageStorageExtension(tenantId: string, bucket?: R2Bucket): Extension {
   return defineExtension({
     name: "camelrun-image-storage",
@@ -157,20 +181,7 @@ export function createCamelRunImageStorageExtension(tenantId: string, bucket?: R
 
         // Nested tool callers can use the actual image in their program. Pi only
         // appends model-issued tool results to the conversation transcript.
-        const output: NonNullable<ToolExecutionResult["output"]> = [];
-        let failed = false;
-        for (const block of content) {
-          if (block.type !== "image") {
-            output.push(block);
-            continue;
-          }
-          try {
-            output.push(await persistPiImage(block, tenantId, call.parent ? undefined : bucket));
-          } catch {
-            failed = true;
-            output.push({ type: "text", text: "[Image omitted: could not store tool image]" });
-          }
-        }
+        const { output, failed } = await Effect.runPromise(storeToolImages(content, tenantId, call.parent ? undefined : bucket));
         // Pi catches hook exceptions and keeps the original result. Return a
         // tool error explicitly so a failed write cannot persist inline bytes.
         return { ...result, output, ...(failed ? { isError: true } : {}) };
@@ -1674,6 +1685,49 @@ function formatMcpCallResult(res: unknown): ToolExecutionResult {
   return textOutput(res);
 }
 
+class McpExtensionRequestError extends Schema.TaggedError<McpExtensionRequestError>()("McpExtensionRequestError", {
+  cause: Schema.Defect(),
+}) {}
+
+const mcpRequest = <A>(run: () => PromiseLike<A>) =>
+  Effect.tryPromise({ try: run, catch: (cause) => new McpExtensionRequestError({ cause }) });
+
+interface McpFetchRedirectPolicy {
+  server: { name: string; url: string };
+  network?: AgentConfig["network"];
+  onCredentialsDropped?: (event: McpCredentialsDropped) => void;
+}
+
+const fetchMcp = Effect.fn("PiMcp.fetch")(function*(
+  env: WebhookUrlEnv,
+  base: typeof globalThis.fetch,
+  input: Parameters<typeof fetch>[0],
+  init: RequestInit | undefined,
+  ms: number,
+  signal: AbortSignal | null | undefined,
+  maxBytes: number,
+  redirects?: McpFetchRedirectPolicy,
+) {
+  const rawUrl =
+    typeof input === "string"
+      ? input
+      : input instanceof URL
+        ? input.toString()
+        : input.url;
+  const res = yield* mcpRequest(() => fetchMcpWithRedirects(
+    base,
+    input,
+    { ...init, signal: withDeadline(ms, init?.signal ?? signal) },
+    {
+      env,
+      server: redirects?.server ?? { name: "mcp", url: rawUrl },
+      network: redirects?.network ?? null,
+      onCredentialsDropped: redirects?.onCredentialsDropped,
+    },
+  ));
+  return boundResponseBody(res, maxBytes);
+});
+
 /**
  * The fetch of an MCP transport: the SSRF guard and the agent's network policy on every redirect hop, at most
  * `MAX_MCP_REDIRECTS` hops, credentials only on the server's own origin (`lib/mcp-redirect.ts`), a deadline and a
@@ -1685,32 +1739,11 @@ export function createSafeMcpFetch(
   base: typeof globalThis.fetch = globalThis.fetch,
   signal?: AbortSignal | null,
   maxBytes = EGRESS_DEADLINES.mcpResponseBytes,
-  redirects?: {
-    server: { name: string; url: string };
-    network?: AgentConfig["network"];
-    onCredentialsDropped?: (event: McpCredentialsDropped) => void;
-  },
+  redirects?: McpFetchRedirectPolicy,
 ): typeof globalThis.fetch {
-  return async (input, init) => {
-    const rawUrl =
-      typeof input === "string"
-        ? input
-        : input instanceof URL
-          ? input.toString()
-          : input.url;
-    const res = await fetchMcpWithRedirects(
-      base,
-      input,
-      { ...init, signal: withDeadline(ms, init?.signal ?? signal) },
-      {
-        env,
-        server: redirects?.server ?? { name: "mcp", url: rawUrl },
-        network: redirects?.network ?? null,
-        onCredentialsDropped: redirects?.onCredentialsDropped,
-      },
-    );
-    return boundResponseBody(res, maxBytes);
-  };
+  return (input, init) => Effect.runPromise(fetchMcp(env, base, input, init, ms, signal, maxBytes, redirects).pipe(
+    Effect.mapError(error => error.cause),
+  ));
 }
 
 /** One `onCredentialsDropped` call per run, server and target origin. */
@@ -2072,33 +2105,29 @@ function buildSignedRuntimeMcpTool(
   }) as unknown as ToolRegistration;
 }
 
-/**
- * Discovers MCP tools across both generic Streamable HTTP MCP servers (via `@earendil-works/pi-mcp`)
- * and CamelRun signed-runtime MCP servers (`auth: { type: "runtime" }`, bridged onto `ToolPark` + `HumanInputSignal`).
- */
-export async function createCamelRunMcpExtension(
+const discoverMcpExtension = Effect.fn("PiMcp.discoverExtension")(function*(
   options: CamelRunMcpExtensionOptions,
   signal?: AbortSignal,
-): Promise<Extension> {
-  options = { ...options, onCredentialsDropped: credentialsDroppedOnce(options) };
+) {
+  const discoveredOptions = { ...options, onCredentialsDropped: credentialsDroppedOnce(options) };
   const servers = options.agent.mcpServers ?? [];
   const genericServers = servers.filter((s) => s.auth?.type !== "runtime");
   const signedServers = servers.filter((s) => s.auth?.type === "runtime");
 
-  const [genericToolLists, signedDiscovered] = await Promise.all([
-    Promise.all(
-      genericServers.map((server) => discoverStandardMcpTools(server, options, signal)),
-    ),
+  const [genericToolLists, signedDiscovered] = yield* Effect.all([
+    Effect.forEach(genericServers, server => mcpRequest(() => discoverStandardMcpTools(server, discoveredOptions, signal)), {
+      concurrency: "unbounded",
+    }),
     signedServers.length > 0
-      ? discoverMcpTools(options.env, { ...options.agent, mcpServers: signedServers }, signal, {
-          onCredentialsDropped: options.onCredentialsDropped,
-        })
-      : Promise.resolve([]),
-  ]);
+      ? mcpRequest(() => discoverMcpTools(options.env, { ...options.agent, mcpServers: signedServers }, signal, {
+          onCredentialsDropped: discoveredOptions.onCredentialsDropped,
+        }))
+      : Effect.succeed([]),
+  ], { concurrency: "unbounded" });
 
   const tools: ToolRegistration[] = [
     ...genericToolLists.flat(),
-    ...signedDiscovered.map((d) => buildSignedRuntimeMcpTool(d, options)),
+    ...signedDiscovered.map((d) => buildSignedRuntimeMcpTool(d, discoveredOptions)),
   ];
 
   return defineExtension({
@@ -2109,6 +2138,17 @@ export async function createCamelRunMcpExtension(
     },
     tools,
   });
+});
+
+/**
+ * Discovers MCP tools across both generic Streamable HTTP MCP servers (via `@earendil-works/pi-mcp`)
+ * and CamelRun signed-runtime MCP servers (`auth: { type: "runtime" }`, bridged onto `ToolPark` + `HumanInputSignal`).
+ */
+export function createCamelRunMcpExtension(
+  options: CamelRunMcpExtensionOptions,
+  signal?: AbortSignal,
+): Promise<Extension> {
+  return Effect.runPromise(discoverMcpExtension(options, signal).pipe(Effect.mapError(error => error.cause)));
 }
 
 // ---- 7. CamelRun Browser Extension (wraps `browser.ts` 10 discrete `browser_*` tools) ----

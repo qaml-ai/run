@@ -1,4 +1,5 @@
 import { defineExtension, section, type AgentChange, type Extension } from "@earendil-works/pi-durable";
+import * as Schema from "effect/Schema";
 import { composeInstructionsWithLanguage } from "../lib/language.ts";
 
 export function buildAgentChangePayload(params: {
@@ -35,7 +36,7 @@ export function agentChangeFingerprint(change: AgentChange): string {
 }
 
 /** Key prefixes of the keyed agents behind the Managed Agents (`cma_<session>`) and OpenAI Agents (`oai_<session>`) facades. */
-const FACADE_AGENT_KEY = /^(cma|oai)_/;
+const isFacadeAgentKey = Schema.is(Schema.String.check(Schema.isPattern(/^(cma|oai)_/)));
 
 /**
  * Whether an agent's system prompt is sent verbatim: the agents behind the compatibility facades. A Managed Agents or
@@ -43,7 +44,7 @@ const FACADE_AGENT_KEY = /^(cma|oai)_/;
  * does too, without its `<instructions>` tag. Native agents keep the tagged section.
  */
 export function sendsInstructionsVerbatim(cfg: { key: string }): boolean {
-  return FACADE_AGENT_KEY.test(cfg.key);
+  return isFacadeAgentKey(cfg.key);
 }
 
 /** The untagged section key that carries a verbatim system prompt. */

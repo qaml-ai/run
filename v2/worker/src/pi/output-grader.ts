@@ -11,6 +11,10 @@ import {
   type UserInput,
 } from "@earendil-works/pi-durable";
 import { compile, type JsonSchema } from "@earendil-works/pi-schema";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { legacy, runLegacy } from "../api/support.ts";
 
 /**
  * Deterministic output grader: the first "outcome" grader of a run.
@@ -40,6 +44,7 @@ export const MAX_OUTPUT_SCHEMA_RETRIES = 5;
 
 const MAX_REPORTED_ERRORS = 10;
 const MAX_ERROR_CHARS = 200;
+const decodeAnswer = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 
 export type OutputGradeStatus = "valid" | "invalid" | "unchecked";
 
@@ -66,19 +71,11 @@ export function normalizeOutputSchemaRetries(value: unknown): number {
 export function parseStructuredAnswer(text: string): { ok: true; value: unknown } | { ok: false } {
   const trimmed = text.trim();
   if (!trimmed) return { ok: false };
-  try {
-    return { ok: true, value: JSON.parse(trimmed) };
-  } catch {
-    const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-    if (fenced?.[1]) {
-      try {
-        return { ok: true, value: JSON.parse(fenced[1].trim()) };
-      } catch {
-        return { ok: false };
-      }
-    }
-    return { ok: false };
-  }
+  const direct = decodeAnswer(trimmed);
+  if (Option.isSome(direct)) return { ok: true, value: direct.value };
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const decoded = fenced?.[1] ? decodeAnswer(fenced[1].trim()) : Option.none();
+  return Option.isSome(decoded) ? { ok: true, value: decoded.value } : { ok: false };
 }
 
 /** Pure, deterministic check of one candidate answer. Never throws. */
@@ -156,11 +153,15 @@ function userText(entry: EntryRecord): string | null {
  * so a new user message restarts the budget. `marker` is the prefix counted (the outcome grader counts its own). Pure function of the committed transcript, so a hook that runs again
  * after a crash or reopen sees the same count: a retry is neither counted twice nor skipped.
  */
-export async function countCorrections(read: DescendingEntryReader, maxEntryId?: EntryId, marker = CORRECTION_MARKER): Promise<number> {
+export const countCorrectionsEffect = Effect.fn("OutputGrader.countCorrections")(function*(
+  read: DescendingEntryReader,
+  maxEntryId?: EntryId,
+  marker = CORRECTION_MARKER,
+) {
   let count = 0;
   let cursor: Cursor | undefined;
   for (let pages = 0; pages < SCAN_MAX_PAGES; pages++) {
-    const page = await read({ order: "descending", ...(maxEntryId === undefined ? {} : { maxEntryId }) }, SCAN_PAGE, cursor);
+    const page = yield* legacy(() => read({ order: "descending", ...(maxEntryId === undefined ? {} : { maxEntryId }) }, SCAN_PAGE, cursor));
     for (const entry of page.items) {
       const text = userText(entry);
       if (text === null) continue;
@@ -171,6 +172,10 @@ export async function countCorrections(read: DescendingEntryReader, maxEntryId?:
     cursor = page.next;
   }
   return count;
+});
+
+export function countCorrections(read: DescendingEntryReader, maxEntryId?: EntryId, marker = CORRECTION_MARKER): Promise<number> {
+  return runLegacy(countCorrectionsEffect(read, maxEntryId, marker));
 }
 
 /** What the host tells the grader about the active run. `null`: not graded (no `outputSchema`). */
@@ -211,26 +216,27 @@ export function createCamelRunOutputGraderExtension(options: CamelRunOutputGrade
     name: "camelrun-output-grader",
     hooks: [
       hook(GenerationTask, {
-        async onYield(answer, api, context: Context) {
-          const cfg = options.getGradingConfig();
-          if (!cfg || cfg.maxRetries <= 0) return undefined;
-          const text = answer.content.map((part) => (part.type === "text" ? part.text : "")).join("");
-          const graded = gradeAnswer(text, cfg.schema);
-          if (graded.status !== "invalid") return undefined;
-          const spent = await countCorrections((query, limit, cursor) => api.entries(query, limit, cursor, context));
-          if (spent >= cfg.maxRetries) return undefined; // retries spent: the answer stands, flagged at settlement
-          const retry = spent + 1;
-          await Promise.resolve(
-            options.onGraded?.({
+        onYield(answer, api, context: Context) {
+          return runLegacy(Effect.gen(function*() {
+            const cfg = options.getGradingConfig();
+            if (!cfg || cfg.maxRetries <= 0) return undefined;
+            const text = answer.content.map((part) => (part.type === "text" ? part.text : "")).join("");
+            const graded = gradeAnswer(text, cfg.schema);
+            if (graded.status !== "invalid") return undefined;
+            const spent = yield* countCorrectionsEffect((query, limit, cursor) => api.entries(query, limit, cursor, context));
+            if (spent >= cfg.maxRetries) return undefined; // retries spent: the answer stands, flagged at settlement
+            const retry = spent + 1;
+            const notify = options.onGraded?.({
               attempt: retry,
               status: graded.status,
               errors: graded.errors,
               retrying: true,
               retries: retry,
               maxRetries: cfg.maxRetries,
-            }),
-          ).catch(() => {});
-          return yieldContinue(correctionMessage(graded.errors, retry, cfg.maxRetries));
+            });
+            yield* Effect.promise(() => Promise.resolve(notify).catch(() => {}));
+            return yieldContinue(correctionMessage(graded.errors, retry, cfg.maxRetries));
+          }));
         },
       }),
     ],

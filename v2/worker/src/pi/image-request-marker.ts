@@ -1,3 +1,5 @@
+import * as Schema from "effect/Schema";
+
 /** A transparent 1x1 PNG carries a reference in an ancillary iTXt chunk.
  * The random nonce binds the reference to one authorized model request. */
 export interface ImageReference {
@@ -11,6 +13,15 @@ const PREFIX = "camelrun:image:v1:";
 const MAX_MARKER_LENGTH = 4096;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
+
+const referenceSchema = Schema.Struct({
+  key: Schema.NonEmptyString.check(Schema.isMaxLength(1024)),
+  size: Schema.Int.check(Schema.isGreaterThan(0)),
+  mimeType: Schema.String.check(Schema.isPattern(/^image\/[a-zA-Z0-9.+-]+$/)),
+  nonce: Schema.String.check(Schema.isPattern(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/)),
+});
+const isReference = Schema.is(referenceSchema);
+const decodeMarkerJson = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 
 function concat(...parts: Uint8Array[]): Uint8Array {
   const result = new Uint8Array(parts.reduce((size, bytes) => size + bytes.length, 0));
@@ -56,15 +67,6 @@ function equals(left: Uint8Array, right: Uint8Array): boolean {
   return left.length === right.length && left.every((byte, index) => byte === right[index]);
 }
 
-function isReference(value: unknown): value is ImageReference {
-  if (!value || typeof value !== "object") return false;
-  const ref = value as Record<string, unknown>;
-  return typeof ref.key === "string" && ref.key.length > 0 && ref.key.length <= 1024 &&
-    typeof ref.size === "number" && Number.isSafeInteger(ref.size) && ref.size > 0 &&
-    typeof ref.mimeType === "string" && /^image\/[a-zA-Z0-9.+-]+$/.test(ref.mimeType) &&
-    typeof ref.nonce === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(ref.nonce);
-}
-
 export function makeMarker(ref: ImageReference): string {
   if (!isReference(ref)) throw new Error("Invalid image reference");
   const { key, size, mimeType, nonce } = ref;
@@ -95,8 +97,8 @@ export function parseMarker(data: string): ImageReference | null {
     if (!equals(bytes.subarray(offset + length + 12), PNG_END)) return null;
     const decoded = decoder.decode(textBytes.subarray(TEXT_HEADER.length));
     if (!decoded.startsWith(PREFIX)) return null;
-    const value: unknown = JSON.parse(decoded.slice(PREFIX.length));
-    return isReference(value) ? value : null;
+    const reference = decodeMarkerJson(decoded.slice(PREFIX.length));
+    return isReference(reference) ? reference : null;
   } catch {
     return null;
   }
