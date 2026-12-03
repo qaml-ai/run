@@ -1,3 +1,4 @@
+import { autoTopUpRpcError } from "./billing-stripe.ts";
 import type { Hono } from "hono";
 import { isMockModel } from "./lib/runtime-env.ts";
 import { useCloudflareCamelfsBackend } from "./camelfs.ts";
@@ -2196,6 +2197,18 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     }
     const result = await revokeSignupInvite(c.env, body.id.trim(), c.req.header("x-ops-viewer")?.trim() || "operator");
     return c.json({ ok: true, result }, 200, { "Cache-Control": "no-store" });
+  });
+
+  app.post("/v2/admin/ops/account/auto-top-up/unlock", async c => {
+    if (c.env.STRIPE_AUTO_TOP_UP !== "on") return c.notFound();
+    requireAdmin(c.env, c.req.raw);
+    const body = await c.req.json<Record<string, unknown>>().catch(() => ({} as Record<string, unknown>));
+    const tenant = getTenantStub(c.env, operatorTenantId(body?.tenantId));
+    if (typeof body.reason !== "string" || !body.reason.trim()) throw new ApiError(400, "invalid_request", "Give a reason for unlocking auto top-up.");
+    const state = await tenant.unlockAutoTopUp(c.req.header("x-ops-viewer")?.trim() || "operator", body.reason.trim(),
+      typeof body.attemptId === "string" ? body.attemptId : undefined)
+      .catch(error => autoTopUpRpcError(error, "unlockAutoTopUp"));
+    return state === null ? c.notFound() : c.json(state);
   });
 
   app.post("/v2/admin/ops/account/suspend", async (c) => {

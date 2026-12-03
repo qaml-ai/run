@@ -44,11 +44,15 @@ const MANUAL_SUSPENSION_MESSAGE="This account is suspended. Contact support.";
  * Read-only credential gate. It runs no schema setup or migration, so verifying a credential never creates
  * tables; a missing table or column means the account was never manually suspended.
  */
-export function assertNotManuallySuspended(sql:SqlStorage):void {
+export function isManuallySuspended(sql:SqlStorage):boolean {
   const hasKind=sql.exec<{name:string}>("PRAGMA table_info(abuse_state)").toArray().some(column=>column.name==="suspension_kind");
-  if(!hasKind) return;
+  if(!hasKind) return false;
   const row=sql.exec<{reason:string|null;suspension_kind:string|null}>("SELECT reason,suspension_kind FROM abuse_state WHERE id=1").toArray()[0];
-  if(row && row.reason!==null && row.suspension_kind==="manual") throw new ApiError(403,"tenant_suspended",MANUAL_SUSPENSION_MESSAGE);
+  return !!row && row.reason!==null && row.suspension_kind==="manual";
+}
+
+export function assertNotManuallySuspended(sql:SqlStorage):void {
+  if(isManuallySuspended(sql)) throw new ApiError(403,"tenant_suspended",MANUAL_SUSPENSION_MESSAGE);
 }
 
 /** Computed from the reported fields so a status from an older TenantDO still enforces automatic suspension. */

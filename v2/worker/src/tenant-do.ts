@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import { AutoTopUp, AUTO_TOP_UP_JOB, type AutoTopUpAction, type AutoTopUpAuth } from "./auto-top-up.ts";
 import { createConsoleSessionCookie } from "../../shared/console-session.ts";
 import { SCAN_LOGIN_TTL_SECONDS } from "../../shared/scan-login.ts";
 import { billingError, billingPatch, capConfirmation, monthlyCapControl } from "./billing-controls.ts";
@@ -684,11 +685,45 @@ export const TENANT_ABUSE_JOB = "tenant:abuse";
 export const TENANT_PENDING_COSTS_JOB = "tenant:pending-costs";
 export const TENANT_COMPAT_TIMERS_JOB = "tenant:compat-timers";
 export const TENANT_ALARM_JOBS = [TENANT_ABUSE_JOB, TENANT_PENDING_COSTS_JOB, TENANT_COMPAT_TIMERS_JOB] as const;
-export type TenantAlarmJobId = (typeof TENANT_ALARM_JOBS)[number];
+export type TenantAlarmJobId = (typeof TENANT_ALARM_JOBS)[number] | typeof AUTO_TOP_UP_JOB;
 /** A job that threw runs again this much later (or sooner, when a caller asked for it while it ran). */
 const TENANT_JOB_RETRY_MS = 60_000;
 
 export class TenantDO extends DurableObject<Env> {
+  private readonly autoTopUp = new AutoTopUp(this.env, this.ctx.storage, () => this.requireProfile(),
+    () => this.getMonthSpendUsd(), async time => {
+      // An existing attempt already owns its job. Restore a lost lookup without pulling a retry forward.
+      const due = this.alarmJobs.dueAt(AUTO_TOP_UP_JOB);
+      if (due === undefined || time !== undefined && (time < due || this.runningJobs.has(AUTO_TOP_UP_JOB))) {
+        await this.alarmJobs.push({ id: AUTO_TOP_UP_JOB, fn: AUTO_TOP_UP_JOB, time: Math.min(time ?? Date.now(), due ?? Infinity), retry: "retry" });
+      }
+    }, input => this.addCreditsSync(input), auth => this.canEnableCharges(auth));
+
+  protected canEnableCharges(_auth: AutoTopUpAuth): boolean {
+    // No caller may enable charges until the founder decides who can.
+    return false;
+  }
+
+  async changeAutoTopUp(auth: AutoTopUpAuth, action: AutoTopUpAction, body: unknown, requestUrl: string) {
+    return this.autoTopUp.change(auth, action, body, requestUrl);
+  }
+
+  async disputeAutoTopUp() { return this.autoTopUp.dispute(); }
+
+  async unlockAutoTopUp(actor: string, reason: string, attemptId?: string) {
+    if (this.env.STRIPE_AUTO_TOP_UP !== "on") return null;
+    this.requireProfile();
+    const cleared = this.ctx.storage.transactionSync(() => {
+      const { locked, clearedAttempt } = this.autoTopUp.unlock(attemptId);
+      const action = "auto_top_up_unlock";
+      this.recordOpsAuditSync([{ action, field: "locked", oldValue: locked, newValue: 0 },
+        ...(clearedAttempt ? [{ action, field: "unknown_attempt", oldValue: clearedAttempt, newValue: null }] : [])], actor, reason);
+      return clearedAttempt;
+    });
+    if (cleared) await this.alarmJobs.cancel(AUTO_TOP_UP_JOB);
+    return this.autoTopUp.summary();
+  }
+
   private schemaReady = false;
   protected readonly alarmJobs = new AlarmJobs(this.ctx.storage);
   /** Jobs running in this isolate, with the earliest time a caller asked for while each ran. */
@@ -1900,6 +1935,7 @@ export class TenantDO extends DurableObject<Env> {
     let next:number|null;
     try {
       if(id===TENANT_ABUSE_JOB) next=await this.abuseAlarm();
+      else if (id === AUTO_TOP_UP_JOB) next = await this.autoTopUp.run();
       else if(id===TENANT_PENDING_COSTS_JOB) next=await this.resolvePendingCosts();
       else if(id===TENANT_COMPAT_TIMERS_JOB) next=await this.fireCompatTimers();
       else {
@@ -2710,6 +2746,7 @@ export class TenantDO extends DurableObject<Env> {
   // ---- 3. Billing, Credits, Concurrency Slots & Rate Limits ----
 
   private billingSummarySync(): {
+    autoTopUp?: ReturnType<AutoTopUp["summary"]>;
     starterCreditUsd: number;
     starterCreditModel: string;
     defaultModel: string;
@@ -2752,10 +2789,12 @@ export class TenantDO extends DurableObject<Env> {
         cost_usd: number;
       }>(`SELECT * FROM usage_daily WHERE day >= ?1 ORDER BY day DESC, model ASC`, new Date(now - 30 * 86_400_000).toISOString().slice(0, 10))
       .toArray();
+    const monthSpendUsd = this.getMonthSpendUsd(now);
     return {
+      ...(this.autoTopUp.tracksCharges() ? { autoTopUp: this.autoTopUp.summary(p.monthlyCapUsd, monthSpendUsd) } : {}),
       balanceUsd: p.balanceUsd,
       monthlyCapUsd: p.monthlyCapUsd,
-      monthSpendUsd: this.getMonthSpendUsd(now),
+      monthSpendUsd,
       ...this.starterModelSettings(p),
       tier: p.tier,
       rateLimitRpm: p.rateLimitRpm,
@@ -2878,13 +2917,16 @@ export class TenantDO extends DurableObject<Env> {
     });
   }
 
-  async reverseStripeCredit(input: { paymentIntent: string; refId: string; creditMicros: number; totalCents: number; amountCents: number }): Promise<{ balanceUsd: number }> {
+  async reverseStripeCredit(input: { paymentIntent: string; refId: string; creditMicros: number; totalCents: number; amountCents: number; automatic?: boolean }): Promise<{ balanceUsd: number }> {
     this.requireProfile();
+    const sql = this.ctx.storage.sql;
+    const paid = sql.exec<{ amount_usd: number }>(`SELECT amount_usd FROM credit_ledger WHERE ref_id = ?1 AND kind = 'topup'`, `stripe:${input.paymentIntent}`).toArray()[0];
+    if (!paid) {
+      if (input.automatic) this.autoTopUp.turnOff("refunded");
+      throw new ApiError(503, "stripe_payment_pending", "The original Stripe credit has not arrived; retry");
+    }
     // MONEY: receipt, cumulative proportional debit and balance commit together. Out-of-order refunds retry.
     this.ctx.storage.transactionSync(() => {
-      const sql = this.ctx.storage.sql;
-      const paid = sql.exec<{ amount_usd: number }>(`SELECT amount_usd FROM credit_ledger WHERE ref_id = ?1 AND kind = 'topup'`, `stripe:${input.paymentIntent}`).toArray()[0];
-      if (!paid) throw new ApiError(503, "stripe_payment_pending", "The original Stripe credit has not arrived; retry");
       if (Math.round(paid.amount_usd * 1e6) !== input.creditMicros) throw new ApiError(502, "stripe_credit_conflict", "The original Stripe credit amount differs");
       const existing = sql.exec<{ payment_intent: string; amount_cents: number }>(`SELECT payment_intent, amount_cents FROM stripe_credit_reversals WHERE ref_id = ?1`, input.refId).toArray()[0];
       if (existing) {
@@ -2899,6 +2941,7 @@ export class TenantDO extends DurableObject<Env> {
       sql.exec(`INSERT INTO credit_ledger (id, ref_id, amount_usd, kind, note, created_at) VALUES (?1, ?2, ?3, 'refund', ?4, ?5)`,
         randomId("led", 8), input.refId, -debitMicros / 1e6, `Stripe reversal of ${input.paymentIntent}`, Date.now());
       sql.exec(`UPDATE tenant_profile SET balance_usd = balance_usd - ?1 WHERE id = 1`, debitMicros / 1e6);
+      if (input.automatic) this.autoTopUp.turnOff("refunded");
     });
     return { balanceUsd: this.requireProfile().balanceUsd };
   }
@@ -2906,51 +2949,55 @@ export class TenantDO extends DurableObject<Env> {
   async addCredits(input: {
     amountUsd: number;
     refId: string;
+    autoTopUpCustomer?: string | null;
     note?: string;
     kind?: "topup" | "grant";
     /** An operator's adjustment: recorded in ops_audit with the balance before and after. */
     audit?: { actor: string; reason?: string | null };
   }): Promise<{ balanceUsd: number }> {
+    this.ctx.storage.transactionSync(() => this.addCreditsSync(input));
+    return { balanceUsd: this.requireProfile().balanceUsd };
+  }
+
+  private addCreditsSync(input: Parameters<TenantDO["addCredits"]>[0]) {
     const profile = this.requireProfile();
     const refId = input.refId.trim();
+    if (input.autoTopUpCustomer !== undefined) this.autoTopUp.assertCreditCustomer(input.autoTopUpCustomer, refId);
     const kind = input.kind === "grant" ? "grant" : "topup";
     const reserve = platformCreditReserve(this.env, profile.id);
     if (reserve && refId.startsWith(reserve.prefix)) {
       throw new ApiError(400, "invalid_credit_ref", "The credit reserve reference is reserved");
     }
-    this.ctx.storage.transactionSync(() => {
-      const existing = this.ctx.storage.sql
-        .exec<{ id: string; amount_usd: number; kind: string }>(`SELECT id, amount_usd, kind FROM credit_ledger WHERE ref_id = ?1 LIMIT 1`, refId)
-        .toArray();
-      if (refId.startsWith("stripe:") && existing.length && (existing[0].amount_usd !== input.amountUsd || existing[0].kind !== kind)) {
-        throw new ApiError(502, "stripe_credit_conflict", "Stripe payment differs from its receipt");
+    const existing = this.ctx.storage.sql
+      .exec<{ id: string; amount_usd: number; kind: string }>(`SELECT id, amount_usd, kind FROM credit_ledger WHERE ref_id = ?1 LIMIT 1`, refId)
+      .toArray();
+    if (refId.startsWith("stripe:") && existing.length && (existing[0].amount_usd !== input.amountUsd || existing[0].kind !== kind)) {
+      throw new ApiError(502, "stripe_credit_conflict", "Stripe payment differs from its receipt");
+    }
+    if (existing.length === 0) {
+      if (reserve && input.amountUsd < 0 && profile.balanceUsd + input.amountUsd <= 0) {
+        throw new ApiError(409, reserve.code, "The reserve tenant must retain a positive balance");
       }
-      if (existing.length === 0) {
-        if (reserve && input.amountUsd < 0 && profile.balanceUsd + input.amountUsd <= 0) {
-          throw new ApiError(409, reserve.code, "The reserve tenant must retain a positive balance");
-        }
-        this.ctx.storage.sql.exec(
-          `INSERT INTO credit_ledger (id, ref_id, amount_usd, kind, note, created_at)
-           VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
-          randomId("led", 8),
-          refId,
-          input.amountUsd,
-          kind,
-          input.note ?? null,
-          Date.now(),
-        );
-        this.ctx.storage.sql.exec(
-          `UPDATE tenant_profile SET balance_usd = balance_usd + ?1 WHERE id = 1`,
-          input.amountUsd,
-        );
-        if (input.audit) {
-          this.recordOpsAuditSync([{
-            action: `credit_${kind}`, field: "balance_usd", oldValue: profile.balanceUsd, newValue: roundUsd(profile.balanceUsd + input.amountUsd),
-          }], input.audit.actor, input.audit.reason ?? `${input.amountUsd > 0 ? "+" : ""}${input.amountUsd} USD (${refId})`);
-        }
+      this.ctx.storage.sql.exec(
+        `INSERT INTO credit_ledger (id, ref_id, amount_usd, kind, note, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
+        randomId("led", 8),
+        refId,
+        input.amountUsd,
+        kind,
+        input.note ?? null,
+        Date.now(),
+      );
+      this.ctx.storage.sql.exec(
+        `UPDATE tenant_profile SET balance_usd = balance_usd + ?1 WHERE id = 1`,
+        input.amountUsd,
+      );
+      if (input.audit) {
+        this.recordOpsAuditSync([{
+          action: `credit_${kind}`, field: "balance_usd", oldValue: profile.balanceUsd, newValue: roundUsd(profile.balanceUsd + input.amountUsd),
+        }], input.audit.actor, input.audit.reason ?? `${input.amountUsd > 0 ? "+" : ""}${input.amountUsd} USD (${refId})`);
       }
-    });
-    return { balanceUsd: this.requireProfile().balanceUsd };
+    }
   }
 
   /**
@@ -3309,7 +3356,7 @@ export class TenantDO extends DurableObject<Env> {
     }
 
     let infraCoveredUsd = 0;
-    this.ctx.storage.transactionSync(() => {
+    const wroteLedgerRow = this.ctx.storage.transactionSync(() => {
       const existing = this.ctx.storage.sql
         .exec(`SELECT 1 FROM credit_ledger WHERE ref_id = ?1
                UNION ALL SELECT 1 FROM starter_credit_refs WHERE kind = 'usage' AND ref_id = ?1 LIMIT 1`, input.refId)
@@ -3405,8 +3452,10 @@ export class TenantDO extends DurableObject<Env> {
         } else if (charge > 0) {
           this.ctx.storage.sql.exec(`UPDATE tenant_profile SET balance_usd = balance_usd - ?1 WHERE id = 1`, charge);
         }
+        return true;
       }
     });
+    if (wroteLedgerRow && this.env.STRIPE_AUTO_TOP_UP === "on") await this.autoTopUp.maybeTopUp();
     return { settled: true, ...(isByok ? { infraCoveredUsd } : {}) };
   }
 
@@ -7438,6 +7487,7 @@ export class TenantDO extends DurableObject<Env> {
         now,
         nextBrowserLimit,
       );
+      if (nextCap === 0 && profile.monthlyCapUsd !== 0) this.autoTopUp.turnOff("cap_removed");
       this.recordOpsAuditSync(changes.map(([field, oldValue, newValue]) => ({
         action: "update_limits", field, oldValue, newValue,
       })), input.audit?.actor ?? "system", input.audit?.reason ?? null, now);

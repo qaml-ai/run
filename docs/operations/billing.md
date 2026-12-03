@@ -68,6 +68,82 @@ The v1 route is retired. Register the v2 URL before enabling purchases in the
 production console. Deployment, secret provisioning and Stripe account changes
 are operator actions.
 
+## v2 automatic credit purchases
+
+Keep `STRIPE_AUTO_TOP_UP` unset until the founder decides who may enable charges and the rule lands.
+Turning on, changing the threshold or amount, and adding, replacing or removing a card require a caller
+that `TenantDO.canEnableCharges` accepts. It currently refuses every caller with `403 auto_top_up_forbidden`.
+
+The flag gates new enrollment and new charges. The defaults buy $20 of credit when the balance falls below $5.
+The fee is added to the charge. Turning on requires the revision from the last read. A stale turn-on returns
+`409 auto_top_up_changed`. Turning on and recording a new usage ledger entry each check the balance and can start one
+purchase. Replayed settlements and zero-cost events that skip the ledger start none. The alarm uses the amount
+and card saved when it sends the charge. Repeating turn-on or saving settings while on does not start a purchase.
+A credit landing, including a Stripe webhook, never starts another purchase. Charging needs a positive monthly cap
+and month-to-date spend below it. At the cap, `capReached` is true. If the cap alone blocks the charge, the
+alarm rechecks eligibility at the start of the next UTC month. Manual suspension blocks new charges, including that
+month-boundary charge. Removing the cap or card turns charging off.
+
+An open attempt appears as `charging`. Success and its webhook share one ledger entry, `stripe:<pi>`.
+An automatic payment for a different Stripe customer is refused with `502 stripe_credit_conflict` and alerts ops.
+A decline, expired card, authentication request or other definite failure turns charging off. A refund or lost
+dispute on an automatic purchase turns it off on delivery. If the credit has yet to arrive, Stripe gets
+`503 stripe_payment_pending` and retries the debit. Any tenant API key can read the state and turn charging off or dismiss a failure.
+
+An ambiguous answer turns charging off with `unconfirmed` and alerts ops with `auto_top_up_unconfirmed`.
+Use the tenant and attempt UUID from the alert to find the PaymentIntent in Stripe. The alarm looks it up
+every ten minutes. It pages through the customer's intents until it finds the attempt or runs out of pages.
+A complete miss stays unconfirmed. A matching success adds the credit.
+A processing intent stays pending. A failed intent stays pending until Stripe confirms cancellation.
+A recovered open attempt follows the same lookup path. Turn-on stays blocked while any attempt exists.
+
+A `charge.dispute.created` event for a credit purchase locks automatic charging and alerts ops with
+`auto_top_up_disputed` when the tenant object has the flag on or an existing auto top-up row. Otherwise the
+Worker acknowledges with its flag unset or returns 503 with its flag on so Stripe retries. Review the dispute in Stripe.
+For a stuck unconfirmed charge, verify the outcome in
+Stripe using the customer and attempt UUID. Check the ledger for the receipt of any successful payment.
+Leave an unresolved payment pending. The unlock route requires the flag on at both the Worker and the tenant
+object. Once reconciled, send an admin-authenticated
+`POST /v2/admin/ops/account/auto-top-up/unlock` with `tenantId` and `reason` to clear the dispute lock.
+Include the alert's `attemptId` to clear that specific unconfirmed charge. A missing or different ID leaves the
+charge pending. The audit records the operator, reason, prior lock and any cleared attempt ID.
+Unlock leaves charging off. Redelivery of a dispute opening locks the account again.
+
+### Rollout and rollback
+
+1. Deploy this release with `STRIPE_AUTO_TOP_UP` unset.
+2. Wait 24 hours for deferred Durable Object updates.
+3. Subscribe the signed Stripe webhook to `charge.dispute.created`.
+4. After the enable rule lands, set `STRIPE_AUTO_TOP_UP=on`.
+
+To stop automatic purchases, unset the flag. The Worker stops accepting enrollments. New charges stop as
+each tenant object updates, within 24 hours. Enrolled accounts keep their state, off switch, dispute lock,
+refund and cap-removal protections, and reconciliation. Keep the `charge.dispute.created` subscription
+while any account might still be enrolled. Reading the billing state does not enroll an account.
+
+**After the first account enrolls, do not roll the code back below this release.** Earlier code lacks the
+reconciler, dispute lock and refund turn-off. Use the flag to stop purchases.
+
+### Founder checklist in Stripe test mode
+
+1. Set `STRIPE_MODE=test` and use a test restricted key. Grant Customers write, Checkout Sessions write,
+   Setup Intents read, Payment Intents write, Payment Methods read, Refunds read, Charges read and Disputes read.
+2. Add `charge.dispute.created` to the existing signed v2 webhook subscriptions.
+3. After the enable rule lands, set `STRIPE_AUTO_TOP_UP=on` in the test environment. Use an accepted caller on a
+   tenant with a positive cap and a balance below its threshold. Save each card through the Stripe setup page.
+   Complete the session, check the displayed brand and last four digits,
+   then turn on charging. Use a future expiry and a test CVC. Check the ledger and webhook delivery in Stripe.
+
+| Test card | Expected result |
+| --- | --- |
+| 4242 4242 4242 4242 | A $20 purchase charges $21.10 and adds one $20 credit. Redelivering the success event leaves one receipt. |
+| 4000 0000 0000 0341 | Setup succeeds. The charge declines and charging turns off with `declined`. |
+| 4000 0027 6000 3184 | Complete authentication during setup. The off-session charge still needs authentication. Charging turns off with `authentication_required`. |
+| 4000 0000 0000 0069 | Stripe reports an expired card. Stripe rejects issuer-decline cards during attachment. The fake covers an already saved card expiring at charge time and producing `expired_card`. |
+| 4000 0000 0000 0259 | With Stripe's default test settings the purchase succeeds and opens a dispute. Expect `disputed`, a lock, and the ops alert. Unlock and verify charging stays off. |
+
+Stripe lists the attachment and authentication behavior for these cards in its [testing guide](https://docs.stripe.com/testing).
+
 ## v2 funding: prepaid and internal billing
 
 Every v2 tenant has a billing mode in its `TenantDO` (`tenant_profile.billing_mode`):

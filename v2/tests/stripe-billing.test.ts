@@ -182,10 +182,15 @@ test("Stripe checkout and signed webhook settle through TenantDO", { timeout: 90
     await ok(await post("payment_intent.succeeded", intent));
     const refund = { id: "re_overlap", amount: 211 };
     await ok(await post("charge.refunded", chargeFor(intent, [refund])));
-    const dispute = { id: "dp_lost", amount: 1055, currency: "usd", payment_intent: intent.id, livemode: false, status: "won" };
+    const dispute = { id: "du_lost", amount: 1055, currency: "usd", payment_intent: intent.id, livemode: false, status: "won" };
     await ok(await post("charge.dispute.closed", dispute));
     assert.equal((await account.billing()).balanceUsd, 8);
     dispute.status = "lost";
+    const rejected = await post("charge.dispute.closed", dispute);
+    assert.equal(rejected.status, 502);
+    assert.equal((await rejected.json() as { error: { code: string } }).error.code, "invalid_stripe_event");
+    assert.equal((await account.billing()).balanceUsd, 8);
+    dispute.id = "dp_lost";
     await ok(await post("charge.dispute.closed", dispute));
     await ok(await post("charge.dispute.closed", dispute));
     const state = await account.billing();

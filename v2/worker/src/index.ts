@@ -12,7 +12,7 @@ import {
 import { Hono } from "hono";
 import { parseBillingLimit, readBillingView } from "./billing-activity.ts";
 import { billingError, billingPatch } from "./billing-controls.ts";
-import { createStripeCheckout, handleStripeWebhook } from "./billing-stripe.ts";
+import { changeAutoTopUp, createStripeCheckout, handleStripeWebhook } from "./billing-stripe.ts";
 import { cors } from "hono/cors";
 import { AgentDO, getAgentStub } from "./agent-do.ts";
 import {
@@ -776,6 +776,15 @@ app.patch("/v2/billing", async c => {
   });
   return c.json(result, "effect" in result ? 409 : 200);
 });
+
+for (const [method, path, action] of [
+  ["GET", "", "read"], ["PATCH", "", "settings"], ["POST", "/card", "card"], ["POST", "/card/complete", "complete"], ["DELETE", "/card", "remove"],
+] as const) {
+  app.on(method, `/v2/billing/auto-top-up${path}`, async c => {
+    const state = await changeAutoTopUp(c.env, c.req.raw, action);
+    return state === null ? c.notFound() : c.json(state);
+  });
+}
 app.post("/v2/billing/checkout", async (c) => c.json(await createStripeCheckout(c.env, c.req.raw)));
 app.post("/v2/billing/stripe/webhook", async (c) => c.json(await handleStripeWebhook(c.env, c.req.raw)));
 

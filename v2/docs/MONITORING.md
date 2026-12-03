@@ -250,6 +250,8 @@ LIMIT 500
 | `settlement_stuck`, `settlement_dropped` | a `critical_signal` point: a charge still unsettled after its stuck threshold, or acknowledged with nowhere to land | 1 |
 | `abuse_alert_delivery_failed`, `ops_alert_delivery_failed` | a `critical_signal` point: an abuse or ops alert could not be handed to the events queue | 1 |
 | `outbound_delivery_dropped` | a `critical_signal` point: a customer webhook or app delivery given up after its retries, or not enqueued | 1 |
+| `auto_top_up_unconfirmed`, `auto_top_up_disputed` | A tenant charge needs a Stripe lookup, or a purchase dispute locked automatic charging. | 1 |
+| `stripe_credit_conflict` | An automatic payment's Stripe customer differs from the receiving tenant's saved and attempt customers. Check the tenant and payment receipt in the alert. | 1 |
 | `auth_limiter_fail_open` | a `critical_signal` point: the sign-up/sign-in limiter's storage failed and a request was let through | 1 |
 
 Set it: `aws secretsmanager get-secret-value --region us-west-2 --secret-id camel-bots/CF_ANALYTICS_API_TOKEN
