@@ -44,16 +44,19 @@ const MANUAL_SUSPENSION_MESSAGE="This account is suspended. Contact support.";
  * Read-only credential gate. It runs no schema setup or migration, so verifying a credential never creates
  * tables; a missing table or column means the account was never manually suspended.
  */
-export function isManuallySuspended(sql:SqlStorage):boolean {
+export function assertNotManuallySuspended(sql:SqlStorage):void {
   const hasKind=sql.exec<{name:string}>("PRAGMA table_info(abuse_state)").toArray().some(column=>column.name==="suspension_kind");
-  if(!hasKind) return false;
+  if(!hasKind) return;
   const row=sql.exec<{reason:string|null;suspension_kind:string|null}>("SELECT reason,suspension_kind FROM abuse_state WHERE id=1").toArray()[0];
-  return !!row && row.reason!==null && row.suspension_kind==="manual";
+  if(row && row.reason!==null && row.suspension_kind==="manual") throw new ApiError(403,"tenant_suspended",MANUAL_SUSPENSION_MESSAGE);
 }
 
-export function assertNotManuallySuspended(sql:SqlStorage):void {
-  if(isManuallySuspended(sql)) throw new ApiError(403,"tenant_suspended",MANUAL_SUSPENSION_MESSAGE);
+/** Any suspension in force, manual or automatic (log mode records none). Read-only, like the check above. */
+export function isSuspended(sql:SqlStorage):boolean {
+  const hasTable=sql.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='abuse_state'").toArray().length>0;
+  return hasTable && sql.exec<{reason:string|null}>("SELECT reason FROM abuse_state WHERE id=1").toArray()[0]?.reason!=null;
 }
+
 
 /** Computed from the reported fields so a status from an older TenantDO still enforces automatic suspension. */
 export function isSuspensionEnforced(status:Pick<AbuseStatus,"suspended"|"suspensionKind"|"anomalyEligible"|"autoSuspendMode">):boolean {

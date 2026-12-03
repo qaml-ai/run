@@ -8,6 +8,22 @@ type Outcome = typeof outcomes[number];
 type Reply = { status: number; body: Data };
 const ok = (body: Data): Reply => ({ status: 200, body });
 
+class SetupGate {
+  private gate?: { arrived(): void; release: Promise<void> };
+  /** Holds the next card setup page's creation until released. */
+  holdSetup() {
+    const arrived = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    this.gate = { arrived: arrived.resolve, release: release.promise };
+    return { arrived: arrived.promise, release: release.resolve };
+  }
+  async waitForSetupRelease() {
+    const gate = this.gate;
+    this.gate = undefined;
+    gate?.arrived();
+    await gate?.release;
+  }
+}
+
 class ChargeScenario {
   outcome: Outcome = "succeed";
   onCreate?: (p: URLSearchParams, replay: boolean) => Promise<void>;
@@ -40,6 +56,7 @@ export class StripeFake extends ChargeScenario {
   private sequence = 0;
   private lastError?: unknown;
   private scenarios = new Map<string, ChargeScenario>();
+  readonly setupGate = new SetupGate();
 
   scenario(tenant: string) {
     const controls = new ChargeScenario();
@@ -146,6 +163,7 @@ export class StripeFake extends ChargeScenario {
           controls.outcome = "succeed";
         }
         if (cached) assert.equal(request, cached.request, "replay must send the exact same request");
+        if (req.method === "POST" && url.pathname === "/v1/checkout/sessions") await this.setupGate.waitForSetupRelease();
         let reply = cached?.reply ?? this.route(req.method!, url, p, outcome);
         if (create && !cached && this.changeCreateReply) {
           reply = this.changeCreateReply(structuredClone(reply));

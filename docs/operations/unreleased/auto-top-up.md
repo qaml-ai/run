@@ -2,7 +2,7 @@
 
 When an account's credit falls below an amount it chooses, camelRun can charge its saved card once to add more, with
 the same 5.5% fee as adding credit by hand (V2-L28). The monthly cap is the only spending limit: at the cap it waits
-until next month. A decline, an expired card, a bank that wants to approve the charge, a refund or a dispute turns it
+until next month. A decline, an expired card, a bank that wants to approve the charge, a refund, a dispute or a suspension turns it
 off with the reason; only a person turns it back on. A charge Stripe doesn't answer turns it off too, and the
 account's object looks the charge up until it knows. A dispute also locks it until ops clears the lock.
 

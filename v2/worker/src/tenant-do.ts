@@ -710,11 +710,11 @@ export class TenantDO extends DurableObject<Env> {
 
   async disputeAutoTopUp() { return this.autoTopUp.dispute(); }
 
-  async unlockAutoTopUp(actor: string, reason: string, attemptId?: string) {
+  async unlockAutoTopUp(actor: string, reason: string, attemptId: string | undefined, revision: number) {
     if (this.env.STRIPE_AUTO_TOP_UP !== "on") return null;
     this.requireProfile();
     const cleared = this.ctx.storage.transactionSync(() => {
-      const { locked, clearedAttempt } = this.autoTopUp.unlock(attemptId);
+      const { locked, clearedAttempt } = this.autoTopUp.unlock(revision, attemptId);
       const action = "auto_top_up_unlock";
       this.recordOpsAuditSync([{ action, field: "locked", oldValue: locked, newValue: 0 },
         ...(clearedAttempt ? [{ action, field: "unknown_attempt", oldValue: clearedAttempt, newValue: null }] : [])], actor, reason);
@@ -1733,6 +1733,7 @@ export class TenantDO extends DurableObject<Env> {
     if(!note) throw new ApiError(400,"invalid_request","Give a reason for suspending the account");
     const controls=await this.ensureAbuseIdentity();
     controls.suspendManually(note,operator);
+    this.autoTopUp.turnOff("suspended",true);
     // Exempt accounts register no VMs at admission. Register every running VM so the alarm stops it.
     let vmLookupFailures=0;
     const namespace=this.env.CAMELFS_LINEAGE_DO;

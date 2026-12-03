@@ -1,6 +1,6 @@
 import { billingPage, creditPrice, isAutoTopUpReadOrOff, PURPOSE, stripeFetch, stripeRequest, type StripeObject } from "./billing-stripe.ts";
 import { nextMonthStartUtc } from "./funding-guard.ts";
-import { isManuallySuspended } from "./abuse-controls.ts";
+import { isSuspended } from "./abuse-controls.ts";
 import { recordCriticalSignal } from "./critical-signal.ts";
 import { ApiError, type AuthContext, type Env } from "./types.ts";
 import type { TenantProfile } from "./tenant-do.ts";
@@ -9,6 +9,13 @@ export const AUTO_TOP_UP_JOB = "tenant:auto-top-up";
 export type AutoTopUpAction = "read" | "settings" | "card" | "complete" | "remove";
 export type AutoTopUpAuth = Pick<AuthContext, "kind" | "keyId" | "scopes">;
 const LOOKUP_DELAY = 10 * 60_000;
+/**
+ * Lock state for an account with no row yet: a dispute that arrived with the flag off or while it propagated, and
+ * ops unlocks of it. Its revision only grows, so a replayed unlock can't clear a newer dispute, and the row starts
+ * from it when one is created.
+ */
+const PENDING = "auto_top_up_pending_lock";
+type Pending = { revision: number; locked: boolean };
 type Row = {
   revision: number; enabled: number; locked: number; threshold_cents: number; amount_cents: number; off_reason: string | null;
   customer_id: string | null; payment_method_id: string | null; card_brand: string | null; card_last4: string | null;
@@ -61,36 +68,53 @@ export class AutoTopUp {
     } else if (!columns.some(column => column.name === "revision")) {
       this.sql.exec("ALTER TABLE auto_top_up ADD COLUMN revision INTEGER NOT NULL DEFAULT 0");
     }
-    this.sql.exec("INSERT OR IGNORE INTO auto_top_up (id) VALUES (1)");
+    const pending = this.pending();
+    if (this.sql.exec("INSERT OR IGNORE INTO auto_top_up (id) VALUES (1)").rowsWritten && pending) {
+      this.sql.exec("UPDATE auto_top_up SET revision=?, locked=?, off_reason=? WHERE id=1",
+        pending.revision, Number(pending.locked), pending.locked ? "disputed" : null);
+      this.storage.kv.delete(PENDING);
+    }
     return this.sql.exec(`UPDATE auto_top_up SET revision=revision+1, ${settings}`, ...values);
   }
 
   summary(cap = this.profile().monthlyCapUsd, spend = this.monthSpend()) {
     const r = this.row();
-    return { revision: r?.revision ?? 0, enabled: !!r?.enabled, thresholdUsd: (r?.threshold_cents ?? 500) / 100, amountUsd: (r?.amount_cents ?? 2000) / 100,
+    return { revision: this.revisionOf(r), enabled: !!r?.enabled, thresholdUsd: (r?.threshold_cents ?? 500) / 100, amountUsd: (r?.amount_cents ?? 2000) / 100,
       card: r?.payment_method_id ? { brand: r.card_brand, last4: r.card_last4 } : null, offReason: r?.off_reason ?? null,
-      locked: !!r?.locked, pending: r?.attempt_state === "open" ? "charging" : r?.attempt_state === "unknown" ? "unconfirmed" : null,
+      locked: this.isLocked(r), pending: r?.attempt_state === "open" ? "charging" : r?.attempt_state === "unknown" ? "unconfirmed" : null,
       capReached: !!r?.enabled && cap > 0 && spend >= cap };
   }
 
   tracksCharges() { return this.env.STRIPE_AUTO_TOP_UP === "on" || !!this.row(); }
 
-  turnOff(reason: string) {
-    if (this.row()) this.write("enabled=0, off_reason=?", reason);
+  private pending() { return this.storage.kv.get<Pending>(PENDING); }
+  private revisionOf(r: Row | undefined) { return r ? r.revision ?? 0 : this.pending()?.revision ?? 0; }
+  private isLocked(r: Row | undefined) { return r ? !!r.locked : !!this.pending()?.locked; }
+
+  /** `onlyIfOn` keeps an earlier, more useful reason on an account that is already off. */
+  turnOff(reason: string, onlyIfOn = false) {
+    const r = this.row();
+    if (r && (!onlyIfOn || r.enabled)) this.write("enabled=0, off_reason=?", reason);
   }
 
   dispute() {
-    if (!this.tracksCharges()) return false;
-    this.write("enabled=0, off_reason='disputed', locked=1");
-    this.alert("auto_top_up_disputed");
+    // Recorded whatever the flag says, so a dispute that lands while the flag propagates still locks the account.
+    // Without a row it waits in storage and locks the row when one is created, leaving the account as on main.
+    if (this.row()) this.write("enabled=0, off_reason='disputed', locked=1");
+    else this.storage.kv.put(PENDING, { revision: this.revisionOf(undefined) + 1, locked: true } satisfies Pending);
+    if (this.tracksCharges()) this.alert("auto_top_up_disputed");
     return true;
   }
 
-  unlock(attemptId?: string) {
-    const r = this.row(), locked = r?.locked ?? 0;
+  /** Ops unlock names the revision it read, so a replayed unlock can't clear a lock from a newer dispute. */
+  unlock(revision: number, attemptId?: string) {
+    const r = this.row();
+    if (revision !== this.revisionOf(r)) throw new ApiError(409, "auto_top_up_changed", "Auto top-up changed since you read it. Read it again and retry.");
+    const locked = r ? r.locked : Number(this.isLocked(r));
+    if (!r && locked) this.storage.kv.put(PENDING, { revision: revision + 1, locked: false } satisfies Pending);
     const clearedAttempt = r?.attempt_state === "unknown" && r.attempt_id === attemptId ? r.attempt_id : null;
     if (clearedAttempt) this.clearAttempt(clearedAttempt);
-    if (locked) this.write("locked=0");
+    if (r?.locked) this.write("locked=0");
     return { locked, clearedAttempt };
   }
 
@@ -117,6 +141,8 @@ export class AutoTopUp {
     const fields = body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : null;
     if (!fields) throw invalid("Expected a JSON object");
     const r = this.row();
+    // A turn-off on an account with no row (never enrolled, or the flag going off) has nothing to turn off: no row.
+    if (readOrOff && !r) return this.summary();
     if (action === "card") return this.setup(r, requestUrl);
     if (action === "complete") await this.complete(r, fields.sessionId);
     if (action === "remove" && r) this.write("payment_method_id=NULL, card_brand=NULL, card_last4=NULL, setup_session_id=NULL, enabled=0, off_reason='card_removed'");
@@ -127,7 +153,7 @@ export class AutoTopUp {
       const turningOn = enabled === true && !r?.enabled;
       // Any request that says enabled:true, or names a revision, must match the current one: a replayed turn-on
       // that also carries settings can't overwrite newer settings while it's already on.
-      if ((enabled === true || revision !== undefined) && revision !== (r?.revision ?? 0)) throw new ApiError(409, "auto_top_up_changed", "Auto top-up changed since this page loaded. Reload it and try again.");
+      if ((enabled === true || revision !== undefined) && revision !== this.revisionOf(r)) throw new ApiError(409, "auto_top_up_changed", "Auto top-up changed since this page loaded. Reload it and try again.");
       const threshold = thresholdUsd === undefined ? (r?.threshold_cents ?? 500) / 100 : thresholdUsd;
       const amount = amountUsd === undefined ? (r?.amount_cents ?? 2000) / 100 : amountUsd;
       const cents = creditPrice(amount).creditMicros / 10_000;
@@ -139,7 +165,7 @@ export class AutoTopUp {
           await this.schedule();
           throw new ApiError(409, "charge_unconfirmed", "We're still checking the last charge with Stripe. Try again in a few minutes.");
         }
-        if (r?.locked) throw new ApiError(409, "auto_top_up_locked", "Auto top-up is locked after a disputed charge. Email support@camelai.com to unlock it.");
+        if (this.isLocked(r)) throw new ApiError(409, "auto_top_up_locked", "Auto top-up is locked after a disputed charge. Email support@camelai.com to unlock it.");
         if (!r?.payment_method_id) throw new ApiError(409, "card_required", "Add a card before turning on auto top-up.");
         if (!this.profile().monthlyCapUsd) throw new ApiError(409, "monthly_cap_required", "Auto top-up needs a monthly cap. Email support@camelai.com to set one.");
       }
@@ -161,6 +187,8 @@ export class AutoTopUp {
       customer = result.id as string;
       this.write("customer_id=?", customer);
     }
+    // A slow Stripe answer must not replace a newer card page (or undo a removal) that landed meanwhile.
+    const revision = this.row()!.revision;
     page.searchParams.set("card", "cancelled");
     const cancel = page.toString();
     page.searchParams.set("card", "saved");
@@ -173,7 +201,9 @@ export class AutoTopUp {
     const url = URL.canParse(session.url) ? new URL(session.url) : null;
     if (session.livemode !== (this.env.STRIPE_MODE === "live") || session.mode !== "setup" || typeof session.id !== "string" || !session.id ||
         url?.origin !== "https://checkout.stripe.com" || url.username || url.password) throw badStripe();
-    this.write("setup_session_id=?", session.id);
+    if (!this.write("setup_session_id=? WHERE revision=?", session.id, revision).rowsWritten) {
+      throw new ApiError(409, "card_setup_mismatch", "Auto top-up changed while the card page was opening. Add the card again.");
+    }
     return { url: url.href };
   }
 
@@ -191,7 +221,11 @@ export class AutoTopUp {
   }
 
   private chargeTime(r: Row, now: number) {
-    if (!r.enabled || r.locked || !r.payment_method_id || isManuallySuspended(this.sql)) return null;
+    if (!r.enabled || r.locked || !r.payment_method_id) return null;
+    if (isSuspended(this.sql)) {
+      this.turnOff("suspended", true);
+      return null;
+    }
     const p = this.profile();
     if (p.monthlyCapUsd === 0) this.turnOff("cap_removed");
     if (p.monthlyCapUsd <= 0 || Math.round(p.balanceUsd * 1e6) >= r.threshold_cents * 10_000) return null;

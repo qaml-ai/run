@@ -2205,8 +2205,11 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     const body = await c.req.json<Record<string, unknown>>().catch(() => ({} as Record<string, unknown>));
     const tenant = getTenantStub(c.env, operatorTenantId(body?.tenantId));
     if (typeof body.reason !== "string" || !body.reason.trim()) throw new ApiError(400, "invalid_request", "Give a reason for unlocking auto top-up.");
+    if (!Number.isSafeInteger(body.revision) || (body.revision as number) < 0) {
+      throw new ApiError(400, "invalid_request", "Give the auto top-up revision you read, so a replayed unlock can't clear a newer lock.");
+    }
     const state = await tenant.unlockAutoTopUp(c.req.header("x-ops-viewer")?.trim() || "operator", body.reason.trim(),
-      typeof body.attemptId === "string" ? body.attemptId : undefined)
+      typeof body.attemptId === "string" ? body.attemptId : undefined, body.revision as number)
       .catch(error => autoTopUpRpcError(error, "unlockAutoTopUp"));
     return state === null ? c.notFound() : c.json(state);
   });

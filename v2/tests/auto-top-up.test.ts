@@ -43,11 +43,11 @@ test("a flag-off Worker returns main's 404s on an account without the table", as
   assert.equal((await a.snapshot()).due, null);
   const dispute = { payment_intent: h.manual(a.id).id };
   assert.deepEqual(await h.webhook("charge.dispute.created", dispute), { received: true });
-  assert.equal((await h.webhook("charge.dispute.created", dispute, { "x-worker-flag": "on" }, 503)).error.code, "auto_top_up_unavailable");
+  // A flag-on Worker reaching a flag-off DO (propagation) has the dispute recorded too, with nothing visible yet.
+  assert.deepEqual(await h.webhook("charge.dispute.created", dispute, { "x-worker-flag": "on" }), { received: true });
   assert.equal((await a.snapshot()).hasTable, false);
   assert.equal("autoTopUp" in await a.billing(), false);
   await a.hook("flag", { on: true });
-  assert.deepEqual(await h.webhook("charge.dispute.created", dispute), { received: true });
   const { locked, revision } = (await a.billing()).autoTopUp;
   assert.equal(locked, true);
   const result = await h.call(base, "PATCH", { enabled: true, revision }, { ...a.headers(), "x-worker-flag": "on" }, 409);
@@ -303,6 +303,101 @@ test("auto top-up through the Worker, TenantDO alarm and signed webhook", { time
     assert.deepEqual(await a.state(), newer);
   });
 
+  await t.test("a slow card page answer can't replace a newer card page or the card it saved", async () => {
+    const a = await h.account(100);
+    await a.save("1111");
+    const gate = h.fake.setupGate.holdSetup();
+    const slow = a.card("POST", "enabling", 409);
+    await gate.arrived;
+    const newer = await a.save("2222");
+    assert.deepEqual(newer.card, { brand: "visa", last4: "2222" });
+    gate.release();
+    assert.equal((await slow).error.code, "card_setup_mismatch");
+    const state = await a.state();
+    assert.deepEqual(state.card, { brand: "visa", last4: "2222" });
+    assert.equal((await a.snapshot()).row.setup_session_id, null);
+    // The page that did open can't be completed into the row either.
+    const stale = [...h.fake.sessions.keys()].at(-1)!;
+    h.fake.complete(stale, "1111");
+    assert.equal((await a.complete(stale, "enabling", 409)).error.code, "card_setup_mismatch");
+    assert.deepEqual((await a.state()).card, { brand: "visa", last4: "2222" });
+  });
+
+  await t.test("a dispute delivered while the flag is still off locks auto top-up once the flag is on", async () => {
+    const a = await h.account(100);
+    await a.hook("flag", { on: false });
+    assert.deepEqual(await h.webhook("charge.dispute.created", { payment_intent: h.manual(a.id).id }, workerOff), { received: true });
+    // Flag off: nothing visible changes and no table is created.
+    assert.equal("autoTopUp" in await h.call("/v2/billing", "GET", undefined, { ...a.headers("api"), ...workerOff }), false);
+    assert.equal((await a.snapshot()).hasTable, false);
+    await a.hook("flag", { on: true });
+    assert.equal((await a.state()).locked, true);
+    const saved = await a.save();
+    assert.deepEqual([saved.locked, saved.offReason], [true, "disputed"]);
+    assert.equal((await a.turnOn({}, 409)).error.code, "auto_top_up_locked");
+    const unlocked = await a.unlock();
+    assert.equal(unlocked.locked, false);
+    assert.equal((await a.turnOn()).enabled, true);
+  });
+
+  await t.test("a dispute on an account with no row waits for one, and its unlock checks the revision too", async () => {
+    const a = await h.account(100);
+    await h.webhook("charge.dispute.created", { payment_intent: h.manual(a.id).id });
+    assert.equal((await a.snapshot()).hasTable, false);
+    assert.equal((await a.state()).locked, true);
+    const { revision } = await a.state();
+    assert.equal((await a.unlock(undefined, {}, 200, revision)).locked, false);
+    await h.webhook("charge.dispute.created", { payment_intent: h.manual(a.id).id });
+    assert.equal((await a.unlock(undefined, {}, 409, revision)).error.code, "auto_top_up_changed");
+    assert.equal((await a.snapshot()).hasTable, false);
+    // The row starts from the pending lock and its revision.
+    const saved = await a.save();
+    assert.deepEqual([saved.locked, saved.offReason], [true, "disputed"]);
+    assert.ok(saved.revision > revision + 1);
+  });
+
+  await t.test("a replayed ops unlock can't clear a lock from a newer dispute", async () => {
+    const a = await h.account(100);
+    await a.save();
+    await h.webhook("charge.dispute.created", { payment_intent: h.manual(a.id).id });
+    const { revision } = await a.state();
+    assert.equal((await a.unlock(undefined, {}, 200, revision)).locked, false);
+    await h.webhook("charge.dispute.created", { payment_intent: h.manual(a.id).id });
+    const replay = await a.unlock(undefined, {}, 409, revision);
+    assert.equal(replay.error.code, "auto_top_up_changed");
+    assert.equal((await a.state()).locked, true);
+    const missing = await h.call(unlockRoute, "POST", { tenantId: a.id, reason: "reviewed" }, { "x-admin-key": h.admin, "x-ops-viewer": "test ops" }, 400);
+    assert.equal(missing.error.code, "invalid_request");
+    assert.equal((await a.state()).locked, true);
+  });
+
+  await t.test("an operator suspension turns auto top-up off and keeps an earlier reason", async () => {
+    const on = await h.account(100);
+    await on.save();
+    await on.turnOn();
+    await on.hook("suspend");
+    const state = (await on.snapshot()).row;
+    assert.deepEqual([state.enabled, state.off_reason], [0, "suspended"]);
+    const off = await h.account(100);
+    await off.save();
+    await off.turnOn();
+    await off.settings({ enabled: false });
+    await off.hook("suspend");
+    assert.equal((await off.snapshot()).row.off_reason, "turned_off");
+  });
+
+  await t.test("a turn-off on an account with no row creates none, during a flag shutdown or not", async () => {
+    const a = await h.account(100);
+    for (const headers of [a.headers("runner"), { ...a.headers("runner"), ...workerOff }]) {
+      const off = await h.call(base, "PATCH", { enabled: false }, headers);
+      assert.deepEqual([off.enabled, off.revision, off.offReason], [false, 0, null]);
+      assert.equal((await a.snapshot()).hasTable, false);
+    }
+    await a.hook("flag", { on: false });
+    await h.call(base, "PATCH", { enabled: false }, { ...a.headers("runner"), ...workerOff }, 404);
+    assert.equal((await a.snapshot()).hasTable, false);
+  });
+
   await t.test("two settlements landing exactly on the threshold leave the card alone", async () => {
     const a = await h.account(5.06);
     await a.save();
@@ -510,7 +605,7 @@ test("auto top-up through the Worker, TenantDO alarm and signed webhook", { time
     await a.hook("advance", { ms: due - Date.now() + 1 });
     await a.hook("alarm");
     const after = await a.hook("settle", { cost: 1 });
-    assert.equal(after.row.enabled, 1);
+    assert.deepEqual([after.row.enabled, after.row.off_reason], [0, "suspended"]);
     assert.equal(after.due, null);
     assert.equal(a.intents().length, 0);
   });

@@ -83,8 +83,11 @@ globalThis.fetch = (input, options) => {
       fake.complete(session, last4);
       return complete(session);
     };
-    const unlock = (attemptId?: string, extra: Record<string, string> = {}, status = 200) => call("/v2/admin/ops/account/auto-top-up/unlock", "POST", { tenantId: id, reason: "reviewed", attemptId },
-      { "x-admin-key": admin, "x-ops-viewer": "test ops", ...extra }, status);
+    // Ops reads the revision first; pass an older one to replay an earlier unlock.
+    const unlock = async (attemptId?: string, extra: Record<string, string> = {}, status = 200, revision?: number) =>
+      call("/v2/admin/ops/account/auto-top-up/unlock", "POST",
+        { tenantId: id, reason: "reviewed", attemptId, revision: revision ?? (await fixture("snapshot")).revision },
+        { "x-admin-key": admin, "x-ops-viewer": "test ops", ...extra }, status);
     return { id, headers, hook, settings, state, turnOn, card, complete, save, unlock, snapshot: () => hook("snapshot"),
       billing: () => call("/v2/billing", "GET", undefined, headers("api")),
       intents: () => [...fake.intents.values()].filter(pi => pi.metadata.tenant === id) };
@@ -96,5 +99,5 @@ globalThis.fetch = (input, options) => {
     fake.intents.set(pi.id, pi);
     return pi;
   }
-  return { fake, account, call, webhook, manual, local };
+  return { fake, account, call, webhook, manual, local, admin };
 }

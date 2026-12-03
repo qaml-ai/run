@@ -52,7 +52,8 @@ export class TenantDO extends BaseTenantDO {
     const sql = this.ctx.storage.sql;
     const hasTable = sql.exec("SELECT 1 FROM sqlite_master WHERE name='auto_top_up'").toArray().length > 0;
     const cap = sql.exec<{ cap: number }>("SELECT monthly_cap_usd AS cap FROM tenant_profile").one().cap;
-    return { cap, monthSpendUsd: this.getMonthSpendUsd(), hasTable, authChecks: this.authChecks,
+    const revision = (this as unknown as { autoTopUp: AutoTopUp }).autoTopUp.summary().revision;
+    return { cap, monthSpendUsd: this.getMonthSpendUsd(), hasTable, authChecks: this.authChecks, revision,
       row: hasTable ? sql.exec("SELECT * FROM auto_top_up").toArray()[0] ?? null : null, due: this.alarmJobs.dueAt(AUTO_TOP_UP_JOB) ?? null,
       credits: sql.exec("SELECT ref_id, amount_usd, note FROM credit_ledger WHERE kind='topup' AND ref_id LIKE 'stripe:%'").toArray(),
       unlocks: sql.exec("SELECT actor, reason, field, old_value, new_value FROM ops_audit WHERE action='auto_top_up_unlock'").toArray() };
@@ -72,7 +73,7 @@ export class TenantDO extends BaseTenantDO {
         }
         break;
       case "remove": await this.changeAutoTopUp(auth, "remove", {}, ""); break;
-      case "unlock": await this.unlockAutoTopUp("ops", "model", data.attemptId); break;
+      case "unlock": await this.unlockAutoTopUp("ops", "model", data.attemptId, (await this.snapshot()).revision); break;
       case "alarm": await this.fire(); break;
       case "advance": await this.advance(data.ms); break;
       case "settle": await this.settleUsage({ refId: data.refId ?? crypto.randomUUID(), skipLedger: data.skipLedger, model: "fixture", inputTokens: 1, outputTokens: 1,

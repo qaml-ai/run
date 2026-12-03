@@ -98,13 +98,15 @@ A processing intent stays pending. A failed intent stays pending until Stripe co
 A recovered open attempt follows the same lookup path. Turn-on stays blocked while any attempt exists.
 
 A `charge.dispute.created` event for a credit purchase locks automatic charging and alerts ops with
-`auto_top_up_disputed` when the tenant object has the flag on or an existing auto top-up row. Otherwise the
-Worker acknowledges with its flag unset or returns 503 with its flag on so Stripe retries. Review the dispute in Stripe.
+`auto_top_up_disputed` when the tenant object has the flag on or an existing auto top-up row. The tenant object
+records the lock whatever the flags say, so a dispute delivered while the flag propagates still locks the account
+once it enrolls; without a row the lock waits in the object and nothing visible changes. Review the dispute in Stripe.
 For a stuck unconfirmed charge, verify the outcome in
 Stripe using the customer and attempt UUID. Check the ledger for the receipt of any successful payment.
 Leave an unresolved payment pending. The unlock route requires the flag on at both the Worker and the tenant
 object. Once reconciled, send an admin-authenticated
-`POST /v2/admin/ops/account/auto-top-up/unlock` with `tenantId` and `reason` to clear the dispute lock.
+`POST /v2/admin/ops/account/auto-top-up/unlock` with `tenantId`, `reason` and the `revision` you just read to clear
+the dispute lock. A different revision returns 409, so replaying an old unlock can't clear a newer lock.
 Include the alert's `attemptId` to clear that specific unconfirmed charge. A missing or different ID leaves the
 charge pending. The audit records the operator, reason, prior lock and any cleared attempt ID.
 Unlock leaves charging off. Redelivery of a dispute opening locks the account again.
