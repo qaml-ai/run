@@ -2083,7 +2083,13 @@ app.post("/v2/agents/:idOrKey/workflows", async (c) => {
     wait?: boolean;
   };
   const out = await stub.runWorkflow(body);
-  return c.json(out, out.status === "completed" ? 200 : 422);
+  // `wait: false` answers `202` with the `running` record; read it with GET .../workflows/:workflowId.
+  return c.json(out, out.status === "running" ? 202 : out.status === "completed" ? 200 : 422);
+});
+
+app.get("/v2/agents/:idOrKey/workflows/:workflowId", async (c) => {
+  const { stub } = await getAgentTarget(c.env, c.req.raw, c.req.param("idOrKey"), "read");
+  return c.json(await stub.getWorkflow(c.req.param("workflowId")));
 });
 
 app.post("/v2/agents/:idOrKey/dream", async (c) => {

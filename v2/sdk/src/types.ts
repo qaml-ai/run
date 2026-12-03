@@ -620,7 +620,14 @@ export interface WebhookEndpoint {
 
 export interface ScheduleCreateInput { prompt: string; cron?: string; cronExpr?: string; timeZone?: string; intervalSeconds?: number; enabled?: boolean; }
 export interface AgentSchedule { id: string; prompt: string; cron?: string | null; cronExpr?: string | null; timeZone?: string; intervalSeconds?: number | null; nextDueAt?: number | null; nextRunAt?: number | null; enabled?: boolean; }
-export interface WorkflowRunResult<TResult = unknown> { id?: string; status?: string; result?: TResult; output?: TResult; [key: string]: unknown; }
+export interface WorkflowRunResult<TResult = unknown> {
+  workflowId?: string; scope?: string; status?: "running" | "completed" | "failed" | (string & {});
+  result?: TResult; output?: TResult; logs?: string[]; stepsExecuted?: number; cachedSteps?: number;
+  error?: { code: string; message: string } | null; startedAt?: number; endedAt?: number | null;
+  /** @deprecated never set by the runtime; read `workflowId`. */
+  id?: string;
+  [key: string]: unknown;
+}
 
 export interface TranscribeInput {
   audioBase64?: string;
