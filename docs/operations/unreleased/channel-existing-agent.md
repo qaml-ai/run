@@ -6,8 +6,9 @@ own instructions, tools, model, memory and files. The channel never re-applies a
 its own. The agent gains only its channel binding (`send_channel_message`), shown as `channel` on
 `GET /v2/agents/:idOrKey`. The channel object has `agent` (the agent's id).
 
-- Owner-only channels only, for now (`access.mode` `owner`, no `allow` or `approvers`): everyone writing to the
-  channel would share the agent's memory and files. Opening such a channel up is refused (`400 agent_needs_owner_only`).
+- Owner-only channels, or allowlists confirmed with `access.sharedAgent: true` (see "A channel answering as an existing
+  agent can let named people in"): everyone writing to the channel shares the agent's memory and files. `anyone` and
+  `workspace` access are refused (`400 agent_needs_owner_only`).
 - Not on `http` channels, and not with `definition` or `agentConfig`. One channel per agent (`409
   agent_on_another_channel`).
 - A channel message that arrives while the agent is busy queues behind the other run. A run started from the API posts

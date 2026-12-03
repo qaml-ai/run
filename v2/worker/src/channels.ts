@@ -44,7 +44,11 @@ export interface ChannelCreateBody {
   credentials?: Record<string, unknown>;
   scope?: ChannelScope;
   keyTemplate?: string;
-  access?: { mode?: AccessMode; allow?: unknown; approvers?: unknown; owner?: unknown; confirm?: unknown };
+  /**
+   * `confirm: true` opens a channel to anyone. `sharedAgent: true` confirms that the named senders (allow, approvers)
+   * of a channel answering as an existing agent share that agent's memory, files and tools. Neither is stored.
+   */
+  access?: { mode?: AccessMode; allow?: unknown; approvers?: unknown; owner?: unknown; confirm?: unknown; sharedAgent?: unknown };
   limits?: Partial<ChannelLimits>;
   settings?: Record<string, unknown>;
   /** #1388: an existing agent (id or key) to answer as, instead of `definition`. `null` on PATCH goes back. */
@@ -345,11 +349,43 @@ async function finishResponse(
 
 // ---- #1388: a channel that answers as an existing agent ----
 
+/** True when someone besides the paired owner may write to the channel or answer its approvals. */
+function sharedBeyondOwner(access: ChannelAccess): boolean {
+  return access.mode !== "owner" || access.allow.length > 0 || access.approvers.length > 0;
+}
+
+/** `access.sharedAgent` is a boolean, and only for a channel that answers as an existing agent. */
+function checkSharedAgentField(input: ChannelCreateBody["access"], answersAsAgent: boolean): void {
+  const value = input && typeof input === "object" ? input.sharedAgent : undefined;
+  if (value === undefined) return;
+  if (typeof value !== "boolean") throw new ApiError(400, "invalid_request", "access.sharedAgent must be a boolean");
+  if (!answersAsAgent) {
+    throw new ApiError(400, "invalid_request", "access.sharedAgent is for a channel that answers as an existing agent (agent)");
+  }
+}
+
 /**
- * Check `agent` for a channel and resolve it (an id or a key) to the tenant's agent. In this first version only an
- * owner-only channel may answer as an existing agent: anyone else writing to it would share that one agent's memory
- * and files. Both Durable Objects that keep the field are asked first, so one still on older code (up to a day after
- * a deploy) refuses instead of dropping `agent` and leaving a channel that makes its own agents from no definition.
+ * Who may write to a channel that answers as an existing agent. The owner alone (`access.mode` `owner`, no `allow` or
+ * `approvers`), or named senders: `allowlist` (or `owner` with `allow`), with optional `approvers`. Named senders
+ * share the agent's memory, files and tools, so the request that first shares it confirms with `access.sharedAgent:
+ * true`; later updates to the same agent need not repeat it. `anyone` and `workspace` stay refused: anyone who finds
+ * the bot (or anyone in the workspace) would share the agent.
+ */
+function checkAgentAccess(access: ChannelAccess, input: ChannelCreateBody["access"], alreadyShared: boolean): void {
+  if (access.mode === "anyone" || access.mode === "workspace") {
+    throw new ApiError(400, "agent_needs_owner_only", `A channel that answers as an existing agent can't be open to ${access.mode === "anyone" ? "anyone" : "a whole workspace"}: use access.mode "owner" (only you) or "allowlist" (named senders, with access.sharedAgent: true)`);
+  }
+  if (sharedBeyondOwner(access) && !alreadyShared && input?.sharedAgent !== true) {
+    throw new ApiError(400, "confirmation_required", "Everyone on access.allow and access.approvers would share this agent's memory, files and tools: send access.sharedAgent: true to confirm");
+  }
+}
+
+/**
+ * Check `agent` for a channel and resolve it (an id or a key) to the tenant's agent. Only an owner-only or allowlist
+ * channel may answer as an existing agent (`checkAgentAccess`). `sharedWith` is the agent this channel already shares
+ * with its named senders, if any: pointing it at another agent asks for the confirmation again. Both Durable Objects
+ * that keep the field are asked first, so one still on older code (up to a day after a deploy) refuses instead of
+ * dropping `agent` and leaving a channel that makes its own agents from no definition.
  */
 async function channelAgentFor(
   env: Env,
@@ -357,7 +393,8 @@ async function channelAgentFor(
   channelId: string,
   adapter: AdapterId,
   access: ChannelAccess,
-  input: Pick<ChannelCreateBody, "agent" | "definition" | "agentConfig">,
+  input: Pick<ChannelCreateBody, "agent" | "definition" | "agentConfig" | "access">,
+  sharedWith?: string,
 ): Promise<{ id: string; key: string }> {
   const { agent } = input;
   if (typeof agent !== "string" || !agent.trim() || agent.length > 200) {
@@ -369,9 +406,8 @@ async function channelAgentFor(
   if (adapter === "http") {
     throw new ApiError(400, "invalid_request", "An http channel's end users would all share one agent: agent is for telegram, slack and email channels");
   }
-  if (access.mode !== "owner" || access.allow.length || access.approvers.length) {
-    throw new ApiError(400, "agent_needs_owner_only", 'A channel that answers as an existing agent must be owner-only for now (access.mode "owner", no allow or approvers): anyone else writing to it would share the agent\'s memory and files');
-  }
+  // Refused up front, before any object is asked; the confirmation for a channel already shared waits for the agent's id.
+  checkAgentAccess(access, input.access, sharedWith !== undefined);
   const tenantStub = getTenantStub(env, tenantId);
   const unavailable = () => new ApiError(503, "channel_agents_unavailable", "Channels can't answer as an existing agent on this account yet. Try again later today.");
   await tenantStub.channelAgentsSupported().catch(error => {
@@ -382,6 +418,7 @@ async function channelAgentFor(
   });
   const entry = await tenantStub.resolveAgent(agent.trim());
   if (!entry) throw new ApiError(404, "agent_not_found", `No agent '${agent.trim()}' on this account`);
+  if (sharedWith !== undefined && sharedWith !== entry.id) checkAgentAccess(access, input.access, false);
   return { id: entry.id, key: entry.key };
 }
 
@@ -414,23 +451,24 @@ async function checkChannelAgentChange(
   runtime: ChannelRuntimeConfig,
   input: ChannelCreateBody,
 ): Promise<{ to: { id: string; key: string } | null } | null> {
+  checkSharedAgentField(input.access, input.agent === undefined ? Boolean(runtime.agent) : input.agent !== null);
   if (input.agent === undefined) {
     if (!runtime.agent) return null;
     if (input.definition != null || input.agentConfig != null) {
       throw new ApiError(400, "invalid_request", "This channel answers as an agent: send agent: null with the definition to answer with a definition again");
     }
     if (input.access !== undefined) {
+      // The same agent: sharing it again needs no new confirmation; opening it to more than named senders is refused.
       const access = normalizeAccess(runtime.adapter as AdapterId, input.access, runtime.access);
-      if (access.mode !== "owner" || access.allow.length || access.approvers.length) {
-        throw new ApiError(400, "agent_needs_owner_only", 'A channel that answers as an existing agent must stay owner-only (access.mode "owner", no allow or approvers). Send agent: null first');
-      }
+      checkAgentAccess(access, input.access, sharedBeyondOwner(runtime.access));
     }
     return null;
   }
   if (!runtime.adapter) throw new ApiError(400, "invalid_request", `agent is for adapter channels; this is a legacy ${runtime.kind} channel`);
   if (input.agent === null) return runtime.agent ? { to: null } : null;
   const access = normalizeAccess(runtime.adapter as AdapterId, input.access, runtime.access);
-  const next = await channelAgentFor(env, tenantId, runtime.id, runtime.adapter as AdapterId, access, input);
+  const sharedWith = runtime.agent && sharedBeyondOwner(runtime.access) ? runtime.agent : undefined;
+  const next = await channelAgentFor(env, tenantId, runtime.id, runtime.adapter as AdapterId, access, input, sharedWith);
   return next.id === runtime.agent ? null : { to: next };
 }
 
@@ -489,6 +527,7 @@ export async function createChannelRecord(
   const access = normalizeAccess(adapter, input.access);
   const limits = normalizeLimits(adapter, input.limits);
   const settings = normalizeSettings(adapter, env, input.settings);
+  checkSharedAgentField(input.access, input.agent != null);
   const channelId = mintChannelId(tenantId);
   const answeringAs = input.agent != null ? await channelAgentFor(env, tenantId, channelId, adapter, access, input) : null;
   // The agent learns its channel before anything else is set up (a webhook registered, an address taken): an agent

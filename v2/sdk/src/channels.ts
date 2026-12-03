@@ -17,6 +17,11 @@ export interface ChannelAccessInput {
   owner?: string | null;
   /** Required with `mode: "anyone"`. */
   confirm?: true;
+  /**
+   * With `agent`: confirms that the named senders (`allow`, `approvers`) share the existing agent's memory, files and
+   * tools. Required on the request that first lets them in. Not stored.
+   */
+  sharedAgent?: boolean;
 }
 
 export interface ChannelLimits {
@@ -33,8 +38,9 @@ export interface ChannelCreateInput {
   name?: string;
   definition?: string;
   /**
-   * An existing agent (id or key) every conversation goes to, instead of `definition`: owner-only channels, Telegram,
-   * Slack and email. `null` (update) goes back to a definition.
+   * An existing agent (id or key) every conversation goes to, instead of `definition`: Telegram, Slack and email,
+   * owner-only or allowlist access (named senders need `access.sharedAgent: true`). `null` (update) goes back to a
+   * definition.
    */
   agent?: string | null;
   agentConfig?: AgentConfig;
