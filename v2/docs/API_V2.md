@@ -92,13 +92,16 @@ Standard error envelope:
     still have write access when the change is applied. A key revoked before then receives `401 unauthorized`.
   - A lower needs confirmation if spend has reached the proposed cap or is less than one cent below it. It also
     needs confirmation if the trailing seven-day rate would reach the cap in less than a day and before the next
-    monthly reset at 00:00 UTC on the first. The projection uses unrounded days. `blocksInDays` is rounded to hundredths.
+    monthly reset at 00:00 UTC on the first. At the cap, new runs on included models stop. Agents on the account's
+    own model key keep running. `blocksNow` is true when spend has reached or exceeded the cap. The projection uses
+    unrounded days. `blocksInDays` is rounded to hundredths, or `null` if the cap will not be reached before reset.
     `409 confirmation_required` includes `effect` beside `error`. Its `message` describes the change and
     `monthlyCap: { fromUsd, toUsd, direction, roomUsd, monthSpendUsd, blocksNow, blocksInDays, trailingDailyUsd, resetsAt }`
     gives the spend room and next monthly reset (ISO UTC). Send the same cap with `confirm: true` to apply it against
-    current spend. Sending the current cap returns 200 without an audit entry.
-  - Whole-dollar caps above $10,000 return `400 cap_above_self_serve_max`. Managed accounts receive
-    `409 cap_managed_by_camelrun` before the issuer lookup. Contact support@camelai.com for either change.
+    current spend. Sending the current cap returns 200 without an audit entry only for a valid self-serve value.
+  - Whole-dollar caps above $10,000 return `400 cap_above_self_serve_max`, even when resending a support-set cap.
+    Managed accounts receive `409 cap_managed_by_camelrun` before the issuer lookup. Contact support@camelai.com
+    for either change.
   - For up to a day after deploy, an older account object omits `monthlyCapControl` on GET and PATCH returns
     `503 billing_settings_unavailable`. PATCH also returns this error when it cannot verify the key's issuer.
 - `GET /v2/usage?days=30` (scope `billing:read`): `{ days: [{ day, model, kind, cost, platformCost, responses, input,
