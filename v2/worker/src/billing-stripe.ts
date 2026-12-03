@@ -1,6 +1,39 @@
-import { authenticateRequest, assertTenantScope } from "./auth.ts";
-import { getTenantStub } from "./tenant-do.ts";
-import { ApiError, type Env } from "./types.ts";
+import { authenticateRequest, assertTenantScope, parseRequestCredentials } from "./auth.ts";
+import { billingError, readBillingControls, type BillingActor } from "./billing-controls.ts";
+import { isMissingRpcMethod } from "./tenant-rpc.ts";
+import { CONSOLE_ACCOUNTS_DO_NAME, getTenantStub } from "./tenant-do.ts";
+import { ApiError, type AuthContext, type Env } from "./types.ts";
+
+async function actorFor(env: Env, request: Request, auth: AuthContext): Promise<BillingActor> {
+  const credentials = await parseRequestCredentials(env, request);
+  if (credentials.kind !== "tenant" || auth.kind !== "tenant") throw billingError("console_required");
+  const { tenantId, tokenHash } = credentials;
+  let issuedByConsole: boolean;
+  try {
+    issuedByConsole = await getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).isConsoleSessionToken({ tenantId, tokenHash });
+  } catch {
+    throw billingError("billing_settings_unavailable");
+  }
+  if (issuedByConsole === true) return { kind: "console" };
+  if (issuedByConsole !== false) throw billingError("billing_settings_unavailable");
+  const keys = await getTenantStub(env, auth.tenantId).listApiKeys();
+  const key = keys.find(key => key.id === auth.keyId);
+  if (!key) throw new ApiError(401, "unauthorized", "Invalid API key");
+  return { kind: "api_key", keyPrefix: key.prefix };
+}
+
+export async function patchBilling(env: Env, request: Request) {
+  const auth = await authenticateRequest(env, request);
+  assertTenantScope(auth, "billing:write", { disallowOAuth: true });
+  const body = await request.json().catch(() => null);
+  await readBillingControls(env, auth.tenantId, false);
+  const actor = await actorFor(env, request, auth);
+  const result = await getTenantStub(env, auth.tenantId).applyBillingPatch(body, actor).catch(error => {
+    if (isMissingRpcMethod(error, "applyBillingPatch")) throw billingError("billing_settings_unavailable");
+    throw error;
+  });
+  return Response.json(result, { status: "effect" in result ? 409 : 200 });
+}
 
 const PURPOSE = "agent-runtime-credit";
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;

@@ -774,7 +774,8 @@ test("Hosted MCP and REST agree on billing and resolve the configured default fo
   const ctx = objectState(t).ctx as unknown as ExecutionContext;
   const rest = await app.fetch(new Request("https://test/v2/billing", { headers }), env, ctx);
   assert.equal(rest.status, 200);
-  const summary = await rest.json();
+  const { monthlyCapControl, ...summary } = await rest.json() as Record<string, unknown>;
+  assert.ok(monthlyCapControl);
   const callTool = async (name: string, args: Record<string, unknown>) => {
     const mcp = await app.fetch(new Request("https://test/v2/mcp", {
       method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
