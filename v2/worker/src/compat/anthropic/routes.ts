@@ -1559,7 +1559,7 @@ async function addFileResource(cma: Cma, doc: SessionDoc, input: ResourceInput):
   await cma.tenant.updateRepoCommit(repo.repoId, out.commit).catch(() => {});
   const resources = doc.resources ?? [];
   if (!resources.some((r) => r.resource.type === "file")) {
-    await v2(cma, "PUT", `/v2/agents/${encodeURIComponent(doc.camelKey)}`, { instructions: sessionInstructions(doc, mountNote(useCloudflareCamelfsBackend(cma.env))) });
+    await v2(cma, "PUT", `/v2/agents/${encodeURIComponent(doc.camelKey)}`, { instructions: sessionInstructions(doc, mountNote(useCloudflareCamelfsBackend(cma.env)), useCloudflareCamelfsBackend(cma.env)) });
   }
   const now = new Date().toISOString();
   const resource: Json = {
@@ -1582,11 +1582,11 @@ async function addFileResource(cma: Cma, doc: SessionDoc, input: ResourceInput):
  * Managed Agents paths are here: `filesNote` (`mountNote`) once the session has files, the memory stores' note when it
  * has stores.
  */
-function sessionInstructions(doc: SessionDoc, filesNote: string | null): string {
+function sessionInstructions(doc: SessionDoc, filesNote: string | null, linked: boolean): string {
   const system = ((doc.session.agent as Json).system as string | null) ?? "";
   const roster = doc.roster?.length ? rosterNote(doc.roster) : "";
   const stores = (doc.resources ?? []).filter((r) => r.resource.type === "memory_store").map((r) => r.resource);
-  return [system, roster, filesNote ?? "", stores.length > 0 ? memory.memoryNote(stores) : ""].filter(Boolean).join("\n\n");
+  return [system, roster, filesNote ?? "", stores.length > 0 ? memory.memoryNote(stores, linked) : ""].filter(Boolean).join("\n\n");
 }
 
 /**
@@ -2546,7 +2546,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       ...(roster ? { roster } : {}),
       ...(vaults ? { vaults } : {}),
     };
-    if (mounts.length > 0) config.instructions = sessionInstructions(doc, null);
+    if (mounts.length > 0) config.instructions = sessionInstructions(doc, null, workspace?.memoryDir === true);
     // `PUT /v2/agents/:key` without its HTTP pass: the same validation and authorization, with the session document
     // written in the transaction that indexes the agent, then the agent's own object configured.
     const camelAgentId = spare ?? freshAgentId;

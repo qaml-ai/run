@@ -604,6 +604,13 @@ export class CamelFsClient {
         "This camelfs backend cannot link /mnt/session (workspace.sessionDir); it needs the Cloudflare Containers backend",
       );
     }
+    if (req.access?.memoryDir && !this.nativeCloudflare) {
+      throw new ApiError(
+        501,
+        "workspace_memory_dir_unsupported",
+        "This camelfs backend cannot link /mnt/memory (workspace.memoryDir); it needs the Cloudflare Containers backend",
+      );
+    }
     if (this.nativeCloudflare) {
       return this.lineageStub(req.lineage).bootOrReuseVm({
         vcpus: 2,

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# End-to-end test of Claude Managed Agents' session directory (sessionDir: /mnt/session) in the real
+# End-to-end test of Claude Managed Agents' session directory (sessionDir: /mnt/session) and memory store
+# mounts (memoryDir: /mnt/memory) in the real
 # camelfs-cf-containerd image, run as production runs it: the daemon is the container's PID 1 with
 # --container-process-scope (the flags of the image's entrypoint), so it owns the container-global link.
 #
-# Two containers: a writable workspace, and a read-only one. scripts/session_dir_e2e.py drives each
+# Three containers: a writable workspace, a read-only one (both with memoryDir), and one without memoryDir. scripts/session_dir_e2e.py drives each
 # through the daemon API from inside the container, as the Worker does. The hardened daemon refuses
 # `docker exec` (no setns into its namespaces), so the script starts first in the background and the
 # shell then execs the daemon as PID 1; the script reports E2E_EXIT=<status> in the container log.
@@ -22,7 +23,7 @@ fi
 docker build -q -f Dockerfile.cf-container -t camelfs-cf:session-dir-e2e . >/dev/null
 TOKEN="e2e-$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 status=0
-for mode in writable readonly; do
+for mode in writable readonly plain; do
   name="camelfs-session-dir-e2e-$mode"
   docker rm -f "$name" >/dev/null 2>&1 || true
   docker run -d --name "$name" --privileged --device /dev/fuse \

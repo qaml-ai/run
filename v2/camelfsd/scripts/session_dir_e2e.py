@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""End-to-end check of the sessionDir mount (/mnt/session) inside the camelfs-cf-containerd image.
+"""End-to-end check of the sessionDir (/mnt/session) and memoryDir (/mnt/memory) mounts inside the
+camelfs-cf-containerd image.
 
 Run by session-dir-e2e.sh beside the real daemon, which is the privileged container's PID 1
 (--container-process-scope). It serves a fixture's blobs at http://camelfs.internal/objects, mounts a
@@ -11,6 +12,11 @@ workspace with sessionDir through the daemon API and runs commands in the tenant
             cannot replace the link, and a retried mount cannot drop sessionDir.
   readonly: the link exists and uploads read, but nothing (outputs included) can be written and
             there is no checkpoint.
+  memory (writable and readonly mount with memoryDir and a read_only store at mnt/memory/ref):
+            /mnt/memory is a link to the workspace's mnt/memory, both stores read through it, the
+            read_write store is writable through it (its write is in the checkpoint), the read_only
+            store is not ("Read-only file system"), and the tenant cannot replace or remove the link.
+  plain:    a sessionDir mount without memoryDir has no /mnt/memory.
 """
 import hashlib
 import http.server
@@ -98,6 +104,11 @@ def main():
         {"path": "mnt/session/uploads", "type": "dir", "mode": 0o755, "size": 0, "hash": ""},
         {"path": "mnt/session/uploads/orders.csv", "type": "file", "mode": 0o644, "size": len(upload), "hash": blob(upload)},
         {"path": "README.md", "type": "file", "mode": 0o644, "size": 4, "hash": blob(b"repo")},
+        {"path": "mnt/memory", "type": "dir", "mode": 0o755, "size": 0, "hash": ""},
+        {"path": "mnt/memory/notes", "type": "dir", "mode": 0o755, "size": 0, "hash": ""},
+        {"path": "mnt/memory/notes/prefs.md", "type": "file", "mode": 0o644, "size": 9, "hash": blob(b"Use tabs.")},
+        {"path": "mnt/memory/ref", "type": "dir", "mode": 0o755, "size": 0, "hash": ""},
+        {"path": "mnt/memory/ref/guide.md", "type": "file", "mode": 0o644, "size": 22, "hash": blob(b"Write short sentences.")},
     ]
     srv = socketserver.ThreadingTCPServer(("127.0.0.1", 80), BlobHandler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -109,7 +120,11 @@ def main():
             time.sleep(0.1)
 
     vm = "vm_sd_" + mode
-    access = {"sessionDir": True, **({"readOnly": True} if mode == "readonly" else {})}
+    access = {"sessionDir": True}
+    if mode == "readonly":
+        access.update(readOnly=True, memoryDir=True)
+    elif mode == "writable":
+        access.update(readOnlyPaths=["mnt/memory/ref"], memoryDir=True)
     code, out = call("/mount", {"vmId": vm, "tree": tree, **access})
     check(code == 200, f"[{mode}] mount {access}", f"{code} {out}")
     if code != 200:
@@ -117,6 +132,7 @@ def main():
     echoed = out.get("access", {})
     check(echoed.get("sessionDir") is True and echoed.get("sessionLink") is True, f"[{mode}] the mount echoes sessionDir and the link", echoed)
     check(bool(echoed.get("readOnly")) == (mode == "readonly"), f"[{mode}] the mount echoes the read-only policy", echoed)
+    check(bool(echoed.get("memoryDir")) == (mode != "plain"), f"[{mode}] the mount echoes memoryDir", echoed)
 
     works(vm, "tenant is uid 1000", "id -u", "1000")
     works(vm, "/mnt/session is a link into the workspace", "readlink /mnt/session", out["mountDir"] + "/mnt/session")
@@ -128,21 +144,41 @@ def main():
     fails(vm, "remove the link", "rm /mnt/session")
     fails(vm, "create a sibling under /mnt", "mkdir /mnt/other")
 
+    if mode == "plain":
+        fails(vm, "no /mnt/memory without memoryDir", "test -e /mnt/memory || test -L /mnt/memory")
+    else:
+        works(vm, "/mnt/memory is a link into the workspace", "readlink /mnt/memory", out["mountDir"] + "/mnt/memory")
+        works(vm, "a read_write store reads at its mount_path", "cat /mnt/memory/notes/prefs.md", "Use tabs.")
+        works(vm, "a read_only store reads at its mount_path", "cat /mnt/memory/ref/guide.md", "Write short sentences.")
+        fails(vm, "replace the /mnt/memory link", "ln -sfn /tmp /mnt/memory")
+        fails(vm, "remove the /mnt/memory link", "rm /mnt/memory")
+        fails(vm, "rename the /mnt/memory link", "mv /mnt/memory /mnt/memory.old")
+        works(vm, "the /mnt/memory link is unchanged", "readlink /mnt/memory", out["mountDir"] + "/mnt/memory")
+        ro = sh(vm, "printf pwned > /mnt/memory/ref/guide.md")
+        check(ro["exitCode"] != 0 and "Read-only file system" in ro.get("stderr", ""),
+              f"[{mode}] denied: write a read_only store through /mnt/memory (Read-only file system)", ro)
+        fails(vm, "add a file to a read_only store through /mnt/memory", "printf x > /mnt/memory/ref/new.md")
+        works(vm, "the read_only store is unchanged", "cat /workspace/mnt/memory/ref/guide.md", "Write short sentences.")
+
     if mode == "writable":
         works(vm, "outputs dir exists and is the tenant's", "stat -c '%U %F' /mnt/session/outputs/", "directory")
         works(vm, "write an output", "printf 'claude artifact fixture' > /mnt/session/outputs/parity-report.txt && wc -c < /mnt/session/outputs/parity-report.txt", "23")
         works(vm, "write an output in a subdirectory", "mkdir -p /mnt/session/outputs/tables && printf 'a,b' > /mnt/session/outputs/tables/t.csv && echo ok", "ok")
         works(vm, "the same bytes in the workspace", "cat mnt/session/outputs/parity-report.txt", "claude artifact fixture")
         works(vm, "write by absolute /workspace path", "mkdir -p /workspace/outputs && printf v1 > /workspace/outputs/parity.txt && cat outputs/parity.txt", "v1")
+        works(vm, "write a read_write store through /mnt/memory", "printf 'Likes short answers.' > /mnt/memory/notes/learned.md && cat /workspace/mnt/memory/notes/learned.md", "Likes short answers.")
         code, out = call("/collect_delta", {"vmId": vm, "twoPhase": True})
         paths = sorted(p["path"] for p in out.get("puts", []))
-        check(code == 200 and paths == ["mnt/session/outputs/parity-report.txt", "mnt/session/outputs/tables/t.csv", "outputs/parity.txt"],
+        check(code == 200 and paths == ["mnt/memory/notes/learned.md", "mnt/session/outputs/parity-report.txt", "mnt/session/outputs/tables/t.csv", "outputs/parity.txt"],
               "the checkpoint holds exactly the writes", f"{code} {paths} {out.get('deletes')}")
         code, out = call("/mount", {"vmId": vm, "tree": tree})
         check(code == 409, "a retried mount cannot drop sessionDir", f"{code} {out}")
+        code, out = call("/mount", {"vmId": vm, "tree": tree, "sessionDir": True, "readOnlyPaths": ["mnt/memory/ref"]})
+        check(code == 409, "a retried mount cannot drop memoryDir", f"{code} {out}")
         code, out = call("/mount", {"vmId": "vm_sd_other", "tree": tree, "sessionDir": True})
         check(code == 409, "a dedicated container takes no second VM (and no second link)", f"{code} {out}")
-    else:
+    elif mode == "readonly":
+        fails(vm, "write a read_write path through /mnt/memory in a read-only workspace", "printf x > /mnt/memory/notes/x.md")
         fails(vm, "write an output in a read-only workspace", "printf x > /mnt/session/outputs/r.txt")
         fails(vm, "write by absolute /workspace path in a read-only workspace", "printf x > /workspace/new.txt")
         fails(vm, "make the outputs dir in a read-only workspace", "mkdir -p /mnt/session/outputs")

@@ -466,7 +466,7 @@ export interface AgentUpsertInput {
   browser?: BrowserConfig | null;
   /** `{ provider?, fallback? }` for web_search; `null` clears it. */
   search?: SearchConfig | null;
-  /** `{ readOnly?: boolean, readOnlyPaths?: string[], sessionDir?: boolean }`; `null` makes the workspace writable again. */
+  /** `{ readOnly?: boolean, readOnlyPaths?: string[], sessionDir?: boolean, memoryDir?: boolean }`; `null` makes the workspace writable again. */
   workspace?: WorkspaceAccess | null;
   /** `{ packages?, setup?, env?, files? }`; `null` returns to the bare image. */
   sandbox?: SandboxEnvironment | null;

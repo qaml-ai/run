@@ -373,6 +373,8 @@ type vmSession struct {
 	// sessionDir and sessionLink: what the mount made for SessionDir (see session_dir.go).
 	sessionDir  bool
 	sessionLink bool
+	// memoryDir: the mount linked /mnt/memory to the workspace's mnt/memory (see memory_dir.go).
+	memoryDir bool
 	// blobs holds the large files of collected chunks until the Worker read them (delta_blobs.go).
 	blobs *deltaBlobStore
 }
@@ -387,9 +389,11 @@ type daemonServer struct {
 	mounting              map[string]struct{}
 	httpCli               *http.Client
 	env                   envBuilder
-	// sessionLinkPath is where a sessionDir mount links the workspace's mnt/session, and workspaceLinkPath where a
-	// dedicated container links the workspace root. main sets them; empty (tests) never links.
+	// sessionLinkPath is where a sessionDir mount links the workspace's mnt/session, memoryLinkPath where a memoryDir
+	// mount links its mnt/memory, and workspaceLinkPath where a dedicated container links the workspace root. main
+	// sets them; empty (tests) never links.
 	sessionLinkPath   string
+	memoryLinkPath    string
 	workspaceLinkPath string
 }
 
@@ -495,6 +499,9 @@ type mountRequest struct {
 	ReadOnlyPaths []string `json:"readOnlyPaths"`
 	// SessionDir: /mnt/session is the workspace's mnt/session/ (Claude Managed Agents' uploads and outputs paths).
 	SessionDir bool `json:"sessionDir"`
+	// MemoryDir: /mnt/memory is the workspace's mnt/memory/ (Claude Managed Agents' memory store mounts). Only a
+	// dedicated container can make the link; anywhere else the mount is refused, never mounted without it.
+	MemoryDir bool `json:"memoryDir"`
 }
 
 func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
@@ -529,12 +536,19 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 	occupied := len(d.sessions) != 0
 	if existing != nil {
 		d.mu.Unlock()
-		if !existing.fuse.Access().Equal(access) || existing.sessionDir != req.SessionDir {
+		if !existing.fuse.Access().Equal(access) || existing.sessionDir != req.SessionDir || existing.memoryDir != req.MemoryDir {
 			// A retry must not change what the session may write; the Worker boots a new VM instead.
 			writeErr(w, http.StatusConflict, "access_mismatch", "vm session is mounted with another read-only policy")
 			return
 		}
 		writeMountResponse(w, existing)
+		return
+	}
+	if req.MemoryDir && (!d.containerProcessScope || d.memoryLinkPath == "") {
+		// The link is container-global: a shared daemon (local development) cannot give one VM /mnt/memory. Refuse
+		// rather than mount without it, so the memory stores' mount_path is never silently missing.
+		d.mu.Unlock()
+		writeErr(w, http.StatusConflict, "memory_dir_unsupported", "memoryDir needs a dedicated container (--container-process-scope) to link "+memoryLinkPath)
 		return
 	}
 	if d.containerProcessScope && occupied {
@@ -625,6 +639,15 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 		}
 		sess.sessionDir, sess.sessionLink = true, link
 	}
+	if req.MemoryDir {
+		if err := prepareMemoryDir(mountDir, d.memoryLinkPath, tenantFileOwner(), !access.DeniesWrite(memoryWorkspaceDir)); err != nil {
+			_ = mnt.Close()
+			_ = os.RemoveAll(baseDir)
+			writeErr(w, http.StatusInternalServerError, "memory_dir_failed", err.Error())
+			return
+		}
+		sess.memoryDir = true
+	}
 	d.mu.Lock()
 	delete(d.mounting, req.VMID)
 	d.sessions[req.VMID] = sess
@@ -648,7 +671,7 @@ func writeMountResponse(w http.ResponseWriter, sess *vmSession) {
 		"vmId":     sess.vmID,
 		"mountDir": sess.mountDir,
 		"fsMode":   sess.fuse.ModeName(),
-		"access":   mountedAccess{WorkspaceAccess: sess.fuse.Access(), SessionDir: sess.sessionDir, SessionLink: sess.sessionLink},
+		"access":   mountedAccess{WorkspaceAccess: sess.fuse.Access(), SessionDir: sess.sessionDir, SessionLink: sess.sessionLink, MemoryDir: sess.memoryDir},
 		"envKey":   mountedEnvKey(),
 		"stats":    sess.fuse.Server.Stats(),
 	})
@@ -1117,7 +1140,7 @@ func main() {
 	}
 	srv := newDaemonServer(rootDir)
 	srv.containerProcessScope = useContainerProcessScope
-	srv.sessionLinkPath, srv.workspaceLinkPath = sessionLinkPath, workspaceLinkPath
+	srv.sessionLinkPath, srv.memoryLinkPath, srv.workspaceLinkPath = sessionLinkPath, memoryLinkPath, workspaceLinkPath
 	if err := os.MkdirAll(rootDir, 0o711); err != nil {
 		log.Fatalf("mkdir data-dir: %v", err)
 	}

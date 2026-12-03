@@ -11,6 +11,7 @@ import {
   normalizeWorkspaceAccess,
   workspaceAccessKey,
 } from "../worker/src/lib/workspace-access.ts";
+import { assertSandboxPolicyConfirmed, requiredSandboxPolicyVersion, sandboxPolicyKeys } from "../worker/src/lib/sandbox-policy.ts";
 import { environmentWorkspace, sessionWorkspace } from "../worker/src/compat/anthropic/workspace.ts";
 import { exactWorkspacePath } from "../worker/src/camelfs/objects.ts";
 
@@ -76,6 +77,53 @@ describe("read-only workspace policy (unit)", () => {
     assert.equal(workspaceAccessKey({ sessionDir: true }), "sd;");
     assert.notEqual(workspaceAccessKey({ sessionDir: true }), workspaceAccessKey({}));
     assert.notEqual(workspaceAccessKey({ readOnly: true, sessionDir: true }), workspaceAccessKey({ readOnly: true }));
+  });
+
+  it("carries memoryDir in the policy and its key, apart from sessionDir and any restriction", () => {
+    assert.deepEqual(normalizeWorkspaceAccess({ memoryDir: true }), { memoryDir: true });
+    assert.deepEqual(normalizeWorkspaceAccess({ memoryDir: false }), {});
+    assert.deepEqual(
+      normalizeWorkspaceAccess({ readOnlyPaths: ["/workspace/mnt/memory/ref"], sessionDir: true, memoryDir: true }),
+      { readOnlyPaths: ["mnt/memory/ref"], sessionDir: true, memoryDir: true },
+    );
+    assert.throws(() => normalizeWorkspaceAccess({ memoryDir: "yes" }), (e: { status?: number }) => e.status === 400);
+    assert.equal(isRestricted({ memoryDir: true }), false);
+    assert.equal(hasWorkspacePolicy({ memoryDir: true }), true);
+    for (const a of [
+      { memoryDir: true },
+      { sessionDir: true, memoryDir: true },
+      { readOnly: true, sessionDir: true, memoryDir: true },
+      { readOnlyPaths: ["mnt/memory/ref"], sessionDir: true, memoryDir: true },
+      { readOnlyPaths: ["mnt/memory/ref"], memoryDir: true },
+    ]) {
+      assert.deepEqual(accessFromKey(workspaceAccessKey(a)), a);
+    }
+    assert.equal(workspaceAccessKey({ sessionDir: true, memoryDir: true }), "sd;md;");
+    // A VM booted without the link is never reused for a session that needs it, nor the other way round.
+    assert.notEqual(workspaceAccessKey({ sessionDir: true, memoryDir: true }), workspaceAccessKey({ sessionDir: true }));
+    assert.notEqual(
+      workspaceAccessKey({ readOnlyPaths: ["mnt/memory/ref"], sessionDir: true, memoryDir: true }),
+      workspaceAccessKey({ readOnlyPaths: ["mnt/memory/ref"], sessionDir: true }),
+    );
+    // The memory directory needs sandbox policy 5 (an agent object on older code is refused).
+    assert.equal(requiredSandboxPolicyVersion({ sessionDir: true, memoryDir: true }), 5);
+    assert.equal(requiredSandboxPolicyVersion({ readOnlyPaths: ["mnt/memory/ref"], sessionDir: true, memoryDir: true }), 5);
+  });
+
+  it("a daemon that does not echo memoryDir (protocol 6) is refused with sandbox_policy_unconfirmed", () => {
+    const want = { readOnlyPaths: ["mnt/memory/ref"], sessionDir: true, memoryDir: true };
+    const expected = sandboxPolicyKeys(null, want);
+    // What a protocol-6 daemon echoes for that mount: the restriction and sessionDir, no memoryDir.
+    const old = { readOnlyPaths: ["mnt/memory/ref"], sessionDir: true, sessionLink: true };
+    assert.throws(
+      () => assertSandboxPolicyConfirmed("the workspace container", expected, { networkKey: "", accessKey: workspaceAccessKey(normalizeWorkspaceAccess(old)) }),
+      (e: { status?: number; code?: string }) => e.status === 503 && e.code === "sandbox_policy_unconfirmed",
+    );
+    assert.doesNotThrow(() =>
+      assertSandboxPolicyConfirmed("the workspace container", expected, {
+        networkKey: "",
+        accessKey: workspaceAccessKey(normalizeWorkspaceAccess({ ...old, memoryDir: true })),
+      }));
   });
 });
 

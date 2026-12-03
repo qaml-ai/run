@@ -530,12 +530,21 @@ Anthropic they attach at creation only. The session's resource is Managed Agents
 
 - **Where it is.** `mount_path` is Managed Agents' path, `/mnt/memory/<slug>`, the slug being the store's name
   lowercased with each run of characters other than ASCII letters and digits one hyphen ("Team Notes" is
-  `team-notes`). camelRun's sandbox is `/workspace`, so the store is at the same path below it:
-  `/workspace/mnt/memory/<slug>/`, as file resources are at `/workspace/mnt/session/uploads/`. The agent's
-  instructions get a section naming each store, its path here, access, description and instructions.
+  `team-notes`). The store is at that path in the sandbox, as at Anthropic, for `bash` and for the file tools alike:
+  a session with memory stores gets the agent's `workspace.memoryDir`, and its sandbox links `/mnt/memory` to the
+  workspace's `mnt/memory/`, where the store's files are copied. The same files are at
+  `/workspace/mnt/memory/<slug>/`. The link is root-owned in a root-owned `/mnt`, so the agent cannot replace,
+  remove or redirect it. A session without memory stores has no `/mnt/memory`. The daemon must confirm the link
+  before anything runs: a container on a daemon from before it (protocol 6) is replaced, and a mount that does not
+  echo `memoryDir` is refused with `503 sandbox_policy_unconfirmed`, never run with the store only below
+  `/workspace`. An agent object on code from before it is refused the same way when the session is created (sandbox
+  policy 5). The agent's instructions get a section naming each store, its `mount_path`, access, description and
+  instructions. On a camelfs backend other than Cloudflare Containers (an external `CAMELFS_URL`, which cannot link
+  `/mnt/session` either) there is no link: the stores are only below `/workspace`, and the instructions say so.
 - **Read-only is enforced.** A `read_only` store's directory is a read-only path of the session's workspace
   (`workspace.readOnlyPaths`, `lib/workspace-access.ts`): the sandbox mounts it read-only, so nothing the agent runs,
-  `bash` included, can change it, the file tools answer `workspace_read_only`, and the lineage refuses any write the
+  `bash` included, can change it by either path (`/mnt/memory/<slug>/…` is a link into the same read-only mount, and
+  a write there fails with `Read-only file system`), the file tools answer `workspace_read_only`, and the lineage refuses any write the
   session's agent makes there by any path (its holder policy), VM or no VM. The facade writes the store's content
   into a read-only mount with no holder, which the lineage allows only while no workspace VM holds the branch: a
   `read_only` store's later changes reach a session whose VM is running after the VM stops. The session's agent must echo that
