@@ -4,7 +4,17 @@ import { EXEC_OUTPUT_LIMITS, readResponseTextBounded, ResponseTooLargeError } fr
 import { decodeVmLineage, getObject } from "./objects.ts";
 import { hostMatches, sandboxEgress, sandboxEgressKey, sandboxNetworkKey, type NetworkPolicy, type SandboxEgress } from "../lib/network-policy.ts";
 import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
-import { DEBIAN_MIRROR_HOSTS, DEBIAN_SNAPSHOT_HOST, ENV_HOLDER_PROTOCOL, installsPackages, systemPackages, type SandboxEnvironment, type SandboxEnvStatus } from "../lib/sandbox-env.ts";
+import {
+  egressSubstitutionFailed,
+  normalizeEgressSecrets,
+  substituteEgressSecrets,
+  egressKeyWithSecrets,
+  vmEgressKey,
+  type EgressSecretsProps,
+} from "../lib/egress-secrets.ts";
+import { resolveEgressCredentials } from "../compat/vaults.ts";
+import { getTenantStub } from "../tenant-do.ts";
+import { DEBIAN_MIRROR_HOSTS, DEBIAN_SNAPSHOT_HOST, ENV_HOLDER_PROTOCOL, installsPackages, systemPackages, type SandboxEnvBuildPhase, type SandboxEnvironment, type SandboxEnvStatus } from "../lib/sandbox-env.ts";
 import { deploymentVmSize, isVmSize, VM_SIZES, vmSizeKey, vmSizesSupported, vmStartInstance, type VmSize } from "../lib/vm-size.ts";
 
 declare global {
@@ -21,8 +31,10 @@ const NETWORK_KEY = "egress-allowed-hosts-v1";
  * before denylists, which reads only NETWORK_KEY, starts the container with no host allowed: closed, never open.
  */
 const BLOCKED_KEY = "egress-blocked-hosts-v1";
-/** The egress the running container was started with ("" unrestricted, `limited:<hosts>`). */
+/** The egress the running container was started with ("" unrestricted, `limited:<hosts>`, `blocked:<hosts>`, `|secrets:…` with vault variables). */
 const STARTED_EGRESS_KEY = "egress-started-v1";
+/** The VM's vault environment variables ({ tenantId, bindings }, no secret), fixed by `initializeLineage`; absent: none. */
+const EGRESS_SECRETS_KEY = "egress-secrets-v1";
 /** The environment a VM's container boots from ({ envKey, snapshotId }), fixed by `initializeLineage`; absent: bare image. */
 const ENV_BIND_KEY = "env-bound-v1";
 /** The instance type a VM's container starts at (lib/vm-size.ts), fixed by `initializeLineage`; absent: CAMELFS_CONTAINER_INSTANCE. */
@@ -54,6 +66,10 @@ const ENV_TENANT_STAGE_MIN_MS = 6 * 60_000;
 const ENV_BUILD_STALE_MS = 16 * 60_000;
 /** A failed build is retried on request (saving the agent) at most this often: sessions on a broken one must not rebuild it each time. */
 const ENV_RETRY_MIN_MS = 10 * 60_000;
+/** How often the build asks the daemon whether the install ended (a request to its own container, a few ms). */
+const ENV_STATUS_POLL_MS = 500;
+/** The longest one `environmentAwait` call holds; the caller asks again until its own deadline. */
+const ENV_AWAIT_MAX_MS = 60_000;
 /**
  * How long a starting container may take to run the readiness probe and answer `/healthz`, from the image or from an
  * environment's snapshot. On the pilot some starts took the platform 13-51 s (an environment snapshot on a host that
@@ -81,6 +97,8 @@ interface EnvHolderRow {
   updatedAt: number;
   buildStartedAt?: number;
   buildMs?: number;
+  /** Where each stage's time went (SandboxEnvStatus.buildPhases). */
+  buildPhases?: SandboxEnvBuildPhase[];
 }
 
 /** The holder of (tenant, environment): a CamelfsContainerDO that builds the snapshot in its own container. */
@@ -94,7 +112,7 @@ const BLOB_HEADERS = { "Cache-Control": "private, no-store" };
  * mounts (memoryDir: /mnt/memory); 8: system packages (`system`, `stage`, `systemInstalled` in /env/install, `code` in
  * /env/status). The Worker replaces a container on another daemon.
  */
-const DAEMON_PROTOCOL = 8;
+export const DAEMON_PROTOCOL = 8;
 
 /** Only the platform's outbound binding supplies props; HTTP callers cannot select a DO. */
 export class CamelfsBlobGateway extends WorkerEntrypoint<Env, { containerId: string }> {
@@ -118,8 +136,11 @@ function egressBlocked(host: string, why: string): Response {
   });
 }
 
-/** Props of CamelfsEgressGateway: the allowlist, or (`blockedHosts` nonempty) a denylist with `allowedHosts` empty. */
-type EgressProps = { allowedHosts: string[]; blockedHosts?: string[] };
+/**
+ * Props of CamelfsEgressGateway: the allowlist, or (`blockedHosts` nonempty) a denylist with `allowedHosts` empty, or
+ * `allowedHosts: null` for an unrestricted VM routed here for its vault variables; `secrets` are those variables.
+ */
+type EgressProps = { allowedHosts: string[] | null; blockedHosts?: string[]; secrets?: EgressSecretsProps };
 
 /**
  * Why the gateway refuses `host` under a denylist (null: forward it). An exact, case-insensitive match, as OpenAI's
@@ -147,16 +168,42 @@ export class CamelfsEgressGateway extends WorkerEntrypoint<Env, EgressProps> {
     }
     const host = url.hostname.toLowerCase();
     if (url.protocol !== "http:" && url.protocol !== "https:") return egressBlocked(host, "only HTTP and HTTPS can leave the sandbox");
-    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.startsWith("[")) return egressBlocked(host, "IP addresses are not allowed hosts");
-    if (url.username || url.password) return egressBlocked(host, "URLs with credentials are not allowed");
-    const blocked = this.ctx.props.blockedHosts;
-    if (blocked && blocked.length > 0) {
-      const why = deniedByBlocklist(host, blocked);
-      if (why) return egressBlocked(host, why);
-    } else if (!hostMatches(host, this.ctx.props.allowedHosts ?? [])) {
-      return egressBlocked(host, "host is not in this environment's allowed hosts");
+    // null: an unrestricted VM routed here only for its vault variables (`egressWithSecrets`); any host is reachable.
+    const allowedHosts = this.ctx.props.allowedHosts === undefined ? [] : this.ctx.props.allowedHosts;
+    if (allowedHosts !== null) {
+      if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.startsWith("[")) return egressBlocked(host, "IP addresses are not allowed hosts");
+      if (url.username || url.password) return egressBlocked(host, "URLs with credentials are not allowed");
+      const blocked = this.ctx.props.blockedHosts;
+      if (blocked && blocked.length > 0) {
+        // A blocked host stays blocked whatever a vault credential allows: this runs before any substitution.
+        const why = deniedByBlocklist(host, blocked);
+        if (why) return egressBlocked(host, why);
+      } else if (!hostMatches(host, allowedHosts)) {
+        return egressBlocked(host, "host is not in this environment's allowed hosts");
+      }
     }
-    return fetch(new Request(request, { redirect: "manual" }));
+    const secrets = this.ctx.props.secrets;
+    if (!secrets?.bindings.length) return fetch(new Request(request, { redirect: "manual" }));
+    return this.egressWithSecrets(request, secrets);
+  }
+
+  /**
+   * A request of a VM with vault environment variables (`lib/egress-secrets.ts`): each placeholder is replaced by its
+   * credential's secret, read from the tenant's vault now, only where the credential allows (host, headers or body).
+   * When a placeholder must be replaced and cannot be, the request is not sent: the sandbox gets a 502.
+   */
+  private async egressWithSecrets(request: Request, secrets: EgressSecretsProps): Promise<Response> {
+    const tenant = getTenantStub(this.env, secrets.tenantId);
+    const out = await substituteEgressSecrets(request, secrets.bindings, (bindings) =>
+      resolveEgressCredentials(this.env, tenant, secrets.tenantId, bindings));
+    if (out instanceof Response) return out;
+    try {
+      return await fetch(out, { redirect: "manual" });
+    } catch (err) {
+      // A streamed body stops at a placeholder whose credential is gone (EgressSubstitutionError): not sent whole.
+      if (err instanceof Error && err.name === "EgressSubstitutionError") return egressSubstitutionFailed(err.message);
+      throw err;
+    }
   }
 }
 
@@ -247,6 +294,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     network?: NetworkPolicy | null,
     environment?: VmEnvironment | null,
     size?: VmSize | null,
+    secrets?: EgressSecretsProps | null,
   ): Promise<{ egressKey: string; envKey: string; sizeKey: string }> {
     const ns = this.env.CAMELFS_CONTAINER_DO;
     const lineage = decodeVmLineage(vmId);
@@ -263,6 +311,9 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     if (size && size !== deploymentVmSize(this.env) && !vmSizesSupported(this.env)) {
       throw new ApiError(501, "instance_type_unsupported", "This camelfs deployment cannot start a VM at a chosen instance type (CAMELFS_VM_SIZES is not on)");
     }
+    const bindings = normalizeEgressSecrets(secrets?.bindings);
+    if (bindings && !secrets?.tenantId) throw new ApiError(400, "invalid_vm", "Vault variables need the VM's tenant");
+    const secretsBound: EgressSecretsProps | null = bindings ? { tenantId: secrets!.tenantId, bindings } : null;
     const boundEnv = await this.ctx.storage.get<VmEnvironment>(ENV_BIND_KEY);
     if (bound && (boundEnv?.envKey ?? "") !== (environment?.envKey ?? "")) {
       throw new ApiError(409, "vm_environment_changed", "A VM's environment cannot change; boot a new VM");
@@ -272,8 +323,11 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     }
     const previous = await this.ctx.storage.get<string>("blob-lineage-v1");
     if (previous && previous !== lineage) throw new Error("Container lineage cannot change");
-    if (bound && sandboxEgressKey(await this.egress()) !== sandboxEgressKey(egress)) {
-      throw new ApiError(409, "vm_network_changed", "A VM's network policy cannot change; boot a new VM");
+    if (bound && egressKeyWithSecrets(sandboxEgressKey(await this.egress()), (await this.egressSecrets())?.bindings) !== egressKeyWithSecrets(sandboxEgressKey(egress), secretsBound?.bindings)) {
+      throw new ApiError(409, "vm_network_changed", "A VM's network policy and vault variables cannot change; boot a new VM");
+    }
+    if (bound && secretsBound && (await this.egressSecrets())?.tenantId !== secretsBound.tenantId) {
+      throw new ApiError(409, "vm_network_changed", "A VM's vault variables belong to its tenant");
     }
     if (!previous) await this.ctx.storage.put("blob-lineage-v1", lineage);
     if (!bound) {
@@ -283,12 +337,17 @@ export class CamelfsContainerDO extends DurableObject<Env> {
         ...(egress?.blockedHosts?.length ? { [BLOCKED_KEY]: egress.blockedHosts } : {}),
         ...(environment ? { [ENV_BIND_KEY]: environment } : {}),
         ...(size ? { [SIZE_BIND_KEY]: size } : {}),
+        ...(secretsBound ? { [EGRESS_SECRETS_KEY]: secretsBound } : {}),
       });
     }
     // The egress, environment and size this container will start with, echoed so the caller can confirm them
     // (lib/sandbox-policy.ts). A caller that names no size confirms only what it names.
     const env = await this.ctx.storage.get<VmEnvironment>(ENV_BIND_KEY);
-    return { egressKey: sandboxEgressKey(await this.egress()), envKey: env?.envKey ?? "", sizeKey: vmSizeKey(await this.boundSize()) };
+    return {
+      egressKey: egressKeyWithSecrets(sandboxEgressKey(await this.egress()), (await this.egressSecrets())?.bindings),
+      envKey: env?.envKey ?? "",
+      sizeKey: vmSizeKey(await this.boundSize()),
+    };
   }
 
   /**
@@ -298,7 +357,13 @@ export class CamelfsContainerDO extends DurableObject<Env> {
    * starts, so a limited VM's container never runs with open egress. Under the local daemon override (tests) it only
    * binds. A failed start destroys the container (`startContainer`).
    */
-  async prestart(vmId: string, network?: NetworkPolicy | null, environment?: VmEnvironment | null, size?: VmSize | null): Promise<{
+  async prestart(
+    vmId: string,
+    network?: NetworkPolicy | null,
+    environment?: VmEnvironment | null,
+    size?: VmSize | null,
+    secrets?: EgressSecretsProps | null,
+  ): Promise<{
     egressKey: string;
     envKey: string;
     sizeKey: string;
@@ -310,7 +375,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     initMs: number;
   }> {
     const enteredAt = Date.now();
-    const { egressKey, envKey, sizeKey } = await this.initializeLineage(vmId, network, environment, size);
+    const { egressKey, envKey, sizeKey } = await this.initializeLineage(vmId, network, environment, size, secrets);
     const initMs = Date.now() - enteredAt;
     if (this.env.CAMELFS_CONTAINER_URL) return { egressKey, envKey, sizeKey, coldStarted: false, bootMs: 0, execReadyMs: 0, enteredAt, initMs };
     await this.armOrphanAlarm();
@@ -340,6 +405,11 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     else await this.ctx.storage.delete(BLOCKED_KEY);
   }
 
+  /** The VM's vault environment variables, or null for none. */
+  private async egressSecrets(): Promise<EgressSecretsProps | null> {
+    return (await this.ctx.storage.get<EgressSecretsProps>(EGRESS_SECRETS_KEY)) ?? null;
+  }
+
   /**
    * Limited egress: the container's internet is off and every HTTP (port 80) and HTTPS (port 443) request goes to
    * CamelfsEgressGateway. Registered after the blob host so `camelfs.internal` keeps its own handler. HTTPS
@@ -347,11 +417,19 @@ export class CamelfsContainerDO extends DurableObject<Env> {
    */
   protected async interceptEgress(
     container: Pick<Container, "interceptAllOutboundHttp" | "interceptOutboundHttps">,
-    egress: SandboxEgress,
+    egress: SandboxEgress | null,
+    secrets: EgressSecretsProps | null = null,
   ): Promise<void> {
-    const props: EgressProps = { allowedHosts: egress.allowedHosts, ...(egress.blockedHosts?.length ? { blockedHosts: egress.blockedHosts } : {}) };
+    // egress null: an unrestricted VM routed through the gateway only for its vault variables.
+    const props: EgressProps = {
+      allowedHosts: egress ? egress.allowedHosts : null,
+      ...(egress?.blockedHosts?.length ? { blockedHosts: egress.blockedHosts } : {}),
+      ...(secrets ? { secrets } : {}),
+    };
     const gateway = this.ctx.exports.CamelfsEgressGateway({ props });
-    await container.interceptAllOutboundHttp(gateway);
+    // Unrestricted with vault variables: only HTTPS goes through the gateway (secrets are never put in plain HTTP);
+    // everything else leaves as before.
+    if (egress) await container.interceptAllOutboundHttp(gateway);
     await container.interceptOutboundHttps("*", gateway);
   }
 
@@ -413,7 +491,10 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     // A container started by older code (no token, or another daemon protocol) is replaced.
     if (container.running && (!controlToken || protocol !== DAEMON_PROTOCOL)) await container.destroy();
     const egress = await this.egress();
-    const egressKey = sandboxEgressKey(egress);
+    const secrets = await this.egressSecrets();
+    const egressKey = egressKeyWithSecrets(sandboxEgressKey(egress), secrets?.bindings);
+    // Limited egress or vault variables: HTTPS is intercepted, so the container must trust the platform's CA.
+    const intercepted = egress !== null || secrets !== null;
     // A container started under other egress settings (enableInternet is fixed at start) is replaced.
     if (container.running && (await this.ctx.storage.get<string>(STARTED_EGRESS_KEY) ?? "") !== egressKey) {
       await container.destroy();
@@ -422,7 +503,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     // Only the platform supplies this DO's identity; VM requests cannot change it.
     if (!container.running || !this.blobInterceptorRegistered) {
       await this.interceptBlobRequests(container);
-      if (egress) await this.interceptEgress(container, egress);
+      if (intercepted) await this.interceptEgress(container, egress, secrets);
       this.blobInterceptorRegistered = true;
     }
     if (!container.running) {
@@ -457,7 +538,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       try {
         // Limited egress: the readiness probe is the CA install itself, so the container is trusted before the daemon
         // counts as ready and the boot pays one exec round trip, not two.
-        const execReadyMs = await this.waitForDaemon(container, t0, controlToken, egress ? EGRESS_CA_PROBE : null);
+        const execReadyMs = await this.waitForDaemon(container, t0, controlToken, intercepted ? EGRESS_CA_PROBE : null);
         await this.ctx.storage.put("daemon-protocol", DAEMON_PROTOCOL);
         const bootMs = Date.now() - t0;
         // Cold-start latency (container.start to an authenticated daemon /healthz): the largest part of a first bash
@@ -637,6 +718,8 @@ export class CamelfsContainerDO extends DurableObject<Env> {
   // ---- Environments: one holder per (account, environment) builds and keeps its snapshot ----
 
   private envBuilding = false;
+  /** Callers of `environmentAwait` waiting in this instance for the pending build to end (woken by `buildEnvironment`). */
+  private envWaiters = new Set<() => void>();
 
   private assertHolder(tenantId: string, envKey: string): void {
     const ns = this.env.CAMELFS_CONTAINER_DO;
@@ -657,6 +740,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       ...(row.error ? { error: row.error } : {}),
       ...(row.state === "ready" && row.snapshot ? { snapshotBytes: row.snapshot.size, snapshotId: row.snapshot.id } : {}),
       ...(row.buildMs !== undefined ? { buildMs: row.buildMs } : {}),
+      ...(row.buildPhases?.length ? { buildPhases: row.buildPhases } : {}),
       ...(row.systemPackages?.length ? { systemPackages: row.systemPackages } : {}),
       envProtocol: ENV_HOLDER_PROTOCOL,
     };
@@ -699,6 +783,36 @@ export class CamelfsContainerDO extends DurableObject<Env> {
       console.log(JSON.stringify({ event: "camelfs_env_build_queued", envKey: input.envKey, scope }));
     }
     return CamelfsContainerDO.envStatus(row);
+  }
+
+  /**
+   * `environmentEnsure`, then, while the build is pending, waits here until it ends (ready, failed or on to its next
+   * stage) or `waitMs` (at most ENV_AWAIT_MAX_MS) passes, and answers the state then. A command waiting for its
+   * environment boots its VM as soon as the snapshot is ready instead of on its next poll.
+   */
+  async environmentAwait(
+    input: Parameters<CamelfsContainerDO["environmentEnsure"]>[0],
+    waitMs: number,
+  ): Promise<SandboxEnvStatus & { snapshotId?: string }> {
+    const deadline = Date.now() + Math.min(Math.max(waitMs, 0), ENV_AWAIT_MAX_MS);
+    for (;;) {
+      const status = await this.environmentEnsure(input);
+      const left = deadline - Date.now();
+      if (status.state !== "pending" || left <= 0) return status;
+      await new Promise<void>((resolve) => {
+        const wake = () => {
+          clearTimeout(timer);
+          this.envWaiters.delete(wake);
+          resolve();
+        };
+        const timer = setTimeout(wake, left);
+        this.envWaiters.add(wake);
+      });
+    }
+  }
+
+  protected wakeEnvWaiters(): void {
+    for (const wake of [...this.envWaiters]) wake();
   }
 
   async environmentStatus(tenantId: string, envKey: string): Promise<(SandboxEnvStatus & { snapshotId?: string }) | null> {
@@ -761,16 +875,22 @@ export class CamelfsContainerDO extends DurableObject<Env> {
   private async buildEnvironment(row: EnvHolderRow, deadlineAt: number): Promise<boolean> {
     const t0 = Date.now();
     await this.ctx.storage.put(ENV_HOLDER_KEY, { ...row, buildStartedAt: t0 } satisfies EnvHolderRow);
+    // This stage's timeline, recorded with the row when the stage ends (ready, failed, or on to the tenant stage).
+    const phase: SandboxEnvBuildPhase = { stage: "single", queueMs: Math.max(0, t0 - (row.buildStartedAt ?? row.updatedAt)) };
     const finish = async (update: Partial<EnvHolderRow>) => {
       const current = await this.ctx.storage.get<EnvHolderRow>(ENV_HOLDER_KEY);
       // A newer build (another image) replaced this one meanwhile: keep its row.
       if (!current || current.scope !== row.scope || current.envKey !== row.envKey) return false;
+      const ended = update.state !== undefined || update.systemBase !== undefined;
       await this.ctx.storage.put(ENV_HOLDER_KEY, {
         ...current,
         ...update,
+        ...(ended ? { buildPhases: [...(row.buildPhases ?? []), { ...phase, totalMs: Date.now() - t0 }] } : {}),
         updatedAt: Date.now(),
         buildMs: (current.buildMs && update.state !== undefined && current.systemBase ? current.buildMs : 0) + Date.now() - t0,
       } satisfies EnvHolderRow);
+      // Ready, failed, or on to the tenant stage: a waiting command looks again now.
+      if (update.state !== undefined || update.systemBase !== undefined) this.wakeEnvWaiters();
       return true;
     };
     const fail = (code: string, message: string, logTail?: string) =>
@@ -779,6 +899,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     const tenantSteps = installsPackages(row.spec) || (row.spec.setup?.length ?? 0) > 0;
     // "system": the apt stage of a two-stage build; "tenant": its second stage; "single": everything in one container.
     const stage: "system" | "tenant" | "single" = system.length && tenantSteps ? (row.systemBase ? "tenant" : "system") : "single";
+    phase.stage = stage;
     const mirrorOnly = system.length > 0 && stage !== "tenant";
     // Set when the system stage is done: the tenant stage runs next (environmentAlarm).
     let nextStage = false;
@@ -804,23 +925,31 @@ export class CamelfsContainerDO extends DurableObject<Env> {
         ...(stage === "system" ? { stage: "system" } : {}),
         ...(stage === "tenant" ? { systemInstalled: true } : {}),
       }), 60_000);
+      // The build container's cold start is part of that call.
+      phase.containerStartMs = install.coldStarted ? install.bootMs : 0;
+      const installStartedAt = Date.now();
       if (install.status !== 202) {
         await fail("environment_build_failed", `The sandbox refused the environment build (HTTP ${install.status}): ${install.text.slice(0, 500)}`);
         return false;
       }
       let status: {
         state: string; error?: string; code?: string; logTail?: string; exitCode?: number; step?: string; stage?: string; systemInstalled?: string[];
+        durationMs?: number;
       } = { state: "running" };
       while (status.state === "running") {
         if (Date.now() > deadlineAt) {
           await fail("environment_build_timeout", `The environment build did not finish within ${Math.round((deadlineAt - t0) / 60_000)} minutes (at: ${status.step ?? "start"})`, status.logTail);
           return false;
         }
-        await new Promise((r) => setTimeout(r, 2_000));
+        await new Promise((r) => setTimeout(r, ENV_STATUS_POLL_MS));
         const res = await this.proxy("/env/status", "GET", undefined, 30_000);
         if (res.status !== 200) throw new Error(`/env/status answered ${res.status}`);
         status = JSON.parse(res.text) as typeof status;
       }
+      // The daemon's own install time, and how much later this loop saw it end.
+      const installWallMs = Date.now() - installStartedAt;
+      phase.installMs = status.durationMs ?? installWallMs;
+      phase.statusWaitMs = Math.max(0, installWallMs - phase.installMs);
       if (status.state !== "ready") {
         await fail(status.code || "environment_build_failed", status.error ?? `The environment build ended ${status.state}`, status.logTail);
         return false;
@@ -842,8 +971,10 @@ export class CamelfsContainerDO extends DurableObject<Env> {
         await fail("environment_snapshot_unavailable", "This runtime cannot snapshot containers (snapshotContainer)");
         return false;
       }
+      const snapshotStartedAt = Date.now();
       if (stage === "system") {
         const base = await snapshotter.snapshotContainer({ name: `${row.envKey}-system` });
+        phase.snapshotMs = Date.now() - snapshotStartedAt;
         // Still pending: the next alarm runs the tenant stage from this snapshot.
         nextStage = await finish({ systemBase: { id: base.id, size: base.size }, buildStartedAt: Date.now() });
         return nextStage;
@@ -851,8 +982,9 @@ export class CamelfsContainerDO extends DurableObject<Env> {
         return false;
       }
       const snap = await snapshotter.snapshotContainer({ name: row.envKey });
+      phase.snapshotMs = Date.now() - snapshotStartedAt;
       await finish({ state: "ready", snapshot: { id: snap.id, size: snap.size }, error: undefined });
-      console.log(JSON.stringify({ event: "camelfs_env_build_ready", envKey: row.envKey, buildMs: Date.now() - t0, snapshotBytes: snap.size, stage }));
+      console.log(JSON.stringify({ event: "camelfs_env_build_ready", envKey: row.envKey, buildMs: Date.now() - t0, snapshotBytes: snap.size, stage, phase }));
     } catch (err) {
       await fail("environment_build_error", err instanceof Error ? err.message : String(err));
     } finally {
@@ -1015,10 +1147,14 @@ export async function prestartContainer(
   environment?: VmEnvironment | null,
   /** The instance type the VM runs at, always named (the lineage resolves the default): the container is bound to it. */
   size?: VmSize | null,
+  secrets?: EgressSecretsProps | null,
 ): Promise<{ coldStarted: boolean; bootMs: number; execReadyMs: number; hopMs: number; initMs: number } | null> {
   const ns = env.CAMELFS_CONTAINER_DO;
   if (network && (env.CAMELFS_CONTAINER_URL || !ns)) {
     throw new ApiError(501, "network_policy_unsupported", "This camelfs deployment cannot limit a VM's network");
+  }
+  if (secrets?.bindings.length && (env.CAMELFS_CONTAINER_URL || !ns)) {
+    throw new ApiError(501, "egress_secrets_unsupported", "This camelfs deployment has no egress gateway for vault environment variables");
   }
   if (environment && (env.CAMELFS_CONTAINER_URL || !ns)) {
     throw new ApiError(501, "environment_unsupported", "This camelfs deployment cannot boot a VM from an environment's snapshot");
@@ -1028,14 +1164,16 @@ export async function prestartContainer(
   }
   if (!ns) return null;
   const calledAt = Date.now();
-  // A container DO is new per VM (its id is the VM's), so it runs this code: it binds and echoes the named size.
-  const started = size
-    ? await ns.get(ns.idFromName(vmId)).prestart(vmId, network, environment ?? null, size)
+  // A container DO is new per VM (its id is the VM's), so it runs this code: it binds and echoes the named size and
+  // vault variables.
+  const egress = secrets?.bindings.length ? secrets : null;
+  const started = size || egress
+    ? await ns.get(ns.idFromName(vmId)).prestart(vmId, network, environment ?? null, size ?? null, egress)
     : await ns.get(ns.idFromName(vmId)).prestart(vmId, network, environment ?? null);
-  // A container DO from before environments (or sizes) ignores the field and echoes none: refused, never the bare
-  // image or another size.
+  // A container DO from before environments (or sizes, or vault variables) ignores the field and echoes none: refused,
+  // never the bare image, another size, or a VM without its gateway.
   assertSandboxPolicyConfirmed("the workspace container", {
-    networkKey: sandboxNetworkKey(network),
+    networkKey: vmEgressKey(network, egress?.bindings),
     accessKey: "",
     ...(environment ? { envKey: environment.envKey } : {}),
     ...(size ? { sizeKey: vmSizeKey(size) } : {}),

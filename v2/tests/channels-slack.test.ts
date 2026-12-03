@@ -98,12 +98,27 @@ describe("slack adapter", () => {
     assert.equal(await file.text(), "bytes");
   });
 
+  it("falls back to the top-level user name and omits both types of DM name", async () => {
+    const { fetcher } = stubFetch(call => {
+      const form = new URLSearchParams(call.body);
+      if (form.get("user") === "U1") return json({ ok: true, user: { profile: { display_name: " " }, real_name: " fallback " } });
+      const id = form.get("channel");
+      return json({ ok: true, channel: { name: "private", is_im: id === "D1", is_mpim: id === "G1" } });
+    });
+    const ctx = ctxFor(slackAdapter, { botToken: SLACK_TOKEN }, fetcher);
+    const signal = AbortSignal.timeout(2_000);
+    assert.equal(await slackAdapter.lookupName!(ctx, { user: "U1" }, signal), "fallback");
+    for (const id of ["D1", "G1"]) assert.equal(await slackAdapter.lookupName!(ctx, { conversation: id }, signal), null);
+  });
+
   it("builds a manifest link with the scopes, events and request URLs", () => {
     const url = new URL(slackManifestUrl("https://run.example/v2/channels/c/inbound", "Support"));
     const manifest = JSON.parse(url.searchParams.get("manifest_json")!);
     assert.equal(manifest.settings.event_subscriptions.request_url, "https://run.example/v2/channels/c/inbound");
     assert.equal(manifest.settings.interactivity.request_url, "https://run.example/v2/channels/c/inbound");
     assert.ok(manifest.oauth_config.scopes.bot.includes("assistant:write"));
+    assert.ok(manifest.oauth_config.scopes.bot.includes("channels:read"));
+    assert.ok(manifest.oauth_config.scopes.bot.includes("groups:read"));
     assert.ok(manifest.settings.event_subscriptions.bot_events.includes("app_mention"));
   });
 });

@@ -19,7 +19,7 @@ import type {
 } from "../../../shared/ops-types.ts";
 import { getAgentStub, type OpsHealthRun } from "./agent-do.ts";
 import { json, legacy, webRequest } from "./api/support.ts";
-import { ANALYTICS_DATASET, DEFAULT_ACCOUNT_ID, sendOpsAlert } from "./canary.ts";
+import { ANALYTICS_DATASET, DEFAULT_ACCOUNT_ID, OPS_ALERT_NOT_CONFIGURED, opsAlertDestination, sendOpsAlert } from "./canary.ts";
 import { BadRequestError, NotFoundError } from "./effect/errors.ts";
 import { isConfiguredFirstPartyTenant } from "./funding-guard.ts";
 import { getStaffDomains, isStaffAccount } from "./ops-metadata.ts";
@@ -67,6 +67,11 @@ export interface AccountRunStats {
   endedAfterToolFailure: { runs: number; failed: number };
   costUsd: number;
   activeDays: Set<string>;
+  runsByDay: Record<string, number>;
+  models: Record<string, { runs: number; failed: number; costUsd: number }>;
+  /** Agents read, and those of them with a completed run ever. */
+  agentsRead: number;
+  agentsSucceeded: number;
   firstRunAt: number | null;
   lastRunAt: number | null;
   first: OpsHealthRun[];
@@ -76,14 +81,31 @@ export interface AccountRunStats {
 export function emptyRunStats(): AccountRunStats {
   return {
     byStatus: {}, failedByCode: {}, tools: {}, endedAfterToolFailure: { runs: 0, failed: 0 }, costUsd: 0,
-    activeDays: new Set(), firstRunAt: null, lastRunAt: null, first: [], recent: [],
+    activeDays: new Set(), runsByDay: {}, models: {}, agentsRead: 0, agentsSucceeded: 0,
+    firstRunAt: null, lastRunAt: null, first: [], recent: [],
   };
 }
 
 const byStart = (a: OpsHealthRun, b: OpsHealthRun) => a.startedAt - b.startedAt || a.id.localeCompare(b.id);
 
-/** Adds one agent's figures to the account's. */
-export function mergeAgentStats(into: AccountRunStats, agent: Omit<AgentStats, "tenantId">): AccountRunStats {
+/**
+ * Adds one agent's figures to the account's. `runsByDay`, `models` and `everCompleted` are optional: an AgentDO still
+ * on older code (deferred updates run up to a day behind) answers without them.
+ */
+export function mergeAgentStats(
+  into: AccountRunStats,
+  agent: Omit<AgentStats, "tenantId" | "runsByDay" | "models" | "everCompleted"> & Partial<Pick<AgentStats, "runsByDay" | "models" | "everCompleted">>,
+): AccountRunStats {
+  into.agentsRead++;
+  if (agent.everCompleted ?? (agent.byStatus.completed ?? 0) > 0) into.agentsSucceeded++;
+  for (const [day, n] of Object.entries(agent.runsByDay ?? {})) into.runsByDay[day] = (into.runsByDay[day] ?? 0) + n;
+  for (const [model, m] of Object.entries(agent.models ?? {})) {
+    const entry = into.models[model] ?? { runs: 0, failed: 0, costUsd: 0 };
+    entry.runs += m.runs;
+    entry.failed += m.failed;
+    entry.costUsd += m.costUsd;
+    into.models[model] = entry;
+  }
   for (const [status, n] of Object.entries(agent.byStatus)) into.byStatus[status] = (into.byStatus[status] ?? 0) + n;
   for (const [code, n] of Object.entries(agent.failedByCode)) into.failedByCode[code] = (into.failedByCode[code] ?? 0) + n;
   for (const [name, t] of Object.entries(agent.tools)) {
@@ -119,10 +141,33 @@ export function firstFinishedRuns(stats: AccountRunStats, n = FIRST_RUNS): OpsHe
   return stats.first.filter((run) => TERMINAL.has(run.status)).slice(0, n);
 }
 
+/** `high_failure_rate`: at least this many finished runs, and at least this share of them failed. */
+export const HIGH_FAILURE_MIN_RUNS = 5;
+export const HIGH_FAILURE_RATE = 0.5;
+/** `activity_dropping`: the 7 days before last had at least this many runs, and the last 7 days under half of them. */
+export const DROP_OFF_MIN_RUNS = 5;
+
+/** Runs in the last 7 UTC days (today included) and in the 7 before; null when the window is under 14 days. */
+export function activityTrend(runsByDay: Record<string, number>, windowDays: number, now: number): AdminCustomerHealth["activity"] {
+  if (windowDays < 14) return null;
+  const today = Date.parse(new Date(now).toISOString().slice(0, 10));
+  let last = 0;
+  let previous = 0;
+  for (const [day, n] of Object.entries(runsByDay)) {
+    const ago = Math.round((today - Date.parse(day)) / DAY_MS);
+    if (ago >= 0 && ago < 7) last += n;
+    else if (ago >= 7 && ago < 14) previous += n;
+  }
+  return { last_7_days: last, previous_7_days: previous };
+}
+
 const WEIGHTS: Record<AdminAttentionReason, number> = {
   first_runs_failed: 8,
   consecutive_failures: 6,
   abandoned_after_error: 6,
+  no_successful_run: 6,
+  high_failure_rate: 5,
+  activity_dropping: 5,
   failed_runs: 0, // plus one per failed run, up to 10
   tool_failures: 0, // plus one per two failed tool calls, up to 5
   no_second_session: 4,
@@ -131,16 +176,20 @@ const WEIGHTS: Record<AdminAttentionReason, number> = {
 
 /**
  * How much an account needs a look, and why: failures in its first runs, failures in a row, an error (or a failed
- * last tool call) followed by a day of nothing, failed runs and tool calls, and an account that never came back for a
- * second day or never ran at all. Higher is worse; 0 is nothing to see.
+ * last tool call) followed by a day of nothing, no agent that ever completed a run, a high failure rate, activity
+ * falling off, failed runs and tool calls, and an account that never came back for a second day or never ran at all.
+ * Higher is worse; 0 is nothing to see.
  */
 export function attentionOf(
-  h: Pick<AdminCustomerHealth, "runs" | "tool_failures" | "consecutive_failures" | "first_runs" | "active_days"> & {
+  h: Pick<AdminCustomerHealth, "runs" | "tool_failures" | "consecutive_failures" | "first_runs" | "active_days" | "activity"> & {
     signedUpAt: number | null;
     lastRunAt: number | null;
     newest: OpsHealthRun | null;
     /** Agents with any run, ever. */
     agentsWithRuns: number;
+    /** Agents read, and those of them with a completed run ever (absent: not known). */
+    agentsRead?: number;
+    agentsSucceeded?: number;
   },
   now: number,
 ): AdminCustomerHealth["attention"] {
@@ -156,6 +205,16 @@ export function attentionOf(
   if (newest && TERMINAL.has(newest.status) && (newest.status === "failed" || newest.lastToolFailed) &&
       h.lastRunAt !== null && now - h.lastRunAt >= ABANDONED_AFTER_MS) {
     add("abandoned_after_error");
+  }
+  // Every agent with a run was read, a run has finished, and none of them ever completed one.
+  if (h.agentsSucceeded === 0 && h.agentsRead !== undefined && h.agentsRead >= h.agentsWithRuns && h.agentsWithRuns > 0 &&
+      h.first_runs.length > 0) {
+    add("no_successful_run");
+  }
+  const finished = h.runs.completed + h.runs.failed + h.runs.cancelled;
+  if (finished >= HIGH_FAILURE_MIN_RUNS && h.runs.failed / finished >= HIGH_FAILURE_RATE) add("high_failure_rate");
+  if (h.activity && h.activity.previous_7_days >= DROP_OFF_MIN_RUNS && h.activity.last_7_days * 2 < h.activity.previous_7_days) {
+    add("activity_dropping");
   }
   if (h.runs.failed > 0) add("failed_runs", Math.min(h.runs.failed, 10));
   if (h.tool_failures > 0) add("tool_failures", Math.min(Math.ceil(h.tool_failures / 2), 5));
@@ -183,10 +242,11 @@ export interface AccountIdentity {
 export function toCustomerHealth(
   who: AccountIdentity,
   stats: AccountRunStats,
-  agents: AdminCustomerHealth["agents"],
+  agents: Omit<AdminCustomerHealth["agents"], "read" | "ever_succeeded">,
   boot: AdminCustomerHealth["sandbox_boot"],
   windowDays: number,
   now: number,
+  firstApiRun: AdminCustomerHealth["first_api_run"] = null,
 ): AdminCustomerHealth {
   const completed = stats.byStatus.completed ?? 0;
   const failed = stats.byStatus.failed ?? 0;
@@ -199,15 +259,19 @@ export function toCustomerHealth(
   const firstRuns = firstFinishedRuns(stats).map((run) => ({
     status: run.status, error_code: run.errorCode, at: new Date(run.startedAt).toISOString(),
   }));
+  const share = (n: number) => finished > 0 ? Number((n / finished).toFixed(4)) : null;
   const base = {
     runs: {
       total, completed, failed, cancelled, open: total - finished,
-      completion_rate: finished > 0 ? Number((completed / finished).toFixed(4)) : null,
+      completion_rate: share(completed),
+      failure_rate: share(failed),
+      cancelled_rate: share(cancelled),
     },
     tool_failures: tools.reduce((sum, t) => sum + t.failed, 0),
     consecutive_failures: longestFailureStreak(stats.recent),
     first_runs: firstRuns,
     active_days: stats.activeDays.size,
+    activity: activityTrend(stats.runsByDay, windowDays, now),
   };
   const newest = [...stats.recent].reverse().find((run) => TERMINAL.has(run.status)) ?? null;
   return {
@@ -230,9 +294,16 @@ export function toCustomerHealth(
     tool_calls: tools.reduce((sum, t) => sum + t.calls, 0),
     ended_after_tool_failure: { ...stats.endedAfterToolFailure },
     spend: Math.round(stats.costUsd * 1_000_000),
+    models: Object.entries(stats.models)
+      .map(([model, m]) => ({ model, runs: m.runs, failed: m.failed, spend: Math.round(m.costUsd * 1_000_000) }))
+      .sort((a, b) => b.runs - a.runs || a.model.localeCompare(b.model)),
+    first_api_run: firstApiRun,
     sandbox_boot: boot,
-    agents,
-    attention: attentionOf({ ...base, signedUpAt: who.signedUpAt, lastRunAt: stats.lastRunAt, newest, agentsWithRuns: agents.with_runs }, now),
+    agents: { ...agents, read: stats.agentsRead, ever_succeeded: stats.agentsSucceeded },
+    attention: attentionOf({
+      ...base, signedUpAt: who.signedUpAt, lastRunAt: stats.lastRunAt, newest, agentsWithRuns: agents.with_runs,
+      agentsRead: stats.agentsRead, agentsSucceeded: stats.agentsSucceeded,
+    }, now),
   };
 }
 
@@ -335,13 +406,18 @@ async function mapLimited<T, R>(items: T[], limit: number, fn: (item: T) => Prom
  */
 export async function collectAccountRuns(env: Env, tenantId: string, since: number, agentLimit: number): Promise<{
   stats: AccountRunStats;
-  agents: AdminCustomerHealth["agents"];
+  agents: Omit<AdminCustomerHealth["agents"], "read" | "ever_succeeded">;
   profile: { createdAt: number; billingMode: string };
+  firstApiRun: AdminCustomerHealth["first_api_run"];
 } | null> {
   const tenant = getTenantStub(env, tenantId);
   const profile = await tenant.getProfile();
   if (!profile) return null;
-  const listed = await tenant.listAgents();
+  const [listed, mark] = await Promise.all([
+    tenant.listAgents(),
+    // A TenantDO still on older code has no getFirstApiRun: not known rather than an error.
+    Promise.resolve().then(() => tenant.getFirstApiRun()).catch(() => null),
+  ]);
   const ran = listed
     .filter((agent) => agent.latestRun !== null)
     .sort((a, b) => (b.latestRun?.at ?? 0) - (a.latestRun?.at ?? 0));
@@ -357,6 +433,7 @@ export async function collectAccountRuns(env: Env, tenantId: string, since: numb
     // listAgents answers at most 200 agents.
     agents: { listed: listed.length, with_runs: ran.length, truncated: read.length < ran.length || listed.length >= 200 },
     profile: { createdAt: profile.createdAt, billingMode: profile.billingMode },
+    firstApiRun: mark ? { at: new Date(mark.at).toISOString(), credential: mark.credential } : null,
   };
 }
 
@@ -373,7 +450,7 @@ function identityOf(tenantId: string, reg: OpsRegisteredTenant | undefined, prof
 }
 
 /** An account the list and the alert leave out: an operator tenant (by registry, billing or config) or staff. */
-function exclusionOf(env: Env, reg: OpsRegisteredTenant, staffDomains: Set<string>): "operator" | "staff" | null {
+export function exclusionOf(env: Env, reg: OpsRegisteredTenant, staffDomains: Set<string>): "operator" | "staff" | null {
   if (reg.kind === "operator" || isConfiguredFirstPartyTenant(env, reg.tenantId)) return "operator";
   if (isStaffAccount(reg, staffDomains)) return "staff";
   return null;
@@ -397,7 +474,8 @@ export async function buildAccountHealth(env: Env, tenantId: string, days: numbe
     window_days: days,
     sandbox_boot: boot.available ? { available: true } : { available: false, reason: boot.reason },
     accounts: [toCustomerHealth(who, collected.stats, collected.agents,
-      boot.available ? boot.byTenant.get(tenantId) ?? { boots: 0, reused: 0, p50_ms: null, p95_ms: null } : null, days, now)],
+      boot.available ? boot.byTenant.get(tenantId) ?? { boots: 0, reused: 0, p50_ms: null, p95_ms: null } : null, days, now,
+      collected.firstApiRun)],
   };
 }
 
@@ -445,7 +523,8 @@ export async function buildNewCustomers(
     const who = identityOf(reg.tenantId, reg, result.profile.createdAt, staffDomains);
     if (who.signedUpAt !== null && who.signedUpAt < since) continue;
     accounts.push(toCustomerHealth(who, result.stats, result.agents,
-      boot.available ? boot.byTenant.get(reg.tenantId) ?? { boots: 0, reused: 0, p50_ms: null, p95_ms: null } : null, days, now));
+      boot.available ? boot.byTenant.get(reg.tenantId) ?? { boots: 0, reused: 0, p50_ms: null, p95_ms: null } : null, days, now,
+      result.firstApiRun));
   }
   accounts.sort((a, b) => b.attention.score - a.attention.score ||
     (b.account.signed_up_at ?? "").localeCompare(a.account.signed_up_at ?? ""));
@@ -475,6 +554,12 @@ export async function runCustomerAttentionMonitor(
   if (!env.TENANT_DO || !env.AGENT_DO) return [];
   const report = await buildNewCustomers(env, ATTENTION_ALERT_DAYS, ATTENTION_ALERT_ACCOUNTS, now, { withBootTimes: false });
   const sent: Array<{ tenantId: string; reasons: AdminAttentionReason[] }> = [];
+  if (!opsAlertDestination(env)) {
+    // Nothing is claimed, so these alert once a destination is set; until then the loss is an error line.
+    const due = report.accounts.filter((h) => customerAttentionAlert(h)).length;
+    if (due) console.error(JSON.stringify({ event: "ops_alert_undelivered", eventType: "ops.customer_attention", due, reason: OPS_ALERT_NOT_CONFIGURED }));
+    return sent;
+  }
   for (const h of report.accounts) {
     const due = customerAttentionAlert(h);
     if (!due) continue;

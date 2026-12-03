@@ -1,9 +1,15 @@
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import { Hono } from "hono";
-import { handleOpsApiRequest, OpsGroup, registerOpsRoutes } from "../../worker/src/ops-api.ts";
+import { vi } from "vitest";
+import { handleOpsApiRequest, OpsGroup } from "../../worker/src/ops-api.ts";
 import { finishSlotEffect, readRollupSlotEffect } from "../../worker/src/ops-rollup.ts";
 import type { Env } from "../../worker/src/types.ts";
+
+vi.mock("cloudflare:workers", () => ({
+  DurableObject: class {},
+  WorkerEntrypoint: class {},
+  WorkflowEntrypoint: class {},
+}));
 
 type BoundQuery = { sql: string; params: unknown[] };
 
@@ -85,9 +91,7 @@ it("checks admin auth before reading the customer health rollup and preserves it
   });
   expect(queries).toEqual([]);
 
-  const app = new Hono<{ Bindings: Env }>();
-  registerOpsRoutes(app);
-  const response = await app.fetch(new Request(url, { headers: { "X-Admin-Key": env.ADMIN_SECRET! } }), env);
+  const response = await handleOpsApiRequest(new Request(url, { headers: { "X-Admin-Key": env.ADMIN_SECRET! } }), env);
   expect(response.status).toBe(200);
   expect(response.headers.get("cache-control")).toBe("no-store");
   expect(response.headers.get("x-ops-report-source")).toBe("d1");
@@ -97,4 +101,21 @@ it("checks admin auth before reading the customer health rollup and preserves it
     snapshot: { source: "d1", slot: completeSlot.slot, as_of: report.generated_at, tenants: 0 },
   });
   expect(queries).toHaveLength(1);
+});
+
+it("checks the auto-top-up flag before requiring admin auth", async () => {
+  const path = OpsGroup.endpoints.unlockAutoTopUp.path;
+  const request = () => new Request(`https://run.example${path}`, { method: "POST" });
+  const env = { ADMIN_SECRET: "synthetic-ops-fixture" } as Env;
+  const disabled = await handleOpsApiRequest(request(), env);
+  expect(disabled.status).toBe(404);
+  expect(await disabled.json()).toEqual({
+    error: { code: "not_found", message: `Route not found: POST ${path}` },
+  });
+
+  const enabled = await handleOpsApiRequest(request(), { ...env, STRIPE_AUTO_TOP_UP: "on" });
+  expect(enabled.status).toBe(401);
+  expect(await enabled.json()).toEqual({
+    error: { code: "unauthorized", message: "Invalid or missing X-Admin-Key" },
+  });
 });

@@ -541,11 +541,14 @@ console's buy button answers `stripe_unavailable`. To sell credit (`docs/operati
 | `STRIPE_SECRET_KEY` | secret | A Stripe secret or restricted key (Checkout Sessions write) |
 | `STRIPE_WEBHOOK_SECRET` | secret | The signing secret of the webhook endpoint below |
 | `STRIPE_MODE` | var | `test` or `live`, matching the key |
+| `STRIPE_AUTO_TOP_UP` | var | Set to `on` for new enrollments and automatic charges. Enrolled accounts keep their off switch and payment protections when unset. Keep unset until the enable rule lands. |
 | `STRIPE_BILLING_URL` | var | The console billing page for Stripe's return URLs (default `/console/billing` on `VOICE_PUBLIC_URL`) |
 
 Register the endpoint `https://<host>/v2/billing/stripe/webhook` in the Stripe dashboard (**Developers > Webhooks**),
 in the same mode, for `checkout.session.completed`, `checkout.session.async_payment_succeeded`,
 `payment_intent.succeeded`, `charge.refunded`, `refund.updated` and `charge.dispute.closed`.
+For automatic purchases, also subscribe to `charge.dispute.created` and grant the restricted key the permissions
+in the [test-mode checklist](billing.md#founder-checklist-in-stripe-test-mode).
 
 ### First-party and internal
 

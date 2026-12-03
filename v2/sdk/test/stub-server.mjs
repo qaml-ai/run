@@ -29,6 +29,7 @@ async function readJson(req) {
 export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
   const agents = new Map(); // key -> { summary, runs: Map, events: [], history: [] }
   const deletions = new Map(); // agent id -> AgentDeletion
+  const definitions = new Map();
   const tokens = new Map();
   const webhooks = new Map();
   let counter = 0;
@@ -68,7 +69,8 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
     const url = new URL(req.url ?? "/", "http://stub");
     const path = url.pathname;
     const method = req.method ?? "GET";
-    requests.push({ method, path, search: url.search });
+    const ifNoneMatch = req.headers["if-none-match"];
+    requests.push({ method, path, search: url.search, ifNoneMatch });
     if (path === "/health") return json(res, 200, { ok: true });
     if (!path.startsWith("/v2/")) return error(res, 410, "V1_OPERATION_RETIRED", "The v1 API was retired");
     if (req.headers.authorization !== `Bearer ${STUB_KEY}`) return error(res, 401, "unauthorized", "Invalid API key");
@@ -105,7 +107,22 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
         return json(res, 200, { ...hook, secret: body.secret ?? "whsec_stub_secret" });
       }
       if (method === "GET" && parts.length === 1) return json(res, 200, { webhooks: [...webhooks.values()] });
+      if (method === "PATCH" && parts.length === 2) {
+        const hook = webhooks.get(parts[1]);
+        if (!hook) return error(res, 404, "not_found", "Webhook not found");
+        for (const field of ["url", "events", "enabled"]) {
+          if (field in body) hook[field] = body[field];
+        }
+        return json(res, 200, hook);
+      }
       if (method === "DELETE" && parts.length === 2) return json(res, 200, { deleted: webhooks.delete(parts[1]) });
+      if (method === "POST" && parts.length === 3 && parts[2] === "test") {
+        if (!webhooks.has(parts[1])) return error(res, 404, "not_found", "Webhook not found");
+        return json(res, 200, { delivery: {
+          at: 1_700_000_000_000, eventId: "evt_test", eventType: "webhook.test", ok: true,
+          status: 200, error: null, attempt: 1, durationMs: 3,
+        } });
+      }
     }
     if (method === "POST" && path === "/v2/runs") {
       if (typeof body.input !== "string" && !Array.isArray(body.input)) return error(res, 400, "invalid_request", "input is required");
@@ -118,6 +135,12 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
       return json(res, 200, { choice: body.choices[0], confidence: 0.9, scores, costUsd: 0, model: body.model ?? "openrouter/typesafe/jev-1.14" });
     }
 
+    if (parts[0] === "definitions" && method === "PUT" && parts.length === 2) {
+      const slug = parts[1];
+      if (ifNoneMatch === "*" && definitions.has(slug)) return error(res, 412, "definition_exists", `Definition '${slug}' already exists`);
+      definitions.set(slug, body);
+      return json(res, 200, { slug, config: body, updatedAt: Date.now() });
+    }
     if (parts[0] === "agents") {
       if (method === "GET" && parts.length === 1) return json(res, 200, { agents: [...agents.values()].map((a) => a.summary) });
       const key = parts[1];
@@ -132,6 +155,7 @@ export async function startStub({ port = 0, host = "127.0.0.1" } = {}) {
         const existing = agents.get(key);
         const config = { ...body };
         if (existing) {
+          if (ifNoneMatch === "*") return error(res, 412, "agent_exists", `Agent '${key}' already exists`);
           existing.config = config;
           existing.summary = { ...existing.summary, model: config.model ?? existing.summary.model, created: false };
           return json(res, 200, existing.summary);

@@ -26,6 +26,18 @@ describe("@camelai/run against the v2 API stub", () => {
     assert.equal(again.created, false);
   });
 
+  for (const [resource, code] of [["agents", "agent_exists"], ["definitions", "definition_exists"]] as const) {
+    it(`sends If-None-Match only for create-only ${resource} upserts and surfaces a conflict`, async () => {
+      const api = client[resource];
+      await api.upsert("conditional", {}, { createOnly: true });
+      await assert.rejects(api.upsert("conditional", {}, { createOnly: true }),
+        (err: unknown) => err instanceof CamelRunError && err.status === 412 && err.code === code);
+      await api.upsert("conditional", {});
+      const requests = stub.requests.filter(r => r.path === `/v2/${resource}/conditional`);
+      assert.deepEqual(requests.map(r => r.ifNoneMatch), ["*", "*", undefined]);
+    });
+  }
+
   it("runs and waits through queued and running", async () => {
     const agent = await client.agents.get("smoke");
     const run = await agent.run("hello");
@@ -98,6 +110,25 @@ describe("@camelai/run against the v2 API stub", () => {
     assert.ok(created.apiKey?.startsWith("cr_live_"));
     assert.ok((await client.tokens.list()).some((t) => t.id === created.id));
     assert.deepEqual(await client.tokens.delete(created.id), { deleted: true });
+  });
+
+  it("edits, pauses, tests and lists a webhook, and reports unknown ids", async () => {
+    const { id, createdAt } = await client.webhooks.create({ url: "https://hooks.example.com/old" });
+    const patch = { url: "https://hooks.example.com/new", events: ["run.completed"], enabled: false };
+    const updated = await client.webhooks.update(id, patch);
+    assert.deepEqual(updated, { id, createdAt, ...patch });
+    assert.deepEqual(await client.webhooks.test(id), { delivery: {
+      at: 1_700_000_000_000, eventId: "evt_test", eventType: "webhook.test", ok: true,
+      status: 200, error: null, attempt: 1, durationMs: 3,
+    } });
+    assert.deepEqual((await client.webhooks.list()).find(hook => hook.id === id), updated);
+
+    const missing = (err: unknown) => err instanceof CamelRunError && err.status === 404 && err.code === "not_found";
+    await assert.rejects(client.webhooks.update("missing/id", patch), missing);
+    await assert.rejects(client.webhooks.test("missing/id"), missing);
+    assert.deepEqual(stub.requests.slice(-2).map(req => req.path), [
+      "/v2/webhooks/missing%2Fid", "/v2/webhooks/missing%2Fid/test",
+    ]);
   });
 
   it("maps the error envelope to CamelRunError", async () => {

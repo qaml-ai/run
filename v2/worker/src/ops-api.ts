@@ -9,7 +9,7 @@ import type { Hono } from "hono";
 import { AdminAuthMiddleware } from "./api/middleware.ts";
 import { domainFailure, json, legacy, query, readJson, runLegacy, webRequest } from "./api/support.ts";
 import { WorkerEnv, workerConfigProvider } from "./effect/config.ts";
-import { BadRequestError, DomainError, NotFoundError, domainErrorResponse } from "./effect/errors.ts";
+import { BadRequestError, DomainError, NotFoundError, UnauthorizedError, domainErrorResponse } from "./effect/errors.ts";
 import { ApiErrorEnvelope } from "./effect/http-api.ts";
 import { isMockModel } from "./lib/runtime-env.ts";
 import { useCloudflareCamelfsBackend } from "./camelfs.ts";
@@ -77,7 +77,9 @@ import {
   type AdminUsageKind,
 } from "../../../shared/ops-types.ts";
 import { getAgentStub } from "./agent-do.ts";
-import { Auth } from "./auth.ts";
+import { Auth, verifyAdminHeader } from "./auth.ts";
+import { autoTopUpRpcError } from "./billing-stripe.ts";
+import { OPS_ALERT_NOT_CONFIGURED, opsAlertDestination } from "./canary.ts";
 import { listAllOAuthGrants, listTenantOAuthGrants, oauthResourceOriginFor, resolveOAuthAccessToken, type OAuthGrantRecord } from "./oauth.ts";
 import {
   getStaffDomains,
@@ -1371,6 +1373,19 @@ function fundingCheck(f: FundingHeadroom): AdminCheck {
   };
 }
 
+/**
+ * Whether ops alerts (canary, analytics, funding, abuse, customer attention, new customers) reach a receiver. Without
+ * `OPS_ABUSE_ALERT_TENANT_ID` each alert is only a Workers Logs line (`ops_alert_undelivered`), which is sampled.
+ */
+export function opsAlertCheck(env: Pick<Env, "OPS_ABUSE_ALERT_TENANT_ID">): AdminCheck {
+  const destination = opsAlertDestination(env);
+  return destination
+    ? { key: "ops_alerts", label: "Ops alert delivery", status: "ok", value: "Configured",
+      detail: "Ops alerts go to the webhooks of the ops alert tenant (OPS_ABUSE_ALERT_TENANT_ID)." }
+    : { key: "ops_alerts", label: "Ops alert delivery", status: "bad", value: "Not configured",
+      detail: `${OPS_ALERT_NOT_CONFIGURED}. Each alert logs ops_alert_undelivered. Setup: v2/docs/MONITORING.md#alerts.` };
+}
+
 /** `GET /v2/health/deep` as Health tab checks: one per provider family, plus config and bindings. */
 function deepHealthChecks(deep: DeepHealthReport): AdminCheck[] {
   const age = `checked ${Math.round(deep.ageMs / 60_000)} min ago`;
@@ -1614,6 +1629,7 @@ export async function buildHealth(
         : "No active tenants are blocked on zero credit balance.",
     },
     capPressureCheck(nearCap),
+    opsAlertCheck(env),
     ...deepHealthChecks(deep),
   ];
 
@@ -2151,6 +2167,7 @@ const OpsExecutionContext = Context.Reference<ExecutionContext | undefined>("cam
 });
 
 const opsEndpoint = { success: Schema.Unknown, error: DomainError };
+const autoTopUpUnlockPath = "/v2/admin/ops/account/auto-top-up/unlock";
 
 export const OpsGroup = HttpApiGroup.make("ops").add(
   // Audited, redacted transcript reads and run outcomes (`ops-transcripts.ts`).
@@ -2189,7 +2206,10 @@ export const OpsGroup = HttpApiGroup.make("ops").add(
   HttpApiEndpoint.get("productSignals", "/v2/admin/ops/product-signals", { ...opsEndpoint, success: AdminSignalsSchema }),
   HttpApiEndpoint.get("activityTrend", "/v2/admin/ops/activity-trend", { ...opsEndpoint, success: AdminTrendSchema }),
   HttpApiEndpoint.post("report", "/v2/admin/ops/report", opsEndpoint),
-).middleware(AdminAuthMiddleware);
+).middleware(AdminAuthMiddleware).add(
+  // The unlock handler checks the feature flag before authenticating the caller.
+  HttpApiEndpoint.post("unlockAutoTopUp", autoTopUpUnlockPath, opsEndpoint),
+);
 
 const OpsApi = HttpApi.make("ops").add(OpsGroup).middleware(ApiErrorEnvelope);
 
@@ -2267,6 +2287,33 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
     }
     const result = yield* legacy(() => revokeSignupInvite(env, id.trim(), request.headers["x-ops-viewer"]?.trim() || "operator"));
     return json({ ok: true, result }, 200, { "Cache-Control": "no-store" });
+  }))
+
+  .handleRaw("unlockAutoTopUp", opsRoute(function* (env, request) {
+    const notFound = () => new NotFoundError({
+      code: "not_found", message: `Route not found: POST ${autoTopUpUnlockPath}`,
+    });
+    if (env.STRIPE_AUTO_TOP_UP !== "on") return yield* notFound();
+    if (!verifyAdminHeader(env, webRequest(request))) {
+      return yield* new UnauthorizedError({ code: "unauthorized", message: "Invalid or missing X-Admin-Key" });
+    }
+    const body = yield* legacy(() => readJson<Record<string, unknown>>(request).catch(() => ({} as Record<string, unknown>)));
+    const tenant = getTenantStub(env, operatorTenantId(body?.tenantId));
+    const { reason, revision, attemptId } = body;
+    if (typeof reason !== "string" || !reason.trim()) {
+      return yield* new BadRequestError({ code: "invalid_request", message: "Give a reason for unlocking auto top-up." });
+    }
+    if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) {
+      return yield* new BadRequestError({
+        code: "invalid_request",
+        message: "Give the auto top-up revision you read, so a replayed unlock can't clear a newer lock.",
+      });
+    }
+    const state = yield* legacy(() => tenant.unlockAutoTopUp(
+      request.headers["x-ops-viewer"]?.trim() || "operator", reason.trim(),
+      typeof attemptId === "string" ? attemptId : undefined, revision,
+    ).catch((error) => autoTopUpRpcError(error, "unlockAutoTopUp")));
+    return state === null ? yield* notFound() : json(state);
   }))
 
   .handleRaw("suspendAccount", opsRoute(function* (env, request) {
@@ -2855,12 +2902,13 @@ export async function handleOpsApiRequest(request: Request, env: Env, ctx?: Exec
   return response;
 }
 
+// The Wave 3 cutover removes this Hono shim.
 export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
   for (const { method, path } of Object.values(OpsGroup.endpoints)) {
     app.on(method, path, (c) => {
       let ctx: ExecutionContext | undefined;
       try {
-        ctx = c.executionCtx;
+        ctx = c.executionCtx as unknown as ExecutionContext;
       } catch {
         // Hono's app.request() can run without a Worker execution context.
       }

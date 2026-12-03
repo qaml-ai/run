@@ -22,6 +22,8 @@ const TOKEN_1 = "oai-vault-token-ONE-91c2";
 const TOKEN_2 = "oai-vault-token-TWO-4f7a";
 const TOKEN_B = "oai-vault-token-BBB-1d0e";
 const TOKEN_ENV = "oai-vault-token-ENV-77b3";
+const ENV_SECRET_1 = "gh-oai-ENV-secret-ONE-3c8e";
+const ENV_SECRET_2 = "gh-oai-ENV-secret-TWO-d02a";
 
 function loadDirModules(dir: string) {
   const modules: Record<string, { type: "esm" | "wasm"; contents: string | Uint8Array<ArrayBuffer> }> = {};
@@ -157,7 +159,7 @@ test("OpenAI Agents API vaults with the official SDK", { timeout: 600_000 }, asy
 
   const noSecret = (what: string, value: unknown) => {
     const text = typeof value === "string" ? value : JSON.stringify(value);
-    for (const tok of [TOKEN_1, TOKEN_2, TOKEN_B, TOKEN_ENV]) assert.ok(!text.includes(tok), `${what} returned a vault token: ${text.slice(0, 400)}`);
+    for (const tok of [TOKEN_1, TOKEN_2, TOKEN_B, TOKEN_ENV, ENV_SECRET_1, ENV_SECRET_2]) assert.ok(!text.includes(tok), `${what} returned a vault secret: ${text.slice(0, 400)}`);
   };
   const mcpTool = (label: string, path: string, credentialId?: string) => ({
     type: "mcp" as const,
@@ -206,16 +208,15 @@ test("OpenAI Agents API vaults with the official SDK", { timeout: 600_000 }, asy
     noSecret("raw read", await (await fetch(`${base}/openai/v1/vaults/${vaultId}/credentials/${credentialId}`, { headers: { authorization: `Bearer ${keyA}` } })).text());
   });
 
-  await t.test("environment-variable credentials, duplicates and bad URLs are refused", async () => {
-    // mcp_oauth credentials are supported (openai-agents-compat-vault-oauth.test.ts).
+  await t.test("unknown credential types, duplicates and bad URLs are refused", async () => {
+    // mcp_oauth (openai-agents-compat-vault-oauth.test.ts) and environment_variable credentials (below) are supported.
     for (const auth of [
-      { type: "environment_variable", secret_name: "API_KEY", secret_value: "env-x", networking: { type: "unrestricted" } },
+      { type: "api_key", token: "x" },
     ] as const) {
-      await assert.rejects(agents.vaults.credentials.create(vaultId, { name: "x", auth }), (err: unknown) => {
+      await assert.rejects(agents.vaults.credentials.create(vaultId, { name: "x", auth: auth as never }), (err: unknown) => {
         assert.ok(err instanceof OpenAI.BadRequestError, String(err));
-        assert.equal((err.error as { code?: string }).code, "unsupported_parameter");
         assert.equal((err.error as { param?: string }).param, "auth.type");
-        assert.match(err.message, /egress proxy/);
+        assert.match(err.message, /auth\.type/);
         return true;
       });
     }
@@ -372,8 +373,105 @@ test("OpenAI Agents API vaults with the official SDK", { timeout: 600_000 }, asy
     await assert.rejects(agents.vaults.retrieve(vaultId), (err: unknown) => err instanceof OpenAI.NotFoundError);
   });
 
+  await t.test("environment_variable credentials in the SDK's shapes; OpenAI's rules for names, hosts and rotation", async () => {
+    const v = await agents.vaults.create({ name: "env" });
+    const cred = await agents.vaults.credentials.create(v.id, {
+      name: "GitHub API token",
+      auth: { type: "environment_variable", secret_name: "GITHUB_TOKEN", secret_value: ENV_SECRET_1, networking: { type: "limited", allowed_hosts: ["API.GitHub.com", "192.0.2.10"] } },
+    });
+    assert.deepEqual(cred.auth, { type: "environment_variable", secret_name: "GITHUB_TOKEN", networking: { type: "limited", allowed_hosts: ["api.github.com", "192.0.2.10"] } });
+    noSecret("env create", cred);
+    noSecret("env retrieve", await agents.vaults.credentials.retrieve(cred.id, { vault_id: v.id }));
+    noSecret("env raw read", await (await fetch(`${base}/openai/v1/vaults/${v.id}/credentials/${cred.id}`, { headers: { authorization: `Bearer ${keyA}` } })).text());
+    const refused = async (auth: Record<string, unknown>, param: string, re: RegExp) =>
+      assert.rejects(agents.vaults.credentials.create(v.id, { name: "x", auth: auth as never }), (err: unknown) => {
+        assert.ok(err instanceof OpenAI.BadRequestError, String(err));
+        assert.equal((err.error as { param?: string }).param, param);
+        assert.match(err.message, re);
+        return true;
+      });
+    const base_ = { type: "environment_variable", secret_name: "X_KEY", secret_value: "x", networking: { type: "unrestricted" } };
+    await refused({ ...base_, networking: { type: "limited", allowed_hosts: ["*.github.com"] } }, "auth.networking.allowed_hosts", /is not a host/);
+    await refused({ ...base_, injection_location: { header: true } }, "auth.injection_location", /Unknown parameter/);
+    await refused({ ...base_, secret_name: "CODEX_HOME" }, "auth.secret_name", /reserved/);
+    await refused({ ...base_, secret_value: "a\nb" }, "auth.secret_value", /line breaks/);
+    await assert.rejects(
+      agents.vaults.credentials.create(v.id, { name: "dup", auth: { type: "environment_variable", secret_name: "GITHUB_TOKEN", secret_value: "x", networking: { type: "unrestricted" } } }),
+      (err: unknown) => err instanceof OpenAI.ConflictError,
+    );
+    // Rotation replaces the secret only.
+    const rotated = await agents.vaults.credentials.update(cred.id, { vault_id: v.id, auth: { type: "environment_variable", secret_value: ENV_SECRET_2 } });
+    assert.deepEqual(rotated.auth, cred.auth);
+    noSecret("env update", rotated);
+    await assert.rejects(
+      agents.vaults.credentials.update(cred.id, { vault_id: v.id, auth: { type: "environment_variable", secret_value: "x", networking: { type: "unrestricted" } } as never }),
+      (err: unknown) => err instanceof OpenAI.BadRequestError && /create a new credential/.test(err.message),
+    );
+    await assert.rejects(
+      agents.vaults.credentials.update(cred.id, { vault_id: v.id, auth: { type: "static_bearer", token: "x" } }),
+      (err: unknown) => err instanceof OpenAI.BadRequestError && /environment_variable/.test(err.message),
+    );
+  });
+
+  await t.test("a session's sandbox gets placeholders, never secrets, under OpenAI's session rules", async () => {
+    type Native = { egressSecrets?: Array<{ name: string; placeholder: string; facade: string; credentialId: string }> };
+    const native = async (sessionId: string) => {
+      const text = await (await fetch(`${base}/v2/agents/oai_${sessionId}`, { headers: { authorization: `Bearer ${keyA}` } })).text();
+      return { body: JSON.parse(text) as Native, text };
+    };
+    const v = await agents.vaults.create({ name: "sandbox env" });
+    const gh = await agents.vaults.credentials.create(v.id, {
+      name: "gh",
+      auth: { type: "environment_variable", secret_name: "GITHUB_TOKEN", secret_value: ENV_SECRET_1, networking: { type: "limited", allowed_hosts: ["api.github.com"] } },
+    });
+    const restricted = { type: "openai_hosted" as const, network: { access: "restricted" as const, allowed_domains: ["api.github.com"] } };
+    const session = await agents.sessions.create({ agent: { model: "mock/default" }, environment: restricted as never, vault_ids: [v.id] });
+    noSecret("session create", session);
+    const a = await native(session.id);
+    noSecret("native agent", a.text);
+    assert.equal(a.body.egressSecrets?.length, 1);
+    const [b] = a.body.egressSecrets!;
+    assert.equal(b!.name, "GITHUB_TOKEN");
+    assert.equal(b!.credentialId, gh.id);
+    assert.equal(b!.facade, "oai");
+    assert.match(b!.placeholder, /^camelrun_ph_[A-Za-z0-9_-]{43}$/);
+    await agents.sessions.events.create(session.id, { events: [say("hello")] });
+    await waitFor(() => agents.sessions.retrieve(session.id), (s) => s.status === "idle");
+    assert.equal((await native(session.id)).body.egressSecrets?.[0]?.placeholder, b!.placeholder, "kept across turns");
+    noSecret("session retrieve", await agents.sessions.retrieve(session.id));
+    // Clearing vault_ids takes the variable out of the sandbox.
+    await agents.sessions.update(session.id, { vault_ids: [] });
+    assert.equal((await native(session.id)).body.egressSecrets, undefined);
+
+    const refusedSession = async (environment: unknown, vaultIds: string[], param: string, re: RegExp) =>
+      assert.rejects(agents.sessions.create({ agent: { model: "mock/default" }, environment: environment as never, vault_ids: vaultIds }), (err: unknown) => {
+        assert.ok(err instanceof OpenAI.BadRequestError, String(err));
+        assert.equal((err.error as { param?: string }).param, param);
+        assert.match(err.message, re);
+        return true;
+      });
+    await refusedSession({ type: "none" }, [v.id], "environment", /openai_hosted/);
+    await refusedSession({ type: "openai_hosted", network: { access: "disabled" } }, [v.id], "environment.network.access", /disabled/);
+    await refusedSession({ ...restricted, env: { GITHUB_TOKEN: "x" } }, [v.id], "environment.env", /GITHUB_TOKEN/);
+    // Two attached credentials with one secret_name.
+    const v2 = await agents.vaults.create({ name: "dup name" });
+    await agents.vaults.credentials.create(v2.id, {
+      name: "gh2",
+      auth: { type: "environment_variable", secret_name: "GITHUB_TOKEN", secret_value: ENV_SECRET_2, networking: { type: "limited", allowed_hosts: ["api.github.com"] } },
+    });
+    await refusedSession(restricted, [v.id, v2.id], "vault_ids", /unique/);
+    // Unrestricted credential networking needs restricted access with explicit allowed_domains.
+    const v3 = await agents.vaults.create({ name: "open" });
+    await agents.vaults.credentials.create(v3.id, {
+      name: "open", auth: { type: "environment_variable", secret_name: "OPEN_KEY", secret_value: ENV_SECRET_2, networking: { type: "unrestricted" } },
+    });
+    await refusedSession({ type: "openai_hosted" }, [v3.id], "environment.network", /unrestricted networking/);
+    const ok = await agents.sessions.create({ agent: { model: "mock/default" }, environment: restricted as never, vault_ids: [v3.id] });
+    assert.equal((await native(ok.id)).body.egressSecrets?.[0]?.name, "OPEN_KEY");
+  });
+
   await t.test("no vault token is ever logged", () => {
     const all = logs.join("");
-    for (const tok of [TOKEN_1, TOKEN_2, TOKEN_B, TOKEN_ENV]) assert.ok(!all.includes(tok), "a log line held a vault token");
+    for (const tok of [TOKEN_1, TOKEN_2, TOKEN_B, TOKEN_ENV, ENV_SECRET_1, ENV_SECRET_2]) assert.ok(!all.includes(tok), "a log line held a vault token");
   });
 });
