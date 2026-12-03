@@ -793,17 +793,19 @@ part of the report, `copy_files` and its limits.
 ## Vaults
 
 `client.beta.vaults` and `client.beta.vaults.credentials` work as at Anthropic, for `static_bearer` credentials (a
-token bound to one `mcp_server_url`) and `mcp_oauth` credentials (an OAuth access token camelRun refreshes, below). A
-session created with `vault_ids` sends each credential to the MCP server whose URL it is bound to, as
-`Authorization: Bearer <token>`. Code: `worker/src/compat/vaults.ts` (shared with the OpenAI facade),
-`worker/src/compat/vault-oauth.ts` (the refresh) and `worker/src/compat/anthropic/vaults.ts`.
+token bound to one `mcp_server_url`), `mcp_oauth` credentials (an OAuth access token camelRun refreshes, below) and
+`environment_variable` credentials (a secret the sandbox sees only as a placeholder). A session created with
+`vault_ids` sends each MCP credential to the MCP server whose URL it is bound to, as `Authorization: Bearer <token>`,
+and puts each `environment_variable` credential's placeholder in its sandbox (Environment variable credentials below).
+Code: `worker/src/compat/vaults.ts` (shared with the OpenAI facade), `worker/src/compat/vault-oauth.ts` (the refresh),
+`worker/src/compat/anthropic/vaults.ts` and `worker/src/lib/egress-secrets.ts`.
 
 | Anthropic | camelRun |
 |---|---|
 | `POST/GET /v1/vaults`, `GET/POST/DELETE /v1/vaults/:id`, `…/archive` | Supported. `display_name` (required, 1 to 255 characters), `metadata` (16 keys; `null` deletes a key on update). Lists are newest first, `include_archived` |
 | `POST/GET /v1/vaults/:id/credentials`, `GET/POST/DELETE …/credentials/:id`, `…/archive` | `static_bearer` supported. `token` and `display_name` and `metadata` can be updated; `mcp_server_url` is fixed (400) |
 | `auth.type: "mcp_oauth"` | Supported: `access_token`, `expires_at` (must be in the future), `refresh` (`client_id`, `refresh_token`, `token_endpoint`, `token_endpoint_auth` `none`, `client_secret_basic` or `client_secret_post`, `scope`, `resource`). Update: `access_token` (keeps the stored expiry unless `expires_at` is sent), `expires_at`, `refresh.refresh_token`, `refresh.scope` (`""` clears it), `refresh.token_endpoint_auth.client_secret` (the credential keeps its method). `mcp_server_url`, `token_endpoint`, `client_id` and `resource` are fixed (400) |
-| `auth.type: "environment_variable"` | `400`: camelRun's sandbox has no egress proxy that substitutes a secret, and putting the value in the sandbox would expose it to the code the agent runs |
+| `auth.type: "environment_variable"` | Supported: `secret_name`, `secret_value`, `networking` (`unrestricted`, or `limited` with 1 to 16 `allowed_hosts`) and `injection_location` (`header`, `body`). `secret_value`, `networking` and `injection_location` can be updated; `secret_name` is fixed (400) |
 | `…/credentials/:id/mcp_oauth_validate` | Supported (OAuth refresh below). A `static_bearer` credential is a `400` |
 | `vault_ids` on `POST /v1/sessions` | Supported. On session update it is a `400`, as at Anthropic (create-only) |
 
@@ -887,6 +889,67 @@ body; `scope` and `resource` (RFC 8707) are sent when set. A `refresh_token` in 
 - **Rollout.** An `mcp_oauth` create or update is refused with `503 overloaded_error` while the account's object still
   runs code from before this feature (Durable Object updates are deferred up to 24 hours); nothing is stored. An
   agent object on older code sends the stored token without the 401 refresh; the refresh before a turn still runs.
+
+### Environment variable credentials
+
+```python
+client.beta.vaults.credentials.create(
+    vault_id=vault.id,
+    auth={
+        "type": "environment_variable",
+        "secret_name": "NOTION_API_KEY",
+        "secret_value": "ntn_...",
+        "networking": {"type": "limited", "allowed_hosts": ["api.notion.com"]},
+        "injection_location": {"header": True},
+    },
+)
+```
+
+As at Anthropic:
+
+- **The sandbox holds a placeholder.** In a session with the credential's vault, `$NOTION_API_KEY` in bash is an
+  opaque value (`camelrun_ph_` and 43 random characters), never the secret. Each session gets its own placeholder per
+  credential; it starts with `camelrun_ph_` so a leaked one is easy to find.
+- **Substituted at egress.** When the sandbox sends an HTTPS request to a host the credential's `networking` allows,
+  camelRun's egress gateway replaces the placeholder with the secret, in request headers when `injection_location.header`
+  and in the body when `injection_location.body`. To any other host, or in a location that is off, the placeholder goes
+  out as it is. `allowed_hosts` entries are a bare host name (exact), an IPv4 address or `*.example.com` (subdomains,
+  not `example.com` itself); no scheme, port, path or IPv6. `unrestricted` substitutes for every host the environment
+  reaches.
+- **`injection_location`.** On create, omitted means both locations; an object's missing fields are `false`. On update,
+  each given field replaces the stored one. `null` (the object or a field) is a `400` ("omit the field instead"), and so
+  is a result with neither location. Reads return both fields.
+- **`secret_name`** is unique among a vault's active credentials (`409`), fixed after create, and must be ASCII letters,
+  digits and underscores, not starting with a digit. Names the sandbox needs are a `400`: `PATH`, `HOME`, the proxy and
+  CA variables (`HTTPS_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, …) and the `CAMELFS_`, `CAMELRUN_` and `CODEX_`
+  prefixes. When several vaults of a session have the name, the first vault in `vault_ids` wins.
+- **What does not work** (as at Anthropic): clients that compute something from the secret (a request signature such as
+  AWS SigV4, `Authorization: Basic` with the placeholder inside base64) or validate its format locally; a token the
+  service returns (an OAuth exchange) arrives in the sandbox as it is.
+- **Both networks apply.** The environment's own `networking` decides what the sandbox can reach; the credential's
+  decides where the secret goes.
+
+camelRun's choices:
+
+- **Rotation takes effect on the next request.** The gateway reads and decrypts the credential for each request that
+  carries its placeholder, so a new `secret_value`, `networking` or `injection_location` applies to the next request of
+  a running session, mid-turn included. A credential added to a session's vault, or archived or deleted, changes the
+  sandbox's variables at the session's next event (the placeholder of a credential that stays is kept).
+- **No silent fallback.** When a request carries the placeholder of a credential that is archived or deleted, or whose
+  secret does not decrypt, or the vault cannot be read, the gateway does not send it: the sandbox gets `502` with
+  `X-Camelrun-Egress: credential_unavailable` and a message naming the variable.
+- **HTTPS only.** Plain HTTP is never substituted. Every HTTPS request of the session's VM goes through the gateway,
+  under `unrestricted` environment networking too (any host stays reachable; other protocols leave directly as
+  before), so the VM trusts the platform's interception CA (`SSL_CERT_FILE` and the other CA variables are set as
+  under limited networking). Request bodies up to 8 MiB are substituted whole (exact `Content-Length`); larger or
+  unknown-length bodies stream (chunked).
+- **Multiagent threads** inherit the session agent's variables (same placeholders), as vault credentials apply to
+  every thread at Anthropic.
+- **Where the secret lives.** Sealed in the vault (`VAULT_SECRET`, AES-GCM, bound to the tenant, facade and credential
+  id), and decrypted only in the gateway for the request it goes into. It is never in the sandbox, the agent's config
+  (which holds the name, placeholder and credential id: `egressSecrets` on `GET /v2/agents/:key`), run events, the
+  workspace or logs. A service that echoes the secret back in its response does put it in the sandbox: camelRun does
+  not rewrite responses.
 
 ## Networking
 
@@ -1018,7 +1081,7 @@ echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRu
 | `POST/GET /v1/memory_stores/:id/memories`, `GET/POST/PATCH/DELETE …/memories/:id` | Supported | Conflicts, preconditions, `path_prefix`, `depth`, `view` |
 | `GET /v1/memory_stores/:id/memory_versions`, `GET …/memory_versions/:id` | Supported | Content read from the commit that wrote each version |
 | `POST …/memory_versions/:id/redact` | Not supported | 400: camelFS history cannot be rewritten |
-| `/v1/vaults`, `/v1/vaults/:id/credentials` | Partial | `static_bearer` and `mcp_oauth` credentials (refreshed by camelRun) and `mcp_oauth_validate`, injected as the bound MCP server's `Authorization` header. `environment_variable` credentials are a 400 (Vaults above) |
+| `/v1/vaults`, `/v1/vaults/:id/credentials` | Partial | `static_bearer` and `mcp_oauth` credentials (refreshed by camelRun) and `mcp_oauth_validate`, injected as the bound MCP server's `Authorization` header; `environment_variable` credentials, substituted at egress (Vaults above) |
 | `POST/GET /v1/skills`, `GET/DELETE /v1/skills/:id` | Supported | Custom skills, the non-beta shapes; camelRun's store limits (512 KiB of UTF-8 text, 50 files). `source=anthropic` and the `skills-2025-10-02` beta shapes are a 400 (see Skills) |
 | `POST/GET /v1/skills/:id/versions`, `GET/DELETE …/versions/:version` | Supported | Newest first; `latest` resolves; the only version cannot be deleted. `…/versions/:version/content` (download) is a 400 |
 | `multiagent` | Partial | The subagents roster (`multiagent_20261001` with `workflows` disabled, and `coordinator`). Dynamic workflows and the advisor are a 400 (Multiagent sessions) |
@@ -1030,9 +1093,9 @@ echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRu
 - **Multiagent: roster only.** No dynamic workflow runs and no advisor; threads that would need the session's client
   (custom tools, `always_ask`) are refused, and so are environments with packages (Multiagent sessions).
 - **No `gem` packages** (the image has no Ruby; above). `apt` installs from Debian trixie only, not Ubuntu.
-- **Vaults hold MCP credentials only.** `environment_variable` credentials (no secret-substituting egress proxy) are
-  refused with a 400. A rotated or archived credential reaches a session at its next event, not inside a turn already
-  running (an OAuth refresh on a 401 is used at once). No `vault_credential.refresh_failed` webhook.
+- **Vault credentials.** A rotated or archived MCP credential reaches a session at its next event, not inside a turn
+  already running (an OAuth refresh on a 401 is used at once; an `environment_variable` credential's rotation reaches
+  its next request). No `vault_credential.refresh_failed` webhook.
 - **`user_location` localizes by country only**, and only on the exa, brave and parallel search providers (Tool
   selection above); each search result says which fields were not used. `permission_policy: auto` is refused.
 - **No documents in.** Document blocks in `user.message` are rejected (images are supported). A custom tool result's

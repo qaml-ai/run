@@ -8,6 +8,7 @@ import type { AgentDO } from "./agent-do.ts";
 import type { VoiceCallDO } from "./voice-call-do.ts";
 import type { CamelfsLineageDO } from "./camelfs/lineage-do.ts";
 import type { WorkspaceAccess } from "./lib/workspace-access.ts";
+import type { EgressSecretBinding } from "./lib/egress-secrets.ts";
 import type { SandboxEnvironment } from "./lib/sandbox-env.ts";
 import type { DelegateRoster } from "./lib/delegate-roster.ts";
 import type { VmSize } from "./lib/vm-size.ts";
@@ -449,6 +450,12 @@ export interface AgentConfig {
    * default (`CAMELFS_CONTAINER_INSTANCE`, `standard-1`), which is never stored.
    */
   instanceType?: VmSize;
+  /**
+   * `environment_variable` vault credentials of the facades (`lib/egress-secrets.ts`): each is a placeholder in the
+   * sandbox's environment, replaced by the egress gateway on requests to the credential's allowed hosts. Set only by
+   * the facades (never the public `/v2` input); no secret.
+   */
+  egressSecrets?: EgressSecretBinding[];
   createdAt: number;
   updatedAt: number;
 }

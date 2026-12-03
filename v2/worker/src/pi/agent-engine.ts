@@ -893,6 +893,7 @@ export class PiAgentEngine {
       tmpEntries: this.tmpEntries,
       ensureRepo: () => this.host.ensureAgentRepository(),
       getNetwork: () => this.host.getConfig().network,
+      getEgressSecrets: () => this.host.getConfig().egressSecrets,
       // Read per call: a config change takes effect at the next command (the VM is replaced, never reused).
       getWorkspaceAccess: () => this.host.getConfig().workspace,
       resolveEnvironment: () => this.resolveSandboxEnvironment(ENVIRONMENT_COMMAND_WAIT_MS),
