@@ -1073,11 +1073,11 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
         return true;
       },
     );
-    // Omitted: camelRun's default (standard-1), outside OpenAI's tiers ("null when unknown or outside the public tiers").
+    // Omitted: camelRun's default (standard-2), not OpenAI's default tier (medium): reported as null.
     const session = await agents.sessions.create({ agent_id: agentId, environment: { type: "openai_hosted" } });
     assert.equal((session.environment as { container_size?: unknown }).container_size, null);
     const agentRes = await fetch(`${base}/v2/agents/oai_${session.id}`, { headers: { authorization: `Bearer ${keyA}` } });
-    assert.equal(((await agentRes.json()) as { sandbox?: { instanceType?: string } }).sandbox?.instanceType, "standard-1");
+    assert.equal(((await agentRes.json()) as { sandbox?: { instanceType?: string } }).sandbox?.instanceType, "standard-2");
     await agents.sessions.delete(session.id);
   });
 
@@ -1138,10 +1138,10 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
         assert.equal(((await sdk.sessions.retrieve(s.id)).environment as { container_size?: unknown }).container_size, size);
         assert.equal(await instanceTypeOf(s.id), instanceType);
       }
-      // Omitted: camelRun's default, standard-1, reported as null (none of OpenAI's tiers).
+      // Omitted: camelRun's default, standard-2, reported as null (OpenAI's default is medium).
       const plain = await sdk.sessions.create({ agent_id: agent.id, environment: { type: "openai_hosted" } });
       assert.equal((plain.environment as { container_size?: unknown }).container_size, null);
-      assert.equal(await instanceTypeOf(plain.id), "standard-1");
+      assert.equal(await instanceTypeOf(plain.id), "standard-2");
       // A stored environment's tier applies to each session that names it.
       const env = await sdk.environments.create({ environment: { type: "openai_hosted", container_size: "small" } } as never);
       const onEnv = await sdk.sessions.create({ agent_id: agent.id, environment: { type: "openai_hosted", environment_id: env.id } as never });
@@ -1149,7 +1149,7 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
       assert.equal(await instanceTypeOf(onEnv.id), "standard-2");
       // No sandbox: the default.
       const none = await sdk.sessions.create({ agent_id: agent.id, environment: { type: "none" } });
-      assert.equal(await instanceTypeOf(none.id), "standard-1");
+      assert.equal(await instanceTypeOf(none.id), "standard-2");
       // A session update keeps its size.
       const large = (await sdk.sessions.create({ agent_id: agent.id, environment: { type: "openai_hosted", container_size: "large" } })).id;
       await sdk.sessions.update(large, { metadata: { k: "v" } });

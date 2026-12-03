@@ -356,7 +356,7 @@ async function resolveEnvironment(
 /**
  * The session's `container_size`: the tier asked for, which becomes the session agent's `sandbox.instanceType`
  * (`OPENAI_CONTAINER_INSTANCE_TYPES`: small → standard-2, medium → standard-3, large → standard-4). Omitted, the session
- * runs at camelRun's default (`standard-1`, 1/2 vCPU and 4 GiB), which is none of OpenAI's tiers, so it is reported as
+ * runs at camelRun's default (`standard-2`, 1 vCPU and 6 GiB): not OpenAI's default (`medium`), so it is reported as
  * `null` ("unknown or outside the public tiers", as OpenAI's type allows). A deployment that cannot size VMs
  * (`CAMELFS_VM_SIZES` off: a local or self-hosted daemon) refuses a tier with a 400, never runs it at another size.
  */

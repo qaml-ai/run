@@ -51,20 +51,22 @@ describe("resolveAgentPolicy", () => {
   it("splits sandbox.instanceType from the environment; the default is stored as none", () => {
     assert.deepEqual(resolveAgentPolicy(SIZES, { sandbox: { instanceType: "standard-3" } }), { sandbox: null, instanceType: "standard-3" });
     assert.deepEqual(
-      resolveAgentPolicy(SIZES, { sandbox: { packages: { pip: ["requests"] }, instanceType: "standard-2" } }),
-      { sandbox: { packages: { pip: ["requests"] } }, instanceType: "standard-2" },
+      resolveAgentPolicy(SIZES, { sandbox: { packages: { pip: ["requests"] }, instanceType: "standard-1" } }),
+      { sandbox: { packages: { pip: ["requests"] } }, instanceType: "standard-1" },
     );
     // A later layer's sandbox replaces both: naming no instance type is the default.
     assert.deepEqual(resolveAgentPolicy(SIZES, { sandbox: { instanceType: "standard-4" } }, { sandbox: { packages: { npm: ["tsx"] } } }), {
       sandbox: { packages: { npm: ["tsx"] } },
       instanceType: null,
     });
-    assert.deepEqual(resolveAgentPolicy(SIZES, { sandbox: { instanceType: "standard-1" } }), { sandbox: null, instanceType: null });
+    // standard-2 is the default (stored as none); standard-1, the cheaper option, is a size of its own.
+    assert.deepEqual(resolveAgentPolicy(SIZES, { sandbox: { instanceType: "standard-2" } }), { sandbox: null, instanceType: null });
+    assert.deepEqual(resolveAgentPolicy(SIZES, { sandbox: { instanceType: "standard-1" } }), { sandbox: null, instanceType: "standard-1" });
     assert.throws(() => resolveAgentPolicy(SIZES, { sandbox: { instanceType: "large" as never } }), /instanceType/);
     // Without sizes the default is still accepted; another size is a named 501, never the default instead.
-    assert.deepEqual(resolveAgentPolicy(NO_SIZES, { sandbox: { instanceType: "standard-1" } }), { sandbox: null, instanceType: null });
+    assert.deepEqual(resolveAgentPolicy(NO_SIZES, { sandbox: { instanceType: "standard-2" } }), { sandbox: null, instanceType: null });
     assert.throws(
-      () => resolveAgentPolicy(NO_SIZES, { sandbox: { instanceType: "standard-2" } }),
+      () => resolveAgentPolicy(NO_SIZES, { sandbox: { instanceType: "standard-1" } }),
       (err: unknown) => (err as { status?: number; code?: string }).status === 501 && (err as { code?: string }).code === "instance_type_unsupported",
     );
   });
@@ -136,7 +138,7 @@ describe("agents made from definitions, channels and imports", () => {
     const { builtinTools, approvalRequired, network, workspace, sandbox } = got.body;
     return { builtinTools, approvalRequired, network, workspace, sandbox };
   };
-  const limited = { builtinTools: [], approvalRequired: ["bash"], network: { allowedHosts: ["example.com"] }, workspace: { readOnlyPaths: ["ref"] }, sandbox: { instanceType: "standard-1" } };
+  const limited = { builtinTools: [], approvalRequired: ["bash"], network: { allowedHosts: ["example.com"] }, workspace: { readOnlyPaths: ["ref"] }, sandbox: { instanceType: "standard-2" } };
 
   before(async () => {
     fake = createServer((req, res) => {

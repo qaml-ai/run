@@ -23,7 +23,7 @@
     "AUTO_SUSPEND_MODE": "log",
     "STRIPE_MODE": "test",
     "CAMELFS_BACKEND": "cloudflare",
-    "CAMELFS_CONTAINER_INSTANCE": "standard-1",
+    "CAMELFS_CONTAINER_INSTANCE": "standard-2",
     // "on": an agent's sandbox.instanceType (standard-1 to standard-4) starts its workspace at that size. VM time is
     // billed at Cloudflare's cost for the size (worker/src/lib/vm-size.ts).
     "CAMELFS_VM_SIZES": "on",

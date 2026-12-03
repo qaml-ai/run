@@ -5,7 +5,7 @@ import { decodeVmLineage, getObject } from "./objects.ts";
 import { hostMatches, sandboxAllowedHosts, sandboxNetworkKey, type NetworkPolicy } from "../lib/network-policy.ts";
 import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
 import { DEBIAN_MIRROR_HOSTS, DEBIAN_SNAPSHOT_HOST, ENV_HOLDER_PROTOCOL, installsPackages, systemPackages, type SandboxEnvironment, type SandboxEnvStatus } from "../lib/sandbox-env.ts";
-import { isVmSize, VM_SIZES, vmSizeKey, vmSizesSupported, vmStartInstance, type VmSize } from "../lib/vm-size.ts";
+import { deploymentVmSize, isVmSize, VM_SIZES, vmSizeKey, vmSizesSupported, vmStartInstance, type VmSize } from "../lib/vm-size.ts";
 
 declare global {
   namespace Cloudflare {
@@ -238,7 +238,8 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     }
     const hosts = network ? sandboxAllowedHosts(network) : null;
     if (size !== undefined && size !== null && !isVmSize(size)) throw new ApiError(400, "invalid_instance_type", `instance type must be one of ${VM_SIZES.join(", ")}`);
-    if (size && !vmSizesSupported(this.env)) {
+    // The deployment's default runs anywhere; another size needs CAMELFS_VM_SIZES=on.
+    if (size && size !== deploymentVmSize(this.env) && !vmSizesSupported(this.env)) {
       throw new ApiError(501, "instance_type_unsupported", "This camelfs deployment cannot start a VM at a chosen instance type (CAMELFS_VM_SIZES is not on)");
     }
     const boundEnv = await this.ctx.storage.get<VmEnvironment>(ENV_BIND_KEY);
@@ -979,6 +980,7 @@ export async function prestartContainer(
   vmId: string,
   network: NetworkPolicy | null,
   environment?: VmEnvironment | null,
+  /** The instance type the VM runs at, always named (the lineage resolves the default): the container is bound to it. */
   size?: VmSize | null,
 ): Promise<{ coldStarted: boolean; bootMs: number; execReadyMs: number; hopMs: number; initMs: number } | null> {
   const ns = env.CAMELFS_CONTAINER_DO;
@@ -988,17 +990,17 @@ export async function prestartContainer(
   if (environment && (env.CAMELFS_CONTAINER_URL || !ns)) {
     throw new ApiError(501, "environment_unsupported", "This camelfs deployment cannot boot a VM from an environment's snapshot");
   }
-  if (size && (!ns || !vmSizesSupported(env))) {
+  if (size && size !== deploymentVmSize(env) && (!ns || !vmSizesSupported(env))) {
     throw new ApiError(501, "instance_type_unsupported", "This camelfs deployment cannot start a VM at a chosen instance type (it needs Cloudflare Containers with CAMELFS_VM_SIZES=on)");
   }
   if (!ns) return null;
   const calledAt = Date.now();
-  // Only a sized VM passes a size: a container DO from before sizes is never sent an argument it does not know.
+  // A container DO is new per VM (its id is the VM's), so it runs this code: it binds and echoes the named size.
   const started = size
     ? await ns.get(ns.idFromName(vmId)).prestart(vmId, network, environment ?? null, size)
     : await ns.get(ns.idFromName(vmId)).prestart(vmId, network, environment ?? null);
   // A container DO from before environments (or sizes) ignores the field and echoes none: refused, never the bare
-  // image or the default size.
+  // image or another size.
   assertSandboxPolicyConfirmed("the workspace container", {
     networkKey: sandboxNetworkKey(network),
     accessKey: "",

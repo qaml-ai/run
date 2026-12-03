@@ -177,7 +177,7 @@ test("0-priced and variable OpenRouter routers bill OpenRouter's reported cost, 
 
 test("no default price and no bare-id price: unknown is unknown", async () => {
   assert.throws(() => calculatePiCostUsd("acme/not-a-model", 1000, 1000), (e: unknown) => (e as ApiError).code === "model_price_unknown");
-  assert.equal(calculatePiCostUsd("acme/not-a-model", 0, 0, 1000), 0.00002056, "VM time alone is still costed (standard-1, Cloudflare's cost)");
+  assert.equal(calculatePiCostUsd("acme/not-a-model", 0, 0, 1000), 0.00003584, "VM time alone is still costed (standard-2, the default, at Cloudflare's cost)");
   // gpt-5 is OpenAI's: under another provider it is not priced as OpenAI's model.
   assert.equal(lookupCatalogModel("acme/gpt-5"), undefined);
   assert.equal(hasKnownModelPrice("acme/gpt-5"), false);

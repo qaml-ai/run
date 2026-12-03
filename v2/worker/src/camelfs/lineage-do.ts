@@ -29,7 +29,7 @@ import {
 import { reportEnvironmentRestoreFailed } from "./environments.ts";
 import { normalizeNetworkPolicy, sandboxNetworkKey, type NetworkPolicy } from "../lib/network-policy.ts";
 import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
-import { isVmSize, VM_SIZES, vmSizeKey, type VmSize } from "../lib/vm-size.ts";
+import { effectiveVmSize, isVmSize, VM_SIZES, vmSizeKey, type VmSize } from "../lib/vm-size.ts";
 import { boundExecOutput } from "../lib/exec-output.ts";
 import {
   accessFromKey,
@@ -110,7 +110,7 @@ interface VmRow {
   /** `sandboxNetworkKey` of the policy the VM was booted under ("" unrestricted). */
   network_key: string;
   env_key?: string;
-  /** `vmSizeKey` of the instance type the VM's container started at ("": the deployment's default). */
+  /** The instance type the VM's container started at, always named ("": a VM booted before sizes). */
   size_key?: string;
   /** `workspaceAccessKey` of the read-only policy the VM was mounted under ("" writable). */
   access_key: string;
@@ -154,7 +154,7 @@ export interface CamelFsVmRow {
   busyUntil: number;
   /** VM time charged for the commands this VM ran. */
   billedMs: number;
-  /** The instance type its container started at ("": the deployment's default). */
+  /** The instance type its container started at ("": a VM booted before sizes). */
   sizeKey: string;
 }
 
@@ -2212,7 +2212,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const envKey = environment?.envKey ?? "";
     const size = req.size ?? null;
     if (size !== null && !isVmSize(size)) throw new ApiError(400, "invalid_instance_type", `instance type must be one of ${VM_SIZES.join(", ")}`);
+    // The caller's form ("" for the deployment's default) is what it confirms; the row and the container hold the
+    // instance type the VM really runs at, always named, so a VM booted at another default is never reused as this one.
     const sizeKey = vmSizeKey(size);
+    const effective = effectiveVmSize(size, this.env);
 
     await getTenantStub(this.env,meta.tenant_id).assertAbuseAdmission();
     lap("admissionMs");
@@ -2220,7 +2223,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (
       existing && existing.holder === holder &&
       ((existing.network_key ?? "") !== networkKey || (existing.access_key ?? "") !== accessKey || (existing.env_key ?? "") !== envKey ||
-        (existing.size_key ?? "") !== sizeKey)
+        (existing.size_key ?? "") !== effective)
     ) {
       // Booted under another network, workspace or environment policy: sync its workspace (a read-only one has
       // nothing to sync) and replace it. A VM's policy never changes in place.
@@ -2260,7 +2263,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             networkKey: existing.network_key ?? "",
             accessKey: existing.access_key ?? "",
             envKey: existing.env_key ?? "",
-            sizeKey: existing.size_key ?? "",
+            sizeKey,
           };
         }
         await this.markVmLost(existing.vm_id, "session missing on reuse probe");
@@ -2297,7 +2300,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const kind = network ? "limited" : environment ? "environment" : "cold";
     const bootFrom: VmBootFrom = environment ? "environment" : "image";
     const vmId = encodeVmId(meta.lineage);
-    const starting = timed("containerStartMs", () => prestartContainer(this.env, vmId, network, environment, size));
+    const starting = timed("containerStartMs", () => prestartContainer(this.env, vmId, network, environment, effective));
     const admitting = timed("admitVmMs", () => getTenantStub(this.env, meta.tenant_id).admitAbuseVm(vmId, meta.lineage));
     const [admitted, started] = await Promise.allSettled([admitting, starting]);
     marks.parallelMs = Date.now() - parallelAt;
@@ -2388,7 +2391,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       networkKey,
       accessKey,
       envKey,
-      sizeKey,
+      effective,
     );
     await this.scheduleReapAlarm();
     logVmBoot(this.env, { vmId, tenantId: meta.tenant_id, holder }, marks, Date.now() - requestedAt, kind, bootFrom);
@@ -2557,7 +2560,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if (req.envKey !== undefined && (vm.env_key ?? "") !== req.envKey) {
       throw new ApiError(410, "vm_stopped", `vm "${vmId}" runs another sandbox environment`);
     }
-    if (req.sizeKey !== undefined && (vm.size_key ?? "") !== req.sizeKey) {
+    if (req.sizeKey !== undefined && (vm.size_key ?? "") !== (req.sizeKey === "" ? effectiveVmSize(null, this.env) : req.sizeKey)) {
+      // A VM booted before sizes (size_key "") or at another default is replaced, never run as this size.
       throw new ApiError(410, "vm_stopped", `vm "${vmId}" runs at another instance type`);
     }
     if (req.accessKey !== undefined && (vm.access_key ?? "") !== req.accessKey) {
@@ -2637,6 +2641,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const stderrTruncated = Boolean(execOut.stderrTruncated) || stderr.truncated;
     const responseFor = (commit: CamelFsVmExecResult["commit"]): CamelFsVmExecResult => ({
       execId,
+      // The instance type this VM runs at: what its VM time is billed at.
+      ...(isVmSize(vm.size_key) ? { instanceType: vm.size_key } : {}),
       exitCode: execOut.exitCode,
       stdout: stdout.text,
       stderr: stderr.text,

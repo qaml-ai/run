@@ -34,7 +34,7 @@
     // test until you take payments with a live Stripe key.
     "STRIPE_MODE": "test",
     "CAMELFS_BACKEND": "cloudflare",
-    "CAMELFS_CONTAINER_INSTANCE": "standard-1",
+    "CAMELFS_CONTAINER_INSTANCE": "standard-2",
     // "on": an agent's sandbox.instanceType (standard-1 to standard-4) starts its workspace at that size.
     "CAMELFS_VM_SIZES": "on",
     // A model one of your platform keys serves (GET /v2/models lists them).

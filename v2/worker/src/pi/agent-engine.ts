@@ -101,7 +101,7 @@ import { callWebhookTool, createCodemodeFsGlobals, executeWebFetch, executeWebho
 import { urlHostAllowed } from "../lib/network-policy.ts";
 import { readySandboxEnvironment } from "../camelfs/environments.ts";
 import type { VmEnvironment } from "../camelfs/container-do.ts";
-import { effectiveVmSize, type VmSize } from "../lib/vm-size.ts";
+import type { VmSize } from "../lib/vm-size.ts";
 
 /** How long a bash command waits for its environment's build (packages install once, then every VM boots ready). */
 const ENVIRONMENT_COMMAND_WAIT_MS = 10 * 60_000;
@@ -928,7 +928,7 @@ export class PiAgentEngine {
         if (Number.isFinite(billableMs) && billableMs > 0) {
           opts?.onBillableMs?.(billableMs);
         }
-        const pending = this.recordVmBillableMs(billableMs, effectiveVmSize(size, this.host.env), opts?.standaloneByok, opts?.standaloneModel);
+        const pending = this.recordVmBillableMs(billableMs, size, opts?.standaloneByok, opts?.standaloneModel);
         this.host.ctx.waitUntil(pending);
         opts?.onStandaloneSettlement?.(pending);
       },

@@ -92,7 +92,7 @@ describe("sandbox.instanceType: native API, VM boots and per-size VM billing", (
         CAMELFS_URL: "",
         CAMELFS_CONTAINER_URL: containers.controlUrl,
         CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
-        CAMELFS_CONTAINER_INSTANCE: "standard-1",
+        CAMELFS_CONTAINER_INSTANCE: "standard-2",
         CAMELFS_VM_SIZES: "on",
         CAMELFS_TEST_HOOKS: "true",
         DEFAULT_MODEL: "mock/default",
@@ -156,8 +156,8 @@ describe("sandbox.instanceType: native API, VM boots and per-size VM billing", (
     // No sandbox: the default, reported.
     const created = await put({});
     assert.equal(created.status, 201, JSON.stringify(created.body));
-    assert.deepEqual(created.body.sandbox, { instanceType: "standard-1" });
-    assert.deepEqual(await get(), { instanceType: "standard-1" });
+    assert.deepEqual(created.body.sandbox, { instanceType: "standard-2" });
+    assert.deepEqual(await get(), { instanceType: "standard-2" });
 
     const sized = await put({ sandbox: { instanceType: "standard-3" } });
     assert.equal(sized.status, 200, JSON.stringify(sized.body));
@@ -173,13 +173,15 @@ describe("sandbox.instanceType: native API, VM boots and per-size VM billing", (
     assert.equal((await put({ sandbox: { instanceType: "standard-4" } })).status, 200);
     assert.deepEqual(await get(), { instanceType: "standard-4" });
     assert.equal((await put({ sandbox: {} })).status, 200);
-    assert.deepEqual(await get(), { instanceType: "standard-1" });
-    assert.equal((await put({ sandbox: { instanceType: "standard-2" } })).status, 200);
-    assert.equal((await put({ sandbox: null })).status, 200);
-    assert.deepEqual(await get(), { instanceType: "standard-1" });
-    // Naming the default is the default.
+    assert.deepEqual(await get(), { instanceType: "standard-2" });
+    // standard-1, the cheaper option, is kept as asked.
     assert.equal((await put({ sandbox: { instanceType: "standard-1" } })).status, 200);
     assert.deepEqual(await get(), { instanceType: "standard-1" });
+    assert.equal((await put({ sandbox: null })).status, 200);
+    assert.deepEqual(await get(), { instanceType: "standard-2" });
+    // Naming the default is the default.
+    assert.equal((await put({ sandbox: { instanceType: "standard-2" } })).status, 200);
+    assert.deepEqual(await get(), { instanceType: "standard-2" });
   });
 
   it("boots the VM at its size, bills each command at that size's Cloudflare cost, and replaces the VM on a change", async () => {
@@ -205,6 +207,11 @@ describe("sandbox.instanceType: native API, VM boots and per-size VM billing", (
       assert.ok(Math.abs(usage.costUsd - (usage.vmUsd! + calculateAgentTimeCostUsd(usage.agentMs ?? 0))) < 2e-8, JSON.stringify(usage));
     };
 
+    // The default first: the VM's row names standard-2 and VM time is billed at it.
+    assert.ok((await put(null)).status < 300);
+    expectCharge(await run(), "standard-2");
+    assert.equal((await vms(repo.lineage)).find((v) => v.state === "running")?.sizeKey, "standard-2");
+
     assert.ok((await put("standard-3")).status < 300);
     const first = await run();
     expectCharge(first, "standard-3");
@@ -216,19 +223,25 @@ describe("sandbox.instanceType: native API, VM boots and per-size VM billing", (
     assert.equal((await vms(repo.lineage)).filter((v) => v.state === "running").length, 1);
     assert.equal((await vms(repo.lineage)).find((v) => v.state === "running")?.vmId, sizedVm!.vmId);
 
-    // A change applies at the next command: the standard-3 VM is synced and replaced by one at the default size.
+    // A change applies at the next command: the standard-3 VM is synced and replaced by one at the default size,
+    // whose row names the size it runs at (standard-2), and which is billed at it.
     assert.ok((await put(null)).status < 300);
     const second = await run();
-    expectCharge(second, "standard-1");
+    expectCharge(second, "standard-2");
     const after = await vms(repo.lineage);
     const running = after.filter((v) => v.state === "running");
     assert.equal(running.length, 1, JSON.stringify(after));
     assert.notEqual(running[0]!.vmId, sizedVm!.vmId);
-    assert.equal(running[0]!.sizeKey, "");
+    assert.equal(running[0]!.sizeKey, "standard-2");
     assert.notEqual(after.find((v) => v.vmId === sizedVm!.vmId)?.state, "running");
 
-    // The same VM time costs 2.97x at standard-3 what it does at standard-1 ($0.00006112 / $0.00002056 per second).
+    // The cheaper option: standard-1, billed at its own price.
+    assert.ok((await put("standard-1")).status < 300);
+    expectCharge(await run(), "standard-1");
+    assert.equal((await vms(repo.lineage)).find((v) => v.state === "running")?.sizeKey, "standard-1");
+
     assert.equal(calculateVmCostUsd(1000, "standard-3"), 0.00006112);
+    assert.equal(calculateVmCostUsd(1000, "standard-2"), 0.00003584);
     assert.equal(calculateVmCostUsd(1000, "standard-1"), 0.00002056);
     await camel.close();
   });

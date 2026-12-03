@@ -245,15 +245,18 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     reused under another environment. A backend without container snapshots (a local daemon override) refuses it
     (`501 environment_unsupported`). Limits: 500 packages per manager, 50 setup commands of up to 64 KiB, 100
     variables, 100 files (768 KiB of base64), 1 MiB as JSON in all, a 12-minute install.
-  - `sandbox.instanceType` sizes the agent's VM: `standard-1` (the default: 1/2 vCPU, 4 GiB memory, 8 GB disk),
-    `standard-2` (1 vCPU, 6 GiB, 12 GB), `standard-3` (2 vCPU, 8 GiB, 16 GB) or `standard-4` (4 vCPU, 12 GiB, 20 GB),
+  - `sandbox.instanceType` sizes the agent's VM: `standard-2` (the default: 1 vCPU, 6 GiB memory, 12 GB disk),
+    `standard-1` (the cheaper option: 1/2 vCPU, 4 GiB, 8 GB), `standard-3` (2 vCPU, 8 GiB, 16 GB) or `standard-4` (4 vCPU, 12 GiB, 20 GB),
     Cloudflare Containers' instance types. It may stand alone (`sandbox: { instanceType: "standard-2" }`, the bare
     image) or with an environment, whose one snapshot serves every size. `sandbox` is replaced as a whole: one without
     `instanceType` returns to the default, `null` clears both, and an upsert without `sandbox` keeps both. Any other
     value is `400 invalid_instance_type`. A deployment that cannot choose a size (a local or self-hosted daemon, or
-    `CAMELFS_VM_SIZES` off) accepts the default and answers `501 instance_type_unsupported` for any other size; a VM
+    `CAMELFS_VM_SIZES` off) accepts its default (the size its `CAMELFS_CONTAINER_INSTANCE` declares: `standard-1` in
+    the self-host configs) and answers `501 instance_type_unsupported` for any other size; a VM
     never runs at a size other than the one asked for. The upsert response and `GET /v2/agents/:idOrKey` always carry
-    the effective size, `sandbox.instanceType`. The size is pinned when a VM boots: a change applies at the agent's
+    the effective size, `sandbox.instanceType`. An agent that names no size follows the deployment's default, so it
+    moved from `standard-1` to `standard-2` when the default did; name `standard-1` to keep the cheaper size. The size
+    is pinned when a VM boots (a VM booted at an earlier default is replaced, never reused): a change applies at the agent's
     next command, which syncs the running VM's workspace, stops it (its processes end) and boots one at the new size;
     a command already running finishes at the old size. Delegated children run at their parent's size. VM time is
     billed per command at the size's Cloudflare cost with no margin (`docs/pricing.md`): per second $0.00002056 at

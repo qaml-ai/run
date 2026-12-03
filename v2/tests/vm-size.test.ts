@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { billedInstanceType } from "../worker/src/pi/camelfs-env.ts";
 import { assertSandboxPolicyConfirmed, requiredSandboxPolicyVersion, sandboxPolicyKey, sandboxPolicyKeys } from "../worker/src/lib/sandbox-policy.ts";
 import {
   CF_CONTAINER_RATES,
@@ -35,17 +36,17 @@ describe("the instance types", () => {
       "standard-4": { vcpu: 4, memoryGib: 12, diskGb: 20 },
     });
   });
-  it("default to the deployment's CAMELFS_CONTAINER_INSTANCE, standard-1 when unset, and refuse an unknown one", () => {
-    assert.equal(deploymentVmSize({}), "standard-1");
-    assert.equal(deploymentVmSize({ CAMELFS_CONTAINER_INSTANCE: "standard-2" }), "standard-2");
+  it("default to the deployment's CAMELFS_CONTAINER_INSTANCE, standard-2 when unset, and refuse an unknown one", () => {
+    assert.equal(deploymentVmSize({}), "standard-2");
+    assert.equal(deploymentVmSize({ CAMELFS_CONTAINER_INSTANCE: "standard-1" }), "standard-1");
     assert.throws(() => deploymentVmSize({ CAMELFS_CONTAINER_INSTANCE: "basic" }), (err: unknown) => err instanceof ApiError && err.code === "instance_type_misconfigured");
-    assert.equal(effectiveVmSize(null, {}), "standard-1");
+    assert.equal(effectiveVmSize(null, {}), "standard-2");
     assert.equal(effectiveVmSize("standard-3", {}), "standard-3");
   });
   it("start a VM at its own type, else the deployment's", () => {
     assert.equal(vmStartInstance("standard-4", { CAMELFS_CONTAINER_INSTANCE: "standard-1" }), "standard-4");
     assert.equal(vmStartInstance(null, { CAMELFS_CONTAINER_INSTANCE: "standard-2" }), "standard-2");
-    assert.equal(vmStartInstance(null, {}), "standard-1");
+    assert.equal(vmStartInstance(null, {}), "standard-2");
   });
   it("apply only on Cloudflare Containers with CAMELFS_VM_SIZES=on", () => {
     const ns = {} as never;
@@ -57,10 +58,12 @@ describe("the instance types", () => {
 });
 
 describe("normalizeInstanceType", () => {
-  it("takes a size, stores the default as none, and null for the default", () => {
-    assert.equal(normalizeInstanceType("standard-2", SIZES_ON), "standard-2");
+  it("takes a size, stores the default (standard-2) as none, and null for the default", () => {
+    assert.equal(normalizeInstanceType("standard-1", SIZES_ON), "standard-1");
     assert.equal(normalizeInstanceType("standard-4", SIZES_ON), "standard-4");
-    assert.equal(normalizeInstanceType("standard-1", SIZES_ON), null);
+    assert.equal(normalizeInstanceType("standard-2", SIZES_ON), null);
+    // A deployment whose default is standard-1 stores standard-2 as a size of its own.
+    assert.equal(normalizeInstanceType("standard-2", { ...SIZES_ON, CAMELFS_CONTAINER_INSTANCE: "standard-1" }), "standard-2");
     assert.equal(normalizeInstanceType(null, SIZES_ON), null);
     assert.equal(normalizeInstanceType(undefined, SIZES_ON), null);
   });
@@ -73,7 +76,11 @@ describe("normalizeInstanceType", () => {
     }
   });
   it("refuses another size than the default where sizes are off (a self-hosted daemon), never runs the default instead", () => {
-    assert.equal(normalizeInstanceType("standard-1", {}), null);
+    assert.equal(normalizeInstanceType("standard-2", {}), null);
+    // The self-host configs declare standard-1, the size their container is: that is their one size.
+    assert.equal(normalizeInstanceType("standard-1", { CAMELFS_CONTAINER_INSTANCE: "standard-1" }), null);
+    assert.throws(() => normalizeInstanceType("standard-2", { CAMELFS_CONTAINER_INSTANCE: "standard-1" }), (err: unknown) => err instanceof ApiError && err.code === "instance_type_unsupported");
+    assert.throws(() => normalizeInstanceType("standard-1", {}), (err: unknown) => err instanceof ApiError && err.code === "instance_type_unsupported");
     assert.throws(() => normalizeInstanceType("standard-3", {}), (err: unknown) => err instanceof ApiError && err.status === 501 && err.code === "instance_type_unsupported");
     assert.throws(
       () => normalizeInstanceType("standard-3", { CAMELFS_VM_SIZES: "on", CAMELFS_CONTAINER_DO: {} as never, CAMELFS_CONTAINER_URL: "http://127.0.0.1:1" }),
@@ -97,8 +104,9 @@ describe("VM time is billed at Cloudflare's cost for the size, with no margin", 
       assert.ok(Math.abs(vmUsdPerSecond(size) - formula(s.vcpu, s.memoryGib, s.diskGb)) < 1e-15, size);
     }
   });
-  it("lowers the default from $0.00005 to $0.00002056 per second", () => {
-    assert.equal(VM_USD_PER_SECOND, 0.00002056);
+  it("bills the default (standard-2) at $0.00003584 per second, down from $0.00005 for the smaller standard-1", () => {
+    assert.equal(VM_USD_PER_SECOND, 0.00003584);
+    assert.equal(Number((VM_USD_PER_SECOND * 3600).toFixed(6)), 0.129024);
     assert.ok(VM_USD_PER_SECOND < 0.00005);
   });
   it("charges a command's VM time at its size, rounded to the ledger's 8 decimals", () => {
@@ -117,12 +125,12 @@ describe("VM time is billed at Cloudflare's cost for the size, with no margin", 
     assert.equal(calculateVmCostUsd(Number.NaN, "standard-4"), 0);
   });
   it("prices VM time passed to calculatePiCostUsd at the default size", () => {
-    assert.equal(calculatePiCostUsd("mock", 0, 0, 100_000), 0.002056);
+    assert.equal(calculatePiCostUsd("mock", 0, 0, 100_000), 0.003584);
   });
 });
 
 describe("OpenAI container_size", () => {
-  it("maps each tier to the smallest size with its vCPU; none is camelRun's default", () => {
+  it("maps each tier to the smallest size with at least its vCPU (small never on standard-1's half vCPU); none is the default", () => {
     assert.equal(containerSizeInstanceType("small"), "standard-2");
     assert.equal(containerSizeInstanceType("medium"), "standard-3");
     assert.equal(containerSizeInstanceType("large"), "standard-4");
@@ -162,5 +170,20 @@ describe("the instance type is part of the confirmed sandbox policy", () => {
       sandboxPolicyKey(sandboxPolicyKeys(null, null, null, "standard-4")),
     );
     assert.equal(sandboxPolicyKey(sandboxPolicyKeys(null, null, null, "standard-3")), "|||standard-3");
+  });
+});
+
+describe("billedInstanceType", () => {
+  const cf = { CAMELFS_BACKEND: "cloudflare", CAMELFS_LINEAGE_DO: {} as never, CAMELFS_BUCKET: {} as never };
+  it("bills the size the lineage reports its VM ran at", () => {
+    assert.equal(billedInstanceType({ instanceType: "standard-3" }, null, cf as never), "standard-3");
+    assert.equal(billedInstanceType({ instanceType: "standard-1" }, "standard-1", cf as never), "standard-1");
+  });
+  it("bills an external camelfsd (one fixed machine) at the size the deployment declares", () => {
+    assert.equal(billedInstanceType({}, null, { CAMELFS_URL: "http://127.0.0.1:1" } as never), "standard-2");
+    assert.equal(billedInstanceType({}, null, { CAMELFS_URL: "http://127.0.0.1:1", CAMELFS_CONTAINER_INSTANCE: "standard-1" } as never), "standard-1");
+  });
+  it("bills a Cloudflare lineage on code from before sizes at the cheapest size, never above the VM's cost", () => {
+    assert.equal(billedInstanceType({}, null, cf as never), "standard-1");
   });
 });

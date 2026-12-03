@@ -2,7 +2,7 @@ import { logSettlementFailure, type SettleUsageInput } from "../settlement.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
 import { getTenantStub } from "../tenant-do.ts";
 import type { Env } from "../types.ts";
-import { accrueAgentTime, calculateAgentTimeCostUsd, calculatePiCostUsd, concreteModelId } from "./models.ts";
+import { accrueAgentTime, calculateAgentTimeCostUsd, calculateVmCostUsd, concreteModelId } from "./models.ts";
 
 /**
  * AgentDO settlement outbox.
@@ -39,7 +39,7 @@ export interface OwedSettlement {
   input: Omit<SettleUsageInput, "refId"> & {
     /**
      * What `vmMs` cost at each command's instance type (lib/vm-size.ts), already in `costUsd`: a BYOK run is repriced
-     * from it. Kept here, not sent to TenantDO. Absent on rows from before per-size prices (all at the default size).
+     * from it. Kept here, not sent to TenantDO. Absent on rows from before per-size prices (all at standard-1).
      */
     vmUsd?: number;
   };
@@ -279,8 +279,9 @@ export async function deliverSettlement(env: Env, owed: OwedSettlement, sql?: Sq
   }
   let costUsd = owed.input.costUsd;
   if (owed.kind === "run" && owed.input.byok === true) {
-    // VM time at each command's instance type (vmUsd); a row from before per-size prices ran at the default size.
-    const vmUsd = owed.input.vmUsd ?? calculatePiCostUsd("mock", 0, 0, owed.input.vmMs, 0);
+    // VM time at each command's instance type (vmUsd); a row from before per-size prices ran at standard-1, the only
+    // size then.
+    const vmUsd = owed.input.vmUsd ?? calculateVmCostUsd(owed.input.vmMs, "standard-1");
     costUsd = Number((vmUsd + calculateAgentTimeCostUsd(owed.input.agentMs ?? 0)).toFixed(8));
   }
   const { vmUsd: _vmUsd, ...input } = owed.input;

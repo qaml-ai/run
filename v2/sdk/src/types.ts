@@ -220,8 +220,8 @@ export interface AgentConfig {
   sandbox?: (SandboxEnvironment & { instanceType?: SandboxInstanceType | null }) | null;
 }
 /**
- * A workspace VM size (see API_V2.md, `sandbox.instanceType`): `standard-1` (the default: 1/2 vCPU, 4 GiB, 8 GB),
- * `standard-2` (1 vCPU, 6 GiB, 12 GB), `standard-3` (2 vCPU, 8 GiB, 16 GB), `standard-4` (4 vCPU, 12 GiB, 20 GB).
+ * A workspace VM size (see API_V2.md, `sandbox.instanceType`): `standard-2` (the default: 1 vCPU, 6 GiB, 12 GB),
+ * `standard-1` (the cheaper option: 1/2 vCPU, 4 GiB, 8 GB), `standard-3` (2 vCPU, 8 GiB, 16 GB), `standard-4` (4 vCPU, 12 GiB, 20 GB).
  */
 export type SandboxInstanceType = "standard-1" | "standard-2" | "standard-3" | "standard-4";
 /** A sandbox environment (see API_V2.md, `sandbox`). */

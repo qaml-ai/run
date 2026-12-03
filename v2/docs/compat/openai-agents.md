@@ -349,16 +349,19 @@ runs on the smallest size with at least the tier's vCPU:
 
 | `container_size` | OpenAI | camelRun instance type | VM time per second |
 | --- | --- | --- | --- |
-| omitted (reported as `null`) | `medium` by default | `standard-1`: 1/2 vCPU, 4 GiB, 8 GB disk (camelRun's default) | $0.00002056 |
+| omitted (reported as `null`) | `medium` by default | `standard-2`: 1 vCPU, 6 GiB, 12 GB disk (camelRun's default) | $0.00003584 |
 | `small` | 1 vCPU, 1 GB | `standard-2`: 1 vCPU, 6 GiB, 12 GB | $0.00003584 |
 | `medium` | 2 vCPU, 4 GB | `standard-3`: 2 vCPU, 8 GiB, 16 GB | $0.00006112 |
 | `large` | 4 vCPU, 16 GB | `standard-4`: 4 vCPU, **12 GiB**, 20 GB | $0.0001114 |
 
-- **Omitted is not `medium`.** camelRun keeps its own default, `standard-1`, which is none of OpenAI's tiers, so the
-  session reports `container_size: null` (OpenAI's type allows null "when unknown or outside the public tiers"). Ask
-  for a tier to get one.
-- **`small` has more memory than OpenAI's** (Cloudflare has no 1 vCPU, 1 GiB type), and **`large` is 4 GiB short**:
-  12 GiB is Cloudflare's per-instance maximum.
+- **Omitted is not `medium`.** camelRun keeps its own default, `standard-2`, which runs the same machine as `small` but
+  is not OpenAI's default tier, so the session reports `container_size: null` (OpenAI's type allows null "when unknown
+  or outside the public tiers"). Ask for `medium` to get OpenAI's default of 2 vCPU.
+- **`small` stays on `standard-2`**, not `standard-1`: OpenAI's `small` promises 1 vCPU, and `standard-1` has half of
+  one. A tier never runs on less CPU than OpenAI gives it. `small` gets more memory than OpenAI's (Cloudflare has no
+  1 vCPU, 1 GiB type). `standard-1`, camelRun's cheaper option, has no OpenAI tier; choose it on the native API
+  (`sandbox.instanceType`).
+- **`large` is 4 GiB short:** 12 GiB is Cloudflare's per-instance maximum.
 - **Price.** VM time is billed at Cloudflare's own cost for the size, with no margin, as for every camelRun agent.
 - **Where sizes are off** (a local or self-hosted daemon, `CAMELFS_VM_SIZES` not `on`), a tier is a
   `400 unsupported_parameter` with `param: environment.container_size`; a session never runs at another size than

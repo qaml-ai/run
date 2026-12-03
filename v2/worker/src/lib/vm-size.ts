@@ -9,20 +9,27 @@
  *
  * | instance type | vCPU | memory | disk  |
  * | ------------- | ---- | ------ | ----- |
- * | `standard-1`  | 1/2  | 4 GiB  | 8 GB  | (the default)
- * | `standard-2`  | 1    | 6 GiB  | 12 GB |
+ * | `standard-1`  | 1/2  | 4 GiB  | 8 GB  | (the cheaper option)
+ * | `standard-2`  | 1    | 6 GiB  | 12 GB | (the default)
  * | `standard-3`  | 2    | 8 GiB  | 16 GB |
  * | `standard-4`  | 4    | 12 GiB | 20 GB |
  *
  * `lite` (1/16 vCPU, 256 MiB) and `basic` (1/4 vCPU, 1 GiB) are not offered: the workspace's writable upper layer is a
  * 512 MiB tmpfs, which they cannot hold beside the daemon and a command.
  *
- * The default is the deployment's `CAMELFS_CONTAINER_INSTANCE` (`standard-1`). An agent that names the default stores
- * no instance type, so it runs, reuses VMs and confirms policies exactly as before sizes existed; only another size is
- * a sandbox policy (lib/sandbox-policy.ts, version 7): the lineage DO and the container DO echo the size they applied,
- * and a VM that cannot confirm it is refused (`503 sandbox_policy_unconfirmed`), never started at another size.
- * A deployment applies other sizes only with `CAMELFS_VM_SIZES=on` (Cloudflare Containers); elsewhere (a local or
- * self-hosted daemon, which has one fixed machine) another size is `501 instance_type_unsupported`.
+ * The default is the deployment's `CAMELFS_CONTAINER_INSTANCE` (`standard-2` in production, and when unset). An agent
+ * that names no size, or names the default, stores none and follows the deployment's default. The lineage DO resolves
+ * it when a VM boots and binds the container to it by name (the VM row's `size_key` always names the size, and an
+ * exec reports it as `instanceType`, which is what VM time is billed at), so a VM booted at an earlier default is
+ * replaced, never reused as the new one. Another size than the default is a sandbox policy (lib/sandbox-policy.ts):
+ * the agent's object, the lineage DO and the container DO confirm it, and a VM that cannot is refused
+ * (`503 sandbox_policy_unconfirmed`), never started at another size.
+ *
+ * A deployment applies other sizes only with `CAMELFS_VM_SIZES=on` (Cloudflare Containers). Elsewhere (a local or
+ * self-hosted daemon, one fixed machine) only the default runs, and another size is `501 instance_type_unsupported`.
+ * There the default is the size the operator declares in `CAMELFS_CONTAINER_INSTANCE`: the self-host configs declare
+ * `standard-1`, the size their container is (`instance_type`); a local daemon override runs on the developer's
+ * machine and is reported and billed as that declared size.
  *
  * Price: VM time is billed at Cloudflare's own cost for the size, with no margin (`vmUsdPerSecond`).
  */
@@ -32,7 +39,7 @@ export const VM_SIZES = ["standard-1", "standard-2", "standard-3", "standard-4"]
 export type VmSize = (typeof VM_SIZES)[number];
 
 /** The size VMs start at when an agent names none, unless the deployment's `CAMELFS_CONTAINER_INSTANCE` says otherwise. */
-export const DEFAULT_VM_SIZE: VmSize = "standard-1";
+export const DEFAULT_VM_SIZE: VmSize = "standard-2";
 
 export interface VmInstanceSpec {
   /** Provisioned vCPU. */

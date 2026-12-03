@@ -659,7 +659,7 @@ export function camelAgentBody(cfg: AgentConfigShape, secrets: McpSecrets, envir
   const effort = cfg.reasoning.effort;
   const network = environmentNetworkPolicy(environment);
   const sandbox = environmentSandbox(environment);
-  // The tier's instance type (routes.ts `withContainerSize`); none: camelRun's default (standard-1).
+  // The tier's instance type (routes.ts `withContainerSize`); none: camelRun's default (standard-2).
   const instanceType = environment.type === "openai_hosted" ? containerSizeInstanceType(environment.container_size) : null;
   return {
     ...(sandbox || instanceType ? { sandbox: { ...sandbox, ...(instanceType ? { instanceType } : {}) } } : {}),

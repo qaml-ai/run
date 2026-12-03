@@ -189,9 +189,9 @@ export const ORIGIN_UNREACHABLE_RETRIES = 2;
 const ORIGIN_UNREACHABLE_BASE_DELAY_MS = 1_000;
 
 /**
- * VM time (a command's exec time in its workspace VM), USD per second at the default instance type (`standard-1`).
+ * VM time (a command's exec time in its workspace VM), USD per second at the default instance type (`standard-2`).
  * Every size is priced at Cloudflare's own cost with no margin: `vmUsdPerSecond` in lib/vm-size.ts has the formula
- * and the published rates. Until 2026-12 every size was billed $0.00005 per second.
+ * and the published rates. Until 2026-12 every VM ran at `standard-1` and was billed $0.00005 per second.
  */
 export const VM_USD_PER_SECOND = vmUsdPerSecond(DEFAULT_VM_SIZE);
 

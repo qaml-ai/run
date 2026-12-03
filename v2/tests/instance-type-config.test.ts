@@ -54,13 +54,16 @@ test("one workspace container class serves every size: durable_object scheduling
     const classes = (cfg.durable_objects?.bindings ?? []).filter((b) => b.class_name === "CamelfsContainerDO");
     assert.ok(classes.length <= 1, `${path}: one CamelfsContainerDO binding, not one per size`);
   }
-  assert.notEqual(read("self-host/wrangler.celld.jsonc").vars?.CAMELFS_VM_SIZES, "on", "self-host runs one size");
+  const celld = read("self-host/wrangler.celld.jsonc");
+  assert.notEqual(celld.vars?.CAMELFS_VM_SIZES, "on", "self-host runs one size");
+  // Its one size is the one its container is, declared as the default: an agent there is reported and billed at it.
+  assert.equal(celld.vars?.CAMELFS_CONTAINER_INSTANCE, "standard-1");
 });
 
 test("production, pilot and staging turn sizes on", () => {
   for (const path of ["worker/wrangler.production.jsonc", "worker/wrangler.pilot.jsonc", "worker/wrangler.chiridion-staging.jsonc"]) {
     const vars = read(path).vars ?? {};
     assert.equal(vars.CAMELFS_VM_SIZES, "on", path);
-    assert.equal(vars.CAMELFS_CONTAINER_INSTANCE, "standard-1", `${path}: standard-1 stays the default`);
+    assert.equal(vars.CAMELFS_CONTAINER_INSTANCE, "standard-2", `${path}: standard-2 is the default`);
   }
 });

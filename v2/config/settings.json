@@ -508,9 +508,9 @@
       ],
       "required": "optional",
       "feature": "workspaces",
-      "default": "standard-1",
+      "default": "standard-2",
       "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
-      "note": "The default Cloudflare Containers instance type of a workspace (standard-1 to standard-4); agents that name no sandbox.instanceType run at it, and VM time is billed at its Cloudflare cost"
+      "note": "The default Cloudflare Containers instance type of a workspace (standard-1 to standard-4); agents that name no sandbox.instanceType run at it, and VM time is billed at its Cloudflare cost. On a fixed machine (a self-hosted or local daemon) it declares that machine's size: the self-host configs set standard-1"
     },
     {
       "name": "CAMELFS_TEST_HOOKS",

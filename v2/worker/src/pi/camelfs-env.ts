@@ -25,6 +25,7 @@ import {
 import type { ImageLimits, ImageProcessor, PreparedImage } from "@earendil-works/pi-durable/tools";
 import {
   CamelFsClient,
+  useCloudflareCamelfsBackend,
   type CamelFsClientEnv,
   type CamelFsLsResponse,
   type CamelFsReadResponse,
@@ -38,7 +39,26 @@ import { randomId } from "../crypto.ts";
 import { imageHeader, imageIntact } from "../lib/image-header.ts";
 import { sandboxNetworkKey, type NetworkPolicy } from "../lib/network-policy.ts";
 import { assertSandboxPolicyConfirmed, sandboxPolicyKey, sandboxPolicyKeys } from "../lib/sandbox-policy.ts";
-import { vmSizeKey, type VmSize } from "../lib/vm-size.ts";
+import { deploymentVmSize, isVmSize, VM_SIZES, vmSizeKey, type VmSize } from "../lib/vm-size.ts";
+
+/**
+ * The instance type a command's VM time is billed at: the one the lineage reports its VM ran at. An external camelfsd
+ * (`CAMELFS_BACKEND=http`, one fixed machine) reports none and is billed at the deployment's default. A Cloudflare
+ * lineage reports it from this release on; one still on older code (Durable Objects update lazily, up to a day) is
+ * billed at the cheapest size, so a VM booted before the default changed is never billed above what it cost.
+ */
+export function billedInstanceType(
+  execRes: { instanceType?: unknown },
+  size: VmSize | null | undefined,
+  env: CamelFsClientEnv,
+): VmSize {
+  if (isVmSize(execRes.instanceType)) return execRes.instanceType;
+  // An agent's own size is confirmed by the lineage (sizeKey) before any command, so a reporting lineage ran it.
+  if (size) return size;
+  if (!useCloudflareCamelfsBackend(env)) return deploymentVmSize(env);
+  console.warn(JSON.stringify({ event: "vm_billed_unreported_instance_type", billedAt: VM_SIZES[0] }));
+  return VM_SIZES[0];
+}
 import { getSkillStore, SKILL_SLUG_REGEX, type SkillRecord } from "../skills.ts";
 import { deniesRemove, deniesWrite, hasWorkspacePolicy, isRestricted, workspaceAccessKey, type WorkspaceAccess } from "../lib/workspace-access.ts";
 import { extractApiError, type Env } from "../types.ts";
@@ -207,8 +227,8 @@ export interface CamelFsExecutionEnvOptions {
   clearVmSession?: (branch: string, vmId: string) => void;
   /** A bash command is about to be dispatched for up to timeoutS (keeps the run's concurrency lease alive). */
   onVmExecStart?: (timeoutS: number) => void;
-  /** A command's billable VM time and the instance type its VM runs at (null: the deployment's default). */
-  onVmBillableMs?: (billableMs: number, size: VmSize | null) => void;
+  /** A command's billable VM time and the instance type it is billed at (`billedInstanceType`). */
+  onVmBillableMs?: (billableMs: number, size: VmSize) => void;
 }
 
 const WORKSPACE_ROOT = "/workspace";
@@ -1316,8 +1336,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           commandMs: execRes.durationMs,
           totalMs: Date.now() - waitStartedAt,
         }));
-        // Billed at the instance type this command's VM confirmed it runs at (the policy check above).
-        opts.onVmBillableMs?.(execRes.billableMs || execRes.durationMs || 0, size);
+        opts.onVmBillableMs?.(execRes.billableMs || execRes.durationMs || 0, billedInstanceType(execRes, size, opts.env));
         if (execRes.commit?.filesChanged?.length) {
           opts.onFilesChanged?.(execRes.commit.filesChanged);
         }

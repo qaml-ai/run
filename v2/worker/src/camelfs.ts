@@ -154,6 +154,8 @@ export interface CamelFsVmExecResult {
   truncated?: { stdout: boolean; stderr: boolean; stdoutBytes: number; stderrBytes: number };
   durationMs: number;
   billableMs: number;
+  /** The instance type the VM ran at (lib/vm-size.ts): what `billableMs` is billed at. Absent from an external camelfsd. */
+  instanceType?: VmSize;
   /** How long the lineage DO spent on the call (its own clock): the caller's wait minus this is the RPC hop. */
   serverMs?: number;
   commit: {
