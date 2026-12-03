@@ -233,6 +233,32 @@ describe("camelRun v2 read-only workspaces (SDK <-> workerd <-> CamelfsLineageDO
     assert.equal(await read("ref/a.txt"), "reference\n");
   });
 
+  it("a sandbox file whose name the repo cannot hold exactly is not committed under another path", async () => {
+    const { camel, repo, commits, read } = await setup("ro-exact-names");
+    const agent = await camel.agents.upsert("ro-exact-names", {
+      model: "mock/default",
+      repoId: repo.repoId,
+      builtins: ["files", "bash"],
+      workspace: { readOnlyPaths: ["ref"] },
+    });
+    const before = await commits();
+    // " ref" is a different directory from "ref" in the sandbox; the repo would have trimmed it to "ref".
+    const r1 = await agent.run(`Try [CALL:bash ${JSON.stringify({
+      command: "mkdir -p ' ref' && echo changed > ' ref/a.txt'; echo rc1=$?; echo kept > scratch/kept.txt",
+    })}]`);
+    assert.match(r1.text, /rc1=0\b/);
+    assert.equal(await read("ref/a.txt"), "reference\n");
+    assert.match(r1.text, /workspace_path_unrepresentable/);
+    assert.equal(await commits(), before, "a checkpoint with an unrepresentable name was committed");
+    // Once the name is gone, the rest of the workspace commits as usual.
+    const r2 = await agent.run(`Clean up [CALL:bash ${JSON.stringify({ command: "rm -rf ' ref'; echo rc2=$?" })}]`);
+    assert.match(r2.text, /rc2=0\b/);
+    assert.doesNotMatch(r2.text, /workspace_path_unrepresentable/);
+    assert.equal(await read("scratch/kept.txt"), "kept\n");
+    assert.equal(await read("ref/a.txt"), "reference\n");
+    assert.equal(await commits(), before + 1);
+  });
+
   /** A codemode script's `fs.writeFile` as the agent (tests/fixtures/camelfs-container-worker.ts). */
   async function codemodeWrite(agentId: string, path: string, content = "pwned") {
     const res = await fetch(`${workerUrl}/_test/codemode-write/${encodeURIComponent(agentId)}`, {

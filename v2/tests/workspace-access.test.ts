@@ -12,6 +12,7 @@ import {
   workspaceAccessKey,
 } from "../worker/src/lib/workspace-access.ts";
 import { environmentWorkspace, sessionWorkspace } from "../worker/src/compat/anthropic/workspace.ts";
+import { exactWorkspacePath } from "../worker/src/camelfs/objects.ts";
 
 describe("read-only workspace policy (unit)", () => {
   it("normalizes like camelfsd's NormalizeAccess", () => {
@@ -97,5 +98,16 @@ describe("Managed Agents facade → read-only workspace (unit)", () => {
     assert.deepEqual(sessionWorkspace(null, true), { sessionDir: true });
     assert.deepEqual(sessionWorkspace({ metadata: { "camelrun.workspace": "read_only" } }, true), { readOnly: true, sessionDir: true });
     assert.deepEqual(sessionWorkspace({ metadata: { "camelrun.read_only_paths": "ref" } }, true), { readOnlyPaths: ["ref"], sessionDir: true });
+  });
+});
+
+describe("workspace paths from the sandbox (unit)", () => {
+  it("keeps a name the repo stores exactly and refuses one it would store under another path", () => {
+    for (const ok of ["a.txt", "ref/a.txt", "workspace/x", "a b/c d.txt", "ref /a.txt", "dir/.hidden"]) {
+      assert.equal(exactWorkspacePath(ok), ok);
+    }
+    for (const bad of [" ref/a.txt", "ref/a.txt ", "ref\\a.txt", "/ref/a.txt", "ref//a.txt", "ref/./a.txt", "ref/a.txt/", "/workspace/ref/a.txt", "..", "a/../b", ""]) {
+      assert.throws(() => exactWorkspacePath(bad), /workspace_path_unrepresentable|cannot be stored/, JSON.stringify(bad));
+    }
   });
 });
