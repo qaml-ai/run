@@ -995,8 +995,11 @@ export function createCamelRunHumanExtension(
 
       const val = sig.value;
       const answerVal = val.answer !== undefined ? val.answer : val.approved;
-      const answerText =
-        typeof answerVal === "string"
+      // A decline may carry the responder's reason (`message`); the model reads it in place of a bare `false`.
+      const reason = val.approved === false && typeof val.message === "string" ? val.message.trim() : "";
+      const answerText = reason
+        ? `The user declined to answer: ${reason}`
+        : typeof answerVal === "string"
           ? answerVal
           : JSON.stringify(answerVal ?? { approved: val.approved });
 
@@ -1007,6 +1010,7 @@ export function createCamelRunHumanExtension(
           answered: true,
           ...(val.answer !== undefined ? { answer: val.answer } : {}),
           ...(val.approved !== undefined ? { approved: val.approved } : {}),
+          ...(reason ? { message: reason } : {}),
         }),
       };
     },

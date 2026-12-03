@@ -4060,6 +4060,10 @@ export class PiAgentEngine {
     if (body?.message !== undefined && (typeof body.message !== "string" || body.message.length > 4_000)) {
       throw new ApiError(400, "invalid_request", "`message` must be a string of at most 4000 characters");
     }
+    // `message` is the reason for a decline; the model sees it with the denial. Refused, not dropped, elsewhere.
+    if (body?.message !== undefined && approved) {
+      throw new ApiError(400, "invalid_request", "`message` is a reason for a decline: send it with `approved: false`");
+    }
     // The answer lives in the parked task's record (a SQLite cell holds 2 MB): bound it like a parked tool result.
     const answerBytes = body?.answer === undefined ? 0 : (JSON.stringify(body.answer)?.length ?? 0);
     if (answerBytes > MAX_PARKED_RESULT_BYTES) {

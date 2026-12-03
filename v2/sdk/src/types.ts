@@ -455,6 +455,23 @@ export interface OutputGrade {
   errors: string[];
 }
 
+/** The body of `AgentHandle.answerInput` (`POST /v2/agents/:idOrKey/inputs/:inputId`). */
+export interface AnswerInputPayload {
+  /** Approve (`true`) or decline (`false`). Required for approval inputs; defaults to `true` for questions. */
+  approved?: boolean;
+  /** The answer to a question, form or client tool input. */
+  answer?: unknown;
+  /**
+   * The reason for a decline, at most 4000 characters. Only with `approved: false` (anything else is a 400); the
+   * agent's model reads it with the denial.
+   */
+  message?: string;
+  /** Wait for the resumed run to settle (default `true`). */
+  wait?: boolean;
+  /** The run's actor, when the run has one (a tenant key only). */
+  actor?: string;
+}
+
 export interface RunRecord<TOutput = unknown> {
   actor?: string;
   id: string;
