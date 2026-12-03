@@ -165,10 +165,11 @@ const cases = {
     await near.stub.addUsage("2026-12-01", 0.999999);
     expect(await near.patch({ monthlyCapUsd: 1 }), 200);
     expect(await near.patch({ monthlyCapUsd: 2, confirm: true }), 200);
-    await near.stub.addUsage("2026-12-02", 0.0000009); // Total rounds to the cap in micro-dollars.
-    const rounded = error(await near.patch({ monthlyCapUsd: 1 }), 409, "confirmation_required");
-    assert.equal(rounded.effect.monthlyCap.blocksNow, true);
-    assert.equal(rounded.effect.monthlyCap.roomUsd, 0);
+    await near.stub.addUsage("2026-12-02", 0.0000009);
+    assert.equal((await near.get()).monthSpendUsd, 0.99999990);
+    assert.equal(expect(await near.patch({ monthlyCapUsd: 1 }), 200).monthlyCapUsd, 1);
+    const raiseAgain = error(await near.patch({ monthlyCapUsd: 2 }), 409, "confirmation_required");
+    assert.equal(raiseAgain.effect.monthlyCap.roomUsd, 1.00000010);
   },
 
   async reset({ account }: Fixture) {
