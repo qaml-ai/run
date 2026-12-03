@@ -4,7 +4,7 @@ import { SCAN_LOGIN_TTL_SECONDS } from "../../shared/scan-login.ts";
 import { billingError, billingPatch, capConfirmation, monthlyCapControl, type BillingActor } from "./billing-controls.ts";
 import { decodeBillingCursor, readBillingActivity, validateBillingLimit } from "./billing-activity.ts";
 import { recordDailyUsage, readUsageDays, readUsageByAgent } from "./tenant-usage.ts";
-import { getTenantStub } from "./tenant-rpc.ts";
+import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 import { isRunReport, type RunReport } from "./pi/run-report-outbox.ts";
 import { DEFAULT_LIMITS, type ChannelRuntimeConfig } from "./channels/types.ts";
 export { getTenantStub } from "./tenant-rpc.ts";
@@ -1008,6 +1008,7 @@ export class TenantDO extends DurableObject<Env> {
         new_value TEXT,
         reason TEXT
       );
+      CREATE INDEX IF NOT EXISTS idx_ops_audit_monthly_cap ON ops_audit(id) WHERE field='monthly_cap_usd';
       CREATE TABLE IF NOT EXISTS funding_alerts (
         key TEXT PRIMARY KEY,
         last_at INTEGER NOT NULL
@@ -2781,18 +2782,23 @@ export class TenantDO extends DurableObject<Env> {
     return !isInternalBilling(profile, isConfiguredFirstPartyTenant(this.env, profile.id));
   }
 
-  async getBillingControls() {
-    return { monthlyCapControl: monthlyCapControl(this.ctx.storage.sql, this.selfServeCap(this.requireProfile())) };
+  private consoleKeyRevision(hash: string) {
+    return this.ctx.storage.kv.get<number>(`console_key_revision:${hash}`) ?? 0;
+  }
+
+  async invalidateConsoleKey(hash: string) {
+    this.ctx.storage.kv.put(`console_key_revision:${hash}`, this.consoleKeyRevision(hash) + 1);
+  }
+
+  async getBillingControls(tokenHash?: string) {
+    return { monthlyCapControl: monthlyCapControl(this.ctx.storage.sql, this.selfServeCap(this.requireProfile())),
+      consoleKeyRevision: tokenHash ? this.consoleKeyRevision(tokenHash) : 0 };
   }
 
   async getBillingPageWithControls(input: { limit: number; cursor?: string }) {
     const page = await this.getBillingPage(input);
-    try {
-      return { ...page, ...await this.getBillingControls() };
-    } catch (error) {
-      console.error(JSON.stringify({ event: "billing_controls_read_failed", tenantId: this.ctx.id?.name, message: String(error) }));
-      return page;
-    }
+    const { monthlyCapControl } = await this.getBillingControls();
+    return { ...page, monthlyCapControl };
   }
 
   // V2-L24. Recheck spend and record both the limit and its actor in the same transaction.
@@ -2803,6 +2809,9 @@ export class TenantDO extends DurableObject<Env> {
       if (!profile || !key) throw new ApiError(401, "unauthorized", "Invalid API key");
       assertScope({ kind: "tenant", tenantId: profile.id, scopes: key.scopes }, "billing:write");
       if (!this.selfServeCap(profile)) throw billingError("cap_managed_by_camelrun");
+      if (actor.kind === "console" && actor.consoleKeyRevision !== this.consoleKeyRevision(actor.tokenHash)) {
+        throw billingError("console_required");
+      }
       const { monthlyCapUsd, confirm } = billingPatch(body);
       const previous = profile.monthlyCapUsd;
       if (monthlyCapUsd !== previous) {
@@ -6474,6 +6483,24 @@ export class TenantDO extends DurableObject<Env> {
     return null;
   }
 
+  // Fence earlier issuer checks in the tenant before publishing a replacement. Lookups arriving
+  // during the change must see the new directory entry before they can authorize the new revision.
+  private replaceConsoleKey<T>(tenantId: string, sealed: string, write: () => T) {
+    return this.ctx.blockConcurrencyWhile(async () => {
+      const previous = this.ctx.storage.sql.exec<{ sealed_console_key: string }>(
+        "SELECT sealed_console_key FROM console_accounts WHERE tenant_id=? AND sealed_console_key <> ?", tenantId, sealed);
+      const tenant = getTenantStub(this.env, tenantId);
+      for (const row of previous.toArray()) {
+        const hash = await sha256Hex(await openSecret(row.sealed_console_key, vaultSecret(this.env)));
+        await tenant.invalidateConsoleKey(hash).catch(error => {
+          // Tenants predating billing PATCH cannot have a cap write in flight.
+          if (!isMissingRpcMethod(error, "invalidateConsoleKey")) throw error;
+        });
+      }
+      return write();
+    });
+  }
+
   async saveConsoleAccount(input: {
     accountId?: string;
     tenantId: string;
@@ -6501,7 +6528,7 @@ export class TenantDO extends DurableObject<Env> {
   }> {
     this.ensureConsoleAccountTables();
     const now = Date.now();
-    return this.ctx.storage.transactionSync(() => {
+    const save = () => this.ctx.storage.transactionSync(() => {
       let existing = input.accountId ? this.readConsoleAccountById(input.accountId) : null;
       if (!existing) {
         existing = this.findConsoleAccountByIdentityKeys(input.rejectPasswordLink ? input.identityKeys.filter(key => !key.startsWith("email:")) : input.identityKeys, input.verifiedEmails);
@@ -6614,6 +6641,8 @@ export class TenantDO extends DurableObject<Env> {
         created: true,
       };
     });
+    return input.replaceConsoleKey && input.sealedConsoleKey
+      ? this.replaceConsoleKey(input.tenantId, input.sealedConsoleKey, save) : save();
   }
 
   async linkConsoleAccountToTenant(input: {
@@ -6630,7 +6659,7 @@ export class TenantDO extends DurableObject<Env> {
     this.ensureConsoleAccountTables();
     const now = Date.now();
     const keys = [...new Set(input.identityKeys.filter(Boolean))];
-    return this.ctx.storage.transactionSync(() => {
+    const link = () => this.ctx.storage.transactionSync(() => {
       const existing = this.ctx.storage.sql
         .exec<{ id: string; email: string | null; login: string | null; name: string | null; sealed_console_key: string | null }>(
           `SELECT id, email, login, name, sealed_console_key FROM console_accounts WHERE tenant_id = ?1 LIMIT 1`,
@@ -6681,6 +6710,7 @@ export class TenantDO extends DurableObject<Env> {
       }
       return { id: accountId, tenantId: input.tenantId, linkedKeys: keys };
     });
+    return input.sealedConsoleKey ? this.replaceConsoleKey(input.tenantId, input.sealedConsoleKey, link) : link();
   }
 
   // ---- 11. Ops Registry & Per-Tenant Ops Snapshot ----

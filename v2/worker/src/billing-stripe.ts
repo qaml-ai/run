@@ -8,6 +8,11 @@ async function actorFor(env: Env, request: Request, auth: AuthContext): Promise<
   const credentials = await parseRequestCredentials(env, request);
   if (credentials.kind !== "tenant" || auth.kind !== "tenant") throw billingError("console_required");
   const { tenantId, tokenHash } = credentials;
+  const { monthlyCapControl, consoleKeyRevision } = await getTenantStub(env, tenantId).getBillingControls(tokenHash).catch(error => {
+    if (isMissingRpcMethod(error, "getBillingControls")) throw billingError("billing_settings_unavailable");
+    throw error;
+  });
+  if (!monthlyCapControl.selfServe) throw billingError("cap_managed_by_camelrun");
   let issuedByConsole: boolean;
   try {
     issuedByConsole = await getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).isConsoleSessionToken({ tenantId, tokenHash });
@@ -15,7 +20,7 @@ async function actorFor(env: Env, request: Request, auth: AuthContext): Promise<
     throw billingError("billing_settings_unavailable");
   }
   if (typeof issuedByConsole !== "boolean") throw billingError("billing_settings_unavailable");
-  return { kind: issuedByConsole ? "console" : "api_key", tokenHash };
+  return { kind: issuedByConsole ? "console" : "api_key", tokenHash, consoleKeyRevision };
 }
 
 export async function patchBilling(env: Env, request: Request, raw: string) {
@@ -30,11 +35,6 @@ export async function patchBilling(env: Env, request: Request, raw: string) {
   }
   const body = billingPatch(parsed);
   const tenant = getTenantStub(env, auth.tenantId);
-  const { monthlyCapControl } = await tenant.getBillingControls().catch(error => {
-    if (isMissingRpcMethod(error, "getBillingControls")) throw billingError("billing_settings_unavailable");
-    throw error;
-  });
-  if (!monthlyCapControl.selfServe) throw billingError("cap_managed_by_camelrun");
   const actor = await actorFor(env, request, auth);
   const result = await tenant.applyBillingPatch(body, actor).catch(error => {
     if (isMissingRpcMethod(error, "applyBillingPatch")) throw billingError("billing_settings_unavailable");
