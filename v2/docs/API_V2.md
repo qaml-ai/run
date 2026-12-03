@@ -114,7 +114,7 @@ Standard error envelope:
     `503 usage_by_agent_unavailable`. Without `by` or `agent` the response is exactly as before.
 - `POST /v2/billing/credits` (admin/topup): `{ amountUsd, refId, note? }` -> `{ balanceUsd }`
 - `POST /v2/billing/checkout` (tenant authentication): `{ amountUsd }` -> `{ url }`. Buys $5–$1,000 in whole cents, plus a 5.5% fee rounded to cents. Redirect to Stripe's returned Checkout URL; only the paid webhook adds credit.
-- `POST /v2/billing/stripe/webhook` (Stripe signature authentication): receives paid Checkout/PaymentIntent events, refunds and dispute outcomes. Purchase credit is idempotent by PaymentIntent. A reinstated or won dispute with a recorded reversal alerts ops for manual credit restoration. See [v2 billing setup](../../docs/operations/billing.md#v2-credit-purchases) for secrets and event subscriptions.
+- `POST /v2/billing/stripe/webhook` (Stripe signature authentication): receives paid Checkout/PaymentIntent events, refunds and dispute outcomes. Purchase credit is idempotent by PaymentIntent. A reinstated or won dispute with a PaymentIntent writes a `stripe_dispute_reinstated` analytics point for manual review. See [v2 billing setup](../../docs/operations/billing.md#v2-credit-purchases) for secrets and event subscriptions.
 - `PUT /v2/definitions/:slug` / `GET /v2/definitions` / `GET /v2/definitions/:slug` / `DELETE /v2/definitions/:slug`
   - MCP server and webhook tool `headers` are write-only, as on agents. Reads and the `PUT` echo return each header
     value as `***`, mask credential-looking URL parts (`?api_key=***`, userinfo) and secret-named fields.

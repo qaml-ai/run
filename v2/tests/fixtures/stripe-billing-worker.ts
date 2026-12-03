@@ -22,13 +22,6 @@ export default {
   ...app,
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
-    if (url.pathname === "/_test/ops-webhook") {
-      const tenantId = env.OPS_ABUSE_ALERT_TENANT_ID!;
-      const ops = env.TENANT_DO.getByName(tenantId);
-      await ops.initTenant({ tenantId, name: "Ops", keyId: "ops", keyPrefix: "ops", keyHash: "fixture" });
-      await ops.createWebhook({ url: "https://ops.example.com/alerts" });
-      return new Response(null, { status: 204 });
-    }
     if (url.pathname === "/_test/fail-credit" || url.pathname === "/_test/fail-reversal") {
       const stub = env.TENANT_DO.getByName(url.searchParams.get("tenant")!) as DurableObjectStub<TenantDO>;
       if (url.pathname.endsWith("fail-credit")) await stub.failNextCredits(1);

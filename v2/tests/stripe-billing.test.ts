@@ -9,17 +9,12 @@ test("Stripe checkout and signed webhook settle through TenantDO", { timeout: 90
   const intents = new Map<string, ObjectData>();
   const refunds = new Map<string, ObjectData[]>();
   const disputes = new Map<string, ObjectData>();
-  const alerts: ObjectData[] = [];
   const deniedIntents = new Set<string>();
   let onPaidLookup: (() => Promise<void>) | undefined;
   const requests: Array<{ method: string; path: string; params: URLSearchParams; idempotencyKey?: string }> = [];
   let failNextCheckout = false;
   const { worker, tenant, signature, deliver } = await startStripeBilling(t, async req => {
     const url = new URL(req.url);
-    if (url.href === "https://ops.example.com/alerts") {
-      alerts.push(await req.json() as ObjectData);
-      return new Response(null, { status: 204 });
-    }
     assert.equal(url.origin, "https://api.stripe.com");
     const params = new URLSearchParams(await req.text());
     requests.push({ method: req.method, path: url.pathname, params, idempotencyKey: req.headers.get("idempotency-key") ?? undefined });
@@ -304,37 +299,36 @@ test("Stripe checkout and signed webhook settle through TenantDO", { timeout: 90
     assert.deepEqual(recent.map(row => row.refId).sort(), [`stripe:${intent.id}`, "stripe:refund:re_creditretry"].sort());
   });
 
-  await t.test("reinstated and won disputes request a manual restore only for an existing debit", async () => {
-    assert.equal((await worker.fetch(`${origin}/_test/ops-webhook`, { method: "POST" })).status, 204);
+  await t.test("reinstated and won disputes each write one analytics point and preserve the ledger", async () => {
     const account = await tenant();
     const intent = paid(account.tenantId);
     await ok(await post("payment_intent.succeeded", intent));
-    await ok(await post("charge.refunded", chargeFor(intent, [{ id: "re_prior", amount: 211 }])));
-
-    const dispute = { id: "dp_manual", payment_intent: intent.id, currency: "usd", amount: 1055 };
-    const notify = (type: string) => post(type, { ...dispute, status: type === "charge.dispute.closed" ? "won" : "lost" });
-    const events = ["charge.dispute.funds_reinstated", "charge.dispute.closed"];
-    const beforeLoss = await account.billing();
-    for (const type of events) await ok(await notify(type));
-    assert.equal(alerts.length, 0);
-    assert.deepEqual((await account.billing()).recent, beforeLoss.recent);
-
-    await ok(await post("charge.dispute.closed", { ...dispute, status: "lost" }));
-    const afterLoss = await account.billing();
-    assert.equal(afterLoss.balanceUsd, 0);
-    for (const [index, type] of events.entries()) {
-      await ok(await notify(type));
-      assert.equal(alerts.length, index + 1);
-      const alert = alerts[index];
-      assert.equal(alert.type, "ops.stripe_dispute_reinstated");
-      assert.equal(alert.tenantId, "tnt_ops_fixture");
-      assert.deepEqual(alert.data, {
-        tenantId: account.tenantId, paymentIntent: intent.id, disputeId: dispute.id, reversedCreditUsd: 8,
-        message: "Review the dispute and manually restore the applicable credit.",
-      });
+    const dispute = { id: "dp_reinstated", payment_intent: intent.id, currency: "usd", amount: 1055, status: "lost" };
+    const checkPoint = async (type: string, status: string) => {
+      const before = await account.billing();
+      const requestCount = requests.length;
+      const id = `evt_${randomUUID().replaceAll("-", "")}`;
+      const response = await deliver(JSON.stringify({ id, type, livemode: false, data: { object: { ...dispute, status } } }));
+      await ok(response);
+      const points = JSON.parse(response.headers.get("x-test-analytics")!);
+      assert.equal(points.length, 1);
+      const { blobs } = points[0];
+      assert.deepEqual([blobs[0], blobs[3], blobs[7], blobs[2]], ["stripe_dispute_reinstated", id, dispute.id, intent.id]);
+      assert.equal(requests.length, requestCount);
       const { balanceUsd, recent } = await account.billing();
-      assert.equal(balanceUsd, afterLoss.balanceUsd);
-      assert.deepEqual(recent, afterLoss.recent);
+      assert.equal(balanceUsd, before.balanceUsd);
+      assert.deepEqual(recent, before.recent);
+    };
+    await checkPoint("charge.dispute.funds_reinstated", "lost");
+    await ok(await post("charge.dispute.closed", dispute));
+    await checkPoint("charge.dispute.closed", "won");
+  });
+
+  await t.test("reinstated and won disputes with a null PaymentIntent return 200", async () => {
+    for (const type of ["charge.dispute.funds_reinstated", "charge.dispute.closed"]) {
+      const response = await post(type, { id: "du_direct", payment_intent: null, status: "won" });
+      await ok(response);
+      assert.deepEqual(JSON.parse(response.headers.get("x-test-analytics")!), []);
     }
   });
 
@@ -364,6 +358,21 @@ test("Stripe checkout and signed webhook settle through TenantDO", { timeout: 90
     const { balanceUsd, recent } = await account.billing();
     assert.equal(balanceUsd, 10);
     assert.deepEqual(recent.map(row => row.refId), [`stripe:${intent.id}`]);
+  });
+
+  await t.test("a credit-time lookup that misses the deadline leaves the full topup", async () => {
+    const account = await tenant();
+    const intent = paid(account.tenantId);
+    chargeFor(intent, [{ id: "re_slow", amount: 1055 }]);
+    onPaidLookup = () => new Promise(resolve => setTimeout(resolve, 5_000));
+    try {
+      await ok(await post("payment_intent.succeeded", intent));
+    } finally {
+      onPaidLookup = undefined;
+    }
+    const { balanceUsd, recent } = await account.billing();
+    assert.equal(balanceUsd, 10);
+    assert.deepEqual(recent.map(row => [row.refId, row.kind, row.amountUsd]), [[`stripe:${intent.id}`, "topup", 10]]);
   });
 
   await t.test("credit and reversal storage failures remain retryable without lost or duplicate money", async () => {

@@ -2828,23 +2828,6 @@ export class TenantDO extends DurableObject<Env> {
     });
   }
 
-  async alertReinstatedStripeDispute(paymentIntent: string, disputeId: string): Promise<void> {
-    if (this.neverInitialized()) return;
-    this.ensureSql();
-    const refId = `stripe:dispute:${disputeId}`;
-    const receipt = this.ctx.storage.sql.exec<{ reversed_usd: number }>(
-      `SELECT -l.amount_usd AS reversed_usd FROM stripe_credit_reversals r
-       JOIN credit_ledger l ON l.ref_id = r.ref_id
-       WHERE r.ref_id = ? AND r.payment_intent = ? AND l.kind = 'refund'`, refId, paymentIntent,
-    ).toArray()[0];
-    if (receipt) {
-      await sendOpsAlert(this.env, "ops.stripe_dispute_reinstated", refId, {
-        tenantId: this.requireProfile().id, paymentIntent, disputeId, reversedCreditUsd: receipt.reversed_usd,
-        message: "Review the dispute and manually restore the applicable credit.",
-      });
-    }
-  }
-
   async reverseStripeCredit(input: { paymentIntent: string; refId: string; creditMicros: number; totalCents: number; amountCents: number }): Promise<{ balanceUsd: number }> {
     this.requireProfile();
     // MONEY: receipt, cumulative proportional debit and balance commit together. Out-of-order refunds retry.

@@ -28,8 +28,8 @@ export function creditPrice(amountUsd: unknown): { creditMicros: number; totalCe
   return { creditMicros: cents * 10_000, totalCents: cents + feeCents, feeCents };
 }
 
-async function stripeRequest(env: StripeEnv, path: string, { body, idempotencyKey, version = STRIPE_VERSION }: {
-  body?: URLSearchParams; idempotencyKey?: string; version?: string;
+async function stripeRequest(env: StripeEnv, path: string, { body, idempotencyKey, version = STRIPE_VERSION, timeoutMs = 20_000 }: {
+  body?: URLSearchParams; idempotencyKey?: string; version?: string; timeoutMs?: number;
 } = {}): Promise<StripeObject> {
   const { key } = configured(env);
   // Never include Stripe's response body in an error: it can contain customer/card data.
@@ -44,7 +44,7 @@ async function stripeRequest(env: StripeEnv, path: string, { body, idempotencyKe
       },
       body,
       redirect: "manual",
-      signal: AbortSignal.timeout(20_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!response.ok) throw new Error("Stripe request failed");
     const value: unknown = await response.json();
@@ -184,7 +184,7 @@ function reversalInput(info: Purchase, live: boolean, intent: string, item: Stri
 async function paidReversals(env: Env, info: Purchase, live: boolean, intent: string) {
   try {
     const payment = await stripeRequest(env, `payment_intents/${intent}?expand[]=latest_charge.refunds&expand[]=latest_charge.dispute`,
-      { version: "2022-11-15" });
+      { version: "2022-11-15", timeoutMs: 3_000 });
     const charge = payment.latest_charge;
     const refunds = charge?.refunds?.data ?? [];
     if (payment.id !== intent || payment.livemode !== live || charge?.payment_intent !== intent ||
@@ -237,8 +237,13 @@ export async function handleStripeWebhook(env: Env, request: Request): Promise<{
     try {
       for (const reversal of reversals) await tenant.reverseStripeCredit(reversal);
     } catch { throw new ApiError(503, "stripe_reversal_pending", "Retry the paid event to finish reversing credit"); }
-  } else if (["charge.refunded", "refund.updated", "charge.dispute.closed", "charge.dispute.funds_reinstated"].includes(event.type)) {
-    if (event.type === "charge.dispute.closed" && !["lost", "won"].includes(object.status)) return { received: true };
+  } else if (event.type === "charge.dispute.funds_reinstated" || (event.type === "charge.dispute.closed" && object.status === "won")) {
+    if (object.payment_intent != null) {
+      recordCamelRunAnalytics(env, { event: "stripe_dispute_reinstated", tenantId: "", agentId: stripeId(object.payment_intent, "pi"),
+        runId: event.id, errorSummary: stripeId(object.id, "d[pu]") });
+    }
+  } else if (event.type === "charge.refunded" || event.type === "charge.dispute.closed" || event.type === "refund.updated") {
+    if (event.type === "charge.dispute.closed" && object.status !== "lost") return { received: true };
     if (event.type === "refund.updated" && object.status !== "succeeded") return { received: true };
     const intent = await paymentIntent(env, object.payment_intent);
     const info = purchase(intent, live);
@@ -247,10 +252,6 @@ export async function handleStripeWebhook(env: Env, request: Request): Promise<{
       throw new ApiError(502, "invalid_stripe_event", "Stripe reversal payment does not match the purchase");
     }
     const tenant = getTenantStub(env, info.tenant);
-    if (event.type === "charge.dispute.funds_reinstated" || (event.type === "charge.dispute.closed" && object.status === "won")) {
-      await tenant.alertReinstatedStripeDispute(intent.id, stripeId(object.id, "d[pu]"));
-      return { received: true };
-    }
     const reverse = async (item: StripeObject, kind: "refund" | "dispute") => {
       const input = reversalInput(info, live, intent.id, item, kind);
       try { await tenant.reverseStripeCredit(input); }

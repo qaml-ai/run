@@ -1,7 +1,7 @@
 ### Stripe credit follows refunds and dispute outcomes
 
-Paid events apply earlier refunds and lost disputes when Stripe can read them.
-When Stripe reinstates funds or closes a dispute as won, ops receives the
-previously debited credit amount for manual restoration if the account has a
-reversal receipt. Subscribe the billing webhook to `charge.dispute.funds_reinstated`.
+Paid events apply earlier refunds and lost disputes when the Stripe lookup
+succeeds within three seconds. Subscribe the billing webhook to
+`charge.dispute.funds_reinstated`. For a reinstatement or win with a PaymentIntent,
+ops can find the event, dispute and payment IDs in `stripe_dispute_reinstated`.
 See V2-L28 in `v2/docs/LIMITATIONS.md`.

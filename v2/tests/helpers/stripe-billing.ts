@@ -23,7 +23,6 @@ export async function startStripeBilling(t: TestContext, outboundService: (req: 
     compatibility_date: "2026-11-05",
     compatibility_flags: ["nodejs_compat", "enhanced_error_serialization"],
     vars: { ADMIN_SECRET: adminKey, VAULT_SECRET: "stripe-fixture-vault-secret-32b!!", STRIPE_MODE: "test",
-      OPS_ABUSE_ALERT_TENANT_ID: "tnt_ops_fixture",
       STRIPE_SECRET_KEY: fixtureStripeKey, STRIPE_WEBHOOK_SECRET: signingSecret,
       STRIPE_BILLING_URL: `${origin}/console/billing` },
     r2_buckets: [{ binding: "MEDIA_BUCKET", bucket_name: "stripe-test-bucket" }],

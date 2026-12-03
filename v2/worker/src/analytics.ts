@@ -18,6 +18,7 @@ export type CamelRunAnalyticsEventName =
   /** A 402 monthly_cap_exceeded or insufficient_credits: agentId is `funding:<surface>`, errorCode the code. */
   | "funding_blocked"
   | "stripe_reversal_unmatched"
+  | "stripe_dispute_reinstated"
   /** An events-queue message ran out of retries and reached the dead-letter queue: errorCode is its kind or event type. */
   | "event_dead_lettered"
   /** A money, abuse or delivery failure that must not depend on log sampling (critical-signal.ts): errorCode names it. */
@@ -80,6 +81,7 @@ const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatu
   canary_check: "completed",
   funding_blocked: "blocked",
   stripe_reversal_unmatched: "blocked",
+  stripe_dispute_reinstated: "completed",
   vm_boot: "cold",
   analytics_pipeline_failed: "error",
   event_dead_lettered: "error",

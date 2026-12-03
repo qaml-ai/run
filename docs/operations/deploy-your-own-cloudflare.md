@@ -545,7 +545,7 @@ console's buy button answers `stripe_unavailable`. To sell credit (`docs/operati
 
 Register the endpoint `https://<host>/v2/billing/stripe/webhook` in the Stripe dashboard (**Developers > Webhooks**),
 in the same mode, for `checkout.session.completed`, `checkout.session.async_payment_succeeded`,
-`payment_intent.succeeded`, `charge.refunded`, `refund.updated` and `charge.dispute.closed`.
+`payment_intent.succeeded`, `charge.refunded`, `refund.updated`, `charge.dispute.closed` and `charge.dispute.funds_reinstated`.
 
 ### First-party and internal
 
