@@ -17,6 +17,8 @@ export type CamelRunAnalyticsEventName =
   | "canary_check"
   /** A 402 monthly_cap_exceeded or insufficient_credits: agentId is `funding:<surface>`, errorCode the code. */
   | "funding_blocked"
+  | "stripe_reversal_unmatched"
+  | "stripe_dispute_reinstated"
   /** An events-queue message ran out of retries and reached the dead-letter queue: errorCode is its kind or event type. */
   | "event_dead_lettered"
   /** A money, abuse or delivery failure that must not depend on log sampling (critical-signal.ts): errorCode names it. */
@@ -45,6 +47,8 @@ export interface CamelRunAnalyticsEvent {
   errorSummary?: string;
   definitionSlug?: string;
   billingMode?: "byok" | "platform" | "";
+  /** Stripe reconciliation points use AE blobs 11–14 for the event ID, type, PaymentIntent ID and refund/dispute ID. */
+  stripeWebhook?: { eventId?: string; eventType: string; paymentIntentId?: string; objectId?: string };
   durationMs?: number;
   inputTokens?: number;
   outputTokens?: number;
@@ -78,6 +82,8 @@ const STATUS_BY_EVENT: Record<CamelRunAnalyticsEventName, CamelRunAnalyticsStatu
   browser_ms_unreported: "error",
   canary_check: "completed",
   funding_blocked: "blocked",
+  stripe_reversal_unmatched: "error",
+  stripe_dispute_reinstated: "completed",
   vm_boot: "cold",
   analytics_pipeline_failed: "error",
   event_dead_lettered: "error",
@@ -211,13 +217,14 @@ function pipelineOf(target: AnalyticsTarget): Pipeline<CamelRunAnalyticsRecord> 
  * index1: tenantId (96 UTF-8 bytes).
  * blob1..10: event, tenantId, agentId, runId, status, model, errorCode,
  *            sanitized errorSummary, definitionSlug, billingMode.
+ * blob11..14 (Stripe webhooks only): event ID, event type, PaymentIntent ID, refund or dispute ID.
  * double1..11: durationMs, inputTokens, outputTokens, cacheReadTokens,
  *              cacheWriteTokens, costUsd, vmMs, toolCallCount,
  *              filesChangedCount, imageCount, agentMs.
  * double12..20: event-specific. run_report_flush: double12 = itemCount (reports in the call). vm_boot: phaseMs
  *               (see logVmBoot).
  * String limits below are UTF-8 bytes except errorSummary (240 Unicode
- * characters, at most 960 bytes). The full blob payload is under 1.8 KiB.
+ * characters, at most 960 bytes). The first ten blobs total under 1.8 KiB.
  *
  * The Basin Pipelines copy (`AnalyticsSinks`) is the same point. Its send is not awaited: it never delays or fails
  * the caller, and a failure is counted, logged (the first, then every 100th) and written to Analytics Engine as
@@ -248,6 +255,12 @@ export function recordCamelRunAnalytics(target: AnalyticsTarget, input: CamelRun
         sanitizeAnalyticsError(input.errorSummary),
         clipUtf8(input.definitionSlug, 96),
         clipUtf8(input.billingMode, 32),
+        ...(input.stripeWebhook ? [
+          clipUtf8(input.stripeWebhook.eventId, 255),
+          clipUtf8(input.stripeWebhook.eventType, 64),
+          clipUtf8(input.stripeWebhook.paymentIntentId, 255),
+          clipUtf8(input.stripeWebhook.objectId, 255),
+        ] : []),
       ],
       doubles: [
         finite(input.durationMs),
