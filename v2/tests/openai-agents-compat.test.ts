@@ -101,7 +101,7 @@ function fakeOpenAI(outbound: Outbound[]) {
     created_at: 1_790_000_100,
     status: "idle",
     agent: { ...agent, tools: [agent.tools[0]] },
-    environment: { type: "openai_hosted", id: "env_1", network: { access: "restricted", allowed_domains: ["example.com"] } },
+    environment: { type: "openai_hosted", id: "env_1", network: { access: "restricted", allowed_domains: ["example.com"] }, container_size: "large" },
     metadata: { customer: "acme" },
     vault_ids: ["vault_1"],
     spend_control: { consumed: 0.1, limit: null },
@@ -995,6 +995,8 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
     assert.equal(report.assistants.importable, false);
     assert.ok(report.warnings.some((w) => w.includes("computer_use")));
     assert.ok(report.warnings.some((w) => w.includes("network access 'restricted' to 1 domain(s) is enforced")), JSON.stringify(report.warnings));
+    // This test deployment does not size VMs: the size is dropped, and said so.
+    assert.ok(report.warnings.some((w) => w.includes("container_size 'large' dropped")), JSON.stringify(report.warnings));
 
     // A new_session automation is imported (paused, as it was); a completed one-time one is not.
     assert.equal(report.automations.imported.length, 1, JSON.stringify(report.automations));
@@ -1043,6 +1045,117 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
       }
       assert.ok(!bytes.includes("IMPORTKEY"), `the key is not in ${f}`);
       assert.ok(!bytes.includes("WRONGKEY"), `the rejected key is not in ${f}`);
+    }
+  });
+
+  await t.test("container_size on a deployment that cannot size VMs: a tier is a 400, none is the default (null)", async () => {
+    // This test worker has no Cloudflare Containers (CAMELFS_VM_SIZES is off): a tier cannot be applied.
+    for (const create of [
+      () => agents.sessions.create({ agent_id: agentId, environment: { type: "openai_hosted", container_size: "small" } }),
+      () => agents.environments.create({ environment: { type: "openai_hosted", container_size: "large" } } as never),
+    ]) {
+      await assert.rejects(create(), (err: unknown) => {
+        assert.ok(err instanceof OpenAI.BadRequestError, String(err));
+        assert.deepEqual(err.error, {
+          message: "`container_size` on this camelRun deployment (it needs Cloudflare Containers with CAMELFS_VM_SIZES=on) is not supported by camelRun's OpenAI Agents API compatibility layer.",
+          type: "invalid_request_error",
+          code: "unsupported_parameter",
+          param: "environment.container_size",
+        });
+        return true;
+      });
+    }
+    await assert.rejects(
+      agents.sessions.create({ agent_id: agentId, environment: { type: "openai_hosted", container_size: "huge" as never } }),
+      (err: unknown) => {
+        assert.ok(err instanceof OpenAI.BadRequestError, String(err));
+        assert.deepEqual(err.error, { message: "Unknown `container_size`.", type: "invalid_request_error", code: "invalid_request_error", param: "environment.container_size" });
+        return true;
+      },
+    );
+    // Omitted: camelRun's default (standard-2), not OpenAI's default tier (medium): reported as null.
+    const session = await agents.sessions.create({ agent_id: agentId, environment: { type: "openai_hosted" } });
+    assert.equal((session.environment as { container_size?: unknown }).container_size, null);
+    const agentRes = await fetch(`${base}/v2/agents/oai_${session.id}`, { headers: { authorization: `Bearer ${keyA}` } });
+    assert.equal(((await agentRes.json()) as { sandbox?: { instanceType?: string } }).sandbox?.instanceType, "standard-2");
+    await agents.sessions.delete(session.id);
+  });
+
+  await t.test("container_size on Cloudflare Containers: each tier becomes the session agent's sandbox.instanceType", async () => {
+    // The same build, with sizes on (CAMELFS_VM_SIZES=on and a container binding): no container is started here; the
+    // container DO's start instance is covered by tests/vm-size.test.ts and tests/camelfs-cf.test.ts.
+    const sizedPort = await freePort();
+    const sized = new Miniflare({
+      host: "127.0.0.1",
+      port: sizedPort,
+      resourcePersistencePath: join(tmpDir, "do-sized"),
+      workers: [{
+        config: {
+          name: "camelrun-worker-v2-oai-sized",
+          compatibilityDate: "2026-11-05",
+          compatibilityFlags: ["nodejs_compat", "enhanced_error_serialization"],
+          manifest: { mainModule: "index.js", modules: loadDirModules(workerOut) },
+          exports: {
+            TenantDO: { type: "durable-object", storage: "sqlite" },
+            AgentDO: { type: "durable-object", storage: "sqlite" },
+            VoiceCallDO: { type: "durable-object", storage: "sqlite" },
+            CamelfsContainerDO: { type: "durable-object", storage: "sqlite" },
+          },
+          env: {
+            ADMIN_SECRET: { type: "text", value: adminSecret },
+            VAULT_SECRET: { type: "text", value: "openai-compat-vault-secret-32-bytes!!" },
+            DEFAULT_MODEL: { type: "text", value: "mock/default" },
+            CAMELFS_VM_SIZES: { type: "text", value: "on" },
+            TENANT_DO: { type: "durable-object", worker: "camelrun-worker-v2-oai-sized", exportName: "TenantDO" },
+            AGENT_DO: { type: "durable-object", worker: "camelrun-worker-v2-oai-sized", exportName: "AgentDO" },
+            VOICE_CALL_DO: { type: "durable-object", worker: "camelrun-worker-v2-oai-sized", exportName: "VoiceCallDO" },
+            CAMELFS_CONTAINER_DO: { type: "durable-object", worker: "camelrun-worker-v2-oai-sized", exportName: "CamelfsContainerDO" },
+          },
+        },
+      }],
+    });
+    try {
+      await sized.ready;
+      const sizedBase = `http://127.0.0.1:${sizedPort}`;
+      const created = await fetch(`${sizedBase}/v2/tenants`, {
+        method: "POST",
+        headers: { "x-admin-key": adminSecret, "content-type": "application/json" },
+        body: JSON.stringify({ name: "openai-sized", initialCreditsUsd: 5 }),
+      });
+      assert.equal(created.status, 201, await created.clone().text());
+      const key = ((await created.json()) as { apiKey: string }).apiKey;
+      const sdk = new OpenAI({ baseURL: `${sizedBase}/openai/v1`, apiKey: key, maxRetries: 0 }).beta.agents;
+      const instanceTypeOf = async (id: string) => {
+        const res = await fetch(`${sizedBase}/v2/agents/oai_${id}`, { headers: { authorization: `Bearer ${key}` } });
+        assert.equal(res.status, 200, await res.clone().text());
+        return ((await res.json()) as { sandbox?: { instanceType?: string } }).sandbox?.instanceType;
+      };
+      const agent = await sdk.create({ model: "mock/default", name: "sized" });
+      const tiers = { small: "standard-2", medium: "standard-3", large: "standard-4" } as const;
+      for (const [size, instanceType] of Object.entries(tiers) as Array<[keyof typeof tiers, string]>) {
+        const s = await sdk.sessions.create({ agent_id: agent.id, environment: { type: "openai_hosted", container_size: size } });
+        assert.equal((s.environment as { container_size?: unknown }).container_size, size);
+        assert.equal(((await sdk.sessions.retrieve(s.id)).environment as { container_size?: unknown }).container_size, size);
+        assert.equal(await instanceTypeOf(s.id), instanceType);
+      }
+      // Omitted: camelRun's default, standard-2, reported as null (OpenAI's default is medium).
+      const plain = await sdk.sessions.create({ agent_id: agent.id, environment: { type: "openai_hosted" } });
+      assert.equal((plain.environment as { container_size?: unknown }).container_size, null);
+      assert.equal(await instanceTypeOf(plain.id), "standard-2");
+      // A stored environment's tier applies to each session that names it.
+      const env = await sdk.environments.create({ environment: { type: "openai_hosted", container_size: "small" } } as never);
+      const onEnv = await sdk.sessions.create({ agent_id: agent.id, environment: { type: "openai_hosted", environment_id: env.id } as never });
+      assert.equal((onEnv.environment as { container_size?: unknown }).container_size, "small");
+      assert.equal(await instanceTypeOf(onEnv.id), "standard-2");
+      // No sandbox: the default.
+      const none = await sdk.sessions.create({ agent_id: agent.id, environment: { type: "none" } });
+      assert.equal(await instanceTypeOf(none.id), "standard-2");
+      // A session update keeps its size.
+      const large = (await sdk.sessions.create({ agent_id: agent.id, environment: { type: "openai_hosted", container_size: "large" } })).id;
+      await sdk.sessions.update(large, { metadata: { k: "v" } });
+      assert.equal(await instanceTypeOf(large), "standard-4");
+    } finally {
+      await sized.dispose();
     }
   });
 

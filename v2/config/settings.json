@@ -508,9 +508,9 @@
       ],
       "required": "optional",
       "feature": "workspaces",
-      "default": "standard-1",
+      "default": "standard-2",
       "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
-      "note": "Cloudflare Containers instance type for workspaces"
+      "note": "The default Cloudflare Containers instance type of a workspace (standard-1 to standard-4); agents that name no sandbox.instanceType run at it, and VM time is billed at its Cloudflare cost. On a fixed machine (a self-hosted or local daemon) it declares that machine's size: the self-host configs set standard-1"
     },
     {
       "name": "CAMELFS_TEST_HOOKS",
@@ -523,6 +523,18 @@
       "default": null,
       "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
       "note": "true: tests may hold a lineage's checkpoint at a named step or drop one delta ack (test configs only; never in a deployment)"
+    },
+    {
+      "name": "CAMELFS_VM_SIZES",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "workspaces",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "on: an agent's sandbox.instanceType (standard-1 to standard-4; OpenAI container_size maps onto it) starts its workspace at that Cloudflare instance type, billed at Cloudflare's cost for it. Needs Cloudflare Containers; otherwise a size other than CAMELFS_CONTAINER_INSTANCE is 501 instance_type_unsupported"
     },
     {
       "name": "CAMELFS_VM_IDLE_TIMEOUT_S",

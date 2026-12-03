@@ -17,6 +17,7 @@
  * returned, and errors from OpenAI are reported by HTTP status only (OpenAI's error text can echo a masked key).
  */
 import { randomId } from "../../crypto.ts";
+import { vmSizesSupported } from "../../lib/vm-size.ts";
 import { invalid, OpenAICompatError } from "./errors.ts";
 import { normalizeEnvironmentNetwork, type Json } from "./mapping.ts";
 import { createAgentDoc, createSessionDoc, v2, type Ctx } from "./routes.ts";
@@ -296,9 +297,14 @@ function safeParse(s: string): unknown {
   }
 }
 
-function environmentFor(env: Json | undefined, what: string, warnings: string[]): Json {
+function environmentFor(env: Json | undefined, what: string, warnings: string[], sizes: boolean): Json {
   if (!env || env.type === "none") return { type: "none" };
   if (env.type === "openai_hosted") {
+    // The container size carries over where this deployment applies sizes; elsewhere the session runs at the
+    // deployment's instance type, and says so.
+    const size = env.container_size === "small" || env.container_size === "medium" || env.container_size === "large" ? env.container_size : null;
+    const sized = size && sizes ? { container_size: size } : {};
+    if (size && !sizes) warnings.push(`${what}: container_size '${size}' dropped (this deployment does not size VMs); the session runs at its default instance type`);
     if ((Array.isArray(env.files) && env.files.length) || (Array.isArray(env.skills) && env.skills.length) || (Array.isArray(env.plugins) && env.plugins.length)) {
       warnings.push(`${what}: environment files, skills and plugins were not copied`);
     }
@@ -310,10 +316,10 @@ function environmentFor(env: Json | undefined, what: string, warnings: string[])
           `${what}: network access '${network.access}'${network.access === "restricted" ? ` to ${network.allowed_domains.length} domain(s)` : ""} is enforced for the imported session`,
         );
       }
-      return { type: "openai_hosted", network };
+      return { type: "openai_hosted", network, ...sized };
     } catch {
       warnings.push(`${what}: network policy cannot be expressed in camelRun (blocked_domains or an invalid domain); the imported session has no network access`);
-      return { type: "openai_hosted", network: { access: "disabled" } };
+      return { type: "openai_hosted", network: { access: "disabled" }, ...sized };
     }
   }
   warnings.push(`${what}: ${String(env.type)} environment imported as 'none'`);
@@ -326,7 +332,7 @@ function environmentFor(env: Json | undefined, what: string, warnings: string[])
  * whose environment needs file contents, a stored environment or a template is skipped, and what may be missing is
  * listed in `warnings` and `needs_reentry`.
  */
-function newSessionTargetFor(target: Json, what: string, warnings: string[], reentry: Json[]): { target: Json } | { skip: string } {
+function newSessionTargetFor(target: Json, what: string, warnings: string[], reentry: Json[], sizes: boolean): { target: Json } | { skip: string } {
   const env = (target.environment ?? { type: "none" }) as Json;
   let environment: Json;
   if (env.type === "none") {
@@ -336,9 +342,8 @@ function newSessionTargetFor(target: Json, what: string, warnings: string[], ree
     if (typeof env.environment_template_id === "string") return { skip: "environment templates are not supported" };
     if (Array.isArray(env.files) && env.files.length > 0) return { skip: "OpenAI does not export inline environment file contents" };
     if ((Array.isArray(env.skills) && env.skills.length) || (Array.isArray(env.plugins) && env.plugins.length)) return { skip: "environment skills and plugins are not supported" };
-    environment = environmentFor({ type: "openai_hosted", network: env.network ?? undefined }, what, warnings);
+    environment = environmentFor({ type: "openai_hosted", network: env.network ?? undefined, container_size: env.container_size }, what, warnings, sizes);
     if (env.packages) environment.packages = env.packages;
-    if (env.container_size) environment.container_size = env.container_size;
     warnings.push(`${what}: OpenAI does not export environment setup commands or variables; add them again with an update if it had any`);
   } else {
     return { skip: `${String(env.type)} environments are not supported` };
@@ -575,7 +580,7 @@ export async function importFromOpenAI(ctx: Ctx, body: Json): Promise<Json> {
           ctx,
           {
             agent: cfg,
-            environment: environmentFor(s.environment as Json | undefined, what, warnings),
+            environment: environmentFor(s.environment as Json | undefined, what, warnings, vmSizesSupported(ctx.env)),
             metadata: s.metadata ?? {},
             ...(spend && typeof spend.limit === "number" ? { spend_control: { limit: spend.limit } } : {}),
           },
@@ -653,7 +658,7 @@ export async function importFromOpenAI(ctx: Ctx, body: Json): Promise<Json> {
         }
         importedTarget = { type: "existing_session", session_id: target.session_id, instructions: target.instructions };
       } else if (target.type === "new_session") {
-        const built = newSessionTargetFor(target, what, warnings, reentry);
+        const built = newSessionTargetFor(target, what, warnings, reentry, vmSizesSupported(ctx.env));
         if ("skip" in built) {
           automations.skipped.push({ id: a.id ?? null, reason: built.skip });
           continue;

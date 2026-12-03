@@ -30,7 +30,10 @@
     "STRIPE_MODE": "live",
     "STRIPE_BILLING_URL": "https://run.camelai.com/console/billing",
     "CAMELFS_BACKEND": "cloudflare",
-    "CAMELFS_CONTAINER_INSTANCE": "standard-1",
+    "CAMELFS_CONTAINER_INSTANCE": "standard-2",
+    // "on": an agent's sandbox.instanceType (standard-1 to standard-4) starts its workspace at that size. VM time is
+    // billed at Cloudflare's cost for the size (worker/src/lib/vm-size.ts).
+    "CAMELFS_VM_SIZES": "on",
     "DEFAULT_MODEL": "azure/gpt-6.1-terra",
     "TOOL_IDENTITY_ISSUER": "https://run.camelai.com/v2",
     "VOICE_PUBLIC_URL": "https://run.camelai.com",

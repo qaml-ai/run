@@ -259,7 +259,8 @@ test("workflow tool/bash/commit guards, standalone VM billing, and /dream + /com
   await t.test("workflow bash charges an active run up to its limit, then settles standalone under the new default", async () => {
     await fundedCamel.settings.update({ defaultModel: "mock/run" });
     const agent = await fundedCamel.agents.upsert("wf-vm-billing", { builtins: ["bash", "workflows", "human"] });
-    const paused = await agent.run('Pause [CALL:ask_human {"question":"Continue?"}]', { spendLimitUsd: 0.004 });
+    // 100 VM seconds at standard-2, the default ($0.00003584/s), is $0.003584: over this limit.
+    const paused = await agent.run('Pause [CALL:ask_human {"question":"Continue?"}]', { spendLimitUsd: 0.002 });
     assert.equal(paused.status, "input_required");
     await fundedCamel.settings.update({ defaultModel: "mock/standalone" });
 
@@ -277,12 +278,14 @@ test("workflow tool/bash/commit guards, standalone VM billing, and /dream + /com
     assert.equal(resumed.status, "failed");
     assert.equal(typeof resumed.error === "object" && resumed.error?.code, "spend_limit_exceeded");
     assert.equal(resumed.usage?.vmMs, 100_000);
-    assert.ok((resumed.usage?.costUsd ?? 0) >= 0.005);
+    assert.ok((resumed.usage?.costUsd ?? 0) >= 0.003584);
+    assert.equal(resumed.usage?.vmUsd, 0.003584);
+    assert.deepEqual(resumed.usage?.vmMsByInstanceType, { "standard-2": 100_000 });
 
     await bash();
     const charged = await ledger();
-    assert.ok(charged.some(r => r.refId === `run:${paused.id}` && r.amountUsd <= -0.005));
-    assert.deepEqual(standalone(charged).map(r => r.amountUsd), [-0.005]);
+    assert.ok(charged.some(r => r.refId === `run:${paused.id}` && r.amountUsd <= -0.003584));
+    assert.deepEqual(standalone(charged).map(r => r.amountUsd), [-0.003584]);
     const usage = await (await rawFixture(`tenant/${fundedOwner.tenantId}/usage`)).json() as Array<{ model: string; vmMs: number }>;
     for (const model of ["mock/run", "mock/standalone"]) {
       assert.equal(usage.find(u => u.model === model)?.vmMs, 100_000, model);
@@ -310,7 +313,7 @@ test("workflow tool/bash/commit guards, standalone VM billing, and /dream + /com
       builtins: ["bash", "workflows"],
     });
     const byokBillRes = await rawFixture(`agent/${brokeByokAgent.id}/standalone-vm`, {
-      billableMs: 200_000, // $0.01
+      billableMs: 200_000, // $0.007168 at standard-2
       byok: true,
     });
     assert.equal(byokBillRes.status, 200);
@@ -318,8 +321,8 @@ test("workflow tool/bash/commit guards, standalone VM billing, and /dream + /com
       remainingUsd: number;
       usedUsd: number;
     };
-    assert.equal(infraAfter.usedUsd, 0.01);
-    assert.equal(infraAfter.remainingUsd, 0.99);
+    assert.equal(infraAfter.usedUsd, 0.007168);
+    assert.equal(infraAfter.remainingUsd, 0.992832);
   });
 
   await t.test("executeCommitStep rejects refs/heads/main and traversal checkpoint names", async () => {

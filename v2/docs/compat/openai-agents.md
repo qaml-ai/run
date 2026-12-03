@@ -337,11 +337,37 @@ bare image.
 - **Network:** the build runs under the environment's network. With `access: restricted`, python and npm packages are
   refused (the install could reach only `allowed_domains`); system packages and setup commands still run (system
   packages reach only the Debian mirror, in their own build container).
-- **`container_size`** is accepted and recorded; every session runs on the deployment's instance type
-  (`CAMELFS_CONTAINER_INSTANCE`, `standard-1` in production: 4 GiB memory, 8 GB disk). Cloudflare's sizes do
-  not match OpenAI's `small`/`medium`/`large`.
+- **`container_size`** sizes the session's VM (see Container size below).
 - A backend without container snapshots (a local daemon override) refuses an environment with packages or setup
   commands with `501 environment_unsupported`.
+
+## Container size
+
+A session's (or a stored environment's) `environment.container_size` becomes the session agent's
+`sandbox.instanceType` (see `v2/docs/API_V2.md`), the Cloudflare Containers instance type its VM starts at. Each tier
+runs on the smallest size with at least the tier's vCPU:
+
+| `container_size` | OpenAI | camelRun instance type | VM time per second |
+| --- | --- | --- | --- |
+| omitted (reported as `null`) | `medium` by default | `standard-2`: 1 vCPU, 6 GiB, 12 GB disk (camelRun's default) | $0.00003584 |
+| `small` | 1 vCPU, 1 GB | `standard-2`: 1 vCPU, 6 GiB, 12 GB | $0.00003584 |
+| `medium` | 2 vCPU, 4 GB | `standard-3`: 2 vCPU, 8 GiB, 16 GB | $0.00006112 |
+| `large` | 4 vCPU, 16 GB | `standard-4`: 4 vCPU, **12 GiB**, 20 GB | $0.0001114 |
+
+- **Omitted is not `medium`.** camelRun keeps its own default, `standard-2`, which runs the same machine as `small` but
+  is not OpenAI's default tier, so the session reports `container_size: null` (OpenAI's type allows null "when unknown
+  or outside the public tiers"). Ask for `medium` to get OpenAI's default of 2 vCPU.
+- **`small` stays on `standard-2`**, not `standard-1`: OpenAI's `small` promises 1 vCPU, and `standard-1` has half of
+  one. A tier never runs on less CPU than OpenAI gives it. `small` gets more memory than OpenAI's (Cloudflare has no
+  1 vCPU, 1 GiB type). `standard-1`, camelRun's cheaper option, has no OpenAI tier; choose it on the native API
+  (`sandbox.instanceType`).
+- **`large` is 4 GiB short:** 12 GiB is Cloudflare's per-instance maximum.
+- **Price.** VM time is billed at Cloudflare's own cost for the size, with no margin, as for every camelRun agent.
+- **Where sizes are off** (a local or self-hosted daemon, `CAMELFS_VM_SIZES` not `on`), a tier is a
+  `400 unsupported_parameter` with `param: environment.container_size`; a session never runs at another size than
+  the one asked for. Omitted, the session runs at the deployment's one size and reports `null`.
+- The importer carries `container_size` over, or drops it with a warning where sizes are off.
+- Claude Managed Agents has no environment size; that facade leaves it at the default.
 
 ## Idempotent session creation
 
@@ -604,7 +630,7 @@ Dropped tools and environment settings are listed in `warnings`, and so is each 
   produced; the stream has no `agent.session.subagent.active` or `agent.session.subagent.closed` (a camelRun child is
   never closed); traces use GenAI span conventions, not OpenAI's.
 - **Not implemented:** files on stored environments, skills, plugins,
-  `container_size` (recorded only); `mcp_oauth` and `environment_variable` vault credentials; environment templates; network denylists;
+  `mcp_oauth` and `environment_variable` vault credentials; environment templates; network denylists;
   `review: auto_review`; self-hosted environments; the Responses API (`/openai/v1/responses`).
 - **Automations on an existing session armed before 2026-12-02** were camelRun schedules on the session's agent,
   which skipped the session's spend limit and were not listed as invocations. A TenantDO that loads code from

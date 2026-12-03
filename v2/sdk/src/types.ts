@@ -213,9 +213,17 @@ export interface AgentConfig {
   search?: SearchConfig | null;
   /** Read-only workspace or read-only subtrees, enforced by the sandbox's mounts (bash included); `null` clears it. */
   workspace?: WorkspaceAccess | null;
-  /** Packages and setup commands installed once as the sandbox user; every VM boots from the result. `null` clears it. */
-  sandbox?: SandboxEnvironment | null;
+  /**
+   * Packages and setup commands installed once as the sandbox user (every VM boots from the result), and the VM's
+   * `instanceType`. Replaced as a whole; `null` clears it (the bare image at the default instance type).
+   */
+  sandbox?: (SandboxEnvironment & { instanceType?: SandboxInstanceType | null }) | null;
 }
+/**
+ * A workspace VM size (see API_V2.md, `sandbox.instanceType`): `standard-2` (the default: 1 vCPU, 6 GiB, 12 GB),
+ * `standard-1` (the cheaper option: 1/2 vCPU, 4 GiB, 8 GB), `standard-3` (2 vCPU, 8 GiB, 16 GB), `standard-4` (4 vCPU, 12 GiB, 20 GB).
+ */
+export type SandboxInstanceType = "standard-1" | "standard-2" | "standard-3" | "standard-4";
 /** A sandbox environment (see API_V2.md, `sandbox`). */
 export interface SandboxEnvironment {
   packages?: { pip?: string[]; npm?: string[]; cargo?: string[]; go?: string[] };
@@ -345,7 +353,8 @@ export interface AgentSummary {
   browser?: BrowserConfig;
   search?: SearchConfig;
   workspace?: WorkspaceAccess;
-  sandbox?: SandboxEnvironment;
+  /** The environment, if any, and the instance type the agent's VMs start at (always present on a single-agent read). */
+  sandbox?: SandboxEnvironment & { instanceType?: SandboxInstanceType };
   sandboxStatus?: SandboxEnvStatus;
   status?: "idle" | "running" | (string & {});
   activeRunId?: string | null;
@@ -416,6 +425,10 @@ export interface RunUsage {
   cacheWriteTokens?: number;
   costUsd: number;
   vmMs: number;
+  /** What `vmMs` cost (included in `costUsd`): each command's VM time at its instance type's price, Cloudflare's cost. */
+  vmUsd?: number;
+  /** `vmMs` by the instance type its VM ran at. */
+  vmMsByInstanceType?: Partial<Record<SandboxInstanceType, number>>;
   agentMs?: number;
   /** web_search calls a provider answered, and their cost (included in `costUsd`). */
   webSearches?: number;

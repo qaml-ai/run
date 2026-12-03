@@ -2189,6 +2189,7 @@ async function upsertChildAgent(
     builtinTools?: string[];
     network?: AgentConfig["network"];
     workspace?: AgentConfig["workspace"];
+    instanceType?: AgentConfig["instanceType"];
     skills?: string[];
     compactThresholdTokens?: number;
     compactOnIdle?: Partial<CompactOnIdleConfig> | null;
@@ -2215,6 +2216,8 @@ async function upsertChildAgent(
   const policy = {
     network: opts.network ?? null,
     workspace: hasWorkspacePolicy(opts.workspace) ? opts.workspace! : null,
+    // Its VMs start at the parent's instance type (null clears a stale one), confirmed as the policy above.
+    instanceType: opts.instanceType ?? null,
   };
   const stub = getAgentStub(env, id);
   await assertAgentPolicySupported(stub, policy);
@@ -2474,6 +2477,7 @@ export function createCamelRunDelegateExtension(
           : config.builtinTools ? { builtinTools: config.builtinTools.filter((t) => !DELEGATE_TOOLS.has(t)) } : {}),
         ...((config.network ?? defCfg?.network) ? { network: (config.network ?? defCfg?.network)! } : {}),
         ...(hasWorkspacePolicy(config.workspace) ? { workspace: config.workspace } : hasWorkspacePolicy(defCfg?.workspace ?? undefined) ? { workspace: defCfg!.workspace! } : {}),
+        ...(config.instanceType ? { instanceType: config.instanceType } : {}),
         skills: defCfg?.skills ?? config.skills,
         compactThresholdTokens: defCfg?.compactThresholdTokens ?? config.compactThresholdTokens,
         compactOnIdle:

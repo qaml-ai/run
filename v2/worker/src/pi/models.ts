@@ -51,6 +51,7 @@ import {
 import { recordCamelRunAnalytics, type AnalyticsTarget } from "../analytics.ts";
 import { randomId } from "../crypto.ts";
 import { FILE_LIMITS } from "../lib/limits.ts";
+import { DEFAULT_VM_SIZE, vmUsdPerSecond, type VmSize } from "../lib/vm-size.ts";
 import { lookupJevCost } from "../decision-classifiers.ts";
 import { catalogThinkingLevelMap, lookupCatalogModel, modelRetiredError, modelRetirement, V2_MODEL_CATALOG, type ModelCostSpec } from "../model-catalog-data.ts";
 import type { TenantDO } from "../tenant-do.ts";
@@ -187,8 +188,18 @@ export function isOriginUnreachableError(message: string | undefined): boolean {
 export const ORIGIN_UNREACHABLE_RETRIES = 2;
 const ORIGIN_UNREACHABLE_BASE_DELAY_MS = 1_000;
 
-/** Container (VM) exec time, USD per second. */
-export const VM_USD_PER_SECOND = 0.00005;
+/**
+ * VM time (a command's exec time in its workspace VM), USD per second at the default instance type (`standard-2`).
+ * Every size is priced at Cloudflare's own cost with no margin: `vmUsdPerSecond` in lib/vm-size.ts has the formula
+ * and the published rates. Until 2026-12 every VM ran at `standard-1` and was billed $0.00005 per second.
+ */
+export const VM_USD_PER_SECOND = vmUsdPerSecond(DEFAULT_VM_SIZE);
+
+/** VM time for `vmMs` milliseconds at `size`, rounded to the ledger's 8 decimals. */
+export function calculateVmCostUsd(vmMs: number, size: VmSize): number {
+  if (!Number.isFinite(vmMs) || vmMs <= 0) return 0;
+  return Number(((vmMs / 1000) * vmUsdPerSecond(size)).toFixed(8));
+}
 
 /**
  * Agent time: USD per hour a run spends metering as `running` (see accrueAgentTime), in ms. THE rate: change it here
@@ -237,7 +248,8 @@ export function calculatePiCostUsd(
   cacheReadTokens = 0,
   cacheWriteTokens = 0,
 ): number {
-  const vmCost = (vmMs / 1000) * VM_USD_PER_SECOND;
+  // VM time here is at the default instance type; a command's VM time is priced at its own (calculateVmCostUsd).
+  const vmCost = calculateVmCostUsd(vmMs, DEFAULT_VM_SIZE);
   const resolved = VIRTUAL_MODEL_ALIASES[model] ?? model;
   if (resolved.startsWith("mock/") || resolved === "mock") {
     return Number(vmCost.toFixed(8));

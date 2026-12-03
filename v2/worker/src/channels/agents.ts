@@ -72,13 +72,14 @@ export async function ensureChannelAgent(
   const config: AgentUpsertInput = { ...defCfg, ...channelCfg };
   // Every delivery applies the definition and channel's policy in full: a field neither sets is cleared, as the
   // fields below are.
-  const resolved = resolveAgentPolicy(defCfg, channelCfg);
+  const resolved = resolveAgentPolicy(env, defCfg, channelCfg);
   const policy = {
     builtinTools: resolved.builtinTools ?? null,
     approvalRequired: resolved.approvalRequired ?? [],
     network: resolved.network ?? null,
     workspace: resolved.workspace ?? null,
     sandbox: resolved.sandbox ?? null,
+    instanceType: resolved.instanceType ?? null,
   };
   const followsDefault = requestsDefaultModel(config.model);
   const mergedInstructions = config.instructions ?? `Channel agent for ${channel.name}.`;

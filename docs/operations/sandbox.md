@@ -32,8 +32,8 @@ WebAssembly (`quickjs-wasi`).
 
 Each VM is a `CamelfsContainerDO` that owns one Cloudflare Container. It's
 built from `v2/camelfsd/Dockerfile.cf-container`: `node:24-trixie-slim` with
-git, Python, build tools and ripgrep. Production uses instance type
-`standard-1`. A container is locked to one repo lineage.
+git, Python, build tools and ripgrep. Production starts it at instance type
+`standard-2` by default (an agent's `sandbox.instanceType` picks another). A container is locked to one repo lineage.
 
 **Workspace.** The daemon (`camelfs-cf-containerd`) mounts the committed tree
 as a lazy, read-only FUSE lower layer, with a tmpfs-backed overlayfs on top at
@@ -65,7 +65,9 @@ fresh from the committed head. Details are in `v2/README.md` and
   (`v2/worker/src/lib/exec-output.ts`).
 - An idle VM is reaped after `CAMELFS_VM_IDLE_TIMEOUT_S`, 60 s by default. A
   running command keeps its VM out of every reaper.
-- VM time is metered in milliseconds and billed at $0.00005 per second (`v2/worker/src/pi/models.ts`).
+- VM time is metered in milliseconds and billed at Cloudflare's cost for the sandbox's instance type, with no margin:
+  $0.00003584 per second at `standard-2` (the default), $0.00002056 at `standard-1`, up to $0.0001114 at `standard-4`
+  (`v2/worker/src/lib/vm-size.ts`).
 
 **Network.** Containers start with internet access (`enableInternet: true` in
 `v2/worker/src/camelfs/container-do.ts`), and there is no egress allowlist.

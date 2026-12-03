@@ -11,6 +11,7 @@
 import { MAX_ALLOWED_HOSTS, normalizeHostPattern, type NetworkPolicy } from "../../lib/network-policy.ts";
 import { installsPackages, normalizeSandboxEnvironment, normalizeSystemPackages, validEnvName, type SandboxEnvironment, type SandboxEnvStatus } from "../../lib/sandbox-env.ts";
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../../lib/webhook-url.ts";
+import type { VmSize } from "../../lib/vm-size.ts";
 import type { McpServerSpec, RunRecord, RunUsage } from "../../types.ts";
 import { invalid, unsupported } from "./errors.ts";
 import { modelRetiredError, modelRetirement } from "../../model-catalog-data.ts";
@@ -598,7 +599,23 @@ export interface CamelAgentBody extends Json {
   mcpServers: McpServerSpec[];
   builtins: string[];
   network?: NetworkPolicy;
-  sandbox?: SandboxEnvironment;
+  sandbox?: SandboxEnvironment & { instanceType?: VmSize };
+}
+
+/**
+ * OpenAI's hosted-container tiers as camelRun instance types (lib/vm-size.ts): the smallest Cloudflare size with at
+ * least the tier's vCPU. small (OpenAI: 1 vCPU, 1 GB) runs on standard-2 (1 vCPU, 6 GiB); medium (2 vCPU, 4 GB) on
+ * standard-3 (2 vCPU, 8 GiB); large (4 vCPU, 16 GB) on standard-4 (4 vCPU, 12 GiB), 4 GiB short of OpenAI's: 12 GiB
+ * is Cloudflare's per-instance maximum.
+ */
+export const OPENAI_CONTAINER_INSTANCE_TYPES: Record<"small" | "medium" | "large", VmSize> = {
+  small: "standard-2",
+  medium: "standard-3",
+  large: "standard-4",
+};
+
+export function containerSizeInstanceType(size: unknown): VmSize | null {
+  return size === "small" || size === "medium" || size === "large" ? OPENAI_CONTAINER_INSTANCE_TYPES[size] : null;
 }
 
 const THINKING: Record<string, string> = { none: "off", minimal: "minimal", low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: "xhigh" };
@@ -642,8 +659,10 @@ export function camelAgentBody(cfg: AgentConfigShape, secrets: McpSecrets, envir
   const effort = cfg.reasoning.effort;
   const network = environmentNetworkPolicy(environment);
   const sandbox = environmentSandbox(environment);
+  // The tier's instance type (routes.ts `withContainerSize`); none: camelRun's default (standard-2).
+  const instanceType = environment.type === "openai_hosted" ? containerSizeInstanceType(environment.container_size) : null;
   return {
-    ...(sandbox ? { sandbox } : {}),
+    ...(sandbox || instanceType ? { sandbox: { ...sandbox, ...(instanceType ? { instanceType } : {}) } } : {}),
     model: camelModel(cfg.model),
     instructions: cfg.instructions ?? "",
     tools,

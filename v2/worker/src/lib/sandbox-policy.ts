@@ -16,15 +16,20 @@ import { isRestricted, workspaceAccessKey, type WorkspaceAccess } from "./worksp
  * The sandbox policies an AgentDO's code understands: 1 = `network` and `workspace`, 2 = `sandbox` (environments),
  * 3 = `workspace.sessionDir`, 4 = a read-only `workspace` is also the agent's holder policy in its lineage
  * (`setHolderAccess`), so writes as the agent outside its VM are refused there too, 5 = `workspace.memoryDir`, 6 =
- * `sandbox.packages.system` (its environment checks that the builder confirms system packages). The Worker asks the agent's object
+ * `sandbox.packages.system` (its environment checks that the builder confirms system packages), 7 =
+ * `sandbox.instanceType` (lib/vm-size.ts). The Worker asks the agent's object
  * (`sandboxPolicySupport`) before writing a config that carries a policy, on a direct create or update and on a
  * delegated child's, so an object still on older code (with no such method, or a lower version) is refused before
  * anything is stored, rather than storing a weaker config that could run.
  */
-export const SANDBOX_POLICY_VERSION = 6;
+export const SANDBOX_POLICY_VERSION = 7;
 
-/** The oldest AgentDO policy version that stores a config with this workspace policy and environment. */
-export function requiredSandboxPolicyVersion(access: WorkspaceAccess | null | undefined, sandbox?: unknown): number {
+/**
+ * The oldest AgentDO policy version that stores a config with this workspace policy, environment and instance type
+ * (`instanceType`: a non-default size; the deployment's default needs nothing new).
+ */
+export function requiredSandboxPolicyVersion(access: WorkspaceAccess | null | undefined, sandbox?: unknown, instanceType?: string | null): number {
+  if (instanceType) return 7;
   if (((sandbox as { packages?: { system?: unknown[] } } | null | undefined)?.packages?.system?.length ?? 0) > 0) return 6;
   if (access?.memoryDir) return 5;
   if (isRestricted(access ?? undefined)) return 4;
@@ -42,18 +47,30 @@ export interface SandboxPolicyKeys {
    * echoes none, so it can never boot the bare image for an environment's VM.
    */
   envKey?: string;
+  /**
+   * `vmSizeKey` of the instance type the VM's container starts at ("" or absent: the deployment's default). Code from
+   * before sizes echoes none, so it can never start a sized VM at the default size.
+   */
+  sizeKey?: string;
 }
 
 export function sandboxPolicyKeys(
   network: NetworkPolicy | null | undefined,
   access: WorkspaceAccess | null | undefined,
   envKey?: string | null,
+  sizeKey?: string | null,
 ): SandboxPolicyKeys {
-  return { networkKey: sandboxNetworkKey(network), accessKey: workspaceAccessKey(access ?? {}), ...(envKey ? { envKey } : {}) };
+  return {
+    networkKey: sandboxNetworkKey(network),
+    accessKey: workspaceAccessKey(access ?? {}),
+    ...(envKey ? { envKey } : {}),
+    ...(sizeKey ? { sizeKey } : {}),
+  };
 }
 
 /** One string for all ("" when the VM is unrestricted, writable and bare): what a cached VM session is keyed by. */
 export function sandboxPolicyKey(keys: SandboxPolicyKeys): string {
+  if (keys.sizeKey) return `${keys.networkKey}|${keys.accessKey}|${keys.envKey ?? ""}|${keys.sizeKey}`;
   if (keys.envKey) return `${keys.networkKey}|${keys.accessKey}|${keys.envKey}`;
   return keys.networkKey || keys.accessKey ? `${keys.networkKey}|${keys.accessKey}` : "";
 }
@@ -71,14 +88,17 @@ export function assertSandboxPolicyConfirmed(
   const acc = applied?.accessKey ?? "";
   const envWant = expected.envKey ?? "";
   const envGot = applied?.envKey ?? "";
+  const sizeWant = expected.sizeKey ?? "";
+  const sizeGot = applied?.sizeKey ?? "";
   const missing = (want: string, got: string | undefined) => want !== "" && got === undefined;
   if (missing(expected.networkKey, applied?.networkKey) || missing(expected.accessKey, applied?.accessKey) ||
-    missing(envWant, applied?.envKey) || net !== expected.networkKey || acc !== expected.accessKey || envGot !== envWant) {
+    missing(envWant, applied?.envKey) || missing(sizeWant, applied?.sizeKey) || net !== expected.networkKey ||
+    acc !== expected.accessKey || envGot !== envWant || sizeGot !== sizeWant) {
     throw new ApiError(
       503,
       "sandbox_policy_unconfirmed",
       `${where} did not confirm the sandbox policy (network '${expected.networkKey || "unrestricted"}', workspace ` +
-        `'${expected.accessKey || "writable"}', environment '${envWant || "bare image"}'); refused rather than run ` +
+        `'${expected.accessKey || "writable"}', environment '${envWant || "bare image"}', instance type '${sizeWant || "default"}'); refused rather than run ` +
         "without it. Retry: a rollout may be in progress",
     );
   }

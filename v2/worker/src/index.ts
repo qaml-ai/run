@@ -32,7 +32,8 @@ import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
-import { assertAgentPolicyStored, assertAgentPolicySupported, normalizeApprovalRequired, normalizeBuiltinTools, resolveAgentPolicy } from "./lib/agent-policy.ts";
+import { assertAgentPolicyStored, assertAgentPolicySupported, normalizeApprovalRequired, normalizeBuiltinTools, resolveAgentPolicy, splitSandboxInput } from "./lib/agent-policy.ts";
+import { effectiveVmSize, normalizeInstanceType } from "./lib/vm-size.ts";
 import { normalizeSandboxEnvironment } from "./lib/sandbox-env.ts";
 import { normalizeDelegateRoster } from "./lib/delegate-roster.ts";
 import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "./camelfs/environments.ts";
@@ -1401,8 +1402,12 @@ export async function upsertKeyedAgent(
     input.workspace = normalizeWorkspaceAccess(input.workspace);
   }
   if (input.sandbox !== undefined) {
-    input.sandbox = normalizeSandboxEnvironment(input.sandbox);
-    if (input.sandbox && (env.CAMELFS_CONTAINER_URL || !env.CAMELFS_CONTAINER_DO)) {
+    // `sandbox` is the environment and the VM's instance type, set together (lib/agent-policy.ts splits them).
+    const split = splitSandboxInput(input.sandbox);
+    const environment = normalizeSandboxEnvironment(split.environment);
+    const instanceType = normalizeInstanceType(split.instanceType, env);
+    input.sandbox = environment || instanceType ? { ...environment, ...(instanceType ? { instanceType } : {}) } : null;
+    if (environment && (env.CAMELFS_CONTAINER_URL || !env.CAMELFS_CONTAINER_DO)) {
       throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
     }
   }
@@ -1496,7 +1501,7 @@ export async function upsertKeyedAgent(
   // stored config and the environment build all use these. Sandbox policies are confirmed before anything runs
   // (lib/sandbox-policy.ts): an unconfirmed one leaves nothing runnable. The agent's object is asked first, before any
   // config is written, and anything this upsert created is removed again if the stored config does not confirm it.
-  const policy = resolveAgentPolicy(defCfg, input);
+  const policy = resolveAgentPolicy(env, defCfg, input);
   const agentStub = getAgentStub(env, prep.agentId);
   const undoUnconfirmed = async () => {
     if (prep.slotAcquired && preacquireRunId) await tenantStub.releaseSlot(preacquireRunId).catch(() => {});
@@ -1625,6 +1630,8 @@ export async function upsertKeyedAgent(
       language: initResult.config.language ?? null,
       engine: "pi",
       created: prep.created,
+      // The environment and the instance type the agent's VMs start at (the default when it names none).
+      sandbox: { ...(initResult.config.sandbox ?? {}), instanceType: effectiveVmSize(initResult.config.instanceType, env) },
       ...(sandboxStatus ? { sandboxStatus } : {}),
       ...(initResult.run ? { run: initResult.run } : {}),
     },
@@ -1661,7 +1668,14 @@ app.get("/v2/agents/:idOrKey", async (c) => {
   const sandboxStatus = state.sandbox
     ? (await sandboxEnvironmentStatus(c.env, state.tenantId, state.sandbox, state.network).catch(() => null)) ?? { state: "pending" }
     : undefined;
-  return c.json(redactAgentConfigFields({ ...state, model: followsDefault ? "camelrun/default" : state.model, ...(sandboxStatus ? { sandboxStatus } : {}) }));
+  const { instanceType, ...rest } = state;
+  return c.json(redactAgentConfigFields({
+    ...rest,
+    model: followsDefault ? "camelrun/default" : state.model,
+    // The environment and the instance type the agent's VMs start at (the default when it names none).
+    sandbox: { ...(state.sandbox ?? {}), instanceType: effectiveVmSize(instanceType, c.env) },
+    ...(sandboxStatus ? { sandboxStatus } : {}),
+  }));
 });
 
 app.patch("/v2/agents/:idOrKey/model", async (c) => {

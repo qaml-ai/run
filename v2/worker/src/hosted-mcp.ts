@@ -1660,7 +1660,7 @@ function createTenantMcpServer(
       const { model, followsDefault } = prep;
       // The definition's policy fields, as `PUT /v2/agents/:key` resolves them (lib/agent-policy.ts), confirmed by the
       // agent's object before and after; an agent this call created is removed again when they are not.
-      const policy = resolveAgentPolicy(defCfg, input);
+      const policy = resolveAgentPolicy(env, defCfg, input);
       const agentStub = getAgentStub(env, prep.agentId);
       const confirmed = async <T>(step: () => Promise<T> | T): Promise<T> => {
         try {
