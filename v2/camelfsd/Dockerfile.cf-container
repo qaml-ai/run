@@ -12,6 +12,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     bash ca-certificates curl fuse3 git gh jq libnss-myhostname procps \
     python3 python3-pip python3-venv build-essential ripgrep unzip util-linux \
     && rm -rf /var/lib/apt/lists/*
+# apt in a limited-network sandbox: the platform's DNS leaves SRV queries unanswered, and apt's SRV lookup before each
+# mirror waited ~28 s for the resolver to give up (the environment build's apt sets this itself, environment_system.go).
+RUN echo 'Acquire::EnableSrvRecords "false";' > /etc/apt/apt.conf.d/99camelrun-no-srv
 # The Node base image supplies the unprivileged node user/group at UID/GID 1000.
 RUN test "$(id -u node)" = 1000 && test "$(id -g node)" = 1000
 COPY --from=builder /camelfs-cf-containerd /usr/local/bin/camelfs-cf-containerd
