@@ -14,6 +14,17 @@ async def handle(api: FakeAPI, client: AsyncCamelRun) -> AsyncAgentHandle:
     return await client.agents.upsert("support", model="openrouter/meta/muse-ember", idle_ttl_seconds=60)
 
 
+async def test_create_only_upsert(api: FakeAPI, aclient: AsyncCamelRun) -> None:
+    api.add("PUT", "/v2/agents/support", json_response(AGENT))
+    await aclient.agents.upsert("support", instructions="first", create_only=True)
+    await aclient.agents.upsert("support", instructions="second")
+    create, update = api.calls("PUT", "/v2/agents/support")
+    assert create.headers["if-none-match"] == "*"
+    assert "if-none-match" not in update.headers
+    assert api.body(create) == {"instructions": "first"}
+    assert api.body(update) == {"instructions": "second"}
+
+
 async def test_missing_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CAMELRUN_API_KEY", raising=False)
     with pytest.raises(CamelRunError) as info:

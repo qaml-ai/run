@@ -814,10 +814,25 @@ app.post("/v2/billing/credits", async (c) => {
   return c.json(out);
 });
 
+function createOnlyRequested(request: Request): boolean {
+  const value = request.headers.get("If-None-Match");
+  if (value === null) return false;
+  if (value.trim() === "*") return true;
+  throw new ApiError(400, "invalid_request", "`If-None-Match` must be `*` (create only); this API has no ETags");
+}
+
+function createOnlyRpcError(error: unknown, method: string): never {
+  if (isMissingRpcMethod(error, method)) {
+    throw new ApiError(503, "create_only_unavailable", "Create-only writes aren't available on this account yet, so nothing was saved. Try again later today.");
+  }
+  throw error;
+}
+
 app.put("/v2/definitions/:slug", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw, { allowAdmin: true });
   assertTenantScope(auth);
   if (!auth.tenantId.trim()) throw new ApiError(400, "invalid_request", "X-Tenant-Id is required");
+  const createOnly = createOnlyRequested(c.req.raw);
   const slug = c.req.param("slug");
   const config = (await c.req.json()) as AgentUpsertInput;
   if (config.language !== undefined) {
@@ -854,7 +869,9 @@ app.put("/v2/definitions/:slug", async (c) => {
   }
   const tenant = getTenantStub(c.env, auth.tenantId);
   const restored = await restoreDefinitionForWrite(tenant, slug, config, c.req.query("secretsFrom"));
-  const saved = await tenant.upsertDefinition(slug, restored);
+  const saved = createOnly
+    ? await tenant.createDefinition(slug, restored).catch(error => createOnlyRpcError(error, "createDefinition"))
+    : await tenant.upsertDefinition(slug, restored);
   return c.json(redactDefinition(saved));
 });
 
@@ -1381,14 +1398,16 @@ app.put("/v2/agents/:key", async (c) => {
   if (!key) {
     throw new ApiError(400, "invalid_request", "Agent key cannot be empty");
   }
-
+  const createOnly = createOnlyRequested(c.req.raw);
   const input = (await c.req.json().catch(() => ({}))) as AgentUpsertInput;
-  const out = await upsertKeyedAgent(c.env, c.executionCtx, creds, key, input);
+  const out = await upsertKeyedAgent(c.env, c.executionCtx, creds, key, input, createOnly ? { createOnly: true } : undefined);
   return c.json(out.body, out.status);
 });
 
-/** Options the Managed Agents facade passes to `upsertKeyedAgent` (see `compat/anthropic/routes.ts`). */
+/** Options for `upsertKeyedAgent`: the route's create-only flag, and what the Managed Agents facade passes (see `compat/anthropic/routes.ts`). */
 export interface UpsertKeyedAgentOptions {
+  /** `If-None-Match: *`: claim a new key, or fail with `412 agent_exists` and write nothing (V2-L22). */
+  createOnly?: boolean;
   /** The new agent's id, when the caller already created its Durable Object (`AgentDO.warm`). */
   candidateAgentId?: string;
   /** A compat document written with the index row; see `TenantDO.authorizeAndPrepareAgent`. */
@@ -1492,7 +1511,7 @@ export async function upsertKeyedAgent(
     hasInitialPrompt && input.whileRunning !== "steer" ? randomId("run", 8) : undefined;
 
   const tenantStub = getTenantStub(env, creds.tenantId);
-  const prep = await tenantStub.authorizeAndPrepareAgent({
+  const params = {
     credKind: creds.kind,
     tokenHash: creds.kind === "admin" ? undefined : creds.tokenHash,
     agentIdFromToken: creds.kind === "agent" ? creds.agentId : undefined,
@@ -1504,8 +1523,42 @@ export async function upsertKeyedAgent(
     candidateSealedToken,
     preacquireRunId,
     ...(opts.compatPut ? { compatPut: opts.compatPut } : {}),
-  });
+  };
+  const prep = opts.createOnly
+    ? await tenantStub.authorizeAndPrepareNewAgent(params).catch(error => createOnlyRpcError(error, "authorizeAndPrepareNewAgent"))
+    : await tenantStub.authorizeAndPrepareAgent(params);
   opts.mark?.("prepare");
+  const agentStub = getAgentStub(env, prep.agentId);
+  // A create-only PUT that fails after claiming the key removes the new agent again, so its retry can claim the key
+  // (V2-L22); a plain PUT keeps the row and its retry completes the agent. The row goes only once the agent is marked
+  // deleting (it then refuses every run, input and upsert, and its deletion Workflow finishes the rest) or when it
+  // never stored a config (initAgent refused before writing: `beginDeletion` answers 404). Otherwise the key stays.
+  const undoCreateOnly = async () => {
+    if (prep.slotAcquired && preacquireRunId) await tenantStub.releaseSlot(preacquireRunId).catch(() => {});
+    try {
+      try {
+        await startAgentDeletion(env, { tenantId: creds.tenantId, agentId: prep.agentId, agentKey: key });
+      } catch (error) {
+        if (extractApiError(error)?.status !== 404) throw error;
+      }
+      await tenantStub.deleteAgentIndex(prep.agentId);
+    } catch (error) {
+      console.error({
+        message: "create-only cleanup failed",
+        agentId: prep.agentId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+  // Steps between the claim and initAgent that can refuse a definition's stored field (language, network).
+  const afterClaim = async <T>(step: () => T): Promise<T> => {
+    try {
+      return step();
+    } catch (error) {
+      if (opts.createOnly && prep.created) await undoCreateOnly();
+      throw error;
+    }
+  };
 
   const agentToken = prep.canReceiveAgentToken
     ? prep.created
@@ -1516,11 +1569,11 @@ export async function upsertKeyedAgent(
     : undefined;
 
   const defCfg = prep.definitionConfig;
-  const resolvedLanguage = resolveUpsertLanguage({
+  const resolvedLanguage = await afterClaim(() => resolveUpsertLanguage({
     inputLanguage: normalizedInputLanguage,
     definitionLanguage: defCfg?.language,
     created: prep.created,
-  });
+  }));
   const queueCfg = input.queue
     ? { mode: input.queue.mode ?? "each", windowMs: input.queue.windowMs ?? 0 }
     : defCfg?.queue
@@ -1542,9 +1595,9 @@ export async function upsertKeyedAgent(
   // stored config and the environment build all use these. Sandbox policies are confirmed before anything runs
   // (lib/sandbox-policy.ts): an unconfirmed one leaves nothing runnable. The agent's object is asked first, before any
   // config is written, and anything this upsert created is removed again if the stored config does not confirm it.
-  const policy = resolveAgentPolicy(env, defCfg, input);
-  const agentStub = getAgentStub(env, prep.agentId);
+  const policy = await afterClaim(() => resolveAgentPolicy(env, defCfg, input));
   const undoUnconfirmed = async () => {
+    if (opts.createOnly && prep.created) return undoCreateOnly();
     if (prep.slotAcquired && preacquireRunId) await tenantStub.releaseSlot(preacquireRunId).catch(() => {});
     if (prep.created) {
       await startAgentDeletion(env, { tenantId: creds.tenantId, agentId: prep.agentId }).catch(() => {});
@@ -1640,7 +1693,9 @@ export async function upsertKeyedAgent(
         : undefined,
     );
   } catch (err) {
-    if (prep.slotAcquired && preacquireRunId) {
+    if (opts.createOnly && prep.created) {
+      await undoCreateOnly();
+    } else if (prep.slotAcquired && preacquireRunId) {
       executionCtx.waitUntil(tenantStub.releaseSlot(preacquireRunId).catch(() => {}));
     }
     throw err;

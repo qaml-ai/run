@@ -117,6 +117,46 @@ export interface AgentIndexEntry {
   updatedAt: number;
 }
 
+interface PrepareAgentParams {
+  credKind: "tenant" | "agent" | "admin";
+  tokenHash?: string;
+  agentIdFromToken?: string;
+  key: string;
+  input: AgentUpsertInput;
+  defaultModel: string;
+  candidateAgentId: string;
+  candidateTokenHash: string;
+  candidateSealedToken: string;
+  preacquireRunId?: string;
+  /**
+   * A compat document written in the same transaction as the index row (a Managed Agents session), with the
+   * resolved agent id at `agentIdField`. Refused (409) unless the agent is new.
+   */
+  compatPut?: { namespace: string; id: string; parent?: string | null; doc: Record<string, unknown>; agentIdField: string };
+}
+
+interface PreparedAgent {
+  tenantId: string;
+  balanceUsd: number;
+  billing?: PlatformBilling;
+  created: boolean;
+  agentId: string;
+  canReceiveAgentToken: boolean;
+  sealedToken?: string;
+  effectiveModel?: string;
+  followsDefault?: true;
+  defaultModel?: string;
+  model: string;
+  keyScope: string | null;
+  repoId: string | null;
+  lineage: string | null;
+  branch: string;
+  definitionSlug: string | null;
+  definitionConfig: AgentUpsertInput | null;
+  slotAcquired: boolean;
+  prefetchedProvider?: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null };
+}
+
 interface AgentListEntry {
   effectiveModel?: string;
   keyScope?: string | null;
@@ -3568,11 +3608,7 @@ export class TenantDO extends DurableObject<Env> {
 
   // ---- 4. Definitions ----
 
-  async upsertDefinition(
-    slug: string,
-    config: AgentUpsertInput,
-  ): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> {
-    this.requireProfile();
+  private normalizeDefinitionConfig(config: AgentUpsertInput): AgentUpsertInput {
     const normalizedConfig: AgentUpsertInput = { ...config };
     if (normalizedConfig.language !== undefined) {
       const normalizedLanguage = languageInput(normalizedConfig.language);
@@ -3592,6 +3628,15 @@ export class TenantDO extends DurableObject<Env> {
     }
     // A definition's model is every new agent's default: a retired one is refused here, not at each agent's first run.
     assertModelNotRetired(normalizedConfig.model, this.env);
+    return normalizedConfig;
+  }
+
+  async upsertDefinition(
+    slug: string,
+    config: AgentUpsertInput,
+  ): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> {
+    this.requireProfile();
+    const normalizedConfig = this.normalizeDefinitionConfig(config);
     // Stored with its header values sealed; the result carries them as given.
     const stored = await sealConfigHeaders(this.env, this.requireProfile().id, normalizedConfig);
     const now = Date.now();
@@ -3627,6 +3672,28 @@ export class TenantDO extends DurableObject<Env> {
       );
     }
     return openConfigHeaders(this.env, tenantId, config);
+  }
+
+  /** `PUT /v2/definitions/:slug` with `If-None-Match: *` (V2-L22): an existing slug is `412 definition_exists`. */
+  async createDefinition(
+    slug: string,
+    config: AgentUpsertInput,
+  ): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> {
+    this.requireProfile();
+    const normalizedConfig = this.normalizeDefinitionConfig(config);
+    const stored = await sealConfigHeaders(this.env, this.requireProfile().id, normalizedConfig);
+    // The check and the insert run with no await between them, so two create-only PUTs for one slug get one 412.
+    const existing = this.ctx.storage.sql.exec(`SELECT 1 FROM definitions WHERE slug = ?1 LIMIT 1`, slug).toArray();
+    if (existing.length) throw new ApiError(412, "definition_exists", `Definition '${slug}' already exists`);
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO definitions (slug, config_json, created_at, updated_at, headers_sealed_by) VALUES (?1, ?2, ?3, ?3, ?4)`,
+      slug,
+      JSON.stringify(stored),
+      now,
+      headerSealState(stored),
+    );
+    return { slug, config: await openConfigHeaders(this.env, this.requireProfile().id, stored), updatedAt: now };
   }
 
   async getDefinition(slug: string): Promise<{
@@ -4303,43 +4370,20 @@ export class TenantDO extends DurableObject<Env> {
    * verifies tenant API key + loads optional definition & repo + upserts `agents_index`
    * inside one `transactionSync()`, plus pre-reads provider secret if `preacquireRunId` is set.
    */
-  async authorizeAndPrepareAgent(params: {
-    credKind: "tenant" | "agent" | "admin";
-    tokenHash?: string;
-    agentIdFromToken?: string;
-    key: string;
-    input: AgentUpsertInput;
-    defaultModel: string;
-    candidateAgentId: string;
-    candidateTokenHash: string;
-    candidateSealedToken: string;
-    preacquireRunId?: string;
-    /**
-     * A compat document written in the same transaction as the index row (a Managed Agents session), with the
-     * resolved agent id at `agentIdField`. Refused (409) unless the agent is new.
-     */
-    compatPut?: { namespace: string; id: string; parent?: string | null; doc: Record<string, unknown>; agentIdField: string };
-  }): Promise<{
-    tenantId: string;
-    balanceUsd: number;
-    billing?: PlatformBilling;
-    created: boolean;
-    agentId: string;
-    canReceiveAgentToken: boolean;
-    sealedToken?: string;
-    effectiveModel?: string;
-    followsDefault?: true;
-    defaultModel?: string;
-    model: string;
-    keyScope: string | null;
-    repoId: string | null;
-    lineage: string | null;
-    branch: string;
-    definitionSlug: string | null;
-    definitionConfig: AgentUpsertInput | null;
-    slotAcquired: boolean;
-    prefetchedProvider?: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null };
-  }> {
+  async authorizeAndPrepareAgent(params: PrepareAgentParams): Promise<PreparedAgent> {
+    return this.prepareAgentUpsert(params, false);
+  }
+
+  /**
+   * The create-only form of `authorizeAndPrepareAgent`, for `If-None-Match: *` (V2-L22): an existing key or id is
+   * `412 agent_exists`, checked in the same transaction that claims the key, so nothing is written. A separate name,
+   * so a Worker never asks an older TenantDO for create-only and gets an upsert.
+   */
+  async authorizeAndPrepareNewAgent(params: PrepareAgentParams): Promise<PreparedAgent> {
+    return this.prepareAgentUpsert(params, true);
+  }
+
+  private async prepareAgentUpsert(params: PrepareAgentParams, createOnly: boolean): Promise<PreparedAgent> {
     const profile = this.neverInitialized() ? null : this.readProfileOrNull();
     if (!profile) {
       throw new ApiError(401, "unauthorized", "Invalid API key");
@@ -4400,6 +4444,7 @@ export class TenantDO extends DurableObject<Env> {
       }
 
       const existing = this.resolveAgentSync(profile, params.key);
+      if (createOnly && existing) throw new ApiError(412, "agent_exists", `Agent '${params.key}' already exists`);
       const created = !existing;
       if (created && !params.input.model && defCfg?.modelNeedsChoosing) {
         throw new ApiError(

@@ -128,7 +128,7 @@ same function.
 | `client.me()` | tenant, balance, tier |
 | `client.models.list(provider=None, include_unavailable=False)` | `GET /v2/models` |
 | `client.tokens.create(name=None, scopes=None)` / `.list()` / `.delete(id)` | API keys |
-| `client.agents.upsert(key, config=None, **options)` / `.get(id_or_key)` / `.list()` / `.delete(id_or_key)` | keyed agents |
+| `client.agents.upsert(key, config=None, create_only=False, **options)` / `.get(id_or_key)` / `.list()` / `.delete(id_or_key)` | keyed agents; `create_only=True` fails with `412 agent_exists` if the key is taken |
 | `agent.run(prompt, ...)` / `.submit(prompt, ...)` / `.stream(prompt, ...)` / `.get_run(run_id)` | runs |
 | `agent.events(after=0, run_id=None)` / `.events_page(...)` | stored events (JSON) |
 | `agent.history(after=None, before=None, limit=None)` / `.history_page(...)` | conversation messages |

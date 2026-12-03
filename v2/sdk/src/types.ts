@@ -244,6 +244,10 @@ export interface SandboxEnvStatus {
 /** `readOnly`: nothing the agent runs can change /workspace. `readOnlyPaths`: only those subtrees are read-only. */
 export interface WorkspaceAccess { readOnly?: boolean; readOnlyPaths?: string[]; }
 export type UpsertAgentInput = AgentConfig;
+export interface UpsertOptions {
+  /** Fail with HTTP 412 if the agent key (`agent_exists`) or definition slug (`definition_exists`) already exists. */
+  createOnly?: boolean;
+}
 export type DefinitionConfig = Omit<AgentConfig, "tools" | "definition" | "toolIdentity"> & { name?: string; tools?: ToolDefinition[]; };
 export interface AgentDefinition extends DefinitionConfig { slug: string; createdAt?: number; updatedAt?: number; }
 

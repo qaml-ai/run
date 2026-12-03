@@ -70,6 +70,26 @@ test("serves SPA index.html for console routes and immutable static assets for /
   assert.equal(favicon.status, 200);
 });
 
+test("forwards If-None-Match to v2 only for console writes", async () => {
+  const forwarded: Array<[string, string, string | null]> = [];
+  const env = {
+    ...CAMELAI_INGRESS,
+    ASSETS: createAssetsStub({}),
+    V2: { async fetch(req: Request) {
+      forwarded.push([req.method, new URL(req.url).pathname, req.headers.get("if-none-match")]);
+      return new Response(null);
+    } },
+  };
+  const origin = "https://run.camelai.com";
+  for (const method of ["PUT", "GET", "HEAD"]) {
+    const res = await worker.fetch(new Request(origin + "/console/v2/agents/x", {
+      method, headers: { authorization: "Bearer fixture", origin, "x-agent-runtime-console": "1", "If-None-Match": "*" },
+    }), env);
+    assert.equal(res.status, 200);
+  }
+  assert.deepEqual(forwarded, [["PUT", "/v2/agents/x", "*"], ["GET", "/v2/agents/x", null], ["HEAD", "/v2/agents/x", null]]);
+});
+
 test("advertises configured auth methods without API key sign-in", async () => {
   const ASSETS = createAssetsStub({ "/index.html": { body: "<html></html>", type: "text/html" } });
   const env = {

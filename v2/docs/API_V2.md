@@ -129,6 +129,12 @@ Standard error envelope:
     from it: by `PUT /v2/agents/:key` with `definition`, by a channel (with the channel's `agentConfig` over them) and
     by the Hosted MCP `upsert_agent`. A field the request or channel sets wins, `null` and an empty list included. A
     `sandbox` where environments can't be built is `501 environment_unsupported`, as in the request.
+  - `If-None-Match: *` makes the `PUT` create-only (V2-L22). When the slug exists it is `412 definition_exists` and
+    nothing changes; otherwise the definition is saved and the answer is the same as a plain `PUT`'s. Two create-only
+    `PUT`s for one new slug get one `200` and one `412`. A deleted slug can be created again. Any other
+    `If-None-Match` value is `400 invalid_request` (there are no ETags). Without the header the `PUT` upserts, as
+    before. For up to a day after a deploy, an account whose data still runs older code answers a create-only `PUT`
+    with `503 create_only_unavailable` and saves nothing.
 
 ### Domain Skills (`/v2/skills`)
 Tenant-scoped progressive-disclosure skills stored in `TenantDO` SQLite. Slugs follow `^[a-z0-9][a-z0-9/_-]{0,127}$` (supports flat slugs like `sql-storage` and slash-namespaced slugs like `camel-bots/sql-storage`; no `..`, no leading/trailing `/`). Each skill is capped at 512 KiB total across `markdown` (`SKILL.md`) and up to 50 relative reference files in `files`.
@@ -184,6 +190,20 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   }
   ```
   Returns `{ id, key, agentToken, repoId, branch, model, effectiveModel, created: boolean }`.
+  - `If-None-Match: *` makes the `PUT` create-only (V2-L22). When an agent has that key (or that id) it is
+    `412 agent_exists` and nothing changes: not the agent's config, not its entry in `GET /v2/agents`, and no run
+    starts. Otherwise the agent is created and the answer is the same as a plain `PUT`'s (`201`, `created: true`).
+    Two create-only `PUT`s for one new key get one `201` and one `412`. A `412` on the retry of a request whose
+    answer was lost may be your own create: `GET` the key. A deleted agent's key can be created again once its
+    deletion has finished (`GET /v2/agents/:id/deletion` answers `deleted`); until then it is `412 agent_exists`.
+    Any other `If-None-Match` value is `400 invalid_request` (there are no ETags). Without the header the `PUT`
+    upserts, as before. For up to a day after a deploy, an account whose data still runs older code answers a
+    create-only `PUT` with `503 create_only_unavailable` and creates nothing.
+  - A create-only `PUT` that fails after it claimed the key (the config is refused, for example a definition's
+    invalid `network`, or the initial run cannot start) starts the new agent's deletion and frees the key before it
+    answers, so the same `PUT` can be retried once the cause is fixed (the retry makes an agent with a new id). A plain `PUT` keeps the half-made agent, and its retry completes it.
+    If the deletion cannot start, the key stays taken and a create-only retry gets `412`: `DELETE /v2/agents/:key` frees
+    it, or a `PUT` without the header completes the agent.
   - `model` names the agent's model. Without one (and without a definition that names one), or with
     `camelrun/default`, the agent stores `camelrun/default` and follows the account default (`PATCH /v2/settings`),
     then the platform default (V2-L15). `effectiveModel` is the concrete model it runs on now. A change of the default

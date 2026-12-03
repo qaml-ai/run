@@ -103,6 +103,7 @@ class CamelRun:
         *,
         params: Optional[Mapping[str, Any]] = None,
         json: Any = None,
+        headers: Optional[Mapping[str, str]] = None,
     ) -> Any:
         try:
             response = self._http.request(
@@ -110,7 +111,7 @@ class CamelRun:
                 self.base_url + path,
                 params=dict(params) if params else None,
                 json=json,
-                headers=self._headers(),
+                headers=self._headers(headers),
                 timeout=self.timeout,
             )
         except httpx.TransportError as exc:
@@ -175,15 +176,19 @@ class Agents:
         key: str,
         config: Optional[Union[AgentConfig, Mapping[str, Any]]] = None,
         /,
+        *,
+        create_only: bool = False,
         **options: Any,
     ) -> "AgentHandle":
         """``PUT /v2/agents/:key``: create or update a keyed agent.
 
         Give the config as a dict in the API's camelCase (``{"spendLimitUsd": 5}``), as keyword
         arguments (``spend_limit_usd=5``, converted to camelCase), or both (keywords win).
+        With ``create_only=True``, an existing key raises a 412 ``agent_exists`` error.
         """
         body = b.agent_body(config, options)
-        summary = self._client._request("PUT", f"/v2/agents/{b.seg(key)}", json=body)
+        headers = {"If-None-Match": "*"} if create_only else None
+        summary = self._client._request("PUT", f"/v2/agents/{b.seg(key)}", json=body, headers=headers)
         return AgentHandle(self._client, cast(AgentSummary, summary))
 
     def get(self, id_or_key: str) -> "AgentHandle":

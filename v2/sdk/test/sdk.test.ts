@@ -26,6 +26,18 @@ describe("@camelai/run against the v2 API stub", () => {
     assert.equal(again.created, false);
   });
 
+  for (const [resource, code] of [["agents", "agent_exists"], ["definitions", "definition_exists"]] as const) {
+    it(`sends If-None-Match only for create-only ${resource} upserts and surfaces a conflict`, async () => {
+      const api = client[resource];
+      await api.upsert("conditional", {}, { createOnly: true });
+      await assert.rejects(api.upsert("conditional", {}, { createOnly: true }),
+        (err: unknown) => err instanceof CamelRunError && err.status === 412 && err.code === code);
+      await api.upsert("conditional", {});
+      const requests = stub.requests.filter(r => r.path === `/v2/${resource}/conditional`);
+      assert.deepEqual(requests.map(r => r.ifNoneMatch), ["*", "*", undefined]);
+    });
+  }
+
   it("runs and waits through queued and running", async () => {
     const agent = await client.agents.get("smoke");
     const run = await agent.run("hello");
