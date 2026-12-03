@@ -50,7 +50,7 @@ export function capConfirmation(fromUsd: number, toUsd: number, monthSpendUsd: n
   const roomText = roomUsd > 0 && roomUsd < 0.01 ? "less than $0.01" : fmtUsd(roomUsd);
   const message = raise
     ? `This leaves ${roomText} under your monthly cap.`
-    : "New runs and new paid calls are refused until the 1st (UTC) or until you raise the cap. Work already running can finish within the budget it started with.";
+    : "New runs and paid calls on camelRun models are refused until the 1st (UTC) or until you raise the cap. Runs on your own model keys can still start and use running time, and work already running can finish within the budget it started with.";
   return {
     error: { code: "confirmation_required", message: `${message} Send confirm: true to apply it.` },
     effect: { message, monthlyCap: { fromUsd, toUsd, direction: raise ? "raise" : "lower",
