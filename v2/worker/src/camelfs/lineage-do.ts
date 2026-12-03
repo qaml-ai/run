@@ -3209,7 +3209,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if(vm.state!=="running") return {stopped:true};
     if(vm.abuse_stop_requested && vm.sync_failures>=STOP_SYNC_MAX_FAILURES) return {stopped:false,recoveryRequired:true};
     try {
-      const stats=await callContainerDaemon<{egressBytes?:number}>(this.env,vmId,`/stats?vmId=${encodeURIComponent(vmId)}`,"GET");
+      const stats=await callContainerDaemon<{egressBytes?:number;blobHashMismatches?:number}>(this.env,vmId,`/stats?vmId=${encodeURIComponent(vmId)}`,"GET");
+      // Workspace blobs that arrived through the platform's interception with bytes not matching their address
+      // (refetched, or the read failed): the daemon counts them since its start.
+      if((stats.blobHashMismatches??0)>0) console.warn(JSON.stringify({event:"camelfs_blob_hash_mismatch",vmId,count:stats.blobHashMismatches}));
       return {stopped:false,egressBytes:stats.egressBytes};
     } catch(error) {
       if(!isVmUnavailableError(error)) throw error;
