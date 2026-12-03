@@ -286,6 +286,14 @@ poll. Two choices the vendor does not document: "changed" means the value differ
 or a metadata patch that leaves the bag as it was, is no change), and `processed_at` has millisecond precision, so a
 turn started in the same millisecond is placed after the update.
 
+Archiving a session ends it, as at Anthropic: the session and its primary thread read `status: "terminated"` from
+then on (`statuses=terminated` lists it, with `include_archived=true`), and the facade logs
+`session.status_terminated` (id `sevt_x<random>`, `processed_at` the session's `archived_at`), placed by its time
+like `session.updated`; an open stream gets it at once. Archiving an archived session logs nothing. A running session
+(a turn running or queued) cannot be archived or deleted: both are a 400 asking for a `user.interrupt` first. A
+session waiting on a custom tool result or a confirmation is idle, so it can be. A multiagent session's child threads
+are not marked: their status stays as their runs left it.
+
 ### System messages
 
 `system.message` events (`{"type": "system.message", "content": [{"type": "text", "text": "…"}]}`, 1 to 1,000 text
@@ -1099,7 +1107,7 @@ echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRu
 | `POST /v1/sessions` | Partial | `agent` as id, `{type:"agent",version}` or `agent_with_overrides`; `initial_events`, `budget`, `metadata`, `title`, file and `memory_store` `resources`. `vault_ids` (Vaults above). GitHub resources and `deployment_id` are rejected |
 | `GET /v1/sessions/:id`, `GET /v1/sessions` | Supported | `agent_id`, `agent_version` (with `agent_id`), `created_at[gt\|gte\|lt\|lte]`, `memory_store_id`, `include_archived`, `statuses`, `order`. `deployment_id` lists nothing (camelRun has no deployments). `usage` covers camelRun's recent runs (last 64) |
 | `POST /v1/sessions/:id` (update) | Supported | `title`, `metadata`, `budget`, and `agent.tools` / `agent.mcp_servers` (session-local, below). `vault_ids` is rejected (create-only at Anthropic too). Any other field, top level or in `agent`, is `400 invalid_request_error` `Failed to parse request body: unknown field "<field>"`, as at Anthropic. Emits `session.updated` with the changed fields |
-| `DELETE /v1/sessions/:id`, `…/archive` | Supported | Delete removes the camelRun agent |
+| `DELETE /v1/sessions/:id`, `…/archive` | Supported | A running session is refused (400) for both, as at Anthropic: interrupt it first. Archiving ends the session: its status (and its primary thread's) is `terminated` and `session.status_terminated` is logged. Delete removes the camelRun agent |
 | `POST /v1/sessions/:id/events` | Partial | `user.message` (text, images: base64, URL, file), `user.interrupt` (with `session_thread_id`), `user.custom_tool_result` (text, base64 images), `user.tool_confirmation` (with `deny_message`), `user.define_outcome` (Outcomes below), `system.message` (System messages above). Not supported: `user.tool_result` (self-hosted environments only) |
 | `GET /v1/sessions/:id/events` | Supported | `types`, `order`, `created_at[...]`, `limit`, `page` |
 | `GET /v1/sessions/:id/events/stream` | Supported | Anthropic's event sequence, with `session.thread_status_*`, `span.model_request_*`, `agent.thinking`, `session.usage`, `event_start`/`event_delta` previews with `event_deltas[]=agent.message`, and the `event_start` thinking marker with `event_deltas[]=agent.thinking` |

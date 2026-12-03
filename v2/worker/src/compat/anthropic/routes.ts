@@ -1151,6 +1151,11 @@ function isActive(state: SessionState): boolean {
   return Boolean(state.activeRunId) || state.runs.some((r) => r.status === "running" || r.status === "queued");
 }
 
+/** Managed Agents refuses to archive or delete a `running` session. */
+function runningRefusal(what: "archived" | "deleted"): string {
+  return `A running session cannot be ${what}: send a user.interrupt event by itself and wait for the session to become idle`;
+}
+
 /** The session's outcome documents, read only when its runs have outcomes. */
 async function sessionOutcomes(cma: Cma, doc: SessionDoc, runs: RunRecord[]): Promise<Map<string, OutcomeDoc>> {
   return runs.some((r) => r.outcome) ? loadOutcomes(cma.tenant, doc.session.id as string) : new Map();
@@ -1175,8 +1180,9 @@ function renderSession(doc: SessionDoc, state: SessionState, outcomes: Map<strin
     outcome_evaluations: outcomeEvaluationsField(state.runs, outcomes),
     resources: (doc.resources ?? []).map((r) => r.resource),
     stats: { active_seconds: active, duration_seconds: Math.round((Date.now() - created) / 1000) },
-    // A run waiting on a custom tool result or a confirmation reads `input_required`: the session is idle.
-    status: isActive(state) ? "running" : "idle",
+    // A run waiting on a custom tool result or a confirmation reads `input_required`: the session is idle. An archived
+    // session has ended: `terminated`, as at Anthropic.
+    status: s.archived_at ? "terminated" : isActive(state) ? "running" : "idle",
     title: s.title ?? null,
     type: "session",
     updated_at: s.updated_at,
@@ -2916,6 +2922,8 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
   }));
   app.delete("/v1/sessions/:id", route(WRITE, async (c, cma) => {
     const doc = await loadSession(cma, pid(c, "Session"));
+    // As at Anthropic, a running session is interrupted first.
+    if (isActive(await readSessionState(cma, doc))) throw invalid(runningRefusal("deleted"));
     // Anthropic deletes a session synchronously. camelRun's agent deletion finishes in a Workflow: wait briefly for
     // it; the session is gone either way (its agent refuses new runs), and a failed deletion is an error.
     const accepted = await v2<AgentDeletionStatus>(cma, "DELETE", `/v2/agents/${encodeURIComponent(doc.camelKey)}`).catch((err: unknown) => {
@@ -2935,12 +2943,18 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
   }));
   app.post("/v1/sessions/:id/archive", route(WRITE, async (c, cma) => {
     const doc = await loadSession(cma, pid(c, "Session"));
+    const state = await readSessionState(cma, doc);
     if (!doc.session.archived_at) {
+      // As at Anthropic, a running session is interrupted first; archiving ends the session (`terminated`).
+      if (isActive(state)) throw invalid(runningRefusal("archived"));
       doc.session.archived_at = new Date().toISOString();
       doc.session.updated_at = doc.session.archived_at;
+      doc.logged.push({ id: newId("sesn").replace(/^sesn_/, "sevt_x"), processed_at: doc.session.archived_at as string, type: "session.status_terminated" });
+      doc.logged = doc.logged.slice(-MAX_LOGGED_EVENTS);
       await saveSession(cma, doc);
+      cma.exec.waitUntil(getAgentStub(cma.env, doc.camelAgentId).notifyCompatWatchers().catch(() => 0));
     }
-    return c.json(await renderSessionFull(cma, doc, await readSessionState(cma, doc)));
+    return c.json(await renderSessionFull(cma, doc, state));
   }));
 
   // Session events
