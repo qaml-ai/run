@@ -1,12 +1,14 @@
 "use client";
-import { useEffect, useState } from "react";
+import { Cause, Option, Schema } from "effect";
+import { useMemo, useState } from "react";
 import { Activity, Users, CreditCard, Play, CalendarDays, RefreshCw, PlugZap, AlertCircle, MousePointerClick, Globe } from "lucide-react";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Dialog as Sheet, DialogContent as SheetContent, DialogHeader as SheetHeader, DialogTitle as SheetTitle, DialogDescription as SheetDescription } from "@/components/ui/dialog";
-import { opsUrl } from "@/lib/ops";
+import { useOpsQuery } from "@/hooks/use-query-atom";
+import { ApiError } from "@/lib/effect-runtime";
 import type { AdminSignals } from "../../../shared/ops-types";
 import "./admin-analytics.css";
 import { AdminActivityTrend } from "./admin-activity-trend";
@@ -31,23 +33,20 @@ const errorCopy: Record<string,{title:string;body:string}> = {
   account_deleted:{title:"This account has been erased",body:"Its journey is no longer available."},
   account_not_found:{title:"Journey unavailable",body:"This account is no longer available in reporting."},
 };
-function useReport<T extends ReportResult>(request: ReportRequest|null, refresh: number) {
-  const key = request ? JSON.stringify(request) : "";
-  const [state,setState]=useState<{key:string;refresh:number;data:T|null;error:string|null}>({key:"",refresh:-1,data:null,error:null});
-  useEffect(()=>{
-    if (!key) return;
-    const abort = new AbortController();
-    const parsed = JSON.parse(key) as ReportRequest;
-    const signalRequest = parsed.kind === "signals";
-    const url = signalRequest ? `/api/product-signals?${new URLSearchParams({start_date:parsed.start_date,end_date:parsed.end_date,time_zone:parsed.time_zone})}` : "/api/report";
-    fetch(opsUrl(url),{method:signalRequest?"GET":"POST",...(signalRequest?{}:{headers:{"content-type":"application/json","X-Agent-Runtime-Console":"1"},body:key}),credentials:"same-origin",cache:"no-store",signal:abort.signal})
-      .then(async r=>{if(r.status===401)throw new Error("sign_in_required");if(r.status===403)throw new Error("admin_required");const body=await r.json();if(!r.ok)throw new Error(body.error||"report_unavailable");return (signalRequest?{...body,kind:"signals"}:body) as T;})
-      .then(data=>{if(!abort.signal.aborted)setState({key,refresh,data,error:null});})
-      .catch(e=>{if(!abort.signal.aborted)setState({key,refresh,data:null,error:e instanceof Error?e.message:"report_unavailable"});});
-    return ()=>abort.abort();
-  },[key,refresh]);
-  const current = state.key===key && state.refresh===refresh;
-  return {data:current?state.data:null,error:current?state.error:null,loading:!!key&&!current};
+const reportError = Schema.decodeUnknownOption(Schema.Struct({ error: Schema.Unknown }));
+function errorCode(error: unknown) {
+  if (!(error instanceof ApiError)) return error instanceof Error ? error.message : "report_unavailable";
+  if (error.status === 401) return "sign_in_required";
+  if (error.status === 403) return "admin_required";
+  return String(Option.getOrUndefined(reportError(error.payload))?.error || "report_unavailable");
+}
+function useReport<T extends ReportResult>({ schema_version, kind, start_date, end_date, time_zone, account_ref, cursor }: ReportRequest, refresh: number) {
+  const body = useMemo(() => kind === "signals" ? undefined : { schema_version, kind, start_date, end_date, time_zone, account_ref, cursor },
+    [schema_version, kind, start_date, end_date, time_zone, account_ref, cursor]);
+  const path = body ? "/api/report" : `/api/product-signals?${new URLSearchParams({ start_date, end_date, time_zone })}`;
+  const result = useOpsQuery<T>(path, refresh, body);
+  const data = result._tag === "Success" ? (kind === "signals" ? { ...result.value, kind } as T : result.value) : null;
+  return { data, error: result._tag === "Failure" ? errorCode(Cause.squash(result.cause)) : null, loading: result._tag === "Initial" };
 }
 function Notice({error,loading}: {error:string|null;loading?:boolean}) {
   const copy=errorCopy[error||""]||{title:"Reports are temporarily unavailable",body:"The last request could not be completed. Try refreshing in a moment."};

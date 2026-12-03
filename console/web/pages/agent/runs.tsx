@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { AlertTriangle, Check, ChevronRight, History, Link2, Loader2, RotateCcw, X } from "lucide-react";
 import { AgentMarkdown } from "@/components/agent-markdown";
+import { useConsoleRead } from "@/hooks/use-query-atom";
 import { CodeBlock, CopyButton, EmptyState, ErrorAlert } from "@/components/common";
 import { RelativeTime } from "@/components/relative-time";
 import { Status, Tag } from "@/components/status";
@@ -190,21 +191,10 @@ function RunSheet({ agent, runId, listed, transcript, onClose }: {
   transcript?: RunTranscript;
   onClose: () => void;
 }) {
-  const agentId = agent.id;
   // A shared link can name a run older than the recent list: read that one by its id.
-  const [fetched, setFetched] = useState<RunRecord>();
-  const [error, setError] = useState<string>();
-  useEffect(() => {
-    setFetched(undefined);
-    setError(undefined);
-    if (!runId || listed) return;
-    let cancelled = false;
-    api<RunRecord>(`/v2/agents/${encodeURIComponent(agentId)}/runs/${encodeURIComponent(runId)}`)
-      .then(run => { if (!cancelled) setFetched(run); })
-      .catch(caught => { if (!cancelled) setError((caught as Error).message); });
-    return () => { cancelled = true; };
-  }, [agentId, runId, listed]);
-  const run = listed ?? fetched;
+  const path = runId && !listed ? `/v2/agents/${encodeURIComponent(agent.id)}/runs/${encodeURIComponent(runId)}` : undefined;
+  const { data, error } = useConsoleRead<RunRecord>(path);
+  const run = listed ?? data;
 
   return (
     <Sheet open={!!runId} onOpenChange={open => { if (!open) onClose(); }}>

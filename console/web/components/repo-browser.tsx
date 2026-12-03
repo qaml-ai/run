@@ -14,6 +14,7 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { CodeBlock, EmptyState, ErrorAlert, TabIntro } from "@/components/common";
 import { RowMenu } from "@/components/row-menu";
 import { api, formatBytes, type RepoLsEntry, type RepoReadResult } from "@/lib/api";
+import { useConsoleRead } from "@/hooks/use-query-atom";
 import { cn } from "@/lib/utils";
 
 const nameOf = (path: string) => path.slice(path.lastIndexOf("/") + 1);
@@ -123,23 +124,13 @@ function FilePreviewDialog({
   onClose: () => void;
   onError: (message: string) => void;
 }) {
-  const [content, setContent] = useState<RepoReadResult>();
-  const [error, setError] = useState<string>();
+  const path = `/v2/repos/${encodeURIComponent(repoId)}/files?${new URLSearchParams({ path: entry.path, at: refName, limit: String(PREVIEW_LIMIT) })}`;
+  const { data: content, error } = useConsoleRead<RepoReadResult>(path);
   const [view, setView] = useState<"preview" | "source">("preview");
   const mime = guessMime(entry.path);
   const markdown = extOf(entry.path) === "md" || extOf(entry.path) === "markdown";
   const isImage = mime.startsWith("image/") && mime !== "image/svg+xml";
   const folder = folderOf(entry.path);
-
-  useEffect(() => {
-    let active = true;
-    api<RepoReadResult>(
-      `/v2/repos/${encodeURIComponent(repoId)}/files?${new URLSearchParams({ path: entry.path, at: refName, limit: String(PREVIEW_LIMIT) })}`,
-    )
-      .then(res => { if (active) setContent(res); })
-      .catch(caught => { if (active) setError((caught as Error).message); });
-    return () => { active = false; };
-  }, [repoId, refName, entry.path]);
 
   const text = content && !content.binary ? content.content ?? "" : undefined;
 

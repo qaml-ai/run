@@ -1,3 +1,4 @@
+import { Option, Schema } from "effect";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { ChartColumn, ChevronLeft, ChevronRight, Download, Plus } from "lucide-react";
 import { DailyBars, LineLabel } from "@/components/charts";
@@ -9,7 +10,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { api, ApiError, useApi, type AgentUsage, type UsageByAgentResponse, type UsageDay, type UsageResponse, type UsageTotals } from "@/lib/api";
+import { useApi, type ApiError, type AgentUsage, type UsageByAgentResponse, type UsageDay, type UsageResponse, type UsageTotals } from "@/lib/api";
 import { formatDay, formatTokens, formatUsd } from "@/lib/format";
 import { useSetupClosed } from "@/lib/onboarding";
 import { Link, navigate, useSearch } from "@/lib/router";
@@ -29,6 +30,7 @@ export const RANGES = [
 /** By agent comes first: which agent spends is the question people ask most. */
 const TABS = { agent: "By agent", model: "By model", day: "By day" } as const;
 type Tab = keyof typeof TABS;
+const decodeTab = Schema.decodeUnknownOption(Schema.Literals(Object.keys(TABS) as Tab[]));
 /** Days per page in By day. */
 export const DAY_PAGE = 30;
 /** By agent shows the top few; "Show all" opens the rest of what one read returns, and anything past it is one summed row. */
@@ -42,7 +44,6 @@ const tokens = (value: number) => (value ? formatTokens(value) : <EmptyCell />);
 function useUsageQuery() {
   const search = new URLSearchParams(useSearch());
   const days = RANGES.find(range => String(range.days) === search.get("days"))?.days ?? 30;
-  const chosen = search.get("tab");
   const set = (name: string, value: string | undefined) => {
     const next = new URLSearchParams(location.search);
     if (value === undefined) next.delete(name);
@@ -52,7 +53,7 @@ function useUsageQuery() {
   };
   return {
     days,
-    tab: (chosen && chosen in TABS ? chosen : "agent") as Tab,
+    tab: Option.getOrElse(decodeTab(search.get("tab")), () => "agent" as const),
     setDays: (value: number) => set("days", value === 30 ? undefined : String(value)),
     setTab: (value: Tab) => set("tab", value === "agent" ? undefined : value),
   };
@@ -84,21 +85,15 @@ interface AgentReads {
  * same range; the last range's figures stay up while a new range loads.
  */
 function useAgentUsage(days: number, open: boolean): AgentReads | undefined {
+  const path = (range: number) => `/v2/usage?days=${range}&by=agent&limit=${AGENT_LIMIT}`;
+  const { data: current, error, loading } = useApi<UsageByAgentResponse>(open ? path(days) : undefined);
+  const { data: doubled, error: doubledError, loading: doubledLoading } =
+    useApi<UsageByAgentResponse>(open && days > 1 ? path(2 * days) : undefined);
   const [reads, setReads] = useState<AgentReads>();
   useEffect(() => {
-    if (!open) return;
-    let live = true;
-    const read = (range: number) => api<UsageByAgentResponse>(`/v2/usage?days=${range}&by=agent&limit=${AGENT_LIMIT}`);
-    void Promise.allSettled([read(days), days > 1 ? read(2 * days) : undefined]).then(([range, doubled]) => {
-      if (!live) return;
-      setReads(range.status === "rejected"
-        ? { days, error: range.reason instanceof ApiError ? range.reason : new ApiError(0, String(range.reason)) }
-        : { days, current: range.value, doubled: doubled.status === "fulfilled" ? doubled.value : undefined });
-    });
-    return () => {
-      live = false;
-    };
-  }, [days, open]);
+    if (!open || loading || doubledLoading) return;
+    setReads(error ? { days, error } : { days, current, doubled: days > 1 && !doubledError ? doubled : undefined });
+  }, [days, open, current, error, loading, doubled, doubledError, doubledLoading]);
   return reads;
 }
 
