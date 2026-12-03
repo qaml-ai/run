@@ -27,6 +27,7 @@ import { DOCS, fileNextStep, ReportBuilder, type ImportReport, type ReportItem, 
 import { normalizeMcpServers, normalizeSkills, normalizeTools, sessionAgentSnapshot, normalizeWebToolOptions, TOOLSET_TYPE, WEB_TOOL_OPTIONS, type Json } from "./mapping.ts";
 import { importMultiagent } from "./multiagent.ts";
 import { outcomePrompt } from "./outcomes.ts";
+import { assertWithinSystemMessageLimit, systemMessageText } from "./system-message.ts";
 import { normalizeSandboxEnvironment } from "../../lib/sandbox-env.ts";
 
 export type { ImportReport } from "./import-report.ts";
@@ -58,7 +59,8 @@ export interface ImportSink {
   putAgentVersions(agent: Json, versions: Json[]): Promise<void>;
   createEnvironment(environment: Json): Promise<void>;
   /** Creates the session; `files` go into its workspace. Returns one entry per file, with the error that kept it out. */
-  createSession(session: Json, messages: StoredMessage[], files: ImportFile[]): Promise<Array<{ path: string; error?: string }>>;
+  /** `systemMessages`: the session's `system.message` events (`importedSystemMessages`), oldest first. */
+  createSession(session: Json, messages: StoredMessage[], files: ImportFile[], systemMessages: ImportedSystemMessage[]): Promise<Array<{ path: string; error?: string }>>;
   /** Creates the memory store (its id kept) with `memories` at their paths. */
   putMemoryStore(store: Json, memories: Array<{ path: string; content: string; created_at?: unknown }>): Promise<void>;
   exists(kind: "agent" | "environment" | "session" | "memory_store", id: string): Promise<boolean>;
@@ -473,6 +475,31 @@ export function writtenPaths(events: Json[]): string[] {
 }
 
 /** What copying the transcript leaves out: tool uses still waiting at export time, and blocks that are not text. */
+export interface ImportedSystemMessage {
+  id: string;
+  processed_at: string;
+  content: Array<{ type: "text"; text: string }>;
+}
+
+/**
+ * A session's `system.message` events, for its session document and the end of its agent's instructions
+ * (`system-message.ts`). More than camelRun keeps for a session fails that session's import, naming why.
+ */
+export function importedSystemMessages(events: Json[]): ImportedSystemMessage[] {
+  const out: ImportedSystemMessage[] = [];
+  for (const ev of events) {
+    if (ev.type !== "system.message" || !Array.isArray(ev.content)) continue;
+    const content = (ev.content as Json[])
+      .filter((b) => b?.type === "text" && typeof b.text === "string" && b.text)
+      .map((b) => ({ type: "text" as const, text: b.text as string }));
+    if (content.length === 0) continue;
+    const id = typeof ev.id === "string" && /^sevt_[A-Za-z0-9_]{1,64}$/.test(ev.id) ? ev.id : `sevt_y${out.length}`;
+    out.push({ id, processed_at: typeof ev.processed_at === "string" ? ev.processed_at : new Date().toISOString(), content });
+  }
+  assertWithinSystemMessageLimit([], out.map((m) => systemMessageText(m.content)));
+  return out;
+}
+
 function transcriptChanges(events: Json[]): string[] {
   const answered = new Set<string>();
   for (const ev of events) {
@@ -488,6 +515,8 @@ function transcriptChanges(events: Json[]): string[] {
   const out: string[] = [];
   if (pending > 0) out.push(`${pending} tool use(s) still waiting for a result at export time were left out, so the transcript ends on a complete turn`);
   if (blocks > 0) out.push(`${blocks} non-text content block(s) (images, documents) were replaced by a '[… block not imported]' note`);
+  const system = events.filter((ev) => ev.type === "system.message").length;
+  if (system > 0) out.push(`${system} system.message event(s) were added to the end of the session's system prompt (camelRun keeps system messages there)`);
   return out;
 }
 
@@ -1141,6 +1170,7 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
     try {
       const events = await listAll(get, `/v1/sessions/${encodeURIComponent(id)}/events?limit=1000&order=asc`);
       const messages = eventsToMessages(events);
+      const systemMessages = importedSystemMessages(events);
       if (Array.isArray(session.vault_ids) && session.vault_ids.length > 0) {
         const vaults = (session.vault_ids as unknown[]).map(safeId).filter(Boolean).join(", ");
         legacy.needs_reentry.push({ kind: "session_vaults", id, detail: `uses vaults ${vaults}` });
@@ -1178,7 +1208,7 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
         vault_ids: [],
       };
       if (!dryRun) {
-        const written = await sink.createSession(imported, messages, downloads);
+        const written = await sink.createSession(imported, messages, downloads, systemMessages);
         for (const c of files.toCopy) {
           if (c.item.status !== "imported") continue;
           const result = written.find((w) => w.path === c.path);
