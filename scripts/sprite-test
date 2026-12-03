@@ -36,11 +36,16 @@
 #   --list           the pool's sprite names
 #
 # How it works:
-#   Lease: each sprite holds its own lock, ~/lease (mkdir is atomic), refreshed every minute by the running job and
-#     stale after SPRITE_LEASE_STALE seconds (300): two runs never share a sprite, from this machine or another. On
-#     this machine a flock'd hint file per sprite keeps concurrent agents from racing for the same one, and sprites
-#     that are awake, and that already hold this tree's node_modules, are tried first. When every sprite is busy the
-#     pool grows by one (up to SPRITE_POOL, default 24); past that a run waits (SPRITE_WAIT_MINUTES, default 30).
+#   Lease: each sprite holds its own lock, ~/lease (mkdir is atomic). Every check and change of it on the sprite
+#     happens under flock(~/pool/lease.lock), so a check-then-take is atomic: two runs never share a sprite, from this
+#     machine or another. Once its job starts, the lease records the job's process (pid, start time, boot) and its
+#     command's process group, and it is held for as long as either lives on the sprite, however old the lease is:
+#     a dead client, a slow heartbeat or a paused sprite never frees a sprite a job still runs on. A lease is taken
+#     over only when its job and command are gone (or the sprite rebooted), or, before a job started, when the
+#     client stopped renewing it (every minute) for SPRITE_LEASE_STALE seconds (300). On this machine a flock'd hint
+#     file per sprite keeps concurrent agents from racing for the same one, and sprites that are awake, and that
+#     already hold this tree's node_modules, are tried first. When every sprite is busy the pool grows by one (up to
+#     SPRITE_POOL, default 24); past that a run waits (SPRITE_WAIT_MINUTES, default 30).
 #   Sync: git archive of the exact commit, gzip'd through `sprite exec` into a fresh, empty directory
 #     (/tmp/pool/work/<run>, on the sprite's local disk). Nothing is mounted. The previous run's directory is deleted
 #     when the next run starts.
@@ -61,8 +66,8 @@
 # vanished (a sprite restart); 2 for a usage error.
 #
 # Settings: SPRITE_ORG (camelai), SPRITE_POOL (24), SPRITE_SKIP (rt-pool-2: sprites never used), SPRITE_LEASE_STALE
-# (300), SPRITE_WAIT_MINUTES (30), SPRITE_TEST_HOURS (2: the command's time limit), SPRITE_LOST_MINUTES (10),
-# SPRITE_NM_KEEP (3: node_modules versions kept per directory on a sprite).
+# (300: for a claimed lease whose job has not started), SPRITE_WAIT_MINUTES (30), SPRITE_TEST_HOURS (2: the command's
+# time limit), SPRITE_LOST_MINUTES (10), SPRITE_NM_KEEP (3: node_modules versions kept per directory on a sprite).
 set -euo pipefail
 
 org=${SPRITE_ORG:-camelai}
@@ -98,36 +103,78 @@ limit() {
 # ---------------------------------------------------------------------------------------------------------------------
 # The sprite's side: remote <op> <args...>. Work, caches and logs live in /tmp/pool (local disk), markers in ~/pool,
 # and the lock is ~/lease (shared with the earlier pool door, so an old checkout's scripts/sprite-test and this one never use a sprite at once).
+# The lease's files: owner ("<lease> <holder>"), job ("<boot> <pid> <start time> <id>", once its job started), cmd
+# (the command's process group), pid (the job's pid, for the earlier door).
 read -r -d '' REMOTE <<'EOF' || true
 op=$1; shift
-P=/tmp/pool; S=$HOME/pool; mkdir -p "$P/runs" "$P/nm" "$P/work" "$P/trash" "$S"
+P=${SPRITE_POOL_DIR:-/tmp/pool}; S=$HOME/pool; mkdir -p "$P/runs" "$P/nm" "$P/work" "$P/trash" "$S"
 api=/.sprite/bin/sprite-env
 mine() { [ "$(cut -d' ' -f1 ~/lease/owner 2>/dev/null)" = "$1" ]; }
-case $op in
-claim) # <lease> <owner> <stale>: take ~/lease. Prints "claimed <cached node_modules...>" or "held <holder> <age>s".
-  if ! mkdir ~/lease 2>/dev/null; then
-    age=$(( $(date +%s) - $(stat -c %Y ~/lease 2>/dev/null || date +%s) ))
-    holder=$(cut -d' ' -f2 ~/lease/owner 2>/dev/null); holder=${holder:-unknown}
-    if [ "$age" -le "$3" ]; then echo "held $holder ${age}s"; exit 0; fi
-    # Stale: stop what it left behind, then take it.
-    pid=$(cat ~/lease/pid 2>/dev/null) && kill -TERM -- "-$pid" 2>/dev/null && sleep 2
-    $api curl -X DELETE /v1/tasks/sprite-test >/dev/null 2>&1
-    mv ~/lease "$P/trash/lease.$$" 2>/dev/null
-    mkdir ~/lease 2>/dev/null || { echo "held someone-else 0s"; exit 0; }
-    echo "== $(hostname): took over a stale lease of $holder (idle ${age}s)"
+boot() { cat /proc/sys/kernel/random/boot_id; }
+# A live (not zombie) process's start time, in clock ticks since boot: a pid alone could be a later process's.
+started_at() { [ -n "$1" ] && sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '$1 != "Z" { print $20 }'; }
+# with_lock <function> <args...>: run it holding ~/pool/lease.lock, so no two lease checks and changes interleave.
+with_lock() { ( flock -w 60 9 || { echo "the lease lock stayed busy"; exit 1; }; "$@" ) 9> "$S/lease.lock"; }
+holder() { h=$(cut -d' ' -f2 ~/lease/owner 2>/dev/null); echo "${h:-unknown}"; }
+age() { echo $(( $(date +%s) - $(stat -c %Y ~/lease 2>/dev/null || date +%s) )); }
+# lease_state <stale>: free; running (its job's process, or its command's process group, lives on this boot);
+# starting (claimed, no job yet, renewed within <stale> s); or gone (nothing of it runs: safe to take).
+lease_state() {
+  [ -d ~/lease ] || { echo free; return; }
+  if [ -s ~/lease/job ]; then
+    read -r b pid st _ < ~/lease/job
+    [ "$b" = "$(boot)" ] || { echo gone; return; }
+    [ -n "$st" ] && [ "$(started_at "$pid")" = "$st" ] && { echo running; return; }
+    pg=$(cat ~/lease/cmd 2>/dev/null)
+    for p in $( [ -z "$pg" ] || pgrep -g "$pg" 2>/dev/null); do [ -z "$(started_at "$p")" ] || { echo running; return; }; done
+    echo gone; return
   fi
+  # The earlier door's job records only its pid.
+  pid=$(cat ~/lease/pid 2>/dev/null)
+  if [ -n "$pid" ]; then [ -n "$(started_at "$pid")" ] && echo running || echo gone; return; fi
+  [ "$(age)" -le "$1" ] && echo starting || echo gone
+}
+claim() { # <lease> <owner> <stale>
+  st=$(lease_state "$3")
+  case $st in
+    running|starting) echo "held $(holder) $(age)s $st"; return 0 ;;
+    gone)
+      h=$(holder) a=$(age)
+      timeout 20 $api curl -X DELETE /v1/tasks/sprite-test >/dev/null 2>&1
+      mv ~/lease "$P/trash/lease.$$.$(date +%s%N)" || { echo "held $h ${a}s unmovable"; return 0; }
+      echo "== $(hostname): took over the lease of $h (nothing of its job runs; idle ${a}s)" ;;
+  esac
+  mkdir ~/lease 2>/dev/null || { echo "held someone-else 0s"; return 0; }
   echo "$1 $2" > ~/lease/owner; date +%s > "$S/last-used"
-  echo "claimed $(ls "$P/nm" | tr '\n' ' ')" ;;
+  echo "claimed $(ls "$P/nm" | tr '\n' ' ')"
+}
+launch() { # <lease> <id>: start the job, unless this lease's job already runs (a retried start): prints "started <id>".
+  mine "$1" || { echo "the lease is $(holder), not this run's"; return 1; }
+  if [ "$(lease_state 0)" = running ]; then
+    j=$(cut -d' ' -f4 ~/lease/job 2>/dev/null); [ -n "$j" ] || { echo "a job of this lease runs already"; return 1; }
+    echo "started $j"; return 0
+  fi
+  cat /proc/sys/kernel/random/boot_id > "$P/runs/$2.boot"
+  # 9>&-: the job must not inherit the lease lock. It records itself in ~/lease/job first thing.
+  (cd "$P/work/$2/tree" && exec setsid nohup bash "$P/runs/$2.sh" < /dev/null > /dev/null 2>&1 9>&- &)
+  for _ in $(seq 100); do [ "$(cut -d' ' -f4 ~/lease/job 2>/dev/null)" = "$2" ] && { echo "started $2"; return 0; }; sleep 0.05; done
+  echo "the job did not start"; return 1
+}
+unlock() { # <lease>: release it, unless a job of it still runs (that job releases it when it ends)
+  ! mine "$1" || [ "$(lease_state 0)" = running ] || mv ~/lease "$P/trash/lease.$$.$(date +%s%N)"
+}
+case $op in
+claim) # <lease> <owner> <stale>: take ~/lease. Prints "claimed <cached node_modules...>" or "held <holder> <age>s <state>".
+  with_lock claim "$@" ;;
+renew) # <lease>: keep a claimed lease fresh while its client sends the tree
+  ! mine "$1" || touch -c ~/lease ;;
 start) # <lease> <id> <job, base64>, the tree as a gzip'd tar on stdin: unpack into a fresh directory, start the job.
-  mine "$1" || { echo "the lease is $(cut -d' ' -f2 ~/lease/owner 2>/dev/null || echo gone), not this run's"; exit 1; }
+  mine "$1" || { echo "the lease is $(holder), not this run's"; exit 1; }
   w=$P/work/$2
   [ ! -e "$w" ] || { echo "$w exists already"; exit 1; }
   mkdir -p "$w/tree" && tar -xzf - -C "$w/tree" || { echo "could not unpack the tree"; exit 1; }
   echo "$3" | base64 -d > "$P/runs/$2.sh"
-  cat /proc/sys/kernel/random/boot_id > "$P/runs/$2.boot"
-  (cd "$w/tree" && exec setsid nohup bash "$P/runs/$2.sh" < /dev/null > /dev/null 2>&1 &)
-  for _ in $(seq 100); do [ -s "$P/runs/$2.pid" ] && { echo started; exit 0; }; sleep 0.05; done
-  echo "the job did not start"; exit 1 ;;
+  with_lock launch "$1" "$2" ;;
 poll) # <id> <offset> <wait>: a status line (exit code, "-" while running, "lost" if gone without one), then the log
   # from offset. Returns once the log grew (plus 0.5 s to gather more), the job ended, or <wait> seconds passed.
   log=$P/runs/$1.log; end=$(( $(date +%s) + $3 )); st=-
@@ -145,9 +192,9 @@ poll) # <id> <offset> <wait>: a status line (exit code, "-" while running, "lost
 stop) # <id>: stop the job; it cleans up and releases the lease itself.
   pid=$(cat "$P/runs/$1.pid" 2>/dev/null) && kill -TERM -- "-$pid" 2>/dev/null; true ;;
 unlock) # <lease>
-  ! mine "$1" || mv ~/lease "$P/trash/lease.$$" ;;
-info) # one line: lease holder and age (or -), last use, cached node_modules
-  if [ -d ~/lease ]; then h="$(cut -d' ' -f2 ~/lease/owner 2>/dev/null || echo unknown) $(( $(date +%s) - $(stat -c %Y ~/lease) ))"; else h="- -"; fi
+  with_lock unlock "$1" ;;
+info) # [stale]: one line: lease holder, age and state (or - - free), last use, cached node_modules
+  if [ -d ~/lease ]; then h="$(holder) $(age) $(lease_state "${1:-300}")"; else h="- - free"; fi
   last=$(cat "$S/last-used" 2>/dev/null || stat -c %Y ~/.synced 2>/dev/null || stat -c %Y ~)
   echo "$h $last $(ls "$P/nm" | tr '\n' ' ')" ;;
 esac
@@ -156,17 +203,22 @@ EOF
 # ---------------------------------------------------------------------------------------------------------------------
 # The job, after its settings. It starts in the fresh tree, detached, and owns the sprite until it ends.
 read -r -d '' JOB <<'EOF' || true
-P=/tmp/pool; S=$HOME/pool; W=$P/work/$id; T=$W/tree; R=$P/runs/$id; api=/.sprite/bin/sprite-env
+P=${SPRITE_POOL_DIR:-/tmp/pool}; S=$HOME/pool; W=$P/work/$id; T=$W/tree; R=$P/runs/$id; api=/.sprite/bin/sprite-env
 echo $$ > "$R.pid"; echo $$ > ~/lease/pid
+# The lease now belongs to this process (its start time tells it from a later process with its pid) until it ends.
+echo "$(cat /proc/sys/kernel/random/boot_id) $$ $(sed 's/^.*) //' /proc/$$/stat | cut -d' ' -f20) $id" > ~/lease/job.new \
+  && mv ~/lease/job.new ~/lease/job
 exec > "$R.log" 2>&1 < /dev/null
 export TERM=dumb
 # Caches on the local disk: the root disk is a network device whose synced writes take ~0.5 s on a used sprite.
 export GOCACHE=$P/go-build GOMODCACHE=$P/go-mod npm_config_cache=$P/npm-cache
 mine() { [ "$(cut -d' ' -f1 ~/lease/owner 2>/dev/null)" = "$lease" ]; }
 say() { echo "== $*"; }
-# Hold the sprite awake (it pauses soon after the last exec ends otherwise) and keep the lease fresh.
-(while mine && [ ! -e "$R.exit" ] && [ "$SECONDS" -lt $(( hours * 3600 + 600 )) ]; do
-   touch -c ~/lease; $api curl -X PUT /v1/tasks/sprite-test -d '{"expire":"5m"}' >/dev/null 2>&1; sleep 60; done) &
+# Hold the sprite awake (it pauses soon after the last exec ends otherwise) and keep the lease's mtime fresh (what the
+# earlier door goes by; this one holds the lease while this job or its command lives). Bounded calls, so a hung API
+# call never stalls it, and it ends with this job.
+(while kill -0 $$ 2>/dev/null && mine && [ ! -e "$R.exit" ] && [ "$SECONDS" -lt $(( hours * 3600 + 600 )) ]; do
+   touch -c ~/lease; timeout 20 $api curl -X PUT /v1/tasks/sprite-test -d '{"expire":"5m"}' >/dev/null 2>&1; sleep 60; done) &
 hold=$!
 cached=()  # "<node_modules dir> <cache dir>" pairs to put back
 nm_return() {
@@ -189,8 +241,9 @@ finish() {
   if [ -n "$pulls" ]; then (cd "$T/$dir" && eval "tar -czf \"$R.pull.tgz\" $pulls") || say "could not collect $pulls"; fi
   nm_return
   echo "$1" > "$R.exit.new" && mv "$R.exit.new" "$R.exit"
-  $api curl -X DELETE /v1/tasks/sprite-test >/dev/null 2>&1
-  ! mine || mv ~/lease "$P/trash/lease.$$"
+  timeout 20 $api curl -X DELETE /v1/tasks/sprite-test >/dev/null 2>&1
+  # Under the lease lock, as every lease change on the sprite is.
+  ( flock -w 60 9; ! mine || mv ~/lease "$P/trash/lease.$$.$(date +%s%N)" ) 9> "$S/lease.lock"
   exit 0
 }
 cmd=
@@ -267,6 +320,8 @@ else
 fi
 say "ready in ${SECONDS}s on $(hostname)"
 setsid "${run[@]}" & cmd=$!
+# The command's process group holds the lease too: should this job die, the sprite is not free until it ends.
+! mine || echo "$cmd" > ~/lease/cmd
 wait "$cmd"; code=$?
 finish "$code"
 EOF
@@ -370,14 +425,14 @@ pool_names() { # the pool's existing sprite names, one per line, in index order 
 index_of() { echo "${1#"$prefix"}"; }
 
 case ${1:-} in
--h|--help|"") sed -n '2,65p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+-h|--help|"") sed -n '2,70p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 --list) pool_names; exit 0 ;;
 --stats)
   tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
   pool_names status > "$tmp/list" || die "could not list sprites in $org (sprite login?)"
   # Asleep sprites can hold no running job, so only awake ones are asked (asking wakes a sprite).
   while IFS=$'\t' read -r name st; do
-    [[ $st == cold ]] || remote "$name" 40 info > "$tmp/$name" 2>/dev/null &
+    [[ $st == cold ]] || remote "$name" 40 info "$stale_s" > "$tmp/$name" 2>/dev/null &
   done < "$tmp/list"
   wait
   now=$(date +%s); total=0 awake=0 leased=0
@@ -386,9 +441,9 @@ case ${1:-} in
     total=$(( total + 1 )); [[ $st == cold ]] || awake=$(( awake + 1 ))
     lease=; used=; nm=
     if [[ -s $tmp/$name ]]; then
-      read -r holder age last rest < "$tmp/$name" || true
+      read -r holder age lstate last rest < "$tmp/$name" || true
       if [[ $holder != - ]]; then
-        leased=$(( leased + 1 )); lease="$holder (${age}s)"; (( age <= stale_s )) || lease+=" stale"
+        [[ $lstate == gone ]] || leased=$(( leased + 1 )); lease="$holder (${age}s) $lstate"
       else lease=free; fi
       [[ -z ${last:-} ]] || used="$(( (now - last) / 3600 ))h ago"; nm=${rest:-}
     else lease="(asleep: free)"; fi
@@ -404,14 +459,14 @@ case ${1:-} in
   [[ $arg == all || $arg =~ ^[0-9]+$ ]] || die "--reap takes a number of days or 'all': --reap 30"
   tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
   pool_names > "$tmp/list" || die "could not list sprites in $org"
-  while read -r name; do remote "$name" 60 info > "$tmp/$name" 2>/dev/null & done < "$tmp/list"
+  while read -r name; do remote "$name" 60 info "$stale_s" > "$tmp/$name" 2>/dev/null & done < "$tmp/list"
   wait
   now=$(date +%s); n=0
   while read -r name; do
     [[ " $skip " != *" $name "* ]] || { log "keeping $name (SPRITE_SKIP)"; continue; }
     [[ -s $tmp/$name ]] || { log "keeping $name (it did not answer)"; continue; }
-    read -r holder age last _ < "$tmp/$name" || true
-    if [[ $holder != - ]] && (( age <= stale_s )); then log "keeping $name (leased by $holder)"; continue; fi
+    read -r holder age lstate last _ < "$tmp/$name" || true
+    if [[ $holder != - && $lstate != gone ]]; then log "keeping $name (leased by $holder, $lstate)"; continue; fi
     if [[ $arg != all ]] && (( now - last < arg * 86400 )); then continue; fi
     (( ! dry )) || { log "would destroy $name (last used $(( (now - last) / 86400 ))d ago)"; continue; }
     log "destroying $name (last used $(( (now - last) / 86400 ))d ago)"
@@ -503,7 +558,8 @@ hint_live() { local pid; pid=$(cat "$state/hints/$1.pid" 2>/dev/null) && [[ -n $
 # A sprite that did not answer a claim is left alone here for 15 minutes (a wedged one would cost every run a timeout).
 hint_bad() { local at; at=$(cat "$state/hints/$1.bad" 2>/dev/null) && (( $(date +%s) - at < 900 )); }
 name= tried=" " waited=0 announced=0
-release_hint() { [[ -z $name ]] || rm -f "$state/hints/$name.pid"; }
+renewer=
+release_hint() { [[ -z $renewer ]] || kill "$renewer" 2>/dev/null || true; [[ -z $name ]] || rm -f "$state/hints/$name.pid"; }
 trap release_hint EXIT
 while [[ -z $name ]]; do
   list=$(pool_names status) || true
@@ -600,13 +656,20 @@ trap on_signal INT TERM HUP
 what=$short; (( ! dirty )) || what+=" (working tree)"
 log "sending $what to $name ($id)"
 t0=$SECONDS
+# Until the job starts (and holds the lease itself), renew the claim every minute, so a slow send never lets it lapse;
+# the renewer ends with this process, so a killed client's claim lapses after SPRITE_LEASE_STALE.
+(while sleep 60 && kill -0 $$ 2>/dev/null; do remote "$name" 30 renew "$lease" >/dev/null 2>&1 || true; done) & renewer=$!
 for try in 1 2 3; do
   out=$(git archive --format=tar "$sha" -- . "${excludes[@]}" | gzip -1 |
-    limit 300 sprite exec -o "$org" -s "$name" --stdin -- bash -c "$REMOTE" remote start "$lease" "$id" "$(make_job)" 2>&1) && break
+    limit 300 sprite exec -o "$org" -s "$name" --stdin -- bash -c "$REMOTE" remote start "$lease" "$id" "$(make_job)" 2>&1) \
+    && [[ ${out##*$'\n'} == "started "* ]] && break
+  # A retried start whose first attempt did launch the job is answered with that job's id (see launch).
   if [[ $out == *"not this run's"* || $try == 3 ]]; then warn "could not start the job on $name: $(tail -1 <<<"$out")"; remote "$name" 30 unlock "$lease" >/dev/null 2>&1 || true; exit 69; fi
   # A failed start may have half-unpacked the tree: start again under a new id.
   id=${id%-r*}-r$try; sleep $(( try * 3 ))
 done
+id=${out##*$'\n'}; id=${id#started }
+kill "$renewer" 2>/dev/null || true; renewer=
 started=1
 log "started in $(( SECONDS - t0 ))s; streaming"
 

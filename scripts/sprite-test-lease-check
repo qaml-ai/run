@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# sprite-test-lease-check: exercise scripts/sprite-test's sprite-side lease (the REMOTE ops claim, start, renew, unlock)
+# against fake sprites here: each is a temporary HOME and pool directory, and every client is its own process, as each
+# `sprite exec` is on a real sprite. Linux only (it reads /proc, as the sprite side does). Takes about 15 s, and touches
+# nothing outside its temporary directory; it kills only processes it started.
+#
+#   scripts/sprite-test-lease-check [path/to/sprite-test]
+#
+# It checks that
+#   1. many concurrent claims of a free sprite, and of one whose lease is left by a dead job, make one holder each;
+#   2. 16 concurrent clients over 4 sprites lease 4 different sprites and nothing else;
+#   3. a job's lease is held, however old, for as long as the job (or its command's process group, should the job
+#      itself die) runs, e.g. when its client was killed; a retried start adopts the running job instead of starting
+#      a second one;
+#   4. the lease of a job that is truly gone (and of a claim whose client stopped renewing it, and of a lease from
+#      before a reboot) is taken over.
+set -uo pipefail
+script=${1:-$(dirname "$0")/sprite-test}
+[[ $(uname) == Linux ]] || { echo "sprite-test-lease-check: needs Linux (/proc)" >&2; exit 2; }
+REMOTE=$(sed -n "/^read -r -d '' REMOTE <<'EOF'/,/^EOF\$/p" "$script" | sed '1d;$d')
+[[ $REMOTE == *"claim)"* ]] || { echo "sprite-test-lease-check: no REMOTE in $script" >&2; exit 2; }
+tmp=$(mktemp -d); mine_pids=()
+cleanup() { for p in "${mine_pids[@]+"${mine_pids[@]}"}"; do kill -KILL -- "-$p" 2>/dev/null; kill -KILL "$p" 2>/dev/null; done; rm -rf "$tmp"; }
+trap cleanup EXIT
+fails=0 n=0
+ok() { n=$((n + 1)); echo "ok   $n - $1"; }
+not_ok() { n=$((n + 1)); fails=$((fails + 1)); echo "FAIL $n - $1"; [[ -z ${2:-} ]] || sed 's/^/       /' <<<"$2"; }
+check() { if eval "$2"; then ok "$1"; else not_ok "$1" "${3:-}"; fi; }
+
+# remote <sprite> <op> <args...>: the op as `sprite exec` runs it, on fake sprite <sprite>.
+remote() { local s=$1; shift; HOME=$tmp/$s SPRITE_POOL_DIR=$tmp/$s/pool bash -c "$REMOTE" remote "$@"; }
+sprite() { mkdir -p "$tmp/$1"; }
+lease_of() { cut -d' ' -f1 "$tmp/$1/lease/owner" 2>/dev/null; }
+# claim_many <sprite> <count>: that many concurrent claims; prints how many claimed.
+claim_many() {
+  local s=$1 k
+  for (( k = 1; k <= $2; k++ )); do remote "$s" claim "L$k" "client-$k" 300 > "$tmp/out.$s.$k" 2>&1 & done
+  wait
+  cat "$tmp"/out."$s".* | grep -c '^claimed'; rm -f "$tmp"/out."$s".*
+}
+# a job script for `start`: what scripts/sprite-test's job does with the lease, around a command (sleep) in its own
+# process group.
+fake_job() {
+  printf '%s\n' "id=$1 lease=$2" 'P=$SPRITE_POOL_DIR; R=$P/runs/$id' \
+    'echo $$ > "$R.pid"; echo $$ > ~/lease/pid' \
+    'echo "$(cat /proc/sys/kernel/random/boot_id) $$ $(sed "s/^.*) //" /proc/$$/stat | cut -d" " -f20) $id" > ~/lease/job.new && mv ~/lease/job.new ~/lease/job' \
+    'setsid sleep 600 & cmd=$!; echo "$cmd" > ~/lease/cmd; echo "$cmd" > "$R.cmd"' \
+    'wait "$cmd"; echo done > "$R.exit"' \
+    '( flock -w 60 9; [ "$(cut -d" " -f1 ~/lease/owner)" != "$lease" ] || mv ~/lease "$P/trash/lease.$$" ) 9> "$HOME/pool/lease.lock"' \
+    | base64 | tr -d '\n'
+}
+empty_tree() { tar -czf - -C "$tmp" --files-from /dev/null; }
+age_lease() { touch -d '2 hours ago' "$tmp/$1/lease"; }  # as if nothing renewed it: a dead client, a paused sprite
+
+echo "# 1. concurrent claims"
+sprite a
+c=$(claim_many a 24); check "24 concurrent claims of a free sprite: exactly one holder (got $c)" '[[ $c == 1 ]]'
+# A lease whose job is gone (a process that has ended), old and fresh: everyone sees it as takeable at once.
+sleep 0 & dead=$!; wait $dead
+rm -rf "$tmp/a/lease"; mkdir "$tmp/a/lease"; echo "Lold old" > "$tmp/a/lease/owner"
+echo "$(cat /proc/sys/kernel/random/boot_id) $dead 12345 old-job" > "$tmp/a/lease/job"
+age_lease a
+c=$(claim_many a 24); check "24 concurrent claims of a dead job's old lease: exactly one takes it over (got $c)" '[[ $c == 1 ]]'
+
+echo "# 2. a pool"
+for s in p1 p2 p3 p4; do sprite $s; done
+for (( k = 1; k <= 16; k++ )); do
+  ( for s in $(printf '%s\n' p1 p2 p3 p4 | shuf); do
+      out=$(remote "$s" claim "C$k" "client-$k" 300)
+      [[ ${out##*$'\n'} == claimed* ]] && { echo "$s" > "$tmp/won.$k"; exit 0; }
+    done ) &
+done
+wait
+won=$(cat "$tmp"/won.* 2>/dev/null | sort); winners=$(ls "$tmp"/won.* 2>/dev/null | wc -l)
+check "16 concurrent clients over 4 sprites: 4 leases, on 4 different sprites" \
+  '[[ $winners == 4 && $(uniq <<<"$won" | wc -l) == 4 ]]' "$won"
+for s in p1 p2 p3 p4; do
+  k=$(grep -lx "$s" "$tmp"/won.* | sed 's/.*won\.//'); [[ $(lease_of $s) == "C$k" ]] || not_ok "$s's lease is its winner's"
+done
+
+echo "# 3. a running job holds its lease"
+sprite b
+out=$(remote b claim J1 client-j1 300); check "claim" '[[ $out == claimed* ]]' "$out"
+out=$(empty_tree | remote b start J1 job1 "$(fake_job job1 J1)"); check "start" '[[ ${out##*$'"'"'\n'"'"'} == "started job1" ]]' "$out"
+for _ in $(seq 100); do [[ -s $tmp/b/pool/runs/job1.cmd ]] && break; sleep 0.05; done
+job=$(cat "$tmp/b/pool/runs/job1.pid"); cmd=$(cat "$tmp/b/pool/runs/job1.cmd"); mine_pids+=("$job" "$cmd")
+# Its client is gone (nothing renews the lease and nothing polls), and the lease is old.
+age_lease b
+c=$(claim_many b 12); check "an old lease whose job runs (its client killed): no claim takes it (got $c)" '[[ $c == 0 ]]'
+out=$(remote b claim X client-x 300); check "a claim reports it held and running" '[[ $out == "held client-j1 "*" running" ]]' "$out"
+out=$(empty_tree | remote b start J1 job1-r1 "$(fake_job job1-r1 J1)")
+check "a retried start of the same lease adopts the running job" \
+  '[[ ${out##*$'"'"'\n'"'"'} == "started job1" && ! -e $tmp/b/pool/runs/job1-r1.pid ]]' "$out"
+out=$(remote b unlock J1; cat "$tmp/b/lease/owner"); check "its client's unlock leaves a running job's lease alone" '[[ $out == "J1 "* ]]' "$out"
+# The job itself dies (SIGKILL: no cleanup), its command runs on.
+zombie_or_gone() { [[ ! -e /proc/$1/stat || $(sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | cut -d' ' -f1) == Z ]]; }
+kill -KILL "$job" 2>/dev/null; until zombie_or_gone "$job"; do sleep 0.05; done
+c=$(claim_many b 12); check "the job killed, its command still running: no claim takes it (got $c)" '[[ $c == 0 ]]'
+
+echo "# 4. a lease is taken over once nothing of its job runs"
+kill -KILL -- "-$cmd"; until zombie_or_gone "$cmd"; do sleep 0.05; done
+c=$(claim_many b 12); check "the command ended too: exactly one claim takes it over (got $c)" '[[ $c == 1 ]]'
+
+sprite d
+out=$(remote d claim S1 client-s1 300); check "a claim, its job not started" '[[ $out == claimed* ]]' "$out"
+c=$(claim_many d 8); check "a fresh claim whose job has not started is held (got $c)" '[[ $c == 0 ]]'
+touch -d '4 minutes ago' "$tmp/d/lease"; remote d renew S1
+c=$(claim_many d 8); check "renewed by its client, it stays held (got $c)" '[[ $c == 0 ]]'
+remote d renew someone-else; age_lease d; remote d renew someone-else
+c=$(claim_many d 8); check "not renewed for SPRITE_LEASE_STALE (its client killed before the job started): taken over (got $c)" '[[ $c == 1 ]]'
+out=$(empty_tree | remote d start S1 late "$(fake_job late S1)"); check "the old client's late start is refused" '[[ $out == *"not this run'"'"'s"* ]]' "$out"
+
+sprite e
+mkdir "$tmp/e/lease"; echo "R1 rebooted" > "$tmp/e/lease/owner"
+echo "00000000-0000-0000-0000-000000000000 $$ 1 job-before-reboot" > "$tmp/e/lease/job"
+c=$(claim_many e 8); check "a lease from before a reboot (another boot_id) is taken over at once (got $c)" '[[ $c == 1 ]]'
+
+echo
+if (( fails )); then echo "sprite-test-lease-check: $fails of $n FAILED"; exit 1; fi
+echo "sprite-test-lease-check: all $n passed"
