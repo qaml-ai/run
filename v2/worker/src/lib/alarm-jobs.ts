@@ -15,6 +15,11 @@
  * This replaces the `agents` package's Lifecycle job queue (`cf_agents_jobs`). See
  * `migrateLegacyAgentsJobs` for the one-time carry-over.
  */
+import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
+import { DoSqlite } from "../effect/do-sqlite.ts";
+import { InternalDefectError } from "../effect/errors.ts";
 
 export type AlarmJobOutcome = void | "keep" | { readonly rescheduleAt: number };
 
@@ -56,15 +61,20 @@ export interface AlarmJobsOptions {
   readonly onRepeatedFailure?: (job: AlarmJob, failures: number, error: unknown) => void;
 }
 
-type Row = {
-  id: string;
-  fn: string;
-  time: number;
-  payload: string | null;
-  interval_ms: number | null;
-  errors: number;
-  retry: string | null;
-};
+const JobRow = Schema.Struct({
+  id: Schema.String, fn: Schema.String, time: Schema.Number,
+  payload: Schema.NullOr(Schema.String), interval_ms: Schema.NullOr(Schema.Number),
+  errors: Schema.Number, retry: Schema.NullOr(Schema.String),
+});
+type Row = { -readonly [K in keyof typeof JobRow.Type]: (typeof JobRow.Type)[K] };
+
+const call = <A>(operation: () => Promise<A>) => Effect.tryPromise({ try: operation, catch: (error) => error });
+
+type Dispatch = (job: AlarmJob) => Promise<AlarmJobOutcome>;
+const dispatchJob = Effect.fn("AlarmJobs.dispatch")((dispatch: Dispatch, job: AlarmJob) => Effect.tryPromise({
+  try: () => dispatch(job),
+  catch: (cause) => new InternalDefectError({ code: "alarm_job_failed", message: "Alarm job failed", cause }),
+}));
 
 export const ALARM_JOBS_TABLE = "camelrun_alarm_jobs";
 const DEFAULT_DEADMAN_MS = 30_000;
@@ -78,6 +88,7 @@ export function nextBoundary(now: number, interval: number): number {
 
 export class AlarmJobs {
   private readonly storage: DurableObjectStorage;
+  private readonly db: DoSqlite["Service"];
   private readonly now: () => number;
   private readonly deadmanMs: number;
   private readonly onError: (job: AlarmJob, error: unknown) => void;
@@ -95,6 +106,7 @@ export class AlarmJobs {
 
   constructor(storage: DurableObjectStorage, options: AlarmJobsOptions = {}) {
     this.storage = storage;
+    this.db = Effect.runSync(DoSqlite.pipe(Effect.provide(DoSqlite.fromStorage(storage))));
     this.now = options.now ?? Date.now;
     this.deadmanMs = options.deadmanMs ?? DEFAULT_DEADMAN_MS;
     this.onError = options.onError ?? ((job, error) => {
@@ -108,10 +120,13 @@ export class AlarmJobs {
     });
   }
 
+  private exec(query: string, ...bindings: SqlStorageValue[]) {
+    return Effect.runSync(this.db.exec(query, ...bindings).pipe(Effect.mapError((error) => error.cause)));
+  }
+
   private load(): Map<string, Row> {
     if (this.rows) return this.rows;
-    const sql = this.storage.sql;
-    sql.exec(
+    this.exec(
       `CREATE TABLE IF NOT EXISTS ${ALARM_JOBS_TABLE} (
          id TEXT PRIMARY KEY NOT NULL,
          fn TEXT NOT NULL,
@@ -124,15 +139,13 @@ export class AlarmJobs {
     );
     // A table the previous release created has no `retry` column; adding a nullable one is safe for a rollback
     // (its statements name their columns).
-    if (!sql.exec<{ name: string }>(`PRAGMA table_info(${ALARM_JOBS_TABLE})`).toArray().some((c) => c.name === "retry")) {
-      sql.exec(`ALTER TABLE ${ALARM_JOBS_TABLE} ADD COLUMN retry TEXT`);
+    if (!this.exec(`PRAGMA table_info(${ALARM_JOBS_TABLE})`).some((c) => c.name === "retry")) {
+      this.exec(`ALTER TABLE ${ALARM_JOBS_TABLE} ADD COLUMN retry TEXT`);
     }
-    const rows = new Map<string, Row>();
-    for (const row of sql.exec<Row>(`SELECT id, fn, time, payload, interval_ms, errors, retry FROM ${ALARM_JOBS_TABLE}`)) {
-      rows.set(row.id, { ...row });
-    }
-    this.rows = rows;
-    return rows;
+    const stored = Effect.runSync(this.db.queryDecoded(
+      JobRow, `SELECT id, fn, time, payload, interval_ms, errors, retry FROM ${ALARM_JOBS_TABLE}`,
+    ).pipe(Effect.mapError((error) => error._tag === "SqlStorageError" ? error.cause : error)));
+    return this.rows = new Map(stored.map((row) => [row.id, { ...row }]));
   }
 
   /**
@@ -212,7 +225,7 @@ export class AlarmJobs {
     ) {
       return false;
     }
-    this.storage.sql.exec(
+    this.exec(
       `INSERT INTO ${ALARM_JOBS_TABLE} (id, fn, time, payload, interval_ms, errors, retry) VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)
        ON CONFLICT(id) DO UPDATE SET fn = excluded.fn, time = excluded.time, payload = excluded.payload,
          interval_ms = excluded.interval_ms, errors = 0, retry = excluded.retry`,
@@ -238,7 +251,7 @@ export class AlarmJobs {
     const rows = this.load();
     this.bump(id);
     if (!rows.has(id)) return false;
-    this.storage.sql.exec(`DELETE FROM ${ALARM_JOBS_TABLE} WHERE id = ?1`, id);
+    this.exec(`DELETE FROM ${ALARM_JOBS_TABLE} WHERE id = ?1`, id);
     rows.delete(id);
     this.nextAfterRun.delete(id);
     return true;
@@ -260,32 +273,37 @@ export class AlarmJobs {
    * calculation lands last; skips the storage call when the alarm is already there.
    */
   rearm(): Promise<void> {
-    const next = this.rearmQueue.catch(() => {}).then(async () => {
-      if (this.armedAt === undefined) this.armedAt = await this.storage.getAlarm();
-      const due = this.nextAlarmTime();
-      if (due === null) {
-        if (this.armedAt !== null) {
-          await this.storage.deleteAlarm();
-          this.armedAt = null;
-        }
-        return;
-      }
-      const at = Math.max(due, this.now() + 1);
-      // An alarm already set at or before a due job that is already overdue would fire anyway.
-      if (this.armedAt === at || (this.armedAt !== null && due <= this.now() && this.armedAt <= at)) return;
-      await this.storage.setAlarm(at);
-      this.armedAt = at;
-    });
-    this.rearmQueue = next;
-    return next;
+    this.rearmQueue = this.rearmQueue.catch(() => {}).then(() => Effect.runPromise(this.armNext()));
+    return this.rearmQueue;
   }
+
+  private readonly armNext = Effect.fn("AlarmJobs.armNext")(function*(this: AlarmJobs) {
+    if (this.armedAt === undefined) this.armedAt = yield* call(() => this.storage.getAlarm());
+    const due = this.nextAlarmTime();
+    if (due === null) {
+      if (this.armedAt !== null) {
+        yield* call(() => this.storage.deleteAlarm());
+        this.armedAt = null;
+      }
+      return;
+    }
+    const at = Math.max(due, this.now() + 1);
+    // An alarm already set at or before a due job that is already overdue would fire anyway.
+    if (this.armedAt === at || (this.armedAt !== null && due <= this.now() && this.armedAt <= at)) return;
+    yield* call(() => this.storage.setAlarm(at));
+    this.armedAt = at;
+  });
 
   /**
    * Run every due job once, in due order, then re-arm. Call it from `alarm()`. Each job runs on its own:
    * one that throws is retried later with backoff, the others still run. A job still running in this
    * isolate (an overlapping alarm) is skipped. Returns the ids it ran.
    */
-  async runDue(dispatch: (job: AlarmJob) => Promise<AlarmJobOutcome>): Promise<string[]> {
+  runDue(dispatch: Dispatch): Promise<string[]> {
+    return Effect.runPromise(this.runDueJobs(dispatch));
+  }
+
+  private readonly runDueJobs = Effect.fn("AlarmJobs.runDue")(function*(this: AlarmJobs, dispatch: Dispatch) {
     const now = this.now();
     const due = [...this.load().values()]
       .filter((row) => !this.running.has(row.id) && this.effectiveTime(row) <= now)
@@ -293,7 +311,7 @@ export class AlarmJobs {
     const ran: string[] = [];
     if (due.length > 0) {
       const deadman = now + this.deadmanMs;
-      await this.storage.setAlarm(deadman);
+      yield* call(() => this.storage.setAlarm(deadman));
       this.armedAt = deadman;
     }
     for (const stale of due) {
@@ -303,29 +321,23 @@ export class AlarmJobs {
       const revision = this.revision(row.id);
       this.running.add(row.id);
       ran.push(row.id);
-      let outcome: AlarmJobOutcome = undefined;
-      let failed = false;
-      let failure: unknown;
-      try {
-        outcome = await dispatch(job);
-      } catch (error) {
-        failed = true;
-        failure = error;
-        this.onError(job, error);
-      } finally {
-        this.running.delete(row.id);
-      }
+      const result = yield* dispatchJob(dispatch, job).pipe(
+        Effect.tapError(({ cause }) => Effect.sync(() => this.onError(job, cause))),
+        Effect.ensuring(Effect.sync(() => { this.running.delete(row.id); })),
+        Effect.result,
+      );
       if (this.revision(row.id) !== revision) continue; // pushed or cancelled while it ran
       const current = this.load().get(row.id);
       if (!current) continue;
-      if (failed) {
-        this.recordError(current, job, failure);
+      if (Result.isFailure(result)) {
+        this.recordError(current, job, result.failure.cause);
         continue;
       }
       if (current.errors > 0) {
-        this.storage.sql.exec(`UPDATE ${ALARM_JOBS_TABLE} SET errors = 0 WHERE id = ?1`, current.id);
+        this.exec(`UPDATE ${ALARM_JOBS_TABLE} SET errors = 0 WHERE id = ?1`, current.id);
         current.errors = 0;
       }
+      const outcome = result.success;
       if (current.interval_ms !== null) {
         if (typeof outcome === "object" && outcome && Number.isFinite(outcome.rescheduleAt)) {
           this.nextAfterRun.set(current.id, Math.floor(outcome.rescheduleAt));
@@ -338,16 +350,16 @@ export class AlarmJobs {
       if (typeof outcome === "object" && outcome && Number.isFinite(outcome.rescheduleAt)) {
         const time = Math.floor(outcome.rescheduleAt);
         if (time !== current.time) {
-          this.storage.sql.exec(`UPDATE ${ALARM_JOBS_TABLE} SET time = ?1 WHERE id = ?2`, time, current.id);
+          this.exec(`UPDATE ${ALARM_JOBS_TABLE} SET time = ?1 WHERE id = ?2`, time, current.id);
           current.time = time;
         }
         continue;
       }
       this.cancelSync(current.id);
     }
-    await this.rearm();
+    yield* call(() => this.rearm());
     return ran;
-  }
+  });
 
   private recordError(row: Row, job: AlarmJob, error: unknown): void {
     const errors = row.errors + 1;
@@ -358,7 +370,7 @@ export class AlarmJobs {
     }
     if (errors % REPEATED_FAILURE_REPORT_EVERY === 0) this.report(() => this.onRepeatedFailure(job, errors, error));
     const time = this.now() + Math.min(ERROR_BACKOFF_MS * 2 ** (errors - 1), MAX_ERROR_BACKOFF_MS);
-    this.storage.sql.exec(`UPDATE ${ALARM_JOBS_TABLE} SET time = ?1, errors = ?2 WHERE id = ?3`, time, errors, row.id);
+    this.exec(`UPDATE ${ALARM_JOBS_TABLE} SET time = ?1, errors = ?2 WHERE id = ?3`, time, errors, row.id);
     row.time = time;
     row.errors = errors;
     this.nextAfterRun.delete(row.id);

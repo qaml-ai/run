@@ -22,7 +22,10 @@
  * Which VMs: an agent's `egressSecrets` (set only by the facades, from a session's vaults) are part of its VM's policy
  * key (`vmEgressKey`), so a VM is booted with exactly its bindings and every hop confirms them (lib/sandbox-policy.ts).
  */
-import { ApiError } from "../types.ts";
+import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
+import * as Schema from "effect/Schema";
+import { BadRequestError, ProviderError, ServiceUnavailableError, toApiError } from "../effect/errors.ts";
 import { hostMatches, sandboxNetworkKey, type NetworkPolicy } from "./network-policy.ts";
 
 /** What every placeholder starts with: grep logs, transcripts and workspaces for it. */
@@ -100,37 +103,40 @@ export function newEgressPlaceholder(): string {
   return EGRESS_PLACEHOLDER_PREFIX + btoa(bin).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 
-export function isEgressPlaceholder(value: unknown): value is string {
-  return typeof value === "string" && PLACEHOLDER_RE.test(value);
-}
+export const isEgressPlaceholder = Schema.is(Schema.String.check(Schema.isPattern(PLACEHOLDER_RE)));
+const isFacade = Schema.is(Schema.Literals(["cma", "oai"]));
+const isCredentialId = Schema.is(Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,128}$/)));
 
-/** Validates an agent's `egressSecrets` (null or empty: none). Names and placeholders are unique. */
-export function normalizeEgressSecrets(raw: unknown, field = "egressSecrets"): EgressSecretBinding[] | null {
+export const normalizeEgressSecretsEffect = Effect.fn("EgressSecrets.normalize")(function*(raw: unknown, field = "egressSecrets") {
   if (raw === undefined || raw === null) return null;
+  const invalid = (problem: string) => new BadRequestError({ code: "invalid_request", message: `\`${field}\` ${problem}` });
   if (!Array.isArray(raw) || raw.length > MAX_EGRESS_SECRETS) {
-    throw new ApiError(400, "invalid_request", `\`${field}\` must be an array of at most ${MAX_EGRESS_SECRETS} bindings`);
+    return yield* invalid(`must be an array of at most ${MAX_EGRESS_SECRETS} bindings`);
   }
   if (raw.length === 0) return null;
   const names = new Set<string>();
   const placeholders = new Set<string>();
   const out: EgressSecretBinding[] = [];
   for (const b of raw as Array<Record<string, unknown>>) {
-    if (!b || typeof b !== "object") throw new ApiError(400, "invalid_request", `\`${field}\` entries must be objects`);
+    if (!b || typeof b !== "object") return yield* invalid("entries must be objects");
     const problem = secretNameProblem(b.name);
-    if (problem) throw new ApiError(400, "invalid_request", `\`${field}\` name ${problem}`);
-    if (!isEgressPlaceholder(b.placeholder)) throw new ApiError(400, "invalid_request", `\`${field}\` placeholder is malformed`);
-    if (b.facade !== "cma" && b.facade !== "oai") throw new ApiError(400, "invalid_request", `\`${field}\` facade must be cma or oai`);
-    if (typeof b.credentialId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(b.credentialId)) {
-      throw new ApiError(400, "invalid_request", `\`${field}\` credentialId is malformed`);
-    }
+    if (problem) return yield* invalid(`name ${problem}`);
+    if (!isEgressPlaceholder(b.placeholder)) return yield* invalid("placeholder is malformed");
+    if (!isFacade(b.facade)) return yield* invalid("facade must be cma or oai");
+    if (!isCredentialId(b.credentialId)) return yield* invalid("credentialId is malformed");
     const name = b.name as string;
-    if (names.has(name)) throw new ApiError(400, "invalid_request", `\`${field}\` names '${name}' twice`);
-    if (placeholders.has(b.placeholder)) throw new ApiError(400, "invalid_request", `\`${field}\` repeats a placeholder`);
+    if (names.has(name)) return yield* invalid(`names '${name}' twice`);
+    if (placeholders.has(b.placeholder)) return yield* invalid("repeats a placeholder");
     names.add(name);
     placeholders.add(b.placeholder);
     out.push({ name, placeholder: b.placeholder, facade: b.facade, credentialId: b.credentialId });
   }
   return out.sort((a, b) => a.name.localeCompare(b.name));
+});
+
+/** Validates an agent's `egressSecrets` (null or empty: none). Names and placeholders are unique. */
+export function normalizeEgressSecrets(raw: unknown, field?: string): EgressSecretBinding[] | null {
+  return Effect.runSync(normalizeEgressSecretsEffect(raw, field).pipe(Effect.mapError(toApiError)));
 }
 
 /** The bindings' part of a VM's policy key: "" for none. Names and placeholders only (neither is secret). */
@@ -162,11 +168,10 @@ export function assertEgressSecretsStored(
   stored: readonly EgressSecretBinding[] | null | undefined,
 ): void {
   if (egressSecretsKey(want) !== egressSecretsKey(stored)) {
-    throw new ApiError(
-      503,
-      "sandbox_policy_unconfirmed",
-      "The agent's object did not store the session's environment variable credentials (a rollout is in progress); retry shortly",
-    );
+    throw toApiError(new ServiceUnavailableError({
+      code: "sandbox_policy_unconfirmed",
+      message: "The agent's object did not store the session's environment variable credentials (a rollout is in progress); retry shortly",
+    }));
   }
 }
 
@@ -319,11 +324,19 @@ export async function replaceBodyChunks(chunks: Uint8Array[], lookup: BodyLookup
  * error response when a placeholder must be replaced and cannot be. Plain HTTP is never substituted. Only the
  * credentials whose placeholder is in a header, or all of them when the request has a body, are read from the vault.
  */
-export async function substituteEgressSecrets(
+export function substituteEgressSecrets(
   request: Request,
   bindings: readonly EgressSecretBinding[],
   resolve: EgressResolver,
 ): Promise<Request | Response> {
+  return Effect.runPromise(substituteEgressSecretsEffect(request, bindings, resolve));
+}
+
+export const substituteEgressSecretsEffect = Effect.fn("EgressSecrets.substitute")(function*(
+  request: Request,
+  bindings: readonly EgressSecretBinding[],
+  resolve: EgressResolver,
+) {
   if (bindings.length === 0) return request;
   const url = new URL(request.url);
   if (url.protocol !== "https:") return request;
@@ -336,47 +349,47 @@ export async function substituteEgressSecrets(
   const wanted = hasBody ? [...bindings] : inHeaders;
   if (wanted.length === 0) return request;
 
-  let states: Map<string, EgressCredentialState>;
-  try {
-    states = await resolve(wanted);
-  } catch (err) {
-    const why = err instanceof Error ? err.message.slice(0, 200) : "unknown error";
-    return egressSubstitutionFailed(`camelRun could not read the session's vault credentials (${why}). The request was not sent.`);
-  }
-  const stateOf = (b: EgressSecretBinding): EgressCredentialState => states.get(b.placeholder) ?? { ok: false, reason: "the credential was not found" };
+  const resolved = yield* Effect.result(Effect.tryPromise({
+    try: () => resolve(wanted),
+    catch: (err) => {
+      const why = err instanceof Error ? err.message.slice(0, 200) : "unknown error";
+      return new ProviderError({
+        code: "credential_unavailable",
+        message: `camelRun could not read the session's vault credentials (${why}). The request was not sent.`,
+      });
+    },
+  }));
+  if (Result.isFailure(resolved)) return egressSubstitutionFailed(resolved.failure.message);
+  const stateOf = (b: EgressSecretBinding): EgressCredentialState => resolved.success.get(b.placeholder) ?? { ok: false, reason: "the credential was not found" };
 
   // Secrets are opened once per request, only for what is replaced.
   const opened = new Map<string, string>();
-  const secretFor = async (b: EgressSecretBinding, s: Extract<EgressCredentialState, { ok: true }>): Promise<string> => {
+  const secretFor = Effect.fn("EgressSecrets.open")(function*(b: EgressSecretBinding, s: Extract<EgressCredentialState, { ok: true }>) {
     let v = opened.get(b.placeholder);
     if (v === undefined) {
-      try {
-        v = await s.open();
-      } catch {
-        throw new EgressSubstitutionError(b, "its secret could not be decrypted");
-      }
+      v = yield* Effect.tryPromise({
+        try: () => s.open(),
+        catch: () => new EgressSubstitutionError(b, "its secret could not be decrypted"),
+      });
       opened.set(b.placeholder, v);
     }
     return v;
-  };
+  });
 
   const headers = new Headers();
-  try {
-    for (const [k, v] of request.headers) {
-      let value = v;
-      for (const b of inHeaders) {
-        if (!value.includes(b.placeholder)) continue;
-        const s = stateOf(b);
-        // A credential that is gone fails the request wherever its placeholder is: never sent pretending to work.
-        if (!s.ok) throw new EgressSubstitutionError(b, s.reason);
-        if (!s.injection.header || !credentialAllowsHost(s.networking, host)) continue;
-        value = value.replaceAll(b.placeholder, await secretFor(b, s));
-      }
-      headers.append(k, value);
+  for (const [k, v] of request.headers) {
+    let value = v;
+    for (const b of inHeaders) {
+      if (!value.includes(b.placeholder)) continue;
+      const s = stateOf(b);
+      // A credential that is gone fails the request wherever its placeholder is: never sent pretending to work.
+      if (!s.ok) return egressSubstitutionFailed(new EgressSubstitutionError(b, s.reason));
+      if (!s.injection.header || !credentialAllowsHost(s.networking, host)) continue;
+      const secret = yield* Effect.result(secretFor(b, s));
+      if (Result.isFailure(secret)) return egressSubstitutionFailed(secret.failure);
+      value = value.replaceAll(b.placeholder, secret.success);
     }
-  } catch (err) {
-    if (err instanceof EgressSubstitutionError) return egressSubstitutionFailed(err);
-    throw err;
+    headers.append(k, value);
   }
 
   if (!hasBody) return new Request(request.url, { method: request.method, headers, redirect: "manual" });
@@ -397,12 +410,8 @@ export async function substituteEgressSecrets(
       replacements.set(b.placeholder, new EgressSubstitutionError(b, s.reason));
       continue;
     }
-    try {
-      replacements.set(b.placeholder, encoder.encode(await secretFor(b, s)));
-    } catch (err) {
-      if (err instanceof EgressSubstitutionError) replacements.set(b.placeholder, err);
-      else throw err;
-    }
+    const secret = yield* Effect.result(secretFor(b, s));
+    replacements.set(b.placeholder, Result.isFailure(secret) ? secret.failure : encoder.encode(secret.success));
   }
   const lookup: BodyLookup = (ph) => {
     const r = replacements.get(ph);
@@ -411,14 +420,17 @@ export async function substituteEgressSecrets(
   };
   const length = Number(request.headers.get("content-length") ?? NaN);
   if (Number.isFinite(length) && length <= EGRESS_BODY_BUFFER_MAX) {
-    try {
-      const body = replaceBodyBytes(new Uint8Array(await request.arrayBuffer()), lookup);
-      headers.delete("content-length");
-      return new Request(request.url, { method: request.method, headers, body, redirect: "manual" });
-    } catch (err) {
+    const replaced = yield* Effect.tryPromise({
+      try: async () => replaceBodyBytes(new Uint8Array(await request.arrayBuffer()), lookup),
+      catch: (err) => err,
+    }).pipe(Effect.result);
+    if (Result.isFailure(replaced)) {
+      const err = replaced.failure;
       if (err instanceof EgressSubstitutionError) return egressSubstitutionFailed(err);
       throw err;
     }
+    headers.delete("content-length");
+    return new Request(request.url, { method: request.method, headers, body: replaced.success, redirect: "manual" });
   }
   // Large or unknown length: streamed (chunked). A gone credential's placeholder errors the stream, so the request fails.
   headers.delete("content-length");
@@ -431,4 +443,4 @@ export async function substituteEgressSecrets(
     duplex: "half",
   };
   return new Request(request.url, init);
-}
+});

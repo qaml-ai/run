@@ -7,6 +7,7 @@
  * its namespace at module load (`worker/src/index.ts`), with the worker's own fetch so the handler goes through the same
  * routes, admission and billing as a request.
  */
+import * as Effect from "effect/Effect";
 import type { Env } from "../types.ts";
 
 /**
@@ -16,9 +17,11 @@ import type { Env } from "../types.ts";
 export type CompatTimerHandler = (env: Env, exec: ExecutionContext, tenantId: string, id: string, dueAt: number) => Promise<number | null>;
 
 const handlers = new Map<string, CompatTimerHandler>();
+const fireTimer = Effect.fn("CompatTimers.fire")((handler: CompatTimerHandler, args: Parameters<CompatTimerHandler>) =>
+  Effect.tryPromise({ try: () => handler(...args), catch: (error) => error }));
 
 export function registerCompatTimer(namespace: string, handler: CompatTimerHandler): void {
-  handlers.set(namespace, handler);
+  handlers.set(namespace, (...args) => Effect.runPromise(fireTimer(handler, args)));
 }
 
 export function compatTimerHandler(namespace: string): CompatTimerHandler | undefined {

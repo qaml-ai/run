@@ -1,3 +1,7 @@
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import { BadRequestError } from "./effect/errors.ts";
+
 export interface ToolImageRef {
   digest: string;
   contentType: string;
@@ -6,16 +10,21 @@ export interface ToolImageRef {
   height: number;
 }
 
-type ImageBlock = { type: "image"; data?: unknown; mimeType?: unknown };
+const isImageType = Schema.is(Schema.Literal("image"));
+
+export const toolImageContentEffect = Effect.fn("ToolImages.content")(function*(value: { content: unknown }) {
+  const { content } = value;
+  if (!Array.isArray(content)) {
+    return yield* new BadRequestError({ code: "invalid_tool_content", message: "Tool content must be an array" });
+  }
+  return content.some((block: unknown) =>
+    !!block && typeof block === "object" && "type" in block && isImageType(block.type),
+  ) ? content : undefined;
+});
 
 export function toolImageContent(value: unknown): unknown[] | undefined {
   if (!value || typeof value !== "object" || !("content" in value)) return;
-  const { content } = value;
-  return Array.isArray(content) && content.some(isImageBlock) ? content : undefined;
-}
-
-function isImageBlock(value: unknown): value is ImageBlock {
-  return !!value && typeof value === "object" && "type" in value && value.type === "image";
+  return Effect.runSync(toolImageContentEffect(value).pipe(Effect.orElseSucceed(() => undefined)));
 }
 
 export function toolImageKey(tenantId: string, ref: Pick<ToolImageRef, "digest">): string {
