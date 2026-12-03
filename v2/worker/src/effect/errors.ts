@@ -1,3 +1,4 @@
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { HttpServerResponse } from "effect/http";
 import { ApiError, extractApiError } from "../types.ts";
@@ -66,6 +67,13 @@ const errorStatus: Record<DomainError["_tag"], number> = {
 export function toApiError(error: DomainError): ApiError {
   const status = (error._tag === "InternalDefectError" ? error.legacyStatus : undefined) ?? errorStatus[error._tag];
   return new ApiError(status, error.code, error.message, error);
+}
+
+/** Runs a domain Effect and constructs ApiError outside the fiber loop so RPC error stacks stay shallow. */
+export async function runApiEffect<A, E extends DomainError>(effect: Effect.Effect<A, E>): Promise<A> {
+  const result = await Effect.runPromise(Effect.result(effect));
+  if (result._tag === "Failure") throw toApiError(result.failure);
+  return result.success;
 }
 
 export function fromApiError(error: ApiError): DomainError {

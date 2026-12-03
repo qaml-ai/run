@@ -19,7 +19,7 @@ import { AgentWorkflows, type WorkflowInput } from "./agent/workflows.ts";
 import { AgentOutbox } from "./agent/outbox.ts";
 import { makeAgentMaintenance } from "./agent/maintenance.ts";
 import { makeAgentSchedules, type CreateScheduleInput } from "./agent/schedules.ts";
-import { toApiError } from "./effect/errors.ts";
+import { runApiEffect } from "./effect/errors.ts";
 import { AgentSockets } from "./agent/sockets.ts";
 import { DoSqlite, type SqlStorageError } from "./effect/do-sqlite.ts";
 import { runTaskWithTelemetry } from "./effect/telemetry.ts";
@@ -2820,12 +2820,12 @@ export class AgentDO extends DurableObject<Env> {
     if (cfg) {
       for (const hint of this.preRunHints.values()) this.releaseUnusedPreacquiredHint(cfg.tenantId, hint);
     }
-    await Effect.runPromise(this.outboxStore.flushSettlements(cfg ? {
+    await runApiEffect(this.outboxStore.flushSettlements(cfg ? {
       tenantId: cfg.tenantId,
       agentId: cfg.id,
       agentKey: cfg.key,
       fallbackModel: async () => (await this.ensurePiEngine().resolveDefaultConfig(cfg)).model,
-    } : null).pipe(Effect.mapError(toApiError)));
+    } : null));
   }
 
   /** Step 2. */

@@ -18,7 +18,7 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import type { AgentDO } from "./agent-do.ts";
 import { AGENT_DELETION_VERSION, type AgentDeletionRecord } from "./agent-deletion-record.ts";
-import { fromApiError, ServiceUnavailableError, toApiError, type DomainError } from "./effect/errors.ts";
+import { fromApiError, runApiEffect, ServiceUnavailableError, type DomainError } from "./effect/errors.ts";
 import { durableTask, durableTaskId, type DurableTaskStatus } from "./lib/durable-task.ts";
 import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 import { ApiError, type Env, type RpcStub } from "./types.ts";
@@ -204,5 +204,5 @@ const waitForAgentDeletionEffect = Effect.fn("AgentDeletion.wait")(function*(
 });
 
 function runDeletion<A, E extends DomainError>(effect: Effect.Effect<A, E>): Promise<A> {
-  return Effect.runPromise(effect.pipe(Effect.mapError(toApiError)));
+  return runApiEffect(effect);
 }
