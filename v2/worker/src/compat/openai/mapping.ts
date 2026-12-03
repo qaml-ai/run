@@ -12,6 +12,7 @@ import { MAX_ALLOWED_HOSTS, normalizeHostPattern, type NetworkPolicy } from "../
 import { installsPackages, normalizeSandboxEnvironment, normalizeSystemPackages, validEnvName, type SandboxEnvironment, type SandboxEnvStatus } from "../../lib/sandbox-env.ts";
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../../lib/webhook-url.ts";
 import type { VmSize } from "../../lib/vm-size.ts";
+import { canonicalDomain, domainEntryProblem, pickUserLocation, validTimeZone, type WebToolsPolicy } from "../../lib/web-tool-policy.ts";
 import type { McpServerSpec, RunRecord, RunUsage } from "../../types.ts";
 import { invalid, unsupported } from "./errors.ts";
 import { modelRetiredError, modelRetirement } from "../../model-catalog-data.ts";
@@ -236,15 +237,23 @@ function normalizeTools(raw: unknown, env: WebhookUrlEnv, param: string): { tool
       case "web_search": {
         if (seenTypes.has(t.type)) throw invalid("Only one web_search tool.", at);
         seenTypes.add(t.type);
-        if (Array.isArray(t.allowed_domains) && t.allowed_domains.length > 0) {
-          throw unsupported("web_search.allowed_domains (camelRun's web search cannot be limited to domains)", `${at}.allowed_domains`);
-        }
+        const allowedDomains = normalizeSearchDomains(t.allowed_domains, `${at}.allowed_domains`);
         const mode = t.mode ?? "live";
         if (mode !== "disabled" && mode !== "cached" && mode !== "live") throw invalid("Unknown web_search `mode`.", `${at}.mode`);
+        if (t.location !== undefined && t.location !== null && !isObj(t.location)) throw invalid("`location` must be an object.", `${at}.location`);
         const loc = isObj(t.location) ? t.location : null;
+        if (loc) {
+          // Validated now that it is applied (`webToolsFor`): a two-letter country code and an IANA time zone.
+          if (typeof loc.country === "string" && !/^[A-Za-z]{2}$/.test(loc.country)) {
+            throw invalid("`location.country` is a two-letter ISO country code, such as `US`.", `${at}.location.country`);
+          }
+          if (typeof loc.timezone === "string" && !validTimeZone(loc.timezone)) {
+            throw invalid("`location.timezone` is an IANA time zone, such as `America/Los_Angeles`.", `${at}.location.timezone`);
+          }
+        }
         tools.push({
           type: "web_search",
-          allowed_domains: null,
+          allowed_domains: allowedDomains,
           context_size: t.context_size === "low" || t.context_size === "high" ? t.context_size : "medium",
           location: loc
             ? { city: str(loc.city), country: str(loc.country), region: str(loc.region), timezone: str(loc.timezone) }
@@ -323,6 +332,47 @@ function normalizeTools(raw: unknown, env: WebhookUrlEnv, param: string): { tool
 
 function str(v: unknown): string | null {
   return typeof v === "string" ? v : null;
+}
+
+/** At most this many `web_search.allowed_domains`, as the Responses API's web search filters take. */
+export const MAX_SEARCH_DOMAINS = 100;
+
+/**
+ * `web_search.allowed_domains`, as OpenAI's web search reads them: a domain without the `http://` or `https://` prefix
+ * (a prefix and one trailing `/` are accepted and removed), covering its subdomains. `null` or `[]`: unrestricted.
+ * Paths, ports, wildcards and IP addresses are refused (`domainEntryProblem`). Returned as stored: lowercased, unique.
+ */
+function normalizeSearchDomains(raw: unknown, param: string): string[] | null {
+  if (raw === undefined || raw === null) return null;
+  if (!Array.isArray(raw)) throw invalid("`allowed_domains` must be an array of domains.", param);
+  if (raw.length === 0) return null;
+  if (raw.length > MAX_SEARCH_DOMAINS) throw invalid(`\`allowed_domains\` holds at most ${MAX_SEARCH_DOMAINS} domains.`, param);
+  const out: string[] = [];
+  raw.forEach((d, i) => {
+    const bare = typeof d === "string" ? d.trim().replace(/^https?:\/\//i, "") : d;
+    const problem = domainEntryProblem(bare, false);
+    if (problem) throw invalid(`\`allowed_domains[${i}]\`: ${problem}.`, param);
+    const host = canonicalDomain(bare as string);
+    if (!out.includes(host)) out.push(host);
+  });
+  return out;
+}
+
+/**
+ * The camelRun `webTools` of an agent's `web_search` tool. Its `allowed_domains` limit the search results and the pages
+ * the agent opens (camelRun's `web_fetch` is the tool's open_page), and `location` localizes the search.
+ */
+export function webToolsFor(t: Json): WebToolsPolicy | null {
+  const domains = Array.isArray(t.allowed_domains) && t.allowed_domains.length > 0 ? [...(t.allowed_domains as string[])].sort() : null;
+  const loc = isObj(t.location) ? t.location : null;
+  const userLocation = loc
+    ? pickUserLocation({ ...loc, ...(typeof loc.country === "string" ? { country: loc.country.toUpperCase() } : {}) })
+    : undefined;
+  if (!domains && !userLocation) return null;
+  return {
+    search: { ...(domains ? { allowedDomains: domains } : {}), ...(userLocation ? { userLocation } : {}) },
+    ...(domains ? { fetch: { allowedDomains: domains } } : {}),
+  };
 }
 
 export function redactHeaders(headers: Record<string, string>): Record<string, string> {
@@ -599,6 +649,7 @@ export interface CamelAgentBody extends Json {
   mcpServers: McpServerSpec[];
   builtins: string[];
   network?: NetworkPolicy;
+  webTools?: WebToolsPolicy | null;
   sandbox?: SandboxEnvironment & { instanceType?: VmSize };
 }
 
@@ -628,6 +679,7 @@ export function camelAgentBody(cfg: AgentConfigShape, secrets: McpSecrets, envir
   }
   const tools: Json[] = [];
   const mcpServers: McpServerSpec[] = [];
+  let webTools: WebToolsPolicy | null = null;
   for (const t of cfg.tools) {
     if (t.type === "function") {
       tools.push({
@@ -649,6 +701,7 @@ export function camelAgentBody(cfg: AgentConfigShape, secrets: McpSecrets, envir
     } else if (t.type === "web_search" && t.mode !== "disabled") {
       builtins.add("web_search");
       builtins.add("web_fetch");
+      webTools = webToolsFor(t);
     } else if (t.type === "tool_search") {
       builtins.add("tool_search");
     } else if (t.type === "programmatic_tool_calling" && t.enabled !== false) {
@@ -670,6 +723,8 @@ export function camelAgentBody(cfg: AgentConfigShape, secrets: McpSecrets, envir
     builtins: [...builtins],
     ...(effort ? { thinkingLevel: THINKING[effort] ?? "medium" } : {}),
     ...(network ? { network } : {}),
+    // Always sent: null clears lists an earlier agent update set.
+    webTools,
   };
 }
 

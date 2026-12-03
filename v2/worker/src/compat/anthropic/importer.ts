@@ -24,7 +24,7 @@ import { readResponseBytesBounded, withDeadline } from "../../lib/egress.ts";
 import { fetchWithoutRedirects } from "../../lib/no-redirect.ts";
 import { CompatError, invalid } from "./errors.ts";
 import { DOCS, fileNextStep, ReportBuilder, type ImportReport, type ReportItem, type ToolDifference } from "./import-report.ts";
-import { normalizeMcpServers, normalizeSkills, normalizeTools, sessionAgentSnapshot, TOOLSET_TYPE, UNSUPPORTED_TOOL_OPTIONS, type Json } from "./mapping.ts";
+import { normalizeMcpServers, normalizeSkills, normalizeTools, sessionAgentSnapshot, normalizeWebToolOptions, TOOLSET_TYPE, WEB_TOOL_OPTIONS, type Json } from "./mapping.ts";
 import { importMultiagent } from "./multiagent.ts";
 import { outcomePrompt } from "./outcomes.ts";
 import { normalizeSandboxEnvironment } from "../../lib/sandbox-env.ts";
@@ -196,9 +196,9 @@ function sanitizeAgent(agent: Json, assertUrl?: (url: string) => void): { agent:
 }
 
 /**
- * Settings camelRun refuses on a new agent, made safe on an imported one instead of dropping its whole toolset: a tool
- * with a restriction camelRun cannot enforce (web domain lists, user_location, max_content_tokens) is imported
- * disabled, and `permission_policy: auto` becomes `always_ask`. Each change is reported.
+ * Settings camelRun refuses on a new agent, made safe on an imported one instead of dropping its whole toolset: a web
+ * tool whose options do not validate (domain lists, user_location, max_content_tokens) is imported disabled without
+ * them, and `permission_policy: auto` becomes `always_ask`. Each change is reported.
  */
 function failSafeTools(raw: Json[], drops: Drop[]): Json[] {
   const safePolicy = (cfg: Json | undefined, where: string): Json | undefined => {
@@ -213,13 +213,19 @@ function failSafeTools(raw: Json[], drops: Drop[]): Json[] {
         if (!c || typeof c !== "object") return c;
         const name = String(c.name);
         let out: Json = safePolicy(c, name)!;
-        const unsupported = (UNSUPPORTED_TOOL_OPTIONS[name as keyof typeof UNSUPPORTED_TOOL_OPTIONS] ?? []).filter((k) => out[k] !== undefined && out[k] !== null);
-        if (unsupported.length > 0) {
-          out = Object.fromEntries(Object.entries(out).filter(([k]) => !unsupported.includes(k)));
-          if (out.enabled !== false) {
-            drops.push({ kind: "toolset", detail: `${name} imported disabled: its ${unsupported.join(", ")} cannot be enforced by camelRun yet` });
+        const options = WEB_TOOL_OPTIONS[name as keyof typeof WEB_TOOL_OPTIONS] ?? [];
+        if (options.length > 0) {
+          try {
+            normalizeWebToolOptions(name, out, name);
+          } catch (err) {
+            // A list or location that does not validate is not applied loosely: the tool comes in disabled without it.
+            const set = options.filter((k) => out[k] !== undefined && out[k] !== null);
+            out = Object.fromEntries(Object.entries(out).filter(([k]) => !set.includes(k)));
+            if (out.enabled !== false) {
+              drops.push({ kind: "toolset", detail: `${name} imported disabled: its ${set.join(", ")} did not validate (${err instanceof Error ? err.message : String(err)})` });
+            }
+            out.enabled = false;
           }
-          out.enabled = false;
         }
         return out;
       });

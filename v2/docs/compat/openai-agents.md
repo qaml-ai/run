@@ -30,7 +30,7 @@ with a function tool through the Python SDK. Code: `v2/worker/src/compat/openai/
 | Item | Built from the camelRun agent's history. Ids are `item_<turn>_<n>`, where n is the item's position in its turn |
 | `function` tool | A custom tool with `client: true`. The call parks on a pending input until `agent.session.input.tool_result` arrives (see below) |
 | `mcp` tool (http) | An `mcpServers` entry. `authorization` becomes `Authorization: Bearer …` |
-| `web_search` | The `web_search` and `web_fetch` builtins |
+| `web_search` | The `web_search` and `web_fetch` builtins. `allowed_domains` (up to 100; a `http://`/`https://` prefix and a trailing `/` are removed; each domain covers its subdomains, as OpenAI's web search filters do; paths, ports, wildcards and IPs are a 400; `[]` or `null` is unrestricted) limit the search results and every page `web_fetch` opens, redirect hops included (`url_not_allowed`). `location` localizes the search by `country` on the exa, brave and parallel providers; `city`, `region` and `timezone` are not used by any camelRun provider, and each search result's `userLocation` names the fields that were not. `context_size` and `mode: cached` are stored and not applied |
 | `tool_search` | The `tool_search` builtin |
 | `programmatic_tool_calling` | The `codemode` builtin |
 | `multi_agent.enabled` | The `delegate` builtin. Its children are the session's subagents (see Subagents and traces) |
@@ -94,8 +94,8 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 
 ### Rejected with a 400 (code `unsupported_parameter`)
 
-- **Tools:** `computer_use`, the `automations` tool, stdio MCP servers, MCP
-  `connection_origin: environment`, and `web_search.allowed_domains`.
+- **Tools:** `computer_use`, the `automations` tool, stdio MCP servers, and MCP
+  `connection_origin: environment`.
 - **Environment fields:** `self_hosted`, `plugins`, `skills`, `capability_directories`, `desktop` and
   `environment_template_id`. `files` on a stored environment (`POST /agents/environments`) and `files` alongside
   `environment_id`. `packages.system` outside Debian's name grammar (see Environments below).

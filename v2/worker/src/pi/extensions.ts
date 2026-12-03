@@ -92,6 +92,7 @@ import { correctDefaultModelSnapshot } from "../tenant-rpc.ts";
 import type { ToolApproval } from "../tool-identity.ts";
 import { ApiError } from "../types.ts";
 import { assertAgentPolicyStored, assertAgentPolicySupported } from "../lib/agent-policy.ts";
+import { combineWebTools } from "../lib/web-tool-policy.ts";
 import { ChildRunSettled } from "./park-signals.ts";
 import type {
   AgentConfig,
@@ -2259,6 +2260,7 @@ async function upsertChildAgent(
     builtins: BuiltinSuite[];
     builtinTools?: string[];
     network?: AgentConfig["network"];
+    webTools?: AgentConfig["webTools"];
     workspace?: AgentConfig["workspace"];
     instanceType?: AgentConfig["instanceType"];
     skills?: string[];
@@ -2286,6 +2288,8 @@ async function upsertChildAgent(
   // child on older code is refused (503 sandbox_policy_unconfirmed) and never started.
   const policy = {
     network: opts.network ?? null,
+    // Its own web tool lists bound by its parent's (combineWebTools); null clears a stale one.
+    webTools: opts.webTools ?? null,
     workspace: hasWorkspacePolicy(opts.workspace) ? opts.workspace! : null,
     // Its VMs start at the parent's instance type (null clears a stale one), confirmed as the policy above.
     instanceType: opts.instanceType ?? null,
@@ -2547,6 +2551,12 @@ export function createCamelRunDelegateExtension(
           ? defCfg.builtinTools ? { builtinTools: defCfg.builtinTools.filter((t) => !DELEGATE_TOOLS.has(t)) } : {}
           : config.builtinTools ? { builtinTools: config.builtinTools.filter((t) => !DELEGATE_TOOLS.has(t)) } : {}),
         ...((config.network ?? defCfg?.network) ? { network: (config.network ?? defCfg?.network)! } : {}),
+        // The child's web_search and web_fetch lists are its definition's, bound by the parent's: allowlists intersect,
+        // blocklists add up (as in Claude Managed Agents multiagent sessions).
+        ...(() => {
+          const webTools = combineWebTools(config.webTools, defCfg?.webTools ?? undefined);
+          return webTools ? { webTools } : {};
+        })(),
         ...(hasWorkspacePolicy(config.workspace) ? { workspace: config.workspace } : hasWorkspacePolicy(defCfg?.workspace ?? undefined) ? { workspace: defCfg!.workspace! } : {}),
         ...(config.instanceType ? { instanceType: config.instanceType } : {}),
         skills: defCfg?.skills ?? config.skills,

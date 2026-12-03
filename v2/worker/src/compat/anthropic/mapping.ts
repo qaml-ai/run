@@ -8,6 +8,7 @@ import { REDACTED, redactUrl } from "../../lib/redact.ts";
 import { approvalListMatches } from "../../lib/approval.ts";
 export { REDACTED, redactUrl };
 import { invalid, notSupported } from "./errors.ts";
+import { canonicalDomain, domainEntryProblem, pickUserLocation, userLocationProblem } from "../../lib/web-tool-policy.ts";
 import { modelRetiredError, modelRetirement } from "../../model-catalog-data.ts";
 import { placeSessionUpdates } from "./session-updated.ts";
 import { assertDelegateAllowed, DELEGATE_TOOL_NAMES, delegateHandleId, type DelegateRoster } from "../../lib/delegate-roster.ts";
@@ -77,14 +78,75 @@ const TOOLSET_MAP: Record<ToolsetTool, { suite: BuiltinSuite; camelName: string;
   web_search: { suite: "web_search", camelName: "web_search" },
 };
 
-/**
- * Per-tool options camelRun cannot honour yet. Each is refused with a 400 rather than accepted and ignored: an
- * ignored domain list would let the tool reach hosts the caller meant to exclude.
- */
-export const UNSUPPORTED_TOOL_OPTIONS: Partial<Record<ToolsetTool, readonly string[]>> = {
+/** The per-tool options of the web tools (platform.claude.com/docs/en/managed-agents/tools-web-restrictions). */
+export const WEB_TOOL_OPTIONS: Partial<Record<ToolsetTool, readonly string[]>> = {
   web_search: ["allowed_domains", "blocked_domains", "user_location"],
   web_fetch: ["allowed_domains", "blocked_domains", "max_content_tokens"],
 };
+/** At most this many domains per list, as in Managed Agents. */
+export const MAX_TOOL_DOMAINS = 64;
+
+/**
+ * Validates a web tool entry's options as Managed Agents does and returns them as stored (only the ones set). Each list
+ * holds 1 to 64 domains, no duplicates, one list per entry; a domain is a plain host name (`web_search` entries may
+ * carry a path), checked by `domainEntryProblem`. `user_location` is `{ type: "approximate", city?, region?, country?,
+ * timezone? }`; `max_content_tokens` a positive integer.
+ */
+export function normalizeWebToolOptions(name: string, c: Json, at: string): Json {
+  const out: Json = {};
+  const present = (k: string) => c[k] !== undefined && c[k] !== null;
+  if (present("allowed_domains") && present("blocked_domains")) {
+    throw invalid(`${at}: ${name}: Only one of allowed_domains or blocked_domains may be set.`);
+  }
+  for (const k of ["allowed_domains", "blocked_domains"] as const) {
+    if (!present(k)) continue;
+    const v = c[k];
+    if (!Array.isArray(v)) throw invalid(`${at}: ${name}.${k}: expected an array of domains or null`);
+    if (v.length === 0) throw invalid(`${at}: ${name}.${k}: Empty list of domains is ambiguous. Provide at least one domain or null.`);
+    if (v.length > MAX_TOOL_DOMAINS) throw invalid(`${at}: ${name}.${k}: at most ${MAX_TOOL_DOMAINS} domains`);
+    const seen = new Set<string>();
+    v.forEach((d, j) => {
+      const problem = domainEntryProblem(d, name === "web_search");
+      if (problem) throw invalid(`${at}: ${name}.${k}.${j}: ${problem}`);
+      const key = canonicalDomain(d as string);
+      if (seen.has(key)) throw invalid(`${at}: ${name}.${k}.${j}: duplicate domain '${d as string}'`);
+      seen.add(key);
+    });
+    out[k] = [...v];
+  }
+  if (name === "web_search" && present("user_location")) {
+    const loc = c.user_location;
+    if (!isObj(loc) || loc.type !== "approximate") throw invalid(`${at}: web_search.user_location.type: only "approximate" is supported`);
+    for (const k of Object.keys(loc)) {
+      if (!["type", "city", "region", "country", "timezone"].includes(k)) throw invalid(`${at}: web_search.user_location.${k}: unknown field`);
+    }
+    const problem = userLocationProblem(loc);
+    if (problem) throw invalid(`${at}: web_search.user_location.${problem}`);
+    out.user_location = {
+      type: "approximate",
+      ...Object.fromEntries((["city", "region", "country", "timezone"] as const).filter((k) => loc[k] !== undefined).map((k) => [k, loc[k]])),
+    };
+  }
+  if (name === "web_fetch" && present("max_content_tokens")) {
+    const m = c.max_content_tokens;
+    if (typeof m !== "number" || !Number.isInteger(m) || m < 1) throw invalid(`${at}: web_fetch.max_content_tokens: must be a positive integer`);
+    out.max_content_tokens = m;
+  }
+  return out;
+}
+
+/** A stored web tool entry's options → camelRun's `webTools` side for that tool (undefined: none set). */
+function webToolRules(c: Json): Json | undefined {
+  const out: Json = {};
+  if (Array.isArray(c.allowed_domains)) out.allowedDomains = [...new Set((c.allowed_domains as string[]).map(canonicalDomain))].sort();
+  if (Array.isArray(c.blocked_domains)) out.blockedDomains = [...new Set((c.blocked_domains as string[]).map(canonicalDomain))].sort();
+  if (isObj(c.user_location)) {
+    const loc = pickUserLocation(c.user_location);
+    if (loc) out.userLocation = loc;
+  }
+  if (typeof c.max_content_tokens === "number") out.maxContentTokens = c.max_content_tokens;
+  return Object.keys(out).length ? out : undefined;
+}
 const CAMEL_TO_TOOLSET: Record<string, string> = Object.fromEntries(
   Object.entries(TOOLSET_MAP).map(([ma, { camelName }]) => [camelName, ma]),
 );
@@ -144,11 +206,7 @@ export function normalizeTools(raw: unknown, mcpServerNames: Set<string>): Json[
           permission_policy: policy(c.permission_policy, defaultConfig.permission_policy),
           type: name,
         };
-        for (const k of UNSUPPORTED_TOOL_OPTIONS[name] ?? []) {
-          if (c[k] !== undefined && c[k] !== null) {
-            throw invalid(`tools[${i}].configs: ${name}.${k} is not supported by camelRun yet; remove it (or use networking.allowed_hosts on the environment)`);
-          }
-        }
+        if (WEB_TOOL_OPTIONS[name]) Object.assign(cfg, normalizeWebToolOptions(name, c, `tools[${i}].configs`));
         return cfg;
       });
       out.push({ configs, default_config: defaultConfig, type: TOOLSET_TYPE });
@@ -382,6 +440,7 @@ export function camelConfigFor(agent: Json, opts: { model: ModelRoute; skills?: 
   const builtins = new Set<BuiltinSuite>();
   const builtinTools = new Set<string>();
   const approvalRequired: string[] = [];
+  const webTools: Record<string, Json> = {};
   const tools: CustomToolSpec[] = [];
   const mcpServers: McpServerSpec[] = [];
   const toolsets = (agent.tools as Json[]) ?? [];
@@ -391,8 +450,11 @@ export function camelConfigFor(agent: Json, opts: { model: ModelRoute; skills?: 
       for (const c of t.configs as Json[]) {
         if (!c.enabled) continue;
         const m = TOOLSET_MAP[c.name as ToolsetTool];
-        for (const k of UNSUPPORTED_TOOL_OPTIONS[c.name as ToolsetTool] ?? []) {
-          if (c[k] !== undefined && c[k] !== null) throw invalid(`${c.name as string}.${k} is not supported by camelRun yet; remove it from the agent`);
+        // Stored entries were validated when written; checked again so nothing malformed reaches the agent's object.
+        if (WEB_TOOL_OPTIONS[c.name as ToolsetTool]) {
+          normalizeWebToolOptions(c.name as string, c, "tools");
+          const rules = webToolRules(c);
+          if (rules) webTools[c.name === "web_search" ? "search" : "fetch"] = rules;
         }
         if ((c.permission_policy as { type?: string }).type === "auto") {
           throw invalid("permission_policy 'auto' is not supported by camelRun; use 'always_allow' or 'always_ask'");
@@ -478,6 +540,8 @@ export function camelConfigFor(agent: Json, opts: { model: ModelRoute; skills?: 
     mcpServers,
     skills: opts.skills ?? ((agent.skills as Json[]) ?? []).map((s) => s.skill_id as string),
     queue: { mode: "each", windowMs: 0 },
+    // Always sent (null clears lists an earlier tools update set): the session's lists are exactly its toolset's.
+    webTools: Object.keys(webTools).length ? (webTools as AgentUpsertInput["webTools"]) : null,
   };
   const level = effort ?? anthropicDefaultEffort(String(model.id));
   if (level !== undefined) {

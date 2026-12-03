@@ -11,6 +11,7 @@ import {
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../lib/webhook-url.ts";
 import { openToolHeaders, type ToolHeaderSealEnv } from "../lib/tool-header-seal.ts";
 import { assertUrlHostAllowed, type NetworkPolicy } from "../lib/network-policy.ts";
+import { CHARS_PER_TOKEN, domainRefusal, urlNotAllowed, type WebToolsPolicy } from "../lib/web-tool-policy.ts";
 import { assertWorkspaceWritable } from "../lib/workspace-access.ts";
 import { ApiError, type AgentConfig, type CustomToolSpec, type Env } from "../types.ts";
 
@@ -58,21 +59,27 @@ async function readResponseTextPrefix(res: Response, maxBytes: number): Promise<
 
 export async function executeWebFetch(
   args: { url: string; maxChars?: number },
-  opts?: { signal?: AbortSignal; fetcher?: Fetcher; network?: NetworkPolicy },
+  opts?: { signal?: AbortSignal; fetcher?: Fetcher; network?: NetworkPolicy; webTools?: WebToolsPolicy["fetch"] },
 ): Promise<{ url: string; status: number; contentType: string; body: string }> {
-  const maxChars =
+  const requested =
     typeof args.maxChars === "number" && Number.isFinite(args.maxChars) && args.maxChars > 0
       ? Math.min(Math.floor(args.maxChars), 512_000)
       : 16_000;
+  // `maxContentTokens` caps what a call returns, whatever the model asks for (by characters: CHARS_PER_TOKEN each).
+  const cap = opts?.webTools?.maxContentTokens;
+  const maxChars = cap !== undefined ? Math.min(requested, cap * CHARS_PER_TOKEN) : requested;
   const maxBytes = Math.min(maxChars * 4, EGRESS_DEADLINES.webFetchMaxBytes);
   const fetcher: Fetcher = opts?.fetcher ?? fetch;
   const signal = withDeadline(EGRESS_DEADLINES.webFetchMs, opts?.signal);
   const network = opts?.network;
-  // Every hop is checked, so a redirect cannot leave the agent's allowed hosts.
-  const validate = network
+  const rules = opts?.webTools;
+  // Every hop is checked, so a redirect cannot leave the agent's allowed hosts or the tool's domain lists.
+  const validate = network || rules
     ? (raw: string) => {
         const url = assertSafeBrowserUrl(raw);
-        assertUrlHostAllowed(url, network);
+        if (network) assertUrlHostAllowed(url, network);
+        const refused = domainRefusal(rules, url);
+        if (refused) throw urlNotAllowed(refused);
         return url;
       }
     : assertSafeBrowserUrl;

@@ -109,6 +109,8 @@ export interface SearchOutcome {
   fallbackFrom?: SearchFailure[];
   /** What a stand-in for Cloudflare Web Search (the self-host AiShim) says answered, when it says. */
   answeredBy?: string;
+  /** With a `user_location`: the fields the provider used and the ones it did not. */
+  userLocation?: { applied: string[]; notApplied: string[]; note?: string };
 }
 
 /** Which provider a search goes to, and which (if any) it may fall back to, in order. */
@@ -265,7 +267,34 @@ interface ProviderRequest {
   init: RequestInit;
 }
 
-function request(endpoint: string, id: DirectSearchProviderId, query: string, count: number, cred: SearchCredential): ProviderRequest {
+/**
+ * Per-search options a provider may take natively: domains to include or exclude (`host` or `host/path` entries, a
+ * host covering its subdomains) and a country (two-letter ISO code). Results are still checked against the lists after
+ * every provider (`SearchRestrict.keep`), so a provider that reads an entry more loosely never widens what is returned.
+ */
+export interface SearchRestrict {
+  include?: string[];
+  exclude?: string[];
+  /** The result filter the lists define; a result it refuses is left out. */
+  keep?: (url: string) => boolean;
+  /** The caller's approximate location (`user_location`). Only `country` is sent: see LOCATION_FIELDS. */
+  location?: { city?: string; region?: string; country?: string; timezone?: string };
+}
+
+/** Which providers take domain lists natively (the others are asked for SEARCH_LIMITS.maxCount and filtered). */
+const NATIVE_DOMAINS: ReadonlySet<SearchProviderId> = new Set(["exa", "parallel"]);
+/** The `user_location` fields each provider takes. City, region and time zone: none of them. */
+export const LOCATION_FIELDS: Record<SearchProviderId, readonly string[]> = {
+  "cloudflare-ceramic": [],
+  "cloudflare-exa": [],
+  "cloudflare-linkup": [],
+  exa: ["country"],
+  brave: ["country"],
+  parallel: ["country"],
+};
+
+function request(endpoint: string, id: DirectSearchProviderId, query: string, count: number, cred: SearchCredential, restrict?: SearchRestrict): ProviderRequest {
+  const country = restrict?.location?.country;
   // A record that authenticates with its own headers sends no key header at all.
   const keyHeader = (name: string): Record<string, string> => (cred.apiKey ? { [name]: cred.apiKey } : {});
   const extra = cred.headers ?? {};
@@ -279,12 +308,24 @@ function request(endpoint: string, id: DirectSearchProviderId, query: string, co
     url.searchParams.set("q", query);
     url.searchParams.set("count", String(count));
     url.searchParams.set("text_decorations", "false");
+    if (country) url.searchParams.set("country", country);
     return { url: url.toString(), init: { method: "GET", headers: { accept: "application/json", ...keyHeader("x-subscription-token"), ...extra } } };
   }
   if (id === "exa") {
     return {
       url: endpoint,
-      init: json({ query, type: "auto", numResults: count, contents: { highlights: { maxCharacters: SEARCH_LIMITS.content } } }, keyHeader("x-api-key")),
+      init: json(
+        {
+          query,
+          type: "auto",
+          numResults: count,
+          contents: { highlights: { maxCharacters: SEARCH_LIMITS.content } },
+          ...(restrict?.include?.length ? { includeDomains: restrict.include } : {}),
+          ...(restrict?.exclude?.length ? { excludeDomains: restrict.exclude } : {}),
+          ...(country ? { userLocation: country } : {}),
+        },
+        keyHeader("x-api-key"),
+      ),
     };
   }
   return {
@@ -295,7 +336,15 @@ function request(endpoint: string, id: DirectSearchProviderId, query: string, co
         search_queries: [query],
         mode: "fast",
         max_chars_total: count * SEARCH_LIMITS.content,
-        advanced_settings: { max_results: count, excerpt_settings: { max_chars_per_result: SEARCH_LIMITS.content } },
+        advanced_settings: {
+          max_results: count,
+          excerpt_settings: { max_chars_per_result: SEARCH_LIMITS.content },
+          // Parallel caps include and exclude together at 200 entries; past that the results are only filtered here.
+          ...((restrict?.include?.length || restrict?.exclude?.length) && (restrict.include?.length ?? 0) + (restrict.exclude?.length ?? 0) <= 200
+            ? { source_policy: { ...(restrict.include?.length ? { include_domains: restrict.include } : {}), ...(restrict.exclude?.length ? { exclude_domains: restrict.exclude } : {}) } }
+            : {}),
+          ...(country ? { location: country.toLowerCase() } : {}),
+        },
       },
       keyHeader("x-api-key"),
     ),
@@ -461,6 +510,7 @@ async function attemptDirect(
   fetcher: Fetcher,
   signal: AbortSignal | undefined,
   timeoutMs: number,
+  restrict?: SearchRestrict,
 ): Promise<AttemptResult> {
   let cred: SearchCredential;
   try {
@@ -470,7 +520,7 @@ async function attemptDirect(
     throw err;
   }
   const endpoint = cred.source === "tenant" && cred.baseUrl ? tenantEndpoint(env, id, cred.baseUrl) : searchEndpoint(env, id);
-  const req = request(endpoint, id, query, count, cred);
+  const req = request(endpoint, id, query, count, cred, restrict);
   const secrets = [cred.apiKey, ...Object.values(cred.headers ?? {})];
   let res: Response;
   try {
@@ -485,6 +535,19 @@ async function attemptDirect(
 }
 
 /**
+ * What of `user_location` the answering provider used. Never left out silently: the outcome lists the fields it did
+ * not use (docs/compat: only `country` is sent, and only to exa, brave and parallel).
+ */
+function locationApplied(id: SearchProviderId, loc: SearchRestrict["location"]): SearchOutcome["userLocation"] | undefined {
+  if (!loc) return undefined;
+  const given = (["city", "region", "country", "timezone"] as const).filter((k) => loc[k] !== undefined);
+  if (given.length === 0) return undefined;
+  const applied = given.filter((k) => LOCATION_FIELDS[id].includes(k));
+  const notApplied = given.filter((k) => !applied.includes(k));
+  return { applied, notApplied, ...(notApplied.length ? { note: `${id} does not localize by ${notApplied.join(", ")}; those fields were not used` } : {}) };
+}
+
+/**
  * Runs one search on `plan.provider`, then on each of `plan.fallback` in order while they fail. Throws `WebSearchError`
  * when the query is empty or no listed provider answered; rethrows an abort.
  */
@@ -492,7 +555,15 @@ export async function webSearch(
   env: SearchEnv,
   args: { query?: unknown; limit?: unknown },
   plan: SearchPlan,
-  opts: { credentials?: SearchCredentialResolver; admitPlatform?: (priceUsd: number) => Promise<void>; fetcher?: Fetcher; signal?: AbortSignal; timeoutMs?: number } = {},
+  opts: {
+    credentials?: SearchCredentialResolver;
+    admitPlatform?: (priceUsd: number) => Promise<void>;
+    fetcher?: Fetcher;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+    /** Domain lists and location (`AgentConfig.webTools.search`). */
+    restrict?: SearchRestrict;
+  } = {},
 ): Promise<SearchOutcome> {
   const query = typeof args.query === "string" ? args.query.trim().slice(0, SEARCH_LIMITS.query) : "";
   if (!query) throw new WebSearchError("invalid_request", "web_search needs a non-empty query");
@@ -513,15 +584,21 @@ export async function webSearch(
     if (opts.signal?.aborted) throw opts.signal.reason ?? new Error("aborted");
     try {
       if (!isDirectSearchProvider(id) && SEARCH_PRICE_USD[id] > 0) await opts.admitPlatform?.(SEARCH_PRICE_USD[id]);
+      const restrict = opts.restrict;
+      // A provider that cannot take the domain lists is asked for the most results, so filtering still leaves some.
+      const ask = restrict?.keep && !NATIVE_DOMAINS.has(id) ? SEARCH_LIMITS.maxCount : count;
       const got = isDirectSearchProvider(id)
-        ? await attemptDirect(env, id, query, count, credentials, fetcher, opts.signal, timeoutMs)
-        : await attemptCloudflare(env, id, query, count, opts.signal, timeoutMs);
+        ? await attemptDirect(env, id, query, ask, credentials, fetcher, opts.signal, timeoutMs, restrict)
+        : await attemptCloudflare(env, id, query, ask, opts.signal, timeoutMs);
+      const kept = restrict?.keep ? got.hits.filter((h) => restrict.keep!(h.url)) : got.hits;
+      const location = locationApplied(id, restrict?.location);
       return {
         query,
         provider: id,
         billing: got.billing,
         priceUsd: got.billing === "tenant" ? 0 : SEARCH_PRICE_USD[id],
-        results: withinBudget(got.hits.slice(0, count)),
+        results: withinBudget(kept.slice(0, count)),
+        ...(location ? { userLocation: location } : {}),
         ...(failures.length ? { fallbackFrom: failures } : {}),
         ...(got.answeredBy ? { answeredBy: got.answeredBy } : {}),
       };

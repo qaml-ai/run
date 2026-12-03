@@ -221,11 +221,27 @@ enabled: bash can write any file (`echo > file`, `sed -i`, `git checkout`). The 
 boundary is the sandbox itself, its network (Networking below) and its storage, not the list of tools. To keep an
 agent from changing files, leave `bash` disabled as well.
 
-Per-tool options camelRun cannot honour yet are refused with `400 invalid_request_error` rather than accepted and
-ignored: `web_search.allowed_domains`, `web_search.blocked_domains`, `web_search.user_location`,
-`web_fetch.allowed_domains`, `web_fetch.blocked_domains`, `web_fetch.max_content_tokens`, and
-`permission_policy: auto` (on toolset and MCP tools). An agent stored before this check that carries one of them
-refuses new sessions with the same error. Restrict hosts with the environment's `networking.allowed_hosts`.
+`permission_policy: auto` (on toolset and MCP tools) is refused with `400 invalid_request_error` rather than accepted
+and ignored. An agent stored before this check that carries it refuses new sessions with the same error.
+
+**Web tool options.** The `web_search` and `web_fetch` entries take Anthropic's per-tool options
+(platform.claude.com/docs/en/managed-agents/tools-web-restrictions), validated and enforced as there:
+
+| Option | camelRun |
+| --- | --- |
+| `allowed_domains`, `blocked_domains` | One list per entry, 1 to 64 domains, no duplicates, no empty list (`null` or omit for none). A domain covers that host and every subdomain, case-insensitively (`example.com` covers `docs.example.com`; `www.` is a subdomain like any other). Refused as at Anthropic, naming the list and position (`allowed_domains.0: IP addresses are not supported; ...`): schemes, ports, wildcards, IP addresses in any form, single labels, registry suffixes, non-ASCII, credentials, whitespace, labels starting or ending with `-`, `localhost` and `.local`/`.internal`/`.localdomain`/`.invalid` hosts. A `web_search` entry may carry a path (`example.com/blog`, matching `/blog` and below); a `web_fetch` entry may not. |
+| `web_fetch` | Every URL, each redirect hop included, must pass the lists before it is requested; one that does not is an error result (`is_error: true`) whose text starts with `url_not_allowed`. |
+| `web_search` | Results the lists exclude are left out. Exa and Parallel get the lists natively; the other providers are asked for 10 results, then filtered. |
+| `user_location` | `{ type: "approximate", city?, region?, country?, timezone? }`; `country` a two-letter uppercase code, `timezone` an IANA name. **Limitation:** camelRun's search providers localize by country only: `country` is sent to exa, brave and parallel; `city`, `region` and `timezone` are not sent to any provider, and Cloudflare Web Search (the default) takes none of them. Nothing is dropped silently: each `web_search` result carries `userLocation: { applied, notApplied, note }`. Anthropic also refuses a country its search provider does not support; camelRun checks the format only, and a provider that refuses the country fails the search with its error. |
+| `max_content_tokens` | A positive integer. Each fetch returns at most `max_content_tokens × 4` characters (an approximation by characters; Anthropic's cap is approximate too). |
+
+Under `limited` networking the environment's `allowed_hosts` also applies to both tools, and creating a session (or
+updating its tools) fails with a 400 when an enabled web tool's `allowed_domains` entry is not within `allowed_hosts`
+(`docs.example.com` is within `["docs.example.com"]` or `["*.example.com"]`, not `["example.com"]`). In a multiagent
+session a rostered agent's lists are bound by the session agent's: allowlists intersect (with nothing in common every
+call fails with `url_not_allowed` "no domain is permitted"), blocklists add up, and `user_location` and
+`max_content_tokens` are the thread's own, else the session agent's. Not checked: whether Anthropic's crawler may
+access an `allowed_domains` entry.
 
 ### Events and their ids
 
@@ -1017,8 +1033,8 @@ echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRu
 - **Vaults hold MCP credentials only.** `environment_variable` credentials (no secret-substituting egress proxy) are
   refused with a 400. A rotated or archived credential reaches a session at its next event, not inside a turn already
   running (an OAuth refresh on a 401 is used at once). No `vault_credential.refresh_failed` webhook.
-- **Per-tool web options.** `allowed_domains`, `blocked_domains`, `user_location` and `max_content_tokens` on the web
-  tools, and `permission_policy: auto`, are refused (Tool selection above).
+- **`user_location` localizes by country only**, and only on the exa, brave and parallel search providers (Tool
+  selection above); each search result says which fields were not used. `permission_policy: auto` is refused.
 - **No documents in.** Document blocks in `user.message` are rejected (images are supported). A custom tool result's
   base64 images reach the model; URL images and documents in a tool result reach it as JSON text.
 - **Output files.** Files the agent writes under `/mnt/session/outputs/` are listed and downloadable (see The session

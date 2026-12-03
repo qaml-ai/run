@@ -314,12 +314,12 @@ describe("Claude Managed Agents import report", () => {
     const t = report.tools.filter((d) => d.subject === `${AGENT.id}@1`);
     const has = (kind: string, status: string, re: RegExp) =>
       assert.ok(t.some((d) => d.kind === kind && d.status === status && re.test(d.detail)), `${kind}/${status} ${re}: ${JSON.stringify(t)}`);
-    has("toolset", "honoured", /bash, read, write enabled/);
+    has("toolset", "honoured", /bash, read, write, web_search enabled/);
     // Each tool's enabled flag is honoured exactly: no "disabled at Anthropic but available" difference.
     assert.ok(!t.some((d) => d.kind === "toolset" && d.status === "changed"), JSON.stringify(t));
     has("permission", "honoured", /always_ask honoured for write/);
-    // A restriction camelRun cannot enforce disables the tool rather than dropping the restriction.
-    has("toolset", "dropped", /web_search imported disabled: its allowed_domains cannot be enforced/);
+    // A valid domain list is imported and enforced: the tool is not disabled.
+    assert.ok(!t.some((d) => d.status === "dropped" && /web_search/.test(d.detail)), JSON.stringify(t));
     // The always_ask default still covers every tool but the always_allow exception, as at Anthropic.
     has("permission", "honoured", /MCP server crm: always_ask on every tool except search \(always_allow\)/);
     assert.ok(!t.some((d) => d.kind === "permission" && d.status === "changed"), JSON.stringify(t));

@@ -22,6 +22,7 @@ import { invalid, OpenAICompatError } from "./errors.ts";
 import { normalizeEnvironmentNetwork, type Json } from "./mapping.ts";
 import { createAgentDoc, createSessionDoc, v2, type Ctx } from "./routes.ts";
 import { MAX_FILE_BYTES, putFile, USABLE_PURPOSES } from "./files.ts";
+import { domainEntryProblem } from "../../lib/web-tool-policy.ts";
 
 const OPENAI_API = "https://api.openai.com/v1";
 const PAGE_LIMIT = 100;
@@ -157,8 +158,9 @@ function importableConfig(src: Json, what: string, warnings: string[], reentry: 
       warnings.push(`${what}: dropped the ${type} tool (not supported by camelRun)`);
       continue;
     }
-    if (type === "web_search" && Array.isArray(t.allowed_domains) && t.allowed_domains.length > 0) {
-      warnings.push(`${what}: dropped the web_search tool (allowed_domains cannot be enforced)`);
+    if (type === "web_search" && Array.isArray(t.allowed_domains) && t.allowed_domains.some((d) => typeof d !== "string" || domainEntryProblem(String(d).trim().replace(/^https?:\/\//i, ""), false))) {
+      // A list camelRun cannot read as domains is not applied loosely: the tool is left out.
+      warnings.push(`${what}: dropped the web_search tool (its allowed_domains has an entry that is not a plain domain)`);
       continue;
     }
     if (type === "mcp") {
