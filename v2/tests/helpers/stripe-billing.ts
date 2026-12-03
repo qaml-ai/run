@@ -46,6 +46,10 @@ export async function startStripeBilling(t: TestContext, outboundService: (req: 
     const headers = { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" };
     return {
       tenantId, headers,
+      failNext: async (operation: "credit" | "reversal" | "receipt") => {
+        const response = await worker.fetch(`${origin}/_test/fail-${operation}?tenant=${tenantId}`, { method: "POST" });
+        assert.equal(response.status, 204);
+      },
       checkout: (body: Record<string, unknown>, extra: Record<string, string> = {}) => worker.fetch(`${origin}/v2/billing/checkout`, {
         method: "POST", headers: { ...headers, ...extra }, body: JSON.stringify(body),
       }),

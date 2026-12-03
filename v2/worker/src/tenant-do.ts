@@ -2828,6 +2828,14 @@ export class TenantDO extends DurableObject<Env> {
     });
   }
 
+  async getStripeDisputeDebit(id: string): Promise<number | null> {
+    // The ledger holds the actual debit after proportional rounding and the cap on overlapping reversals.
+    const [row] = this.ctx.storage.sql.exec<{ debit: number }>(
+      `SELECT -amount_usd AS debit FROM stripe_credit_reversals JOIN credit_ledger USING (ref_id)
+       WHERE ref_id = ? AND kind = 'refund'`, `stripe:dispute:${id}`).toArray();
+    return row?.debit ?? null;
+  }
+
   async reverseStripeCredit(input: { paymentIntent: string; refId: string; creditMicros: number; totalCents: number; amountCents: number }): Promise<{ balanceUsd: number }> {
     this.requireProfile();
     // MONEY: receipt, cumulative proportional debit and balance commit together. Out-of-order refunds retry.
@@ -2841,7 +2849,11 @@ export class TenantDO extends DurableObject<Env> {
         if (existing.payment_intent !== input.paymentIntent || existing.amount_cents !== input.amountCents) throw new ApiError(502, "stripe_credit_conflict", "Stripe reversal differs from its receipt");
         return;
       }
-      const before = sql.exec<{ cents: number }>(`SELECT COALESCE(SUM(amount_cents), 0) AS cents FROM stripe_credit_reversals WHERE payment_intent = ?1`, input.paymentIntent).one().cents;
+      // Reinstated funds are available to a later refund. Keep the dispute receipt for duplicate deliveries.
+      const before = sql.exec<{ cents: number }>(`SELECT COALESCE(SUM(amount_cents), 0) AS cents FROM stripe_credit_reversals r
+        WHERE payment_intent = ?1 AND NOT EXISTS (SELECT 1 FROM credit_ledger
+          WHERE r.ref_id LIKE 'stripe:dispute:%' AND ref_id = replace(r.ref_id, 'stripe:dispute:', 'stripe:restore:'))`,
+        input.paymentIntent).one().cents;
       const proportional = (cents: number) => Number((BigInt(input.creditMicros) * BigInt(Math.min(cents, input.totalCents)) + BigInt(Math.floor(input.totalCents / 2))) / BigInt(input.totalCents));
       const debitMicros = proportional(before + input.amountCents) - proportional(before);
       sql.exec(`INSERT INTO stripe_credit_reversals (ref_id, payment_intent, amount_cents) VALUES (?1, ?2, ?3)`, input.refId, input.paymentIntent, input.amountCents);

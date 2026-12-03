@@ -44,34 +44,43 @@ async function stripe<T>(path: string, body?: URLSearchParams, signal?: AbortSig
   return await response.json() as T;
 }
 
-async function waitForEvent(intent: PaymentIntent, type: string, matches: (object: StripeEvent["data"]["object"]) => boolean, timeoutMs = 60_000) {
+async function pollEvents(intent: PaymentIntent, type: string, matches: (object: StripeEvent["data"]["object"]) => boolean,
+  timeoutMs: number, optional = false): Promise<StripeEvent[]> {
   const signal = AbortSignal.timeout(timeoutMs);
+  let searched = false;
   try {
     for (;;) {
       const query = new URLSearchParams({ type, "created[gte]": String(intent.created), limit: "100" });
+      const events: StripeEvent[] = [];
       for (;;) {
         const page = await stripe<{ data: StripeEvent[]; has_more: boolean }>(`events?${query}`, undefined, signal);
-        const event = page.data.find(item => item.type === type && matches(item.data.object));
-        if (event) {
+        for (const event of page.data.filter(item => item.type === type && matches(item.data.object))) {
           assert.equal(event.livemode, false);
-          return event;
+          events.push(event);
         }
         if (!page.has_more) break;
         const last = page.data.at(-1);
         assert.ok(last && last.id !== query.get("starting_after"), "Stripe event cursor did not advance");
         query.set("starting_after", last.id);
       }
+      if (events.length) return events;
+      searched = true;
       await delay(2_000, undefined, { signal });
     }
   } catch (error) {
+    if (signal.aborted && optional && searched) return [];
     if (signal.aborted) throw new Error(`Timed out after ${timeoutMs / 1000}s waiting for ${type} for ${intent.id}`);
     throw error;
   }
 }
 
-type Reversal = (intent: PaymentIntent) => Promise<{ event: StripeEvent; refId: string }>;
+async function waitForEvent(intent: PaymentIntent, type: string, matches: (object: StripeEvent["data"]["object"]) => boolean, timeoutMs = 60_000) {
+  return (await pollEvents(intent, type, matches, timeoutMs))[0];
+}
 
-function scenario(name: string, paymentMethod: string, reverse?: Reversal) {
+type Settlement = (intent: PaymentIntent) => Promise<{ events: StripeEvent[]; refId?: string }>;
+
+function scenario(name: string, paymentMethod: string, settle?: Settlement, refundFirst = false) {
   test(name, { skip }, async t => {
     try {
       // Only this process holds the real key. The Worker's refund and dispute lookups use the same Stripe API.
@@ -94,23 +103,33 @@ function scenario(name: string, paymentMethod: string, reverse?: Reversal) {
       assert.equal(intent.status, "succeeded");
       const topup = { refId: `stripe:${intent.id}`, kind: "topup", amountUsd: creditUsd };
 
-      async function deliverTwice(event: StripeEvent, reversalRef?: string) {
+      async function deliverAndCheck(event: StripeEvent, reversalRef?: string) {
         const raw = JSON.stringify(event);
-        const expected = reversalRef ? [{ refId: reversalRef, kind: "refund", amountUsd: -creditUsd }, topup] : [topup];
-        for (let delivery = 1; delivery <= 2; delivery++) {
-          const response = await fixture.deliver(raw);
-          assert.equal(response.status, 200, await response.text());
-          const { balanceUsd, recent } = await account.billing();
-          assert.equal(balanceUsd, reversalRef ? 0 : creditUsd);
-          assert.deepEqual(recent.map(({ refId, kind, amountUsd }) => ({ refId, kind, amountUsd })), expected);
-        }
+        const expected = reversalRef ? [topup, { refId: reversalRef, kind: "refund", amountUsd: -creditUsd }] : [topup];
+        const response = await fixture.deliver(raw);
+        assert.equal(response.status, 200, await response.text());
+        const { balanceUsd, recent } = await account.billing();
+        assert.equal(balanceUsd, reversalRef ? 0 : creditUsd);
+        const rows = recent.map(({ refId, kind, amountUsd }) => ({ refId, kind, amountUsd }));
+        assert.deepEqual(rows.sort((a, b) => a.refId.localeCompare(b.refId)), expected.sort((a, b) => a.refId.localeCompare(b.refId)));
       }
 
       const paid = await waitForEvent(intent, "payment_intent.succeeded", object => object.id === intent.id);
-      await deliverTwice(paid);
-      if (reverse) {
-        const { event, refId } = await reverse(intent);
-        await deliverTwice(event, refId);
+      if (!refundFirst) {
+        await deliverAndCheck(paid);
+        await deliverAndCheck(paid);
+      }
+      if (settle) {
+        const { events, refId } = await settle(intent);
+        if (refundFirst) {
+          const early = await fixture.deliver(JSON.stringify(events[0]));
+          assert.equal(early.status, 503);
+          await deliverAndCheck(paid, refId);
+        }
+        for (const event of events) {
+          await deliverAndCheck(event, refId);
+          await deliverAndCheck(event, refId);
+        }
       }
       console.log(`PASS ${name}`);
     } catch (error) {
@@ -122,22 +141,30 @@ function scenario(name: string, paymentMethod: string, reverse?: Reversal) {
 
 scenario("PAID", "pm_card_visa");
 
-scenario("REFUND", "pm_card_visa", async intent => {
+const refund: Settlement = async intent => {
   const refund = await stripe<{ id: string; charge: string; amount: number }>("refunds", new URLSearchParams({ payment_intent: intent.id }));
   assert.equal(refund.charge, intent.latest_charge);
   assert.equal(refund.amount, totalCents);
   const event = await waitForEvent(intent, "charge.refunded", object => object.id === refund.charge && object.payment_intent === intent.id);
-  return { event, refId: `stripe:refund:${refund.id}` };
-});
+  return { events: [event], refId: `stripe:refund:${refund.id}` };
+};
 
-scenario("DISPUTE", "pm_card_createDispute", async intent => {
+scenario("REFUND", "pm_card_visa", refund);
+scenario("REFUND_FIRST", "pm_card_visa", refund, true);
+
+const dispute = (outcome: "lost" | "won"): Settlement => async intent => {
   const opened = await waitForEvent(intent, "charge.dispute.created", object => object.payment_intent === intent.id, 300_000);
   const disputeId = opened.data.object.id;
   await stripe(`disputes/${encodeURIComponent(disputeId)}`, new URLSearchParams({
-    "evidence[uncategorized_text]": "losing_evidence", submit: "true",
+    "evidence[uncategorized_text]": outcome === "won" ? "winning_evidence" : "losing_evidence", submit: "true",
   }));
-  const event = await waitForEvent(intent, "charge.dispute.closed",
-    object => object.id === disputeId && object.payment_intent === intent.id, 300_000);
-  assert.equal(event.data.object.status, "lost");
-  return { event, refId: `stripe:dispute:${disputeId}` };
-});
+  const matches = (object: StripeEvent["data"]["object"]) => object.id === disputeId && object.payment_intent === intent.id;
+  const event = await waitForEvent(intent, "charge.dispute.closed", matches, 300_000);
+  assert.equal(event.data.object.status, outcome);
+  if (outcome === "lost") return { events: [event], refId: `stripe:dispute:${disputeId}` };
+  const reinstated = await pollEvents(intent, "charge.dispute.funds_reinstated", matches, 60_000, true);
+  return { events: [opened, event, ...reinstated] };
+};
+
+scenario("DISPUTE", "pm_card_createDispute", dispute("lost"));
+scenario("DISPUTE_WON", "pm_card_createDispute", dispute("won"));

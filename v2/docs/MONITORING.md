@@ -302,6 +302,16 @@ GROUP BY tenant, code, surface ORDER BY n DESC LIMIT 100
 The alerts need `OPS_ABUSE_ALERT_TENANT_ID` (above) like every other ops alert; without it they are only the
 `ops_alert` log lines.
 
+Stripe writes one `stripe_reversal_unmatched` point each time a refund or dispute webhook returns 503
+because its purchase credit is missing. Repeated deliveries share the same Stripe event ID.
+
+```sql
+SELECT timestamp, blob7 AS event_type, blob4 AS event_id, blob3 AS payment_intent, blob8 AS reversal_ref
+FROM camelrun_runs_prod
+WHERE timestamp >= NOW() - INTERVAL '1' DAY AND blob1 = 'stripe_reversal_unmatched'
+ORDER BY timestamp DESC LIMIT 100
+```
+
 ## Run reports (V2-L14)
 
 Each agent reports its runs' status changes to its tenant's `TenantDO` (`reportRunStates`), so `GET /v2/agents` can

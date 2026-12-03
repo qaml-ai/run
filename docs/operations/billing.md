@@ -42,6 +42,7 @@ Subscribe to these snapshot events:
 - `charge.refunded`
 - `refund.updated`
 - `charge.dispute.closed`
+- `charge.dispute.funds_reinstated`
 
 The webhook checks the HMAC-SHA256 signature against the raw request body using
 Web Crypto, with a five-minute timestamp tolerance. Unknown events and payments
@@ -50,9 +51,13 @@ per PaymentIntent with ledger reference `stripe:<payment_intent id>` and kind
 `topup`; Checkout and PaymentIntent notifications cannot credit it twice.
 Refunds and lost disputes remove the refunded share of the purchased credit,
 once per refund or dispute ID. A partial refund removes the same proportion of
-credit as the refunded share of the original charge, including its fee. Failed
-storage or Stripe API work returns 5xx for retry; a successful return means the
-ledger work completed.
+credit as the refunded share of the original charge, including its fee.
+The paid webhook checks Stripe for earlier reversals. If that lookup fails, it
+logs `stripe_reversal_lookup_failed` and grants the full purchase credit. The
+refund and dispute webhooks can still apply the debit. A failed credit-time debit
+returns 503 so Stripe retries. If Stripe truncates the expanded refund list,
+`charge.refunded` reads the remaining refunds. Reinstated funds and won disputes
+restore the recorded debit once under `stripe:restore:<dispute id>`.
 
 Ops revenue counts positive `topup` rows with `stripe:` references as purchases.
 Signup grants, migrated balances and administrative additions do not count as
