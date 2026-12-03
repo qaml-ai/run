@@ -312,6 +312,16 @@ export interface V1MigrationNotice {
 }
 
 export const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
+/** The API key the console's sign-in mints for its own calls: runs made with it are console runs, not API runs. */
+export const CONSOLE_SESSION_KEY_NAME = "console-session";
+const FIRST_API_RUN_KEY = "first_api_run";
+
+/** An account's first run started with its own API key or an agent token (`TenantDO.getFirstApiRun`). */
+export interface FirstApiRun {
+  at: number;
+  credential: "api_key" | "agent_token";
+  runId: string;
+}
 
 export interface OpsRegisteredTenant {
   tenantId: string;
@@ -1282,7 +1292,7 @@ export class TenantDO extends DurableObject<Env> {
         input.keyPrefix,
         input.keyHash,
         now,
-        input.consoleSession ? "console-session" : "default",
+        input.consoleSession ? CONSOLE_SESSION_KEY_NAME : "default",
       );
       if (initialCredits !== 0) {
         this.ctx.storage.sql.exec(
@@ -2435,7 +2445,7 @@ export class TenantDO extends DurableObject<Env> {
         const keys = await tenant.listApiKeys();
         const active = saved && keys.some(key => key.id === saved.id);
         for (const key of keys) {
-          if (key.name === "console-session" && key.id !== saved?.id) await tenant.deleteApiKey(key.id);
+          if (key.name === CONSOLE_SESSION_KEY_NAME && key.id !== saved?.id) await tenant.deleteApiKey(key.id);
         }
         if (saved && active) return saved.sealed;
       }
@@ -2444,7 +2454,7 @@ export class TenantDO extends DurableObject<Env> {
       // Save first. After interruption, membership in api_keys decides whether this key was issued.
       this.ctx.storage.kv.put("console_session_key", { id: key.id, sealed });
       if (profile) {
-        await tenant.createApiKey({ id: key.id, name: "console-session", prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
+        await tenant.createApiKey({ id: key.id, name: CONSOLE_SESSION_KEY_NAME, prefix: key.prefix, keyHash: key.keyHash, scopes: ["*"] });
       } else {
         await tenant.initTenant({
           tenantId, name, tier: "pro", initialCreditsUsd: 0, ...credits, starterCreditModel: STARTER_CREDIT_MODEL,
@@ -4361,12 +4371,13 @@ export class TenantDO extends DurableObject<Env> {
 
     // The HTTP boundary verifies the admin secret before making this RPC.
     let allowAgentToken = true;
+    let callerAuth: AuthContext | null = null;
     if (params.credKind !== "admin") {
       const verified = this.verifyApiKeySync(profile, params.tokenHash ?? "");
       if (!verified) {
         throw new ApiError(401, "unauthorized", "Invalid API key");
       }
-      const callerAuth: AuthContext = {
+      callerAuth = {
         kind: "tenant",
         tenantId: verified.tenantId,
         keyId: verified.keyId,
@@ -4504,6 +4515,7 @@ export class TenantDO extends DurableObject<Env> {
       if (params.preacquireRunId) {
         this.acquireSlotSync(profile, params.preacquireRunId, agentId);
         slotAcquired = true;
+        if (callerAuth) this.noteFirstApiRunSync(callerAuth, params.preacquireRunId);
         const lookup = getProviderLookupCandidates(this.env, concrete, keyScope);
         if (!lookup.isMock) {
           sealedProviderRow = this.findSealedProviderRow(lookup.candidates, keyScope);
@@ -4678,6 +4690,7 @@ export class TenantDO extends DurableObject<Env> {
       this.acquireSlotSync(profile, params.preacquireRunId, agentId);
       slotAcquired = true;
     }
+    if (params.operation === "run" && params.preacquireRunId) this.noteFirstApiRunSync(auth, params.preacquireRunId);
 
     const wantProvider = params.includeProviderCredentials ?? Boolean(params.preacquireRunId);
     const concrete = concreteModelId(model, { DEFAULT_MODEL: params.defaultModel });
@@ -7500,6 +7513,57 @@ export class TenantDO extends DurableObject<Env> {
     this.claimFundingAlertSync("customer_attention", now, 0);
     this.claimFundingAlertSync(evidenceKey, now, Infinity);
     return true;
+  }
+
+  /**
+   * Records this account's first run started with its own credential: an API key other than the console's session key
+   * (`console-session`), or an agent token. Once ever; the new-customer alert (`new-customer-alerts.ts`) reads it.
+   * Never throws: a run must not fail over a telemetry mark.
+   */
+  private noteFirstApiRunSync(auth: AuthContext, runId: string): void {
+    try {
+      if (auth.kind !== "tenant" && auth.kind !== "agent") return;
+      if (this.ctx.storage.kv.get(FIRST_API_RUN_KEY)) return;
+      if (auth.kind === "tenant") {
+        const name = this.ctx.storage.sql
+          .exec<{ name: string }>(`SELECT name FROM api_keys WHERE id = ?1 LIMIT 1`, auth.keyId ?? "")
+          .toArray()[0]?.name;
+        if (name === undefined || name === CONSOLE_SESSION_KEY_NAME) return;
+      }
+      const mark: FirstApiRun = { at: Date.now(), credential: auth.kind === "tenant" ? "api_key" : "agent_token", runId };
+      this.ctx.storage.kv.put(FIRST_API_RUN_KEY, mark);
+    } catch (error) {
+      console.error(JSON.stringify({ event: "first_api_run_mark_failed", error: error instanceof Error ? error.message : String(error) }));
+    }
+  }
+
+  /** The account's first run with its own API key or agent token, or null (none yet, or before this was recorded). */
+  async getFirstApiRun(): Promise<FirstApiRun | null> {
+    return this.ctx.storage.kv.get<FirstApiRun>(FIRST_API_RUN_KEY) ?? null;
+  }
+
+  /**
+   * The new-customer alerts' dedupe (`new-customer-alerts.ts`): which of this account's once-ever events are due, each
+   * claimed as it is returned so it is never reported twice. `signup` asks for the signup event (the caller decides
+   * whether the signup is recent enough to report); the first API-key run is due once it was recorded. `dryRun`
+   * answers what is due without claiming it (the alert destination is missing, so nothing will be sent).
+   */
+  async claimNewCustomerAlerts(input: { signup: boolean; now?: number; dryRun?: boolean }): Promise<{ signup: boolean; firstApiRun: FirstApiRun | null }> {
+    this.ensureSql();
+    const profile = this.neverInitialized() ? null : this.readProfileOrNull();
+    // Internal billing is an operator account: never a new customer.
+    if (!profile || profile.billingMode === "internal") return { signup: false, firstApiRun: null };
+    const now = input.now ?? Date.now();
+    const claimedEver = (key: string) => {
+      const seen = this.ctx.storage.kv.get<number>(key);
+      if (seen) return false;
+      if (!input.dryRun) this.ctx.storage.kv.put(key, now);
+      return true;
+    };
+    const signup = input.signup && claimedEver("new_customer_alert:signup");
+    const mark = this.ctx.storage.kv.get<FirstApiRun>(FIRST_API_RUN_KEY) ?? null;
+    const firstApiRun = mark && claimedEver("new_customer_alert:first_api_run") ? mark : null;
+    return { signup, firstApiRun };
   }
 
   /** The monitor's check: warnings for an operator tenant, each sent once (per month or day, by its key). */

@@ -631,6 +631,9 @@ export type AdminAttentionReason =
   | "first_runs_failed"
   | "consecutive_failures"
   | "abandoned_after_error"
+  | "no_successful_run"
+  | "high_failure_rate"
+  | "activity_dropping"
   | "failed_runs"
   | "tool_failures"
   | "no_second_session"
@@ -652,8 +655,12 @@ export interface AdminCustomerHealth {
     cancelled: number;
     /** Not finished yet: queued, running or waiting for input. */
     open: number;
-    /** completed / (completed + failed + cancelled); null with no finished run. */
+    /** completed / (completed + failed + cancelled); null with no finished run. The success rate. */
     completion_rate: number | null;
+    /** failed / finished; null with no finished run. */
+    failure_rate: number | null;
+    /** cancelled / finished; null with no finished run. */
+    cancelled_rate: number | null;
   };
   failed_by_code: { code: string; runs: number }[];
   tools: { name: string; calls: number; failed: number }[];
@@ -666,10 +673,20 @@ export interface AdminCustomerHealth {
   /** The account's first finished runs (oldest first): status and error code only. */
   first_runs: { status: string; error_code: string | null; at: string }[];
   active_days: number;
+  /** Runs in the last 7 UTC days (today included) and the 7 before; null when the window is under 14 days. */
+  activity: { last_7_days: number; previous_7_days: number } | null;
   spend: number;
+  /** Runs, failed runs and spend (USD micros) per model in the window, most runs first. */
+  models: { model: string; runs: number; failed: number; spend: number }[];
+  /** The account's first run with its own API key (not the console's session key) or an agent token; null if none recorded. */
+  first_api_run: { at: string; credential: "api_key" | "agent_token" } | null;
   /** Workspace VM boots in the window (Analytics Engine `vm_boot`); null when analytics is not readable. */
   sandbox_boot: { boots: number; reused: number; p50_ms: number | null; p95_ms: number | null } | null;
-  agents: { listed: number; with_runs: number; truncated: boolean };
+  /**
+   * Agents created (listed, at most 200), those with any run, those read for this report, and those of the read ones
+   * with a completed run ever.
+   */
+  agents: { listed: number; with_runs: number; read: number; ever_succeeded: number; truncated: boolean };
   attention: { score: number; reasons: AdminAttentionReason[] };
 }
 
