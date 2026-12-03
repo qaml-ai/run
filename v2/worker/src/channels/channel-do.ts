@@ -32,7 +32,7 @@ import { cardToMarkdown, splitMarkdown } from "./render.ts";
 import { ChannelRuntimeConfig, type ChannelOrigin, type ChannelRunEvent } from "./types.ts";
 
 export { getChannelStub } from "./stub.ts";
-import { framePrompt, pairingCodeIn } from "./channel-do-pure.ts";
+import { configChanges, framePrompt, pairingCodeIn } from "./channel-do-pure.ts";
 
 /**
  * ChannelDO: one per channel (named by the channel id), hibernating between messages.
@@ -52,10 +52,13 @@ import { framePrompt, pairingCodeIn } from "./channel-do-pure.ts";
 
 const DEDUPE_MS = 7 * 86_400_000;
 const EVENT_LOG_MS = 14 * 86_400_000;
+const NAME_CACHE_MS = 86_400_000;
+const NAME_LOOKUP_TIMEOUT_MS = 2_000;
 // The daily alarm stays armed while any row subject to cleanup remains (V2-L20).
 const RETENTION = [
   ["events", "", "at", EVENT_LOG_MS],
   ["dedupe", "", "at", DEDUPE_MS],
+  ["names", "", "at", NAME_CACHE_MS],
   ["inbox", "state != 'pending'", "created_at", 86_400_000],
   ["outbox", "state != 'pending'", "created_at", EVENT_LOG_MS],
   ["turns", "status = 'done'", "started_at", 86_400_000],
@@ -72,6 +75,24 @@ const MAX_FILES_PER_MESSAGE = 10;
 
 type Row = Record<string, SqlStorageValue>;
 
+/** What the event log keeps about an inbound event's sender and place: ids, one display name, never more. */
+interface Who {
+  sender?: { id: string; name?: string };
+  place?: string;
+  thread?: string;
+}
+
+export interface ChannelLogEvent extends Who {
+  id: number;
+  at: number;
+  type: string;
+  eventId: string | null;
+  conversation: string | null;
+  outcome: string;
+  detail: string | null;
+  changed?: string[];
+}
+
 const NullableText = Schema.NullOr(Schema.String);
 const StringMap = Schema.Record(Schema.String, Schema.String);
 const StringList = Schema.mutable(Schema.Array(Schema.String));
@@ -87,6 +108,13 @@ const ThreadRow = Schema.Struct({
   agent_key: NullableText, agent_id: NullableText, updated_at: Schema.Number,
 });
 type ThreadRow = typeof ThreadRow.Type;
+const ColumnRow = Schema.Struct({ name: Schema.String });
+const NameRow = Schema.Struct({ name: NullableText });
+const EventRow = Schema.Struct({
+  id: Schema.Number, at: Schema.Number, type: Schema.String, eventId: NullableText,
+  conversation: NullableText, outcome: Schema.String, detail: NullableText,
+  sender_id: NullableText, sender_name: NullableText, place: NullableText, thread: NullableText, changes: NullableText,
+});
 const KvRow = Schema.Struct({ v: Schema.String });
 const AlarmRow = Schema.Struct({ t: Schema.NullOr(Schema.Number) });
 const CountRow = Schema.Struct({ n: Schema.Number });
@@ -119,6 +147,14 @@ function runStorage<A>(effect: Effect.Effect<A, SqlStorageError | Schema.SchemaE
 }
 
 const nowMillis = () => Effect.runSync(Clock.currentTimeMillis);
+
+type NameTarget = { user: string } | { conversation: string };
+const lookupSlackName = Effect.fn("ChannelDO.lookupSlackName")((ctx: Ctx, what: NameTarget) =>
+  Effect.tryPromise({
+    try: async (signal) => getAdapter("slack").lookupName?.(ctx, what, signal),
+    catch: () => undefined,
+  }).pipe(Effect.timeout(NAME_LOOKUP_TIMEOUT_MS), Effect.orElseSucceed(() => null)),
+);
 
 interface OutboxPartJson {
   op: "send" | "edit" | "stream_end";
@@ -191,7 +227,15 @@ export class ChannelDO extends DurableObject<Env> {
           conversation TEXT, outcome TEXT NOT NULL, detail TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_events_at ON events(at);
+        CREATE TABLE IF NOT EXISTS names (key TEXT PRIMARY KEY, name TEXT, at INTEGER NOT NULL);
+        CREATE INDEX IF NOT EXISTS idx_names_at ON names(at);
       `));
+      const eventColumns = runStorage(this.#db.queryDecoded(ColumnRow, "PRAGMA table_info(events)"));
+      for (const column of ["sender_id", "sender_name", "place", "thread", "changes"]) {
+        if (!eventColumns.some(({ name }) => name === column)) {
+          runStorage(this.#db.exec(`ALTER TABLE events ADD COLUMN ${column} TEXT`));
+        }
+      }
       this.sqlReady = true;
     }
   }
@@ -219,11 +263,19 @@ export class ChannelDO extends DurableObject<Env> {
     this.#exec("INSERT INTO kv (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v", key, value);
   }
 
-  /** The event log: ids and outcomes, never bodies. `detail` is a short machine-readable reason. */
-  private log(type: string, outcome: string, fields: { eventId?: string; conversation?: string; detail?: string } = {}): void {
+  private kvDelete(key: string): void {
+    this.#exec("DELETE FROM kv WHERE k = ?1", key);
+  }
+
+  /** The event log: never bodies. `detail` is a short machine-readable reason. */
+  private log(type: string, outcome: string, fields: { eventId?: string; conversation?: string; detail?: string; who?: Who; changes?: string[] } = {}): void {
+    const { who, changes } = fields;
     this.#exec(
-      "INSERT INTO events (at, type, event_id, conversation, outcome, detail) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+      `INSERT INTO events (at, type, event_id, conversation, outcome, detail, sender_id, sender_name, place, thread, changes)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
       nowMillis(), type, fields.eventId ?? null, fields.conversation ?? null, outcome, fields.detail?.slice(0, 300) ?? null,
+      who?.sender?.id.slice(0, 254) ?? null, who?.sender?.name?.slice(0, 200) ?? null,
+      who?.place?.slice(0, 200) ?? null, who?.thread?.slice(0, 100) ?? null, changes ? JSON.stringify(changes) : null,
     );
     if (!this.retentionArmed) {
       this.retentionArmed = true;
@@ -249,7 +301,9 @@ export class ChannelDO extends DurableObject<Env> {
     this.kvSet("config", JSON.stringify(cfg));
     this.cfg = cfg;
     this.secretsCache = null;
-    this.log("config", "updated", { detail: `status=${cfg.status}` });
+    const changes = previous ? configChanges(previous, cfg) : undefined;
+    if (previous && previous.access.owner !== cfg.access.owner) this.kvDelete("ownerName");
+    this.log("config", "updated", { detail: `status=${cfg.status}`, changes });
     const outbox = this.nextOutboxAt(cfg);
     if (outbox !== null) {
       const alarm = await this.ctx.storage.getAlarm();
@@ -331,6 +385,71 @@ export class ChannelDO extends DurableObject<Env> {
 
   // ---- Ingest: verify, record, acknowledge ----
 
+  private assertNotDisabled(cfg: ChannelRuntimeConfig): void {
+    if (cfg.status === "disabled") {
+      this.log("inbound", "rejected", { detail: `disabled:${cfg.statusReason ?? ""}` });
+      throw new ApiError(410, "channel_disabled", `This channel is disabled${cfg.statusReason ? `: ${cfg.statusReason}` : ""}`);
+    }
+  }
+
+  private freshName(key: string): { name: string | null } | undefined {
+    return this.#query(NameRow,
+      "SELECT name FROM names WHERE key = ?1 AND at > ?2", key, nowMillis() - NAME_CACHE_MS,
+    )[0];
+  }
+
+  private whoNow(cfg: ChannelRuntimeConfig, event: InboundEvent): Who {
+    const who: Who = {};
+    if (event.kind === "uninstall" || typeof event.sender?.id !== "string") return who;
+    who.sender = { id: event.sender.id };
+    if (typeof event.thread?.id === "string") who.thread = event.thread.id;
+    if (cfg.adapter === "telegram") {
+      who.sender.name = event.sender.handle ?? event.sender.name;
+      if (event.conversation.type !== "dm") who.place = event.conversation.title;
+    } else if (cfg.adapter === "email") {
+      who.sender.name = event.sender.name;
+    } else if (cfg.adapter === "slack") {
+      try {
+        who.sender.name = this.freshName(`u:${event.sender.id}`)?.name ?? undefined;
+        if (event.conversation.type !== "dm") who.place = this.freshName(`c:${event.conversation.id}`)?.name ?? undefined;
+      } catch { /* Cache reads are best effort. */ }
+    }
+    return who;
+  }
+
+  private async cachedName(ctx: Ctx, what: NameTarget): Promise<string | null> {
+    const key = "user" in what ? `u:${what.user}` : `c:${what.conversation}`;
+    const cached = this.freshName(key);
+    if (cached) return cached.name;
+    const answer = await Effect.runPromise(lookupSlackName(ctx, what));
+    const name = answer?.trim().slice(0, 200) || null;
+    // A failed lookup is cached for the same day as a name.
+    this.#exec(
+      "INSERT INTO names (key, name, at) VALUES (?1, ?2, ?3) ON CONFLICT(key) DO UPDATE SET name = excluded.name, at = excluded.at",
+      key, name, nowMillis(),
+    );
+    return name;
+  }
+
+  private async whoFor(cfg: ChannelRuntimeConfig, event: InboundEvent): Promise<Who> {
+    let who: Who = {};
+    try {
+      who = this.whoNow(cfg, event);
+      if (cfg.adapter !== "slack" || !who.sender || event.sender.isBot) return who;
+      // Chatter in a thread the bot isn't in is dropped: no lookup, so no names of people who never wrote to it.
+      if (event.kind === "message" && !event.mentionsBot && !this.readThread(this.targetKey(this.targetFor(event)))?.agent_id) return who;
+      const ctx = await this.ctxFor(cfg);
+      const group = event.conversation.type !== "dm";
+      const [name, place] = await Promise.all([
+        who.sender.name ?? this.cachedName(ctx, { user: event.sender.id }).catch(() => null),
+        who.place ?? (group ? this.cachedName(ctx, { conversation: event.conversation.id }).catch(() => null) : null),
+      ]);
+      if (name) who.sender.name = name;
+      if (place) who.place = place;
+    } catch { /* Name lookup must never prevent a turn. */ }
+    return who;
+  }
+
   /**
    * One inbound request for an adapter channel. Verified before anything parses it, recorded durably, then
    * acknowledged; the turn runs after the acknowledgement, from the inbox.
@@ -354,10 +473,7 @@ export class ChannelDO extends DurableObject<Env> {
       this.log("inbound", "rejected", { detail: "pending_credentials" });
       throw toApiError(new ConflictError({ code: "channel_pending_credentials", message: "This channel is waiting for its credentials" }));
     }
-    if (cfg.status === "disabled") {
-      this.log("inbound", "rejected", { detail: `disabled:${cfg.statusReason ?? ""}` });
-      throw new ApiError(410, "channel_disabled", `This channel is disabled${cfg.statusReason ? `: ${cfg.statusReason}` : ""}`);
-    }
+    this.assertNotDisabled(cfg);
     if (!(await adapter.verify(ctx, input.request, verifySecret))) {
       this.log("inbound", "rejected", { detail: "invalid_signature" });
       throw toApiError(new UnauthorizedError({ code: "invalid_signature", message: "Channel request signature is invalid" }));
@@ -367,18 +483,19 @@ export class ChannelDO extends DurableObject<Env> {
     let recorded = 0;
     this.#transaction(() => {
       for (const event of events) {
+        const who = this.whoNow(cfg, event);
         const fresh = this.#exec(
           "INSERT INTO dedupe (event_id, at) VALUES (?1, ?2) ON CONFLICT DO NOTHING RETURNING event_id", event.id, now,
         ).length > 0;
         if (!fresh) {
-          this.log("inbound", "duplicate", { eventId: event.id });
+          this.log("inbound", "duplicate", { eventId: event.id, who });
           continue;
         }
         this.#exec(
           "INSERT INTO inbox (event_id, event_json, next_at, created_at) VALUES (?1, ?2, ?3, ?3)",
           event.id, JSON.stringify(event), now,
         );
-        this.log("inbound", "received", { eventId: event.id, conversation: event.conversation.id, detail: event.kind });
+        this.log("inbound", "received", { eventId: event.id, conversation: event.conversation.id, detail: event.kind, who });
         recorded++;
       }
     });
@@ -410,6 +527,7 @@ export class ChannelDO extends DurableObject<Env> {
     if (cfg.adapter && cfg.adapter !== "http") {
       throw toApiError(new BadRequestError({ code: "invalid_request", message: `This is a ${cfg.adapter} channel; its platform posts to it` }));
     }
+    this.assertNotDisabled(cfg);
     return processHttpInbound(this.env, cfg, {
       rawBody: input.rawBody,
       headers: new Headers(input.headers),
@@ -521,8 +639,9 @@ export class ChannelDO extends DurableObject<Env> {
       const cfg = this.cfg ?? this.readConfig();
       if (!cfg) return;
       const event = JSON.parse(row.event_json) as InboundEvent;
+      const who = await this.whoFor(cfg, event);
       try {
-        await this.processInbound(cfg, event);
+        await this.processInbound(cfg, event, who);
         this.#exec("UPDATE inbox SET state = 'done' WHERE id = ?1", row.id);
       } catch (error) {
         const attempts = row.attempts + 1;
@@ -530,11 +649,11 @@ export class ChannelDO extends DurableObject<Env> {
         const permanent = (extractApiError(error)?.status ?? 500) < 500 && code !== "rate_limited";
         if (permanent || attempts >= INBOX_MAX_ATTEMPTS) {
           this.#exec("UPDATE inbox SET state = 'failed', attempts = ?2 WHERE id = ?1", row.id, attempts);
-          this.log("turn", "failed", { eventId: row.event_id, conversation: event.conversation.id, detail: `${code}: ${(error as Error)?.message ?? ""}` });
+          this.log("turn", "failed", { eventId: row.event_id, conversation: event.conversation.id, detail: `${code}: ${(error as Error)?.message ?? ""}`, who });
           await this.notifyFailure(cfg, event, code).catch(() => {});
         } else {
           this.#exec("UPDATE inbox SET attempts = ?2, next_at = ?3 WHERE id = ?1", row.id, attempts, nowMillis() + 2_000 * 2 ** attempts);
-          this.log("turn", "retry", { eventId: row.event_id, detail: code });
+          this.log("turn", "retry", { eventId: row.event_id, detail: code, who });
           return;
         }
       }
@@ -681,45 +800,45 @@ export class ChannelDO extends DurableObject<Env> {
     return { over: false, notify: false };
   }
 
-  private async processInbound(cfg: ChannelRuntimeConfig, event: InboundEvent): Promise<void> {
+  private async processInbound(cfg: ChannelRuntimeConfig, event: InboundEvent, who: Who): Promise<void> {
     const adapter = getAdapter(cfg.adapter!);
     if (event.kind === "uninstall") {
       await this.disable(cfg, "app_uninstalled");
       return;
     }
     if (event.sender.isBot) {
-      this.log("inbound", "dropped", { eventId: event.id, detail: "bot_sender" });
+      this.log("inbound", "dropped", { eventId: event.id, detail: "bot_sender", who });
       return;
     }
     const code = pairingCodeIn(event);
-    if (code && event.kind !== "action" && await this.tryPair(cfg, adapter, event, code)) return;
+    if (code && event.kind !== "action" && await this.tryPair(cfg, adapter, event, code, who)) return;
     // In a group or channel, only an addressed message starts a turn. In a thread the bot is in, the rest (from
     // anyone in it) is context for that thread's agent: it never runs a turn, so access does not apply.
     if (event.kind === "message" && !event.mentionsBot) {
       const target = this.targetFor(event);
       const thread = this.readThread(this.targetKey(target));
       if (thread?.agent_id) {
-        const who = event.sender.name ?? event.sender.handle ?? event.sender.id;
+        const senderLabel = event.sender.name ?? event.sender.handle ?? event.sender.id;
         await getAgentStub(this.env, thread.agent_id).appendPassiveNote(
-          `[Channel message from ${who} (id ${event.sender.id}) in this thread, not addressed to you]\n${event.text}`,
+          `[Channel message from ${senderLabel} (id ${event.sender.id}) in this thread, not addressed to you]\n${event.text}`,
           { channel: cfg.id, eventId: event.id },
         );
-        this.log("inbound", "context_note", { eventId: event.id, conversation: target.conversation });
+        this.log("inbound", "context_note", { eventId: event.id, conversation: target.conversation, who });
       } else {
-        this.log("inbound", "dropped", { eventId: event.id, detail: "not_addressed" });
+        this.log("inbound", "dropped", { eventId: event.id, detail: "not_addressed", who });
       }
       return;
     }
     const access = this.accessFor(cfg, event.sender);
     if (!access.ok) {
-      this.log("inbound", "access_denied", { eventId: event.id, conversation: event.conversation.id, detail: access.reason });
+      this.log("inbound", "access_denied", { eventId: event.id, conversation: event.conversation.id, detail: access.reason, who });
       if (event.kind === "action" && adapter.ackAction) {
         await adapter.ackAction(await this.ctxFor(cfg), event, "You can't answer this.").catch(() => {});
       }
       return;
     }
     if (event.kind === "action") {
-      await this.handleAction(cfg, adapter, event);
+      await this.handleAction(cfg, adapter, event, who);
       return;
     }
     const target = this.targetFor(event);
@@ -735,18 +854,18 @@ export class ChannelDO extends DurableObject<Env> {
         const yes = /^(y|yes|approve|approved|ok|okay|allow|go|👍)\b/i.test(reply);
         const no = /^(n|no|deny|denied|reject|stop|cancel|👎)\b/i.test(reply);
         if (yes || no) {
-          await this.answerInput(cfg, pending.input_id, { approved: yes }, event, tkey);
+          await this.answerInput(cfg, pending.input_id, { approved: yes }, event, tkey, who);
           return;
         }
       } else {
-        await this.answerInput(cfg, pending.input_id, { answer: reply }, event, tkey);
+        await this.answerInput(cfg, pending.input_id, { answer: reply }, event, tkey, who);
         return;
       }
     }
 
     const limit = this.overLimit(cfg, event.sender.id);
     if (limit.over) {
-      this.log("inbound", "rate_limited", { eventId: event.id, conversation: target.conversation, detail: limit.which });
+      this.log("inbound", "rate_limited", { eventId: event.id, conversation: target.conversation, detail: limit.which, who });
       if (limit.notify) {
         this.upsertThread(tkey, target, event.meta);
         this.enqueue(tkey, null, { op: "send", part: { type: "text", markdown: limit.which === "c1d"
@@ -762,7 +881,7 @@ export class ChannelDO extends DurableObject<Env> {
     this.upsertThread(tkey, target, event.meta, { key: agentKey, id: agentId });
     const agentStub = getAgentStub(this.env, agentId);
 
-    const { files, notes } = await this.storeInboundFiles(cfg, adapter, event, agentId);
+    const { files, notes } = await this.storeInboundFiles(cfg, adapter, event, agentId, who);
     const origin: ChannelOrigin = {
       channel: { id: cfg.id, kind: cfg.adapter! },
       conversation: { id: target.conversation, type: event.conversation.type, ...(typeof target.thread === "string" ? { thread: target.thread } : {}) },
@@ -787,7 +906,7 @@ export class ChannelDO extends DurableObject<Env> {
        ON CONFLICT(run_id) DO NOTHING`,
       run.id, agentId, tkey, event.sender.id, now,
     );
-    this.log("turn", "run_started", { eventId: event.id, conversation: target.conversation, detail: `${run.id}:${run.status}` });
+    this.log("turn", "run_started", { eventId: event.id, conversation: target.conversation, detail: `${run.id}:${run.status}`, who });
     // Registered after the turn row, so whichever event arrives first finds it; a run already settled is delivered now.
     await agentStub.watchRunForChannel(run.id, { channelId: cfg.id, tenantId: cfg.tenantId });
     await this.typingNow(cfg, run.id);
@@ -799,6 +918,7 @@ export class ChannelDO extends DurableObject<Env> {
     adapter: ChannelAdapter,
     event: InboundEvent,
     agentId: string,
+    who: Who,
   ): Promise<{ files: RunFile[]; notes: string[] }> {
     const files: RunFile[] = [];
     const notes: string[] = [];
@@ -826,7 +946,7 @@ export class ChannelDO extends DurableObject<Env> {
       } catch (error) {
         // Never silent: the agent and the event log both learn the file did not arrive.
         notes.push(`An attached file (${file.name}) could not be received: ${(error as Error).message}`);
-        this.log("file_in", "failed", { eventId: event.id, detail: (error as Error).message });
+        this.log("file_in", "failed", { eventId: event.id, detail: (error as Error).message, who });
       }
     }
     if (event.files.length > MAX_FILES_PER_MESSAGE) notes.push(`Only the first ${MAX_FILES_PER_MESSAGE} attachments were received.`);
@@ -848,15 +968,15 @@ export class ChannelDO extends DurableObject<Env> {
   }
 
   /** True when the message was a pairing (done, or refused); false lets it through as an ordinary message. */
-  private async tryPair(cfg: ChannelRuntimeConfig, adapter: ChannelAdapter, event: InboundEvent, code: string): Promise<boolean> {
+  private async tryPair(cfg: ChannelRuntimeConfig, adapter: ChannelAdapter, event: InboundEvent, code: string, who: Who): Promise<boolean> {
     const stored = this.kvGet("pairing");
     const pairing = stored ? runStorage(decodePairing(stored)) : null;
     if (!pairing || pairing.code !== code || pairing.expiresAt < nowMillis()) {
-      this.log("pairing", "no_match", { eventId: event.id });
+      this.log("pairing", "no_match", { eventId: event.id, who });
       return false;
     }
     if (!event.sender.verified) {
-      this.log("pairing", "rejected", { eventId: event.id, detail: "unverified_sender" });
+      this.log("pairing", "rejected", { eventId: event.id, detail: "unverified_sender", who });
       return true;
     }
     const target = this.targetFor(event);
@@ -866,9 +986,11 @@ export class ChannelDO extends DurableObject<Env> {
     const updated: ChannelRuntimeConfig = { ...cfg, access: { ...cfg.access, owner } };
     this.cfg = updated;
     this.kvSet("config", JSON.stringify(updated));
+    if (who.sender?.name) this.kvSet("ownerName", who.sender.name);
+    else this.kvDelete("ownerName");
     // TenantDO keeps the owner so later updates (and a fresh ChannelDO) know it.
     await getTenantStub(this.env, cfg.tenantId).setChannelOwner(cfg.id, owner);
-    this.log("pairing", "paired", { eventId: event.id, conversation: target.conversation });
+    this.log("pairing", "paired", { eventId: event.id, conversation: target.conversation, who });
     this.upsertThread(tkey, target, event.meta);
     this.enqueue(tkey, null, { op: "send", part: { type: "text", markdown: `Paired. You're the owner of ${adapter.manifest.id === "email" ? "this address" : "this bot"}; your messages now reach the agent.` } });
     await this.drainOutbox();
@@ -877,11 +999,11 @@ export class ChannelDO extends DurableObject<Env> {
 
   // ---- Human input: buttons and text answers ----
 
-  private async handleAction(cfg: ChannelRuntimeConfig, adapter: ChannelAdapter, event: InboundEvent): Promise<void> {
+  private async handleAction(cfg: ChannelRuntimeConfig, adapter: ChannelAdapter, event: InboundEvent, who: Who): Promise<void> {
     const ctx = await this.ctxFor(cfg);
     const match = /^inp:([A-Za-z0-9_]+):(y|n|o\d{1,2})$/.exec(event.action?.value ?? "");
     if (!match) {
-      this.log("action", "ignored", { eventId: event.id, detail: "unknown_action" });
+      this.log("action", "ignored", { eventId: event.id, detail: "unknown_action", who });
       await adapter.ackAction?.(ctx, event).catch(() => {});
       return;
     }
@@ -890,19 +1012,19 @@ export class ChannelDO extends DurableObject<Env> {
       "SELECT asker, kind, options_json, state, target_key FROM pending_inputs WHERE input_id = ?1", inputId!,
     )[0];
     if (!row || row.state !== "pending") {
-      this.log("action", "ignored", { eventId: event.id, detail: "input_not_pending" });
+      this.log("action", "ignored", { eventId: event.id, detail: "input_not_pending", who });
       await adapter.ackAction?.(ctx, event, "This request is no longer open.").catch(() => {});
       return;
     }
     if (!this.canAnswer(cfg, row.asker, event.sender)) {
-      this.log("action", "denied", { eventId: event.id, detail: "not_asker_or_approver" });
+      this.log("action", "denied", { eventId: event.id, detail: "not_asker_or_approver", who });
       await adapter.ackAction?.(ctx, event, "Only the person who asked, or an approver, can answer this.").catch(() => {});
       return;
     }
     const options = runStorage(decodeStrings(row.options_json));
     const body = choice === "y" ? { approved: true } : choice === "n" ? { approved: false } : { answer: options[Number(choice!.slice(1))] ?? "" };
     await adapter.ackAction?.(ctx, event, "Got it.").catch(() => {});
-    await this.answerInput(cfg, inputId!, body, event, row.target_key);
+    await this.answerInput(cfg, inputId!, body, event, row.target_key, who);
   }
 
   /** Resolve the agent's pending input (the same path as POST /v2/agents/:id/inputs/:inputId). */
@@ -912,6 +1034,7 @@ export class ChannelDO extends DurableObject<Env> {
     body: { approved?: boolean; answer?: string },
     event: InboundEvent,
     tkey: string,
+    who: Who,
   ): Promise<void> {
     const row = this.#query(AnswerRow,
       "SELECT agent_id, run_id, message_ref FROM pending_inputs WHERE input_id = ?1", inputId,
@@ -924,17 +1047,17 @@ export class ChannelDO extends DurableObject<Env> {
     } catch (error) {
       const code = extractApiError(error)?.code ?? "error";
       this.#exec("UPDATE pending_inputs SET state = 'closed' WHERE input_id = ?1", inputId);
-      this.log("input", "failed", { eventId: event.id, detail: code });
+      this.log("input", "failed", { eventId: event.id, detail: code, who });
       this.enqueue(tkey, null, { op: "send", part: { type: "text", markdown: `That request could not be answered (${code}).` } });
       return;
     }
     this.#exec("UPDATE pending_inputs SET state = 'answered' WHERE input_id = ?1", inputId);
     this.#exec("UPDATE turns SET status = 'running', typing_at = 0 WHERE run_id = ?1", row.run_id);
-    this.log("input", "answered", { eventId: event.id, detail: body.approved === undefined ? "answer" : body.approved ? "approved" : "denied" });
-    const who = event.sender.name ?? event.sender.handle ?? event.sender.id;
+    this.log("input", "answered", { eventId: event.id, detail: body.approved === undefined ? "answer" : body.approved ? "approved" : "denied", who });
+    const senderLabel = event.sender.name ?? event.sender.handle ?? event.sender.id;
     const verdict = body.approved === true ? "Approved" : body.approved === false ? "Denied" : `Answered: ${body.answer}`;
     if (row.message_ref) {
-      this.enqueue(tkey, row.run_id, { op: "edit", ref: row.message_ref, part: { type: "text", markdown: `${verdict} by ${who}.` } });
+      this.enqueue(tkey, row.run_id, { op: "edit", ref: row.message_ref, part: { type: "text", markdown: `${verdict} by ${senderLabel}.` } });
     }
     await this.drainOutbox();
   }
@@ -1484,25 +1607,34 @@ export class ChannelDO extends DurableObject<Env> {
 
   // ---- Reads for the API and console ----
 
-  async listEvents(input: { limit?: number; before?: number } = {}): Promise<{ events: Row[] }> {
+  async listEvents(input: { limit?: number; before?: number } = {}): Promise<{ events: ChannelLogEvent[] }> {
     const limit = Math.min(500, Math.max(1, input.limit ?? 100));
-    const events = this.#exec(
-      "SELECT id, at, type, event_id AS eventId, conversation, outcome, detail FROM events WHERE (?1 IS NULL OR id < ?1) AND at >= ?3 ORDER BY id DESC LIMIT ?2",
+    const events = this.#query(EventRow,
+      `SELECT id, at, type, event_id AS eventId, conversation, outcome, detail, sender_id, sender_name, place, thread, changes
+       FROM events WHERE (?1 IS NULL OR id < ?1) AND at >= ?3 ORDER BY id DESC LIMIT ?2`,
       input.before ?? null, limit, nowMillis() - EVENT_LOG_MS,
-    );
-    return { events: [...events] };
+    ).map(({ sender_id, sender_name, place, thread, changes, ...row }) => ({
+      ...row,
+      ...(sender_id !== null ? { sender: { id: sender_id, ...(sender_name !== null ? { name: sender_name } : {}) } } : {}),
+      ...(place !== null ? { place } : {}),
+      ...(thread !== null ? { thread } : {}),
+      ...(changes !== null ? { changed: runStorage(decodeStrings(changes)) } : {}),
+    }));
+    return { events };
   }
 
-  async summary(): Promise<{ owner: string | null; paired: boolean; pairing: { expiresAt: number } | null; conversations: number; uncertain: number; failed: number; pending: number }> {
+  async summary(): Promise<{ owner: string | null; ownerName?: string; paired: boolean; pairing: { expiresAt: number } | null; conversations: number; uncertain: number; failed: number; pending: number }> {
     const cfg = this.cfg ?? this.readConfig();
     const pairingRaw = this.kvGet("pairing");
     const pairing = pairingRaw ? runStorage(decodePairing(pairingRaw)) : null;
+    const ownerName = cfg?.access.owner ? this.kvGet("ownerName") : null;
     const since = nowMillis() - EVENT_LOG_MS;
     const count = (state: string) => this.#query(CountRow,
       "SELECT count(*) AS n FROM outbox WHERE state = ?1 AND created_at >= ?2", state, since,
     )[0]!.n;
     return {
       owner: cfg?.access.owner ?? null,
+      ...(ownerName !== null ? { ownerName } : {}),
       paired: Boolean(cfg?.access.owner),
       pairing: pairing && pairing.expiresAt > nowMillis() ? { expiresAt: pairing.expiresAt } : null,
       conversations: this.#query(CountRow, "SELECT count(*) AS n FROM threads")[0]!.n,

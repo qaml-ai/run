@@ -1,6 +1,6 @@
 import * as Schema from "effect/Schema";
 
-type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+type DeepMutable<T> = T extends object ? { -readonly [K in keyof T]: DeepMutable<T[K]> } : T;
 const NullableText = Schema.NullOr(Schema.String);
 const StringList = Schema.mutable(Schema.Array(Schema.String));
 
@@ -13,7 +13,7 @@ const ChannelAccess = Schema.Struct({
   /** The paired owner's platform id (set by pairing, or by the API). */
   owner: Schema.optionalKey(Schema.String),
 });
-export type ChannelAccess = Mutable<typeof ChannelAccess.Type>;
+export type ChannelAccess = DeepMutable<typeof ChannelAccess.Type>;
 
 const ChannelLimits = Schema.Struct({
   /** Inbound messages one sender may send a minute (default 10). */
@@ -25,7 +25,7 @@ const ChannelLimits = Schema.Struct({
   /** Proactive `send_channel_message` sends a day (default 100). */
   proactivePerDay: Schema.Number,
 });
-export type ChannelLimits = Mutable<typeof ChannelLimits.Type>;
+export type ChannelLimits = DeepMutable<typeof ChannelLimits.Type>;
 
 export const DEFAULT_LIMITS: ChannelLimits = {
   perSenderPerMinute: 10,
@@ -91,7 +91,7 @@ export const ChannelRuntimeConfig = Schema.Struct({
    */
   agent: Schema.optionalKey(Schema.String),
 });
-export type ChannelRuntimeConfig = Mutable<typeof ChannelRuntimeConfig.Type>;
+export type ChannelRuntimeConfig = DeepMutable<typeof ChannelRuntimeConfig.Type>;
 
 /** The origin a channel turn hands the agent and its tools (`origin` on tool calls). */
 export interface ChannelOrigin {

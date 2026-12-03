@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
 import { calculateAgentTimeCostUsd, calculateVmCostUsd } from "../worker/src/pi/models.ts";
-import { startLocalCamelfsHarness } from "./helpers/local-camelfs.ts";
+import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
 
 /**
  * `sandbox.instanceType` on the native API (Cloudflare backend, local daemon): validated, stored apart from the
@@ -114,11 +114,12 @@ describe("sandbox.instanceType: native API, VM boots and per-size VM billing", (
     await waitForHealth(`${workerUrl}/healthz`);
   });
 
-  after(async () => {
-    await worker?.dispose().catch(() => {});
-    await containers?.close();
-    rmSync(tempDir, { recursive: true, force: true });
-  });
+  // Every step runs, each bounded, even when one fails or stalls (helpers/local-camelfs.ts).
+  after(() => teardownAll([
+    ["dispose the Worker", () => worker?.dispose()],
+    ["stop the camelfs daemons", () => containers?.close()],
+    ["remove the temp dir", () => tempDir && rmSync(tempDir, { recursive: true, force: true, maxRetries: 3 })],
+  ]));
 
   async function tenant(name: string) {
     const { apiKey } = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name, initialCreditsUsd: 50 });

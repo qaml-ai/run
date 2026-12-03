@@ -3,7 +3,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from camelai_run import AsyncAgentHandle, AsyncCamelRun, AsyncRunStream, CamelRunError
+from camelai_run import AsyncAgentHandle, AsyncCamelRun, AsyncRunStream, CamelRunError, WebhookDelivery
 from conftest import API_KEY, BASE_URL, FakeAPI, json_response, run_record, sse_frame, sse_response
 
 AGENT = {"id": "agt_1", "key": "support", "created": True}
@@ -12,6 +12,17 @@ AGENT = {"id": "agt_1", "key": "support", "created": True}
 async def handle(api: FakeAPI, client: AsyncCamelRun) -> AsyncAgentHandle:
     api.add("PUT", "/v2/agents/support", json_response(AGENT))
     return await client.agents.upsert("support", model="openrouter/meta/muse-ember", idle_ttl_seconds=60)
+
+
+async def test_create_only_upsert(api: FakeAPI, aclient: AsyncCamelRun) -> None:
+    api.add("PUT", "/v2/agents/support", json_response(AGENT))
+    await aclient.agents.upsert("support", instructions="first", create_only=True)
+    await aclient.agents.upsert("support", instructions="second")
+    create, update = api.calls("PUT", "/v2/agents/support")
+    assert create.headers["if-none-match"] == "*"
+    assert "if-none-match" not in update.headers
+    assert api.body(create) == {"instructions": "first"}
+    assert api.body(update) == {"instructions": "second"}
 
 
 async def test_missing_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -127,6 +138,27 @@ async def test_runs_decisions_webhooks(api: FakeAPI, aclient: AsyncCamelRun) -> 
     assert (await aclient.decisions.decide("buy now", ["ham", "spam"], model="cloudflare/clef"))["choice"] == "spam"
     assert api.body(api.requests[-1]) == {"input": "buy now", "choices": ["ham", "spam"], "model": "cloudflare/clef"}
     assert await aclient.webhooks.list() == []
+
+    url = "https://hook.test/new"
+    path = "/v2/webhooks/wh/1"
+    paused = {"id": "wh/1", "enabled": False}
+    edited = {**paused, "url": url, "events": ["run.completed"]}
+    api.add("PATCH", path, json_response(paused), json_response(edited))
+    assert await aclient.webhooks.update("wh/1", enabled=False) == paused
+    assert api.body(api.requests[-1]) == {"enabled": False}
+    assert await aclient.webhooks.update("wh/1", url=url, events=("run.completed",)) == edited
+    assert api.body(api.requests[-1]) == {"url": url, "events": ["run.completed"]}
+    assert api.requests[-1].url.raw_path == b"/v2/webhooks/wh%2F1"
+
+    delivery: WebhookDelivery = {
+        "at": 100, "eventId": "evt_test", "eventType": "webhook.test", "ok": False,
+        "status": 500, "error": "http_500", "attempt": 1, "durationMs": 2,
+    }
+    result = {"delivery": delivery}
+    api.add("POST", path + "/test", json_response(result))
+    assert await aclient.webhooks.test("wh/1") == result
+    assert api.requests[-1].url.raw_path == b"/v2/webhooks/wh%2F1/test"
+    assert api.requests[-1].content == b""
 
 
 async def test_error_mapping(api: FakeAPI, aclient: AsyncCamelRun) -> None:

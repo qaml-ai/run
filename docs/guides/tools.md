@@ -149,7 +149,9 @@ When no WebSocket client registered it, the call parks on a pending input of kin
 
 - `{ "answer": { "content": [{ "type": "text", "text": "…" }] } }`, or any JSON value: the tool result.
 - `{ "answer": { "is_error": true, "error": "message" } }`: a failed call with that message.
-- `{ "approved": false }`: the call is declined (`Client tool '<name>' was declined by the client.`).
+- `{ "approved": false }`: the call is declined (`Client tool '<name>' was declined by the client.`). Add
+  `"message": "…"` (at most 4,000 characters) to give the model a reason: `Client tool '<name>' was declined by the
+  client: …`.
 
 The input expires after 14 days; the model then gets an error result and the run goes on. A client tool cannot be
 called directly by a workflow (`409 tool_requires_input`). This is how the Managed Agents and OpenAI Agents facades
@@ -306,7 +308,9 @@ A gated call creates an input of kind `approval` with `prompt: { tool, args, mes
 ```
 
 `approved: true` runs the call. A denial does not run it, and the model reads `Tool 'bash' was denied by human: Not on
-production.` (or without the reason when there is no `message`, at most 4,000 characters). An approval that nobody
+production.` (or without the reason when there is no `message`, at most 4,000 characters). `message` is only for a
+denial: with `approved: true` it is `400 invalid_request`. With the SDK, `agent.answerInput(inputId, { approved: false,
+message: "Not on production." })`. An approval that nobody
 answers expires after 14 days: the model reads that the user did not respond in time and the tool did not run, and
 the run goes on. Workflows and other direct calls of a gated tool are refused with `409 tool_requires_input`.
 

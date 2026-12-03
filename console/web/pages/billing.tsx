@@ -10,6 +10,7 @@ import { PixelButton } from "@/components/ui/pixel-button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableName, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { AutoTopUpSection } from "@/components/auto-top-up";
 import { creditState, creditUsage, lasts, onStarterCredit, spendRate, STARTER_MODEL, starterCredit } from "@/components/billing-banner";
 import { ErrorAlert, PageHeader } from "@/components/common";
 import { InfoTip } from "@/components/info-tip";
@@ -410,6 +411,7 @@ export function BillingPage({ billing, me }: { billing: ReturnType<typeof useApi
             </Card>
           </SettingsSection>
           <MonthlyCapSection billing={data} spend={monthSpend} reload={billing.reload} />
+          {data.autoTopUp && <AutoTopUpSection state={data.autoTopUp} billing={data} reload={billing.reload} />}
           <SettingsSection
             title="Plan and limits"
             description={<>What your account can run. To raise a limit, email <a href={`mailto:${SUPPORT}`} className={LINK}>{SUPPORT}</a>.</>}

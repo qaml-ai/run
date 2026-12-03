@@ -1,6 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { FetchHttpClient, HttpBody, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
+import { FetchHttpClient, HttpBody, HttpClient, HttpClientRequest, HttpClientResponse, type HttpMethod } from "effect/http";
 import { EgressHttpClient } from "../effect/egress.ts";
 import type { AdapterManifest } from "./contract.ts";
 
@@ -70,7 +70,7 @@ function outgoingRequest(options: EgressOptions, request: Request) {
   if (URL.parse(finalUrl)?.origin !== url.origin) throw new EgressBlockedError("Adapter credentials may not change the request origin");
   const headers = new Headers();
   request.headers.forEach((value, key) => headers.set(key, expand(value)));
-  return HttpClientRequest.make(request.method as HttpClientRequest.HttpClientRequest["method"])(finalUrl, {
+  return HttpClientRequest.make(request.method as HttpMethod.HttpMethod)(finalUrl, {
     headers: Object.fromEntries(headers),
   });
 }

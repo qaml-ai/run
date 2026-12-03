@@ -83,7 +83,7 @@ describe("Voice input", () => {
 
 describe("Channel egress", () => {
   it.effect("substitutes credentials only on declared hosts and blocks redirects", () => {
-    const calls: Array<{ url: string; authorization: string | null; redirect?: RequestRedirect }> = [];
+    const calls: Array<{ url: string; authorization: string | null; redirect: Request["redirect"] }> = [];
     const options = { manifest, secrets: { token: "test-token" } };
     const headers = { Authorization: "Bearer {{secret.token}}" };
     return Effect.gen(function*() {

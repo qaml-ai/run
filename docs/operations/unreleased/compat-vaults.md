@@ -8,7 +8,7 @@ caller's TenantDO and never returned on a read. A rotated, archived or deleted c
 session's next turn. `vault_ids` stays create-only on the Claude API, as at Anthropic; the OpenAI API replaces it on a
 session update.
 
-`mcp_oauth` credentials (camelRun does not run the OAuth refresh flow) and `environment_variable` credentials (no
-secret-substituting egress proxy in the sandbox) are refused with a 400. The importers still cannot copy vault
-secrets; their reports now say to recreate the vault in camelRun and re-enter each `static_bearer` credential.
+`mcp_oauth` credentials (see `vault-mcp-oauth.md`) and `environment_variable` credentials (see
+`compat-vault-env-vars.md`) are supported too. The importers still cannot copy vault secrets; their
+reports now say to recreate the vault in camelRun and re-enter each credential.
 Details: `v2/docs/compat/anthropic-managed-agents.md` (Vaults) and `v2/docs/compat/openai-agents.md` (Vaults).

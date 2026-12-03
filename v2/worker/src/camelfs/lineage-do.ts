@@ -27,7 +27,8 @@ import {
   type VmEnvironment,
 } from "./container-do.ts";
 import { reportEnvironmentRestoreFailed } from "./environments.ts";
-import { normalizeNetworkPolicy, sandboxNetworkKey, type NetworkPolicy } from "../lib/network-policy.ts";
+import { normalizeNetworkPolicy, type NetworkPolicy } from "../lib/network-policy.ts";
+import { egressSecretsShellEnv, normalizeEgressSecrets, vmEgressKey, type EgressSecretBinding } from "../lib/egress-secrets.ts";
 import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
 import { effectiveVmSize, isVmSize, VM_SIZES, vmSizeKey, type VmSize } from "../lib/vm-size.ts";
 import { boundExecOutput } from "../lib/exec-output.ts";
@@ -107,7 +108,7 @@ interface VmRow {
   abuse_stop_requested: number;
   /** Until when a dispatched command keeps this VM busy (0 = idle); durable, unlike activeExecs. */
   busy_until: number;
-  /** `sandboxNetworkKey` of the policy the VM was booted under ("" unrestricted). */
+  /** `vmEgressKey` of the policy and vault variables the VM was booted under ("" unrestricted, none). */
   network_key: string;
   env_key?: string;
   /** The instance type the VM's container started at, always named ("": a VM booted before sizes). */
@@ -202,6 +203,11 @@ export interface BootVmInput {
   environment?: VmEnvironment;
   /** The instance type its container starts at (lib/vm-size.ts); absent: the deployment's default. Another is replaced. */
   size?: VmSize;
+  /**
+   * Vault environment variables (`lib/egress-secrets.ts`): each placeholder is in the VM's shell environment, and its
+   * container's egress gateway substitutes the secrets. Part of the VM's network key: other bindings are replaced.
+   */
+  egressSecrets?: EgressSecretBinding[];
 }
 
 const encoder = new TextEncoder();
@@ -2205,7 +2211,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       mark = t;
     };
     const network = req.network ? normalizeNetworkPolicy(req.network) : null;
-    const networkKey = sandboxNetworkKey(network);
+    const egressSecrets = normalizeEgressSecrets(req.egressSecrets);
+    const networkKey = vmEgressKey(network, egressSecrets);
     const access = normalizeWorkspaceAccess(req.access);
     const accessKey = workspaceAccessKey(access);
     const environment = req.environment ?? null;
@@ -2300,7 +2307,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const kind = network ? "limited" : environment ? "environment" : "cold";
     const bootFrom: VmBootFrom = environment ? "environment" : "image";
     const vmId = encodeVmId(meta.lineage);
-    const starting = timed("containerStartMs", () => prestartContainer(this.env, vmId, network, environment, effective));
+    const starting = timed("containerStartMs", () => prestartContainer(
+      this.env, vmId, network, environment, effective, egressSecrets ? { tenantId: meta.tenant_id, bindings: egressSecrets } : null,
+    ));
     const admitting = timed("admitVmMs", () => getTenantStub(this.env, meta.tenant_id).admitAbuseVm(vmId, meta.lineage));
     const [admitted, started] = await Promise.allSettled([admitting, starting]);
     marks.parallelMs = Date.now() - parallelAt;
@@ -2336,8 +2345,11 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         ref: refName,
         commit: lease.commit,
         tree,
-        // Under limited egress every HTTPS connection is re-signed by the platform CA; point the CA bundles at it.
-        env: network ? { ...(req.env ?? {}), ...LIMITED_EGRESS_SHELL_ENV } : (req.env ?? {}),
+        // Under limited egress (and behind the gateway of vault variables) every HTTPS connection is re-signed by the
+        // platform CA; point the CA bundles at it. Vault variables hold their placeholders, never a secret.
+        env: network || egressSecrets
+          ? { ...(req.env ?? {}), ...egressSecretsShellEnv(egressSecrets), ...LIMITED_EGRESS_SHELL_ENV }
+          : (req.env ?? {}),
         ...(access.readOnly ? { readOnly: true } : {}),
         ...(access.readOnlyPaths?.length ? { readOnlyPaths: access.readOnlyPaths } : {}),
         ...(access.sessionDir ? { sessionDir: true } : {}),
@@ -3197,7 +3209,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     if(vm.state!=="running") return {stopped:true};
     if(vm.abuse_stop_requested && vm.sync_failures>=STOP_SYNC_MAX_FAILURES) return {stopped:false,recoveryRequired:true};
     try {
-      const stats=await callContainerDaemon<{egressBytes?:number}>(this.env,vmId,`/stats?vmId=${encodeURIComponent(vmId)}`,"GET");
+      const stats=await callContainerDaemon<{egressBytes?:number;blobHashMismatches?:number}>(this.env,vmId,`/stats?vmId=${encodeURIComponent(vmId)}`,"GET");
+      // Workspace blobs that arrived through the platform's interception with bytes not matching their address
+      // (refetched, or the read failed): the daemon counts them since its start.
+      if((stats.blobHashMismatches??0)>0) console.warn(JSON.stringify({event:"camelfs_blob_hash_mismatch",vmId,count:stats.blobHashMismatches}));
       return {stopped:false,egressBytes:stats.egressBytes};
     } catch(error) {
       if(!isVmUnavailableError(error)) throw error;
