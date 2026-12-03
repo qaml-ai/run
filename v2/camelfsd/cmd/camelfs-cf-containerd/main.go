@@ -43,6 +43,28 @@ func (f *httpBlobFetcher) FetchBlob(ctx context.Context, hash string) ([]byte, e
 	if _, err := hex.DecodeString(hash); err != nil {
 		return nil, fmt.Errorf("invalid blob hash")
 	}
+	// The blob arrives through the platform's outbound interception, which on the pilot (2026-12-03) sometimes
+	// delivered a body of the right size with a region out of order. A blob is its content address: bytes that do not
+	// hash to it are fetched again, and never served.
+	for attempt := 1; ; attempt++ {
+		data, err := f.fetchOnce(ctx, hash)
+		if err != nil {
+			return nil, err
+		}
+		if objectHash(data) == hash {
+			return data, nil
+		}
+		if attempt >= blobFetchAttempts || ctx.Err() != nil {
+			return nil, fmt.Errorf("blob %s: %d bytes arrived that do not hash to it (%d attempts)", hash, len(data), attempt)
+		}
+		log.Printf("blob %s: %d bytes arrived that do not hash to it; fetching again", hash, len(data))
+	}
+}
+
+// blobFetchAttempts is how often a blob whose bytes do not match its hash is fetched.
+const blobFetchAttempts = 3
+
+func (f *httpBlobFetcher) fetchOnce(ctx context.Context, hash string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, blobBaseURL+"/"+hash, nil)
 	if err != nil {
 		return nil, err
