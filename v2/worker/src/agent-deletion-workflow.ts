@@ -16,11 +16,13 @@ async function plain<T>(result: Promise<T>): Promise<T> {
 
 export class AgentDeletionWorkflow extends DurableWorkflow<Env, AgentDeletionParams> {
   /** Step retries; a test fixture shortens the delays. */
-  protected readonly retries: Record<"step" | "flush" | "vm", WorkflowStepConfig> = {
+  protected readonly retries: Record<"step" | "flush" | "vm" | "repos", WorkflowStepConfig> = {
     step: { retries: { limit: 10, delay: "10 seconds", backoff: "exponential" }, timeout: "5 minutes" },
     // Until every settlement is delivered: once a minute for a week, then the instance errors and DELETE restarts it.
     flush: { retries: { limit: 10_080, delay: "1 minute", backoff: "constant" }, timeout: "5 minutes" },
     vm: { retries: { limit: 10, delay: "15 seconds", backoff: "exponential" }, timeout: "10 minutes" },
+    // Through a TenantDO update (deferred up to 24 hours): once a minute for 26 hours.
+    repos: { retries: { limit: 1_560, delay: "1 minute", backoff: "constant" }, timeout: "5 minutes" },
   };
 
   async run(event: WorkflowEvent<AgentDeletionParams>, step: WorkflowStep): Promise<{ v: 1; agentId: string; deletedAt: number }> {
@@ -48,6 +50,19 @@ export class AgentDeletionWorkflow extends DurableWorkflow<Env, AgentDeletionPar
         throw error;
       }
       return { v: 1 as const };
+    });
+    // After the index entry is gone: the repos provisioned for this agent that nothing else uses (tenant-do.ts).
+    await step.do("delete owned repos", this.retries.repos, async () => {
+      try {
+        return await plain(getTenantStub(this.env, p.tenantId).deleteAgentOwnedRepos(p.agentId));
+      } catch (error) {
+        // A TenantDO still on code from before owned repos: retried until it updates, never skipped (a skipped step
+        // would leave the repo behind for good, since the agent's index entry is already gone).
+        if (isMissingRpcMethod(error, "deleteAgentOwnedRepos")) {
+          throw new Error("TenantDO has no deleteAgentOwnedRepos: retrying until it updates");
+        }
+        throw error;
+      }
     });
     const { completedAt } = await step.do("record outcome", this.retries.step, async () => plain((await agent()).deletionFinish()));
     return { v: 1, agentId: p.agentId, deletedAt: completedAt };

@@ -39,6 +39,7 @@ export class AgentDeletionWorkflow extends RuntimeAgentDeletionWorkflow {
     step: { retries: { limit: 30, delay: "1 second" as const, backoff: "constant" as const } },
     flush: { retries: { limit: 120, delay: "1 second" as const, backoff: "constant" as const } },
     vm: { retries: { limit: 30, delay: "1 second" as const, backoff: "constant" as const } },
+    repos: { retries: { limit: 30, delay: "1 second" as const, backoff: "constant" as const } },
   };
 }
 

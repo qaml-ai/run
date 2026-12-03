@@ -9,7 +9,9 @@
  * 4. wipes the agent's storage (after one last flush), keeping only a tombstone;
  * 5. removes the tenant's index entry (with its folded key, `agent_key_lc`) and turns off the channels bound to the
  *    agent (`agent_deleted`; they were turned off as the deletion began too);
- * 6. records the outcome on the tombstone.
+ * 6. deletes the repos provisioned for the agent (`repos.owner_agent_id`) that no other agent, definition or channel
+ *    uses, with their lineages (`TenantDO.deleteAgentOwnedRepos`); a repo the caller supplied is never deleted;
+ * 7. records the outcome on the tombstone.
  *
  * Each step is an RPC into the agent's object, which may still run code from before these steps (deferred updates):
  * every step asks `agentDeletionSupport` first and refuses retryably until the object has them.
