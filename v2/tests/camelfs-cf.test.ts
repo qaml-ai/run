@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
-import { startLocalCamelfsHarness } from "./helpers/local-camelfs.ts";
+import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
 
 const ROOT = fileURLToPath(new URL("../", import.meta.url));
 const ADMIN_SECRET = "test-cf-camelfs-admin";
@@ -143,11 +143,12 @@ describe("camelRun v2 native Cloudflare camelFS (SDK <-> workerd <-> CamelfsLine
     await waitForHealth(`${workerUrl}/healthz`);
   });
 
-  after(async () => {
-    await worker?.dispose().catch(() => {});
-    await containers?.close();
-    rmSync(tempDir, { recursive: true, force: true });
-  });
+  // Every step runs, each bounded, even when one fails or stalls (helpers/local-camelfs.ts).
+  after(() => teardownAll([
+    ["dispose the Worker", () => worker?.dispose()],
+    ["stop the camelfs daemons", () => containers?.close()],
+    ["remove the temp dir", () => tempDir && rmSync(tempDir, { recursive: true, force: true, maxRetries: 3 })],
+  ]));
 
   it("V2-L3: the daemon rejects unauthenticated control requests", async () => {
     for (const [method, path] of [["GET", "/healthz"], ["POST", "/exec"], ["POST", "/mount"], ["POST", "/collect_delta"]]) {

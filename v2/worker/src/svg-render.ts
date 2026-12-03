@@ -510,6 +510,22 @@ function sanitizeUsageErrorCode(code: string | undefined): string {
   return (code ?? "unknown").replace(/[^a-z0-9_-]/gi, "_").slice(0, 64) || "unknown";
 }
 
+/**
+ * Records one render in the tenant's usage as a zero-cost `image:resvg` row (count `1` and elapsed `vmMs`); a failed
+ * render lands on `image:resvg:failed:<code>` and logs a structured `svg_render_failed` line so volume, latency, and
+ * error codes are visible in `GET /v2/usage` and logs. This is $0 `skipLedger` metering only (no ledger row), so it
+ * never goes through the settlement outbox and a metering miss never fails a render: callers hand it to `waitUntil`
+ * so the response never waits on it, and a TenantDO failure is logged as `usage_metering_failed`, not thrown.
+ */
+export async function recordSvgRenderUsage(
+  tenantStub: SvgUsageTenant,
+  durationMs: number,
+  note = "POST /v2/images/render",
+  outcome: SvgRenderOutcome = { ok: true },
+): Promise<void> {
+  return Effect.runPromise(recordSvgRenderUsageEffect(tenantStub, durationMs, note, outcome));
+}
+
 type SvgUsageTenant = {
   settleUsage(input: { refId: string; model: string; inputTokens: number; outputTokens: number; vmMs: number; costUsd: number; note?: string; skipLedger?: boolean; responseCount?: number }): Promise<unknown>;
 };
@@ -557,19 +573,3 @@ export const recordSvgRenderUsageEffect = Effect.fn("SvgMedia.recordUsage")(func
     }));
   })));
 });
-
-/**
- * Records one render in the tenant's usage as a zero-cost `image:resvg` row (count `1` and elapsed `vmMs`); a failed
- * render lands on `image:resvg:failed:<code>` and logs a structured `svg_render_failed` line so volume, latency, and
- * error codes are visible in `GET /v2/usage` and logs. This is $0 `skipLedger` metering only (no ledger row), so it
- * never goes through the settlement outbox and a metering miss never fails a render: callers hand it to `waitUntil`
- * so the response never waits on it, and a TenantDO failure is logged as `usage_metering_failed`, not thrown.
- */
-export async function recordSvgRenderUsage(
-  tenantStub: SvgUsageTenant,
-  durationMs: number,
-  note = "POST /v2/images/render",
-  outcome: SvgRenderOutcome = { ok: true },
-): Promise<void> {
-  return Effect.runPromise(recordSvgRenderUsageEffect(tenantStub, durationMs, note, outcome));
-}

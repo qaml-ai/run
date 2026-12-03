@@ -8,7 +8,7 @@ import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
-import { startLocalCamelfsHarness } from "./helpers/local-camelfs.ts";
+import { startLocalCamelfsHarness, teardownAll } from "./helpers/local-camelfs.ts";
 
 /**
  * camelFS workspace VM recovery on the Cloudflare backend:
@@ -171,15 +171,18 @@ describe("camelRun v2 camelFS VM recovery (reaper vs running command, lost conta
     await waitForHealth(`${workerUrl}/healthz`);
   });
 
-  after(async () => {
-    await worker?.dispose().catch(() => {});
-    await containers?.close();
-    try {
-      rmSync(tempDir, { recursive: true, force: true });
-    } catch (err) {
-      console.warn("camelfs-vm-recovery: temp dir not fully removed:", err instanceof Error ? err.message : err);
-    }
-  });
+  // Every step runs, each bounded, even when one fails or stalls (helpers/local-camelfs.ts).
+  after(() => teardownAll([
+    ["dispose the Worker", () => worker?.dispose()],
+    ["stop the camelfs daemons", () => containers?.close()],
+    ["remove the temp dir", () => {
+        try {
+          rmSync(tempDir, { recursive: true, force: true });
+        } catch (err) {
+          console.warn("camelfs-vm-recovery: temp dir not fully removed:", err instanceof Error ? err.message : err);
+        }
+      }],
+  ]));
 
   it("keeps a running command alive past the idle timeout, reaps the idle VM with its late changes, and boots a fresh shell next", async () => {
     const { apiKey } = await CamelRun.createTenant({

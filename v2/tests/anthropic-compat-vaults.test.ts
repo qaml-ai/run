@@ -24,6 +24,9 @@ const VAULT_SECRET = "test-vault-secret-32-bytes-minimum!!";
 const TOKEN_1 = "crm-token-ONE-7c1e2a9f";
 const TOKEN_2 = "crm-token-TWO-55b0d3e1";
 const TOKEN_OTHER_VAULT = "crm-token-FIRSTVAULT-0a9b";
+const ENV_SECRET_1 = "ntn-ENV-secret-ONE-4b7d2c";
+const ENV_SECRET_2 = "ntn-ENV-secret-TWO-91ae0f";
+const ENV_SECRET_3 = "gh-ENV-secret-THREE-55c1";
 
 async function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -143,7 +146,7 @@ describe("Managed Agents vaults (/anthropic/v1/vaults) with the official Anthrop
 
   const noSecret = (what: string, value: unknown) => {
     const text = JSON.stringify(value);
-    for (const t of [TOKEN_1, TOKEN_2, TOKEN_OTHER_VAULT]) assert.ok(!text.includes(t), `${what} returned a vault token: ${text.slice(0, 400)}`);
+    for (const t of [TOKEN_1, TOKEN_2, TOKEN_OTHER_VAULT, ENV_SECRET_1, ENV_SECRET_2, ENV_SECRET_3]) assert.ok(!text.includes(t), `${what} returned a vault secret: ${text.slice(0, 400)}`);
   };
 
   /** Sends one message and returns the Authorization headers the MCP server saw for `path` during that turn. */
@@ -218,13 +221,11 @@ describe("Managed Agents vaults (/anthropic/v1/vaults) with the official Anthrop
     noSecret("raw read", await raw.text());
   });
 
-  it("refuses environment-variable credentials, duplicates, type changes and URL changes with explicit errors", async () => {
-    // mcp_oauth credentials are supported (anthropic-compat-vault-oauth.test.ts).
+  it("refuses unknown credential types, duplicates, type changes and URL changes with explicit errors", async () => {
+    // mcp_oauth (anthropic-compat-vault-oauth.test.ts) and environment_variable credentials (below) are supported.
     await assert.rejects(
-      client.beta.vaults.credentials.create(vaultId, {
-        auth: { type: "environment_variable", secret_name: "API_KEY", secret_value: "env-SECRET", networking: { type: "unrestricted" } },
-      }),
-      (err: unknown) => err instanceof Anthropic.BadRequestError && /environment_variable/.test(err.message) && /egress/.test(err.message),
+      client.beta.vaults.credentials.create(vaultId, { auth: { type: "api_key", token: "x" } } as never),
+      (err: unknown) => err instanceof Anthropic.BadRequestError && /auth\.type must be/.test(err.message),
     );
     // Normalized as Anthropic matches: host casing and a trailing slash name the same server.
     const sameServer = `${mcpBase.replace("http://127.0.0.1", "HTTP://127.0.0.1")}/crm/`;
@@ -437,8 +438,155 @@ describe("Managed Agents vaults (/anthropic/v1/vaults) with the official Anthrop
     await assert.rejects(client.beta.vaults.retrieve(old.id), (err: unknown) => err instanceof Anthropic.NotFoundError);
   });
 
+  it("stores environment_variable credentials in the SDK's shapes, with Anthropic's injection_location rules", async () => {
+    const v = await client.beta.vaults.create({ display_name: "env" });
+    const cred = await client.beta.vaults.credentials.create(v.id, {
+      display_name: "Notion",
+      auth: {
+        type: "environment_variable",
+        secret_name: "NOTION_API_KEY",
+        secret_value: ENV_SECRET_1,
+        networking: { type: "limited", allowed_hosts: ["API.notion.com", "*.notion.so", "192.0.2.1"] },
+        injection_location: { header: true },
+      },
+    });
+    assert.match(cred.id, /^vcrd_01/);
+    assert.deepEqual(cred.auth, {
+      injection_location: { body: false, header: true },
+      networking: { type: "limited", allowed_hosts: ["api.notion.com", "*.notion.so", "192.0.2.1"] },
+      secret_name: "NOTION_API_KEY",
+      type: "environment_variable",
+    });
+    noSecret("env create", cred);
+    noSecret("env retrieve", await client.beta.vaults.credentials.retrieve(cred.id, { vault_id: v.id }));
+    noSecret("env list", (await client.beta.vaults.credentials.list(v.id)).data);
+    noSecret("env raw read", await (await fetch(`${workerUrl}/anthropic/v1/vaults/${v.id}/credentials/${cred.id}`, { headers: { "x-api-key": tenantKey } })).text());
+    // Without injection_location both locations are enabled; an update merges field by field.
+    const both = await client.beta.vaults.credentials.create(v.id, {
+      auth: { type: "environment_variable", secret_name: "OTHER_KEY", secret_value: ENV_SECRET_2, networking: { type: "unrestricted" } },
+    });
+    assert.deepEqual(both.auth, { injection_location: { body: true, header: true }, networking: { type: "unrestricted" }, secret_name: "OTHER_KEY", type: "environment_variable" });
+    const merged = await client.beta.vaults.credentials.update(both.id, { vault_id: v.id, auth: { type: "environment_variable", injection_location: { body: false } } });
+    assert.deepEqual((merged.auth as { injection_location: unknown }).injection_location, { body: false, header: true });
+    // networking is replaced as a whole; the secret rotates; neither is returned.
+    const moved = await client.beta.vaults.credentials.update(both.id, {
+      vault_id: v.id,
+      auth: { type: "environment_variable", secret_value: ENV_SECRET_3, networking: { type: "limited", allowed_hosts: ["api.github.com"] } },
+    });
+    assert.deepEqual((moved.auth as { networking: unknown }).networking, { type: "limited", allowed_hosts: ["api.github.com"] });
+    noSecret("env update", moved);
+    const bad = (body: Record<string, unknown>, re: RegExp) =>
+      assert.rejects(client.beta.vaults.credentials.create(v.id, { auth: { type: "environment_variable", secret_value: "x", networking: { type: "unrestricted" }, ...body } } as never), (err: unknown) => {
+        assert.ok(err instanceof Anthropic.BadRequestError, String(err));
+        assert.match(err.message, re);
+        return true;
+      });
+    await bad({ secret_name: "A", injection_location: { header: false, body: false } }, /header or body/);
+    await bad({ secret_name: "A", injection_location: null }, /omit the field/);
+    await bad({ secret_name: "A", injection_location: { header: null } }, /omit the field/);
+    await bad({ secret_name: "PATH" }, /reserved/);
+    await bad({ secret_name: "1BAD" }, /letters, digits and underscores/);
+    await bad({ secret_name: "A", networking: { type: "limited", allowed_hosts: [] } }, /1 to 16/);
+    for (const host of ["https://api.notion.com", "api.notion.com:443", "api.notion.com/v1", "[::1]", "*.com", "localhost"]) {
+      await bad({ secret_name: "A", networking: { type: "limited", allowed_hosts: [host] } }, /is not a host/);
+    }
+    await bad({ secret_name: "A", networking: { type: "limited", allowed_hosts: Array.from({ length: 17 }, (_, i) => `h${i}.example.com`) } }, /1 to 16/);
+    await bad({ secret_name: "A", networking: { type: "open" } }, /unrestricted' or 'limited/);
+    await bad({ secret_name: "A", secret_value: "" }, /secret_value/);
+    // A secret_name is unique among a vault's active credentials, and immutable.
+    await assert.rejects(
+      client.beta.vaults.credentials.create(v.id, { auth: { type: "environment_variable", secret_name: "NOTION_API_KEY", secret_value: "x", networking: { type: "unrestricted" } } }),
+      (err: unknown) => err instanceof Anthropic.ConflictError && /secret_name/.test(err.message),
+    );
+    await assert.rejects(
+      client.beta.vaults.credentials.update(cred.id, { vault_id: v.id, auth: { type: "environment_variable", secret_name: "RENAMED" } as never }),
+      (err: unknown) => err instanceof Anthropic.BadRequestError && /cannot be changed/.test(err.message),
+    );
+    await assert.rejects(
+      client.beta.vaults.credentials.update(cred.id, { vault_id: v.id, auth: { type: "static_bearer", token: "x" } }),
+      (err: unknown) => err instanceof Anthropic.BadRequestError && /environment_variable/.test(err.message),
+    );
+    await assert.rejects(
+      client.beta.vaults.credentials.update(cred.id, { vault_id: v.id, auth: { type: "environment_variable", injection_location: { header: false } } }),
+      (err: unknown) => err instanceof Anthropic.BadRequestError && /header or body/.test(err.message),
+    );
+    // Archiving frees the name for a replacement.
+    await client.beta.vaults.credentials.archive(cred.id, { vault_id: v.id });
+    const again = await client.beta.vaults.credentials.create(v.id, { auth: { type: "environment_variable", secret_name: "NOTION_API_KEY", secret_value: ENV_SECRET_1, networking: { type: "unrestricted" } } });
+    await client.beta.vaults.delete(v.id);
+    await assert.rejects(client.beta.vaults.credentials.retrieve(again.id, { vault_id: v.id }), (err: unknown) => err instanceof Anthropic.NotFoundError);
+  });
+
+  it("gives a session's sandbox placeholders, never secrets, and follows the vault at the next turn", async () => {
+    type Native = { egressSecrets?: Array<{ name: string; placeholder: string; facade: string; credentialId: string }> };
+    const native = async (sessionId: string): Promise<{ body: Native; text: string }> => {
+      const text = await (await fetch(`${workerUrl}/v2/agents/cma_${sessionId}`, { headers: { authorization: `Bearer ${tenantKey}` } })).text();
+      return { body: JSON.parse(text) as Native, text };
+    };
+    const v = await client.beta.vaults.create({ display_name: "sandbox env" });
+    const first = await client.beta.vaults.create({ display_name: "first" });
+    const notion = await client.beta.vaults.credentials.create(v.id, {
+      auth: { type: "environment_variable", secret_name: "NOTION_API_KEY", secret_value: ENV_SECRET_1, networking: { type: "limited", allowed_hosts: ["api.notion.com"] } },
+    });
+    // The first vault in vault_ids with a secret_name wins, as for MCP URLs.
+    const winner = await client.beta.vaults.credentials.create(first.id, {
+      auth: { type: "environment_variable", secret_name: "GITHUB_TOKEN", secret_value: ENV_SECRET_3, networking: { type: "limited", allowed_hosts: ["api.github.com"] } },
+    });
+    await client.beta.vaults.credentials.create(v.id, {
+      auth: { type: "environment_variable", secret_name: "GITHUB_TOKEN", secret_value: ENV_SECRET_2, networking: { type: "limited", allowed_hosts: ["api.github.com"] } },
+    });
+    const session = await client.beta.sessions.create({ agent: agentId, environment_id: envId, vault_ids: [first.id, v.id] });
+    noSecret("session create", session);
+    const a = await native(session.id);
+    noSecret("native agent", a.text);
+    const bound = Object.fromEntries((a.body.egressSecrets ?? []).map((b) => [b.name, b]));
+    assert.deepEqual(Object.keys(bound).sort(), ["GITHUB_TOKEN", "NOTION_API_KEY"]);
+    assert.equal(bound.NOTION_API_KEY!.credentialId, notion.id);
+    assert.equal(bound.GITHUB_TOKEN!.credentialId, winner.id);
+    for (const b of Object.values(bound)) {
+      assert.match(b.placeholder, /^camelrun_ph_[A-Za-z0-9_-]{43}$/);
+      assert.equal(b.facade, "cma");
+    }
+    // Another session gets its own placeholders for the same credentials.
+    const other = await client.beta.sessions.create({ agent: agentId, environment_id: envId, vault_ids: [v.id] });
+    const otherBound = (await native(other.id)).body.egressSecrets ?? [];
+    assert.ok(otherBound.every((b) => b.placeholder !== bound[b.name]?.placeholder), "placeholders are per session");
+
+    /** One turn: its events after the send, once the session is idle again (the run's error, if any, is shown). */
+    const envTurn = async (sessionId: string) => {
+      const before = (await client.beta.sessions.events.list(sessionId, { limit: 1000 })).data.length;
+      await client.beta.sessions.events.send(sessionId, { events: [{ type: "user.message", content: [{ type: "text", text: "hello" }] }] });
+      const events = await waitFor("the turn to end", async () => {
+        const all = (await client.beta.sessions.events.list(sessionId, { limit: 1000 })).data;
+        const fresh = all.slice(before);
+        return fresh.some((e) => e.type === "session.status_idle" || e.type === "session.error") ? fresh : undefined;
+      });
+      assert.ok(!events.some((e) => e.type === "session.error"), JSON.stringify(events).slice(0, 2000));
+      return events;
+    };
+    // A rotation needs no rebinding: the placeholder stays (the gateway reads the new secret on its next request).
+    await client.beta.vaults.credentials.update(notion.id, { vault_id: v.id, auth: { type: "environment_variable", secret_value: ENV_SECRET_2 } });
+    await envTurn(session.id);
+    const afterRotation = (await native(session.id)).body.egressSecrets ?? [];
+    assert.equal(afterRotation.find((b) => b.name === "NOTION_API_KEY")?.placeholder, bound.NOTION_API_KEY!.placeholder);
+    // An archived credential leaves the sandbox at the next turn; a new one joins it with a new placeholder.
+    await client.beta.vaults.credentials.archive(notion.id, { vault_id: v.id });
+    const added = await client.beta.vaults.credentials.create(v.id, {
+      auth: { type: "environment_variable", secret_name: "STRIPE_KEY", secret_value: ENV_SECRET_1, networking: { type: "limited", allowed_hosts: ["api.stripe.com"] } },
+    });
+    await envTurn(session.id);
+    const later = Object.fromEntries(((await native(session.id)).body.egressSecrets ?? []).map((b) => [b.name, b]));
+    assert.deepEqual(Object.keys(later).sort(), ["GITHUB_TOKEN", "STRIPE_KEY"]);
+    assert.equal(later.STRIPE_KEY!.credentialId, added.id);
+    assert.equal(later.GITHUB_TOKEN!.placeholder, bound.GITHUB_TOKEN!.placeholder, "a credential kept keeps its placeholder");
+    // Nothing the session shows holds a secret.
+    noSecret("session retrieve", await client.beta.sessions.retrieve(session.id));
+    noSecret("events", (await client.beta.sessions.events.list(session.id)).data);
+    noSecret("native agent after", (await native(session.id)).text);
+  });
+
   it("never logs a vault token", () => {
     const all = logs.join("");
-    for (const t of [TOKEN_1, TOKEN_2, TOKEN_OTHER_VAULT]) assert.ok(!all.includes(t), `a log line held a vault token`);
+    for (const t of [TOKEN_1, TOKEN_2, TOKEN_OTHER_VAULT, ENV_SECRET_1, ENV_SECRET_2, ENV_SECRET_3]) assert.ok(!all.includes(t), `a log line held a vault secret`);
   });
 });

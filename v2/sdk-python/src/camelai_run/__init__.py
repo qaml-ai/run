@@ -30,8 +30,10 @@ from ._types import (
     RunUsage,
     TenantInfo,
     ToolDefinition,
+    WebhookDelivery,
     WebhookEndpoint,
     WebhookEvent,
+    WebhookTestResult,
 )
 from ._version import __version__
 from ._webhooks import compute_signature, verify_webhook
@@ -63,8 +65,10 @@ __all__ = [
     "TERMINAL_EVENT_TYPES",
     "TenantInfo",
     "ToolDefinition",
+    "WebhookDelivery",
     "WebhookEndpoint",
     "WebhookEvent",
+    "WebhookTestResult",
     "WebhookVerificationError",
     "__version__",
     "compute_signature",

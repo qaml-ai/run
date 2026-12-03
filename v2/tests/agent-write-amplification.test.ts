@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type ServerResponse } from "node:http";
+import { createServer, type IncomingHttpHeaders, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
-import { CamelRun, type WebhookDelivery } from "../sdk/src/index.ts";
+import { CamelRun, verifyWebhook, type WebhookDelivery, type WebhookTestResult } from "../sdk/src/index.ts";
 
 const ADMIN_SECRET = "test-admin-secret-write-amp";
 const TOOL_NAME = "write_amp_tool";
@@ -41,15 +41,17 @@ test("AgentDO rows written per run stay bounded (no per-chunk run-row rewrites, 
   const directory = mkdtempSync(join(tmpdir(), "camelrun-write-amp-"));
   const config = join(directory, "wrangler.json");
   let toolCalls = 0;
-  const hookEvents: string[] = [];
+  let streamChunks = STREAM_CHUNKS;
+  const hookRequests: Array<{ path: string; method?: string; headers: IncomingHttpHeaders; body: string }> = [];
   const provider = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
-    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    if (req.url === "/hook") {
-      hookEvents.push(String(req.headers["x-camelrun-event"]));
-      res.writeHead(200);
-      res.end("ok");
+    const raw = Buffer.concat(chunks).toString("utf8");
+    const body = JSON.parse(raw);
+    if (req.url?.startsWith("/hook")) {
+      hookRequests.push({ path: req.url, method: req.method, headers: req.headers, body: raw });
+      res.writeHead(req.url === "/hook-fail" ? 500 : 200);
+      res.end(req.url === "/hook-fail" ? "failed" : "ok");
       return;
     }
     if (req.url === "/tool") {
@@ -68,7 +70,7 @@ test("AgentDO rows written per run stay bounded (no per-chunk run-row rewrites, 
       return;
     }
     sendChunk(res, body.model, { role: "assistant", content: "" }, null);
-    for (let i = 0; i < STREAM_CHUNKS; i++) {
+    for (let i = 0; i < streamChunks; i++) {
       sendChunk(res, body.model, { content: CHUNK_TEXT }, null);
       await new Promise((r) => setTimeout(r, 15));
     }
@@ -164,14 +166,15 @@ test("AgentDO rows written per run stay bounded (no per-chunk run-row rewrites, 
   const hooked = await agent.run("with a webhook");
   assert.equal(hooked.status, "completed");
   const hookDeadline = Date.now() + 10_000;
+  const hookEvents = () => hookRequests.map(req => String(req.headers["x-camelrun-event"]));
   let [endpoint] = await camel.webhooks.list();
-  while ((!endpoint?.lastDelivery || !hookEvents.some((e) => e.startsWith("run."))) && Date.now() < hookDeadline) {
+  while ((!endpoint?.lastDelivery || !hookEvents().some((e) => e.startsWith("run."))) && Date.now() < hookDeadline) {
     await new Promise((r) => setTimeout(r, 200));
     [endpoint] = await camel.webhooks.list();
   }
-  assert.ok(hookEvents.some((e) => e.startsWith("run.")), `webhook deliveries: ${JSON.stringify(hookEvents)}`);
+  assert.ok(hookEvents().some((e) => e.startsWith("run.")), `webhook deliveries: ${JSON.stringify(hookEvents())}`);
   assert.equal(endpoint?.lastDelivery?.ok, true);
-  assert.ok(hookEvents.includes(endpoint.lastDelivery.eventType));
+  assert.ok(hookEvents().includes(endpoint.lastDelivery.eventType));
   assert.equal(endpoint.lastDelivery.status, 200);
   assert.equal(endpoint.lastDelivery.attempt, 1);
   assert.equal(endpoint.lastDelivery.error, null);
@@ -191,15 +194,16 @@ test("AgentDO rows written per run stay bounded (no per-chunk run-row rewrites, 
 
   assert.ok(counters.rowsWritten <= 220, `rows written per run: ${counters.rowsWritten}`);
 
+  const record = async (...results: unknown[]) => {
+    const res = await worker.fetch(`https://test/test-webhook-deliveries/${tenantId}`, {
+      method: "POST", body: JSON.stringify(results),
+    });
+    assert.equal(res.status, 204);
+  };
+
   await t.test("latest webhook status counts failures, resets on success and ignores stale results", async () => {
     const eventType = "fixture.delivery";
     const { id } = await camel.webhooks.create({ url: `${providerUrl}/hook`, events: [eventType] });
-    const record = async (...results: unknown[]) => {
-      const res = await worker.fetch(`https://test/test-webhook-deliveries/${tenantId}`, {
-        method: "POST", body: JSON.stringify(results),
-      });
-      assert.equal(res.status, 204);
-    };
     const check = async (delivery: WebhookDelivery | null, failures: number, lastSuccessAt: number | null) => {
       const hook = (await camel.webhooks.list()).find(h => h.id === id);
       assert.deepEqual(hook?.lastDelivery, delivery);
@@ -223,5 +227,122 @@ test("AgentDO rows written per run stay bounded (no per-chunk run-row rewrites, 
     const later = { ...first, eventId: "evt_later", at: 400 };
     await record(null, { webhookId: id, ...later }, { webhookId: id, ...later, at: 500, error: "free text" });
     await check(later, 1, success.at);
+  });
+
+  await t.test("pauses, resumes, edits and sends signed test events to one webhook", async () => {
+    streamChunks = 1; // The write measurement is complete. These runs only need a completion event.
+    const path = "/hook-edit";
+    const url = providerUrl + path;
+    const events = ["run.completed"];
+    const { id, secret, createdAt } = await camel.webhooks.create({ url, events });
+    assert.ok(secret);
+    const route = `https://test/v2/webhooks/${id}`;
+    const headers = { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" };
+    for (const [method, endpoint, body, status, code] of [
+      ["PATCH", "https://test/v2/webhooks/missing", { enabled: false }, 404, "not_found"],
+      ["PATCH", route, {}, 400, "invalid_request"],
+      ["PATCH", route, { secret: "x" }, 400, "invalid_request"],
+      ["PATCH", route, { url: "https://localhost/x" }, 400, "invalid_webhook_url"],
+      ["POST", "https://test/v2/webhooks", { url, events: "run.completed" }, 400, "invalid_request"],
+    ] as const) {
+      const res = await worker.fetch(endpoint, { method, headers, body: JSON.stringify(body) });
+      assert.equal(res.status, status);
+      assert.equal(((await res.json()) as { error: { code: string } }).error.code, code);
+    }
+
+    const listed = async () => {
+      const hook = (await camel.webhooks.list()).find(h => h.id === id);
+      assert.ok(hook);
+      return hook;
+    };
+    const requestsTo = (path: string) => hookRequests.filter(req => req.path === path);
+    const sendTest = async (path: string) => {
+      const before = requestsTo(path).length;
+      const { delivery } = await camel.webhooks.test(id);
+      const requests = requestsTo(path).slice(before);
+      assert.equal(requests.length, 1);
+      const [req] = requests;
+      assert.equal(req.method, "POST");
+      assert.equal(req.headers["x-camelrun-event"], "webhook.test");
+      assert.equal(req.headers["x-camelrun-delivery"], delivery.eventId);
+      const event = await verifyWebhook({
+        payload: req.body, signature: String(req.headers["x-camelrun-signature"]), secret,
+      });
+      assert.equal(event.id, delivery.eventId);
+      assert.equal(event.type, "webhook.test");
+      assert.deepEqual(event.data, { webhookId: id });
+      assert.deepEqual([delivery.ok, delivery.status, delivery.error, delivery.attempt, delivery.eventType],
+        [true, 200, null, 1, "webhook.test"]);
+      assert.deepEqual((await listed()).lastDelivery, delivery);
+      return delivery;
+    };
+
+    const first = await sendTest(path);
+    const paused = await camel.webhooks.update(id, { enabled: false });
+    assert.deepEqual(Object.keys(paused).sort(),
+      ["consecutiveFailures", "createdAt", "enabled", "events", "id", "lastDelivery", "lastSuccessAt", "url"]);
+    assert.deepEqual(paused, {
+      id, url, events, enabled: false, createdAt, lastDelivery: first, lastSuccessAt: first.at, consecutiveFailures: 0,
+    });
+    const waitForCompletion = async (path: string, runId: string) => {
+      const received = () => requestsTo(path).some(req =>
+        req.headers["x-camelrun-event"] === "run.completed" && JSON.parse(req.body).data.runId === runId);
+      const deadline = Date.now() + 10_000;
+      while (!received() && Date.now() < deadline) await new Promise(r => setTimeout(r, 50));
+      assert.ok(received(), `missing run.completed for ${runId} on ${path}`);
+    };
+    const whilePaused = await agent.run("with the webhook paused");
+    assert.equal(whilePaused.status, "completed");
+    // The earlier wildcard hook witnesses this run's outbox delivery while ours is paused.
+    await waitForCompletion("/hook", whilePaused.id);
+    // Both hooks are sent from one Promise.all: give a wrongly delivered request time to land.
+    await new Promise(r => setTimeout(r, 200));
+    assert.deepEqual(await listed(), paused);
+    assert.equal(requestsTo(path).length, 1);
+    const testedWhilePaused = await sendTest(path);
+    assert.notEqual(testedWhilePaused.eventId, first.eventId);
+
+    assert.equal((await camel.webhooks.update(id, { enabled: true })).enabled, true);
+    const resumed = await agent.run("with the webhook resumed");
+    assert.equal(resumed.status, "completed");
+    await waitForCompletion(path, resumed.id);
+
+    // Give every status field a value that has to change when the URL changes.
+    const failure = { ...testedWhilePaused, at: Date.now(), ok: false, status: 500, error: "http_500" as const };
+    await record({ webhookId: id, url, ...failure });
+    assert.equal((await listed()).consecutiveFailures, 1);
+    const newUrl = providerUrl + "/hook-new";
+    const moved = await camel.webhooks.update(id, { url: newUrl });
+    assert.equal(moved.url, newUrl);
+    assert.equal(moved.lastDelivery, null);
+    assert.equal(moved.lastSuccessAt, null);
+    assert.equal(moved.consecutiveFailures, 0);
+    const delivered = await sendTest("/hook-new");
+
+    const later = { ...failure, at: delivered.at + 1, eventId: "evt_later_failure" };
+    await record({ webhookId: id, url, ...later }, { webhookId: id, url: null, ...later });
+    assert.deepEqual((await listed()).lastDelivery, delivered);
+    await record({ webhookId: id, url: newUrl, ...later });
+    const failed = await listed();
+    assert.deepEqual(failed.lastDelivery, later);
+    assert.equal(failed.lastSuccessAt, delivered.at);
+    assert.equal(failed.consecutiveFailures, 1);
+    const allEvents = await camel.webhooks.update(id, { events: [] });
+    assert.deepEqual(allEvents, { ...failed, events: ["*"] });
+    assert.deepEqual(await camel.webhooks.update(id, { enabled: false }), { ...allEvents, enabled: false });
+    const legacy = { ...delivered, at: later.at + 1, eventId: "evt_legacy" };
+    await record({ webhookId: id, ...legacy });
+    assert.deepEqual((await listed()).lastDelivery, legacy);
+
+    const failing = await camel.webhooks.update(id, { url: providerUrl + "/hook-fail" });
+    assert.equal(failing.consecutiveFailures, 0);
+    const response = await worker.fetch(`${route}/test`, { method: "POST", headers });
+    assert.equal(response.status, 200);
+    const { delivery } = await response.json() as WebhookTestResult;
+    assert.deepEqual([delivery.ok, delivery.status, delivery.error, delivery.attempt], [false, 500, "http_500", 1]);
+    assert.equal(requestsTo("/hook-fail").length, 1);
+    const afterFailure = await listed();
+    assert.deepEqual(afterFailure.lastDelivery, delivery);
+    assert.equal(afterFailure.consecutiveFailures, 1);
   });
 });

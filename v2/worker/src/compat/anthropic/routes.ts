@@ -127,7 +127,8 @@ import {
   type SessionRosterEntry,
 } from "./multiagent.ts";
 import * as memory from "./memory.ts";
-import { bindingOf, prefixBinding, registerVaultRoutes, sessionVaultIds, vaultBindingChanged, withVaultCredentials, type SessionVaults } from "./vaults.ts";
+import { bindingOf, prefixBinding, registerVaultRoutes, sessionVaultIds, vaultBindingChanged, vaultEnvChanged, withVaultCredentials, withVaultEnv, type SessionVaults } from "./vaults.ts";
+import { assertEgressSecretsStored, type EgressSecretBinding } from "../../lib/egress-secrets.ts";
 import { normalizeSandboxEnvironment, type SandboxEnvironment } from "../../lib/sandbox-env.ts";
 
 export type InternalFetch = (req: Request, env: Env, ctx: ExecutionContext) => Response | Promise<Response>;
@@ -308,7 +309,7 @@ async function updateSessionAgent(cma: Cma, doc: SessionDoc, raw: unknown): Prom
   if (doc.vaults?.ids.length) {
     const applied = await withVaultCredentials(cma, doc.vaults.ids, mcpServers, bindingOf(doc.vaults.bound, null));
     mcpServers = applied.servers;
-    doc.vaults = { ids: doc.vaults.ids, bound: { ...rosterBindings(doc.vaults.bound), ...applied.bound } };
+    doc.vaults = { ...doc.vaults, ids: doc.vaults.ids, bound: { ...rosterBindings(doc.vaults.bound), ...applied.bound } };
   }
   await v2(cma, "PUT", `/v2/agents/${key}`, {
     builtins: cfg.builtins,
@@ -426,7 +427,20 @@ async function syncSessionVaults(cma: Cma, doc: SessionDoc): Promise<void> {
     if (current.tenantId !== cma.auth.tenantId || current.key !== doc.camelKey) throw notFound("Session", doc.session.id as string);
     const applied = await withVaultCredentials(cma, vaults.ids, current.mcpServers ?? [], own);
     await stub.initAgent({ id: doc.camelAgentId, tenantId: cma.auth.tenantId, key: doc.camelKey, mcpServers: applied.servers });
-    doc.vaults = { ids: vaults.ids, bound: { ...rosterBindings(doc.vaults!.bound), ...applied.bound } };
+    doc.vaults = { ...doc.vaults!, ids: vaults.ids, bound: { ...rosterBindings(doc.vaults!.bound), ...applied.bound } };
+    changed = true;
+  }
+  // `environment_variable` credentials: a new one gets a placeholder, an archived or deleted one leaves the sandbox. A
+  // rotation needs nothing here: the egress gateway reads the secret on each request.
+  if (await vaultEnvChanged(cma, doc.vaults!)) {
+    const stub = getAgentStub(cma.env, doc.camelAgentId);
+    const current = await stub.getState();
+    if (current.tenantId !== cma.auth.tenantId || current.key !== doc.camelKey) throw notFound("Session", doc.session.id as string);
+    const applied = await withVaultEnv(cma, vaults.ids, current.egressSecrets ?? []);
+    const want = applied.egressSecrets.length ? applied.egressSecrets : null;
+    const res = await stub.initAgent({ id: doc.camelAgentId, tenantId: cma.auth.tenantId, key: doc.camelKey, egressSecrets: want });
+    assertEgressSecretsStored(want, res.config.egressSecrets);
+    doc.vaults = { ...doc.vaults!, env: applied.env };
     changed = true;
   }
   // Roster definitions: a thread started from now on gets the current credentials (one already running keeps its own).
@@ -451,7 +465,7 @@ async function bindRosterDefinition(cma: Cma, doc: SessionDoc, slug: string, ser
   const vaults = doc.vaults!;
   const applied = await withVaultCredentials(cma, vaults.ids, servers, bindingOf(vaults.bound, slug));
   const others = Object.fromEntries(Object.entries(vaults.bound).filter(([k]) => !k.startsWith(`${slug}/`)));
-  doc.vaults = { ids: vaults.ids, bound: { ...others, ...prefixBinding(slug, applied.bound) } };
+  doc.vaults = { ...vaults, ids: vaults.ids, bound: { ...others, ...prefixBinding(slug, applied.bound) } };
   return applied.servers;
 }
 
@@ -2627,10 +2641,14 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       snapshot.multiagent = sessionMultiagent(snapshot.multiagent as Json, planned.entries);
     }
     let vaults: SessionVaults | undefined;
+    let egressSecrets: EgressSecretBinding[] | undefined;
     if (vaultIds.length > 0) {
       const applied = await withVaultCredentials(cma, vaultIds, config.mcpServers ?? []);
       config.mcpServers = applied.servers;
-      vaults = { ids: vaultIds, bound: { ...applied.bound, ...rosterBound } };
+      // `environment_variable` credentials: placeholders in the sandbox, substituted by the egress gateway.
+      const envApplied = await withVaultEnv(cma, vaultIds);
+      if (envApplied.egressSecrets.length) egressSecrets = envApplied.egressSecrets;
+      vaults = { ids: vaultIds, bound: { ...applied.bound, ...rosterBound }, ...(egressSecrets ? { env: envApplied.env } : {}) };
       timing.mark("vaults");
     }
     const now = new Date().toISOString();
@@ -2675,6 +2693,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
           candidateAgentId: camelAgentId,
           compatPut: { namespace: NS_SESSION, id, parent: (snapshot.id as string) ?? null, doc, agentIdField: "camelAgentId" },
           mark: (step) => timing.mark(step),
+          ...(egressSecrets ? { egressSecrets } : {}),
         },
       )).body;
     } catch (err) {

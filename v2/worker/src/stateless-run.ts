@@ -40,7 +40,7 @@ export const DEFAULT_STATELESS_RUN_MAX_STEPS = 25;
 export const MAX_STATELESS_RUN_MAX_STEPS = 100;
 const MAX_TOOL_WEBHOOK_RESPONSE_BYTES = 1024 * 1024;
 const toolResponseDecoder = new TextDecoder();
-const decodeStatelessOutput = Schema.decodeUnknownSync(Schema.UnknownFromJsonString);
+const decodeStatelessOutput = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 const IMAGE_MEDIA_TYPE_RE = /^image\/[a-z0-9][a-z0-9!#$&^_.+-]*$/;
 const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 

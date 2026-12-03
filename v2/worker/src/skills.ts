@@ -1007,6 +1007,38 @@ function parseSkillRecordJson(raw: string): SkillRecord | null {
   };
 }
 
+/**
+ * Tenant-isolated R2 skill storage backed by `env.MEDIA_BUCKET` under `skills/${tenantId}/${slug}.json`.
+ * Falls back to an in-memory map ONLY when `MEDIA_BUCKET` is absent in minimal unit test harnesses.
+ */
+export class R2SkillStore {
+  private readonly store: ReturnType<typeof skillStore>;
+
+  constructor(bucket?: R2Bucket, meterEnv?: Pick<Env, "TENANT_DO">) {
+    this.store = skillStore(bucket, meterEnv);
+  }
+
+  async upsertSkill(tenantId: string, slug: string, input: SkillUpsertInput): Promise<SkillSummary> {
+    return runSkillOperation(this.store.upsertSkill(tenantId, slug, input));
+  }
+
+  async getSkill(tenantId: string, slug: string): Promise<SkillRecord | null> {
+    return runSkillOperation(this.store.getSkill(tenantId, slug));
+  }
+
+  async listSkills(tenantId: string, opts?: { prefix?: string; tag?: string }): Promise<SkillSummary[]> {
+    return runSkillOperation(this.store.listSkills(tenantId, opts));
+  }
+
+  async deleteSkill(tenantId: string, slug: string): Promise<{ deleted: boolean }> {
+    return runSkillOperation(this.store.deleteSkill(tenantId, slug));
+  }
+
+  async resolveSkills(tenantId: string, selectors: string[]): Promise<SkillRecord[]> {
+    return runSkillOperation(this.store.resolveSkills(tenantId, selectors));
+  }
+}
+
 function skillStore(bucket?: R2Bucket, meterEnv?: Pick<Env, "TENANT_DO">) {
   function memoryMap(tenantId: string): Map<string, SkillRecord> {
     let map = fallbackMemorySkills.get(tenantId);
@@ -1157,38 +1189,6 @@ function skillStore(bucket?: R2Bucket, meterEnv?: Pick<Env, "TENANT_DO">) {
   });
 
   return { getSkill, upsertSkill, listSkills, deleteSkill, resolveSkills };
-}
-
-/**
- * Tenant-isolated R2 skill storage backed by `env.MEDIA_BUCKET` under `skills/${tenantId}/${slug}.json`.
- * Falls back to an in-memory map ONLY when `MEDIA_BUCKET` is absent in minimal unit test harnesses.
- */
-export class R2SkillStore {
-  private readonly store: ReturnType<typeof skillStore>;
-
-  constructor(bucket?: R2Bucket, meterEnv?: Pick<Env, "TENANT_DO">) {
-    this.store = skillStore(bucket, meterEnv);
-  }
-
-  async upsertSkill(tenantId: string, slug: string, input: SkillUpsertInput): Promise<SkillSummary> {
-    return runSkillOperation(this.store.upsertSkill(tenantId, slug, input));
-  }
-
-  async getSkill(tenantId: string, slug: string): Promise<SkillRecord | null> {
-    return runSkillOperation(this.store.getSkill(tenantId, slug));
-  }
-
-  async listSkills(tenantId: string, opts?: { prefix?: string; tag?: string }): Promise<SkillSummary[]> {
-    return runSkillOperation(this.store.listSkills(tenantId, opts));
-  }
-
-  async deleteSkill(tenantId: string, slug: string): Promise<{ deleted: boolean }> {
-    return runSkillOperation(this.store.deleteSkill(tenantId, slug));
-  }
-
-  async resolveSkills(tenantId: string, selectors: string[]): Promise<SkillRecord[]> {
-    return runSkillOperation(this.store.resolveSkills(tenantId, selectors));
-  }
 }
 
 export function getSkillStore(env: Pick<Env, "MEDIA_BUCKET"> & Partial<Pick<Env, "TENANT_DO">>): R2SkillStore {

@@ -2077,10 +2077,15 @@ function createTenantMcpServer(
         .unknown()
         .optional()
         .describe("Alias for approved/answer (v1 compatibility: boolean approves/declines, 'decline' declines, else sets answer)"),
+      message: z
+        .string()
+        .max(4000)
+        .optional()
+        .describe("Reason for a decline (with approved: false); the agent's model sees it with the denial"),
       wait: z.boolean().optional().describe("Wait for the resumed run to settle (default true)"),
     },
     { ...destructiveAnn, openWorldHint: true },
-    async ({ agent, inputId, id, approved, answer, value, wait }) => {
+    async ({ agent, inputId, id, approved, answer, value, message, wait }) => {
       const resolvedInputId = (inputId ?? id)?.trim();
       if (!resolvedInputId) {
         throw new ApiError(400, "invalid_request", "Provide `inputId` (or `id`)");
@@ -2099,7 +2104,7 @@ function createTenantMcpServer(
       const { entry, stub } = await resolveAgentOrThrow(agent);
       const run = await stub.respondToInput(
         resolvedInputId,
-        { approved: resolvedApproved, answer: resolvedAnswer, wait: wait !== false },
+        { approved: resolvedApproved, answer: resolvedAnswer, wait: wait !== false, ...(message !== undefined ? { message } : {}) },
         true,
       );
       return summarizeRun({ id: entry.id, key: entry.key }, run);

@@ -143,6 +143,37 @@ limits:
   snapshot keeps it; the checks above cover the known escalation paths into tenant or daemon code. Trust is Debian's
   archive signing key, as for the image itself.
 
+## Vault secrets at egress (2026-12-03)
+
+`environment_variable` vault credentials of the compatibility APIs (`worker/src/lib/egress-secrets.ts`) put a
+secret into requests the sandbox makes without giving the sandbox the secret.
+
+- **What the sandbox holds.** `NAME=camelrun_ph_<43 random characters>` in the VM's shell environment (the `/mount`
+  env), one placeholder per credential and session. The agent's config holds the name, the placeholder and the
+  credential id (`egressSecrets`), never the secret. The placeholder is useless outside its own VM's gateway: the
+  gateway's bindings come from the container DO's storage (set by the lineage DO from the agent's config, with the
+  lineage's own tenant), not from the request.
+- **Where the secret is.** Sealed in the tenant's vault (`VAULT_SECRET`, AES-GCM, additional data tenant, facade and
+  credential id). `CamelfsEgressGateway` reads the credential from the TenantDO and decrypts it per request, only when a
+  request carries a bound placeholder in a location the credential enables and goes to a host it allows. Nothing
+  caches it, so a rotation, archive or delete applies to the next request.
+- **Host scoping.** Substitution happens only on HTTPS requests whose URL host (the one the gateway actually fetches)
+  matches the credential's `allowed_hosts`; the TLS server name the sandbox chose plays no part, and the fetch never
+  follows a redirect (`redirect: "manual"`), so the secret cannot ride a redirect to another host. Plain HTTP is never
+  substituted. To any other host the placeholder is sent unchanged.
+- **Routing.** A VM with bindings intercepts all HTTPS (`interceptOutboundHttps("*")`) even under unrestricted
+  networking, and its readiness probe installs the interception CA, as for limited VMs; under unrestricted networking
+  plain HTTP and other protocols leave directly. The bindings are part of the VM's egress key (`vmEgressKey`), so a
+  cached VM is never reused with other bindings and every hop (agent, lineage DO, container DO) must echo them: an
+  object on older code is `503 sandbox_policy_unconfirmed`, never a VM without its gateway.
+- **Failure.** A bound placeholder whose credential is gone or does not decrypt, or a vault that cannot be read, is a
+  `502` from the gateway (`X-Camelrun-Egress: credential_unavailable`) naming the variable; the request is not sent.
+  The placeholder is never sent in place of a secret the gateway was supposed to substitute.
+- **Residual.** Whoever controls the sandbox can make requests with the secret to the allowed hosts (the purpose of
+  the credential): scope `allowed_hosts` and the key's permissions. A service that echoes the secret in its response
+  puts it in the sandbox; responses are not rewritten. `networking: unrestricted` on a credential lets the secret go to
+  any host the session reaches, as at both vendors.
+
 ## Validation
 
 Regression coverage includes credential-free mount payloads, the real Worker
@@ -154,6 +185,11 @@ path injection. Native filesystem suites use one local daemon and outbound proxy
 per VM; they do not contact production. The process test verifies trusted helpers
 retain the daemon's original `no_new_privs` state while tenant shells have it set.
 Its root-run case denies daemon-PID and PID-1 memory/environment reads.
+Vault secrets at egress: `tests/egress-secrets.test.ts` covers host scoping (exact, `*.`, IPv4, unrestricted),
+headers versus body, plain HTTP, rotation per request, and the 502 on an archived, deleted or undecryptable
+credential; `tests/camelfs-outbound-container.test.ts` runs the real image (Docker) and checks that `echo $VAR` shows
+the placeholder, that an allowed host receives the secret and another host the placeholder (unrestricted and limited
+VMs), rotation, the archived 502, and that no secret is in the sandbox's environment or files.
 The real local Containers test uses tenant-UID `curl` through the platform
 interceptor: own blobs succeed, foreign hashes and forged identity headers fail,
 and access remains scoped after restart and warm protocol replacement. The native

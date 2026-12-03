@@ -162,8 +162,8 @@ export const NOT_MOVED: NotMovedNote[] = [
     what: "vault_secrets",
     detail: "Vault credentials are write-only at Anthropic, so no secret is copied. Imported sessions have no vault_ids.",
     next_step:
-      "Recreate each vault in camelRun (POST /v1/vaults) and re-enter its static_bearer credentials " +
-      "(POST /v1/vaults/:id/credentials; mcp_oauth and environment_variable credentials are refused), then name the " +
+      "Recreate each vault in camelRun (POST /v1/vaults) and re-enter its static_bearer, mcp_oauth and " +
+      "environment_variable credentials (POST /v1/vaults/:id/credentials), then name the " +
       "vaults in new sessions' vault_ids. Model keys go in PUT /v2/providers/:provider.",
     docs: DOCS.secrets,
   },

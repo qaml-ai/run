@@ -75,16 +75,25 @@ export async function readySandboxEnvironment(
   const envKey = await sandboxEnvKey(spec, network);
   const stub = holder(env, tenantId, envKey);
   const deadline = Date.now() + waitMs;
-  let delay = 1_000;
+  const input = { tenantId, envKey, spec, network: network ?? null };
   for (;;) {
-    const status = confirmedHolder(spec, await stub.environmentEnsure({ tenantId, envKey, spec, network: network ?? null }) as HolderStatus);
+    // The holder answers as soon as the build ends (environmentAwait), so the VM boots right after the snapshot.
+    let raw: HolderStatus;
+    try {
+      raw = await stub.environmentAwait(input, Math.max(0, deadline - Date.now())) as HolderStatus;
+    } catch (err) {
+      // The holder was reset mid-wait (a deploy, an eviction: the platform marks those retryable); its build state is
+      // durable, so ask again. Anything else fails the command as before.
+      if (!(err as { retryable?: boolean } | null)?.retryable || Date.now() + 1_000 > deadline) throw err;
+      await new Promise((r) => setTimeout(r, 1_000));
+      continue;
+    }
+    const status = confirmedHolder(spec, raw);
     if (status.state === "ready" && status.snapshotId) return { envKey, snapshotId: status.snapshotId };
     if (status.state === "failed") throw environmentFailedError(status);
-    if (Date.now() + delay > deadline) {
+    if (Date.now() >= deadline) {
       throw new ApiError(503, "environment_pending", `The sandbox environment ${envKey} is still being built (packages and setup commands install once); retry shortly`);
     }
-    await new Promise((r) => setTimeout(r, delay));
-    delay = Math.min(delay * 2, 5_000);
   }
 }
 

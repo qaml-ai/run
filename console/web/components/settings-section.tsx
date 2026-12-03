@@ -62,7 +62,8 @@ export function SettingsRow({ label, action, children }: { label: ReactNode; act
       <dd
         className={cn(
           "flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[13px]/5",
-          action && "justify-between gap-x-4 gap-y-2 [&>span]:min-w-0 [&>span]:flex-1 [&>span]:basis-56 [&>span]:text-muted-foreground",
+          // On phones the action always gets its own line, so a card's buttons line up at the left edge.
+          action && "justify-between gap-x-4 gap-y-2 [&>span]:min-w-0 [&>span]:flex-1 [&>span]:basis-56 max-sm:[&>span]:basis-full [&>span]:text-muted-foreground",
         )}
       >
         {children}

@@ -669,7 +669,7 @@ function buildStructuredOutputSchema(
   };
 }
 
-const decodeDecisionJson = Schema.decodeUnknownSync(Schema.UnknownFromJsonString);
+const decodeDecisionJson = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 
 function parseJsonObject(rawText: string): Record<string, unknown> | null {
   const trimmed = rawText.trim();

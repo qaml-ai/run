@@ -37,7 +37,8 @@ import {
 } from "../camelfs.ts";
 import { randomId } from "../crypto.ts";
 import { imageHeader, imageIntact } from "../lib/image-header.ts";
-import { sandboxNetworkKey, type NetworkPolicy } from "../lib/network-policy.ts";
+import { type NetworkPolicy } from "../lib/network-policy.ts";
+import { vmEgressKey, type EgressSecretBinding } from "../lib/egress-secrets.ts";
 import { assertSandboxPolicyConfirmed, sandboxPolicyKey, sandboxPolicyKeys } from "../lib/sandbox-policy.ts";
 import { deploymentVmSize, isVmSize, VM_SIZES, vmSizeKey, type VmSize } from "../lib/vm-size.ts";
 
@@ -178,6 +179,7 @@ export interface CamelFsClientLike {
     access?: WorkspaceAccess;
     environment?: { envKey: string; snapshotId: string };
     size?: VmSize;
+    egressSecrets?: EgressSecretBinding[];
   }): Promise<CamelFsVmInfo>;
   execVm(vmId: string, lineage: string, req: CamelFsVmExecRequest): Promise<CamelFsVmExecResult>;
   /** Throws when the backend cannot limit a VM's network (see `CamelFsClient.assertCanLimitNetwork`). */
@@ -199,6 +201,8 @@ export interface CamelFsExecutionEnvOptions {
   ensureRepo: () => Promise<{ repoId: string; lineage: string; branch: string }>;
   /** The agent's current network policy; bash runs only in a VM booted under it. */
   getNetwork?: () => NetworkPolicy | undefined;
+  /** The agent's vault environment variables (`lib/egress-secrets.ts`); bash runs only in a VM booted with them. */
+  getEgressSecrets?: () => EgressSecretBinding[] | undefined;
   /**
    * The agent's read-only workspace policy. bash runs only in a VM mounted under it (the container enforces it for
    * everything the command runs); the file tools here refuse writes to read-only paths with `workspace_read_only`.
@@ -229,6 +233,8 @@ export interface CamelFsExecutionEnvOptions {
   onVmExecStart?: (timeoutS: number) => void;
   /** A command's billable VM time and the instance type it is billed at (`billedInstanceType`). */
   onVmBillableMs?: (billableMs: number, size: VmSize) => void;
+  /** A command waited for its environment's build and/or a VM boot before it ran (RunUsage.environmentWaitMs, vmBootMs). */
+  onVmWait?: (wait: { environmentWaitMs: number; bootMs: number }) => void;
 }
 
 const WORKSPACE_ROOT = "/workspace";
@@ -1215,21 +1221,30 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
 
       try {
         const network = opts.getNetwork?.();
-        // Refused before any repository or VM work: a limited agent never runs a command with open egress.
-        if (network) cfs.assertCanLimitNetwork?.();
+        const egressSecrets = opts.getEgressSecrets?.() ?? [];
+        // Refused before any repository or VM work: a limited agent never runs a command with open egress, and an
+        // agent with vault environment variables only runs behind the gateway that substitutes them.
+        if (network || egressSecrets.length) cfs.assertCanLimitNetwork?.();
         const waitStartedAt = Date.now();
         const { repoId, lineage, branch } = await getRepoInfo();
         const repoMs = Date.now() - waitStartedAt;
         let bootServerMs: number | undefined;
 
         const access = opts.getWorkspaceAccess?.();
+        const envWaitStartedAt = Date.now();
         const environment = (await opts.resolveEnvironment?.()) ?? null;
+        const environmentWaitMs = environment ? Date.now() - envWaitStartedAt : 0;
         // The agent's own instance type (absent: the deployment's default), applied when its VM boots.
         const size = opts.getInstanceType?.() ?? null;
-        const vmAccess = { ...(hasWorkspacePolicy(access) ? { access } : {}), ...(environment ? { environment } : {}), ...(size ? { size } : {}) };
+        const vmAccess = {
+          ...(hasWorkspacePolicy(access) ? { access } : {}),
+          ...(environment ? { environment } : {}),
+          ...(size ? { size } : {}),
+          ...(egressSecrets.length ? { egressSecrets } : {}),
+        };
         // The policy a VM must run under, confirmed by the lineage DO on every boot; a cached VM is reused only when it
         // was booted under the same one (a cache entry from before policies counts as unrestricted and writable).
-        const policy = sandboxPolicyKeys(network, access, environment?.envKey, vmSizeKey(size));
+        const policy = sandboxPolicyKeys(network, access, environment?.envKey, vmSizeKey(size), egressSecrets);
         const policyKey = sandboxPolicyKey(policy);
         let session = opts.getVmSession?.(branch, policyKey) ?? null;
         let bootMs = 0;
@@ -1249,6 +1264,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           assertSandboxPolicyConfirmed("the workspace VM", policy, booted);
           opts.saveVmSession?.(branch, booted.vmId, booted.leaseExpiresAt, policyKey);
         }
+        if (environmentWaitMs > 0 || bootMs > 0) opts.onVmWait?.({ environmentWaitMs, bootMs });
         // How long this command waited for a VM before it could run: its repository and its own boot.
         if (repoMs + bootMs >= 100) {
           console.log(JSON.stringify({
@@ -1266,7 +1282,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           ...(options?.cwd && options.cwd !== WORKSPACE_ROOT ? { cwd: options.cwd } : {}),
           ...(options?.env && Object.keys(options.env).length > 0 ? { env: options.env } : {}),
           timeoutS: options?.timeout ? Math.min(Math.ceil(options.timeout), MAX_VM_EXEC_TIMEOUT_S) : 60,
-          networkKey: sandboxNetworkKey(network),
+          networkKey: vmEgressKey(network, egressSecrets),
           accessKey: workspaceAccessKey(access),
           envKey: environment?.envKey ?? "",
           sizeKey: vmSizeKey(size),

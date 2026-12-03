@@ -136,7 +136,7 @@ export async function runWorkersAi(env: Pick<Env, "AI">, model: string, input: u
   return Effect.runPromise(runWorkersAiRequest(env, model, input));
 }
 
-const decodeBindingBody = Schema.decodeUnknownSync(Schema.UnknownFromJsonString);
+const decodeBindingBody = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 
 /**
  * A fetch that answers pi-ai's Workers AI REST call from the `AI` binding: `{model, input}` is run with the exact

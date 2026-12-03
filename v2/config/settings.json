@@ -1510,6 +1510,16 @@
       }
     },
     {
+      "name": "STRIPE_AUTO_TOP_UP",
+      "kind": "var",
+      "workers": ["api"],
+      "required": "optional",
+      "feature": "billing",
+      "default": null,
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#billing-stripe",
+      "note": "Set to on for new enrollments and automatic charges. Enrolled accounts keep their off switch and payment protections when unset. Keep unset until the enable rule lands."
+    },
+    {
       "name": "STRIPE_BILLING_URL",
       "kind": "var",
       "workers": [
