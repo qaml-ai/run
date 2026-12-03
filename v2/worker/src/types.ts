@@ -243,7 +243,8 @@ export type BuiltinSuite =
   | "web_fetch"
   | "human"
   | "skills"
-  | "tool_search";
+  | "tool_search"
+  | "history";
 
 export interface CustomToolSpec {
   name: string;
@@ -296,6 +297,11 @@ export interface ToolIdentity {
 export interface QueueModeConfig {
   mode: "each" | "batch";
   windowMs: number;
+}
+
+/** The `history` tools (`pi/history-extension.ts`): on for every agent unless `enabled: false`. */
+export interface HistoryConfig {
+  enabled: boolean;
 }
 
 export interface DreamingConfig {
@@ -425,6 +431,8 @@ export interface AgentConfig {
   compactThresholdTokens?: number;
   compactOnIdle?: CompactOnIdleConfig;
   dreaming: DreamingConfig;
+  /** Absent: the history tools are on. `{ enabled: false }` turns them (and the index) off. */
+  history?: HistoryConfig;
   /** Where the browser tools run: Cloudflare Browser Run (default; `engine` picks the default engine) or the account's own `cdp` browser. */
   browser?: BrowserConfig;
   /** Which provider web_search uses (default: WEB_SEARCH_DEFAULT_PROVIDER, else cloudflare-ceramic), and an opt-in fallback list. */
@@ -489,6 +497,8 @@ export interface AgentUpsertInput {
   compactThresholdTokens?: number;
   compactOnIdle?: Partial<CompactOnIdleConfig> | null;
   dreaming?: Partial<DreamingConfig>;
+  /** `{ enabled: false }` opts the agent out of the history tools; `{ enabled: true }` or `null` is the default (on). */
+  history?: { enabled?: boolean } | null;
   /** `{ provider: "cloudflare", engine?: "kitesurf" | "chromium" }` or `{ provider: "cdp" }`; `null` clears it. */
   browser?: BrowserConfig | null;
   /** `{ provider?, fallback? }` for web_search; `null` clears it. */

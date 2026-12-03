@@ -19,6 +19,7 @@ import {
   type ContextView,
   type ConversationId,
   type EntryId,
+  type EntryRecord,
   type Extension,
   type HookApi,
   type JsonObject,
@@ -1258,6 +1259,11 @@ export interface CamelRunBillingExtensionOptions {
    * one-request summarizer. The task still completes (declined): the caller reads this to tell it from a no-op.
    */
   onCompactionFailed?: (event: { conversationId: number; taskId: number; reason: "summary_failed" | "spend_limit_exceeded"; message: string }) => void;
+  /**
+   * Text appended to a compaction summary, from the entries it replaces (the history builtin's hint). When it returns
+   * one, camelRun writes every summary itself (bounded summarizer), so the hint is never lost to pi's own summarizer.
+   */
+  compactionHint?: (entries: readonly EntryRecord[]) => string | undefined;
 }
 
 async function computeTotalSpentUsd(
@@ -1428,7 +1434,9 @@ export function createCamelRunBillingExtension(
           // pi-durable's own summarizer sends everything before the cut in one request. When that request could be
           // larger than the window (a long or imported thread, huge messages or tool-call arguments), summarize in
           // bounded chunks instead, on the same model; otherwise leave it to pi (undefined).
-          const fitsDefault = fitsSingleSummaryRequest(compaction.messages, model);
+          const hint = options.compactionHint?.(compaction.entries) || "";
+          // pi's own summarizer can't carry the hint: with one, camelRun writes the summary.
+          const fitsDefault = !hint && fitsSingleSummaryRequest(compaction.messages, model);
           // The run's spend limit before every summary request after the first check (a chunk, a retry, pi's own).
           const assertSpendLeft = async () => {
             const spend = await checkSpendExceeded(api, context);
@@ -1481,7 +1489,7 @@ export function createCamelRunBillingExtension(
                   if (responses > 0) await assertSpendLeft();
                 },
               });
-              return { kind: "summary" as const, summary };
+              return { kind: "summary" as const, summary: summary + hint };
             } catch (err) {
               if (signal?.aborted) throw err;
               console.warn("Bounded compaction failed", {
@@ -1604,7 +1612,7 @@ export function createCamelRunBillingExtension(
             return bounded();
           }
 
-          return { kind: "summary", summary };
+          return { kind: "summary", summary: summary + hint };
         },
       }),
     ],
@@ -2263,6 +2271,8 @@ async function upsertChildAgent(
     instructions: string;
     language?: string | null;
     builtins: BuiltinSuite[];
+    /** The parent's opt-out of the history tools (a child is on otherwise). */
+    history?: { enabled: false };
     builtinTools?: string[];
     network?: AgentConfig["network"];
     webTools?: AgentConfig["webTools"];
@@ -2302,7 +2312,7 @@ async function upsertChildAgent(
     instanceType: opts.instanceType ?? null,
   };
   const stub = getAgentStub(env, id);
-  await assertAgentPolicySupported(stub, policy);
+  await assertAgentPolicySupported(stub, policy, opts.history);
 
   if (!existingId) {
     const { token, tokenHash } = await mintAgentToken(tenantId, id);
@@ -2332,6 +2342,7 @@ async function upsertChildAgent(
     ...(opts.language !== undefined ? { language: opts.language } : {}),
     definition: opts.definitionSlug ?? undefined,
     builtins: opts.builtins,
+    ...(opts.history ? { history: opts.history } : {}),
     ...(opts.builtinTools ? { builtinTools: opts.builtinTools } : {}),
     // The parent's network policy (null clears a stale one), and its workspace policy: on the parent's repo a
     // writable child could change what the parent may not.
@@ -2555,6 +2566,8 @@ export function createCamelRunDelegateExtension(
         instructions,
         language: defCfg?.language !== undefined ? defCfg.language : config.language,
         builtins: childBuiltins,
+        // A child keeps its parent's (or its definition's) opt-out of the history tools.
+        ...((defCfg?.history ?? config.history)?.enabled === false ? { history: { enabled: false as const } } : {}),
         // A definition's own tool list applies with its suites; without suites the child takes the parent's.
         ...(defCfg?.builtins
           ? defCfg.builtinTools ? { builtinTools: defCfg.builtinTools.filter((t) => !DELEGATE_TOOLS.has(t)) } : {}
