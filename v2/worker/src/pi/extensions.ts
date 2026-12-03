@@ -69,6 +69,8 @@ import { fetchMcpWithRedirects, type McpCredentialsDropped } from "../lib/mcp-re
 import { computeRepoDiff } from "../lib/repo-diff.ts";
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../lib/webhook-url.ts";
 import { openToolHeaders } from "../lib/tool-header-seal.ts";
+import { splitAuthorization, vaultOAuthRefOf, VaultOAuthProvider } from "../compat/vault-oauth.ts";
+import { mcpUrlKey } from "../compat/vaults.ts";
 import {
   discoverMcpTools,
   invokeMcpTool,
@@ -1728,11 +1730,21 @@ async function discoverStandardMcpTools(
   const redirects = { server, network: options.agent.network, onCredentialsDropped: options.onCredentialsDropped };
   const client = new McpClient({ name: "camelrun-v2", version: "2.0.0" });
   // Sealed header values (V2-L16) are opened for each transport only; one that can't be opened fails the turn by name.
-  const headers = await openToolHeaders(options.env, options.agent.tenantId, { kind: "mcp", name: server.name }, server.headers);
-  // connect() takes no signal; the deadline, SSRF check, no-redirect, and size cap ride on the transport's fetch.
+  const opened = await openToolHeaders(options.env, options.agent.tenantId, { kind: "mcp", name: server.name }, server.headers);
+  // A vault `mcp_oauth` server: its token comes from a provider that refreshes it after a 401 (compat/vault-oauth.ts),
+  // shared by discovery and every call of this toolset, so a refreshed token is used by the requests after it.
+  const oauthRef = vaultOAuthRefOf(server.vaultOAuth);
+  const oauthUrlKey = oauthRef ? mcpUrlKey(server.url) : null;
+  const authProvider = oauthRef && oauthUrlKey
+    ? new VaultOAuthProvider(options.env, options.agent.tenantId, oauthRef, oauthUrlKey, splitAuthorization(opened).authorization)
+    : undefined;
+  const transportHeaders = (h: Record<string, string> | undefined) => (authProvider ? splitAuthorization(h).rest : h);
+  const headers = transportHeaders(opened);
+  // connect() takes no signal; the deadline, SSRF check, redirect checks and size cap ride on the transport's fetch.
   const transport = new StreamableHttpTransport({
     url: safeUrl,
     headers,
+    ...(authProvider ? { authProvider } : {}),
     openGetStream: false,
     fetch: createSafeMcpFetch(options.env, EGRESS_DEADLINES.mcpDiscoveryMs, fetchImpl, signal, undefined, redirects),
   });
@@ -1761,7 +1773,8 @@ async function discoverStandardMcpTools(
             const callClient = new McpClient({ name: "camelrun-v2", version: "2.0.0" });
             const callTransport = new StreamableHttpTransport({
               url: callUrl,
-              headers: await openToolHeaders(options.env, options.agent.tenantId, { kind: "mcp", name: server.name }, server.headers),
+              headers: transportHeaders(await openToolHeaders(options.env, options.agent.tenantId, { kind: "mcp", name: server.name }, server.headers)),
+              ...(authProvider ? { authProvider } : {}),
               openGetStream: false,
               fetch: createSafeMcpFetch(
                 options.env,
@@ -1819,6 +1832,12 @@ async function discoverStandardMcpTools(
     ) {
       throw streamableErr;
     }
+    // A vault OAuth refresh that failed is reported by its name; the stateless fallback would only resend the token
+    // the server just rejected.
+    if (isVaultOAuthError(streamableErr)) {
+      options.onDiscoveryError?.(server.name, streamableErr);
+      return [];
+    }
     // Fallback to stateless JSON-RPC discovery/invocation for lightweight HTTP MCP servers
     try {
       const discovered = await discoverMcpTools(
@@ -1864,6 +1883,15 @@ async function discoverStandardMcpTools(
   } finally {
     await client.close().catch(() => {});
   }
+}
+
+/** An error named by a vault OAuth refresh (`mcp_oauth_reauth_required`, `mcp_oauth_refresh_failed`), or one caused by it. */
+function isVaultOAuthError(err: unknown): boolean {
+  for (let e = err, i = 0; e && i < 5; e = (e as { cause?: unknown }).cause, i++) {
+    if (e instanceof ApiError && e.code.startsWith("mcp_oauth_")) return true;
+    if (e instanceof Error && /^mcp_oauth_(?:reauth_required|refresh_failed):/.test(e.message)) return true;
+  }
+  return false;
 }
 
 function buildSignedRuntimeMcpTool(

@@ -3,6 +3,8 @@ import { readResponseTextBounded } from "./lib/exec-output.ts";
 import { fetchMcpWithRedirects, type McpCredentialsDropped } from "./lib/mcp-redirect.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { openToolHeaders } from "./lib/tool-header-seal.ts";
+import { authorizationAfter401, vaultOAuthRefOf } from "./compat/vault-oauth.ts";
+import { mcpUrlKey } from "./compat/vaults.ts";
 import { toolImageContent } from "./tool-images.ts";
 import { z } from "zod";
 import { signToolIdentity, type ToolCallIdentity } from "./tool-identity.ts";
@@ -84,7 +86,8 @@ async function mcpRpcCall(
   }
 
   // Redirects are followed with every hop checked; the Authorization and custom headers stay on the server's origin.
-  const res = await fetchMcpWithRedirects(fetch, safeUrl.toString(), {
+  // A 401 from another origin is an error there (lib/mcp-redirect.ts), so a 401 here is the configured server's own.
+  const send = () => fetchMcpWithRedirects(fetch, safeUrl.toString(), {
     method: "POST",
     headers,
     body: JSON.stringify({
@@ -103,6 +106,15 @@ async function mcpRpcCall(
     network: identity.agent.network,
     onCredentialsDropped: identity.onCredentialsDropped,
   });
+  let res = await send();
+  // A vault `mcp_oauth` server that rejects the token: ask for a refreshed one and retry once (compat/vault-oauth.ts).
+  const oauthRef = !server.auth ? vaultOAuthRefOf(server.vaultOAuth) : null;
+  const urlKey = oauthRef ? mcpUrlKey(server.url) : null;
+  if (res.status === 401 && oauthRef && urlKey) {
+    await res.body?.cancel().catch(() => {});
+    headers.set("Authorization", await authorizationAfter401(identity.env, identity.agent.tenantId, oauthRef, urlKey, headers.get("Authorization") ?? undefined));
+    res = await send();
+  }
 
   if (!res.ok) {
     const errText = await readResponseTextBounded(res, EGRESS_DEADLINES.mcpResponseBytes);

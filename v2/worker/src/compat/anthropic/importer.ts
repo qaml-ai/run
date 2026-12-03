@@ -815,8 +815,8 @@ export async function importFromAnthropic(body: Json, sink: ImportSink, opts: Im
           status: "needs_action",
           reason: `vault '${name}': its credentials are write-only at Anthropic, so none were copied`,
           next_step:
-            "Create the vault in camelRun (POST /v1/vaults) and re-enter each static_bearer credential (POST /v1/vaults/:id/credentials); " +
-            "mcp_oauth and environment_variable credentials are refused (store an OAuth access token as static_bearer). Model keys go in PUT /v2/providers/:provider",
+            "Create the vault in camelRun (POST /v1/vaults) and re-enter each static_bearer and mcp_oauth credential (POST /v1/vaults/:id/credentials); " +
+            "environment_variable credentials are refused. Model keys go in PUT /v2/providers/:provider",
           docs: DOCS.secrets,
         });
       }

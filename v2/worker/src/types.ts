@@ -277,6 +277,12 @@ export interface McpServerSpec {
   /** Remote tool names never registered (applied after `allowTools`); every other tool the server reports is. */
   denyTools?: string[];
   deferred?: boolean;
+  /**
+   * Set by the compatibility facades on a server whose `Authorization` is a vault `mcp_oauth` credential's access token
+   * (`compat/vault-oauth.ts`): on a 401 the agent's MCP client asks the account's object for a refreshed token (only
+   * for this credential, only for this server's URL) and retries once.
+   */
+  vaultOAuth?: { facade: "cma" | "oai"; credentialId: string };
 }
 
 export interface ToolIdentity {

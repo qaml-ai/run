@@ -2,26 +2,41 @@
  * Vaults for the compatibility facades (`/anthropic/v1/vaults`, `/openai/v1/vaults`): a vault holds credentials for MCP
  * servers, and a session that names the vault (`vault_ids`) sends each credential to the MCP server it is bound to.
  *
- * camelRun supports one credential type: a static bearer token bound to one MCP server URL. Each facade refuses the
- * others with an explicit 400 (OAuth credentials need a refresh flow camelRun does not run; environment-variable
- * credentials need an egress proxy that substitutes secrets, which camelRun's sandbox does not have).
+ * camelRun supports two credential types, each bound to one MCP server URL: a static bearer token (`static_bearer`)
+ * and an OAuth access token that camelRun refreshes (`mcp_oauth`, `compat/vault-oauth.ts`). Each facade refuses
+ * environment-variable credentials with an explicit 400 (they need an egress proxy that substitutes secrets).
  *
  * Storage: facade documents in the caller's own TenantDO (`compat_docs`), so a vault id never resolves in another
  * tenant. `<prefix>.vault` holds a vault, `<prefix>.vault_credential` a credential (parent: its vault), and
  * `<prefix>.vault_key` one row per active credential's (vault, MCP server URL), written `ifAbsent`, so two active
- * credentials of a vault can never share a URL. The token is sealed with VAULT_SECRET (AES-GCM) bound to the tenant and
- * the credential id: the ciphertext opens only for that record. Reads never return it; archiving a credential drops it.
+ * credentials of a vault can never share a URL. Every secret (a token, an access token, a refresh token, a client
+ * secret) is sealed with VAULT_SECRET (AES-GCM) bound to the tenant, the credential id and the secret's role: the
+ * ciphertext opens only for that record and that field. Reads never return one; archiving a credential drops them.
+ * An `mcp_oauth` credential is written compare-and-set on its `updated_at` (`TenantDO.vaultCredentialCas`), so an
+ * update and a refresh running at once never overwrite each other's tokens.
  *
- * Use: when a session starts (and again before each turn the facade starts, so a rotated, archived or deleted
- * credential takes effect at the next turn), the session's MCP servers are matched to the active credentials of its
- * vaults by normalized URL, and a match becomes that server's `Authorization: Bearer <token>` header on the session's
- * camelRun agent (as any MCP header set through /v2: stored with the agent, redacted on read, sent only to that
- * server's URL, never into the sandbox). MCP calls refuse redirects, so the header never follows one elsewhere.
+ * Use: when a session starts (and again before each turn the facade starts, so a rotated, refreshed, archived or
+ * deleted credential takes effect at the next turn), the session's MCP servers are matched to the active credentials
+ * of its vaults by normalized URL, and a match becomes that server's `Authorization: Bearer <token>` header on the
+ * session's camelRun agent (as any MCP header set through /v2: stored with the agent, redacted on read, sent only to
+ * that server's URL, never into the sandbox). MCP calls refuse redirects, so the header never follows one elsewhere.
+ * An `mcp_oauth` token that expires within `REFRESH_MARGIN_MS` is refreshed before the turn, and the server also gets
+ * a `vaultOAuth` reference, with which the agent's MCP client asks for a refresh when the server answers 401.
  */
 import { openSecretBound, sealSecretBound, vaultSecret } from "../crypto.ts";
 import { assertSafeWebhookUrl } from "../lib/webhook-url.ts";
 import type { getTenantStub } from "../tenant-do.ts";
 import type { Env, McpServerSpec } from "../types.ts";
+import {
+  askVaultOAuthToken,
+  clientSecretAad,
+  needsRefreshSoon,
+  refreshAad,
+  type OAuthRefreshConfig,
+  type OAuthState,
+  type TokenEndpointAuthType,
+  type VaultOAuthRef,
+} from "./vault-oauth.ts";
 
 /** The vendors' limit (both document 20). */
 export const MAX_CREDENTIALS_PER_VAULT = 20;
@@ -36,6 +51,8 @@ export interface VaultErrors {
   invalid(message: string, param?: string): Error;
   notFound(kind: "vault" | "credential", id: string): Error;
   conflict(message: string, param?: string): Error;
+  /** A retryable refusal (503): the account's object runs older code (deferred updates). */
+  unavailable(message: string): Error;
 }
 
 export interface VaultScope {
@@ -62,7 +79,7 @@ export interface CredentialRecord {
   vault_id: string;
   name: string | null;
   metadata: Record<string, string>;
-  auth_type: "static_bearer";
+  auth_type: "static_bearer" | "mcp_oauth";
   /** As the caller wrote it (after the SSRF check). */
   mcp_server_url: string;
   /** The URL as matched (`mcpUrlKey`). */
@@ -70,8 +87,10 @@ export interface CredentialRecord {
   created_at: number;
   updated_at: number;
   archived_at: number | null;
-  /** The sealed token; null once archived. Never rendered. */
+  /** The sealed token (an `mcp_oauth` credential's access token); null once archived. Never rendered. */
   sealed: string | null;
+  /** `mcp_oauth` only: expiry, refresh configuration and its sealed secrets (`compat/vault-oauth.ts`). */
+  oauth?: OAuthState;
 }
 
 const nsVault = (s: VaultScope) => `${s.prefix}.vault`;
@@ -79,6 +98,7 @@ const nsCredential = (s: VaultScope) => `${s.prefix}.vault_credential`;
 const nsKey = (s: VaultScope) => `${s.prefix}.vault_key`;
 const keyId = (vaultId: string, urlKey: string) => `${vaultId} ${urlKey}`;
 const aad = (s: VaultScope, credentialId: string) => `vault-credential:${s.tenantId}:${s.prefix}:${credentialId}`;
+const CAS_ATTEMPTS = 5;
 
 /**
  * The form two MCP URLs are compared in, as Anthropic documents its matching: scheme and host lowercased, a default
@@ -190,13 +210,127 @@ async function putCredential(s: VaultScope, cred: CredentialRecord): Promise<voi
   await s.tenant.compatPut(nsCredential(s), cred.id, { credential: cred }, cred.vault_id);
 }
 
-/** Creates a static bearer credential: the vault must be active, under 20 active credentials, and its URL free. */
+/** An `mcp_oauth` credential's secrets and settings as given on create. */
+export interface OAuthCreateInput {
+  accessToken: string;
+  /** Unix ms, or null when unknown. */
+  expiresAt: number | null;
+  refresh: null | { config: OAuthRefreshConfig; refreshToken: string; clientSecret: string | null };
+}
+
+/** What an update changes of an `mcp_oauth` credential. `undefined` keeps a field; `expiresAt: null` clears the expiry. */
+export interface OAuthPatch {
+  accessToken?: string;
+  expiresAt?: number | null;
+  refreshToken?: string;
+  /** null: send no scope. */
+  scope?: string | null;
+  clientSecret?: string;
+}
+
+const MAX_CLIENT_ID_CHARS = 1024;
+const MAX_SCOPE_CHARS = 4096;
+
+function optionalString(s: VaultScope, raw: unknown, param: string, max: number): string | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  if (typeof raw !== "string" || raw.length > max || /[\r\n\0]/.test(raw)) throw s.errors.invalid(`${param} must be a string of at most ${max} characters without line breaks`, param);
+  return raw;
+}
+
+/** An RFC 3339 time (Unix ms). `future`: it must be later than now (Anthropic). */
+export function parseExpiresAt(s: VaultScope, raw: unknown, param: string, future: boolean): number | null | undefined {
+  if (raw === undefined) return undefined;
+  if (raw === null) return null;
+  const ms = typeof raw === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.test(raw) ? Date.parse(raw) : NaN;
+  if (!Number.isFinite(ms)) throw s.errors.invalid(`${param} must be an RFC 3339 timestamp`, param);
+  if (future && ms <= Date.now()) throw s.errors.invalid(`${param} must be in the future`, param);
+  return ms;
+}
+
+/** `token_endpoint`: the runtime's SSRF guard (https, public host, no credentials), as for MCP server URLs. */
+export function parseTokenEndpoint(s: VaultScope, raw: unknown, param: string): string {
+  try {
+    return assertSafeWebhookUrl(raw, s.env).toString();
+  } catch (err) {
+    throw s.errors.invalid(`${param}: ${err instanceof Error ? err.message.replace(/^Webhook URLs?/, "The token endpoint") : "invalid URL"}`, param);
+  }
+}
+
+/**
+ * `auth` of an `mcp_oauth` create (both vendors' shapes): `access_token`, optional `expires_at` and an optional
+ * `refresh` block (`client_id`, `refresh_token`, `token_endpoint`, `token_endpoint_auth`, `scope`, `resource`).
+ */
+export function parseOAuthCreate(s: VaultScope, auth: Record<string, unknown>, opts: { futureExpiry: boolean }): OAuthCreateInput {
+  const accessToken = parseBearerToken(s, auth.access_token, "auth.access_token");
+  const expiresAt = parseExpiresAt(s, auth.expires_at, "auth.expires_at", opts.futureExpiry) ?? null;
+  const r = auth.refresh;
+  if (r === undefined || r === null) return { accessToken, expiresAt, refresh: null };
+  if (typeof r !== "object" || Array.isArray(r)) throw s.errors.invalid("auth.refresh must be an object", "auth.refresh");
+  const refresh = r as Record<string, unknown>;
+  const clientId = refresh.client_id;
+  if (typeof clientId !== "string" || !clientId || clientId.length > MAX_CLIENT_ID_CHARS || /[\r\n\0]/.test(clientId)) {
+    throw s.errors.invalid(`auth.refresh.client_id must be a string of 1 to ${MAX_CLIENT_ID_CHARS} characters`, "auth.refresh.client_id");
+  }
+  const refreshToken = parseBearerToken(s, refresh.refresh_token, "auth.refresh.refresh_token");
+  const tokenEndpoint = parseTokenEndpoint(s, refresh.token_endpoint, "auth.refresh.token_endpoint");
+  const tea = refresh.token_endpoint_auth as Record<string, unknown> | undefined;
+  if (!tea || typeof tea !== "object" || Array.isArray(tea)) throw s.errors.invalid("auth.refresh.token_endpoint_auth is required", "auth.refresh.token_endpoint_auth");
+  let type: TokenEndpointAuthType;
+  let clientSecret: string | null = null;
+  if (tea.type === "none") type = "none";
+  else if (tea.type === "client_secret_basic" || tea.type === "client_secret_post") {
+    type = tea.type;
+    clientSecret = parseBearerToken(s, tea.client_secret, "auth.refresh.token_endpoint_auth.client_secret");
+  } else {
+    throw s.errors.invalid("auth.refresh.token_endpoint_auth.type must be none, client_secret_basic or client_secret_post", "auth.refresh.token_endpoint_auth.type");
+  }
+  const scope = optionalString(s, refresh.scope, "auth.refresh.scope", MAX_SCOPE_CHARS) || null;
+  const resourceRaw = optionalString(s, refresh.resource, "auth.refresh.resource", 2048) || null;
+  if (resourceRaw !== null) {
+    let u: URL | null = null;
+    try {
+      u = new URL(resourceRaw);
+    } catch {}
+    // RFC 8707: an absolute URI without a fragment.
+    if (!u || u.hash) throw s.errors.invalid("auth.refresh.resource must be an absolute URI without a fragment", "auth.refresh.resource");
+  }
+  return {
+    accessToken,
+    expiresAt,
+    refresh: { config: { client_id: clientId, token_endpoint: tokenEndpoint, token_endpoint_auth: type, scope, resource: resourceRaw }, refreshToken, clientSecret },
+  };
+}
+
+/** The vendors' rendering of an `mcp_oauth` refresh block (no secret). */
+export function renderRefresh(c: CredentialRecord): Record<string, unknown> | null {
+  const r = c.oauth?.refresh;
+  if (!r) return null;
+  return { client_id: r.client_id, resource: r.resource, scope: r.scope, token_endpoint: r.token_endpoint, token_endpoint_auth: { type: r.token_endpoint_auth } };
+}
+
+/**
+ * Before an `mcp_oauth` credential is written: the account's object must run code that refreshes it (deferred
+ * updates, 24 h). Older code would store the credential but could never refresh it, so it is refused, retryably.
+ */
+export async function assertVaultOAuthSupported(s: VaultScope): Promise<void> {
+  const tenant = s.tenant as unknown as { vaultOAuthSupport?: () => Promise<{ version: number }> };
+  const support = await Promise.resolve()
+    .then(() => tenant.vaultOAuthSupport?.())
+    .catch(() => null);
+  if (support && support.version >= 1) return;
+  throw s.errors.unavailable("mcp_oauth credentials cannot be stored yet: the account's object runs code from before vault OAuth refresh (a rollout is in progress); nothing was changed. Retry shortly");
+}
+
+/** Creates a credential: the vault must be active, under 20 active credentials, and its URL free. */
 export async function createCredential(
   s: VaultScope,
   vault: VaultRecord,
-  input: { id: string; name: string | null; metadata: Record<string, string>; url: { url: string; key: string }; token: string },
+  input: { id: string; name: string | null; metadata: Record<string, string>; url: { url: string; key: string }; token: string } |
+    { id: string; name: string | null; metadata: Record<string, string>; url: { url: string; key: string }; oauth: OAuthCreateInput },
 ): Promise<CredentialRecord> {
   if (vault.archived_at) throw s.errors.invalid(`Vault '${vault.id}' is archived`);
+  if ("oauth" in input) await assertVaultOAuthSupported(s);
   const active = (await allCredentials(s, vault.id)).filter((c) => !c.archived_at);
   if (active.length >= MAX_CREDENTIALS_PER_VAULT) {
     throw s.errors.invalid(`A vault holds at most ${MAX_CREDENTIALS_PER_VAULT} active credentials`);
@@ -206,19 +340,32 @@ export async function createCredential(
     throw s.errors.conflict(`The vault already has an active credential for ${input.url.url}; archive it to replace it`, "mcp_server_url");
   }
   const now = Date.now();
+  const secret = vaultSecret(s.env);
+  const bound = aad(s, input.id);
   const cred: CredentialRecord = {
     id: input.id,
     vault_id: vault.id,
     name: input.name,
     metadata: input.metadata,
-    auth_type: "static_bearer",
+    auth_type: "oauth" in input ? "mcp_oauth" : "static_bearer",
     mcp_server_url: input.url.url,
     url_key: input.url.key,
     created_at: now,
     updated_at: now,
     archived_at: null,
-    sealed: await sealSecretBound(input.token, vaultSecret(s.env), aad(s, input.id)),
+    sealed: await sealSecretBound("oauth" in input ? input.oauth.accessToken : input.token, secret, bound),
   };
+  if ("oauth" in input) {
+    const r = input.oauth.refresh;
+    cred.oauth = {
+      expires_at: input.oauth.expiresAt,
+      refresh: r ? r.config : null,
+      sealed_refresh: r ? await sealSecretBound(r.refreshToken, secret, refreshAad(bound)) : null,
+      sealed_client_secret: r?.clientSecret ? await sealSecretBound(r.clientSecret, secret, clientSecretAad(bound)) : null,
+      reauth_required_at: null,
+      last_refresh: null,
+    };
+  }
   try {
     await putCredential(s, cred);
   } catch (err) {
@@ -228,26 +375,76 @@ export async function createCredential(
   return cred;
 }
 
-/** Updates a credential's token, name or metadata. An archived credential cannot be updated. */
+/** The OAuth fields of `cred` with `patch` applied (secrets sealed). New secrets clear the re-authorization mark. */
+async function applyOAuthPatch(s: VaultScope, cred: CredentialRecord, patch: OAuthPatch): Promise<Pick<CredentialRecord, "sealed" | "oauth">> {
+  const oauth: OAuthState = { ...cred.oauth! };
+  const secret = vaultSecret(s.env);
+  const bound = aad(s, cred.id);
+  let sealed = cred.sealed;
+  if (patch.accessToken !== undefined) sealed = await sealSecretBound(patch.accessToken, secret, bound);
+  if (patch.expiresAt !== undefined) oauth.expires_at = patch.expiresAt;
+  if (patch.refreshToken !== undefined || patch.scope !== undefined || patch.clientSecret !== undefined) {
+    if (!oauth.refresh) throw s.errors.invalid(`Credential '${cred.id}' has no refresh configuration (create a credential with auth.refresh to refresh)`, "auth.refresh");
+  }
+  if (patch.refreshToken !== undefined) oauth.sealed_refresh = await sealSecretBound(patch.refreshToken, secret, refreshAad(bound));
+  if (patch.scope !== undefined) oauth.refresh = { ...oauth.refresh!, scope: patch.scope };
+  if (patch.clientSecret !== undefined) {
+    if (oauth.refresh!.token_endpoint_auth === "none") {
+      throw s.errors.invalid(`Credential '${cred.id}' authenticates to its token endpoint with 'none'; a client secret cannot be set`, "auth.refresh.token_endpoint_auth");
+    }
+    oauth.sealed_client_secret = await sealSecretBound(patch.clientSecret, secret, clientSecretAad(bound));
+  }
+  if (patch.accessToken !== undefined || patch.refreshToken !== undefined || patch.clientSecret !== undefined) oauth.reauth_required_at = null;
+  return { sealed, oauth };
+}
+
+/** Updates a credential's token (or OAuth secrets and settings), name or metadata. An archived credential cannot be updated. */
 export async function updateCredential(
   s: VaultScope,
   cred: CredentialRecord,
-  patch: { token?: string; name?: string | null; metadata?: Record<string, string> },
+  patch: { token?: string; oauth?: OAuthPatch; name?: string | null; metadata?: Record<string, string> },
 ): Promise<CredentialRecord> {
   if (cred.archived_at) throw s.errors.invalid(`Credential '${cred.id}' is archived`);
-  const next: CredentialRecord = { ...cred, updated_at: Date.now() };
-  if (patch.name !== undefined) next.name = patch.name;
-  if (patch.metadata !== undefined) next.metadata = patch.metadata;
-  if (patch.token !== undefined) next.sealed = await sealSecretBound(patch.token, vaultSecret(s.env), aad(s, cred.id));
-  await putCredential(s, next);
-  return next;
+  if (cred.auth_type !== "mcp_oauth") {
+    const next: CredentialRecord = { ...cred, updated_at: Date.now() };
+    if (patch.name !== undefined) next.name = patch.name;
+    if (patch.metadata !== undefined) next.metadata = patch.metadata;
+    if (patch.token !== undefined) next.sealed = await sealSecretBound(patch.token, vaultSecret(s.env), aad(s, cred.id));
+    await putCredential(s, next);
+    return next;
+  }
+  // `mcp_oauth`: compare-and-set against a refresh that may be writing the same record.
+  await assertVaultOAuthSupported(s);
+  let current = cred;
+  for (let i = 0; i < CAS_ATTEMPTS; i++) {
+    const next: CredentialRecord = { ...current, ...(patch.oauth ? await applyOAuthPatch(s, current, patch.oauth) : {}), updated_at: Math.max(Date.now(), current.updated_at + 1) };
+    if (patch.name !== undefined) next.name = patch.name;
+    if (patch.metadata !== undefined) next.metadata = patch.metadata;
+    if (await casCredential(s, current, next)) return next;
+    current = await getCredential(s, cred.vault_id, cred.id);
+    if (current.archived_at) throw s.errors.invalid(`Credential '${cred.id}' is archived`);
+  }
+  throw s.errors.conflict(`Credential '${cred.id}' changed while it was being updated; retry`);
 }
 
-/** Archives a credential: its secret is purged and its URL freed for a replacement; the record stays. */
+async function casCredential(s: VaultScope, expected: CredentialRecord, next: CredentialRecord): Promise<boolean> {
+  const tenant = s.tenant as unknown as {
+    vaultCredentialCas(ns: string, id: string, expectedUpdatedAt: number, credential: CredentialRecord, parent: string): Promise<boolean>;
+  };
+  return tenant.vaultCredentialCas(nsCredential(s), expected.id, expected.updated_at, next, expected.vault_id);
+}
+
+/** Archives a credential: its secrets are purged and its URL freed for a replacement; the record stays. */
 export async function archiveCredential(s: VaultScope, cred: CredentialRecord): Promise<CredentialRecord> {
   if (cred.archived_at) return cred;
-  const now = Date.now();
-  const next: CredentialRecord = { ...cred, sealed: null, archived_at: now, updated_at: now };
+  const now = Math.max(Date.now(), cred.updated_at + 1);
+  const next: CredentialRecord = {
+    ...cred,
+    sealed: null,
+    ...(cred.oauth ? { oauth: { ...cred.oauth, sealed_refresh: null, sealed_client_secret: null } } : {}),
+    archived_at: now,
+    updated_at: now,
+  };
   await putCredential(s, next);
   await s.tenant.compatDelete(nsKey(s), keyId(cred.vault_id, cred.url_key));
   return next;
@@ -344,7 +541,42 @@ export async function bindSessionCredentials(
       }
     }
   }
+  await refreshExpiring(s, bound);
   return bound;
+}
+
+/**
+ * Refreshes each bound `mcp_oauth` credential whose access token expires within the margin (`compat/vault-oauth.ts`),
+ * through the account's object (one refresh per credential at a time), and binds the refreshed record. A refresh that
+ * fails leaves the binding as it was and is logged: the MCP call that then gets a 401 fails with the refresh's named
+ * error (`mcp_oauth_reauth_required` or `mcp_oauth_refresh_failed`), so a failure is never silent.
+ */
+async function refreshExpiring(s: VaultScope, bound: Map<string, CredentialRecord>): Promise<void> {
+  const done = new Map<string, CredentialRecord>();
+  for (const [name, cred] of bound) {
+    if (cred.auth_type !== "mcp_oauth" || !needsRefreshSoon(cred.oauth)) continue;
+    const already = done.get(cred.id);
+    if (already) {
+      bound.set(name, already);
+      continue;
+    }
+    const res = await askVaultOAuthToken(s.tenant as unknown as Parameters<typeof askVaultOAuthToken>[0], {
+      facade: s.prefix,
+      credentialId: cred.id,
+      tenantId: s.tenantId,
+      reason: "expiring",
+    });
+    if (!res.ok) {
+      console.warn(JSON.stringify({ event: "vault_oauth_pre_turn_refresh_failed", facade: s.prefix, credentialId: cred.id, code: res.code }));
+      continue;
+    }
+    const doc = await s.tenant.compatGet(nsCredential(s), cred.id);
+    const fresh = doc ? (doc.credential as CredentialRecord) : null;
+    if (fresh && !fresh.archived_at && fresh.sealed) {
+      bound.set(name, fresh);
+      done.set(cred.id, fresh);
+    }
+  }
 }
 
 /** The `Authorization` header value of each bound server, opened from the vault. Never log the result. */
@@ -354,6 +586,13 @@ export async function bearerHeaders(s: VaultScope, bound: Map<string, Credential
     if (!cred.sealed) continue;
     out.set(name, `Bearer ${await openSecretBound(cred.sealed, vaultSecret(s.env), aad(s, cred.id))}`);
   }
+  return out;
+}
+
+/** The `vaultOAuth` reference of each server bound to an `mcp_oauth` credential (its MCP client refreshes on a 401). */
+export function vaultOAuthRefs(s: VaultScope, bound: Map<string, CredentialRecord>): Map<string, VaultOAuthRef> {
+  const out = new Map<string, VaultOAuthRef>();
+  for (const [name, cred] of bound) if (cred.auth_type === "mcp_oauth" && cred.sealed) out.set(name, { facade: s.prefix, credentialId: cred.id });
   return out;
 }
 
@@ -367,14 +606,21 @@ export function bindingFingerprint(bound: Map<string, CredentialRecord>): Record
  * the header removed); a server that was bound before (`previous`) and is not now loses its `Authorization`. Other
  * headers are kept.
  */
-export function applyVaultHeaders(servers: McpServerSpec[], auth: Map<string, string>, previous: Iterable<string> = []): McpServerSpec[] {
+export function applyVaultHeaders(
+  servers: McpServerSpec[],
+  auth: Map<string, string>,
+  previous: Iterable<string> = [],
+  oauth: Map<string, VaultOAuthRef> = new Map(),
+): McpServerSpec[] {
   const prev = new Set(previous);
   return servers.map((sv) => {
     const value = auth.get(sv.name);
-    if (value === undefined && !prev.has(sv.name)) return sv;
-    const headers = Object.fromEntries(Object.entries(sv.headers ?? {}).filter(([k]) => k.toLowerCase() !== "authorization"));
+    const ref = oauth.get(sv.name);
+    // A server that is not bound now loses a stale `vaultOAuth` reference too.
+    if (value === undefined && !prev.has(sv.name) && !sv.vaultOAuth) return sv;
+    const headers = Object.fromEntries(Object.entries(sv.headers ?? {}).filter(([k]) => value === undefined && !prev.has(sv.name) ? true : k.toLowerCase() !== "authorization"));
     if (value !== undefined) headers.Authorization = value;
-    const { headers: _old, ...rest } = sv;
-    return Object.keys(headers).length > 0 ? { ...rest, headers } : rest;
+    const { headers: _old, vaultOAuth: _ref, ...rest } = sv;
+    return { ...rest, ...(Object.keys(headers).length > 0 ? { headers } : {}), ...(value !== undefined && ref ? { vaultOAuth: ref } : {}) };
   });
 }

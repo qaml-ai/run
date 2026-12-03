@@ -2,9 +2,10 @@
  * OpenAI Agents API vaults (`/openai/v1/vaults`, `…/credentials`) in the shapes of `openai` 7.66.0
  * (`resources/beta/agents/vaults/`), on the shared vault core (`compat/vaults.ts`), and a session's `vault_ids`.
  *
- * Supported: `static_bearer` credentials (a token bound to one `mcp_server_url`). Refused with a 400, never stored:
- * `mcp_oauth` (camelRun does not run the OAuth refresh flow for vault credentials) and `environment_variable` (camelRun's
- * sandbox has no egress proxy that substitutes a secret). Reads never return a token.
+ * Supported: `static_bearer` credentials (a token bound to one `mcp_server_url`) and `mcp_oauth` credentials (an access
+ * token camelRun refreshes with the credential's refresh token, `compat/vault-oauth.ts`). Refused with a 400, never
+ * stored: `environment_variable` (camelRun's sandbox has no egress proxy that substitutes a secret). Reads never return
+ * a token, refresh token or client secret.
  *
  * Binding, as OpenAI documents it: an MCP tool uses the attached credential its `credential_id` names (it must be bound
  * to the tool's `server_url`), or, without one, the only attached credential whose URL matches; several matches are a
@@ -13,7 +14,7 @@
  */
 import type { Context, Hono } from "hono";
 import { randomId } from "../../crypto.ts";
-import type { Env } from "../../types.ts";
+import type { Env, McpServerSpec } from "../../types.ts";
 import {
   bearerHeaders,
   bindingFingerprint,
@@ -27,11 +28,16 @@ import {
   listVaults,
   MAX_SESSION_VAULTS,
   parseBearerToken,
+  parseExpiresAt,
   parseMcpServerUrl,
+  parseOAuthCreate,
+  renderRefresh,
   putVault,
   resolveSessionVaults,
   updateCredential,
+  vaultOAuthRefs,
   type CredentialRecord,
+  type OAuthPatch,
   type VaultRecord,
   type VaultScope,
 } from "../vaults.ts";
@@ -51,6 +57,7 @@ export function vaultScope(ctx: Ctx): VaultScope {
       invalid: (m, param) => invalid(m, param ?? null),
       notFound: (kind, id) => notFound(kind === "vault" ? "vault" : "credential", id),
       conflict: (m, param) => new OpenAICompatError(409, "conflict_error", m, "conflict", param ?? null),
+      unavailable: (m) => new OpenAICompatError(503, "server_error", m, "service_unavailable", null),
     },
   };
 }
@@ -59,12 +66,19 @@ export function renderVault(v: VaultRecord): Json {
   return { id: v.id, object: "vault", created_at: nowSec(v.created_at), metadata: v.metadata, name: v.name };
 }
 
-/** `Credential`: the auth's type and URL, never its token. */
+/** `Credential`: the auth's type, URL and (OAuth) its public refresh settings, never a secret. */
 export function renderCredential(c: CredentialRecord): Json {
   return {
     id: c.id,
     object: "vault.credential",
-    auth: { type: "static_bearer", mcp_server_url: c.mcp_server_url },
+    auth: c.auth_type === "mcp_oauth"
+      ? {
+          type: "mcp_oauth",
+          expires_at: c.oauth?.expires_at ? new Date(c.oauth.expires_at).toISOString() : null,
+          mcp_server_url: c.mcp_server_url,
+          refresh: renderRefresh(c),
+        }
+      : { type: "static_bearer", mcp_server_url: c.mcp_server_url },
     created_at: nowSec(c.created_at),
     metadata: c.metadata,
     name: c.name ?? "",
@@ -74,12 +88,6 @@ export function renderCredential(c: CredentialRecord): Json {
 }
 
 function refuseAuthType(type: unknown): never {
-  if (type === "mcp_oauth") {
-    throw unsupported(
-      "mcp_oauth vault credentials (camelRun does not run the OAuth refresh flow for vault credentials; store the current access token as a static_bearer credential and rotate it)",
-      "auth.type",
-    );
-  }
   if (type === "environment_variable") {
     throw unsupported(
       "environment_variable vault credentials (camelRun's sandbox has no egress proxy that substitutes a secret, and putting the value in the sandbox would expose it to the code the agent runs)",
@@ -87,6 +95,45 @@ function refuseAuthType(type: unknown): never {
     );
   }
   throw invalid("`auth.type` must be static_bearer, mcp_oauth or environment_variable.", "auth.type");
+}
+
+/**
+ * `RotateVaultCredentialAuthParamMcpOauth`: a new `access_token` without `expires_at` clears the stored expiry (OpenAI);
+ * `expires_at: null` clears it too. `refresh.refresh_token` (null keeps), `refresh.scope` (omit keeps, null clears)
+ * and `refresh.token_endpoint_auth.client_secret` (for the credential's own method; null keeps).
+ */
+function oauthPatch(s: VaultScope, cred: CredentialRecord, auth: Json): OAuthPatch {
+  const patch: OAuthPatch = {};
+  if (auth.access_token !== undefined && auth.access_token !== null) patch.accessToken = parseBearerToken(s, auth.access_token, "auth.access_token");
+  const exp = parseExpiresAt(s, auth.expires_at, "auth.expires_at", false);
+  if (exp !== undefined) patch.expiresAt = exp;
+  else if (patch.accessToken !== undefined) patch.expiresAt = null;
+  const r = auth.refresh;
+  if (r !== undefined && r !== null) {
+    if (typeof r !== "object" || Array.isArray(r)) throw invalid("`auth.refresh` must be an object.", "auth.refresh");
+    const refresh = r as Json;
+    for (const locked of ["token_endpoint", "client_id", "resource"]) {
+      if (refresh[locked] !== undefined) throw invalid(`\`auth.refresh.${locked}\` cannot be changed; create a new credential.`, `auth.refresh.${locked}`);
+    }
+    if (refresh.refresh_token !== undefined && refresh.refresh_token !== null) patch.refreshToken = parseBearerToken(s, refresh.refresh_token, "auth.refresh.refresh_token");
+    if (refresh.scope !== undefined) {
+      if (refresh.scope !== null && (typeof refresh.scope !== "string" || !refresh.scope || refresh.scope.length > 4096 || /[\r\n\0]/.test(refresh.scope))) {
+        throw invalid("`auth.refresh.scope` must be a non-empty string or null.", "auth.refresh.scope");
+      }
+      patch.scope = refresh.scope as string | null;
+    }
+    const tea = refresh.token_endpoint_auth as Json | undefined | null;
+    if (tea !== undefined && tea !== null) {
+      if (typeof tea !== "object" || Array.isArray(tea) || (tea.type !== "client_secret_basic" && tea.type !== "client_secret_post")) {
+        throw invalid("`auth.refresh.token_endpoint_auth.type` must be client_secret_basic or client_secret_post.", "auth.refresh.token_endpoint_auth.type");
+      }
+      if (cred.oauth?.refresh && tea.type !== cred.oauth.refresh.token_endpoint_auth) {
+        throw invalid(`\`auth.refresh.token_endpoint_auth.type\` must be the credential's method (${cred.oauth.refresh.token_endpoint_auth}).`, "auth.refresh.token_endpoint_auth.type");
+      }
+      if (tea.client_secret !== undefined && tea.client_secret !== null) patch.clientSecret = parseBearerToken(s, tea.client_secret, "auth.refresh.token_endpoint_auth.client_secret");
+    }
+  }
+  return patch;
 }
 
 function vaultName(raw: unknown, param: string, required: boolean): string | null | undefined {
@@ -218,14 +265,16 @@ export function registerVaultRoutes(
     const body = await readBody(c);
     const auth = body.auth as Json | undefined;
     if (!auth || typeof auth !== "object" || Array.isArray(auth)) throw invalid("`auth` is required.", "auth");
-    if (auth.type !== "static_bearer") refuseAuthType(auth.type);
-    const cred = await createCredential(s, vault, {
+    if (auth.type !== "static_bearer" && auth.type !== "mcp_oauth") refuseAuthType(auth.type);
+    const common = {
       id: randomId("cred", 12),
       name: vaultName(body.name, "name", true) as string,
       metadata: normalizeMetadata(body.metadata),
       url: parseMcpServerUrl(s, auth.mcp_server_url, "auth.mcp_server_url"),
-      token: parseBearerToken(s, auth.token, "auth.token"),
-    });
+    };
+    const cred = auth.type === "mcp_oauth"
+      ? await createCredential(s, vault, { ...common, oauth: parseOAuthCreate(s, auth, { futureExpiry: false }) })
+      : await createCredential(s, vault, { ...common, token: parseBearerToken(s, auth.token, "auth.token") });
     return json(renderCredential(cred));
   }));
   app.get("/vaults/:id/credentials", h(async (ctx, c) => {
@@ -247,15 +296,16 @@ export function registerVaultRoutes(
     const s = vaultScope(ctx);
     const cred = await getCredential(s, vid(c), cid(c));
     const body = await readBody(c);
-    const patch: { token?: string; metadata?: Record<string, string> } = {};
+    const patch: { token?: string; oauth?: OAuthPatch; metadata?: Record<string, string> } = {};
     if (body.auth !== undefined && body.auth !== null) {
       const auth = body.auth as Json;
       if (typeof auth !== "object" || Array.isArray(auth)) throw invalid("`auth` must be an object.", "auth");
-      if (auth.type !== "static_bearer") {
-        if (auth.type === "mcp_oauth" || auth.type === "environment_variable") refuseAuthType(auth.type);
-        throw invalid("`auth.type` must be the credential's type (static_bearer).", "auth.type");
+      if (auth.type !== cred.auth_type) {
+        if (auth.type === "environment_variable") refuseAuthType(auth.type);
+        throw invalid(`\`auth.type\` must be the credential's type (${cred.auth_type}).`, "auth.type");
       }
-      patch.token = parseBearerToken(s, auth.token, "auth.token");
+      if (cred.auth_type === "mcp_oauth") patch.oauth = oauthPatch(s, cred, auth);
+      else patch.token = parseBearerToken(s, auth.token, "auth.token");
     }
     if (body.metadata !== undefined) patch.metadata = normalizeMetadata(body.metadata);
     return json(renderCredential(await updateCredential(s, cred, patch)));
@@ -279,6 +329,8 @@ export interface SessionVaults {
   bound: Record<string, string>;
   /** The vaults of the stored environment the session was created from (`environment_id`); kept on update. */
   environment_ids?: string[];
+  /** MCP tool label → the `mcp_oauth` credential bound to it (no secret). */
+  oauth?: Record<string, string>;
 }
 
 /** `vault_ids` on a session create or update: active vaults of this tenant (404 for an unknown one). */
@@ -352,7 +404,11 @@ export async function withVaultSecrets(
   const ids = doc.vaults?.ids ?? [];
   const s = vaultScope(ctx);
   const bound = await bindSessionCredentials(s, ids, tools, { rule: "unique", strict, param: "agent.tools" });
-  if (doc.vaults) doc.vaults = { ...doc.vaults, ids, bound: bindingFingerprint(bound) };
+  const oauth = Object.fromEntries([...vaultOAuthRefs(s, bound)].map(([label, ref]) => [label, ref.credentialId]));
+  if (doc.vaults) {
+    const { oauth: _old, ...rest } = doc.vaults;
+    doc.vaults = { ...rest, ids, bound: bindingFingerprint(bound), ...(Object.keys(oauth).length > 0 ? { oauth } : {}) };
+  }
   if (bound.size === 0) return secrets;
   const out: McpSecrets = { ...secrets };
   for (const [label, value] of await bearerHeaders(s, bound)) {
@@ -360,6 +416,18 @@ export async function withVaultSecrets(
     out[label] = { ...kept, Authorization: value };
   }
   return out;
+}
+
+/**
+ * The agent body's MCP servers with the `vaultOAuth` reference of each one bound to an `mcp_oauth` credential
+ * (`doc.vaults.oauth`, recorded by `withVaultSecrets`), so the agent's MCP client refreshes its token on a 401.
+ */
+export function withVaultOAuthRefs<T extends { mcpServers: McpServerSpec[] }>(body: T, vaults: SessionVaults | undefined): T {
+  const oauth = vaults?.oauth ?? {};
+  return {
+    ...body,
+    mcpServers: body.mcpServers.map((m) => (oauth[m.name] && m.headers ? { ...m, vaultOAuth: { facade: "oai" as const, credentialId: oauth[m.name]! } } : m)),
+  };
 }
 
 /** Whether a session's vault binding changed since it was recorded (a credential rotated, added or deleted). */

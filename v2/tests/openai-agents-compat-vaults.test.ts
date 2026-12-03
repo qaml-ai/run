@@ -206,16 +206,16 @@ test("OpenAI Agents API vaults with the official SDK", { timeout: 600_000 }, asy
     noSecret("raw read", await (await fetch(`${base}/openai/v1/vaults/${vaultId}/credentials/${credentialId}`, { headers: { authorization: `Bearer ${keyA}` } })).text());
   });
 
-  await t.test("OAuth and environment-variable credentials, duplicates and bad URLs are refused", async () => {
+  await t.test("environment-variable credentials, duplicates and bad URLs are refused", async () => {
+    // mcp_oauth credentials are supported (openai-agents-compat-vault-oauth.test.ts).
     for (const auth of [
-      { type: "mcp_oauth", mcp_server_url: "https://mcp.example.com/mcp", access_token: "oauth-x" },
       { type: "environment_variable", secret_name: "API_KEY", secret_value: "env-x", networking: { type: "unrestricted" } },
     ] as const) {
       await assert.rejects(agents.vaults.credentials.create(vaultId, { name: "x", auth }), (err: unknown) => {
         assert.ok(err instanceof OpenAI.BadRequestError, String(err));
         assert.equal((err.error as { code?: string }).code, "unsupported_parameter");
         assert.equal((err.error as { param?: string }).param, "auth.type");
-        assert.match(err.message, auth.type === "mcp_oauth" ? /OAuth refresh flow/ : /egress proxy/);
+        assert.match(err.message, /egress proxy/);
         return true;
       });
     }

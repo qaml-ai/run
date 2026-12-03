@@ -776,23 +776,26 @@ part of the report, `copy_files` and its limits.
 
 ## Vaults
 
-`client.beta.vaults` and `client.beta.vaults.credentials` work as at Anthropic, for `static_bearer` credentials: a
-token bound to one `mcp_server_url`. A session created with `vault_ids` sends each credential to the MCP server whose
-URL it is bound to, as `Authorization: Bearer <token>`. Code: `worker/src/compat/vaults.ts` (shared with the OpenAI
-facade) and `worker/src/compat/anthropic/vaults.ts`.
+`client.beta.vaults` and `client.beta.vaults.credentials` work as at Anthropic, for `static_bearer` credentials (a
+token bound to one `mcp_server_url`) and `mcp_oauth` credentials (an OAuth access token camelRun refreshes, below). A
+session created with `vault_ids` sends each credential to the MCP server whose URL it is bound to, as
+`Authorization: Bearer <token>`. Code: `worker/src/compat/vaults.ts` (shared with the OpenAI facade),
+`worker/src/compat/vault-oauth.ts` (the refresh) and `worker/src/compat/anthropic/vaults.ts`.
 
 | Anthropic | camelRun |
 |---|---|
 | `POST/GET /v1/vaults`, `GET/POST/DELETE /v1/vaults/:id`, `…/archive` | Supported. `display_name` (required, 1 to 255 characters), `metadata` (16 keys; `null` deletes a key on update). Lists are newest first, `include_archived` |
 | `POST/GET /v1/vaults/:id/credentials`, `GET/POST/DELETE …/credentials/:id`, `…/archive` | `static_bearer` supported. `token` and `display_name` and `metadata` can be updated; `mcp_server_url` is fixed (400) |
-| `auth.type: "mcp_oauth"` | `400`: camelRun does not run the OAuth refresh flow for vault credentials. Store the current access token as `static_bearer` and rotate it |
+| `auth.type: "mcp_oauth"` | Supported: `access_token`, `expires_at` (must be in the future), `refresh` (`client_id`, `refresh_token`, `token_endpoint`, `token_endpoint_auth` `none`, `client_secret_basic` or `client_secret_post`, `scope`, `resource`). Update: `access_token` (keeps the stored expiry unless `expires_at` is sent), `expires_at`, `refresh.refresh_token`, `refresh.scope` (`""` clears it), `refresh.token_endpoint_auth.client_secret` (the credential keeps its method). `mcp_server_url`, `token_endpoint`, `client_id` and `resource` are fixed (400) |
 | `auth.type: "environment_variable"` | `400`: camelRun's sandbox has no egress proxy that substitutes a secret, and putting the value in the sandbox would expose it to the code the agent runs |
-| `…/credentials/:id/mcp_oauth_validate` | `400` (there are no `mcp_oauth` credentials) |
+| `…/credentials/:id/mcp_oauth_validate` | Supported (OAuth refresh below). A `static_bearer` credential is a `400` |
 | `vault_ids` on `POST /v1/sessions` | Supported. On session update it is a `400`, as at Anthropic (create-only) |
 
 As at Anthropic:
 
-- Secrets are write-only. A credential read has `auth: { type, mcp_server_url }` and nothing else of the token.
+- Secrets are write-only. A credential read has `auth: { type, mcp_server_url }` and nothing else of the token; an
+  `mcp_oauth` read adds `expires_at` and `refresh` without `refresh_token` or `client_secret`
+  (`token_endpoint_auth: { type }` only).
 - `mcp_server_url` is unique among a vault's active credentials (`409` for a second one), and a vault holds at most
   20 active credentials (`400` for the 21st). Archiving a credential purges its token and frees its URL; archiving a
   vault archives each of its credentials. Delete removes the record.
@@ -827,6 +830,47 @@ camelRun's choices (Anthropic documents none):
 - **Network policy still applies.** A limited environment's MCP servers must be on its `allowed_hosts` (or
   `allow_mcp_servers: true`) whether or not a vault supplies their credential; a vault never widens where a session
   can connect. MCP URLs in credentials go through the same SSRF guard as agents' (https, no private hosts).
+
+### OAuth refresh (`mcp_oauth`)
+
+As Anthropic documents it, camelRun refreshes an `mcp_oauth` credential that has a `refresh` block, and a
+re-resolution refreshes an access token that has expired. The exchange is RFC 6749's refresh grant
+(`grant_type=refresh_token`) at the credential's `token_endpoint`: `none` sends `client_id` in the body,
+`client_secret_basic` sends HTTP Basic credentials, `client_secret_post` sends `client_id` and `client_secret` in the
+body; `scope` and `resource` (RFC 8707) are sent when set. A `refresh_token` in the response replaces the stored one
+(rotation), `expires_in` sets the new `expires_at` (none: `null`), and `updated_at` moves.
+
+- **When.** Before a turn, when the access token expires within 5 minutes (the facade re-resolves a session's
+  credentials before each event, above), and when the MCP server answers 401 to a request that carried the vault's
+  token: the agent's MCP client asks for a new token and retries that request once. A 401 with a token that another
+  request already replaced takes the stored one without an exchange.
+- **One exchange at a time.** Every refresh of a credential runs in the account's TenantDO, which runs at most one
+  exchange per credential; concurrent 401s and validations wait for it and share its token, so a rotating refresh token
+  is never spent twice. The write back is compare-and-set on the credential: an update, archive or delete made during
+  the exchange wins over it.
+- **The token endpoint.** It passes the SSRF guard when the credential is created and again on every exchange (https,
+  public host, no credentials in the URL); no redirect is followed; 10 s deadline; the response is read up to 64 KB.
+- **Failures are named on the MCP call.** A refused refresh (a 4xx from the token endpoint, a response without an
+  `access_token`, a token type other than bearer), or a 401 on a credential with no refresh token, fails the MCP call
+  with `mcp_oauth_reauth_required` and marks the credential as needing re-authorization: no further exchange is made
+  for it until its `access_token`, `refresh_token` or `client_secret` is updated (or `mcp_oauth_validate` refreshes
+  it). A transient failure (5xx, 429, network error, deadline) fails the call with `mcp_oauth_refresh_failed` and is
+  not marked; the next call tries again. A failure while the run loads the server's tools is a `run_warning`
+  (`mcp_server_unavailable`) naming the same error. The error text never holds a token. Anthropic's
+  `vault_credential.refresh_failed` webhook is not sent (camelRun has no Managed Agents webhooks); the mark is not on
+  the credential read (the SDK's shape has no field for it): `mcp_oauth_validate` reports it.
+- **`mcp_oauth_validate`.** One MCP `initialize` with the stored token. `valid` when the server accepts it. On a 401
+  (or a 403 asking for more scope) the refresh token is exchanged, even for a marked credential: `invalid` when the
+  token endpoint refused it or there is no refresh token (`refresh.status: no_refresh_token`), `unknown` when the
+  refresh succeeded (the new token is not tested, as at Anthropic) or failed transiently. `unknown` too for a network
+  error or another server error. `http_response` bodies are truncated at 2,048 characters and scrubbed: JSON members
+  named like a token or secret, and the credential's own secrets, become `[redacted]`. An archived credential is
+  `invalid` with no probe.
+- **Storage.** The access token, refresh token and client secret are sealed separately (AES-GCM, `VAULT_SECRET`,
+  bound to the tenant, the credential and the field). Archiving purges all three.
+- **Rollout.** An `mcp_oauth` create or update is refused with `503 overloaded_error` while the account's object still
+  runs code from before this feature (Durable Object updates are deferred up to 24 hours); nothing is stored. An
+  agent object on older code sends the stored token without the 401 refresh; the refresh before a turn still runs.
 
 ## Networking
 
@@ -958,7 +1002,7 @@ echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRu
 | `POST/GET /v1/memory_stores/:id/memories`, `GET/POST/PATCH/DELETE …/memories/:id` | Supported | Conflicts, preconditions, `path_prefix`, `depth`, `view` |
 | `GET /v1/memory_stores/:id/memory_versions`, `GET …/memory_versions/:id` | Supported | Content read from the commit that wrote each version |
 | `POST …/memory_versions/:id/redact` | Not supported | 400: camelFS history cannot be rewritten |
-| `/v1/vaults`, `/v1/vaults/:id/credentials` | Partial | `static_bearer` credentials, injected as the bound MCP server's `Authorization` header. `mcp_oauth` and `environment_variable` credentials and `mcp_oauth_validate` are a 400 (Vaults above) |
+| `/v1/vaults`, `/v1/vaults/:id/credentials` | Partial | `static_bearer` and `mcp_oauth` credentials (refreshed by camelRun) and `mcp_oauth_validate`, injected as the bound MCP server's `Authorization` header. `environment_variable` credentials are a 400 (Vaults above) |
 | `POST/GET /v1/skills`, `GET/DELETE /v1/skills/:id` | Supported | Custom skills, the non-beta shapes; camelRun's store limits (512 KiB of UTF-8 text, 50 files). `source=anthropic` and the `skills-2025-10-02` beta shapes are a 400 (see Skills) |
 | `POST/GET /v1/skills/:id/versions`, `GET/DELETE …/versions/:version` | Supported | Newest first; `latest` resolves; the only version cannot be deleted. `…/versions/:version/content` (download) is a 400 |
 | `multiagent` | Partial | The subagents roster (`multiagent_20261001` with `workflows` disabled, and `coordinator`). Dynamic workflows and the advisor are a 400 (Multiagent sessions) |
@@ -970,9 +1014,9 @@ echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRu
 - **Multiagent: roster only.** No dynamic workflow runs and no advisor; threads that would need the session's client
   (custom tools, `always_ask`) are refused, and so are environments with packages (Multiagent sessions).
 - **No `gem` packages** (the image has no Ruby; above). `apt` installs from Debian trixie only, not Ubuntu.
-- **Vaults hold static bearer tokens only.** `mcp_oauth` credentials (no OAuth refresh flow in camelRun) and
-  `environment_variable` credentials (no secret-substituting egress proxy) are refused with a 400. A rotated or
-  archived credential reaches a session at its next event, not inside a turn already running.
+- **Vaults hold MCP credentials only.** `environment_variable` credentials (no secret-substituting egress proxy) are
+  refused with a 400. A rotated or archived credential reaches a session at its next event, not inside a turn already
+  running (an OAuth refresh on a 401 is used at once). No `vault_credential.refresh_failed` webhook.
 - **Per-tool web options.** `allowed_domains`, `blocked_domains`, `user_location` and `max_content_tokens` on the web
   tools, and `permission_policy: auto`, are refused (Tool selection above).
 - **No documents in.** Document blocks in `user.message` are rejected (images are supported). A custom tool result's

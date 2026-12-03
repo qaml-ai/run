@@ -354,13 +354,7 @@ test("OpenAI Agents API compatibility: the official SDK runs against camelRun", 
     // System packages the image already has need no build: the environment is ready at once.
     const sysOnly = await agents.environments.create({ environment: { type: "openai_hosted", packages: { system: ["git", "curl"] } } } as never);
     assert.equal((sysOnly as unknown as { status: string }).status, "ready");
-    // Vaults are supported (openai-agents-compat-vaults.test.ts); OAuth credentials are not.
-    const vault = await agents.vaults.create({ name: "unsupported-auth" });
-    await assert.rejects(
-      agents.vaults.credentials.create(vault.id, { name: "oauth", auth: { type: "mcp_oauth", mcp_server_url: "https://mcp.example.com/mcp", access_token: "x" } }),
-      (err: unknown) => err instanceof OpenAI.BadRequestError && (err.error as { code?: string }).code === "unsupported_parameter",
-    );
-    await agents.vaults.delete(vault.id);
+    // Vaults and their credentials: openai-agents-compat-vaults.test.ts and openai-agents-compat-vault-oauth.test.ts.
     await assert.rejects(agents.retrieve("agent_doesnotexist"), (err: unknown) => {
       assert.ok(err instanceof OpenAI.NotFoundError);
       assert.equal((err.error as { type?: string }).type, "not_found_error");
