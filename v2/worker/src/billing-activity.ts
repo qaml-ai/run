@@ -142,10 +142,7 @@ export async function readBillingView(env: Env, tenantId: string, input: { limit
         // limit bounds the page to 200 entries, so adding controls cannot push the reply near the RPC size limit.
         return await tenant.getBillingPageWithControls(input);
       } catch (error) {
-        // During rollout an older TenantDO costs one missing-method call per GET until it deploys.
-        if (!isMissingRpcMethod(error, "getBillingPageWithControls")) {
-          console.error(JSON.stringify({ event: "billing_controls_read_failed", tenantId, message: String(error) }));
-        }
+        if (!isMissingRpcMethod(error, "getBillingPageWithControls")) throw error;
       }
     }
     try {

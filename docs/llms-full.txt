@@ -414,7 +414,7 @@ Standard error envelope:
   - `monthlyCapControl` has `selfServe`, `minUsd: 1`, `maxUsd: 10000` and `lastChange`. Internal and configured
     first-party reserve accounts have `selfServe: false`. The latest cap change is `null` or
     `{ at, by: "console" | "api_key" | "support", keyPrefix? }`. `at` is Unix milliseconds. API key changes include
-    the key prefix. If the controls cannot be read, GET omits this field and still returns the billing page.
+    the key prefix. Older account objects omit this field.
 - `PATCH /v2/billing` (scope `billing:write`) takes `{ monthlyCapUsd, confirm? }` and returns
   `{ monthlyCapUsd, monthlyCapControl }` (V2-L24). Send a JSON object with a whole-dollar cap from $1 to $10,000.
   When supplied, `confirm` must be a boolean. Unknown fields and invalid values return `400 invalid_request`.
@@ -422,11 +422,11 @@ Standard error envelope:
     `403 console_required` on a raise. Any `billing:write` key can lower the cap, including setting a cap on an
     unlimited account (a stored cap of zero or less). OAuth and agent tokens receive `403 forbidden`. The key must
     still have write access when the change is applied. A key revoked before then receives `401 unauthorized`.
-  - A lower needs confirmation if spend has reached the proposed cap or is less than one cent below it. It also
-    needs confirmation if the trailing seven-day rate would reach the cap in less than a day and before the next
-    monthly reset at 00:00 UTC on the first. At the cap, new runs on included models stop. Agents on the account's
-    own model key keep running. `blocksNow` is true when spend has reached or exceeded the cap. The projection uses
-    unrounded days. `blocksInDays` is rounded to hundredths, or `null` if the cap will not be reached before reset.
+  - A lower uses the ops confirmation thresholds. It needs confirmation if less than one whole cent of headroom
+    remains, or if the trailing seven-day rate would reach the cap before the next monthly reset and in under a day
+    rounded to hundredths. The cap resets at 00:00 UTC on the first. At the cap, new runs on included models stop.
+    Agents on the account's own model key keep running. `blocksNow` is true when spend has reached or exceeded the
+    cap. `blocksInDays` is rounded to hundredths, or `null` if the cap will not be reached before reset.
     `409 confirmation_required` includes `effect` beside `error`. Its `message` describes the change and
     `monthlyCap: { fromUsd, toUsd, direction, roomUsd, monthSpendUsd, blocksNow, blocksInDays, trailingDailyUsd, resetsAt }`
     gives the spend room and next monthly reset (ISO UTC). Send the same cap with `confirm: true` to apply it against

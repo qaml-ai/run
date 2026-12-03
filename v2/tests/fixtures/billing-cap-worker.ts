@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { DurableObject } from "cloudflare:workers";
 import app, { TenantDO as BaseTenantDO } from "../../worker/src/index.ts";
-import { readBillingView } from "../../worker/src/billing-activity.ts";
 import { latestCapChangeSql } from "../../worker/src/billing-controls.ts";
 import { openSecret, sha256Hex, vaultSecret } from "../../worker/src/crypto.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME } from "../../worker/src/tenant-do.ts";
@@ -143,12 +142,12 @@ const cases = {
     expect(await route("billing", "PATCH", apiKey, raise), 200);
   },
 
-  async recheck({ account, mixed }: Fixture) {
+  async recheck({ account, mixed, stub }: Fixture) {
     const a = await account();
     // Change the tenant after HTTP authentication, preflight and issuer lookup, immediately before the real write RPC.
     const beforeWrite = (change: () => Promise<unknown>) => mixed(a.id, {
       verifyApiKey: (hash: string) => a.stub.verifyApiKey(hash),
-      getBillingControls: () => a.stub.getBillingControls(),
+      getBillingControls: (hash: string) => a.stub.getBillingControls(hash),
       async applyBillingPatch(...args: Parameters<BaseTenantDO["applyBillingPatch"]>) {
         await change();
         return a.stub.applyBillingPatch(...args);
@@ -166,6 +165,17 @@ const cases = {
       409, "cap_managed_by_camelrun");
     await a.stub.updateTenantLimits({ billingMode: "prepaid" });
     const consoleKey = await a.stub.verifyApiKey(await sha256Hex(a.token));
+    // A legacy directory key stays active for API use when an operator relinks the console.
+    const directory = stub(CONSOLE_ACCOUNTS_DO_NAME);
+    const owner = stub("__console_session_key__:" + a.id);
+    await a.stub.renameKey(consoleKey!.keyId, "default");
+    await owner.forgetOwnedKey();
+    await directory.saveConsoleAccount({ tenantId: a.id, identityKeys: [], sealedConsoleKey: a.sealed });
+    error(await a.patch({ monthlyCapUsd: 1100, confirm: true }, a.token, beforeWrite(async () => {
+      const sealedConsoleKey = await owner.ensureConsoleSessionKey(a.id, "relinked", {});
+      await directory.linkConsoleAccountToTenant({ tenantId: a.id, identityKeys: [], sealedConsoleKey });
+      assert.ok(await a.stub.verifyApiKey(await sha256Hex(a.token)));
+    })), 403, "console_required");
     error(await a.patch({ monthlyCapUsd: 1100, confirm: true }, a.token, beforeWrite(() => a.stub.deleteApiKey(consoleKey!.keyId))),
       401, "unauthorized", "Invalid API key");
     assert.equal((await a.stub.getBillingPage({ limit: 1 })).monthlyCapUsd, 1000);
@@ -214,19 +224,24 @@ const cases = {
     const edge = await account();
     await edge.stub.addUsage("2026-11-30", 70); // $10/day
     await edge.stub.addUsage("2026-12-02", 0.04);
-    const rounded = error(await edge.patch({ monthlyCapUsd: 10 }), 409, "confirmation_required");
-    assert.equal(rounded.effect.monthlyCap.blocksInDays, 1); // 0.996 days rounds to one.
-    expect(await edge.patch({ monthlyCapUsd: 11 }), 200);
+    expect(await edge.patch({ monthlyCapUsd: 10 }), 200); // Ops rounds 0.996 days to one.
     const near = await account();
-    await near.stub.addUsage("2026-12-02", 9.995);
+    await near.stub.addUsage("2026-12-02", 9.99000001);
     const almost = error(await near.patch({ monthlyCapUsd: 10 }), 409, "confirmation_required");
-    assert.equal(almost.effect.message, "A $10.00 monthly cap leaves less than a cent to spend this month, so new runs on included models stop almost at once, until 00:00 UTC on 2027-01-01.");
+    assert.equal(almost.effect.message, "A $10.00 monthly cap leaves less than a cent to spend this month.");
     assert.equal(almost.effect.monthlyCap.blocksNow, false);
-    assert.equal(almost.effect.monthlyCap.roomUsd, 0.005);
     assert.equal(almost.effect.monthlyCap.blocksInDays, null);
+    await near.stub.addUsage("2026-12-01", 0.00999998);
+    const fraction = error(await near.patch({ monthlyCapUsd: 10 }), 409, "confirmation_required");
+    assert.equal(fraction.effect.monthlyCap.blocksNow, false);
+    assert.ok(fraction.effect.monthlyCap.roomUsd > 0);
     const cent = await account();
     await cent.stub.addUsage("2026-12-02", 9.99);
-    expect(await cent.patch({ monthlyCapUsd: 10 }), 200);
+    const centPreview = error(await cent.patch({ monthlyCapUsd: 10 }), 409, "confirmation_required");
+    assert.equal(centPreview.effect.message, "A $10.00 monthly cap leaves $0.01 to spend this month.");
+    const over = await account();
+    await over.stub.addUsage("2026-12-02", 9.989);
+    expect(await over.patch({ monthlyCapUsd: 10 }), 200);
   },
 
   async reset({ account }: Fixture) {
@@ -308,7 +323,7 @@ const cases = {
     await a.stub.addCredits({ refId: "grant:cap", amountUsd: 3, kind: "grant" });
     const page = await a.stub.getBillingPage({ limit: 50 });
     const infra = await a.stub.getInfraCredit();
-    assert.equal(await a.stub.hasSchemaObject("idx_ops_audit_monthly_cap"), false);
+    assert.equal(await a.stub.hasSchemaObject("idx_ops_audit_monthly_cap"), true);
     assert.deepEqual(await a.get(), { ...page, ...(infra && { infraCreditUsd: infra.remainingUsd }), monthlyCapControl: initialControl });
     assert.match((await a.stub.capAuditPlan()).join("\n"), /USING INDEX idx_ops_audit_monthly_cap/);
 
@@ -384,17 +399,15 @@ const cases = {
       calls.push(String(prop));
       return Reflect.get(target, prop, target);
     } }));
-    const { monthlyCapControl, ...page } = before;
-    assert.deepEqual(monthlyCapControl, initialControl);
-    await a.stub.failNextSql(latestCapChangeSql);
-    assert.deepEqual(expect(await route("billing", "GET", a.token, undefined, observed), 200), page);
+    assert.deepEqual(before.monthlyCapControl, initialControl);
+    await a.stub.failNextSql("ORDER BY rowid DESC LIMIT");
+    error(await route("billing?limit=1", "GET", a.token, undefined, observed), 500, "internal_error");
     assert.deepEqual(calls.filter(name => name.startsWith("getBilling")), ["getBillingPageWithControls"]);
 
-    const mainPage = await readBillingView(env, a.id, { limit: 1 });
     calls.length = 0;
-    await a.stub.failNextSql("ORDER BY rowid DESC LIMIT");
-    assert.deepEqual(expect(await route("billing?limit=1", "GET", a.token, undefined, observed), 200), mainPage);
-    assert.deepEqual(calls.filter(name => name.startsWith("getBilling")), ["getBillingPageWithControls", "getBillingPage"]);
+    await a.stub.failNextSql(latestCapChangeSql);
+    error(await route("billing", "GET", a.token, undefined, observed), 500, "internal_error");
+    assert.deepEqual(calls.filter(name => name.startsWith("getBilling")), ["getBillingPageWithControls"]);
 
     for (const directory of [legacy, { isConsoleSessionToken: outage }]) {
       const bindings = mixed(CONSOLE_ACCOUNTS_DO_NAME, directory);

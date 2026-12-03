@@ -1,7 +1,7 @@
-import { CAP_CONFIRM_DAYS, fmtUsd, nextMonthStartUtc } from "./funding-guard.ts";
+import { capChangeProjection, CAP_CONFIRM_DAYS, fmtUsd, nextMonthStartUtc } from "./funding-guard.ts";
 import { ApiError } from "./types.ts";
 
-export type BillingActor = { kind: "console" | "api_key"; tokenHash: string };
+export type BillingActor = { kind: "console" | "api_key"; tokenHash: string; consoleKeyRevision: number };
 
 const minUsd = 1;
 const maxUsd = 10000;
@@ -52,8 +52,6 @@ function lastChange(row?: CapAudit) {
 export const latestCapChangeSql = "SELECT at, actor, action FROM ops_audit WHERE field='monthly_cap_usd' ORDER BY id DESC LIMIT 1";
 
 export function monthlyCapControl(sql: SqlStorage, selfServe: boolean) {
-  // Each tenant's first controls read scans ops_audit once to build the index. Later reads use an index seek.
-  sql.exec("CREATE INDEX IF NOT EXISTS idx_ops_audit_monthly_cap ON ops_audit(id) WHERE field='monthly_cap_usd'");
   const audit = sql.exec<CapAudit>(latestCapChangeSql).toArray()[0];
   return { selfServe, minUsd, maxUsd, lastChange: lastChange(audit) };
 }
@@ -61,24 +59,23 @@ export function monthlyCapControl(sql: SqlStorage, selfServe: boolean) {
 export function capConfirmation(
   fromUsd: number, toUsd: number, raise: boolean, spend: { monthSpendUsd: number; trailingDailyUsd: number }, now: number,
 ) {
-  const spendMicros = Math.round(spend.monthSpendUsd * 1e6);
-  const roomMicros = Math.max(0, Math.round(toUsd * 1e6) - spendMicros);
-  const monthSpendUsd = spendMicros / 1e6;
-  const roomUsd = roomMicros / 1e6;
-  const blocksNow = roomMicros === 0;
-  const nearCap = roomMicros > 0 && roomMicros < 10_000;
+  const { monthSpendUsd } = spend;
+  const roomUsd = Number(Math.max(0, toUsd - monthSpendUsd).toFixed(8));
+  const blocksNow = monthSpendUsd >= toUsd;
   const trailingDailyUsd = Number(Math.max(0, spend.trailingDailyUsd).toFixed(6));
+  const projection = capChangeProjection(toUsd, Number(monthSpendUsd.toFixed(6)), trailingDailyUsd);
   const date = nextMonthStartUtc(now);
   const daysToCap = blocksNow ? 0 : spend.trailingDailyUsd > 0 ? roomUsd / spend.trailingDailyUsd : Infinity;
   const beforeReset = daysToCap < (Date.parse(date) - now) / 86_400_000;
   const blocksInDays = beforeReset ? Number(daysToCap.toFixed(2)) : null;
-  const blocksSoon = beforeReset && daysToCap < CAP_CONFIRM_DAYS;
+  const blocksSoon = beforeReset && projection.days !== null && projection.days < CAP_CONFIRM_DAYS;
   const parts: string[] = [];
   if (raise) parts.push(`A ${fmtUsd(toUsd)} monthly cap lets your agents spend ${fmtUsd(roomUsd)} more this month.`);
   if (blocksNow) {
     parts.push(`You've spent ${fmtUsd(monthSpendUsd)} this month, so a ${fmtUsd(toUsd)} monthly cap stops new runs on included models now, until 00:00 UTC on ${date}.`);
-  } else if (nearCap) {
-    parts.push(`A ${fmtUsd(toUsd)} monthly cap leaves less than a cent to spend this month, so new runs on included models stop almost at once, until 00:00 UTC on ${date}.`);
+  } else if (projection.headroom === 0) {
+    const remaining = roomUsd < 0.01 ? "less than a cent" : fmtUsd(roomUsd);
+    parts.push(`A ${fmtUsd(toUsd)} monthly cap leaves ${remaining} to spend this month.`);
   } else if (blocksSoon) {
     const hours = Math.round(24 * daysToCap);
     const when = hours < 1 ? "in less than an hour" : hours === 1 ? "in about an hour" : `in about ${hours} hours`;

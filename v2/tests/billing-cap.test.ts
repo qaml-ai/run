@@ -42,7 +42,6 @@ test("self-serve monthly cap in workerd", { timeout: 120_000 }, async t => {
       const output = result.stderr + result.stdout;
       assert.equal(result.status, 0, result.error?.message ?? output);
       assert.match(output, /PASS/);
-      if (name === "rollout") assert.match(output, /"event":"billing_controls_read_failed"/);
     });
   }
 });
