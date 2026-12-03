@@ -1,8 +1,16 @@
 import { DurableObject } from "cloudflare:workers";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { configJsonNeedsSealing, sealConfigJson } from "../lib/tool-header-seal.ts";
 import { getAgentStub } from "../agent-do.ts";
 import { CamelFsClient } from "../camelfs.ts";
 import { openSecret, randomId, vaultSecret } from "../crypto.ts";
+import { DoSqlite, type SqlStorageError } from "../effect/do-sqlite.ts";
+import {
+  BadRequestError, ConflictError, ForbiddenError, InternalDefectError, NotFoundError, PayloadTooLargeError,
+  RateLimitError, UnauthorizedError, toApiError,
+} from "../effect/errors.ts";
 import { getTenantStub } from "../tenant-do.ts";
 import { ApiError, extractApiError, type Env, type QueueMessagePayload, type RunFile, type RunRecord } from "../types.ts";
 import { adapterAgentKey, ensureChannelAgent } from "./agents.ts";
@@ -21,7 +29,7 @@ import {
 import { buildAdapterCtx } from "./ctx.ts";
 import { getAdapter } from "./registry.ts";
 import { cardToMarkdown, splitMarkdown } from "./render.ts";
-import type { ChannelOrigin, ChannelRunEvent, ChannelRuntimeConfig } from "./types.ts";
+import { ChannelRuntimeConfig, type ChannelOrigin, type ChannelRunEvent } from "./types.ts";
 
 export { getChannelStub } from "./stub.ts";
 import { configChanges, framePrompt, pairingCodeIn } from "./channel-do-pure.ts";
@@ -85,31 +93,68 @@ export interface ChannelLogEvent extends Who {
   changed?: string[];
 }
 
-interface TurnRow {
-  run_id: string;
-  agent_id: string;
-  target_key: string;
-  asker: string;
-  status: "running" | "input" | "done";
-  stream_mode: string | null;
-  stream_ref: string | null;
-  stream_len: number;
-  stream_text: string;
-  last_edit_at: number;
-  backoff_ms: number;
-  typing_at: number;
-  started_at: number;
+const NullableText = Schema.NullOr(Schema.String);
+const StringMap = Schema.Record(Schema.String, Schema.String);
+const StringList = Schema.mutable(Schema.Array(Schema.String));
+const TurnRow = Schema.Struct({
+  run_id: Schema.String, agent_id: Schema.String, target_key: Schema.String, asker: Schema.String,
+  status: Schema.Literals(["running", "input", "done"]), stream_mode: NullableText, stream_ref: NullableText,
+  stream_len: Schema.Number, stream_text: Schema.String, last_edit_at: Schema.Number, backoff_ms: Schema.Number,
+  typing_at: Schema.Number, started_at: Schema.Number,
+});
+type TurnRow = typeof TurnRow.Type;
+const ThreadRow = Schema.Struct({
+  target_key: Schema.String, conversation: Schema.String, thread: NullableText, meta_json: Schema.String,
+  agent_key: NullableText, agent_id: NullableText, updated_at: Schema.Number,
+});
+type ThreadRow = typeof ThreadRow.Type;
+const ColumnRow = Schema.Struct({ name: Schema.String });
+const NameRow = Schema.Struct({ name: NullableText });
+const EventRow = Schema.Struct({
+  id: Schema.Number, at: Schema.Number, type: Schema.String, eventId: NullableText,
+  conversation: NullableText, outcome: Schema.String, detail: NullableText,
+  sender_id: NullableText, sender_name: NullableText, place: NullableText, thread: NullableText, changes: NullableText,
+});
+const KvRow = Schema.Struct({ v: Schema.String });
+const AlarmRow = Schema.Struct({ t: Schema.NullOr(Schema.Number) });
+const CountRow = Schema.Struct({ n: Schema.Number });
+const InboxRow = Schema.Struct({ id: Schema.Number, event_json: Schema.String, attempts: Schema.Number, event_id: Schema.String });
+const AliasRow = Schema.Struct({ conversation: Schema.String });
+const CounterRow = Schema.Struct({ count: Schema.Number, window_start: Schema.Number, notified: Schema.Number });
+const InputRow = Schema.Struct({
+  input_id: Schema.String, asker: Schema.String, kind: Schema.String, agent_id: Schema.String, options_json: Schema.String,
+});
+const ActionRow = Schema.Struct({ asker: Schema.String, kind: Schema.String, options_json: Schema.String, state: Schema.String, target_key: Schema.String });
+const AnswerRow = Schema.Struct({ agent_id: Schema.String, run_id: Schema.String, message_ref: NullableText });
+const DueTurnRow = Schema.Struct({ run_id: Schema.String });
+const BucketRow = Schema.Struct({ tokens: Schema.Number, updated_at: Schema.Number, blocked_until: Schema.Number });
+const SendingRow = Schema.Struct({ id: Schema.Number, target_key: Schema.String, body_json: Schema.String });
+const PendingPartRow = Schema.Struct({
+  id: Schema.Number, target_key: Schema.String, run_id: NullableText, body_json: Schema.String, attempts: Schema.Number, next_at: Schema.Number,
+});
+
+const decodeConfig = Schema.decodeUnknownEffect(Schema.fromJsonString(ChannelRuntimeConfig));
+const decodePairing = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.NullOr(Schema.Struct({ code: Schema.String, expiresAt: Schema.Number }))));
+const decodeSend = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Struct({ queued: Schema.Number, conversation: Schema.String, thread: NullableText })));
+const decodeStringMap = Schema.decodeUnknownEffect(Schema.fromJsonString(StringMap));
+const decodeStrings = Schema.decodeUnknownEffect(Schema.fromJsonString(StringList));
+
+function runStorage<A>(effect: Effect.Effect<A, SqlStorageError | Schema.SchemaError>): A {
+  return Effect.runSync(effect.pipe(Effect.mapError((cause) => {
+    if (cause._tag === "SqlStorageError" && cause.cause instanceof ApiError) return cause.cause;
+    return toApiError(new InternalDefectError({ code: "channel_storage_error", message: "Channel storage operation failed", cause }));
+  })));
 }
 
-interface ThreadRow {
-  target_key: string;
-  conversation: string;
-  thread: string | null;
-  meta_json: string;
-  agent_key: string | null;
-  agent_id: string | null;
-  updated_at: number;
-}
+const nowMillis = () => Effect.runSync(Clock.currentTimeMillis);
+
+type NameTarget = { user: string } | { conversation: string };
+const lookupSlackName = Effect.fn("ChannelDO.lookupSlackName")((ctx: Ctx, what: NameTarget) =>
+  Effect.tryPromise({
+    try: async (signal) => getAdapter("slack").lookupName?.(ctx, what, signal),
+    catch: () => undefined,
+  }).pipe(Effect.timeout(NAME_LOOKUP_TIMEOUT_MS), Effect.orElseSucceed(() => null)),
+);
 
 interface OutboxPartJson {
   op: "send" | "edit" | "stream_end";
@@ -124,6 +169,7 @@ interface OutboxPartJson {
 
 export class ChannelDO extends DurableObject<Env> {
   private sqlReady = false;
+  readonly #db: DoSqlite["Service"];
   private cfg: ChannelRuntimeConfig | null = null;
   private secretsCache: { key: string; credentials: Record<string, string>; webhookSecret: string } | null = null;
   private draining: Promise<void> | null = null;
@@ -133,13 +179,14 @@ export class ChannelDO extends DurableObject<Env> {
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
+    this.#db = Effect.runSync(DoSqlite.pipe(Effect.provide(DoSqlite.fromStorage(ctx.storage))));
   }
 
   // ---- Storage ----
 
-  private sql(): SqlStorage {
+  #ensureStorage(): void {
     if (!this.sqlReady) {
-      this.ctx.storage.sql.exec(`
+      runStorage(this.#db.exec(`
         CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS dedupe (event_id TEXT PRIMARY KEY, at INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_dedupe_at ON dedupe(at);
@@ -182,37 +229,51 @@ export class ChannelDO extends DurableObject<Env> {
         CREATE INDEX IF NOT EXISTS idx_events_at ON events(at);
         CREATE TABLE IF NOT EXISTS names (key TEXT PRIMARY KEY, name TEXT, at INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_names_at ON names(at);
-      `);
-      const eventColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(events)").toArray();
+      `));
+      const eventColumns = runStorage(this.#db.queryDecoded(ColumnRow, "PRAGMA table_info(events)"));
       for (const column of ["sender_id", "sender_name", "place", "thread", "changes"]) {
         if (!eventColumns.some(({ name }) => name === column)) {
-          this.ctx.storage.sql.exec(`ALTER TABLE events ADD COLUMN ${column} TEXT`);
+          runStorage(this.#db.exec(`ALTER TABLE events ADD COLUMN ${column} TEXT`));
         }
       }
       this.sqlReady = true;
     }
-    return this.ctx.storage.sql;
+  }
+
+  #exec(query: string, ...bindings: SqlStorageValue[]): ReadonlyArray<Row> {
+    this.#ensureStorage();
+    return runStorage(this.#db.exec(query, ...bindings));
+  }
+
+  #query<A>(schema: Schema.ConstraintDecoder<A>, query: string, ...bindings: SqlStorageValue[]): ReadonlyArray<A> {
+    this.#ensureStorage();
+    return runStorage(this.#db.queryDecoded(schema, query, ...bindings));
+  }
+
+  #transaction<A>(body: () => A & (A extends PromiseLike<unknown> ? never : unknown)): A {
+    this.#ensureStorage();
+    return runStorage(this.#db.transactionSync<A>(body));
   }
 
   private kvGet(key: string): string | null {
-    return this.sql().exec<{ v: string }>("SELECT v FROM kv WHERE k = ?1", key).toArray()[0]?.v ?? null;
+    return this.#query(KvRow, "SELECT v FROM kv WHERE k = ?1", key)[0]?.v ?? null;
   }
 
   private kvSet(key: string, value: string): void {
-    this.sql().exec("INSERT INTO kv (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v", key, value);
+    this.#exec("INSERT INTO kv (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v", key, value);
   }
 
   private kvDelete(key: string): void {
-    this.sql().exec("DELETE FROM kv WHERE k = ?1", key);
+    this.#exec("DELETE FROM kv WHERE k = ?1", key);
   }
 
   /** The event log: never bodies. `detail` is a short machine-readable reason. */
   private log(type: string, outcome: string, fields: { eventId?: string; conversation?: string; detail?: string; who?: Who; changes?: string[] } = {}): void {
     const { who, changes } = fields;
-    this.sql().exec(
+    this.#exec(
       `INSERT INTO events (at, type, event_id, conversation, outcome, detail, sender_id, sender_name, place, thread, changes)
        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
-      Date.now(), type, fields.eventId ?? null, fields.conversation ?? null, outcome, fields.detail?.slice(0, 300) ?? null,
+      nowMillis(), type, fields.eventId ?? null, fields.conversation ?? null, outcome, fields.detail?.slice(0, 300) ?? null,
       who?.sender?.id.slice(0, 254) ?? null, who?.sender?.name?.slice(0, 200) ?? null,
       who?.place?.slice(0, 200) ?? null, who?.thread?.slice(0, 100) ?? null, changes ? JSON.stringify(changes) : null,
     );
@@ -233,40 +294,39 @@ export class ChannelDO extends DurableObject<Env> {
     // Header values in the agent config stay sealed in this object's storage (V2-L16); sealed ones are kept.
     cfg = { ...cfg, agentConfigJson: await sealConfigJson(this.env, cfg.tenantId, cfg.agentConfigJson) };
     const previous = this.cfg ?? this.readConfig();
-    this.cfg = cfg;
-    this.secretsCache = null;
-    this.kvSet("config", JSON.stringify(cfg));
     if (!options.clearOwner && previous && previous.access.owner && !cfg.access.owner) {
       // An update that does not name the owner keeps the paired one; an explicit unpair (clearOwner) does not.
-      cfg.access.owner = previous.access.owner;
-      this.kvSet("config", JSON.stringify(cfg));
+      cfg = { ...cfg, access: { ...cfg.access, owner: previous.access.owner } };
     }
+    this.kvSet("config", JSON.stringify(cfg));
+    this.cfg = cfg;
+    this.secretsCache = null;
     const changes = previous ? configChanges(previous, cfg) : undefined;
     if (previous && previous.access.owner !== cfg.access.owner) this.kvDelete("ownerName");
     this.log("config", "updated", { detail: `status=${cfg.status}`, changes });
     const outbox = this.nextOutboxAt(cfg);
     if (outbox !== null) {
       const alarm = await this.ctx.storage.getAlarm();
-      const next = Math.max(Date.now(), outbox);
+      const next = Math.max(nowMillis(), outbox);
       if (alarm === null || next < alarm) await this.ctx.storage.setAlarm(next);
     }
     return { ok: true, owner: cfg.access.owner ?? null };
   }
 
-  private readConfig(): ChannelRuntimeConfig | null {
-    const raw = this.kvGet("config");
-    return raw ? (JSON.parse(raw) as ChannelRuntimeConfig) : null;
+  private readConfig(raw = this.kvGet("config")): ChannelRuntimeConfig | null {
+    return raw ? runStorage(decodeConfig(raw)) : null;
   }
 
   private async loadConfig(tenantId: string, channelId: string): Promise<ChannelRuntimeConfig> {
     if (this.cfg) return this.cfg;
-    const stored = this.readConfig();
+    const raw = this.kvGet("config");
+    const stored = this.readConfig(raw);
     if (stored) {
       if (configJsonNeedsSealing(this.env, stored.agentConfigJson)) {
         // A config stored before header sealing: sealed in place on its next use (lazy migration).
         const sealed = { ...stored, agentConfigJson: await sealConfigJson(this.env, stored.tenantId, stored.agentConfigJson) };
         if (this.cfg) return this.cfg;
-        if (this.kvGet("config") === JSON.stringify(stored)) this.kvSet("config", JSON.stringify(sealed));
+        if (this.kvGet("config") === raw) this.kvSet("config", JSON.stringify(sealed));
         this.cfg = this.readConfig()!;
         return this.cfg;
       }
@@ -275,9 +335,9 @@ export class ChannelDO extends DurableObject<Env> {
     }
     // A channel created before ChannelDO existed (legacy http): pull its record once.
     const record = await getTenantStub(this.env, tenantId).getChannelRuntime(channelId);
-    if (!record) throw new ApiError(404, "channel_not_found", `Channel '${channelId}' not found`);
-    this.cfg = record;
+    if (!record) throw toApiError(new NotFoundError({ code: "channel_not_found", message: `Channel '${channelId}' not found` }));
     this.kvSet("config", JSON.stringify(record));
+    this.cfg = record;
     return record;
   }
 
@@ -307,7 +367,7 @@ export class ChannelDO extends DurableObject<Env> {
     const key = `${cfg.sealedCredentials ?? ""}|${cfg.sealedWebhookSecret ?? ""}`;
     if (this.secretsCache?.key === key) return this.secretsCache;
     const credentials = cfg.sealedCredentials
-      ? (JSON.parse(await openSecret(cfg.sealedCredentials, vaultSecret(this.env))) as Record<string, string>)
+      ? runStorage(decodeStringMap(await openSecret(cfg.sealedCredentials, vaultSecret(this.env))))
       : {};
     const webhookSecret = cfg.sealedWebhookSecret ? await openSecret(cfg.sealedWebhookSecret, vaultSecret(this.env)) : "";
     this.secretsCache = { key, credentials, webhookSecret };
@@ -325,10 +385,17 @@ export class ChannelDO extends DurableObject<Env> {
 
   // ---- Ingest: verify, record, acknowledge ----
 
+  private assertNotDisabled(cfg: ChannelRuntimeConfig): void {
+    if (cfg.status === "disabled") {
+      this.log("inbound", "rejected", { detail: `disabled:${cfg.statusReason ?? ""}` });
+      throw new ApiError(410, "channel_disabled", `This channel is disabled${cfg.statusReason ? `: ${cfg.statusReason}` : ""}`);
+    }
+  }
+
   private freshName(key: string): { name: string | null } | undefined {
-    return this.sql().exec<{ name: string | null }>(
-      "SELECT name FROM names WHERE key = ?1 AND at > ?2", key, Date.now() - NAME_CACHE_MS,
-    ).toArray()[0];
+    return this.#query(NameRow,
+      "SELECT name FROM names WHERE key = ?1 AND at > ?2", key, nowMillis() - NAME_CACHE_MS,
+    )[0];
   }
 
   private whoNow(cfg: ChannelRuntimeConfig, event: InboundEvent): Who {
@@ -350,18 +417,16 @@ export class ChannelDO extends DurableObject<Env> {
     return who;
   }
 
-  private async cachedName(ctx: Ctx, what: { user: string } | { conversation: string }): Promise<string | null> {
+  private async cachedName(ctx: Ctx, what: NameTarget): Promise<string | null> {
     const key = "user" in what ? `u:${what.user}` : `c:${what.conversation}`;
     const cached = this.freshName(key);
     if (cached) return cached.name;
-    let name = null;
-    try {
-      const answer = await getAdapter("slack").lookupName?.(ctx, what, AbortSignal.timeout(NAME_LOOKUP_TIMEOUT_MS));
-      name = answer?.trim().slice(0, 200) || null;
-    } catch { /* A failed lookup is cached for the same day as a name. */ }
-    this.sql().exec(
+    const answer = await Effect.runPromise(lookupSlackName(ctx, what));
+    const name = answer?.trim().slice(0, 200) || null;
+    // A failed lookup is cached for the same day as a name.
+    this.#exec(
       "INSERT INTO names (key, name, at) VALUES (?1, ?2, ?3) ON CONFLICT(key) DO UPDATE SET name = excluded.name, at = excluded.at",
-      key, name, Date.now(),
+      key, name, nowMillis(),
     );
     return name;
   }
@@ -391,7 +456,7 @@ export class ChannelDO extends DurableObject<Env> {
    */
   async ingest(input: { tenantId: string; channelId: string; request: RawRequest }): Promise<RawResponse> {
     const cfg = await this.loadConfig(input.tenantId, input.channelId);
-    if (!cfg.adapter || cfg.adapter === "http") throw new ApiError(400, "invalid_request", "This channel is not an adapter channel");
+    if (!cfg.adapter || cfg.adapter === "http") throw toApiError(new BadRequestError({ code: "invalid_request", message: "This channel is not an adapter channel" }));
     const adapter = getAdapter(cfg.adapter);
     const ctx = await this.ctxFor(cfg);
     const { credentials, webhookSecret } = await this.openSecrets(cfg);
@@ -406,27 +471,27 @@ export class ChannelDO extends DurableObject<Env> {
         return parsed.respond;
       }
       this.log("inbound", "rejected", { detail: "pending_credentials" });
-      throw new ApiError(409, "channel_pending_credentials", "This channel is waiting for its credentials");
+      throw toApiError(new ConflictError({ code: "channel_pending_credentials", message: "This channel is waiting for its credentials" }));
     }
+    this.assertNotDisabled(cfg);
     if (!(await adapter.verify(ctx, input.request, verifySecret))) {
       this.log("inbound", "rejected", { detail: "invalid_signature" });
-      throw new ApiError(401, "invalid_signature", "Channel request signature is invalid");
+      throw toApiError(new UnauthorizedError({ code: "invalid_signature", message: "Channel request signature is invalid" }));
     }
     const { events, respond } = await adapter.parse(ctx, input.request);
-    const now = Date.now();
-    const sql = this.sql();
+    const now = nowMillis();
     let recorded = 0;
-    this.ctx.storage.transactionSync(() => {
+    this.#transaction(() => {
       for (const event of events) {
         const who = this.whoNow(cfg, event);
-        const fresh = sql.exec(
+        const fresh = this.#exec(
           "INSERT INTO dedupe (event_id, at) VALUES (?1, ?2) ON CONFLICT DO NOTHING RETURNING event_id", event.id, now,
-        ).toArray().length > 0;
+        ).length > 0;
         if (!fresh) {
           this.log("inbound", "duplicate", { eventId: event.id, who });
           continue;
         }
-        sql.exec(
+        this.#exec(
           "INSERT INTO inbox (event_id, event_json, next_at, created_at) VALUES (?1, ?2, ?3, ?3)",
           event.id, JSON.stringify(event), now,
         );
@@ -460,23 +525,19 @@ export class ChannelDO extends DurableObject<Env> {
   }): Promise<Record<string, unknown>> {
     const cfg = await this.loadConfig(input.tenantId, input.channelId);
     if (cfg.adapter && cfg.adapter !== "http") {
-      throw new ApiError(400, "invalid_request", `This is a ${cfg.adapter} channel; its platform posts to it`);
+      throw toApiError(new BadRequestError({ code: "invalid_request", message: `This is a ${cfg.adapter} channel; its platform posts to it` }));
     }
-    if (cfg.status === "disabled") {
-      this.log("inbound", "rejected", { detail: `disabled:${cfg.statusReason ?? ""}` });
-      throw new ApiError(410, "channel_disabled", `This channel is disabled${cfg.statusReason ? `: ${cfg.statusReason}` : ""}`);
-    }
-    const sql = this.sql();
+    this.assertNotDisabled(cfg);
     return processHttpInbound(this.env, cfg, {
       rawBody: input.rawBody,
       headers: new Headers(input.headers),
       ...(input.authenticatedTenantId ? { authenticatedTenantId: input.authenticatedTenantId } : {}),
       wait: input.wait,
     }, {
-      claim: async key => sql.exec(
-        "INSERT INTO dedupe (event_id, at) VALUES (?1, ?2) ON CONFLICT DO NOTHING RETURNING event_id", `http:${key}`, Date.now(),
-      ).toArray().length > 0,
-      release: async key => { sql.exec("DELETE FROM dedupe WHERE event_id = ?1", `http:${key}`); },
+      claim: async key => this.#exec(
+        "INSERT INTO dedupe (event_id, at) VALUES (?1, ?2) ON CONFLICT DO NOTHING RETURNING event_id", `http:${key}`, nowMillis(),
+      ).length > 0,
+      release: async key => { this.#exec("DELETE FROM dedupe WHERE event_id = ?1", `http:${key}`); },
       log: (outcome, fields) => this.log("inbound", outcome, fields),
     });
   }
@@ -513,18 +574,17 @@ export class ChannelDO extends DurableObject<Env> {
   private nextOutboxAt(cfg: ChannelRuntimeConfig | null): number | null {
     // Disabled channels hold pending replies until configure re-arms delivery (V2-L21).
     if (cfg?.status === "disabled") return null;
-    return this.sql().exec<{ t: number | null }>(
+    return this.#query(AlarmRow,
       `SELECT min(next_at) AS t FROM outbox WHERE id IN (
          SELECT min(id) FROM outbox WHERE state = 'pending' GROUP BY target_key
        )`,
-    ).one().t;
+    )[0]!.t;
   }
 
   private async scheduleAlarm(): Promise<void> {
-    const sql = this.sql();
-    const now = Date.now();
+    const now = nowMillis();
     const candidates: number[] = [];
-    const inbox = sql.exec<{ t: number | null }>("SELECT min(next_at) AS t FROM inbox WHERE state = 'pending'").one().t;
+    const inbox = this.#query(AlarmRow, "SELECT min(next_at) AS t FROM inbox WHERE state = 'pending'")[0]!.t;
     if (inbox !== null) candidates.push(inbox);
     const cfg = this.cfg ?? this.readConfig();
     const outbox = this.nextOutboxAt(cfg);
@@ -533,15 +593,15 @@ export class ChannelDO extends DurableObject<Env> {
       const interval = getAdapter(cfg.adapter).manifest.capabilities.typingIntervalMs;
       if (interval > 0) {
         // The same rows refreshTyping refreshes: running, not streaming (a stream shows progress itself), not stale.
-        const typing = sql.exec<{ t: number | null }>(
+        const typing = this.#query(AlarmRow,
           "SELECT min(typing_at) AS t FROM turns WHERE status = 'running' AND stream_ref IS NULL AND started_at > ?1", now - TURN_STALE_MS,
-        ).one().t;
+        )[0]!.t;
         if (typing !== null) candidates.push(typing + interval);
       }
     }
     if (candidates.length === 0) {
       const any = RETENTION.some(([table, condition]) =>
-        sql.exec(`SELECT 1 FROM ${table}${condition ? ` WHERE ${condition}` : ""} LIMIT 1`).toArray().length > 0);
+        this.#exec(`SELECT 1 FROM ${table}${condition ? ` WHERE ${condition}` : ""} LIMIT 1`).length > 0);
       if (any) candidates.push(now + 86_400_000);
     }
     if (candidates.length === 0) {
@@ -564,19 +624,17 @@ export class ChannelDO extends DurableObject<Env> {
   }
 
   private cleanup(): void {
-    const sql = this.sql();
-    const now = Date.now();
+    const now = nowMillis();
     for (const [table, condition, timestamp, window] of RETENTION) {
-      sql.exec(`DELETE FROM ${table} WHERE ${condition ? `${condition} AND ` : ""}${timestamp} < ?1`, now - window);
+      this.#exec(`DELETE FROM ${table} WHERE ${condition ? `${condition} AND ` : ""}${timestamp} < ?1`, now - window);
     }
   }
 
   private async drainInbox(): Promise<void> {
-    const sql = this.sql();
     for (let round = 0; round < 50; round++) {
-      const row = sql.exec<{ id: number; event_json: string; attempts: number; event_id: string }>(
-        "SELECT id, event_json, attempts, event_id FROM inbox WHERE state = 'pending' AND next_at <= ?1 ORDER BY id LIMIT 1", Date.now(),
-      ).toArray()[0];
+      const row = this.#query(InboxRow,
+        "SELECT id, event_json, attempts, event_id FROM inbox WHERE state = 'pending' AND next_at <= ?1 ORDER BY id LIMIT 1", nowMillis(),
+      )[0];
       if (!row) return;
       const cfg = this.cfg ?? this.readConfig();
       if (!cfg) return;
@@ -584,17 +642,17 @@ export class ChannelDO extends DurableObject<Env> {
       const who = await this.whoFor(cfg, event);
       try {
         await this.processInbound(cfg, event, who);
-        sql.exec("UPDATE inbox SET state = 'done' WHERE id = ?1", row.id);
+        this.#exec("UPDATE inbox SET state = 'done' WHERE id = ?1", row.id);
       } catch (error) {
         const attempts = row.attempts + 1;
         const code = extractApiError(error)?.code ?? (error as Error)?.name ?? "error";
         const permanent = (extractApiError(error)?.status ?? 500) < 500 && code !== "rate_limited";
         if (permanent || attempts >= INBOX_MAX_ATTEMPTS) {
-          sql.exec("UPDATE inbox SET state = 'failed', attempts = ?2 WHERE id = ?1", row.id, attempts);
+          this.#exec("UPDATE inbox SET state = 'failed', attempts = ?2 WHERE id = ?1", row.id, attempts);
           this.log("turn", "failed", { eventId: row.event_id, conversation: event.conversation.id, detail: `${code}: ${(error as Error)?.message ?? ""}`, who });
           await this.notifyFailure(cfg, event, code).catch(() => {});
         } else {
-          sql.exec("UPDATE inbox SET attempts = ?2, next_at = ?3 WHERE id = ?1", row.id, attempts, Date.now() + 2_000 * 2 ** attempts);
+          this.#exec("UPDATE inbox SET attempts = ?2, next_at = ?3 WHERE id = ?1", row.id, attempts, nowMillis() + 2_000 * 2 ** attempts);
           this.log("turn", "retry", { eventId: row.event_id, detail: code, who });
           return;
         }
@@ -630,9 +688,8 @@ export class ChannelDO extends DurableObject<Env> {
   private canonicalConversation(event: InboundEvent): string {
     const aliases = (event.meta?.aliases ?? "").split(/\s+/).filter(Boolean);
     if (aliases.length === 0) return event.conversation.id;
-    const sql = this.sql();
     for (const alias of aliases) {
-      const found = sql.exec<{ conversation: string }>("SELECT conversation FROM aliases WHERE alias = ?1", alias).toArray()[0];
+      const found = this.#query(AliasRow, "SELECT conversation FROM aliases WHERE alias = ?1", alias)[0];
       if (found) return found.conversation;
     }
     return event.conversation.id;
@@ -643,23 +700,23 @@ export class ChannelDO extends DurableObject<Env> {
   }
 
   private readThread(key: string): ThreadRow | null {
-    return (this.sql().exec("SELECT * FROM threads WHERE target_key = ?1", key).toArray()[0] as unknown as ThreadRow | undefined) ?? null;
+    return this.#query(ThreadRow, "SELECT * FROM threads WHERE target_key = ?1", key)[0] ?? null;
   }
 
   private upsertThread(key: string, target: Target, meta?: Record<string, string>, agent?: { key: string; id: string }): void {
     const existing = this.readThread(key);
-    const merged = { ...(existing ? JSON.parse(existing.meta_json) as Record<string, string> : {}), ...(target.meta ?? {}), ...(meta ?? {}) };
+    const merged = { ...(existing ? runStorage(decodeStringMap(existing.meta_json)) : {}), ...(target.meta ?? {}), ...(meta ?? {}) };
     delete merged.aliases;
-    this.sql().exec(
+    this.#exec(
       `INSERT INTO threads (target_key, conversation, thread, meta_json, agent_key, agent_id, updated_at)
        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
        ON CONFLICT(target_key) DO UPDATE SET meta_json = excluded.meta_json, updated_at = excluded.updated_at,
          agent_key = coalesce(excluded.agent_key, threads.agent_key), agent_id = coalesce(excluded.agent_id, threads.agent_id)`,
       key, target.conversation, target.thread && target.thread !== "new" ? target.thread : null, JSON.stringify(merged),
-      agent?.key ?? null, agent?.id ?? null, Date.now(),
+      agent?.key ?? null, agent?.id ?? null, nowMillis(),
     );
     for (const alias of (meta?.aliases ?? target.meta?.aliases ?? "").split(/\s+/).filter(Boolean)) {
-      this.sql().exec("INSERT INTO aliases (alias, conversation, at) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING", alias, target.conversation, Date.now());
+      this.#exec("INSERT INTO aliases (alias, conversation, at) VALUES (?1, ?2, ?3) ON CONFLICT DO NOTHING", alias, target.conversation, nowMillis());
     }
   }
 
@@ -715,24 +772,23 @@ export class ChannelDO extends DurableObject<Env> {
 
   /** Inbound limits: per sender a minute and a day, per channel a day. One notice per window, then quiet. */
   private overLimit(cfg: ChannelRuntimeConfig, senderId: string): { over: boolean; notify: boolean; which?: string } {
-    const now = Date.now();
+    const now = nowMillis();
     const checks: [string, number, number][] = [
       [`s1m:${senderId}`, 60_000, cfg.limits.perSenderPerMinute],
       [`s1d:${senderId}`, 86_400_000, cfg.limits.perSenderPerDay],
       ["c1d", 86_400_000, cfg.limits.perChannelPerDay],
     ];
-    const sql = this.sql();
     for (const [key, windowMs, max] of checks) {
-      const row = sql.exec<{ count: number; window_start: number; notified: number }>(
+      const row = this.#query(CounterRow,
         "SELECT count, window_start, notified FROM counters WHERE key = ?1", key,
-      ).toArray()[0];
+      )[0];
       if (row && now - row.window_start < windowMs && row.count >= max) {
-        sql.exec("UPDATE counters SET notified = 1 WHERE key = ?1", key);
+        this.#exec("UPDATE counters SET notified = 1 WHERE key = ?1", key);
         return { over: true, notify: row.notified === 0, which: key.split(":")[0] };
       }
     }
     for (const [key, windowMs] of checks) {
-      sql.exec(
+      this.#exec(
         `INSERT INTO counters (key, count, window_start, notified) VALUES (?1, 1, ?2, 0)
          ON CONFLICT(key) DO UPDATE SET
            count = CASE WHEN ?2 - counters.window_start >= ?3 THEN 1 ELSE counters.count + 1 END,
@@ -789,9 +845,9 @@ export class ChannelDO extends DurableObject<Env> {
     const tkey = this.targetKey(target);
 
     // A text reply answers an open question or approval in this thread (the fallback for buttons).
-    const pending = this.sql().exec<{ input_id: string; asker: string; kind: string; agent_id: string; options_json: string }>(
+    const pending = this.#query(InputRow,
       "SELECT input_id, asker, kind, agent_id, options_json FROM pending_inputs WHERE target_key = ?1 AND state = 'pending' ORDER BY created_at DESC LIMIT 1", tkey,
-    ).toArray()[0];
+    )[0];
     if (pending && event.text.trim() && this.canAnswer(cfg, pending.asker, event.sender)) {
       const reply = event.text.trim();
       if (pending.kind === "approval") {
@@ -844,8 +900,8 @@ export class ChannelDO extends DurableObject<Env> {
       channelWatch: { channelId: cfg.id, tenantId: cfg.tenantId, stream: adapter.manifest.capabilities.streaming !== "none" },
       ...(files.length ? { files } : {}),
     });
-    const now = Date.now();
-    this.sql().exec(
+    const now = nowMillis();
+    this.#exec(
       `INSERT INTO turns (run_id, agent_id, target_key, asker, status, started_at, typing_at) VALUES (?1, ?2, ?3, ?4, 'running', ?5, 0)
        ON CONFLICT(run_id) DO NOTHING`,
       run.id, agentId, tkey, event.sender.id, now,
@@ -902,9 +958,9 @@ export class ChannelDO extends DurableObject<Env> {
   /** A fresh single-use pairing code (24 hours). The first sender who presents it becomes the owner. */
   async newPairingCode(): Promise<{ code: string; expiresAt: number; pairUrl: string | null }> {
     const cfg = this.cfg ?? this.readConfig();
-    if (!cfg) throw new ApiError(404, "channel_not_found", "Channel is not configured");
+    if (!cfg) throw toApiError(new NotFoundError({ code: "channel_not_found", message: "Channel is not configured" }));
     const code = randomId("pair", 9).replace(/^pair_/, "");
-    const expiresAt = Date.now() + PAIRING_TTL_MS;
+    const expiresAt = nowMillis() + PAIRING_TTL_MS;
     this.kvSet("pairing", JSON.stringify({ code, expiresAt }));
     const adapter = cfg.adapter ? getAdapter(cfg.adapter) : null;
     this.log("pairing", "code_issued");
@@ -914,8 +970,8 @@ export class ChannelDO extends DurableObject<Env> {
   /** True when the message was a pairing (done, or refused); false lets it through as an ordinary message. */
   private async tryPair(cfg: ChannelRuntimeConfig, adapter: ChannelAdapter, event: InboundEvent, code: string, who: Who): Promise<boolean> {
     const stored = this.kvGet("pairing");
-    const pairing = stored ? JSON.parse(stored) as { code: string; expiresAt: number } | null : null;
-    if (!pairing || pairing.code !== code || pairing.expiresAt < Date.now()) {
+    const pairing = stored ? runStorage(decodePairing(stored)) : null;
+    if (!pairing || pairing.code !== code || pairing.expiresAt < nowMillis()) {
       this.log("pairing", "no_match", { eventId: event.id, who });
       return false;
     }
@@ -952,9 +1008,9 @@ export class ChannelDO extends DurableObject<Env> {
       return;
     }
     const [, inputId, choice] = match;
-    const row = this.sql().exec<{ asker: string; kind: string; options_json: string; state: string; target_key: string }>(
+    const row = this.#query(ActionRow,
       "SELECT asker, kind, options_json, state, target_key FROM pending_inputs WHERE input_id = ?1", inputId!,
-    ).toArray()[0];
+    )[0];
     if (!row || row.state !== "pending") {
       this.log("action", "ignored", { eventId: event.id, detail: "input_not_pending", who });
       await adapter.ackAction?.(ctx, event, "This request is no longer open.").catch(() => {});
@@ -965,7 +1021,7 @@ export class ChannelDO extends DurableObject<Env> {
       await adapter.ackAction?.(ctx, event, "Only the person who asked, or an approver, can answer this.").catch(() => {});
       return;
     }
-    const options = JSON.parse(row.options_json) as string[];
+    const options = runStorage(decodeStrings(row.options_json));
     const body = choice === "y" ? { approved: true } : choice === "n" ? { approved: false } : { answer: options[Number(choice!.slice(1))] ?? "" };
     await adapter.ackAction?.(ctx, event, "Got it.").catch(() => {});
     await this.answerInput(cfg, inputId!, body, event, row.target_key, who);
@@ -980,9 +1036,9 @@ export class ChannelDO extends DurableObject<Env> {
     tkey: string,
     who: Who,
   ): Promise<void> {
-    const row = this.sql().exec<{ agent_id: string; run_id: string; message_ref: string | null }>(
+    const row = this.#query(AnswerRow,
       "SELECT agent_id, run_id, message_ref FROM pending_inputs WHERE input_id = ?1", inputId,
-    ).toArray()[0];
+    )[0];
     if (!row) return;
     try {
       await getAgentStub(this.env, row.agent_id).respondToInput(inputId, {
@@ -990,13 +1046,13 @@ export class ChannelDO extends DurableObject<Env> {
       }, true);
     } catch (error) {
       const code = extractApiError(error)?.code ?? "error";
-      this.sql().exec("UPDATE pending_inputs SET state = 'closed' WHERE input_id = ?1", inputId);
+      this.#exec("UPDATE pending_inputs SET state = 'closed' WHERE input_id = ?1", inputId);
       this.log("input", "failed", { eventId: event.id, detail: code, who });
       this.enqueue(tkey, null, { op: "send", part: { type: "text", markdown: `That request could not be answered (${code}).` } });
       return;
     }
-    this.sql().exec("UPDATE pending_inputs SET state = 'answered' WHERE input_id = ?1", inputId);
-    this.sql().exec("UPDATE turns SET status = 'running', typing_at = 0 WHERE run_id = ?1", row.run_id);
+    this.#exec("UPDATE pending_inputs SET state = 'answered' WHERE input_id = ?1", inputId);
+    this.#exec("UPDATE turns SET status = 'running', typing_at = 0 WHERE run_id = ?1", row.run_id);
     this.log("input", "answered", { eventId: event.id, detail: body.approved === undefined ? "answer" : body.approved ? "approved" : "denied", who });
     const senderLabel = event.sender.name ?? event.sender.handle ?? event.sender.id;
     const verdict = body.approved === true ? "Approved" : body.approved === false ? "Denied" : `Answered: ${body.answer}`;
@@ -1013,9 +1069,9 @@ export class ChannelDO extends DurableObject<Env> {
     const cfg = this.cfg ?? this.readConfig();
     if (!cfg?.adapter || cfg.adapter === "http") return { ok: true };
     const key = `${message.runId}:${message.type}:${message.input?.id ?? ""}`;
-    const fresh = this.sql().exec(
-      "INSERT INTO run_events (key, at) VALUES (?1, ?2) ON CONFLICT DO NOTHING RETURNING key", key, Date.now(),
-    ).toArray().length > 0;
+    const fresh = this.#exec(
+      "INSERT INTO run_events (key, at) VALUES (?1, ?2) ON CONFLICT DO NOTHING RETURNING key", key, nowMillis(),
+    ).length > 0;
     if (!fresh) return { ok: true };
     await this.serializeTurn(message.runId, () => this.applyRunEvent(cfg, message));
     await this.drainOutbox();
@@ -1037,12 +1093,12 @@ export class ChannelDO extends DurableObject<Env> {
         : typeof prompt.tool === "string" ? `Approve the call to ${prompt.tool}?`
         : input.kind === "approval" ? "The agent asks for approval." : "The agent has a question.";
       const options = Array.isArray(prompt.options) ? (prompt.options as unknown[]).map(String).slice(0, 10) : [];
-      this.sql().exec(
+      this.#exec(
         `INSERT INTO pending_inputs (input_id, run_id, agent_id, target_key, asker, kind, options_json, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT DO NOTHING`,
-        input.id, message.runId, message.agentId, turn.target_key, turn.asker, input.kind, JSON.stringify(options), Date.now(),
+        input.id, message.runId, message.agentId, turn.target_key, turn.asker, input.kind, JSON.stringify(options), nowMillis(),
       );
-      this.sql().exec("UPDATE turns SET status = 'input' WHERE run_id = ?1", message.runId);
+      this.#exec("UPDATE turns SET status = 'input' WHERE run_id = ?1", message.runId);
       const actions = input.kind === "approval"
         ? [{ id: "approve", label: "Approve", value: `inp:${input.id}:y`, style: "primary" as const }, { id: "deny", label: "Deny", value: `inp:${input.id}:n`, style: "danger" as const }]
         : options.map((option, index) => ({ id: `o${index}`, label: option, value: `inp:${input.id}:o${index}` }));
@@ -1060,7 +1116,7 @@ export class ChannelDO extends DurableObject<Env> {
       this.log("turn", "completed", { detail: message.runId });
       return;
     }
-    this.sql().exec("UPDATE turns SET status = 'done' WHERE run_id = ?1", message.runId);
+    this.#exec("UPDATE turns SET status = 'done' WHERE run_id = ?1", message.runId);
     if (message.type === "failed") {
       const code = message.error?.code ?? "run_failed";
       this.enqueue(turn.target_key, message.runId, { op: "send", part: { type: "text", markdown: `Sorry, the agent couldn't finish this (${code}).` } });
@@ -1072,7 +1128,7 @@ export class ChannelDO extends DurableObject<Env> {
 
   /** The final reply: finish the stream, then the rest as ordered outbox parts. */
   private async finishTurn(cfg: ChannelRuntimeConfig, adapter: ChannelAdapter, turn: TurnRow, text: string): Promise<void> {
-    this.sql().exec("UPDATE turns SET status = 'done' WHERE run_id = ?1", turn.run_id);
+    this.#exec("UPDATE turns SET status = 'done' WHERE run_id = ?1", turn.run_id);
     const max = adapter.manifest.capabilities.maxTextLength;
     if (!text.trim()) {
       if (turn.stream_ref && turn.stream_mode === "native") {
@@ -1095,7 +1151,7 @@ export class ChannelDO extends DurableObject<Env> {
   }
 
   private readTurn(runId: string): TurnRow | null {
-    return (this.sql().exec("SELECT * FROM turns WHERE run_id = ?1", runId).toArray()[0] as unknown as TurnRow | undefined) ?? null;
+    return this.#query(TurnRow, "SELECT * FROM turns WHERE run_id = ?1", runId)[0] ?? null;
   }
 
   private serializeTurn<T>(runId: string, work: () => Promise<T>): Promise<T> {
@@ -1124,7 +1180,7 @@ export class ChannelDO extends DurableObject<Env> {
     const turn = this.readTurn(message.runId);
     if (!turn || turn.status !== "running") return;
     const adapter = getAdapter(cfg.adapter!);
-    const now = Date.now();
+    const now = nowMillis();
     if (now - turn.last_edit_at < Math.max(STREAM_MIN_INTERVAL_MS, turn.backoff_ms)) return;
     const thread = this.readThread(turn.target_key);
     if (!thread) return;
@@ -1132,7 +1188,7 @@ export class ChannelDO extends DurableObject<Env> {
     const ctx = await this.ctxFor(cfg);
     if (message.status && adapter.typing && !message.text) {
       await adapter.typing(ctx, target, message.status).catch(() => {});
-      this.sql().exec("UPDATE turns SET last_edit_at = ?2 WHERE run_id = ?1", turn.run_id, now);
+      this.#exec("UPDATE turns SET last_edit_at = ?2 WHERE run_id = ?1", turn.run_id, now);
       return;
     }
     const text = message.text;
@@ -1147,14 +1203,14 @@ export class ChannelDO extends DurableObject<Env> {
           const started = await adapter.stream.start(ctx, target, text);
           if (!started) {
             // This target can't stream natively (a group, a thread-less DM): post-and-edit instead.
-            this.sql().exec("UPDATE turns SET stream_mode = ?2 WHERE run_id = ?1", turn.run_id, adapter.manifest.capabilities.edit ? "edit" : "none");
+            this.#exec("UPDATE turns SET stream_mode = ?2 WHERE run_id = ?1", turn.run_id, adapter.manifest.capabilities.edit ? "edit" : "none");
             return;
           }
-          this.sql().exec("UPDATE turns SET stream_mode = 'native', stream_ref = ?2, stream_len = ?3, last_edit_at = ?4, backoff_ms = 0 WHERE run_id = ?1", turn.run_id, started.ref, text.length, now);
+          this.#exec("UPDATE turns SET stream_mode = 'native', stream_ref = ?2, stream_len = ?3, last_edit_at = ?4, backoff_ms = 0 WHERE run_id = ?1", turn.run_id, started.ref, text.length, now);
           this.log("stream", "started", { detail: "native" });
         } else {
           await adapter.stream.append(ctx, target, turn.stream_ref, { delta: text.slice(turn.stream_len), full: text });
-          this.sql().exec("UPDATE turns SET stream_len = ?2, last_edit_at = ?3, backoff_ms = 0 WHERE run_id = ?1", turn.run_id, text.length, now);
+          this.#exec("UPDATE turns SET stream_len = ?2, last_edit_at = ?3, backoff_ms = 0 WHERE run_id = ?1", turn.run_id, text.length, now);
         }
         return;
       }
@@ -1163,24 +1219,24 @@ export class ChannelDO extends DurableObject<Env> {
         if (text.length > max) return;
         if (!turn.stream_ref) {
           const sent = await adapter.send(ctx, target, { type: "text", markdown: text });
-          this.sql().exec("UPDATE turns SET stream_mode = 'edit', stream_ref = ?2, stream_len = ?3, last_edit_at = ?4, backoff_ms = 0 WHERE run_id = ?1", turn.run_id, sent.ref, text.length, now);
+          this.#exec("UPDATE turns SET stream_mode = 'edit', stream_ref = ?2, stream_len = ?3, last_edit_at = ?4, backoff_ms = 0 WHERE run_id = ?1", turn.run_id, sent.ref, text.length, now);
           this.log("stream", "started", { detail: "edit" });
         } else {
           await adapter.edit(ctx, target, turn.stream_ref, { type: "text", markdown: text });
-          this.sql().exec("UPDATE turns SET stream_len = ?2, last_edit_at = ?3, backoff_ms = 0 WHERE run_id = ?1", turn.run_id, text.length, now);
+          this.#exec("UPDATE turns SET stream_len = ?2, last_edit_at = ?3, backoff_ms = 0 WHERE run_id = ?1", turn.run_id, text.length, now);
         }
       }
     } catch (error) {
       const retryAfter = isSendError(error) ? error.retryAfterMs : undefined;
       if (retryAfter) this.blockBuckets(adapter, target, now + retryAfter);
       const backoff = retryAfter ?? Math.min(STREAM_MAX_BACKOFF_MS, Math.max(STREAM_MIN_INTERVAL_MS, turn.backoff_ms * 2 || 2_000));
-      this.sql().exec("UPDATE turns SET backoff_ms = ?2, last_edit_at = ?3 WHERE run_id = ?1", turn.run_id, backoff, now);
+      this.#exec("UPDATE turns SET backoff_ms = ?2, last_edit_at = ?3 WHERE run_id = ?1", turn.run_id, backoff, now);
       this.log("stream", "backoff", { detail: `${backoff}ms: ${(error as Error).message}` });
     }
   }
 
   private threadTarget(thread: ThreadRow): Target {
-    return { conversation: thread.conversation, ...(thread.thread ? { thread: thread.thread } : {}), meta: JSON.parse(thread.meta_json) as Record<string, string> };
+    return { conversation: thread.conversation, ...(thread.thread ? { thread: thread.thread } : {}), meta: runStorage(decodeStringMap(thread.meta_json)) };
   }
 
   // ---- Typing ----
@@ -1196,7 +1252,7 @@ export class ChannelDO extends DurableObject<Env> {
     } catch (error) {
       this.log("typing", "failed", { detail: (error as Error).message });
     }
-    this.sql().exec("UPDATE turns SET typing_at = ?2 WHERE run_id = ?1", runId, Date.now());
+    this.#exec("UPDATE turns SET typing_at = ?2 WHERE run_id = ?1", runId, nowMillis());
   }
 
   private async refreshTyping(): Promise<void> {
@@ -1204,23 +1260,23 @@ export class ChannelDO extends DurableObject<Env> {
     if (!cfg?.adapter || cfg.adapter === "http") return;
     const interval = getAdapter(cfg.adapter).manifest.capabilities.typingIntervalMs;
     if (interval <= 0) return;
-    const now = Date.now();
-    const due = this.sql().exec<{ run_id: string }>(
+    const now = nowMillis();
+    const due = this.#query(DueTurnRow,
       "SELECT run_id FROM turns WHERE status = 'running' AND typing_at + ?1 <= ?2 AND started_at > ?3 AND stream_ref IS NULL LIMIT 20",
       interval, now, now - TURN_STALE_MS,
-    ).toArray();
+    );
     for (const { run_id } of due) {
       await this.typingNow(cfg, run_id);
       // Whatever typingNow managed, this row is not due again for an interval: the alarm never spins.
-      this.sql().exec("UPDATE turns SET typing_at = max(typing_at, ?2) WHERE run_id = ?1", run_id, now);
+      this.#exec("UPDATE turns SET typing_at = max(typing_at, ?2) WHERE run_id = ?1", run_id, now);
     }
   }
 
   // ---- Outbox ----
 
   private enqueue(targetKey: string, runId: string | null, body: OutboxPartJson): void {
-    const now = Date.now();
-    this.sql().exec(
+    const now = nowMillis();
+    this.#exec(
       "INSERT INTO outbox (target_key, run_id, body_json, next_at, created_at) VALUES (?1, ?2, ?3, ?4, ?4)",
       targetKey, runId, JSON.stringify(body), now,
     );
@@ -1241,11 +1297,10 @@ export class ChannelDO extends DurableObject<Env> {
 
   /** Milliseconds until every bucket has a token (0: spent now when `spend`). */
   private bucketWait(adapter: ChannelAdapter, target: Target, now: number, spend: boolean): number {
-    const sql = this.sql();
     const states = this.bucketKeys(adapter, target).map(bucket => {
-      const row = sql.exec<{ tokens: number; updated_at: number; blocked_until: number }>(
+      const row = this.#query(BucketRow,
         "SELECT tokens, updated_at, blocked_until FROM buckets WHERE key = ?1", bucket.key,
-      ).toArray()[0];
+      )[0];
       const tokens = row ? Math.min(bucket.burst, row.tokens + ((now - row.updated_at) / 1000) * bucket.perSecond) : bucket.burst;
       const blocked = row?.blocked_until ?? 0;
       const wait = blocked > now ? blocked - now : tokens >= 1 ? 0 : Math.ceil(((1 - tokens) / bucket.perSecond) * 1000);
@@ -1254,7 +1309,7 @@ export class ChannelDO extends DurableObject<Env> {
     const wait = Math.max(0, ...states.map(state => state.wait));
     if (wait === 0 && spend) {
       for (const state of states) {
-        sql.exec(
+        this.#exec(
           `INSERT INTO buckets (key, tokens, updated_at, blocked_until) VALUES (?1, ?2, ?3, 0)
            ON CONFLICT(key) DO UPDATE SET tokens = excluded.tokens, updated_at = excluded.updated_at`,
           state.key, state.tokens - 1, now,
@@ -1267,10 +1322,10 @@ export class ChannelDO extends DurableObject<Env> {
   /** The platform said retry_after: every bucket this target uses waits that long. */
   private blockBuckets(adapter: ChannelAdapter, target: Target, until: number): void {
     for (const bucket of this.bucketKeys(adapter, target)) {
-      this.sql().exec(
+      this.#exec(
         `INSERT INTO buckets (key, tokens, updated_at, blocked_until) VALUES (?1, 0, ?2, ?3)
          ON CONFLICT(key) DO UPDATE SET blocked_until = max(buckets.blocked_until, excluded.blocked_until)`,
-        bucket.key, Date.now(), until,
+        bucket.key, nowMillis(), until,
       );
     }
   }
@@ -1304,26 +1359,25 @@ export class ChannelDO extends DurableObject<Env> {
     if (!cfg?.adapter || cfg.adapter === "http") return;
     if (cfg.status === "disabled") return;
     const adapter = getAdapter(cfg.adapter);
-    const sql = this.sql();
     // A part that was being sent when the isolate went away: its outcome is unknown.
-    for (const row of sql.exec<{ id: number; target_key: string; body_json: string }>("SELECT id, target_key, body_json FROM outbox WHERE state = 'sending'").toArray()) {
+    for (const row of this.#query(SendingRow, "SELECT id, target_key, body_json FROM outbox WHERE state = 'sending'")) {
       if (this.inFlight.has(row.id)) continue;
       // Edits (and stream ends) are idempotent: they go again. A send goes again only where the platform dedupes.
       if (adapter.manifest.capabilities.idempotentSend || (JSON.parse(row.body_json) as OutboxPartJson).op !== "send") {
-        sql.exec("UPDATE outbox SET state = 'pending' WHERE id = ?1", row.id);
+        this.#exec("UPDATE outbox SET state = 'pending' WHERE id = ?1", row.id);
       } else {
-        sql.exec("UPDATE outbox SET state = 'uncertain', error = 'interrupted while sending' WHERE id = ?1", row.id);
+        this.#exec("UPDATE outbox SET state = 'uncertain', error = 'interrupted while sending' WHERE id = ?1", row.id);
         this.log("outbound", "uncertain", { conversation: row.target_key.split("|")[0], detail: "interrupted while sending" });
       }
     }
     for (let round = 0; round < 100; round++) {
-      const now = Date.now();
+      const now = nowMillis();
       // The head of each conversation's queue only: parts go out in order.
-      const rows = sql.exec<{ id: number; target_key: string; run_id: string | null; body_json: string; attempts: number; next_at: number }>(
+      const rows = this.#query(PendingPartRow,
         `SELECT o.id, o.target_key, o.run_id, o.body_json, o.attempts, o.next_at FROM outbox o
          WHERE o.state = 'pending' AND o.id = (SELECT min(id) FROM outbox p WHERE p.target_key = o.target_key AND p.state = 'pending')
          ORDER BY o.next_at LIMIT 10`,
-      ).toArray().filter(row => row.next_at <= now);
+      ).filter(row => row.next_at <= now);
       if (rows.length === 0) return;
       let progressed = false;
       for (const row of rows) {
@@ -1331,17 +1385,17 @@ export class ChannelDO extends DurableObject<Env> {
         if (rowConfig.status === "disabled") return;
         const thread = this.readThread(row.target_key);
         if (!thread) {
-          sql.exec("UPDATE outbox SET state = 'failed', error = 'unknown conversation' WHERE id = ?1", row.id);
+          this.#exec("UPDATE outbox SET state = 'failed', error = 'unknown conversation' WHERE id = ?1", row.id);
           continue;
         }
         const target = this.threadTarget(thread);
         const wait = this.bucketWait(adapter, target, now, true);
         if (wait > 0) {
-          sql.exec("UPDATE outbox SET next_at = ?2 WHERE id = ?1", row.id, now + wait);
+          this.#exec("UPDATE outbox SET next_at = ?2 WHERE id = ?1", row.id, now + wait);
           continue;
         }
         progressed = true;
-        sql.exec("UPDATE outbox SET state = 'sending' WHERE id = ?1", row.id);
+        this.#exec("UPDATE outbox SET state = 'sending' WHERE id = ?1", row.id);
         this.inFlight.add(row.id);
         try {
           await this.sendOne(rowConfig, adapter, row, target, thread);
@@ -1369,7 +1423,6 @@ export class ChannelDO extends DurableObject<Env> {
     target: Target,
     thread: ThreadRow,
   ): Promise<void> {
-    const sql = this.sql();
     const body = JSON.parse(row.body_json) as OutboxPartJson;
     const ctx = await this.ctxFor(cfg);
     try {
@@ -1388,10 +1441,10 @@ export class ChannelDO extends DurableObject<Env> {
           }
         }
       }
-      sql.exec("UPDATE outbox SET state = 'sent', ref = ?2, attempts = attempts + 1 WHERE id = ?1", row.id, result?.ref ?? body.ref ?? null);
+      this.#exec("UPDATE outbox SET state = 'sent', ref = ?2, attempts = attempts + 1 WHERE id = ?1", row.id, result?.ref ?? body.ref ?? null);
       if (result?.meta) this.upsertThread(row.target_key, this.threadTarget(thread), result.meta);
       if (body.recordFor?.inputId && result) {
-        sql.exec("UPDATE pending_inputs SET message_ref = ?2 WHERE input_id = ?1", body.recordFor.inputId, result.ref);
+        this.#exec("UPDATE pending_inputs SET message_ref = ?2 WHERE input_id = ?1", body.recordFor.inputId, result.ref);
       }
       this.log("outbound", "sent", { conversation: target.conversation, detail: `${body.op}:${body.part?.type ?? "stream"}` });
     } catch (error) {
@@ -1400,25 +1453,25 @@ export class ChannelDO extends DurableObject<Env> {
       const permanent = send?.permanent ?? Boolean((error as { permanent?: boolean })?.permanent);
       const message = (error as Error)?.message?.slice(0, 300) ?? "error";
       if (send?.code === "credential_revoked") {
-        sql.exec("UPDATE outbox SET state = 'failed', attempts = ?2, error = ?3 WHERE id = ?1", row.id, attempts, message);
+        this.#exec("UPDATE outbox SET state = 'failed', attempts = ?2, error = ?3 WHERE id = ?1", row.id, attempts, message);
         await this.disable(cfg, "credential_revoked");
         return;
       }
       if (send?.uncertain && !adapter.manifest.capabilities.idempotentSend && body.op === "send") {
         // It may have been delivered. Re-sending could duplicate it, and the turn is never re-run: surface it.
-        sql.exec("UPDATE outbox SET state = 'uncertain', attempts = ?2, error = ?3 WHERE id = ?1", row.id, attempts, message);
+        this.#exec("UPDATE outbox SET state = 'uncertain', attempts = ?2, error = ?3 WHERE id = ?1", row.id, attempts, message);
         this.log("outbound", "uncertain", { conversation: target.conversation, detail: message });
         return;
       }
       if (permanent || attempts >= OUTBOX_MAX_ATTEMPTS) {
-        sql.exec("UPDATE outbox SET state = 'failed', attempts = ?2, error = ?3 WHERE id = ?1", row.id, attempts, message);
+        this.#exec("UPDATE outbox SET state = 'failed', attempts = ?2, error = ?3 WHERE id = ?1", row.id, attempts, message);
         this.log("outbound", "failed", { conversation: target.conversation, detail: message });
         return;
       }
       const retryAfter = send?.retryAfterMs;
-      if (retryAfter) this.blockBuckets(adapter, target, Date.now() + retryAfter);
+      if (retryAfter) this.blockBuckets(adapter, target, nowMillis() + retryAfter);
       const delay = Math.max(retryAfter ?? 0, 1_000 * 2 ** Math.min(attempts, 6));
-      sql.exec("UPDATE outbox SET state = 'pending', attempts = ?2, next_at = ?3, error = ?4 WHERE id = ?1", row.id, attempts, Date.now() + delay, message);
+      this.#exec("UPDATE outbox SET state = 'pending', attempts = ?2, next_at = ?3, error = ?4 WHERE id = ?1", row.id, attempts, nowMillis() + delay, message);
       this.log("outbound", "retry", { conversation: target.conversation, detail: `${delay}ms: ${message}` });
     }
   }
@@ -1485,16 +1538,15 @@ export class ChannelDO extends DurableObject<Env> {
     const cfg = this.cfg ?? this.readConfig();
     if (input.idempotencyKey) {
       const previous = this.kvGet(`send:${input.idempotencyKey}`);
-      if (previous) return { ...(JSON.parse(previous) as { queued: number; conversation: string; thread: string | null }), duplicate: true };
+      if (previous) return { ...runStorage(decodeSend(previous)), duplicate: true };
     }
-    if (!cfg?.adapter || cfg.adapter === "http") throw new ApiError(400, "invalid_request", "This channel has no platform to send to");
-    if (cfg.tenantId !== input.tenantId) throw new ApiError(403, "forbidden", "The agent belongs to another tenant");
-    if (cfg.status !== "active") throw new ApiError(409, "channel_not_active", `The channel is ${cfg.status}`);
+    if (!cfg?.adapter || cfg.adapter === "http") throw toApiError(new BadRequestError({ code: "invalid_request", message: "This channel has no platform to send to" }));
+    if (cfg.tenantId !== input.tenantId) throw toApiError(new ForbiddenError({ code: "forbidden", message: "The agent belongs to another tenant" }));
+    if (cfg.status !== "active") throw toApiError(new ConflictError({ code: "channel_not_active", message: `The channel is ${cfg.status}` }));
     const adapter = getAdapter(cfg.adapter);
-    if (adapter.manifest.capabilities.proactive === "none") throw new ApiError(400, "proactive_unsupported", `${adapter.manifest.label} has no proactive messages`);
-    const sql = this.sql();
+    if (adapter.manifest.capabilities.proactive === "none") throw toApiError(new BadRequestError({ code: "proactive_unsupported", message: `${adapter.manifest.label} has no proactive messages` }));
     // The agent's own conversations only: the ones it was started in.
-    const own = sql.exec("SELECT * FROM threads WHERE agent_id = ?1 ORDER BY updated_at DESC LIMIT 1", input.agentId).toArray()[0] as unknown as ThreadRow | undefined;
+    const own = this.#query(ThreadRow, "SELECT * FROM threads WHERE agent_id = ?1 ORDER BY updated_at DESC LIMIT 1", input.agentId)[0];
     let thread: ThreadRow | undefined;
     let targetThread: string | undefined;
     if (input.to === "this") {
@@ -1502,47 +1554,49 @@ export class ChannelDO extends DurableObject<Env> {
       thread = active ? this.readThread(active.target_key) ?? undefined : own;
     } else if (input.to === "new") {
       thread = own;
-      if (!adapter.manifest.capabilities.threads) throw new ApiError(400, "invalid_request", `${adapter.manifest.label} has no threads; send to "this"`);
+      if (!adapter.manifest.capabilities.threads) throw toApiError(new BadRequestError({ code: "invalid_request", message: `${adapter.manifest.label} has no threads; send to "this"` }));
     } else {
       const wanted = `${input.to.conversation}|${input.to.thread ?? ""}`;
-      thread = (this.readThread(wanted) ?? sql.exec("SELECT * FROM threads WHERE conversation = ?1 ORDER BY updated_at DESC LIMIT 1", input.to.conversation).toArray()[0]) as unknown as ThreadRow | undefined;
+      thread = this.readThread(wanted) ?? this.#query(ThreadRow, "SELECT * FROM threads WHERE conversation = ?1 ORDER BY updated_at DESC LIMIT 1", input.to.conversation)[0];
       targetThread = input.to.thread;
-      if (!thread) throw new ApiError(404, "unknown_conversation", "That conversation has never written to this channel");
+      if (!thread) throw toApiError(new NotFoundError({ code: "unknown_conversation", message: "That conversation has never written to this channel" }));
     }
-    if (!thread) throw new ApiError(404, "no_conversation", "This agent has no conversation yet; it can only reply where it has been spoken to");
-    const day = this.overProactive(cfg);
-    if (day) throw new ApiError(429, "proactive_limit", `This channel's proactive send limit (${cfg.limits.proactivePerDay} a day) is reached`);
+    if (!thread) throw toApiError(new NotFoundError({ code: "no_conversation", message: "This agent has no conversation yet; it can only reply where it has been spoken to" }));
     const base = this.threadTarget(thread);
     const target: Target = input.to === "new"
       ? { conversation: base.conversation, meta: base.meta }
       : { conversation: base.conversation, ...(targetThread ?? base.thread ? { thread: targetThread ?? base.thread } : {}), meta: base.meta };
     const tkey = this.targetKey(target);
-    this.upsertThread(tkey, target);
-    let queued = 0;
-    for (const chunk of input.text?.trim() ? splitMarkdown(input.text, adapter.manifest.capabilities.maxTextLength) : []) {
-      this.enqueue(tkey, input.runId ?? null, { op: "send", part: { type: "text", markdown: chunk } });
-      queued++;
-    }
-    for (const file of input.files ?? []) {
-      if (!adapter.manifest.capabilities.files.out) throw new ApiError(400, "files_unsupported", `${adapter.manifest.label} can't send files here`);
-      if (file.size > adapter.manifest.capabilities.files.maxOutBytes) throw new ApiError(413, "file_too_large", `${file.name} is over ${adapter.manifest.label}'s limit`);
-      this.enqueue(tkey, input.runId ?? null, { op: "send", part: { type: "file", r2Key: file.r2Key, name: file.name, contentType: file.contentType } });
-      queued++;
-    }
-    if (queued === 0) throw new ApiError(400, "invalid_request", "Nothing to send: give text or files");
-    this.log("proactive", "queued", { conversation: target.conversation, detail: `${queued} parts` });
-    const result = { queued, conversation: target.conversation, thread: typeof target.thread === "string" ? target.thread : null };
-    if (input.idempotencyKey) this.kvSet(`send:${input.idempotencyKey}`, JSON.stringify(result));
+    const result = this.#transaction(() => {
+      if (this.overProactive(cfg)) throw toApiError(new RateLimitError({ code: "proactive_limit", message: `This channel's proactive send limit (${cfg.limits.proactivePerDay} a day) is reached` }));
+      this.upsertThread(tkey, target);
+      let queued = 0;
+      for (const chunk of input.text?.trim() ? splitMarkdown(input.text, adapter.manifest.capabilities.maxTextLength) : []) {
+        this.enqueue(tkey, input.runId ?? null, { op: "send", part: { type: "text", markdown: chunk } });
+        queued++;
+      }
+      for (const file of input.files ?? []) {
+        if (!adapter.manifest.capabilities.files.out) throw toApiError(new BadRequestError({ code: "files_unsupported", message: `${adapter.manifest.label} can't send files here` }));
+        if (file.size > adapter.manifest.capabilities.files.maxOutBytes) throw toApiError(new PayloadTooLargeError({ code: "file_too_large", message: `${file.name} is over ${adapter.manifest.label}'s limit` }));
+        this.enqueue(tkey, input.runId ?? null, { op: "send", part: { type: "file", r2Key: file.r2Key, name: file.name, contentType: file.contentType } });
+        queued++;
+      }
+      if (queued === 0) throw toApiError(new BadRequestError({ code: "invalid_request", message: "Nothing to send: give text or files" }));
+      const result = { queued, conversation: target.conversation, thread: typeof target.thread === "string" ? target.thread : null };
+      if (input.idempotencyKey) this.kvSet(`send:${input.idempotencyKey}`, JSON.stringify(result));
+      this.log("proactive", "queued", { conversation: target.conversation, detail: `${queued} parts` });
+      return result;
+    });
     await this.drainOutbox();
     await this.scheduleAlarm();
     return result;
   }
 
   private overProactive(cfg: ChannelRuntimeConfig): boolean {
-    const now = Date.now();
-    const row = this.sql().exec<{ count: number; window_start: number }>("SELECT count, window_start FROM counters WHERE key = 'p1d'").toArray()[0];
+    const now = nowMillis();
+    const row = this.#query(CounterRow, "SELECT count, window_start, notified FROM counters WHERE key = 'p1d'")[0];
     if (row && now - row.window_start < 86_400_000 && row.count >= cfg.limits.proactivePerDay) return true;
-    this.sql().exec(
+    this.#exec(
       `INSERT INTO counters (key, count, window_start) VALUES ('p1d', 1, ?1)
        ON CONFLICT(key) DO UPDATE SET count = CASE WHEN ?1 - window_start >= 86400000 THEN 1 ELSE count + 1 END,
          window_start = CASE WHEN ?1 - window_start >= 86400000 THEN ?1 ELSE window_start END`,
@@ -1555,52 +1609,48 @@ export class ChannelDO extends DurableObject<Env> {
 
   async listEvents(input: { limit?: number; before?: number } = {}): Promise<{ events: ChannelLogEvent[] }> {
     const limit = Math.min(500, Math.max(1, input.limit ?? 100));
-    type EventRow = Omit<ChannelLogEvent, keyof Who | "changed"> & {
-      sender_id: string | null; sender_name: string | null; place: string | null; thread: string | null; changes: string | null;
-    };
-    const events = this.sql().exec<EventRow>(
+    const events = this.#query(EventRow,
       `SELECT id, at, type, event_id AS eventId, conversation, outcome, detail, sender_id, sender_name, place, thread, changes
        FROM events WHERE (?1 IS NULL OR id < ?1) AND at >= ?3 ORDER BY id DESC LIMIT ?2`,
-      input.before ?? null, limit, Date.now() - EVENT_LOG_MS,
-    ).toArray().map(({ sender_id, sender_name, place, thread, changes, ...row }) => ({
+      input.before ?? null, limit, nowMillis() - EVENT_LOG_MS,
+    ).map(({ sender_id, sender_name, place, thread, changes, ...row }) => ({
       ...row,
       ...(sender_id !== null ? { sender: { id: sender_id, ...(sender_name !== null ? { name: sender_name } : {}) } } : {}),
       ...(place !== null ? { place } : {}),
       ...(thread !== null ? { thread } : {}),
-      ...(changes !== null ? { changed: JSON.parse(changes) as string[] } : {}),
+      ...(changes !== null ? { changed: runStorage(decodeStrings(changes)) } : {}),
     }));
     return { events };
   }
 
   async summary(): Promise<{ owner: string | null; ownerName?: string; paired: boolean; pairing: { expiresAt: number } | null; conversations: number; uncertain: number; failed: number; pending: number }> {
     const cfg = this.cfg ?? this.readConfig();
-    const sql = this.sql();
     const pairingRaw = this.kvGet("pairing");
-    const pairing = pairingRaw ? JSON.parse(pairingRaw) as { expiresAt: number } | null : null;
+    const pairing = pairingRaw ? runStorage(decodePairing(pairingRaw)) : null;
     const ownerName = cfg?.access.owner ? this.kvGet("ownerName") : null;
-    const since = Date.now() - EVENT_LOG_MS;
-    const count = (state: string) => sql.exec<{ n: number }>(
+    const since = nowMillis() - EVENT_LOG_MS;
+    const count = (state: string) => this.#query(CountRow,
       "SELECT count(*) AS n FROM outbox WHERE state = ?1 AND created_at >= ?2", state, since,
-    ).one().n;
+    )[0]!.n;
     return {
       owner: cfg?.access.owner ?? null,
       ...(ownerName !== null ? { ownerName } : {}),
       paired: Boolean(cfg?.access.owner),
-      pairing: pairing && pairing.expiresAt > Date.now() ? { expiresAt: pairing.expiresAt } : null,
-      conversations: sql.exec<{ n: number }>("SELECT count(*) AS n FROM threads").one().n,
+      pairing: pairing && pairing.expiresAt > nowMillis() ? { expiresAt: pairing.expiresAt } : null,
+      conversations: this.#query(CountRow, "SELECT count(*) AS n FROM threads")[0]!.n,
       uncertain: count("uncertain"),
       failed: count("failed"),
-      pending: sql.exec<{ n: number }>("SELECT count(*) AS n FROM outbox WHERE state = 'pending'").one().n,
+      pending: this.#query(CountRow, "SELECT count(*) AS n FROM outbox WHERE state = 'pending'")[0]!.n,
     };
   }
 
   /** The outbox rows the console shows: uncertain and failed sends, newest first, without their bodies. */
   async listUndelivered(): Promise<{ parts: Row[] }> {
-    const parts = this.sql().exec(
+    const parts = this.#exec(
       "SELECT id, target_key AS conversation, run_id AS runId, state, attempts, error, created_at AS createdAt FROM outbox WHERE state IN ('uncertain', 'failed') AND created_at >= ?1 ORDER BY id DESC LIMIT 100",
-      Date.now() - EVENT_LOG_MS,
-    ).toArray();
-    return { parts };
+      nowMillis() - EVENT_LOG_MS,
+    );
+    return { parts: [...parts] };
   }
 }
 

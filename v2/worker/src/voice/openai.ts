@@ -1,6 +1,7 @@
+import * as Effect from "effect/Effect";
 import { closeDetail, messageJson, redactDetail } from "../lib/voice-socket.ts";
 import { fetchWithoutRedirects } from "../lib/no-redirect.ts";
-import { NO_USAGE, type RealtimeTool, type RealtimeUsage } from "../lib/realtime-provider.ts";
+import { NO_USAGE, requestVoiceProvider, type RealtimeTool, type RealtimeUsage } from "../lib/realtime-provider.ts";
 
 export type OpenAICallsOptions = { baseUrl?: string; azure?: boolean; fetch?: typeof fetch };
 
@@ -53,20 +54,36 @@ export interface Sideband {
 const TIMEOUT_MS = 10_000;
 const auth = (apiKey: string, azure = false): Record<string, string> =>
   azure ? { "api-key": apiKey } : { Authorization: `Bearer ${apiKey}` };
+const successful = (status: number) => status >= 200 && status < 300;
 
 /** Broker a WebRTC offer, then attach a server socket for events and tool replies. */
 export function openaiCalls(options: OpenAICallsOptions = {}): OpenAICalls {
   const azure = options.azure === true;
   const base = (options.baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
   const send = options.fetch ?? fetch;
+  const post = (
+    path: string,
+    headers: Record<string, string>,
+    body?: BodyInit,
+    discardBody?: (response: Response) => boolean,
+  ) => requestVoiceProvider(base + path, {
+    method: "POST",
+    headers,
+    body,
+    timeoutMs: TIMEOUT_MS,
+    fetchImpl: async (input, init) => {
+      const response = await fetchWithoutRedirects(send, input, init);
+      if (!discardBody?.(response)) return response;
+      await response.body?.cancel();
+      return new Response(null, { status: response.status, headers: response.headers });
+    },
+  });
   const hangup = async (id: string, apiKey: string) => {
-    const response = await fetchWithoutRedirects(send, `${base}/realtime/calls/${encodeURIComponent(id)}/hangup`, {
-      method: "POST",
-      headers: auth(apiKey, azure),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-    });
-    if (!response.ok && response.status !== 404) throw await responseError(response, [apiKey]);
-    await response.body?.cancel();
+    const response = await post(
+      `/realtime/calls/${encodeURIComponent(id)}/hangup`, auth(apiKey, azure), undefined,
+      (response) => response.ok || response.status === 404,
+    );
+    if (!successful(response.status) && response.status !== 404) throw responseError(response.status, response.text, [apiKey]);
   };
   return {
     models: ["gpt-realtime-2.1", "gpt-realtime-2.1-mini"],
@@ -99,18 +116,18 @@ export function openaiCalls(options: OpenAICallsOptions = {}): OpenAICalls {
         tool_choice: "auto",
       };
       const secrets: string[] = [input.apiKey];
-      let response: Response;
+      let headers: Record<string, string>;
+      let offer: string | FormData;
       if (azure) {
-        const secretRes = await fetchWithoutRedirects(send, `${base}/realtime/client_secrets`, {
-          method: "POST",
-          headers: { ...auth(input.apiKey, true), "Content-Type": "application/json" },
-          body: JSON.stringify({ session }),
-          signal: AbortSignal.timeout(TIMEOUT_MS),
-        });
-        if (!secretRes.ok) throw await responseError(secretRes, secrets);
+        const secretRes = await post(
+          "/realtime/client_secrets",
+          { ...auth(input.apiKey, true), "Content-Type": "application/json" },
+          JSON.stringify({ session }),
+        );
+        if (!successful(secretRes.status)) throw responseError(secretRes.status, secretRes.text, secrets);
         let ephemeralKey: string | undefined;
         try {
-          const parsed = (await secretRes.json()) as { value?: unknown; client_secret?: { value?: unknown } };
+          const parsed = JSON.parse(secretRes.text) as { value?: unknown; client_secret?: { value?: unknown } };
           const raw = typeof parsed?.value === "string" ? parsed.value : parsed?.client_secret?.value;
           if (typeof raw === "string" && raw.length > 0) ephemeralKey = raw;
         } catch {
@@ -120,39 +137,26 @@ export function openaiCalls(options: OpenAICallsOptions = {}): OpenAICalls {
           throw new Error("OpenAI realtime did not return an ephemeral client secret");
         }
         secrets.push(ephemeralKey);
-        try {
-          response = await fetchWithoutRedirects(send, `${base}/realtime/calls`, {
-            method: "POST",
-            headers: { Authorization: `Bearer ${ephemeralKey}`, "Content-Type": "application/sdp" },
-            body: input.sdp,
-            signal: AbortSignal.timeout(TIMEOUT_MS),
-          });
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          if (secrets.some((secret) => secret && message.includes(secret))) {
-            throw new Error(redactDetail(message, 300, secrets));
-          }
-          throw error;
-        }
+        headers = { Authorization: `Bearer ${ephemeralKey}`, "Content-Type": "application/sdp" };
+        offer = input.sdp;
       } else {
         const body = new FormData();
         body.set("sdp", input.sdp);
         body.set("session", JSON.stringify(session));
-        response = await fetchWithoutRedirects(send, `${base}/realtime/calls`, {
-          method: "POST",
-          headers: auth(input.apiKey, false),
-          body,
-          signal: AbortSignal.timeout(TIMEOUT_MS),
-        });
+        headers = auth(input.apiKey, false);
+        offer = body;
       }
-      if (!response.ok) throw await responseError(response, secrets);
-      const callId = /\/realtime\/calls\/([\w-]+)$/.exec((response.headers.get("location") ?? "").trim())?.[1];
-      if (!callId) {
-        await response.body?.cancel();
-        throw new Error("OpenAI did not return a realtime call id");
-      }
+      const created: { callId?: string } = {};
       try {
-        const sdpAnswer = await response.text();
+        const response = await post("/realtime/calls", headers, offer, (response) => {
+          if (!response.ok) return false;
+          // Capture the id before the SDP read so a failed read can still hang up.
+          created.callId = /\/realtime\/calls\/([\w-]+)$/.exec((response.headers.get("location") ?? "").trim())?.[1];
+          return !created.callId;
+        });
+        const { callId } = created;
+        if (!successful(response.status)) throw responseError(response.status, response.text, secrets);
+        if (!callId) throw new Error("OpenAI did not return a realtime call id");
         const sideband = await openSideband(
           send,
           `${base}/realtime?call_id=${encodeURIComponent(callId)}`,
@@ -161,9 +165,9 @@ export function openaiCalls(options: OpenAICallsOptions = {}): OpenAICalls {
           azure,
           secrets,
         );
-        return { callId, sdpAnswer, sideband };
+        return { callId, sdpAnswer: response.text, sideband };
       } catch (error) {
-        await hangup(callId, input.apiKey).catch(() => {});
+        if (created.callId) await hangup(created.callId, input.apiKey).catch(() => {});
         throw error;
       }
     },
@@ -171,42 +175,39 @@ export function openaiCalls(options: OpenAICallsOptions = {}): OpenAICalls {
   };
 }
 
-async function responseError(response: Response, secrets: readonly string[]) {
-  return new Error(`OpenAI realtime HTTP ${response.status}: ${redactDetail(await response.text().catch(() => ""), 300, secrets)}`);
+function responseError(status: number, text: string, secrets: readonly string[]) {
+  return new Error(`OpenAI realtime HTTP ${status}: ${redactDetail(text, 300, secrets)}`);
 }
+
+// The Worker exposes the upgraded socket on its native fetch response.
+const upgradeSideband = Effect.fn("OpenAI.upgradeSideband")((
+  fetchImpl: typeof globalThis.fetch,
+  url: string,
+  headers: Record<string, string>,
+  secrets: readonly string[],
+) => Effect.tryPromise({
+  try: (signal) =>
+    fetchImpl(url, { headers: { ...headers, Upgrade: "websocket" }, redirect: "manual" }).then((response) => {
+      if (signal.aborted) response.webSocket?.close();
+      return response;
+    }),
+  catch: (error) => new Error(redactDetail(error instanceof Error ? error.message : String(error), 300, secrets)),
+}).pipe(
+  Effect.timeout(TIMEOUT_MS),
+  Effect.catchTag("TimeoutError", () => Effect.fail(new Error("OpenAI realtime sideband timed out"))),
+));
 
 async function openSideband(
   fetchImpl: typeof globalThis.fetch,
   url: string,
   key: string,
   events: SidebandEvents,
-  azure = false,
-  secrets: readonly string[] = [key],
+  azure: boolean,
+  secrets: readonly string[],
 ): Promise<Sideband> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let timedOut = false;
-  const handshake = fetchImpl(url, {
-    headers: { ...auth(key, azure), Upgrade: "websocket" },
-    redirect: "manual",
-  });
-  handshake
-    .then((res) => {
-      if (timedOut) res.webSocket?.close();
-    })
-    .catch(() => {});
-  const response = await Promise.race([
-    handshake,
-    new Promise<never>((_, reject) => {
-      timer = setTimeout(() => {
-        timedOut = true;
-        reject(new Error("OpenAI realtime sideband timed out"));
-      }, TIMEOUT_MS);
-    }),
-  ]).finally(() => {
-    if (timer !== undefined) clearTimeout(timer);
-  });
+  const response = await Effect.runPromise(upgradeSideband(fetchImpl, url, auth(key, azure), secrets));
   const socket = response.webSocket;
-  if (response.status !== 101 || !socket) throw await responseError(response, secrets);
+  if (response.status !== 101 || !socket) throw responseError(response.status, await response.text().catch(() => ""), secrets);
   const safe = (detail: string) => redactDetail(detail, 200, secrets);
   let requested = false;
   let limitsReported = false;

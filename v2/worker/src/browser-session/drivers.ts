@@ -13,9 +13,10 @@
  * - `cdp`: the tenant's own browser over its DevTools WebSocket (Browserbase, Steel, Browserless...). Its network,
  *   lifetime and bill are the tenant's; a reconnect that no longer finds the session's tab rebuilds it, as for Kitesurf.
  */
+import * as Effect from "effect/Effect";
 import { browserRunSessions } from "../bindings/browser.ts";
 import type { BrowserEngine, BrowserEnv, BrowserProviderId, BrowserResultEngine } from "../browser.ts";
-import { adaptWebSocket, openWorkersCdpSocket, type CdpEndpoint, type CdpSocket, type CdpSocketOpener } from "../lib/cdp.ts";
+import { acceptCdpUpgrade, openWorkersCdpSocket, type CdpEndpoint, type CdpSocket, type CdpSocketOpener } from "../lib/cdp.ts";
 import { ApiError } from "../types.ts";
 
 export interface BrowserSessionEnv extends BrowserEnv {
@@ -53,44 +54,34 @@ function isProduction(env: BrowserSessionEnv): boolean {
 
 export function chromiumBindingDriver(env: BrowserSessionEnv): SessionDriver {
   const sessions = () => browserRunSessions(env);
-  return {
-    provider: "cloudflare",
-    engine: "chromium",
-    billing: "platform",
-    persistent: true,
-    liveView: true,
-    async acquire(keepAliveMs) {
-      const keepAlive = Math.max(KEEP_ALIVE_BOUNDS.min, Math.min(KEEP_ALIVE_BOUNDS.max, Math.round(keepAliveMs)));
-      try {
-        const { sessionId } = await sessions().acquire({ keepAlive });
-        return sessionId;
-      } catch (err) {
-        if (err instanceof ApiError) throw err;
-        throw new ApiError(503, "browser_session_unavailable", `browser_session_unavailable: Browser Run could not start a Chromium session (${err instanceof Error ? err.message : String(err)})`);
-      }
-    },
-    async connect(remoteId) {
-      if (!remoteId) throw new ApiError(500, "browser_session_lost", "browser_session_lost: the session has no Browser Run session id");
-      let res: Response;
-      try {
+  const acquire = Effect.fn("ChromiumSession.acquire")(function*(keepAliveMs: number) {
+    const keepAlive = Math.max(KEEP_ALIVE_BOUNDS.min, Math.min(KEEP_ALIVE_BOUNDS.max, Math.round(keepAliveMs)));
+    const { sessionId } = yield* Effect.tryPromise({
+      try: () => sessions().acquire({ keepAlive }),
+      catch: (err) => err instanceof ApiError ? err
+        : new ApiError(503, "browser_session_unavailable", `browser_session_unavailable: Browser Run could not start a Chromium session (${err instanceof Error ? err.message : String(err)})`),
+    });
+    return sessionId;
+  });
+  const connect = Effect.fn("ChromiumSession.connect")(function*(remoteId: string | null) {
+    if (!remoteId) return yield* Effect.fail(new ApiError(500, "browser_session_lost", "browser_session_lost: the session has no Browser Run session id"));
+    const response = yield* Effect.tryPromise({
+      try: async () => {
         const conn = await sessions().connectSession(remoteId);
-        res = await conn.webSocket.fetch("https://browser-binding.invalid", { headers: { Upgrade: "websocket" } });
-      } catch (err) {
-        if (err instanceof ApiError) throw err;
-        throw new ApiError(410, "browser_session_lost", `browser_session_lost: could not reconnect to the Browser Run session (${err instanceof Error ? err.message : String(err)}); it may have closed after its idle timeout. Open a new session.`);
-      }
-      const ws = (res as Response & { webSocket?: WebSocket | null }).webSocket;
-      if (!ws) {
-        await res.body?.cancel().catch(() => {});
-        throw new ApiError(410, "browser_session_lost", `browser_session_lost: Browser Run answered HTTP ${res.status} instead of a WebSocket; the session may have closed. Open a new session.`);
-      }
-      (ws as WebSocket & { accept(): void }).accept();
-      return adaptWebSocket(ws);
-    },
-    async release(remoteId) {
-      if (remoteId) await sessions().closeSession(remoteId);
-    },
-    async recordedTimes(remoteId) {
+        return conn.webSocket.fetch("https://browser-binding.invalid", { headers: { Upgrade: "websocket" } });
+      },
+      catch: (err) => err instanceof ApiError ? err
+        : new ApiError(410, "browser_session_lost", `browser_session_lost: could not reconnect to the Browser Run session (${err instanceof Error ? err.message : String(err)}); it may have closed after its idle timeout. Open a new session.`),
+    });
+    return yield* acceptCdpUpgrade(response, (status) => new ApiError(
+      410, "browser_session_lost", `browser_session_lost: Browser Run answered HTTP ${status} instead of a WebSocket; the session may have closed. Open a new session.`,
+    ));
+  });
+  const release = Effect.fn("ChromiumSession.release")((remoteId: string | null) => remoteId
+    ? Effect.tryPromise({ try: () => sessions().closeSession(remoteId), catch: (err) => err }).pipe(Effect.asVoid)
+    : Effect.void);
+  const recordedTimes = Effect.fn("ChromiumSession.recordedTimes")((remoteId: string | null) => Effect.tryPromise({
+    try: async () => {
       if (!remoteId) return null;
       const b = sessions();
       let s = typeof b.getSession === "function" ? await b.getSession(remoteId) : null;
@@ -100,8 +91,25 @@ export function chromiumBindingDriver(env: BrowserSessionEnv): SessionDriver {
       }
       return s ? { ...(s.startTime ? { startTime: s.startTime } : {}), ...(s.endTime ? { endTime: s.endTime } : {}) } : null;
     },
+    catch: (err) => err,
+  }));
+  return {
+    provider: "cloudflare",
+    engine: "chromium",
+    billing: "platform",
+    persistent: true,
+    liveView: true,
+    acquire: (keepAliveMs) => Effect.runPromise(acquire(keepAliveMs)),
+    connect: (remoteId) => Effect.runPromise(connect(remoteId)),
+    release: (remoteId) => Effect.runPromise(release(remoteId)),
+    recordedTimes: (remoteId) => Effect.runPromise(recordedTimes(remoteId)),
   };
 }
+
+const connectCdpSession = Effect.fn("CdpSession.connect")(
+  (open: CdpSocketOpener, endpoint: CdpEndpoint, onError: (err: unknown) => ApiError) =>
+    Effect.tryPromise({ try: () => open(endpoint), catch: onError }),
+);
 
 export function kitesurfDriver(env: BrowserSessionEnv, options: { openSocket?: CdpSocketOpener } = {}): SessionDriver {
   const account = env.BROWSER_RUN_ACCOUNT_ID?.trim();
@@ -128,13 +136,9 @@ export function kitesurfDriver(env: BrowserSessionEnv, options: { openSocket?: C
     persistent: false,
     liveView: false,
     acquire: async () => null,
-    connect: async () => {
-      try {
-        return await open(endpoint);
-      } catch (err) {
-        throw new ApiError(503, "browser_session_unavailable", `browser_session_unavailable: could not open a Kitesurf session (${err instanceof Error ? err.message : String(err)})`);
-      }
-    },
+    connect: () => Effect.runPromise(connectCdpSession(open, endpoint, (err) => new ApiError(
+      503, "browser_session_unavailable", `browser_session_unavailable: could not open a Kitesurf session (${err instanceof Error ? err.message : String(err)})`,
+    ))),
     release: async () => {},
     recordedTimes: async () => null,
   };
@@ -149,13 +153,9 @@ export function cdpDriver(endpoint: CdpEndpoint, options: { openSocket?: CdpSock
     persistent: false,
     liveView: false,
     acquire: async () => null,
-    connect: async () => {
-      try {
-        return await open(endpoint);
-      } catch (err) {
-        throw new ApiError(502, "browser_cdp_connect_failed", `browser_cdp_connect_failed: could not reach the account's CDP browser (${err instanceof Error ? err.message : String(err)})`);
-      }
-    },
+    connect: () => Effect.runPromise(connectCdpSession(open, endpoint, (err) => new ApiError(
+      502, "browser_cdp_connect_failed", `browser_cdp_connect_failed: could not reach the account's CDP browser (${err instanceof Error ? err.message : String(err)})`,
+    ))),
     release: async () => {},
     recordedTimes: async () => null,
   };

@@ -7,6 +7,9 @@
  * That is the whole contract a stand-in has to meet: the self-host shim (`v2/self-host/shims.ts`, `BrowserShim`)
  * implements all of it over CDP. Nothing else in the Worker touches `env.BROWSER`.
  */
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import { ServiceUnavailableError, toApiError } from "../effect/errors.ts";
 import { ApiError } from "../types.ts";
 import type { QuickActionName } from "../lib/cdp.ts";
 
@@ -17,17 +20,37 @@ export interface BrowserBinding {
   quickAction(action: QuickActionName, payload: Record<string, unknown>): Promise<Response>;
 }
 
-export async function browserRunQuickAction(
+class BrowserBindingError extends Schema.TaggedError<BrowserBindingError>()("BrowserBindingError", {
+  cause: Schema.Defect(),
+}) {}
+
+export const browserRunQuickActionEffect = Effect.fn("BrowserRun.quickAction")(function*(
+  env: { BROWSER?: unknown },
+  action: QuickActionName,
+  payload: Record<string, unknown>,
+) {
+  const binding = env.BROWSER as BrowserBinding | undefined;
+  if (!binding || typeof binding.quickAction !== "function") {
+    // A guard, not a branch: the Worker is configured with BROWSER bound (Browser Run, or the self-host shim).
+    return yield* new ServiceUnavailableError({
+      code: "browser_not_configured",
+      message: "browser_not_configured: this deployment has no BROWSER binding (bind Cloudflare Browser Run, or the self-host BrowserShim in v2/self-host)",
+    });
+  }
+  return yield* Effect.tryPromise({
+    try: () => binding.quickAction(action, payload),
+    catch: (cause) => new BrowserBindingError({ cause }),
+  });
+});
+
+export function browserRunQuickAction(
   env: { BROWSER?: unknown },
   action: QuickActionName,
   payload: Record<string, unknown>,
 ): Promise<Response> {
-  const binding = env.BROWSER as Partial<BrowserBinding> | undefined;
-  if (!binding || typeof binding.quickAction !== "function") {
-    // A guard, not a branch: the Worker is configured with BROWSER bound (Browser Run, or the self-host shim).
-    throw new ApiError(503, "browser_not_configured", "browser_not_configured: this deployment has no BROWSER binding (bind Cloudflare Browser Run, or the self-host BrowserShim in v2/self-host)");
-  }
-  return binding.quickAction(action, payload);
+  return Effect.runPromise(browserRunQuickActionEffect(env, action, payload).pipe(
+    Effect.mapError((error) => error._tag === "BrowserBindingError" ? error.cause : toApiError(error)),
+  ));
 }
 
 /**

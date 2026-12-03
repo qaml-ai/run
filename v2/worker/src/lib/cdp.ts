@@ -13,6 +13,7 @@
  * Things this cannot do (an accessibility tree scoped by `root`, the HTTP status of the page) answer with a specific
  * error or are left out, never approximated.
  */
+import * as Effect from "effect/Effect";
 
 export type QuickActionName = "markdown" | "screenshot" | "snapshot" | "scrape" | "links" | "content" | "accessibilityTree";
 
@@ -85,24 +86,44 @@ export function adaptWebSocket(ws: WebSocket): CdpSocket {
   };
 }
 
-/** Opens the DevTools WebSocket from a Worker: `fetch` with `Upgrade: websocket` and the endpoint's headers, no redirects. */
-export const openWorkersCdpSocket: CdpSocketOpener = async (endpoint, signal) => {
-  const httpUrl = endpoint.url.replace(/^ws(s?):\/\//i, "http$1://");
-  let res: Response;
-  try {
-    res = await fetch(httpUrl, { headers: { Upgrade: "websocket", ...(endpoint.headers ?? {}) }, redirect: "manual", signal });
-  } catch (err) {
-    if (signal?.aborted) throw err;
-    throw new CdpFailure("browser_cdp_connect_failed", `could not reach the CDP endpoint (${err instanceof Error ? err.message : String(err)})`);
-  }
-  const ws = (res as Response & { webSocket?: WebSocket | null }).webSocket;
+export const acceptCdpUpgrade = Effect.fn("Browser.acceptCdpUpgrade")(function*<E>(
+  response: Response,
+  onFailedUpgrade: (status: number) => E,
+) {
+  const ws = (response as Response & { webSocket?: WebSocket | null }).webSocket;
   if (!ws) {
-    await res.body?.cancel().catch(() => {});
-    throw new CdpFailure("browser_cdp_connect_failed", `the CDP endpoint answered HTTP ${res.status} instead of a WebSocket`);
+    const body = response.body;
+    if (body) yield* Effect.promise(() => body.cancel().catch(() => {}));
+    return yield* Effect.fail(onFailedUpgrade(response.status));
   }
   (ws as WebSocket & { accept(): void }).accept();
   return adaptWebSocket(ws);
-};
+});
+
+const openWorkersCdpSocketEffect = Effect.fn("Browser.openWorkersCdpSocket")(function*(
+  endpoint: CdpEndpoint,
+  signal?: AbortSignal,
+) {
+  const httpUrl = endpoint.url.replace(/^ws(s?):\/\//i, "http$1://");
+  // Effect's FetchHttpClient rejects Upgrade. The Workers response owns the raw WebSocket.
+  const response = yield* Effect.tryPromise({
+    try: (interruptSignal) => fetch(httpUrl, {
+      headers: { Upgrade: "websocket", ...(endpoint.headers ?? {}) },
+      redirect: "manual",
+      signal: signal ? AbortSignal.any([signal, interruptSignal]) : interruptSignal,
+    }),
+    catch: (err) => signal?.aborted
+      ? err
+      : new CdpFailure("browser_cdp_connect_failed", `could not reach the CDP endpoint (${err instanceof Error ? err.message : String(err)})`),
+  });
+  return yield* acceptCdpUpgrade(response, (status) => new CdpFailure(
+    "browser_cdp_connect_failed", `the CDP endpoint answered HTTP ${status} instead of a WebSocket`,
+  ));
+});
+
+/** Opens the DevTools WebSocket from a Worker: `fetch` with `Upgrade: websocket` and the endpoint's headers, no redirects. */
+export const openWorkersCdpSocket: CdpSocketOpener = (endpoint, signal) =>
+  Effect.runPromise(openWorkersCdpSocketEffect(endpoint, signal));
 
 interface CdpMessage {
   id?: number;

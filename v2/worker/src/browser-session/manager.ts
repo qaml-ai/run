@@ -12,6 +12,7 @@
  * `browser_engine_unsupported`, a ref the page no longer has is `browser_stale_ref`.
  */
 import { Buffer } from "node:buffer";
+import * as Effect from "effect/Effect";
 import { assertSafeBrowserUrl, BROWSER_PRICE_USD_PER_HOUR, BROWSER_PRICE_USD_PER_HOUR_BEFORE_RATE_CAPTURE, BROWSER_LIMITS, type BrowserEngine, type BrowserProviderId, type BrowserUsage } from "../browser.ts";
 import { openSecret, randomId, sealSecret, vaultSecret } from "../crypto.ts";
 import { CDP_PAGE_SCRIPTS } from "../lib/cdp.ts";
@@ -1410,12 +1411,10 @@ export class BrowserSessionManager {
    * Sends one CDP command; a method the engine lacks becomes `browser_engine_unsupported` naming the action, and a
    * lost connection `browser_session_lost`.
    */
-  private async cmd(live: Live, method: string, params: Record<string, unknown>, o: { sid?: string; action: string; timeoutMs?: number }): Promise<Record<string, unknown>> {
-    try {
-      return await live.conn.send(method, params, { ...(o.sid ? { sessionId: o.sid } : {}), timeoutMs: o.timeoutMs ?? 30_000 });
-    } catch (err) {
-      throw this.translate(live, err, o.action);
-    }
+  private cmd(live: Live, method: string, params: Record<string, unknown>, o: { sid?: string; action: string; timeoutMs?: number }): Promise<Record<string, unknown>> {
+    return Effect.runPromise(live.conn.sendEffect(method, params, { sessionId: o.sid, timeoutMs: o.timeoutMs }).pipe(
+      Effect.mapError((err) => this.translate(live, err, o.action)),
+    ));
   }
 
   /**

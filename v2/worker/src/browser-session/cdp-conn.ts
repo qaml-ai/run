@@ -3,6 +3,7 @@
  * to any number of listeners, and a clear error when the socket closes. Unlike `lib/cdp.ts` (one Quick Action per
  * connection), a session keeps this open across tool calls while the Durable Object lives.
  */
+import * as Effect from "effect/Effect";
 import type { CdpSocket } from "../lib/cdp.ts";
 
 export interface CdpEvent {
@@ -106,25 +107,39 @@ export class CdpConnection {
     for (const l of [...this.closeListeners]) l(reason);
   }
 
-  send(method: string, params: Record<string, unknown> = {}, opts: { sessionId?: string; timeoutMs?: number } = {}): Promise<Record<string, unknown>> {
-    if (this.closedReason) return Promise.reject(new CdpClosedError(this.closedReason));
+  readonly sendEffect = Effect.fn("CdpConnection.send")((
+    method: string,
+    params: Record<string, unknown> = {},
+    opts: { sessionId?: string; timeoutMs?: number } = {},
+  ) => Effect.callback<Record<string, unknown>, Error>((resume) => {
+    if (this.closedReason) return resume(Effect.fail(new CdpClosedError(this.closedReason)));
     const id = this.nextId++;
     const timeoutMs = opts.timeoutMs ?? 30_000;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(id);
-        reject(new CdpTimeoutError(method, timeoutMs));
-      }, timeoutMs);
-      this.pending.set(id, { method, resolve, reject, timer });
-      try {
-        this.socket.send(JSON.stringify({ id, method, params, ...(opts.sessionId ? { sessionId: opts.sessionId } : {}) }));
-        this.lastSentAt = Date.now();
-      } catch (err) {
-        clearTimeout(timer);
-        this.pending.delete(id);
-        reject(err instanceof Error ? err : new Error(String(err)));
-      }
+    const timer = setTimeout(() => {
+      this.pending.delete(id);
+      resume(Effect.fail(new CdpTimeoutError(method, timeoutMs)));
+    }, timeoutMs);
+    const cleanup = () => {
+      clearTimeout(timer);
+      this.pending.delete(id);
+    };
+    this.pending.set(id, {
+      method, timer,
+      resolve: (value) => resume(Effect.succeed(value)),
+      reject: (error) => resume(Effect.fail(error)),
     });
+    try {
+      this.socket.send(JSON.stringify({ id, method, params, ...(opts.sessionId ? { sessionId: opts.sessionId } : {}) }));
+      this.lastSentAt = Date.now();
+    } catch (err) {
+      cleanup();
+      resume(Effect.fail(err instanceof Error ? err : new Error(String(err))));
+    }
+    return Effect.sync(cleanup);
+  }));
+
+  send(method: string, params: Record<string, unknown> = {}, opts: { sessionId?: string; timeoutMs?: number } = {}): Promise<Record<string, unknown>> {
+    return Effect.runPromise(this.sendEffect(method, params, opts));
   }
 
   on(listener: (e: CdpEvent) => void): () => void {

@@ -1,7 +1,20 @@
+import * as Effect from "effect/Effect";
 import { testOverrideUrl } from "../lib/runtime-env.ts";
 import { ApiError, type Env } from "../types.ts";
-import type { ChannelAdapter, Ctx } from "./contract.ts";
+import type { ChannelAdapter, Ctx, OutgoingEmail } from "./contract.ts";
 import { createEgressFetch } from "./egress.ts";
+
+const readStored = Effect.fn("ChannelAdapter.readStored")((bucket: R2Bucket, key: string) => Effect.tryPromise({
+  try: async () => {
+    const object = await bucket.get(key);
+    return object ? new Uint8Array(await object.arrayBuffer()) : null;
+  },
+  catch: (error) => error,
+}));
+
+const sendEmail = Effect.fn("ChannelAdapter.sendEmail")((mail: NonNullable<Env["CHANNEL_EMAIL"]>, message: OutgoingEmail) =>
+  Effect.tryPromise({ try: () => mail.send(message), catch: (error) => error }),
+);
 
 /**
  * A test stub's API base for an adapter (`CHANNEL_TELEGRAM_API_URL`, `CHANNEL_SLACK_API_URL`): honoured only off
@@ -40,11 +53,7 @@ export function buildAdapterCtx(
     fetch: createEgressFetch({ manifest: adapter.manifest, secrets: input.credentials, extraHosts }),
     log: input.log,
     ...(apiBase ? { apiBase } : {}),
-    stored: async key => {
-      if (!bucket) return null;
-      const object = await bucket.get(key);
-      return object ? new Uint8Array(await object.arrayBuffer()) : null;
-    },
-    ...(mail ? { sendEmail: message => mail.send(message) } : {}),
+    stored: key => bucket ? Effect.runPromise(readStored(bucket, key)) : Promise.resolve(null),
+    ...(mail ? { sendEmail: message => Effect.runPromise(sendEmail(mail, message)) } : {}),
   };
 }
