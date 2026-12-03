@@ -207,6 +207,7 @@ export async function handleStripeWebhook(env: Env, request: Request): Promise<{
       }
       await tenant.reverseStripeCredit({
         paymentIntent: stripeId(intent.id, "pi"), refId: `stripe:${kind}:${stripeId(item.id, kind === "refund" ? "re" : "d[pu]")}`,
+        orderId: intent.metadata.order, live,
         creditMicros: info.creditMicros, totalCents: info.totalCents, amountCents: item.amount,
       });
     };
