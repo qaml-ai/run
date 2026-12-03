@@ -340,6 +340,8 @@ export interface AgentDeletion {
   deletedAt: number | null;
   workflowState: string | null;
   error: { message: string } | null;
+  /** Whether the agent's provisioned repo is kept (absent while its object runs code from before the option). */
+  keepRepo?: boolean;
 }
 
 export interface AgentDeleteOptions {
@@ -347,6 +349,8 @@ export interface AgentDeleteOptions {
   wait?: boolean;
   /** With `wait`: give up after this long (default 120000). */
   timeoutMs?: number;
+  /** Keep the repo camelRun provisioned for the agent (default false: it is deleted with the agent when unused). */
+  keepRepo?: boolean;
 }
 
 export interface AgentSummary {

@@ -1829,9 +1829,38 @@ app.patch("/v2/agents/:idOrKey/spend-limit", async (c) => {
   return c.json(await stub.updateSpendLimitIfIdle({ tenantId: auth.tenantId, agentId }, body.spendLimitUsd, body.expectedSpendLimitUsd));
 });
 
+/** `keepRepo` from `?keepRepo=true|false` and/or a JSON body `{ "keepRepo": boolean }`; they must agree. */
+async function parseKeepRepo(req: Request): Promise<boolean> {
+  const q = new URL(req.url).searchParams.get("keepRepo");
+  let fromQuery: boolean | undefined;
+  if (q !== null) {
+    if (q === "true" || q === "1") fromQuery = true;
+    else if (q === "false" || q === "0") fromQuery = false;
+    else throw new ApiError(400, "invalid_request", "`keepRepo` must be true or false");
+  }
+  let fromBody: boolean | undefined;
+  const text = await req.text().catch(() => "");
+  if (text.trim()) {
+    let body: unknown;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      throw new ApiError(400, "invalid_request", "The request body must be JSON, e.g. { \"keepRepo\": true }");
+    }
+    const v = body && typeof body === "object" && !Array.isArray(body) ? (body as { keepRepo?: unknown }).keepRepo : undefined;
+    if (v !== undefined && typeof v !== "boolean") throw new ApiError(400, "invalid_request", "`keepRepo` must be a boolean");
+    fromBody = v as boolean | undefined;
+  }
+  if (fromQuery !== undefined && fromBody !== undefined && fromQuery !== fromBody) {
+    throw new ApiError(400, "invalid_request", "`keepRepo` differs between the query and the body");
+  }
+  return fromQuery ?? fromBody ?? false;
+}
+
 app.delete("/v2/agents/:idOrKey", async (c) => {
   const { auth, agentId } = await getAgentTarget(c.env, c.req.raw, c.req.param("idOrKey"), "admin");
-  const deletion = await startAgentDeletion(c.env, { tenantId: auth.tenantId, agentId });
+  const keepRepo = await parseKeepRepo(c.req.raw);
+  const deletion = await startAgentDeletion(c.env, { tenantId: auth.tenantId, agentId, keepRepo });
   // 202 while the deletion Workflow runs; 200 when it had already finished (a repeated DELETE).
   return c.json(deletion, deletion.status === "deleted" ? 200 : 202, { Location: deletion.statusUrl });
 });

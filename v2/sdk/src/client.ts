@@ -237,7 +237,7 @@ export class CamelRun {
       for (const h of this.activeHandles) {
         if (h.id === idOrKey || h.key === idOrKey) { h.close(); this.activeHandles.delete(h); }
       }
-      const accepted = await this.requestJson<AgentDeletion>("DELETE", `/v2/agents/${encodeURIComponent(idOrKey)}`);
+      const accepted = await this.requestJson<AgentDeletion>("DELETE", `/v2/agents/${encodeURIComponent(idOrKey)}${options?.keepRepo ? "?keepRepo=true" : ""}`);
       return options?.wait
         ? waitForAgentDeletion({ requestJson: (m, p, b, init) => this.requestJson(m, p, b, init) }, accepted, options.timeoutMs)
         : accepted;

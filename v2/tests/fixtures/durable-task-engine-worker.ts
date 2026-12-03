@@ -6,13 +6,16 @@
  */
 import { NonRetryableError } from "cloudflare:workflows";
 import type { WorkflowEvent, WorkflowStep } from "cloudflare:workers";
-import app, { AgentDO as RuntimeAgentDO, AgentDeletionWorkflow as RuntimeAgentDeletionWorkflow } from "../../worker/src/index.ts";
+import app, {
+  AgentDO as RuntimeAgentDO,
+  AgentDeletionWorkflow as RuntimeAgentDeletionWorkflow,
+  TenantDO as RuntimeTenantDO,
+} from "../../worker/src/index.ts";
 import { durableTask, durableTaskStub, registerDurableWorkflow } from "../../worker/src/lib/durable-task.ts";
 import { DurableWorkflow } from "../../worker/src/lib/durable-workflow.ts";
 import { toApiErrorResponse, type Env } from "../../worker/src/types.ts";
 import { EvictableDurableTaskDO, evictBeforeStep, evictionCount, stepAttempts } from "../helpers/evictable-durable-task-do.ts";
 
-export { TenantDO } from "../../worker/src/index.ts";
 
 /** Failures still to inject, by `<task>/<instance>/<step>` (probe) or `agent/<agentId>/<method>`. */
 const failures = new Map<string, number>();
@@ -88,9 +91,20 @@ export class AgentDeletionWorkflow extends RuntimeAgentDeletionWorkflow {
     step: { retries: { limit: 30, delay: "1 second" as const, backoff: "constant" as const } },
     flush: { retries: { limit: 120, delay: "1 second" as const, backoff: "constant" as const } },
     vm: { retries: { limit: 30, delay: "1 second" as const, backoff: "constant" as const } },
+    repos: { retries: { limit: 30, delay: "1 second" as const, backoff: "constant" as const } },
   };
 }
 registerDurableWorkflow("agent_deletion", AgentDeletionWorkflow as never);
+
+/** TenantDO that can answer as code from before `deleteAgentOwnedRepos` (version skew), `tenant/deleteAgentOwnedRepos/<agentId>`. */
+export class TenantDO extends RuntimeTenantDO {
+  override async deleteAgentOwnedRepos(agentId: string) {
+    if (take(`tenant/deleteAgentOwnedRepos/${agentId}`)) {
+      throw new TypeError(`The RPC receiver does not implement the method "deleteAgentOwnedRepos".`);
+    }
+    return super.deleteAgentOwnedRepos(agentId);
+  }
+}
 
 /** AgentDO whose deletion steps can be made to fail. */
 export class AgentDO extends RuntimeAgentDO {

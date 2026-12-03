@@ -16,4 +16,6 @@ export interface AgentDeletionRecord {
   requestedAt: number;
   wipedAt: number | null;
   completedAt: number | null;
+  /** `DELETE ...?keepRepo=true`: the repo provisioned for the agent is kept. Absent on records from before it. */
+  keepRepo?: boolean;
 }
