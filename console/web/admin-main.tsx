@@ -1,5 +1,6 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { RegistryProvider } from "@effect/atom-react";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { OpsPage } from "@/pages/ops/ops-page";
 import "@fontsource-variable/figtree";
@@ -15,8 +16,10 @@ dark.addEventListener("change", applyTheme);
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <TooltipProvider>
-      <OpsPage />
-    </TooltipProvider>
+    <RegistryProvider>
+      <TooltipProvider>
+        <OpsPage />
+      </TooltipProvider>
+    </RegistryProvider>
   </StrictMode>,
 );

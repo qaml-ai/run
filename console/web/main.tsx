@@ -1,5 +1,6 @@
 import { lazy, StrictMode, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { RegistryProvider } from "@effect/atom-react";
 import { Loader2, LogOut } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { RunLogo } from "@/components/ui/logo";
@@ -252,8 +253,10 @@ function Console({ me }: { me: Me }) {
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
-    <TooltipProvider>
-      <App />
-    </TooltipProvider>
+    <RegistryProvider>
+      <TooltipProvider>
+        <App />
+      </TooltipProvider>
+    </RegistryProvider>
   </StrictMode>,
 );

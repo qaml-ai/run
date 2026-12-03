@@ -1,11 +1,14 @@
+import * as Schema from "effect/Schema";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { pollWhileVisible, useApi, type AgentSummary, type ApiToken, type UsageResponse } from "@/lib/api";
 
-export type Start = "code";
+const StartSchema = Schema.Literal("code");
+export type Start = typeof StartSchema.Type;
+const isStart = Schema.is(StartSchema);
 
 export const startFrom = (search: string): Start | undefined => {
   const start = new URLSearchParams(search).get("start");
-  return start === "code" ? start : undefined;
+  return isStart(start) ? start : undefined;
 };
 
 export const startNext = (pathname: string, search: string) => {
@@ -148,7 +151,9 @@ export function usePoll(callback: () => unknown, ms: number, enabled: boolean) {
 
 // ---- Skipping or finishing setup, remembered per account in this browser (no API for it yet).
 
-type SetupState = "skipped" | "done";
+const SetupStateSchema = Schema.Literals(["skipped", "done"]);
+type SetupState = typeof SetupStateSchema.Type;
+const isSetupState = Schema.is(SetupStateSchema);
 const SETUP_EVENT = "camelrun:setup";
 const memory = new Map<string, SetupState>();
 let account = "";
@@ -165,7 +170,7 @@ function readSetup(): SetupState | undefined {
   if (remembered) return remembered;
   try {
     const stored = localStorage.getItem(storageKey());
-    return stored === "skipped" || stored === "done" ? stored : undefined;
+    return isSetupState(stored) ? stored : undefined;
   } catch {
     return undefined;
   }

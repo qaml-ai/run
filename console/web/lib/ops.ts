@@ -1,4 +1,7 @@
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { useEffect, useState, useSyncExternalStore } from "react";
+import { ApiError, request } from "@/lib/effect-runtime";
 
 /**
  * The ops dashboard's (the admin site's, src/admin-site.ts) access to its own API. The site is served under a path of the
@@ -44,48 +47,37 @@ export function resetOps() {
  * Includes the same-origin CSRF header (`X-Agent-Runtime-Console: 1`) required by ingress.
  */
 export async function opsMutate<T>(path: string, body: Record<string, unknown>, method: "POST" | "PATCH" | "DELETE" = "POST"): Promise<T> {
-  const response = await fetch(opsUrl(path), {
+  const { value } = await request<T>(opsUrl(path), {
     method,
-    credentials: "same-origin",
     cache: "no-store",
-    headers: {
-      "Content-Type": "application/json",
-      Accept: "application/json",
-      "X-Agent-Runtime-Console": "1",
-    },
-    body: JSON.stringify(body),
+    headers: { Accept: "application/json" },
+    body,
+    response: "json-or-null",
+    errorMessage: status => `Request failed (HTTP ${status})`,
   });
-  const payload = await response.json().catch(() => null) as { error?: string | { message?: string } } | null;
-  if (!response.ok) {
-    const err = payload?.error;
-    const message = typeof err === "string"
-      ? err
-      : typeof err?.message === "string"
-        ? err.message
-        : `Request failed (HTTP ${response.status})`;
-    throw new Error(message);
-  }
-  return payload as T;
+  return value;
 }
 
 class OpsFailure extends Error {
   constructor(readonly code: OpsError) { super(code); }
 }
 
+const isAccountNotFound = Schema.is(Schema.Struct({ error: Schema.Literal("account_not_found") }));
+
+function opsError(error: unknown): OpsError {
+  if (error instanceof ApiError) {
+    if (error.status === 401) return "sign_in_required";
+    if (error.status === 404) return isAccountNotFound(error.payload) ? "not_found" : "not_released";
+  }
+  return "unavailable";
+}
+
 function read<T>(key: string, path: string): Promise<T> {
   let answer = answers.get(key) as Promise<T> | undefined;
   if (answer) return answer;
   emit({ loading: activity.loading + 1 });
-  answer = fetch(opsUrl(path), { credentials: "same-origin", cache: "no-store" })
-    .then(async response => {
-      if (response.status === 401) throw new OpsFailure("sign_in_required");
-      if (response.status === 404) {
-        // An account that is not there, or an API this release of the runtime does not have yet.
-        const body = await response.json().catch(() => undefined) as { error?: string } | undefined;
-        throw new OpsFailure(body?.error === "account_not_found" ? "not_found" : "not_released");
-      }
-      if (!response.ok) throw new OpsFailure("unavailable");
-      const data = await response.json() as T;
+  answer = request<T>(opsUrl(path), { cache: "no-store", response: "json" })
+    .then(({ value: data }) => {
       settled.set(key, data);
       emit({ loading: activity.loading - 1, updated: Date.now() });
       return data;
@@ -94,7 +86,7 @@ function read<T>(key: string, path: string): Promise<T> {
       // A failure is not kept: the next look asks again.
       answers.delete(key);
       emit({ loading: activity.loading - 1 });
-      throw error instanceof OpsFailure ? error : new OpsFailure("unavailable");
+      throw new OpsFailure(opsError(error));
     });
   answers.set(key, answer);
   return answer;
@@ -183,17 +175,20 @@ export function modelName(model: string) {
   return { name: parts.at(-1) || model, via: parts.slice(0, -1).join("/") };
 }
 
-export const TABS = ["growth", "customers", "usage", "revenue", "health", "journeys", "mcp"] as const;
-export type OpsTab = typeof TABS[number];
+const Tab = Schema.Literals(["growth", "customers", "usage", "revenue", "health", "journeys", "mcp"]);
+const isTab = Schema.is(Tab);
+export const TABS = Tab.literals;
+export type OpsTab = typeof Tab.Type;
 export const RANGES = [7, 30, 90] as const;
 export type OpsRange = typeof RANGES[number];
+const decodeDays = Schema.decodeUnknownOption(Schema.Literals(["7", "30", "90"]).transform(RANGES));
 
 /** The page's address: which tab, and how many days, so a view can be linked. */
 export function readView(search: string): { tab: OpsTab; days: OpsRange } {
   const params = new URLSearchParams(search);
-  const tab = TABS.find(entry => entry === params.get("tab")) ?? "growth";
-  const days = RANGES.find(entry => String(entry) === params.get("days")) ?? 30;
-  return { tab, days };
+  const tab = params.get("tab");
+  const days = Option.getOrElse(decodeDays(params.get("days")), () => 30 as const);
+  return { tab: isTab(tab) ? tab : "growth", days };
 }
 
 /** The address for a view: its tab and days, any other parameter kept. */
