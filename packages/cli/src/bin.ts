@@ -1,4 +1,6 @@
 #!/usr/bin/env node
-import { main } from "./cli.ts";
+import { NodeRuntime } from "@effect/platform-node";
+import * as Effect from "effect/Effect";
+import { cliEffect } from "./cli.ts";
 
-process.exitCode = await main(process.argv.slice(2));
+NodeRuntime.runMain(cliEffect().pipe(Effect.map(code => { process.exitCode = code; })));
