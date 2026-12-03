@@ -213,8 +213,9 @@ test("channel event log in workerd", { timeout: 120_000 }, async t => {
     const initial = await request(path + "/storage");
     assert.deepEqual(initial, { events: 1, names: 0, alarm: null });
     await request(path + "/record-test", "POST");
+    // Main's retention (V2-L20): the first logged row after a wake prunes expired rows and arms the alarm.
     await waitFor("write to arm cleanup", async () => (await request(path + "/storage")).alarm);
-    assert.equal((await request(path + "/storage")).events, 2);
+    assert.equal((await request(path + "/storage")).events, 1);
     const visible = (await request(path + "/events")).events;
     assert.deepEqual(visible.map((e: ChannelLogEvent) => e.type), ["test"]);
     await request(path + "/alarm", "POST");
@@ -224,7 +225,7 @@ test("channel event log in workerd", { timeout: 120_000 }, async t => {
     assert.deepEqual((await request(path + "/events")).events, visible);
   });
 
-  await t.test("reading a legacy log starts cleanup and preserves its row shape", async () => {
+  await t.test("reading a legacy log preserves its row shape", async () => {
     const path = "/__test/legacy-read";
     const at = Date.now();
     await request(path + "/seed-event?at=" + at, "POST");
@@ -232,7 +233,6 @@ test("channel event log in workerd", { timeout: 120_000 }, async t => {
     assert.deepEqual((await request(path + "/events")).events, [{
       id: 1, at, type: "fixture", eventId: null, conversation: null, outcome: "seeded", detail: null,
     }]);
-    await waitFor("read to arm cleanup", async () => (await request(path + "/storage")).alarm);
   });
 
   await t.test("names alone keep a daily alarm and expire after one day", async () => {
