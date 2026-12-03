@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { testOverrideUrl } from "../lib/runtime-env.ts";
 import { elevenlabsLanguage } from "../lib/language.ts";
+import { requestVoiceProvider } from "../lib/realtime-provider.ts";
 import { redactDetail } from "../lib/voice-socket.ts";
 import { openSecret, sealSecret, vaultSecret } from "../crypto.ts";
 import { getTenantStub } from "../tenant-do.ts";
@@ -62,17 +63,15 @@ export function elevenlabsCalls(env: Env, origin: string) {
   const inbound = publicBase + ELEVENLABS_INBOUND_PATH;
   const indexStub = getTenantStub(env, VOICE_ELEVENLABS_INDEX_DO_NAME);
 
-  async function api<T>(apiKey: string, stage: string, path: string, body?: unknown, method?: string): Promise<T | undefined> {
+  async function api<T>(apiKey: string, stage: string, path: string, body?: unknown): Promise<T | undefined> {
     try {
-      const response = await fetch(base + path, {
+      const { status, text } = await requestVoiceProvider(base + path, {
         headers: { "xi-api-key": apiKey, "Content-Type": "application/json" },
         ...(body ? { method: "POST", body: JSON.stringify(body) } : {}),
-        ...(method ? { method } : {}),
-        signal: AbortSignal.timeout(20_000),
-        redirect: "manual",
+        timeoutMs: 20_000,
       });
-      if (!response.ok) throw new Error(`HTTP ${response.status}: ${await response.text()}`);
-      return response.status === 204 ? undefined : ((await response.json()) as T);
+      if (status < 200 || status >= 300) throw new Error(`HTTP ${status}: ${text}`);
+      return status === 204 ? undefined : (JSON.parse(text) as T);
     } catch (error) {
       const secret = (body as { tool_config?: { api_schema: { request_headers: Record<string, string> } } } | undefined)
         ?.tool_config?.api_schema.request_headers["X-Voice-Tool-Secret"];

@@ -1,3 +1,43 @@
+import * as Effect from "effect/Effect";
+import { FetchHttpClient, HttpBody, HttpClient, HttpClientRequest, type HttpMethod } from "effect/http";
+import { EgressHttpClient } from "../effect/egress.ts";
+
+type VoiceProviderRequestOptions = {
+  headers: Record<string, string>;
+  method?: HttpMethod.HttpMethod;
+  body?: BodyInit;
+  timeoutMs: number;
+  fetchImpl?: typeof fetch;
+};
+
+export const voiceProviderRequest = Effect.fn("VoiceProvider.request")(function*(
+  url: string,
+  { headers, method = "GET", body, timeoutMs, fetchImpl }: VoiceProviderRequestOptions,
+) {
+  const egress = yield* EgressHttpClient;
+  const request = HttpClientRequest.make(method)(url, {
+    headers,
+    body: body === undefined ? undefined : HttpBody.raw(body),
+  });
+  const fetchRequest = fetchImpl ?? (yield* FetchHttpClient.Fetch);
+  // Custom fetch adapters receive the provider's original header names.
+  const send: typeof fetch = (input, init) => fetchRequest(input, { ...init, headers });
+  const { response, bytes } = yield* egress.fetchWithPolicy(request, {
+    attemptTimeoutMs: timeoutMs,
+    totalTimeoutMs: timeoutMs,
+    maxResponseBytes: Infinity,
+  }).pipe(
+    Effect.provideService(FetchHttpClient.Fetch, send),
+    Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }),
+    Effect.provideService(HttpClient.TracerPropagationEnabled, false),
+    Effect.withTracerEnabled(false),
+  );
+  return { status: response.status, text: new TextDecoder().decode(bytes) };
+});
+
+export const requestVoiceProvider = (...args: Parameters<typeof voiceProviderRequest>) =>
+  Effect.runPromise(voiceProviderRequest(...args).pipe(Effect.provide(EgressHttpClient.layer)));
+
 const MICROS = 1_000_000;
 const micros = (usd: number) => Math.round(usd * MICROS);
 

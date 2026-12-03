@@ -1,26 +1,31 @@
-import type { AccessMode, ChannelScope } from "./contract.ts";
-import type { ChannelWebhookSettings } from "../types.ts";
+import * as Schema from "effect/Schema";
 
-export interface ChannelAccess {
-  mode: AccessMode;
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };
+const NullableText = Schema.NullOr(Schema.String);
+const StringList = Schema.mutable(Schema.Array(Schema.String));
+
+const ChannelAccess = Schema.Struct({
+  mode: Schema.Literals(["owner", "allowlist", "workspace", "anyone"]),
   /** Platform ids, `@handles`, email addresses or `@domain` entries. */
-  allow: string[];
+  allow: StringList,
   /** Who may answer approvals besides the person whose message started the turn. */
-  approvers: string[];
+  approvers: StringList,
   /** The paired owner's platform id (set by pairing, or by the API). */
-  owner?: string;
-}
+  owner: Schema.optionalKey(Schema.String),
+});
+export type ChannelAccess = Mutable<typeof ChannelAccess.Type>;
 
-export interface ChannelLimits {
+const ChannelLimits = Schema.Struct({
   /** Inbound messages one sender may send a minute (default 10). */
-  perSenderPerMinute: number;
+  perSenderPerMinute: Schema.Number,
   /** Inbound messages one sender may send a day (default 200). */
-  perSenderPerDay: number;
+  perSenderPerDay: Schema.Number,
   /** Turns the channel starts a day (default 1,000). */
-  perChannelPerDay: number;
+  perChannelPerDay: Schema.Number,
   /** Proactive `send_channel_message` sends a day (default 100). */
-  proactivePerDay: number;
-}
+  proactivePerDay: Schema.Number,
+});
+export type ChannelLimits = Mutable<typeof ChannelLimits.Type>;
 
 export const DEFAULT_LIMITS: ChannelLimits = {
   perSenderPerMinute: 10,
@@ -37,43 +42,56 @@ export const EMAIL_DEFAULT_LIMITS: ChannelLimits = {
   proactivePerDay: 100,
 };
 
-export type ChannelStatus = "active" | "pending_credentials" | "disabled";
+const ChannelStatus = Schema.Literals(["active", "pending_credentials", "disabled"]);
+export type ChannelStatus = typeof ChannelStatus.Type;
+
+const ChannelWebhookSettings = Schema.Struct({
+  signatureType: Schema.optionalKey(Schema.Literals(["hmac-sha256", "token"])),
+  signatureHeader: Schema.optionalKey(Schema.String),
+  signaturePrefix: Schema.optionalKey(Schema.String),
+  signatureEncoding: Schema.optionalKey(Schema.Literals(["hex", "base64"])),
+  promptPrefix: Schema.optionalKey(Schema.String),
+  sender: Schema.optionalKey(Schema.String),
+  idHeader: Schema.optionalKey(Schema.String),
+  conversationKey: Schema.optionalKey(Schema.String),
+});
 
 /** Everything the ChannelDO needs, as TenantDO stores it (sealed values stay sealed). */
-export interface ChannelRuntimeConfig {
-  id: string;
-  tenantId: string;
+export const ChannelRuntimeConfig = Schema.Struct({
+  id: Schema.String,
+  tenantId: Schema.String,
   /** The stored kind: telegram, slack, email, http (legacy rows: slack/email/http with adapter null). */
-  kind: string;
+  kind: Schema.String,
   /** The adapter, or null for a legacy row (slack-webhook, email-webhook, and every http channel). */
-  adapter: "telegram" | "slack" | "email" | "http" | null;
-  name: string;
-  definition: string | null;
-  agentConfigJson: string;
-  scope: ChannelScope;
-  keyTemplate?: string;
-  access: ChannelAccess;
-  limits: ChannelLimits;
-  settings: Record<string, unknown>;
-  account: Record<string, string>;
-  status: ChannelStatus;
-  statusReason?: string;
+  adapter: Schema.NullOr(Schema.Literals(["telegram", "slack", "email", "http"])),
+  name: Schema.String,
+  definition: NullableText,
+  agentConfigJson: Schema.String,
+  scope: Schema.Literals(["user", "chat", "thread", "shared", "key"]),
+  keyTemplate: Schema.optionalKey(Schema.String),
+  access: ChannelAccess,
+  limits: ChannelLimits,
+  settings: Schema.Record(Schema.String, Schema.Unknown),
+  account: Schema.Record(Schema.String, Schema.String),
+  status: ChannelStatus,
+  statusReason: Schema.optionalKey(Schema.String),
   /** Sealed JSON map of the user's credentials. */
-  sealedCredentials: string | null;
+  sealedCredentials: NullableText,
   /** Sealed per-channel webhook secret (Telegram secret_token). */
-  sealedWebhookSecret: string | null;
+  sealedWebhookSecret: NullableText,
   // Legacy http fields, unchanged.
-  outboundUrl: string | null;
-  sealedSecret: string | null;
-  webhookSettings?: ChannelWebhookSettings;
-  createdAt: number;
+  outboundUrl: NullableText,
+  sealedSecret: NullableText,
+  webhookSettings: Schema.optionalKey(ChannelWebhookSettings),
+  createdAt: Schema.Number,
   /**
    * An existing agent's id (#1388): every conversation goes to that one agent, whose config the channel never
    * re-applies. Adapter channels only, owner-only or allowlist access (the Worker checks `access.sharedAgent` for named
    * senders). Absent: agents made per conversation from `definition`.
    */
-  agent?: string;
-}
+  agent: Schema.optionalKey(Schema.String),
+});
+export type ChannelRuntimeConfig = Mutable<typeof ChannelRuntimeConfig.Type>;
 
 /** The origin a channel turn hands the agent and its tools (`origin` on tool calls). */
 export interface ChannelOrigin {

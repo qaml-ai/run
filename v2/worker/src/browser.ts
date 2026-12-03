@@ -1,4 +1,6 @@
 import { Buffer } from "node:buffer";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { browserRunQuickAction, type QuickActionName } from "./bindings/browser.ts";
 import { cdpQuickAction, type CdpEndpoint, type CdpSocketOpener } from "./lib/cdp.ts";
 import { imageHeader, imageIntact } from "./lib/image-header.ts";
@@ -758,30 +760,42 @@ function decodeValidatedImage(
   };
 }
 
+class BrowserQuickActionError extends Schema.TaggedError<BrowserQuickActionError>()("BrowserQuickActionError", {
+  cause: Schema.Defect(),
+}) {}
+
 /**
  * Sends one Quick Action to the call's provider (Browser Run through `env.BROWSER` unless the caller chose a tenant's
  * CDP browser), reports its browser time for billing, and refuses a page that ended on a blocked URL.
  */
-async function invokeQuickAction(
+const invokeQuickActionEffect = Effect.fn("Browser.invokeQuickAction")(function*(
   env: BrowserEnv,
   action: QuickActionName,
   payload: Record<string, unknown>,
   engine: BrowserResultEngine,
   opts?: BrowserCallOptions,
-): Promise<Response> {
+) {
   const provider = providerOf(env, opts);
-  const response = await provider.quickAction(action, payload, engine, { signal: opts?.signal });
+  const response = yield* Effect.tryPromise({
+    try: () => provider.quickAction(action, payload, engine, { signal: opts?.signal }),
+    catch: (cause) => new BrowserQuickActionError({ cause }),
+  });
   opts?.onUsage?.({ provider: provider.id, billing: provider.billing, engine, browserMsUsed: parseBrowserMsUsed(response) });
   const finalUrl = response.headers.get("x-browser-final-url");
   if (finalUrl) {
     try {
       assertSafeBrowserUrl(finalUrl);
-    } catch (err) {
-      await response.body?.cancel().catch(() => {});
-      throw err;
+    } catch (cause) {
+      const body = response.body;
+      if (body) yield* Effect.promise(() => body.cancel().catch(() => {}));
+      return yield* new BrowserQuickActionError({ cause });
     }
   }
   return response;
+});
+
+function invokeQuickAction(...args: Parameters<typeof invokeQuickActionEffect>): Promise<Response> {
+  return Effect.runPromise(invokeQuickActionEffect(...args).pipe(Effect.mapError((error) => error.cause)));
 }
 
 async function parseJsonQuickAction<T extends { success: boolean; meta?: BrowserRunResponseMeta }>(

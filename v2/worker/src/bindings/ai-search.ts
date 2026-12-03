@@ -12,6 +12,8 @@
  * That is the search contract a stand-in has to meet: the self-host shim (`v2/self-host/shims.ts`, `AiShim`) implements
  * it with a direct provider the operator configured. A stand-in may add `metadata.answeredBy` to say what answered.
  */
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 
 /** Cloudflare's provider names, by camelRun's search provider id. */
 export const CLOUDFLARE_SEARCH_PROVIDER = {
@@ -41,13 +43,24 @@ export class AiSearchNotConfigured extends Error {
   readonly code = "search_not_configured";
 }
 
+class AiSearchBindingError extends Schema.TaggedError<AiSearchBindingError>()("AiSearchBindingError", {
+  cause: Schema.Defect(),
+}) {}
+
+export const cloudflareWebSearchEffect = Effect.fn("AiSearch.websearch")(
+  (binding: AiSearchBinding, request: AiWebSearchRequestSubset) => Effect.tryPromise({
+    try: () => binding.websearch(request),
+    catch: (cause) => new AiSearchBindingError({ cause }),
+  }),
+);
+
 export function cloudflareWebSearch(
   env: { AI?: unknown; CF_AI_GATEWAY_ID?: string },
   provider: CloudflareSearchProviderId,
   query: string,
   limit: number,
 ): Promise<Response> {
-  const ai = env.AI as Partial<AiSearchBinding> | undefined;
+  const ai = env.AI as AiSearchBinding | undefined;
   if (!ai || typeof ai.websearch !== "function") {
     // A guard, not a branch: the Worker is configured with AI bound (Workers AI, or the self-host AiShim).
     throw new AiSearchNotConfigured(
@@ -55,5 +68,7 @@ export function cloudflareWebSearch(
     );
   }
   const gatewayId = env.CF_AI_GATEWAY_ID?.trim() || DEFAULT_AI_GATEWAY_ID;
-  return ai.websearch({ gatewayId, query, provider: CLOUDFLARE_SEARCH_PROVIDER[provider], limit });
+  return Effect.runPromise(cloudflareWebSearchEffect(ai, {
+    gatewayId, query, provider: CLOUDFLARE_SEARCH_PROVIDER[provider], limit,
+  }).pipe(Effect.mapError((error) => error.cause)));
 }
