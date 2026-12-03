@@ -279,6 +279,21 @@ describe("the Files API against the Worker", () => {
     const content = await openai.files.content(blue.id);
     assert.equal(content.headers.get("content-type"), "image/png");
     assert.deepEqual(Buffer.from(await content.arrayBuffer()), BLUE);
+    // OpenAI does not let a user_data file be downloaded: its exact 400 (seen live, 2026-12-03), code and param null.
+    const userDataRefusal = { message: "Not allowed to download files of purpose: user_data", type: "invalid_request_error", code: null, param: null };
+    await assert.rejects(openai.files.content(notes.id), (e: unknown) => {
+      assert.ok(e instanceof OpenAI.BadRequestError, String(e));
+      assert.equal(e.status, 400);
+      assert.deepEqual(e.error, userDataRefusal);
+      assert.equal(e.code, null);
+      assert.equal(e.type, "invalid_request_error");
+      return true;
+    });
+    const rawRefusal = await fetch(`${workerUrl}/openai/v1/files/${notes.id}/content`, { headers: { authorization: `Bearer ${tenantKey}` } });
+    assert.equal(rawRefusal.status, 400);
+    assert.deepEqual(await rawRefusal.json(), { error: userDataRefusal });
+    // The file is still there and usable; only its download is refused.
+    assert.equal((await openai.files.retrieve(notes.id)).purpose, "user_data");
 
     // Another tenant cannot name them.
     await assert.rejects(otherOpenai.files.retrieve(blue.id), (e: unknown) => e instanceof OpenAI.NotFoundError);

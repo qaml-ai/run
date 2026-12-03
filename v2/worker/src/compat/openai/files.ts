@@ -9,11 +9,12 @@
  * - `environment.files` of type `file_id`: copied into the session's workspace before its first turn.
  *
  * Purposes: `user_data`, `vision` and `assistants` (the ones an agent can read). `batch`, `fine-tune` and `evals` are
- * a 400: camelRun has no Batch, Fine-tuning or Evals API, and a file stored for them could never be used.
+ * a 400: camelRun has no Batch, Fine-tuning or Evals API, and a file stored for them could never be used. As at
+ * OpenAI, a `user_data` file cannot be downloaded (`fileContent`).
  */
 import { abuseMeteredBucket } from "../../abuse-storage.ts";
 import type { Env } from "../../types.ts";
-import { invalid, OpenAICompatError, unsupported } from "./errors.ts";
+import { invalid, OpenAICompatError, openAIError, unsupported } from "./errors.ts";
 import type { Json } from "./mapping.ts";
 
 export const NS_FILE = "oai.file";
@@ -176,9 +177,20 @@ export async function readFileBytes(env: Env, tenant: Tenant, tenantId: string, 
   return { doc, bytes: new Uint8Array(await obj.arrayBuffer()) };
 }
 
+/**
+ * Purposes whose files OpenAI does not let be downloaded: `GET /files/{id}/content` of a `user_data` file is OpenAI's
+ * `400 invalid_request_error` "Not allowed to download files of purpose: user_data" (`code` and `param` null), seen
+ * live on 2026-12-03. The file still works as an agent input; other purposes and session artifacts download.
+ */
+const NOT_DOWNLOADABLE_PURPOSES = new Set(["user_data"]);
+
 /** The bytes as a download (`GET /files/{id}/content`). */
 export async function fileContent(env: Env, tenant: Tenant, tenantId: string, id: string): Promise<Response> {
   const doc = await loadFile(tenant, id);
+  const purpose = String(doc.file.purpose);
+  if (NOT_DOWNLOADABLE_PURPOSES.has(purpose)) {
+    throw openAIError(400, "invalid_request_error", `Not allowed to download files of purpose: ${purpose}`);
+  }
   const obj = await bucket(env, tenantId).get(objectKey(tenantId, id));
   if (!obj) throw fileNotFound(id);
   return new Response(obj.body, {

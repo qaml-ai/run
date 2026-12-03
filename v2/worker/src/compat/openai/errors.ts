@@ -4,7 +4,8 @@ import { extractApiError } from "../../types.ts";
  * OpenAI-style errors for the `/openai/v1/*` facade: `{ "error": { "message", "type", "code", "param" } }`.
  *
  * The official SDK reads `error.code` and `error.message` (its tool dispatcher retries a tool result only on
- * `400 invalid_request_error "Unknown pending tool call: <call_id>"`), so both are always present.
+ * `400 invalid_request_error "Unknown pending tool call: <call_id>"`), so both are always present, except where
+ * OpenAI's own answer has `code: null` (`openAIError`).
  */
 
 export type OpenAIErrorType =
@@ -21,6 +22,8 @@ export class OpenAICompatError extends Error {
   readonly type: OpenAIErrorType;
   readonly code: string | null;
   readonly param: string | null;
+  /** OpenAI answers this error with `code: null`: send it so, not defaulted to the type (`openAIError`). */
+  nullCode = false;
 
   constructor(status: number, type: OpenAIErrorType, message: string, code: string | null = null, param: string | null = null) {
     super(message);
@@ -30,6 +33,13 @@ export class OpenAICompatError extends Error {
     this.code = code;
     this.param = param;
   }
+}
+
+/** An error OpenAI itself returns with `code: null` and `param: null`, reproduced exactly. */
+export function openAIError(status: number, type: OpenAIErrorType, message: string): OpenAICompatError {
+  const err = new OpenAICompatError(status, type, message);
+  err.nullCode = true;
+  return err;
 }
 
 export function typeForStatus(status: number): OpenAIErrorType {
@@ -61,7 +71,7 @@ export function errorBody(status: number, type: OpenAIErrorType, message: string
 
 export function errorResponse(err: unknown): Response {
   if (err instanceof OpenAICompatError) {
-    return Response.json(errorBody(err.status, err.type, err.message, err.code ?? err.type, err.param), { status: err.status });
+    return Response.json(errorBody(err.status, err.type, err.message, err.nullCode ? null : (err.code ?? err.type), err.param), { status: err.status });
   }
   // camelRun's own ApiError (status + code), also when it comes back from a TenantDO/AgentDO RPC.
   const api = extractApiError(err);
