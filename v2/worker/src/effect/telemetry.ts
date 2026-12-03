@@ -234,3 +234,9 @@ export function withTelemetry<A, E, R>(
   const secrets = [env.ADMIN_SECRET, env.VAULT_SECRET].filter(Boolean);
   return secrets.length === 0 ? provided : Effect.provideService(provided, EntrypointSecrets, secrets);
 }
+
+/** Runs a promise-based Worker, Durable Object, or Workflow entrypoint in a telemetry scope. */
+export function runTaskWithTelemetry<A>(env: Env, name: string, run: () => PromiseLike<A>): Promise<A> {
+  const task = Effect.tryPromise({ try: run, catch: (error) => error });
+  return Effect.runPromise(withTelemetry(env, task.pipe(Effect.withSpan(name))));
+}

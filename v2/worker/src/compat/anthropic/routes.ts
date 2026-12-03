@@ -36,7 +36,6 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { FindMyWay, HttpRouter, HttpServerError, HttpServerRequest, HttpServerResponse } from "effect/http";
-import type { Hono } from "hono";
 import { getAgentStub } from "../../agent-do.ts";
 import { startPreparedRun } from "../../agent-run-start.ts";
 import { json, webRequest } from "../../api/support.ts";
@@ -44,7 +43,7 @@ import { assertTenantScope, Auth } from "../../auth.ts";
 import { randomId } from "../../crypto.ts";
 import { EgressHttpClient } from "../../effect/egress.ts";
 import { toApiError, type DomainError } from "../../effect/errors.ts";
-import type { upsertKeyedAgent } from "../../index.ts";
+import type { upsertKeyedAgent } from "../../api/agent-upsert.ts";
 import { assertSafeWebhookUrl } from "../../lib/webhook-url.ts";
 import { isSealedHeaderValue } from "../../lib/tool-header-seal.ts";
 import { assertSandboxPolicyConfirmed, sandboxPolicyKeys } from "../../lib/sandbox-policy.ts";
@@ -2428,7 +2427,7 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
       const raw = webRequest(request);
       return yield* handle({ ...runtime, raw, params, query: (name) => runtime.url.searchParams.get(name) ?? undefined });
     });
-    // Hono's named parameters match a nonempty segment, including when it contains an encoded slash.
+    // Match a nonempty segment, including segments containing an encoded slash.
     const pattern = path.replace(/:([a-z]+)/g, ":$1([\\s\\S]+)") as HttpRouter.PathInput;
     routes.push(HttpRouter.route(method, pattern, handler, { uninterruptible: true }));
     if (method === "GET") routes.push(HttpRouter.route("HEAD", pattern, handler, { uninterruptible: true }));
@@ -3287,18 +3286,4 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
     const url = new URL(request.url);
     return handler(request, Context.make(CompatRuntime, { env, exec, url, path: requestPath(url), requestId: newRequestId() }));
   };
-}
-
-// Temporary route-table adapter for index.ts's Hono mount.
-export function createAnthropicCompatApp(internal: InternalFetch, direct: DirectHandlers): Hono<{ Bindings: Env }> {
-  const handler = createAnthropicCompatHandler(internal, direct);
-  const shim: Pick<Hono<{ Bindings: Env }>, "routes"> = {
-    routes: [{
-      method: "ALL",
-      path: "*",
-      basePath: "/",
-      handler: (c) => handler(c.req.raw, c.env, c.executionCtx as unknown as ExecutionContext),
-    }],
-  };
-  return shim as Hono<{ Bindings: Env }>;
 }

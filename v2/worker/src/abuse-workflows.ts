@@ -18,6 +18,7 @@ import { NonRetryableError } from "cloudflare:workflows";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { ABUSE_WORKFLOW_VERSION, type AbuseStopParams, type AbuseUnsuspendParams, type AbuseVmOutcome, type AbuseWorkflowVm } from "./abuse-workflow-record.ts";
+import { runTaskWithTelemetry } from "./effect/telemetry.ts";
 import { DurableWorkflow } from "./lib/durable-workflow.ts";
 import type { TenantDO } from "./tenant-do.ts";
 import { isMissingRpcMethod } from "./tenant-rpc.ts";
@@ -136,7 +137,8 @@ export class AbuseStopWorkflow extends DurableWorkflow<Env, AbuseStopParams> {
   protected readonly retries = RETRIES;
 
   async run(event: WorkflowEvent<AbuseStopParams>, step: WorkflowStep): Promise<{ v: 1; vms: AbuseVmOutcome[] }> {
-    return runAbuseWorkflow(this.env, event, step, this.retries, "stop");
+    return runTaskWithTelemetry(this.env, "AbuseStopWorkflow.run", () =>
+      runAbuseWorkflow(this.env, event, step, this.retries, "stop"));
   }
 }
 
@@ -147,6 +149,7 @@ export class AbuseUnsuspendWorkflow extends DurableWorkflow<Env, AbuseUnsuspendP
   };
 
   async run(event: WorkflowEvent<AbuseUnsuspendParams>, step: WorkflowStep): Promise<{ v: 1; vms: AbuseVmOutcome[] }> {
-    return runAbuseWorkflow(this.env, event, step, this.retries, "resume");
+    return runTaskWithTelemetry(this.env, "AbuseUnsuspendWorkflow.run", () =>
+      runAbuseWorkflow(this.env, event, step, this.retries, "resume"));
   }
 }

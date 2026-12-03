@@ -2,11 +2,12 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { FindMyWay, HttpRouter, HttpServer, HttpServerError, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { HttpApi, HttpApiBuilder, HttpApiEndpoint, HttpApiGroup } from "effect/http-api";
-import type { Hono } from "hono";
 import { AdminAuthMiddleware } from "./api/middleware.ts";
+import { WorkerExecutionContext } from "./api/routes.ts";
 import { domainFailure, json, legacy, query, readJson, runLegacy, webRequest } from "./api/support.ts";
 import { WorkerEnv, workerConfigProvider } from "./effect/config.ts";
 import { BadRequestError, DomainError, NotFoundError, UnauthorizedError, domainErrorResponse } from "./effect/errors.ts";
@@ -2162,10 +2163,6 @@ export async function recordOpsTenantRegistration(
   }
 }
 
-const OpsExecutionContext = Context.Reference<ExecutionContext | undefined>("camelrun/OpsExecutionContext", {
-  defaultValue: () => undefined,
-});
-
 const opsEndpoint = { success: Schema.Unknown, error: DomainError };
 const autoTopUpUnlockPath = "/v2/admin/ops/account/auto-top-up/unlock";
 
@@ -2236,7 +2233,7 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
   // V2-L3: ingress owns the operator allowlist; this admin-only bridge uses the
   // same token resolver as hosted MCP and returns only its verified identity.
   .handleRaw("oauthIdentity", opsRoute(function* (env, request) {
-    const executionCtx = yield* OpsExecutionContext;
+    const executionCtx = Option.getOrUndefined(yield* Effect.serviceOption(WorkerExecutionContext));
     const bearer = /^Bearer\s+(\S+)$/i.exec(request.headers["authorization"] ?? "")?.[1];
     const identity = bearer ? (yield* legacy(() => resolveOAuthAccessToken(
       env, bearer, executionCtx, `${oauthResourceOriginFor(webRequest(request), env)}/ops/mcp`,
@@ -2879,40 +2876,27 @@ const requestRuntime = HttpRouter.middleware((next) => Effect.gen(function* () {
   );
 }), { global: true });
 
-const opsRoutes = HttpApiBuilder.layer(OpsApi).pipe(
+export const opsRoutes = HttpApiBuilder.layer(OpsApi).pipe(
   Layer.provide(opsHandlers),
   Layer.provideMerge(Layer.mergeAll(
     HttpServer.layerServices, ApiErrorEnvelope.layer, AdminAuthMiddleware.layer.pipe(Layer.provide(Auth.layer)),
   )),
-  Layer.merge(requestRuntime),
 );
 
+const standaloneOpsRoutes = Layer.merge(opsRoutes, requestRuntime);
 const { handler } = HttpRouter.toWebHandler<
-  Layer.Success<typeof opsRoutes>, Layer.Error<typeof opsRoutes>, Layer.Services<typeof opsRoutes>, never, WorkerEnv, WorkerEnv
->(opsRoutes, {
+  Layer.Success<typeof standaloneOpsRoutes>, Layer.Error<typeof standaloneOpsRoutes>,
+  Layer.Services<typeof standaloneOpsRoutes>, never, WorkerEnv, WorkerEnv
+>(standaloneOpsRoutes, {
   disableLogger: true,
   routerConfig: { ...FindMyWay.strictConfig, decodeStaticPath: true },
 });
 
 export async function handleOpsApiRequest(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
-  const response = await handler(request, Context.make(WorkerEnv, env).pipe(Context.add(OpsExecutionContext, ctx)));
+  const services = Context.make(WorkerEnv, env);
+  const response = await handler(request, ctx ? Context.add(services, WorkerExecutionContext, ctx) : services);
   if (response.headers.get("content-type") === "application/json; charset=utf-8") {
     response.headers.delete("content-length");
   }
   return response;
-}
-
-// The Wave 3 cutover removes this Hono shim.
-export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
-  for (const { method, path } of Object.values(OpsGroup.endpoints)) {
-    app.on(method, path, (c) => {
-      let ctx: ExecutionContext | undefined;
-      try {
-        ctx = c.executionCtx as unknown as ExecutionContext;
-      } catch {
-        // Hono's app.request() can run without a Worker execution context.
-      }
-      return handleOpsApiRequest(c.req.raw, c.env, ctx);
-    });
-  }
 }

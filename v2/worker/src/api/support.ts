@@ -36,6 +36,13 @@ export function json(data: unknown, status = 200, headers?: Record<string, strin
   });
 }
 
+export function webJson(data: unknown, status = 200, headers?: Record<string, string>): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": "application/json", ...headers },
+  });
+}
+
 export function webRequest(request: HttpServerRequest.HttpServerRequest): Request {
   if (request.source instanceof Request) return request.source;
   throw new TypeError("CamelRun API requires a Web Request");
@@ -45,8 +52,9 @@ export function query(request: HttpServerRequest.HttpServerRequest, name: string
   return new URL(webRequest(request).url).searchParams.get(name) ?? undefined;
 }
 
-export function readJson<A = unknown>(request: HttpServerRequest.HttpServerRequest): Promise<A> {
-  return webRequest(request).text().then(JSON.parse);
+export function readJson<A = unknown>(request: HttpServerRequest.HttpServerRequest | Request): Promise<A> {
+  const raw = request instanceof Request ? request : webRequest(request);
+  return raw.text().then(JSON.parse);
 }
 
 const queryParam = Schema.optionalKey(Schema.Union([Schema.String, Schema.Array(Schema.String)]));

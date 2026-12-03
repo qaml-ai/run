@@ -7,6 +7,7 @@ import { NonRetryableError } from "cloudflare:workflows";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { getAgentStub, requireDeletionSupport, type AgentDeletionParams } from "./agent-deletion.ts";
+import { withTelemetry } from "./effect/telemetry.ts";
 import { DurableWorkflow } from "./lib/durable-workflow.ts";
 import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 import type { Env } from "./types.ts";
@@ -68,6 +69,6 @@ export class AgentDeletionWorkflow extends DurableWorkflow<Env, AgentDeletionPar
   };
 
   async run(event: WorkflowEvent<AgentDeletionParams>, step: WorkflowStep): Promise<{ v: 1; agentId: string; deletedAt: number }> {
-    return Effect.runPromise(runDeletionWorkflow(this.env, event, step, this.retries));
+    return Effect.runPromise(withTelemetry(this.env, runDeletionWorkflow(this.env, event, step, this.retries)));
   }
 }
