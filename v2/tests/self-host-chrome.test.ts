@@ -18,7 +18,7 @@ import { CamelRun } from "../sdk/src/index.ts";
 
 const CHROME = process.env.CHROME_BIN;
 
-/** How long any one step (Chrome's launch, a CDP command, a teardown step) may take before the test fails naming it. */
+/** How long any one step (Chrome's launch, a CDP command, an API call or run, a teardown step) may take before the test fails naming it. */
 const STEP_MS = 30_000;
 
 /** `p`, or a named failure once `ms` pass: a stuck step fails the test instead of hanging it. */
@@ -152,19 +152,22 @@ describe("self-host BrowserShim sessions on a real Chrome", { skip: CHROME ? fal
     cleanup("dispose the Worker", () => worker.dispose());
     const baseUrl = "https://self-host.test";
     const fetcher = worker.fetch.bind(worker) as unknown as typeof fetch;
-    const { apiKey } = await CamelRun.createTenant({ baseUrl, fetch: fetcher, adminKey: admin, name: "self-host", initialCreditsUsd: 5 });
+    const { apiKey } = await within(CamelRun.createTenant({ baseUrl, fetch: fetcher, adminKey: admin, name: "self-host", initialCreditsUsd: 5 }), "create the tenant");
     const camel = new CamelRun({ baseUrl, fetch: fetcher, apiKey });
     cleanup("close the client", () => camel.close());
 
     const page = "data:text/html,<title>Log in</title><label>Name <input aria-label=\\\"Name\\\"></label><button>Send</button>";
-    const agent = await camel.agents.upsert("chrome-sessions", { model: "mock/default", builtins: ["browser"] });
-    const run = await agent.run(
-      [
-        `[CALL:browser_open({"url":"${page}","name":"s1","engine":"chromium"})]`,
-        '[CALL:browser_type({"ref":"e1","text":"Ada"})]',
-        '[CALL:browser_tabs({"action":"list"})]',
-        '[CALL:browser_live_view({})]',
-      ].join(" "),
+    const agent = await within(camel.agents.upsert("chrome-sessions", { model: "mock/default", builtins: ["browser"] }), "upsert the agent");
+    const run = await within(
+      agent.run(
+        [
+          `[CALL:browser_open({"url":"${page}","name":"s1","engine":"chromium"})]`,
+          '[CALL:browser_type({"ref":"e1","text":"Ada"})]',
+          '[CALL:browser_tabs({"action":"list"})]',
+          '[CALL:browser_live_view({})]',
+        ].join(" "),
+      ),
+      "the first run",
     );
     assert.equal(run.status, "completed", JSON.stringify(run.error));
     assert.match(run.text, /Opened browser session 's1'/, run.text);
@@ -177,7 +180,7 @@ describe("self-host BrowserShim sessions on a real Chrome", { skip: CHROME ? fal
     assert.equal(contexts.length, 1, "the session is one browser context");
 
     // The next run reconnects: Chrome kept the context, its tab and the typed value.
-    const again = await agent.run('[CALL:browser_snapshot({"session":"s1"})] [CALL:browser_close({"session":"s1"})]');
+    const again = await within(agent.run('[CALL:browser_snapshot({"session":"s1"})] [CALL:browser_close({"session":"s1"})]'), "the second run");
     assert.equal(again.status, "completed", JSON.stringify(again.error));
     assert.doesNotMatch(again.text, /This session was rebuilt/, again.text);
     assert.match(again.text, /textbox "Name"[^\n]*: "Ada"/, again.text);
