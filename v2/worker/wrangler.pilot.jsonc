@@ -25,7 +25,7 @@
     "CAMELFS_BACKEND": "cloudflare",
     "CAMELFS_CONTAINER_INSTANCE": "standard-1",
     // The pilot verifies the snapshot base (v2/docs/COLD_BOOT.md#base-snapshot); the test hook may break it on purpose.
-    "CAMELFS_BASE": "snapshot",
+    "CAMELFS_BASE": "image",
     "CAMELFS_BASE_TEST_HOOKS": "true",
     "DEFAULT_MODEL": "openrouter/meta/muse-ember"
   },
