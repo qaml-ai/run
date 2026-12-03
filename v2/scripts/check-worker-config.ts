@@ -6,10 +6,15 @@
  * "needs secret X", never assumed.
  *
  *   node --experimental-strip-types scripts/check-worker-config.ts worker/wrangler.production.jsonc [more configs...]
+ *   node --experimental-strip-types scripts/check-worker-config.ts --secrets-only ingress/wrangler.jsonc
+ *
+ * `--secrets-only` checks only where secrets come from (SECRET_SOURCES and Secrets Store bindings), for the Workers
+ * that are not the API Worker (ingress, scan-login edge).
  *
  * Exit code 1 when any config has an error. Output is one block per config; `--json` prints the reports as JSON.
  */
 import { readFileSync } from "node:fs";
+import { parseSecretSources, STORE_SECRET_BINDINGS, type StoreSecretName } from "../shared/secret-sources.ts";
 import { DEFAULT_SEARCH_PROVIDER, isDirectSearchProvider, isSearchProviderId, SEARCH_KEY_ENV, SEARCH_PROVIDERS } from "../worker/src/pi/web-search.ts";
 
 export interface ConfigReport {
@@ -74,10 +79,71 @@ function serviceBinding(config: Record<string, unknown>, name: string): string |
   return hit ? `${String(hit.service)}${typeof hit.entrypoint === "string" ? `#${hit.entrypoint}` : ""}` : undefined;
 }
 
+/** The tool header key ids (`worker/src/lib/tool-header-seal.ts`) and, for ss1, its binding. */
+const TOOL_HEADER_KEY_IDS: Record<string, string | null> = { vs1: null, ss1: "STORE_TOOL_HEADER_KEY" };
+
+/**
+ * Where the shared platform secrets come from (`shared/secret-sources.ts`): SECRET_SOURCES must parse, every secret
+ * it reads from Secrets Store needs its STORE_ binding, every binding needs store_id and secret_name, and
+ * TOOL_HEADER_KEY_ID=ss1 needs STORE_TOOL_HEADER_KEY. Whether the store secret exists is checked at deploy time
+ * (`scripts/check-deployed-config.ts`), with the deploy's token.
+ */
+export function checkSecretSources(config: Record<string, unknown>, report: ConfigReport): void {
+  const vars = (config.vars ?? {}) as Record<string, unknown>;
+  const store = (Array.isArray(config.secrets_store_secrets) ? config.secrets_store_secrets : []) as Array<{ binding?: unknown; store_id?: unknown; secret_name?: unknown }>;
+  const bound = new Map<string, string>();
+  for (const b of store) {
+    const binding = String(b.binding ?? "");
+    if (!binding || typeof b.store_id !== "string" || !b.store_id || typeof b.secret_name !== "string" || !b.secret_name) {
+      report.errors.push(`secrets_store_secrets: ${binding || "a binding"} needs binding, store_id and secret_name`);
+      continue;
+    }
+    bound.set(binding, b.secret_name);
+  }
+  if ("SECRET_SOURCES" in vars && typeof vars.SECRET_SOURCES !== "string") report.errors.push("SECRET_SOURCES must be a string");
+  let sources: ReturnType<typeof parseSecretSources> = new Map();
+  try {
+    sources = parseSecretSources(typeof vars.SECRET_SOURCES === "string" ? vars.SECRET_SOURCES : undefined);
+  } catch (error) {
+    report.errors.push((error as Error).message);
+  }
+  const fromStore: string[] = [];
+  const read = new Set<string>([TOOL_HEADER_KEY_IDS.ss1!]);
+  for (const [name, source] of sources) {
+    if (source !== "store") continue;
+    const binding = STORE_SECRET_BINDINGS[name as StoreSecretName];
+    read.add(binding);
+    if (!bound.has(binding)) report.errors.push(`SECRET_SOURCES reads ${name} from Secrets Store, but there is no ${binding} binding in secrets_store_secrets`);
+    else fromStore.push(`${name} (${binding} = ${bound.get(binding)})`);
+    if (name in vars) report.errors.push(`${name} is in vars, but SECRET_SOURCES reads it from Secrets Store: remove it from vars`);
+  }
+  report.notes.push(
+    fromStore.length
+      ? `Secrets from Secrets Store: ${fromStore.join(", ")}; the rest are Worker secrets (or env vars self-hosted)`
+      : "Secrets: all Worker secrets (or env vars self-hosted); SECRET_SOURCES reads none from Secrets Store",
+  );
+  const unused = [...bound.keys()].filter((b) => !read.has(b));
+  if (unused.length) report.notes.push(`Secrets Store bindings not read yet (SECRET_SOURCES does not set them to store): ${unused.join(", ")}`);
+
+  const kid = typeof vars.TOOL_HEADER_KEY_ID === "string" && vars.TOOL_HEADER_KEY_ID.trim() ? vars.TOOL_HEADER_KEY_ID.trim() : "vs1";
+  const ss1Bound = bound.has(TOOL_HEADER_KEY_IDS.ss1!);
+  if (!Object.hasOwn(TOOL_HEADER_KEY_IDS, kid)) {
+    report.errors.push(`TOOL_HEADER_KEY_ID must be one of ${Object.keys(TOOL_HEADER_KEY_IDS).join(", ")} (it is "${kid}")`);
+  } else if (kid === "ss1" && !ss1Bound) {
+    report.errors.push("TOOL_HEADER_KEY_ID is ss1, but there is no STORE_TOOL_HEADER_KEY binding in secrets_store_secrets: header writes would fail with tool_header_key_unavailable");
+  } else {
+    report.notes.push(
+      `Tool headers: new values sealed with ${kid} (${kid === "ss1" ? `STORE_TOOL_HEADER_KEY = ${bound.get(TOOL_HEADER_KEY_IDS.ss1!)}` : "VAULT_SECRET"}); ` +
+        (ss1Bound ? "vs1 and ss1 values open" : "vs1 values open, ss1 values would not (no STORE_TOOL_HEADER_KEY binding)"),
+    );
+  }
+}
+
 export function checkWorkerConfig(name: string, config: Record<string, unknown>): ConfigReport {
   const report: ConfigReport = { config: name, errors: [], notes: [] };
   const vars = (config.vars ?? {}) as Record<string, unknown>;
   const str = (k: string) => (typeof vars[k] === "string" ? (vars[k] as string).trim() : "");
+  checkSecretSources(config, report);
 
   const aiShim = serviceBinding(config, "AI");
   const ai = binding(config, "ai") ?? (aiShim ? "AI" : undefined);
@@ -201,12 +267,19 @@ export function checkWorkerConfig(name: string, config: Record<string, unknown>)
 
 function main(argv: string[]): number {
   const json = argv.includes("--json");
-  const files = argv.filter((a) => a !== "--json");
+  const secretsOnly = argv.includes("--secrets-only");
+  const files = argv.filter((a) => a !== "--json" && a !== "--secrets-only");
   if (files.length === 0) {
     console.error("Usage: node --experimental-strip-types scripts/check-worker-config.ts <wrangler.jsonc>... [--json]");
     return 2;
   }
-  const reports = files.map((f) => checkWorkerConfig(f, parseJsonc(readFileSync(f, "utf8"))));
+  const reports = files.map((f) => {
+    const config = parseJsonc(readFileSync(f, "utf8"));
+    if (!secretsOnly) return checkWorkerConfig(f, config);
+    const report: ConfigReport = { config: f, errors: [], notes: [] };
+    checkSecretSources(config, report);
+    return report;
+  });
   if (json) console.log(JSON.stringify(reports, null, 2));
   else {
     for (const r of reports) {

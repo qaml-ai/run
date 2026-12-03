@@ -41,7 +41,13 @@ async function hasAccountConflict(env: Env, tenantId: string): Promise<boolean> 
 export async function handleScanLogin(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
   const tenantId = configuredAccount(env);
-  const settings = loginSettings(env);
+  let settings: ReturnType<typeof loginSettings>;
+  try {
+    settings = loginSettings(env);
+  } catch {
+    // A secret SECRET_SOURCES reads from Secrets Store could not be read: a fixed response, as for every failure here.
+    return scanLoginUnavailable();
+  }
   if (request.method !== "GET" || !isPrimaryOrigin(url.origin, env) || !tenantId || !settings) {
     return scanLoginNotFound();
   }

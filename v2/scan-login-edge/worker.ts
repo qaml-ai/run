@@ -10,19 +10,30 @@ import {
   scanLoginUnavailable,
 } from "../shared/scan-login.ts";
 import { primaryHostname, type PublicHostsEnv } from "../shared/public-hosts.ts";
+import { readSecret, type SecretsStoreBinding, type SecretSourcesEnv } from "../shared/secret-sources.ts";
 
-export interface ScanLoginEdgeEnv extends PublicHostsEnv {
+export interface ScanLoginEdgeEnv extends PublicHostsEnv, SecretSourcesEnv {
   SCAN_LOGIN_SECRET?: string;
+  /** SCAN_LOGIN_SECRET from Secrets Store, with SECRET_SOURCES=SCAN_LOGIN_SECRET=store (shared/secret-sources.ts). */
+  STORE_SCAN_LOGIN_SECRET?: SecretsStoreBinding;
   V2: { fetch(request: Request): Promise<Response> };
 }
 
 export async function handleScanLoginEdge(request: Request, env: ScanLoginEdgeEnv): Promise<Response> {
   const url = new URL(request.url);
-  const secret = env.SCAN_LOGIN_SECRET?.trim();
   const host = primaryHostname(env);
-  if (!secret || !host || url.origin !== `https://${host}` || url.pathname !== SCAN_LOGIN_PATH || request.method !== "GET") {
+  if (!host || url.origin !== `https://${host}` || url.pathname !== SCAN_LOGIN_PATH || request.method !== "GET") {
     return scanLoginNotFound();
   }
+  let secret: string | undefined;
+  try {
+    secret = (await readSecret(env, "SCAN_LOGIN_SECRET"))?.trim();
+  } catch {
+    // A Secrets Store read that failed (secret_binding_missing, secret_store_unavailable). This door names nothing:
+    // a fixed response, as for every other failure here.
+    return scanLoginUnavailable();
+  }
+  if (!secret) return scanLoginNotFound();
 
   try {
     const token = url.searchParams.size === 1 ? url.searchParams.get("t") : null;

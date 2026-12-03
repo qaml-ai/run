@@ -8,6 +8,7 @@
  * `GET /v2/health/deep` reports `missingWorkerConfig` for the production Worker.
  */
 import settingsFile from "../../config/settings.json" with { type: "json" };
+import { isStoreSecretName, parseSecretSources, STORE_SECRET_BINDINGS, type SecretSource, type StoreSecretName } from "../../shared/secret-sources.ts";
 
 export interface ProductionNeed {
   required?: boolean;
@@ -48,18 +49,35 @@ export interface ConfigCheckResult {
 }
 
 /**
- * Compares a deployed Worker's secret and var names (plus the config's own vars, which the deploy applies) with
- * settings.json. Pure, so the test can drive it.
+ * Compares a deployed Worker's secret, var and Secrets Store binding names (plus the config's own vars and bindings,
+ * which the deploy applies) with settings.json. `sources` is the config's SECRET_SOURCES: a secret read from Secrets
+ * Store is present when its STORE_ binding is, and a Worker secret left behind under its name is reported for
+ * removal. Pure, so the test can drive it.
  */
-export function checkWorkerConfig(deployed: string, present: Iterable<string>): ConfigCheckResult {
+export function checkWorkerConfig(
+  deployed: string,
+  present: Iterable<string>,
+  sources: Map<StoreSecretName, SecretSource> = new Map(),
+): ConfigCheckResult {
   const target = PRODUCTION_WORKERS[deployed];
   if (!target) return { errors: [`${deployed} is not a production Worker (worker/src/production-config.ts)`], warnings: [], notices: [] };
   const have = new Set(present);
   const listed = workerSettings(target.worker);
   const result: ConfigCheckResult = { errors: [], warnings: [], notices: [] };
+  const fromStore = (name: string) => isStoreSecretName(name) && sources.get(name) === "store";
   for (const s of listed) {
     if (s.required === "test-only") {
       if (have.has(s.name)) result.notices.push(`${deployed}: ${s.name} is a test-only setting and is set in production`);
+      continue;
+    }
+    if (fromStore(s.name)) {
+      const binding = STORE_SECRET_BINDINGS[s.name as StoreSecretName];
+      if (have.has(s.name)) {
+        result.notices.push(`${deployed}: ${s.name} comes from Secrets Store (${binding}); the Worker secret ${s.name} is unused: remove it (wrangler secret delete ${s.name} --name ${deployed})`);
+      }
+      if (!have.has(binding)) {
+        result.errors.push(`${deployed}: SECRET_SOURCES reads ${s.name} from Secrets Store, but the Worker has no ${binding} binding (secrets_store_secrets)`);
+      }
       continue;
     }
     if (have.has(s.name)) continue;
@@ -70,11 +88,16 @@ export function checkWorkerConfig(deployed: string, present: Iterable<string>): 
     if (need.required) result.errors.push(line);
     else result.warnings.push(`${line}: ${need.pending}`);
   }
-  const known = new Set(listed.map((s) => s.name));
+  const known = new Set([...listed.map((s) => s.name), ...bindingSettings(target.worker)]);
   for (const name of have) {
     if (!known.has(name)) result.notices.push(`${deployed}: ${name} is set but no code reads it; remove it`);
   }
   return result;
+}
+
+/** The Secrets Store bindings settings.json lists for a Worker. */
+function bindingSettings(worker: string): string[] {
+  return SETTINGS.filter((s) => s.kind === "binding" && (s as { binding?: string }).binding === "secrets_store_secret" && s.workers.includes(worker)).map((s) => s.name);
 }
 
 /** The production Worker's missing required and pending names, for `GET /v2/health/deep`. */
@@ -82,10 +105,13 @@ export function missingWorkerConfig(env: object): { required: string[]; optional
   const required: string[] = [];
   const optional: string[] = [];
   const values = env as Record<string, unknown>;
+  const sources = parseSecretSources(typeof values.SECRET_SOURCES === "string" ? values.SECRET_SOURCES : undefined);
   for (const s of workerSettings("api")) {
     const need = s.production?.api;
     if (!need?.required && !need?.pending) continue;
-    const value = values[s.name];
+    // A Secrets Store secret is present when its binding is (its value is read, and checked, where it is used).
+    const name = isStoreSecretName(s.name) && sources.get(s.name) === "store" ? STORE_SECRET_BINDINGS[s.name] : s.name;
+    const value = values[name];
     if (typeof value === "string" ? value.trim() : value) continue;
     (need.required ? required : optional).push(s.name);
   }

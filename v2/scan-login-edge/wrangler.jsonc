@@ -9,6 +9,10 @@
   "services": [
     { "binding": "V2", "service": "camelrun-v2-prod" }
   ],
+  // SCAN_LOGIN_SECRET as camelrun-v2-prod binds it; unused until SECRET_SOURCES=SCAN_LOGIN_SECRET=store.
+  "secrets_store_secrets": [
+    { "binding": "STORE_SCAN_LOGIN_SECRET", "store_id": "c8c66b0210e64900864182073dcd5e09", "secret_name": "CAMELRUN_PROD_SCAN_LOGIN_SECRET" }
+  ],
   "routes": [
     { "pattern": "run.camelai.com/__scan/login*", "zone_name": "camelai.com" }
   ],

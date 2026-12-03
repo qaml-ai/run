@@ -43,6 +43,7 @@ providers directly, so an OpenAI-compatible endpoint is a custom model
 | Agents, runs, history, billing | Durable Objects (SQLite) | workerd runs them locally (`durableObjectStorage`) |
 | Media, camelFS blobs | R2 | The R2 shim on plain workerd; wrangler dev and celld have R2 |
 | Agent deletion (and the other [durable tasks](#durable-tasks)) | Workflows (`AGENT_DELETION_WORKFLOW`, `DURABLE_TASK_ENGINE=cloudflare_workflows`) | camelRun's own engine, `DurableTaskDO` (`DURABLE_TASK_ENGINE=durable_object`), which the self-host configs select |
+| Shared secrets in one place (`SECRET_SOURCES`, `STORE_*` bindings) | Secrets Store (deploy guide, `deploy-your-own-cloudflare.md#secrets-store`) | Environment variables: leave `SECRET_SOURCES` unset or set `NAME=env`, and keep `TOOL_HEADER_KEY_ID` unset (`vs1`, `VAULT_SECRET`). A `NAME=store` entry fails with `secret_binding_missing`, never an env var in its place |
 
 `v2/scripts/check-worker-config.ts` (`npm run check:config`) prints what a
 config turns on and fails on one that cannot work.

@@ -143,7 +143,8 @@ committed workspace after a container restart (`vm_lost` → fresh boot from the
 committed head).
 
 The deploy fails when a Worker lacks a secret or var that `config/settings.json` marks `production.<worker>.required`;
-mark a name there when production starts needing it. `GET /v2/health/deep`, the 15-minute canary and the alerts are in
+mark a name there when production starts needing it. It also fails when a `secrets_store_secrets` binding names a
+Secrets Store secret the store does not have (`SECRET_SOURCES`, `shared/secret-sources.ts`). `GET /v2/health/deep`, the 15-minute canary and the alerts are in
 [docs/MONITORING.md](docs/MONITORING.md).
 
 After deployment, verify `/v2` and `/v2/health` report the v2 Worker and that

@@ -8,7 +8,8 @@ import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { openSecretBound } from "../worker/src/crypto.ts";
 import {
-  CURRENT_TOOL_HEADER_KEY_ID,
+  currentToolHeaderKeyId,
+  DEFAULT_TOOL_HEADER_KEY_ID,
   headerSealState,
   needsHeaderSealing,
   openConfigHeaders,
@@ -48,7 +49,7 @@ describe("sealing helpers", () => {
     assertNoSecret(JSON.stringify(sealed), "sealed config");
     assert.deepEqual(cfg.mcpServers[0]!.headers.Authorization, MCP_TOKEN, "input changed");
     const value = sealed.mcpServers[0]!.headers!.Authorization!;
-    assert.match(value, new RegExp(`^crsh1\\.${CURRENT_TOOL_HEADER_KEY_ID}\\.b1\\.`));
+    assert.match(value, new RegExp(`^crsh1\\.${DEFAULT_TOOL_HEADER_KEY_ID}\\.b1\\.`));
     assert.equal(headerSealState(sealed), "vs1");
     assert.equal(headerSealState(cfg), "plain");
     assert.equal(headerSealState({ tools: [{ name: "bare" }] }), "");
@@ -87,6 +88,43 @@ describe("sealing helpers", () => {
     // An RPC result keeps a value it can't open sealed (redacted reads still work), never a guess.
     const opened = await openConfigHeaders(VAULT, "tnt_a", { mcpServers: [{ name: "crm", url: "https://x.example", headers: { Authorization: foreign } }] });
     assert.equal(opened.mcpServers[0]!.headers!.Authorization, foreign);
+  });
+
+  it("seals with ss1 from Secrets Store when TOOL_HEADER_KEY_ID says so; vs1 values keep opening with vs1", async () => {
+    let reads = 0;
+    let key = "fake-store-tool-header-key-32-bytes-0a1b";
+    const store = { async get() { reads++; return key; } };
+    const ss1 = { ...VAULT, TOOL_HEADER_KEY_ID: "ss1", STORE_TOOL_HEADER_KEY: store };
+    const viaVs1 = await sealConfigHeaders(VAULT, "tnt_a", cfg);
+    const viaSs1 = await sealConfigHeaders(ss1, "tnt_a", cfg);
+    assert.equal(headerSealState(viaSs1), "ss1");
+    assert.match(viaSs1.mcpServers[0]!.headers!.Authorization!, /^crsh1\.ss1\.b1\./);
+    assertNoSecret(JSON.stringify(viaSs1), "an ss1-sealed config");
+    assert.equal(reads, 1, "one store read per call, however many headers");
+    // Each value opens with the key id it carries: both forms with ss1 current, and vs1 values without the binding.
+    assert.deepEqual(await openConfigHeaders(ss1, "tnt_a", viaVs1), cfg);
+    assert.deepEqual(await openConfigHeaders(ss1, "tnt_a", viaSs1), cfg);
+    assert.deepEqual(await openConfigHeaders(VAULT, "tnt_a", viaVs1), cfg);
+    // vs1 keeps sealing when TOOL_HEADER_KEY_ID is unset, with ss1 bound: no switch without the setting.
+    assert.equal(headerSealState(await sealConfigHeaders({ ...VAULT, STORE_TOOL_HEADER_KEY: store }, "tnt_a", cfg)), "vs1");
+    // An ss1 value with no binding: a named error for the outbound call, kept sealed in an RPC result, and refused on a
+    // write that gives it back. Never VAULT_SECRET in its place.
+    const header = viaSs1.mcpServers[0]!.headers!;
+    await assert.rejects(openToolHeaders(VAULT, "tnt_a", { kind: "mcp", name: "crm" }, header),
+      (e: ApiError) => e.status === 503 && e.code === "tool_header_key_unavailable" && e.message.includes('MCP server "crm" header "Authorization"')
+        && e.message.includes("no STORE_TOOL_HEADER_KEY binding"));
+    assert.equal((await openConfigHeaders(VAULT, "tnt_a", viaSs1)).mcpServers[0]!.headers!.Authorization, header.Authorization);
+    await assert.rejects(sealConfigHeaders(VAULT, "tnt_a", viaSs1), (e: ApiError) => e.code === "tool_header_key_unavailable");
+    await assert.rejects(sealConfigHeaders({ ...VAULT, TOOL_HEADER_KEY_ID: "ss1" }, "tnt_a", cfg), (e: ApiError) => e.code === "tool_header_key_unavailable");
+    // A store read that fails is named too.
+    const down = { ...VAULT, TOOL_HEADER_KEY_ID: "ss1", STORE_TOOL_HEADER_KEY: { async get(): Promise<string> { throw new Error("Secret not found"); } } };
+    await assert.rejects(sealConfigHeaders(down, "tnt_a", cfg), (e: ApiError) => e.code === "tool_header_key_unavailable" && /secret_store_unavailable/.test(e.message));
+    // The store value changed in place: every ss1 value fails by name (why a new key is a new key id).
+    key = "fake-a-different-tool-header-key-32-bytes";
+    await assert.rejects(openToolHeaders(ss1, "tnt_a", { kind: "mcp", name: "crm" }, header),
+      (e: ApiError) => e.code === "tool_header_unsealable" && e.message.includes("STORE_TOOL_HEADER_KEY"));
+    assert.throws(() => currentToolHeaderKeyId({ TOOL_HEADER_KEY_ID: "ss2" }), (e: ApiError) => e.code === "invalid_setting");
+    assert.equal(currentToolHeaderKeyId({}), DEFAULT_TOOL_HEADER_KEY_ID);
   });
 
   it("reserves the sealed prefix and honours TOOL_HEADER_SEALING", async () => {

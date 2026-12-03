@@ -10,6 +10,7 @@ import {
   resolveRenderFiles,
 } from "./svg-render.ts";
 import { Hono } from "hono";
+import { withSecretSources } from "../../shared/secret-sources.ts";
 import { parseBillingLimit, readBillingView } from "./billing-activity.ts";
 import { createStripeCheckout, handleStripeWebhook } from "./billing-stripe.ts";
 import { cors } from "hono/cors";
@@ -187,6 +188,13 @@ import { scheduleOpsRollup } from "./ops-rollup.ts";
 export { AgentCoreDO } from "./compat/agentcore/store.ts";
 
 const app = new Hono<{ Bindings: Env }>();
+
+// Secrets that SECRET_SOURCES reads from Secrets Store (`shared/secret-sources.ts`), for requests the app gets from a
+// Durable Object, a Workflow or itself (the Worker's own fetch has resolved them already: no second read).
+app.use("*", async (c, next) => {
+  c.env = await withSecretSources(c.env);
+  return next();
+});
 
 const defaultCors = cors();
 function isHostedMcpPath(path: string): boolean {
@@ -3038,11 +3046,20 @@ registerCompatTimer("oai.automation", (env, _exec, tenantId, id, dueAt) => fireO
 registerAutomationInternalFetch((request, env, ctx) => app.fetch(request, env, ctx));
 
 export default {
-  fetch(request: Request, env: Env, ctx: ExecutionContext): Response | Promise<Response> {
-    warnAbuseConfiguration(env);
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    try {
+      env = await withSecretSources(env);
+    } catch (error) {
+      return toApiErrorResponse(error);
+    }
+    try {
+      warnAbuseConfiguration(env);
+    } catch {
+      // A Turnstile key that can't be read from Secrets Store: the sign-up or sign-in that needs it fails by name.
+    }
     const pathname = new URL(request.url).pathname;
     if (pathname === SCAN_LOGIN_PATH) return handleScanLogin(request, env);
-    if (pathname === SCAN_LOGIN_ADMIN_PATH) return handleScanLoginAdmin(request, env);
+    if (pathname === SCAN_LOGIN_ADMIN_PATH) return handleScanLoginAdmin(request, env).catch(toApiErrorResponse);
     // AWS Bedrock AgentCore compatibility; AGENTCORE_COMPAT_ENABLED=false turns every route into a 404.
     if (isAgentCorePath(pathname)) {
       const agentCore = handleAgentCore(request, env, ctx, (req, e, c) => app.fetch(req, e, c));
@@ -3066,6 +3083,7 @@ export default {
   // (the tick in the first quarter of the hour) the new-customer failure alert (`customer-health.ts`); only the
   // production config has the cron trigger.
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    env = await withSecretSources(env);
     const hourly = new Date(controller.scheduledTime).getUTCMinutes() < 15;
     await Promise.all([
       runScheduledMonitoring(env, async (request) => app.fetch(request, env, ctx), controller.scheduledTime),
