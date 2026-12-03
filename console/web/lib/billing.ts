@@ -1,10 +1,15 @@
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import type { Billing } from "@/lib/api";
 import { formatDay } from "@/lib/format";
 
+const decodeWholeDollars = Schema.decodeUnknownOption(
+  Schema.String.check(Schema.isPattern(/^\d+(?:\.0*)?$/)).pipe(Schema.decodeTo(Schema.NumberFromString)),
+);
+
 /** Whole dollars typed into a field, or undefined: "50" is 50; "", "5.5", "-1" and "1e3" are not. */
 export function wholeDollars(text: string): number | undefined {
-  const trimmed = text.replace(/[ ,]/g, "");
-  return /^\d+(?:\.0*)?$/.test(trimmed) ? Number(trimmed) : undefined;
+  return Option.getOrUndefined(decodeWholeDollars(text.replace(/[ ,]/g, "")));
 }
 
 /** The 1st of next month (UTC), when the monthly cap starts over: "Jan 1". */

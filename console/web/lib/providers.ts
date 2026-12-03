@@ -1,3 +1,13 @@
+import * as Schema from "effect/Schema";
+
+export const ProviderEntrySchema = Schema.Struct({
+  provider: Schema.String,
+  baseUrl: Schema.NullOr(Schema.String),
+  apiStyle: Schema.NullOr(Schema.String),
+  modelAliases: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
+  updatedAt: Schema.Number,
+});
+
 /**
  * Model providers by their proper names. `PROVIDERS` lists every provider that takes an account's own key, in the
  * order the Add provider key picker offers them; `providerName` names any provider id, including ones not listed.

@@ -1,5 +1,39 @@
+import * as Schema from "effect/Schema";
 import type { UsageByAgentResponse, UsageDay, UsageResponse } from "@/lib/api";
 import { formatUsd } from "@/lib/format";
+
+const { Array: List, Boolean, NullOr, Number: Numeric, String: Text, Struct } = Schema;
+
+export const UsageDaySchema = Struct({
+  day: Text, model: Text, kind: Text, cost: Numeric, platformCost: Numeric, responses: Numeric, input: Numeric, output: Numeric,
+});
+
+export const UsageResponseSchema = Struct({ days: List(UsageDaySchema) });
+
+export const UsageTotalsSchema = Struct({
+  cost: Numeric, responses: Numeric, input: Numeric, output: Numeric, vmMs: Numeric, agentMs: Numeric,
+});
+
+export const AgentUsageSchema = Struct({
+  ...UsageTotalsSchema.fields,
+  agentId: Text,
+  /** Null for an agent that was deleted. */
+  agentKey: NullOr(Text),
+  deleted: Boolean,
+  models: List(Struct({ ...UsageTotalsSchema.fields, model: Text, kind: Text })),
+});
+
+export const UsageByAgentResponseSchema = Struct({
+  ...UsageResponseSchema.fields,
+  /** The agents that spent most, up to `limit`. */
+  agents: List(AgentUsageSchema),
+  /** Every agent past `limit`, summed; null when there are none. */
+  otherAgents: NullOr(Struct({ ...UsageTotalsSchema.fields, count: Numeric })),
+  /** Spend with no agent: one-off runs, decisions, images, calls without an agent, and anything before the split. */
+  unattributed: UsageTotalsSchema,
+  /** The UTC day spend started being split by agent (`YYYY-MM-DD`). */
+  attributedSince: NullOr(Text),
+});
 
 /** A UTC day (YYYY-MM-DD), `back` days before `now`'s: usage is kept by UTC day. */
 export const utcDay = (now: number, back = 0) => new Date(now - back * 86_400_000).toISOString().slice(0, 10);

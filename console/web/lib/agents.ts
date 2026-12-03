@@ -1,4 +1,44 @@
+import * as Schema from "effect/Schema";
 import type { Channel } from "@/lib/api";
+
+const { Array: List, Boolean, Literals, NullOr, Number, optionalKey, String, Struct } = Schema;
+
+/** An agent's latest run as the list reports it: its state, when it got there, and for a failure the error's code. */
+export const AgentLatestRunSchema = Struct({
+  id: String,
+  status: Literals(["running", "input_required", "completed", "failed", "cancelled"]),
+  at: Number,
+  error: optionalKey(Struct({ code: String, providerError: optionalKey(String) })),
+});
+
+export const AgentSummarySchema = Struct({
+  id: String,
+  key: String,
+  /** `camelrun/default` for an agent that follows the account default. */
+  model: String,
+  /** The model it runs on now; missing from older servers. */
+  effectiveModel: optionalKey(String),
+  /** Its model key set, if any; missing from older servers. */
+  keyScope: optionalKey(NullOr(String)),
+  repoId: NullOr(String),
+  branch: String,
+  definition: NullOr(String),
+  running: optionalKey(Boolean),
+  createdAt: Number,
+  updatedAt: Number,
+  /** Null until the agent reports a run (its next run after the update that added this); missing from older servers. */
+  latestRun: optionalKey(NullOr(AgentLatestRunSchema)),
+  needsInput: optionalKey(Boolean),
+  /** Its failed runs in the last 24 hours. */
+  failedRuns24h: optionalKey(Number),
+});
+
+export const AgentPageSchema = Struct({ agents: List(AgentSummarySchema), nextCursor: optionalKey(String), total: Number });
+
+export const AgentListSchema = Struct({
+  agents: List(AgentSummarySchema),
+  failures24h: optionalKey(Struct({ runs: Number, agents: Number })),
+});
 
 /**
  * What an agent is, said once for the whole console (Agents, New agent, and Get started's first line). Both patterns

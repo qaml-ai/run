@@ -1,4 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import * as Schema from "effect/Schema";
+import { AgentLatestRunSchema, AgentListSchema, AgentPageSchema, AgentSummarySchema } from "./agents";
+import { ProviderEntrySchema } from "./providers";
+import { AgentUsageSchema, UsageByAgentResponseSchema, UsageDaySchema, UsageResponseSchema, UsageTotalsSchema } from "./usage";
+import { request, useConsoleApi, type RequestOptions } from "./effect-runtime";
+
+export { ApiError, pollWhileVisible } from "./effect-runtime";
+
+const { Array: List, Boolean, Literals, NullOr, Number, optionalKey, String, Struct } = Schema;
+
+// Schema fields are readonly by default. The console's public payload types are mutable.
+type Mutable<T> = { -readonly [K in keyof T]: Mutable<T[K]> };
 
 /** Base prefix proxied by camelrun-v2-ingress to camelrun-v2-prod (/v2/*) using the HttpOnly console session cookie. */
 export const V2_API_BASE = "/console/v2";
@@ -10,153 +21,40 @@ export function v2Path(path: string): string {
   return `${V2_API_BASE}${path.startsWith("/") ? path : `/${path}`}`;
 }
 
-export class ApiError extends Error {
-  status: number;
-  code?: string;
-  retryAfter?: number;
-  constructor(status: number, message: string, code?: string, retryAfter?: number) {
-    super(message);
-    this.status = status;
-    this.code = code;
-    this.retryAfter = retryAfter;
-  }
-}
+type ApiOptions = Pick<RequestOptions, "method" | "body" | "headers" | "signal">;
 
-export async function api<T = any>(
-  path: string,
-  init: { method?: string; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal } = {},
-): Promise<T> {
-  return (await request<T>(path, init)).value;
-}
-
-async function request<T>(
-  path: string,
-  init: { method?: string; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal } = {},
-): Promise<{ value: T; headers: Headers }> {
-  const method = init.method ?? (init.body === undefined ? "GET" : "POST");
+export async function api<T = any>(path: string, init: ApiOptions = {}): Promise<T> {
   const target = v2Path(path);
-  const response = await fetch(target, {
-    method,
-    credentials: "same-origin",
-    signal: init.signal,
-    headers: {
-      ...(init.body !== undefined ? { "Content-Type": "application/json" } : {}),
-      // Required for any cookie-authenticated write; cross-site pages cannot send it.
-      ...(method !== "GET" && method !== "HEAD" ? { "X-Agent-Runtime-Console": "1" } : {}),
-      ...init.headers,
-    },
-    body: init.body === undefined ? undefined : JSON.stringify(init.body),
-  });
-  const text = await response.text();
-  let value: any = undefined;
-  try { value = text ? JSON.parse(text) : undefined; } catch { value = text; }
-  if (!response.ok) {
-    const retry = Number(response.headers.get("Retry-After"));
-    const errObj = value?.error;
-    const message = typeof errObj === "string"
-      ? errObj
-      : typeof errObj?.message === "string"
-        ? errObj.message
-        : `HTTP ${response.status}`;
-    const code = typeof errObj?.code === "string"
-      ? errObj.code
-      : typeof value?.code === "string"
-        ? value.code
-        : undefined;
-    throw new ApiError(
-      response.status,
-      message,
-      code,
-      Number.isFinite(retry) && retry > 0 ? retry : undefined,
-    );
-  }
-  return { value: value as T, headers: response.headers };
-}
-
-/**
- * A hidden tab owes at most one poll when it becomes visible again. That catch-up starts the interval over, so the
- * next tick isn't moments later.
- */
-export function pollWhileVisible(reload: () => void, ms: number) {
-  let skipped = false;
-  const tick = () => {
-    if (document.visibilityState === "hidden") {
-      skipped = true;
-    } else {
-      skipped = false;
-      reload();
-    }
-  };
-  let timer = setInterval(tick, ms);
-  const onVisibilityChange = () => {
-    if (skipped && document.visibilityState === "visible") {
-      skipped = false;
-      clearInterval(timer);
-      timer = setInterval(tick, ms);
-      reload();
-    }
-  };
-  document.addEventListener("visibilitychange", onVisibilityChange);
-  return () => {
-    clearInterval(timer);
-    document.removeEventListener("visibilitychange", onVisibilityChange);
-  };
+  const method = init.method ?? (init.body === undefined ? "GET" : "POST");
+  return (await request(target, init, responseSchema<T>(target, method))).value;
 }
 
 export function useApi<T>(path: string | undefined, intervalMs?: number) {
-  const [data, setData] = useState<T>();
-  const [error, setError] = useState<ApiError>();
-  const [loading, setLoading] = useState(!!path);
-  // Reads can land out of order (a poll that started before a save, then the save's own reload): a read that started
-  // before the last one applied is dropped, so an older answer never replaces a newer one.
-  const started = useRef(0);
-  const applied = useRef(0);
-  const reload = useCallback(async () => {
-    if (!path) return;
-    const mine = ++started.current;
-    try {
-      const value = await api<T>(path);
-      if (mine < applied.current) return;
-      applied.current = mine;
-      setData(value);
-      setError(undefined);
-    } catch (caught) {
-      if (mine < applied.current) return;
-      applied.current = mine;
-      setError(caught instanceof ApiError ? caught : new ApiError(0, String(caught)));
-    } finally {
-      setLoading(false);
-    }
-  }, [path]);
-  useEffect(() => {
-    setLoading(!!path);
-    void reload();
-    if (!intervalMs || !path) return;
-    return pollWhileVisible(reload, intervalMs);
-  }, [reload, intervalMs, path]);
-  return { data, error, loading, reload };
+  const target = path ? v2Path(path) : undefined;
+  return useConsoleApi<T>(target, intervalMs, target ? responseSchema<T>(target, "GET") : undefined);
 }
 
 // ---- CamelRun v2 API types ----
 
-export interface Me {
-  tenantId: string;
-  tenant: string;
-  name: string;
-  balanceUsd: number;
-  starterCreditUsd?: number;
-  starterCreditModel?: string;
+const MeSchema = Struct({
+  tenantId: String,
+  tenant: String,
+  name: String,
+  balanceUsd: Number,
+  starterCreditUsd: optionalKey(Number),
+  starterCreditModel: optionalKey(String),
   /** What an agent that follows the default runs on now: the account default, else the platform's. */
-  defaultModel?: string;
+  defaultModel: optionalKey(String),
   /** The account default as set (null: the platform default); missing from older servers. */
-  accountDefaultModel?: string | null;
-  platformDefaultModel?: string;
-  tier: string;
-  busyAgents: { active: number; limit: number };
-  email?: string;
-  login?: string;
-  signIn?: "github" | "google" | "password";
-}
+  accountDefaultModel: optionalKey(NullOr(String)),
+  platformDefaultModel: optionalKey(String),
+  tier: String,
+  busyAgents: Struct({ active: Number, limit: Number }),
+  email: optionalKey(String),
+  login: optionalKey(String),
+  signIn: optionalKey(Literals(["github", "google", "password"])),
+});
+export interface Me extends Mutable<typeof MeSchema.Type> {}
 
 export const accountLabel = (tenant: string) => (/^tnt_[0-9a-f]{16}$/.test(tenant) ? undefined : tenant);
 
@@ -166,50 +64,37 @@ export function canonicalApiOrigin(): string {
   return location.origin;
 }
 
-export interface ApiToken {
-  id: string;
-  name: string;
-  prefix: string;
-  scopes: string[];
-  current?: boolean;
-  createdAt: number;
-  lastUsedAt: number | null;
-}
+const ApiTokenSchema = Struct({
+  id: String, name: String, prefix: String, scopes: List(String),
+  current: optionalKey(Boolean), createdAt: Number, lastUsedAt: NullOr(Number),
+});
+export interface ApiToken extends Mutable<typeof ApiTokenSchema.Type> {}
 
-export interface ProviderEntry {
-  provider: string;
-  baseUrl: string | null;
-  apiStyle: string | null;
-  modelAliases?: Record<string, string>;
-  updatedAt: number;
-}
+export interface ProviderEntry extends Mutable<typeof ProviderEntrySchema.Type> {}
 
-export interface Model {
-  id: string;
-  provider: string;
-  modelId: string;
-  reasoning?: boolean;
-  maxTokens?: number | null;
-  input: string[];
+const UnavailableReason = Literals([
+  "no_tenant_key", "platform_key_missing", "scope_excludes_platform", "unpriced", "not_offered_by_provider",
+  "batch_only", "retired", "model_retired", "context_unknown",
+]);
+const ModelCostSchema = Struct({ input: Number, output: Number });
+const ModelSchema = Struct({
+  id: String,
+  provider: String,
+  modelId: String,
+  reasoning: optionalKey(Boolean),
+  maxTokens: optionalKey(NullOr(Number)),
+  input: List(String),
   /** Null for a tenant's own model alias, which camelRun does not bill. */
-  cost: { input: number; output: number } | null;
-  available: boolean;
+  cost: NullOr(ModelCostSchema),
+  available: Boolean,
   /** Set when `available` is false; see GET /v2/models?include=unavailable. */
-  unavailableReason?:
-    | "no_tenant_key"
-    | "platform_key_missing"
-    | "scope_excludes_platform"
-    | "unpriced"
-    | "not_offered_by_provider"
-    | "batch_only"
-    | "retired"
-    | "model_retired"
-    | "context_unknown";
+  unavailableReason: optionalKey(UnavailableReason),
   /** With `model_retired`: the model to move to (camelRun never switches to it for you). */
-  replacement?: string;
+  replacement: optionalKey(String),
   /** With `model_retired`: the day the provider retired it (YYYY-MM-DD). */
-  retiredOn?: string;
-}
+  retiredOn: optionalKey(String),
+});
+export interface Model extends Mutable<typeof ModelSchema.Type> {}
 
 export type BuiltinSuite =
   | "files"
@@ -242,64 +127,33 @@ export interface McpServerSpec {
 }
 
 /** An agent's latest run as the list reports it: its state, when it got there, and for a failure the error's code. */
-export interface AgentLatestRun {
-  id: string;
-  status: "running" | "input_required" | "completed" | "failed" | "cancelled";
-  at: number;
-  error?: { code: string; providerError?: string };
-}
+export interface AgentLatestRun extends Mutable<typeof AgentLatestRunSchema.Type> {}
 
-export interface AgentSummary {
-  id: string;
-  key: string;
-  /** `camelrun/default` for an agent that follows the account default. */
-  model: string;
-  /** The model it runs on now; missing from older servers. */
-  effectiveModel?: string;
-  /** Its model key set, if any; missing from older servers. */
-  keyScope?: string | null;
-  repoId: string | null;
-  branch: string;
-  definition: string | null;
-  running?: boolean;
-  createdAt: number;
-  updatedAt: number;
-  /** Null until the agent reports a run (its next run after the update that added this); missing from older servers. */
-  latestRun?: AgentLatestRun | null;
-  needsInput?: boolean;
-  /** Its failed runs in the last 24 hours. */
-  failedRuns24h?: number;
-}
+export interface AgentSummary extends Mutable<typeof AgentSummarySchema.Type> {}
 
-/** `GET` and `PATCH /v2/settings` (V2-L15). Older servers answer 503 `settings_unavailable`. */
-export interface AccountSettings {
+const AccountSettingsSchema = Struct({
   /** The account default; null follows the platform default. */
-  defaultModel: string | null;
-  platformDefaultModel: string;
+  defaultModel: NullOr(String),
+  platformDefaultModel: String,
   /** What an agent that follows the default runs on now. */
-  effectiveDefaultModel: string;
+  effectiveDefaultModel: String,
   /** False when the default can't run now (a key removed, a model retired); missing if it couldn't be checked. */
-  defaultModelAvailable?: boolean;
+  defaultModelAvailable: optionalKey(Boolean),
   /** `starter_credit_only`: the account has only starter credit, which pays for another model, and no key of its own. */
-  defaultModelUnavailableReason?: Model["unavailableReason"] | "starter_credit_only";
+  defaultModelUnavailableReason: optionalKey(Schema.Union([UnavailableReason, Schema.Literal("starter_credit_only")])),
   /** Set while the account has only starter credit: the one model it pays for. */
-  starterCreditModel?: string;
+  starterCreditModel: optionalKey(String),
   /** Every agent of the account, counted on the server (no cap): following the default, or with a model of its own. */
-  agents?: { followDefault: number; ownModel: number; ownModelInKeySet: number };
-}
+  agents: optionalKey(Struct({ followDefault: Number, ownModel: Number, ownModelInKeySet: Number })),
+});
+/** `GET` and `PATCH /v2/settings` (V2-L15). Older servers answer 503 `settings_unavailable`. */
+export interface AccountSettings extends Mutable<typeof AccountSettingsSchema.Type> {}
 
 /** `GET /v2/agents?limit=&cursor=&order=id`: one page of every agent, walked to the end with `nextCursor`. */
-export interface AgentPage {
-  agents: AgentSummary[];
-  nextCursor?: string;
-  total: number;
-}
+export interface AgentPage extends Mutable<typeof AgentPageSchema.Type> {}
 
 /** `GET /v2/agents`. `failures24h` counts every agent, not only the 200 listed; missing from older servers. */
-export interface AgentList {
-  agents: AgentSummary[];
-  failures24h?: { runs: number; agents: number };
-}
+export interface AgentList extends Mutable<typeof AgentListSchema.Type> {}
 
 export type RunStatus = "queued" | "running" | "input_required" | "completed" | "failed" | "cancelled";
 
@@ -632,90 +486,94 @@ export interface Webhook {
   consecutiveFailures?: number;
 }
 
-export interface UsageDay {
-  day: string;
-  model: string;
-  kind: string;
-  cost: number;
-  platformCost: number;
-  responses: number;
-  input: number;
-  output: number;
-}
+export interface UsageDay extends Mutable<typeof UsageDaySchema.Type> {}
 
-export interface UsageResponse {
-  days: UsageDay[];
-}
+export interface UsageResponse extends Mutable<typeof UsageResponseSchema.Type> {}
 
 /** Spend and calls summed over a range (`GET /v2/usage?by=agent`). */
-export interface UsageTotals {
-  cost: number;
-  responses: number;
-  input: number;
-  output: number;
-  vmMs: number;
-  agentMs: number;
-}
+export interface UsageTotals extends Mutable<typeof UsageTotalsSchema.Type> {}
 
-export interface AgentUsage extends UsageTotals {
-  agentId: string;
-  /** Null for an agent that was deleted. */
-  agentKey: string | null;
-  deleted: boolean;
-  models: Array<UsageTotals & { model: string; kind: string }>;
-}
+export interface AgentUsage extends Mutable<typeof AgentUsageSchema.Type> {}
 
-export interface UsageByAgentResponse extends UsageResponse {
-  /** The agents that spent most, up to `limit`. */
-  agents: AgentUsage[];
-  /** Every agent past `limit`, summed; null when there are none. */
-  otherAgents: (UsageTotals & { count: number }) | null;
-  /** Spend with no agent: one-off runs, decisions, images, calls without an agent, and anything before the split. */
-  unattributed: UsageTotals;
-  /** The UTC day spend started being split by agent (`YYYY-MM-DD`). */
-  attributedSince: string | null;
-}
+export interface UsageByAgentResponse extends Mutable<typeof UsageByAgentResponseSchema.Type> {}
 
-export interface LedgerEntry {
-  id: string;
-  refId: string;
-  amountUsd: number;
-  kind: string;
-  note: string | null;
-  createdAt: number;
-}
+const LedgerEntrySchema = Struct({
+  id: String, refId: String, amountUsd: Number, kind: String, note: NullOr(String), createdAt: Number,
+});
+export interface LedgerEntry extends Mutable<typeof LedgerEntrySchema.Type> {}
 
-export interface Billing {
-  balanceUsd: number;
-  starterCreditUsd?: number;
-  starterCreditModel?: string;
-  defaultModel?: string;
-  /** Free credit that pays only for agents on the account's own model key; absent when the account has none. */
-  infraCreditUsd?: number;
-  monthlyCapUsd: number;
-  monthSpendUsd?: number;
-  tier?: string;
-  rateLimitRpm?: number;
-  busyAgents: { busy: number; limit: number | null };
-  usage: {
-    day: string;
-    model: string;
-    runsCount: number;
-    inputTokens: number;
-    outputTokens: number;
-    vmMs: number;
-    costUsd: number;
-  }[];
-  recent?: LedgerEntry[];
-  /** The self-serve monthly cap; missing from older servers. */
-  monthlyCapControl?: MonthlyCapControl;
-}
-
-export interface MonthlyCapControl {
+const MonthlyCapControlSchema = Struct({
   /** False when camelRun manages the account's billing (internal billing): the cap is read-only. */
-  selfServe: boolean;
-  minUsd: number;
-  maxUsd: number;
+  selfServe: Boolean,
+  minUsd: Number,
+  maxUsd: Number,
+});
+export interface MonthlyCapControl extends Mutable<typeof MonthlyCapControlSchema.Type> {}
+
+const BillingUsageSchema = Struct({
+  day: String, model: String, runsCount: Number, inputTokens: Number, outputTokens: Number, vmMs: Number, costUsd: Number,
+});
+const BillingSchema = Struct({
+  balanceUsd: Number,
+  starterCreditUsd: optionalKey(Number),
+  starterCreditModel: optionalKey(String),
+  defaultModel: optionalKey(String),
+  /** Free credit that pays only for agents on the account's own model key; absent when the account has none. */
+  infraCreditUsd: optionalKey(Number),
+  monthlyCapUsd: Number,
+  monthSpendUsd: optionalKey(Number),
+  tier: optionalKey(String),
+  rateLimitRpm: optionalKey(Number),
+  busyAgents: Struct({ busy: Number, limit: NullOr(Number) }),
+  usage: List(BillingUsageSchema),
+  recent: optionalKey(List(LedgerEntrySchema)),
+  /** The self-serve monthly cap; missing from older servers. */
+  monthlyCapControl: optionalKey(MonthlyCapControlSchema),
+});
+export interface Billing extends Mutable<typeof BillingSchema.Type> {}
+
+// The Worker includes metadata beyond the fields used by the console.
+const excessFields = Schema.Record(String, Schema.Unknown);
+const withExtras = <S extends Schema.StructWithRest.Objects>(schema: S) =>
+  Schema.StructWithRest(schema, [excessFields]);
+
+const SettingsResponseSchema = withExtras(AccountSettingsSchema);
+const AgentPageResponseSchema = withExtras(AgentPageSchema);
+const AgentListResponseSchema = withExtras(AgentListSchema);
+const BillingResponseSchema = withExtras(Struct({
+  ...BillingSchema.fields,
+  usage: List(withExtras(BillingUsageSchema)),
+  recent: optionalKey(List(withExtras(LedgerEntrySchema))),
+}));
+const ModelsSchema = List(withExtras(Struct({ ...ModelSchema.fields, cost: NullOr(withExtras(ModelCostSchema)) })));
+const ProvidersSchema = withExtras(Struct({ providers: List(withExtras(ProviderEntrySchema)) }));
+const TokensSchema = Struct({ tokens: List(ApiTokenSchema) });
+const usageDays = List(withExtras(UsageDaySchema));
+const UsageReadSchema = Struct({ days: usageDays });
+const UsageByAgentReadSchema = Struct({ ...UsageByAgentResponseSchema.fields, days: usageDays });
+
+function responseSchema<T>(target: string, method: string): Schema.Decoder<T> | undefined {
+  return knownResponseSchema(target, method) as Schema.Decoder<T> | undefined;
+}
+
+function knownResponseSchema(target: string, method: string): Schema.Decoder<unknown> | undefined {
+  const [path, query] = target.split("?", 2);
+  if (path === `${V2_API_BASE}/settings` && (method === "GET" || method === "PATCH")) return SettingsResponseSchema;
+  if (method !== "GET") return;
+  switch (path) {
+    case `${V2_API_BASE}/me`: return MeSchema;
+    case `${V2_API_BASE}/billing`: return BillingResponseSchema;
+    case `${V2_API_BASE}/agents`: {
+      const params = new URLSearchParams(query);
+      return params.has("limit") || params.has("cursor") ? AgentPageResponseSchema : AgentListResponseSchema;
+    }
+    case `${V2_API_BASE}/usage`:
+      return new URLSearchParams(query).get("by") === "agent" ? UsageByAgentReadSchema : UsageReadSchema;
+    case `${V2_API_BASE}/models`: return ModelsSchema;
+    case `${V2_API_BASE}/providers`: return ProvidersSchema;
+    case `${V2_API_BASE}/tokens`: return TokensSchema;
+  }
+  if (/^\/console\/v2\/key-scopes\/[^/]+\/providers$/.test(path)) return ProvidersSchema;
 }
 
 // ---- Formatting ----
