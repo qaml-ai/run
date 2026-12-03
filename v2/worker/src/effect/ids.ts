@@ -1,0 +1,24 @@
+import * as Schema from "effect/Schema";
+
+export const TenantId = Schema.String.pipe(Schema.brand("TenantId"));
+export type TenantId = typeof TenantId.Type;
+export const AgentId = Schema.String.pipe(Schema.brand("AgentId"));
+export type AgentId = typeof AgentId.Type;
+export const RunId = Schema.String.pipe(Schema.brand("RunId"));
+export type RunId = typeof RunId.Type;
+export const RepoId = Schema.String.pipe(Schema.brand("RepoId"));
+export type RepoId = typeof RepoId.Type;
+export const ChannelId = Schema.String.pipe(Schema.brand("ChannelId"));
+export type ChannelId = typeof ChannelId.Type;
+export const ModelId = Schema.String.pipe(Schema.brand("ModelId"));
+export type ModelId = typeof ModelId.Type;
+export const DefinitionId = Schema.String.pipe(Schema.brand("DefinitionId"));
+export type DefinitionId = typeof DefinitionId.Type;
+export const SkillId = Schema.String.pipe(Schema.brand("SkillId"));
+export type SkillId = typeof SkillId.Type;
+export const KeyId = Schema.String.pipe(Schema.brand("KeyId"));
+export type KeyId = typeof KeyId.Type;
+export const WebhookId = Schema.String.pipe(Schema.brand("WebhookId"));
+export type WebhookId = typeof WebhookId.Type;
+export const SessionId = Schema.String.pipe(Schema.brand("SessionId"));
+export type SessionId = typeof SessionId.Type;
