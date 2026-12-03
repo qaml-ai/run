@@ -445,9 +445,11 @@ describe("Managed Agents facade security", () => {
     assert.deepEqual(reportB.sessions.imported.map((s) => s.id), ["sesn_011GOOD"]);
     // The session's environment is gone at Anthropic: a warning, not a failure, and the key is still not echoed.
     assert.ok(reportB.warnings.some((w) => w.includes("env_011MISSING")), JSON.stringify(reportB.warnings));
-    // Its environment is unknown, so the imported session gets no egress rather than unrestricted egress.
-    const goodItem = (reportB as unknown as { items: Array<{ kind: string; id: string; changes?: string[] }> }).items.find((i) => i.kind === "session" && i.id === "sesn_011GOOD");
-    assert.ok(goodItem?.changes?.some((c) => c.includes("imported with no network access")), JSON.stringify(goodItem));
+    // Its environment is unknown: the imported session needs action (it takes no new messages until the environment is
+    // imported; anthropic-import-environment.test.ts) rather than running with unrestricted, or no, egress.
+    const goodItem = (reportB as unknown as { items: Array<{ kind: string; id: string; status: string; reason: string }> }).items.find((i) => i.kind === "session" && i.id === "sesn_011GOOD");
+    assert.equal(goodItem?.status, "needs_action", JSON.stringify(goodItem));
+    assert.match(goodItem?.reason ?? "", /env_011MISSING is not in camelRun/);
 
     // Nothing the worker printed, and nothing it wrote to SQLite, holds either key.
     await delay(500);

@@ -254,8 +254,9 @@ send a new `user.define_outcome` to the imported session to keep grading.
 
 `networking: limited` is enforced for every session on the environment: the sandbox, `web_fetch` and `web_search`
 reach only `allowed_hosts` (plus the package registries with `allow_package_managers`). The report lists each limited
-environment under `tools` as `enforced`. An imported session whose environment is not in the import gets no network
-access. An environment's `packages` are not installed, so the environment is `needs_action` and new sessions on it are
+environment under `tools` as `enforced`. A session's environment is imported with it, even an archived one. A session
+whose environment Anthropic no longer has is copied but reported `needs_action`: it takes no new messages (the error
+says why) until the environment is imported, and reading it shows `camelrun_needs_action`. An environment's `packages` are not installed, so the environment is `needs_action` and new sessions on it are
 refused until they are removed.
 
 ### Tools and permissions

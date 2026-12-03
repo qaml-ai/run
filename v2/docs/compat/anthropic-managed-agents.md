@@ -103,7 +103,8 @@ Every response, success or error, has a `request-id` header (`req_cr_…`), whic
 logged with it (`anthropic compat request`: method, path, status, ms).
 
 - A session names its camelRun agent: `camelrun_agent_id` (`agt_…`) and `camelrun_agent_key` (`cma_<session id>`),
-  extension fields the SDK passes through.
+  extension fields the SDK passes through. An imported session that cannot run yet also has `camelrun_needs_action:
+  { type, message }` (`environment_missing`: see the importer).
 - `POST /v1/sessions/:id/events` answers with `x-camelrun-agent-id` and, for each `user.message`, the run it started
   in `x-camelrun-run-id` (comma-separated). The `user.message` event id is `sevt_u_<run id>`, so a stored event id
   names its run too. The start is logged as `anthropic compat run` with `request_id`, `session_id`, `agent_id` and
@@ -689,7 +690,18 @@ so existing code and stored ids keep working:
 With `session_ids` it copies only those sessions (each read by id, archived or not; an id Anthropic does not know is
 listed under `sessions.failed`), plus the agents they run (all versions) and the environments they name, archived or
 not. It does not list the account's other agents, environments or vaults. Without `session_ids`, archived agents,
-environments and sessions are copied only with `include_archived: true`, whatever Anthropic's listing returns.
+environments and sessions are copied only with `include_archived: true`, whatever Anthropic's listing returns. A
+session's own environment is the exception: one the listing left out (archived) is read by id and imported before
+the session, so the session runs under its networking and packages.
+
+A session whose environment Anthropic does not have (or that names none) is copied with its transcript, but its report
+item is `needs_action`: camelRun does not know its networking or packages, so it takes no new messages. Reading it
+shows `camelrun_needs_action: { type: "environment_missing", message }`, and `POST /v1/sessions/:id/events` answers
+`400 invalid_request_error` with the same message. If the environment later exists at Anthropic (restored or
+unarchived), importing again with `session_ids: ["<session id>"]` brings it, and the session's next message applies
+its policy (as a new session on it gets) and runs. Otherwise start a new session on an environment in camelRun. Until
+then the session's camelRun agent has no network access (`network: { allowedHosts: [] }`), so a run started on it
+through `/v2` cannot reach anything either.
 
 `dry_run: true` makes the same reads and the same decisions and writes nothing, so its report is what the real run
 will report (unless the account changes in between).
@@ -855,8 +867,8 @@ As on Anthropic it covers the sandbox and the web tools:
   non-Cloudflare camelfs) refuses to boot a limited VM, so bash fails with `network_policy_unsupported` instead of
   running unrestricted.
 - **Imports.** An imported environment keeps its networking (one that does not parse is stored as `limited` with no
-  hosts, never as unrestricted). An imported session runs under its environment's networking, or with no network
-  access when its environment is unknown, and the report says so.
+  hosts, never as unrestricted). An imported session runs under its environment's networking. One whose environment
+  is unknown is `needs_action` and takes no new messages until the environment is imported (see the importer).
 
 ### Packages
 
