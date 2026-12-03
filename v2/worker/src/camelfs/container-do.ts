@@ -110,7 +110,7 @@ const BLOB_HEADERS = { "Cache-Control": "private, no-store" };
  * mounts (memoryDir: /mnt/memory); 8: system packages (`system`, `stage`, `systemInstalled` in /env/install, `code` in
  * /env/status). The Worker replaces a container on another daemon.
  */
-const DAEMON_PROTOCOL = 8;
+export const DAEMON_PROTOCOL = 8;
 
 /** Only the platform's outbound binding supplies props; HTTP callers cannot select a DO. */
 export class CamelfsBlobGateway extends WorkerEntrypoint<Env, { containerId: string }> {
