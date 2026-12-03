@@ -406,7 +406,13 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
   input stays pending, and the message is placed after the current tool round, so the model reads it after the tool
   result, in the same run. The returned `RunRecord` has `batchedInto` set to that run. Aborting the parked run
   withdraws the message. An MCP server entry in `mcpServers` may carry `denyTools` (remote tool names never
-  registered, after `allowTools`).
+  registered, after `allowTools`). MCP requests follow up to 5 redirects: each hop passes the outbound SSRF guard
+  and, under a `network` policy, must stay on the server's host or an `allowedHosts` entry; a POST follows only `307`
+  and `308` (`301`/`302`/`303` fail naming the new location). `headers` (vault credentials included) and the signed
+  `Authorization` token go only to the server's own origin: a hop to another origin keeps only `Accept`,
+  `Content-Type`, `MCP-Protocol-Version`, `Mcp-Session-Id` and `Last-Event-ID`, the run records a `run_warning`
+  (`mcp_redirect_credentials_dropped`, header names only), and a `401`/`403` there fails naming the dropped headers.
+  Webhook and custom tools still refuse every redirect.
 
   **Structured output and the output grader.** With an `outputSchema`, the model is asked for JSON of that shape and the run's `output` is the parsed answer. The final answer is also graded deterministically: it must parse as JSON (one fenced block is accepted) and validate against the JSON Schema. If it does not, the validation errors are sent back to the model as a new user message in the same run and it answers again, at most `outputSchemaRetries` times (default 0, so retries are opt-in; maximum 5). A user message queued meanwhile wins over the retry. Each retry is a normal model call: it is billed, counts toward agent time and `spendLimitUsd`, and `maxSteps` is counted per attempt. An answer that is still invalid after the last retry stands as the run's `text`/`output`, and the run still ends `completed`; read `outputGrade` to tell:
   ```json

@@ -84,6 +84,8 @@ the Worker, not the container:
 - `v2/worker/src/lib/webhook-url.ts` requires https, rejects URLs with
   credentials, and rejects blocked IP literals and internal hostnames.
 - Redirects are never followed automatically (`v2/worker/src/lib/no-redirect.ts`).
-  `web_fetch` re-checks each hop (`v2/worker/src/pi/tool-guards.ts`).
+  `web_fetch` re-checks each hop (`v2/worker/src/pi/tool-guards.ts`); MCP requests
+  re-check each of up to 5 hops and send credentials only to the server's own
+  origin (`v2/worker/src/lib/mcp-redirect.ts`).
 
 The checks look at the hostname only and don't resolve DNS.

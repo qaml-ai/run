@@ -1,6 +1,6 @@
 import { EGRESS_DEADLINES, withDeadline } from "./lib/egress.ts";
 import { readResponseTextBounded } from "./lib/exec-output.ts";
-import { fetchWithoutRedirects } from "./lib/no-redirect.ts";
+import { fetchMcpWithRedirects, type McpCredentialsDropped } from "./lib/mcp-redirect.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { openToolHeaders } from "./lib/tool-header-seal.ts";
 import { toolImageContent } from "./tool-images.ts";
@@ -8,7 +8,13 @@ import { z } from "zod";
 import { signToolIdentity, type ToolCallIdentity } from "./tool-identity.ts";
 import { ApiError, type AgentConfig, type Env, type LlmToolSchema, type McpServerSpec } from "./types.ts";
 
-type McpIdentity = { env: Env; agent: AgentConfig; call?: ToolCallIdentity };
+type McpIdentity = {
+  env: Env;
+  agent: AgentConfig;
+  call?: ToolCallIdentity;
+  /** A redirect to another origin dropped the request's credentials (`lib/mcp-redirect.ts`). */
+  onCredentialsDropped?: (event: McpCredentialsDropped) => void;
+};
 
 const elicitationRequestSchema = z.object({
   method: z.literal("elicitation/create"),
@@ -77,7 +83,8 @@ async function mcpRpcCall(
     headers.set("Authorization", `Bearer ${await signToolIdentity(identity.env, identity.agent, audience, identity.call)}`);
   }
 
-  const res = await fetchWithoutRedirects(fetch, safeUrl.toString(), {
+  // Redirects are followed with every hop checked; the Authorization and custom headers stay on the server's origin.
+  const res = await fetchMcpWithRedirects(fetch, safeUrl.toString(), {
     method: "POST",
     headers,
     body: JSON.stringify({
@@ -90,6 +97,11 @@ async function mcpRpcCall(
       method === "tools/call" ? EGRESS_DEADLINES.mcpCallMs : EGRESS_DEADLINES.mcpDiscoveryMs,
       signal,
     ),
+  }, {
+    env: identity.env,
+    server,
+    network: identity.agent.network,
+    onCredentialsDropped: identity.onCredentialsDropped,
   });
 
   if (!res.ok) {
@@ -140,6 +152,7 @@ export async function discoverMcpTools(
   env: Env,
   agent: AgentConfig,
   signal?: AbortSignal,
+  opts?: { onCredentialsDropped?: (event: McpCredentialsDropped) => void },
 ): Promise<DiscoveredMcpTool[]> {
   const servers = agent.mcpServers;
   if (!servers || servers.length === 0) return [];
@@ -148,7 +161,7 @@ export async function discoverMcpTools(
   await Promise.all(
     servers.map(async (server) => {
       try {
-        const result = await mcpRpcCall(server, "tools/list", {}, { env, agent }, signal);
+        const result = await mcpRpcCall(server, "tools/list", {}, { env, agent, onCredentialsDropped: opts?.onCredentialsDropped }, signal);
         const tools = Array.isArray(result.tools) ? result.tools : [];
         for (const rawTool of tools) {
           if (!rawTool || typeof rawTool !== "object") continue;

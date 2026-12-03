@@ -9,6 +9,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { unstable_startWorker } from "wrangler";
 import { BrowserBlockedUrlError } from "../worker/src/browser.ts";
 import { EGRESS_DEADLINES, ResponseTooLargeError } from "../worker/src/lib/egress.ts";
+import { McpRedirectError } from "../worker/src/lib/mcp-redirect.ts";
 import { discoverMcpTools, invokeMcpTool } from "../worker/src/mcp.ts";
 import {
   createCodemodeFsGlobals,
@@ -492,16 +493,16 @@ test("Fix 3 (unit): external MCP servers block SSRF in prod, block redirects, an
     );
   }
 
-  // createSafeMcpFetch blocks redirects and oversized streaming responses
+  // createSafeMcpFetch refuses a redirect to a blocked address (every hop is checked) and oversized streaming responses
   const safeFetch = createSafeMcpFetch(
     prodEnv,
     5_000,
     async () =>
-      new Response(null, { status: 302, headers: { location: "http://127.0.0.1:8787/internal" } }),
+      new Response(null, { status: 307, headers: { location: "http://127.0.0.1:8787/internal" } }),
   );
   await assert.rejects(
     () => safeFetch("https://mcp.example.com/rpc", { method: "POST" }),
-    (err: unknown) => err instanceof TypeError && String(err.cause).includes("unexpected redirect"),
+    (err: unknown) => err instanceof McpRedirectError && err.message.includes("outbound guard"),
   );
 
   const boundedStreamFetch = createSafeMcpFetch(
@@ -562,7 +563,8 @@ test("Fix 3 (unit): external MCP servers block SSRF in prod, block redirects, an
         {},
         { env: devEnv, agent: baseAgent },
       ),
-    (err: unknown) => err instanceof TypeError && String(err.cause).includes("unexpected redirect"),
+    // A 302 would turn the POST into a GET: refused with the new location named (mcp-redirects.test.ts covers 307).
+    (err: unknown) => err instanceof McpRedirectError && err.message.includes("only 307 and 308"),
   );
 
   await assert.rejects(

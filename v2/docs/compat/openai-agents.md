@@ -495,7 +495,8 @@ and `worker/src/compat/openai/vaults.ts`.
   re-configured only when the binding changed; a turn already running keeps its header). The re-check reads each vault
   once per post, only for sessions with vaults.
 - **Where the token goes.** Into the session's camelRun agent as that MCP server's header, like `transport.authorization`:
-  redacted on every read, sent only to that URL (MCP calls refuse redirects), never into the sandbox, never logged.
+  redacted on every read, sent only to that server's origin (an MCP redirect to another origin is sent without it),
+  never into the sandbox, never logged.
   The facade's session document keeps only the vault ids and which credential each tool uses. Tokens are sealed with
   `VAULT_SECRET` (AES-GCM, bound to the tenant and the credential id) in the caller's TenantDO (`oai.vault`,
   `oai.vault_credential`, `oai.vault_key`). Vaults made through `/anthropic/v1` are not visible here, nor these there.
