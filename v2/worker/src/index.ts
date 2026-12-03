@@ -35,6 +35,7 @@ import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { normalizeNetworkPolicy } from "./lib/network-policy.ts";
 import { assertAgentPolicyStored, assertAgentPolicySupported, normalizeApprovalRequired, normalizeBuiltinTools, resolveAgentPolicy, splitSandboxInput } from "./lib/agent-policy.ts";
 import { effectiveVmSize, normalizeInstanceType } from "./lib/vm-size.ts";
+import { normalizeWebTools } from "./lib/web-tool-policy.ts";
 import { normalizeSandboxEnvironment } from "./lib/sandbox-env.ts";
 import { normalizeDelegateRoster } from "./lib/delegate-roster.ts";
 import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "./camelfs/environments.ts";
@@ -836,6 +837,12 @@ app.put("/v2/definitions/:slug", async (c) => {
     if (normalized === null) delete config.search;
     else config.search = normalized;
   }
+  // Validated here too: a delegated child applies its definition's lists as stored (combineWebTools).
+  if (config.webTools !== undefined) {
+    const normalized = normalizeWebTools(config.webTools);
+    if (normalized === null) delete config.webTools;
+    else config.webTools = normalized;
+  }
   if (config.compactOnIdle !== undefined) {
     const normalized = normalizeCompactOnIdleConfig(config.compactOnIdle);
     if (normalized === null || normalized === undefined) {
@@ -1422,6 +1429,9 @@ export async function upsertKeyedAgent(
   }
   if (input.network !== undefined) {
     input.network = normalizeNetworkPolicy(input.network);
+  }
+  if (input.webTools !== undefined) {
+    input.webTools = normalizeWebTools(input.webTools);
   }
   if (input.workspace !== undefined && input.workspace !== null) {
     input.workspace = normalizeWorkspaceAccess(input.workspace);

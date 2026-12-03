@@ -1,5 +1,5 @@
 /**
- * An agent's policy fields: `builtinTools`, `approvalRequired`, `network`, `workspace` and `sandbox` (its environment,
+ * An agent's policy fields: `builtinTools`, `approvalRequired`, `network`, `webTools`, `workspace` and `sandbox` (its environment,
  * and `sandbox.instanceType`, the VM's size, held apart as `instanceType`).
  *
  * An agent can be made from several layers of config: a definition, then a channel's config or an import's, then the
@@ -12,12 +12,14 @@ import { normalizeNetworkPolicy, sandboxNetworkKey, type NetworkPolicy } from ".
 import { normalizeSandboxEnvironment, type SandboxEnvironment } from "./sandbox-env.ts";
 import { assertSandboxPolicyConfirmed, requiredSandboxPolicyVersion, sandboxPolicyKeys } from "./sandbox-policy.ts";
 import { isVmSize, normalizeInstanceType, VM_SIZES, type VmSize } from "./vm-size.ts";
+import { normalizeWebTools, WEB_TOOLS_POLICY_VERSION, webToolsKey, type WebToolsPolicy } from "./web-tool-policy.ts";
 import { hasWorkspacePolicy, normalizeWorkspaceAccess, workspaceAccessKey, type WorkspaceAccess } from "./workspace-access.ts";
 
 export interface AgentPolicy {
   builtinTools?: string[] | null;
   approvalRequired?: string[];
   network?: NetworkPolicy | null;
+  webTools?: WebToolsPolicy | null;
   workspace?: WorkspaceAccess | null;
   sandbox?: SandboxEnvironment | null;
   /** `sandbox.instanceType`: null is the deployment's default (stored as none). Set whenever `sandbox` is. */
@@ -89,6 +91,7 @@ export function resolveAgentPolicy(env: InstanceTypeEnv, ...layers: Array<Partia
     if (layer.builtinTools !== undefined) out.builtinTools = normalizeBuiltinTools(layer.builtinTools);
     if (layer.approvalRequired !== undefined) out.approvalRequired = normalizeApprovalRequired(layer.approvalRequired);
     if (layer.network !== undefined) out.network = normalizeNetworkPolicy(layer.network);
+    if (layer.webTools !== undefined) out.webTools = normalizeWebTools(layer.webTools);
     if (layer.workspace !== undefined) out.workspace = layer.workspace === null ? null : normalizeWorkspaceAccess(layer.workspace);
     if (layer.sandbox !== undefined) {
       const { environment, instanceType } = splitSandboxInput(layer.sandbox);
@@ -104,6 +107,7 @@ export function resolveAgentPolicy(env: InstanceTypeEnv, ...layers: Array<Partia
 function wanted(policy: AgentPolicy) {
   return {
     network: policy.network || undefined,
+    webTools: policy.webTools || undefined,
     workspace: policy.workspace && hasWorkspacePolicy(policy.workspace) ? policy.workspace : undefined,
     sandbox: policy.sandbox || undefined,
     instanceType: policy.instanceType || undefined,
@@ -115,10 +119,11 @@ function wanted(policy: AgentPolicy) {
  * (`lib/sandbox-policy.ts`). Code from before policies has no `sandboxPolicySupport` and would store a weaker config.
  */
 export async function assertAgentPolicySupported(
-  stub: { sandboxPolicySupport(): Promise<{ version: number }> },
+  stub: { sandboxPolicySupport(): Promise<{ version: number }>; webToolsSupport?(): Promise<{ version: number }> },
   policy: AgentPolicy,
 ): Promise<void> {
   const want = wanted(policy);
+  if (want.webTools) await assertWebToolsSupported(stub);
   if (!want.network && !want.workspace && !want.sandbox && !want.instanceType) return;
   const support = await stub.sandboxPolicySupport().catch(() => null);
   if (support && support.version >= requiredSandboxPolicyVersion(want.workspace, want.sandbox, want.instanceType)) return;
@@ -130,12 +135,32 @@ export async function assertAgentPolicySupported(
   );
 }
 
+/**
+ * Throws `503 web_tools_unconfirmed` unless the agent's object applies per-tool web options (`lib/web-tool-policy.ts`).
+ * Code from before them has no `webToolsSupport` and would store the config without its domain lists.
+ */
+export async function assertWebToolsSupported(stub: { webToolsSupport?(): Promise<{ version: number }> }): Promise<void> {
+  const support = await Promise.resolve()
+    .then(() => stub.webToolsSupport!())
+    .catch(() => null);
+  if (support && support.version >= WEB_TOOLS_POLICY_VERSION) return;
+  throw new ApiError(
+    503,
+    "web_tools_unconfirmed",
+    "The agent's object runs code from before per-tool web options (a rollout is in progress), so its web_search and " +
+      "web_fetch domain lists cannot be applied; nothing was changed. Retry shortly",
+  );
+}
+
 /** After: throws `503 sandbox_policy_unconfirmed` unless the config the object stored has `policy`'s restrictions. */
 export function assertAgentPolicyStored(
   policy: AgentPolicy,
-  stored: { network?: NetworkPolicy | null; workspace?: WorkspaceAccess | null; sandbox?: SandboxEnvironment | null; instanceType?: VmSize | null },
+  stored: { network?: NetworkPolicy | null; webTools?: WebToolsPolicy | null; workspace?: WorkspaceAccess | null; sandbox?: SandboxEnvironment | null; instanceType?: VmSize | null },
 ): void {
   const want = wanted(policy);
+  if (want.webTools && webToolsKey(stored.webTools) !== webToolsKey(want.webTools)) {
+    throw new ApiError(503, "web_tools_unconfirmed", "The agent's object did not store the per-tool web options (a rollout is in progress); retry shortly");
+  }
   assertSandboxPolicyConfirmed(
     "the agent",
     sandboxPolicyKeys(want.network ?? null, want.workspace),

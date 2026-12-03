@@ -99,6 +99,7 @@ import { readRunOutcome, recordOutcomeEvaluation } from "./run-outcome.ts";
 import { closeRunAgentSegmentSql, deliverDueSettlements, enqueueSettlement, reconcileUnsettledRuns, readRunBilling, type OwedSettlement } from "./settlement-outbox.ts";
 import { callWebhookTool, createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
 import { urlHostAllowed } from "../lib/network-policy.ts";
+import { domainRefusal, urlNotAllowed, webToolsNote } from "../lib/web-tool-policy.ts";
 import { readySandboxEnvironment } from "../camelfs/environments.ts";
 import type { VmEnvironment } from "../camelfs/container-do.ts";
 import type { VmSize } from "../lib/vm-size.ts";
@@ -1520,7 +1521,7 @@ export class PiAgentEngine {
     tools.push(
       defineTool({
         name: "web_fetch",
-        description: "Fetch an HTTP/HTTPS URL and return its response text.",
+        description: ["Fetch an HTTP/HTTPS URL and return its response text.", webToolsNote(cfg.webTools?.fetch)].filter(Boolean).join(" "),
         parameters: obj(
           {
             url: str({ description: "HTTP or HTTPS URL to fetch" }),
@@ -1529,8 +1530,12 @@ export class PiAgentEngine {
           { open: true },
         ),
         execute: async (args, _api, context) => {
-          const network = this.host.getConfig().network;
-          const fetched = await executeWebFetch(args, { signal: context.abortSignal, ...(network ? { network } : {}) });
+          const { network, webTools } = this.host.getConfig();
+          const fetched = await executeWebFetch(args, {
+            signal: context.abortSignal,
+            ...(network ? { network } : {}),
+            ...(webTools?.fetch ? { webTools: webTools.fetch } : {}),
+          });
           return {
             output: [
               {
@@ -1546,8 +1551,10 @@ export class PiAgentEngine {
     tools.push(
       defineTool({
         name: "web_search",
-        description:
+        description: [
           "Search the web for current information. Returns up to `limit` results (title, url, a snippet or highlight, and the published date when known) and the provider that answered; read a page further with web_fetch.",
+          webToolsNote(cfg.webTools?.search),
+        ].filter(Boolean).join(" "),
         parameters: obj(
           {
             query: str({ description: "Search query" }),
@@ -1566,12 +1573,25 @@ export class PiAgentEngine {
               output: [{ type: "text", text: JSON.stringify({ query: (args as { query?: unknown }).query, results: [], note: "network.allowedHosts is empty: web_search returns no results" }) }],
             };
           }
+          // The tool's own lists (`webTools.search`): an allowlist with nothing in common fails every call, unbilled.
+          const rules = this.host.getConfig().webTools?.search;
+          if (rules?.allowedDomains?.length === 0) throw urlNotAllowed(domainRefusal(rules, "https://example.invalid/")!);
           const plan = resolveSearchPlan(this.host.env, this.host.getConfig().search);
           const tracker = this.toolTracker();
           const searched = await webSearch(this.host.env, args, plan, {
             signal: context.abortSignal,
             admitPlatform: price => this.admitPaidTool(price),
             credentials: this.searchCredentials(this.host.getConfig()),
+            ...(rules
+              ? {
+                  restrict: {
+                    ...(rules.allowedDomains ? { include: rules.allowedDomains } : {}),
+                    ...(rules.blockedDomains ? { exclude: rules.blockedDomains } : {}),
+                    ...(rules.allowedDomains || rules.blockedDomains ? { keep: (url: string) => domainRefusal(rules, url) === null } : {}),
+                    ...(rules.userLocation ? { location: rules.userLocation } : {}),
+                  },
+                }
+              : {}),
           });
           this.recordWebSearch(searched, api.callId, tracker);
           // Results on hosts outside the agent's allowed hosts are left out, as in Claude Managed Agents.
@@ -1588,6 +1608,7 @@ export class PiAgentEngine {
                   ...(outcome.billing === "tenant" ? { key: "account" } : {}),
                   ...(outcome.answeredBy ? { answeredBy: outcome.answeredBy } : {}),
                   ...(outcome.fallbackFrom ? { fallbackFrom: outcome.fallbackFrom } : {}),
+                  ...(outcome.userLocation ? { userLocation: outcome.userLocation } : {}),
                   results: outcome.results,
                 }),
               },
@@ -2072,7 +2093,8 @@ export class PiAgentEngine {
       this.registry.install(createToolSearchExtension());
     }
 
-    const customFp = JSON.stringify(cfg.tools ?? []);
+    // The web tools' descriptions name their domain lists: a change to those reinstalls the extension too.
+    const customFp = JSON.stringify([cfg.tools ?? [], cfg.webTools ?? null]);
     if (customFp !== this.installedCustomFingerprint || !snap.extension("camelrun-custom-and-web")) {
       this.registry.install(this.buildCustomAndWebExtension(cfg));
       this.installedCustomFingerprint = customFp;

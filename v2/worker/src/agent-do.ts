@@ -82,6 +82,7 @@ import { startAgentDeletion } from "./agent-deletion.ts";
 import { hasWorkspacePolicy, isRestricted, normalizeWorkspaceAccess, workspaceAccessKey } from "./lib/workspace-access.ts";
 import { assertEnvironmentNetwork } from "./lib/sandbox-env.ts";
 import { SANDBOX_POLICY_VERSION } from "./lib/sandbox-policy.ts";
+import { WEB_TOOLS_POLICY_VERSION } from "./lib/web-tool-policy.ts";
 import { reconcileMemoryMounts, type MemoryMountsState } from "./compat/anthropic/memory.ts";
 import { recordCriticalSignal } from "./critical-signal.ts";
 import { headerSealState, needsHeaderSealing, openConfigHeaders, sealConfigHeaders } from "./lib/tool-header-seal.ts";
@@ -3269,7 +3270,7 @@ export class AgentDO extends DurableObject<Env> {
   // ---- Native Durable Object RPC Methods ----
 
   async initAgent(
-    incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "workspace" | "sandbox" | "delegateRoster" | "instanceType">> & {
+    incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "instanceType">> & {
       /** `null` returns to the bare image. */
       sandbox?: AgentConfig["sandbox"] | null;
       /** `null` returns to the deployment's default instance type. */
@@ -3278,6 +3279,8 @@ export class AgentDO extends DurableObject<Env> {
       delegateRoster?: AgentConfig["delegateRoster"] | null;
       builtinTools?: string[] | null;
       network?: AgentConfig["network"] | null;
+      /** `null` clears the per-tool web options. */
+      webTools?: AgentConfig["webTools"] | null;
       browser?: AgentConfig["browser"] | null;
       search?: AgentConfig["search"] | null;
       /** `null` makes the workspace writable again. */
@@ -3346,6 +3349,9 @@ export class AgentDO extends DurableObject<Env> {
         : {}),
       ...((incoming.network !== undefined ? incoming.network : existing?.network)
         ? { network: (incoming.network !== undefined ? incoming.network : existing?.network)! }
+        : {}),
+      ...((incoming.webTools !== undefined ? incoming.webTools : existing?.webTools)
+        ? { webTools: (incoming.webTools !== undefined ? incoming.webTools : existing?.webTools)! }
         : {}),
       skills: incoming.skills !== undefined ? incoming.skills : (existing?.skills ?? []),
       queue: {
@@ -3887,6 +3893,7 @@ export class AgentDO extends DurableObject<Env> {
       approvalRequired: cfg.approvalRequired ?? [],
       ...(cfg.builtinTools ? { builtinTools: cfg.builtinTools } : {}),
       ...(cfg.network ? { network: cfg.network } : {}),
+      ...(cfg.webTools ? { webTools: cfg.webTools } : {}),
       skills: cfg.skills ?? [],
       queue: cfg.queue,
       repoId: cfg.repoId,
@@ -4995,6 +5002,11 @@ export class AgentDO extends DurableObject<Env> {
   /** The sandbox policies this code applies (`lib/sandbox-policy.ts`); code from before them has no such method. */
   async sandboxPolicySupport(): Promise<{ version: number }> {
     return { version: SANDBOX_POLICY_VERSION };
+  }
+
+  /** The per-tool web options this code applies (`lib/web-tool-policy.ts`); code from before them has no such method. */
+  async webToolsSupport(): Promise<{ version: number }> {
+    return { version: WEB_TOOLS_POLICY_VERSION };
   }
 
   /**

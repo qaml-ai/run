@@ -1056,13 +1056,8 @@ describe("Claude Managed Agents compatibility API (/anthropic/v1) with the offic
     assert.ok(["read", "write", "edit", "list_files", "grep_files", "web_fetch"].every((t) => nbState.builtinTools!.includes(t)));
     assert.deepEqual(await toolUses(nb.id, '[CALL:bash {"command":"id"}]'), []);
 
-    // Options camelRun cannot honour are refused, never accepted and ignored.
+    // Options camelRun cannot honour are refused, never accepted and ignored (the web tools' options: web-tool-options.test.ts).
     for (const configs of [
-      [{ name: "web_search", allowed_domains: ["example.com"] }],
-      [{ name: "web_search", blocked_domains: ["example.com"] }],
-      [{ name: "web_search", user_location: { type: "approximate", country: "US" } }],
-      [{ name: "web_fetch", allowed_domains: ["example.com"] }],
-      [{ name: "web_fetch", max_content_tokens: 1000 }],
       [{ name: "bash", permission_policy: { type: "auto" } }],
     ]) {
       await assert.rejects(

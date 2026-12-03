@@ -30,6 +30,7 @@ import { BLOCK_ALERT_INTERVAL_MS, computeFundingHeadroom, reportFundingBlocked, 
 import { isProductionRuntime } from "./lib/runtime-env.ts";
 import { foldAgentKey, prefixRangeEnd } from "./lib/agent-key-prefix.ts";
 import { AlarmJobs, type AlarmJob, type AlarmJobOutcome } from "./lib/alarm-jobs.ts";
+import { refreshVaultCredential, type VaultOAuthTokenRequest, type VaultOAuthTokenResult } from "./compat/vault-oauth.ts";
 import { BROWSER_TENANT_SESSION_LIMIT_DEFAULT } from "./browser.ts";
 import {
   compareSlug,
@@ -650,6 +651,8 @@ export class TenantDO extends DurableObject<Env> {
   private scanLoginSchemaReady = false;
   private lastKeyTouchAt = new Map<string, number>();
   private channelMutation: Promise<unknown> = Promise.resolve();
+  /** Vault OAuth refreshes running in this object, one per credential (`compat/vault-oauth.ts`). */
+  private readonly vaultOAuthInFlight = new Map<string, Promise<VaultOAuthTokenResult>>();
 
   private ensureSql(): void {
     if (this.schemaReady) return;
@@ -3731,6 +3734,57 @@ export class TenantDO extends DurableObject<Env> {
       now,
     );
     return { createdAt, updatedAt: now, written: true };
+  }
+
+  /**
+   * Replaces a vault credential document only when the stored credential still has `expectedUpdatedAt` (`compat/vaults.ts`
+   * and the OAuth refresh write through this, so neither overwrites the other's tokens). False when it changed or is gone.
+   */
+  async vaultCredentialCas(namespace: string, id: string, expectedUpdatedAt: number, credential: Record<string, unknown>, parent: string): Promise<boolean> {
+    this.requireProfile();
+    return this.vaultCredentialCasSync(namespace, id, expectedUpdatedAt, credential, parent);
+  }
+
+  private vaultCredentialCasSync(namespace: string, id: string, expectedUpdatedAt: number, credential: Record<string, unknown>, parent: string | null): boolean {
+    if (!/^(cma|oai)\.vault_credential$/.test(namespace)) throw new ApiError(400, "invalid_request", "vaultCredentialCas: not a vault credential namespace");
+    const row = this.ctx.storage.sql
+      .exec<{ doc_json: string; parent: string | null }>(`SELECT doc_json, parent FROM compat_docs WHERE namespace = ?1 AND id = ?2`, namespace, id)
+      .toArray()[0];
+    if (!row) return false;
+    const stored = (JSON.parse(row.doc_json) as { credential?: { updated_at?: unknown } }).credential;
+    if (!stored || stored.updated_at !== expectedUpdatedAt) return false;
+    this.compatPutSync(namespace, id, { credential }, parent ?? row.parent);
+    return true;
+  }
+
+  /** Vault OAuth refresh in this code (`compat/vault-oauth.ts`); code from before it has no such method. */
+  async vaultOAuthSupport(): Promise<{ version: number }> {
+    return { version: 1 };
+  }
+
+  /**
+   * A vault `mcp_oauth` credential's access token, refreshed first when `req` calls for it. Concurrent requests for one
+   * credential share one refresh, so a rotating refresh token is spent once.
+   */
+  async vaultOAuthToken(req: VaultOAuthTokenRequest): Promise<VaultOAuthTokenResult> {
+    const profile = this.requireProfile();
+    if (req.tenantId !== profile.id) throw new ApiError(403, "forbidden", "vaultOAuthToken: another account's credential");
+    const key = `${req.facade}:${req.credentialId}`;
+    const running = this.vaultOAuthInFlight.get(key);
+    if (running) return running;
+    const task = refreshVaultCredential(
+      {
+        env: this.env,
+        get: (ns, id) => {
+          const row = this.ctx.storage.sql.exec<{ doc_json: string }>(`SELECT doc_json FROM compat_docs WHERE namespace = ?1 AND id = ?2`, ns, id).toArray()[0];
+          return row ? (JSON.parse(row.doc_json) as Record<string, unknown>) : null;
+        },
+        cas: (ns, id, expected, credential) => this.vaultCredentialCasSync(ns, id, expected, credential, null),
+      },
+      req,
+    ).finally(() => this.vaultOAuthInFlight.delete(key));
+    this.vaultOAuthInFlight.set(key, task);
+    return task;
   }
 
   async compatGet(namespace: string, id: string): Promise<Record<string, unknown> | null> {

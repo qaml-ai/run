@@ -218,13 +218,8 @@ describe("Managed Agents vaults (/anthropic/v1/vaults) with the official Anthrop
     noSecret("raw read", await raw.text());
   });
 
-  it("refuses OAuth and environment-variable credentials, duplicates and URL changes with explicit errors", async () => {
-    await assert.rejects(
-      client.beta.vaults.credentials.create(vaultId, {
-        auth: { type: "mcp_oauth", mcp_server_url: "https://mcp.example.com/mcp", access_token: "oauth-SECRET" },
-      }),
-      (err: unknown) => err instanceof Anthropic.BadRequestError && /mcp_oauth/.test(err.message) && /OAuth refresh flow/.test(err.message) && !err.message.includes("oauth-SECRET"),
-    );
+  it("refuses environment-variable credentials, duplicates, type changes and URL changes with explicit errors", async () => {
+    // mcp_oauth credentials are supported (anthropic-compat-vault-oauth.test.ts).
     await assert.rejects(
       client.beta.vaults.credentials.create(vaultId, {
         auth: { type: "environment_variable", secret_name: "API_KEY", secret_value: "env-SECRET", networking: { type: "unrestricted" } },
@@ -243,7 +238,7 @@ describe("Managed Agents vaults (/anthropic/v1/vaults) with the official Anthrop
     );
     await assert.rejects(
       client.beta.vaults.credentials.update(credentialId, { vault_id: vaultId, auth: { type: "mcp_oauth", access_token: "x" } }),
-      (err: unknown) => err instanceof Anthropic.BadRequestError && /OAuth refresh flow/.test(err.message),
+      (err: unknown) => err instanceof Anthropic.BadRequestError && /must match the credential's type \('static_bearer'\)/.test(err.message),
     );
     await assert.rejects(
       client.beta.vaults.credentials.update(credentialId, { vault_id: vaultId, auth: { type: "static_bearer", mcp_server_url: "https://x.example.com/mcp" } as never }),
@@ -251,7 +246,7 @@ describe("Managed Agents vaults (/anthropic/v1/vaults) with the official Anthrop
     );
     await assert.rejects(
       client.beta.vaults.credentials.mcpOAuthValidate(credentialId, { vault_id: vaultId }),
-      (err: unknown) => err instanceof Anthropic.BadRequestError,
+      (err: unknown) => err instanceof Anthropic.BadRequestError && /not an mcp_oauth credential/.test(err.message),
     );
   });
 

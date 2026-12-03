@@ -32,7 +32,7 @@ import type { DirectHandlers } from "../anthropic/routes.ts";
 import { errorResponse, invalid, notFound, OpenAICompatError, typeForStatus, unsupported } from "./errors.ts";
 import { deleteFile, fileContent, loadFile, MAX_FILE_BYTES, NS_FILE, parseExpiresAfter, parseFilename, parsePurpose, putFile, readFileBytes, tooLarge, USABLE_PURPOSES, type OpenAIFileDoc } from "./files.ts";
 import { importFromOpenAI } from "./importer.ts";
-import { combineSessionVaults, environmentVaultIds, registerVaultRoutes, sessionVaultIds, vaultBindingChanged, withVaultSecrets, type SessionVaults } from "./vaults.ts";
+import { combineSessionVaults, environmentVaultIds, registerVaultRoutes, sessionVaultIds, vaultBindingChanged, withVaultOAuthRefs, withVaultSecrets, type SessionVaults } from "./vaults.ts";
 import {
   applyConfig,
   buildTrace,
@@ -687,7 +687,7 @@ async function settleCosts(ctx: Ctx, doc: SessionDoc, state: StreamState): Promi
 
 async function pushSessionAgent(ctx: Ctx, doc: SessionDoc, created: boolean, strictVaults = true): Promise<{ id: string }> {
   const secrets = await withVaultSecrets(ctx, doc, await openSecrets(ctx, doc.sealed), strictVaults);
-  const body = camelAgentBody(doc.config, secrets, doc.environment as EnvironmentResource);
+  const body = withVaultOAuthRefs(camelAgentBody(doc.config, secrets, doc.environment as EnvironmentResource), doc.vaults);
   const res = await v2<{ id: string; created: boolean }>(ctx, "PUT", `/v2/agents/${encodeURIComponent(doc.camel.key)}`, body);
   if (created && !res.created) {
     throw new OpenAICompatError(409, "conflict_error", `Session '${doc.id}' already exists.`, "session_exists");
@@ -1763,7 +1763,7 @@ async function createSessionFast(c: C, internal: InternalFetch, direct: DirectHa
   doc.camel.agentId = camelAgentId;
   const format = doc.config.text.format;
   const upsert = {
-    ...camelAgentBody(doc.config, secrets, doc.environment as EnvironmentResource),
+    ...withVaultOAuthRefs(camelAgentBody(doc.config, secrets, doc.environment as EnvironmentResource), doc.vaults),
     ...(prompt !== null && !deferFirstTurn
       ? {
           prompt,

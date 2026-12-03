@@ -263,9 +263,10 @@ refused until they are removed.
 
 The report's `tools` lists, per agent version, what is honoured (enabled toolset tools, `always_ask`, custom tools)
 and what differs: under an MCP toolset whose default is `always_ask` with per-tool exceptions, only the tools listed
-as `always_ask` ask. Each toolset tool's `enabled` flag is honoured exactly. A tool with a restriction camelRun cannot
-enforce (`allowed_domains`, `blocked_domains`, `user_location`, `max_content_tokens`) is imported disabled, and
-`permission_policy: auto` is imported as `always_ask`; both are listed as `dropped` changes.
+as `always_ask` ask. Each toolset tool's `enabled` flag is honoured exactly. The web tools' `allowed_domains`,
+`blocked_domains`, `user_location` and `max_content_tokens` are imported and enforced; a web tool whose options do not
+validate is imported disabled, and `permission_policy: auto` is imported as `always_ask`; both are listed as `dropped`
+changes.
 
 ## Gaps
 
@@ -285,8 +286,8 @@ enforce (`allowed_domains`, `blocked_domains`, `user_location`, `max_content_tok
 - **Previews.** `agent.message` previews stream the answer's text; `agent.thinking` sends Anthropic's thinking marker
   (`event_start`, then a buffered `agent.thinking` with no content). Sessions created before December 2026 get
   message previews only for text that arrives as a message is persisted.
-- **Some per-tool options are refused**: `allowed_domains`, `blocked_domains`, `user_location` and
-  `max_content_tokens` on the web tools, and `permission_policy: auto`. Each tool's `enabled` flag is honoured
+- **`permission_policy: auto` is refused**, and the web tools' `user_location` localizes by country only (exa, brave
+  and parallel; each search result names the fields not used). Each tool's `enabled` flag is honoured
   exactly: a disabled tool does not exist for the model. As on Anthropic, disabling `write` and `edit` does not make
   the workspace read-only while `bash` is enabled. Asking for write or edit also asks before camelRun's other
   file-writing tools.

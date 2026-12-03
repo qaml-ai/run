@@ -16,6 +16,7 @@ import type { SignupGuardDO } from "./signup-guard-do.ts";
 import type { BrowserConfig } from "./browser.ts";
 import type { SearchConfig } from "./pi/web-search.ts";
 import type { NetworkPolicy } from "./lib/network-policy.ts";
+import type { WebToolsPolicy } from "./lib/web-tool-policy.ts";
 
 export type RpcStub<T extends DurableObject<Env>> = DurableObjectStub<undefined> & {
   [K in Exclude<keyof T, keyof DurableObject<Env>>]: T[K];
@@ -277,6 +278,12 @@ export interface McpServerSpec {
   /** Remote tool names never registered (applied after `allowTools`); every other tool the server reports is. */
   denyTools?: string[];
   deferred?: boolean;
+  /**
+   * Set by the compatibility facades on a server whose `Authorization` is a vault `mcp_oauth` credential's access token
+   * (`compat/vault-oauth.ts`): on a 401 the agent's MCP client asks the account's object for a refreshed token (only
+   * for this credential, only for this server's URL) and retries once.
+   */
+  vaultOAuth?: { facade: "cma" | "oai"; credentialId: string };
 }
 
 export interface ToolIdentity {
@@ -402,6 +409,8 @@ export interface AgentConfig {
   builtinTools?: string[];
   /** Egress limits for the sandbox, web_fetch and web_search (`lib/network-policy.ts`). Absent: unrestricted. */
   network?: NetworkPolicy;
+  /** Per-tool web options: domain lists for web_search and web_fetch, a search location, a fetch cap (`lib/web-tool-policy.ts`). */
+  webTools?: WebToolsPolicy;
   /** Tool names (builtin, custom, or MCP `server__tool`; a trailing `*` matches a prefix) that wait for approval. */
   approvalRequired?: string[];
   skills?: string[];
@@ -460,6 +469,8 @@ export interface AgentUpsertInput {
   builtinTools?: string[] | null;
   /** See `AgentConfig.network`; `null` clears it (unrestricted). */
   network?: NetworkPolicy | null;
+  /** See `AgentConfig.webTools`; `null` clears it. */
+  webTools?: WebToolsPolicy | null;
   approvalRequired?: string[];
   skills?: string[];
   queue?: Partial<QueueModeConfig>;

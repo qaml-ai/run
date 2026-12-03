@@ -332,6 +332,18 @@ in agent runs, `POST /v2/runs` and `POST /v2/decisions` alike; on the tenant's k
     refuses to boot a limited VM (`501 network_policy_unsupported`). With the `browser` builtin it is refused
     (`400`): a browser's pages load from any host, so its egress cannot be limited yet. `null` clears it
     (unrestricted).
+  - `webTools: { search?: { allowedDomains?, blockedDomains?, userLocation? }, fetch?: { allowedDomains?,
+    blockedDomains?, maxContentTokens? } } | null` narrows `web_search` and `web_fetch` further, on top of `network`.
+    A domain covers itself and every subdomain, case-insensitively (`example.com` covers `docs.example.com`; no
+    wildcards, schemes, ports or IPs; up to 256 per list); a `search` entry may carry a path (`example.com/blog`
+    covers `/blog` and below). `allowedDomains: []` permits no domain. `web_fetch` checks every redirect hop and
+    refuses with `url_not_allowed` before any request; `web_search` leaves out results the lists exclude (exa and
+    parallel also get the lists natively; other providers are asked for 10 results, then filtered).
+    `userLocation: { city?, region?, country?, timezone? }` (country a two-letter uppercase code, timezone an IANA
+    name): only `country` is sent, and only to exa, brave and parallel; the tool result's `userLocation` lists the
+    fields the provider did not use. `maxContentTokens` caps each fetch at 4 characters a token. A delegated child
+    applies its definition's lists bound by its parent's (allowlists intersect, blocklists add up). An agent's
+    object on code from before these options is refused (`503 web_tools_unconfirmed`). `null` clears it.
   - `approvalRequired: string[]` (up to 256) names tools that wait for an approval input before they run: builtins
     (`web_fetch`, `bash`, `write`), custom tools, or MCP tools as `server__tool`. A trailing `*` matches a prefix
     (`docs__*` is a whole MCP server); `!name` exempts one exact tool from a `*` entry (`["docs__*", "!docs__search"]`

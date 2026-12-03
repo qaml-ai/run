@@ -39,6 +39,8 @@ import { assertSafeWebhookUrl } from "../../lib/webhook-url.ts";
 import { isSealedHeaderValue } from "../../lib/tool-header-seal.ts";
 import { assertSandboxPolicyConfirmed, sandboxPolicyKeys } from "../../lib/sandbox-policy.ts";
 import { deniedWritePath, type WorkspaceAccess } from "../../lib/workspace-access.ts";
+import { parseDomainEntry } from "../../lib/web-tool-policy.ts";
+import { assertWebToolsSupported } from "../../lib/agent-policy.ts";
 import { CamelFsClient, useCloudflareCamelfsBackend } from "../../camelfs.ts";
 import { DEFAULT_MODEL_ID, hasKnownModelPrice, modelImageInput, warmOpenRouterPrice } from "../../pi/models.ts";
 import { getTenantStub } from "../../tenant-do.ts";
@@ -78,6 +80,7 @@ import {
   sessionAgentSnapshot,
   sumUsage,
   toolResultAnswer,
+  TOOLSET_TYPE,
   type HistoryMessage,
   type ToolRevision,
   appendToolRevision,
@@ -285,6 +288,8 @@ async function updateSessionAgent(cma: Cma, doc: SessionDoc, raw: unknown): Prom
       }
     }
   }
+  // A limited session's web tools stay within its allowed hosts (the copies run the same tools).
+  if (before.network) assertWebDomainsWithinHosts(next, before.network.allowedHosts);
   const cfg = camelConfigFor(next, { model: { anthropicDirect: true } });
   if (doc.roster?.length) {
     // The coordinator keeps its delegate tools (`camelConfigFor` maps only the toolsets).
@@ -311,6 +316,7 @@ async function updateSessionAgent(cma: Cma, doc: SessionDoc, raw: unknown): Prom
     approvalRequired: cfg.approvalRequired,
     tools: cfg.tools,
     mcpServers,
+    webTools: cfg.webTools ?? null,
     ...(before.network ? { network: before.network } : {}),
     ...(before.workspace ? { workspace: before.workspace } : {}),
   });
@@ -939,7 +945,32 @@ function sessionNetwork(environment: Json, agent: Json, opts?: { imported?: bool
       }
     }
   }
+  if (!opts?.imported) assertWebDomainsWithinHosts(agent, allowedHosts);
   return normalizeNetworkPolicy({ allowedHosts, packageManagers: Boolean(networking.allow_package_managers) });
+}
+
+/**
+ * Under `limited` networking the environment's `allowed_hosts` also limits web_search and web_fetch, so an enabled web
+ * tool's `allowed_domains` entry must be within them, as Managed Agents checks on session create and update: an entry's
+ * host must match an `allowed_hosts` entry (exact, or `*.` for subdomains). `docs.example.com` is within
+ * `["docs.example.com"]` or `["*.example.com"]`, not `["example.com"]`.
+ */
+function assertWebDomainsWithinHosts(agent: Json, allowedHosts: string[]): void {
+  for (const t of (agent.tools as Json[]) ?? []) {
+    if (t.type !== TOOLSET_TYPE) continue;
+    for (const c of (t.configs as Json[]) ?? []) {
+      if (!c.enabled || (c.name !== "web_search" && c.name !== "web_fetch") || !Array.isArray(c.allowed_domains)) continue;
+      for (const d of c.allowed_domains as string[]) {
+        const host = parseDomainEntry(d).host;
+        if (!hostMatches(host, allowedHosts)) {
+          throw invalid(
+            `${String(c.name)}.allowed_domains: '${d}' is not within the environment's networking.allowed_hosts; ` +
+              "add the host to allowed_hosts or remove the entry from allowed_domains",
+          );
+        }
+      }
+    }
+  }
 }
 
 function emptyPackages(): Json & Record<"apt" | "cargo" | "gem" | "go" | "npm" | "pip", string[]> {
@@ -2551,6 +2582,8 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     const workspace = memory.memoryWorkspace(policy.workspace, mounts);
     assertResourcesWritable(workspace, resourceInputs);
     const sandbox = policy.sandbox;
+    // Every thread's web tools are bound by the environment's allowed hosts, the rostered agents' included.
+    if (network) for (const r of rostered) assertWebDomainsWithinHosts(r, network.allowedHosts);
     // Each skill reference becomes a camelRun skill slug now: a pinned version's own slug, `latest` the newest one.
     const skillSlugs = await resolveSkillRefs(skillRefDeps(cma), snapshot.skills);
     const route = await modelRoute(cma, authorized);
@@ -2565,6 +2598,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       ...(sandbox ? { sandbox } : {}),
     };
     let roster: SessionRosterEntry[] | undefined;
+    let rosterWebTools = false;
     if (delegates(snapshot.multiagent as Json | null)) {
       if (sandbox) {
         throw notSupported(
@@ -2578,6 +2612,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
         const source = e.kind === "agent" ? rostered.find((r) => r.id === e.agent.id && r.version === e.agent.version)! : snapshot;
         const skills = e.kind === "agent" ? await resolveSkillRefs(skillRefDeps(cma), source.skills) : skillSlugs;
         const { queue: _queue, ...def } = camelConfigFor({ ...source, multiagent: null }, { model: route, skills });
+        if (def.webTools) rosterWebTools = true;
         if (vaultIds.length > 0 && def.mcpServers?.length) {
           const applied = await withVaultCredentials(cma, vaultIds, def.mcpServers);
           def.mcpServers = applied.servers;
@@ -2625,6 +2660,9 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     // `PUT /v2/agents/:key` without its HTTP pass: the same validation and authorization, with the session document
     // written in the transaction that indexes the agent, then the agent's own object configured.
     const camelAgentId = spare ?? freshAgentId;
+    // The coordinator's object combines a rostered agent's web tool lists with its own when it starts that thread
+    // (combineWebTools): code from before them would start it unrestricted, so it must apply them (deferred updates).
+    if (rosterWebTools && !config.webTools) await assertWebToolsSupported(getAgentStub(cma.env, camelAgentId));
     let created: { id: string };
     try {
       created = (await cma.direct.upsertKeyedAgent(

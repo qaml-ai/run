@@ -30,7 +30,7 @@ with a function tool through the Python SDK. Code: `v2/worker/src/compat/openai/
 | Item | Built from the camelRun agent's history. Ids are `item_<turn>_<n>`, where n is the item's position in its turn |
 | `function` tool | A custom tool with `client: true`. The call parks on a pending input until `agent.session.input.tool_result` arrives (see below) |
 | `mcp` tool (http) | An `mcpServers` entry. `authorization` becomes `Authorization: Bearer …` |
-| `web_search` | The `web_search` and `web_fetch` builtins |
+| `web_search` | The `web_search` and `web_fetch` builtins. `allowed_domains` (up to 100; a `http://`/`https://` prefix and a trailing `/` are removed; each domain covers its subdomains, as OpenAI's web search filters do; paths, ports, wildcards and IPs are a 400; `[]` or `null` is unrestricted) limit the search results and every page `web_fetch` opens, redirect hops included (`url_not_allowed`). `location` localizes the search by `country` on the exa, brave and parallel providers; `city`, `region` and `timezone` are not used by any camelRun provider, and each search result's `userLocation` names the fields that were not. `context_size` and `mode: cached` are stored and not applied |
 | `tool_search` | The `tool_search` builtin |
 | `programmatic_tool_calling` | The `codemode` builtin |
 | `multi_agent.enabled` | The `delegate` builtin. Its children are the session's subagents (see Subagents and traces) |
@@ -88,14 +88,14 @@ is therefore never `Unknown pending tool call`. A result for a call that is not 
 | `/agents/environments/templates`, `/agents/environments/{id}/files` | Not supported | 400 |
 | `/agents/automations` (CRUD, pause, resume), `…/invocations` | Partial | `existing_session` and `new_session` targets (see Automations). A manual invocation delivers now |
 | `POST/GET /files`, `GET/DELETE /files/{id}`, `GET /files/{id}/content` | Supported | Purposes `user_data`, `vision`, `assistants`; up to 20 MiB per file; `expires_after`; a `user_data` file's content is a 400, as at OpenAI. See Files API |
-| `POST/GET /vaults`, `GET/POST/DELETE /vaults/{id}`, `…/credentials[/{id}]` | Partial | `static_bearer` credentials only; `mcp_oauth` and `environment_variable` are 400 (see Vaults) |
+| `POST/GET /vaults`, `GET/POST/DELETE /vaults/{id}`, `…/credentials[/{id}]` | Partial | `static_bearer` and `mcp_oauth` credentials (refreshed by camelRun); `environment_variable` is 400 (see Vaults) |
 | `/assistants` | Gone | 410, as at OpenAI since 2026-08-26 |
 | `POST /_camelrun/import` | camelRun only | Copies files, agents, sessions (with history), artifacts and automations from OpenAI. See below |
 
 ### Rejected with a 400 (code `unsupported_parameter`)
 
-- **Tools:** `computer_use`, the `automations` tool, stdio MCP servers, MCP
-  `connection_origin: environment`, and `web_search.allowed_domains`.
+- **Tools:** `computer_use`, the `automations` tool, stdio MCP servers, and MCP
+  `connection_origin: environment`.
 - **Environment fields:** `self_hosted`, `plugins`, `skills`, `capability_directories`, `desktop` and
   `environment_template_id`. `files` on a stored environment (`POST /agents/environments`) and `files` alongside
   `environment_id`. `packages.system` outside Debian's name grammar (see Environments below).
@@ -463,21 +463,41 @@ when the limit is lowered is not stopped by that, so a session can end one turn'
 ## Vaults
 
 `client.beta.agents.vaults` and `vaults.credentials` (create, retrieve, update, list, delete) work for `static_bearer`
-credentials: a token bound to one HTTPS `mcp_server_url`. A session's `vault_ids` sends each credential to the MCP
-tool it binds as `Authorization: Bearer <token>`. Code: `worker/src/compat/vaults.ts` (shared with the Claude facade)
-and `worker/src/compat/openai/vaults.ts`.
+credentials (a token bound to one HTTPS `mcp_server_url`) and `mcp_oauth` credentials (an OAuth access token camelRun
+refreshes, below). A session's `vault_ids` sends each credential to the MCP tool it binds as
+`Authorization: Bearer <token>`. Code: `worker/src/compat/vaults.ts` (shared with the Claude facade),
+`worker/src/compat/vault-oauth.ts` (the refresh) and `worker/src/compat/openai/vaults.ts`.
 
 - **Binding, as OpenAI documents it.** An MCP tool's `credential_id` names an attached credential, which must be bound
   to the tool's `server_url` (else `400`). Without one, the tool uses the attached credential whose URL matches, when
   exactly one does; several are a `400` asking for `credential_id`. URLs match after lowercasing scheme and host and
   dropping a default port and trailing slashes. The vault credential replaces a `transport.authorization` the tool
   also carries.
-- **Refused (400 `unsupported_parameter`, `param: "auth.type"`).** `mcp_oauth` (camelRun does not run the OAuth
-  refresh flow for vault credentials: store the current access token as `static_bearer` and rotate it) and
-  `environment_variable` (camelRun's sandbox has no egress proxy that substitutes a secret, and putting it in the
-  sandbox would expose it to the code the agent runs).
-- **Write-only secrets.** Reads show `auth: { type, mcp_server_url }`. An update rotates `auth.token` and replaces
-  `metadata`; the URL and type are fixed.
+- **Refused (400 `unsupported_parameter`, `param: "auth.type"`).** `environment_variable` (camelRun's sandbox has no
+  egress proxy that substitutes a secret, and putting it in the sandbox would expose it to the code the agent runs).
+- **Write-only secrets.** Reads show `auth: { type, mcp_server_url }`; an `mcp_oauth` read adds `expires_at` and
+  `refresh` (`client_id`, `resource`, `scope`, `token_endpoint`, `token_endpoint_auth: { type }`), never the access
+  token, refresh token or client secret. An update rotates `auth.token` and replaces `metadata`; the URL and type are
+  fixed.
+- **`mcp_oauth`, as OpenAI documents it.** Create: `access_token`, `expires_at` (RFC 3339, if known), `refresh`
+  (`client_id`, `refresh_token`, `token_endpoint`, `token_endpoint_auth` `none`, `client_secret_basic` or
+  `client_secret_post`, `scope`, `resource`). Update (rotate): a new `access_token` without `expires_at` clears the
+  stored expiry, and `expires_at: null` clears it too; `refresh.refresh_token` (null keeps it), `refresh.scope` (omitted
+  keeps it, null stops sending one), `refresh.token_endpoint_auth.client_secret` for the credential's own method (another
+  method is a 400). `token_endpoint`, `client_id` and `resource` are fixed. The token endpoint passes the SSRF guard
+  (https, public host; a private one is a 400 on `auth.refresh.token_endpoint`).
+- **OAuth refresh (camelRun's choices; OpenAI does not document when it refreshes).** Before a turn when the access
+  token expires within 5 minutes, and when the MCP server answers 401 (the request is retried once with the new
+  token). The exchange is RFC 6749's refresh grant with the credential's client authentication; a returned
+  `refresh_token` replaces the stored one; `expires_in` sets `expires_at`. Refreshes of one credential run one at a
+  time in the account's TenantDO and concurrent requests share the result, so a rotating refresh token is spent once.
+  No redirect is followed, 10 s deadline, 64 KB response. A refused refresh (4xx, no `access_token`) fails the MCP call
+  with `mcp_oauth_reauth_required` (the `mcp_call` item's `error`) and marks the credential: no further exchange until
+  its access token, refresh token or client secret is updated. The mark is not on the credential read (the SDK's shape
+  has no field for it). A transient failure (5xx, 429, network) is `mcp_oauth_refresh_failed` and is retried by the
+  next call. While the account's object runs code from before this feature (deferred updates, up to 24 hours), an
+  `mcp_oauth` create or update is a `503` and nothing is stored. The details are shared with the Claude facade
+  (`anthropic-managed-agents.md`, OAuth refresh).
 - **Limits.** `mcp_server_url` is unique among a vault's credentials (`409`); 20 credentials per vault; 20 vaults per
   session (camelRun's limit). An unknown vault in `vault_ids` is a `404` and nothing is created. Deleting a vault
   deletes its credentials. `status` and `metadata[key]` list filters work; there is no archive in this API, so every
@@ -631,7 +651,7 @@ Dropped tools and environment settings are listed in `warnings`, and so is each 
   produced; the stream has no `agent.session.subagent.active` or `agent.session.subagent.closed` (a camelRun child is
   never closed); traces use GenAI span conventions, not OpenAI's.
 - **Not implemented:** files on stored environments, skills, plugins,
-  `mcp_oauth` and `environment_variable` vault credentials; environment templates; network denylists;
+  `environment_variable` vault credentials; environment templates; network denylists;
   `review: auto_review`; self-hosted environments; the Responses API (`/openai/v1/responses`).
 - **Automations on an existing session armed before 2026-12-02** were camelRun schedules on the session's agent,
   which skipped the session's spend limit and were not listed as invocations. A TenantDO that loads code from
