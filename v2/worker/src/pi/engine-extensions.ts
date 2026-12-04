@@ -1,0 +1,1005 @@
+// PiAgentEngine tools and extensions: execution env, skills, custom/web/codemode/MCP extensions, enabled tools.
+// Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
+import type { Engine } from "./engine-context.ts";
+import { requestsDefaultModel } from "../starter-credit.ts";
+import { abuseMeteredBucket } from "../abuse-storage.ts";
+import { createChannelToolExtension } from "../channels/agent-tool.ts";
+import { requireProductionBinding } from "../lib/runtime-env.ts";
+import { Buffer } from "node:buffer";
+import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
+import { defineExtension, defineTool, section, type Extension, type TaskId, type ToolExecutionApi, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
+import type { CodemodeGlobal } from "@earendil-works/pi-durable/codemode";
+import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
+import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
+import { num, obj, opt, str } from "@earendil-works/pi-schema";
+import { createCodemodeAttachmentsExtension, sqlAttachmentStore } from "./codemode-attachments.ts";
+import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
+import { randomId } from "../crypto.ts";
+import { imageHeader } from "../lib/image-header.ts";
+import { getSkillStore, type SkillRecord } from "../skills.ts";
+import { getTenantStub } from "../tenant-do.ts";
+import { ApiError, type AgentConfig } from "../types.ts";
+import { sendsInstructionsVerbatim, systemPromptExtension } from "./agent-change.ts";
+import { createCamelFsExecutionEnv, createCloudflareImageProcessor } from "./camelfs-env.ts";
+import { createCamelRunCodemodeExtension } from "./codemode-extension.ts";
+import { createCamelRunOutputGraderExtension, normalizeOutputSchemaRetries } from "./output-grader.ts";
+import { createCamelRunOutcomeGraderExtension, type OutcomeEvaluation } from "./outcome-grader.ts";
+import { readRunOutcome, recordOutcomeEvaluation } from "./run-outcome.ts";
+import { callWebhookTool, createCodemodeFsGlobals, executeWebFetch, executeWebhookTool } from "./tool-guards.ts";
+import { allowsNoHost, urlHostAllowed } from "../lib/network-policy.ts";
+import { domainRefusal, urlNotAllowed, webToolsNote } from "../lib/web-tool-policy.ts";
+import { readySandboxEnvironment } from "../camelfs/environments.ts";
+import type { VmEnvironment } from "../camelfs/container-do.ts";
+import { executeAsyncWebhookTool, executeClientTool, executeWebSocketTool, type ClientToolInputs, type ParkMarker } from "./custom-tool-parks.ts";
+import { signToolCallbackToken, toolCallbackUrl } from "../tool-identity.ts";
+import { filterEnabledToolEntries } from "./workflow-guards.ts";
+import { resolveSearchPlan, webSearch } from "./web-search.ts";
+import { createCamelRunBillingExtension, createCamelRunBrowserExtension, createCamelRunCodingExtension, createCamelRunDelegateExtension, createCamelRunHumanExtension, createCamelRunImageStorageExtension, createCamelRunMcpExtension, createCamelRunRepoExtension, createCamelRunSkillsExtension, buildBillingUsageEvent, HumanInputSignal } from "./extensions.ts";
+import { compactionHistoryHint } from "./history-core.ts";
+import { createCamelRunHistoryExtension } from "./history-extension.ts";
+import { docsFromEntries } from "./history-index.ts";
+import { MEMORY_FILE_PROMPT_LINE } from "./dream-core.ts";
+import { concreteModelId, createProviderRequestExtension, type BlockedImagesStore } from "./models.ts";
+import { scrubProviderError } from "./provider-errors.ts";
+import { approvalListMatches } from "../lib/approval.ts";
+import { BG } from "./engine-shared.ts";
+
+/** How long a bash command waits for its environment's build (packages install once, then every VM boots ready). */
+export const ENVIRONMENT_COMMAND_WAIT_MS = 10 * 60_000;
+
+export function formatCustomToolOutput(result: unknown): ToolExecutionResult {
+  if (
+    result &&
+    typeof result === "object" &&
+    "content" in result &&
+    Array.isArray((result as { content: unknown }).content)
+  ) {
+    const rawBlocks = (result as { content: Array<Record<string, unknown>> }).content.filter(
+      (b): b is Record<string, unknown> => Boolean(b && typeof b === "object"),
+    );
+    const blocks: Array<TextContent | ImageContent> = [];
+    const imageDims: string[] = [];
+    for (const b of rawBlocks) {
+      if (b.type === "image" && typeof b.data === "string" && typeof b.mimeType === "string") {
+        const hdr = imageHeader(Buffer.from(b.data, "base64"));
+        if (hdr) imageDims.push(`[image ${hdr.width}×${hdr.height}]`);
+        blocks.push({ type: "image", mimeType: b.mimeType, data: b.data });
+      } else {
+        blocks.push({
+          type: "text",
+          text: typeof b.text === "string" ? b.text : JSON.stringify(b),
+        });
+      }
+    }
+    if (imageDims.length > 0) {
+      const firstTextIdx = blocks.findIndex((b) => b.type === "text");
+      if (firstTextIdx >= 0) {
+        const prev = blocks[firstTextIdx] as TextContent;
+        blocks[firstTextIdx] = { type: "text", text: `${prev.text}\n${imageDims.join("\n")}` };
+      } else {
+        blocks.unshift({ type: "text", text: imageDims.join("\n") });
+      }
+    }
+    return { output: blocks };
+  }
+  const text = typeof result === "string" ? result : JSON.stringify(result ?? null);
+  return {
+    output: [{ type: "text", text }],
+    structuredOutput: JSON.parse(JSON.stringify(result ?? null)),
+  };
+}
+
+export function getBlockedImagesStore(t: Engine): BlockedImagesStore {
+  const load = (): Set<string> => {
+    if (t.blockedImagesCache) return t.blockedImagesCache;
+    const set = new Set<string>();
+    try {
+      const row = t.host.ctx.storage.sql
+        .exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = 'blocked_image_ids' LIMIT 1`)
+        .toArray()[0];
+      if (row?.v) {
+        const parsed = JSON.parse(row.v) as unknown;
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (typeof item === "string" && item) set.add(item);
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed/missing kv entry and start fresh.
+    }
+    t.blockedImagesCache = set;
+    return set;
+  };
+  return {
+    isBlocked: (imageId: string) => load().has(imageId),
+    block: (imageIds: readonly string[]) => {
+      const set = load();
+      let added = false;
+      for (const id of imageIds) {
+        if (id && !set.has(id)) {
+          set.add(id);
+          added = true;
+        }
+      }
+      if (!added) return;
+      const list = [...set].slice(-200);
+      t.blockedImagesCache = new Set(list);
+      try {
+        t.host.ctx.storage.sql.exec(
+          `INSERT OR REPLACE INTO runtime_kv (k, v) VALUES ('blocked_image_ids', ?1)`,
+          JSON.stringify(list),
+        );
+      } catch {
+        // Best-effort persistence; in-memory quarantine still prevents immediate loops.
+      }
+    },
+  };
+}
+
+export async function getResolvedSkills(t: Engine): Promise<SkillRecord[]> {
+  const cfg = t.host.getConfig();
+  const selectors = cfg.skills ?? [];
+  if (selectors.length === 0) return [];
+  const key = `${cfg.tenantId}:${selectors.join(",")}`;
+  const now = Date.now();
+  if (t.resolvedSkillsCache && t.resolvedSkillsCache.key === key && t.resolvedSkillsCache.expiresAt > now) {
+    return t.resolvedSkillsCache.skills;
+  }
+  const skills = await getSkillStore(t.host.env).resolveSkills(cfg.tenantId, selectors);
+  t.resolvedSkillsCache = { key, skills, expiresAt: now + 30_000 };
+  return skills;
+}
+
+export function updateRepoCommit(t: Engine, tenantId: string, repoId: string, commit: string): Promise<void> {
+  if (commit && t.activeTracker && !t.activeTracker.settled) {
+    t.activeTracker.lastRepoCommit = commit;
+  }
+  return getTenantStub(t.host.env, tenantId)
+    .updateRepoCommit(repoId, commit)
+    .then(() => undefined)
+    .catch(() => undefined);
+}
+
+export function buildExecutionEnv(t: Engine, opts?: {
+    standaloneByok?: boolean;
+    standaloneModel?: string;
+    onStandaloneSettlement?: (promise: Promise<void>) => void;
+    onBillableMs?: (billableMs: number) => void;
+  }) {
+  const cfg = t.host.getConfig();
+  const sql = t.host.ctx.storage.sql;
+  return createCamelFsExecutionEnv({
+    env: t.host.env,
+    tenantId: cfg.tenantId,
+    agentId: cfg.id,
+    tmpEntries: t.tmpEntries,
+    ensureRepo: () => t.host.ensureAgentRepository(),
+    getNetwork: () => t.host.getConfig().network,
+    getEgressSecrets: () => t.host.getConfig().egressSecrets,
+    // Read per call: a config change takes effect at the next command (the VM is replaced, never reused).
+    getWorkspaceAccess: () => t.host.getConfig().workspace,
+    resolveEnvironment: () => t.resolveSandboxEnvironment(ENVIRONMENT_COMMAND_WAIT_MS),
+    getInstanceType: () => t.host.getConfig().instanceType,
+    getResolvedSkills: () => t.getResolvedSkills(),
+    onFilesChanged: (files) => t.recordFilesChanged(files),
+    onRepoCommit: (repoId, commit) => t.updateRepoCommit(cfg.tenantId, repoId, commit),
+    getVmSession: (branch, policyKey) => {
+      const row = sql
+        .exec<{ vm_id: string; lease_expires_at: number }>(
+          `SELECT vm_id, lease_expires_at FROM vm_session WHERE branch = ?1 AND policy_key = ?2 LIMIT 1`,
+          branch,
+          policyKey,
+        )
+        .toArray()[0];
+      return row ? { vmId: row.vm_id, leaseExpiresAt: row.lease_expires_at } : null;
+    },
+    saveVmSession: (branch, vmId, leaseExpiresAt, policyKey) => {
+      sql.exec(
+        `INSERT INTO vm_session (branch, vm_id, lease_expires_at, policy_key)
+           VALUES (?1, ?2, ?3, ?4)
+           ON CONFLICT(branch) DO UPDATE SET vm_id = excluded.vm_id, lease_expires_at = excluded.lease_expires_at, policy_key = excluded.policy_key`,
+        branch,
+        vmId,
+        leaseExpiresAt,
+        policyKey,
+      );
+      void t.host.scheduleNextAlarm().catch((error) => console.error("scheduleNextAlarm failed", error));
+    },
+    clearVmSession: (branch, vmId) => {
+      sql.exec("DELETE FROM vm_session WHERE branch = ?1 AND vm_id = ?2", branch, vmId);
+    },
+    onVmBillableMs: (billableMs, size) => {
+      if (Number.isFinite(billableMs) && billableMs > 0) {
+        opts?.onBillableMs?.(billableMs);
+      }
+      const pending = t.recordVmBillableMs(billableMs, size, opts?.standaloneByok, opts?.standaloneModel);
+      t.host.ctx.waitUntil(pending);
+      opts?.onStandaloneSettlement?.(pending);
+    },
+    onVmExecStart: (timeoutS) => t.renewConcurrencySlotForCommand(timeoutS),
+    onVmWait: ({ environmentWaitMs, bootMs }) => {
+      const tracker = t.getOrRehydrateActiveTracker();
+      if (!tracker) return;
+      if (environmentWaitMs > 0) tracker.usage.environmentWaitMs = (tracker.usage.environmentWaitMs ?? 0) + environmentWaitMs;
+      if (bootMs > 0) tracker.usage.vmBootMs = (tracker.usage.vmBootMs ?? 0) + bootMs;
+      t.persistTrackerProgress(tracker);
+    },
+  });
+}
+
+/** The ready environment of this agent's `sandbox` (null: none, the bare image); see readySandboxEnvironment. */
+export async function resolveSandboxEnvironment(t: Engine, waitMs: number): Promise<VmEnvironment | null> {
+  const cfg = t.host.getConfig();
+  if (!cfg.sandbox) return null;
+  return readySandboxEnvironment(t.host.env, cfg.tenantId, cfg.sandbox, cfg.network, waitMs);
+}
+
+/**
+ * A workspace agent's first run creates its repository (a new lineage: 0.4-1 s, most of it the platform creating the
+ * Durable Object) while the model thinks, instead of when the first workspace tool call needs it. Nothing waits for
+ * it here: every user of the repository still calls `ensureAgentRepository`, which joins this one in-flight creation
+ * or, if it failed, tries again and reports that error to the tool call. A failure here is logged, never hidden.
+ */
+export function provisionRepoEarly(t: Engine, cfg: AgentConfig): void {
+  const builtins = cfg.builtins ?? [];
+  if (!builtins.includes("bash") && !builtins.includes("files")) return;
+  if (cfg.repoId) return;
+  t.host.ctx.waitUntil(t.host.ensureAgentRepository().then(
+    () => {},
+    (err: unknown) => {
+      console.warn(JSON.stringify({
+        event: "agent_repo_early_provision_failed",
+        agentId: cfg.id,
+        error: err instanceof Error ? err.message.slice(0, 300) : String(err).slice(0, 300),
+      }));
+    },
+  ));
+}
+
+export function buildCustomAndWebExtension(t: Engine, cfg: AgentConfig): Extension {
+  const tools: ToolRegistration[] = [];
+
+  tools.push(
+    defineTool({
+      name: "web_fetch",
+      description: ["Fetch an HTTP/HTTPS URL and return its response text.", webToolsNote(cfg.webTools?.fetch)].filter(Boolean).join(" "),
+      parameters: obj(
+        {
+          url: str({ description: "HTTP or HTTPS URL to fetch" }),
+          maxChars: opt(num({ description: "Maximum characters to return (default 16000)" })),
+        },
+        { open: true },
+      ),
+      execute: async (args, _api, context) => {
+        const { network, webTools } = t.host.getConfig();
+        const fetched = await executeWebFetch(args, {
+          signal: context.abortSignal,
+          ...(network ? { network } : {}),
+          ...(webTools?.fetch ? { webTools: webTools.fetch } : {}),
+        });
+        return {
+          output: [
+            {
+              type: "text",
+              text: JSON.stringify(fetched),
+            },
+          ],
+        };
+      },
+    }) as ToolRegistration,
+  );
+
+  tools.push(
+    defineTool({
+      name: "web_search",
+      description: [
+        "Search the web for current information. Returns up to `limit` results (title, url, a snippet or highlight, and the published date when known) and the provider that answered; read a page further with web_fetch.",
+        webToolsNote(cfg.webTools?.search),
+      ].filter(Boolean).join(" "),
+      parameters: obj(
+        {
+          query: str({ description: "Search query" }),
+          limit: opt(num({ description: "Maximum number of results (default 5, at most 10)" })),
+        },
+        { open: true },
+      ),
+      execute: async (args, api, context) => {
+        // One named provider (the agent's search.provider, else WEB_SEARCH_DEFAULT_PROVIDER, else cloudflare-ceramic),
+        // then search.fallback only when the agent lists one. Throws WebSearchError (the model sees its code and
+        // message) when the listed providers failed.
+        const network = t.host.getConfig().network;
+        // Limited networking with no allowed host: no search can return a result, so none is run (or billed).
+        if (network && allowsNoHost(network)) {
+          return {
+            output: [{ type: "text", text: JSON.stringify({ query: (args as { query?: unknown }).query, results: [], note: "network.allowedHosts is empty: web_search returns no results" }) }],
+          };
+        }
+        // The tool's own lists (`webTools.search`): an allowlist with nothing in common fails every call, unbilled.
+        const rules = t.host.getConfig().webTools?.search;
+        if (rules?.allowedDomains?.length === 0) throw urlNotAllowed(domainRefusal(rules, "https://example.invalid/")!);
+        const plan = resolveSearchPlan(t.host.env, t.host.getConfig().search);
+        const tracker = t.toolTracker();
+        const searched = await webSearch(t.host.env, args, plan, {
+          signal: context.abortSignal,
+          admitPlatform: price => t.admitPaidTool(price),
+          credentials: t.searchCredentials(t.host.getConfig()),
+          ...(rules
+            ? {
+                restrict: {
+                  ...(rules.allowedDomains ? { include: rules.allowedDomains } : {}),
+                  ...(rules.blockedDomains ? { exclude: rules.blockedDomains } : {}),
+                  ...(rules.allowedDomains || rules.blockedDomains ? { keep: (url: string) => domainRefusal(rules, url) === null } : {}),
+                  ...(rules.userLocation ? { location: rules.userLocation } : {}),
+                },
+              }
+            : {}),
+        });
+        t.recordWebSearch(searched, api.callId, tracker);
+        // Results on hosts outside the agent's allowed hosts (or on its blocked hosts) are left out, as in Claude
+        // Managed Agents and OpenAI's blocked_domains.
+        const outcome = network
+          ? { ...searched, results: searched.results.filter((r) => urlHostAllowed(r.url, network)) }
+          : searched;
+        return {
+          output: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                query: outcome.query,
+                provider: outcome.provider,
+                ...(outcome.billing === "tenant" ? { key: "account" } : {}),
+                ...(outcome.answeredBy ? { answeredBy: outcome.answeredBy } : {}),
+                ...(outcome.fallbackFrom ? { fallbackFrom: outcome.fallbackFrom } : {}),
+                ...(outcome.userLocation ? { userLocation: outcome.userLocation } : {}),
+                results: outcome.results,
+              }),
+            },
+          ],
+        };
+      },
+    }) as ToolRegistration,
+  );
+
+  const host = t.host;
+  const getActiveRunId = () => t.getOrRehydrateActiveTracker()?.runId;
+  const parkMarker: ParkMarker = {
+    mark: (info) =>
+      host.markParked?.(info.taskId, getActiveRunId() ?? "", info.kind, info.until, {
+        callId: info.callId,
+        ...(info.detail ? { detail: info.detail } : {}),
+      }),
+    clear: (taskId, answered) => host.clearParked?.(taskId, answered),
+  };
+  const clientInputs = (
+    api: ToolExecutionApi<import("@earendil-works/chord/json").JsonValue, import("@earendil-works/chord/json").JsonValue>,
+    context: import("@earendil-works/chord/context").Context,
+  ): ClientToolInputs => ({
+    onInputRequired: (ev) => t.handleInputRequired(ev),
+    onInputExpired: (inputId) => t.handleInputExpired(inputId),
+    readAnswer: (inputId) => api.readSignal(HumanInputSignal, inputId, context),
+    signalKey: (inputId) => HumanInputSignal.key(inputId),
+  });
+  const cancelClientInput = (inputId: string) => t.handleInputCancelled(inputId);
+  for (const custom of cfg.tools ?? []) {
+    const spec = custom;
+    tools.push(
+      defineTool({
+        name: spec.name,
+        description: spec.description || `Custom tool ${spec.name}`,
+        parameters: (spec.parameters && typeof spec.parameters === "object"
+          ? spec.parameters
+          : { type: "object", properties: {} }) as Record<string, unknown>,
+        ...(spec.deferred ? { deferred: true as const } : {}),
+        async execute(args, api, context) {
+          const curCfg = host.getConfig();
+          const runId = getActiveRunId() ?? `run_${api.conversationId}`;
+          let result: unknown;
+          const origin = host.runOrigin?.(runId);
+          if (spec.url && spec.async) {
+            const payload = { callId: api.callId, agentId: curCfg.id, runId, name: spec.name, args: args ?? {}, ...(origin ? { origin } : {}) };
+            return executeAsyncWebhookTool({
+              name: spec.name,
+              api,
+              context,
+              marker: parkMarker,
+              spec,
+              mintCallback: async (expiresAtMs) => ({
+                url: toolCallbackUrl(host.env, api.callId),
+                token: await signToolCallbackToken(host.env, curCfg, { runId, callId: api.callId }, expiresAtMs),
+              }),
+              post: (callback) =>
+                callWebhookTool(
+                  spec,
+                  { ...payload, callback: { ...callback, method: "POST" } },
+                  { env: host.env, tenantId: curCfg.tenantId, agentId: curCfg.id, runId, signal: context.abortSignal },
+                ),
+              format: formatCustomToolOutput,
+            });
+          }
+          if (spec.url) {
+            result = await executeWebhookTool(
+              spec,
+              {
+                callId: api.callId,
+                agentId: curCfg.id,
+                runId,
+                name: spec.name,
+                args: args ?? {},
+                ...(origin ? { origin } : {}),
+              },
+              {
+                env: host.env,
+                tenantId: curCfg.tenantId,
+                agentId: curCfg.id,
+                runId,
+                signal: context.abortSignal,
+              },
+            );
+          } else if (host.hasWebSocketTool(spec.name)) {
+            return executeWebSocketTool({
+              name: spec.name,
+              args: (args ?? {}) as Record<string, unknown>,
+              api,
+              context,
+              marker: parkMarker,
+              hasSocket: (n) => host.hasWebSocketTool(n),
+              dispatch: (n, a, callId, onSocket) => host.dispatchWebSocketTool(n, a, callId, onSocket),
+              format: formatCustomToolOutput,
+            });
+          } else if (spec.client) {
+            return executeClientTool({
+              name: spec.name,
+              args: (args ?? {}) as Record<string, unknown>,
+              api,
+              context,
+              inputs: clientInputs(api, context),
+              newInputId: () => `inp_${randomId("c", 8)}`,
+              format: formatCustomToolOutput,
+            });
+          } else {
+            throw new Error(
+              `Tool '${spec.name}' has no webhook url and no connected WebSocket client registered it`,
+            );
+          }
+
+          return formatCustomToolOutput(result);
+        },
+        async cancel(_args, api) {
+          // A client-executed call parked on its input: the input goes with it.
+          const inputId = (api.checkpoint as { inputId?: unknown } | undefined)?.inputId;
+          if (typeof inputId === "string" && inputId) cancelClientInput(inputId);
+        },
+      }) as unknown as ToolRegistration,
+    );
+  }
+
+  tools.push(
+    defineTool({
+      name: "run_workflow",
+      description:
+        "Execute a deterministic replay-cached workflow script with `wf.agent`, `wf.parallel`, `wf.bash`, `wf.commit`, `wf.sleep`, `wf.tool`, `wf.step`.",
+      parameters: obj(
+        {
+          code: str({ description: "JavaScript workflow body" }),
+          idempotencyKey: opt(str({ description: "Optional idempotency scope key" })),
+        },
+        { open: true },
+      ),
+      async execute(args) {
+        if (!host.runWorkflow) {
+          throw new Error("Workflow execution is not configured on this agent");
+        }
+        const res = await host.runWorkflow({
+          code: args.code,
+          ...(args.idempotencyKey ? { idempotencyKey: args.idempotencyKey } : {}),
+        });
+        return {
+          output: [{ type: "text", text: JSON.stringify(res ?? null) }],
+          structuredOutput: JSON.parse(JSON.stringify(res ?? null)),
+        };
+      },
+    }) as unknown as ToolRegistration,
+  );
+
+  return defineExtension({
+    name: "camelrun-custom-and-web",
+    tools,
+  });
+}
+
+export function buildCodemodeFsGlobals(t: Engine): CodemodeGlobal[] {
+  return createCodemodeFsGlobals({
+    env: t.host.env,
+    getConfig: () => t.host.getConfig(),
+    ensureAgentRepository: () => t.host.ensureAgentRepository(),
+    onFilesChanged: (files) => t.recordFilesChanged(files),
+    onRepoCommit: (tenantId, repoId, commit) => t.updateRepoCommit(tenantId, repoId, commit),
+  });
+}
+
+export async function ensureExtensionsInstalled(t: Engine, cfg: AgentConfig): Promise<void> {
+  const snap = t.registry.snapshot();
+
+  if (!snap.extension("camelrun-provider-request")) {
+    t.registry.install(
+      createProviderRequestExtension({
+        getOutputSchema: () => t.getOrRehydrateActiveTracker()?.outputSchema ?? null,
+      }),
+    );
+  }
+
+  if (!snap.extension("camelrun-output-grader")) {
+    t.registry.install(
+      createCamelRunOutputGraderExtension({
+        getGradingConfig: () => {
+          const tracker = t.getOrRehydrateActiveTracker();
+          if (!tracker?.outputSchema) return null;
+          return {
+            schema: tracker.outputSchema,
+            maxRetries: normalizeOutputSchemaRetries(tracker.outputSchemaRetries),
+          };
+        },
+        onGraded: (ev) => {
+          const runId = t.getOrRehydrateActiveTracker()?.runId;
+          if (runId) t.host.recordAndBroadcastEvent(runId, "output_graded", { runId, ...ev });
+        },
+      }),
+    );
+  }
+
+  if (!snap.extension("camelrun-outcome-grader")) {
+    t.registry.install(
+      createCamelRunOutcomeGraderExtension({
+        getOutcome: () => {
+          const tracker = t.getOrRehydrateActiveTracker();
+          const outcome = tracker ? readRunOutcome(t.host.ctx.storage.sql, tracker.runId) : null;
+          return tracker && outcome ? { runId: tracker.runId, spec: outcome } : null;
+        },
+        onEvaluation: (runId: string, evaluation: OutcomeEvaluation) => {
+          recordOutcomeEvaluation(t.host.ctx.storage.sql, runId, evaluation);
+          t.host.recordAndBroadcastEvent(runId, "outcome_evaluation", { runId, ...evaluation });
+        },
+        // A grader response is billed to the run like the agent's own responses.
+        onResponse: (message, api) => t.trackBillingWork(t.handleBillingUsage(buildBillingUsageEvent(message, api, "response"))),
+      }),
+    );
+  }
+
+  if (!snap.extension("camelrun-billing")) {
+    t.registry.install(
+      createCamelRunBillingExtension({
+        getSpendLimitUsd: () => {
+          const limit = t.getOrRehydrateActiveTracker()?.spendLimitUsd;
+          return limit === null || limit === undefined ? undefined : limit;
+        },
+        getSpentUsd: () => {
+          const tracker = t.getOrRehydrateActiveTracker();
+          if (tracker) t.accrueAgentTime(tracker);
+          return tracker ? Number((tracker.usage.costUsd + tracker.delegatedCostUsd).toFixed(8)) : 0;
+        },
+        onSpendLimitExceeded: (ev) => {
+          const tracker = t.getOrRehydrateActiveTracker();
+          if (tracker) {
+            tracker.spendLimitError = {
+              code: "spend_limit_exceeded",
+              message: `Run spend limit exceeded ($${ev.spentUsd.toFixed(6)} >= $${ev.spendLimitUsd.toFixed(6)})`,
+            };
+          }
+        },
+        abortTask: async (taskId) => {
+          const pi = await t.harness.pi();
+          await pi.abortTask(taskId as TaskId, BG).catch(() => {});
+        },
+        standaloneCompactionBilling: async (provider, modelId) => {
+          if (t.getOrRehydrateActiveTracker()) return undefined;
+          return { isByok: await t.currentModels!.usesTenantKey(provider, modelId) };
+        },
+        onUsageRecorded: (ev) => t.trackBillingWork(t.handleBillingUsage(ev)),
+        // With the history builtin, a summary says the turns it replaced stay searchable, and names some of them.
+        compactionHint: (entries) =>
+          t.historyEnabled() ? compactionHistoryHint(docsFromEntries(entries, new Map(), null).docs) : undefined,
+        onCompactionFailed: (ev) => {
+          // Read by idle and manual compaction right after their task; a run's own compactions are never read.
+          if (t.failedCompactions.size >= 32) t.failedCompactions.delete(t.failedCompactions.keys().next().value!);
+          t.failedCompactions.set(ev.taskId, { reason: ev.reason, message: ev.message });
+        },
+      }),
+    );
+  }
+
+  if (!snap.extension("camelrun-human")) {
+    t.registry.install(
+      createCamelRunHumanExtension({
+        requiresApproval: (toolName) => {
+          const curCfg = t.host.readConfigOrNull();
+          const custom = curCfg?.tools?.find((t) => t.name === toolName);
+          // A client-executed tool is answered by the client, which is its own decision: it never asks twice.
+          if (custom?.client && !custom.url) return Boolean(custom.requiresApproval);
+          return Boolean(custom?.requiresApproval) || approvalListMatches(curCfg?.approvalRequired, toolName);
+        },
+        onInputRequired: (ev) => t.handleInputRequired(ev),
+        onInputCancelled: (inputId) => t.handleInputCancelled(inputId),
+        onInputExpired: (inputId) => t.handleInputExpired(inputId),
+      }),
+    );
+  }
+
+  if (!snap.extension("coding")) {
+    t.registry.install(
+      createCamelRunCodingExtension({
+        images: t.host.env.IMAGES,
+        readAtCommit: async (rawPath, at) => {
+          const curCfg = t.host.getConfig();
+          const { lineage } = await t.host.ensureAgentRepository();
+          const cfs = new CamelFsClient(t.host.env, curCfg.tenantId);
+          const cleanPath = normalizeRepoPath(rawPath);
+          const res = await cfs.read(lineage, { at, path: cleanPath });
+          return res.content ?? res.base64 ?? "";
+        },
+      }),
+    );
+  }
+
+  if (!snap.extension("camelrun-repo")) {
+    t.registry.install(
+      createCamelRunRepoExtension({
+        env: t.host.env,
+        tenantId: cfg.tenantId,
+        agentId: cfg.id,
+        ensureRepo: () => t.host.ensureAgentRepository(),
+        getWorkspaceAccess: () => t.host.getConfig().workspace,
+        onFilesChanged: (files) => t.recordFilesChanged(files),
+        onRepoCommit: (repoId, commit) => t.updateRepoCommit(cfg.tenantId, repoId, commit),
+      }),
+    );
+  }
+
+  if (!snap.extension("camelrun-skills")) {
+    t.registry.install(
+      createCamelRunSkillsExtension({
+        env: t.host.env,
+        tenantId: cfg.tenantId,
+        getResolvedSkills: () => t.getResolvedSkills(),
+      }),
+    );
+  }
+
+  if (!snap.extension("camelrun-history")) {
+    t.registry.install(createCamelRunHistoryExtension({
+        promptLine: () => {
+          const cfg = t.host.readConfigOrNull();
+          return t.historyEnabled() && Boolean(cfg) && !sendsInstructionsVerbatim(cfg!);
+        },
+        prepare: () => t.prepareHistoryIndex(),
+      }));
+  }
+
+  if (!snap.extension("camelrun-memory-file")) {
+    // After a dream wrote /workspace/MEMORY.md, one constant line says so (prompt-cache stable), when the agent has
+    // a tool that can read it.
+    t.registry.install(
+      defineExtension({
+        name: "camelrun-memory-file",
+        sections: [
+          section(
+            "memory_file",
+            async () => {
+              const builtins = t.host.readConfigOrNull()?.builtins ?? [];
+              const canRead = builtins.includes("files") || builtins.includes("bash") || builtins.includes("codemode");
+              return canRead && t.memoryFileWritten() ? MEMORY_FILE_PROMPT_LINE : undefined;
+            },
+            { tag: false },
+          ),
+        ],
+      }),
+    );
+  }
+
+  if (!snap.extension("camelrun-browser")) {
+    t.registry.install(
+      createCamelRunBrowserExtension({
+        env: t.host.env,
+        tenantId: cfg.tenantId,
+        agentId: cfg.id,
+        ensureRepo: () => t.host.ensureAgentRepository(),
+        getWorkspaceAccess: () => t.host.getConfig().workspace,
+        onFilesChanged: (files) => t.recordFilesChanged(files),
+        onRepoCommit: (repoId, commit) => t.updateRepoCommit(cfg.tenantId, repoId, commit),
+        onBrowserUsage: (usage, callId, response) => t.recordBrowserUsage(usage, callId, response),
+        getBrowserProvider: () => t.browserProviderFor(t.host.getConfig()),
+        sessions: {
+          getManager: () => t.browserSessions(),
+          getRunId: () => t.toolTracker()?.runId ?? null,
+        },
+      }),
+    );
+  }
+
+  if (!snap.extension("camelrun-channel")) {
+    t.registry.install(
+      createChannelToolExtension({
+        env: t.host.env,
+        getConfig: () => t.host.getConfig(),
+        getRunId: () => t.getOrRehydrateActiveTracker()?.runId ?? "",
+        ensureRepo: () => t.host.ensureAgentRepository(),
+      }),
+    );
+  }
+
+  if (!snap.extension("camelrun-delegate")) {
+    const sql = t.host.ctx.storage.sql;
+    t.registry.install(
+      createCamelRunDelegateExtension({
+        env: t.host.env,
+        getConfig: () => t.host.getConfig(),
+        getRunId: () => t.getOrRehydrateActiveTracker()?.runId ?? "",
+        onPark: ({ taskId, kind, until }) => {
+          const runId = t.getOrRehydrateActiveTracker()?.runId;
+          if (runId) t.host.markParked?.(taskId, runId, kind, until);
+        },
+        onUnpark: (taskId) => t.host.clearParked?.(taskId),
+        getRemainingBudgetUsd: (exceptReservation) => {
+          const tracker = t.getOrRehydrateActiveTracker();
+          if (!tracker) return undefined;
+          const limit = tracker.spendLimitUsd;
+          if (limit === null || !Number.isFinite(limit) || limit < 0) {
+            return undefined;
+          }
+          const own = exceptReservation ? (tracker.reservedDelegatedCosts[exceptReservation] ?? 0) : 0;
+          const committed =
+            tracker.usage.costUsd +
+            tracker.delegatedCostUsd +
+            t.reservedDelegatedCostUsd(tracker) -
+            own;
+          return Math.max(0, Number((limit - committed).toFixed(8)));
+        },
+        reserveDelegatedBudgetUsd: (amountUsd, reservationKey) => {
+          if (!reservationKey || !Number.isFinite(amountUsd) || amountUsd < 0) return;
+          const tracker = t.getOrRehydrateActiveTracker();
+          if (!tracker) return;
+          if (amountUsd === 0) {
+            if (!(reservationKey in tracker.reservedDelegatedCosts)) return;
+            delete tracker.reservedDelegatedCosts[reservationKey];
+          } else {
+            tracker.reservedDelegatedCosts[reservationKey] = Number(amountUsd.toFixed(8));
+          }
+          t.persistTrackerProgress(tracker);
+        },
+        releaseDelegatedBudgetUsd: (reservationKey) => {
+          if (!reservationKey) return;
+          const tracker = t.getOrRehydrateActiveTracker();
+          if (!tracker || !(reservationKey in tracker.reservedDelegatedCosts)) return;
+          delete tracker.reservedDelegatedCosts[reservationKey];
+          t.persistTrackerProgress(tracker);
+        },
+        recordDelegatedSpendUsd: (costUsd, childRunId, opts) => {
+          if (!Number.isFinite(costUsd) || costUsd < 0) return;
+          const tracker = t.getOrRehydrateActiveTracker();
+          if (!tracker) return;
+          const roundedCost = Number(costUsd.toFixed(8));
+          let changed = false;
+          if (childRunId) {
+            const prev = tracker.delegatedRunCosts[childRunId] ?? 0;
+            const delta = roundedCost > prev ? Number((roundedCost - prev).toFixed(8)) : 0;
+            if (delta > 0) {
+              tracker.delegatedRunCosts[childRunId] = roundedCost;
+              tracker.delegatedCostUsd = Number((tracker.delegatedCostUsd + delta).toFixed(8));
+              changed = true;
+            }
+            if (opts?.terminal) {
+              if (childRunId in tracker.reservedDelegatedCosts) {
+                delete tracker.reservedDelegatedCosts[childRunId];
+                changed = true;
+              }
+            } else if (delta > 0 && childRunId in tracker.reservedDelegatedCosts) {
+              const prevReserved = tracker.reservedDelegatedCosts[childRunId] ?? 0;
+              const nextReserved = Number(Math.max(0, prevReserved - delta).toFixed(8));
+              if (nextReserved > 0) {
+                tracker.reservedDelegatedCosts[childRunId] = nextReserved;
+              } else {
+                delete tracker.reservedDelegatedCosts[childRunId];
+              }
+              changed = true;
+            }
+          } else if (roundedCost > 0) {
+            tracker.delegatedCostUsd = Number((tracker.delegatedCostUsd + roundedCost).toFixed(8));
+            changed = true;
+          }
+          if (changed) {
+            t.persistTrackerProgress(tracker);
+          }
+        },
+        recordChildAgent: (entry) => {
+          const isNew = sql.exec(`SELECT 1 FROM children WHERE id = ?1`, entry.id).toArray().length === 0;
+          if (isNew) t.raiseCmaThreadCreated(entry.id);
+          sql.exec(
+            `INSERT INTO children (id, child_agent_id, child_agent_key, parent_run_id, status, result_json)
+               VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+               ON CONFLICT(id) DO UPDATE SET status = excluded.status, result_json = excluded.result_json`,
+            entry.id,
+            entry.childAgentId,
+            entry.childAgentKey,
+            entry.parentRunId,
+            entry.status,
+            JSON.stringify(entry.result ?? null),
+          );
+        },
+        getChildAgent: (idOrAgentId) => {
+          const r = sql
+            .exec<{
+              id: string;
+              child_agent_id: string;
+              child_agent_key: string;
+              status: string;
+              result_json: string | null;
+            }>(
+              `SELECT * FROM children WHERE id = ?1 OR child_agent_id = ?1 OR child_agent_key = ?1 ORDER BY rowid DESC LIMIT 1`,
+              idOrAgentId,
+            )
+            .toArray()[0];
+          return r
+            ? {
+                id: r.id,
+                childAgentId: r.child_agent_id,
+                childAgentKey: r.child_agent_key,
+                status: r.status,
+                result: r.result_json ? JSON.parse(r.result_json) : null,
+              }
+            : null;
+        },
+      }),
+    );
+  }
+
+  if (t.host.env.CODEMODE_SANDBOX && !snap.extension("pi.codemode") && !snap.extension("codemode")) {
+    t.registry.install(
+      createCamelRunCodemodeExtension({
+        env: t.host.env,
+        instanceName: () => `${t.host.getConfig().id}:root`,
+        models: false,
+        globals: t.buildCodemodeFsGlobals(),
+      }),
+    );
+  }
+  if (t.host.env.CODEMODE_SANDBOX && !snap.extension("camelrun-codemode-attachments")) {
+    t.registry.install(
+      createCodemodeAttachmentsExtension({ tenantId: cfg.tenantId, bucket: t.host.env.MEDIA_BUCKET, store: sqlAttachmentStore(t.host.ctx.storage.sql) }),
+    );
+  }
+
+  if (!snap.extension("tool-search")) {
+    t.registry.install(createToolSearchExtension());
+  }
+
+  // The web tools' descriptions name their domain lists: a change to those reinstalls the extension too.
+  const customFp = JSON.stringify([cfg.tools ?? [], cfg.webTools ?? null]);
+  if (customFp !== t.installedCustomFingerprint || !snap.extension("camelrun-custom-and-web")) {
+    t.registry.install(t.buildCustomAndWebExtension(cfg));
+    t.installedCustomFingerprint = customFp;
+  }
+
+  // Install placeholder MCP extension without eager network discovery (callers like camel-bots
+  // upsert agents before activating signed MCP ACLs). Real MCP discovery happens lazily in
+  // `ensureMcpExtensionReady()` right before `executeRun` or `respondToInput`.
+  if (!snap.extension("camelrun-mcp")) {
+    t.registry.install(defineExtension({ name: "camelrun-mcp", tools: [] }));
+  }
+  // Hooks run in install order: fit every tool result's images to the model's limits before
+  // camelrun-image-storage moves them to R2.
+  if (!snap.extension("fit-images")) {
+    t.registry.install(createFitImagesExtension(createCloudflareImageProcessor(t.host.env.IMAGES)));
+  }
+  if (!snap.extension("camelrun-image-storage")) {
+    t.registry.install(createCamelRunImageStorageExtension(cfg.tenantId, requireProductionBinding(t.host.env, "MEDIA_BUCKET", t.host.env.MEDIA_BUCKET) ? abuseMeteredBucket(t.host.env, cfg.tenantId, t.host.env.MEDIA_BUCKET!) : undefined));
+  }
+  // Last, so a facade agent's verbatim system prompt keeps the place pi gives `instructions`: after every other section.
+  if (!snap.extension("camelrun-system-prompt")) {
+    t.registry.install(systemPromptExtension(() => t.host.readConfigOrNull()));
+  }
+}
+
+/** T5: an image the model did not get is a visible run event, not only text in the request. */
+export function warnImagesOmitted(t: Engine, reasons: string[]): void {
+  const runId = t.activeTracker?.runId;
+  if (!runId) return;
+  t.host.recordAndBroadcastEvent(runId, "run_warning", {
+    runId,
+    code: "image_omitted",
+    message: `${reasons.length} image${reasons.length === 1 ? "" : "s"} left out of the model request: ${[...new Set(reasons)].join("; ")}`,
+  });
+}
+
+export async function ensureMcpExtensionReady(t: Engine, cfg: AgentConfig): Promise<void> {
+  const deferByDefault = true;
+  const mcpFp = JSON.stringify({ servers: cfg.mcpServers ?? [], deferByDefault });
+  if (mcpFp === t.installedMcpFingerprint) return;
+  // Installed MCP tools hold the server, URL, headers and tool lists they were discovered with. When any of those
+  // changed, drop them before discovering again: a server that was removed or changed is never called through its
+  // earlier tools, and one whose discovery now fails simply has no tools this run (with the run_warning below).
+  if (mcpFp !== t.mcpToolsFingerprint) {
+    t.registry.install(defineExtension({ name: "camelrun-mcp", tools: [] }));
+    t.mcpToolsFingerprint = mcpFp;
+    t.installedMcpFingerprint = "";
+  }
+  if ((cfg.mcpServers ?? []).length > 0) {
+    let hadDiscoveryError = false;
+    const unreachable: Array<{ name: string; error: string }> = [];
+    const mcpExt = await createCamelRunMcpExtension({
+      env: t.host.env,
+      agent: cfg,
+      getRunId: () => t.getOrRehydrateActiveTracker()?.runId ?? "",
+      getActor: () => t.getOrRehydrateActiveTracker()?.actor,
+      getOrigin: () => {
+        const runId = t.getOrRehydrateActiveTracker()?.runId;
+        return runId ? t.host.runOrigin?.(runId) : undefined;
+      },
+      onInputRequired: (ev) => t.handleInputRequired(ev),
+      onInputExpired: (inputId) => t.handleInputExpired(inputId),
+      // A redirect to another origin drops the server's credentials: visible, never silent.
+      onCredentialsDropped: (event) => {
+        const runId = t.getOrRehydrateActiveTracker()?.runId ?? null;
+        t.host.recordAndBroadcastEvent(runId, "run_warning", {
+          ...(runId ? { runId } : {}),
+          code: "mcp_redirect_credentials_dropped",
+          servers: [event.server],
+          message:
+            `MCP server '${event.server}' redirected from ${event.fromOrigin} to ${event.toOrigin}; ` +
+            `its credentials (${event.headers.join(", ")}) were not sent there. Set the server's URL to the new endpoint.`,
+        });
+      },
+      onDiscoveryError: (name, error) => {
+        hadDiscoveryError = true;
+        unreachable.push({ name, error: scrubProviderError(error instanceof Error ? error.message : String(error), 200) });
+      },
+      deferByDefault,
+    });
+    // An unreachable MCP server is never silent. One the agent marks `deferred: false` (its tools are wanted up front)
+    // fails the run at its start; a deferred one (the default: its tools load on demand) is a visible run_warning
+    // naming it, and discovery is retried on the next run.
+    if (unreachable.length > 0) {
+      const servers = new Map((cfg.mcpServers ?? []).map((sv) => [sv.name, sv]));
+      const required = unreachable.filter((u) => servers.get(u.name)?.deferred === false);
+      const describe = (list: typeof unreachable) => list.map((u) => `'${u.name}' (${u.error})`).join(", ");
+      if (required.length > 0) {
+        throw new ApiError(502, "mcp_server_unavailable", `MCP server${required.length > 1 ? "s" : ""} unreachable: ${describe(required)}`);
+      }
+      t.host.recordAndBroadcastEvent(t.activeTracker?.runId ?? null, "run_warning", {
+        ...(t.activeTracker?.runId ? { runId: t.activeTracker.runId } : {}),
+        code: "mcp_server_unavailable",
+        servers: unreachable.map((u) => u.name),
+        message: `MCP server${unreachable.length > 1 ? "s" : ""} unreachable, ${unreachable.length > 1 ? "their" : "its"} tools are not available this run: ${describe(unreachable)}`,
+      });
+    }
+    // Another call with a newer server list started while this one was discovering: its tools win.
+    if (t.mcpToolsFingerprint !== mcpFp) return;
+    // A failed rediscovery of the same server list keeps the tools found before; any change dropped them above.
+    const existingToolsCount =
+      t.registry.snapshot().extension("camelrun-mcp")?.tools?.length ?? 0;
+    if (!hadDiscoveryError || (mcpExt.tools?.length ?? 0) > 0 || existingToolsCount === 0) {
+      t.registry.install(mcpExt);
+    }
+    if (!hadDiscoveryError) {
+      t.installedMcpFingerprint = mcpFp;
+    }
+  } else {
+    t.registry.install(defineExtension({ name: "camelrun-mcp", tools: [] }));
+    t.installedMcpFingerprint = mcpFp;
+  }
+}
+
+export function resolveEnabledTools(t: Engine, cfg: AgentConfig) {
+  return filterEnabledToolEntries(t.registry.snapshot().tools(), cfg, {
+    hasCodemodeSandbox: Boolean(t.host.env.CODEMODE_SANDBOX),
+  });
+}
+
+export async function resolveDefaultConfig(t: Engine, cfg: AgentConfig, defaultModel?: string): Promise<AgentConfig> {
+  let requested = cfg.model;
+  if (requestsDefaultModel(requested)) {
+    const hint = typeof defaultModel === "string" ? defaultModel.trim() : "";
+    requested = hint || (await getTenantStub(t.host.env, cfg.tenantId).getMe()).defaultModel;
+  }
+  const model = concreteModelId(requested, t.host.env);
+  return model === cfg.model ? cfg : { ...cfg, model };
+}

@@ -1,0 +1,360 @@
+// PiAgentEngine engine start and dispose, the root conversation, model install and refresh, agent config changes.
+// Moved verbatim from the PiAgentEngine class: each function takes the instance as `t` (see ./engine-context.ts).
+import type { Engine } from "./engine-context.ts";
+import { abuseMeteredBucket } from "../abuse-storage.ts";
+import { requireProductionBinding } from "../lib/runtime-env.ts";
+import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
+import { ROOT_CONVERSATION_ID, type AgentChange, type UserInput } from "@earendil-works/pi-durable";
+import { imageLimits } from "@earendil-works/pi-durable/tools";
+import { CamelFsClient } from "../camelfs.ts";
+import { isImageAttachment, verifyRunFiles } from "../run-files.ts";
+import { ApiError, type AgentConfig, type RunFile, type StartRunHints, type StoredMessage, type StoredRunFile } from "../types.ts";
+import { agentChangeFingerprint as computeAgentChangeFingerprint, buildAgentChangePayload, sendsInstructionsVerbatim } from "./agent-change.ts";
+import { createCloudflareImageProcessor } from "./camelfs-env.ts";
+import { persistPiImage, storedPiImage } from "./image-storage.ts";
+import { importLegacyTranscriptToPi, type ImportedEntryMeta, type LegacyCompactionRow } from "./migrate.ts";
+import { buildPiModels, agentThinkingLevel, parsePiModelRef, prefetchedCredentialsFor, resolveTenantByokProvider } from "./models.ts";
+import { type ActiveRunTracker, BG } from "./engine-shared.ts";
+
+export async function ensureStarted(t: Engine): Promise<void> {
+  if (!t.harness.isOpen()) await t.harness.pi();
+  else if (t.modelsNeedRefresh) await t.refreshModels(t.host.getConfig());
+  // If the DO was evicted mid-run and woken by its pi wake alarm, rehydrate the active run tracker
+  // so post-eviction billing, spend limits, outputSchema, and terminal settlement continue.
+  const tracker = t.activeTracker ?? t.getOrRehydrateActiveTracker();
+  if (tracker?.recovered && !tracker.settled && !tracker.pausedForInput) {
+    t.trackSubmissionSettlement(tracker, t.host.hasEventSubscribers());
+  }
+}
+
+export async function dispose(t: Engine): Promise<void> {
+  if (t.activeTracker?.watchHandle) {
+    await t.activeTracker.watchHandle.stop().catch(() => {});
+    t.activeTracker.watchHandle = null;
+  }
+  t.activeTracker = null;
+  t.rootReady = false;
+  t.lastAppliedAgentConfigFp = "";
+  t.installedMcpFingerprint = "";
+  t.mcpToolsFingerprint = "";
+  t.installedCustomFingerprint = "";
+  t.tmpEntries.clear();
+  await t.harness.dispose().catch(() => {});
+}
+
+export function buildAgentChange(t: Engine, cfg: AgentConfig, maxTurns?: number): AgentChange {
+  const enabledTools = t.resolveEnabledTools(cfg).map(({ tool }) => tool);
+
+  const modelRef = parsePiModelRef(cfg.model, t.host.env);
+  const resolvedModel = t.currentModels?.getModel(modelRef.provider, modelRef.modelId);
+  // A reasoning model with no thinking level gets "low", never "off": pi-ai sends "off" as `reasoning: none` (or
+  // thinking disabled), which about a third of OpenRouter's reasoning models and OpenAI's chat-latest refuse with a
+  // 400 ("Reasoning is mandatory"). An explicit "off" is kept; the provider wrapper retries it once at "low".
+  const thinkingLevel: AgentChange["thinkingLevel"] = agentThinkingLevel(
+    cfg.thinkingLevel,
+    `${modelRef.provider}/${modelRef.modelId}`,
+    resolvedModel?.reasoning,
+  );
+
+  return buildAgentChangePayload({
+    model: modelRef,
+    thinkingLevel,
+    instructions: cfg.instructions,
+    language: cfg.language,
+    tools: enabledTools,
+    maxTurns,
+    verbatimInstructions: sendsInstructionsVerbatim(cfg),
+  });
+}
+
+export function agentChangeFingerprint(t: Engine, change: AgentChange): string {
+  return computeAgentChangeFingerprint(change);
+}
+
+export function activeRunRow(t: Engine): { id: string; status: string; max_steps: number } | undefined {
+  return t.host.ctx.storage.sql
+    .exec<{ id: string; status: string; max_steps: number }>(
+      `SELECT id, status, max_steps FROM runs
+         WHERE status IN ('running', 'input_required') AND batched_into IS NULL
+         ORDER BY started_at DESC
+         LIMIT 1`,
+    )
+    .toArray()[0];
+}
+
+export function activeRunMaxTurns(t: Engine): number | undefined {
+  const row = t.activeRunRow();
+  return row && row.max_steps > 0 ? row.max_steps : undefined;
+}
+
+export async function syncConversationConfig(t: Engine, conv: NonNullable<Awaited<ReturnType<Engine["getRootConversation"]>>>, cfg: AgentConfig, maxTurns?: number): Promise<void> {
+  const nextChange = t.buildAgentChange(cfg, maxTurns);
+  const nextFp = t.agentChangeFingerprint(nextChange);
+  if (nextFp !== t.lastAppliedAgentConfigFp) {
+    await conv.configure(nextChange, BG);
+    t.lastAppliedAgentConfigFp = nextFp;
+  }
+}
+
+/**
+ * Ensures the Pi root conversation exists. Idempotent: if the Pi root already
+ * exists, `harness.root` is skipped.
+ */
+export async function ensureRoot(t: Engine, cfg?: AgentConfig, maxTurns?: number): Promise<{ created: boolean }> {
+  await t.ensureStarted();
+  const curCfg = cfg ?? t.host.getConfig();
+  await t.ensureExtensionsInstalled(curCfg);
+
+  if (t.rootReady || t.hasPiRootConversation()) {
+    t.rootReady = true;
+    return { created: false };
+  }
+
+  const initialChange = t.buildAgentChange(await t.resolveDefaultConfig(curCfg, t.currentModelId), maxTurns);
+  const { created } = await t.harness.root({
+    agent: initialChange,
+  });
+  if (created) {
+    t.lastAppliedAgentConfigFp = t.agentChangeFingerprint(initialChange);
+  }
+
+  t.rootReady = true;
+  return { created };
+}
+
+/**
+ * Imports legacy/v1 or exported messages directly into `pi-durable` (either creating
+ * the root conversation or appending to an existing root conversation for chunked imports).
+ * Splits large imports into memory-safe batches without breaking tool-call/result pairs.
+ */
+export async function importV1Messages(t: Engine, cfg: AgentConfig, messages: readonly StoredMessage[], opts?: { append?: boolean; compaction?: LegacyCompactionRow | null }): Promise<{ imported: number; alreadyImported: boolean; messageCount: number }> {
+  cfg = await t.resolveDefaultConfig(cfg);
+  await t.ensureStarted();
+  await t.ensureExtensionsInstalled(cfg);
+  const modelRef = parsePiModelRef(cfg.model, t.host.env);
+
+  const rootExists = t.rootReady || t.hasPiRootConversation();
+  if (!opts?.append && rootExists) {
+    t.rootReady = true;
+    const existingCount = (await t.getMessageCount()) ?? 0;
+    if (existingCount > 0) {
+      return { imported: 0, alreadyImported: true, messageCount: existingCount };
+    }
+  }
+
+  const MAX_BATCH_ROWS = 100;
+  const MAX_BATCH_BYTES = 2 * 1024 * 1024;
+  const batches: StoredMessage[][] = [];
+  let currentBatch: StoredMessage[] = [];
+  let currentBytes = 0;
+
+  for (let i = 0; i < messages.length; i++) {
+    const msg = messages[i]!;
+    const msgBytes = JSON.stringify(msg.content ?? {}).length;
+    const shouldFlush =
+      currentBatch.length > 0 &&
+      msg.role !== "tool" &&
+      (currentBatch.length >= MAX_BATCH_ROWS || currentBytes + msgBytes > MAX_BATCH_BYTES);
+    if (shouldFlush) {
+      batches.push(currentBatch);
+      currentBatch = [];
+      currentBytes = 0;
+    }
+    currentBatch.push(msg);
+    currentBytes += msgBytes;
+  }
+  if (currentBatch.length > 0) {
+    batches.push(currentBatch);
+  }
+
+  const persistMeta = (importedMeta: ImportedEntryMeta[]) => {
+    if (importedMeta.length === 0) return;
+    t.host.ctx.storage.transactionSync(() => {
+      for (const item of importedMeta) {
+        t.recordEntryMeta(item.entryId, item.runId, item.meta);
+      }
+    });
+  };
+
+  let imported = 0;
+  let startIndex = 0;
+  if (!rootExists) {
+    const firstBatch = batches[0] ?? [];
+    const initialChange = t.buildAgentChange(cfg);
+    let importedMeta: ImportedEntryMeta[] = [];
+    let batchImported = 0;
+    const { created } = await t.harness.root({
+      agent: initialChange,
+      init: async (tx, convId) => {
+        if (firstBatch.length > 0 || opts?.compaction) {
+          const res = await importLegacyTranscriptToPi(
+            tx,
+            convId,
+            opts?.compaction ?? null,
+            firstBatch,
+            modelRef,
+          );
+          importedMeta = res.importedMeta;
+          batchImported = res.importedEntries;
+        }
+      },
+    });
+    if (created) {
+      t.lastAppliedAgentConfigFp = t.agentChangeFingerprint(initialChange);
+      persistMeta(importedMeta);
+      imported += batchImported;
+      startIndex = 1;
+    }
+    t.rootReady = true;
+  } else {
+    t.rootReady = true;
+  }
+
+  if (startIndex < batches.length) {
+    const pi = await t.harness.pi();
+    for (let i = startIndex; i < batches.length; i++) {
+      const batch = batches[i]!;
+      if (batch.length === 0) continue;
+      let importedMeta: ImportedEntryMeta[] = [];
+      let batchImported = 0;
+      await pi.commit(async (tx) => {
+        const res = await importLegacyTranscriptToPi(
+          tx,
+          ROOT_CONVERSATION_ID,
+          i === 0 ? (opts?.compaction ?? null) : null,
+          batch,
+          modelRef,
+        );
+        importedMeta = res.importedMeta;
+        batchImported = res.importedEntries;
+      }, BG);
+      persistMeta(importedMeta);
+      imported += batchImported;
+    }
+  } else if (startIndex === 0 && opts?.compaction) {
+    const pi = await t.harness.pi();
+    await pi.commit(async (tx) => {
+      const res = await importLegacyTranscriptToPi(
+        tx,
+        ROOT_CONVERSATION_ID,
+        opts.compaction ?? null,
+        [],
+        modelRef,
+      );
+      imported += res.importedEntries;
+    }, BG);
+  }
+
+  const messageCount = (await t.getMessageCount()) ?? imported;
+  return { imported, alreadyImported: false, messageCount };
+}
+
+/** Runs from before billing_model existed can lack their snapshot. Pin the fallback on first recovery. */
+export async function pinLegacyModel(t: Engine, tracker: ActiveRunTracker, cfg: AgentConfig, defaultModel?: string) {
+  const resolved = await t.resolveDefaultConfig(cfg, defaultModel);
+  tracker.billingModel = resolved.model;
+  tracker.needsLegacyDefault = false;
+  t.host.ctx.storage.sql.exec(
+    "UPDATE runs SET billing_model = ?1 WHERE id = ?2 AND (billing_model IS NULL OR billing_model = 'camelrun/default')",
+    resolved.model, tracker.runId,
+  );
+}
+
+export async function refreshModels(t: Engine, cfg: AgentConfig, opts?: {
+      keyScope?: string | null;
+      hints?: StartRunHints;
+    }): Promise<void> {
+  const tracker = t.getOrRehydrateActiveTracker();
+  if (tracker && !opts) {
+    if (tracker.needsLegacyDefault) await t.pinLegacyModel(tracker, t.host.getConfig());
+    cfg = { ...cfg, model: tracker.billingModel, keyScope: tracker.billingKeyScope };
+  } else {
+    cfg = await t.resolveDefaultConfig(cfg, opts?.hints?.defaultModel);
+  }
+  const keyScope = opts?.keyScope !== undefined ? opts.keyScope : (cfg.keyScope ?? null);
+  // MONEY: a run keeps the payer it started with (#1441). A tenant-key run needs its key back; a platform-funded run
+  // is rebuilt on platform credentials only, so a key the tenant added while it waited (an answer, a recovery) is
+  // not used under a platform charge. Every provider lookup answers "no key", aliases (google, openai-responses)
+  // included. The next run reads the tenant's keys again.
+  const platformPinned = Boolean(tracker && !opts && !tracker.usage.byok);
+  if (tracker?.usage.byok && !opts) {
+    const resolved = await resolveTenantByokProvider(t.host.env, cfg.tenantId, cfg.model, undefined, keyScope);
+    if (!resolved.isByok) throw new ApiError(409, "missing_provider_key", "The original run's BYOK credentials are unavailable");
+    opts = { hints: { prefetchedProvider: resolved.prefetchedProvider } };
+  }
+  const prefetchedCredentials = platformPinned
+    ? undefined
+    : prefetchedCredentialsFor(t.host.env, cfg.model, keyScope, opts?.hints?.prefetchedProvider);
+  t.currentModels = await buildPiModels({
+    env: t.host.env,
+    tenantId: cfg.tenantId,
+    analytics: t.host.env,
+    agentId: cfg.id,
+    definitionSlug: cfg.definition ?? "",
+    getRunId: () => t.activeTracker?.runId,
+    getBillingMode: () => t.activeTracker ? (t.activeTracker.usage.byok ? "byok" : "platform") : "",
+    keyScope,
+    rawModel: cfg.model,
+    prefetchedCredentials,
+    ...(platformPinned ? { credentialLookup: async () => null } : {}),
+    getOutputSchema: () => t.getOrRehydrateActiveTracker()?.outputSchema ?? null,
+    blockedImages: t.getBlockedImagesStore(),
+    onImagesOmitted: (reasons) => t.warnImagesOmitted(reasons),
+  });
+  t.currentModelId = cfg.model;
+  t.modelsNeedRefresh = false;
+}
+
+export async function buildUserInputWithFiles(t: Engine, cfg: AgentConfig, prompt: string, refs: Array<{ lineage: string; file: RunFile }>): Promise<{ userInput: UserInput; verifiedFiles: StoredRunFile[] }> {
+  if (refs.length === 0) {
+    return { userInput: prompt, verifiedFiles: [] };
+  }
+  const cfs = new CamelFsClient(t.host.env, cfg.tenantId);
+  // Fit image attachments to the conversation model's limits (pi-durable `fitImage`), unless the
+  // model cannot take images, which keeps the fixed-side resize of oversize images.
+  const modelRef = parsePiModelRef(cfg.model, t.host.env);
+  const model = t.currentModels?.getModel(modelRef.provider, modelRef.modelId);
+  const fit = model && !model.input.includes("image")
+    ? undefined
+    : { limits: imageLimits(model), processor: createCloudflareImageProcessor(t.host.env.IMAGES) };
+  const verified = await verifyRunFiles(cfs, refs, {
+    env: t.host.env,
+    tenantId: cfg.tenantId,
+    ...(fit ? { fit } : {}),
+  });
+
+  const blocks: (TextContent | ImageContent)[] = [];
+  const lines = [
+    prompt,
+    ...verified.map(
+      (f) =>
+        `Workspace attachment ${JSON.stringify(f.path)} at commit ${f.commit} (${f.contentType}, ${f.size} bytes).`,
+    ),
+  ].filter(Boolean);
+  blocks.push({ type: "text", text: lines.join("\n") });
+
+  for (const f of verified) {
+    if (!isImageAttachment(f)) continue;
+    const bucket = requireProductionBinding(t.host.env, "MEDIA_BUCKET", t.host.env.MEDIA_BUCKET) ? abuseMeteredBucket(t.host.env, cfg.tenantId, t.host.env.MEDIA_BUCKET!) : undefined;
+    if (f.resized && bucket) {
+      blocks.push(storedPiImage(cfg.tenantId, f.resized));
+      continue;
+    }
+    const read = await cfs.read(f.lineage, { at: f.commit, path: f.path, limit: f.size + 1 });
+    if (read.base64) {
+      blocks.push(await persistPiImage(
+        { type: "image", mimeType: f.contentType, data: read.base64 },
+        cfg.tenantId,
+        bucket,
+      ));
+    }
+  }
+
+  return { userInput: blocks, verifiedFiles: verified };
+}
+
+export function invalidateModel(t: Engine): void {
+  // Keep the installed registry usable by in-flight compaction. The next start rebuilds it.
+  t.modelsNeedRefresh = true;
+  t.lastAppliedAgentConfigFp = "";
+}
