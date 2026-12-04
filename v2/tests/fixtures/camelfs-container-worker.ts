@@ -1,4 +1,4 @@
-import app, { type CamelfsLineageDO, type CamelfsContainerDO } from "../../worker/src/index.ts";
+import app, { AgentDO as RuntimeAgentDO, type CamelfsLineageDO, type CamelfsContainerDO } from "../../worker/src/index.ts";
 import type { AgentConfig, Env } from "../../worker/src/types.ts";
 import { ApiError, extractApiError } from "../../worker/src/types.ts";
 import type { NetworkPolicy } from "../../worker/src/lib/network-policy.ts";
@@ -6,6 +6,19 @@ import { getAgentStub } from "../../worker/src/agent-do.ts";
 import { createCodemodeFsGlobals } from "../../worker/src/pi/tool-guards.ts";
 
 export * from "../../worker/src/index.ts";
+
+/** The runtime AgentDO plus a test-only look at its alarm jobs (agent/maintenance.ts keep-resident). */
+export class AgentDO extends RuntimeAgentDO {
+  async testAlarmJobs(): Promise<Array<{ id: string; fn: string; time: number; payload: string | null }>> {
+    try {
+      return this.ctx.storage.sql
+        .exec<{ id: string; fn: string; time: number; payload: string | null }>("SELECT id, fn, time, payload FROM camelrun_alarm_jobs")
+        .toArray();
+    } catch {
+      return [];
+    }
+  }
+}
 
 /** Test-only hooks into the container and lineage DOs; the production Worker has none of these routes. */
 export default {
@@ -17,6 +30,12 @@ export default {
       const namespace = env.CAMELFS_CONTAINER_DO!;
       const stub = namespace.get(namespace.idFromName(decodeURIComponent(blob[1]!)));
       return (stub as unknown as CamelfsContainerDO).readBlob(blob[2]!);
+    }
+    // An agent's alarm jobs (keep-resident).
+    const jobs = /^\/_test\/agent-alarm-jobs\/([^/]+)$/.exec(url.pathname);
+    if (jobs) {
+      const stub = getAgentStub(env, decodeURIComponent(jobs[1]!)) as unknown as AgentDO;
+      return Response.json(await stub.testAlarmJobs());
     }
     // Binds a container (by its key) to a VM id, as a boot's /mount does: proves a container serves one VM only.
     const init = /^\/_test\/container-init\/([^/]+)$/.exec(url.pathname);
