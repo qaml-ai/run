@@ -567,8 +567,8 @@ facade), `worker/src/compat/vault-oauth.ts` (the refresh), `worker/src/compat/op
   create a new credential). Session rules: the environment is `openai_hosted`, its `network.access` is not
   `disabled`, `environment.env` does not also set the name, each attached `secret_name` is unique (all `400`), and a
   credential with `unrestricted` networking needs `network.access: restricted` with explicit `allowed_domains`. Names
-  the sandbox needs are a `400` (`PATH`, `HOME`, the proxy and CA variables, and the `CAMELFS_`, `CAMELRUN_` and
-  `CODEX_` prefixes). Unlike OpenAI (which needs a new session), a rotation reaches a running session's next request:
+  the sandbox needs are a `400` (`PATH`, `HOME`, the proxy and CA variables, and the `CAMELFS_`, `CAMELRUN_`, `CODEX_`
+  and `CMA_GITHUB_TOKEN_` prefixes). Unlike OpenAI (which needs a new session), a rotation reaches a running session's next request:
   the gateway reads the secret for each request. When the gateway cannot substitute (the credential was deleted, its
   secret does not decrypt), the request is not sent and the sandbox gets `502` naming the variable. Details:
   `anthropic-managed-agents.md`, Environment variable credentials (the same gateway).

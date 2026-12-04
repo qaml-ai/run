@@ -5112,6 +5112,26 @@ export class PiAgentEngine {
     if (!(cfg.builtins ?? []).includes("bash")) {
       throw new ApiError(403, "tool_not_enabled", "Tool 'bash' is not enabled on this agent");
     }
+    return this.runSandboxCommand(cfg, command, opts);
+  }
+
+  /**
+   * A command the platform runs in the agent's sandbox to prepare its workspace (a Managed Agents session's GitHub
+   * clone, `AgentDO.runWorkspaceSetup`): the same VM, policy, billing and workspace commit as a bash call, whatever
+   * tools the agent has, and not part of its conversation.
+   */
+  async executeSetupCommand(
+    command: string,
+    timeoutSeconds: number,
+  ): Promise<{ exitCode: number; stdout: string; stderr: string; billableMs?: number }> {
+    return this.runSandboxCommand(this.host.getConfig(), command, { timeoutSeconds });
+  }
+
+  private async runSandboxCommand(
+    cfg: AgentConfig,
+    command: string,
+    opts?: Record<string, unknown>,
+  ): Promise<{ exitCode: number; stdout: string; stderr: string; commit?: string; billableMs?: number }> {
     const { isByok, model } = await this.assertVmComputeCredits(cfg);
     const pendingSettlements: Promise<void>[] = [];
     let recordedBillableMs = 0;

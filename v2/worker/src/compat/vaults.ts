@@ -26,6 +26,7 @@
  * a `vaultOAuth` reference, with which the agent's MCP client asks for a refresh when the server answers 401.
  */
 import { openSecretBound, sealSecretBound, vaultSecret } from "../crypto.ts";
+import { resolveGitHubTokens } from "./anthropic/github.ts";
 import {
   MAX_EGRESS_SECRETS,
   newEgressPlaceholder,
@@ -780,8 +781,10 @@ export async function resolveEgressCredentials(
   bindings: readonly EgressSecretBinding[],
 ): Promise<Map<string, EgressCredentialState>> {
   const out = new Map<string, EgressCredentialState>();
+  // `github_repository` session resources' tokens (compat/anthropic/github.ts), not vault credentials.
+  await resolveGitHubTokens(env, tenant, tenantId, bindings.filter((b) => b.kind === "github"), out);
   for (const prefix of ["cma", "oai"] as const) {
-    const mine = bindings.filter((b) => b.facade === prefix);
+    const mine = bindings.filter((b) => b.facade === prefix && b.kind !== "github");
     if (mine.length === 0) continue;
     const docs = await tenant.compatGetMany(`${prefix}.vault_credential`, mine.map((b) => b.credentialId));
     mine.forEach((b, i) => {

@@ -471,8 +471,58 @@ upload's id, and its `mount_path` is where the file is in the sandbox, `/mnt/ses
 `scope: { id: <session id>, type: "session" }`. It is a snapshot of the mount: deleting the upload leaves it, and it
 can be mounted into another session or used as an image `file` source. Deleting the resource leaves the copy listed
 (Anthropic does not document either way). `memory_store` resources are attached when the session is created (Memory stores below);
-`POST …/resources` with one is a 400, as at Anthropic. `github_repository` resources are a 400, and token rotation
-(`POST …/resources/:id`) is a 400 (only GitHub resources have tokens).
+`POST …/resources` with one is a 400, as at Anthropic. `github_repository` resources: GitHub repositories below.
+
+### GitHub repositories
+
+`{ type: "github_repository", url, authorization_token?, mount_path?, checkout? }` in `POST /v1/sessions` `resources`
+clones the repository into the session's workspace, as Managed Agents does. Implementation:
+`worker/src/compat/anthropic/github.ts`.
+
+- **Input.** As the vendor documents it: `url` is `https://github.com/<owner>/<repo>` without `.git` (SSH and other
+  forms are a 400 `invalid_request_error`); `authorization_token` 1-4096 characters (visible ASCII); `mount_path` a
+  directory under `/workspace` (default `/workspace/<repo>`); `checkout` `{type: "branch", name}` or
+  `{type: "commit", sha}` (7-64 hex), default the repository's default branch. At most 16 repositories a session, no
+  two at the same or nested paths, and not in a read-only workspace (403, as for files). Repositories are attached
+  when the session is created: `POST …/resources` with one is a 400.
+- **Shape.** The resource is the vendor's: `id` (`sesrsc_…`), `type`, `url`, `mount_path`, `checkout` (`null` when
+  none was given), `created_at`, `updated_at`. The token is never returned, by any read.
+- **The clone.** A real `git clone` in the session agent's own sandbox, as the sandbox user, with the same network
+  policy and workspace commit as the agent's `bash` (`AgentDO.runWorkspaceSetup`), so `.git` is a full clone the
+  agent commits in, fetches and pushes from, kept in the camelFS workspace across VMs. It starts when the session is
+  created; each turn waits for any clone not done yet before the agent runs (the first `user.message` request returns
+  once it has), and a clone that failed is tried again at the next turn. It works whatever tools the agent has. The
+  agent's instructions list the repositories and where they are.
+- **Clone failures** are `session.error` events with the vendor's repository error objects: `type`
+  `repository_clone_error`, `repository_authentication_error`, `repository_forbidden_error`,
+  `repository_not_found_error` or `repository_checkout_error` (from git's answer), `message` (git's last lines),
+  `repository_url`, and `retry_status: { type: "retrying" }`. As at Anthropic the turn goes on without the
+  repository. A `limited` environment whose `allowed_hosts` (or package managers) do not reach `github.com` cannot
+  clone: one `repository_clone_error` saying so, and no attempt. (Anthropic clones outside the sandbox's networking;
+  camelRun's clone is the sandbox's, so `github.com` must be allowed. Pushing needs it at both.)
+- **The token.** Sealed (AES-GCM under `VAULT_SECRET`, bound to the tenant and resource id) in its own document, never
+  in the session, the agent's config, the sandbox, events, the workspace or logs. The sandbox has a placeholder in
+  `CMA_GITHUB_TOKEN_<resource id suffix>`; the clone's `.git/config` sets a credential helper for `github.com` that
+  prints that variable (the variable's name, not its value, is in the file). The egress gateway puts the resource's
+  current token in place of the placeholder only on HTTPS requests to `github.com` and `api.github.com`, in headers,
+  including inside git's `Authorization: Basic` (decoded, replaced, encoded again; only for these bindings). Other
+  hosts, plain HTTP and bodies get the placeholder as it is. `gh` and `curl` with `$CMA_GITHUB_TOKEN_…` work against
+  `api.github.com` the same way. Without a token the clone asks for no credentials: a public repository clones, a
+  private one is a `repository_authentication_error`, and `git push` fails (the gateway refuses it, 502, not sent).
+- **Rotation.** `POST /v1/sessions/:id/resources/:resource_id` with `{ authorization_token }` (the only field; another
+  is `Failed to parse request body: unknown field`) re-seals the token and answers the resource with a new
+  `updated_at`. The gateway reads the token on every request, so the next git request uses the new one, in the same
+  sandbox; a resource created without a token can be given one this way. A file resource is a 400 (only GitHub
+  resources have tokens); an archived session's is a 400.
+- **Delete.** `DELETE …/resources/:id` deletes the token at once (a git request with its placeholder is refused from
+  then on, 502) and answers `session_resource_deleted`; the clone stays in the workspace. Archiving a session deletes
+  its tokens; deleting it deletes them too.
+- **Not done.** Skills in the repository's `.claude/skills` are not loaded (camelRun skills are attached to the agent),
+  and clones are not cached across sessions.
+- **Rollout.** The bindings are a marked part of the VM's egress key (`github:`), so an agent, lineage or container
+  object on code from before them is `503 sandbox_policy_unconfirmed` at session create or refuses the VM; a session
+  agent from before `runWorkspaceSetup` makes the turn a 503 (`overloaded_error`, nothing sent), never a turn without
+  its repositories.
 
 ### The session directory and output files
 
@@ -959,8 +1009,8 @@ As at Anthropic:
   is a result with neither location. Reads return both fields.
 - **`secret_name`** is unique among a vault's active credentials (`409`), fixed after create, and must be ASCII letters,
   digits and underscores, not starting with a digit. Names the sandbox needs are a `400`: `PATH`, `HOME`, the proxy and
-  CA variables (`HTTPS_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, …) and the `CAMELFS_`, `CAMELRUN_` and `CODEX_`
-  prefixes. When several vaults of a session have the name, the first vault in `vault_ids` wins.
+  CA variables (`HTTPS_PROXY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, …) and the `CAMELFS_`, `CAMELRUN_`, `CODEX_` and
+  `CMA_GITHUB_TOKEN_` (GitHub repositories) prefixes. When several vaults of a session have the name, the first vault in `vault_ids` wins.
 - **What does not work** (as at Anthropic): clients that compute something from the secret (a request signature such as
   AWS SigV4, `Authorization: Basic` with the placeholder inside base64) or validate its format locally; a token the
   service returns (an OAuth exchange) arrives in the sandbox as it is.
@@ -1104,7 +1154,7 @@ echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRu
 | `GET /v1/agents/:id/versions` | Supported | Newest first, paged |
 | `POST/GET /v1/environments`, `GET/POST/DELETE /v1/environments/:id`, `…/archive` | Supported | The list pages up to 1,000 (`limit`), as at Anthropic. `cloud` only (`self_hosted` is a 400); `limited` networking enforced; `packages` installed (apt from Debian trixie, pip, npm, cargo, go) |
 | `/v1/environments/:id/work/*` | Not supported | Self-hosted workers |
-| `POST /v1/sessions` | Partial | `agent` as id, `{type:"agent",version}` or `agent_with_overrides`; `initial_events`, `budget`, `metadata`, `title`, file and `memory_store` `resources`. `vault_ids` (Vaults above). GitHub resources and `deployment_id` are rejected |
+| `POST /v1/sessions` | Partial | `agent` as id, `{type:"agent",version}` or `agent_with_overrides`; `initial_events`, `budget`, `metadata`, `title`, file, `memory_store` and `github_repository` `resources` (GitHub repositories above). `vault_ids` (Vaults above). `deployment_id` is rejected |
 | `GET /v1/sessions/:id`, `GET /v1/sessions` | Supported | `agent_id`, `agent_version` (with `agent_id`), `created_at[gt\|gte\|lt\|lte]`, `memory_store_id`, `include_archived`, `statuses`, `order`. `deployment_id` lists nothing (camelRun has no deployments). `usage` covers camelRun's recent runs (last 64) |
 | `POST /v1/sessions/:id` (update) | Supported | `title`, `metadata`, `budget`, and `agent.tools` / `agent.mcp_servers` (session-local, below). `vault_ids` is rejected (create-only at Anthropic too). Any other field, top level or in `agent`, is `400 invalid_request_error` `Failed to parse request body: unknown field "<field>"`, as at Anthropic. Emits `session.updated` with the changed fields |
 | `DELETE /v1/sessions/:id`, `…/archive` | Supported | A running session is refused (400) for both, as at Anthropic: interrupt it first. Archiving ends the session: its status (and its primary thread's) is `terminated` and `session.status_terminated` is logged. Delete removes the camelRun agent |
@@ -1113,7 +1163,7 @@ echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRu
 | `GET /v1/sessions/:id/events/stream` | Supported | Anthropic's event sequence, with `session.thread_status_*`, `span.model_request_*`, `agent.thinking`, `session.usage`, `event_start`/`event_delta` previews with `event_deltas[]=agent.message`, and the `event_start` thinking marker with `event_deltas[]=agent.thinking` |
 | `POST/GET /v1/files`, `GET/DELETE /v1/files/:id` | Supported | 32 MB a file; `scope_id`, `ids[]`; uploaded files are not downloadable (as at Anthropic) |
 | `GET /v1/files/:id/content` | Supported | A 400 for uploaded files, as at Anthropic; session outputs (`/mnt/session/outputs/`) download, up to 32 MB |
-| `POST/GET /v1/sessions/:id/resources`, `GET/DELETE …/resources/:id` | Partial | `file` resources; the list includes `memory_store` resources. Adding a `memory_store` is a 400 (create-only, as at Anthropic); `github_repository` and token rotation are a 400 |
+| `POST/GET /v1/sessions/:id/resources`, `GET/DELETE …/resources/:id` | Supported | `file` resources; the list includes `memory_store` and `github_repository` resources. Adding a `memory_store` or a `github_repository` is a 400 (create-only, as at Anthropic). `POST …/resources/:id` rotates a GitHub repository's `authorization_token` |
 | `GET /v1/sessions/:id/threads`, `…/threads/:id`, `…/events`, `…/stream` | Supported | The primary thread and a multiagent session's child threads. Archiving a thread is a 400 |
 | `POST/GET /v1/memory_stores`, `GET/POST/DELETE /v1/memory_stores/:id`, `…/archive` | Supported | A camelFS repo per store (Memory stores above) |
 | `POST/GET /v1/memory_stores/:id/memories`, `GET/POST/PATCH/DELETE …/memories/:id` | Supported | Conflicts, preconditions, `path_prefix`, `depth`, `view` |
@@ -1130,6 +1180,8 @@ echoed with an `outcome_id` (`outc_…`). The session's run is graded by camelRu
 
 - **Multiagent: roster only.** No dynamic workflow runs and no advisor; threads that would need the session's client
   (custom tools, `always_ask`) are refused, and so are environments with packages (Multiagent sessions).
+- **GitHub repositories clone in the sandbox.** The environment's networking must reach `github.com`; a repository's
+  `.claude/skills` are not loaded; the first turn waits for the clone (GitHub repositories above).
 - **No `gem` packages** (the image has no Ruby; above). `apt` installs from Debian trixie only, not Ubuntu.
 - **Vault credentials.** A rotated or archived MCP credential reaches a session at its next event, not inside a turn
   already running (an OAuth refresh on a 401 is used at once; an `environment_variable` credential's rotation reaches
