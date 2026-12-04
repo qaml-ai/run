@@ -234,8 +234,6 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     timeout-minutes: 30
     runs-on: ubuntu-latest
-    env:
-      CONFORMANCE_VENDOR_DIR: ${{ runner.temp }}/conformance-vendor
     steps:
       - uses: actions/checkout@v6
         with: { fetch-depth: 2 }
@@ -258,8 +256,8 @@ jobs:
         run: npm run fetch
       - uses: actions/setup-go@v6
         with:
-          go-version-file: ${{ env.CONFORMANCE_VENDOR_DIR }}/terraform/go.mod
-          cache-dependency-path: ${{ env.CONFORMANCE_VENDOR_DIR }}/terraform/go.sum
+          go-version-file: conformance/.vendor/terraform/go.mod
+          cache-dependency-path: conformance/.vendor/terraform/go.sum
       - name: The vendors' SDK tests against a local Worker
         working-directory: conformance
         run: npm run run
