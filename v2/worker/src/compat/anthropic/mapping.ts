@@ -177,7 +177,26 @@ export function isObj(v: unknown): v is Json {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v);
 }
 
-/** Fills defaults so stored tools have the response shape (`configs` and `default_config` always present). */
+/**
+ * Every tool of a stored `agent_toolset_20260401`, resolved: its `configs` entry where it has one, else
+ * `default_config`. What the agent runs with. (Toolsets stored before configs were kept as sent already list all
+ * eight.)
+ */
+export function effectiveToolsetConfigs(toolset: Json): Json[] {
+  const def = (toolset.default_config ?? {}) as Json;
+  const enabled = def.enabled === undefined || def.enabled === null ? true : Boolean(def.enabled);
+  const policyDefault = (def.permission_policy as Json | undefined) ?? { type: "always_allow" };
+  const byName = new Map(((toolset.configs as Json[]) ?? []).map((c) => [c.name as string, c]));
+  return TOOLSET_TOOLS.map((name) => byName.get(name) ?? { enabled, name, permission_policy: policyDefault, type: name });
+}
+
+/**
+ * Fills defaults so stored tools have the response shape (`configs` and `default_config` always present). An
+ * `agent_toolset_20260401`'s `configs` are the entries sent, in their order, each resolved (`enabled` and
+ * `permission_policy` from `default_config` where left out), as Managed Agents answers them: Anthropic's Terraform
+ * provider compares the list it sent with the one it reads back. The effective set of all eight tools is
+ * `effectiveToolsetConfigs`.
+ */
 export function normalizeTools(raw: unknown, mcpServerNames: Set<string>): Json[] {
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw)) throw invalid("tools: expected an array");
@@ -196,17 +215,18 @@ export function normalizeTools(raw: unknown, mcpServerNames: Set<string>): Json[
         if (!isObj(c) || !TOOLSET_TOOLS.includes(c.name as ToolsetTool)) {
           throw invalid(`tools[${i}].configs: unknown tool '${String((c as Json)?.name)}'`);
         }
+        if (overrides.has(c.name as string)) throw invalid(`tools[${i}].configs: '${String(c.name)}' is configured twice`);
         overrides.set(c.name as string, c);
       }
-      const configs = TOOLSET_TOOLS.map((name) => {
-        const c = overrides.get(name) ?? {};
+      const configs = [...overrides.keys()].map((name) => {
+        const c = overrides.get(name)!;
         const cfg: Json = {
           enabled: c.enabled === undefined || c.enabled === null ? defaultConfig.enabled : Boolean(c.enabled),
           name,
           permission_policy: policy(c.permission_policy, defaultConfig.permission_policy),
           type: name,
         };
-        if (WEB_TOOL_OPTIONS[name]) Object.assign(cfg, normalizeWebToolOptions(name, c, `tools[${i}].configs`));
+        if (WEB_TOOL_OPTIONS[name as ToolsetTool]) Object.assign(cfg, normalizeWebToolOptions(name, c, `tools[${i}].configs`));
         return cfg;
       });
       out.push({ configs, default_config: defaultConfig, type: TOOLSET_TYPE });
@@ -447,7 +467,7 @@ export function camelConfigFor(agent: Json, opts: { model: ModelRoute; skills?: 
   const mcpToolsets = new Map<string, Json>();
   for (const t of toolsets) {
     if (t.type === TOOLSET_TYPE) {
-      for (const c of t.configs as Json[]) {
+      for (const c of effectiveToolsetConfigs(t)) {
         if (!c.enabled) continue;
         const m = TOOLSET_MAP[c.name as ToolsetTool];
         // Stored entries were validated when written; checked again so nothing malformed reaches the agent's object.

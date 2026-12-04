@@ -350,7 +350,8 @@ describe("the facades, driven by the official SDKs", () => {
     assert.deepEqual(search.user_location, { type: "approximate", country: "US", timezone: "America/Los_Angeles" });
     assert.deepEqual(fetchCfg.blocked_domains, ["ads.example.com"]);
     assert.equal(fetchCfg.max_content_tokens, 50_000);
-    assert.equal(configs.find((c) => c.name === "bash")!.allowed_domains, undefined, "options are only on the web tools");
+    // configs read back as sent: only the two web tools (bash and the rest take default_config, unlisted).
+    assert.deepEqual(configs.map((c) => c.name), ["web_search", "web_fetch"]);
     assert.deepEqual((await anthropic.beta.agents.retrieve(agent.id)).tools, agent.tools);
 
     const refused: Array<[unknown[], RegExp]> = [
