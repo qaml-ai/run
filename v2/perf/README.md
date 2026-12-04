@@ -20,14 +20,16 @@ Cold start fails when the head's median is:
 
 1. above `ceilingMs`, whatever else; or
 2. more than `tolerance` (10%) above `medianMs`, unless the base measured in the same run is above that limit too.
-   The baseline was measured on one machine; a slower runner, or a main that has already drifted, would otherwise
-   fail every PR. In that case the head is judged against the base alone; or
+   The baseline is measured on GitHub's `ubuntu-latest` runner, where CI runs it. A pool sprite is slower (about 314
+   ms against 187 ms), so `scripts/sprite-ci` runs are judged by this rule, and a main that has drifted would
+   otherwise fail every PR. In that case the head is judged against the base alone; or
 3. more than `tolerance` above the base measured in the same run.
 
 In CI the base is the PR's base commit (on a push to main, the previous main). The job checks it out next to the
 head, builds its bundle, and runs base and head interleaved (base, head, base, head…) on the same runner, so machine
-noise hits both. Startup on one machine still moves by about ±5% between rounds of 5 (two identical trees measured
-322 and 341 ms on one pool sprite); 10% keeps that from failing PRs, and a round over budget is measured again (`runs`
+noise hits both. Startup on one machine still moves between rounds of 5: on a GitHub runner the base and head of a
+no-op change measured 185.5 and 186.8 ms (runs from 180 to 196 ms); on a pool sprite two identical trees measured 322
+and 341 ms. 10% keeps that from failing PRs, and a round over budget is measured again (`runs`
 + 1 more, an odd total) and judged on all runs before the job fails. `scripts/sprite-ci` has no git history on the sprite, so it judges
 against the baseline and ceiling only.
 
