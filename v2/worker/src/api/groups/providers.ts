@@ -1,23 +1,39 @@
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { HttpServerRequest } from "effect/http";
 import { HttpApiBuilder, HttpApiEndpoint, HttpApiGroup } from "effect/http-api";
 import { CREDENTIAL_PROVIDER_PREFIX, validateCredentialRecordUpsert } from "../../browser-session/origin-credentials.ts";
-import { WorkerEnv } from "../../effect/config.ts";
 import { BadRequestError } from "../../effect/errors.ts";
 import { getTenantStub } from "../../tenant-rpc.ts";
 import { ApiError, type DeclaredModelSpec } from "../../types.ts";
 import type { CamelRunApi } from "../contract.ts";
-import { CamelRunAuthMiddleware, CurrentAuth, TenantScope } from "../middleware.ts";
-import { apiErrors, json, legacy, readJson } from "../support.ts";
+import { CamelRunAuthMiddleware, tenantRequest, tenantRpc, TenantScope } from "../middleware.ts";
+import { apiErrors, decodeOrBadRequest, json, legacy, readJson } from "../support.ts";
 
-const ALLOWED_API_STYLES = new Set([
-  "openai-chat",
-  "openai-responses",
-  "openai-codex",
-  "anthropic",
-  "gemini",
-]);
+const { optionalKey } = Schema;
+const nonEmptyTrimmedString = Schema.Trimmed.check(Schema.isNonEmpty());
+const nonEmpty = Schema.Trim.check(Schema.isNonEmpty());
+const trimmedString = Schema.decodeUnknownOption(Schema.Trim);
+const isRecord = Schema.is(Schema.Record(Schema.String, Schema.Unknown));
+const isHttps = Schema.is(Schema.String.check(Schema.isPattern(/^https:\/\//i)));
+const isLoopbackHttp = Schema.is(Schema.String.check(Schema.isPattern(/^http:\/\/127\.0\.0\.1:\d+/)));
+const aliasesSchema = Schema.Record(Schema.String, nonEmptyTrimmedString)
+  .check(Schema.isPropertyNames(nonEmptyTrimmedString));
+
+function parseHeaders(raw: unknown) {
+  if (raw === undefined || raw === null) return raw;
+  if (!isRecord(raw)) {
+    throw new ApiError(400, "invalid_request", "`headers` must be a map of header names to string values");
+  }
+  const message = "`headers` must map non-empty header names to non-empty strings";
+  const headers: Record<string, string> = {};
+  for (const [key, value] of Object.entries(raw)) {
+    const name = decodeOrBadRequest(nonEmpty, key, message);
+    headers[name] = decodeOrBadRequest(nonEmpty, value, message);
+  }
+  return headers;
+}
 
 function parseProviderUpsertBody(provider: string, body: {
   apiKey?: unknown;
@@ -27,31 +43,15 @@ function parseProviderUpsertBody(provider: string, body: {
   apiStyle?: unknown;
   models?: unknown;
 }) {
-  const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
-  const headersRaw = body.headers;
-  let headers: Record<string, string> | null | undefined = undefined;
-  if (headersRaw !== undefined) {
-    if (headersRaw === null) {
-      headers = null;
-    } else if (typeof headersRaw !== "object" || Array.isArray(headersRaw)) {
-      throw new ApiError(400, "invalid_request", "`headers` must be a map of header names to string values");
-    } else {
-      headers = {};
-      for (const [k, v] of Object.entries(headersRaw as Record<string, unknown>)) {
-        if (!k.trim() || typeof v !== "string" || !v.trim()) {
-          throw new ApiError(400, "invalid_request", "`headers` must map non-empty header names to non-empty strings");
-        }
-        headers[k.trim()] = v.trim();
-      }
-    }
-  }
-  const baseUrlText = typeof body.baseUrl === "string" ? body.baseUrl.trim() : "";
+  const apiKey = Option.getOrElse(trimmedString(body.apiKey), () => "");
+  const headers = parseHeaders(body.headers);
+  const baseUrlText = Option.getOrElse(trimmedString(body.baseUrl), () => "");
   if (provider === "exa" || provider === "brave" || provider === "parallel") {
     // A web_search provider: a key (or headers) and optionally an https endpoint of the tenant's own; nothing model-shaped.
     if (body.modelAliases !== undefined || body.apiStyle !== undefined) {
       throw new ApiError(400, "invalid_request", `${provider} is a web_search provider: \`modelAliases\` and \`apiStyle\` do not apply`);
     }
-    if (baseUrlText && !/^https:\/\//i.test(baseUrlText) && !/^http:\/\/127\.0\.0\.1:\d+/.test(baseUrlText)) {
+    if (baseUrlText && !isHttps(baseUrlText) && !isLoopbackHttp(baseUrlText)) {
       throw new ApiError(400, "invalid_request", `${provider}'s \`baseUrl\` must be an https URL`);
     }
   }
@@ -66,60 +66,45 @@ function parseProviderUpsertBody(provider: string, body: {
   } else if (!apiKey && (!headers || Object.keys(headers).length === 0)) {
     throw new ApiError(400, "invalid_request", "`apiKey` or non-empty `headers` is required");
   }
-  const aliases = body.modelAliases;
-  if (aliases !== undefined && (
-    aliases === null || typeof aliases !== "object" || Array.isArray(aliases) ||
-    Object.entries(aliases as Record<string, unknown>).some(([model, deployment]) =>
-      !model.trim() || model !== model.trim() || typeof deployment !== "string" ||
-      !deployment.trim() || deployment !== deployment.trim())
-  )) {
-    throw new ApiError(400, "invalid_request", "`modelAliases` must map model IDs to non-empty upstream model names");
-  }
-  let apiStyle: "openai-chat" | "openai-responses" | "openai-codex" | "anthropic" | "gemini" | null | undefined = undefined;
-  if (body.apiStyle !== undefined) {
-    if (body.apiStyle === null || body.apiStyle === "") {
-      apiStyle = null;
-    } else if (typeof body.apiStyle === "string" && ALLOWED_API_STYLES.has(body.apiStyle)) {
-      apiStyle = body.apiStyle as "openai-chat" | "openai-responses" | "openai-codex" | "anthropic" | "gemini";
-    } else {
-      throw new ApiError(400, "invalid_request", "`apiStyle` must be one of openai-chat, openai-responses, openai-codex, anthropic, gemini");
-    }
-  }
+  const modelAliases = body.modelAliases === undefined ? undefined : decodeOrBadRequest(
+    aliasesSchema, body.modelAliases, "`modelAliases` must map model IDs to non-empty upstream model names",
+  );
+  const style = body.apiStyle === undefined ? undefined : decodeOrBadRequest(
+    apiStyleInput, body.apiStyle, "`apiStyle` must be one of openai-chat, openai-responses, openai-codex, anthropic, gemini",
+  );
   return {
     apiKey,
-    baseUrl: typeof body.baseUrl === "string" ? body.baseUrl.trim() || null : null,
-    modelAliases: aliases as Record<string, string> | undefined,
+    baseUrl: baseUrlText || null,
+    modelAliases,
     headers,
-    apiStyle,
+    apiStyle: style === "" ? null : style,
     models: parseDeclaredModels(body.models),
   };
 }
 
-/** `models`: `{ "<model id>": { contextWindow, maxTokens, input?, reasoning? } }` for models the catalog lacks. */
+const positiveInt = Schema.Int.check(Schema.isGreaterThan(0));
+const modelInput = Schema.Literals(["text", "image"]);
+const declaredModel = Schema.Struct({
+  contextWindow: positiveInt,
+  maxTokens: positiveInt,
+  input: optionalKey(Schema.mutable(Schema.Array(modelInput)).check(Schema.isNonEmpty())),
+  reasoning: optionalKey(Schema.Boolean),
+}).check(Schema.makeFilter(({ contextWindow, maxTokens }) => maxTokens <= contextWindow));
+
+const declaredModels = Schema.Record(Schema.String, declaredModel).check(Schema.isPropertyNames(nonEmptyTrimmedString));
+
 function parseDeclaredModels(raw: unknown): Record<string, DeclaredModelSpec> | undefined {
   if (raw === undefined) return undefined;
-  const bad = () => new ApiError(400, "invalid_request", "`models` must map model IDs to { contextWindow, maxTokens, input?, reasoning? } with positive integer contextWindow and maxTokens");
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw bad();
+  const message = "`models` must map model IDs to { contextWindow, maxTokens, input?, reasoning? } with positive integer contextWindow and maxTokens";
+  const declared = decodeOrBadRequest(declaredModels, raw, message);
   const out: Record<string, DeclaredModelSpec> = {};
-  for (const [id, spec] of Object.entries(raw as Record<string, unknown>)) {
-    if (!id.trim() || id !== id.trim() || !spec || typeof spec !== "object" || Array.isArray(spec)) throw bad();
-    const { contextWindow, maxTokens, input, reasoning } = spec as Record<string, unknown>;
-    const posInt = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v > 0;
-    if (!posInt(contextWindow) || !posInt(maxTokens) || (maxTokens as number) > (contextWindow as number)) throw bad();
-    if (input !== undefined && (!Array.isArray(input) || input.length === 0 || input.some((m) => m !== "text" && m !== "image"))) throw bad();
-    if (reasoning !== undefined && typeof reasoning !== "boolean") throw bad();
-    out[id] = {
-      contextWindow: contextWindow as number,
-      maxTokens: maxTokens as number,
-      ...(input ? { input: input as Array<"text" | "image"> } : {}),
-      ...(reasoning !== undefined ? { reasoning: reasoning as boolean } : {}),
-    };
-  }
+  for (const [name, spec] of Object.entries(declared)) out[name] = spec;
   return out;
 }
 
 const strings = Schema.Record(Schema.String, Schema.String);
 const apiStyle = Schema.NullOr(Schema.Literals(["openai-chat", "openai-responses", "openai-codex", "anthropic", "gemini"]));
+const apiStyleInput = Schema.Union([apiStyle, Schema.Literal("")]);
 const models = Schema.Record(Schema.String, Schema.Struct({
   contextWindow: Schema.Number, maxTokens: Schema.Number,
   input: Schema.optionalKey(Schema.Array(Schema.Literals(["text", "image"]))),
@@ -169,15 +154,8 @@ export const ProvidersGroup = HttpApiGroup.make("providers").add(
   }).annotate(TenantScope, manage),
 ).middleware(CamelRunAuthMiddleware);
 
-const tenant = Effect.gen(function*() {
-  const env = yield* WorkerEnv;
-  const { tenantId } = yield* CurrentAuth;
-  return yield* legacy(() => getTenantStub(env, tenantId));
-});
-
 const upsert = Effect.fn("Providers.upsert")(function*(request: HttpServerRequest.HttpServerRequest, provider: string, scope?: string) {
-  const env = yield* WorkerEnv;
-  const { tenantId } = yield* CurrentAuth;
+  const { env, auth: { tenantId } } = yield* tenantRequest;
   return yield* legacy(async () => {
     if (scope !== undefined && (!scope || scope.length > 100)) {
       throw new ApiError(400, "invalid_request", "Key scope must be 1-100 characters");
@@ -193,33 +171,23 @@ const upsert = Effect.fn("Providers.upsert")(function*(request: HttpServerReques
   });
 });
 
+const list = Effect.fn("Providers.list")(function*(scope?: string) {
+  if (scope === "") return yield* new BadRequestError({ code: "invalid_request", message: "Key scope is required" });
+  const providers = yield* tenantRpc((target) => scope === undefined ? target.listProviders() : target.listProviders(scope));
+  return json(scope === undefined ? { providers } : { scope, providers });
+});
+
+function remove(name: string, run: (target: ReturnType<typeof getTenantStub>) => Promise<void>) {
+  return tenantRpc(run).pipe(Effect.as(json({ deleted: true })), Effect.withSpan(name));
+}
+
 export function providersHandlers(api: typeof CamelRunApi) {
   return HttpApiBuilder.group(api, "providers", (handlers) => handlers
     .handleRaw("upsert", ({ request, params }) => upsert(request, params.provider.toLowerCase()))
     .handleRaw("upsertScoped", ({ request, params }) => upsert(request, params.provider.toLowerCase(), params.scope.trim()))
-    .handleRaw("list", Effect.fn("Providers.list")(function*() {
-      const target = yield* tenant;
-      return json({ providers: yield* legacy(() => target.listProviders()) });
-    }))
-    .handleRaw("listScoped", Effect.fn("Providers.listScoped")(function*({ params }: { params: { scope: string } }) {
-      const scope = params.scope.trim();
-      if (!scope) return yield* new BadRequestError({ code: "invalid_request", message: "Key scope is required" });
-      const target = yield* tenant;
-      return json({ scope, providers: yield* legacy(() => target.listProviders(scope)) });
-    }))
-    .handleRaw("delete", Effect.fn("Providers.delete")(function*({ params }: { params: { provider: string } }) {
-      const target = yield* tenant;
-      yield* legacy(() => target.deleteProvider(params.provider));
-      return json({ deleted: true });
-    }))
-    .handleRaw("deleteScoped", Effect.fn("Providers.deleteScoped")(function*({ params }: { params: { provider: string; scope: string } }) {
-      const target = yield* tenant;
-      yield* legacy(() => target.deleteProvider(params.provider, params.scope.trim()));
-      return json({ deleted: true });
-    }))
-    .handleRaw("deleteScope", Effect.fn("Providers.deleteScope")(function*({ params }: { params: { scope: string } }) {
-      const target = yield* tenant;
-      yield* legacy(() => target.deleteKeyScope(params.scope.trim()));
-      return json({ deleted: true });
-    })));
+    .handleRaw("list", () => list())
+    .handleRaw("listScoped", ({ params }) => list(params.scope.trim()))
+    .handleRaw("delete", ({ params }) => remove("Providers.delete", (target) => target.deleteProvider(params.provider)))
+    .handleRaw("deleteScoped", ({ params }) => remove("Providers.deleteScoped", (target) => target.deleteProvider(params.provider, params.scope.trim())))
+    .handleRaw("deleteScope", ({ params }) => remove("Providers.deleteScope", (target) => target.deleteKeyScope(params.scope.trim()))));
 }

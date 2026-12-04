@@ -4,8 +4,10 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { FindMyWay, HttpRouter, HttpServer, HttpServerError, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { HttpApiBuilder } from "effect/http-api";
+import { SCAN_LOGIN_PATH } from "../../../shared/scan-login.ts";
 import { AccountSettings } from "../account-settings.ts";
 import { Auth } from "../auth.ts";
+import { handleAgentCore, isAgentCorePath } from "../compat/agentcore/routes.ts";
 import { WorkerEnv, workerConfigProvider } from "../effect/config.ts";
 import { domainErrorResponse } from "../effect/errors.ts";
 import { ApiErrorEnvelope } from "../effect/http-api.ts";
@@ -14,9 +16,9 @@ import { DeepHealth } from "../health-deep.ts";
 import { Models } from "../models.ts";
 import { oauthRoutes } from "../oauth.ts";
 import { opsRoutes } from "../ops-api.ts";
+import { handleScanLogin, handleScanLoginAdmin, SCAN_LOGIN_ADMIN_PATH } from "../scan-login.ts";
 import type { Env } from "../types.ts";
 import { CamelRunApi } from "./contract.ts";
-import { entryResponse } from "./entry-routes.ts";
 import { accountHandlers } from "./groups/account.ts";
 import { agentRoutes } from "./groups/agents.ts";
 import { billingHandlers } from "./groups/billing.ts";
@@ -26,7 +28,6 @@ import { compatibilityRoutes } from "./groups/compatibility.ts";
 import { consoleRoutes } from "./groups/console.ts";
 import { definitionsHandlers } from "./groups/definitions.ts";
 import { healthHandlers } from "./groups/health.ts";
-import { hostedMcpRoutes } from "./groups/hosted-mcp.ts";
 import { mediaRoutes } from "./groups/media.ts";
 import { modelsHandlers } from "./groups/models.ts";
 import { providersHandlers } from "./groups/providers.ts";
@@ -153,6 +154,15 @@ function canMatchRoute(path: string, method: string) {
   return !path.endsWith("/") && !path.includes("//");
 }
 
+// These routes dispatch on the original URL and own their response.
+function entryResponse(request: Request, env: Env, ctx: ExecutionContext, dispatch: WorkerRequestState["Service"]["dispatch"]) {
+  const { pathname } = new URL(request.url);
+  if (pathname === SCAN_LOGIN_PATH) return handleScanLogin(request, env);
+  if (pathname === SCAN_LOGIN_ADMIN_PATH) return handleScanLoginAdmin(request, env);
+  if (isAgentCorePath(pathname)) return handleAgentCore(request, env, ctx, dispatch);
+  return null;
+}
+
 const requestRuntime = HttpRouter.middleware((next) => Effect.gen(function* () {
   const env = yield* WorkerEnv;
   return yield* withTelemetry(env, Effect.gen(function* () {
@@ -206,7 +216,7 @@ const apiRoutes = HttpApiBuilder.layer(CamelRunApi, { openapiPath }).pipe(
 );
 const routes = Layer.mergeAll(
   apiRoutes, requestRuntime, oauthRoutes, opsRoutes,
-  compatibilityRoutes(tryCamelRunApi), hostedMcpRoutes, camelfsInternalRoutes, tenantRoutes, agentRoutes,
+  compatibilityRoutes(tryCamelRunApi), camelfsInternalRoutes, tenantRoutes, agentRoutes,
   statelessRunRoutes, consoleRoutes, channelsRoutes, toolCallbacksRoutes, mediaRoutes, webhooksRoutes,
 );
 

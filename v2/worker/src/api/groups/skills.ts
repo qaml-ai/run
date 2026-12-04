@@ -2,12 +2,11 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { HttpRouter, type HttpServerRequest } from "effect/http";
 import { HttpApiBuilder, HttpApiEndpoint, HttpApiGroup } from "effect/http-api";
-import { WorkerEnv } from "../../effect/config.ts";
 import { NotFoundError } from "../../effect/errors.ts";
 import { getSkillStore, type SkillUpsertInput } from "../../skills.ts";
 import { ApiError } from "../../types.ts";
 import type { CamelRunApi } from "../contract.ts";
-import { CamelRunAuthMiddleware, CurrentAuth } from "../middleware.ts";
+import { CamelRunAuthMiddleware, tenantRequest } from "../middleware.ts";
 import { apiErrors, json, legacy, optionalQuery, query, readJson } from "../support.ts";
 
 export const skillsPath = "/v2/skills";
@@ -50,8 +49,7 @@ const skillSlug = Effect.map(HttpRouter.RouteContext, ({ params }) => {
 export function skillsHandlers(api: typeof CamelRunApi) {
   return HttpApiBuilder.group(api, "skills", (group) => group
     .handle("listSkills", Effect.fn("Skills.list")(function* ({ request }: { request: HttpServerRequest.HttpServerRequest }) {
-      const env = yield* WorkerEnv;
-      const { tenantId } = yield* CurrentAuth;
+      const { env, auth: { tenantId } } = yield* tenantRequest;
       const skills = yield* legacy(() => getSkillStore(env).listSkills(tenantId, {
         prefix: query(request, "prefix") || undefined,
         tag: query(request, "tag") || undefined,
@@ -59,8 +57,7 @@ export function skillsHandlers(api: typeof CamelRunApi) {
       return json({ skills });
     }))
     .handleRaw("putSkill", Effect.fn("Skills.put")(function* ({ request }: { request: HttpServerRequest.HttpServerRequest }) {
-      const env = yield* WorkerEnv;
-      const { tenantId } = yield* CurrentAuth;
+      const { env, auth: { tenantId } } = yield* tenantRequest;
       const slug = yield* skillSlug;
       return yield* legacy(async () => {
         const body = await readJson(request).catch(() => null) as SkillUpsertInput | null;
@@ -71,16 +68,14 @@ export function skillsHandlers(api: typeof CamelRunApi) {
       });
     }))
     .handle("getSkill", Effect.fn("Skills.get")(function* () {
-      const env = yield* WorkerEnv;
-      const { tenantId } = yield* CurrentAuth;
+      const { env, auth: { tenantId } } = yield* tenantRequest;
       const slug = yield* skillSlug;
       const skill = yield* legacy(() => getSkillStore(env).getSkill(tenantId, slug));
       if (!skill) return yield* new NotFoundError({ code: "skill_not_found", message: `Skill '${slug}' not found` });
       return json(skill);
     }))
     .handle("deleteSkill", Effect.fn("Skills.delete")(function* () {
-      const env = yield* WorkerEnv;
-      const { tenantId } = yield* CurrentAuth;
+      const { env, auth: { tenantId } } = yield* tenantRequest;
       const slug = yield* skillSlug;
       const { deleted } = yield* legacy(() => getSkillStore(env).deleteSkill(tenantId, slug));
       return json({ ok: true, deleted });

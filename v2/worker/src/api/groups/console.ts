@@ -1,5 +1,6 @@
 import * as Layer from "effect/Layer";
-import { verifyAdminHeader } from "../../auth.ts";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { hashPassword, openSecret, randomId, sha256Hex, verifyPassword, vaultSecret } from "../../crypto.ts";
 import { recordOpsTenantRegistration } from "../../ops-api.ts";
 import { SELF_SERVE_INFRA_CREDIT_USD, normalizeSignupSource, recordSignupSourceOnce } from "../../ops-metadata.ts";
@@ -20,7 +21,7 @@ import {
   type V1ClaimOutcome,
   type V1Match,
 } from "../../v1-migration.ts";
-import { route, type RouteInput } from "../routes.ts";
+import { adminRoute, type RouteInput } from "../routes.ts";
 import { readJson, webJson } from "../support.ts";
 
 // ---- 5. Console Accounts (DO-backed, zero Postgres, admin-authenticated for ingress) ----
@@ -29,21 +30,37 @@ const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
 const DUMMY_PASSWORD_HASH = "0".repeat(64);
 const DUMMY_PASSWORD_SALT = "0".repeat(32);
 
-function consoleAuthContext(raw: { ip?: unknown; asn?: unknown; hostname?: unknown } | undefined) {
+const isString = Schema.is(Schema.String);
+const isIp = Schema.is(Schema.String.check(Schema.isMaxLength(64)));
+const isAsn = Schema.is(Schema.Number.check(Schema.makeFilter(Number.isInteger), Schema.isGreaterThanOrEqualTo(0)));
+const decodeProvider = Schema.decodeUnknownOption(Schema.Literals(["github", "google"]));
+const isEmail = Schema.is(Schema.String.check(Schema.isMaxLength(254), Schema.isPattern(/^[^\s@]+@[^\s@]+\.[^\s@]+$/)));
+const trimmed = (raw: unknown) => isString(raw) ? raw.trim() || null : null;
+const normalizeConsoleEmail = (raw: unknown) => {
+  const email = trimmed(raw)?.toLowerCase();
+  return isEmail(email) ? email : null;
+};
+const normalizeVerifiedEmails = (raw: unknown) => Array.isArray(raw)
+  ? raw.map(normalizeConsoleEmail).filter((email): email is string => email !== null)
+  : [];
+
+function consoleAuthContext(input: unknown) {
+  const { ip, asn, hostname } = (input ?? {}) as { ip?: unknown; asn?: unknown; hostname?: unknown };
   return {
-    ip: typeof raw?.ip === "string" && raw.ip.length <= 64 ? raw.ip : "unknown",
-    ...(typeof raw?.asn === "number" && Number.isInteger(raw.asn) && raw.asn >= 0 ? { asn: raw.asn } : {}),
-    hostname: typeof raw?.hostname === "string" ? raw.hostname : "",
+    ip: isIp(ip) ? ip : "unknown",
+    ...(isAsn(asn) ? { asn } : {}),
+    hostname: isString(hostname) ? hostname : "",
   };
 }
 
-function normalizeConsoleEmail(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
-  const trimmed = raw.trim().toLowerCase();
-  if (!trimmed || trimmed.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
-    return null;
+const readConsoleBody = <K extends string>(request: Request) =>
+  readJson<Partial<Record<K, unknown>>>(request).catch((): Partial<Record<K, unknown>> => ({}));
+
+function signupSourceFromBody({ signupSource, ref, from }: { signupSource?: unknown; ref?: unknown; from?: unknown }) {
+  if (signupSource && typeof signupSource === "object" && !Array.isArray(signupSource)) {
+    return normalizeSignupSource(signupSource);
   }
-  return trimmed;
+  return ref !== undefined || from !== undefined ? normalizeSignupSource({ ref, from }) : null;
 }
 
 async function selfServeSignupCredits(env: Env, email: string, tenantId: string) {
@@ -93,8 +110,27 @@ async function committedConsoleKey(
   return await getTenantStub(env, tenantId).verifyApiKey(await sha256Hex(winner)) ? winner : key.apiKey;
 }
 
-async function authConfig({ request, env }: RouteInput<"/v2/admin/console/auth-config">) {
-  if (!verifyAdminHeader(env, request)) throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
+async function refreshCommittedConsoleKey(
+  env: Env,
+  accounts: ReturnType<typeof getTenantStub>,
+  account: { id: string; tenantId: string; sealedConsoleKey: string | null },
+  displayName: string,
+  identityKeys: string[],
+) {
+  const key = await ensureTenantConsoleKey(env, account.tenantId, displayName, account.sealedConsoleKey);
+  if (account.sealedConsoleKey && !key.rotated) return key.apiKey;
+  const saved = await accounts.saveConsoleAccount({
+    accountId: account.id,
+    tenantId: account.tenantId,
+    identityKeys,
+    sealedConsoleKey: key.sealedConsoleKey,
+    replaceConsoleKey: key.rotated,
+    previousSealedConsoleKey: account.sealedConsoleKey,
+  });
+  return committedConsoleKey(env, account.tenantId, key, saved.sealedConsoleKey, account.sealedConsoleKey);
+}
+
+async function authConfig({ env }: RouteInput<"/v2/admin/console/auth-config">) {
   return webJson({
     signupMode: signupMode(env),
     turnstileSiteKey: env.TURNSTILE_SITE_KEY && env.TURNSTILE_SECRET ? env.TURNSTILE_SITE_KEY : null,
@@ -102,44 +138,21 @@ async function authConfig({ request, env }: RouteInput<"/v2/admin/console/auth-c
 }
 
 async function oauthLogin({ request, env, fetch }: RouteInput<"/v2/admin/console/oauth-login">) {
-  if (!verifyAdminHeader(env, request)) {
-    throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
-  }
-  const body = (await readJson(request).catch(() => ({}))) as {
-    provider?: unknown;
-    emailVerified?: unknown;
-    emailVerificationUnavailable?: unknown;
-    verifiedEmails?: unknown;
-    authContext?: { ip?: unknown; asn?: unknown; hostname?: unknown };
-    turnstileToken?: unknown;
-    inviteCode?: unknown;
-    externalId?: unknown;
-    email?: unknown;
-    login?: unknown;
-    name?: unknown;
-    signupSource?: unknown;
-    ref?: unknown;
-    from?: unknown;
-  };
-  const provider = body.provider === "github" || body.provider === "google" ? body.provider : null;
-  const externalId = typeof body.externalId === "string" ? body.externalId.trim() : "";
+  const body = await readConsoleBody<
+    "provider" | "externalId" | "emailVerified" | "emailVerificationUnavailable" | "verifiedEmails" |
+    "authContext" | "inviteCode" | "email" | "login" | "name" | "signupSource" | "ref" | "from"
+  >(request);
+  const provider = Option.getOrUndefined(decodeProvider(body.provider));
+  const externalId = trimmed(body.externalId);
   if (!provider || !externalId) {
     throw new ApiError(400, "invalid_request", "`provider` ('github' | 'google') and `externalId` are required");
   }
   const email = body.emailVerified === true ? normalizeConsoleEmail(body.email) : null;
-  const verifiedEmails = provider === "github" && Array.isArray(body.verifiedEmails)
-    ? body.verifiedEmails.map(normalizeConsoleEmail).filter((value): value is string => value !== null)
-    : [];
+  const verifiedEmails = provider === "github" ? normalizeVerifiedEmails(body.verifiedEmails) : [];
   if (email && !verifiedEmails.includes(email)) verifiedEmails.push(email);
-  const login = typeof body.login === "string" && body.login.trim() ? body.login.trim() : email;
-  const name = typeof body.name === "string" && body.name.trim() ? body.name.trim() : null;
-  const rawSource =
-    body.signupSource && typeof body.signupSource === "object" && !Array.isArray(body.signupSource)
-      ? (body.signupSource as { ref?: unknown; from?: unknown; referrer?: unknown })
-      : body.ref !== undefined || body.from !== undefined
-        ? { ref: body.ref, from: body.from }
-        : null;
-  const signupSource = rawSource ? normalizeSignupSource(rawSource) : null;
+  const login = trimmed(body.login) ?? email;
+  const name = trimmed(body.name);
+  const signupSource = signupSourceFromBody(body);
 
   const providerIdentity = `${provider}:${externalId}`;
   const identityKeys = [providerIdentity];
@@ -252,24 +265,9 @@ async function oauthLogin({ request, env, fetch }: RouteInput<"/v2/admin/console
     unclaimedGithubLogin,
     rejectPasswordLink: true,
   });
-  let resolvedApiKey: string;
-  if (saved.tenantId === tenantId) {
-    resolvedApiKey = await committedConsoleKey(env, tenantId, consoleKey, saved.sealedConsoleKey, existing?.sealedConsoleKey);
-  } else {
-    const ensured = await ensureTenantConsoleKey(env, saved.tenantId, saved.name ?? displayName, saved.sealedConsoleKey);
-    resolvedApiKey = ensured.apiKey;
-    if (!saved.sealedConsoleKey || ensured.rotated) {
-      const updated = await accountsStub.saveConsoleAccount({
-        accountId: saved.id,
-        tenantId: saved.tenantId,
-        identityKeys: saveIdentityKeys,
-        sealedConsoleKey: ensured.sealedConsoleKey,
-        replaceConsoleKey: ensured.rotated,
-        previousSealedConsoleKey: saved.sealedConsoleKey,
-      });
-      resolvedApiKey = await committedConsoleKey(env, saved.tenantId, ensured, updated.sealedConsoleKey, saved.sealedConsoleKey);
-    }
-  }
+  const resolvedApiKey = saved.tenantId === tenantId
+    ? await committedConsoleKey(env, tenantId, consoleKey, saved.sealedConsoleKey, existing?.sealedConsoleKey)
+    : await refreshCommittedConsoleKey(env, accountsStub, saved, saved.name ?? displayName, saveIdentityKeys);
   await recordOpsTenantRegistration(env, {
     tenantId: saved.tenantId,
     name: saved.name ?? displayName,
@@ -305,23 +303,12 @@ async function oauthLogin({ request, env, fetch }: RouteInput<"/v2/admin/console
 }
 
 async function passwordSignup({ request, env }: RouteInput<"/v2/admin/console/password-signup">) {
-  if (!verifyAdminHeader(env, request)) {
-    throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
-  }
   if (signupMode(env) === "oauth_only") {
     throw new ApiError(403, "oauth_signup_required", "Create your account with GitHub or Google. Existing accounts can still sign in with email and password.");
   }
-  const body = (await readJson(request).catch(() => ({}))) as {
-    email?: unknown;
-    authContext?: { ip?: unknown; asn?: unknown; hostname?: unknown };
-    turnstileToken?: unknown;
-    inviteCode?: unknown;
-    password?: unknown;
-    name?: unknown;
-    signupSource?: unknown;
-    ref?: unknown;
-    from?: unknown;
-  };
+  const body = await readConsoleBody<
+    "email" | "authContext" | "turnstileToken" | "inviteCode" | "password" | "name" | "signupSource" | "ref" | "from"
+  >(request);
   const email = normalizeConsoleEmail(body.email);
   if (!email) {
     throw new ApiError(400, "invalid_email", "Enter a valid email address");
@@ -330,18 +317,12 @@ async function passwordSignup({ request, env }: RouteInput<"/v2/admin/console/pa
   const context = consoleAuthContext(body.authContext);
   await verifyTurnstile(env, { ...context, token: body.turnstileToken, action: "signup" });
   await enforceAuthRateLimit(env, { kind: "signup", ...context });
-  const password = typeof body.password === "string" ? body.password : "";
+  const password = isString(body.password) ? body.password : "";
   if (password.length < 8 || password.length > 256) {
     throw new ApiError(400, "invalid_password", "Password must be between 8 and 256 characters");
   }
-  const name = typeof body.name === "string" && body.name.trim() ? body.name.trim().slice(0, 120) : null;
-  const rawSource =
-    body.signupSource && typeof body.signupSource === "object" && !Array.isArray(body.signupSource)
-      ? (body.signupSource as { ref?: unknown; from?: unknown; referrer?: unknown })
-      : body.ref !== undefined || body.from !== undefined
-        ? { ref: body.ref, from: body.from }
-        : null;
-  const signupSource = rawSource ? normalizeSignupSource(rawSource) : null;
+  const name = trimmed(body.name)?.slice(0, 120) ?? null;
+  const signupSource = signupSourceFromBody(body);
 
   const accountsStub = getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME);
   const existing = await accountsStub.lookupConsoleAccount({ identityKeys: [`email:${email}`], email });
@@ -409,15 +390,12 @@ async function passwordSignup({ request, env }: RouteInput<"/v2/admin/console/pa
 }
 
 async function passwordLogin({ request, env }: RouteInput<"/v2/admin/console/password-login">) {
-  if (!verifyAdminHeader(env, request)) {
-    throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
-  }
-  const body = (await readJson(request).catch(() => ({}))) as { email?: unknown; password?: unknown; authContext?: { ip?: unknown; asn?: unknown; hostname?: unknown }; turnstileToken?: unknown };
+  const body = await readConsoleBody<"email" | "password" | "authContext" | "turnstileToken">(request);
   const email = normalizeConsoleEmail(body.email);
   const context = consoleAuthContext(body.authContext);
   await verifyTurnstile(env, { ...context, token: body.turnstileToken, action: "signin" });
   await enforceAuthRateLimit(env, { kind: "signin", ...context });
-  const password = typeof body.password === "string" ? body.password : "";
+  const password = isString(body.password) ? body.password : "";
   if (!email || !password || password.length > 256) {
     throw new ApiError(401, "unauthorized", "Wrong email or password");
   }
@@ -433,27 +411,10 @@ async function passwordLogin({ request, env }: RouteInput<"/v2/admin/console/pas
     throw new ApiError(401, "unauthorized", "Wrong email or password");
   }
 
-  const consoleKey = await ensureTenantConsoleKey(
-    env,
-    existing.tenantId,
-    existing.name || existing.email || existing.tenantId,
-    existing.sealedConsoleKey,
-  );
-  let resolvedApiKey = consoleKey.apiKey;
-  if (!existing.sealedConsoleKey || consoleKey.rotated) {
-    const saved = await accountsStub.saveConsoleAccount({
-      accountId: existing.id,
-      tenantId: existing.tenantId,
-      identityKeys: [`email:${email}`],
-      sealedConsoleKey: consoleKey.sealedConsoleKey,
-      replaceConsoleKey: consoleKey.rotated,
-      previousSealedConsoleKey: existing.sealedConsoleKey,
-    });
-    resolvedApiKey = await committedConsoleKey(env, existing.tenantId, consoleKey, saved.sealedConsoleKey, existing.sealedConsoleKey);
-  }
+  const apiKey = await refreshCommittedConsoleKey(env, accountsStub, existing, existing.name || existing.email || existing.tenantId, [`email:${email}`]);
   return webJson({
     tenantId: existing.tenantId,
-    apiKey: resolvedApiKey,
+    apiKey,
     email: existing.email,
     login: existing.login ?? existing.email,
     name: existing.name,
@@ -461,18 +422,8 @@ async function passwordLogin({ request, env }: RouteInput<"/v2/admin/console/pas
 }
 
 async function linkConsoleAccount({ request, env }: RouteInput<"/v2/admin/console/link">) {
-  if (!verifyAdminHeader(env, request)) {
-    throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
-  }
-  const body = (await readJson(request).catch(() => ({}))) as {
-    tenantId?: unknown;
-    email?: unknown;
-    githubLogin?: unknown;
-    githubId?: unknown;
-    googleSub?: unknown;
-    name?: unknown;
-  };
-  const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
+  const body = await readConsoleBody<"tenantId" | "email" | "githubLogin" | "githubId" | "googleSub" | "name">(request);
+  const tenantId = trimmed(body.tenantId);
   if (!tenantId) {
     throw new ApiError(400, "invalid_request", "`tenantId` is required");
   }
@@ -480,10 +431,10 @@ async function linkConsoleAccount({ request, env }: RouteInput<"/v2/admin/consol
     throw new ApiError(403, "forbidden", "Scan accounts cannot be linked to console identities");
   }
   const email = normalizeConsoleEmail(body.email);
-  const githubLogin = typeof body.githubLogin === "string" && body.githubLogin.trim() ? body.githubLogin.trim() : null;
-  const githubId = typeof body.githubId === "string" && body.githubId.trim() ? body.githubId.trim() : null;
-  const googleSub = typeof body.googleSub === "string" && body.googleSub.trim() ? body.googleSub.trim() : null;
-  const name = typeof body.name === "string" && body.name.trim() ? body.name.trim() : null;
+  const githubLogin = trimmed(body.githubLogin);
+  const githubId = trimmed(body.githubId);
+  const googleSub = trimmed(body.googleSub);
+  const name = trimmed(body.name);
 
   const identityKeys: string[] = [];
   if (email) identityKeys.push(`email:${email}`);
@@ -524,17 +475,14 @@ async function linkConsoleAccount({ request, env }: RouteInput<"/v2/admin/consol
 // "Link a previous camelRun account": the console proves another provider identity while signed in; the same claim
 // runs into the signed-in tenant. Only stable provider ids and provider-verified emails match, never a username.
 async function linkV1Account({ request, env, fetch }: RouteInput<"/v2/admin/console/v1-link">) {
-  if (!verifyAdminHeader(env, request)) throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
   if (!v1MigrationEnabled(env)) throw new ApiError(409, "v1_migration_off", "Linking previous camelRun accounts is not enabled on this deployment.");
-  const body = (await readJson(request).catch(() => ({}))) as { tenantId?: unknown; provider?: unknown; externalId?: unknown; verifiedEmails?: unknown };
-  const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
-  const provider = body.provider === "github" || body.provider === "google" ? body.provider : null;
-  const externalId = typeof body.externalId === "string" ? body.externalId.trim() : "";
+  const body = await readConsoleBody<"tenantId" | "provider" | "externalId" | "verifiedEmails">(request);
+  const tenantId = trimmed(body.tenantId);
+  const provider = Option.getOrUndefined(decodeProvider(body.provider));
+  const externalId = trimmed(body.externalId);
   if (!tenantId || !provider || !externalId) throw new ApiError(400, "invalid_request", "`tenantId`, `provider` and `externalId` are required");
   if (!(await getTenantStub(env, tenantId).getProfile())) throw new ApiError(404, "tenant_not_found", "Tenant not found");
-  const verifiedEmails = Array.isArray(body.verifiedEmails)
-    ? body.verifiedEmails.map(normalizeConsoleEmail).filter((value): value is string => value !== null)
-    : [];
+  const verifiedEmails = normalizeVerifiedEmails(body.verifiedEmails);
   const index = await loadV1ExportIndex(env);
   const matches = index ? matchV1Tenants(index, await v1IdentityKeys({ provider, externalId, verifiedEmails })) : [];
   const outcomes = matches.length ? await claimV1Migrations(env, { v2Tenant: tenantId, matches, fetchSelf: fetch }) : [];
@@ -550,8 +498,7 @@ async function v1MigrationTarget(env: Env, keys: string[]): Promise<string | nul
 }
 
 // Dry run: what claiming this v1 account would migrate, and into which v2 tenant. Changes nothing.
-async function previewV1Migration({ request, env, params }: RouteInput<"/v2/admin/ops/v1-migration/:v1tenant">) {
-  if (!verifyAdminHeader(env, request)) throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
+async function previewV1Migration({ env, params }: RouteInput<"/v2/admin/ops/v1-migration/:v1tenant">) {
   const v1Tenant = params.v1tenant;
   const record = await loadV1ExportTenant(env, v1Tenant);
   if (!record) throw new ApiError(404, "not_found", `No v1 export for '${v1Tenant}'`);
@@ -569,14 +516,13 @@ async function previewV1Migration({ request, env, params }: RouteInput<"/v2/admi
 // Runs the claim for a named v1 account: into `v2TenantId`, else the v2 account its provider identity already
 // signs in to, else a new tenant linked to that identity (so the owner's first sign-in lands in it).
 async function migrateV1Account({ request, env, fetch, params }: RouteInput<"/v2/admin/ops/v1-migration/:v1tenant">) {
-  if (!verifyAdminHeader(env, request)) throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
   const v1Tenant = params.v1tenant;
-  const body = (await readJson(request).catch(() => ({}))) as { v2TenantId?: unknown };
+  const body = await readConsoleBody<"v2TenantId">(request);
   const record = await loadV1ExportTenant(env, v1Tenant);
   if (!record) throw new ApiError(404, "not_found", `No v1 export for '${v1Tenant}'`);
   if (record.status !== "eligible") throw new ApiError(409, "v1_account_not_eligible", `v1 account '${v1Tenant}' is ${record.status}`);
   const keys = v1ProactiveIdentityKeys(record);
-  let v2Tenant = typeof body.v2TenantId === "string" && body.v2TenantId.trim() ? body.v2TenantId.trim() : await v1MigrationTarget(env, keys);
+  let v2Tenant = trimmed(body.v2TenantId) ?? await v1MigrationTarget(env, keys);
   let created = false;
   if (v2Tenant) {
     if (!(await getTenantStub(env, v2Tenant).getProfile())) throw new ApiError(404, "tenant_not_found", `Tenant '${v2Tenant}' not found`);
@@ -607,12 +553,12 @@ async function migrateV1Account({ request, env, fetch, params }: RouteInput<"/v2
 }
 
 export const consoleRoutes = Layer.mergeAll(
-  route("POST", "/v2/admin/console/auth-config", authConfig),
-  route("POST", "/v2/admin/console/oauth-login", oauthLogin),
-  route("POST", "/v2/admin/console/password-signup", passwordSignup),
-  route("POST", "/v2/admin/console/password-login", passwordLogin),
-  route("POST", "/v2/admin/console/link", linkConsoleAccount),
-  route("POST", "/v2/admin/console/v1-link", linkV1Account),
-  route("GET", "/v2/admin/ops/v1-migration/:v1tenant", previewV1Migration),
-  route("POST", "/v2/admin/ops/v1-migration/:v1tenant", migrateV1Account),
+  adminRoute("POST", "/v2/admin/console/auth-config", authConfig),
+  adminRoute("POST", "/v2/admin/console/oauth-login", oauthLogin),
+  adminRoute("POST", "/v2/admin/console/password-signup", passwordSignup),
+  adminRoute("POST", "/v2/admin/console/password-login", passwordLogin),
+  adminRoute("POST", "/v2/admin/console/link", linkConsoleAccount),
+  adminRoute("POST", "/v2/admin/console/v1-link", linkV1Account),
+  adminRoute("GET", "/v2/admin/ops/v1-migration/:v1tenant", previewV1Migration),
+  adminRoute("POST", "/v2/admin/ops/v1-migration/:v1tenant", migrateV1Account),
 );

@@ -1,5 +1,5 @@
 import * as Layer from "effect/Layer";
-import { assertTenantScope, authenticateRequest } from "../../auth.ts";
+import * as Schema from "effect/Schema";
 import { randomId } from "../../crypto.ts";
 import { runDecisionClassifier, type DecisionEndpointRequest } from "../../decisions.ts";
 import { EGRESS_DEADLINES, withDeadline } from "../../lib/egress.ts";
@@ -7,13 +7,29 @@ import { languageInput } from "../../lib/language.ts";
 import { executeStatelessRun, parseStatelessRunImages, type StatelessRunInput } from "../../stateless-run.ts";
 import { getTenantStub } from "../../tenant-do.ts";
 import { ApiError } from "../../types.ts";
-import { route } from "../routes.ts";
-import { readJson, webJson } from "../support.ts";
+import { tenantRoute } from "../routes.ts";
+import { decodeOrBadRequest, readJson, webJson } from "../support.ts";
+
+const idempotencyKey = Schema.String.check(
+  Schema.isPattern(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/),
+);
+const nonBlank = Schema.String.check(Schema.makeFilter((text) => !!text.trim()));
+const object = Schema.Record(Schema.String, Schema.Unknown);
+const textRunOutput = object.check(Schema.makeFilter((value) =>
+  value.type === "object" && value.additionalProperties === true && Object.keys(value).length === 2));
+const textRun = Schema.Struct({
+  input: nonBlank,
+  instructions: Schema.optionalKey(Schema.String),
+  language: Schema.optionalKey(Schema.Unknown),
+  outputSchema: Schema.optionalKey(textRunOutput),
+  timeoutMs: Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 60_000 })),
+  model: Schema.optionalKey(Schema.Trim.check(Schema.isNonEmpty())),
+  images: Schema.optionalKey(Schema.Unknown),
+});
+const isObject = Schema.is(object);
 
 export const statelessRunRoutes = Layer.mergeAll(
-  route("POST", "/v2/runs", async ({ request, env }) => {
-    const auth = await authenticateRequest(env, request);
-    assertTenantScope(auth, "agent:run");
+  tenantRoute("POST", "/v2/runs", async ({ request, env, auth }) => {
     const body = (await readJson(request)) as StatelessRunInput;
     if ((body as { browserCredentials?: unknown }).browserCredentials !== undefined) {
       throw new ApiError(400, "invalid_request", "`browserCredentials` apply to an agent's browser sessions (POST /v2/agents/:id/runs); a stateless run has none");
@@ -36,36 +52,20 @@ export const statelessRunRoutes = Layer.mergeAll(
         console.warn(JSON.stringify({ event: "stateless_run_slot_release_failed", leaseId, error: error instanceof Error ? error.message : String(error) }));
       });
     }
-  }),
+  }, "agent:run"),
 
-  route("POST", "/v2/runs/text", async ({ request, env }) => {
-    const auth = await authenticateRequest(env, request);
-    assertTenantScope(auth, "agent:run");
+  tenantRoute("POST", "/v2/runs/text", async ({ request, env, auth }) => {
     if (auth.tenantId !== env.BUILDER_CUTOVER_CREDIT_TENANT_ID) {
       throw new ApiError(404, "not_found", "Text runs are unavailable for this tenant");
     }
-    const key = request.headers.get("idempotency-key")?.toLowerCase();
-    if (!key || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(key)) {
-      throw new ApiError(400, "invalid_request", "Text runs require a UUID v4 Idempotency-Key");
-    }
-    const body = await readJson(request).catch(() => null) as {
-      input?: string;
-      instructions?: string;
-      language?: unknown;
-      outputSchema?: Record<string, unknown>;
-      timeoutMs?: number;
-      model?: string;
-      images?: unknown;
-    } | null;
-    const { input, instructions, language, outputSchema, timeoutMs, model, images } = body ?? {};
-    const trimmedModel = model === undefined ? undefined : (typeof model === "string" ? model.trim() : null);
-    if (typeof input !== "string" || !input.trim() || (instructions !== undefined && typeof instructions !== "string") ||
-        (trimmedModel !== undefined && !trimmedModel) ||
-        typeof timeoutMs !== "number" || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60_000 ||
-        (outputSchema !== undefined && (outputSchema?.type !== "object" || outputSchema.additionalProperties !== true ||
-          Object.keys(outputSchema).length !== 2))) {
-      throw new ApiError(400, "invalid_request", "Text runs need text, a deadline of at most 60000 ms, and optionally JSON object output");
-    }
+    const key = decodeOrBadRequest(
+      idempotencyKey, request.headers.get("idempotency-key")?.toLowerCase(),
+      "Text runs require a UUID v4 Idempotency-Key",
+    );
+    const { input, instructions, language, outputSchema, timeoutMs, model, images } = decodeOrBadRequest(
+      textRun, await readJson(request).catch(() => null),
+      "Text runs need text, a deadline of at most 60000 ms, and optionally JSON object output",
+    );
     const validatedLanguage = language !== undefined ? languageInput(language) : undefined;
     const validatedImages = parseStatelessRunImages(images);
     const deadline = AbortSignal.timeout(timeoutMs);
@@ -86,7 +86,7 @@ export const statelessRunRoutes = Layer.mergeAll(
         instructions,
         ...(validatedLanguage !== undefined ? { language: validatedLanguage } : {}),
         outputSchema,
-        model: trimmedModel ?? undefined,
+        model,
         ...(validatedImages
           ? { images: validatedImages.map(({ contentType, base64 }) => ({ mediaType: contentType, data: base64 })) }
           : {}),
@@ -100,21 +100,19 @@ export const statelessRunRoutes = Layer.mergeAll(
     } finally {
       if (acquired) await tenant.releaseSlot(leaseId).catch(() => {});
     }
-  }),
+  }, "agent:run"),
 
-  route("POST", "/v2/decisions", async ({ request, env }) => {
-    const auth = await authenticateRequest(env, request);
-    assertTenantScope(auth, "agent:run");
-    const body = await readJson(request).catch(() => null);
-    if (!body || typeof body !== "object" || Array.isArray(body)) {
+  tenantRoute("POST", "/v2/decisions", async ({ request, env, auth }) => {
+    const body = await readJson<DecisionEndpointRequest>(request).catch(() => null);
+    if (!isObject(body)) {
       throw new ApiError(400, "invalid_request", "Request body must be a JSON object");
     }
     const out = await runDecisionClassifier(
       env,
       auth.tenantId,
-      body as DecisionEndpointRequest,
+      body,
       withDeadline(EGRESS_DEADLINES.decisionsMs, request.signal),
     );
     return webJson(out);
-  }),
+  }, "agent:run"),
 );

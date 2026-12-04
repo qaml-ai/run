@@ -3,10 +3,8 @@ import * as Schema from "effect/Schema";
 import type { HttpServerRequest } from "effect/http";
 import { HttpApiBuilder, HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api";
 import { AccountSettings, SettingsPatch, SettingsView } from "../../account-settings.ts";
-import { WorkerEnv } from "../../effect/config.ts";
-import { getTenantStub } from "../../tenant-rpc.ts";
 import type { CamelRunApi } from "../contract.ts";
-import { CamelRunAuthMiddleware, CurrentAuth, TenantScope } from "../middleware.ts";
+import { CamelRunAuthMiddleware, TenantScope, tenantRequest, tenantRpc } from "../middleware.ts";
 import { apiErrors, json, legacy, readJson } from "../support.ts";
 
 const Account = Schema.Struct({
@@ -47,32 +45,24 @@ export const AccountGroup = HttpApiGroup.make("account").add(
 export function accountHandlers(api: typeof CamelRunApi) {
   return HttpApiBuilder.group(api, "account", (handlers) => handlers
     .handleRaw("me", Effect.fn("Account.me")(function*() {
-      const env = yield* WorkerEnv;
-      const { tenantId } = yield* CurrentAuth;
-      return json(yield* legacy(() => getTenantStub(env, tenantId).getMe()));
+      return json(yield* tenantRpc((tenant) => tenant.getMe()));
     }))
     .handleRaw("settings", Effect.fn("Account.settings")(function*() {
-      const env = yield* WorkerEnv;
-      const { tenantId } = yield* CurrentAuth;
+      const { env, auth: { tenantId } } = yield* tenantRequest;
       const settings = yield* AccountSettings;
       return json(yield* settings.get(env, tenantId));
     }))
     .handleRaw("updateSettings", Effect.fn("Account.updateSettings")(function*({ request }: { request: HttpServerRequest.HttpServerRequest }) {
-      const env = yield* WorkerEnv;
-      const { tenantId } = yield* CurrentAuth;
+      const { env, auth: { tenantId } } = yield* tenantRequest;
       const settings = yield* AccountSettings;
       const body = yield* legacy(() => readJson(request).catch(() => null));
       return json(yield* settings.update(env, tenantId, body));
     }))
     .handleRaw("migrationNotice", Effect.fn("Account.migrationNotice")(function*() {
-      const env = yield* WorkerEnv;
-      const { tenantId } = yield* CurrentAuth;
-      const notice = yield* legacy(() => getTenantStub(env, tenantId).getV1MigrationNotice());
+      const notice = yield* tenantRpc((tenant) => tenant.getV1MigrationNotice());
       return json({ notice: notice && !notice.dismissedAt && notice.entries.length ? notice : null }, 200, { "Cache-Control": "no-store" });
     }))
     .handleRaw("dismissMigrationNotice", Effect.fn("Account.dismissMigrationNotice")(function*() {
-      const env = yield* WorkerEnv;
-      const { tenantId } = yield* CurrentAuth;
-      return json({ dismissed: yield* legacy(() => getTenantStub(env, tenantId).dismissV1MigrationNotice()) });
+      return json({ dismissed: yield* tenantRpc((tenant) => tenant.dismissV1MigrationNotice()) });
     })));
 }
