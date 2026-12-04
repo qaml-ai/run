@@ -73,8 +73,11 @@ async function main() {
       env.GOTMPDIR = process.env.CONFORMANCE_GOTMPDIR;
     }
     for (const k of Object.keys(env)) if (env[k] === "") delete env[k];
-    await new Promise<void>((resolve, reject) => {
-      const go = spawn("go", ["test", "-json", "-count=1", "-p", "1", "-timeout", "30m", "-run", "^TestAcc", ...pkgs], { cwd: repo, env, stdio: ["ignore", "pipe", "inherit"] });
+    // One `go test` per package: a single one keeps every package's linked test binary (~200 MB each, 2.4 GB for
+    // the twelve) in its work directory until it exits, which filled a pool sprite's /tmp. The build cache makes the
+    // later packages' builds incremental.
+    for (const pkg of pkgs) await new Promise<void>((resolve, reject) => {
+      const go = spawn("go", ["test", "-json", "-count=1", "-p", "1", "-timeout", "30m", "-run", "^TestAcc", pkg], { cwd: repo, env, stdio: ["ignore", "pipe", "inherit"] });
       let buf = "";
       go.stdout.on("data", (chunk: Buffer) => {
         buf += chunk.toString("utf8");
