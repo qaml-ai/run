@@ -1,14 +1,11 @@
-import * as Schema from "effect/Schema";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { pollWhileVisible, useApi, type AgentSummary, type ApiToken, type UsageResponse } from "@/lib/api";
 
-const StartSchema = Schema.Literal("code");
-export type Start = typeof StartSchema.Type;
-const isStart = Schema.is(StartSchema);
+export type Start = "code";
 
 export const startFrom = (search: string): Start | undefined => {
   const start = new URLSearchParams(search).get("start");
-  return isStart(start) ? start : undefined;
+  return start === "code" ? start : undefined;
 };
 
 export const startNext = (pathname: string, search: string) => {
@@ -151,9 +148,7 @@ export function usePoll(callback: () => unknown, ms: number, enabled: boolean) {
 
 // ---- Skipping or finishing setup, remembered per account in this browser (no API for it yet).
 
-const SetupStateSchema = Schema.Literals(["skipped", "done"]);
-type SetupState = typeof SetupStateSchema.Type;
-const isSetupState = Schema.is(SetupStateSchema);
+type SetupState = "skipped" | "done";
 const SETUP_EVENT = "camelrun:setup";
 const memory = new Map<string, SetupState>();
 let account = "";
@@ -165,24 +160,32 @@ export function setSetupAccount(id: string) {
 
 const storageKey = () => `camelrun:setup:${account}`;
 
-function readSetup(): SetupState | undefined {
-  const remembered = memory.get(storageKey());
-  if (remembered) return remembered;
+function readStorage(read: () => string | null): string | null {
   try {
-    const stored = localStorage.getItem(storageKey());
-    return isSetupState(stored) ? stored : undefined;
+    return read();
   } catch {
-    return undefined;
+    return null;
   }
 }
 
-function writeSetup(state: SetupState) {
-  memory.set(storageKey(), state);
+function writeStorage(write: () => void) {
   try {
-    localStorage.setItem(storageKey(), state);
+    write();
   } catch {
     // Private windows and blocked storage keep the choice for this page's life only.
   }
+}
+
+function readSetup(): SetupState | undefined {
+  const key = storageKey();
+  const stored = memory.get(key) ?? readStorage(() => localStorage.getItem(key));
+  return stored === "skipped" || stored === "done" ? stored : undefined;
+}
+
+function writeSetup(state: SetupState) {
+  const key = storageKey();
+  memory.set(key, state);
+  writeStorage(() => localStorage.setItem(key, state));
   dispatchEvent(new Event(SETUP_EVENT));
 }
 
@@ -218,21 +221,14 @@ const liveKey = () => `camelrun:setup-live:${account}`;
 
 /** Remembers, for this browser session, that the code step finished while the console was open. */
 export function markSetupLive() {
-  liveHere.add(liveKey());
-  try {
-    sessionStorage.setItem(liveKey(), "1");
-  } catch {
-    // Blocked storage keeps it for this page's life only.
-  }
+  const key = liveKey();
+  liveHere.add(key);
+  writeStorage(() => sessionStorage.setItem(key, "1"));
 }
 
 export function setupLiveHere(): boolean {
-  if (liveHere.has(liveKey())) return true;
-  try {
-    return sessionStorage.getItem(liveKey()) === "1";
-  } catch {
-    return false;
-  }
+  const key = liveKey();
+  return liveHere.has(key) || readStorage(() => sessionStorage.getItem(key)) === "1";
 }
 
 /** For tests: forget remembered choices kept in memory. */

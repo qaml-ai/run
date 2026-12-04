@@ -3,7 +3,7 @@ import type { AdminFreeCreditAccount, AdminFreeCreditBucket, AdminRevenue } from
 import { ago, compact, count, micros, month, percent, plural, usd, useOps, type OpsRange } from "@/lib/ops";
 import { ColumnChart, dayColumn, FOCUS, Meter, ORDINAL, SplitBar } from "./charts";
 import { cn } from "@/lib/utils";
-import { DataTable, Empty, Hint, Panel, Ready, Section, Stat, Stats, type Column } from "./parts";
+import { DataTable, Empty, Hint, Panel, Section, Stat, Stats, type Column } from "./parts";
 
 const MICRO = 1_000_000;
 const dollarTick = (value: number) => `$${compact(value)}`;
@@ -15,26 +15,23 @@ export function RevenueTab({ days, refresh, onAccount }: { days: OpsRange; refre
   const revenue = useOps<AdminRevenue>(`/api/revenue?days=${days}`, refresh);
   const data = revenue.data;
   const tiles = data?.tiles;
+  const free = data?.free_credit;
   return (
     <>
-      <div className="mb-10">
-        <Ready state={revenue.state}>
-          {tiles && (
-            <Stats>
-              <Stat label="Revenue" value={micros(tiles.revenue.current)} compare={tiles.revenue} compareLabel={`vs the ${days} days before`}
-                detail={tiles.refunds.current ? `${micros(tiles.refunds.current)} refunded` : undefined}
-                hint="Credit people bought in the range, by checkout or automatic top-up, at the full amount. The team's own purchases are left out." />
-              <Stat label="Paying accounts" value={count(tiles.paying_accounts)} detail={`${plural(tiles.first_purchases.current, "first purchase")} in ${days} days`}
-                hint="Accounts that have ever bought credit and not had it all refunded." />
-              <Stat label="Credit held" value={micros(tiles.outstanding_purchased + tiles.outstanding_free)}
-                detail={`${micros(tiles.outstanding_purchased)} bought · ${micros(tiles.outstanding_free)} free`}
-                hint="What accounts hold now and have not spent. Free credit is spent first, so what is left of a paying account's balance is mostly what it bought." />
-              <Stat label="Auto top-up on" value={count(tiles.auto_topup)} detail={`of ${plural(tiles.paying_accounts, "paying account")}`}
-                hint="Accounts that buy more credit by themselves when they run low." />
-            </Stats>
-          )}
-        </Ready>
-      </div>
+      <Stats state={revenue.state}>
+        {tiles && <>
+          <Stat label="Revenue" value={micros(tiles.revenue.current)} compare={tiles.revenue} compareLabel={`vs the ${days} days before`}
+            detail={tiles.refunds.current ? `${micros(tiles.refunds.current)} refunded` : undefined}
+            hint="Credit people bought in the range, by checkout or automatic top-up, at the full amount. The team's own purchases are left out." />
+          <Stat label="Paying accounts" value={count(tiles.paying_accounts)} detail={`${plural(tiles.first_purchases.current, "first purchase")} in ${days} days`}
+            hint="Accounts that have ever bought credit and not had it all refunded." />
+          <Stat label="Credit held" value={micros(tiles.outstanding_purchased + tiles.outstanding_free)}
+            detail={`${micros(tiles.outstanding_purchased)} bought · ${micros(tiles.outstanding_free)} free`}
+            hint="What accounts hold now and have not spent. Free credit is spent first, so what is left of a paying account's balance is mostly what it bought." />
+          <Stat label="Auto top-up on" value={count(tiles.auto_topup)} detail={`of ${plural(tiles.paying_accounts, "paying account")}`}
+            hint="Accounts that buy more credit by themselves when they run low." />
+        </>}
+      </Stats>
 
       <Section title="Purchases" description="Credit checkouts and automatic top-ups at their full amount. By UTC day and calendar month.">
         <div className="grid gap-4 lg:grid-cols-2">
@@ -48,21 +45,14 @@ export function RevenueTab({ days, refresh, onAccount }: { days: OpsRange; refre
       </Section>
 
       <Section title="Free credit" description="Who uses the $5 that new accounts get, and whether it leads to buying. All time, self-serve accounts.">
-        <div className="mb-4">
-          <Ready state={revenue.state}>
-            {data && (() => {
-              const free = data.free_credit;
-              return (
-                <Stats>
-                  <Stat label="Given free credit" value={count(free.accounts)} detail={`${micros(free.given)} in all`} hint="Self-serve accounts given credit for free: the starting grant, a card check, or an operator." />
-                  <Stat label="Used any" value={count(free.used_any)} detail={`${percent(free.used_any, free.accounts)} of them`} hint="Spent at least a cent of it." />
-                  <Stat label="Used it all" value={count(free.buckets.used_up)} detail={`${percent(free.buckets.used_up, free.accounts)} of them`} hint="Less than a cent of it left." />
-                  <Stat label="Bought credit" value={count(free.bought)} detail={`${percent(free.bought, free.accounts)} of them`} hint="Of the accounts given free credit, the ones that also bought some." />
-                </Stats>
-              );
-            })()}
-          </Ready>
-        </div>
+        <Stats state={revenue.state} className="mb-4">
+          {free && <>
+            <Stat label="Given free credit" value={count(free.accounts)} detail={`${micros(free.given)} in all`} hint="Self-serve accounts given credit for free: the starting grant, a card check, or an operator." />
+            <Stat label="Used any" value={count(free.used_any)} detail={`${percent(free.used_any, free.accounts)} of them`} hint="Spent at least a cent of it." />
+            <Stat label="Used it all" value={count(free.buckets.used_up)} detail={`${percent(free.buckets.used_up, free.accounts)} of them`} hint="Less than a cent of it left." />
+            <Stat label="Bought credit" value={count(free.bought)} detail={`${percent(free.bought, free.accounts)} of them`} hint="Of the accounts given free credit, the ones that also bought some." />
+          </>}
+        </Stats>
         <div className="grid gap-4 lg:grid-cols-2">
           <Panel title="How much of it they used" state={revenue.state}>{data && <Buckets data={data} />}</Panel>
           <Panel title="Who got none, and what it costs" state={revenue.state}>{data && <Decisions data={data} />}</Panel>

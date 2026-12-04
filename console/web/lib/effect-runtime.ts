@@ -22,18 +22,6 @@ export class ApiError extends Error {
   get isForbidden() { return this.status === 403; }
 }
 
-export class ConsoleApiError extends Schema.TaggedError<ConsoleApiError>()("ConsoleApiError", {
-  status: Schema.Number,
-  message: Schema.String,
-  code: Schema.optionalKey(Schema.String),
-  retryAfter: Schema.optionalKey(Schema.Number),
-  payload: Schema.Unknown,
-}) {
-  toApiError() {
-    return new ApiError(this.status, this.message, this.code, this.retryAfter, this.payload);
-  }
-}
-
 export interface RequestOptions {
   method?: string;
   body?: unknown;
@@ -78,11 +66,7 @@ function httpError(status: number, headers: Headers, payload: unknown, fallback?
   const message = stringValue(outer?.error) ?? stringValue(detail?.message) ?? fallback ?? `HTTP ${status}`;
   const code = stringValue(detail?.code) ?? stringValue(outer?.code);
   const retryAfter = Number(headers.get("Retry-After"));
-  return new ConsoleApiError({
-    status, message, payload,
-    ...(code === undefined ? {} : { code }),
-    ...(Number.isFinite(retryAfter) && retryAfter > 0 ? { retryAfter } : {}),
-  });
+  return new ApiError(status, message, code, Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter : undefined, payload);
 }
 
 const requestEffect = Effect.fn("Console.request")(function*<T>(target: string, init: RequestOptions, schema?: Schema.Decoder<T>) {
@@ -106,7 +90,7 @@ const requestEffect = Effect.fn("Console.request")(function*<T>(target: string, 
   const json = decodeJson(body);
   if (response.status < 200 || response.status >= 300) {
     const payload = Result.isSuccess(json) ? json.success : body || undefined;
-    return yield* httpError(response.status, headers, payload, init.errorMessage?.(response.status));
+    return yield* Effect.fail(httpError(response.status, headers, payload, init.errorMessage?.(response.status)));
   }
   if (init.response === "json" && Result.isFailure(json)) return yield* Effect.fail(json.failure);
   const value = Result.isSuccess(json) ? json.success : init.response === "json-or-null" ? null : body || undefined;
@@ -115,8 +99,7 @@ const requestEffect = Effect.fn("Console.request")(function*<T>(target: string, 
   return { value: decoded && Result.isSuccess(decoded) ? decoded.success : value as T, headers };
 });
 
-function publicError(error: unknown): unknown {
-  if (error instanceof ConsoleApiError) return error.toApiError();
+function unwrapHttpError(error: unknown): unknown {
   if (HttpClientError.isHttpClientError(error) && "cause" in error.reason) return error.reason.cause;
   return error;
 }
@@ -126,7 +109,7 @@ export async function request<T>(target: string, init: RequestOptions = {}, sche
   try {
     return await Effect.runPromise(requestEffect(target, init, schema).pipe(Effect.provide(httpLayer)), { signal: init.signal });
   } catch (error) {
-    throw init.signal?.aborted ? init.signal.reason : publicError(error);
+    throw init.signal?.aborted ? init.signal.reason : unwrapHttpError(error);
   }
 }
 
@@ -169,7 +152,7 @@ function readAtom<T>() {
       onSuccess: ({ value }): ReadState<T> => ({ read, data: value }),
       onFailure: (cause): ReadState<T> => {
         const previous = Option.flatMap(get.self<AsyncResult.AsyncResult<ReadState<T>, never>>(), AsyncResult.value);
-        const error = publicError(Cause.squash(cause));
+        const error = unwrapHttpError(Cause.squash(cause));
         return { read, data: Option.getOrUndefined(previous)?.data, error: error instanceof ApiError ? error : new ApiError(0, String(error)) };
       },
     }),

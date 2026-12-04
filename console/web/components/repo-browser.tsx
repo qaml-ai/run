@@ -15,6 +15,7 @@ import { CodeBlock, EmptyState, ErrorAlert, TabIntro } from "@/components/common
 import { RowMenu } from "@/components/row-menu";
 import { api, formatBytes, type RepoLsEntry, type RepoReadResult } from "@/lib/api";
 import { useConsoleRead } from "@/hooks/use-query-atom";
+import { downloadBlob, fileToBase64 } from "@/lib/browser-files";
 import { cn } from "@/lib/utils";
 
 const nameOf = (path: string) => path.slice(path.lastIndexOf("/") + 1);
@@ -53,19 +54,6 @@ const LANGUAGES: Record<string, string> = {
   html: "html", yaml: "yaml", yml: "yaml", csv: "csv", sh: "shell", sql: "sql", txt: "text",
 };
 
-function fileToBase64(file: globalThis.File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result ?? "");
-      const comma = result.indexOf(",");
-      resolve(comma >= 0 ? result.slice(comma + 1) : result);
-    };
-    reader.onerror = () => reject(new Error(`Couldn't read ${file.name}`));
-    reader.readAsDataURL(file);
-  });
-}
-
 function FileIcon({ path, className }: { path: string; className?: string }) {
   const mime = guessMime(path);
   const Icon = mime.startsWith("image/") ? Image : mime.startsWith("text/") || mime === "application/json" ? FileText : File;
@@ -77,7 +65,7 @@ function FileIcon({ path, className }: { path: string; className?: string }) {
  * it too, for the first upload into a repository it has just made.
  */
 export async function uploadFiles(repoId: string, refName: string, dir: string, files: globalThis.File[]) {
-  const puts = await Promise.all(files.map(async file => ({ path: joinPath(dir, file.name), base64: await fileToBase64(file) })));
+  const puts = await Promise.all(files.map(async file => ({ path: joinPath(dir, file.name), base64: await fileToBase64(file, `Couldn't read ${file.name}`) })));
   await api(`/v2/repos/${encodeURIComponent(repoId)}/write`, {
     method: "POST",
     body: { ref: refName, message: `Upload ${files.map(f => f.name).join(", ")}`, puts },
@@ -103,12 +91,7 @@ async function downloadFile(repoId: string, path: string, refName: string) {
   } else {
     blob = new Blob([data.content ?? ""], { type: mime });
   }
-  const url = URL.createObjectURL(blob);
-  const anchor = document.createElement("a");
-  anchor.href = url;
-  anchor.download = nameOf(path);
-  anchor.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadBlob(blob, nameOf(path));
 }
 
 function FilePreviewDialog({

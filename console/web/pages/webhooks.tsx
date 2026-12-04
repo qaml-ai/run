@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import { useAsyncAction } from "@/hooks/use-async-action";
 import { ChevronRight, Copy, Loader2, Plus, Trash2, Webhook as WebhookIcon } from "lucide-react";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
@@ -140,8 +141,7 @@ function CreateWebhookDialog({ existing, onClose, onCreated }: { existing?: Webh
   const [ownSecret, setOwnSecret] = useState("");
   const [checked, setChecked] = useState(false);
   const [created, setCreated] = useState<Webhook & { secret: string }>();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
+  const { busy, error, run } = useAsyncAction();
 
   const urlError = !/^https?:\/\/\S+$/i.test(url.trim()) ? "Use a URL that starts with https://." : undefined;
   const eventsError = !all && events.length === 0 ? "Pick at least one event." : undefined;
@@ -154,9 +154,7 @@ function CreateWebhookDialog({ existing, onClose, onCreated }: { existing?: Webh
       revealFirstInvalid(event.currentTarget);
       return;
     }
-    setBusy(true);
-    setError(undefined);
-    try {
+    await run(async () => {
       const hook = await api<Webhook & { secret: string }>("/v2/webhooks", {
         method: "POST",
         body: {
@@ -167,11 +165,7 @@ function CreateWebhookDialog({ existing, onClose, onCreated }: { existing?: Webh
       });
       setCreated(hook);
       onCreated();
-    } catch (caught) {
-      setError((caught as Error).message);
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   return (

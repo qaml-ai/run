@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useAsyncAction } from "@/hooks/use-async-action";
 import { Loader2 } from "lucide-react";
 import {
   AlertDialog, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader,
@@ -24,23 +25,16 @@ export function ConfirmDialog({ open, onOpenChange, title, description, confirm,
   destructive?: boolean;
   onConfirm: () => Promise<void>;
 }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
+  const { busy, error, setError, run: runAction } = useAsyncAction();
   useEffect(() => {
     if (open) setError(undefined);
   }, [open]);
 
   async function run() {
-    setBusy(true);
-    setError(undefined);
-    try {
+    await runAction(async () => {
       await onConfirm();
       onOpenChange(false);
-    } catch (caught) {
-      setError((caught as Error).message);
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   return (

@@ -11,6 +11,7 @@ import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHea
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { useApi, type ApiError, type AgentUsage, type UsageByAgentResponse, type UsageDay, type UsageResponse, type UsageTotals } from "@/lib/api";
+import { downloadBlob } from "@/lib/browser-files";
 import { formatDay, formatTokens, formatUsd } from "@/lib/format";
 import { useSetupClosed } from "@/lib/onboarding";
 import { Link, navigate, useSearch } from "@/lib/router";
@@ -62,13 +63,6 @@ function useUsageQuery() {
 /** The newest UTC day with any spend or calls in a usage read. */
 const lastActiveDay = (usage?: UsageResponse) =>
   usage?.days.filter(row => row.cost > 0 || row.responses > 0).map(row => row.day).sort().at(-1);
-
-function downloadCsv(name: string, text: string) {
-  const url = URL.createObjectURL(new Blob([text], { type: "text/csv" }));
-  const link = Object.assign(document.createElement("a"), { href: url, download: name });
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
 
 /** By agent's reads, and the range they cover. */
 interface AgentReads {
@@ -136,7 +130,10 @@ export function UsagePage() {
               onClick={() => {
                 const text = tab === "agent" ? hasAgentSplit(byAgent) && agentUsageCsv(byAgent) : summary && usageCsv(summary, tab);
                 // By agent names the range its figures cover, which trails a new range until that one lands.
-                if (text) downloadCsv(`camelrun-usage-${tab === "agent" ? agentReads?.days ?? days : days}d-by-${tab}.csv`, text);
+                if (text) {
+                  const range = tab === "agent" ? agentReads?.days ?? days : days;
+                  downloadBlob(new Blob([text], { type: "text/csv" }), `camelrun-usage-${range}d-by-${tab}.csv`);
+                }
               }}
             >
               <Download data-icon="inline-start" />Export CSV

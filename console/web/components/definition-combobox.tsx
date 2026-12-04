@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Combobox } from "@base-ui/react/combobox";
-import { Check, ChevronsUpDown, Search } from "lucide-react";
-import { PIXEL_STYLE } from "@/components/brand";
+import { ChevronsUpDown } from "lucide-react";
+import { PickerPopup, PickerGroupLabel, PickerIndicator } from "./combobox-parts";
 import { cn } from "@/lib/utils";
 
 /** One row of a `DefinitionCombobox`. */
@@ -116,48 +116,25 @@ export function DefinitionCombobox({
         </Combobox.Value>
         <ChevronsUpDown className="text-muted-foreground size-3.5 shrink-0" aria-hidden="true" />
       </Combobox.Trigger>
-      <Combobox.Portal>
-        <Combobox.Positioner className="z-50 outline-none" sideOffset={4} align="start" collisionPadding={8}>
-          <Combobox.Popup
-            data-slot="combobox-content"
-            aria-label={label}
-            className="bg-popover text-popover-foreground data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95 data-[side=bottom]:slide-in-from-top-2 data-[side=top]:slide-in-from-bottom-2 flex w-(--anchor-width) max-w-(--available-width) min-w-64 origin-(--transform-origin) flex-col border shadow-md outline-none duration-100 dark:border-strong/40"
-          >
-            <div className="flex items-center gap-2 border-b px-2.5">
-              <Search className="text-muted-foreground size-3.5 shrink-0" aria-hidden="true" />
-              <Combobox.Input
-                placeholder={searchPlaceholder}
-                className="placeholder:text-placeholder h-9 w-full min-w-0 bg-transparent font-mono text-base/5 outline-none placeholder:font-sans md:text-[13px]/5"
-              />
-            </div>
-            <Combobox.Empty>
-              <div className="text-muted-foreground px-3 py-6 text-center text-[13px]/5">{empty}</div>
-            </Combobox.Empty>
-            <Combobox.List className="max-h-[min(20rem,calc(var(--available-height)-4rem))] scroll-py-1 overflow-y-auto overscroll-contain p-1 empty:hidden">
-              {(group: OptionGroup) => (
-                <Combobox.Group
-                  key={group.value}
-                  items={group.items}
-                  className={cn("pb-1 last:pb-0", group.value === TOP && "mb-1 border-b last:mb-0 last:border-b-0")}
-                >
-                  {group.value !== TOP && (
-                    <Combobox.GroupLabel
-                      className="text-muted-foreground px-2 pt-2 pb-1 text-[10px] leading-none tracking-[0.18em] uppercase select-none"
-                      style={PIXEL_STYLE}
-                    >
-                      {group.value}
-                    </Combobox.GroupLabel>
-                  )}
-                  <Combobox.Collection>
-                    {(option: DefinitionOption) => <OptionRow key={option.value} option={option} />}
-                  </Combobox.Collection>
-                </Combobox.Group>
+      <PickerPopup label={label} searchPlaceholder={searchPlaceholder} className="min-w-64" empty={empty}>
+        <Combobox.List className="max-h-[min(20rem,calc(var(--available-height)-4rem))] scroll-py-1 overflow-y-auto overscroll-contain p-1 empty:hidden">
+          {(group: OptionGroup) => (
+            <Combobox.Group
+              key={group.value}
+              items={group.items}
+              className={cn("pb-1 last:pb-0", group.value === TOP && "mb-1 border-b last:mb-0 last:border-b-0")}
+            >
+              {group.value !== TOP && (
+                <PickerGroupLabel>{group.value}</PickerGroupLabel>
               )}
-            </Combobox.List>
-            {loading && <div className="text-muted-foreground border-t px-3 py-2.5 text-[13px]/5">{loading}</div>}
-          </Combobox.Popup>
-        </Combobox.Positioner>
-      </Combobox.Portal>
+              <Combobox.Collection>
+                {(option: DefinitionOption) => <OptionRow key={option.value} option={option} />}
+              </Combobox.Collection>
+            </Combobox.Group>
+          )}
+        </Combobox.List>
+        {loading && <div className="text-muted-foreground border-t px-3 py-2.5 text-[13px]/5">{loading}</div>}
+      </PickerPopup>
     </Combobox.Root>
   );
 }
@@ -168,9 +145,7 @@ function OptionRow({ option }: { option: DefinitionOption }) {
       value={option}
       className="data-highlighted:bg-accent data-highlighted:text-accent-foreground grid min-h-8 cursor-default grid-cols-[0.875rem_minmax(0,1fr)] items-center gap-x-2 px-2 py-1.5 text-[13px]/5 outline-none select-none"
     >
-      <Combobox.ItemIndicator className="flex items-center">
-        <Check className="size-3.5" aria-hidden="true" />
-      </Combobox.ItemIndicator>
+      <PickerIndicator />
       <span className="col-start-2 min-w-0 break-words text-pretty">
         <span className={cn(option.mono && "font-mono")}>{option.label}</span>
         {option.meta && <span className="text-muted-foreground"> · {option.meta}</span>}

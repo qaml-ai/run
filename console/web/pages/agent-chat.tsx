@@ -20,6 +20,7 @@ import {
   type StoredMessage,
 } from "@/lib/api";
 import { formatDateTime, formatUsd, formatUsdPrecise } from "@/lib/format";
+import { fileToBase64 } from "@/lib/browser-files";
 import { STATUS } from "@/lib/status";
 import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
@@ -106,19 +107,6 @@ function RunLine({ agentId, run }: { agentId: string; run: RunRecord }) {
 }
 
 const FINISHED = new Set<RunRecord["status"]>(["completed", "failed", "cancelled"]);
-
-function fileToBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = String(reader.result ?? "");
-      const comma = result.indexOf(",");
-      resolve(comma >= 0 ? result.slice(comma + 1) : result);
-    };
-    reader.onerror = () => reject(new Error(`Failed to read ${file.name}`));
-    reader.readAsDataURL(file);
-  });
-}
 
 /** Parses an SSE ReadableStream into individual event records. */
 async function consumeSse(
@@ -527,7 +515,7 @@ export function ConsoleAgentChat({
         const puts = await Promise.all(
           files.map(async file => ({
             path: `uploads/${Date.now()}-${file.name}`,
-            base64: await fileToBase64(file),
+            base64: await fileToBase64(file, `Failed to read ${file.name}`),
           })),
         );
         const written = await api<{ commit: string }>(`/v2/repos/${encodeURIComponent(targetRepoId)}/write`, {

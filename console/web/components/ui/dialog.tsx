@@ -32,6 +32,18 @@ function DialogClose({
   return <DialogPrimitive.Close data-slot="dialog-close" {...props} />
 }
 
+export function DialogDismiss({ slot }: { slot: "dialog-close" | "sheet-close" }) {
+  return (
+    <DialogPrimitive.Close
+      data-slot={slot}
+      render={<Button variant="ghost" size="icon-sm" className="text-muted-foreground hover:text-foreground absolute top-4 right-4" />}
+    >
+      <XIcon />
+      <span className="sr-only">Close</span>
+    </DialogPrimitive.Close>
+  )
+}
+
 function DialogOverlay({
   className,
   ...props
@@ -84,15 +96,7 @@ function DialogContent({
         {...props}
       >
         {children}
-        {showCloseButton && (
-          <DialogPrimitive.Close
-            data-slot="dialog-close"
-            render={<Button variant="ghost" size="icon-sm" className="text-muted-foreground hover:text-foreground absolute top-4 right-4" />}
-          >
-            <XIcon />
-            <span className="sr-only">Close</span>
-          </DialogPrimitive.Close>
-        )}
+        {showCloseButton && <DialogDismiss slot="dialog-close" />}
       </DialogPrimitive.Popup>
     </DialogPortal>
   )
@@ -168,8 +172,6 @@ export {
   DialogDescription,
   DialogFooter,
   DialogHeader,
-  DialogOverlay,
-  DialogPortal,
   DialogTitle,
   DialogTrigger,
 }

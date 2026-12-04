@@ -1,5 +1,5 @@
 import { useMemo, useState, type ReactNode } from "react";
-import { AlertCircle, AlertTriangle, ArrowDown, ArrowUp, ChevronDown, CircleCheck, Info, PlugZap, RefreshCw, Search, UserX, XCircle } from "lucide-react";
+import { AlertCircle, AlertTriangle, ArrowDown, ArrowUp, ChevronDown, CircleCheck, Info, PlugZap, Search, UserX, XCircle } from "lucide-react";
 import type { AdminAccountKind } from "../../../../shared/ops-types";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -131,14 +131,24 @@ export function Stat({ label, hint, value, compare, compareLabel, detail, upIsBa
   );
 }
 
-/** A row of stat tiles, split by rules. */
-export function Stats({ children, columns = 4 }: { children: ReactNode; columns?: 3 | 4 | 5 }) {
+/** The headline figures, with a placeholder of the same height while they load. */
+export function Stats({ children, state, columns = 4, className = "mb-10" }: {
+  children: ReactNode; state: { ready: boolean; error?: OpsError }; columns?: 3 | 4 | 5; className?: string;
+}) {
   return (
-    <dl className={cn("bg-card grid grid-cols-2 gap-x-6 gap-y-5 border px-4 py-4 sm:px-5",
-      columns === 3 ? "lg:grid-cols-3" : columns === 5 ? "lg:grid-cols-5" : "lg:grid-cols-4",
-      "lg:[&>div]:border-l lg:[&>div]:pl-6 lg:[&>div:first-child]:border-l-0 lg:[&>div:first-child]:pl-0")}>
-      {children}
-    </dl>
+    <div className={className}>
+      {state.ready ? children && (
+        <dl className={cn("bg-card grid grid-cols-2 gap-x-6 gap-y-5 border px-4 py-4 sm:px-5",
+          columns === 3 ? "lg:grid-cols-3" : columns === 5 ? "lg:grid-cols-5" : "lg:grid-cols-4",
+          "lg:[&>div]:border-l lg:[&>div]:pl-6 lg:[&>div:first-child]:border-l-0 lg:[&>div:first-child]:pl-0")}>
+          {children}
+        </dl>
+      ) : (
+        <div className="bg-card border">
+          {state.error ? <Problem error={state.error} /> : <Skeleton className="m-4 w-[calc(100%-2rem)] h-[104px]" />}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -283,10 +293,6 @@ export function StatusMark({ status }: { status: "ok" | "warn" | "bad" | "info" 
   return <span className="inline-flex items-center gap-1.5 text-xs">{marks.icon}<span className={cn(status === "bad" && "text-destructive font-medium", status === "warn" && "font-medium")}>{marks.label}</span></span>;
 }
 
-export function Spinner() {
-  return <RefreshCw className="size-3.5 animate-spin" aria-hidden="true" />;
-}
-
 const KINDS: Record<AdminAccountKind | "staff", { label: string; variant: "outline" | "secondary" | "default"; hint: string }> = {
   self_serve: { label: "Self-serve", variant: "outline", hint: "Someone signed up for it themselves" },
   operator_made: { label: "Operator-made", variant: "secondary", hint: "An operator made it through the API" },
@@ -300,9 +306,3 @@ export function KindBadge({ kind, staff }: { kind: AdminAccountKind; staff?: boo
   return <Badge variant={entry.variant} title={entry.hint} className="h-4 px-1.5 text-[0.5625rem] tracking-[0.14em]">{entry.label}</Badge>;
 }
 export const kindLabel = (kind: AdminAccountKind, staff?: boolean) => KINDS[staff ? "staff" : kind].label;
-
-/** A row of headline figures once they are read: a placeholder of the same height until then, or why they could not be. */
-export function Ready({ state, children, height = "h-[104px]" }: { state: { ready: boolean; error?: OpsError }; children: ReactNode; height?: string }) {
-  if (state.ready) return <>{children}</>;
-  return <div className="bg-card border">{state.error ? <Problem error={state.error} /> : <Skeleton className={cn("m-4 w-[calc(100%-2rem)]", height)} />}</div>;
-}

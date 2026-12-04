@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  AlertTriangle, ArrowRight, Copy, MessageSquare, KeyRound, Pencil, PlugZap, Plus, Power, Trash2,
+  AlertTriangle, ArrowRight, MessageSquare, KeyRound, Pencil, PlugZap, Plus,
 } from "lucide-react";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
@@ -23,8 +23,8 @@ import { revealSoon } from "@/lib/focus";
 import { useSearch } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import {
-  KINDS, KIND_ORDER, channelPath, kindOf, kindLabel, platformOf, KindIcon, inboundUrl, emailAddress, accountLine,
-  botLink, switchable, channelStatus, attentionRank, offSentence, accessSummary, disconnected, DoneLine, copyLinkItem,
+  KINDS, KIND_ORDER, channelPath, kindOf, kindLabel, platformOf, KindIcon, accountLine,
+  channelStatus, attentionRank, offSentence, accessSummary, disconnected, DoneLine, channelMenuItems,
 } from "./shared";
 import { type HeldCode, heldCode } from "./pairing";
 import { type Intent, ChannelView } from "./sheet";
@@ -161,24 +161,8 @@ export function ChannelsPage() {
     items.push(
       { label: "Open", icon: <ArrowRight />, onSelect: () => setOpen({ channel }) },
       { label: "Edit", icon: <Pencil />, onSelect: () => setEditing({ channel, back: false }) },
+      ...channelMenuItems(channel, status => void turn(channel, status), () => setDeleting(channel)),
     );
-    if (switchable(channel) && channel.status === "active") {
-      items.push({ label: "Turn off", description: offSentence(channel).replace("until you turn it on", "while it's off"), icon: <Power />, onSelect: () => void turn(channel, "disabled") });
-    } else if (switchable(channel) && channel.status === "disabled") {
-      items.push({ label: "Turn on", icon: <Power />, onSelect: () => void turn(channel, "active") });
-    }
-    const link = botLink(channel);
-    const address = channel.adapter === "email" ? emailAddress(channel) : undefined;
-    if (link) {
-      items.push({ label: "Copy bot link", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(link) });
-    } else if (address) {
-      items.push({ label: "Copy address", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(address) });
-    } else if (channel.adapter === "http" || isLegacyChannel(channel)) {
-      const url = inboundUrl(channel);
-      items.push({ label: "Copy URL", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(url) });
-    }
-    items.push(copyLinkItem(channel));
-    items.push({ label: "Delete channel", description: "Stops it for good; its agents keep their conversations.", icon: <Trash2 />, destructive: true, onSelect: () => setDeleting(channel) });
     return items;
   }
 

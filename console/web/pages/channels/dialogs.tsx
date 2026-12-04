@@ -1,14 +1,11 @@
-import { useRef, useState, type FormEvent } from "react";
+import { useRef } from "react";
 import { Loader2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { ErrorAlert } from "@/components/common";
-import { api, type Channel } from "@/lib/api";
-import { revealFirstInvalid, revealRefusal } from "@/lib/focus";
-import {
-  channelPath, ExternalButton, botFather, invalidProps, Field, credentialProblem, credentialRefusal, type CredentialRefusal,
-  SecretInput,
-} from "./shared";
+import type { Channel } from "@/lib/api";
+import { ExternalButton, botFather, invalidProps, Field, SecretInput } from "./shared";
+import { useChannelCredentials } from "./use-channel-credentials";
 
 // ---- reconnect a channel its platform turned off
 
@@ -26,46 +23,10 @@ export function ReconnectDialog({ channel, reason, onClose, onReconnected }: {
   const slack = channel.adapter === "slack";
   const kind = slack ? "slack" : "telegram";
   const tokenRef = useRef<HTMLInputElement>(null);
-  const [botToken, setBotToken] = useState("");
-  const [signingSecret, setSigningSecret] = useState("");
-  const [checked, setChecked] = useState(false);
-  const [busy, setBusy] = useState(false);
-  // What the platform (or the API's own check) said about the keys, beside the field it's about. Anything else goes
-  // above them.
-  const [refused, setRefused] = useState<CredentialRefusal>();
-  const [error, setError] = useState<string>();
+  const { botToken, signingSecret, tokenError, secretError, error, busy, submit, changeToken, changeSecret } =
+    useChannelCredentials(channel, kind, slack ? "Paste the new bot token. It starts with xoxb-." : "Paste the new bot token from @BotFather.", onReconnected);
   const tokenId = `reconnect-token-${channel.id}`;
   const secretId = `reconnect-secret-${channel.id}`;
-  const tokenProblem = credentialProblem(kind, "botToken", botToken, slack ? "Paste the new bot token. It starts with xoxb-." : "Paste the new bot token from @BotFather.");
-  const secretProblem = slack ? credentialProblem(kind, "signingSecret", signingSecret, "Paste the app's signing secret.") : undefined;
-  const tokenError = (checked ? tokenProblem : undefined) ?? (refused?.field === "botToken" ? refused.message : undefined);
-  const secretError = (checked ? secretProblem : undefined) ?? (refused?.field === "signingSecret" ? refused.message : undefined);
-
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const form = event.currentTarget;
-    setChecked(true);
-    setRefused(undefined);
-    setError(undefined);
-    if (tokenProblem || secretProblem) {
-      revealFirstInvalid(form);
-      return;
-    }
-    setBusy(true);
-    try {
-      const credentials = slack ? { botToken: botToken.trim(), signingSecret: signingSecret.trim() } : { botToken: botToken.trim() };
-      onReconnected(await api<Channel>(channelPath(channel.id), { method: "PATCH", body: { credentials } }));
-    } catch (caught) {
-      const message = (caught as Error).message;
-      const refusal = credentialRefusal(kind, message);
-      revealRefusal(form, () => {
-        if (refusal?.field) setRefused(refusal);
-        else setError(refusal?.message ?? message);
-      });
-    } finally {
-      setBusy(false);
-    }
-  }
 
   return (
     <Dialog open onOpenChange={open => { if (!open) onClose(); }}>
@@ -98,10 +59,7 @@ export function ReconnectDialog({ channel, reason, onClose, onReconnected }: {
               placeholder={slack ? "xoxb-…" : "123456789:AA…"}
               value={botToken}
               {...invalidProps(tokenError, tokenId)}
-              onChange={event => {
-                setBotToken(event.target.value);
-                if (refused?.field === "botToken") setRefused(undefined);
-              }}
+              onChange={event => changeToken(event.target.value)}
             />
           </Field>
           {slack && (
@@ -111,10 +69,7 @@ export function ReconnectDialog({ channel, reason, onClose, onReconnected }: {
                 label="signing secret"
                 value={signingSecret}
                 {...invalidProps(secretError, secretId)}
-                onChange={event => {
-                  setSigningSecret(event.target.value);
-                  if (refused?.field === "signingSecret") setRefused(undefined);
-                }}
+                onChange={event => changeSecret(event.target.value)}
               />
             </Field>
           )}

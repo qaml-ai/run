@@ -50,7 +50,8 @@ const accountNameFields = {
 export const AdminAccountNameSchema = Struct(accountNameFields);
 export type AdminAccountName = typeof AdminAccountNameSchema.Type;
 
-const StaffAccountSchema = Struct({ ...accountNameFields, staff: Boolean });
+const staffAccountFields = { ...accountNameFields, staff: Boolean };
+const StaffAccountSchema = Struct(staffAccountFields);
 const BillingModeSchema = Literals(["prepaid", "internal"]);
 
 export const AdminWindowSchema = Struct({
@@ -365,15 +366,18 @@ export const AdminIntegrationSchema = Struct({
 });
 export type AdminIntegration = typeof AdminIntegrationSchema.Type;
 
-export const AdminUsageAccountSchema = Struct({
-  ...accountNameFields,
-  staff: Boolean,
-  deleted: Boolean,
-  agents: Numeric,
+const accountUsageFields = {
   responses: Numeric,
   cost: Numeric,
   platform_cost: Numeric,
   active_days: Numeric,
+};
+
+export const AdminUsageAccountSchema = Struct({
+  ...staffAccountFields,
+  deleted: Boolean,
+  agents: Numeric,
+  ...accountUsageFields,
   last_active: NullableText,
   models: TextArray,
   balance: NullableNumber,
@@ -542,8 +546,7 @@ export type AdminBrowserLimitEffect = typeof AdminBrowserLimitEffectSchema.Type;
 export const AdminAccountDetailSchema = Struct({
   ...windowedReportFields,
   account: Struct({
-    ...accountNameFields,
-    staff: Boolean,
+    ...staffAccountFields,
     deleted: Boolean,
     /** internal: one of camelAI's own products; usage is recorded, funding never refuses work. */
     billing: NullOr(Literals(["prepaid", "internal", "none"])),
@@ -570,10 +573,7 @@ export const AdminAccountDetailSchema = Struct({
     abuse: Optional(AdminAbuseStatusSchema),
   }),
   usage: Struct({
-    responses: Numeric,
-    cost: Numeric,
-    platform_cost: Numeric,
-    active_days: Numeric,
+    ...accountUsageFields,
     models: array(Struct({ model: Text, responses: Numeric, cost: Numeric })),
   }),
   daily: array(Struct({ date: Text, responses: Numeric })),
@@ -601,13 +601,13 @@ export const AdminActivationCoverageSchema = Struct({
 });
 export type AdminActivationCoverage = typeof AdminActivationCoverageSchema.Type;
 
-export const AdminSignalsDaySchema = Struct({
-  date: Text,
+const signalCounts = {
   signups: Numeric,
   activations: NullableNumber,
   payments: Numeric,
-  amount_minor: Numeric,
-});
+};
+
+export const AdminSignalsDaySchema = Struct({ date: Text, ...signalCounts, amount_minor: Numeric });
 export type AdminSignalsDay = typeof AdminSignalsDaySchema.Type;
 
 export const AdminSignalsSchema = Struct({
@@ -615,9 +615,7 @@ export const AdminSignalsSchema = Struct({
   snapshot,
   range: Struct({ start_date: Text, end_date: Text, time_zone: Text }),
   summary: Struct({
-    signups: Numeric,
-    activations: NullableNumber,
-    payments: Numeric,
+    ...signalCounts,
     paying_accounts: Numeric,
     amount_minor: Numeric,
     currency: Literal("USD"),

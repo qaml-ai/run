@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Combobox } from "@base-ui/react/combobox";
-import { Check, ChevronsUpDown, Search, X } from "lucide-react";
-import { PIXEL_STYLE } from "@/components/brand";
+import { ChevronsUpDown, X } from "lucide-react";
+import { PickerPopup, PickerGroupLabel, PickerIndicator } from "./combobox-parts";
 import { useApi, type Model } from "@/lib/api";
 import { formatPricePerMillion } from "@/lib/format";
 import { Link } from "@/lib/router";
@@ -143,55 +143,35 @@ export function ModelCombobox({ value, onChange, models: given, defaultOption, i
           </Combobox.Clear>
         )}
       </div>
-      <Combobox.Portal>
-        <Combobox.Positioner className="z-50 outline-none" sideOffset={4} align="start" collisionPadding={8}>
-          <Combobox.Popup
-            data-slot="combobox-content"
-            aria-label="Models"
-            className="bg-popover text-popover-foreground data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95 data-[side=bottom]:slide-in-from-top-2 data-[side=top]:slide-in-from-bottom-2 flex w-(--anchor-width) max-w-(--available-width) min-w-80 origin-(--transform-origin) flex-col border shadow-md outline-none duration-100 dark:border-strong/40"
-          >
-            <div className="flex items-center gap-2 border-b px-2.5">
-              <Search className="text-muted-foreground size-3.5 shrink-0" aria-hidden="true" />
-              <Combobox.Input
-                placeholder="Search, or paste a model id"
-                className="placeholder:text-placeholder h-9 w-full min-w-0 bg-transparent font-mono text-base/5 outline-none placeholder:font-sans md:text-[13px]/5"
-              />
-            </div>
-            <Combobox.Empty>
-              <div className="text-muted-foreground px-3 py-6 text-center text-[13px]/5">
-                {models
-                  ? <>No model matches that. A full id such as <code className="text-foreground font-mono">openrouter/meta/muse-ember</code> works too.</>
-                  : "Loading models…"}
-              </div>
-            </Combobox.Empty>
-            <Combobox.List className="max-h-[min(20rem,calc(var(--available-height)-6rem))] scroll-py-1 overflow-y-auto overscroll-contain p-1 empty:hidden">
-              {(group: ModelGroup) => group.value === DEFAULT && defaultOption ? (
-                <Combobox.Group key={DEFAULT} items={group.items} className="mb-1 border-b pb-1 last:mb-0 last:border-b-0 last:pb-0">
-                  <Combobox.Collection>
-                    {() => <DefaultRow key={DEFAULT} option={defaultOption} />}
-                  </Combobox.Collection>
-                </Combobox.Group>
-              ) : (
-                <Combobox.Group key={group.value} items={group.items} className="pb-1 last:pb-0">
-                  <Combobox.GroupLabel
-                    className="text-muted-foreground px-2 pt-2 pb-1 text-[10px] leading-none tracking-[0.18em] uppercase select-none"
-                    style={PIXEL_STYLE}
-                  >
-                    {group.value === TYPED ? "Your id" : group.value}
-                  </Combobox.GroupLabel>
-                  <Combobox.Collection>
-                    {(model: Model) => <ModelRow key={model.id} model={model} typed={group.value === TYPED} />}
-                  </Combobox.Collection>
-                </Combobox.Group>
-              )}
-            </Combobox.List>
-            <div className="text-muted-foreground border-t px-3 py-2 text-xs/4">
-              Some models run only on your own provider key.{" "}
-              <Link to="settings/models" className="text-foreground underline underline-offset-4 whitespace-nowrap">Add a key</Link>
-            </div>
-          </Combobox.Popup>
-        </Combobox.Positioner>
-      </Combobox.Portal>
+      <PickerPopup
+        label="Models"
+        searchPlaceholder="Search, or paste a model id"
+        className="min-w-80"
+        empty={models
+          ? <>No model matches that. A full id such as <code className="text-foreground font-mono">openrouter/meta/muse-ember</code> works too.</>
+          : "Loading models…"}
+      >
+        <Combobox.List className="max-h-[min(20rem,calc(var(--available-height)-6rem))] scroll-py-1 overflow-y-auto overscroll-contain p-1 empty:hidden">
+          {(group: ModelGroup) => group.value === DEFAULT && defaultOption ? (
+            <Combobox.Group key={DEFAULT} items={group.items} className="mb-1 border-b pb-1 last:mb-0 last:border-b-0 last:pb-0">
+              <Combobox.Collection>
+                {() => <DefaultRow key={DEFAULT} option={defaultOption} />}
+              </Combobox.Collection>
+            </Combobox.Group>
+          ) : (
+            <Combobox.Group key={group.value} items={group.items} className="pb-1 last:pb-0">
+              <PickerGroupLabel>{group.value === TYPED ? "Your id" : group.value}</PickerGroupLabel>
+              <Combobox.Collection>
+                {(model: Model) => <ModelRow key={model.id} model={model} typed={group.value === TYPED} />}
+              </Combobox.Collection>
+            </Combobox.Group>
+          )}
+        </Combobox.List>
+        <div className="text-muted-foreground border-t px-3 py-2 text-xs/4">
+          Some models run only on your own provider key.{" "}
+          <Link to="settings/models" className="text-foreground underline underline-offset-4 whitespace-nowrap">Add a key</Link>
+        </div>
+      </PickerPopup>
     </Combobox.Root>
   );
 }
@@ -204,9 +184,7 @@ function DefaultRow({ option }: { option: DefaultOption }) {
       disabled={option.disabled}
       className="data-disabled:text-muted-foreground data-disabled:cursor-not-allowed data-highlighted:bg-accent data-highlighted:text-accent-foreground grid min-h-8 cursor-default grid-cols-[0.875rem_minmax(0,1fr)] items-center gap-x-2 gap-y-0.5 px-2 py-1.5 text-[13px]/5 outline-none select-none sm:grid-cols-[0.875rem_minmax(0,1fr)_auto] sm:gap-y-2"
     >
-      <Combobox.ItemIndicator className="flex items-center">
-        <Check className="size-3.5" aria-hidden="true" />
-      </Combobox.ItemIndicator>
+      <PickerIndicator />
       <span className="col-start-2 truncate">{option.label}</span>
       <span className={cn("text-muted-foreground col-start-3 max-w-48 truncate text-xs/4 max-sm:col-start-2 max-sm:max-w-none", !option.note && "font-mono")}>{option.note ?? option.model}</span>
     </Combobox.Item>
@@ -223,9 +201,7 @@ function ModelRow({ model, typed }: { model: Model; typed: boolean }) {
       disabled={!model.available}
       className="data-highlighted:bg-accent data-highlighted:text-accent-foreground grid min-h-8 cursor-default grid-cols-[0.875rem_minmax(0,1fr)] items-center gap-x-2 gap-y-0.5 px-2 py-1.5 text-[13px]/5 outline-none select-none sm:grid-cols-[0.875rem_minmax(0,1fr)_auto] sm:gap-y-2 data-disabled:cursor-not-allowed"
     >
-      <Combobox.ItemIndicator className="flex items-center">
-        <Check className="size-3.5" aria-hidden="true" />
-      </Combobox.ItemIndicator>
+      <PickerIndicator />
       <span className={cn("col-start-2 truncate font-mono", !model.available && "text-muted-foreground")}>
         {prefix && <span className="text-muted-foreground">{prefix}</span>}
         {model.modelId || model.id}

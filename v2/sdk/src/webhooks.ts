@@ -1,6 +1,5 @@
 import { Effect, Option, Schema } from "effect";
 import { CamelRunFailure, runCamelRun } from "./errors.ts";
-import { parseJson } from "./json.ts";
 
 /** Validates the fields of a parsed webhook envelope. */
 export const WebhookEventSchema = Schema.Struct({
@@ -77,7 +76,7 @@ export const verifyWebhookEffect = Effect.fn("CamelRun.verifyWebhook")(function*
 
   // Preserve the signed JSON as received, including extra fields and the native parse error.
   return yield* Effect.try({
-    try: () => parseJson(new TextDecoder().decode(signed.subarray(prefix.length))) as WebhookEvent<TData>,
+    try: () => JSON.parse(new TextDecoder().decode(signed.subarray(prefix.length))) as WebhookEvent<TData>,
     catch: (cause) => new CamelRunFailure({ message: "Webhook payload is not JSON", code: "webhook_payload_invalid", cause }),
   });
 });

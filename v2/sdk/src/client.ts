@@ -3,6 +3,7 @@ import { isLocalTool, toWireToolDefinition } from "./tools.ts";
 import { createChannelsApi } from "./channels.ts";
 import { makeTransport, missingApiKey, resolveClientOptions, runRequest } from "./http.ts";
 import { verifyWebhook } from "./webhooks.ts";
+import { buildQuery, jsonBody, unwrapList } from "./wire.ts";
 import {
   type AccountSettings, type AddCreditsInput, type AgentConfig, type AgentDeleteOptions, type AgentDeletion, type AgentDefinition, type AgentListPage, type AgentSummary, type ListAgentsOptions,
   type ApiToken, type BillingInfo, type BillingOptions, type CamelRunAdminOptions, type CamelRunOptions, type CreatedTenant, type CreateTenantOptions, type CreateTokenInput,
@@ -12,33 +13,16 @@ import {
   type RepoLeaseRefResult, type RepoReadResult, type RepoUpdateRefInput, type RepoUpdateRefResult,
   type RepoWriteInput, type RepoWriteResult, type ResponseLike, type RunRecord, type SkillRecord, type SkillSummary, type SkillUpsertInput, type SpeechInput,
   type SpeechResult, type StatelessRunOptions, type TenantInfo, type TranscribeInput,
-  type TranscriptionResult, type UpsertOptions, type WebhookEndpoint, type WebhookTestResult, type WebhookUpdateInput, type WebSocketConstructorLike,
+  type TranscriptionResult, type UpsertOptions, type WebhookEndpoint, type WebhookTestResult, type WebhookUpdateInput,
 } from "./types.ts";
 
 export { DEFAULT_BASE_URL } from "./http.ts";
-
-function buildQuery(params: Record<string, string | number | boolean | undefined>): string {
-  const qs = new URLSearchParams();
-  for (const [k, v] of Object.entries(params)) if (v !== undefined) qs.set(k, String(v));
-  const s = qs.toString();
-  return s ? `?${s}` : "";
-}
 
 function encodeSkillSlug(slug: string): string {
   return slug
     .split("/")
     .map((segment) => encodeURIComponent(segment))
     .join("/");
-}
-
-function unwrapList<T>(res: unknown, key: string): T[] {
-  if (Array.isArray(res)) return res as T[];
-  if (res && typeof res === "object") {
-    const obj = res as Record<string, unknown>;
-    if (Array.isArray(obj[key])) return obj[key] as T[];
-    if (Array.isArray(obj.items)) return obj.items as T[];
-  }
-  return [];
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -64,10 +48,7 @@ export class CamelRunAdmin {
   }
 
   async createTenant(input: { name: string; initialCreditsUsd?: number }): Promise<CreatedTenant> {
-    const res = await runRequest(this.http.requestRaw("POST", "/v2/tenants", {
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(input),
-    }));
+    const res = await runRequest(this.http.requestRaw("POST", "/v2/tenants", jsonBody(input)));
     return (await res.json()) as CreatedTenant;
   }
 }
@@ -81,7 +62,6 @@ export class CamelRun {
   readonly apiKey: string;
   private readonly http: ReturnType<typeof makeTransport>;
   private readonly customFetch: boolean;
-  private readonly wsImpl?: WebSocketConstructorLike;
   private readonly activeHandles = new Set<AgentHandle>();
   private readonly transport: AgentTransport;
 
@@ -195,7 +175,7 @@ export class CamelRun {
       const handle = this.registerHandle(summary, localTools);
       if (localTools.length > 0) {
         try { await handle.ensureToolSession(); }
-        catch (err) { if (!this.customFetch || this.wsImpl) throw err; }
+        catch (err) { if (!this.customFetch || this.transport.WebSocket) throw err; }
       }
       return handle;
     },
@@ -212,9 +192,7 @@ export class CamelRun {
         if (h.id === idOrKey || h.key === idOrKey) { h.close(); this.activeHandles.delete(h); }
       }
       const accepted = await this.requestJson<AgentDeletion>("DELETE", `/v2/agents/${encodeURIComponent(idOrKey)}`);
-      return options?.wait
-        ? waitForAgentDeletion({ requestJson: (m, p, b, init) => this.requestJson(m, p, b, init) }, accepted, options.timeoutMs)
-        : accepted;
+      return options?.wait ? waitForAgentDeletion(this.transport, accepted, options.timeoutMs) : accepted;
     },
     /** `GET /v2/agents/:id/deletion`: the deletion's status, also after the agent is gone. */
     deletion: (id: string): Promise<AgentDeletion> => this.requestJson("GET", `/v2/agents/${encodeURIComponent(id)}/deletion`),
@@ -254,7 +232,7 @@ export class CamelRun {
       return this.requestJson("POST", "/v2/transcriptions", { ...rest, ...(audioBase64 ? { audioBase64 } : {}) });
     },
     speech: async (input: SpeechInput): Promise<SpeechResult> => {
-      const res = await this.requestRaw("POST", "/v2/speech", { headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) });
+      const res = await this.requestRaw("POST", "/v2/speech", jsonBody(input));
       const ct = res.headers.get("content-type") ?? "application/octet-stream";
       if (ct.includes("application/json")) {
         const json = (await res.json()) as Record<string, unknown>;
@@ -283,9 +261,8 @@ export class CamelRun {
     this.apiKey = apiKey;
     this.customFetch = Boolean(options.fetch);
     this.http = makeTransport(baseUrl, { Authorization: `Bearer ${apiKey}` }, options.fetch);
-    this.wsImpl = options.WebSocket;
     this.transport = {
-      baseUrl: this.baseUrl, apiKey: this.apiKey, WebSocket: this.wsImpl,
+      baseUrl, apiKey, WebSocket: options.WebSocket,
       requestJson: (m, p, b, init) => this.requestJson(m, p, b, init),
       requestRaw: (m, p, init) => this.requestRaw(m, p, init),
       createHandle: (summary, localTools) => this.registerHandle(summary, localTools),

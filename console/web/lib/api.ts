@@ -7,6 +7,7 @@ import { request, useConsoleApi, type RequestOptions } from "./effect-runtime";
 export { ApiError, pollWhileVisible } from "./effect-runtime";
 
 const { Array: List, Boolean, Literals, NullOr, Number, optionalKey, String, Struct } = Schema;
+const starterCreditFields = { starterCreditUsd: optionalKey(Number), starterCreditModel: optionalKey(String) };
 
 // Schema fields are readonly by default. The console's public payload types are mutable.
 type Mutable<T> = { -readonly [K in keyof T]: Mutable<T[K]> };
@@ -41,8 +42,7 @@ const MeSchema = Struct({
   tenant: String,
   name: String,
   balanceUsd: Number,
-  starterCreditUsd: optionalKey(Number),
-  starterCreditModel: optionalKey(String),
+  ...starterCreditFields,
   /** What an agent that follows the default runs on now: the account default, else the platform's. */
   defaultModel: optionalKey(String),
   /** The account default as set (null: the platform default); missing from older servers. */
@@ -281,24 +281,16 @@ export interface WorkspaceAccess {
   sessionDir?: boolean;
 }
 
-export interface DefinitionConfig {
-  model?: string;
+export interface DefinitionConfig extends Partial<Pick<AgentDetail,
+  "model" | "keyScope" | "instructions" | "builtins" | "approvalRequired" | "skills" | "mcpServers" | "tools"
+  | "spendLimitUsd" | "idleTtlSeconds" | "dreaming"
+>> {
   /** Migrated from camelRun v1 with a model v2 doesn't offer (the v1 id); saving with a model clears it. */
   modelNeedsChoosing?: string;
-  keyScope?: string | null;
-  instructions?: string;
-  builtins?: BuiltinSuite[];
   builtinTools?: string[] | null;
-  approvalRequired?: string[];
   network?: NetworkPolicy | null;
   workspace?: WorkspaceAccess | null;
   sandbox?: Record<string, unknown> | null;
-  skills?: string[];
-  mcpServers?: McpServerSpec[];
-  tools?: CustomToolSpec[];
-  spendLimitUsd?: number;
-  idleTtlSeconds?: number;
-  dreaming?: { enabled: boolean; idleSeconds: number };
 }
 
 export interface Definition {
@@ -545,8 +537,7 @@ const BillingUsageSchema = Struct({
 });
 const BillingSchema = Struct({
   balanceUsd: Number,
-  starterCreditUsd: optionalKey(Number),
-  starterCreditModel: optionalKey(String),
+  ...starterCreditFields,
   defaultModel: optionalKey(String),
   /** Free credit that pays only for agents on the account's own model key; absent when the account has none. */
   infraCreditUsd: optionalKey(Number),

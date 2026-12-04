@@ -1,7 +1,7 @@
 import type { AdminAcquisition, AdminGrowth, AdminSource } from "../../../../shared/ops-types";
 import { count, day, fullDay, percent, plural, useOps, type OpsRange } from "@/lib/ops";
 import { CohortGrid, ColumnChart, dayColumn, FOCUS, Funnel, INK, MID, ORDINAL, SplitBar, type PanelState } from "./charts";
-import { Empty, Panel, Ready, Section, Stat, Stats, TableView } from "./parts";
+import { Empty, Panel, Section, Stat, Stats, TableView } from "./parts";
 
 /** Growth: are we growing, do people stay, and where do they come from? Self-serve accounts only, not the team's. */
 export function GrowthTab({ days, refresh, growth }: { days: OpsRange; refresh: number; growth: { data?: AdminGrowth; state: PanelState } }) {
@@ -10,22 +10,18 @@ export function GrowthTab({ days, refresh, growth }: { days: OpsRange; refresh: 
   const before = `vs the ${days} days before`;
   return (
     <>
-      <div className="mb-10">
-        <Ready state={growth.state}>
-          {data && (
-            <Stats>
-              <Stat label="Sign-ups" value={count(data.tiles.signups.current)} compare={data.tiles.signups} compareLabel={before}
-                hint={<>Accounts people made for themselves in the last {days} UTC days, today so far included. The team&rsquo;s own and erased accounts are left out everywhere here.</>} />
-              <Stat label="Activated" value={count(data.tiles.activated.current)} detail={`${percent(data.tiles.activated.current, data.tiles.signups.current)} of them ran a model`}
-                hint="Of those sign-ups, the ones whose agents have had a model answer by now." />
-              <Stat label="Weekly active accounts" value={count(data.tiles.weekly_active.current)} compare={data.tiles.weekly_active} compareLabel="vs the 7 days before"
-                hint="Accounts whose agents got at least one model answer in the last 7 whole UTC days (yesterday back), whoever started the run: a person, a schedule or a channel. Web searches, voice or images alone do not count, and neither does opening the console." />
-              <Stat label="Came back this week" value={count(data.tiles.weekly_returning.current)} compare={data.tiles.weekly_returning} compareLabel="vs the 7 days before"
-                hint="Of the weekly active accounts, the ones made before those 7 days: people who came back." />
-            </Stats>
-          )}
-        </Ready>
-      </div>
+      <Stats state={growth.state}>
+        {data && <>
+          <Stat label="Sign-ups" value={count(data.tiles.signups.current)} compare={data.tiles.signups} compareLabel={before}
+            hint={<>Accounts people made for themselves in the last {days} UTC days, today so far included. The team&rsquo;s own and erased accounts are left out everywhere here.</>} />
+          <Stat label="Activated" value={count(data.tiles.activated.current)} detail={`${percent(data.tiles.activated.current, data.tiles.signups.current)} of them ran a model`}
+            hint="Of those sign-ups, the ones whose agents have had a model answer by now." />
+          <Stat label="Weekly active accounts" value={count(data.tiles.weekly_active.current)} compare={data.tiles.weekly_active} compareLabel="vs the 7 days before"
+            hint="Accounts whose agents got at least one model answer in the last 7 whole UTC days (yesterday back), whoever started the run: a person, a schedule or a channel. Web searches, voice or images alone do not count, and neither does opening the console." />
+          <Stat label="Came back this week" value={count(data.tiles.weekly_returning.current)} compare={data.tiles.weekly_returning} compareLabel="vs the 7 days before"
+            hint="Of the weekly active accounts, the ones made before those 7 days: people who came back." />
+        </>}
+      </Stats>
 
       <Section title="Sign-ups and work, day by day" description="By UTC day. Today is still going, so its column is fainter.">
         <div className="grid gap-4 lg:grid-cols-2">

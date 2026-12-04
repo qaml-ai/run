@@ -21,6 +21,9 @@ export class CamelRunFailure extends Schema.TaggedError<CamelRunFailure>()("Came
   }
 }
 
-export function runCamelRun<A>(effect: Effect.Effect<A, CamelRunFailure>): Promise<A> {
-  return Effect.runPromise(Effect.mapError(effect, (error) => error.toCamelRunError()));
+export function runCamelRun<A>(
+  effect: Effect.Effect<A, CamelRunFailure>,
+  toRejection: (error: CamelRunFailure) => unknown = (error) => error.toCamelRunError(),
+): Promise<A> {
+  return Effect.runPromise(Effect.mapError(effect, toRejection));
 }

@@ -35,4 +35,4 @@ function OptionalMark() {
   return <span data-slot="optional" className="text-muted-foreground font-normal">(optional)</span>
 }
 
-export { Label, OptionalMark }
+export { Label }

@@ -2,7 +2,7 @@ import type { AdminCheck, AdminHealth, AdminNode, AdminPayer, AdminSpendAccount 
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { compact, count, month, percent, plural, usd, useOps, type OpsRange } from "@/lib/ops";
 import { ColumnChart, dayColumn, FOCUS, HBars, INK, MID, type BarItem } from "./charts";
-import { DataTable, Empty, KindBadge, Panel, Ready, Section, Stat, Stats, StatusMark, type Column } from "./parts";
+import { DataTable, Empty, KindBadge, Panel, Section, Stat, Stats, StatusMark, type Column } from "./parts";
 
 const COST_EXPLORER = "https://us-east-1.console.aws.amazon.com/cost-management/home";
 const dollarTick = (value: number) => `$${compact(value)}`;
@@ -26,21 +26,17 @@ export function HealthTab({ days, refresh, everyone, onAccount }: { days: OpsRan
   const payerTotal = spend ? Object.values(spend.by_payer).reduce((sum, value) => sum + value, 0) : 0;
   return (
     <>
-      <div className="mb-10">
-        <Ready state={health.state}>
-          {spend && data && (
-            <Stats>
-              <Stat label={`Spend, last ${days} days`} value={usd(spend.window.current)} compare={spend.window} compareLabel={`vs the ${days} days before`} upIsBad
-                hint="What the platform paid model and tool providers for calls on its own keys, OpenRouter's fee included. Calls on accounts' own keys are theirs." />
-              <Stat label="This month so far" value={usd(spend.month_to_date)} detail={`On pace for ${usd(spend.month_projection)}`}
-                hint="Since the 1st (UTC). The pace is the month through yesterday plus the last 7 whole days' average for each day left." />
-              <Stat label="Last month" value={usd(spend.last_month)} detail={month(lastMonth(data.range.end_date), true)} />
-              <Stat label="Spent on free credit" value={percent(spend.by_payer.free, payerTotal)} detail={`${usd(spend.by_payer.free)} in ${days} days`}
-                hint="The share of the spend that was for accounts that never bought credit." />
-            </Stats>
-          )}
-        </Ready>
-      </div>
+      <Stats state={health.state}>
+        {spend && data && <>
+          <Stat label={`Spend, last ${days} days`} value={usd(spend.window.current)} compare={spend.window} compareLabel={`vs the ${days} days before`} upIsBad
+            hint="What the platform paid model and tool providers for calls on its own keys, OpenRouter's fee included. Calls on accounts' own keys are theirs." />
+          <Stat label="This month so far" value={usd(spend.month_to_date)} detail={`On pace for ${usd(spend.month_projection)}`}
+            hint="Since the 1st (UTC). The pace is the month through yesterday plus the last 7 whole days' average for each day left." />
+          <Stat label="Last month" value={usd(spend.last_month)} detail={month(lastMonth(data.range.end_date), true)} />
+          <Stat label="Spent on free credit" value={percent(spend.by_payer.free, payerTotal)} detail={`${usd(spend.by_payer.free)} in ${days} days`}
+            hint="The share of the spend that was for accounts that never bought credit." />
+        </>}
+      </Stats>
 
       <Section title="What we spend"
         hint={<>Only model and tool providers&rsquo; charges. AWS (servers, the database, storage) is not in the runtime&rsquo;s database: see it in{" "}
