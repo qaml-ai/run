@@ -492,7 +492,7 @@ func killNew(before map[int]bool) []int {
 	self := os.Getpid()
 	var killed []int
 	for pid := range pidSet() {
-		if before[pid] || pid == self || pid == 1 {
+		if before[pid] || pid == self || pid == 1 || !mayKillStray(pid) {
 			continue
 		}
 		if syscall.Kill(pid, syscall.SIGKILL) == nil {
@@ -502,6 +502,11 @@ func killNew(before map[int]bool) []int {
 	sort.Ints(killed)
 	return killed
 }
+
+// mayKillStray narrows which new processes killNew may kill. In a build container every new process is the install's;
+// tests, which run as root on a shared machine, narrow it to their own descendants (systemFixture), since killing every
+// new process there kills the test runner's own (a sprite-test poll's cat, read as a vanished job).
+var mayKillStray = func(pid int) bool { return true }
 
 // runRoot runs one apt step as root (with no_new_privs), its output into the build log and returned.
 func (b *envBuilder) runRoot(ctx context.Context, step string, argv ...string) (string, int, error) {
