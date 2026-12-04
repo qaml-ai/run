@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -123,10 +124,38 @@ func newSystemFixture(t *testing.T, install string) *systemFixture {
 		DpkgStatus: filepath.Join(dir, "dpkg/status"), DpkgInfo: filepath.Join(dir, "dpkg/info"), Preload: filepath.Join(f.scan, "etc/ld.so.preload"),
 		Daemon: filepath.Join(dir, "daemon"), ScanRoot: f.scan, AptLists: filepath.Join(dir, "lists"), AptCache: filepath.Join(dir, "cache"),
 	}
-	oldApt, oldKeys, oldDelay := aptGetPath, debianKeyrings, aptFetchRetryDelay
+	oldApt, oldKeys, oldDelay, oldMayKill := aptGetPath, debianKeyrings, aptFetchRetryDelay, mayKillStray
 	aptGetPath, debianKeyrings, aptFetchRetryDelay = apt, []string{filepath.Join(dir, "keyrings/debian-archive-keyring.pgp")}, 0
-	t.Cleanup(func() { aptGetPath, debianKeyrings, aptFetchRetryDelay = oldApt, oldKeys, oldDelay })
+	// As root on a shared machine, the build's sweep of new processes would kill whatever else started meanwhile (on
+	// the pool sprites, sprite-test's poll, so the run "vanished" without an exit code): only this test's own.
+	mayKillStray = descendsFromTest
+	t.Cleanup(func() {
+		aptGetPath, debianKeyrings, aptFetchRetryDelay, mayKillStray = oldApt, oldKeys, oldDelay, oldMayKill
+	})
 	return f
+}
+
+// descendsFromTest: pid is a descendant of this test process.
+func descendsFromTest(pid int) bool {
+	self := os.Getpid()
+	for i := 0; i < 64 && pid > 1; i++ {
+		raw, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+		if err != nil {
+			return false
+		}
+		// The ppid is the second field after the parenthesized command name.
+		f := strings.Fields(string(raw[strings.LastIndexByte(string(raw), ')')+1:]))
+		if len(f) < 2 {
+			return false
+		}
+		if pid, err = strconv.Atoi(f[1]); err != nil {
+			return false
+		}
+		if pid == self {
+			return true
+		}
+	}
+	return false
 }
 
 // installUnits is a successful install: dpkg's status gains units, and its files include a setuid and a setgid
