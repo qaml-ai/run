@@ -2590,18 +2590,25 @@ export const opsRoutes = HttpApiBuilder.layer(OpsApi).pipe(
   )),
 );
 
-const standaloneOpsRoutes = Layer.merge(opsRoutes, requestRuntime);
-const { handler } = HttpRouter.toWebHandler<
-  Layer.Success<typeof standaloneOpsRoutes>, Layer.Error<typeof standaloneOpsRoutes>,
-  Layer.Services<typeof standaloneOpsRoutes>, never, WorkerEnv, WorkerEnv
->(standaloneOpsRoutes, {
-  disableLogger: true,
-  routerConfig: { ...FindMyWay.strictConfig, decodeStaticPath: true },
-});
+// Built on first use (memoised), not at module load: cold starts don't pay for a router they may not use.
+const standaloneOpsHandler = (() => {
+  const build = () => {
+    const standaloneOpsRoutes = Layer.merge(opsRoutes, requestRuntime);
+    return HttpRouter.toWebHandler<
+      Layer.Success<typeof standaloneOpsRoutes>, Layer.Error<typeof standaloneOpsRoutes>,
+      Layer.Services<typeof standaloneOpsRoutes>, never, WorkerEnv, WorkerEnv
+    >(standaloneOpsRoutes, {
+      disableLogger: true,
+      routerConfig: { ...FindMyWay.strictConfig, decodeStaticPath: true },
+    }).handler;
+  };
+  let built: ReturnType<typeof build> | undefined;
+  return () => (built ??= build());
+})();
 
 export async function handleOpsApiRequest(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
   const services = Context.make(WorkerEnv, env);
-  const response = await handler(request, ctx ? Context.add(services, WorkerExecutionContext, ctx) : services);
+  const response = await standaloneOpsHandler()(request, ctx ? Context.add(services, WorkerExecutionContext, ctx) : services);
   if (response.headers.get("content-type") === "application/json; charset=utf-8") {
     response.headers.delete("content-length");
   }

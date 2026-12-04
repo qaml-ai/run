@@ -33,8 +33,13 @@ const hostedMcp = Layer.mergeAll(
 
 export function compatibilityRoutes(internal: InternalFetch) {
   const direct = { upsertKeyedAgent };
-  const anthropic = createAnthropicCompatHandler(internal, direct);
-  const openai = createOpenAICompatHandler(internal, direct);
+  // Each facade's router is built on its first request (memoised), not with the Worker's router.
+  let anthropicHandler: ReturnType<typeof createAnthropicCompatHandler> | undefined;
+  let openaiHandler: ReturnType<typeof createOpenAICompatHandler> | undefined;
+  const anthropic: ReturnType<typeof createAnthropicCompatHandler> = (...args) =>
+    (anthropicHandler ??= createAnthropicCompatHandler(internal, direct))(...args);
+  const openai: ReturnType<typeof createOpenAICompatHandler> = (...args) =>
+    (openaiHandler ??= createOpenAICompatHandler(internal, direct))(...args);
 
   return Layer.mergeAll(
     // Claude Managed Agents compatibility API: `new Anthropic({ baseURL: "<origin>/anthropic" })`.

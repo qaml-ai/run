@@ -1320,15 +1320,20 @@ export const oauthRoutes = HttpRouter.addAll([
   ...corsRoute("POST", "/oauth/revoke", revokeToken),
 ]);
 
-const { handler } = HttpRouter.toWebHandler<
-  Layer.Success<typeof oauthRoutes>, Layer.Error<typeof oauthRoutes>, Layer.Services<typeof oauthRoutes>, never, WorkerEnv
->(oauthRoutes, {
-  disableLogger: true,
-  routerConfig: { ...FindMyWay.strictConfig, decodeStaticPath: true },
-});
+// Built on first use (memoised), not at module load: cold starts don't pay for a router they may not use.
+const oauthWebHandler = (() => {
+  let built: ReturnType<typeof build> | undefined;
+  const build = () => HttpRouter.toWebHandler<
+    Layer.Success<typeof oauthRoutes>, Layer.Error<typeof oauthRoutes>, Layer.Services<typeof oauthRoutes>, never, WorkerEnv
+  >(oauthRoutes, {
+    disableLogger: true,
+    routerConfig: { ...FindMyWay.strictConfig, decodeStaticPath: true },
+  }).handler;
+  return () => (built ??= build());
+})();
 
 export async function handleOAuthWebRequest(request: Request, env: Env): Promise<Response> {
-  const response = await handler(request, Context.make(WorkerEnv, env));
+  const response = await oauthWebHandler()(request, Context.make(WorkerEnv, env));
   response.headers.delete("content-length");
   return response;
 }

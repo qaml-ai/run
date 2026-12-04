@@ -203,33 +203,42 @@ const requestRuntime = HttpRouter.middleware((next) => Effect.gen(function* () {
   ));
 }), { global: true });
 
-const handlers = Layer.mergeAll(
-  healthHandlers(CamelRunApi), accountHandlers(CamelRunApi), tokensHandlers(CamelRunApi),
-  providersHandlers(CamelRunApi), modelsHandlers(CamelRunApi), usageHandlers(CamelRunApi),
-  billingHandlers(CamelRunApi), definitionsHandlers(CamelRunApi), skillsHandlers(CamelRunApi), voiceHandlers(CamelRunApi),
-  reposHandlers(CamelRunApi), schedulesHandlers(CamelRunApi),
-);
-const auth = Layer.merge(CamelRunAuthMiddleware.layer, AdminAuthMiddleware.layer).pipe(Layer.provideMerge(Auth.layer));
-const apiRoutes = HttpApiBuilder.layer(CamelRunApi, { openapiPath }).pipe(
-  Layer.provide(handlers),
-  Layer.provideMerge(Layer.mergeAll(HttpServer.layerServices, ApiErrorEnvelope.layer, auth,
-    AccountSettings.layer, BillingControlsService.layer, Models.layer, DeepHealth.layer)),
-);
-const routes = Layer.mergeAll(
-  apiRoutes, requestRuntime, oauthRoutes, opsRoutes,
-  compatibilityRoutes(tryCamelRunApi), camelfsInternalRoutes, tenantRoutes, agentRoutes,
-  statelessRunRoutes, consoleRoutes, channelsRoutes, toolCallbacksRoutes, mediaRoutes, webhooksRoutes,
-);
-
-const { handler } = HttpRouter.toWebHandler(routes, {
-  disableLogger: true,
-  routerConfig: { ...FindMyWay.strictConfig, maxParamLength: Infinity },
-});
+/**
+ * The router, built on the first request and memoised: building it (the API groups' layers, the facades' routers,
+ * `toWebHandler`) at module load made every isolate's cold start pay for it, request or not.
+ */
+let webHandler: ((request: Request, context: Context.Context<WorkerEnv | WorkerExecutionContext | WorkerRequestState>) => Promise<Response>) | undefined;
+function camelRunWebHandler() {
+  if (webHandler) return webHandler;
+  const handlers = Layer.mergeAll(
+    healthHandlers(CamelRunApi), accountHandlers(CamelRunApi), tokensHandlers(CamelRunApi),
+    providersHandlers(CamelRunApi), modelsHandlers(CamelRunApi), usageHandlers(CamelRunApi),
+    billingHandlers(CamelRunApi), definitionsHandlers(CamelRunApi), skillsHandlers(CamelRunApi), voiceHandlers(CamelRunApi),
+    reposHandlers(CamelRunApi), schedulesHandlers(CamelRunApi),
+  );
+  const auth = Layer.merge(CamelRunAuthMiddleware.layer, AdminAuthMiddleware.layer).pipe(Layer.provideMerge(Auth.layer));
+  const apiRoutes = HttpApiBuilder.layer(CamelRunApi, { openapiPath }).pipe(
+    Layer.provide(handlers),
+    Layer.provideMerge(Layer.mergeAll(HttpServer.layerServices, ApiErrorEnvelope.layer, auth,
+      AccountSettings.layer, BillingControlsService.layer, Models.layer, DeepHealth.layer)),
+  );
+  const routes = Layer.mergeAll(
+    apiRoutes, requestRuntime, oauthRoutes, opsRoutes,
+    compatibilityRoutes(tryCamelRunApi), camelfsInternalRoutes, tenantRoutes, agentRoutes,
+    statelessRunRoutes, consoleRoutes, channelsRoutes, toolCallbacksRoutes, mediaRoutes, webhooksRoutes,
+  );
+  const { handler } = HttpRouter.toWebHandler(routes, {
+    disableLogger: true,
+    routerConfig: { ...FindMyWay.strictConfig, maxParamLength: Infinity },
+  });
+  webHandler = handler as (request: Request, context: Context.Context<WorkerEnv | WorkerExecutionContext | WorkerRequestState>) => Promise<Response>;
+  return webHandler;
+}
 
 /** Dispatches every Worker HTTP request, including preflights and route misses. */
 export async function tryCamelRunApi(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const state: WorkerRequestState["Service"] = { dispatch: tryCamelRunApi };
-  const response = await handler(request, Context.make(WorkerEnv, env).pipe(
+  const response = await camelRunWebHandler()(request, Context.make(WorkerEnv, env).pipe(
     Context.add(WorkerExecutionContext, ctx),
     Context.add(WorkerRequestState, state),
   ));
