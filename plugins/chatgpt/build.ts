@@ -52,7 +52,7 @@ const validPrompts = Schema.is(Schema.Union([Prompt, Schema.Array(Prompt).check(
 const remoteMcp = Schema.is(Schema.Tuple([Schema.Struct({ type: Schema.Literal("streamable-http"), url: Https })]));
 const isRecord = Schema.is(Schema.Record(Schema.String, Schema.Unknown));
 const record = (value: unknown): Readonly<Record<string, unknown>> => isRecord(value) ? value : {};
-const decodeJson = Schema.decodeUnknownEffect(Schema.UnknownFromJsonString);
+const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 
 const brandColor = Schema.is(pattern(/^#[0-9A-Fa-f]{6}$/));
 

@@ -113,7 +113,7 @@ export function parseSSEStream(stream: ByteStreamLike, signal?: AbortSignal): St
   });
 }
 
-const decodeJson = Schema.decodeResult(Schema.UnknownFromJsonString);
+const decodeJson = Schema.decodeResult(Schema.fromJsonString(Schema.Unknown));
 
 export function normalizeSSEMessage({ data, id, event }: SSEMessage): AgentEvent {
   return normalizeAgentEvent(Result.getOrElse(decodeJson(data), () => data), id, event);
