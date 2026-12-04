@@ -1,0 +1,1040 @@
+// TenantDO agent index and definitions, run slots and leases, browser sessions, rate limits and run preparation.
+// Moved verbatim from the TenantDO class: each function takes the instance as `t` (see ./context.ts).
+import type { Tenant } from "./context.ts";
+import { isRunReport, type RunReport } from "../pi/run-report-outbox.ts";
+import { headerSealState, needsHeaderSealing, openConfigHeaders, sealConfigHeaders } from "../lib/tool-header-seal.ts";
+import { languageInput } from "../lib/language.ts";
+import { assertScope, canReceiveAgentToken } from "../lib/scopes.ts";
+import { requestsDefaultModel, type PlatformBilling } from "../starter-credit.ts";
+import { concreteModelId, getProviderLookupCandidates } from "../pi/models.ts";
+import { assertModelNotRetired } from "../model-availability.ts";
+import { foldAgentKey, prefixRangeEnd } from "../lib/agent-key-prefix.ts";
+import { BROWSER_TENANT_SESSION_LIMIT_DEFAULT } from "../browser.ts";
+import { ApiError, extractApiError, normalizeCompactOnIdleConfig, type AgentUpsertInput, type AuthContext, type ProviderCredentials } from "../types.ts";
+import { type AgentIndexEntry, type AgentListEntry, type AgentListOptions, type AgentListPage, type PrepareAgentParams, type PreparedAgent, type SealedProviderRow, type TenantProfile, type VerifiedApiKey, extractAgentFeatureKeys, parsePaginationCursor } from "./shared.ts";
+
+export const MAX_SLOT_RENEW_TTL_MS = 30 * 60_000;
+
+export const SLOT_RELEASE_TOMBSTONE_MS = 15 * 60_000;
+
+export function pruneExpiredLeases(t: Tenant, now = Date.now()): void {
+  t.ctx.storage.sql.exec(`DELETE FROM active_leases WHERE expires_at <= ?1`, now);
+}
+
+export function countBusyAgents(t: Tenant, now = Date.now()): number {
+  t.pruneExpiredLeases(now);
+  const rows = t.ctx.storage.sql
+    .exec<{ cnt: number }>(`SELECT COUNT(DISTINCT agent_id) AS cnt FROM active_leases`)
+    .toArray();
+  return Number(rows[0]?.cnt ?? 0);
+}
+
+export function acquireSlotSync(t: Tenant, profile: TenantProfile | null, runId: string, agentId: string, ttlMs = 600_000): { acquired: true; balanceUsd: number; active: number; limit: number } {
+  const limit = profile?.concurrencyLimit ?? 25;
+  const balanceUsd = profile?.balanceUsd ?? 0;
+  const now = Date.now();
+  t.pruneExpiredLeases(now);
+
+  const existingAgentLease = t.ctx.storage.sql
+    .exec<{ run_id: string }>(
+      `SELECT run_id FROM active_leases WHERE agent_id = ?1 LIMIT 1`,
+      agentId,
+    )
+    .toArray();
+
+  const currentActive = t.countBusyAgents(now);
+  if (existingAgentLease.length === 0 && currentActive >= limit) {
+    throw new ApiError(
+      429,
+      "concurrency_limit_exceeded",
+      `Busy agent concurrency limit reached (${currentActive}/${limit})`,
+    );
+  }
+
+  const expiresAt = now + ttlMs;
+  t.ctx.storage.sql.exec(
+    `INSERT INTO active_leases (run_id, agent_id, acquired_at, expires_at)
+       VALUES (?1, ?2, ?3, ?4)
+       ON CONFLICT(run_id) DO UPDATE SET expires_at = excluded.expires_at`,
+    runId,
+    agentId,
+    now,
+    expiresAt,
+  );
+
+  return {
+    acquired: true,
+    balanceUsd,
+    active: t.countBusyAgents(now),
+    limit,
+  };
+}
+
+export async function acquireSlot(t: Tenant, runId: string, agentId: string, ttlMs = 600_000, prefetchDefaultFor?: { keyScope: string | null }): Promise<{
+    acquired: true; balanceUsd: number; active: number; limit: number; defaultModel?: string;
+    prefetchedProvider?: { model: string; keyScope: string | null; credentials: ProviderCredentials | null };
+  }> {
+  try {
+    (await t.ensureAbuseIdentity()).assertAdmission();
+  } catch(error) {
+    const api=extractApiError(error);
+    if(api && api.status>=400 && api.status<500) throw error;
+    console.warn({event:"abuse_admission_fail_open",tenantId:t.readProfileOrNull()?.id,method:"acquireSlot"});
+  }
+  const profile = t.readProfileOrNull();
+  const defaultModel = profile ? t.starterModelSettings(profile).defaultModel : concreteModelId("camelrun/default", t.env);
+  // A delayed turn needs the credential for its scope at execution time. Read it with the lease.
+  const prefetchedProvider = prefetchDefaultFor && await t.prefetchProvider(defaultModel, prefetchDefaultFor.keyScope);
+  return {
+    ...t.acquireSlotSync(profile, runId, agentId, ttlMs),
+    defaultModel,
+    ...(prefetchedProvider && { prefetchedProvider }),
+  };
+}
+
+/**
+ * Extends an admitted run's concurrency lease. The 600 s TTL used to be the whole budget: a run
+ * past 10 minutes stopped counting towards concurrency_limit and the /ops busy count exactly when
+ * it was expensive. Renewal never re-checks the limit (the run was admitted; refusing now would
+ * not stop it) and re-inserts a lease the pruner already dropped.
+ */
+export async function renewSlot(t: Tenant, runId: string, agentId: string, ttlMs = 600_000): Promise<{ expiresAt: number }> {
+  t.ensureSql();
+  const now = Date.now();
+  const tomb = t.ctx.storage.kv.get<number>(`slot_released:${runId}`);
+  if (tomb !== undefined && tomb > now) return { expiresAt: now }; // released: a late renew must not resurrect it
+  const expiresAt = now + Math.min(Math.max(ttlMs, 0), MAX_SLOT_RENEW_TTL_MS);
+  t.ctx.storage.sql.exec(
+    `INSERT INTO active_leases (run_id, agent_id, acquired_at, expires_at)
+       VALUES (?1, ?2, ?3, ?4)
+       ON CONFLICT(run_id) DO UPDATE SET expires_at = excluded.expires_at`,
+    runId,
+    agentId,
+    now,
+    expiresAt,
+  );
+  return { expiresAt };
+}
+
+export async function releaseSlot(t: Tenant, runId: string): Promise<void> {
+  t.ensureSql();
+  t.ctx.storage.sql.exec(`DELETE FROM active_leases WHERE run_id = ?1`, runId);
+  const now = Date.now();
+  t.ctx.storage.kv.put(`slot_released:${runId}`, now + SLOT_RELEASE_TOMBSTONE_MS);
+  // Drop expired tombstones so the kv doesn't grow without bound.
+  for (const [k, v] of t.ctx.storage.kv.list<number>({ prefix: "slot_released:" })) {
+    if (v <= now) t.ctx.storage.kv.delete(k);
+  }
+}
+
+/**
+ * A lease on one open Chromium (Browser Run) session of `agentId`, counted against the tenant's
+ * `browserSessionLimit` across all its agents. Answers `ok: false` (nothing taken) at the cap; the same session
+ * asking again refreshes its lease. A lease lapses at `ttlMs` (the session's maximum lifetime plus a grace) if its
+ * release never arrives; every close releases it, and deleting the agent drops all of its leases.
+ */
+export async function acquireBrowserSessionLease(t: Tenant, agentId: string, sessionId: string, ttlMs: number): Promise<{ ok: boolean; open: number; limit: number }> {
+  t.ensureSql();
+  const limit = t.readProfileOrNull()?.browserSessionLimit ?? BROWSER_TENANT_SESSION_LIMIT_DEFAULT;
+  const now = Date.now();
+  t.ctx.storage.sql.exec(`DELETE FROM browser_session_leases WHERE expires_at <= ?1`, now);
+  const held = t.ctx.storage.sql
+    .exec(`SELECT 1 FROM browser_session_leases WHERE agent_id = ?1 AND session_id = ?2`, agentId, sessionId)
+    .toArray().length > 0;
+  const open = t.openBrowserSessionCount();
+  if (!held && open >= limit) {
+    console.info(JSON.stringify({ event: "browser_session_limit", tenantId: t.readProfileOrNull()?.id, agentId, open, limit }));
+    return { ok: false, open, limit };
+  }
+  t.ctx.storage.sql.exec(
+    `INSERT INTO browser_session_leases (agent_id, session_id, opened_at, expires_at) VALUES (?1, ?2, ?3, ?4)
+       ON CONFLICT(agent_id, session_id) DO UPDATE SET expires_at = excluded.expires_at`,
+    agentId, sessionId, now, now + Math.max(0, ttlMs),
+  );
+  return { ok: true, open: t.openBrowserSessionCount(), limit };
+}
+
+export async function releaseBrowserSessionLease(t: Tenant, agentId: string, sessionId: string): Promise<void> {
+  t.ensureSql();
+  t.ctx.storage.sql.exec(`DELETE FROM browser_session_leases WHERE agent_id = ?1 AND session_id = ?2`, agentId, sessionId);
+}
+
+/** The tenant's open Chromium sessions (unexpired leases), across its agents. */
+export async function openBrowserSessions(t: Tenant): Promise<{ open: number; limit: number }> {
+  t.ensureSql();
+  t.ctx.storage.sql.exec(`DELETE FROM browser_session_leases WHERE expires_at <= ?1`, Date.now());
+  return { open: t.openBrowserSessionCount(), limit: t.readProfileOrNull()?.browserSessionLimit ?? BROWSER_TENANT_SESSION_LIMIT_DEFAULT };
+}
+
+export function openBrowserSessionCount(t: Tenant): number {
+  return Number(t.ctx.storage.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM browser_session_leases`).one().n);
+}
+
+export async function claimTextRun(t: Tenant, key: string): Promise<void> {
+  if (!t.textRunSchemaReady) {
+    t.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS text_run_starts (
+          request_key TEXT PRIMARY KEY,
+          expires_at INTEGER NOT NULL
+        );
+      `);
+    t.textRunSchemaReady = true;
+  }
+  const now = Date.now();
+  // Keep only opaque keys. Expire them after 60s of work plus 60s of replay protection and prune on the next call.
+  t.ctx.storage.sql.exec(`DELETE FROM text_run_starts WHERE expires_at <= ?1`, now);
+  const rows = t.ctx.storage.sql.exec(
+    `INSERT INTO text_run_starts (request_key, expires_at) VALUES (?1, ?2)
+       ON CONFLICT DO NOTHING RETURNING request_key`,
+    key, now + 120_000,
+  ).toArray();
+  if (rows.length === 0) throw new ApiError(409, "duplicate_request", "This text run has already been requested");
+}
+
+export async function checkRateLimit(t: Tenant, bucketKey = "api", cost = 1): Promise<void> {
+  const profile = t.readProfileOrNull();
+  const capacity = Math.max(10, profile?.rateLimitRpm ?? 600);
+  const refillPerMs = capacity / 60_000;
+  const now = Date.now();
+
+  const row = t.ctx.storage.sql
+    .exec<{ tokens: number; updated_at: number }>(
+      `SELECT tokens, updated_at FROM rate_buckets WHERE bucket_key = ?1`,
+      bucketKey,
+    )
+    .toArray()[0];
+
+  let tokens = capacity;
+  if (row) {
+    const elapsed = Math.max(0, now - row.updated_at);
+    tokens = Math.min(capacity, row.tokens + elapsed * refillPerMs);
+  }
+
+  if (tokens < cost) {
+    throw new ApiError(429, "rate_limited", "Tenant rate limit exceeded");
+  }
+
+  tokens -= cost;
+  t.ctx.storage.sql.exec(
+    `INSERT INTO rate_buckets (bucket_key, tokens, updated_at)
+       VALUES (?1, ?2, ?3)
+       ON CONFLICT(bucket_key) DO UPDATE SET tokens = excluded.tokens, updated_at = excluded.updated_at`,
+    bucketKey,
+    tokens,
+    now,
+  );
+}
+
+// ---- 4. Definitions ----
+
+export function normalizeDefinitionConfig(t: Tenant, config: AgentUpsertInput): AgentUpsertInput {
+  const normalizedConfig: AgentUpsertInput = { ...config };
+  if (normalizedConfig.language !== undefined) {
+    const normalizedLanguage = languageInput(normalizedConfig.language);
+    if (normalizedLanguage === null) {
+      delete normalizedConfig.language;
+    } else {
+      normalizedConfig.language = normalizedLanguage;
+    }
+  }
+  if (normalizedConfig.compactOnIdle !== undefined) {
+    const normalized = normalizeCompactOnIdleConfig(normalizedConfig.compactOnIdle);
+    if (normalized === null || normalized === undefined) {
+      delete normalizedConfig.compactOnIdle;
+    } else {
+      normalizedConfig.compactOnIdle = normalized;
+    }
+  }
+  // A definition's model is every new agent's default: a retired one is refused here, not at each agent's first run.
+  assertModelNotRetired(normalizedConfig.model, t.env);
+  return normalizedConfig;
+}
+
+export async function upsertDefinition(t: Tenant, slug: string, config: AgentUpsertInput): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> {
+  t.requireProfile();
+  const normalizedConfig = t.normalizeDefinitionConfig(config);
+  // Stored with its header values sealed; the result carries them as given.
+  const stored = await sealConfigHeaders(t.env, t.requireProfile().id, normalizedConfig);
+  const now = Date.now();
+  t.ctx.storage.sql.exec(
+    `INSERT INTO definitions (slug, config_json, created_at, updated_at, headers_sealed_by)
+       VALUES (?1, ?2, ?3, ?3, ?4)
+       ON CONFLICT(slug) DO UPDATE SET config_json = excluded.config_json, updated_at = excluded.updated_at,
+         headers_sealed_by = excluded.headers_sealed_by`,
+    slug,
+    JSON.stringify(stored),
+    now,
+    headerSealState(stored),
+  );
+  return { slug, config: await openConfigHeaders(t.env, t.requireProfile().id, stored), updatedAt: now };
+}
+
+/**
+ * A stored definition as an RPC result carries it: header values opened, so no sealed value leaves this object (an
+ * AgentDO still on code from before sealing could not open one). A row from before sealing is sealed in place
+ * first (lazy migration, V2-L16), unless a write changed it meanwhile.
+ */
+export async function definitionForRpc(t: Tenant, row: { slug: string; config_json: string; updated_at: number }): Promise<AgentUpsertInput> {
+  const tenantId = t.requireProfile().id;
+  const config = JSON.parse(row.config_json) as AgentUpsertInput;
+  if (needsHeaderSealing(t.env, config)) {
+    const sealed = await sealConfigHeaders(t.env, tenantId, config);
+    t.ctx.storage.sql.exec(
+      `UPDATE definitions SET config_json = ?2, headers_sealed_by = ?3 WHERE slug = ?1 AND config_json = ?4`,
+      row.slug,
+      JSON.stringify(sealed),
+      headerSealState(sealed),
+      row.config_json,
+    );
+  }
+  return openConfigHeaders(t.env, tenantId, config);
+}
+
+/** `PUT /v2/definitions/:slug` with `If-None-Match: *` (V2-L22): an existing slug is `412 definition_exists`. */
+export async function createDefinition(t: Tenant, slug: string, config: AgentUpsertInput): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> {
+  t.requireProfile();
+  const normalizedConfig = t.normalizeDefinitionConfig(config);
+  const stored = await sealConfigHeaders(t.env, t.requireProfile().id, normalizedConfig);
+  // The check and the insert run with no await between them, so two create-only PUTs for one slug get one 412.
+  const existing = t.ctx.storage.sql.exec(`SELECT 1 FROM definitions WHERE slug = ?1 LIMIT 1`, slug).toArray();
+  if (existing.length) throw new ApiError(412, "definition_exists", `Definition '${slug}' already exists`);
+  const now = Date.now();
+  t.ctx.storage.sql.exec(
+    `INSERT INTO definitions (slug, config_json, created_at, updated_at, headers_sealed_by) VALUES (?1, ?2, ?3, ?3, ?4)`,
+    slug,
+    JSON.stringify(stored),
+    now,
+    headerSealState(stored),
+  );
+  return { slug, config: await openConfigHeaders(t.env, t.requireProfile().id, stored), updatedAt: now };
+}
+
+export async function getDefinition(t: Tenant, slug: string): Promise<{
+    slug: string;
+    config: AgentUpsertInput;
+    createdAt: number;
+    updatedAt: number;
+  } | null> {
+  if (!t.readProfileOrNull()) return null;
+  const row = t.ctx.storage.sql
+    .exec<{ slug: string; config_json: string; created_at: number; updated_at: number }>(
+      `SELECT slug, config_json, created_at, updated_at FROM definitions WHERE slug = ?1 LIMIT 1`,
+      slug,
+    )
+    .toArray()[0];
+  if (!row) return null;
+  return {
+    slug: row.slug,
+    config: await t.definitionForRpc(row),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export async function listDefinitions(t: Tenant): Promise<
+    Array<{ slug: string; config: AgentUpsertInput; createdAt: number; updatedAt: number }>
+  > {
+  t.requireProfile();
+  const rows = t.ctx.storage.sql
+    .exec<{ slug: string; config_json: string; created_at: number; updated_at: number }>(
+      `SELECT slug, config_json, created_at, updated_at FROM definitions ORDER BY slug ASC`,
+    )
+    .toArray();
+  return Promise.all(rows.map(async (r) => ({
+    slug: r.slug,
+    config: await t.definitionForRpc(r),
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  })));
+}
+
+export async function deleteDefinition(t: Tenant, slug: string): Promise<boolean> {
+  t.requireProfile();
+  const existing = t.ctx.storage.sql
+    .exec<{ slug: string }>(`SELECT slug FROM definitions WHERE slug = ?1 LIMIT 1`, slug)
+    .toArray();
+  if (existing.length === 0) return false;
+  t.ctx.storage.sql.exec(`DELETE FROM definitions WHERE slug = ?1`, slug);
+  return true;
+}
+
+export function resolveAgentSync(t: Tenant, profile: TenantProfile, idOrKey: string): AgentIndexEntry | null {
+  const row = t.ctx.storage.sql
+    .exec<{
+      id: string;
+      agent_key: string;
+      token_hash: string;
+      sealed_token: string;
+      model: string;
+      key_scope: string | null;
+      repo_id: string | null;
+      branch: string;
+      definition_slug: string | null;
+      created_at: number;
+      updated_at: number;
+    }>(
+      `SELECT * FROM agents_index WHERE id = ?1 OR agent_key = ?1 LIMIT 1`,
+      idOrKey,
+    )
+    .toArray()[0];
+  if (!row) return null;
+  return {
+    id: row.id,
+    tenantId: profile.id,
+    key: row.agent_key,
+    tokenHash: row.token_hash,
+    sealedToken: row.sealed_token,
+    model: row.model,
+    keyScope: row.key_scope ?? null,
+    repoId: row.repo_id,
+    branch: row.branch,
+    definition: row.definition_slug,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export async function resolveAgent(t: Tenant, idOrKey: string): Promise<AgentIndexEntry | null> {
+  const profile = t.readProfileOrNull();
+  if (!profile) return null;
+  return t.resolveAgentSync(profile, idOrKey);
+}
+
+/**
+ * Single-RPC fast path for `PUT /v2/agents/:key`:
+ * verifies tenant API key + loads optional definition & repo + upserts `agents_index`
+ * inside one `transactionSync()`, plus pre-reads provider secret if `preacquireRunId` is set.
+ */
+export async function authorizeAndPrepareAgent(t: Tenant, params: PrepareAgentParams): Promise<PreparedAgent> {
+  return t.prepareAgentUpsert(params, false);
+}
+
+/**
+ * The create-only form of `authorizeAndPrepareAgent`, for `If-None-Match: *` (V2-L22): an existing key or id is
+ * `412 agent_exists`, checked in the same transaction that claims the key, so nothing is written. A separate name,
+ * so a Worker never asks an older TenantDO for create-only and gets an upsert.
+ */
+export async function authorizeAndPrepareNewAgent(t: Tenant, params: PrepareAgentParams): Promise<PreparedAgent> {
+  return t.prepareAgentUpsert(params, true);
+}
+
+export async function prepareAgentUpsert(t: Tenant, params: PrepareAgentParams, createOnly: boolean): Promise<PreparedAgent> {
+  const profile = t.neverInitialized() ? null : t.readProfileOrNull();
+  if (!profile) {
+    throw new ApiError(401, "unauthorized", "Invalid API key");
+  }
+
+  if (params.credKind === "agent") {
+    const ok = t.verifyAgentTokenSync(
+      profile,
+      params.agentIdFromToken ?? "",
+      params.tokenHash ?? "",
+    );
+    if (!ok) throw new ApiError(401, "unauthorized", "Invalid agent token");
+    throw new ApiError(
+      403,
+      "forbidden",
+      "Agent-scoped tokens cannot access tenant management routes",
+    );
+  }
+
+  // The HTTP boundary verifies the admin secret before making this RPC.
+  let allowAgentToken = true;
+  let verifiedKey: VerifiedApiKey | null = null;
+  if (params.credKind !== "admin") {
+    verifiedKey = t.verifyApiKeySync(profile, params.tokenHash ?? "");
+    if (!verifiedKey) {
+      throw new ApiError(401, "unauthorized", "Invalid API key");
+    }
+    const callerAuth: AuthContext = { kind: "tenant", ...verifiedKey.auth };
+    assertScope(callerAuth, "agent:admin");
+    if (params.preacquireRunId || typeof params.input.prompt === "string") {
+      assertScope(callerAuth, "agent:run");
+    }
+    allowAgentToken = canReceiveAgentToken(callerAuth);
+  }
+
+  const settings = t.starterModelSettings(profile, params.defaultModel);
+  const txResult = t.ctx.storage.transactionSync(() => {
+    let defCfg: AgentUpsertInput | null = null;
+    if (params.input.definition) {
+      const defRow = t.ctx.storage.sql
+        .exec<{ config_json: string }>(
+          `SELECT config_json FROM definitions WHERE slug = ?1 LIMIT 1`,
+          params.input.definition,
+        )
+        .toArray()[0];
+      if (!defRow) {
+        throw new ApiError(
+          404,
+          "definition_not_found",
+          `Definition '${params.input.definition}' not found`,
+        );
+      }
+      defCfg = JSON.parse(defRow.config_json) as AgentUpsertInput;
+    }
+
+    const existing = t.resolveAgentSync(profile, params.key);
+    if (createOnly && existing) throw new ApiError(412, "agent_exists", `Agent '${params.key}' already exists`);
+    const created = !existing;
+    if (created && !params.input.model && defCfg?.modelNeedsChoosing) {
+      throw new ApiError(
+        409,
+        "model_required",
+        `Definition '${params.input.definition}' came from camelRun v1 with model '${defCfg.modelNeedsChoosing}', which v2 does not offer. Choose a model for the definition or pass \`model\`.`,
+      );
+    }
+    const agentId = existing?.id ?? params.candidateAgentId;
+    const tokenHash = existing?.tokenHash ?? params.candidateTokenHash;
+    const sealedToken = existing?.sealedToken ?? params.candidateSealedToken;
+
+    const requestedModel = params.input.model ?? defCfg?.model ?? existing?.model;
+    const followsDefault = requestsDefaultModel(requestedModel);
+    const model = followsDefault ? settings.defaultModel : requestedModel!;
+    const concrete = concreteModelId(model, { DEFAULT_MODEL: params.defaultModel });
+    // A create, or an update that names a model (itself or through its definition), on a model its provider retired
+    // is refused before anything is written. An update that leaves a retired model alone (to change its model
+    // elsewhere, or anything else) goes through; that agent's runs fail with model_retired until its model changes.
+    if (created || params.input.model !== undefined || defCfg?.model !== undefined) assertModelNotRetired(concrete);
+    const keyScope =
+      params.input.keyScope !== undefined
+        ? (params.input.keyScope?.trim() || null)
+        : (defCfg?.keyScope !== undefined ? (defCfg.keyScope?.trim() || null) : (existing?.keyScope ?? null));
+    const repoId =
+      params.input.repoId !== undefined
+        ? params.input.repoId
+        : (defCfg?.repoId ?? existing?.repoId ?? null);
+    const branch = params.input.branch ?? defCfg?.branch ?? existing?.branch ?? "refs/heads/main";
+    const definitionSlug = params.input.definition ?? existing?.definition ?? null;
+
+    let lineage: string | null = null;
+    if (repoId) {
+      const repoRow = t.ctx.storage.sql
+        .exec<{ lineage: string }>(`SELECT lineage FROM repos WHERE id = ?1 LIMIT 1`, repoId)
+        .toArray()[0];
+      if (!repoRow) {
+        throw new ApiError(404, "repo_not_found", `Repository '${repoId}' not found`);
+      }
+      lineage = repoRow.lineage;
+    }
+
+    // A builtin whose binding this runtime lacks is refused at upsert, not silently left out of the agent's tools.
+    const requestedBuiltins = params.input.builtins ?? defCfg?.builtins;
+    if (Array.isArray(requestedBuiltins) && requestedBuiltins.includes("codemode") && !t.env.CODEMODE_SANDBOX) {
+      throw new ApiError(400, "builtin_unavailable", "Builtin 'codemode' is not available on this runtime (no CODEMODE_SANDBOX binding)");
+    }
+
+    const hasExplicitFeatures =
+      params.input.builtins !== undefined ||
+      params.input.skills !== undefined ||
+      params.input.mcpServers !== undefined ||
+      params.input.tools !== undefined ||
+      defCfg !== null ||
+      created;
+    const featuresJson = hasExplicitFeatures
+      ? JSON.stringify(
+          extractAgentFeatureKeys({
+            builtins: params.input.builtins ?? defCfg?.builtins,
+            skills: params.input.skills ?? defCfg?.skills,
+            mcpServers: params.input.mcpServers ?? defCfg?.mcpServers,
+            tools: params.input.tools ?? defCfg?.tools,
+            repoId,
+          }),
+        )
+      : null;
+
+    const now = Date.now();
+    t.ctx.storage.sql.exec(
+      `INSERT INTO agents_index (id, agent_key, token_hash, sealed_token, model, key_scope, repo_id, branch, definition_slug, features_json, created_at, updated_at, agent_key_lc)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)
+         ON CONFLICT(id) DO UPDATE SET
+           key_scope = excluded.key_scope,
+           repo_id = excluded.repo_id,
+           branch = excluded.branch,
+           definition_slug = COALESCE(excluded.definition_slug, agents_index.definition_slug),
+           features_json = COALESCE(excluded.features_json, agents_index.features_json),
+           updated_at = excluded.updated_at`,
+      agentId,
+      params.key,
+      tokenHash,
+      sealedToken,
+      followsDefault ? "camelrun/default" : model,
+      keyScope,
+      repoId,
+      branch,
+      definitionSlug,
+      featuresJson,
+      now,
+      foldAgentKey(params.key),
+    );
+
+    if (params.compatPut) {
+      if (!created) throw new ApiError(409, "agent_exists", `Agent '${params.key}' already exists`);
+      const c = params.compatPut;
+      t.compatPutSync(c.namespace, c.id, { ...c.doc, [c.agentIdField]: agentId }, c.parent);
+    }
+
+    let slotAcquired = false;
+    let sealedProviderRow: SealedProviderRow | null = null;
+
+    if (params.preacquireRunId) {
+      t.acquireSlotSync(profile, params.preacquireRunId, agentId);
+      slotAcquired = true;
+      const lookup = getProviderLookupCandidates(t.env, concrete, keyScope);
+      if (!lookup.isMock) {
+        sealedProviderRow = t.findSealedProviderRow(lookup.candidates, keyScope);
+      }
+    }
+
+    return {
+      created,
+      agentId,
+      sealedToken,
+      model,
+      followsDefault,
+      keyScope,
+      repoId,
+      lineage,
+      branch,
+      definitionSlug,
+      defCfg,
+      slotAcquired,
+      sealedProviderRow,
+      concrete,
+    };
+  });
+  if (txResult.slotAcquired && verifiedKey) t.recordFirstApiKeyRun(verifiedKey);
+
+  let prefetchedProvider: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null } | undefined;
+  if (params.preacquireRunId) {
+    const row = txResult.sealedProviderRow;
+    prefetchedProvider = {
+      model: txResult.concrete,
+      keyScope: txResult.keyScope,
+      credentials: row && await t.openProviderCredentials(row),
+    };
+  }
+
+  return {
+    tenantId: profile.id,
+    balanceUsd: profile.balanceUsd,
+    ...(typeof params.input.prompt === "string" ? { billing: {
+      balanceUsd: profile.balanceUsd, monthlyCapUsd: profile.monthlyCapUsd,
+      billingMode: profile.billingMode, hardMonthlyCap: profile.hardMonthlyCap,
+      starterCreditUsd: settings.starterCreditUsd, monthSpendUsd: t.getMonthSpendUsd(),
+    } } : {}),
+    created: txResult.created,
+    agentId: txResult.agentId,
+    canReceiveAgentToken: allowAgentToken,
+    ...(allowAgentToken ? { sealedToken: txResult.sealedToken } : {}),
+    effectiveModel: txResult.concrete,
+    defaultModel: settings.defaultModel,
+    model: txResult.model,
+    ...(txResult.followsDefault && { followsDefault: true }),
+    keyScope: txResult.keyScope,
+    repoId: txResult.repoId,
+    lineage: txResult.lineage,
+    branch: txResult.branch,
+    definitionSlug: txResult.definitionSlug,
+    // Opened for the AgentDO it is copied into, which seals it again.
+    definitionConfig: txResult.defCfg && await openConfigHeaders(t.env, profile.id, txResult.defCfg),
+    slotAcquired: txResult.slotAcquired,
+    prefetchedProvider,
+  };
+}
+
+/**
+ * Single-RPC fast path for agent-scoped routes & `POST /v2/agents/:idOrKey/runs`:
+ * verifies credentials, enforces operation ACL, resolves agentId, optionally
+ * pre-acquires a concurrency slot, and loads provider credentials in one TenantDO call.
+ */
+export async function authorizeAndPrepareRun(t: Tenant, params: {
+    credKind: "tenant" | "agent" | "admin";
+    tokenHash?: string;
+    agentIdFromToken?: string;
+    idOrKey: string;
+    defaultModel: string;
+    keyScopeOverride?: string | null;
+    operation?: "read" | "run" | "input" | "admin";
+    includeProviderCredentials?: boolean;
+    preacquireRunId?: string;
+  }): Promise<{
+    auth: AuthContext;
+    agentId: string;
+    balanceUsd: number;
+    billing?: PlatformBilling;
+    slotAcquired: boolean;
+    prefetchedProvider: { model: string; keyScope?: string | null; credentials: ProviderCredentials | null } | undefined;
+    modelIndexUpdates?: true;
+    /** The run `preacquireRunId` is admitted (abuse controls), so the agent does not call `admitAbuseRun` again. */
+    runAdmitted?: true;
+    defaultModel?: string;
+  }> {
+  const profile = t.neverInitialized() ? null : t.readProfileOrNull();
+  if (!profile) {
+    throw new ApiError(
+      401,
+      "unauthorized",
+      params.credKind === "agent" ? "Invalid agent token" : "Invalid API key",
+    );
+  }
+
+  let auth: AuthContext;
+  let verifiedKey: VerifiedApiKey | null = null;
+  if (params.credKind === "admin") {
+    // The HTTP boundary verifies the admin secret before making this RPC.
+    auth = { kind: "admin", tenantId: profile.id, scopes: ["*"] };
+  } else if (params.credKind === "tenant") {
+    verifiedKey = t.verifyApiKeySync(profile, params.tokenHash ?? "");
+    if (!verifiedKey) throw new ApiError(401, "unauthorized", "Invalid API key");
+    auth = { kind: "tenant", ...verifiedKey.auth };
+    if (params.operation) {
+      assertScope(auth, `agent:${params.operation}`);
+    }
+  } else {
+    const verified = t.verifyAgentTokenSync(
+      profile,
+      params.agentIdFromToken ?? "",
+      params.tokenHash ?? "",
+    );
+    if (!verified) throw new ApiError(401, "unauthorized", "Invalid agent token");
+    auth = {
+      kind: "agent",
+      tenantId: verified.tenantId,
+      agentId: verified.agentId,
+      scopes: ["agent:run", "agent:read", "agent:input"],
+    };
+    if (params.operation === "admin") {
+      throw new ApiError(403, "forbidden", "Agent token cannot perform admin operations");
+    }
+    if (params.keyScopeOverride !== undefined) {
+      throw new ApiError(403, "forbidden", "A tenant credential is required to override keyScope");
+    }
+  }
+
+  let agentId: string;
+  let model: string;
+  let keyScope: string | null = null;
+
+  if (auth.kind === "agent" && auth.agentId === params.idOrKey) {
+    const row = t.resolveAgentSync(profile, auth.agentId);
+    agentId = auth.agentId;
+    model = row?.model ?? params.defaultModel;
+    keyScope = row?.keyScope ?? null;
+  } else {
+    const row = t.resolveAgentSync(profile, params.idOrKey);
+    if (!row) {
+      throw new ApiError(404, "agent_not_found", `Agent '${params.idOrKey}' not found`);
+    }
+    if (auth.kind === "agent" && auth.agentId !== row.id) {
+      throw new ApiError(403, "forbidden", "Agent token is scoped to a different agent");
+    }
+    agentId = row.id;
+    model = row.model;
+    keyScope = row.keyScope ?? null;
+  }
+  const settings = t.starterModelSettings(profile, params.defaultModel);
+  if (requestsDefaultModel(model)) model = settings.defaultModel;
+  if (params.keyScopeOverride !== undefined) {
+    keyScope = params.keyScopeOverride?.trim() || null;
+  }
+
+  // A run start is admitted here, in the same call, instead of by the agent's own admitAbuseRun round trip. Before
+  // the slot: a refused run must not hold one.
+  let runAdmitted = false;
+  if (params.operation === "run" && params.preacquireRunId) {
+    (await t.ensureAbuseIdentity()).admitRun(params.preacquireRunId);
+    runAdmitted = true;
+  }
+  let slotAcquired = false;
+  if (params.preacquireRunId) {
+    t.acquireSlotSync(profile, params.preacquireRunId, agentId);
+    if (runAdmitted && auth.kind === "agent") t.recordFirstApiKeyRun("agent_token");
+    else if (runAdmitted && verifiedKey) t.recordFirstApiKeyRun(verifiedKey);
+    slotAcquired = true;
+  }
+
+  const wantProvider = params.includeProviderCredentials ?? Boolean(params.preacquireRunId);
+  const concrete = concreteModelId(model, { DEFAULT_MODEL: params.defaultModel });
+  const prefetchedProvider = wantProvider ? await t.prefetchProvider(concrete, keyScope) : undefined;
+
+  return {
+    auth,
+    agentId,
+    defaultModel: settings.defaultModel,
+    balanceUsd: profile.balanceUsd,
+    ...(params.operation === "run" ? { billing: {
+      balanceUsd: profile.balanceUsd, monthlyCapUsd: profile.monthlyCapUsd,
+      billingMode: profile.billingMode, hardMonthlyCap: profile.hardMonthlyCap,
+      starterCreditUsd: settings.starterCreditUsd, monthSpendUsd: t.getMonthSpendUsd(),
+    } } : {}),
+    slotAcquired,
+    prefetchedProvider,
+    ...(params.operation === "admin" ? { modelIndexUpdates: true } : {}),
+    ...(runAdmitted ? { runAdmitted: true as const } : {}),
+  };
+}
+
+export async function prefetchProvider(t: Tenant, model: string, keyScope: string | null) {
+  const lookup = getProviderLookupCandidates(t.env, model, keyScope);
+  const row = lookup.isMock ? null : t.findSealedProviderRow(lookup.candidates, keyScope);
+  return { model, keyScope, credentials: row && await t.openProviderCredentials(row) };
+}
+
+export async function upsertAgentIndex(t: Tenant, entry: {
+    id: string;
+    key: string;
+    tokenHash: string;
+    sealedToken: string;
+    model: string;
+    keyScope?: string | null;
+    repoId: string | null;
+    branch: string;
+    definitionSlug: string | null;
+  }): Promise<void> {
+  t.requireProfile();
+  const now = Date.now();
+  t.ctx.storage.sql.exec(
+    `INSERT INTO agents_index (id, agent_key, token_hash, sealed_token, model, key_scope, repo_id, branch, definition_slug, created_at, updated_at, agent_key_lc)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?12)
+       ON CONFLICT(id) DO UPDATE SET
+         model = excluded.model,
+         key_scope = CASE WHEN ?11 THEN excluded.key_scope ELSE agents_index.key_scope END,
+         repo_id = excluded.repo_id,
+         branch = excluded.branch,
+         definition_slug = COALESCE(excluded.definition_slug, agents_index.definition_slug),
+         updated_at = excluded.updated_at`,
+    entry.id,
+    entry.key,
+    entry.tokenHash,
+    entry.sealedToken,
+    entry.model,
+    entry.keyScope?.trim() || null,
+    entry.repoId,
+    entry.branch,
+    entry.definitionSlug,
+    now,
+    entry.keyScope === undefined ? 0 : 1,
+    foldAgentKey(entry.key),
+  );
+}
+
+export async function updateAgentModel(t: Tenant, agentId: string, model: string, revision: number, keyScope?: string | null): Promise<void> {
+  t.requireProfile();
+  if (keyScope !== undefined) {
+    t.ctx.storage.sql.exec(
+      "UPDATE agents_index SET model = ?1, model_revision = ?2, key_scope = ?3 WHERE id = ?4 AND model_revision <= ?2",
+      model,
+      revision,
+      keyScope?.trim() || null,
+      agentId,
+    );
+    return;
+  }
+  t.ctx.storage.sql.exec(
+    "UPDATE agents_index SET model = ?1, model_revision = ?2 WHERE id = ?3 AND model_revision <= ?2",
+    model,
+    revision,
+    agentId,
+  );
+}
+
+export async function updateAgentRepo(t: Tenant, agentId: string, repoId: string | null, branch: string): Promise<void> {
+  if (!t.readProfileOrNull()) return;
+  t.ctx.storage.sql.exec(
+    `UPDATE agents_index SET repo_id = ?1, branch = ?2, updated_at = ?3 WHERE id = ?4`,
+    repoId,
+    branch,
+    Date.now(),
+    agentId,
+  );
+}
+
+/**
+ * Each agent's latest run (V2-L14). A report needs a newer seq, or a time more than a minute newer: an agent
+ * destroyed and recreated under the same id (a delete whose index step failed) starts its seq again.
+ */
+export async function reportRunStates(t: Tenant, agentId: string, reports: RunReport[]): Promise<void> {
+  if (!Array.isArray(reports) || !reports.length || reports.length > 50 || t.neverInitialized() || !t.readProfileOrNull()) return;
+  const sql = t.ctx.storage.sql;
+  const cutoff = Date.now() - 48 * 3_600_000;
+  t.ctx.storage.transactionSync(() => {
+    for (const report of reports.filter(isRunReport).sort((a, b) => a.seq - b.seq)) {
+      const { runId, status, at, seq } = report;
+      const code = status === "failed" || status === "cancelled" ? report.errorCode?.slice(0, 64) ?? null : null;
+      const provider = status === "failed" && code === "model_error" ? report.providerError?.slice(0, 64) ?? null : null;
+      if (status === "failed") {
+        const inserted = sql.exec(
+          `INSERT OR IGNORE INTO agent_run_failures (run_id, agent_id, at, error_code)
+             SELECT ?1, ?2, ?3, ?4 WHERE EXISTS (SELECT 1 FROM agents_index WHERE id = ?2)`,
+          runId, agentId, at, code,
+        );
+        if (inserted.rowsWritten) {
+          sql.exec(
+            `DELETE FROM agent_run_failures WHERE rowid IN (
+                 SELECT rowid FROM agent_run_failures WHERE at < ? ORDER BY at LIMIT 500
+               )`, cutoff,
+          );
+        }
+      }
+      sql.exec(
+        `UPDATE agents_index SET last_run_id = ?1, last_run_status = ?2, last_run_at = ?3, last_run_error_code = ?4,
+             last_run_provider_error = ?5, last_run_seq = ?6, updated_at = MAX(updated_at, ?3)
+           WHERE id = ?7 AND (last_run_seq < ?6 OR ?3 > last_run_at + 60000)`,
+        runId, status, at, code, provider, seq, agentId,
+      );
+    }
+  });
+}
+
+export async function listAgents(t: Tenant, opts?: AgentListOptions): Promise<AgentListEntry[] | AgentListPage> {
+  const { defaultModel } = t.starterModelSettings(t.requireProfile());
+  const now = Date.now();
+  t.pruneExpiredLeases(now);
+  const activeRows = t.ctx.storage.sql
+    .exec<{ agent_id: string }>(`SELECT DISTINCT agent_id FROM active_leases WHERE expires_at > ?1`, now)
+    .toArray();
+  const activeIds = new Set(activeRows.map((r) => r.agent_id));
+
+  type AgentIndexRow = {
+    id: string;
+    agent_key: string;
+    model: string;
+    key_scope: string | null;
+    repo_id: string | null;
+    branch: string;
+    definition_slug: string | null;
+    created_at: number;
+    updated_at: number;
+    last_run_id: string | null;
+    last_run_status: RunReport["status"] | null;
+    last_run_at: number | null;
+    last_run_error_code: string | null;
+    last_run_provider_error: string | null;
+  };
+  const mapRow = (r: AgentIndexRow): AgentListEntry => ({
+    id: r.id,
+    key: r.agent_key,
+    model: r.model,
+    effectiveModel: requestsDefaultModel(r.model) ? defaultModel : concreteModelId(r.model, t.env),
+    keyScope: r.key_scope ?? null,
+    repoId: r.repo_id,
+    branch: r.branch,
+    definition: r.definition_slug,
+    running: activeIds.has(r.id),
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+    latestRun: r.last_run_id !== null && r.last_run_status !== null && r.last_run_at !== null ? {
+      id: r.last_run_id,
+      status: r.last_run_status,
+      at: r.last_run_at,
+      ...((r.last_run_status === "failed" || r.last_run_status === "cancelled") && r.last_run_error_code ? {
+        error: { code: r.last_run_error_code, ...(r.last_run_provider_error ? { providerError: r.last_run_provider_error } : {}) },
+      } : {}),
+    } : null,
+    needsInput: r.last_run_status === "input_required",
+  });
+
+  if (opts === undefined) {
+    const rows = t.ctx.storage.sql
+      .exec<AgentIndexRow>(`SELECT * FROM agents_index ORDER BY updated_at DESC, id DESC LIMIT 200`)
+      .toArray();
+    return rows.map(mapRow);
+  }
+
+  const limit = Math.min(200, Math.max(1, Math.floor(opts.limit ?? 50)));
+  const offset = parsePaginationCursor(opts.cursor);
+  const prefix = opts.prefix?.trim() || "";
+  const definitionId = opts.definitionId?.trim() || "";
+
+  const clauses: string[] = [];
+  const params: unknown[] = [];
+  if (prefix) {
+    // V2-L27: the key ignoring case, through idx_agents_key_lc; the id as given or lowercased, through its primary
+    // key. Each is an index range [prefix, the next string after every string starting with it).
+    const ranges: string[] = [];
+    const range = (column: string, start: string) => {
+      params.push(start);
+      const end = prefixRangeEnd(start);
+      if (end === null) {
+        ranges.push(`${column} >= ?${params.length}`);
+      } else {
+        params.push(end);
+        ranges.push(`(${column} >= ?${params.length - 1} AND ${column} < ?${params.length})`);
+      }
+    };
+    const folded = foldAgentKey(prefix);
+    range("agent_key_lc", folded);
+    range("id", prefix);
+    if (folded !== prefix) range("id", folded);
+    clauses.push(`(${ranges.join(" OR ")})`);
+  }
+  if (definitionId) {
+    params.push(definitionId);
+    clauses.push(`definition_slug = ?${params.length}`);
+  }
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+
+  const totalRow = t.ctx.storage.sql
+    .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM agents_index ${whereSql}`, ...params)
+    .one();
+  const total = Number(totalRow.cnt ?? 0);
+
+  const order = opts.order === "id" ? "id ASC" : "updated_at DESC, id DESC";
+  const pageParams = [...params, limit, offset];
+  const limitIdx = params.length + 1;
+  const offsetIdx = params.length + 2;
+  const rows = t.ctx.storage.sql
+    .exec<AgentIndexRow>(
+      `SELECT * FROM agents_index ${whereSql} ORDER BY ${order} LIMIT ?${limitIdx} OFFSET ?${offsetIdx}`,
+      ...pageParams,
+    )
+    .toArray();
+
+  // Include the account-wide failure counts even on filtered pages (V2-L19).
+  const { counts, failures24h } = t.readAgentFailures24h();
+  const agents = rows.map(row => ({ ...mapRow(row), failedRuns24h: counts.get(row.id) ?? 0 }));
+  const nextOffset = offset + agents.length;
+  return {
+    agents,
+    ...(nextOffset < total ? { nextCursor: String(nextOffset) } : {}),
+    total,
+    failures24h,
+  };
+}
+
+export async function listAgentsView(t: Tenant) {
+  const agents = await t.listAgents();
+  const { counts, failures24h } = t.readAgentFailures24h();
+  return {
+    agents: agents.map(agent => ({ ...agent, failedRuns24h: counts.get(agent.id) ?? 0 })),
+    failures24h,
+    counts: t.readAgentStatusCounts(),
+  };
+}
+
+/**
+ * The channels that answer as `agentId` turn off with `agent_deleted` (#1388). Called as the agent's deletion begins
+ * (agent-deletion.ts), so no channel sends turns to an agent that refuses them, and again when its index entry goes.
+ */
+export async function disableAgentChannels(t: Tenant, agentId: string): Promise<void> {
+  if (!t.readProfileOrNull()) return;
+  t.disableAgentChannelsSync(agentId);
+}
+
+export function disableAgentChannelsSync(t: Tenant, agentId: string): void {
+  t.ctx.storage.sql.exec("UPDATE channels SET status = 'disabled', status_reason = 'agent_deleted' WHERE agent_id = ?1 AND adapter IS NOT NULL", agentId);
+}
+
+export async function deleteAgentIndex(t: Tenant, agentId: string): Promise<void> {
+  if (!t.readProfileOrNull()) return;
+  t.ctx.storage.transactionSync(() => {
+    const sql = t.ctx.storage.sql;
+    sql.exec("DELETE FROM agents_index WHERE id = ?", agentId);
+    sql.exec("DELETE FROM agent_run_failures WHERE agent_id = ?", agentId);
+    // A channel that answered as this agent stops, and says why (#1388). Its ChannelDO learns it at its next message.
+    t.disableAgentChannelsSync(agentId);
+    // The agent's browser sessions were closed. Drop any lease whose release never arrived.
+    sql.exec("DELETE FROM browser_session_leases WHERE agent_id = ?", agentId);
+  });
+}
