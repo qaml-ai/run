@@ -1,14 +1,96 @@
 import { DurableObject } from "cloudflare:workers";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
-import type { Env } from "../types.ts";
-import type { LineageStorage } from "./lineage-storage.ts";
-import type { LineageRepository } from "./lineage-repository.ts";
-import type { LineageVms } from "./lineage-vms.ts";
-import type { LineageCheckpoint } from "./lineage-checkpoint.ts";
-import { LineageRuntime } from "./lineage-runtime.ts";
-import { lineageRpc } from "./lineage-rpc.ts";
+import * as Schema from "effect/Schema";
+import { DoSqlite } from "../effect/do-sqlite.ts";
+import { fromApiError, isDomainError, toApiError, type DomainError } from "../effect/errors.ts";
+import { ApiError, type Env } from "../types.ts";
+import { getCamelfsLineageStub as lookupLineageStub } from "../camelfs.ts";
+import { LineageCheckpoint } from "./lineage-checkpoint.ts";
+import { LineageRepository } from "./lineage-repository.ts";
+import { LineageStorage } from "./lineage-storage.ts";
+import { LineageVms } from "./lineage-vms.ts";
 
-export { getCamelfsLineageStub } from "./lineage-rpc.ts";
+class LineageFailure extends Schema.TaggedError<LineageFailure>()("LineageFailure", {
+  cause: Schema.Defect(),
+}) {}
+
+export function lineageFailure(cause: unknown): DomainError | LineageFailure {
+  if (isDomainError(cause)) return cause;
+  if (cause instanceof ApiError) return fromApiError(cause);
+  return new LineageFailure({ cause });
+}
+
+export const restoreLineageFailure = (error: DomainError | LineageFailure): unknown =>
+  error._tag === "LineageFailure" ? error.cause : toApiError(error);
+
+export function isVmLostError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 410 && err.code === "vm_lost";
+}
+
+export function isVmUnavailableError(err: unknown): boolean {
+  return err instanceof ApiError && (err.status === 404 || err.status === 410);
+}
+
+interface LineageHooks extends Pick<LineageStorage, "getTreeFast" | "requireLineage" | "getRefRow" | "getRunningVmByRef">,
+  Pick<LineageRepository, "resolveCommit">, Pick<LineageVms, "stopVmInternal"> {}
+
+export class LineageRuntime {
+  readonly ctx: DurableObjectState;
+  readonly env: Env;
+  readonly hooks: LineageHooks;
+  readonly sql: SqlStorage;
+  readonly storage: LineageStorage;
+  readonly repository: LineageRepository;
+  readonly vms: LineageVms;
+  readonly checkpoint: LineageCheckpoint;
+  readonly #database: typeof DoSqlite.Service;
+  readonly #clock: Clock.Clock;
+
+  private constructor(
+    ctx: DurableObjectState,
+    env: Env,
+    hooks: LineageHooks,
+    database: typeof DoSqlite.Service,
+    clock: Clock.Clock,
+  ) {
+    this.ctx = ctx;
+    this.env = env;
+    this.hooks = hooks;
+    this.sql = ctx.storage.sql;
+    this.#database = database;
+    this.#clock = clock;
+    this.storage = new LineageStorage(this);
+    this.repository = new LineageRepository(this);
+    this.vms = new LineageVms(this);
+    this.checkpoint = new LineageCheckpoint(this);
+  }
+
+  static make(ctx: DurableObjectState, env: Env, hooks: LineageHooks): LineageRuntime {
+    return Effect.runSync(Effect.gen(function*() {
+      return new LineageRuntime(ctx, env, hooks, yield* DoSqlite, yield* Clock.Clock);
+    }).pipe(Effect.provide(DoSqlite.fromStorage(ctx.storage))));
+  }
+
+  now(): number { return this.#clock.currentTimeMillisUnsafe(); }
+
+  rows<A>(schema: Schema.ConstraintDecoder<A>, query: string, ...bindings: SqlStorageValue[]): ReadonlyArray<A> {
+    return Effect.runSync(this.#database.queryDecoded(schema, query, ...bindings).pipe(
+      Effect.catchTag("SqlStorageError", ({ cause }) => Effect.fail(cause)),
+    ));
+  }
+
+  transactionSync<A>(work: () => A & (A extends PromiseLike<unknown> ? never : unknown)): A {
+    return Effect.runSync(this.#database.transactionSync<A>(work).pipe(
+      Effect.mapError(({ cause }) => cause),
+    ));
+  }
+}
+
+export function getCamelfsLineageStub(env: Env, lineage: string) {
+  return lookupLineageStub(env, lineage);
+}
+
 export { MAX_EXEC_TIMEOUT_S } from "./lineage-checkpoint.ts";
 export { VM_BOOT_PHASES, type BootVmInput, type CamelFsVmRow } from "./lineage-vms.ts";
 export type { CamelFsLineageStorageStats } from "./lineage-storage.ts";
@@ -50,7 +132,13 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     return this.#runtime.vms.stopVmInternal(...args);
   }
 
-  #run<A>(work: () => Promise<A>): Promise<A> { return Effect.runPromise(lineageRpc(work)); }
+  async #run<A>(work: () => Promise<A>): Promise<A> {
+    try {
+      return await work();
+    } catch (cause) {
+      throw restoreLineageFailure(lineageFailure(cause));
+    }
+  }
 
   ownsBlob(...args: Parameters<LineageStorage["ownsBlob"]>) { return this.#run(() => this.#runtime.storage.ownsBlob(...args)); }
   readOwnedBlob(...args: Parameters<LineageStorage["readOwnedBlob"]>) { return this.#run(() => this.#runtime.storage.readOwnedBlob(...args)); }

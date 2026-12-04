@@ -1,16 +1,16 @@
 import { DurableObject } from "cloudflare:workers";
-import { type Env } from "../types.ts";
+import { runApiEffect } from "../effect/errors.ts";
+import type { Env } from "../types.ts";
 import { type EgressSecretsProps } from "../lib/egress-secrets.ts";
 import { type SandboxEgress } from "../lib/network-policy.ts";
 import { BLOB_HOST, type EgressProps } from "./gateway.ts";
 import { ContainerLifecycle } from "./container-lifecycle.ts";
 import { ContainerEnvironments } from "./container-environment.ts";
-import { runContainer } from "./container-effect.ts";
 
 export { CamelfsBlobGateway, CamelfsEgressGateway } from "./gateway.ts";
 export { CONTAINER_READY_TIMEOUT_MS, EGRESS_CA_PATH, LIMITED_EGRESS_SHELL_ENV, type VmEnvironment } from "./container-lifecycle.ts";
 export { environmentHolderName } from "./container-environment.ts";
-export { DAEMON_PROTOCOL } from "./container-effect.ts";
+export { DAEMON_PROTOCOL } from "./container-daemon.ts";
 export { PROXY_MAX_TIMEOUT_MS, EXEC_CALL_GRACE_MS, daemonCallTimeoutMs, callContainerDaemon, prestartContainer, destroyContainerInstance } from "./container-daemon.ts";
 
 declare global {
@@ -35,50 +35,44 @@ declare global {
  * its owner (a failed mount, a lost VM row, a swallowed destroy).
  */
 export class CamelfsContainerDO extends DurableObject<Env> {
-  #lifecycle = new ContainerLifecycle(this.ctx, this.env, {
+  #lifecycle: ContainerLifecycle = new ContainerLifecycle(this.ctx, this.env, {
     interceptBlobRequests: (container) => this.interceptBlobRequests(container),
     interceptEgress: (container, egress, secrets) => this.interceptEgress(container, egress, secrets),
     environmentAlarm: () => this.#environments.environmentAlarm(),
   });
 
-  #environments = new ContainerEnvironments(this.ctx, this.env, {
-    resetOrphanAlarm: () => this.#lifecycle.resetOrphanAlarm(),
-    imageRef: () => this.#lifecycle.imageRef(),
-    putEgress: (egress) => this.#lifecycle.putEgress(egress),
-    proxy: (...args) => this.proxy(...args),
-    destroyContainer: () => this.destroyContainer(),
-  });
+  #environments: ContainerEnvironments = new ContainerEnvironments(this.ctx, this.env, this.#lifecycle);
 
   initializeLineage(...args: Parameters<ContainerLifecycle["initializeLineage"]>) {
-    return runContainer(this.#lifecycle.initializeLineage(...args));
+    return runApiEffect(this.#lifecycle.initializeLineage(...args));
   }
 
   prestart(...args: Parameters<ContainerLifecycle["prestart"]>) {
-    return runContainer(this.#lifecycle.prestart(...args));
+    return runApiEffect(this.#lifecycle.prestart(...args));
   }
 
   readBlob(hash: string) {
-    return runContainer(this.#lifecycle.readBlob(hash));
+    return runApiEffect(this.#lifecycle.readBlob(hash));
   }
 
   alarm() {
-    return runContainer(this.#lifecycle.alarm());
+    return runApiEffect(this.#lifecycle.alarm());
   }
 
   environmentEnsure(...args: Parameters<ContainerEnvironments["environmentEnsure"]>) {
-    return runContainer(this.#environments.environmentEnsure(...args));
+    return runApiEffect(this.#environments.environmentEnsure(...args));
   }
 
   environmentAwait(input: Parameters<ContainerEnvironments["environmentEnsure"]>[0], waitMs: number) {
-    return runContainer(this.#environments.environmentAwait(input, waitMs, (args) => this.environmentEnsure(args)));
+    return runApiEffect(this.#environments.environmentAwait(input, waitMs, (args) => this.environmentEnsure(args)));
   }
 
   environmentStatus(...args: Parameters<ContainerEnvironments["environmentStatus"]>) {
-    return runContainer(this.#environments.environmentStatus(...args));
+    return runApiEffect(this.#environments.environmentStatus(...args));
   }
 
   environmentRestoreFailed(...args: Parameters<ContainerEnvironments["environmentRestoreFailed"]>) {
-    return runContainer(this.#environments.environmentRestoreFailed(...args));
+    return runApiEffect(this.#environments.environmentRestoreFailed(...args));
   }
 
   protected wakeEnvWaiters(): void {
@@ -86,11 +80,11 @@ export class CamelfsContainerDO extends DurableObject<Env> {
   }
 
   proxy(...args: Parameters<ContainerLifecycle["proxy"]>) {
-    return runContainer(this.#lifecycle.proxy(...args));
+    return runApiEffect(this.#lifecycle.proxy(...args));
   }
 
   destroyContainer() {
-    return runContainer(this.#lifecycle.destroyContainer());
+    return runApiEffect(this.#lifecycle.destroyContainer());
   }
 
   /**

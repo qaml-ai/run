@@ -2,21 +2,22 @@ import { getTenantStub } from "../tenant-do.ts";
 import { abuseMeteredBucket } from "../abuse-storage.ts";
 import { ApiError } from "../types.ts";
 import {
+  encodeCommitBytes,
+  encodeTreeBytes,
   getCommit,
   getObject,
   getTree,
-  putCommit,
+  hashObject,
+  objectKey,
   putObjectsParallel,
-  putTree,
   type CommitObject,
   type ObjectKind,
   type TreeEntry,
 } from "./objects.ts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import type { LineageRuntime } from "./lineage-runtime.ts";
+import { lineageFailure, restoreLineageFailure, type LineageRuntime } from "./lineage-do.ts";
 import { LineageRowSchema, RefRowSchema, VmRowSchema, initLineageSchema, type LineageRow, type RefRow, type VmRow } from "./lineage-sql.ts";
-import { lineageFailure, restoreLineageFailure } from "./lineage-rpc.ts";
 
 export const HOT_BLOB_MAX_BYTES = 256 * 1024;
 // A failed async outbox flush retries from the alarm after this delay.
@@ -43,6 +44,7 @@ const OutboxRow = Schema.Struct({
 });
 
 const LAST_MAINTENANCE_KEY = "camelfs:lastMaintenanceAt";
+const REF_COLUMNS = "name, commit_hash, tree_hash, updated_at, lease_holder, lease_epoch, lease_expires_at";
 
 // Parsed trees kept on the DO instance. Trees are content-addressed and immutable, so a cached
 // parse is always correct; the bound keeps a few recent trees (the ref head and the one before it
@@ -76,7 +78,7 @@ export interface CamelFsLineageStorageStats {
  * A tree every mount can hold: no file or symlink has a descendant. The daemon refuses to mount anything else
  * (`invalid_tree`), so a head that broke this would stop every later boot of the ref.
  */
-export function assertMountableTree(entries: TreeEntry[]): void {
+function assertMountableTree(entries: TreeEntry[]): void {
   const leaves = new Set(entries.filter((e) => e.type !== "dir").map((e) => e.path));
   for (const e of entries) {
     for (let i = e.path.indexOf("/"); i > 0; i = e.path.indexOf("/", i + 1)) {
@@ -86,6 +88,32 @@ export function assertMountableTree(entries: TreeEntry[]): void {
       }
     }
   }
+}
+
+export interface PreparedObject<Kind extends ObjectKind = ObjectKind> {
+  kind: Kind;
+  hash: string;
+  data: Uint8Array;
+}
+
+export async function prepareObject<Kind extends ObjectKind>(kind: Kind, data: Uint8Array): Promise<PreparedObject<Kind>> {
+  return { kind, hash: await hashObject(kind, data), data };
+}
+
+export async function prepareCommit(value: CommitObject) {
+  const object = await prepareObject("commit", encodeCommitBytes(value));
+  return { ...object, value };
+}
+
+export async function prepareTreeCommit(entries: TreeEntry[], metadata: () => Omit<CommitObject, "tree">) {
+  assertMountableTree(entries);
+  const tree = await prepareObject("tree", encodeTreeBytes(entries));
+  const commit = await prepareCommit({ tree: tree.hash, ...metadata() });
+  return { tree: { ...tree, value: entries }, commit };
+}
+
+export function storageEntries(objects: Array<{ hash: string; data?: Uint8Array; size?: number }>) {
+  return objects.map(({ hash, data, size }) => ({ key: objectKey(hash), bytes: size ?? data?.byteLength ?? 0 }));
 }
 
 function toBytes(v: unknown): Uint8Array {
@@ -119,7 +147,7 @@ export class LineageStorage {
     return meta ? abuseMeteredBucket(this.env,meta.tenant_id,this.env.CAMELFS_BUCKET) : this.env.CAMELFS_BUCKET;
   }
 
-  putMetaRow(kind: "tree" | "commit", hash: string, json: string): void {
+  private putMetaRow(kind: "tree" | "commit", hash: string, json: string): void {
     this.sql.exec(
       `INSERT OR IGNORE INTO meta_objects (hash, kind, json_body, size, created_at) VALUES (?, ?, ?, ?, ?)`,
       hash,
@@ -135,8 +163,12 @@ export class LineageStorage {
       hash, data, data.byteLength, now);
   }
 
-  enqueueObject(kind: ObjectKind, hash: string, data: Uint8Array, now: number): void {
-    this.sql.exec(`INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, ?, ?, ?)`, hash, kind, data, now);
+  enqueueObjects(objects: PreparedObject[], now: number): void {
+    for (const { kind, hash, data } of objects) {
+      this.sql.exec(
+        `INSERT OR IGNORE INTO r2_outbox (hash, kind, data, created_at) VALUES (?, ?, ?, ?)`, hash, kind, data, now,
+      );
+    }
   }
 
   moveRef(ref: string, commit: string, tree: string, now: number): void {
@@ -146,7 +178,7 @@ export class LineageStorage {
   cacheTree(hash: string, entries: TreeEntry[], exactBytes = false): void {
     const json = JSON.stringify(entries);
     this.putMetaRow("tree", hash, json);
-    this.rememberTree(hash, entries, exactBytes ? json.length : undefined);
+    this.rememberTree(hash, entries, exactBytes ? json.length : undefined, json);
   }
 
   cacheCommit(hash: string, commit: CommitObject): void {
@@ -155,10 +187,8 @@ export class LineageStorage {
   }
 
   private getHotBlob(hash: string): Uint8Array | null {
-    const rows = this.sql
-      .exec(`SELECT data FROM hot_blobs WHERE hash = ?`, hash)
-      .toArray() as unknown as Array<{ data: unknown }>;
-    return rows[0] ? toBytes(rows[0].data) : null;
+    const [row] = this.sql.exec<{ data: SqlStorageValue }>(`SELECT data FROM hot_blobs WHERE hash = ?`, hash).toArray();
+    return row ? toBytes(row.data) : null;
   }
 
   async getBlobFast(hash: string, bypassCache = false): Promise<Uint8Array> {
@@ -180,16 +210,16 @@ export class LineageStorage {
     if (!owns()) {
       // Existing lineages predate blob_index. Backfill their current refs and live VM snapshots,
       // never a tree or hash supplied by the caller. Historical trees are indexed when read/mounted.
-      const trees = this.sql.exec(`SELECT hash FROM (
+      const trees = this.sql.exec<{ hash: string }>(`SELECT hash FROM (
           SELECT tree_hash AS hash FROM refs
           UNION
           SELECT json_extract(json_body, '$.tree') AS hash FROM meta_objects
           WHERE kind = 'commit' AND hash IN (SELECT head_commit FROM vms WHERE state = 'running')
         )
         WHERE hash IS NOT NULL AND hash != '' AND hash NOT IN (SELECT hash FROM indexed_blob_trees)`)
-        .toArray() as unknown as Array<{ hash: string }>;
+        .toArray();
       for (const tree of trees) if (tree.hash) await this.runtime.hooks.getTreeFast(tree.hash);
-      if (!owns()) return false;
+      return owns();
     }
     return true;
   }
@@ -202,22 +232,21 @@ export class LineageStorage {
    */
   async readOwnedBlob(hash: string): Promise<{ owned: boolean; data?: Uint8Array }> {
     if (!(await this.ownsBlob(hash))) return { owned: false };
-    const pending = this.sql.exec(`SELECT data FROM r2_outbox WHERE hash = ? AND kind = 'blob'`, hash).toArray() as unknown as Array<{ data: unknown }>;
-    if (pending[0]) return { owned: true, data: toBytes(pending[0].data) };
+    const [pending] = this.sql.exec<{ data: SqlStorageValue }>(
+      `SELECT data FROM r2_outbox WHERE hash = ? AND kind = 'blob'`, hash,
+    ).toArray();
+    if (pending) return { owned: true, data: toBytes(pending.data) };
     const hot = this.getHotBlob(hash);
     return hot ? { owned: true, data: hot } : { owned: true };
   }
 
   countOutbox(): number {
-    const rows = this.sql.exec(`SELECT COUNT(*) AS n FROM r2_outbox`).toArray() as unknown as Array<{ n: number }>;
+    const rows = this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM r2_outbox`).toArray();
     return Number(rows[0]?.n ?? 0);
   }
 
   async outboxStatus(opts?: { flush?: boolean }): Promise<{ pending: number; flushed: number }> {
-    let flushed = 0;
-    if (opts?.flush) {
-      flushed = await this.flushOutboxToR2();
-    }
+    const flushed = opts?.flush ? await this.flushOutboxToR2() : 0;
     return { pending: this.countOutbox(), flushed };
   }
 
@@ -304,30 +333,34 @@ export class LineageStorage {
 
   async storageStats(): Promise<CamelFsLineageStorageStats> {
     const meta = this.runtime.hooks.requireLineage();
-    const one = <T>(sql: string): T => (this.sql.exec(sql).toArray() as unknown as T[])[0];
-    const hot = one<{ n: number; b: number }>(`SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS b FROM hot_blobs`);
-    const metaRows = one<{ n: number; b: number }>(
-      `SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS b FROM meta_objects`,
-    );
-    const receipts = one<{ n: number }>(`SELECT COUNT(*) AS n FROM exec_receipts`);
-    const vms = one<{ n: number; running: number }>(
+    const [vms] = this.sql.exec<{ n: number; running: number }>(
       `SELECT COUNT(*) AS n, COALESCE(SUM(state = 'running'), 0) AS running FROM vms`,
-    );
-    const commits = one<{ n: number }>(`SELECT COUNT(*) AS n FROM commit_index`);
+    ).toArray();
     const budgets = this.storageBudgets();
     return {
       lineage: meta.lineage,
       databaseSizeBytes: this.sql.databaseSize,
-      hotBlobs: { rows: Number(hot.n), bytes: Number(hot.b), budgetBytes: budgets.hotBlobs },
-      metaObjects: { rows: Number(metaRows.n), bytes: Number(metaRows.b), budgetBytes: budgets.metaObjects },
-      execReceipts: { rows: Number(receipts.n) },
+      hotBlobs: this.cacheStats("hot_blobs", budgets.hotBlobs),
+      metaObjects: this.cacheStats("meta_objects", budgets.metaObjects),
+      execReceipts: { rows: this.countRows("exec_receipts") },
       vms: { rows: Number(vms.n), running: Number(vms.running) },
-      commitIndex: { rows: Number(commits.n) },
+      commitIndex: { rows: this.countRows("commit_index") },
       outboxPending: this.countOutbox(),
       lastMaintenanceAt: this.lastMaintenanceAt(),
       warnBytes: STORAGE_WARN_BYTES,
       errorBytes: STORAGE_ERROR_BYTES,
     };
+  }
+
+  private countRows(table: "exec_receipts" | "commit_index"): number {
+    return Number(this.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table}`).toArray()[0].n);
+  }
+
+  private cacheStats(table: "hot_blobs" | "meta_objects", budgetBytes: number) {
+    const [row] = this.sql.exec<{ n: number; b: number }>(
+      `SELECT COUNT(*) AS n, COALESCE(SUM(size), 0) AS b FROM ${table}`,
+    ).toArray();
+    return { rows: Number(row.n), bytes: Number(row.b), budgetBytes };
   }
 
   /**
@@ -435,25 +468,27 @@ export class LineageStorage {
     );
   }
 
+  private getMetaJson(hash: string, kind: "tree" | "commit"): string | undefined {
+    return this.sql.exec<{ json_body: string }>(
+      `SELECT json_body FROM meta_objects WHERE hash = ? AND kind = ?`, hash, kind,
+    ).toArray()[0]?.json_body;
+  }
+
   async getCommitFast(hash: string): Promise<CommitObject> {
-    const cached = this.sql
-      .exec(`SELECT json_body FROM meta_objects WHERE hash = ? AND kind = 'commit'`, hash)
-      .toArray() as unknown as Array<{ json_body: string }>;
-    if (cached[0]) {
-      return JSON.parse(cached[0].json_body) as CommitObject;
-    }
+    const cached = this.getMetaJson(hash, "commit");
+    if (cached !== undefined) return JSON.parse(cached) as CommitObject;
     const c = await getCommit(this.bucket, hash);
     this.putMetaRow("commit", hash, JSON.stringify(c));
     return c;
   }
 
-  private rememberTree(hash: string, entries: TreeEntry[], jsonBytes?: number): void {
+  private rememberTree(hash: string, entries: TreeEntry[], jsonBytes?: number, json?: string): void {
     if (this.sql.exec(`SELECT 1 FROM indexed_blob_trees WHERE hash = ?`, hash).toArray().length === 0) {
       // Synchronous writes share the caller's storage transaction. Keep ownership after pruning.
       this.sql.exec(`INSERT OR IGNORE INTO blob_index (hash)
         SELECT json_extract(value, '$.hash') FROM json_each(?)
         WHERE json_extract(value, '$.type') IN ('file', 'symlink')
-          AND length(json_extract(value, '$.hash')) = 64`, JSON.stringify(entries));
+          AND length(json_extract(value, '$.hash')) = 64`, json ?? JSON.stringify(entries));
       this.sql.exec(`INSERT OR IGNORE INTO indexed_blob_trees (hash) VALUES (?)`, hash);
     }
     const bytes = jsonBytes ?? entries.length * TREE_ENTRY_EST_BYTES;
@@ -483,29 +518,15 @@ export class LineageStorage {
       this.rememberTree(hash, inMemory.entries, inMemory.bytes); // refresh LRU position
       return inMemory.entries;
     }
-    const cached = this.sql
-      .exec(`SELECT json_body FROM meta_objects WHERE hash = ? AND kind = 'tree'`, hash)
-      .toArray() as unknown as Array<{ json_body: string }>;
-    if (cached[0]) {
-      const entries = JSON.parse(cached[0].json_body) as TreeEntry[];
-      this.rememberTree(hash, entries, cached[0].json_body.length);
+    const cached = this.getMetaJson(hash, "tree");
+    if (cached !== undefined) {
+      const entries = JSON.parse(cached) as TreeEntry[];
+      this.rememberTree(hash, entries, cached.length);
       return entries;
     }
     const entries = await getTree(this.bucket, hash);
     this.cacheTree(hash, entries, true);
     return entries;
-  }
-
-  async putTreeFast(entries: TreeEntry[]): Promise<string> {
-    const hash = await putTree(this.bucket, entries);
-    this.cacheTree(hash, entries, true);
-    return hash;
-  }
-
-  async putCommitFast(commit: CommitObject): Promise<string> {
-    const hash = await putCommit(this.bucket, commit);
-    this.cacheCommit(hash, commit);
-    return hash;
   }
 
   /** One resumable operator inventory step; cursors advance only after TenantDO records the page. */
@@ -536,7 +557,7 @@ export class LineageStorage {
     const objects:Array<{key:string;bytes:number}>=[];
     let skipped=0;
     for(const {hash} of hashes) {
-      const key=`objects/${hash.slice(0,2)}/${hash}`;
+      const key=objectKey(hash);
       const head=await this.env.CAMELFS_BUCKET!.head(key);
       if(head) objects.push({key,bytes:head.size});
       else {
@@ -549,10 +570,11 @@ export class LineageStorage {
   }
 
   async admitObjects(objects: Array<{hash:string;data?:Uint8Array;size?:number}>, preserve=false):Promise<void> {
-    const meta=this.runtime.hooks.requireLineage();
-    const entries=objects.map(item=>({key:`objects/${item.hash.slice(0,2)}/${item.hash}`,bytes:item.size ?? item.data?.byteLength ?? 0}));
-    if(preserve) await getTenantStub(this.env,meta.tenant_id).preserveAbuseStorage(entries);
-    else await getTenantStub(this.env,meta.tenant_id).admitAbuseStorage(entries);
+    const meta = this.runtime.hooks.requireLineage();
+    const entries = storageEntries(objects);
+    const tenant = getTenantStub(this.env, meta.tenant_id);
+    if (preserve) await tenant.preserveAbuseStorage(entries);
+    else await tenant.admitAbuseStorage(entries);
   }
 
   getLineageMeta(): LineageRow | null {
@@ -570,8 +592,11 @@ export class LineageStorage {
 
   getRefRow(name: string): RefRow | null {
     return this.runtime.rows(RefRowSchema,
-      `SELECT name, commit_hash, tree_hash, updated_at, lease_holder, lease_epoch, lease_expires_at
-       FROM refs WHERE name = ?`, name)[0] ?? null;
+      `SELECT ${REF_COLUMNS} FROM refs WHERE name = ?`, name)[0] ?? null;
+  }
+
+  listRefRows(): readonly RefRow[] {
+    return this.runtime.rows(RefRowSchema, `SELECT ${REF_COLUMNS} FROM refs ORDER BY name ASC`);
   }
 
   getRunningVmByRef(refName: string): VmRow | null {

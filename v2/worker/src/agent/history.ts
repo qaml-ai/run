@@ -1,8 +1,244 @@
 import * as Effect from "effect/Effect";
+import type { AgentDO } from "../agent-do.ts";
+import { NotFoundError, runApiEffect } from "../effect/errors.ts";
+import type { PiAgentEngine } from "../pi/agent-engine.ts";
 import type { MappedHistoryResult } from "../pi/migrate.ts";
 import { concreteModelId } from "../pi/models.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
-import type { AgentConfig, Env, RunRecord } from "../types.ts";
+import { getTenantStub } from "../tenant-do.ts";
+import { ApiError, type AgentConfig, type Env, type StoredMessage, type RunRecord } from "../types.ts";
+import { isTerminalRunStatus } from "./runs.ts";
+import { readRuntimeValue, writeRuntimeValue } from "./storage.ts";
+
+/** runtime_kv `import_source:<sourceAgentId>`: how far `importHistory` got appending that source agent's history. */
+interface SourceImportProgress {
+  state: "pending" | "done";
+  /** The last source seq appended; null before the first chunk. */
+  lastSeq: number | null;
+  /** The source's compaction summary is in. */
+  compacted: boolean;
+  /** This agent's message count after the last recorded chunk; null before the append started. */
+  count: number | null;
+}
+
+/**
+ * Splits messages exactly as `PiAgentEngine.importV1Messages` batches them (100 rows or 2 MB, never before a tool
+ * result), so each chunk passed to it commits in one transaction.
+ */
+function importChunks(messages: readonly StoredMessage[]): StoredMessage[][] {
+  const chunks: StoredMessage[][] = [];
+  let current: StoredMessage[] = [];
+  let bytes = 0;
+  for (const msg of messages) {
+    const size = JSON.stringify(msg.content ?? {}).length;
+    if (current.length > 0 && msg.role !== "tool" && (current.length >= 100 || bytes + size > 2 * 1024 * 1024)) {
+      chunks.push(current);
+      current = [];
+      bytes = 0;
+    }
+    current.push(msg);
+    bytes += size;
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
+}
+
+export interface ImportHistoryInput {
+  messages?: StoredMessage[];
+  append?: boolean;
+  compaction?: { id: string; upToSeq: number; summary: string; createdAt: number } | null;
+  appendFromAgentId?: string | null;
+}
+
+export interface ImportHistoryResult {
+  imported: number;
+  appendedFromSource: number;
+  alreadyImported: boolean;
+  messageCount: number;
+  sourceAppend: "appended" | "already_appended" | "skipped_existing_history" | null;
+}
+
+interface ImportHost {
+  env: Env;
+  sql(): SqlStorage;
+  engine(): PiAgentEngine;
+  source(id: string): Pick<AgentDO, "getHistory">;
+}
+
+export class AgentHistoryImport {
+  private readonly host: ImportHost;
+
+  constructor(host: ImportHost) {
+    this.host = host;
+  }
+
+  run(cfg: AgentConfig, body: ImportHistoryInput): Promise<ImportHistoryResult> {
+    return runApiEffect(this.importHistory(cfg, body));
+  }
+
+  /**
+   * The source half of `importHistory` is tracked in runtime_kv under `import_source:<sourceAgentId>`, apart from the
+   * supplied messages: `pending` once this agent has committed to appending that source, with the last source seq
+   * appended and the destination message count after it; `done` when the whole source is in. A retry finishes a
+   * pending append from where it stopped and never appends a done one again.
+   */
+  private readonly importHistory = Effect.fn("AgentHistory.import")(function*(
+    this: AgentHistoryImport, cfg: AgentConfig, body: ImportHistoryInput,
+  ): Effect.fn.Return<ImportHistoryResult, NotFoundError> {
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    const engine = this.host.engine();
+
+    // Resolve the source before anything is written: an unknown source is a 404 with this agent unchanged.
+    const sourceRef = body.appendFromAgentId?.trim();
+    let sourceId: string | null = null;
+    if (sourceRef && sourceRef !== cfg.id && sourceRef !== cfg.key) {
+      const sourceEntry = yield* Effect.promise(() => getTenantStub(this.host.env, cfg.tenantId).resolveAgent(sourceRef));
+      if (!sourceEntry) {
+        return yield* new NotFoundError({ code: "not_found", message: `Source agent '${sourceRef}' not found` });
+      }
+      if (sourceEntry.id !== cfg.id) sourceId = sourceEntry.id;
+    }
+
+    const sourceKey = sourceId ? `import_source:${sourceId}` : null;
+    let progress = sourceKey ? this.readSourceImport(sourceKey) : null;
+    const sourceOnly = messages.length === 0 && !body.compaction;
+    if (sourceKey && !progress) {
+      // This call writes fresh history (an empty agent, append: true or a source-only call), so it owns the source
+      // append from here on. A non-append import onto existing history leaves it untracked (see below).
+      const existing = (yield* Effect.promise(() => engine.getMessageCount())) ?? 0;
+      if (sourceOnly || body.append || existing === 0) {
+        progress = { state: "pending", lastSeq: null, compacted: false, count: null };
+        this.writeSourceImport(sourceKey, progress);
+      }
+    }
+
+    const first = !sourceOnly || !body.appendFromAgentId
+      ? yield* Effect.promise(() => engine.importV1Messages(cfg, messages, {
+          append: Boolean(body.append),
+          compaction: body.compaction ?? null,
+        }))
+      : {
+          imported: 0,
+          alreadyImported: false,
+          messageCount: (yield* Effect.promise(() => engine.getMessageCount())) ?? 0,
+        };
+
+    let appendedFromSource = 0;
+    let messageCount = first.messageCount;
+    let sourceAppend: "appended" | "already_appended" | "skipped_existing_history" | null = null;
+    if (sourceId && sourceKey) {
+      if (!progress) {
+        // History was here before this call and nothing records an append from this source: appending now could
+        // duplicate one an earlier import made, so it is reported, not done. `append: true` appends it explicitly.
+        sourceAppend = "skipped_existing_history";
+      } else if (progress.state === "done") {
+        sourceAppend = "already_appended";
+      } else {
+        const out = yield* Effect.promise(() => this.appendSourceHistory(cfg, sourceId, sourceKey, progress, messageCount));
+        appendedFromSource = out.imported;
+        messageCount = out.messageCount;
+        sourceAppend = "appended";
+      }
+    }
+
+    return {
+      imported: first.imported,
+      appendedFromSource,
+      alreadyImported: first.alreadyImported,
+      messageCount,
+      sourceAppend,
+    };
+  });
+
+  private readSourceImport(key: string): SourceImportProgress | null {
+    const raw = readRuntimeValue(this.host.sql(), key);
+    return raw === undefined ? null : JSON.parse(raw) as SourceImportProgress;
+  }
+
+  private writeSourceImport(key: string, progress: SourceImportProgress): void {
+    writeRuntimeValue(this.host.sql(), key, JSON.stringify(progress));
+  }
+
+  /**
+   * Appends the source agent's history after `progress.lastSeq`, one single-commit chunk at a time, recording the
+   * progress after each. A retry resumes after the last recorded chunk; if this agent's message count no longer
+   * matches the recorded one (a chunk committed but its progress was not recorded, or a run added turns), it stops
+   * with 409 rather than risk appending a message twice.
+   */
+  private async appendSourceHistory(
+    cfg: AgentConfig,
+    sourceId: string,
+    key: string,
+    progress: SourceImportProgress,
+    currentCount: number,
+  ): Promise<{ imported: number; messageCount: number }> {
+    if (progress.count !== null && progress.count !== currentCount) {
+      throw new ApiError(
+        409,
+        "import_source_conflict",
+        `This agent has ${currentCount} messages but the interrupted append from source agent '${sourceId}' recorded ${progress.count}; it cannot be resumed without duplicating messages`,
+      );
+    }
+    const engine = this.host.engine();
+    const sourceStub = this.host.source(sourceId);
+    const collected: StoredMessage[] = [];
+    let sourceCompaction: { id: string; upToSeq: number; summary: string } | null = null;
+    let after = 0;
+    for (let pageIdx = 0; pageIdx < 200; pageIdx++) {
+      const page = await sourceStub.getHistory({ after, limit: 500 });
+      if (page.compaction) sourceCompaction = page.compaction;
+      if (!page.messages.length) break;
+      for (const m of page.messages) {
+        collected.push({
+          seq: m.seq,
+          // Source run rows live in the source AgentDO's `runs` table; clear runId so readers never 404 looking up source runs on this DO.
+          runId: null,
+          role: m.role,
+          content: m.content as StoredMessage["content"],
+          tokensEst: m.tokensEst,
+          createdAt: m.createdAt,
+        });
+      }
+      if (page.nextAfter <= after || page.messages.length < 500) break;
+      after = page.nextAfter;
+    }
+
+    let imported = 0;
+    let messageCount = currentCount;
+    const state: SourceImportProgress = { ...progress, count: currentCount };
+    this.writeSourceImport(key, state);
+    const remaining = state.lastSeq === null ? collected : collected.filter((m) => m.seq > state.lastSeq!);
+    const commit = async (chunk: StoredMessage[], compaction: { id: string; upToSeq: number; summary: string; createdAt: number } | null) => {
+      const res = await engine.importV1Messages(cfg, chunk, { append: true, compaction });
+      imported += res.imported;
+      messageCount = res.messageCount;
+      if (chunk.length) state.lastSeq = chunk[chunk.length - 1]!.seq;
+      if (compaction) state.compacted = true;
+      state.count = res.messageCount;
+      this.writeSourceImport(key, state);
+    };
+    if (collected.length > 0) {
+      const upTo = sourceCompaction?.upToSeq;
+      const before = upTo === undefined ? remaining : remaining.filter((m) => m.seq <= upTo);
+      for (const chunk of importChunks(before)) await commit(chunk, null);
+      if (sourceCompaction) {
+        const { id, upToSeq, summary } = sourceCompaction;
+        const afterCompaction = remaining.filter((m) => m.seq > upToSeq);
+        const chunks = importChunks(afterCompaction);
+        if (!state.compacted) {
+          const lastBefore = collected.findLast((m) => m.seq <= upToSeq);
+          await commit(chunks.shift() ?? [], {
+            id, upToSeq, summary,
+            createdAt: lastBefore?.createdAt ?? afterCompaction[0]?.createdAt ?? Date.now(),
+          });
+        }
+        for (const chunk of chunks) await commit(chunk, null);
+      }
+    }
+    this.writeSourceImport(key, { ...state, state: "done" });
+    return { imported, messageCount };
+  }
+}
 
 type MaterializeRunRecord = (runId: string) => RunRecord;
 
@@ -38,9 +274,9 @@ export interface OpsRunStats {
   lastAt: number | null;
 }
 
-export const getOpsRunStats = Effect.fn("AgentOps.getOpsRunStats")(function*(
+export function getOpsRunStats(
   sql: SqlStorage, fromMs: number, untilMs: number,
-): Effect.fn.Return<OpsRunStats> {
+): OpsRunStats {
   const row = sql
     .exec<{ responses: number; end_users: number; last_at: number | null }>(
       `SELECT COUNT(*) AS responses,
@@ -68,7 +304,7 @@ export const getOpsRunStats = Effect.fn("AgentOps.getOpsRunStats")(function*(
     endUsers: Number(row.end_users ?? 0),
     lastAt: row.last_at !== null ? Number(row.last_at) : null,
   };
-});
+}
 
 export interface OpsRunsOverview {
   tenantId: string;
@@ -87,9 +323,9 @@ export interface OpsRunsOverview {
   }>;
 }
 
-export const getOpsRunsOverview = Effect.fn("AgentOps.getOpsRunsOverview")(function*(
+export function getOpsRunsOverview(
   sql: SqlStorage, tenantId: string, materializeRunRecord: MaterializeRunRecord, limit: number,
-): Effect.fn.Return<OpsRunsOverview> {
+): OpsRunsOverview {
   const counts: Record<string, number> = {};
   for (const row of sql.exec<{ status: string; n: number }>("SELECT status, COUNT(*) AS n FROM runs GROUP BY status")) {
     counts[row.status] = Number(row.n);
@@ -113,7 +349,7 @@ export const getOpsRunsOverview = Effect.fn("AgentOps.getOpsRunsOverview")(funct
     };
   });
   return { tenantId, counts, recent };
-});
+}
 
 export interface OpsHealthStats {
   tenantId: string;
@@ -135,9 +371,9 @@ export interface OpsHealthStats {
   recent: OpsHealthRun[];
 }
 
-export const getOpsHealthStats = Effect.fn("AgentOps.getOpsHealthStats")(function*(
+export function getOpsHealthStats(
   sql: SqlStorage, cfg: AgentConfig, env: Env, opts: OpsHealthOptions,
-): Effect.fn.Return<OpsHealthStats> {
+): OpsHealthStats {
   const since = Math.max(0, Math.floor(opts.since));
   const take = Math.max(1, Math.min(50, Math.floor(opts.sequence ?? 10)));
   const byStatus: Record<string, number> = {};
@@ -173,15 +409,12 @@ export const getOpsHealthStats = Effect.fn("AgentOps.getOpsHealthStats")(functio
      FROM runs WHERE batched_into IS NULL AND started_at >= ?1`, since,
   ).one();
   const firstEver = sql.exec<{ first_at: number | null }>("SELECT MIN(started_at) AS first_at FROM runs WHERE batched_into IS NULL").one();
-  const activeDays = sql.exec<{ day: string }>(
-    `SELECT DISTINCT strftime('%Y-%m-%d', started_at / 1000, 'unixepoch') AS day FROM runs
-     WHERE batched_into IS NULL AND started_at >= ?1 ORDER BY day LIMIT 400`, since,
-  ).toArray().map((row) => row.day);
-  const runsByDay: Record<string, number> = {};
-  for (const row of sql.exec<{ day: string; n: number }>(
+  const daily = sql.exec<{ day: string; n: number }>(
     `SELECT strftime('%Y-%m-%d', started_at / 1000, 'unixepoch') AS day, COUNT(*) AS n FROM runs
      WHERE batched_into IS NULL AND started_at >= ?1 GROUP BY day ORDER BY day LIMIT 400`, since,
-  )) runsByDay[row.day] = Number(row.n);
+  ).toArray();
+  const activeDays = daily.map(({ day }) => day);
+  const runsByDay = Object.fromEntries(daily.map(({ day, n }) => [day, Number(n)]));
   const models: Record<string, { runs: number; failed: number; costUsd: number }> = {};
   const agentModel = !requestsDefaultModel(cfg.model) ? cfg.model : null;
   for (const row of sql.exec<{ model: string | null; runs: number; failed: number; cost: number | null }>(
@@ -223,7 +456,7 @@ export const getOpsHealthStats = Effect.fn("AgentOps.getOpsHealthStats")(functio
     first: sequence("ASC", 0),
     recent: sequence("DESC", since).reverse(),
   };
-});
+}
 
 export interface OpsTranscriptPage {
   tenantId: string;
@@ -247,7 +480,7 @@ export const getOpsTranscriptPage = Effect.fn("AgentOps.getOpsTranscriptPage")(f
     .exec<{ baseline_entry_id: number | null }>("SELECT baseline_entry_id FROM runs WHERE id = ?1", run.id)
     .toArray()[0]?.baseline_entry_id;
   let cursor = Math.max(after, baseline ?? 0);
-  const terminal = run.status === "completed" || run.status === "failed" || run.status === "cancelled";
+  const terminal = isTerminalRunStatus(run.status);
   const messages: MappedHistoryResult["messages"] = [];
   const chunk = 200;
   for (let scanned = 0; scanned < 2000; scanned += chunk) {

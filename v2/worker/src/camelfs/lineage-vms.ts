@@ -37,8 +37,7 @@ import {
   type WorkspaceAccess,
 } from "../lib/workspace-access.ts";
 import { DEFAULT_REF, encodeVmId } from "./objects.ts";
-import type { LineageRuntime } from "./lineage-runtime.ts";
-import { isVmLostError, isVmUnavailableError } from "./lineage-rpc.ts";
+import { isVmLostError, isVmUnavailableError, type LineageRuntime } from "./lineage-do.ts";
 import { OUTBOX_RETRY_MS } from "./lineage-storage.ts";
 import { VmReapRowSchema, VmRowSchema, type VmRow } from "./lineage-sql.ts";
 
@@ -163,8 +162,21 @@ function logVmBootFailed(env: Env, boot: { vmId: string; tenantId: string; holde
   });
 }
 
-function isNonRetryableSyncError(err: unknown): boolean {
+function isNonRetryableSyncError(err: unknown): err is ApiError {
   return err instanceof ApiError && err.status === 413;
+}
+
+interface VmStopResult {
+  vmId: string;
+  state: string;
+  commit: string;
+  unbilledMs: number;
+}
+
+interface VmAbuseStats {
+  stopped: boolean;
+  egressBytes?: number;
+  recoveryRequired?: boolean;
 }
 
 export class LineageVms {
@@ -187,13 +199,13 @@ export class LineageVms {
   async bootOrReuseVm(req: BootVmInput): Promise<CamelFsVmInfo> {
     this.runtime.hooks.requireLineage();
     const requestedAt = this.runtime.now();
-    const info = await this.runtime.repository.asRefBoot((req.ref ?? "").trim() || DEFAULT_REF, () => this.bootOrReuseVmOnRef(req, requestedAt));
+    const ref = (req.ref ?? "").trim() || DEFAULT_REF;
+    const info = await this.runtime.repository.asRefBoot(ref, () => this.bootOrReuseVmOnRef(ref, req, requestedAt));
     return { ...info, serverMs: this.runtime.now() - requestedAt };
   }
 
-  private async bootOrReuseVmOnRef(req: BootVmInput, requestedAt = this.runtime.now()): Promise<CamelFsVmInfo> {
+  private async bootOrReuseVmOnRef(refName: string, req: BootVmInput, requestedAt: number): Promise<CamelFsVmInfo> {
     const meta = this.runtime.hooks.requireLineage();
-    const refName = (req.ref ?? "").trim() || DEFAULT_REF;
     const holder = (req.holder ?? "").trim() || "default";
     const vcpus = req.vcpus && req.vcpus > 0 ? req.vcpus : 2;
     const memoryMiB = req.memoryMiB && req.memoryMiB > 0 ? req.memoryMiB : 2048;
@@ -222,7 +234,7 @@ export class LineageVms {
     const sizeKey = vmSizeKey(size);
     const effective = effectiveVmSize(size, this.env);
 
-    await getTenantStub(this.env,meta.tenant_id).assertAbuseAdmission();
+    await getTenantStub(this.env, meta.tenant_id).assertAbuseAdmission();
     lap("admissionMs");
     let existing = this.runtime.hooks.getRunningVmByRef(refName);
     if (
@@ -242,18 +254,8 @@ export class LineageVms {
         // before handing the same vmId back; a lost VM is marked and replaced by a fresh boot.
         const alive = await this.probeVmSession(existing.vm_id);
         if (alive) {
-          await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(existing.vm_id,meta.lineage);
-          const lease = await this.runtime.repository.leaseRef({ ref: refName, holder, ttlMs: leaseS * 1000 });
-          this.sql.exec(
-            `UPDATE vms SET lease_epoch = ?, lease_expires_at = MAX(lease_expires_at, ?), last_active_at = ?, idle_timeout_s = ?
-             WHERE vm_id = ?`,
-            lease.epoch,
-            lease.expiresAt,
-            now,
-            idleTimeoutS,
-            existing.vm_id,
-          );
-          await this.scheduleReapAlarm();
+          await getTenantStub(this.env, meta.tenant_id).admitAbuseVm(existing.vm_id, meta.lineage);
+          const lease = await this.extendVmLease(existing, leaseS, { at: now, idleTimeoutS });
           lap("reuseMs");
           logVmBoot(this.env, { vmId: existing.vm_id, tenantId: meta.tenant_id, holder }, marks, this.runtime.now() - requestedAt);
           return {
@@ -303,6 +305,7 @@ export class LineageVms {
     const tree = await this.runtime.hooks.getTreeFast(lease.tree);
     marks.leaseMs = this.runtime.now() - parallelAt;
     const kind = network ? "limited" : environment ? "environment" : "cold";
+    const release = () => this.releaseVmRef(refName, holder, lease.epoch).catch(() => {});
     const bootFrom: VmBootFrom = environment ? "environment" : "image";
     const vmId = encodeVmId(meta.lineage);
     const starting = timed("containerStartMs", () => prestartContainer(
@@ -330,7 +333,7 @@ export class LineageVms {
         // The snapshot may be gone (30 days without a restore): its holder builds it again; this boot fails.
         await reportEnvironmentRestoreFailed(this.env, meta.tenant_id, environment, String((started.reason as Error)?.message ?? started.reason)).catch(() => {});
       }
-      await this.runtime.repository.leaseRef({ ref: refName, holder, release: true, expectedEpoch: lease.epoch }).catch(() => {});
+      await release();
       // The admission's refusal says why a VM may not start; report it before a start failure.
       if (started.status === "rejected") logVmBootFailed(this.env, { vmId, tenantId: meta.tenant_id, holder }, this.runtime.now() - requestedAt, bootFrom, started.reason);
       for (const r of [admitted, started]) if (r.status === "rejected") throw r.reason;
@@ -365,18 +368,18 @@ export class LineageVms {
       // The container is already running (containerStartMs), so this is the daemon's mount.
       lap("mountMs");
       // Admission may have been revoked by the tenant alarm during a slow cold boot.
-      await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(vmId,meta.lineage);
+      await getTenantStub(this.env, meta.tenant_id).admitAbuseVm(vmId, meta.lineage);
       lap("readmitVmMs");
     } catch (err) {
       // The container may already be running (mount or probe failed after start): stop it, or it is
       // billed until the platform evicts it. The random vmId suffix means nothing addresses it again.
       try {
         await destroyContainerInstance(this.env, vmId);
-        await getTenantStub(this.env,meta.tenant_id).finishAbuseVm(vmId);
+        await getTenantStub(this.env, meta.tenant_id).finishAbuseVm(vmId);
       } catch {
         console.error("camelfs: failed mount destruction pending",{vmId});
       }
-      await this.runtime.repository.leaseRef({ ref: refName, holder, release: true, expectedEpoch: lease.epoch }).catch(() => {});
+      await release();
       logVmBootFailed(this.env, { vmId, tenantId: meta.tenant_id, holder }, this.runtime.now() - requestedAt, bootFrom, err);
       throw err;
     }
@@ -434,13 +437,19 @@ export class LineageVms {
     }
   }
 
+  private daemonStats(vmId: string) {
+    return callContainerDaemon<{ egressBytes?: number; blobHashMismatches?: number }>(
+      this.env, vmId, `/stats?vmId=${encodeURIComponent(vmId)}`, "GET",
+    );
+  }
+
   /** True when the daemon still holds the session for vmId. */
   private async probeVmSession(vmId: string): Promise<boolean> {
     try {
-      await callContainerDaemon(this.env, vmId, `/stats?vmId=${encodeURIComponent(vmId)}`, "GET");
+      await this.daemonStats(vmId);
       return true;
     } catch (err) {
-      if (err instanceof ApiError && (err.status === 404 || err.status === 410)) return false;
+      if (isVmUnavailableError(err)) return false;
       throw err;
     }
   }
@@ -457,13 +466,21 @@ export class LineageVms {
     this.sql.exec(`UPDATE vms SET state = 'lost', last_active_at = ? WHERE vm_id = ? AND state = 'running'`, now, vmId);
     console.warn("camelfs: vm lost", { vmId, ref: vm.ref, holder: vm.holder, reason });
     await getTenantStub(this.env,this.runtime.hooks.requireLineage().tenant_id).finishAbuseVm(vmId, false);
-    await this.runtime.repository.leaseRef({ ref: vm.ref, holder: vm.holder, release: true, expectedEpoch: vm.lease_epoch }).catch(
-      () => {},
-    );
+    await this.releaseVmRef(vm.ref, vm.holder, vm.lease_epoch).catch(() => {});
     // The container that answered is a fresh one with no session; stop it rather than leave it billed.
     await destroyContainerInstance(this.env, vmId).catch((err) => {
       console.error("camelfs: destroy container of lost vm", vmId, err);
     });
+  }
+
+  private releaseVmRef(ref: string, holder: string, expectedEpoch: number) {
+    return this.runtime.repository.leaseRef({ ref, holder, release: true, expectedEpoch });
+  }
+
+  private requireVm(vmId: string): VmRow {
+    const vm = this.runtime.storage.getVmRow(vmId);
+    if (!vm) throw new ApiError(404, "not_found", `vm "${vmId}" not found`);
+    return vm;
   }
 
   private beginExec(vmId: string): void {
@@ -504,8 +521,7 @@ export class LineageVms {
     const inProgressStop = this.stopping.get(vmId);
     if (inProgressStop) await inProgressStop.catch(() => {});
 
-    const vm = this.runtime.storage.getVmRow(vmId);
-    if (!vm) throw new ApiError(404, "not_found", `vm "${vmId}" not found`);
+    const vm = this.requireVm(vmId);
     if (vm.state === "lost") throw new ApiError(410, "vm_lost", `vm "${vmId}" was lost`);
     if (vm.state !== "running") throw new ApiError(410, "vm_stopped", `vm "${vmId}" is stopped`);
     if (req.networkKey !== undefined && (vm.network_key ?? "") !== req.networkKey) {
@@ -537,39 +553,41 @@ export class LineageVms {
 
   async renewVmLease(vmId: string, leaseS = 600): Promise<{ vmId: string; state: string; leaseExpiresAt: number }> {
     this.runtime.hooks.requireLineage();
-    const vm = this.runtime.storage.getVmRow(vmId);
-    if (!vm) throw new ApiError(404, "not_found", `vm "${vmId}" not found`);
+    const vm = this.requireVm(vmId);
     if (vm.state !== "running") throw new ApiError(400, "invalid_request", `vm "${vmId}" is not running`);
-    const lease = await this.runtime.repository.leaseRef({ ref: vm.ref, holder: vm.holder, ttlMs: leaseS * 1000 });
-    this.sql.exec(
-      `UPDATE vms SET lease_epoch = ?, lease_expires_at = MAX(lease_expires_at, ?), last_active_at = ? WHERE vm_id = ?`,
-      lease.epoch,
-      lease.expiresAt,
-      this.runtime.now(),
-      vmId,
-    );
-    await this.scheduleReapAlarm();
+    const lease = await this.extendVmLease(vm, leaseS);
     return { vmId, state: "running", leaseExpiresAt: Math.max(lease.expiresAt, vm.lease_expires_at) };
   }
 
-  async getVmAbuseStats(vmId:string):Promise<{stopped:boolean;egressBytes?:number;recoveryRequired?:boolean}> {
-    return this.readVmAbuseStats(vmId,true);
+  private async extendVmLease(vm: VmRow, leaseS: number, reuse?: { at: number; idleTimeoutS: number }) {
+    const lease = await this.runtime.repository.leaseRef({ ref: vm.ref, holder: vm.holder, ttlMs: leaseS * 1000 });
+    this.sql.exec(
+      `UPDATE vms SET lease_epoch = ?, lease_expires_at = MAX(lease_expires_at, ?), last_active_at = ?,
+       idle_timeout_s = COALESCE(?, idle_timeout_s) WHERE vm_id = ?`,
+      lease.epoch, lease.expiresAt, reuse?.at ?? this.runtime.now(), reuse?.idleTimeoutS ?? null, vm.vm_id,
+    );
+    await this.scheduleReapAlarm();
+    return lease;
+  }
+
+  async getVmAbuseStats(vmId: string): Promise<VmAbuseStats> {
+    return this.readVmAbuseStats(vmId, true);
   }
 
   /** Log-mode observation cannot trigger new stops, even against older daemon images.
    * Earlier persisted enforcement/recovery still requires the operator recovery action. */
-  async getVmAbuseObservation(vmId:string):Promise<{stopped:boolean;egressBytes?:number;recoveryRequired?:boolean}> {
-    return this.readVmAbuseStats(vmId,false);
+  async getVmAbuseObservation(vmId: string): Promise<VmAbuseStats> {
+    return this.readVmAbuseStats(vmId, false);
   }
 
-  private async readVmAbuseStats(vmId:string,cleanup:boolean):Promise<{stopped:boolean;egressBytes?:number;recoveryRequired?:boolean}> {
+  private async readVmAbuseStats(vmId: string, cleanup: boolean): Promise<VmAbuseStats> {
     const vm=this.runtime.storage.getVmRow(vmId);
     // Admission precedes /mount. A missing row can be a cold boot still in flight.
     if(!vm) return {stopped:false};
     if(vm.state!=="running") return {stopped:true};
     if(vm.abuse_stop_requested && vm.sync_failures>=STOP_SYNC_MAX_FAILURES) return {stopped:false,recoveryRequired:true};
     try {
-      const stats=await callContainerDaemon<{egressBytes?:number;blobHashMismatches?:number}>(this.env,vmId,`/stats?vmId=${encodeURIComponent(vmId)}`,"GET");
+      const stats=await this.daemonStats(vmId);
       // Workspace blobs that arrived through the platform's interception with bytes not matching their address
       // (refetched, or the read failed): the daemon counts them since its start.
       if((stats.blobHashMismatches??0)>0) console.warn(JSON.stringify({event:"camelfs_blob_hash_mismatch",vmId,count:stats.blobHashMismatches}));
@@ -587,71 +605,79 @@ export class LineageVms {
     }
   }
 
-  private async retireUnavailableVm(vmId:string,error:unknown,reason:string):Promise<void> {
-    // A 404 can mean an older daemon, with tenant processes still alive. Shut it
-    // down before retiring the durable registration. A vm_lost response means
-    // the daemon already confirmed that its session is gone.
-    if(error instanceof ApiError && error.status===404) {
-      if(this.env.CAMELFS_CONTAINER_URL) {
-        try { await callContainerDaemon(this.env,vmId,"/unmount","POST",{vmId}); }
-        catch(unmountError) { if(!isVmUnavailableError(unmountError)) throw unmountError; }
-      } else await destroyContainerInstance(this.env,vmId);
+  private async shutdownVm(vmId: string, ignoreMissing = false): Promise<void> {
+    if (!this.env.CAMELFS_CONTAINER_URL) {
+      await destroyContainerInstance(this.env, vmId);
+      return;
     }
-    await this.markVmLost(vmId,reason);
+    try {
+      await this.unmountVm(vmId);
+    } catch (error) {
+      if (!ignoreMissing || !isVmUnavailableError(error)) throw error;
+    }
   }
 
-  /** Old daemon images lack /pause; retire those sessions instead of retrying forever. */
-  private async pauseVmForAbuse(vmId:string):Promise<boolean> {
+  private unmountVm(vmId: string) {
+    return callContainerDaemon(this.env, vmId, "/unmount", "POST", { vmId });
+  }
+
+  private async retireUnavailableVm(vmId: string, error: unknown, reason: string): Promise<void> {
+    // A 404 may come from an older daemon with tenant processes still alive.
+    if (error instanceof ApiError && error.status === 404) await this.shutdownVm(vmId, true);
+    await this.markVmLost(vmId, reason);
+  }
+
+  /** Old daemon images may lack the endpoint. Retire those sessions instead of retrying forever. */
+  private async changeAbuseVmState(vmId: string, action: "pause" | "resume"): Promise<boolean> {
     try {
-      await callContainerDaemon(this.env,vmId,"/pause","POST",{vmId});
+      await callContainerDaemon(this.env, vmId, `/${action}`, "POST", { vmId });
       return true;
-    } catch(error) {
-      if(!isVmUnavailableError(error)) throw error;
-      await this.retireUnavailableVm(vmId,error,"abuse pause found no compatible VM session");
+    } catch (error) {
+      if (!isVmUnavailableError(error)) throw error;
+      await this.retireUnavailableVm(vmId, error, `abuse ${action} found no compatible VM session`);
       return false;
     }
   }
 
   /** Operator recovery keeps the workspace and resumes paused commands. */
-  async resumeVmAfterAbuse(vmId:string):Promise<void> {
-    const inProgress=this.stopping.get(vmId);
-    if(inProgress) { await inProgress.catch(()=>{}); return this.resumeVmAfterAbuse(vmId); }
+  async resumeVmAfterAbuse(vmId: string): Promise<void> {
+    const inProgress = this.stopping.get(vmId);
+    if (inProgress) {
+      await inProgress.catch(() => {});
+      return this.resumeVmAfterAbuse(vmId);
+    }
     this.resuming.add(vmId);
-    const recovery=this.resumeVmAfterAbuseLocked(vmId);
-    this.stopping.set(vmId,recovery);
-    try { await recovery; }
-    finally { this.stopping.delete(vmId); this.resuming.delete(vmId); }
+    const recovery = this.resumeVmAfterAbuseLocked(vmId);
+    this.stopping.set(vmId, recovery);
+    try {
+      await recovery;
+    } finally {
+      this.stopping.delete(vmId);
+      this.resuming.delete(vmId);
+    }
   }
 
-  private async resumeVmAfterAbuseLocked(vmId:string):Promise<void> {
+  private async resumeVmAfterAbuseLocked(vmId: string): Promise<void> {
     const vm=this.runtime.storage.getVmRow(vmId);
     if(!vm || vm.state!=="running" || !vm.abuse_stop_requested) return;
-    try { await callContainerDaemon(this.env,vmId,"/resume","POST",{vmId}); }
-    catch(error) {
-      if(!isVmUnavailableError(error)) throw error;
-      await this.retireUnavailableVm(vmId,error,"abuse resume found no compatible VM session");
-      return;
-    }
+    if (!await this.changeAbuseVmState(vmId, "resume")) return;
     const now=this.runtime.now();
     this.sql.exec("UPDATE vms SET abuse_stop_requested=0,sync_failures=0,last_active_at=?,lease_expires_at=MAX(lease_expires_at,?) WHERE vm_id=?",now,now+600_000,vmId);
     await this.scheduleReapAlarm();
   }
 
   /** Explicit operator-only escape hatch after a checkpoint cannot be recovered. */
-  async forceRetireVm(vmId:string):Promise<void> {
+  async forceRetireVm(vmId: string): Promise<void> {
     const inProgress=this.stopping.get(vmId);
     if(inProgress) await inProgress.catch(()=>{});
     const vm=this.runtime.storage.getVmRow(vmId);
     if(!vm || vm.state!=="running") return;
-    if(this.env.CAMELFS_CONTAINER_URL) {
-      try { await callContainerDaemon(this.env,vmId,"/unmount","POST",{vmId}); }
-      catch(error) { if(!isVmUnavailableError(error)) throw error; }
-    } else await destroyContainerInstance(this.env,vmId);
+    await this.shutdownVm(vmId, true);
     const now=this.runtime.now();
     const aliveMs=Math.max(now-vm.created_at,0);
     this.sql.exec("UPDATE vms SET state='lost',abuse_stop_requested=0,last_active_at=?,billed_ms=MAX(billed_ms,?) WHERE vm_id=? AND state='running'",now,aliveMs,vmId);
     await getTenantStub(this.env,this.runtime.hooks.requireLineage().tenant_id).finishAbuseVm(vmId);
-    await this.runtime.repository.leaseRef({ref:vm.ref,holder:vm.holder,release:true,expectedEpoch:vm.lease_epoch});
+    await this.releaseVmRef(vm.ref, vm.holder, vm.lease_epoch);
   }
 
   async stopVmForAbuse(vmId:string):Promise<void> {
@@ -660,7 +686,7 @@ export class LineageVms {
     await this.runtime.hooks.stopVmInternal(vmId,true,{force:true,abuse:true});
   }
 
-  async stopVm(vmId: string): Promise<{ vmId: string; state: string; commit: string; unbilledMs: number }> {
+  async stopVm(vmId: string): Promise<VmStopResult> {
     this.runtime.hooks.requireLineage();
     return this.runtime.hooks.stopVmInternal(vmId, true);
   }
@@ -676,9 +702,8 @@ export class LineageVms {
     vmId: string,
     commitWorkspace: boolean,
     opts?: { force?: boolean; reap?: boolean; abuse?: boolean },
-  ): Promise<{ vmId: string; state: string; commit: string; unbilledMs: number }> {
-    const vm = this.runtime.storage.getVmRow(vmId);
-    if (!vm) throw new ApiError(404, "not_found", `vm "${vmId}" not found`);
+  ): Promise<VmStopResult> {
+    const vm = this.requireVm(vmId);
     if (vm.state !== "running") {
       await getTenantStub(this.env,this.runtime.hooks.requireLineage().tenant_id).finishAbuseVm(vmId,false);
       return { vmId: vm.vm_id, state: vm.state, commit: vm.head_commit, unbilledMs: 0 };
@@ -700,7 +725,9 @@ export class LineageVms {
     if (inProgress) {
       // An ordinary stop can already be awaiting its snapshot. Stop execution immediately;
       // that stop rereads the durable flag before handling errors or destroying the VM.
-      if (abuse && !this.resuming.has(vmId) && !await this.pauseVmForAbuse(vmId)) return {vmId,state:"lost",commit:vm.head_commit,unbilledMs:0};
+      if (abuse && !this.resuming.has(vmId) && !await this.changeAbuseVmState(vmId, "pause")) {
+        return { vmId, state: "lost", commit: vm.head_commit, unbilledMs: 0 };
+      }
       await inProgress.catch(() => {});
       return this.runtime.hooks.stopVmInternal(vmId, commitWorkspace, opts);
     }
@@ -731,12 +758,14 @@ export class LineageVms {
     vm: VmRow,
     commitWorkspace: boolean,
     opts?: { force?: boolean; reap?: boolean; abuse?: boolean },
-  ): Promise<{ vmId: string; state: string; commit: string; unbilledMs: number }> {
+  ): Promise<VmStopResult> {
     const vmId = vm.vm_id;
     let abuse = opts?.abuse === true;
     const refreshAbuse = () => abuse ||= Boolean(this.runtime.storage.getVmRow(vmId)?.abuse_stop_requested);
     let headCommit = vm.head_commit;
-    if(abuse && !await this.pauseVmForAbuse(vmId)) return {vmId,state:"lost",commit:headCommit,unbilledMs:0};
+    if (abuse && !await this.changeAbuseVmState(vmId, "pause")) {
+      return { vmId, state: "lost", commit: headCommit, unbilledMs: 0 };
+    }
     if (commitWorkspace) {
       try {
         const staged = await this.runtime.checkpoint.collectWorkspaceDelta(vmId,abuse);
@@ -764,8 +793,8 @@ export class LineageVms {
               "camelfs: final workspace sync failed with non-retryable error; stopping vm without committing oversized workspace delta",
               {
                 vmId,
-                status: (err as ApiError).status,
-                code: (err as ApiError).code,
+                status: err.status,
+                code: err.code,
                 error: err instanceof Error ? err.message : String(err),
               },
             );
@@ -807,20 +836,14 @@ export class LineageVms {
     if(refreshAbuse()) {
       // Do not retire the durable VM registration until execution has actually stopped.
       // A failed destroy propagates to TenantDO's alarm and is retried.
-      if(this.env.CAMELFS_CONTAINER_URL) await callContainerDaemon(this.env,vmId,"/unmount","POST",{vmId});
-      else await destroyContainerInstance(this.env,vmId);
+      await this.shutdownVm(vmId);
     } else {
-      await callContainerDaemon(this.env, vmId, "/unmount", "POST", { vmId }).catch(() => {});
+      await this.unmountVm(vmId).catch(() => {});
       await destroyContainerInstance(this.env, vmId).catch((err) => {
         console.error("camelfs: destroy container on stop", vmId, err);
       });
     }
-    await this.runtime.repository.leaseRef({
-      ref: vm.ref,
-      holder: vm.holder,
-      release: true,
-      expectedEpoch: vm.lease_epoch,
-    }).catch(() => {});
+    await this.releaseVmRef(vm.ref, vm.holder, vm.lease_epoch).catch(() => {});
 
     const now = this.runtime.now();
     const aliveMs = Math.max(now - vm.created_at, 0);
@@ -840,8 +863,7 @@ export class LineageVms {
 
   async getVm(vmId: string): Promise<CamelFsVmInfo> {
     const meta = this.runtime.hooks.requireLineage();
-    const vm = this.runtime.storage.getVmRow(vmId);
-    if (!vm) throw new ApiError(404, "not_found", `vm "${vmId}" not found`);
+    const vm = this.requireVm(vmId);
     return {
       vmId: vm.vm_id,
       lineage: meta.lineage,
@@ -892,16 +914,9 @@ export class LineageVms {
         nextAt = Math.min(nextAt, now + STOP_SYNC_RETRY_MS);
         continue;
       }
-      if (this.activeExecs.has(vm.vm_id)) {
-        // execVm re-arms when it finishes, but if this isolate dies mid-exec nothing will: arm at the
-        // durable busy_until so the VM is reaped after its command's deadline.
+      if (this.isVmBusy(vm, now)) {
+        // The dispatch persists busy_until so a new isolate can still wake when the command is due to finish.
         if (vm.busy_until > now) nextAt = Math.min(nextAt, vm.busy_until);
-        continue;
-      }
-      if (vm.busy_until > now) {
-        // Busy per the durable marker only (this isolate did not dispatch it): look again when the
-        // command's deadline has passed.
-        nextAt = Math.min(nextAt, vm.busy_until);
         continue;
       }
       if (vm.lease_expires_at > 0) nextAt = Math.min(nextAt, vm.lease_expires_at);

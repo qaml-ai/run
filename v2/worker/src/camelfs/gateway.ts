@@ -5,6 +5,7 @@ import { egressSubstitutionFailed, substituteEgressSecretsEffect, type EgressSec
 import { hostMatches } from "../lib/network-policy.ts";
 import { getTenantStub } from "../tenant-do.ts";
 import type { Env } from "../types.ts";
+import type { CamelfsContainerDO } from "./container-do.ts";
 
 export const BLOB_HOST = "camelfs.internal";
 export const BLOB_HEADERS = { "Cache-Control": "private, no-store" } as const;
@@ -28,24 +29,24 @@ function withoutHopByHop(res: Response): Response {
   return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
 }
 
-/** Only the platform's outbound binding supplies props; HTTP callers cannot select a DO. */
-export class CamelfsBlobGateway extends WorkerEntrypoint<Env, { containerId: string }> {
-  fetch(request: Request): Promise<Response> {
-    return Effect.runPromise(fetchBlob(request, this.env, () => this.ctx.props.containerId));
-  }
+export function missingBlobResponse(): Response {
+  return new Response(null, { status: 404, headers: BLOB_HEADERS });
 }
 
-const fetchBlob = Effect.fn("CamelfsBlobGateway.fetch")(function*(request: Request, env: Env, containerId: () => string) {
-  const url = new URL(request.url);
-  const match = /^\/objects\/([a-f0-9]{64})$/.exec(url.pathname);
-  if (request.method !== "GET" || url.origin !== `http://${BLOB_HOST}` || url.search || !match) {
-    return new Response(null, { status: 404, headers: BLOB_HEADERS });
+/** Only the platform's outbound binding supplies props; HTTP callers cannot select a DO. */
+export class CamelfsBlobGateway extends WorkerEntrypoint<Env, { containerId: string }> {
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const match = /^\/objects\/([a-f0-9]{64})$/.exec(url.pathname);
+    if (request.method !== "GET" || url.origin !== `http://${BLOB_HOST}` || url.search || !match) return missingBlobResponse();
+    const ns = this.env.CAMELFS_CONTAINER_DO;
+    const id = ns && this.ctx.props.containerId;
+    if (!ns || !id) return missingBlobResponse();
+    // This gateway awaits a Response directly, so use the DO method signature without the RPC pipelining types.
+    const stub = ns.get(ns.idFromString(id)) as unknown as Pick<CamelfsContainerDO, "readBlob">;
+    return stub.readBlob(match[1]!);
   }
-  const ns = env.CAMELFS_CONTAINER_DO;
-  const id = ns && containerId();
-  if (!ns || !id) return new Response(null, { status: 404, headers: BLOB_HEADERS });
-  return yield* Effect.promise(() => ns.get(ns.idFromString(id)).readBlob(match[1]!));
-});
+}
 
 /** The page a blocked request gets: 403 naming the host, as Claude Managed Agents answers. */
 function egressBlocked(host: string, why: string): Response {
@@ -60,15 +61,6 @@ function egressBlocked(host: string, why: string): Response {
  * `allowedHosts: null` for an unrestricted VM routed here for its vault variables; `secrets` are those variables.
  */
 export type EgressProps = { allowedHosts: string[] | null; blockedHosts?: string[]; secrets?: EgressSecretsProps };
-
-/**
- * Why the gateway refuses `host` under a denylist (null: forward it). An exact, case-insensitive match, as OpenAI's
- * `network.blocked_domains`: a blocked host does not cover its subdomains.
- */
-function deniedByBlocklist(host: string, blockedHosts: readonly string[]): string | null {
-  const h = host.replace(/\.$/, "");
-  return blockedHosts.includes(h) ? "host is in this environment's blocked hosts" : null;
-}
 
 /**
  * Every HTTP and HTTPS request a limited-network container makes lands here (`interceptAllOutboundHttp` and
@@ -99,9 +91,8 @@ const fetchEgress = Effect.fn("CamelfsEgressGateway.fetch")(function*(request: R
     if (url.username || url.password) return egressBlocked(host, "URLs with credentials are not allowed");
     const blocked = props.blockedHosts;
     if (blocked && blocked.length > 0) {
-      // A blocked host stays blocked whatever a vault credential allows: this runs before any substitution.
-      const why = deniedByBlocklist(host, blocked);
-      if (why) return egressBlocked(host, why);
+      // Check exact host matches before substituting credentials. A blocked host does not cover subdomains.
+      if (blocked.includes(host.replace(/\.$/, ""))) return egressBlocked(host, "host is in this environment's blocked hosts");
     } else if (!hostMatches(host, allowedHosts)) {
       return egressBlocked(host, "host is not in this environment's allowed hosts");
     }

@@ -157,71 +157,52 @@ function initialize(sql: SqlStorage): void {
   sql.exec(RUN_REPORT_SCHEMA);
   sql.exec(PARENT_NOTIFY_SCHEMA);
   sql.exec(PARKED_WAITS_SCHEMA);
-  const configColumns = sql.exec<{ name: string }>("PRAGMA table_info(config)").toArray();
-  if (!configColumns.some((column) => column.name === "headers_sealed_by")) {
-    // `headerSealState` of config_json: the key ids that sealed its header values, "plain" while any is plain,
-    // "" none. NULL: written by code from before sealing (V2-L16), not yet checked.
-    sql.exec("ALTER TABLE config ADD COLUMN headers_sealed_by TEXT");
-  }
-  const vmSessionColumns = sql.exec<{ name: string }>("PRAGMA table_info(vm_session)").toArray();
-  if (!vmSessionColumns.some((column) => column.name === "policy_key")) {
-    // `sandboxPolicyKey` of the policy the cached VM was booted under ("": unrestricted and writable).
-    sql.exec("ALTER TABLE vm_session ADD COLUMN policy_key TEXT NOT NULL DEFAULT ''");
-  }
-  const scheduleColumns = sql.exec<{ name: string }>("PRAGMA table_info(schedules)").toArray();
-  if (!scheduleColumns.some((column) => column.name === "time_zone")) {
-    sql.exec("ALTER TABLE schedules ADD COLUMN time_zone TEXT");
-  }
-  const deliveryColumns = sql.exec<{ name: string }>("PRAGMA table_info(app_webhook_deliveries)").toArray();
-  if (!deliveryColumns.some((column) => column.name === "required")) {
-    sql.exec("ALTER TABLE app_webhook_deliveries ADD COLUMN required INTEGER NOT NULL DEFAULT 1");
-  }
-  const runColumns = sql.exec<{ name: string }>("PRAGMA table_info(runs)").toArray();
-  if (!runColumns.some((column) => column.name === "spend_limit_usd")) {
-    sql.exec("ALTER TABLE runs ADD COLUMN spend_limit_usd REAL");
-  }
-  if (!runColumns.some((column) => column.name === "actor")) {
-    sql.exec("ALTER TABLE runs ADD COLUMN actor TEXT");
-  }
-  if (!runColumns.some((column) => column.name === "session_budget_usd")) {
-    // A Managed Agents session's cumulative budget (startSessionRun): the run's limit is recomputed from it when the
-    // run starts (runSpendLimit), so a turn queued behind another one sees what that one spent (#1439).
-    sql.exec("ALTER TABLE runs ADD COLUMN session_budget_usd REAL");
-  }
-  if (!runColumns.some((column) => column.name === "origin_json")) {
-    sql.exec("ALTER TABLE runs ADD COLUMN origin_json TEXT");
-  }
-  if (!runColumns.some((column) => column.name === "baseline_entry_id")) {
-    sql.exec("ALTER TABLE runs ADD COLUMN baseline_entry_id INTEGER");
-  }
-  if (!runColumns.some((column) => column.name === "pi_progress_json")) {
-    sql.exec("ALTER TABLE runs ADD COLUMN pi_progress_json TEXT");
-  }
-  if (!runColumns.some((column) => column.name === "output_schema_retries")) {
-    sql.exec("ALTER TABLE runs ADD COLUMN output_schema_retries INTEGER");
-  }
-  if (!runColumns.some((column) => column.name === "output_grade_json")) {
-    sql.exec("ALTER TABLE runs ADD COLUMN output_grade_json TEXT");
-  }
-  if (!runColumns.some((column) => column.name === "outcome_json")) {
-    sql.exec("ALTER TABLE runs ADD COLUMN outcome_json TEXT");
-  }
-  if (!runColumns.some((column) => column.name === "billing_model")) {
-    sql.exec("ALTER TABLE runs ADD COLUMN billing_model TEXT");
-  }
-  if (!runColumns.some((column) => column.name === "billing_key_scope")) {
-    sql.exec("ALTER TABLE runs ADD COLUMN billing_key_scope TEXT");
+  // NULL means a version from before header sealing wrote this configuration (V2-L16).
+  addMissingColumns(sql, "config")("headers_sealed_by", "TEXT");
+  // The sandbox policy the VM was booted under. An empty key means unrestricted and writable.
+  addMissingColumns(sql, "vm_session")("policy_key", "TEXT NOT NULL DEFAULT ''");
+  addMissingColumns(sql, "schedules")("time_zone", "TEXT");
+  addMissingColumns(sql, "app_webhook_deliveries")("required", "INTEGER NOT NULL DEFAULT 1");
+
+  const addRunColumn = addMissingColumns(sql, "runs");
+  addRunColumn("spend_limit_usd", "REAL");
+  addRunColumn("actor", "TEXT");
+  // A queued turn recomputes the remaining session budget when it starts (#1439).
+  addRunColumn("session_budget_usd", "REAL");
+  addRunColumn("origin_json", "TEXT");
+  addRunColumn("baseline_entry_id", "INTEGER");
+  addRunColumn("pi_progress_json", "TEXT");
+  addRunColumn("output_schema_retries", "INTEGER");
+  addRunColumn("output_grade_json", "TEXT");
+  addRunColumn("outcome_json", "TEXT");
+  addRunColumn("billing_model", "TEXT");
+  if (addRunColumn("billing_key_scope", "TEXT")) {
     sql.exec(`UPDATE runs SET billing_key_scope = (SELECT json_extract(config_json, '$.keyScope') FROM config WHERE id = 1)
       WHERE status IN ('queued', 'running', 'input_required')`);
   }
-  if (!runColumns.some((column) => column.name === "agent_seg_started_at")) {
-    sql.exec("ALTER TABLE runs ADD COLUMN agent_seg_started_at INTEGER");
-  }
+  addRunColumn("agent_seg_started_at", "INTEGER");
   ensureRunSettlementColumn(sql);
-  const metaColumns = sql
-    .exec<{ name: string }>("PRAGMA table_info(pi_entry_meta)")
-    .toArray();
-  if (!metaColumns.some((column) => column.name === "repo_commit")) {
-    sql.exec("ALTER TABLE pi_entry_meta ADD COLUMN repo_commit TEXT");
-  }
+  addMissingColumns(sql, "pi_entry_meta")("repo_commit", "TEXT");
+}
+
+// The table, columns and declarations are migration literals above. Inspect each table once.
+function addMissingColumns(sql: SqlStorage, table: string) {
+  const existing = new Set(sql.exec<{ name: string }>(`PRAGMA table_info(${table})`).toArray().map(({ name }) => name));
+  return (column: string, declaration: string): boolean => {
+    if (existing.has(column)) return false;
+    sql.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${declaration}`);
+    existing.add(column);
+    return true;
+  };
+}
+
+export function readRuntimeValue(sql: SqlStorage, key: string): string | undefined {
+  return sql.exec<{ v: string }>("SELECT v FROM runtime_kv WHERE k = ?1", key).toArray()[0]?.v;
+}
+
+export function writeRuntimeValue(sql: SqlStorage, key: string, value: string): void {
+  sql.exec(
+    "INSERT INTO runtime_kv (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+    key, value,
+  );
 }
