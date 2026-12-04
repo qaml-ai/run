@@ -55,7 +55,6 @@ function raceTimeoutCount(text: string): number {
 const RAW_FETCH_ALLOWLIST: Record<string, number> = {
   "billing-stripe.ts": 1,
   "browser-session/page-helper.ts": 1,
-  "camelfs.ts": 2,
   "camelfs/container-do.ts": 3,
   "compat/agentcore/importer.ts": 1,
   "compat/anthropic/importer.ts": 1,

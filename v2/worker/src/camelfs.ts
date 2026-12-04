@@ -6,6 +6,7 @@ import type { NetworkPolicy } from "./lib/network-policy.ts";
 import type { EgressSecretBinding } from "./lib/egress-secrets.ts";
 import { isRestricted, workspaceAccessKey, type WorkspaceAccess } from "./lib/workspace-access.ts";
 import { vmSizesSupported, type VmSize } from "./lib/vm-size.ts";
+import { FetchError, fetchChecked } from "./lib/reliable.ts";
 
 export interface CamelFsLineageInfo {
   lineage: string;
@@ -201,6 +202,11 @@ export function useCloudflareCamelfsBackend(env: CamelFsClientEnv): boolean {
   return Boolean(env.CAMELFS_LINEAGE_DO && env.CAMELFS_BUCKET && !env.CAMELFS_URL);
 }
 
+/** The default bound for one camelfsd call. */
+const DAEMON_TIMEOUT_MS = 5 * 60_000;
+/** The largest camelfsd response read (a file read comes back base64 in JSON). */
+const DAEMON_MAX_BYTES = 64 * 1024 * 1024;
+
 export class CamelFsClient {
   private readonly baseUrl: string;
   private readonly env: CamelFsClientEnv;
@@ -269,13 +275,46 @@ export class CamelFsClient {
       bodyStr = JSON.stringify(options.body);
     }
 
-    const res = await fetch(url.toString(), {
-      method,
-      headers,
-      body: bodyStr,
-    });
+    // One deadline (an exec gets its own timeout plus grace), the status before the body, a bounded body. A daemon
+    // that can't be reached is a 502/504 naming the call, with the transport error kept as its cause.
+    const execS = path.endsWith("/exec") ? (options?.body as { timeoutS?: unknown } | undefined)?.timeoutS : undefined;
+    const timeoutMs = typeof execS === "number" && execS > 0 ? Math.max(DAEMON_TIMEOUT_MS, execS * 1000 + 60_000) : DAEMON_TIMEOUT_MS;
+    let text: string;
+    try {
+      const res = await fetchChecked(url.toString(), {
+        timeoutMs,
+        maxBytes: DAEMON_MAX_BYTES,
+        errorBodyBytes: 64 * 1024,
+        label: `camelfsd ${method} ${path}`,
+        init: { method, headers, body: bodyStr },
+      });
+      text = res.text();
+    } catch (err) {
+      if (!(err instanceof FetchError)) throw err;
+      if (err.kind === "status") {
+        const body = err.body ?? "";
+        let parsed: unknown = null;
+        try {
+          parsed = body ? JSON.parse(body) : null;
+        } catch {
+          parsed = null;
+        }
+        const errObj =
+          parsed && typeof parsed === "object" && "error" in parsed
+            ? (parsed as { error?: { code?: string; message?: string } }).error
+            : undefined;
+        const status = err.status!;
+        throw new ApiError(status, errObj?.code ?? `camelfs_${status}`, errObj?.message ?? (body || `camelfsd HTTP ${status}`));
+      }
+      if (err.kind === "too_large") throw new ApiError(502, "camelfs_response_too_large", `camelfsd ${method} ${path}: response over ${DAEMON_MAX_BYTES} bytes`);
+      const cause = err.cause ?? err;
+      const detail = cause instanceof Error ? cause.message : String(cause);
+      if (err.kind === "timeout") {
+        throw new ApiError(504, "camelfs_timeout", `camelfsd ${method} ${path}: no response within ${timeoutMs} ms`, { cause });
+      }
+      throw new ApiError(502, "camelfs_unreachable", `camelfsd ${method} ${path} failed: ${detail}`, { cause });
+    }
 
-    const text = await res.text();
     let parsed: unknown = null;
     if (text) {
       try {
@@ -285,16 +324,6 @@ export class CamelFsClient {
       }
     }
 
-    if (!res.ok) {
-      const errObj =
-        parsed && typeof parsed === "object" && "error" in parsed
-          ? (parsed as { error?: { code?: string; message?: string } }).error
-          : undefined;
-      const code = errObj?.code ?? `camelfs_${res.status}`;
-      const message = errObj?.message ?? (text || `camelfsd HTTP ${res.status}`);
-      throw new ApiError(res.status, code, message);
-    }
-
     return parsed as T;
   }
 
@@ -302,11 +331,15 @@ export class CamelFsClient {
     if (this.nativeCloudflare) {
       return { ok: Boolean(this.env.CAMELFS_LINEAGE_DO && this.env.CAMELFS_BUCKET) };
     }
-    const res = await fetch(`${this.baseUrl}/healthz`);
-    if (!res.ok) {
-      throw new ApiError(res.status, "camelfs_unhealthy", `camelfsd healthz returned ${res.status}`);
+    try {
+      const res = await fetchChecked(`${this.baseUrl}/healthz`, { timeoutMs: 10_000, maxBytes: 64 * 1024, label: "camelfsd healthz" });
+      return res.json<{ ok: boolean }>();
+    } catch (err) {
+      if (err instanceof FetchError && err.kind === "status") {
+        throw new ApiError(err.status!, "camelfs_unhealthy", `camelfsd healthz returned ${err.status}`);
+      }
+      throw new ApiError(503, "camelfs_unhealthy", `camelfsd healthz failed: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
     }
-    return (await res.json()) as { ok: boolean };
   }
 
   async createLineage(lineage?: string): Promise<{

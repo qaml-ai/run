@@ -872,8 +872,8 @@ export class ApiError extends Error {
   /** With code `model_retired`: the model to move to (named only; never run in the retired model's place). */
   readonly replacement?: string;
 
-  constructor(status: number, code: string, message: string, extra?: { providerError?: string; unavailableReason?: string; replacement?: string }) {
-    super(message);
+  constructor(status: number, code: string, message: string, extra?: { providerError?: string; unavailableReason?: string; replacement?: string; cause?: unknown }) {
+    super(message, extra?.cause !== undefined ? { cause: extra.cause } : undefined);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
