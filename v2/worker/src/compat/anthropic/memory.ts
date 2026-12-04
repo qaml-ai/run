@@ -204,7 +204,9 @@ export async function createStore(ctx: MemCtx, body: Json): Promise<Json> {
 
 export async function updateStore(ctx: MemCtx, id: string, body: Json): Promise<Json> {
   const name = body.name === undefined || body.name === null ? undefined : storeName(body.name);
-  const description = body.description === undefined || body.description === null ? undefined : storeDescription(body.description);
+  // Left out keeps it; null or "" clears it (to "", as an unset description reads). Anthropic's Terraform provider
+  // clears a removed description with null.
+  const description = body.description === undefined ? undefined : storeDescription(body.description);
   const doc = await loadStoreDoc(ctx, id);
   if (doc.store.archived_at) throw invalid(`Memory store '${id}' is archived and cannot be updated`);
   // Under the store lock: memory writes change the same document (its count).

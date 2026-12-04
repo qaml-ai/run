@@ -228,6 +228,11 @@ describe("Managed Agents compatibility: memory stores", () => {
     assert.equal(updated.description, "Per-user preferences.", "fields left out keep their values");
     assert.deepEqual(updated.metadata, { team: "t1" });
     assert.ok(updated.updated_at >= store.updated_at);
+    // null clears the description, as "" does (Anthropic's Terraform provider sends null when it is removed).
+    const cleared = await client.beta.memoryStores.update(store.id, { description: null });
+    assert.equal(cleared.description, "");
+    assert.equal((await client.beta.memoryStores.retrieve(store.id)).description, "");
+    await client.beta.memoryStores.update(store.id, { description: "Per-user preferences." });
 
     const ids: string[] = [];
     for await (const s of client.beta.memoryStores.list({ limit: 1 })) ids.push(s.id);
