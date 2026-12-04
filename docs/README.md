@@ -59,5 +59,7 @@ Guides marked **Retired v1 API** describe the API retired on 2026-11-21.
    - [Errors](reference/errors.md)
    - [SDKs](reference/sdk.md): TypeScript and Python, the simple and the lower-level API
    - [CLI and MCP server](reference/cli.md): deploy and manage agents from a terminal, or from a coding agent over the hosted MCP server
+4. **[Benchmarks](benchmarks.md)**: time to a working agent sandbox on camelRun, Claude Managed Agents and the
+   OpenAI Agents API, measured weekly with a public, reproducible method
 
 Running or developing the runtime itself? See [Operations](operations/README.md).

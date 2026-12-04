@@ -51,6 +51,10 @@ jobs:
             if [[ "$f" == docs/* ]]; then
               continue
             fi
+            # Raw results of the weekly agent sandbox benchmark (.github/workflows/agent-sandbox-bench.yml).
+            if [[ "$f" == benchmarks/agent-sandbox/results/* ]]; then
+              continue
+            fi
             if [[ "$f" == *.md && "/$f" != */tests/* ]]; then
               continue
             fi

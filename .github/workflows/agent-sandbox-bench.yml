@@ -1,0 +1,91 @@
+# Weekly public benchmark: agent sandbox environment build and boot on production camelRun, Claude Managed Agents and
+# the OpenAI Agents API (benchmarks/agent-sandbox/README.md has the method). Every run uploads its raw JSON as an
+# artifact, then opens a pull request that adds the JSON under benchmarks/agent-sandbox/results/ and regenerates
+# docs/benchmarks.md and its chart. Nothing is pushed to main: a person reviews and merges the PR.
+#
+# Off until it is set up: the run needs the repository secrets BENCH_ANTHROPIC_API_KEY, BENCH_OPENAI_API_KEY and
+# BENCH_CAMELRUN_API_KEY, and fails at the start, naming the missing one, without them.
+name: Agent sandbox benchmark
+on:
+  schedule:
+    - cron: "17 6 * * 1" # Mondays 06:17 UTC
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: Runs of every case on every surface
+        default: "5"
+      cases:
+        description: Cases (comma-separated; empty = all)
+        default: ""
+      max_usd:
+        description: Spend cap in USD for the run (model tokens, estimated)
+        default: "10"
+      open_pr:
+        description: Open a pull request with the results
+        type: boolean
+        default: true
+permissions:
+  contents: read
+concurrency:
+  group: agent-sandbox-bench
+  cancel-in-progress: false
+jobs:
+  bench:
+    timeout-minutes: 180
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # push the results branch (never main)
+      pull-requests: write # open the results pull request
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with: { node-version: 22 }
+      - name: Install the vendor SDKs (pinned by the lockfile)
+        working-directory: benchmarks/agent-sandbox
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Run the benchmark
+        id: bench
+        working-directory: benchmarks/agent-sandbox
+        env:
+          BENCH_ANTHROPIC_API_KEY: ${{ secrets.BENCH_ANTHROPIC_API_KEY }}
+          BENCH_OPENAI_API_KEY: ${{ secrets.BENCH_OPENAI_API_KEY }}
+          BENCH_CAMELRUN_API_KEY: ${{ secrets.BENCH_CAMELRUN_API_KEY }}
+          RUNS: ${{ inputs.runs || '5' }}
+          CASES: ${{ inputs.cases || '' }}
+          MAX_USD: ${{ inputs.max_usd || '10' }}
+        run: |
+          set -euo pipefail
+          out="results/$(date -u +%Y-%m-%dT%H-%M-%S)Z.json"
+          echo "out=$out" >> "$GITHUB_OUTPUT"
+          args=(--runs="$RUNS" --max-usd="$MAX_USD" --max-minutes=150 --out="$out")
+          if [[ -n "$CASES" ]]; then args+=(--cases="$CASES"); fi
+          node bench.mjs "${args[@]}"
+      - name: Upload the raw results
+        if: always() && steps.bench.outputs.out != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: agent-sandbox-bench-${{ github.run_id }}
+          path: benchmarks/agent-sandbox/${{ steps.bench.outputs.out }}
+          if-no-files-found: warn
+          retention-days: 90
+      - name: Regenerate the page
+        run: node benchmarks/agent-sandbox/report.mjs --file=${{ steps.bench.outputs.out }}
+      - name: Open the results pull request
+        if: github.event_name == 'schedule' || inputs.open_pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUT: ${{ steps.bench.outputs.out }}
+        run: |
+          set -euo pipefail
+          branch="bench/agent-sandbox-results-${GITHUB_RUN_ID}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git add "benchmarks/agent-sandbox/$OUT" docs/benchmarks.md docs/benchmarks/agent-sandbox.svg
+          git commit -m "benchmarks: agent sandbox results $(basename "$OUT" .json)"
+          git push origin "$branch"
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh pr create --base main --head "$branch" \
+            --title "benchmarks: agent sandbox results $(basename "$OUT" .json)" \
+            --body "Weekly agent sandbox benchmark from $run_url: the raw results and the regenerated docs/benchmarks.md. Review the numbers and the failed runs before merging. A pull request opened by GITHUB_TOKEN does not start CI on its own: close and reopen it (or push to it) to run the checks." \
+            || echo "::warning::Could not open the pull request (is 'Allow GitHub Actions to create pull requests' off?). The results are on branch $branch and in the run's artifact."

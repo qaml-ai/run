@@ -1,0 +1,15 @@
+{
+  "name": "agent-sandbox-bench",
+  "private": true,
+  "type": "module",
+  "description": "Public benchmark: agent sandbox environment build and boot times on camelRun, Claude Managed Agents and the OpenAI Agents API",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "bench": "node bench.mjs",
+    "report": "node report.mjs"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.17.0",
+    "openai": "7.69.0"
+  }
+}
