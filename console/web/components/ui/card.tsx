@@ -1,6 +1,7 @@
 import * as React from "react"
 
 import { cn } from "@/lib/utils"
+import { styledSlot } from "./styled-slot"
 
 /**
  * A panel: a titled box for charts and summaries (20px padding, 15/22 title, 13px body). Collections use a table
@@ -22,61 +23,19 @@ function Card({
   )
 }
 
-function CardHeader({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="card-header"
-      className={cn(
-        "gap-1 px-5 group-data-[size=sm]/card:px-4 [.border-b]:pb-5 group-data-[size=sm]/card:[.border-b]:pb-4 group/card-header @container/card-header grid auto-rows-min items-start has-data-[slot=card-action]:grid-cols-[1fr_auto] has-data-[slot=card-description]:grid-rows-[auto_auto]",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const CardHeader = styledSlot(
+  "div",
+  "card-header",
+  "gap-1 px-5 group-data-[size=sm]/card:px-4 [.border-b]:pb-5 group-data-[size=sm]/card:[.border-b]:pb-4 group/card-header @container/card-header grid auto-rows-min items-start has-data-[slot=card-action]:grid-cols-[1fr_auto] has-data-[slot=card-description]:grid-rows-[auto_auto]",
+)
 
-function CardTitle({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="card-title"
-      className={cn("text-[15px]/[22px] font-semibold", className)}
-      {...props}
-    />
-  )
-}
+const CardTitle = styledSlot("div", "card-title", "text-[15px]/[22px] font-semibold")
 
-function CardDescription({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="card-description"
-      className={cn("text-muted-foreground text-[13px]/[18px]", className)}
-      {...props}
-    />
-  )
-}
+const CardDescription = styledSlot("div", "card-description", "text-muted-foreground text-[13px]/[18px]")
 
-function CardAction({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="card-action"
-      className={cn(
-        "col-start-2 row-span-2 row-start-1 self-start justify-self-end",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const CardAction = styledSlot("div", "card-action", "col-start-2 row-span-2 row-start-1 self-start justify-self-end")
 
-function CardContent({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="card-content"
-      className={cn("px-5 group-data-[size=sm]/card:px-4", className)}
-      {...props}
-    />
-  )
-}
+const CardContent = styledSlot("div", "card-content", "px-5 group-data-[size=sm]/card:px-4")
 
 export {
   Card,

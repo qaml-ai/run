@@ -1,10 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { ArrowRight, ExternalLink, Loader2 } from "lucide-react";
+import { ArrowRight, ExternalLink } from "lucide-react";
 import { AgentMarkdown } from "@/components/agent-markdown";
-import {
-  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
-  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
+import { AlertDialog, AlertDialogConfirmation } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -13,40 +10,32 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { ErrorAlert } from "@/components/common";
 import { RelativeTime } from "@/components/relative-time";
 import { Status, StatusBadge } from "@/components/status";
+import { useAsyncAction } from "@/hooks/use-async-action";
 import {
   api, isLegacyChannel, useApi, type Channel, type ChannelEvent, type ChannelTestResult, type ChannelUndeliveredPart,
 } from "@/lib/api";
-import { activityRows, rowAgentKey, type ActivityRow } from "@/lib/channel-activity";
+import { activityRows, rowAgentKey, type ActivityOutcome, type ActivityRow } from "@/lib/channel-activity";
 import { revealSoon } from "@/lib/focus";
 import { formatDateTime, formatDuration, formatUsdPrecise } from "@/lib/format";
 import { Link } from "@/lib/router";
-import { runStatus } from "@/lib/status";
+import { runStatus, type StatusTone } from "@/lib/status";
 import { cn } from "@/lib/utils";
-import { channelPath, kindOf, platformOf, thingOf, DoneLine } from "./shared";
-
-// ---- test it
+import { channelPath, kindOf, platformOf, thingOf, DoneLine, BusyButton } from "./shared";
 
 export function TestPanel({ channel, onTested }: { channel: Channel; onTested: () => void }) {
   const [text, setText] = useState("");
   const [result, setResult] = useState<ChannelTestResult>();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
+  const { busy, error, run } = useAsyncAction();
   const id = `test-${channel.id}`;
   const platform = platformOf(channel);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (!text.trim() || busy) return;
-    setBusy(true);
-    setError(undefined);
-    try {
+    await run(async () => {
       setResult(await api<ChannelTestResult>(`${channelPath(channel.id)}/test`, { method: "POST", body: { text } }));
       onTested();
-    } catch (caught) {
-      setError((caught as Error).message);
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   return (
@@ -62,9 +51,7 @@ export function TestPanel({ channel, onTested }: { channel: Channel; onTested: (
         <Label htmlFor={id} className="sr-only">Test message</Label>
         <Textarea id={id} rows={2} placeholder="Write what someone might send…" value={text} onChange={event => setText(event.target.value)} />
         <div>
-          <Button type="submit" variant="outline" disabled={!text.trim()} aria-busy={busy || undefined}>
-            {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}Send test
-          </Button>
+          <BusyButton busy={busy} type="submit" variant="outline" disabled={!text.trim()} aria-busy={busy || undefined}>Send test</BusyButton>
         </div>
       </form>
       {result && (
@@ -96,8 +83,6 @@ export function TestPanel({ channel, onTested }: { channel: Channel; onTested: (
     </section>
   );
 }
-
-// ---- what happened: one row per message
 
 export type EventsResponse = { events: ChannelEvent[]; undelivered: ChannelUndeliveredPart[] };
 
@@ -173,25 +158,22 @@ function undeliveredWords(channel: Channel, row: Extract<ActivityRow, { kind: "m
 /** A run's error code in words: "model_error" → "a model error". */
 const codeWords = (code: string) => (code === "model_error" ? "a model error" : code.replace(/[_-]+/g, " "));
 
-/** A message's outcome as one word: a badge when it needs you, muted words otherwise. */
-function OutcomeWord({ row }: { row: Extract<ActivityRow, { kind: "message" }> }) {
-  switch (row.outcome) {
-    case "delivered": return <Word>Delivered</Word>;
-    case "not_delivered": return <StatusBadge tone="destructive">Not delivered</StatusBadge>;
-    case "running": return <StatusBadge tone="live">Running</StatusBadge>;
-    case "needs_input": return <StatusBadge tone="attention">Needs input</StatusBadge>;
-    case "replying": return <Word>Replying</Word>;
-    case "no_reply": return <Word>No reply</Word>;
-    case "run_failed": return <StatusBadge tone="destructive">Failed</StatusBadge>;
-    case "answered": return <Word>Answered</Word>;
-    case "started": return <Word>Started</Word>;
-    case "not_allowed": return <Word>Not allowed</Word>;
-    case "over_limit": return <Word>Over a limit</Word>;
-    case "context": return <Word>Read as context</Word>;
-    case "refused": return <Word>Refused</Word>;
-    default: return <Word>Waiting</Word>;
-  }
-}
+const OUTCOME: Record<ActivityOutcome, [label: string, tone?: StatusTone]> = {
+  received: ["Waiting"],
+  started: ["Started"],
+  running: ["Running", "live"],
+  needs_input: ["Needs input", "attention"],
+  replying: ["Replying"],
+  delivered: ["Delivered"],
+  not_delivered: ["Not delivered", "destructive"],
+  no_reply: ["No reply"],
+  run_failed: ["Failed", "destructive"],
+  answered: ["Answered"],
+  not_allowed: ["Not allowed"],
+  over_limit: ["Over a limit"],
+  context: ["Read as context"],
+  refused: ["Refused"],
+};
 
 function Word({ children }: { children: string }) {
   return <span className="text-muted-foreground text-[13px]/5 whitespace-nowrap">{children}</span>;
@@ -265,7 +247,7 @@ export function ActivityList({ channel, refresh, showUndelivered, onChanged }: {
   const [allowing, setAllowing] = useState<{ sender: string; at: number }>();
   const [allowed, setAllowed] = useState<string[]>([]);
   const [allowedNote, setAllowedNote] = useState<string>();
-  const [error, setError] = useState<string>();
+  const { error, run } = useAsyncAction();
   const first = useRef(true);
   const listRef = useRef<HTMLUListElement>(null);
 
@@ -329,11 +311,10 @@ export function ActivityList({ channel, refresh, showUndelivered, onChanged }: {
 
   const listed = new Set([...(channel.access?.allow ?? []), ...allowed].map(entry => entry.toLowerCase()));
 
-  async function allow(sender: string) {
-    setError(undefined);
-    // The list as this sheet last read it, plus everyone allowed here since (a read may not have landed yet).
-    const modeChanges = channel.access?.mode !== "allowlist" && allowed.length === 0;
-    try {
+  function allow(sender: string) {
+    return run(async () => {
+      // A reload may still be in flight, so merge the last read with senders already allowed here.
+      const modeChanges = channel.access?.mode !== "allowlist" && allowed.length === 0;
       const current = channel.access?.allow ?? [];
       await api(channelPath(channel.id), {
         method: "PATCH",
@@ -345,9 +326,7 @@ export function ActivityList({ channel, refresh, showUndelivered, onChanged }: {
         : "Allowed. They're on the allowlist now.");
       revealSoon(() => document.getElementById(`allowed-${channel.id}`), "nearest", element => element.focus({ preventScroll: true }));
       onChanged();
-    } catch (caught) {
-      setError((caught as Error).message);
-    }
+    });
   }
 
   function runLink(row: ActivityRow) {
@@ -392,7 +371,8 @@ export function ActivityList({ channel, refresh, showUndelivered, onChanged }: {
       case "message": {
         const sender = allowableSender(channel, row);
         if (sender && listed.has(sender.toLowerCase())) return { word: <Word>Allowed</Word>, reason: "They're on the allowlist now." };
-        return { word: <OutcomeWord row={row} />, reason: outcomeReason(channel, row) };
+        const [label, tone] = OUTCOME[row.outcome];
+        return { word: tone ? <StatusBadge tone={tone}>{label}</StatusBadge> : <Word>{label}</Word>, reason: outcomeReason(channel, row) };
       }
       case "test": return { word: <Status status={runStatus(row.status as ChannelTestResult["status"])} /> };
       case "pairing":
@@ -468,10 +448,11 @@ export function ActivityList({ channel, refresh, showUndelivered, onChanged }: {
         <div><Button size="sm" variant="outline" onClick={() => setShown(count => count + 20)}>Show more</Button></div>
       )}
       <AlertDialog open={!!allowing} onOpenChange={open => { if (!open) setAllowing(undefined); }}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Allow this person?</AlertDialogTitle>
-            <AlertDialogDescription render={<div className="grid gap-2" />}>
+        <AlertDialogConfirmation
+          title="Allow this person?"
+          descriptionRender={<div className="grid gap-2" />}
+          description={
+            <>
               <p>
                 Telegram user <span className="text-foreground font-mono">{allowing?.sender}</span> wrote at {allowing ? formatDateTime(allowing.at) : ""}.
                 The bot answers them from their next message, on your credit.
@@ -481,13 +462,11 @@ export function ActivityList({ channel, refresh, showUndelivered, onChanged }: {
                 <a href="https://t.me/userinfobot" target="_blank" rel="noreferrer" className="text-foreground inline-flex items-center gap-0.5 underline underline-offset-4">@userinfobot<ExternalLink className="size-3" aria-hidden="true" /></a> on Telegram shows it.
               </p>
               {channel.access?.mode !== "allowlist" && <p>Who can use it changes from Only me to Allowlist: you, and the people on the list.</p>}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={() => { if (allowing) void allow(allowing.sender); }}>Allow</AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
+            </>
+          }
+          confirm="Allow"
+          onConfirm={() => { if (allowing) void allow(allowing.sender); }}
+        />
       </AlertDialog>
     </>
   );

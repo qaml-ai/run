@@ -13,10 +13,12 @@ import { InfoTip } from "@/components/info-tip";
 import { Money } from "@/components/money";
 import { SettingsRow, SettingsRows, SettingsSection } from "@/components/settings-section";
 import { StatusBadge } from "@/components/status";
+import { useAsyncAction } from "@/hooks/use-async-action";
 import { api, type Billing } from "@/lib/api";
 import { capReached, nextMonthStart, wholeDollars } from "@/lib/billing";
 import { revealFirstInvalid } from "@/lib/focus";
 import { formatDay, formatUsd } from "@/lib/format";
+import { errorMessage } from "@/lib/utils";
 
 const SUPPORT = "support@camelai.com";
 const SELF_SERVE_MAX = 10_000;
@@ -32,7 +34,6 @@ function spanWords(days: number) {
   return hours < 1 ? "less than an hour" : `about ${plural(hours, "hour")}`;
 }
 
-const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /** A block that animates in and out (150ms height and opacity), keeping its last words while it closes. */
 function Reveal({ show, children }: { show: boolean; children: ReactNode }) {
@@ -170,8 +171,7 @@ function CapDialog({ billing, spend, onClose, reload }: {
   const current = billing.monthlyCapUsd;
   const [value, setValue] = useState(current > 0 ? String(current) : "");
   const [checked, setChecked] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
+  const { busy, error, run } = useAsyncAction({ formatError: errorMessage, holdOnSuccess: true });
   const [edited, setEdited] = useState(false);
   // The page may have been open a while: read this month's spend again so the block below is current.
   useEffect(() => { void reload(); }, [reload]);
@@ -259,16 +259,11 @@ function CapDialog({ billing, spend, onClose, reload }: {
       revealFirstInvalid(event.currentTarget);
       return;
     }
-    setBusy(true);
-    setError(undefined);
-    try {
+    await run(async () => {
       await api("/v2/billing", { method: "PATCH", body: { monthlyCapUsd: next, confirm: kind === "raise" || stops } });
       await reload();
       onClose();
-    } catch (caught) {
-      setError(messageOf(caught));
-      setBusy(false);
-    }
+    });
   }
 
   // With no cap yet, any cap is set, not lowered.

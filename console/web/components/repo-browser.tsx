@@ -1,15 +1,12 @@
 import { Fragment, useCallback, useEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { Download, Eye, File, FileText, Folder, FolderOpen, Image, Loader2, Trash2, Upload } from "lucide-react";
 import { AgentMarkdown } from "@/components/agent-markdown";
-import {
-  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
-  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
+import { AlertDialog, AlertDialogConfirmation } from "@/components/ui/alert-dialog";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Skeleton } from "@/components/ui/skeleton";
-import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
+import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeaderWithActions, TableMeta, TableName, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { CodeBlock, EmptyState, ErrorAlert, TabIntro } from "@/components/common";
 import { RowMenu } from "@/components/row-menu";
@@ -408,13 +405,10 @@ function BrowserAtRef({
       ) : (
         <TableFrame className={cn("transition-colors", dragging && "border-foreground")}>
           <Table>
-            <TableHeader className="max-sm:hidden">
-              <TableRow className="hover:bg-transparent">
-                <TableHead>Name</TableHead>
-                <TableHead numeric>Size</TableHead>
-                <TableHead className="w-12"><span className="sr-only">Actions</span></TableHead>
-              </TableRow>
-            </TableHeader>
+            <TableHeaderWithActions>
+              <TableHead>Name</TableHead>
+              <TableHead numeric>Size</TableHead>
+            </TableHeaderWithActions>
             <TableBody>
               {sortedFolders.map(({ path }) => (
                 <TableRow key={path} className="cursor-pointer" onClick={() => openFolder(path)}>
@@ -489,18 +483,13 @@ function BrowserAtRef({
         />
       )}
       <AlertDialog open={!!deleting} onOpenChange={open => { if (!open) setDeleting(undefined); }}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Delete {deleting ? nameOf(deleting.path) : "this file"}?</AlertDialogTitle>
-            <AlertDialogDescription>
-              Agents won't see it any more. Earlier versions keep it, so you can bring it back from the repository's history.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={() => { if (deleting) void remove(deleting.path); }}>Delete file</AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
+        <AlertDialogConfirmation
+          title={<>Delete {deleting ? nameOf(deleting.path) : "this file"}?</>}
+          description="Agents won't see it any more. Earlier versions keep it, so you can bring it back from the repository's history."
+          confirm="Delete file"
+          variant="destructive"
+          onConfirm={() => { if (deleting) void remove(deleting.path); }}
+        />
       </AlertDialog>
     </div>
   );

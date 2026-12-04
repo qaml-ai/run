@@ -3,8 +3,8 @@ import { Effect, Option } from "effect";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { useCallback, useEffect, useMemo } from "react";
 import { api } from "@/lib/api";
-import { consoleRuntime, request } from "@/lib/effect-runtime";
-import { opsUrl } from "@/lib/ops";
+import { consoleRuntime } from "@/lib/effect-runtime";
+import { opsRequest } from "@/lib/ops";
 
 function useQueryAtom<T>(load: (signal: AbortSignal) => Promise<T>, { refresh, enabled = true }: { refresh?: number; enabled?: boolean }) {
   const query = useMemo(() => consoleRuntime.fn<void>()(() => Effect.tryPromise({ try: load, catch: error => error })), [load, refresh]);
@@ -26,6 +26,6 @@ export function useConsoleRead<T>(path: string | undefined) {
 
 export function useOpsQuery<T>(path: string, refresh: number, body?: object) {
   const load = useCallback((signal: AbortSignal) =>
-    request<T>(opsUrl(path), { body, cache: "no-store", response: "json", signal }).then(({ value }) => value), [path, body]);
+    opsRequest<T>(path, { body, signal }).then(({ value }) => value), [path, body]);
   return useQueryAtom(load, { refresh });
 }

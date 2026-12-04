@@ -1,5 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { Loader2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ComponentProps, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
@@ -13,6 +12,7 @@ import { DefinitionCombobox, type DefinitionOption } from "@/components/definiti
 import { InfoTip } from "@/components/info-tip";
 import { SecretReveal } from "@/components/secret-reveal";
 import { isDismissal, SheetEditsProvider, useSheetGuard } from "@/components/sheet-guard";
+import { useAsyncAction } from "@/hooks/use-async-action";
 import {
   api, CHANNEL_ACCESS, CHANNEL_SCOPES, isLegacyChannel, type AgentSummary, type Channel, type ChannelScope,
   type Definition,
@@ -26,11 +26,12 @@ import {
   randomSecret, splitEntries, takenName, examplePlaceholder, ownerDomain, type AccessState, accessBody,
   accessProblem, limitFields, DEFAULT_LIMITS, type LimitInputs, limitInputs, badLimit, changedLimits, numericLimits,
   LIMITS, botFather, errorId, invalidProps, Field, sheetTitle, isPhone, credentialProblem, credentialRefusal,
-  type CredentialRefusal, SecretInput,
+  type CredentialRefusal, BusyButton,
 } from "./shared";
-import { LimitsFieldset, AccessField, ScopeField } from "./fields";
+import { LimitsFieldset, AccessField, ScopeField, SecretField } from "./fields";
 import { type HeldCode, heldCode } from "./pairing";
 import { ChannelView } from "./sheet";
+import { useCredentialInput } from "./use-channel-credentials";
 
 /** Limits typed differently from the ones the form started with. */
 const limitsEdited = (limits: LimitInputs, from: LimitInputs) =>
@@ -45,6 +46,13 @@ function checkName(name: string, channels?: Channel[], except?: string) {
   return { error: taken ? `A channel named ${taken.name} already exists.` : undefined, clash: !!taken };
 }
 
+function ChannelInput({ onChange, value, ...props }: Omit<ComponentProps<typeof Input>, "onChange" | "value"> & {
+  value: string;
+  onChange: (value: string) => void;
+}) {
+  return <Input autoComplete="off" spellCheck={false} {...props} value={value} onChange={event => onChange(event.target.value)} />;
+}
+
 function NameField({ id, name, onChange, check, checked, placeholder, className }: {
   id: string; name: string; onChange: (name: string) => void;
   check: ReturnType<typeof checkName>; checked: boolean; placeholder?: string; className?: string;
@@ -52,8 +60,8 @@ function NameField({ id, name, onChange, check, checked, placeholder, className 
   const error = checked || check.clash ? check.error : undefined;
   return (
     <Field id={id} label="Name" error={error} help="Only you see it, to tell channels apart.">
-      <Input id={id} autoComplete="off" spellCheck={false} placeholder={placeholder} className={className}
-        value={name} {...invalidProps(error, id)} onChange={event => onChange(event.target.value)} />
+      <ChannelInput id={id} placeholder={placeholder} className={className}
+        value={name} {...invalidProps(error, id)} onChange={onChange} />
     </Field>
   );
 }
@@ -64,16 +72,16 @@ function FormFooter({ busy, disabled, cancel, submitLabel }: {
   return (
     <SheetFooter>
       <Button type="button" variant="outline" onClick={cancel}>Cancel</Button>
-      <Button type="submit" disabled={busy || disabled}>
-        {busy && <Loader2 className="animate-spin" data-icon="inline-start" />}{submitLabel}
-      </Button>
+      <BusyButton busy={busy} type="submit" disabled={busy || disabled}>{submitLabel}</BusyButton>
     </SheetFooter>
   );
 }
 
-// ---- what answers: a definition, an agent's setup to copy, or no definition
-
 const NO_DEFINITION: DefinitionOption = { value: NONE, label: "No definition", meta: "default model, no instructions" };
+
+const definitionOption = (slug: string): DefinitionOption => ({
+  value: slug, label: slug, mono: true, group: "Definitions",
+});
 
 /** What a copied setup is called: `<agent>-<kind>`, or the agent's own name when it already says the kind ("help-slack"). */
 const copyBase = (agent: string, kind: string) => (agent.split(/[-_.]/).includes(kind) ? agent : `${agent}-${kind}`);
@@ -104,8 +112,6 @@ function DefinitionSummary({ definition, note }: { definition?: Definition; note
   );
 }
 
-// ---- edit a channel
-
 export function EditChannelSheet({ channel, channels, definitions, onClose, onSaved }: {
   channel: Channel;
   channels?: Channel[];
@@ -124,14 +130,12 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
     mode: initialMode, allow: (channel.access?.allow ?? []).join(", "), confirmed: initialMode === "anyone",
   });
   const [limits, setLimits] = useState<LimitInputs>(() => limitInputs(channel.limits));
-  const [botToken, setBotToken] = useState("");
-  const [signingSecret, setSigningSecret] = useState("");
+  const [refused, setRefused] = useState<CredentialRefusal>();
+  const [botToken, changeToken] = useCredentialInput(refused?.field === "botToken", () => setRefused(undefined));
+  const [signingSecret, changeSecret] = useCredentialInput(refused?.field === "signingSecret", () => setRefused(undefined));
   const [advanced, setAdvanced] = useState(false);
   const [checked, setChecked] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
-  // What the platform (or the API's own check) said about a new token or secret: beside its field, not in the alert.
-  const [refused, setRefused] = useState<CredentialRefusal>();
+  const { busy, error, setError, run } = useAsyncAction();
   const titleRef = useRef<HTMLHeadingElement>(null);
 
   const hasAccess = !legacy && kind !== "http";
@@ -154,14 +158,9 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
   const secretError = refused?.field === "signingSecret" ? refused.message : checked ? (credentialError ?? secretProblem) : undefined;
   const tokenInvalid = refused?.field === "botToken" || (checked && (!!tokenProblem || (!!credentialError && !botToken.trim())));
   const secretInvalid = refused?.field === "signingSecret" || (checked && (!!secretProblem || (!!credentialError && !signingSecret.trim())));
-  const choices = [...(definitions ?? [])];
-  if (channel.definition && !choices.some(def => def.slug === channel.definition)) {
-    choices.unshift({ slug: channel.definition } as Definition);
-  }
-  const answerOptions: DefinitionOption[] = [
-    NO_DEFINITION,
-    ...choices.map(def => ({ value: def.slug, label: def.slug, mono: true, group: "Definitions" })),
-  ];
+  const slugs = (definitions ?? []).map(def => def.slug);
+  if (channel.definition && !slugs.includes(channel.definition)) slugs.unshift(channel.definition);
+  const answerOptions = [NO_DEFINITION, ...slugs.map(definitionOption)];
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -196,12 +195,9 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
       onClose();
       return;
     }
-    setBusy(true);
-    setError(undefined);
-    try {
+    await run(async () => {
       onSaved(await api<Channel>(channelPath(channel.id), { method: "PATCH", body }));
-    } catch (caught) {
-      const message = (caught as Error).message;
+    }, message => {
       // A refused token or secret: said beside its field, which Advanced opens to and focuses.
       const refusal = body.credentials ? credentialRefusal(kind, message) : undefined;
       revealRefusal(form, () => {
@@ -212,9 +208,7 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
           setError(refusal?.message ?? message);
         }
       });
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   const contents = [
@@ -275,38 +269,17 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
                 {!legacy && <ScopeField kind={kind} value={scope} onChange={setScope} id="edit-channel-scope" />}
                 {!legacy && <LimitsFieldset kind={kind} value={limits} onChange={setLimits} checked={checked} idPrefix="edit-channel" />}
                 {secrets && (
-                  <Field
-                    id="edit-channel-token"
-                    label="New bot token"
-                    optional
-                    error={tokenError}
+                  <SecretField id="edit-channel-token" kind={kind} field="botToken" optional value={botToken}
+                    error={tokenError} invalid={tokenInvalid} describedBy={tokenError ? "edit-channel-token" : "edit-channel-secret"}
                     help={masked.botToken ? <>Replaces <code className="font-mono">{masked.botToken}</code>. Saving checks it with {kind === "slack" ? "Slack" : "Telegram"} and turns the channel on.</> : undefined}
-                  >
-                    <SecretInput
-                      id="edit-channel-token"
-                      placeholder={kind === "slack" ? "xoxb-…" : "123456789:AA…"}
-                      value={botToken}
-                      {...invalidProps(tokenInvalid, tokenError ? "edit-channel-token" : "edit-channel-secret")}
-                      onChange={event => {
-                        setBotToken(event.target.value);
-                        if (refused?.field === "botToken") setRefused(undefined);
-                      }}
-                    />
-                  </Field>
+                    onChange={changeToken}
+                  />
                 )}
                 {secrets && kind === "slack" && (
-                  <Field id="edit-channel-secret" label="New signing secret" optional error={secretError} help="Send both together.">
-                    <SecretInput
-                      id="edit-channel-secret"
-                      label="signing secret"
-                      value={signingSecret}
-                      {...invalidProps(secretInvalid, "edit-channel-secret")}
-                      onChange={event => {
-                        setSigningSecret(event.target.value);
-                        if (refused?.field === "signingSecret") setRefused(undefined);
-                      }}
-                    />
-                  </Field>
+                  <SecretField id="edit-channel-secret" kind={kind} field="signingSecret" optional value={signingSecret}
+                    error={secretError} invalid={secretInvalid} help="Send both together."
+                    onChange={changeSecret}
+                  />
                 )}
               </Advanced>
             )}
@@ -317,8 +290,6 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
     </Sheet>
   );
 }
-
-// ---- add a channel
 
 /** What Add channel can start with: a kind (the empty state's buttons), or a replacement for an older Slack channel. */
 export interface Starting {
@@ -352,7 +323,8 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
   const [access, setAccess] = useState<AccessState>({ mode: initialKind === "email" ? "allowlist" : "owner", allow: "", confirmed: false });
   const [scope, setScope] = useState<ChannelScope>("thread");
   const [limits, setLimits] = useState<LimitInputs>(() => limitInputs(initialKind ? DEFAULT_LIMITS[initialKind] : undefined));
-  const [botToken, setBotToken] = useState("");
+  const [refused, setRefused] = useState<CredentialRefusal>();
+  const [botToken, changeToken] = useCredentialInput(!!refused, () => setRefused(undefined));
   const [address, setAddress] = useState("");
   const [fromName, setFromName] = useState("");
   const [replyUrl, setReplyUrl] = useState("");
@@ -361,16 +333,12 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
   const [secret, setSecret] = useState(startSecret);
   const [advanced, setAdvanced] = useState(false);
   const [checked, setChecked] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
-  // Telegram refused the bot token (or the API's own check did): said beside the field.
-  const [refused, setRefused] = useState<CredentialRefusal>();
+  const { busy, error, setError, run } = useAsyncAction();
   // An email address another channel has (the API's 409): said beside Address until it's changed.
   const [addressTaken, setAddressTaken] = useState<string>();
   const [created, setCreated] = useState<Channel>();
-  // The secret made with an HTTP channel: its own step, until Continue.
-  const [secretStep, setSecretStep] = useState<string>();
-  const [sentSecret, setSentSecret] = useState(false);
+  // The secret is shown once. null records that Continue has dismissed it.
+  const [secretStep, setSecretStep] = useState<string | null>();
   // Set when the channel answers with an agent's setup: the definition made from it, and what couldn't be copied.
   const [copied, setCopied] = useState<{ slug: string; skipped: string[] }>();
   const startable = ownAgents(agents);
@@ -387,17 +355,14 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
     ...(definitions ?? []).map(def => {
       const users = runsOn.get(def.slug);
       return {
-        value: def.slug,
-        label: def.slug,
-        mono: true,
-        group: "Definitions",
+        ...definitionOption(def.slug),
         meta: users && `${users[0]}${users.length > 1 ? ` and ${users.length - 1} more` : ""} ${users.length > 1 ? "run" : "runs"} on it`,
         keywords: users?.join(" "),
       };
     }),
     // One chosen before the list knows it (a replacement's, or the copy just saved).
     ...(definition && definition !== NONE && !definition.startsWith(AGENT) && !definitions?.some(def => def.slug === definition)
-      ? [{ value: definition, label: definition, mono: true, group: "Definitions" }]
+      ? [definitionOption(definition)]
       : []),
     ...startable.map(agent => ({
       value: `${AGENT}${agent.id}`,
@@ -427,6 +392,9 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
   }, [channels]);
 
   const nameCheck = checkName(name, channels);
+  const addressError = addressTaken !== undefined && addressTaken === address.trim()
+    ? "Another channel already has that address. Try another, or leave it empty and we pick one."
+    : undefined;
   const answerError = !definition ? "Pick what answers its messages: a definition, an agent's setup, or no definition." : undefined;
   const tokenProblem = kind === "telegram" ? credentialProblem(kind, "botToken", botToken, "Paste the bot token from @BotFather.") : undefined;
   const tokenError = (checked ? tokenProblem : undefined) ?? (refused?.field === "botToken" ? refused.message : undefined);
@@ -473,9 +441,7 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
       revealFirstInvalid(form);
       return;
     }
-    setBusy(true);
-    setError(undefined);
-    try {
+    await run(async () => {
       // Answering with an agent's setup: save it as a definition of its own, then use that.
       let slug = definition !== NONE && !pickedAgent ? definition : undefined;
       if (pickedAgent) {
@@ -512,11 +478,7 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
       });
       const code = heldCode(channel);
       if (code) onPairing(channel.id, code);
-      // Our secret is shown once, in a step of its own.
-      if (sent) {
-        setSecretStep(sent);
-        setSentSecret(true);
-      }
+      if (sent) setSecretStep(sent);
       setCreated(channel);
       // The form becomes the channel's view (or the secret step): focus goes to its first thing, not to the page.
       revealSoon(
@@ -525,8 +487,7 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
         element => element.focus({ preventScroll: true }),
       );
       onCreated(channel);
-    } catch (caught) {
-      const message = (caught as Error).message;
+    }, message => {
       const refusal = kind === "telegram" ? credentialRefusal(kind, message) : undefined;
       // Addresses are one registry across every account: a taken one is said beside the field.
       revealRefusal(form, () => {
@@ -534,9 +495,7 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
         else if (refusal?.field) setRefused(refusal);
         else setError(refusal?.message ?? message);
       });
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   // Only Continue leaves the secret: Escape, a click outside and the close button don't.
@@ -555,7 +514,7 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
       </SheetBody>
       <SheetFooter>
         <Button variant="outline" onClick={() => {
-          setSecretStep(undefined);
+          setSecretStep(null);
           revealSoon(() => sheetTitle(), "start", element => element.focus({ preventScroll: true }));
         }}>
           Continue
@@ -683,44 +642,20 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
             <NameField id="channel-name" name={name} onChange={setName} check={nameCheck} checked={checked}
               placeholder={examplePlaceholder(kind, channels)} className="scroll-mt-4" />
             {kind === "telegram" && (
-              <Field
-                id="channel-bot-token"
-                label="Bot token"
-                error={tokenError}
+              <SecretField id="channel-bot-token" kind={kind} field="botToken" value={botToken} error={tokenError}
                 help={<>Message {botFather} on Telegram, send <code className="text-foreground font-mono">/newbot</code>, and paste the token it gives you.</>}
-              >
-                <SecretInput
-                  id="channel-bot-token"
-                  placeholder="123456789:AA…"
-                  value={botToken}
-                  {...invalidProps(tokenError, "channel-bot-token")}
-                  onChange={event => {
-                    setBotToken(event.target.value);
-                    if (refused) setRefused(undefined);
-                  }}
-                />
-              </Field>
+                onChange={changeToken}
+              />
             )}
             {kind === "email" && (
               <div className="grid gap-5">
-                <Field
-                  id="channel-address"
-                  label="Address"
-                  optional
-                  error={addressTaken !== undefined && addressTaken === address.trim() ? "Another channel already has that address. Try another, or leave it empty and we pick one." : undefined}
+                <Field id="channel-address" label="Address" optional error={addressError}
                   help="Leave it empty and we pick one. It's yours alone: no other channel, on any account, can use it."
                 >
                   <div className="flex min-w-0 items-stretch">
-                    <Input
-                      id="channel-address"
-                      autoComplete="off"
-                      spellCheck={false}
-                      placeholder="support"
+                    <ChannelInput id="channel-address" placeholder="support" value={address}
                       className={cn("min-w-0 font-mono", mailDomain && "border-r-0")}
-                      value={address}
-                      {...invalidProps(addressTaken !== undefined && addressTaken === address.trim(), "channel-address")}
-                      onChange={event => setAddress(event.target.value)}
-                    />
+                      {...invalidProps(addressError, "channel-address")} onChange={setAddress} />
                     {mailDomain && (
                       <span className="bg-muted text-muted-foreground flex shrink-0 items-center border px-2 font-mono text-xs">@{mailDomain}</span>
                     )}
@@ -757,17 +692,8 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
                     error={checked ? replyError : undefined}
                     help="We also POST each reply here as JSON, signed. Without one, read the reply from the response."
                   >
-                    <Input
-                      id="channel-reply"
-                      type="url"
-                      autoComplete="off"
-                      spellCheck={false}
-                      className="font-mono"
-                      placeholder="https://example.com/replies"
-                      value={replyUrl}
-                      {...invalidProps(checked && replyError, "channel-reply")}
-                      onChange={event => setReplyUrl(event.target.value)}
-                    />
+                    <ChannelInput id="channel-reply" type="url" className="font-mono" placeholder="https://example.com/replies"
+                      value={replyUrl} {...invalidProps(checked && replyError, "channel-reply")} onChange={setReplyUrl} />
                   </Field>
                   <Field
                     id="channel-secret"
@@ -777,15 +703,7 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
                     help="Lets your server sign requests instead of sending your API key. Requests with neither are refused. You'll see it once more after you add the channel."
                   >
                     <div className="flex gap-2">
-                      <Input
-                        id="channel-secret"
-                        autoComplete="off"
-                        spellCheck={false}
-                        className="font-mono"
-                        placeholder="No secret"
-                        value={secret}
-                        onChange={event => setSecret(event.target.value)}
-                      />
+                      <ChannelInput id="channel-secret" className="font-mono" placeholder="No secret" value={secret} onChange={setSecret} />
                       <Button type="button" variant="outline" onClick={() => setSecret(randomSecret())}>Generate</Button>
                     </div>
                   </Field>
@@ -804,7 +722,7 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
       listed={created}
       pairing={pairings[created.id]}
       onPairing={pairing => onPairing(created.id, pairing)}
-      created={{ copied, replaces: starting.replaces, secret: http ? sentSecret : undefined }}
+      created={{ copied, replaces: starting.replaces, secret: http ? secretStep !== undefined : undefined }}
       {...handlers}
       // Done, Edit and New Slack channel leave the view: keys pasted in it ask first.
       onClose={() => guard.confirm(onClose)}

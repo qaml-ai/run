@@ -156,10 +156,34 @@ function AlertDialogCancel({ variant = "outline", ...props }: AlertDialogButtonP
   return <AlertDialogButton {...props} closeSlot="alert-dialog-cancel" variant={variant} />
 }
 
+function AlertDialogConfirmation({ title, description, descriptionRender, confirm, cancel = "Cancel", variant, onConfirm }: {
+  title: React.ReactNode
+  description: React.ReactNode
+  descriptionRender?: React.ComponentProps<typeof AlertDialogDescription>["render"]
+  confirm: React.ReactNode
+  cancel?: React.ReactNode
+  variant?: AlertDialogButtonProps["variant"]
+  onConfirm?: AlertDialogButtonProps["onClick"]
+}) {
+  return (
+    <AlertDialogContent>
+      <AlertDialogHeader>
+        <AlertDialogTitle>{title}</AlertDialogTitle>
+        <AlertDialogDescription render={descriptionRender}>{description}</AlertDialogDescription>
+      </AlertDialogHeader>
+      <AlertDialogFooter>
+        <AlertDialogCancel>{cancel}</AlertDialogCancel>
+        <AlertDialogAction variant={variant} onClick={onConfirm}>{confirm}</AlertDialogAction>
+      </AlertDialogFooter>
+    </AlertDialogContent>
+  )
+}
+
 export {
   AlertDialog,
   AlertDialogAction,
   AlertDialogCancel,
+  AlertDialogConfirmation,
   AlertDialogContent,
   AlertDialogDescription,
   AlertDialogFooter,

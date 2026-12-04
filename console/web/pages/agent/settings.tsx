@@ -1,5 +1,6 @@
 import { useEffect, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { Check, ChevronRight, Loader2 } from "lucide-react";
+import { DollarInput } from "@/components/agent-setup-fields";
 import { CopyButton } from "@/components/common";
 import { InfoTip } from "@/components/info-tip";
 import { ModelCombobox } from "@/components/model-combobox";
@@ -7,7 +8,6 @@ import { ToolPicker } from "@/components/tool-picker";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { Input } from "@/components/ui/input";
 import { EmptyCell, RefLink } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { ApiError, useApi, type AgentDetail, type BuiltinSuite, type Model } from "@/lib/api";
@@ -276,18 +276,9 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
                       you start one.
                     </InfoTip>
                   </div>
-                  <div className="relative w-36">
-                    <span aria-hidden="true" className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 font-mono text-[13px]">$</span>
-                    <Input
-                      id="settings-spend"
-                      inputMode="decimal"
-                      autoComplete="off"
-                      className="pl-6 font-mono tabular-nums"
-                      value={spendLimit}
-                      aria-invalid={problems.spendLimit ? true : undefined}
-                      onChange={event => set({ spendLimit: event.target.value })}
-                    />
-                  </div>
+                  <DollarInput id="settings-spend" wrapperClassName="w-36" className="tabular-nums" autoComplete="off"
+                    value={spendLimit} aria-invalid={problems.spendLimit ? true : undefined}
+                    onChange={event => set({ spendLimit: event.target.value })} />
                   {problems.spendLimit && <p role="alert" className="text-destructive text-xs/4">{problems.spendLimit}</p>}
                   {!problems.spendLimit && !builtins.includes("delegate") && (
                     <p className="text-muted-foreground text-xs/4">
@@ -379,12 +370,10 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
             <CardTitle>Danger zone</CardTitle>
           </CardHeader>
           <CardContent className="grid gap-0 divide-y p-0">
-            <DangerRow title="Clear conversation" description="Deletes every message, so the next run starts fresh. Files, settings and schedules stay.">
-              <Button variant="outline" onClick={onClear}>Clear conversation</Button>
-            </DangerRow>
-            <DangerRow title="Delete agent" description="Deletes the agent with its conversation, runs and schedules. Its repository stays.">
-              <Button variant="destructive" onClick={onDelete}>Delete agent</Button>
-            </DangerRow>
+            <DangerRow title="Clear conversation" description="Deletes every message, so the next run starts fresh. Files, settings and schedules stay."
+              variant="outline" onClick={onClear} />
+            <DangerRow title="Delete agent" description="Deletes the agent with its conversation, runs and schedules. Its repository stays."
+              variant="destructive" onClick={onDelete} />
           </CardContent>
         </Card>
 
@@ -392,11 +381,10 @@ export function AgentSettings({ agent, draft, onDraftChange, onSaved, onClear, o
   );
 }
 
-function Section({ title, description, htmlFor, info, children }: {
+function Section({ title, description, htmlFor, children }: {
   title: string;
   description: string;
   htmlFor?: string;
-  info?: ReactNode;
   children: ReactNode;
 }) {
   return (
@@ -404,7 +392,6 @@ function Section({ title, description, htmlFor, info, children }: {
       <CardHeader>
         <div className="flex items-center gap-1">
           <CardTitle>{htmlFor ? <label htmlFor={htmlFor}>{title}</label> : title}</CardTitle>
-          {info && <InfoTip label={`About ${title.toLowerCase()}`}>{info}</InfoTip>}
         </div>
         <CardDescription>{description}</CardDescription>
       </CardHeader>
@@ -413,14 +400,16 @@ function Section({ title, description, htmlFor, info, children }: {
   );
 }
 
-function DangerRow({ title, description, children }: { title: string; description: string; children: ReactNode }) {
+function DangerRow({ title, description, variant, onClick }: {
+  title: string; description: string; variant: "outline" | "destructive"; onClick: () => void;
+}) {
   return (
     <div className="flex flex-col gap-3 px-5 py-4 first:pt-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between">
       <div className="min-w-0">
         <p className="text-[13px]/5 font-medium">{title}</p>
         <p className="text-muted-foreground text-[13px]/5">{description}</p>
       </div>
-      <div className="shrink-0">{children}</div>
+      <div className="shrink-0"><Button variant={variant} onClick={onClick}>{title}</Button></div>
     </div>
   );
 }

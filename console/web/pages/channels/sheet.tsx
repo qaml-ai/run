@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { AlertTriangle, Loader2, Pencil, Plus, Power } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Pencil, Plus, Power } from "lucide-react";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { DetailRow } from "@/components/ui/detail-row";
 import { SheetBody, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { RefLink } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -11,6 +12,7 @@ import { InfoTip } from "@/components/info-tip";
 import { RelativeTime } from "@/components/relative-time";
 import { RowMenu } from "@/components/row-menu";
 import { Status } from "@/components/status";
+import { useAsyncAction } from "@/hooks/use-async-action";
 import { api, isLegacyChannel, useApi, type Channel, type ChannelPairing, type ChannelSummary } from "@/lib/api";
 import { slackChannelMessageSeen, slackRejectingSignature } from "@/lib/channel-activity";
 import { revealSoon } from "@/lib/focus";
@@ -19,15 +21,13 @@ import {
   channelPath, kindOf, kindLabel, platformOf, DAY_MS, KindIcon, inboundUrl, emailAddress, accountLine, botLink,
   pairs, ownerNeeded, pairingOptional, needsPairing, cantReply, disconnected, channelStatus,
   emailReachHelp, slackReachLine, offSentence, ownerDomain, extraAllowed, accessSummary, scopeLabel, limitsLine,
-  CREDENTIAL_LABEL, howItWorks, CopyField, DoneLine, useTabVisible, readFlag, writeFlag, readNumber, writeNumber, channelMenuItems,
+  CREDENTIAL_LABEL, howItWorks, CopyField, DoneLine, useTabVisible, readFlag, writeFlag, readNumber, writeNumber, channelMenuItems, WarningAlert, BusyButton,
 } from "./shared";
 import { type HeldCode, heldCode, ownerWords, whoPairs, PairingPanel } from "./pairing";
 import { SlackChecklist } from "./slack";
 import { ReconnectDialog } from "./dialogs";
 import { HttpSteps, SlackWebhookSteps, CantDoYet } from "./how-to";
 import { TestPanel, type EventsResponse, eventsPath, ActivityList } from "./activity";
-
-// ---- a channel, top to bottom
 
 /** The id of the newest reply in the log that didn't arrive (ids only grow), 0 for none. */
 const newestUndelivered = (read: EventsResponse) => Math.max(0, ...read.undelivered.map(part => part.id));
@@ -44,12 +44,6 @@ export interface JustAdded {
 
 /** What opening a channel asks for first: a pairing code, or the Reconnect dialog (from the list's row menu). */
 export type Intent = "pair" | "reconnect";
-
-function DetailRow({ label, children, className = "min-w-0" }: {
-  label: string; children: ReactNode; className?: string;
-}) {
-  return <><dt className="text-muted-foreground">{label}</dt><dd className={className}>{children}</dd></>;
-}
 
 /**
  * One channel's sheet contents (header, body, footer), inside a `SheetContent` its opener owns: the list's sheet, or
@@ -72,8 +66,7 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
   onChanged: () => void;
 }) {
   const [local, setLocal] = useState<Channel>();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
+  const { busy, error, run } = useAsyncAction();
   const [reconnecting, setReconnecting] = useState(false);
   // Slack's requests fail the signing-secret check: the same dialog, to paste the app's keys again.
   const [fixingKeys, setFixingKeys] = useState(false);
@@ -84,8 +77,7 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
     const timer = setTimeout(() => setReconnecting(true), 150);
     return () => clearTimeout(timer);
   }, [intent]);
-  const [pairBusy, setPairBusy] = useState(false);
-  const [pairError, setPairError] = useState<string>();
+  const { busy: pairBusy, error: pairError, run: runPair } = useAsyncAction();
   const [repairing, setRepairing] = useState(false);
   const [justPaired, setJustPaired] = useState<string>();
   // Activity being open is part of the channel's URL (`&activity=1`), so Back from a run it links to, or a reload, finds
@@ -223,21 +215,13 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
     onChanged();
   }, [live, summary, seen, readAt, channel, onPairing, onChanged]);
 
-  async function makeCode() {
-    setPairBusy(true);
-    setPairError(undefined);
-    try {
-      const code = await api<ChannelPairing>(`${channelPath(channel.id)}/pair`, { method: "POST" });
-      onPairing({ ...code, madeAt: Date.now(), repair: paired });
-      setJustPaired(undefined);
-      // The button that asked goes away: the keyboard goes to the code.
-      revealSoon(() => document.getElementById(`pairing-${channel.id}`), "nearest", element => element.focus({ preventScroll: true }));
-    } catch (caught) {
-      setPairError((caught as Error).message);
-    } finally {
-      setPairBusy(false);
-    }
-  }
+  const makeCode = () => runPair(async () => {
+    const code = await api<ChannelPairing>(`${channelPath(channel.id)}/pair`, { method: "POST" });
+    onPairing({ ...code, madeAt: Date.now(), repair: paired });
+    setJustPaired(undefined);
+    // The button that asked goes away: the keyboard goes to the code.
+    revealSoon(() => document.getElementById(`pairing-${channel.id}`), "nearest", element => element.focus({ preventScroll: true }));
+  });
 
   // Opened from the list's "Pair": make the code straight away, unless one is waiting already.
   const asked = useRef(false);
@@ -257,10 +241,21 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
     onChanged();
   }
 
-  async function setStatus(next: "active" | "disabled") {
-    setBusy(true);
-    setError(undefined);
-    try {
+  function reconnectProps(onClose: () => void, message: string) {
+    return {
+      channel,
+      onClose,
+      onReconnected(updated: Channel) {
+        onClose();
+        setJustDone(message);
+        changed(updated);
+        focusDone();
+      },
+    };
+  }
+
+  function setStatus(next: "active" | "disabled") {
+    return run(async () => {
       const updated = await api<Channel>(channelPath(channel.id), { method: "PATCH", body: { status: next } });
       // Off, a code can't be used: let it go (turning on makes a new one if nobody is paired).
       if (next === "disabled") onPairing(undefined);
@@ -269,11 +264,7 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
         : undefined);
       changed(updated);
       if (next === "active") focusDone();
-    } catch (caught) {
-      setError((caught as Error).message);
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   // ---- the state's one alert, and its one action
@@ -284,6 +275,7 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
   );
   // Slack with Only me pairs inside its checklist, as a step; everything else pairs from the alert.
   const pairInChecklist = showSlackChecklist && ownerNeeded(channel);
+  const pairIssue = <ErrorAlert error={pairError} title="No pairing code" className="mb-0" />;
   const pairStep = pairInChecklist ? {
     paired,
     content: (
@@ -293,94 +285,73 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
           <div className="grid gap-2">
             {stale && <div className="text-muted-foreground">{staleLine}</div>}
             <div>
-              <Button size="sm" disabled={pairBusy} onClick={() => void makeCode()}>
-                {pairBusy && <Loader2 data-icon="inline-start" className="animate-spin" />}{stale ? "Get a new code" : "Get a pairing code"}
-              </Button>
+              <BusyButton busy={pairBusy} size="sm" disabled={pairBusy} onClick={() => void makeCode()}>{stale ? "Get a new code" : "Get a pairing code"}</BusyButton>
             </div>
           </div>
         )}
-        <ErrorAlert error={pairError} title="No pairing code" className="mb-0" />
+        {pairIssue}
       </>
     ),
   } : undefined;
 
   const pairAlert = unpaired && !pairInChecklist && (
     <div className="grid gap-3">
-      <Alert variant="warning">
-        <AlertTriangle />
-        <AlertTitle>Pair with it to start</AlertTitle>
-        <AlertDescription>
-          <p>{whoPairs(channel, false)} Until you pair, it answers no one.</p>
-          {staleLine}
-        </AlertDescription>
-        {!live && (
-          <AlertAction>
-            <Button size="sm" variant="outline" disabled={pairBusy} onClick={() => void makeCode()}>
-              {pairBusy && <Loader2 data-icon="inline-start" className="animate-spin" />}{stale ? "Get a new code" : "Pair"}
-            </Button>
-          </AlertAction>
-        )}
-      </Alert>
-      <ErrorAlert error={pairError} title="No pairing code" className="mb-0" />
+      <WarningAlert title="Pair with it to start" action={!live && (
+        <BusyButton busy={pairBusy} size="sm" variant="outline" disabled={pairBusy} onClick={() => void makeCode()}>{stale ? "Get a new code" : "Pair"}</BusyButton>
+      )}>
+        <p>{whoPairs(channel, false)} Until you pair, it answers no one.</p>
+        {staleLine}
+      </WarningAlert>
+      {pairIssue}
       {live && <PairingPanel channel={channel} pairing={live} />}
     </div>
   );
 
   const failedReplies = summary?.failed ?? 0;
   const alert = cantReply(channel) ? (
-    <Alert variant="warning">
-      <AlertTriangle />
-      <AlertTitle>Replies can't reach Slack</AlertTitle>
-      <AlertDescription>This older channel has no incoming webhook, and one can't be added. A new Slack channel replies through your own Slack app.</AlertDescription>
-      <AlertAction><Button size="sm" variant="outline" onClick={() => onNewSlack(channel)}><Plus data-icon="inline-start" />New Slack channel</Button></AlertAction>
-    </Alert>
+    <WarningAlert title="Replies can't reach Slack"
+      action={<Button size="sm" variant="outline" onClick={() => onNewSlack(channel)}><Plus data-icon="inline-start" />New Slack channel</Button>}>
+      This older channel has no incoming webhook, and one can't be added. A new Slack channel replies through your own Slack app.
+    </WarningAlert>
   ) : disconnected(channel) ? (
-    <Alert variant="warning">
-      <AlertTriangle />
-      <AlertTitle>
-        {channel.statusReason === "app_uninstalled"
-          ? "Slack disconnected it: the app was uninstalled"
-          : `${platformOf(channel) ?? "The platform"} stopped accepting its bot token`}
-      </AlertTitle>
-      <AlertDescription>
-        {channel.adapter === "slack"
-          ? "Reinstall the app in Slack, then paste its new bot token and signing secret to turn it back on."
-          : "Get a new token from @BotFather and paste it to turn it back on."}
-      </AlertDescription>
-      {reconnectable && <AlertAction><Button size="sm" variant="outline" onClick={() => setReconnecting(true)}>Reconnect</Button></AlertAction>}
-    </Alert>
+    <WarningAlert
+      title={channel.statusReason === "app_uninstalled"
+        ? "Slack disconnected it: the app was uninstalled"
+        : `${platformOf(channel) ?? "The platform"} stopped accepting its bot token`}
+      action={reconnectable && <Button size="sm" variant="outline" onClick={() => setReconnecting(true)}>Reconnect</Button>}
+    >
+      {channel.adapter === "slack"
+        ? "Reinstall the app in Slack, then paste its new bot token and signing secret to turn it back on."
+        : "Get a new token from @BotFather and paste it to turn it back on."}
+    </WarningAlert>
   ) : channel.status === "disabled" && !legacy ? (
     <Alert>
       <Power />
       <AlertTitle>It's off</AlertTitle>
       <AlertDescription>{offSentence(channel)}</AlertDescription>
       <AlertAction>
-        <Button size="sm" variant="outline" disabled={busy} onClick={() => void setStatus("active")}>
-          {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}Turn on
-        </Button>
+        <BusyButton busy={busy} size="sm" variant="outline" disabled={busy} onClick={() => void setStatus("active")}>Turn on</BusyButton>
       </AlertAction>
     </Alert>
   ) : unpaired && !pairInChecklist ? pairAlert : undeliveredAlert && !pending ? (
-    <Alert variant="warning">
-      <AlertTriangle />
-      <AlertTitle>
-        {newSince ? `${newSince} new ${newSince === 1 ? "reply" : "replies"} not delivered` : `${undelivered} ${undelivered === 1 ? "reply" : "replies"} not delivered`}
-      </AlertTitle>
-      <AlertDescription>
-        {failedReplies === 0
-          ? `We can't confirm ${undelivered === 1 ? "it" : "they"} arrived. Activity shows which, and why.`
-          : "Activity shows which, and why."}
-      </AlertDescription>
-      <AlertAction>
-        <Button size="sm" variant="outline" onClick={() => {
-          setActivityOpen(true);
-          setShowUndelivered(count => count + 1);
-        }}>
-          Show
-        </Button>
-        <Button size="sm" variant="ghost" onClick={() => void dismissUndelivered()}>Dismiss</Button>
-      </AlertAction>
-    </Alert>
+    <WarningAlert
+      title={newSince ? `${newSince} new ${newSince === 1 ? "reply" : "replies"} not delivered` : `${undelivered} ${undelivered === 1 ? "reply" : "replies"} not delivered`}
+      action={
+        <>
+          <Button size="sm" variant="outline" onClick={() => {
+            setActivityOpen(true);
+            setShowUndelivered(count => count + 1);
+          }}>
+            Show
+          </Button>
+          <Button size="sm" variant="ghost" onClick={() => void dismissUndelivered()}>Dismiss</Button>
+        </>
+      }
+    >
+      {failedReplies === 0
+        ? `We can't confirm ${undelivered === 1 ? "it" : "they"} arrived. Activity shows which, and why.`
+        : "Activity shows which, and why."}
+    </WarningAlert>
   ) : null;
 
   // ---- the line under it, when something just worked
@@ -445,7 +416,7 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
   })();
   const details = (
     <dl className="grid grid-cols-[8.5rem_minmax(0,1fr)] gap-x-4 gap-y-2.5 text-[13px]/5">
-      <DetailRow label="Answers with">
+      <DetailRow label="Answers with" className="min-w-0">
         {channel.definition
           // Wrapped, not cut off: on a phone a long name would otherwise end in "…" with no way to read the rest.
           ? <RefLink to={`definitions?edit=${encodeURIComponent(channel.definition)}`} className="whitespace-normal [overflow-wrap:anywhere]">{channel.definition}</RefLink>
@@ -479,14 +450,14 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
         </DetailRow>
       )}
       {channel.scope && (
-        <DetailRow label="Conversations">
+        <DetailRow label="Conversations" className="min-w-0">
           {scopeLabel(channel.scope, kind)}
           {summary && (
             <span className="text-muted-foreground"> · {summary.conversations ? `${summary.conversations.toLocaleString("en-US")} so far` : "none yet"}</span>
           )}
         </DetailRow>
       )}
-      {channel.limits && !legacy && <DetailRow label="Limits">{limitsLine(channel.limits)}</DetailRow>}
+      {channel.limits && !legacy && <DetailRow label="Limits" className="min-w-0">{limitsLine(channel.limits)}</DetailRow>}
       {channel.adapter === "slack" && channel.account?.team && channel.access?.mode !== "workspace" && (
         <DetailRow label="Workspace" className="min-w-0 truncate">{channel.account.team}</DetailRow>
       )}
@@ -497,18 +468,18 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
       )}
       {credentials.map(([name, masked]) => (
         <div key={name} className="contents">
-          <DetailRow label={CREDENTIAL_LABEL[name] ?? name}><code className="font-mono text-xs/5">{masked}</code></DetailRow>
+          <DetailRow label={CREDENTIAL_LABEL[name] ?? name} className="min-w-0"><code className="font-mono text-xs/5">{masked}</code></DetailRow>
         </div>
       ))}
       {(kind === "http" || legacy) && channel.outboundUrl && (
-        <DetailRow label={kind === "slack" ? "Incoming webhook" : "Reply URL"}>
+        <DetailRow label={kind === "slack" ? "Incoming webhook" : "Reply URL"} className="min-w-0">
           <code className="block truncate font-mono text-xs/5">{channel.outboundUrl}</code>
         </DetailRow>
       )}
       {channel.webhookSettings?.signatureHeader && (
-        <DetailRow label="Signature"><code className="font-mono text-xs">{channel.webhookSettings.signatureHeader}</code> header</DetailRow>
+        <DetailRow label="Signature" className="min-w-0"><code className="font-mono text-xs">{channel.webhookSettings.signatureHeader}</code> header</DetailRow>
       )}
-      <DetailRow label="Added"><RelativeTime value={channel.createdAt} /></DetailRow>
+      <DetailRow label="Added" className="min-w-0"><RelativeTime value={channel.createdAt} /></DetailRow>
     </dl>
   );
 
@@ -581,7 +552,7 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
           {pairingInDetails && (
             <div className="grid gap-3 empty:hidden">
               {(live || repairing) && <p className="text-muted-foreground text-[13px]/5 text-pretty">{whoPairs(channel, repairing)}</p>}
-              <ErrorAlert error={pairError} title="No pairing code" className="mb-0" />
+              {pairIssue}
               {live && <PairingPanel channel={channel} pairing={live} />}
             </div>
           )}
@@ -593,31 +564,12 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
         <Button id={`edit-${channel.id}`} variant="outline" className="sm:mr-auto" onClick={() => onEdit(channel)}><Pencil data-icon="inline-start" />Edit</Button>
         <Button variant="outline" onClick={onClose}>Done</Button>
       </SheetFooter>
-      {fixingKeys && (
-        <ReconnectDialog
-          channel={channel}
-          reason="signature"
-          onClose={() => setFixingKeys(false)}
-          onReconnected={updated => {
-            setFixingKeys(false);
-            setJustDone("Keys saved. Slack's next message is checked with the new signing secret.");
-            changed(updated);
-            focusDone();
-          }}
-        />
-      )}
-      {reconnecting && reconnectable && (
-        <ReconnectDialog
-          channel={channel}
-          onClose={() => setReconnecting(false)}
-          onReconnected={updated => {
-            setReconnecting(false);
-            setJustDone("Reconnected. It answers messages again.");
-            changed(updated);
-            focusDone();
-          }}
-        />
-      )}
+      {fixingKeys && <ReconnectDialog reason="signature" {...reconnectProps(
+        () => setFixingKeys(false), "Keys saved. Slack's next message is checked with the new signing secret.",
+      )} />}
+      {reconnecting && reconnectable && <ReconnectDialog {...reconnectProps(
+        () => setReconnecting(false), "Reconnected. It answers messages again.",
+      )} />}
     </>
   );
 }

@@ -119,6 +119,19 @@ const PY_HEAD = (url: string) => [
   '           "Content-Type": "application/json", "User-Agent": "camelrun-console"}',
 ];
 
+function pythonSnippet(url: string, body: string, request: string, field: "id" | "text") {
+  return [
+    ...PY_HEAD(url),
+    `body = ${body}`,
+    "",
+    request,
+    "try:",
+    `    print(json.load(urllib.request.urlopen(req))["${field}"])`,
+    "except urllib.error.HTTPError as err:",
+    '    print(json.load(err)["error"]["message"])',
+  ].join("\n");
+}
+
 /** `PUT /v2/agents/<name>` with New agent's body. Each prints the agent's ID, or the API's error. */
 export function createAgentSnippets(origin: string, name: string, body: NewAgentBody): AgentSnippets {
   const url = agentUrl(origin, name.trim() || NAME_PLACEHOLDER);
@@ -136,16 +149,9 @@ export function createAgentSnippets(origin: string, name: string, body: NewAgent
       "const out = await res.json();",
       "console.log(res.ok ? out.id : out.error.message);",
     ].join("\n"),
-    python: [
-      ...PY_HEAD(url),
-      `body = ${literal(fields, "python")}`,
-      "",
+    python: pythonSnippet(url, literal(fields, "python"),
       'req = urllib.request.Request(agent, json.dumps(body).encode(), headers, method="PUT")',
-      "try:",
-      '    print(json.load(urllib.request.urlopen(req))["id"])',
-      "except urllib.error.HTTPError as err:",
-      '    print(json.load(err)["error"]["message"])',
-    ].join("\n"),
+      "id"),
   };
 }
 
@@ -169,15 +175,8 @@ export function runAgentSnippets(origin: string, key: string, prompt = RUN_PROMP
       "const run = await res.json();",
       "console.log(res.ok ? run.text : run.error.message);",
     ].join("\n"),
-    python: [
-      ...PY_HEAD(url),
-      `body = {"prompt": ${JSON.stringify(prompt)}, "wait": True}`,
-      "",
+    python: pythonSnippet(url, `{"prompt": ${JSON.stringify(prompt)}, "wait": True}`,
       'req = urllib.request.Request(f"{agent}/runs", json.dumps(body).encode(), headers, method="POST")',
-      "try:",
-      '    print(json.load(urllib.request.urlopen(req))["text"])',
-      "except urllib.error.HTTPError as err:",
-      '    print(json.load(err)["error"]["message"])',
-    ].join("\n"),
+      "text"),
   };
 }

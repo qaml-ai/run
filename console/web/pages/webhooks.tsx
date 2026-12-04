@@ -1,18 +1,15 @@
 import { useState, type FormEvent } from "react";
 import { useAsyncAction } from "@/hooks/use-async-action";
-import { ChevronRight, Copy, Loader2, Plus, Trash2, Webhook as WebhookIcon } from "lucide-react";
-import {
-  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
-  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
+import { ChevronRight, Copy, Plus, Trash2, Webhook as WebhookIcon } from "lucide-react";
+import { AlertDialog, AlertDialogConfirmation } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogFormActions, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
-import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
+import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeaderWithActions, TableMeta, TableName, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Advanced } from "@/components/advanced";
 import { CodeBlock, EmptyState, ErrorAlert, TabIntro } from "@/components/common";
@@ -250,10 +247,7 @@ function CreateWebhookDialog({ existing, onClose, onCreated }: { existing?: Webh
                 <p className="text-muted-foreground text-xs/4">Leave it empty and we'll make one. Set your own only if your endpoint already checks it.</p>
               </div>
             </Advanced>
-            <DialogFooter>
-              <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
-              <Button type="submit" disabled={busy}>{busy && <Loader2 className="animate-spin" data-icon="inline-start" />}Add webhook</Button>
-            </DialogFooter>
+            <DialogFormActions busy={busy} onCancel={onClose}>Add webhook</DialogFormActions>
           </form>
         )}
       </DialogContent>
@@ -289,19 +283,14 @@ export function WebhooksPage() {
   const webhooksRes = useApi<{ webhooks: Webhook[] }>("/v2/webhooks");
   const [creating, setCreating] = useState(false);
   const [deleting, setDeleting] = useState<Webhook>();
-  const [error, setError] = useState<string>();
+  const { error, run } = useAsyncAction();
 
   const webhooks = webhooksRes.data?.webhooks;
 
-  async function remove(hook: Webhook) {
-    setError(undefined);
-    try {
-      await api(`/v2/webhooks/${encodeURIComponent(hook.id)}`, { method: "DELETE" });
-      await webhooksRes.reload();
-    } catch (caught) {
-      setError((caught as Error).message);
-    }
-  }
+  const remove = (hook: Webhook) => run(async () => {
+    await api(`/v2/webhooks/${encodeURIComponent(hook.id)}`, { method: "DELETE" });
+    await webhooksRes.reload();
+  });
 
   const newButton = <Button onClick={() => setCreating(true)}><Plus data-icon="inline-start" />Add webhook</Button>;
 
@@ -321,16 +310,13 @@ export function WebhooksPage() {
         <>
           <TableFrame>
             <Table>
-              <TableHeader className="max-sm:hidden">
-                <TableRow className="hover:bg-transparent">
-                  <TableHead>Endpoint</TableHead>
-                  <TableHead>Status</TableHead>
-                  <TableHead>Events</TableHead>
-                  <TableHead>Last delivery</TableHead>
-                  <TableHead numeric>Added</TableHead>
-                  <TableHead className="w-12"><span className="sr-only">Actions</span></TableHead>
-                </TableRow>
-              </TableHeader>
+              <TableHeaderWithActions>
+                <TableHead>Endpoint</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead>Events</TableHead>
+                <TableHead>Last delivery</TableHead>
+                <TableHead numeric>Added</TableHead>
+              </TableHeaderWithActions>
               <TableBody>
                 {[...webhooks].sort(byAttention).map(hook => {
                   const status = webhookStatus(hook);
@@ -378,18 +364,13 @@ export function WebhooksPage() {
       )}
       {creating && <CreateWebhookDialog existing={webhooks} onClose={() => setCreating(false)} onCreated={() => void webhooksRes.reload()} />}
       <AlertDialog open={!!deleting} onOpenChange={open => { if (!open) setDeleting(undefined); }}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Delete this webhook?</AlertDialogTitle>
-            <AlertDialogDescription>
-              We stop sending events to <span className="text-foreground font-mono text-xs break-all">{deleting?.url}</span> right away.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={() => { if (deleting) void remove(deleting); }}>Delete webhook</AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
+        <AlertDialogConfirmation
+          title="Delete this webhook?"
+          description={<>We stop sending events to <span className="text-foreground font-mono text-xs break-all">{deleting?.url}</span> right away.</>}
+          confirm="Delete webhook"
+          variant="destructive"
+          onConfirm={() => { if (deleting) void remove(deleting); }}
+        />
       </AlertDialog>
     </>
   );

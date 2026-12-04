@@ -1,6 +1,7 @@
 import * as React from "react";
 import { Menu as MenuPrimitive } from "@base-ui/react/menu";
 import { cn } from "@/lib/utils";
+import { splitPopupPositioning, type PopupPositioning } from "./popup-positioning";
 
 const DropdownMenu = (props: React.ComponentProps<typeof MenuPrimitive.Root>) => <MenuPrimitive.Root data-slot="dropdown-menu" {...props} />;
 const DropdownMenuTrigger = (props: React.ComponentProps<typeof MenuPrimitive.Trigger>) => <MenuPrimitive.Trigger data-slot="dropdown-menu-trigger" {...props} />;
@@ -9,29 +10,16 @@ const content = "bg-popover text-popover-foreground z-50 min-w-40 overflow-x-hid
 const item = "data-highlighted:bg-accent data-highlighted:text-accent-foreground data-popup-open:bg-accent relative flex min-h-8 w-full cursor-default items-center gap-2.5 px-2.5 py-1.5 text-[13px]/5 outline-hidden select-none data-disabled:pointer-events-none data-disabled:opacity-50 [&_svg]:pointer-events-none [&_svg]:shrink-0 [&_svg:not([class*='size-'])]:size-4";
 
 type MenuContentProps = React.ComponentProps<typeof MenuPrimitive.Popup> &
-  Pick<React.ComponentProps<typeof MenuPrimitive.Positioner>,
-    "side" | "sideOffset" | "align" | "alignOffset" | "collisionAvoidance" | "collisionBoundary" | "collisionPadding" | "sticky" | "arrowPadding"
-  > & { className?: string };
+  PopupPositioning & { className?: string };
 
 function DropdownMenuContent({
-  className, side, sideOffset = 4, align, alignOffset = 0,
-  collisionAvoidance, collisionBoundary, collisionPadding = 8, sticky, arrowPadding, ...props
+  className, sideOffset = 4, alignOffset = 0, ...props
 }: MenuContentProps) {
+  const { placement, popup } = splitPopupPositioning({ ...props, sideOffset, alignOffset });
   return (
     <MenuPrimitive.Portal>
-      <MenuPrimitive.Positioner
-        className="z-50 outline-none"
-        side={side}
-        sideOffset={sideOffset}
-        align={align}
-        alignOffset={alignOffset}
-        collisionAvoidance={collisionAvoidance}
-        collisionBoundary={collisionBoundary}
-        collisionPadding={collisionPadding}
-        sticky={sticky}
-        arrowPadding={arrowPadding}
-      >
-        <MenuPrimitive.Popup data-slot="dropdown-menu-content" className={cn(content, className)} {...props} />
+      <MenuPrimitive.Positioner className="z-50 outline-none" {...placement}>
+        <MenuPrimitive.Popup data-slot="dropdown-menu-content" className={cn(content, className)} {...popup} />
       </MenuPrimitive.Positioner>
     </MenuPrimitive.Portal>
   );

@@ -1,6 +1,6 @@
 import * as Schema from "effect/Schema";
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { ApiError, request } from "@/lib/effect-runtime";
+import { ApiError, request, type RequestOptions } from "@/lib/effect-runtime";
 
 /**
  * The ops dashboard's (the admin site's, src/admin-site.ts) access to its own API. The site is served under a path of the
@@ -12,6 +12,9 @@ export function opsBase() {
 }
 
 export const opsUrl = (path: string) => `${opsBase()}${path}`;
+
+export const opsRequest = <T,>(path: string, init: RequestOptions = {}) =>
+  request<T>(opsUrl(path), { cache: "no-store", response: "json", ...init });
 
 /** Why a figure could not be read: signed out of Access, an API this server does not have yet, no such account, or anything else. */
 export type OpsError = "sign_in_required" | "unavailable" | "not_released" | "not_found";
@@ -46,15 +49,13 @@ export function resetOps() {
  * Includes the same-origin CSRF header (`X-Agent-Runtime-Console: 1`) required by ingress.
  */
 export async function opsMutate<T>(path: string, body: Record<string, unknown>, method: "POST" | "PATCH" | "DELETE" = "POST"): Promise<T> {
-  const { value } = await request<T>(opsUrl(path), {
+  return (await opsRequest<T>(path, {
     method,
-    cache: "no-store",
     headers: { Accept: "application/json" },
     body,
     response: "json-or-null",
     errorMessage: status => `Request failed (HTTP ${status})`,
-  });
-  return value;
+  })).value;
 }
 
 const isAccountNotFound = Schema.is(Schema.Struct({ error: Schema.Literal("account_not_found") }));
@@ -72,7 +73,7 @@ function read(key: string, path: string) {
   if (cached) return cached.pending;
   emit({ loading: activity.loading + 1 });
   const answer: CachedAnswer = {
-    pending: request<unknown>(opsUrl(path), { cache: "no-store", response: "json" }).then(
+    pending: opsRequest<unknown>(path).then(
       ({ value: data }) => {
         const settled = { data };
         if (answers.get(key) === answer) {
@@ -181,19 +182,17 @@ export function modelName(model: string) {
   return { name: parts.at(-1) || model, via: parts.slice(0, -1).join("/") };
 }
 
-const Tab = Schema.Literals(["growth", "customers", "usage", "revenue", "health", "journeys", "mcp"]);
-const isTab = Schema.is(Tab);
-export const TABS = Tab.literals;
-export type OpsTab = typeof Tab.Type;
+export const TABS = ["growth", "customers", "usage", "revenue", "health", "journeys", "mcp"] as const;
+export type OpsTab = typeof TABS[number];
 export const RANGES = [7, 30, 90] as const;
 export type OpsRange = typeof RANGES[number];
 
 /** The page's address: which tab, and how many days, so a view can be linked. */
 export function readView(search: string): { tab: OpsTab; days: OpsRange } {
   const params = new URLSearchParams(search);
-  const tab = params.get("tab");
+  const tab = TABS.find(tab => tab === params.get("tab")) ?? "growth";
   const days = RANGES.find(range => String(range) === params.get("days")) ?? 30;
-  return { tab: isTab(tab) ? tab : "growth", days };
+  return { tab, days };
 }
 
 /** The address for a view: its tab and days, any other parameter kept. */

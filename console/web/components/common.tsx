@@ -2,12 +2,10 @@ import { Component, useId, useLayoutEffect, useRef, useState, type ReactNode } f
 import { AlertCircle, Check, ChevronDown, Copy } from "lucide-react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
-import {
-  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
-  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
-} from "@/components/ui/alert-dialog";
+import { AlertDialog, AlertDialogConfirmation, AlertDialogTrigger } from "@/components/ui/alert-dialog";
 import { PIXEL_STYLE, StatusPanel } from "@/components/brand";
 import { DocsLink } from "@/components/info-tip";
+import { useClipboardCopy } from "@/hooks/use-clipboard-copy";
 import type { DocsPage } from "@/lib/docs";
 import { cn } from "@/lib/utils";
 
@@ -59,13 +57,9 @@ export function ErrorAlert({ error, title = "Something went wrong", className }:
 
 /** Copies `value`; the icon turns into a check for 1.5s and screen readers hear "Copied". */
 export function CopyButton({ value, label = "Copy", className }: { value: string; label?: string; className?: string }) {
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useClipboardCopy();
   return (
-    <Button variant="ghost" size="icon-sm" aria-label={label} className={cn("text-muted-foreground hover:text-foreground", className)} onClick={async () => {
-      await navigator.clipboard.writeText(value);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    }}>
+    <Button variant="ghost" size="icon-sm" aria-label={label} className={cn("text-muted-foreground hover:text-foreground", className)} onClick={() => copy(value)}>
       {copied ? <Check /> : <Copy />}
       <span className="sr-only" aria-live="polite">{copied ? "Copied" : ""}</span>
     </Button>
@@ -144,16 +138,13 @@ export function ConfirmButton({ label, title, description, confirm, onConfirm, v
   return (
     <AlertDialog>
       <AlertDialogTrigger render={<Button variant={variant} size={size} />}>{icon}{label}</AlertDialogTrigger>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>{title}</AlertDialogTitle>
-          <AlertDialogDescription>{description}</AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel>Cancel</AlertDialogCancel>
-          <AlertDialogAction variant="destructive" onClick={() => void onConfirm()}>{confirm}</AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
+      <AlertDialogConfirmation
+        title={title}
+        description={description}
+        confirm={confirm}
+        variant="destructive"
+        onConfirm={() => void onConfirm()}
+      />
     </AlertDialog>
   );
 }

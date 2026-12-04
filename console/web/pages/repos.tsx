@@ -1,17 +1,14 @@
 import { useMemo, useState, type FormEvent } from "react";
 import { useAsyncAction } from "@/hooks/use-async-action";
-import { ArrowLeft, Copy, FolderGit2, GitFork, Loader2, Plus, RotateCcw, Trash2 } from "lucide-react";
-import {
-  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
-  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
+import { ArrowLeft, Copy, FolderGit2, GitFork, Plus, RotateCcw, Trash2 } from "lucide-react";
+import { AlertDialog, AlertDialogConfirmation } from "@/components/ui/alert-dialog";
 import { Breadcrumb, BreadcrumbItem, BreadcrumbLink, BreadcrumbList, BreadcrumbPage, BreadcrumbSeparator } from "@/components/ui/breadcrumb";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFormActions, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
-import { EmptyCell, RefLink, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
+import { EmptyCell, RefLink, Table, TableBody, TableCell, TableFrame, TableHead, TableHeaderWithActions, TableMeta, TableName, TableRow } from "@/components/ui/table";
 import { StatusPanel } from "@/components/brand";
 import { CopyButton, DetailHeader, EmptyState, ErrorAlert, LinkTabs, PageHeader } from "@/components/common";
 import { RelativeTime } from "@/components/relative-time";
@@ -30,25 +27,30 @@ const branchName = (ref: string) => ref.replace(/^refs\/heads\//, "");
 const shortCommit = (commit: string) => commit.slice(0, 7);
 const copy = (value: string) => void navigator.clipboard?.writeText(value);
 
+async function createRepository(path: string, name: string) {
+  const repo = await api<RepoRecord>(path, { method: "POST", body: name ? { name } : {} });
+  navigate(`repos/${repo.repoId}`);
+}
+
 function NameDialog({
   title,
   description,
   action,
   onClose,
-  onSubmit,
+  path,
 }: {
   title: string;
   description: string;
   action: string;
   onClose: () => void;
-  onSubmit: (name: string) => Promise<void>;
+  path: string;
 }) {
   const [name, setName] = useState("");
   const { busy, error, run } = useAsyncAction();
   async function submit(event: FormEvent) {
     event.preventDefault();
     await run(async () => {
-      await onSubmit(name.trim());
+      await createRepository(path, name.trim());
       onClose();
     });
   }
@@ -66,10 +68,7 @@ function NameDialog({
             <Input id="repo-name" autoComplete="off" spellCheck={false} value={name} onChange={event => setName(event.target.value)} autoFocus />
             <p className="text-muted-foreground text-xs/4">We'll pick one if you leave it empty.</p>
           </div>
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
-            <Button type="submit" disabled={busy}>{busy && <Loader2 className="animate-spin" data-icon="inline-start" />}{action}</Button>
-          </DialogFooter>
+          <DialogFormActions busy={busy} onCancel={onClose}>{action}</DialogFormActions>
         </form>
       </DialogContent>
     </Dialog>
@@ -105,26 +104,28 @@ function DeleteRepoDialog({ repo, users, onClose, onConfirm }: {
 }) {
   return (
     <AlertDialog open={!!repo} onOpenChange={open => { if (!open) onClose(); }}>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>Delete {repo?.name || repo?.repoId}?</AlertDialogTitle>
-          <AlertDialogDescription>
-            Its files and history are deleted for good.
-            {users?.length
-              ? ` ${users.length === 1 ? users[0].key : `${users.length} agents`} use${users.length === 1 ? "s" : ""} it and won't be able to read or write files.`
-              : ""}
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel>Cancel</AlertDialogCancel>
-          <AlertDialogAction variant="destructive" onClick={() => { if (repo) onConfirm(repo); }}>Delete repository</AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
+      <AlertDialogConfirmation
+        title={<>Delete {repo?.name || repo?.repoId}?</>}
+        description={<>
+          Its files and history are deleted for good.
+          {users?.length
+            ? ` ${users.length === 1 ? users[0].key : `${users.length} agents`} use${users.length === 1 ? "s" : ""} it and won't be able to read or write files.`
+            : ""}
+        </>}
+        confirm="Delete repository"
+        variant="destructive"
+        onConfirm={() => { if (repo) onConfirm(repo); }}
+      />
     </AlertDialog>
   );
 }
 
-const forkDescription = "Makes a copy with the same files and history. Changes to one don't touch the other.";
+function ForkRepoDialog({ repoId, name, onClose }: { repoId: string; name: string; onClose: () => void }) {
+  return (
+    <NameDialog title={`Fork ${name}`} description="Makes a copy with the same files and history. Changes to one don't touch the other."
+      action="Fork repository" onClose={onClose} path={`/v2/repos/${encodeURIComponent(repoId)}/fork`} />
+  );
+}
 
 export function ReposPage() {
   const reposRes = useApi<{ repos: RepoRecord[] }>("/v2/repos");
@@ -132,18 +133,13 @@ export function ReposPage() {
   const [creating, setCreating] = useState(false);
   const [forking, setForking] = useState<RepoRecord>();
   const [deleting, setDeleting] = useState<RepoRecord>();
-  const [error, setError] = useState<string>();
+  const { error, run } = useAsyncAction();
   const repos = reposRes.data?.repos;
 
-  async function remove(repo: RepoRecord) {
-    setError(undefined);
-    try {
-      await api(`/v2/repos/${encodeURIComponent(repo.repoId)}`, { method: "DELETE" });
-      await reposRes.reload();
-    } catch (caught) {
-      setError((caught as Error).message);
-    }
-  }
+  const remove = (repo: RepoRecord) => run(async () => {
+    await api(`/v2/repos/${encodeURIComponent(repo.repoId)}`, { method: "DELETE" });
+    await reposRes.reload();
+  });
 
   const newButton = <Button onClick={() => setCreating(true)}><Plus data-icon="inline-start" />New repository</Button>;
 
@@ -167,16 +163,13 @@ export function ReposPage() {
       ) : (
         <TableFrame>
           <Table>
-            <TableHeader className="max-sm:hidden">
-              <TableRow className="hover:bg-transparent">
-                <TableHead>Name</TableHead>
-                <TableHead>Used by</TableHead>
-                {/* Last change (latest commit message and time) goes here once GET /v2/repos returns it; today it would
-                    take one history request per repository. */}
-                <TableHead numeric>Created</TableHead>
-                <TableHead className="w-12"><span className="sr-only">Actions</span></TableHead>
-              </TableRow>
-            </TableHeader>
+            <TableHeaderWithActions>
+              <TableHead>Name</TableHead>
+              <TableHead>Used by</TableHead>
+              {/* Last change (latest commit message and time) goes here once GET /v2/repos returns it; today it would
+                  take one history request per repository. */}
+              <TableHead numeric>Created</TableHead>
+            </TableHeaderWithActions>
             <TableBody>
               {repos.map(repo => {
                 const to = `repos/${repo.repoId}`;
@@ -222,24 +215,10 @@ export function ReposPage() {
           description="Agents can read and write files here. Attach it when you create an agent."
           action="Create repository"
           onClose={() => setCreating(false)}
-          onSubmit={async name => {
-            const created = await api<RepoRecord>("/v2/repos", { method: "POST", body: name ? { name } : {} });
-            navigate(`repos/${created.repoId}`);
-          }}
+          path="/v2/repos"
         />
       )}
-      {forking && (
-        <NameDialog
-          title={`Fork ${forking.name || forking.repoId}`}
-          description={forkDescription}
-          action="Fork repository"
-          onClose={() => setForking(undefined)}
-          onSubmit={async name => {
-            const forked = await api<RepoRecord>(`/v2/repos/${encodeURIComponent(forking.repoId)}/fork`, { method: "POST", body: name ? { name } : {} });
-            navigate(`repos/${forked.repoId}`);
-          }}
-        />
-      )}
+      {forking && <ForkRepoDialog repoId={forking.repoId} name={forking.name || forking.repoId} onClose={() => setForking(undefined)} />}
       <DeleteRepoDialog repo={deleting} users={deleting ? users?.byRepo.get(deleting.repoId) : undefined} onClose={() => setDeleting(undefined)} onConfirm={repo => void remove(repo)} />
     </>
   );
@@ -278,22 +257,17 @@ function authorText(author: string, keyById?: Map<string, string>) {
 function HistoryTab({ id, onRestored, keyById }: { id: string; onRestored: () => void; keyById?: Map<string, string> }) {
   const history = useApi<{ commits: RepoCommit[] }>(`/v2/repos/${encodeURIComponent(id)}/history?limit=50`);
   const [restoring, setRestoring] = useState<RepoCommit>();
-  const [error, setError] = useState<string>();
+  const { error, run } = useAsyncAction();
   const commits = history.data?.commits;
 
-  async function restore(commit: RepoCommit) {
-    setError(undefined);
-    try {
-      await api(`/v2/repos/${encodeURIComponent(id)}/restore`, {
-        method: "POST",
-        body: { targetCommit: commit.commit, message: `Restore ${shortCommit(commit.commit)}` },
-      });
-      await history.reload();
-      onRestored();
-    } catch (caught) {
-      setError((caught as Error).message);
-    }
-  }
+  const restore = (commit: RepoCommit) => run(async () => {
+    await api(`/v2/repos/${encodeURIComponent(id)}/restore`, {
+      method: "POST",
+      body: { targetCommit: commit.commit, message: `Restore ${shortCommit(commit.commit)}` },
+    });
+    await history.reload();
+    onRestored();
+  });
 
   return (
     <>
@@ -305,15 +279,12 @@ function HistoryTab({ id, onRestored, keyById }: { id: string; onRestored: () =>
       ) : (
         <TableFrame>
           <Table>
-            <TableHeader className="max-sm:hidden">
-              <TableRow className="hover:bg-transparent">
-                <TableHead>Message</TableHead>
-                <TableHead>Version</TableHead>
-                <TableHead>By</TableHead>
-                <TableHead numeric>When</TableHead>
-                <TableHead className="w-12"><span className="sr-only">Actions</span></TableHead>
-              </TableRow>
-            </TableHeader>
+            <TableHeaderWithActions>
+              <TableHead>Message</TableHead>
+              <TableHead>Version</TableHead>
+              <TableHead>By</TableHead>
+              <TableHead numeric>When</TableHead>
+            </TableHeaderWithActions>
             <TableBody>
               {commits.map((commit, index) => (
                 <TableRow key={commit.commit}>
@@ -356,18 +327,12 @@ function HistoryTab({ id, onRestored, keyById }: { id: string; onRestored: () =>
         </TableFrame>
       )}
       <AlertDialog open={!!restoring} onOpenChange={open => { if (!open) setRestoring(undefined); }}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Restore version {restoring ? shortCommit(restoring.commit) : ""}?</AlertDialogTitle>
-            <AlertDialogDescription>
-              The files go back to how they were at this version. It's saved as a new version, so nothing in the history is lost.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={() => { if (restoring) void restore(restoring); }}>Restore</AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
+        <AlertDialogConfirmation
+          title={<>Restore version {restoring ? shortCommit(restoring.commit) : ""}?</>}
+          description="The files go back to how they were at this version. It's saved as a new version, so nothing in the history is lost."
+          confirm="Restore"
+          onConfirm={() => { if (restoring) void restore(restoring); }}
+        />
       </AlertDialog>
     </>
   );
@@ -399,7 +364,7 @@ export function RepoPage({ id }: { id: string }) {
   const users = useRepoUsers();
   const [forking, setForking] = useState(false);
   const [deleting, setDeleting] = useState(false);
-  const [error, setError] = useState<string>();
+  const { error, run } = useAsyncAction();
   // Restoring a version changes the files: a new key reloads the browser.
   const [epoch, setEpoch] = useState(0);
 
@@ -444,15 +409,10 @@ export function RepoPage({ id }: { id: string }) {
   const agents = users?.byRepo.get(id);
   const branch = branchName(data.defaultRef);
 
-  async function remove() {
-    setError(undefined);
-    try {
-      await api(`/v2/repos/${encodeURIComponent(id)}`, { method: "DELETE" });
-      navigate("repos");
-    } catch (caught) {
-      setError((caught as Error).message);
-    }
-  }
+  const remove = () => run(async () => {
+    await api(`/v2/repos/${encodeURIComponent(id)}`, { method: "DELETE" });
+    navigate("repos");
+  });
 
   return (
     <>
@@ -499,18 +459,7 @@ export function RepoPage({ id }: { id: string }) {
           onChange={() => void repo.reload()}
         />
       )}
-      {forking && (
-        <NameDialog
-          title={`Fork ${name}`}
-          description={forkDescription}
-          action="Fork repository"
-          onClose={() => setForking(false)}
-          onSubmit={async forkName => {
-            const forked = await api<RepoRecord>(`/v2/repos/${encodeURIComponent(id)}/fork`, { method: "POST", body: forkName ? { name: forkName } : {} });
-            navigate(`repos/${forked.repoId}`);
-          }}
-        />
-      )}
+      {forking && <ForkRepoDialog repoId={id} name={name} onClose={() => setForking(false)} />}
       <DeleteRepoDialog repo={deleting ? data : undefined} users={agents} onClose={() => setDeleting(false)} onConfirm={() => void remove()} />
     </>
   );

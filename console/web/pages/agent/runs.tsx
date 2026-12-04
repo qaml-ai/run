@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { AlertTriangle, Check, ChevronRight, History, Link2, Loader2, RotateCcw, X } from "lucide-react";
 import { AgentMarkdown } from "@/components/agent-markdown";
+import { useAsyncAction } from "@/hooks/use-async-action";
+import { useClipboardCopy } from "@/hooks/use-clipboard-copy";
 import { useConsoleRead } from "@/hooks/use-query-atom";
 import { CodeBlock, CopyButton, EmptyState, ErrorAlert } from "@/components/common";
 import { RelativeTime } from "@/components/relative-time";
@@ -8,6 +10,7 @@ import { Status, Tag } from "@/components/status";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { DetailRow } from "@/components/ui/detail-row";
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
@@ -288,39 +291,22 @@ function RunDetail({ agent, run, transcript }: { agent: AgentDetail; run: RunRec
 
         <Part label="Details">
           <dl className="grid grid-cols-[8rem_minmax(0,1fr)] gap-x-4 gap-y-2 text-[13px]/5">
-            <dt className="text-muted-foreground self-center">Run ID</dt>
-            <dd className="flex min-w-0 items-center gap-1 font-mono text-xs">
+            <DetailRow label="Run ID" labelClassName="self-center" className="flex min-w-0 items-center gap-1 font-mono text-xs">
               <span className="truncate">{run.id}</span>
               <CopyButton value={run.id} label="Copy run ID" />
-            </dd>
-            <dt className="text-muted-foreground">Started</dt>
-            <dd>{formatDateTime(run.startedAt)}</dd>
-            {run.endedAt && (
-              <>
-                <dt className="text-muted-foreground">Finished</dt>
-                <dd>{formatDateTime(run.endedAt)}{took !== undefined && <span className="text-muted-foreground"> · {formatDuration(took)}</span>}</dd>
-              </>
-            )}
-            <dt className="text-muted-foreground">Tokens</dt>
-            <dd className="font-mono text-xs/5 tabular-nums">
+            </DetailRow>
+            <DetailRow label="Started">{formatDateTime(run.startedAt)}</DetailRow>
+            {run.endedAt && <DetailRow label="Finished">
+              {formatDateTime(run.endedAt)}{took !== undefined && <span className="text-muted-foreground"> · {formatDuration(took)}</span>}
+            </DetailRow>}
+            <DetailRow label="Tokens" className="font-mono text-xs/5 tabular-nums">
               {usage.inputTokens || usage.outputTokens ? `${formatTokens(usage.inputTokens)} in · ${formatTokens(usage.outputTokens)} out` : <EmptyCell className="font-sans" />}
-            </dd>
-            <dt className="text-muted-foreground">Cost</dt>
-            <dd className="font-mono text-xs/5 tabular-nums">{formatUsdPrecise(usage.costUsd)}</dd>
-            {usage.vmMs > 0 && (
-              <>
-                <dt className="text-muted-foreground">Running time</dt>
-                <dd className="tabular-nums">{formatDuration(usage.vmMs)}</dd>
-              </>
-            )}
-            {run.actor && (
-              <>
-                <dt className="text-muted-foreground">Started by</dt>
-                {run.actor === "schedule"
-                  ? <dd>Schedule</dd>
-                  : <dd className="font-mono text-xs/5 break-all">{run.actor}</dd>}
-              </>
-            )}
+            </DetailRow>
+            <DetailRow label="Cost" className="font-mono text-xs/5 tabular-nums">{formatUsdPrecise(usage.costUsd)}</DetailRow>
+            {usage.vmMs > 0 && <DetailRow label="Running time" className="tabular-nums">{formatDuration(usage.vmMs)}</DetailRow>}
+            {run.actor && <DetailRow label="Started by" className={run.actor === "schedule" ? undefined : "font-mono text-xs/5 break-all"}>
+              {run.actor === "schedule" ? "Schedule" : run.actor}
+            </DetailRow>}
           </dl>
         </Part>
       </SheetBody>
@@ -336,8 +322,7 @@ function RunDetail({ agent, run, transcript }: { agent: AgentDetail; run: RunRec
  * message: both say why instead of offering it.
  */
 function RunAgain({ agent, transcript }: { agent: AgentDetail; transcript?: RunTranscript }) {
-  const [sending, setSending] = useState(false);
-  const [error, setError] = useState<string>();
+  const { busy: sending, error, run } = useAsyncAction({ holdOnSuccess: true });
   const prompt = transcript?.prompt;
   const attachments = transcript?.attachments ?? [];
   const asks = agent.lastRun?.status === "input_required" ? agent.lastRun.inputs?.filter(input => input.status === "pending") ?? [] : [];
@@ -347,18 +332,13 @@ function RunAgain({ agent, transcript }: { agent: AgentDetail; transcript?: RunT
 
   async function send() {
     if (!prompt || sending || waiting) return;
-    setSending(true);
-    setError(undefined);
-    try {
+    await run(async () => {
       await api<RunRecord>(`/v2/agents/${encodeURIComponent(agent.id)}/runs`, {
         method: "POST",
         body: { prompt, whileRunning: "queue", wait: false, ...(attachments.length ? { files: attachments } : {}) },
       });
       navigate(`agents/${agent.id}`);
-    } catch (caught) {
-      setError((caught as Error).message);
-      setSending(false);
-    }
+    });
   }
 
   if (!prompt) {
@@ -397,18 +377,9 @@ function RunAgain({ agent, transcript }: { agent: AgentDetail; transcript?: RunT
 
 /** Copies this page's address, which opens this same run for whoever follows it. */
 function CopyLink() {
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useClipboardCopy();
   return (
-    <Button
-      variant="outline"
-      size="sm"
-      className="ml-auto"
-      onClick={async () => {
-        await navigator.clipboard.writeText(location.href);
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1500);
-      }}
-    >
+    <Button variant="outline" size="sm" className="ml-auto" onClick={() => copy(location.href)}>
       {copied ? <Check data-icon="inline-start" /> : <Link2 data-icon="inline-start" />}
       {copied ? "Copied" : "Copy link"}
     </Button>

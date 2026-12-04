@@ -1,9 +1,9 @@
 import * as React from "react"
 import { Dialog as SheetPrimitive } from "@base-ui/react/dialog"
 
-import { DialogDismiss } from "@/components/ui/dialog"
-import { useReturnFocus } from "@/lib/focus"
+import { DialogSurface, DialogTitle } from "@/components/ui/dialog"
 import { cn } from "@/lib/utils"
+import { styledSlot } from "./styled-slot"
 
 /**
  * A panel that slides in from an edge: right (520px) for create and edit forms longer than three fields, left for the
@@ -19,19 +19,6 @@ function Sheet(props: SheetPrimitive.Root.Props) {
 
 function SheetTrigger(props: SheetPrimitive.Trigger.Props) {
   return <SheetPrimitive.Trigger data-slot="sheet-trigger" {...props} />
-}
-
-function SheetOverlay({ className, ...props }: Omit<SheetPrimitive.Backdrop.Props, "className"> & { className?: string }) {
-  return (
-    <SheetPrimitive.Backdrop
-      data-slot="sheet-overlay"
-      className={cn(
-        "fixed inset-0 z-50 bg-black/60 transition-opacity duration-200 ease-out supports-backdrop-filter:backdrop-blur-xs data-starting-style:opacity-0 data-ending-style:opacity-0 data-ending-style:duration-150",
-        className
-      )}
-      {...props}
-    />
-  )
 }
 
 type SheetSide = "right" | "left" | "bottom" | "top"
@@ -57,51 +44,32 @@ function SheetContent({
   side?: SheetSide
   showCloseButton?: boolean
 }) {
-  const returnFocus = useReturnFocus()
   return (
-    <SheetPrimitive.Portal>
-      <SheetOverlay />
-      <SheetPrimitive.Popup
-        ref={returnFocus.ref}
-        finalFocus={returnFocus.finalFocus}
-        data-slot="sheet-content"
-        data-side={side}
-        className={cn(
-          "bg-background text-foreground fixed z-50 flex flex-col text-[13px]/5 shadow-lg outline-none transition-transform duration-200 ease-out data-ending-style:duration-150 data-ending-style:ease-in",
-          sides[side],
-          className
-        )}
-        {...props}
-      >
-        {children}
-        {showCloseButton && <DialogDismiss slot="sheet-close" />}
-      </SheetPrimitive.Popup>
-    </SheetPrimitive.Portal>
+    <DialogSurface surface="sheet" showCloseButton={showCloseButton} data-side={side}
+      className={cn(
+        "bg-background text-foreground fixed z-50 flex flex-col text-[13px]/5 shadow-lg outline-none transition-transform duration-200 ease-out data-ending-style:duration-150 data-ending-style:ease-in",
+        sides[side],
+        className
+      )}
+      {...props}
+    >
+      {children}
+    </DialogSurface>
   )
 }
 
-function SheetHeader({ className, ...props }: React.ComponentProps<"div">) {
-  return <div data-slot="sheet-header" className={cn("flex shrink-0 flex-col gap-1 border-b px-5 pt-5 pb-4 pr-14", className)} {...props} />
-}
+const SheetHeader = styledSlot("div", "sheet-header", "flex shrink-0 flex-col gap-1 border-b px-5 pt-5 pb-4 pr-14")
 
 /** The scrolling middle of a sheet. */
-function SheetBody({ className, ...props }: React.ComponentProps<"div">) {
-  return <div data-slot="sheet-body" className={cn("flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto overscroll-contain px-5 py-5", className)} {...props} />
-}
+const SheetBody = styledSlot("div", "sheet-body", "flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto overscroll-contain px-5 py-5")
 
 /** Actions at the foot of a sheet: Cancel first, the primary last (rightmost; topmost on phones). */
-function SheetFooter({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="sheet-footer"
-      className={cn("mt-auto flex shrink-0 flex-col-reverse gap-2 border-t px-5 py-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:flex-row sm:justify-end", className)}
-      {...props}
-    />
-  )
-}
+const SheetFooter = styledSlot("div", "sheet-footer",
+  "mt-auto flex shrink-0 flex-col-reverse gap-2 border-t px-5 py-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:flex-row sm:justify-end",
+)
 
-function SheetTitle({ className, ...props }: Omit<SheetPrimitive.Title.Props, "className"> & { className?: string }) {
-  return <SheetPrimitive.Title data-slot="sheet-title" className={cn("text-[15px]/[22px] font-semibold", className)} {...props} />
+function SheetTitle(props: React.ComponentProps<typeof DialogTitle>) {
+  return <DialogTitle data-slot="sheet-title" {...props} />
 }
 
 function SheetDescription({ className, ...props }: Omit<SheetPrimitive.Description.Props, "className"> & { className?: string }) {

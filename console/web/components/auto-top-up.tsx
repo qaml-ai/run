@@ -1,10 +1,7 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { CircleCheck, TriangleAlert } from "lucide-react";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import {
-  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
-  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
+import { AlertDialog, AlertDialogConfirmation } from "@/components/ui/alert-dialog";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
@@ -13,11 +10,12 @@ import { Switch } from "@/components/ui/switch";
 import { ErrorAlert } from "@/components/common";
 import { InfoTip } from "@/components/info-tip";
 import { SettingsRow, SettingsRows, SettingsSection } from "@/components/settings-section";
+import { useAsyncAction } from "@/hooks/use-async-action";
 import { api, type AutoTopUp, type AutoTopUpOffReason, type Billing } from "@/lib/api";
 import { revealFirstInvalid } from "@/lib/focus";
 import { formatUsd } from "@/lib/format";
 import { Link } from "@/lib/router";
-import { cn } from "@/lib/utils";
+import { cn, errorMessage } from "@/lib/utils";
 
 const SUPPORT = "support@camelai.com";
 const LINK = "text-foreground decoration-foreground/30 hover:decoration-foreground underline underline-offset-4 outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background";
@@ -88,8 +86,7 @@ function TopUpDialog({ state, balanceUsd, onClose, onSaved }: {
   const [threshold, setThreshold] = useState(fieldValue(state.thresholdUsd));
   const [amount, setAmount] = useState(fieldValue(state.amountUsd));
   const [checked, setChecked] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
+  const { busy, error, run } = useAsyncAction({ formatError: errorMessage, holdOnSuccess: true });
   const below = dollars(threshold);
   const add = dollars(amount);
   const thresholdError = !(below >= 1 && below <= 1000) ? "Enter an amount from $1 to $1,000." : undefined;
@@ -108,16 +105,11 @@ function TopUpDialog({ state, balanceUsd, onClose, onSaved }: {
       revealFirstInvalid(event.currentTarget);
       return;
     }
-    setBusy(true);
-    setError(undefined);
-    try {
+    await run(async () => {
       await api("/v2/billing/auto-top-up", { method: "PATCH", body: { thresholdUsd: below, amountUsd: add } });
       onSaved();
       onClose();
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught));
-      setBusy(false);
-    }
+    });
   }
 
   return (
@@ -182,22 +174,18 @@ function TurnOnDialog({ state, balanceUsd, open, onOpenChange, onConfirm }: {
   const charge = topUpCharge(state.amountUsd);
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>Turn on and charge {formatUsd(charge.total)} now?</AlertDialogTitle>
-          <AlertDialogDescription>
-            Your credit, <span className="font-mono tabular-nums">{formatUsd(balanceUsd)}</span>, is already below{" "}
-            <span className="font-mono tabular-nums">{formatUsd(state.thresholdUsd)}</span>. Turning it on charges{" "}
-            {state.card ? <CardName card={state.card} /> : "your card"} right away:{" "}
-            <span className="font-mono tabular-nums">{formatUsd(state.amountUsd)}</span> of credit and the{" "}
-            <span className="font-mono tabular-nums">{formatUsd(charge.fee)}</span> processing fee.
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel>Cancel</AlertDialogCancel>
-          <AlertDialogAction onClick={onConfirm}>Turn on and charge {formatUsd(charge.total)}</AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
+      <AlertDialogConfirmation
+        title={<>Turn on and charge {formatUsd(charge.total)} now?</>}
+        description={<>
+          Your credit, <span className="font-mono tabular-nums">{formatUsd(balanceUsd)}</span>, is already below{" "}
+          <span className="font-mono tabular-nums">{formatUsd(state.thresholdUsd)}</span>. Turning it on charges{" "}
+          {state.card ? <CardName card={state.card} /> : "your card"} right away:{" "}
+          <span className="font-mono tabular-nums">{formatUsd(state.amountUsd)}</span> of credit and the{" "}
+          <span className="font-mono tabular-nums">{formatUsd(charge.fee)}</span> processing fee.
+        </>}
+        confirm={<>Turn on and charge {formatUsd(charge.total)}</>}
+        onConfirm={onConfirm}
+      />
     </AlertDialog>
   );
 }
@@ -210,18 +198,13 @@ function RemoveCardDialog({ card, open, onOpenChange, onConfirm }: {
 }) {
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>Remove this card?</AlertDialogTitle>
-          <AlertDialogDescription>
-            <CardName card={card} /> won't be charged again, and auto top-up turns off. Your credit stays as it is.
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel>Cancel</AlertDialogCancel>
-          <AlertDialogAction variant="destructive" onClick={onConfirm}>Remove card</AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
+      <AlertDialogConfirmation
+        title="Remove this card?"
+        description={<><CardName card={card} /> won't be charged again, and auto top-up turns off. Your credit stays as it is.</>}
+        confirm="Remove card"
+        variant="destructive"
+        onConfirm={onConfirm}
+      />
     </AlertDialog>
   );
 }
@@ -265,8 +248,7 @@ function useCardReturn(onDone: () => void) {
 
 /** Settings › Billing's Auto top-up section. The caller renders it only when `/v2/billing` reports `autoTopUp`. */
 export function AutoTopUpSection({ state, billing, reload }: { state: AutoTopUp; billing: Billing; reload: () => void }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
+  const { busy, error, run: act } = useAsyncAction({ formatError: errorMessage });
   const [editing, setEditing] = useState(false);
   const [confirmingOn, setConfirmingOn] = useState(false);
   const [removing, setRemoving] = useState(false);
@@ -278,18 +260,10 @@ export function AutoTopUpSection({ state, billing, reload }: { state: AutoTopUp;
   const canTurnOn = !!state.card && !state.locked && !noCap && !unconfirmed;
   const failed = offForFailure(state);
 
-  async function run(work: () => Promise<unknown>) {
-    setBusy(true);
-    setError(undefined);
-    try {
-      await work();
-      reload();
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught));
-    } finally {
-      setBusy(false);
-    }
-  }
+  const run = (work: () => Promise<unknown>) => act(async () => {
+    await work();
+    reload();
+  });
 
   const patch = (body: Record<string, unknown>) => run(() => api("/v2/billing/auto-top-up", { method: "PATCH", body }));
   // At the cap it waits, so turning on charges nothing yet.
@@ -426,8 +400,7 @@ export function AutoTopUpSection({ state, billing, reload }: { state: AutoTopUp;
  * off" turns it off on purpose, which ends the notice.
  */
 export function AutoTopUpAlert({ billing, hide, onChanged }: { billing?: Billing; hide?: boolean; onChanged: () => void }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
+  const { busy, error, run } = useAsyncAction({ formatError: errorMessage });
   const state = billing?.autoTopUp;
   if (hide || !state || !offForFailure(state) || !state.offReason) return null;
   const reason = capitalized(REASONS[state.offReason as keyof typeof REASONS]);
@@ -441,18 +414,10 @@ export function AutoTopUpAlert({ billing, hide, onChanged }: { billing?: Billing
         ? `${reason}. Replace the card in Billing.`
         : `${reason}. Credit won't be added automatically until it's back on.`;
 
-  async function keepOff() {
-    setBusy(true);
-    setError(undefined);
-    try {
-      await api("/v2/billing/auto-top-up", { method: "PATCH", body: { enabled: false } });
-      onChanged();
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught));
-    } finally {
-      setBusy(false);
-    }
-  }
+  const keepOff = () => run(async () => {
+    await api("/v2/billing/auto-top-up", { method: "PATCH", body: { enabled: false } });
+    onChanged();
+  });
 
   return (
     <Alert variant="warning" className="mb-6">

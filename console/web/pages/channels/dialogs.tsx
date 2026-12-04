@@ -1,13 +1,10 @@
 import { useRef } from "react";
-import { Loader2 } from "lucide-react";
-import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFormActions, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { ErrorAlert } from "@/components/common";
 import type { Channel } from "@/lib/api";
-import { ExternalButton, botFather, invalidProps, Field, SecretInput } from "./shared";
+import { SecretField } from "./fields";
+import { ExternalButton, botFather } from "./shared";
 import { useChannelCredentials } from "./use-channel-credentials";
-
-// ---- reconnect a channel its platform turned off
 
 /**
  * A channel Slack or Telegram turned off (the app was uninstalled, its token revoked) comes back with a new bot token.
@@ -45,40 +42,17 @@ export function ReconnectDialog({ channel, reason, onClose, onReconnected }: {
           <ErrorAlert error={error} title="Nothing was saved" className="mb-0" />
           {/* The app's own page, not the manifest link: that would make a second app. */}
           {slack && <div><ExternalButton href="https://api.slack.com/apps" variant="outline">Open your Slack apps</ExternalButton></div>}
-          <Field
-            id={tokenId}
-            label="Bot token"
-            error={tokenError}
+          <SecretField
+            id={tokenId} kind={kind} field="botToken" inputRef={tokenRef} value={botToken} error={tokenError} onChange={changeToken}
             help={slack
               ? <>In the app, under <strong className="font-medium">OAuth &amp; Permissions</strong>{reason === "signature" ? "" : ", after you reinstall it"}.</>
               : <>Send <code className="text-foreground font-mono">/token</code> to {botFather} and pick this bot.</>}
-          >
-            <SecretInput
-              ref={tokenRef}
-              id={tokenId}
-              placeholder={slack ? "xoxb-…" : "123456789:AA…"}
-              value={botToken}
-              {...invalidProps(tokenError, tokenId)}
-              onChange={event => changeToken(event.target.value)}
-            />
-          </Field>
+          />
           {slack && (
-            <Field id={secretId} label="Signing secret" error={secretError} help={<>In the app, under <strong className="font-medium">Basic Information</strong>.</>}>
-              <SecretInput
-                id={secretId}
-                label="signing secret"
-                value={signingSecret}
-                {...invalidProps(secretError, secretId)}
-                onChange={event => changeSecret(event.target.value)}
-              />
-            </Field>
+            <SecretField id={secretId} kind={kind} field="signingSecret" value={signingSecret} error={secretError} onChange={changeSecret}
+              help={<>In the app, under <strong className="font-medium">Basic Information</strong>.</>} />
           )}
-          <DialogFooter>
-            <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
-            <Button type="submit" disabled={busy}>
-              {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}{reason === "signature" ? "Save the keys" : "Reconnect"}
-            </Button>
-          </DialogFooter>
+          <DialogFormActions busy={busy} onCancel={onClose}>{reason === "signature" ? "Save the keys" : "Reconnect"}</DialogFormActions>
         </form>
       </DialogContent>
     </Dialog>

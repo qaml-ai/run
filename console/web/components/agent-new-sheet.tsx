@@ -2,18 +2,16 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ArrowUpRight, Loader2 } from "lucide-react";
 import { Advanced } from "@/components/advanced";
 import { AgentCode } from "@/components/agent-code";
+import { AgentSetupFields } from "@/components/agent-setup-fields";
 import { ErrorAlert } from "@/components/common";
 import { Disclosure } from "@/components/disclosure";
 import { InfoTip } from "@/components/info-tip";
-import { ModelCombobox } from "@/components/model-combobox";
 import { useSheetGuard } from "@/components/sheet-guard";
-import { ToolPicker } from "@/components/tool-picker";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
-import { Textarea } from "@/components/ui/textarea";
 import { createAgentSnippets, newAgentBody } from "@/lib/agent-code";
 import { AGENT_IS, AGENT_PATTERNS } from "@/lib/agents";
 import {
@@ -258,33 +256,18 @@ function NewAgentForm({ agents, onState, onLeave, onCancel, onCreated }: {
         </div>}
 
         {ownSetup && (
-          <>
-            <div className="grid gap-2">
-              <Label htmlFor="agent-model">Model</Label>
-              <ModelCombobox
-                id="agent-model"
-                value={model}
-                onChange={setModel}
-                models={models.data}
-                defaultOption={{ label: "Account default", model: accountDefault, value: "" }}
-              />
-              {!model && <p className="text-muted-foreground text-xs/4">Changes when you change the account default.</p>}
-            </div>
-            <div className="grid gap-2">
-              <Label htmlFor="agent-instructions" optional>Instructions</Label>
-              <Textarea
-                id="agent-instructions"
-                rows={4}
-                placeholder="You are a concise, helpful assistant."
-                value={instructions}
-                onChange={event => setInstructions(event.target.value)}
-              />
-            </div>
-            <div className="grid gap-2">
-              <span className="text-[13px]/5 font-medium">Tools</span>
-              <ToolPicker value={builtins} onChange={setBuiltins} />
-            </div>
-          </>
+          <AgentSetupFields
+            prefix="agent"
+            accountDefault={accountDefault}
+            model={{ value: model, onChange: setModel, models: models.data }}
+            modelNote={!model && <p className="text-muted-foreground text-xs/4">Changes when you change the account default.</p>}
+            optionalInstructions
+            instructions={{
+              rows: 4, placeholder: "You are a concise, helpful assistant.",
+              value: instructions, onChange: event => setInstructions(event.target.value),
+            }}
+            tools={{ value: builtins, onChange: setBuiltins }}
+          />
         )}
 
         <Advanced contents="repository">

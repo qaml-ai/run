@@ -6,7 +6,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFormActions, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { api, ApiError } from "@/lib/api";
@@ -96,8 +96,11 @@ export function DuplicateAgentDialog({ agent, open, onOpenChange }: {
   onOpenChange: (open: boolean) => void;
 }) {
   const [name, setName] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
+  const key = name.trim();
+  const { busy, error, setError, run } = useAsyncAction({
+    formatError: caught => caught instanceof ApiError && caught.status === 409
+      ? `An agent named ${key} already exists. Pick another name.` : (caught as Error).message,
+  });
   useEffect(() => {
     if (!open) return;
     setName(`${agent.key}-copy`);
@@ -106,22 +109,15 @@ export function DuplicateAgentDialog({ agent, open, onOpenChange }: {
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    const key = name.trim();
     if (!key) {
       setError("Give the copy a name.");
       return;
     }
-    setBusy(true);
-    setError(undefined);
-    try {
+    await run(async () => {
       const copy = await api<{ id: string }>(`/v2/agents/${encodeURIComponent(agent.id)}/fork`, { method: "POST", body: { key } });
       onOpenChange(false);
       navigate(`agents/${copy.id}`);
-    } catch (caught) {
-      setError(caught instanceof ApiError && caught.status === 409 ? `An agent named ${key} already exists. Pick another name.` : (caught as Error).message);
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   return (
@@ -147,13 +143,7 @@ export function DuplicateAgentDialog({ agent, open, onOpenChange }: {
             />
             {error && <p id="duplicate-error" role="alert" className="text-destructive text-[13px]/5">{error}</p>}
           </div>
-          <DialogFooter>
-            <Button type="button" variant="outline" disabled={busy} onClick={() => onOpenChange(false)}>Cancel</Button>
-            <Button type="submit" disabled={busy}>
-              {busy && <Loader2 className="animate-spin" data-icon="inline-start" />}
-              Duplicate
-            </Button>
-          </DialogFooter>
+          <DialogFormActions busy={busy} onCancel={() => onOpenChange(false)} cancelDisabled={busy}>Duplicate</DialogFormActions>
         </form>
       </DialogContent>
     </Dialog>

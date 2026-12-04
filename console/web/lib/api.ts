@@ -2,7 +2,7 @@ import * as Schema from "effect/Schema";
 import { AgentLatestRunSchema, AgentListSchema, AgentPageSchema, AgentSummarySchema } from "./agents";
 import { ProviderEntrySchema } from "./providers";
 import { AgentUsageSchema, UsageByAgentResponseSchema, UsageDaySchema, UsageResponseSchema, UsageTotalsSchema } from "./usage";
-import { request, useConsoleApi, type RequestOptions } from "./effect-runtime";
+import { request, requestMethod, useConsoleApi, type RequestOptions } from "./effect-runtime";
 
 export { ApiError, pollWhileVisible } from "./effect-runtime";
 
@@ -24,10 +24,9 @@ export function v2Path(path: string): string {
 
 type ApiOptions = Pick<RequestOptions, "method" | "body" | "headers" | "signal">;
 
-export async function api<T = any>(path: string, init: ApiOptions = {}): Promise<T> {
+export async function api<T = unknown>(path: string, init: ApiOptions = {}): Promise<T> {
   const target = v2Path(path);
-  const method = init.method ?? (init.body === undefined ? "GET" : "POST");
-  return (await request(target, init, responseSchema<T>(target, method))).value;
+  return (await request(target, init, responseSchema<T>(target, requestMethod(init)))).value;
 }
 
 export function useApi<T>(path: string | undefined, intervalMs?: number) {

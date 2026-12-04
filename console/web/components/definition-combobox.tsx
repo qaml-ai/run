@@ -1,7 +1,6 @@
 import { useMemo, useState } from "react";
 import { Combobox } from "@base-ui/react/combobox";
-import { ChevronsUpDown } from "lucide-react";
-import { PickerPopup, PickerGroupLabel, PickerIndicator } from "./combobox-parts";
+import { PickerGroup, PickerIndicator, PickerList, PickerPopup, PickerTrigger } from "./combobox-parts";
 import { cn } from "@/lib/utils";
 
 /** One row of a `DefinitionCombobox`. */
@@ -96,43 +95,23 @@ export function DefinitionCombobox({
       disabled={disabled}
       autoHighlight
     >
-      <Combobox.Trigger
-        id={id}
-        {...aria}
-        className={cn(
-          "border-input bg-input/20 hover:bg-input/40 data-popup-open:border-ring aria-invalid:border-destructive aria-invalid:ring-2 aria-invalid:ring-destructive/20 dark:bg-input/30 dark:hover:bg-input/50 flex h-8 w-full min-w-0 cursor-pointer items-center gap-2 border px-2.5 text-left text-[13px]/5 outline-none focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring transition-[background-color,border-color,box-shadow] disabled:cursor-not-allowed disabled:opacity-50",
-          className,
+      <PickerTrigger<DefinitionOption> id={id} {...aria} className={className} placeholder={placeholder} invalidRing>
+        {option => (
+          <span className="min-w-0 flex-1 truncate">
+            <span className={cn(option.mono && "font-mono")}>{option.label}</span>
+            {option.chosenMeta && <span className="text-muted-foreground"> · {option.chosenMeta}</span>}
+          </span>
         )}
-      >
-        <Combobox.Value>
-          {(option: DefinitionOption | null) => option
-            ? (
-              <span className="min-w-0 flex-1 truncate">
-                <span className={cn(option.mono && "font-mono")}>{option.label}</span>
-                {option.chosenMeta && <span className="text-muted-foreground"> · {option.chosenMeta}</span>}
-              </span>
-            )
-            : <span className="text-placeholder min-w-0 flex-1 truncate">{placeholder}</span>}
-        </Combobox.Value>
-        <ChevronsUpDown className="text-muted-foreground size-3.5 shrink-0" aria-hidden="true" />
-      </Combobox.Trigger>
+      </PickerTrigger>
       <PickerPopup label={label} searchPlaceholder={searchPlaceholder} className="min-w-64" empty={empty}>
-        <Combobox.List className="max-h-[min(20rem,calc(var(--available-height)-4rem))] scroll-py-1 overflow-y-auto overscroll-contain p-1 empty:hidden">
+        <PickerList className="max-h-[min(20rem,calc(var(--available-height)-4rem))]">
           {(group: OptionGroup) => (
-            <Combobox.Group
-              key={group.value}
-              items={group.items}
-              className={cn("pb-1 last:pb-0", group.value === TOP && "mb-1 border-b last:mb-0 last:border-b-0")}
-            >
-              {group.value !== TOP && (
-                <PickerGroupLabel>{group.value}</PickerGroupLabel>
-              )}
-              <Combobox.Collection>
-                {(option: DefinitionOption) => <OptionRow key={option.value} option={option} />}
-              </Combobox.Collection>
-            </Combobox.Group>
+            <PickerGroup key={group.value} items={group.items} label={group.value === TOP ? undefined : group.value}
+              className={cn("pb-1 last:pb-0", group.value === TOP && "mb-1 border-b last:mb-0 last:border-b-0")}>
+              {option => <OptionRow key={option.value} option={option} />}
+            </PickerGroup>
           )}
-        </Combobox.List>
+        </PickerList>
         {loading && <div className="text-muted-foreground border-t px-3 py-2.5 text-[13px]/5">{loading}</div>}
       </PickerPopup>
     </Combobox.Root>

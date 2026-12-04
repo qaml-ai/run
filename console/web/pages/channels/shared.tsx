@@ -1,7 +1,8 @@
 import { useEffect, useState, type ComponentProps, type ReactNode } from "react";
 import {
-  AlertTriangle, ArrowUpRight, Check, Copy, ExternalLink, Eye, EyeOff, Globe, Link2, Mail, Power, Send, Slack, Trash2, type LucideIcon,
+  AlertTriangle, ArrowUpRight, Check, Copy, ExternalLink, Eye, EyeOff, Globe, Link2, Loader2, Mail, Power, Send, Slack, Trash2, type LucideIcon,
 } from "lucide-react";
+import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
@@ -17,11 +18,8 @@ import { cn } from "@/lib/utils";
 
 /**
  * Integrations › Channels: where messages come in. Telegram, Slack (your own app, made from a manifest), email (an
- * address of its own) and HTTP (your app posts) run on the channel core; older Slack-webhook, email-webhook and plain
- * HTTP rows still list, open, test and delete. API: /v2/channels (docs/guides/channels.md).
- *
- * A channel's sheet reads top to bottom: its state (the list's word, beside its name) with at most one alert and that
- * state's one action; where people reach it; a test; its activity; then details and limits, folded.
+ * address of its own) and HTTP (your app posts) run on the channel core. Older webhook rows still list, open, test
+ * and delete. API: /v2/channels (docs/guides/channels.md).
  */
 
 export type Kind = ChannelAdapter;
@@ -164,18 +162,14 @@ export function channelStatus(channel: Channel, paired?: boolean): StatusDisplay
 const ATTENTION: Record<string, number> = { "Needs setup": 0, Disconnected: 1, "Can't reply": 2, "Not paired": 3 };
 export const attentionRank = (channel: Channel) => ATTENTION[channelStatus(channel).label] ?? 4;
 
-/**
- * What forwarding mail to an email channel does, for its access: forwarded mail keeps its original sender, so the
- * channel answers it only when Who can use it lets that sender in.
- */
 export function emailReachHelp(channel: Channel, domain?: string) {
   const forwarding = "Email it, or forward your own address to it. Gmail and Google Workspace forwarding can't be confirmed yet. Forwarded mail keeps its original sender, and replies go to them from this address";
-  switch (channel.access?.mode) {
-    case "anyone": return `${forwarding}: the agent answers your customers.`;
-    case "allowlist": return `${forwarding}, but only senders on the allowlist get an answer. To answer your customers, set Who can use it to Anyone under Edit.`;
-    case "workspace": return `${forwarding}, but only senders at ${domain ?? "your domain"} get an answer. To answer your customers, set Who can use it to Anyone under Edit.`;
-    default: return `${forwarding}, but only your own address gets an answer. To answer your customers, set Who can use it to Anyone under Edit.`;
-  }
+  const mode = channel.access?.mode;
+  if (mode === "anyone") return `${forwarding}: the agent answers your customers.`;
+  const allowed = mode === "allowlist" ? "senders on the allowlist get"
+    : mode === "workspace" ? `senders at ${domain ?? "your domain"} get`
+    : "your own address gets";
+  return `${forwarding}, but only ${allowed} an answer. To answer your customers, set Who can use it to Anyone under Edit.`;
 }
 
 /** Who reaches a Slack channel, and how, for its access. */
@@ -626,6 +620,26 @@ export function CopyField({ label, value, help, copyLabel }: { label?: string; v
   );
 }
 
+export function BusyButton({ busy, children, ...props }: ComponentProps<typeof Button> & { busy: boolean }) {
+  return <Button {...props}>{busy && <Loader2 data-icon="inline-start" className="animate-spin" />}{children}</Button>;
+}
+
+export function WarningAlert({ title, children, action, className }: {
+  title: ReactNode;
+  children: ReactNode;
+  action?: ReactNode;
+  className?: string;
+}) {
+  return (
+    <Alert variant="warning" className={className}>
+      <AlertTriangle />
+      <AlertTitle>{title}</AlertTitle>
+      <AlertDescription>{children}</AlertDescription>
+      {action && <AlertAction>{action}</AlertAction>}
+    </Alert>
+  );
+}
+
 /** A live wait (pairing, Slack's first message): the signal-blue pixel Get started uses for "waiting". */
 export function LiveLine({ children }: { children: ReactNode }) {
   return (
@@ -727,35 +741,28 @@ export function useTabVisible() {
   return visible;
 }
 
-/** A per-browser flag (Slack setup seen finished), when storage allows it. */
-export const readFlag = (key: string) => {
+function readStorage(key: string) {
   try {
-    return localStorage.getItem(key) === "1";
+    return localStorage.getItem(key);
   } catch {
-    return false;
+    return null;
   }
-};
-export const writeFlag = (key: string) => {
-  try {
-    localStorage.setItem(key, "1");
-  } catch {
-    // Private mode: it's remembered for this sheet only.
-  }
-};
+}
 
-/** A per-browser number (the newest undelivered reply dismissed), 0 when storage has none or refuses. */
-export const readNumber = (key: string) => {
+function writeStorage(key: string, value: string) {
   try {
-    const value = Number(localStorage.getItem(key));
-    return Number.isFinite(value) && value > 0 ? value : 0;
-  } catch {
-    return 0;
-  }
-};
-export const writeNumber = (key: string, value: number) => {
-  try {
-    localStorage.setItem(key, String(value));
+    localStorage.setItem(key, value);
   } catch {
     // Private mode: it's remembered for this sheet only.
   }
+}
+
+export const readFlag = (key: string) => readStorage(key) === "1";
+export const writeFlag = (key: string) => writeStorage(key, "1");
+
+/** The newest undelivered reply dismissed, or 0 when storage has none. */
+export const readNumber = (key: string) => {
+  const value = Number(readStorage(key));
+  return Number.isFinite(value) && value > 0 ? value : 0;
 };
+export const writeNumber = (key: string, value: number) => writeStorage(key, String(value));

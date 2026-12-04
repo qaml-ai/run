@@ -6,33 +6,22 @@ import { Dialog as DialogPrimitive } from "@base-ui/react/dialog"
 import { useReturnFocus } from "@/lib/focus"
 import { cn } from "@/lib/utils"
 import { Button } from "@/components/ui/button"
-import { XIcon } from "lucide-react"
+import { Loader2, XIcon } from "lucide-react"
+import { styledSlot } from "./styled-slot"
 
-function Dialog({
-  ...props
-}: React.ComponentProps<typeof DialogPrimitive.Root>) {
+function Dialog(props: DialogPrimitive.Root.Props) {
   return <DialogPrimitive.Root data-slot="dialog" {...props} />
 }
 
-function DialogTrigger({
-  ...props
-}: React.ComponentProps<typeof DialogPrimitive.Trigger>) {
+function DialogTrigger(props: DialogPrimitive.Trigger.Props) {
   return <DialogPrimitive.Trigger data-slot="dialog-trigger" {...props} />
 }
 
-function DialogPortal({
-  ...props
-}: React.ComponentProps<typeof DialogPrimitive.Portal>) {
-  return <DialogPrimitive.Portal data-slot="dialog-portal" {...props} />
-}
-
-function DialogClose({
-  ...props
-}: React.ComponentProps<typeof DialogPrimitive.Close>) {
+function DialogClose(props: DialogPrimitive.Close.Props) {
   return <DialogPrimitive.Close data-slot="dialog-close" {...props} />
 }
 
-export function DialogDismiss({ slot }: { slot: "dialog-close" | "sheet-close" }) {
+function DialogDismiss({ slot }: { slot: "dialog-close" | "sheet-close" }) {
   return (
     <DialogPrimitive.Close
       data-slot={slot}
@@ -44,19 +33,27 @@ export function DialogDismiss({ slot }: { slot: "dialog-close" | "sheet-close" }
   )
 }
 
-function DialogOverlay({
-  className,
-  ...props
-}: React.ComponentProps<typeof DialogPrimitive.Backdrop> & { className?: string }) {
+export function DialogSurface({ surface, children, showCloseButton, ...props }: React.ComponentProps<typeof DialogPrimitive.Popup> & {
+  surface: "dialog" | "sheet"
+  showCloseButton: boolean
+}) {
+  const returnFocus = useReturnFocus()
+  const sheet = surface === "sheet"
   return (
-    // Drawn for a dialog opened on top of another one or a sheet too (Base UI skips nested backdrops by default): it
-    // dims what's under it and keeps the pointer off it.
-    <DialogPrimitive.Backdrop
-      forceRender
-      data-slot="dialog-overlay"
-      className={cn("data-open:animate-in data-closed:animate-out data-closed:fade-out-0 data-open:fade-in-0 bg-black/70 duration-100 supports-backdrop-filter:backdrop-blur-xs fixed inset-0 isolate z-50", className)}
-      {...props}
-    />
+    <DialogPrimitive.Portal data-slot={sheet ? undefined : "dialog-portal"}>
+      {/* A nested dialog still dims what's underneath and keeps the pointer off it. */}
+      <DialogPrimitive.Backdrop
+        forceRender={sheet ? undefined : true}
+        data-slot={`${surface}-overlay`}
+        className={cn(sheet
+          ? "fixed inset-0 z-50 bg-black/60 transition-opacity duration-200 ease-out supports-backdrop-filter:backdrop-blur-xs data-starting-style:opacity-0 data-ending-style:opacity-0 data-ending-style:duration-150"
+          : "data-open:animate-in data-closed:animate-out data-closed:fade-out-0 data-open:fade-in-0 bg-black/70 duration-100 supports-backdrop-filter:backdrop-blur-xs fixed inset-0 isolate z-50")}
+      />
+      <DialogPrimitive.Popup ref={returnFocus.ref} finalFocus={returnFocus.finalFocus} data-slot={`${surface}-content`} {...props}>
+        {children}
+        {showCloseButton && <DialogDismiss slot={`${surface}-close`} />}
+      </DialogPrimitive.Popup>
+    </DialogPrimitive.Portal>
   )
 }
 
@@ -79,36 +76,38 @@ function DialogContent({
   /** On phones: stay a centred dialog (the default), or rise from the bottom as a sheet. */
   mobile?: "dialog" | "sheet"
 }) {
-  const returnFocus = useReturnFocus()
   return (
-    <DialogPortal>
-      <DialogOverlay />
-      <DialogPrimitive.Popup
-        ref={returnFocus.ref}
-        finalFocus={returnFocus.finalFocus}
-        data-slot="dialog-content"
-        data-mobile={mobile}
-        className={cn(
-          "group/dialog bg-popover text-popover-foreground data-open:animate-in data-closed:animate-out data-closed:fade-out-0 data-open:fade-in-0 data-closed:zoom-out-95 data-open:zoom-in-95 grid max-w-[calc(100%-2rem)] gap-5 rounded-none border p-5 text-[13px]/5 shadow-lg duration-100 sm:max-w-md fixed top-1/2 left-1/2 z-50 w-full -translate-x-1/2 -translate-y-1/2",
-          mobile === "sheet" && mobileSheet,
-          className
-        )}
-        {...props}
-      >
-        {children}
-        {showCloseButton && <DialogDismiss slot="dialog-close" />}
-      </DialogPrimitive.Popup>
-    </DialogPortal>
+    <DialogSurface surface="dialog" showCloseButton={showCloseButton} data-mobile={mobile}
+      className={cn(
+        "group/dialog bg-popover text-popover-foreground data-open:animate-in data-closed:animate-out data-closed:fade-out-0 data-open:fade-in-0 data-closed:zoom-out-95 data-open:zoom-in-95 grid max-w-[calc(100%-2rem)] gap-5 rounded-none border p-5 text-[13px]/5 shadow-lg duration-100 sm:max-w-md fixed top-1/2 left-1/2 z-50 w-full -translate-x-1/2 -translate-y-1/2",
+        mobile === "sheet" && mobileSheet,
+        className
+      )}
+      {...props}
+    >
+      {children}
+    </DialogSurface>
   )
 }
 
-function DialogHeader({ className, ...props }: React.ComponentProps<"div">) {
+const DialogHeader = styledSlot("div", "dialog-header", "flex flex-col gap-1 pr-8")
+
+export function DialogFormActions({ children, busy, onCancel, cancelDisabled, submitDisabled = busy, inlineIcon = true }: {
+  children: React.ReactNode
+  busy: boolean
+  onCancel: () => void
+  cancelDisabled?: boolean
+  submitDisabled?: boolean
+  inlineIcon?: boolean
+}) {
   return (
-    <div
-      data-slot="dialog-header"
-      className={cn("flex flex-col gap-1 pr-8", className)}
-      {...props}
-    />
+    <DialogFooter>
+      <Button type="button" variant="outline" disabled={cancelDisabled} onClick={onCancel}>Cancel</Button>
+      <Button type="submit" disabled={submitDisabled}>
+        {busy && <Loader2 className="animate-spin" data-icon={inlineIcon ? "inline-start" : undefined} />}
+        {children}
+      </Button>
+    </DialogFooter>
   )
 }
 

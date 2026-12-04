@@ -23,10 +23,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Disclosure } from "@/components/disclosure";
-import {
-  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter,
-  AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
-} from "@/components/ui/alert-dialog";
+import { AlertDialog, AlertDialogConfirmation, AlertDialogTrigger } from "@/components/ui/alert-dialog";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/hover-card";
 import { Input } from "@/components/ui/input";
@@ -111,12 +108,21 @@ function Section({ id, title, note, children }: { id: string; title: string; not
 }
 
 /** A demo area: the page ground with a hairline frame, so components sit where they will live. */
-function Specimen({ children, className }: { children: ReactNode; className?: string }) {
-  return <div className={cn("border border-dashed p-5 sm:p-6", className)}>{children}</div>;
+function Specimen({ children, className, caption }: { children: ReactNode; className?: string; caption?: string }) {
+  return <div className={cn("border border-dashed p-5 sm:p-6", className)}>{caption && <Caption>{caption}</Caption>}{children}</div>;
 }
 
 function Caption({ children }: { children: ReactNode }) {
   return <p className="text-muted-foreground mb-2 text-xs/4">{children}</p>;
+}
+
+function Field({ id, label, optional, children }: { id?: string; label: string; optional?: boolean; children: ReactNode }) {
+  return (
+    <div className="grid gap-2">
+      <Label htmlFor={id} optional={optional}>{label}</Label>
+      {children}
+    </div>
+  );
 }
 
 function TypeSection() {
@@ -154,45 +160,44 @@ function ButtonSection() {
         <table className="w-full min-w-[640px] border-separate border-spacing-y-3 text-left">
           <thead>
             <tr className="text-muted-foreground text-[10px] tracking-[0.18em] uppercase" style={PIXEL_STYLE}>
-              <th className="font-normal">Variant</th><th className="font-normal">lg</th><th className="font-normal">default</th><th className="font-normal">sm</th><th className="font-normal">icon · icon-sm</th>
+              {["Variant", "lg", "default", "sm", "icon · icon-sm"].map(label => <th key={label} className="font-normal">{label}</th>)}
             </tr>
           </thead>
           <tbody>
-            {VARIANTS.map(variant => (
-              <tr key={variant}>
-                <td className="text-muted-foreground pr-4 font-mono text-xs">{variant}</td>
-                <td className="pr-4"><Button variant={variant} size="lg">Run your first agent</Button></td>
-                <td className="pr-4"><Button variant={variant}><Plus data-icon="inline-start" />New agent</Button></td>
-                <td className="pr-4"><Button variant={variant} size="sm">Export CSV</Button></td>
-                <td>
-                  <div className="flex items-center gap-2">
-                    <Button variant={variant} size="icon" aria-label="Copy"><Copy /></Button>
-                    <Button variant={variant} size="icon-sm" aria-label="Copy"><Copy /></Button>
-                  </div>
-                </td>
-              </tr>
-            ))}
-            <tr>
-              <td className="text-muted-foreground pr-4 font-mono text-xs">disabled</td>
-              <td className="pr-4"><Button size="lg" disabled>Run your first agent</Button></td>
-              <td className="pr-4"><Button disabled>New agent</Button></td>
-              <td className="pr-4"><Button size="sm" variant="outline" disabled>Export CSV</Button></td>
-              <td />
-            </tr>
+            {([...VARIANTS, "disabled"] as const).map(label => {
+              const disabled = label === "disabled";
+              const variant = label === "disabled" ? undefined : label;
+              return (
+                <tr key={label}>
+                  <td className="text-muted-foreground pr-4 font-mono text-xs">{label}</td>
+                  <td className="pr-4"><Button variant={variant} size="lg" disabled={disabled}>Run your first agent</Button></td>
+                  <td className="pr-4">
+                    <Button variant={variant} disabled={disabled}>{!disabled && <Plus data-icon="inline-start" />}New agent</Button>
+                  </td>
+                  <td className="pr-4"><Button variant={variant ?? "outline"} size="sm" disabled={disabled}>Export CSV</Button></td>
+                  <td>
+                    {!disabled && (
+                      <div className="flex items-center gap-2">
+                        <Button variant={variant} size="icon" aria-label="Copy"><Copy /></Button>
+                        <Button variant={variant} size="icon-sm" aria-label="Copy"><Copy /></Button>
+                      </div>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </Specimen>
       <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-3">
-        <Specimen>
-          <Caption>40px: Button lg beside PixelButton lg and hero</Caption>
+        <Specimen caption="40px: Button lg beside PixelButton lg and hero">
           <div className="flex flex-wrap items-center gap-2">
             <Button size="lg">Create API key</Button>
             <PixelButton size="lg">Continue</PixelButton>
             <PixelButton size="hero">Sign in</PixelButton>
           </div>
         </Specimen>
-        <Specimen>
-          <Caption>32px: Button, Input, Select and PixelButton line up</Caption>
+        <Specimen caption="32px: Button, Input, Select and PixelButton line up">
           <div className="flex flex-wrap items-center gap-2">
             <Input className="w-36" placeholder="Search agents" aria-label="Search agents" />
             <Select defaultValue="30">
@@ -206,8 +211,7 @@ function ButtonSection() {
             <PixelButton>Pay</PixelButton>
           </div>
         </Specimen>
-        <Specimen>
-          <Caption>28px: toolbar size</Caption>
+        <Specimen caption="28px: toolbar size">
           <div className="flex flex-wrap items-center gap-2">
             <ToggleGroup size="sm" defaultValue={["all"]} aria-label="Show">
               <ToggleGroupItem value="all">All</ToggleGroupItem>
@@ -266,24 +270,19 @@ function FieldSection() {
             <Input id="g-name" className="font-mono" defaultValue="support-triage" />
             <p className="text-muted-foreground text-xs/4">Letters, numbers and dashes.</p>
           </div>
-          <div className="grid gap-2">
-            <Label htmlFor="g-name-empty">Name, empty</Label>
+          <Field id="g-name-empty" label="Name, empty">
             <Input id="g-name-empty" className="font-mono" placeholder="e.g. support-bot" />
-          </div>
-          <div className="grid gap-2">
-            <Label htmlFor="g-model">Model</Label>
+          </Field>
+          <Field id="g-model" label="Model">
             <ModelCombobox id="g-model" value={model} onChange={setModel} models={MODELS} />
-          </div>
-          <div className="grid gap-2">
-            <Label htmlFor="g-model-empty">Model, left empty</Label>
+          </Field>
+          <Field id="g-model-empty" label="Model, left empty">
             <ModelCombobox id="g-model-empty" value={empty} onChange={setEmpty} models={MODELS} />
-          </div>
-          <div className="grid gap-2">
-            <Label htmlFor="g-model-required">Model, required (clearable=false)</Label>
+          </Field>
+          <Field id="g-model-required" label="Model, required (clearable=false)">
             <ModelCombobox id="g-model-required" value={required} onChange={setRequired} models={MODELS} clearable={false} placeholder="Pick a model" />
-          </div>
-          <div className="grid gap-2">
-            <Label htmlFor="g-answers">Answers with (DefinitionCombobox)</Label>
+          </Field>
+          <Field id="g-answers" label="Answers with (DefinitionCombobox)">
             <DefinitionCombobox
               id="g-answers"
               value={answers}
@@ -293,30 +292,25 @@ function FieldSection() {
               label="Definitions and agents"
             />
             <p className="text-muted-foreground text-xs/4">Searchable, at the field's width. The page passes the rows and their groups.</p>
-          </div>
-          <div className="grid gap-2">
-            <Label htmlFor="g-instructions">Instructions</Label>
+          </Field>
+          <Field id="g-instructions" label="Instructions">
             <Textarea id="g-instructions" rows={3} defaultValue="Read new support tickets, tag them and draft a first reply." />
-          </div>
-          <div className="grid gap-2">
-            <Label htmlFor="g-instructions-empty">Instructions, empty</Label>
+          </Field>
+          <Field id="g-instructions-empty" label="Instructions, empty">
             <Textarea id="g-instructions-empty" rows={3} placeholder="You are a concise, helpful assistant." />
-          </div>
-          <div className="grid gap-2">
-            <Label htmlFor="g-limit">Spend limit</Label>
+          </Field>
+          <Field id="g-limit" label="Spend limit">
             <Input id="g-limit" aria-invalid defaultValue="-5" className="w-32 font-mono" />
             <p className="text-destructive text-xs/4">Use an amount above $0.</p>
-          </div>
-          <div className="grid gap-2">
-            <Label htmlFor="g-reply" optional>Reply URL</Label>
+          </Field>
+          <Field id="g-reply" label="Reply URL" optional>
             <Input id="g-reply" className="font-mono" placeholder="https://example.com/replies" />
             <p className="text-muted-foreground text-xs/4">Without one, read the reply from the response.</p>
-          </div>
+          </Field>
           <Advanced contents="repository, model key set" className="border-t pt-4">
-            <div className="grid gap-2">
-              <Label htmlFor="g-adv-keyset" optional>Model key set</Label>
+            <Field id="g-adv-keyset" label="Model key set" optional>
               <Input id="g-adv-keyset" className="font-mono" placeholder="default" />
-            </div>
+            </Field>
           </Advanced>
         </div>
       </Specimen>
@@ -329,8 +323,7 @@ function ChoiceSection() {
   return (
     <Section id="choices" title="Choices" note="Four or fewer short choices are a ToggleGroup, outlined in ink when chosen, never filled black. Choosing a kind before its fields is a RadioGroupCard: the chosen card has a 2px ink border and an 8px ink square. A checked box fills with ink and shows a check. Plain radios only where neither fits.">
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <Specimen>
-          <Caption>Checkbox: off, on, mixed, disabled</Caption>
+        <Specimen caption="Checkbox: off, on, mixed, disabled">
           <div className="flex flex-wrap items-center gap-6">
             <label className="flex items-center gap-2 text-[13px]"><Checkbox />Files</label>
             <label className="flex items-center gap-2 text-[13px]"><Checkbox defaultChecked />Bash</label>
@@ -349,8 +342,7 @@ function ChoiceSection() {
             <Label htmlFor="g-switch">Enabled</Label>
           </div>
         </Specimen>
-        <Specimen>
-          <Caption>RadioGroupCard: pick a kind first</Caption>
+        <Specimen caption="RadioGroupCard: pick a kind first">
           <RadioGroup value={kind} onValueChange={value => setKind(value as string)} aria-label="Channel kind" className="grid-cols-1 sm:grid-cols-2">
             <RadioGroupCard value="telegram" icon={<Send />} title="Telegram" description="A bot people message on Telegram." />
             <RadioGroupCard value="slack" icon={<MessageSquare />} title="Slack" description="Answers @mentions and DMs, through a Slack app you make." />
@@ -384,8 +376,7 @@ function StatusSection() {
   return (
     <Section id="status" title="Status and data" note="Status draws a badge for live or attention states and muted words for normal ones (Idle, Done, Stopped), so a status is never blank. Tag holds data in its own case.">
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <Specimen>
-          <Caption>StatusBadge</Caption>
+        <Specimen caption="StatusBadge">
           <div className="flex flex-wrap items-center gap-3">
             <StatusBadge status={agentStatus({ running: true })} />
             <StatusBadge status={runStatus("failed")} />
@@ -409,8 +400,7 @@ function StatusSection() {
             <span className="text-[13px]">Maya Okafor</span>
           </div>
         </Specimen>
-        <Specimen>
-          <Caption>Tag</Caption>
+        <Specimen caption="Tag">
           <div className="flex flex-wrap items-center gap-2">
             <Tag>support-triage</Tag>
             <Tag>web_fetch</Tag>
@@ -503,8 +493,7 @@ function HeaderSection() {
       <Specimen className="mt-4">
         <PageHeader title="Definitions" docs="definitions" description="Reusable setups for agents: model, instructions and tools." actions={<Button><Plus data-icon="inline-start" />New definition</Button>} className="pb-0" />
       </Specimen>
-      <Specimen className="mt-4">
-        <Caption>A place with link tabs (Integrations): one title, the tabs, then each tab's TabIntro: a sentence and its add action (the same verb as its empty state). Never a second title.</Caption>
+      <Specimen className="mt-4" caption="A place with link tabs (Integrations): one title, the tabs, then each tab's TabIntro: a sentence and its add action (the same verb as its empty state). Never a second title.">
         <IntegrationsHeader active="integrations/channels" />
         <TabIntro action={<Button><Plus data-icon="inline-start" />Add channel</Button>} className="pb-0">
           Each Telegram or Slack message, email or HTTP request starts a run.
@@ -526,6 +515,13 @@ const AGENTS = [
   { key: "invoice-extractor", reply: "Extracted 12 line items from INV-2207.pdf.", running: false, model: "openai/gpt-5-mini", definition: null, ago: 2 * 3600_000 },
   { key: "weekly-digest", reply: "This week: 38 merged PRs, 3 incidents, all resolved.", running: false, model: "gemini/gemini-2.5-flash", definition: "digest", ago: 3 * 86400_000 },
 ];
+
+const SPEND = [
+  ["anthropic/claude-sonnet-4-5", 18.9, "model"],
+  ["openai/gpt-5-mini", 9.12, "model"],
+  ["gemini/gemini-2.5-flash", 4.07, "model"],
+  ["Running time", 3.61, "sandbox"],
+] as const;
 
 function SurfaceSection() {
   return (
@@ -557,17 +553,12 @@ function SurfaceSection() {
             <CardDescription>By spend, last 30 days.</CardDescription>
           </CardHeader>
           <CardContent className="grid gap-2">
-            {[["anthropic/claude-sonnet-4-5", 18.9], ["openai/gpt-5-mini", 9.12], ["gemini/gemini-2.5-flash", 4.07]].map(([id, cost]) => (
-              <div key={id} className="flex items-baseline justify-between gap-3 text-[13px]">
-                <LineLabel line={{ label: id as string, kind: "model" }} />
-                <span className="font-mono tabular-nums">{formatUsd(cost as number)}</span>
+            {SPEND.map(([label, cost, kind]) => (
+              <div key={label} className={cn("flex items-baseline justify-between gap-3 text-[13px]", kind === "sandbox" && "mt-1.5 border-t pt-3.5")}>
+                <LineLabel line={{ label, kind }} />
+                <span className="font-mono tabular-nums">{formatUsd(cost)}</span>
               </div>
             ))}
-            {/* Running time isn't a model: last, under a rule, with its note ("agents at work"). */}
-            <div className="mt-1.5 flex items-baseline justify-between gap-3 border-t pt-3.5 text-[13px]">
-              <LineLabel line={{ label: "Running time", kind: "sandbox" }} />
-              <span className="font-mono tabular-nums">{formatUsd(3.61)}</span>
-            </div>
           </CardContent>
         </Card>
       </div>
@@ -734,28 +725,27 @@ function ToolSection() {
 }
 
 function AlertSection() {
+  const alerts = [
+    [undefined, Info, "Days are UTC", "Spend for today keeps counting until midnight UTC."],
+    ["warning", AlertTriangle, "Saved, but not everything will work yet", "web_search needs a provider key before this agent can use it."],
+    ["destructive", AlertTriangle, "You're out of credit", "Agents on included models can't run until you add more."],
+  ] as const;
   return (
     <Section id="alerts" title="Alerts" note="One component, three tones, on the card ground: no washes, ink words, a 3px rule for warning (ink) and destructive (red).">
       <div className="grid grid-cols-1 gap-3">
-        <Alert>
-          <Info />
-          <AlertTitle>Days are UTC</AlertTitle>
-          <AlertDescription>Spend for today keeps counting until midnight UTC.</AlertDescription>
-        </Alert>
-        <Alert variant="warning">
-          <AlertTriangle />
-          <AlertTitle>Saved, but not everything will work yet</AlertTitle>
-          <AlertDescription>web_search needs a provider key before this agent can use it.</AlertDescription>
-        </Alert>
-        <Alert variant="destructive">
-          <AlertTriangle />
-          <AlertTitle>You're out of credit</AlertTitle>
-          <AlertDescription>Agents on included models can't run until you add more.</AlertDescription>
-          <AlertAction>
-            <Button size="sm">Add credit</Button>
-            <Button size="sm" variant="outline">Use your own model key</Button>
-          </AlertAction>
-        </Alert>
+        {alerts.map(([variant, Icon, title, description]) => (
+          <Alert key={title} variant={variant}>
+            <Icon />
+            <AlertTitle>{title}</AlertTitle>
+            <AlertDescription>{description}</AlertDescription>
+            {variant === "destructive" && (
+              <AlertAction>
+                <Button size="sm">Add credit</Button>
+                <Button size="sm" variant="outline">Use your own model key</Button>
+              </AlertAction>
+            )}
+          </Alert>
+        ))}
         <ErrorAlert error="The agent name is already taken." className="mb-0" />
       </div>
     </Section>
@@ -763,28 +753,26 @@ function AlertSection() {
 }
 
 function DisclosureSection() {
+  const steps = [
+    ["talk", "1. Talk to an agent", "Send a message and watch it answer. Then ask a follow-up: agents remember."],
+    ["key", "2. Create an API key", "One click. You see the key once, so copy it somewhere safe."],
+    ["code", "3. Call your agent from code", "Paste the snippet into a terminal. This step ticks when your code runs the agent."],
+  ];
   return (
     <Section id="disclosure" title="Disclosure" note="Accordion, Collapsible and Tabs. Every expand and collapse animates its height in 150ms.">
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         <Specimen className="py-1 sm:py-1">
           <Accordion defaultValue={["talk"]}>
-            <AccordionItem value="talk">
-              <AccordionTrigger>1. Talk to an agent</AccordionTrigger>
-              <AccordionContent>Send a message and watch it answer. Then ask a follow-up: agents remember.</AccordionContent>
-            </AccordionItem>
-            <AccordionItem value="key">
-              <AccordionTrigger>2. Create an API key</AccordionTrigger>
-              <AccordionContent>One click. You see the key once, so copy it somewhere safe.</AccordionContent>
-            </AccordionItem>
-            <AccordionItem value="code">
-              <AccordionTrigger>3. Call your agent from code</AccordionTrigger>
-              <AccordionContent>Paste the snippet into a terminal. This step ticks when your code runs the agent.</AccordionContent>
-            </AccordionItem>
+            {steps.map(([value, title, text]) => (
+              <AccordionItem key={value} value={value}>
+                <AccordionTrigger>{title}</AccordionTrigger>
+                <AccordionContent>{text}</AccordionContent>
+              </AccordionItem>
+            ))}
           </Accordion>
         </Specimen>
         <div className="grid grid-cols-1 gap-4">
-          <Specimen>
-            <Caption>Disclosure: a detail sheet's rarer parts, folded, with Advanced's trigger and spacing.</Caption>
+          <Specimen caption="Disclosure: a detail sheet's rarer parts, folded, with Advanced's trigger and spacing.">
             <Disclosure title="What this channel can't do yet" defaultOpen>
               <ul className="text-muted-foreground grid list-disc gap-1.5 pl-4 text-[13px]/5">
                 <li>There's no Add to Slack button yet: you make the Slack app yourself, for one workspace.</li>
@@ -829,10 +817,9 @@ function OverlaySection() {
                 <DialogTitle>Create an API key</DialogTitle>
                 <DialogDescription>Give it a name you'll recognize later. You'll see the key once.</DialogDescription>
               </DialogHeader>
-              <div className="grid gap-2">
-                <Label htmlFor="g-key-name">Name</Label>
+              <Field id="g-key-name" label="Name">
                 <Input id="g-key-name" defaultValue="Quickstart" />
-              </div>
+              </Field>
               <DialogFooter>
                 <Button variant="outline">Cancel</Button>
                 <Button>Create key</Button>
@@ -847,22 +834,18 @@ function OverlaySection() {
                 <SheetDescription>An agent keeps its memory and files between runs.</SheetDescription>
               </SheetHeader>
               <SheetBody>
-                <div className="grid gap-2">
-                  <Label htmlFor="g-sheet-name">Name</Label>
+                <Field id="g-sheet-name" label="Name">
                   <Input id="g-sheet-name" className="font-mono" placeholder="support-bot" />
-                </div>
-                <div className="grid gap-2">
-                  <Label htmlFor="g-sheet-model">Model</Label>
+                </Field>
+                <Field id="g-sheet-model" label="Model">
                   <ModelCombobox id="g-sheet-model" value={model} onChange={setModel} models={MODELS} />
-                </div>
-                <div className="grid gap-2">
-                  <Label htmlFor="g-sheet-instructions">Instructions</Label>
+                </Field>
+                <Field id="g-sheet-instructions" label="Instructions">
                   <Textarea id="g-sheet-instructions" rows={4} />
-                </div>
-                <div className="grid gap-2">
-                  <Label>Tools</Label>
+                </Field>
+                <Field label="Tools">
                   <ToolPicker value={tools} onChange={setTools} />
-                </div>
+                </Field>
               </SheetBody>
               <SheetFooter>
                 <Button variant="outline">Cancel</Button>
@@ -901,29 +884,21 @@ function OverlaySection() {
           />
           <AlertDialog>
             <AlertDialogTrigger render={<Button variant="outline" />}>Unsaved changes</AlertDialogTrigger>
-            <AlertDialogContent>
-              <AlertDialogHeader>
-                <AlertDialogTitle>Discard unsaved changes?</AlertDialogTitle>
-                <AlertDialogDescription>Your edits to this agent's settings haven't been saved.</AlertDialogDescription>
-              </AlertDialogHeader>
-              <AlertDialogFooter>
-                <AlertDialogCancel>Keep editing</AlertDialogCancel>
-                <AlertDialogAction variant="destructive">Discard</AlertDialogAction>
-              </AlertDialogFooter>
-            </AlertDialogContent>
+            <AlertDialogConfirmation
+              title="Discard unsaved changes?"
+              description="Your edits to this agent's settings haven't been saved."
+              cancel="Keep editing"
+              confirm="Discard"
+              variant="destructive"
+            />
           </AlertDialog>
           <AlertDialog>
             <AlertDialogTrigger render={<Button variant="outline" />}>Stop run</AlertDialogTrigger>
-            <AlertDialogContent>
-              <AlertDialogHeader>
-                <AlertDialogTitle>Stop support-triage's run?</AlertDialogTitle>
-                <AlertDialogDescription>It stops where it is, and messages waiting behind it are dropped. The conversation so far stays.</AlertDialogDescription>
-              </AlertDialogHeader>
-              <AlertDialogFooter>
-                <AlertDialogCancel>Cancel</AlertDialogCancel>
-                <AlertDialogAction>Stop run</AlertDialogAction>
-              </AlertDialogFooter>
-            </AlertDialogContent>
+            <AlertDialogConfirmation
+              title="Stop support-triage's run?"
+              description="It stops where it is, and messages waiting behind it are dropped. The conversation so far stays."
+              confirm="Stop run"
+            />
           </AlertDialog>
           <RowMenu label="Actions for weekly-digest" items={AGENT_ACTIONS} />
         </div>

@@ -1,17 +1,17 @@
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import { useAsyncAction } from "@/hooks/use-async-action";
-import { CalendarClock, Clock, Loader2, Plus, Trash2 } from "lucide-react";
+import { CalendarClock, Clock, Plus, Trash2 } from "lucide-react";
 import { ConfirmDialog } from "@/components/agent-dialogs";
 import { EmptyState, ErrorAlert } from "@/components/common";
 import { TabIntro } from "@/components/page-header";
 import { RowMenu } from "@/components/row-menu";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFormActions, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
-import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
+import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeaderWithActions, TableMeta, TableName, TableRow } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
@@ -64,13 +64,10 @@ export function AgentSchedules({ agentId }: { agentId: string }) {
       ) : (
         <TableFrame>
           <Table className="max-sm:block">
-            <TableHeader className="max-sm:hidden">
-              <TableRow className="hover:bg-transparent">
-                <TableHead>Schedule</TableHead>
-                <TableHead numeric>Next run</TableHead>
-                <TableHead className="w-12"><span className="sr-only">Actions</span></TableHead>
-              </TableRow>
-            </TableHeader>
+            <TableHeaderWithActions>
+              <TableHead>Schedule</TableHead>
+              <TableHead numeric>Next run</TableHead>
+            </TableHeaderWithActions>
             <TableBody className="max-sm:block">
               {schedules.map(schedule => (
                 <TableRow
@@ -323,13 +320,7 @@ function NewScheduleDialog({ open, onOpenChange, onCreate }: {
             )}
           </p>
 
-          <DialogFooter>
-            <Button type="button" variant="outline" disabled={busy} onClick={() => onOpenChange(false)}>Cancel</Button>
-            <Button type="submit" disabled={busy || next === null}>
-              {busy && <Loader2 className="animate-spin" data-icon="inline-start" />}
-              Create schedule
-            </Button>
-          </DialogFooter>
+          <DialogFormActions busy={busy} onCancel={() => onOpenChange(false)} cancelDisabled={busy} submitDisabled={busy || next === null}>Create schedule</DialogFormActions>
         </form>
       </DialogContent>
     </Dialog>

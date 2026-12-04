@@ -1,16 +1,12 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  AlertTriangle, ArrowRight, MessageSquare, KeyRound, Pencil, PlugZap, Plus,
+  ArrowRight, MessageSquare, KeyRound, Pencil, PlugZap, Plus,
 } from "lucide-react";
-import {
-  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
-  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
-import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { AlertDialog, AlertDialogConfirmation } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Sheet, SheetContent } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
-import { EmptyCell, RefLink, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
+import { EmptyCell, RefLink, Table, TableBody, TableCell, TableFrame, TableHead, TableHeaderWithActions, TableMeta, TableName, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { EmptyState, ErrorAlert, TabIntro } from "@/components/common";
 import { InfoTip } from "@/components/info-tip";
@@ -18,19 +14,18 @@ import { RelativeTime } from "@/components/relative-time";
 import { RowMenu, type RowMenuItem } from "@/components/row-menu";
 import { SheetEditsProvider, useSheetGuard } from "@/components/sheet-guard";
 import { Status, StatusBadge } from "@/components/status";
+import { useAsyncAction } from "@/hooks/use-async-action";
 import { api, isLegacyChannel, useApi, type AgentSummary, type Channel, type Definition } from "@/lib/api";
 import { revealSoon } from "@/lib/focus";
 import { useSearch } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import {
   KINDS, KIND_ORDER, channelPath, kindOf, kindLabel, platformOf, KindIcon, accountLine,
-  channelStatus, attentionRank, offSentence, accessSummary, disconnected, DoneLine, channelMenuItems,
+  channelStatus, attentionRank, offSentence, accessSummary, disconnected, DoneLine, channelMenuItems, WarningAlert,
 } from "./shared";
 import { type HeldCode, heldCode } from "./pairing";
 import { type Intent, ChannelView } from "./sheet";
 import { EditChannelSheet, type Starting, type ViewHandlers, NewChannelSheet } from "./form";
-
-// ---- the page
 
 function setChannelParam(id: string | undefined) {
   const url = new URL(location.href);
@@ -55,7 +50,7 @@ export function ChannelsPage() {
   // Editing, and whether to go back to the channel's sheet after.
   const [editing, setEditing] = useState<{ channel: Channel; back: boolean }>();
   const [deleting, setDeleting] = useState<Channel>();
-  const [error, setError] = useState<string>();
+  const { error, run } = useAsyncAction();
   const [notice, setNotice] = useState<string>();
   // Saved from the row menu's Edit (Edit from a channel's sheet says it there): said above the list until the next action.
   const [saved, setSaved] = useState<string>();
@@ -107,10 +102,9 @@ export function ChannelsPage() {
     });
   }
 
-  async function remove(channel: Channel) {
-    setError(undefined);
-    setNotice(undefined);
-    try {
+  function remove(channel: Channel) {
+    return run(async () => {
+      setNotice(undefined);
       const result = await api<{ deleted: boolean; disconnected?: boolean; disconnectError?: string }>(channelPath(channel.id), { method: "DELETE" });
       // A Slack channel never connected has nothing on Slack's side to disconnect (the API skips it and says false).
       const leftConnected = result.disconnectError || (result.disconnected === false && channel.status !== "pending_credentials");
@@ -124,22 +118,17 @@ export function ChannelsPage() {
       await channelsRes.reload();
       // The row is gone: the keyboard goes to Add channel (or the empty state's first kind).
       revealSoon(() => document.getElementById("add-channel") ?? document.querySelector<HTMLElement>('[data-slot="empty-state"] button'), "nearest", element => element.focus({ preventScroll: true }));
-    } catch (caught) {
-      setError((caught as Error).message);
-    }
+    });
   }
 
-  async function turn(channel: Channel, status: "active" | "disabled") {
-    setError(undefined);
-    try {
+  function turn(channel: Channel, status: "active" | "disabled") {
+    return run(async () => {
       const updated = await api<Channel>(channelPath(channel.id), { method: "PATCH", body: { status } });
       if (status === "disabled") setPairing(channel.id, undefined);
       const code = heldCode(updated);
       if (code) setPairing(channel.id, code);
       await channelsRes.reload();
-    } catch (caught) {
-      setError((caught as Error).message);
-    }
+    });
   }
 
   /** A legacy Slack channel that can't reply: a new Slack channel with its name and definition. */
@@ -186,12 +175,10 @@ export function ChannelsPage() {
       </TabIntro>
       <ErrorAlert error={channelsRes.error ?? error} />
       {notice && (
-        <Alert variant="warning" className="mb-4">
-          <AlertTriangle />
-          <AlertTitle>Deleted, but it may still get messages</AlertTitle>
-          <AlertDescription>{notice}</AlertDescription>
-          <AlertAction><Button size="sm" variant="ghost" onClick={() => setNotice(undefined)}>Dismiss</Button></AlertAction>
-        </Alert>
+        <WarningAlert title="Deleted, but it may still get messages" className="mb-4"
+          action={<Button size="sm" variant="ghost" onClick={() => setNotice(undefined)}>Dismiss</Button>}>
+          {notice}
+        </WarningAlert>
       )}
       {saved && <div className="mb-4"><DoneLine>{saved}</DoneLine></div>}
       {!channels ? (
@@ -212,16 +199,13 @@ export function ChannelsPage() {
       ) : (
         <TableFrame>
           <Table>
-            <TableHeader className="max-sm:hidden">
-              <TableRow className="hover:bg-transparent">
-                <TableHead>Name</TableHead>
-                <TableHead>Status</TableHead>
-                <TableHead>Who can use it</TableHead>
-                <TableHead>Answers with</TableHead>
-                <TableHead numeric>Added</TableHead>
-                <TableHead className="w-12"><span className="sr-only">Actions</span></TableHead>
-              </TableRow>
-            </TableHeader>
+            <TableHeaderWithActions>
+              <TableHead>Name</TableHead>
+              <TableHead>Status</TableHead>
+              <TableHead>Who can use it</TableHead>
+              <TableHead>Answers with</TableHead>
+              <TableHead numeric>Added</TableHead>
+            </TableHeaderWithActions>
             <TableBody>
               {channels.map(channel => {
                 const kind = kindOf(channel);
@@ -343,18 +327,13 @@ export function ChannelsPage() {
         />
       )}
       <AlertDialog open={!!deleting} onOpenChange={value => { if (!value) setDeleting(undefined); }}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Delete {deleting?.name}?</AlertDialogTitle>
-            <AlertDialogDescription>
-              {deleting && deleteSentence(deleting)} The agents it made keep their conversations.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={() => { if (deleting) void remove(deleting); }}>Delete channel</AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
+        <AlertDialogConfirmation
+          title={<>Delete {deleting?.name}?</>}
+          description={<>{deleting && deleteSentence(deleting)} The agents it made keep their conversations.</>}
+          confirm="Delete channel"
+          variant="destructive"
+          onConfirm={() => { if (deleting) void remove(deleting); }}
+        />
       </AlertDialog>
     </>
   );
