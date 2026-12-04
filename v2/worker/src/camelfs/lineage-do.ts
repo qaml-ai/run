@@ -27,6 +27,7 @@ import {
   type VmEnvironment,
 } from "./container-do.ts";
 import { reportEnvironmentRestoreFailed } from "./environments.ts";
+import { startHedged } from "./boot-retry.ts";
 import { normalizeNetworkPolicy, type NetworkPolicy } from "../lib/network-policy.ts";
 import { egressSecretsShellEnv, normalizeEgressSecrets, vmEgressKey, type EgressSecretBinding } from "../lib/egress-secrets.ts";
 import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
@@ -2306,12 +2307,40 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     marks.leaseMs = Date.now() - parallelAt;
     const kind = network ? "limited" : environment ? "environment" : "cold";
     const bootFrom: VmBootFrom = environment ? "environment" : "image";
-    const vmId = encodeVmId(meta.lineage);
-    const starting = timed("containerStartMs", () => prestartContainer(
-      this.env, vmId, network, environment, effective, egressSecrets ? { tenantId: meta.tenant_id, bindings: egressSecrets } : null,
-    ));
-    const admitting = timed("admitVmMs", () => getTenantStub(this.env, meta.tenant_id).admitAbuseVm(vmId, meta.lineage));
-    const [admitted, started] = await Promise.allSettled([admitting, starting]);
+    // A start the platform stalls (never ready, or its container DO reset under it) costs a second container, not the
+    // command (boot-retry.ts): one that stalls early is started again, one still not ready after
+    // CONTAINER_HEDGE_AFTER_MS gets a second beside it and the first ready wins. A given-up attempt's admission is
+    // released and its container destroyed in the background; a stalled one's failure point is written.
+    const tenantStub = getTenantStub(this.env, meta.tenant_id);
+    const { vmId, admitted, started, retried, hedged } = await startHedged(
+      () => encodeVmId(meta.lineage),
+      (id) => Promise.allSettled([
+        timed("admitVmMs", () => tenantStub.admitAbuseVm(id, meta.lineage)),
+        timed("containerStartMs", () => prestartContainer(
+          this.env, id, network, environment, effective, egressSecrets ? { tenantId: meta.tenant_id, bindings: egressSecrets } : null,
+        )),
+      ]),
+      async (attempt, why) => {
+        console.warn(JSON.stringify({ event: "camelfs_vm_boot_discard", vmId: attempt.vmId, why, elapsedMs: Date.now() - parallelAt }));
+        const release = async () => {
+          const d = await attempt.done;
+          if (why === "stalled" && d.started.status === "rejected") {
+            logVmBootFailed(this.env, { vmId: d.vmId, tenantId: meta.tenant_id, holder }, Date.now() - requestedAt, bootFrom, d.started.reason);
+          }
+          if (d.admitted.status === "fulfilled") await tenantStub.finishAbuseVm(d.vmId).catch(() => {});
+        };
+        // The container is destroyed now, whether or not its start has answered (a stalled destroy can itself hang).
+        this.ctx.waitUntil(destroyContainerInstance(this.env, attempt.vmId).catch(() => {
+          console.error("camelfs: discarded boot container destruction pending", { vmId: attempt.vmId });
+        }));
+        // A stalled attempt has settled: its admission is released before the retry, so the account's VM limit does
+        // not refuse it. One that lost the race is released when it settles.
+        if (why === "stalled") await release();
+        else this.ctx.waitUntil(release());
+      },
+    );
+    if (retried) marks.retried = 1;
+    if (hedged) marks.hedged = 1;
     marks.parallelMs = Date.now() - parallelAt;
     mark = Date.now();
     if (started.status === "fulfilled" && started.value?.coldStarted) {
