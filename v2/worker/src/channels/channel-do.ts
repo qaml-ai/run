@@ -24,7 +24,7 @@ import { cardToMarkdown, splitMarkdown } from "./render.ts";
 import type { ChannelOrigin, ChannelRunEvent, ChannelRuntimeConfig } from "./types.ts";
 
 export { getChannelStub } from "./stub.ts";
-import { configChanges, framePrompt, pairingCodeIn } from "./channel-do-pure.ts";
+import { configChanges, framePrompt, pairingCodeIn, readInboundFile } from "./channel-do-pure.ts";
 
 /**
  * ChannelDO: one per channel (named by the channel id), hibernating between messages.
@@ -874,9 +874,7 @@ export class ChannelDO extends DurableObject<Env> {
       try {
         if (file.size !== undefined && file.size > max) throw new Error(`over the ${Math.round(max / 1e6)} MB limit`);
         const response = await adapter.fetchFile(ctx, file.ref);
-        if (!response.ok) throw new Error(`download failed: HTTP ${response.status}`);
-        const bytes = new Uint8Array(await response.arrayBuffer());
-        if (bytes.byteLength > max) throw new Error(`over the ${Math.round(max / 1e6)} MB limit`);
+        const bytes = await readInboundFile(response, max);
         repo ??= await getAgentStub(this.env, agentId).ensureAgentRepository();
         const safeName = file.name.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || `file-${index + 1}`;
         const path = `channel-files/${event.id.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 60)}/${safeName}`;
