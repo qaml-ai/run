@@ -345,21 +345,21 @@ function makeAgentOutbox(
       },
       retryDelay: ({ id, required }, attempt, error) => {
         // Required and server_errors subscriptions keep retrying eligible failures. Other deliveries have a cap.
-        if (required === 0 && attempt >= APP_WEBHOOK_MAX_ATTEMPTS) return null;
-        const detail = { id, attempt, code: extractApiError(error)?.code };
+        const code = extractApiError(error)?.code;
+        if (required === 0 && attempt >= APP_WEBHOOK_MAX_ATTEMPTS) {
+          console.error({ message: "Outbound delivery dropped after retries", id, attempt, code });
+          const cfg = readConfig();
+          recordCriticalSignal(env.ANALYTICS, "outbound_delivery_dropped", {
+            tenantId: cfg?.tenantId ?? "", agentId: cfg?.id ?? "",
+            detail: `app delivery ${id} after ${attempt} attempts${code ? `: ${code}` : ""}`,
+          });
+          return null;
+        }
+        const detail = { id, attempt, code };
         if (attempt === 3) console.error({ message: "App turn webhook delivery delayed", ...detail });
         else console.warn({ message: "App turn webhook delivery retry", ...detail });
         const retryAfter = error instanceof WebhookRetryableError ? error.retryAfterMs : undefined;
         return Math.max(outboxBackoffMs(attempt - 1, 8), retryAfter ?? 0);
-      },
-      onDrop: ({ id }, attempt, error) => {
-        const code = extractApiError(error)?.code;
-        console.error({ message: "Outbound delivery dropped after retries", id, attempt, code });
-        const cfg = readConfig();
-        recordCriticalSignal(env.ANALYTICS, "outbound_delivery_dropped", {
-          tenantId: cfg?.tenantId ?? "", agentId: cfg?.id ?? "",
-          detail: `app delivery ${id} after ${attempt} attempts${code ? `: ${code}` : ""}`,
-        });
       },
     });
   });

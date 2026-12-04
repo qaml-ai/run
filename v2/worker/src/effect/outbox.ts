@@ -52,7 +52,7 @@ export const deliverDueOutbox = Effect.fn("Outbox.deliverDue")(function*<Key ext
     /** Override the delay, or return null to drop the row. */
     retryDelay?: (payload: Payload, attempt: number, error: unknown) => number | null;
     onRetry?: (payload: Payload, attempt: number, next: number, error: unknown) => void;
-    onDrop?: (payload: Payload, attempt: number, error: unknown) => void;
+    onDrop?: (payload: Payload, attempt: number) => void;
   },
 ): Effect.fn.Return<void, SqlStorageError> {
   if (!rows.length) return;
@@ -72,7 +72,7 @@ export const deliverDueOutbox = Effect.fn("Outbox.deliverDue")(function*<Key ext
     const delay = delivery.retryDelay ? delivery.retryDelay(payload, attempt, error) : outboxBackoffMs(attempt);
     const finished = yield* Clock.currentTimeMillis;
     if (delay === null || (delivery.onDrop && row.created_at !== undefined && finished - row.created_at > OUTBOX_MAX_AGE_MS)) {
-      delivery.onDrop?.(payload, attempt, error);
+      delivery.onDrop?.(payload, attempt);
       yield* db.exec(...table.remove(row));
       return;
     }
