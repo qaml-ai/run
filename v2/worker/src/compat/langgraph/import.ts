@@ -24,6 +24,8 @@ import { EgressHttpClient } from "../../effect/egress.ts";
 import { BadRequestError, ForbiddenError, fromApiError, isDomainError, PayloadTooLargeError, type DomainError } from "../../effect/errors.ts";
 import { getTenantStub } from "../../tenant-rpc.ts";
 import { ApiError, type BuiltinSuite, type Env } from "../../types.ts";
+import { decodeJsonObject } from "../request.ts";
+import { arrayItems, isArray, isObject as isObj, isString, nonBlankString, type Json as Obj } from "../schema.ts";
 import { AgentServerClient } from "./remote.ts";
 import {
   cronPrompt,
@@ -42,10 +44,6 @@ import {
 
 export type Dispatch = (request: Request) => Promise<Response>;
 
-type Obj = Record<string, unknown>;
-const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
-const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
-
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_SOURCE_REQUESTS = 600;
 const MAX_ASSISTANTS = 200;
@@ -61,11 +59,17 @@ const STORE_REPO_NAME = "langgraph-store";
  */
 const THREAD_LEDGER_NS = "lg.thread_imports";
 
-interface ThreadLedger {
+interface ImportedThread {
   threadId: string;
   agentKey: string;
   definition: string;
   repoId: string | null;
+  messages: number;
+  files: number;
+  todos: boolean;
+}
+
+interface ThreadLedger extends ImportedThread {
   /** PUT /v2/agents/:key done. */
   agent: boolean;
   /** Every file batch written, and the repo commit after the last one. */
@@ -73,9 +77,6 @@ interface ThreadLedger {
   filesCommit: string | null;
   /** import-history done (or the thread had no messages). */
   history: boolean;
-  messages: number;
-  files: number;
-  todos: boolean;
   completedAt: number | null;
 }
 
@@ -92,26 +93,28 @@ interface ImportOptions {
   builtins: BuiltinSuite[];
 }
 
-function parseOptions(raw: unknown): ImportOptions {
-  if (!isObj(raw)) throw new ApiError(400, "invalid_request", "Request body must be a JSON object");
-  const url = raw.url;
+const invalid = (message: string) => new BadRequestError({ code: "invalid_request", message });
+const isPrefix = Schema.is(Schema.String.check(Schema.isPattern(/^[a-z0-9][a-z0-9_-]{0,23}$/)));
+
+function parseOptions(raw: Obj): ImportOptions {
+  const url = nonBlankString(raw.url);
   const apiKey = raw.apiKey ?? raw.api_key;
-  if (typeof url !== "string" || !url.trim()) throw new ApiError(400, "invalid_request", "`url` (the Agent Server URL) is required");
-  if (typeof apiKey !== "string" || !apiKey.trim() || apiKey.length > 4096) {
-    throw new ApiError(400, "invalid_request", "`apiKey` (the LangSmith / Agent Server API key) is required");
+  if (!url) throw invalid("`url` (the Agent Server URL) is required");
+  if (!isString(apiKey) || !apiKey.trim() || apiKey.length > 4096) {
+    throw invalid("`apiKey` (the LangSmith / Agent Server API key) is required");
   }
   const prefix = raw.prefix === undefined ? "lg-" : raw.prefix;
-  if (typeof prefix !== "string" || !/^[a-z0-9][a-z0-9_-]{0,23}$/.test(prefix)) {
-    throw new ApiError(400, "invalid_request", "`prefix` must be 1-24 lowercase letters, digits, '-' or '_'");
+  if (!isPrefix(prefix)) {
+    throw invalid("`prefix` must be 1-24 lowercase letters, digits, '-' or '_'");
   }
   const threads = isObj(raw.threads) ? raw.threads : {};
   const threadLimit = threads.limit === undefined ? 25 : Number(threads.limit);
   const threadOffset = threads.offset === undefined ? 0 : Number(threads.offset);
   if (!Number.isInteger(threadLimit) || threadLimit < 0 || threadLimit > 100) {
-    throw new ApiError(400, "invalid_request", "`threads.limit` must be an integer from 0 to 100");
+    throw invalid("`threads.limit` must be an integer from 0 to 100");
   }
   if (!Number.isInteger(threadOffset) || threadOffset < 0) {
-    throw new ApiError(400, "invalid_request", "`threads.offset` must be a non-negative integer");
+    throw invalid("`threads.offset` must be a non-negative integer");
   }
   const include = isObj(raw.include) ? raw.include : {};
   const flag = (k: string, dflt: boolean) => (include[k] === undefined ? dflt : include[k] === true);
@@ -119,11 +122,14 @@ function parseOptions(raw: unknown): ImportOptions {
   const firstPage = threadOffset === 0;
   const modelMap: Record<string, string> = {};
   if (isObj(raw.modelMap)) {
-    for (const [k, v] of Object.entries(raw.modelMap)) if (typeof v === "string" && v.trim()) modelMap[k] = v.trim();
+    for (const [name, model] of Object.entries(raw.modelMap)) {
+      const id = nonBlankString(model);
+      if (id) modelMap[name] = id;
+    }
   }
-  const builtins = Array.isArray(raw.builtins) ? raw.builtins.filter((b): b is BuiltinSuite => typeof b === "string") : [];
+  const builtins = arrayItems(raw.builtins).filter((b): b is BuiltinSuite => isString(b));
   return {
-    url: url.trim(),
+    url,
     apiKey: apiKey.trim(),
     dryRun: raw.dryRun === true || raw.dry_run === true,
     prefix,
@@ -136,7 +142,7 @@ function parseOptions(raw: unknown): ImportOptions {
       crons: flag("crons", firstPage),
     },
     modelMap,
-    defaultModel: typeof raw.defaultModel === "string" && raw.defaultModel.trim() ? raw.defaultModel.trim() : undefined,
+    defaultModel: nonBlankString(raw.defaultModel),
     builtins,
   };
 }
@@ -152,7 +158,7 @@ interface Report {
   source: { origin: string; requests: number };
   imported: {
     definitions: Array<{ assistantId: string; graphId: string; slug: string; subagents: string[] }>;
-    agents: Array<{ threadId: string; agentKey: string; definition: string; repoId: string | null; messages: number; files: number; todos: boolean; status: "imported" | "already_imported" | "planned" }>;
+    agents: Array<ImportedThread & { status: "imported" | "already_imported" | "planned" }>;
     store: { repoId: string | null; namespaces: number; items: number; files: string[] } | null;
     schedules: Array<{ cronId: string; agentKey: string; scheduleId: string; cron: string }>;
   };
@@ -166,7 +172,7 @@ export async function handleLanggraphImport(req: Request, env: Env, dispatch: Di
   return runLegacy(handleLanggraphImportEffect(req, env, dispatch).pipe(Effect.provide(EgressHttpClient.layer)));
 }
 
-export const handleLanggraphImportEffect = Effect.fn("LangGraph.import")(function*(req: Request, env: Env, dispatch: Dispatch) {
+const handleLanggraphImportEffect = Effect.fn("LangGraph.import")(function*(req: Request, env: Env, dispatch: Dispatch) {
   const auth = yield* legacy(() => authenticateRequest(env, req));
   if (auth.kind !== "tenant") {
     return yield* new ForbiddenError({ code: "forbidden", message: "The LangGraph importer needs a tenant API key (cr_live_...)" });
@@ -187,9 +193,8 @@ export const handleLanggraphImportEffect = Effect.fn("LangGraph.import")(functio
   if (length > MAX_BODY_BYTES) return yield* tooLarge();
   const text = yield* legacy(() => req.text());
   if (text.length > MAX_BODY_BYTES) return yield* tooLarge();
-  const raw = yield* decodeJson(text).pipe(
-    Effect.mapError(() => new BadRequestError({ code: "invalid_request", message: "Request body must be JSON" })),
-  );
+  const raw = yield* decodeJsonObject(text, () => invalid("Request body must be JSON"),
+    () => invalid("Request body must be a JSON object"));
   const opts = yield* Effect.try({ try: () => parseOptions(raw), catch: domainFailure });
   const source = yield* Effect.try({ try: () => new AgentServerClient(opts.url, opts.apiKey, env, MAX_SOURCE_REQUESTS), catch: domainFailure });
 
@@ -233,7 +238,7 @@ export const handleLanggraphImportEffect = Effect.fn("LangGraph.import")(functio
     const out: Obj[] = [];
     for (let offset = 0; out.length < cap; offset += PAGE) {
       const page = yield* source.requestEffect<unknown>("POST", path, { ...body, limit: PAGE, offset });
-      const rows = Array.isArray(page) ? page : isObj(page) && Array.isArray(page.items) ? page.items : [];
+      const rows = isArray(page) ? page : arrayItems(isObj(page) ? page.items : undefined);
       for (const row of rows) if (isObj(row) && out.length < cap) out.push(row);
       if (rows.length < PAGE) break;
     }
@@ -250,8 +255,8 @@ export const handleLanggraphImportEffect = Effect.fn("LangGraph.import")(functio
       const assistants = yield* paginate("/assistants/search", {}, MAX_ASSISTANTS);
       const verdicts = new Map<string, ReturnType<typeof stateSchemaVerdict>>();
       for (const assistant of assistants) {
-        const assistantId = typeof assistant.assistant_id === "string" ? assistant.assistant_id : "";
-        const graphId = typeof assistant.graph_id === "string" ? assistant.graph_id : "unknown";
+        const assistantId = isString(assistant.assistant_id) ? assistant.assistant_id : "";
+        const graphId = isString(assistant.graph_id) ? assistant.graph_id : "unknown";
         if (!assistantId) continue;
         if (!verdicts.has(graphId)) {
           let verdict: ReturnType<typeof stateSchemaVerdict> = { importable: true, extraKeys: [] };
@@ -320,7 +325,7 @@ export const handleLanggraphImportEffect = Effect.fn("LangGraph.import")(functio
       const flush = Effect.gen(function*() {
         if (!batch.length) return;
         const out = yield* apiOk("POST", `/v2/repos/${encodeURIComponent(repoId)}/write`, { puts: batch, message, author: "langgraph-import" });
-        if (typeof out.commit === "string") commit = out.commit;
+        if (isString(out.commit)) commit = out.commit;
         batch = [];
         bytes = 0;
       });
@@ -336,6 +341,13 @@ export const handleLanggraphImportEffect = Effect.fn("LangGraph.import")(functio
 
     // ---- Threads -> keyed agents ----
     const importedKeys = new Set<string>();
+    const reportThread = (
+      { threadId, agentKey, definition, repoId, messages, files, todos }: ImportedThread,
+      status: Report["imported"]["agents"][number]["status"],
+    ) => {
+      report.imported.agents.push({ threadId, agentKey, definition, repoId, messages, files, todos, status });
+      importedKeys.add(agentKey);
+    };
     if (opts.include.threads && opts.threadLimit > 0) {
       const page = yield* source.requestEffect<unknown>("POST", "/threads/search", {
         limit: opts.threadLimit,
@@ -343,11 +355,11 @@ export const handleLanggraphImportEffect = Effect.fn("LangGraph.import")(functio
         sort_by: "created_at",
         sort_order: "asc",
       });
-      const threads = (Array.isArray(page) ? page : []).filter(isObj);
+      const threads = arrayItems(page).filter(isObj);
       if (threads.length === opts.threadLimit) report.next = { threads: { offset: opts.threadOffset + threads.length } };
       for (let i = 0; i < threads.length; i++) {
         const thread = threads[i]!;
-        const threadId = typeof thread.thread_id === "string" ? thread.thread_id.slice(0, 128) : "";
+        const threadId = isString(thread.thread_id) ? thread.thread_id.slice(0, 128) : "";
         if (!threadId) continue;
         const imported = yield* Effect.exit(Effect.gen(function*() {
           const agentKey = `${opts.prefix}${slugPart(threadId)}`;
@@ -359,17 +371,7 @@ export const handleLanggraphImportEffect = Effect.fn("LangGraph.import")(functio
             done = null;
           }
           if (done?.completedAt && done.threadId === threadId) {
-            report.imported.agents.push({
-              threadId,
-              agentKey,
-              definition: done.definition,
-              repoId: done.repoId,
-              messages: done.messages,
-              files: done.files,
-              todos: done.todos,
-              status: "already_imported",
-            });
-            importedKeys.add(agentKey);
+            reportThread({ ...done, agentKey }, "already_imported");
             return;
           }
           if (done && done.threadId !== threadId) {
@@ -379,10 +381,11 @@ export const handleLanggraphImportEffect = Effect.fn("LangGraph.import")(functio
           const enc = encodeURIComponent(threadId);
           const state = yield* source.requestEffect<Obj>("GET", `/threads/${enc}/state`);
           const history = yield* source.requestEffect<unknown>("POST", `/threads/${enc}/history`, { limit: 1 });
-          const head = Array.isArray(history) && isObj(history[0]) ? history[0] : {};
+          const [latest] = arrayItems(history);
+          const head = isObj(latest) ? latest : {};
           const metas = [thread.metadata, state.metadata, head.metadata].filter(isObj);
-          const assistantId = metas.map((m) => m.assistant_id).find((v): v is string => typeof v === "string");
-          const graphId = metas.map((m) => m.graph_id).find((v): v is string => typeof v === "string");
+          const assistantId = metas.map((m) => m.assistant_id).find(isString);
+          const graphId = metas.map((m) => m.graph_id).find(isString);
           if (graphId && blockedGraphs.has(graphId)) {
             note({ kind: "thread", id: threadId, reason: `graph '${graphId}': ${blockedGraphs.get(graphId)}` });
             return;
@@ -398,9 +401,8 @@ export const handleLanggraphImportEffect = Effect.fn("LangGraph.import")(functio
           }
           const extra = Object.keys(values).filter((k) => !["messages", "todos", "files"].includes(k));
           if (extra.length) note({ kind: "state", id: threadId, reason: `state keys not imported: ${extra.slice(0, 20).join(", ")}` });
-          const pending =
-            (Array.isArray(state.interrupts) && state.interrupts.length > 0) ||
-            (Array.isArray(state.tasks) && state.tasks.some((t) => isObj(t) && Array.isArray(t.interrupts) && t.interrupts.length > 0)) ||
+          const pending = arrayItems(state.interrupts).length > 0 ||
+            arrayItems(state.tasks).some((t) => isObj(t) && arrayItems(t.interrupts).length > 0) ||
             thread.status === "interrupted";
           if (pending) {
             note({ kind: "thread", id: threadId, reason: "a pending interrupt is not imported: its tool call gets an error result and the agent continues from the next message" });
@@ -413,7 +415,7 @@ export const handleLanggraphImportEffect = Effect.fn("LangGraph.import")(functio
           const todos = todosMarkdown(values.todos);
           if (todos) puts.push({ path: puts.some((p) => p.path === "TODOS.md") ? ".deepagents/TODOS.md" : "TODOS.md", content: todos });
 
-          const record: Report["imported"]["agents"][number] = {
+          const record: ImportedThread = {
             threadId,
             agentKey,
             definition: plan.slug,
@@ -421,34 +423,29 @@ export const handleLanggraphImportEffect = Effect.fn("LangGraph.import")(functio
             messages: messages.length,
             files: puts.length,
             todos: Boolean(todos),
-            status: "planned",
           };
           if (opts.dryRun) {
-            report.imported.agents.push(record);
-            importedKeys.add(agentKey);
+            reportThread(record, "planned");
             return;
           }
           const existing = yield* api("GET", `/v2/agents/${encodeURIComponent(agentKey)}`);
-          const existingRepo = existing.status === 200 && typeof existing.json.repoId === "string" ? existing.json.repoId : null;
+          const existingRepo = existing.status === 200 && isString(existing.json.repoId) ? existing.json.repoId : null;
           const messageCount = existing.status === 200 ? Number(existing.json.messageCount ?? 0) : 0;
-          let ledger: ThreadLedger;
-          if (done) {
-            ledger = done;
-          } else if (existingRepo && messageCount > 0) {
-            // Imported before this ledger existed (files were written before history then): finished.
-            ledger = {
-              threadId, agentKey, definition: plan.slug, repoId: existingRepo, agent: true, filesWritten: true, filesCommit: null,
-              history: true, messages: messages.length, files: puts.length, todos: Boolean(todos), completedAt: yield* Clock.currentTimeMillis,
-            };
+          // Before the ledger existed, an import wrote files before history.
+          const previouslyImported = !done && Boolean(existingRepo) && messageCount > 0;
+          const ledger: ThreadLedger = done ?? {
+            ...record,
+            repoId: existingRepo,
+            agent: previouslyImported,
+            filesWritten: previouslyImported,
+            filesCommit: null,
+            history: previouslyImported,
+            completedAt: previouslyImported ? yield* Clock.currentTimeMillis : null,
+          };
+          if (previouslyImported) {
             yield* saveLedger(ledger);
-            report.imported.agents.push({ ...record, repoId: existingRepo, status: "already_imported" });
-            importedKeys.add(agentKey);
+            reportThread(ledger, "already_imported");
             return;
-          } else {
-            ledger = {
-              threadId, agentKey, definition: plan.slug, repoId: existingRepo, agent: false, filesWritten: false, filesCommit: null,
-              history: false, messages: messages.length, files: puts.length, todos: Boolean(todos), completedAt: null,
-            };
           }
           let wrote = false;
           if (!ledger.repoId) {
@@ -481,8 +478,7 @@ export const handleLanggraphImportEffect = Effect.fn("LangGraph.import")(functio
           }
           ledger.completedAt = yield* Clock.currentTimeMillis;
           yield* saveLedger(ledger);
-          report.imported.agents.push({ ...record, definition: ledger.definition, repoId, status: wrote ? "imported" : "already_imported" });
-          importedKeys.add(agentKey);
+          reportThread({ ...record, definition: ledger.definition, repoId }, wrote ? "imported" : "already_imported");
         }));
         if (Exit.isFailure(imported)) {
           const error = Cause.squash(imported.cause);
@@ -499,8 +495,8 @@ export const handleLanggraphImportEffect = Effect.fn("LangGraph.import")(functio
     // ---- Store -> one JSON file per namespace ----
     if (opts.include.store) {
       const nsPage = yield* source.requestEffect<unknown>("POST", "/store/namespaces", { limit: MAX_NAMESPACES, offset: 0 });
-      const namespaces = (Array.isArray(nsPage) ? nsPage : isObj(nsPage) && Array.isArray(nsPage.namespaces) ? nsPage.namespaces : [])
-        .filter((ns): ns is string[] => Array.isArray(ns) && ns.every((l) => typeof l === "string"))
+      const namespaces = (isArray(nsPage) ? nsPage : arrayItems(isObj(nsPage) ? nsPage.namespaces : undefined))
+        .filter((ns): ns is string[] => isArray(ns) && ns.every(isString))
         .slice(0, MAX_NAMESPACES);
       const puts: RepoPut[] = [];
       let items = 0;
@@ -511,11 +507,11 @@ export const handleLanggraphImportEffect = Effect.fn("LangGraph.import")(functio
         const found: Record<string, { value: unknown; created_at?: unknown; updated_at?: unknown }> = {};
         for (let offset = 0; ; offset += PAGE) {
           const res = yield* source.requestEffect<Obj>("POST", "/store/items/search", { namespace_prefix: ns, limit: PAGE, offset });
-          const rows = Array.isArray(res.items) ? res.items.filter(isObj) : [];
+          const rows = arrayItems(res.items).filter(isObj);
           for (const item of rows) {
             // A prefix search also returns child namespaces; keep this namespace's own items.
-            const itemNs = Array.isArray(item.namespace) ? item.namespace : [];
-            if (itemNs.length !== ns.length || itemNs.some((l, j) => l !== ns[j]) || typeof item.key !== "string") continue;
+            const itemNs = arrayItems(item.namespace);
+            if (itemNs.length !== ns.length || itemNs.some((l, j) => l !== ns[j]) || !isString(item.key)) continue;
             const size = JSON.stringify(item.value ?? null).length;
             if (items >= LIMITS.storeItems || bytes + size > LIMITS.storeBytes) {
               full = true;
@@ -538,7 +534,7 @@ export const handleLanggraphImportEffect = Effect.fn("LangGraph.import")(functio
       let repoId: string | null = null;
       if (!opts.dryRun && puts.length) {
         const repos = yield* apiOk("GET", "/v2/repos");
-        const existing = (Array.isArray(repos.repos) ? repos.repos : []).find((r) => isObj(r) && r.name === STORE_REPO_NAME) as Obj | undefined;
+        const existing = arrayItems(repos.repos).find((r): r is Obj => isObj(r) && r.name === STORE_REPO_NAME);
         repoId = existing ? String(existing.repoId) : String((yield* apiOk("POST", "/v2/repos", { name: STORE_REPO_NAME })).repoId);
         yield* writeRepo(repoId, puts, "Import LangGraph store");
       }
@@ -549,22 +545,22 @@ export const handleLanggraphImportEffect = Effect.fn("LangGraph.import")(functio
     if (opts.include.crons) {
       const crons = yield* paginate("/runs/crons/search", {}, MAX_CRONS);
       for (const cron of crons) {
-        const cronId = typeof cron.cron_id === "string" ? cron.cron_id : "";
+        const cronId = isString(cron.cron_id) ? cron.cron_id : "";
         if (!cronId) continue;
         const imported = yield* Effect.exit(Effect.gen(function*() {
           const payload = isObj(cron.payload) ? cron.payload : {};
           const prompt = cronPrompt(payload);
-          const schedule = typeof cron.schedule === "string" ? cron.schedule.trim() : "";
+          const schedule = isString(cron.schedule) ? cron.schedule.trim() : "";
           if (!prompt || !schedule) {
             note({ kind: "cron", id: cronId, reason: "no schedule or no human message in the cron input" });
             return;
           }
-          const assistantId = [cron.assistant_id, payload.assistant_id].find((v): v is string => typeof v === "string");
+          const assistantId = [cron.assistant_id, payload.assistant_id].find(isString);
           if (assistantId && skippedAssistants.has(assistantId)) {
             note({ kind: "cron", id: cronId, reason: `its assistant ${assistantId} was not imported (not a Deep Agent graph)` });
             return;
           }
-          const threadId = typeof cron.thread_id === "string" && cron.thread_id ? cron.thread_id : null;
+          const threadId = isString(cron.thread_id) && cron.thread_id ? cron.thread_id : null;
           let agentKey: string;
           if (threadId) {
             agentKey = `${opts.prefix}${slugPart(threadId)}`;
@@ -581,7 +577,7 @@ export const handleLanggraphImportEffect = Effect.fn("LangGraph.import")(functio
           }
           if (cron.end_time) note({ kind: "cron", id: cronId, reason: "end_time is not imported: delete the schedule when it should stop" });
           const timeZone = [cron.timezone, payload.timezone, isObj(cron.metadata) ? cron.metadata.timezone : undefined].find(
-            (v): v is string => typeof v === "string" && v.length > 0,
+            (v): v is string => isString(v) && v.length > 0,
           );
           const scheduleId = `lg_${slugPart(cronId)}`;
           if (!opts.dryRun) {

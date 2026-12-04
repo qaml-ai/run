@@ -18,16 +18,19 @@
  */
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
+import { bytesToBase64 } from "../../camelfs/objects.ts";
 import { randomId } from "../../crypto.ts";
 import { EgressHttpClient } from "../../effect/egress.ts";
 import { vmSizesSupported } from "../../lib/vm-size.ts";
+import { decodeJson, isCompatId, isNumber, isOpenAIFileId, isOpenAIFileName, isString, JsonText, stringOrNull } from "../schema.ts";
 import { invalid, OpenAICompatError } from "./errors.ts";
 import { normalizeEnvironmentNetwork, type Json } from "./mapping.ts";
 import { createAgentDoc, createSessionDoc, v2, type Ctx } from "./routes.ts";
-import { MAX_FILE_BYTES, putFile, USABLE_PURPOSES } from "./files.ts";
+import { MAX_FILE_BYTES, putFileEffect, USABLE_PURPOSES } from "./files.ts";
 import { domainEntryProblem } from "../../lib/web-tool-policy.ts";
 
 const OPENAI_API = "https://api.openai.com/v1";
@@ -63,11 +66,11 @@ interface Upstream {
 export function openaiApiBase(env: { CAMELFS_BACKEND?: string; STRIPE_MODE?: string; OPENAI_IMPORT_BASE_URL?: string }): string {
   const override = env.OPENAI_IMPORT_BASE_URL;
   const local = env.CAMELFS_BACKEND !== "cloudflare" && env.STRIPE_MODE !== "live";
-  if (local && typeof override === "string" && /^http:\/\/127\.0\.0\.1:\d{1,5}\/v1$/.test(override)) return override;
+  if (local && isString(override) && /^http:\/\/127\.0\.0\.1:\d{1,5}\/v1$/.test(override)) return override;
   return OPENAI_API;
 }
 
-const decodeUpstreamJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+const decodeUpstreamJson = Schema.decodeUnknownEffect(JsonText);
 
 const readOpenAIImportResponse = Effect.fn("OpenAIImport.get")(function*(
   base: string, key: Redacted.Redacted<string>, headers: Record<string, string>, path: string,
@@ -137,7 +140,7 @@ async function listAll(api: Upstream, path: string, query = ""): Promise<Json[]>
 }
 
 function safeId(raw: unknown): string | null {
-  return typeof raw === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(raw) ? raw : null;
+  return isCompatId(raw) ? raw : null;
 }
 
 /** Drops what camelRun cannot take from a config, saying what and why. */
@@ -149,7 +152,7 @@ function importableConfig(src: Json, what: string, warnings: string[], reentry: 
       warnings.push(`${what}: dropped the ${type} tool (not supported by camelRun)`);
       continue;
     }
-    if (type === "web_search" && Array.isArray(t.allowed_domains) && t.allowed_domains.some((d) => typeof d !== "string" || domainEntryProblem(String(d).trim().replace(/^https?:\/\//i, ""), false))) {
+    if (type === "web_search" && Array.isArray(t.allowed_domains) && t.allowed_domains.some((d) => !isString(d) || domainEntryProblem(String(d).trim().replace(/^https?:\/\//i, ""), false))) {
       // A list camelRun cannot read as domains is not applied loosely: the tool is left out.
       warnings.push(`${what}: dropped the web_search tool (its allowed_domains has an entry that is not a plain domain)`);
       continue;
@@ -188,12 +191,12 @@ function importableConfig(src: Json, what: string, warnings: string[], reentry: 
 }
 
 function textOf(content: unknown): string {
-  if (typeof content === "string") return content;
+  if (isString(content)) return content;
   if (!Array.isArray(content)) return "";
   const parts: string[] = [];
   for (const c of content as Json[]) {
-    if (typeof c?.text === "string") parts.push(c.text);
-    else if (c?.type === "input_image") parts.push(`[image: ${typeof c.image_url === "string" && !c.image_url.startsWith("data:") ? c.image_url : "inline image"}]`);
+    if (isString(c?.text)) parts.push(c.text);
+    else if (c?.type === "input_image") parts.push(`[image: ${isString(c.image_url) && !c.image_url.startsWith("data:") ? c.image_url : "inline image"}]`);
   }
   return parts.join("\n\n");
 }
@@ -211,7 +214,7 @@ export function itemsToHistory(items: Json[], turnTimes: Map<string, number>, fa
     return clock;
   };
   const msg = (role: string, content: Json, turnId: string | null, item: Json) => {
-    const text = typeof content.text === "string" ? content.text : "";
+    const text = stringOrNull(content.text) ?? "";
     out.push({
       seq: ++seq,
       runId: turnId,
@@ -222,7 +225,7 @@ export function itemsToHistory(items: Json[], turnTimes: Map<string, number>, fa
     });
   };
   for (const item of items) {
-    const turnId = typeof item.turn_id === "string" ? item.turn_id : null;
+    const turnId = stringOrNull(item.turn_id);
     switch (item.type) {
       case "message": {
         const text = textOf(item.content);
@@ -232,7 +235,7 @@ export function itemsToHistory(items: Json[], turnTimes: Map<string, number>, fa
       }
       case "function_call": {
         const callId = String(item.call_id ?? item.id);
-        const args = typeof item.arguments === "string" ? safeParse(item.arguments) : (item.arguments ?? {});
+        const args = isString(item.arguments) ? safeParse(item.arguments) : (item.arguments ?? {});
         callNames.set(callId, String(item.name));
         msg("assistant", { toolCalls: [{ id: callId, name: String(item.name), argumentsJson: JSON.stringify(args), args }] }, turnId, item);
         break;
@@ -250,12 +253,12 @@ export function itemsToHistory(items: Json[], turnTimes: Map<string, number>, fa
       case "command_execution": {
         const callId = String(item.id);
         const name = item.type === "mcp_call" ? `${String(item.server_label)}__${String(item.name)}` : "bash";
-        const args = item.type === "mcp_call" ? (typeof item.arguments === "string" ? safeParse(item.arguments) : (item.arguments ?? {})) : { command: item.command };
+        const args = item.type === "mcp_call" ? (isString(item.arguments) ? safeParse(item.arguments) : (item.arguments ?? {})) : { command: item.command };
         callNames.set(callId, name);
         msg("assistant", { toolCalls: [{ id: callId, name, argumentsJson: JSON.stringify(args), args }] }, turnId, item);
         const failed = item.status === "failed" || (item.type === "mcp_call" && item.error !== null && item.error !== undefined);
         const output = item.type === "mcp_call" ? (failed ? item.error : item.output) : item.output;
-        msg("tool", { toolCallId: callId, toolName: name, text: typeof output === "string" ? output : JSON.stringify(output ?? null), isError: failed }, turnId, item);
+        msg("tool", { toolCallId: callId, toolName: name, text: isString(output) ? output : JSON.stringify(output ?? null), isError: failed }, turnId, item);
         answered.add(callId);
         break;
       }
@@ -283,11 +286,7 @@ export function itemsToHistory(items: Json[], turnTimes: Map<string, number>, fa
 }
 
 function safeParse(s: string): unknown {
-  try {
-    return JSON.parse(s);
-  } catch {
-    return { _raw: s };
-  }
+  return Option.getOrElse(decodeJson(s), () => ({ _raw: s }));
 }
 
 function environmentFor(env: Json | undefined, what: string, warnings: string[], sizes: boolean): Json {
@@ -331,8 +330,8 @@ function newSessionTargetFor(target: Json, what: string, warnings: string[], ree
   if (env.type === "none") {
     environment = { type: "none" };
   } else if (env.type === "openai_hosted") {
-    if (typeof env.environment_id === "string") return { skip: "its environment is a stored OpenAI environment (environment_id), which is not imported" };
-    if (typeof env.environment_template_id === "string") return { skip: "environment templates are not supported" };
+    if (isString(env.environment_id)) return { skip: "its environment is a stored OpenAI environment (environment_id), which is not imported" };
+    if (isString(env.environment_template_id)) return { skip: "environment templates are not supported" };
     if (Array.isArray(env.files) && env.files.length > 0) return { skip: "OpenAI does not export inline environment file contents" };
     if ((Array.isArray(env.skills) && env.skills.length) || (Array.isArray(env.plugins) && env.plugins.length)) return { skip: "environment skills and plugins are not supported" };
     environment = environmentFor({ type: "openai_hosted", network: env.network ?? undefined, container_size: env.container_size }, what, warnings, sizes);
@@ -343,7 +342,7 @@ function newSessionTargetFor(target: Json, what: string, warnings: string[], ree
   }
   if (Array.isArray(target.vault_ids) && target.vault_ids.length > 0) warnings.push(`${what}: vault_ids dropped (vault secrets cannot be exported: recreate the vaults in camelRun and set the target's vault_ids)`);
   const agent = target.agent && typeof target.agent === "object" ? importableConfig(target.agent as Json, what, warnings, reentry) : null;
-  if (!agent && typeof target.agent_id !== "string") return { skip: "its target names no agent" };
+  if (!agent && !isString(target.agent_id)) return { skip: "its target names no agent" };
   return {
     target: {
       type: "new_session",
@@ -356,16 +355,10 @@ function newSessionTargetFor(target: Json, what: string, warnings: string[], ree
 }
 
 function artifactPath(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
+  if (!isString(raw)) return null;
   const p = raw.replace(/^\/+/, "").replace(/^workspace\//, "");
   if (!p || p.length > 1024 || p.split("/").some((seg) => seg === ".." || seg === "") || /[\0\r\n]/.test(p)) return null;
   return p;
-}
-
-function bytesToBase64(bytes: Uint8Array): string {
-  let bin = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(bin);
 }
 
 /** The stored type of an imported file, from its name (OpenAI's list does not say; images are checked by their bytes). */
@@ -384,11 +377,7 @@ function upstreamFailure(err: unknown): string {
   return "unexpected error";
 }
 
-export async function importFromOpenAI(ctx: Ctx, body: Json): Promise<Json> {
-  return Effect.runPromise(importFromOpenAIEffect(ctx, body).pipe(Effect.provide(EgressHttpClient.layer)));
-}
-
-const importFromOpenAIEffect = Effect.fn("OpenAIImport.import")(function*(ctx: Ctx, body: Json) {
+export const importFromOpenAIEffect = Effect.fn("OpenAIImport.import")(function*(ctx: Ctx, body: Json) {
   const base = openaiApiBase(ctx.env as unknown as Parameters<typeof openaiApiBase>[0]);
   const context = yield* Effect.context<EgressHttpClient>();
   const run = Effect.runPromiseWith(context);
@@ -400,20 +389,20 @@ const importFromOpenAIEffect = Effect.fn("OpenAIImport.import")(function*(ctx: C
     }),
     catch: (err) => err,
   });
-});
+}, Effect.provide(EgressHttpClient.layer));
 
 async function importOpenAIResources(
   ctx: Ctx, body: Json, now: () => number, upstream: (key: string, headers: Record<string, string>) => Upstream,
 ): Promise<Json> {
   const key = body.openai_api_key;
-  if (typeof key !== "string" || key.length < 20 || key.length > 512 || /[\s\0-\x1f\x7f]/.test(key)) {
+  if (!isString(key) || key.length < 20 || key.length > 512 || /[\s\0-\x1f\x7f]/.test(key)) {
     throw invalid("`openai_api_key` must be an OpenAI API key.", "openai_api_key");
   }
   const extra: Record<string, string> = {};
   for (const [field, header] of [["organization", "OpenAI-Organization"], ["project", "OpenAI-Project"]] as const) {
     const v = body[field];
     if (v === undefined || v === null) continue;
-    if (typeof v !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(v)) throw invalid(`\`${field}\` must be an OpenAI ${field} id.`, field);
+    if (!isCompatId(v)) throw invalid(`\`${field}\` must be an OpenAI ${field} id.`, field);
     extra[header] = v;
   }
   const include = (body.include ?? {}) as Json;
@@ -423,7 +412,7 @@ async function importOpenAIResources(
   if (!Number.isInteger(maxSessions) || maxSessions < 1 || maxSessions > 1000) throw invalid("`max_sessions` must be 1..1000.", "max_sessions");
   let sessionIds: string[] | null = null;
   if (body.session_ids !== undefined) {
-    if (!Array.isArray(body.session_ids) || body.session_ids.length > 1000 || body.session_ids.some((s) => !safeId(s))) {
+    if (!Array.isArray(body.session_ids) || body.session_ids.length > 1000 || !body.session_ids.every(isCompatId)) {
       throw invalid("`session_ids` must be an array of session ids.", "session_ids");
     }
     sessionIds = body.session_ids as string[];
@@ -432,7 +421,7 @@ async function importOpenAIResources(
   const api = upstream(key, extra);
   const warnings: string[] = [];
   const reentry: Json[] = [];
-  const report: Json = {
+  const report = {
     object: "camelrun.import",
     id: randomId("import", 8),
     dry_run: dryRun,
@@ -445,9 +434,12 @@ async function importOpenAIResources(
     assistants: { importable: false, reason: "The Assistants API was shut down on 2026-08-26; its threads and assistants can no longer be exported." },
     warnings,
   };
-  const agents = report.agents as { imported: string[]; skipped: Json[] };
-  const sessions = report.sessions as { imported: Json[]; skipped: Json[] };
-  const automations = report.automations as { imported: string[]; skipped: Json[] };
+  const { files, agents, sessions, automations } = report;
+  const listResources = (section: string, path: string, query = "&order=asc") =>
+    listAll(api, path, query).catch((err: unknown) => {
+      warnings.push(`${section}: ${upstreamFailure(err)}`);
+      return [];
+    });
 
   // Probe the key once, so a wrong key is one clear error and not a report full of 401s.
   try {
@@ -461,26 +453,22 @@ async function importOpenAIResources(
 
   // -- Files (first: sessions and code name them by id) --
   if (want("files")) {
-    const files = report.files as { imported: string[]; skipped: Json[] };
-    const list = await listAll(api, "/files", "&order=asc").catch((err) => {
-      warnings.push(`files: ${upstreamFailure(err)}`);
-      return [] as Json[];
-    });
+    const list = await listResources("files", "/files");
     let fileBytes = 0;
     const nowSec = Math.floor(now() / 1000);
     for (const f of list) {
-      const id = typeof f.id === "string" && /^file-[A-Za-z0-9_-]{1,128}$/.test(f.id) ? f.id : null;
-      const size = typeof f.bytes === "number" ? f.bytes : 0;
+      const id = isOpenAIFileId(f.id) ? f.id : null;
+      const size = isNumber(f.bytes) ? f.bytes : 0;
       const skip = (reason: string) => files.skipped.push({ id: f.id ?? null, reason });
       if (!id) {
         skip("invalid id");
         continue;
       }
-      if (typeof f.purpose !== "string" || !USABLE_PURPOSES.has(f.purpose)) {
+      if (!isString(f.purpose) || !USABLE_PURPOSES.has(f.purpose)) {
         skip(`purpose '${String(f.purpose)}' is not used by agents (camelRun keeps user_data, vision and assistants files)`);
         continue;
       }
-      if (typeof f.expires_at === "number" && f.expires_at <= nowSec) {
+      if (isNumber(f.expires_at) && f.expires_at <= nowSec) {
         skip("expired");
         continue;
       }
@@ -495,17 +483,17 @@ async function importOpenAIResources(
       try {
         const bytes = (await api.get(`/files/${id}/content`, { binary: true, max: MAX_FILE_BYTES })) as Uint8Array;
         fileBytes += bytes.byteLength;
-        const created = typeof f.created_at === "number" ? f.created_at : nowSec;
-        const filename = typeof f.filename === "string" && f.filename && f.filename.length <= 255 && !/[\\/\u0000-\u001f\u007f]/.test(f.filename) ? f.filename : id;
-        const { written } = await putFile(ctx.env, ctx.tenant, ctx.auth.tenantId, {
+        const created = isNumber(f.created_at) ? f.created_at : nowSec;
+        const filename = isOpenAIFileName(f.filename) ? f.filename : id;
+        const { written } = await Effect.runPromise(putFileEffect(ctx.env, ctx.tenant, ctx.auth.tenantId, {
           bytes,
           filename,
           purpose: f.purpose,
           mimeType: mimeOf(filename),
-          expiresInS: typeof f.expires_at === "number" ? f.expires_at - created : null,
+          expiresInS: isNumber(f.expires_at) ? f.expires_at - created : null,
           id,
           createdAtSec: created,
-        });
+        }));
         if (written) files.imported.push(id);
         else skip("a file with this id already exists in camelRun");
       } catch (err) {
@@ -516,12 +504,7 @@ async function importOpenAIResources(
 
   // -- Agents --
   if (want("agents")) {
-    let list: Json[] = [];
-    try {
-      list = await listAll(api, "/agents", "&order=asc");
-    } catch (err) {
-      warnings.push(`agents: ${upstreamFailure(err)}`);
-    }
+    const list = await listResources("agents", "/agents");
     for (const a of list) {
       const id = safeId(a.id);
       if (!id) {
@@ -537,7 +520,7 @@ async function importOpenAIResources(
         const { written } = await createAgentDoc(
           ctx,
           { ...cfg, name: a.name ?? null, metadata: a.metadata ?? {} },
-          { id, createdAtMs: typeof a.created_at === "number" ? a.created_at * 1000 : undefined },
+          { id, createdAtMs: isNumber(a.created_at) ? a.created_at * 1000 : undefined },
         );
         if (written) agents.imported.push(id);
         else agents.skipped.push({ id, reason: "an agent with this id already exists in camelRun" });
@@ -574,8 +557,8 @@ async function importOpenAIResources(
           listAll(api, `/agents/sessions/${id}/turns`, "&order=asc").catch(() => [] as Json[]),
         ]);
         const turnTimes = new Map<string, number>();
-        for (const t of turns) if (typeof t.id === "string" && typeof t.created_at === "number") turnTimes.set(t.id, t.created_at * 1000);
-        const createdMs = typeof s.created_at === "number" ? s.created_at * 1000 : now();
+        for (const t of turns) if (isString(t.id) && isNumber(t.created_at)) turnTimes.set(t.id, t.created_at * 1000);
+        const createdMs = isNumber(s.created_at) ? s.created_at * 1000 : now();
         const history = itemsToHistory(items, turnTimes, createdMs);
         if (s.status === "in_progress" || s.status === "requires_action") {
           warnings.push(`${what}: was ${String(s.status)} in OpenAI; it is imported idle with its history so far`);
@@ -595,14 +578,14 @@ async function importOpenAIResources(
             agent: cfg,
             environment: environmentFor(s.environment as Json | undefined, what, warnings, vmSizesSupported(ctx.env)),
             metadata: s.metadata ?? {},
-            ...(spend && typeof spend.limit === "number" ? { spend_control: { limit: spend.limit } } : {}),
+            ...(spend && isNumber(spend.limit) ? { spend_control: { limit: spend.limit } } : {}),
           },
           {
             id,
             createdAtMs: createdMs,
             imported: true,
             agentId: safeId(sAgent.id) ?? randomId("agent", 12),
-            agentName: typeof sAgent.name === "string" ? sAgent.name : null,
+            agentName: stringOrNull(sAgent.name),
           },
         );
         for (let i = 0; i < history.length; i += IMPORT_CHUNK) {
@@ -610,10 +593,7 @@ async function importOpenAIResources(
         }
         let artifacts = 0;
         if (want("artifacts")) {
-          const arts = await listAll(api, `/agents/sessions/${id}/artifacts`).catch((err) => {
-            warnings.push(`${what}: artifacts: ${upstreamFailure(err)}`);
-            return [] as Json[];
-          });
+          const arts = await listResources(`${what}: artifacts`, `/agents/sessions/${id}/artifacts`, "");
           let repoId: string | null = null;
           for (const art of arts) {
             const path = artifactPath(art.path);
@@ -622,7 +602,7 @@ async function importOpenAIResources(
               warnings.push(`${what}: artifact with an unusable path skipped`);
               continue;
             }
-            const size = typeof art.size_bytes === "number" ? art.size_bytes : 0;
+            const size = isNumber(art.size_bytes) ? art.size_bytes : 0;
             if (size > MAX_ARTIFACT_BYTES || artifactBytes + size > MAX_ARTIFACT_TOTAL) {
               warnings.push(`${what}: artifact ${path} skipped (over the import size limits)`);
               continue;
@@ -651,10 +631,7 @@ async function importOpenAIResources(
 
   // -- Automations: those that target an imported session, and those that create a new session on each run --
   if (want("automations")) {
-    const list = await listAll(api, "/agents/automations", "&order=asc").catch((err) => {
-      warnings.push(`automations: ${upstreamFailure(err)}`);
-      return [] as Json[];
-    });
+    const list = await listResources("automations", "/agents/automations");
     for (const a of list) {
       const target = (a.target ?? {}) as Json;
       const id = safeId(a.id);
@@ -725,16 +702,13 @@ async function importOpenAIResources(
 
   // -- Vaults: listed so their secrets can be entered again; values never leave OpenAI. --
   if (want("vaults")) {
-    const vaults = await listAll(api, "/vaults").catch((err) => {
-      warnings.push(`vaults: ${upstreamFailure(err)}`);
-      return [] as Json[];
-    });
+    const vaults = await listResources("vaults", "/vaults", "");
     for (const v of vaults) {
       const vid = safeId(v.id);
       const creds = vid
         ? await listAll(api, `/vaults/${vid}/credentials`).catch(() => [] as Json[])
         : [];
-      (report.vaults as Json[]).push({
+      report.vaults.push({
         id: v.id ?? null,
         name: v.name ?? null,
         needs_reentry: true,

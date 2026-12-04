@@ -26,8 +26,8 @@ import { Auth } from "../../auth.ts";
 import type { DomainError } from "../../effect/errors.ts";
 import { openSecretBound, sealSecretBound, vaultMacHex, vaultSecret } from "../../crypto.ts";
 import type { AuthContext, Env, RpcStub } from "../../types.ts";
+import { strictBearer } from "../request.ts";
 import { AwsError, compatFailure } from "./errors.ts";
-import { assertFacadeCaller } from "./policy.ts";
 import { PRESIGN_PARAMS, parseSigV4Authorization, timingSafeEqualHex, verifySigV4Effect } from "./sigv4.ts";
 import type { AgentCoreDO } from "./store.ts";
 
@@ -58,11 +58,6 @@ export interface CallerIdentity {
   /** A bearer the facade can forward to internal `/v2` routes. */
   bearer: string;
   via: "sigv4" | "bearer";
-}
-
-function bearerToken(req: Request): string | null {
-  const m = /^Bearer\s+(\S+)$/i.exec(req.headers.get("authorization") ?? "");
-  return m?.[1] ?? null;
 }
 
 function authRequest(origin: string, bearer: string): Request {
@@ -159,7 +154,7 @@ export const identifyCallerEffect = Effect.fn("AgentCore.identifyCaller")(functi
     }
     return { auth, bearer: sealed.apiKey, via: "sigv4" };
   }
-  const bearer = bearerToken(req);
+  const bearer = strictBearer(req);
   if (!bearer) {
     return yield* Effect.fail(new AwsError(403, "AccessDeniedException", "Missing Authentication Token. Sign with SigV4 using a camelRun access key, or send Authorization: Bearer <camelRun API key>."));
   }
@@ -168,12 +163,3 @@ export const identifyCallerEffect = Effect.fn("AgentCore.identifyCaller")(functi
   ));
   return { auth, bearer, via: "bearer" };
 });
-
-export function identifyCaller(env: Env, req: Request, url: URL, body: Uint8Array): Promise<CallerIdentity> {
-  return Effect.runPromise(identifyCallerEffect(env, req, url, body).pipe(Effect.provide(Auth.layer)));
-}
-
-/** Facade operations need a tenant API key (not an agent, OAuth or admin credential) holding the agentcore scope. */
-export function requireAgentCoreScope(auth: AuthContext, write: boolean): void {
-  assertFacadeCaller(auth, write);
-}

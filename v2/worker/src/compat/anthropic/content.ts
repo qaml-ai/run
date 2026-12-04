@@ -19,7 +19,7 @@ import { EgressHttpClient } from "../../effect/egress.ts";
 import { FILE_LIMITS } from "../../lib/limits.ts";
 import { imageHeader, imageIntact, RASTER_IMAGE_MIME_TYPES } from "../../lib/image-header.ts";
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../../lib/webhook-url.ts";
-import type { RunFile } from "../../types.ts";
+import { isString } from "../schema.ts";
 import { CompatError, compatIO, compatSync, invalid, notSupported, runCompat, toCompatFailure } from "./errors.ts";
 import { isObj, UPLOAD_PATH_PREFIX } from "./mapping.ts";
 
@@ -49,7 +49,7 @@ export function parseUserContent(content: unknown): ParsedUserContent {
   content.forEach((block, i) => {
     if (!isObj(block)) throw invalid(`content.${i}: content blocks must be objects`);
     if (block.type === "text") {
-      if (typeof block.text !== "string") throw invalid(`content.${i}.text: expected a string`);
+      if (!isString(block.text)) throw invalid(`content.${i}.text: expected a string`);
       parts.push(block.text);
       return;
     }
@@ -57,18 +57,18 @@ export function parseUserContent(content: unknown): ParsedUserContent {
     const src = block.source;
     if (!isObj(src)) throw invalid(`content.${i}.source: expected an object`);
     if (src.type === "base64") {
-      if (typeof src.media_type !== "string" || !RASTER_IMAGE_MIME_TYPES.has(src.media_type)) {
+      if (!isString(src.media_type) || !RASTER_IMAGE_MIME_TYPES.has(src.media_type)) {
         throw invalid(`content.${i}.source.media_type: must be one of image/jpeg, image/png, image/gif, image/webp`);
       }
-      if (typeof src.data !== "string" || !src.data || !/^[A-Za-z0-9+/]+={0,2}$/.test(src.data)) {
+      if (!isString(src.data) || !src.data || !/^[A-Za-z0-9+/]+={0,2}$/.test(src.data)) {
         throw invalid(`content.${i}.source.data: expected base64 image data`);
       }
       images.push({ type: "base64", mediaType: src.media_type, data: src.data });
     } else if (src.type === "url") {
-      if (typeof src.url !== "string" || !src.url) throw invalid(`content.${i}.source.url: expected a URL`);
+      if (!isString(src.url) || !src.url) throw invalid(`content.${i}.source.url: expected a URL`);
       images.push({ type: "url", url: src.url });
     } else if (src.type === "file") {
-      if (typeof src.file_id !== "string" || !src.file_id) throw invalid(`content.${i}.source.file_id: expected a file id`);
+      if (!isString(src.file_id) || !src.file_id) throw invalid(`content.${i}.source.file_id: expected a file id`);
       images.push({ type: "file", fileId: src.file_id });
     } else {
       throw invalid(`content.${i}.source.type: must be 'base64', 'url' or 'file'`);
@@ -150,6 +150,21 @@ export function fetchImageUrl(rawUrl: string, env: WebhookUrlEnv, fetchImpl?: ty
   return runCompat(fetchImageUrlEffect(rawUrl, env, fetchImpl).pipe(Effect.provide(EgressHttpClient.layer)));
 }
 
+export async function readInlineImage(
+  source: Exclude<ImageSource, { type: "file" }>,
+  env: WebhookUrlEnv,
+  where: string,
+  tooLarge: (message: string) => Error = invalid,
+) {
+  if (source.type === "url") {
+    const bytes = await fetchImageUrl(source.url, env);
+    return { bytes, mimeType: checkImage(bytes, null, where) };
+  }
+  if ((source.data.length * 3) / 4 > MAX_IMAGE_BYTES + 2) throw tooLarge(`${where}: image exceeds ${MAX_IMAGE_BYTES} bytes`);
+  const bytes = new Uint8Array(Buffer.from(source.data, "base64"));
+  return { bytes, mimeType: checkImage(bytes, source.mediaType, where) };
+}
+
 const EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" };
 
 /** One image ready to attach: the Files API id it is stored under, its bytes and type. */
@@ -195,7 +210,3 @@ export const attachImagesEffect = Effect.fn("AnthropicCompat.attachImages")(func
   }));
   return images.map((img, i) => ({ path: puts[i]!.path, commit: out.commit, contentType: img.mimeType }));
 });
-
-export function attachImages(...args: Parameters<typeof attachImagesEffect>): Promise<RunFile[]> {
-  return runCompat(attachImagesEffect(...args));
-}

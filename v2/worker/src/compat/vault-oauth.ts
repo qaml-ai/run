@@ -50,6 +50,12 @@ export const TOKEN_RESPONSE_MAX_BYTES = 64 * 1024;
 /** What a captured HTTP response keeps of its body (`http_response.body`). */
 export const CAPTURED_BODY_CHARS = 2048;
 const decodeResponseObject = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)));
+export const MAX_TOKEN_CHARS = 8192;
+export const isBearerToken = Schema.is(Schema.String.check(
+  Schema.isMinLength(1), Schema.isMaxLength(MAX_TOKEN_CHARS), Schema.makeFilter((token) => !/[\r\n\0]/.test(token)),
+));
+const isPublicErrorCode = Schema.is(Schema.String.check(Schema.isPattern(/^[\x20-\x7e]{1,64}$/)));
+
 const isOAuthRef = Schema.is(Schema.Struct({
   facade: Schema.Literals(["cma", "oai"]),
   credentialId: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,128}$/)),
@@ -131,10 +137,6 @@ export function scrubBody(text: string, secrets: string[]): string {
   return out;
 }
 
-export async function captureResponse(res: Response, secrets: string[]): Promise<CapturedResponse> {
-  return Effect.runPromise(captureResponseEffect(res, secrets));
-}
-
 function captured(res: Response, text: string, secrets: string[]): CapturedResponse {
   const scrubbed = scrubBody(text, secrets);
   return {
@@ -207,15 +209,13 @@ export const exchangeRefreshTokenEffect = Effect.fn("VaultOAuth.exchangeRefreshT
   }
   const form = new URLSearchParams({ grant_type: "refresh_token", refresh_token: secrets.refreshToken });
   const headers: Record<string, string> = { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" };
-  if (config.token_endpoint_auth === "client_secret_basic") {
-    if (!secrets.clientSecret) return { ok: false, kind: "refused", status: "failed", http: null, reason: "the credential has no client secret" };
-    headers.Authorization = basicAuth(config.client_id, secrets.clientSecret);
-  } else {
-    form.set("client_id", config.client_id);
-    if (config.token_endpoint_auth === "client_secret_post") {
-      if (!secrets.clientSecret) return { ok: false, kind: "refused", status: "failed", http: null, reason: "the credential has no client secret" };
-      form.set("client_secret", secrets.clientSecret);
-    }
+  const method = config.token_endpoint_auth;
+  const clientSecret = secrets.clientSecret;
+  if (method !== "client_secret_basic") form.set("client_id", config.client_id);
+  if (method === "client_secret_basic" || method === "client_secret_post") {
+    if (!clientSecret) return { ok: false, kind: "refused", status: "failed", http: null, reason: "the credential has no client secret" };
+    if (method === "client_secret_basic") headers.Authorization = basicAuth(config.client_id, clientSecret);
+    else form.set("client_secret", clientSecret);
   }
   if (config.scope) form.set("scope", config.scope);
   if (config.resource) form.set("resource", config.resource);
@@ -242,7 +242,7 @@ export const exchangeRefreshTokenEffect = Effect.fn("VaultOAuth.exchangeRefreshT
     let reason = `the token endpoint answered HTTP ${res.status}`;
     try {
       const e = JSON.parse(http.body) as { error?: unknown };
-      if (typeof e.error === "string" && /^[\x20-\x7e]{1,64}$/.test(e.error)) reason += ` (${e.error})`;
+      if (isPublicErrorCode(e.error)) reason += ` (${e.error})`;
     } catch {}
     return { ok: false, kind: transient ? "transient" : "refused", status: "failed", http, reason };
   }
@@ -254,14 +254,14 @@ export const exchangeRefreshTokenEffect = Effect.fn("VaultOAuth.exchangeRefreshT
   const body = yield* decodeResponseObject(raw).pipe(Effect.orElseSucceed((): Record<string, unknown> => ({})));
   const access = body.access_token;
   const http = captured(res, raw, known);
-  if (typeof access !== "string" || !access || access.length > 8192 || /[\r\n\0]/.test(access)) {
-    const err = typeof body.error === "string" && /^[\x20-\x7e]{1,64}$/.test(body.error) ? ` (${body.error})` : "";
+  if (!isBearerToken(access)) {
+    const err = isPublicErrorCode(body.error) ? ` (${body.error})` : "";
     return { ok: false, kind: "refused", status: "failed", http, reason: `the token endpoint's response has no access_token${err}` };
   }
   if (body.token_type !== undefined && (typeof body.token_type !== "string" || body.token_type.toLowerCase() !== "bearer")) {
     return { ok: false, kind: "refused", status: "failed", http, reason: "the token endpoint issued a token that is not a bearer token" };
   }
-  const rotated = typeof body.refresh_token === "string" && body.refresh_token && body.refresh_token.length <= 8192 && !/[\r\n\0]/.test(body.refresh_token) ? body.refresh_token : null;
+  const rotated = isBearerToken(body.refresh_token) ? body.refresh_token : null;
   const expiresIn = typeof body.expires_in === "number" ? body.expires_in : typeof body.expires_in === "string" && /^\d+$/.test(body.expires_in) ? Number(body.expires_in) : null;
   const expiresAt = expiresIn !== null && expiresIn > 0 ? (opts.now ? opts.now() : yield* Clock.currentTimeMillis) + expiresIn * 1000 : null;
   return { ok: true, accessToken: access, refreshToken: rotated, expiresAt };
@@ -415,10 +415,6 @@ export function tenantOAuthStub(env: Pick<Env, "TENANT_DO">, tenantId: string): 
 }
 
 /** The TenantDO's answer, or a named failure when its code is from before vault OAuth (deferred updates, 24 h). */
-export async function askVaultOAuthToken(stub: TenantOAuthStub, req: VaultOAuthTokenRequest): Promise<VaultOAuthTokenResult> {
-  return Effect.runPromise(askVaultOAuthTokenEffect(stub, req));
-}
-
 export const askVaultOAuthTokenEffect = Effect.fn("VaultOAuth.askTenant")(function*(stub: TenantOAuthStub, req: VaultOAuthTokenRequest) {
   const result = yield* Effect.result(Effect.tryPromise({ try: () => stub.vaultOAuthToken(req), catch: (err) => err }));
   if (Result.isFailure(result)) {
@@ -522,12 +518,6 @@ export type ProbeResult =
   | { ok: false; unauthorized: boolean; http: CapturedResponse | null };
 
 /** One MCP `initialize` with `authorization`: SSRF-checked, no redirect, a deadline, a bounded and scrubbed body. */
-export async function probeMcpServer(env: WebhookUrlEnv, url: string, authorization: string, fetcher: Fetcher = fetch): Promise<ProbeResult> {
-  return Effect.runPromise(probeMcpServerEffect(env, url, authorization, fetcher).pipe(
-    Effect.provide(FetchHttpClient.layer),
-  ));
-}
-
 export const probeMcpServerEffect = Effect.fn("VaultOAuth.probeMcpServer")(function*(
   env: WebhookUrlEnv, url: string, authorization: string, fetcher?: Fetcher,
 ): Effect.fn.Return<ProbeResult, never, HttpClient.HttpClient | Scope.Scope> {

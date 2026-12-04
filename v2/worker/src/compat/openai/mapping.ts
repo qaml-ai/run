@@ -8,30 +8,36 @@
  *   item         → built from the camelRun agent's history, ids `item_<turn>_<n>` (n = position in the turn)
  *   function tool→ camelRun custom tool with `client: true` (parks on a pending input until the tool result arrives)
  */
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { isDenylist, MAX_ALLOWED_HOSTS, MAX_BLOCKED_HOSTS, normalizeExactHost, normalizeHostPattern, type NetworkPolicy } from "../../lib/network-policy.ts";
 import { installsPackages, normalizeSandboxEnvironment, normalizeSystemPackages, validEnvName, type SandboxEnvironment, type SandboxEnvStatus } from "../../lib/sandbox-env.ts";
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../../lib/webhook-url.ts";
 import type { VmSize } from "../../lib/vm-size.ts";
 import { canonicalDomain, domainEntryProblem, pickUserLocation, validTimeZone, type WebToolsPolicy } from "../../lib/web-tool-policy.ts";
-import type { McpServerSpec, RunRecord, RunUsage } from "../../types.ts";
+import type { McpServerSpec, PendingInputView, RunRecord, RunUsage, StoredMessage } from "../../types.ts";
+import { historyUploads } from "../history.ts";
+import { decodeJson, isArray, isNonEmptyString, isNumber, isObject as isObj, isOpenAIFileId, isString, stringOrNull, type Json } from "../schema.ts";
 import { invalid, unsupported } from "./errors.ts";
 import { modelRetiredError, modelRetirement } from "../../model-catalog-data.ts";
 
-export type Json = Record<string, unknown>;
+export type { Json } from "../schema.ts";
 
 export const MAX_INSTRUCTIONS_CHARS = 256_000;
 export const MAX_TOOLS = 128;
 export const MAX_INPUT_CHARS = 1_000_000;
 export const MAX_TOOL_OUTPUT_CHARS = 1_000_000;
 
-const NAME_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const isToolName = Schema.is(Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,64}$/)));
+
+const isModelName = Schema.is(Schema.String.check(
+  Schema.isMaxLength(200),
+  Schema.makeFilter((value) => value.trim().length > 0 && !/\s/.test(value.trim())),
+));
+const isMetadataValue = Schema.is(Schema.String.check(Schema.isMaxLength(512)));
 
 export function nowSec(ms = Date.now()): number {
   return Math.floor(ms / 1000);
-}
-
-function isObj(v: unknown): v is Json {
-  return !!v && typeof v === "object" && !Array.isArray(v);
 }
 
 // ---- Models ----
@@ -48,7 +54,7 @@ export function camelModel(model: string): string {
 }
 
 export function requireModel(raw: unknown, param = "model"): string {
-  if (typeof raw !== "string" || !raw.trim() || raw.length > 200 || /\s/.test(raw.trim())) {
+  if (!isModelName(raw)) {
     throw invalid("`model` must be a model name such as 'gpt-5.5'.", param);
   }
   // A model its provider retired (`anthropic/claude-3-5-haiku-latest`) is refused with model_retired and the
@@ -68,7 +74,7 @@ export function normalizeMetadata(raw: unknown, param = "metadata"): Record<stri
   const out: Record<string, string> = {};
   for (const [k, v] of entries) {
     if (k.length > 64) throw invalid("`metadata` keys are at most 64 characters.", param);
-    if (typeof v !== "string" || v.length > 512) throw invalid("`metadata` values are strings of at most 512 characters.", param);
+    if (!isMetadataValue(v)) throw invalid("`metadata` values are strings of at most 512 characters.", param);
     out[k] = v;
   }
   return out;
@@ -91,9 +97,18 @@ export interface AgentConfigShape extends Json {
   experimental: { time_awareness: boolean };
 }
 
-const EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max"]);
-const SUMMARIES = new Set(["concise", "detailed", "auto"]);
-const TIERS = new Set(["auto", "default", "flex", "priority", "fast", "ultrafast"]);
+const isInstructions = Schema.is(Schema.NullOr(Schema.String.check(Schema.isMaxLength(MAX_INSTRUCTIONS_CHARS))));
+const isEffort = Schema.is(Schema.NullishOr(Schema.Literals(["none", "minimal", "low", "medium", "high", "xhigh", "max"])));
+const isSummary = Schema.is(Schema.NullishOr(Schema.Literals(["concise", "detailed", "auto"])));
+const isTier = Schema.is(Schema.Literals(["auto", "default", "flex", "priority", "fast", "ultrafast"]));
+const isVerbosity = Schema.is(Schema.Literals(["low", "medium", "high"]));
+const isBoolean = Schema.is(Schema.Boolean);
+const isMaxSubagents = Schema.is(Schema.NullishOr(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 16 }))));
+const isDescription = Schema.is(Schema.String.check(Schema.isMaxLength(8192)));
+const isHeaderName = Schema.is(Schema.String.check(Schema.isPattern(/^[A-Za-z0-9-]{1,128}$/)));
+const isHeaderValue = Schema.is(Schema.String.check(Schema.isMaxLength(8192), Schema.makeFilter((value) => !/[\r\n]/.test(value))));
+const isAllowedToolName = Schema.is(Schema.String.check(Schema.isMaxLength(128)));
+const isCredential = Schema.is(Schema.NullishOr(Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,128}$/))));
 
 export function defaultConfig(model: string): AgentConfigShape {
   return {
@@ -125,27 +140,27 @@ export function applyConfig(
   const p = (name: string) => `${prefix}${name}`;
   if (body.model !== undefined) cfg.model = requireModel(body.model, p("model"));
   if (body.instructions !== undefined) {
-    if (body.instructions !== null && (typeof body.instructions !== "string" || body.instructions.length > MAX_INSTRUCTIONS_CHARS)) {
+    if (!isInstructions(body.instructions)) {
       throw invalid(`\`instructions\` must be a string of at most ${MAX_INSTRUCTIONS_CHARS} characters.`, p("instructions"));
     }
-    cfg.instructions = (body.instructions as string | null) ?? null;
+    cfg.instructions = body.instructions;
   }
   if (body.reasoning !== undefined && body.reasoning !== null) {
     if (!isObj(body.reasoning)) throw invalid("`reasoning` must be an object.", p("reasoning"));
     const { effort, summary } = body.reasoning;
-    if (effort !== undefined && effort !== null && (typeof effort !== "string" || !EFFORTS.has(effort))) {
+    if (!isEffort(effort)) {
       throw invalid("`reasoning.effort` is not a known effort.", p("reasoning.effort"));
     }
-    if (summary !== undefined && summary !== null && (typeof summary !== "string" || !SUMMARIES.has(summary))) {
+    if (!isSummary(summary)) {
       throw invalid("`reasoning.summary` must be concise, detailed or auto.", p("reasoning.summary"));
     }
     cfg.reasoning = {
-      effort: effort === undefined ? cfg.reasoning.effort : ((effort as string | null) ?? null),
-      summary: summary === undefined ? cfg.reasoning.summary : ((summary as string | null) ?? null),
+      effort: effort === undefined ? cfg.reasoning.effort : effort,
+      summary: summary === undefined ? cfg.reasoning.summary : summary,
     };
   }
   if (body.service_tier !== undefined && body.service_tier !== null) {
-    if (typeof body.service_tier !== "string" || !TIERS.has(body.service_tier)) throw invalid("Unknown `service_tier`.", p("service_tier"));
+    if (!isTier(body.service_tier)) throw invalid("Unknown `service_tier`.", p("service_tier"));
     cfg.service_tier = body.service_tier;
   }
   if (body.text !== undefined && body.text !== null) {
@@ -166,19 +181,19 @@ export function applyConfig(
     }
     const verbosity = body.text.verbosity;
     if (verbosity !== undefined && verbosity !== null) {
-      if (verbosity !== "low" && verbosity !== "medium" && verbosity !== "high") throw invalid("Unknown `text.verbosity`.", p("text.verbosity"));
+      if (!isVerbosity(verbosity)) throw invalid("Unknown `text.verbosity`.", p("text.verbosity"));
       cfg.text.verbosity = verbosity;
     }
   }
   if (body.multi_agent !== undefined && body.multi_agent !== null) {
-    if (!isObj(body.multi_agent) || typeof body.multi_agent.enabled !== "boolean") {
+    if (!isObj(body.multi_agent) || !isBoolean(body.multi_agent.enabled)) {
       throw invalid("`multi_agent.enabled` must be a boolean.", p("multi_agent"));
     }
     const max = body.multi_agent.max_concurrent_subagents;
-    if (max !== undefined && max !== null && (!Number.isInteger(max) || (max as number) < 1 || (max as number) > 16)) {
+    if (!isMaxSubagents(max)) {
       throw invalid("`multi_agent.max_concurrent_subagents` must be 1..16.", p("multi_agent.max_concurrent_subagents"));
     }
-    cfg.multi_agent = { enabled: body.multi_agent.enabled, max_concurrent_subagents: (max as number | undefined) ?? null };
+    cfg.multi_agent = { enabled: body.multi_agent.enabled, max_concurrent_subagents: max ?? null };
   }
   if (body.compaction !== undefined && body.compaction !== null) {
     if (!isObj(body.compaction)) throw invalid("`compaction` must be an object.", p("compaction"));
@@ -205,13 +220,13 @@ function normalizeTools(raw: unknown, env: WebhookUrlEnv, param: string): { tool
   const seenTypes = new Set<string>();
   raw.forEach((t, i) => {
     const at = `${param}[${i}]`;
-    if (!isObj(t) || typeof t.type !== "string") throw invalid("Each tool needs a `type`.", at);
+    if (!isObj(t) || !isString(t.type)) throw invalid("Each tool needs a `type`.", at);
     switch (t.type) {
       case "function": {
-        if (typeof t.name !== "string" || !NAME_RE.test(t.name)) throw invalid("Function names are 1-64 characters of [A-Za-z0-9_-].", `${at}.name`);
+        if (!isToolName(t.name)) throw invalid("Function names are 1-64 characters of [A-Za-z0-9_-].", `${at}.name`);
         if (names.has(t.name)) throw invalid(`Duplicate tool name '${t.name}'.`, `${at}.name`);
         names.add(t.name);
-        if (t.description !== undefined && (typeof t.description !== "string" || t.description.length > 8192)) {
+        if (t.description !== undefined && !isDescription(t.description)) {
           throw invalid("`description` must be a string of at most 8192 characters.", `${at}.description`);
         }
         if (!isObj(t.parameters) || JSON.stringify(t.parameters).length > 64_000) {
@@ -220,7 +235,7 @@ function normalizeTools(raw: unknown, env: WebhookUrlEnv, param: string): { tool
         tools.push({
           type: "function",
           name: t.name,
-          description: (t.description as string | undefined) ?? "",
+          description: t.description ?? "",
           parameters: t.parameters,
           defer_loading: t.defer_loading === true,
           ...(t.async !== undefined ? { async: t.async === true } : {}),
@@ -244,10 +259,10 @@ function normalizeTools(raw: unknown, env: WebhookUrlEnv, param: string): { tool
         const loc = isObj(t.location) ? t.location : null;
         if (loc) {
           // Validated now that it is applied (`webToolsFor`): a two-letter country code and an IANA time zone.
-          if (typeof loc.country === "string" && !/^[A-Za-z]{2}$/.test(loc.country)) {
+          if (isString(loc.country) && !/^[A-Za-z]{2}$/.test(loc.country)) {
             throw invalid("`location.country` is a two-letter ISO country code, such as `US`.", `${at}.location.country`);
           }
-          if (typeof loc.timezone === "string" && !validTimeZone(loc.timezone)) {
+          if (isString(loc.timezone) && !validTimeZone(loc.timezone)) {
             throw invalid("`location.timezone` is an IANA time zone, such as `America/Los_Angeles`.", `${at}.location.timezone`);
           }
         }
@@ -256,7 +271,7 @@ function normalizeTools(raw: unknown, env: WebhookUrlEnv, param: string): { tool
           allowed_domains: allowedDomains,
           context_size: t.context_size === "low" || t.context_size === "high" ? t.context_size : "medium",
           location: loc
-            ? { city: str(loc.city), country: str(loc.country), region: str(loc.region), timezone: str(loc.timezone) }
+            ? { city: stringOrNull(loc.city), country: stringOrNull(loc.country), region: stringOrNull(loc.region), timezone: stringOrNull(loc.timezone) }
             : null,
           mode,
         });
@@ -264,11 +279,11 @@ function normalizeTools(raw: unknown, env: WebhookUrlEnv, param: string): { tool
       }
       case "mcp": {
         const label = t.server_label;
-        if (typeof label !== "string" || !NAME_RE.test(label)) throw invalid("`server_label` is 1-64 characters of [A-Za-z0-9_-].", `${at}.server_label`);
+        if (!isToolName(label)) throw invalid("`server_label` is 1-64 characters of [A-Za-z0-9_-].", `${at}.server_label`);
         if (names.has(`mcp:${label}`)) throw invalid(`Duplicate MCP server_label '${label}'.`, `${at}.server_label`);
         names.add(`mcp:${label}`);
         // A vault credential: checked against the session's vaults when a session uses this tool (`compat/openai/vaults.ts`).
-        if (t.credential_id !== undefined && t.credential_id !== null && (typeof t.credential_id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(t.credential_id))) {
+        if (!isCredential(t.credential_id)) {
           throw invalid("`credential_id` must be a vault credential id.", `${at}.credential_id`);
         }
         if (t.connection_origin === "environment") throw unsupported("MCP connection_origin 'environment'", `${at}.connection_origin`);
@@ -288,20 +303,20 @@ function normalizeTools(raw: unknown, env: WebhookUrlEnv, param: string): { tool
           const entries = Object.entries(tr.headers);
           if (entries.length > 32) throw invalid("At most 32 headers.", `${at}.transport.headers`);
           for (const [k, v] of entries) {
-            if (!/^[A-Za-z0-9-]{1,128}$/.test(k) || typeof v !== "string" || v.length > 8192 || /[\r\n]/.test(v)) {
+            if (!isHeaderName(k) || !isHeaderValue(v)) {
               throw invalid("Header names are tokens and values strings of at most 8192 characters.", `${at}.transport.headers`);
             }
             headers[k] = v;
           }
         }
         if (tr.authorization !== undefined && tr.authorization !== null) {
-          if (typeof tr.authorization !== "string" || tr.authorization.length > 8192 || /[\r\n]/.test(tr.authorization)) {
+          if (!isHeaderValue(tr.authorization)) {
             throw invalid("`authorization` must be a string.", `${at}.transport.authorization`);
           }
           headers.Authorization = /^bearer\s/i.test(tr.authorization) ? tr.authorization : `Bearer ${tr.authorization}`;
         }
         const allowed = t.allowed_tools;
-        if (allowed !== undefined && allowed !== null && (!Array.isArray(allowed) || allowed.length > 256 || allowed.some((a) => typeof a !== "string" || a.length > 128))) {
+        if (allowed != null && (!Array.isArray(allowed) || allowed.length > 256 || !allowed.every(isAllowedToolName))) {
           throw invalid("`allowed_tools` must be an array of tool names.", `${at}.allowed_tools`);
         }
         const meta = isObj(t.request_metadata) ? t.request_metadata : {};
@@ -311,9 +326,9 @@ function normalizeTools(raw: unknown, env: WebhookUrlEnv, param: string): { tool
           type: "mcp",
           server_label: label,
           transport: { type: "http", server_url: url.toString(), headers: redactHeaders(headers) },
-          allowed_tools: (allowed as string[] | null | undefined) ?? null,
+          allowed_tools: allowed ?? null,
           connection_origin: "service",
-          credential_id: (t.credential_id as string | null | undefined) ?? null,
+          credential_id: t.credential_id ?? null,
           request_metadata: meta,
           required: t.required === true,
         });
@@ -328,10 +343,6 @@ function normalizeTools(raw: unknown, env: WebhookUrlEnv, param: string): { tool
     }
   });
   return { tools, secrets };
-}
-
-function str(v: unknown): string | null {
-  return typeof v === "string" ? v : null;
 }
 
 /** At most this many `web_search.allowed_domains`, as the Responses API's web search filters take. */
@@ -349,7 +360,7 @@ function normalizeSearchDomains(raw: unknown, param: string): string[] | null {
   if (raw.length > MAX_SEARCH_DOMAINS) throw invalid(`\`allowed_domains\` holds at most ${MAX_SEARCH_DOMAINS} domains.`, param);
   const out: string[] = [];
   raw.forEach((d, i) => {
-    const bare = typeof d === "string" ? d.trim().replace(/^https?:\/\//i, "") : d;
+    const bare = isString(d) ? d.trim().replace(/^https?:\/\//i, "") : d;
     const problem = domainEntryProblem(bare, false);
     if (problem) throw invalid(`\`allowed_domains[${i}]\`: ${problem}.`, param);
     const host = canonicalDomain(bare as string);
@@ -366,7 +377,7 @@ export function webToolsFor(t: Json): WebToolsPolicy | null {
   const domains = Array.isArray(t.allowed_domains) && t.allowed_domains.length > 0 ? [...(t.allowed_domains as string[])].sort() : null;
   const loc = isObj(t.location) ? t.location : null;
   const userLocation = loc
-    ? pickUserLocation({ ...loc, ...(typeof loc.country === "string" ? { country: loc.country.toUpperCase() } : {}) })
+    ? pickUserLocation({ ...loc, ...(isString(loc.country) ? { country: loc.country.toUpperCase() } : {}) })
     : undefined;
   if (!domains && !userLocation) return null;
   return {
@@ -413,45 +424,36 @@ export function normalizeEnvironmentNetwork(raw: unknown, param: string): { acce
   };
   const allowed = list(raw.allowed_domains, "allowed_domains");
   const blocked = list(raw.blocked_domains, "blocked_domains");
+  const hosts = (
+    values: unknown[], field: string, max: number, normalize: (value: unknown) => string | null, syntax: string,
+  ): string[] => {
+    if (values.length > max) throw invalid(`\`network.${field}\` holds at most ${max} domains.`, `${param}.${field}`);
+    const domains = new Set<string>();
+    values.forEach((value, i) => {
+      const host = normalize(value);
+      if (!host) throw invalid(`\`network.${field}[${i}]\`: '${String(value).slice(0, 100)}' is not a domain (${syntax}).`, `${param}.${field}`);
+      domains.add(host);
+    });
+    return [...domains];
+  };
   if (blocked.length > 0) {
     if (access !== "restricted") throw invalid("`network.blocked_domains` needs `access: restricted`.", `${param}.blocked_domains`);
     if (allowed.length > 0) {
       throw invalid("`network.blocked_domains` cannot be combined with nonempty `network.allowed_domains`.", `${param}.blocked_domains`);
     }
-    if (blocked.length > MAX_BLOCKED_HOSTS) {
-      throw invalid(`\`network.blocked_domains\` holds at most ${MAX_BLOCKED_HOSTS} domains.`, `${param}.blocked_domains`);
-    }
-    const hosts: string[] = [];
-    blocked.forEach((h, i) => {
-      const host = normalizeExactHost(h);
-      if (!host) {
-        throw invalid(
-          `\`network.blocked_domains[${i}]\`: '${String(h).slice(0, 100)}' is not a domain (use 'example.com'; no wildcard, scheme, port, path or IP address).`,
-          `${param}.blocked_domains`,
-        );
-      }
-      if (!hosts.includes(host)) hosts.push(host);
-    });
-    return { access, allowed_domains: [], blocked_domains: hosts };
+    return {
+      access,
+      allowed_domains: [],
+      blocked_domains: hosts(blocked, "blocked_domains", MAX_BLOCKED_HOSTS, normalizeExactHost, "use 'example.com'; no wildcard, scheme, port, path or IP address"),
+    };
   }
   if (access !== "restricted" && allowed.length > 0) {
     throw invalid("`network.allowed_domains` needs `access: restricted`.", `${param}.allowed_domains`);
   }
-  if (allowed.length > MAX_ALLOWED_HOSTS) {
-    throw invalid(`\`network.allowed_domains\` holds at most ${MAX_ALLOWED_HOSTS} domains.`, `${param}.allowed_domains`);
-  }
-  const hosts: string[] = [];
-  allowed.forEach((h, i) => {
-    const host = normalizeHostPattern(h);
-    if (!host) {
-      throw invalid(
-        `\`network.allowed_domains[${i}]\`: '${String(h).slice(0, 100)}' is not a domain (use 'example.com' or '*.example.com'; no scheme, port, path or IP address).`,
-        `${param}.allowed_domains`,
-      );
-    }
-    if (!hosts.includes(host)) hosts.push(host);
-  });
-  return { access, allowed_domains: hosts };
+  return {
+    access,
+    allowed_domains: hosts(allowed, "allowed_domains", MAX_ALLOWED_HOSTS, normalizeHostPattern, "use 'example.com' or '*.example.com'; no scheme, port, path or IP address"),
+  };
 }
 
 /** The camelRun network policy of an environment (null: unrestricted). */
@@ -511,7 +513,7 @@ export function parseEnvironmentFile(f: unknown, at: string | null): { file: Jso
   if (!isObj(f)) throw invalid("Each file is `{ type: 'inline', path, data }` or `{ type: 'file_id', path, file_id }`.", at);
   if (f.type !== "inline" && f.type !== "file_id") throw invalid("`type` must be inline or file_id.", name("type"));
   const path = f.path;
-  if (typeof path !== "string" || !path.startsWith(WORKSPACE) || path.length > 1024) {
+  if (!isString(path) || !path.startsWith(WORKSPACE) || path.length > 1024) {
     throw invalid("`path` must be an absolute path inside /workspace, such as /workspace/data/input.csv.", name("path"));
   }
   const rel = path.slice(WORKSPACE.length);
@@ -522,14 +524,14 @@ export function parseEnvironmentFile(f: unknown, at: string | null): { file: Jso
   if (parts[0] === ".git" || rel.startsWith(UPLOAD_PATH_PREFIX)) throw invalid("`path` is reserved.", name("path"));
   if (f.type === "file_id") {
     if (f.data !== undefined) throw invalid("A file of type file_id takes `file_id`, not `data`.", name("data"));
-    if (typeof f.file_id !== "string" || !/^file-[A-Za-z0-9_-]{1,128}$/.test(f.file_id)) {
+    if (!isOpenAIFileId(f.file_id)) {
       throw invalid("`file_id` must be the id of a file uploaded to the Files API (file-...).", name("file_id"));
     }
     return { file: { id: `file_${fileIdOf(rel)}`, file_id: f.file_id, path, size_bytes: 0, type: "file_id" }, put: { path: rel, fileId: f.file_id } };
   }
   if (f.file_id !== undefined) throw invalid("A file of type inline takes `data`, not `file_id`.", name("file_id"));
   const data = f.data;
-  if (typeof data !== "string" || (data !== "" && !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) || data.length % 4 !== 0) {
+  if (!isString(data) || (data !== "" && !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) || data.length % 4 !== 0) {
     throw invalid("`data` must be standard base64.", name("data"));
   }
   const pad = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
@@ -601,7 +603,7 @@ export function normalizeHostedEnvironment(raw: Json, id: string, param: string,
 
 function strList(raw: unknown, param: string): string[] {
   if (raw === undefined || raw === null) return [];
-  if (!Array.isArray(raw) || raw.some((p) => typeof p !== "string")) throw invalid("Expected an array of strings.", param);
+  if (!Array.isArray(raw) || raw.some((p) => !isString(p))) throw invalid("Expected an array of strings.", param);
   return raw as string[];
 }
 
@@ -622,9 +624,9 @@ function normalizeSetupCommands(raw: unknown, param: string): Json[] {
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw)) throw invalid("`setup_commands` must be an array.", param);
   return raw.map((c, i) => {
-    if (!isObj(c) || typeof c.command !== "string") throw invalid("Each setup command is `{ command, cwd? }`.", `${param}[${i}]`);
-    if (c.cwd !== undefined && c.cwd !== null && typeof c.cwd !== "string") throw invalid("`cwd` must be a string.", `${param}[${i}].cwd`);
-    return { command: c.command, ...(typeof c.cwd === "string" ? { cwd: c.cwd } : {}) };
+    if (!isObj(c) || !isString(c.command)) throw invalid("Each setup command is `{ command, cwd? }`.", `${param}[${i}]`);
+    if (c.cwd !== undefined && c.cwd !== null && !isString(c.cwd)) throw invalid("`cwd` must be a string.", `${param}[${i}].cwd`);
+    return { command: c.command, ...(isString(c.cwd) ? { cwd: c.cwd } : {}) };
   });
 }
 
@@ -634,7 +636,7 @@ function normalizeHostedEnv(raw: unknown, param: string): Record<string, string>
   if (!isObj(raw)) throw invalid("`env` must be an object of strings.", param);
   for (const [k, v] of Object.entries(raw)) {
     if (k.startsWith("OPENAI_") || !validEnvName(k)) throw invalid(`\`env.${k.slice(0, 100)}\` is a reserved or invalid variable name.`, `${param}.${k.slice(0, 100)}`);
-    if (typeof v !== "string") throw invalid("Environment values are strings.", `${param}.${k}`);
+    if (!isString(v)) throw invalid("Environment values are strings.", `${param}.${k}`);
   }
   return raw as Record<string, string>;
 }
@@ -785,13 +787,13 @@ function inputImage(c: Json, param: string): InputImage {
     throw invalid("`detail` must be auto, low, high or original.", `${param}.detail`);
   }
   if (hasFile) {
-    if (typeof c.file_id !== "string" || !/^file-[A-Za-z0-9_-]{1,128}$/.test(c.file_id)) {
+    if (!isOpenAIFileId(c.file_id)) {
       throw invalid("`file_id` must be the id of a file uploaded to the Files API (file-...).", `${param}.file_id`);
     }
     return { type: "file", fileId: c.file_id, param: `${param}.file_id` };
   }
   const url = c.image_url;
-  if (typeof url !== "string" || !url) throw invalid("`image_url` (a data: URL with base64 PNG, JPEG, GIF or WebP, or an https URL) or `file_id` is required.", `${param}.image_url`);
+  if (!isNonEmptyString(url)) throw invalid("`image_url` (a data: URL with base64 PNG, JPEG, GIF or WebP, or an https URL) or `file_id` is required.", `${param}.image_url`);
   if (url.startsWith("data:")) {
     const m = DATA_URL_RE.exec(url);
     if (!m) throw invalid("`image_url` data URLs are `data:image/<png|jpeg|gif|webp>;base64,<data>`.", `${param}.image_url`);
@@ -801,33 +803,42 @@ function inputImage(c: Json, param: string): InputImage {
   return { type: "url", url };
 }
 
+const PART_ERRORS = {
+  input: { object: "Invalid content part.", type: "Content parts are `input_text` or `input_image`." },
+  output: { object: "Invalid output part.", type: "Output parts are input_text or input_image." },
+};
+
+function collectContentParts(
+  content: unknown[], param: string, kind: keyof typeof PART_ERRORS, text: string[], images: InputImage[],
+): void {
+  const errors = PART_ERRORS[kind];
+  content.forEach((part, i) => {
+    const at = `${param}[${i}]`;
+    if (!isObj(part)) throw invalid(errors.object, at);
+    if (part.type === "input_image") images.push(inputImage(part, at));
+    else if (part.type === "input_text" && isString(part.text)) text.push(part.text);
+    else throw invalid(errors.type, at);
+  });
+}
+
 /**
  * `input` (a string, or user messages of `input_text` and `input_image` parts) → the turn's prompt text and its images.
  * `detail` is accepted and not used: camelRun fits each image to the model's limits itself.
  */
 export function parseInput(raw: unknown, param: string): { prompt: string; images: InputImage[] } {
-  if (typeof raw === "string") {
+  if (isString(raw)) {
     if (!raw.trim()) throw invalid("`input` must not be empty.", param);
     if (raw.length > MAX_INPUT_CHARS) throw invalid(`\`input\` is at most ${MAX_INPUT_CHARS} characters.`, param);
     return { prompt: raw, images: [] };
   }
-  if (!Array.isArray(raw) || raw.length === 0) throw invalid("`input` must be a string or a non-empty array of messages.", param);
+  if (!isArray(raw) || raw.length === 0) throw invalid("`input` must be a string or a non-empty array of messages.", param);
   const parts: string[] = [];
   const images: InputImage[] = [];
   raw.forEach((m, i) => {
-    if (!isObj(m) || (m.type !== undefined && m.type !== "message") || m.role !== "user" || !Array.isArray(m.content)) {
+    if (!isObj(m) || (m.type !== undefined && m.type !== "message") || m.role !== "user" || !isArray(m.content)) {
       throw invalid("Each input is `{ role: 'user', content: [...] }`.", `${param}[${i}]`);
     }
-    m.content.forEach((c, j) => {
-      const at = `${param}[${i}].content[${j}]`;
-      if (!isObj(c)) throw invalid("Invalid content part.", at);
-      if (c.type === "input_image") {
-        images.push(inputImage(c, at));
-        return;
-      }
-      if (c.type !== "input_text" || typeof c.text !== "string") throw invalid("Content parts are `input_text` or `input_image`.", at);
-      parts.push(c.text);
-    });
+    collectContentParts(m.content, `${param}[${i}].content`, "input", parts, images);
   });
   const text = parts.join("\n\n");
   if (!text.trim() && images.length === 0) throw invalid("`input` must not be empty.", param);
@@ -845,24 +856,19 @@ export type ToolOutput = { answer: unknown } | { text: string; images: InputImag
 
 export function parseToolOutput(ev: Json, param = "events[].output"): ToolOutput {
   if (ev.success === false) {
-    const err = typeof ev.error === "string" && ev.error ? ev.error : "The function failed.";
+    const err = isNonEmptyString(ev.error) ? ev.error : "The function failed.";
     return { answer: { is_error: true, error: err.slice(0, 16_000) } };
   }
   const out = ev.output;
   if (out === undefined || out === null) return { answer: "" };
-  if (typeof out === "string") {
+  if (isString(out)) {
     if (out.length > MAX_TOOL_OUTPUT_CHARS) throw invalid(`A tool output is at most ${MAX_TOOL_OUTPUT_CHARS} characters.`, param);
     return { answer: out };
   }
-  if (!Array.isArray(out)) throw invalid("`output` must be a string or an array of input_text and input_image parts.", param);
+  if (!isArray(out)) throw invalid("`output` must be a string or an array of input_text and input_image parts.", param);
   const parts: string[] = [];
   const images: InputImage[] = [];
-  out.forEach((c, i) => {
-    if (!isObj(c)) throw invalid("Invalid output part.", `${param}[${i}]`);
-    if (c.type === "input_text" && typeof c.text === "string") parts.push(c.text);
-    else if (c.type === "input_image") images.push(inputImage(c, `${param}[${i}]`));
-    else throw invalid("Output parts are input_text or input_image.", `${param}[${i}]`);
-  });
+  collectContentParts(out, param, "output", parts, images);
   const text = parts.join("\n");
   if (text.length > MAX_TOOL_OUTPUT_CHARS) throw invalid(`A tool output is at most ${MAX_TOOL_OUTPUT_CHARS} characters.`, param);
   if (images.length > MAX_INPUT_IMAGES) throw invalid(`A tool output carries at most ${MAX_INPUT_IMAGES} images.`, param);
@@ -1029,7 +1035,7 @@ type OtlpValue = { stringValue: string } | { intValue: string } | { boolValue: b
 function attr(key: string, value: string | number | boolean | null | undefined): { key: string; value: OtlpValue } | null {
   if (value === null || value === undefined || value === "") return null;
   if (typeof value === "boolean") return { key, value: { boolValue: value } };
-  if (typeof value === "number") return { key, value: { intValue: String(Math.round(value)) } };
+  if (isNumber(value)) return { key, value: { intValue: String(Math.round(value)) } };
   return { key, value: { stringValue: value } };
 }
 
@@ -1161,18 +1167,14 @@ export function buildTrace(input: {
   };
 }
 
-export interface PendingInput {
-  id: string;
-  runId: string;
-  toolCallId: string;
+export interface PendingInput extends Pick<PendingInputView, "id" | "runId" | "toolCallId" | "prompt"> {
   kind: string;
-  prompt: Json;
 }
 
 export function requiredActions(pending: PendingInput[]): Json[] {
   const out: Json[] = [];
   for (const p of pending) {
-    if (p.prompt.clientTool === true && typeof p.prompt.tool === "string") {
+    if (p.prompt.clientTool === true && isString(p.prompt.tool)) {
       out.push({ type: "function_call", call_id: p.toolCallId, name: p.prompt.tool, arguments: p.prompt.args ?? {}, turn_id: p.runId });
     }
   }
@@ -1181,9 +1183,7 @@ export function requiredActions(pending: PendingInput[]): Json[] {
 
 // ---- Items ----
 
-export interface HistoryMessage {
-  seq: number;
-  runId: string | null;
+export interface HistoryMessage extends Pick<StoredMessage, "seq" | "runId" | "createdAt"> {
   role: string;
   content: {
     text?: string;
@@ -1201,7 +1201,6 @@ export interface HistoryMessage {
     isError?: boolean;
     meta?: Json;
   };
-  createdAt: number;
 }
 
 export interface BuiltItem {
@@ -1226,12 +1225,8 @@ const DELEGATE_TOOLS: Record<string, string> = {
 
 /** A delegate tool's JSON result (`textOutput` of the run record or child handle). */
 function delegateResult(text: string): Json | null {
-  try {
-    const v = JSON.parse(text) as unknown;
-    return isObj(v) ? v : null;
-  } catch {
-    return null;
-  }
+  const value = Option.getOrNull(decodeJson(text));
+  return isObj(value) ? value : null;
 }
 
 function outputText(text: string): Json[] {
@@ -1281,7 +1276,7 @@ export class ItemBuilder {
   }
 
   private subagentId(ref: unknown): string {
-    const s = typeof ref === "string" ? ref : "";
+    const s = stringOrNull(ref) ?? "";
     return this.subagentIds.get(s) ?? s;
   }
 
@@ -1317,7 +1312,7 @@ export class ItemBuilder {
       if (content.length > 0) push({ type: "message", role: "user", content, phase: null, status: "completed" });
     } else if (m.role === "assistant") {
       const calls = c.toolCalls ?? [];
-      if (typeof c.text === "string" && c.text.trim()) {
+      if (isString(c.text) && c.text.trim()) {
         push({
           type: "message",
           role: "assistant",
@@ -1334,7 +1329,7 @@ export class ItemBuilder {
       }
     } else if (m.role === "tool" && c.toolCallId) {
       const call = this.calls.get(c.toolCallId);
-      const text = typeof c.text === "string" ? c.text : "";
+      const text = stringOrNull(c.text) ?? "";
       const failed = c.isError === true;
       const delegated = this.delegateCalls.get(c.toolCallId);
       if (call && delegated) {
@@ -1379,8 +1374,8 @@ export class ItemBuilder {
     const res = delegateResult(text);
     if (!res) return [];
     const root = this.rootAgentId;
-    const prompt = typeof args.prompt === "string" ? args.prompt : "";
-    const answer = typeof res.text === "string" ? res.text : "";
+    const prompt = stringOrNull(args.prompt) ?? "";
+    const answer = stringOrNull(res.text) ?? "";
     const msg = (sender: string, recipient: string, body: string): Json => ({
       type: "agent_message",
       content: outputText(body),
@@ -1388,9 +1383,9 @@ export class ItemBuilder {
       sender_agent_id: sender,
     });
     if (name === "delegate" || name === "spawn_agent") {
-      const sub = typeof res.id === "string" ? res.id : "";
+      const sub = stringOrNull(res.id) ?? "";
       if (!sub) return [];
-      for (const k of [res.childAgentId, res.childKey]) if (typeof k === "string" && k) this.subagentIds.set(k, sub);
+      for (const k of [res.childAgentId, res.childKey]) if (isString(k) && k) this.subagentIds.set(k, sub);
       const out = [msg(root, sub, prompt)];
       // `delegate` waits for the child: its result carries the answer. `spawn_agent` returns at once (`wait_agent` reads it).
       if (name === "delegate" && answer) out.push(msg(sub, root, answer));
@@ -1408,13 +1403,13 @@ export class ItemBuilder {
     if (this.isDelegate(name)) {
       const a = isObj(args) ? args : {};
       const root = this.rootAgentId;
-      const prompt = typeof a.prompt === "string" ? a.prompt : "";
+      const prompt = stringOrNull(a.prompt) ?? "";
       if (name === "delegate" || name === "spawn_agent") {
         return {
           type: "create_subagent_call",
           agent_id: root,
           content: outputText(prompt),
-          model: typeof a.model === "string" ? a.model : null,
+          model: stringOrNull(a.model),
           reasoning_effort: null,
           status: "in_progress",
         };
@@ -1425,11 +1420,11 @@ export class ItemBuilder {
       return { type: "wait_for_subagents_call", recipient_agent_ids: [this.subagentId(a.childId)], sender_agent_id: root, status: "in_progress" };
     }
     if (name === "bash") {
-      const command = isObj(args) && typeof args.command === "string" ? args.command : JSON.stringify(args ?? {});
+      const command = isObj(args) && isString(args.command) ? args.command : JSON.stringify(args ?? {});
       return { type: "command_execution", command, cwd: null, duration_ms: null, exit_code: null, output: null, status: "in_progress" };
     }
     if (name === "web_search") {
-      const query = isObj(args) && typeof args.query === "string" ? args.query : null;
+      const query = isObj(args) && stringOrNull(args.query);
       return { type: "web_search_call", action: { type: "search", query, queries: query ? [query] : null }, status: "in_progress" };
     }
     const sep = name.indexOf("__");
@@ -1460,20 +1455,11 @@ function functionOutput(text: string, imageUrls: string[] | undefined): string |
  * uploaded image ("Workspace attachment ...") is taken out again, and the image comes back as its `image_url`.
  */
 function userContent(c: HistoryMessage["content"]): Json[] {
-  let text = typeof c.text === "string" ? c.text : "";
   const urls = c.imageUrls ?? {};
-  const uploads = (c.files ?? [])
-    .map((f) => (typeof f.path === "string" && f.path.startsWith(UPLOAD_PATH_PREFIX) && urls[f.path] ? f.path : null))
-    .filter((p): p is string => p !== null);
-  if (uploads.length > 0) {
-    text = text
-      .split("\n")
-      .filter((line) => !uploads.some((p) => line.startsWith(`Workspace attachment ${JSON.stringify(p)} `)))
-      .join("\n")
-      .trim();
-  }
+  const { paths, text: raw } = historyUploads(c.text, c.files ?? [], UPLOAD_PATH_PREFIX, (path) => Boolean(urls[path]));
+  const text = paths.length > 0 ? raw.trim() : raw;
   const out: Json[] = text ? [{ type: "input_text", text }] : [];
-  for (const p of uploads) out.push({ type: "input_image", image_url: urls[p] });
+  for (const p of paths) out.push({ type: "input_image", image_url: urls[p] });
   return out;
 }
 
@@ -1482,20 +1468,15 @@ export function turnKey(turnId: string): string {
 }
 
 function safeJson(s: string | undefined): unknown {
-  if (!s) return {};
-  try {
-    return JSON.parse(s);
-  } catch {
-    return s;
-  }
+  return s ? Option.getOrElse(decodeJson(s), () => s) : {};
 }
 
 export function toolNameSets(tools: Json[]): { functionNames: Set<string>; mcpLabels: Set<string> } {
   const functionNames = new Set<string>();
   const mcpLabels = new Set<string>();
   for (const t of tools) {
-    if (t.type === "function" && typeof t.name === "string") functionNames.add(t.name);
-    if (t.type === "mcp" && typeof t.server_label === "string") mcpLabels.add(t.server_label);
+    if (t.type === "function" && isString(t.name)) functionNames.add(t.name);
+    if (t.type === "mcp" && isString(t.server_label)) mcpLabels.add(t.server_label);
   }
   return { functionNames, mcpLabels };
 }

@@ -14,7 +14,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { MAX_OUTCOME_DESCRIPTION_CHARS, MAX_OUTCOME_ITERATIONS, MAX_OUTCOME_RUBRIC_CHARS, OUTCOME_MARKER, type OutcomeEvaluation } from "../../pi/outcome-grader.ts";
 import type { Env, RunRecord } from "../../types.ts";
-import { compatIO, invalid, notSupported, runCompat } from "./errors.ts";
+import { compatIO, invalid, notSupported } from "./errors.ts";
 import { readFileBytesEffect } from "./files.ts";
 import { iso, isObj, type Json } from "./mapping.ts";
 
@@ -106,10 +106,6 @@ export const rubricTextEffect = Effect.fn("AnthropicOutcomes.rubricText")(functi
   return text;
 });
 
-export function rubricText(env: Env, tenant: Pick<Tenant, "compatGet">, tenantId: string, rubric: RubricParam): Promise<string> {
-  return runCompat(rubricTextEffect(env, tenant, tenantId, rubric));
-}
-
 /** The agent's prompt for an outcome: the task, and the rubric it will be graded on. */
 export function outcomePrompt(description: string, rubric: string): string {
   return [
@@ -149,10 +145,6 @@ export const saveOutcomeEffect = Effect.fn("AnthropicOutcomes.saveOutcome")(func
   yield* compatIO(() => tenant.compatPut(NS_OUTCOME, doc.outcome_id, doc, doc.session_id));
 });
 
-export function saveOutcome(tenant: Tenant, doc: OutcomeDoc): Promise<void> {
-  return runCompat(saveOutcomeEffect(tenant, doc));
-}
-
 /** The session's outcome documents by outcome id (only read when its runs have outcomes). */
 export const loadOutcomesEffect = Effect.fn("AnthropicOutcomes.loadOutcomes")(function*(tenant: Tenant, sessionId: string) {
   const out = new Map<string, OutcomeDoc>();
@@ -166,18 +158,10 @@ export const loadOutcomesEffect = Effect.fn("AnthropicOutcomes.loadOutcomes")(fu
   return out;
 });
 
-export function loadOutcomes(tenant: Tenant, sessionId: string): Promise<Map<string, OutcomeDoc>> {
-  return runCompat(loadOutcomesEffect(tenant, sessionId));
-}
-
 export const deleteOutcomesEffect = Effect.fn("AnthropicOutcomes.deleteOutcomes")(function*(tenant: Tenant, sessionId: string) {
   const outcomes = yield* loadOutcomesEffect(tenant, sessionId);
   for (const id of outcomes.keys()) yield* compatIO(() => tenant.compatDelete(NS_OUTCOME, id));
 });
-
-export function deleteOutcomes(tenant: Tenant, sessionId: string): Promise<void> {
-  return runCompat(deleteOutcomesEffect(tenant, sessionId));
-}
 
 /** Fills the description, rubric and `max_iterations` of `user.define_outcome` events built from run records. */
 export function fillDefineOutcomes(events: Json[], outcomes: Map<string, OutcomeDoc>): Json[] {
