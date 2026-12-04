@@ -110,6 +110,7 @@ import { handleScanLogin, handleScanLoginAdmin, SCAN_LOGIN_ADMIN_PATH } from "./
 import { bridgeEvents } from "./sse-bridge.ts";
 import { receiveChannelEmail } from "./channels/email-inbound.ts";
 import { createAnthropicCompatApp } from "./compat/anthropic/routes.ts";
+import { anthropicIdentity } from "./compat/anthropic/identity.ts";
 import { startPreparedRun } from "./agent-run-start.ts";
 import { createOpenAICompatApp, fireOpenAIAutomation } from "./compat/openai/routes.ts";
 import { registerCompatTimer } from "./lib/compat-timers.ts";
@@ -449,7 +450,9 @@ app.get("/v2/me", async (c) => {
   const auth = await authenticateRequest(c.env, c.req.raw);
   assertTenantScope(auth, "tenant:read", { disallowOAuth: true });
   const me = await getTenantStub(c.env, auth.tenantId).getMe();
-  return c.json(me);
+  // The account's Claude Managed Agents organization and workspace ids (compat/anthropic/identity.ts): the
+  // `organization_id` and `workspace_id` of Anthropic's Terraform provider.
+  return c.json({ ...me, ...(await anthropicIdentity(auth.tenantId)) });
 });
 
 app.get("/v2/settings", async (c) => {

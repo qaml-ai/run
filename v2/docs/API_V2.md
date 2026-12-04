@@ -21,7 +21,7 @@ Standard error envelope:
 
 ### Tenants, Keys, Providers, Billing & Definitions
 - `POST /v2/tenants` (admin): `{ name, initialCreditsUsd?: number }` -> `{ tenantId, name, apiKey, balanceUsd }`
-- `GET /v2/me`: `{ tenantId, name, balanceUsd, tier, busyAgents: { active, limit }, starterCreditUsd, starterCreditModel, defaultModel, accountDefaultModel, platformDefaultModel }`.
+- `GET /v2/me`: `{ tenantId, name, balanceUsd, tier, busyAgents: { active, limit }, starterCreditUsd, starterCreditModel, defaultModel, accountDefaultModel, platformDefaultModel, anthropicOrganizationId, anthropicWorkspaceId }`. The last two are the account's ids on the Claude Managed Agents facade (`/anthropic`): a UUID and `wrkspc_…`, derived from the tenant id and stable; Anthropic's Terraform provider takes them as `organization_id` and `workspace_id`.
   `defaultModel` is what an agent that follows the default runs on now (V2-L15): the account default, else the
   starter credit's model while the account has only starter credit, else the platform default. `accountDefaultModel`
   is the account default as set (`null` when none), `platformDefaultModel` the platform's.
