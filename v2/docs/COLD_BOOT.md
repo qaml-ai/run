@@ -52,6 +52,15 @@ From 2026-12-02 to 2026-12-03 workspaces could boot from a snapshot of Cloudflar
 tools installed (`CAMELFS_BASE=snapshot`). It was removed in favour of the one image path: every workspace boots from
 the camelFS image, or from its environment's snapshot.
 
+## Destroy deadline
+
+A container whose start failed (or whose mount failed) is destroyed before the boot reports the failure. Cloudflare's
+`destroy()` has hung for minutes, so every destroy is bounded: `CONTAINER_DESTROY_DEADLINE_MS` (15 s) inside
+`CamelfsContainerDO`, 5 s more for `destroyContainerInstance`'s call into it, and `CONTAINER_PRESTART_DEADLINE_MS`
+(readiness + destroy + 30 s) for a whole prestart. Past a deadline the caller gets `504 container_destroy_timeout` or
+`504 container_start_timeout`, and the container's orphan alarm (itself bounded, and re-armed after a timeout) destroys
+it later. A failed boot's `vm_boot` point is written before the destroy.
+
 ## Measuring
 
 Every boot or reuse logs `camelfs_vm_boot` (`reused`, `kind`, the phase marks, `totalMs`). Every boot (not a reuse)
