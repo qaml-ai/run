@@ -39,6 +39,12 @@ and `/resume` stay: abuse suspension uses them. Setting a removed variable does 
   result, or `deltaError` naming why it could not collect (reported as the command's `commit.error`). There is no
   fallback to a separate `/collect_delta` for the first chunk; later chunks of a large delta come from it.
 
+## Hedged start (`CAMELFS_BOOT_HEDGE_MS`)
+
+When set (at least 500), a container start that has not answered within that many milliseconds gets a second start
+under a new VM id (`CamelfsLineageDO.startHedged`); the first ready is the VM, the other is destroyed once its start
+settles, and the VM's abuse admission moves to the winner. `hedgeMs` (`double17`) says when the hedge began.
+
 ## Readiness deadline
 
 A starting container has 120 s (`CONTAINER_READY_TIMEOUT_MS` in `worker/src/camelfs/container-do.ts`) to run the
@@ -70,11 +76,11 @@ whose container did not start or mount, with `blob7` its error code), `blob6` wh
 (`image` or `environment`; empty before 2026-12-03, and
 `base_snapshot` for the snapshot base's boots until its removal), `double1` the boot's total ms, `blob2` the
 tenant, `blob3` the agent and `blob4` the VM id. The phases are in `double12`.. (`VM_BOOT_PHASES`
-in `lineage-do.ts`: `containerStartMs`, `containerBootMs`, `execReadyMs`, `mountMs`, `containerHopMs`, `unusedMs`,
+in `lineage-do.ts`: `containerStartMs`, `containerBootMs`, `execReadyMs`, `mountMs`, `containerHopMs`, `hedgeMs`,
 `admitVmMs`, `parallelMs`, `admissionMs`).
 
 Before the removal, `blob5` was `off` for an unrestricted cold boot (`miss` with the pool on), `hit` for a pool boot,
-and `reused` for a reuse (one point per command); `double17` was the pool claim and is now always 0. Read `off` and
+and `reused` for a reuse (one point per command); `double17` was the pool claim, then 0, and since 2026-12-04 is `hedgeMs` (0 when a boot was not hedged). Read `off` and
 `cold` together across the change:
 
 ```sql

@@ -32,6 +32,7 @@ import { egressSecretsShellEnv, normalizeEgressSecrets, vmEgressKey, type Egress
 import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
 import { effectiveVmSize, isVmSize, VM_SIZES, vmSizeKey, type VmSize } from "../lib/vm-size.ts";
 import { boundExecOutput } from "../lib/exec-output.ts";
+import { DeadlineError, withTimeout } from "../lib/reliable.ts";
 import {
   accessFromKey,
   deniedWritePath,
@@ -302,13 +303,19 @@ export interface CamelFsLineageStorageStats {
  *          quantileExactWeighted(0.5)(double12, _sample_interval) AS start_p50_ms
  *   FROM camelrun_runs_prod WHERE blob1 = 'vm_boot' AND timestamp > NOW() - INTERVAL '1' DAY GROUP BY result
  */
+/** `CAMELFS_BOOT_HEDGE_MS`: start a second container after this many ms without the first (0 or unset: never). */
+export function bootHedgeMs(env: Pick<Env, "CAMELFS_BOOT_HEDGE_MS">): number {
+  const n = Number(env.CAMELFS_BOOT_HEDGE_MS ?? 0);
+  return Number.isFinite(n) && n >= 500 ? Math.floor(n) : 0;
+}
+
 export const VM_BOOT_PHASES = [
   "containerStartMs", // double12: prestart RPC (bind + cold start), overlapped with the flush and admission
   "containerBootMs", // double13: container.start to an authenticated /healthz, inside containerStartMs
   "execReadyMs", // double14: container.start to the first exec (the platform's own start)
   "mountMs", // double15: the daemon's mount
   "containerHopMs", // double16: reaching the new container DO (the platform creates it), inside containerStartMs
-  "unusedMs", // double17: was poolClaimMs (the warm pool, removed); always 0, kept so later columns stay put
+  "hedgeMs", // double17: when a hedged start began (ms after the first start; 0: no hedge). Was poolClaimMs before 2026-12
   "admitVmMs", // double18
   "parallelMs", // double19: wall time of the lease, flush, container start and admission step
   "admissionMs", // double20
@@ -2186,6 +2193,50 @@ export class CamelfsLineageDO extends DurableObject<Env> {
 
   // ---- Session VM Endpoints (Cloudflare Container + RO Lazy FUSE + Kernel OverlayFS) ----
 
+  /**
+   * Starts a VM's container, and when it has not answered within CAMELFS_BOOT_HEDGE_MS, a second one under a new VM id:
+   * whichever is ready first is the VM, and the other is destroyed when it settles. About a quarter of production boots
+   * landed on a host without the image and waited 7-8 s for it (2026-12); a second container, placed on its own, is
+   * usually on another host. Off (0) by default. Its result carries the winner's `vmId` (absent when not hedged).
+   */
+  private async startHedged<R extends object | null>(
+    lineage: string,
+    vmId: string,
+    start: (vmId: string) => Promise<R>,
+    marks: Record<string, number>,
+  ): Promise<(R & { vmId?: string }) | null> {
+    const first = start(vmId);
+    const hedgeMs = bootHedgeMs(this.env);
+    if (!hedgeMs) return first;
+    const t0 = Date.now();
+    try {
+      return await withTimeout(first, hedgeMs, "first container start");
+    } catch (err) {
+      if (!(err instanceof DeadlineError)) throw err;
+    }
+    const secondId = encodeVmId(lineage);
+    marks.hedgeMs = Date.now() - t0;
+    console.log(JSON.stringify({ event: "camelfs_vm_boot_hedge", lineage, vmId, hedgeVmId: secondId, afterMs: marks.hedgeMs }));
+    const second = start(secondId);
+    const tagged = [first.then((v) => ({ id: vmId, v })), second.then((v) => ({ id: secondId, v }))];
+    let winner: { id: string; v: R };
+    try {
+      winner = await Promise.any(tagged);
+    } catch {
+      throw await first.then(() => new Error("unreachable"), (e: unknown) => e);
+    }
+    const loserId = winner.id === vmId ? secondId : vmId;
+    const loser = winner.id === vmId ? second : first;
+    // The loser is billed until destroyed: destroy it once its start settles (a failed start destroyed itself).
+    this.ctx.waitUntil(loser.then(
+      () => destroyContainerInstance(this.env, loserId).catch((e: unknown) => console.error("camelfs: hedge loser destroy pending", loserId, e)),
+      () => {},
+    ));
+    marks.hedgeWon = winner.id === secondId ? 1 : 0;
+    console.log(JSON.stringify({ event: "camelfs_vm_boot_hedge_done", lineage, winner: winner.id === secondId ? "hedge" : "first", afterMs: Date.now() - t0 }));
+    return winner.v === null ? null : winner.id === vmId ? winner.v : { ...winner.v, vmId: winner.id };
+  }
+
   async bootOrReuseVm(req: BootVmInput): Promise<CamelFsVmInfo> {
     this.requireLineage();
     const requestedAt = Date.now();
@@ -2306,12 +2357,32 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     marks.leaseMs = Date.now() - parallelAt;
     const kind = network ? "limited" : environment ? "environment" : "cold";
     const bootFrom: VmBootFrom = environment ? "environment" : "image";
-    const vmId = encodeVmId(meta.lineage);
-    const starting = timed("containerStartMs", () => prestartContainer(
-      this.env, vmId, network, environment, effective, egressSecrets ? { tenantId: meta.tenant_id, bindings: egressSecrets } : null,
+    let vmId = encodeVmId(meta.lineage);
+    const firstVmId = vmId;
+    const starting = timed("containerStartMs", () => this.startHedged(
+      meta.lineage,
+      vmId,
+      (id) => prestartContainer(this.env, id, network, environment, effective, egressSecrets ? { tenantId: meta.tenant_id, bindings: egressSecrets } : null),
+      marks,
     ));
     const admitting = timed("admitVmMs", () => getTenantStub(this.env, meta.tenant_id).admitAbuseVm(vmId, meta.lineage));
-    const [admitted, started] = await Promise.allSettled([admitting, starting]);
+    const [admittedFirst, hedged] = await Promise.allSettled([admitting, starting]);
+    const started: PromiseSettledResult<Awaited<ReturnType<typeof prestartContainer>>> = hedged.status === "fulfilled"
+      ? { status: "fulfilled", value: hedged.value }
+      : hedged;
+    let admitted: PromiseSettledResult<void> = admittedFirst;
+    if (hedged.status === "fulfilled" && hedged.value?.vmId && hedged.value.vmId !== firstVmId) {
+      // The hedged start won and runs under its own VM id: the admission moves to it (a refusal there refuses the boot).
+      vmId = hedged.value.vmId;
+      if (admittedFirst.status === "fulfilled") {
+        const tenant = getTenantStub(this.env, meta.tenant_id);
+        await tenant.finishAbuseVm(firstVmId).catch(() => {});
+        admitted = await tenant.admitAbuseVm(vmId, meta.lineage).then(
+          (): PromiseSettledResult<void> => ({ status: "fulfilled", value: undefined }),
+          (reason: unknown): PromiseSettledResult<void> => ({ status: "rejected", reason }),
+        );
+      }
+    }
     marks.parallelMs = Date.now() - parallelAt;
     mark = Date.now();
     if (started.status === "fulfilled" && started.value?.coldStarted) {

@@ -169,6 +169,8 @@ export interface Env {
   CAMELFS_VM_SIZES?: string;
   /** Idle seconds before a workspace VM is reaped (default 60). */
   CAMELFS_VM_IDLE_TIMEOUT_S?: string;
+  /** Milliseconds before a slow container start gets a second, hedged start (camelfs/lineage-do.ts startHedged); unset or 0: never. */
+  CAMELFS_BOOT_HEDGE_MS?: string;
   /** Test-only overrides of the lineage DO storage maintenance budgets (bytes). */
   CAMELFS_LINEAGE_HOT_BLOBS_BUDGET_BYTES?: string;
   CAMELFS_LINEAGE_META_OBJECTS_BUDGET_BYTES?: string;

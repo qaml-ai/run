@@ -549,6 +549,18 @@
       "note": "Idle seconds before a workspace container is stopped"
     },
     {
+      "name": "CAMELFS_BOOT_HEDGE_MS",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "workspaces",
+      "default": "0",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "Milliseconds a workspace container start may take before a second one starts under a new VM id; the first ready is the VM and the other is destroyed. 0 or unset: never; values under 500 count as 0"
+    },
+    {
       "name": "CAMELFS_URL",
       "kind": "var",
       "workers": [
