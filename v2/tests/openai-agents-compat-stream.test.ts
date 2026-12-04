@@ -89,8 +89,8 @@ describe("OpenAI Agents stream: the final answer and idle go out before bookkeep
         "agent.session.turn.created",
         // First seen already completed: it went through in_progress.
         "agent.session.turn.in_progress",
+        // The user's message: an input item, added only (turn.item.done carries output items).
         "agent.session.turn.item.added",
-        "agent.session.turn.item.done",
         "agent.session.turn.item.added",
         "agent.session.turn.item.done",
         "agent.session.turn.completed",
@@ -208,25 +208,21 @@ describe("OpenAI Agents stream: subagents", () => {
     assert.deepEqual(brief, [
       ["agent.session.turn.created", null, ROOT_RUN],
       ["agent.session.turn.in_progress", null, ROOT_RUN],
+      // Input items (the user's message, another agent's message) are added only; turn.item.done is for output items.
       ["agent.session.turn.item.added", "message", ROOT_RUN],
-      ["agent.session.turn.item.done", "message", ROOT_RUN],
       ["agent.session.turn.item.added", "create_subagent_call", ROOT_RUN],
       ["agent.session.subagent.created", "agent.session.subagent", null],
       ["agent.session.turn.created", null, CHILD_RUN],
       ["agent.session.turn.in_progress", null, CHILD_RUN],
       ["agent.session.turn.item.added", "message", CHILD_RUN],
-      ["agent.session.turn.item.done", "message", CHILD_RUN],
       // The steered message is an item of the turn it joined; its run has no turn events.
       ["agent.session.turn.item.added", "message", CHILD_RUN],
-      ["agent.session.turn.item.done", "message", CHILD_RUN],
       ["agent.session.turn.item.added", "message", CHILD_RUN],
       ["agent.session.turn.item.done", "message", CHILD_RUN],
       ["agent.session.turn.completed", null, CHILD_RUN],
       // The answer comes back to the session agent after the subagent's turn ended.
       ["agent.session.turn.item.added", "agent_message", ROOT_RUN],
-      ["agent.session.turn.item.done", "agent_message", ROOT_RUN],
       ["agent.session.turn.item.added", "agent_message", ROOT_RUN],
-      ["agent.session.turn.item.done", "agent_message", ROOT_RUN],
       ["agent.session.turn.item.done", "create_subagent_call", ROOT_RUN],
       ["agent.session.turn.item.added", "message", ROOT_RUN],
       ["agent.session.turn.item.done", "message", ROOT_RUN],
@@ -253,7 +249,10 @@ describe("OpenAI Agents stream: subagents", () => {
       assert.equal(ev.turn.agent_id, ev.turn_id === CHILD_RUN ? SUB : "agent_1");
       assert.equal(ev.session_id, "sess_1");
     }
-    const childDone = events.filter((ev) => ev.type === "agent.session.turn.item.done" && ev.turn_id === CHILD_RUN).map((ev) => ev.item);
+    // The child's items in order: its two input messages (added) and its answer (done).
+    const childDone = events
+      .filter((ev) => ev.turn_id === CHILD_RUN && (ev.type === "agent.session.turn.item.done" || (ev.type === "agent.session.turn.item.added" && ev.item?.role === "user")))
+      .map((ev) => ev.item);
     assert.deepEqual(
       childDone.map((i) => [i.role, i.content[0].text, i.turn_id, i.id]),
       [
@@ -306,7 +305,6 @@ describe("OpenAI Agents stream: subagents", () => {
       "agent.session.turn.created",
       "agent.session.turn.in_progress",
       "agent.session.turn.item.added",
-      "agent.session.turn.item.done",
       "agent.session.turn.item.added",
       "agent.session.turn.item.done",
       "agent.session.turn.completed",
@@ -420,6 +418,7 @@ describe("OpenAI Agents stream: a failed read keeps its batch (#1446)", () => {
     assert.equal(answers[0]!.item.content[0].text, "hi");
     const completed = events.findIndex((ev) => ev.type === "agent.session.turn.completed");
     assert.ok(completed > events.indexOf(answers[0]!), "the answer goes out before turn.completed");
-    assert.equal(events.filter((ev) => ev.type === "agent.session.turn.item.done" && ev.item?.role === "user").length, 1, "nothing is sent twice");
+    assert.equal(events.filter((ev) => ev.type === "agent.session.turn.item.added" && ev.item?.role === "user").length, 1, "nothing is sent twice");
+    assert.equal(events.filter((ev) => ev.type === "agent.session.turn.item.done" && ev.item?.role === "user").length, 0, "an input item is added only");
   });
 });

@@ -38,6 +38,16 @@ import {
 
 const encoder = new TextEncoder();
 
+/**
+ * Whether an item is an output item (`AgentOutputItem` in the SDK: the assistant's messages, reasoning and calls), the
+ * only kind `agent.session.turn.item.done` carries. Input items (`AgentSessionItem` only) are the user's messages, tool
+ * results (`function_call_output`), messages from another agent (`agent_message`) and approval results.
+ */
+export function isOutputItem(item: Json): boolean {
+  if (item.type === "message") return item.role === "assistant";
+  return item.type !== "function_call_output" && item.type !== "agent_message" && item.type !== "computer_use_approval_request_result";
+}
+
 export interface StreamState {
   runs: RunRecord[];
   pending: PendingInput[];
@@ -290,6 +300,9 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
 
   const itemDone = (b: BuiltItem, lives: Live = open) => {
     const item = b.item;
+    // `turn.item.done` carries output items only (the SDK types it `AgentOutputItem`): an input item (the user's
+    // message, a tool result, another agent's message) is announced once, with `turn.item.added`.
+    if (!isOutputItem(item)) return;
     if (item.type === "message" && item.role === "assistant") {
       const live = lives.get(b.turnId);
       const text = String(((item.content as Json[])[0] ?? {}).text ?? "");
@@ -361,17 +374,13 @@ export async function sessionEventStream(deps: StreamDeps, opts: StreamOptions):
     });
   };
 
-  /** A history message's items, as they are written: user and answer messages added and done at once. */
+  /** A history message's items, as they are written: an answer added and done at once, an input item added. */
   const emitItems = (added: BuiltItem[], updated: BuiltItem[], lives: Live) => {
     for (const b of added) {
       // A tool result or another agent's message: the next text is a new generation, not a committed one's tail.
       if (b.item.role !== "assistant") committedOf(lives).delete(b.turnId);
-      if (b.item.role === "assistant" || b.item.role === "user" || b.item.type === "function_call_output" || b.item.type === "agent_message") {
-        if (b.item.role !== "assistant") itemAdded(b);
-        itemDone(b, lives);
-      } else {
-        itemAdded(b);
-      }
+      if (b.item.role === "assistant") itemDone(b, lives);
+      else itemAdded(b);
     }
     for (const b of updated) itemDone(b, lives);
   };
