@@ -59,7 +59,6 @@ const RAW_FETCH_ALLOWLIST: Record<string, number> = {
   "camelfs/container-do.ts": 3,
   "compat/agentcore/importer.ts": 1,
   "compat/anthropic/importer.ts": 1,
-  "compat/langgraph/remote.ts": 1,
   "compat/openai/importer.ts": 1,
   "lib/cdp.ts": 1,
   "media.ts": 7,
