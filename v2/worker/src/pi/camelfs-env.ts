@@ -1391,6 +1391,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           // the command, and a new boot starts from the last committed workspace, so retry once.
           if (apiErr.status === 410 && (apiErr.code === "vm_stopped" || apiErr.code === "vm_lost")) {
             opts.clearVmSession?.(branch, session.vmId);
+            const retryBootAt = Date.now();
             const booted = await cfs.ensureVm({
               lineage,
               ref: branch,
@@ -1403,6 +1404,10 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
             // The cached VM was gone: this command's VM is the fresh boot, whatever the cache said.
             bootSource = vmBootSourceOf(booted, environment);
             opts.saveVmSession?.(branch, booted.vmId, booted.leaseExpiresAt, policyKey);
+            // The usual way back after an idle stop: this boot is the command's wait too (vmBootMs), as a first boot is.
+            const retryBootMs = Date.now() - retryBootAt;
+            bootMs += retryBootMs;
+            opts.onVmWait?.({ environmentWaitMs: 0, bootMs: retryBootMs });
             execRes = await cfs.execVm(booted.vmId, lineage, execRequest);
           } else {
             return err(
