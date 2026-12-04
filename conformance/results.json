@@ -7,11 +7,11 @@
    "tag": "sdk-v1.17.0",
    "commit": "e63850c48d2718df49897f5767f754b91d3d45c2",
    "totals": {
-    "pass": 145,
-    "fail": 3,
-    "unsupported": 52,
+    "pass": 149,
+    "fail": 0,
+    "unsupported": 51,
     "total": 200,
-    "percent": 72.5
+    "percent": 74.5
    },
    "resources": {
     "agents": {
@@ -85,11 +85,11 @@
      "percent": 100
     },
     "memory_stores.memory_versions": {
-     "pass": 1,
-     "fail": 3,
+     "pass": 4,
+     "fail": 0,
      "unsupported": 2,
      "total": 6,
-     "percent": 16.7
+     "percent": 66.7
     },
     "sessions": {
      "pass": 11,
@@ -127,11 +127,11 @@
      "percent": 100
     },
     "skills.versions": {
-     "pass": 8,
+     "pass": 9,
      "fail": 0,
-     "unsupported": 1,
+     "unsupported": 0,
      "total": 9,
-     "percent": 88.9
+     "percent": 100
     },
     "tunnels": {
      "pass": 0,
@@ -1258,12 +1258,11 @@
      "resource": "memory_stores.memory_versions",
      "file": "tests/api-resources/beta/memory-stores/memory-versions.test.ts",
      "test": "retrieve: only required params",
-     "status": "fail",
+     "status": "pass",
      "substitutions": [
       "arg: memory_version_id → <memory_version>",
       "memory_store_id: memory_store_id → <memory_store>"
-     ],
-     "reason": "response does not decode as the SDK's type: redacted_by: Type 'null' is not assignable to type '{ session_id: string; type: \"session_actor\"; } | { api_key_id: string; type: \"api_actor\"; } | { type: \"user_actor\"; user_id: string; } | ({ ...; } & { ...; }) | undefined'."
+     ]
     },
     {
      "id": "beta.memoryStores.memoryVersions.retrieve#retrieve-required-and-optional-params",
@@ -1271,13 +1270,12 @@
      "resource": "memory_stores.memory_versions",
      "file": "tests/api-resources/beta/memory-stores/memory-versions.test.ts",
      "test": "retrieve: required and optional params",
-     "status": "fail",
+     "status": "pass",
      "substitutions": [
       "arg: memory_version_id → <memory_version>",
       "memory_store_id: memory_store_id → <memory_store>",
       "workspace_id: wrkspc_011CZkZaBF1tNoB5wlCeusgy → <workspace>"
-     ],
-     "reason": "response does not decode as the SDK's type: redacted_by: Type 'null' is not assignable to type '{ session_id: string; type: \"session_actor\"; } | { api_key_id: string; type: \"api_actor\"; } | { type: \"user_actor\"; user_id: string; } | ({ ...; } & { ...; }) | undefined'."
+     ]
     },
     {
      "id": "beta.memoryStores.memoryVersions.list#list",
@@ -1285,12 +1283,11 @@
      "resource": "memory_stores.memory_versions",
      "file": "tests/api-resources/beta/memory-stores/memory-versions.test.ts",
      "test": "list",
-     "status": "fail",
+     "status": "pass",
      "checked": 1,
      "substitutions": [
       "arg: memory_store_id → <memory_store>"
-     ],
-     "reason": "response does not decode as the SDK's type: data[0].redacted_by: Type 'null' is not assignable to type '{ session_id: string; type: \"session_actor\"; } | { api_key_id: string; type: \"api_actor\"; } | { type: \"user_actor\"; user_id: string; } | ({ ...; } & { ...; }) | undefined'."
+     ]
     },
     {
      "id": "beta.memoryStores.memoryVersions.list#list-request-options-and-params-are-passed-correctly",
@@ -2008,8 +2005,7 @@
      "resource": "skills.versions",
      "file": "tests/api-resources/beta/skills/versions.test.ts",
      "test": "download: required and optional params",
-     "status": "unsupported",
-     "reason": "Downloading a skill version: camelRun keeps a skill's files as a /v2 skill (GET /v2/skills/<slug>). (400 invalid_request_error: Not supported by the camelRun Managed Agents compatibility API: downloading a skill version (camelRun keeps the files as a /v2/skills skill: GET /v2/skills/<slug>))",
+     "status": "pass",
      "substitutions": [
       "arg: version → <skill_version>",
       "skill_id: skill_id → <skill>",
@@ -3616,11 +3612,11 @@
    "tag": "v0.1.0",
    "commit": "233e00dea5666a2f6fec5aa607aa6988f7770bcf",
    "totals": {
-    "pass": 36,
-    "fail": 2,
+    "pass": 37,
+    "fail": 1,
     "unsupported": 10,
     "total": 48,
-    "percent": 75
+    "percent": 77.1
    },
    "resources": {
     "beta_agent": {
@@ -3652,11 +3648,11 @@
      "percent": 100
     },
     "beta_memory_store": {
-     "pass": 1,
-     "fail": 1,
+     "pass": 2,
+     "fail": 0,
      "unsupported": 0,
      "total": 2,
-     "percent": 50
+     "percent": 100
     },
     "beta_organization_webhook": {
      "pass": 0,
@@ -3828,8 +3824,7 @@
      "resource": "beta_memory_store",
      "file": "internal/services/beta_memory_store",
      "test": "TestAccMemoryStore_clearMetadataAndDescription",
-     "status": "fail",
-     "reason": "After applying this test step, the refresh plan was not empty. - description = \"Notes for one end user.\" -> null"
+     "status": "pass"
     },
     {
      "id": "beta_memory_store/TestAccMemoryStore_deletionProtection",
@@ -3854,7 +3849,7 @@
      "file": "internal/services/beta_organization_webhook",
      "test": "TestAccOrganizationWebhook_lifecycle",
      "status": "unsupported",
-     "reason": "Organization webhooks are the Admin API (POST /v1/organizations/webhooks); a camelRun account is one organization. (Anthropic API error: 400 Bad Request with anthropic_beta_organization_webhook.test,)"
+     "reason": "Organization webhooks are the Admin API (POST /v1/organizations/webhooks); a camelRun account is one organization. (Error running apply: exit status 1 Anthropic API error: 400 Bad Request with anthropic_beta_organization_webhook.test,)"
     },
     {
      "id": "beta_skill/TestAccBetaSkill_deletionProtection",
@@ -3895,7 +3890,7 @@
      "file": "internal/services/beta_skill",
      "test": "TestAccBetaSkill_sourceFiles",
      "status": "unsupported",
-     "reason": "Binary skill files: camelRun skills hold UTF-8 text files only. (Anthropic API error: 400 Bad Request with anthropic_beta_skill.test,)"
+     "reason": "Binary skill files: camelRun skills hold UTF-8 text files only. (Error running apply: exit status 1 Anthropic API error: 400 Bad Request with anthropic_beta_skill.test,)"
     },
     {
      "id": "beta_skill/TestAccBetaSkill_versionOnEdit",
@@ -4095,7 +4090,7 @@
      "file": "internal/services/skill",
      "test": "TestAccSkill_sourceFiles",
      "status": "unsupported",
-     "reason": "Binary skill files: camelRun skills hold UTF-8 text files only. (Anthropic API error: 400 Bad Request with anthropic_skill.test,)"
+     "reason": "Binary skill files: camelRun skills hold UTF-8 text files only. (Error running apply: exit status 1 Anthropic API error: 400 Bad Request with anthropic_skill.test,)"
     },
     {
      "id": "skill/TestAccSkill_versionOnEdit",
