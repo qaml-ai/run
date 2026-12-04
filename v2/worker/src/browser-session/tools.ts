@@ -6,6 +6,7 @@
  * `browser_snapshot`, `browser_screenshot` and `browser_extract` keep their stateless form (`url`: one Quick Action);
  * with `session` (or no `url` while a session is open) they act on the session's page.
  */
+import * as Schema from "effect/Schema";
 import type { LlmToolSchema } from "../types.ts";
 import { ApiError } from "../types.ts";
 import type { ActionContext, ActionOutcome, BrowserSessionManager } from "./manager.ts";
@@ -247,9 +248,12 @@ export function isSessionCall(manager: BrowserSessionManager, args: Record<strin
   return manager.store.listOpen().length > 0;
 }
 
-const str = (v: unknown) => (typeof v === "string" ? v : undefined);
-const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
-const bool = (v: unknown) => (typeof v === "boolean" ? v : undefined);
+const isString = Schema.is(Schema.String);
+const isFiniteNumber = Schema.is(Schema.Finite);
+const isBoolean = Schema.is(Schema.Boolean);
+const str = (value: unknown) => isString(value) ? value : undefined;
+const num = (value: unknown) => isFiniteNumber(value) ? value : undefined;
+const bool = (value: unknown) => isBoolean(value) ? value : undefined;
 
 export interface SessionToolResult {
   content: Array<{ type: "text"; text: string } | { type: "image"; mimeType: string; data: string }>;
@@ -277,148 +281,130 @@ export function formatOutcome(o: ActionOutcome): SessionToolResult {
 }
 
 export async function executeSessionTool(manager: BrowserSessionManager, name: SessionToolName, args: Record<string, unknown>, ctx: ActionContext): Promise<SessionToolResult> {
-  const s = args.session;
+  const sessionArg = args.session;
+  const timeoutMs = num(args.timeoutMs);
+  const outcome = async (result: Promise<ActionOutcome>) => formatOutcome(await result);
   const text = (t: string): SessionToolResult => ({ content: [{ type: "text", text: t }] });
   switch (name) {
     case "browser_open": {
       const vp = args.viewport as { width?: unknown; height?: unknown } | undefined;
-      return formatOutcome(
-        await manager.open(
-          {
-            ...(str(args.name) !== undefined ? { name: str(args.name) } : {}),
-            ...(args.engine !== undefined ? { engine: args.engine as "kitesurf" | "chromium" } : {}),
-            ...(str(args.url) !== undefined ? { url: str(args.url) } : {}),
-            ...(vp && typeof vp === "object" ? { viewport: { width: Number(vp.width), height: Number(vp.height) } } : {}),
-            ...(num(args.deviceScaleFactor) !== undefined ? { deviceScaleFactor: num(args.deviceScaleFactor) } : {}),
-            ...(bool(args.mobile) !== undefined ? { mobile: bool(args.mobile) } : {}),
-            ...(str(args.userAgent) !== undefined ? { userAgent: str(args.userAgent) } : {}),
-            ...(args.colorScheme === "light" || args.colorScheme === "dark" ? { colorScheme: args.colorScheme } : {}),
-            ...(args.profile !== undefined ? { profile: args.profile as string } : {}),
-            ...(bool(args.ephemeral) !== undefined ? { ephemeral: bool(args.ephemeral) } : {}),
-            ...(num(args.idleTimeoutSeconds) !== undefined ? { idleTimeoutSeconds: num(args.idleTimeoutSeconds) } : {}),
-            ...(num(args.timeoutMs) !== undefined ? { timeoutMs: num(args.timeoutMs) } : {}),
-          },
-          ctx,
-        ),
-      );
+      return outcome(manager.open({
+        name: str(args.name),
+        engine: args.engine as "kitesurf" | "chromium" | undefined,
+        url: str(args.url),
+        viewport: vp && typeof vp === "object" ? { width: Number(vp.width), height: Number(vp.height) } : undefined,
+        deviceScaleFactor: num(args.deviceScaleFactor),
+        mobile: bool(args.mobile),
+        userAgent: str(args.userAgent),
+        colorScheme: args.colorScheme === "light" || args.colorScheme === "dark" ? args.colorScheme : undefined,
+        profile: args.profile as string | undefined,
+        ephemeral: bool(args.ephemeral),
+        idleTimeoutSeconds: num(args.idleTimeoutSeconds),
+        timeoutMs,
+      }, ctx));
     }
     case "browser_close":
-      return text(await manager.closeByTool(s, { ...(bool(args.saveProfile) !== undefined ? { saveProfile: bool(args.saveProfile) } : {}) }, ctx.runId));
+      return text(await manager.closeByTool(sessionArg, { saveProfile: bool(args.saveProfile) }, ctx.runId));
     case "browser_sessions": {
+      const profile = str(args.deleteProfile);
       let note = "";
-      if (str(args.deleteProfile)) note = manager.deleteProfile(str(args.deleteProfile)!) ? `Deleted profile '${args.deleteProfile}'.\n` : `No profile '${args.deleteProfile}'.\n`;
+      if (profile) note = manager.deleteProfile(profile) ? `Deleted profile '${profile}'.\n` : `No profile '${profile}'.\n`;
       return text(note + JSON.stringify(manager.list(), null, 1));
     }
     case "browser_navigate":
-      return formatOutcome(await manager.navigate(s, ctx, { url: String(args.url ?? ""), ...(num(args.timeoutMs) !== undefined ? { timeoutMs: num(args.timeoutMs) } : {}) }));
+      return outcome(manager.navigate(sessionArg, ctx, { url: String(args.url ?? ""), timeoutMs }));
     case "browser_back":
     case "browser_forward":
     case "browser_reload":
-      return formatOutcome(await manager.history(s, ctx, { direction: name === "browser_back" ? "back" : name === "browser_forward" ? "forward" : "reload", ...(num(args.timeoutMs) !== undefined ? { timeoutMs: num(args.timeoutMs) } : {}) }));
+      return outcome(manager.history(sessionArg, ctx, { direction: name === "browser_back" ? "back" : name === "browser_forward" ? "forward" : "reload", timeoutMs }));
     case "browser_click":
-      return formatOutcome(
-        await manager.click(s, ctx, {
-          ref: args.ref as string,
-          ...(bool(args.doubleClick) !== undefined ? { doubleClick: bool(args.doubleClick) } : {}),
-          ...(args.button === "right" || args.button === "middle" || args.button === "left" ? { button: args.button } : {}),
-          ...(Array.isArray(args.modifiers) ? { modifiers: args.modifiers as string[] } : {}),
-          ...(bool(args.force) !== undefined ? { force: bool(args.force) } : {}),
-        }),
-      );
+      return outcome(manager.click(sessionArg, ctx, {
+        ref: args.ref as string,
+        doubleClick: bool(args.doubleClick),
+        button: args.button === "right" || args.button === "middle" || args.button === "left" ? args.button : undefined,
+        modifiers: Array.isArray(args.modifiers) ? args.modifiers as string[] : undefined,
+        force: bool(args.force),
+      }));
     case "browser_type":
-      return formatOutcome(
-        await manager.type(s, ctx, {
-          ref: args.ref as string,
-          text: args.text as string,
-          ...(bool(args.submit) !== undefined ? { submit: bool(args.submit) } : {}),
-          ...(bool(args.slowly) !== undefined ? { slowly: bool(args.slowly) } : {}),
-          ...(bool(args.clear) !== undefined ? { clear: bool(args.clear) } : {}),
-        }),
-      );
+      return outcome(manager.type(sessionArg, ctx, {
+        ref: args.ref as string,
+        text: args.text as string,
+        submit: bool(args.submit),
+        slowly: bool(args.slowly),
+        clear: bool(args.clear),
+      }));
     case "browser_fill":
-      return formatOutcome(await manager.fill(s, ctx, { fields: args.fields as Array<{ ref: string; value: string | boolean }> }));
+      return outcome(manager.fill(sessionArg, ctx, { fields: args.fields as Array<{ ref: string; value: string | boolean }> }));
     case "browser_select":
-      return formatOutcome(await manager.select(s, ctx, { ref: args.ref as string, values: args.values as string[] }));
+      return outcome(manager.select(sessionArg, ctx, { ref: args.ref as string, values: args.values as string[] }));
     case "browser_hover":
-      return formatOutcome(await manager.hover(s, ctx, { ref: args.ref as string }));
+      return outcome(manager.hover(sessionArg, ctx, { ref: args.ref as string }));
     case "browser_press":
-      return formatOutcome(await manager.press(s, ctx, { key: args.key as string, ...(args.ref !== undefined ? { ref: args.ref as string } : {}) }));
+      return outcome(manager.press(sessionArg, ctx, { key: args.key as string, ref: args.ref as string | undefined }));
     case "browser_scroll":
-      return formatOutcome(
-        await manager.scroll(s, ctx, {
-          ...(args.ref !== undefined ? { ref: args.ref as string } : {}),
-          ...(args.toRef !== undefined ? { toRef: args.toRef as string } : {}),
-          ...(args.direction === "up" || args.direction === "down" || args.direction === "left" || args.direction === "right" ? { direction: args.direction } : {}),
-          ...(num(args.amount) !== undefined ? { amount: num(args.amount) } : {}),
-        }),
-      );
+      return outcome(manager.scroll(sessionArg, ctx, {
+        ref: args.ref as string | undefined,
+        toRef: args.toRef as string | undefined,
+        direction: args.direction === "up" || args.direction === "down" || args.direction === "left" || args.direction === "right" ? args.direction : undefined,
+        amount: num(args.amount),
+      }));
     case "browser_drag":
-      return formatOutcome(await manager.drag(s, ctx, { from: args.from as string, to: args.to as string }));
+      return outcome(manager.drag(sessionArg, ctx, { from: args.from as string, to: args.to as string }));
     case "browser_upload":
-      return formatOutcome(await manager.upload(s, ctx, { ref: args.ref as string, paths: args.paths as string[] }));
+      return outcome(manager.upload(sessionArg, ctx, { ref: args.ref as string, paths: args.paths as string[] }));
     case "browser_wait":
-      return formatOutcome(
-        await manager.wait(s, ctx, {
-          ...(args.text !== undefined ? { text: String(args.text) } : {}),
-          ...(args.textGone !== undefined ? { textGone: String(args.textGone) } : {}),
-          ...(args.selector !== undefined ? { selector: String(args.selector) } : {}),
-          ...(args.url !== undefined ? { url: String(args.url) } : {}),
-          ...(bool(args.networkIdle) !== undefined ? { networkIdle: bool(args.networkIdle) } : {}),
-          ...(num(args.time) !== undefined ? { time: num(args.time) } : {}),
-          ...(num(args.timeoutMs) !== undefined ? { timeoutMs: num(args.timeoutMs) } : {}),
-        }),
-      );
+      return outcome(manager.wait(sessionArg, ctx, {
+        text: args.text === undefined ? undefined : String(args.text),
+        textGone: args.textGone === undefined ? undefined : String(args.textGone),
+        selector: args.selector === undefined ? undefined : String(args.selector),
+        url: args.url === undefined ? undefined : String(args.url),
+        networkIdle: bool(args.networkIdle),
+        time: num(args.time),
+        timeoutMs,
+      }));
     case "browser_tabs": {
       const action = args.action === "new" || args.action === "select" || args.action === "close" ? args.action : "list";
-      return formatOutcome(await manager.tabs(s, ctx, { action, ...(num(args.index) !== undefined ? { index: num(args.index) } : {}), ...(str(args.url) !== undefined ? { url: str(args.url) } : {}) }));
+      return outcome(manager.tabs(sessionArg, ctx, { action, index: num(args.index), url: str(args.url) }));
     }
     case "browser_dialog":
-      return formatOutcome(await manager.dialog(s, ctx, { accept: args.accept === true, ...(str(args.promptText) !== undefined ? { promptText: str(args.promptText) } : {}) }));
+      return outcome(manager.dialog(sessionArg, ctx, { accept: args.accept === true, promptText: str(args.promptText) }));
     case "browser_console":
-      return formatOutcome(await manager.console(s, ctx, { ...(str(args.level) ? { level: str(args.level) } : {}), ...(bool(args.all) !== undefined ? { all: bool(args.all) } : {}), ...(num(args.limit) !== undefined ? { limit: num(args.limit) } : {}) }));
+      return outcome(manager.console(sessionArg, ctx, { level: str(args.level), all: bool(args.all), limit: num(args.limit) }));
     case "browser_network":
-      return formatOutcome(
-        await manager.network(s, ctx, {
-          ...(str(args.filter) ? { filter: str(args.filter) } : {}),
-          ...(str(args.type) ? { type: str(args.type) } : {}),
-          ...(bool(args.failedOnly) !== undefined ? { failedOnly: bool(args.failedOnly) } : {}),
-          ...(bool(args.includeHeaders) !== undefined ? { includeHeaders: bool(args.includeHeaders) } : {}),
-          ...(num(args.limit) !== undefined ? { limit: num(args.limit) } : {}),
-        }),
-      );
+      return outcome(manager.network(sessionArg, ctx, {
+        filter: str(args.filter),
+        type: str(args.type),
+        failedOnly: bool(args.failedOnly),
+        includeHeaders: bool(args.includeHeaders),
+        limit: num(args.limit),
+      }));
     case "browser_download":
-      return formatOutcome(await manager.download(s, ctx, { path: String(args.path ?? ""), ...(args.ref !== undefined ? { ref: args.ref as string } : {}), ...(str(args.url) ? { url: str(args.url) } : {}) }));
+      return outcome(manager.download(sessionArg, ctx, { path: String(args.path ?? ""), ref: args.ref as string | undefined, url: str(args.url) }));
     case "browser_evaluate":
-      return formatOutcome(await manager.evaluate(s, ctx, { ...(str(args.expression) !== undefined ? { expression: str(args.expression) } : {}), ...(str(args.function) !== undefined ? { function: str(args.function) } : {}), ...(args.ref !== undefined ? { ref: args.ref as string } : {}) }));
+      return outcome(manager.evaluate(sessionArg, ctx, { expression: str(args.expression), function: str(args.function), ref: args.ref as string | undefined }));
     case "browser_live_view":
-      return formatOutcome(
-        await manager.liveView(s, ctx, {
-          ...(args.mode === "tab" || args.mode === "full" || args.mode === "devtools" ? { mode: args.mode } : {}),
-          ...(num(args.expiresInSeconds) !== undefined ? { expiresInSeconds: num(args.expiresInSeconds) } : {}),
-          ...(str(args.instructions) !== undefined ? { instructions: str(args.instructions) } : {}),
-          ...(num(args.handoffTimeoutSeconds) !== undefined ? { handoffTimeoutSeconds: num(args.handoffTimeoutSeconds) } : {}),
-        }),
-      );
+      return outcome(manager.liveView(sessionArg, ctx, {
+        mode: args.mode === "tab" || args.mode === "full" || args.mode === "devtools" ? args.mode : undefined,
+        expiresInSeconds: num(args.expiresInSeconds),
+        instructions: str(args.instructions),
+        handoffTimeoutSeconds: num(args.handoffTimeoutSeconds),
+      }));
     case "browser_snapshot":
-      return formatOutcome(await manager.snapshot(s, ctx, { ...(num(args.offset) !== undefined ? { offset: num(args.offset) } : {}), ...(num(args.maxChars) !== undefined ? { maxChars: num(args.maxChars) } : {}), ...(args.ref !== undefined ? { ref: args.ref as string } : {}) }));
+      return outcome(manager.snapshot(sessionArg, ctx, { offset: num(args.offset), maxChars: num(args.maxChars), ref: args.ref as string | undefined }));
     case "browser_screenshot":
-      return formatOutcome(
-        await manager.screenshot(s, ctx, {
-          ...(args.ref !== undefined ? { ref: args.ref as string } : {}),
-          ...(bool(args.fullPage) !== undefined ? { fullPage: bool(args.fullPage) } : {}),
-          ...(args.format === "png" || args.format === "jpeg" || args.format === "webp" ? { format: args.format } : {}),
-          ...(num(args.quality) !== undefined ? { quality: num(args.quality) } : {}),
-          ...(str(args.path) ? { path: str(args.path) } : {}),
-        }),
-      );
+      return outcome(manager.screenshot(sessionArg, ctx, {
+        ref: args.ref as string | undefined,
+        fullPage: bool(args.fullPage),
+        format: args.format === "png" || args.format === "jpeg" || args.format === "webp" ? args.format : undefined,
+        quality: num(args.quality),
+        path: str(args.path),
+      }));
     case "browser_extract":
-      return formatOutcome(
-        await manager.extract(s, ctx, {
-          ...(args.ref !== undefined ? { ref: args.ref as string } : {}),
-          ...(args.format === "text" || args.format === "markdown" || args.format === "html" ? { format: args.format } : {}),
-          ...(num(args.offset) !== undefined ? { offset: num(args.offset) } : {}),
-          ...(num(args.maxChars) !== undefined ? { maxChars: num(args.maxChars) } : {}),
-        }),
-      );
+      return outcome(manager.extract(sessionArg, ctx, {
+        ref: args.ref as string | undefined,
+        format: args.format === "text" || args.format === "markdown" || args.format === "html" ? args.format : undefined,
+        offset: num(args.offset),
+        maxChars: num(args.maxChars),
+      }));
   }
 }

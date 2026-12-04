@@ -1,5 +1,6 @@
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import { abuseMeteredBucket } from "./abuse-storage.ts";
 import { Buffer } from "node:buffer";
@@ -29,9 +30,8 @@ function runSvgOperation<A>(effect: Effect.Effect<A, DomainError>): Promise<A> {
     error._tag === "InternalDefectError" && error.legacyStatus === undefined ? error.cause : toApiError(error))));
 }
 
-function mediaSigningSecret(env: Pick<Env, "VAULT_SECRET">): string {
-  return vaultSecret(env);
-}
+const mediaHmac = (env: Pick<Env, "VAULT_SECRET">, mediaId: string, tenantId: string, exp: number) =>
+  svgIo(() => computeRawHmacHex(`camelrun-media-v2:${mediaId}:${tenantId}:${exp}`, vaultSecret(env)));
 
 const signMediaUrlParamsEffect = Effect.fn("SvgMedia.signUrl")(function*(
   env: Pick<Env, "VAULT_SECRET">,
@@ -40,7 +40,7 @@ const signMediaUrlParamsEffect = Effect.fn("SvgMedia.signUrl")(function*(
   ttlSeconds = MEDIA_SIGNED_URL_TTL_SECONDS,
 ) {
   const exp = Math.floor((yield* Clock.currentTimeMillis) / 1000) + ttlSeconds;
-  const sig = yield* svgIo(() => computeRawHmacHex(`camelrun-media-v2:${mediaId}:${tenantId}:${exp}`, mediaSigningSecret(env)));
+  const sig = yield* mediaHmac(env, mediaId, tenantId, exp);
   return { exp, sig, expiresAt: new Date(exp * 1000).toISOString() };
 });
 
@@ -68,22 +68,12 @@ export const verifyMediaUrlSignatureEffect = Effect.fn("SvgMedia.verifyUrl")(fun
   if (!Number.isSafeInteger(exp) || exp < nowSec) {
     return { valid: false, remainingSeconds: 0 };
   }
-  const expected = yield* svgIo(() => computeRawHmacHex(`camelrun-media-v2:${mediaId}:${tenantId}:${exp}`, mediaSigningSecret(env)));
+  const expected = yield* mediaHmac(env, mediaId, tenantId, exp);
   if (!constantTimeEqual(sigParam.toLowerCase(), expected)) {
     return { valid: false, remainingSeconds: 0 };
   }
   return { valid: true, remainingSeconds: Math.max(1, exp - nowSec) };
 });
-
-export async function verifyMediaUrlSignature(
-  env: Pick<Env, "VAULT_SECRET">,
-  mediaId: string,
-  tenantId: string,
-  expParam: string | null | undefined,
-  sigParam: string | null | undefined,
-): Promise<{ valid: boolean; remainingSeconds: number }> {
-  return runSvgOperation(verifyMediaUrlSignatureEffect(env, mediaId, tenantId, expParam, sigParam));
-}
 
 async function readStreamWithLimit(
   request: Request,
@@ -179,7 +169,7 @@ interface NormalizedRaster {
   height: number;
 }
 
-export const normalizeSvgRasterInputEffect = Effect.fn("SvgMedia.normalizeRaster")(function*(
+const normalizeSvgRasterInputEffect = Effect.fn("SvgMedia.normalizeRaster")(function*(
   env: Pick<Env, "IMAGES">,
   bytes: Buffer,
   options?: SvgRenderDeadlineOptions,
@@ -251,8 +241,10 @@ export async function normalizeSvgRasterInput(
 }
 
 const hasImageData = Schema.is(Schema.Struct({ data: Schema.String, contentType: Schema.optionalKey(Schema.Unknown) }));
+const isString = Schema.is(Schema.String);
+const imageBudgetExceeded = () => svgError(413, "render_too_large", "SVG input exceeds the image byte budget");
 
-export const handleMediaUploadRequestEffect = Effect.fn("SvgMedia.upload")(function*(
+const handleMediaUploadRequestEffect = Effect.fn("SvgMedia.upload")(function*(
   env: Env,
   tenantId: string,
   request: Request,
@@ -289,7 +281,7 @@ export const handleMediaUploadRequestEffect = Effect.fn("SvgMedia.upload")(funct
       return yield* svgError(400, "invalid_request", "JSON body requires non-empty base64 `data`");
     }
     if (parsed.contentType !== undefined) {
-      if (typeof parsed.contentType !== "string") {
+      if (!isString(parsed.contentType)) {
         return yield* svgError(400, "invalid_request", "`contentType` must be a valid image MIME type");
       }
       const declared = parsed.contentType.split(";")[0]!.trim().toLowerCase();
@@ -340,7 +332,7 @@ export async function handleMediaUploadRequest(env: Env, tenantId: string, reque
   return runSvgOperation(handleMediaUploadRequestEffect(env, tenantId, request));
 }
 
-export const handleMediaDeleteRequestEffect = Effect.fn("SvgMedia.delete")(function*(
+const handleMediaDeleteRequestEffect = Effect.fn("SvgMedia.delete")(function*(
   env: Env,
   tenantId: string,
   id: string,
@@ -364,14 +356,14 @@ export async function handleMediaDeleteRequest(env: Env, tenantId: string, id: s
   return runSvgOperation(handleMediaDeleteRequestEffect(env, tenantId, id));
 }
 
-export const resolveRenderFilesEffect = Effect.fn("SvgMedia.resolveFiles")(function*(
+const resolveRenderFilesEffect = Effect.fn("SvgMedia.resolveFiles")(function*(
   env: Env,
   tenantId: string,
   files: unknown,
   options?: SvgRenderDeadlineOptions,
 ) {
   if (files === undefined) return undefined;
-  if (!files || typeof files !== "object" || Array.isArray(files)) {
+  if (!Predicate.isObject(files)) {
     return yield* svgError(400, "invalid_svg_files", "files must map SVG image names to media IDs or inline base64 data");
   }
   const entries = Object.entries(files);
@@ -382,8 +374,9 @@ export const resolveRenderFilesEffect = Effect.fn("SvgMedia.resolveFiles")(funct
     if (options?.deadlineAt !== undefined && options.deadlineAt <= (yield* Clock.currentTimeMillis)) {
       return yield* renderTimeoutError(options.timeoutMs ?? LIMITS.renderTimeoutMs);
     }
-    let data: string;
-    if (typeof value === "string" && MEDIA_ID_RE.test(value)) {
+    let rawBytes: Buffer;
+    let inline: string | undefined;
+    if (isString(value) && MEDIA_ID_RE.test(value)) {
       const bucket = env.MEDIA_BUCKET;
       const image = bucket
         ? yield* withRenderBudget(svgIo(() => bucket.get(`images/${value}`)), options)
@@ -391,33 +384,27 @@ export const resolveRenderFilesEffect = Effect.fn("SvgMedia.resolveFiles")(funct
       if (!image || image.customMetadata?.tenantId !== tenantId) {
         return yield* svgError(404, "media_not_found", "An SVG input image is unavailable");
       }
-      if (image.size > LIMITS.imageBytes) {
-        return yield* svgError(413, "render_too_large", "SVG input exceeds the image byte budget");
-      }
-      let rawBytes = Buffer.from(yield* withRenderBudget(svgIo(() => image.arrayBuffer()), options));
-      const header = imageHeader(rawBytes);
-      if (header && (header.mimeType === "image/webp" || header.mimeType === "image/gif")) {
-        rawBytes = (yield* normalizeSvgRasterInputEffect(env, rawBytes, options)).bytes;
-      }
-      data = rawBytes.toString("base64");
-    } else if (value && typeof value === "object" && typeof value.data === "string") {
-      data = value.data;
-      if (data.length > LIMITS.imageBase64Bytes) {
-        return yield* svgError(413, "render_too_large", "SVG input exceeds the image byte budget");
-      }
-      const rawBytes = Buffer.from(data, "base64");
-      const header = imageHeader(rawBytes);
-      if (header && (header.mimeType === "image/webp" || header.mimeType === "image/gif")) {
-        if (rawBytes.toString("base64") !== data) {
-          return yield* svgError(400, "invalid_image", "SVG file base64 data is malformed");
-        }
-        data = (yield* normalizeSvgRasterInputEffect(env, rawBytes, options)).bytes.toString("base64");
-      }
+      if (image.size > LIMITS.imageBytes) return yield* imageBudgetExceeded();
+      rawBytes = Buffer.from(yield* withRenderBudget(svgIo(() => image.arrayBuffer()), options));
+    } else if (hasImageData(value)) {
+      inline = value.data;
+      if (inline.length > LIMITS.imageBase64Bytes) return yield* imageBudgetExceeded();
+      rawBytes = Buffer.from(inline, "base64");
     } else {
       return yield* svgError(400, "invalid_svg_files", "Each SVG input needs a media ID or inline base64 data");
     }
+    const type = imageHeader(rawBytes)?.mimeType;
+    let data: string;
+    if (type === "image/webp" || type === "image/gif") {
+      if (inline !== undefined && rawBytes.toString("base64") !== inline) {
+        return yield* svgError(400, "invalid_image", "SVG file base64 data is malformed");
+      }
+      data = (yield* normalizeSvgRasterInputEffect(env, rawBytes, options)).bytes.toString("base64");
+    } else {
+      data = inline ?? rawBytes.toString("base64");
+    }
     total += data.length;
-    if (total > LIMITS.imageBase64Bytes) return yield* svgError(413, "render_too_large", "SVG input exceeds the image byte budget");
+    if (total > LIMITS.imageBase64Bytes) return yield* imageBudgetExceeded();
     resolved[name] = { data };
   }
   return resolved;
@@ -475,7 +462,7 @@ const fetchRendererWithDeadline = Effect.fn("SvgMedia.renderRequest")(function*(
 
 const hasSvg = Schema.is(Schema.String.check(Schema.makeFilter((svg) => !!svg.trim() && Buffer.byteLength(svg) <= LIMITS.svgBytes)));
 
-export const renderSvgEffect = Effect.fn("SvgMedia.render")(function*(
+const renderSvgEffect = Effect.fn("SvgMedia.render")(function*(
   env: Env,
   svg: unknown,
   files?: Record<string, { data: string }>,
@@ -530,7 +517,7 @@ type SvgUsageTenant = {
   settleUsage(input: { refId: string; model: string; inputTokens: number; outputTokens: number; vmMs: number; costUsd: number; note?: string; skipLedger?: boolean; responseCount?: number }): Promise<unknown>;
 };
 
-export const recordSvgRenderUsageEffect = Effect.fn("SvgMedia.recordUsage")(function*(
+const recordSvgRenderUsageEffect = Effect.fn("SvgMedia.recordUsage")(function*(
   tenantStub: SvgUsageTenant,
   durationMs: number,
   note = "POST /v2/images/render",

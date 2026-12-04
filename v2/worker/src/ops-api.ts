@@ -63,7 +63,6 @@ import {
   type AdminPayer,
   type AdminRevenue,
   type AdminRevenueDay,
-  type AdminRevenueMonth,
   type AdminSource,
   type AdminSourceKind,
   type AdminSignals,
@@ -361,28 +360,17 @@ const collectReportTenantsEffect = Effect.fn("Ops.collectReportTenants")(functio
   source?: string,
 ): Effect.fn.Return<{ tenants: HydratedTenant[]; registeredCount: number; failedCount: number; snapshot: AdminSnapshotInfo; now: number }, DomainError> {
   const staffDomains = getStaffDomains(env);
-  if (source !== undefined && source !== "live" && source !== "d1") {
-    return yield* new BadRequestError({ code: "invalid_request", message: "`source` must be live or d1" });
-  }
-  // `?source=live` asks for the fan-out once (to compare it with the rollup); the default is the configured source.
-  if ((source ?? opsReportSource(env)) === "live") {
+  // `?source=live` asks for a one-off fan-out to compare with the rollup.
+  if ((yield* reportSource(env, source)) === "live") {
     const now = Date.now();
-    const win = windowDays !== undefined ? parseAdminWindow(windowDays, now) : undefined;
-    const got = yield* legacy(() => collectTenants(env, lookbackDays, win && { currentFromMs: win.from, currentUntilMs: win.until, previousFromMs: win.previousFrom }));
-    return {
-      ...got,
-      now,
-      snapshot: {
-        source: "live", as_of: new Date(now).toISOString(), slot: null, age_seconds: 0,
-        tenants: got.tenants.length, stale_tenants: 0, failed_tenants: got.failedCount,
-      },
-    };
+    const snapshotOpts = snapshotWindow(windowDays, now);
+    const got = yield* legacy(() => collectTenants(env, lookbackDays, snapshotOpts));
+    return { ...got, now, snapshot: liveSnapshot(now, got.tenants.length, got.failedCount) };
   }
   const got = yield* loadRollupTenantsEffect(env, lookbackDays, windowDays);
-  const win = windowDays !== undefined ? parseAdminWindow(windowDays, got.asOf) : undefined;
+  const snapshotOpts = snapshotWindow(windowDays, got.asOf);
   const hydrated = got.tenants.map((tenant) => hydrateTenant(env, tenant, staffDomains));
-  const tenants = yield* withV1HistoryEffect(env, hydrated, lookbackDays,
-    win && { currentFromMs: win.from, currentUntilMs: win.until, previousFromMs: win.previousFrom }, staffDomains);
+  const tenants = yield* withV1HistoryEffect(env, hydrated, lookbackDays, snapshotOpts, staffDomains);
   return {
     tenants,
     registeredCount: got.registeredCount,
@@ -392,14 +380,55 @@ const collectReportTenantsEffect = Effect.fn("Ops.collectReportTenants")(functio
   };
 });
 
-function reportJson<T extends object>(report: T, snapshot: AdminSnapshotInfo): T & { snapshot: AdminSnapshotInfo } {
-  return { ...report, snapshot };
+function dailyBuckets<Row extends { date: string }>(dates: string[], row: (date: string) => Row): Map<string, Row> {
+  return new Map(dates.map((date) => [date, row(date)]));
+}
+
+function getBucket<K, V>(buckets: Map<K, V>, key: K, create: () => V): V {
+  const existing = buckets.get(key);
+  if (existing !== undefined) return existing;
+  const bucket = create();
+  buckets.set(key, bucket);
+  return bucket;
+}
+
+function daysToFirstRun(createdAt: number, firstActive: string): number {
+  const elapsed = Date.parse(`${firstActive}T00:00:00Z`) - startOfUtcDay(createdAt);
+  return Math.max(0, Math.round(elapsed / DAY_MS));
+}
+
+function reportEnvelope<Range>(range: Range, now: number) {
+  return { schema_version: 1 as const, range, generated_at: new Date(now).toISOString() };
+}
+
+function reportResponse(report: object, snapshot: AdminSnapshotInfo) {
+  return json({ ...report, snapshot }, 200, reportHeaders(snapshot));
 }
 
 const reportHeaders = (snapshot: AdminSnapshotInfo) => ({
   "Cache-Control": "no-store",
   "X-Ops-Report-Source": snapshot.source,
   "X-Ops-Snapshot-At": snapshot.as_of,
+});
+
+function snapshotWindow(days: number | undefined, now: number) {
+  if (days === undefined) return undefined;
+  const { from, until, previousFrom } = parseAdminWindow(days, now);
+  return { currentFromMs: from, currentUntilMs: until, previousFromMs: previousFrom };
+}
+
+function liveSnapshot(now: number, tenants: number, failed = 0): AdminSnapshotInfo {
+  return {
+    source: "live", as_of: new Date(now).toISOString(), slot: null, age_seconds: 0,
+    tenants, stale_tenants: 0, failed_tenants: failed,
+  };
+}
+
+const reportSource = Effect.fnUntraced(function* (env: Env, source?: string) {
+  if (source !== undefined && source !== "live" && source !== "d1") {
+    return yield* new BadRequestError({ code: "invalid_request", message: "`source` must be live or d1" });
+  }
+  return source ?? opsReportSource(env);
 });
 
 function tenantActiveDays(t: HydratedTenant): Set<string> {
@@ -416,10 +445,6 @@ function tenantActiveDays(t: HydratedTenant): Set<string> {
 export function buildGrowth(tenants: HydratedTenant[], rawDays: string, now = Date.now()): AdminGrowth {
   const win = parseAdminWindow(rawDays, now);
   const dates = windowDates(win.from, win.days);
-  const dateSet = new Set(dates);
-  const prevStartStr = utcDate(win.previousFrom);
-  const startStr = utcDate(win.from);
-  const endStr = utcDate(win.until - DAY_MS);
 
   const counted = tenants.filter((t) => t.counted);
   const today = startOfUtcDay(now);
@@ -429,24 +454,10 @@ export function buildGrowth(tenants: HydratedTenant[], rawDays: string, now = Da
   const prevWeekStartStr = utcDate(thisWeekEnd - 14 * DAY_MS);
   const prevWeekLastStr = utcDate(thisWeekEnd - 8 * DAY_MS);
 
-  const dailyMap = new Map<string, AdminGrowthDay>();
-  for (const date of dates) {
-    dailyMap.set(date, {
-      date,
-      signups: 0,
-      github: 0,
-      google: 0,
-      email: 0,
-      active_new: 0,
-      active_returning: 0,
-      accounts: 0,
-    });
-  }
+  const dailyMap = dailyBuckets<AdminGrowthDay>(dates, (date) => ({
+    date, signups: 0, github: 0, google: 0, email: 0, active_new: 0, active_returning: 0, accounts: 0,
+  }));
 
-  let signupsCurrent = 0;
-  let signupsPrevious = 0;
-  let activatedCurrent = 0;
-  let activatedPrevious = 0;
   let weeklyActiveCurrent = 0;
   let weeklyActivePrevious = 0;
   let weeklyReturningCurrent = 0;
@@ -477,41 +488,31 @@ export function buildGrowth(tenants: HydratedTenant[], rawDays: string, now = Da
     const hasAgent = t.hadAgent || t.snapshot.totalAgents > 0;
     const cameBack = sortedActive.some((d) => d > signupDay);
 
-    // Current window signups
-    if (t.createdAt >= win.from && t.createdAt < win.until) {
-      signupsCurrent++;
-      funnel.signed_up++;
-      if (hasAgent || firstActive !== null) funnel.made_agent++;
-      if (firstActive !== null) {
-        activatedCurrent++;
-        funnel.ran_model++;
-        const deltaDays = Math.max(0, Math.round((Date.parse(`${firstActive}T00:00:00Z`) - startOfUtcDay(t.createdAt)) / DAY_MS));
-        firstRunDeltas.push(deltaDays);
-      }
-      if (cameBack) funnel.came_back++;
-
+    const current = t.createdAt >= win.from && t.createdAt < win.until;
+    const previous = t.createdAt >= win.previousFrom && t.createdAt < win.from;
+    if (current || previous) {
+      const target = current ? funnel : previousFunnel;
+      target.signed_up++;
+      if (hasAgent || firstActive !== null) target.made_agent++;
+      if (firstActive !== null) target.ran_model++;
+      if (cameBack) target.came_back++;
+    }
+    if (current) {
+      if (firstActive !== null) firstRunDeltas.push(daysToFirstRun(t.createdAt, firstActive));
       const bucket = dailyMap.get(signupDay);
       if (bucket) {
         bucket.signups++;
-        if (t.signIn === "github") { bucket.github++; signInTotals.github++; }
-        else if (t.signIn === "google") { bucket.google++; signInTotals.google++; }
-        else if (t.signIn === "email") { bucket.email++; signInTotals.email++; }
+        if (t.signIn === "github" || t.signIn === "google" || t.signIn === "email") {
+          bucket[t.signIn]++;
+          signInTotals[t.signIn]++;
+        }
       }
-    } else if (t.createdAt >= win.previousFrom && t.createdAt < win.from) {
-      signupsPrevious++;
-      previousFunnel.signed_up++;
-      if (hasAgent || firstActive !== null) previousFunnel.made_agent++;
-      if (firstActive !== null) {
-        activatedPrevious++;
-        previousFunnel.ran_model++;
-      }
-      if (cameBack) previousFunnel.came_back++;
     }
 
     // Daily active new vs returning
     for (const d of activeDays) {
-      if (!dateSet.has(d)) continue;
-      const bucket = dailyMap.get(d)!;
+      const bucket = dailyMap.get(d);
+      if (!bucket) continue;
       if (signupDay === d) bucket.active_new++;
       else if (signupDay < d) bucket.active_returning++;
     }
@@ -550,26 +551,18 @@ export function buildGrowth(tenants: HydratedTenant[], rawDays: string, now = Da
   }
 
   // Cumulative accounts per day in the window
-  const daily: AdminGrowthDay[] = dates.map((date) => {
-    const row = dailyMap.get(date)!;
-    const endOfDayMs = Date.parse(`${date}T00:00:00Z`) + DAY_MS;
+  const daily = dates.map((date) => dailyMap.get(date)!);
+  for (const row of daily) {
+    const endOfDayMs = Date.parse(`${row.date}T00:00:00Z`) + DAY_MS;
     row.accounts = counted.filter((t) => t.createdAt < endOfDayMs).length;
-    return row;
-  });
-
-  // Unused string vars guard
-  void prevStartStr;
-  void startStr;
-  void endStr;
+  }
 
   return {
-    schema_version: 1,
-    range: win.range,
-    generated_at: new Date(now).toISOString(),
+    ...reportEnvelope(win.range, now),
     accounts: counted.length,
     tiles: {
-      signups: { current: signupsCurrent, previous: signupsPrevious },
-      activated: { current: activatedCurrent, previous: activatedPrevious },
+      signups: { current: funnel.signed_up, previous: previousFunnel.signed_up },
+      activated: { current: funnel.ran_model, previous: previousFunnel.ran_model },
       weekly_active: { current: weeklyActiveCurrent, previous: weeklyActivePrevious },
       weekly_returning: { current: weeklyReturningCurrent, previous: weeklyReturningPrevious },
     },
@@ -673,9 +666,7 @@ export function buildAcquisition(
     const isActivated = sorted.length > 0;
     const ledger = effectiveLedgerTotals(t.snapshot);
     const isPaying = ledger.purchasedUsd - ledger.refundedUsd > 0;
-    const deltaDays = isActivated
-      ? Math.max(0, Math.round((Date.parse(`${sorted[0]!}T00:00:00Z`) - startOfUtcDay(t.createdAt)) / DAY_MS))
-      : null;
+    const deltaDays = isActivated ? daysToFirstRun(t.createdAt, sorted[0]!) : null;
 
     const plugin = plugins.get(t.reg.tenantId);
     const stored = r2Sources.get(t.reg.tenantId)?.source ?? t.reg.signupSource ?? null;
@@ -683,11 +674,7 @@ export function buildAcquisition(
       ? [MCP_CLIENT_LABELS[plugin.kind], "plugin"]
       : classifyAcquisitionSource(stored);
     const key = `${kind}:${label}`;
-    let row = sources.get(key);
-    if (!row) {
-      row = blankAcquisitionRow(label, kind);
-      sources.set(key, row);
-    }
+    const row = getBucket(sources, key, () => blankAcquisitionRow(label, kind));
 
     for (const target of [row, total]) {
       target.signups++;
@@ -696,9 +683,7 @@ export function buildAcquisition(
       if (activeDays.size >= 2) target.active_two_days++;
       if (isPaying) target.paying++;
       if (deltaDays !== null) {
-        const list = waits.get(target) ?? [];
-        list.push(deltaDays);
-        waits.set(target, list);
+        getBucket(waits, target, () => []).push(deltaDays);
       }
     }
 
@@ -715,9 +700,7 @@ export function buildAcquisition(
   const ranked = [...sources.entries()].sort((a, b) => b[1].signups - a[1].signups || a[0].localeCompare(b[0]));
 
   return {
-    schema_version: 1,
-    range: win.range,
-    generated_at: new Date(now).toISOString(),
+    ...reportEnvelope(win.range, now),
     sources: ranked.map(([, row]) => row),
     total,
     daily: dates.map((date) => {
@@ -731,6 +714,16 @@ export function buildAcquisition(
   };
 }
 
+function usageTotals() {
+  return {
+    activeAccounts: { current: 0, previous: 0 },
+    responses: { current: 0, previous: 0 },
+    agentsRan: { current: 0, previous: 0 },
+    endUsers: { current: 0, previous: 0 },
+    liveAgents: 0,
+  };
+}
+
 export function buildUsage(
   tenants: HydratedTenant[],
   grants: OAuthGrantRecord[],
@@ -739,33 +732,12 @@ export function buildUsage(
 ): AdminUsage {
   const win = parseAdminWindow(rawDays, now);
   const dates = windowDates(win.from, win.days);
-  const startStr = utcDate(win.from);
-  const endStr = utcDate(win.until - DAY_MS);
-  const prevStartStr = utcDate(win.previousFrom);
+  const { start_date: startStr, end_date: endStr, previous_start_date: prevStartStr } = win.range;
 
-  const dailyMap = new Map<string, AdminUsageDay>();
-  for (const date of dates) {
-    dailyMap.set(date, { date, self_serve: 0, operator: 0, other: 0 });
-  }
+  const dailyMap = dailyBuckets<AdminUsageDay>(dates, (date) => ({ date, self_serve: 0, operator: 0, other: 0 }));
 
-  let activeAccountsCur = 0;
-  let activeAccountsPrev = 0;
-  let allActiveAccountsCur = 0;
-  let allActiveAccountsPrev = 0;
-  let responsesCur = 0;
-  let responsesPrev = 0;
-  let selfServeResponsesCur = 0;
-  let selfServeResponsesPrev = 0;
-  let liveAgents = 0;
-  let selfServeLiveAgents = 0;
-  let agentsRanCur = 0;
-  let agentsRanPrev = 0;
-  let selfServeAgentsRanCur = 0;
-  let selfServeAgentsRanPrev = 0;
-  let endUsersCur = 0;
-  let endUsersPrev = 0;
-  let selfServeEndUsersCur = 0;
-  let selfServeEndUsersPrev = 0;
+  const all = usageTotals();
+  const selfServe = usageTotals();
   let earliestUsageAt: number | null = null;
 
   const modelStats = new Map<
@@ -779,11 +751,7 @@ export function buildUsage(
   const featureStats = new Map<string, { label: string; agents: number; ssAgents: number }>();
   const integrationStats = new Map<string, { label: string; accounts: Set<string>; ssAccounts: Set<string> }>();
   const recordIntegration = (key: string, label: string, tenantId: string, isSelfServe: boolean) => {
-    let entry = integrationStats.get(key);
-    if (!entry) {
-      entry = { label, accounts: new Set(), ssAccounts: new Set() };
-      integrationStats.set(key, entry);
-    }
+    const entry = getBucket(integrationStats, key, () => ({ label, accounts: new Set(), ssAccounts: new Set() }));
     entry.accounts.add(tenantId);
     if (isSelfServe) entry.ssAccounts.add(tenantId);
   };
@@ -791,22 +759,18 @@ export function buildUsage(
   const accounts: AdminUsageAccount[] = [];
   const topAgents: AdminTopAgent[] = [];
 
-  const activeGrantsByTenant = new Map<string, OAuthGrantRecord[]>();
+  const tenantsWithGrants = new Set<string>();
   const mcpClientAccounts = new Map<string, Set<string>>();
   for (const g of grants) {
     if (g.revokedAt != null) continue;
-    const list = activeGrantsByTenant.get(g.tenantId) ?? [];
-    list.push(g);
-    activeGrantsByTenant.set(g.tenantId, list);
-    const set = mcpClientAccounts.get(g.clientName) ?? new Set<string>();
-    set.add(g.tenantId);
-    mcpClientAccounts.set(g.clientName, set);
+    tenantsWithGrants.add(g.tenantId);
+    getBucket(mcpClientAccounts, g.clientName, () => new Set()).add(g.tenantId);
   }
 
   for (const t of tenants) {
     const isCounted = t.counted;
-    liveAgents += t.snapshot.totalAgents;
-    if (isCounted) selfServeLiveAgents += t.snapshot.totalAgents;
+    const totals = isCounted ? [all, selfServe] : [all];
+    for (const total of totals) total.liveAgents += t.snapshot.totalAgents;
 
     if (typeof t.snapshot.earliestUsageAt === "number" && t.snapshot.earliestUsageAt > 0) {
       earliestUsageAt =
@@ -815,36 +779,19 @@ export function buildUsage(
           : Math.min(earliestUsageAt, t.snapshot.earliestUsageAt);
     }
 
-    // Configured models across ALL live agents (from SQL GROUP BY, with fallback for unrecycled DOs)
-    if (Array.isArray(t.snapshot.configuredModels)) {
-      for (const cm of t.snapshot.configuredModels) {
-        const m = cm.model || "unknown";
-        let entry = cfgModelStats.get(m);
-        if (!entry) {
-          entry = { agents: 0, accounts: new Set(), ssAgents: 0, ssAccounts: new Set() };
-          cfgModelStats.set(m, entry);
-        }
-        entry.agents += cm.count;
-        entry.accounts.add(t.reg.tenantId);
-        if (isCounted) {
-          entry.ssAgents += cm.count;
-          entry.ssAccounts.add(t.reg.tenantId);
-        }
-      }
-    } else {
-      for (const agent of t.snapshot.agents) {
-        const m = agent.model || "unknown";
-        let entry = cfgModelStats.get(m);
-        if (!entry) {
-          entry = { agents: 0, accounts: new Set(), ssAgents: 0, ssAccounts: new Set() };
-          cfgModelStats.set(m, entry);
-        }
-        entry.agents++;
-        entry.accounts.add(t.reg.tenantId);
-        if (isCounted) {
-          entry.ssAgents++;
-          entry.ssAccounts.add(t.reg.tenantId);
-        }
+    // Unrecycled TenantDOs lack SQL model counts. Count the returned agents in that case.
+    const configuredModels = Array.isArray(t.snapshot.configuredModels)
+      ? t.snapshot.configuredModels
+      : t.snapshot.agents.map((agent) => ({ model: agent.model, count: 1 }));
+    for (const { model, count } of configuredModels) {
+      const entry = getBucket(cfgModelStats, model || "unknown", () => ({
+        agents: 0, accounts: new Set(), ssAgents: 0, ssAccounts: new Set(),
+      }));
+      entry.agents += count;
+      entry.accounts.add(t.reg.tenantId);
+      if (isCounted) {
+        entry.ssAgents += count;
+        entry.ssAccounts.add(t.reg.tenantId);
       }
     }
 
@@ -852,11 +799,7 @@ export function buildUsage(
     if (t.snapshot.featureCounts) {
       for (const [key, cnt] of Object.entries(t.snapshot.featureCounts)) {
         if (cnt <= 0) continue;
-        let entry = featureStats.get(key);
-        if (!entry) {
-          entry = { label: featureLabel(key), agents: 0, ssAgents: 0 };
-          featureStats.set(key, entry);
-        }
+        const entry = getBucket(featureStats, key, () => ({ label: featureLabel(key), agents: 0, ssAgents: 0 }));
         entry.agents += cnt;
         if (isCounted) entry.ssAgents += cnt;
       }
@@ -868,15 +811,11 @@ export function buildUsage(
       const ranPrev = t.snapshot.agentsRanPrevious ?? 0;
       const euCur = t.snapshot.endUsersCurrent ?? 0;
       const euPrev = t.snapshot.endUsersPrevious ?? 0;
-      agentsRanCur += ranCur;
-      agentsRanPrev += ranPrev;
-      endUsersCur += euCur;
-      endUsersPrev += euPrev;
-      if (isCounted) {
-        selfServeAgentsRanCur += ranCur;
-        selfServeAgentsRanPrev += ranPrev;
-        selfServeEndUsersCur += euCur;
-        selfServeEndUsersPrev += euPrev;
+      for (const total of totals) {
+        total.agentsRan.current += ranCur;
+        total.agentsRan.previous += ranPrev;
+        total.endUsers.current += euCur;
+        total.endUsers.previous += euPrev;
       }
       for (const item of t.snapshot.topAgentUsage ?? []) {
         topAgents.push({
@@ -895,8 +834,7 @@ export function buildUsage(
     } else {
       for (const agent of t.snapshot.agents) {
         if (agent.updatedAt >= win.from && agent.updatedAt < win.until) {
-          agentsRanCur++;
-          if (isCounted) selfServeAgentsRanCur++;
+          for (const total of totals) total.agentsRan.current++;
           topAgents.push({
             agent: agent.id,
             name: agent.key || agent.id,
@@ -917,7 +855,7 @@ export function buildUsage(
     if (t.snapshot.providers.length > 0) recordIntegration("own_keys", "Own model keys", t.reg.tenantId, isCounted);
     if (t.snapshot.counts.webhooks > 0) recordIntegration("webhook", "Webhooks", t.reg.tenantId, isCounted);
     if (t.snapshot.counts.repos > 0) recordIntegration("repos", "Repositories", t.reg.tenantId, isCounted);
-    if ((activeGrantsByTenant.get(t.reg.tenantId)?.length ?? 0) > 0) {
+    if (tenantsWithGrants.has(t.reg.tenantId)) {
       recordIntegration("mcp_clients", "Connected an MCP client", t.reg.tenantId, isCounted);
     }
     for (const ch of t.snapshot.channels) {
@@ -946,8 +884,7 @@ export function buildUsage(
           tModelCounts.set(u.model, (tModelCounts.get(u.model) ?? 0) + rowResponses);
         }
 
-        responsesCur += rowResponses;
-        if (isCounted) selfServeResponsesCur += rowResponses;
+        for (const total of totals) total.responses.current += rowResponses;
 
         const dayBucket = dailyMap.get(u.day);
         if (dayBucket) {
@@ -956,11 +893,9 @@ export function buildUsage(
           else dayBucket.other += rowResponses;
         }
 
-        let mEntry = modelStats.get(u.model);
-        if (!mEntry) {
-          mEntry = { responses: 0, cost: 0, accounts: new Set(), ssResponses: 0, ssAccounts: new Set() };
-          modelStats.set(u.model, mEntry);
-        }
+        const mEntry = getBucket(modelStats, u.model, () => ({
+          responses: 0, cost: 0, accounts: new Set(), ssResponses: 0, ssAccounts: new Set(),
+        }));
         mEntry.responses += rowResponses;
         mEntry.cost += u.costUsd;
         mEntry.accounts.add(t.reg.tenantId);
@@ -970,15 +905,14 @@ export function buildUsage(
         }
       } else if (u.day >= prevStartStr && u.day < startStr) {
         tResponsesPrev += rowResponses;
-        responsesPrev += rowResponses;
-        if (isCounted) selfServeResponsesPrev += rowResponses;
+        for (const total of totals) total.responses.previous += rowResponses;
       }
     }
 
-    if (tResponsesCur > 0) allActiveAccountsCur++;
-    if (tResponsesPrev > 0) allActiveAccountsPrev++;
-    if (isCounted && tResponsesCur > 0) activeAccountsCur++;
-    if (isCounted && tResponsesPrev > 0) activeAccountsPrev++;
+    for (const total of totals) {
+      if (tResponsesCur > 0) total.activeAccounts.current++;
+      if (tResponsesPrev > 0) total.activeAccounts.previous++;
+    }
 
     const topModels = [...tModelCounts.entries()]
       .sort((a, b) => b[1] - a[1])
@@ -1008,20 +942,18 @@ export function buildUsage(
   topAgents.sort((a, b) => b.responses - a.responses || Date.parse(b.last_at) - Date.parse(a.last_at));
 
   return {
-    schema_version: 1,
-    range: win.range,
-    generated_at: new Date(now).toISOString(),
+    ...reportEnvelope(win.range, now),
     tiles: {
-      active_accounts: { current: activeAccountsCur, previous: activeAccountsPrev },
-      all_active_accounts: { current: allActiveAccountsCur, previous: allActiveAccountsPrev },
-      responses: { current: responsesCur, previous: responsesPrev },
-      self_serve_responses: { current: selfServeResponsesCur, previous: selfServeResponsesPrev },
-      agents_ran: { current: agentsRanCur, previous: agentsRanPrev },
-      self_serve_agents_ran: { current: selfServeAgentsRanCur, previous: selfServeAgentsRanPrev },
-      end_users: { current: endUsersCur, previous: endUsersPrev },
-      self_serve_end_users: { current: selfServeEndUsersCur, previous: selfServeEndUsersPrev },
-      live_agents: liveAgents,
-      self_serve_live_agents: selfServeLiveAgents,
+      active_accounts: selfServe.activeAccounts,
+      all_active_accounts: all.activeAccounts,
+      responses: all.responses,
+      self_serve_responses: selfServe.responses,
+      agents_ran: all.agentsRan,
+      self_serve_agents_ran: selfServe.agentsRan,
+      end_users: all.endUsers,
+      self_serve_end_users: selfServe.endUsers,
+      live_agents: all.liveAgents,
+      self_serve_live_agents: selfServe.liveAgents,
     },
     daily: dates.map((date) => dailyMap.get(date)!),
     attempts_since: earliestUsageAt !== null ? new Date(earliestUsageAt).toISOString() : null,
@@ -1071,13 +1003,9 @@ export function buildUsage(
 export function buildRevenue(tenants: HydratedTenant[], rawDays: string, now = Date.now()): AdminRevenue {
   const win = parseAdminWindow(rawDays, now);
   const dates = windowDates(win.from, win.days);
-  const startStr = utcDate(win.from);
-  const endStr = utcDate(win.until - DAY_MS);
+  const { start_date: startStr, end_date: endStr } = win.range;
 
-  const dailyMap = new Map<string, AdminRevenueDay>();
-  for (const date of dates) {
-    dailyMap.set(date, { date, purchases: 0, amount: 0, refunds: 0 });
-  }
+  const dailyMap = dailyBuckets<AdminRevenueDay>(dates, (date) => ({ date, purchases: 0, amount: 0, refunds: 0 }));
 
   // Last 12 calendar months (UTC), oldest first
   const nowDate = new Date(now);
@@ -1242,15 +1170,13 @@ export function buildRevenue(tenants: HydratedTenant[], rawDays: string, now = D
 
   freeRows.sort((a, b) => b.used - a.used || b.given - a.given);
 
-  const monthly: AdminRevenueMonth[] = months.map((m) => {
-    const entry = monthlyMap.get(m)!;
-    return { month: entry.month, amount: entry.amount, refunds: entry.refunds, buyers: entry.buyers.size };
+  const monthly = months.map((month) => {
+    const entry = monthlyMap.get(month)!;
+    return { ...entry, buyers: entry.buyers.size };
   });
 
   return {
-    schema_version: 1,
-    range: win.range,
-    generated_at: new Date(now).toISOString(),
+    ...reportEnvelope(win.range, now),
     tiles: {
       revenue: { current: revCur, previous: revPrev },
       refunds: { current: refCur, previous: refPrev },
@@ -1478,9 +1404,7 @@ export async function buildHealth(
 ): Promise<AdminHealth> {
   const win = parseAdminWindow(rawDays, now);
   const dates = windowDates(win.from, win.days);
-  const startStr = utcDate(win.from);
-  const endStr = utcDate(win.until - DAY_MS);
-  const prevStartStr = utcDate(win.previousFrom);
+  const { start_date: startStr, end_date: endStr, previous_start_date: prevStartStr } = win.range;
 
   const today = startOfUtcDay(now);
   const todayDate = new Date(today);
@@ -1492,19 +1416,9 @@ export async function buildHealth(
   const daysElapsedBeforeToday = todayDate.getUTCDate() - 1;
   const daysLeft = Math.max(0, monthDays - daysElapsedBeforeToday);
 
-  const dailyMap = new Map<string, AdminSpendDay>();
-  for (const date of dates) {
-    dailyMap.set(date, {
-      date,
-      models: 0,
-      compaction: 0,
-      voice: 0,
-      images: 0,
-      web: 0,
-      tool_search: 0,
-      compute: 0,
-    });
-  }
+  const dailyMap = dailyBuckets<AdminSpendDay>(dates, (date) => ({
+    date, models: 0, compaction: 0, voice: 0, images: 0, web: 0, tool_search: 0, compute: 0,
+  }));
 
   let windowCur = 0;
   let windowPrev = 0;
@@ -1559,10 +1473,9 @@ export async function buildHealth(
 
         if (u.costUsd > 0 || rowResponses > 0) {
           const prov = classifyProvider(u.model);
-          const pEntry = byProvider.get(prov) ?? { cost: 0, responses: 0 };
+          const pEntry = getBucket(byProvider, prov, () => ({ cost: 0, responses: 0 }));
           pEntry.cost += u.costUsd;
           pEntry.responses += rowResponses;
-          byProvider.set(prov, pEntry);
         }
       } else if (u.day >= prevStartStr && u.day < startStr) {
         windowPrev += u.costUsd;
@@ -1639,9 +1552,7 @@ export async function buildHealth(
   checks.sort((a, b) => order[a.status] - order[b.status]);
 
   return {
-    schema_version: 1,
-    range: win.range,
-    generated_at: new Date(now).toISOString(),
+    ...reportEnvelope(win.range, now),
     spend: {
       window: { current: windowCur, previous: windowPrev },
       month_to_date: monthToDate,
@@ -1698,10 +1609,8 @@ export function buildMcp(
     const weekStr = weekStartUtc(dayStr);
     const dayKey = `${dayStr}/${g.clientKind}`;
     const weekKey = `${weekStr}/${g.clientKind}`;
-    if (!dayTenants.has(dayKey)) dayTenants.set(dayKey, new Set());
-    if (!weekTenants.has(weekKey)) weekTenants.set(weekKey, new Set());
-    dayTenants.get(dayKey)!.add(g.tenantId);
-    weekTenants.get(weekKey)!.add(g.tenantId);
+    getBucket(dayTenants, dayKey, () => new Set()).add(g.tenantId);
+    getBucket(weekTenants, weekKey, () => new Set()).add(g.tenantId);
   }
   for (const [key, set] of dayTenants) {
     const row = byDayKind.get(key);
@@ -1721,9 +1630,7 @@ export function buildMcp(
   const grantsByTenant = new Map<string, OAuthGrantRecord[]>();
   for (const g of grants) {
     if (g.createdAt > now) continue;
-    const list = grantsByTenant.get(g.tenantId) ?? [];
-    list.push(g);
-    grantsByTenant.set(g.tenantId, list);
+    getBucket(grantsByTenant, g.tenantId, () => []).push(g);
   }
 
   const funnel = MCP_CLIENT_KINDS.map((kind) => ({
@@ -1759,9 +1666,7 @@ export function buildMcp(
   }
 
   return {
-    schema_version: 1,
-    range: win.range,
-    generated_at: new Date(now).toISOString(),
+    ...reportEnvelope(win.range, now),
     daily,
     weekly,
     funnel,
@@ -1781,15 +1686,11 @@ export async function buildAccountDetail(
 ): Promise<AdminAccountDetail | null> {
   const win = parseAdminWindow(rawDays, now);
   const dates = windowDates(win.from, win.days);
-  const startStr = utcDate(win.from);
-  const endStr = utcDate(win.until - DAY_MS);
+  const { start_date: startStr, end_date: endStr } = win.range;
 
   const lookbackDays = Math.max(win.days, 90);
-  const snapshotOpts = {
-    currentFromMs: win.from,
-    currentUntilMs: win.until,
-    previousFromMs: win.previousFrom,
-  };
+  const { from, until, previousFrom } = win;
+  const snapshotOpts = { currentFromMs: from, currentUntilMs: until, previousFromMs: previousFrom };
   const [registryResult, archive] = await Promise.all([
     getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants()
       .then((tenants) => ({ tenants, available: true }))
@@ -1842,8 +1743,7 @@ export async function buildAccountDetail(
   const { snapshot, staff, kind, name, createdAt } = hydrated;
   reg = hydrated.reg;
 
-  const dailyResponses = new Map<string, number>();
-  for (const d of dates) dailyResponses.set(d, 0);
+  const daily = dailyBuckets(dates, (date) => ({ date, responses: 0 }));
 
   let responses = 0;
   let cost = 0;
@@ -1857,12 +1757,12 @@ export async function buildAccountDetail(
     cost += u.costUsd;
     if (rowResponses > 0) {
       activeDaySet.add(u.day);
-      dailyResponses.set(u.day, (dailyResponses.get(u.day) ?? 0) + rowResponses);
+      const day = daily.get(u.day);
+      if (day) day.responses += rowResponses;
     }
-    const prev = modelMap.get(u.model) ?? { responses: 0, cost: 0 };
-    prev.responses += rowResponses;
-    prev.cost += u.costUsd;
-    modelMap.set(u.model, prev);
+    const model = getBucket(modelMap, u.model, () => ({ responses: 0, cost: 0 }));
+    model.responses += rowResponses;
+    model.cost += u.costUsd;
   }
 
   // Hydrate up to ADMIN_ACCOUNT_AGENTS live agents from AgentDO in parallel (most used in window first)
@@ -1899,6 +1799,25 @@ export async function buildAccountDetail(
 
   const agents = await mapWithConcurrency(orderedTargetAgents, 10, async (entry): Promise<AdminAccountAgent> => {
     const ledgerUsage = topUsageById.get(entry.id);
+    const fallback: AdminAccountAgent = {
+      agent: entry.id,
+      name: entry.key || entry.id,
+      type: "general",
+      model: entry.model,
+      definition: entry.definition,
+      builtins: [],
+      mcp_servers: [],
+      openapi: 0,
+      app_tools: 0,
+      code_mode: false,
+      schedules: 0,
+      channel: null,
+      responses: ledgerUsage?.responses ?? 0,
+      end_users: ledgerUsage?.endUsers ?? 0,
+      last_at: null,
+      system_prompt: "",
+      system_prompt_length: 0,
+    };
     try {
       const stub = getAgentStub(env, entry.id);
       const [state, schedRes, runStats] = await Promise.all([
@@ -1908,8 +1827,7 @@ export async function buildAccountDetail(
       ]);
       const schedCount = schedRes.schedules.length;
       totalSchedules += schedCount;
-      const rawPrompt = state.instructions ?? "";
-      const masked = maskSecrets(rawPrompt);
+      const masked = maskSecrets(state.instructions ?? "");
       const responsesCount = runStats
         ? Math.max(runStats.responses, ledgerUsage?.responses ?? 0)
         : (ledgerUsage?.responses ?? (state.lastRun ? 1 : 0));
@@ -1920,19 +1838,16 @@ export async function buildAccountDetail(
         runStats?.lastAt ??
         ledgerUsage?.lastAt ??
         (state.lastRun ? state.lastRun.startedAt : entry.updatedAt);
+      const builtins = state.builtins ?? [];
       return {
-        agent: entry.id,
-        name: entry.key || entry.id,
-        type: "general",
+        ...fallback,
         model: state.model || entry.model,
         definition: state.definition ?? entry.definition,
-        builtins: state.builtins ?? [],
+        builtins,
         mcp_servers: (state.mcpServers ?? []).map((s) => hostOf(s.url)),
-        openapi: 0,
         app_tools: (state.tools ?? []).length,
-        code_mode: (state.builtins ?? []).includes("codemode"),
+        code_mode: builtins.includes("codemode"),
         schedules: schedCount,
-        channel: null,
         responses: responsesCount,
         end_users: endUsersCount,
         last_at: lastAtMs ? new Date(lastAtMs).toISOString() : null,
@@ -1940,25 +1855,7 @@ export async function buildAccountDetail(
         system_prompt_length: masked.length,
       };
     } catch {
-      return {
-        agent: entry.id,
-        name: entry.key || entry.id,
-        type: "general",
-        model: entry.model,
-        definition: entry.definition,
-        builtins: [],
-        mcp_servers: [],
-        openapi: 0,
-        app_tools: 0,
-        code_mode: false,
-        schedules: 0,
-        channel: null,
-        responses: ledgerUsage?.responses ?? 0,
-        end_users: ledgerUsage?.endUsers ?? 0,
-        last_at: new Date(ledgerUsage?.lastAt ?? entry.updatedAt).toISOString(),
-        system_prompt: "",
-        system_prompt_length: 0,
-      };
+      return { ...fallback, last_at: new Date(ledgerUsage?.lastAt ?? entry.updatedAt).toISOString() };
     }
   });
   agents.sort((a, b) => b.responses - a.responses || (b.last_at ? Date.parse(b.last_at) : 0) - (a.last_at ? Date.parse(a.last_at) : 0));
@@ -1967,9 +1864,7 @@ export async function buildAccountDetail(
   const netPurchased = Math.max(0, ledgerTotals.purchasedUsd - ledgerTotals.refundedUsd);
 
   return {
-    schema_version: 1,
-    range: win.range,
-    generated_at: new Date(now).toISOString(),
+    ...reportEnvelope(win.range, now),
     account: {
       tenant: tenantId,
       name,
@@ -2006,7 +1901,7 @@ export async function buildAccountDetail(
         .map(([model, s]) => ({ model, responses: s.responses, cost: s.cost }))
         .sort((a, b) => b.responses - a.responses),
     },
-    daily: dates.map((date) => ({ date, responses: dailyResponses.get(date) ?? 0 })),
+    daily: dates.map((date) => daily.get(date)!),
     agents,
     live_agents: snapshot.totalAgents,
     channels: snapshot.channels.map((c) => ({ type: c.kind, name: c.name })),
@@ -2040,7 +1935,7 @@ function buildSignals(
     throw new ApiError(422, "range_too_long", "range_too_long");
   }
   const dates = windowDates(startMs, dayCount);
-  const dailyMap = new Map(dates.map((date) => [date, { date, signups: 0, activations: 0 as number | null, payments: 0, amount_minor: 0 }]));
+  const dailyMap = dailyBuckets(dates, (date) => ({ date, signups: 0, activations: 0, payments: 0, amount_minor: 0 }));
   const payingTenants = new Set<string>();
 
   for (const t of tenants) {
@@ -2052,7 +1947,7 @@ function buildSignals(
     const active = [...tenantActiveDays(t)].sort();
     if (active[0]) {
       const aRow = dailyMap.get(active[0]);
-      if (aRow && aRow.activations !== null) aRow.activations++;
+      if (aRow) aRow.activations++;
     }
 
     for (const l of t.snapshot.ledger) {
@@ -2068,14 +1963,12 @@ function buildSignals(
     }
   }
 
-  const daily = dates.map((d) => dailyMap.get(d)!);
+  const daily = dates.map((date) => dailyMap.get(date)!);
   return {
-    schema_version: 1,
-    range: { start_date: startDate, end_date: endDate, time_zone: timeZone },
-    generated_at: new Date(now).toISOString(),
+    ...reportEnvelope({ start_date: startDate, end_date: endDate, time_zone: timeZone }, now),
     summary: {
       signups: daily.reduce((s, r) => s + r.signups, 0),
-      activations: daily.reduce((s, r) => s + (r.activations ?? 0), 0),
+      activations: daily.reduce((s, r) => s + r.activations, 0),
       payments: daily.reduce((s, r) => s + r.payments, 0),
       paying_accounts: payingTenants.size,
       amount_minor: daily.reduce((s, r) => s + r.amount_minor, 0),
@@ -2099,7 +1992,7 @@ export function buildActivityTrend(
   if (!Number.isFinite(endMs)) throw new ApiError(400, "invalid_date", "invalid_date");
   const startMs = endMs - (days - 1) * DAY_MS;
   const dates = windowDates(startMs, days);
-  const dailyMap = new Map(dates.map((date) => [date, { date, signups: 0, returning_active: 0 }]));
+  const dailyMap = dailyBuckets(dates, (date) => ({ date, signups: 0, returning_active: 0 }));
 
   for (const t of tenants) {
     if (!t.counted) continue;
@@ -2115,16 +2008,25 @@ export function buildActivityTrend(
   }
 
   return {
-    schema_version: 1,
-    range: { start_date: dates[0]!, end_date: dates.at(-1)!, time_zone: "UTC" },
-    generated_at: new Date(now).toISOString(),
-    daily: dates.map((d) => dailyMap.get(d)!),
+    ...reportEnvelope({ start_date: dates[0]!, end_date: dates.at(-1)!, time_zone: "UTC" as const }, now),
+    daily: dates.map((date) => dailyMap.get(date)!),
     incomplete_date: dates.includes(todayStr) ? todayStr : null,
   };
 }
 
+const isTenantId = Schema.is(Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_.:@-]{1,200}$/)));
+const isString = Schema.is(Schema.String);
+const isPositiveNumber = Schema.is(Schema.Finite.check(Schema.isGreaterThan(0)));
+const isNonNegativeNumber = Schema.is(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)));
+const isPositiveInt = Schema.is(Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)));
+const isNonNegativeInt = Schema.is(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)));
+
+function nonBlank(raw: unknown): string | undefined {
+  return isString(raw) ? raw.trim() || undefined : undefined;
+}
+
 function operatorTenantId(raw: unknown): string {
-  if (typeof raw !== "string" || !/^[A-Za-z0-9_.:@-]{1,200}$/.test(raw)) {
+  if (!isTenantId(raw)) {
     throw new ApiError(400, "invalid_request", "`tenantId` must be an account id");
   }
   return raw;
@@ -2225,6 +2127,39 @@ function opsRoute(
   return opsWebRoute(Effect.fnUntraced(body));
 }
 
+function opsViewer(request: HttpServerRequest.HttpServerRequest, fallback = "operator") {
+  return request.headers["x-ops-viewer"]?.trim() || fallback;
+}
+
+function opsJson(data: unknown, status = 200) {
+  return json(data, status, { "Cache-Control": "no-store" });
+}
+
+function readOpsBody(request: HttpServerRequest.HttpServerRequest) {
+  return legacy(() => readJson<Record<string, unknown>>(request).catch((): Record<string, unknown> => ({})));
+}
+
+const requireAccount = Effect.fnUntraced(function* (env: Env, tenantId: string) {
+  const tenant = getTenantStub(env, tenantId);
+  if (!(yield* legacy(() => tenant.getProfile()))) {
+    return yield* new NotFoundError({ code: "account_not_found", message: "Account not found" });
+  }
+  return tenant;
+});
+
+const collectReportWithGrants = Effect.fnUntraced(function* (
+  env: Env, lookbackDays: number, source?: string, windowDays?: number,
+) {
+  const [report, liveGrants, archive] = yield* Effect.all([
+    collectReportTenantsEffect(env, lookbackDays, windowDays, source),
+    legacy(() => listAllOAuthGrants(env).catch(() => [] as OAuthGrantRecord[])),
+    loadV1OpsHistoryEffect(env),
+  ], { concurrency: "unbounded" });
+  const liveRegistrations = report.tenants.filter((t) => !t.historicalOnly).map((t) => t.liveRegistration ?? t.reg);
+  const grants = mergeV1OAuthGrants(liveGrants, archive, liveRegistrations);
+  return { ...report, grants, archive, liveRegistrations };
+});
+
 const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
   .handleRaw("accountAgents", opsWebRoute(opsAccountAgents))
   .handleRaw("accountTranscript", opsWebRoute(opsAccountTranscript))
@@ -2239,51 +2174,51 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
       env, bearer, executionCtx, `${oauthResourceOriginFor(webRequest(request), env)}/ops/mcp`,
     ))) : null;
     if (!identity || !(yield* legacy(() => getTenantStub(env, identity.tenantId).getProfile()))) {
-      return json({ error: "invalid_token" }, 401, { "Cache-Control": "no-store" });
+      return opsJson({ error: "invalid_token" }, 401);
     }
-    return json({
+    return opsJson({
       tenantId: identity.tenantId,
       email: identity.email,
       login: identity.login,
       provider: identity.provider,
-    }, 200, { "Cache-Control": "no-store" });
+    });
   }))
 
   .handleRaw("me", opsRoute(function* (_env, request) {
-    const viewer = request.headers["x-ops-viewer"]?.trim() || "admin";
-    return json({ viewer }, 200, { "Cache-Control": "no-store" });
+    const viewer = opsViewer(request, "admin");
+    return opsJson({ viewer });
   }))
 
   .handleRaw("invites", opsRoute(function* (env) {
-    return json({ invites: yield* legacy(() => listSignupInvites(env)) }, 200, { "Cache-Control": "no-store" });
+    return opsJson({ invites: yield* legacy(() => listSignupInvites(env)) });
   }))
 
   .handleRaw("mintInvite", opsRoute(function* (env, request) {
-    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as { expiresInHours?: unknown; uses?: unknown; note?: unknown };
+    const body = yield* readOpsBody(request);
     const { expiresInHours, uses, note } = body;
-    if (expiresInHours !== undefined && (typeof expiresInHours !== "number" || !Number.isFinite(expiresInHours) || expiresInHours <= 0)) {
+    if (expiresInHours !== undefined && !isPositiveNumber(expiresInHours)) {
       return yield* new BadRequestError({ code: "invalid_request", message: "`expiresInHours` must be a positive number" });
     }
-    if (uses !== undefined && (typeof uses !== "number" || !Number.isSafeInteger(uses) || uses < 1)) {
+    if (uses !== undefined && !isPositiveInt(uses)) {
       return yield* new BadRequestError({ code: "invalid_request", message: "`uses` must be a positive integer" });
     }
-    if (note !== undefined && typeof note !== "string") {
+    if (note !== undefined && !isString(note)) {
       return yield* new BadRequestError({ code: "invalid_request", message: "`note` must be a string" });
     }
     const invite = yield* legacy(() => mintSignupInvite(env, {
       expiresInHours, uses, note,
-    }, request.headers["x-ops-viewer"]?.trim() || "operator"));
-    return json({ invite }, 201, { "Cache-Control": "no-store" });
+    }, opsViewer(request)));
+    return opsJson({ invite }, 201);
   }))
 
   .handleRaw("revokeInvite", opsRoute(function* (env, request) {
-    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as { id?: unknown };
-    const { id } = body;
-    if (typeof id !== "string" || !id.trim()) {
+    const body = yield* readOpsBody(request);
+    const id = nonBlank(body.id);
+    if (!id) {
       return yield* new BadRequestError({ code: "invalid_request", message: "`id` must identify an invite" });
     }
-    const result = yield* legacy(() => revokeSignupInvite(env, id.trim(), request.headers["x-ops-viewer"]?.trim() || "operator"));
-    return json({ ok: true, result }, 200, { "Cache-Control": "no-store" });
+    const result = yield* legacy(() => revokeSignupInvite(env, id, opsViewer(request)));
+    return opsJson({ ok: true, result });
   }))
 
   .handleRaw("unlockAutoTopUp", opsRoute(function* (env, request) {
@@ -2294,52 +2229,51 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
     if (!verifyAdminHeader(env, webRequest(request))) {
       return yield* new UnauthorizedError({ code: "unauthorized", message: "Invalid or missing X-Admin-Key" });
     }
-    const body = yield* legacy(() => readJson<Record<string, unknown>>(request).catch(() => ({} as Record<string, unknown>)));
+    const body = yield* readOpsBody(request);
     const tenant = getTenantStub(env, operatorTenantId(body?.tenantId));
-    const { reason, revision, attemptId } = body;
-    if (typeof reason !== "string" || !reason.trim()) {
+    const { revision, attemptId } = body;
+    const reason = nonBlank(body.reason);
+    if (!reason) {
       return yield* new BadRequestError({ code: "invalid_request", message: "Give a reason for unlocking auto top-up." });
     }
-    if (typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0) {
+    if (!isNonNegativeInt(revision)) {
       return yield* new BadRequestError({
         code: "invalid_request",
         message: "Give the auto top-up revision you read, so a replayed unlock can't clear a newer lock.",
       });
     }
     const state = yield* legacy(() => tenant.unlockAutoTopUp(
-      request.headers["x-ops-viewer"]?.trim() || "operator", reason.trim(),
-      typeof attemptId === "string" ? attemptId : undefined, revision,
+      opsViewer(request), reason,
+      isString(attemptId) ? attemptId : undefined, revision,
     ).catch((error) => autoTopUpRpcError(error, "unlockAutoTopUp")));
     return state === null ? yield* notFound() : json(state);
   }))
 
   .handleRaw("suspendAccount", opsRoute(function* (env, request) {
-    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as { tenantId?: unknown; tenant?: unknown; reason?: unknown };
+    const body = yield* readOpsBody(request);
     const tenantId = operatorTenantId(body.tenantId ?? body.tenant);
-    const { reason } = body;
-    if (typeof reason !== "string" || !reason.trim()) {
+    const reason = nonBlank(body.reason);
+    if (!reason) {
       return yield* new BadRequestError({ code: "invalid_request", message: "Give a reason for suspending the account" });
     }
-    const tenant = getTenantStub(env, tenantId);
-    if (!(yield* legacy(() => tenant.getProfile()))) return yield* new NotFoundError({ code: "account_not_found", message: "Account not found" });
+    const tenant = yield* requireAccount(env, tenantId);
     const { vmsStopping = [], vmLookupFailures = 0, workflow = null, ...abuse } = yield* legacy(() =>
-      tenant.suspendAbuse(reason.trim(), request.headers["x-ops-viewer"]?.trim() || "operator"));
+      tenant.suspendAbuse(reason, opsViewer(request)));
     // The VMs stop in a Workflow: `workflow` names it (instanceId, status), and account/abuse-workflow reports its progress.
-    return json({ ok: true, tenantId, abuse, vmsStopping, vmLookupFailures, workflow }, 200, { "Cache-Control": "no-store" });
+    return opsJson({ ok: true, tenantId, abuse, vmsStopping, vmLookupFailures, workflow });
   }))
 
   .handleRaw("unsuspendAccount", opsRoute(function* (env, request) {
-    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as { tenantId?: unknown; reason?: unknown };
+    const body = yield* readOpsBody(request);
     const tenantId = operatorTenantId(body.tenantId);
-    const { reason } = body;
-    if (typeof reason !== "string" || !reason.trim()) {
+    const reason = nonBlank(body.reason);
+    if (!reason) {
       return yield* new BadRequestError({ code: "invalid_request", message: "Give a reason for restoring access" });
     }
-    const tenant = getTenantStub(env, tenantId);
-    if (!(yield* legacy(() => tenant.getProfile()))) return yield* new NotFoundError({ code: "account_not_found", message: "Account not found" });
+    const tenant = yield* requireAccount(env, tenantId);
     const { vmRecovery = [], workflow = null, ...abuse } = yield* legacy(() =>
-      tenant.unsuspendAbuse(reason.trim(), request.headers["x-ops-viewer"]?.trim() || "operator"));
-    return json({ ok: true, tenantId, abuse, vmRecovery, workflow }, 200, { "Cache-Control": "no-store" });
+      tenant.unsuspendAbuse(reason, opsViewer(request)));
+    return opsJson({ ok: true, tenantId, abuse, vmRecovery, workflow });
   }))
 
   /** One abuse Workflow (a suspension's VM stop or an operator recovery): its record, per-VM outcomes and engine state. */
@@ -2357,120 +2291,118 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
     const status = record.finishedAt !== null ? (record.outcomes?.every((vm) => vm.ok) ? "completed" : "completed_with_failures")
       : !isDurableTaskEngine(record.engine) ? "not_configured"
       : instance?.state === "errored" || instance?.state === "terminated" ? "failed" : "running";
-    return json({ ok: true, tenantId, status, record, instance }, 200, { "Cache-Control": "no-store" });
+    return opsJson({ ok: true, tenantId, status, record, instance });
   }))
 
   .handleRaw("raiseAbuseQuota", opsRoute(function* (env, request) {
-    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as Record<string, unknown>;
+    const body = yield* readOpsBody(request);
     const tenantId = operatorTenantId(body.tenantId);
     const values: { vmMinutesPerDay?: number; r2Bytes?: number; runsPerDay?: number } = {};
     for (const key of ["vmMinutesPerDay", "r2Bytes", "runsPerDay"] as const) {
       const value = body[key];
       if (value === undefined) continue;
-      if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+      if (!isPositiveInt(value)) {
         return yield* new BadRequestError({ code: "invalid_request", message: `\`${key}\` must be a positive integer` });
       }
       values[key] = value;
     }
     if (Object.keys(values).length === 0) return yield* new BadRequestError({ code: "invalid_request", message: "Provide at least one quota to raise" });
-    const tenant = getTenantStub(env, tenantId);
-    if (!(yield* legacy(() => tenant.getProfile()))) return yield* new NotFoundError({ code: "account_not_found", message: "Account not found" });
-    const abuse = yield* legacy(() => tenant.raiseAbuseQuota(values, request.headers["x-ops-viewer"]?.trim() || "operator"));
-    return json({ ok: true, tenantId, abuse }, 200, { "Cache-Control": "no-store" });
+    const tenant = yield* requireAccount(env, tenantId);
+    const abuse = yield* legacy(() => tenant.raiseAbuseQuota(values, opsViewer(request)));
+    return opsJson({ ok: true, tenantId, abuse });
   }))
 
   // Charges whose amount is read from the provider afterwards (OpenRouter's generation record). An unresolved one
   // pauses its model for the tenant (model_cost_unresolved) until it settles here or by itself.
   .handleRaw("pendingCosts", opsRoute(function* (env, request) {
     const tenantId = operatorTenantId(query(request, "tenantId"));
-    const tenant = getTenantStub(env, tenantId);
-    if (!(yield* legacy(() => tenant.getProfile()))) return yield* new NotFoundError({ code: "account_not_found", message: "Account not found" });
-    return json({ tenantId, pendingCosts: yield* legacy(() => tenant.listPendingCosts()) }, 200, { "Cache-Control": "no-store" });
+    const tenant = yield* requireAccount(env, tenantId);
+    return opsJson({ tenantId, pendingCosts: yield* legacy(() => tenant.listPendingCosts()) });
   }))
 
   .handleRaw("resolvePendingCost", opsRoute(function* (env, request) {
-    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as { tenantId?: unknown; refId?: unknown; action?: unknown; costUsd?: unknown; reason?: unknown };
+    const body = yield* readOpsBody(request);
     const tenantId = operatorTenantId(body.tenantId);
-    const { refId, action, reason, costUsd } = body;
-    if (typeof refId !== "string" || !refId.trim()) return yield* new BadRequestError({ code: "invalid_request", message: "`refId` must name a pending charge" });
+    const { action, costUsd } = body;
+    const refId = nonBlank(body.refId);
+    const reason = nonBlank(body.reason);
+    if (!refId) return yield* new BadRequestError({ code: "invalid_request", message: "`refId` must name a pending charge" });
     if (action !== "settle" && action !== "clear") return yield* new BadRequestError({ code: "invalid_request", message: "`action` must be settle or clear" });
-    if (typeof reason !== "string" || !reason.trim()) return yield* new BadRequestError({ code: "invalid_request", message: "Give a reason" });
-    if (action === "settle" && (typeof costUsd !== "number" || !Number.isFinite(costUsd) || costUsd < 0)) {
+    if (!reason) return yield* new BadRequestError({ code: "invalid_request", message: "Give a reason" });
+    if (action === "settle" && !isNonNegativeNumber(costUsd)) {
       return yield* new BadRequestError({ code: "invalid_request", message: "`costUsd` must be a non-negative number to settle" });
     }
-    const tenant = getTenantStub(env, tenantId);
-    if (!(yield* legacy(() => tenant.getProfile()))) return yield* new NotFoundError({ code: "account_not_found", message: "Account not found" });
+    const tenant = yield* requireAccount(env, tenantId);
     const result = yield* legacy(() => tenant.operatorResolvePendingCost({
-      refId: refId.trim(),
+      refId,
       action,
-      ...(typeof costUsd === "number" ? { costUsd } : {}),
-      reason: reason.trim(),
-      operator: request.headers["x-ops-viewer"]?.trim() || "operator",
+      ...(Schema.is(Schema.Number)(costUsd) ? { costUsd } : {}),
+      reason,
+      operator: opsViewer(request),
     }));
-    return json({ ok: true, tenantId, result }, 200, { "Cache-Control": "no-store" });
+    return opsJson({ ok: true, tenantId, result });
   }))
 
   .handleRaw("resetAbuseUsage", opsRoute(function* (env, request) {
-    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as { tenantId?: unknown; reason?: unknown };
+    const body = yield* readOpsBody(request);
     const tenantId = operatorTenantId(body.tenantId);
-    const { reason } = body;
-    if (typeof reason !== "string" || !reason.trim()) return yield* new BadRequestError({ code: "invalid_request", message: "Give a reason for resetting usage" });
-    const tenant = getTenantStub(env, tenantId);
-    if (!(yield* legacy(() => tenant.getProfile()))) return yield* new NotFoundError({ code: "account_not_found", message: "Account not found" });
-    const abuse = yield* legacy(() => tenant.resetAbuseUsage(reason.trim(), request.headers["x-ops-viewer"]?.trim() || "operator"));
-    return json({ ok: true, tenantId, abuse }, 200, { "Cache-Control": "no-store" });
+    const reason = nonBlank(body.reason);
+    if (!reason) return yield* new BadRequestError({ code: "invalid_request", message: "Give a reason for resetting usage" });
+    const tenant = yield* requireAccount(env, tenantId);
+    const abuse = yield* legacy(() => tenant.resetAbuseUsage(reason, opsViewer(request)));
+    return opsJson({ ok: true, tenantId, abuse });
   }))
 
   .handleRaw("forceRetireVm", opsRoute(function* (env, request) {
-    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as { tenantId?: unknown; vmId?: unknown; reason?: unknown; confirm?: unknown };
+    const body = yield* readOpsBody(request);
     const tenantId = operatorTenantId(body.tenantId);
-    const { vmId, reason } = body;
-    if (typeof vmId !== "string" || !vmId.trim() || typeof reason !== "string" || !reason.trim() || body.confirm !== true) {
+    const vmId = nonBlank(body.vmId);
+    const reason = nonBlank(body.reason);
+    if (!vmId || !reason || body.confirm !== true) {
       return yield* new BadRequestError({ code: "invalid_request", message: "Provide vmId, a reason and confirm:true; force retirement may discard uncheckpointed VM data" });
     }
-    const tenant = getTenantStub(env, tenantId);
-    if (!(yield* legacy(() => tenant.getProfile()))) return yield* new NotFoundError({ code: "account_not_found", message: "Account not found" });
-    const result = yield* legacy(() => tenant.forceRetireAbuseVm(vmId.trim(), reason.trim(), request.headers["x-ops-viewer"]?.trim() || "operator"));
-    return json({ ok: true, tenantId, result }, 200, { "Cache-Control": "no-store" });
+    const tenant = yield* requireAccount(env, tenantId);
+    const result = yield* legacy(() => tenant.forceRetireAbuseVm(vmId, reason, opsViewer(request)));
+    return opsJson({ ok: true, tenantId, result });
   }))
 
   .handleRaw("legacyGithubInventory", opsRoute(function* (env) {
     const result = yield* legacy(() => getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).consoleIdentityInventory());
-    return json(result, 200, { "Cache-Control": "no-store" });
+    return opsJson(result);
   }))
 
   .handleRaw("storageInventory", opsRoute(function* (env, request) {
-    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as { tenantId?: unknown };
+    const body = yield* readOpsBody(request);
     const tenantId = operatorTenantId(body.tenantId);
-    const tenant = getTenantStub(env, tenantId);
-    if (!(yield* legacy(() => tenant.getProfile()))) return yield* new NotFoundError({ code: "account_not_found", message: "Account not found" });
+    const tenant = yield* requireAccount(env, tenantId);
     const result = yield* legacy(() => tenant.inventoryAbuseStorage());
     console.info(JSON.stringify({
       event: "tenant_abuse_storage_inventory", tenantId,
-      operator: request.headers["x-ops-viewer"]?.trim() || "operator",
+      operator: opsViewer(request),
       done: result.done, phase: result.phase, objects: result.objects, bytes: result.bytes,
     }));
-    return json(result, 200, { "Cache-Control": "no-store" });
+    return opsJson(result);
   }))
 
   // The ops rollup (ops-rollup.ts): start a slot now, run one again, or read a slot's state.
   .handleRaw("startRollup", opsRoute(function* (env, request) {
-    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as { slot?: unknown; rerun?: unknown };
-    if (body.slot !== undefined && typeof body.slot !== "string") {
-      return json({ error: "invalid_request", message: "`slot` must be a string" }, 400, { "Cache-Control": "no-store" });
+    const body = yield* readOpsBody(request);
+    const { slot } = body;
+    if (slot !== undefined && !isString(slot)) {
+      return opsJson({ error: "invalid_request", message: "`slot` must be a string" }, 400);
     }
     if (body.rerun === true) {
-      if (typeof body.slot !== "string") {
-        return json({ error: "invalid_request", message: "`rerun` needs the `slot` to run again" }, 400, { "Cache-Control": "no-store" });
+      if (slot === undefined) {
+        return opsJson({ error: "invalid_request", message: "`rerun` needs the `slot` to run again" }, 400);
       }
-      const row = yield* readRollupSlotEffect(env, body.slot);
-      if (!row) return json({ error: "slot_not_found" }, 404, { "Cache-Control": "no-store" });
+      const row = yield* readRollupSlotEffect(env, slot);
+      if (!row) return opsJson({ error: "slot_not_found" }, 404);
       // The same slot and clock under a new instance id: every write is an upsert, so the rows end the same.
       const started = yield* startOpsRollupEffect(env, { slot: row.slot, asOf: row.as_of, instanceSuffix: `rerun-${Date.now()}` });
-      return json({ ok: true, ...started }, 202, { "Cache-Control": "no-store" });
+      return opsJson({ ok: true, ...started }, 202);
     }
-    const started = yield* startOpsRollupEffect(env, { slot: body.slot as string | undefined });
-    return json({ ok: true, ...started }, 202, { "Cache-Control": "no-store" });
+    const started = yield* startOpsRollupEffect(env, { slot });
+    return opsJson({ ok: true, ...started }, 202);
   }))
 
   .handleRaw("rollupStatus", opsRoute(function* (env, request) {
@@ -2479,15 +2411,13 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
     const slot = slotName ? (yield* readRollupSlotEffect(env, slotName)) : (yield* readLatestRollupSlotEffect(env));
     const id = instance ?? (slot ? (yield* legacy(() => durableTaskId("ops-rollup", slot.slot))) : null);
     const workflow = id ? (yield* legacy(() => durableTask<OpsRollupParams>(env, "ops_rollup").status(id))) : null;
-    return json({ slot, workflow }, 200, { "Cache-Control": "no-store" });
+    return opsJson({ slot, workflow });
   }))
 
   .handleRaw("tenants", opsRoute(function* (env, request) {
     let snapshot: AdminSnapshotInfo | undefined;
     let registered: OpsRegisteredTenant[];
-    const source = query(request, "source");
-    if (source !== undefined && source !== "live" && source !== "d1") return yield* new BadRequestError({ code: "invalid_request", message: "`source` must be live or d1" });
-    if ((source ?? opsReportSource(env)) === "d1") {
+    if ((yield* reportSource(env, query(request, "source"))) === "d1") {
       ({ tenants: registered, snapshot } = yield* loadRollupRegistryEffect(env));
     } else {
       registered = yield* legacy(() => getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants());
@@ -2516,40 +2446,23 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
         updatedAt: profile?.createdAt ?? 0,
       });
     }
-    snapshot ??= {
-      source: "live", as_of: new Date().toISOString(), slot: null, age_seconds: 0,
-      tenants: tenants.length, stale_tenants: 0, failed_tenants: 0,
-    };
-    return json({ tenants, snapshot }, 200, reportHeaders(snapshot));
+    return reportResponse({ tenants }, snapshot ?? liveSnapshot(Date.now(), tenants.length));
   }))
 
   .handleRaw("registerTenant", opsRoute(function* (env, request) {
-    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as {
-      tenantId?: unknown;
-      name?: unknown;
-      kind?: unknown;
-      signIn?: unknown;
-      email?: unknown;
-      login?: unknown;
-      tenants?: Array<{
-        tenantId?: unknown;
-        name?: unknown;
-        kind?: unknown;
-        signIn?: unknown;
-        email?: unknown;
-        login?: unknown;
-      }>;
-    };
+    const body = yield* readOpsBody(request);
 
-    const items = Array.isArray(body.tenants) ? body.tenants : [body];
+    const batch = body.tenants;
+    const isBatch = Array.isArray(batch);
+    const items = isBatch ? batch as Record<string, unknown>[] : [body];
     if (items.length === 0) {
       return yield* new BadRequestError({ code: "invalid_request", message: "Provide `tenantId` or a non-empty `tenants` array" });
     }
 
     const registered: OpsRegisteredTenant[] = [];
     for (const item of items) {
-      const tenantId = typeof item.tenantId === "string" ? item.tenantId.trim() : "";
-      if (!tenantId || !/^[A-Za-z0-9_.:@-]{1,200}$/.test(tenantId)) {
+      const tenantId = nonBlank(item.tenantId);
+      if (!isTenantId(tenantId)) {
         return yield* new BadRequestError({ code: "invalid_request", message: "Each entry requires a valid `tenantId`" });
       }
       const profile = yield* legacy(() => getTenantStub(env, tenantId).getProfile().catch(() => null));
@@ -2565,113 +2478,90 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
           : null;
       const saved = yield* legacy(() => getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).registerOpsTenant({
         tenantId,
-        name: typeof item.name === "string" && item.name.trim() ? item.name.trim() : (profile?.name ?? null),
+        name: nonBlank(item.name) ?? profile?.name ?? null,
         kind,
         signIn,
-        email: typeof item.email === "string" && item.email.trim() ? item.email.trim().toLowerCase() : null,
-        login: typeof item.login === "string" && item.login.trim() ? item.login.trim() : null,
+        email: nonBlank(item.email)?.toLowerCase() ?? null,
+        login: nonBlank(item.login) ?? null,
         createdAt: profile?.createdAt,
       }));
-      if(profile && (kind==="operator" || kind==="operator_made")) {
-        yield* legacy(() => getTenantStub(env,tenantId).markAbuseOperator(kind,request.headers["x-ops-viewer"]?.trim()||"operator"));
+      if (profile && (kind === "operator" || kind === "operator_made")) {
+        yield* legacy(() => getTenantStub(env, tenantId).markAbuseOperator(kind, opsViewer(request)));
       }
       // Registering a tenant as one of our own products is the explicit switch to internal billing.
       if (profile && kind === "operator" && profile.billingMode !== "internal") {
         yield* legacy(() => getTenantStub(env, tenantId).updateTenantLimits({
-          billingMode: "internal", audit: { actor: request.headers["x-ops-viewer"]?.trim() || "operator", reason: "registered as kind operator" },
+          billingMode: "internal", audit: { actor: opsViewer(request), reason: "registered as kind operator" },
         }));
       }
       registered.push(saved);
     }
 
-    return json(
-      Array.isArray(body.tenants) ? { ok: true, registered } : { ok: true, tenant: registered[0] },
-      200,
-      { "Cache-Control": "no-store" },
-    );
+    return opsJson(isBatch ? { ok: true, registered } : { ok: true, tenant: registered[0] });
   }))
 
   .handleRaw("growth", opsRoute(function* (env, request) {
     const days = parseDaysOrThrow(query(request, "days"));
     const { tenants, snapshot, now } = yield* collectReportTenantsEffect(env, Math.max(Number(days) * 2, ADMIN_COHORT_WEEKS * 7 + 14), undefined, query(request, "source"));
-    return json(reportJson(buildGrowth(tenants, days, now), snapshot), 200, reportHeaders(snapshot));
+    return reportResponse(buildGrowth(tenants, days, now), snapshot);
   }))
 
   .handleRaw("acquisition", opsRoute(function* (env, request) {
     const days = parseDaysOrThrow(query(request, "days"));
-    const [{ tenants, snapshot, now }, liveGrants, r2Sources, archive] = yield* Effect.all([
-      collectReportTenantsEffect(env, Math.max(Number(days), 90), undefined, query(request, "source")),
-      legacy(() => listAllOAuthGrants(env).catch(() => [] as OAuthGrantRecord[])),
+    const [{ tenants, snapshot, now, grants, archive, liveRegistrations }, r2Sources] = yield* Effect.all([
+      collectReportWithGrants(env, Math.max(Number(days), 90), query(request, "source")),
       legacy(() => loadAllSignupSources(env)),
-      loadV1OpsHistoryEffect(env),
     ], { concurrency: "unbounded" });
-    const liveRegs = tenants.filter((t) => !t.historicalOnly).map((t) => t.liveRegistration ?? t.reg);
-    const sources = mergeV1SignupSources(r2Sources, archive, liveRegs);
-    const grants = mergeV1OAuthGrants(liveGrants, archive, liveRegs);
-    return json(reportJson(buildAcquisition(tenants, grants, days, sources, now), snapshot), 200, reportHeaders(snapshot));
+    const sources = mergeV1SignupSources(r2Sources, archive, liveRegistrations);
+    return reportResponse(buildAcquisition(tenants, grants, days, sources, now), snapshot);
   }))
 
   .handleRaw("usage", opsRoute(function* (env, request) {
     const days = parseDaysOrThrow(query(request, "days"));
-    const [{ tenants, snapshot, now }, liveGrants, archive] = yield* Effect.all([
-      collectReportTenantsEffect(env, Number(days) * 2 + 2, parseAdminWindow(days).days, query(request, "source")),
-      legacy(() => listAllOAuthGrants(env).catch(() => [] as OAuthGrantRecord[])),
-      loadV1OpsHistoryEffect(env),
-    ], { concurrency: "unbounded" });
-    const liveRegs = tenants.filter((t) => !t.historicalOnly).map((t) => t.liveRegistration ?? t.reg);
-    const grants = mergeV1OAuthGrants(liveGrants, archive, liveRegs);
-    return json(reportJson(buildUsage(tenants, grants, days, now), snapshot), 200, reportHeaders(snapshot));
+    const { tenants, snapshot, now, grants } = yield* collectReportWithGrants(
+      env, Number(days) * 2 + 2, query(request, "source"), parseAdminWindow(days).days,
+    );
+    return reportResponse(buildUsage(tenants, grants, days, now), snapshot);
   }))
 
   .handleRaw("revenue", opsRoute(function* (env, request) {
     const days = parseDaysOrThrow(query(request, "days"));
     const { tenants, snapshot, now } = yield* collectReportTenantsEffect(env, Math.max(Number(days) * 2, 370), undefined, query(request, "source"));
-    return json(reportJson(buildRevenue(tenants, days, now), snapshot), 200, reportHeaders(snapshot));
+    return reportResponse(buildRevenue(tenants, days, now), snapshot);
   }))
 
   .handleRaw("health", opsRoute(function* (env, request) {
     const days = parseDaysOrThrow(query(request, "days"));
     const { tenants, registeredCount, failedCount, snapshot, now } = yield* collectReportTenantsEffect(env, Math.max(Number(days) * 2, 70), undefined, query(request, "source"));
     const report = yield* legacy(() => buildHealth(env, tenants, registeredCount, failedCount, days, now));
-    return json(reportJson(report, snapshot), 200, reportHeaders(snapshot));
+    return reportResponse(report, snapshot);
   }))
 
   .handleRaw("mcp", opsRoute(function* (env, request) {
     const days = parseDaysOrThrow(query(request, "days"));
-    const [{ tenants, snapshot, now }, liveGrants, archive] = yield* Effect.all([
-      collectReportTenantsEffect(env, Math.max(Number(days), 90), undefined, query(request, "source")),
-      legacy(() => listAllOAuthGrants(env).catch(() => [] as OAuthGrantRecord[])),
-      loadV1OpsHistoryEffect(env),
-    ], { concurrency: "unbounded" });
-    const liveRegs = tenants.filter((t) => !t.historicalOnly).map((t) => t.liveRegistration ?? t.reg);
-    const grants = mergeV1OAuthGrants(liveGrants, archive, liveRegs);
-    return json(reportJson(buildMcp(tenants, grants, days, now), snapshot), 200, reportHeaders(snapshot));
+    const { tenants, snapshot, now, grants } = yield* collectReportWithGrants(
+      env, Math.max(Number(days), 90), query(request, "source"),
+    );
+    return reportResponse(buildMcp(tenants, grants, days, now), snapshot);
   }))
 
   .handleRaw("account", opsRoute(function* (env, request) {
     const days = parseDaysOrThrow(query(request, "days"));
     const tenant = query(request, "tenant") ?? "";
-    if (!/^[A-Za-z0-9_.:@-]{1,200}$/.test(tenant)) {
-      return json({ error: "tenant must be an account id" }, 400, { "Cache-Control": "no-store" });
+    if (!isTenantId(tenant)) {
+      return opsJson({ error: "tenant must be an account id" }, 400);
     }
     const detail = yield* legacy(() => buildAccountDetail(env, tenant, days));
     if (!detail) {
-      return json({ error: "account_not_found" }, 404, { "Cache-Control": "no-store" });
+      return opsJson({ error: "account_not_found" }, 404);
     }
-    return json(detail, 200, { "Cache-Control": "no-store" });
+    return opsJson(detail);
   }))
 
   .handleRaw("addAccountCredits", opsRoute(function* (env, request) {
-    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as {
-      tenantId?: unknown;
-      amountUsd?: unknown;
-      note?: unknown;
-      refId?: unknown;
-      kind?: unknown;
-      creditType?: unknown;
-    };
-    const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
-    if (!tenantId || !/^[A-Za-z0-9_.:@-]{1,200}$/.test(tenantId)) {
+    const body = yield* readOpsBody(request);
+    const tenantId = nonBlank(body.tenantId);
+    if (!isTenantId(tenantId)) {
       return yield* new BadRequestError({ code: "invalid_request", message: "`tenantId` is required" });
     }
     const amountUsd = Number(body.amountUsd);
@@ -2680,34 +2570,19 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
     }
     const creditType = body.creditType === "infra" ? "infra" : "platform";
     const kind = body.kind === "grant" ? "grant" : "topup";
-    const viewer = request.headers["x-ops-viewer"]?.trim() || "operator";
-    const refId =
-      typeof body.refId === "string" && body.refId.trim()
-        ? body.refId.trim()
-        : `ops:${Date.now()}:${crypto.randomUUID().slice(0, 8)}`;
+    const viewer = opsViewer(request);
+    const refId = nonBlank(body.refId) ?? `ops:${Date.now()}:${crypto.randomUUID().slice(0, 8)}`;
     if (refId.startsWith("stripe:")) {
       return yield* new BadRequestError({ code: "invalid_credit_ref", message: "Stripe references are reserved for verified payments" });
     }
-    const note =
-      typeof body.note === "string" && body.note.trim()
-        ? `${body.note.trim()} (by ${viewer})`
-        : `Operator adjustment by ${viewer}`;
-
-    const audit = { actor: viewer, reason: typeof body.note === "string" && body.note.trim() ? body.note.trim() : null };
+    const reason = nonBlank(body.note);
+    const note = reason ? `${reason} (by ${viewer})` : `Operator adjustment by ${viewer}`;
+    const audit = { actor: viewer, reason: reason ?? null };
     if (creditType === "infra") {
       const rec = yield* legacy(() => getTenantStub(env, tenantId).grantInfraCredit({ amountUsd, refId, note, audit }));
-      return json(
-        {
-          ok: true,
-          tenantId,
-          creditType: "infra",
-          infraCreditUsd: rec.remainingUsd,
-          grantedUsd: rec.grantedUsd,
-          refId,
-        },
-        200,
-        { "Cache-Control": "no-store" },
-      );
+      return opsJson({
+        ok: true, tenantId, creditType: "infra", infraCreditUsd: rec.remainingUsd, grantedUsd: rec.grantedUsd, refId,
+      });
     }
 
     const out = yield* legacy(() => getTenantStub(env, tenantId).addCredits({
@@ -2717,7 +2592,7 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
       kind,
       audit,
     }));
-    return json({ ok: true, tenantId, balanceUsd: out.balanceUsd, refId }, 200, { "Cache-Control": "no-store" });
+    return opsJson({ ok: true, tenantId, balanceUsd: out.balanceUsd, refId });
   }))
 
   /**
@@ -2728,22 +2603,9 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
    * `reason`. `dryRun: true` answers the effects only (`effect` for funding, `browserEffect` for the browser cap).
    */
   .handleRaw("updateAccount", opsRoute(function* (env, request) {
-    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as {
-      tenantId?: unknown;
-      tier?: unknown;
-      monthlyCapUsd?: unknown;
-      hardMonthlyCap?: unknown;
-      billingMode?: unknown;
-      concurrencyLimit?: unknown;
-      rateLimitRpm?: unknown;
-      browserSessionLimit?: unknown;
-      name?: unknown;
-      confirm?: unknown;
-      dryRun?: unknown;
-      reason?: unknown;
-    };
-    const tenantId = typeof body.tenantId === "string" ? body.tenantId.trim() : "";
-    if (!tenantId || !/^[A-Za-z0-9_.:@-]{1,200}$/.test(tenantId)) {
+    const body = yield* readOpsBody(request);
+    const tenantId = nonBlank(body.tenantId);
+    if (!isTenantId(tenantId)) {
       return yield* new BadRequestError({ code: "invalid_request", message: "`tenantId` is required" });
     }
     const monthlyCapUsd = body.monthlyCapUsd !== undefined ? Number(body.monthlyCapUsd) : undefined;
@@ -2762,13 +2624,14 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
     if (browserSessionLimit !== undefined && browserSessionLimit !== null && (!Number.isInteger(browserSessionLimit) || browserSessionLimit < 0 || browserSessionLimit > 1000)) {
       return yield* new BadRequestError({ code: "invalid_request", message: "`browserSessionLimit` must be an integer from 0 to 1000, or null for the default" });
     }
-    if (body.hardMonthlyCap !== undefined && typeof body.hardMonthlyCap !== "boolean") {
+    const { hardMonthlyCap, billingMode } = body;
+    if (hardMonthlyCap !== undefined && !Schema.is(Schema.Boolean)(hardMonthlyCap)) {
       return yield* new BadRequestError({ code: "invalid_request", message: "`hardMonthlyCap` must be a boolean" });
     }
-    if (body.billingMode !== undefined && body.billingMode !== "prepaid" && body.billingMode !== "internal") {
+    if (billingMode !== undefined && billingMode !== "prepaid" && billingMode !== "internal") {
       return yield* new BadRequestError({ code: "invalid_request", message: "`billingMode` must be prepaid or internal" });
     }
-    const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.trim().slice(0, 500) : null;
+    const reason = nonBlank(body.reason)?.slice(0, 500) ?? null;
     const confirm = body.confirm === true;
     if (confirm && !reason) {
       return yield* new BadRequestError({ code: "invalid_request", message: "`reason` is required with `confirm`" });
@@ -2776,8 +2639,6 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
     const tenant = getTenantStub(env, tenantId);
     const profile = yield* legacy(() => tenant.getProfile());
     if (!profile) return yield* new NotFoundError({ code: "account_not_found", message: "Account not found" });
-    const billingMode = body.billingMode as "prepaid" | "internal" | undefined;
-    const hardMonthlyCap = body.hardMonthlyCap as boolean | undefined;
     const fundingChange = monthlyCapUsd !== undefined || hardMonthlyCap !== undefined || billingMode !== undefined;
     let effect: ReturnType<typeof capChangeEffect> | null = null;
     let headroom: FundingHeadroom | null = null;
@@ -2792,26 +2653,26 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
       ? browserLimitEffect(yield* legacy(() => tenant.openBrowserSessions()), browserSessionLimit)
       : null;
     if (body.dryRun === true) {
-      return json({ ok: true, dryRun: true, effect, browserEffect, ...(headroom ? { headroom } : {}) }, 200, { "Cache-Control": "no-store" });
+      return opsJson({ ok: true, dryRun: true, effect, browserEffect, ...(headroom ? { headroom } : {}) });
     }
     const needsConfirmation = effect?.requiresConfirmation === true || browserEffect?.requiresConfirmation === true;
     if (needsConfirmation && !confirm) {
       const message = [effect, browserEffect].filter((e) => e?.requiresConfirmation).map((e) => e!.message).join(" ");
-      return json({ error: { code: "confirmation_required", message }, effect, browserEffect, ...(headroom ? { headroom } : {}) }, 409, { "Cache-Control": "no-store" });
+      return opsJson({ error: { code: "confirmation_required", message }, effect, browserEffect, ...(headroom ? { headroom } : {}) }, 409);
     }
 
     const updated = yield* legacy(() => tenant.updateTenantLimits({
-      tier: typeof body.tier === "string" ? body.tier : undefined,
+      tier: isString(body.tier) ? body.tier : undefined,
       monthlyCapUsd,
       concurrencyLimit,
       rateLimitRpm,
       browserSessionLimit,
-      name: typeof body.name === "string" ? body.name : undefined,
+      name: isString(body.name) ? body.name : undefined,
       billingMode,
       hardMonthlyCap,
-      audit: { actor: request.headers["x-ops-viewer"]?.trim() || "operator", reason: confirm && needsConfirmation ? `confirmed: ${reason}` : reason },
+      audit: { actor: opsViewer(request), reason: confirm && needsConfirmation ? `confirmed: ${reason}` : reason },
     }));
-    return json({ ok: true, profile: updated, ...(effect ? { effect } : {}), ...(browserEffect ? { browserEffect } : {}) }, 200, { "Cache-Control": "no-store" });
+    return opsJson({ ok: true, profile: updated, ...(effect ? { effect } : {}), ...(browserEffect ? { browserEffect } : {}) });
   }))
 
   /**
@@ -2819,8 +2680,8 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
    * kind is an explicit record, so this infers nothing. `apply: true` writes; without it the answer is the plan.
    */
   .handleRaw("backfillInternalBilling", opsRoute(function* (env, request) {
-    const body = (yield* legacy(() => readJson(request).catch(() => ({})))) as { apply?: unknown };
-    const actor = request.headers["x-ops-viewer"]?.trim() || "operator";
+    const body = yield* readOpsBody(request);
+    const actor = opsViewer(request);
     const registered = yield* legacy(() => getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants());
     const ids = new Set(registered.filter((t) => t.kind === "operator").map((t) => t.tenantId));
     for (const id of [env.BUILDER_CUTOVER_CREDIT_TENANT_ID?.trim() ?? "", ...(env.APP_RUNTIME_CREDIT_TENANT_IDS ?? "").split(",").map((v) => v.trim())]) {
@@ -2836,7 +2697,7 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
       }
       plan.push({ tenantId: id, from, changed: from !== "internal" && body.apply === true });
     }
-    return json({ ok: true, applied: body.apply === true, tenants: plan }, 200, { "Cache-Control": "no-store" });
+    return opsJson({ ok: true, applied: body.apply === true, tenants: plan });
   }))
 
   .handleRaw("productSignals", opsRoute(function* (env, request) {
@@ -2845,18 +2706,18 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
     const today = dateInTimeZone(now, timeZone);
     const start = query(request, "start_date") ?? today;
     const end = query(request, "end_date") ?? today;
-    return json(reportJson(buildSignals(tenants, start, end, timeZone, now), snapshot), 200, reportHeaders(snapshot));
+    return reportResponse(buildSignals(tenants, start, end, timeZone, now), snapshot);
   }))
 
   .handleRaw("activityTrend", opsRoute(function* (env, request) {
     const days = Number(query(request, "days") ?? ADMIN_TREND_DAYS);
     const endDate = query(request, "end_date") ?? undefined;
     const { tenants, snapshot, now } = yield* collectReportTenantsEffect(env, ADMIN_TREND_MAX_DAYS + 7, undefined, query(request, "source"));
-    return json(reportJson(buildActivityTrend(tenants, days, endDate, now), snapshot), 200, reportHeaders(snapshot));
+    return reportResponse(buildActivityTrend(tenants, days, endDate, now), snapshot);
   }))
 
   .handleRaw("report", opsRoute(function* () {
-    return json({ error: "report_not_configured" }, 503, { "Cache-Control": "no-store" });
+    return opsJson({ error: "report_not_configured" }, 503);
   })));
 
 const requestRuntime = HttpRouter.middleware((next) => Effect.gen(function* () {

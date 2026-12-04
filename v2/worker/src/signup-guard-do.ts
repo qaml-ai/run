@@ -7,6 +7,8 @@ import { ConflictError, toApiError } from "./effect/errors.ts";
 import type { SignupInvite } from "./signup-guard.ts";
 import type { Env } from "./types.ts";
 
+const pruneAttemptsSql = "DELETE FROM auth_attempts WHERE expires_at <= ?";
+
 const createTables = Effect.fn("SignupGuard.createTables")(function*() {
   const db = yield* DoSqlite;
   yield* db.exec(`
@@ -61,7 +63,7 @@ const take = Effect.fn("SignupGuard.take")(function*(limit: number, windowMs: nu
   const now = yield* Clock.currentTimeMillis;
   const alarmAt = now + windowMs;
   const result = yield* db.transactionSync((sql) => {
-    sql.exec("DELETE FROM auth_attempts WHERE expires_at <= ?", now);
+    sql.exec(pruneAttemptsSql, now);
     const row = sql.exec<{ n: number; oldest: number | null }>("SELECT COUNT(*) n, MIN(expires_at) oldest FROM auth_attempts").one();
     if (row.n >= limit) return { allowed: false, retryAfter: Math.max(1, Math.ceil(((row.oldest ?? now) - now) / 1000)) };
     sql.exec("INSERT INTO auth_attempts(at, expires_at) VALUES (?, ?)", now, alarmAt);
@@ -74,20 +76,26 @@ const NextExpiryRow = Schema.Struct({ next: Schema.NullOr(Schema.Number) });
 const expireAttempts = Effect.fn("SignupGuard.expireAttempts")(function*() {
   const db = yield* DoSqlite;
   const now = yield* Clock.currentTimeMillis;
-  yield* db.exec("DELETE FROM auth_attempts WHERE expires_at <= ?", now);
+  yield* db.exec(pruneAttemptsSql, now);
   const [row] = yield* db.queryDecoded(NextExpiryRow, "SELECT MIN(expires_at) next FROM auth_attempts");
   return row!.next;
 });
 
 type MintInvite = { id: string; codeHash: string; expiresAt: number; uses: number; note: string | null; actor: string };
+function auditInvite(sql: SqlStorage, id: string, action: "mint" | "revoke", actor: string, at: number) {
+  sql.exec("INSERT INTO invite_audit(invite_id, action, actor, at) VALUES (?, ?, ?, ?)", id, action, actor, at);
+}
+
 const mint = Effect.fn("SignupGuard.mint")(function*(input: MintInvite) {
   const db = yield* DoSqlite;
   const now = yield* Clock.currentTimeMillis;
+  const invite = { id: input.id, expiresAt: input.expiresAt, remainingUses: input.uses, note: input.note, revoked: false, createdAt: now, createdBy: input.actor };
   yield* db.transactionSync((sql) => {
-    sql.exec("INSERT INTO signup_invites(id, code_hash, expires_at, remaining_uses, note, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)", input.id, input.codeHash, input.expiresAt, input.uses, input.note, now, input.actor);
-    sql.exec("INSERT INTO invite_audit(invite_id, action, actor, at) VALUES (?, 'mint', ?, ?)", input.id, input.actor, now);
+    sql.exec("INSERT INTO signup_invites(id, code_hash, expires_at, remaining_uses, note, created_at, created_by) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      invite.id, input.codeHash, invite.expiresAt, invite.remainingUses, invite.note, invite.createdAt, invite.createdBy);
+    auditInvite(sql, invite.id, "mint", invite.createdBy, invite.createdAt);
   });
-  return { id: input.id, expiresAt: input.expiresAt, remainingUses: input.uses, note: input.note, revoked: false, createdAt: now, createdBy: input.actor };
+  return invite;
 });
 
 const InviteRow = Schema.Struct({
@@ -112,7 +120,7 @@ const revoke = Effect.fn("SignupGuard.revoke")(function*(idOrHash: string, actor
     const row = sql.exec<{ id: string }>("SELECT id FROM signup_invites WHERE id = ? OR code_hash = ?", idOrHash, idOrHash).toArray()[0];
     if (!row) return false;
     sql.exec("UPDATE signup_invites SET revoked = 1 WHERE id = ?", row.id);
-    sql.exec("INSERT INTO invite_audit(invite_id, action, actor, at) VALUES (?, 'revoke', ?, ?)", row.id, actor, clock.currentTimeMillisUnsafe());
+    auditInvite(sql, row.id, "revoke", actor, clock.currentTimeMillisUnsafe());
     return true;
   });
 });

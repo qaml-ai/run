@@ -101,8 +101,18 @@ function azureProbe(family: string, label: string, endpoint: string | undefined,
   };
 }
 
-function bearerGet(url: string, token: string): { url: string; init: RequestInit } {
-  return { url, init: { headers: { authorization: `Bearer ${token}` } } };
+function keyProbe(
+  family: string, label: string, url: string, token: string | undefined,
+  headers = (key: string): Record<string, string> => ({ authorization: `Bearer ${key}` }),
+  okStatuses?: number[],
+): ProbeSpec {
+  return {
+    family, label,
+    request: () => {
+      const apiKey = key(token);
+      return apiKey ? { url, init: { headers: headers(apiKey) }, ...(okStatuses ? { okStatuses } : {}) } : null;
+    },
+  };
 }
 
 const SEARCH_LABELS: Record<DirectSearchProviderId, string> = { exa: "Exa search", brave: "Brave search", parallel: "Parallel search" };
@@ -120,53 +130,21 @@ function searchProbe(env: Env, id: DirectSearchProviderId): ProbeSpec {
   };
 }
 
-export function providerProbes(env: Env): ProbeSpec[] {
+function providerProbes(env: Env): ProbeSpec[] {
   return [
     ...DIRECT_SEARCH_PROVIDERS.map((id) => searchProbe(env, id)),
     azureProbe("azure_sol", "Azure Sol (gpt-6.1-terra)", env.AZURE_OPENAI_SOL_ENDPOINT, env.AZURE_OPENAI_SOL_API_KEY, "gpt-6.1-terra"),
     azureProbe("azure_luna", "Azure Luna (default model)", env.AZURE_OPENAI_LUNA_ENDPOINT, env.AZURE_OPENAI_LUNA_API_KEY, "gpt-6-luna"),
-    {
-      family: "openai",
-      label: "OpenAI",
-      request: () => key(env.OPENAI_API_KEY) ? bearerGet("https://api.openai.com/v1/models", key(env.OPENAI_API_KEY)) : null,
-    },
-    {
-      family: "anthropic",
-      label: "Anthropic",
-      request: () => key(env.ANTHROPIC_API_KEY) ? {
-        url: "https://api.anthropic.com/v1/models?limit=1",
-        init: { headers: { "x-api-key": key(env.ANTHROPIC_API_KEY), "anthropic-version": "2023-06-01" } },
-      } : null,
-    },
-    {
-      family: "openrouter",
-      label: "OpenRouter",
-      request: () => key(env.OPENROUTER_API_KEY) ? bearerGet("https://openrouter.ai/api/v1/key", key(env.OPENROUTER_API_KEY)) : null,
-    },
-    {
-      family: "gemini",
-      label: "Gemini",
-      request: () => key(env.GEMINI_API_KEY) ? {
-        url: "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1",
-        init: { headers: { "x-goog-api-key": key(env.GEMINI_API_KEY) } },
-      } : null,
-    },
-    {
-      family: "elevenlabs",
-      label: "ElevenLabs",
-      request: () => key(env.ELEVENLABS_API_KEY) ? {
-        url: "https://api.elevenlabs.io/v1/user/subscription",
-        init: { headers: { "xi-api-key": key(env.ELEVENLABS_API_KEY) } },
-      } : null,
-    },
-    {
-      family: "stripe",
-      label: "Stripe",
-      // A restricted key without balance read answers 403: the key itself is valid.
-      request: () => key(env.STRIPE_SECRET_KEY)
-        ? { ...bearerGet("https://api.stripe.com/v1/balance", key(env.STRIPE_SECRET_KEY)), okStatuses: [403] }
-        : null,
-    },
+    keyProbe("openai", "OpenAI", "https://api.openai.com/v1/models", env.OPENAI_API_KEY),
+    keyProbe("anthropic", "Anthropic", "https://api.anthropic.com/v1/models?limit=1", env.ANTHROPIC_API_KEY,
+      (key) => ({ "x-api-key": key, "anthropic-version": "2023-06-01" })),
+    keyProbe("openrouter", "OpenRouter", "https://openrouter.ai/api/v1/key", env.OPENROUTER_API_KEY),
+    keyProbe("gemini", "Gemini", "https://generativelanguage.googleapis.com/v1beta/models?pageSize=1", env.GEMINI_API_KEY,
+      (key) => ({ "x-goog-api-key": key })),
+    keyProbe("elevenlabs", "ElevenLabs", "https://api.elevenlabs.io/v1/user/subscription", env.ELEVENLABS_API_KEY,
+      (key) => ({ "xi-api-key": key })),
+    // A restricted key without balance read answers 403, which still confirms the key.
+    keyProbe("stripe", "Stripe", "https://api.stripe.com/v1/balance", env.STRIPE_SECRET_KEY, undefined, [403]),
   ];
 }
 

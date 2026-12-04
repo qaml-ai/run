@@ -354,12 +354,12 @@ export function computeFundingHeadroom(input: FundingInputs): FundingHeadroom {
 
 /** What a cap, hard-cap or billing-mode change would refuse, against the tenant's current spend. */
 export function capChangeEffect(current: FundingHeadroom, proposal: CapChangeProposal, configuredFirstParty: boolean, hardMonthlyCap: boolean, now: number): CapChangeEffect {
-  return Effect.runSync(fundingGuardService.previewCapChangeEffect(current, proposal, configuredFirstParty, hardMonthlyCap, now));
+  return describeCapChange(current, proposal, configuredFirstParty, hardMonthlyCap, now);
 }
 
 /** Proactive warnings for an operator tenant, each deduplicated by its key (per month, per day). */
 export function fundingWarnings(headroom: FundingHeadroom, now: number): FundingWarning[] {
-  return Effect.runSync(fundingGuardService.fundingWarningsEffect(headroom, now));
+  return warningsFor(headroom, now);
 }
 
 /**
@@ -374,11 +374,6 @@ export function reportFundingBlocked(env: Env, error: unknown, report: FundingBl
 export function withFundingReport<T>(env: Env, report: FundingBlockedReport, fn: () => T | Promise<T>): Promise<T> {
   const action = Effect.tryPromise({ try: async () => fn(), catch: (error) => error });
   return Effect.runPromise(fundingGuardService.withFundingReportEffect(env, report, action));
-}
-
-/** The tenants the monitor watches: configured first-party tenants and registered operator tenants. */
-export function operatorTenantIds(env: Env): Promise<string[]> {
-  return Effect.runPromise(operatorTenantIdsEffect(env).pipe(unwrapRpcFailure));
 }
 
 /** The 15-minute check: each operator tenant's headroom, with its warnings sent (deduplicated in its TenantDO). */

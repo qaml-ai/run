@@ -39,6 +39,10 @@ const callSpeakers = Schema.Record(
 ).check(Schema.makeFilter((value) =>
   Object.keys(value).length <= VOICE_LIMITS.speakers || `speakers must name at most ${VOICE_LIMITS.speakers} users`,
 ));
+const editableFields = {
+  speakers: Schema.mutableKey(Schema.optional(callSpeakers)),
+  metadata: Schema.mutableKey(Schema.optional(callMetadata)),
+};
 const providerMessage = 'Invalid option: expected one of "openai"|"elevenlabs"';
 const provider = Schema.Literals(["openai", "elevenlabs"]).annotate({ message: providerMessage });
 const languagePattern = /^[a-z]{2,3}(-[a-z0-9]{2,8})?$/i;
@@ -76,19 +80,19 @@ export const VoiceCallOptions = Schema.Struct({
     maxNumber(VOICE_LIMITS.maxMinutes.max),
   )),
   spendLimitUsd: Schema.optional(finite.check(minNumber(0))),
-  metadata: Schema.optional(callMetadata),
-  speakers: Schema.optional(callSpeakers),
+  metadata: editableFields.metadata,
+  speakers: editableFields.speakers,
   interruptResponse: Schema.optional(Schema.Boolean),
 }).mapFields(Struct.map(Schema.mutableKey));
 
 export const VoiceCallInput = Schema.Struct({
   ...VoiceCallOptions.fields,
-  sdp: Schema.optional(Schema.String.check(
+  sdp: Schema.mutableKey(Schema.optional(Schema.String.check(
     minLength(1),
     maxLength(sdpMaxBytes),
     Schema.makeFilter((value) => byteLength(value) <= sdpMaxBytes || "sdp must be at most 64 KB"),
-  )),
-}).mapFields(Struct.map(Schema.mutableKey)).check(Schema.makeFilter((value) =>
+  ))),
+}).check(Schema.makeFilter((value) =>
   value.provider !== "openai" || value.sdp !== undefined
     ? undefined
     : { path: ["sdp"], issue: "sdp is required for OpenAI calls" },
@@ -127,10 +131,7 @@ export const VoiceCallCreated = Schema.Struct({
 });
 export type VoiceCallCreated = typeof VoiceCallCreated.Type;
 
-export const VoiceCallUpdate = Schema.Struct({
-  speakers: Schema.optional(callSpeakers),
-  metadata: Schema.optional(callMetadata),
-}).mapFields(Struct.map(Schema.mutableKey));
+export const VoiceCallUpdate = Schema.Struct(editableFields);
 export type VoiceCallUpdate = typeof VoiceCallUpdate.Type;
 
 export const VoiceTranscriptInput = Schema.Struct({
@@ -177,10 +178,8 @@ export const decodeVoiceInput = Effect.fn("Voice.decodeInput")(<A>(schema: Schem
         });
       }
       const keys = issues.flatMap(({ path }) => (path ?? []).map((key) => `"${String(key)}"`));
-      return new BadRequestError({
-        code: "invalid_request",
-        message: `body: Unrecognized key${keys.length === 1 ? "" : "s"}: ${keys.join(", ")}`,
-      });
+      const message = `body: Unrecognized key${keys.length === 1 ? "" : "s"}: ${keys.join(", ")}`;
+      return new BadRequestError({ code: "invalid_request", message });
     }),
   ),
 );

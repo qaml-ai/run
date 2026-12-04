@@ -79,6 +79,18 @@ function isBlockedIp(address: NetAddress.IpAddress): boolean {
   return isBlockedIp(NetAddress.ipv4FromBytesUnsafe(Uint8Array.from(octets)));
 }
 
+export function canonicalOutboundHostname(hostname: string): string {
+  return hostname.replace(/^\[(.*)\]$/, "$1").replace(/\.+$/, "").toLowerCase();
+}
+
+/** Classifies the normalized hostname of a parsed URL, after the caller's own scheme and credential checks. */
+export function blockedOutboundHostname(host: string): "ip" | "internal" | "non_public" | undefined {
+  const address = parseIp(host.includes(":") ? host.split("%", 1)[0] : host);
+  if (Option.isSome(address)) return isBlockedIp(address.value) ? "ip" : undefined;
+  if (BLOCKED_HOSTNAMES.has(host) || BLOCKED_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))) return "internal";
+  if (!host.includes(".")) return "non_public";
+}
+
 export interface WebhookUrlEnv {
   CAMELFS_BACKEND?: string;
   STRIPE_MODE?: string;
@@ -104,21 +116,17 @@ function safeWebhookUrl(rawUrl: unknown, env: WebhookUrlEnv): URL | BadRequestEr
   if (parsed.username || parsed.password) return invalidUrl("Webhook URLs may not contain credentials");
   if (!parsed.hostname) return invalidUrl("Webhook URL is missing a hostname");
 
-  const host = parsed.hostname.replace(/^\[(.*)\]$/, "$1").replace(/\.+$/, "").toLowerCase();
+  const host = canonicalOutboundHostname(parsed.hostname);
   if (!host) return invalidUrl("Webhook URL hostname is empty");
   if (!isProductionRuntime(env) && parsed.protocol === "http:" && host === "127.0.0.1") return parsed;
   if (parsed.protocol !== "https:") return invalidUrl("Webhook URLs must use https://");
 
-  const address = parseIp(host.includes(":") ? host.split("%", 1)[0] : host);
-  if (Option.isSome(address)) {
-    return isBlockedIp(address.value)
-      ? invalidUrl("Webhook URL targets a blocked private or reserved IP address")
-      : parsed;
+  switch (blockedOutboundHostname(host)) {
+    case "ip": return invalidUrl("Webhook URL targets a blocked private or reserved IP address");
+    case "internal": return invalidUrl("Webhook URL targets a blocked internal or local hostname");
+    case "non_public": return invalidUrl("Webhook URL must use a public hostname");
+    default: return parsed;
   }
-  if (BLOCKED_HOSTNAMES.has(host) || BLOCKED_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))) {
-    return invalidUrl("Webhook URL targets a blocked internal or local hostname");
-  }
-  return host.includes(".") ? parsed : invalidUrl("Webhook URL must use a public hostname");
 }
 
 /**

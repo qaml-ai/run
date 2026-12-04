@@ -211,14 +211,11 @@ export class BillingActivityService extends Context.Service<BillingActivityServi
 export function readBillingActivity(
   sql: SqlStorage, input: { limit: number; before?: number }, ensureVoiceTables: () => void,
 ): BillingActivityPage {
-  return Effect.runSync(BillingActivityService.use((service) => service.readBillingActivity(sql, input, ensureVoiceTables)).pipe(
-    Effect.provide(BillingActivityService.layer), Effect.mapError((error) => error.cause),
-  ));
+  return readActivity(sql, input, ensureVoiceTables);
 }
 
 export async function readBillingView(env: Env, tenantId: string, input: { limit: number; cursor?: string }): Promise<BillingView> {
-  return Effect.runPromise(BillingActivityService.use((service) => service.readBillingView(env, tenantId, input)).pipe(
-    Effect.provide(BillingActivityService.layer),
+  return Effect.runPromise(readBillingViewEffect(env, tenantId, input).pipe(
     Effect.mapError((error) => error instanceof BillingActivityReadError ? error.cause : toApiError(error)),
   ));
 }

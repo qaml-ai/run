@@ -1,12 +1,10 @@
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
-import * as Stream from "effect/Stream";
 import type { AgentDO } from "./agent-do.ts";
 import { ProviderError, toApiError } from "./effect/errors.ts";
 import { extractApiError, type AgentEventRecord, type RpcStub } from "./types.ts";
@@ -108,8 +106,8 @@ const bridgeEventsEffect = Effect.fn("AgentEvents.bridge")(function*(
   });
   // Close the SSE stream cleanly when the DO WebSocket disconnects (hibernation, deploy, eviction, or idle close)
   // so SSE clients reconnect from Last-Event-ID without recording an unhandled Worker exception.
-  socket.addEventListener("close", () => finish());
-  socket.addEventListener("error", () => finish());
+  socket.addEventListener("close", abort);
+  socket.addEventListener("error", abort);
   void writer.closed.catch(finish);
   socket.accept();
 
@@ -122,16 +120,15 @@ const bridgeEventsEffect = Effect.fn("AgentEvents.bridge")(function*(
         return;
       }
       const { event: bufferedEvent, bytes } = frame;
-      if (bufferedEvent.seq > cursor) {
+      const emit = bufferedEvent.seq > cursor;
+      if (emit) {
         cursor = bufferedEvent.seq;
         await writer.write(bytes);
-        queuedBytes -= bytes.byteLength;
-        if (runId && terminalEvents.has(bufferedEvent.type)) {
-          finish();
-          return;
-        }
-      } else {
-        queuedBytes -= bytes.byteLength;
+      }
+      queuedBytes -= bytes.byteLength;
+      if (emit && runId && terminalEvents.has(bufferedEvent.type)) {
+        finish();
+        return;
       }
     }
   }
@@ -148,38 +145,23 @@ const bridgeEventsEffect = Effect.fn("AgentEvents.bridge")(function*(
     // Subscribe first, then read through a stable high-water mark. The socket may also
     // have sent some of these records, so discard those copies when draining its buffer.
     const { nextAfter: head } = yield* Effect.promise(() => stub.getEvents({ after: "latest", runId }));
-    const pages = Stream.paginate(undefined, () => Effect.gen(function*() {
-      if (ended || cursor >= head) return [[], Option.none()] as const;
+    replayPages: while (!ended && cursor < head) {
       const { events } = yield* Effect.promise(() => stub.getEvents({ after: cursor, runId }));
-      return [[events], Option.some(undefined)] as const;
-    }));
-    yield* Stream.runForEachWhile(pages, (events) => Effect.promise(async () => {
-      if (events.length === 0 || events[0]!.seq > head) {
-        // Keep cursor at the last actually emitted seq (do not jump to `head`) so any
-        // events with seq <= head already buffered in `duringReplay` are still emitted.
-        return false;
-      }
+      // Keep the cursor at the last emitted event so buffered live events below the head can still be sent.
+      if (events.length === 0) break;
       const previous = cursor;
-      let passedHead = false;
       for (const event of events) {
-        if (event.seq > head) {
-          passedHead = true;
-          break;
-        }
+        if (event.seq > head) break replayPages;
         // Drain any buffered live events that fill an interior replay gap before advancing cursor.
-        await drainBufferedBefore(event.seq);
-        if (ended) break;
+        yield* Effect.promise(() => drainBufferedBefore(event.seq));
+        if (ended) break replayPages;
         if (event.seq > cursor) {
-          await writer.write(encode(event));
+          yield* Effect.promise(() => writer.write(encode(event)));
           cursor = event.seq;
         }
       }
-      if (passedHead || ended) {
-        return false;
-      }
       if (cursor === previous) throw new Error("Agent event replay did not advance");
-      return true;
-    }));
+    }
     if (ended) return;
     if (replayOnly) return finish();
     replaying = false;

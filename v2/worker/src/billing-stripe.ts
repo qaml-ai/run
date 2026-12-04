@@ -390,29 +390,24 @@ export class StripeBillingService extends Context.Service<StripeBillingService, 
   }));
 }
 
-function runStripe<A>(env: StripeEnv, effect: Effect.Effect<A, DomainError, StripeBillingService>): Promise<A> {
+export function withStripeBilling<A>(env: StripeEnv, effect: Effect.Effect<A, DomainError, StripeBillingService>) {
   let provider = ConfigProvider.fromUnknown(env);
   if (env.STRIPE_BILLING_URL === "") {
     provider = ConfigProvider.orElse(provider, ConfigProvider.fromUnknown({ STRIPE_BILLING_URL: "" }, { preserveEmptyStrings: true }));
   }
   const config = BillingConfig.layer.pipe(Layer.provide(ConfigProvider.layer(provider)));
-  return Effect.runPromise(effect.pipe(
+  return effect.pipe(
     Effect.provide(StripeBillingService.layer.pipe(Layer.provide(Layer.mergeAll(config, EgressHttpClient.layer)))),
+    Effect.mapError((error) => error instanceof Config.ConfigError ? unavailable() : error),
+  );
+}
+
+function runStripe<A>(env: StripeEnv, effect: Effect.Effect<A, DomainError, StripeBillingService>): Promise<A> {
+  return Effect.runPromise(withStripeBilling(env, effect).pipe(
     Effect.mapError((error) => {
-      if (error instanceof Config.ConfigError) return toApiError(unavailable());
       return error._tag === "InternalDefectError" ? error.cause : toApiError(error);
     }),
   ));
-}
-
-export async function stripeFetch(env: StripeEnv, path: string, body?: URLSearchParams, idempotencyKey?: string): Promise<{
-  status: number; body: StripeObject;
-} | null> {
-  return runStripe(env, StripeBillingService.use((stripe) => stripe.stripeFetch(path, body, idempotencyKey))).catch(() => null);
-}
-
-export async function stripeRequest(env: StripeEnv, path: string, body?: URLSearchParams, idempotencyKey?: string): Promise<StripeObject> {
-  return runStripe(env, StripeBillingService.use((stripe) => stripe.stripeRequest(path, body, idempotencyKey)));
 }
 
 export async function createStripeCheckout(env: Env, request: Request): Promise<StripeObject> {

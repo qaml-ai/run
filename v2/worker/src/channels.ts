@@ -1,3 +1,5 @@
+import { isObject } from "effect/Predicate";
+import * as Schema from "effect/Schema";
 import { getAgentStub } from "./agent-do.ts";
 import { mintChannelId, openSecret, parseChannelTenantId, randomId, sealSecret, vaultSecret } from "./crypto.ts";
 import { languageInput } from "./lib/language.ts";
@@ -13,6 +15,7 @@ import { ApiError, type AgentUpsertInput, type ChannelWebhookSettings, type Env 
 import { adapterAgentKey, ensureChannelAgent } from "./channels/agents.ts";
 import { getChannelStub } from "./channels/stub.ts";
 import { buildAdapterCtx } from "./channels/ctx.ts";
+import { channelEmailDomains } from "./channels/email-inbound.ts";
 import { isSendError, type AccessMode, type ChannelScope, type RawRequest } from "./channels/contract.ts";
 import { getAdapter, isAdapterId, type AdapterId } from "./channels/registry.ts";
 import { processHttpInbound } from "./channels/http-inbound.ts";
@@ -125,9 +128,25 @@ function resolveKind(body: ChannelCreateBody): Resolved {
   }
 }
 
+const isText = Schema.is(Schema.String);
+const isBoolean = Schema.is(Schema.Boolean);
+const isFiniteNumber = Schema.is(Schema.Finite);
+const nonBlank = Schema.String.check(Schema.makeFilter((value) => !!value.trim()));
+const isNonBlank = Schema.is(nonBlank);
+const isPlatformId = Schema.is(nonBlank.check(Schema.isMaxLength(254)));
+const isFromName = Schema.is(nonBlank.check(Schema.isMaxLength(100)));
+const isAgentRef = Schema.is(nonBlank.check(Schema.isMaxLength(200)));
+const isTestText = Schema.is(nonBlank.check(Schema.isMaxLength(8_000)));
+const isImportedId = Schema.is(Schema.String.check(Schema.isPattern(/^ch_[a-f0-9]{20}$/)));
+const isChannelLimit = Schema.is(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 1_000_000 })));
+const isKeyTemplate = Schema.is(nonBlank.check(
+  Schema.isMaxLength(200),
+  Schema.isPattern(/\{(conversation|thread|sender|channel)\}/),
+));
+
 function stringList(value: unknown, field: string): string[] {
   if (value === undefined) return [];
-  if (!Array.isArray(value) || value.length > 500 || value.some(entry => typeof entry !== "string" || !entry.trim() || entry.length > 254)) {
+  if (!Array.isArray(value) || value.length > 500 || value.some(entry => !isPlatformId(entry))) {
     throw new ApiError(400, "invalid_request", `${field} must be a list of at most 500 non-empty strings`);
   }
   return [...new Set((value as string[]).map(entry => entry.trim()))];
@@ -139,7 +158,7 @@ function normalizeAccess(adapter: AdapterId, input: ChannelCreateBody["access"],
     if (input !== undefined) throw new ApiError(400, "invalid_request", "An http channel has no access settings: the tenant's own server is its only sender");
     return { mode: "anyone", allow: [], approvers: [] };
   }
-  if (input !== undefined && (!input || typeof input !== "object" || Array.isArray(input))) {
+  if (input !== undefined && !isObject(input)) {
     throw new ApiError(400, "invalid_request", "access must be an object");
   }
   const allow = input?.allow !== undefined ? stringList(input.allow, "access.allow") : current?.allow ?? [];
@@ -156,10 +175,10 @@ function normalizeAccess(adapter: AdapterId, input: ChannelCreateBody["access"],
   }
   let owner = current?.owner;
   if (input?.owner !== undefined) {
-    if (input.owner !== null && (typeof input.owner !== "string" || !input.owner.trim() || input.owner.length > 254)) {
+    if (input.owner !== null && !isPlatformId(input.owner)) {
       throw new ApiError(400, "invalid_request", "access.owner must be a platform user id (or null to unpair)");
     }
-    owner = input.owner === null ? undefined : (input.owner as string).trim();
+    owner = input.owner === null ? undefined : input.owner.trim();
   }
   return { mode, allow, approvers, ...(owner ? { owner } : {}) };
 }
@@ -167,11 +186,11 @@ function normalizeAccess(adapter: AdapterId, input: ChannelCreateBody["access"],
 function normalizeLimits(adapter: AdapterId, input: Partial<ChannelLimits> | undefined, current?: ChannelLimits): ChannelLimits {
   const base = current ?? (adapter === "email" ? EMAIL_DEFAULT_LIMITS : DEFAULT_LIMITS);
   if (input === undefined) return base;
-  if (!input || typeof input !== "object" || Array.isArray(input)) throw new ApiError(400, "invalid_request", "limits must be an object");
+  if (!isObject(input)) throw new ApiError(400, "invalid_request", "limits must be an object");
   const out = { ...base };
   for (const [key, value] of Object.entries(input)) {
     if (!(key in DEFAULT_LIMITS)) throw new ApiError(400, "invalid_request", `Unknown limit '${key}'; limits are ${Object.keys(DEFAULT_LIMITS).join(", ")}`);
-    if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 1_000_000) {
+    if (!isChannelLimit(value)) {
       throw new ApiError(400, "invalid_request", `limits.${key} must be an integer from 1 to 1,000,000`);
     }
     out[key as keyof ChannelLimits] = value;
@@ -186,7 +205,7 @@ function normalizeScope(adapter: AdapterId, scope: unknown, keyTemplate: unknown
     throw new ApiError(400, "invalid_request", `${manifest.label} channels support scope ${manifest.scopes.map(s => `"${s}"`).join(", ")}, not "${String(value)}"`);
   }
   if (value === "key") {
-    if (typeof keyTemplate !== "string" || !keyTemplate.trim() || keyTemplate.length > 200 || !/\{(conversation|thread|sender|channel)\}/.test(keyTemplate)) {
+    if (!isKeyTemplate(keyTemplate)) {
       throw new ApiError(400, "invalid_request", 'scope "key" needs a keyTemplate using {conversation}, {thread}, {sender} or {channel}');
     }
     return { scope: value, keyTemplate: keyTemplate.trim() };
@@ -203,7 +222,7 @@ function credentialInput(adapter: AdapterId, input: Record<string, unknown> | un
     }
     return null;
   }
-  if (!input || typeof input !== "object" || Array.isArray(input)) throw new ApiError(400, "invalid_request", "credentials must be an object");
+  if (!isObject(input)) throw new ApiError(400, "invalid_request", "credentials must be an object");
   const out: Record<string, string> = {};
   for (const key of Object.keys(input)) {
     if (!manifest.secrets.some(secret => secret.name === key)) {
@@ -212,7 +231,7 @@ function credentialInput(adapter: AdapterId, input: Record<string, unknown> | un
   }
   for (const secret of manifest.secrets) {
     const value = input[secret.name];
-    if (typeof value !== "string" || !value.trim()) {
+    if (!isNonBlank(value)) {
       throw new ApiError(400, "invalid_request", `credentials.${secret.name} is required: ${secret.label}`);
     }
     if (secret.pattern && !new RegExp(secret.pattern).test(value.trim())) {
@@ -235,10 +254,6 @@ function maskCredentials(credentials: Record<string, string>): Record<string, st
 
 const RESERVED_LOCALS = new Set(["postmaster", "abuse", "mailer-daemon", "hostmaster", "webmaster", "admin", "administrator", "root", "security", "noreply", "no-reply"]);
 const LOCAL_PART = /^[a-z0-9](?:[a-z0-9._+-]{0,62}[a-z0-9])?$/;
-
-export function channelEmailDomains(env: Env): string[] {
-  return (env.CHANNEL_EMAIL_DOMAIN ?? "").split(",").map(value => value.trim().toLowerCase()).filter(Boolean);
-}
 
 /** The domain new email addresses are on, or null when this deployment can't make email channels. */
 export function channelEmailDomain(env: Env): string | null {
@@ -264,7 +279,7 @@ function emailAddress(env: Env, requested: unknown): string {
   assertChannelEmailConfigured(env);
   const domains = channelEmailDomains(env);
   if (requested === undefined) return `agent-${randomId("x", 5).slice(2)}@${domains[0]}`;
-  if (typeof requested !== "string") throw new ApiError(400, "invalid_request", "settings.address must be a string");
+  if (!isText(requested)) throw new ApiError(400, "invalid_request", "settings.address must be a string");
   let value = requested.trim().toLowerCase();
   let domain = domains[0]!;
   if (value.includes("@")) {
@@ -278,7 +293,7 @@ function emailAddress(env: Env, requested: unknown): string {
 }
 
 function normalizeSettings(adapter: AdapterId, env: Env, input: Record<string, unknown> | undefined, current?: Record<string, unknown>): Record<string, unknown> {
-  if (input !== undefined && (!input || typeof input !== "object" || Array.isArray(input))) throw new ApiError(400, "invalid_request", "settings must be an object");
+  if (input !== undefined && !isObject(input)) throw new ApiError(400, "invalid_request", "settings must be an object");
   if (adapter !== "email") {
     if (input && Object.keys(input).length) throw new ApiError(400, "invalid_request", `${getAdapter(adapter).manifest.label} channels have no settings`);
     return {};
@@ -287,7 +302,7 @@ function normalizeSettings(adapter: AdapterId, env: Env, input: Record<string, u
   for (const key of Object.keys(merged)) {
     if (!["address", "fromName"].includes(key)) throw new ApiError(400, "invalid_request", `Unknown email setting '${key}'; email settings are address and fromName`);
   }
-  if (merged.fromName !== undefined && (typeof merged.fromName !== "string" || !merged.fromName.trim() || merged.fromName.length > 100)) {
+  if (merged.fromName !== undefined && !isFromName(merged.fromName)) {
     throw new ApiError(400, "invalid_request", "settings.fromName must be 1-100 characters");
   }
   if (current?.address && input?.address !== undefined && input.address !== current.address) {
@@ -295,7 +310,7 @@ function normalizeSettings(adapter: AdapterId, env: Env, input: Record<string, u
   }
   return {
     address: current?.address ?? emailAddress(env, input?.address),
-    ...(typeof merged.fromName === "string" ? { fromName: merged.fromName.trim() } : {}),
+    ...(isText(merged.fromName) ? { fromName: merged.fromName.trim() } : {}),
   };
 }
 
@@ -342,7 +357,7 @@ async function finishResponse(
   }
   const impl = getAdapter(view.adapter);
   if (impl.installLink) response.installUrl = impl.installLink(webhookUrl, view.name);
-  if (view.adapter === "email" && typeof view.settings?.address === "string") response.address = view.settings.address;
+  if (view.adapter === "email" && isText(view.settings?.address)) response.address = view.settings.address;
   if (options.pair && view.adapter !== "http" && view.status === "active" && !view.access?.owner) {
     const pairing = await getChannelStub(env, view.id).newPairingCode();
     response.pairUrl = pairing.pairUrl;
@@ -363,7 +378,7 @@ function sharedBeyondOwner(access: ChannelAccess): boolean {
 function checkSharedAgentField(input: ChannelCreateBody["access"], answersAsAgent: boolean): void {
   const value = input && typeof input === "object" ? input.sharedAgent : undefined;
   if (value === undefined) return;
-  if (typeof value !== "boolean") throw new ApiError(400, "invalid_request", "access.sharedAgent must be a boolean");
+  if (!isBoolean(value)) throw new ApiError(400, "invalid_request", "access.sharedAgent must be a boolean");
   if (!answersAsAgent) {
     throw new ApiError(400, "invalid_request", "access.sharedAgent is for a channel that answers as an existing agent (agent)");
   }
@@ -402,7 +417,7 @@ async function channelAgentFor(
   sharedWith?: string,
 ): Promise<{ id: string; key: string }> {
   const { agent } = input;
-  if (typeof agent !== "string" || !agent.trim() || agent.length > 200) {
+  if (!isAgentRef(agent)) {
     throw new ApiError(400, "invalid_request", "agent must be an agent's id or key");
   }
   if (input.definition != null || input.agentConfig != null) {
@@ -508,7 +523,7 @@ export async function createChannelRecord(
   input: ChannelCreateBody,
   request: Request,
 ): Promise<ChannelResponse> {
-  if (input.id !== undefined && (typeof input.id !== "string" || !/^ch_[a-f0-9]{20}$/.test(input.id))) {
+  if (input.id !== undefined && !isImportedId(input.id)) {
     throw new ApiError(400, "invalid_request", "Channel id must match ch_ followed by 20 lowercase hex characters");
   }
   const resolved = resolveKind(input);
@@ -590,9 +605,16 @@ export async function listChannelRecords(env: Env, tenantId: string, request: Re
   return Promise.all(views.map(view => finishResponse(env, view, origin, {})));
 }
 
+function requireChannel<A>(value: A | null, channelId?: string): A {
+  if (!value) {
+    if (channelId !== undefined) throw new ApiError(404, "channel_not_found", `Channel '${channelId}' not found`);
+    throw new ApiError(404, "not_found", "Channel not found");
+  }
+  return value;
+}
+
 export async function getChannelRecord(env: Env, tenantId: string, channelId: string, request: Request): Promise<ChannelResponse & { summary?: unknown }> {
-  const view = await getTenantStub(env, tenantId).getChannel(channelId);
-  if (!view) throw new ApiError(404, "not_found", "Channel not found");
+  const view = requireChannel(await getTenantStub(env, tenantId).getChannel(channelId));
   const response = await finishResponse(env, view, channelPublicOrigin(env, request), {});
   if (view.adapter && env.CHANNEL_DO) return { ...response, summary: await getChannelStub(env, channelId).summary() };
   return response;
@@ -606,8 +628,7 @@ export async function updateChannelRecord(
   request: Request,
 ): Promise<ChannelResponse> {
   const tenantStub = getTenantStub(env, tenantId);
-  const runtime = await tenantStub.getChannelRuntime(channelId);
-  if (!runtime) throw new ApiError(404, "not_found", "Channel not found");
+  const runtime = requireChannel(await tenantStub.getChannelRuntime(channelId));
   const origin = channelPublicOrigin(env, request);
   if (input.kind !== undefined && input.kind !== runtime.kind) throw new ApiError(400, "invalid_request", "A channel's kind can't change");
   const agentChange = await checkChannelAgentChange(env, tenantId, runtime, input);
@@ -617,11 +638,11 @@ export async function updateChannelRecord(
   }
   const { secret } = input;
   if (secret !== undefined) {
-    if (typeof secret !== "string" || !secret.trim()) {
+    if (!isNonBlank(secret)) {
       throw new ApiError(400, "invalid_request", "secret must be a non-empty string. A channel's secret can't be removed: create a new channel without one");
     }
     for (const field of ["name", "definition"] as const) {
-      if (input[field] != null && typeof input[field] !== "string") throw new ApiError(400, "invalid_request", `${field} must be a string`);
+      if (input[field] != null && !isText(input[field])) throw new ApiError(400, "invalid_request", `${field} must be a string`);
     }
   }
   const save = async (adapterRecord?: ChannelAdapterRecord) => {
@@ -656,8 +677,7 @@ export async function updateChannelRecord(
     return finishResponse(env, await save(), origin, {});
   }
   const adapter = runtime.adapter;
-  const view = await tenantStub.getChannel(channelId);
-  if (!view) throw new ApiError(404, "not_found", "Channel not found");
+  const view = requireChannel(await tenantStub.getChannel(channelId));
   const scopeInput = input.scope ?? (input.keyTemplate !== undefined ? runtime.scope : undefined);
   const { scope, keyTemplate } = scopeInput !== undefined
     ? normalizeScope(adapter, scopeInput, input.keyTemplate ?? (scopeInput === "key" ? runtime.keyTemplate : undefined))
@@ -730,16 +750,14 @@ export async function deleteChannelRecord(env: Env, tenantId: string, channelId:
 }
 
 export async function pairChannel(env: Env, tenantId: string, channelId: string): Promise<{ code: string; expiresAt: number; pairUrl: string | null }> {
-  const view = await getTenantStub(env, tenantId).getChannel(channelId);
-  if (!view) throw new ApiError(404, "not_found", "Channel not found");
+  const view = requireChannel(await getTenantStub(env, tenantId).getChannel(channelId));
   if (!view.adapter || view.adapter === "http") throw new ApiError(400, "invalid_request", "Only Telegram, Slack and email channels pair");
   if (view.status !== "active") throw new ApiError(409, "channel_not_active", `The channel is ${view.status}`);
   return getChannelStub(env, channelId).newPairingCode();
 }
 
 export async function channelEvents(env: Env, tenantId: string, channelId: string, query: { limit?: number; before?: number }) {
-  const view = await getTenantStub(env, tenantId).getChannel(channelId);
-  if (!view) throw new ApiError(404, "not_found", "Channel not found");
+  requireChannel(await getTenantStub(env, tenantId).getChannel(channelId));
   const stub = getChannelStub(env, channelId);
   const [{ events }, { parts }] = await Promise.all([stub.listEvents(query), stub.listUndelivered()]);
   return { events, undelivered: parts };
@@ -752,10 +770,7 @@ export async function channelEvents(env: Env, tenantId: string, channelId: strin
 /** The test conversation's own agent, made from the channel's definition (never bound to the platform). */
 async function testAgent(env: Env, tenantId: string, runtime: ChannelRuntimeConfig): Promise<{ agentKey: string; agentId: string }> {
   const agentKey = await adapterAgentKey(runtime.id, "console-test");
-  const { agentId } = await ensureChannelAgent(env, {
-    id: runtime.id, tenantId, name: runtime.name, kind: runtime.kind, definition: runtime.definition,
-    agentConfigJson: runtime.agentConfigJson, bindChannel: false,
-  }, agentKey);
+  const { agentId } = await ensureChannelAgent(env, { ...runtime, tenantId, bindChannel: false }, agentKey);
   return { agentKey, agentId };
 }
 
@@ -767,9 +782,8 @@ async function testBoundAgent(env: Env, tenantId: string, agent: string): Promis
 }
 
 export async function testChannel(env: Env, tenantId: string, channelId: string, text: unknown): Promise<Record<string, unknown>> {
-  if (typeof text !== "string" || !text.trim() || text.length > 8_000) throw new ApiError(400, "invalid_request", "text must be 1-8,000 characters");
-  const runtime = await getTenantStub(env, tenantId).getChannelRuntime(channelId);
-  if (!runtime) throw new ApiError(404, "not_found", "Channel not found");
+  if (!isTestText(text)) throw new ApiError(400, "invalid_request", "text must be 1-8,000 characters");
+  const runtime = requireChannel(await getTenantStub(env, tenantId).getChannelRuntime(channelId));
   const { agentKey, agentId } = runtime.agent ? await testBoundAgent(env, tenantId, runtime.agent) : await testAgent(env, tenantId, runtime);
   const started = Date.now();
   const run = await getAgentStub(env, agentId).startRun({
@@ -781,8 +795,14 @@ export async function testChannel(env: Env, tenantId: string, channelId: string,
   const costUsd = run.usage?.costUsd;
   return {
     agentKey, agentId, runId: run.id, status: run.status, reply: run.text, ms: Date.now() - started,
-    ...(typeof costUsd === "number" && Number.isFinite(costUsd) ? { costUsd } : {}),
+    ...(isFiniteNumber(costUsd) ? { costUsd } : {}),
   };
+}
+
+function rawHeaders(headers: Headers): Record<string, string> {
+  const record: Record<string, string> = {};
+  headers.forEach((value, key) => { record[key.toLowerCase()] = value; });
+  return record;
 }
 
 async function inboundTenant(env: Env, channelId: string, authenticatedTenantId?: string): Promise<string> {
@@ -805,12 +825,11 @@ export async function handleAdapterInbound(
   authenticatedTenantId?: string,
 ): Promise<Response | null> {
   const tenantId = await inboundTenant(env, channelId, authenticatedTenantId);
-  const view = await getTenantStub(env, tenantId).getChannelInternal(channelId);
-  if (!view) throw new ApiError(404, "channel_not_found", `Channel '${channelId}' not found`);
+  const view = requireChannel(await getTenantStub(env, tenantId).getChannelInternal(channelId), channelId);
   if (!view.adapter || view.adapter === "http") return null;
-  const headers: Record<string, string> = {};
-  request.headers.forEach((value, key) => { headers[key.toLowerCase()] = value; });
-  const raw: RawRequest = { transport: "webhook", method: request.method, url: request.url, headers, body: rawBody };
+  const raw: RawRequest = {
+    transport: "webhook", method: request.method, url: request.url, headers: rawHeaders(request.headers), body: rawBody,
+  };
   const response = await getChannelStub(env, channelId).ingest({ tenantId, channelId, request: raw });
   return new Response(response.body ?? null, { status: response.status, headers: response.headers ?? {} });
 }
@@ -830,8 +849,7 @@ export async function handleChannelInbound(
 ): Promise<Record<string, unknown>> {
   const tenantId = await inboundTenant(env, channelId, authenticatedTenantId);
   const tenantStub = getTenantStub(env, tenantId);
-  const row = await tenantStub.getChannelInternal(channelId);
-  if (!row) throw new ApiError(404, "channel_not_found", `Channel '${channelId}' not found`);
+  const row = requireChannel(await tenantStub.getChannelInternal(channelId), channelId);
   if (row.adapter && row.adapter !== "http") {
     throw new ApiError(400, "invalid_request", `This is a ${row.adapter} channel; its platform posts to it`);
   }
@@ -845,10 +863,8 @@ export async function handleChannelInbound(
   // first and runs after, within Slack's 3 seconds.
   const wait = options?.wait ?? true;
   if (env.CHANNEL_DO) {
-    const record: Record<string, string> = {};
-    headers.forEach((value, key) => { record[key.toLowerCase()] = value; });
     return getChannelStub(env, channelId).ingestHttp({
-      tenantId, channelId, rawBody, headers: record, ...(authenticatedTenantId ? { authenticatedTenantId } : {}), wait,
+      tenantId, channelId, rawBody, headers: rawHeaders(headers), ...(authenticatedTenantId ? { authenticatedTenantId } : {}), wait,
     });
   }
   return processHttpInbound(env, { ...row, tenantId }, {

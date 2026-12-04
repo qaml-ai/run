@@ -19,7 +19,6 @@ import * as workersAiSystemOne from "@earendil-works/pi-ai/api/cloudflare-worker
 import * as systemOne from "@earendil-works/pi-ai/api/typesafe-system-one";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { domainFailure } from "./api/support.ts";
 import type { ModelCostSpec } from "./model-catalog-data.ts";
 import { ApiError, type Env } from "./types.ts";
 
@@ -65,9 +64,6 @@ export function canonicalDecisionModel(raw: string): string | null {
   if (Object.hasOwn(DECISION_MODELS, id)) return id;
   return SHORT_IDS[id] ?? null;
 }
-
-/** @deprecated name kept for callers: canonicalDecisionModel. */
-export const canonicalJevModel = canonicalDecisionModel;
 
 /** The host and price of a decision model (canonical or short id). */
 export function decisionModelSpec(raw: string): DecisionModelSpec | undefined {
@@ -116,24 +112,13 @@ export interface JevResult {
 const hostIo = <A>(run: () => PromiseLike<A>) =>
   Effect.tryPromise({ try: async () => run(), catch: (cause) => cause });
 
-const runWorkersAiRequest = Effect.fn("DecisionClassifiers.runWorkersAi")(function*(
-  env: Pick<Env, "AI">, model: string, input: unknown,
-) {
+/** Run the exact model through the binding. A websearch-only self-host shim cannot serve it. */
+async function runWorkersAi(env: Pick<Env, "AI">, model: string, input: unknown): Promise<unknown> {
   const ai = (env as { AI?: Partial<Env["AI"]> }).AI;
-  // A self-host shim that implements only websearch has no `run`: unavailable, never another model.
   if (!ai || typeof ai.run !== "function") {
-    return yield* Effect.fail(new ApiError(503, "decision_model_unavailable", `${model}: this deployment's Workers AI binding does not run models`));
+    throw new ApiError(503, "decision_model_unavailable", `${model}: this deployment's Workers AI binding does not run models`);
   }
-  return yield* hostIo(() => ai.run!(model as never, input as never));
-});
-
-/**
- * The one place decisions call Workers AI: `env.AI.run(model, input)` with the exact model id. `AI` is always bound
- * (on plain workerd a shim binding implements this call); a deployment that lacks it anyway answers
- * decision_model_unavailable rather than another model.
- */
-export async function runWorkersAi(env: Pick<Env, "AI">, model: string, input: unknown): Promise<unknown> {
-  return Effect.runPromise(runWorkersAiRequest(env, model, input));
+  return ai.run(model as never, input as never);
 }
 
 const decodeBindingBody = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
@@ -172,16 +157,8 @@ interface JevParams {
   signal?: AbortSignal;
 }
 
-/** One classification on the model's own host. Throws the host's error (the caller maps it to `model_error`). */
-export async function classifyWithJev(params: JevParams): Promise<JevResult> {
-  return Effect.runPromise(classify(params));
-}
-
-export function classifyWithJevEffect(params: JevParams) {
-  return classify(params).pipe(Effect.mapError(domainFailure));
-}
-
-const classify = Effect.fn("DecisionClassifiers.classifyWithJev")(function*(
+/** One classification on the model's own host. The caller maps host errors to `model_error`. */
+export const classifyWithJev = Effect.fn("DecisionClassifiers.classifyWithJev")(function*(
   params: JevParams,
 ): Effect.fn.Return<JevResult, unknown> {
   const spec = DECISION_MODELS[params.canonicalModel];

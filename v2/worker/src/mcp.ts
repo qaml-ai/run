@@ -82,7 +82,9 @@ const decodeRemoteTool = Schema.decodeUnknownOption(Schema.Struct({
   inputSchema: Schema.optionalKey(Schema.NullOr(unknownRecord)),
 }));
 const decodeToolText = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+const hasText = Schema.is(Schema.Struct({ text: Schema.String }));
 const decoder = new TextDecoder();
+const rpcIo = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: (cause) => cause });
 
 const mcpRpcCall = Effect.fn("Mcp.rpcCall")(function*(
   server: McpServerSpec,
@@ -92,10 +94,9 @@ const mcpRpcCall = Effect.fn("Mcp.rpcCall")(function*(
 ): Effect.fn.Return<Record<string, unknown>, unknown, EgressHttpClient> {
   const egress = yield* EgressHttpClient;
   // Opened here, for this request only (V2-L16).
-  const opened = yield* Effect.tryPromise({
-    try: () => openToolHeaders(identity.env, identity.agent.tenantId, { kind: "mcp", name: server.name }, server.headers),
-    catch: (cause) => cause,
-  });
+  const opened = yield* rpcIo(() =>
+    openToolHeaders(identity.env, identity.agent.tenantId, { kind: "mcp", name: server.name }, server.headers),
+  );
   const headers = new Headers({
     "Content-Type": "application/json",
     Accept: "application/json, text/event-stream",
@@ -110,10 +111,7 @@ const mcpRpcCall = Effect.fn("Mcp.rpcCall")(function*(
       return yield* Effect.fail(new ApiError(400, "invalid_tool_auth", "Unsupported MCP authentication"));
     }
     const audience = server.audience ?? `${safeUrl.origin}${safeUrl.pathname}`;
-    const token = yield* Effect.tryPromise({
-      try: () => signToolIdentity(identity.env, identity.agent, audience, identity.call),
-      catch: (cause) => cause,
-    });
+    const token = yield* rpcIo(() => signToolIdentity(identity.env, identity.agent, audience, identity.call));
     headers.set("Authorization", `Bearer ${token}`);
   }
 
@@ -160,10 +158,9 @@ const mcpRpcCall = Effect.fn("Mcp.rpcCall")(function*(
   let { response, bytes } = yield* send(Boolean(oauthRef && urlKey));
   // A vault `mcp_oauth` server that rejects the token: ask for a refreshed one and retry once (compat/vault-oauth.ts).
   if (response.status === 401 && oauthRef && urlKey) {
-    const authorization = yield* Effect.tryPromise({
-      try: () => authorizationAfter401(identity.env, identity.agent.tenantId, oauthRef, urlKey, headers.get("Authorization") ?? undefined),
-      catch: (cause) => cause,
-    });
+    const authorization = yield* rpcIo(() =>
+      authorizationAfter401(identity.env, identity.agent.tenantId, oauthRef, urlKey, headers.get("Authorization") ?? undefined),
+    );
     headers.set("Authorization", authorization);
     ({ response, bytes } = yield* send(false));
   }
@@ -176,16 +173,11 @@ const mcpRpcCall = Effect.fn("Mcp.rpcCall")(function*(
   let rpc: typeof rpcResponseSchema.Type = null;
   if (response.headers["content-type"]?.includes("text/event-stream")) {
     for (const line of raw.split(/\r?\n/)) {
-      if (line.startsWith("data:")) {
-        const candidate = line.slice(5).trim();
-        if (!candidate || candidate === "[DONE]") continue;
-        const parsed = Option.getOrUndefined(decodeRpcFrame(candidate));
-        if (parsed === undefined) {
-          // ignore partial frames
-          continue;
-        }
-        if (parsed?.result || parsed?.error) rpc = parsed;
-      }
+      if (!line.startsWith("data:")) continue;
+      const candidate = line.slice(5).trim();
+      if (!candidate || candidate === "[DONE]") continue;
+      const parsed = Option.getOrUndefined(decodeRpcFrame(candidate));
+      if (parsed?.result || parsed?.error) rpc = parsed;
     }
   } else {
     rpc = yield* decodeRpcResponse(raw);
@@ -292,8 +284,7 @@ const invokeMcpToolEffect = Effect.fn("Mcp.invokeTool")(function*(
     return yield* Effect.fail(new McpInputRequired(entry[0], entry[1], state));
   }
   if (Array.isArray(result.content)) {
-    const texts = result.content.flatMap((item: unknown) =>
-      item && typeof item === "object" && "text" in item && typeof item.text === "string" ? [item.text] : []);
+    const texts = result.content.flatMap((item: unknown) => hasText(item) ? [item.text] : []);
     if (result.isError) {
       return yield* Effect.fail(new Error(texts.join("\n") || "MCP tool returned error"));
     }

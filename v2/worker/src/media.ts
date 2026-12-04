@@ -37,9 +37,52 @@ const assertPlatformBalance = Effect.fn("Media.assertPlatformBalance")(function*
   yield* mediaIo(() => withFundingReport(env, { tenantId, billing: "platform", surface: "media" }, () => assertPlatformFunds(profile, undefined, firstParty)));
 });
 
-const isNonBlankString = Schema.is(Schema.String.check(Schema.makeFilter((value) => value.trim().length > 0)));
+const NonBlankString = Schema.String.check(Schema.makeFilter((value) => value.trim().length > 0));
+const isNonBlankString = Schema.is(NonBlankString);
+const isString = Schema.is(Schema.String);
+const trimmed = (value: unknown) => isNonBlankString(value) ? value.trim() : undefined;
+const stringValue = (value: unknown) => isString(value) ? value : undefined;
+const ImageRequest = Schema.is(Schema.Struct({
+  prompt: NonBlankString,
+  model: Schema.optionalKey(Schema.Unknown),
+  size: Schema.optionalKey(Schema.Unknown),
+  quality: Schema.optionalKey(Schema.Unknown),
+  background: Schema.optionalKey(Schema.Unknown),
+  images: Schema.optionalKey(Schema.Unknown),
+}));
+const ReferenceImage = Schema.is(Schema.Struct({
+  data: Schema.optionalKey(Schema.Unknown), mediaType: Schema.optionalKey(Schema.Unknown),
+}));
 
-// The handlers interpret upstream status and consume the response in their native format.
+const openAiMedia = Effect.fn("Media.openAi")(function*(
+  env: Env, tenantId: string, model: string, surface: "transcription" | "speech" | "images",
+) {
+  const tenant = getTenantStub(env, tenantId);
+  const cred = yield* mediaIo(() => tenant.getProviderSecret("openai"));
+  const apiKey = cred ? cred.apiKey : env.OPENAI_API_KEY; // A tenant record never borrows the platform key.
+  const mock = isMockModel(model);
+  yield* assertMockModelAllowedEffect(env, model, () => getTenantStub(env, tenantId).mockModelsAllowed());
+  if (!mock && !apiKey) return yield* mediaError(503, "missing_provider_key", `No OpenAI API key is configured for ${surface}`);
+  return { cred, apiKey, platformKey: !cred, useUpstream: !mock };
+});
+
+// MONEY: await the charge before sending a terminal response. BYOK records usage at zero platform cost.
+function settleMediaUsage(
+  env: Env, tenantId: string, platformKey: boolean, surface: string,
+  usage: { refId: string; model: string; costUsd: number; inputTokens?: number; outputTokens?: number; note?: string },
+) {
+  return mediaIo(() => settleUsageNow(env, tenantId, {
+    inputTokens: 0,
+    outputTokens: 0,
+    note: surface,
+    ...usage,
+    responseCount: 0,
+    vmMs: 0,
+    costUsd: platformKey ? usage.costUsd : 0,
+    ...(platformKey ? {} : { byok: true }),
+  }, surface));
+}
+
 const fetchMediaResponse = Effect.fn("Media.fetchResponse")((url: string, init: RequestInit) => Effect.tryPromise({
   try: (signal) => fetch(url, { ...init, signal: withDeadline(EGRESS_DEADLINES.mediaMs, signal) }),
   catch: mediaIoError,
@@ -48,6 +91,28 @@ const fetchMediaResponse = Effect.fn("Media.fetchResponse")((url: string, init: 
 function mediaFetchFailure(code: string, fallback: string) {
   return ({ cause }: InternalDefectError) => mediaError(502, code, cause instanceof Error ? cause.message : fallback);
 }
+
+const checkOpenAiResponse = Effect.fn("Media.checkOpenAiResponse")(function*(
+  response: Response, operation: string, code: string, preserveStatus = false,
+) {
+  if (response.ok) return response;
+  const message = yield* mediaIo(() => extractUpstreamErrorMessage(response, `Upstream ${operation} failed (${response.status})`));
+  const status = preserveStatus || response.status < 500 ? response.status : 502;
+  return yield* mediaError(status, code, message);
+});
+
+const putMedia = Effect.fn("Media.put")(function*(
+  env: Env, tenantId: string, key: string, bytes: Uint8Array, contentType: string,
+  metadata: () => Record<string, string>,
+) {
+  const bucket = yield* requireProductionBindingEffect(env, "MEDIA_BUCKET", env.MEDIA_BUCKET);
+  if (bucket) {
+    yield* mediaIo(() => abuseMeteredBucket(env, tenantId, bucket).put(key, bytes, {
+      httpMetadata: { contentType },
+      customMetadata: { tenantId, ...metadata() },
+    }));
+  }
+});
 
 const downloadGeneratedImage = Effect.fn("Media.downloadGeneratedImage")(function*(url: string) {
   const egress = yield* EgressHttpClient;
@@ -215,27 +280,16 @@ function resolveAudioFileMeta(
 
 async function extractUpstreamErrorMessage(res: Response, fallback: string): Promise<string> {
   const raw = await res.text().catch(() => "");
-  if (!raw.trim()) return fallback;
+  const text = raw.trim();
+  if (!text) return fallback;
   try {
     const parsed = JSON.parse(raw) as { error?: { message?: unknown } | string; message?: unknown };
-    if (typeof parsed.error === "string" && parsed.error.trim()) {
-      return parsed.error.trim().slice(0, 500);
-    }
-    if (
-      parsed.error &&
-      typeof parsed.error === "object" &&
-      typeof parsed.error.message === "string" &&
-      parsed.error.message.trim()
-    ) {
-      return parsed.error.message.trim().slice(0, 500);
-    }
-    if (typeof parsed.message === "string" && parsed.message.trim()) {
-      return parsed.message.trim().slice(0, 500);
-    }
+    const nested = isString(parsed.error) ? parsed.error : parsed.error?.message;
+    return (trimmed(nested) ?? trimmed(parsed.message) ?? text).slice(0, 500);
   } catch {
     // Plain text error response
+    return text.slice(0, 500);
   }
-  return raw.trim().slice(0, 500);
 }
 
 function parseReferenceImages(raw: unknown): Array<{ bytes: Uint8Array; mediaType: string; filename: string }> {
@@ -243,7 +297,6 @@ function parseReferenceImages(raw: unknown): Array<{ bytes: Uint8Array; mediaTyp
   if (!Array.isArray(raw)) {
     throw new ApiError(400, "invalid_request", "`images` must be an array of { data, mediaType? } objects");
   }
-  if (raw.length === 0) return [];
   if (raw.length > MAX_EDIT_IMAGES) {
     throw new ApiError(400, "invalid_request", `At most ${MAX_EDIT_IMAGES} reference images may be provided`);
   }
@@ -252,24 +305,19 @@ function parseReferenceImages(raw: unknown): Array<{ bytes: Uint8Array; mediaTyp
   let totalDecodedBytes = 0;
   const parsed: Array<{ bytes: Uint8Array; mediaType: string; filename: string }> = [];
 
-  for (let i = 0; i < raw.length; i++) {
-    const item = raw[i];
-    if (!item || typeof item !== "object" || Array.isArray(item)) {
+  for (const [i, item] of raw.entries()) {
+    if (!ReferenceImage(item)) {
       throw new ApiError(400, "invalid_request", "Each image must be an object with base64 `data`");
     }
-    const { data: rawData, mediaType: rawMediaType } = item as { data?: unknown; mediaType?: unknown };
-    if (typeof rawData !== "string" || !rawData.trim()) {
+    const { data: rawData, mediaType: rawMediaType } = item;
+    if (!isNonBlankString(rawData)) {
       throw new ApiError(400, "invalid_request", "Each image must have non-empty base64 `data`");
     }
-    let mediaType = "image/png";
-    if (rawMediaType !== undefined) {
-      if (typeof rawMediaType !== "string") {
-        throw new ApiError(400, "invalid_request", "Each image `mediaType` must be a valid `image/*` MIME type");
-      }
-      mediaType = rawMediaType.split(";")[0]!.trim().toLowerCase();
-      if (!IMAGE_MEDIA_TYPE_RE.test(mediaType)) {
-        throw new ApiError(400, "invalid_request", "Each image `mediaType` must be a valid `image/*` MIME type");
-      }
+    const mediaType = rawMediaType === undefined
+      ? "image/png"
+      : stringValue(rawMediaType)?.split(";")[0]?.trim().toLowerCase();
+    if (!mediaType || !IMAGE_MEDIA_TYPE_RE.test(mediaType)) {
+      throw new ApiError(400, "invalid_request", "Each image `mediaType` must be a valid `image/*` MIME type");
     }
 
     const compactLen = rawData.replace(/\s+/g, "").length;
@@ -319,7 +367,7 @@ function synthesizeSilentWav(durationMs = 200): Uint8Array {
   return new Uint8Array(buf);
 }
 
-export const handleTranscriptionRequestEffect = Effect.fn("Media.transcribe")(function*(
+const handleTranscriptionRequestEffect = Effect.fn("Media.transcribe")(function*(
   env: Env,
   tenantId: string,
   req: Request,
@@ -337,19 +385,12 @@ export const handleTranscriptionRequestEffect = Effect.fn("Media.transcribe")(fu
     const fileEntry = form.get("file");
     if (fileEntry && typeof fileEntry === "object" && "arrayBuffer" in fileEntry) {
       audioBytes = new Uint8Array(yield* mediaIo(() => fileEntry.arrayBuffer()));
-      if ("name" in fileEntry && typeof fileEntry.name === "string" && fileEntry.name.trim()) {
-        explicitFilename = fileEntry.name.trim();
-      }
-      if ("type" in fileEntry && typeof fileEntry.type === "string" && fileEntry.type.trim()) {
-        explicitContentType = fileEntry.type.trim();
-      }
+      explicitFilename = trimmed(fileEntry.name);
+      explicitContentType = trimmed(fileEntry.type);
     }
-    const m = form.get("model");
-    if (typeof m === "string" && m.trim()) model = m.trim();
-    const prompt = form.get("prompt");
-    if (typeof prompt === "string") hintText = prompt;
-    const lang = form.get("language");
-    if (typeof lang === "string" && lang.trim()) language = lang.trim();
+    model = trimmed(form.get("model")) ?? model;
+    hintText = stringValue(form.get("prompt")) ?? hintText;
+    language = trimmed(form.get("language")) ?? language;
   } else {
     const json = (yield* mediaIo(() => req.json().catch(() => ({})))) as {
       audioBase64?: unknown;
@@ -361,35 +402,18 @@ export const handleTranscriptionRequestEffect = Effect.fn("Media.transcribe")(fu
       language?: unknown;
       text?: unknown;
     };
-    if (typeof json.audioBase64 === "string" && json.audioBase64.trim()) {
-      audioBytes = decodeBase64(json.audioBase64, "audioBase64");
-    }
-    if (typeof json.filename === "string" && json.filename.trim()) {
-      explicitFilename = json.filename.trim();
-    }
-    if (typeof json.contentType === "string" && json.contentType.trim()) {
-      explicitContentType = json.contentType.trim();
-    } else if (typeof json.mimeType === "string" && json.mimeType.trim()) {
-      explicitContentType = json.mimeType.trim();
-    }
-    if (typeof json.model === "string" && json.model.trim()) model = json.model.trim();
-    if (typeof json.language === "string" && json.language.trim()) language = json.language.trim();
-    if (typeof json.text === "string") hintText = json.text;
-    else if (typeof json.prompt === "string") hintText = json.prompt;
+    if (isNonBlankString(json.audioBase64)) audioBytes = decodeBase64(json.audioBase64, "audioBase64");
+    explicitFilename = trimmed(json.filename);
+    explicitContentType = trimmed(json.contentType) ?? trimmed(json.mimeType);
+    model = trimmed(json.model) ?? model;
+    language = trimmed(json.language) ?? language;
+    hintText = stringValue(json.text) ?? stringValue(json.prompt) ?? hintText;
   }
 
   const { filename, contentType } = resolveAudioFileMeta(explicitFilename, explicitContentType);
   const mediaId = randomId("aud", 8);
 
-  const tenantStub = getTenantStub(env, tenantId);
-  const cred = yield* mediaIo(() => tenantStub.getProviderSecret("openai"));
-  const apiKey = cred ? cred.apiKey : env.OPENAI_API_KEY; // a tenant record never borrows the platform key
-  const platformKey = !cred;
-  const mock = isMockModel(model);
-  yield* assertMockModelAllowedEffect(env, model, () => getTenantStub(env, tenantId).mockModelsAllowed());
-  // No key is an error, never a made-up transcript.
-  if (!mock && !apiKey) return yield* mediaError(503, "missing_provider_key", "No OpenAI API key is configured for transcription");
-  const useUpstream = !mock;
+  const { cred, apiKey, platformKey, useUpstream } = yield* openAiMedia(env, tenantId, model, "transcription");
   const ratePerMinute = TRANSCRIPTION_USD_PER_MINUTE[model];
   if (useUpstream && platformKey && ratePerMinute === undefined) {
     return yield* mediaError(400, "model_price_unknown", `Transcription model '${model}' has no known price on platform credits; use ${Object.keys(TRANSCRIPTION_USD_PER_MINUTE).join(", ")}, or your own OpenAI key`);
@@ -402,13 +426,8 @@ export const handleTranscriptionRequestEffect = Effect.fn("Media.transcribe")(fu
     yield* assertPlatformBalance(env, tenantId);
   }
 
-  const bucket = yield* requireProductionBindingEffect(env, "MEDIA_BUCKET", env.MEDIA_BUCKET);
-  if (bucket) {
-    yield* mediaIo(() => abuseMeteredBucket(env, tenantId, bucket).put(`${tenantId}/transcriptions/${mediaId}/${filename}`, audioBytes, {
-      httpMetadata: { contentType },
-      customMetadata: { tenantId, model, createdAt: String(Date.now()) },
-    }));
-  }
+  yield* putMedia(env, tenantId, `${tenantId}/transcriptions/${mediaId}/${filename}`, audioBytes, contentType,
+    () => ({ model, createdAt: String(Date.now()) }));
 
   if (useUpstream && apiKey) {
     const base = openAiBase(env, cred);
@@ -423,15 +442,10 @@ export const handleTranscriptionRequestEffect = Effect.fn("Media.transcribe")(fu
       method: "POST",
       headers: { Authorization: `Bearer ${apiKey}` },
       body: fd,
-    }).pipe(Effect.mapError(mediaFetchFailure("transcription_failed", "Upstream transcription request failed")));
-
-    if (!upstream.ok) {
-      const errMsg = yield* mediaIo(() => extractUpstreamErrorMessage(
-        upstream,
-        `Upstream transcription failed (${upstream.status})`,
-      ));
-      return yield* mediaError(upstream.status, "transcription_failed", errMsg);
-    }
+    }).pipe(
+      Effect.mapError(mediaFetchFailure("transcription_failed", "Upstream transcription request failed")),
+      Effect.flatMap((response) => checkOpenAiResponse(response, "transcription", "transcription_failed", true)),
+    );
 
     const data = (yield* mediaIo(() => upstream.json())) as {
       text?: string;
@@ -452,17 +466,9 @@ export const handleTranscriptionRequestEffect = Effect.fn("Media.transcribe")(fu
     // MONEY: the response is the terminal state; it is not sent until TenantDO acknowledged the charge.
     // Tenants on their own OpenAI key pay the provider directly: the platform charge is $0 (catalog cost
     // stays in the response for the caller's information), and usage is recorded as own-key.
-    yield* mediaIo(() => settleUsageNow(env, tenantId, {
-      responseCount: 0,
-      refId: `tr:${mediaId}`,
-      model,
-      inputTokens: 0,
-      outputTokens: 0,
-      vmMs: 0,
-      costUsd: platformKey ? costUsd : 0,
-      note: "POST /v2/transcriptions",
-      ...(platformKey ? {} : { byok: true }),
-    }, "POST /v2/transcriptions"));
+    yield* settleMediaUsage(env, tenantId, platformKey, "POST /v2/transcriptions", {
+      refId: `tr:${mediaId}`, model, costUsd,
+    });
 
     return jsonResponse({
       id: mediaId,
@@ -519,7 +525,7 @@ export const TRANSCRIPTION_USD_PER_MINUTE: Record<string, number> = {
   "whisper-1": 0.006,
 }
 
-export const handleSpeechRequestEffect = Effect.fn("Media.speech")(function*(
+const handleSpeechRequestEffect = Effect.fn("Media.speech")(function*(
   env: Env,
   tenantId: string,
   req: Request,
@@ -531,7 +537,7 @@ export const handleSpeechRequestEffect = Effect.fn("Media.speech")(function*(
     model?: string;
     format?: "mp3" | "wav" | "pcm";
   };
-  const speechInput = typeof body.input === "string" ? body.input : typeof body.text === "string" ? body.text : "";
+  const speechInput = stringValue(body.input) ?? stringValue(body.text);
   if (!isNonBlankString(speechInput)) {
     return yield* mediaError(400, "invalid_request", "`input` or `text` is required");
   }
@@ -540,14 +546,7 @@ export const handleSpeechRequestEffect = Effect.fn("Media.speech")(function*(
   const voice = body.voice || "alloy";
   const mediaId = randomId("tts", 8);
 
-  const cred = yield* mediaIo(() => getTenantStub(env, tenantId).getProviderSecret("openai"));
-  const apiKey = cred ? cred.apiKey : env.OPENAI_API_KEY; // a tenant record never borrows the platform key
-  const platformKey = !cred;
-  const mock = isMockModel(model);
-  yield* assertMockModelAllowedEffect(env, model, () => getTenantStub(env, tenantId).mockModelsAllowed());
-  // No key is an error, never a silent clip.
-  if (!mock && !apiKey) return yield* mediaError(503, "missing_provider_key", "No OpenAI API key is configured for speech");
-  const useUpstream = !mock;
+  const { cred, apiKey, platformKey, useUpstream } = yield* openAiMedia(env, tenantId, model, "speech");
   if (useUpstream && platformKey && speechCostUsd(model, 0) === null) {
     return yield* mediaError(400, "model_price_unknown", `Speech model '${model}' has no known price on platform credits; use ${Object.keys(SPEECH_USD_PER_MILLION_CHARS).join(", ")}, or your own OpenAI key`);
   }
@@ -573,40 +572,25 @@ export const handleSpeechRequestEffect = Effect.fn("Media.speech")(function*(
         input: speechInput,
         response_format: body.format ?? "mp3",
       }),
-    }).pipe(Effect.mapError(mediaFetchFailure("speech_failed", "Upstream speech request failed")));
-    if (!upstream.ok) {
-      const errMsg = yield* mediaIo(() => extractUpstreamErrorMessage(upstream, `Upstream speech failed (${upstream.status})`));
-      return yield* mediaError(upstream.status >= 500 ? 502 : upstream.status, "speech_failed", errMsg);
-    }
+    }).pipe(
+      Effect.mapError(mediaFetchFailure("speech_failed", "Upstream speech request failed")),
+      Effect.flatMap((response) => checkOpenAiResponse(response, "speech", "speech_failed")),
+    );
     audioBytes = new Uint8Array(yield* mediaIo(() => upstream.arrayBuffer()));
     contentType = upstream.headers.get("content-type") || "audio/mpeg";
     // Tenants on their own OpenAI key pay the provider directly (usage is still metered, like voice calls).
     costUsd = platformKey ? speechCostUsd(model, speechInput.length)! : 0;
     // MONEY: the response is the terminal state; it is not sent until TenantDO acknowledged the charge.
-    yield* mediaIo(() => settleUsageNow(env, tenantId, {
-      responseCount: 0,
-      refId: `tts:${mediaId}`,
-      model,
-      inputTokens: speechInput.length,
-      outputTokens: 0,
-      vmMs: 0,
-      costUsd,
-      note: "POST /v2/speech",
-      ...(platformKey ? {} : { byok: true }),
-    }, "POST /v2/speech"));
+    yield* settleMediaUsage(env, tenantId, platformKey, "POST /v2/speech", {
+      refId: `tts:${mediaId}`, model, costUsd, inputTokens: speechInput.length,
+    });
   } else {
     // A mock model only (refused in production): a silent clip, never billed.
     audioBytes = synthesizeSilentWav(250);
     contentType = "audio/wav";
   }
 
-  const bucket = yield* requireProductionBindingEffect(env, "MEDIA_BUCKET", env.MEDIA_BUCKET);
-  if (bucket) {
-    yield* mediaIo(() => abuseMeteredBucket(env, tenantId, bucket).put(`speech/${mediaId}`, audioBytes, {
-      httpMetadata: { contentType },
-      customMetadata: { tenantId, voice, model },
-    }));
-  }
+  yield* putMedia(env, tenantId, `speech/${mediaId}`, audioBytes, contentType, () => ({ voice, model }));
 
   return new Response(audioBytes as BufferSource, {
     status: 200,
@@ -622,42 +606,25 @@ export async function handleSpeechRequest(env: Env, tenantId: string, req: Reque
   return runMediaOperation(handleSpeechRequestEffect(env, tenantId, req));
 }
 
-export const handleImageGenerateRequestEffect = Effect.fn("Media.generateImage")(function*(
+const handleImageGenerateRequestEffect = Effect.fn("Media.generateImage")(function*(
   env: Env,
   tenantId: string,
   req: Request,
 ) {
-  const body = (yield* mediaIo(() => req.json().catch(() => null))) as {
-    prompt?: unknown;
-    model?: unknown;
-    size?: unknown;
-    quality?: unknown;
-    background?: unknown;
-    images?: unknown;
-  } | null;
-  if (!body || typeof body !== "object" || !isNonBlankString(body.prompt)) {
+  const body: unknown = yield* mediaIo(() => req.json().catch(() => null));
+  if (!ImageRequest(body)) {
     return yield* mediaError(400, "invalid_request", "`prompt` is required");
   }
 
   const prompt = body.prompt;
-  const requestedModel = typeof body.model === "string" && body.model.trim() ? body.model.trim() : "";
-  const size = typeof body.size === "string" && body.size.trim() ? body.size.trim() : "1024x1024";
-  const quality = typeof body.quality === "string" && body.quality.trim() ? body.quality.trim() : undefined;
-  const background = typeof body.background === "string" && body.background.trim() ? body.background.trim() : undefined;
+  const size = trimmed(body.size) ?? "1024x1024";
+  const quality = trimmed(body.quality);
+  const background = trimmed(body.background);
   const referenceImages = parseReferenceImages(body.images);
 
   const imageId = randomId("img", 8);
-  const tenantStub = getTenantStub(env, tenantId);
-  const cred = yield* mediaIo(() => tenantStub.getProviderSecret("openai"));
-  const apiKey = cred ? cred.apiKey : env.OPENAI_API_KEY; // a tenant record never borrows the platform key
-  const platformKey = !cred;
-  // The requested model exactly; with none, the documented default. Never rewritten to another model.
-  const model = requestedModel || DEFAULT_IMAGE_MODEL;
-  const mock = isMockModel(model);
-  yield* assertMockModelAllowedEffect(env, model, () => getTenantStub(env, tenantId).mockModelsAllowed());
-  // No key is an error, never a placeholder image.
-  if (!mock && !apiKey) return yield* mediaError(503, "missing_provider_key", "No OpenAI API key is configured for images");
-  const useUpstream = !mock;
+  const model = trimmed(body.model) ?? DEFAULT_IMAGE_MODEL;
+  const { cred, apiKey, platformKey, useUpstream } = yield* openAiMedia(env, tenantId, model, "images");
   const imagePrice = IMAGE_TOKEN_PRICES[model];
   if (useUpstream && platformKey && !imagePrice) {
     return yield* mediaError(400, "image_model_unsupported", `Image model '${model}' is not offered on platform credits; use ${Object.keys(IMAGE_TOKEN_PRICES).join(", ")}, or your own OpenAI key`);
@@ -677,18 +644,20 @@ export const handleImageGenerateRequestEffect = Effect.fn("Media.generateImage")
     const isGptImageModel = modelLower.startsWith("gpt-image-") || modelLower.includes("/gpt-image-");
 
     const upstream = yield* Effect.try({ try: (): [string, RequestInit] => {
+      const settings = {
+        ...(quality ? { quality } : {}),
+        ...(background ? { background } : {}),
+      };
+      const format = isGptImageModel ? {} : { response_format: "b64_json" };
       if (referenceImages.length > 0) {
         const fd = new FormData();
         const fieldName = referenceImages.length === 1 ? "image" : "image[]";
         for (const img of referenceImages) {
           fd.append(fieldName, new Blob([img.bytes as BufferSource], { type: img.mediaType }), img.filename);
         }
-        fd.append("model", model);
-        fd.append("prompt", prompt);
-        fd.append("size", size);
-        if (quality) fd.append("quality", quality);
-        if (background) fd.append("background", background);
-        if (!isGptImageModel) fd.append("response_format", "b64_json");
+        for (const [name, value] of Object.entries({ model, prompt, size, ...settings, ...format })) {
+          if (value !== undefined) fd.append(name, value);
+        }
 
         return [`${base}/images/edits`, {
           method: "POST",
@@ -696,38 +665,20 @@ export const handleImageGenerateRequestEffect = Effect.fn("Media.generateImage")
           body: fd,
         }];
       } else {
-        const payload: Record<string, unknown> = {
-          model,
-          prompt,
-          size,
-        };
-        if (!isGptImageModel) {
-          payload.response_format = "b64_json";
-        }
-        if (quality) payload.quality = quality;
-        if (background) payload.background = background;
-
         return [`${base}/images/generations`, {
           method: "POST",
           headers: {
             Authorization: `Bearer ${apiKey}`,
             "Content-Type": "application/json",
           },
-          body: JSON.stringify(payload),
+          body: JSON.stringify({ model, prompt, size, ...format, ...settings }),
         }];
       }
     }, catch: mediaIoError }).pipe(
       Effect.flatMap(([url, init]) => fetchMediaResponse(url, init)),
       Effect.mapError(mediaFetchFailure("image_generation_failed", "Upstream image request failed")),
+      Effect.flatMap((response) => checkOpenAiResponse(response, "image generation", "image_generation_failed")),
     );
-
-    if (!upstream.ok) {
-      const errMsg = yield* mediaIo(() => extractUpstreamErrorMessage(
-        upstream,
-        `Upstream image generation failed (${upstream.status})`,
-      ));
-      return yield* mediaError(upstream.status >= 500 ? 502 : upstream.status, "image_generation_failed", errMsg);
-    }
 
     const json = (yield* mediaIo(() => upstream.json()).pipe(
       Effect.mapError(mediaFetchFailure("image_generation_failed", "Failed to read upstream image response")),
@@ -747,20 +698,13 @@ export const handleImageGenerateRequestEffect = Effect.fn("Media.generateImage")
       // a new generation and a new charge.
       // Tenants on their own OpenAI key pay the provider directly: the platform charge is $0 (catalog cost
       // stays in the response for the caller's information), and usage is recorded as own-key.
-      yield* mediaIo(() => settleUsageNow(env, tenantId, {
-        responseCount: 0,
-        refId: `img:${imageId}`,
-        model,
-        inputTokens: usageTokens.inputTokens,
-        outputTokens: usageTokens.outputTokens,
-        vmMs: 0,
-        costUsd: platformKey ? costUsd : 0,
-        note: referenceImages.length > 0 ? "POST /v2/images (edit)" : "POST /v2/images",
-        ...(platformKey ? {} : { byok: true }),
-      }, "POST /v2/images"));
+      yield* settleMediaUsage(env, tenantId, platformKey, "POST /v2/images", {
+        refId: `img:${imageId}`, model, costUsd, ...usageTokens,
+        ...(referenceImages.length > 0 ? { note: "POST /v2/images (edit)" } : {}),
+      });
     }
     const first = json.data?.[0];
-    if (typeof first?.b64_json === "string" && first.b64_json.trim()) {
+    if (isNonBlankString(first?.b64_json)) {
       imageBytes = decodeBase64(first.b64_json, "upstream image b64_json");
     } else if (isNonBlankString(first?.url)) {
       imageBytes = yield* downloadGeneratedImage(first.url);
@@ -777,18 +721,9 @@ export const handleImageGenerateRequestEffect = Effect.fn("Media.generateImage")
   }
   const contentType = header.mimeType;
 
-  const bucket = yield* requireProductionBindingEffect(env, "MEDIA_BUCKET", env.MEDIA_BUCKET);
-  if (bucket) {
-    yield* mediaIo(() => abuseMeteredBucket(env, tenantId, bucket).put(`images/${imageId}`, imageBytes, {
-      httpMetadata: { contentType },
-      customMetadata: {
-        tenantId,
-        prompt: prompt.slice(0, 256),
-        model,
-        createdAt: String(Date.now()),
-      },
-    }));
-  }
+  yield* putMedia(env, tenantId, `images/${imageId}`, imageBytes, contentType, () => ({
+    prompt: prompt.slice(0, 256), model, createdAt: String(Date.now()),
+  }));
 
   return jsonResponse({
     id: imageId,
@@ -803,7 +738,7 @@ export async function handleImageGenerateRequest(env: Env, tenantId: string, req
   return runMediaOperation(handleImageGenerateRequestEffect(env, tenantId, req).pipe(Effect.provide(EgressHttpClient.layer)));
 }
 
-export const handleImageGetRequestEffect = Effect.fn("Media.getImage")(function*(
+const handleImageGetRequestEffect = Effect.fn("Media.getImage")(function*(
   env: Env,
   imageId: string,
   tenantId?: string,
@@ -824,12 +759,12 @@ export const handleImageGetRequestEffect = Effect.fn("Media.getImage")(function*
   });
   if (obj.customMetadata?.source === "upload") {
     let maxAge = MEDIA_SIGNED_URL_TTL_SECONDS;
-    const hasSignedParams = Boolean(signed?.exp && signed?.sig);
-    if (tenantId && ownerTenant === tenantId && !signed?.requireSignedUrl) {
-      // Authorized owner tenant with media-read scope
-    } else if (hasSignedParams && ownerTenant) {
-      const verified = yield* verifyMediaUrlSignatureEffect(env, imageId, ownerTenant, signed?.exp, signed?.sig);
-      if (!verified.valid) {
+    const authorizedOwner = tenantId && ownerTenant === tenantId && !signed?.requireSignedUrl;
+    if (!authorizedOwner) {
+      const verified = signed?.exp && signed.sig && ownerTenant
+        ? yield* verifyMediaUrlSignatureEffect(env, imageId, ownerTenant, signed.exp, signed.sig)
+        : undefined;
+      if (!verified?.valid) {
         if (tenantId && ownerTenant !== tenantId) {
           return yield* mediaError(404, "media_not_found", `Media '${imageId}' not found`);
         }
@@ -839,14 +774,6 @@ export const handleImageGetRequestEffect = Effect.fn("Media.getImage")(function*
         return yield* mediaError(401, "unauthorized", "Authentication or valid signed URL required for uploaded media");
       }
       maxAge = Math.min(MEDIA_SIGNED_URL_TTL_SECONDS, verified.remainingSeconds);
-    } else {
-      if (tenantId && (!ownerTenant || ownerTenant !== tenantId)) {
-        return yield* mediaError(404, "media_not_found", `Media '${imageId}' not found`);
-      }
-      if (signed?.requireSignedUrl) {
-        return yield* mediaError(403, "forbidden", "Missing required scope: media:read");
-      }
-      return yield* mediaError(401, "unauthorized", "Authentication or valid signed URL required for uploaded media");
     }
     headers.set("Cache-Control", `private, max-age=${maxAge}`);
     headers.set("Vary", "Authorization");
@@ -886,7 +813,7 @@ function bytesToBase64(bytes: Uint8Array): string {
 
 const MAX_MODERATION_IMAGE_BYTES = 5 * 1024 * 1024;
 
-export const handleImageModerationRequestEffect = Effect.fn("Media.moderateImage")(function*(
+const handleImageModerationRequestEffect = Effect.fn("Media.moderateImage")(function*(
   env: Env,
   tenantId: string,
   req: Request,
@@ -1005,7 +932,7 @@ const BUILTIN_VOICES: Record<Exclude<VoiceProvider, "elevenlabs">, Array<{ id: s
   ],
 };
 
-export const handleVoiceSearchRequestEffect = Effect.fn("Media.searchVoices")(function*(
+const handleVoiceSearchRequestEffect = Effect.fn("Media.searchVoices")(function*(
   env: Env,
   tenantId: string,
   req: Request,
@@ -1088,17 +1015,18 @@ export const handleVoiceSearchRequestEffect = Effect.fn("Media.searchVoices")(fu
         ["use_case", v.use_case],
         ["language", v.language],
       ] as const) {
-        if (typeof val === "string" && val.trim()) labels[k] = val.trim();
+        const label = trimmed(val);
+        if (label) labels[k] = label;
       }
       return {
         provider: "elevenlabs",
         id: v.voice_id,
         name: v.name,
-        description: typeof v.description === "string" ? v.description : null,
+        description: stringValue(v.description) ?? null,
         labels,
-        previewUrl: typeof v.preview_url === "string" ? v.preview_url : null,
-        category: typeof v.category === "string" ? v.category : null,
-        publicOwnerId: typeof v.public_owner_id === "string" ? v.public_owner_id : null,
+        previewUrl: stringValue(v.preview_url) ?? null,
+        category: stringValue(v.category) ?? null,
+        publicOwnerId: stringValue(v.public_owner_id) ?? null,
       };
     });
   return jsonResponse({ voices });

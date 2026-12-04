@@ -1,10 +1,11 @@
 import { Buffer } from "node:buffer";
-import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { browserRunQuickAction, type QuickActionName } from "./bindings/browser.ts";
 import { cdpQuickAction, type CdpEndpoint, type CdpSocketOpener } from "./lib/cdp.ts";
 import { imageHeader, imageIntact } from "./lib/image-header.ts";
 import { FILE_LIMITS } from "./lib/limits.ts";
+import { blockedOutboundHostname, canonicalOutboundHostname } from "./lib/webhook-url.ts";
 import { ApiError, type Env, type LlmToolSchema, type ProviderCredentials } from "./types.ts";
 
 export type BrowserEngine = "kitesurf" | "chromium";
@@ -42,177 +43,16 @@ export const BROWSER_LIMITS = Object.freeze({
   maxScreenshotBytes: 15 * 1024 * 1024,
 });
 
-const VALID_WAIT_UNTIL = new Set<BrowserWaitUntil>([
-  "load",
-  "domcontentloaded",
-  "networkidle0",
-  "networkidle2",
-]);
-
-const VALID_SNAPSHOT_FORMATS = new Set<BrowserRunSnapshotFormat>([
-  "content",
-  "screenshot",
-  "markdown",
-  "accessibilityTree",
-]);
-
-const BLOCKED_HOSTNAMES = new Set([
-  "localhost",
-  "localhost.localdomain",
-  "ip6-localhost",
-  "ip6-loopback",
-  "metadata",
-  "metadata.goog",
-  "metadata.google.internal",
-  "instance-data",
-  "instance-data.ec2.internal",
-]);
-
-const BLOCKED_HOST_SUFFIXES = [
-  ".localhost",
-  ".local",
-  ".internal",
-  ".localdomain",
-  ".home.arpa",
-];
-
-// Same blocked ranges as src/outbound.ts (private, loopback, CGNAT, link-local / cloud metadata,
-// documentation, benchmarking, multicast, reserved).
-const BLOCKED_V4_CIDRS = [
-  "0.0.0.0/8",
-  "10.0.0.0/8",
-  "100.64.0.0/10",
-  "127.0.0.0/8",
-  "169.254.0.0/16",
-  "172.16.0.0/12",
-  "192.0.0.0/24",
-  "192.0.2.0/24",
-  "192.88.99.0/24",
-  "192.168.0.0/16",
-  "198.18.0.0/15",
-  "198.51.100.0/24",
-  "203.0.113.0/24",
-  "224.0.0.0/4",
-  "240.0.0.0/4",
-] as const;
-
-const BLOCKED_V6_CIDRS = [
-  "::/96",
-  "64:ff9b:1::/48",
-  "100::/64",
-  "2001::/32",
-  "2001:db8::/32",
-  "fc00::/7",
-  "fe80::/10",
-  "fec0::/10",
-  "ff00::/8",
-] as const;
-
-interface CidrRange {
-  bytes: Uint8Array;
-  prefix: number;
-}
-
-function parseIpv4Bytes(text: string): Uint8Array | undefined {
-  const parts = text.split(".");
-  if (parts.length !== 4) return undefined;
-  const out = new Uint8Array(4);
-  for (let i = 0; i < 4; i++) {
-    const part = parts[i];
-    if (!/^(?:0|[1-9]\d{0,2})$/.test(part)) return undefined;
-    const n = Number(part);
-    if (n < 0 || n > 255) return undefined;
-    out[i] = n;
-  }
-  return out;
-}
-
-function parseIpv6Bytes(raw: string): Uint8Array | undefined {
-  if (!raw.includes(":")) return undefined;
-  let text = raw.toLowerCase().split("%")[0];
-  if (!text) return undefined;
-
-  let tail: number[] = [];
-  const dotted = /^(.*:)(\d+\.\d+\.\d+\.\d+)$/.exec(text);
-  if (dotted) {
-    const v4 = parseIpv4Bytes(dotted[2]);
-    if (!v4) return undefined;
-    tail = [(v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]];
-    text = dotted[1].endsWith("::") ? dotted[1] : dotted[1].slice(0, -1);
-  }
-
-  const halves = text.split("::");
-  if (halves.length > 2) return undefined;
-
-  const parseGroups = (part: string | undefined): number[] | undefined => {
-    if (!part) return [];
-    const groups = part.split(":");
-    const nums: number[] = [];
-    for (const g of groups) {
-      if (!/^[0-9a-f]{1,4}$/.test(g)) return undefined;
-      nums.push(parseInt(g, 16));
-    }
-    return nums;
-  };
-
-  const left = parseGroups(halves[0]);
-  const right = halves.length === 2 ? parseGroups(halves[1]) : [];
-  if (!left || !right) return undefined;
-
-  const missing = 8 - left.length - right.length - tail.length;
-  if (halves.length === 2 ? missing < 1 : missing !== 0) return undefined;
-
-  const all = [...left, ...Array<number>(Math.max(0, missing)).fill(0), ...right, ...tail];
-  if (all.length !== 8) return undefined;
-
-  const bytes = new Uint8Array(16);
-  for (let i = 0; i < 8; i++) {
-    bytes[i * 2] = all[i] >> 8;
-    bytes[i * 2 + 1] = all[i] & 0xff;
-  }
-  return bytes;
-}
-
-export function parseIpBytes(address: string): Uint8Array | undefined {
-  return parseIpv4Bytes(address) ?? parseIpv6Bytes(address);
-}
-
-function compileCidr(spec: string): CidrRange {
-  const [addr, bits] = spec.split("/");
-  const bytes = parseIpBytes(addr);
-  const prefix = Number(bits);
-  if (!bytes || !Number.isInteger(prefix) || prefix < 0 || prefix > bytes.length * 8) {
-    throw new Error(`Invalid CIDR range: ${spec}`);
-  }
-  return { bytes, prefix };
-}
-
-function inCidr(bytes: Uint8Array, range: CidrRange): boolean {
-  if (bytes.length !== range.bytes.length) return false;
-  for (let bit = 0; bit < range.prefix; bit += 8) {
-    const mask = range.prefix - bit >= 8 ? 0xff : (0xff << (8 - (range.prefix - bit))) & 0xff;
-    if ((bytes[bit / 8] & mask) !== (range.bytes[bit / 8] & mask)) return false;
-  }
-  return true;
-}
-
-const BUILTIN_BLOCKED_CIDRS = [...BLOCKED_V4_CIDRS, ...BLOCKED_V6_CIDRS].map(compileCidr);
-const IPV4_MAPPED_V6 = compileCidr("::ffff:0:0/96");
-const NAT64_WELL_KNOWN = compileCidr("64:ff9b::/96");
-const SIX_TO_FOUR = compileCidr("2002::/16");
-
-function isBlockedIpBytes(bytes: Uint8Array): boolean {
-  if (BUILTIN_BLOCKED_CIDRS.some((range) => inCidr(bytes, range))) return true;
-  if (bytes.length === 16) {
-    if (inCidr(bytes, IPV4_MAPPED_V6) || inCidr(bytes, NAT64_WELL_KNOWN)) {
-      return isBlockedIpBytes(bytes.slice(12));
-    }
-    if (inCidr(bytes, SIX_TO_FOUR)) {
-      return isBlockedIpBytes(bytes.slice(2, 6));
-    }
-  }
-  return false;
-}
+const isString = Schema.is(Schema.String);
+const isNumber = Schema.is(Schema.Number);
+const textArg = (raw: unknown) => isString(raw) ? raw : undefined;
+const numberArg = (raw: unknown) => isNumber(raw) ? raw : undefined;
+const trimmedText = Schema.decodeUnknownOption(Schema.Trim.check(Schema.isNonEmpty()));
+const parseUrl = Schema.decodeUnknownOption(Schema.URLFromString);
+const isBrowserEngine = Schema.is(Schema.Literals(["kitesurf", "chromium"]));
+const readWaitUntil = Schema.decodeUnknownOption(Schema.Literals(["load", "domcontentloaded", "networkidle0", "networkidle2"]));
+const readImageFormat = Schema.decodeUnknownOption(Schema.Literals(["png", "jpeg", "webp"]));
+const isSnapshotFormat = Schema.is(Schema.Literals(["content", "screenshot", "markdown", "accessibilityTree"]));
 
 /**
  * Validates that a URL is safe to hand to Cloudflare Browser Run:
@@ -221,20 +61,13 @@ function isBlockedIpBytes(bytes: Uint8Array): boolean {
  * - Not localhost, internal/local suffixes, single-label hostnames, or private/loopback/link-local/metadata IP literals
  */
 export function assertSafeBrowserUrl(rawUrl: unknown): URL {
-  if (typeof rawUrl !== "string" || !rawUrl.trim()) {
-    throw new BrowserBlockedUrlError("Browser URL must be a non-empty string");
-  }
-  const trimmed = rawUrl.trim();
+  const trimmed = Option.getOrUndefined(trimmedText(rawUrl));
+  if (trimmed === undefined) throw new BrowserBlockedUrlError("Browser URL must be a non-empty string");
   if (trimmed.length > BROWSER_LIMITS.maxUrlLength) {
     throw new BrowserBlockedUrlError(`Browser URL exceeds ${BROWSER_LIMITS.maxUrlLength} characters`);
   }
-
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new BrowserBlockedUrlError(`Invalid browser URL: ${trimmed.slice(0, 120)}`);
-  }
+  const parsed = Option.getOrUndefined(parseUrl(trimmed));
+  if (!parsed) throw new BrowserBlockedUrlError(`Invalid browser URL: ${trimmed.slice(0, 120)}`);
 
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
     throw new BrowserBlockedUrlError(`Only http:// and https:// URLs are allowed (got ${parsed.protocol})`);
@@ -248,28 +81,13 @@ export function assertSafeBrowserUrl(rawUrl: unknown): URL {
     throw new BrowserBlockedUrlError("Browser URL is missing a hostname");
   }
 
-  // Strip IPv6 brackets and trailing FQDN dots.
-  const host = rawHost.replace(/^\[(.*)\]$/, "$1").replace(/\.+$/, "").toLowerCase();
-  if (!host) {
-    throw new BrowserBlockedUrlError("Browser URL hostname is empty");
-  }
-
-  // Check IP literals (WHATWG URL has already canonicalized decimal/octal/hex/short IPv4 spellings).
-  const ipBytes = parseIpBytes(host);
-  if (ipBytes) {
-    if (isBlockedIpBytes(ipBytes)) {
-      throw new BrowserBlockedUrlError(`Blocked private, loopback, link-local, or reserved IP address: ${host}`);
-    }
-    return parsed;
-  }
-
-  if (BLOCKED_HOSTNAMES.has(host) || BLOCKED_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))) {
-    throw new BrowserBlockedUrlError(`Blocked internal or local hostname: ${host}`);
-  }
-
-  // Reject single-label non-IP hostnames (e.g. "http://redis/", "http://camelfsd:8790/").
-  if (!host.includes(".")) {
-    throw new BrowserBlockedUrlError(`Blocked non-public hostname: ${host}`);
+  const host = canonicalOutboundHostname(rawHost);
+  if (!host) throw new BrowserBlockedUrlError("Browser URL hostname is empty");
+  // WHATWG URL has already canonicalized decimal/octal/hex/short IPv4 spellings.
+  switch (blockedOutboundHostname(host)) {
+    case "ip": throw new BrowserBlockedUrlError(`Blocked private, loopback, link-local, or reserved IP address: ${host}`);
+    case "internal": throw new BrowserBlockedUrlError(`Blocked internal or local hostname: ${host}`);
+    case "non_public": throw new BrowserBlockedUrlError(`Blocked non-public hostname: ${host}`);
   }
 
   return parsed;
@@ -282,13 +100,11 @@ export function resolveBrowserEngine(
   if (requested === undefined || requested === null || requested === "") {
     // Kitesurf is the default engine everywhere; BROWSER_DEFAULT_ENGINE can change it for a deployment.
     const envDefault = env?.BROWSER_DEFAULT_ENGINE?.trim().toLowerCase();
-    if (!envDefault || envDefault === "kitesurf") return "kitesurf";
-    if (envDefault === "chromium") return "chromium";
+    if (!envDefault) return "kitesurf";
+    if (isBrowserEngine(envDefault)) return envDefault;
     throw new ApiError(500, "invalid_browser_engine", `BROWSER_DEFAULT_ENGINE is '${envDefault}': expected "kitesurf" or "chromium"`);
   }
-  if (requested === "kitesurf" || requested === "chromium") {
-    return requested;
-  }
+  if (isBrowserEngine(requested)) return requested;
   throw new ApiError(400, "invalid_browser_engine", `Invalid browser engine '${String(requested)}': expected "kitesurf" or "chromium"`);
 }
 
@@ -525,46 +341,48 @@ export interface BrowserConfig {
   idleTimeoutSeconds?: number;
 }
 
+const isBrowserConfigRecord = Schema.is(Schema.Record(Schema.String, Schema.Unknown));
+const isBrowserProvider = Schema.is(Schema.Literals(["cloudflare", "cdp"]));
+const isBoolean = Schema.is(Schema.Boolean);
+const isBrowserCredentials = Schema.is(Schema.Array(Schema.String.check(
+  Schema.isPattern(/^[a-z0-9][a-z0-9_-]{0,62}$/),
+)).check(Schema.isMaxLength(20)));
+const isBrowserSessionLimit = Schema.is(Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: 10 })));
 const BROWSER_CONFIG_KEYS = ["provider", "engine", "evaluate", "credentials", "maxSessions", "idleTimeoutSeconds"];
 
 /** Validates an agent's or definition's `browser` (400 `invalid_request`); `null` clears it. */
 export function normalizeBrowserConfig(raw: unknown): BrowserConfig | null {
   if (raw === null) return null;
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new ApiError(400, "invalid_request", "`browser` must be an object like { provider: \"cloudflare\", engine: \"kitesurf\" } or null");
+  const invalid = (message: string): never => { throw new ApiError(400, "invalid_request", message); };
+  if (!isBrowserConfigRecord(raw)) {
+    return invalid('`browser` must be an object like { provider: "cloudflare", engine: "kitesurf" } or null');
   }
-  const o = raw as Record<string, unknown>;
-  for (const k of Object.keys(o)) {
-    if (!BROWSER_CONFIG_KEYS.includes(k)) throw new ApiError(400, "invalid_request", `\`browser.${k}\` is not a setting (${BROWSER_CONFIG_KEYS.join(", ")})`);
+  for (const key of Object.keys(raw)) {
+    if (!BROWSER_CONFIG_KEYS.includes(key)) invalid(`\`browser.${key}\` is not a setting (${BROWSER_CONFIG_KEYS.join(", ")})`);
   }
-  if (o.provider !== "cloudflare" && o.provider !== "cdp") {
-    throw new ApiError(400, "invalid_request", "`browser.provider` must be \"cloudflare\" or \"cdp\"");
+  const { provider, engine, evaluate, credentials, maxSessions, idleTimeoutSeconds } = raw;
+  if (!isBrowserProvider(provider)) return invalid('`browser.provider` must be "cloudflare" or "cdp"');
+  if (engine !== undefined && !isBrowserEngine(engine)) return invalid('`browser.engine` must be "kitesurf" or "chromium"');
+  if (provider === "cdp" && engine !== undefined) {
+    return invalid("`browser.engine` applies to Cloudflare Browser Run only; a cdp browser runs what its vendor runs");
   }
-  if (o.engine !== undefined && o.engine !== "kitesurf" && o.engine !== "chromium") {
-    throw new ApiError(400, "invalid_request", "`browser.engine` must be \"kitesurf\" or \"chromium\"");
+  if (evaluate !== undefined && !isBoolean(evaluate)) return invalid("`browser.evaluate` must be a boolean");
+  if (credentials !== undefined && !isBrowserCredentials(credentials)) {
+    return invalid("`browser.credentials` must list up to 20 credential names (the part after `browser-credential-` of a provider record)");
   }
-  if (o.provider === "cdp" && o.engine !== undefined) {
-    throw new ApiError(400, "invalid_request", "`browser.engine` applies to Cloudflare Browser Run only; a cdp browser runs what its vendor runs");
+  if (maxSessions !== undefined && !isBrowserSessionLimit(maxSessions)) {
+    return invalid("`browser.maxSessions` must be an integer from 1 to 10");
   }
-  if (o.evaluate !== undefined && typeof o.evaluate !== "boolean") throw new ApiError(400, "invalid_request", "`browser.evaluate` must be a boolean");
-  if (o.credentials !== undefined) {
-    if (!Array.isArray(o.credentials) || o.credentials.length > 20 || o.credentials.some((c) => typeof c !== "string" || !/^[a-z0-9][a-z0-9_-]{0,62}$/.test(c))) {
-      throw new ApiError(400, "invalid_request", "`browser.credentials` must list up to 20 credential names (the part after `browser-credential-` of a provider record)");
-    }
-  }
-  if (o.maxSessions !== undefined && (typeof o.maxSessions !== "number" || !Number.isInteger(o.maxSessions) || o.maxSessions < 1 || o.maxSessions > 10)) {
-    throw new ApiError(400, "invalid_request", "`browser.maxSessions` must be an integer from 1 to 10");
-  }
-  if (o.idleTimeoutSeconds !== undefined && (typeof o.idleTimeoutSeconds !== "number" || o.idleTimeoutSeconds < 30 || o.idleTimeoutSeconds > 1200)) {
-    throw new ApiError(400, "invalid_request", "`browser.idleTimeoutSeconds` must be from 30 to 1200 (Browser Run closes a session idle for 20 minutes)");
+  if (idleTimeoutSeconds !== undefined && (!isNumber(idleTimeoutSeconds) || idleTimeoutSeconds < 30 || idleTimeoutSeconds > 1200)) {
+    return invalid("`browser.idleTimeoutSeconds` must be from 30 to 1200 (Browser Run closes a session idle for 20 minutes)");
   }
   return {
-    provider: o.provider,
-    ...(o.engine ? { engine: o.engine as BrowserEngine } : {}),
-    ...(typeof o.evaluate === "boolean" ? { evaluate: o.evaluate } : {}),
-    ...(Array.isArray(o.credentials) ? { credentials: [...new Set(o.credentials as string[])] } : {}),
-    ...(typeof o.maxSessions === "number" ? { maxSessions: o.maxSessions } : {}),
-    ...(typeof o.idleTimeoutSeconds === "number" ? { idleTimeoutSeconds: Math.round(o.idleTimeoutSeconds) } : {}),
+    provider,
+    ...(engine !== undefined ? { engine } : {}),
+    ...(evaluate !== undefined ? { evaluate } : {}),
+    ...(credentials !== undefined ? { credentials: [...new Set(credentials)] } : {}),
+    ...(maxSessions !== undefined ? { maxSessions } : {}),
+    ...(idleTimeoutSeconds !== undefined ? { idleTimeoutSeconds: Math.round(idleTimeoutSeconds) } : {}),
   };
 }
 
@@ -614,61 +432,54 @@ export interface BrowserCallOptions {
   onUsage?: (usage: BrowserUsage) => void;
 }
 
-const providerOf = (env: BrowserEnv, opts?: BrowserCallOptions) => opts?.provider ?? cloudflareBrowserProvider(env);
-
 function clampNumber(value: unknown, fallback: number, min: number, max: number): number {
-  if (typeof value !== "number" || !Number.isFinite(value)) return fallback;
+  if (!isNumber(value) || !Number.isFinite(value)) return fallback;
   return Math.max(min, Math.min(max, Math.round(value)));
 }
 
-function buildCommonPayload(input: BrowserCommonInput, safeUrl: URL): Record<string, unknown> {
-  const payload: Record<string, unknown> = {
-    url: safeUrl.toString(),
-  };
+function maxTextChars(value: unknown): number {
+  return clampNumber(value, BROWSER_LIMITS.defaultMaxChars, BROWSER_LIMITS.minMaxChars, BROWSER_LIMITS.maxMaxChars);
+}
 
-  const timeout = clampNumber(
-    input.timeoutMs,
-    BROWSER_LIMITS.defaultTimeoutMs,
-    BROWSER_LIMITS.minTimeoutMs,
-    BROWSER_LIMITS.maxTimeoutMs,
-  );
-  const waitUntil =
-    typeof input.waitUntil === "string" && VALID_WAIT_UNTIL.has(input.waitUntil as BrowserWaitUntil)
-      ? (input.waitUntil as BrowserWaitUntil)
-      : undefined;
-
+function buildCommonPayload(input: BrowserCommonInput, url: string, wantsScreenshot: boolean): Record<string, unknown> {
+  const payload: Record<string, unknown> = { url };
+  const timeout = clampNumber(input.timeoutMs, BROWSER_LIMITS.defaultTimeoutMs, BROWSER_LIMITS.minTimeoutMs, BROWSER_LIMITS.maxTimeoutMs);
+  const waitUntil = Option.getOrUndefined(readWaitUntil(input.waitUntil));
   if (waitUntil || input.timeoutMs !== undefined) {
-    payload.gotoOptions = {
-      ...(waitUntil ? { waitUntil } : {}),
-      timeout,
+    payload.gotoOptions = { ...(waitUntil ? { waitUntil } : {}), timeout };
+  }
+
+  const selector = Option.getOrUndefined(trimmedText(input.waitForSelector));
+  if (selector) payload.waitForSelector = { selector, timeout: Math.min(timeout, 30_000) };
+
+  const viewport = input.viewport ?? (wantsScreenshot ? BROWSER_LIMITS.defaultViewport : undefined);
+  if (viewport && typeof viewport === "object") {
+    const dimension = (value: unknown, fallback: number) =>
+      clampNumber(value, fallback, BROWSER_LIMITS.minViewportDim, BROWSER_LIMITS.maxViewportDim);
+    payload.viewport = {
+      width: dimension(viewport.width, BROWSER_LIMITS.defaultViewport.width),
+      height: dimension(viewport.height, BROWSER_LIMITS.defaultViewport.height),
     };
   }
-
-  if (typeof input.waitForSelector === "string" && input.waitForSelector.trim()) {
-    payload.waitForSelector = {
-      selector: input.waitForSelector.trim(),
-      timeout: Math.min(timeout, 30_000),
-    };
-  }
-
-  if (input.viewport && typeof input.viewport === "object") {
-    const width = clampNumber(
-      input.viewport.width,
-      BROWSER_LIMITS.defaultViewport.width,
-      BROWSER_LIMITS.minViewportDim,
-      BROWSER_LIMITS.maxViewportDim,
-    );
-    const height = clampNumber(
-      input.viewport.height,
-      BROWSER_LIMITS.defaultViewport.height,
-      BROWSER_LIMITS.minViewportDim,
-      BROWSER_LIMITS.maxViewportDim,
-    );
-    payload.viewport = { width, height };
-  }
-
   return payload;
 }
+
+function screenshotOptions(input: Pick<BrowserScreenshotInput, "format" | "fullPage" | "quality">): Record<string, unknown> {
+  const type = Option.getOrElse(readImageFormat(input.format), () => "png" as const);
+  const options: Record<string, unknown> = { type };
+  if (input.fullPage !== undefined) options.fullPage = Boolean(input.fullPage);
+  if (type !== "png" && isNumber(input.quality)) options.quality = clampNumber(input.quality, 80, 1, 100);
+  return options;
+}
+
+function prepareQuickAction(env: BrowserEnv, input: BrowserCommonInput, opts?: BrowserCallOptions) {
+  const url = assertSafeBrowserUrl(input.url).toString();
+  const provider = opts?.provider ?? cloudflareBrowserProvider(env);
+  const engine = provider.resolveEngine(input.engine);
+  return { url, provider, engine };
+}
+
+type QuickActionCall = ReturnType<typeof prepareQuickAction>;
 
 function parseBrowserMsUsed(response: Response): number | undefined {
   const raw = response.headers.get("x-browser-ms-used");
@@ -719,15 +530,22 @@ async function throwForFailedResponse(response: Response, action: string): Promi
   throw new ApiError(status, errorCodeOf(parsed), `browser ${action} failed: ${message}`);
 }
 
-function checkResponseMetaFinalUrl(meta?: BrowserRunResponseMeta): void {
-  if (meta?.finalUrl) {
-    assertSafeBrowserUrl(meta.finalUrl);
-  }
-}
-
 function truncateText(text: string, maxChars: number): { text: string; truncated: boolean } {
   if (text.length <= maxChars) return { text, truncated: false };
   return { text: text.slice(0, maxChars), truncated: true };
+}
+
+/** A nonempty and structurally complete PNG, JPEG or WebP screenshot. */
+export function validatedBrowserImageHeader(bytes: Buffer): {
+  mimeType: BrowserScreenshotResult["contentType"];
+  width: number;
+  height: number;
+} | undefined {
+  const header = imageHeader(bytes);
+  if (!header || !header.width || !header.height) return;
+  const { mimeType, width, height } = header;
+  if (mimeType !== "image/png" && mimeType !== "image/jpeg" && mimeType !== "image/webp") return;
+  if (imageIntact(bytes, mimeType)) return { mimeType, width, height };
 }
 
 function decodeValidatedImage(
@@ -741,16 +559,8 @@ function decodeValidatedImage(
     throw new ApiError(413, "browser_image_too_large", `${label} exceeds the ${BROWSER_LIMITS.maxScreenshotBytes} byte screenshot limit`);
   }
   const buf = Buffer.from(rawBytes);
-  const header = imageHeader(buf);
-  if (
-    !header ||
-    !header.width ||
-    !header.height ||
-    (header.mimeType !== "image/png" && header.mimeType !== "image/jpeg" && header.mimeType !== "image/webp") ||
-    !imageIntact(buf, header.mimeType)
-  ) {
-    throw new ApiError(502, "browser_invalid_image", `${label} returned an invalid or unsupported image`);
-  }
+  const header = validatedBrowserImageHeader(buf);
+  if (!header) throw new ApiError(502, "browser_invalid_image", `${label} returned an invalid or unsupported image`);
   return {
     contentType: header.mimeType,
     width: header.width,
@@ -760,64 +570,65 @@ function decodeValidatedImage(
   };
 }
 
-class BrowserQuickActionError extends Schema.TaggedError<BrowserQuickActionError>()("BrowserQuickActionError", {
-  cause: Schema.Defect(),
-}) {}
-
-/**
- * Sends one Quick Action to the call's provider (Browser Run through `env.BROWSER` unless the caller chose a tenant's
- * CDP browser), reports its browser time for billing, and refuses a page that ended on a blocked URL.
- */
-const invokeQuickActionEffect = Effect.fn("Browser.invokeQuickAction")(function*(
-  env: BrowserEnv,
+/** Sends a Quick Action, reports browser time for billing, then checks the provider's final URL header. */
+async function invokeQuickAction(
+  call: QuickActionCall,
   action: QuickActionName,
   payload: Record<string, unknown>,
-  engine: BrowserResultEngine,
   opts?: BrowserCallOptions,
-) {
-  const provider = providerOf(env, opts);
-  const response = yield* Effect.tryPromise({
-    try: () => provider.quickAction(action, payload, engine, { signal: opts?.signal }),
-    catch: (cause) => new BrowserQuickActionError({ cause }),
-  });
-  opts?.onUsage?.({ provider: provider.id, billing: provider.billing, engine, browserMsUsed: parseBrowserMsUsed(response) });
+): Promise<{ response: Response; browserMsUsed: number | undefined }> {
+  const { provider, engine } = call;
+  const response = await provider.quickAction(action, payload, engine, { signal: opts?.signal });
+  const browserMsUsed = parseBrowserMsUsed(response);
+  opts?.onUsage?.({ provider: provider.id, billing: provider.billing, engine, browserMsUsed });
   const finalUrl = response.headers.get("x-browser-final-url");
   if (finalUrl) {
     try {
       assertSafeBrowserUrl(finalUrl);
     } catch (cause) {
-      const body = response.body;
-      if (body) yield* Effect.promise(() => body.cancel().catch(() => {}));
-      return yield* new BrowserQuickActionError({ cause });
+      await response.body?.cancel().catch(() => {});
+      throw cause;
     }
   }
-  return response;
-});
-
-function invokeQuickAction(...args: Parameters<typeof invokeQuickActionEffect>): Promise<Response> {
-  return Effect.runPromise(invokeQuickActionEffect(...args).pipe(Effect.mapError((error) => error.cause)));
+  if (!response.ok) await throwForFailedResponse(response, action);
+  return { response, browserMsUsed };
 }
 
-async function parseJsonQuickAction<T extends { success: boolean; meta?: BrowserRunResponseMeta }>(
-  response: Response,
-  action: string,
-): Promise<{ body: T; browserMsUsed?: number }> {
-  const browserMsUsed = parseBrowserMsUsed(response);
-  if (!response.ok) {
-    await throwForFailedResponse(response, action);
-  }
-  let parsed: T;
+function resultEnvelope({ url, provider, engine }: QuickActionCall, meta?: BrowserRunResponseMeta) {
+  const status = numberArg(meta?.status);
+  return {
+    url,
+    ...(meta?.finalUrl ? { finalUrl: meta.finalUrl } : {}),
+    ...(meta?.title ? { title: meta.title } : {}),
+    ...(status !== undefined ? { status } : {}),
+    provider: provider.id,
+    engine,
+  };
+}
+
+function usageFields(browserMsUsed: number | undefined) {
+  return browserMsUsed === undefined ? {} : { browserMsUsed };
+}
+
+async function jsonQuickAction<T extends { success: boolean; meta?: BrowserRunResponseMeta }>(
+  call: QuickActionCall,
+  action: QuickActionName,
+  payload: Record<string, unknown>,
+  opts?: BrowserCallOptions,
+) {
+  const { response, browserMsUsed } = await invokeQuickAction(call, action, payload, opts);
+  let body: T;
   try {
-    parsed = (await response.json()) as T;
+    body = (await response.json()) as T;
   } catch {
     throw new ApiError(502, "browser_invalid_response", `Cloudflare Browser Run ${action} returned non-JSON body`);
   }
-  if (!parsed || parsed.success !== true) {
-    const msg = extractCloudflareErrorMessage(parsed, response.status);
-    throw new ApiError(502, errorCodeOf(parsed), `browser ${action} failed: ${msg}`);
+  if (!body || body.success !== true) {
+    const msg = extractCloudflareErrorMessage(body, response.status);
+    throw new ApiError(502, errorCodeOf(body), `browser ${action} failed: ${msg}`);
   }
-  checkResponseMetaFinalUrl(parsed.meta);
-  return { body: parsed, browserMsUsed };
+  if (body.meta?.finalUrl) assertSafeBrowserUrl(body.meta.finalUrl);
+  return { body, envelope: resultEnvelope(call, body.meta), usage: usageFields(browserMsUsed) };
 }
 
 export async function browserMarkdown(
@@ -825,33 +636,12 @@ export async function browserMarkdown(
   input: BrowserMarkdownInput,
   opts?: BrowserCallOptions,
 ): Promise<BrowserMarkdownResult> {
-  const safeUrl = assertSafeBrowserUrl(input.url);
-  const provider = providerOf(env, opts);
-  const engine = provider.resolveEngine(input.engine);
-  const maxChars = clampNumber(
-    input.maxChars,
-    BROWSER_LIMITS.defaultMaxChars,
-    BROWSER_LIMITS.minMaxChars,
-    BROWSER_LIMITS.maxMaxChars,
-  );
-  const payload = buildCommonPayload(input, safeUrl);
-  const response = await invokeQuickAction(env, "markdown", payload, engine, opts);
-  const { body, browserMsUsed } = await parseJsonQuickAction<BrowserRunMarkdownSuccessResponse>(response, "markdown");
-
-  const rawMarkdown = typeof body.result === "string" ? body.result : "";
-  const { text, truncated } = truncateText(rawMarkdown, maxChars);
-
-  return {
-    url: safeUrl.toString(),
-    ...(body.meta?.finalUrl ? { finalUrl: body.meta.finalUrl } : {}),
-    ...(body.meta?.title ? { title: body.meta.title } : {}),
-    ...(typeof body.meta?.status === "number" ? { status: body.meta.status } : {}),
-    provider: provider.id,
-    engine,
-    markdown: text,
-    truncated,
-    ...(browserMsUsed !== undefined ? { browserMsUsed } : {}),
-  };
+  const call = prepareQuickAction(env, input, opts);
+  const maxChars = maxTextChars(input.maxChars);
+  const payload = buildCommonPayload(input, call.url, false);
+  const { body, envelope, usage } = await jsonQuickAction<BrowserRunMarkdownSuccessResponse>(call, "markdown", payload, opts);
+  const { text, truncated } = truncateText(textArg(body.result) ?? "", maxChars);
+  return { ...envelope, markdown: text, truncated, ...usage };
 }
 
 export async function browserScreenshot(
@@ -859,53 +649,14 @@ export async function browserScreenshot(
   input: BrowserScreenshotInput,
   opts?: BrowserCallOptions,
 ): Promise<BrowserScreenshotResult> {
-  const safeUrl = assertSafeBrowserUrl(input.url);
-  const provider = providerOf(env, opts);
-  const engine = provider.resolveEngine(input.engine);
-  const format: BrowserScreenshotFormat =
-    input.format === "jpeg" || input.format === "webp" || input.format === "png"
-      ? input.format
-      : "png";
-
-  const payload = buildCommonPayload(
-    {
-      ...input,
-      viewport: input.viewport ?? BROWSER_LIMITS.defaultViewport,
-    },
-    safeUrl,
-  );
-
-  if (typeof input.selector === "string" && input.selector.trim()) {
-    payload.selector = input.selector.trim();
-  }
-
-  const screenshotOptions: Record<string, unknown> = {
-    type: format,
-  };
-  if (input.fullPage !== undefined) {
-    screenshotOptions.fullPage = Boolean(input.fullPage);
-  }
-  if ((format === "jpeg" || format === "webp") && typeof input.quality === "number") {
-    screenshotOptions.quality = clampNumber(input.quality, 80, 1, 100);
-  }
-  payload.screenshotOptions = screenshotOptions;
-
-  const response = await invokeQuickAction(env, "screenshot", payload, engine, opts);
-  const browserMsUsed = parseBrowserMsUsed(response);
-  if (!response.ok) {
-    await throwForFailedResponse(response, "screenshot");
-  }
-
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  const image = decodeValidatedImage(bytes, "browser screenshot");
-
-  return {
-    url: safeUrl.toString(),
-    provider: provider.id,
-    engine,
-    ...image,
-    ...(browserMsUsed !== undefined ? { browserMsUsed } : {}),
-  };
+  const call = prepareQuickAction(env, input, opts);
+  const payload = buildCommonPayload(input, call.url, true);
+  const selector = Option.getOrUndefined(trimmedText(input.selector));
+  if (selector) payload.selector = selector;
+  payload.screenshotOptions = screenshotOptions(input);
+  const { response, browserMsUsed } = await invokeQuickAction(call, "screenshot", payload, opts);
+  const image = decodeValidatedImage(new Uint8Array(await response.arrayBuffer()), "browser screenshot");
+  return { ...resultEnvelope(call), ...image, ...usageFields(browserMsUsed) };
 }
 
 export async function browserSnapshot(
@@ -913,21 +664,13 @@ export async function browserSnapshot(
   input: BrowserSnapshotInput,
   opts?: BrowserCallOptions,
 ): Promise<BrowserSnapshotResult> {
-  const safeUrl = assertSafeBrowserUrl(input.url);
-  const provider = providerOf(env, opts);
-  const engine = provider.resolveEngine(input.engine);
-  const maxChars = clampNumber(
-    input.maxChars,
-    BROWSER_LIMITS.defaultMaxChars,
-    BROWSER_LIMITS.minMaxChars,
-    BROWSER_LIMITS.maxMaxChars,
-  );
+  const call = prepareQuickAction(env, input, opts);
+  const maxChars = maxTextChars(input.maxChars);
+  const formats: BrowserRunSnapshotFormat[] = Array.isArray(input.formats) && input.formats.length > 0
+    ? [...new Set(input.formats.filter(isSnapshotFormat))]
+    : ["markdown", "accessibilityTree"];
 
-  const requestedFormats = Array.isArray(input.formats) && input.formats.length > 0
-    ? [...new Set(input.formats.filter((f): f is BrowserRunSnapshotFormat => VALID_SNAPSHOT_FORMATS.has(f)))]
-    : (["markdown", "accessibilityTree"] as BrowserRunSnapshotFormat[]);
-
-  if (requestedFormats.length === 0) {
+  if (formats.length === 0) {
     throw new ApiError(
       400,
       "invalid_snapshot_formats",
@@ -935,110 +678,47 @@ export async function browserSnapshot(
     );
   }
 
-  // Cloudflare's `/snapshot` action requires at least 2 distinct formats; if the caller only asked
-  // for 1 format, transparently dispatch to the dedicated action so single-format calls still succeed.
-  if (requestedFormats.length === 1) {
-    const only = requestedFormats[0];
+  // Cloudflare's /snapshot needs at least two distinct formats. Use the dedicated action for single-format calls.
+  if (formats.length === 1) {
+    const [only] = formats;
     if (only === "markdown") {
-      const md = await browserMarkdown(env, { ...input, maxChars }, opts);
-      return {
-        url: md.url,
-        ...(md.finalUrl ? { finalUrl: md.finalUrl } : {}),
-        ...(md.title ? { title: md.title } : {}),
-        ...(md.status !== undefined ? { status: md.status } : {}),
-        provider: md.provider,
-        engine: md.engine,
-        formats: ["markdown"],
-        markdown: md.markdown,
-        markdownTruncated: md.truncated,
-        ...(md.browserMsUsed !== undefined ? { browserMsUsed: md.browserMsUsed } : {}),
-      };
+      const { markdown, truncated, browserMsUsed, ...result } = await browserMarkdown(env, { ...input, maxChars }, opts);
+      return { ...result, formats, markdown, markdownTruncated: truncated, ...usageFields(browserMsUsed) };
     }
     if (only === "screenshot") {
-      const shot = await browserScreenshot(env, input, opts);
-      return {
-        url: shot.url,
-        provider: shot.provider,
-        engine: shot.engine,
-        formats: ["screenshot"],
-        screenshot: {
-          contentType: shot.contentType,
-          width: shot.width,
-          height: shot.height,
-          size: shot.size,
-          base64: shot.base64,
-        },
-        ...(shot.browserMsUsed !== undefined ? { browserMsUsed: shot.browserMsUsed } : {}),
-      };
+      const { url, provider, engine, browserMsUsed, ...screenshot } = await browserScreenshot(env, input, opts);
+      return { url, provider, engine, formats, screenshot, ...usageFields(browserMsUsed) };
     }
-    const ext = await browserExtract(env, { ...input, mode: only, maxChars }, opts);
-    return {
-      url: ext.url,
-      ...(ext.finalUrl ? { finalUrl: ext.finalUrl } : {}),
-      ...(ext.title ? { title: ext.title } : {}),
-      ...(ext.status !== undefined ? { status: ext.status } : {}),
-      provider: ext.provider,
-      engine: ext.engine,
-      formats: [only],
-      ...(only === "content" ? { content: String(ext.data ?? ""), contentTruncated: ext.truncated } : {}),
-      ...(only === "accessibilityTree" ? { accessibilityTree: (ext.data as BrowserRunSerializedAXNode | null) ?? null } : {}),
-      ...(ext.browserMsUsed !== undefined ? { browserMsUsed: ext.browserMsUsed } : {}),
-    };
+    const { mode: _mode, data, truncated, browserMsUsed, ...result } = await browserExtract(env, { ...input, mode: only, maxChars }, opts);
+    const selected = only === "content"
+      ? { content: String(data ?? ""), contentTruncated: truncated }
+      : { accessibilityTree: (data as BrowserRunSerializedAXNode | null) ?? null };
+    return { ...result, formats, ...selected, ...usageFields(browserMsUsed) };
   }
 
-  const wantsScreenshot = requestedFormats.includes("screenshot");
-  const payload = buildCommonPayload(
-    {
-      ...input,
-      viewport: input.viewport ?? (wantsScreenshot ? BROWSER_LIMITS.defaultViewport : undefined),
-    },
-    safeUrl,
-  );
-  payload.formats = requestedFormats;
+  const wantsScreenshot = formats.includes("screenshot");
+  const payload = buildCommonPayload(input, call.url, wantsScreenshot);
+  payload.formats = formats;
+  if (wantsScreenshot) payload.screenshotOptions = screenshotOptions({ format: input.format, fullPage: input.fullPage });
 
-  if (wantsScreenshot) {
-    const format: BrowserScreenshotFormat =
-      input.format === "jpeg" || input.format === "webp" || input.format === "png"
-        ? input.format
-        : "png";
-    payload.screenshotOptions = {
-      type: format,
-      ...(input.fullPage !== undefined ? { fullPage: Boolean(input.fullPage) } : {}),
-    };
-  }
-
-  const response = await invokeQuickAction(env, "snapshot", payload, engine, opts);
-  const { body, browserMsUsed } = await parseJsonQuickAction<BrowserRunSnapshotSuccessResponse>(response, "snapshot");
-
-  const out: BrowserSnapshotResult = {
-    url: safeUrl.toString(),
-    ...(body.meta?.finalUrl ? { finalUrl: body.meta.finalUrl } : {}),
-    ...(body.meta?.title ? { title: body.meta.title } : {}),
-    ...(typeof body.meta?.status === "number" ? { status: body.meta.status } : {}),
-    provider: provider.id,
-    engine,
-    formats: requestedFormats,
-    ...(browserMsUsed !== undefined ? { browserMsUsed } : {}),
-  };
-
-  if (typeof body.result?.markdown === "string") {
-    const md = truncateText(body.result.markdown, maxChars);
+  const { body, envelope, usage } = await jsonQuickAction<BrowserRunSnapshotSuccessResponse>(call, "snapshot", payload, opts);
+  const out: BrowserSnapshotResult = { ...envelope, formats, ...usage };
+  const result = body.result;
+  if (isString(result?.markdown)) {
+    const md = truncateText(result.markdown, maxChars);
     out.markdown = md.text;
     out.markdownTruncated = md.truncated;
   }
-  if (typeof body.result?.content === "string") {
-    const html = truncateText(body.result.content, maxChars);
+  if (isString(result?.content)) {
+    const html = truncateText(result.content, maxChars);
     out.content = html.text;
     out.contentTruncated = html.truncated;
   }
-  if (body.result && "accessibilityTree" in body.result) {
-    out.accessibilityTree = body.result.accessibilityTree ?? null;
-  }
-  if (typeof body.result?.screenshot === "string" && body.result.screenshot.length > 0) {
-    // Cloudflare snapshot screenshot may be raw base64 or a data URI; normalize cleanly.
-    const rawB64 = body.result.screenshot.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, "");
-    const decoded = Buffer.from(rawB64, "base64");
-    out.screenshot = decodeValidatedImage(decoded, "browser snapshot screenshot");
+  if (result && "accessibilityTree" in result) out.accessibilityTree = result.accessibilityTree ?? null;
+  if (isString(result?.screenshot) && result.screenshot.length > 0) {
+    // Cloudflare snapshot screenshots can be raw base64 or a data URI.
+    const rawB64 = result.screenshot.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, "");
+    out.screenshot = decodeValidatedImage(Buffer.from(rawB64, "base64"), "browser snapshot screenshot");
   }
 
   return out;
@@ -1049,113 +729,53 @@ export async function browserExtract(
   input: BrowserExtractInput,
   opts?: BrowserCallOptions,
 ): Promise<BrowserExtractResult> {
-  const safeUrl = assertSafeBrowserUrl(input.url);
-  const provider = providerOf(env, opts);
-  const engine = provider.resolveEngine(input.engine);
-  const maxChars = clampNumber(
-    input.maxChars,
-    BROWSER_LIMITS.defaultMaxChars,
-    BROWSER_LIMITS.minMaxChars,
-    BROWSER_LIMITS.maxMaxChars,
-  );
+  const call = prepareQuickAction(env, input, opts);
+  const maxChars = maxTextChars(input.maxChars);
+  const mode = input.mode ?? (Array.isArray(input.selectors) && input.selectors.length > 0 ? "scrape" : "links");
+  const payload = buildCommonPayload(input, call.url, false);
 
-  const inferredMode: BrowserExtractMode =
-    input.mode ??
-    (Array.isArray(input.selectors) && input.selectors.length > 0 ? "scrape" : "links");
-
-  const payload = buildCommonPayload(input, safeUrl);
-
-  if (inferredMode === "scrape") {
-    const selectors = Array.isArray(input.selectors)
-      ? input.selectors.map((s) => (typeof s === "string" ? s.trim() : "")).filter(Boolean)
-      : [];
-    if (selectors.length === 0) {
-      throw new ApiError(400, "invalid_selectors", 'browser_extract with mode="scrape" requires at least one CSS selector in `selectors`');
+  switch (mode) {
+    case "scrape": {
+      const selectors = Array.isArray(input.selectors)
+        ? input.selectors.flatMap((raw) => Option.toArray(trimmedText(raw)))
+        : [];
+      if (selectors.length === 0) {
+        throw new ApiError(400, "invalid_selectors", 'browser_extract with mode="scrape" requires at least one CSS selector in `selectors`');
+      }
+      if (selectors.length > BROWSER_LIMITS.maxSelectors) {
+        throw new ApiError(400, "too_many_selectors", `At most ${BROWSER_LIMITS.maxSelectors} CSS selectors are allowed`);
+      }
+      payload.elements = selectors.map((selector) => ({ selector }));
+      const { body, envelope, usage } = await jsonQuickAction<BrowserRunScrapeSuccessResponse>(call, mode, payload, opts);
+      return { ...envelope, mode, data: body.result ?? [], ...usage };
     }
-    if (selectors.length > BROWSER_LIMITS.maxSelectors) {
-      throw new ApiError(400, "too_many_selectors", `At most ${BROWSER_LIMITS.maxSelectors} CSS selectors are allowed`);
+    case "links": {
+      if (input.visibleLinksOnly !== undefined) payload.visibleLinksOnly = Boolean(input.visibleLinksOnly);
+      if (input.excludeExternalLinks !== undefined) payload.excludeExternalLinks = Boolean(input.excludeExternalLinks);
+      const { body, envelope, usage } = await jsonQuickAction<BrowserRunLinksSuccessResponse>(call, mode, payload, opts);
+      const links = Array.isArray(body.result) ? body.result : [];
+      if (links.length <= BROWSER_LIMITS.maxLinks) return { ...envelope, mode, data: links, ...usage };
+      return { ...envelope, mode, data: links.slice(0, BROWSER_LIMITS.maxLinks), truncated: true, ...usage };
     }
-    payload.elements = selectors.map((selector) => ({ selector }));
-    const response = await invokeQuickAction(env, "scrape", payload, engine, opts);
-    const { body, browserMsUsed } = await parseJsonQuickAction<BrowserRunScrapeSuccessResponse>(response, "scrape");
-    return {
-      url: safeUrl.toString(),
-      ...(body.meta?.finalUrl ? { finalUrl: body.meta.finalUrl } : {}),
-      ...(body.meta?.title ? { title: body.meta.title } : {}),
-      ...(typeof body.meta?.status === "number" ? { status: body.meta.status } : {}),
-      provider: provider.id,
-      engine,
-      mode: "scrape",
-      data: body.result ?? [],
-      ...(browserMsUsed !== undefined ? { browserMsUsed } : {}),
-    };
+    case "content": {
+      const { body, envelope, usage } = await jsonQuickAction<BrowserRunContentSuccessResponse>(call, mode, payload, opts);
+      const { text, truncated } = truncateText(textArg(body.result) ?? "", maxChars);
+      return { ...envelope, mode, data: text, truncated, ...usage };
+    }
+    case "accessibilityTree": {
+      const root = Option.getOrUndefined(trimmedText(input.root));
+      if (root) payload.root = root;
+      if (input.interestingOnly !== undefined) payload.interestingOnly = Boolean(input.interestingOnly);
+      const { body, envelope, usage } = await jsonQuickAction<BrowserRunAccessibilityTreeSuccessResponse>(call, mode, payload, opts);
+      return { ...envelope, mode, data: body.result?.accessibilityTree ?? null, ...usage };
+    }
+    default:
+      throw new ApiError(
+        400,
+        "invalid_extract_mode",
+        `Invalid mode '${String(mode)}': expected "scrape", "links", "content", or "accessibilityTree"`,
+      );
   }
-
-  if (inferredMode === "links") {
-    if (input.visibleLinksOnly !== undefined) payload.visibleLinksOnly = Boolean(input.visibleLinksOnly);
-    if (input.excludeExternalLinks !== undefined) payload.excludeExternalLinks = Boolean(input.excludeExternalLinks);
-    const response = await invokeQuickAction(env, "links", payload, engine, opts);
-    const { body, browserMsUsed } = await parseJsonQuickAction<BrowserRunLinksSuccessResponse>(response, "links");
-    const links = Array.isArray(body.result) ? body.result : [];
-    const truncated = links.length > BROWSER_LIMITS.maxLinks;
-    return {
-      url: safeUrl.toString(),
-      ...(body.meta?.finalUrl ? { finalUrl: body.meta.finalUrl } : {}),
-      ...(body.meta?.title ? { title: body.meta.title } : {}),
-      ...(typeof body.meta?.status === "number" ? { status: body.meta.status } : {}),
-      provider: provider.id,
-      engine,
-      mode: "links",
-      data: truncated ? links.slice(0, BROWSER_LIMITS.maxLinks) : links,
-      ...(truncated ? { truncated: true } : {}),
-      ...(browserMsUsed !== undefined ? { browserMsUsed } : {}),
-    };
-  }
-
-  if (inferredMode === "content") {
-    const response = await invokeQuickAction(env, "content", payload, engine, opts);
-    const { body, browserMsUsed } = await parseJsonQuickAction<BrowserRunContentSuccessResponse>(response, "content");
-    const { text, truncated } = truncateText(typeof body.result === "string" ? body.result : "", maxChars);
-    return {
-      url: safeUrl.toString(),
-      ...(body.meta?.finalUrl ? { finalUrl: body.meta.finalUrl } : {}),
-      ...(body.meta?.title ? { title: body.meta.title } : {}),
-      ...(typeof body.meta?.status === "number" ? { status: body.meta.status } : {}),
-      provider: provider.id,
-      engine,
-      mode: "content",
-      data: text,
-      truncated,
-      ...(browserMsUsed !== undefined ? { browserMsUsed } : {}),
-    };
-  }
-
-  if (inferredMode === "accessibilityTree") {
-    if (typeof input.root === "string" && input.root.trim()) payload.root = input.root.trim();
-    if (input.interestingOnly !== undefined) payload.interestingOnly = Boolean(input.interestingOnly);
-    const response = await invokeQuickAction(env, "accessibilityTree", payload, engine, opts);
-    const { body, browserMsUsed } = await parseJsonQuickAction<BrowserRunAccessibilityTreeSuccessResponse>(
-      response,
-      "accessibilityTree",
-    );
-    return {
-      url: safeUrl.toString(),
-      ...(body.meta?.finalUrl ? { finalUrl: body.meta.finalUrl } : {}),
-      ...(body.meta?.title ? { title: body.meta.title } : {}),
-      ...(typeof body.meta?.status === "number" ? { status: body.meta.status } : {}),
-      provider: provider.id,
-      engine,
-      mode: "accessibilityTree",
-      data: body.result?.accessibilityTree ?? null,
-      ...(browserMsUsed !== undefined ? { browserMsUsed } : {}),
-    };
-  }
-
-  throw new ApiError(
-    400,
-    "invalid_extract_mode",
-    `Invalid mode '${String(inferredMode)}': expected "scrape", "links", "content", or "accessibilityTree"`,
-  );
 }
 
 export const BROWSER_TOOL_NAMES = [
@@ -1291,11 +911,28 @@ export interface ExecuteBrowserToolOptions extends BrowserCallOptions {
   }) => Promise<string>;
 }
 
-function parseViewportArg(value: unknown): { width: number; height: number } | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-  const record = value as { width?: unknown; height?: unknown };
-  if (typeof record.width !== "number" || typeof record.height !== "number") return undefined;
-  return { width: record.width, height: record.height };
+const readViewport = Schema.decodeUnknownOption(Schema.Struct({ width: Schema.Number, height: Schema.Number }));
+
+function booleanArg(value: unknown): boolean | undefined {
+  return value === undefined ? undefined : Boolean(value);
+}
+
+async function saveToolScreenshot(
+  path: string | undefined,
+  url: string,
+  { contentType, base64 }: NonNullable<BrowserSnapshotResult["screenshot"]>,
+  opts?: ExecuteBrowserToolOptions,
+): Promise<string | undefined> {
+  if (path?.trim() && opts?.saveScreenshot) return opts.saveScreenshot({ path, url, contentType, base64 });
+}
+
+function toolImageResult(text: string, image: NonNullable<BrowserSnapshotResult["screenshot"]>) {
+  return {
+    content: [
+      { type: "text", text },
+      { type: "image", mimeType: image.contentType, data: image.base64 },
+    ],
+  };
 }
 
 export function assertScreenshotPathExtension(
@@ -1322,157 +959,67 @@ export async function executeBrowserTool(
 ): Promise<unknown> {
   const common = {
     url: String(args.url ?? ""),
-    engine: typeof args.engine === "string" ? (args.engine as BrowserEngine) : undefined,
-    waitUntil: typeof args.waitUntil === "string" ? (args.waitUntil as BrowserWaitUntil) : undefined,
-    waitForSelector: typeof args.waitForSelector === "string" ? args.waitForSelector : undefined,
-    viewport: parseViewportArg(args.viewport),
-    timeoutMs: typeof args.timeoutMs === "number" ? args.timeoutMs : undefined,
+    // Keep unknown string engines for the provider to reject with its own error.
+    engine: textArg(args.engine) as BrowserEngine | undefined,
+    waitUntil: Option.getOrUndefined(readWaitUntil(args.waitUntil)),
+    waitForSelector: textArg(args.waitForSelector),
+    viewport: Option.getOrUndefined(readViewport(args.viewport)),
+    timeoutMs: numberArg(args.timeoutMs),
   };
+  const maxChars = numberArg(args.maxChars);
+  if (toolName === "browser_markdown") return browserMarkdown(env, { ...common, maxChars }, opts);
 
-  if (toolName === "browser_markdown") {
-    return browserMarkdown(
-      env,
-      {
-        ...common,
-        maxChars: typeof args.maxChars === "number" ? args.maxChars : undefined,
-      },
-      opts,
-    );
-  }
-
+  const path = textArg(args.path);
+  const imageOptions = { fullPage: booleanArg(args.fullPage), format: Option.getOrUndefined(readImageFormat(args.format)) };
   if (toolName === "browser_screenshot") {
-    const shot = await browserScreenshot(
-      env,
-      {
-        ...common,
-        fullPage: args.fullPage !== undefined ? Boolean(args.fullPage) : undefined,
-        selector: typeof args.selector === "string" ? args.selector : undefined,
-        format: typeof args.format === "string" ? (args.format as BrowserScreenshotFormat) : undefined,
-        quality: typeof args.quality === "number" ? args.quality : undefined,
-      },
-      opts,
-    );
+    const { base64, browserMsUsed, ...shot } = await browserScreenshot(env, {
+      ...common,
+      ...imageOptions,
+      selector: textArg(args.selector),
+      quality: numberArg(args.quality),
+    }, opts);
 
-    let savedPath: string | undefined;
-    if (typeof args.path === "string" && args.path.trim() && opts?.saveScreenshot) {
-      savedPath = await opts.saveScreenshot({
-        path: args.path,
-        contentType: shot.contentType,
-        base64: shot.base64,
-        url: shot.url,
-      });
-    }
-
+    const image = { ...shot, base64 };
+    const savedPath = await saveToolScreenshot(path, shot.url, image, opts);
     const summary = [
       `Captured ${shot.width}×${shot.height} ${shot.contentType} screenshot of ${shot.url} via ${shot.provider === "cdp" ? "the account's CDP browser" : `Browser Run ${shot.engine}`}`,
       savedPath ? `saved to ${savedPath}` : undefined,
-      shot.browserMsUsed !== undefined ? `(${shot.browserMsUsed} ms of browser time)` : undefined,
-    ]
-      .filter(Boolean)
-      .join(" ");
+      browserMsUsed !== undefined ? `(${browserMsUsed} ms of browser time)` : undefined,
+    ].filter(Boolean).join(" ");
 
-    if (shot.base64.length <= FILE_LIMITS.requestImageBase64Bytes) {
-      return {
-        content: [
-          { type: "text", text: summary },
-          { type: "image", mimeType: shot.contentType, data: shot.base64 },
-        ],
-      };
-    }
-
+    if (base64.length <= FILE_LIMITS.requestImageBase64Bytes) return toolImageResult(summary, image);
     return {
-      url: shot.url,
-      provider: shot.provider,
-      engine: shot.engine,
-      contentType: shot.contentType,
-      width: shot.width,
-      height: shot.height,
-      size: shot.size,
+      ...shot,
       ...(savedPath ? { path: savedPath } : {}),
-      ...(shot.browserMsUsed !== undefined ? { browserMsUsed: shot.browserMsUsed } : {}),
+      ...usageFields(browserMsUsed),
       note: "Screenshot exceeded the inline model image byte budget; inspect the saved repository file or capture a smaller viewport.",
     };
   }
 
   if (toolName === "browser_snapshot") {
-    const formats = Array.isArray(args.formats)
-      ? args.formats.filter((f): f is BrowserRunSnapshotFormat => typeof f === "string")
-      : undefined;
-    const snap = await browserSnapshot(
-      env,
-      {
-        ...common,
-        formats,
-        fullPage: args.fullPage !== undefined ? Boolean(args.fullPage) : undefined,
-        format: typeof args.format === "string" ? (args.format as BrowserScreenshotFormat) : undefined,
-        maxChars: typeof args.maxChars === "number" ? args.maxChars : undefined,
-      },
-      opts,
-    );
+    // Non-string entries are ignored here. Unrecognized strings still count as a requested format.
+    const formats = Array.isArray(args.formats) ? args.formats.filter(isString) as BrowserRunSnapshotFormat[] : undefined;
+    const snap = await browserSnapshot(env, { ...common, ...imageOptions, formats, maxChars }, opts);
+    if (!snap.screenshot) return snap;
 
-    let savedPath: string | undefined;
-    if (snap.screenshot && typeof args.path === "string" && args.path.trim() && opts?.saveScreenshot) {
-      savedPath = await opts.saveScreenshot({
-        path: args.path,
-        contentType: snap.screenshot.contentType,
-        base64: snap.screenshot.base64,
-        url: snap.url,
-      });
+    const { screenshot, ...rest } = snap;
+    const savedPath = await saveToolScreenshot(path, snap.url, screenshot, opts);
+    const { base64, ...imageInfo } = screenshot;
+    const outputImage = { ...imageInfo, ...(savedPath ? { path: savedPath } : {}) };
+    if (base64.length <= FILE_LIMITS.requestImageBase64Bytes) {
+      return toolImageResult(JSON.stringify({ ...rest, screenshot: outputImage }), screenshot);
     }
-
-    if (snap.screenshot && snap.screenshot.base64.length <= FILE_LIMITS.requestImageBase64Bytes) {
-      const { screenshot, ...rest } = snap;
-      const textPayload = {
-        ...rest,
-        screenshot: {
-          contentType: screenshot.contentType,
-          width: screenshot.width,
-          height: screenshot.height,
-          size: screenshot.size,
-          ...(savedPath ? { path: savedPath } : {}),
-        },
-      };
-      return {
-        content: [
-          { type: "text", text: JSON.stringify(textPayload) },
-          { type: "image", mimeType: screenshot.contentType, data: screenshot.base64 },
-        ],
-      };
-    }
-
-    if (snap.screenshot) {
-      const { screenshot, ...rest } = snap;
-      return {
-        ...rest,
-        screenshot: {
-          contentType: screenshot.contentType,
-          width: screenshot.width,
-          height: screenshot.height,
-          size: screenshot.size,
-          ...(savedPath ? { path: savedPath } : {}),
-          note: "Screenshot exceeded the inline model image byte budget.",
-        },
-      };
-    }
-
-    return snap;
+    return { ...rest, screenshot: { ...outputImage, note: "Screenshot exceeded the inline model image byte budget." } };
   }
 
-  const selectors = Array.isArray(args.selectors)
-    ? args.selectors.filter((s): s is string => typeof s === "string")
-    : undefined;
-  return browserExtract(
-    env,
-    {
-      ...common,
-      mode: typeof args.mode === "string" ? (args.mode as BrowserExtractMode) : undefined,
-      selectors,
-      visibleLinksOnly: args.visibleLinksOnly !== undefined ? Boolean(args.visibleLinksOnly) : undefined,
-      excludeExternalLinks: args.excludeExternalLinks !== undefined ? Boolean(args.excludeExternalLinks) : undefined,
-      root: typeof args.root === "string" ? args.root : undefined,
-      interestingOnly: args.interestingOnly !== undefined ? Boolean(args.interestingOnly) : undefined,
-      maxChars: typeof args.maxChars === "number" ? args.maxChars : undefined,
-    },
-    opts,
-  );
+  return browserExtract(env, {
+    ...common,
+    mode: textArg(args.mode) as BrowserExtractMode | undefined,
+    selectors: Array.isArray(args.selectors) ? args.selectors.filter(isString) : undefined,
+    visibleLinksOnly: booleanArg(args.visibleLinksOnly),
+    excludeExternalLinks: booleanArg(args.excludeExternalLinks),
+    root: textArg(args.root),
+    interestingOnly: booleanArg(args.interestingOnly),
+    maxChars,
+  }, opts);
 }

@@ -1,13 +1,14 @@
+import * as Schema from "effect/Schema";
 import { constantTimeEqual } from "../../crypto.ts";
 import {
   CHANNEL_CONTRACT,
   CredentialRevokedError,
   SendError,
+  type Card,
   type ChannelAdapter,
   type Ctx,
   type InboundEvent,
   type InboundFile,
-  type OutboundPart,
   type Target,
 } from "../contract.ts";
 import { cardToMarkdown, markdownToTelegramHtml } from "../render.ts";
@@ -29,6 +30,8 @@ const PHOTO_TYPES = ["image/jpeg", "image/png", "image/webp"];
 const FILE_KINDS = ["document", "audio", "voice", "video", "animation"] as const;
 const TOKEN = /^\d{1,20}:[A-Za-z0-9_-]{20,100}$/;
 const API = "https://api.telegram.org";
+const isText = Schema.is(Schema.String);
+const isNumber = Schema.is(Schema.Number);
 
 export const TELEGRAM_MANIFEST = {
   contract: CHANNEL_CONTRACT,
@@ -105,42 +108,62 @@ function chatTarget(to: Target): { chat_id: string; message_thread_id?: number }
   return { chat_id: to.conversation, ...(thread && Number.isSafeInteger(thread) ? { message_thread_id: thread } : {}) };
 }
 
-function inlineKeyboard(actions: { label: string; value: string }[]) {
+function cardReplyMarkup(card: Card) {
   // Telegram's callback_data is at most 64 bytes.
-  return { inline_keyboard: actions.map(action => [{ text: action.label.slice(0, 64), callback_data: action.value.slice(0, 64) }]) };
+  if (!card.actions?.length) return {};
+  return {
+    reply_markup: {
+      inline_keyboard: card.actions.map(action => [{ text: action.label.slice(0, 64), callback_data: action.value.slice(0, 64) }]),
+    },
+  };
 }
 
 /** Send HTML; if Telegram rejects the entities, send the same text plain, and log that it did. */
 async function sendText(ctx: Ctx, to: Target, markdown: string, extra: Record<string, unknown> = {}): Promise<any> {
+  const body = { ...chatTarget(to), link_preview_options: { is_disabled: true }, ...extra };
   try {
-    return await call(ctx, "sendMessage", {
-      ...chatTarget(to), text: markdownToTelegramHtml(markdown), parse_mode: "HTML",
-      link_preview_options: { is_disabled: true }, ...extra,
-    });
+    return await call(ctx, "sendMessage", { ...body, text: markdownToTelegramHtml(markdown), parse_mode: "HTML" });
   } catch (error) {
     if (!(error instanceof SendError) || error.code !== "parse_entities") throw error;
     ctx.log("render_plain_text", { method: "sendMessage" });
-    return call(ctx, "sendMessage", { ...chatTarget(to), text: markdown, link_preview_options: { is_disabled: true }, ...extra });
+    return call(ctx, "sendMessage", { ...body, text: markdown });
   }
 }
 
+type TelegramMessageLocation = {
+  chat: { id?: unknown; title?: unknown; type?: unknown };
+  is_topic_message?: unknown;
+  message_thread_id?: unknown;
+};
+type TelegramSender = { id?: unknown; username?: unknown; first_name?: unknown; last_name?: unknown; is_bot?: unknown };
+
+function eventOrigin(
+  message: TelegramMessageLocation, sender: TelegramSender, channelPost: boolean,
+): Pick<InboundEvent, "conversation" | "thread" | "sender"> {
+  const { chat } = message;
+  const type = chat.type === "private" ? "dm" : channelPost && chat.type === "channel" ? "channel" : "group";
+  const name = [sender.first_name, sender.last_name].filter(isText).join(" ");
+  return {
+    conversation: { id: String(chat.id), type, ...(isText(chat.title) ? { title: chat.title } : {}) },
+    ...(message.is_topic_message && message.message_thread_id ? { thread: { id: String(message.message_thread_id), isNew: false } } : {}),
+    sender: {
+      id: String(sender.id), ...(sender.username ? { handle: `@${sender.username}` } : {}),
+      ...(name ? { name } : {}), isBot: Boolean(sender.is_bot), verified: true,
+    },
+  };
+}
+
 function parseUpdate(update: any, account: Record<string, string>): InboundEvent | null {
-  if (typeof update?.update_id !== "number") return null;
+  if (!isNumber(update?.update_id)) return null;
   const id = `tg:${update.update_id}`;
   const callback = update.callback_query;
   if (callback) {
     const message = callback.message;
-    if (!message?.chat || !callback.from || typeof callback.data !== "string") return null;
-    const name = [callback.from.first_name, callback.from.last_name].filter((v: unknown) => typeof v === "string").join(" ");
+    if (!message?.chat || !callback.from || !isText(callback.data)) return null;
     return {
       id,
       kind: "action",
-      conversation: { id: String(message.chat.id), type: message.chat.type === "private" ? "dm" : "group", ...(typeof message.chat.title === "string" ? { title: message.chat.title } : {}) },
-      ...(message.is_topic_message && message.message_thread_id ? { thread: { id: String(message.message_thread_id), isNew: false } } : {}),
-      sender: {
-        id: String(callback.from.id), ...(callback.from.username ? { handle: `@${callback.from.username}` } : {}),
-        ...(name ? { name } : {}), isBot: Boolean(callback.from.is_bot), verified: true,
-      },
+      ...eventOrigin(message, callback.from, false),
       mentionsBot: true,
       text: "",
       files: [],
@@ -150,21 +173,20 @@ function parseUpdate(update: any, account: Record<string, string>): InboundEvent
   }
   const message = update.message;
   if (!message?.chat || !message.from) return null;
-  const text: string = typeof message.text === "string" ? message.text : typeof message.caption === "string" ? message.caption : "";
+  const text = isText(message.text) ? message.text : isText(message.caption) ? message.caption : "";
   const files: InboundFile[] = [];
   const add = (file: any, name: string, contentType?: string) => {
-    if (typeof file?.file_id !== "string" || files.some(entry => entry.ref === file.file_id)) return;
-    files.push({ ref: file.file_id, name, ...(typeof file.file_size === "number" ? { size: file.file_size } : {}), ...(contentType ? { contentType } : {}) });
+    if (!isText(file?.file_id) || files.some(entry => entry.ref === file.file_id)) return;
+    files.push({ ref: file.file_id, name, ...(isNumber(file.file_size) ? { size: file.file_size } : {}), ...(contentType ? { contentType } : {}) });
   };
   // Telegram sends each photo in several sizes, smallest first: take the largest.
   if (Array.isArray(message.photo)) add(message.photo.at(-1), "photo.jpg", "image/jpeg");
   for (const kind of FILE_KINDS) {
     const file = message[kind];
-    const type = typeof file?.mime_type === "string" ? file.mime_type : undefined;
-    add(file, typeof file?.file_name === "string" ? file.file_name : `${kind}${type ? `.${type.split("/")[1]}` : ""}`, type);
+    const type = isText(file?.mime_type) ? file.mime_type : undefined;
+    add(file, isText(file?.file_name) ? file.file_name : `${kind}${type ? `.${type.split("/")[1]}` : ""}`, type);
   }
   if (!text && !files.length) return null;
-  const name = [message.from.first_name, message.from.last_name].filter((v: unknown) => typeof v === "string").join(" ");
   const username = account.username?.toLowerCase();
   const mentionsBot = message.chat.type === "private" ||
     (username ? text.toLowerCase().includes(`@${username}`) : false) ||
@@ -177,21 +199,12 @@ function parseUpdate(update: any, account: Record<string, string>): InboundEvent
   return {
     id,
     kind: command ? "command" : "message",
-    conversation: {
-      id: String(message.chat.id),
-      type: message.chat.type === "private" ? "dm" : message.chat.type === "channel" ? "channel" : "group",
-      ...(typeof message.chat.title === "string" ? { title: message.chat.title } : {}),
-    },
-    ...(message.is_topic_message && message.message_thread_id ? { thread: { id: String(message.message_thread_id), isNew: false } } : {}),
-    sender: {
-      id: String(message.from.id), ...(message.from.username ? { handle: `@${message.from.username}` } : {}),
-      ...(name ? { name } : {}), isBot: Boolean(message.from.is_bot), verified: true,
-    },
+    ...eventOrigin(message, message.from, true),
     mentionsBot,
     text: cleanText,
     files,
     ...(command ? { command } : {}),
-    at: typeof message.date === "number" ? message.date * 1000 : Date.now(),
+    at: isNumber(message.date) ? message.date * 1000 : Date.now(),
   };
 }
 
@@ -244,13 +257,10 @@ export const telegramAdapter: ChannelAdapter = {
   },
 
   async send(ctx, to, part) {
-    if (part.type === "text") {
-      const sent = await sendText(ctx, to, part.markdown);
-      return { ref: `${to.conversation}:${sent.message_id}` };
-    }
-    if (part.type === "card") {
-      const actions = part.card.actions ?? [];
-      const sent = await sendText(ctx, to, cardToMarkdown({ ...part.card, actions: [] }), actions.length ? { reply_markup: inlineKeyboard(actions) } : {});
+    if (part.type !== "file") {
+      const sent = part.type === "text"
+        ? await sendText(ctx, to, part.markdown)
+        : await sendText(ctx, to, cardToMarkdown({ ...part.card, actions: [] }), cardReplyMarkup(part.card));
       return { ref: `${to.conversation}:${sent.message_id}` };
     }
     const file = part.file;
@@ -283,7 +293,7 @@ export const telegramAdapter: ChannelAdapter = {
   async edit(ctx, to, ref, part) {
     const messageId = Number(ref.slice(ref.lastIndexOf(":") + 1));
     const markdown = part.type === "text" ? part.markdown : part.type === "card" ? cardToMarkdown({ ...part.card, actions: [] }) : part.caption ?? "";
-    const replyMarkup = part.type === "card" && part.card.actions?.length ? { reply_markup: inlineKeyboard(part.card.actions) } : {};
+    const replyMarkup = part.type === "card" ? cardReplyMarkup(part.card) : {};
     try {
       await call(ctx, "editMessageText", {
         chat_id: to.conversation, message_id: messageId, text: markdownToTelegramHtml(markdown), parse_mode: "HTML",
@@ -337,4 +347,4 @@ export const telegramAdapter: ChannelAdapter = {
 };
 
 export const telegramInternals = { parseUpdate, TOKEN };
-export type { OutboundPart };
+export type { OutboundPart } from "../contract.ts";

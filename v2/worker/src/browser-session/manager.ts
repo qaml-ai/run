@@ -13,10 +13,10 @@
  */
 import { Buffer } from "node:buffer";
 import * as Effect from "effect/Effect";
-import { assertSafeBrowserUrl, BROWSER_PRICE_USD_PER_HOUR, BROWSER_PRICE_USD_PER_HOUR_BEFORE_RATE_CAPTURE, BROWSER_LIMITS, type BrowserEngine, type BrowserProviderId, type BrowserUsage } from "../browser.ts";
+import * as Schema from "effect/Schema";
+import { assertSafeBrowserUrl, validatedBrowserImageHeader, BROWSER_PRICE_USD_PER_HOUR, BROWSER_PRICE_USD_PER_HOUR_BEFORE_RATE_CAPTURE, BROWSER_LIMITS, type BrowserEngine, type BrowserProviderId, type BrowserUsage } from "../browser.ts";
 import { openSecret, randomId, sealSecret, vaultSecret } from "../crypto.ts";
 import { CDP_PAGE_SCRIPTS } from "../lib/cdp.ts";
-import { imageHeader, imageIntact } from "../lib/image-header.ts";
 import { FILE_LIMITS } from "../lib/limits.ts";
 import { ApiError } from "../types.ts";
 import { CdpClosedError, CdpCommandError, CdpConnection, CdpTimeoutError, type CdpEvent } from "./cdp-conn.ts";
@@ -268,9 +268,12 @@ interface Live {
   refFloor: number;
 }
 
-interface SavedState {
+interface SavedProfile {
   cookies: Array<Record<string, unknown>>;
   storage: Record<string, Record<string, string>>;
+}
+
+interface SavedState extends SavedProfile {
   url: string | null;
   /** The other open tabs' URLs (reopened on a rebuild, after the current one). */
   tabs?: string[];
@@ -318,26 +321,49 @@ const clampInt = (v: unknown, def: number, min: number, max: number) =>
   typeof v === "number" && Number.isFinite(v) ? Math.max(min, Math.min(max, Math.round(v))) : def;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+function browserError(status: number, code: string, detail: string): ApiError {
+  return new ApiError(status, code, `${code}: ${detail}`);
+}
+
+const isSessionName = Schema.is(Schema.String.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/)));
+const isProfileName = Schema.is(Schema.String.check(Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/)));
+const isElementRef = Schema.is(Schema.String.check(Schema.isPattern(/^e\d{1,7}$/)));
+const isString = Schema.is(Schema.String);
+const cdpExceptionText = (details: unknown) => {
+  const d = details as { text?: string; exception?: { description?: string } } | undefined;
+  return d?.exception?.description ?? d?.text ?? "exception";
+};
+
+function actionTimeout(value: unknown, min = 1_000): number {
+  return clampInt(value, SESSION_LIMITS.defaultActionTimeoutMs, min, SESSION_LIMITS.maxActionTimeoutMs);
+}
+
+/** Lines in candidate order, consuming duplicates one at a time from the baseline. */
+function unmatchedLines(baseline: string[], candidate: string[]): string[] {
+  const remaining = new Map<string, number>();
+  for (const line of baseline) remaining.set(line, (remaining.get(line) ?? 0) + 1);
+  return candidate.filter((line) => {
+    const count = remaining.get(line) ?? 0;
+    if (count === 0) return true;
+    remaining.set(line, count - 1);
+    return false;
+  });
+}
+
 /** Line diff by multiset: lines gone from the old snapshot and lines new in this one, in page order. */
 export function diffSnapshot(oldLines: string[], newLines: string[]): { added: string[]; removed: string[] } {
-  const count = new Map<string, number>();
-  for (const l of oldLines) count.set(l, (count.get(l) ?? 0) + 1);
-  const added: string[] = [];
-  for (const l of newLines) {
-    const c = count.get(l) ?? 0;
-    if (c > 0) count.set(l, c - 1);
-    else added.push(l);
-  }
-  const left = new Map<string, number>();
-  for (const l of newLines) left.set(l, (left.get(l) ?? 0) + 1);
-  const removed: string[] = [];
-  for (const l of oldLines) {
-    const c = left.get(l) ?? 0;
-    if (c > 0) left.set(l, c - 1);
-    else removed.push(l);
-  }
-  return { added, removed };
+  return { added: unmatchedLines(oldLines, newLines), removed: unmatchedLines(newLines, oldLines) };
 }
+
+type PageTarget = { targetId: string; type: string; url: string; title: string };
+type SessionAction = (live: Live, row: SessionRow, id: string) => Promise<{
+  summary: string;
+  body?: string;
+  image?: ActionOutcome["image"];
+  snapshot?: "full" | "diff" | "none";
+  notes?: string[];
+  settle?: boolean;
+}>;
 
 export class BrowserSessionManager {
   readonly store: BrowserSessionStore;
@@ -357,16 +383,12 @@ export class BrowserSessionManager {
 
   // ---------------------------------------------------------------- lifecycle
 
-  private settings(): Required<Pick<BrowserSessionSettings, "provider">> & BrowserSessionSettings {
-    return this.host.settings();
-  }
-
   private maxSessions(): number {
-    return clampInt(this.settings().maxSessions, SESSION_LIMITS.defaultMaxSessions, 1, SESSION_LIMITS.maxMaxSessions);
+    return clampInt(this.host.settings().maxSessions, SESSION_LIMITS.defaultMaxSessions, 1, SESSION_LIMITS.maxMaxSessions);
   }
 
   evaluateAllowed(): boolean {
-    const s = this.settings();
+    const s = this.host.settings();
     return s.evaluate ?? s.provider === "cdp";
   }
 
@@ -396,26 +418,22 @@ export class BrowserSessionManager {
     idleTimeoutSeconds?: number;
     timeoutMs?: number;
   }, ctx: ActionContext): Promise<ActionOutcome> {
-    const s = this.settings();
+    const s = this.host.settings();
     const id = this.sessionIdFrom(args.name);
     const previous = this.store.get(id);
     if (previous?.status === "open") {
-      throw new ApiError(409, "browser_session_exists", `browser_session_exists: a session named '${id}' is already open; use it, or browser_close it first`);
+      throw browserError(409, "browser_session_exists", `a session named '${id}' is already open; use it, or browser_close it first`);
     }
     if (previous) await this.freeClosedName(previous);
     const open = this.store.listOpen();
     const max = this.maxSessions();
     if (open.length >= max) {
-      throw new ApiError(
-        429,
-        "browser_session_limit",
-        `browser_session_limit: this agent already has ${open.length} open browser session${open.length === 1 ? "" : "s"} (its limit is ${max}: ${open.map((o) => o.id).join(", ")}); browser_close one before opening another`,
-      );
+      throw browserError(429, "browser_session_limit", `this agent already has ${open.length} open browser session${open.length === 1 ? "" : "s"} (its limit is ${max}: ${open.map((o) => o.id).join(", ")}); browser_close one before opening another`);
     }
     let engine: SessionRow["engine"];
     if (s.provider === "cdp") {
       if (args.engine !== undefined) {
-        throw new ApiError(400, "browser_engine_unsupported", `browser_engine_unsupported: this agent's browser is the account's own CDP browser, so engine '${String(args.engine)}' cannot be chosen; leave engine out`);
+        throw browserError(400, "browser_engine_unsupported", `this agent's browser is the account's own CDP browser, so engine '${String(args.engine)}' cannot be chosen; leave engine out`);
       }
       engine = "cdp";
     } else {
@@ -464,16 +482,6 @@ export class BrowserSessionManager {
       throw err;
     }
     const now = this.now();
-    // From here a browser and a lease exist: a failure before the row holds them must not leave them behind.
-    const abandon = async (err: unknown): Promise<never> => {
-      try {
-        await driver.release(remoteId);
-      } catch (releaseErr) {
-        console.warn(JSON.stringify({ event: "browser_session_release_failed", sessionId: id, error: releaseErr instanceof Error ? releaseErr.message : String(releaseErr) }));
-      }
-      if (capped) await this.releaseTenantLease(id);
-      throw err;
-    };
     const row: SessionRow = {
       id,
       provider: driver.provider,
@@ -509,7 +517,10 @@ export class BrowserSessionManager {
     try {
       this.store.insert(row);
     } catch (err) {
-      return await abandon(err);
+      // Insertion failed, so the row cannot take ownership of the browser or lease.
+      await this.releaseBrowser(row, driver);
+      if (capped) await this.releaseTenantLease(id);
+      throw err;
     }
     await this.armReap();
     try {
@@ -523,11 +534,11 @@ export class BrowserSessionManager {
           }
           let summary = `Opened browser session '${id}' (${this.engineLabel(row)}, viewport ${emulation.viewport.width}x${emulation.viewport.height}, idle timeout ${Math.round(idleMs / 1000)} s, closes at the latest ${Math.round(SESSION_LIMITS.maxLifetimeMs / 3_600_000)} h after opening${row.ephemeral ? ", or when this run ends" : "; kept across runs until browser_close or a timeout"}).`;
           if (args.url) {
-            const timeout = clampInt(args.timeoutMs, SESSION_LIMITS.defaultActionTimeoutMs, 1_000, SESSION_LIMITS.maxActionTimeoutMs);
+            const timeout = actionTimeout(args.timeoutMs);
             await this.navigateTo(id, live, args.url, timeout);
             summary += ` Navigated to ${args.url}.`;
           }
-          return await this.finish(id, live, ctx, { summary, notes, snapshot: "full" });
+          return await this.finish(id, live, { summary, notes, snapshot: "full" });
         } finally {
           this.store.addActiveMs(id, this.now() - now);
         }
@@ -547,13 +558,11 @@ export class BrowserSessionManager {
     try {
       lease = await tenant.acquire(id, SESSION_LIMITS.maxLifetimeMs + SESSION_LIMITS.tenantLeaseGraceMs);
     } catch (err) {
-      throw new ApiError(503, "browser_session_unavailable", `browser_session_unavailable: could not check the account's open Chromium sessions (${err instanceof Error ? err.message : String(err)}); try again`);
+      throw browserError(503, "browser_session_unavailable", `could not check the account's open Chromium sessions (${err instanceof Error ? err.message : String(err)}); try again`);
     }
     if (!lease.ok) {
-      throw new ApiError(
-        429,
-        "browser_session_limit",
-        `browser_session_limit: this account already has ${lease.open} open Chromium browser session${lease.open === 1 ? "" : "s"} across its agents (its limit is ${lease.limit}); browser_close one (browser_sessions lists an agent's own) or wait for one to close before opening another`,
+      throw browserError(429, "browser_session_limit",
+        `this account already has ${lease.open} open Chromium browser session${lease.open === 1 ? "" : "s"} across its agents (its limit is ${lease.limit}); browser_close one (browser_sessions lists an agent's own) or wait for one to close before opening another`,
       );
     }
   }
@@ -576,26 +585,29 @@ export class BrowserSessionManager {
   private async freeClosedName(previous: SessionRow): Promise<void> {
     const id = previous.id;
     if (this.closing.has(id)) {
-      throw new ApiError(409, "browser_session_closing", `browser_session_closing: session '${id}' is still closing; try browser_open again in a moment`);
+      throw browserError(409, "browser_session_closing", `session '${id}' is still closing; try browser_open again in a moment`);
     }
     const pending = this.store.getPendingBill(id);
-    if (pending && this.releaseStillOwed(id)) await this.settlePending(id, pending.input as PendingBillInput, pending.attempts);
+    if (pending) {
+      const input = pending.input as PendingBillInput;
+      if (input?.releaseOwed === true) await this.settlePending(id, input, pending.attempts);
+    }
     if (this.releaseStillOwed(id)) {
-      throw new ApiError(503, "browser_session_unavailable", `browser_session_unavailable: session '${id}' could not finish closing; try again`);
+      throw browserError(503, "browser_session_unavailable", `session '${id}' could not finish closing; try again`);
     }
     this.store.archiveClosed(id, `${id}~${randomId("", 4).slice(1)}`);
   }
 
   private sessionIdFrom(name: unknown): string {
     if (name === undefined || name === null || name === "") return randomId("brs", 6);
-    if (typeof name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$/.test(name)) {
+    if (!isSessionName(name)) {
       throw new ApiError(400, "invalid_request", "a session `name` is 1-40 characters of letters, digits, _ and -");
     }
     return name;
   }
 
   private profileName(raw: unknown): string {
-    if (typeof raw !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(raw)) {
+    if (!isProfileName(raw)) {
       throw new ApiError(400, "invalid_request", "a `profile` name is 1-64 characters of letters, digits, _, . and -");
     }
     return raw;
@@ -609,10 +621,10 @@ export class BrowserSessionManager {
   resolveSessionId(session: unknown): string {
     if (typeof session === "string" && session) {
       const row = this.store.get(session);
-      if (!row) throw new ApiError(404, "browser_session_not_found", `browser_session_not_found: no browser session '${session}'; browser_sessions lists them, browser_open starts one`);
-      if (row.status !== "open" && row.closeReason === "max_lifetime") throw this.expiredError(row);
+      if (!row) throw browserError(404, "browser_session_not_found", `no browser session '${session}'; browser_sessions lists them, browser_open starts one`);
       if (row.status !== "open") {
-        throw new ApiError(410, "browser_session_closed", `browser_session_closed: session '${session}' was closed (${row.closeReason ?? "closed"}); browser_open a new one${row.profile ? ` with profile '${row.profile}' to keep its login` : ""}`);
+        if (row.closeReason === "max_lifetime") throw this.expiredError(row);
+        throw browserError(410, "browser_session_closed", `session '${session}' was closed (${row.closeReason ?? "closed"}); browser_open a new one${row.profile ? ` with profile '${row.profile}' to keep its login` : ""}`);
       }
       return session;
     }
@@ -622,25 +634,23 @@ export class BrowserSessionManager {
       // The one session this agent was using reached its maximum lifetime: say so rather than "none is open".
       const last = this.store.listRecent(1)[0];
       if (last && last.closeReason === "max_lifetime" && last.lastUsedAt >= (last.closedAt ?? 0) - SESSION_LIMITS.maxIdleMs) throw this.expiredError(last);
-      throw new ApiError(400, "browser_session_required", "browser_session_required: no browser session is open; call browser_open first");
+      throw browserError(400, "browser_session_required", "no browser session is open; call browser_open first");
     }
-    throw new ApiError(400, "browser_session_required", `browser_session_required: ${open.length} sessions are open (${open.map((o) => o.id).join(", ")}); pass \`session\``);
+    throw browserError(400, "browser_session_required", `${open.length} sessions are open (${open.map((o) => o.id).join(", ")}); pass \`session\``);
   }
 
   /** A session past its maximum lifetime: closed, never reopened behind the caller's back. */
   private expiredError(row: SessionRow): ApiError {
     const hours = Math.round(SESSION_LIMITS.maxLifetimeMs / 3_600_000);
-    return new ApiError(
-      410,
-      "browser_session_expired",
-      `browser_session_expired: session '${row.id}' reached its ${hours}-hour maximum lifetime (opened ${new Date(row.createdAt).toISOString()}) and was closed; browser_open a new one${row.profile ? ` with profile '${row.profile}' to keep its login` : ""}`,
+    return browserError(410, "browser_session_expired",
+      `session '${row.id}' reached its ${hours}-hour maximum lifetime (opened ${new Date(row.createdAt).toISOString()}) and was closed; browser_open a new one${row.profile ? ` with profile '${row.profile}' to keep its login` : ""}`,
     );
   }
 
   /** Closes a session past its maximum lifetime and answers `browser_session_expired` (the call is not run). */
   private async assertNotExpired(id: string): Promise<void> {
     const row = this.store.get(id);
-    if (!row || row.status !== "open" || row.createdAt + SESSION_LIMITS.maxLifetimeMs > this.now()) return;
+    if (row?.status !== "open" || row.createdAt + SESSION_LIMITS.maxLifetimeMs > this.now()) return;
     await this.close(id, "max_lifetime");
     throw this.expiredError(row);
   }
@@ -675,32 +685,32 @@ export class BrowserSessionManager {
   /** Closes a session: saves its profile (when it has one and is connected), ends the browser, bills its time. */
   async close(id: string, reason: string, opts: { saveProfile?: boolean; runId?: string | null } = {}): Promise<{ closed: boolean; profileSaved?: boolean; note?: string }> {
     const row = this.store.get(id);
-    if (!row || row.status !== "open") return { closed: false };
+    if (row?.status !== "open") return { closed: false };
+    const profile = opts.saveProfile === false ? null : row.profile;
     let live = this.live.get(id);
-    if ((!live || live.conn.closed) && row.profile && opts.saveProfile !== false) {
+    if (profile && (!live || live.conn.closed)) {
       // A Chromium session is disconnected between calls: reconnect to its Browser Run session to read the profile.
       const driver = await this.host.driver(row.provider, row.engine).catch(() => null);
       if (driver?.persistent) live = await this.ensureLive(id, { runId: null, callId: "close" }, driver).catch(() => undefined);
     }
     let profileSaved: boolean | undefined;
     let note: string | undefined;
-    if (row.profile && opts.saveProfile !== false) {
+    if (profile) {
       if (live && !live.conn.closed) {
         try {
-          await this.saveProfile(id, live, row.profile);
+          await this.writeProfile(profile, await this.captureState(id, live));
           profileSaved = true;
         } catch (err) {
           profileSaved = false;
-          note = `profile '${row.profile}' was not saved: ${err instanceof Error ? err.message : String(err)}`;
+          note = `profile '${profile}' was not saved: ${err instanceof Error ? err.message : String(err)}`;
         }
       } else if (row.sealedState) {
         // Not connected (an eviction, or the idle reaper): the last state saved with the session is the profile.
-        const state = JSON.parse(await openSecret(row.sealedState, vaultSecret(this.host.env))) as SavedState;
-        await this.writeProfile(row.profile, state.cookies, state.storage);
+        await this.writeProfile(profile, await this.readSealed<SavedState>(row.sealedState));
         profileSaved = true;
       } else {
         profileSaved = false;
-        note = `profile '${row.profile}' was not saved: the session was not connected when it closed`;
+        note = `profile '${profile}' was not saved: the session was not connected when it closed`;
       }
     }
     this.dropLive(id);
@@ -709,6 +719,7 @@ export class BrowserSessionManager {
     this.endOrphanSpan(id, closedAt);
     this.store.update(id, { status: "closed", closedAt, closeReason: reason, sealedState: null, snapshot: null });
     const closedBy = sessionClosedBy(reason);
+    const runId = opts.runId ?? null;
     // MONEY (#1443): a Chromium session's release and bill are recorded as owed with the close, in the same write batch
     // (no await between: SQLite commits them together), so a restart during the release below leaves work that
     // recovery finishes (`settlePending`), never a closed session that is unbilled with its lease and browser up.
@@ -716,7 +727,7 @@ export class BrowserSessionManager {
     if (owesRelease) {
       this.store.putPendingBill(
         id,
-        { row: { ...(this.store.get(id) ?? row), sealedState: null, snapshot: null }, closedAt, runId: opts.runId ?? null, closedBy, releaseOwed: true } satisfies PendingBillInput,
+        { row: { ...(this.store.get(id) ?? row), sealedState: null, snapshot: null }, closedAt, runId, closedBy, releaseOwed: true } satisfies PendingBillInput,
         closedAt + SESSION_LIMITS.pendingBillRetryMs,
         0,
       );
@@ -724,29 +735,29 @@ export class BrowserSessionManager {
     this.closing.add(id);
     try {
       if (owesRelease) await this.releaseTenantLease(id);
-      try {
-        await live?.driver.release(row.remoteId);
-      } catch (err) {
-        console.warn(JSON.stringify({ event: "browser_session_release_failed", sessionId: id, error: err instanceof Error ? err.message : String(err) }));
-      }
-      if (!live) {
-        try {
-          const driver = await this.host.driver(row.provider, row.engine);
-          await driver.release(row.remoteId);
-        } catch {
-          // the browser closes itself after its keep-alive
-        }
-      }
+      await this.releaseBrowser(row, live?.driver);
       // The billed time ends once the browser was told to close, as Browser Run's record of the session does. The owed
       // record is checked in the same synchronous step as the bill, which replaces it: one bill, whoever gets there.
       if (!owesRelease || this.releaseStillOwed(id)) {
-        await this.bill(this.store.get(id) ?? row, closedAt, this.now(), opts.runId ?? null, closedBy);
+        await this.bill(this.store.get(id) ?? row, closedAt, this.now(), runId, closedBy);
       }
     } finally {
       this.closing.delete(id);
     }
     await this.armReap();
     return { closed: true, ...(profileSaved !== undefined ? { profileSaved } : {}), ...(note ? { note } : {}) };
+  }
+
+  private async releaseBrowser(row: SessionRow, connectedDriver?: SessionDriver): Promise<void> {
+    try {
+      const driver = connectedDriver ?? await this.host.driver(row.provider, row.engine);
+      await driver.release(row.remoteId);
+    } catch (err) {
+      // Browser Run closes a disconnected session itself after its keep-alive.
+      if (connectedDriver) console.warn(JSON.stringify({
+        event: "browser_session_release_failed", sessionId: row.id, error: err instanceof Error ? err.message : String(err),
+      }));
+    }
   }
 
   /**
@@ -804,14 +815,15 @@ export class BrowserSessionManager {
       `session:${row.id}`,
       bill,
     );
-    if (row.provider === "cloudflare" && row.engine === "chromium" && row.remoteId) {
+    if (!countsAgainstTenantCap(row)) return;
+    if (row.remoteId) {
       this.store.putPendingBill(
         row.id,
         { row: { ...row, sealedState: null, snapshot: null }, closedAt, runId, closedBy, billedMs: measured } satisfies PendingBillInput,
         releasedAt + SESSION_LIMITS.pendingBillRetryMs,
         1,
       );
-    } else if (countsAgainstTenantCap(row)) {
+    } else {
       // Nothing to reconcile: the bill (just sent, in this synchronous step) ends the close's owed record.
       this.store.deletePendingBill(row.id);
     }
@@ -824,26 +836,21 @@ export class BrowserSessionManager {
    * `billedMs`, never billed) is billed now, on its measured time, then reconciled.
    */
   private async settlePending(key: string, input: PendingBillInput, attempts: number): Promise<void> {
-    const { row, closedAt } = input;
+    const { row, closedAt, runId = null, closedBy } = input;
     if (input.releaseOwed) {
       // A close a restart interrupted (#1443). Its own close, still running in this object, finishes it instead.
       if (this.closing.has(key)) return;
       if (countsAgainstTenantCap(row)) await this.releaseTenantLease(row.id);
-      try {
-        const driver = await this.host.driver(row.provider, row.engine);
-        await driver.release(row.remoteId);
-      } catch {
-        // the browser closes itself after its keep-alive (at most `maxIdleMs` after its last command)
-      }
+      await this.releaseBrowser(row);
       // MONEY: billed to now, when the browser was told to close, but never past the keep-alive that closed it by itself.
       // The bill replaces the owed record in the same synchronous step that checks it, so recovery run twice bills once.
       if (!this.releaseStillOwed(key)) return;
-      await this.bill(row, closedAt, Math.min(this.now(), closedAt + SESSION_LIMITS.maxIdleMs), input.runId ?? null, input.closedBy ?? "close");
+      await this.bill(row, closedAt, Math.min(this.now(), closedAt + SESSION_LIMITS.maxIdleMs), runId, closedBy ?? "close");
       return;
     }
     if (input.billedMs === undefined) {
       this.store.deletePendingBill(key);
-      await this.bill(row, closedAt, closedAt, input.runId ?? null, input.closedBy ?? "close");
+      await this.bill(row, closedAt, closedAt, runId, closedBy ?? "close");
       return;
     }
     let times: { startTime?: number; endTime?: number } | null = null;
@@ -891,7 +898,7 @@ export class BrowserSessionManager {
         await this.locked(row.id, () => this.applyCredentials(row.id, live, null)).catch(() => {});
       }
       // Between turns the object holds no socket: the next call reconnects (Chromium) or rebuilds (Kitesurf, cdp).
-      if (this.live.has(row.id) && !this.locks.has(row.id)) this.dropLive(row.id);
+      if (!this.locks.has(row.id)) this.dropLive(row.id);
     }
     this.store.deleteRunCredentials(runId);
   }
@@ -935,23 +942,25 @@ export class BrowserSessionManager {
     this.store.putRunCredentials(runId, sealed, creds.map((c) => c.origin), this.now());
   }
 
+  private async readSealed<T>(sealed: string): Promise<T> {
+    return JSON.parse(await openSecret(sealed, vaultSecret(this.host.env))) as T;
+  }
+
   private async runCredentials(runId: string | null): Promise<OriginCredential[]> {
     if (!runId) return [];
     const rec = this.store.getRunCredentials(runId);
     if (!rec) return [];
-    return JSON.parse(await openSecret(rec.sealed, vaultSecret(this.host.env))) as OriginCredential[];
+    return this.readSealed<OriginCredential[]>(rec.sealed);
   }
 
   private async recordCredentials(): Promise<OriginCredential[]> {
-    const names = this.settings().credentials ?? [];
+    const names = this.host.settings().credentials ?? [];
     const out: OriginCredential[] = [];
     for (const name of names) {
       const cred = await this.host.credentialRecord(name);
       if (!cred) {
-        throw new ApiError(
-          400,
-          "browser_credential_not_found",
-          `browser_credential_not_found: this agent's browser.credentials names '${name}', but the account has no provider record 'browser-credential-${name}' (PUT /v2/providers/browser-credential-${name} with baseUrl = the exact origin)`,
+        throw browserError(400, "browser_credential_not_found",
+          `this agent's browser.credentials names '${name}', but the account has no provider record 'browser-credential-${name}' (PUT /v2/providers/browser-credential-${name} with baseUrl = the exact origin)`,
         );
       }
       out.push(cred);
@@ -966,20 +975,15 @@ export class BrowserSessionManager {
   private async loadProfile(live: Live, name: string): Promise<{ cookies: number; origins: number } | null> {
     const rec = this.store.getProfile(name);
     if (!rec) return null;
-    const state = JSON.parse(await openSecret(rec.sealed, vaultSecret(this.host.env))) as { cookies: Array<Record<string, unknown>>; storage: Record<string, Record<string, string>> };
-    await this.restoreState(live, { cookies: state.cookies, storage: state.storage, url: null });
+    const state = await this.readSealed<SavedProfile>(rec.sealed);
+    await this.restoreState(live, state);
     return { cookies: state.cookies.length, origins: Object.keys(state.storage).length };
   }
 
-  private async saveProfile(id: string, live: Live, name: string): Promise<void> {
-    const state = await this.captureState(id, live);
-    await this.writeProfile(name, state.cookies, state.storage);
-  }
-
-  private async writeProfile(name: string, cookies: Array<Record<string, unknown>>, storage: Record<string, Record<string, string>>): Promise<void> {
+  private async writeProfile(name: string, { cookies, storage }: SavedProfile): Promise<void> {
     const json = JSON.stringify({ cookies, storage, savedAt: this.now() });
     if (json.length > SESSION_LIMITS.maxProfileBytes) {
-      throw new ApiError(413, "browser_profile_too_large", `browser_profile_too_large: profile '${name}' would be ${json.length} bytes (limit ${SESSION_LIMITS.maxProfileBytes})`);
+      throw browserError(413, "browser_profile_too_large", `profile '${name}' would be ${json.length} bytes (limit ${SESSION_LIMITS.maxProfileBytes})`);
     }
     const sealed = await sealSecret(json, vaultSecret(this.host.env));
     this.store.putProfile(name, sealed, Object.keys(storage), cookies.length, this.now());
@@ -1002,9 +1006,8 @@ export class BrowserSessionManager {
     const row = this.store.get(id);
     let tabs: string[] = [];
     try {
-      const t = await this.cmd(live, "Target.getTargets", {}, { action: "save state" });
-      tabs = ((t.targetInfos as Array<{ targetId: string; type: string; url: string }> | undefined) ?? [])
-        .filter((x) => x.type === "page" && x.targetId !== live.current && /^(https?|data):/.test(x.url))
+      tabs = (await this.pageTargets(live, "save state"))
+        .filter((x) => x.targetId !== live.current && /^(https?|data):/.test(x.url))
         .map((x) => x.url)
         .slice(0, 10);
     } catch {
@@ -1018,7 +1021,7 @@ export class BrowserSessionManager {
     if (r && typeof r.origin === "string" && /^https?:\/\//.test(r.origin) && r.items) live.storage[r.origin] = r.items;
   }
 
-  private async restoreState(live: Live, state: SavedState): Promise<void> {
+  private async restoreState(live: Live, state: SavedProfile): Promise<void> {
     const sid = this.sid(live);
     if (state.cookies.length) await this.cmd(live, "Network.setCookies", { cookies: state.cookies }, { sid, action: "profile" });
     for (const [origin, items] of Object.entries(state.storage)) {
@@ -1032,19 +1035,23 @@ export class BrowserSessionManager {
   private async syncSeedScripts(live: Live): Promise<void> {
     for (const [targetId, sid] of live.tabs) {
       const old = live.seedScripts.get(targetId);
-      if (old) await live.conn.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: old }, { sessionId: sid }).catch(() => {});
+      if (old) await this.cmd(live, "Page.removeScriptToEvaluateOnNewDocument", { identifier: old }, { sid }).catch(() => {});
       live.seedScripts.delete(targetId);
-      if (Object.keys(live.pendingSeed).length === 0) continue;
-      const r = await this.cmd(live, "Page.addScriptToEvaluateOnNewDocument", { source: seedStorageScript(live.pendingSeed) }, { sid, action: "profile" });
-      if (typeof r.identifier === "string") live.seedScripts.set(targetId, r.identifier);
+      await this.addSeedScript(live, targetId, sid);
     }
+  }
+
+  private async addSeedScript(live: Live, targetId: string, sid: string): Promise<void> {
+    if (Object.keys(live.pendingSeed).length === 0) return;
+    const r = await this.cmd(live, "Page.addScriptToEvaluateOnNewDocument", { source: seedStorageScript(live.pendingSeed) }, { sid, action: "profile" });
+    if (isString(r.identifier)) live.seedScripts.set(targetId, r.identifier);
   }
 
   // ---------------------------------------------------------------- connection
 
   private sid(live: Live): string {
     const sid = live.tabs.get(live.current);
-    if (!sid) throw new ApiError(500, "browser_session_lost", "browser_session_lost: the current tab is not attached");
+    if (!sid) throw browserError(500, "browser_session_lost", "the current tab is not attached");
     return sid;
   }
 
@@ -1057,7 +1064,7 @@ export class BrowserSessionManager {
     }
     if (existing) this.dropLive(id);
     const row = this.store.get(id);
-    if (!row || row.status !== "open") throw new ApiError(410, "browser_session_closed", `browser_session_closed: session '${id}' is closed`);
+    if (row?.status !== "open") throw browserError(410, "browser_session_closed", `session '${id}' is closed`);
     const driver = knownDriver ?? (await this.host.driver(row.provider, row.engine));
     this.endOrphanSpan(id, this.now());
     const socket = await driver.connect(row.remoteId);
@@ -1098,18 +1105,11 @@ export class BrowserSessionManager {
     conn.on((ev) => this.onEvent(live, ev));
     this.live.set(id, live);
     try {
-      const targets = await this.cmd(live, "Target.getTargets", {}, { action: "connect" });
-      const pages = ((targets.targetInfos as Array<{ targetId: string; type: string }> | undefined) ?? []).filter((t) => t.type === "page");
-      let targetId: string;
-      if (row.targetId && pages.some((p) => p.targetId === row.targetId)) {
-        targetId = row.targetId;
-      } else if (pages.length > 0) {
-        // A fresh session's first page, or (the session's tab gone) the new browser's own page for the rebuild.
-        targetId = pages[0]!.targetId;
-        if (row.targetId !== null) live.mode = "rebuilt";
-      } else {
-        const created = await this.cmd(live, "Target.createTarget", { url: "about:blank" }, { action: "connect" });
-        targetId = String(created.targetId ?? "");
+      const pages = await this.pageTargets(live, "connect");
+      let targetId = row.targetId && pages.some((p) => p.targetId === row.targetId) ? row.targetId : undefined;
+      if (!targetId) {
+        // Use the first page of a fresh browser, or rebuild the session if its tab is gone.
+        targetId = pages.length ? pages[0]!.targetId : await this.createPage(live, "connect");
         if (row.targetId !== null) live.mode = "rebuilt";
       }
       await this.attach(live, targetId, row.emulation);
@@ -1119,14 +1119,13 @@ export class BrowserSessionManager {
       await this.applyCredentials(id, live, ctx.runId);
       if (live.mode === "rebuilt") {
         if (row.sealedState) {
-          const state = JSON.parse(await openSecret(row.sealedState, vaultSecret(this.host.env))) as SavedState;
+          const state = await this.readSealed<SavedState>(row.sealedState);
           await this.restoreState(live, state);
           if (state.url && /^(https?|data):/.test(state.url)) await this.navigateTo(id, live, state.url, SESSION_LIMITS.defaultActionTimeoutMs);
           const current = live.current;
           for (const url of state.tabs ?? []) {
             try {
-              const created = await this.cmd(live, "Target.createTarget", { url: "about:blank" }, { action: "rebuild tabs" });
-              const targetId = String(created.targetId ?? "");
+              const targetId = await this.createPage(live, "rebuild tabs");
               await this.attach(live, targetId, row.emulation);
               live.current = targetId;
               await this.navigateTo(id, live, url, SESSION_LIMITS.defaultActionTimeoutMs);
@@ -1148,22 +1147,27 @@ export class BrowserSessionManager {
     }
   }
 
+  private async pageTargets(live: Live, action: string): Promise<PageTarget[]> {
+    const { targetInfos } = await this.cmd(live, "Target.getTargets", {}, { action });
+    return ((targetInfos as PageTarget[] | undefined) ?? []).filter((target) => target.type === "page");
+  }
+
+  private async createPage(live: Live, action: string): Promise<string> {
+    const { targetId } = await this.cmd(live, "Target.createTarget", { url: "about:blank" }, { action });
+    return String(targetId ?? "");
+  }
+
   /** Attaches to a tab and sets it up: domains, emulation (viewport and the rest, every time), request interception. */
   private async attach(live: Live, targetId: string, emulation: BrowserEmulation): Promise<string> {
     const attached = await this.cmd(live, "Target.attachToTarget", { targetId, flatten: true }, { action: "connect" });
     const sid = String(attached.sessionId ?? "");
     live.tabs.set(targetId, sid);
     const opt = { sid, action: "connect" };
-    await this.cmd(live, "Page.enable", {}, opt);
-    await this.cmd(live, "Runtime.enable", {}, opt);
-    await this.cmd(live, "Network.enable", {}, opt);
-    await live.conn.send("Log.enable", {}, { sessionId: sid }).catch(() => {});
+    for (const domain of ["Page", "Runtime", "Network"]) await this.cmd(live, `${domain}.enable`, {}, opt);
+    await this.cmd(live, "Log.enable", {}, { sid }).catch(() => {});
     await this.applyEmulation(live, sid, emulation);
     await this.setInterception(live, sid);
-    if (Object.keys(live.pendingSeed).length) {
-      const r = await this.cmd(live, "Page.addScriptToEvaluateOnNewDocument", { source: seedStorageScript(live.pendingSeed) }, { sid, action: "profile" });
-      if (typeof r.identifier === "string") live.seedScripts.set(targetId, r.identifier);
-    }
+    await this.addSeedScript(live, targetId, sid);
     return sid;
   }
 
@@ -1186,7 +1190,7 @@ export class BrowserSessionManager {
       for (const resourceType of ["Document", "XHR", "Fetch", "EventSource"]) patterns.push({ urlPattern: "*", resourceType, requestStage: "Request" });
     }
     if (patterns.length === 0) {
-      if (live.fetchOn) await live.conn.send("Fetch.disable", {}, { sessionId: sid }).catch(() => {});
+      if (live.fetchOn) await this.cmd(live, "Fetch.disable", {}, { sid }).catch(() => {});
       return;
     }
     await this.cmd(live, "Fetch.enable", { patterns }, { sid, action: live.headerNames.size ? "credentials" : "url guard" });
@@ -1350,26 +1354,25 @@ export class BrowserSessionManager {
           live.blocked.push(url);
           const e = live.netById.get(String(p.networkId ?? ""));
           if (e) e.blocked = "private_or_metadata_host";
-          await live.conn.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }, { sessionId });
+          await this.cmd(live, "Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }, { sid: sessionId });
           return;
         }
       }
+      const params: Record<string, unknown> = { requestId };
       if (live.headerNames.size > 0) {
         let origin = "";
         try {
           origin = new URL(url).origin;
         } catch {
-          origin = "";
+          // A URL without an origin gets no credential headers.
         }
-        const cred = live.creds.filter((c) => c.origin === origin && Object.keys(c.headers).length);
-        const headers: Array<[string, string]> = Object.entries(req.headers ?? {})
-          .map(([k, v]): [string, string] => [k, String(v)])
-          .filter(([k]) => !live.headerNames.has(k.toLowerCase()));
-        for (const c of cred) for (const [k, v] of Object.entries(c.headers)) headers.push([k, String(v)]);
-        await live.conn.send("Fetch.continueRequest", { requestId, headers: headers.map(([name, value]) => ({ name, value: String(value) })) }, { sessionId });
-        return;
+        const headers = Object.entries(req.headers ?? {}).filter(([name]) => !live.headerNames.has(name.toLowerCase()));
+        for (const credential of live.creds) {
+          if (credential.origin === origin) headers.push(...Object.entries(credential.headers));
+        }
+        params.headers = headers.map(([name, value]) => ({ name, value: String(value) }));
       }
-      await live.conn.send("Fetch.continueRequest", { requestId }, { sessionId });
+      await this.cmd(live, "Fetch.continueRequest", params, { sid: sessionId });
     } catch {
       // The request went away (navigation, tab closed).
     }
@@ -1411,31 +1414,36 @@ export class BrowserSessionManager {
    * Sends one CDP command; a method the engine lacks becomes `browser_engine_unsupported` naming the action, and a
    * lost connection `browser_session_lost`.
    */
-  private cmd(live: Live, method: string, params: Record<string, unknown>, o: { sid?: string; action: string; timeoutMs?: number }): Promise<Record<string, unknown>> {
-    return Effect.runPromise(live.conn.sendEffect(method, params, { sessionId: o.sid, timeoutMs: o.timeoutMs }).pipe(
-      Effect.mapError((err) => this.translate(live, err, o.action)),
+  private cmd(live: Live, method: string, params: Record<string, unknown>, opts: { sid?: string; action?: string; timeoutMs?: number }): Promise<Record<string, unknown>> {
+    const { sid, action, timeoutMs } = opts;
+    const command = live.conn.sendEffect(method, params, { sessionId: sid, timeoutMs });
+    return Effect.runPromise(action === undefined ? command : command.pipe(
+      Effect.mapError((err) => this.translate(live, err, action)),
     ));
   }
 
-  /**
-   * An input event (`Input.*`): Chromium answers it only after the page's handler returns, and a handler that opens
-   * alert/confirm/prompt does not return until the dialog is answered; a dialog opening while it waits means the
-   * event was delivered.
-   */
-  private async input(live: Live, method: string, params: Record<string, unknown>, o: { sid?: string; action: string }): Promise<void> {
-    if (live.dialog) throw new DialogOpenError(live.dialog);
-    let waiter: ((d: Dialog) => void) | undefined;
-    const opened = new Promise<"dialog">((resolve) => {
-      waiter = () => resolve("dialog");
-      live.dialogWaiters.add(waiter);
-    });
+  /** Stops waiting for the reply if the command opens an alert, confirm, or prompt. */
+  private async raceDialog<A, B>(live: Live, send: () => Promise<A>, onDialog: (dialog: Dialog) => B): Promise<A | B> {
+    const { promise, resolve, reject } = Promise.withResolvers<B>();
+    const waiter = (dialog: Dialog) => {
+      try {
+        resolve(onDialog(dialog));
+      } catch (error) {
+        reject(error);
+      }
+    };
+    live.dialogWaiters.add(waiter);
     try {
-      const sent = this.cmd(live, method, params, o);
-      sent.catch(() => {});
-      await Promise.race([sent, opened]);
+      return await Promise.race([send(), promise]);
     } finally {
-      if (waiter) live.dialogWaiters.delete(waiter);
+      live.dialogWaiters.delete(waiter);
     }
+  }
+
+  /** Input handlers do not return until their dialog is answered. The dialog itself confirms input delivery. */
+  private async input(live: Live, method: string, params: Record<string, unknown>, opts: { sid?: string; action: string }): Promise<void> {
+    if (live.dialog) throw new DialogOpenError(live.dialog);
+    await this.raceDialog(live, () => this.cmd(live, method, params, opts), () => undefined);
   }
 
   private translate(live: Live, err: unknown, action: string): Error {
@@ -1450,9 +1458,9 @@ export class BrowserSessionManager {
           : `browser_engine_unsupported: ${action} needs CDP ${err.method}, which this ${engine === "cdp" ? "CDP browser" : engine} does not support`,
       );
     }
-    if (err instanceof CdpClosedError) return new ApiError(502, "browser_session_lost", `browser_session_lost: ${err.message} during ${action}; the next call reconnects`);
-    if (err instanceof CdpTimeoutError) return new ApiError(504, "browser_timeout", `browser_timeout: ${action}: ${err.message}`);
-    if (err instanceof CdpCommandError) return new ApiError(502, "browser_cdp_failed", `browser_cdp_failed: ${action}: ${err.message}`);
+    if (err instanceof CdpClosedError) return browserError(502, "browser_session_lost", `${err.message} during ${action}; the next call reconnects`);
+    if (err instanceof CdpTimeoutError) return browserError(504, "browser_timeout", `${action}: ${err.message}`);
+    if (err instanceof CdpCommandError) return browserError(502, "browser_cdp_failed", `${action}: ${err.message}`);
     return err instanceof Error ? err : new Error(String(err));
   }
 
@@ -1461,24 +1469,23 @@ export class BrowserSessionManager {
     if (live.dialog) throw new DialogOpenError(live.dialog);
     const sid = this.sid(live);
     for (let attempt = 0; ; attempt++) {
-      let waiter: ((d: Dialog) => void) | undefined;
-      const dialog = new Promise<never>((_, reject) => {
-        waiter = (d) => reject(new DialogOpenError(d));
-        live.dialogWaiters.add(waiter);
-      });
       try {
-        const r = await Promise.race([
-          live.conn.send("Runtime.evaluate", { expression: pageCall(op, args, live.refFloor), returnByValue: opts.byValue !== false, awaitPromise: true }, { sessionId: sid, timeoutMs }),
-          dialog,
-        ]);
+        const r = await this.raceDialog(
+          live,
+          () => this.cmd(live, "Runtime.evaluate", {
+            expression: pageCall(op, args, live.refFloor),
+            returnByValue: opts.byValue !== false,
+            awaitPromise: true,
+          }, { sid, timeoutMs }),
+          (dialog) => { throw new DialogOpenError(dialog); },
+        );
         if (r.exceptionDetails) {
-          const d = r.exceptionDetails as { text?: string; exception?: { description?: string } };
-          const text = d.exception?.description ?? d.text ?? "exception";
+          const text = cdpExceptionText(r.exceptionDetails);
           if (attempt < 2 && /context was destroyed|Cannot find context|navigat/i.test(text)) {
             await sleep(300);
             continue;
           }
-          throw new ApiError(502, "browser_page_script_failed", `browser_page_script_failed: ${op} failed in the page: ${text.slice(0, 300)}`);
+          throw browserError(502, "browser_page_script_failed", `${op} failed in the page: ${text.slice(0, 300)}`);
         }
         if (opts.byValue === false) return r.result;
         return (r.result as { value?: unknown } | undefined)?.value;
@@ -1489,9 +1496,6 @@ export class BrowserSessionManager {
           continue;
         }
         throw this.translate(live, err, op);
-      } finally {
-        if (waiter) live.dialogWaiters.delete(waiter);
-        dialog.catch(() => {});
       }
     }
   }
@@ -1503,31 +1507,44 @@ export class BrowserSessionManager {
   }
 
   private refArg(raw: unknown, what = "ref"): string {
-    if (typeof raw !== "string" || !/^e\d{1,7}$/.test(raw.trim())) {
+    const ref = isString(raw) ? raw.trim() : undefined;
+    if (!isElementRef(ref)) {
       throw new ApiError(400, "invalid_request", `\`${what}\` must be an element ref from browser_snapshot, like "e12"`);
     }
-    return raw.trim();
+    return ref;
+  }
+
+  private waitForLoad(live: Live, sid: string, timeoutMs: number, label: string, allowCached = false): Promise<CdpEvent> {
+    const loaded = live.conn.waitFor((event) => {
+      if (event.sessionId !== sid) return false;
+      if (event.method === "Page.loadEventFired") return true;
+      // A page restored from the back/forward cache fires no load event.
+      return allowCached && event.method === "Page.frameNavigated" &&
+        !(event.params.frame as { parentId?: string } | undefined)?.parentId;
+    }, timeoutMs, label);
+    // Navigation may fail before the caller starts waiting.
+    void loaded.catch(() => {});
+    return loaded;
   }
 
   private async navigateTo(id: string, live: Live, rawUrl: string, timeoutMs: number): Promise<void> {
     const url = this.checkUrl(rawUrl, live.driver);
     const sid = this.sid(live);
-    const loaded = live.conn.waitFor((e) => e.sessionId === sid && e.method === "Page.loadEventFired", timeoutMs, `navigation to ${url.slice(0, 80)}`);
-    loaded.catch(() => {});
+    const loaded = this.waitForLoad(live, sid, timeoutMs, `navigation to ${url.slice(0, 80)}`);
     const blockedBefore = live.blocked.length;
     const nav = await this.cmd(live, "Page.navigate", { url }, { sid, action: "navigate", timeoutMs });
     if (typeof nav.errorText === "string" && nav.errorText) {
       const blocked = live.blocked.slice(blockedBefore);
       if (blocked.length) {
-        throw new ApiError(400, "browser_url_blocked", `browser_url_blocked: the navigation to ${live.redactor.url(url).slice(0, 200)} went to ${live.redactor.url(blocked[0]!).slice(0, 200)}, a private, loopback, link-local or metadata address`);
+        throw browserError(400, "browser_url_blocked", `the navigation to ${live.redactor.url(url).slice(0, 200)} went to ${live.redactor.url(blocked[0]!).slice(0, 200)}, a private, loopback, link-local or metadata address`);
       }
-      throw new ApiError(502, "browser_navigation_failed", `browser_navigation_failed: ${url.slice(0, 200)}: ${nav.errorText}`);
+      throw browserError(502, "browser_navigation_failed", `${url.slice(0, 200)}: ${nav.errorText}`);
     }
     live.navigatedAt = this.now();
     try {
       await loaded;
     } catch (err) {
-      if (err instanceof CdpTimeoutError) throw new ApiError(504, "browser_timeout", `browser_timeout: the page did not finish loading within ${timeoutMs} ms (it may still be usable: browser_snapshot)`);
+      if (err instanceof CdpTimeoutError) throw browserError(504, "browser_timeout", `the page did not finish loading within ${timeoutMs} ms (it may still be usable: browser_snapshot)`);
       throw this.translate(live, err, "navigate");
     }
     this.store.update(id, { snapshot: null });
@@ -1560,27 +1577,21 @@ export class BrowserSessionManager {
     sessionArg: unknown,
     ctx: ActionContext,
     action: string,
-    fn: (live: Live, row: SessionRow, id: string) => Promise<{ summary: string; body?: string; image?: ActionOutcome["image"]; snapshot?: "full" | "diff" | "none"; notes?: string[]; settle?: boolean }>,
+    fn: SessionAction,
   ): Promise<ActionOutcome> {
     const id = this.resolveSessionId(sessionArg);
     return this.locked(id, async () => {
       await this.assertNotExpired(id);
       const started = this.now();
       try {
-        return await this.actLocked(id, ctx, action, fn, started);
+        return await this.runAction(id, ctx, action, fn, started);
       } finally {
         if (this.store.get(id)?.status === "open") this.store.addActiveMs(id, this.now() - started);
       }
     });
   }
 
-  private async actLocked(
-    id: string,
-    ctx: ActionContext,
-    action: string,
-    fn: (live: Live, row: SessionRow, id: string) => Promise<{ summary: string; body?: string; image?: ActionOutcome["image"]; snapshot?: "full" | "diff" | "none"; notes?: string[]; settle?: boolean }>,
-    started: number,
-  ): Promise<ActionOutcome> {
+  private async runAction(id: string, ctx: ActionContext, action: string, fn: SessionAction, started: number): Promise<ActionOutcome> {
     const live = await this.ensureLive(id, ctx);
     const row = this.store.get(id)!;
     live.blocked = [];
@@ -1597,18 +1608,17 @@ export class BrowserSessionManager {
       }
     }
     if (out.settle !== false && !live.dialog) await this.settle(live, started, SESSION_LIMITS.settleMs);
-    return this.finish(id, live, ctx, { ...out, notes: out.notes ?? [] }, started);
+    return this.finish(id, live, out, started);
   }
 
   private async finish(
     id: string,
     live: Live,
-    _ctx: ActionContext,
-    out: { summary: string; body?: string; image?: ActionOutcome["image"]; snapshot?: "full" | "diff" | "none"; notes: string[] },
+    out: Awaited<ReturnType<SessionAction>>,
     started = this.now(),
   ): Promise<ActionOutcome> {
     const row = this.store.get(id)!;
-    const notes = [...out.notes];
+    const notes = [...(out.notes ?? [])];
     if (live.mode === "rebuilt") {
       notes.push(
         `This session was rebuilt: ${live.driver.engine === "kitesurf" ? "a Kitesurf session lasts only while connected, and the connection closes between turns or after 30 s without a browser call, so" : "its browser connection had closed, so"} a new page was opened at the last URL with the saved cookies, localStorage, viewport and tabs. Anything only in the old page (unsaved form input, in-memory JavaScript state) is gone and every earlier ref is stale: use the refs in this result. A session that must keep in-page state needs engine: "chromium".`,
@@ -1621,30 +1631,21 @@ export class BrowserSessionManager {
     let state: { url?: string; title?: string } = {};
     let snapshot: ActionOutcome["snapshot"] | undefined;
     if (!live.dialog) {
-      try {
-        state = ((await this.page(live, "state", {}, 5_000)) as { url?: string; title?: string }) ?? {};
-      } catch (err) {
-        if (!(err instanceof DialogOpenError)) notes.push(`Could not read the page state: ${err instanceof Error ? err.message.slice(0, 200) : String(err)}`);
-      }
+      const pageState = await this.readPageForResult(notes, "read the page state", () => this.page(live, "state", {}, 5_000));
+      state = (pageState as { url?: string; title?: string } | undefined) ?? {};
       if (live.guard && state.url && /^https?:/i.test(state.url)) {
         try {
           this.assertPlatformUrl(state.url);
         } catch {
           await this.cmd(live, "Page.navigate", { url: "about:blank" }, { sid: this.sid(live), action: "url guard" }).catch(() => {});
           this.store.update(id, { url: "about:blank", snapshot: null });
-          throw new ApiError(400, "browser_url_blocked", `browser_url_blocked: the page went to a private, loopback, link-local or metadata address (${live.redactor.url(state.url).slice(0, 120)}); it was closed`);
+          throw browserError(400, "browser_url_blocked", `the page went to a private, loopback, link-local or metadata address (${live.redactor.url(state.url).slice(0, 120)}); it was closed`);
         }
       }
       if (out.snapshot !== "none") {
-        try {
-          snapshot = await this.snapshotFor(id, live, row, out.snapshot === "full" ? "full" : "diff", 0, SESSION_LIMITS.defaultSnapshotChars, state.url ?? null);
-        } catch (err) {
-          if (err instanceof DialogOpenError) {
-            // reported below
-          } else {
-            notes.push(`Could not snapshot the page: ${err instanceof Error ? err.message.slice(0, 200) : String(err)}`);
-          }
-        }
+        snapshot = await this.readPageForResult(notes, "snapshot the page", () =>
+          this.snapshotFor(id, live, row, out.snapshot === "full" ? "full" : "diff", 0, SESSION_LIMITS.defaultSnapshotChars, state.url ?? null),
+        );
       }
     }
     if (live.dialog) notes.push(`${/^[aeiou]/i.test(live.dialog.type) ? "An" : "A"} ${live.dialog.type} dialog is open: ${JSON.stringify(live.dialog.message.slice(0, 300))}. The page waits until browser_dialog accepts or dismisses it.`);
@@ -1686,6 +1687,14 @@ export class BrowserSessionManager {
       ...(out.image ? { image: out.image } : {}),
       notes,
     };
+  }
+
+  private async readPageForResult<T>(notes: string[], action: string, read: () => Promise<T>): Promise<T | undefined> {
+    try {
+      return await read();
+    } catch (err) {
+      if (!(err instanceof DialogOpenError)) notes.push(`Could not ${action}: ${err instanceof Error ? err.message.slice(0, 200) : String(err)}`);
+    }
   }
 
   private async snapshotFor(id: string, live: Live, row: SessionRow, mode: "full" | "diff", offset: number, maxChars: number, url: string | null, ref?: string): Promise<NonNullable<ActionOutcome["snapshot"]>> {
@@ -1739,7 +1748,7 @@ export class BrowserSessionManager {
 
   navigate(session: unknown, ctx: ActionContext, args: { url: string; timeoutMs?: number }): Promise<ActionOutcome> {
     return this.act(session, ctx, "navigate", async (live, _row, id) => {
-      const timeout = clampInt(args.timeoutMs, SESSION_LIMITS.defaultActionTimeoutMs, 1_000, SESSION_LIMITS.maxActionTimeoutMs);
+      const timeout = actionTimeout(args.timeoutMs);
       await this.navigateTo(id, live, args.url, timeout);
       return { summary: `Navigated to ${live.redactor.url(args.url).slice(0, 300)}.`, snapshot: "full" };
     });
@@ -1748,14 +1757,8 @@ export class BrowserSessionManager {
   history(session: unknown, ctx: ActionContext, args: { direction: "back" | "forward" | "reload"; timeoutMs?: number }): Promise<ActionOutcome> {
     return this.act(session, ctx, args.direction, async (live, _row, id) => {
       const sid = this.sid(live);
-      const timeout = clampInt(args.timeoutMs, SESSION_LIMITS.defaultActionTimeoutMs, 1_000, SESSION_LIMITS.maxActionTimeoutMs);
-      // A page restored from the back/forward cache fires no load event: its main-frame navigation is the signal.
-      const loaded = live.conn.waitFor(
-        (e) => e.sessionId === sid && (e.method === "Page.loadEventFired" || (e.method === "Page.frameNavigated" && !(e.params.frame as { parentId?: string } | undefined)?.parentId)),
-        timeout,
-        args.direction,
-      );
-      loaded.catch(() => {});
+      const timeout = actionTimeout(args.timeoutMs);
+      const loaded = this.waitForLoad(live, sid, timeout, args.direction, true);
       if (args.direction === "reload") {
         await this.cmd(live, "Page.reload", {}, { sid, action: "reload" });
       } else {
@@ -1816,11 +1819,11 @@ export class BrowserSessionManager {
 
   private async pointer(live: Live, row: SessionRow, ref: string, force: boolean, action: string): Promise<{ x: number; y: number; what: string }> {
     const pt = await this.pageRef<{ x?: number; y?: number; what?: string; covered?: string | null; disabled?: boolean; error?: string }>(live, row, "point", { ref }, 10_000);
-    if (pt.error === "not_visible") throw new ApiError(409, "browser_element_not_visible", `browser_element_not_visible: ${pt.what ?? ref} has no visible box to ${action}`);
+    if (pt.error === "not_visible") throw browserError(409, "browser_element_not_visible", `${pt.what ?? ref} has no visible box to ${action}`);
     if (!force && pt.covered) {
-      throw new ApiError(409, "browser_element_obscured", `browser_element_obscured: ${pt.what} is covered by ${pt.covered} at its center; close what covers it, scroll, or pass force: true`);
+      throw browserError(409, "browser_element_obscured", `${pt.what} is covered by ${pt.covered} at its center; close what covers it, scroll, or pass force: true`);
     }
-    if (!force && pt.disabled) throw new ApiError(409, "browser_element_disabled", `browser_element_disabled: ${pt.what} is disabled`);
+    if (!force && pt.disabled) throw browserError(409, "browser_element_disabled", `${pt.what} is disabled`);
     return { x: Number(pt.x), y: Number(pt.y), what: String(pt.what ?? ref) };
   }
 
@@ -1840,8 +1843,8 @@ export class BrowserSessionManager {
       const ref = this.refArg(args.ref);
       if (typeof args.text !== "string") throw new ApiError(400, "invalid_request", "`text` must be a string");
       const f = await this.pageRef<{ what: string; editable: boolean; focused: boolean; readOnly: boolean; disabled: boolean }>(live, row, "focus", { ref, selectAll: args.clear === true }, 10_000);
-      if (!f.editable) throw new ApiError(409, "browser_element_not_editable", `browser_element_not_editable: ${f.what} does not take text (type into a textbox; use browser_select for a select)`);
-      if (f.disabled || f.readOnly) throw new ApiError(409, "browser_element_disabled", `browser_element_disabled: ${f.what} is ${f.disabled ? "disabled" : "read-only"}`);
+      if (!f.editable) throw browserError(409, "browser_element_not_editable", `${f.what} does not take text (type into a textbox; use browser_select for a select)`);
+      if (f.disabled || f.readOnly) throw browserError(409, "browser_element_disabled", `${f.what} is ${f.disabled ? "disabled" : "read-only"}`);
       const sid = this.sid(live);
       if (args.clear === true) await this.key(live, sid, "Delete", 0);
       if (args.slowly) {
@@ -1885,8 +1888,8 @@ export class BrowserSessionManager {
       const values = Array.isArray(args.values) ? args.values.map(String) : typeof args.values === "string" ? [args.values] : [];
       if (values.length === 0) throw new ApiError(400, "invalid_request", "`values` must list the option values or labels to select");
       const r = await this.pageRef<{ what: string; selected?: string[]; error?: string; options?: string[] }>(live, row, "select", { ref, values }, 10_000);
-      if (r.error === "not_select") throw new ApiError(409, "browser_element_not_select", `browser_element_not_select: ${r.what} is not a <select> (click it, then click the option)`);
-      if (r.error === "no_option") throw new ApiError(409, "browser_option_not_found", `browser_option_not_found: ${r.what} has no option ${JSON.stringify(values)}; options: ${JSON.stringify(r.options ?? [])}`);
+      if (r.error === "not_select") throw browserError(409, "browser_element_not_select", `${r.what} is not a <select> (click it, then click the option)`);
+      if (r.error === "no_option") throw browserError(409, "browser_option_not_found", `${r.what} has no option ${JSON.stringify(values)}; options: ${JSON.stringify(r.options ?? [])}`);
       return { summary: `Selected ${JSON.stringify(r.selected)} in ${r.what}.` };
     });
   }
@@ -1944,25 +1947,23 @@ export class BrowserSessionManager {
       for (const p of args.paths) {
         const f = await this.host.readWorkspaceFile(String(p));
         total += f.size;
-        if (total > SESSION_LIMITS.maxUploadBytes) throw new ApiError(413, "browser_upload_too_large", `browser_upload_too_large: the files exceed ${SESSION_LIMITS.maxUploadBytes} bytes in all`);
+        if (total > SESSION_LIMITS.maxUploadBytes) throw browserError(413, "browser_upload_too_large", `the files exceed ${SESSION_LIMITS.maxUploadBytes} bytes in all`);
         files.push({ name: f.name, base64: f.base64, type: mimeOf(f.name) });
       }
       const r = await this.pageRef<{ what: string; files?: string[]; error?: string; name?: string; expected?: number; got?: number }>(live, row, "upload", { ref, files }, 30_000);
       if (r.error === "bad_size") {
-        throw new ApiError(
-          400,
-          "browser_engine_unsupported",
-          `browser_engine_unsupported: upload of ${r.name} (${r.expected} bytes, binary) is not possible on ${live.driver.engine === "kitesurf" ? 'Kitesurf, whose File objects cannot hold binary data; open a session with engine: "chromium"' : "this browser: its File object came out " + String(r.got) + " bytes"}`,
+        throw browserError(400, "browser_engine_unsupported",
+          `upload of ${r.name} (${r.expected} bytes, binary) is not possible on ${live.driver.engine === "kitesurf" ? 'Kitesurf, whose File objects cannot hold binary data; open a session with engine: "chromium"' : "this browser: its File object came out " + String(r.got) + " bytes"}`,
         );
       }
-      if (r.error === "not_file_input") throw new ApiError(409, "browser_element_not_file_input", `browser_element_not_file_input: ${r.what} is not an <input type=file>`);
+      if (r.error === "not_file_input") throw browserError(409, "browser_element_not_file_input", `${r.what} is not an <input type=file>`);
       return { summary: `Attached ${r.files?.join(", ")} to ${r.what}.` };
     });
   }
 
   wait(session: unknown, ctx: ActionContext, args: { text?: string; textGone?: string; selector?: string; url?: string; networkIdle?: boolean; time?: number; timeoutMs?: number }): Promise<ActionOutcome> {
     return this.act(session, ctx, "wait", async (live) => {
-      const timeout = clampInt(args.timeoutMs, SESSION_LIMITS.defaultActionTimeoutMs, 500, SESSION_LIMITS.maxActionTimeoutMs);
+      const timeout = actionTimeout(args.timeoutMs, 500);
       if (typeof args.time === "number") {
         const ms = clampInt(args.time * 1000, 1000, 0, 30_000);
         await sleep(ms);
@@ -1998,64 +1999,57 @@ export class BrowserSessionManager {
         args.url !== undefined && !urlMatch(String(last.url ?? "")) ? `the URL is ${String(last.url)}` : "",
         args.networkIdle && live.inflight.size > 0 ? `${live.inflight.size} request(s) still in flight` : "",
       ].filter(Boolean);
-      throw new ApiError(504, "browser_wait_timeout", `browser_wait_timeout: after ${timeout} ms, ${unmet.join("; ")}`);
+      throw browserError(504, "browser_wait_timeout", `after ${timeout} ms, ${unmet.join("; ")}`);
     });
   }
 
   tabs(session: unknown, ctx: ActionContext, args: { action: "list" | "new" | "select" | "close"; index?: number; url?: string }): Promise<ActionOutcome> {
     return this.act(session, ctx, `tabs ${args.action}`, async (live, row, id) => {
-      const list = async () => {
-        const t = await this.cmd(live, "Target.getTargets", {}, { action: "tabs" });
-        return ((t.targetInfos as Array<{ targetId: string; type: string; url: string; title: string }> | undefined) ?? []).filter((x) => x.type === "page");
-      };
-      const fmt = (pages: Array<{ targetId: string; url: string; title: string }>) =>
-        pages.map((p, i) => `${i + 1}. ${p.targetId === live.current ? "(current) " : ""}${JSON.stringify(p.title.slice(0, 80))} ${live.redactor.url(p.url).slice(0, 200)}`).join("\n");
-      if (args.action === "list") {
-        const pages = await list();
-        return { summary: `${pages.length} tab(s).`, body: fmt(pages), snapshot: "none", settle: false };
-      }
       if (args.action === "new") {
         const url = args.url ? this.checkUrl(args.url, live.driver) : "about:blank";
-        const created = await this.cmd(live, "Target.createTarget", { url: "about:blank" }, { action: "tabs new" });
-        const targetId = String(created.targetId ?? "");
+        const targetId = await this.createPage(live, "tabs new");
         await this.attach(live, targetId, row.emulation);
-        live.current = targetId;
-        this.store.update(id, { targetId, snapshot: null });
+        this.selectTab(id, live, targetId);
         if (url !== "about:blank") await this.navigateTo(id, live, url, SESSION_LIMITS.defaultActionTimeoutMs);
         return { summary: `Opened a new tab${url !== "about:blank" ? ` at ${live.redactor.url(url).slice(0, 200)}` : ""}; it is the current tab.`, snapshot: "full" };
       }
-      const pages = await list();
+      const pages = await this.pageTargets(live, "tabs");
+      if (args.action === "list") {
+        const body = pages.map((p, i) =>
+          `${i + 1}. ${p.targetId === live.current ? "(current) " : ""}${JSON.stringify(p.title.slice(0, 80))} ${live.redactor.url(p.url).slice(0, 200)}`
+        ).join("\n");
+        return { summary: `${pages.length} tab(s).`, body, snapshot: "none", settle: false };
+      }
       const index = clampInt(args.index, 0, 0, 1000);
       if (index < 1 || index > pages.length) throw new ApiError(400, "invalid_request", `\`index\` must be 1-${pages.length} (browser_tabs list)`);
       const page = pages[index - 1]!;
       if (args.action === "select") {
         if (!live.tabs.has(page.targetId)) await this.attach(live, page.targetId, row.emulation);
         await this.cmd(live, "Target.activateTarget", { targetId: page.targetId }, { action: "tabs select" }).catch(() => ({}));
-        live.current = page.targetId;
-        this.store.update(id, { targetId: page.targetId, snapshot: null });
+        this.selectTab(id, live, page.targetId);
         return { summary: `Switched to tab ${index}.`, snapshot: "full" };
       }
       await this.cmd(live, "Target.closeTarget", { targetId: page.targetId }, { action: "tabs close" });
       live.tabs.delete(page.targetId);
       if (page.targetId === live.current) {
         const rest = pages.filter((p) => p.targetId !== page.targetId);
-        let next = rest[0]?.targetId;
-        if (!next) {
-          const created = await this.cmd(live, "Target.createTarget", { url: "about:blank" }, { action: "tabs close" });
-          next = String(created.targetId ?? "");
-        }
+        const next = rest[0]?.targetId || await this.createPage(live, "tabs close");
         if (!live.tabs.has(next)) await this.attach(live, next, row.emulation);
-        live.current = next;
-        this.store.update(id, { targetId: next, snapshot: null });
+        this.selectTab(id, live, next);
       }
       return { summary: `Closed tab ${index}.`, snapshot: page.targetId === row.targetId ? "full" : "none" };
     });
   }
 
+  private selectTab(id: string, live: Live, targetId: string): void {
+    live.current = targetId;
+    this.store.update(id, { targetId, snapshot: null });
+  }
+
   dialog(session: unknown, ctx: ActionContext, args: { accept: boolean; promptText?: string }): Promise<ActionOutcome> {
     return this.act(session, ctx, "dialog", async (live) => {
       const d = live.dialog;
-      if (!d) throw new ApiError(409, "browser_no_dialog", "browser_no_dialog: no dialog is open on this session");
+      if (!d) throw browserError(409, "browser_no_dialog", "no dialog is open on this session");
       await this.cmd(live, "Page.handleJavaScriptDialog", { accept: args.accept === true, ...(typeof args.promptText === "string" ? { promptText: args.promptText } : {}) }, { sid: d.sid || this.sid(live), action: "dialog" });
       live.dialog = null;
       return { summary: `${args.accept ? "Accepted" : "Dismissed"} the ${d.type} dialog ${JSON.stringify(d.message.slice(0, 200))}.` };
@@ -2106,7 +2100,7 @@ export class BrowserSessionManager {
       if (format !== "png") params.quality = clampInt(args.quality, 80, 1, 100);
       if (args.ref !== undefined) {
         const r = await this.pageRef<{ x: number; y: number; width: number; height: number }>(live, row, "rect", { ref: this.refArg(args.ref) }, 10_000);
-        if (!(r.width > 0 && r.height > 0)) throw new ApiError(409, "browser_element_not_visible", `browser_element_not_visible: ${args.ref} has no visible box`);
+        if (!(r.width > 0 && r.height > 0)) throw browserError(409, "browser_element_not_visible", `${args.ref} has no visible box`);
         params.clip = { x: r.x, y: r.y, width: Math.min(r.width, 8000), height: Math.min(r.height, 8000), scale: 1 };
         params.captureBeyondViewport = true;
       } else if (args.fullPage) {
@@ -2116,12 +2110,12 @@ export class BrowserSessionManager {
         params.captureBeyondViewport = true;
       }
       const shot = await this.cmd(live, "Page.captureScreenshot", params, { sid: this.sid(live), action: "screenshot", timeoutMs: 30_000 });
-      if (typeof shot.data !== "string" || !shot.data) throw new ApiError(502, "browser_invalid_image", "browser_invalid_image: the browser returned no screenshot");
+      if (typeof shot.data !== "string" || !shot.data) throw browserError(502, "browser_invalid_image", "the browser returned no screenshot");
       const buf = Buffer.from(shot.data, "base64");
-      if (buf.byteLength > BROWSER_LIMITS.maxScreenshotBytes) throw new ApiError(413, "browser_image_too_large", `browser_image_too_large: the screenshot is ${buf.byteLength} bytes (limit ${BROWSER_LIMITS.maxScreenshotBytes}); use a smaller viewport, jpeg, or an element ref`);
-      const header = imageHeader(buf);
-      if (!header || !header.width || !header.height || !["image/png", "image/jpeg", "image/webp"].includes(header.mimeType) || !imageIntact(buf, header.mimeType)) {
-        throw new ApiError(502, "browser_invalid_image", "browser_invalid_image: the browser returned an invalid image");
+      if (buf.byteLength > BROWSER_LIMITS.maxScreenshotBytes) throw browserError(413, "browser_image_too_large", `the screenshot is ${buf.byteLength} bytes (limit ${BROWSER_LIMITS.maxScreenshotBytes}); use a smaller viewport, jpeg, or an element ref`);
+      const header = validatedBrowserImageHeader(buf);
+      if (!header) {
+        throw browserError(502, "browser_invalid_image", "the browser returned an invalid image");
       }
       let saved: string | undefined;
       if (typeof args.path === "string" && args.path.trim()) saved = await this.host.writeWorkspaceFile(args.path.trim(), shot.data, `browser screenshot ${row.url ?? ""}`.slice(0, 120));
@@ -2129,7 +2123,7 @@ export class BrowserSessionManager {
       const notes = inline ? [] : [`The screenshot (${buf.byteLength} bytes) is over the inline image budget, so it is not attached${saved ? `; it is saved at ${saved}` : "; pass path to save it, or capture a smaller area"}.`];
       return {
         summary: `Screenshot ${header.width}x${header.height} ${header.mimeType}${args.ref ? ` of ${args.ref}` : args.fullPage ? " of the full page" : " of the viewport"}${saved ? `, saved to ${saved}` : ""}.`,
-        ...(inline ? { image: { mimeType: header.mimeType as "image/png" | "image/jpeg" | "image/webp", base64: shot.data, width: header.width, height: header.height } } : {}),
+        ...(inline ? { image: { mimeType: header.mimeType, base64: shot.data, width: header.width, height: header.height } } : {}),
         snapshot: "none",
         settle: false,
         notes,
@@ -2186,9 +2180,9 @@ export class BrowserSessionManager {
       const r = await this.pageRef<{ error?: string; status?: number; size?: number; base64?: string; contentType?: string; filename?: string; message?: string; finalUrl?: string }>(
         live, row, "download", { url: resolved.url, maxBytes: SESSION_LIMITS.maxDownloadBytes }, 60_000,
       );
-      if (r.error === "too_large") throw new ApiError(413, "browser_download_too_large", `browser_download_too_large: the file is ${r.size} bytes (limit ${SESSION_LIMITS.maxDownloadBytes})`);
-      if (r.error === "http") throw new ApiError(502, "browser_download_failed", `browser_download_failed: HTTP ${r.status}`);
-      if (r.error) throw new ApiError(502, "browser_download_failed", `browser_download_failed: the page could not fetch the file (${r.message ?? r.error}); a file on another origin must allow it (CORS)`);
+      if (r.error === "too_large") throw browserError(413, "browser_download_too_large", `the file is ${r.size} bytes (limit ${SESSION_LIMITS.maxDownloadBytes})`);
+      if (r.error === "http") throw browserError(502, "browser_download_failed", `HTTP ${r.status}`);
+      if (r.error) throw browserError(502, "browser_download_failed", `the page could not fetch the file (${r.message ?? r.error}); a file on another origin must allow it (CORS)`);
       if (live.guard && r.finalUrl) this.assertPlatformUrl(r.finalUrl);
       const saved = await this.host.writeWorkspaceFile(args.path.trim(), r.base64 ?? "", `browser download ${live.redactor.url(resolved.url).slice(0, 80)}`);
       return { summary: `Downloaded ${r.size} bytes (${r.contentType || "unknown type"}${r.filename ? `, ${r.filename}` : ""}) to ${saved}.`, snapshot: "none", settle: false };
@@ -2197,11 +2191,7 @@ export class BrowserSessionManager {
 
   async evaluate(session: unknown, ctx: ActionContext, args: { expression?: string; function?: string; ref?: string }): Promise<ActionOutcome> {
     if (!this.evaluateAllowed()) {
-      throw new ApiError(
-        403,
-        "browser_evaluate_disabled",
-        "browser_evaluate_disabled: running JavaScript in the page is off for this agent (set browser.evaluate: true on the agent to allow it); use the snapshot, click, type and extract tools",
-      );
+      throw browserError(403, "browser_evaluate_disabled", "running JavaScript in the page is off for this agent (set browser.evaluate: true on the agent to allow it); use the snapshot, click, type and extract tools");
     }
     return this.act(session, ctx, "evaluate", async (live, row) => {
       const sid = this.sid(live);
@@ -2219,8 +2209,7 @@ export class BrowserSessionManager {
         result = await this.cmd(live, "Runtime.evaluate", { expression: args.expression, returnByValue: true, awaitPromise: true, userGesture: true }, { sid, action: "evaluate", timeoutMs: 30_000 });
       }
       if (result.exceptionDetails) {
-        const d = result.exceptionDetails as { text?: string; exception?: { description?: string } };
-        throw new ApiError(400, "browser_evaluate_failed", `browser_evaluate_failed: ${live.redactor.text((d.exception?.description ?? d.text ?? "exception").slice(0, 1000))}`);
+        throw browserError(400, "browser_evaluate_failed", live.redactor.text(cdpExceptionText(result.exceptionDetails).slice(0, 1000)));
       }
       const v = (result.result as { value?: unknown; type?: string; description?: string } | undefined) ?? {};
       const text = v.value === undefined ? String(v.description ?? v.type ?? "undefined") : typeof v.value === "string" ? v.value : JSON.stringify(v.value);
@@ -2245,7 +2234,7 @@ export class BrowserSessionManager {
       const sid = this.sid(live);
       const lv = await this.cmd(live, "Cloudflare.getLiveView", { mode, expiresInMs }, { sid, action: "live view" });
       const url = typeof lv.devtoolsFrontendUrl === "string" ? lv.devtoolsFrontendUrl : "";
-      if (!url) throw new ApiError(502, "browser_cdp_failed", "browser_cdp_failed: Browser Run returned no Live View URL");
+      if (!url) throw browserError(502, "browser_cdp_failed", "Browser Run returned no Live View URL");
       let handoff = "";
       if (typeof args.instructions === "string" && args.instructions.trim()) {
         if (mode !== "tab") throw new ApiError(400, "invalid_request", "a handoff (instructions) needs mode: \"tab\"");
