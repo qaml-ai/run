@@ -1,0 +1,27 @@
+{
+  "_comment": "Analytics Engine SQL API answers for speed.test.ts, keyed by metric column and shape. Numbers come back as strings, as the API sends quantiles.",
+  "overall": {
+    "double12": { "runs": "40", "p50": "1100", "p90": "8800", "p99": "36000" },
+    "double14": { "runs": "52", "p50": "4200", "p90": "24000", "p99": "61000" },
+    "double15": { "runs": "60", "p50": "900", "p90": "2600", "p99": "7100" }
+  },
+  "grouped": {
+    "double12": [
+      { "boot_source": "image", "sandbox_size": "standard-2", "runs": "22", "p50": "1100", "p90": "8784", "p99": "36621" },
+      { "boot_source": "warm", "sandbox_size": "standard-2", "runs": "15", "p50": "0", "p90": "0", "p99": "377" },
+      { "boot_source": "snapshot", "sandbox_size": "standard-4", "runs": "3", "p50": "991", "p90": "1364", "p99": "1364" }
+    ],
+    "double14": [
+      { "boot_source": "image", "sandbox_size": "standard-2", "runs": "22", "p50": "9000", "p90": "31000", "p99": "61000" },
+      { "boot_source": "warm", "sandbox_size": "standard-2", "runs": "15", "p50": "2100", "p90": "4100", "p99": "6000" },
+      { "boot_source": "none", "sandbox_size": "", "runs": "15", "p50": "1800", "p90": "3900", "p99": "5000" }
+    ],
+    "double15": [
+      { "boot_source": "none", "sandbox_size": "", "runs": "23", "p50": "850", "p90": "2400", "p99": "7100" }
+    ]
+  },
+  "canary": [
+    { "status": "completed", "runs": "4", "p50": "9100", "p90": "12000", "p99": "12000" },
+    { "status": "failed", "runs": "1", "p50": "120000", "p90": "120000", "p99": "120000" }
+  ]
+}

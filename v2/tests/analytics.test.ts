@@ -60,14 +60,16 @@ for (const [event, status] of EVENTS) {
     assert.equal(points.length, 1);
     const point = points[0]!;
     assert.equal(point.indexes?.length, 1);
-    assert.equal(point.blobs?.length, 10);
-    assert.equal(point.doubles?.length, 11);
+    // Terminal run events append the speed columns (blob15..16, double12..15); the first positions never move.
+    const run = event === "run_completed" || event === "run_failed" || event === "run_cancelled";
+    assert.equal(point.blobs?.length, run ? 16 : 10);
+    assert.equal(point.doubles?.length, run ? 15 : 11);
     assert.deepEqual(point.indexes, ["ten_123"]);
     assert.deepEqual(point.blobs, [
       event, "ten_123", "agt_123", runId, status, "azure/gpt-6-luna", errorCode,
-      errorSummary, "assistant", "byok",
+      errorSummary, "assistant", "byok", ...(run ? ["", "", "", "", "none", ""] : []),
     ]);
-    assert.deepEqual(point.doubles, [1234, 11, 12, 13, 14, 0.015, 16, 17, 18, imageCount, 19]);
+    assert.deepEqual(point.doubles, [1234, 11, 12, 13, 14, 0.015, 16, 17, 18, imageCount, 19, ...(run ? [0, 0, -1, -1] : [])]);
   });
 }
 
@@ -84,9 +86,9 @@ test("non-finite values in every numeric column become zero", () => {
     event: "run_failed", tenantId: "ten", agentId: "agt", status: "failed",
     durationMs: Infinity, inputTokens: NaN, outputTokens: -Infinity, cacheReadTokens: Infinity,
     cacheWriteTokens: NaN, costUsd: -Infinity, vmMs: Infinity, toolCallCount: NaN,
-    filesChangedCount: -Infinity, imageCount: NaN,
+    filesChangedCount: -Infinity, imageCount: NaN, vmBootMs: Infinity, environmentWaitMs: NaN, firstToolMs: Infinity, firstTokenMs: NaN,
   });
-  assert.deepEqual(points[0]?.doubles, Array(11).fill(0));
+  assert.deepEqual(points[0]?.doubles, [...Array(13).fill(0), -1, -1], "a run's non-finite first tool and token are -1 (never reached)");
 });
 
 test("string columns and the tenant index stay within UTF-8 byte limits", () => {
@@ -196,7 +198,8 @@ test("pipeline: the same point, named, with the stream schema's fields", async (
   assert.deepEqual(flushRecord!.extra, [4]);
   const point = points[1]!;
   assert.deepEqual(
-    [run!.event, run!.tenant_id, run!.agent_id, run!.run_id, run!.status, run!.model, run!.error_code, run!.error_summary, run!.definition_slug, run!.billing_mode],
+    [run!.event, run!.tenant_id, run!.agent_id, run!.run_id, run!.status, run!.model, run!.error_code, run!.error_summary, run!.definition_slug, run!.billing_mode,
+      run!.stripe_event_id, run!.stripe_event_type, run!.stripe_payment_intent_id, run!.stripe_object_id, run!.boot_source, run!.sandbox_size],
     point.blobs,
   );
   assert.deepEqual(
@@ -204,7 +207,7 @@ test("pipeline: the same point, named, with the stream schema's fields", async (
       run!.tool_call_count, run!.files_changed_count, run!.image_count, run!.agent_ms, ...run!.extra],
     point.doubles,
   );
-  assert.equal(run!.schema_version, 2);
+  assert.equal(run!.schema_version, 3);
   assert.ok(!Number.isNaN(Date.parse(run!.ts)));
   const schema = JSON.parse(readFileSync(new URL("../config/analytics-pipeline-schema.json", import.meta.url), "utf8")) as { fields: Array<{ name: string }> };
   assert.deepEqual(schema.fields.map((f) => f.name).sort(), Object.keys(run!).sort(), "the stream schema and the record have the same fields");

@@ -3,6 +3,7 @@ import type { Hono } from "hono";
 import { isMockModel } from "./lib/runtime-env.ts";
 import { useCloudflareCamelfsBackend } from "./camelfs.ts";
 import { deepHealth, type DeepHealthReport } from "./health-deep.ts";
+import { buildSpeedReport, speedCheck, speedReportOrThrow } from "./speed.ts";
 import { capChangeEffect, CAP_WARN_FRACTION, isConfiguredFirstPartyTenant, type FundingHeadroom } from "./funding-guard.ts";
 import { browserLimitEffect } from "./browser.ts";
 import {
@@ -1565,7 +1566,7 @@ export async function buildHealth(
   topAccounts.sort((a, b) => b.cost - a.cost || b.responses - a.responses);
   const monthProjection = Math.max(monthToDate, monthBeforeToday + (last7Whole / 7) * daysLeft);
 
-  const [camelfsCheck, deep] = await Promise.all([probeCamelfsHealth(env), deepHealth(env)]);
+  const [camelfsCheck, deep, speed] = await Promise.all([probeCamelfsHealth(env), deepHealth(env), buildSpeedReport(env)]);
   const liveTenantCount = tenants.filter((t) => !t.historicalOnly).length;
   const checks: AdminCheck[] = [
     camelfsCheck,
@@ -1596,6 +1597,7 @@ export async function buildHealth(
     },
     capPressureCheck(nearCap),
     opsAlertCheck(env),
+    speedCheck(speed),
     ...deepHealthChecks(deep),
   ];
 
@@ -1623,6 +1625,7 @@ export async function buildHealth(
     },
     checks,
     nodes: [],
+    speed,
   };
 }
 
@@ -2547,6 +2550,12 @@ export function registerOpsRoutes(app: Hono<{ Bindings: Env }>): void {
     const { tenants, registeredCount, failedCount, snapshot, now } = await collectReportTenants(c.env, Math.max(Number(days) * 2, 70), undefined, c.req.query("source"));
     const report = await buildHealth(c.env, tenants, registeredCount, failedCount, days, now);
     return c.json(reportJson(report, snapshot), 200, reportHeaders(snapshot));
+  });
+
+  // Live from Analytics Engine, not the rollup: the speed section of the health report alone (speed.ts).
+  app.get("/v2/admin/ops/speed", async (c) => {
+    requireAdmin(c.env, c.req.raw);
+    return c.json({ schema_version: 1, generated_at: new Date().toISOString(), speed: await speedReportOrThrow(c.env) }, 200, { "Cache-Control": "no-store" });
   });
 
   app.get("/v2/admin/ops/mcp", async (c) => {

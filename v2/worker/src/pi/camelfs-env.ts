@@ -62,7 +62,8 @@ export function billedInstanceType(
 }
 import { getSkillStore, SKILL_SLUG_REGEX, type SkillRecord } from "../skills.ts";
 import { deniesRemove, deniesWrite, hasWorkspacePolicy, isRestricted, workspaceAccessKey, type WorkspaceAccess } from "../lib/workspace-access.ts";
-import { extractApiError, type Env } from "../types.ts";
+import { extractApiError, type Env, type VmBootSource } from "../types.ts";
+import { vmBootSourceOf } from "./run-speed.ts";
 
 /** Longest bash command the platform runs (matches camelfs/lineage-do.ts MAX_EXEC_TIMEOUT_S); bounds what a model can ask for. */
 const MAX_VM_EXEC_TIMEOUT_S = 1170;
@@ -235,7 +236,10 @@ export interface CamelFsExecutionEnvOptions {
   onVmBillableMs?: (billableMs: number, size: VmSize) => void;
   /** A command waited for its environment's build and/or a VM boot before it ran (RunUsage.environmentWaitMs, vmBootMs). */
   onVmWait?: (wait: { environmentWaitMs: number; bootMs: number }) => void;
+  /** A command has its VM: how it got it (RunUsage.vmBootSource; `vmBootSourceOf`). Called for every command. */
+  onVmReady?: (bootSource: VmBootSource) => void;
 }
+
 
 const WORKSPACE_ROOT = "/workspace";
 const SKILLS_ROOT = "/.skills";
@@ -1248,9 +1252,10 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         const policyKey = sandboxPolicyKey(policy);
         let session = opts.getVmSession?.(branch, policyKey) ?? null;
         let bootMs = 0;
+        let booted: { reused?: boolean } | null = null;
         if (!session || session.leaseExpiresAt <= Date.now() + 5_000) {
           const bootStartedAt = Date.now();
-          const booted = await cfs.ensureVm({
+          const vm = await cfs.ensureVm({
             lineage,
             ref: branch,
             holder: opts.agentId,
@@ -1259,12 +1264,14 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
             ...vmAccess,
           });
           bootMs = Date.now() - bootStartedAt;
-          bootServerMs = booted.serverMs;
-          session = { vmId: booted.vmId, leaseExpiresAt: booted.leaseExpiresAt };
-          assertSandboxPolicyConfirmed("the workspace VM", policy, booted);
-          opts.saveVmSession?.(branch, booted.vmId, booted.leaseExpiresAt, policyKey);
+          bootServerMs = vm.serverMs;
+          booted = vm;
+          session = { vmId: vm.vmId, leaseExpiresAt: vm.leaseExpiresAt };
+          assertSandboxPolicyConfirmed("the workspace VM", policy, vm);
+          opts.saveVmSession?.(branch, vm.vmId, vm.leaseExpiresAt, policyKey);
         }
         if (environmentWaitMs > 0 || bootMs > 0) opts.onVmWait?.({ environmentWaitMs, bootMs });
+        let bootSource = vmBootSourceOf(booted, environment);
         // How long this command waited for a VM before it could run: its repository and its own boot.
         if (repoMs + bootMs >= 100) {
           console.log(JSON.stringify({
@@ -1324,6 +1331,8 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
               ...vmAccess,
             });
             assertSandboxPolicyConfirmed("the workspace VM", policy, booted);
+            // The cached VM was gone: this command's VM is the fresh boot, whatever the cache said.
+            bootSource = vmBootSourceOf(booted, environment);
             opts.saveVmSession?.(branch, booted.vmId, booted.leaseExpiresAt, policyKey);
             execRes = await cfs.execVm(booted.vmId, lineage, execRequest);
           } else {
@@ -1340,8 +1349,10 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         // Where a command's wait goes: the repository, the boot (and its RPC hop), the exec (and its hop). The hops are
         // the caller's wait minus the lineage DO's own time (serverMs), so no two clocks are compared.
         const execMs = Date.now() - execStartedAt;
+        opts.onVmReady?.(bootSource);
         console.log(JSON.stringify({
           event: "camelfs_bash_timing",
+          bootSource,
           agentId: opts.agentId,
           vmId: session.vmId,
           repoMs,

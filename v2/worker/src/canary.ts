@@ -4,7 +4,8 @@
  * - The synthetic canary. As the canary tenant (`CANARY_TENANT_KEY`), through the same routes a customer calls:
  *   one tiny `/v2/runs` call per model in `CANARY_MODELS` and one `/v2/decisions` call every tick; once an hour
  *   (the tick in the first quarter of the hour) a `web_search` that must return a result, a `bash` tool call, and a
- *   Managed Agents session turn through `/anthropic/v1`. Each check is recorded to Analytics Engine
+ *   Managed Agents session turn through `/anthropic/v1`. Every `CANARY_FIRST_COMMAND_MINUTES` (15 by default) a
+ *   fresh agent's create to first command (`first_command`, read by `speed.ts`). Each check is recorded to Analytics Engine
  *   (`canary_check`); a failing tick sends one `ops.canary_failed` alert.
  * - Analytics alerts. With `CF_ANALYTICS_API_TOKEN`, a query of the last 15 minutes of `camelrun_runs_prod` for
  *   platform-key failures: missing_provider_key, model_price_unknown, provider 401 and 402, Azure DeploymentNotFound.
@@ -20,7 +21,7 @@ import { randomId } from "./crypto.ts";
 import { isCriticalSignal, recordCriticalSignal, type CriticalSignal } from "./critical-signal.ts";
 import { deliverWebhookMessage } from "./webhooks.ts";
 import { runFundingMonitor } from "./funding-guard.ts";
-import type { Env, QueueMessagePayload } from "./types.ts";
+import { VM_BOOT_SOURCES, type Env, type QueueMessagePayload, type VmBootSource } from "./types.ts";
 
 /** One per alias and provider family: the default (Azure Sol), the OpenRouter aliases, Claude direct and via OpenRouter, Azure Luna. */
 export const CANARY_MODELS = [
@@ -47,6 +48,19 @@ export interface CanaryResult {
   code?: string;
   detail?: string;
   costUsd?: number;
+  /** first_command only: the speed columns of its canary_check point (analytics.ts). */
+  speed?: FirstCommandSpeed;
+}
+
+export interface FirstCommandSpeed {
+  /** Creating the agent (its PUT) to the start of its first tool call. */
+  createToFirstCommandMs: number;
+  firstToolMs: number;
+  vmBootMs: number;
+  /** -1: the run's usage had none. */
+  firstTokenMs: number;
+  vmBootSource: VmBootSource;
+  vmMsByInstanceType: Partial<Record<string, number>>;
 }
 
 export type Call = (request: Request) => Promise<Response>;
@@ -102,7 +116,7 @@ function costOf(run: Json): number | undefined {
   return typeof cost === "number" ? cost : undefined;
 }
 
-async function timed(check: string, model: string | undefined, fn: () => Promise<{ costUsd?: number } | void>): Promise<CanaryResult> {
+async function timed(check: string, model: string | undefined, fn: () => Promise<{ costUsd?: number; speed?: FirstCommandSpeed } | void>): Promise<CanaryResult> {
   const started = Date.now();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -112,7 +126,7 @@ async function timed(check: string, model: string | undefined, fn: () => Promise
         timer = setTimeout(() => reject(new CheckFailure(`timed out after ${CHECK_TIMEOUT_MS / 1000} s`, undefined, "timeout")), CHECK_TIMEOUT_MS);
       }),
     ]);
-    return { check, ok: true, durationMs: Date.now() - started, ...(model ? { model } : {}), ...(out?.costUsd !== undefined ? { costUsd: out.costUsd } : {}) };
+    return { check, ok: true, durationMs: Date.now() - started, ...(model ? { model } : {}), ...(out?.costUsd !== undefined ? { costUsd: out.costUsd } : {}), ...(out?.speed ? { speed: out.speed } : {}) };
   } catch (error) {
     const failure = error instanceof CheckFailure ? error : null;
     return {
@@ -181,6 +195,71 @@ function bashCheck(api: Api): Promise<CanaryResult> {
     if (!toolCalled(run, /bash/)) throw new CheckFailure("bash was not called or failed", undefined, "tool_failed");
     if (!String(run.text ?? "").includes(nonce)) throw new CheckFailure("the answer lacks the command output", undefined, "bad_answer");
     return { costUsd: costOf(run) };
+  });
+}
+
+/** How often the fresh-agent check runs (`CANARY_FIRST_COMMAND_MINUTES`): 15 (every tick, the default), 30, 60 or off. */
+export function firstCommandDue(raw: string | undefined, scheduledTime: number): boolean {
+  const value = raw?.trim().toLowerCase() || "15";
+  if (value === "off") return false;
+  const minute = new Date(scheduledTime).getUTCMinutes();
+  if (value === "15") return true;
+  if (value === "30") return minute < 15 || (minute >= 30 && minute < 45);
+  if (value === "60") return minute < 15;
+  throw new CheckFailure(`CANARY_FIRST_COMMAND_MINUTES must be 15, 30, 60 or off, got "${raw}"`, undefined, "config_invalid");
+}
+
+/** A number the run's usage must carry; its absence fails the check rather than reading as 0. */
+function usageMs(usage: Json, key: string): number {
+  const v = usage[key];
+  if (typeof v !== "number" || !Number.isFinite(v) || v < 0) throw new CheckFailure(`the run's usage has no ${key}`, undefined, "speed_missing");
+  return v;
+}
+
+/**
+ * Speed from a customer's first minute: create a fresh agent (its own repository, no VM yet), run one bash command
+ * and measure from the create call to the start of that first tool call (the run's `startedAt` and
+ * `usage.firstToolMs`; the Worker and the AgentDO share Cloudflare's clock). The agent is deleted afterwards.
+ */
+function firstCommandCheck(api: Api): Promise<CanaryResult> {
+  return timed("first_command", CANARY_AGENT_MODEL, async () => {
+    const key = `canary-first-command-${randomId("a", 6).replace("_", "")}`;
+    const createdAt = Date.now();
+    try {
+      await api("PUT", `/v2/agents/${key}`, {
+        model: CANARY_AGENT_MODEL,
+        instructions: "You are camelRun's production canary. Do exactly what is asked, then answer in one line.",
+        builtins: ["bash"],
+      });
+      const nonce = randomId("ok", 6);
+      const run = await api("POST", `/v2/agents/${key}/runs`, { prompt: `Run \`echo ${nonce}\` with the bash tool. Reply with only its output.`, wait: true, maxSteps: 4, spendLimitUsd: 0.05 });
+      const failure = runFailure(run);
+      if (failure) throw failure;
+      if (!toolCalled(run, /bash/)) throw new CheckFailure("bash was not called or failed", undefined, "tool_failed");
+      const usage = (run.usage ?? {}) as Json;
+      const startedAt = run.startedAt;
+      if (typeof startedAt !== "number") throw new CheckFailure("the run has no startedAt", undefined, "speed_missing");
+      const firstToolMs = usageMs(usage, "firstToolMs");
+      const source = usage.vmBootSource;
+      if (typeof source !== "string" || !(VM_BOOT_SOURCES as readonly string[]).includes(source)) {
+        throw new CheckFailure("the run's usage has no vmBootSource", undefined, "speed_missing");
+      }
+      return {
+        costUsd: costOf(run),
+        speed: {
+          createToFirstCommandMs: Math.max(0, startedAt - createdAt) + firstToolMs,
+          firstToolMs,
+          vmBootMs: typeof usage.vmBootMs === "number" ? usage.vmBootMs : 0,
+          firstTokenMs: typeof usage.firstTokenMs === "number" ? usage.firstTokenMs : -1,
+          vmBootSource: source as VmBootSource,
+          vmMsByInstanceType: (usage.vmMsByInstanceType ?? {}) as Partial<Record<string, number>>,
+        },
+      };
+    } finally {
+      await api("DELETE", `/v2/agents/${key}`).catch((error: unknown) => {
+        console.error(JSON.stringify({ event: "canary_agent_delete_failed", agent: key, error: error instanceof Error ? error.message : String(error) }));
+      });
+    }
   });
 }
 
@@ -257,6 +336,15 @@ export async function sendOpsAlert(
   }
 }
 
+/** The fresh-agent check when it is due; a bad CANARY_FIRST_COMMAND_MINUTES is a failed check (and an alert), not a skip. */
+function firstCommandChecks(env: Env, api: Api, scheduledTime: number): Array<Promise<CanaryResult>> {
+  try {
+    return firstCommandDue(env.CANARY_FIRST_COMMAND_MINUTES, scheduledTime) ? [firstCommandCheck(api)] : [];
+  } catch (error) {
+    return [timed("first_command", undefined, () => Promise.reject(error))];
+  }
+}
+
 export async function runCanary(env: Env, call: Call, scheduledTime: number): Promise<CanaryResult[]> {
   const key = env.CANARY_TENANT_KEY?.trim();
   const tenantId = canaryTenantId(key);
@@ -267,6 +355,7 @@ export async function runCanary(env: Env, call: Call, scheduledTime: number): Pr
     ...CANARY_MODELS.map((model) => modelCheck(api, model)),
     decisionsCheck(api),
     ...(hourly ? [webSearchCheck(api), bashCheck(api), managedAgentsCheck(api)] : []),
+    ...firstCommandChecks(env, api, scheduledTime),
   ]);
   for (const r of results) {
     recordCamelRunAnalytics(env, {
@@ -279,6 +368,12 @@ export async function runCanary(env: Env, call: Call, scheduledTime: number): Pr
       errorSummary: r.detail,
       durationMs: r.durationMs,
       costUsd: r.costUsd,
+      ...(r.speed ? {
+        // double12..15 and blob15..16 (analytics.ts): read by speed.ts as create to first command.
+        phaseMs: [r.speed.createToFirstCommandMs, r.speed.firstToolMs, r.speed.vmBootMs, r.speed.firstTokenMs],
+        vmBootSource: r.speed.vmBootSource,
+        vmMsByInstanceType: r.speed.vmMsByInstanceType,
+      } : {}),
     });
   }
   const failed = results.filter((r) => !r.ok);

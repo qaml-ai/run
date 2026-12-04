@@ -15,7 +15,7 @@ const OAUTH_TOKEN = "aro_ops_test_only";
 const OAUTH_IDENTITY_PATH = "/v2/admin/ops/oauth-identity";
 const RESOURCE_METADATA = "https://run.camelai.com/.well-known/oauth-protected-resource/ops/mcp";
 const TOOL_NAMES = [
-  "account", "acquisition", "activity-trend", "growth", "health", "mcp",
+  "account", "acquisition", "activity-trend", "growth", "health", "mcp", "speed",
   "product-signals", "revenue", "tenants", "usage", "invites", "legacy-github-inventory", "account_agents", "transcript", "customer_health", "abuse_workflow_status",
   "suspend_account", "unsuspend_account", "raise_abuse_quota", "inventory_account_storage", "reset_abuse_usage", "force_retire_vm", "mint_signup_invite", "revoke_signup_invite",
 ].sort();
@@ -410,6 +410,7 @@ test("ops MCP forwards report calls as GET with shared operator headers and retu
     { name: "growth", args: { days: 365 }, query: "days=365" },
     { name: "usage", args: { days: 1 }, query: "days=1" },
     { name: "health", args: {}, query: "" },
+    { name: "speed", args: {}, query: "" },
     { name: "acquisition", args: { days: 30 }, query: "days=30" },
     { name: "mcp", args: { days: 90 }, query: "days=90" },
     { name: "activity-trend", args: { days: 90, end_date: "2026-11-28" }, query: "days=90&end_date=2026-11-28" },

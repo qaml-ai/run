@@ -15,6 +15,7 @@ import { CamelRunUserEntry } from "./migrate.ts";
 import { concreteModelId } from "./models.ts";
 import { modelErrorFromProvider, scrubProviderError } from "./provider-errors.ts";
 import { type ActiveRunRow, type ActiveRunTracker, BG, type RunProgressEvent } from "./engine-shared.ts";
+import { hasModelOutput, markRunSpeed } from "./run-speed.ts";
 
 export interface PiRunProgress {
   lastEntryId: number;
@@ -320,17 +321,21 @@ export function persistTrackerProgress(t: Engine, tracker: ActiveRunTracker): vo
 export function persistStreamProgress(t: Engine, tracker: ActiveRunTracker, events: RunProgressEvent[]): boolean {
   const text = events.find((event) => event.type === "text_delta")?.data.delta ?? "";
   const toolsChanged = events.some((event) => event.type === "tool_call_end");
+  const speedUnsaved = tracker.speedUnsaved === true;
   const updated = t.host.ctx.storage.sql.exec(
     `UPDATE runs
        SET pi_progress_json = ?1,
            text = CASE WHEN ?2 = '' THEN text ELSE text || ?2 END,
-           tool_calls_json = COALESCE(?3, tool_calls_json)
+           tool_calls_json = COALESCE(?3, tool_calls_json),
+           usage_json = COALESCE(?5, usage_json)
        WHERE id = ?4 AND status IN ('running', 'input_required')`,
     t.serializeStreamProgress(tracker),
     text,
     toolsChanged ? JSON.stringify(tracker.toolCalls) : null,
     tracker.runId,
+    speedUnsaved ? JSON.stringify(tracker.usage) : null,
   );
+  if (updated.rowsWritten > 0 && speedUnsaved) tracker.speedUnsaved = false;
   return updated.rowsWritten > 0;
 }
 
@@ -399,6 +404,7 @@ export function isBeforeFollowingRun(t: Engine, tracker: ActiveRunTracker, entry
 
 export function addToolStart(t: Engine, tracker: ActiveRunTracker, events: RunProgressEvent[], data: { callId: string; name: string; parentCallId?: string; args?: unknown }): void {
   if (tracker.openToolCalls.has(data.callId) || tracker.seenToolEnds.has(data.callId)) return;
+  markRunSpeed(tracker, "firstToolMs");
   tracker.openToolCalls.add(data.callId);
   events.push({ type: "tool_call_start", data });
 }
@@ -480,6 +486,7 @@ export function processCommittedEntry(t: Engine, tracker: ActiveRunTracker, entr
     tracker.lastMessageEntryId = entryNum;
     const msg = entry.model?.[0];
     if (msg?.role === "assistant") {
+      if (hasModelOutput(msg)) markRunSpeed(tracker, "firstTokenMs");
       const taskId = Number(entry.byTaskId ?? entry.id);
       if (taskId !== tracker.generationTaskId) t.startGenerationAttempt(tracker, taskId, -1);
       t.appendGenerationText(tracker, extractAssistantText(msg), events, true);
@@ -557,6 +564,7 @@ export function processLiveProgress(t: Engine, tracker: ActiveRunTracker, live: 
     const taskId = Number(live.run.taskId);
     const { attempt, message } = live.generation;
     t.startGenerationAttempt(tracker, taskId, attempt);
+    if (hasModelOutput(message as unknown as AssistantMessage)) markRunSpeed(tracker, "firstTokenMs");
     t.signalThinking(tracker, taskId, attempt, message as unknown as AssistantMessage);
     t.appendGenerationText(tracker, extractAssistantText(message as unknown as AssistantMessage), events, false);
   }
@@ -582,7 +590,7 @@ export function processLiveProgress(t: Engine, tracker: ActiveRunTracker, live: 
 
   // Pi can publish live documents before persisting them. Claim only new output from
   // this generation attempt so its next publication can resume without re-emitting it.
-  if (events.length > 0 && t.persistStreamProgress(tracker, events)) {
+  if ((events.length > 0 || tracker.speedUnsaved) && t.persistStreamProgress(tracker, events)) {
     t.broadcastRunProgress(tracker, events);
   }
 }

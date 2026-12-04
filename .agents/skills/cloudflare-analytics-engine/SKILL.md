@@ -84,7 +84,7 @@ Dataset inventory and the CamelRun/camel-bots/live app-usage layouts below were 
 | Columns | Meaning |
 | --- | --- |
 | `index1`, `blob2` | `tenantId` |
-| `blob1` | Event: `run_completed`, `run_failed`, `run_cancelled`, `model_stream_error`, `poisoned_image_quarantined`, `agent_created` |
+| `blob1` | Event: `run_completed`, `run_failed`, `run_cancelled`, `model_stream_error`, `poisoned_image_quarantined`, `agent_created`, `vm_boot`, `canary_check` and others (`v2/worker/src/analytics.ts`) |
 | `blob3`, `blob4`, `blob5` | `agentId`, `runId`, `status` |
 | `blob6`, `blob7`, `blob8` | `model`, `errorCode`, sanitized `errorSummary` |
 | `blob9`, `blob10` | `definitionSlug`, `billingMode` (`byok` or `platform`) |
@@ -93,6 +93,21 @@ Dataset inventory and the CamelRun/camel-bots/live app-usage layouts below were 
 | `double4`, `double5` | `cacheReadTokens`, `cacheWriteTokens` |
 | `double6`, `double7` | `costUsd`, `vmMs` |
 | `double8`, `double9`, `double10` | `toolCallCount`, `filesChangedCount`, `imageCount` |
+| `double11` | `agentMs` |
+| `double12`..`double15` (run events from 2026-12-04) | `vmBootMs`, `environmentWaitMs`, `firstToolMs`, `firstTokenMs` (ms from run start; `-1` = never reached) |
+| `blob11`..`blob14` | Stripe webhook points only (event ID, type, PaymentIntent ID, refund/dispute ID); empty on run events |
+| `blob15` (run events from 2026-12-04) | Boot source of the run's first command: `image`, `snapshot`, `warm`, `unknown`, `none` (no command) |
+| `blob16` (run events from 2026-12-04) | Sandbox size: instance type that ran most of the run's VM time (`standard-2`...); empty without a VM |
+
+Other events reuse `double12`..`double20` for their own phases: `vm_boot` (one per fresh VM boot; `blob5` status
+`cold`/`limited`/`environment`/`failed`, `blob6` what it started from, `image` or `environment`; `double1` total ms;
+`double12`.. the phases in `lineage-do.ts` `VM_BOOT_PHASES`), `run_report_flush` (`double12` item count), and
+`canary_check` with `blob3 = 'canary:first_command'` (`double12` create to first command, `double13` firstToolMs,
+`double14` vmBootMs, `double15` firstTokenMs, `blob15`/`blob16` as on runs).
+
+Speed columns: AgentDOs pick up new code up to 24 h after a deploy, so select `blob15 != ''` to read only rows that
+have them, and filter `double14 >= 0` / `double15 >= 0` for runs that reached a tool or a token. The ops `speed`
+report (`v2/worker/src/speed.ts`, `v2/docs/MONITORING.md#speed`) runs these as p50/p90/p99 over 1 h, 24 h and 7 d.
 
 For run counts, cost, tokens, and latency, select terminal run events only. A `model_stream_error` is a diagnostic event and may be followed by a successful run; counting every event as a run inflates totals. Cost telemetry is not a billing ledger, and `byok` cost should be reported separately from `platform` cost.
 
@@ -252,6 +267,22 @@ ORDER BY cost_usd DESC
 LIMIT 100
 SQL
 ```
+
+### Time to first tool and first token by boot source and size (24h)
+
+```bash
+node .agents/skills/cloudflare-analytics-engine/scripts/query.mjs <<'SQL'
+SELECT blob15 AS boot_source, blob16 AS size, SUM(_sample_interval) AS runs,
+       quantileExactWeighted(0.5)(double14, _sample_interval) AS p50_first_tool_ms,
+       quantileExactWeighted(0.9)(double14, _sample_interval) AS p90_first_tool_ms
+FROM camelrun_runs_prod
+WHERE timestamp >= NOW() - INTERVAL '24' HOUR
+  AND blob1 IN ('run_completed', 'run_failed', 'run_cancelled') AND blob15 != '' AND double14 >= 0
+GROUP BY boot_source, size ORDER BY runs DESC LIMIT 50
+SQL
+```
+
+For first token use `double15` (and `double15 >= 0`); for boot use `double12` with `blob15 IN ('image', 'snapshot', 'warm', 'unknown')`.
 
 ### Run latency p50/p95 and weighted mean (24h)
 
