@@ -1,17 +1,14 @@
-import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import { Check, ChevronDown, ChevronsUpDown, KeyRound, Loader2, Plus, Search, Trash2 } from "lucide-react";
-import {
-  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
-  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
+import { useEffect, useId, useMemo, useRef, useState, type ComponentProps, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { Check, ChevronDown, ChevronsUpDown, KeyRound, Plus, Search, Trash2 } from "lucide-react";
+import { AlertDialog, AlertDialogConfirmation } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogFormActions, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
-import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
+import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableHeaderWithActions, TableMeta, TableName, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Advanced } from "@/components/advanced";
@@ -21,6 +18,7 @@ import { RelativeTime } from "@/components/relative-time";
 import { RowMenu } from "@/components/row-menu";
 import { SettingsEmpty, SettingsSection, SettingsSections } from "@/components/settings-section";
 import { Tag } from "@/components/status";
+import { useAsyncAction } from "@/hooks/use-async-action";
 import { api, useApi, type Model, type ProviderEntry } from "@/lib/api";
 import { revealFirstInvalid } from "@/lib/focus";
 import { formatPricePerMillion, formatTokens } from "@/lib/format";
@@ -40,9 +38,8 @@ const API_STYLES = [
 const FIRST_PAGE = 100;
 
 
-const providerPath = (provider: string, keySet: string) => keySet
-  ? `/v2/key-scopes/${encodeURIComponent(keySet)}/providers/${encodeURIComponent(provider)}`
-  : `/v2/providers/${encodeURIComponent(provider)}`;
+const providersPath = (keySet: string) => keySet ? `/v2/key-scopes/${encodeURIComponent(keySet)}/providers` : "/v2/providers";
+const providerPath = (provider: string, keySet: string) => `${providersPath(keySet)}/${encodeURIComponent(provider)}`;
 
 type Access =
   | { kind: "included" | "own" | "needs-key" }
@@ -260,8 +257,7 @@ function KeyDialog({ target, keySet, configured, onClose, onSaved }: {
   const [apiStyle, setApiStyle] = useState<string>(replacing?.apiStyle ?? "default");
   const [set, setSet] = useState(keySet);
   const [advanced, setAdvanced] = useState(Boolean(replacing?.baseUrl || replacing?.apiStyle || keySet));
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
+  const { busy, error, run } = useAsyncAction({ holdOnSuccess: true });
   // Checked on Save, like every other form: each missing field says so beside it, and the first takes focus.
   const [checked, setChecked] = useState(false);
   const custom = provider === "custom";
@@ -282,10 +278,8 @@ function KeyDialog({ target, keySet, configured, onClose, onSaved }: {
       revealFirstInvalid(event.currentTarget);
       return;
     }
-    setBusy(true);
-    setError(undefined);
     const targetSet = set.trim();
-    try {
+    await run(async () => {
       await api(providerPath(provider, targetSet), {
         method: "PUT",
         body: {
@@ -297,33 +291,14 @@ function KeyDialog({ target, keySet, configured, onClose, onSaved }: {
       });
       onSaved(targetSet);
       onClose();
-    } catch (caught) {
-      setError((caught as Error).message);
-      setBusy(false);
-    }
+    });
   }
 
   const baseUrlField = (
-    <div className="grid gap-2">
-      <Label htmlFor={`${fieldId}-url`} optional={!custom}>Base URL</Label>
-      <Input
-        id={`${fieldId}-url`}
-        className="font-mono placeholder:font-sans"
-        autoComplete="off"
-        placeholder={custom ? "https://models.example.com/v1" : "The provider's own address"}
-        value={baseUrl}
-        aria-invalid={urlError ? true : undefined}
-        aria-describedby={urlError ? `${fieldId}-url-error` : undefined}
-        onChange={event => setBaseUrl(event.target.value)}
-      />
-      {urlError
-        ? <p id={`${fieldId}-url-error`} role="alert" className="text-destructive text-xs/4">{urlError}</p>
-        : (
-          <p className="text-muted-foreground text-xs/4">
-            {custom ? "Your OpenAI-compatible endpoint." : "Set it to send calls through a proxy or gateway."}
-          </p>
-        )}
-    </div>
+    <KeyInput id={`${fieldId}-url`} label="Base URL" optional={!custom} error={urlError}
+      placeholder={custom ? "https://models.example.com/v1" : "The provider's own address"}
+      value={baseUrl} onChange={event => setBaseUrl(event.target.value)}
+      help={custom ? "Your OpenAI-compatible endpoint." : "Set it to send calls through a proxy or gateway."} />
   );
 
   return (
@@ -352,21 +327,8 @@ function KeyDialog({ target, keySet, configured, onClose, onSaved }: {
                 )}
             </div>
           )}
-          <div className="grid gap-2">
-            <Label htmlFor={`${fieldId}-key`}>{secret}</Label>
-            <Input
-              id={`${fieldId}-key`}
-              type="password"
-              autoComplete="off"
-              autoFocus={!!replacing || !!target.provider}
-              className="font-mono placeholder:font-sans"
-              value={apiKey}
-              aria-invalid={keyError ? true : undefined}
-              aria-describedby={keyError ? `${fieldId}-key-error` : undefined}
-              onChange={event => setApiKey(event.target.value)}
-            />
-            {keyError && <p id={`${fieldId}-key-error`} role="alert" className="text-destructive text-xs/4">{keyError}</p>}
-          </div>
+          <KeyInput id={`${fieldId}-key`} label={secret} type="password" autoFocus={!!replacing || !!target.provider}
+            value={apiKey} onChange={event => setApiKey(event.target.value)} error={keyError} />
           {custom && baseUrlField}
           <Advanced
             contents={custom ? "API style, model key set" : "base URL, API style, model key set"}
@@ -389,34 +351,33 @@ function KeyDialog({ target, keySet, configured, onClose, onSaved }: {
                 </SelectContent>
               </Select>
             </div>
-            <div className="grid gap-2">
-              <div className="flex items-center gap-1">
-                <Label htmlFor={`${fieldId}-set`} optional>Model key set</Label>
-                <InfoTip label="About model key sets" docs="models-and-keys">
-                  <p>A model key set holds separate provider keys for one group of agents, such as one customer's.</p>
-                  <p>Agents that use the set (<code>keyScope</code> in the API) call providers with its keys only, never the included ones.</p>
-                </InfoTip>
-              </div>
-              <Input
-                id={`${fieldId}-set`}
-                className="font-mono placeholder:font-sans"
-                autoComplete="off"
-                placeholder="Leave empty for every agent"
-                disabled={!!replacing}
-                value={set}
-                onChange={event => setSet(event.target.value)}
-              />
-            </div>
+            <KeyInput id={`${fieldId}-set`} label="Model key set" optional
+              placeholder="Leave empty for every agent" disabled={!!replacing} value={set} onChange={event => setSet(event.target.value)}
+              tip={<InfoTip label="About model key sets" docs="models-and-keys">
+                <p>A model key set holds separate provider keys for one group of agents, such as one customer's.</p>
+                <p>Agents that use the set (<code>keyScope</code> in the API) call providers with its keys only, never the included ones.</p>
+              </InfoTip>} />
           </Advanced>
-          <DialogFooter>
-            <Button type="button" variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
-            <Button type="submit" disabled={busy}>
-              {busy && <Loader2 className="animate-spin" />}Save key
-            </Button>
-          </DialogFooter>
+          <DialogFormActions busy={busy} onCancel={onClose} cancelDisabled={busy} inlineIcon={false}>Save key</DialogFormActions>
         </form>
       </DialogContent>
     </Dialog>
+  );
+}
+
+function KeyInput({ id, label, optional, tip, help, error, ...input }: ComponentProps<typeof Input> & {
+  id: string; label: string; optional?: boolean; tip?: ReactNode; help?: string; error?: string;
+}) {
+  const caption = <Label htmlFor={id} optional={optional}>{label}</Label>;
+  return (
+    <div className="grid gap-2">
+      {tip ? <div className="flex items-center gap-1">{caption}{tip}</div> : caption}
+      <Input id={id} className="font-mono placeholder:font-sans" autoComplete="off"
+        aria-invalid={error ? true : undefined} aria-describedby={error ? `${id}-error` : undefined} {...input} />
+      {error
+        ? <p id={`${id}-error`} role="alert" className="text-destructive text-xs/4">{error}</p>
+        : help && <p className="text-muted-foreground text-xs/4">{help}</p>}
+    </div>
   );
 }
 
@@ -449,21 +410,9 @@ function KeySetDialog({ onOpen, onClose }: { onOpen: (keySet: string) => void; o
               A model key set holds separate provider keys for one group of agents, such as one customer's. See its keys and the models its agents can use.
             </DialogDescription>
           </DialogHeader>
-          <div className="grid gap-2">
-            <Label htmlFor={id}>Model key set</Label>
-            <Input
-              id={id}
-              autoFocus
-              className="font-mono placeholder:font-sans"
-              placeholder="org_42"
-              autoComplete="off"
-              value={value}
-              aria-invalid={missing ? true : undefined}
-              aria-describedby={missing ? `${id}-error` : undefined}
-              onChange={event => setValue(event.target.value)}
-            />
-            {missing && <p id={`${id}-error`} role="alert" className="text-destructive text-xs/4">Name the model key set to open.</p>}
-          </div>
+          <KeyInput id={id} label="Model key set" autoFocus placeholder="org_42"
+            value={value} onChange={event => setValue(event.target.value)}
+            error={missing ? "Name the model key set to open." : undefined} />
           <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>Cancel</Button>
             <Button type="submit">Open</Button>
@@ -512,13 +461,10 @@ function OwnKeys({ providers, keySet, onAdd, onReplace, onRemove, onKeySet }: {
       ) : (
         <TableFrame>
           <Table>
-            <TableHeader className="hidden sm:table-header-group">
-              <TableRow className="hover:bg-transparent">
-                <TableHead>Provider</TableHead>
-                <TableHead numeric className="w-40">Updated</TableHead>
-                <TableHead className="w-12"><span className="sr-only">Actions</span></TableHead>
-              </TableRow>
-            </TableHeader>
+            <TableHeaderWithActions className="hidden sm:table-header-group">
+              <TableHead>Provider</TableHead>
+              <TableHead numeric className="w-40">Updated</TableHead>
+            </TableHeaderWithActions>
             <TableBody>
               {providers.map(entry => (
                 <TableRow key={entry.provider} lines={entry.baseUrl ? 2 : 1} className="max-sm:h-auto">
@@ -703,11 +649,10 @@ function ModelList({ models, own, keySet, onAddKey }: {
 
 export function ModelsPage() {
   const [keySet, setKeySet] = useState("");
-  const providersPath = keySet ? `/v2/key-scopes/${encodeURIComponent(keySet)}/providers` : "/v2/providers";
   const modelsPath = keySet
     ? `/v2/models?include=unavailable&keyScope=${encodeURIComponent(keySet)}`
     : "/v2/models?include=unavailable";
-  const providersRes = useApi<{ providers: ProviderEntry[] }>(providersPath);
+  const providersRes = useApi<{ providers: ProviderEntry[] }>(providersPath(keySet));
   const modelsRes = useApi<Model[]>(modelsPath);
   const [dialog, setDialog] = useState<KeyDialogTarget>();
   const [removing, setRemoving] = useState<ProviderEntry>();
@@ -773,20 +718,15 @@ export function ModelsPage() {
         />
       )}
       <AlertDialog open={confirming} onOpenChange={setConfirming}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Remove your {removingName} key?</AlertDialogTitle>
-            <AlertDialogDescription>
-              {keySet
-                ? `Agents in model key set ${keySet} can't use ${removingName} models until you add a key again.`
-                : `${removingName} models that are included go back to billing your credit. Models that need your key stop working.`}
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={() => { if (removing) void remove(removing); }}>Remove key</AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
+        <AlertDialogConfirmation
+          title={`Remove your ${removingName} key?`}
+          description={keySet
+            ? `Agents in model key set ${keySet} can't use ${removingName} models until you add a key again.`
+            : `${removingName} models that are included go back to billing your credit. Models that need your key stop working.`}
+          confirm="Remove key"
+          variant="destructive"
+          onConfirm={() => { if (removing) void remove(removing); }}
+        />
       </AlertDialog>
     </>
   );

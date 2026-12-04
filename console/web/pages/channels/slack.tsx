@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { AlertTriangle, ExternalLink, Loader2 } from "lucide-react";
+import { AlertTriangle, ExternalLink } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ErrorAlert } from "@/components/common";
 import { useSheetEdits } from "@/components/sheet-guard";
@@ -8,11 +8,10 @@ import { slackAppMade } from "@/lib/channel-activity";
 import { revealSoon } from "@/lib/focus";
 import { cn } from "@/lib/utils";
 import {
-  type StepState, CheckStep, CopyField, LiveLine, ExternalButton, invalidProps, Field, SecretInput,
+  type StepState, CheckStep, CopyField, LiveLine, ExternalButton, BusyButton,
 } from "./shared";
+import { SecretField } from "./fields";
 import { useChannelCredentials } from "./use-channel-credentials";
-
-// ---- Slack: one checklist, from the app to its first message
 
 function SlackConnect({ channel, onConnected }: { channel: Channel; onConnected: (channel: Channel) => void }) {
   const { botToken, signingSecret, tokenError, secretError, error, busy, submit, changeToken, changeSecret } =
@@ -25,38 +24,12 @@ function SlackConnect({ channel, onConnected }: { channel: Channel; onConnected:
   return (
     <form onSubmit={submit} noValidate className="grid gap-4">
       <ErrorAlert error={error} title="Nothing was saved" className="mb-0" />
-      <Field
-        id={tokenId}
-        label="Bot token"
-        error={tokenError}
-        help={<>In the app, under <strong>OAuth &amp; Permissions</strong>, after you install it. It starts with xoxb-.</>}
-      >
-        <SecretInput
-          id={tokenId}
-          placeholder="xoxb-…"
-          value={botToken}
-          {...invalidProps(tokenError, tokenId)}
-          onChange={event => changeToken(event.target.value)}
-        />
-      </Field>
-      <Field
-        id={secretId}
-        label="Signing secret"
-        error={secretError}
-        help={<>In the app, under <strong>Basic Information</strong>. It lets camelRun check that messages come from Slack.</>}
-      >
-        <SecretInput
-          id={secretId}
-          label="signing secret"
-          value={signingSecret}
-          {...invalidProps(secretError, secretId)}
-          onChange={event => changeSecret(event.target.value)}
-        />
-      </Field>
+      <SecretField id={tokenId} kind="slack" field="botToken" value={botToken} error={tokenError} onChange={changeToken}
+        help={<>In the app, under <strong>OAuth &amp; Permissions</strong>, after you install it. It starts with xoxb-.</>} />
+      <SecretField id={secretId} kind="slack" field="signingSecret" value={signingSecret} error={secretError} onChange={changeSecret}
+        help={<>In the app, under <strong>Basic Information</strong>. It lets camelRun check that messages come from Slack.</>} />
       <div>
-        <Button type="submit" disabled={busy}>
-          {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}Connect Slack
-        </Button>
+        <BusyButton busy={busy} type="submit" disabled={busy}>Connect Slack</BusyButton>
       </div>
     </form>
   );

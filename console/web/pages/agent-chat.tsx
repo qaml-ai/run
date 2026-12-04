@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
-import { AlertTriangle, ArrowUp, Check, ChevronRight, Loader2, Paperclip, X } from "lucide-react";
+import { AlertTriangle, Check, ChevronRight, Loader2, Paperclip, X } from "lucide-react";
 import { AgentMarkdown } from "@/components/agent-markdown";
+import { ChatPrompt, ChatSendButton, ChatTextarea } from "@/components/chat-parts";
 import { InfoTip } from "@/components/info-tip";
 import { RelativeTime } from "@/components/relative-time";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -11,6 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useAsyncAction } from "@/hooks/use-async-action";
 import {
   api,
   v2Path,
@@ -26,10 +28,10 @@ import { Link } from "@/lib/router";
 import { cn } from "@/lib/utils";
 import { errorLabel } from "./agent/errors";
 
-interface LiveToolCall {
+interface ToolCallDetails {
   id: string;
   name: string;
-  args?: Record<string, unknown>;
+  args?: string;
   status: "running" | "done" | "error";
   result?: string;
 }
@@ -44,13 +46,19 @@ interface Decision {
   approved: boolean;
 }
 
-const toolOf = (input: PendingInputView) => (typeof input.prompt?.tool === "string" ? input.prompt.tool : undefined);
+const decisionFor = (input: PendingInputView, approved: boolean): Decision => ({
+  id: input.id,
+  runId: input.runId,
+  toolCallId: input.toolCallId,
+  tool: typeof input.prompt?.tool === "string" ? input.prompt.tool : undefined,
+  approved,
+});
 
 /** The approvals the runs record as answered or denied. They come with the runs list, so they survive a reload. */
 export function decisionsFrom(runs: RunRecord[]): Decision[] {
   return runs.flatMap(run => (run.inputs ?? [])
     .filter(input => input.kind === "approval" && (input.status === "answered" || input.status === "denied"))
-    .map(input => ({ id: input.id, runId: input.runId, toolCallId: input.toolCallId, tool: toolOf(input), approved: input.status === "answered" })));
+    .map(input => decisionFor(input, input.status === "answered")));
 }
 
 /** "You approved merge_pull_request", after the tool call it was about. */
@@ -137,21 +145,12 @@ async function consumeSse(
     while (!signal.aborted) {
       const { done, value } = await reader.read();
       if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      let idx: number;
-      while ((idx = buffer.indexOf("\n")) !== -1) {
-        let line = buffer.slice(0, idx);
-        buffer = buffer.slice(idx + 1);
-        if (line.endsWith("\r")) line = line.slice(0, -1);
-        if (line === "") {
-          flush();
-          continue;
-        }
-        if (line.startsWith(":")) continue;
-        if (line.startsWith("data:")) {
-          const rest = line.slice(5);
-          dataLines.push(rest.startsWith(" ") ? rest.slice(1) : rest);
-        }
+      const lines = (buffer + decoder.decode(value, { stream: true })).split("\n");
+      buffer = lines.pop() ?? "";
+      for (const raw of lines) {
+        const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+        if (line === "") flush();
+        else if (line.startsWith("data:")) dataLines.push(line.slice(5).replace(/^ /, ""));
       }
     }
     flush();
@@ -175,24 +174,16 @@ function PendingInputCard({
   onResolved: (approved: boolean) => void;
 }) {
   const [answer, setAnswer] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
+  const { busy, error, run } = useAsyncAction();
 
-  async function respond(payload: { approved?: boolean; answer?: unknown }) {
-    setBusy(true);
-    setError(undefined);
-    try {
+  const respond = (payload: { approved?: boolean; answer?: unknown }) =>
+    run(async () => {
       await api(`/v2/agents/${encodeURIComponent(agentId)}/inputs/${encodeURIComponent(input.id)}`, {
         method: "POST",
         body: { ...payload, wait: false },
       });
       onResolved(payload.approved !== false);
-    } catch (caught) {
-      setError((caught as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
+    });
 
   const promptObj = input.prompt ?? {};
   const questionText =
@@ -253,12 +244,7 @@ function PendingInputCard({
 }
 
 /** A tool call in the transcript: its name, with a mark for done, failed or running. Open it for what went in and out. */
-function ToolChip({ name, status, args, result }: {
-  name: string;
-  status: "running" | "done" | "error";
-  args?: string;
-  result?: string;
-}) {
+function ToolChip({ name, status, args, result }: Omit<ToolCallDetails, "id">) {
   const mark = (
     <span
       aria-hidden="true"
@@ -284,6 +270,15 @@ function ToolChip({ name, status, args, result }: {
         </div>
       </CollapsibleContent>
     </Collapsible>
+  );
+}
+
+function ToolChips({ tools }: { tools?: ToolCallDetails[] }) {
+  if (!tools?.length) return null;
+  return (
+    <div className="flex flex-wrap gap-1.5">
+      {tools.map(({ id, ...tool }) => <ToolChip key={id} {...tool} />)}
+    </div>
   );
 }
 
@@ -341,7 +336,7 @@ export function ConsoleAgentChat({
   // The runs the snapshot listed (the recent finished ones and any open), for each reply's cost and link.
   const [runs, setRuns] = useState<RunRecord[]>([]);
   const [streamingText, setStreamingText] = useState("");
-  const [liveTools, setLiveTools] = useState<LiveToolCall[]>([]);
+  const [liveTools, setLiveTools] = useState<ToolCallDetails[]>([]);
   const [isRunning, setIsRunning] = useState(false);
   const [queuedCount, setQueuedCount] = useState(0);
   // The latest run, when it failed: said at the end of the transcript, since a failed run leaves no reply.
@@ -352,8 +347,7 @@ export function ConsoleAgentChat({
 
   const [draft, setDraft] = useState("");
   const [files, setFiles] = useState<File[]>([]);
-  const [sending, setSending] = useState(false);
-  const [sendError, setSendError] = useState<string>();
+  const { busy: sending, error: sendError, setError: setSendError, run: runSend } = useAsyncAction();
   const [mode, setMode] = useState<"queue" | "steer">("queue");
   const fileInput = useRef<HTMLInputElement>(null);
 
@@ -375,15 +369,14 @@ export function ConsoleAgentChat({
       ]);
       setMessages(history.messages ?? []);
       setCompaction(history.compaction ?? null);
-      const activeRuns = (runState.runs ?? []).filter(r => r.status === "running");
-      const queued = (runState.runs ?? []).filter(r => r.status === "queued").length;
-      setIsRunning(Boolean(runState.activeRunId) || activeRuns.length > 0);
-      setQueuedCount(queued);
-      const latest = [...(runState.runs ?? [])].sort((a, b) => b.startedAt - a.startedAt)[0];
+      const recentRuns = runState.runs ?? [];
+      setIsRunning(Boolean(runState.activeRunId) || recentRuns.some(run => run.status === "running"));
+      setQueuedCount(recentRuns.filter(run => run.status === "queued").length);
+      const latest = [...recentRuns].sort((a, b) => b.startedAt - a.startedAt)[0];
       setLastFailed(latest?.status === "failed" ? latest : null);
       setPendingInputs((inputsRes.runs ?? []).flatMap(r => r.inputs ?? []).filter(i => i.status === "pending"));
-      setDecided(decisionsFrom(runState.runs ?? []));
-      setRuns(runState.runs ?? []);
+      setDecided(decisionsFrom(recentRuns));
+      setRuns(recentRuns);
       if (runState.cursor > cursorRef.current) cursorRef.current = runState.cursor;
       setLoadError(undefined);
     } catch (caught) {
@@ -422,7 +415,7 @@ export function ConsoleAgentChat({
         case "tool_call_start": {
           const callId = String(data.callId ?? data.id ?? Math.random());
           const name = String(data.name ?? "tool");
-          const args = data.args && typeof data.args === "object" ? (data.args as Record<string, unknown>) : undefined;
+          const args = data.args && typeof data.args === "object" ? JSON.stringify(data.args, null, 2) : undefined;
           setLiveTools(prev => [...prev.filter(t => t.id !== callId), { id: callId, name, args, status: "running" }]);
           break;
         }
@@ -496,9 +489,7 @@ export function ConsoleAgentChat({
   async function sendPrompt(textToSend = draft, whileRunning = mode) {
     const clean = textToSend.trim();
     if (sending || !clean) return;
-    setSending(true);
-    setSendError(undefined);
-    try {
+    await runSend(async () => {
       let attachedFiles: { path: string; commit: string; contentType: string }[] | undefined;
       if (files.length > 0) {
         let targetRepoId = repoId;
@@ -556,15 +547,11 @@ export function ConsoleAgentChat({
           ...(attachedFiles ? { files: attachedFiles } : {}),
         },
       });
-    } catch (caught) {
-      setSendError((caught as Error).message);
+    }, message => {
+      setSendError(message);
       void loadSnapshot();
-    } finally {
-      setSending(false);
-    }
+    });
   }
-
-
 
   // Group tool result messages by toolCallId so assistant tool calls render with their results
   const toolResults = new Map<string, { text: string; isError?: boolean }>();
@@ -590,14 +577,14 @@ export function ConsoleAgentChat({
     ?? visibleMessages.flatMap(m => m.content.toolCalls ?? []).find(call => call.id === decision.toolCallId)?.name;
   const working = isRunning && pendingInputs.length === 0;
   // The failed-run alert below links its run, so that run's reply doesn't link it again.
-  const alerted = lastFailed && !isRunning && !streamingText ? lastFailed.id : undefined;
+  const failedRun = !isRunning && !streamingText ? lastFailed : null;
   // A finished run's cost and link go once, under its last reply (by that reply's seq).
   const lastReply = new Map<string, number>();
   for (const m of visibleMessages) if (m.role === "assistant" && m.runId) lastReply.set(m.runId, m.seq);
   const runLines = new Map<number, RunRecord>();
   for (const run of runs) {
     const seq = lastReply.get(run.id);
-    if (seq !== undefined && FINISHED.has(run.status) && run.id !== alerted) runLines.set(seq, run);
+    if (seq !== undefined && FINISHED.has(run.status) && run.id !== failedRun?.id) runLines.set(seq, run);
   }
 
   return (
@@ -651,40 +638,31 @@ export function ConsoleAgentChat({
 
           {visibleMessages.map(msg => (
             <Fragment key={msg.seq}>
-              <div className={msg.role === "user" ? "flex justify-end" : "flex min-w-0 flex-col gap-2"}>
-                {msg.role === "user" ? (
-                  <div className="bg-muted max-w-[85%] border px-3.5 py-2.5 text-sm/5">
-                    <div className="break-words whitespace-pre-wrap">{msg.content.text ?? ""}</div>
-                    {msg.content.files && msg.content.files.length > 0 && (
-                      <div className="text-muted-foreground mt-2 flex flex-wrap gap-1 font-mono text-xs">
-                        {msg.content.files.map(f => (
-                          <span key={f.path} className="bg-background border px-1.5 py-0.5">{f.path}</span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <>
-                    {!!msg.content.toolCalls?.length && (
-                      <div className="flex flex-wrap gap-1.5">
-                        {msg.content.toolCalls.map(tc => {
-                          const res = toolResults.get(tc.id);
-                          return (
-                            <ToolChip
-                              key={tc.id}
-                              name={tc.name}
-                              status={res?.isError ? "error" : "done"}
-                              args={tc.argumentsJson || JSON.stringify(tc.args ?? {}, null, 2)}
-                              result={res?.text}
-                            />
-                          );
-                        })}
-                      </div>
-                    )}
-                    {msg.content.text && <AgentMarkdown text={msg.content.text} />}
-                  </>
-                )}
-              </div>
+              {msg.role === "user" ? (
+                <ChatPrompt text={msg.content.text ?? ""}>
+                  {msg.content.files && msg.content.files.length > 0 && (
+                    <div className="text-muted-foreground mt-2 flex flex-wrap gap-1 font-mono text-xs">
+                      {msg.content.files.map(f => (
+                        <span key={f.path} className="bg-background border px-1.5 py-0.5">{f.path}</span>
+                      ))}
+                    </div>
+                  )}
+                </ChatPrompt>
+              ) : (
+                <div className="flex min-w-0 flex-col gap-2">
+                  <ToolChips tools={msg.content.toolCalls?.map((call): ToolCallDetails => {
+                    const result = toolResults.get(call.id);
+                    return {
+                      id: call.id,
+                      name: call.name,
+                      status: result?.isError ? "error" : "done",
+                      args: call.argumentsJson || JSON.stringify(call.args ?? {}, null, 2),
+                      result: result?.text,
+                    };
+                  })} />
+                  {msg.content.text && <AgentMarkdown text={msg.content.text} />}
+                </div>
+              )}
               {linesAfter.get(msg.seq)?.map(decision => <DecisionLine key={decision.id} decision={{ ...decision, tool: toolName(decision) }} />)}
               {runLines.has(msg.seq) && <RunLine agentId={agentId} run={runLines.get(msg.seq)!} />}
             </Fragment>
@@ -694,19 +672,7 @@ export function ConsoleAgentChat({
 
           {(streamingText || liveTools.length > 0) && (
             <div className="flex min-w-0 flex-col gap-2">
-              {liveTools.length > 0 && (
-                <div className="flex flex-wrap gap-1.5">
-                  {liveTools.map(tool => (
-                    <ToolChip
-                      key={tool.id}
-                      name={tool.name}
-                      status={tool.status}
-                      args={tool.args ? JSON.stringify(tool.args, null, 2) : undefined}
-                      result={tool.result}
-                    />
-                  ))}
-                </div>
-              )}
+              <ToolChips tools={liveTools} />
               {streamingText && <AgentMarkdown text={streamingText} streaming />}
             </div>
           )}
@@ -721,7 +687,7 @@ export function ConsoleAgentChat({
                 if (input.kind === "approval") {
                   setJustDecided(current => [
                     ...current.filter(decision => decision.id !== input.id),
-                    { id: input.id, runId: input.runId, toolCallId: input.toolCallId, tool: toolOf(input), approved },
+                    decisionFor(input, approved),
                   ]);
                 }
                 setPendingInputs(current => current.filter(pending => pending.id !== input.id));
@@ -732,14 +698,14 @@ export function ConsoleAgentChat({
             />
           ))}
 
-          {lastFailed && !isRunning && !streamingText && (
+          {failedRun && (
             <Alert variant="destructive">
               <AlertTriangle />
-              <AlertTitle>The last run failed · {formatDateTime(lastFailed.startedAt)}</AlertTitle>
-              <AlertDescription>{errorLabel(lastFailed.error?.code)}. The run shows the full error and what led to it.</AlertDescription>
+              <AlertTitle>The last run failed · {formatDateTime(failedRun.startedAt)}</AlertTitle>
+              <AlertDescription>{errorLabel(failedRun.error?.code)}. The run shows the full error and what led to it.</AlertDescription>
               <AlertAction>
                 <Link
-                  to={`agents/${agentId}/runs?run=${encodeURIComponent(lastFailed.id)}`}
+                  to={`agents/${agentId}/runs?run=${encodeURIComponent(failedRun.id)}`}
                   className="text-foreground text-[13px]/5 font-medium whitespace-nowrap underline underline-offset-4"
                 >
                   Open run
@@ -787,12 +753,9 @@ export function ConsoleAgentChat({
               ))}
             </div>
           )}
-          <textarea
+          <ChatTextarea
             ref={composer}
             disabled={sending}
-            aria-label="Message"
-            rows={2}
-            className="placeholder:text-placeholder max-h-48 min-h-14 w-full resize-none bg-transparent px-2 py-1 text-base/6 outline-none md:text-sm/6"
             placeholder="Message the agent…"
             value={draft}
             onChange={event => setDraft(event.target.value)}
@@ -838,10 +801,7 @@ export function ConsoleAgentChat({
                 </InfoTip>
               </div>
             )}
-            <Button type="submit" size="sm" disabled={sending || !draft.trim()} className={cn(sending && "cursor-progress")}>
-              {sending ? <Loader2 className="animate-spin" data-icon="inline-start" /> : <ArrowUp data-icon="inline-start" />}
-              Send
-            </Button>
+            <ChatSendButton busy={sending} disabled={sending || !draft.trim()} />
           </div>
         </div>
       </form>

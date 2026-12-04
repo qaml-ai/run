@@ -1,8 +1,9 @@
-import { Fragment, useEffect, useState, type FormEvent, type ReactNode, type WheelEvent } from "react";
+import { Fragment, useEffect, useState, type ComponentProps, type FormEvent, type ReactNode } from "react";
 import { ChevronRight, XIcon } from "lucide-react";
 import type { AdminAccountAgent, AdminAccountDetail, AdminAuditEntry, AdminBrowserLimitEffect, AdminCapChangeEffect, AdminVmRecovery } from "../../../../shared/ops-types";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Button } from "@/components/ui/button";
+import { DetailRow } from "@/components/ui/detail-row";
 import { Dialog, DialogClose, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -10,6 +11,7 @@ import { ago, count, fullDay, micros, modelName, opsMutate, opsUrl, plural, usd,
 import { cn } from "@/lib/utils";
 import { ColumnChart, dayColumn, FOCUS } from "./charts";
 import { KindBadge, Problem, Stat } from "./parts";
+import { useOpsAction } from "./use-ops-action";
 
 const SIGN_IN = { github: "GitHub", google: "Google", email: "email" } as const;
 
@@ -110,19 +112,14 @@ function Detail({ data, onMutated }: { data: AdminAccountDetail; onMutated?: () 
         </Block>
         <Block title="What it set up">
           <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5 text-xs">
-            <dt className="text-muted-foreground">Channels</dt>
-            <dd>{data.channels.length ? data.channels.map(channel => `${channel.name || "Unnamed"} (${channel.type})`).join(", ") : "None"}</dd>
-            <dt className="text-muted-foreground">Own model keys</dt>
-            <dd>{data.provider_keys.length ? data.provider_keys.join(", ") : "None"}</dd>
-            <dt className="text-muted-foreground">MCP clients</dt>
-            <dd>{data.mcp_clients.length ? data.mcp_clients.join(", ") : "None"}</dd>
-            <dt className="text-muted-foreground">Also</dt>
-            <dd>{[plural(data.counts.api_keys, "API key"), plural(data.counts.definitions, "definition"), plural(data.counts.repos ?? data.counts.volumes, "repo"), plural(data.counts.schedules, "schedule")]
-              .map((text, index) => <Fragment key={text}>{index ? " · " : ""}<span className="whitespace-nowrap">{text}</span></Fragment>)}</dd>
-            {account.tier && <>
-              <dt className="text-muted-foreground">Tier &amp; tenant cap</dt>
-              <dd className="font-mono">{account.tier}{account.monthly_cap_usd ? ` · ${usd(account.monthly_cap_usd)}/mo for the whole tenant${account.funding && !account.funding.capEnforced ? " (alert only)" : ""}` : " · no monthly cap"}</dd>
-            </>}
+            <DetailRow label="Channels">{data.channels.map(channel => `${channel.name || "Unnamed"} (${channel.type})`).join(", ") || "None"}</DetailRow>
+            <DetailRow label="Own model keys">{data.provider_keys.length ? data.provider_keys.join(", ") : "None"}</DetailRow>
+            <DetailRow label="MCP clients">{data.mcp_clients.length ? data.mcp_clients.join(", ") : "None"}</DetailRow>
+            <DetailRow label="Also">{[plural(data.counts.api_keys, "API key"), plural(data.counts.definitions, "definition"), plural(data.counts.repos ?? data.counts.volumes, "repo"), plural(data.counts.schedules, "schedule")]
+              .map((text, index) => <Fragment key={text}>{index ? " · " : ""}<span className="whitespace-nowrap">{text}</span></Fragment>)}</DetailRow>
+            {account.tier && <DetailRow label="Tier &amp; tenant cap" className="font-mono">{account.tier}
+              {account.monthly_cap_usd ? ` · ${usd(account.monthly_cap_usd)}/mo for the whole tenant${account.funding && !account.funding.capEnforced ? " (alert only)" : ""}` : " · no monthly cap"}
+            </DetailRow>}
           </dl>
         </Block>
       </div>
@@ -180,31 +177,29 @@ function AbuseControls({ account, onMutated }: { account: AdminAccountDetail["ac
   const { reason, recoveryReason, vmId, confirmRetire } = form;
   const update = <K extends keyof typeof form>(key: K, value: (typeof form)[K]) =>
     setForm(current => ({ ...current, [key]: value }));
-  const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
-  const [vmRecovery,setVmRecovery]=useState<AdminVmRecovery[]>([]);
-  const apply = async (path: string, body: Record<string, unknown>) => {
-    setBusy(true);
-    setStatus("");
-    try {
-      const result=await opsMutate<{vmRecovery?:AdminVmRecovery[];workflow?:AbuseWorkflowRef|null}>(path, { tenantId: account.tenant, ...body });
-      if(path==="/api/account/unsuspend") {
-        let recovery=result.vmRecovery??[];
-        if(result.workflow?.status==="not_configured") { setStatus("VM recovery needs a durable-task engine, which this deployment does not have (DURABLE_TASK_ENGINE)."); return; }
-        if(result.workflow) {
-          // Held VMs resume in a Workflow, one step each; access returns when it finishes. Show its progress.
-          recovery=await followAbuseWorkflow(account.tenant,result.workflow.instanceId,setStatus);
-        }
-        setVmRecovery(recovery);
-        const failures=recovery.filter(vm=>!vm.resumed).length;
-        setStatus(failures?`Access restored. ${failures} VM${failures===1?" still needs":"s still need"} recovery.`:"Access restored.");
-      } else setStatus("Saved.");
-      setForm(EMPTY_ABUSE_FORM);
-      onMutated?.();
-    } catch (error) {
-      setStatus(error instanceof Error ? error.message : "Could not save abuse controls.");
-    } finally { setBusy(false); }
-  };
+  const [vmRecovery, setVmRecovery] = useState<AdminVmRecovery[]>([]);
+  const action = useOpsAction<true>(() => setStatus(""), setStatus);
+  const busy = action.busy === true;
+
+  const apply = (path: string, body: Record<string, unknown>) => action.run(true, async () => {
+    const result = await opsMutate<{ vmRecovery?: AdminVmRecovery[]; workflow?: AbuseWorkflowRef | null }>(path, { tenantId: account.tenant, ...body });
+    if (path === "/api/account/unsuspend") {
+      if (result.workflow?.status === "not_configured") {
+        setStatus("VM recovery needs a durable-task engine, which this deployment does not have (DURABLE_TASK_ENGINE).");
+        return;
+      }
+      const recovery = result.workflow
+        ? await followAbuseWorkflow(account.tenant, result.workflow.instanceId, setStatus)
+        : result.vmRecovery ?? [];
+      setVmRecovery(recovery);
+      const failures = recovery.filter(vm => !vm.resumed).length;
+      setStatus(failures ? `Access restored. ${failures} VM${failures === 1 ? " still needs" : "s still need"} recovery.` : "Access restored.");
+    } else setStatus("Saved.");
+    setForm(EMPTY_ABUSE_FORM);
+    onMutated?.();
+  }, "Could not save abuse controls.");
+
   const raise = (event: FormEvent) => {
     event.preventDefault();
     const values: Record<string, number> = {};
@@ -223,14 +218,13 @@ function AbuseControls({ account, onMutated }: { account: AdminAccountDetail["ac
   return <Block title="Signup and abuse controls">
     <div className="grid gap-3 border p-3.5 text-xs">
       <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5">
-        <dt className="text-muted-foreground">Email verification</dt><dd>{abuse.verified === null ? "Not recorded" : abuse.verified ? "Verified" : "Unverified"}{abuse.provider ? ` (${abuse.provider})` : ""}</dd>
-        <dt className="text-muted-foreground">Access</dt><dd>{abuse.suspended ? `Suspended${abuse.suspensionKind === "manual" ? " by an operator" : abuse.suspensionKind === "automatic" ? " automatically" : ""}: ${abuse.reason ?? "reason not recorded"}` : "Active"}</dd>
-        {abuse.suspended && abuse.suspendedAt ? <><dt className="text-muted-foreground">Suspended at</dt><dd>{new Date(abuse.suspendedAt).toISOString()}</dd></> : null}
-        <dt className="text-muted-foreground">Automatic suspension</dt><dd>{abuse.autoSuspendMode === "enforce" ? "Enforce" : "Observe only"}</dd>
-        <dt className="text-muted-foreground">New-account quotas</dt><dd>{abuse.eligible ? "Enforced" : abuse.exemption ?? "Not applicable"}</dd>
-        <dt className="text-muted-foreground">Usage on {abuse.usage.day} (UTC)</dt>
-        <dd>{count(abuse.usage.runs)} / {count(abuse.quotas.runsPerDay)} runs · {count(Math.round(abuse.usage.vmMinutes * 100) / 100)} / {count(abuse.quotas.vmMinutesPerDay)} VM minutes</dd>
-        <dt className="text-muted-foreground">Stored R2 bytes</dt><dd>{count(abuse.usage.r2Bytes)} / {count(abuse.quotas.r2Bytes)}</dd>
+        <DetailRow label="Email verification">{abuse.verified === null ? "Not recorded" : abuse.verified ? "Verified" : "Unverified"}{abuse.provider ? ` (${abuse.provider})` : ""}</DetailRow>
+        <DetailRow label="Access">{abuse.suspended ? `Suspended${abuse.suspensionKind === "manual" ? " by an operator" : abuse.suspensionKind === "automatic" ? " automatically" : ""}: ${abuse.reason ?? "reason not recorded"}` : "Active"}</DetailRow>
+        {abuse.suspended && abuse.suspendedAt ? <DetailRow label="Suspended at">{new Date(abuse.suspendedAt).toISOString()}</DetailRow> : null}
+        <DetailRow label="Automatic suspension">{abuse.autoSuspendMode === "enforce" ? "Enforce" : "Observe only"}</DetailRow>
+        <DetailRow label="New-account quotas">{abuse.eligible ? "Enforced" : abuse.exemption ?? "Not applicable"}</DetailRow>
+        <DetailRow label={`Usage on ${abuse.usage.day} (UTC)`}>{count(abuse.usage.runs)} / {count(abuse.quotas.runsPerDay)} runs · {count(Math.round(abuse.usage.vmMinutes * 100) / 100)} / {count(abuse.quotas.vmMinutesPerDay)} VM minutes</DetailRow>
+        <DetailRow label="Stored R2 bytes">{count(abuse.usage.r2Bytes)} / {count(abuse.quotas.r2Bytes)}</DetailRow>
       </dl>
       {(abuse.suspended || (abuse.recoveryRequiredVms?.length??0)>0 || vmRecovery.some(vm=>!vm.resumed)) && <form className="flex gap-2" onSubmit={event => { event.preventDefault(); void apply("/api/account/unsuspend", { reason }); }}>
         <Input aria-label="Reason for restoring access" placeholder="Reason for restoring access" value={reason} onChange={event => update("reason", event.target.value)} required disabled={busy} />
@@ -261,6 +255,10 @@ function AbuseControls({ account, onMutated }: { account: AdminAccountDetail["ac
   </Block>;
 }
 
+function OperatorNumberInput(props: ComponentProps<typeof Input>) {
+  return <Input type="number" className="h-8 font-mono text-xs" onWheel={event => event.currentTarget.blur()} {...props} />;
+}
+
 /**
  * Credit and limits. The cap is the tenant-wide monthly spend cap: it covers every user of the tenant (for an app
  * tenant, all of the app's end users together), never one person. The 2026-12-01 outage was a $5 cap saved here that
@@ -283,7 +281,6 @@ function OperatorControls({ account, onMutated }: { account: AdminAccountDetail[
   const [reason, setReason] = useState("");
   const [pending, setPending] = useState<{ payload: Record<string, unknown>; message: string } | null>(null);
   const [acknowledged, setAcknowledged] = useState(false);
-  const [busy, setBusy] = useState<"credits" | "limits" | null>(null);
   const [status, setStatus] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
 
   useEffect(() => {
@@ -300,17 +297,10 @@ function OperatorControls({ account, onMutated }: { account: AdminAccountDetail[
   const funding = account.funding;
   const internal = billingMode === "internal" || account.configured_first_party === true;
 
-  const mutate = async (kind: NonNullable<typeof busy>, action: () => Promise<void>, errorMessage: string) => {
-    setBusy(kind);
-    setStatus(null);
-    try {
-      await action();
-    } catch (caught) {
-      setStatus({ kind: "error", text: caught instanceof Error ? caught.message : errorMessage });
-    } finally {
-      setBusy(null);
-    }
-  };
+  const { busy, run: mutate } = useOpsAction<"credits" | "limits">(
+    () => setStatus(null),
+    text => setStatus({ kind: "error", text }),
+  );
 
   const submitCredits = async (event: FormEvent) => {
     event.preventDefault();
@@ -384,34 +374,16 @@ function OperatorControls({ account, onMutated }: { account: AdminAccountDetail[
     await save(payload, false);
   };
 
-  const noWheel = (event: WheelEvent<HTMLInputElement>) => event.currentTarget.blur();
-
   return (
     <Block title="Operator controls">
       <div className="bg-card grid gap-3 border p-3.5 text-xs">
         <form onSubmit={submitCredits} className="grid gap-2">
           <p className="font-medium">Adjust prepaid credit</p>
           <div className="grid gap-2 sm:grid-cols-[7rem_minmax(0,1fr)_auto] sm:items-center">
-            <Input
-              type="number"
-              step="0.01"
-              value={amount}
-              onChange={e => setAmount(e.target.value)}
-              onWheel={noWheel}
-              placeholder="+25.00"
-              aria-label="Credit adjustment (USD)"
-              className="h-8 font-mono text-xs"
-              disabled={busy !== null}
-            />
-            <Input
-              type="text"
-              value={note}
-              onChange={e => setNote(e.target.value)}
-              placeholder="Reason (recorded in the audit trail)"
-              aria-label="Credit adjustment note"
-              className="h-8 text-xs"
-              disabled={busy !== null}
-            />
+            <OperatorNumberInput step="0.01" value={amount} onChange={e => setAmount(e.target.value)}
+              placeholder="+25.00" aria-label="Credit adjustment (USD)" disabled={busy !== null} />
+            <Input type="text" value={note} onChange={e => setNote(e.target.value)} className="h-8 text-xs"
+              placeholder="Reason (recorded in the audit trail)" aria-label="Credit adjustment note" disabled={busy !== null} />
             <Button type="submit" variant="outline" size="sm" disabled={busy !== null}>
               {busy === "credits" ? "Applying…" : "Adjust credits"}
             </Button>
@@ -421,16 +393,13 @@ function OperatorControls({ account, onMutated }: { account: AdminAccountDetail[
         <form onSubmit={submitLimits} className="grid gap-2 border-t pt-3">
           <p className="font-medium">Billing, tier, tenant-wide monthly cap and browser sessions</p>
           <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1">
-            <dt className="text-muted-foreground">Billing</dt>
-            <dd>{account.billing === "internal" ? "Internal: usage is recorded, funding never refuses work" : "Prepaid: work is refused when the balance is spent"}{account.configured_first_party ? " (configured first-party tenant)" : ""}</dd>
+            <DetailRow label="Billing">{account.billing === "internal" ? "Internal: usage is recorded, funding never refuses work" : "Prepaid: work is refused when the balance is spent"}{account.configured_first_party ? " (configured first-party tenant)" : ""}</DetailRow>
             {funding && <>
-              <dt className="text-muted-foreground">Spend this month</dt>
-              <dd className="font-mono">{usd(funding.monthSpendUsd)} · {usd(funding.trailingDailyUsd)}/day over 7 days · {usd(funding.todaySpendUsd)} today</dd>
-              <dt className="text-muted-foreground">Cap now</dt>
-              <dd>{funding.monthlyCapUsd > 0
+              <DetailRow label="Spend this month" className="font-mono">{usd(funding.monthSpendUsd)} · {usd(funding.trailingDailyUsd)}/day over 7 days · {usd(funding.todaySpendUsd)} today</DetailRow>
+              <DetailRow label="Cap now">{funding.monthlyCapUsd > 0
                 ? `${usd(funding.monthlyCapUsd)} (${funding.capEnforced ? "refuses work when reached" : "alert only"}), ${usd(funding.capHeadroomUsd ?? 0)} left${funding.capHeadroomDays !== null ? `, about ${funding.capHeadroomDays} days` : ""}`
-                : "No cap"}</dd>
-              {funding.reasons.length > 0 && <><dt className="text-muted-foreground">Attention</dt><dd className={funding.status === "blocked" ? "text-destructive" : undefined}>{funding.reasons.join("; ")}</dd></>}
+                : "No cap"}</DetailRow>
+              {funding.reasons.length > 0 && <DetailRow label="Attention" className={funding.status === "blocked" ? "text-destructive" : undefined}>{funding.reasons.join("; ")}</DetailRow>}
             </>}
           </dl>
           <div className="grid gap-2 sm:grid-cols-2">
@@ -440,18 +409,9 @@ function OperatorControls({ account, onMutated }: { account: AdminAccountDetail[
             </label>
             <label className="grid gap-1">
               Tenant-wide monthly cap, USD (0 = no cap)
-              <Input
-                type="number"
-                step="1"
-                min="0"
-                value={monthlyCap}
+              <OperatorNumberInput step="1" min="0" value={monthlyCap} disabled={busy !== null}
                 onChange={e => { setMonthlyCap(e.target.value); setPending(null); }}
-                onWheel={noWheel}
-                aria-label="Tenant-wide monthly spend cap (USD)"
-                aria-describedby="cap-help"
-                className="h-8 font-mono text-xs"
-                disabled={busy !== null}
-              />
+                aria-label="Tenant-wide monthly spend cap (USD)" aria-describedby="cap-help" />
             </label>
             <label className="grid gap-1">
               Billing mode
@@ -463,19 +423,9 @@ function OperatorControls({ account, onMutated }: { account: AdminAccountDetail[
             </label>
             <label className="grid gap-1">
               Browser sessions open at once, whole tenant (0 refuses all)
-              <Input
-                type="number"
-                step="1"
-                min="0"
-                max="1000"
-                value={browserLimit}
+              <OperatorNumberInput step="1" min="0" max="1000" value={browserLimit} disabled={busy !== null}
                 onChange={e => { setBrowserLimit(e.target.value); setPending(null); }}
-                onWheel={noWheel}
-                aria-label="Browser session cap"
-                aria-describedby="browser-help"
-                className="h-8 font-mono text-xs"
-                disabled={busy !== null}
-              />
+                aria-label="Browser session cap" aria-describedby="browser-help" />
               {account.browser_sessions_open !== undefined && <span id="browser-help" className="text-muted-foreground">{plural(account.browser_sessions_open, "session")} open now</span>}
             </label>
             {internal && <label className="flex items-center gap-2 self-end">
@@ -563,14 +513,12 @@ function AgentRow({ agent }: { agent: AdminAccountAgent }) {
         <CollapsibleContent>
           <div className="bg-background grid gap-3 border-t px-3 py-3 pl-9 text-xs">
             <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1.5">
-              <dt className="text-muted-foreground">Model</dt><dd className="font-mono break-all">{agent.model}</dd>
-              <dt className="text-muted-foreground">Tools</dt>
-              <dd>{tools.length ? tools.join(" · ") : "None"}{agent.code_mode ? " · code mode" : " · code mode off"}</dd>
-              <dt className="text-muted-foreground">Runs on</dt><dd>{runs.length ? runs.join(" · ") : "When it is called"}</dd>
-              <dt className="text-muted-foreground">Activity</dt>
-              <dd>{plural(agent.responses, "response")} · {plural(agent.end_users, "end user")} · last run {agent.last_at ? when(agent.last_at) : "not in this range"}</dd>
-              {agent.definition && <><dt className="text-muted-foreground">Made from</dt><dd className="font-mono break-all">{agent.definition}</dd></>}
-              <dt className="text-muted-foreground">Agent id</dt><dd className="font-mono break-all">{agent.agent}</dd>
+              <DetailRow label="Model" className="font-mono break-all">{agent.model}</DetailRow>
+              <DetailRow label="Tools">{tools.length ? tools.join(" · ") : "None"}{agent.code_mode ? " · code mode" : " · code mode off"}</DetailRow>
+              <DetailRow label="Runs on">{runs.length ? runs.join(" · ") : "When it is called"}</DetailRow>
+              <DetailRow label="Activity">{plural(agent.responses, "response")} · {plural(agent.end_users, "end user")} · last run {agent.last_at ? when(agent.last_at) : "not in this range"}</DetailRow>
+              {agent.definition && <DetailRow label="Made from" className="font-mono break-all">{agent.definition}</DetailRow>}
+              <DetailRow label="Agent id" className="font-mono break-all">{agent.agent}</DetailRow>
             </dl>
             <div>
               <p className="text-muted-foreground mb-1.5">

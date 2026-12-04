@@ -38,29 +38,23 @@ export function whoPairs(channel: Channel, repairing: boolean): string {
 
 /** The code, shown once, with exactly what to send; and a live line until it's used. */
 export function PairingPanel({ channel, pairing }: { channel: Channel; pairing: ChannelPairing }) {
-  const message = `pair ${pairing.code}`;
+  const email = channel.adapter === "email";
+  const telegramUrl = channel.adapter === "telegram" && pairing.pairUrl;
   return (
     <div id={`pairing-${channel.id}`} tabIndex={-1} aria-label="Pairing code" className="bg-card grid gap-3 border p-3.5 outline-none">
-      {channel.adapter === "telegram" && pairing.pairUrl ? (
-        <>
-          <div><ExternalButton href={pairing.pairUrl}>Open the bot to pair</ExternalButton></div>
-          <p className="text-muted-foreground text-xs/4 text-pretty">
-            It opens Telegram, where you press Start and the code is sent for you. Or send the bot this message yourself:
-          </p>
-          <CopyField value={message} copyLabel="Copy the pairing message" />
-        </>
-      ) : channel.adapter === "email" ? (
-        <>
-          <p className="text-[13px]/5">From your own address, send it an email with this subject:</p>
-          <CopyField value={message} copyLabel="Copy the subject" />
-          {pairing.pairUrl && <div><ExternalButton href={pairing.pairUrl} variant="outline" size="sm">Write the email</ExternalButton></div>}
-        </>
+      {telegramUrl && <div><ExternalButton href={telegramUrl}>Open the bot to pair</ExternalButton></div>}
+      {telegramUrl ? (
+        <p className="text-muted-foreground text-xs/4 text-pretty">
+          It opens Telegram, where you press Start and the code is sent for you. Or send the bot this message yourself:
+        </p>
       ) : (
-        <>
-          <p className="text-[13px]/5">In Slack, send the app this direct message:</p>
-          <CopyField value={message} copyLabel="Copy the pairing message" />
-        </>
+        <p className="text-[13px]/5">
+          {email ? "From your own address, send it an email with this subject:" : "In Slack, send the app this direct message:"}
+        </p>
       )}
+      <CopyField key={telegramUrl ? "telegram" : "message"} value={`pair ${pairing.code}`}
+        copyLabel={email ? "Copy the subject" : "Copy the pairing message"} />
+      {email && pairing.pairUrl && <div><ExternalButton href={pairing.pairUrl} variant="outline" size="sm">Write the email</ExternalButton></div>}
       <LiveLine>Waiting for you to send the code…</LiveLine>
       {pairing.expiresAt > 0 && <p className="text-muted-foreground text-xs/4">The code works once, until {formatDateTime(pairing.expiresAt)}.</p>}
     </div>

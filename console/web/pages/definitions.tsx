@@ -1,27 +1,22 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type ComponentProps, type FormEvent } from "react";
 import { useAsyncAction } from "@/hooks/use-async-action";
 import { AlertTriangle, Copy, FileCode, Loader2, Pencil, Plus, Trash2, X } from "lucide-react";
-import {
-  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
-  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
+import { AlertDialog, AlertDialogConfirmation } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Skeleton } from "@/components/ui/skeleton";
-import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow } from "@/components/ui/table";
-import { Textarea } from "@/components/ui/textarea";
+import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeaderWithActions, TableMeta, TableName, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Advanced } from "@/components/advanced";
+import { AgentSetupFields, DollarInput } from "@/components/agent-setup-fields";
 import { EmptyState, ErrorAlert, PageHeader } from "@/components/common";
 import { InfoTip } from "@/components/info-tip";
-import { ModelCombobox } from "@/components/model-combobox";
 import { RelativeTime } from "@/components/relative-time";
 import { RowMenu } from "@/components/row-menu";
 import { useSheetGuard } from "@/components/sheet-guard";
-import { ToolPicker } from "@/components/tool-picker";
 import { agentNameText } from "@/components/agent-name";
 import { UsedByCell, type UsedByAgent } from "@/components/used-by";
 import { useAgentIndex } from "@/lib/agent-index";
@@ -187,6 +182,12 @@ const POLICY_FIELDS = [
 
 type Editing = { mode: "new" } | { mode: "edit"; definition: Definition } | { mode: "copy"; definition: Definition };
 
+function MonoInput({ onValueChange, ...props }: Omit<ComponentProps<typeof Input>, "onChange"> & {
+  onValueChange: (value: string) => void;
+}) {
+  return <Input autoComplete="off" spellCheck={false} className="font-mono" {...props} onChange={event => onValueChange(event.target.value)} />;
+}
+
 export function DefinitionSheet({
   editing,
   definitions,
@@ -231,7 +232,7 @@ export function DefinitionSheet({
   // A new definition started from an agent: the agent's whole setup, so fields this form doesn't show come along.
   const [fromAgent, setFromAgent] = useState("");
   const [base, setBase] = useState<DefinitionConfig>();
-  const [copying, setCopying] = useState(false);
+  const { busy: copying, run: runCopy } = useAsyncAction();
   const [skipped, setSkipped] = useState<string[]>([]);
   const startable = mode === "new" ? ownAgents(agents) : [];
 
@@ -239,6 +240,8 @@ export function DefinitionSheet({
   const name = slug.trim();
   const listed = mode !== "edit" && name ? definitions?.find(def => def.slug === name) : undefined;
   const conflict = mode === "edit" ? undefined : listed ?? (taken?.slug === name ? taken : undefined);
+  const missingName = checked && !name;
+  const invalidName = !!conflict || missingName;
 
   const spendInvalid = spend.trim() !== "" && !(Number.isFinite(Number(spend)) && Number(spend) >= 0);
   const serversInvalid = serversTouched && servers.some(rowInvalid);
@@ -271,19 +274,16 @@ export function DefinitionSheet({
       fill({ builtins: DEFAULT_TOOLS });
       return;
     }
-    setCopying(true);
-    try {
+    await runCopy(async () => {
       const setup = await agentSetup(agentId);
       setBase(setup.config);
       setSkipped(setup.skipped);
       fill(setup.config);
       setSlug(current => current.trim() ? current : setup.key);
-    } catch (caught) {
-      setError((caught as Error).message);
+    }, message => {
+      setError(message);
       setFromAgent("");
-    } finally {
-      setCopying(false);
-    }
+    });
   }
 
   function fill(config: DefinitionConfig) {
@@ -309,30 +309,23 @@ export function DefinitionSheet({
       openAdvanced(true);
       return;
     }
-    const fields = (freshServers?: McpServerSpec[]) => {
-      const mcpServers = serversTouched ? rowsToServers(servers, freshServers) : undefined;
-      return {
-        ...(model.trim() ? { model: model.trim() } : {}),
-        ...(keySet.trim() ? { keyScope: keySet.trim() } : {}),
-        ...(instructions.trim() ? { instructions: instructions.trim() } : {}),
-        builtins,
-        ...(mcpServers?.length ? { mcpServers } : {}),
-        ...(spend.trim() ? { spendLimitUsd: Number(spend) } : {}),
-      } as Record<string, unknown>;
-    };
     await run(async () => {
       const path = `/v2/definitions/${encodeURIComponent(name)}`;
-      let config = fields();
       // PUT replaces the whole config, so start from the latest saved copy (or the agent this one starts from): fields
       // this form doesn't show survive. MCP servers count as shown only once their rows were edited.
       const fresh = source ? (await api<Definition>(`/v2/definitions/${encodeURIComponent(source.slug)}`)).config : base;
-      if (fresh) {
-        const body = fields(fresh.mcpServers);
-        const preserved: Record<string, unknown> = { ...fresh };
-        for (const field of EDITED_FIELDS) if (field !== "mcpServers" || serversTouched) delete preserved[field];
-        if ("model" in body) delete preserved.modelNeedsChoosing;
-        config = { ...preserved, ...body };
+      const config: Record<string, unknown> = { ...fresh };
+      for (const field of EDITED_FIELDS) if (field !== "mcpServers" || serversTouched) delete config[field];
+      if (model.trim()) {
+        delete config.modelNeedsChoosing;
+        config.model = model.trim();
       }
+      if (keySet.trim()) config.keyScope = keySet.trim();
+      if (instructions.trim()) config.instructions = instructions.trim();
+      config.builtins = builtins;
+      const mcpServers = serversTouched ? rowsToServers(servers, fresh?.mcpServers) : undefined;
+      if (mcpServers?.length) config.mcpServers = mcpServers;
+      if (spend.trim()) config.spendLimitUsd = Number(spend);
       if (mode !== "edit") {
         try {
           const existing = await api<Definition>(path);
@@ -389,64 +382,45 @@ export function DefinitionSheet({
             )}
             <div className="grid gap-2">
               <Label htmlFor="definition-name">Name</Label>
-              <Input
+              <MonoInput
                 id="definition-name"
                 autoFocus={mode !== "edit"}
                 disabled={mode === "edit"}
                 placeholder="e.g. support-bot"
-                autoComplete="off"
-                spellCheck={false}
-                className="font-mono"
                 value={slug}
-                aria-invalid={conflict || (checked && !name) ? true : undefined}
+                aria-invalid={invalidName || undefined}
                 aria-describedby="definition-name-help"
-                onChange={event => setSlug(event.target.value)}
+                onValueChange={setSlug}
               />
-              {conflict ? (
-                <p id="definition-name-help" role="alert" className="text-destructive text-xs/4">
-                  A definition named {conflict.slug} already exists.{" "}
-                  <button type="button" className="text-foreground cursor-pointer underline underline-offset-4" onClick={() => (edited ? guard.confirm(() => onEdit(conflict)) : onEdit(conflict))}>Edit it</button>
-                </p>
-              ) : checked && !name ? (
-                <p id="definition-name-help" role="alert" className="text-destructive text-xs/4">Give it a name.</p>
-              ) : (
-                <p id="definition-name-help" className="text-muted-foreground text-xs/4">
-                  {mode === "edit"
-                    ? "Names can't change. Duplicate it to save it under another name."
-                    : <>Your code and channels pick a definition by this name (<code className="font-mono">definition</code> in the API).</>}
-                </p>
-              )}
+              <p id="definition-name-help" role={invalidName ? "alert" : undefined}
+                className={invalidName ? "text-destructive text-xs/4" : "text-muted-foreground text-xs/4"}>
+                {conflict ? (
+                  <>
+                    A definition named {conflict.slug} already exists.{" "}
+                    <button type="button" className="text-foreground cursor-pointer underline underline-offset-4" onClick={() => (edited ? guard.confirm(() => onEdit(conflict)) : onEdit(conflict))}>Edit it</button>
+                  </>
+                ) : missingName ? "Give it a name." : mode === "edit"
+                  ? "Names can't change. Duplicate it to save it under another name."
+                  : <>Your code and channels pick a definition by this name (<code className="font-mono">definition</code> in the API).</>}
+              </p>
             </div>
-            <div className="grid gap-2">
-              <Label htmlFor="definition-model">Model</Label>
-              <ModelCombobox
-                id="definition-model"
-                value={model}
-                onChange={setModel}
-                defaultOption={{ label: "Account default", model: accountDefault, value: "" }}
-              />
-              {cfg.modelNeedsChoosing && !model && (
+            <AgentSetupFields
+              prefix="definition"
+              accountDefault={accountDefault}
+              model={{ value: model, onChange: setModel }}
+              modelNote={cfg.modelNeedsChoosing && !model && (
                 <p className="text-foreground flex gap-1.5 text-xs/4">
                   <AlertTriangle className="mt-px size-3.5 shrink-0" aria-hidden="true" />
                   <span>This came from camelRun v1 with <code className="font-mono">{cfg.modelNeedsChoosing}</code>, which isn't offered now. Pick a model, or keep the account default.</span>
                 </p>
               )}
-            </div>
-            <div className="grid gap-2">
-              <Label htmlFor="definition-instructions">Instructions</Label>
-              <Textarea
-                id="definition-instructions"
-                rows={5}
-                className="min-h-28"
-                placeholder="You answer customer questions about orders. Be brief and friendly."
-                value={instructions}
-                onChange={event => setInstructions(event.target.value)}
-              />
-            </div>
-            <div className="grid gap-2">
-              <span className="text-[13px]/5 font-medium">Tools</span>
-              <ToolPicker value={builtins} onChange={setBuiltins} />
-            </div>
+              instructions={{
+                rows: 5, className: "min-h-28",
+                placeholder: "You answer customer questions about orders. Be brief and friendly.",
+                value: instructions, onChange: event => setInstructions(event.target.value),
+              }}
+              tools={{ value: builtins, onChange: setBuiltins }}
+            />
             <Advanced
               ref={advancedRef}
               open={advanced}
@@ -457,18 +431,8 @@ export function DefinitionSheet({
               <div className="grid gap-5 sm:grid-cols-2">
                 <div className="grid content-start gap-2">
                   <Label htmlFor="definition-spend" optional>Helper agent spend limit</Label>
-                  <div className="relative">
-                    <span aria-hidden="true" className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 font-mono text-[13px]">$</span>
-                    <Input
-                      id="definition-spend"
-                      inputMode="decimal"
-                      placeholder="10.00"
-                      className="pl-6 font-mono"
-                      value={spend}
-                      aria-invalid={spendInvalid || undefined}
-                      onChange={event => setSpend(event.target.value)}
-                    />
-                  </div>
+                  <DollarInput id="definition-spend" placeholder="10.00" value={spend}
+                    aria-invalid={spendInvalid || undefined} onChange={event => setSpend(event.target.value)} />
                   <p className={cn("text-xs/4", spendInvalid ? "text-destructive" : "text-muted-foreground")}>
                     {spendInvalid ? "Use an amount of $0 or more." : "What each task it hands to a helper agent may spend. Empty is $10."}
                   </p>
@@ -480,14 +444,7 @@ export function DefinitionSheet({
                       Your own model keys can be saved in named sets on the Models page. Agents made from this definition use the set you name here, and its keys pay for their model calls.
                     </InfoTip>
                   </div>
-                  <Input
-                    id="definition-key-set"
-                    autoComplete="off"
-                    spellCheck={false}
-                    className="font-mono"
-                    value={keySet}
-                    onChange={event => setKeySet(event.target.value)}
-                  />
+                  <MonoInput id="definition-key-set" value={keySet} onValueChange={setKeySet} />
                   <p className="text-muted-foreground text-xs/4">Leave it empty to use your account's model keys.</p>
                 </div>
               </div>
@@ -512,6 +469,8 @@ function McpServersField({ rows, checked, onChange }: {
   onChange: (next: (rows: ServerRow[]) => ServerRow[]) => void;
 }) {
   const update = (id: number, patch: Partial<ServerRow>) => onChange(all => all.map(row => (row.id === id ? { ...row, ...patch } : row)));
+  const updateHeader = (row: ServerRow, id: number, patch: Partial<HeaderRow>) =>
+    update(row.id, { headers: row.headers.map(header => header.id === id ? { ...header, ...patch } : header) });
   return (
     <div className="grid gap-2" role="group" aria-labelledby="definition-mcp-label">
       <div className="flex items-center gap-1">
@@ -533,30 +492,24 @@ function McpServersField({ rows, checked, onChange }: {
               <div className="grid min-w-0 gap-3 sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
                 <div className="grid min-w-0 gap-1.5">
                   <Label htmlFor={`mcp-${row.id}-name`} className="text-xs">Server name</Label>
-                  <Input
+                  <MonoInput
                     id={`mcp-${row.id}-name`}
                     placeholder="github"
-                    autoComplete="off"
-                    spellCheck={false}
-                    className="font-mono"
                     value={row.name}
                     aria-invalid={checked && !row.name.trim() ? true : undefined}
-                    onChange={event => update(row.id, { name: event.target.value })}
+                    onValueChange={name => update(row.id, { name })}
                   />
                 </div>
                 <div className="grid min-w-0 gap-1.5">
                   <Label htmlFor={`mcp-${row.id}-url`} className="text-xs">URL</Label>
-                  <Input
+                  <MonoInput
                     id={`mcp-${row.id}-url`}
                     type="url"
                     placeholder="https://example.com/mcp"
-                    autoComplete="off"
-                    spellCheck={false}
-                    className="font-mono"
                     value={row.url}
                     aria-invalid={(checked && !isHttpUrl(row.url)) || urlLost ? true : undefined}
                     aria-describedby={urlHidden ? `mcp-${row.id}-url-help` : undefined}
-                    onChange={event => update(row.id, { url: event.target.value })}
+                    onValueChange={url => update(row.id, { url })}
                   />
                 </div>
               </div>
@@ -573,39 +526,32 @@ function McpServersField({ rows, checked, onChange }: {
             </div>
             {missing && <p role="alert" className="text-destructive -mt-1 text-xs/4">Add a name and a URL starting with https://, or remove this server.</p>}
             {urlHidden && !missing && (
-              urlLost ? (
-                <p id={`mcp-${row.id}-url-help`} role="alert" className="text-destructive -mt-1 text-xs/4">
-                  Type the whole URL again. The hidden part can't be kept once the URL or the server name changes.
-                </p>
-              ) : (
-                <p id={`mcp-${row.id}-url-help`} className="text-muted-foreground -mt-1 text-xs/4">
-                  The part shown as *** is saved and hidden. Leave the URL as it is to keep it.
-                </p>
-              )
+              <p id={`mcp-${row.id}-url-help`} role={urlLost ? "alert" : undefined}
+                className={cn(urlLost ? "text-destructive" : "text-muted-foreground", "-mt-1 text-xs/4")}>
+                {urlLost
+                  ? "Type the whole URL again. The hidden part can't be kept once the URL or the server name changes."
+                  : "The part shown as *** is saved and hidden. Leave the URL as it is to keep it."}
+              </p>
             )}
             <div className="grid gap-1.5">
               <span className="text-xs/5 font-medium">Headers</span>
               {row.headers.map(header => (
                 <div key={header.id} className="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)_auto] gap-2">
-                  <Input
+                  <MonoInput
                     aria-label="Header name"
                     placeholder="Authorization"
-                    autoComplete="off"
-                    spellCheck={false}
-                    className="font-mono"
                     value={header.name}
-                    onChange={event => update(row.id, { headers: row.headers.map(h => (h.id === header.id ? { ...h, name: event.target.value } : h)) })}
+                    onValueChange={name => updateHeader(row, header.id, { name })}
                   />
-                  <Input
+                  <MonoInput
                     aria-label="Header value"
                     type="password"
                     placeholder={header.saved !== undefined ? "Saved, hidden" : "Bearer …"}
-                    autoComplete="off"
-                    className="font-mono"
+                    spellCheck={undefined}
                     value={header.value}
                     aria-invalid={checked && lostHeader(row, header) ? true : undefined}
                     aria-describedby={savedHeaders ? `mcp-${row.id}-headers-help` : undefined}
-                    onChange={event => update(row.id, { headers: row.headers.map(h => (h.id === header.id ? { ...h, value: event.target.value } : h)) })}
+                    onValueChange={value => updateHeader(row, header.id, { value })}
                   />
                   <Button
                     type="button"
@@ -620,19 +566,13 @@ function McpServersField({ rows, checked, onChange }: {
                 </div>
               ))}
               {savedHeaders && (
-                headersLost ? (
-                  <p id={`mcp-${row.id}-headers-help`} role="alert" className="text-destructive text-xs/4">
-                    {renamed(row)
-                      ? "A renamed server can't keep its saved header values. Type them again, or change the name back."
-                      : movedHost(row)
-                        ? "Saved header values aren't sent to a new host. Type them again, or change the URL back."
+                <p id={`mcp-${row.id}-headers-help`} role={headersLost ? "alert" : undefined}
+                  className={cn(headersLost ? "text-destructive" : "text-muted-foreground", "text-xs/4")}>
+                  {!headersLost ? "Saved values stay hidden. Leave one empty to keep it, or type a new one."
+                    : renamed(row) ? "A renamed server can't keep its saved header values. Type them again, or change the name back."
+                      : movedHost(row) ? "Saved header values aren't sent to a new host. Type them again, or change the URL back."
                         : "A renamed header can't keep its saved value. Type the value again, or change the name back."}
-                  </p>
-                ) : (
-                  <p id={`mcp-${row.id}-headers-help`} className="text-muted-foreground text-xs/4">
-                    Saved values stay hidden. Leave one empty to keep it, or type a new one.
-                  </p>
-                )
+                </p>
               )}
               <Button
                 type="button"
@@ -646,14 +586,11 @@ function McpServersField({ rows, checked, onChange }: {
             </div>
             <div className="grid gap-1.5">
               <Label htmlFor={`mcp-${row.id}-tools`} className="text-xs">Allowed tools</Label>
-              <Input
+              <MonoInput
                 id={`mcp-${row.id}-tools`}
                 placeholder="All of its tools"
-                autoComplete="off"
-                spellCheck={false}
-                className="font-mono"
                 value={row.allowTools}
-                onChange={event => update(row.id, { allowTools: event.target.value })}
+                onValueChange={allowTools => update(row.id, { allowTools })}
               />
               <p className="text-muted-foreground text-xs/4">Tool names, separated by commas. Leave it empty to allow every tool.</p>
             </div>
@@ -739,7 +676,7 @@ export function DefinitionsPage() {
   const channelsRes = useApi<{ channels: Channel[] }>("/v2/channels");
   const [editing, setEditing] = useState<Editing>();
   const [deleting, setDeleting] = useState<Definition>();
-  const [error, setError] = useState<string>();
+  const { error, run } = useAsyncAction();
 
   const list = definitionsRes.data?.definitions;
   const usedBy = useMemo(() => {
@@ -777,15 +714,10 @@ export function DefinitionsPage() {
     dispatchEvent(new PopStateEvent("popstate"));
   }, [wanted, list]);
 
-  async function remove(definition: Definition) {
-    setError(undefined);
-    try {
-      await api(`/v2/definitions/${encodeURIComponent(definition.slug)}`, { method: "DELETE" });
-      await definitionsRes.reload();
-    } catch (caught) {
-      setError((caught as Error).message);
-    }
-  }
+  const remove = (definition: Definition) => run(async () => {
+    await api(`/v2/definitions/${encodeURIComponent(definition.slug)}`, { method: "DELETE" });
+    await definitionsRes.reload();
+  });
 
   const newButton = <Button onClick={() => setEditing({ mode: "new" })}><Plus data-icon="inline-start" />New definition</Button>;
 
@@ -809,16 +741,13 @@ export function DefinitionsPage() {
       ) : (
         <TableFrame>
           <Table>
-            <TableHeader className="max-sm:hidden">
-              <TableRow className="hover:bg-transparent">
-                <TableHead>Name</TableHead>
-                <TableHead>Model</TableHead>
-                <TableHead>Tools</TableHead>
-                <TableHead>Used by</TableHead>
-                <TableHead numeric>Updated</TableHead>
-                <TableHead className="w-12"><span className="sr-only">Actions</span></TableHead>
-              </TableRow>
-            </TableHeader>
+            <TableHeaderWithActions>
+              <TableHead>Name</TableHead>
+              <TableHead>Model</TableHead>
+              <TableHead>Tools</TableHead>
+              <TableHead>Used by</TableHead>
+              <TableHead numeric>Updated</TableHead>
+            </TableHeaderWithActions>
             <TableBody>
               {list.map(definition => {
                 const using = users(definition.slug);
@@ -887,18 +816,13 @@ export function DefinitionsPage() {
         />
       )}
       <AlertDialog open={!!deleting} onOpenChange={open => { if (!open) setDeleting(undefined); }}>
-        <AlertDialogContent>
-          <AlertDialogHeader>
-            <AlertDialogTitle>Delete {deleting?.slug}?</AlertDialogTitle>
-            <AlertDialogDescription>
-              Agents made from it keep their setup. Channels that use it fall back to the default model with no tools.
-            </AlertDialogDescription>
-          </AlertDialogHeader>
-          <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={() => { if (deleting) void remove(deleting); }}>Delete definition</AlertDialogAction>
-          </AlertDialogFooter>
-        </AlertDialogContent>
+        <AlertDialogConfirmation
+          title={<>Delete {deleting?.slug}?</>}
+          description="Agents made from it keep their setup. Channels that use it fall back to the default model with no tools."
+          confirm="Delete definition"
+          variant="destructive"
+          onConfirm={() => { if (deleting) void remove(deleting); }}
+        />
       </AlertDialog>
     </>
   );

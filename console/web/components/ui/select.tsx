@@ -4,6 +4,7 @@ import * as React from "react"
 import { Select as SelectPrimitive } from "@base-ui/react/select"
 
 import { cn } from "@/lib/utils"
+import { splitPopupPositioning, type PopupPositioning } from "./popup-positioning"
 import { ChevronDownIcon, CheckIcon, ChevronUpIcon } from "lucide-react"
 
 type SelectProps = Omit<SelectPrimitive.Root.Props<string>, "onValueChange" | "value" | "defaultValue"> & {
@@ -72,32 +73,17 @@ function SelectTrigger({
 }
 
 type SelectContentProps = React.ComponentProps<typeof SelectPrimitive.Popup> &
-  Pick<React.ComponentProps<typeof SelectPrimitive.Positioner>,
-    "side" | "sideOffset" | "align" | "alignOffset" | "collisionAvoidance" | "collisionBoundary" | "collisionPadding" | "sticky" | "arrowPadding"
-  > & { className?: string; position?: "item-aligned" | "popper" }
+  PopupPositioning & { className?: string; position?: "item-aligned" | "popper" }
 
 const scrollArrow = cn("bg-popover z-10 flex cursor-default items-center justify-center py-1 [&_svg:not([class*='size-'])]:size-3.5")
 
 function SelectContent({
-  className, children, position = "item-aligned",
-  side, sideOffset, align = "center", alignOffset,
-  collisionAvoidance, collisionBoundary, collisionPadding = 8, sticky, arrowPadding, ...props
+  className, children, position = "item-aligned", align = "center", ...props
 }: SelectContentProps) {
+  const { placement, popup } = splitPopupPositioning({ ...props, align })
   return (
     <SelectPrimitive.Portal>
-      <SelectPrimitive.Positioner
-        className="z-50"
-        alignItemWithTrigger={position === "item-aligned"}
-        side={side}
-        sideOffset={sideOffset}
-        align={align}
-        alignOffset={alignOffset}
-        collisionAvoidance={collisionAvoidance}
-        collisionBoundary={collisionBoundary}
-        collisionPadding={collisionPadding}
-        sticky={sticky}
-        arrowPadding={arrowPadding}
-      >
+      <SelectPrimitive.Positioner className="z-50" alignItemWithTrigger={position === "item-aligned"} {...placement}>
         <SelectPrimitive.Popup
           data-slot="select-content"
           className={cn(
@@ -105,7 +91,7 @@ function SelectContent({
             position === "popper" && "data-[side=bottom]:translate-y-1 data-[side=left]:-translate-x-1 data-[side=right]:translate-x-1 data-[side=top]:-translate-y-1 min-w-(--anchor-width)",
             className
           )}
-          {...props}
+          {...popup}
         >
           <SelectPrimitive.ScrollUpArrow data-slot="select-scroll-up-button" className={scrollArrow}>
             <ChevronUpIcon />

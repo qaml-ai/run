@@ -1,13 +1,5 @@
-import { cn } from "@/lib/utils"
+import { styledSlot } from "./styled-slot"
 
-function Skeleton({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="skeleton"
-      className={cn("bg-border rounded-md animate-pulse", className)}
-      {...props}
-    />
-  )
-}
+const Skeleton = styledSlot("div", "skeleton", "bg-border rounded-md animate-pulse")
 
 export { Skeleton }

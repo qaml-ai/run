@@ -1,13 +1,15 @@
 import { Fragment, useCallback, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { AlertCircle, ArrowRight, ArrowUp, Check, Info, Loader2, TriangleAlert } from "lucide-react";
+import { AlertCircle, ArrowRight, Check, Info, TriangleAlert } from "lucide-react";
 import { Advanced } from "@/components/advanced";
+import { AgentCodeTabs } from "@/components/agent-code";
 import { AgentMarkdown } from "@/components/agent-markdown";
+import { ChatPrompt, ChatSendButton, ChatTextarea } from "@/components/chat-parts";
 import { Button } from "@/components/ui/button";
 import { PixelButton } from "@/components/ui/pixel-button";
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { CodeBlock, CopyButton, ErrorAlert } from "@/components/common";
+import { CopyButton, ErrorAlert } from "@/components/common";
 import { DocsLink } from "@/components/info-tip";
 import { SecretReveal } from "@/components/secret-reveal";
+import { useAsyncAction } from "@/hooks/use-async-action";
 import { useAgentPreviews } from "@/lib/agent-previews";
 import { onStarterCredit, STARTER_MODEL, starterCredit } from "@/components/billing-banner";
 import { api, ApiError, canonicalApiOrigin, type AgentSummary, type Billing, type RunRecord, type StoredMessage } from "@/lib/api";
@@ -74,15 +76,14 @@ interface Exchange {
 
 /** The latest prompt and its reply in an agent's history (the last reply, and the message that asked for it). */
 export function lastExchange(messages: StoredMessage[]): Exchange | undefined {
-  const said = messages.filter(message =>
-    (message.role === "user" || message.role === "assistant") && !!message.content?.text?.trim());
-  for (let at = said.length - 1; at > 0; at--) {
-    if (said[at].role !== "assistant") continue;
-    for (let before = at - 1; before >= 0; before--) {
-      const prompt = said[before];
-      if (prompt.role === "user") return { id: prompt.seq, prompt: prompt.content.text!, reply: said[at].content.text! };
-    }
-    return undefined;
+  let reply: string | undefined;
+  for (let at = messages.length - 1; at >= 0; at--) {
+    const message = messages[at];
+    if (message?.role !== "user" && message?.role !== "assistant") continue;
+    const text = message.content?.text;
+    if (!text?.trim()) continue;
+    if (reply === undefined && message.role === "assistant") reply = text;
+    else if (reply !== undefined && message.role === "user") return { id: message.seq, prompt: text, reply };
   }
   return undefined;
 }
@@ -234,11 +235,7 @@ export function Playground({ chat, billing, onContinue }: {
         <div className="flex flex-col gap-6 pb-2" aria-live="polite">
           {exchanges.map(exchange => (
             <Fragment key={exchange.id}>
-              <div className="flex justify-end">
-                <div className="bg-muted max-w-[85%] border px-3.5 py-2.5 text-sm/5">
-                  <div className="break-words whitespace-pre-wrap">{exchange.prompt}</div>
-                </div>
-              </div>
+              <ChatPrompt text={exchange.prompt} />
               {exchange.reply !== undefined ? (
                 <div className="flex min-w-0 flex-col gap-2">
                   <AgentMarkdown text={exchange.reply || "(No text in this reply.)"} />
@@ -300,12 +297,10 @@ export function Playground({ chat, billing, onContinue }: {
         }}
       >
         <div className="focus-within:border-ring focus-within:ring-1 focus-within:ring-ring bg-card border p-2 transition-shadow">
-          <textarea
-            aria-label="Message"
-            rows={2}
+          <ChatTextarea
             disabled={blocked}
             aria-describedby={blocked ? reason : undefined}
-            className="placeholder:text-placeholder max-h-48 min-h-14 w-full resize-none bg-transparent px-2 py-1 text-base/6 outline-none disabled:cursor-not-allowed md:text-sm/6"
+            className="disabled:cursor-not-allowed"
             placeholder={blocked ? "Add credit to send a message" : "Message the agent…"}
             value={draft}
             onChange={event => setDraft(event.target.value)}
@@ -319,16 +314,11 @@ export function Playground({ chat, billing, onContinue }: {
           />
           <div className="flex items-center gap-2">
             <div className="flex-1" />
-            <Button
-              type="submit"
-              size="sm"
+            <ChatSendButton
+              busy={busy}
               disabled={busy || blocked || !draft.trim()}
-              aria-describedby={blocked ? reason : undefined}
-              className={cn(busy && "cursor-progress")}
-            >
-              {busy ? <Loader2 className="animate-spin" data-icon="inline-start" /> : <ArrowUp data-icon="inline-start" />}
-              Send
-            </Button>
+              describedBy={blocked ? reason : undefined}
+            />
           </div>
         </div>
       </form>
@@ -363,21 +353,12 @@ export function CreateKey({ count, created, onCreated, onContinue }: {
   /** Moves on to step 3: after creating a key, or to use a key the account already has. */
   onContinue: () => void;
 }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
+  const { busy, error, run } = useAsyncAction();
 
-  async function create() {
-    setBusy(true);
-    setError(undefined);
-    try {
-      const res = await api<{ token: string }>("/v2/tokens", { method: "POST", body: { name: "Quickstart" } });
-      onCreated(res.token);
-    } catch (caught) {
-      setError((caught as Error).message);
-    } finally {
-      setBusy(false);
-    }
-  }
+  const create = () => run(async () => {
+    const res = await api<{ token: string }>("/v2/tokens", { method: "POST", body: { name: "Quickstart" } });
+    onCreated(res.token);
+  });
 
   if (created) {
     return (
@@ -506,8 +487,6 @@ function RunCommand({ file, command }: { file: string; command: string }) {
   );
 }
 
-/** Step 3's code in 12px: at 13px a real key pushes the curl's first line past the box on desktop. */
-const SNIPPET = "[&_pre]:text-xs/5";
 const MONO = "text-foreground font-mono text-xs";
 
 /** Under the TypeScript and Python code: the language's SDK, for later. The code above needs nothing installed. */
@@ -568,29 +547,19 @@ export function CallFromCode({ apiKey, hasKeys, done, agent, fromCode = true, bi
           </p>
         )}
       </div>
-      <Tabs defaultValue="curl" className="min-w-0 gap-3">
-        <TabsList aria-label="Language">
-          <TabsTrigger value="curl">curl</TabsTrigger>
-          <TabsTrigger value="typescript">TypeScript</TabsTrigger>
-          <TabsTrigger value="python">Python</TabsTrigger>
-        </TabsList>
-        <TabsContent value="curl" className="flex min-w-0 flex-col gap-3">
-          <CodeBlock code={code.curl} language="terminal" className={SNIPPET} />
-          <p className="text-muted-foreground text-[13px]/5">
-            Paste it into a terminal. It prints the reply with <code className="text-foreground font-mono text-xs">jq</code>.
-          </p>
-        </TabsContent>
-        <TabsContent value="typescript" className="flex min-w-0 flex-col gap-3">
-          <CodeBlock code={code.typescript} filename="agent.mts" language="typescript" className={SNIPPET} />
+      <AgentCodeTabs code={code} panelClassName="gap-3" notes={{
+        curl: <p className="text-muted-foreground text-[13px]/5">
+          Paste it into a terminal. It prints the reply with <code className="text-foreground font-mono text-xs">jq</code>.
+        </p>,
+        typescript: <>
           <RunCommand file="agent.mts" command={code.commands.typescript} />
           <SdkLine install="npm install @camelai/run@^2" />
-        </TabsContent>
-        <TabsContent value="python" className="flex min-w-0 flex-col gap-3">
-          <CodeBlock code={code.python} filename="agent.py" language="python" className={SNIPPET} />
+        </>,
+        python: <>
           <RunCommand file="agent.py" command={code.commands.python} />
           <SdkLine install="pip install camelai-run" />
-        </TabsContent>
-      </Tabs>
+        </>,
+      }} />
       <NotWaiting />
       {outOfCredit && <OutOfCredit blocked={blocked} />}
       <RunListener done={done} agent={agent} fromCode={fromCode} />

@@ -86,30 +86,23 @@ function messageGroup(events: ChannelEvent[]): Group | undefined {
       case "inbound/dropped":
         return;
       case "inbound/context_note":
+      case "inbound/rate_limited":
+      case "inbound/run_started":
         conversation = event.conversation ?? conversation;
-        outcome = "context";
+        if (kind === "inbound/context_note") outcome = "context";
+        else {
+          outcome = kind === "inbound/rate_limited" ? "over_limit" : httpOutcome(event.detail);
+          detail = event.detail;
+        }
         break;
       case "inbound/access_denied":
         if (answer === "pending") answer = "refused";
         outcome = "not_allowed";
         detail = event.detail;
         break;
-      case "inbound/rate_limited":
-        conversation = event.conversation ?? conversation;
-        outcome = "over_limit";
-        detail = event.detail;
-        break;
-      case "inbound/run_started":
-        outcome = httpOutcome(event.detail);
-        detail = event.detail;
-        conversation = event.conversation ?? conversation;
-        break;
       case "inbound/failed":
-        outcome = "run_failed";
-        detail = event.detail;
-        break;
       case "inbound/rejected":
-        outcome = "refused";
+        outcome = kind === "inbound/failed" ? "run_failed" : "refused";
         detail = event.detail;
         break;
       case "turn/run_started":
@@ -120,23 +113,18 @@ function messageGroup(events: ChannelEvent[]): Group | undefined {
         detail = null;
         break;
       case "turn/failed":
-        turnEnds.push(event);
-        outcome = "run_failed";
-        detail = event.eventId ? event.detail : splitDetail(event.detail)[1];
-        break;
       case "turn/completed":
-        turnEnds.push(event);
-        // The worker also logs completed immediately after empty_reply.
-        if (outcome !== "no_reply") outcome = "replying";
-        break;
       case "turn/cancelled":
       case "turn/empty_reply":
-        turnEnds.push(event);
-        outcome = "no_reply";
-        break;
       case "turn/input_required":
         turnEnds.push(event);
-        outcome = "needs_input";
+        if (kind === "turn/failed") {
+          outcome = "run_failed";
+          detail = event.eventId ? event.detail : splitDetail(event.detail)[1];
+        } else if (kind === "turn/completed") {
+          // A completed event immediately after empty_reply leaves that outcome in place.
+          if (outcome !== "no_reply") outcome = "replying";
+        } else outcome = kind === "turn/input_required" ? "needs_input" : "no_reply";
         break;
       case "pairing/paired": pairing = "paired"; break;
       case "pairing/no_match": pairing = "wrong_code"; break;
@@ -364,18 +352,19 @@ async function sha256Hex(value: string): Promise<string> {
   return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
-// Keep these two keys in sync with v2/worker/src/channels/agents.ts.
+// Keep these keys in sync with v2/worker/src/channels/agents.ts.
+const readableKeyPart = (id: string) => id.replace(/[^a-zA-Z0-9_-]/g, "_");
+export const channelAgentPrefix = (id: string) => `ch_${readableKeyPart(id)}_`;
+
 function legacyAgentKey(channelId: string, threadId: string): string {
-  const safeThread = threadId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64) || "default";
-  const safeChan = channelId.replace(/[^a-zA-Z0-9_-]/g, "_");
-  return `ch_${safeChan}_${safeThread}`;
+  const safeThread = readableKeyPart(threadId).slice(0, 64) || "default";
+  return channelAgentPrefix(channelId) + safeThread;
 }
 
 async function adapterAgentKey(channelId: string, conversationKey: string): Promise<string> {
-  const safeChan = channelId.replace(/[^a-zA-Z0-9_-]/g, "_");
-  const readable = conversationKey.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 40);
+  const readable = readableKeyPart(conversationKey).slice(0, 40);
   const digest = (await sha256Hex(conversationKey)).slice(0, 10);
-  return `ch_${safeChan}_${readable}_${digest}`;
+  return `${channelAgentPrefix(channelId)}${readable}_${digest}`;
 }
 
 /** Derive the agent key when the log identifies the conversation for this scope. */
@@ -392,10 +381,7 @@ export async function rowAgentKey(channel: Channel, row: ActivityRow): Promise<s
     case "user": return privateTelegram ? adapterAgentKey(id, `u:${conversation}`) : undefined;
     case "thread": {
       const telegramGroup = adapter === "telegram" && /^-[1-9]\d*$/.test(conversation) && !conversation.startsWith("-100");
-      if (privateTelegram || telegramGroup || adapter === "email") {
-        return adapterAgentKey(id, `t:${conversation}:-`);
-      }
-      return;
+      return privateTelegram || telegramGroup || adapter === "email" ? adapterAgentKey(id, `t:${conversation}:-`) : undefined;
     }
     case "key": return;
   }

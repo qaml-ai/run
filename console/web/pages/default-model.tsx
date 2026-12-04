@@ -12,6 +12,7 @@ import { RefLink } from "@/components/ui/table";
 import { InfoTip } from "@/components/info-tip";
 import { ModelCombobox } from "@/components/model-combobox";
 import { SettingsSection } from "@/components/settings-section";
+import { useAsyncAction } from "@/hooks/use-async-action";
 import { api, ApiError, useApi, type AccountSettings, type AgentPage, type AgentSummary, type Me } from "@/lib/api";
 import { FOLLOW_DEFAULT, followsDefault } from "@/lib/default-model";
 import { Link } from "@/lib/router";
@@ -70,9 +71,8 @@ export function DefaultModelSection({ onAddKey }: { onAddKey: (provider: string)
   const settingsRes = useApi<AccountSettings>("/v2/settings");
   const me = useApi<Me>("/v2/me").data;
   const [draft, setDraft] = useState<string>();
-  const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
-  const [error, setError] = useState<string>();
+  const { busy: saving, error, setError, run } = useAsyncAction();
   const [confirming, setConfirming] = useState(false);
   const [result, setResult] = useState<SwitchResult>();
 
@@ -95,20 +95,12 @@ export function DefaultModelSection({ onAddKey }: { onAddKey: (provider: string)
   const cannotRun = !!settings && !dirty && settings.defaultModelAvailable === false;
   const target = value || fallback;
 
-  async function save() {
-    setSaving(true);
-    setError(undefined);
-    try {
-      await api<AccountSettings>("/v2/settings", { method: "PATCH", body: { defaultModel: value || null } });
-      await settingsRes.reload();
-      setDraft(undefined);
-      setSaved(true);
-    } catch (caught) {
-      setError((caught as Error).message);
-    } finally {
-      setSaving(false);
-    }
-  }
+  const save = () => run(async () => {
+    await api<AccountSettings>("/v2/settings", { method: "PATCH", body: { defaultModel: value || null } });
+    await settingsRes.reload();
+    setDraft(undefined);
+    setSaved(true);
+  });
 
   return (
     <SettingsSection

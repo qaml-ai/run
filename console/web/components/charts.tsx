@@ -1,7 +1,7 @@
 import { useEffect, useId, useState } from "react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { formatDay, formatUsd, formatUsdPrecise } from "@/lib/format";
-import type { UsageLine } from "@/lib/usage";
+import type { UsageLine, UsageSummary } from "@/lib/usage";
 import { cn } from "@/lib/utils";
 
 /** One day's bar: its spend, and what made it up (biggest first) for the tooltip. */
@@ -162,6 +162,15 @@ export function DailyBars({ bars, today, label = "Daily spend", className }: {
   );
 }
 
+export function DailySpend({ summary, className }: { summary: UsageSummary; className?: string }) {
+  const bars = summary.daily.map(day => ({
+    day: day.day,
+    value: day.cost,
+    parts: day.lines.map(line => ({ key: line.key, label: line.label, value: line.cost, mono: line.kind === "model" })),
+  }));
+  return <DailyBars className={className} today={summary.today} bars={bars} />;
+}
+
 function BarTip({ bar, today }: { bar: DayBar; today: boolean }) {
   const parts = (bar.parts ?? []).filter(part => part.value > 0);
   const shown = parts.slice(0, TOOLTIP_PARTS);
@@ -229,18 +238,11 @@ export const RUNNING_NOTE = "agents at work";
  * cut it off.
  */
 export function LineLabel({ line, className }: { line: Pick<UsageLine, "label" | "kind">; className?: string }) {
-  if (line.kind === "sandbox") {
-    return (
-      <span className={cn("min-w-0 truncate", className)}>
-        {line.label}
-        <span className="text-muted-foreground"> · {RUNNING_NOTE}</span>
-      </span>
-    );
-  }
   const short = line.kind === "model" ? shortModel(line.label) : line.label;
   return (
     <span className={cn("min-w-0 truncate", line.kind === "model" && "font-mono", className)}>
       {short === line.label ? line.label : <><span className="sm:hidden">{short}</span><span className="hidden sm:inline">{line.label}</span></>}
+      {line.kind === "sandbox" && <span className="text-muted-foreground"> · {RUNNING_NOTE}</span>}
     </span>
   );
 }

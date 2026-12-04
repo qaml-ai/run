@@ -1,4 +1,4 @@
-import { lazy, StrictMode, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { lazy, StrictMode, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, type ComponentType } from "react";
 import { createRoot } from "react-dom/client";
 import { RegistryProvider } from "@effect/atom-react";
 import { Loader2, LogOut } from "lucide-react";
@@ -58,13 +58,14 @@ function Spinner() {
 export function App() {
   const me = useApi<Me>("/v2/me");
   const path = usePath();
+  const signIn = <SignIn onSignedIn={() => void me.reload()} />;
   // An explicit sign-in must remain reachable even when a console session exists.
   // In particular, OAuth may need a new provider identity while preserving `next`.
-  if (path === "sign-in") return <SignIn onSignedIn={() => void me.reload()} />;
+  if (path === "sign-in") return signIn;
   if (me.loading && !me.data) return <Spinner />;
   // A suspended account still signs in, so its owner sees why nothing else works.
   if (!me.data && me.error?.code === "tenant_suspended") return <Suspended message={me.error.message} />;
-  if (!me.data) return <SignIn onSignedIn={() => void me.reload()} />;
+  if (!me.data) return signIn;
   // The component gallery: a design reference for the team, loaded only when opened.
   if (path === "__gallery") {
     return (
@@ -104,6 +105,16 @@ function Suspended({ message }: { message: string }) {
  */
 const pageWidth = (route: Route, starting: boolean) =>
   starting ? "max-w-3xl" : route.area === "settings" ? "max-w-4xl" : undefined;
+
+const simplePages: Partial<Record<Route["page"], ComponentType>> = {
+  agents: AgentsPage,
+  usage: UsagePage,
+  definitions: DefinitionsPage,
+  repos: ReposPage,
+  channels: ChannelsPage,
+  webhooks: WebhooksPage,
+  models: ModelsPage,
+};
 
 function Console({ me }: { me: Me }) {
   setSetupAccount(me.tenantId);
@@ -164,32 +175,21 @@ function Console({ me }: { me: Me }) {
 
   if (redirect || (atHome && !home)) return <Spinner />;
 
+  const Page = simplePages[route.page];
   const page = starting ? (
     <GetStartedPage billing={billing.data} onboarding={onboarding} reloadBilling={billing.reload} />
+  ) : Page ? (
+    <Page />
   ) : route.page === "overview" ? (
     <OverviewPage billing={billing.data} />
-  ) : route.page === "agents" ? (
-    <AgentsPage />
   ) : route.page === "agent" ? (
     <AgentPage id={route.id!} />
-  ) : route.page === "usage" ? (
-    <UsagePage />
-  ) : route.page === "definitions" ? (
-    <DefinitionsPage />
-  ) : route.page === "repos" ? (
-    <ReposPage />
   ) : route.page === "repo" ? (
     <RepoPage id={route.id!} />
-  ) : route.page === "channels" ? (
-    <ChannelsPage />
-  ) : route.page === "webhooks" ? (
-    <WebhooksPage />
   ) : route.page === "account" ? (
     <AccountPage me={me} />
   ) : route.page === "api-keys" ? (
     <TokensPage tenant={me.tenantId} />
-  ) : route.page === "models" ? (
-    <ModelsPage />
   ) : route.page === "billing" ? (
     <BillingPage billing={billing} me={me} />
   ) : (

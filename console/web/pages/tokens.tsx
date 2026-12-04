@@ -1,20 +1,17 @@
 import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { useAsyncAction } from "@/hooks/use-async-action";
-import { Check, Loader2, Plus, RotateCw, Trash2 } from "lucide-react";
-import {
-  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
-  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
+import { Check, Plus, RotateCw, Trash2 } from "lucide-react";
+import { AlertDialog, AlertDialogConfirmation } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogFormActions, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { PixelButton } from "@/components/ui/pixel-button";
 import { RadioGroup, RadioGroupCard } from "@/components/ui/radio-group";
 import { Skeleton } from "@/components/ui/skeleton";
-import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableName, TableRow } from "@/components/ui/table";
+import { EmptyCell, Table, TableBody, TableCell, TableFrame, TableHead, TableHeaderWithActions, TableName, TableRow } from "@/components/ui/table";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { FirstRunPanel } from "@/components/brand";
 import { ErrorAlert, PageHeader } from "@/components/common";
@@ -85,20 +82,17 @@ function RevokeDialog({ token, open, onOpenChange, onConfirm }: {
   const hint = token && <code className="text-foreground font-mono text-xs whitespace-nowrap">{keyHint(token.prefix)}</code>;
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>Revoke “{token?.name}”?</AlertDialogTitle>
-          <AlertDialogDescription>
-            {token?.lastUsedAt
-              ? <>This key, {hint}, was last used <RelativeTime value={token.lastUsedAt} className="text-foreground" />. Anything still using it stops working right away. This can't be undone.</>
-              : <>This key, {hint}, has never been used. This can't be undone.</>}
-          </AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel>Cancel</AlertDialogCancel>
-          <AlertDialogAction variant="destructive" onClick={onConfirm}>Revoke key</AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
+      <AlertDialogConfirmation
+        title={<>Revoke “{token?.name}”?</>}
+        description={<>
+          {token?.lastUsedAt
+            ? <>This key, {hint}, was last used <RelativeTime value={token.lastUsedAt} className="text-foreground" />. Anything still using it stops working right away. This can't be undone.</>
+            : <>This key, {hint}, has never been used. This can't be undone.</>}
+        </>}
+        confirm="Revoke key"
+        variant="destructive"
+        onConfirm={onConfirm}
+      />
     </AlertDialog>
   );
 }
@@ -276,12 +270,7 @@ function CreateKeyDialog({ rotating, onClose, onCreated, onRevoke }: {
                 </CollapsibleContent>
               </Collapsible>
             </div>
-            <DialogFooter>
-              <Button type="button" variant="outline" disabled={busy} onClick={onClose}>Cancel</Button>
-              <Button type="submit" disabled={busy}>
-                {busy && <Loader2 className="animate-spin" />}Create key
-              </Button>
-            </DialogFooter>
+            <DialogFormActions busy={busy} onCancel={onClose} cancelDisabled={busy} inlineIcon={false}>Create key</DialogFormActions>
           </form>
         )}
       </DialogContent>
@@ -385,7 +374,7 @@ export function TokensPage(_props: { tenant?: string }) {
   const [creating, setCreating] = useState<Creating>();
   const [revoking, setRevoking] = useState<ApiToken>();
   const [confirming, setConfirming] = useState(false);
-  const [error, setError] = useState<string>();
+  const { error, run } = useAsyncAction();
 
   // The key this console signs in with isn't one of yours to manage: it stays out of the list and the count.
   const raw = tokensRes.data?.tokens;
@@ -397,14 +386,9 @@ export function TokensPage(_props: { tenant?: string }) {
     await tokensRes.reload();
   }
 
-  async function revoke(token: ApiToken) {
-    setError(undefined);
-    try {
-      await revokeKey(token);
-    } catch (caught) {
-      setError((caught as Error).message);
-    }
-  }
+  const revoke = (token: ApiToken) => run(async () => {
+    await revokeKey(token);
+  });
 
   return (
     <>
@@ -441,16 +425,13 @@ export function TokensPage(_props: { tenant?: string }) {
           >
             <TableFrame>
               <Table>
-                <TableHeader className="hidden sm:table-header-group">
-                  <TableRow className="hover:bg-transparent">
-                    <TableHead>Name</TableHead>
-                    <TableHead>Key</TableHead>
-                    <TableHead className="w-[34%]">Access</TableHead>
-                    <TableHead numeric>Last used</TableHead>
-                    <TableHead numeric className="hidden md:table-cell">Created</TableHead>
-                    <TableHead className="w-12"><span className="sr-only">Actions</span></TableHead>
-                  </TableRow>
-                </TableHeader>
+                <TableHeaderWithActions className="hidden sm:table-header-group">
+                  <TableHead>Name</TableHead>
+                  <TableHead>Key</TableHead>
+                  <TableHead className="w-[34%]">Access</TableHead>
+                  <TableHead numeric>Last used</TableHead>
+                  <TableHead numeric className="hidden md:table-cell">Created</TableHead>
+                </TableHeaderWithActions>
                 <TableBody>
                   {tokens.map(token => (
                     <TableRow key={token.id} className="max-sm:h-auto">

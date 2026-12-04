@@ -1,7 +1,6 @@
-import { Option, Schema } from "effect";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { ChartColumn, ChevronLeft, ChevronRight, Download, Plus } from "lucide-react";
-import { DailyBars, LineLabel } from "@/components/charts";
+import { DailySpend, LineLabel } from "@/components/charts";
 import { EmptyState, ErrorAlert, PageHeader, Stats } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -29,9 +28,12 @@ export const RANGES = [
   { days: 90, label: "90 days" },
 ];
 /** By agent comes first: which agent spends is the question people ask most. */
-const TABS = { agent: "By agent", model: "By model", day: "By day" } as const;
-type Tab = keyof typeof TABS;
-const decodeTab = Schema.decodeUnknownOption(Schema.Literals(Object.keys(TABS) as Tab[]));
+const TABS = [
+  { key: "agent", label: "By agent" },
+  { key: "model", label: "By model" },
+  { key: "day", label: "By day" },
+] as const;
+type Tab = (typeof TABS)[number]["key"];
 /** Days per page in By day. */
 export const DAY_PAGE = 30;
 /** By agent shows the top few; "Show all" opens the rest of what one read returns, and anything past it is one summed row. */
@@ -54,7 +56,7 @@ function useUsageQuery() {
   };
   return {
     days,
-    tab: Option.getOrElse(decodeTab(search.get("tab")), () => "agent" as const),
+    tab: TABS.find(({ key }) => key === search.get("tab"))?.key ?? "agent",
     setDays: (value: number) => set("days", value === 30 ? undefined : String(value)),
     setTab: (value: Tab) => set("tab", value === "agent" ? undefined : value),
   };
@@ -199,23 +201,15 @@ export function UsagePage() {
                 <CardDescription>Days are UTC.</CardDescription>
               </CardHeader>
               <CardContent>
-                <DailyBars
-                  className="h-56"
-                  today={summary.today}
-                  bars={summary.daily.map(day => ({
-                    day: day.day,
-                    value: day.cost,
-                    parts: day.lines.map(line => ({ key: line.key, label: line.label, value: line.cost, mono: line.kind === "model" })),
-                  }))}
-                />
+                <DailySpend summary={summary} className="h-56" />
               </CardContent>
             </Card>
           )}
 
           <Tabs value={tab} onValueChange={value => setTab(value as Tab)} className="gap-4">
             <TabsList variant="line" className="h-9 w-full justify-start gap-4 border-b px-0 pb-0">
-              {(Object.keys(TABS) as Tab[]).map(key => (
-                <TabsTrigger key={key} value={key} className="flex-none px-0 text-sm after:bottom-[-1px]">{TABS[key]}</TabsTrigger>
+              {TABS.map(({ key, label }) => (
+                <TabsTrigger key={key} value={key} className="flex-none px-0 text-sm after:bottom-[-1px]">{label}</TabsTrigger>
               ))}
             </TabsList>
             <TabsContent value="agent"><ByAgent reads={agentReads} today={summary.today} /></TabsContent>
@@ -266,12 +260,6 @@ function perCall(line: UsageLine): string | undefined {
   return each > 0 && each < 0.0001 ? "<$0.0001" : `$${each.toFixed(4)}`;
 }
 
-/** "↑ 42%" against the range before, or a muted dash when there's nothing to compare. */
-function Change({ line, summary }: { line: UsageLine; summary: UsageSummary }) {
-  const change = shortChange(line.cost, summary.priorByLine[line.key]);
-  return change === "–" ? <EmptyCell /> : <>{change}</>;
-}
-
 /** The phone's second line, the hidden columns that matter most: "1,060 calls · $0.0146 each". Tokens stay on wide screens. */
 function lineSummary(line: UsageLine) {
   if (line.kind === "image") return line.responses ? `${count.format(line.responses)} images` : "";
@@ -283,6 +271,10 @@ function lineSummary(line: UsageLine) {
 /** Running time closes a list of models, set apart by a darker rule: it's what agents cost while working, not a model. */
 const RUNNING_RULE = "border-t border-strong";
 
+function BreakdownHead({ children }: { children: ReactNode }) {
+  return <TableHeader className="hidden sm:table-header-group"><TableRow className="hover:bg-transparent">{children}</TableRow></TableHeader>;
+}
+
 function ByModel({ summary }: { summary: UsageSummary }) {
   // Today isn't over, so a one-day range has no fair "before" to compare with.
   const compare = summary.range > 1;
@@ -291,17 +283,15 @@ function ByModel({ summary }: { summary: UsageSummary }) {
   return (
     <TableFrame>
       <Table>
-        <TableHeader className="hidden sm:table-header-group">
-          <TableRow className="hover:bg-transparent">
-            <TableHead>Model</TableHead>
-            <TableHead numeric>Model calls</TableHead>
-            <TableHead numeric className="hidden md:table-cell">Input</TableHead>
-            <TableHead numeric className="hidden md:table-cell">Output</TableHead>
-            <TableHead numeric className="hidden lg:table-cell">Per call</TableHead>
-            {compare && <TableHead numeric>Change</TableHead>}
-            <TableHead numeric>Spend</TableHead>
-          </TableRow>
-        </TableHeader>
+        <BreakdownHead>
+          <TableHead>Model</TableHead>
+          <TableHead numeric>Model calls</TableHead>
+          <TableHead numeric className="hidden md:table-cell">Input</TableHead>
+          <TableHead numeric className="hidden md:table-cell">Output</TableHead>
+          <TableHead numeric className="hidden lg:table-cell">Per call</TableHead>
+          {compare && <TableHead numeric>Change</TableHead>}
+          <TableHead numeric>Spend</TableHead>
+        </BreakdownHead>
         <TableBody>
           {models.map(line => <LineRow key={line.key} line={line} summary={summary} compare={compare} />)}
         </TableBody>
@@ -317,6 +307,7 @@ function ByModel({ summary }: { summary: UsageSummary }) {
 
 function LineRow({ line, summary, compare }: { line: UsageLine; summary: UsageSummary; compare: boolean }) {
   const second = lineSummary(line);
+  const change = compare ? shortChange(line.cost, summary.priorByLine[line.key]) : undefined;
   return (
     // On phones a second line (calls, or the change under the spend) makes the row 52px.
     <TableRow className={cn("hover:bg-transparent", (second || compare) && "max-sm:h-13")}>
@@ -325,14 +316,9 @@ function LineRow({ line, summary, compare }: { line: UsageLine; summary: UsageSu
         {second && <TableMeta className="sm:hidden">{second}</TableMeta>}
       </TableCell>
       <TableCell numeric className="hidden font-mono sm:table-cell">{calls(line)}</TableCell>
-      <TableCell numeric className="hidden font-mono md:table-cell">{lineTokens(line, line.input)}</TableCell>
-      <TableCell numeric className="hidden font-mono md:table-cell">{lineTokens(line, line.output)}</TableCell>
+      {TOKEN_FIELDS.map(field => <TableCell key={field} numeric className="hidden font-mono md:table-cell">{lineTokens(line, line[field])}</TableCell>)}
       <TableCell numeric className="text-muted-foreground hidden font-mono lg:table-cell">{perCall(line) ?? <EmptyCell />}</TableCell>
-      {compare && <TableCell numeric className="text-muted-foreground hidden sm:table-cell"><Change line={line} summary={summary} /></TableCell>}
-      <TableCell numeric className="w-0 align-top sm:w-auto sm:align-middle">
-        <span className="font-mono">{formatUsd(line.cost)}</span>
-        {compare && <span className="text-muted-foreground block text-xs sm:hidden"><Change line={line} summary={summary} /></span>}
-      </TableCell>
+      <SpendCells cost={line.cost} change={change} />
     </TableRow>
   );
 }
@@ -342,6 +328,7 @@ function LineRow({ line, summary, compare }: { line: UsageLine; summary: UsageSu
  * column (max-w-0) takes what the fixed figure columns leave, and columns hidden on phones simply drop out.
  */
 const W = { calls: "w-32", tokens: "w-28", spend: "w-28" };
+const TOKEN_FIELDS = ["input", "output"] as const;
 
 function ByDay({ summary }: { summary: UsageSummary }) {
   const days = useMemo(() => summary.daily.filter(day => day.lines.length > 0).reverse(), [summary]);
@@ -351,15 +338,13 @@ function ByDay({ summary }: { summary: UsageSummary }) {
   return (
     <TableFrame>
       <Table>
-        <TableHeader className="hidden sm:table-header-group">
-          <TableRow className="hover:bg-transparent">
-            <TableHead>Day</TableHead>
-            <TableHead numeric className={cn(W.calls, "hidden sm:table-cell")}>Model calls</TableHead>
-            <TableHead numeric className={cn(W.tokens, "hidden md:table-cell")}>Input</TableHead>
-            <TableHead numeric className={cn(W.tokens, "hidden md:table-cell")}>Output</TableHead>
-            <TableHead numeric className={W.spend}>Spend</TableHead>
-          </TableRow>
-        </TableHeader>
+        <BreakdownHead>
+          <TableHead>Day</TableHead>
+          <TableHead numeric className={cn(W.calls, "hidden sm:table-cell")}>Model calls</TableHead>
+          <TableHead numeric className={cn(W.tokens, "hidden md:table-cell")}>Input</TableHead>
+          <TableHead numeric className={cn(W.tokens, "hidden md:table-cell")}>Output</TableHead>
+          <TableHead numeric className={W.spend}>Spend</TableHead>
+        </BreakdownHead>
         {days.slice(shown * DAY_PAGE, (shown + 1) * DAY_PAGE).map(day => (
           <DayGroup key={day.day} day={day} today={day.day === summary.today} />
         ))}
@@ -397,7 +382,7 @@ function modelsText(agent: AgentUsage) {
 
 /** Spend on the days before the split began, from the daily rows, never more than the API counts as having no agent. */
 function beforeSplit(days: UsageDay[], since: string, unattributed: UsageTotals): UsageTotals {
-  const sum = { cost: 0, responses: 0, input: 0, output: 0, vmMs: 0, agentMs: 0 };
+  const sum = { cost: 0, responses: 0, input: 0, output: 0 };
   for (const row of days) {
     if (row.day >= since) continue;
     sum.cost += row.cost;
@@ -466,26 +451,23 @@ function ByAgent({ reads, today }: { reads?: AgentReads; today: string }) {
   const prior = agentPriorSpend(data, reads.doubled, days, today);
   // The split began on or after the first of the days before: they can't be compared, and the note says why.
   const tooRecent = days > 1 && !!attributedSince && attributedSince >= rangeStart(today, 2 * days);
-  // A Change column only when there's something to compare: today isn't over (a one-day range has none, as in By
-  // model), and a column of dashes says nothing the note doesn't.
-  const compare = days > 1 && !!prior;
+  // A one-day range or a split too recent to compare has no Change column.
+  const compare = !!prior;
   const columns = compare ? 6 : 5;
-  const figures = { total, compare, comparable: !!prior };
+  const figures = { total, compare };
 
   return (
     <>
       <TableFrame>
         <Table>
-          <TableHeader className="hidden sm:table-header-group">
-            <TableRow className="hover:bg-transparent">
-              <TableHead>Agent</TableHead>
-              <TableHead numeric className="w-30">Model calls</TableHead>
-              <TableHead numeric className="hidden w-24 md:table-cell">Tokens</TableHead>
-              <TableHead numeric className="w-20">Share</TableHead>
-              {compare && <TableHead numeric className="w-24">Change</TableHead>}
-              <TableHead numeric className="w-28">Spend</TableHead>
-            </TableRow>
-          </TableHeader>
+          <BreakdownHead>
+            <TableHead>Agent</TableHead>
+            <TableHead numeric className="w-30">Model calls</TableHead>
+            <TableHead numeric className="hidden w-24 md:table-cell">Tokens</TableHead>
+            <TableHead numeric className="w-20">Share</TableHead>
+            {compare && <TableHead numeric className="w-24">Change</TableHead>}
+            <TableHead numeric className="w-28">Spend</TableHead>
+          </BreakdownHead>
           <TableBody>
             {agents.length === 0 && (
               <TableRow className="hover:bg-transparent">
@@ -541,12 +523,6 @@ function ByAgent({ reads, today }: { reads?: AgentReads; today: string }) {
   );
 }
 
-/** "↑ 42%" against the days before, "New", or a muted dash where there's no fair figure to compare with. */
-function SpendChange({ cost, prior }: { cost: number; prior: number | undefined }) {
-  const change = prior === undefined ? "–" : shortChange(cost, prior);
-  return change === "–" ? <EmptyCell /> : <>{change}</>;
-}
-
 /** The phone's second line, for the columns it hides: "242 calls · 38% of spend". */
 function phoneLine(totals: UsageTotals, total: number) {
   const calls = `${count.format(totals.responses)} ${totals.responses === 1 ? "call" : "calls"}`;
@@ -556,13 +532,7 @@ function phoneLine(totals: UsageTotals, total: number) {
 
 interface FigureProps {
   total: number;
-  /** Whether the table has a Change column. */
   compare: boolean;
-  /**
-   * Whether any row can be compared. When none can, phones leave the line under the spend out rather than repeat a
-   * dash on every row; the note under the table says why.
-   */
-  comparable: boolean;
   /** Spend in the days before; undefined where it can't be known fairly. */
   prior?: number;
 }
@@ -603,17 +573,27 @@ function TotalsRow({ label, totals, ...figures }: FigureProps & { label: string;
 }
 
 /** A row's figures. Phones keep the spend, and under it the change, as By model does. */
-function Figures({ totals, total, compare, comparable, prior }: FigureProps & { totals: UsageTotals }) {
+function Figures({ totals, total, compare, prior }: FigureProps & { totals: UsageTotals }) {
   const portion = share(totals.cost, total);
+  const change = compare ? (prior === undefined ? "–" : shortChange(totals.cost, prior)) : undefined;
   return (
     <>
       <TableCell numeric className="hidden font-mono sm:table-cell">{totals.responses ? count.format(totals.responses) : <EmptyCell />}</TableCell>
       <TableCell numeric className="hidden font-mono md:table-cell">{tokens(totals.input + totals.output)}</TableCell>
       <TableCell numeric className="text-muted-foreground hidden font-mono sm:table-cell">{portion === "–" ? <EmptyCell /> : portion}</TableCell>
-      {compare && <TableCell numeric className="text-muted-foreground hidden sm:table-cell"><SpendChange cost={totals.cost} prior={prior} /></TableCell>}
+      <SpendCells cost={totals.cost} change={change} />
+    </>
+  );
+}
+
+function SpendCells({ cost, change }: { cost: number; change?: string }) {
+  const delta = change === "–" ? <EmptyCell /> : change;
+  return (
+    <>
+      {delta && <TableCell numeric className="text-muted-foreground hidden sm:table-cell">{delta}</TableCell>}
       <TableCell numeric className="w-0 align-top sm:w-auto sm:align-middle">
-        <span className="font-mono">{formatUsd(totals.cost)}</span>
-        {comparable && <span className="text-muted-foreground block text-xs sm:hidden"><SpendChange cost={totals.cost} prior={prior} /></span>}
+        <span className="font-mono">{formatUsd(cost)}</span>
+        {delta && <span className="text-muted-foreground block text-xs sm:hidden">{delta}</span>}
       </TableCell>
     </>
   );
@@ -652,8 +632,7 @@ function DayGroup({ day, today }: { day: UsageDayTotals; today: boolean }) {
           </TableMeta>
         </TableCell>
         <TableCell numeric className={cn(W.calls, "hidden font-mono sm:table-cell")}>{count.format(day.calls)}</TableCell>
-        <TableCell numeric className={cn(W.tokens, "hidden font-mono md:table-cell")}>{tokens(day.input)}</TableCell>
-        <TableCell numeric className={cn(W.tokens, "hidden font-mono md:table-cell")}>{tokens(day.output)}</TableCell>
+        {TOKEN_FIELDS.map(field => <TableCell key={field} numeric className={cn(W.tokens, "hidden font-mono md:table-cell")}>{tokens(day[field])}</TableCell>)}
         <TableCell numeric className={cn(W.spend, "align-top font-mono sm:align-middle")}>{formatUsd(day.cost)}</TableCell>
       </TableRow>
       <tr>
@@ -677,8 +656,9 @@ function DayGroup({ day, today }: { day: UsageDayTotals; today: boolean }) {
                         {second && <TableMeta className="sm:hidden">{second}</TableMeta>}
                       </td>
                       <td className={cn(W.calls, "text-muted-foreground hidden px-3 py-1.5 text-right font-mono tabular-nums sm:table-cell")}>{calls(line)}</td>
-                      <td className={cn(W.tokens, "text-muted-foreground hidden px-3 py-1.5 text-right font-mono tabular-nums md:table-cell")}>{lineTokens(line, line.input)}</td>
-                      <td className={cn(W.tokens, "text-muted-foreground hidden px-3 py-1.5 text-right font-mono tabular-nums md:table-cell")}>{lineTokens(line, line.output)}</td>
+                      {TOKEN_FIELDS.map(field => (
+                        <td key={field} className={cn(W.tokens, "text-muted-foreground hidden px-3 py-1.5 text-right font-mono tabular-nums md:table-cell")}>{lineTokens(line, line[field])}</td>
+                      ))}
                       <td className={cn(W.spend, "text-muted-foreground px-3 py-1.5 text-right align-top font-mono tabular-nums sm:align-middle")}>{formatUsd(line.cost)}</td>
                     </tr>
                   );

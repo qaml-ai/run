@@ -4,6 +4,7 @@ import * as React from "react"
 
 import { Link } from "@/lib/router"
 import { cn } from "@/lib/utils"
+import { styledSlot } from "./styled-slot"
 
 /**
  * The console's one table standard (console/DESIGN.md), for every collection:
@@ -26,9 +27,7 @@ import { cn } from "@/lib/utils"
  * The frame every collection sits in: the same 1px border and card ground as a `Card`, with the table flush to its
  * edges. Never put a table inside a Card.
  */
-function TableFrame({ className, ...props }: React.ComponentProps<"div">) {
-  return <div data-slot="table-frame" className={cn("bg-card min-w-0 border", className)} {...props} />
-}
+const TableFrame = styledSlot("div", "table-frame", "bg-card min-w-0 border")
 
 function Table({ className, ...props }: React.ComponentProps<"table">) {
   return (
@@ -42,35 +41,22 @@ function Table({ className, ...props }: React.ComponentProps<"table">) {
   )
 }
 
-function TableHeader({ className, ...props }: React.ComponentProps<"thead">) {
+const TableHeader = styledSlot("thead", "table-header", "[&_tr]:h-10 [&_tr]:border-b")
+
+function TableHeaderWithActions({ children, className = "max-sm:hidden" }: { children: React.ReactNode; className?: string }) {
   return (
-    <thead
-      data-slot="table-header"
-      className={cn("[&_tr]:h-10 [&_tr]:border-b", className)}
-      {...props}
-    />
+    <TableHeader className={className}>
+      <TableRow className="hover:bg-transparent">
+        {children}
+        <TableHead className="w-12"><span className="sr-only">Actions</span></TableHead>
+      </TableRow>
+    </TableHeader>
   )
 }
 
-function TableBody({ className, ...props }: React.ComponentProps<"tbody">) {
-  return (
-    <tbody
-      data-slot="table-body"
-      className={cn("[&_tr:last-child]:border-0", className)}
-      {...props}
-    />
-  )
-}
+const TableBody = styledSlot("tbody", "table-body", "[&_tr:last-child]:border-0")
 
-function TableFooter({ className, ...props }: React.ComponentProps<"tfoot">) {
-  return (
-    <tfoot
-      data-slot="table-footer"
-      className={cn("bg-muted/50 border-t font-medium [&>tr]:last:border-b-0", className)}
-      {...props}
-    />
-  )
-}
+const TableFooter = styledSlot("tfoot", "table-footer", "bg-muted/50 border-t font-medium [&>tr]:last:border-b-0")
 
 /** 44px at least; `lines={2}` for a row whose name has a second line (52px). */
 function TableRow({ className, lines = 1, ...props }: React.ComponentProps<"tr"> & { lines?: 1 | 2 }) {
@@ -119,18 +105,7 @@ function TableCell({ className, numeric, ...props }: React.ComponentProps<"td"> 
   )
 }
 
-function TableCaption({
-  className,
-  ...props
-}: React.ComponentProps<"caption">) {
-  return (
-    <caption
-      data-slot="table-caption"
-      className={cn("text-muted-foreground mt-4 text-[13px]", className)}
-      {...props}
-    />
-  )
-}
+const TableCaption = styledSlot("caption", "table-caption", "text-muted-foreground mt-4 text-[13px]")
 
 /**
  * The row's own name, first column: Figtree 14/500, truncated. With `to` it is the row's link (the whole row usually
@@ -153,9 +128,7 @@ function TableName({ to, className, children, ...props }: React.ComponentProps<"
 }
 
 /** The muted second line under a row's name (13/18), truncated. */
-function TableMeta({ className, ...props }: React.ComponentProps<"span">) {
-  return <span data-slot="table-meta" className={cn("text-muted-foreground block min-w-0 truncate text-[13px]/[18px]", className)} {...props} />
-}
+const TableMeta = styledSlot("span", "table-meta", "text-muted-foreground block min-w-0 truncate text-[13px]/[18px]")
 
 /** An empty cell: a muted en dash, read as "None". */
 function EmptyCell({ label = "None", className }: { label?: string; className?: string }) {
@@ -195,6 +168,7 @@ export {
   TableFrame,
   Table,
   TableHeader,
+  TableHeaderWithActions,
   TableBody,
   TableFooter,
   TableHead,

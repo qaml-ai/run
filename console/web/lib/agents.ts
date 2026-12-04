@@ -1,5 +1,6 @@
 import * as Schema from "effect/Schema";
 import type { Channel } from "@/lib/api";
+import { channelAgentPrefix } from "@/lib/channel-activity";
 
 const { Array: List, Boolean, Literals, NullOr, Number, optionalKey, String, Struct } = Schema;
 
@@ -70,9 +71,6 @@ export interface ChannelConversation {
   conversation: string;
 }
 
-/** `ch_<channel id with anything outside [a-zA-Z0-9_-] as "_">_`: the start of every key the channel makes. */
-const keyStart = (channelId: string) => `ch_${channelId.replace(/[^a-zA-Z0-9_-]/g, "_")}_`;
-
 /**
  * The channel conversation an agent's key names: keys are `ch_<channel>_<conversation>_<10 hex>` (Telegram, Slack,
  * email, HTTP) or `ch_<channel>_<thread>` (legacy rows). Undefined for an agent made any other way, and for one whose
@@ -82,10 +80,10 @@ export function channelConversation(key: string, channels?: readonly Channel[]):
   if (!key.startsWith("ch_")) return undefined;
   // The longest match wins, in case one channel's id starts another's.
   const channel = channels
-    ?.filter(candidate => key.startsWith(keyStart(candidate.id)))
+    ?.filter(candidate => key.startsWith(channelAgentPrefix(candidate.id)))
     .sort((a, b) => b.id.length - a.id.length)[0];
   if (!channel) return undefined;
-  let rest = key.slice(keyStart(channel.id).length);
+  let rest = key.slice(channelAgentPrefix(channel.id).length);
   // Adapter keys end in a hash of the full conversation key; legacy ones don't.
   if (channel.adapter && /_[0-9a-f]{10}$/.test(rest)) rest = rest.slice(0, -11);
   if (rest === "console-test") return { channel, scope: "test", conversation: "" };
@@ -108,10 +106,10 @@ export function channelConversation(key: string, channels?: readonly Channel[]):
 export function channelAgentName(key: string, channels?: readonly Channel[]): { channel: string; conversation: string } | undefined {
   const found = channelConversation(key, channels);
   if (!found) return undefined;
-  const channel = found.channel.name;
-  if (found.scope === "test") return { channel, conversation: "Test conversation" };
-  if (found.scope === "shared") return { channel, conversation: "Shared conversation" };
-  return { channel, conversation: found.conversation || "Conversation" };
+  const conversation = found.scope === "test" ? "Test conversation"
+    : found.scope === "shared" ? "Shared conversation"
+    : found.conversation || "Conversation";
+  return { channel: found.channel.name, conversation };
 }
 
 /** The agents lists show and count: every agent but a channel's test agent (its channel's Activity links to it). */

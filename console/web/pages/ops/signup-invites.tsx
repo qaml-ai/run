@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { opsMutate, useOps, when } from "@/lib/ops";
+import { useOpsAction } from "./use-ops-action";
 
 export function SignupInvites() {
   const [open, setOpen] = useState(false);
@@ -13,29 +14,26 @@ export function SignupInvites() {
   const [uses, setUses] = useState("1");
   const [code, setCode] = useState<string | null>(null);
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
+  const action = useOpsAction<true>(() => setError(""), setError);
+  const busy = action.busy === true;
   const list = useOps<{ invites: AdminSignupInvite[] }>(open ? "/api/invites" : undefined, refresh);
 
   const mint = async (event: FormEvent) => {
     event.preventDefault();
-    setBusy(true); setError(""); setCode(null);
-    try {
+    await action.run(true, async () => {
+      setCode(null);
       const result = await opsMutate<{ invite: AdminSignupInvite & { code: string } }>("/api/invites", {
         expiresInHours: Number(hours), uses: Number(uses), ...(note.trim() ? { note: note.trim() } : {}),
       });
       setCode(result.invite.code);
       setRefresh(value => value + 1);
-    } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not mint invite."); }
-    finally { setBusy(false); }
+    }, "Could not mint invite.");
   };
-  const revoke = async (id: string) => {
-    setBusy(true); setError("");
-    try {
-      await opsMutate("/api/invites/revoke", { id });
-      setRefresh(value => value + 1);
-    } catch (caught) { setError(caught instanceof Error ? caught.message : "Could not revoke invite."); }
-    finally { setBusy(false); }
-  };
+  const revoke = (id: string) => action.run(true, async () => {
+    await opsMutate("/api/invites/revoke", { id });
+    setRefresh(value => value + 1);
+  }, "Could not revoke invite.");
+
   return <>
     <Button variant="outline" size="sm" onClick={() => setOpen(true)}>Signup invites</Button>
     <Dialog open={open} onOpenChange={value => { setOpen(value); if (!value) setCode(null); }}>

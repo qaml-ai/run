@@ -1,6 +1,4 @@
-import { useRef } from "react";
-import { AlertTriangle } from "lucide-react";
-import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { useRef, type ReactNode, type Ref } from "react";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -11,9 +9,35 @@ import { InfoTip } from "@/components/info-tip";
 import { CHANNEL_ACCESS, CHANNEL_SCOPES, type ChannelAccessMode, type ChannelLimits, type ChannelScope } from "@/lib/api";
 import { revealSoon } from "@/lib/focus";
 import {
-  type Kind, thingOf, splitEntries, accessLabel, accessHelp, ALLOW_HELP, ALLOW_PLACEHOLDER, type AccessState,
-  scopeLabel, scopeLine, limitFields, type LimitInputs, badLimit, errorId, invalidProps, Field,
+  type Kind, type CredentialField, thingOf, splitEntries, accessLabel, accessHelp, ALLOW_HELP, ALLOW_PLACEHOLDER, type AccessState,
+  scopeLabel, scopeLine, limitFields, type LimitInputs, badLimit, errorId, invalidProps, Field, SecretInput, WarningAlert,
 } from "./shared";
+
+const TOKEN_PLACEHOLDER = { slack: "xoxb-…", telegram: "123456789:AA…" };
+
+export function SecretField({ id, kind, field, optional, help, error, invalid = !!error, describedBy = id, value, onChange, inputRef }: {
+  id: string;
+  kind: "slack" | "telegram";
+  field: CredentialField;
+  optional?: boolean;
+  help?: ReactNode;
+  error?: string;
+  invalid?: boolean;
+  describedBy?: string;
+  value: string;
+  onChange: (value: string) => void;
+  inputRef?: Ref<HTMLInputElement>;
+}) {
+  const token = field === "botToken";
+  const title = token ? "Bot token" : "Signing secret";
+  return (
+    <Field id={id} label={optional ? `New ${title.toLowerCase()}` : title} optional={optional} help={help} error={error}>
+      <SecretInput ref={inputRef} id={id} label={title.toLowerCase()} value={value}
+        placeholder={token ? TOKEN_PLACEHOLDER[kind] : undefined}
+        {...invalidProps(invalid, describedBy)} onChange={event => onChange(event.target.value)} />
+    </Field>
+  );
+}
 
 /** The four limits (three for HTTP), each with what it caps in an InfoTip. */
 export function LimitsFieldset({ kind, value, onChange, checked, idPrefix }: {
@@ -23,27 +47,24 @@ export function LimitsFieldset({ kind, value, onChange, checked, idPrefix }: {
   checked: boolean;
   idPrefix: string;
 }) {
-  const invalid = checked && limitFields(kind).some(field => badLimit(value[field.key]));
+  const fields = limitFields(kind);
+  const invalid = checked && fields.some(field => badLimit(value[field.key]));
   return (
     <fieldset className="grid gap-3">
       <legend className="mb-2 text-[13px]/5 font-medium">Limits</legend>
       <div className="grid gap-3 sm:grid-cols-2">
-        {limitFields(kind).map(field => (
-          <div key={field.key} className="grid content-end gap-1.5">
+        {fields.map(({ key, label, tip }) => {
+          const id = `${idPrefix}-limit-${key}`;
+          return <div key={key} className="grid content-end gap-1.5">
             <div className="flex items-center gap-1">
-              <Label htmlFor={`${idPrefix}-limit-${field.key}`} className="font-normal">{field.label}</Label>
-              <InfoTip label={`About ${field.label.toLowerCase()}`}>{field.tip}</InfoTip>
+              <Label htmlFor={id} className="font-normal">{label}</Label>
+              <InfoTip label={`About ${label.toLowerCase()}`}>{tip}</InfoTip>
             </div>
-            <Input
-              id={`${idPrefix}-limit-${field.key}`}
-              inputMode="numeric"
-              className="font-mono"
-              value={value[field.key]}
-              {...invalidProps(checked && badLimit(value[field.key]), `${idPrefix}-limits`)}
-              onChange={event => onChange({ ...value, [field.key]: event.target.value })}
-            />
-          </div>
-        ))}
+            <Input id={id} inputMode="numeric" className="font-mono" value={value[key]}
+              {...invalidProps(checked && badLimit(value[key]), `${idPrefix}-limits`)}
+              onChange={event => onChange({ ...value, [key]: event.target.value })} />
+          </div>;
+        })}
       </div>
       {invalid
         ? <p id={errorId(`${idPrefix}-limits`)} role="alert" className="text-destructive text-xs/4">Limits are whole numbers from 1.</p>
@@ -51,8 +72,6 @@ export function LimitsFieldset({ kind, value, onChange, checked, idPrefix }: {
     </fieldset>
   );
 }
-
-// ---- who can use it
 
 export function AccessField({ kind, value, onChange, error, idPrefix, created, domain, team, limits, listed }: {
   kind: Kind;
@@ -75,6 +94,8 @@ export function AccessField({ kind, value, onChange, error, idPrefix, created, d
   const modes = CHANNEL_ACCESS[kind];
   const labelId = `${idPrefix}-access-label`;
   const blockRef = useRef<HTMLDivElement>(null);
+  const allowId = `${idPrefix}-allow`;
+  const allowError = error && splitEntries(value.allow).length === 0 ? error : undefined;
 
   function choose(mode: ChannelAccessMode) {
     onChange({ ...value, mode });
@@ -106,51 +127,35 @@ export function AccessField({ kind, value, onChange, error, idPrefix, created, d
       )}
       <div ref={blockRef} className="mt-1 grid scroll-mb-4 gap-2 empty:hidden">
         {value.mode === "allowlist" && (
-          <Field
-            id={`${idPrefix}-allow`}
-            label="Allowlist"
-            error={error && splitEntries(value.allow).length === 0 ? error : undefined}
-            help={ALLOW_HELP[kind]}
-          >
-            <Textarea
-              id={`${idPrefix}-allow`}
-              rows={2}
-              className="font-mono"
-              spellCheck={false}
-              placeholder={ALLOW_PLACEHOLDER[kind]}
-              value={value.allow}
-              {...invalidProps(error && splitEntries(value.allow).length === 0, `${idPrefix}-allow`)}
-              onChange={event => onChange({ ...value, allow: event.target.value })}
-            />
+          <Field id={allowId} label="Allowlist" error={allowError} help={ALLOW_HELP[kind]}>
+            <Textarea id={allowId} rows={2} className="font-mono" spellCheck={false}
+              placeholder={ALLOW_PLACEHOLDER[kind]} value={value.allow} {...invalidProps(allowError, allowId)}
+              onChange={event => onChange({ ...value, allow: event.target.value })} />
           </Field>
         )}
         {value.mode === "anyone" && (
-          <Alert variant="warning" className="mt-1">
-            <AlertTriangle />
-            <AlertTitle>Anyone can message this {thingOf(kind)}</AlertTitle>
-            <AlertDescription>
-              <p>
-                {kind === "slack"
-                  ? "Anyone who can reach the app can message it, including people from other workspaces in shared channels, and every message spends your credit."
-                  : kind === "email"
-                    ? "Anyone who finds the address can write to it, including the customers whose mail you forward, and every message spends your credit."
-                    : "Anyone who finds the bot can message it, and every message spends your credit."}
-                {limits?.perSenderPerMinute && limits.perSenderPerDay
-                  ? ` Each sender can send ${limits.perSenderPerMinute} a minute and ${limits.perSenderPerDay} a day; change that under Advanced.`
-                  : " The channel's limits still apply."}
-              </p>
-              <label className="text-foreground mt-2.5 flex items-start gap-2">
-                <Checkbox
-                  className="mt-0.5"
-                  checked={value.confirmed}
-                  onCheckedChange={checked => onChange({ ...value, confirmed: checked === true })}
-                  {...invalidProps(error && !value.confirmed, `${idPrefix}-confirm`)}
-                />
-                I understand anyone can use it and spend my credit
-              </label>
-              {error && !value.confirmed && <p id={errorId(`${idPrefix}-confirm`)} role="alert" className="text-destructive mt-1.5 text-xs/4">{error}</p>}
-            </AlertDescription>
-          </Alert>
+          <WarningAlert title={`Anyone can message this ${thingOf(kind)}`} className="mt-1">
+            <p>
+              {kind === "slack"
+                ? "Anyone who can reach the app can message it, including people from other workspaces in shared channels, and every message spends your credit."
+                : kind === "email"
+                  ? "Anyone who finds the address can write to it, including the customers whose mail you forward, and every message spends your credit."
+                  : "Anyone who finds the bot can message it, and every message spends your credit."}
+              {limits?.perSenderPerMinute && limits.perSenderPerDay
+                ? ` Each sender can send ${limits.perSenderPerMinute} a minute and ${limits.perSenderPerDay} a day; change that under Advanced.`
+                : " The channel's limits still apply."}
+            </p>
+            <label className="text-foreground mt-2.5 flex items-start gap-2">
+              <Checkbox
+                className="mt-0.5"
+                checked={value.confirmed}
+                onCheckedChange={checked => onChange({ ...value, confirmed: checked === true })}
+                {...invalidProps(error && !value.confirmed, `${idPrefix}-confirm`)}
+              />
+              I understand anyone can use it and spend my credit
+            </label>
+            {error && !value.confirmed && <p id={errorId(`${idPrefix}-confirm`)} role="alert" className="text-destructive mt-1.5 text-xs/4">{error}</p>}
+          </WarningAlert>
         )}
       </div>
     </div>

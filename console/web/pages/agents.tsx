@@ -13,7 +13,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
-  EmptyCell, RefLink, Table, TableBody, TableCell, TableFrame, TableHead, TableHeader, TableMeta, TableName, TableRow,
+  EmptyCell, RefLink, Table, TableBody, TableCell, TableFrame, TableHead, TableHeaderWithActions, TableMeta, TableName, TableRow,
 } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { useApi, type AgentSummary, type Channel } from "@/lib/api";
@@ -235,17 +235,14 @@ export function AgentsPage() {
           ) : (
             <TableFrame>
               <Table className="max-sm:block">
-                <TableHeader className="max-sm:hidden">
-                  <TableRow className="hover:bg-transparent">
-                    <TableHead>Agent</TableHead>
-                    {/* Fixed widths, so columns stay put when a filter changes the rows. */}
-                    <TableHead className="w-44">Status</TableHead>
-                    <TableHead className="hidden w-64 lg:table-cell">Model</TableHead>
-                    <TableHead className="hidden w-44 xl:table-cell">Definition</TableHead>
-                    <TableHead numeric className="hidden sm:table-cell">Last run</TableHead>
-                    <TableHead className="w-12"><span className="sr-only">Actions</span></TableHead>
-                  </TableRow>
-                </TableHeader>
+                <TableHeaderWithActions>
+                  <TableHead>Agent</TableHead>
+                  {/* Fixed widths, so columns stay put when a filter changes the rows. */}
+                  <TableHead className="w-44">Status</TableHead>
+                  <TableHead className="hidden w-64 lg:table-cell">Model</TableHead>
+                  <TableHead className="hidden w-44 xl:table-cell">Definition</TableHead>
+                  <TableHead numeric className="hidden sm:table-cell">Last run</TableHead>
+                </TableHeaderWithActions>
                 <TableBody className="max-sm:block">
                   {visible.map(agent => (
                     <AgentRow

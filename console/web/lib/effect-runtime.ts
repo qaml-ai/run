@@ -22,6 +22,8 @@ export class ApiError extends Error {
   get isForbidden() { return this.status === 403; }
 }
 
+export const asApiError = (error: unknown) => error instanceof ApiError ? error : new ApiError(0, String(error));
+
 export interface RequestOptions {
   method?: string;
   body?: unknown;
@@ -30,6 +32,10 @@ export interface RequestOptions {
   cache?: RequestCache;
   response?: "json" | "json-or-null";
   errorMessage?: (status: number) => string;
+}
+
+export function requestMethod({ method, body }: RequestOptions) {
+  return method ?? (body === undefined ? "GET" : "POST");
 }
 
 const consoleHeader = "X-Agent-Runtime-Console";
@@ -70,7 +76,7 @@ function httpError(status: number, headers: Headers, payload: unknown, fallback?
 }
 
 const requestEffect = Effect.fn("Console.request")(function*<T>(target: string, init: RequestOptions, schema?: Schema.Decoder<T>) {
-  const method = init.method ?? (init.body === undefined ? "GET" : "POST");
+  const method = requestMethod(init);
   const httpRequest = HttpClientRequest.make(method as HttpMethod.HttpMethod)(target, {
     headers: {
       ...(init.body === undefined ? {} : { "Content-Type": "application/json" }),
@@ -152,8 +158,7 @@ function readAtom<T>() {
       onSuccess: ({ value }): ReadState<T> => ({ read, data: value }),
       onFailure: (cause): ReadState<T> => {
         const previous = Option.flatMap(get.self<AsyncResult.AsyncResult<ReadState<T>, never>>(), AsyncResult.value);
-        const error = unwrapHttpError(Cause.squash(cause));
-        return { read, data: Option.getOrUndefined(previous)?.data, error: error instanceof ApiError ? error : new ApiError(0, String(error)) };
+        return { read, data: Option.getOrUndefined(previous)?.data, error: asApiError(unwrapHttpError(Cause.squash(cause))) };
       },
     }),
   ));

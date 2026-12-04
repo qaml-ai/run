@@ -3,8 +3,6 @@ import { Disclosure } from "@/components/disclosure";
 import { isLegacyChannel, type Channel } from "@/lib/api";
 import { LIMITS, Steps, Step } from "./shared";
 
-// ---- how to use an HTTP channel (or an older webhook row)
-
 function SigningHelp({ url }: { url: string }) {
   const code = `import { createHmac } from "node:crypto";
 
@@ -32,24 +30,20 @@ export function HttpSteps({ channel, url }: { channel: Channel; url: string }) {
   const email = channel.kind === "email";
   const perUser = channel.scope === "user";
   const reply = channel.outboundUrl;
-  const example = email
-    ? `URL=${url}
-
-curl -X POST "$URL" \\
-  -H "Authorization: Bearer $CAMELRUN_API_KEY" \\
-  -H "Content-Type: application/json" \\
-  -d '{
+  const body = email
+    ? `{
     "from": "ada@example.com",
     "subject": "Charged twice",
     "text": "Hi, I was charged twice for November.",
     "threadId": "<first-message-id@example.com>"
-  }'`
-    : `URL=${url}
+  }`
+    : `{"text": "Where is order 1042?", ${perUser ? '"endUser": "customer-81"' : '"threadId": "customer-81"'}}`;
+  const example = `URL=${url}
 
 curl -X POST "$URL" \\
   -H "Authorization: Bearer $CAMELRUN_API_KEY" \\
   -H "Content-Type: application/json" \\
-  -d '{"text": "Where is order 1042?", ${perUser ? '"endUser": "customer-81"' : '"threadId": "customer-81"'}}'`;
+  -d '${body}'`;
   return (
     <>
       <Steps>

@@ -3,6 +3,7 @@ import { useRender } from "@base-ui/react/use-render"
 import { mergeProps } from "@base-ui/react/merge-props"
 
 import { cn } from "@/lib/utils"
+import { styledSlot } from "./styled-slot"
 
 /**
  * The way back on a detail page, above its title: "Agents / support-triage" (13px, muted, the current page in ink).
@@ -12,19 +13,13 @@ function Breadcrumb(props: React.ComponentProps<"nav">) {
   return <nav aria-label="Breadcrumb" data-slot="breadcrumb" {...props} />
 }
 
-function BreadcrumbList({ className, ...props }: React.ComponentProps<"ol">) {
-  return (
-    <ol
-      data-slot="breadcrumb-list"
-      className={cn("text-muted-foreground flex min-w-0 flex-wrap items-center gap-1.5 text-[13px]/5 break-words", className)}
-      {...props}
-    />
-  )
-}
+const BreadcrumbList = styledSlot(
+  "ol",
+  "breadcrumb-list",
+  "text-muted-foreground flex min-w-0 flex-wrap items-center gap-1.5 text-[13px]/5 break-words",
+)
 
-function BreadcrumbItem({ className, ...props }: React.ComponentProps<"li">) {
-  return <li data-slot="breadcrumb-item" className={cn("inline-flex min-w-0 items-center gap-1.5", className)} {...props} />
-}
+const BreadcrumbItem = styledSlot("li", "breadcrumb-item", "inline-flex min-w-0 items-center gap-1.5")
 
 function BreadcrumbLink({ className, render, ...props }: Omit<useRender.ComponentProps<"a">, "className"> & { className?: string }) {
   return useRender({

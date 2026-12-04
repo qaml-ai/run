@@ -1,8 +1,40 @@
-import type { ReactNode } from "react";
+import type { ComponentProps, ReactNode } from "react";
 import { Combobox } from "@base-ui/react/combobox";
-import { Check, Search } from "lucide-react";
+import { Check, ChevronsUpDown, Search } from "lucide-react";
 import { PIXEL_STYLE } from "@/components/brand";
 import { cn } from "@/lib/utils";
+
+export function PickerTrigger<T>({ children, placeholder, invalidRing, className, ...trigger }: Omit<ComponentProps<typeof Combobox.Trigger>, "children" | "className"> & {
+  children: (value: T) => ReactNode; placeholder: string; invalidRing?: boolean; className?: string;
+}) {
+  return (
+    <Combobox.Trigger {...trigger}
+      className={cn(
+        "border-input bg-input/20 hover:bg-input/40 data-popup-open:border-ring aria-invalid:border-destructive dark:bg-input/30 dark:hover:bg-input/50 flex h-8 w-full min-w-0 cursor-pointer items-center gap-2 border px-2.5 text-left text-[13px]/5 outline-none focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring transition-[background-color,border-color,box-shadow] disabled:cursor-not-allowed disabled:opacity-50",
+        invalidRing && "aria-invalid:ring-2 aria-invalid:ring-destructive/20", className,
+      )}>
+      <Combobox.Value>
+        {(value: T | null) => value ? children(value) : <span className="text-placeholder min-w-0 flex-1 truncate">{placeholder}</span>}
+      </Combobox.Value>
+      <ChevronsUpDown className="text-muted-foreground size-3.5 shrink-0" aria-hidden="true" />
+    </Combobox.Trigger>
+  );
+}
+
+export function PickerList({ className, ...props }: Omit<ComponentProps<typeof Combobox.List>, "className"> & { className: string }) {
+  return <Combobox.List className={cn(className, "scroll-py-1 overflow-y-auto overscroll-contain p-1 empty:hidden")} {...props} />;
+}
+
+export function PickerGroup<T>({ items, label, className, children }: {
+  items: T[]; label?: ReactNode; className: string; children: (item: T) => ReactNode;
+}) {
+  return (
+    <Combobox.Group items={items} className={className}>
+      {label !== undefined && <PickerGroupLabel>{label}</PickerGroupLabel>}
+      <Combobox.Collection>{children}</Combobox.Collection>
+    </Combobox.Group>
+  );
+}
 
 export function PickerPopup({ label, searchPlaceholder, className, empty, children }: {
   label: string;

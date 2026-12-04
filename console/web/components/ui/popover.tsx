@@ -2,6 +2,7 @@ import * as React from "react"
 import { Popover as PopoverPrimitive } from "@base-ui/react/popover"
 
 import { cn } from "@/lib/utils"
+import { splitPopupPositioning, type PopupPositioning } from "./popup-positioning"
 
 /**
  * A floating panel opened from a trigger: comboboxes, small forms, InfoTips. It opens on click, tap and Enter; with
@@ -16,36 +17,23 @@ function PopoverTrigger(props: PopoverPrimitive.Trigger.Props) {
   return <PopoverPrimitive.Trigger data-slot="popover-trigger" {...props} />
 }
 
-type PositionerProps = Pick<PopoverPrimitive.Positioner.Props, "side" | "sideOffset" | "align" | "alignOffset" | "anchor" | "collisionPadding">
+type PositionerProps = Pick<PopupPositioning, "side" | "sideOffset" | "align" | "alignOffset" | "collisionPadding">
+  & Pick<PopoverPrimitive.Positioner.Props, "anchor">
 
 function PopoverContent({
-  className,
-  side = "bottom",
-  sideOffset = 6,
-  align = "center",
-  alignOffset = 0,
-  anchor,
-  collisionPadding = 8,
-  ...props
+  className, side = "bottom", sideOffset = 6, align = "center", alignOffset = 0, anchor, ...props
 }: Omit<PopoverPrimitive.Popup.Props, "className"> & PositionerProps & { className?: string }) {
+  const { placement, popup } = splitPopupPositioning({ ...props, side, sideOffset, align, alignOffset })
   return (
     <PopoverPrimitive.Portal>
-      <PopoverPrimitive.Positioner
-        className="z-50 outline-none"
-        side={side}
-        sideOffset={sideOffset}
-        align={align}
-        alignOffset={alignOffset}
-        anchor={anchor}
-        collisionPadding={collisionPadding}
-      >
+      <PopoverPrimitive.Positioner className="z-50 outline-none" {...placement} anchor={anchor}>
         <PopoverPrimitive.Popup
           data-slot="popover-content"
           className={cn(
             "bg-popover text-popover-foreground w-72 max-w-(--available-width) origin-(--transform-origin) border p-4 text-[13px]/5 shadow-md outline-none duration-100 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95 data-closed:animate-out data-closed:fade-out-0 data-closed:zoom-out-95 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 dark:border-strong/40",
             className
           )}
-          {...props}
+          {...popup}
         />
       </PopoverPrimitive.Positioner>
     </PopoverPrimitive.Portal>

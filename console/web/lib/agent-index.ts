@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { api, ApiError, type AgentList, type AgentPage, type AgentSummary } from "./api";
+import { asApiError } from "./effect-runtime";
 
 export const HEAD_LIMIT = 200;
 export const WALK_LIMIT = 2_000;
@@ -23,7 +24,6 @@ export interface AgentIndexState {
 
 const emptyState: AgentIndexState = { complete: false, walking: false };
 const pagePath = `/v2/agents?limit=${HEAD_LIMIT}&order=recent`;
-const asApiError = (error: unknown) => error instanceof ApiError ? error : new ApiError(0, String(error));
 const byRecent = (a: AgentSummary, b: AgentSummary) =>
   b.updatedAt - a.updatedAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0);
 

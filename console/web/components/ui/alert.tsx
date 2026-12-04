@@ -2,6 +2,7 @@ import * as React from "react"
 import { cva, type VariantProps } from "class-variance-authority"
 
 import { cn } from "@/lib/utils"
+import { styledSlot } from "./styled-slot"
 
 /**
  * One alert, three tones, all on the card ground with a 1px border (no washes): `default` says something worth
@@ -40,44 +41,23 @@ function Alert({
   )
 }
 
-function AlertTitle({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="alert-title"
-      className={cn(
-        "font-medium text-foreground group-has-[>svg]/alert:col-start-2 [&_a]:underline [&_a]:underline-offset-4",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const AlertTitle = styledSlot(
+  "div",
+  "alert-title",
+  "font-medium text-foreground group-has-[>svg]/alert:col-start-2 [&_a]:underline [&_a]:underline-offset-4",
+)
 
-function AlertDescription({
-  className,
-  ...props
-}: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="alert-description"
-      className={cn(
-        "text-muted-foreground text-[13px]/5 text-pretty group-has-[>svg]/alert:col-start-2 [&_p:not(:last-child)]:mb-2 [&_a]:text-foreground [&_a]:underline [&_a]:underline-offset-4",
-        className
-      )}
-      {...props}
-    />
-  )
-}
+const AlertDescription = styledSlot(
+  "div",
+  "alert-description",
+  "text-muted-foreground text-[13px]/5 text-pretty group-has-[>svg]/alert:col-start-2 [&_p:not(:last-child)]:mb-2 [&_a]:text-foreground [&_a]:underline [&_a]:underline-offset-4",
+)
 
 /** Buttons at the alert's right edge, vertically centred (under the text on phones); use `sm` buttons. */
-function AlertAction({ className, ...props }: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="alert-action"
-      className={cn("mt-2 flex flex-wrap items-center gap-2 group-has-[>svg]/alert:col-start-2 sm:row-span-2 sm:row-start-1 sm:mt-0 sm:self-center sm:pl-2 sm:col-start-2 sm:group-has-[>svg]/alert:col-start-3", className)}
-      {...props}
-    />
-  )
-}
+const AlertAction = styledSlot(
+  "div",
+  "alert-action",
+  "mt-2 flex flex-wrap items-center gap-2 group-has-[>svg]/alert:col-start-2 sm:row-span-2 sm:row-start-1 sm:mt-0 sm:self-center sm:pl-2 sm:col-start-2 sm:group-has-[>svg]/alert:col-start-3",
+)
 
 export { Alert, AlertTitle, AlertDescription, AlertAction, alertVariants }

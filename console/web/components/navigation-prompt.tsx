@@ -1,8 +1,5 @@
 import { useRef } from "react";
-import {
-  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
-  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
-} from "@/components/ui/alert-dialog";
+import { AlertDialog, AlertDialogConfirmation } from "@/components/ui/alert-dialog";
 import { usePendingNavigation, type GuardCopy } from "@/lib/router";
 
 /** The title every unsaved-edits question uses. */
@@ -22,16 +19,14 @@ export function DiscardPrompt({ open, title, description, onKeep, onDiscard }: G
   if (open) shown.current = { title, description };
   return (
     <AlertDialog open={open} onOpenChange={next => { if (!next) onKeep(); }}>
-      <AlertDialogContent>
-        <AlertDialogHeader>
-          <AlertDialogTitle>{shown.current.title}</AlertDialogTitle>
-          <AlertDialogDescription>{shown.current.description}</AlertDialogDescription>
-        </AlertDialogHeader>
-        <AlertDialogFooter>
-          <AlertDialogCancel>Keep editing</AlertDialogCancel>
-          <AlertDialogAction variant="destructive" onClick={onDiscard}>Discard</AlertDialogAction>
-        </AlertDialogFooter>
-      </AlertDialogContent>
+      <AlertDialogConfirmation
+        title={shown.current.title}
+        description={shown.current.description}
+        confirm="Discard"
+        cancel="Keep editing"
+        variant="destructive"
+        onConfirm={onDiscard}
+      />
     </AlertDialog>
   );
 }

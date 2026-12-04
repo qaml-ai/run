@@ -1,6 +1,6 @@
 import { useMemo, type MouseEvent, type ReactNode } from "react";
 import { Activity, ArrowRight, Plus } from "lucide-react";
-import { DailyBars, LineLabel, ShareBar, shortModel } from "@/components/charts";
+import { DailySpend, LineLabel, ShareBar, shortModel } from "@/components/charts";
 import { AgentModel } from "@/components/agent-model";
 import { AgentName } from "@/components/agent-name";
 import { EmptyState, ErrorAlert, PageHeader, Stats } from "@/components/common";
@@ -174,15 +174,7 @@ function SpendPanel({ summary }: { summary?: Summary }) {
             Nothing spent in the last {RANGE} days.
           </p>
         ) : (
-          <DailyBars
-            className="flex-1"
-            today={summary.today}
-            bars={summary.daily.map(day => ({
-              day: day.day,
-              value: day.cost,
-              parts: day.lines.map(line => ({ key: line.key, label: line.label, value: line.cost, mono: line.kind === "model" })),
-            }))}
-          />
+          <DailySpend summary={summary} className="flex-1" />
         )}
       </CardContent>
     </Card>
@@ -273,16 +265,10 @@ function NeedsYouPanel({ agents, channels, loaded }: { agents: AgentSummary[]; c
   ].filter(Boolean).join(", ");
   return (
     <TableFrame className="mb-4">
-      <div className="flex items-start justify-between gap-3 border-b px-3 py-3.5">
-        <div className="grid gap-0.5">
-          <h2 className="flex items-center gap-2 text-[15px]/[22px] font-semibold">
-            <span aria-hidden="true" className="bg-foreground size-1.5 shrink-0" />
-            Needs you
-          </h2>
-          <p className="text-muted-foreground text-[13px]/[18px]">{summary}.{loaded !== undefined && ` Among your ${count.format(loaded)} most recently active agents.`}</p>
-        </div>
-        {agents.length > NEEDS_ROWS && <MoreLink to="agents?show=needs-you">All {count.format(agents.length)}</MoreLink>}
-      </div>
+      <AgentsHeading title="Needs you" accent
+        description={<>{summary}.{loaded !== undefined && ` Among your ${count.format(loaded)} most recently active agents.`}</>}
+        action={agents.length > NEEDS_ROWS && <MoreLink to="agents?show=needs-you">All {count.format(agents.length)}</MoreLink>}
+      />
       <Table>
         <TableBody>
           {agents.slice(0, NEEDS_ROWS).map(agent => {
@@ -332,15 +318,10 @@ function AgentsPanel({ agents, channels, needsYou: above }: {
   };
   return (
     <TableFrame>
-      <div className="flex items-start justify-between gap-3 border-b px-3 py-3.5">
-        <div className="grid gap-0.5">
-          <h2 className="text-[15px]/[22px] font-semibold">Agents</h2>
-          <p className="text-muted-foreground text-[13px]/[18px]">
-            {above ? "The rest: what's running first, then by last run." : "What needs you and what's running first, then by last run."}
-          </p>
-        </div>
-        <MoreLink to="agents">All agents</MoreLink>
-      </div>
+      <AgentsHeading title="Agents"
+        description={above ? "The rest: what's running first, then by last run." : "What needs you and what's running first, then by last run."}
+        action={<MoreLink to="agents">All agents</MoreLink>}
+      />
       {!agents ? (
         <div className="grid gap-3 p-3">
           <Skeleton className="h-5 w-full" />
@@ -391,6 +372,23 @@ function AgentsPanel({ agents, channels, needsYou: above }: {
         </Table>
       )}
     </TableFrame>
+  );
+}
+
+function AgentsHeading({ title, accent, description, action }: {
+  title: string; accent?: boolean; description: ReactNode; action: ReactNode;
+}) {
+  return (
+    <div className="flex items-start justify-between gap-3 border-b px-3 py-3.5">
+      <div className="grid gap-0.5">
+        <h2 className={cn(accent && "flex items-center gap-2", "text-[15px]/[22px] font-semibold")}>
+          {accent && <span aria-hidden="true" className="bg-foreground size-1.5 shrink-0" />}
+          {title}
+        </h2>
+        <p className="text-muted-foreground text-[13px]/[18px]">{description}</p>
+      </div>
+      {action}
+    </div>
   );
 }
 

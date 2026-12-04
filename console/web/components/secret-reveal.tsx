@@ -1,8 +1,9 @@
-import { useState, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { Check, Copy } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Eyebrow } from "@/components/ui/eyebrow";
 import { DocsLink } from "@/components/info-tip";
+import { useClipboardCopy } from "@/hooks/use-clipboard-copy";
 import type { DocsPage } from "@/lib/docs";
 import { cn } from "@/lib/utils";
 
@@ -25,21 +26,14 @@ export function SecretReveal({ value, copyLabel = "Copy", children, docs, docsLa
   docsLabel?: string;
   className?: string;
 }) {
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useClipboardCopy();
   return (
     <div data-slot="secret-reveal" className={cn("grid gap-3", className)}>
       <div className="bg-background border-foreground/40 grid gap-3 border p-3.5">
         <Eyebrow>SHOWN ONCE</Eyebrow>
         <code className="block font-mono text-[13px]/5 break-all select-all">{value}</code>
         <div>
-          <Button
-            type="button"
-            onClick={async () => {
-              await navigator.clipboard.writeText(value);
-              setCopied(true);
-              setTimeout(() => setCopied(false), 1500);
-            }}
-          >
+          <Button type="button" onClick={() => copy(value)}>
             {copied ? <Check data-icon="inline-start" /> : <Copy data-icon="inline-start" />}
             {copied ? "Copied" : copyLabel}
           </Button>

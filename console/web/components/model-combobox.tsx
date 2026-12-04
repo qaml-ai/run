@@ -1,7 +1,7 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { Combobox } from "@base-ui/react/combobox";
-import { ChevronsUpDown, X } from "lucide-react";
-import { PickerPopup, PickerGroupLabel, PickerIndicator } from "./combobox-parts";
+import { X } from "lucide-react";
+import { PickerGroup, PickerIndicator, PickerList, PickerPopup, PickerTrigger } from "./combobox-parts";
 import { useApi, type Model } from "@/lib/api";
 import { formatPricePerMillion } from "@/lib/format";
 import { Link } from "@/lib/router";
@@ -115,25 +115,14 @@ export function ModelCombobox({ value, onChange, models: given, defaultOption, i
       autoHighlight
     >
       <div className={cn("relative w-full min-w-0", className)}>
-        <Combobox.Trigger
-          id={id}
-          {...aria}
-          className="border-input bg-input/20 hover:bg-input/40 data-popup-open:border-ring aria-invalid:border-destructive dark:bg-input/30 dark:hover:bg-input/50 flex h-8 w-full min-w-0 cursor-pointer items-center gap-2 border px-2.5 text-left text-[13px]/5 outline-none focus-visible:border-ring focus-visible:ring-1 focus-visible:ring-ring transition-[background-color,border-color,box-shadow] disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          <Combobox.Value>
-            {(model: Model | null) => model?.id === DEFAULT && defaultOption
-              ? (
-                <span className={cn("min-w-0 flex-1 truncate", clearable && "pr-6")}>
-                  {defaultOption.label}
-                  {defaultOption.model && <> <span className="text-muted-foreground font-mono">({defaultOption.model})</span></>}
-                </span>
-              )
-              : model
-                ? <span className={cn("min-w-0 flex-1 truncate font-mono", clearable && "pr-6")}>{model.id}</span>
-                : <span className="text-placeholder min-w-0 flex-1 truncate">{placeholder}</span>}
-          </Combobox.Value>
-          <ChevronsUpDown className="text-muted-foreground size-3.5 shrink-0" aria-hidden="true" />
-        </Combobox.Trigger>
+        <PickerTrigger<Model> id={id} {...aria} placeholder={placeholder}>
+          {model => model.id === DEFAULT && defaultOption ? (
+            <span className={cn("min-w-0 flex-1 truncate", clearable && "pr-6")}>
+              {defaultOption.label}
+              {defaultOption.model && <> <span className="text-muted-foreground font-mono">({defaultOption.model})</span></>}
+            </span>
+          ) : <span className={cn("min-w-0 flex-1 truncate font-mono", clearable && "pr-6")}>{model.id}</span>}
+        </PickerTrigger>
         {clearable && value && !isDefault && !disabled && (
           <Combobox.Clear
             aria-label={defaultOption ? `Use the ${defaultOption.label.toLowerCase()}` : "Use the default model"}
@@ -151,22 +140,20 @@ export function ModelCombobox({ value, onChange, models: given, defaultOption, i
           ? <>No model matches that. A full id such as <code className="text-foreground font-mono">openrouter/meta/muse-ember</code> works too.</>
           : "Loading models…"}
       >
-        <Combobox.List className="max-h-[min(20rem,calc(var(--available-height)-6rem))] scroll-py-1 overflow-y-auto overscroll-contain p-1 empty:hidden">
-          {(group: ModelGroup) => group.value === DEFAULT && defaultOption ? (
-            <Combobox.Group key={DEFAULT} items={group.items} className="mb-1 border-b pb-1 last:mb-0 last:border-b-0 last:pb-0">
-              <Combobox.Collection>
-                {() => <DefaultRow key={DEFAULT} option={defaultOption} />}
-              </Combobox.Collection>
-            </Combobox.Group>
-          ) : (
-            <Combobox.Group key={group.value} items={group.items} className="pb-1 last:pb-0">
-              <PickerGroupLabel>{group.value === TYPED ? "Your id" : group.value}</PickerGroupLabel>
-              <Combobox.Collection>
-                {(model: Model) => <ModelRow key={model.id} model={model} typed={group.value === TYPED} />}
-              </Combobox.Collection>
-            </Combobox.Group>
-          )}
-        </Combobox.List>
+        <PickerList className="max-h-[min(20rem,calc(var(--available-height)-6rem))]">
+          {(group: ModelGroup) => {
+            const option = group.value === DEFAULT ? defaultOption : undefined;
+            const groupLabel = group.value === TYPED ? "Your id" : group.value;
+            return (
+              <PickerGroup key={group.value} items={group.items} label={option ? undefined : groupLabel}
+                className={option ? "mb-1 border-b pb-1 last:mb-0 last:border-b-0 last:pb-0" : "pb-1 last:pb-0"}>
+                {model => option
+                  ? <DefaultRow key={DEFAULT} option={option} />
+                  : <ModelRow key={model.id} model={model} typed={group.value === TYPED} />}
+              </PickerGroup>
+            );
+          }}
+        </PickerList>
         <div className="text-muted-foreground border-t px-3 py-2 text-xs/4">
           Some models run only on your own provider key.{" "}
           <Link to="settings/models" className="text-foreground underline underline-offset-4 whitespace-nowrap">Add a key</Link>
@@ -176,18 +163,25 @@ export function ModelCombobox({ value, onChange, models: given, defaultOption, i
   );
 }
 
+function PickerRow({ model, disabled, className, children }: {
+  model: Model; disabled?: boolean; className?: string; children: ReactNode;
+}) {
+  return (
+    <Combobox.Item value={model} disabled={disabled}
+      className={cn("data-highlighted:bg-accent data-highlighted:text-accent-foreground grid min-h-8 cursor-default grid-cols-[0.875rem_minmax(0,1fr)] items-center gap-x-2 gap-y-0.5 px-2 py-1.5 text-[13px]/5 outline-none select-none sm:grid-cols-[0.875rem_minmax(0,1fr)_auto] sm:gap-y-2 data-disabled:cursor-not-allowed", className)}>
+      <PickerIndicator />
+      {children}
+    </Combobox.Item>
+  );
+}
+
 /** "Account default" and, in mono on the right, the model it runs on today. */
 function DefaultRow({ option }: { option: DefaultOption }) {
   return (
-    <Combobox.Item
-      value={DEFAULT_ITEM}
-      disabled={option.disabled}
-      className="data-disabled:text-muted-foreground data-disabled:cursor-not-allowed data-highlighted:bg-accent data-highlighted:text-accent-foreground grid min-h-8 cursor-default grid-cols-[0.875rem_minmax(0,1fr)] items-center gap-x-2 gap-y-0.5 px-2 py-1.5 text-[13px]/5 outline-none select-none sm:grid-cols-[0.875rem_minmax(0,1fr)_auto] sm:gap-y-2"
-    >
-      <PickerIndicator />
+    <PickerRow model={DEFAULT_ITEM} disabled={option.disabled} className="data-disabled:text-muted-foreground">
       <span className="col-start-2 truncate">{option.label}</span>
       <span className={cn("text-muted-foreground col-start-3 max-w-48 truncate text-xs/4 max-sm:col-start-2 max-sm:max-w-none", !option.note && "font-mono")}>{option.note ?? option.model}</span>
-    </Combobox.Item>
+    </PickerRow>
   );
 }
 
@@ -196,12 +190,7 @@ function ModelRow({ model, typed }: { model: Model; typed: boolean }) {
   const price = model.cost ? formatPricePerMillion(model.cost) : "Your key";
   const prefix = model.modelId && model.id.endsWith(model.modelId) ? model.id.slice(0, model.id.length - model.modelId.length) : "";
   return (
-    <Combobox.Item
-      value={model}
-      disabled={!model.available}
-      className="data-highlighted:bg-accent data-highlighted:text-accent-foreground grid min-h-8 cursor-default grid-cols-[0.875rem_minmax(0,1fr)] items-center gap-x-2 gap-y-0.5 px-2 py-1.5 text-[13px]/5 outline-none select-none sm:grid-cols-[0.875rem_minmax(0,1fr)_auto] sm:gap-y-2 data-disabled:cursor-not-allowed"
-    >
-      <PickerIndicator />
+    <PickerRow model={model} disabled={!model.available}>
       <span className={cn("col-start-2 truncate font-mono", !model.available && "text-muted-foreground")}>
         {prefix && <span className="text-muted-foreground">{prefix}</span>}
         {model.modelId || model.id}
@@ -209,7 +198,7 @@ function ModelRow({ model, typed }: { model: Model; typed: boolean }) {
       <span className="text-muted-foreground col-start-3 text-xs/4 whitespace-nowrap max-sm:col-start-2">
         {typed ? "Use this id" : model.available ? price : unavailableLabel(model)}
       </span>
-    </Combobox.Item>
+    </PickerRow>
   );
 }
 
