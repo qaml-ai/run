@@ -577,8 +577,16 @@ func writeEnvManifest(p string, m *envManifest) error {
 // tenantEnvironment is the tenant's environment: the defaults, then the environment's manifest, then the
 // per-VM variables (later entries win; the daemon token never reaches it).
 func tenantEnvironment(home string, m *envManifest, extra map[string]string) []string {
+	return tenantEnvironmentWithDefaults(home, nil, m, extra)
+}
+
+// tenantEnvironmentWithDefaults is tenantEnvironment with `defaults` set under the manifest and the per-VM variables.
+func tenantEnvironmentWithDefaults(home string, defaults map[string]string, m *envManifest, extra map[string]string) []string {
 	pathValue := strings.Join(tenantSystemPath, ":")
 	vars := map[string]string{"HOME": home, "USER": "node", "LOGNAME": "node", "LANG": "C.UTF-8"}
+	for k, v := range defaults {
+		vars[k] = v
+	}
 	if m != nil {
 		if len(m.PathPrefix) > 0 {
 			pathValue = strings.Join(m.PathPrefix, ":") + ":" + pathValue

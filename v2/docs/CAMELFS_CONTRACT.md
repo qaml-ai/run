@@ -171,6 +171,9 @@ fallback the FUSE server refuses the writes itself (`EROFS`). A policy that cann
   replaces a container whose daemon reports another protocol before mounting anything on it.
 - With `readOnly` the shell's `HOME` is `<session>/home`, tenant-owned, beside the workspace and never collected.
   `/tmp` is the container's own and is never collected either.
+- Every session's shell has `XDG_CACHE_HOME=<session>/cache` and `npm_config_cache=<session>/cache/npm`
+  (tenant-owned, beside the workspace, never collected) under the environment's manifest and the mount's `env`,
+  which win over them.
 
 ### Environments (protocol 5)
 
