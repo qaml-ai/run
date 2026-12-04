@@ -5,6 +5,7 @@ import { egressSubstitutionFailed, substituteEgressSecretsEffect, type EgressSec
 import { hostMatches } from "../lib/network-policy.ts";
 import { getTenantStub } from "../tenant-do.ts";
 import type { Env } from "../types.ts";
+import type { CamelfsContainerDO } from "./container-do.ts";
 
 export const BLOB_HOST = "camelfs.internal";
 export const BLOB_HEADERS = { "Cache-Control": "private, no-store" } as const;
@@ -40,7 +41,10 @@ export class CamelfsBlobGateway extends WorkerEntrypoint<Env, { containerId: str
     if (request.method !== "GET" || url.origin !== `http://${BLOB_HOST}` || url.search || !match) return missingBlobResponse();
     const ns = this.env.CAMELFS_CONTAINER_DO;
     const id = ns && this.ctx.props.containerId;
-    return ns && id ? ns.get(ns.idFromString(id)).readBlob(match[1]!) : missingBlobResponse();
+    if (!ns || !id) return missingBlobResponse();
+    // This gateway awaits a Response directly, so use the DO method signature without the RPC pipelining types.
+    const stub = ns.get(ns.idFromString(id)) as unknown as Pick<CamelfsContainerDO, "readBlob">;
+    return stub.readBlob(match[1]!);
   }
 }
 

@@ -80,16 +80,12 @@ export function environmentUnsupported(): DomainError {
   return legacyCamelfsError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
 }
 
-type EnvironmentDriver = Pick<ContainerLifecycle,
-  "resetOrphanAlarm" | "imageRef" | "prepareEnvironmentBuild" | "clearEnvironmentBuild" | "proxy" | "destroyContainer"
->;
-
 export class ContainerEnvironments {
   private readonly ctx: DurableObjectState;
   private readonly env: Env;
-  private readonly driver: EnvironmentDriver;
+  private readonly driver: ContainerLifecycle;
 
-  constructor(ctx: DurableObjectState, env: Env, driver: EnvironmentDriver) {
+  constructor(ctx: DurableObjectState, env: Env, driver: ContainerLifecycle) {
     this.ctx = ctx;
     this.env = env;
     this.driver = driver;

@@ -167,7 +167,7 @@ export async function getObject(
   const raw = new Uint8Array(await obj.arrayBuffer());
   const metaKind = obj.customMetadata?.kind as ObjectKind | undefined;
   let kind = metaKind || "blob";
-  let data = raw;
+  let data: Uint8Array = raw;
   // Legacy S3 objects have a zlib header (RFC 1950). A raw blob can have the same prefix.
   if (!metaKind && raw.byteLength >= 2 && (raw[0] & 0x0f) === 0x08 && ((raw[0] << 8) | raw[1]) % 31 === 0) {
     try {
