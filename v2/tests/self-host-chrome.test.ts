@@ -15,45 +15,28 @@ import { describe, it, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
+import { cleanup, withTimeout } from "../worker/src/lib/reliable.ts";
 
 const CHROME = process.env.CHROME_BIN;
 
 /** How long any one step (Chrome's launch, a CDP command, an API call or run, a teardown step) may take before the test fails naming it. */
 const STEP_MS = 30_000;
 
-/** `p`, or a named failure once `ms` pass: a stuck step fails the test instead of hanging it. */
-async function within<T>(p: Promise<T>, what: string, ms = STEP_MS): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${what}: no result within ${ms} ms`)), ms);
-  });
-  try {
-    return await Promise.race([p, timeout]);
-  } finally {
-    clearTimeout(timer);
-  }
+/** `p`, or a named DeadlineError once `ms` pass: a stuck step fails the test instead of hanging it. */
+function within<T>(p: Promise<T>, what: string, ms = STEP_MS): Promise<T> {
+  return withTimeout(p, ms, what);
 }
 
 /**
- * Teardown that always finishes: steps run newest first (Chrome is dead before its profile is removed), every step
- * runs even when an earlier one fails or stalls, and their errors are reported together. One `t.after` per resource
- * would not do: node:test runs those oldest first and stops at the first that throws, which left Chrome and workerd
- * running and the test file's process alive until CI cancelled the shard.
+ * Teardown that always finishes (lib/reliable.ts `cleanup`): steps run newest first (Chrome is dead before its profile
+ * is removed), every step runs even when an earlier one fails or stalls, and their errors are reported together. One
+ * `t.after` per resource would not do: node:test runs those oldest first and stops at the first that throws, which
+ * left Chrome and workerd running and the test file's process alive until CI cancelled the shard.
  */
 function teardown(t: TestContext): (what: string, step: () => unknown) => void {
-  const steps: Array<[string, () => unknown]> = [];
-  t.after(async () => {
-    const errors: unknown[] = [];
-    for (const [what, step] of steps.reverse()) {
-      try {
-        await within(Promise.resolve().then(step), `teardown: ${what}`);
-      } catch (err) {
-        errors.push(err);
-      }
-    }
-    if (errors.length) throw new AggregateError(errors, `teardown failed: ${errors.map(String).join("; ")}`);
-  });
-  return (what, step) => void steps.push([what, step]);
+  const stack = cleanup({ timeoutMs: STEP_MS, label: "teardown" });
+  t.after(() => stack.run());
+  return (what, step) => stack.defer(step, what);
 }
 
 /** Kills Chrome's whole process group (the google-chrome wrapper's `cat`s and Chrome's helpers too) and waits for it. */

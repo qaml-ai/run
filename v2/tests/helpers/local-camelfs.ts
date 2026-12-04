@@ -2,39 +2,28 @@ import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { createServer, type Server, type ServerResponse } from "node:http";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { cleanup, withTimeout } from "../../worker/src/lib/reliable.ts";
 
 /** How long any one teardown step may take before it is reported as stuck and the next one runs. */
 const TEARDOWN_STEP_MS = 30_000;
 
-/** `p`, or a named failure once `ms` pass: a stuck step fails instead of hanging the test file. */
-async function within<T>(p: Promise<T>, what: string, ms = TEARDOWN_STEP_MS): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${what}: not done within ${ms} ms`)), ms);
-  });
-  try {
-    return await Promise.race([p, timeout]);
-  } finally {
-    clearTimeout(timer);
-  }
+/** `p`, or a named DeadlineError once `ms` pass: a stuck step fails instead of hanging the test file. */
+function within<T>(p: Promise<T>, what: string, ms = TEARDOWN_STEP_MS): Promise<T> {
+  return withTimeout(p, ms, what);
 }
 
 /**
- * Runs every teardown step in order, each bounded, even when an earlier one fails or stalls, and reports their errors
- * together. A test file's `after` hook used to stop at the first step that threw or never settled (the Worker's
- * dispose, the daemons' stop, the temp dir's removal), which left daemons, servers or pipes open and the test file's
- * process alive until CI cancelled the shard.
+ * Runs every teardown step in the order given, each bounded, even when an earlier one fails or stalls, and reports
+ * their errors together (a CleanupError naming the failed steps; lib/reliable.ts `cleanup`). A test file's `after`
+ * hook used to stop at the first step that threw or never settled (the Worker's dispose, the daemons' stop, the temp
+ * dir's removal), which left daemons, servers or pipes open and the test file's process alive until CI cancelled the
+ * shard.
  */
-export async function teardownAll(steps: Array<[string, () => unknown]>): Promise<void> {
-  const errors: unknown[] = [];
-  for (const [what, step] of steps) {
-    try {
-      await within(Promise.resolve().then(step), `teardown: ${what}`);
-    } catch (err) {
-      errors.push(err);
-    }
-  }
-  if (errors.length) throw new AggregateError(errors, `teardown failed: ${errors.map(String).join("; ")}`);
+export async function teardownAll(steps: Array<[string, () => unknown]>, stepMs = TEARDOWN_STEP_MS): Promise<void> {
+  const stack = cleanup({ timeoutMs: stepMs, label: "teardown" });
+  // The stack runs newest first; the steps are given in run order.
+  for (const [what, step] of [...steps].reverse()) stack.defer(step, what);
+  await stack.run();
 }
 
 /** Every process descended from `pid` (children before their parents' siblings), read from /proc. */
@@ -308,7 +297,9 @@ export async function startLocalCamelfsHarness(options: HarnessOptions): Promise
       const steps: Array<[string, () => unknown]> = [];
       for (const [vmId, pending] of daemons) {
         steps.push([`stop the daemon for ${vmId}`, async () => {
-          const daemon = await within(pending, `start of the daemon for ${vmId}`).catch(() => undefined);
+          // launch() gives up on a daemon after 10 s and stops it itself; waiting the whole step bound here would
+          // leave no time to stop one that did start.
+          const daemon = await within(pending, `start of the daemon for ${vmId}`, 12_000).catch(() => undefined);
           if (!daemon) return;
           try {
             await stopProcess(daemon.process, false);
