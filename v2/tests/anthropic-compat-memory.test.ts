@@ -382,7 +382,10 @@ describe("Managed Agents compatibility: memory stores", () => {
     assert.equal((versions.at(-1)!.created_by as { type: string }).type, "api_actor");
     assert.match((versions.at(-1)!.created_by as { api_key_id: string }).api_key_id, /\S/);
     assert.equal(versions.at(-1)!.redacted_at, null);
+    // Absent until a redaction: the SDK types `redacted_by` as an actor, never null.
+    assert.ok(!("redacted_by" in versions.at(-1)!), JSON.stringify(versions.at(-1)));
     const first = await client.beta.memoryStores.memoryVersions.retrieve(versions.at(-1)!.id, { memory_store_id: store.id });
+    assert.ok(!("redacted_by" in first), JSON.stringify(first));
     assert.equal(first.content, "Always use tabs.", "retrieve answers view=full: the content as of that version");
     assert.equal((await client.beta.memoryStores.memoryVersions.retrieve(versions[0]!.id, { memory_store_id: store.id })).content, null);
     const created = await client.beta.memoryStores.memoryVersions.list(store.id, { operation: "created", view: "full" });
