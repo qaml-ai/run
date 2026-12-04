@@ -8,6 +8,7 @@ import { ApiError, type AgentUpsertInput, type BuiltinSuite, type CustomToolSpec
 import { REDACTED, redactUrl } from "../../lib/redact.ts";
 import { approvalListMatches } from "../../lib/approval.ts";
 export { REDACTED, redactUrl };
+import { isNonEmptyString, isNumber, isObject as isObj, isString, nonBlankString, stringOrNull, type Json } from "../schema.ts";
 import { invalid, notSupported } from "./errors.ts";
 import { canonicalDomain, domainEntryProblem, pickUserLocation, userLocationProblem } from "../../lib/web-tool-policy.ts";
 import { modelRetiredError, modelRetirement } from "../../model-catalog-data.ts";
@@ -16,7 +17,7 @@ import { assertDelegateAllowed, DELEGATE_TOOL_NAMES, delegateHandleId, type Dele
 import { childThreadId, entryOfChild, type ChildRow, type SessionRosterEntry } from "./multiagent.ts";
 import { attributeOutcomeRun, isOutcomeInput, outcomeEvents, outcomeInputIteration } from "./outcomes.ts";
 
-export type Json = Record<string, unknown>;
+export { isObject as isObj, type Json } from "../schema.ts";
 
 // ---- Ids and time ----
 
@@ -32,7 +33,7 @@ export function newId(prefix: "agent" | "env" | "sesn" | "file" | "sesrsc" | "ou
 }
 
 export function iso(ms: number | null | undefined): string {
-  return new Date(typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? ms : Date.now()).toISOString();
+  return new Date(isNumber(ms) && Number.isFinite(ms) && ms > 0 ? ms : Date.now()).toISOString();
 }
 
 /** Reversible, id-safe encoding of a camelRun tool call id inside an event id. */
@@ -130,7 +131,7 @@ export function normalizeWebToolOptions(name: string, c: Json, at: string): Json
   }
   if (name === "web_fetch" && present("max_content_tokens")) {
     const m = c.max_content_tokens;
-    if (typeof m !== "number" || !Number.isInteger(m) || m < 1) throw invalid(`${at}: web_fetch.max_content_tokens: must be a positive integer`);
+    if (!isNumber(m) || !Number.isInteger(m) || m < 1) throw invalid(`${at}: web_fetch.max_content_tokens: must be a positive integer`);
     out.max_content_tokens = m;
   }
   return out;
@@ -145,7 +146,7 @@ function webToolRules(c: Json): Json | undefined {
     const loc = pickUserLocation(c.user_location);
     if (loc) out.userLocation = loc;
   }
-  if (typeof c.max_content_tokens === "number") out.maxContentTokens = c.max_content_tokens;
+  if (isNumber(c.max_content_tokens)) out.maxContentTokens = c.max_content_tokens;
   return Object.keys(out).length ? out : undefined;
 }
 const CAMEL_TO_TOOLSET: Record<string, string> = Object.fromEntries(
@@ -169,15 +170,20 @@ function policy(input: unknown, fallback: Policy): Policy {
   throw invalid(`Unknown permission_policy type '${String(t)}'`);
 }
 
-function str(v: unknown, field: string, opts?: { optional?: boolean; nullable?: boolean }): string | null | undefined {
-  if (v === undefined && opts?.optional) return undefined;
-  if (v === null && opts?.nullable) return null;
-  if (typeof v !== "string") throw invalid(`${field}: expected a string`);
+function str(v: unknown, field: string): string {
+  if (!isString(v)) throw invalid(`${field}: expected a string`);
   return v;
 }
 
-export function isObj(v: unknown): v is Json {
-  return Boolean(v) && typeof v === "object" && !Array.isArray(v);
+const isToolsetTool = Schema.is(Schema.Literals(TOOLSET_TOOLS));
+const isToolName = Schema.is(Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,64}$/)));
+
+function toolConfig(raw: unknown, fallback: { enabled: boolean; permission_policy: Policy }) {
+  const config = isObj(raw) ? raw : {};
+  return {
+    enabled: Boolean(config.enabled ?? fallback.enabled),
+    permission_policy: policy(config.permission_policy, fallback.permission_policy),
+  };
 }
 
 /** Fills defaults so stored tools have the response shape (`configs` and `default_config` always present). */
@@ -189,52 +195,38 @@ export function normalizeTools(raw: unknown, mcpServerNames: Set<string>): Json[
   for (const [i, t] of raw.entries()) {
     if (!isObj(t)) throw invalid(`tools[${i}]: expected an object`);
     if (t.type === TOOLSET_TYPE) {
-      const def = isObj(t.default_config) ? t.default_config : {};
-      const defaultConfig = {
-        enabled: def.enabled === undefined || def.enabled === null ? true : Boolean(def.enabled),
-        permission_policy: policy(def.permission_policy, { type: "always_allow" }),
-      };
+      const defaultConfig = toolConfig(t.default_config, { enabled: true, permission_policy: { type: "always_allow" } });
       const overrides = new Map<string, Json>();
       for (const c of Array.isArray(t.configs) ? t.configs : []) {
-        if (!isObj(c) || !TOOLSET_TOOLS.includes(c.name as ToolsetTool)) {
+        if (!isObj(c) || !isToolsetTool(c.name)) {
           throw invalid(`tools[${i}].configs: unknown tool '${String((c as Json)?.name)}'`);
         }
-        overrides.set(c.name as string, c);
+        overrides.set(c.name, c);
       }
       const configs = TOOLSET_TOOLS.map((name) => {
         const c = overrides.get(name) ?? {};
-        const cfg: Json = {
-          enabled: c.enabled === undefined || c.enabled === null ? defaultConfig.enabled : Boolean(c.enabled),
-          name,
-          permission_policy: policy(c.permission_policy, defaultConfig.permission_policy),
-          type: name,
-        };
+        const { enabled, permission_policy } = toolConfig(c, defaultConfig);
+        const cfg: Json = { enabled, name, permission_policy, type: name };
         if (WEB_TOOL_OPTIONS[name]) Object.assign(cfg, normalizeWebToolOptions(name, c, `tools[${i}].configs`));
         return cfg;
       });
       out.push({ configs, default_config: defaultConfig, type: TOOLSET_TYPE });
     } else if (t.type === "mcp_toolset") {
-      const server = str(t.mcp_server_name, `tools[${i}].mcp_server_name`)!;
+      const server = str(t.mcp_server_name, `tools[${i}].mcp_server_name`);
       if (!mcpServerNames.has(server)) {
         throw invalid(`tools[${i}]: mcp_server_name '${server}' is not in mcp_servers`);
       }
-      const def = isObj(t.default_config) ? t.default_config : {};
-      const defaultConfig = {
-        enabled: def.enabled === undefined || def.enabled === null ? true : Boolean(def.enabled),
-        permission_policy: policy(def.permission_policy, { type: "always_ask" }),
-      };
+      const defaultConfig = toolConfig(t.default_config, { enabled: true, permission_policy: { type: "always_ask" } });
       const configs = (Array.isArray(t.configs) ? t.configs : []).map((c, j) => {
         if (!isObj(c)) throw invalid(`tools[${i}].configs[${j}]: expected an object`);
-        return {
-          enabled: c.enabled === undefined || c.enabled === null ? defaultConfig.enabled : Boolean(c.enabled),
-          name: str(c.name, `tools[${i}].configs[${j}].name`)!,
-          permission_policy: policy(c.permission_policy, defaultConfig.permission_policy),
-        };
+        const name = str(c.name, `tools[${i}].configs[${j}].name`);
+        const { enabled, permission_policy } = toolConfig(c, defaultConfig);
+        return { enabled, name, permission_policy };
       });
       out.push({ configs, default_config: defaultConfig, mcp_server_name: server, type: "mcp_toolset" });
     } else if (t.type === "custom") {
-      const name = str(t.name, `tools[${i}].name`)!;
-      if (!/^[A-Za-z0-9_-]{1,64}$/.test(name)) {
+      const name = str(t.name, `tools[${i}].name`);
+      if (!isToolName(name)) {
         throw invalid(`tools[${i}].name must match ^[A-Za-z0-9_-]{1,64}$`);
       }
       if (customNames.has(name)) throw invalid(`Duplicate custom tool '${name}'`);
@@ -242,7 +234,7 @@ export function normalizeTools(raw: unknown, mcpServerNames: Set<string>): Json[
       if (!isObj(t.input_schema) || t.input_schema.type !== "object") {
         throw invalid(`tools[${i}].input_schema must be an object schema`);
       }
-      out.push({ description: str(t.description, `tools[${i}].description`)!, input_schema: t.input_schema, name, type: "custom" });
+      out.push({ description: str(t.description, `tools[${i}].description`), input_schema: t.input_schema, name, type: "custom" });
     } else {
       throw invalid(`tools[${i}]: unknown tool type '${String(t.type)}'`);
     }
@@ -262,13 +254,13 @@ export function normalizeMcpServers(raw: unknown, assertUrl?: (url: string) => v
   const seen = new Set<string>();
   return raw.map((s, i) => {
     if (!isObj(s) || s.type !== "url") throw invalid(`mcp_servers[${i}]: only type 'url' is supported`);
-    const name = str(s.name, `mcp_servers[${i}].name`)!;
-    if (!/^[A-Za-z0-9_-]{1,64}$/.test(name) || name.includes("__")) {
+    const name = str(s.name, `mcp_servers[${i}].name`);
+    if (!isToolName(name) || name.includes("__")) {
       throw invalid(`mcp_servers[${i}].name must match ^[A-Za-z0-9_-]{1,64}$ without '__'`);
     }
     if (seen.has(name)) throw invalid(`Duplicate MCP server '${name}'`);
     seen.add(name);
-    const url = str(s.url, `mcp_servers[${i}].url`)!.trim();
+    const url = str(s.url, `mcp_servers[${i}].url`).trim();
     if (url.length > 2048) throw invalid(`mcp_servers[${i}].url is longer than 2048 characters`);
     if (assertUrl) {
       try {
@@ -302,9 +294,9 @@ export function restoreRedactedMcpUrls(incoming: unknown, stored: unknown): unkn
   if (!Array.isArray(incoming) || !Array.isArray(stored)) return incoming;
   const byName = new Map((stored as Json[]).map((s) => [s.name, s.url]));
   return incoming.map((s) => {
-    if (!isObj(s) || typeof s.url !== "string" || !s.url.includes(REDACTED)) return s;
+    if (!isObj(s) || !isString(s.url) || !s.url.includes(REDACTED)) return s;
     const prev = byName.get(s.name);
-    return typeof prev === "string" && redactUrl(prev) === s.url ? { ...s, url: prev } : s;
+    return isString(prev) && redactUrl(prev) === s.url ? { ...s, url: prev } : s;
   });
 }
 
@@ -317,7 +309,7 @@ export function normalizeSkills(raw: unknown): Json[] {
       throw notSupported(`Anthropic prebuilt skills ('${String(s.skill_id)}'); upload it as a camelRun skill and reference it as type 'custom'`);
     }
     if (s.type !== "custom") throw invalid(`skills[${i}]: unknown type '${String(s.type)}'`);
-    return { skill_id: str(s.skill_id, `skills[${i}].skill_id`)!, type: "custom", version: typeof s.version === "string" ? s.version : "latest" };
+    return { skill_id: str(s.skill_id, `skills[${i}].skill_id`), type: "custom", version: stringOrNull(s.version) ?? "latest" };
   });
 }
 
@@ -331,20 +323,17 @@ export function assertManagedModelNotRetired(modelId: string): void {
 }
 
 export function normalizeModel(raw: unknown): Json {
-  if (typeof raw === "string" && raw.trim()) {
-    assertManagedModelNotRetired(raw.trim());
-    return { id: raw.trim() };
-  }
-  if (isObj(raw) && typeof raw.id === "string" && raw.id.trim()) {
-    assertManagedModelNotRetired(raw.id.trim());
-    const out: Json = { id: raw.id.trim() };
-    if (raw.speed === "standard" || raw.speed === "fast") out.speed = raw.speed;
-    if (typeof raw.effort === "string") out.effort = { type: raw.effort };
-    else if (isObj(raw.effort) && typeof raw.effort.type === "string") out.effort = { type: raw.effort.type };
-    if (typeof raw.inference_geo === "string") out.inference_geo = raw.inference_geo;
-    return out;
-  }
-  throw invalid("model: expected a model id or { id }");
+  const model = isObj(raw) ? raw : null;
+  const id = nonBlankString(model ? model.id : raw);
+  if (id === undefined) throw invalid("model: expected a model id or { id }");
+  assertManagedModelNotRetired(id);
+  const out: Json = { id };
+  if (!model) return out;
+  if (model.speed === "standard" || model.speed === "fast") out.speed = model.speed;
+  const effort = isObj(model.effort) ? model.effort.type : model.effort;
+  if (isString(effort)) out.effort = { type: effort };
+  if (isString(model.inference_geo)) out.inference_geo = model.inference_geo;
+  return out;
 }
 
 export function normalizeMetadata(raw: unknown, base: Record<string, string> = {}): Record<string, string> {
@@ -354,7 +343,7 @@ export function normalizeMetadata(raw: unknown, base: Record<string, string> = {
   const out = { ...base };
   for (const [k, v] of Object.entries(raw)) {
     if (v === null) delete out[k];
-    else if (typeof v === "string") out[k] = v;
+    else if (isString(v)) out[k] = v;
     else throw invalid(`metadata.${k}: values must be strings`);
   }
   if (Object.keys(out).length > 16) throw invalid("metadata: at most 16 keys");
@@ -667,7 +656,7 @@ export function revisionClassifier(agent: Json, revisions: ToolRevision[] | unde
 }
 
 function textBlocks(text: unknown): Json[] {
-  return typeof text === "string" && text.length > 0 ? [{ text, type: "text" }] : [];
+  return isNonEmptyString(text) ? [{ text, type: "text" }] : [];
 }
 
 /**
@@ -741,9 +730,9 @@ export const UPLOAD_PATH_PREFIX = ".cma-uploads/";
 function userContent(content: Json): Json[] {
   const files = Array.isArray(content.files) ? (content.files as Array<{ path?: unknown }>) : [];
   const uploads = files
-    .map((f) => (typeof f.path === "string" && f.path.startsWith(UPLOAD_PATH_PREFIX) ? f.path : null))
+    .map((f) => (isString(f.path) && f.path.startsWith(UPLOAD_PATH_PREFIX) ? f.path : null))
     .filter((p): p is string => p !== null);
-  let text = typeof content.text === "string" ? content.text : "";
+  let text = stringOrNull(content.text) ?? "";
   if (uploads.length === 0) return textBlocks(text);
   const lines = text.split("\n").filter((line) => !uploads.some((p) => line.startsWith(`Workspace attachment ${JSON.stringify(p)} `)));
   text = lines.join("\n");
@@ -812,7 +801,7 @@ export function buildSessionEvents(input: {
   const children = input.children ?? [];
   /** A child by handle, child agent id or key. */
   const childBy = (ref: unknown): ChildRow | null =>
-    typeof ref === "string" ? (children.find((c) => c.id === ref || c.childAgentId === ref || c.childAgentKey === ref) ?? null) : null;
+    isString(ref) ? (children.find((c) => c.id === ref || c.childAgentId === ref || c.childAgentKey === ref) ?? null) : null;
   const nameOf = (child: ChildRow | null, fallback: string): string =>
     (child && roster ? entryOfChild(roster, child)?.name : undefined) ?? fallback;
   const clsAt = revisionClassifier(input.agent, input.toolRevisions);
@@ -831,7 +820,7 @@ export function buildSessionEvents(input: {
   const emittedOutcome = new Set<string>();
   let tail: HistoryTail | null = input.tail ?? null;
   const thread = {
-    agent_name: typeof input.agent.name === "string" ? input.agent.name : "agent",
+    agent_name: stringOrNull(input.agent.name) ?? "agent",
     session_thread_id: view?.threadId ?? primaryThreadId(input.sessionId ?? "sesn_primary"),
   };
   // Cumulative usage at the end of a run: every run that started no later than it (camelRun's recent-run window).
@@ -942,7 +931,7 @@ export function buildSessionEvents(input: {
    */
   const delegationCall = (callId: string, name: string, args: Json, runId: string, at: string) => {
     const key = encodeCallId(callId);
-    const prompt = typeof args.prompt === "string" ? args.prompt : "";
+    const prompt = stringOrNull(args.prompt) ?? "";
     if (name === "delegate" || name === "spawn_agent") {
       let slug: string;
       try {
@@ -968,24 +957,24 @@ export function buildSessionEvents(input: {
   /** A child's report (from `delegate`, `wait_agent`, or `send_message` with `wait`): the message received, then idle. */
   const delegationResult = (callId: string, name: string, text: unknown, at: string) => {
     if (name === "spawn_agent") return;
-    let res: Json | null = null;
+    let res: Json;
     try {
-      const parsed = JSON.parse(String(text ?? ""));
-      res = isObj(parsed) ? parsed : null;
+      const parsed: unknown = JSON.parse(String(text ?? ""));
+      if (!isObj(parsed)) return;
+      res = parsed;
     } catch {
-      res = null;
+      return;
     }
-    if (!res) return;
     const status = res.status;
     if (status !== "completed" && status !== "failed" && status !== "cancelled") return;
     // `delegate` returns the handle; `wait_agent` and `send_message` return the child's run record.
     const child = childBy(name === "delegate" ? res.id : res.agentId) ?? childBy(res.childAgentId);
-    const handle = name === "delegate" && typeof res.id === "string" ? res.id : child?.id;
+    const handle = name === "delegate" && isString(res.id) ? res.id : child?.id;
     if (!handle) return;
     const tid = childThreadId(handle);
     const agentName = nameOf(child, child?.childAgentKey ?? "agent");
     const key = encodeCallId(callId);
-    const reply = typeof res.text === "string" ? res.text : "";
+    const reply = stringOrNull(res.text) ?? "";
     if (status === "completed" && reply) {
       events.push({ id: `sevt_xm${key}`, content: textBlocks(reply), from_agent_name: agentName, from_session_thread_id: tid, processed_at: at, type: "agent.thread_message_received" });
     }
@@ -1052,10 +1041,10 @@ export function buildSessionEvents(input: {
       if (start) events.push(start);
       // Anthropic: a request that thought sends one `agent.thinking` (a progress signal, no thinking content) before its
       // `agent.message`. camelRun keeps the thinking blocks private; `content.thinking` counts them.
-      if (start && typeof msg.content.thinking === "number" && msg.content.thinking > 0) {
+      if (start && isNumber(msg.content.thinking) && msg.content.thinking > 0) {
         events.push({ id: agentThinkingId(msg, prev), processed_at: iso(at), type: "agent.thinking" });
       }
-      if (typeof text === "string" && text) {
+      if (isNonEmptyString(text)) {
         events.push({ id: agentMessageId(messageIds, msg, prev), content: textBlocks(text), processed_at: iso(at), type: "agent.message" });
       }
       if (start) {
@@ -1202,7 +1191,7 @@ export function buildSessionEvents(input: {
 /** A run's running time in ms: camelRun's agent time (`agentMs`), else its wall-clock span for runs that predate it. */
 /** A run's agent time, or null when it has none recorded (wall clock is not agent time, so it is not used instead). */
 export function runActiveMs(r: RunRecord): number | null {
-  if (typeof r.usage?.agentMs === "number" && Number.isFinite(r.usage.agentMs)) return Math.max(0, r.usage.agentMs);
+  if (isNumber(r.usage?.agentMs) && Number.isFinite(r.usage.agentMs)) return Math.max(0, r.usage.agentMs);
   return null;
 }
 
@@ -1262,7 +1251,7 @@ export function promptFromContent(content: unknown): string {
   const parts: string[] = [];
   for (const block of content) {
     if (!isObj(block)) throw invalid("content blocks must be objects");
-    if (block.type === "text" && typeof block.text === "string") parts.push(block.text);
+    if (block.type === "text" && isString(block.text)) parts.push(block.text);
     else throw notSupported(`'${String(block.type)}' content blocks in user.message (send text blocks)`);
   }
   return parts.join("\n\n");
@@ -1279,9 +1268,9 @@ export const MAX_TOOL_RESULT_CHARS = 1_000_000;
 export function toolResultAnswer(content: unknown, isError: unknown): { content: Json[]; is_error: boolean } {
   const blocks = Array.isArray(content) ? content.filter(isObj) : [];
   const out: Json[] = blocks.map((b) => {
-    if (b.type === "text" && typeof b.text === "string") return { type: "text", text: b.text };
+    if (b.type === "text" && isString(b.text)) return { type: "text", text: b.text };
     const src = isObj(b.source) ? b.source : null;
-    if (b.type === "image" && src?.type === "base64" && typeof src.data === "string" && typeof src.media_type === "string") {
+    if (b.type === "image" && src?.type === "base64" && isString(src.data) && isString(src.media_type)) {
       return { type: "image", data: src.data, mimeType: src.media_type };
     }
     return { type: "text", text: JSON.stringify(b) };

@@ -31,7 +31,6 @@ import {
   identifyCallerEffect,
   mintAccessKeyId,
   mintSecretAccessKey,
-  requireAgentCoreScope,
   sealAccessKey,
 } from "./caller.ts";
 import { BodyTooLargeError, readBytesLimitedEffect, readTextLimitedEffect } from "./body.ts";
@@ -39,9 +38,10 @@ import { AwsError, awsErrorResponse, compatFailure, extractCompatError, toAwsErr
 import { readImportBodyEffect, runAgentCoreImportEffect, type InternalFetch } from "./importer.ts";
 import { CONTROL_PLANE_HANDLERS, DATA_PLANE_HANDLERS, type OpContext } from "./memory.ts";
 import { CONTROL_PLANE_OPERATIONS, DATA_PLANE_OPERATIONS } from "./operations.ts";
-import { keyManagerRefusal } from "./policy.ts";
+import { assertFacadeCaller, keyManagerRefusal } from "./policy.ts";
 import { parseSigV4Authorization } from "./sigv4.ts";
 import type { JsonObject } from "./store.ts";
+import { decodeJsonObject, strictBearer } from "../request.ts";
 
 export const DATA_PREFIX = "/agentcore";
 export const CONTROL_PREFIX = "/agentcore/control";
@@ -91,7 +91,7 @@ function compile(ops: ReadonlyArray<readonly [string, string, string]>): Compile
 const DATA_OPS = compile(DATA_PLANE_OPERATIONS);
 const CONTROL_OPS = compile(CONTROL_PLANE_OPERATIONS);
 
-export function matchOperation(plane: "data" | "control", method: string, path: string): { name: string; params: Record<string, string> } | null {
+function matchOperation(plane: "data" | "control", method: string, path: string): { name: string; params: Record<string, string> } | null {
   for (const op of plane === "data" ? DATA_OPS : CONTROL_OPS) {
     if (op.method !== method) continue;
     const m = op.re.exec(path || "/");
@@ -132,10 +132,6 @@ async function accountIdFor(tenantId: string): Promise<string> {
   return (n % 900_000_000_000n + 100_000_000_000n).toString();
 }
 
-const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
-const isObject = (value: unknown): value is Record<string, unknown> =>
-  value !== null && typeof value === "object" && !Array.isArray(value);
-
 const readBody = Effect.fn("AgentCore.readBody")((req: Request) => readBytesLimitedEffect(req, MAX_BODY).pipe(
   Effect.mapError((err) => err instanceof BodyTooLargeError
     ? new AwsError(413, "ValidationException", `Request body over ${MAX_BODY} bytes`, "FieldValidationFailed")
@@ -158,13 +154,11 @@ const handleAwsEffect = Effect.fn("AgentCore.handleAws")(function*(
     const alt = Object.hasOwn(ALTERNATIVES, op.name) ? ALTERNATIVES[op.name] : undefined;
     return yield* Effect.fail(new AwsError(501, "NotImplementedException", `camelRun's AgentCore facade does not implement ${op.name}.${alt ? ` Instead, ${alt}.` : " See the camelRun guide docs/guides/migrate-from-bedrock-agentcore.md."}`));
   }
-  requireAgentCoreScope(caller.auth, handler.write);
+  assertFacadeCaller(caller.auth, handler.write);
   let json: JsonObject = {};
   if (body.byteLength) {
     const malformed = () => new AwsError(400, "ValidationException", "Request body must be a JSON object", "CannotParse");
-    const parsed = yield* decodeJson(new TextDecoder().decode(body)).pipe(Effect.mapError(malformed));
-    if (!isObject(parsed)) return yield* Effect.fail(malformed());
-    json = parsed as JsonObject;
+    json = (yield* decodeJsonObject(new TextDecoder().decode(body), malformed)) as JsonObject;
   }
   const auth = request.headers.get("authorization") ?? "";
   const region = parseSigV4Authorization(auth)?.region ?? "us-east-1";
@@ -192,9 +186,9 @@ function handleAws(request: Request, env: Env, plane: "data" | "control", prefix
 }
 
 function bearerOf(req: Request): string {
-  const m = /^Bearer\s+(\S+)$/i.exec(req.headers.get("authorization") ?? "");
-  if (!m) throw new ApiError(401, "unauthorized", "Missing Bearer token");
-  return m[1]!;
+  const bearer = strictBearer(req);
+  if (bearer === null) throw new ApiError(401, "unauthorized", "Missing Bearer token");
+  return bearer;
 }
 
 async function internalJson(internal: InternalFetch, env: Env, ctx: ExecutionContext, origin: string, bearer: string, method: string, path: string, body?: unknown) {
@@ -218,6 +212,13 @@ function camelError(err: unknown): Response {
   return errorResponse(500, "internal_error", "Internal error");
 }
 
+const isAccessKeyName = Schema.is(Schema.String.check(
+  Schema.isMaxLength(100),
+  Schema.makeFilter((name) => !!name.trim() && !/[\u0000-\u001f]/.test(name)),
+));
+const isScopeList = Schema.is(Schema.mutable(Schema.Array(Schema.String.check(Schema.isPattern(/^[a-z*][a-z0-9:*_-]{0,63}$/i))))
+  .check(Schema.isBetweenLength(1, 32)));
+
 const accessKeyBody = Effect.fn("AgentCore.accessKeyBody")(function*(request: Request) {
   const text = yield* readTextLimitedEffect(request, MAX_ACCESS_KEY_BODY).pipe(Effect.mapError((err) =>
     err instanceof BodyTooLargeError
@@ -225,25 +226,13 @@ const accessKeyBody = Effect.fn("AgentCore.accessKeyBody")(function*(request: Re
       : compatFailure(err),
   ));
   const invalid = (message: string) => new BadRequestError({ code: "invalid_request", message });
-  let body: Record<string, unknown> = {};
-  if (text.trim()) {
-    const parsed = yield* decodeJson(text).pipe(Effect.mapError(() => invalid("Body must be a JSON object")));
-    if (!isObject(parsed)) return yield* Effect.fail(invalid("Body must be a JSON object"));
-    body = parsed;
-  }
-  let name = "agentcore-sigv4";
-  if (body.name !== undefined) {
-    if (typeof body.name !== "string" || !body.name.trim() || body.name.length > 100 || /[\u0000-\u001f]/.test(body.name)) return yield* Effect.fail(invalid("`name` must be 1 to 100 printable characters"));
-    name = body.name.trim();
-  }
-  let scopes = ["agentcore:*"];
-  if (body.scopes !== undefined) {
-    if (!Array.isArray(body.scopes) || body.scopes.length === 0 || body.scopes.length > 32 || !body.scopes.every((x) => typeof x === "string" && /^[a-z*][a-z0-9:*_-]{0,63}$/i.test(x))) {
-      return yield* Effect.fail(invalid("`scopes` must be a list of 1 to 32 scope names"));
-    }
-    scopes = body.scopes as string[];
-  }
-  return { name, scopes };
+  const body: Record<string, unknown> = text.trim()
+    ? yield* decodeJsonObject(text, () => invalid("Body must be a JSON object"))
+    : {};
+  const { name, scopes } = body;
+  if (name !== undefined && !isAccessKeyName(name)) return yield* Effect.fail(invalid("`name` must be 1 to 100 printable characters"));
+  if (scopes !== undefined && !isScopeList(scopes)) return yield* Effect.fail(invalid("`scopes` must be a list of 1 to 32 scope names"));
+  return { name: name?.trim() ?? "agentcore-sigv4", scopes: scopes ?? ["agentcore:*"] };
 });
 
 const handleAccessKeys = Effect.fn("AgentCore.handleAccessKeys")(function*(

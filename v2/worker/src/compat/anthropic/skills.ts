@@ -19,6 +19,9 @@
  * SKILL.md, path segments of letters, digits, `.`, `_` and `-`). Every refusal names its rule.
  */
 import { json } from "../../api/support.ts";
+import { readResponseBytesBounded, ResponseTooLargeError } from "../../lib/egress.ts";
+import { limitQuery } from "../http.ts";
+import { isString, stringOrNull } from "../schema.ts";
 import type { AddCompatRoute, AuthenticatedRoute, CompatRequest as C } from "./routes.ts";
 import { parseSkillFrontmatter, SKILL_MAX_BYTES, SKILL_MAX_FILES, utf8ByteLength, validateSkillFilePath } from "../../skills.ts";
 import { isMissingRpcMethod } from "../../tenant-rpc.ts";
@@ -120,27 +123,10 @@ async function readForm(c: C): Promise<FormData> {
   if (Number.isFinite(declared) && declared > max) throw tooLarge();
   const type = req.headers.get("content-type") ?? "";
   if (!/^multipart\/form-data/i.test(type)) throw invalid("Send the skill as multipart/form-data with one 'files[]' part per file");
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  if (req.body) {
-    const reader = req.body.getReader();
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > max) {
-        await reader.cancel().catch(() => {});
-        throw tooLarge();
-      }
-      chunks.push(value);
-    }
-  }
-  const buf = new Uint8Array(total);
-  let off = 0;
-  for (const ch of chunks) {
-    buf.set(ch, off);
-    off += ch.byteLength;
-  }
+  const buf = await readResponseBytesBounded(new Response(req.body), max).catch((error: unknown) => {
+    if (error instanceof ResponseTooLargeError) throw tooLarge();
+    throw error;
+  });
   try {
     return await new Response(buf, { headers: { "content-type": type } }).formData();
   } catch {
@@ -175,10 +161,10 @@ export async function parseSkillUpload(c: C, opts: { allowDisplayName: boolean }
   let displayName: string | null = null;
   for (const [key, value] of form.entries()) {
     if (key === "files[]" || key === "files") {
-      if (typeof value === "string") throw invalid("files: each part must be a file, not a text field");
+      if (isString(value)) throw invalid("files: each part must be a file, not a text field");
       parts.push({ path: cleanPath(value.name), file: value });
     } else if (key === "display_name" && opts.allowDisplayName) {
-      if (typeof value !== "string") throw invalid("display_name: expected a string");
+      if (!isString(value)) throw invalid("display_name: expected a string");
       displayName = value;
     } else {
       throw invalid(`Failed to parse request body: unknown field "${key}"`);
@@ -268,16 +254,22 @@ export async function parseSkillUpload(c: C, opts: { allowDisplayName: boolean }
 
 // ---- Objects ----
 
+type SkillStore = Pick<Tenant, "compatGet">;
+
+async function getSkill(tenant: SkillStore, id: string): Promise<SkillDoc | null> {
+  return SKILL_ID_RE.test(id) ? (await tenant.compatGet(NS_SKILL, id)) as SkillDoc | null : null;
+}
+
 async function loadSkill(deps: SkillDeps, id: string): Promise<SkillDoc> {
-  const doc = SKILL_ID_RE.test(id) ? ((await deps.tenant.compatGet(NS_SKILL, id)) as SkillDoc | null) : null;
+  const doc = await getSkill(deps.tenant, id);
   if (!doc) throw notFound("Skill", id);
   return doc;
 }
 
-async function loadVersion(deps: SkillDeps, skill: SkillDoc, version: string): Promise<VersionDoc> {
+async function loadVersion(tenant: SkillStore, skill: SkillDoc, version: string, label = version, skillId = skill.skill.id): Promise<VersionDoc> {
   const id = version === "latest" ? String(skill.skill.latest_version_id) : version;
-  const doc = VERSION_ID_RE.test(id) ? ((await deps.tenant.compatGet(NS_SKILL_VERSION, id)) as VersionDoc | null) : null;
-  if (!doc || doc.version.skill_id !== skill.skill.id) throw notFound("Skill version", version);
+  const doc = VERSION_ID_RE.test(id) ? (await tenant.compatGet(NS_SKILL_VERSION, id)) as VersionDoc | null : null;
+  if (!doc || doc.version.skill_id !== skillId) throw notFound("Skill version", label);
   return doc;
 }
 
@@ -304,11 +296,6 @@ async function putVersion(deps: SkillDeps, skillId: string, upload: ParsedUpload
   return doc;
 }
 
-async function newestVersion(deps: SkillDeps, skillId: string, limit = 1): Promise<VersionDoc[]> {
-  const page = await deps.tenant.compatList(NS_SKILL_VERSION, { parent: skillId, limit, order: "desc" });
-  return page.docs as VersionDoc[];
-}
-
 async function deleteVersionDoc(deps: SkillDeps, doc: VersionDoc): Promise<void> {
   await deps.v2("DELETE", `/v2/skills/${doc.slug}`);
   await deps.tenant.compatDelete(NS_SKILL_VERSION, String(doc.version.id));
@@ -328,14 +315,9 @@ export async function resolveSkillRefs(
   const refs = (Array.isArray(skills) ? skills : []) as Json[];
   return Promise.all(refs.map(async (ref, i) => {
     const id = String(ref.skill_id);
-    const version = typeof ref.version === "string" ? ref.version : "latest";
-    const doc = SKILL_ID_RE.test(id) ? ((await deps.tenant.compatGet(NS_SKILL, id)) as SkillDoc | null) : null;
-    if (doc) {
-      const versionId = version === "latest" ? String(doc.skill.latest_version_id) : version;
-      const v = VERSION_ID_RE.test(versionId) ? ((await deps.tenant.compatGet(NS_SKILL_VERSION, versionId)) as VersionDoc | null) : null;
-      if (!v || v.version.skill_id !== id) throw notFound("Skill version", `${id}@${version}`);
-      return v.slug;
-    }
+    const version = stringOrNull(ref.version) ?? "latest";
+    const doc = await getSkill(deps.tenant, id);
+    if (doc) return (await loadVersion(deps.tenant, doc, version, `${id}@${version}`, id)).slug;
     // Not a facade skill: an Anthropic-style id must name an existing camelRun skill of that slug, else it is missing.
     if (id.startsWith("skill_") && !(await deps.camelSkillExists(id))) {
       throw notFound("Skill", id);
@@ -352,11 +334,7 @@ export async function resolveSkillRefs(
 // ---- Routes ----
 
 function limitOf(c: C): number {
-  const raw = c.query("limit");
-  if (raw === undefined) return 20;
-  const n = Number(raw);
-  if (!Number.isInteger(n) || n < 1 || n > 1000) throw invalid("limit must be 1..1000");
-  return n;
+  return limitQuery(c.query("limit"), 20, 1000, () => invalid("limit must be 1..1000"));
 }
 
 function pageOf(c: C): string | undefined {
@@ -414,9 +392,9 @@ export function mountSkillRoutes<X>(
     const skillId = String(skill.skill.id);
     // As at Anthropic (non-beta): deleting a skill deletes all of its versions.
     for (;;) {
-      const batch = await newestVersion(d, skillId, 100);
-      for (const v of batch) await deleteVersionDoc(d, v);
-      if (batch.length < 100) break;
+      const { docs } = await d.tenant.compatList(NS_SKILL_VERSION, { parent: skillId, limit: 100, order: "desc" });
+      for (const v of docs) await deleteVersionDoc(d, v as VersionDoc);
+      if (docs.length < 100) break;
     }
     await d.tenant.compatDelete(NS_SKILL, skillId);
     return json({ id: skillId, type: "skill_deleted" });
@@ -446,14 +424,14 @@ export function mountSkillRoutes<X>(
     const d = deps(c, x);
     const skill = await loadSkill(d, id(c));
     // `latest` resolves to the newest version, as at Anthropic.
-    return json((await loadVersion(d, skill, c.params.version ?? "")).version);
+    return json((await loadVersion(d.tenant, skill, c.params.version ?? "")).version);
   }));
   add("DELETE", "/v1/skills/:id/versions/:version", route(write, async (c, x) => {
     const d = deps(c, x);
     const skill = await loadSkill(d, id(c));
     const raw = c.params.version ?? "";
     if (raw === "latest") throw notFound("Skill version", raw);
-    const version = await loadVersion(d, skill, raw);
+    const version = await loadVersion(d.tenant, skill, raw);
     // The minimum count, the delete and moving `latest` are one TenantDO transaction: two concurrent deletes of a
     // skill's two versions are one success and one refusal, never a skill with no version (#1447).
     let result: Awaited<ReturnType<Tenant["compatDeleteSkillVersion"]>>;

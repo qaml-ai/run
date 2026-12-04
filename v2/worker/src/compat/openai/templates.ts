@@ -17,8 +17,8 @@ import * as Schema from "effect/Schema";
 import { HttpServerResponse } from "effect/http";
 import { domainFailure, legacy } from "../../api/support.ts";
 import { randomId } from "../../crypto.ts";
-import { isDomainError, toApiError } from "../../effect/errors.ts";
 import { hostMatches } from "../../lib/network-policy.ts";
+import { isObject as isObj } from "../schema.ts";
 import { invalid, OpenAICompatError, unsupported } from "./errors.ts";
 import { loadFileEffect } from "./files.ts";
 import { normalizeEnvironmentNetwork, normalizeHostedEnvironment, nowSec, parseEnvironmentFiles, type Json } from "./mapping.ts";
@@ -62,19 +62,6 @@ function templateFailure(cause: unknown) {
 
 function templateSync<A>(run: () => A) {
   return Effect.try({ try: run, catch: templateFailure });
-}
-
-function runTemplateEffect<A, E>(effect: Effect.Effect<A, E>): Promise<A> {
-  return Effect.runPromise(effect.pipe(Effect.mapError((error) => {
-    if (!isDomainError(error)) return error;
-    return error._tag === "InternalDefectError" && error.code === "internal_error" && error.legacyStatus === undefined
-      ? error.cause
-      : toApiError(error);
-  })));
-}
-
-function isObj(v: unknown): v is Json {
-  return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
 /** Moves an error's `param` from `environment.x` (as `normalizeHostedEnvironment` names it) to the template's `x`. */
@@ -202,10 +189,6 @@ function networkWithin(asked: ReturnType<typeof normalizeEnvironmentNetwork>, ba
  * template's configuration with each field the request gives (not omitted, not null) in its place. A `network`
  * broader than the template's is a 400. Without `environment_template_id`, `raw` itself.
  */
-export function expandEnvironmentTemplate(ctx: Ctx, raw: unknown, param: string): Promise<unknown> {
-  return runTemplateEffect(expandEnvironmentTemplateEffect(ctx, raw, param));
-}
-
 export const expandEnvironmentTemplateEffect = Effect.fn("OpenAITemplate.expand")(function*(ctx: Ctx, raw: unknown, param: string) {
   if (!isObj(raw) || raw.type !== "openai_hosted" || raw.environment_template_id === undefined || raw.environment_template_id === null) return raw;
   const id = raw.environment_template_id;

@@ -28,7 +28,8 @@ import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 import { DoSqlite, SqlStorageError } from "../../effect/do-sqlite.ts";
 import type { Env } from "../../types.ts";
-import { decodeCursor, encodeCursor, encodeOffset } from "./cursor.ts";
+import { jsonBytes } from "./body.ts";
+import { decodeCursor, encodeCursor, encodeOffset, type Pos } from "./cursor.ts";
 
 export { decodeCursor, decodeToken, encodeCursor, encodeOffset } from "./cursor.ts";
 
@@ -164,7 +165,6 @@ export function newEventId(tsMs: number): string {
 }
 
 const utf8 = new TextEncoder();
-const jsonBytes = (v: unknown) => utf8.encode(JSON.stringify(v) ?? "").byteLength;
 
 const STOP = new Set(["the", "a", "an", "and", "or", "of", "to", "in", "is", "are", "was", "for", "on", "with", "what", "who", "does", "do", "i", "my", "me", "you", "it", "that", "this"]);
 export function queryTerms(text: string): string[] {
@@ -243,6 +243,14 @@ export function namespaceSql(namespace: string | undefined, namespacePath: strin
 
 const EVENT_COLS = "seq, memory_id, actor_id, session_id, event_id, event_ts, branch_name, branch_root, metadata";
 const RECORD_COLS = "r.seq, r.record_id, r.strategy_id, r.namespace, r.text, r.metadata, r.created_at, r.ts, r.expires_at";
+
+/** The extra row is a lookahead; the token starts after the last returned row. */
+function keysetPage<A>(rows: readonly A[], max: number, kind: string, position: (last: A) => Pos) {
+  const page = rows.slice(0, max);
+  const last = page.at(-1);
+  const token = rows.length > max && last !== undefined ? { nextToken: encodeCursor(kind, position(last)) } : {};
+  return { page, token };
+}
 
 interface QueryStats { rowsRead: number; rowsReturned: number; bytes: number }
 
@@ -432,10 +440,7 @@ export class AgentCoreDO extends DurableObject<Env> {
     this.schema();
     const existing = this.exec(`SELECT json FROM ac_memories WHERE memory_id = ?`, mem.id)[0];
     if (existing) return { memory: decodeMemory(existing.json), created: false };
-    const n = this.count(`SELECT COUNT(*) AS n FROM ac_memories`);
-    if (n >= LIMITS.memoriesPerTenant) throw new Error("memory_limit");
-    if (jsonBytes(mem) > LIMITS.memoryResourceBytes) throw new Error("memory_resource_too_large");
-    this.exec(`INSERT INTO ac_memories (memory_id, json, created_at, etag) VALUES (?, ?, ?, ?)`, mem.id, JSON.stringify(withoutEtag(mem)), mem.createdAt, newEtag());
+    this.insertMemory(mem);
     await this.armCleanup();
     return { memory: mem, created: true };
   }
@@ -454,14 +459,18 @@ export class AgentCoreDO extends DurableObject<Env> {
         const from = decodeMemory(existing.json).importedFrom ?? null;
         return from === mem.importedFrom ? { status: "same" as const } : { status: "conflict" as const, importedFrom: from };
       }
-      const n = this.count(`SELECT COUNT(*) AS n FROM ac_memories`);
-      if (n >= LIMITS.memoriesPerTenant) throw new Error("memory_limit");
-      if (jsonBytes(mem) > LIMITS.memoryResourceBytes) throw new Error("memory_resource_too_large");
-      this.exec(`INSERT INTO ac_memories (memory_id, json, created_at, etag) VALUES (?, ?, ?, ?)`, mem.id, JSON.stringify(withoutEtag(mem)), mem.createdAt, newEtag());
+      this.insertMemory(mem);
       return { status: "created" as const };
     }));
     if (result.status === "created") await this.armCleanup();
     return result;
+  }
+
+  private insertMemory(mem: MemoryResource): void {
+    const n = this.count(`SELECT COUNT(*) AS n FROM ac_memories`);
+    if (n >= LIMITS.memoriesPerTenant) throw new Error("memory_limit");
+    if (jsonBytes(mem) > LIMITS.memoryResourceBytes) throw new Error("memory_resource_too_large");
+    this.exec(`INSERT INTO ac_memories (memory_id, json, created_at, etag) VALUES (?, ?, ?, ?)`, mem.id, JSON.stringify(withoutEtag(mem)), mem.createdAt, newEtag());
   }
 
   /** The memory's import source, or undefined if it does not exist (null if it was not imported). */
@@ -653,9 +662,8 @@ export class AgentCoreDO extends DurableObject<Env> {
       ...binds, max + 1,
     );
     this.report("ListEvents");
-    const page = rows.slice(0, max);
-    const last = page[page.length - 1];
-    return { events: page.map((r) => this.rowToEvent(r)), ...(rows.length > max && last ? { nextToken: encodeCursor("events", [Number(last.event_ts), Number(last.seq)]) } : {}) };
+    const { page, token } = keysetPage(rows, max, "events", (last) => [Number(last.event_ts), Number(last.seq)]);
+    return { events: page.map((r) => this.rowToEvent(r)), ...token };
   }
 
   async listActors(memoryId: string, nextToken: string | undefined, max: number): Promise<{ actors: string[]; nextToken?: string } | null> {
@@ -681,9 +689,8 @@ export class AgentCoreDO extends DurableObject<Env> {
       memoryId, actorId, cutoff, ...(after ? [after[0]!, after[0]!, after[1]!] : []), max + 1,
     ).map((r) => ({ sessionId: String(r.session_id), createdAt: Number(r.created) }));
     this.report("ListSessions");
-    const items = rows.slice(0, max);
-    const last = items[items.length - 1];
-    return { sessions: items, ...(rows.length > max && last ? { nextToken: encodeCursor("sessions", [last.createdAt, last.sessionId]) } : {}) };
+    const { page, token } = keysetPage(rows, max, "sessions", (last) => [last.createdAt, last.sessionId]);
+    return { sessions: page, ...token };
   }
 
   // ---- memory records ----
@@ -794,9 +801,8 @@ export class AgentCoreDO extends DurableObject<Env> {
     const max = Math.min(f.maxResults, LIMITS.pageMax);
     const rows = this.q(`SELECT ${RECORD_COLS} FROM ac_records r WHERE ${where.join(" AND ")} ORDER BY r.created_at DESC, r.seq DESC LIMIT ?`, ...binds, max + 1);
     this.report("ListMemoryRecords");
-    const page = rows.slice(0, max);
-    const last = page[page.length - 1];
-    return { records: page.map((r) => this.rowToRecord(r)), ...(rows.length > max && last ? { nextToken: encodeCursor("records", [Number(last.created_at), Number(last.seq)]) } : {}) };
+    const { page, token } = keysetPage(rows, max, "records", (last) => [Number(last.created_at), Number(last.seq)]);
+    return { records: page.map((r) => this.rowToRecord(r)), ...token };
   }
 
   /**

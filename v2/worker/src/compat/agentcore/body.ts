@@ -58,10 +58,6 @@ export const readTextLimitedEffect = Effect.fn("AgentCore.readTextLimited")(
   (source: WebBody, max: number) => Effect.map(readBytesLimitedEffect(source, max), (bytes) => new TextDecoder().decode(bytes)),
 );
 
-export function readTextLimited(source: WebBody, max: number): Promise<string> {
-  return Effect.runPromise(readTextLimitedEffect(source, max));
-}
-
 const enc = new TextEncoder();
 /** UTF-8 byte length of a string. */
 export function utf8Bytes(s: string): number {

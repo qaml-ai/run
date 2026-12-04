@@ -22,11 +22,11 @@
  */
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { abuseMeteredBucket } from "../../abuse-storage.ts";
 import { CamelFsClient } from "../../camelfs.ts";
 import { sha256Hex } from "../../crypto.ts";
 import type { Env } from "../../types.ts";
-import { CompatError, compatIO, compatSync, invalid, notFound, runCompat } from "./errors.ts";
+import { fileBucket, fileObjectKey, storeUploadedFile, type FileTenant } from "../files.ts";
+import { CompatError, compatIO, compatSync, invalid, notFound, toCompatFailure } from "./errors.ts";
 import { newId, type Json } from "./mapping.ts";
 
 export const NS_FILE = "cma.file";
@@ -60,24 +60,10 @@ interface OutputSource extends CommittedSource {
   hash: string;
 }
 
-type Tenant = {
-  compatGet(namespace: string, id: string): Promise<Record<string, unknown> | null>;
-  compatPut(
-    namespace: string,
-    id: string,
-    doc: Record<string, unknown>,
-    parent?: string | null,
-    opts?: { ifAbsent?: boolean },
-  ): Promise<unknown>;
-  compatDelete(namespace: string, id: string): Promise<boolean>;
-};
-
-function bucket(env: Env, tenantId: string): R2Bucket {
-  if (!env.MEDIA_BUCKET) throw new CompatError(503, "api_error", "File storage is not configured on this deployment (MEDIA_BUCKET)");
-  return abuseMeteredBucket(env, tenantId, env.MEDIA_BUCKET);
-}
-
-const fileKey = (tenantId: string, fileId: string) => `cma-files/${tenantId}/${fileId}`;
+type Tenant = FileTenant;
+const bucket = (env: Env, tenantId: string) => fileBucket(env, tenantId,
+  () => new CompatError(503, "api_error", "File storage is not configured on this deployment (MEDIA_BUCKET)"));
+const fileKey = (tenantId: string, id: string) => fileObjectKey("cma", tenantId, id);
 const isFilename = Schema.is(Schema.String.check(
   Schema.isMinLength(1),
   Schema.isMaxLength(255),
@@ -122,7 +108,6 @@ export const putFileEffect = Effect.fn("AnthropicFiles.putFile")(function*(
   const now = Date.now();
   const storage = yield* compatSync(() => bucket(env, tenantId));
   const key = fileKey(tenantId, id);
-  yield* compatIO(() => storage.put(key, input.bytes, { httpMetadata: { contentType: input.mimeType } }));
   const file: Json = {
     id,
     type: "file",
@@ -134,15 +119,9 @@ export const putFileEffect = Effect.fn("AnthropicFiles.putFile")(function*(
     scope: input.scopeSessionId ? { id: input.scopeSessionId, type: "session" } : null,
     size_bytes: input.bytes.byteLength,
   };
-  yield* compatIO(() => tenant.compatPut(NS_FILE, id, { file }, input.scopeSessionId ?? null)).pipe(
-    Effect.onError(() => compatIO(() => storage.delete(key)).pipe(Effect.ignore)),
-  );
+  yield* storeUploadedFile(storage, key, input, () => tenant.compatPut(NS_FILE, id, { file }, input.scopeSessionId ?? null), toCompatFailure);
   return file;
 }, Effect.uninterruptible);
-
-export function putFile(env: Env, tenant: Tenant, tenantId: string, input: FileInput): Promise<Json> {
-  return runCompat(putFileEffect(env, tenant, tenantId, input));
-}
 
 /** A file's metadata, or Anthropic's not-found error (`File \`file_…\` not found.`). */
 export const loadFileEffect = Effect.fn("AnthropicFiles.loadFile")(function*(tenant: Pick<Tenant, "compatGet">, id: string) {
@@ -150,10 +129,6 @@ export const loadFileEffect = Effect.fn("AnthropicFiles.loadFile")(function*(ten
   if (!doc) return yield* Effect.fail(new CompatError(404, "not_found_error", `File \`${id.slice(0, 128)}\` not found.`));
   return doc.file;
 });
-
-export function loadFile(tenant: Pick<Tenant, "compatGet">, id: string): Promise<Json> {
-  return runCompat(loadFileEffect(tenant, id));
-}
 
 /**
  * The bytes of a file that is not expired (an expired one reads as not found, as at Anthropic): an upload's from R2, a
@@ -169,10 +144,6 @@ export const readFileBytesEffect = Effect.fn("AnthropicFiles.readFileBytes")(fun
   if (!obj) return yield* Effect.fail(notFound("File content", id));
   return { file, bytes: new Uint8Array(yield* compatIO(() => obj.arrayBuffer())) };
 });
-
-export function readFileBytes(env: Env, tenant: Pick<Tenant, "compatGet">, tenantId: string, id: string): Promise<{ file: Json; bytes: Uint8Array }> {
-  return runCompat(readFileBytesEffect(env, tenant, tenantId, id));
-}
 
 export const deleteFileEffect = Effect.fn("AnthropicFiles.deleteFile")(function*(env: Env, tenant: Tenant, tenantId: string, id: string) {
   yield* loadFileEffect(tenant, id);
@@ -257,10 +228,6 @@ export const publishSessionOutputsEffect = Effect.fn("AnthropicFiles.publishSess
   }
 });
 
-export function publishSessionOutputs(env: Env, tenant: Tenant, tenantId: string, sessionId: string, repo: { lineage: string; branch: string }): Promise<void> {
-  return runCompat(publishSessionOutputsEffect(env, tenant, tenantId, sessionId, repo));
-}
-
 /**
  * A session's copy of a file mounted into it (`resources`): a new session-scoped file with its own id, the uploaded
  * file's name, type and size, not downloadable, its bytes read from the commit that mounted it.
@@ -281,10 +248,6 @@ export const putMountedCopyEffect = Effect.fn("AnthropicFiles.putMountedCopy")(f
   yield* compatIO(() => tenant.compatPut(NS_FILE, id, { file, mounted: source } satisfies FileDoc, sessionId));
   return file;
 });
-
-export function putMountedCopy(tenant: Tenant, sessionId: string, original: Json, source: CommittedSource): Promise<Json> {
-  return runCompat(putMountedCopyEffect(tenant, sessionId, original, source));
-}
 
 /** The bytes of a published session output, read from the commit it was published at. */
 export const readOutputBytesEffect = Effect.fn("AnthropicFiles.readOutputBytes")(function*(env: Env, tenantId: string, doc: FileDoc) {

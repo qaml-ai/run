@@ -103,8 +103,45 @@ export interface StreamOptions {
   headers?: Record<string, string>;
 }
 
-function sessionStatusOf(session: Json): string {
-  return String(session.status ?? "idle");
+const sessionStatusOf = (session: Json) => String(session.status ?? "idle");
+
+function learnAliases(aliases: Map<string, string>, runs: RunRecord[]) {
+  for (const run of runs) if (run.batchedInto) aliases.set(run.id, run.batchedInto);
+}
+
+function seedTurns(status: Map<string, string>, aliases: Map<string, string>, runs: RunRecord[]) {
+  for (const run of runs) if (!aliases.has(run.id)) status.set(run.id, run.status);
+}
+
+function seedHistory(builder: ItemBuilder, messages: HistoryMessage[]): number {
+  let cursor = 0;
+  for (const message of messages) {
+    builder.add(message);
+    cursor = Math.max(cursor, message.seq);
+  }
+  return cursor;
+}
+
+async function readHistoryAfter(
+  source: Pick<StreamDeps, "readHistory">, cursor: number, add: (message: HistoryMessage) => void,
+): Promise<number> {
+  for (let page = 0; page < 20; page++) {
+    const { messages } = await source.readHistory({ after: cursor, limit: 200 });
+    for (const message of messages) {
+      add(message);
+      cursor = Math.max(cursor, message.seq);
+    }
+    if (messages.length < 200) break;
+  }
+  return cursor;
+}
+
+function closeSocket(socket: WebSocket | null, reason: string) {
+  try {
+    socket?.close(1000, reason);
+  } catch {
+    // Already closed.
+  }
 }
 
 /** The assistant message a turn is streaming (its text deltas so far), per turn. */
@@ -193,9 +230,6 @@ async function openSessionEventStream(deps: StreamDeps, opts: StreamOptions, now
   // A steer (or batched message) is a run that joined another run's turn: its items belong to that turn, and it
   // never gets turn events of its own.
   const aliases = new Map(Object.entries(deps.steered ?? {}));
-  const learn = (state: StreamState) => {
-    for (const r of state.runs) if (r.batchedInto) aliases.set(r.id, r.batchedInto);
-  };
   const builder = deps.newBuilder((id) => aliases.get(id) ?? id);
   const turnStatus = new Map<string, string>();
   const announcedCalls = new Set<string>();
@@ -226,22 +260,16 @@ async function openSessionEventStream(deps: StreamDeps, opts: StreamOptions, now
     children.set(row.id, t);
     return t;
   };
-  const learnChild = (t: ChildTrack, runs: RunRecord[]) => {
-    for (const r of runs) if (r.batchedInto) t.aliases.set(r.id, r.batchedInto);
-  };
 
   // ---- Baseline: nothing that already happened is replayed. ----
   const known = opts.baseline;
   const baseline = known ?? await deps.readState();
-  learn(baseline);
+  learnAliases(aliases, baseline.runs);
   if (!known) {
-    for (const r of baseline.runs) if (!aliases.has(r.id)) turnStatus.set(r.id, r.status);
+    seedTurns(turnStatus, aliases, baseline.runs);
     for (const p of baseline.pending) announcedCalls.add(p.toolCallId);
     const tail = await deps.readHistory({ before: Number.MAX_SAFE_INTEGER, limit: 200 });
-    for (const m of tail.messages) {
-      builder.add(m);
-      cursor = Math.max(cursor, m.seq);
-    }
+    cursor = seedHistory(builder, tail.messages);
     for (const b of builder.items) if (b.item.type === "function_call") announcedCalls.add(String(b.item.call_id));
     // Subagents that already exist: their past is not replayed either.
     const rows = deps.subagents ? await deps.subagents.list() : [];
@@ -249,12 +277,9 @@ async function openSessionEventStream(deps: StreamDeps, opts: StreamOptions, now
       rows.map(async (row) => {
         const t = newChild(row, true);
         const [runs, tail] = await Promise.all([t.src.readRuns(), t.src.readHistory({ before: Number.MAX_SAFE_INTEGER, limit: 200 })]);
-        learnChild(t, runs);
-        for (const r of runs) if (!t.aliases.has(r.id)) t.turnStatus.set(r.id, r.status);
-        for (const m of tail.messages) {
-          t.builder.add(m);
-          t.cursor = Math.max(t.cursor, m.seq);
-        }
+        learnAliases(t.aliases, runs);
+        seedTurns(t.turnStatus, t.aliases, runs);
+        t.cursor = seedHistory(t.builder, tail.messages);
       }),
     );
   }
@@ -279,13 +304,8 @@ async function openSessionEventStream(deps: StreamDeps, opts: StreamOptions, now
     clearInterval(heartbeat);
     clearTimeout(deadline);
     opts.signal.removeEventListener("abort", onAbort);
-    for (const ws of [socket, ...[...children.values()].map((t) => t.socket)]) {
-      try {
-        ws?.close(1000, "stream closed");
-      } catch {
-        // already closed
-      }
-    }
+    closeSocket(socket, "stream closed");
+    for (const t of children.values()) closeSocket(t.socket, "stream closed");
     void writer.close().catch(() => {});
   };
   const onAbort = () => finish();
@@ -398,6 +418,29 @@ async function openSessionEventStream(deps: StreamDeps, opts: StreamOptions, now
     for (const b of updated) itemDone(b, lives);
   };
 
+  const listen = (
+    ws: WebSocket, onDelta: (runId: string, text: string) => void, onClose: () => void, onChange?: () => void,
+  ) => {
+    ws.addEventListener("message", ({ data }) => {
+      const frame = parseFrame(data);
+      if (!frame) return;
+      if (frame.event.type === "text_delta") {
+        const text = String(frame.event.data?.delta ?? "");
+        const runId = frame.runId;
+        if (runId) enqueue(async () => onDelta(runId, text));
+        return;
+      }
+      onChange?.();
+      enqueue(resync);
+      // A run's row can settle just after its lifecycle event goes out.
+      if (/^(run_|input_)/.test(frame.event.type)) {
+        for (const ms of [50, 250]) setTimeout(() => enqueue(resync), ms);
+      }
+    });
+    ws.addEventListener("close", onClose);
+    ws.accept();
+  };
+
   // ---- Subagents ----
 
   /** Opens a child's event WebSocket while it works: its text deltas, and a re-read on each of its lifecycle events. */
@@ -411,45 +454,18 @@ async function openSessionEventStream(deps: StreamDeps, opts: StreamOptions, now
       .then((ws) => {
         t.connecting = false;
         if (!ws) return;
-        if (ended) {
-          try {
-            ws.close(1000, "stream closed");
-          } catch {
-            // already closed
-          }
-          return;
-        }
+        if (ended) return closeSocket(ws, "stream closed");
         t.socket = ws;
-        ws.addEventListener("message", ({ data }) => {
-          const frame = parseFrame(data);
-          if (!frame) return;
-          if (frame.event.type === "text_delta") {
-            const runId = frame.runId;
-            const text = String(frame.event.data?.delta ?? "");
-            if (runId) enqueue(async () => childDelta(t, runId, text));
-            return;
-          }
-          t.dirty = true;
-          enqueue(resync);
-          if (/^(run_|input_)/.test(frame.event.type)) {
-            for (const ms of [50, 250]) setTimeout(() => enqueue(resync), ms);
-          }
-        });
-        ws.addEventListener("close", () => {
+        listen(ws, (runId, text) => childDelta(t, runId, text), () => {
           if (t.socket === ws) t.socket = null;
-        });
-        ws.accept();
+        }, () => { t.dirty = true; });
       });
   };
 
   const detachChild = (t: ChildTrack) => {
     const ws = t.socket;
     t.socket = null;
-    try {
-      ws?.close(1000, "subagent idle");
-    } catch {
-      // already closed
-    }
+    closeSocket(ws, "subagent idle");
   };
 
   /** A subagent's text delta, once its turn has been announced (until then its message goes out whole, when done). */
@@ -470,17 +486,9 @@ async function openSessionEventStream(deps: StreamDeps, opts: StreamOptions, now
    */
   const childSteps = async (t: ChildTrack): Promise<{ steps: Step[]; commit: () => void }> => {
     const runs = await t.src.readRuns();
-    learnChild(t, runs);
+    learnAliases(t.aliases, runs);
     const messages: HistoryMessage[] = [];
-    let cursor = t.cursor;
-    for (let page = 0; page < 20; page++) {
-      const h = await t.src.readHistory({ after: cursor, limit: 200 });
-      for (const m of h.messages) {
-        messages.push(m);
-        cursor = Math.max(cursor, m.seq);
-      }
-      if (h.messages.length < 200) break;
-    }
+    const cursor = await readHistoryAfter(t.src, t.cursor, (message) => messages.push(message));
     const steps: Step[] = [];
     // Nothing of the track changes until `commit`: a read that fails later in the same re-read (another child's, the
     // child list) leaves this batch to be read again, not skipped.
@@ -596,7 +604,7 @@ async function openSessionEventStream(deps: StreamDeps, opts: StreamOptions, now
 
   const resync = async () => {
     const state = await deps.readState();
-    learn(state);
+    learnAliases(aliases, state.runs);
     const runsById = new Map(state.runs.map((r) => [r.id, r]));
     // New turns first.
     for (const r of state.runs) {
@@ -618,15 +626,9 @@ async function openSessionEventStream(deps: StreamDeps, opts: StreamOptions, now
     // throws (the child list, a child's history) leaves the whole batch, the session agent's answer included, for the
     // next re-read.
     const rootSteps: Step[] = [];
-    let rootCursor = cursor;
-    for (let page = 0; page < 20; page++) {
-      const h = await deps.readHistory({ after: rootCursor, limit: 200 });
-      for (const m of h.messages) {
-        rootCursor = Math.max(rootCursor, m.seq);
-        rootSteps.push({ at: m.createdAt, run: () => rootMessage(m) });
-      }
-      if (h.messages.length < 200) break;
-    }
+    const rootCursor = await readHistoryAfter(deps, cursor, (message) => {
+      rootSteps.push({ at: message.createdAt, run: () => rootMessage(message) });
+    });
     const childReads = await subagentSteps();
     cursor = rootCursor;
     for (const read of childReads) read.commit();
@@ -691,41 +693,15 @@ async function openSessionEventStream(deps: StreamDeps, opts: StreamOptions, now
     if (ended) return;
     const ws = await deps.connect().catch(() => null);
     if (!ws) return;
-    if (ended) {
-      try {
-        ws.close(1000, "stream closed");
-      } catch {
-        // already closed
-      }
-      return;
-    }
+    if (ended) return closeSocket(ws, "stream closed");
     socket = ws;
-    ws.addEventListener("message", ({ data }) => {
-      const frame = parseFrame(data);
-      if (!frame) return;
-      if (frame.event.type === "text_delta") {
-        const runId = frame.runId;
-        const text = String(frame.event.data?.delta ?? "");
-        if (runId) {
-          enqueue(async () => {
-            // A steering run's text is its turn's; a turn that ended has said everything.
-            const turnId = aliases.get(runId) ?? runId;
-            if (isTerminalTurn(String(turnStatus.get(turnId) ?? ""))) return;
-            delta(turnId, text);
-          });
-        }
-        return;
-      }
-      enqueue(resync);
-      // A run's row can settle just after its lifecycle event goes out: look again shortly after.
-      if (/^(run_|input_)/.test(frame.event.type)) {
-        for (const ms of [50, 250]) setTimeout(() => enqueue(resync), ms);
-      }
-    });
-    ws.addEventListener("close", () => {
+    listen(ws, (runId, text) => {
+      // A steering run's text is its turn's; a turn that ended has said everything.
+      const turnId = aliases.get(runId) ?? runId;
+      if (!isTerminalTurn(String(turnStatus.get(turnId) ?? ""))) delta(turnId, text);
+    }, () => {
       if (socket === ws) socket = null;
     });
-    ws.accept();
   };
 
   // The baseline is in place: write the prelude, then (after the response is out) start the work and follow. The

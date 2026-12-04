@@ -12,13 +12,14 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { FetchHttpClient, HttpBody, HttpClient, HttpClientRequest } from "effect/http";
 import { runLegacy } from "../../api/support.ts";
+import { JsonText } from "../schema.ts";
 import { EgressHttpClient } from "../../effect/egress.ts";
 import { BadRequestError, InternalDefectError, ProviderError, RateLimitError, toApiError } from "../../effect/errors.ts";
 import { assertSafeWebhookUrl, assertSafeWebhookUrlEffect, type WebhookUrlEnv } from "../../lib/webhook-url.ts";
 
 const REQUEST_TIMEOUT_MS = 20_000;
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
-const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+const decodeJson = Schema.decodeUnknownEffect(JsonText);
 
 export class AgentServerClient {
   readonly origin: string;

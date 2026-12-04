@@ -12,6 +12,8 @@
  */
 
 import type { AgentUpsertInput, BuiltinSuite, McpServerSpec, StoredMessage } from "../../types.ts";
+import * as Option from "effect/Option";
+import { decodeJson, isObject as isObj, isString, nonBlankString, type Json as Obj } from "../schema.ts";
 
 export const LIMITS = {
   messagesPerThread: 5_000,
@@ -31,23 +33,20 @@ export interface ReportNote {
   reason: string;
 }
 
-type Obj = Record<string, unknown>;
-
-const isObj = (v: unknown): v is Obj => typeof v === "object" && v !== null && !Array.isArray(v);
-const str = (v: unknown): string | undefined => (typeof v === "string" && v.trim() ? v : undefined);
+const str = (value: unknown): string | undefined => isString(value) && value.trim() ? value : undefined;
 
 // ---- Messages ----
 
 function blocksToText(content: unknown, onDropped: (type: string) => void): string {
-  if (typeof content === "string") return content;
+  if (isString(content)) return content;
   if (!Array.isArray(content)) return content == null ? "" : JSON.stringify(content);
   const parts: string[] = [];
   for (const block of content) {
-    if (typeof block === "string") {
+    if (isString(block)) {
       parts.push(block);
     } else if (isObj(block)) {
-      const type = typeof block.type === "string" ? block.type : "unknown";
-      if ((type === "text" || type === "text_delta") && typeof block.text === "string") parts.push(block.text);
+      const type = isString(block.type) ? block.type : "unknown";
+      if ((type === "text" || type === "text_delta") && isString(block.text)) parts.push(block.text);
       // Tool calls also arrive as `tool_calls`; reasoning is not replayed to the model.
       else if (type === "tool_use" || type === "tool_call" || type === "thinking" || type === "reasoning" || type === "redacted_thinking") continue;
       else onDropped(type);
@@ -75,12 +74,9 @@ function toolCallsOf(m: Obj): Array<{ id: string; name: string; args: Record<str
     const name = str(call.name) ?? str(fn?.name);
     if (!name) continue;
     let args: unknown = call.args ?? fn?.arguments ?? {};
-    if (typeof args === "string") {
-      try {
-        args = JSON.parse(args);
-      } catch {
-        args = { input: args };
-      }
+    if (isString(args)) {
+      const parsed = decodeJson(args);
+      args = Option.isSome(parsed) ? parsed.value : { input: args };
     }
     out.push({ id: str(call.id) ?? `lgcall_${out.length}_${name}`, name, args: isObj(args) ? args : { value: args } });
   }
@@ -145,7 +141,8 @@ export function translateMessages(
       break;
     }
     const kind = messageKind(raw);
-    const meta = str(raw.id) ? { langgraph: { id: raw.id as string } } : undefined;
+    const id = str(raw.id);
+    const meta = id ? { langgraph: { id } } : undefined;
     if (kind === "tool") {
       const callId = str(raw.tool_call_id);
       const call = callId ? openCalls.find((c) => c.id === callId) : undefined;
@@ -207,10 +204,10 @@ export function repoPath(raw: string): string | null {
 }
 
 function fileContent(value: unknown): { content?: string; base64?: string } | null {
-  if (typeof value === "string") return { content: value };
+  if (isString(value)) return { content: value };
   if (!isObj(value)) return null;
   const c = value.content;
-  const text = Array.isArray(c) ? c.map(String).join("\n") : typeof c === "string" ? c : null;
+  const text = Array.isArray(c) ? c.map(String).join("\n") : isString(c) ? c : null;
   if (text === null) return null;
   return value.encoding === "base64" ? { base64: text } : { content: text };
 }
@@ -261,7 +258,7 @@ export function todosMarkdown(todos: unknown): string | null {
   if (!Array.isArray(todos) || todos.length === 0) return null;
   const lines = ["# Todos", "", "Imported from the Deep Agents `todos` state. Keep this list current as you work.", ""];
   for (const todo of todos) {
-    if (!isObj(todo) || typeof todo.content !== "string") continue;
+    if (!isObj(todo) || !isString(todo.content)) continue;
     const status = String(todo.status ?? "pending");
     const box = status === "completed" ? "[x]" : "[ ]";
     lines.push(`- ${box} ${todo.content.replace(/\s+/g, " ").trim()}${status === "in_progress" ? " (in progress)" : ""}`);
@@ -319,7 +316,7 @@ function translateMcpServers(raw: unknown, id: string, notes: ReportNote[]): Mcp
       continue;
     }
     const headers = isObj(value) && isObj(value.headers)
-      ? Object.fromEntries(Object.entries(value.headers).filter(([, v]) => typeof v === "string")) as Record<string, string>
+      ? Object.fromEntries(Object.entries(value.headers).filter(([, v]) => isString(v))) as Record<string, string>
       : undefined;
     out.push({ name: slugPart(name), url, ...(headers && Object.keys(headers).length ? { headers } : {}) });
   }
@@ -336,6 +333,14 @@ export interface DefinitionPlan {
   notes: ReportNote[];
   /** The assistant names no model and no defaultModel was given: it is not imported (langgraph_model_missing). */
   modelMissing?: boolean;
+}
+
+function* customToolNames(tools: unknown) {
+  if (!Array.isArray(tools)) return;
+  for (const tool of tools) {
+    const name = isString(tool) ? tool : isObj(tool) ? str(tool.name) : undefined;
+    if (name && !DEEP_AGENT_TOOLS.has(name)) yield name;
+  }
 }
 
 const ALLOWED_EXTRA_BUILTINS = new Set<BuiltinSuite>(["bash", "web_search", "web_fetch", "browser", "codemode", "images", "human"]);
@@ -362,7 +367,7 @@ export function translateAssistant(
 
   // Memory files (AGENTS.md) are copied with the thread's files; point the model at them.
   const memory = (Array.isArray(src.memory) ? src.memory : str(src.memory) ? [src.memory] : [])
-    .map((m) => (typeof m === "string" ? repoPath(m) : null))
+    .map((m) => (isString(m) ? repoPath(m) : null))
     .filter((m): m is string => Boolean(m));
   if (memory.length) {
     sections.push(`Read your memory file(s) ${memory.map((m) => `\`${m}\``).join(", ")} before you start, and update them with what you learn.`);
@@ -372,7 +377,7 @@ export function translateAssistant(
   const skillSources: string[] = [];
   const skillSelectors: string[] = [];
   for (const s of Array.isArray(src.skills) ? src.skills : []) {
-    if (typeof s !== "string" || !s.trim()) continue;
+    if (!isString(s) || !s.trim()) continue;
     if (s.startsWith("/") || s.startsWith("./")) {
       const p = repoPath(s);
       if (p) skillSources.push(p);
@@ -385,12 +390,8 @@ export function translateAssistant(
   }
 
   // Custom tools are Python code: they must come back as webhook, MCP or SDK tools.
-  const tools = Array.isArray(src.tools) ? src.tools : [];
-  for (const t of tools) {
-    const name = typeof t === "string" ? t : isObj(t) ? str(t.name) : undefined;
-    if (name && !DEEP_AGENT_TOOLS.has(name)) {
-      notes.push({ kind: "tool", id: `${id}:${name}`, reason: "custom tool code is not imported; rewrite it as a webhook tool, MCP tool or SDK tool and add it to the agent" });
-    }
+  for (const name of customToolNames(src.tools)) {
+    notes.push({ kind: "tool", id: `${id}:${name}`, reason: "custom tool code is not imported; rewrite it as a webhook tool, MCP tool or SDK tool and add it to the agent" });
   }
 
   // interrupt_on -> approvalRequired: the run stops `input_required` before the tool runs, as Deep Agents' HITL does.
@@ -417,9 +418,10 @@ export function translateAssistant(
   const mcpServers = translateMcpServers(src.mcp_servers ?? src.mcpServers, id, notes);
 
   const subagents: DefinitionPlan["subagents"] = [];
-  for (const sub of Array.isArray(src.subagents) ? src.subagents : []) {
-    if (!isObj(sub) || !str(sub.name)) continue;
-    const name = String(sub.name);
+  const subagentSpecs = Array.isArray(src.subagents) ? src.subagents.filter(isObj) : [];
+  for (const sub of subagentSpecs) {
+    const name = str(sub.name);
+    if (!name) continue;
     const subSlug = `${slug}--${slugPart(name)}`;
     const subModel = translateModel(sub.model, options.modelMap) ?? model;
     subagents.push({
@@ -431,11 +433,8 @@ export function translateAssistant(
         builtins: ["files"],
       },
     });
-    for (const t of Array.isArray(sub.tools) ? sub.tools : []) {
-      const toolName = typeof t === "string" ? t : isObj(t) ? str(t.name) : undefined;
-      if (toolName && !DEEP_AGENT_TOOLS.has(toolName)) {
-        notes.push({ kind: "tool", id: `${id}:${name}:${toolName}`, reason: "subagent custom tool is not imported; rewrite it and add it to the subagent definition" });
-      }
+    for (const toolName of customToolNames(sub.tools)) {
+      notes.push({ kind: "tool", id: `${id}:${name}:${toolName}`, reason: "subagent custom tool is not imported; rewrite it and add it to the subagent definition" });
     }
   }
   sections.push(
@@ -443,7 +442,7 @@ export function translateAssistant(
       (subagents.length
         ? `. Named subagents (pass as \`definition\`):\n${subagents
             .map((s) => {
-              const sub = (Array.isArray(src.subagents) ? src.subagents : []).find((x) => isObj(x) && x.name === s.name) as Obj | undefined;
+              const sub = subagentSpecs.find((spec) => spec.name === s.name);
               return `- \`${s.slug}\`: ${str(sub?.description) ?? s.name}`;
             })
             .join("\n")}`
@@ -462,7 +461,7 @@ export function translateAssistant(
     ...(skillSelectors.length ? { skills: skillSelectors } : {}),
     ...(approvalRequired.size ? { approvalRequired: [...approvalRequired].slice(0, 256) } : {}),
   };
-  const subInterrupts = (Array.isArray(src.subagents) ? src.subagents : []).some((x) => isObj(x) && isObj(x.interrupt_on ?? x.interruptOn));
+  const subInterrupts = subagentSpecs.some((spec) => isObj(spec.interrupt_on ?? spec.interruptOn));
   if (subagents.length && (approvalRequired.size || subInterrupts)) {
     notes.push({ kind: "approval", id, reason: "approvals are set on the main definition only: delegated subagent runs do not stop for approval" });
   }
@@ -490,7 +489,7 @@ export function storeFilePath(namespace: string[]): string {
 /** The prompt of a cron's run: the text of the human messages in `payload.input`. */
 export function cronPrompt(payload: unknown): string | null {
   const input = isObj(payload) ? payload.input : undefined;
-  if (typeof input === "string") return input.trim() || null;
+  if (isString(input)) return nonBlankString(input) ?? null;
   const messages = isObj(input) && Array.isArray(input.messages) ? input.messages : [];
   const texts = messages
     .filter((m): m is Obj => isObj(m) && messageKind(m) === "user")

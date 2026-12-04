@@ -9,8 +9,10 @@
  */
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import type { DomainError } from "../../effect/errors.ts";
 import type { RpcStub } from "../../types.ts";
+import { isObject, isString } from "../schema.ts";
 import { validation, notFound, AwsError, compatFailure } from "./errors.ts";
 import { jsonBytes } from "./body.ts";
 import {
@@ -57,13 +59,18 @@ const EVENT_METADATA_BYTES = 8 * 1024;
 const RECORD_METADATA_BYTES = 16 * 1024;
 const STRATEGIES_MAX = 6;
 const STRATEGY_NAMESPACES_MAX = 6;
+const isInt = Schema.is(Schema.Int);
+const isFiniteNumber = Schema.is(Schema.Finite);
+const MetadataString = Schema.String.check(Schema.isMaxLength(METADATA_STRING_MAX));
+const isMetadataString = Schema.is(MetadataString);
+const isMetadataList = Schema.is(Schema.mutable(Schema.Array(MetadataString)).check(Schema.isMaxLength(METADATA_LIST_MAX)));
+const isCursor = Schema.is(Schema.String.check(Schema.isMaxLength(4096)));
 
-export function str(v: unknown, field: string, opts: { min?: number; max?: number; re?: RegExp; optional?: boolean } = {}): string {
+function str(v: unknown, field: string, opts: { min?: number; max?: number; re?: RegExp } = {}): string {
   if (v === undefined || v === null) {
-    if (opts.optional) return undefined as unknown as string;
     throw validation(`1 validation error detected: Value null at '${field}' failed to satisfy constraint: Member must not be null`);
   }
-  if (typeof v !== "string") throw validation(`Value at '${field}' must be a string`, "CannotParse");
+  if (!isString(v)) throw validation(`Value at '${field}' must be a string`, "CannotParse");
   if (opts.min !== undefined && v.length < opts.min) throw validation(`Value at '${field}' failed to satisfy constraint: Member must have length greater than or equal to ${opts.min}`);
   if (opts.max !== undefined && v.length > opts.max) throw validation(`Value at '${field}' failed to satisfy constraint: Member must have length less than or equal to ${opts.max}`);
   if (opts.re && !opts.re.test(v)) throw validation(`Value at '${field}' failed to satisfy constraint: Member must satisfy regular expression pattern: ${opts.re.source}`);
@@ -72,8 +79,8 @@ export function str(v: unknown, field: string, opts: { min?: number; max?: numbe
 
 function int(v: unknown, field: string, min: number, max: number, dflt: number): number {
   if (v === undefined || v === null) return dflt;
-  const n = typeof v === "string" ? Number(v) : v;
-  if (typeof n !== "number" || !Number.isInteger(n) || n < min || n > max) throw validation(`Value at '${field}' must be an integer between ${min} and ${max}`);
+  const n = isString(v) ? Number(v) : v;
+  if (!isInt(n) || n < min || n > max) throw validation(`Value at '${field}' must be an integer between ${min} and ${max}`);
   return n;
 }
 
@@ -86,8 +93,8 @@ export const MAX_TIMESTAMP_MS = Date.UTC(9999, 11, 31, 23, 59, 59, 999);
  */
 export function parseTimestamp(v: unknown, field: string): number {
   let ms = Number.NaN;
-  if (typeof v === "number" && Number.isFinite(v)) ms = Math.round(v * 1000);
-  else if (typeof v === "string") ms = Date.parse(v);
+  if (isFiniteNumber(v)) ms = Math.round(v * 1000);
+  else if (isString(v)) ms = Date.parse(v);
   if (!Number.isSafeInteger(ms)) throw validation(`Value at '${field}' must be a timestamp`, "CannotParse");
   if (ms < 0 || ms > MAX_TIMESTAMP_MS) throw validation(`Value at '${field}' must be between 1970-01-01 and 9999-12-31`);
   return ms;
@@ -98,7 +105,7 @@ const secs = (ms: number) => ms / 1000;
 /** A keyset cursor from the client: an opaque string the store decodes (and rejects as invalid_token). */
 function cursor(v: unknown): string | undefined {
   if (v === undefined || v === null || v === "") return undefined;
-  if (typeof v !== "string" || v.length > 4096) throw validation("Invalid nextToken", "CannotParse");
+  if (!isCursor(v)) throw validation("Invalid nextToken", "CannotParse");
   return v;
 }
 
@@ -132,9 +139,8 @@ function memoryNotFound(ctx: OpContext): AwsError {
   return notFound(`Memory ${ctx.params.memoryId} not found`);
 }
 
-function isObj(v: unknown): v is JsonObject {
-  return !!v && typeof v === "object" && !Array.isArray(v);
-}
+// Callers use values already parsed from JSON.
+const isObj = (value: unknown): value is JsonObject => isObject(value);
 
 type MetadataKind = "event" | "record";
 const METADATA_MEMBERS: Record<MetadataKind, readonly string[]> = {
@@ -152,17 +158,17 @@ function metadataValue(v: unknown, field: string, kind: MetadataKind): JsonObjec
   if (!METADATA_MEMBERS[kind].includes(member)) throw validation(`Value at '${field}' has unsupported member '${member.slice(0, 40)}'; use ${METADATA_MEMBERS[kind].join(", ")}`);
   const val = v[member];
   if (member === "stringValue") {
-    if (typeof val !== "string" || val.length > METADATA_STRING_MAX) throw validation(`Value at '${field}.stringValue' must be a string of at most ${METADATA_STRING_MAX} characters`);
+    if (!isMetadataString(val)) throw validation(`Value at '${field}.stringValue' must be a string of at most ${METADATA_STRING_MAX} characters`);
     return { stringValue: val };
   }
   if (member === "stringListValue") {
-    if (!Array.isArray(val) || val.length > METADATA_LIST_MAX || !val.every((x) => typeof x === "string" && x.length <= METADATA_STRING_MAX)) {
+    if (!isMetadataList(val)) {
       throw validation(`Value at '${field}.stringListValue' must be a list of at most ${METADATA_LIST_MAX} strings of at most ${METADATA_STRING_MAX} characters`);
     }
-    return { stringListValue: val as string[] };
+    return { stringListValue: val };
   }
   if (member === "numberValue") {
-    if (typeof val !== "number" || !Number.isFinite(val)) throw validation(`Value at '${field}.numberValue' must be a finite number`);
+    if (!isFiniteNumber(val)) throw validation(`Value at '${field}.numberValue' must be a finite number`);
     return { numberValue: val };
   }
   return { dateTimeValue: parseTimestamp(val, `${field}.dateTimeValue`) / 1000 };

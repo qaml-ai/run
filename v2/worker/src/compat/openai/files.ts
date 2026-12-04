@@ -16,10 +16,10 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { abuseMeteredBucket } from "../../abuse-storage.ts";
 import type { Env } from "../../types.ts";
+import { fileBucket, fileObjectKey, storeUploadedFile, type FileTenant } from "../files.ts";
+import { isOpenAIFileId, isOpenAIFileName, type Json } from "../schema.ts";
 import { invalid, OpenAICompatError, openAIError, unsupported } from "./errors.ts";
-import type { Json } from "./mapping.ts";
 
 export const NS_FILE = "oai.file";
 /**
@@ -35,7 +35,6 @@ const MAX_EXPIRES_S = 2_592_000;
 export const USABLE_PURPOSES = new Set(["user_data", "vision", "assistants"]);
 /** OpenAI's other upload purposes: a 400 that says why. */
 const OTHER_PURPOSES = new Set(["batch", "fine-tune", "evals"]);
-const FILE_ID_RE = /^file-[A-Za-z0-9_-]{1,128}$/;
 
 export interface OpenAIFileDoc extends Json {
   file: Json;
@@ -47,26 +46,13 @@ const decodeFileDoc = Schema.decodeUnknownOption(Schema.Struct({
   mime_type: Schema.optionalKey(Schema.String),
 }));
 
-const fileIo = <A>(op: () => Promise<A>) => Effect.tryPromise({ try: op, catch: (err) => err });
+const originalError = (error: unknown) => error;
+const fileIo = <A>(op: () => Promise<A>) => Effect.tryPromise({ try: op, catch: originalError });
 
-type Tenant = {
-  compatGet(namespace: string, id: string): Promise<Record<string, unknown> | null>;
-  compatPut(
-    namespace: string,
-    id: string,
-    doc: Record<string, unknown>,
-    parent?: string | null,
-    opts?: { ifAbsent?: boolean; createdAt?: number },
-  ): Promise<{ written: boolean }>;
-  compatDelete(namespace: string, id: string): Promise<boolean>;
-};
-
-function bucket(env: Env, tenantId: string): R2Bucket {
-  if (!env.MEDIA_BUCKET) throw new OpenAICompatError(503, "server_error", "File storage is not configured on this deployment (MEDIA_BUCKET).", "storage_unavailable");
-  return abuseMeteredBucket(env, tenantId, env.MEDIA_BUCKET);
-}
-
-const objectKey = (tenantId: string, fileId: string) => `oai-files/${tenantId}/${fileId}`;
+type Tenant = FileTenant<{ written: boolean }>;
+const bucket = (env: Env, tenantId: string) => fileBucket(env, tenantId,
+  () => new OpenAICompatError(503, "server_error", "File storage is not configured on this deployment (MEDIA_BUCKET).", "storage_unavailable"));
+const objectKey = (tenantId: string, id: string) => fileObjectKey("oai", tenantId, id);
 
 const BASE62 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
@@ -111,11 +97,8 @@ export function parseExpiresAfter(anchor: unknown, seconds: unknown): number | n
 
 /** A filename OpenAI would keep: 1-255 characters, no path separators or control characters. */
 export function parseFilename(raw: unknown): string {
-  const name = typeof raw === "string" ? raw : "";
-  if (name.length < 1 || name.length > 255 || /[\\/\u0000-\u001f\u007f]/.test(name)) {
-    throw invalid("The file needs a name of 1-255 characters, without slashes or control characters.", "file");
-  }
-  return name;
+  if (!isOpenAIFileName(raw)) throw invalid("The file needs a name of 1-255 characters, without slashes or control characters.", "file");
+  return raw;
 }
 
 export function isExpired(file: Json, nowSec = Math.floor(Date.now() / 1000)): boolean {
@@ -125,13 +108,7 @@ export function isExpired(file: Json, nowSec = Math.floor(Date.now() / 1000)): b
 type FileUpload = { bytes: Uint8Array; filename: string; purpose: string; mimeType: string; expiresInS?: number | null; id?: string; createdAtSec?: number };
 
 /** Stores a file and returns its `File` object. `id` and `createdAtSec` are the importer's (the original ones). */
-export function putFile(
-  env: Env, tenant: Tenant, tenantId: string, input: FileUpload,
-): Promise<{ file: Json; written: boolean }> {
-  return Effect.runPromise(putFileEffect(env, tenant, tenantId, input));
-}
-
-const putFileEffect = Effect.fn("OpenAIFile.put")(function*(
+export const putFileEffect = Effect.fn("OpenAIFile.put")(function*(
   env: Env,
   tenant: Tenant,
   tenantId: string,
@@ -153,13 +130,13 @@ const putFileEffect = Effect.fn("OpenAIFile.put")(function*(
     status_details: null,
   };
   const r2 = bucket(env, tenantId);
-  yield* fileIo(() => r2.put(objectKey(tenantId, id), input.bytes, { httpMetadata: { contentType: input.mimeType } }));
   // The purpose is the document's parent, so `GET /files?purpose=` is one indexed page. The list order is the upload
   // time in milliseconds (files uploaded in the same second list in upload order); an imported file keeps its own.
-  const { written } = yield* fileIo(() => tenant.compatPut(NS_FILE, id, { file, mime_type: input.mimeType }, input.purpose, {
-    ifAbsent: input.id !== undefined,
-    createdAt: input.createdAtSec !== undefined ? created * 1000 : nowMs,
-  })).pipe(Effect.onError(() => Effect.ignore(fileIo(() => r2.delete(objectKey(tenantId, id))))));
+  const { written } = yield* storeUploadedFile(r2, objectKey(tenantId, id), input,
+    () => tenant.compatPut(NS_FILE, id, { file, mime_type: input.mimeType }, input.purpose, {
+      ifAbsent: input.id !== undefined,
+      createdAt: input.createdAtSec !== undefined ? created * 1000 : nowMs,
+    }), originalError);
   return { file, written };
 });
 
@@ -168,12 +145,8 @@ export function tooLarge(): OpenAICompatError {
 }
 
 /** A file's document (its `File` object and stored type); an expired or unknown one is OpenAI's not-found error. */
-export function loadFile(tenant: Tenant, id: string): Promise<OpenAIFileDoc> {
-  return Effect.runPromise(loadFileEffect(tenant, id));
-}
-
 export const loadFileEffect = Effect.fn("OpenAIFile.load")(function*(tenant: Tenant, id: string) {
-  if (!FILE_ID_RE.test(id)) return yield* Effect.fail(fileNotFound(id));
+  if (!isOpenAIFileId(id)) return yield* Effect.fail(fileNotFound(id));
   const doc = yield* fileIo(() => tenant.compatGet(NS_FILE, id));
   const decoded = decodeFileDoc(doc);
   if (Option.isNone(decoded)) return yield* Effect.fail(fileNotFound(id));
@@ -182,20 +155,20 @@ export const loadFileEffect = Effect.fn("OpenAIFile.load")(function*(tenant: Ten
   return { ...doc, file: decoded.value.file, mime_type: decoded.value.mime_type ?? "" };
 });
 
-/** A file's bytes. `param` names where the id came from, for the 404. */
-export function readFileBytes(env: Env, tenant: Tenant, tenantId: string, id: string, param?: string): Promise<{ doc: OpenAIFileDoc; bytes: Uint8Array }> {
-  return Effect.runPromise(readFileBytesEffect(env, tenant, tenantId, id, param));
-}
+const loadObject = Effect.fn("OpenAIFile.loadBytes")(function*(env: Env, tenantId: string, id: string) {
+  const r2 = bucket(env, tenantId);
+  const object = yield* fileIo(() => r2.get(objectKey(tenantId, id)));
+  return object ?? (yield* Effect.fail(fileNotFound(id)));
+});
 
-const readFileBytesEffect = Effect.fn("OpenAIFile.readBytes")(function*(env: Env, tenant: Tenant, tenantId: string, id: string, param?: string) {
+/** A file's bytes. `param` names where the id came from, for the 404. */
+export const readFileBytesEffect = Effect.fn("OpenAIFile.readBytes")(function*(env: Env, tenant: Tenant, tenantId: string, id: string, param?: string) {
   const doc = yield* loadFileEffect(tenant, id).pipe(Effect.mapError((err) =>
     param && err instanceof OpenAICompatError && err.status === 404
       ? new OpenAICompatError(404, "invalid_request_error", err.message, "not_found", param)
       : err,
   ));
-  const r2 = bucket(env, tenantId);
-  const obj = yield* fileIo(() => r2.get(objectKey(tenantId, id)));
-  if (!obj) return yield* Effect.fail(fileNotFound(id));
+  const obj = yield* loadObject(env, tenantId, id);
   const bytes = yield* fileIo(() => obj.arrayBuffer());
   return { doc, bytes: new Uint8Array(bytes) };
 });
@@ -208,19 +181,13 @@ const readFileBytesEffect = Effect.fn("OpenAIFile.readBytes")(function*(env: Env
 const NOT_DOWNLOADABLE_PURPOSES = new Set(["user_data"]);
 
 /** The bytes as a download (`GET /files/{id}/content`). */
-export function fileContent(env: Env, tenant: Tenant, tenantId: string, id: string): Promise<Response> {
-  return Effect.runPromise(fileContentEffect(env, tenant, tenantId, id));
-}
-
-const fileContentEffect = Effect.fn("OpenAIFile.content")(function*(env: Env, tenant: Tenant, tenantId: string, id: string) {
+export const fileContentEffect = Effect.fn("OpenAIFile.content")(function*(env: Env, tenant: Tenant, tenantId: string, id: string) {
   const doc = yield* loadFileEffect(tenant, id);
   const purpose = String(doc.file.purpose);
   if (NOT_DOWNLOADABLE_PURPOSES.has(purpose)) {
     return yield* Effect.fail(openAIError(400, "invalid_request_error", `Not allowed to download files of purpose: ${purpose}`));
   }
-  const r2 = bucket(env, tenantId);
-  const obj = yield* fileIo(() => r2.get(objectKey(tenantId, id)));
-  if (!obj) return yield* Effect.fail(fileNotFound(id));
+  const obj = yield* loadObject(env, tenantId, id);
   return new Response(obj.body, {
     headers: {
       "content-type": doc.mime_type || "application/octet-stream",
@@ -231,11 +198,7 @@ const fileContentEffect = Effect.fn("OpenAIFile.content")(function*(env: Env, te
 });
 
 /** Deletes a file (an expired one is already not found). */
-export function deleteFile(env: Env, tenant: Tenant, tenantId: string, id: string): Promise<Json> {
-  return Effect.runPromise(deleteFileEffect(env, tenant, tenantId, id));
-}
-
-const deleteFileEffect = Effect.fn("OpenAIFile.delete")(function*(env: Env, tenant: Tenant, tenantId: string, id: string) {
+export const deleteFileEffect = Effect.fn("OpenAIFile.delete")(function*(env: Env, tenant: Tenant, tenantId: string, id: string) {
   yield* loadFileEffect(tenant, id);
   yield* fileIo(() => tenant.compatDelete(NS_FILE, id));
   const r2 = bucket(env, tenantId);

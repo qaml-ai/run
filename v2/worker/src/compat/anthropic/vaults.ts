@@ -1,56 +1,39 @@
-/**
- * Managed Agents vaults (`/anthropic/v1/vaults`, `…/credentials`) in the shapes of `@anthropic-ai/sdk` 1.14.0
- * (`resources/beta/vaults/`), on the shared vault core (`compat/vaults.ts`).
- *
- * Supported: `static_bearer` (a token bound to one `mcp_server_url`), `mcp_oauth` (an access token camelRun refreshes,
- * `compat/vault-oauth.ts`) and `environment_variable` credentials (`secret_name`, `secret_value`, `networking`,
- * `injection_location`): the session's sandbox gets a placeholder in `secret_name`, and camelRun's egress gateway puts
- * the secret in its place only on requests to the credential's `networking.allowed_hosts`, in the request parts
- * `injection_location` enables (`lib/egress-secrets.ts`). Reads never return a secret: the vendor's read shapes have
- * no secret field.
- */
+import * as Effect from "effect/Effect";
+import { FetchHttpClient } from "effect/http";
 import { json } from "../../api/support.ts";
-import type { AddCompatRoute, AuthenticatedRoute, CompatRequest as C } from "./routes.ts";
+import { openSecretBound, vaultSecret } from "../../crypto.ts";
+import type { EgressSecretBinding, InjectionLocation } from "../../lib/egress-secrets.ts";
 import type { AuthContext, Env, McpServerSpec } from "../../types.ts";
+import { isObject, type Json } from "../schema.ts";
+import { askVaultOAuthTokenEffect, credentialAad, probeMcpServerEffect } from "../vault-oauth.ts";
 import {
   applyVaultHeaders,
-  archiveCredential,
-  archiveVault,
-  bearerHeaders,
+  archiveCredentialEffect,
+  archiveVaultEffect,
+  bearerHeadersEffect,
   bindingFingerprint,
-  bindSessionCredentials,
-  createCredential,
-  deleteCredential,
-  deleteVault,
-  getCredential,
-  getVault,
-  listCredentials,
-  listVaults,
-  parseBearerToken,
-  parseExpiresAt,
-  parseOAuthCreate,
-  bindSessionEnvCredentials,
+  bindSessionCredentialsEffect,
+  bindSessionEnvCredentialsEffect,
   egressBindingsFor,
   envBindingFingerprint,
-  parseCredentialNetworking,
-  parseSecretName,
-  renderRefresh,
+  getCredentialEffect,
+  getVaultEffect,
+  registerVaultCrudRoutes,
+  renderCredential,
+  renderVault,
+  resolveSessionVaultsEffect,
+  runVault,
+  vaultFailureCause,
   vaultOAuthRefs,
-  type OAuthPatch,
-  parseMcpServerUrl,
-  putVault,
-  resolveSessionVaults,
-  updateCredential,
+  vaultRouteId,
   type CredentialRecord,
   type TenantStub,
-  type VaultRecord,
+  type VaultRouteHandler,
   type VaultScope,
 } from "../vaults.ts";
-import type { EgressSecretBinding, InjectionLocation } from "../../lib/egress-secrets.ts";
-import { CompatError, invalid, notFound } from "./errors.ts";
-import { newId, normalizeMetadata, type Json } from "./mapping.ts";
-import { askVaultOAuthToken, probeMcpServer } from "../vault-oauth.ts";
-import { openSecretBound, vaultSecret } from "../../crypto.ts";
+import { CompatError, compatIO, invalid, notFound, toCompatFailure, type CompatFailure } from "./errors.ts";
+import { newId, normalizeMetadata } from "./mapping.ts";
+import type { AddCompatRoute, AuthenticatedEffectRoute, CompatRequest as C } from "./routes.ts";
 
 /** What a vault route needs of the facade's request context (`Cma` in routes.ts). */
 export interface VaultCtx {
@@ -74,48 +57,6 @@ export function vaultScope(cma: VaultCtx): VaultScope {
   };
 }
 
-const iso = (ms: number | null) => (ms === null ? null : new Date(ms).toISOString());
-
-export function renderVault(v: VaultRecord): Json {
-  return {
-    id: v.id,
-    archived_at: iso(v.archived_at),
-    created_at: iso(v.created_at),
-    display_name: v.name ?? "",
-    metadata: v.metadata,
-    type: "vault",
-    updated_at: iso(v.updated_at),
-  };
-}
-
-/** `BetaManagedAgentsCredential`: the auth's type, URL and (OAuth) its public refresh settings, never a secret. */
-export function renderCredential(c: CredentialRecord): Json {
-  return {
-    id: c.id,
-    archived_at: iso(c.archived_at),
-    auth: c.auth_type === "mcp_oauth"
-      ? { expires_at: iso(c.oauth?.expires_at ?? null), mcp_server_url: c.mcp_server_url, refresh: renderRefresh(c), type: "mcp_oauth" }
-      : c.auth_type === "environment_variable"
-        ? {
-          injection_location: { body: c.injection_location?.body ?? false, header: c.injection_location?.header ?? true },
-          networking: c.networking ?? { type: "limited", allowed_hosts: [] },
-          secret_name: c.secret_name ?? "",
-          type: "environment_variable",
-        }
-        : { mcp_server_url: c.mcp_server_url, type: "static_bearer" },
-    created_at: iso(c.created_at),
-    display_name: c.name,
-    metadata: c.metadata,
-    type: "vault_credential",
-    updated_at: iso(c.updated_at),
-    vault_id: c.vault_id,
-  };
-}
-
-function refuseAuthType(_type: unknown): never {
-  throw invalid("auth.type must be 'static_bearer', 'mcp_oauth' or 'environment_variable'");
-}
-
 /**
  * `injection_location` as Anthropic documents it. On create: omitted, both locations; an object, its omitted fields are
  * false. On update: each given field replaces the stored one. An explicit null (object or field) is a 400 ("omit the
@@ -124,11 +65,10 @@ function refuseAuthType(_type: unknown): never {
 function parseInjectionLocation(raw: unknown, current: InjectionLocation | null): InjectionLocation {
   if (raw === undefined) return current ?? { header: true, body: true };
   if (raw === null) throw invalid("auth.injection_location cannot be null; omit the field instead");
-  if (typeof raw !== "object" || Array.isArray(raw)) throw invalid("auth.injection_location must be an object with boolean header and body");
-  const r = raw as Record<string, unknown>;
-  for (const k of Object.keys(r)) if (k !== "header" && k !== "body") throw invalid(`auth.injection_location.${k} is not a field`);
+  if (!isObject(raw)) throw invalid("auth.injection_location must be an object with boolean header and body");
+  for (const k of Object.keys(raw)) if (k !== "header" && k !== "body") throw invalid(`auth.injection_location.${k} is not a field`);
   const field = (k: "header" | "body"): boolean => {
-    const v = r[k];
+    const v = raw[k];
     if (v === undefined) return current ? current[k] : false;
     if (v === null) throw invalid(`auth.injection_location.${k} cannot be null; omit the field instead`);
     if (typeof v !== "boolean") throw invalid(`auth.injection_location.${k} must be a boolean`);
@@ -139,61 +79,20 @@ function parseInjectionLocation(raw: unknown, current: InjectionLocation | null)
   return out;
 }
 
-const SECRET_VALUE = (s: VaultScope, raw: unknown) => parseBearerToken(s, raw, "auth.secret_value");
-
-/**
- * `BetaManagedAgentsMCPOAuthUpdateParams`: a new `access_token` keeps the stored expiry unless `expires_at` is sent
- * (Anthropic); `refresh.scope: ""` clears the scope; a `token_endpoint_auth.client_secret` keeps the credential's
- * method (basic or post) whatever `type` is sent. `mcp_server_url`, `token_endpoint` and `client_id` are locked.
- */
-function oauthPatch(s: VaultScope, auth: Json): OAuthPatch {
-  const patch: OAuthPatch = {};
-  if (auth.access_token !== undefined && auth.access_token !== null) patch.accessToken = parseBearerToken(s, auth.access_token, "auth.access_token");
-  const exp = parseExpiresAt(s, auth.expires_at, "auth.expires_at", true);
-  if (exp !== undefined) patch.expiresAt = exp;
-  const r = auth.refresh;
-  if (r !== undefined && r !== null) {
-    if (typeof r !== "object" || Array.isArray(r)) throw invalid("auth.refresh must be an object");
-    const refresh = r as Json;
-    for (const locked of ["token_endpoint", "client_id", "resource"]) {
-      if (refresh[locked] !== undefined) throw invalid(`auth.refresh.${locked} cannot be changed: archive the credential and create a new one`);
-    }
-    if (refresh.refresh_token !== undefined && refresh.refresh_token !== null) patch.refreshToken = parseBearerToken(s, refresh.refresh_token, "auth.refresh.refresh_token");
-    if (refresh.scope !== undefined && refresh.scope !== null) {
-      if (typeof refresh.scope !== "string" || refresh.scope.length > 4096 || /[\r\n\0]/.test(refresh.scope)) throw invalid("auth.refresh.scope must be a string");
-      patch.scope = refresh.scope === "" ? null : refresh.scope;
-    }
-    const tea = refresh.token_endpoint_auth as Json | undefined | null;
-    if (tea !== undefined && tea !== null) {
-      if (typeof tea !== "object" || Array.isArray(tea) || (tea.type !== "client_secret_basic" && tea.type !== "client_secret_post")) {
-        throw invalid("auth.refresh.token_endpoint_auth.type must be client_secret_basic or client_secret_post");
-      }
-      if (tea.client_secret !== undefined && tea.client_secret !== null) patch.clientSecret = parseBearerToken(s, tea.client_secret, "auth.refresh.token_endpoint_auth.client_secret");
-    }
-  }
-  return patch;
-}
-
 function displayName(raw: unknown, field: string, required: boolean): string | null | undefined {
-  if (raw === undefined) {
+  if (raw == null) {
     if (required) throw invalid(`${field} is required`);
-    return undefined;
-  }
-  if (raw === null) {
-    if (required) throw invalid(`${field} is required`);
-    return null;
+    return raw;
   }
   if (typeof raw !== "string" || !raw.trim() || raw.length > 255) throw invalid(`${field} must be a string of 1 to 255 characters`);
   return raw;
 }
 
-const VAULT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
-
 interface Helpers {
-  route: AuthenticatedRoute<VaultCtx>;
+  route: AuthenticatedEffectRoute<VaultCtx>;
   READ: string;
   WRITE: string;
-  readJson: (c: C) => Promise<Json>;
+  readJson: (c: C) => Effect.Effect<Json, CompatFailure>;
   limitParam: (c: C, def?: number, max?: number) => number;
   pageParam: (c: C) => string | undefined;
   boolParam: (c: C, name: string) => boolean;
@@ -201,162 +100,38 @@ interface Helpers {
 
 export function registerVaultRoutes(add: AddCompatRoute, h: Helpers): void {
   const { route, READ, WRITE } = h;
-  const vid = (c: C) => {
-    const id = c.params.id ?? "";
-    if (!VAULT_ID_RE.test(id)) throw notFound("Vault", id);
-    return id;
-  };
-  const cid = (c: C) => {
-    const id = c.params.cid ?? "";
-    if (!VAULT_ID_RE.test(id)) throw notFound("Credential", id);
-    return id;
-  };
+  const authorize = (scope: string, handle: VaultRouteHandler<C>) => route(scope, (c, cma) =>
+    handle(vaultScope(cma), c).pipe(Effect.mapError((error) => toCompatFailure(vaultFailureCause(error)))));
+  registerVaultCrudRoutes<C>((method, path, handle) => {
+    add(method, `/v1${path}`, authorize(method === "GET" ? READ : WRITE, handle));
+  }, {
+    readBody: h.readJson,
+    id: (kind) => newId(kind === "vault" ? "vlt" : "vcrd"),
+    name: (body, kind, mode) => displayName(body.display_name, "display_name", kind === "vault" && mode === "create"),
+    metadata: normalizeMetadata,
+    injectionLocation: parseInjectionLocation,
+    listQuery: (c) => {
+      const limit = h.limitParam(c, 20, 100);
+      const includeArchived = h.boolParam(c, "include_archived");
+      return { limit, after: h.pageParam(c), order: "desc", keep: (item) => includeArchived || !item.archived_at };
+    },
+    json,
+  });
 
-  add("POST", "/v1/vaults", route(WRITE, async (c, cma) => {
-    const body = await h.readJson(c);
-    const name = displayName(body.display_name, "display_name", true) as string;
-    const now = Date.now();
-    const vault: VaultRecord = { id: newId("vlt"), name, metadata: normalizeMetadata(body.metadata), created_at: now, updated_at: now, archived_at: null };
-    await putVault(vaultScope(cma), vault);
-    return json(renderVault(vault));
-  }));
-  add("GET", "/v1/vaults", route(READ, async (c, cma) => {
-    const limit = h.limitParam(c, 20, 100);
-    const includeArchived = h.boolParam(c, "include_archived");
-    const s = vaultScope(cma);
-    const data: Json[] = [];
-    let after = h.pageParam(c);
-    // Archived vaults are filtered after the page read, so keep reading until the page is full.
-    for (let i = 0; i < 20 && data.length < limit; i++) {
-      const page = await listVaults(s, { limit: limit - data.length, after, order: "desc" });
-      for (const v of page.vaults) if (includeArchived || !v.archived_at) data.push(renderVault(v));
-      after = page.next ?? undefined;
-      if (!page.next) break;
-    }
-    return json({ data, next_page: data.length >= limit ? (after ?? null) : null });
-  }));
-  add("GET", "/v1/vaults/:id", route(READ, async (c, cma) => json(renderVault(await getVault(vaultScope(cma), vid(c))))));
-  add("POST", "/v1/vaults/:id", route(WRITE, async (c, cma) => {
-    const s = vaultScope(cma);
-    const vault = await getVault(s, vid(c));
-    const body = await h.readJson(c);
-    if (vault.archived_at) throw invalid("Archived vaults cannot be updated");
-    const next: VaultRecord = { ...vault, updated_at: Date.now() };
-    const name = displayName(body.display_name, "display_name", false);
-    if (typeof name === "string") next.name = name;
-    if (body.metadata !== undefined) next.metadata = normalizeMetadata(body.metadata, vault.metadata);
-    await putVault(s, next);
-    return json(renderVault(next));
-  }));
-  add("DELETE", "/v1/vaults/:id", route(WRITE, async (c, cma) => {
-    const s = vaultScope(cma);
-    const vault = await getVault(s, vid(c));
-    await deleteVault(s, vault);
-    return json({ id: vault.id, type: "vault_deleted" });
-  }));
-  add("POST", "/v1/vaults/:id/archive", route(WRITE, async (c, cma) => {
-    const s = vaultScope(cma);
-    return json(renderVault(await archiveVault(s, await getVault(s, vid(c)))));
-  }));
-
-  // Credentials
-  add("POST", "/v1/vaults/:id/credentials", route(WRITE, async (c, cma) => {
-    const s = vaultScope(cma);
-    const vault = await getVault(s, vid(c));
-    const body = await h.readJson(c);
-    const auth = body.auth as Json | undefined;
-    if (!auth || typeof auth !== "object" || Array.isArray(auth)) throw invalid("auth is required");
-    if (auth.type === "environment_variable") {
-      const secretName = parseSecretName(s, auth.secret_name, "auth.secret_name");
-      const networking = parseCredentialNetworking(s, auth.networking, "auth.networking", { wildcards: true });
-      const injection = parseInjectionLocation(auth.injection_location, null);
-      const token = SECRET_VALUE(s, auth.secret_value);
-      return json(renderCredential(await createCredential(s, vault, {
-        id: newId("vcrd"),
-        name: displayName(body.display_name, "display_name", false) ?? null,
-        metadata: normalizeMetadata(body.metadata),
-        token,
-        env: { secretName, networking, injection },
-      })));
-    }
-    if (auth.type !== "static_bearer" && auth.type !== "mcp_oauth") refuseAuthType(auth.type);
-    const url = parseMcpServerUrl(s, auth.mcp_server_url, "auth.mcp_server_url");
-    const common = { id: newId("vcrd"), name: displayName(body.display_name, "display_name", false) ?? null, metadata: normalizeMetadata(body.metadata), url };
-    const cred = auth.type === "mcp_oauth"
-      ? await createCredential(s, vault, { ...common, oauth: parseOAuthCreate(s, auth, { futureExpiry: true }) })
-      : await createCredential(s, vault, { ...common, token: parseBearerToken(s, auth.token, "auth.token") });
-    return json(renderCredential(cred));
-  }));
-  add("GET", "/v1/vaults/:id/credentials", route(READ, async (c, cma) => {
-    const s = vaultScope(cma);
-    const vault = await getVault(s, vid(c));
-    const limit = h.limitParam(c, 20, 100);
-    const includeArchived = h.boolParam(c, "include_archived");
-    const data: Json[] = [];
-    let after = h.pageParam(c);
-    for (let i = 0; i < 20 && data.length < limit; i++) {
-      const page = await listCredentials(s, vault.id, { limit: limit - data.length, after, order: "desc" });
-      for (const cr of page.credentials) if (includeArchived || !cr.archived_at) data.push(renderCredential(cr));
-      after = page.next ?? undefined;
-      if (!page.next) break;
-    }
-    return json({ data, next_page: data.length >= limit ? (after ?? null) : null });
-  }));
-  add("GET", "/v1/vaults/:id/credentials/:cid", route(READ, async (c, cma) => {
-    return json(renderCredential(await getCredential(vaultScope(cma), vid(c), cid(c))));
-  }));
-  add("POST", "/v1/vaults/:id/credentials/:cid", route(WRITE, async (c, cma) => {
-    const s = vaultScope(cma);
-    const cred = await getCredential(s, vid(c), cid(c));
-    const body = await h.readJson(c);
-    const patch: Parameters<typeof updateCredential>[2] = {};
-    if (body.auth !== undefined && body.auth !== null) {
-      const auth = body.auth as Json;
-      if (typeof auth !== "object" || Array.isArray(auth)) throw invalid("auth must be an object");
-      if (auth.type !== cred.auth_type) {
-        throw invalid(`auth.type must match the credential's type ('${cred.auth_type}')`);
-      }
-      if (cred.auth_type === "environment_variable") {
-        if (auth.secret_name !== undefined) {
-          throw invalid("auth.secret_name cannot be changed: archive the credential and create a new one");
-        }
-        if (auth.secret_value !== undefined && auth.secret_value !== null) patch.token = SECRET_VALUE(s, auth.secret_value);
-        if (auth.networking !== undefined && auth.networking !== null) {
-          patch.networking = parseCredentialNetworking(s, auth.networking, "auth.networking", { wildcards: true });
-        }
-        if (auth.injection_location !== undefined) {
-          patch.injection = parseInjectionLocation(auth.injection_location, cred.injection_location ?? { header: true, body: false });
-        }
-      } else {
-        if (auth.mcp_server_url !== undefined) {
-          throw invalid("auth.mcp_server_url cannot be changed: archive the credential and create a new one");
-        }
-        if (cred.auth_type === "mcp_oauth") patch.oauth = oauthPatch(s, auth);
-        else if (auth.token !== undefined && auth.token !== null) patch.token = parseBearerToken(s, auth.token, "auth.token");
-      }
-    }
-    const name = displayName(body.display_name, "display_name", false);
-    if (name !== undefined) patch.name = name;
-    if (body.metadata !== undefined) patch.metadata = normalizeMetadata(body.metadata, cred.metadata);
-    return json(renderCredential(await updateCredential(s, cred, patch)));
-  }));
-  add("DELETE", "/v1/vaults/:id/credentials/:cid", route(WRITE, async (c, cma) => {
-    const s = vaultScope(cma);
-    const cred = await getCredential(s, vid(c), cid(c));
-    await deleteCredential(s, cred);
-    return json({ id: cred.id, type: "vault_credential_deleted" });
-  }));
-  add("POST", "/v1/vaults/:id/credentials/:cid/archive", route(WRITE, async (c, cma) => {
-    const s = vaultScope(cma);
-    return json(renderCredential(await archiveCredential(s, await getCredential(s, vid(c), cid(c)))));
-  }));
-  add("POST", "/v1/vaults/:id/credentials/:cid/mcp_oauth_validate", route(WRITE, async (c, cma) => {
-    const s = vaultScope(cma);
-    return json(await validateOAuthCredential(s, await getCredential(s, vid(c), cid(c))));
-  }));
-  add("*", "/v1/vaults/*", route(READ, async (c) => {
-    throw new CompatError(404, "not_found_error", `Route not found: ${c.raw.method} ${c.path.slice(0, 200)}`);
-  }));
+  const vault = (s: VaultScope, c: C) => getVaultEffect(s, vaultRouteId(s, c, "vault"));
+  const credential = (s: VaultScope, c: C) => getCredentialEffect(s, vaultRouteId(s, c, "vault"), vaultRouteId(s, c, "credential"));
+  add("POST", "/v1/vaults/:id/archive", authorize(WRITE, Effect.fn("Vault.archiveRoute")(function*(s: VaultScope, c: C) {
+    return json(renderVault(s, yield* archiveVaultEffect(s, yield* vault(s, c))));
+  })));
+  add("POST", "/v1/vaults/:id/credentials/:cid/archive", authorize(WRITE, Effect.fn("Vault.archiveCredentialRoute")(function*(s: VaultScope, c: C) {
+    return json(renderCredential(s, yield* archiveCredentialEffect(s, yield* credential(s, c))));
+  })));
+  add("POST", "/v1/vaults/:id/credentials/:cid/mcp_oauth_validate", authorize(WRITE, Effect.fn("Vault.validateOAuth")(function*(s: VaultScope, c: C) {
+    return json(yield* validateOAuthCredential(s, yield* credential(s, c)));
+  })));
+  add("*", "/v1/vaults/*", route(READ, (c) => Effect.fail(
+    new CompatError(404, "not_found_error", `Route not found: ${c.raw.method} ${c.path.slice(0, 200)}`),
+  )));
 }
 
 /**
@@ -367,19 +142,20 @@ export function registerVaultRoutes(add: AddCompatRoute, h: Helpers): void {
  * token endpoint refused); `unknown` for a network error, a server error, a transient token endpoint failure, or a
  * refresh that succeeded (the new token is not tested). Captured bodies are truncated and scrubbed of secrets.
  */
-async function validateOAuthCredential(s: VaultScope, cred: CredentialRecord): Promise<Json> {
+const validateOAuthCredential = Effect.fn("Vault.probeOAuthCredential")(function*(s: VaultScope, cred: CredentialRecord) {
   if (cred.auth_type !== "mcp_oauth") throw invalid(`Credential '${cred.id}' is not an mcp_oauth credential`);
   const base = { credential_id: cred.id, has_refresh_token: Boolean(cred.oauth?.refresh && cred.oauth.sealed_refresh), type: "vault_credential_validation", vault_id: cred.vault_id };
   const done = (status: "valid" | "invalid" | "unknown", mcpProbe: Json | null, refresh: Json | null) =>
     ({ ...base, mcp_probe: mcpProbe, refresh, status, validated_at: new Date().toISOString() });
   if (cred.archived_at || !cred.sealed) return done("invalid", null, null);
-  const token = await openSecretBound(cred.sealed, vaultSecret(s.env), `vault-credential:${s.tenantId}:${s.prefix}:${cred.id}`);
-  const probe = await probeMcpServer(s.env, cred.mcp_server_url, `Bearer ${token}`);
+  const sealed = cred.sealed;
+  const token = yield* compatIO(() => openSecretBound(sealed, vaultSecret(s.env), credentialAad(s.tenantId, s.prefix, cred.id)));
+  const probe = yield* probeMcpServerEffect(s.env, cred.mcp_server_url, `Bearer ${token}`, fetch).pipe(Effect.provide(FetchHttpClient.layer));
   if (probe.ok) return done("valid", null, null);
   const mcpProbe = { http_response: probe.http, method: "initialize" };
   if (!probe.unauthorized) return done("unknown", mcpProbe, null);
   if (!base.has_refresh_token) return done("invalid", mcpProbe, { http_response: null, status: "no_refresh_token" });
-  const res = await askVaultOAuthToken(s.tenant as unknown as Parameters<typeof askVaultOAuthToken>[0], {
+  const res = yield* askVaultOAuthTokenEffect(s.tenant, {
     facade: s.prefix,
     credentialId: cred.id,
     tenantId: s.tenantId,
@@ -388,7 +164,7 @@ async function validateOAuthCredential(s: VaultScope, cred: CredentialRecord): P
   if (res.ok) return done("unknown", mcpProbe, { http_response: null, status: "succeeded" });
   const refresh = res.refresh ?? { status: "failed" as const, http_response: null };
   return done(res.code === "mcp_oauth_reauth_required" ? "invalid" : "unknown", mcpProbe, { http_response: refresh.http_response, status: refresh.status });
-}
+});
 
 // ---- Sessions ----
 
@@ -403,7 +179,7 @@ export interface SessionVaults {
 
 /** `vault_ids` on `POST /v1/sessions`: validated (404 for an unknown vault, 400 for an archived one). */
 export function sessionVaultIds(cma: VaultCtx, raw: unknown): Promise<string[]> {
-  return resolveSessionVaults(vaultScope(cma), raw);
+  return runVault(resolveSessionVaultsEffect(vaultScope(cma), raw));
 }
 
 /**
@@ -418,8 +194,11 @@ export async function withVaultCredentials(
   previous: Record<string, string> = {},
 ): Promise<{ servers: McpServerSpec[]; bound: Record<string, string> }> {
   const s = vaultScope(cma);
-  const bound = await bindSessionCredentials(s, vaultIds, servers.map((m) => ({ name: m.name, url: m.url })), { rule: "first", strict: false });
-  return { servers: applyVaultHeaders(servers, await bearerHeaders(s, bound), Object.keys(previous), vaultOAuthRefs(s, bound)), bound: bindingFingerprint(bound) };
+  return runVault(Effect.gen(function*() {
+    const bound = yield* bindSessionCredentialsEffect(s, vaultIds, servers, { rule: "first", strict: false });
+    const headers = yield* bearerHeadersEffect(s, bound);
+    return { servers: applyVaultHeaders(servers, headers, Object.keys(previous), vaultOAuthRefs(s, bound)), bound: bindingFingerprint(bound) };
+  }));
 }
 
 /**
@@ -442,7 +221,7 @@ export function bindingOf(bound: Record<string, string>, slug: string | null): R
 
 /** Whether the session's vault binding changed since it was recorded (a credential rotated, archived, added or deleted). */
 export async function vaultBindingChanged(cma: VaultCtx, vaults: SessionVaults, servers: Array<{ name: string; url: string }>): Promise<boolean> {
-  const bound = await bindSessionCredentials(vaultScope(cma), vaults.ids, servers, { rule: "first", strict: false });
+  const bound = await runVault(bindSessionCredentialsEffect(vaultScope(cma), vaults.ids, servers, { rule: "first", strict: false }));
   return JSON.stringify(bindingFingerprint(bound)) !== JSON.stringify(vaults.bound);
 }
 
@@ -457,12 +236,12 @@ export async function withVaultEnv(
   previous: readonly EgressSecretBinding[] = [],
 ): Promise<{ egressSecrets: EgressSecretBinding[]; env: Record<string, string> }> {
   const s = vaultScope(cma);
-  const bound = await bindSessionEnvCredentials(s, vaultIds, { rule: "first", strict: false });
+  const bound = await runVault(bindSessionEnvCredentialsEffect(s, vaultIds, { rule: "first", strict: false }));
   return { egressSecrets: egressBindingsFor(s, bound, previous), env: envBindingFingerprint(bound) };
 }
 
 /** Whether the session's environment variable credentials changed since recorded (one added, archived or deleted). */
 export async function vaultEnvChanged(cma: VaultCtx, vaults: SessionVaults): Promise<boolean> {
-  const bound = await bindSessionEnvCredentials(vaultScope(cma), vaults.ids, { rule: "first", strict: false });
+  const bound = await runVault(bindSessionEnvCredentialsEffect(vaultScope(cma), vaults.ids, { rule: "first", strict: false }));
   return JSON.stringify(envBindingFingerprint(bound)) !== JSON.stringify(vaults.env ?? {});
 }
