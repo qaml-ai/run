@@ -15,8 +15,9 @@ import { installsPackages, normalizeSandboxEnvironment, normalizeSystemPackages,
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../../lib/webhook-url.ts";
 import type { VmSize } from "../../lib/vm-size.ts";
 import { canonicalDomain, domainEntryProblem, pickUserLocation, validTimeZone, type WebToolsPolicy } from "../../lib/web-tool-policy.ts";
-import type { McpServerSpec, RunRecord, RunUsage } from "../../types.ts";
-import { decodeJson, isNonEmptyString, isNumber, isObject as isObj, isOpenAIFileId, isString, stringOrNull, type Json } from "../schema.ts";
+import type { McpServerSpec, PendingInputView, RunRecord, RunUsage, StoredMessage } from "../../types.ts";
+import { historyUploads } from "../history.ts";
+import { decodeJson, isArray, isNonEmptyString, isNumber, isObject as isObj, isOpenAIFileId, isString, stringOrNull, type Json } from "../schema.ts";
 import { invalid, unsupported } from "./errors.ts";
 import { modelRetiredError, modelRetirement } from "../../model-catalog-data.ts";
 
@@ -802,6 +803,24 @@ function inputImage(c: Json, param: string): InputImage {
   return { type: "url", url };
 }
 
+const PART_ERRORS = {
+  input: { object: "Invalid content part.", type: "Content parts are `input_text` or `input_image`." },
+  output: { object: "Invalid output part.", type: "Output parts are input_text or input_image." },
+};
+
+function collectContentParts(
+  content: unknown[], param: string, kind: keyof typeof PART_ERRORS, text: string[], images: InputImage[],
+): void {
+  const errors = PART_ERRORS[kind];
+  content.forEach((part, i) => {
+    const at = `${param}[${i}]`;
+    if (!isObj(part)) throw invalid(errors.object, at);
+    if (part.type === "input_image") images.push(inputImage(part, at));
+    else if (part.type === "input_text" && isString(part.text)) text.push(part.text);
+    else throw invalid(errors.type, at);
+  });
+}
+
 /**
  * `input` (a string, or user messages of `input_text` and `input_image` parts) → the turn's prompt text and its images.
  * `detail` is accepted and not used: camelRun fits each image to the model's limits itself.
@@ -812,23 +831,14 @@ export function parseInput(raw: unknown, param: string): { prompt: string; image
     if (raw.length > MAX_INPUT_CHARS) throw invalid(`\`input\` is at most ${MAX_INPUT_CHARS} characters.`, param);
     return { prompt: raw, images: [] };
   }
-  if (!Array.isArray(raw) || raw.length === 0) throw invalid("`input` must be a string or a non-empty array of messages.", param);
+  if (!isArray(raw) || raw.length === 0) throw invalid("`input` must be a string or a non-empty array of messages.", param);
   const parts: string[] = [];
   const images: InputImage[] = [];
   raw.forEach((m, i) => {
-    if (!isObj(m) || (m.type !== undefined && m.type !== "message") || m.role !== "user" || !Array.isArray(m.content)) {
+    if (!isObj(m) || (m.type !== undefined && m.type !== "message") || m.role !== "user" || !isArray(m.content)) {
       throw invalid("Each input is `{ role: 'user', content: [...] }`.", `${param}[${i}]`);
     }
-    m.content.forEach((c, j) => {
-      const at = `${param}[${i}].content[${j}]`;
-      if (!isObj(c)) throw invalid("Invalid content part.", at);
-      if (c.type === "input_image") {
-        images.push(inputImage(c, at));
-        return;
-      }
-      if (c.type !== "input_text" || !isString(c.text)) throw invalid("Content parts are `input_text` or `input_image`.", at);
-      parts.push(c.text);
-    });
+    collectContentParts(m.content, `${param}[${i}].content`, "input", parts, images);
   });
   const text = parts.join("\n\n");
   if (!text.trim() && images.length === 0) throw invalid("`input` must not be empty.", param);
@@ -855,15 +865,10 @@ export function parseToolOutput(ev: Json, param = "events[].output"): ToolOutput
     if (out.length > MAX_TOOL_OUTPUT_CHARS) throw invalid(`A tool output is at most ${MAX_TOOL_OUTPUT_CHARS} characters.`, param);
     return { answer: out };
   }
-  if (!Array.isArray(out)) throw invalid("`output` must be a string or an array of input_text and input_image parts.", param);
+  if (!isArray(out)) throw invalid("`output` must be a string or an array of input_text and input_image parts.", param);
   const parts: string[] = [];
   const images: InputImage[] = [];
-  out.forEach((c, i) => {
-    if (!isObj(c)) throw invalid("Invalid output part.", `${param}[${i}]`);
-    if (c.type === "input_text" && isString(c.text)) parts.push(c.text);
-    else if (c.type === "input_image") images.push(inputImage(c, `${param}[${i}]`));
-    else throw invalid("Output parts are input_text or input_image.", `${param}[${i}]`);
-  });
+  collectContentParts(out, param, "output", parts, images);
   const text = parts.join("\n");
   if (text.length > MAX_TOOL_OUTPUT_CHARS) throw invalid(`A tool output is at most ${MAX_TOOL_OUTPUT_CHARS} characters.`, param);
   if (images.length > MAX_INPUT_IMAGES) throw invalid(`A tool output carries at most ${MAX_INPUT_IMAGES} images.`, param);
@@ -1162,12 +1167,8 @@ export function buildTrace(input: {
   };
 }
 
-export interface PendingInput {
-  id: string;
-  runId: string;
-  toolCallId: string;
+export interface PendingInput extends Pick<PendingInputView, "id" | "runId" | "toolCallId" | "prompt"> {
   kind: string;
-  prompt: Json;
 }
 
 export function requiredActions(pending: PendingInput[]): Json[] {
@@ -1182,9 +1183,7 @@ export function requiredActions(pending: PendingInput[]): Json[] {
 
 // ---- Items ----
 
-export interface HistoryMessage {
-  seq: number;
-  runId: string | null;
+export interface HistoryMessage extends Pick<StoredMessage, "seq" | "runId" | "createdAt"> {
   role: string;
   content: {
     text?: string;
@@ -1202,7 +1201,6 @@ export interface HistoryMessage {
     isError?: boolean;
     meta?: Json;
   };
-  createdAt: number;
 }
 
 export interface BuiltItem {
@@ -1457,20 +1455,11 @@ function functionOutput(text: string, imageUrls: string[] | undefined): string |
  * uploaded image ("Workspace attachment ...") is taken out again, and the image comes back as its `image_url`.
  */
 function userContent(c: HistoryMessage["content"]): Json[] {
-  let text = stringOrNull(c.text) ?? "";
   const urls = c.imageUrls ?? {};
-  const uploads = (c.files ?? [])
-    .map((f) => (isString(f.path) && f.path.startsWith(UPLOAD_PATH_PREFIX) && urls[f.path] ? f.path : null))
-    .filter((p): p is string => p !== null);
-  if (uploads.length > 0) {
-    text = text
-      .split("\n")
-      .filter((line) => !uploads.some((p) => line.startsWith(`Workspace attachment ${JSON.stringify(p)} `)))
-      .join("\n")
-      .trim();
-  }
+  const { paths, text: raw } = historyUploads(c.text, c.files ?? [], UPLOAD_PATH_PREFIX, (path) => Boolean(urls[path]));
+  const text = paths.length > 0 ? raw.trim() : raw;
   const out: Json[] = text ? [{ type: "input_text", text }] : [];
-  for (const p of uploads) out.push({ type: "input_image", image_url: urls[p] });
+  for (const p of paths) out.push({ type: "input_image", image_url: urls[p] });
   return out;
 }
 

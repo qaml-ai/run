@@ -5,6 +5,7 @@ import { FindMyWay, HttpRouter, HttpServerRequest, type HttpServerResponse } fro
 import { getAgentStub } from "../agent-do.ts";
 import { waitForAgentDeletion, type AgentDeletionStatus } from "../agent-deletion.ts";
 import { randomId } from "../crypto.ts";
+import { modelImageInput } from "../pi/models.ts";
 import { getTenantStub } from "../tenant-do.ts";
 import type { AuthContext, Env } from "../types.ts";
 import type { Json } from "./schema.ts";
@@ -134,6 +135,17 @@ export async function deleteSessionAgent(
 }
 
 type AgentStub = ReturnType<typeof getAgentStub>;
+
+export async function connectAgentEvents(stub: AgentStub, notices = false): Promise<WebSocket | null> {
+  const url = notices ? "https://agent.internal/ws?notices=compat" : "https://agent.internal/ws";
+  const response = await stub.fetch(url, { headers: { Upgrade: "websocket" } });
+  return response.status === 101 ? (response.webSocket ?? null) : null;
+}
+
+export async function sessionModelImageInput({ env, tenant }: Pick<FacadeContext, "env" | "tenant">, model: string) {
+  const providers = await tenant.listProviders().catch(() => []);
+  return modelImageInput(model, env, Object.fromEntries(providers.map(({ provider, models }) => [provider, models])));
+}
 
 export async function readAgentState(stub: AgentStub) {
   const [state, pendingRuns] = await Promise.all([stub.getRunState(), stub.getRunsWithPendingInputs()]);

@@ -13,7 +13,7 @@
 
 import type { AgentUpsertInput, BuiltinSuite, McpServerSpec, StoredMessage } from "../../types.ts";
 import * as Option from "effect/Option";
-import { decodeJson, isObject as isObj, isString, nonBlankString, type Json as Obj } from "../schema.ts";
+import { arrayItems, decodeJson, isArray, isObject as isObj, isString, nonBlankString, type Json as Obj } from "../schema.ts";
 
 export const LIMITS = {
   messagesPerThread: 5_000,
@@ -39,7 +39,7 @@ const str = (value: unknown): string | undefined => isString(value) && value.tri
 
 function blocksToText(content: unknown, onDropped: (type: string) => void): string {
   if (isString(content)) return content;
-  if (!Array.isArray(content)) return content == null ? "" : JSON.stringify(content);
+  if (!isArray(content)) return content == null ? "" : JSON.stringify(content);
   const parts: string[] = [];
   for (const block of content) {
     if (isString(block)) {
@@ -66,8 +66,7 @@ function messageKind(m: Obj): "user" | "assistant" | "tool" | "system" | "other"
 
 function toolCallsOf(m: Obj): Array<{ id: string; name: string; args: Record<string, unknown> }> {
   const out: Array<{ id: string; name: string; args: Record<string, unknown> }> = [];
-  const raw = Array.isArray(m.tool_calls) ? m.tool_calls : [];
-  for (const call of raw) {
+  for (const call of arrayItems(m.tool_calls)) {
     if (!isObj(call)) continue;
     // LangChain: {id, name, args}; OpenAI-style: {id, function: {name, arguments}}.
     const fn = isObj(call.function) ? call.function : undefined;
@@ -97,7 +96,7 @@ export function translateMessages(
 ): { messages: StoredMessage[]; notes: ReportNote[] } {
   const notes: ReportNote[] = [];
   const out: StoredMessage[] = [];
-  if (!Array.isArray(messages)) return { messages: out, notes };
+  if (!isArray(messages)) return { messages: out, notes };
   const runId = `lg_import_${threadId}`.slice(0, 120);
   const dropped = new Map<string, number>();
   const onDropped = (type: string) => dropped.set(type, (dropped.get(type) ?? 0) + 1);
@@ -207,7 +206,7 @@ function fileContent(value: unknown): { content?: string; base64?: string } | nu
   if (isString(value)) return { content: value };
   if (!isObj(value)) return null;
   const c = value.content;
-  const text = Array.isArray(c) ? c.map(String).join("\n") : isString(c) ? c : null;
+  const text = isArray(c) ? c.map(String).join("\n") : isString(c) ? c : null;
   if (text === null) return null;
   return value.encoding === "base64" ? { base64: text } : { content: text };
 }
@@ -255,7 +254,7 @@ export function translateFiles(
 }
 
 export function todosMarkdown(todos: unknown): string | null {
-  if (!Array.isArray(todos) || todos.length === 0) return null;
+  if (!isArray(todos) || todos.length === 0) return null;
   const lines = ["# Todos", "", "Imported from the Deep Agents `todos` state. Keep this list current as you work.", ""];
   for (const todo of todos) {
     if (!isObj(todo) || !isString(todo.content)) continue;
@@ -305,7 +304,7 @@ export function translateModel(raw: unknown, modelMap: Record<string, string>): 
 }
 
 function translateMcpServers(raw: unknown, id: string, notes: ReportNote[]): McpServerSpec[] {
-  const entries: Array<[string, unknown]> = Array.isArray(raw)
+  const entries: Array<[string, unknown]> = isArray(raw)
     ? raw.map((v, i) => [isObj(v) ? String(v.name ?? `mcp${i}`) : `mcp${i}`, v])
     : isObj(raw) ? Object.entries(raw) : [];
   const out: McpServerSpec[] = [];
@@ -336,8 +335,7 @@ export interface DefinitionPlan {
 }
 
 function* customToolNames(tools: unknown) {
-  if (!Array.isArray(tools)) return;
-  for (const tool of tools) {
+  for (const tool of arrayItems(tools)) {
     const name = isString(tool) ? tool : isObj(tool) ? str(tool.name) : undefined;
     if (name && !DEEP_AGENT_TOOLS.has(name)) yield name;
   }
@@ -366,7 +364,7 @@ export function translateAssistant(
   );
 
   // Memory files (AGENTS.md) are copied with the thread's files; point the model at them.
-  const memory = (Array.isArray(src.memory) ? src.memory : str(src.memory) ? [src.memory] : [])
+  const memory = (isArray(src.memory) ? src.memory : str(src.memory) ? [src.memory] : [])
     .map((m) => (isString(m) ? repoPath(m) : null))
     .filter((m): m is string => Boolean(m));
   if (memory.length) {
@@ -376,7 +374,7 @@ export function translateAssistant(
   // Skills: a path is a Deep Agents skills source in the backend; anything else is a camelRun skill selector.
   const skillSources: string[] = [];
   const skillSelectors: string[] = [];
-  for (const s of Array.isArray(src.skills) ? src.skills : []) {
+  for (const s of arrayItems(src.skills)) {
     if (!isString(s) || !s.trim()) continue;
     if (s.startsWith("/") || s.startsWith("./")) {
       const p = repoPath(s);
@@ -409,7 +407,7 @@ export function translateAssistant(
       continue;
     }
     for (const n of names) approvalRequired.add(n);
-    const decisions = isObj(setting) && Array.isArray(setting.allowed_decisions) ? setting.allowed_decisions : null;
+    const decisions = isObj(setting) && isArray(setting.allowed_decisions) ? setting.allowed_decisions : null;
     if (!decisions || decisions.some((d) => d === "edit" || d === "respond")) {
       notes.push({ kind: "approval", id: `${id}:${tool}`, reason: `interrupt_on '${tool}' is approvalRequired [${names.join(", ")}]: decisions are approve or decline (edit and respond are not supported)` });
     }
@@ -418,7 +416,7 @@ export function translateAssistant(
   const mcpServers = translateMcpServers(src.mcp_servers ?? src.mcpServers, id, notes);
 
   const subagents: DefinitionPlan["subagents"] = [];
-  const subagentSpecs = Array.isArray(src.subagents) ? src.subagents.filter(isObj) : [];
+  const subagentSpecs = arrayItems(src.subagents).filter(isObj);
   for (const sub of subagentSpecs) {
     const name = str(sub.name);
     if (!name) continue;
@@ -490,7 +488,7 @@ export function storeFilePath(namespace: string[]): string {
 export function cronPrompt(payload: unknown): string | null {
   const input = isObj(payload) ? payload.input : undefined;
   if (isString(input)) return nonBlankString(input) ?? null;
-  const messages = isObj(input) && Array.isArray(input.messages) ? input.messages : [];
+  const messages = arrayItems(isObj(input) ? input.messages : undefined);
   const texts = messages
     .filter((m): m is Obj => isObj(m) && messageKind(m) === "user")
     .map((m) => blocksToText(m.content, () => {}))

@@ -24,7 +24,6 @@ import { isDomainError, toApiError } from "../../effect/errors.ts";
 import { getAgentStub } from "../../agent-do.ts";
 import { MAX_PARKED_RESULT_BYTES } from "../../pi/custom-tool-parks.ts";
 import { CamelFsClient } from "../../camelfs.ts";
-import { modelImageInput } from "../../pi/models.ts";
 import { Auth } from "../../auth.ts";
 import { mintTenantApiKey, openSecret, randomId, sealSecret, vaultSecret } from "../../crypto.ts";
 import { computeNextScheduleDue, validateCronExpression, validateScheduleTimeZone } from "../../schedules.ts";
@@ -32,12 +31,13 @@ import { getTenantStub } from "../../tenant-do.ts";
 import { isMissingRpcMethod } from "../../tenant-rpc.ts";
 import { durableTask, durableTaskId } from "../../lib/durable-task.ts";
 import { ApiError, extractApiError, type AgentUpsertInput, type Env, type RunFile, type RunRecord } from "../../types.ts";
-import { attachImagesEffect, checkImage, fetchImageUrl, MAX_IMAGE_BYTES, type StoredImage } from "../anthropic/content.ts";
+import { attachImagesEffect, checkImage, readInlineImage, type StoredImage } from "../anthropic/content.ts";
 import { CompatError, runCompat } from "../anthropic/errors.ts";
 import { ensureSandboxEnvironment, sandboxEnvironmentStatus } from "../../camelfs/environments.ts";
 import type { SandboxEnvStatus } from "../../lib/sandbox-env.ts";
 import { vmSizesSupported } from "../../lib/vm-size.ts";
 import type { DirectHandlers } from "../anthropic/routes.ts";
+import { multipartUpload, uploadFilePart } from "../files.ts";
 import { errorHttpResponse, invalid, notFound, OpenAICompatError, typeForStatus, unsupported } from "./errors.ts";
 import { deleteFileEffect, fileContentEffect, loadFileEffect, MAX_FILE_BYTES, NS_FILE, parseExpiresAfter, parseFilename, parsePurpose, putFileEffect, readFileBytesEffect, tooLarge, USABLE_PURPOSES, type OpenAIFileDoc } from "./files.ts";
 import { importFromOpenAIEffect } from "./importer.ts";
@@ -86,8 +86,8 @@ import {
 import { sessionEventStreamEffect, type StreamOptions, type StreamState } from "./stream.ts";
 
 import {
-  addRoute, AGENT_ID_RE, compatWebHandler, decodeJsonObject, deleteSessionAgent, facadeContext, getDoc, internalJson, limitQuery,
-  listIds, putDoc, readAgentHistory, readAgentState, refillSpare, requestWithBearer, routeParams, ServerTiming, SPARE_ID, strictBearer,
+  addRoute, AGENT_ID_RE, compatWebHandler, connectAgentEvents, decodeJsonObject, deleteSessionAgent, facadeContext, getDoc, internalJson, limitQuery,
+  listIds, putDoc, readAgentHistory, readAgentState, refillSpare, requestWithBearer, routeParams, ServerTiming, sessionModelImageInput, SPARE_ID, strictBearer,
   type FacadeContext, type InternalFetch, type TenantStub,
 } from "../http.ts";
 import { isCompatId, isNonEmptyString, isNumber, isObject, isString, stringOrNull } from "../schema.ts";
@@ -686,9 +686,7 @@ function imageError(err: unknown, param: string): never {
  */
 async function readInputImages(ctx: Ctx, model: string, images: InputImage[], param: string): Promise<StoredImage[]> {
   if (images.length === 0) return [];
-  const providers = await ctx.tenant.listProviders().catch(() => []);
-  const declared = Object.fromEntries(providers.map((p) => [p.provider, p.models]));
-  const accepts = modelImageInput(model, ctx.env, declared);
+  const accepts = await sessionModelImageInput(ctx, model);
   if (accepts === null) {
     throw invalid(`The session's model (${model}) is not in camelRun's catalog, so whether it takes images is unknown; declare it in your provider's \`models\` with its \`input\`.`, param);
   }
@@ -697,17 +695,14 @@ async function readInputImages(ctx: Ctx, model: string, images: InputImage[], pa
   for (const [i, img] of images.entries()) {
     const where = `${param} image ${i}`;
     try {
-      let bytes: Uint8Array;
-      if (img.type === "base64") {
-        if ((img.data.length * 3) / 4 > MAX_IMAGE_BYTES + 2) throw invalid(`${where}: image exceeds ${MAX_IMAGE_BYTES} bytes.`, param);
-        bytes = new Uint8Array(Buffer.from(img.data, "base64"));
-      } else if (img.type === "file") {
+      if (img.type === "file") {
         // An uploaded file (`POST /files`): the tenant's own, not expired; its bytes are checked as any image's.
-        bytes = (await Effect.runPromise(readFileBytesEffect(ctx.env, ctx.tenant, ctx.auth.tenantId, img.fileId, img.param))).bytes;
+        const { bytes } = await Effect.runPromise(readFileBytesEffect(ctx.env, ctx.tenant, ctx.auth.tenantId, img.fileId, img.param));
+        out.push({ fileId: randomId("img", 10), bytes, mimeType: checkImage(bytes, null, where) });
       } else {
-        bytes = await fetchImageUrl(img.url, ctx.env);
+        const image = await readInlineImage(img, ctx.env, where, (message) => invalid(`${message}.`, param));
+        out.push({ fileId: randomId("img", 10), ...image });
       }
-      out.push({ fileId: randomId("img", 10), bytes, mimeType: checkImage(bytes, img.type === "base64" ? img.mediaType : null, where) });
     } catch (err) {
       imageError(err, param);
     }
@@ -1132,10 +1127,7 @@ function streamDeps(ctx: Ctx, doc: SessionDoc) {
       const { functionNames, mcpLabels } = toolNameSets(doc.config.tools);
       return new ItemBuilder(functionNames, mcpLabels, { rootAgentId: doc.agent_id, delegation: doc.config.multi_agent.enabled, turnOf });
     },
-    connect: async () => {
-      const res = await stub.fetch("https://agent.internal/ws", { headers: { Upgrade: "websocket" } });
-      return res.status === 101 ? (res.webSocket ?? null) : null;
-    },
+    connect: () => connectAgentEvents(stub),
     readState: () => readState(ctx, doc),
     steered: doc.steered ?? {},
     readHistory: async (opts: { after?: number; before?: number; limit: number }) => {
@@ -1151,10 +1143,7 @@ function streamDeps(ctx: Ctx, doc: SessionDoc) {
           open: (row: ChildAgentRow) => {
             const child = getAgentStub(ctx.env, row.childAgentId);
             return {
-              connect: async () => {
-                const res = await child.fetch("https://agent.internal/ws", { headers: { Upgrade: "websocket" } });
-                return res.status === 101 ? (res.webSocket ?? null) : null;
-              },
+              connect: () => connectAgentEvents(child),
               readRuns: async () => (await child.getRunState()).runs as RunRecord[],
               readHistory: async (opts: { after?: number; before?: number; limit: number }) => ({
                 messages: (await child.getHistory(opts)).messages as unknown as HistoryMessage[],
@@ -1637,6 +1626,27 @@ export async function fireOpenAIAutomation(env: Env, tenantId: string, id: strin
 export const automationOccurrenceId = (tenantId: string, automationId: string, dueAt: number) =>
   durableTaskId("auto", tenantId, automationId, dueAt);
 
+function automationInvocation(
+  id: string,
+  automationId: unknown,
+  source: Json,
+  fields: { scheduled_at?: number; session_id?: string | null; error?: Json; status?: "failed" } = {},
+): Json {
+  return {
+    id,
+    object: "agent.automation.invocation",
+    automation_id: automationId,
+    created_at: nowSec(),
+    error: null,
+    scheduled_at: null,
+    session_id: null,
+    skip_reason: null,
+    source,
+    status: "queued",
+    ...fields,
+  };
+}
+
 /** Workflow step 1: the occurrence's invocation, recorded `queued` once. Null: nothing to deliver (gone or paused). */
 export async function recordAutomationQueued(env: Env, o: AutomationOccurrence): Promise<{ v: 1; invocationId: string | null }> {
   const tenant = getTenantStub(env, o.tenantId);
@@ -1645,18 +1655,10 @@ export async function recordAutomationQueued(env: Env, o: AutomationOccurrence):
   const invId = await scheduledInvocationId(o.automationId, o.dueAt);
   if ((d.invocations ?? []).some((i) => i.id === invId)) return { v: 1, invocationId: invId };
   const target = d.automation.target as Json;
-  const inv: Json = {
-    id: invId,
-    object: "agent.automation.invocation",
-    automation_id: o.automationId,
-    created_at: nowSec(),
-    error: null,
+  const inv = automationInvocation(invId, o.automationId, { type: "automation", automation: structuredClone(d.automation) }, {
     scheduled_at: Math.floor(o.dueAt / 1000),
     session_id: target.type === "existing_session" ? String(target.session_id) : null,
-    skip_reason: null,
-    source: { type: "automation", automation: structuredClone(d.automation) },
-    status: "queued",
-  };
+  });
   await putInvocation(tenant, o.automationId, inv, { ifAbsent: true });
   return { v: 1, invocationId: invId };
 }
@@ -1670,18 +1672,11 @@ export async function recordAutomationRecordFailure(env: Env, o: AutomationOccur
   const d = (await tenant.compatGet(NS_AUTOMATION, o.automationId)) as AutomationDoc | null;
   if (!d) return { v: 1, invocationId: null };
   const invId = await scheduledInvocationId(o.automationId, o.dueAt);
-  const inv: Json = {
-    id: invId,
-    object: "agent.automation.invocation",
-    automation_id: o.automationId,
-    created_at: nowSec(),
+  const inv = automationInvocation(invId, o.automationId, { type: "automation", automation: null }, {
     error: { code: "invocation_record_failed", message: `The invocation could not be recorded, so nothing ran: ${message}`.slice(0, 500) },
     scheduled_at: Math.floor(o.dueAt / 1000),
-    session_id: null,
-    skip_reason: null,
-    source: { type: "automation", automation: null },
     status: "failed",
-  };
+  });
   await putInvocation(tenant, o.automationId, inv);
   await completeOnce(tenant, d, o);
   return { v: 1, invocationId: invId };
@@ -1808,14 +1803,6 @@ function streamCreatedSession(
   });
 }
 
-function replayFirstTurn(ctx: Ctx, prompt: string | null, idem: string | undefined, files: EnvironmentFilePut[], images: StoredImage[]) {
-  if (prompt === null) return null;
-  return async (doc: SessionDoc, state: StreamState) => {
-    await writeEnvironmentFiles(ctx, doc, files);
-    await startTurn(ctx, doc, state, prompt, idem, await attachInputImages(ctx, doc, images));
-  };
-}
-
 function parseSessionInput(body: Json) {
   const input = body.input == null ? null : parseInput(body.input, "input");
   if (body.stream === true && input === null) throw invalid("`stream: true` needs an `input`.", "input");
@@ -1824,25 +1811,30 @@ function parseSessionInput(body: Json) {
 
 /**
  * A create whose `Idempotency-Key` session exists: that session, as a create returns it, and nothing new. If its first
- * turn never started (the first attempt failed between creating the session and starting it), `startFirstTurn` starts
- * it now, under the same key; a turn started with the key is never started again (the agent's run table refuses it).
+ * turn never started (the first attempt failed between creating the session and starting it), start it under the
+ * same key. The agent's run table refuses a turn already started with the key.
  */
 const replayIdempotentSession = Effect.fn("OpenAICompat.replayIdempotentSession")(function*(
   ctx: Ctx,
   doc: SessionDoc,
   idem: string,
-  stream: { signal: AbortSignal } | null,
-  startFirstTurn: ((doc: SessionDoc, state: StreamState) => Promise<unknown>) | null,
+  signal: AbortSignal | null,
+  prompt: string | null,
+  files: EnvironmentFilePut[],
+  images: StoredImage[],
 ) {
   let state = yield* compatCall(() => readState(ctx, doc));
-  if (startFirstTurn && !state.runs.some((r) => r.idempotencyKey === idem)) {
-    yield* compatCall(() => startFirstTurn(doc, state));
+  if (prompt !== null && !state.runs.some((r) => r.idempotencyKey === idem)) {
+    yield* compatCall(async () => {
+      await writeEnvironmentFiles(ctx, doc, files);
+      await startTurn(ctx, doc, state, prompt, idem, await attachInputImages(ctx, doc, images));
+    });
     yield* compatCall(() => saveSession(ctx, doc));
     state = yield* compatCall(() => readState(ctx, doc));
   }
-  if (stream) {
+  if (signal) {
     // As the first create's stream: from the session's start.
-    return yield* streamCreatedSession(ctx, doc, stream.signal, { baseline: EMPTY_STATE });
+    return yield* streamCreatedSession(ctx, doc, signal, { baseline: EMPTY_STATE });
   }
   return json(renderSession(doc, state));
 });
@@ -1914,10 +1906,9 @@ const createSessionFast = Effect.fn("OpenAICompat.createSessionFast")(function*(
   // Files and images go into the session's repository, which exists once its agent does: the first turn then starts
   // on its own, after them (not in the configuring call).
   const deferFirstTurn = prompt !== null && (envFiles.length > 0 || images.length > 0);
-  const streamed = body.stream === true ? { signal: c.request.signal } : null;
+  const signal = body.stream === true ? c.request.signal : null;
   // A retried create (same key): the session the first attempt made, its first turn started if it never was.
-  const replay = (existing: SessionDoc) =>
-    replayIdempotentSession(ctx, existing, idem!, streamed, replayFirstTurn(ctx, prompt, idem, envFiles, images));
+  const replay = (existing: SessionDoc) => replayIdempotentSession(ctx, existing, idem!, signal, prompt, envFiles, images);
   if (idemId) {
     const existing = yield* compatCall(() => getDoc<SessionDoc>(ctx, NS_SESSION, idemId));
     if (existing) return yield* replay(existing);
@@ -1983,8 +1974,8 @@ const createSessionFast = Effect.fn("OpenAICompat.createSessionFast")(function*(
   }
   // Which session the environment id names (environment files), off the response's path.
   ctx.exec.waitUntil(indexSessionEnvironment(ctx, doc).catch(() => {}));
-  if (streamed) {
-    return yield* streamCreatedSession(ctx, doc, streamed.signal, { baseline: EMPTY_STATE, headers: timing.headers() });
+  if (signal) {
+    return yield* streamCreatedSession(ctx, doc, signal, { baseline: EMPTY_STATE, headers: timing.headers() });
   }
   const state = run ? yield* compatCall(() => readState(ctx, doc)) : EMPTY_STATE;
   timing.mark("state");
@@ -2000,6 +1991,7 @@ async function removeSession(ctx: Ctx, doc: SessionDoc): Promise<void> {
 /** `POST /agents/sessions` for a credential that is not a tenant API key: the general path. */
 const createSessionSlow = Effect.fn("OpenAICompat.createSessionSlow")(function*(ctx: Ctx, c: OpenAIRequest) {
   const { body, prompt, images: inputImages } = parseSessionInput(yield* readBodyEffect(c));
+  const signal = body.stream === true ? c.request.signal : null;
   const idem = c.request.headers.get("idempotency-key") || undefined;
   const idemId = idem ? yield* compatCall(() => idempotentSessionId(ctx.auth.tenantId, idem)) : null;
   const { doc: draft } = yield* compatCall(() => buildSessionDoc(ctx, body));
@@ -2008,10 +2000,7 @@ const createSessionSlow = Effect.fn("OpenAICompat.createSessionSlow")(function*(
   yield* compatCall(() => resolveEnvironmentFileIds(ctx, draft.environment, envFiles));
   if (idemId) {
     const existing = yield* compatCall(() => getDoc<SessionDoc>(ctx, NS_SESSION, idemId));
-    if (existing) {
-      const stream = body.stream === true ? { signal: c.request.signal } : null;
-      return yield* replayIdempotentSession(ctx, existing, idem!, stream, replayFirstTurn(ctx, prompt, idem, envFiles, images));
-    }
+    if (existing) return yield* replayIdempotentSession(ctx, existing, idem!, signal, prompt, envFiles, images);
   }
   const doc = yield* compatCall(() => createSessionDoc(ctx, body, idemId ? { id: idemId } : undefined));
   const files = yield* compatCall(async () => {
@@ -2032,7 +2021,7 @@ const createSessionSlow = Effect.fn("OpenAICompat.createSessionSlow")(function*(
     await startTurn(ctx, doc, await readState(ctx, doc), prompt!, idem, files);
     await saveSession(ctx, doc);
   };
-  if (body.stream === true) return yield* streamCreatedSession(ctx, doc, c.request.signal, { start });
+  if (signal) return yield* streamCreatedSession(ctx, doc, signal, { start });
   if (prompt !== null) yield* compatCall(start);
   return json(renderSession(doc, yield* compatCall(() => readState(ctx, doc))));
 });
@@ -2044,10 +2033,10 @@ async function childRows(ctx: Ctx, doc: SessionDoc): Promise<ChildAgentRow[]> {
   return (await stubOf(ctx, doc).listChildAgents()) as ChildAgentRow[];
 }
 
-async function loadSubagent(ctx: Ctx, doc: SessionDoc, subId: string): Promise<{ row: ChildAgentRow }> {
+async function loadSubagent(ctx: Ctx, doc: SessionDoc, subId: string): Promise<ChildAgentRow> {
   const row = (await childRows(ctx, doc)).find((r) => r.id === subId);
   if (!row) throw notFound("subagent", subId);
-  return { row };
+  return row;
 }
 
 /**
@@ -2237,6 +2226,14 @@ export function createOpenAICompatHandler(internal: InternalFetch, direct: Direc
   });
 
   // -- Sessions --
+  const sessionRoute = (
+    method: Method,
+    path: string,
+    handle: (ctx: Ctx, c: OpenAIRequest, doc: SessionDoc) => Effect.fn.Return<HttpResponse, unknown>,
+  ) => route(method, `/agents/sessions/:id${path}`, function*(ctx, c) {
+    const doc = yield* compatCall(() => loadSession(ctx, param(c, "id")));
+    return yield* handle(ctx, c, doc);
+  });
   add("POST", "/agents/sessions", (c) => createSessionFast(c, internal, direct));
   route("GET", "/agents/sessions", function*(ctx, c) {
     const q = listQuery(c);
@@ -2281,12 +2278,10 @@ export function createOpenAICompatHandler(internal: InternalFetch, direct: Direc
     if (!hasMore && !exhausted && out.length > 0) hasMore = true;
     return json(listOf(out, hasMore));
   });
-  route("GET", "/agents/sessions/:id", function*(ctx, c) {
-    const doc = yield* compatCall(() => loadSession(ctx, param(c, "id")));
+  sessionRoute("GET", "", function*(ctx, _c, doc) {
     return json(renderSession(doc, yield* compatCall(() => readState(ctx, doc))));
   });
-  route("POST", "/agents/sessions/:id", function*(ctx, c) {
-    const doc = yield* compatCall(() => loadSession(ctx, param(c, "id")));
+  sessionRoute("POST", "", function*(ctx, c, doc) {
     const body = yield* readBodyEffect(c);
     // As OpenAI: a field the update does not take is an unknown parameter (also agent fields fixed for the session,
     // such as `agent.instructions`), never ignored.
@@ -2319,8 +2314,7 @@ export function createOpenAICompatHandler(internal: InternalFetch, direct: Direc
     yield* compatCall(() => saveSession(ctx, doc));
     return json(renderSession(doc, yield* compatCall(() => readState(ctx, doc))));
   });
-  route("DELETE", "/agents/sessions/:id", function*(ctx, c) {
-    const doc = yield* compatCall(() => loadSession(ctx, param(c, "id")));
+  sessionRoute("DELETE", "", function*(ctx, _c, doc) {
     yield* compatCall(() => deleteSessionAgent(
       (method, path) => v2<AgentDeletionStatus>(ctx, method, path),
       `/v2/agents/${doc.camel.agentId}`,
@@ -2332,8 +2326,7 @@ export function createOpenAICompatHandler(internal: InternalFetch, direct: Direc
   });
 
   // -- Events --
-  route("POST", "/agents/sessions/:id/events", function*(ctx, c) {
-    const doc = yield* compatCall(() => loadSession(ctx, param(c, "id")));
+  sessionRoute("POST", "/events", function*(ctx, c, doc) {
     const body = yield* readBodyEffect(c);
     const events = body.events;
     if (!Array.isArray(events) || events.length === 0 || events.length > MAX_EVENTS_PER_POST) {
@@ -2347,8 +2340,7 @@ export function createOpenAICompatHandler(internal: InternalFetch, direct: Direc
       yield* compatCall(() => pushSessionAgent(ctx, doc, false, false));
     }
     let state = yield* compatCall(() => readState(ctx, doc));
-    let index = 0;
-    for (const raw of events) {
+    for (const [index, raw] of events.entries()) {
       const ev = raw as Json;
       const param = `events[${index}]`;
       if (!ev || typeof ev !== "object") throw invalid("Each event is an object.", param);
@@ -2358,12 +2350,10 @@ export function createOpenAICompatHandler(internal: InternalFetch, direct: Direc
           const inputImages = yield* compatCall(() => readInputImages(ctx, camelModel(doc.config.model), images, `${param}.input`));
           const files = yield* compatCall(() => attachInputImages(ctx, doc, inputImages));
           yield* compatCall(() => startTurn(ctx, doc, state, prompt, idem ? (events.length > 1 ? `${idem}:${index}` : idem) : undefined, files));
-          state = yield* compatCall(() => readState(ctx, doc));
           break;
         }
         case "agent.session.input.cancel": {
           yield* compatCall(() => v2(ctx, "POST", `/v2/agents/${doc.camel.agentId}/abort`, {}));
-          state = yield* compatCall(() => readState(ctx, doc));
           break;
         }
         case "agent.session.input.tool_result": {
@@ -2381,7 +2371,6 @@ export function createOpenAICompatHandler(internal: InternalFetch, direct: Direc
               ? invalid(`Unknown pending tool call: ${ev.call_id}`, `${param}.call_id`)
               : err),
           );
-          state = yield* compatCall(() => readState(ctx, doc));
           break;
         }
         case "agent.session.input.mcp_approval_request_result":
@@ -2390,24 +2379,26 @@ export function createOpenAICompatHandler(internal: InternalFetch, direct: Direc
         default:
           throw invalid(`Unknown event type '${String(ev.type)}'.`, `${param}.type`);
       }
-      index++;
+      state = yield* compatCall(() => readState(ctx, doc));
     }
     if (idem) doc.seen_keys = [...doc.seen_keys, [idem, yield* Clock.currentTimeMillis] as [string, number]].slice(-100);
     doc.last_active_at = yield* Clock.currentTimeMillis;
     yield* compatCall(() => saveSession(ctx, doc));
     return HttpServerResponse.empty({ status: 202 });
   });
-  authenticatedRoute("GET", "/agents/sessions/:id/events", (ctx, c) =>
-    Effect.flatMap(compatCall(() => loadSession(ctx, param(c, "id"))), (doc) =>
-      sessionEventStreamEffect(streamDeps(ctx, doc), { signal: c.request.signal, endWhenIdle: false, maxMs: STREAM_MAX_MS })));
+  sessionRoute("GET", "/events", function*(ctx, c, doc) {
+    return yield* sessionEventStreamEffect(streamDeps(ctx, doc), { signal: c.request.signal, endWhenIdle: false, maxMs: STREAM_MAX_MS });
+  });
 
   // Query validation precedes the session lookup for paged reads.
-  const sessionPage = (ctx: Ctx, c: OpenAIRequest, read: (doc: SessionDoc) => Promise<Json[]>) => compatCall(async () => {
-    const q = listQuery(c);
-    return json(pageOf(await read(await loadSession(ctx, param(c, "id"))), q));
-  });
-  const subagentPage = (ctx: Ctx, c: OpenAIRequest, read: (doc: SessionDoc, row: ChildAgentRow) => Promise<Json[]>) =>
-    sessionPage(ctx, c, async (doc) => read(doc, (await loadSubagent(ctx, doc, param(c, "subId"))).row));
+  const sessionPage = (path: string, read: (ctx: Ctx, c: OpenAIRequest, doc: SessionDoc) => Promise<Json[]>) =>
+    legacyRoute("GET", `/agents/sessions/:id${path}`, async (ctx, c) => {
+      const q = listQuery(c);
+      const doc = await loadSession(ctx, param(c, "id"));
+      return json(pageOf(await read(ctx, c, doc), q));
+    });
+  const subagentPage = (path: string, read: (ctx: Ctx, doc: SessionDoc, row: ChildAgentRow) => Promise<Json[]>) =>
+    sessionPage(`/subagents/:subId${path}`, async (ctx, c, doc) => read(ctx, doc, await loadSubagent(ctx, doc, param(c, "subId"))));
   const turnById = (turns: Json[], id: string) => {
     const turn = turns.find((candidate) => candidate.id === id);
     if (!turn) throw notFound("turn", id);
@@ -2415,13 +2406,11 @@ export function createOpenAICompatHandler(internal: InternalFetch, direct: Direc
   };
 
   // -- History: items, turns --
-  authenticatedRoute("GET", "/agents/sessions/:id/items", (ctx, c) =>
-    sessionPage(ctx, c, async (doc) => (await sessionItems(ctx, doc)).items));
-  authenticatedRoute("GET", "/agents/sessions/:id/turns", (ctx, c) =>
-    sessionPage(ctx, c, (doc) => sessionTurns(ctx, doc)));
-  legacyRoute("GET", "/agents/sessions/:id/turns/:turnId", async (ctx, c) => {
-    const doc = await loadSession(ctx, param(c, "id"));
-    return turnById(await sessionTurns(ctx, doc), param(c, "turnId"));
+  sessionPage("/items", async (ctx, _c, doc) => (await sessionItems(ctx, doc)).items);
+  sessionPage("/turns", (ctx, _c, doc) => sessionTurns(ctx, doc));
+  sessionRoute("GET", "/turns/:turnId", function*(ctx, c, doc) {
+    const turns = yield* compatCall(() => sessionTurns(ctx, doc));
+    return turnById(turns, param(c, "turnId"));
   });
   route("GET", "/agents/sessions/:id/turns/:turnId/items", function*(ctx, c) {
     const q = listQuery(c);
@@ -2447,16 +2436,15 @@ export function createOpenAICompatHandler(internal: InternalFetch, direct: Direc
     const page = yield* compatCall(() => docList(ctx, NS_ARTIFACT, { parent: doc.id, after, limit: q.limit, order: q.order }));
     return json(listOf(page.docs.map((d) => (d as ArtifactDoc).artifact), page.hasMore));
   });
-  const loadArtifact = async (ctx: Ctx, c: OpenAIRequest) => {
-    const doc = await loadSession(ctx, param(c, "id"));
+  const loadArtifact = async (ctx: Ctx, c: OpenAIRequest, doc: SessionDoc) => {
     await publishArtifacts(ctx, doc);
-    return { doc, art: await loadArtifactDoc(ctx, doc, param(c, "artifactId")) };
+    return loadArtifactDoc(ctx, doc, param(c, "artifactId"));
   };
-  route("GET", "/agents/sessions/:id/artifacts/:artifactId", function*(ctx, c) {
-    return json((yield* compatCall(() => loadArtifact(ctx, c))).art.artifact);
+  sessionRoute("GET", "/artifacts/:artifactId", function*(ctx, c, doc) {
+    return json((yield* compatCall(() => loadArtifact(ctx, c, doc))).artifact);
   });
-  route("GET", "/agents/sessions/:id/artifacts/:artifactId/content", function*(ctx, c) {
-    const { art } = yield* compatCall(() => loadArtifact(ctx, c));
+  sessionRoute("GET", "/artifacts/:artifactId/content", function*(ctx, c, doc) {
+    const art = yield* compatCall(() => loadArtifact(ctx, c, doc));
     const size = Number(art.artifact.size_bytes);
     if (size > MAX_ARTIFACT_BYTES) throw invalid(`Artifacts larger than ${MAX_ARTIFACT_BYTES} bytes cannot be downloaded here.`);
     const { repoId, commit, path } = art.source;
@@ -2474,59 +2462,61 @@ export function createOpenAICompatHandler(internal: InternalFetch, direct: Direc
     }
     return HttpServerResponse.uint8Array(bytes, { contentType: "application/octet-stream" });
   });
-  route("DELETE", "/agents/sessions/:id/artifacts/:artifactId", function*(ctx, c) {
-    const { art } = yield* compatCall(() => loadArtifact(ctx, c));
+  sessionRoute("DELETE", "/artifacts/:artifactId", function*(ctx, c, doc) {
+    const art = yield* compatCall(() => loadArtifact(ctx, c, doc));
     // The turn's marker stays, so the artifact is not published again; the file stays in the workspace, as at OpenAI.
     yield* compatCall(() => ctx.tenant.compatDelete(NS_ARTIFACT, String(art.artifact.id)));
     return json({ id: art.artifact.id, deleted: true, object: "agent.session.artifact.deleted" });
   });
 
   // -- Subagents (the children the session agent delegated to) and traces (one per ended root turn) --
-  authenticatedRoute("GET", "/agents/sessions/:id/traces", (ctx, c) =>
-    sessionPage(ctx, c, (doc) => sessionTraces(ctx, doc)));
-  authenticatedRoute("GET", "/agents/sessions/:id/subagents", (ctx, c) =>
-    sessionPage(ctx, c, (doc) => listSubagents(ctx, doc)));
-  route("GET", "/agents/sessions/:id/subagents/:subId", function*(ctx, c) {
-    const doc = yield* compatCall(() => loadSession(ctx, param(c, "id")));
-    const { row } = yield* compatCall(() => loadSubagent(ctx, doc, param(c, "subId")));
+  sessionPage("/traces", (ctx, _c, doc) => sessionTraces(ctx, doc));
+  sessionPage("/subagents", (ctx, _c, doc) => listSubagents(ctx, doc));
+  sessionRoute("GET", "/subagents/:subId", function*(ctx, c, doc) {
+    const row = yield* compatCall(() => loadSubagent(ctx, doc, param(c, "subId")));
     return json(renderSubagent(row, doc.id, doc.agent_id, yield* compatCall(() => childFirstTask(ctx, doc, row))));
   });
-  authenticatedRoute("GET", "/agents/sessions/:id/subagents/:subId/items", (ctx, c) =>
-    subagentPage(ctx, c, (_doc, row) => subagentItems(ctx, row)));
-  authenticatedRoute("GET", "/agents/sessions/:id/subagents/:subId/turns", (ctx, c) =>
-    subagentPage(ctx, c, (doc, row) => subagentTurns(ctx, doc, row)));
-  legacyRoute("GET", "/agents/sessions/:id/subagents/:subId/turns/:turnId", async (ctx, c) => {
-    const doc = await loadSession(ctx, param(c, "id"));
-    const { row } = await loadSubagent(ctx, doc, param(c, "subId"));
-    return turnById(await subagentTurns(ctx, doc, row), param(c, "turnId"));
+  subagentPage("/items", (ctx, _doc, row) => subagentItems(ctx, row));
+  subagentPage("/turns", subagentTurns);
+  sessionRoute("GET", "/subagents/:subId/turns/:turnId", function*(ctx, c, doc) {
+    const row = yield* compatCall(() => loadSubagent(ctx, doc, param(c, "subId")));
+    const turns = yield* compatCall(() => subagentTurns(ctx, doc, row));
+    return turnById(turns, param(c, "turnId"));
   });
   route("GET", "/agents/sessions/:id/subagents/:subId/turns/:turnId/items", function*(ctx, c) {
     const q = listQuery(c);
     const doc = yield* compatCall(() => loadSession(ctx, param(c, "id")));
-    const sub = yield* compatCall(() => loadSubagent(ctx, doc, param(c, "subId")));
+    const row = yield* compatCall(() => loadSubagent(ctx, doc, param(c, "subId")));
     const turnId = param(c, "turnId");
-    const items = (yield* compatCall(() => subagentItems(ctx, sub.row))).filter((i) => i.turn_id === turnId);
-    if (items.length === 0 && !(yield* compatCall(() => subagentTurns(ctx, doc, sub.row))).some((t) => t.id === turnId)) throw notFound("turn", turnId);
+    const items = (yield* compatCall(() => subagentItems(ctx, row))).filter((i) => i.turn_id === turnId);
+    if (items.length === 0 && !(yield* compatCall(() => subagentTurns(ctx, doc, row))).some((t) => t.id === turnId)) throw notFound("turn", turnId);
     return json(pageOf(items, q));
   });
-  route("*", "/agents/sessions/:id/subagents/:subId/*", function*(ctx, c) {
-    yield* compatCall(() => loadSession(ctx, param(c, "id")));
+  sessionRoute("*", "/subagents/:subId/*", function*(_ctx, c) {
     throw new OpenAICompatError(404, "invalid_request_error", `Unknown route: ${c.request.method} ${c.url.pathname}.`, "unknown_url");
   });
 
   // -- Automations --
-  const renderAutomation = (d: AutomationDoc) => d.automation;
-  const loadAutomation = async (ctx: Ctx, id: string) => {
+  const automationRoute = (
+    method: "GET" | "POST" | "DELETE",
+    suffix: string,
+    handle: (ctx: Ctx, c: OpenAIRequest, d: AutomationDoc) => Promise<HttpResponse>,
+  ) => legacyRoute(method, `/agents/automations/:id${suffix}`, async (ctx, c) => {
+    const id = param(c, "id");
     const d = await getDoc<AutomationDoc>(ctx, NS_AUTOMATION, id);
     if (!d) throw notFound("automation", id);
-    return d;
-  };
+    return handle(ctx, c, d);
+  });
   const isNewSession = (d: AutomationDoc) => (d.automation.target as Json).type === "new_session";
   const saveAutomation = (ctx: Ctx, d: AutomationDoc) => {
     return putDoc(ctx, NS_AUTOMATION, String(d.automation.id), d, {
       parent: automationParent(d),
       createdAt: Number(d.automation.created_at) * 1000,
     });
+  };
+  const removeLegacySchedule = async (ctx: Ctx, d: AutomationDoc) => {
+    const { scheduleId, agentId } = d.camel;
+    if (scheduleId && agentId) await v2(ctx, "DELETE", `/v2/agents/${agentId}/schedules/${scheduleId}`).catch(() => {});
   };
   /**
    * Starts (or stops) what fires an automation: its facade timer, whose occurrences run as durable tasks. A TenantDO
@@ -2546,7 +2536,7 @@ export function createOpenAICompatHandler(internal: InternalFetch, direct: Direc
         throw new OpenAICompatError(503, "server_error", `Automations cannot run here: ${error.message}`, error.code);
       }
     }
-    if (d.camel.scheduleId && d.camel.agentId) await v2(ctx, "DELETE", `/v2/agents/${d.camel.agentId}/schedules/${d.camel.scheduleId}`).catch(() => {});
+    await removeLegacySchedule(ctx, d);
     d.camel.scheduleId = null;
     if (legacySchedule) {
       await ctx.tenant.compatTimerSet(NS_AUTOMATION, String(d.automation.id), null);
@@ -2586,52 +2576,49 @@ export function createOpenAICompatHandler(internal: InternalFetch, direct: Direc
       await ctx.tenant.compatDelete(NS_AUTOMATION, id).catch(() => false);
       throw err;
     }
-    return json(renderAutomation(d));
+    return json(d.automation);
   });
   legacyRoute("GET", "/agents/automations", async (ctx, c) => {
     const page = await docList(ctx, NS_AUTOMATION, { ...listQuery(c), parent: c.url.searchParams.get("session_id") || null });
-    return json(listOf(page.docs.map((d) => renderAutomation(d as AutomationDoc)), page.hasMore));
+    return json(listOf(page.docs.map((d) => (d as AutomationDoc).automation), page.hasMore));
   });
-  legacyRoute("GET", "/agents/automations/:id", async (ctx, c) => json(renderAutomation(await loadAutomation(ctx, param(c, "id")))));
-  legacyRoute("POST", "/agents/automations/:id", async (ctx, c) => {
-    const d = await loadAutomation(ctx, param(c, "id"));
+  automationRoute("GET", "", async (_ctx, _c, d) => json(d.automation));
+  automationRoute("POST", "", async (ctx, c, d) => {
     const body = await Effect.runPromise(readBodyEffect(c));
     rejectUnknownParams(body, AUTOMATION_UPDATE_PARAMS);
     const { automation, session, request } = await normalizeAutomation(ctx, body, d);
     d.automation = automation;
     if (session && session.camel.agentId !== d.camel.agentId) {
       // Another target session: the schedule on the previous one's agent goes first.
-      if (d.camel.scheduleId && d.camel.agentId) await v2(ctx, "DELETE", `/v2/agents/${d.camel.agentId}/schedules/${d.camel.scheduleId}`).catch(() => {});
+      await removeLegacySchedule(ctx, d);
       d.camel = { ...d.camel, agentId: session.camel.agentId, scheduleId: null };
     }
     if (request) await sealRequest(ctx, d, request);
     // A one-time automation that already fired is finished: nothing to arm.
     if (automation.status !== "completed") await arm(ctx, d);
     await saveAutomation(ctx, d);
-    return json(renderAutomation(d));
+    return json(d.automation);
   });
-  legacyRoute("POST", "/agents/automations/:id/pause", async (ctx, c) => {
-    const d = await loadAutomation(ctx, param(c, "id"));
-    if (d.automation.status === "completed") throw invalid("A completed one-time automation cannot be paused.", null, "automation_completed");
-    d.automation.status = "paused";
-    await arm(ctx, d);
-    await saveAutomation(ctx, d);
-    return json(renderAutomation(d));
-  });
-  legacyRoute("POST", "/agents/automations/:id/resume", async (ctx, c) => {
-    const d = await loadAutomation(ctx, param(c, "id"));
-    if (d.automation.status === "completed") throw invalid("A completed one-time automation cannot be resumed.", null, "automation_completed");
-    if (d.automation.type === "once" && Number(d.automation.run_at) * 1000 <= Date.now()) {
-      throw invalid("This one-time automation's `run_at` has passed: update it to a future `run_at` before resuming.", "run_at");
-    }
-    d.automation.status = "active";
-    d.automation.pause_reason = null;
-    await arm(ctx, d);
-    await saveAutomation(ctx, d);
-    return json(renderAutomation(d));
-  });
-  legacyRoute("DELETE", "/agents/automations/:id", async (ctx, c) => {
-    const d = await loadAutomation(ctx, param(c, "id"));
+  for (const action of ["pause", "resume"] as const) {
+    automationRoute("POST", `/${action}`, async (ctx, _c, d) => {
+      if (d.automation.status === "completed") {
+        throw invalid(`A completed one-time automation cannot be ${action}d.`, null, "automation_completed");
+      }
+      if (action === "resume") {
+        if (d.automation.type === "once" && Number(d.automation.run_at) * 1000 <= Date.now()) {
+          throw invalid("This one-time automation's `run_at` has passed: update it to a future `run_at` before resuming.", "run_at");
+        }
+        d.automation.status = "active";
+        d.automation.pause_reason = null;
+      } else {
+        d.automation.status = "paused";
+      }
+      await arm(ctx, d);
+      await saveAutomation(ctx, d);
+      return json(d.automation);
+    });
+  }
+  automationRoute("DELETE", "", async (ctx, _c, d) => {
     d.automation.status = "paused";
     await arm(ctx, d);
     if (d.camel.keyId) await ctx.tenant.deleteApiKey(d.camel.keyId).catch(() => false);
@@ -2639,20 +2626,8 @@ export function createOpenAICompatHandler(internal: InternalFetch, direct: Direc
     await ctx.tenant.compatDeleteByParent(NS_INVOCATION, String(d.automation.id));
     return json({ id: d.automation.id, deleted: true, object: "agent.automation.deleted" });
   });
-  legacyRoute("POST", "/agents/automations/:id/invocations", async (ctx, c) => {
-    const d = await loadAutomation(ctx, param(c, "id"));
-    const inv: Json = {
-      id: randomId("inv", 12),
-      object: "agent.automation.invocation",
-      automation_id: d.automation.id,
-      created_at: nowSec(),
-      error: null,
-      scheduled_at: null,
-      session_id: null,
-      skip_reason: null,
-      source: { type: "manual" },
-      status: "queued",
-    };
+  automationRoute("POST", "/invocations", async (ctx, _c, d) => {
+    const inv = automationInvocation(randomId("inv", 12), d.automation.id, { type: "manual" });
     if (isNewSession(d)) {
       // As a scheduled fire, now: a manual invocation leaves the schedule (and a one-time run) as it is.
       Object.assign(inv, await deliverNewSession(ctx.env, ctx.exec, ctx.internal, d, String(inv.id)));
@@ -2671,12 +2646,10 @@ export function createOpenAICompatHandler(internal: InternalFetch, direct: Direc
     if (await getDoc(ctx, NS_AUTOMATION, String(d.automation.id))) await putInvocation(ctx.tenant, String(d.automation.id), inv);
     return json(inv);
   });
-  legacyRoute("GET", "/agents/automations/:id/invocations", async (ctx, c) => {
-    const d = await loadAutomation(ctx, param(c, "id"));
+  automationRoute("GET", "/invocations", async (ctx, c, d) => {
     return json(pageOf(await automationInvocations(ctx.tenant, d), listQuery(c)));
   });
-  legacyRoute("GET", "/agents/automations/:id/invocations/:invId", async (ctx, c) => {
-    const d = await loadAutomation(ctx, param(c, "id"));
+  automationRoute("GET", "/invocations/:invId", async (ctx, c, d) => {
     const inv = (await automationInvocations(ctx.tenant, d)).find((i) => i.id === param(c, "invId"));
     if (!inv) throw notFound("invocation", param(c, "invId"));
     return json(inv);
@@ -2693,18 +2666,12 @@ export function createOpenAICompatHandler(internal: InternalFetch, direct: Direc
 
   // -- Files (`files.ts`): uploads that input_image, environment files and function outputs name by `file_id` --
   route("POST", "/files", function*(ctx, c) {
-    const declared = Number(c.request.headers.get("content-length"));
-    if (Number.isFinite(declared) && declared > MAX_FILE_BYTES + 64 * 1024) throw tooLarge();
-    const form = yield* Effect.tryPromise({
-      try: () => c.request.formData(),
-      catch: () => invalid("Send the file as multipart/form-data with `file` and `purpose` fields.", "file"),
-    });
+    const form = yield* multipartUpload(c.request, MAX_FILE_BYTES, tooLarge,
+      () => invalid("Send the file as multipart/form-data with `file` and `purpose` fields.", "file"));
     const purpose = parsePurpose(form.get("purpose"));
     const expiresInS = parseExpiresAfter(form.get("expires_after[anchor]"), form.get("expires_after[seconds]"));
-    const part = form.get("file");
-    if (!part || typeof part === "string") throw invalid("`file` is required: the file's bytes as a multipart file part.", "file");
-    const blob = part as File;
-    if (blob.size > MAX_FILE_BYTES) throw tooLarge();
+    const blob = yield* uploadFilePart(form, MAX_FILE_BYTES, tooLarge,
+      () => invalid("`file` is required: the file's bytes as a multipart file part.", "file"));
     const bytes = new Uint8Array((yield* compatCall(() => blob.arrayBuffer())));
     const { file } = yield* putFileEffect(ctx.env, ctx.tenant, ctx.auth.tenantId, {
       bytes,

@@ -118,6 +118,17 @@ type Get = (path: string) => Effect.Effect<CollectionPage, CompatError>;
 /** One object by id: `null` when Anthropic answers 404. */
 type GetOne = (path: string) => Effect.Effect<Json | null, CompatError>;
 
+/** Appends each matching response as it arrives so partial selections survive a later missing or failed read. */
+const readSelected = Effect.fn("AnthropicImport.readSelected")(function*(
+  get: GetOne, path: string, ids: Iterable<string>, into: Json[], onMissing: (id: string) => void,
+) {
+  for (const id of ids) {
+    const found = yield* get(`${path}/${encodeURIComponent(id)}`);
+    if (found && found.id === id) into.push(found);
+    else onMissing(id);
+  }
+});
+
 /** Lists every page of a Managed Agents collection (`{ data, next_page }`, cursor in `page`). */
 const listAll = Effect.fn("AnthropicImport.listAll")(function*(get: Get, path: string): Effect.fn.Return<Json[], CompatError> {
   const out: Json[] = [];
@@ -718,13 +729,10 @@ export const importFromAnthropicEffect = Effect.fn("AnthropicImport.run")(functi
   // 1. Sessions first: with session_ids they decide which agents and environments come along.
   let sessions: Json[] = [];
   if (onlySessions) {
-    for (const id of onlySessions) {
-      const session = yield* getOne(`/v1/sessions/${encodeURIComponent(id)}`);
-      if (!session || session.id !== id) {
-        legacy.sessions.failed.push({ id, error: "not found at Anthropic" });
-        rb.item({ kind: "session", id, status: "needs_action", reason: "not found at Anthropic", next_step: "Check the session id (and that the Anthropic key belongs to its workspace)" });
-      } else sessions.push(session);
-    }
+    yield* readSelected(getOne, "/v1/sessions", onlySessions, sessions, (id) => {
+      legacy.sessions.failed.push({ id, error: "not found at Anthropic" });
+      rb.item({ kind: "session", id, status: "needs_action", reason: "not found at Anthropic", next_step: "Check the session id (and that the Anthropic key belongs to its workspace)" });
+    });
   } else {
     sessions = yield* listLive("/v1/sessions");
   }
@@ -732,19 +740,11 @@ export const importFromAnthropicEffect = Effect.fn("AnthropicImport.run")(functi
   // 2. Agents: every agent, or with session_ids only those the sessions run (latest version, then all versions).
   let agents: Json[] = [];
   if (onlySessions) {
-    const wanted = new Set<string>();
-    for (const session of sessions) {
-      const id = (session.agent as Json | undefined)?.id;
-      if (isCompatId(id)) wanted.add(id);
-    }
-    for (const id of wanted) {
-      const agent = yield* getOne(`/v1/agents/${encodeURIComponent(id)}`);
-      if (agent && agent.id === id) agents.push(agent);
-      else {
-        legacy.warnings.push(`agent ${id}: not found at Anthropic; its sessions keep their own copy of its config`);
-        rb.item({ kind: "agent", id, status: "skipped", reason: "not found at Anthropic; its sessions keep their own copy of its config" });
-      }
-    }
+    const wanted = new Set(sessions.map((session) => (session.agent as Json | undefined)?.id).filter(isCompatId));
+    yield* readSelected(getOne, "/v1/agents", wanted, agents, (id) => {
+      legacy.warnings.push(`agent ${id}: not found at Anthropic; its sessions keep their own copy of its config`);
+      rb.item({ kind: "agent", id, status: "skipped", reason: "not found at Anthropic; its sessions keep their own copy of its config" });
+    });
   } else {
     agents = yield* listLive("/v1/agents", get, (agent) => {
       legacy.warnings.push("an agent with an invalid id was skipped");
@@ -799,11 +799,7 @@ export const importFromAnthropicEffect = Effect.fn("AnthropicImport.run")(functi
     return null;
   });
   if (onlySessions) {
-    const wanted = new Set<string>();
-    for (const session of sessions) {
-      const id = session.environment_id;
-      if (isCompatId(id)) wanted.add(id);
-    }
+    const wanted = new Set(sessions.map((session) => session.environment_id).filter(isCompatId));
     for (const id of wanted) {
       const env = yield* fetchEnvironment(id);
       if (env) environments.push(env);
@@ -924,11 +920,9 @@ export const importFromAnthropicEffect = Effect.fn("AnthropicImport.run")(functi
             if (sid) wanted.add(sid);
           }
         }
-        for (const id of wanted) {
-          const store = yield* memGetOne(`/v1/memory_stores/${encodeURIComponent(id)}`);
-          if (store && store.id === id) stores.push(store);
-          else rb.item({ kind: "memory_store", id, status: "skipped", reason: "not found at Anthropic; sessions that attached it are imported without it" });
-        }
+        yield* readSelected(memGetOne, "/v1/memory_stores", wanted, stores, (id) => {
+          rb.item({ kind: "memory_store", id, status: "skipped", reason: "not found at Anthropic; sessions that attached it are imported without it" });
+        });
       } else {
         stores = yield* listLive("/v1/memory_stores", memGet);
       }

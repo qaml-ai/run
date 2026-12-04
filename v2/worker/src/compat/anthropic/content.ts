@@ -150,6 +150,21 @@ export function fetchImageUrl(rawUrl: string, env: WebhookUrlEnv, fetchImpl?: ty
   return runCompat(fetchImageUrlEffect(rawUrl, env, fetchImpl).pipe(Effect.provide(EgressHttpClient.layer)));
 }
 
+export async function readInlineImage(
+  source: Exclude<ImageSource, { type: "file" }>,
+  env: WebhookUrlEnv,
+  where: string,
+  tooLarge: (message: string) => Error = invalid,
+) {
+  if (source.type === "url") {
+    const bytes = await fetchImageUrl(source.url, env);
+    return { bytes, mimeType: checkImage(bytes, null, where) };
+  }
+  if ((source.data.length * 3) / 4 > MAX_IMAGE_BYTES + 2) throw tooLarge(`${where}: image exceeds ${MAX_IMAGE_BYTES} bytes`);
+  const bytes = new Uint8Array(Buffer.from(source.data, "base64"));
+  return { bytes, mimeType: checkImage(bytes, source.mediaType, where) };
+}
+
 const EXT: Record<string, string> = { "image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp" };
 
 /** One image ready to attach: the Files API id it is stored under, its bytes and type. */

@@ -23,6 +23,20 @@ export function fileObjectKey(prefix: "cma" | "oai", tenantId: string, id: strin
   return `${prefix}-files/${tenantId}/${id}`;
 }
 
+export function multipartUpload<E>(request: Request, maxBytes: number, tooLarge: () => E, invalidForm: () => E) {
+  const declared = Number(request.headers.get("content-length"));
+  return Number.isFinite(declared) && declared > maxBytes + 64 * 1024
+    ? Effect.fail(tooLarge())
+    : Effect.tryPromise({ try: () => request.formData(), catch: invalidForm });
+}
+
+export function uploadFilePart<E>(form: FormData, maxBytes: number, tooLarge: () => E, missingFile: () => E) {
+  const file = form.get("file");
+  if (!file || typeof file === "string") return Effect.fail(missingFile());
+  if (file.size > maxBytes) return Effect.fail(tooLarge());
+  return Effect.succeed(file);
+}
+
 /** Upload bytes first. If the tenant document write fails, remove the object and return the original error. */
 export const storeUploadedFile = Effect.fn("CompatFiles.store")(function*<A, E>(
   storage: R2Bucket,

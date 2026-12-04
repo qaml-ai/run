@@ -4,11 +4,12 @@
  * No I/O here: `routes.ts` reads camelRun state and passes it in.
  */
 import * as Schema from "effect/Schema";
-import { ApiError, type AgentUpsertInput, type BuiltinSuite, type CustomToolSpec, type McpServerSpec, type RunRecord } from "../../types.ts";
+import { ApiError, type AgentUpsertInput, type BuiltinSuite, type CustomToolSpec, type McpServerSpec, type PendingInputView, type RunRecord, type StoredMessage } from "../../types.ts";
 import { REDACTED, redactUrl } from "../../lib/redact.ts";
 import { approvalListMatches } from "../../lib/approval.ts";
 export { REDACTED, redactUrl };
-import { isNonEmptyString, isNumber, isObject as isObj, isString, nonBlankString, stringOrNull, type Json } from "../schema.ts";
+import { historyUploads } from "../history.ts";
+import { arrayItems, isNonEmptyString, isNumber, isObject as isObj, isString, nonBlankString, stringOrNull, type Json } from "../schema.ts";
 import { invalid, notSupported } from "./errors.ts";
 import { canonicalDomain, domainEntryProblem, pickUserLocation, userLocationProblem } from "../../lib/web-tool-policy.ts";
 import { modelRetiredError, modelRetirement } from "../../model-catalog-data.ts";
@@ -197,7 +198,7 @@ export function normalizeTools(raw: unknown, mcpServerNames: Set<string>): Json[
     if (t.type === TOOLSET_TYPE) {
       const defaultConfig = toolConfig(t.default_config, { enabled: true, permission_policy: { type: "always_allow" } });
       const overrides = new Map<string, Json>();
-      for (const c of Array.isArray(t.configs) ? t.configs : []) {
+      for (const c of arrayItems(t.configs)) {
         if (!isObj(c) || !isToolsetTool(c.name)) {
           throw invalid(`tools[${i}].configs: unknown tool '${String((c as Json)?.name)}'`);
         }
@@ -217,7 +218,7 @@ export function normalizeTools(raw: unknown, mcpServerNames: Set<string>): Json[
         throw invalid(`tools[${i}]: mcp_server_name '${server}' is not in mcp_servers`);
       }
       const defaultConfig = toolConfig(t.default_config, { enabled: true, permission_policy: { type: "always_ask" } });
-      const configs = (Array.isArray(t.configs) ? t.configs : []).map((c, j) => {
+      const configs = arrayItems(t.configs).map((c, j) => {
         if (!isObj(c)) throw invalid(`tools[${i}].configs[${j}]: expected an object`);
         const name = str(c.name, `tools[${i}].configs[${j}].name`);
         const { enabled, permission_policy } = toolConfig(c, defaultConfig);
@@ -564,21 +565,11 @@ export function sessionAgentSnapshot(agent: Json): Json {
 
 // ---- Events ----
 
-export interface HistoryMessage {
-  seq: number;
-  runId: string | null;
-  role: "system" | "user" | "assistant" | "tool";
+export interface HistoryMessage extends Pick<StoredMessage, "seq" | "runId" | "role" | "createdAt"> {
   content: Record<string, unknown>;
-  createdAt: number;
 }
 
-export interface PendingInput {
-  id: string;
-  runId: string;
-  toolCallId: string;
-  kind: "approval" | "question";
-  prompt: Record<string, unknown>;
-}
+export interface PendingInput extends Pick<PendingInputView, "id" | "runId" | "toolCallId" | "kind" | "prompt"> {}
 
 /** Events the facade itself records because camelRun history has no trace of them. */
 export interface LoggedEvent {
@@ -729,14 +720,8 @@ export const UPLOAD_PATH_PREFIX = ".cma-uploads/";
  */
 function userContent(content: Json): Json[] {
   const files = Array.isArray(content.files) ? (content.files as Array<{ path?: unknown }>) : [];
-  const uploads = files
-    .map((f) => (isString(f.path) && f.path.startsWith(UPLOAD_PATH_PREFIX) ? f.path : null))
-    .filter((p): p is string => p !== null);
-  let text = stringOrNull(content.text) ?? "";
-  if (uploads.length === 0) return textBlocks(text);
-  const lines = text.split("\n").filter((line) => !uploads.some((p) => line.startsWith(`Workspace attachment ${JSON.stringify(p)} `)));
-  text = lines.join("\n");
-  const images = uploads.map((p) => ({
+  const { paths, text } = historyUploads(content.text, files, UPLOAD_PATH_PREFIX);
+  const images = paths.map((p) => ({
     source: { file_id: p.slice(UPLOAD_PATH_PREFIX.length).replace(/\.[a-z]+$/, ""), type: "file" },
     type: "image",
   }));

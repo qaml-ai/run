@@ -50,7 +50,7 @@ import { deniedWritePath, type WorkspaceAccess } from "../../lib/workspace-acces
 import { parseDomainEntry } from "../../lib/web-tool-policy.ts";
 import { assertWebToolsSupported } from "../../lib/agent-policy.ts";
 import { CamelFsClient, useCloudflareCamelfsBackend } from "../../camelfs.ts";
-import { DEFAULT_MODEL_ID, hasKnownModelPrice, modelImageInput, warmOpenRouterPrice } from "../../pi/models.ts";
+import { DEFAULT_MODEL_ID, hasKnownModelPrice, warmOpenRouterPrice } from "../../pi/models.ts";
 import { getTenantStub } from "../../tenant-do.ts";
 import { ApiError, type AgentUpsertInput, type Env, type McpServerSpec, type RunFile, type RunRecord } from "../../types.ts";
 import {
@@ -60,11 +60,12 @@ import {
   normalizeNetworkPolicy,
   type NetworkPolicy,
 } from "../../lib/network-policy.ts";
-import { attachImagesEffect, checkImage, fetchImageUrl, MAX_IMAGE_BYTES, parseUserContent, type StoredImage } from "./content.ts";
+import { attachImagesEffect, checkImage, parseUserContent, readInlineImage, type StoredImage } from "./content.ts";
 import { deleteFileEffect, isExpired, loadFileEffect, MAX_FILE_BYTES, NS_FILE, parseExpiresIn, publishSessionOutputsEffect, putFileEffect, putMountedCopyEffect, readFileBytesEffect, readOutputBytesEffect, validateFilename, type FileDoc } from "./files.ts";
-import { CompatError, compatIO, errorEnvelope, errorResponse, invalid, newRequestId, notFound, notSupported, runCompat, toCompatFailure, toErrorResponse, typeForStatus, type CompatFailure } from "./errors.ts";
+import { multipartUpload, uploadFilePart } from "../files.ts";
+import { CompatError, compatIO, compatSync, errorEnvelope, errorResponse, invalid, newRequestId, notFound, notSupported, runCompat, toCompatFailure, toErrorResponse, typeForStatus, type CompatFailure } from "./errors.ts";
 import { anthropicApiOrigin, importFromAnthropicEffect } from "./importer.ts";
-import { SessionEventCursor, sessionEventFrame, sessionEventStream, type SessionEventSource } from "./stream.ts";
+import { SessionEventCursor, sessionEventFrame, sessionEventStream, type SessionEventSource, type StreamSessionDoc } from "./stream.ts";
 import {
   advanceTail,
   agentMessageId,
@@ -141,8 +142,8 @@ import { assertEgressSecretsStored, type EgressSecretBinding } from "../../lib/e
 import { normalizeSandboxEnvironment, type SandboxEnvironment } from "../../lib/sandbox-env.ts";
 
 import {
-  addRoute, AGENT_ID_RE, compatWebHandler, decodeJsonObject, deleteSessionAgent, facadeContext, getDoc, internalJson, limitQuery,
-  listIds, readAgentHistory, readAgentState, refillSpare, requestWithBearer, routeParams, scanDocs, ServerTiming, SPARE_ID, type Authorized,
+  addRoute, AGENT_ID_RE, compatWebHandler, connectAgentEvents, decodeJsonObject, deleteSessionAgent, facadeContext, getDoc, internalJson, limitQuery,
+  listIds, readAgentHistory, readAgentState, refillSpare, requestWithBearer, routeParams, scanDocs, ServerTiming, sessionModelImageInput, SPARE_ID, type Authorized,
   type AuthorizeParams, type FacadeContext, type InternalFetch,
 } from "../http.ts";
 import { isCompatId, isObject, isString, stringOrNull } from "../schema.ts";
@@ -1254,9 +1255,7 @@ function budgetToUsd(budget: unknown): number | undefined {
 async function prepareImages(cma: Cma, doc: SessionDoc, images: ReturnType<typeof parseUserContent>["images"]): Promise<RunFile[]> {
   const stub = getAgentStub(cma.env, doc.camelAgentId);
   const { model } = await stub.getState();
-  const providers = await cma.tenant.listProviders().catch(() => []);
-  const declared = Object.fromEntries(providers.map((p) => [p.provider, p.models]));
-  const accepts = modelImageInput(model, cma.env, declared);
+  const accepts = await sessionModelImageInput(cma, model);
   if (accepts === null) {
     throw invalid(`This session's model (${model}) is not in the catalog, so whether it takes images is unknown; declare it in your provider's \`models\` with its \`input\``);
   }
@@ -1271,14 +1270,7 @@ async function prepareImages(cma: Cma, doc: SessionDoc, images: ReturnType<typeo
       resolved.push({ fileId: file.id as string, bytes, mimeType: checkImage(bytes, null, where), inline: false });
       continue;
     }
-    let bytes: Uint8Array;
-    if (img.type === "base64") {
-      if ((img.data.length * 3) / 4 > MAX_IMAGE_BYTES + 2) throw invalid(`${where}: image exceeds ${MAX_IMAGE_BYTES} bytes`);
-      bytes = new Uint8Array(Buffer.from(img.data, "base64"));
-    } else {
-      bytes = await fetchImageUrl(img.url, cma.env);
-    }
-    resolved.push({ fileId: "", bytes, mimeType: checkImage(bytes, img.type === "base64" ? img.mediaType : null, where), inline: true });
+    resolved.push({ fileId: "", ...(await readInlineImage(img, cma.env, where)), inline: true });
   }
   const sessionId = doc.session.id as string;
   for (const [i, img] of resolved.entries()) {
@@ -2080,6 +2072,10 @@ async function streamSession(
 
   const write = (chunk: string) => writer.write(encoder.encode(chunk)).catch(() => {});
   const frame = (type: string, data: Json) => write(sessionEventFrame(type, data));
+  const previewHistory = async () => {
+    const res = await stub.getHistory({ before: Number.MAX_SAFE_INTEGER, limit: 50 });
+    return (res.messages as HistoryMessage[]).filter((m) => m.role !== "system" && !isFacadeNote(m));
+  };
 
   /**
    * Which `agent.message` the first text of a generation belongs to, read from the newest history:
@@ -2093,8 +2089,7 @@ async function streamSession(
    * message (Anthropic: a connection opened mid-request gets no deltas for it).
    */
   const openPreview = async (runId: string): Promise<Preview> => {
-    const res = await stub.getHistory({ before: Number.MAX_SAFE_INTEGER, limit: 50 });
-    const msgs = (res.messages as HistoryMessage[]).filter((m) => m.role !== "system" && !isFacadeNote(m));
+    const msgs = await previewHistory();
     const last = msgs.at(-1);
     const prev = msgs.at(-2) ?? null;
     if (last && last.runId === runId && (last.role === "user" || last.role === "tool")) {
@@ -2127,9 +2122,7 @@ async function streamSession(
   };
   const onThinking = async (runId: string) => {
     if (ended) return;
-    const res = await stub.getHistory({ before: Number.MAX_SAFE_INTEGER, limit: 50 });
-    const msgs = (res.messages as HistoryMessage[]).filter((m) => m.role !== "system" && !isFacadeNote(m));
-    const last = msgs.at(-1);
+    const last = (await previewHistory()).at(-1);
     // The request answers the run's prompt or last tool result; one that started before the socket was up is not
     // previewed (its earlier frames are gone), and one whose answer is already in history goes with the rebuild.
     if (!last || last.runId !== runId || (last.role !== "user" && last.role !== "tool") || last.seq <= previewFloor) return;
@@ -2171,8 +2164,7 @@ async function streamSession(
     lastConnectAttempt = Date.now();
     try {
       // `notices=compat`: also wake on `notice` frames, sent when the facade logs an event of its own (`session.updated`).
-      const up = await stub.fetch("https://agent.internal/ws?notices=compat", { headers: { Upgrade: "websocket" } });
-      const ws = up.status === 101 ? up.webSocket : null;
+      const ws = await connectAgentEvents(stub, true);
       if (!ws) return;
       ws.addEventListener("message", ({ data }) => {
         try {
@@ -2258,12 +2250,14 @@ async function streamSession(
   // its own floor from a tail read after it is up (`connect(true)`), so only requests that start after it are previewed.
   // What already happened is not replayed: the cursor seeds every event derivable now without new history (including
   // a model request already in flight). It reads runs before history, as the event list does (see `stream.ts`).
+  const streamDoc = async (current: SessionDoc): Promise<StreamSessionDoc> => {
+    if (opts.child) return { logged: [], agent: opts.child.agent, childView: opts.child.view };
+    return { logged: current.logged, agent: current.session.agent as Json, toolRevisions: current.toolRevisions, ...(await rosterView(cma, current)) };
+  };
   const source: SessionEventSource = {
     readDoc: async () => {
       const fresh = await getDoc<SessionDoc>(cma, NS_SESSION, sessionId);
-      if (!fresh) return null;
-      if (opts.child) return { logged: [], agent: opts.child.agent, childView: opts.child.view };
-      return { logged: fresh.logged, agent: fresh.session.agent as Json, toolRevisions: fresh.toolRevisions, ...(await rosterView(cma, fresh)) };
+      return fresh ? streamDoc(fresh) : null;
     },
     readState: () => readSessionState(cma, doc),
     readHistory: (after) => readHistory(cma, doc, after),
@@ -2275,9 +2269,7 @@ async function streamSession(
       sessionId,
       messageIds,
       sinceMs,
-      doc: opts.child
-        ? { logged: [], agent: opts.child.agent, childView: opts.child.view }
-        : { logged: doc.logged, agent: doc.session.agent as Json, toolRevisions: doc.toolRevisions, ...(await rosterView(cma, doc)) },
+      doc: await streamDoc(doc),
       seen,
     }))(),
   ]).catch((error) => {
@@ -3131,98 +3123,86 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
 
   registerVaultRoutes(add, { route: routeEffect, READ, WRITE, readJson: readJsonEffect, limitParam, pageParam, boolParam });
   // Memory stores (`memory.ts`): camelFS repos with Managed Agents' store, memory and version objects.
-  const storeParam = (c: C) => c.params.id ?? "";
-  const intParam = (c: C, name: string): number | undefined => {
-    const raw = c.query(name);
-    if (raw === undefined) return undefined;
-    const n = Number(raw);
-    if (!Number.isInteger(n)) throw invalid(`${name} must be an integer`);
-    return n;
+  type MemoryContext = memory.MemCtx & { actor: memory.Actor };
+  const memoryRoute = (
+    method: Parameters<AddCompatRoute>[0],
+    path: string,
+    scope: string,
+    handle: (c: C, ctx: MemoryContext, storeId: string) => Effect.Effect<Json, CompatFailure>,
+  ) => add(method, `/v1/memory_stores${path}`, routeEffect(scope, (c, cma) =>
+    Effect.map(Effect.suspend(() => handle(c, { ...memCtx(cma), actor: apiActor(cma) }, c.params.id ?? "")), json)));
+  const memoryWrite = (
+    method: "POST" | "PATCH",
+    path: string,
+    handle: (c: C, ctx: MemoryContext, storeId: string, body: Json) => Effect.Effect<Json, CompatFailure>,
+  ) => memoryRoute(method, path, WRITE, (c, ctx, id) =>
+    readJsonEffect(c).pipe(Effect.flatMap((body) => handle(c, ctx, id, body))));
+  const memoryView = (c: C, fallback: memory.View = "basic") => memory.viewParam(c.query("view"), fallback);
+  const memoryPage = (c: C) => {
+    const view = memoryView(c);
+    const raw = c.query("limit");
+    const limit = raw === undefined ? undefined : Number(raw);
+    if (limit !== undefined && !Number.isInteger(limit)) throw invalid("limit must be an integer");
+    return { view, limit, page: pageParam(c) };
   };
-  const memoryRoute = (scope: string, handle: (c: C, cma: Cma) => Effect.Effect<Json, CompatFailure>) =>
-    routeEffect(scope, (c, cma) => Effect.map(Effect.suspend(() => handle(c, cma)), json));
-  const memoryWrite = (handle: (c: C, cma: Cma, body: Json) => Effect.Effect<Json, CompatFailure>) =>
-    memoryRoute(WRITE, (c, cma) => readJsonEffect(c).pipe(Effect.flatMap((body) => handle(c, cma, body))));
+  const createdBounds = (c: C) => ({ createdGte: c.query("created_at[gte]"), createdLte: c.query("created_at[lte]") });
 
-  add("POST", "/v1/memory_stores", memoryWrite((_c, cma, body) => memory.createStoreEffect(memCtx(cma), body)));
-  add("GET", "/v1/memory_stores", memoryRoute(READ, (c, cma) => memory.listStoresEffect(memCtx(cma), {
+  memoryWrite("POST", "", (_c, ctx, _id, body) => memory.createStoreEffect(ctx, body));
+  memoryRoute("GET", "", READ, (c, ctx) => memory.listStoresEffect(ctx, {
     limit: limitParam(c, 20, 100),
     page: pageParam(c),
     includeArchived: boolParam(c, "include_archived"),
-    createdGte: c.query("created_at[gte]"),
-    createdLte: c.query("created_at[lte]"),
-  })));
-  add("GET", "/v1/memory_stores/:id", memoryRoute(READ, (c, cma) => memory.getStoreEffect(memCtx(cma), storeParam(c))));
-  add("POST", "/v1/memory_stores/:id", memoryWrite((c, cma, body) => memory.updateStoreEffect(memCtx(cma), storeParam(c), body)));
-  add("DELETE", "/v1/memory_stores/:id", memoryRoute(WRITE, (c, cma) => memory.deleteStoreEffect(memCtx(cma), storeParam(c))));
-  add("POST", "/v1/memory_stores/:id/archive", memoryRoute(WRITE, (c, cma) => memory.archiveStoreEffect(memCtx(cma), storeParam(c))));
-  add("POST", "/v1/memory_stores/:id/memories", memoryWrite((c, cma, body) =>
-    memory.createMemoryEffect(memCtx(cma), storeParam(c), body, memory.viewParam(c.query("view"), "basic"), apiActor(cma))));
-  add("GET", "/v1/memory_stores/:id/memories", memoryRoute(READ, (c, cma) => {
-    const view = memory.viewParam(c.query("view"), "basic");
-    return memory.listMemoriesEffect(memCtx(cma), storeParam(c), {
-      limit: intParam(c, "limit"),
-      page: pageParam(c),
-      pathPrefix: c.query("path_prefix"),
-      depth: c.query("depth"),
-      view,
-    });
+    ...createdBounds(c),
   }));
-  add("GET", "/v1/memory_stores/:id/memories/:mid", memoryRoute(READ, (c, cma) =>
-    memory.getMemoryEffect(memCtx(cma), storeParam(c), c.params.mid ?? "", memory.viewParam(c.query("view"), "full"))));
-  const updateMemory = memoryWrite((c, cma, body) =>
-    memory.updateMemoryEffect(memCtx(cma), storeParam(c), c.params.mid ?? "", body, memory.viewParam(c.query("view"), "basic"), apiActor(cma)));
+  memoryRoute("GET", "/:id", READ, (_c, ctx, id) => memory.getStoreEffect(ctx, id));
+  memoryWrite("POST", "/:id", (_c, ctx, id, body) => memory.updateStoreEffect(ctx, id, body));
+  memoryRoute("DELETE", "/:id", WRITE, (_c, ctx, id) => memory.deleteStoreEffect(ctx, id));
+  memoryRoute("POST", "/:id/archive", WRITE, (_c, ctx, id) => memory.archiveStoreEffect(ctx, id));
+  memoryWrite("POST", "/:id/memories", (c, ctx, id, body) =>
+    memory.createMemoryEffect(ctx, id, body, memoryView(c), ctx.actor));
+  memoryRoute("GET", "/:id/memories", READ, (c, ctx, id) => memory.listMemoriesEffect(ctx, id, {
+    ...memoryPage(c),
+    pathPrefix: c.query("path_prefix"),
+    depth: c.query("depth"),
+  }));
+  memoryRoute("GET", "/:id/memories/:mid", READ, (c, ctx, id) =>
+    memory.getMemoryEffect(ctx, id, c.params.mid ?? "", memoryView(c, "full")));
   // The SDK sends POST; the Managed Agents skill's endpoint table writes PATCH. Both update.
-  add("POST", "/v1/memory_stores/:id/memories/:mid", updateMemory);
-  add("PATCH", "/v1/memory_stores/:id/memories/:mid", updateMemory);
-  add("DELETE", "/v1/memory_stores/:id/memories/:mid", memoryRoute(WRITE, (c, cma) =>
-    memory.deleteMemoryEffect(memCtx(cma), storeParam(c), c.params.mid ?? "", c.query("expected_content_sha256"), apiActor(cma))));
-  add("GET", "/v1/memory_stores/:id/memory_versions", memoryRoute(READ, (c, cma) => {
-    const view = memory.viewParam(c.query("view"), "basic");
-    return memory.listVersionsEffect(memCtx(cma), storeParam(c), {
-      limit: intParam(c, "limit"),
-      page: pageParam(c),
-      view,
-      memoryId: c.query("memory_id"),
-      operation: c.query("operation"),
-      sessionId: c.query("session_id"),
-      apiKeyId: c.query("api_key_id"),
-      serviceAccountId: c.query("service_account_id"),
-      createdGte: c.query("created_at[gte]"),
-      createdLte: c.query("created_at[lte]"),
-    });
+  for (const method of ["POST", "PATCH"] as const) {
+    memoryWrite(method, "/:id/memories/:mid", (c, ctx, id, body) =>
+      memory.updateMemoryEffect(ctx, id, c.params.mid ?? "", body, memoryView(c), ctx.actor));
+  }
+  memoryRoute("DELETE", "/:id/memories/:mid", WRITE, (c, ctx, id) =>
+    memory.deleteMemoryEffect(ctx, id, c.params.mid ?? "", c.query("expected_content_sha256"), ctx.actor));
+  memoryRoute("GET", "/:id/memory_versions", READ, (c, ctx, id) => memory.listVersionsEffect(ctx, id, {
+    ...memoryPage(c),
+    memoryId: c.query("memory_id"),
+    operation: c.query("operation"),
+    sessionId: c.query("session_id"),
+    apiKeyId: c.query("api_key_id"),
+    serviceAccountId: c.query("service_account_id"),
+    ...createdBounds(c),
   }));
-  add("GET", "/v1/memory_stores/:id/memory_versions/:vid", memoryRoute(READ, (c, cma) =>
-    memory.getVersionEffect(memCtx(cma), storeParam(c), c.params.vid ?? "", memory.viewParam(c.query("view"), "full"))));
-  add("POST", "/v1/memory_stores/:id/memory_versions/:vid/redact", memoryRoute(WRITE, (c, cma) =>
-    memory.redactVersionEffect(memCtx(cma), storeParam(c), c.params.vid ?? "")));
+  memoryRoute("GET", "/:id/memory_versions/:vid", READ, (c, ctx, id) =>
+    memory.getVersionEffect(ctx, id, c.params.vid ?? "", memoryView(c, "full")));
+  memoryRoute("POST", "/:id/memory_versions/:vid/redact", WRITE, (c, ctx, id) =>
+    memory.redactVersionEffect(ctx, id, c.params.vid ?? ""));
 
   // Files API (`files.ts`)
-  add("POST", "/v1/files", route(WRITE, async (c, cma) => {
-    const declared = Number(c.raw.headers.get("content-length"));
-    if (Number.isFinite(declared) && declared > MAX_FILE_BYTES + 64 * 1024) {
-      throw new CompatError(413, "request_too_large", `File exceeds ${MAX_FILE_BYTES} bytes`);
-    }
-    let form: FormData;
-    try {
-      form = await c.raw.formData();
-    } catch {
-      throw invalid("Send the file as multipart/form-data with a 'file' field");
-    }
-    const part = form.get("file");
-    if (!part || typeof part === "string") throw invalid("file: a file part is required");
-    const blob = part as File;
-    if (blob.size > MAX_FILE_BYTES) throw new CompatError(413, "request_too_large", `File exceeds ${MAX_FILE_BYTES} bytes`);
-    const filename = validateFilename(blob.name || "upload");
-    const expiresInS = parseExpiresIn(form.get("expires_in_seconds"));
-    const file = await runCompat(putFileEffect(cma.env, cma.tenant, cma.auth.tenantId, {
-      bytes: new Uint8Array(await blob.arrayBuffer()),
+  add("POST", "/v1/files", routeEffect(WRITE, (c, cma) => Effect.gen(function*() {
+    const tooLarge = () => new CompatError(413, "request_too_large", `File exceeds ${MAX_FILE_BYTES} bytes`);
+    const form = yield* multipartUpload(c.raw, MAX_FILE_BYTES, tooLarge, () => invalid("Send the file as multipart/form-data with a 'file' field"));
+    const blob = yield* uploadFilePart(form, MAX_FILE_BYTES, tooLarge, () => invalid("file: a file part is required"));
+    const filename = yield* compatSync(() => validateFilename(blob.name || "upload"));
+    const expiresInS = yield* compatSync(() => parseExpiresIn(form.get("expires_in_seconds")));
+    const file = yield* putFileEffect(cma.env, cma.tenant, cma.auth.tenantId, {
+      bytes: new Uint8Array(yield* compatIO(() => blob.arrayBuffer())),
       filename,
       mimeType: blob.type || "application/octet-stream",
       expiresInS,
-    }));
+    });
     return json(file);
-  }));
+  })));
   add("GET", "/v1/files", route(READ, async (c, cma) => {
     const url = c.url;
     if (url.searchParams.has("before_id") || url.searchParams.has("after_id")) {
