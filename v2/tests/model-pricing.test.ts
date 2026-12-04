@@ -197,3 +197,22 @@ test("OpenRouter's generation record is the exact cost of an unreported response
   assert.equal(await fetchOpenRouterGenerationCost("k", "gen-lagging", fake), null, "not recorded yet: retried later, never guessed");
   assert.equal(seen[0], "https://openrouter.ai/api/v1/generation?id=gen-ok Bearer k");
 });
+
+test("OpenRouter's generation lookup checks the status first, releases error bodies and caps the record", async () => {
+  const { fetchOpenRouterGenerationCost } = await import("../worker/src/pi/openrouter-generation.ts");
+  // An error status whose body never finishes: null at once, and the body is cancelled rather than left open.
+  let cancelled = false;
+  const stalledError = (async () =>
+    new Response(
+      new ReadableStream<Uint8Array>({ start: (c) => c.enqueue(new TextEncoder().encode("{")), cancel: () => void (cancelled = true) }),
+      { status: 502 },
+    )) as unknown as typeof fetch;
+  const started = Date.now();
+  assert.equal(await fetchOpenRouterGenerationCost("k", "gen-1", stalledError), null);
+  assert.ok(Date.now() - started < 4000);
+  assert.equal(cancelled, true);
+  // A body far larger than any generation record is refused, not buffered.
+  const huge = (async () =>
+    new Response(JSON.stringify({ data: { total_cost: 0.5 }, pad: "x".repeat(1024 * 1024) }))) as unknown as typeof fetch;
+  assert.equal(await fetchOpenRouterGenerationCost("k", "gen-2", huge), null);
+});

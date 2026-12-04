@@ -5,22 +5,32 @@
  * settled, never guessed. The record can lag the response by a few seconds, so callers retry.
  */
 
+import { fetchChecked } from "../lib/reliable.ts";
+
 const GENERATION_URL = "https://openrouter.ai/api/v1/generation";
 const TIMEOUT_MS = 8_000;
+/** A generation record is a few KB; anything far larger is not one. */
+const MAX_BYTES = 256 * 1024;
 
-/** The generation's `total_cost` in USD, or null when OpenRouter has no (complete) record yet or cannot be reached. */
+/**
+ * The generation's `total_cost` in USD, or null when OpenRouter has no (complete) record yet or cannot be reached.
+ * The status is checked before the body is read, an error body is read only briefly and small, and the whole call
+ * (body included) has one deadline.
+ */
 export async function fetchOpenRouterGenerationCost(
   apiKey: string,
   generationId: string,
-  fetchImpl: typeof fetch = (input, init) => globalThis.fetch(input, init),
+  fetchImpl?: typeof fetch,
 ): Promise<number | null> {
   try {
-    const res = await fetchImpl(`${GENERATION_URL}?id=${encodeURIComponent(generationId)}`, {
-      headers: { authorization: `Bearer ${apiKey}`, accept: "application/json" },
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+    const res = await fetchChecked(`${GENERATION_URL}?id=${encodeURIComponent(generationId)}`, {
+      timeoutMs: TIMEOUT_MS,
+      maxBytes: MAX_BYTES,
+      label: "openrouter generation",
+      init: { headers: { authorization: `Bearer ${apiKey}`, accept: "application/json" } },
+      fetch: fetchImpl,
     });
-    if (!res.ok) return null;
-    const body = (await res.json()) as { data?: { total_cost?: unknown } };
+    const body = res.json<{ data?: { total_cost?: unknown } }>();
     const cost = body?.data?.total_cost;
     return typeof cost === "number" && Number.isFinite(cost) && cost >= 0 ? cost : null;
   } catch {
