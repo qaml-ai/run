@@ -137,4 +137,15 @@ Start here when you pick this repo up on a fresh machine.
   `v2/config/settings.json` and `docs/operations/deploy-your-own-cloudflare.md` in the same PR, and its note in
   `docs/operations/unreleased/` gets a "Config changes" line. `v2/tests/config-docs.test.ts` fails when they drift.
 - **Production changes go through a human**: no applies, restores or writes against production from an agent.
+- **Reliability helpers**: use `v2/worker/src/lib/reliable.ts` for timeouts, cleanup, retries, outbound fetch,
+  dedupe, error codes and logs. No dependencies (we chose not to adopt Effect). `tests/reliability-guards.test.ts`
+  fails on a new raw `fetch(` or `Promise.race` timeout in `worker/src`, and on an `ApiError` code or status missing
+  from `lib/error-codes.ts`; when you migrate a call site, lower its allowlist count.
+  - Deadline: `await withTimeout((signal) => stub.load(id, { signal }), 5_000, "load agent")` (throws `DeadlineError`).
+  - Cleanup: `const stack = cleanup({ timeoutMs: 10_000 }); stack.defer(() => worker.dispose(), "dispose worker"); await stack.run();` (or `await using stack = cleanup()`).
+  - Retry: `await retry(() => push(batch), { attempts: 5, baseMs: 200, maxMs: 5_000, retryOn: isRetryableFetchError, signal, label: "outbox push" })` (throws `RetryError` with `cause` and `attempts`).
+  - Outbound fetch: `const res = await fetchChecked(url, { timeoutMs: 10_000, maxBytes: 1 << 20, label: "openrouter prices" }); res.json()` (status checked first, body capped, `FetchError` with `kind`, `status`, `diagnostic`, `cause`; `stream: true` returns the unread `Response`).
+  - Dedupe: `const prices = singleFlight<string, Prices>(); await prices.run("all", loadPrices)`.
+  - Error codes: `throw apiError("agent_not_found", \`No agent '${id}'\`)` (status from `API_ERROR_CODES`).
+  - Logs: `logEvent("outbox_retry", { agentId, attempt, error })` (one JSON line, redacted by `lib/redact.ts`).
 - Code and docs here are written plainly: short sentences, the facts and the numbers. Match the file you are in.
