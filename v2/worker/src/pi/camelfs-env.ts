@@ -12,31 +12,25 @@ import {
   type BinaryReader,
   type DirReader,
   type ExecutionEnv,
-  type FileChange,
   type FileInfo,
   type FileListEntry,
   type FileListing,
-  type FileWatcher,
-  type ListFilesOptions,
   type Result,
-  type ShellExecOptions,
   type ShellExecResult,
   type TextLine,
   type TextLineReader,
-  type WatchTarget,
 } from "@earendil-works/pi-durable/env";
 import type { ImageLimits, ImageProcessor, PreparedImage } from "@earendil-works/pi-durable/tools";
 import {
   CamelFsClient,
   useCloudflareCamelfsBackend,
   type CamelFsClientEnv,
-  type CamelFsLsResponse,
+  type CamelFsLsEntry,
   type CamelFsReadResponse,
   type CamelFsVmExecRequest,
   type CamelFsVmExecResult,
   type CamelFsVmInfo,
   type CamelFsWriteRequest,
-  type CamelFsWriteResponse,
 } from "../camelfs.ts";
 import { randomId } from "../crypto.ts";
 import { imageHeader, imageIntact } from "../lib/image-header.ts";
@@ -171,32 +165,11 @@ export function createCloudflareImageProcessor(images?: ImagesBinding): ImagePro
 }
 
 /** Narrow CamelFS client surface used by `CamelFsExecutionEnv` (injectable for unit tests). */
-export interface CamelFsClientLike {
+export interface CamelFsClientLike extends Pick<CamelFsClient, "write" | "ls" | "ensureVm" | "execVm"> {
   read(
     lineage: string,
     params: { at?: string; path: string; offset?: number; limit?: number },
   ): Promise<CamelFsReadResponse>;
-  write(lineage: string, req: CamelFsWriteRequest): Promise<CamelFsWriteResponse>;
-  ls(
-    lineage: string,
-    params?: { at?: string; path?: string; recursive?: boolean | number; glob?: string },
-  ): Promise<CamelFsLsResponse>;
-  ensureVm(req: {
-    lineage: string;
-    ref: string;
-    holder: string;
-    vcpus?: number;
-    memoryMiB?: number;
-    idleTimeoutS?: number;
-    leaseS?: number;
-    env?: Record<string, string>;
-    network?: NetworkPolicy;
-    access?: WorkspaceAccess;
-    environment?: { envKey: string; snapshotId: string };
-    size?: VmSize;
-    egressSecrets?: EgressSecretBinding[];
-  }): Promise<CamelFsVmInfo>;
-  execVm(vmId: string, lineage: string, req: CamelFsVmExecRequest): Promise<CamelFsVmExecResult>;
   /** Throws when the backend cannot limit a VM's network (see `CamelFsClient.assertCanLimitNetwork`). */
   assertCanLimitNetwork?(): void;
 }
@@ -207,13 +180,16 @@ export interface TmpScratchEntry {
   mtimeMs: number;
 }
 
+type WorkspaceLocation = { repoId: string; lineage: string; branch: string };
+type WorkspaceChanges = Pick<CamelFsWriteRequest, "message" | "puts" | "moves" | "deletes">;
+
 export interface CamelFsExecutionEnvOptions {
   env: CamelFsClientEnv & Pick<Env, "MEDIA_BUCKET" | "IMAGES">;
   tenantId: string;
   agentId: string;
   /** Optional commit/ref override for read operations. */
   at?: string;
-  ensureRepo: () => Promise<{ repoId: string; lineage: string; branch: string }>;
+  ensureRepo: () => Promise<WorkspaceLocation>;
   /** The agent's current network policy; bash runs only in a VM booted under it. */
   getNetwork?: () => NetworkPolicy | undefined;
   /** The agent's vault environment variables (`lib/egress-secrets.ts`); bash runs only in a VM booted with them. */
@@ -252,9 +228,30 @@ export interface CamelFsExecutionEnvOptions {
   onVmWait?: (wait: { environmentWaitMs: number; bootMs: number }) => void;
 }
 
+export async function writeWorkspaceFiles(
+  client: Pick<CamelFsClientLike, "write">,
+  { repoId, lineage, branch }: WorkspaceLocation,
+  options: Pick<CamelFsExecutionEnvOptions, "agentId" | "onFilesChanged" | "onRepoCommit">,
+  changes: WorkspaceChanges,
+) {
+  const result = await client.write(lineage, {
+    ref: branch,
+    holder: options.agentId,
+    author: `agent:${options.agentId}`,
+    ...changes,
+  });
+  options.onFilesChanged?.(result.changed);
+  await options.onRepoCommit?.(repoId, result.commit);
+  return result;
+}
+
 const WORKSPACE_ROOT = "/workspace";
 const SKILLS_ROOT = "/.skills";
 const TMP_ROOT = "/tmp";
+
+function withinPath(path: string, root: string): boolean {
+  return path === root || path.startsWith(`${root}/`);
+}
 
 function posixNormalize(raw: string): string {
   const cleaned = raw.replace(/\\/g, "/");
@@ -281,27 +278,16 @@ export function resolveCamelEnvPath(rawPath: string, cwd = WORKSPACE_ROOT): stri
   const trimmed = rawPath.trim().replace(/\\/g, "/");
   if (!trimmed) return posixNormalize(cwd) || WORKSPACE_ROOT;
 
-  if (trimmed === ".skills" || trimmed.startsWith(".skills/")) {
-    return posixNormalize(`/${trimmed}`);
+  if (withinPath(trimmed, ".skills")) return posixNormalize(`/${trimmed}`);
+  for (const prefix of [WORKSPACE_ROOT, "/bot"]) {
+    if (withinPath(trimmed, `${prefix}${SKILLS_ROOT}`)) return posixNormalize(trimmed.slice(prefix.length));
   }
-  if (trimmed === "/.skills" || trimmed.startsWith("/.skills/")) {
+  if (isVirtualSkillsPath(trimmed) || isTempScratchPath(trimmed) || withinPath(trimmed, WORKSPACE_ROOT)) {
     return posixNormalize(trimmed);
   }
-  if (trimmed === "/workspace/.skills" || trimmed.startsWith("/workspace/.skills/")) {
-    return posixNormalize(trimmed.slice("/workspace".length));
-  }
-  if (trimmed === "/bot/.skills" || trimmed.startsWith("/bot/.skills/")) {
-    return posixNormalize(trimmed.slice("/bot".length));
-  }
-  if (trimmed === "/tmp" || trimmed.startsWith("/tmp/")) {
-    return posixNormalize(trimmed);
-  }
-  if (trimmed === "/bot" || trimmed.startsWith("/bot/")) {
+  if (withinPath(trimmed, "/bot")) {
     const rest = trimmed.slice("/bot".length);
     return posixNormalize(`${WORKSPACE_ROOT}${rest}`);
-  }
-  if (trimmed === WORKSPACE_ROOT || trimmed.startsWith(`${WORKSPACE_ROOT}/`)) {
-    return posixNormalize(trimmed);
   }
 
   if (trimmed.startsWith("/")) {
@@ -314,11 +300,11 @@ export function resolveCamelEnvPath(rawPath: string, cwd = WORKSPACE_ROOT): stri
 }
 
 export function isVirtualSkillsPath(canonicalPath: string): boolean {
-  return canonicalPath === SKILLS_ROOT || canonicalPath.startsWith(`${SKILLS_ROOT}/`);
+  return withinPath(canonicalPath, SKILLS_ROOT);
 }
 
 export function isTempScratchPath(canonicalPath: string): boolean {
-  return canonicalPath === TMP_ROOT || canonicalPath.startsWith(`${TMP_ROOT}/`);
+  return withinPath(canonicalPath, TMP_ROOT);
 }
 
 function toRepoRelativePath(canonicalPath: string): string {
@@ -341,15 +327,61 @@ interface LoadedFile {
   name: string;
 }
 
+function loadedFileInfo(path: string, { name, bytes, mtimeMs }: LoadedFile): FileInfo {
+  return { name, path, kind: "file", size: bytes.byteLength, mtimeMs };
+}
+
+function directoryInfo(path: string): FileInfo {
+  return { name: basenameOf(path), path, kind: "directory", size: 0, mtimeMs: 1 };
+}
+
+function skillFile(skill: SkillRecord, path?: string): Result<LoadedFile, FileError> {
+  return ok({
+    name: path === undefined ? "SKILL.md" : basenameOf(path),
+    bytes: encoder.encode(path === undefined ? skill.markdown : skill.files[path]!),
+    mtimeMs: skill.updatedAt || 1,
+  });
+}
+
+function skillsReadOnly(path: string): Result<never, FileError> {
+  return err(new FileError("permission_denied", `Virtual skills path '${path}' is read-only`, path));
+}
+
+function unknownFileError(error: unknown, path: string): FileError {
+  if (error instanceof Error) return new FileError("unknown", error.message, path, error);
+  return new FileError("unknown", String(error), path, undefined);
+}
+
+function listingError(error: unknown, path: string): FileError {
+  const apiError = extractApiError(error);
+  if (apiError?.status === 404) return new FileError("not_found", apiError.message, path);
+  return unknownFileError(error, path);
+}
+
+function compareEntryName(a: FileInfo, b: FileInfo): number {
+  if (a.name < b.name) return -1;
+  return a.name > b.name ? 1 : 0;
+}
+
+function repoEntryKind(type: CamelFsLsEntry["type"]): "file" | "directory" | "symlink" {
+  if (type === "dir") return "directory";
+  return type === "symlink" ? "symlink" : "file";
+}
+
+function limitListing<T>(files: Iterable<T>, maxEntries: number, toEntry: (file: T) => FileListEntry | undefined): FileListing {
+  const entries: FileListEntry[] = [];
+  for (const file of files) {
+    const entry = toEntry(file);
+    if (!entry) continue;
+    if (entries.length >= maxEntries) return { entries, truncated: true };
+    entries.push(entry);
+  }
+  return { entries, truncated: false };
+}
+
 function createInMemoryBinaryReader(path: string, loaded: LoadedFile): BinaryReader {
-  const { bytes, mtimeMs, name } = loaded;
-  const infoValue: FileInfo = {
-    name,
-    path,
-    kind: "file",
-    size: bytes.byteLength,
-    mtimeMs,
-  };
+  const { bytes } = loaded;
+  const infoValue = loadedFileInfo(path, loaded);
 
   return {
     async info(_context: Context): Promise<Result<FileInfo, FileError>> {
@@ -423,7 +455,7 @@ function toBytes(content: string | Uint8Array): Uint8Array {
  */
 export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): ExecutionEnv {
   const cfs: CamelFsClientLike = opts.client ?? new CamelFsClient(opts.env, opts.tenantId);
-  let repoInfoPromise: Promise<{ repoId: string; lineage: string; branch: string }> | null = null;
+  let repoInfoPromise: Promise<WorkspaceLocation> | null = null;
   let cwd = WORKSPACE_ROOT;
 
   // Ephemeral `/tmp/...` scratch store (shared across tool calls when provided by PiAgentEngine)
@@ -435,6 +467,15 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
   const getRepoInfo = () => {
     repoInfoPromise ??= opts.ensureRepo();
     return repoInfoPromise;
+  };
+
+  const listRepo = async (path: string, recursive = false) => {
+    const { lineage, branch } = await getRepoInfo();
+    return cfs.ls(lineage, { at: opts.at?.trim() || branch, path, recursive });
+  };
+  const writeRepo = async (changes: WorkspaceChanges): Promise<Result<void, FileError>> => {
+    await writeWorkspaceFiles(cfs, await getRepoInfo(), opts, changes);
+    return ok(undefined);
   };
 
   /** A `workspace_read_only` FileError when the policy refuses changing (or removing) this workspace path. */
@@ -483,21 +524,13 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           rest === `${skill.slug}/SKILL.md` ||
           rest.toLowerCase() === `${skill.slug.toLowerCase()}/skill.md`
         ) {
-          return ok({
-            bytes: encoder.encode(skill.markdown),
-            mtimeMs: skill.updatedAt || 1,
-            name: "SKILL.md",
-          });
+          return skillFile(skill);
         }
         const slugPrefix = `${skill.slug}/`;
         if (rest.startsWith(slugPrefix)) {
           const relFile = rest.slice(slugPrefix.length);
           if (Object.prototype.hasOwnProperty.call(skill.files, relFile)) {
-            return ok({
-              bytes: encoder.encode(skill.files[relFile]!),
-              mtimeMs: skill.updatedAt || 1,
-              name: basenameOf(relFile),
-            });
+            return skillFile(skill, relFile);
           }
         }
       }
@@ -514,11 +547,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
       if (SKILL_SLUG_REGEX.test(candidateSlug)) {
         const skill = await store.getSkill(opts.tenantId, candidateSlug);
         if (skill) {
-          return ok({
-            bytes: encoder.encode(skill.markdown),
-            mtimeMs: skill.updatedAt || 1,
-            name: "SKILL.md",
-          });
+          return skillFile(skill);
         }
       }
       return err(new FileError("not_found", `Skill '${candidateSlug}' not found`, canonicalPath));
@@ -531,11 +560,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
       const skill = await store.getSkill(opts.tenantId, candidateSlug);
       if (!skill) continue;
       if (Object.prototype.hasOwnProperty.call(skill.files, candidateFile)) {
-        return ok({
-          bytes: encoder.encode(skill.files[candidateFile]!),
-          mtimeMs: skill.updatedAt || 1,
-          name: basenameOf(candidateFile),
-        });
+        return skillFile(skill, candidateFile);
       }
       return err(
         new FileError(
@@ -549,11 +574,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
     if (SKILL_SLUG_REGEX.test(rest)) {
       const skill = await store.getSkill(opts.tenantId, rest);
       if (skill) {
-        return ok({
-          bytes: encoder.encode(skill.markdown),
-          mtimeMs: skill.updatedAt || 1,
-          name: "SKILL.md",
-        });
+        return skillFile(skill);
       }
     }
 
@@ -634,9 +655,14 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
       if (apiErr?.code === "is_directory" || apiErr?.status === 400) {
         return err(new FileError("is_directory", apiErr.message, canonicalPath));
       }
-      const msg = error instanceof Error ? error.message : String(error);
-      return err(new FileError("unknown", msg, canonicalPath, error instanceof Error ? error : undefined));
+      return err(unknownFileError(error, canonicalPath));
     }
+  };
+
+  const readFile = async <A>(path: string, read: (file: LoadedFile, canonicalPath: string) => A): Promise<Result<A, FileError>> => {
+    const canonical = resolveCamelEnvPath(path, cwd);
+    const loaded = await loadFileBytes(canonical);
+    return loaded.ok ? ok(read(loaded.value, canonical)) : loaded;
   };
 
   const writeCamelFile = async (
@@ -645,13 +671,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
     message?: string,
   ): Promise<Result<void, FileError>> => {
     if (isVirtualSkillsPath(canonicalPath)) {
-      return err(
-        new FileError(
-          "permission_denied",
-          `Virtual skills path '${canonicalPath}' is read-only`,
-          canonicalPath,
-        ),
-      );
+      return skillsReadOnly(canonicalPath);
     }
 
     if (isTempScratchPath(canonicalPath)) {
@@ -672,53 +692,35 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
     if (denial) return err(denial);
 
     try {
-      const { repoId, lineage, branch } = await getRepoInfo();
+      const repo = await getRepoInfo();
       const put =
         typeof content === "string"
           ? { path: repoPath, content, mode: 0o644 }
           : { path: repoPath, base64: Buffer.from(content).toString("base64"), mode: 0o644 };
-      const out = await cfs.write(lineage, {
-        ref: branch,
-        holder: opts.agentId,
-        author: `agent:${opts.agentId}`,
+      await writeWorkspaceFiles(cfs, repo, opts, {
         message: message ?? `write ${repoPath}`,
         puts: [put],
       });
-      opts.onFilesChanged?.(out.changed);
-      await opts.onRepoCommit?.(repoId, out.commit);
       return ok(undefined);
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
-      return err(new FileError("unknown", msg, canonicalPath, error instanceof Error ? error : undefined));
+      return err(unknownFileError(error, canonicalPath));
     }
   };
 
   const getFileInfo = async (canonicalPath: string): Promise<Result<FileInfo, FileError>> => {
     if (isVirtualSkillsPath(canonicalPath)) {
       if (canonicalPath === SKILLS_ROOT) {
-        return ok({ name: ".skills", path: SKILLS_ROOT, kind: "directory", size: 0, mtimeMs: 1 });
+        return ok(directoryInfo(SKILLS_ROOT));
       }
       const loaded = await resolveSkillFile(canonicalPath);
       if (loaded.ok) {
-        return ok({
-          name: loaded.value.name,
-          path: canonicalPath,
-          kind: "file",
-          size: loaded.value.bytes.byteLength,
-          mtimeMs: loaded.value.mtimeMs,
-        });
+        return ok(loadedFileInfo(canonicalPath, loaded.value));
       }
       // Check if it is a virtual directory prefix (e.g. `/.skills/my-skill`)
       const all = await listAllVirtualSkillFiles();
       const dirPrefix = `${canonicalPath}/`;
       if (all.some((f) => f.path.startsWith(dirPrefix))) {
-        return ok({
-          name: basenameOf(canonicalPath),
-          path: canonicalPath,
-          kind: "directory",
-          size: 0,
-          mtimeMs: 1,
-        });
+        return ok(directoryInfo(canonicalPath));
       }
       return loaded;
     }
@@ -738,37 +740,19 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
     }
 
     if (canonicalPath === WORKSPACE_ROOT) {
-      return ok({ name: "workspace", path: WORKSPACE_ROOT, kind: "directory", size: 0, mtimeMs: 1 });
+      return ok(directoryInfo(WORKSPACE_ROOT));
     }
 
     const loaded = await loadFileBytes(canonicalPath);
     if (loaded.ok) {
-      return ok({
-        name: loaded.value.name,
-        path: canonicalPath,
-        kind: "file",
-        size: loaded.value.bytes.byteLength,
-        mtimeMs: loaded.value.mtimeMs,
-      });
+      return ok(loadedFileInfo(canonicalPath, loaded.value));
     }
 
     // Check if directory exists in CamelFS
     try {
-      const { lineage, branch } = await getRepoInfo();
-      const repoPath = toRepoRelativePath(canonicalPath);
-      const listing = await cfs.ls(lineage, {
-        at: opts.at?.trim() || branch,
-        path: repoPath,
-        recursive: false,
-      });
+      const listing = await listRepo(toRepoRelativePath(canonicalPath));
       if (listing.entries.length > 0) {
-        return ok({
-          name: basenameOf(canonicalPath),
-          path: canonicalPath,
-          kind: "directory",
-          size: 0,
-          mtimeMs: 1,
-        });
+        return ok(directoryInfo(canonicalPath));
       }
     } catch {
       // fall through to original error
@@ -780,7 +764,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
   const listDirectoryEntries = async (canonicalPath: string): Promise<Result<FileInfo[], FileError>> => {
     if (isVirtualSkillsPath(canonicalPath)) {
       const all = await listAllVirtualSkillFiles();
-      const prefix = canonicalPath === SKILLS_ROOT ? `${SKILLS_ROOT}/` : `${canonicalPath}/`;
+      const prefix = `${canonicalPath}/`;
       const children = new Map<string, FileInfo>();
       for (const item of all) {
         if (!item.path.startsWith(prefix)) continue;
@@ -797,20 +781,14 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         } else {
           const dirName = rest.slice(0, slashIdx);
           if (!children.has(dirName)) {
-            children.set(dirName, {
-              name: dirName,
-              path: `${canonicalPath}/${dirName}`,
-              kind: "directory",
-              size: 0,
-              mtimeMs: 1,
-            });
+            children.set(dirName, { ...directoryInfo(`${canonicalPath}/${dirName}`), name: dirName });
           }
         }
       }
       if (canonicalPath !== SKILLS_ROOT && children.size === 0) {
         return err(new FileError("not_found", `Directory '${canonicalPath}' not found`, canonicalPath));
       }
-      return ok([...children.values()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0)));
+      return ok([...children.values()].sort(compareEntryName));
     }
 
     if (isTempScratchPath(canonicalPath)) {
@@ -833,33 +811,22 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           mtimeMs: v.mtimeMs,
         });
       }
-      entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      entries.sort(compareEntryName);
       return ok(entries);
     }
 
     try {
-      const { lineage, branch } = await getRepoInfo();
-      const repoPath = toRepoRelativePath(canonicalPath);
-      const listing = await cfs.ls(lineage, {
-        at: opts.at?.trim() || branch,
-        path: repoPath,
-        recursive: false,
-      });
+      const listing = await listRepo(toRepoRelativePath(canonicalPath));
       const out: FileInfo[] = listing.entries.map((entry) => ({
         name: basenameOf(entry.path),
         path: `${WORKSPACE_ROOT}/${entry.path.replace(/^\/+/, "")}`,
-        kind: entry.type === "dir" ? "directory" : entry.type === "symlink" ? "symlink" : "file",
+        kind: repoEntryKind(entry.type),
         size: entry.size,
         mtimeMs: 1,
       }));
       return ok(out);
     } catch (error) {
-      const apiErr = extractApiError(error);
-      if (apiErr?.status === 404) {
-        return err(new FileError("not_found", apiErr.message, canonicalPath));
-      }
-      const msg = error instanceof Error ? error.message : String(error);
-      return err(new FileError("unknown", msg, canonicalPath, error instanceof Error ? error : undefined));
+      return err(listingError(error, canonicalPath));
     }
   };
 
@@ -872,11 +839,11 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
       cwd = resolveCamelEnvPath(next, WORKSPACE_ROOT);
     },
 
-    async absolutePath(path: string, _context: Context): Promise<Result<string, FileError>> {
+    async absolutePath(path, _context) {
       return ok(resolveCamelEnvPath(path, cwd));
     },
 
-    async canonicalPath(path: string, _context: Context): Promise<Result<string, FileError>> {
+    async canonicalPath(path, _context) {
       return ok(resolveCamelEnvPath(path, cwd));
     },
 
@@ -885,75 +852,48 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
       return ok(resolveCamelEnvPath(joined, cwd));
     },
 
-    async exists(path: string, _context: Context): Promise<Result<boolean, FileError>> {
+    async exists(path, _context) {
       const canonical = resolveCamelEnvPath(path, cwd);
       const info = await getFileInfo(canonical);
       return ok(info.ok);
     },
 
-    async fileInfo(path: string, _context: Context): Promise<Result<FileInfo, FileError>> {
+    async fileInfo(path, _context) {
       return getFileInfo(resolveCamelEnvPath(path, cwd));
     },
 
-    async readTextFile(path: string, _context: Context): Promise<Result<string, FileError>> {
-      const loaded = await loadFileBytes(resolveCamelEnvPath(path, cwd));
-      if (!loaded.ok) return loaded;
-      return ok(decoder.decode(loaded.value.bytes));
+    async readTextFile(path, _context) {
+      return readFile(path, ({ bytes }) => decoder.decode(bytes));
     },
 
-    async readBinaryFile(path: string, _context: Context): Promise<Result<Uint8Array, FileError>> {
-      const loaded = await loadFileBytes(resolveCamelEnvPath(path, cwd));
-      if (!loaded.ok) return loaded;
-      return ok(loaded.value.bytes);
+    async readBinaryFile(path, _context) {
+      return readFile(path, ({ bytes }) => bytes);
     },
 
-    async openTextLineReader(path: string, _context: Context): Promise<Result<TextLineReader, FileError>> {
-      const loaded = await loadFileBytes(resolveCamelEnvPath(path, cwd));
-      if (!loaded.ok) return loaded;
-      return ok(createInMemoryTextLineReader(decoder.decode(loaded.value.bytes)));
+    async openTextLineReader(path, _context) {
+      return readFile(path, ({ bytes }) => createInMemoryTextLineReader(decoder.decode(bytes)));
     },
 
-    async readTextLines(
-      path: string,
-      options: { maxLines?: number } | undefined,
-      _context: Context,
-    ): Promise<Result<string[], FileError>> {
-      const loaded = await loadFileBytes(resolveCamelEnvPath(path, cwd));
-      if (!loaded.ok) return loaded;
-      const lines = decoder.decode(loaded.value.bytes).split(/\r?\n/);
-      const maxLines = options?.maxLines;
-      return ok(maxLines !== undefined && maxLines >= 0 ? lines.slice(0, maxLines) : lines);
+    async readTextLines(path, options, _context) {
+      return readFile(path, ({ bytes }) => {
+        const lines = decoder.decode(bytes).split(/\r?\n/);
+        const maxLines = options?.maxLines;
+        return maxLines !== undefined && maxLines >= 0 ? lines.slice(0, maxLines) : lines;
+      });
     },
 
-    async openBinaryReader(
-      path: string,
-      _options: { noFollow?: boolean } | undefined,
-      _context: Context,
-    ): Promise<Result<BinaryReader, FileError>> {
-      const canonical = resolveCamelEnvPath(path, cwd);
-      const loaded = await loadFileBytes(canonical);
-      if (!loaded.ok) return loaded;
-      return ok(createInMemoryBinaryReader(canonical, loaded.value));
+    async openBinaryReader(path, _options, _context) {
+      return readFile(path, (loaded, canonical) => createInMemoryBinaryReader(canonical, loaded));
     },
 
-    async writeFile(
-      path: string,
-      content: string | Uint8Array,
-      _context: Context,
-    ): Promise<Result<void, FileError>> {
+    async writeFile(path, content, _context) {
       return writeCamelFile(resolveCamelEnvPath(path, cwd), content);
     },
 
-    async appendFile(
-      path: string,
-      content: string | Uint8Array,
-      _context: Context,
-    ): Promise<Result<void, FileError>> {
+    async appendFile(path, content, _context) {
       const canonical = resolveCamelEnvPath(path, cwd);
       if (isVirtualSkillsPath(canonical)) {
-        return err(
-          new FileError("permission_denied", `Virtual skills path '${canonical}' is read-only`, canonical),
-        );
+        return skillsReadOnly(canonical);
       }
       const existing = await loadFileBytes(canonical);
       const prev = existing.ok ? existing.value.bytes : new Uint8Array(0);
@@ -967,9 +907,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
     async truncateFile(path: string, size: number, _context: Context): Promise<Result<void, FileError>> {
       const canonical = resolveCamelEnvPath(path, cwd);
       if (isVirtualSkillsPath(canonical)) {
-        return err(
-          new FileError("permission_denied", `Virtual skills path '${canonical}' is read-only`, canonical),
-        );
+        return skillsReadOnly(canonical);
       }
       const existing = await loadFileBytes(canonical);
       if (!existing.ok) return existing;
@@ -983,11 +921,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
       return ok(undefined);
     },
 
-    async renameFile(
-      sourcePath: string,
-      destinationPath: string,
-      _context: Context,
-    ): Promise<Result<void, FileError>> {
+    async renameFile(sourcePath, destinationPath, _context) {
       const from = resolveCamelEnvPath(sourcePath, cwd);
       const to = resolveCamelEnvPath(destinationPath, cwd);
       if (isVirtualSkillsPath(from) || isVirtualSkillsPath(to)) {
@@ -1006,136 +940,75 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
       const denial = readOnlyDenial(from, true) ?? readOnlyDenial(to);
       if (denial) return err(denial);
       try {
-        const { repoId, lineage, branch } = await getRepoInfo();
         const fromRel = toRepoRelativePath(from);
         const toRel = toRepoRelativePath(to);
-        const out = await cfs.write(lineage, {
-          ref: branch,
-          holder: opts.agentId,
-          author: `agent:${opts.agentId}`,
+        return await writeRepo({
           message: `rename ${fromRel} -> ${toRel}`,
           moves: [{ from: fromRel, to: toRel }],
         });
-        opts.onFilesChanged?.(out.changed);
-        await opts.onRepoCommit?.(repoId, out.commit);
-        return ok(undefined);
-      } catch (error) {
-        const msg = error instanceof Error ? error.message : String(error);
-        return err(new FileError("unknown", msg, from, error instanceof Error ? error : undefined));
+        } catch (error) {
+        return err(unknownFileError(error, from));
       }
     },
 
-    async listDir(path: string, _context: Context): Promise<Result<FileInfo[], FileError>> {
+    async listDir(path, _context) {
       return listDirectoryEntries(resolveCamelEnvPath(path, cwd));
     },
 
-    async openDirReader(path: string, _context: Context): Promise<Result<DirReader, FileError>> {
+    async openDirReader(path, _context) {
       const res = await listDirectoryEntries(resolveCamelEnvPath(path, cwd));
       if (!res.ok) return res;
       return ok(createInMemoryDirReader(res.value));
     },
 
-    async listFiles(
-      path: string,
-      options: ListFilesOptions | undefined,
-      _context: Context,
-    ): Promise<Result<FileListing, FileError>> {
+    async listFiles(path, options, _context) {
       const canonical = resolveCamelEnvPath(path, cwd);
       const maxEntries = options?.maxEntries ?? 50_000;
       const exclude = new Set(options?.exclude ?? []);
       const includeHidden = options?.hidden ?? true;
+      const prefix = `${canonical}/`;
 
       if (isVirtualSkillsPath(canonical)) {
         const all = await listAllVirtualSkillFiles();
-        const prefix = canonical === SKILLS_ROOT ? `${SKILLS_ROOT}/` : `${canonical}/`;
-        const entries: FileListEntry[] = [];
-        let truncated = false;
-        for (const item of all) {
-          if (!item.path.startsWith(prefix)) continue;
-          const rel = item.path.slice(prefix.length);
-          if (entries.length >= maxEntries) {
-            truncated = true;
-            break;
-          }
-          entries.push({ path: rel, kind: "file" });
-        }
-        return ok({ entries, truncated });
+        return ok(limitListing(all, maxEntries, ({ path }) => {
+          if (path.startsWith(prefix)) return { path: path.slice(prefix.length), kind: "file" };
+        }));
       }
 
       if (isTempScratchPath(canonical)) {
-        const prefix = `${canonical}/`;
-        const entries: FileListEntry[] = [];
-        let truncated = false;
-        for (const [k, v] of tmpEntries.entries()) {
-          if (!k.startsWith(prefix)) continue;
-          const rel = k.slice(prefix.length);
-          if (!rel) continue;
-          if (entries.length >= maxEntries) {
-            truncated = true;
-            break;
-          }
-          entries.push({ path: rel, kind: v.kind });
-        }
-        return ok({ entries, truncated });
+        return ok(limitListing(tmpEntries, maxEntries, ([path, entry]) => {
+          if (!path.startsWith(prefix) || path.length === prefix.length) return;
+          return { path: path.slice(prefix.length), kind: entry.kind };
+        }));
       }
 
       try {
-        const { lineage, branch } = await getRepoInfo();
         const repoPath = toRepoRelativePath(canonical);
-        const listing = await cfs.ls(lineage, {
-          at: opts.at?.trim() || branch,
-          path: repoPath,
-          recursive: true,
-        });
+        const listing = await listRepo(repoPath, true);
         const basePrefix = repoPath ? `${repoPath.replace(/\/+$/, "")}/` : "";
-        const entries: FileListEntry[] = [];
-        let truncated = false;
-        for (const item of listing.entries) {
+        return ok(limitListing(listing.entries, maxEntries, (item) => {
           const clean = item.path.replace(/^\/+/, "");
           const rel = basePrefix && clean.startsWith(basePrefix) ? clean.slice(basePrefix.length) : clean;
-          if (!rel) continue;
+          if (!rel) return;
           const segs = rel.split("/");
-          if (segs.includes(".git")) continue;
-          if (!includeHidden && segs.some((s) => s.startsWith("."))) continue;
-          if (segs.some((s) => exclude.has(s))) continue;
-          if (entries.length >= maxEntries) {
-            truncated = true;
-            break;
-          }
-          entries.push({
-            path: rel,
-            kind: item.type === "dir" ? "directory" : item.type === "symlink" ? "symlink" : "file",
-          });
-        }
-        return ok({ entries, truncated });
+          if (segs.includes(".git")) return;
+          if (!includeHidden && segs.some((s) => s.startsWith("."))) return;
+          if (segs.some((s) => exclude.has(s))) return;
+          return { path: rel, kind: repoEntryKind(item.type) };
+        }));
       } catch (error) {
-        const apiErr = extractApiError(error);
-        if (apiErr?.status === 404) {
-          return err(new FileError("not_found", apiErr.message, canonical));
-        }
-        const msg = error instanceof Error ? error.message : String(error);
-        return err(new FileError("unknown", msg, canonical, error instanceof Error ? error : undefined));
+        return err(listingError(error, canonical));
       }
     },
 
-    async watch(
-      _targets: readonly WatchTarget[],
-      _onChange: (change: FileChange) => void,
-      _context: Context,
-    ): Promise<Result<FileWatcher, FileError>> {
+    async watch(_targets, _onChange, _context) {
       return err(new FileError("not_supported", "File watching is not supported on CamelFS"));
     },
 
-    async createDir(
-      path: string,
-      _options: { recursive?: boolean } | undefined,
-      _context: Context,
-    ): Promise<Result<void, FileError>> {
+    async createDir(path, _options, _context) {
       const canonical = resolveCamelEnvPath(path, cwd);
       if (isVirtualSkillsPath(canonical)) {
-        return err(
-          new FileError("permission_denied", `Virtual skills path '${canonical}' is read-only`, canonical),
-        );
+        return skillsReadOnly(canonical);
       }
       if (isTempScratchPath(canonical)) {
         ensureTmpParentDirs(canonical);
@@ -1145,16 +1018,10 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
       return ok(undefined);
     },
 
-    async remove(
-      path: string,
-      options: { recursive?: boolean; force?: boolean } | undefined,
-      _context: Context,
-    ): Promise<Result<void, FileError>> {
+    async remove(path, options, _context) {
       const canonical = resolveCamelEnvPath(path, cwd);
       if (isVirtualSkillsPath(canonical)) {
-        return err(
-          new FileError("permission_denied", `Virtual skills path '${canonical}' is read-only`, canonical),
-        );
+        return skillsReadOnly(canonical);
       }
       if (isTempScratchPath(canonical)) {
         const existed = tmpEntries.delete(canonical);
@@ -1177,41 +1044,27 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
       const denial = readOnlyDenial(canonical, true);
       if (denial) return err(denial);
       try {
-        const { repoId, lineage, branch } = await getRepoInfo();
-        const out = await cfs.write(lineage, {
-          ref: branch,
-          holder: opts.agentId,
-          author: `agent:${opts.agentId}`,
+        return await writeRepo({
           message: `delete ${repoPath}`,
           deletes: [repoPath],
         });
-        opts.onFilesChanged?.(out.changed);
-        await opts.onRepoCommit?.(repoId, out.commit);
-        return ok(undefined);
-      } catch (error) {
+        } catch (error) {
         const apiErr = extractApiError(error);
         if (apiErr?.status === 404 && options?.force) {
           return ok(undefined);
         }
-        const msg = error instanceof Error ? error.message : String(error);
-        return err(new FileError("unknown", msg, canonical, error instanceof Error ? error : undefined));
+        return err(unknownFileError(error, canonical));
       }
     },
 
-    async createTempDir(
-      prefix: string | undefined,
-      _context: Context,
-    ): Promise<Result<string, FileError>> {
+    async createTempDir(prefix, _context) {
       const cleanPrefix = (prefix || "pi-").replace(/[^A-Za-z0-9._-]/g, "");
       const dirPath = `${TMP_ROOT}/${cleanPrefix}${randomId("d", 6)}`;
       tmpEntries.set(dirPath, { kind: "directory", bytes: new Uint8Array(0), mtimeMs: Date.now() });
       return ok(dirPath);
     },
 
-    async createTempFile(
-      options: { prefix?: string; suffix?: string } | undefined,
-      _context: Context,
-    ): Promise<Result<string, FileError>> {
+    async createTempFile(options, _context) {
       const cleanPrefix = (options?.prefix || "pi-").replace(/[^A-Za-z0-9._-]/g, "");
       const cleanSuffix = (options?.suffix || ".tmp").replace(/[^A-Za-z0-9._-]/g, "");
       const filePath = `${TMP_ROOT}/${cleanPrefix}${randomId("f", 6)}${cleanSuffix}`;
@@ -1219,11 +1072,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
       return ok(filePath);
     },
 
-    async exec(
-      command: string | readonly string[],
-      options: ShellExecOptions | undefined,
-      context: Context,
-    ): Promise<Result<ShellExecResult, ExecutionError>> {
+    async exec(command, options, context) {
       if (context.abortSignal?.aborted) {
         return err(new ExecutionError("aborted", "Command aborted before execution"));
       }
@@ -1263,23 +1112,27 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         // was booted under the same one (a cache entry from before policies counts as unrestricted and writable).
         const policy = sandboxPolicyKeys(network, access, environment?.envKey, vmSizeKey(size), egressSecrets);
         const policyKey = sandboxPolicyKey(policy);
+        const bootVm = () => callCamelFs(() => cfs.ensureVm({
+          lineage,
+          ref: branch,
+          holder: opts.agentId,
+          leaseS: 600,
+          ...(network ? { network } : {}),
+          ...vmAccess,
+        }));
+        const saveVm = (booted: CamelFsVmInfo) => {
+          assertSandboxPolicyConfirmed("the workspace VM", policy, booted);
+          opts.saveVmSession?.(branch, booted.vmId, booted.leaseExpiresAt, policyKey);
+        };
         let session = opts.getVmSession?.(branch, policyKey) ?? null;
         let bootMs = 0;
         if (!session || session.leaseExpiresAt <= (yield* Clock.currentTimeMillis) + 5_000) {
           const bootStartedAt = yield* Clock.currentTimeMillis;
-          const booted = yield* callCamelFs(() => cfs.ensureVm({
-            lineage,
-            ref: branch,
-            holder: opts.agentId,
-            leaseS: 600,
-            ...(network ? { network } : {}),
-            ...vmAccess,
-          }));
+          const booted = yield* bootVm();
           bootMs = (yield* Clock.currentTimeMillis) - bootStartedAt;
           bootServerMs = booted.serverMs;
           session = { vmId: booted.vmId, leaseExpiresAt: booted.leaseExpiresAt };
-          assertSandboxPolicyConfirmed("the workspace VM", policy, booted);
-          opts.saveVmSession?.(branch, booted.vmId, booted.leaseExpiresAt, policyKey);
+          saveVm(booted);
         }
         if (environmentWaitMs > 0 || bootMs > 0) opts.onVmWait?.({ environmentWaitMs, bootMs });
         // How long this command waited for a VM before it could run: its repository and its own boot.
@@ -1334,16 +1187,8 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           // the command, and a new boot starts from the last committed workspace, so retry once.
           if (apiErr.status === 410 && (apiErr.code === "vm_stopped" || apiErr.code === "vm_lost")) {
             opts.clearVmSession?.(branch, session.vmId);
-            const booted = yield* callCamelFs(() => cfs.ensureVm({
-              lineage,
-              ref: branch,
-              holder: opts.agentId,
-              leaseS: 600,
-              ...(network ? { network } : {}),
-              ...vmAccess,
-            }));
-            assertSandboxPolicyConfirmed("the workspace VM", policy, booted);
-            opts.saveVmSession?.(branch, booted.vmId, booted.leaseExpiresAt, policyKey);
+            const booted = yield* bootVm();
+            saveVm(booted);
             execRes = yield* executeVm(cfs, booted.vmId, lineage, execRequest);
           } else {
             return err(

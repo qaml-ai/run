@@ -68,14 +68,10 @@ export interface ActiveRunTracker {
   watchPromise: Promise<void> | null;
 }
 
-interface PiRunProgress {
+interface PiRunProgress extends Pick<ActiveRunTracker,
+  "lastMessageEntryId" | "generationTaskId" | "generationAttempt" | "generationTextStart" | "attemptTextStart" | "partialTextLen"
+> {
   lastEntryId: number;
-  lastMessageEntryId: number | null;
-  generationTaskId: number | null;
-  generationAttempt: number;
-  generationTextStart: number;
-  attemptTextStart: number;
-  partialTextLen: number;
   openToolCalls: string[];
   delegatedCostUsd?: number;
   delegatedRunCosts?: Record<string, number>;
@@ -134,6 +130,47 @@ interface RunTrackerDependencies {
 
 const decodeProgress = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 
+type NewTracker = Pick<ActiveRunTracker,
+  "runId" | "billingModel" | "billingKeyScope" | "startedAt" | "agentSegStartedAt" | "actor" | "outputSchema" |
+  "outputSchemaRetries" | "spendLimitUsd" | "usage" | "baselineEntryId" | "slotAcquired" | "slotExpiresAt"
+>;
+
+function createTracker(options: NewTracker & Partial<ActiveRunTracker>): ActiveRunTracker {
+  return {
+    delegatedCostUsd: 0,
+    delegatedRunCosts: {},
+    reservedDelegatedCosts: {},
+    filesChanged: new Set(),
+    toolCalls: [],
+    openToolCalls: new Set(),
+    seenToolEnds: new Set(),
+    submissionId: null,
+    submissionFinished: false,
+    answerEntryId: null,
+    nextRunEntryId: null,
+    lastEntryId: options.baselineEntryId,
+    lastMessageEntryId: null,
+    generationTaskId: null,
+    generationAttempt: -1,
+    generationTextStart: 0,
+    attemptTextStart: 0,
+    partialTextLen: 0,
+    lastRepoCommit: null,
+    accumulatedText: "",
+    settling: false,
+    settled: false,
+    pausedForInput: false,
+    spendLimitError: null,
+    aborted: false,
+    recovered: false,
+    watchStarting: false,
+    watchHandle: null,
+    watchProcessing: null,
+    watchPromise: null,
+    ...options,
+  };
+}
+
 function runTrackerService(deps: RunTrackerDependencies, now: () => number) {
   const { host } = deps;
 
@@ -162,11 +199,11 @@ function runTrackerService(deps: RunTrackerDependencies, now: () => number) {
         }
       }
     }
-    return {
+    const requestedModel = row.billing_model ?? host.getConfig().model;
+    return createTracker({
       runId: row.id,
       billingKeyScope: row.billing_key_scope,
-      billingModel: concreteModelId(row.billing_model ?? host.getConfig().model, host.env),
-      needsLegacyDefault: requestsDefaultModel(row.billing_model ?? host.getConfig().model),
+      billingModel: concreteModelId(requestedModel, host.env),
       startedAt: existingRec.startedAt,
       agentSegStartedAt: isRunning ? row.agent_seg_started_at : null,
       actor: row.actor ?? undefined,
@@ -174,6 +211,10 @@ function runTrackerService(deps: RunTrackerDependencies, now: () => number) {
       outputSchemaRetries: row.output_schema_retries ?? null,
       spendLimitUsd: row.spend_limit_usd ?? null,
       usage: { ...existingRec.usage },
+      baselineEntryId: row.baseline_entry_id,
+      slotAcquired: isRunning,
+      slotExpiresAt: 0,
+      needsLegacyDefault: requestsDefaultModel(requestedModel),
       delegatedCostUsd: progress?.delegatedCostUsd ?? 0,
       delegatedRunCosts,
       reservedDelegatedCosts,
@@ -181,11 +222,6 @@ function runTrackerService(deps: RunTrackerDependencies, now: () => number) {
       toolCalls,
       openToolCalls: new Set(progress?.openToolCalls),
       seenToolEnds: new Set(toolCalls.map((t) => t.id)),
-      baselineEntryId: row.baseline_entry_id,
-      submissionId: null,
-      submissionFinished: false,
-      answerEntryId: null,
-      nextRunEntryId: null,
       lastEntryId: progress?.lastEntryId ?? row.baseline_entry_id,
       lastMessageEntryId: progress?.lastMessageEntryId ?? null,
       generationTaskId: progress?.generationTaskId ?? null,
@@ -193,21 +229,10 @@ function runTrackerService(deps: RunTrackerDependencies, now: () => number) {
       generationTextStart: progress?.generationTextStart ?? 0,
       attemptTextStart: progress?.attemptTextStart ?? 0,
       partialTextLen: progress?.partialTextLen ?? 0,
-      lastRepoCommit: null,
       accumulatedText: progress ? existingRec.text : "",
-      slotAcquired: isRunning,
-      slotExpiresAt: 0,
-      settling: false,
-      settled: false,
       pausedForInput: !isRunning,
-      spendLimitError: null,
-      aborted: false,
       recovered: true,
-      watchStarting: false,
-      watchHandle: null,
-      watchProcessing: null,
-      watchPromise: null,
-    };
+    });
   }
 
   function reservedDelegatedCostUsd(tracker: ActiveRunTracker): number {
@@ -589,28 +614,28 @@ function runTrackerService(deps: RunTrackerDependencies, now: () => number) {
       void watch.closed.then(() => {
         if (tracker.watchHandle === watch) tracker.watchHandle = null;
       });
-      const processView = async (view: typeof watch.value) => {
+      const processView = Effect.fn("PiRunTracker.processWatchView")(function*(view: typeof watch.value) {
         const canProcess = () => tracker.watchHandle === watch &&
           !tracker.settled && !tracker.pausedForInput && !tracker.aborted;
         if (!canProcess()) return;
         const live = view.docs["pi.live"] as LiveState | undefined;
         if (tracker.submissionId === null || !live?.run?.inputs.includes(tracker.submissionId)) {
-          await Effect.runPromise(refreshRunSubmission(tracker));
+          yield* refreshRunSubmission(tracker);
           if (!canProcess()) return;
           observeFollowingRun(tracker, live);
         }
         // A slow subscriber can fall behind the watch's bounded window.
-        if (view.before !== undefined) await deps.syncRunEntriesFromPi(tracker, view.before);
+        if (view.before !== undefined) yield* Effect.promise(() => deps.syncRunEntriesFromPi(tracker, view.before));
         if (!canProcess()) return;
         for (const entry of view.entries) {
           if (!isBeforeFollowingRun(tracker, entry)) break;
           processCommittedEntry(tracker, entry);
         }
         processLiveProgress(tracker, live);
-      };
+      });
 
       const consume = async (view: typeof watch.value) => {
-        const processing = processView(view);
+        const processing = Effect.runPromise(processView(view));
         tracker.watchProcessing = processing;
         try {
           await processing;
@@ -656,7 +681,7 @@ function runTrackerService(deps: RunTrackerDependencies, now: () => number) {
   return {
     accrueAgentTime,
     countRunModelResponses,
-    isBeforeFollowingRun,
+    createTracker,
     latestRootEntryId,
     observeFollowingRun,
     persistTrackerProgress,

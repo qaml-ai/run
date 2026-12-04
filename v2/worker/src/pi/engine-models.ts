@@ -23,7 +23,6 @@ import {
   prefetchedCredentialsFor,
   resolveTenantByokProviderEffect,
   type BlockedImagesStore,
-  type buildPiModels,
 } from "./models.ts";
 
 interface PiModelDependencies {
@@ -39,7 +38,7 @@ function modelService(deps: PiModelDependencies, starterCredit: typeof StarterCr
   const { host } = deps;
   let modelsNeedRefresh = false;
   let currentModelId: string; // Installed together with currentModels, before the harness opens.
-  let currentModels: Awaited<ReturnType<typeof buildPiModels>> | null = null;
+  let currentModels: Effect.Success<ReturnType<typeof buildPiModelsEffect>> | null = null;
   let blockedImagesCache: Set<string> | null = null;
 
   function getBlockedImagesStore(): BlockedImagesStore {
@@ -244,17 +243,16 @@ function modelService(deps: PiModelDependencies, starterCredit: typeof StarterCr
     modelsNeedRefresh = false;
   });
 
-  function settings() {
+  function compactionSettings() {
     const cur = host.readConfigOrNull();
     const override = cur?.compactThresholdTokens;
     if (typeof override === "number" && Number.isFinite(override) && override > 0) {
-      const modelStr = currentModelId;
-      const ref = parsePiModelRef(modelStr, host.env);
+      const ref = parsePiModelRef(currentModelId, host.env);
       const realContextWindow =
         currentModels?.getModel(ref.provider, ref.modelId)?.contextWindow ??
-        getModelContextWindow(modelStr);
+        getModelContextWindow(currentModelId);
       if (!realContextWindow) {
-        throw new ApiError(400, "model_context_unknown", `Model '${modelStr}' has no declared context window`);
+        throw new ApiError(400, "model_context_unknown", `Model '${currentModelId}' has no declared context window`);
       }
       const minThreshold = 8_000;
       const maxThreshold = Math.max(minThreshold, Math.floor(realContextWindow * 0.8));
@@ -263,37 +261,30 @@ function modelService(deps: PiModelDependencies, starterCredit: typeof StarterCr
         Math.max(minThreshold, Math.floor(override)),
       );
       return {
-        compaction: {
-          enabled: true,
-          reserveTokens: Math.max(
-            PI_COMPACT_RESERVE_TOKENS,
-            realContextWindow - effectiveThreshold,
-          ),
-          keepRecentTokens: Math.min(12_000, Math.floor(effectiveThreshold / 2)),
-          backgroundTokens: Math.min(8_000, Math.floor(effectiveThreshold * 0.2)),
-        },
-        progress: { partialIntervalMs: 250, outputIntervalMs: 250, persistWithinMs: 30_000 },
-        afterFailedRun: "keep" as const,
-        restartLimit: 25,
+        enabled: true,
+        reserveTokens: Math.max(PI_COMPACT_RESERVE_TOKENS, realContextWindow - effectiveThreshold),
+        keepRecentTokens: Math.min(12_000, Math.floor(effectiveThreshold / 2)),
+        backgroundTokens: Math.min(8_000, Math.floor(effectiveThreshold * 0.2)),
       };
     }
     // Compact at 85% of the window, not at window - 16k: a thread with no real usage yet (an imported
     // history, a long tool round) is only estimated, and dense text tokenizes past pi's estimate.
-    const modelStr = currentModelId;
     let contextWindow: number | undefined;
     try {
-      const ref = parsePiModelRef(modelStr, host.env);
+      const ref = parsePiModelRef(currentModelId, host.env);
       contextWindow = currentModels?.getModel(ref.provider, ref.modelId)?.contextWindow;
     } catch {
       contextWindow = undefined;
     }
     return {
-      compaction: {
-        enabled: true,
-        ...(contextWindow && contextWindow > 0
-          ? { reserveTokens: compactReserveTokens(contextWindow) }
-          : {}),
-      },
+      enabled: true,
+      ...(contextWindow && contextWindow > 0 ? { reserveTokens: compactReserveTokens(contextWindow) } : {}),
+    };
+  }
+
+  function settings() {
+    return {
+      compaction: compactionSettings(),
       progress: { partialIntervalMs: 250, outputIntervalMs: 250, persistWithinMs: 30_000 },
       afterFailedRun: "keep" as const,
       restartLimit: 25,

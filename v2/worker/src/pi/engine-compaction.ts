@@ -6,7 +6,7 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { ConflictError, ProviderError } from "../effect/errors.ts";
+import { ConflictError, ProviderError, type DomainError } from "../effect/errors.ts";
 import { DEFAULT_COMPACT_ON_IDLE_KEEP_RECENT_TOKENS, type AgentConfig } from "../types.ts";
 import type { PiAgentHost } from "./agent-engine.ts";
 import type { PiHarnessHost } from "./harness-host.ts";
@@ -34,14 +34,14 @@ interface CompactionDependencies {
   hasRoot(): boolean;
   isRunActive(): boolean;
   harness(): PiHarnessHost;
-  ensureStarted(): Promise<void>;
-  ensureRoot(cfg: AgentConfig): Promise<{ created: boolean }>;
+  ensureStarted(): Effect.Effect<void, DomainError>;
+  ensureRoot(cfg: AgentConfig): Effect.Effect<{ created: boolean }, DomainError>;
   getRootConversation(): Promise<Conversation | undefined>;
-  getLatestMessageMeta(): Promise<{ seq: number; createdAt: number } | null>;
-  resolveConfig(cfg: AgentConfig): Promise<AgentConfig>;
-  refreshModels(cfg: AgentConfig): Promise<void>;
+  getLatestMessageMeta(): Effect.Effect<{ seq: number; createdAt: number } | null, DomainError>;
+  resolveConfig(cfg: AgentConfig): Effect.Effect<AgentConfig, DomainError>;
+  refreshModels(cfg: AgentConfig): Effect.Effect<void, DomainError>;
   syncConversationConfig(conv: Conversation, cfg: AgentConfig): Promise<void>;
-  assertPlatformLlmCredits(cfg: AgentConfig): Promise<unknown>;
+  assertPlatformLlmCredits(cfg: AgentConfig): Effect.Effect<unknown, DomainError>;
 }
 
 interface CompactionTaskResult {
@@ -70,18 +70,30 @@ const findCompactionEntry = Effect.fn("PiCompaction.findEntry")(function*(
   }
 });
 
+type CompactionFailure = { reason: string; message: string };
+
+function contentEntry(entry: EntryRecord): boolean {
+  return isUserContentEntry(entry) || AssistantEntry.is(entry) || ToolResultEntry.is(entry);
+}
+
+function compactionCut(entries: EntryRecord[], keepLast: number): number {
+  let cut = Math.max(0, entries.length - keepLast);
+  while (cut > 0 && ToolResultEntry.is(entries[cut]!)) cut--;
+  return cut;
+}
+
 function compactionService(deps: CompactionDependencies) {
   const { host } = deps;
   /** Compaction tasks whose bounded summary failed and declined (`onCompactionFailed`), read by idle and manual compaction. */
-  const failedCompactions = new Map<number, { reason: string; message: string }>();
+  const failedCompactions = new Map<number, CompactionFailure>();
 
-  const getIdleCompactionState = Effect.fn("PiCompaction.idleState")(function*(): Effect.fn.Return<IdleCompactionState | null> {
+  const getIdleCompactionState = Effect.fn("PiCompaction.idleState")(function*(): Effect.fn.Return<IdleCompactionState | null, DomainError> {
     if (!deps.hasRoot()) return null;
-    yield* Effect.promise(deps.ensureStarted);
+    yield* deps.ensureStarted();
     const conv = yield* Effect.promise(deps.getRootConversation);
     if (!conv) return null;
 
-    const latest = yield* Effect.promise(deps.getLatestMessageMeta);
+    const latest = yield* deps.getLatestMessageMeta();
     if (!latest) return null;
 
     // Exact pi-durable estimateContext() logic: measured assistant usage after view.head +
@@ -114,14 +126,14 @@ function compactionService(deps: CompactionDependencies) {
     };
   });
 
-  const runIdleCompaction = Effect.fn("PiCompaction.runIdle")(function*(cfg: AgentConfig, latestAt: number): Effect.fn.Return<boolean> {
+  const runIdleCompaction = Effect.fn("PiCompaction.runIdle")(function*(cfg: AgentConfig, latestAt: number): Effect.fn.Return<boolean, DomainError> {
     const idleCfg = cfg.compactOnIdle;
     if (!idleCfg?.enabled) return false;
-    cfg = yield* Effect.promise(() => deps.resolveConfig(cfg));
+    cfg = yield* deps.resolveConfig(cfg);
 
-    yield* Effect.promise(deps.ensureStarted);
-    yield* Effect.promise(() => deps.refreshModels(cfg));
-    yield* Effect.promise(() => deps.ensureRoot(cfg));
+    yield* deps.ensureStarted();
+    yield* deps.refreshModels(cfg);
+    yield* deps.ensureRoot(cfg);
     // Idle compaction only summarizes existing conversation history via the LLM and never invokes MCP tools
     // (matching `compactHistory()`), so MCP discovery stays lazy on run/input/tool calls and unreachable or
     // revoked MCP servers cannot break idle compaction.
@@ -152,7 +164,7 @@ function compactionService(deps: CompactionDependencies) {
       if (entryTokens > 0 && firstNonSystemEntryTokens === null) {
         firstNonSystemEntryTokens = entryTokens;
       }
-      if (isUserContentEntry(entry) || AssistantEntry.is(entry) || ToolResultEntry.is(entry)) {
+      if (contentEntry(entry)) {
         contentEntries.push(entry);
       }
     }
@@ -166,43 +178,50 @@ function compactionService(deps: CompactionDependencies) {
         : 0;
     if (tailTokensAfterOldest <= 0) return false;
 
-    yield* Effect.promise(() => deps.assertPlatformLlmCredits(cfg));
+    yield* deps.assertPlatformLlmCredits(cfg);
 
     const effectiveKeepRecentTokens = Math.min(keepRecentTokens, tailTokensAfterOldest);
     const pi = yield* Effect.promise(() => deps.harness().pi());
     const prevHeadId = view.head ? Number(view.head.id) : 0;
 
-    yield* Effect.promise(() => conv.configure(
-      { compaction: { enabled: true, keepRecentTokens: effectiveKeepRecentTokens } },
-      BG,
-    ));
-    return yield* Effect.gen(function*() {
-      const taskId = yield* Effect.promise(() => conv.compact(undefined, BG));
-      const settled = yield* Effect.promise(() => pi.waitForTask(taskId, BG));
-      // A failed summary is an error for the maintenance backoff (retried, then skipped), not a no-op (#1440).
-      const failure = compactionFailure(Number(taskId), settled.state);
+    return yield* compactWithBudget(pi, conv, effectiveKeepRecentTokens, (entry, failure) => Effect.gen(function*() {
+      // A failed summary feeds the maintenance backoff (#1440).
       if (failure) throw new Error(`Idle compaction failed (${failure.reason}): ${failure.message}`);
-      if (settled.state.status === "terminal" && settled.state.outcome.status === "completed") {
-        const compEntry = yield* findCompactionEntry(pi, conv, settled.state.outcome.result as CompactionTaskResult | undefined);
-        if (compEntry && Number(compEntry.id) > prevHeadId) {
-          const headId = Number(compEntry.head ?? compEntry.id);
-          const compactedCount = contentEntries.filter((e) => Number(e.id) < headId).length;
-          if (compactedCount > 0) {
-            host.recordAndBroadcastEvent(null, "context_compacted", {
-              upToSeq: headId,
-              compactedCount,
-              reason: "idle",
-              idleSeconds: Math.max(0, Math.round(((yield* Clock.currentTimeMillis) - latestAt) / 1000)),
-            });
-            return true;
-          }
-        }
-      }
-      return false;
-    }).pipe(Effect.ensuring(
-      Effect.promise(() => conv.configure({ compaction: null }, BG).catch(() => {})),
-    ));
+      if (!(entry && Number(entry.id) > prevHeadId)) return false;
+      const upToSeq = Number(entry.head ?? entry.id);
+      const compactedCount = contentEntries.filter((e) => Number(e.id) < upToSeq).length;
+      if (compactedCount === 0) return false;
+      host.recordAndBroadcastEvent(null, "context_compacted", {
+        upToSeq,
+        compactedCount,
+        reason: "idle",
+        idleSeconds: Math.max(0, Math.round(((yield* Clock.currentTimeMillis) - latestAt) / 1000)),
+      });
+      return true;
+    }));
   });
+
+  function compactWithBudget<A, E>(
+    pi: Harness,
+    conv: Conversation,
+    keepRecentTokens: number,
+    finish: (entry: EntryRecord | undefined, failure?: CompactionFailure) => Effect.Effect<A, E>,
+  ) {
+    return Effect.gen(function*() {
+      yield* Effect.promise(() => conv.configure({ compaction: { enabled: true, keepRecentTokens } }, BG));
+      return yield* Effect.gen(function*() {
+        const taskId = yield* Effect.promise(() => conv.compact(undefined, BG));
+        const { state } = yield* Effect.promise(() => pi.waitForTask(taskId, BG));
+        const failure = compactionFailure(Number(taskId), state);
+        const entry = !failure && state.status === "terminal" && state.outcome.status === "completed"
+          ? yield* findCompactionEntry(pi, conv, state.outcome.result as CompactionTaskResult | undefined)
+          : undefined;
+        return yield* finish(entry, failure);
+      }).pipe(Effect.ensuring(
+        Effect.promise(() => conv.configure({ compaction: null }, BG).catch(() => {})),
+      ));
+    });
+  }
 
   /**
    * Why compaction task `taskId` produced no summary: pi's own failure (a failed, faulted, aborted or orphaned task), or
@@ -211,7 +230,7 @@ function compactionService(deps: CompactionDependencies) {
   function compactionFailure(
     taskId: number,
     state: { status: string; outcome?: { status: string; error?: { message?: string; detail?: unknown }; reason?: string } },
-  ): { reason: string; message: string } | undefined {
+  ): CompactionFailure | undefined {
     const declined = failedCompactions.get(taskId);
     failedCompactions.delete(taskId);
     if (declined) return declined;
@@ -221,10 +240,10 @@ function compactionService(deps: CompactionDependencies) {
     return { reason, message: state.outcome.error?.message ?? state.outcome.reason ?? state.outcome.status };
   }
 
-  const compactHistory = Effect.fn("PiCompaction.compactHistory")(function*(body?: CompactionInput): Effect.fn.Return<CompactionResult, ConflictError | ProviderError> {
-    const cfg = yield* Effect.promise(() => deps.resolveConfig(host.getConfig()));
-    yield* Effect.promise(() => deps.refreshModels(cfg));
-    yield* Effect.promise(() => deps.ensureRoot(cfg));
+  const compactHistory = Effect.fn("PiCompaction.compactHistory")(function*(body?: CompactionInput): Effect.fn.Return<CompactionResult, DomainError> {
+    const cfg = yield* deps.resolveConfig(host.getConfig());
+    yield* deps.refreshModels(cfg);
+    yield* deps.ensureRoot(cfg);
 
     const pi = yield* Effect.promise(() => deps.harness().pi());
     const conv = yield* Effect.promise(deps.getRootConversation);
@@ -233,17 +252,12 @@ function compactionService(deps: CompactionDependencies) {
     }
 
     const activeEntries = yield* Effect.promise(() => deps.harness().messages());
-    const contentEntries = activeEntries.filter(
-      (e) => isUserContentEntry(e) || AssistantEntry.is(e) || ToolResultEntry.is(e),
-    );
+    const contentEntries = activeEntries.filter(contentEntry);
     const keepLast = Math.max(0, Math.trunc(body?.keepLast ?? 0));
 
     if (body?.summary?.trim()) {
       const summary = body.summary.trim();
-      let safeCutIdx = Math.max(0, contentEntries.length - keepLast);
-      while (safeCutIdx > 0 && ToolResultEntry.is(contentEntries[safeCutIdx]!)) {
-        safeCutIdx--;
-      }
+      const safeCutIdx = compactionCut(contentEntries, keepLast);
       const firstKept = contentEntries[safeCutIdx];
       const compactedCount = safeCutIdx;
       const upToSeq =
@@ -291,28 +305,14 @@ function compactionService(deps: CompactionDependencies) {
     }
 
     yield* Effect.promise(() => deps.syncConversationConfig(conv, cfg));
-    yield* Effect.promise(() => deps.assertPlatformLlmCredits(cfg));
+    yield* deps.assertPlatformLlmCredits(cfg);
 
-    // Run native pi-durable CompactionTask, computing keepRecentTokens from `keepLast`
-    let keepRecentTokens = 0;
-    if (keepLast > 0) {
-      let cutIdx = Math.max(0, contentEntries.length - keepLast);
-      while (cutIdx > 0 && ToolResultEntry.is(contentEntries[cutIdx]!)) {
-        cutIdx--;
-      }
-      keepRecentTokens = contentEntries
-        .slice(cutIdx)
-        .reduce(
-          (sum, e) => sum + (e.model ?? []).reduce((s, m) => s + estimateMessageTokens(m), 0),
-          0,
-        );
-    }
-    yield* Effect.promise(() => conv.configure({ compaction: { enabled: true, keepRecentTokens } }, BG));
-
-    return yield* Effect.gen(function*() {
-      const taskId = yield* Effect.promise(() => conv.compact(undefined, BG));
-      const settled = yield* Effect.promise(() => pi.waitForTask(taskId, BG));
-      const failure = compactionFailure(Number(taskId), settled.state);
+    const recent = keepLast > 0 ? contentEntries.slice(compactionCut(contentEntries, keepLast)) : [];
+    const keepRecentTokens = recent.reduce(
+      (sum, e) => sum + (e.model ?? []).reduce((s, m) => s + estimateMessageTokens(m), 0),
+      0,
+    );
+    return yield* compactWithBudget(pi, conv, keepRecentTokens, (entry, failure) => Effect.gen(function*() {
       if (failure) {
         // The reason only: a provider's error text stays in the logs.
         console.warn("Manual compaction failed", { agentId: cfg.id, reason: failure.reason, error: failure.message });
@@ -321,39 +321,26 @@ function compactionService(deps: CompactionDependencies) {
           message: `Compaction failed: the model did not produce a summary (${failure.reason}); nothing was compacted`,
         });
       }
-      if (settled.state.status === "terminal" && settled.state.outcome.status === "completed") {
-        const compEntry = yield* findCompactionEntry(pi, conv, settled.state.outcome.result as CompactionTaskResult | undefined);
-        if (compEntry) {
-          const msg = compEntry.model?.[0];
-          const rawText =
-            msg && msg.role === "user"
-              ? typeof msg.content === "string"
-                ? msg.content
-                : msg.content
-                    .filter((c): c is TextContent => c.type === "text")
-                    .map((c) => c.text)
-                    .join("\n")
-              : "";
-          const summary = unwrapCompactionSummary(rawText);
-          const headId = Number(compEntry.head ?? compEntry.id);
-          const compactedCount = contentEntries.filter((e) => Number(e.id) < headId).length;
-          const upToSeq = headId;
-          host.recordAndBroadcastEvent(null, "context_compacted", {
-            upToSeq,
-            compactedCount,
-          });
-          return { summary, upToSeq, compactedCount };
-        }
+      if (!entry) return { summary: "", upToSeq: 0, compactedCount: 0 };
+      const msg = entry.model?.[0];
+      let text = "";
+      if (msg?.role === "user") {
+        text = typeof msg.content === "string" ? msg.content : msg.content
+          .filter((c): c is TextContent => c.type === "text")
+          .map((c) => c.text)
+          .join("\n");
       }
-      return { summary: "", upToSeq: 0, compactedCount: 0 };
-    }).pipe(Effect.ensuring(
-      Effect.promise(() => conv.configure({ compaction: null }, BG).catch(() => {})),
-    ));
+      const summary = unwrapCompactionSummary(text);
+      const upToSeq = Number(entry.head ?? entry.id);
+      const compactedCount = contentEntries.filter((e) => Number(e.id) < upToSeq).length;
+      host.recordAndBroadcastEvent(null, "context_compacted", { upToSeq, compactedCount });
+      return { summary, upToSeq, compactedCount };
+    }));
   });
 
-  const resetContext = Effect.fn("PiCompaction.resetContext")(function*(body?: CompactionInput): Effect.fn.Return<{ ok: true; upToSeq: number; summary: string }> {
+  const resetContext = Effect.fn("PiCompaction.resetContext")(function*(body?: CompactionInput): Effect.fn.Return<{ ok: true; upToSeq: number; summary: string }, DomainError> {
     const cfg = host.getConfig();
-    yield* Effect.promise(() => deps.ensureRoot(cfg));
+    yield* deps.ensureRoot(cfg);
 
     const summary = body?.summary?.trim() ?? "";
     const conv = yield* Effect.promise(deps.getRootConversation);

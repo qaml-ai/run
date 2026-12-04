@@ -24,6 +24,7 @@
  */
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import { isObject, isObjectOrArray, isString } from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import { FetchHttpClient, HttpBody, HttpClientRequest } from "effect/http";
 import { domainFailure } from "../api/support.ts";
@@ -41,6 +42,7 @@ export const SEARCH_PROVIDERS = ["cloudflare-ceramic", "cloudflare-exa", "cloudf
 const SearchProviderId = Schema.Literals(SEARCH_PROVIDERS);
 export type SearchProviderId = typeof SearchProviderId.Type;
 const isSearchProvider = Schema.is(SearchProviderId);
+const isDirectProvider = Schema.is(Schema.Literals(DIRECT_SEARCH_PROVIDERS));
 const decodeProviderJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 
 export const DEFAULT_SEARCH_PROVIDER: SearchProviderId = "cloudflare-ceramic";
@@ -164,45 +166,45 @@ export function isSearchProviderId(v: unknown): v is SearchProviderId {
 }
 
 export function isDirectSearchProvider(v: SearchProviderId): v is DirectSearchProviderId {
-  return (DIRECT_SEARCH_PROVIDERS as readonly string[]).includes(v);
+  return isDirectProvider(v);
 }
 
 /** Validates an agent's or definition's `search` (400 `invalid_request`); `null` clears it. */
 export function normalizeSearchConfig(raw: unknown): SearchConfig | null {
   if (raw === null) return null;
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+  if (!isObject(raw)) {
     throw new ApiError(400, "invalid_request", '`search` must be an object like { provider: "cloudflare-ceramic", fallback: ["brave"] } or null');
   }
-  const o = raw as Record<string, unknown>;
-  for (const k of Object.keys(o)) {
+  for (const k of Object.keys(raw)) {
     if (k !== "provider" && k !== "fallback") throw new ApiError(400, "invalid_request", `\`search.${k}\` is not a setting (provider, fallback)`);
   }
   const list = SEARCH_PROVIDERS.join(", ");
-  if (o.provider !== undefined && !isSearchProviderId(o.provider)) {
+  const { provider, fallback: rawFallback } = raw;
+  if (provider !== undefined && !isSearchProviderId(provider)) {
     throw new ApiError(400, "invalid_request", `\`search.provider\` must be one of ${list}`);
   }
   let fallback: SearchProviderId[] | undefined;
-  if (o.fallback !== undefined) {
-    if (!Array.isArray(o.fallback) || o.fallback.length > SEARCH_LIMITS.maxFallback || !o.fallback.every(isSearchProviderId)) {
+  if (rawFallback !== undefined) {
+    if (!Array.isArray(rawFallback) || rawFallback.length > SEARCH_LIMITS.maxFallback || !rawFallback.every(isSearchProviderId)) {
       throw new ApiError(400, "invalid_request", `\`search.fallback\` must be a list of at most ${SEARCH_LIMITS.maxFallback} of ${list}`);
     }
-    if (new Set(o.fallback).size !== o.fallback.length || (o.provider !== undefined && o.fallback.includes(o.provider))) {
+    if (new Set(rawFallback).size !== rawFallback.length || (provider !== undefined && rawFallback.includes(provider))) {
       throw new ApiError(400, "invalid_request", "`search.fallback` must not repeat a provider or name `search.provider`");
     }
-    fallback = o.fallback as SearchProviderId[];
+    fallback = rawFallback;
   }
-  return { ...(o.provider !== undefined ? { provider: o.provider as SearchProviderId } : {}), ...(fallback?.length ? { fallback } : {}) };
+  return { ...(provider !== undefined ? { provider } : {}), ...(fallback?.length ? { fallback } : {}) };
 }
 
 /** The provider a search uses: the agent's, else `WEB_SEARCH_DEFAULT_PROVIDER`, else `cloudflare-ceramic`. */
 export function resolveSearchPlan(env: SearchEnv, config?: SearchConfig | null): SearchPlan {
   let provider = config?.provider;
   if (!provider) {
-    const configured = env.WEB_SEARCH_DEFAULT_PROVIDER?.trim();
-    if (configured && !isSearchProviderId(configured)) {
+    const configured = env.WEB_SEARCH_DEFAULT_PROVIDER?.trim() || DEFAULT_SEARCH_PROVIDER;
+    if (!isSearchProviderId(configured)) {
       throw new WebSearchError("search_not_configured", `WEB_SEARCH_DEFAULT_PROVIDER is '${configured}', which is not a search provider (${SEARCH_PROVIDERS.join(", ")})`);
     }
-    provider = (configured as SearchProviderId | undefined) || DEFAULT_SEARCH_PROVIDER;
+    provider = configured;
   }
   const fallback = (config?.fallback ?? []).filter((p) => p !== provider);
   return { provider, ...(fallback.length ? { fallback } : {}) };
@@ -212,7 +214,7 @@ export function resolveSearchPlan(env: SearchEnv, config?: SearchConfig | null):
 export function platformSearchCredentials(env: SearchEnv): SearchCredentialResolver {
   return async (id) => {
     const raw = env[SEARCH_KEY_ENV[id]];
-    const apiKey = typeof raw === "string" ? raw.trim() : "";
+    const apiKey = isString(raw) ? raw.trim() : "";
     if (!apiKey) {
       throw new WebSearchError("search_provider_not_configured", `${id} has no key on this deployment (${SEARCH_KEY_ENV[id]} is not set)`, id);
     }
@@ -255,7 +257,7 @@ const ENTITIES: Record<string, string> = { amp: "&", lt: "<", gt: ">", quot: '"'
 
 /** Plain text: tags and markdown links dropped, entities decoded, whitespace collapsed, cut to `max`. */
 function plain(value: unknown, max: number): string {
-  if (typeof value !== "string") return "";
+  if (!isString(value)) return "";
   return value
     .replace(/!?\[([^\]]*)\]\([^)\s]*(?:\s+"[^"]*")?\)/g, "$1")
     .replace(/<[^>]*>/g, "")
@@ -267,7 +269,7 @@ function plain(value: unknown, max: number): string {
 
 /** A date as YYYY-MM-DD, if it parses. */
 function day(value: unknown): string | undefined {
-  if (typeof value !== "string" || !value) return undefined;
+  if (!isString(value) || !value) return undefined;
   const t = Date.parse(value);
   return Number.isNaN(t) ? undefined : new Date(t).toISOString().slice(0, 10);
 }
@@ -362,7 +364,7 @@ function request(endpoint: string, id: DirectSearchProviderId, query: string, co
 }
 
 function strings(v: unknown): string[] {
-  return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
+  return Array.isArray(v) ? v.filter(isString) : [];
 }
 
 /** A provider's answer as hits, best first. Only http(s) links are kept. Cloudflare's `description` is the snippet. */
@@ -373,24 +375,26 @@ export function parseResults(id: SearchProviderId, body: unknown): SearchHit[] {
   if (!Array.isArray(rows)) return [];
   const out: SearchHit[] = [];
   for (const raw of rows) {
-    if (!raw || typeof raw !== "object") continue;
+    if (!isObjectOrArray(raw)) continue;
     const r = raw as Record<string, unknown>;
-    const url = typeof r.url === "string" ? r.url : "";
+    const url = isString(r.url) ? r.url : "";
     if (!/^https?:\/\//i.test(url)) continue;
     const hit: SearchHit = { title: plain(r.title, SEARCH_LIMITS.title), url };
+    let published: string | undefined;
     if (cloudflare || id === "brave") {
       const snippet = plain(r.description, SEARCH_LIMITS.snippet);
       if (snippet) hit.snippet = snippet;
-      const published = cloudflare ? day(r.lastModifiedDate) : (day(r.page_age) ?? (typeof r.age === "string" ? r.age.slice(0, 40) : undefined));
-      if (published) hit.published = published;
+      published = cloudflare
+        ? day(r.lastModifiedDate)
+        : day(r.page_age) ?? (isString(r.age) ? r.age.slice(0, 40) : undefined);
     } else {
       const parts = id === "exa" ? strings(r.highlights) : strings(r.excerpts);
-      const text = parts.length > 0 ? parts.join(" … ") : typeof r.text === "string" ? r.text : "";
+      const text = parts.length > 0 ? parts.join(" … ") : isString(r.text) ? r.text : "";
       const highlight = plain(text, SEARCH_LIMITS.content);
       if (highlight) hit.highlight = highlight;
-      const published = day(id === "exa" ? r.publishedDate : r.publish_date);
-      if (published) hit.published = published;
+      published = day(id === "exa" ? r.publishedDate : r.publish_date);
     }
+    if (published) hit.published = published;
     out.push(hit);
   }
   return out;
@@ -425,15 +429,13 @@ export function scrubProviderMessage(text: string, query: string, secrets: strin
 /** What a failed provider said: a Cloudflare-style `errors[].message`, an `error`/`message` field, or nothing. */
 function errorText(body: string): string {
   const decoded = decodeProviderJson(body);
-  if (Option.isNone(decoded) || !decoded.value || typeof decoded.value !== "object") return "";
+  if (Option.isNone(decoded) || !isObjectOrArray(decoded.value)) return "";
   const parsed = decoded.value as { errors?: Array<{ message?: unknown }>; error?: unknown; message?: unknown };
-  const first = Array.isArray(parsed.errors) ? parsed.errors.find((e) => typeof e?.message === "string")?.message : undefined;
-  const err = parsed.error;
-  const text =
-    first ??
-    (typeof err === "string" ? err : typeof (err as { message?: unknown } | undefined)?.message === "string" ? (err as { message: string }).message : undefined) ??
-    parsed.message;
-  return typeof text === "string" ? text : "";
+  const first = Array.isArray(parsed.errors) ? parsed.errors.find((e) => isString(e?.message))?.message : undefined;
+  const nested = (parsed.error as { message?: unknown } | null)?.message;
+  const detail = isString(parsed.error) ? parsed.error : nested;
+  const text = first ?? (isString(detail) ? detail : parsed.message);
+  return isString(text) ? text : "";
 }
 
 class Attempt extends Schema.TaggedError<Attempt>()("WebSearchAttemptError", {
@@ -453,6 +455,20 @@ function failedStatus(status: number, body: string, id: SearchProviderId, query:
   const detail = scrubProviderMessage(errorText(body), query, secrets);
   return providerFailed(`${id} answered HTTP ${status}${detail ? ` (${detail})` : ""}`);
 }
+
+const decodeResponse = Effect.fn("WebSearch.decodeResponse")(function*(
+  id: SearchProviderId,
+  status: number,
+  bytes: Uint8Array | undefined,
+  query: string,
+  secrets: string[] = [],
+) {
+  const text = bytes ? new TextDecoder().decode(bytes) : "";
+  if (status < 200 || status >= 300) return yield* failedStatus(status, text, id, query, secrets);
+  const decoded = decodeProviderJson(text);
+  if (Option.isNone(decoded)) return yield* invalidBody(id);
+  return decoded.value;
+});
 
 /** Resolves with `p`, or fails at `timeoutMs` or on the caller's abort (for the binding, which takes no signal). */
 function bounded<T>(p: () => Promise<T>, id: SearchProviderId, timeoutMs: number) {
@@ -489,13 +505,13 @@ const attemptCloudflare = Effect.fn("WebSearch.attemptCloudflare")(function*(
   }
   const res = result.success;
   const bytes = yield* Effect.result(readResponseBytesBoundedEffect(res, SEARCH_LIMITS.maxBytes));
-  const text = bytes._tag === "Success" ? new TextDecoder().decode(bytes.success) : "";
-  if (!res.ok) return yield* failedStatus(res.status, text, id, query, []);
-  const decoded = decodeProviderJson(text);
-  if (Option.isNone(decoded)) return yield* invalidBody(id);
-  const body = decoded.value as { metadata?: { answeredBy?: unknown } } | null;
-  const answeredBy = typeof body?.metadata?.answeredBy === "string" ? body.metadata.answeredBy.slice(0, 80) : undefined;
-  return { hits: parseResults(id, body), billing: "platform" as const, ...(answeredBy ? { answeredBy } : {}) };
+  const body = yield* decodeResponse(id, res.status, bytes._tag === "Success" ? bytes.success : undefined, query);
+  const answeredBy = (body as { metadata?: { answeredBy?: unknown } } | null)?.metadata?.answeredBy;
+  return {
+    hits: parseResults(id, body),
+    billing: "platform" as const,
+    ...(isString(answeredBy) && answeredBy ? { answeredBy: answeredBy.slice(0, 80) } : {}),
+  };
 });
 
 /** One direct provider's HTTP request for a search on the platform key (the deep health probe, `health-deep.ts`). */
@@ -560,11 +576,8 @@ const attemptDirect = Effect.fn("WebSearch.attemptDirect")(function*(
     return yield* providerFailed(`${id} could not be reached`);
   }
   const { response, bytes } = result.success;
-  const text = new TextDecoder().decode(bytes);
-  if (response.status < 200 || response.status >= 300) return yield* failedStatus(response.status, text, id, query, secrets);
-  const decoded = decodeProviderJson(text);
-  if (Option.isNone(decoded)) return yield* invalidBody(id);
-  return { hits: parseResults(id, decoded.value), billing: cred.source };
+  const body = yield* decodeResponse(id, response.status, bytes, query, secrets);
+  return { hits: parseResults(id, body), billing: cred.source };
 });
 
 /**
@@ -590,13 +603,13 @@ interface WebSearchOptions {
   restrict?: SearchRestrict;
 }
 
-export const webSearchEffect = Effect.fn("WebSearch.run")(function*(
+const runWebSearch = Effect.fn("WebSearch.run")(function*(
   env: SearchEnv,
   args: { query?: unknown; limit?: unknown },
   plan: SearchPlan,
   opts: WebSearchOptions = {},
 ): Effect.fn.Return<SearchOutcome, WebSearchError | DomainError, EgressHttpClient> {
-  const query = typeof args.query === "string" ? args.query.trim().slice(0, SEARCH_LIMITS.query) : "";
+  const query = isString(args.query) ? args.query.trim().slice(0, SEARCH_LIMITS.query) : "";
   if (!query) return yield* Effect.fail(new WebSearchError("invalid_request", "web_search needs a non-empty query"));
   const n = Math.trunc(Number(args.limit ?? SEARCH_LIMITS.defaultCount));
   const count = Math.min(SEARCH_LIMITS.maxCount, Math.max(1, Number.isFinite(n) && n > 0 ? n : SEARCH_LIMITS.defaultCount));
@@ -668,7 +681,7 @@ export async function webSearch(
   opts: WebSearchOptions = {},
 ): Promise<SearchOutcome> {
   try {
-    return await Effect.runPromise(webSearchEffect(env, args, plan, opts).pipe(
+    return await Effect.runPromise(runWebSearch(env, args, plan, opts).pipe(
       Effect.provide(EgressHttpClient.layer),
       Effect.mapError((err) => err instanceof WebSearchError ? err
         : err._tag === "InternalDefectError" && err.code === "internal_error" && err.legacyStatus === undefined

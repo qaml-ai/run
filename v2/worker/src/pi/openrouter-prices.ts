@@ -14,6 +14,7 @@
 
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import { isNumber, isObject, isString } from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import { HttpClientRequest } from "effect/http";
 import { EgressHttpClient } from "../effect/egress.ts";
@@ -61,63 +62,65 @@ export function resetOpenRouterPriceCache(): void {
 }
 
 function perMillion(value: unknown): number | null {
-  const n = typeof value === "string" ? Number.parseFloat(value) : typeof value === "number" ? value : Number.NaN;
+  const n = isString(value) ? Number.parseFloat(value) : value;
   // Negative (-1 on router models such as openrouter/auto) and missing prices are unknown, never free.
-  return Number.isFinite(n) && n >= 0 ? Number((n * 1_000_000).toFixed(6)) : null;
+  return isNumber(n) && Number.isFinite(n) && n >= 0 ? Number((n * 1_000_000).toFixed(6)) : null;
 }
 
-/** Parse one /models row; null when the row has no trustworthy base price. */
-function parseRow(row: any): [string, DynamicOpenRouterPrice] | null {
-  if (!row || typeof row.id !== "string") return null;
-  const p = row.pricing ?? {};
-  const input = perMillion(p.prompt);
-  const output = perMillion(p.completion);
+/** Parse the usable prices for a /models row. A listing with no base price is variable. */
+function parseRow(row: Record<string, unknown>): DynamicOpenRouterPrice | null {
+  const pricing: Record<string, unknown> = isObject(row.pricing) ? row.pricing : {};
+  const input = perMillion(pricing.prompt);
+  const output = perMillion(pricing.completion);
   if (input === null || output === null) return null;
-  // A missing cache rate bills at the plain input rate: never cheaper than reality.
-  const cacheRead = perMillion(p.input_cache_read) ?? input;
-  const cacheWrite = perMillion(p.input_cache_write) ?? input;
-  const tiers = Array.isArray(p.overrides)
-    ? p.overrides.flatMap((o: any) =>
-        typeof o?.min_prompt_tokens === "number" && o.utc_start === undefined && o.utc_end === undefined && o.utc_days === undefined
-          ? [{
-              inputTokensAbove: o.min_prompt_tokens as number,
-              input: perMillion(o.prompt) ?? input,
-              output: perMillion(o.completion) ?? output,
-              cacheRead: perMillion(o.input_cache_read) ?? cacheRead,
-              cacheWrite: perMillion(o.input_cache_write) ?? cacheWrite,
-            }]
-          : [],
-      )
-    : [];
-  const ctx = Number(row.context_length ?? row.top_provider?.context_length);
-  const maxOut = Number(row.top_provider?.max_completion_tokens);
-  const modalities: unknown = row.architecture?.input_modalities;
-  const hasImage = Array.isArray(modalities) && modalities.includes("image");
-  const params: unknown = row.supported_parameters;
-  return [
-    row.id,
-    {
-      input,
-      output,
-      cacheRead,
-      cacheWrite,
-      ...(tiers.length > 0 ? { tiers } : {}),
-      contextWindow: Number.isFinite(ctx) && ctx > 0 ? ctx : 128_000,
-      maxTokens: Number.isFinite(maxOut) && maxOut > 0 ? maxOut : 32_768,
-      reasoning: Array.isArray(params) && params.includes("reasoning"),
-      inputModalities: hasImage ? ["text", "image"] : ["text"],
-    },
-  ];
+  // A missing cache rate bills at the plain input rate.
+  const cacheRead = perMillion(pricing.input_cache_read) ?? input;
+  const cacheWrite = perMillion(pricing.input_cache_write) ?? input;
+  const tiers: NonNullable<DynamicOpenRouterPrice["tiers"]> = [];
+  for (const override of Array.isArray(pricing.overrides) ? pricing.overrides : []) {
+    if (!isObject(override)) continue;
+    const { min_prompt_tokens: inputTokensAbove, utc_start, utc_end, utc_days } = override;
+    if (!isNumber(inputTokensAbove) || utc_start !== undefined || utc_end !== undefined || utc_days !== undefined) continue;
+    tiers.push({
+      inputTokensAbove,
+      input: perMillion(override.prompt) ?? input,
+      output: perMillion(override.completion) ?? output,
+      cacheRead: perMillion(override.input_cache_read) ?? cacheRead,
+      cacheWrite: perMillion(override.input_cache_write) ?? cacheWrite,
+    });
+  }
+
+  const provider: Record<string, unknown> = isObject(row.top_provider) ? row.top_provider : {};
+  const contextWindow = Number(row.context_length ?? provider.context_length);
+  const maxTokens = Number(provider.max_completion_tokens);
+  const modalities = isObject(row.architecture) ? row.architecture.input_modalities : undefined;
+  const parameters = row.supported_parameters;
+  return {
+    input,
+    output,
+    cacheRead,
+    cacheWrite,
+    ...(tiers.length ? { tiers } : {}),
+    contextWindow: Number.isFinite(contextWindow) && contextWindow > 0 ? contextWindow : 128_000,
+    maxTokens: Number.isFinite(maxTokens) && maxTokens > 0 ? maxTokens : 32_768,
+    reasoning: Array.isArray(parameters) && parameters.includes("reasoning"),
+    inputModalities: Array.isArray(modalities) && modalities.includes("image") ? ["text", "image"] : ["text"],
+  };
 }
 
-function parseTable(json: any): Pick<Snapshot, "models" | "listed"> {
+function parseTable(json: unknown): Pick<Snapshot, "models" | "listed"> {
   const models: Record<string, DynamicOpenRouterPrice> = {};
   const listed: Record<string, OpenRouterListing> = {};
-  for (const row of Array.isArray(json?.data) ? json.data : []) {
-    if (!row || typeof row.id !== "string") continue;
-    const parsed = parseRow(row);
-    if (parsed) models[parsed[0]] = parsed[1];
-    listed[row.id] = !parsed ? "variable" : parsed[1].input === 0 && parsed[1].output === 0 ? "free" : "priced";
+  const rows = isObject(json) ? json.data : undefined;
+  for (const row of Array.isArray(rows) ? rows : []) {
+    if (!isObject(row) || !isString(row.id)) continue;
+    const price = parseRow(row);
+    if (!price) {
+      listed[row.id] = "variable";
+      continue;
+    }
+    models[row.id] = price;
+    listed[row.id] = price.input === 0 && price.output === 0 ? "free" : "priced";
   }
   return { models, listed };
 }
@@ -132,7 +135,7 @@ async function readEdgeCache(): Promise<Snapshot | null> {
     const res = await workersCache()?.match(CACHE_KEY);
     if (!res) return null;
     const snap = (await res.json()) as Snapshot;
-    return snap && typeof snap.fetchedAt === "number" && snap.models ? snap : null;
+    return snap && isNumber(snap.fetchedAt) && snap.models ? snap : null;
   } catch {
     return null;
   }
@@ -209,10 +212,12 @@ export async function ensureOpenRouterPrices(): Promise<void> {
   await inflight;
 }
 
+const ROUTING_SUFFIX = /:(nitro|floor|online|exacto)$/;
+
 /** Sync lookup against the warmed table; `openRouterModelId` is the id after `openrouter/` (e.g. `acme/foo-1`). */
 export function getDynamicOpenRouterPrice(openRouterModelId: string): DynamicOpenRouterPrice | undefined {
   // A routing variant (`:nitro`, ...) is its base model with a routing preference.
-  return memo?.models[openRouterModelId] ?? memo?.models[openRouterModelId.replace(/:(nitro|floor|online|exacto)$/, "")];
+  return memo?.models[openRouterModelId] ?? memo?.models[openRouterModelId.replace(ROUTING_SUFFIX, "")];
 }
 
 /**
@@ -225,7 +230,7 @@ export function getOpenRouterListing(openRouterModelId: string): OpenRouterListi
   if (!listed) return undefined;
   const exact = listed[openRouterModelId];
   if (exact) return exact;
-  const base = openRouterModelId.replace(/:(nitro|floor|online|exacto)$/, "");
+  const base = openRouterModelId.replace(ROUTING_SUFFIX, "");
   return base !== openRouterModelId ? (listed[base] ?? null) : null;
 }
 

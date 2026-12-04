@@ -31,9 +31,9 @@ function formatCustomToolOutput(result: unknown): ToolExecutionResult {
     result &&
     typeof result === "object" &&
     "content" in result &&
-    Array.isArray((result as { content: unknown }).content)
+    Array.isArray(result.content)
   ) {
-    const rawBlocks = (result as { content: Array<Record<string, unknown>> }).content.filter(
+    const rawBlocks = (result.content as unknown[]).filter(
       (b): b is Record<string, unknown> => Boolean(b && typeof b === "object"),
     );
     const blocks: Array<TextContent | ImageContent> = [];
@@ -61,10 +61,17 @@ function formatCustomToolOutput(result: unknown): ToolExecutionResult {
     }
     return { output: blocks };
   }
-  const text = typeof result === "string" ? result : JSON.stringify(result ?? null);
+  return structuredToolResult(result, typeof result === "string" ? result : JSON.stringify(result ?? null));
+}
+
+function textToolResult(value: unknown): ToolExecutionResult {
+  return { output: [{ type: "text", text: JSON.stringify(value) }] };
+}
+
+function structuredToolResult(value: unknown, text = JSON.stringify(value ?? null)): ToolExecutionResult {
   return {
     output: [{ type: "text", text }],
-    structuredOutput: JSON.parse(JSON.stringify(result ?? null)),
+    structuredOutput: JSON.parse(JSON.stringify(value ?? null)),
   };
 }
 
@@ -89,14 +96,7 @@ export function buildCustomAndWebExtension(cfg: AgentConfig, host: PiAgentHost, 
           ...(network ? { network } : {}),
           ...(webTools?.fetch ? { webTools: webTools.fetch } : {}),
         });
-        return {
-          output: [
-            {
-              type: "text",
-              text: JSON.stringify(fetched),
-            },
-          ],
-        };
+        return textToolResult(fetched);
       },
     }) as ToolRegistration,
   );
@@ -122,9 +122,11 @@ export function buildCustomAndWebExtension(cfg: AgentConfig, host: PiAgentHost, 
         const network = host.getConfig().network;
         // Limited networking with no allowed host: no search can return a result, so none is run (or billed).
         if (network && allowsNoHost(network)) {
-          return {
-            output: [{ type: "text", text: JSON.stringify({ query: (args as { query?: unknown }).query, results: [], note: "network.allowedHosts is empty: web_search returns no results" }) }],
-          };
+          return textToolResult({
+            query: (args as { query?: unknown }).query,
+            results: [],
+            note: "network.allowedHosts is empty: web_search returns no results",
+          });
         }
         // The tool's own lists (`webTools.search`): an allowlist with nothing in common fails every call, unbilled.
         const rules = host.getConfig().webTools?.search;
@@ -152,22 +154,15 @@ export function buildCustomAndWebExtension(cfg: AgentConfig, host: PiAgentHost, 
         const outcome = network
           ? { ...searched, results: searched.results.filter((r) => urlHostAllowed(r.url, network)) }
           : searched;
-        return {
-          output: [
-            {
-              type: "text",
-              text: JSON.stringify({
-                query: outcome.query,
-                provider: outcome.provider,
-                ...(outcome.billing === "tenant" ? { key: "account" } : {}),
-                ...(outcome.answeredBy ? { answeredBy: outcome.answeredBy } : {}),
-                ...(outcome.fallbackFrom ? { fallbackFrom: outcome.fallbackFrom } : {}),
-                ...(outcome.userLocation ? { userLocation: outcome.userLocation } : {}),
-                results: outcome.results,
-              }),
-            },
-          ],
-        };
+        return textToolResult({
+          query: outcome.query,
+          provider: outcome.provider,
+          ...(outcome.billing === "tenant" ? { key: "account" } : {}),
+          ...(outcome.answeredBy ? { answeredBy: outcome.answeredBy } : {}),
+          ...(outcome.fallbackFrom ? { fallbackFrom: outcome.fallbackFrom } : {}),
+          ...(outcome.userLocation ? { userLocation: outcome.userLocation } : {}),
+          results: outcome.results,
+        });
       },
     }) as ToolRegistration,
   );
@@ -191,8 +186,7 @@ export function buildCustomAndWebExtension(cfg: AgentConfig, host: PiAgentHost, 
     signalKey: (inputId) => HumanInputSignal.key(inputId),
   });
   const cancelClientInput = (inputId: string) => deps.handleInputCancelled(inputId);
-  for (const custom of cfg.tools ?? []) {
-    const spec = custom;
+  for (const spec of cfg.tools ?? []) {
     tools.push(
       defineTool({
         name: spec.name,
@@ -204,10 +198,18 @@ export function buildCustomAndWebExtension(cfg: AgentConfig, host: PiAgentHost, 
         async execute(args, api, context) {
           const curCfg = host.getConfig();
           const runId = getActiveRunId() ?? `run_${api.conversationId}`;
-          let result: unknown;
           const origin = host.runOrigin?.(runId);
-          if (spec.url && spec.async) {
-            const payload = { callId: api.callId, agentId: curCfg.id, runId, name: spec.name, args: args ?? {}, ...(origin ? { origin } : {}) };
+          if (spec.url) {
+            const payload = {
+              callId: api.callId, agentId: curCfg.id, runId, name: spec.name, args: args ?? {},
+              ...(origin ? { origin } : {}),
+            };
+            const transport = () => ({
+              env: host.env, tenantId: curCfg.tenantId, agentId: curCfg.id, runId, signal: context.abortSignal,
+            });
+            if (!spec.async) {
+              return formatCustomToolOutput(await executeWebhookTool(spec, payload, transport()));
+            }
             return executeAsyncWebhookTool({
               name: spec.name,
               api,
@@ -218,62 +220,33 @@ export function buildCustomAndWebExtension(cfg: AgentConfig, host: PiAgentHost, 
                 url: toolCallbackUrl(host.env, api.callId),
                 token: await signToolCallbackToken(host.env, curCfg, { runId, callId: api.callId }, expiresAtMs),
               }),
-              post: (callback) =>
-                callWebhookTool(
-                  spec,
-                  { ...payload, callback: { ...callback, method: "POST" } },
-                  { env: host.env, tenantId: curCfg.tenantId, agentId: curCfg.id, runId, signal: context.abortSignal },
-                ),
+              post: (callback) => callWebhookTool(spec, { ...payload, callback: { ...callback, method: "POST" } }, transport()),
               format: formatCustomToolOutput,
             });
           }
-          if (spec.url) {
-            result = await executeWebhookTool(
-              spec,
-              {
-                callId: api.callId,
-                agentId: curCfg.id,
-                runId,
-                name: spec.name,
-                args: args ?? {},
-                ...(origin ? { origin } : {}),
-              },
-              {
-                env: host.env,
-                tenantId: curCfg.tenantId,
-                agentId: curCfg.id,
-                runId,
-                signal: context.abortSignal,
-              },
-            );
-          } else if (host.hasWebSocketTool(spec.name)) {
+          const invocation = {
+            name: spec.name,
+            args: (args ?? {}) as Record<string, unknown>,
+            api,
+            context,
+            format: formatCustomToolOutput,
+          };
+          if (host.hasWebSocketTool(spec.name)) {
             return executeWebSocketTool({
-              name: spec.name,
-              args: (args ?? {}) as Record<string, unknown>,
-              api,
-              context,
+              ...invocation,
               marker: parkMarker,
               hasSocket: (n) => host.hasWebSocketTool(n),
               dispatch: (n, a, callId, onSocket) => host.dispatchWebSocketTool(n, a, callId, onSocket),
-              format: formatCustomToolOutput,
             });
-          } else if (spec.client) {
+          }
+          if (spec.client) {
             return executeClientTool({
-              name: spec.name,
-              args: (args ?? {}) as Record<string, unknown>,
-              api,
-              context,
+              ...invocation,
               inputs: clientInputs(api, context),
               newInputId: () => `inp_${randomId("c", 8)}`,
-              format: formatCustomToolOutput,
             });
-          } else {
-            throw new Error(
-              `Tool '${spec.name}' has no webhook url and no connected WebSocket client registered it`,
-            );
           }
-
-          return formatCustomToolOutput(result);
+          throw new Error(`Tool '${spec.name}' has no webhook url and no connected WebSocket client registered it`);
         },
         async cancel(_args, api) {
           // A client-executed call parked on its input: the input goes with it.
@@ -304,10 +277,7 @@ export function buildCustomAndWebExtension(cfg: AgentConfig, host: PiAgentHost, 
           code: args.code,
           ...(args.idempotencyKey ? { idempotencyKey: args.idempotencyKey } : {}),
         });
-        return {
-          output: [{ type: "text", text: JSON.stringify(res ?? null) }],
-          structuredOutput: JSON.parse(JSON.stringify(res ?? null)),
-        };
+        return structuredToolResult(res);
       },
     }) as unknown as ToolRegistration,
   );

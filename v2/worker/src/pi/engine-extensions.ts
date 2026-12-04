@@ -37,7 +37,7 @@ import {
   type BillingUsageEvent,
   type HumanInputRequiredEvent,
 } from "./extensions.ts";
-import { createProviderRequestExtension, type buildPiModels } from "./models.ts";
+import { createProviderRequestExtension, type buildPiModelsEffect } from "./models.ts";
 import { createCamelRunOutcomeGraderExtension, type OutcomeEvaluation } from "./outcome-grader.ts";
 import { createCamelRunOutputGraderExtension, normalizeOutputSchemaRetries } from "./output-grader.ts";
 import { scrubProviderError } from "./provider-errors.ts";
@@ -55,7 +55,7 @@ interface RegistryDependencies {
   handleBillingUsage(event: BillingUsageEvent): Promise<void>;
   accrueAgentTime(tracker: ActiveRunTracker): void;
   abortTask(taskId: TaskId): Promise<void>;
-  usesTenantKey: Awaited<ReturnType<typeof buildPiModels>>["usesTenantKey"];
+  usesTenantKey: Effect.Success<ReturnType<typeof buildPiModelsEffect>>["usesTenantKey"];
   handleCompactionFailure(event: { taskId: number; reason: string; message: string }): void;
   handleInputRequired(event: HumanInputRequiredEvent): Promise<void>;
   handleInputCancelled(inputId: string): void;
@@ -91,335 +91,278 @@ function registryService(deps: RegistryDependencies) {
 
   const ensureExtensionsInstalled = Effect.fn("PiExtensions.install")(function*(cfg: AgentConfig) {
     const snap = registry.snapshot();
+    const install = (name: string, create: () => Extension) => {
+      if (!snap.extension(name)) registry.install(create());
+    };
+    const workspace = {
+      env: host.env,
+      tenantId: cfg.tenantId,
+      agentId: cfg.id,
+      ensureRepo: () => host.ensureAgentRepository(),
+      getWorkspaceAccess: () => host.getConfig().workspace,
+      onFilesChanged: (files: string[]) => deps.recordFilesChanged(files),
+      onRepoCommit: (repoId: string, commit: string) => deps.updateRepoCommit(cfg.tenantId, repoId, commit),
+    };
 
-    if (!snap.extension("camelrun-provider-request")) {
-      registry.install(
-        createProviderRequestExtension({
-          getOutputSchema: () => deps.getOrRehydrateActiveTracker()?.outputSchema ?? null,
-        }),
-      );
-    }
+    install("camelrun-provider-request", () => createProviderRequestExtension({
+      getOutputSchema: () => deps.getOrRehydrateActiveTracker()?.outputSchema ?? null,
+    }));
 
-    if (!snap.extension("camelrun-output-grader")) {
-      registry.install(
-        createCamelRunOutputGraderExtension({
-          getGradingConfig: () => {
-            const tracker = deps.getOrRehydrateActiveTracker();
-            if (!tracker?.outputSchema) return null;
-            return {
-              schema: tracker.outputSchema,
-              maxRetries: normalizeOutputSchemaRetries(tracker.outputSchemaRetries),
-            };
-          },
-          onGraded: (ev) => {
-            const runId = deps.getOrRehydrateActiveTracker()?.runId;
-            if (runId) host.recordAndBroadcastEvent(runId, "output_graded", { runId, ...ev });
-          },
-        }),
-      );
-    }
+    install("camelrun-output-grader", () => createCamelRunOutputGraderExtension({
+      getGradingConfig: () => {
+        const tracker = deps.getOrRehydrateActiveTracker();
+        if (!tracker?.outputSchema) return null;
+        return {
+          schema: tracker.outputSchema,
+          maxRetries: normalizeOutputSchemaRetries(tracker.outputSchemaRetries),
+        };
+      },
+      onGraded: (ev) => {
+        const runId = deps.getOrRehydrateActiveTracker()?.runId;
+        if (runId) host.recordAndBroadcastEvent(runId, "output_graded", { runId, ...ev });
+      },
+    }));
 
-    if (!snap.extension("camelrun-outcome-grader")) {
-      registry.install(
-        createCamelRunOutcomeGraderExtension({
-          getOutcome: () => {
-            const tracker = deps.getOrRehydrateActiveTracker();
-            const outcome = tracker ? readRunOutcome(host.ctx.storage.sql, tracker.runId) : null;
-            return tracker && outcome ? { runId: tracker.runId, spec: outcome } : null;
-          },
-          onEvaluation: (runId: string, evaluation: OutcomeEvaluation) => {
-            recordOutcomeEvaluation(host.ctx.storage.sql, runId, evaluation);
-            host.recordAndBroadcastEvent(runId, "outcome_evaluation", { runId, ...evaluation });
-          },
-          // A grader response is billed to the run like the agent's own responses.
-          onResponse: (message, api) => deps.trackBillingWork(deps.handleBillingUsage(buildBillingUsageEvent(message, api, "response"))),
-        }),
-      );
-    }
+    install("camelrun-outcome-grader", () => createCamelRunOutcomeGraderExtension({
+      getOutcome: () => {
+        const tracker = deps.getOrRehydrateActiveTracker();
+        const outcome = tracker ? readRunOutcome(host.ctx.storage.sql, tracker.runId) : null;
+        return tracker && outcome ? { runId: tracker.runId, spec: outcome } : null;
+      },
+      onEvaluation: (runId: string, evaluation: OutcomeEvaluation) => {
+        recordOutcomeEvaluation(host.ctx.storage.sql, runId, evaluation);
+        host.recordAndBroadcastEvent(runId, "outcome_evaluation", { runId, ...evaluation });
+      },
+      // A grader response is billed to the run like the agent's own responses.
+      onResponse: (message, api) => deps.trackBillingWork(deps.handleBillingUsage(buildBillingUsageEvent(message, api, "response"))),
+    }));
 
-    if (!snap.extension("camelrun-billing")) {
-      registry.install(
-        createCamelRunBillingExtension({
-          getSpendLimitUsd: () => {
-            const limit = deps.getOrRehydrateActiveTracker()?.spendLimitUsd;
-            return limit === null || limit === undefined ? undefined : limit;
-          },
-          getSpentUsd: () => {
-            const tracker = deps.getOrRehydrateActiveTracker();
-            if (tracker) deps.accrueAgentTime(tracker);
-            return tracker ? Number((tracker.usage.costUsd + tracker.delegatedCostUsd).toFixed(8)) : 0;
-          },
-          onSpendLimitExceeded: (ev) => {
-            const tracker = deps.getOrRehydrateActiveTracker();
-            if (tracker) {
-              tracker.spendLimitError = {
-                code: "spend_limit_exceeded",
-                message: `Run spend limit exceeded ($${ev.spentUsd.toFixed(6)} >= $${ev.spendLimitUsd.toFixed(6)})`,
-              };
-            }
-          },
-          abortTask: (taskId) => deps.abortTask(taskId as TaskId),
-          standaloneCompactionBilling: async (provider, modelId) => {
-            if (deps.getOrRehydrateActiveTracker()) return undefined;
-            return { isByok: await deps.usesTenantKey(provider, modelId) };
-          },
-          onUsageRecorded: (ev) => deps.trackBillingWork(deps.handleBillingUsage(ev)),
-          onCompactionFailed: (ev) => deps.handleCompactionFailure(ev),
-        }),
-      );
-    }
+    install("camelrun-billing", () => createCamelRunBillingExtension({
+      getSpendLimitUsd: () => {
+        const limit = deps.getOrRehydrateActiveTracker()?.spendLimitUsd;
+        return limit === null || limit === undefined ? undefined : limit;
+      },
+      getSpentUsd: () => {
+        const tracker = deps.getOrRehydrateActiveTracker();
+        if (tracker) deps.accrueAgentTime(tracker);
+        return tracker ? Number((tracker.usage.costUsd + tracker.delegatedCostUsd).toFixed(8)) : 0;
+      },
+      onSpendLimitExceeded: (ev) => {
+        const tracker = deps.getOrRehydrateActiveTracker();
+        if (tracker) {
+          tracker.spendLimitError = {
+            code: "spend_limit_exceeded",
+            message: `Run spend limit exceeded ($${ev.spentUsd.toFixed(6)} >= $${ev.spendLimitUsd.toFixed(6)})`,
+          };
+        }
+      },
+      abortTask: (taskId) => deps.abortTask(taskId as TaskId),
+      standaloneCompactionBilling: async (provider, modelId) => {
+        if (deps.getOrRehydrateActiveTracker()) return undefined;
+        return { isByok: await deps.usesTenantKey(provider, modelId) };
+      },
+      onUsageRecorded: (ev) => deps.trackBillingWork(deps.handleBillingUsage(ev)),
+      onCompactionFailed: (ev) => deps.handleCompactionFailure(ev),
+    }));
 
-    if (!snap.extension("camelrun-human")) {
-      registry.install(
-        createCamelRunHumanExtension({
-          requiresApproval: (toolName) => {
-            const curCfg = host.readConfigOrNull();
-            const custom = curCfg?.tools?.find((t) => t.name === toolName);
-            // A client-executed tool is answered by the client, which is its own decision: it never asks twice.
-            if (custom?.client && !custom.url) return Boolean(custom.requiresApproval);
-            return Boolean(custom?.requiresApproval) || approvalListMatches(curCfg?.approvalRequired, toolName);
-          },
-          onInputRequired: (ev) => deps.handleInputRequired(ev),
-          onInputCancelled: (inputId) => deps.handleInputCancelled(inputId),
-          onInputExpired: (inputId) => deps.handleInputExpired(inputId),
-        }),
-      );
-    }
+    install("camelrun-human", () => createCamelRunHumanExtension({
+      requiresApproval: (toolName) => {
+        const curCfg = host.readConfigOrNull();
+        const custom = curCfg?.tools?.find((t) => t.name === toolName);
+        // A client-executed tool is answered by the client, which is its own decision: it never asks twice.
+        if (custom?.client && !custom.url) return Boolean(custom.requiresApproval);
+        return Boolean(custom?.requiresApproval) || approvalListMatches(curCfg?.approvalRequired, toolName);
+      },
+      onInputRequired: (ev) => deps.handleInputRequired(ev),
+      onInputCancelled: (inputId) => deps.handleInputCancelled(inputId),
+      onInputExpired: (inputId) => deps.handleInputExpired(inputId),
+    }));
 
-    if (!snap.extension("coding")) {
-      registry.install(
-        createCamelRunCodingExtension({
-          images: host.env.IMAGES,
-          readAtCommit: async (rawPath, at) => {
-            const curCfg = host.getConfig();
-            const { lineage } = await host.ensureAgentRepository();
-            const cfs = new CamelFsClient(host.env, curCfg.tenantId);
-            const cleanPath = normalizeRepoPath(rawPath);
-            const res = await cfs.read(lineage, { at, path: cleanPath });
-            return res.content ?? res.base64 ?? "";
-          },
-        }),
-      );
-    }
+    install("coding", () => createCamelRunCodingExtension({
+      images: host.env.IMAGES,
+      readAtCommit: async (rawPath, at) => {
+        const curCfg = host.getConfig();
+        const { lineage } = await host.ensureAgentRepository();
+        const cfs = new CamelFsClient(host.env, curCfg.tenantId);
+        const cleanPath = normalizeRepoPath(rawPath);
+        const res = await cfs.read(lineage, { at, path: cleanPath });
+        return res.content ?? res.base64 ?? "";
+      },
+    }));
 
-    if (!snap.extension("camelrun-repo")) {
-      registry.install(
-        createCamelRunRepoExtension({
-          env: host.env,
-          tenantId: cfg.tenantId,
-          agentId: cfg.id,
-          ensureRepo: () => host.ensureAgentRepository(),
-          getWorkspaceAccess: () => host.getConfig().workspace,
-          onFilesChanged: (files) => deps.recordFilesChanged(files),
-          onRepoCommit: (repoId, commit) => deps.updateRepoCommit(cfg.tenantId, repoId, commit),
-        }),
-      );
-    }
+    install("camelrun-repo", () => createCamelRunRepoExtension(workspace));
 
-    if (!snap.extension("camelrun-skills")) {
-      registry.install(
-        createCamelRunSkillsExtension({
-          env: host.env,
-          tenantId: cfg.tenantId,
-          getResolvedSkills: () => deps.getResolvedSkills(),
-        }),
-      );
-    }
+    install("camelrun-skills", () => createCamelRunSkillsExtension({
+      env: host.env,
+      tenantId: cfg.tenantId,
+      getResolvedSkills: () => deps.getResolvedSkills(),
+    }));
 
-    if (!snap.extension("camelrun-memory-file")) {
-      // After a dream wrote /workspace/MEMORY.md, one constant line says so (prompt-cache stable), when the agent has
-      // a tool that can read it.
-      registry.install(
-        defineExtension({
-          name: "camelrun-memory-file",
-          sections: [
-            section(
-              "memory_file",
-              async () => {
-                const builtins = host.readConfigOrNull()?.builtins ?? [];
-                const canRead = builtins.includes("files") || builtins.includes("bash") || builtins.includes("codemode");
-                return canRead && deps.memoryFileWritten() ? MEMORY_FILE_PROMPT_LINE : undefined;
-              },
-              { tag: false },
-            ),
-          ],
-        }),
-      );
-    }
+    // One prompt-cache-stable line when dreaming wrote MEMORY.md and the agent can read it.
+    install("camelrun-memory-file", () => defineExtension({
+      name: "camelrun-memory-file",
+      sections: [
+        section("memory_file", async () => {
+          const builtins = host.readConfigOrNull()?.builtins ?? [];
+          const canRead = builtins.includes("files") || builtins.includes("bash") || builtins.includes("codemode");
+          return canRead && deps.memoryFileWritten() ? MEMORY_FILE_PROMPT_LINE : undefined;
+        }, { tag: false }),
+      ],
+    }));
 
-    if (!snap.extension("camelrun-browser")) {
-      registry.install(
-        createCamelRunBrowserExtension({
-          env: host.env,
-          tenantId: cfg.tenantId,
-          agentId: cfg.id,
-          ensureRepo: () => host.ensureAgentRepository(),
-          getWorkspaceAccess: () => host.getConfig().workspace,
-          onFilesChanged: (files) => deps.recordFilesChanged(files),
-          onRepoCommit: (repoId, commit) => deps.updateRepoCommit(cfg.tenantId, repoId, commit),
-          onBrowserUsage: (usage, callId, response) => deps.recordBrowserUsage(usage, callId, response),
-          getBrowserProvider: () => deps.browserProviderFor(host.getConfig()),
-          sessions: {
-            getManager: () => deps.browserSessions(),
-            getRunId: () => deps.toolTracker()?.runId ?? null,
-          },
-        }),
-      );
-    }
+    install("camelrun-browser", () => createCamelRunBrowserExtension({
+      ...workspace,
+      onBrowserUsage: (usage, callId, response) => deps.recordBrowserUsage(usage, callId, response),
+      getBrowserProvider: () => deps.browserProviderFor(host.getConfig()),
+      sessions: {
+        getManager: () => deps.browserSessions(),
+        getRunId: () => deps.toolTracker()?.runId ?? null,
+      },
+    }));
 
-    if (!snap.extension("camelrun-channel")) {
-      registry.install(
-        createChannelToolExtension({
-          env: host.env,
-          getConfig: () => host.getConfig(),
-          getRunId: () => deps.getOrRehydrateActiveTracker()?.runId ?? "",
-          ensureRepo: () => host.ensureAgentRepository(),
-        }),
-      );
-    }
+    install("camelrun-channel", () => createChannelToolExtension({
+      env: host.env,
+      getConfig: () => host.getConfig(),
+      getRunId: () => deps.getOrRehydrateActiveTracker()?.runId ?? "",
+      ensureRepo: () => host.ensureAgentRepository(),
+    }));
 
-    if (!snap.extension("camelrun-delegate")) {
+    install("camelrun-delegate", () => {
       const sql = host.ctx.storage.sql;
-      registry.install(
-        createCamelRunDelegateExtension({
-          env: host.env,
-          getConfig: () => host.getConfig(),
-          getRunId: () => deps.getOrRehydrateActiveTracker()?.runId ?? "",
-          onPark: ({ taskId, kind, until }) => {
-            const runId = deps.getOrRehydrateActiveTracker()?.runId;
-            if (runId) host.markParked?.(taskId, runId, kind, until);
-          },
-          onUnpark: (taskId) => host.clearParked?.(taskId),
-          getRemainingBudgetUsd: (exceptReservation) => {
-            const tracker = deps.getOrRehydrateActiveTracker();
-            if (!tracker) return undefined;
-            const limit = tracker.spendLimitUsd;
-            if (limit === null || !Number.isFinite(limit) || limit < 0) {
-              return undefined;
-            }
-            const own = exceptReservation ? (tracker.reservedDelegatedCosts[exceptReservation] ?? 0) : 0;
-            const committed =
-              tracker.usage.costUsd +
-              tracker.delegatedCostUsd +
-              deps.reservedDelegatedCostUsd(tracker) -
-              own;
-            return Math.max(0, Number((limit - committed).toFixed(8)));
-          },
-          reserveDelegatedBudgetUsd: (amountUsd, reservationKey) => {
-            if (!reservationKey || !Number.isFinite(amountUsd) || amountUsd < 0) return;
-            const tracker = deps.getOrRehydrateActiveTracker();
-            if (!tracker) return;
-            if (amountUsd === 0) {
-              if (!(reservationKey in tracker.reservedDelegatedCosts)) return;
-              delete tracker.reservedDelegatedCosts[reservationKey];
-            } else {
-              tracker.reservedDelegatedCosts[reservationKey] = Number(amountUsd.toFixed(8));
-            }
-            deps.persistTrackerProgress(tracker);
-          },
-          releaseDelegatedBudgetUsd: (reservationKey) => {
-            if (!reservationKey) return;
-            const tracker = deps.getOrRehydrateActiveTracker();
-            if (!tracker || !(reservationKey in tracker.reservedDelegatedCosts)) return;
+      return createCamelRunDelegateExtension({
+        env: host.env,
+        getConfig: () => host.getConfig(),
+        getRunId: () => deps.getOrRehydrateActiveTracker()?.runId ?? "",
+        onPark: ({ taskId, kind, until }) => {
+          const runId = deps.getOrRehydrateActiveTracker()?.runId;
+          if (runId) host.markParked?.(taskId, runId, kind, until);
+        },
+        onUnpark: (taskId) => host.clearParked?.(taskId),
+        getRemainingBudgetUsd: (exceptReservation) => {
+          const tracker = deps.getOrRehydrateActiveTracker();
+          if (!tracker) return undefined;
+          const limit = tracker.spendLimitUsd;
+          if (limit === null || !Number.isFinite(limit) || limit < 0) {
+            return undefined;
+          }
+          const own = exceptReservation ? (tracker.reservedDelegatedCosts[exceptReservation] ?? 0) : 0;
+          const committed =
+            tracker.usage.costUsd +
+            tracker.delegatedCostUsd +
+            deps.reservedDelegatedCostUsd(tracker) -
+            own;
+          return Math.max(0, Number((limit - committed).toFixed(8)));
+        },
+        reserveDelegatedBudgetUsd: (amountUsd, reservationKey) => {
+          if (!reservationKey || !Number.isFinite(amountUsd) || amountUsd < 0) return;
+          const tracker = deps.getOrRehydrateActiveTracker();
+          if (!tracker) return;
+          if (amountUsd === 0) {
+            if (!(reservationKey in tracker.reservedDelegatedCosts)) return;
             delete tracker.reservedDelegatedCosts[reservationKey];
-            deps.persistTrackerProgress(tracker);
-          },
-          recordDelegatedSpendUsd: (costUsd, childRunId, opts) => {
-            if (!Number.isFinite(costUsd) || costUsd < 0) return;
-            const tracker = deps.getOrRehydrateActiveTracker();
-            if (!tracker) return;
-            const roundedCost = Number(costUsd.toFixed(8));
-            let changed = false;
-            if (childRunId) {
-              const prev = tracker.delegatedRunCosts[childRunId] ?? 0;
-              const delta = roundedCost > prev ? Number((roundedCost - prev).toFixed(8)) : 0;
-              if (delta > 0) {
-                tracker.delegatedRunCosts[childRunId] = roundedCost;
-                tracker.delegatedCostUsd = Number((tracker.delegatedCostUsd + delta).toFixed(8));
-                changed = true;
-              }
-              if (opts?.terminal) {
-                if (childRunId in tracker.reservedDelegatedCosts) {
-                  delete tracker.reservedDelegatedCosts[childRunId];
-                  changed = true;
-                }
-              } else if (delta > 0 && childRunId in tracker.reservedDelegatedCosts) {
-                const prevReserved = tracker.reservedDelegatedCosts[childRunId] ?? 0;
-                const nextReserved = Number(Math.max(0, prevReserved - delta).toFixed(8));
-                if (nextReserved > 0) {
-                  tracker.reservedDelegatedCosts[childRunId] = nextReserved;
-                } else {
-                  delete tracker.reservedDelegatedCosts[childRunId];
-                }
-                changed = true;
-              }
-            } else if (roundedCost > 0) {
-              tracker.delegatedCostUsd = Number((tracker.delegatedCostUsd + roundedCost).toFixed(8));
+          } else {
+            tracker.reservedDelegatedCosts[reservationKey] = Number(amountUsd.toFixed(8));
+          }
+          deps.persistTrackerProgress(tracker);
+        },
+        releaseDelegatedBudgetUsd: (reservationKey) => {
+          if (!reservationKey) return;
+          const tracker = deps.getOrRehydrateActiveTracker();
+          if (!tracker || !(reservationKey in tracker.reservedDelegatedCosts)) return;
+          delete tracker.reservedDelegatedCosts[reservationKey];
+          deps.persistTrackerProgress(tracker);
+        },
+        recordDelegatedSpendUsd: (costUsd, childRunId, opts) => {
+          if (!Number.isFinite(costUsd) || costUsd < 0) return;
+          const tracker = deps.getOrRehydrateActiveTracker();
+          if (!tracker) return;
+          const roundedCost = Number(costUsd.toFixed(8));
+          let changed = false;
+          if (childRunId) {
+            const prev = tracker.delegatedRunCosts[childRunId] ?? 0;
+            const delta = roundedCost > prev ? Number((roundedCost - prev).toFixed(8)) : 0;
+            if (delta > 0) {
+              tracker.delegatedRunCosts[childRunId] = roundedCost;
+              tracker.delegatedCostUsd = Number((tracker.delegatedCostUsd + delta).toFixed(8));
               changed = true;
             }
-            if (changed) {
-              deps.persistTrackerProgress(tracker);
+            if (opts?.terminal) {
+              if (childRunId in tracker.reservedDelegatedCosts) {
+                delete tracker.reservedDelegatedCosts[childRunId];
+                changed = true;
+              }
+            } else if (delta > 0 && childRunId in tracker.reservedDelegatedCosts) {
+              const prevReserved = tracker.reservedDelegatedCosts[childRunId] ?? 0;
+              const nextReserved = Number(Math.max(0, prevReserved - delta).toFixed(8));
+              if (nextReserved > 0) {
+                tracker.reservedDelegatedCosts[childRunId] = nextReserved;
+              } else {
+                delete tracker.reservedDelegatedCosts[childRunId];
+              }
+              changed = true;
             }
-          },
-          recordChildAgent: (entry) => {
-            sql.exec(
-              `INSERT INTO children (id, child_agent_id, child_agent_key, parent_run_id, status, result_json)
-               VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-               ON CONFLICT(id) DO UPDATE SET status = excluded.status, result_json = excluded.result_json`,
-              entry.id,
-              entry.childAgentId,
-              entry.childAgentKey,
-              entry.parentRunId,
-              entry.status,
-              JSON.stringify(entry.result ?? null),
-            );
-          },
-          getChildAgent: (idOrAgentId) => {
-            const r = sql
-              .exec<{
-                id: string;
-                child_agent_id: string;
-                child_agent_key: string;
-                status: string;
-                result_json: string | null;
-              }>(
-                `SELECT * FROM children WHERE id = ?1 OR child_agent_id = ?1 OR child_agent_key = ?1 ORDER BY rowid DESC LIMIT 1`,
-                idOrAgentId,
-              )
-              .toArray()[0];
-            return r
-              ? {
-                  id: r.id,
-                  childAgentId: r.child_agent_id,
-                  childAgentKey: r.child_agent_key,
-                  status: r.status,
-                  result: r.result_json ? JSON.parse(r.result_json) : null,
-                }
-              : null;
-          },
-        }),
-      );
-    }
+          } else if (roundedCost > 0) {
+            tracker.delegatedCostUsd = Number((tracker.delegatedCostUsd + roundedCost).toFixed(8));
+            changed = true;
+          }
+          if (changed) {
+            deps.persistTrackerProgress(tracker);
+          }
+        },
+        recordChildAgent: (entry) => {
+          sql.exec(
+            `INSERT INTO children (id, child_agent_id, child_agent_key, parent_run_id, status, result_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET status = excluded.status, result_json = excluded.result_json`,
+            entry.id,
+            entry.childAgentId,
+            entry.childAgentKey,
+            entry.parentRunId,
+            entry.status,
+            JSON.stringify(entry.result ?? null),
+          );
+        },
+        getChildAgent: (idOrAgentId) => {
+          const r = sql
+            .exec<{
+              id: string;
+              child_agent_id: string;
+              child_agent_key: string;
+              status: string;
+              result_json: string | null;
+            }>(
+              `SELECT * FROM children WHERE id = ?1 OR child_agent_id = ?1 OR child_agent_key = ?1 ORDER BY rowid DESC LIMIT 1`,
+              idOrAgentId,
+            )
+            .toArray()[0];
+          return r
+            ? {
+                id: r.id,
+                childAgentId: r.child_agent_id,
+                childAgentKey: r.child_agent_key,
+                status: r.status,
+                result: r.result_json ? JSON.parse(r.result_json) : null,
+              }
+            : null;
+        },
+      });
+    });
 
     if (host.env.CODEMODE_SANDBOX && !snap.extension("pi.codemode") && !snap.extension("codemode")) {
-      registry.install(
-        createCamelRunCodemodeExtension({
-          env: host.env,
-          instanceName: () => `${host.getConfig().id}:root`,
-          models: false,
-          globals: buildCodemodeFsGlobals(),
-        }),
-      );
+      registry.install(createCamelRunCodemodeExtension({
+        env: host.env,
+        instanceName: () => `${host.getConfig().id}:root`,
+        models: false,
+        globals: buildCodemodeFsGlobals(),
+      }));
     }
-    if (host.env.CODEMODE_SANDBOX && !snap.extension("camelrun-codemode-attachments")) {
-      registry.install(
-        createCodemodeAttachmentsExtension({ tenantId: cfg.tenantId, bucket: host.env.MEDIA_BUCKET, store: sqlAttachmentStore(host.ctx.storage.sql) }),
-      );
+    if (host.env.CODEMODE_SANDBOX) {
+      install("camelrun-codemode-attachments", () => createCodemodeAttachmentsExtension({
+        tenantId: cfg.tenantId, bucket: host.env.MEDIA_BUCKET, store: sqlAttachmentStore(host.ctx.storage.sql),
+      }));
     }
 
-    if (!snap.extension("tool-search")) {
-      registry.install(createToolSearchExtension());
-    }
+    install("tool-search", () => createToolSearchExtension());
 
     // The web tools' descriptions name their domain lists: a change to those reinstalls the extension too.
     const customFp = JSON.stringify([cfg.tools ?? [], cfg.webTools ?? null]);
@@ -431,21 +374,13 @@ function registryService(deps: RegistryDependencies) {
     // Install placeholder MCP extension without eager network discovery (callers like camel-bots
     // upsert agents before activating signed MCP ACLs). Real MCP discovery happens lazily in
     // `ensureMcpExtensionReady()` right before `executeRun` or `respondToInput`.
-    if (!snap.extension("camelrun-mcp")) {
-      registry.install(defineExtension({ name: "camelrun-mcp", tools: [] }));
-    }
+    install("camelrun-mcp", () => defineExtension({ name: "camelrun-mcp", tools: [] }));
     // Hooks run in install order: fit every tool result's images to the model's limits before
     // camelrun-image-storage moves them to R2.
-    if (!snap.extension("fit-images")) {
-      registry.install(createFitImagesExtension(createCloudflareImageProcessor(host.env.IMAGES)));
-    }
-    if (!snap.extension("camelrun-image-storage")) {
-      registry.install(createCamelRunImageStorageExtension(cfg.tenantId, requireProductionBinding(host.env, "MEDIA_BUCKET", host.env.MEDIA_BUCKET) ? abuseMeteredBucket(host.env, cfg.tenantId, host.env.MEDIA_BUCKET!) : undefined));
-    }
+    install("fit-images", () => createFitImagesExtension(createCloudflareImageProcessor(host.env.IMAGES)));
+    install("camelrun-image-storage", () => createCamelRunImageStorageExtension(cfg.tenantId, requireProductionBinding(host.env, "MEDIA_BUCKET", host.env.MEDIA_BUCKET) ? abuseMeteredBucket(host.env, cfg.tenantId, host.env.MEDIA_BUCKET!) : undefined));
     // Last, so a facade agent's verbatim system prompt keeps the place pi gives `instructions`: after every other section.
-    if (!snap.extension("camelrun-system-prompt")) {
-      registry.install(systemPromptExtension(() => host.readConfigOrNull()));
-    }
+    install("camelrun-system-prompt", () => systemPromptExtension(() => host.readConfigOrNull()));
   });
 
   const ensureMcpExtensionReady = Effect.fn("PiExtensions.discoverMcp")(function*(cfg: AgentConfig) {

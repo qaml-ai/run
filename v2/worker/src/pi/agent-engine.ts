@@ -1,4 +1,4 @@
-import { toApiError } from "../effect/errors.ts";
+import { runApiEffect } from "../effect/errors.ts";
 import { PiCompaction, type CompactionInput, type CompactionResult, type IdleCompactionState } from "./engine-compaction.ts";
 import { PiModels } from "./engine-models.ts";
 import { buildCustomAndWebExtension } from "./engine-custom-tools.ts";
@@ -22,11 +22,13 @@ import {
   ROOT_CONVERSATION_ID,
   type AgentChange,
   type Conversation,
+  type ConversationId,
   type EntryId,
   type EntryRecord,
   type JsonObject,
   type TaskId,
   type ToolExecutionResult,
+  type Tx,
   type UserInput,
 } from "@earendil-works/pi-durable";
 import { imageLimits } from "@earendil-works/pi-durable/tools";
@@ -67,7 +69,7 @@ import {
   type ToolCallSummary,
 } from "../types.ts";
 import {
-  agentChangeFingerprint as computeAgentChangeFingerprint,
+  agentChangeFingerprint,
   buildAgentChangePayload,
   sendsInstructionsVerbatim,
 } from "./agent-change.ts";
@@ -75,7 +77,7 @@ import { createCamelFsExecutionEnv, createCloudflareImageProcessor, type TmpScra
 import {
   buildOutputGrade,
   normalizeOutputSchemaRetries,
-  countCorrections,
+  countCorrectionsEffect,
   parseStructuredAnswer,
   type OutputGrade,
 } from "./output-grader.ts";
@@ -116,10 +118,9 @@ import {
 const DREAM_MAX_CHUNKS = 8;
 import {
   CamelRunUserEntry,
-  copyPiEntriesToConversation,
+  copyEntriesEffect,
   importLegacyTranscriptToPi,
   mapPiHistoryMessage,
-  type ImportedEntryMeta,
   type LegacyCompactionRow,
   type MappedHistoryResult,
 } from "./migrate.ts";
@@ -128,7 +129,7 @@ import {
   hasKnownModelPrice,
   calculatePiCostUsd,
   calculateVmCostUsd,
-  completePiModel,
+  completePiModelEffect,
   agentThinkingLevel,
   assertModelCostResolved,
   getModelContextWindow,
@@ -146,6 +147,9 @@ const SLOT_LEASE_TTL_MS = 600_000;
 // Mirrors camelfs/lineage-do.ts MAX_EXEC_TIMEOUT_S (PROXY_MAX 20 min - 30 s grace): a command can never run longer, so a lease never needs more.
 const MAX_COMMAND_LEASE_TIMEOUT_S = 1170;
 const SLOT_RENEW_INTERVAL_MS = 120_000;
+
+const ACTIVE_RUN_COLUMNS =
+  "id, status, actor, output_schema_json, output_schema_retries, spend_limit_usd, baseline_entry_id, pi_progress_json, agent_seg_started_at, billing_model, billing_key_scope";
 
 const BG = BACKGROUND_CONTEXT;
 
@@ -225,6 +229,12 @@ export interface PiAgentHost {
   runWorkflow?(body: { code: string; idempotencyKey?: string }): Promise<unknown>;
 }
 
+type PendingInput = { id: string; tool_call_id: string; prompt_json: string | null };
+
+type StandaloneMeters = Pick<OwedSettlement["input"], "inputTokens" | "outputTokens" | "vmMs">;
+type StandaloneCharge = Omit<OwedSettlement["input"], keyof StandaloneMeters | "responseCount" | "agentId"> &
+  Partial<StandaloneMeters>;
+
 function tryParseStructuredOutput(text: string): unknown {
   const parsed = parseStructuredAnswer(text);
   return parsed.ok ? parsed.value : null;
@@ -276,8 +286,8 @@ export class PiAgentEngine {
     const historyLayer = PiHistory.layer({
       getSql: () => host.ctx.storage.sql,
       isRootReady: () => this.rootReady,
-      ensureRoot: () => this.ensureRoot(),
-      ensureStarted: () => this.ensureStarted(),
+      ensureRoot: () => this.prepareRoot(),
+      ensureStarted: () => this.start(),
       getRootConversation: () => this.getRootConversation(),
     });
     const modelsLayer = PiModels.layer({
@@ -294,7 +304,7 @@ export class PiAgentEngine {
       updateRepoCommit: (tenantId, repoId, commit) => this.updateRepoCommit(tenantId, repoId, commit),
       trackBillingWork: work => this.trackBillingWork(work),
       handleBillingUsage: event => this.handleBillingUsage(event),
-      accrueAgentTime: tracker => this.accrueAgentTime(tracker),
+      accrueAgentTime: tracker => this.progress.accrueAgentTime(tracker),
       abortTask: async (taskId) => {
         const pi = await this.harness.pi();
         await pi.abortTask(taskId, BG).catch(() => {});
@@ -310,7 +320,7 @@ export class PiAgentEngine {
       browserSessions: () => this.browserSessions(),
       toolTracker: () => this.toolTracker(),
       reservedDelegatedCostUsd: tracker => this.progress.reservedDelegatedCostUsd(tracker),
-      persistTrackerProgress: tracker => this.persistTrackerProgress(tracker),
+      persistTrackerProgress: tracker => this.progress.persistTrackerProgress(tracker),
       buildCustomAndWebExtension: cfg => buildCustomAndWebExtension(cfg, host, {
         toolTracker: () => this.toolTracker(),
         admitPaidTool: priceUsd => this.admitPaidTool(priceUsd),
@@ -331,21 +341,21 @@ export class PiAgentEngine {
       syncRunEntriesFromPi: (tracker, through) => this.syncRunEntriesFromPi(tracker, through),
       transactionSync: <A>(apply: (sql: SqlStorage) => A & (A extends PromiseLike<unknown> ? never : unknown)) =>
         this.transactionSync<A>(apply),
-      recordEntryMeta: (entryId, runId, meta, repoCommit) => this.recordEntryMeta(entryId, runId, meta, repoCommit),
+      recordEntryMeta: (entryId, runId, meta, repoCommit) => this.history.recordEntryMeta(entryId, runId, meta, repoCommit),
     });
     const compactionLayer = PiCompaction.layer({
       host,
-      hasRoot: () => this.rootReady || this.hasPiRootConversation(),
+      hasRoot: () => this.rootReady || this.history.hasPiRootConversation(),
       isRunActive: () => Boolean(this.activeRunRow()),
       harness: () => this.harness,
-      ensureStarted: () => this.ensureStarted(),
-      ensureRoot: cfg => this.ensureRoot(cfg),
+      ensureStarted: () => this.start(),
+      ensureRoot: cfg => this.prepareRoot(cfg),
       getRootConversation: () => this.getRootConversation(),
-      getLatestMessageMeta: () => this.getLatestMessageMeta(),
-      resolveConfig: cfg => this.resolveDefaultConfig(cfg, this.getOrRehydrateActiveTracker()?.billingModel),
-      refreshModels: cfg => this.refreshModels(cfg),
+      getLatestMessageMeta: () => this.history.getLatestMessageMeta(),
+      resolveConfig: cfg => this.models.resolveDefaultConfig(cfg, this.getOrRehydrateActiveTracker()?.billingModel),
+      refreshModels: cfg => this.models.refreshModels(cfg),
       syncConversationConfig: (conv, cfg) => this.syncConversationConfig(conv, cfg, this.activeRunMaxTurns()),
-      assertPlatformLlmCredits: cfg => this.assertPlatformLlmCredits(cfg),
+      assertPlatformLlmCredits: cfg => this.models.assertPlatformLlmCredits(cfg),
     });
     const services = Layer.mergeAll(historyLayer, modelsLayer, extensionsLayer, progressLayer, compactionLayer).pipe(
       Layer.provideMerge(DoSqlite.fromStorage(host.ctx.storage)),
@@ -366,11 +376,10 @@ export class PiAgentEngine {
       onCrashLoop: (strikes) => host.failRunsForCrashLoop(strikes),
       open: async (storage, onWake) => {
         const cfg = this.host.getConfig();
-        if (!this.models.currentModels || this.models.needsRefresh) {
-          await this.refreshModels(cfg);
-        }
-
-        await this.ensureExtensionsInstalled(cfg);
+        await runApiEffect(Effect.gen({ self: this }, function*() {
+          if (!this.models.currentModels || this.models.needsRefresh) yield* this.models.refreshModels(cfg);
+          yield* this.extensions.ensureExtensionsInstalled(cfg);
+        }));
 
         return Harness.open(
           storage,
@@ -393,15 +402,20 @@ export class PiAgentEngine {
     ));
   }
 
-  async ensureStarted(): Promise<void> {
-    if (!this.harness.isOpen()) await this.harness.pi();
-    else if (this.models.needsRefresh) await this.refreshModels(this.host.getConfig());
-    // If the DO was evicted mid-run and woken by its pi wake alarm, rehydrate the active run tracker
-    // so post-eviction billing, spend limits, outputSchema, and terminal settlement continue.
-    const tracker = this.activeTracker ?? this.getOrRehydrateActiveTracker();
-    if (tracker?.recovered && !tracker.settled && !tracker.pausedForInput) {
-      this.trackSubmissionSettlement(tracker, this.host.hasEventSubscribers());
-    }
+  ensureStarted(): Promise<void> {
+    return runApiEffect(this.start());
+  }
+
+  private start() {
+    return Effect.gen({ self: this }, function*() {
+      if (!this.harness.isOpen()) yield* Effect.promise(() => this.harness.pi());
+      else if (this.models.needsRefresh) yield* this.models.refreshModels(this.host.getConfig());
+      // A pi wake after eviction must reattach billing, spend limits, outputSchema and terminal settlement.
+      const tracker = this.activeTracker ?? this.getOrRehydrateActiveTracker();
+      if (tracker?.recovered && !tracker.settled && !tracker.pausedForInput) {
+        this.trackSubmissionSettlement(tracker, this.host.hasEventSubscribers());
+      }
+    });
   }
 
   private async getRootConversation(): Promise<Conversation | undefined> {
@@ -475,7 +489,7 @@ export class PiAgentEngine {
     if (!this.host.readConfigOrNull()) return null;
 
     const row = this.host.ctx.storage.sql.exec<ActiveRunRow>(
-      `SELECT id, status, actor, output_schema_json, output_schema_retries, spend_limit_usd, baseline_entry_id, pi_progress_json, agent_seg_started_at, billing_model, billing_key_scope
+      `SELECT ${ACTIVE_RUN_COLUMNS}
        FROM runs
        WHERE status IN ('running', 'input_required') AND batched_into IS NULL
        ORDER BY started_at DESC
@@ -622,7 +636,7 @@ export class PiAgentEngine {
         if (!tracker) return;
         if (environmentWaitMs > 0) tracker.usage.environmentWaitMs = (tracker.usage.environmentWaitMs ?? 0) + environmentWaitMs;
         if (bootMs > 0) tracker.usage.vmBootMs = (tracker.usage.vmBootMs ?? 0) + bootMs;
-        this.persistTrackerProgress(tracker);
+        this.progress.persistTrackerProgress(tracker);
       },
     });
   }
@@ -660,7 +674,7 @@ export class PiAgentEngine {
     const tracker = this.getOrRehydrateActiveTracker();
     if (!tracker) return;
     for (const f of files) tracker.filesChanged.add(f);
-    this.persistTrackerProgress(tracker);
+    this.progress.persistTrackerProgress(tracker);
   }
 
   /**
@@ -689,6 +703,12 @@ export class PiAgentEngine {
     );
   }
 
+  private releaseSlot(tenantStub: ReturnType<typeof getTenantStub>, runId: string): Promise<void> {
+    return tenantStub.releaseSlot(runId).catch((err: unknown) => {
+      console.warn("concurrency slot release failed", runId, err instanceof Error ? err.message : String(err));
+    });
+  }
+
   /** A bash command is about to run for up to timeoutS: the lease must outlive it. */
   private renewConcurrencySlotForCommand(timeoutS: number): void {
     const tracker = this.getOrRehydrateActiveTracker();
@@ -709,31 +729,21 @@ export class PiAgentEngine {
     if (!tracker) {
       // MONEY: standalone VM execution (e.g. workflow bash step outside an active run) must still
       // record a durable charge-owed row in SQLite and flush it to TenantDO.
-      const owed: OwedSettlement = {
-        refId: `vm:${cfg.id}:${randomId("vm", 8)}`,
-        tenantId: cfg.tenantId,
-        kind: "vm",
-        input: {
-          responseCount: 0,
-          model,
-          inputTokens: 0,
-          outputTokens: 0,
-          vmMs: billableMs,
-          vmUsd: addedCost,
-          costUsd: addedCost,
-          note: `Workflow VM ${cfg.key} (${cfg.id}) at ${size}`,
-          agentId: cfg.id,
-          ...(standaloneByok ? { byok: true } : {}),
-        },
-      };
-      return this.owe(owed);
+      return this.owe(cfg, "vm", `vm:${cfg.id}:${randomId("vm", 8)}`, {
+        model,
+        vmMs: billableMs,
+        vmUsd: addedCost,
+        costUsd: addedCost,
+        note: `Workflow VM ${cfg.key} (${cfg.id}) at ${size}`,
+        ...(standaloneByok ? { byok: true } : {}),
+      });
     }
     this.renewConcurrencySlotIfDue(tracker);
     tracker.usage.vmMs += billableMs;
     tracker.usage.vmUsd = Number(((tracker.usage.vmUsd ?? 0) + addedCost).toFixed(8));
     tracker.usage.vmMsByInstanceType = { ...tracker.usage.vmMsByInstanceType, [size]: (tracker.usage.vmMsByInstanceType?.[size] ?? 0) + billableMs };
     tracker.usage.costUsd = Number((tracker.usage.costUsd + addedCost).toFixed(8));
-    this.persistTrackerProgress(tracker);
+    this.progress.persistTrackerProgress(tracker);
   }
 
   /**
@@ -811,35 +821,24 @@ export class PiAgentEngine {
       // On the tenant's own key: counted, never billed.
       if (!tracker) return;
       tracker.usage.webSearches = (tracker.usage.webSearches ?? 0) + 1;
-      this.persistTrackerProgress(tracker);
+      this.progress.persistTrackerProgress(tracker);
       return;
     }
     const owedSeparately = !tracker || tracker.usage.byok === true;
     if (owedSeparately) {
-      const owed: OwedSettlement = {
-        refId: `search:${cfg.id}:${tracker?.runId ?? "none"}:${callId || randomId("call", 8)}`,
-        tenantId: cfg.tenantId,
-        kind: "search",
-        input: {
-          responseCount: 0,
-          model: `web_search:${provider}`,
-          inputTokens: 0,
-          outputTokens: 0,
-          vmMs: 0,
-          costUsd: priceUsd,
-          note: `Web search (${provider}) ${cfg.key} (${cfg.id})`,
-          agentId: cfg.id,
-          ...(tracker?.actor ? { actor: tracker.actor } : {}),
-        },
-      };
-      this.host.ctx.waitUntil(this.owe(owed));
+      this.host.ctx.waitUntil(this.owe(cfg, "search", `search:${cfg.id}:${tracker?.runId ?? "none"}:${callId || randomId("call", 8)}`, {
+        model: `web_search:${provider}`,
+        costUsd: priceUsd,
+        note: `Web search (${provider}) ${cfg.key} (${cfg.id})`,
+        ...(tracker?.actor ? { actor: tracker.actor } : {}),
+      }));
     }
     if (!tracker) return;
     tracker.usage.webSearches = (tracker.usage.webSearches ?? 0) + 1;
     tracker.usage.webSearchUsd = Number(((tracker.usage.webSearchUsd ?? 0) + priceUsd).toFixed(8));
     tracker.usage.costUsd = Number((tracker.usage.costUsd + priceUsd).toFixed(8));
     this.renewConcurrencySlotIfDue(tracker);
-    this.persistTrackerProgress(tracker);
+    this.progress.persistTrackerProgress(tracker);
   }
 
   /**
@@ -897,23 +896,12 @@ export class PiAgentEngine {
     }
     if (priceUsd > 0 && (!tracker || tracker.usage.byok === true)) {
       const owner = session?.ownerRunId ? readRunBilling(this.host.ctx.storage.sql, session.ownerRunId) : null;
-      const owed: OwedSettlement = {
-        refId: `browser:${cfg.id}:${tracker?.runId ?? "none"}:${callId || "call"}:${randomId("brw", 8)}`,
-        tenantId: cfg.tenantId,
-        kind: "browser",
-        input: {
-          responseCount: 0,
-          model: owner?.model && !owner.byok && isStarterCreditModel(owner.model) ? owner.model : `browser:${usage.engine}`,
-          inputTokens: 0,
-          outputTokens: 0,
-          vmMs: 0,
-          costUsd: priceUsd,
-          note: `Browser (${usage.engine}, ${ms} ms${session ? `, session closed by ${session.closedBy}, ${session.idleMs} ms idle` : ""}) ${cfg.key} (${cfg.id})`,
-          agentId: cfg.id,
-          ...(tracker?.actor ? { actor: tracker.actor } : {}),
-        },
-      };
-      this.host.ctx.waitUntil(this.owe(owed));
+      this.host.ctx.waitUntil(this.owe(cfg, "browser", `browser:${cfg.id}:${tracker?.runId ?? "none"}:${callId || "call"}:${randomId("brw", 8)}`, {
+        model: owner?.model && !owner.byok && isStarterCreditModel(owner.model) ? owner.model : `browser:${usage.engine}`,
+        costUsd: priceUsd,
+        note: `Browser (${usage.engine}, ${ms} ms${session ? `, session closed by ${session.closedBy}, ${session.idleMs} ms idle` : ""}) ${cfg.key} (${cfg.id})`,
+        ...(tracker?.actor ? { actor: tracker.actor } : {}),
+      }));
     }
     if (!tracker) return;
     tracker.usage.browserCalls = (tracker.usage.browserCalls ?? 0) + 1;
@@ -923,7 +911,7 @@ export class PiAgentEngine {
       tracker.usage.costUsd = Number((tracker.usage.costUsd + priceUsd).toFixed(8));
     }
     this.renewConcurrencySlotIfDue(tracker);
-    this.persistTrackerProgress(tracker);
+    this.progress.persistTrackerProgress(tracker);
   }
 
   /**
@@ -1095,20 +1083,8 @@ export class PiAgentEngine {
     };
   }
 
-  private accrueAgentTime(tracker: ActiveRunTracker, now?: number): void {
-    this.progress.accrueAgentTime(tracker, now);
-  }
-
   syncAgentTimeToParks(runId: string): void {
     this.progress.syncAgentTimeToParks(runId);
-  }
-
-  private persistTrackerProgress(tracker: ActiveRunTracker): void {
-    this.progress.persistTrackerProgress(tracker);
-  }
-
-  private ensureExtensionsInstalled(cfg: AgentConfig): Promise<void> {
-    return Effect.runPromise(this.extensions.ensureExtensionsInstalled(cfg));
   }
 
   /** T5: an image the model did not get is a visible run event, not only text in the request. */
@@ -1122,35 +1098,19 @@ export class PiAgentEngine {
     });
   }
 
-  private ensureMcpExtensionReady(cfg: AgentConfig): Promise<void> {
-    return Effect.runPromise(this.extensions.ensureMcpExtensionReady(cfg).pipe(Effect.mapError(toApiError)));
-  }
-
-  private resolveEnabledTools(cfg: AgentConfig) {
-    return this.extensions.resolveEnabledTools(cfg);
-  }
-
   resolveDefaultConfig(cfg: AgentConfig, defaultModel?: string): Promise<AgentConfig> {
     return Effect.runPromise(this.models.resolveDefaultConfig(cfg, defaultModel));
   }
 
   assertRunAdmission(cfg: AgentConfig, keyScope: string | null, hints?: StartRunHints): Promise<void> {
-    return Effect.runPromise(this.models.assertRunAdmission(cfg, keyScope, hints).pipe(Effect.mapError(toApiError)));
-  }
-
-  private assertPlatformLlmCredits(cfg: AgentConfig) {
-    return Effect.runPromise(this.models.assertPlatformLlmCredits(cfg).pipe(Effect.mapError(toApiError)));
-  }
-
-  private assertVmComputeCredits(cfg: AgentConfig) {
-    return Effect.runPromise(this.models.assertVmComputeCredits(cfg).pipe(Effect.mapError(toApiError)));
+    return runApiEffect(this.models.assertRunAdmission(cfg, keyScope, hints));
   }
 
   private buildAgentChange(
     cfg: AgentConfig,
     maxTurns?: number,
   ): AgentChange {
-    const enabledTools = this.resolveEnabledTools(cfg).map(({ tool }) => tool);
+    const enabledTools = this.extensions.resolveEnabledTools(cfg).map(({ tool }) => tool);
 
     const modelRef = parsePiModelRef(cfg.model, this.host.env);
     const resolvedModel = this.models.currentModels?.getModel(modelRef.provider, modelRef.modelId);
@@ -1174,10 +1134,6 @@ export class PiAgentEngine {
     });
   }
 
-  private agentChangeFingerprint(change: AgentChange): string {
-    return computeAgentChangeFingerprint(change);
-  }
-
   private activeRunRow(): { id: string; status: string; max_steps: number } | undefined {
     return this.host.ctx.storage.sql
       .exec<{ id: string; status: string; max_steps: number }>(
@@ -1195,12 +1151,12 @@ export class PiAgentEngine {
   }
 
   private async syncConversationConfig(
-    conv: NonNullable<Awaited<ReturnType<PiAgentEngine["getRootConversation"]>>>,
+    conv: Conversation,
     cfg: AgentConfig,
     maxTurns?: number,
   ): Promise<void> {
     const nextChange = this.buildAgentChange(cfg, maxTurns);
-    const nextFp = this.agentChangeFingerprint(nextChange);
+    const nextFp = agentChangeFingerprint(nextChange);
     if (nextFp !== this.lastAppliedAgentConfigFp) {
       await conv.configure(nextChange, BG);
       this.lastAppliedAgentConfigFp = nextFp;
@@ -1211,23 +1167,13 @@ export class PiAgentEngine {
    * MONEY: a platform-billed response whose cost is pending (OpenRouter reported none) or unknown is owed through the
    * outbox; TenantDO reads the exact cost afterwards, or alerts and pauses the model. Never billed at a guess.
    */
-  private async owePendingCost(cfg: AgentConfig, ev: BillingUsageEvent, key: string, actor?: string): Promise<void> {
-    await this.owe({
-      refId: `cost:${cfg.id}:${key}`,
-      tenantId: cfg.tenantId,
-      kind: "pending_cost",
-      input: {
-        responseCount: 0,
-        model: `${ev.provider}/${ev.model}`,
-        inputTokens: 0,
-        outputTokens: 0,
-        vmMs: 0,
-        costUsd: 0,
-        generationId: ev.costPending?.generationId ?? null,
-        note: `Agent ${cfg.key} (${cfg.id}) ${ev.costPending?.generationId ? `generation ${ev.costPending.generationId}` : "unpriced response"}`,
-        agentId: cfg.id,
-        ...(actor ? { actor } : {}),
-      },
+  private async owePendingCost(cfg: AgentConfig, ev: Pick<BillingUsageEvent, "provider" | "model" | "costPending">, key: string, actor?: string): Promise<void> {
+    await this.owe(cfg, "pending_cost", `cost:${cfg.id}:${key}`, {
+      model: `${ev.provider}/${ev.model}`,
+      costUsd: 0,
+      generationId: ev.costPending?.generationId ?? null,
+      note: `Agent ${cfg.key} (${cfg.id}) ${ev.costPending?.generationId ? `generation ${ev.costPending.generationId}` : "unpriced response"}`,
+      ...(actor ? { actor } : {}),
     });
   }
 
@@ -1244,22 +1190,14 @@ export class PiAgentEngine {
       const costUsd = isByok ? 0 : ev.costUsd;
       if ((ev.costPending || ev.costUnknown) && !isByok) await this.owePendingCost(cfg, ev, `compaction:${ev.taskId}${response}`);
       // MONEY: the charge-owed row is the durable record; delivery to TenantDO may fail and is retried.
-      await this.owe({
-        refId: `compaction:${cfg.id}:${ev.taskId}${response}`,
-        tenantId: cfg.tenantId,
-        kind: "compaction",
-        input: {
-          responseCount: 0,
-          model: `${ev.provider}/${ev.model}`,
-          inputTokens: ev.inputTokens,
-          outputTokens: ev.outputTokens,
-          cacheReadTokens: ev.cacheReadTokens,
-          vmMs: 0,
-          costUsd,
-          note: `Compaction ${cfg.key} (${cfg.id})`,
-          agentId: cfg.id,
-          ...(isByok ? { byok: true } : {}),
-        },
+      await this.owe(cfg, "compaction", `compaction:${cfg.id}:${ev.taskId}${response}`, {
+        model: `${ev.provider}/${ev.model}`,
+        inputTokens: ev.inputTokens,
+        outputTokens: ev.outputTokens,
+        cacheReadTokens: ev.cacheReadTokens,
+        costUsd,
+        note: `Compaction ${cfg.key} (${cfg.id})`,
+        ...(isByok ? { byok: true } : {}),
       });
       return;
     }
@@ -1279,7 +1217,7 @@ export class PiAgentEngine {
 
     if (tracker.actor) {
       this.transactionSync(() => {
-        this.persistTrackerProgress(tracker);
+        this.progress.persistTrackerProgress(tracker);
         this.host.enqueueAppWebhook(cfg.tenantId, "usage.recorded", {
           agentId: cfg.id,
           runId: tracker.runId,
@@ -1295,7 +1233,7 @@ export class PiAgentEngine {
       });
       void this.host.scheduleNextAlarm().catch((error) => console.error("scheduleNextAlarm failed", error));
     } else {
-      this.persistTrackerProgress(tracker);
+      this.progress.persistTrackerProgress(tracker);
     }
   }
 
@@ -1328,9 +1266,9 @@ export class PiAgentEngine {
     // MONEY: close the running segment (agent time stops while waiting on a human) in the same synchronous block as
     // the status flip: accrue, clear the marker and persist usage first, no await in between.
     if (tracker) {
-      this.accrueAgentTime(tracker);
+      this.progress.accrueAgentTime(tracker);
       tracker.agentSegStartedAt = null;
-      this.persistTrackerProgress(tracker);
+      this.progress.persistTrackerProgress(tracker);
     } else {
       closeRunAgentSegmentSql(this.host.ctx.storage.sql, runId);
     }
@@ -1341,15 +1279,11 @@ export class PiAgentEngine {
     let release: Promise<void> | undefined;
     if (tracker) {
       tracker.pausedForInput = true;
-      this.persistTrackerProgress(tracker);
+      this.progress.persistTrackerProgress(tracker);
       if (tracker.slotAcquired) {
         tracker.slotAcquired = false;
         const cfg = this.host.getConfig();
-        release = getTenantStub(this.host.env, cfg.tenantId)
-          .releaseSlot(runId)
-          .catch((err: unknown) => {
-            console.warn("concurrency slot release failed", runId, err instanceof Error ? err.message : String(err));
-          });
+        release = this.releaseSlot(getTenantStub(this.host.env, cfg.tenantId), runId);
       }
     }
 
@@ -1425,26 +1359,33 @@ export class PiAgentEngine {
    * Ensures the Pi root conversation exists. Idempotent: if the Pi root already
    * exists, `harness.root` is skipped.
    */
-  async ensureRoot(cfg?: AgentConfig, maxTurns?: number): Promise<{ created: boolean }> {
-    await this.ensureStarted();
-    const curCfg = cfg ?? this.host.getConfig();
-    await this.ensureExtensionsInstalled(curCfg);
+  ensureRoot(cfg?: AgentConfig, maxTurns?: number): Promise<{ created: boolean }> {
+    return runApiEffect(this.prepareRoot(cfg, maxTurns));
+  }
 
-    if (this.rootReady || this.hasPiRootConversation()) {
+  private prepareRoot(cfg?: AgentConfig, maxTurns?: number) {
+    return Effect.gen({ self: this }, function*() {
+      yield* this.start();
+      const curCfg = cfg ?? this.host.getConfig();
+      yield* this.extensions.ensureExtensionsInstalled(curCfg);
+      if (this.rootReady || this.history.hasPiRootConversation()) {
+        this.rootReady = true;
+        return { created: false };
+      }
+
+      const resolved = yield* this.models.resolveDefaultConfig(curCfg, this.models.currentModelId);
+      const initialChange = this.buildAgentChange(resolved, maxTurns);
+      const { created } = yield* Effect.promise(() => this.harness.root({ agent: initialChange }));
+      if (created) this.lastAppliedAgentConfigFp = agentChangeFingerprint(initialChange);
       this.rootReady = true;
-      return { created: false };
-    }
-
-    const initialChange = this.buildAgentChange(await this.resolveDefaultConfig(curCfg, this.models.currentModelId), maxTurns);
-    const { created } = await this.harness.root({
-      agent: initialChange,
+      return { created };
     });
-    if (created) {
-      this.lastAppliedAgentConfigFp = this.agentChangeFingerprint(initialChange);
-    }
+  }
 
-    this.rootReady = true;
-    return { created };
+  private prepareRunTools(cfg: AgentConfig, maxTurns?: number) {
+    return this.prepareRoot(cfg, maxTurns).pipe(
+      Effect.andThen(() => this.extensions.ensureMcpExtensionReady(cfg)),
+    );
   }
 
   /**
@@ -1457,12 +1398,15 @@ export class PiAgentEngine {
     messages: readonly StoredMessage[],
     opts?: { append?: boolean; compaction?: LegacyCompactionRow | null },
   ): Promise<{ imported: number; alreadyImported: boolean; messageCount: number }> {
-    cfg = await this.resolveDefaultConfig(cfg);
-    await this.ensureStarted();
-    await this.ensureExtensionsInstalled(cfg);
+    cfg = await runApiEffect(Effect.gen({ self: this }, function*() {
+      const resolved = yield* this.models.resolveDefaultConfig(cfg);
+      yield* this.start();
+      yield* this.extensions.ensureExtensionsInstalled(resolved);
+      return resolved;
+    }));
     const modelRef = parsePiModelRef(cfg.model, this.host.env);
 
-    const rootExists = this.rootReady || this.hasPiRootConversation();
+    const rootExists = this.rootReady || this.history.hasPiRootConversation();
     if (!opts?.append && rootExists) {
       this.rootReady = true;
       const existingCount = (await this.getMessageCount()) ?? 0;
@@ -1496,82 +1440,50 @@ export class PiAgentEngine {
       batches.push(currentBatch);
     }
 
-    const persistMeta = (importedMeta: ImportedEntryMeta[]) => {
-      if (importedMeta.length === 0) return;
-      this.transactionSync(() => {
-        for (const item of importedMeta) {
-          this.recordEntryMeta(item.entryId, item.runId, item.meta);
-        }
-      });
+    let imported = 0;
+    let result: Awaited<ReturnType<typeof importLegacyTranscriptToPi>> | undefined;
+    const importBatch = async (tx: Tx, convId: ConversationId, index: number) => {
+      const compaction = index === 0 ? opts?.compaction ?? null : null;
+      const batch = batches[index] ?? [];
+      result = batch.length > 0 || compaction
+        ? await importLegacyTranscriptToPi(tx, convId, compaction, batch, modelRef)
+        : undefined;
+    };
+    const recordImportedBatch = () => {
+      if (!result) return;
+      const { importedEntries, importedMeta } = result;
+      if (importedMeta.length > 0) {
+        this.transactionSync(() => {
+          for (const item of importedMeta) {
+            this.history.recordEntryMeta(item.entryId, item.runId, item.meta);
+          }
+        });
+      }
+      imported += importedEntries;
     };
 
-    let imported = 0;
     let startIndex = 0;
     if (!rootExists) {
-      const firstBatch = batches[0] ?? [];
       const initialChange = this.buildAgentChange(cfg);
-      let importedMeta: ImportedEntryMeta[] = [];
-      let batchImported = 0;
       const { created } = await this.harness.root({
         agent: initialChange,
-        init: async (tx, convId) => {
-          if (firstBatch.length > 0 || opts?.compaction) {
-            const res = await importLegacyTranscriptToPi(
-              tx,
-              convId,
-              opts?.compaction ?? null,
-              firstBatch,
-              modelRef,
-            );
-            importedMeta = res.importedMeta;
-            batchImported = res.importedEntries;
-          }
-        },
+        init: (tx, convId) => importBatch(tx, convId, 0),
       });
       if (created) {
-        this.lastAppliedAgentConfigFp = this.agentChangeFingerprint(initialChange);
-        persistMeta(importedMeta);
-        imported += batchImported;
+        this.lastAppliedAgentConfigFp = agentChangeFingerprint(initialChange);
+        recordImportedBatch();
         startIndex = 1;
       }
-      this.rootReady = true;
-    } else {
-      this.rootReady = true;
     }
+    this.rootReady = true;
 
-    if (startIndex < batches.length) {
+    const batchCount = batches.length || (opts?.compaction ? 1 : 0);
+    if (startIndex < batchCount) {
       const pi = await this.harness.pi();
-      for (let i = startIndex; i < batches.length; i++) {
-        const batch = batches[i]!;
-        if (batch.length === 0) continue;
-        let importedMeta: ImportedEntryMeta[] = [];
-        let batchImported = 0;
-        await pi.commit(async (tx) => {
-          const res = await importLegacyTranscriptToPi(
-            tx,
-            ROOT_CONVERSATION_ID,
-            i === 0 ? (opts?.compaction ?? null) : null,
-            batch,
-            modelRef,
-          );
-          importedMeta = res.importedMeta;
-          batchImported = res.importedEntries;
-        }, BG);
-        persistMeta(importedMeta);
-        imported += batchImported;
+      for (let i = startIndex; i < batchCount; i++) {
+        await pi.commit((tx) => importBatch(tx, ROOT_CONVERSATION_ID, i), BG);
+        recordImportedBatch();
       }
-    } else if (startIndex === 0 && opts?.compaction) {
-      const pi = await this.harness.pi();
-      await pi.commit(async (tx) => {
-        const res = await importLegacyTranscriptToPi(
-          tx,
-          ROOT_CONVERSATION_ID,
-          opts.compaction ?? null,
-          [],
-          modelRef,
-        );
-        imported += res.importedEntries;
-      }, BG);
     }
 
     const messageCount = (await this.getMessageCount()) ?? imported;
@@ -1580,10 +1492,6 @@ export class PiAgentEngine {
 
   private pinLegacyModel(tracker: ActiveRunTracker, cfg: AgentConfig, defaultModel?: string) {
     return Effect.runPromise(this.models.pinLegacyModel(tracker, cfg, defaultModel));
-  }
-
-  private refreshModels(cfg: AgentConfig, opts?: { keyScope?: string | null; hints?: StartRunHints }): Promise<void> {
-    return Effect.runPromise(this.models.refreshModels(cfg, opts).pipe(Effect.mapError(toApiError)));
   }
 
   private async buildUserInputWithFiles(
@@ -1652,15 +1560,11 @@ export class PiAgentEngine {
     ) {
       return;
     }
-    void this.startWatchForTracker(tracker).catch(() => {});
+    void this.progress.startWatchForTracker(tracker).catch(() => {});
   }
 
-  private syncRunEntriesFromPi(tracker: ActiveRunTracker, through?: EntryId): Promise<void> {
-    return Effect.runPromise(this.progress.syncRunEntriesFromPi(tracker, through));
-  }
-
-  private startWatchForTracker(tracker: ActiveRunTracker): Promise<void> {
-    return this.progress.startWatchForTracker(tracker);
+  private async syncRunEntriesFromPi(tracker: ActiveRunTracker, through?: EntryId): Promise<void> {
+    await Effect.runPromise(this.progress.syncRunEntriesFromPi(tracker, through));
   }
 
   private trackSubmissionSettlement(
@@ -1684,7 +1588,7 @@ export class PiAgentEngine {
 
       try {
         if (attachWatch && !tracker.watchHandle) {
-          await this.startWatchForTracker(tracker).catch(() => {});
+          await this.progress.startWatchForTracker(tracker).catch(() => {});
         }
         const result = await this.harness.wait(tracker.runId);
 
@@ -1700,9 +1604,10 @@ export class PiAgentEngine {
         await Effect.runPromise(this.progress.refreshRunSubmission(tracker));
         warnIfBoundaryMissing();
         if (tracker.baselineEntryId !== null && (result.status === "done" || result.reason !== "not_found")) {
-          // A persisted baseline can exist even if the isolate stopped before Pi accepted the prompt.
+          // Pi may still have been accepting the prompt when this isolate stopped.
           const pi = await this.harness.pi();
-          this.progress.observeFollowingRun(tracker, await pi.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BG));
+          const live = await pi.snapshot(LiveDoc, ROOT_CONVERSATION_ID, BG);
+          this.progress.observeFollowingRun(tracker, live);
           await this.syncRunEntriesFromPi(tracker);
         }
 
@@ -1784,9 +1689,7 @@ export class PiAgentEngine {
         await this.flushSettlement(`run:${tracker.runId}`);
         if (tracker.slotAcquired) {
           tracker.slotAcquired = false;
-          await tenantStub.releaseSlot(tracker.runId).catch((err: unknown) => {
-          console.warn("concurrency slot release failed", tracker.runId, err instanceof Error ? err.message : String(err));
-        });
+          await this.releaseSlot(tenantStub, tracker.runId);
         }
         if (this.activeTracker === tracker) {
           this.activeTracker = null;
@@ -1811,7 +1714,18 @@ export class PiAgentEngine {
    * Record a charge owed outside a run (compaction, dream): the row is the durable fact, then one delivery is
    * attempted right away. The row survives a failed delivery for the periodic retry.
    */
-  private owe(owed: OwedSettlement): Promise<void> {
+  private owe(
+    cfg: AgentConfig,
+    kind: Exclude<OwedSettlement["kind"], "run">,
+    refId: string,
+    charge: StandaloneCharge,
+  ): Promise<void> {
+    const owed: OwedSettlement = {
+      refId,
+      kind,
+      tenantId: cfg.tenantId,
+      input: { responseCount: 0, inputTokens: 0, outputTokens: 0, vmMs: 0, agentId: cfg.id, ...charge },
+    };
     return this.trackBillingWork(
       (async () => {
         enqueueSettlement(this.host.ctx.storage.sql, owed);
@@ -1892,10 +1806,10 @@ export class PiAgentEngine {
     try {
       const conv = await this.getRootConversation();
       if (conv) {
-        retries = await countCorrections(
+        retries = await Effect.runPromise(countCorrectionsEffect(
           (query, limit, cursor) => conv.entries(query, limit, cursor, BG),
           tracker.answerEntryId ?? undefined,
-        );
+        ));
       }
     } catch {
       // A failed scan only understates `retries`; the verdict comes from the answer itself.
@@ -1913,7 +1827,7 @@ export class PiAgentEngine {
     let didFinish = false;
     const billingCfg = this.host.readConfigOrNull();
     // MONEY: bill the final running segment (a run that ends while paused has no open segment).
-    this.accrueAgentTime(tracker, endedAt);
+    this.progress.accrueAgentTime(tracker, endedAt);
     tracker.agentSegStartedAt = null;
     this.transactionSync(() => {
       const updated = this.host.ctx.storage.sql.exec(
@@ -2061,9 +1975,7 @@ export class PiAgentEngine {
     const failImmediately = (code: string, message: string): RunRecord => {
       if (slotAcquired) {
         slotAcquired = false;
-        void tenantStub.releaseSlot(runId).catch((err: unknown) => {
-          console.warn("concurrency slot release failed", runId, err instanceof Error ? err.message : String(err));
-        });
+        void this.releaseSlot(tenantStub, runId);
       }
       let didFinish = false;
       this.transactionSync(() => {
@@ -2159,29 +2071,22 @@ export class PiAgentEngine {
         }
       }
 
-      await this.refreshModels(cfg, {
-        keyScope: effectiveScope,
-        hints: { ...(hints ?? {}), prefetchedProvider },
-      });
-      await this.ensureStarted();
-      if (!isMockModel(cfg.model)) {
-        const ref = parsePiModelRef(cfg.model, this.host.env);
-        const providerObj = this.models.currentModels?.getProvider(ref.provider);
-        const resolvedAuth = providerObj?.auth?.apiKey
-          ? await providerObj.auth.apiKey.resolve({
-              ctx: {},
-              signal: new AbortController().signal,
-            } as never)
-          : undefined;
-        if (!resolvedAuth) {
-          return failImmediately(
-            "missing_provider_key",
-            `No API key configured for provider '${ref.provider}'`,
-          );
+      const missingProvider = await runApiEffect(Effect.gen({ self: this }, function*() {
+        yield* this.models.refreshModels(cfg, { keyScope: effectiveScope, hints: { ...hints, prefetchedProvider } });
+        yield* this.start();
+        if (!isMockModel(cfg.model)) {
+          const ref = parsePiModelRef(cfg.model, this.host.env);
+          const apiKey = this.models.currentModels?.getProvider(ref.provider)?.auth?.apiKey;
+          const resolvedAuth = apiKey
+            ? yield* Effect.promise(() => apiKey.resolve({ ctx: {}, signal: new AbortController().signal } as never))
+            : undefined;
+          if (!resolvedAuth) return ref.provider;
         }
+        yield* this.prepareRunTools(cfg, maxSteps);
+      }));
+      if (missingProvider !== undefined) {
+        return failImmediately("missing_provider_key", `No API key configured for provider '${missingProvider}'`);
       }
-      await this.ensureRoot(cfg, maxSteps);
-      await this.ensureMcpExtensionReady(cfg);
 
       const { userInput, verifiedFiles } = await this.buildUserInputWithFiles(
         cfg,
@@ -2202,7 +2107,7 @@ export class PiAgentEngine {
         .toArray()[0];
 
       const baselineEntryId = this.progress.latestRootEntryId();
-      const tracker: ActiveRunTracker = {
+      const tracker = this.progress.createTracker({
         runId,
         billingModel: cfg.model,
         billingKeyScope: effectiveScope,
@@ -2213,40 +2118,10 @@ export class PiAgentEngine {
         outputSchemaRetries: params.outputSchemaRetries ?? null,
         spendLimitUsd,
         usage: isByok ? { ...emptyUsage(), byok: true } : emptyUsage(),
-        delegatedCostUsd: 0,
-        delegatedRunCosts: {},
-        reservedDelegatedCosts: {},
-        filesChanged: new Set(),
-        toolCalls: [],
-        openToolCalls: new Set(),
-        seenToolEnds: new Set(),
         baselineEntryId,
-        submissionId: null,
-        submissionFinished: false,
-        answerEntryId: null,
-        nextRunEntryId: null,
-        lastEntryId: baselineEntryId,
-        lastMessageEntryId: null,
-        generationTaskId: null,
-        generationAttempt: -1,
-        generationTextStart: 0,
-        attemptTextStart: 0,
-        partialTextLen: 0,
-        lastRepoCommit: null,
-        accumulatedText: "",
         slotAcquired,
         slotExpiresAt: slotAcquired ? Date.now() + SLOT_LEASE_TTL_MS : 0,
-        settling: false,
-        settled: false,
-        pausedForInput: false,
-        spendLimitError: null,
-        aborted: false,
-        recovered: false,
-        watchStarting: false,
-        watchHandle: null,
-        watchProcessing: null,
-        watchPromise: null,
-      };
+      });
       const started = this.transactionSync(() => {
         const updated = this.host.ctx.storage.sql.exec(
           `UPDATE runs SET status = 'running', baseline_entry_id = ?1, usage_json = ?2, agent_seg_started_at = ?4,
@@ -2275,7 +2150,7 @@ export class PiAgentEngine {
       this.provisionRepoEarly(cfg);
 
       if (this.host.hasEventSubscribers()) {
-        await this.startWatchForTracker(tracker);
+        await this.progress.startWatchForTracker(tracker);
       }
 
       const entryData: JsonObject = {
@@ -2301,9 +2176,7 @@ export class PiAgentEngine {
         }
         if (this.activeTracker.slotAcquired) {
           this.activeTracker.slotAcquired = false;
-          await tenantStub.releaseSlot(runId).catch((err: unknown) => {
-            console.warn("concurrency slot release failed", runId, err instanceof Error ? err.message : String(err));
-          });
+          await this.releaseSlot(tenantStub, runId);
         }
         this.activeTracker = null;
       }
@@ -2318,9 +2191,24 @@ export class PiAgentEngine {
     }
   }
 
+  private closePendingInputs(runId: string, status: "superseded" | "cancelled"): PendingInput[] {
+    const sql = this.host.ctx.storage.sql;
+    const pending = sql.exec<PendingInput>(
+      `SELECT id, tool_call_id, prompt_json FROM inputs WHERE run_id = ?1 AND status = 'pending'`,
+      runId,
+    ).toArray();
+    // The abort callback updates only pending inputs, so close these before aborting Pi.
+    sql.exec(
+      `UPDATE inputs SET status = ?1, pending_turn_json = NULL WHERE run_id = ?2 AND status = 'pending'`,
+      status,
+      runId,
+    );
+    return pending;
+  }
+
   private async finalizeAbortedInputs(
     runId: string,
-    inputs: Array<{ id: string; tool_call_id: string; prompt_json: string | null }>,
+    inputs: PendingInput[],
     reasonText: string,
   ): Promise<void> {
     for (const inp of inputs) {
@@ -2385,24 +2273,10 @@ export class PiAgentEngine {
     if (matching.length === 0) return [];
 
     const reasonText = "Not answered: the user sent a new message instead (next).";
-    const pendingByRun = new Map<
-      string,
-      Array<{ id: string; tool_call_id: string; prompt_json: string | null }>
-    >();
+    const pendingByRun = new Map<string, PendingInput[]>();
 
-    // Update inputs to 'superseded' BEFORE harness.abort() so handleInputCancelled never clobbers them
     for (const paused of matching) {
-      const pendingInputs = this.host.ctx.storage.sql
-        .exec<{ id: string; tool_call_id: string; prompt_json: string | null }>(
-          `SELECT id, tool_call_id, prompt_json FROM inputs WHERE run_id = ?1 AND status = 'pending'`,
-          paused.id,
-        )
-        .toArray();
-      pendingByRun.set(paused.id, pendingInputs);
-      this.host.ctx.storage.sql.exec(
-        `UPDATE inputs SET status = 'superseded', pending_turn_json = NULL WHERE run_id = ?1 AND status = 'pending'`,
-        paused.id,
-      );
+      pendingByRun.set(paused.id, this.closePendingInputs(paused.id, "superseded"));
       await this.stopActiveTrackerForAbort(paused.id);
     }
 
@@ -2449,7 +2323,7 @@ export class PiAgentEngine {
     const reattach = !tracker || tracker.runId !== runId || tracker.settled;
     if (reattach) {
       const runRow = this.host.ctx.storage.sql.exec<ActiveRunRow>(
-        `SELECT id, status, actor, output_schema_json, output_schema_retries, spend_limit_usd, baseline_entry_id, pi_progress_json, agent_seg_started_at, billing_model, billing_key_scope
+        `SELECT ${ACTIVE_RUN_COLUMNS}
          FROM runs WHERE id = ?1 LIMIT 1`,
         runId,
       ).one();
@@ -2465,22 +2339,12 @@ export class PiAgentEngine {
       tracker.slotExpiresAt = Date.now() + SLOT_LEASE_TTL_MS;
     }
 
-    if (reattach) {
-      tracker.pausedForInput = false;
-      this.activeTracker = tracker;
-      if (this.host.hasEventSubscribers()) {
-        await this.startWatchForTracker(tracker);
-      }
-      this.trackSubmissionSettlement(tracker);
-    } else {
-      tracker.pausedForInput = false;
-      if (!tracker.watchHandle && this.host.hasEventSubscribers()) {
-        await this.startWatchForTracker(tracker);
-      }
-      if (!tracker.watchPromise) {
-        this.trackSubmissionSettlement(tracker);
-      }
+    tracker.pausedForInput = false;
+    if (reattach) this.activeTracker = tracker;
+    if (!tracker.watchHandle && this.host.hasEventSubscribers()) {
+      await this.progress.startWatchForTracker(tracker);
     }
+    if (!tracker.watchPromise) this.trackSubmissionSettlement(tracker);
 
     this.host.setActiveRunId(runId);
     // MONEY: a new running segment opens here (answer or pi-owned expiry) unless a sibling tool is still parked; the marker is durable with the status flip.
@@ -2553,9 +2417,9 @@ export class PiAgentEngine {
     const tracker = this.getOrRehydrateActiveTracker();
     if (tracker?.runId !== inputRow.run_id) throw new ApiError(409, "run_changed", "The run owning this input is no longer active");
     const cfg = { ...this.host.getConfig(), model: tracker.billingModel, keyScope: tracker.billingKeyScope };
-    await this.refreshModels(cfg);
-    await this.ensureRoot(cfg);
-    await this.ensureMcpExtensionReady(cfg);
+    await runApiEffect(this.models.refreshModels(cfg).pipe(
+      Effect.andThen(() => this.prepareRunTools(cfg)),
+    ));
 
     // One answer at a time per input: the input stays pending until pi holds the answer (below).
     if (this.answeringInputs.has(inputRow.id)) {
@@ -2636,26 +2500,7 @@ export class PiAgentEngine {
       )
       .toArray();
 
-    const pendingByRun = new Map<
-      string,
-      Array<{ id: string; tool_call_id: string; prompt_json: string | null }>
-    >();
-
-    // Update pending inputs BEFORE harness.abort() so handleInputCancelled never clobbers 'superseded'
-    for (const row of activeOrPaused) {
-      const pendingInputs = this.host.ctx.storage.sql
-        .exec<{ id: string; tool_call_id: string; prompt_json: string | null }>(
-          `SELECT id, tool_call_id, prompt_json FROM inputs WHERE run_id = ?1 AND status = 'pending'`,
-          row.id,
-        )
-        .toArray();
-      pendingByRun.set(row.id, pendingInputs);
-      this.host.ctx.storage.sql.exec(
-        `UPDATE inputs SET status = ?1, pending_turn_json = NULL WHERE run_id = ?2 AND status = 'pending'`,
-        inputStatus,
-        row.id,
-      );
-    }
+    const pendingByRun = new Map(activeOrPaused.map(({ id }) => [id, this.closePendingInputs(id, inputStatus)]));
 
     const stoppedRunId = await this.stopActiveTrackerForAbort();
     if (stoppedRunId) cancelledRunIds.push(stoppedRunId);
@@ -2729,23 +2574,19 @@ export class PiAgentEngine {
   }
 
   getIdleCompactionState(_cfg?: AgentConfig): Promise<IdleCompactionState | null> {
-    return Effect.runPromise(this.compaction.getIdleCompactionState());
+    return runApiEffect(this.compaction.getIdleCompactionState());
   }
 
   runIdleCompaction(cfg: AgentConfig, latestAt: number): Promise<boolean> {
-    return Effect.runPromise(this.compaction.runIdleCompaction(cfg, latestAt));
+    return runApiEffect(this.compaction.runIdleCompaction(cfg, latestAt));
   }
 
   compactHistory(body?: CompactionInput): Promise<CompactionResult> {
-    return Effect.runPromise(this.compaction.compactHistory(body).pipe(Effect.mapError(toApiError)));
+    return runApiEffect(this.compaction.compactHistory(body));
   }
 
   resetContext(body?: CompactionInput): Promise<{ ok: true; upToSeq: number; summary: string }> {
-    return Effect.runPromise(this.compaction.resetContext(body));
-  }
-
-  private hasPiRootConversation(): boolean {
-    return this.history.hasPiRootConversation();
+    return runApiEffect(this.compaction.resetContext(body));
   }
 
   private async recordRunRepoCommit(tracker: ActiveRunTracker, cfg: AgentConfig): Promise<void> {
@@ -2761,17 +2602,8 @@ export class PiAgentEngine {
         )?.commit || null;
     }
     if (commit) {
-      this.recordEntryMeta(targetEntryId, tracker.runId, undefined, commit);
+      this.history.recordEntryMeta(targetEntryId, tracker.runId, undefined, commit);
     }
-  }
-
-  private recordEntryMeta(
-    entryId: number,
-    runId: string | null,
-    meta?: Record<string, unknown>,
-    repoCommit?: string | null,
-  ): void {
-    this.history.recordEntryMeta(entryId, runId, meta, repoCommit);
   }
 
   getHistory(opts?: {
@@ -2784,11 +2616,11 @@ export class PiAgentEngine {
   }
 
   getMessageCount(): Promise<number | null> {
-    return Effect.runPromise(this.history.getMessageCount());
+    return runApiEffect(this.history.getMessageCount());
   }
 
   planFork(atSeq?: number, activeRunId?: string | null): Promise<ForkPlan> {
-    return Effect.runPromise(this.history.planFork(atSeq, activeRunId).pipe(Effect.mapError(toApiError)));
+    return runApiEffect(this.history.planFork(atSeq, activeRunId));
   }
 
   async *exportForkPages(plan: ForkPlan): AsyncGenerator<ForkPage> {
@@ -2817,27 +2649,25 @@ export class PiAgentEngine {
       return row ? Number(row.target_id) : undefined;
     };
     let idMap = new Map<number, number>();
+    const copy = async (tx: Tx, convId: ConversationId) => {
+      if (entries.length > 0) idMap = await Effect.runPromise(copyEntriesEffect(tx, convId, entries, resolveHead));
+    };
     if (page.first) {
       cfg = await this.resolveDefaultConfig(cfg);
       sql.exec(`DELETE FROM fork_seed_idmap`);
-      await this.refreshModels(cfg);
-      await this.ensureExtensionsInstalled(cfg);
+      await runApiEffect(this.models.refreshModels(cfg).pipe(
+        Effect.andThen(() => this.extensions.ensureExtensionsInstalled(cfg)),
+      ));
       const initialChange = this.buildAgentChange(cfg);
       await this.harness.root({
         agent: initialChange,
-        init: async (tx, convId) => {
-          if (entries.length > 0) {
-            idMap = await copyPiEntriesToConversation(tx, convId, entries, resolveHead);
-          }
-        },
+        init: copy,
       });
-      this.lastAppliedAgentConfigFp = this.agentChangeFingerprint(initialChange);
+      this.lastAppliedAgentConfigFp = agentChangeFingerprint(initialChange);
       this.rootReady = true;
     } else if (entries.length > 0) {
       const pi = await this.harness.pi();
-      await pi.commit(async (tx) => {
-        idMap = await copyPiEntriesToConversation(tx, ROOT_CONVERSATION_ID, entries, resolveHead);
-      }, BG);
+      await pi.commit((tx) => copy(tx, ROOT_CONVERSATION_ID), BG);
     }
     this.transactionSync(() => {
       for (const [sourceId, targetId] of idMap) {
@@ -2850,7 +2680,7 @@ export class PiAgentEngine {
       for (const m of entryMeta ?? []) {
         const mappedId = idMap.get(m.entryId);
         if (mappedId !== undefined) {
-          this.recordEntryMeta(mappedId, m.runId, m.meta, m.repoCommit);
+          this.history.recordEntryMeta(mappedId, m.runId, m.meta, m.repoCommit);
         }
       }
       if (page.last) sql.exec(`DROP TABLE IF EXISTS fork_seed_idmap`);
@@ -2886,7 +2716,7 @@ export class PiAgentEngine {
   }
 
   getLatestMessageMeta(): Promise<{ seq: number; createdAt: number } | null> {
-    return Effect.runPromise(this.history.getLatestMessageMeta());
+    return runApiEffect(this.history.getLatestMessageMeta());
   }
 
   async executeBashStep(
@@ -2897,7 +2727,7 @@ export class PiAgentEngine {
     if (!(cfg.builtins ?? []).includes("bash")) {
       throw new ApiError(403, "tool_not_enabled", "Tool 'bash' is not enabled on this agent");
     }
-    const { isByok, model } = await this.assertVmComputeCredits(cfg);
+    const { isByok, model } = await runApiEffect(this.models.assertVmComputeCredits(cfg));
     const pendingSettlements: Promise<void>[] = [];
     let recordedBillableMs = 0;
     const execEnv = this.buildExecutionEnv({
@@ -2967,12 +2797,12 @@ export class PiAgentEngine {
     insideActiveRun = false,
   ): Promise<unknown> {
     const cfg = this.host.getConfig();
-    await this.ensureExtensionsInstalled(cfg);
-    if ((cfg.mcpServers?.length ?? 0) > 0) {
-      await this.ensureMcpExtensionReady(cfg);
-    }
+    await runApiEffect(Effect.gen({ self: this }, function*() {
+      yield* this.extensions.ensureExtensionsInstalled(cfg);
+      if (cfg.mcpServers?.length) yield* this.extensions.ensureMcpExtensionReady(cfg);
+    }));
     const snap = this.extensions.registry.snapshot();
-    const enabled = this.resolveEnabledTools(cfg);
+    const enabled = this.extensions.resolveEnabledTools(cfg);
     const entry = enabled.find((t) => t.tool.name === toolName);
     if (!entry) {
       const existsInRegistry = [...snap.tools()].some((t) => t.tool.name === toolName);
@@ -2988,7 +2818,7 @@ export class PiAgentEngine {
     if (customSpec?.client && !customSpec.url) {
       throw new ApiError(409, "tool_requires_input", `Tool '${toolName}' is executed by the client and cannot be invoked directly`);
     }
-    const vmBilling = toolName === "bash" ? await this.assertVmComputeCredits(cfg) : undefined;
+    const vmBilling = toolName === "bash" ? await runApiEffect(this.models.assertVmComputeCredits(cfg)) : undefined;
     const pendingSettlements: Promise<void>[] = [];
     const execEnv = this.buildExecutionEnv({
       standaloneByok: vmBilling?.isByok,
@@ -3030,7 +2860,7 @@ export class PiAgentEngine {
     }
   }
 
-  async consolidateDream(): Promise<{
+  consolidateDream(): Promise<{
     ok: boolean;
     path: string;
     commit: string;
@@ -3042,134 +2872,142 @@ export class PiAgentEngine {
     /** History is left for the next pass (a pass folds at most `DREAM_MAX_CHUNKS` chunks). */
     remaining: boolean;
   }> {
-    const cfg = await this.resolveDefaultConfig(this.host.getConfig());
-    // Before the model call: a read-only MEMORY.md would be refused by the lineage after it was paid for.
-    assertWorkspaceWritable(cfg.workspace, { puts: [{ path: "MEMORY.md" }] });
-    const { isByok, prefetchedProvider } = await this.assertPlatformLlmCredits(cfg);
-    const { repoId, lineage, branch } = await this.host.ensureAgentRepository();
-    const cfs = new CamelFsClient(this.host.env, cfg.tenantId);
+    return runApiEffect(Effect.gen({ self: this }, function*() {
+      const cfg = yield* this.models.resolveDefaultConfig(this.host.getConfig());
+      // Before the model call: a read-only MEMORY.md would be refused by the lineage after it was paid for.
+      assertWorkspaceWritable(cfg.workspace, { puts: [{ path: "MEMORY.md" }] });
+      const { isByok, prefetchedProvider } = yield* this.models.assertPlatformLlmCredits(cfg);
+      const { repoId, lineage, branch } = yield* Effect.promise(() => this.host.ensureAgentRepository());
+      const cfs = new CamelFsClient(this.host.env, cfg.tenantId);
 
-    let existingMemory = "";
-    try {
-      const readRes = await cfs.read(lineage, { at: branch, path: "MEMORY.md" });
-      if (readRes.content) existingMemory = readRes.content;
-    } catch {
-      // MEMORY.md doesn't exist yet
-    }
-
-    // The history this file has not seen: every message after the last pass, verbatim, oldest first (pi's public
-    // entry pages; compacted turns included). Before 2026-12, a dream read only the newest 100 messages.
-    const ref = parsePiModelRef(cfg.model, this.host.env);
-    const contextWindow = getModelContextWindow(cfg.model) ?? (ref.provider === "mock" ? 128_000 : null);
-    if (!contextWindow) {
-      throw new ApiError(502, "dream_model_window_unknown", `Dreaming needs the context window of ${cfg.model}, which is not known`);
-    }
-    const budget = dreamChunkBudgetChars({ contextWindow, maxTokens: 16_000 }, existingMemory.length);
-    const doneThrough = Number(
-      this.host.ctx.storage.sql.exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = 'dream_consolidated_through'`).toArray()[0]?.v ?? 0,
-    );
-    await this.ensureStarted();
-    const conv = await this.getRootConversation();
-    const lines: string[] = [];
-    const seqs: number[] = [];
-    let cursor: import("@earendil-works/pi-durable").Cursor | undefined;
-    let run: string | null = null;
-    let more = false;
-    if (conv) {
-      for (;;) {
-        const page = await conv.entries({ order: "ascending", minEntryId: (doneThrough + 1) as EntryId }, 128, cursor, BG);
-        for (const e of page.items) {
-          const m = mapPiHistoryMessage(e, undefined, run);
-          if (!m) continue;
-          if (m.role === "user") run = m.runId;
-          const c = m.content as { text?: string; toolCalls?: Array<{ name: string; argumentsJson: string }>; toolName?: string };
-          let text = c.text ?? "";
-          if (m.role === "assistant" && c.toolCalls?.length) {
-            text = [text, ...c.toolCalls.map((t) => `[tool call ${t.name}] ${t.argumentsJson.slice(0, 500)}`)].filter(Boolean).join("\n");
-          }
-          if (!text.trim() || (m.role !== "user" && m.role !== "assistant" && m.role !== "tool")) continue;
-          lines.push(dreamItemLine({ seq: m.seq, role: m.role, createdAt: m.createdAt, text, toolName: c.toolName }));
-          seqs.push(m.seq);
+      const existingMemory = yield* Effect.promise(async () => {
+        try {
+          return (await cfs.read(lineage, { at: branch, path: "MEMORY.md" })).content || "";
+        } catch {
+          return "";
         }
-        if (!page.next || page.items.length === 0) break;
-        cursor = page.next;
-        // Stop reading once this pass has its chunks: the rest waits for the next pass.
-        if (lines.reduce((n, l) => n + l.length + 2, 0) > budget * DREAM_MAX_CHUNKS) {
-          more = true;
-          break;
-        }
-      }
-    }
-    const allChunks = dreamChunks(lines, budget);
-    const chunks = allChunks.slice(0, DREAM_MAX_CHUNKS);
-    more ||= allChunks.length > chunks.length;
-    const lastSeq = chunks.length ? seqs[chunks.slice(0, chunks.length).reduce((n, c) => n + c.length, 0) - 1]! : doneThrough;
-
-    const prefetchedCredentials = prefetchedCredentialsFor(this.host.env, cfg.model, cfg.keyScope, prefetchedProvider);
-    let memory = existingMemory;
-    for (let i = 0; i < chunks.length; i++) {
-      const completion = await completePiModel({
-        env: this.host.env,
-        tenantId: cfg.tenantId,
-        agentId: cfg.id,
-        definitionSlug: cfg.definition ?? "",
-        billingMode: isByok ? "byok" : "platform",
-        model: cfg.model,
-        keyScope: cfg.keyScope ?? null,
-        prefetchedCredentials,
-        instructions: DREAM_SYSTEM_PROMPT,
-        messages: [
-          {
-            role: "user",
-            content: dreamUserPrompt(memory, chunks[i]!, i + 1, chunks.length, more),
-            timestamp: Date.now(),
-          },
-        ],
       });
-      // MONEY: each chunk's charge is recorded as soon as its call returns, before the next call or the write.
-      await this.oweDreamCompletion(cfg, completion, isByok);
-      const next = cleanMemoryDoc(completion.text);
-      if (!next) {
-        throw new ApiError(502, "dream_empty", "The model answered an empty MEMORY.md; nothing was written");
+
+      // The history this file has not seen: every message after the last pass, verbatim, oldest first (pi's public
+      // entry pages; compacted turns included). Before 2026-12, a dream read only the newest 100 messages.
+      const ref = parsePiModelRef(cfg.model, this.host.env);
+      const contextWindow = getModelContextWindow(cfg.model) ?? (ref.provider === "mock" ? 128_000 : null);
+      if (!contextWindow) {
+        throw new ApiError(502, "dream_model_window_unknown", `Dreaming needs the context window of ${cfg.model}, which is not known`);
       }
-      memory = next;
-    }
-    const finalDoc = memory.trim() || "# Consolidated Agent Memory";
+      const budget = dreamChunkBudgetChars({ contextWindow, maxTokens: 16_000 }, existingMemory.length);
+      const doneThrough = Number(
+        this.host.ctx.storage.sql.exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = 'dream_consolidated_through'`).toArray()[0]?.v ?? 0,
+      );
+      yield* this.start();
+      const conv = yield* Effect.promise(() => this.getRootConversation());
+      const lines: string[] = [];
+      const seqs: number[] = [];
+      let cursor: import("@earendil-works/pi-durable").Cursor | undefined;
+      let run: string | null = null;
+      let more = false;
+      if (conv) {
+        for (;;) {
+          const page = yield* Effect.promise(() => conv.entries({ order: "ascending", minEntryId: (doneThrough + 1) as EntryId }, 128, cursor, BG));
+          for (const e of page.items) {
+            const m = mapPiHistoryMessage(e, undefined, run);
+            if (!m) continue;
+            if (m.role === "user") run = m.runId;
+            const c = m.content as { text?: string; toolCalls?: Array<{ name: string; argumentsJson: string }>; toolName?: string };
+            let text = c.text ?? "";
+            if (m.role === "assistant" && c.toolCalls?.length) {
+              text = [text, ...c.toolCalls.map((t) => `[tool call ${t.name}] ${t.argumentsJson.slice(0, 500)}`)].filter(Boolean).join("\n");
+            }
+            if (!text.trim() || (m.role !== "user" && m.role !== "assistant" && m.role !== "tool")) continue;
+            lines.push(dreamItemLine({ seq: m.seq, role: m.role, createdAt: m.createdAt, text, toolName: c.toolName }));
+            seqs.push(m.seq);
+          }
+          if (!page.next || page.items.length === 0) break;
+          cursor = page.next;
+          // Stop reading once this pass has its chunks: the rest waits for the next pass.
+          if (lines.reduce((n, l) => n + l.length + 2, 0) > budget * DREAM_MAX_CHUNKS) {
+            more = true;
+            break;
+          }
+        }
+      }
+      const allChunks = dreamChunks(lines, budget);
+      const chunks = allChunks.slice(0, DREAM_MAX_CHUNKS);
+      more ||= allChunks.length > chunks.length;
+      const lastSeq = chunks.length ? seqs[chunks.reduce((n, c) => n + c.length, 0) - 1]! : doneThrough;
 
-    const writeOut = await cfs.write(lineage, {
-      ref: branch,
-      holder: cfg.id,
-      author: `agent:${cfg.id}`,
-      message: "dream: consolidate MEMORY.md",
-      puts: [{ path: "MEMORY.md", content: finalDoc + "\n", mode: 0o644 }],
-    });
+      const prefetchedCredentials = prefetchedCredentialsFor(this.host.env, cfg.model, cfg.keyScope, prefetchedProvider);
+      let memory = existingMemory;
+      for (let i = 0; i < chunks.length; i++) {
+        const completion = yield* completePiModelEffect({
+          env: this.host.env,
+          tenantId: cfg.tenantId,
+          agentId: cfg.id,
+          definitionSlug: cfg.definition ?? "",
+          billingMode: isByok ? "byok" : "platform",
+          model: cfg.model,
+          keyScope: cfg.keyScope ?? null,
+          prefetchedCredentials,
+          instructions: DREAM_SYSTEM_PROMPT,
+          messages: [
+            {
+              role: "user",
+              content: dreamUserPrompt(memory, chunks[i]!, i + 1, chunks.length, more),
+              timestamp: Date.now(),
+            },
+          ],
+        }).pipe(Effect.catch((error) => {
+          // Preserve the raw failure exposed by the former completion Promise.
+          if (error._tag === "InternalDefectError" && error.code === "internal_error" && error.legacyStatus === undefined) {
+            return Effect.die(error.cause);
+          }
+          return Effect.fail(error);
+        }));
+        // MONEY: each chunk's charge is recorded as soon as its call returns, before the next call or the write.
+        yield* Effect.promise(() => this.oweDreamCompletion(cfg, completion, isByok));
+        const next = cleanMemoryDoc(completion.text);
+        if (!next) {
+          throw new ApiError(502, "dream_empty", "The model answered an empty MEMORY.md; nothing was written");
+        }
+        memory = next;
+      }
+      const finalDoc = memory.trim() || "# Consolidated Agent Memory";
 
-    const tenantStub = getTenantStub(this.host.env, cfg.tenantId);
-    void tenantStub.updateRepoCommit(repoId, writeOut.commit).catch(() => {});
+      const writeOut = yield* Effect.promise(() => cfs.write(lineage, {
+        ref: branch,
+        holder: cfg.id,
+        author: `agent:${cfg.id}`,
+        message: "dream: consolidate MEMORY.md",
+        puts: [{ path: "MEMORY.md", content: finalDoc + "\n", mode: 0o644 }],
+      }));
 
-    this.host.ctx.storage.sql.exec(
-      `INSERT OR REPLACE INTO runtime_kv (k, v) VALUES ('dream_consolidated_through', ?1)`,
-      String(lastSeq),
-    );
-    this.host.ctx.storage.sql.exec(`INSERT OR REPLACE INTO runtime_kv (k, v) VALUES ('memory_file_written', '1')`);
+      const tenantStub = getTenantStub(this.host.env, cfg.tenantId);
+      void tenantStub.updateRepoCommit(repoId, writeOut.commit).catch(() => {});
 
-    this.host.recordAndBroadcastEvent(null, "dream_completed", {
-      path: "MEMORY.md",
-      commit: writeOut.commit,
-      chunks: chunks.length,
-      consolidatedThrough: lastSeq,
-      remaining: more,
-    });
+      this.host.ctx.storage.sql.exec(
+        `INSERT OR REPLACE INTO runtime_kv (k, v) VALUES ('dream_consolidated_through', ?1)`,
+        String(lastSeq),
+      );
+      this.host.ctx.storage.sql.exec(`INSERT OR REPLACE INTO runtime_kv (k, v) VALUES ('memory_file_written', '1')`);
 
-    return {
-      ok: true,
-      path: "MEMORY.md",
-      commit: writeOut.commit,
-      summary: finalDoc,
-      chunks: chunks.length,
-      consolidatedThrough: lastSeq,
-      remaining: more,
-    };
+      this.host.recordAndBroadcastEvent(null, "dream_completed", {
+        path: "MEMORY.md",
+        commit: writeOut.commit,
+        chunks: chunks.length,
+        consolidatedThrough: lastSeq,
+        remaining: more,
+      });
+
+      return {
+        ok: true,
+        path: "MEMORY.md",
+        commit: writeOut.commit,
+        summary: finalDoc,
+        chunks: chunks.length,
+        consolidatedThrough: lastSeq,
+        remaining: more,
+      };
+    }));
   }
 
   /** True once a dream wrote MEMORY.md: the system prompt then says it exists (`MEMORY_FILE_PROMPT_LINE`). */
@@ -3179,34 +3017,26 @@ export class PiAgentEngine {
 
   private async oweDreamCompletion(
     cfg: AgentConfig,
-    completion: Awaited<ReturnType<typeof completePiModel>>,
+    completion: Effect.Success<ReturnType<typeof completePiModelEffect>>,
     isByok: boolean,
   ): Promise<void> {
     const dreamCostUsd = isByok ? 0 : completion.costUsd;
     if ((completion.costPending || completion.costUnknown) && !isByok) {
       await this.owePendingCost(
         cfg,
-        { provider: completion.message.provider, model: completion.message.model, costPending: completion.costPending } as BillingUsageEvent,
+        { provider: completion.message.provider, model: completion.message.model, costPending: completion.costPending },
         `dream:${randomId("drm", 8)}`,
       );
     }
     if (completion.inputTokens > 0 || completion.outputTokens > 0 || dreamCostUsd > 0) {
-      await this.owe({
-        refId: `dream:${cfg.id}:${randomId("drm", 8)}`,
-        tenantId: cfg.tenantId,
-        kind: "dream",
-        input: {
-          responseCount: 0,
-          model: cfg.model,
-          inputTokens: completion.inputTokens,
-          outputTokens: completion.outputTokens,
-          cacheReadTokens: completion.cacheReadTokens,
-          vmMs: 0,
-          costUsd: dreamCostUsd,
-          note: `Dream ${cfg.key} (${cfg.id})`,
-          agentId: cfg.id,
-          ...(isByok ? { byok: true } : {}),
-        },
+      await this.owe(cfg, "dream", `dream:${cfg.id}:${randomId("drm", 8)}`, {
+        model: cfg.model,
+        inputTokens: completion.inputTokens,
+        outputTokens: completion.outputTokens,
+        cacheReadTokens: completion.cacheReadTokens,
+        costUsd: dreamCostUsd,
+        note: `Dream ${cfg.key} (${cfg.id})`,
+        ...(isByok ? { byok: true } : {}),
       });
     }
   }

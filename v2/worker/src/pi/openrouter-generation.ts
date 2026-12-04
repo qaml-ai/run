@@ -18,7 +18,7 @@ const GenerationBody = Schema.fromJsonString(Schema.Struct({
   data: Schema.Struct({ total_cost: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)) }),
 }));
 
-export const fetchOpenRouterGenerationCostEffect = Effect.fn("OpenRouter.fetchGenerationCost")(function*(
+const generationCost = Effect.fn("OpenRouter.fetchGenerationCost")(function*(
   apiKey: string,
   generationId: string,
 ) {
@@ -51,7 +51,7 @@ export function fetchOpenRouterGenerationCost(
   const layer = fetchImpl
     ? EgressHttpClient.testLayer((input, init) => fetchImpl(input instanceof URL ? input.toString() : input, init))
     : EgressHttpClient.layer;
-  return Effect.runPromise(fetchOpenRouterGenerationCostEffect(apiKey, generationId).pipe(
+  return Effect.runPromise(generationCost(apiKey, generationId).pipe(
     Effect.provide(layer),
     Effect.orElseSucceed(() => null),
   ));

@@ -93,27 +93,6 @@ class PiTranscriptWriteError extends Schema.TaggedError<PiTranscriptWriteError>(
 const appendPiEntry = <A>(append: () => PromiseLike<A>) =>
   Effect.tryPromise({ try: append, catch: (cause) => new PiTranscriptWriteError({ cause }) });
 
-function sanitizeLoneSurrogates(text: string): string {
-  let out = "";
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    if (code >= 0xd800 && code <= 0xdbff) {
-      const next = i + 1 < text.length ? text.charCodeAt(i + 1) : 0;
-      if (next >= 0xdc00 && next <= 0xdfff) {
-        out += text[i]! + text[i + 1]!;
-        i++;
-      } else {
-        out += "\ufffd";
-      }
-    } else if (code >= 0xdc00 && code <= 0xdfff) {
-      out += "\ufffd";
-    } else {
-      out += text[i]!;
-    }
-  }
-  return out;
-}
-
 function safeParseToolArgs(tc: ToolCallInvocation): JsonObject {
   const rawJson =
     typeof tc.argumentsJson === "string" && tc.argumentsJson.length > 0
@@ -125,7 +104,7 @@ function safeParseToolArgs(tc: ToolCallInvocation): JsonObject {
     return {
       _truncated: true,
       originalLength: rawJson.length,
-      preview: sanitizeLoneSurrogates(rawJson.slice(0, TRUNCATED_TOOL_CALL_PREVIEW_LENGTH)),
+      preview: rawJson.slice(0, TRUNCATED_TOOL_CALL_PREVIEW_LENGTH).toWellFormed(),
     };
   }
   if (tc.argumentsJson) {
@@ -147,7 +126,7 @@ function safeParseToolArgs(tc: ToolCallInvocation): JsonObject {
 function formatUserMessageContent(msg: StoredMessage): string {
   const files = msg.content.files;
   const textParts: string[] = [];
-  if (msg.content.text) textParts.push(sanitizeLoneSurrogates(msg.content.text));
+  if (msg.content.text) textParts.push(msg.content.text.toWellFormed());
   if (files?.length) {
     for (const file of files) {
       textParts.push(
@@ -178,6 +157,28 @@ const importLegacyTranscriptEffect = Effect.fn("PiTranscript.importLegacyTranscr
       importedMeta.push({ entryId: Number(entryId), runId: msg.runId, ...(meta ? { meta } : {}) });
     }
   };
+
+  const appendAssistant = Effect.fnUntraced(function*(
+    msg: StoredMessage,
+    content: AssistantMessage["content"],
+    stopReason: "stop" | "toolUse",
+  ) {
+    const assistantMsg: AssistantMessage = {
+      role: "assistant",
+      content,
+      api: "openai-responses",
+      provider: modelRef.provider,
+      model: modelRef.modelId,
+      usage: ZERO_USAGE,
+      stopReason,
+      timestamp: msg.createdAt || (yield* Clock.currentTimeMillis),
+    };
+    const appended = yield* appendPiEntry(() => tx.appendEntry(AssistantEntry, conversationId, {
+      model: [assistantMsg],
+    }));
+    recordMeta(appended.id, msg);
+    importedEntries++;
+  });
 
   if (legacyCompaction) {
     const trimmedSummary = legacyCompaction.summary.trim();
@@ -240,22 +241,8 @@ const importLegacyTranscriptEffect = Effect.fn("PiTranscript.importLegacyTranscr
     if (msg.role === "assistant") {
       const rawCalls = msg.content.toolCalls ?? [];
       if (rawCalls.length === 0) {
-        const text = sanitizeLoneSurrogates(msg.content.text ?? "");
-        const assistantMsg: AssistantMessage = {
-          role: "assistant",
-          content: [{ type: "text", text }],
-          api: "openai-responses",
-          provider: modelRef.provider,
-          model: modelRef.modelId,
-          usage: ZERO_USAGE,
-          stopReason: "stop",
-          timestamp: msg.createdAt || (yield* Clock.currentTimeMillis),
-        };
-        const appended = yield* appendPiEntry(() => tx.appendEntry(AssistantEntry, conversationId, {
-          model: [assistantMsg],
-        }));
-        recordMeta(appended.id, msg);
-        importedEntries++;
+        const text = (msg.content.text ?? "").toWellFormed();
+        yield* appendAssistant(msg, [{ type: "text", text }], "stop");
         continue;
       }
 
@@ -276,7 +263,7 @@ const importLegacyTranscriptEffect = Effect.fn("PiTranscript.importLegacyTranscr
       const pairedCalls = rawCalls.filter((c) => !pendingCallIds.has(c.id));
       const contentBlocks: (TextContent | ToolCall)[] = [];
       if (msg.content.text) {
-        contentBlocks.push({ type: "text", text: sanitizeLoneSurrogates(msg.content.text) });
+        contentBlocks.push({ type: "text", text: msg.content.text.toWellFormed() });
       }
       for (const tc of pairedCalls) {
         contentBlocks.push({
@@ -288,26 +275,12 @@ const importLegacyTranscriptEffect = Effect.fn("PiTranscript.importLegacyTranscr
       }
 
       if (contentBlocks.length > 0) {
-        const assistantMsg: AssistantMessage = {
-          role: "assistant",
-          content: contentBlocks,
-          api: "openai-responses",
-          provider: modelRef.provider,
-          model: modelRef.modelId,
-          usage: ZERO_USAGE,
-          stopReason: pairedCalls.length > 0 ? "toolUse" : "stop",
-          timestamp: msg.createdAt || (yield* Clock.currentTimeMillis),
-        };
-        const appended = yield* appendPiEntry(() => tx.appendEntry(AssistantEntry, conversationId, {
-          model: [assistantMsg],
-        }));
-        recordMeta(appended.id, msg);
-        importedEntries++;
+        yield* appendAssistant(msg, contentBlocks, pairedCalls.length > 0 ? "toolUse" : "stop");
       }
 
       for (const resMsg of pairedResults) {
         const textParts: string[] = [];
-        if (resMsg.content.text) textParts.push(sanitizeLoneSurrogates(resMsg.content.text));
+        if (resMsg.content.text) textParts.push(resMsg.content.text.toWellFormed());
         if (resMsg.content.toolImages?.length) {
           for (const img of resMsg.content.toolImages) {
             textParts.push(
@@ -372,7 +345,8 @@ export function unwrapCompactionSummary(raw: string): string {
   return trimmed;
 }
 
-const copyEntriesEffect = Effect.fn("PiTranscript.copyEntries")(function*(
+/** Copies entries into the fork's transaction, resolving heads that point to a previously seeded page. */
+export const copyEntriesEffect = Effect.fn("PiTranscript.copyEntries")(function*(
   tx: Tx,
   conversationId: ConversationId,
   entries: readonly EntryRecord[],
@@ -403,38 +377,12 @@ const copyEntriesEffect = Effect.fn("PiTranscript.copyEntries")(function*(
     numIdMap.set(Number(entry.id), Number(appended.id));
   }
   return numIdMap;
-});
+}, Effect.mapError((error: PiTranscriptWriteError) => error.cause));
 
-/**
- * Copies `pi-durable` entries from a source AgentDO into a forked AgentDO's root conversation,
- * inside `harness.root({ agent, init })` for the first page and `pi.commit` for the rest. A fork is
- * copied in pages, so a `head` that points at an entry from an earlier page is resolved through
- * `resolveHead` (the durable source→target id map the forked DO keeps while seeding).
- */
-export function copyPiEntriesToConversation(
-  tx: Tx,
-  conversationId: ConversationId,
-  entries: readonly EntryRecord[],
-  resolveHead?: (sourceId: number) => number | undefined,
-): Promise<Map<number, number>> {
-  return Effect.runPromise(copyEntriesEffect(tx, conversationId, entries, resolveHead).pipe(
-    Effect.mapError(error => error.cause),
-  ));
-}
-
-function extractTextFromUserContent(
+function extractTextContent(
   content: string | readonly (TextContent | ImageContent)[],
 ): string {
   if (typeof content === "string") return content;
-  return content
-    .filter((b): b is TextContent => b.type === "text" && typeof b.text === "string")
-    .map((b) => b.text)
-    .join("\n");
-}
-
-function extractTextFromToolContent(
-  content: readonly (TextContent | ImageContent)[],
-): string {
   return content
     .filter((b): b is TextContent => b.type === "text" && typeof b.text === "string")
     .map((b) => b.text)
@@ -466,7 +414,7 @@ export interface PiEntryMetadata {
 export function mapPiHistoryCompaction(entry: EntryRecord): MappedHistoryResult["compaction"] {
   const seq = Number(entry.id);
   const msg = entry.model?.[0];
-  const text = msg?.role === "user" ? extractTextFromUserContent(msg.content) : "";
+  const text = msg?.role === "user" ? extractTextContent(msg.content) : "";
   if (CompactionEntry.is(entry)) {
     return {
       id: `cmp_${seq}`,
@@ -490,7 +438,7 @@ export function mapPiHistoryMessage(
   if (isUserContentEntry(entry)) {
     const msg = entry.model?.[0];
     if (!msg || msg.role !== "user") return null;
-    const text = extractTextFromUserContent(msg.content);
+    const text = extractTextContent(msg.content);
     const nativeData = CamelRunUserEntry.is(entry)
       ? (entry.data as CamelRunUserEntryData | undefined)
       : undefined;
@@ -568,7 +516,7 @@ export function mapPiHistoryMessage(
     const msg = entry.model?.[0];
     if (!msg || msg.role !== "toolResult") return null;
     const hasMeta = Boolean(em?.meta && Object.keys(em.meta).length > 0);
-    const text = extractTextFromToolContent(msg.content);
+    const text = extractTextContent(msg.content);
     const imageBlocks = msg.content.filter(
       (b): b is ImageContent => b.type === "image" && typeof b.mimeType === "string",
     );

@@ -140,6 +140,25 @@ export type DescendingEntryReader = (
 const SCAN_PAGE = 32;
 const SCAN_MAX_PAGES = 16;
 
+/** Visits bounded transcript pages newest first, stopping as soon as a visitor reaches its boundary. */
+export const scanRecentEntries = Effect.fn("PiTranscript.scanRecentEntries")(function*(
+  read: DescendingEntryReader,
+  maxPages: number,
+  visit: (entry: EntryRecord) => boolean,
+  maxEntryId?: EntryId,
+) {
+  const query = { order: "descending" as const, ...(maxEntryId === undefined ? {} : { maxEntryId }) };
+  let cursor: Cursor | undefined;
+  for (let pages = 0; pages < maxPages; pages++) {
+    const page = yield* legacy(() => read(query, SCAN_PAGE, cursor));
+    for (const entry of page.items) {
+      if (!visit(entry)) return;
+    }
+    if (!page.next) return;
+    cursor = page.next;
+  }
+});
+
 function userText(entry: EntryRecord): string | null {
   const message = entry.model?.[0];
   if (message?.role !== "user") return null;
@@ -159,24 +178,15 @@ export const countCorrectionsEffect = Effect.fn("OutputGrader.countCorrections")
   marker = CORRECTION_MARKER,
 ) {
   let count = 0;
-  let cursor: Cursor | undefined;
-  for (let pages = 0; pages < SCAN_MAX_PAGES; pages++) {
-    const page = yield* legacy(() => read({ order: "descending", ...(maxEntryId === undefined ? {} : { maxEntryId }) }, SCAN_PAGE, cursor));
-    for (const entry of page.items) {
-      const text = userText(entry);
-      if (text === null) continue;
-      if (!text.startsWith(marker)) return count;
-      count += 1;
-    }
-    if (!page.next) break;
-    cursor = page.next;
-  }
+  yield* scanRecentEntries(read, SCAN_MAX_PAGES, (entry) => {
+    const text = userText(entry);
+    if (text === null) return true;
+    if (!text.startsWith(marker)) return false;
+    count++;
+    return true;
+  }, maxEntryId);
   return count;
 });
-
-export function countCorrections(read: DescendingEntryReader, maxEntryId?: EntryId, marker = CORRECTION_MARKER): Promise<number> {
-  return runLegacy(countCorrectionsEffect(read, maxEntryId, marker));
-}
 
 /** What the host tells the grader about the active run. `null`: not graded (no `outputSchema`). */
 export interface OutputGradingConfig {

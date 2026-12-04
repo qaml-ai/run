@@ -18,16 +18,13 @@ import { assertUrlHostAllowed, type NetworkPolicy } from "../lib/network-policy.
 import { CHARS_PER_TOKEN, domainRefusal, urlNotAllowed, type WebToolsPolicy } from "../lib/web-tool-policy.ts";
 import { assertWorkspaceWritable } from "../lib/workspace-access.ts";
 import { ApiError, type AgentConfig, type CustomToolSpec, type Env } from "../types.ts";
+import { writeWorkspaceFiles } from "./camelfs-env.ts";
 
 const MAX_WEB_FETCH_REDIRECTS = 5;
 const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
+const isFiniteNumber = Schema.is(Schema.Finite);
 
-class PiToolRequestError extends Schema.TaggedError<PiToolRequestError>()("PiToolRequestError", {
-  cause: Schema.Defect(),
-}) {}
-
-const request = <A>(run: () => PromiseLike<A>) =>
-  Effect.tryPromise({ try: run, catch: (cause) => new PiToolRequestError({ cause }) });
+const request = <A>(run: () => PromiseLike<A>) => Effect.tryPromise({ try: run, catch: (cause) => cause });
 
 /**
  * Reads at most `maxBytes` from a response body without throwing `ResponseTooLargeError`,
@@ -78,7 +75,7 @@ const webFetch = Effect.fn("PiTools.webFetch")(function*(
   opts?: WebFetchOptions,
 ) {
   const requested =
-    typeof args.maxChars === "number" && Number.isFinite(args.maxChars) && args.maxChars > 0
+    isFiniteNumber(args.maxChars) && args.maxChars > 0
       ? Math.min(Math.floor(args.maxChars), 512_000)
       : 16_000;
   // `maxContentTokens` caps what a call returns, whatever the model asks for (by characters: CHARS_PER_TOKEN each).
@@ -122,7 +119,7 @@ export function executeWebFetch(
   args: { url: string; maxChars?: number },
   opts?: WebFetchOptions,
 ): Promise<{ url: string; status: number; contentType: string; body: string }> {
-  return Effect.runPromise(webFetch(args, opts).pipe(Effect.mapError(error => error.cause)));
+  return Effect.runPromise(webFetch(args, opts));
 }
 
 export interface WebhookToolCallOptions {
@@ -140,7 +137,7 @@ const callWebhook = Effect.fn("PiTools.callWebhook")(function*(
   payload: Record<string, unknown>,
   opts: WebhookToolCallOptions,
 ) {
-  const safeUrl = yield* assertSafeWebhookUrlEffect(spec.url, opts.env);
+  const safeUrl = yield* Effect.mapError(assertSafeWebhookUrlEffect(spec.url, opts.env), toApiError);
   const fetcher: Fetcher = opts.fetcher ?? fetch;
   // Sealed header values (V2-L16) are opened for this request only.
   const headers = yield* request(() =>
@@ -166,9 +163,7 @@ export function callWebhookTool(
   payload: Record<string, unknown>,
   opts: WebhookToolCallOptions,
 ): Promise<{ status: number; ok: boolean; text: string }> {
-  return Effect.runPromise(callWebhook(spec, payload, opts).pipe(
-    Effect.mapError(error => error._tag === "PiToolRequestError" ? error.cause : toApiError(error)),
-  ));
+  return Effect.runPromise(callWebhook(spec, payload, opts));
 }
 
 export async function executeWebhookTool(
@@ -232,17 +227,16 @@ export function createCodemodeFsGlobals(opts: CodemodeFsGlobalsOptions): Codemod
         const content = String(tuple[1] ?? "");
         // The lineage refuses it too (every write by this agent is checked there); this names the path first.
         assertWorkspaceWritable(cfg.workspace, { puts: [{ path: filePath }] });
-        const { repoId, lineage, branch } = await opts.ensureAgentRepository();
+        const repo = await opts.ensureAgentRepository();
         const cfs = new CamelFsClient(opts.env, cfg.tenantId);
-        const out = await cfs.write(lineage, {
-          ref: branch,
-          holder: cfg.id,
-          author: `agent:${cfg.id}`,
+        const out = await writeWorkspaceFiles(cfs, repo, {
+          agentId: cfg.id,
+          onFilesChanged: (files) => opts.onFilesChanged(files),
+          onRepoCommit: (repoId, commit) => opts.onRepoCommit(cfg.tenantId, repoId, commit),
+        }, {
           message: `codemode write ${filePath}`,
           puts: [{ path: filePath, content, mode: 0o644 }],
         });
-        opts.onFilesChanged(out.changed);
-        await opts.onRepoCommit(cfg.tenantId, repoId, out.commit);
         return JSON.parse(JSON.stringify(out));
       },
     },

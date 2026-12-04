@@ -170,11 +170,7 @@ const SUMMARIZATION_SYSTEM_PROMPT = `You are a context summarization assistant. 
 
 Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.`;
 
-const SUMMARIZATION_PROMPT = `The messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked "truncated by camelRun" were cut for size; summarize what they show and keep their exact identifiers.
-
-Use this EXACT format:
-
-## Goal
+const SUMMARY_FORMAT = `## Goal
 [What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]
 
 ## Constraints & Preferences
@@ -199,15 +195,39 @@ Use this EXACT format:
 
 ## Critical Context
 - [Any data, examples, or references needed to continue]
-- [Or "(none)" if not applicable]
+- [Or "(none)" if not applicable]`;
+
+const SUMMARIZATION_PROMPT = `The messages above are a part of a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work. If an earlier summary is given, preserve its information and fold the newer messages into it. Items marked "truncated by camelRun" were cut for size; summarize what they show and keep their exact identifiers.
+
+Use this EXACT format:
+
+${SUMMARY_FORMAT}
 
 Keep each section concise. Preserve exact file paths, function names, and error messages.`;
+
+function summaryFocus(instructions?: string): string {
+  const focus = instructions?.trim();
+  return focus ? `\n\nAdditional focus: ${focus}` : "";
+}
+
+const PREFIX_PRESERVING_COMPACTION_PROMPT = `STOP. Do NOT call any tools. Do NOT continue the conversation or answer any pending questions.
+
+Your ONLY task right now is to create a structured context checkpoint summary of the conversation above so that another turn can seamlessly continue the work. If the conversation starts with an earlier <summary>, preserve its still-relevant information and fold the newer messages into it.
+
+Output ONLY the structured summary using this EXACT format:
+
+${SUMMARY_FORMAT}
+
+Keep each section concise. Preserve exact file paths, function names, identifiers, and error messages. Do NOT call any tools.`;
+
+export function buildPrefixPreservingCompactionPrompt(instructions?: string): string {
+  return `${PREFIX_PRESERVING_COMPACTION_PROMPT}${summaryFocus(instructions)}`;
+}
 
 /** The user message of one chunk's request. */
 export function chunkPrompt(chunk: readonly string[], previous: string | undefined, part: number, instructions?: string): string {
   const earlier = previous === undefined ? "" : `<earlier-summary>\n${previous}\n</earlier-summary>\n\n`;
-  const focus = instructions?.trim() ? `\n\nAdditional focus: ${instructions.trim()}` : "";
-  return `${earlier}<conversation part="${part}">\n${chunk.join("\n\n")}\n</conversation>\n\n${SUMMARIZATION_PROMPT}${focus}`;
+  return `${earlier}<conversation part="${part}">\n${chunk.join("\n\n")}\n</conversation>\n\n${SUMMARIZATION_PROMPT}${summaryFocus(instructions)}`;
 }
 
 export class BoundedCompactionError extends Error {
