@@ -1,8 +1,36 @@
 # Workspace cold boot
 
-A bash agent's first command boots its workspace VM: one Cloudflare Container (`CamelfsContainerDO`) started, its
-daemon checked and the workspace mounted. Every VM boots cold. On the pilot a cold boot took 0.79 s at p50 and 1.14 s at
-p95 on 2026-12-02 (15 boots; limited-network: 0.83 s and 1.18 s); production sees 0.8-1.2 s on our side.
+A bash agent's first command needs its workspace VM: one Cloudflare Container (`CamelfsContainerDO`) started, its
+daemon checked and the workspace mounted. On the pilot a cold boot took 0.79 s at p50 and 1.14 s at p95 on 2026-12-02
+(15 boots). Production over the 7 days to 2026-12-04 saw 1.0 s at p50, 4.5 s at p75 and 8.4 s at p90: about a quarter
+of boots land on a host that has not pulled the image yet and wait 7-8 s for it. A fresh agent's first command ran
+2.4-3.6 s after its run was requested, 10.3 s on such a host.
+
+## Prewarm (2026-12-04)
+
+A bash agent's VM boots while the model makes its first call, so the first command finds it running:
+
+- **When.** When a run starts (`PiAgentEngine.prewarmVm`, next to the repository's early provisioning), and when the
+  agent is upserted without a run (an upsert usually comes just before the run; a Managed Agents session's creation is
+  one). `CAMELFS_PREWARM=off` turns both off.
+- **Gate.** Only agents with the `bash` builtin, with VM credits, and not while an environment build is pending (the
+  command waits for that). An agent whose last `PREWARM_MAX_UNUSED` (2) prewarms booted a VM no command used gets none
+  until it runs a command (`camelfs:prewarm_unused` in the AgentDO's KV, reset by every command). None while one is in
+  flight or the VM is known to be up.
+- **One VM.** The prewarm boots exactly the VM the command would (`vmRequestFor` in `pi/camelfs-env.ts`: the same
+  network, workspace, environment, size and vault policy) and saves its session; a command that starts while the
+  prewarm runs waits for it (`awaitVmPrewarm`) instead of booting a second.
+- **Cost.** A prewarmed VM idles out after `PREWARM_IDLE_TIMEOUT_S` (30 s, or `CAMELFS_VM_IDLE_TIMEOUT_S` when that is
+  shorter) unless a command runs; the first command raises it to the usual idle timeout (the lineage's
+  `active_idle_timeout_s`). An unused prewarm costs the platform about $0.0005 at `standard-2`. Tenants are billed VM
+  time per command as before, never for a prewarm.
+- **Logs.** `camelfs_vm_prewarm` (`trigger` run or upsert, `reused`, `repoMs`, `bootMs`, `totalMs`),
+  `camelfs_vm_prewarm_skipped` and `camelfs_vm_prewarm_failed`. A command that waited for a prewarm still in flight
+  counts that wait in its run's `vmBootMs` (and `prewarmWaitMs` in `camelfs_bash_timing`); one that found its VM up
+  counts none.
+- **Measured** on the pilot (2026-12-04, fresh agents, upsert then run, a mock model answering with bash after 900 ms):
+  first command p50 2.48-2.56 s before, 2.07-2.10 s after; p90 5.6 s before, 2.6 s after (warm hosts). For a new
+  agent the prewarm first creates its repository (0.6-0.9 s) and then boots, so the command still waits part of it.
 
 ## What was removed (2026-12)
 
@@ -16,7 +44,8 @@ Three mechanisms used to hide a slower cold start (2-12 s). Production ran with 
   command resumed it. A resumed turn took 1.1 s against 2.4 s cold, for a paused container held up to 540 s per idle
   period.
 - **Prewarm** (`CAMELFS_PREWARM`, `CAMELFS_VM_PREWARM`): a run's start and a Managed Agents session's creation booted
-  the VM ahead of the first command, often for runs that never used it.
+  the VM ahead of the first command, often for runs that never used it. It is back, gated, since 2026-12-04 (above);
+  `CAMELFS_VM_PREWARM` stays removed.
 
 A VM's container is always the `CamelfsContainerDO` named by its VM id, and serves that one VM. The daemon's `/pause`
 and `/resume` stay: abuse suspension uses them. Setting a removed variable does nothing.
