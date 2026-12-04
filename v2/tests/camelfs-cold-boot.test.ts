@@ -106,6 +106,8 @@ describe("camelRun v2 workspace cold boot", () => {
         CAMELFS_CONTAINER_URL: containers.controlUrl,
         CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
         CAMELFS_VM_IDLE_TIMEOUT_S: String(IDLE_TIMEOUT_S),
+        // Test tenants are operator-made (no VM quota counts them): their VMs would otherwise idle 300 s after a command.
+        CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S: String(IDLE_TIMEOUT_S),
         DEFAULT_MODEL: "mock/default",
       },
       r2_buckets: [...(baseConfig.r2_buckets ?? []), { binding: "CAMELFS_BUCKET", bucket_name: "camelrun-camelfs-v2-cold-test" }],

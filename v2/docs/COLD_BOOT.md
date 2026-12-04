@@ -81,6 +81,16 @@ disposable-domain list. A cold isolate loads about 4.5 MB of 5.3 MB. The model p
 `api/*.lazy` wrappers broke the single-bundle builds the tests use (esbuild's lazy init of `models.js`). Keep new rarely used subsystems behind such an
 import; a static import from `index.ts` puts them back on every cold start.
 
+## Idle timeout after a command
+
+A VM stops after its idle timeout. It boots with `CAMELFS_VM_IDLE_TIMEOUT_S` (60 s; a prewarm with 30 s), and its first
+command raises it to its active idle timeout (`vms.active_idle_timeout_s`). For accounts whose VM time no abuse quota
+counts (funded, staff and operator accounts: the TenantDO's admission answers `vmTimeCounted: false`) that is
+`CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S` (300 s, at most 540 for the ref lease and the container's orphan alarm), so a run
+within five minutes finds its VM running (first command about 1.2 s instead of a boot). New and unfunded accounts keep
+60 s: their idle VM time counts toward their daily VM minutes and anomaly checks, which stay as they are. Idle time is
+the platform's cost, up to about $0.0038 per idle period at `standard-2`.
+
 ## Readiness deadline
 
 A starting container has 120 s (`CONTAINER_READY_TIMEOUT_MS` in `worker/src/camelfs/container-do.ts`) to run the

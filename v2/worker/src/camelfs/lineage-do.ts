@@ -99,6 +99,8 @@ interface VmRow {
   vcpus: number;
   memory_mib: number;
   idle_timeout_s: number;
+  /** The idle timeout once a command has run (0: before the column); see BootVmInput.activeIdleTimeoutS. */
+  active_idle_timeout_s?: number;
   created_at: number;
   last_active_at: number;
   lease_expires_at: number;
@@ -308,6 +310,24 @@ export interface CamelFsLineageStorageStats {
  *          quantileExactWeighted(0.5)(double12, _sample_interval) AS start_p50_ms
  *   FROM camelrun_runs_prod WHERE blob1 = 'vm_boot' AND timestamp > NOW() - INTERVAL '1' DAY GROUP BY result
  */
+/**
+ * Idle seconds a VM that ran a command stays up for an account whose VM time no abuse quota counts (funded, staff or
+ * operator accounts): `CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S`, 300 by default, so its next run within five minutes finds it
+ * running. New and unfunded accounts keep the request's (`CAMELFS_VM_IDLE_TIMEOUT_S`, 60): their idle time counts toward
+ * their daily VM minutes. Never below the request's. Costs the platform up to $0.0038 per idle period at standard-2.
+ */
+export function activeIdleTimeoutFor(
+  env: Pick<Env, "CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S">,
+  requested: number,
+  // An admission from a TenantDO before this field (deferred updates) counts as counted: the short timeout.
+  admission: { vmTimeCounted?: boolean } | void | undefined,
+): number {
+  if (!admission || admission.vmTimeCounted !== false) return requested;
+  const n = Number(env.CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S ?? 300);
+  const long = Number.isFinite(n) && n > 0 ? Math.floor(n) : 300;
+  return Math.max(requested, Math.min(long, 540));
+}
+
 export const VM_BOOT_PHASES = [
   "containerStartMs", // double12: prestart RPC (bind + cold start), overlapped with the flush and admission
   "containerBootMs", // double13: container.start to an authenticated /healthz, inside containerStartMs
@@ -2254,7 +2274,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         // before handing the same vmId back; a lost VM is marked and replaced by a fresh boot.
         const alive = await this.probeVmSession(existing.vm_id);
         if (alive) {
-          await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(existing.vm_id,meta.lineage);
+          const reuseAdmission = await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(existing.vm_id,meta.lineage);
+          const reuseActiveIdleS = activeIdleTimeoutFor(this.env, activeIdleTimeoutS, reuseAdmission);
           const lease = await this.leaseRef({ ref: refName, holder, ttlMs: leaseS * 1000 });
           this.sql.exec(
             `UPDATE vms SET lease_epoch = ?, lease_expires_at = MAX(lease_expires_at, ?), last_active_at = ?,
@@ -2264,7 +2285,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             lease.expiresAt,
             now,
             idleTimeoutS,
-            activeIdleTimeoutS,
+            reuseActiveIdleS,
             existing.vm_id,
           );
           await this.scheduleReapAlarm();
@@ -2283,6 +2304,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             accessKey: existing.access_key ?? "",
             envKey: existing.env_key ?? "",
             sizeKey,
+            activeIdleTimeoutS: Math.max(reuseActiveIdleS, existing.active_idle_timeout_s ?? 0),
           };
         }
         await this.markVmLost(existing.vm_id, "session missing on reuse probe");
@@ -2424,6 +2446,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       throw err;
     }
 
+    const bootActiveIdleS = activeIdleTimeoutFor(this.env, activeIdleTimeoutS, admitted.status === "fulfilled" ? admitted.value : undefined);
     this.sql.exec(
       `INSERT INTO vms (
          vm_id, ref, holder, lease_epoch, state, head_commit, vcpus, memory_mib,
@@ -2445,7 +2468,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       accessKey,
       envKey,
       effective,
-      activeIdleTimeoutS,
+      bootActiveIdleS,
     );
     await this.scheduleReapAlarm();
     logVmBoot(this.env, { vmId, tenantId: meta.tenant_id, holder }, marks, Date.now() - requestedAt, kind, bootFrom);
@@ -2463,6 +2486,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       accessKey,
       envKey,
       sizeKey,
+      activeIdleTimeoutS: bootActiveIdleS,
     };
   }
 

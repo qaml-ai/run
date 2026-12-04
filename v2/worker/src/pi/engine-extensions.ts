@@ -226,7 +226,7 @@ function executionEnvOptions(t: Engine, opts?: Parameters<typeof buildExecutionE
     onVmExecStart: (timeoutS) => {
       // The agent uses bash: its prewarms pay off again (vmPrewarmAllowed).
       if ((t.host.ctx.storage.kv.get<number>(PREWARM_UNUSED_KEY) ?? 0) > 0) t.host.ctx.storage.kv.put(PREWARM_UNUSED_KEY, 0);
-      markVmWarm(t, defaultVmIdleTimeoutS(t.host.env));
+      markVmWarm(t, t.host.ctx.storage.kv.get<number>(VM_ACTIVE_IDLE_KEY) ?? defaultVmIdleTimeoutS(t.host.env));
       t.renewConcurrencySlotForCommand(timeoutS);
     },
     onVmWait: ({ environmentWaitMs, bootMs }) => {
@@ -249,6 +249,9 @@ function executionEnvOptions(t: Engine, opts?: Parameters<typeof buildExecutionE
       t.prewarmBootSource = null;
       return source;
     },
+    onVmActiveIdle: (s) => {
+      if (t.host.ctx.storage.kv.get<number>(VM_ACTIVE_IDLE_KEY) !== s) t.host.ctx.storage.kv.put(VM_ACTIVE_IDLE_KEY, s);
+    },
   };
 }
 
@@ -262,9 +265,25 @@ export function vmPrewarmEnabled(env: { CAMELFS_PREWARM?: string }): boolean {
   return (env.CAMELFS_PREWARM ?? "on").trim().toLowerCase() !== "off";
 }
 
-/** The agent's VM is up for about `idleS` more seconds (a boot or a command just happened): no prewarm needed until then. */
+/** How long the agent's VM stays up after a command, as its lineage last answered (AgentDO KV). */
+const VM_ACTIVE_IDLE_KEY = "camelfs:vm_active_idle_s";
+/** Until when the agent's VM is known to be up (AgentDO KV: it outlives the isolate between runs). */
+const VM_WARM_UNTIL_KEY = "camelfs:vm_warm_until";
+
+/**
+ * The agent's VM is up for about `idleS` more seconds (a boot or a command just happened): no prewarm needed until then.
+ * Written at most every 10 s (each command calls it).
+ */
 function markVmWarm(t: Engine, idleS: number): void {
-  t.vmWarmUntil = Math.max(t.vmWarmUntil, Date.now() + Math.max(0, idleS - 5) * 1000);
+  const until = Date.now() + Math.max(0, idleS - 5) * 1000;
+  if (until <= vmWarmUntil(t) + 10_000) return;
+  t.vmWarmUntil = until;
+  t.host.ctx.storage.kv.put(VM_WARM_UNTIL_KEY, until);
+}
+
+function vmWarmUntil(t: Engine): number {
+  if (!t.vmWarmUntil) t.vmWarmUntil = t.host.ctx.storage.kv.get<number>(VM_WARM_UNTIL_KEY) ?? 0;
+  return t.vmWarmUntil;
 }
 
 /**
@@ -274,7 +293,7 @@ function markVmWarm(t: Engine, idleS: number): void {
 export function vmPrewarmAllowed(t: Engine, cfg: AgentConfig): boolean {
   if (!(cfg.builtins ?? []).includes("bash")) return false;
   if (!vmPrewarmEnabled(t.host.env)) return false;
-  if (t.vmPrewarm || Date.now() < t.vmWarmUntil) return false;
+  if (t.vmPrewarm || Date.now() < vmWarmUntil(t)) return false;
   return (t.host.ctx.storage.kv.get<number>(PREWARM_UNUSED_KEY) ?? 0) < PREWARM_MAX_UNUSED;
 }
 

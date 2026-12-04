@@ -549,6 +549,18 @@
       "note": "Idle seconds before a workspace container is stopped"
     },
     {
+      "name": "CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "optional",
+      "feature": "workspaces",
+      "default": "300",
+      "doc": "docs/operations/deploy-your-own-cloudflare.md#core-settings",
+      "note": "Idle seconds before a workspace that ran a command is stopped, for accounts no VM quota counts (funded, staff, operator); new and unfunded accounts keep CAMELFS_VM_IDLE_TIMEOUT_S. Never below it, at most 540"
+    },
+    {
       "name": "CAMELFS_PREWARM",
       "kind": "var",
       "workers": [
