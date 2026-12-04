@@ -1,15 +1,29 @@
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";
-import { ConflictError, BadRequestError, ProviderError, ServiceUnavailableError, UpstreamTimeoutError, type DomainError } from "../effect/errors.ts";
+import { ConflictError, BadRequestError, ProviderError, runApiEffect, ServiceUnavailableError, UpstreamTimeoutError, type DomainError } from "../effect/errors.ts";
+import { bytesToHex } from "../crypto.ts";
 import { ApiError, type Env } from "../types.ts";
 import { decodeVmLineage, getObject } from "./objects.ts";
 import { sandboxEgress, sandboxEgressKey, type NetworkPolicy, type SandboxEgress } from "../lib/network-policy.ts";
 import { egressKeyWithSecrets, normalizeEgressSecretsEffect, type EgressSecretsProps } from "../lib/egress-secrets.ts";
 import { deploymentVmSize, isVmSize, VM_SIZES, vmSizeKey, vmSizesSupported, vmStartInstance, type VmSize } from "../lib/vm-size.ts";
-import { BLOB_HEADERS } from "./gateway.ts";
-import { BLOCKED_KEY, DAEMON_PROTOCOL, ENV_BUILD_BASE_KEY, NETWORK_KEY, ROLE_KEY, STARTED_EGRESS_KEY, containerIo, legacyCamelfsError, runContainer } from "./container-effect.ts";
-import { PROXY_DEFAULT_TIMEOUT_MS, PROXY_MAX_TIMEOUT_MS, readDaemonResponseText } from "./container-daemon.ts";
+import { BLOB_HEADERS, missingBlobResponse } from "./gateway.ts";
+import { DAEMON_PROTOCOL, containerIo, legacyCamelfsError, PROXY_DEFAULT_TIMEOUT_MS, PROXY_MAX_TIMEOUT_MS, readDaemonResponseText } from "./container-daemon.ts";
+
+/** The VM's sandbox allowed hosts (sorted), or null for unrestricted; fixed by `initializeLineage`. */
+const NETWORK_KEY = "egress-allowed-hosts-v1";
+/**
+ * A denylist VM's blocked hosts (sorted; absent for an allowlist or unrestricted). NETWORK_KEY is then [], so code from
+ * before denylists, which reads only NETWORK_KEY, starts the container with no host allowed: closed, never open.
+ */
+const BLOCKED_KEY = "egress-blocked-hosts-v1";
+/** The egress the running container was started with ("" unrestricted, `limited:<hosts>`, `blocked:<hosts>`, `|secrets:…` with vault variables). */
+const STARTED_EGRESS_KEY = "egress-started-v1";
+/** A holder's build container that continues from its system packages' snapshot ({ id }); absent: the bare image. */
+const ENV_BUILD_BASE_KEY = "env-build-base-v1";
+/** Which role this DO plays besides a VM container: "environment" (an environment holder); unset for a VM. */
+export const ROLE_KEY = "role-v1";
 
 /** The VM's vault environment variables ({ tenantId, bindings }, no secret), fixed by `initializeLineage`; absent: none. */
 const EGRESS_SECRETS_KEY = "egress-secrets-v1";
@@ -67,6 +81,8 @@ export const LIMITED_EGRESS_SHELL_ENV: Readonly<Record<string, string>> = {
   NODE_EXTRA_CA_CERTS: EGRESS_CA_PATH,
 };
 
+const DAEMON_PORT = 8080;
+const WARM_START = { coldStarted: false, bootMs: 0, execReadyMs: 0 };
 const CONTAINER_ORPHAN_IDLE_MS = 10 * 60_000;
 const CONTAINER_ORPHAN_DESTROY_RETRY_MS = 60_000;
 /** A call does not rewrite an armed orphan alarm that is at most this much earlier than it would set. */
@@ -88,7 +104,6 @@ export class ContainerLifecycle {
     this.env = env;
     this.hooks = hooks;
   }
-  private readonly port = 8080;
   private starting?: Promise<Awaited<ReturnType<ContainerLifecycle["startContainer"]>>>;
   private blobInterceptorRegistered = false;
   /** The orphan alarm this instance last armed (null: unknown, e.g. after an eviction); see armOrphanAlarm. */
@@ -137,11 +152,14 @@ export class ContainerLifecycle {
     }
     const previous = yield* Effect.promise(() => this.ctx.storage.get<string>("blob-lineage-v1"));
     if (previous && previous !== lineage) throw new Error("Container lineage cannot change");
-    if (bound && egressKeyWithSecrets(sandboxEgressKey(yield* Effect.promise(() => this.egress())), (yield* Effect.promise(() => this.egressSecrets()))?.bindings) !== egressKeyWithSecrets(sandboxEgressKey(egress), secretsBound?.bindings)) {
-      return yield* new ConflictError({ code: "vm_network_changed", message: "A VM's network policy and vault variables cannot change; boot a new VM" });
-    }
-    if (bound && secretsBound && (yield* Effect.promise(() => this.egressSecrets()))?.tenantId !== secretsBound.tenantId) {
-      return yield* new ConflictError({ code: "vm_network_changed", message: "A VM's vault variables belong to its tenant" });
+    if (bound) {
+      const current = yield* Effect.promise(() => this.readEgress());
+      if (current.key !== egressKeyWithSecrets(sandboxEgressKey(egress), secretsBound?.bindings)) {
+        return yield* new ConflictError({ code: "vm_network_changed", message: "A VM's network policy and vault variables cannot change; boot a new VM" });
+      }
+      if (secretsBound && current.secrets?.tenantId !== secretsBound.tenantId) {
+        return yield* new ConflictError({ code: "vm_network_changed", message: "A VM's vault variables belong to its tenant" });
+      }
     }
     if (!previous) yield* Effect.promise(() => this.ctx.storage.put("blob-lineage-v1", lineage));
     if (!bound) {
@@ -158,7 +176,7 @@ export class ContainerLifecycle {
     // (lib/sandbox-policy.ts). A caller that names no size confirms only what it names.
     const env = yield* Effect.promise(() => this.ctx.storage.get<VmEnvironment>(ENV_BIND_KEY));
     return {
-      egressKey: egressKeyWithSecrets(sandboxEgressKey(yield* Effect.promise(() => this.egress())), (yield* Effect.promise(() => this.egressSecrets()))?.bindings),
+      egressKey: (yield* Effect.promise(() => this.readEgress())).key,
       envKey: env?.envKey ?? "",
       sizeKey: vmSizeKey(yield* Effect.promise(() => this.boundSize())),
     };
@@ -189,13 +207,13 @@ export class ContainerLifecycle {
     initMs: number;
   }, DomainError> {
     const enteredAt = yield* Clock.currentTimeMillis;
-    const { egressKey, envKey, sizeKey } = yield* this.initializeLineage(vmId, network, environment, size, secrets);
+    const policy = yield* this.initializeLineage(vmId, network, environment, size, secrets);
     const initMs = (yield* Clock.currentTimeMillis) - enteredAt;
-    if (this.env.CAMELFS_CONTAINER_URL) return { egressKey, envKey, sizeKey, coldStarted: false, bootMs: 0, execReadyMs: 0, enteredAt, initMs };
+    if (this.env.CAMELFS_CONTAINER_URL) return { ...policy, ...WARM_START, enteredAt, initMs };
     yield* this.armOrphanAlarm();
-    const { coldStarted, bootMs, execReadyMs } = yield* containerIo(() => this.ensureStarted());
+    const { coldStarted, bootMs, execReadyMs } = yield* this.ensureStarted();
     yield* this.armOrphanAlarm();
-    return { egressKey, envKey, sizeKey, coldStarted, bootMs, execReadyMs, enteredAt, initMs };
+    return { ...policy, coldStarted, bootMs, execReadyMs, enteredAt, initMs };
   });
 
   /** The size this VM's container starts at, or null for the deployment's instance type. */
@@ -204,35 +222,40 @@ export class ContainerLifecycle {
     return isVmSize(size) ? size : null;
   }
 
-  /** What this VM's egress gateway enforces (its allowed hosts, or a denylist's blocked hosts), or null for unrestricted. */
-  private async egress(): Promise<SandboxEgress | null> {
-    const allowedHosts = (await this.ctx.storage.get<string[] | null>(NETWORK_KEY)) ?? null;
-    if (allowedHosts === null) return null;
-    const blockedHosts = await this.ctx.storage.get<string[]>(BLOCKED_KEY);
-    return blockedHosts?.length ? { allowedHosts: [], blockedHosts } : { allowedHosts };
-  }
-
-  /** Stores the egress a container of this DO starts with (the environment build's, which changes per stage). */
-  async putEgress(egress: SandboxEgress | null): Promise<void> {
+  /** A build stage's egress and the snapshot it restores, if it continues a system build. */
+  async prepareEnvironmentBuild(egress: SandboxEgress | null, base?: { id: string }): Promise<void> {
     await this.ctx.storage.put(NETWORK_KEY, egress ? egress.allowedHosts : null);
     if (egress?.blockedHosts?.length) await this.ctx.storage.put(BLOCKED_KEY, egress.blockedHosts);
     else await this.ctx.storage.delete(BLOCKED_KEY);
+    if (base) await this.ctx.storage.put(ENV_BUILD_BASE_KEY, { id: base.id });
+    else await this.ctx.storage.delete(ENV_BUILD_BASE_KEY);
   }
 
-  /** The VM's vault environment variables, or null for none. */
-  private async egressSecrets(): Promise<EgressSecretsProps | null> {
-    return (await this.ctx.storage.get<EgressSecretsProps>(EGRESS_SECRETS_KEY)) ?? null;
+  async clearEnvironmentBuild(): Promise<void> {
+    await this.ctx.storage.delete(NETWORK_KEY);
+    await this.ctx.storage.delete(BLOCKED_KEY);
+    await this.ctx.storage.delete(ENV_BUILD_BASE_KEY);
+  }
+
+  private async readEgress() {
+    const allowedHosts = await this.ctx.storage.get<string[] | null>(NETWORK_KEY) ?? null;
+    let egress: SandboxEgress | null = null;
+    if (allowedHosts !== null) {
+      const blockedHosts = await this.ctx.storage.get<string[]>(BLOCKED_KEY);
+      egress = blockedHosts?.length ? { allowedHosts: [], blockedHosts } : { allowedHosts };
+    }
+    const secrets = (await this.ctx.storage.get<EgressSecretsProps>(EGRESS_SECRETS_KEY)) ?? null;
+    return { egress, secrets, key: egressKeyWithSecrets(sandboxEgressKey(egress), secrets?.bindings) };
   }
 
   readonly readBlob = Effect.fn("CamelfsContainer.readBlob")(function*(this: ContainerLifecycle, hash: string) {
-    const missing = () => new Response(null, { status: 404, headers: BLOB_HEADERS });
-    if (!/^[a-f0-9]{64}$/.test(hash)) return missing();
+    if (!/^[a-f0-9]{64}$/.test(hash)) return missingBlobResponse();
     const lineage = yield* Effect.promise(() => this.ctx.storage.get<string>("blob-lineage-v1"));
-    if (!lineage) return missing();
+    if (!lineage) return missingBlobResponse();
     const lineages = this.env.CAMELFS_LINEAGE_DO;
     if (!lineages) return yield* new ServiceUnavailableError({ code: "camelfs_not_configured", message: "CAMELFS_LINEAGE_DO is not configured" });
     const owned = yield* containerIo(() => lineages.get(lineages.idFromName(lineage)).readOwnedBlob(hash));
-    if (!owned.owned) return missing();
+    if (!owned.owned) return missingBlobResponse();
     // Not yet flushed to R2 (a boot no longer waits for that), or hot in the lineage: its bytes came with the answer.
     const reply = (data: Uint8Array) => new Response(data, {
       headers: { ...BLOB_HEADERS, "Content-Type": "application/octet-stream", ETag: `"${hash}"` },
@@ -242,15 +265,12 @@ export class ContainerLifecycle {
     if (!bucket) return yield* new ServiceUnavailableError({ code: "camelfs_not_configured", message: "CAMELFS_BUCKET is not configured" });
     return yield* containerIo(() => getObject(bucket, hash, "blob")).pipe(
       Effect.map(({ data }) => reply(data)),
-      Effect.catchTag("NotFoundError", () => Effect.succeed(missing())),
+      Effect.catchTag("NotFoundError", () => Effect.succeed(missingBlobResponse())),
     );
   });
 
   private ensureStarted() {
-    if (!this.starting) {
-      this.starting = this.startContainer().finally(() => { this.starting = undefined; });
-    }
-    return this.starting;
+    return containerIo(() => this.starting ??= this.startContainer().finally(() => { this.starting = undefined; }));
   }
 
   private async startContainer(): Promise<{
@@ -269,9 +289,7 @@ export class ContainerLifecycle {
     const protocol = await this.ctx.storage.get<number>("daemon-protocol");
     // A container started by older code (no token, or another daemon protocol) is replaced.
     if (container.running && (!controlToken || protocol !== DAEMON_PROTOCOL)) await container.destroy();
-    const egress = await this.egress();
-    const secrets = await this.egressSecrets();
-    const egressKey = egressKeyWithSecrets(sandboxEgressKey(egress), secrets?.bindings);
+    const { egress, secrets, key: egressKey } = await this.readEgress();
     // Limited egress or vault variables: HTTPS is intercepted, so the container must trust the platform's CA.
     const intercepted = egress !== null || secrets !== null;
     // A container started under other egress settings (enableInternet is fixed at start) is replaced.
@@ -285,71 +303,65 @@ export class ContainerLifecycle {
       if (intercepted) await this.hooks.interceptEgress(container, egress, secrets);
       this.blobInterceptorRegistered = true;
     }
-    if (!container.running) {
-      await this.ctx.storage.delete("daemon-protocol");
-      controlToken = Array.from(crypto.getRandomValues(new Uint8Array(32)), (b) => b.toString(16).padStart(2, "0")).join("");
-      await this.ctx.storage.put("daemon-control-token-v1", controlToken);
-      const imageRef = this.imageRef();
-      const startOpts: Record<string, unknown> = {
-        // Limited egress: nothing leaves but what an intercept handles (no other protocol, no raw IP, and DNS answers
-        // only intercepted names).
-        enableInternet: egress === null,
-        env: { CAMELFS_DAEMON_TOKEN: controlToken },
-      };
-      const environment = await this.ctx.storage.get<VmEnvironment>(ENV_BIND_KEY);
-      const buildBase = environment ? undefined : await this.ctx.storage.get<{ id: string }>(ENV_BUILD_BASE_KEY);
-      const bootFrom: "environment" | "image" = environment || buildBase ? "environment" : "image";
-      if (environment) {
-        // An environment's VM boots from its snapshot, never from the bare image (the platform takes one or the other).
-        startOpts.containerSnapshot = { id: environment.snapshotId };
-      } else if (buildBase) {
-        // An environment's tenant stage continues from its system packages' snapshot.
-        startOpts.containerSnapshot = { id: buildBase.id };
-      } else if (imageRef) {
-        startOpts.image = imageRef;
-      }
-      // The VM's own instance type (lib/vm-size.ts), else the deployment's: the durable_object policy sizes each start.
-      const instanceType = vmStartInstance(await this.boundSize(), this.env);
-      startOpts.instance = instanceType;
-      container.start(startOpts as Parameters<Container["start"]>[0]);
-      await this.ctx.storage.put(STARTED_EGRESS_KEY, egressKey);
+    if (container.running) return { container, controlToken: controlToken!, ...WARM_START };
 
-      try {
-        // Limited egress: the readiness probe is the CA install itself, so the container is trusted before the daemon
-        // counts as ready and the boot pays one exec round trip, not two.
-        const execReadyMs = await this.waitForDaemon(container, t0, controlToken, intercepted ? EGRESS_CA_PROBE : null);
-        await this.ctx.storage.put("daemon-protocol", DAEMON_PROTOCOL);
-        const bootMs = Date.now() - t0;
-        // Cold-start latency (container.start to an authenticated daemon /healthz): the largest part of a first bash
-        // command. execReadyMs is when the platform first ran a process in the container.
-        console.log(JSON.stringify({
-          event: "camelfs_container_start",
-          vmId: this.ctx.id.name ?? null,
-          instance: instanceType,
-          ...(environment ? { envKey: environment.envKey, fromSnapshot: true } : {}),
-          bootFrom,
-          bootMs,
-          execReadyMs,
-          healthzMs: bootMs - execReadyMs,
-        }));
-        return { container, controlToken, coldStarted: true, bootMs, execReadyMs };
-      } catch (err) {
-        console.warn(JSON.stringify({
-          event: "camelfs_container_start_failed",
-          vmId: this.ctx.id.name ?? null,
-          instance: instanceType,
-          bootFrom,
-          elapsedMs: Date.now() - t0,
-          error: err instanceof Error ? err.message.slice(0, 300) : String(err).slice(0, 300),
-        }));
-        // start() already ran: a container that never answered is still billed until destroyed.
-        await runContainer(this.destroyContainer()).catch((destroyErr) => {
-          console.error("camelfs container: destroy after failed start", destroyErr);
-        });
-        throw err;
-      }
+    await this.ctx.storage.delete("daemon-protocol");
+    controlToken = bytesToHex(crypto.getRandomValues(new Uint8Array(32)));
+    await this.ctx.storage.put("daemon-control-token-v1", controlToken);
+    const imageRef = this.imageRef();
+    const startOpts: Record<string, unknown> = {
+      // Limited egress: nothing leaves but what an intercept handles (no other protocol, no raw IP, and DNS answers
+      // only intercepted names).
+      enableInternet: egress === null,
+      env: { CAMELFS_DAEMON_TOKEN: controlToken },
+    };
+    const environment = await this.ctx.storage.get<VmEnvironment>(ENV_BIND_KEY);
+    const buildBase = environment ? undefined : await this.ctx.storage.get<{ id: string }>(ENV_BUILD_BASE_KEY);
+    const bootFrom: "environment" | "image" = environment || buildBase ? "environment" : "image";
+    const snapshotId = environment ? environment.snapshotId : buildBase?.id;
+    // The platform starts the VM or tenant build from its snapshot when bound, and otherwise from the image.
+    if (environment || buildBase) startOpts.containerSnapshot = { id: snapshotId };
+    else if (imageRef) startOpts.image = imageRef;
+    // The VM's own instance type (lib/vm-size.ts), else the deployment's: the durable_object policy sizes each start.
+    const instanceType = vmStartInstance(await this.boundSize(), this.env);
+    startOpts.instance = instanceType;
+    container.start(startOpts as Parameters<Container["start"]>[0]);
+    await this.ctx.storage.put(STARTED_EGRESS_KEY, egressKey);
+
+    try {
+      // Limited egress: the readiness probe is the CA install itself, so the container is trusted before the daemon
+      // counts as ready and the boot pays one exec round trip, not two.
+      const execReadyMs = await this.waitForDaemon(container, t0, controlToken, intercepted ? EGRESS_CA_PROBE : null);
+      await this.ctx.storage.put("daemon-protocol", DAEMON_PROTOCOL);
+      const bootMs = Date.now() - t0;
+      // Cold-start latency (container.start to an authenticated daemon /healthz): the largest part of a first bash
+      // command. execReadyMs is when the platform first ran a process in the container.
+      console.log(JSON.stringify({
+        event: "camelfs_container_start",
+        vmId: this.ctx.id.name ?? null,
+        instance: instanceType,
+        ...(environment ? { envKey: environment.envKey, fromSnapshot: true } : {}),
+        bootFrom,
+        bootMs,
+        execReadyMs,
+        healthzMs: bootMs - execReadyMs,
+      }));
+      return { container, controlToken, coldStarted: true, bootMs, execReadyMs };
+    } catch (err) {
+      console.warn(JSON.stringify({
+        event: "camelfs_container_start_failed",
+        vmId: this.ctx.id.name ?? null,
+        instance: instanceType,
+        bootFrom,
+        elapsedMs: Date.now() - t0,
+        error: err instanceof Error ? err.message.slice(0, 300) : String(err).slice(0, 300),
+      }));
+      // start() already ran: a container that never answered is still billed until destroyed.
+      await this.disposeContainer().catch((destroyErr) => {
+        console.error("camelfs container: destroy after failed start", destroyErr);
+      });
+      throw err;
     }
-    return { container, controlToken: controlToken!, coldStarted: false, bootMs: 0, execReadyMs: 0 };
   }
 
   /** The image this deployment starts (the `camelfs` image), or undefined when the binding names none. */
@@ -404,9 +416,8 @@ export class ContainerLifecycle {
       : Promise.resolve();
     readyExec.catch(() => {});
 
-    const port = this.port;
-    const healthz = runContainer(Effect.gen(function*() {
-      const tcp = container.getTcpPort(port);
+    const healthz = runApiEffect(Effect.gen(function*() {
+      const tcp = container.getTcpPort(DAEMON_PORT);
       const deadline = (yield* Clock.currentTimeMillis) + CONTAINER_READY_TIMEOUT_MS;
       let lastErr = "";
       const probe = Effect.gen(function*() {
@@ -507,8 +518,8 @@ export class ContainerLifecycle {
     const bound = Math.min(Math.max(timeoutMs ?? PROXY_DEFAULT_TIMEOUT_MS, 1_000), PROXY_MAX_TIMEOUT_MS);
     // Alarms interleave with an awaited call, so the watchdog must outlast this call's own bound.
     yield* this.armOrphanAlarm(bound + 60_000);
-    const { container, controlToken, coldStarted, bootMs, execReadyMs } = yield* containerIo(() => this.ensureStarted());
-    const tcp = container.getTcpPort(this.port);
+    const { container, controlToken, coldStarted, bootMs, execReadyMs } = yield* this.ensureStarted();
+    const tcp = container.getTcpPort(DAEMON_PORT);
     const res = yield* Effect.promise(() => tcp.fetch(`http://container${path}`, {
       method,
       headers: {
@@ -524,15 +535,16 @@ export class ContainerLifecycle {
   });
 
   /** Owner-driven stop. The orphan alarm stays armed until the destroy succeeded. */
-  readonly destroyContainer = Effect.fn("CamelfsContainer.destroyContainer")(function*(this: ContainerLifecycle) {
-    const container = this.ctx.container;
-    if (container?.running) {
-      yield* Effect.promise(() => container.destroy());
-    }
-    this.blobInterceptorRegistered = false;
-    this.orphanAlarmAt = null;
-    // The alarm on a stopped container is a no-op, so a failed delete here is harmless.
-    yield* Effect.promise(() => this.ctx.storage.deleteAlarm().catch(() => {}));
-  });
-}
+  readonly destroyContainer = Effect.fn("CamelfsContainer.destroyContainer")(() =>
+    Effect.promise(() => this.disposeContainer()),
+  );
 
+  private async disposeContainer() {
+    const container = this.ctx.container;
+    if (container?.running) await container.destroy();
+    this.blobInterceptorRegistered = false;
+    this.resetOrphanAlarm();
+    // The alarm on a stopped container is a no-op, so a failed delete here is harmless.
+    await this.ctx.storage.deleteAlarm().catch(() => {});
+  }
+}

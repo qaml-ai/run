@@ -7,31 +7,21 @@ import {
 } from "./container-do.ts";
 import { isVmSize } from "../lib/vm-size.ts";
 import { boundExecOutput } from "../lib/exec-output.ts";
-import {
-  accessFromKey,
-  deniedWritePath,
-  workspaceReadOnlyError,
-} from "../lib/workspace-access.ts";
+import { accessFromKey } from "../lib/workspace-access.ts";
 import {
   base64ToBytes,
   DEFAULT_FILE_MODE,
-  encodeCommitBytes,
-  encodeTreeBytes,
   exactWorkspacePath,
-  hashObject,
   objectKey,
   putObjectPrehashed,
   putObjectsParallel,
-  type CommitObject,
-  type ObjectKind,
   type TreeEntry,
 } from "./objects.ts";
 import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
-import type { LineageRuntime } from "./lineage-runtime.ts";
-import { isVmLostError, lineageFailure, restoreLineageFailure } from "./lineage-rpc.ts";
-import { assertMountableTree, HOT_BLOB_MAX_BYTES } from "./lineage-storage.ts";
+import { isVmLostError, lineageFailure, restoreLineageFailure, type LineageRuntime } from "./lineage-do.ts";
+import { HOT_BLOB_MAX_BYTES, prepareObject, prepareTreeCommit, type PreparedObject } from "./lineage-storage.ts";
 import type { VmRow } from "./lineage-sql.ts";
 
 const encoder = new TextEncoder();
@@ -55,7 +45,6 @@ type TreeUpdate = { path: string; entry: TreeEntry | null };
 interface StagedWorkspaceDelta {
   updates: TreeUpdate[];
   deltaIds: string[];
-  chunks: number;
   twoPhase: boolean;
 }
 
@@ -109,6 +98,10 @@ class CheckpointCasConflict extends Schema.TaggedError<CheckpointCasConflict>()(
   cause: Schema.Defect(),
 }) {}
 
+function vmStoppedError(vmId: string): ApiError {
+  return new ApiError(410, "vm_stopped", `vm "${vmId}" stopped before its workspace changes were committed`);
+}
+
 export class LineageCheckpoint {
   private readonly runtime: LineageRuntime;
   /** CAMELFS_TEST_HOOKS only: one-shot holds (ms) at named steps, and "drop_ack". */
@@ -120,6 +113,11 @@ export class LineageCheckpoint {
 
   private get env() { return this.runtime.env; }
   private get sql() { return this.runtime.sql; }
+  private get storage() { return this.runtime.storage; }
+
+  private clearPendingAcks(vmId: string, ids: string[]): void {
+    this.sql.exec(`DELETE FROM pending_acks WHERE vm_id = ? AND delta_id IN (${ids.map(() => "?").join(",")})`, vmId, ...ids);
+  }
 
   /** Tests only (CAMELFS_TEST_HOOKS=true): hold the next checkpoint `ms` at step `at`, or drop the next delta ack. */
   async setTestHook(at: "after_first_chunk" | "before_commit" | "drop_ack", ms = 0): Promise<void> {
@@ -157,7 +155,7 @@ export class LineageCheckpoint {
       // delete of a file created and committed in those chunks could be missed (v2/docs/CAMELFS_CONTRACT.md).
       console.error("camelfs: pending acks unknown to the daemon", { vmId, unknown: res.unknown, acked: res.acked });
     }
-    this.sql.exec(`DELETE FROM pending_acks WHERE vm_id = ? AND delta_id IN (${ids.map(() => "?").join(",")})`, vmId, ...ids);
+    this.clearPendingAcks(vmId, ids);
   }
 
   async execVmLocked(vm: VmRow, execId: string, req: CamelFsVmExecRequest): Promise<CamelFsVmExecResult> {
@@ -204,14 +202,14 @@ export class LineageCheckpoint {
 
     const baseCommit = vm.head_commit;
     const baseCommitObj = await this.runtime.storage.getCommitFast(baseCommit);
-    let commitRes: CamelFsVmExecResult["commit"] = {
+    const unchanged = {
       changed: false,
       commit: baseCommit,
       tree: baseCommitObj.tree,
       filesChanged: [],
     };
+    let commitRes: CamelFsVmExecResult["commit"] = unchanged;
     let staged: StagedWorkspaceDelta | null = null;
-    let commitFailure: ApiError | null = null;
 
     // The daemon bounds each stream itself; re-applying the bound here keeps an older image, or a
     // stream that is all tail, from putting an unbounded string into the receipt and the RPC.
@@ -245,10 +243,12 @@ export class LineageCheckpoint {
     // The command ran: its receipt and its VM time are written once, in the transaction that publishes its commit
     // when there is one, so a retry of this execId returns this result (and is never charged again) whatever fails
     // after the ref moved.
-    let response: CamelFsVmExecResult | null = null;
+    const receipt: { response?: CamelFsVmExecResult } = {};
     const recordExec = (commit: CamelFsVmExecResult["commit"]) => {
-      response = responseFor(commit);
+      const response = responseFor(commit);
+      receipt.response = response;
       this.writeExecReceiptSync(vmId, execId, response, durationMs);
+      return response;
     };
 
     if (!req.commit?.skip) {
@@ -274,7 +274,7 @@ export class LineageCheckpoint {
         // (the daemon marked it lost) took its uncommitted changes with it; that is this command's commit error,
         // never a reason to run the command again. Otherwise the workspace still holds every change (nothing was
         // acked) and the next command's collect picks the files up again.
-        commitFailure = isVmLostError(err)
+        const commitFailure = isVmLostError(err)
           ? new ApiError(410, "vm_lost",
             "the sandbox was lost after the command finished and before its file changes were committed; those changes are gone")
           : err instanceof ApiError ? err : new ApiError(500, "commit_failed", err instanceof Error ? err.message : String(err));
@@ -284,24 +284,14 @@ export class LineageCheckpoint {
           code: commitFailure.code,
           message: commitFailure.message,
         });
-        commitRes = {
-          changed: false,
-          commit: baseCommit,
-          tree: baseCommitObj.tree,
-          filesChanged: [],
-          error: { code: commitFailure.code, message: commitFailure.message },
-        };
+        commitRes = { ...unchanged, error: { code: commitFailure.code, message: commitFailure.message } };
       }
     }
 
     // No commit published the receipt: the command ran all the same (and the VM may have been force-stopped
     // meanwhile), so it is written now, with its VM time.
-    if (!response) this.runtime.transactionSync(() => recordExec(commitRes));
-    const result = response as unknown as CamelFsVmExecResult;
-
-    if (commitRes.changed && staged) {
-      await this.ackWorkspaceDelta(vmId, staged);
-    }
+    const result = receipt.response ?? this.runtime.transactionSync(() => recordExec(commitRes));
+    if (commitRes.changed && staged) await this.ackWorkspaceDelta(vmId, staged);
     return result;
   }
 
@@ -373,8 +363,8 @@ export class LineageCheckpoint {
    * only one chunk of file data is ever in memory and the subrequest count stays bounded.
    */
   /** `first`: the first chunk, when the exec already returned it (`/exec` with `collect`); later chunks are fetched. */
-  async collectWorkspaceDelta(vmId: string, preserve=false, first?: ContainerDeltaResponse): Promise<StagedWorkspaceDelta> {
-    const staged: StagedWorkspaceDelta = { updates: [], deltaIds: [], chunks: 0, twoPhase: true };
+  async collectWorkspaceDelta(vmId: string, preserve = false, first?: ContainerDeltaResponse): Promise<StagedWorkspaceDelta> {
+    const staged: StagedWorkspaceDelta = { updates: [], deltaIds: [], twoPhase: true };
     // A read-only workspace is mounted read-only: it never has changes and never produces a commit.
     // (Its daemon would refuse the collect with 409 workspace_read_only.)
     if (accessFromKey(this.runtime.storage.getVmRow(vmId)?.access_key).readOnly) return staged;
@@ -389,11 +379,10 @@ export class LineageCheckpoint {
         afterPath,
         ...DELTA_COLLECT_OPTIONS,
       });
-      staged.chunks++;
       if (chunk.deltaId) staged.deltaIds.push(chunk.deltaId);
       else staged.twoPhase = false; // legacy daemon: it consumed the delta, there is nothing to ack
       directR2Puts += await this.stageDeltaChunk(vmId, chunk, staged.updates, seen, directR2Puts, preserve);
-      if (staged.chunks === 1) await this.testHold("after_first_chunk");
+      if (!afterPath) await this.testHold("after_first_chunk");
       if (!chunk.hasMore || !chunk.nextAfterPath) break;
       if (chunk.nextAfterPath <= afterPath) {
         throw new ApiError(500, "delta_cursor_stuck", `collect_delta cursor did not advance past "${afterPath}"`);
@@ -410,7 +399,7 @@ export class LineageCheckpoint {
     updates: TreeUpdate[],
     seen: Set<string>,
     directR2PutsSoFar: number,
-    preserve=false,
+    preserve = false,
   ): Promise<number> {
     for (const delPath of chunk.deletes ?? []) {
       const norm = exactWorkspacePath(delPath);
@@ -418,32 +407,15 @@ export class LineageCheckpoint {
       seen.add(norm);
       updates.push({ path: norm, entry: null });
     }
-    const hot: Array<{ hash: string; data: Uint8Array }> = [];
-    const large: Array<{ kind: ObjectKind; hash: string; data: Uint8Array }> = [];
+    const hot: PreparedObject<"blob">[] = [];
+    const large: PreparedObject<"blob">[] = [];
     const blobs: Array<{ hash: string; size: number }> = [];
     let blobSubrequests = 0;
     for (const put of chunk.puts ?? []) {
       const norm = exactWorkspacePath(put.path);
       if (seen.has(norm)) continue;
       seen.add(norm);
-      if (put.linkTarget) {
-        const targetBytes = encoder.encode(put.linkTarget);
-        const hash = await hashObject("blob", targetBytes);
-        hot.push({ hash, data: targetBytes });
-        updates.push({
-          path: norm,
-          entry: {
-            path: norm,
-            type: "symlink",
-            size: targetBytes.byteLength,
-            mode: put.mode || 0o777,
-            hash,
-            linkTarget: put.linkTarget,
-          },
-        });
-        continue;
-      }
-      if (put.blob) {
+      if (put.blob && !put.linkTarget) {
         const { size, objectHash } = put.blob;
         if (!chunk.deltaId || !Number.isSafeInteger(size) || size < 0 || !/^[0-9a-f]{64}$/.test(objectHash)) {
           throw new ApiError(502, "delta_blob_invalid", `the sandbox described "${norm}" as a blob it cannot be read as`);
@@ -458,14 +430,16 @@ export class LineageCheckpoint {
         });
         continue;
       }
-      const data = put.base64 ? base64ToBytes(put.base64) : new Uint8Array(0);
-      const hash = await hashObject("blob", data);
-      if (data.byteLength > HOT_BLOB_MAX_BYTES) large.push({ kind: "blob", hash, data });
-      else hot.push({ hash, data });
-      updates.push({
-        path: norm,
-        entry: { path: norm, type: "file", size: data.byteLength, mode: put.mode || DEFAULT_FILE_MODE, hash },
-      });
+      const { linkTarget } = put;
+      const data = linkTarget ? encoder.encode(linkTarget) : base64ToBytes(put.base64 || "");
+      const blob = await prepareObject("blob", data);
+      const size = data.byteLength;
+      const entry: TreeEntry = linkTarget
+        ? { path: norm, type: "symlink", size, mode: put.mode || 0o777, hash: blob.hash, linkTarget }
+        : { path: norm, type: "file", size, mode: put.mode || DEFAULT_FILE_MODE, hash: blob.hash };
+      if (!linkTarget && size > HOT_BLOB_MAX_BYTES) large.push(blob);
+      else hot.push(blob);
+      updates.push({ path: norm, entry });
     }
     if (directR2PutsSoFar + large.length + blobSubrequests > MAX_DIRECT_R2_PUTS_PER_COMMIT) {
       throw new ApiError(
@@ -474,19 +448,15 @@ export class LineageCheckpoint {
         `workspace delta needs more than ${MAX_DIRECT_R2_PUTS_PER_COMMIT} storage requests for its files over ${HOT_BLOB_MAX_BYTES} bytes; commit them in smaller steps`,
       );
     }
-    await this.runtime.storage.admitObjects([...large,...hot,...blobs],preserve);
-    if (large.length > 0) {
-      await putObjectsParallel(this.runtime.storage.bucket, large, 6);
-    }
+    await this.storage.admitObjects([...large, ...hot, ...blobs], preserve);
+    if (large.length) await putObjectsParallel(this.storage.bucket, large);
     // One blob at a time: at most one range (5 MiB) of a large file is in this isolate at once.
     for (const b of blobs) await this.copyDeltaBlob(vmId, chunk.deltaId!, b.hash, b.size);
     if (hot.length > 0) {
       const now = this.runtime.now();
       this.runtime.transactionSync(() => {
-        for (const b of hot) {
-          this.runtime.storage.cacheBlob(b.hash, b.data, now);
-          this.runtime.storage.enqueueObject("blob", b.hash, b.data, now);
-        }
+        for (const blob of hot) this.storage.cacheBlob(blob.hash, blob.data, now);
+        this.storage.enqueueObjects(hot, now);
       });
     }
     return large.length + blobSubrequests;
@@ -548,16 +518,7 @@ export class LineageCheckpoint {
     author: string,
     message: string,
     updates: TreeUpdate[],
-  ): Promise<{
-    changed: boolean;
-    commit: string;
-    tree: string;
-    filesChanged: string[];
-    treeEntries: TreeEntry[];
-    treeBytes: Uint8Array;
-    commitObj: CommitObject;
-    commitBytes: Uint8Array;
-  } | null> {
+  ) {
     const entries = await this.runtime.hooks.getTreeFast(baseTreeHash);
     const treeMap = new Map<string, TreeEntry>(entries.map((e) => [e.path, e]));
     const changed = new Set<string>();
@@ -573,14 +534,10 @@ export class LineageCheckpoint {
       }
     }
     if (changed.size === 0) return null;
-    const treeEntries = [...treeMap.values()];
-    assertMountableTree(treeEntries);
-    const treeBytes = encodeTreeBytes(treeEntries);
-    const tree = await hashObject("tree", treeBytes);
-    const commitObj: CommitObject = { tree, parents: [baseCommit], author, message, createdAt: this.runtime.now() };
-    const commitBytes = encodeCommitBytes(commitObj);
-    const commit = await hashObject("commit", commitBytes);
-    return { changed: true, commit, tree, filesChanged: [...changed].sort(), treeEntries, treeBytes, commitObj, commitBytes };
+    const objects = await prepareTreeCommit([...treeMap.values()], () => ({
+      parents: [baseCommit], author, message, createdAt: this.runtime.now(),
+    }));
+    return { ...objects, filesChanged: [...changed].sort() };
   }
 
   /**
@@ -595,21 +552,24 @@ export class LineageCheckpoint {
     author: string,
     message: string,
     staged: StagedWorkspaceDelta,
-    preserve=false,
+    preserve = false,
     /** Runs inside the transaction that moves the ref, with the commit it publishes (the exec's receipt). */
     onCommitted?: (commit: CamelFsVmExecResult["commit"]) => void,
   ): Promise<CamelFsVmExecResult["commit"]> {
     await this.testHold("before_commit");
-    const ref = this.runtime.storage.getVmRow(vmId)?.ref;
-    if (!ref) throw new ApiError(410, "vm_stopped", `vm "${vmId}" stopped before its workspace changes were committed`);
-    return this.runtime.repository.withRefLock(ref, () => Effect.runPromise(
-      Effect.retry(this.commitStagedDeltaAttempt(vmId, author, message, staged, preserve, onCommitted), {
-        schedule: Schedule.recurs(1),
-        while: (error) => error._tag === "CheckpointCasConflict",
-      }).pipe(Effect.mapError((error) =>
-        error._tag === "CheckpointCasConflict" ? error.cause : restoreLineageFailure(error)
-      )),
+    const ref = this.storage.getVmRow(vmId)?.ref;
+    if (!ref) throw vmStoppedError(vmId);
+    const attempt = Effect.tryPromise({
+      try: () => this.commitStagedDeltaAttempt(vmId, author, message, staged, preserve, onCommitted),
+      catch: (cause) => cause instanceof CheckpointCasConflict ? cause : lineageFailure(cause),
+    }).pipe(Effect.withSpan("CamelfsLineage.commitStagedDelta"));
+    const commit = Effect.retry(attempt, {
+      schedule: Schedule.recurs(1),
+      while: (error) => error._tag === "CheckpointCasConflict",
+    }).pipe(Effect.mapError((error) =>
+      error._tag === "CheckpointCasConflict" ? error.cause : restoreLineageFailure(error)
     ));
+    return this.runtime.repository.withRefLock(ref, () => Effect.runPromise(commit));
   }
 
   /**
@@ -634,44 +594,34 @@ export class LineageCheckpoint {
     }
   }
 
-  private readonly commitStagedDeltaAttempt = Effect.fn("CamelfsLineage.commitStagedDelta")(function*(
-    this: LineageCheckpoint,
+  private async commitStagedDeltaAttempt(
     vmId: string,
     author: string,
     message: string,
     staged: StagedWorkspaceDelta,
     preserve: boolean,
     onCommitted?: (commit: CamelFsVmExecResult["commit"]) => void,
-  ) {
-    const vm = this.runtime.storage.getVmRow(vmId);
-    if (!vm || vm.state !== "running") {
-      return yield* Effect.fail(lineageFailure(new ApiError(410, "vm_stopped", `vm "${vmId}" stopped before its workspace changes were committed`)));
-    }
+  ): Promise<CamelFsVmExecResult["commit"]> {
+    const vm = this.storage.getVmRow(vmId);
+    if (!vm || vm.state !== "running") throw vmStoppedError(vmId);
     // The head first, then the daemon: a file-tool write after this read moves the head and fails the CAS below.
     const base = vm.head_commit;
-    const stale = yield* Effect.tryPromise({ try: () => this.stalePaths(vmId, staged), catch: lineageFailure });
+    const stale = await this.stalePaths(vmId, staged);
     const updates = stale.size ? staged.updates.filter((u) => !stale.has(u.path)) : staged.updates;
-    const baseObj = yield* Effect.tryPromise({ try: () => this.runtime.storage.getCommitFast(base), catch: lineageFailure });
-    const built = yield* Effect.tryPromise({
-      try: () => this.buildCommitFromUpdates(base, baseObj.tree, author, message, updates),
-      catch: lineageFailure,
-    });
+    const baseObj = await this.storage.getCommitFast(base);
+    const built = await this.buildCommitFromUpdates(base, baseObj.tree, author, message, updates);
     if (!built) {
       return { changed: false, commit: base, tree: baseObj.tree, filesChanged: [] };
     }
-    yield* Effect.tryPromise({
-      try: () => this.runtime.storage.admitObjects([
-        { hash: built.tree, data: built.treeBytes }, { hash: built.commit, data: built.commitBytes },
-      ], preserve),
-      catch: lineageFailure,
-    });
+    const { tree, commit, filesChanged } = built;
+    const objects = [tree, commit];
+    await this.storage.admitObjects(objects, preserve);
+    const result = { changed: true, commit: commit.hash, tree: tree.hash, filesChanged };
     const now = this.runtime.now();
-    yield* Effect.try({
-      try: () => this.runtime.transactionSync(() => {
-        const freshVm = this.runtime.storage.getVmRow(vmId);
-        if (!freshVm || freshVm.state !== "running") {
-          throw new ApiError(410, "vm_stopped", `vm "${vmId}" stopped before its workspace changes were committed`);
-        }
+    try {
+      this.runtime.transactionSync(() => {
+        const freshVm = this.storage.getVmRow(vmId);
+        if (!freshVm || freshVm.state !== "running") throw vmStoppedError(vmId);
         const curRef = this.runtime.hooks.getRefRow(freshVm.ref);
         if (!curRef || curRef.lease_epoch !== freshVm.lease_epoch) {
           throw new ApiError(409, "ref_leased", `ref "${freshVm.ref}" lease changed during exec`);
@@ -681,34 +631,29 @@ export class LineageCheckpoint {
         }
         // Each path this commit writes, exactly as stored, against the holder's policies as they stand now (the
         // sandbox's mounts enforce the policy it booted with; the repo is what later boots and readers see).
-        const req = {
+        this.runtime.repository.assertHolderWrite(freshVm.holder, freshVm, {
           puts: updates.filter((u) => u.entry !== null).map((u) => ({ path: u.path })),
           deletes: updates.filter((u) => u.entry === null).map((u) => u.path),
-        };
-        for (const access of this.runtime.repository.holderPolicies(freshVm.holder, freshVm)) {
-          const denied = deniedWritePath(access, req);
-          if (denied !== null) throw workspaceReadOnlyError(denied || undefined);
-        }
-        this.runtime.storage.cacheTree(built.tree, built.treeEntries);
-        this.runtime.storage.cacheCommit(built.commit, built.commitObj);
-        this.runtime.storage.enqueueObject("tree", built.tree, built.treeBytes, now);
-        this.runtime.storage.enqueueObject("commit", built.commit, built.commitBytes, now);
-        this.runtime.storage.moveRef(freshVm.ref, built.commit, built.tree, now);
-        this.sql.exec(`UPDATE vms SET head_commit = ? WHERE vm_id = ?`, built.commit, vmId);
+        });
+        this.storage.cacheTree(tree.hash, tree.value);
+        this.storage.cacheCommit(commit.hash, commit.value);
+        this.storage.enqueueObjects(objects, now);
+        this.storage.moveRef(freshVm.ref, commit.hash, tree.hash, now);
+        this.sql.exec(`UPDATE vms SET head_commit = ? WHERE vm_id = ?`, commit.hash, vmId);
         if (staged.twoPhase) {
           for (const id of staged.deltaIds) {
             this.sql.exec(`INSERT OR IGNORE INTO pending_acks (vm_id, delta_id, created_at) VALUES (?, ?, ?)`, vmId, id, now);
           }
         }
-        onCommitted?.({ changed: true, commit: built.commit, tree: built.tree, filesChanged: built.filesChanged });
-      }),
-      catch: (cause) => cause instanceof ApiError && cause.code === "cas_conflict"
-        ? new CheckpointCasConflict({ cause })
-        : lineageFailure(cause),
-    });
-    this.runtime.storage.triggerAsyncOutboxFlush();
-    return { changed: true, commit: built.commit, tree: built.tree, filesChanged: built.filesChanged };
-  });
+        onCommitted?.(result);
+      });
+    } catch (cause) {
+      if (cause instanceof ApiError && cause.code === "cas_conflict") throw new CheckpointCasConflict({ cause });
+      throw cause;
+    }
+    this.storage.triggerAsyncOutboxFlush();
+    return result;
+  }
 
   /** Tells the daemon the staged chunks are committed so its baseline advances. Best effort. */
   private async ackWorkspaceDelta(vmId: string, staged: StagedWorkspaceDelta): Promise<void> {
@@ -719,8 +664,7 @@ export class LineageCheckpoint {
     }
     try {
       await callContainerDaemon(this.env, vmId, "/ack_delta", "POST", { vmId, deltaIds: staged.deltaIds });
-      const ids = staged.deltaIds;
-      this.sql.exec(`DELETE FROM pending_acks WHERE vm_id = ? AND delta_id IN (${ids.map(() => "?").join(",")})`, vmId, ...ids);
+      this.clearPendingAcks(vmId, staged.deltaIds);
     } catch (err) {
       // The commit is durable and its ids stay in pending_acks: flushPendingAcks delivers them before the VM's next
       // command or collect.

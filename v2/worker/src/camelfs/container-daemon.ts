@@ -1,17 +1,65 @@
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { HttpClientRequest } from "effect/http";
 import { EgressHttpClient } from "../effect/egress.ts";
-import { ProviderError, ServiceUnavailableError } from "../effect/errors.ts";
-import type { Env } from "../types.ts";
-import type { CamelfsContainerDO } from "./container-do.ts";
+import { fromApiError, ProviderError, runApiEffect, ServiceUnavailableError, type DomainError } from "../effect/errors.ts";
+import { ApiError, extractApiError, type Env } from "../types.ts";
 import { EXEC_OUTPUT_LIMITS, readResponseTextBounded, ResponseTooLargeError } from "../lib/exec-output.ts";
-import { sandboxNetworkKey, type NetworkPolicy } from "../lib/network-policy.ts";
-import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
-import { vmEgressKey, type EgressSecretsProps } from "../lib/egress-secrets.ts";
+import type { NetworkPolicy } from "../lib/network-policy.ts";
+import { assertSandboxPolicyConfirmedEffect, sandboxPolicyKeys } from "../lib/sandbox-policy.ts";
+import type { EgressSecretsProps } from "../lib/egress-secrets.ts";
 import { deploymentVmSize, vmSizeKey, vmSizesSupported, type VmSize } from "../lib/vm-size.ts";
-import { containerIo, daemonHttpError, parseDaemonJson, runContainer } from "./container-effect.ts";
 import type { VmEnvironment } from "./container-lifecycle.ts";
+
+/**
+ * 4: read-only workspaces; 5: environments (/env/install, `envKey` in the mount); 6: Claude Managed Agents' session
+ * directory (sessionDir: /mnt/session) and `/workspace` as the workspace root; 7: Claude Managed Agents' memory store
+ * mounts (memoryDir: /mnt/memory); 8: system packages (`system`, `stage`, `systemInstalled` in /env/install, `code` in
+ * /env/status). The Worker replaces a container on another daemon.
+ */
+export const DAEMON_PROTOCOL = 8;
+
+export function containerIo<A>(promise: () => PromiseLike<A>): Effect.Effect<A, DomainError> {
+  return Effect.tryPromise({ try: promise, catch: (cause) => cause }).pipe(
+    Effect.catch((cause) => {
+      if (cause instanceof ApiError) return Effect.fail(fromApiError(cause));
+      const details = extractApiError(cause);
+      return details
+        ? Effect.fail(legacyCamelfsError(details.status, details.code, details.message, details))
+        : Effect.die(cause);
+    }),
+  );
+}
+
+export function legacyCamelfsError(
+  status: number, code: string, message: string, extra?: ConstructorParameters<typeof ApiError>[3],
+): DomainError {
+  return fromApiError(new ApiError(status, code, message, extra));
+}
+
+const decodeJson = Schema.decodeUnknownResult(Schema.fromJsonString(Schema.Unknown));
+const isText = Schema.is(Schema.String);
+const isErrorEnvelope = Schema.is(Schema.Struct({
+  error: Schema.Struct({ code: Schema.optional(Schema.Unknown), message: Schema.optional(Schema.Unknown) }),
+}));
+
+export function decodeDaemonResponse<T>(
+  status: number, text: string, backend: "camelfs" | "container",
+): Effect.Effect<T, DomainError> {
+  const result = decodeJson(text);
+  const parsed = result._tag === "Success" ? result.success : null;
+  if (status < 200 || status >= 300) {
+    const error = isErrorEnvelope(parsed) ? parsed.error : undefined;
+    const daemon = backend === "camelfs" ? "camelfsd" : "camelfs-cf-containerd";
+    return Effect.fail(legacyCamelfsError(
+      status,
+      isText(error?.code) ? error.code : `${backend}_${status}`,
+      isText(error?.message) ? error.message : text || `${daemon} HTTP ${status}`,
+    ));
+  }
+  return Effect.succeed(parsed as T);
+}
 
 /** Default bound on one proxied daemon call; execs pass their own (timeout + grace). */
 export const PROXY_DEFAULT_TIMEOUT_MS = 90_000;
@@ -39,7 +87,7 @@ export function callContainerDaemon<T>(
    */
   mount?: { network?: NetworkPolicy | null; prestarted?: boolean },
 ): Promise<T> {
-  return runContainer(callDaemon<T>(env, vmId, path, method, payload, mount));
+  return runApiEffect(callDaemon<T>(env, vmId, path, method, payload, mount));
 }
 
 const fetchLocalDaemon = Effect.fn("CamelfsContainer.fetchLocalDaemon")(function*(
@@ -73,15 +121,12 @@ const callDaemon = Effect.fn("CamelfsContainer.callDaemon")(function*<T>(
   // binding and need no additional inter-DO RPC on their request path.
   if (mount?.network && (env.CAMELFS_CONTAINER_URL || !containerStub)) {
     // A local daemon override or a missing container binding has no egress control: refuse, never run unrestricted.
-    return yield* daemonHttpError(null, 501, "network_policy_unsupported", "This camelfs deployment cannot limit a VM's network");
+    return yield* legacyCamelfsError(501, "network_policy_unsupported", "This camelfs deployment cannot limit a VM's network");
   }
   if (containerStub && path === "/mount" && !mount?.prestarted) {
     const bound = yield* containerIo(() => containerStub.initializeLineage(vmId, mount?.network ?? null));
     // A container DO still on code from before network policies ignores the policy and returns nothing.
-    yield* containerIo(async () => assertSandboxPolicyConfirmed("the workspace container", { networkKey: sandboxNetworkKey(mount?.network), accessKey: "" }, {
-      networkKey: (bound as { egressKey?: string } | undefined)?.egressKey,
-      accessKey: "",
-    }));
+    yield* confirmContainerPolicy(sandboxPolicyKeys(mount?.network, null), { egressKey: bound?.egressKey });
   }
 
   if (env.CAMELFS_CONTAINER_URL) {
@@ -116,11 +161,7 @@ const callDaemon = Effect.fn("CamelfsContainer.callDaemon")(function*<T>(
     });
   }
 
-  const parsed = parseDaemonJson(text);
-  if (status < 200 || status >= 300) {
-    return yield* daemonHttpError(parsed, status, `container_${status}`, text || `camelfs-cf-containerd HTTP ${status}`);
-  }
-  return parsed as T;
+  return yield* decodeDaemonResponse<T>(status, text, "container");
 });
 
 const decoder = new TextDecoder();
@@ -140,7 +181,7 @@ export function prestartContainer(
   size?: VmSize | null,
   secrets?: EgressSecretsProps | null,
 ): Promise<{ coldStarted: boolean; bootMs: number; execReadyMs: number; hopMs: number; initMs: number } | null> {
-  return runContainer(prestart(env, vmId, network, environment, size, secrets));
+  return runApiEffect(prestart(env, vmId, network, environment, size, secrets));
 }
 
 const prestart = Effect.fn("CamelfsContainer.prestartRemote")(function*(
@@ -149,16 +190,16 @@ const prestart = Effect.fn("CamelfsContainer.prestartRemote")(function*(
 ) {
   const ns = env.CAMELFS_CONTAINER_DO;
   if (network && (env.CAMELFS_CONTAINER_URL || !ns)) {
-    return yield* daemonHttpError(null, 501, "network_policy_unsupported", "This camelfs deployment cannot limit a VM's network");
+    return yield* legacyCamelfsError(501, "network_policy_unsupported", "This camelfs deployment cannot limit a VM's network");
   }
   if (secrets?.bindings.length && (env.CAMELFS_CONTAINER_URL || !ns)) {
-    return yield* daemonHttpError(null, 501, "egress_secrets_unsupported", "This camelfs deployment has no egress gateway for vault environment variables");
+    return yield* legacyCamelfsError(501, "egress_secrets_unsupported", "This camelfs deployment has no egress gateway for vault environment variables");
   }
   if (environment && (env.CAMELFS_CONTAINER_URL || !ns)) {
-    return yield* daemonHttpError(null, 501, "environment_unsupported", "This camelfs deployment cannot boot a VM from an environment's snapshot");
+    return yield* legacyCamelfsError(501, "environment_unsupported", "This camelfs deployment cannot boot a VM from an environment's snapshot");
   }
   if (size && size !== deploymentVmSize(env) && (!ns || !vmSizesSupported(env))) {
-    return yield* daemonHttpError(null, 501, "instance_type_unsupported", "This camelfs deployment cannot start a VM at a chosen instance type (it needs Cloudflare Containers with CAMELFS_VM_SIZES=on)");
+    return yield* legacyCamelfsError(501, "instance_type_unsupported", "This camelfs deployment cannot start a VM at a chosen instance type (it needs Cloudflare Containers with CAMELFS_VM_SIZES=on)");
   }
   if (!ns) return null;
   const calledAt = yield* Clock.currentTimeMillis;
@@ -171,17 +212,10 @@ const prestart = Effect.fn("CamelfsContainer.prestartRemote")(function*(
     : stub.prestart(vmId, network, environment ?? null));
   // A container DO from before environments (or sizes, or vault variables) ignores the field and echoes none: refused,
   // never the bare image, another size, or a VM without its gateway.
-  yield* containerIo(async () => assertSandboxPolicyConfirmed("the workspace container", {
-    networkKey: vmEgressKey(network, egress?.bindings),
-    accessKey: "",
-    ...(environment ? { envKey: environment.envKey } : {}),
-    ...(size ? { sizeKey: vmSizeKey(size) } : {}),
-  }, {
-    networkKey: (started as { egressKey?: string } | undefined)?.egressKey,
-    accessKey: "",
-    envKey: (started as { envKey?: string } | undefined)?.envKey,
-    sizeKey: (started as { sizeKey?: string } | undefined)?.sizeKey,
-  }));
+  yield* confirmContainerPolicy(
+    sandboxPolicyKeys(network, null, environment?.envKey, size ? vmSizeKey(size) : null, egress?.bindings),
+    started,
+  );
   return {
     coldStarted: started.coldStarted,
     bootMs: started.bootMs,
@@ -191,6 +225,18 @@ const prestart = Effect.fn("CamelfsContainer.prestartRemote")(function*(
     initMs: started.initMs,
   };
 });
+
+function confirmContainerPolicy(
+  expected: ReturnType<typeof sandboxPolicyKeys>,
+  applied: { egressKey?: string; envKey?: string; sizeKey?: string } | undefined,
+) {
+  return assertSandboxPolicyConfirmedEffect("the workspace container", expected, {
+    networkKey: applied?.egressKey,
+    accessKey: "",
+    envKey: applied?.envKey,
+    sizeKey: applied?.sizeKey,
+  });
+}
 
 function daemonResponseTooLarge(maxBytes: number): ProviderError {
   return new ProviderError({
@@ -212,6 +258,6 @@ export const readDaemonResponseText = Effect.fn("CamelfsContainer.readDaemonResp
 export async function destroyContainerInstance(env: Env, vmId: string): Promise<void> {
   if (env.CAMELFS_CONTAINER_DO && !env.CAMELFS_CONTAINER_URL) {
     const stub = env.CAMELFS_CONTAINER_DO.get(env.CAMELFS_CONTAINER_DO.idFromName(vmId));
-    await (stub as unknown as CamelfsContainerDO).destroyContainer();
+    await stub.destroyContainer();
   }
 }

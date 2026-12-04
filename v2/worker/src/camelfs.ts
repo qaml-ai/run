@@ -1,11 +1,11 @@
 import * as Effect from "effect/Effect";
-import { containerIo, daemonHttpError, parseDaemonJson, runContainer } from "./camelfs/container-effect.ts";
+import { containerIo, decodeDaemonResponse, legacyCamelfsError } from "./camelfs/container-daemon.ts";
 import { mintCamelfsToken, randomId } from "./crypto.ts";
+import { runApiEffect } from "./effect/errors.ts";
 import type { CamelfsLineageDO } from "./camelfs/lineage-do.ts";
-import { decodeVmLineage, type WriteDurabilityMode } from "./camelfs/objects.ts";
+import type { BootVmInput } from "./camelfs/lineage-vms.ts";
+import { DEFAULT_REF, decodeVmLineage, type WriteDurabilityMode } from "./camelfs/objects.ts";
 import { ApiError, type Env, type RpcStub } from "./types.ts";
-import type { NetworkPolicy } from "./lib/network-policy.ts";
-import type { EgressSecretBinding } from "./lib/egress-secrets.ts";
 import { isRestricted, workspaceAccessKey, type WorkspaceAccess } from "./lib/workspace-access.ts";
 import { vmSizesSupported, type VmSize } from "./lib/vm-size.ts";
 
@@ -252,20 +252,25 @@ const requestCamelfs = Effect.fn("CamelFsClient.request")(function*<T>(
   }));
 
   const text = yield* Effect.promise(() => res.text());
-  const parsed = parseDaemonJson(text);
-  if (!res.ok) {
-    return yield* daemonHttpError(parsed, res.status, `camelfs_${res.status}`, text || `camelfsd HTTP ${res.status}`);
-  }
-  return parsed as T;
+  return yield* decodeDaemonResponse<T>(res.status, text, "camelfs");
 });
 
 const camelfsHealth = Effect.fn("CamelFsClient.healthz")(function*(baseUrl: string) {
   const res = yield* Effect.promise(() => fetch(`${baseUrl}/healthz`));
   if (!res.ok) {
-    return yield* daemonHttpError(null, res.status, "camelfs_unhealthy", `camelfsd healthz returned ${res.status}`);
+    return yield* legacyCamelfsError(res.status, "camelfs_unhealthy", `camelfsd healthz returned ${res.status}`);
   }
   return yield* Effect.promise(() => res.json() as Promise<{ ok: boolean }>);
 });
+
+export function getCamelfsLineageStub(env: Pick<Env, "CAMELFS_LINEAGE_DO">, lineage: string): RpcStub<CamelfsLineageDO> {
+  if (!env.CAMELFS_LINEAGE_DO) {
+    throw new ApiError(503, "camelfs_not_configured", "CAMELFS_LINEAGE_DO binding is not configured");
+  }
+  return env.CAMELFS_LINEAGE_DO.get(
+    env.CAMELFS_LINEAGE_DO.idFromName(lineage),
+  ) as unknown as RpcStub<CamelfsLineageDO>;
+}
 
 export class CamelFsClient {
   private readonly baseUrl: string;
@@ -280,15 +285,6 @@ export class CamelFsClient {
     this.nativeCloudflare = useCloudflareCamelfsBackend(env);
   }
 
-  private lineageStub(lineage: string): RpcStub<CamelfsLineageDO> {
-    if (!this.env.CAMELFS_LINEAGE_DO) {
-      throw new ApiError(503, "camelfs_not_configured", "CAMELFS_LINEAGE_DO binding is not configured");
-    }
-    return this.env.CAMELFS_LINEAGE_DO.get(
-      this.env.CAMELFS_LINEAGE_DO.idFromName(lineage),
-    ) as unknown as RpcStub<CamelfsLineageDO>;
-  }
-
   private resolveVmLineage(vmId: string, lineage: string): string {
     if (lineage && lineage !== "*") return lineage;
     const decoded = decodeVmLineage(vmId);
@@ -299,14 +295,30 @@ export class CamelFsClient {
   }
 
   private request<T>(method: string, path: string, options?: CamelFsHttpOptions): Promise<T> {
-    return runContainer(requestCamelfs<T>(this.env, this.baseUrl, this.tenantId, method, path, options));
+    return runApiEffect(requestCamelfs<T>(this.env, this.baseUrl, this.tenantId, method, path, options));
+  }
+
+  private nativeLineageStub(lineage: string): RpcStub<CamelfsLineageDO> | null {
+    return this.nativeCloudflare ? getCamelfsLineageStub(this.env, lineage) : null;
+  }
+
+  private repoRead<T>(lineage: string, operation: string, query?: CamelFsHttpOptions["query"]): Promise<T> {
+    return this.request("GET", `/v1/lineages/${encodeURIComponent(lineage)}/${operation}`, {
+      lineage, scopes: ["repo:read"], query,
+    });
+  }
+
+  private repoWrite<T>(lineage: string, operation: string, body: unknown): Promise<T> {
+    return this.request("POST", `/v1/lineages/${encodeURIComponent(lineage)}/${operation}`, {
+      lineage, scopes: ["repo:write"], body,
+    });
   }
 
   async healthz(): Promise<{ ok: boolean }> {
     if (this.nativeCloudflare) {
       return { ok: Boolean(this.env.CAMELFS_LINEAGE_DO && this.env.CAMELFS_BUCKET) };
     }
-    return runContainer(camelfsHealth(this.baseUrl));
+    return runApiEffect(camelfsHealth(this.baseUrl));
   }
 
   async createLineage(lineage?: string): Promise<{
@@ -320,7 +332,7 @@ export class CamelFsClient {
       if (id.includes("/")) {
         throw new ApiError(400, "invalid_request", "lineage id must not contain '/'");
       }
-      return this.lineageStub(id).createLineage({ lineage: id, tenantId: this.tenantId });
+      return getCamelfsLineageStub(this.env, id).createLineage({ lineage: id, tenantId: this.tenantId });
     }
     return this.request("POST", "/v1/lineages", {
       lineage: lineage ?? "*",
@@ -331,7 +343,7 @@ export class CamelFsClient {
 
   async deleteLineage(lineage: string): Promise<{ deleted: boolean }> {
     if (this.nativeCloudflare) {
-      return this.lineageStub(lineage).deleteLineage();
+      return getCamelfsLineageStub(this.env, lineage).deleteLineage();
     }
     return this.request("DELETE", `/v1/lineages/${encodeURIComponent(lineage)}`, {
       lineage,
@@ -349,7 +361,7 @@ export class CamelFsClient {
     },
   ): Promise<{ lineage: string; ref: string; commit: string; tree: string }> {
     if (this.nativeCloudflare) {
-      return this.lineageStub(lineage).forkLineage({ ...(opts ?? {}), tenantId: this.tenantId });
+      return getCamelfsLineageStub(this.env, lineage).forkLineage({ ...(opts ?? {}), tenantId: this.tenantId });
     }
     return this.request("POST", `/v1/lineages/${encodeURIComponent(lineage)}/fork`, {
       lineage: "*",
@@ -360,13 +372,9 @@ export class CamelFsClient {
 
   async listRefs(lineage: string, prefix?: string): Promise<{ refs: CamelFsRefInfo[] }> {
     if (this.nativeCloudflare) {
-      return this.lineageStub(lineage).listRefs(prefix);
+      return getCamelfsLineageStub(this.env, lineage).listRefs(prefix);
     }
-    return this.request("GET", `/v1/lineages/${encodeURIComponent(lineage)}/refs`, {
-      lineage,
-      scopes: ["repo:read"],
-      query: { prefix },
-    });
+    return this.repoRead(lineage, "refs", { prefix });
   }
 
   async updateRef(
@@ -380,13 +388,9 @@ export class CamelFsClient {
     },
   ): Promise<{ ref: string; commit: string; tree: string }> {
     if (this.nativeCloudflare) {
-      return this.lineageStub(lineage).setRef(req);
+      return getCamelfsLineageStub(this.env, lineage).setRef(req);
     }
-    return this.request("POST", `/v1/lineages/${encodeURIComponent(lineage)}/refs`, {
-      lineage,
-      scopes: ["repo:write"],
-      body: req,
-    });
+    return this.repoWrite(lineage, "refs", req);
   }
 
   async leaseRef(
@@ -400,24 +404,15 @@ export class CamelFsClient {
     epoch: number;
     expiresAt: number;
   }> {
-    if (this.nativeCloudflare) {
-      return this.lineageStub(lineage).leaseRef({
-        ref: req.ref,
-        holder: req.holder,
-        ttlMs: req.ttlMs ?? 600_000,
-        ...(req.release !== undefined ? { release: req.release } : {}),
-      });
-    }
-    return this.request("POST", `/v1/lineages/${encodeURIComponent(lineage)}/lease`, {
-      lineage,
-      scopes: ["repo:write"],
-      body: {
-        ref: req.ref,
-        holder: req.holder,
-        ttlMs: req.ttlMs ?? 600_000,
-        ...(req.release !== undefined ? { release: req.release } : {}),
-      },
-    });
+    const stub = this.nativeLineageStub(lineage);
+    const lease = {
+      ref: req.ref,
+      holder: req.holder,
+      ttlMs: req.ttlMs ?? 600_000,
+      ...(req.release !== undefined ? { release: req.release } : {}),
+    };
+    if (stub !== null) return stub.leaseRef(lease);
+    return this.repoWrite(lineage, "lease", lease);
   }
 
   /**
@@ -437,91 +432,58 @@ export class CamelFsClient {
       }
       return;
     }
-    await this.lineageStub(lineage).setHolderAccess({ holder, accessKey });
+    await getCamelfsLineageStub(this.env, lineage).setHolderAccess({ holder, accessKey });
   }
 
   async write(lineage: string, req: CamelFsWriteRequest): Promise<CamelFsWriteResponse> {
     if (this.nativeCloudflare) {
-      return this.lineageStub(lineage).write(req);
+      return getCamelfsLineageStub(this.env, lineage).write(req);
     }
-    return this.request("POST", `/v1/lineages/${encodeURIComponent(lineage)}/write`, {
-      lineage,
-      scopes: ["repo:write"],
-      body: req,
-    });
+    return this.repoWrite(lineage, "write", req);
   }
 
   async read(
     lineage: string,
     params: { at?: string; path: string; offset?: number; limit?: number; bypassCache?: boolean },
   ): Promise<CamelFsReadResponse> {
-    if (this.nativeCloudflare) {
-      return this.lineageStub(lineage).read({
-        at: params.at ?? "refs/heads/main",
-        path: normalizeRepoPath(params.path),
-        offset: params.offset,
-        limit: params.limit,
-        bypassCache: params.bypassCache,
-      });
-    }
-    return this.request("GET", `/v1/lineages/${encodeURIComponent(lineage)}/read`, {
-      lineage,
-      scopes: ["repo:read"],
-      query: {
-        at: params.at ?? "refs/heads/main",
-        path: normalizeRepoPath(params.path),
-        offset: params.offset,
-        limit: params.limit,
-      },
-    });
+    const stub = this.nativeLineageStub(lineage);
+    const query = {
+      at: params.at ?? DEFAULT_REF,
+      path: normalizeRepoPath(params.path),
+      offset: params.offset,
+      limit: params.limit,
+    };
+    if (stub !== null) return stub.read({ ...query, bypassCache: params.bypassCache });
+    return this.repoRead(lineage, "read", query);
   }
 
   async ls(
     lineage: string,
     params?: { at?: string; path?: string; recursive?: boolean | number; glob?: string },
   ): Promise<CamelFsLsResponse> {
-    if (this.nativeCloudflare) {
-      return this.lineageStub(lineage).ls({
-        at: params?.at ?? "refs/heads/main",
-        path: params?.path ? normalizeRepoPath(params.path) : "",
-        recursive: Boolean(params?.recursive),
-        glob: params?.glob,
-      });
-    }
-    return this.request("GET", `/v1/lineages/${encodeURIComponent(lineage)}/ls`, {
-      lineage,
-      scopes: ["repo:read"],
-      query: {
-        at: params?.at ?? "refs/heads/main",
-        path: params?.path ? normalizeRepoPath(params.path) : "",
-        recursive: params?.recursive ? 1 : undefined,
-        glob: params?.glob,
-      },
-    });
+    const stub = this.nativeLineageStub(lineage);
+    const query = {
+      at: params?.at ?? DEFAULT_REF,
+      path: params?.path ? normalizeRepoPath(params.path) : "",
+    };
+    if (stub !== null) return stub.ls({ ...query, recursive: Boolean(params?.recursive), glob: params?.glob });
+    return this.repoRead(lineage, "ls", { ...query, recursive: params?.recursive ? 1 : undefined, glob: params?.glob });
   }
 
   async grep(
     lineage: string,
     req: { at?: string; pattern: string; pathPrefix?: string; maxMatches?: number; bypassCache?: boolean },
   ): Promise<CamelFsGrepResponse> {
-    if (this.nativeCloudflare) {
-      return this.lineageStub(lineage).grep({
-        at: req.at ?? "refs/heads/main",
-        pattern: req.pattern,
-        pathPrefix: req.pathPrefix ? normalizeRepoPath(req.pathPrefix) : undefined,
-        maxMatches: req.maxMatches ?? 100,
-        bypassCache: req.bypassCache,
-      });
-    }
+    const stub = this.nativeLineageStub(lineage);
+    const body = {
+      at: req.at ?? DEFAULT_REF,
+      pattern: req.pattern,
+      pathPrefix: req.pathPrefix ? normalizeRepoPath(req.pathPrefix) : undefined,
+      maxMatches: req.maxMatches ?? 100,
+    };
+    if (stub !== null) return stub.grep({ ...body, bypassCache: req.bypassCache });
     return this.request("POST", `/v1/lineages/${encodeURIComponent(lineage)}/grep`, {
-      lineage,
-      scopes: ["repo:read"],
-      body: {
-        at: req.at ?? "refs/heads/main",
-        pattern: req.pattern,
-        pathPrefix: req.pathPrefix ? normalizeRepoPath(req.pathPrefix) : undefined,
-        maxMatches: req.maxMatches ?? 100,
-      },
+      lineage, scopes: ["repo:read"], body,
     });
   }
 
@@ -529,20 +491,10 @@ export class CamelFsClient {
     lineage: string,
     params?: { ref?: string; limit?: number },
   ): Promise<{ commits: CamelFsCommitInfo[] }> {
-    if (this.nativeCloudflare) {
-      return this.lineageStub(lineage).history({
-        ref: params?.ref ?? "refs/heads/main",
-        limit: params?.limit ?? 20,
-      });
-    }
-    return this.request("GET", `/v1/lineages/${encodeURIComponent(lineage)}/history`, {
-      lineage,
-      scopes: ["repo:read"],
-      query: {
-        ref: params?.ref ?? "refs/heads/main",
-        limit: params?.limit ?? 20,
-      },
-    });
+    const stub = this.nativeLineageStub(lineage);
+    const query = { ref: params?.ref ?? DEFAULT_REF, limit: params?.limit ?? 20 };
+    if (stub !== null) return stub.history(query);
+    return this.repoRead(lineage, "history", query);
   }
 
   async restore(
@@ -557,13 +509,9 @@ export class CamelFsClient {
     },
   ): Promise<{ commit: string; tree: string }> {
     if (this.nativeCloudflare) {
-      return this.lineageStub(lineage).restore(req);
+      return getCamelfsLineageStub(this.env, lineage).restore(req);
     }
-    return this.request("POST", `/v1/lineages/${encodeURIComponent(lineage)}/restore`, {
-      lineage,
-      scopes: ["repo:write"],
-      body: req,
-    });
+    return this.repoWrite(lineage, "restore", req);
   }
 
   /**
@@ -580,26 +528,7 @@ export class CamelFsClient {
     }
   }
 
-  async ensureVm(req: {
-    lineage: string;
-    ref: string;
-    holder: string;
-    vcpus?: number;
-    memoryMiB?: number;
-    idleTimeoutS?: number;
-    leaseS?: number;
-    env?: Record<string, string>;
-    /** Egress limits for this VM's container; absent: unrestricted. Only the native Cloudflare backend enforces them. */
-    network?: NetworkPolicy;
-    /** Read-only workspace or read-only paths, enforced by the container's mounts; absent: writable. */
-    access?: WorkspaceAccess;
-    /** The ready environment to boot from (its snapshot); absent: the bare image. */
-    environment?: { envKey: string; snapshotId: string };
-    /** The VM's instance type (lib/vm-size.ts); absent: the deployment's default. Only Cloudflare Containers apply one. */
-    size?: VmSize;
-    /** Vault environment variables, substituted by the egress gateway (`lib/egress-secrets.ts`): native Cloudflare only. */
-    egressSecrets?: EgressSecretBinding[];
-  }): Promise<CamelFsVmInfo> {
+  async ensureVm(req: BootVmInput & { ref: string; holder: string }): Promise<CamelFsVmInfo> {
     if (req.network || req.egressSecrets?.length) this.assertCanLimitNetwork();
     if (req.size && (!this.nativeCloudflare || !vmSizesSupported(this.env))) {
       throw new ApiError(501, "instance_type_unsupported", "This camelfs backend cannot start a VM at a chosen instance type (it needs Cloudflare Containers with CAMELFS_VM_SIZES=on)");
@@ -628,25 +557,19 @@ export class CamelFsClient {
         "This camelfs backend cannot link /mnt/memory (workspace.memoryDir); it needs the Cloudflare Containers backend",
       );
     }
-    if (this.nativeCloudflare) {
-      return this.lineageStub(req.lineage).bootOrReuseVm({
-        vcpus: 2,
-        memoryMiB: 2048,
-        idleTimeoutS: defaultVmIdleTimeoutS(this.env),
-        leaseS: 600,
-        ...req,
-      });
-    }
+    const stub = this.nativeLineageStub(req.lineage);
+    const boot = {
+      vcpus: 2,
+      memoryMiB: 2048,
+      idleTimeoutS: this.nativeCloudflare ? defaultVmIdleTimeoutS(this.env) : 60,
+      leaseS: 600,
+      ...req,
+    };
+    if (stub !== null) return stub.bootOrReuseVm(boot);
     return this.request("POST", "/v1/vms", {
       lineage: req.lineage,
       scopes: ["repo:read", "repo:write", "vm:exec"],
-      body: {
-        vcpus: 2,
-        memoryMiB: 2048,
-        idleTimeoutS: 60,
-        leaseS: 600,
-        ...req,
-      },
+      body: boot,
     });
   }
 
@@ -656,7 +579,7 @@ export class CamelFsClient {
     req: CamelFsVmExecRequest,
   ): Promise<CamelFsVmExecResult> {
     if (this.nativeCloudflare) {
-      return this.lineageStub(this.resolveVmLineage(vmId, lineage)).execVm(vmId, req);
+      return getCamelfsLineageStub(this.env, this.resolveVmLineage(vmId, lineage)).execVm(vmId, req);
     }
     return this.request("POST", `/v1/vms/${encodeURIComponent(vmId)}/exec`, {
       lineage,
@@ -671,7 +594,7 @@ export class CamelFsClient {
     leaseS = 600,
   ): Promise<{ vmId: string; state: string; leaseExpiresAt: number }> {
     if (this.nativeCloudflare) {
-      return this.lineageStub(this.resolveVmLineage(vmId, lineage)).renewVmLease(vmId, leaseS);
+      return getCamelfsLineageStub(this.env, this.resolveVmLineage(vmId, lineage)).renewVmLease(vmId, leaseS);
     }
     return this.request("POST", `/v1/vms/${encodeURIComponent(vmId)}/lease`, {
       lineage,
@@ -685,7 +608,7 @@ export class CamelFsClient {
     lineage = "*",
   ): Promise<{ vmId: string; state: string; commit: string; unbilledMs: number }> {
     if (this.nativeCloudflare) {
-      return this.lineageStub(this.resolveVmLineage(vmId, lineage)).stopVm(vmId);
+      return getCamelfsLineageStub(this.env, this.resolveVmLineage(vmId, lineage)).stopVm(vmId);
     }
     return this.request("POST", `/v1/vms/${encodeURIComponent(vmId)}/stop`, {
       lineage,
@@ -696,7 +619,7 @@ export class CamelFsClient {
 
   async getVm(vmId: string, lineage = "*"): Promise<CamelFsVmInfo> {
     if (this.nativeCloudflare) {
-      return this.lineageStub(this.resolveVmLineage(vmId, lineage)).getVm(vmId);
+      return getCamelfsLineageStub(this.env, this.resolveVmLineage(vmId, lineage)).getVm(vmId);
     }
     return this.request("GET", `/v1/vms/${encodeURIComponent(vmId)}`, {
       lineage,

@@ -1,3 +1,4 @@
+import { bytesToHex, fromBase64Url, randomId, toBase64Url } from "../crypto.ts";
 import { ApiError } from "../types.ts";
 
 export type ObjectKind = "blob" | "tree" | "commit";
@@ -58,7 +59,7 @@ export async function hashObject(kind: ObjectKind, data: Uint8Array): Promise<st
   combined.set(header, 0);
   combined.set(data, header.byteLength);
   const digest = await crypto.subtle.digest("SHA-256", combined);
-  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  return bytesToHex(new Uint8Array(digest));
 }
 
 export async function putObjectPrehashed(
@@ -77,11 +78,6 @@ export async function putObjectsParallel(
   items: Array<{ kind: ObjectKind; hash: string; data: Uint8Array }>,
   concurrency = 6,
 ): Promise<void> {
-  if (items.length === 0) return;
-  if (items.length <= concurrency) {
-    await Promise.all(items.map((it) => putObjectPrehashed(bucket, it.kind, it.hash, it.data)));
-    return;
-  }
   let idx = 0;
   const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
     for (;;) {
@@ -104,6 +100,10 @@ export async function putObject(
   return hash;
 }
 
+function comparePath(a: { path: string }, b: { path: string }) {
+  return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+}
+
 export function encodeTreeBytes(entries: TreeEntry[]): Uint8Array {
   const canonical = entries
     .map((e) => ({
@@ -114,7 +114,7 @@ export function encodeTreeBytes(entries: TreeEntry[]): Uint8Array {
       hash: e.hash,
       ...(e.linkTarget ? { linkTarget: e.linkTarget } : {}),
     }))
-    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    .sort(comparePath);
   return encoder.encode(JSON.stringify(canonical));
 }
 
@@ -166,25 +166,15 @@ export async function getObject(
   }
   const raw = new Uint8Array(await obj.arrayBuffer());
   const metaKind = obj.customMetadata?.kind as ObjectKind | undefined;
-  let kind: ObjectKind;
-  let data: Uint8Array;
-
-  if (metaKind) {
-    kind = metaKind;
-    data = raw;
-  } else if (raw.byteLength >= 2 && (raw[0] & 0x0f) === 0x08 && ((raw[0] << 8) | raw[1]) % 31 === 0) {
-    // Legacy AWS S3 object copied directly via R2 Sippy / Super Slurper (zlib RFC 1950 header).
+  let kind = metaKind || "blob";
+  let data = raw;
+  // Legacy S3 objects have a zlib header (RFC 1950). A raw blob can have the same prefix.
+  if (!metaKind && raw.byteLength >= 2 && (raw[0] & 0x0f) === 0x08 && ((raw[0] << 8) | raw[1]) % 31 === 0) {
     try {
-      const unpacked = await unpackLegacyS3Object(raw);
-      kind = unpacked.kind;
-      data = unpacked.data;
+      ({ kind, data } = await unpackLegacyS3Object(raw));
     } catch {
-      kind = "blob";
-      data = raw;
+      // Keep the original bytes when they did not unpack.
     }
-  } else {
-    kind = "blob";
-    data = raw;
   }
 
   if (expectedKind && kind !== expectedKind) {
@@ -220,24 +210,10 @@ export function normalizeRelPath(raw: string, allowEmpty: boolean): string {
   if (s === "/workspace") s = "";
   else if (s.startsWith("/workspace/")) s = s.slice("/workspace/".length);
   s = s.replace(/^\/+/, "").replace(/\/+$/, "");
-  if (!s || s === ".") {
-    if (allowEmpty) return "";
-    throw new ApiError(400, "invalid_request", "path is required");
-  }
-  const parts: string[] = [];
-  for (const part of s.split("/")) {
-    if (!part || part === ".") continue;
-    if (part === "..") {
-      throw new ApiError(400, "invalid_request", `invalid path traversal in "${raw}"`);
-    }
-    parts.push(part);
-  }
-  const joined = parts.join("/");
-  if (!joined) {
-    if (allowEmpty) return "";
-    throw new ApiError(400, "invalid_request", "path is required");
-  }
-  return joined;
+  const parts = s.split("/").filter((part) => part && part !== ".");
+  if (parts.includes("..")) throw new ApiError(400, "invalid_request", `invalid path traversal in "${raw}"`);
+  if (!parts.length && !allowEmpty) throw new ApiError(400, "invalid_request", "path is required");
+  return parts.join("/");
 }
 
 /**
@@ -326,40 +302,16 @@ export function buildReadResponse(
   };
 }
 
+const globTokens: Readonly<Record<string, string>> = {
+  "**/": "(?:.*/)?",
+  "**": ".*",
+  "*": "[^/]*",
+  "?": "[^/]",
+};
+
 export function compileGlob(glob: string): RegExp {
-  let out = "^";
-  let i = 0;
-  while (i < glob.length) {
-    const ch = glob[i];
-    if (ch === "*") {
-      if (glob[i + 1] === "*") {
-        if (glob[i + 2] === "/") {
-          out += "(?:.*/)?";
-          i += 3;
-          continue;
-        }
-        out += ".*";
-        i += 2;
-        continue;
-      }
-      out += "[^/]*";
-      i += 1;
-      continue;
-    }
-    if (ch === "?") {
-      out += "[^/]";
-      i += 1;
-      continue;
-    }
-    if (".+^${}()|[]\\".includes(ch)) {
-      out += "\\" + ch;
-    } else {
-      out += ch;
-    }
-    i += 1;
-  }
-  out += "$";
-  return new RegExp(out);
+  const pattern = glob.replace(/\*\*\/|\*\*|\*|\?|[.+^${}()|[\]\\]/g, (token) => globTokens[token] ?? `\\${token}`);
+  return new RegExp(`^${pattern}$`);
 }
 
 export function filterListEntries(
@@ -376,25 +328,19 @@ export function filterListEntries(
       throw new ApiError(400, "invalid_request", `invalid glob "${glob}": ${String(err)}`);
     }
   }
-  const matchesGlob = (p: string): boolean => {
-    if (!globRe) return true;
-    if (globRe.test(p)) return true;
-    if (normDir && p.startsWith(`${normDir}/`)) {
-      return globRe.test(p.slice(normDir.length + 1));
-    }
-    return false;
-  };
+  const prefix = normDir ? `${normDir}/` : "";
+  const matchesGlob = (path: string): boolean =>
+    !globRe || globRe.test(path) || (prefix !== "" && path.startsWith(prefix) && globRe.test(path.slice(prefix.length)));
 
   if (normDir) {
     const exact = entries.find((e) => e.path === normDir && e.type !== "dir");
     if (exact) return matchesGlob(exact.path) ? [exact] : [];
   }
 
-  const prefix = normDir ? `${normDir}/` : "";
   if (recursive) {
     return entries
       .filter((e) => (!prefix || e.path.startsWith(prefix)) && e.type !== "dir" && matchesGlob(e.path))
-      .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+      .sort(comparePath);
   }
 
   const seenDirs = new Set<string>();
@@ -404,25 +350,17 @@ export function filterListEntries(
     const rel = ent.path.slice(prefix.length);
     if (!rel) continue;
     const slash = rel.indexOf("/");
-    if (slash >= 0) {
-      const dirPath = prefix + rel.slice(0, slash);
-      if (!seenDirs.has(dirPath)) {
-        seenDirs.add(dirPath);
-        if (matchesGlob(dirPath)) {
-          out.push({ path: dirPath, type: "dir", size: 0, mode: EXEC_FILE_MODE, hash: "" });
-        }
-      }
-    } else if (ent.type === "dir") {
-      if (!seenDirs.has(ent.path)) {
-        seenDirs.add(ent.path);
-        if (matchesGlob(ent.path)) out.push(ent);
-      }
-    } else if (matchesGlob(ent.path)) {
-      out.push(ent);
+    if (slash < 0 && ent.type !== "dir") {
+      if (matchesGlob(ent.path)) out.push(ent);
+      continue;
     }
+    const dirPath = slash < 0 ? ent.path : prefix + rel.slice(0, slash);
+    if (seenDirs.has(dirPath)) continue;
+    seenDirs.add(dirPath);
+    if (!matchesGlob(dirPath)) continue;
+    out.push(slash < 0 ? ent : { path: dirPath, type: "dir", size: 0, mode: EXEC_FILE_MODE, hash: "" });
   }
-  out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  return out;
+  return out.sort(comparePath);
 }
 
 export function grepTextLines(
@@ -456,12 +394,7 @@ export function grepTextLines(
 
 /** A VM id names its lineage and a random suffix. Its CamelfsContainerDO is named by the VM id itself. */
 export function encodeVmId(lineage: string): string {
-  const bytes = encoder.encode(lineage);
-  let b64 = "";
-  for (const b of bytes) b64 += String.fromCharCode(b);
-  const linB64 = btoa(b64).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  const rand = crypto.getRandomValues(new Uint8Array(8));
-  return `vm_${linB64}_${Array.from(rand, (x) => x.toString(16).padStart(2, "0")).join("")}`;
+  return randomId(`vm_${toBase64Url(encoder.encode(lineage))}`, 8);
 }
 
 export function decodeVmLineage(vmId: string): string | null {
@@ -469,13 +402,8 @@ export function decodeVmLineage(vmId: string): string | null {
   const rest = vmId.slice(3);
   const sep = rest.lastIndexOf("_");
   if (sep <= 0) return null;
-  const b64url = rest.slice(0, sep);
-  const padded = b64url.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (b64url.length % 4)) % 4);
   try {
-    const raw = atob(padded);
-    const bytes = new Uint8Array(raw.length);
-    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-    return decoder.decode(bytes);
+    return decoder.decode(fromBase64Url(rest.slice(0, sep)));
   } catch {
     return null;
   }

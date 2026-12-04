@@ -1,7 +1,7 @@
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import { randomId } from "../crypto.ts";
-import { BadRequestError, ConflictError, toApiError } from "../effect/errors.ts";
+import { BadRequestError, ConflictError, runApiEffect } from "../effect/errors.ts";
 import type { PiAgentEngine } from "../pi/agent-engine.ts";
 import { ApiError, type AgentConfig, type Env, type RunRecord, type StartRunInput } from "../types.ts";
 import { executeAgentWorkflow, type WorkflowExecutionSummary, type WorkflowRecord } from "../workflows.ts";
@@ -43,18 +43,8 @@ export class AgentWorkflows {
     }
     this.host.ensureSql();
     const key = typeof body.idempotencyKey === "string" ? body.idempotencyKey.trim() : "";
-    if (key) {
-      const running = this.host.sql()
-        .exec<{ id: string }>(
-          `SELECT id FROM workflow_runs WHERE scope = ?1 AND status = 'running' ORDER BY started_at DESC LIMIT 1`,
-          `wf:${key}`,
-        )
-        .toArray()[0];
-      if (running) {
-        const existing = this.readWorkflowRecord(running.id);
-        if (existing?.status === "running") return existing;
-      }
-    }
+    const existing = key ? this.readWorkflowRecord("scope", `wf:${key}`) : null;
+    if (existing && existing.status === "running") return existing;
     let started: WorkflowRecord | undefined;
     const done = this.executeWorkflowInternal(body, false, (record) => {
       started = record;
@@ -71,21 +61,23 @@ export class AgentWorkflows {
 
   async getWorkflow(workflowId: string): Promise<WorkflowRecord> {
     this.host.ensureSql();
-    const record = this.readWorkflowRecord(workflowId);
+    const record = this.readWorkflowRecord("id", workflowId);
     if (!record) throw new ApiError(404, "workflow_not_found", "No workflow with that id on this agent");
     return record;
   }
 
-  private readWorkflowRecord(workflowId: string): WorkflowRecord | null {
+  private readWorkflowRecord(by: "id" | "scope", value: string): WorkflowRecord | null {
+    const where = by === "id"
+      ? "id = ?1"
+      : "scope = ?1 AND status = 'running' ORDER BY started_at DESC LIMIT 1";
     const row = this.host.sql()
-      .exec<{ status: string; record_json: string }>(
-        `SELECT status, record_json FROM workflow_runs WHERE id = ?1`,
-        workflowId,
+      .exec<{ id: string; status: string; record_json: string }>(
+        `SELECT id, status, record_json FROM workflow_runs WHERE ${where}`, value,
       )
       .toArray()[0];
     if (!row) return null;
     const record = JSON.parse(row.record_json) as WorkflowRecord;
-    if (row.status === "running" && !this.activeWorkflows.has(workflowId)) {
+    if (row.status === "running" && !this.activeWorkflows.has(row.id)) {
       // The object restarted while the script ran (a deploy or an eviction): the script is gone. Say so.
       const interrupted: WorkflowRecord = {
         ...record,
@@ -136,7 +128,7 @@ export class AgentWorkflows {
     insideActiveRun: boolean,
     onStarted?: (record: WorkflowRecord) => void,
   ): Promise<WorkflowRecord> {
-    return Effect.runPromise(this.execute(body, insideActiveRun, onStarted).pipe(Effect.mapError(toApiError)));
+    return runApiEffect(this.execute(body, insideActiveRun, onStarted));
   }
 
   private readonly execute = Effect.fn("AgentWorkflows.execute")(function*(
@@ -183,18 +175,14 @@ export class AgentWorkflows {
       return record;
     };
     const fail = (err: unknown): never => {
-      this.activeWorkflows.delete(workflowId);
-      if (!this.host.isDeleting()) {
-        this.writeWorkflowRecord({
-          ...runningRecord,
-          status: "failed",
-          endedAt: Date.now(),
-          error: {
-            code: err instanceof ApiError ? err.code : "workflow_failed",
-            message: err instanceof Error ? err.message : String(err),
-          },
-        });
-      }
+      settle({
+        ...runningRecord,
+        status: "failed",
+        error: {
+          code: err instanceof ApiError ? err.code : "workflow_failed",
+          message: err instanceof Error ? err.message : String(err),
+        },
+      });
       throw err;
     };
 

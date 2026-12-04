@@ -5,48 +5,34 @@
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";
-import * as Schema from "effect/Schema";
-import { ConflictError, InternalDefectError, ServiceUnavailableError, toApiError, type DomainError } from "../effect/errors.ts";
-import type { ApiError, Env } from "../types.ts";
+import { ConflictError, runApiEffect, ServiceUnavailableError } from "../effect/errors.ts";
+import type { Env } from "../types.ts";
 import type { NetworkPolicy } from "../lib/network-policy.ts";
 import { confirmedHolderEffect, sandboxEnvKey, type SandboxEnvironment, type SandboxEnvStatus } from "../lib/sandbox-env.ts";
-import { environmentHolderName, type VmEnvironment } from "./container-do.ts";
+import { environmentHolderName, environmentUnsupported } from "./container-environment.ts";
+import type { VmEnvironment } from "./container-lifecycle.ts";
 
 type HolderStatus = SandboxEnvStatus & { snapshotId?: string; envProtocol?: number };
-
-class HolderRpcError extends Schema.TaggedError<HolderRpcError>()("HolderRpcError", { cause: Schema.Unknown }) {}
-
-const holderRpc = <A>(run: () => Promise<A>) =>
-  Effect.tryPromise({ try: run, catch: (cause) => new HolderRpcError({ cause }) });
-
-const run = <A>(effect: Effect.Effect<A, DomainError | HolderRpcError>): Promise<A> =>
-  Effect.runPromise(effect.pipe(Effect.mapError((error) =>
-    error._tag === "HolderRpcError" ? error.cause : toApiError(error))));
 
 const holder = Effect.fn("SandboxEnvironment.holder")(function*(env: Env, tenantId: string, envKey: string) {
   const ns = env.CAMELFS_CONTAINER_DO;
   if (!ns || env.CAMELFS_CONTAINER_URL) {
-    return yield* new InternalDefectError({
-      legacyStatus: 501,
-      code: "environment_unsupported",
-      message: "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots",
-      cause: undefined,
-    });
+    return yield* environmentUnsupported();
   }
   return ns.get(ns.idFromName(environmentHolderName(tenantId, envKey)));
 });
 
-const ensure = Effect.fn("SandboxEnvironment.ensure")(function*(
-  env: Env, tenantId: string, spec: SandboxEnvironment, network: NetworkPolicy | null | undefined, retry?: boolean,
+const environmentTarget = Effect.fn("SandboxEnvironment.target")(function*(
+  env: Env, tenantId: string, spec: SandboxEnvironment, network: NetworkPolicy | null | undefined,
 ) {
-  const envKey = yield* holderRpc(() => sandboxEnvKey(spec, network));
+  const envKey = yield* Effect.promise(() => sandboxEnvKey(spec, network));
   const stub = yield* holder(env, tenantId, envKey);
-  const raw = yield* holderRpc(() => stub.environmentEnsure({
-    tenantId, envKey, spec, network: network ?? null, ...(retry ? { retry: true } : {}),
-  }));
-  const { snapshotId: _hidden, envProtocol: _p, ...status } = yield* confirmedHolderEffect(spec, raw as HolderStatus);
-  return status;
+  return { stub, input: { tenantId, envKey, spec, network: network ?? null } };
 });
+
+function publicStatus(spec: SandboxEnvironment, raw: HolderStatus) {
+  return confirmedHolderEffect(spec, raw).pipe(Effect.map(({ snapshotId: _id, envProtocol: _protocol, ...status }) => status));
+}
 
 /** Starts the environment's build if it has none for this image yet (`retry` also after a failure); returns its state. */
 export function ensureSandboxEnvironment(
@@ -56,19 +42,12 @@ export function ensureSandboxEnvironment(
   network: NetworkPolicy | null | undefined,
   opts: { retry?: boolean } = {},
 ): Promise<SandboxEnvStatus> {
-  return run(ensure(env, tenantId, spec, network, opts.retry));
+  return runApiEffect(Effect.gen(function*() {
+    const { stub, input } = yield* environmentTarget(env, tenantId, spec, network);
+    const raw = yield* Effect.promise(() => stub.environmentEnsure({ ...input, ...(opts.retry ? { retry: true } : {}) }));
+    return yield* publicStatus(spec, raw);
+  }));
 }
-
-const getStatus = Effect.fn("SandboxEnvironment.status")(function*(
-  env: Env, tenantId: string, spec: SandboxEnvironment, network: NetworkPolicy | null | undefined,
-) {
-  const envKey = yield* holderRpc(() => sandboxEnvKey(spec, network));
-  const stub = yield* holder(env, tenantId, envKey);
-  const raw = (yield* holderRpc(() => stub.environmentStatus(tenantId, envKey))) as HolderStatus | null;
-  if (!raw) return null;
-  const { snapshotId: _hidden, envProtocol: _p, ...status } = yield* confirmedHolderEffect(spec, raw);
-  return status;
-});
 
 /** The environment's state without starting anything (null: never built for this image). */
 export function sandboxEnvironmentStatus(
@@ -77,7 +56,11 @@ export function sandboxEnvironmentStatus(
   spec: SandboxEnvironment,
   network: NetworkPolicy | null | undefined,
 ): Promise<SandboxEnvStatus | null> {
-  return run(getStatus(env, tenantId, spec, network));
+  return runApiEffect(Effect.gen(function*() {
+    const { stub, input } = yield* environmentTarget(env, tenantId, spec, network);
+    const raw = yield* Effect.promise(() => stub.environmentStatus(tenantId, input.envKey));
+    return raw ? yield* publicStatus(spec, raw) : null;
+  }));
 }
 
 function environmentFailed(status: SandboxEnvStatus): ConflictError {
@@ -87,10 +70,6 @@ function environmentFailed(status: SandboxEnvStatus): ConflictError {
     message: `The sandbox environment ${status.envKey} failed to build (${status.error?.code ?? "unknown"}): ${status.error?.message ?? "no detail"}. ` +
       `Fix the packages or setup commands (a changed definition builds at once; saving the same one again retries after 10 minutes).${tail}`,
   });
-}
-
-export function environmentFailedError(status: SandboxEnvStatus): ApiError {
-  return toApiError(environmentFailed(status));
 }
 
 /**
@@ -105,28 +84,30 @@ export function readySandboxEnvironment(
   network: NetworkPolicy | null | undefined,
   waitMs: number,
 ): Promise<VmEnvironment> {
-  return run(awaitReady(env, tenantId, spec, network, waitMs));
+  return runApiEffect(awaitReady(env, tenantId, spec, network, waitMs));
 }
 
 const awaitReady = Effect.fn("SandboxEnvironment.awaitReady")(function*(
   env: Env, tenantId: string, spec: SandboxEnvironment, network: NetworkPolicy | null | undefined, waitMs: number,
 ) {
-  const envKey = yield* holderRpc(() => sandboxEnvKey(spec, network));
-  const stub = yield* holder(env, tenantId, envKey);
+  const { stub, input } = yield* environmentTarget(env, tenantId, spec, network);
+  const { envKey } = input;
   const deadline = (yield* Clock.currentTimeMillis) + waitMs;
-  const input = { tenantId, envKey, spec, network: network ?? null };
   // The holder answers as soon as the build ends (environmentAwait), so the VM boots right after the snapshot.
   const awaitHolder = Effect.retry(Clock.currentTimeMillis.pipe(
-    Effect.flatMap((now) => holderRpc(() => stub.environmentAwait(input, Math.max(0, deadline - now)))),
+    Effect.flatMap((now) => Effect.tryPromise({
+      try: () => stub.environmentAwait(input, Math.max(0, deadline - now)),
+      catch: (cause) => cause,
+    })),
   ), {
     schedule: Schedule.spaced(1_000),
     // The holder was reset mid-wait (a deploy, an eviction: the platform marks those retryable); its build state is
     // durable, so ask again. Anything else fails the command as before.
-    while: ({ cause }) => Clock.currentTimeMillis.pipe(Effect.map((now) =>
+    while: (cause) => Clock.currentTimeMillis.pipe(Effect.map((now) =>
       Boolean((cause as { retryable?: boolean } | null)?.retryable) && !(now + 1_000 > deadline))),
-  });
+  }).pipe(Effect.orDie);
   for (;;) {
-    const raw = (yield* awaitHolder) as HolderStatus;
+    const raw = yield* awaitHolder;
     const status = yield* confirmedHolderEffect(spec, raw);
     if (status.state === "ready" && status.snapshotId) return { envKey, snapshotId: status.snapshotId };
     if (status.state === "failed") return yield* environmentFailed(status);
@@ -139,14 +120,11 @@ const awaitReady = Effect.fn("SandboxEnvironment.awaitReady")(function*(
   }
 });
 
-const reportRestoreFailed = Effect.fn("SandboxEnvironment.reportRestoreFailed")(function*(
-  env: Env, tenantId: string, environment: VmEnvironment, error: string,
-) {
-  const stub = yield* holder(env, tenantId, environment.envKey);
-  yield* holderRpc(() => stub.environmentRestoreFailed(tenantId, environment.envKey, environment.snapshotId, error));
-});
-
 /** A VM could not start from the snapshot: the holder builds it again. */
 export function reportEnvironmentRestoreFailed(env: Env, tenantId: string, environment: VmEnvironment, error: string): Promise<void> {
-  return run(reportRestoreFailed(env, tenantId, environment, error));
+  return runApiEffect(Effect.gen(function*() {
+    const { envKey, snapshotId } = environment;
+    const stub = yield* holder(env, tenantId, envKey);
+    yield* Effect.promise(() => stub.environmentRestoreFailed(tenantId, envKey, snapshotId, error));
+  }));
 }

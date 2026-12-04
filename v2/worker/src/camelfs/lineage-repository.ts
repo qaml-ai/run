@@ -1,6 +1,7 @@
 import { getTenantStub } from "../tenant-do.ts";
 import { randomId } from "../crypto.ts";
 import { ApiError } from "../types.ts";
+import { getCamelfsLineageStub } from "../camelfs.ts";
 import type {
   CamelFsCommitInfo,
   CamelFsGrepResponse,
@@ -26,24 +27,26 @@ import {
   bytesToBase64,
   DEFAULT_FILE_MODE,
   DEFAULT_REF,
-  encodeCommitBytes,
-  encodeTreeBytes,
   filterListEntries,
   grepTextLines,
-  hashObject,
   normalizeRelPath,
-  putObject,
+  putObjectPrehashed,
   putObjectsParallel,
   type CommitObject,
   type GrepMatch,
-  type ObjectKind,
   type TreeEntry,
   type WriteDurabilityMode,
 } from "./objects.ts";
-import type { LineageRuntime } from "./lineage-runtime.ts";
-import { assertMountableTree, HOT_BLOB_MAX_BYTES } from "./lineage-storage.ts";
-import { getCamelfsLineageStub, isVmLostError } from "./lineage-rpc.ts";
-import { RefRowSchema, type RefRow, type VmRow } from "./lineage-sql.ts";
+import { isVmLostError, type LineageRuntime } from "./lineage-do.ts";
+import {
+  HOT_BLOB_MAX_BYTES,
+  prepareCommit,
+  prepareObject,
+  prepareTreeCommit,
+  storageEntries,
+  type PreparedObject,
+} from "./lineage-storage.ts";
+import type { RefRow, VmRow } from "./lineage-sql.ts";
 
 interface WorkspaceFileOp {
   kind: "put" | "delete" | "move";
@@ -53,7 +56,28 @@ interface WorkspaceFileOp {
   base64?: string;
 }
 
+interface RestoreRequest {
+  ref?: string;
+  targetCommit: string;
+  expectedCommit?: string;
+  holder?: string;
+  author?: string;
+  message?: string;
+}
+
 const encoder = new TextEncoder();
+
+function checkLease(ref: string, row: RefRow | null, holder: string, now: number): void {
+  if (row?.lease_holder && row.lease_expires_at > now && row.lease_holder !== holder) {
+    throw new ApiError(409, "ref_leased", `ref "${ref}" is leased by "${row.lease_holder}"`);
+  }
+}
+
+function checkExpectedCommit(ref: string, row: RefRow | null, expected?: string): void {
+  if (expected && row?.commit_hash !== expected) {
+    throw new ApiError(409, "cas_conflict", `expected commit "${expected}" on ref "${ref}", got "${row?.commit_hash ?? ""}"`);
+  }
+}
 
 export class LineageRepository {
   private readonly runtime: LineageRuntime;
@@ -75,6 +99,14 @@ export class LineageRepository {
 
   private get env() { return this.runtime.env; }
   private get sql() { return this.runtime.sql; }
+  private get storage() { return this.runtime.storage; }
+
+  private requireRef(name: string, expected?: string): RefRow {
+    const row = this.runtime.hooks.getRefRow(name);
+    if (!row) throw new ApiError(404, "not_found", `ref "${name}" not found`);
+    checkExpectedCommit(name, row, expected);
+    return row;
+  }
 
   private rowToRefInfo(r: RefRow, now: number): CamelFsRefInfo {
     const info: CamelFsRefInfo = {
@@ -108,6 +140,13 @@ export class LineageRepository {
     return out.filter(isRestricted);
   }
 
+  assertHolderWrite(holder: string, vm: VmRow | null, changes: Parameters<typeof deniedWritePath>[1]): void {
+    for (const access of this.holderPolicies(holder, vm)) {
+      const denied = deniedWritePath(access, changes);
+      if (denied !== null) throw workspaceReadOnlyError(denied || undefined);
+    }
+  }
+
   private resolveRefName(at?: string): string | null {
     const target = (at ?? "").trim() || DEFAULT_REF;
     if (this.runtime.hooks.getRefRow(target)) return target;
@@ -116,6 +155,25 @@ export class LineageRepository {
       if (this.runtime.hooks.getRefRow(qualified)) return qualified;
     }
     return null;
+  }
+
+  private runningVmAt(at?: string): VmRow | null {
+    const ref = this.resolveRefName(at);
+    return ref ? this.runtime.hooks.getRunningVmByRef(ref) : null;
+  }
+
+  private readFromVm<T>(vm: VmRow, path: string, payload: object): Promise<T | null> {
+    const vmId = vm.vm_id;
+    return this.runtime.vms.vmDaemon<T>(vmId, path, { vmId, ...payload }).catch((err) => {
+      if (isVmLostError(err)) return null;
+      throw err;
+    });
+  }
+
+  private async resolveTree(at?: string) {
+    const resolved = await this.runtime.hooks.resolveCommit(at);
+    const entries = await this.runtime.hooks.getTreeFast(resolved.commit.tree);
+    return { ...resolved, entries };
   }
 
   async resolveCommit(refOrCommit?: string): Promise<{ hash: string; commit: CommitObject }> {
@@ -136,30 +194,33 @@ export class LineageRepository {
   }
 
   private async resolveLineageCommit(targetHash: string): Promise<CommitObject> {
-    if (this.runtime.storage.isIndexedCommit(targetHash)) {
-      return this.runtime.storage.getCommitFast(targetHash);
-    }
+    if (this.storage.isIndexedCommit(targetHash)) return this.storage.getCommitFast(targetHash);
     // Not indexed (a lineage from before commit_index existed): walk the history from the refs and
     // index everything visited so this is a one-time cost per lineage.
-    const refs = this.sql.exec(`SELECT commit_hash FROM refs`).toArray() as unknown as Array<{
-      commit_hash: string;
-    }>;
-    const queue = refs.map((r) => r.commit_hash);
-    const seen = new Set<string>();
+    const refs = this.sql.exec<{ commit_hash: string }>(`SELECT commit_hash FROM refs`).toArray();
+    const hashes: string[] = [];
     let found: CommitObject | null = null;
-    while (queue.length > 0) {
-      const h = queue.shift()!;
-      if (!h || seen.has(h)) continue;
-      seen.add(h);
-      const c = await this.runtime.storage.getCommitFast(h);
-      if (h === targetHash) found = c;
-      for (const p of c.parents) {
-        if (!seen.has(p)) queue.push(p);
-      }
+    for await (const { hash, commit } of this.walkCommits(refs.map((r) => r.commit_hash))) {
+      hashes.push(hash);
+      if (hash === targetHash) found = commit;
     }
-    this.runtime.transactionSync(() => this.runtime.storage.indexCommits([...seen]));
+    this.runtime.transactionSync(() => this.storage.indexCommits(hashes));
     if (found) return found;
     throw new ApiError(404, "not_found", `commit "${targetHash}" not found in lineage`);
+  }
+
+  private async *walkCommits(queue: string[], limit = Infinity) {
+    const seen = new Set<string>();
+    while (queue.length > 0 && seen.size < limit) {
+      const hash = queue.shift();
+      if (!hash || seen.has(hash)) continue;
+      seen.add(hash);
+      const commit = await this.storage.getCommitFast(hash);
+      for (const parent of commit.parents) {
+        if (!seen.has(parent)) queue.push(parent);
+      }
+      yield { hash, commit };
+    }
   }
 
   // ---- Repository / Lineage RPC methods ----
@@ -196,63 +257,35 @@ export class LineageRepository {
 
     let treeHash = req.initialTree ?? "";
     let commitHash = req.initialCommit ?? "";
-    let initTreeBytes: Uint8Array | null = null;
-    let initCommitBytes: Uint8Array | null = null;
     let initCommitObj: CommitObject | null = req.initialCommitObj ?? null;
     let initTreeEntries: TreeEntry[] | null = req.initialTreeEntries ?? null;
+    let newObjects: PreparedObject[] = [];
 
     if (!commitHash) {
       initTreeEntries = [];
-      initTreeBytes = encodeTreeBytes(initTreeEntries);
-      treeHash = await hashObject("tree", initTreeBytes);
-      initCommitObj = {
-        tree: treeHash,
+      const prepared = await prepareTreeCommit(initTreeEntries, () => ({
         parents: [],
         author: "system",
         message: "initial commit",
         createdAt: now,
-      };
-      initCommitBytes = encodeCommitBytes(initCommitObj);
-      commitHash = await hashObject("commit", initCommitBytes);
+      }));
+      treeHash = prepared.tree.hash;
+      commitHash = prepared.commit.hash;
+      initCommitObj = prepared.commit.value;
+      newObjects = [prepared.tree, prepared.commit];
     }
 
-    if(initTreeBytes && initCommitBytes) await getTenantStub(this.env,tenantId).admitAbuseStorage([
-      {key:`objects/${treeHash.slice(0,2)}/${treeHash}`,bytes:initTreeBytes.byteLength},
-      {key:`objects/${commitHash.slice(0,2)}/${commitHash}`,bytes:initCommitBytes.byteLength},
-    ]);
+    if (newObjects.length) await getTenantStub(this.env, tenantId).admitAbuseStorage(storageEntries(newObjects));
     this.runtime.transactionSync(() => {
-      this.sql.exec(
-        `INSERT INTO lineage_meta (id, lineage, tenant_id, default_ref, created_at)
-         VALUES (1, ?, ?, ?, ?)`,
-        req.lineage,
-        tenantId,
-        defaultRef,
-        now,
-      );
-      this.sql.exec(
-        `INSERT INTO refs (name, commit_hash, tree_hash, updated_at, lease_holder, lease_epoch, lease_expires_at)
-         VALUES (?, ?, ?, ?, NULL, 0, 0)`,
-        defaultRef,
-        commitHash,
-        treeHash,
-        now,
-      );
-      if (initTreeEntries) {
-        this.runtime.storage.cacheTree(treeHash, initTreeEntries);
-      }
-      if (initCommitObj) {
-        this.runtime.storage.putMetaRow("commit", commitHash, JSON.stringify(initCommitObj));
-      }
-      this.runtime.storage.indexCommits([commitHash]);
-      if (initTreeBytes && initCommitBytes) {
-        this.runtime.storage.enqueueObject("tree", treeHash, initTreeBytes, now);
-        this.runtime.storage.enqueueObject("commit", commitHash, initCommitBytes, now);
-      }
+      this.insertLineageMeta(req.lineage, tenantId, defaultRef, now);
+      this.insertRef(defaultRef, commitHash, treeHash, now);
+      if (initTreeEntries) this.storage.cacheTree(treeHash, initTreeEntries);
+      if (initCommitObj) this.storage.cacheCommit(commitHash, initCommitObj);
+      else this.storage.indexCommits([commitHash]);
+      this.storage.enqueueObjects(newObjects, now);
     });
 
-    if (initTreeBytes && initCommitBytes) {
-      this.runtime.storage.triggerAsyncOutboxFlush();
-    }
+    if (newObjects.length) this.storage.triggerAsyncOutboxFlush();
 
     return { lineage: req.lineage, defaultRef, commit: commitHash, tree: treeHash, serverMs: this.runtime.now() - calledAt };
   }
@@ -281,14 +314,7 @@ export class LineageRepository {
     let skippedNewerRefs = 0;
 
     this.runtime.transactionSync(() => {
-      this.sql.exec(
-        `INSERT OR IGNORE INTO lineage_meta (id, lineage, tenant_id, default_ref, created_at)
-         VALUES (1, ?, ?, ?, ?)`,
-        req.lineage,
-        tenantId,
-        defaultRef,
-        createdAt,
-      );
+      this.insertLineageMeta(req.lineage, tenantId, defaultRef, createdAt, true);
       for (const r of req.refs) {
         const refName = (r.name ?? "").trim();
         if (!refName || !r.commit) continue;
@@ -297,19 +323,8 @@ export class LineageRepository {
           skippedNewerRefs++;
           continue;
         }
-        this.sql.exec(
-          `INSERT INTO refs (name, commit_hash, tree_hash, updated_at, lease_holder, lease_epoch, lease_expires_at)
-           VALUES (?, ?, ?, ?, NULL, 0, 0)
-           ON CONFLICT(name) DO UPDATE SET
-             commit_hash = excluded.commit_hash,
-             tree_hash = excluded.tree_hash,
-             updated_at = excluded.updated_at`,
-          refName,
-          r.commit,
-          r.tree ?? "",
-          r.updatedAt || createdAt,
-        );
-        this.runtime.storage.indexCommits([r.commit]);
+        this.insertRef(refName, r.commit, r.tree ?? "", r.updatedAt || createdAt, true);
+        this.storage.indexCommits([r.commit]);
         importedRefs++;
       }
     });
@@ -317,11 +332,17 @@ export class LineageRepository {
     return { lineage: req.lineage, importedRefs, skippedNewerRefs };
   }
 
+  private insertLineageMeta(lineage: string, tenantId: string, defaultRef: string, now: number, ignoreExisting = false): void {
+    this.sql.exec(
+      `INSERT ${ignoreExisting ? "OR IGNORE " : ""}INTO lineage_meta (id, lineage, tenant_id, default_ref, created_at)
+       VALUES (1, ?, ?, ?, ?)`,
+      lineage, tenantId, defaultRef, now,
+    );
+  }
+
   async deleteLineage(): Promise<{ deleted: boolean }> {
     this.runtime.hooks.requireLineage();
-    const runningVms = this.sql
-      .exec(`SELECT vm_id FROM vms WHERE state = 'running'`)
-      .toArray() as unknown as Array<{ vm_id: string }>;
+    const runningVms = this.sql.exec<{ vm_id: string }>(`SELECT vm_id FROM vms WHERE state = 'running'`).toArray();
     for (const vm of runningVms) {
       await callContainerDaemon(this.env, vm.vm_id, "/unmount", "POST", { vmId: vm.vm_id }).catch(() => {});
       // A failed destroy here leaves the container to its own orphan alarm (CamelfsContainerDO).
@@ -331,18 +352,12 @@ export class LineageRepository {
       await getTenantStub(this.env,this.runtime.hooks.requireLineage().tenant_id).finishAbuseVm(vm.vm_id);
     }
     this.runtime.transactionSync(() => {
-      this.sql.exec(`DELETE FROM exec_receipts`);
-      this.sql.exec(`DELETE FROM exec_receipt_outputs`);
-      this.sql.exec(`DELETE FROM pending_acks`);
-      this.sql.exec(`DELETE FROM vms`);
-      this.sql.exec(`DELETE FROM refs`);
-      this.sql.exec(`DELETE FROM lineage_meta`);
-      this.sql.exec(`DELETE FROM r2_outbox`);
-      this.sql.exec(`DELETE FROM hot_blobs`);
-      this.sql.exec(`DELETE FROM meta_objects`);
-      this.sql.exec(`DELETE FROM commit_index`);
-      this.sql.exec(`DELETE FROM blob_index`);
-      this.sql.exec(`DELETE FROM indexed_blob_trees`);
+      for (const table of [
+        "exec_receipts", "exec_receipt_outputs", "pending_acks", "vms", "refs", "lineage_meta",
+        "r2_outbox", "hot_blobs", "meta_objects", "commit_index", "blob_index", "indexed_blob_trees",
+      ]) {
+        this.sql.exec(`DELETE FROM ${table}`);
+      }
     });
     this.runtime.storage.clearTreeCache();
     return { deleted: true };
@@ -361,8 +376,7 @@ export class LineageRepository {
       throw new ApiError(400, "invalid_request", "targetLineage must not contain '/'");
     }
     const targetRef = (req.targetRef ?? "").trim() || DEFAULT_REF;
-    const resolved = await this.runtime.hooks.resolveCommit(req.atCommit?.trim() || req.sourceRef?.trim() || DEFAULT_REF);
-    const treeEntries = await this.runtime.hooks.getTreeFast(resolved.commit.tree);
+    const resolved = await this.resolveTree(req.atCommit?.trim() || req.sourceRef?.trim() || DEFAULT_REF);
 
     // Ensure all blobs referenced by this lineage are durable in R2 before returning the fork handle.
     if (this.runtime.storage.countOutbox() > 0) {
@@ -377,7 +391,7 @@ export class LineageRepository {
       initialCommit: resolved.hash,
       initialTree: resolved.commit.tree,
       initialCommitObj: resolved.commit,
-      initialTreeEntries: treeEntries,
+      initialTreeEntries: resolved.entries,
       failIfExists: true,
     });
 
@@ -392,9 +406,7 @@ export class LineageRepository {
   async listRefs(prefix?: string): Promise<{ refs: CamelFsRefInfo[] }> {
     this.runtime.hooks.requireLineage();
     const now = this.runtime.now();
-    const rows = this.runtime.rows(RefRowSchema,
-      `SELECT name, commit_hash, tree_hash, updated_at, lease_holder, lease_epoch, lease_expires_at
-       FROM refs ORDER BY name ASC`);
+    const rows = this.storage.listRefRows();
     const pfx = (prefix ?? "").trim();
     const refs = rows
       .filter((r) => !pfx || r.name.startsWith(pfx))
@@ -441,12 +453,14 @@ export class LineageRepository {
     const refName = (req.ref ?? "").trim();
     if (!refName) throw new ApiError(400, "invalid_request", "ref is required");
 
+    let commitHash = "";
     let treeHash = "";
     if (!req.delete) {
       if (!req.commit?.trim()) {
         throw new ApiError(400, "invalid_request", "commit is required when not deleting ref");
       }
-      const c = await this.resolveLineageCommit(req.commit.trim());
+      commitHash = req.commit.trim();
+      const c = await this.resolveLineageCommit(commitHash);
       treeHash = c.tree;
     }
 
@@ -459,47 +473,31 @@ export class LineageRepository {
     }
 
     const existing = this.runtime.hooks.getRefRow(refName);
-    if (existing && existing.lease_holder && existing.lease_expires_at > now && existing.lease_holder !== (req.holder ?? "")) {
-      throw new ApiError(409, "ref_leased", `ref "${refName}" is leased by "${existing.lease_holder}"`);
-    }
-    if (req.expectedCommit && (!existing || existing.commit_hash !== req.expectedCommit)) {
-      throw new ApiError(
-        409,
-        "cas_conflict",
-        `expected commit "${req.expectedCommit}" on ref "${refName}", got "${existing?.commit_hash ?? ""}"`,
-      );
-    }
+    checkLease(refName, existing, req.holder ?? "", now);
+    checkExpectedCommit(refName, existing, req.expectedCommit);
 
     if (req.delete) {
       if (!existing) throw new ApiError(404, "not_found", `ref "${refName}" not found`);
       this.sql.exec(`DELETE FROM refs WHERE name = ?`, refName);
-      if (runningVm) {
-        // The ref was deleted under this VM; stop and destroy the container so it is not orphaned.
-        await this.runtime.hooks.stopVmInternal(runningVm.vm_id, false, { force: true });
-      }
-      return { ref: refName, commit: "", tree: "" };
+    } else {
+      this.insertRef(refName, commitHash, treeHash, now, true);
     }
 
-    const commitHash = req.commit!.trim();
+    // Deleting or moving the ref makes even an in-flight VM stale.
+    if (runningVm) await this.runtime.hooks.stopVmInternal(runningVm.vm_id, false, { force: true });
+    return { ref: refName, commit: commitHash, tree: treeHash };
+  }
+
+  private insertRef(name: string, commit: string, tree: string, now: number, upsert = false): void {
+    const onConflict = upsert ? `ON CONFLICT(name) DO UPDATE SET
+      commit_hash = excluded.commit_hash,
+      tree_hash = excluded.tree_hash,
+      updated_at = excluded.updated_at` : "";
     this.sql.exec(
       `INSERT INTO refs (name, commit_hash, tree_hash, updated_at, lease_holder, lease_epoch, lease_expires_at)
-       VALUES (?, ?, ?, ?, NULL, 0, 0)
-       ON CONFLICT(name) DO UPDATE SET
-         commit_hash = excluded.commit_hash,
-         tree_hash = excluded.tree_hash,
-         updated_at = excluded.updated_at`,
-      refName,
-      commitHash,
-      treeHash,
-      now,
+       VALUES (?, ?, ?, ?, NULL, 0, 0) ${onConflict}`,
+      name, commit, tree, now,
     );
-
-    if (runningVm) {
-      // The ref moved under this VM; its workspace is stale even if a command is mid-flight.
-      await this.runtime.hooks.stopVmInternal(runningVm.vm_id, false, { force: true });
-    }
-
-    return { ref: refName, commit: commitHash, tree: treeHash };
   }
 
   async leaseRef(req: {
@@ -523,29 +521,14 @@ export class LineageRepository {
     const ttlMs = req.ttlMs && req.ttlMs > 0 ? req.ttlMs : 600_000;
     const now = this.runtime.now();
 
-    const row = this.runtime.hooks.getRefRow(refName);
-    if (!row) throw new ApiError(404, "not_found", `ref "${refName}" not found`);
-
-    const activeLease = row.lease_holder && row.lease_expires_at > now;
+    const row = this.requireRef(refName);
+    checkLease(refName, row, holder, now);
+    const lease = { ref: refName, commit: row.commit_hash, tree: row.tree_hash, holder };
     if (req.release) {
-      if (activeLease && row.lease_holder !== holder) {
-        throw new ApiError(409, "ref_leased", `ref "${refName}" is leased by "${row.lease_holder}"`);
-      }
       if (!req.expectedEpoch || row.lease_epoch === req.expectedEpoch) {
         this.sql.exec(`UPDATE refs SET lease_holder = NULL, lease_expires_at = 0 WHERE name = ?`, refName);
       }
-      return {
-        ref: refName,
-        commit: row.commit_hash,
-        tree: row.tree_hash,
-        holder,
-        epoch: row.lease_epoch,
-        expiresAt: 0,
-      };
-    }
-
-    if (activeLease && row.lease_holder !== holder) {
-      throw new ApiError(409, "ref_leased", `ref "${refName}" is leased by "${row.lease_holder}"`);
+      return { ...lease, epoch: row.lease_epoch, expiresAt: 0 };
     }
 
     const nextEpoch = row.lease_epoch + 1;
@@ -557,14 +540,7 @@ export class LineageRepository {
       expiresAt,
       refName,
     );
-    return {
-      ref: refName,
-      commit: row.commit_hash,
-      tree: row.tree_hash,
-      holder,
-      epoch: nextEpoch,
-      expiresAt,
-    };
+    return { ...lease, epoch: nextEpoch, expiresAt };
   }
 
   /** Runs a write or restore of `ref` once no VM boot of it is in flight. */
@@ -603,35 +579,25 @@ export class LineageRepository {
 
   async write(req: CamelFsWriteRequest & { durability?: WriteDurabilityMode }): Promise<CamelFsWriteResponse> {
     this.runtime.hooks.requireLineage();
-    return this.asRefWrite((req.ref ?? "").trim() || DEFAULT_REF, () => this.writeOnRef(req));
+    const ref = (req.ref ?? "").trim() || DEFAULT_REF;
+    return this.asRefWrite(ref, () => this.writeOnRef(ref, req));
   }
 
-  private async writeOnRef(req: CamelFsWriteRequest & { durability?: WriteDurabilityMode }): Promise<CamelFsWriteResponse> {
-    const refName = (req.ref ?? "").trim() || DEFAULT_REF;
+  private async writeOnRef(
+    refName: string, req: CamelFsWriteRequest & { durability?: WriteDurabilityMode },
+  ): Promise<CamelFsWriteResponse> {
     const holder = (req.holder ?? "").trim();
     const author = (req.author ?? "").trim() || (holder ? `agent:${holder}` : "system");
     const message = (req.message ?? "").trim() || "write";
     const now = this.runtime.now();
 
-    const curRef = this.runtime.hooks.getRefRow(refName);
-    if (!curRef) throw new ApiError(404, "not_found", `ref "${refName}" not found`);
-    if (curRef.lease_holder && curRef.lease_expires_at > now && curRef.lease_holder !== holder) {
-      throw new ApiError(409, "ref_leased", `ref "${refName}" is leased by "${curRef.lease_holder}"`);
-    }
-    if (req.expectedCommit && curRef.commit_hash !== req.expectedCommit) {
-      throw new ApiError(
-        409,
-        "cas_conflict",
-        `expected commit "${req.expectedCommit}" on ref "${refName}", got "${curRef.commit_hash}"`,
-      );
-    }
+    const curRef = this.requireRef(refName);
+    checkLease(refName, curRef, holder, now);
+    checkExpectedCommit(refName, curRef, req.expectedCommit);
 
     const runningVm = this.runtime.hooks.getRunningVmByRef(refName);
     // The holder's workspace is read-only (in whole or in part), VM or no VM: nothing it writes may change that part.
-    for (const access of this.holderPolicies(holder, runningVm)) {
-      const denied = deniedWritePath(access, req);
-      if (denied !== null) throw workspaceReadOnlyError(denied || undefined);
-    }
+    this.assertHolderWrite(holder, runningVm, req);
     if (runningVm && runningVm.holder !== holder) {
       if (runningVm.lease_expires_at <= now) {
         await this.runtime.hooks.stopVmInternal(runningVm.vm_id, true, { force: true });
@@ -650,8 +616,6 @@ export class LineageRepository {
 
     const vmOps: WorkspaceFileOp[] = [];
     const changedSet = new Set<string>();
-    let totalBytes = 0;
-
     for (const mv of req.moves ?? []) {
       const from = normalizeRelPath(mv.from, false);
       const to = normalizeRelPath(mv.to, false);
@@ -673,21 +637,22 @@ export class LineageRepository {
 
     const durability: WriteDurabilityMode = req.durability ?? "sqlite_async_r2";
 
-    const preparedPuts = (req.puts ?? []).map((p) => {
+    const puts = (req.puts ?? []).map((p) => {
       const norm = normalizeRelPath(p.path, false);
       const data = p.base64 ? base64ToBytes(p.base64) : encoder.encode(p.content ?? "");
       const mode = p.mode || DEFAULT_FILE_MODE;
       return { norm, data, mode, b64: p.base64 };
     });
 
-    const blobHashes = await Promise.all(preparedPuts.map((item) => hashObject("blob", item.data)));
-    preparedPuts.forEach((item, idx) => {
+    const blobs = await Promise.all(puts.map((item) => prepareObject("blob", item.data)));
+    let totalBytes = 0;
+    puts.forEach((item, idx) => {
       treeMap.set(item.norm, {
         path: item.norm,
         type: "file",
         size: item.data.byteLength,
         mode: item.mode,
-        hash: blobHashes[idx],
+        hash: blobs[idx].hash,
       });
       totalBytes += item.data.byteLength;
       changedSet.add(item.norm);
@@ -699,80 +664,44 @@ export class LineageRepository {
       });
     });
 
-    const newTreeEntries = [...treeMap.values()];
     // Refused before anything is written: the ref keeps its head.
-    assertMountableTree(newTreeEntries);
-    const newTreeBytes = encodeTreeBytes(newTreeEntries);
-    const newTreeHash = await hashObject("tree", newTreeBytes);
-    const newCommitObj: CommitObject = {
-      tree: newTreeHash,
+    const { tree, commit } = await prepareTreeCommit([...treeMap.values()], () => ({
       parents: [latestRef.commit_hash],
       author,
       message,
       createdAt: now,
+    }));
+    const objects = [...blobs, tree, commit];
+    const hot = blobs.filter((blob) => blob.data.byteLength <= HOT_BLOB_MAX_BYTES);
+    const checkHead = () => {
+      const current = this.runtime.hooks.getRefRow(refName);
+      if (!current || current.commit_hash !== latestRef.commit_hash) {
+        throw new ApiError(409, "cas_conflict", `concurrent write on ref "${refName}"`);
+      }
     };
-    const newCommitBytes = encodeCommitBytes(newCommitObj);
-    const newCommitHash = await hashObject("commit", newCommitBytes);
-
-    const writeObjects = [
-      ...preparedPuts.map((item,index)=>({hash:blobHashes[index]!,data:item.data})),
-      {hash:newTreeHash,data:newTreeBytes}, {hash:newCommitHash,data:newCommitBytes},
-    ];
-    const tenant = getTenantStub(this.env, this.runtime.hooks.requireLineage().tenant_id);
-    let reservations: string[] = [];
-    let committed = false;
-    try {
-      // Reserve before any writes, but only charge hot/outbox objects permanently
-      // after the ref CAS commits. A CAS loser must not consume ghost storage.
-      reservations = await tenant.beginAbuseStorageWrites(writeObjects.map(object=>({
-        key:`objects/${object.hash.slice(0, 2)}/${object.hash}`, bytes:object.data.byteLength,
-      })));
-      const outboxToEnqueue: Array<{ kind: ObjectKind; hash: string; data: Uint8Array }> = [];
-
+    const outbox = await this.withWriteReservations(objects, "write", async () => {
+      let pending: PreparedObject[] = [];
       if (durability === "serial_r2") {
-        for (let i = 0; i < preparedPuts.length; i += 5) {
-          const batch = preparedPuts.slice(i, i + 5);
-          await Promise.all(batch.map((item) => putObject(this.runtime.storage.bucket, "blob", item.data)));
+        for (let i = 0; i < blobs.length; i += 5) {
+          const batch = blobs.slice(i, i + 5);
+          await Promise.all(batch.map((blob) => putObjectPrehashed(this.storage.bucket, blob.kind, blob.hash, blob.data)));
         }
-        await this.runtime.storage.putTreeFast(newTreeEntries);
-        await this.runtime.storage.putCommitFast(newCommitObj);
+        await putObjectPrehashed(this.storage.bucket, tree.kind, tree.hash, tree.data);
+        this.storage.cacheTree(tree.hash, tree.value, true);
+        await putObjectPrehashed(this.storage.bucket, commit.kind, commit.hash, commit.data);
+        this.storage.cacheCommit(commit.hash, commit.value);
       } else if (durability === "parallel_r2") {
-        const allObjects: Array<{ kind: ObjectKind; hash: string; data: Uint8Array }> = [
-          ...preparedPuts.map((item, idx) => ({
-            kind: "blob" as const,
-            hash: blobHashes[idx],
-            data: item.data,
-          })),
-          { kind: "tree", hash: newTreeHash, data: newTreeBytes },
-          { kind: "commit", hash: newCommitHash, data: newCommitBytes },
-        ];
-        await putObjectsParallel(this.runtime.storage.bucket, allObjects, 6);
+        await putObjectsParallel(this.storage.bucket, objects);
       } else {
-        const largeBlobs: Array<{ kind: ObjectKind; hash: string; data: Uint8Array }> = [];
-        preparedPuts.forEach((item, idx) => {
-          if (item.data.byteLength > HOT_BLOB_MAX_BYTES) {
-            largeBlobs.push({ kind: "blob", hash: blobHashes[idx], data: item.data });
-          } else {
-            outboxToEnqueue.push({ kind: "blob", hash: blobHashes[idx], data: item.data });
-          }
-        });
-        if (largeBlobs.length > 0) {
-          await putObjectsParallel(this.runtime.storage.bucket, largeBlobs, 6);
-        }
-        outboxToEnqueue.push(
-          { kind: "tree", hash: newTreeHash, data: newTreeBytes },
-          { kind: "commit", hash: newCommitHash, data: newCommitBytes },
-        );
+        const large = blobs.filter((blob) => blob.data.byteLength > HOT_BLOB_MAX_BYTES);
+        if (large.length) await putObjectsParallel(this.storage.bucket, large);
+        pending = [...hot, tree, commit];
       }
 
       // The live write and its ref update hold the ref's lock: a checkpoint cannot publish between them, so a write
       // that reached the VM always reaches the ref (and the checkpoint sees it as newer, see stalePaths).
       await this.withRefLock(refName, async () => {
-        const before = this.runtime.hooks.getRefRow(refName);
-        if (!before || before.commit_hash !== latestRef.commit_hash) {
-          // Nothing reached the VM yet: the caller retries on the new head.
-          throw new ApiError(409, "cas_conflict", `concurrent write on ref "${refName}"`);
-        }
+        checkHead();
         let liveVm = this.runtime.hooks.getRunningVmByRef(refName);
         if (liveVm && liveVm.holder === holder && vmOps.length > 0) {
           try {
@@ -784,27 +713,18 @@ export class LineageRepository {
         }
 
         this.runtime.transactionSync(() => {
-          const current = this.runtime.hooks.getRefRow(refName);
-          if (!current || current.commit_hash !== latestRef.commit_hash) {
-            throw new ApiError(409, "cas_conflict", `concurrent write on ref "${refName}"`);
-          }
-          this.runtime.storage.moveRef(refName, newCommitHash, newTreeHash, now);
+          checkHead();
+          this.storage.moveRef(refName, commit.hash, tree.hash, now);
           if (durability !== "serial_r2") {
-            this.runtime.storage.cacheTree(newTreeHash, newTreeEntries);
-            this.runtime.storage.cacheCommit(newCommitHash, newCommitObj);
-            preparedPuts.forEach((item, idx) => {
-              if (item.data.byteLength <= HOT_BLOB_MAX_BYTES) {
-                this.runtime.storage.cacheBlob(blobHashes[idx], item.data, now);
-              }
-            });
+            this.storage.cacheTree(tree.hash, tree.value);
+            this.storage.cacheCommit(commit.hash, commit.value);
+            for (const blob of hot) this.storage.cacheBlob(blob.hash, blob.data, now);
           }
-          for (const ob of outboxToEnqueue) {
-            this.runtime.storage.enqueueObject(ob.kind, ob.hash, ob.data, now);
-          }
+          this.storage.enqueueObjects(pending, now);
           if (liveVm && liveVm.holder === holder) {
             this.sql.exec(
               `UPDATE vms SET head_commit = ?, last_active_at = ? WHERE vm_id = ?`,
-              newCommitHash,
+              commit.hash,
               now,
               liveVm.vm_id,
             );
@@ -812,29 +732,10 @@ export class LineageRepository {
         });
       });
 
-      committed = true;
-      if(reservations.length) await tenant.finishAbuseStorageWrites(reservations);
-
-      if (outboxToEnqueue.length > 0) {
-        this.runtime.storage.triggerAsyncOutboxFlush();
-      }
-
-      return {
-        commit: newCommitHash,
-        tree: newTreeHash,
-        changed: [...changedSet],
-        totalBytes,
-      };
-    } finally {
-      if (!committed) {
-        // R2 writes already completed retain their independent bucket accounting.
-        // Failed cancellation stays reserved conservatively for operator recovery.
-        try { if(reservations.length) await tenant.cancelAbuseStorageWrites(reservations); }
-        catch {
-          console.error({ code: "abuse_storage_cancel_failed", message: "Failed to release rejected write reservations" });
-        }
-      }
-    }
+      return pending;
+    });
+    if (outbox.length) this.storage.triggerAsyncOutboxFlush();
+    return { commit: commit.hash, tree: tree.hash, changed: [...changedSet], totalBytes };
   }
 
   async read(params: {
@@ -850,22 +751,13 @@ export class LineageRepository {
     const limit = params.limit ?? 0;
     if (offset < 0) throw new ApiError(400, "invalid_request", "offset must be >= 0");
 
-    const refName = this.resolveRefName(params.at);
-    if (refName) {
-      const vm = this.runtime.hooks.getRunningVmByRef(refName);
-      if (vm) {
-        const live = await this.runtime.vms.vmDaemon<CamelFsReadResponse>(vm.vm_id, "/read_file", {
-          vmId: vm.vm_id,
-          path: normPath,
-          offset,
-          limit,
-        }).catch((err) => (isVmLostError(err) ? null : Promise.reject(err)));
-        if (live) return { ...live, commit: vm.head_commit };
-      }
+    const vm = this.runningVmAt(params.at);
+    if (vm) {
+      const live = await this.readFromVm<CamelFsReadResponse>(vm, "/read_file", { path: normPath, offset, limit });
+      if (live) return { ...live, commit: vm.head_commit };
     }
 
-    const { hash: commitHash, commit } = await this.runtime.hooks.resolveCommit(params.at);
-    const entries = await this.runtime.hooks.getTreeFast(commit.tree);
+    const { hash: commitHash, entries } = await this.resolveTree(params.at);
     const ent = entries.find((e) => e.path === normPath);
     if (!ent) {
       throw new ApiError(404, "not_found", `path "${normPath}" not found at "${commitHash}"`);
@@ -884,22 +776,15 @@ export class LineageRepository {
     const normDir = normalizeRelPath(params.path ?? "", true);
     const recursive = Boolean(params.recursive);
 
-    const refName = this.resolveRefName(params.at);
-    if (refName) {
-      const vm = this.runtime.hooks.getRunningVmByRef(refName);
-      if (vm) {
-        const live = await this.runtime.vms.vmDaemon<{ entries: TreeEntry[] }>(vm.vm_id, "/list_files", {
-          vmId: vm.vm_id,
-          path: normDir,
-          recursive,
-          glob: params.glob ?? "",
-        }).catch((err) => (isVmLostError(err) ? null : Promise.reject(err)));
-        if (live) return { commit: vm.head_commit, entries: live.entries ?? [] };
-      }
+    const vm = this.runningVmAt(params.at);
+    if (vm) {
+      const live = await this.readFromVm<{ entries: TreeEntry[] }>(vm, "/list_files", {
+        path: normDir, recursive, glob: params.glob ?? "",
+      });
+      if (live) return { commit: vm.head_commit, entries: live.entries ?? [] };
     }
 
-    const { hash: commitHash, commit } = await this.runtime.hooks.resolveCommit(params.at);
-    const entries = await this.runtime.hooks.getTreeFast(commit.tree);
+    const { hash: commitHash, entries } = await this.resolveTree(params.at);
     return {
       commit: commitHash,
       entries: filterListEntries(entries, normDir, recursive, params.glob),
@@ -925,22 +810,15 @@ export class LineageRepository {
     const dirOnly = Boolean(req.pathPrefix?.trim().endsWith("/")) && prefix !== "";
     const maxMatches = req.maxMatches && req.maxMatches > 0 ? req.maxMatches : 100;
 
-    const refName = this.resolveRefName(req.at);
-    if (refName) {
-      const vm = this.runtime.hooks.getRunningVmByRef(refName);
-      if (vm) {
-        const live = await this.runtime.vms.vmDaemon<{ matches: GrepMatch[] }>(vm.vm_id, "/grep_files", {
-          vmId: vm.vm_id,
-          pattern: req.pattern,
-          path: req.pathPrefix ?? "",
-          maxMatches,
-        }).catch((err) => (isVmLostError(err) ? null : Promise.reject(err)));
-        if (live) return { commit: vm.head_commit, matches: live.matches ?? [] };
-      }
+    const vm = this.runningVmAt(req.at);
+    if (vm) {
+      const live = await this.readFromVm<{ matches: GrepMatch[] }>(vm, "/grep_files", {
+        pattern: req.pattern, path: req.pathPrefix ?? "", maxMatches,
+      });
+      if (live) return { commit: vm.head_commit, matches: live.matches ?? [] };
     }
 
-    const { hash: commitHash, commit } = await this.runtime.hooks.resolveCommit(req.at);
-    const entries = await this.runtime.hooks.getTreeFast(commit.tree);
+    const { hash: commitHash, entries } = await this.resolveTree(req.at);
     const targets = entries.filter((ent) => {
       if (ent.type !== "file") return false;
       if (!prefix) return true;
@@ -966,68 +844,29 @@ export class LineageRepository {
     this.runtime.hooks.requireLineage();
     const limit = Math.min(Math.max(params.limit || 20, 1), 1000);
     const { hash: headHash } = await this.runtime.hooks.resolveCommit(params.ref);
-    const seen = new Set<string>();
-    const queue = [headHash];
     const commits: CamelFsCommitInfo[] = [];
-    while (queue.length > 0 && commits.length < limit) {
-      const h = queue.shift()!;
-      if (!h || seen.has(h)) continue;
-      seen.add(h);
-      const c = await this.runtime.storage.getCommitFast(h);
-      commits.push({
-        commit: h,
-        tree: c.tree,
-        parents: c.parents,
-        author: c.author,
-        message: c.message,
-        createdAt: c.createdAt,
-      });
-      for (const p of c.parents) {
-        if (!seen.has(p)) queue.push(p);
-      }
+    for await (const { hash, commit } of this.walkCommits([headHash], limit)) {
+      const { tree, parents, author, message, createdAt } = commit;
+      commits.push({ commit: hash, tree, parents, author, message, createdAt });
     }
     return { commits };
   }
 
-  async restore(req: {
-    ref?: string;
-    targetCommit: string;
-    expectedCommit?: string;
-    holder?: string;
-    author?: string;
-    message?: string;
-  }): Promise<{ commit: string; tree: string }> {
+  async restore(req: RestoreRequest): Promise<{ commit: string; tree: string }> {
     this.runtime.hooks.requireLineage();
-    return this.asRefWrite((req.ref ?? "").trim() || DEFAULT_REF, () => this.restoreOnRef(req));
+    const ref = (req.ref ?? "").trim() || DEFAULT_REF;
+    return this.asRefWrite(ref, () => this.restoreOnRef(ref, req));
   }
 
-  private async restoreOnRef(req: {
-    ref?: string;
-    targetCommit: string;
-    expectedCommit?: string;
-    holder?: string;
-    author?: string;
-    message?: string;
-  }): Promise<{ commit: string; tree: string }> {
-    const refName = (req.ref ?? "").trim() || DEFAULT_REF;
+  private async restoreOnRef(refName: string, req: RestoreRequest): Promise<{ commit: string; tree: string }> {
     if (!req.targetCommit?.trim()) {
       throw new ApiError(400, "invalid_request", "targetCommit is required");
     }
     const { commit: targetObj } = await this.runtime.hooks.resolveCommit(req.targetCommit);
-    const curRef = this.runtime.hooks.getRefRow(refName);
-    if (!curRef) throw new ApiError(404, "not_found", `ref "${refName}" not found`);
-    if (req.expectedCommit && curRef.commit_hash !== req.expectedCommit) {
-      throw new ApiError(
-        409,
-        "cas_conflict",
-        `expected commit "${req.expectedCommit}" on ref "${refName}", got "${curRef.commit_hash}"`,
-      );
-    }
+    const curRef = this.requireRef(refName, req.expectedCommit);
     const now = this.runtime.now();
     const holder = (req.holder ?? "").trim();
-    if (curRef.lease_holder && curRef.lease_expires_at > now && curRef.lease_holder !== holder) {
-      throw new ApiError(409, "ref_leased", `ref "${refName}" is leased by "${curRef.lease_holder}"`);
-    }
+    checkLease(refName, curRef, holder, now);
 
     const runningVm = this.runtime.hooks.getRunningVmByRef(refName);
     if (this.holderPolicies(holder, runningVm).length > 0) {
@@ -1042,83 +881,63 @@ export class LineageRepository {
     }
 
     const postStopNow = this.runtime.now();
-    const postStopRef = this.runtime.hooks.getRefRow(refName);
-    if (!postStopRef) throw new ApiError(404, "not_found", `ref "${refName}" not found`);
-    if (req.expectedCommit && postStopRef.commit_hash !== req.expectedCommit) {
-      throw new ApiError(
-        409,
-        "cas_conflict",
-        `expected commit "${req.expectedCommit}" on ref "${refName}", got "${postStopRef.commit_hash}"`,
-      );
-    }
-    if (postStopRef.lease_holder && postStopRef.lease_expires_at > postStopNow && postStopRef.lease_holder !== holder) {
-      throw new ApiError(409, "ref_leased", `ref "${refName}" is leased by "${postStopRef.lease_holder}"`);
-    }
-    const vmAfterStop = this.runtime.hooks.getRunningVmByRef(refName);
-    if (vmAfterStop) {
-      throw new ApiError(409, "ref_leased", `ref "${refName}" has an active VM leased by "${vmAfterStop.holder}"`);
-    }
-
+    const postStopRef = this.requireRef(refName, req.expectedCommit);
+    this.checkRestoreLease(refName, postStopRef, holder, postStopNow);
     const parentCommit = postStopRef.commit_hash;
-    const newCommitObj: CommitObject = {
+    const commit = await prepareCommit({
       tree: targetObj.tree,
       parents: [parentCommit],
       author: (req.author ?? "").trim() || "system",
       message: (req.message ?? "").trim() || "restore",
       createdAt: postStopNow,
-    };
-    const newCommitBytes = encodeCommitBytes(newCommitObj);
-    const newCommit = await hashObject("commit", newCommitBytes);
-    const tenant = getTenantStub(this.env, this.runtime.hooks.requireLineage().tenant_id);
-    let reservations: string[] = [];
-    let committed = false;
-    try {
-      // The admission RPC can let another writer change the ref or lease. Keep
-      // this temporary until the transaction accepts the restore's new commit.
-      reservations = await tenant.beginAbuseStorageWrites([{
-        key: `objects/${newCommit.slice(0, 2)}/${newCommit}`, bytes: newCommitBytes.byteLength,
-      }]);
-      this.runtime.transactionSync(() => {
-        const txNow = this.runtime.now();
-        const freshRef = this.runtime.hooks.getRefRow(refName);
-        if (!freshRef) throw new ApiError(404, "not_found", `ref "${refName}" not found`);
-        if (req.expectedCommit && freshRef.commit_hash !== req.expectedCommit) {
-          throw new ApiError(
-            409,
-            "cas_conflict",
-            `expected commit "${req.expectedCommit}" on ref "${refName}", got "${freshRef.commit_hash}"`,
-          );
-        }
-        if (freshRef.commit_hash !== parentCommit) {
-          throw new ApiError(
-            409,
-            "cas_conflict",
-            `ref "${refName}" moved from "${parentCommit}" to "${freshRef.commit_hash}" during restore`,
-          );
-        }
-        if (freshRef.lease_holder && freshRef.lease_expires_at > txNow && freshRef.lease_holder !== holder) {
-          throw new ApiError(409, "ref_leased", `ref "${refName}" is leased by "${freshRef.lease_holder}"`);
-        }
-        const freshVm = this.runtime.hooks.getRunningVmByRef(refName);
-        if (freshVm) {
-          throw new ApiError(409, "ref_leased", `ref "${refName}" has an active VM leased by "${freshVm.holder}"`);
-        }
-        this.runtime.storage.cacheCommit(newCommit, newCommitObj);
-        this.runtime.storage.enqueueObject("commit", newCommit, newCommitBytes, txNow);
-        this.runtime.storage.moveRef(refName, newCommit, targetObj.tree, txNow);
-      });
-      committed = true;
-      if (reservations.length) await tenant.finishAbuseStorageWrites(reservations);
-      this.runtime.storage.triggerAsyncOutboxFlush();
-      return { commit: newCommit, tree: targetObj.tree };
-    } finally {
-      if (!committed) {
-        try { if (reservations.length) await tenant.cancelAbuseStorageWrites(reservations); }
-        catch {
-          console.error({ code: "abuse_storage_cancel_failed", message: "Failed to release rejected restore reservations" });
-        }
+    });
+    // Storage admission yields, so recheck the ref and its lease inside the transaction.
+    await this.withWriteReservations([commit], "restore", () => this.runtime.transactionSync(() => {
+      const txNow = this.runtime.now();
+      const freshRef = this.requireRef(refName, req.expectedCommit);
+      if (freshRef.commit_hash !== parentCommit) {
+        throw new ApiError(
+          409,
+          "cas_conflict",
+          `ref "${refName}" moved from "${parentCommit}" to "${freshRef.commit_hash}" during restore`,
+        );
       }
+      this.checkRestoreLease(refName, freshRef, holder, txNow);
+      this.storage.cacheCommit(commit.hash, commit.value);
+      this.storage.enqueueObjects([commit], txNow);
+      this.storage.moveRef(refName, commit.hash, targetObj.tree, txNow);
+    }));
+    this.storage.triggerAsyncOutboxFlush();
+    return { commit: commit.hash, tree: targetObj.tree };
+  }
+
+  private checkRestoreLease(ref: string, row: RefRow, holder: string, now: number): void {
+    checkLease(ref, row, holder, now);
+    const vm = this.runtime.hooks.getRunningVmByRef(ref);
+    if (vm) throw new ApiError(409, "ref_leased", `ref "${ref}" has an active VM leased by "${vm.holder}"`);
+  }
+
+  /** Only charge hot/outbox objects once the ref CAS commits. */
+  private async withWriteReservations<T>(
+    objects: PreparedObject[], operation: "write" | "restore", publish: () => T | Promise<T>,
+  ): Promise<T> {
+    const tenant = getTenantStub(this.env, this.runtime.hooks.requireLineage().tenant_id);
+    const reservations = await tenant.beginAbuseStorageWrites(storageEntries(objects));
+    let committed: T;
+    try {
+      committed = await publish();
+    } catch (err) {
+      // R2 writes that already succeeded have independent bucket accounting.
+      // A failed cancellation leaves the reservation for operator recovery.
+      try {
+        if (reservations.length) await tenant.cancelAbuseStorageWrites(reservations);
+      } catch {
+        console.error({ code: "abuse_storage_cancel_failed", message: `Failed to release rejected ${operation} reservations` });
+      }
+      throw err;
     }
+    if (reservations.length) await tenant.finishAbuseStorageWrites(reservations);
+    return committed;
   }
 
   /** Runs fn with the ref's lock held (one holder at a time, in arrival order). */

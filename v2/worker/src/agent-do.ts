@@ -4,26 +4,21 @@ import * as Layer from "effect/Layer";
 import { DurableObject } from "cloudflare:workers";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { EntryRecord } from "@earendil-works/pi-durable";
-import { makeAgentPeriodicAlarm } from "./agent/periodic-alarm.ts";
-import { AgentRunRecords } from "./agent/run-records.ts";
-import { AgentRunQueue } from "./agent/run-queue.ts";
+import { AgentRuns, hasQueuedRun, isRunSettlement, isRunSpendLimit } from "./agent/runs.ts";
 import {
   getOpsHealthStats, getOpsRunStats, getOpsRunsOverview, getOpsTranscriptPage,
   type OpsHealthOptions, type OpsHealthStats, type OpsRunStats, type OpsRunsOverview,
   type OpsTranscriptOptions, type OpsTranscriptPage,
-} from "./agent/ops.ts";
-import { AgentChannelRuns, type ChannelReplyTemplate } from "./agent/channel-runs.ts";
-import { AgentHistoryImport, type ImportHistoryInput, type ImportHistoryResult } from "./agent/history-import.ts";
-import { AgentEvents, type EventPageOptions } from "./agent/events.ts";
+  AgentHistoryImport, type ImportHistoryInput, type ImportHistoryResult,
+} from "./agent/history.ts";
+import { AgentChannelRuns, AgentOutbox, insertOutboundDelivery, type ChannelReplyTemplate } from "./agent/delivery.ts";
+import { AgentEvents, AgentSockets, type EventPageOptions } from "./agent/events.ts";
 import { AgentWorkflows, type WorkflowInput } from "./agent/workflows.ts";
-import { AgentOutbox } from "./agent/outbox.ts";
-import { makeAgentMaintenance } from "./agent/maintenance.ts";
-import { makeAgentSchedules, type CreateScheduleInput } from "./agent/schedules.ts";
+import { makeAgentMaintenance, type CreateScheduleInput } from "./agent/maintenance.ts";
 import { runApiEffect } from "./effect/errors.ts";
-import { AgentSockets } from "./agent/sockets.ts";
 import { DoSqlite, type SqlStorageError } from "./effect/do-sqlite.ts";
 import { runTaskWithTelemetry } from "./effect/telemetry.ts";
-import { initializeAgentSql } from "./agent/storage.ts";
+import { initializeAgentSql, readRuntimeValue, writeRuntimeValue } from "./agent/storage.ts";
 import { recordCamelRunAnalytics } from "./analytics.ts";
 import { CamelFsClient } from "./camelfs.ts";
 import { assertModelNotRetired } from "./model-availability.ts";
@@ -35,6 +30,7 @@ import { AlarmJobs, takeLegacyAgentsJobs, type AlarmJob, type AlarmJobOutcome } 
 import { ChildRunSettled, ClientToolResult, WebhookToolCallback } from "./pi/park-signals.ts";
 import { boundedToolAnswer } from "./pi/custom-tool-parks.ts";
 import {
+  deliverDueParentNotifications,
   enqueueParentNotification,
   hasParentNotifications,
   type ParentDeliveryOutcome,
@@ -44,16 +40,11 @@ import { PiAgentEngine, SLOT_RELEASE_JOB_FN, type ForkEntryMeta, type ForkPage }
 import { PI_ACTIVE_INTERVAL_MS, PI_ACTIVE_JOB, PI_WAKE_FN, PiCrashLoopError, PiHarnessHost } from "./pi/harness-host.ts";
 import { requestsDefaultModel } from "./starter-credit.ts";
 import { concreteModelId, getProviderLookupCandidates } from "./pi/models.ts";
-import {
-  closeRunAgentSegmentSql,
-} from "./pi/settlement-outbox.ts";
-import { enqueueRunReport } from "./pi/run-report-outbox.ts";
-import { computeNextScheduleDue } from "./schedules.ts";
+import { deliverRunReports, enqueueRunReport } from "./pi/run-report-outbox.ts";
 import { getTenantStub } from "./tenant-do.ts";
 import { correctDefaultModelSnapshot } from "./tenant-rpc.ts";
 import {
   ApiError,
-  DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS,
   extractApiError,
   normalizeCompactOnIdleConfig,
   toApiErrorResponse,
@@ -64,7 +55,6 @@ import {
   type QueueMessagePayload,
   type RpcStub,
   type RunRecord,
-  type RunStatus,
   type RunUsage,
   type ScheduleRecord,
   type StartRunHints,
@@ -100,40 +90,29 @@ export function getAgentStub(env: Env, agentId: string): RpcStub<AgentDO> {
 
 /** An answered tool call's row stays this long (longer than a callback token lives), so a retried callback is a duplicate. */
 const PARKED_TOMBSTONE_MS = 25 * 3_600_000;
-/**
- * A local tool over the hibernatable WebSocket may run as long as an MCP call. The pending call is
- * in-memory only: an eviction mid-call fails the tool call rather than losing the result silently.
- */
-/** A periodic job already due within this of the wanted time is left alone instead of rewritten. */
 /** The alarm job that writes a Managed Agents session's turn to its memory stores (`syncMemoryMounts`). */
 const MEMORY_SYNC_JOB = "camelrun_memory_sync";
 /** runtime_kv key set once the `agents` package's `cf_agents_jobs` rows were carried over. */
 const LEGACY_JOBS_MIGRATED_KEY = "alarm_jobs_from_cf_agents";
-const isParentWaitSettled = (status: string): boolean =>
-  status === "completed" || status === "failed" || status === "cancelled" || status === "input_required";
-const PARENT_NOTIFY_EVENTS = new Set(["run_completed", "run_failed", "run_cancelled", "input_required"]);
-const CHANNEL_NOTIFY_EVENTS = new Set(["run_completed", "run_failed", "run_cancelled", "input_required"]);
+const RUN_SETTLEMENT_EVENTS = new Set(["run_completed", "run_failed", "run_cancelled", "input_required"]);
 const EXPECTED_RUN_FAILURES = new Set([
   "insufficient_credits", "monthly_cap_exceeded", "run_spend_limit_exceeded", "spend_limit_exceeded", "input_expired",
   "attachment_invalid", "attachment_size", "model_price_unknown", "recovery_crash_loop", "model_retired",
 ]);
 
-export type { OpsHealthRun } from "./agent/ops.ts";
+export type { OpsHealthRun } from "./agent/history.ts";
 
 export class AgentDO extends DurableObject<Env> {
   private sqlReady = false;
   private cachedConfig: AgentConfig | null = null;
-  private preRunHints = new Map<string, StartRunHints & { refreshSlot?: boolean }>();
   private activeRunId: string | null = null;
   private firstRunReportSeq: number | null = null;
   private runReportDrain: Promise<void> | null = null;
   private runReportAgain = false;
-  private queueDrain: Promise<void> | null = null;
   /** An `importHistory` call is between its first and last await (two at once could append a source twice). */
   private importingHistory = false;
   private inputResumeWork: Promise<RunRecord> | null = null;
   private readonly auxiliaryWork = new Set<Promise<unknown>>();
-  /** Workflows executing in this isolate. A `running` row not in here was cut off by a restart. */
   /** Set for good once a deletion begins: the marker is persisted (`agent_deletion`), so it survives eviction. */
   private destroying = AgentDO.deletionMarked(this.ctx.storage.sql);
   private storageGeneration = 0;
@@ -146,99 +125,53 @@ export class AgentDO extends DurableObject<Env> {
     onRepeatedFailure: (job, failures, error) => this.reportAlarmJobFailure("alarm_job_failing", job, failures, error),
   });
 
-  private readonly runRecords = new AgentRunRecords({
+  private readonly agentHost = {
     sql: () => this.ctx.storage.sql,
+    sqlReady: () => this.sqlReady,
+    isDeleting: () => this.destroying,
+    ensureSql: () => this.ensureSql(),
     readConfigOrNull: () => this.readConfigOrNull(),
     requireConfig: () => this.requireConfig(),
-    getActiveOverlay: (runId) => this.piEngine?.getActiveRunOverlay(runId) ?? null,
-  });
-
-  private readonly runQueue = new AgentRunQueue({
-    env: this.env,
-    sql: () => this.ctx.storage.sql,
-    isDeleting: () => this.destroying,
-    sqlReady: () => this.sqlReady,
-    storageGeneration: () => this.storageGeneration,
-    preRunHints: this.preRunHints,
     activeRunId: () => this.activeRunId,
+    engine: () => this.ensurePiEngine(),
+    scheduleNextAlarm: () => this.scheduleNextAlarm(),
+    trackAuxiliaryWork: <T>(work: () => Promise<T>) => this.trackAuxiliaryWork(work),
+    waitUntil: (work: Promise<unknown>) => this.ctx.waitUntil(work),
+  };
+
+  private readonly runs = new AgentRuns({
+    ...this.agentHost,
+    env: this.env,
+    storageGeneration: () => this.storageGeneration,
     setActiveRunId: (id) => { this.activeRunId = id; },
-    drain: () => this.queueDrain,
-    setDrain: (pending) => { this.queueDrain = pending; },
-    startDrain: () => this.drainRunQueue(),
     executeSingleRunWithLease: (...args) => this.executeSingleRunWithLease(...args),
     assertNotForkSeeding: () => this.assertNotForkSeeding(),
-    readConfigOrNull: () => this.readConfigOrNull(),
-    requireConfig: () => this.requireConfig(),
     sealStoredHeaders: () => this.sealStoredHeaders(),
-    ensurePiEngine: () => this.ensurePiEngine(),
-    waitForRunSettlement: (id) => this.runRecords.waitForRunSettlement(id),
-    notifyRunWaiters: (id) => this.runRecords.notifyRunWaiters(id),
-    releaseUnusedPreacquiredHint: (tenantId, hints) => this.releaseUnusedPreacquiredHint(tenantId, hints),
-    materializeRunRecord: (id) => this.runRecords.materializeRunRecord(id),
-    followerIdsFor: (id) => this.followerIdsFor(id),
-    finalizeFollowers: (run, ids) => this.finalizeFollowers(run, ids),
+    getActiveOverlay: (runId) => this.piEngine?.getActiveRunOverlay(runId) ?? null,
     logRunLifecycle: (id, event, code) => this.logRunLifecycle(id, event, code),
-    runActor: (id) => this.runActor(id),
-    runSpendLimit: (id) => this.runSpendLimit(id),
-    runOutputSchemaRetries: (id) => this.runOutputSchemaRetries(id),
-    noteNewWatch: () => this.channelRuns.noteNewWatch(),
+    addChannelWatch: (...args) => this.channelRuns.addWatch(...args),
     broadcastEphemeralEvent: (id, type, data) => this.broadcastEphemeralEvent(id, type, data),
     recordAndBroadcastEvent: (id, type, data) => this.recordAndBroadcastEvent(id, type, data),
     recordTerminalRunAnalytics: (id, model) => this.recordTerminalRunAnalytics(id, model),
     transactionSync: (work) => this.transactionSync(work),
-    scheduleNextAlarm: () => this.scheduleNextAlarm(),
-    waitUntil: (work) => this.ctx.waitUntil(work),
-  });
-
-  private readonly schedules = makeAgentSchedules({
-    sql: () => this.ctx.storage.sql,
-    ensureSql: () => this.ensureSql(),
-    assertNotDeleting: () => this.assertNotDeleting(),
-    scheduleNextAlarm: () => this.scheduleNextAlarm(),
   });
 
   private readonly maintenance = makeAgentMaintenance({
-    sql: () => this.ctx.storage.sql,
-    sqlReady: () => this.sqlReady,
-    isDeleting: () => this.destroying,
-    activeRunId: () => this.activeRunId,
-    readConfigOrNull: () => this.readConfigOrNull(),
+    ...this.agentHost,
     jobs: this.alarmJobs,
-    trackAuxiliaryWork: (work) => this.trackAuxiliaryWork(work),
-    getLatestMessageMeta: () => this.ensurePiEngine().getLatestMessageMeta(),
-    consolidateDream: () => this.ensurePiEngine().consolidateDream(),
-    runIdleCompaction: (cfg, latestAt) => this.ensurePiEngine().runIdleCompaction(cfg, latestAt),
-    scheduleNextAlarm: () => this.scheduleNextAlarm(),
-  });
-
-  private readonly periodicAlarm = makeAgentPeriodicAlarm({
-    sql: () => this.ctx.storage.sql,
-    isDeleting: () => this.destroying,
-    sqlReady: () => this.sqlReady,
-    readConfigOrNull: () => this.readConfigOrNull(),
-    requireConfig: () => this.requireConfig(),
-    alarmJobs: () => this.alarmJobs,
-    activeRunId: () => this.activeRunId,
-    ensurePiEngine: () => this.ensurePiEngine(),
     parkedWaitsExist: () => this.parkedWaitsExist(),
     parentNotificationsExist: () => this.parentNotificationsExist(),
     hasReconcilablePendingChannelReplies: () => this.hasReconcilablePendingChannelReplies(),
     lastActivityAt: (runId) => this.events.lastActivityAt(runId),
-    maintenance: this.maintenance,
+    assertNotDeleting: () => this.assertNotDeleting(),
+    startRun: (input) => this.startRun(input),
   });
 
   private readonly channelRuns = new AgentChannelRuns({
+    ...this.agentHost,
     env: this.env,
-    sql: () => this.ctx.storage.sql,
-    isDeleting: () => this.destroying,
-    sqlReady: () => this.sqlReady,
-    ensureSql: () => this.ensureSql(),
-    readConfigOrNull: () => this.readConfigOrNull(),
-    requireConfig: () => this.requireConfig(),
-    materializeRunRecordOrNull: (runId) => this.runRecords.materializeRunRecordOrNull(runId),
+    materializeRunRecordOrNull: (runId) => this.runs.materializeRunRecordOrNull(runId),
     enqueueOutboundDelivery: (message) => this.enqueueOutboundDelivery(message),
-    waitUntil: (work) => this.ctx.waitUntil(work),
-    scheduleNextAlarm: () => this.scheduleNextAlarm(),
     reconcileTransaction: (work) => {
       if (typeof this.ctx.storage.transactionSync === "function") this.transactionSync(work);
       else work();
@@ -246,33 +179,27 @@ export class AgentDO extends DurableObject<Env> {
   });
 
   private readonly historyImport = new AgentHistoryImport({
+    ...this.agentHost,
     env: this.env,
-    sql: () => this.ctx.storage.sql,
-    engine: () => this.ensurePiEngine(),
     source: (sourceId) => getAgentStub(this.env, sourceId),
   });
 
   private readonly workflows = new AgentWorkflows({
+    ...this.agentHost,
     env: () => this.env,
-    sql: () => this.ctx.storage.sql,
-    isDeleting: () => this.destroying,
-    ensureSql: () => this.ensureSql(),
-    requireConfig: () => this.requireConfig(),
-    engine: () => this.ensurePiEngine(),
-    trackAuxiliaryWork: (work) => this.trackAuxiliaryWork(work),
     startRun: (body) => this.enqueueOrRunPi(body),
   });
 
   private readonly sockets = new AgentSockets({
+    ...this.agentHost,
     getContext: () => this.ctx,
-    ensureSql: () => this.ensureSql(),
     ensureWatchingActiveRun: () => this.ensureWatchingActiveRun(),
     parkedWaitsExist: () => this.parkedWaitsExist(),
     deliverToolAnswer: (taskId, callId, answer) => this.ensurePiEngine().deliverSignal(taskId, ClientToolResult, callId, answer),
   });
 
   private readonly events = new AgentEvents({
-    sql: () => this.ctx.storage.sql,
+    ...this.agentHost,
     dispatch: (record) => this.sockets.dispatchLiveEvent(record),
     queueRunReport: (runId, seq, type, now, error) => this.queueRunReport(runId, seq, type, now, error),
     onDurableEvent: (record) => this.onDurableEvent(record),
@@ -319,10 +246,10 @@ export class AgentDO extends DurableObject<Env> {
         enqueueAppWebhook: (tenantId, eventType, payload, options) =>
           this.enqueueAppWebhook(tenantId, eventType, payload, options?.retry ?? true, false, options?.eventId, options?.outlivesAgent === true),
         scheduleNextAlarm: () => this.scheduleNextAlarm(),
-        materializeRunRecord: (runId) => this.runRecords.materializeRunRecord(runId),
+        materializeRunRecord: (runId) => this.runs.materializeRunRecord(runId),
         recordTerminalRunAnalytics: (runId) => this.recordTerminalRunAnalytics(runId),
-        waitForRunSettlement: (runId) => this.runRecords.waitForRunSettlement(runId),
-        notifyRunWaiters: (runId) => this.runRecords.notifyRunWaiters(runId),
+        waitForRunSettlement: (runId) => this.runs.waitForRunSettlement(runId),
+        notifyRunWaiters: (runId) => this.runs.notifyRunWaiters(runId),
         setActiveRunId: (runId) => {
           this.activeRunId = runId;
         },
@@ -335,17 +262,10 @@ export class AgentDO extends DurableObject<Env> {
           this.ensurePiEngine().harness.noteRunSettled();
           // Ephemeral browser sessions of the run close; its browser tokens leave every session.
           this.ctx.waitUntil(this.ensurePiEngine().browserSessions().onRunSettled(runId).catch(() => {}));
-          const rec = this.runRecords.materializeRunRecordOrNull(runId);
+          const rec = this.runs.materializeRunRecordOrNull(runId);
           if (rec) {
             this.channelRuns.flushPendingChannelReply(runId, rec.text);
-            const followerIds = this.followerIdsFor(runId);
-            if (followerIds.length > 0) {
-              this.finalizeFollowers(rec, followerIds);
-              for (const fid of followerIds) {
-                this.channelRuns.flushPendingChannelReply(fid, rec.text);
-                this.runRecords.notifyRunWaiters(fid);
-              }
-            }
+            this.runs.settleFollowers(runId, rec, (fid) => this.channelRuns.flushPendingChannelReply(fid, rec.text));
           }
           if (!this.destroying && this.sqlReady) {
             if (this.parkedWaitsExist()) {
@@ -435,14 +355,7 @@ export class AgentDO extends DurableObject<Env> {
     // Recover queued runs and any pending channel replies for already-terminal runs persisted before an isolate restart.
     if (this.readConfigOrNull()) {
       this.reconcilePendingChannelReplies();
-      if (!this.activeRunId) {
-        const hasQueued = this.ctx.storage.sql
-          .exec<{ id: string }>(`SELECT id FROM runs WHERE status = 'queued' LIMIT 1`)
-          .toArray();
-        if (hasQueued.length > 0) {
-          this.ctx.waitUntil(this.drainRunQueue());
-        }
-      }
+      if (!this.activeRunId && hasQueuedRun(this.ctx.storage.sql)) this.ctx.waitUntil(this.drainRunQueue());
     }
   }
 
@@ -467,9 +380,7 @@ export class AgentDO extends DurableObject<Env> {
   /** True while a paged fork is still copying history into this agent: it must not serve runs half-built. */
   isForkSeeding(): boolean {
     this.ensureSql();
-    return (
-      this.ctx.storage.sql.exec(`SELECT 1 FROM runtime_kv WHERE k = 'fork_seeding' LIMIT 1`).toArray().length > 0
-    );
+    return readRuntimeValue(this.ctx.storage.sql, "fork_seeding") !== undefined;
   }
 
   private assertNotForkSeeding(): void {
@@ -605,10 +516,7 @@ export class AgentDO extends DurableObject<Env> {
   async enqueueOutboundDelivery(message: QueueMessagePayload): Promise<{ id: string }> {
     this.ensureSql();
     const id = message.kind === "webhook" ? message.eventId : randomId("out", 16);
-    this.ctx.storage.sql.exec(
-      "INSERT INTO app_webhook_deliveries (id, message_json, next_attempt_at, required) VALUES (?, ?, ?, 0)",
-      id, JSON.stringify(message), Date.now(),
-    );
+    insertOutboundDelivery(this.ctx.storage.sql, message, Date.now(), id);
     this.ctx.waitUntil(this.scheduleNextAlarm());
     return { id };
   }
@@ -675,15 +583,12 @@ export class AgentDO extends DurableObject<Env> {
    */
   async setMemoryMounts(state: MemoryMountsState): Promise<void> {
     this.ensureSql();
-    this.ctx.storage.sql.exec(
-      `INSERT INTO runtime_kv (k, v) VALUES ('memory_mounts', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
-      JSON.stringify(state),
-    );
+    writeRuntimeValue(this.ctx.storage.sql, "memory_mounts", JSON.stringify(state));
   }
 
   private readMemoryMounts(): MemoryMountsState | null {
-    const row = this.ctx.storage.sql.exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = 'memory_mounts' LIMIT 1`).toArray()[0];
-    return row ? (JSON.parse(row.v) as MemoryMountsState) : null;
+    const raw = readRuntimeValue(this.ctx.storage.sql, "memory_mounts");
+    return raw === undefined ? null : JSON.parse(raw) as MemoryMountsState;
   }
 
   /**
@@ -737,14 +642,12 @@ export class AgentDO extends DurableObject<Env> {
     const cfg = this.requireConfig();
     const sql = this.ctx.storage.sql;
     const want = `${lineage}\n${workspaceAccessKey(cfg.workspace)}`;
-    const have = sql
-      .exec<{ v: string }>("SELECT v FROM runtime_kv WHERE k = 'workspace_access_synced'")
-      .toArray()[0]?.v;
+    const have = readRuntimeValue(sql, "workspace_access_synced");
     if (have === want) return;
     // A writable agent that never recorded a policy has nothing to clear.
     if (have === undefined && !isRestricted(cfg.workspace)) return;
     await new CamelFsClient(this.env, cfg.tenantId).setHolderAccess(lineage, cfg.id, cfg.workspace);
-    sql.exec("INSERT OR REPLACE INTO runtime_kv (k, v) VALUES ('workspace_access_synced', ?1)", want);
+    writeRuntimeValue(sql, "workspace_access_synced", want);
   }
 
   private async resolveAgentRepository(): Promise<{
@@ -800,15 +703,15 @@ export class AgentDO extends DurableObject<Env> {
   }
 
   private onDurableEvent({ runId, type, data }: AgentEventRecord): void {
-    if (runId && CHANNEL_NOTIFY_EVENTS.has(type)) this.channelRuns.queueChannelRunEvent(runId, type, data);
+    if (runId && RUN_SETTLEMENT_EVENTS.has(type)) this.channelRuns.queueChannelRunEvent(runId, type, data);
 
-    if (runId && PARENT_NOTIFY_EVENTS.has(type) && this.parentNotificationsExist()) {
+    if (runId && RUN_SETTLEMENT_EVENTS.has(type) && this.parentNotificationsExist()) {
       // A parent may be parked on this run. The status row is written around this event, so look a tick later.
       this.ctx.waitUntil(Promise.resolve().then(() => this.drainParentNotifications()));
     }
 
     const actor = runId && ["run_started", "run_resumed", "run_completed", "run_failed", "run_cancelled", "input_required"].includes(type)
-      ? this.runActor(runId)
+      ? this.runs.runActor(runId)
       : undefined;
     if (actor) {
       const cfg = this.requireConfig();
@@ -948,106 +851,9 @@ export class AgentDO extends DurableObject<Env> {
     }
   }
 
-  private releaseUnusedPreacquiredHint(
-    tenantId: string,
-    hints?: StartRunHints,
-  ): void {
-    if (hints?.preacquiredSlot && hints.runId) {
-      this.ctx.waitUntil(
-        getTenantStub(this.env, tenantId)
-          .releaseSlot(hints.runId)
-          .catch((err: unknown) => {
-            console.warn("concurrency slot release failed", hints.runId, err instanceof Error ? err.message : String(err));
-          }),
-      );
-    }
-  }
-
-  /**
-   * The spend limit a run starts with. A run of a session with a cumulative budget (`session_budget_usd`) gets what the
-   * budget leaves after every earlier run of this agent, read when the run starts rather than when it was queued, and
-   * never more than it was queued with. The limit is written back so a run recovered after a restart keeps it.
-   */
-  private runSpendLimit(runId: string): number | null {
-    const sql = this.ctx.storage.sql;
-    const row = sql
-      .exec<{ spend_limit_usd: number | null; session_budget_usd: number | null }>(
-        "SELECT spend_limit_usd, session_budget_usd FROM runs WHERE id = ?1",
-        runId,
-      )
-      .one();
-    if (row.session_budget_usd === null) return row.spend_limit_usd;
-    const left = Math.max(0, row.session_budget_usd - this.lifetimeRunSpendUsd(runId));
-    const limit = row.spend_limit_usd === null ? left : Math.min(row.spend_limit_usd, left);
-    if (limit !== row.spend_limit_usd) sql.exec("UPDATE runs SET spend_limit_usd = ?1 WHERE id = ?2", limit, runId);
-    return limit;
-  }
-
-  /**
-   * What every run of this agent has cost so far (`usage_json.costUsd`), apart from `exceptRunId`. All runs, not the
-   * 64 `getRunState` lists; followers (`batched_into`) mirror their primary's usage and are not counted twice.
-   */
-  private lifetimeRunSpendUsd(exceptRunId?: string): number {
-    return Number(
-      this.ctx.storage.sql
-        .exec<{ cost: number | null }>(
-          `SELECT SUM(COALESCE(json_extract(usage_json, '$.costUsd'), 0)) AS cost FROM runs
-           WHERE batched_into IS NULL AND id IS NOT ?1`,
-          exceptRunId ?? null,
-        )
-        .one().cost ?? 0,
-    );
-  }
-
-  private runOutputSchemaRetries(runId: string): number | null {
-    return this.ctx.storage.sql
-      .exec<{ output_schema_retries: number | null }>("SELECT output_schema_retries FROM runs WHERE id = ?1", runId)
-      .toArray()[0]?.output_schema_retries ?? null;
-  }
-
-  /** A channel turn's origin (who wrote, from which channel, verified or not), for the run's tool calls. */
+  /** A channel turn's origin, for its tool calls. */
   runOrigin(runId: string): Record<string, unknown> | undefined {
-    if (!runId) return undefined;
-    const raw = this.ctx.storage.sql
-      .exec<{ origin_json: string | null }>("SELECT origin_json FROM runs WHERE id = ?1", runId)
-      .toArray()[0]?.origin_json;
-    return raw ? (JSON.parse(raw) as Record<string, unknown>) : undefined;
-  }
-
-  private runActor(runId: string): string | undefined {
-    return this.ctx.storage.sql
-      .exec<{ actor: string | null }>("SELECT actor FROM runs WHERE id = ?1", runId)
-      .toArray()[0]?.actor ?? undefined;
-  }
-
-  private followerIdsFor(runId: string): string[] {
-    return this.ctx.storage.sql
-      .exec<{ id: string }>(
-        "SELECT id FROM runs WHERE batched_into = ?1 AND status IN ('running', 'input_required')",
-        runId,
-      )
-      .toArray()
-      .map(({ id }) => id);
-  }
-
-  private finalizeFollowers(primaryRecord: RunRecord, followerIds: string[]): void {
-    for (const fid of followerIds) {
-      this.ctx.storage.sql.exec(
-        `UPDATE runs
-         SET status = ?1, batched_into = ?2, text = ?3, output_json = ?4, error_json = ?5, ended_at = ?6
-         WHERE id = ?7`,
-        primaryRecord.status,
-        primaryRecord.id,
-        primaryRecord.text,
-        JSON.stringify(primaryRecord.output),
-        primaryRecord.error ? JSON.stringify(primaryRecord.error) : null,
-        primaryRecord.status === "input_required" ? null : Date.now(),
-        fid,
-      );
-      if (primaryRecord.status !== "input_required") {
-        this.logRunLifecycle(fid, `run_${primaryRecord.status}`, primaryRecord.error?.code);
-      }
-    }
+    return this.runs.runOrigin(runId);
   }
 
   /**
@@ -1074,11 +880,11 @@ export class AgentDO extends DurableObject<Env> {
   // ---- Serialized Queue, Batching & Steering over PiAgentEngine ----
 
   private enqueueOrRunPi(body: StartRunInput, hints?: StartRunHints, sessionBudgetUsd?: number): Promise<RunRecord> {
-    return this.runQueue.enqueueOrRunPi(body, hints, sessionBudgetUsd);
+    return this.runs.enqueueOrRunPi(body, hints, sessionBudgetUsd);
   }
 
   private drainRunQueue(): Promise<void> {
-    return this.runQueue.drainRunQueue();
+    return this.runs.drainRunQueue();
   }
 
   private executeSingleRunWithLease(
@@ -1089,7 +895,7 @@ export class AgentDO extends DurableObject<Env> {
     keyScope: string | null,
     batchedFollowerIds: string[],
   ): Promise<void> {
-    return this.runQueue.executeSingleRunWithLease(runId, prompt, outputSchema, maxSteps, keyScope, batchedFollowerIds);
+    return this.runs.executeSingleRunWithLease(runId, prompt, outputSchema, maxSteps, keyScope, batchedFollowerIds);
   }
 
   private logRunLifecycle(runId: string, event: string, code?: string): void {
@@ -1116,13 +922,12 @@ export class AgentDO extends DurableObject<Env> {
     }
     const cfg = this.readConfigOrNull();
     if (!cfg) return Promise.resolve();
-    const generation = this.storageGeneration;
-    const stopping = () => this.destroying || this.storageGeneration !== generation;
+    const stopping = this.stopWhenStorageChanges();
     this.runReportDrain = (async () => {
       try {
         do {
           this.runReportAgain = false;
-          const { full, retry } = await Effect.runPromise(this.outboxStore.deliverRunReports(cfg, this.firstRunReportSeq, stopping));
+          const { full, retry } = await deliverRunReports(this.env, this.ctx.storage.sql, cfg, this.firstRunReportSeq, stopping);
           if (stopping()) return;
           // Leave a backlog to the alarm so one batch cannot hold up other periodic jobs. (After a healthy send the
           // alarm may still wake once for the claim it no longer needs: cheaper than re-arming on every send.)
@@ -1136,7 +941,7 @@ export class AgentDO extends DurableObject<Env> {
   }
 
   private scheduleNextAlarm(): Promise<void> {
-    return Effect.runPromise(this.periodicAlarm.scheduleNextAlarm());
+    return this.maintenance.scheduleNextAlarm();
   }
 
   /**
@@ -1146,9 +951,7 @@ export class AgentDO extends DurableObject<Env> {
    */
   private startAlarmJobs(): void {
     const sql = this.ctx.storage.sql;
-    const migrated = sql
-      .exec(`SELECT 1 FROM runtime_kv WHERE k = ?1 LIMIT 1`, LEGACY_JOBS_MIGRATED_KEY)
-      .toArray().length > 0;
+    const migrated = readRuntimeValue(sql, LEGACY_JOBS_MIGRATED_KEY) !== undefined;
     if (!migrated) {
       try {
         this.migrateLegacyJobs();
@@ -1189,7 +992,7 @@ export class AgentDO extends DurableObject<Env> {
             retry: "retry",
           });
         }
-        sql.exec(`INSERT OR REPLACE INTO runtime_kv (k, v) VALUES (?1, ?2)`, LEGACY_JOBS_MIGRATED_KEY, String(Date.now()));
+        writeRuntimeValue(sql, LEGACY_JOBS_MIGRATED_KEY, String(Date.now()));
       });
     } catch (error) {
       this.alarmJobs.forget(); // the rows it cached were rolled back
@@ -1219,18 +1022,18 @@ export class AgentDO extends DurableObject<Env> {
       } catch (error) {
         if (!(error instanceof PiCrashLoopError)) throw error;
       }
-      if (this.destroying || this.storageGeneration !== generation) return;
+      if (this.storageChanged(generation)) return;
     }
 
     const ran = await this.alarmJobs.runDue((job) => this.runAlarmJob(job, generation));
-    if (this.destroying || this.storageGeneration !== generation) return;
+    if (this.storageChanged(generation)) return;
 
     // On an alarm for other jobs (such as pi's recovery tick), only run periodic maintenance if
     // periodic work is actually due. On an alarm with no due job (a legacy or stray alarm), run it
     // as before: it re-arms whatever is owed.
     if (
       !this.periodicRanInAlarm &&
-      (ran.length === 0 || (await Effect.runPromise(this.periodicAlarm.hasDuePeriodicWork(Date.now(), cfg))))
+      (ran.length === 0 || await this.maintenance.hasDuePeriodicWork(Date.now(), cfg))
     ) {
       await this.runPeriodicTasks();
     }
@@ -1261,32 +1064,24 @@ export class AgentDO extends DurableObject<Env> {
       errorSummary: `${strikes} consecutive recoveries ended with the isolate dying`,
     });
     for (const { id } of runs) {
-      // MONEY: crash-loop failure is a terminal path written as raw SQL: close the open agent-time segment first.
-      closeRunAgentSegmentSql(sql, id);
-      const failed = sql.exec(
-        `UPDATE runs SET status = 'failed', error_json = ?1, ended_at = ?2 WHERE id = ?3 AND status IN ('running', 'input_required')`,
-        JSON.stringify(error),
-        Date.now(),
-        id,
-      );
-      if (!failed.rowsWritten) continue;
+      if (!this.runs.markFailed(id, error, "recovery")) continue;
       sql.exec(`UPDATE inputs SET status = 'cancelled', pending_turn_json = NULL WHERE run_id = ?1 AND status = 'pending'`, id);
       this.recordAndBroadcastEvent(id, "run_failed", { runId: id, error });
       this.recordTerminalRunAnalytics(id);
       if (cfg) {
         void getTenantStub(this.env, cfg.tenantId).releaseSlot(id).catch(() => {});
       }
-      const rec = this.runRecords.materializeRunRecord(id);
-      const followerIds = this.followerIdsFor(id);
-      this.finalizeFollowers(rec, followerIds);
-      this.runRecords.notifyRunWaiters(id);
-      for (const fid of followerIds) this.runRecords.notifyRunWaiters(fid);
+      const rec = this.runs.materializeRunRecord(id);
+      const followerIds = this.runs.followerIdsFor(id);
+      this.runs.finalizeFollowers(rec, followerIds);
+      this.runs.notifyRunWaiters(id);
+      for (const fid of followerIds) this.runs.notifyRunWaiters(fid);
     }
     this.activeRunId = null;
   }
 
   private async runAlarmJob(job: AlarmJob, generation: number): Promise<AlarmJobOutcome> {
-    if (this.destroying || this.storageGeneration !== generation) return "keep";
+    if (this.storageChanged(generation)) return "keep";
     this.ensureSql();
     if (PiHarnessHost.owns(job.fn)) {
       const engine = this.ensurePiEngine();
@@ -1353,11 +1148,11 @@ export class AgentDO extends DurableObject<Env> {
   private set idleCompactionRetryAfter(value: number) { this.maintenance.idleFailure.retryAfter = value; }
 
   private runDreamJob(): Promise<void> {
-    return Effect.runPromise(this.maintenance.runDream());
+    return this.maintenance.runDream();
   }
 
   private runIdleCompactionJob(payload: unknown): Promise<void> {
-    return Effect.runPromise(this.maintenance.runIdleCompaction(payload));
+    return this.maintenance.runIdleCompaction(payload);
   }
 
   private async runPeriodicTasks(): Promise<void> {
@@ -1365,157 +1160,66 @@ export class AgentDO extends DurableObject<Env> {
     const cfg = this.readConfigOrNull();
     if (!cfg) return;
 
-    const generation = this.storageGeneration;
-    const stopping = () => this.destroying || this.storageGeneration !== generation;
+    const stopping = this.stopWhenStorageChanges();
     const now = Date.now();
 
     try {
-      // 1. Safety net: mark overdue pending inputs expired. pi expires them (its parked call wakes at its
-      // deadline and the run continues); this never fails or aborts a run.
-      const expiredInputs = this.ctx.storage.sql
-        .exec<{ id: string; run_id: string }>(
-          `SELECT id, run_id FROM inputs WHERE status = 'pending' AND expires_at <= ?1 ORDER BY rowid ASC`,
-          now,
-        )
-        .toArray();
-      for (const inp of expiredInputs) this.expirePendingInputRow(inp);
-
-      this.periodicAlarm.reportStalledRuns(now);
-      this.ctx.waitUntil(this.drainRunQueue());
-
-      // 2. Clean up expired VM session leases
-      const expiredVms = this.ctx.storage.sql
-        .exec<{ branch: string; vm_id: string }>(
-          `SELECT branch, vm_id FROM vm_session WHERE lease_expires_at <= ?1`,
-          now,
-        )
-        .toArray();
-      for (const vm of expiredVms) {
-        this.ctx.storage.sql.exec(`DELETE FROM vm_session WHERE branch = ?1`, vm.branch);
-        if (cfg.lineage) {
-          const cfs = new CamelFsClient(this.env, cfg.tenantId);
-          await cfs.stopVm(vm.vm_id, cfg.lineage).catch(() => {});
-          if (stopping()) return;
-        }
-      }
-
-      // 3. Fire due schedules
-      const dueSchedules = this.ctx.storage.sql
-        .exec<{
-          id: string;
-          interval_seconds: number | null;
-          cron_expr: string | null;
-          time_zone: string | null;
-          prompt: string;
-        }>(`SELECT id, interval_seconds, cron_expr, time_zone, prompt FROM schedules WHERE enabled = 1 AND next_due_at <= ?1`, now)
-        .toArray();
-
-      for (const sch of dueSchedules) {
-        if (!sch.interval_seconds && !sch.cron_expr) {
-          this.ctx.storage.sql.exec(`UPDATE schedules SET enabled = 0 WHERE id = ?1`, sch.id);
-        } else {
-          let nextDue: number;
-          try {
-            nextDue = computeNextScheduleDue(sch.interval_seconds, sch.cron_expr, now, sch.time_zone ?? undefined);
-          } catch (error) {
-            this.ctx.storage.sql.exec(`UPDATE schedules SET enabled = 0 WHERE id = ?1`, sch.id);
-            console.warn(
-              JSON.stringify({
-                event: "schedule_disabled_invalid",
-                scheduleId: sch.id,
-                cronExpr: sch.cron_expr,
-                error: error instanceof Error ? error.message : String(error),
-              }),
-            );
-            continue;
-          }
-          this.ctx.storage.sql.exec(
-            `UPDATE schedules SET next_due_at = ?1 WHERE id = ?2`,
-            nextDue,
-            sch.id,
-          );
-        }
-        try {
-          await this.startRun({ prompt: sch.prompt, wait: false, supersedeInputs: false });
-        } catch (error) {
-          if (stopping()) return;
-          console.error({
-            message: "Scheduled run failed to start",
-            agentId: cfg.id,
-            scheduleId: sch.id,
-            code: extractApiError(error)?.code,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-        if (stopping()) return;
-      }
-
-      // 4. Idle dreaming consolidation
-      if (cfg.dreaming?.enabled && !this.activeRunId) {
-        const latestMsg = await this.ensurePiEngine().getLatestMessageMeta();
-        if (
-          latestMsg &&
-          latestMsg.seq > this.maintenance.lastCompleted("dream") &&
-          now - latestMsg.createdAt >= cfg.dreaming.idleSeconds * 1000 &&
-          !this.maintenance.isInBackoff("dream", latestMsg.seq, now)
-        ) {
-          // The marker advances inside the job, only on success.
-          await this.maintenance.pushJob("camelrun:dream", "camelrun_dream");
-          if (stopping()) return;
-        }
-      }
-
-      // 5. Warm-cache idle compaction (threshold-gated)
-      if (
-        cfg.compactOnIdle?.enabled &&
-        cfg.compactOnIdle.idleSeconds > 0 &&
-        !this.activeRunId &&
-        this.ctx.storage.sql
-          .exec(`SELECT 1 FROM runs WHERE status = 'queued' LIMIT 1`)
-          .toArray().length === 0
-      ) {
-        const state = await this.ensurePiEngine().getIdleCompactionState(cfg);
-        if (
-          state &&
-          state.latestSeq > this.maintenance.lastCompleted("idle_compact") &&
-          now - state.latestAt >= cfg.compactOnIdle.idleSeconds * 1000 &&
-          !this.maintenance.isInBackoff("idle_compact", state.latestSeq, now)
-        ) {
-          const minTokens = cfg.compactOnIdle.minTokens ?? DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS;
-          if (state.activeTokens >= minTokens) {
-            await this.maintenance.pushJob("camelrun:idle-compact", "camelrun_idle_compact", {
-              latestAt: state.latestAt,
-              latestSeq: state.latestSeq,
-            });
-            if (stopping()) return;
-          } else {
-            // Below the threshold there is nothing to run; remember we looked at this seq.
-            this.maintenance.markCompleted("idle_compact", state.latestSeq);
-          }
-        }
-      }
-
-      // MONEY: give every terminal run that still has no charge-owed row one (see pi/settlement-outbox.ts), then
-      // retry charge-owed rows whose delivery to TenantDO failed.
-      await Effect.runPromise(this.outboxStore.reconcileAndDeliver({
-        tenantId: cfg.tenantId, agentId: cfg.id, agentKey: cfg.key,
-        fallbackModel: async () => (await this.ensurePiEngine().resolveDefaultConfig(cfg)).model,
-      }, now, stopping));
-      if (stopping()) return;
-      await this.flushRunReports();
-      if (stopping()) return;
-      await this.drainParentNotifications(now);
-      if (stopping()) return;
-      this.reconcilePendingChannelReplies(false, now);
-      await this.deliverDueAppWebhooks(now, stopping);
+      await Effect.runPromise(this.runPeriodicWork(cfg, now, stopping));
     } finally {
       if (!stopping()) await this.scheduleNextAlarm();
     }
   }
 
-  private deliverDueAppWebhooks(now: number, stopping: () => boolean): Promise<void> {
-    return Effect.runPromise(this.outboxStore.deliverAppWebhooks(now, stopping));
-  }
+  private readonly runPeriodicWork = Effect.fn("AgentAlarm.runPeriodic")(function*(
+    this: AgentDO, cfg: AgentConfig, now: number, stopping: () => boolean,
+  ) {
+    // 1. Safety net: mark overdue pending inputs expired. pi expires them (its parked call wakes at its
+    // deadline and the run continues); this never fails or aborts a run.
+    const expiredInputs = this.ctx.storage.sql
+      .exec<{ id: string; run_id: string }>(
+        `SELECT id, run_id FROM inputs WHERE status = 'pending' AND expires_at <= ?1 ORDER BY rowid ASC`,
+        now,
+      )
+      .toArray();
+    for (const inp of expiredInputs) this.expirePendingInputRow(inp);
+
+    this.maintenance.reportStalledRuns(now);
+    this.ctx.waitUntil(this.drainRunQueue());
+
+    // 2. Clean up expired VM session leases
+    const expiredVms = this.ctx.storage.sql
+      .exec<{ branch: string; vm_id: string }>(
+        `SELECT branch, vm_id FROM vm_session WHERE lease_expires_at <= ?1`,
+        now,
+      )
+      .toArray();
+    for (const vm of expiredVms) {
+      this.ctx.storage.sql.exec(`DELETE FROM vm_session WHERE branch = ?1`, vm.branch);
+      const lineage = cfg.lineage;
+      if (lineage) {
+        const cfs = new CamelFsClient(this.env, cfg.tenantId);
+        yield* Effect.promise(() => cfs.stopVm(vm.vm_id, lineage).catch(() => {}));
+        if (stopping()) return;
+      }
+    }
+
+    if (yield* this.maintenance.fireDueSchedules(now, cfg.id, stopping)) return;
+    if (yield* this.maintenance.enqueueDueMaintenance(cfg, now, stopping)) return;
+
+    // MONEY: give every terminal run that still has no charge-owed row one (see pi/settlement-outbox.ts), then
+    // retry charge-owed rows whose delivery to TenantDO failed.
+    yield* this.outboxStore.reconcileAndDeliver({
+      tenantId: cfg.tenantId, agentId: cfg.id, agentKey: cfg.key,
+      fallbackModel: async () => (await this.ensurePiEngine().resolveDefaultConfig(cfg)).model,
+    }, now, stopping);
+    if (stopping()) return;
+    yield* Effect.promise(() => this.flushRunReports());
+    if (stopping()) return;
+    yield* Effect.promise(() => this.drainParentNotifications(now));
+    if (stopping()) return;
+    this.reconcilePendingChannelReplies(false, now);
+    yield* this.outboxStore.deliverAppWebhooks(now, stopping);
+  });
 
   // ---- Native Durable Object RPC Methods ----
 
@@ -1560,10 +1264,30 @@ export class AgentDO extends DurableObject<Env> {
     // model its provider retired is refused before anything is written, never replaced.
     assertModelNotRetired(requestedModel, this.env);
     const now = Date.now();
-    const resolvedCompactOnIdle =
-      incoming.compactOnIdle !== undefined
-        ? normalizeCompactOnIdleConfig(incoming.compactOnIdle)
-        : existing?.compactOnIdle;
+    // An omitted field uses its stored value. For nullable options, an explicit null clears it.
+    const option = <K extends keyof AgentConfig & keyof typeof incoming>(key: K) =>
+      incoming[key] === undefined ? existing?.[key] : incoming[key];
+    const thinkingLevel = option("thinkingLevel");
+    const approvalRequired = incoming.approvalRequired ?? existing?.approvalRequired;
+    const builtinTools = option("builtinTools");
+    const network = option("network");
+    const webTools = option("webTools");
+    const channel = option("channel");
+    const threshold = incoming.compactThresholdTokens;
+    let compactThresholdTokens = existing?.compactThresholdTokens;
+    if (threshold !== undefined) {
+      compactThresholdTokens = typeof threshold === "number" && Number.isFinite(threshold) && threshold > 0
+        ? Math.floor(threshold)
+        : undefined;
+    }
+    const compactOnIdle = incoming.compactOnIdle === undefined
+      ? existing?.compactOnIdle : normalizeCompactOnIdleConfig(incoming.compactOnIdle);
+    const browser = option("browser");
+    const search = option("search");
+    const sandbox = option("sandbox");
+    const delegateRoster = option("delegateRoster");
+    // A size change replaces the workspace VM on its next command (lib/vm-size.ts).
+    const instanceType = option("instanceType");
     const merged: AgentConfig = {
       id: incoming.id,
       tenantId: incoming.tenantId,
@@ -1572,11 +1296,7 @@ export class AgentDO extends DurableObject<Env> {
       model: incoming.followsDefault && requestedModel !== undefined
         ? "camelrun/default"
         : requestedModel ?? existing?.model ?? "camelrun/default",
-      ...(incoming.thinkingLevel !== undefined
-        ? { thinkingLevel: incoming.thinkingLevel }
-        : existing?.thinkingLevel !== undefined
-          ? { thinkingLevel: existing.thinkingLevel }
-          : {}),
+      ...(thinkingLevel !== undefined ? { thinkingLevel } : {}),
       keyScope:
         incoming.keyScope !== undefined
           ? (incoming.keyScope?.trim() || null)
@@ -1593,18 +1313,10 @@ export class AgentDO extends DurableObject<Env> {
         ? incoming.toolIdentity ?? undefined
         : existing?.toolIdentity,
       builtins: incoming.builtins ?? existing?.builtins ?? [],
-      ...((incoming.approvalRequired ?? existing?.approvalRequired)?.length
-        ? { approvalRequired: [...(incoming.approvalRequired ?? existing?.approvalRequired ?? [])] }
-        : {}),
-      ...((incoming.builtinTools !== undefined ? incoming.builtinTools : existing?.builtinTools)
-        ? { builtinTools: [...(incoming.builtinTools !== undefined ? incoming.builtinTools : existing?.builtinTools)!] }
-        : {}),
-      ...((incoming.network !== undefined ? incoming.network : existing?.network)
-        ? { network: (incoming.network !== undefined ? incoming.network : existing?.network)! }
-        : {}),
-      ...((incoming.webTools !== undefined ? incoming.webTools : existing?.webTools)
-        ? { webTools: (incoming.webTools !== undefined ? incoming.webTools : existing?.webTools)! }
-        : {}),
+      ...(approvalRequired?.length ? { approvalRequired: [...approvalRequired] } : {}),
+      ...(builtinTools ? { builtinTools: [...builtinTools] } : {}),
+      ...(network ? { network } : {}),
+      ...(webTools ? { webTools } : {}),
       skills: incoming.skills !== undefined ? incoming.skills : (existing?.skills ?? []),
       queue: {
         mode: incoming.queue?.mode ?? existing?.queue.mode ?? "each",
@@ -1615,53 +1327,27 @@ export class AgentDO extends DurableObject<Env> {
       lineage:
         incoming.lineage !== undefined ? incoming.lineage : (existing?.lineage ?? null),
       branch: incoming.branch ?? existing?.branch ?? "refs/heads/main",
-      ...((incoming.channel !== undefined ? incoming.channel : existing?.channel) ? { channel: (incoming.channel ?? existing?.channel)! } : {}),
+      ...(channel ? { channel } : {}),
       spendLimitUsd: incoming.spendLimitUsd ?? existing?.spendLimitUsd ?? 10,
       idleTtlSeconds: incoming.idleTtlSeconds ?? existing?.idleTtlSeconds ?? 86400,
-      ...(incoming.compactThresholdTokens !== undefined
-        ? typeof incoming.compactThresholdTokens === "number" &&
-          Number.isFinite(incoming.compactThresholdTokens) &&
-          incoming.compactThresholdTokens > 0
-          ? { compactThresholdTokens: Math.floor(incoming.compactThresholdTokens) }
-          : {}
-        : existing?.compactThresholdTokens !== undefined
-          ? { compactThresholdTokens: existing.compactThresholdTokens }
-          : {}),
-      ...(resolvedCompactOnIdle ? { compactOnIdle: resolvedCompactOnIdle } : {}),
+      ...(compactThresholdTokens !== undefined ? { compactThresholdTokens } : {}),
+      ...(compactOnIdle ? { compactOnIdle } : {}),
       dreaming: {
         enabled: incoming.dreaming?.enabled ?? existing?.dreaming.enabled ?? false,
         idleSeconds: incoming.dreaming?.idleSeconds ?? existing?.dreaming.idleSeconds ?? 3600,
       },
-      ...((incoming.browser !== undefined ? incoming.browser : existing?.browser)
-        ? { browser: (incoming.browser !== undefined ? incoming.browser : existing?.browser)! }
-        : {}),
-      ...((incoming.search !== undefined ? incoming.search : existing?.search)
-        ? { search: (incoming.search !== undefined ? incoming.search : existing?.search)! }
-        : {}),
+      ...(browser ? { browser } : {}),
+      ...(search ? { search } : {}),
       ...(() => {
-        const workspace = incoming.workspace !== undefined
-          ? normalizeWorkspaceAccess(incoming.workspace)
-          : existing?.workspace;
+        const workspace = incoming.workspace === undefined ? existing?.workspace : normalizeWorkspaceAccess(incoming.workspace);
         return hasWorkspacePolicy(workspace) ? { workspace } : {};
       })(),
+      ...(sandbox ? { sandbox } : {}),
+      ...(delegateRoster ? { delegateRoster } : {}),
+      ...(instanceType ? { instanceType } : {}),
       ...(() => {
-        // Normalized by the Worker (normalizeSandboxEnvironment); stored as given.
-        const sandbox = incoming.sandbox !== undefined ? incoming.sandbox : existing?.sandbox;
-        return sandbox ? { sandbox } : {};
-      })(),
-      ...(() => {
-        const roster = incoming.delegateRoster !== undefined ? incoming.delegateRoster : existing?.delegateRoster;
-        return roster ? { delegateRoster: roster } : {};
-      })(),
-      ...(() => {
-        // Normalized by the Worker (lib/vm-size.ts normalizeInstanceType: the default is null); stored as given. A
-        // change applies at the agent's next command: a VM at the old size is synced and replaced, not resized.
-        const instanceType = incoming.instanceType !== undefined ? incoming.instanceType : existing?.instanceType;
-        return instanceType ? { instanceType } : {};
-      })(),
-      ...(() => {
-        const secrets = incoming.egressSecrets !== undefined ? normalizeEgressSecrets(incoming.egressSecrets) : existing?.egressSecrets;
-        return secrets?.length ? { egressSecrets: secrets } : {};
+        const egressSecrets = incoming.egressSecrets === undefined ? existing?.egressSecrets : normalizeEgressSecrets(incoming.egressSecrets);
+        return egressSecrets?.length ? { egressSecrets } : {};
       })(),
       createdAt: existing?.createdAt ?? now,
       updatedAt: now,
@@ -1762,10 +1448,7 @@ export class AgentDO extends DurableObject<Env> {
     if (cfg.model !== expectedModel) {
       throw new ApiError(409, "model_changed", "The agent model changed");
     }
-    const pending =
-      this.ctx.storage.sql
-        .exec("SELECT 1 FROM runs WHERE status IN ('queued', 'running', 'input_required') LIMIT 1")
-        .toArray().length > 0;
+    const pending = this.runs.hasOpenRuns();
     if (this.activeRunId || pending) {
       throw new ApiError(409, "agent_busy", "The agent has work in progress");
     }
@@ -1781,11 +1464,7 @@ export class AgentDO extends DurableObject<Env> {
     spendLimitUsd: number,
     expectedSpendLimitUsd: number,
   ) {
-    if (
-      ![spendLimitUsd, expectedSpendLimitUsd].every(
-        (value) => typeof value === "number" && Number.isFinite(value) && value >= 0,
-      )
-    ) {
+    if (![spendLimitUsd, expectedSpendLimitUsd].every(isRunSpendLimit)) {
       throw new ApiError(
         400,
         "invalid_spend_limit",
@@ -1804,20 +1483,14 @@ export class AgentDO extends DurableObject<Env> {
     if (!scope?.tenantId || !scope.agentId || cfg.tenantId !== scope.tenantId || cfg.id !== scope.agentId) {
       throw new ApiError(404, "agent_not_found", "Agent not found");
     }
-    if (!Number.isFinite(cfg.spendLimitUsd) || cfg.spendLimitUsd < 0) {
+    if (!isRunSpendLimit(cfg.spendLimitUsd)) {
       throw new ApiError(503, "agent_config_invalid", "Agent spend limit is unavailable");
     }
     if (cfg.spendLimitUsd === spendLimitUsd) return { spendLimitUsd, changed: false };
     if (cfg.spendLimitUsd !== expectedSpendLimitUsd) {
       throw new ApiError(409, "spend_limit_changed", "The agent spend limit changed");
     }
-    const pending =
-      this.ctx.storage.sql
-        .exec("SELECT 1 FROM runs WHERE status IN ('queued', 'running', 'input_required') LIMIT 1")
-        .toArray().length > 0;
-    if (this.destroying || this.activeRunId || this.queueDrain || this.inputResumeWork || pending) {
-      throw new ApiError(409, "agent_busy", "The agent has work in progress");
-    }
+    this.assertRunIdle();
     this.writeConfig({ ...cfg, spendLimitUsd });
     return { spendLimitUsd, changed: true };
   }
@@ -1839,9 +1512,7 @@ export class AgentDO extends DurableObject<Env> {
     const page = payload.page ?? { first: true, last: true };
     if (page.first) {
       // Marked before anything is copied; cleared only once the last page and the id map committed.
-      this.ctx.storage.sql.exec(
-        `INSERT INTO runtime_kv (k, v) VALUES ('fork_seeding', '1') ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
-      );
+      writeRuntimeValue(this.ctx.storage.sql, "fork_seeding", "1");
       this.writeConfig(payload.followsDefault ? { ...cfg, model: "camelrun/default" } : cfg);
     }
     await this.ensurePiEngine().seedForkEntries(cfg, payload.piEntries, payload.entryMeta, page);
@@ -1852,13 +1523,7 @@ export class AgentDO extends DurableObject<Env> {
   async importHistory(body: ImportHistoryInput): Promise<ImportHistoryResult> {
     this.ensureSql();
     const cfg = this.requireConfig();
-    const pending =
-      this.ctx.storage.sql
-        .exec("SELECT 1 FROM runs WHERE status IN ('queued', 'running', 'input_required') LIMIT 1")
-        .toArray().length > 0;
-    if (this.destroying || this.activeRunId || this.queueDrain || this.inputResumeWork || pending) {
-      throw new ApiError(409, "agent_busy", "The agent has work in progress");
-    }
+    this.assertRunIdle();
 
     if (this.importingHistory) {
       throw new ApiError(409, "agent_busy", "Another history import is in progress on this agent");
@@ -1884,7 +1549,7 @@ export class AgentDO extends DurableObject<Env> {
 
   async getOpsRunStats(fromMs: number, untilMs: number): Promise<OpsRunStats> {
     this.ensureSql();
-    return Effect.runPromise(getOpsRunStats(this.ctx.storage.sql, fromMs, untilMs));
+    return getOpsRunStats(this.ctx.storage.sql, fromMs, untilMs);
   }
 
   async getState(defaultModel?: string): Promise<
@@ -1954,7 +1619,7 @@ export class AgentDO extends DurableObject<Env> {
       status: this.activeRunId ? "running" : "idle",
       activeRunId: this.activeRunId,
       messageCount,
-      lastRun: latestRunRow ? this.runRecords.materializeRunRecord(latestRunRow.id) : null,
+      lastRun: latestRunRow ? this.runs.materializeRunRecord(latestRunRow.id) : null,
       createdAt: cfg.createdAt,
       updatedAt: cfg.updatedAt,
     };
@@ -1984,15 +1649,15 @@ export class AgentDO extends DurableObject<Env> {
 
   /**
    * `startRun` for a Managed Agents session with a cumulative budget. The run is queued with what the budget leaves
-   * after every run of this agent so far, and keeps the budget: when it starts, `runSpendLimit` takes off what the
-   * turns ahead of it spent while it waited (#1439).
+   * after every run of this agent so far, and keeps the budget. At launch, the queue takes off what the turns
+   * ahead of it spent while it waited (#1439).
    */
   async startSessionRun(body: StartRunInput, hints: StartRunHints | undefined, sessionBudgetUsd: number): Promise<RunRecord> {
     this.ensureSql();
-    if (!Number.isFinite(sessionBudgetUsd) || sessionBudgetUsd < 0) {
+    if (!isRunSpendLimit(sessionBudgetUsd)) {
       throw new ApiError(400, "invalid_spend_limit", "The session budget must be a finite non-negative amount");
     }
-    const spendLimitUsd = Math.max(0, sessionBudgetUsd - this.lifetimeRunSpendUsd());
+    const spendLimitUsd = Math.max(0, sessionBudgetUsd - this.runs.lifetimeRunSpendUsd());
     return this.startRun({ ...body, spendLimitUsd }, hints, sessionBudgetUsd);
   }
 
@@ -2056,7 +1721,7 @@ export class AgentDO extends DurableObject<Env> {
       throw new ApiError(403, "cross_tenant_delegation", "A parent agent may only delegate within its own tenant");
     }
     const rec = await this.startRun({ ...body, wait: false });
-    if (!isParentWaitSettled(rec.status)) this.watchRunForParent(rec.id, parent, cfg.tenantId);
+    if (!isRunSettlement(rec.status)) this.watchRunForParent(rec.id, parent, cfg.tenantId);
     return rec;
   }
 
@@ -2070,9 +1735,9 @@ export class AgentDO extends DurableObject<Env> {
     if (parent.tenantId !== cfg.tenantId) {
       throw new ApiError(403, "cross_tenant_delegation", "A parent agent may only watch runs within its own tenant");
     }
-    const rec = this.runRecords.materializeRunRecord(runId);
+    const rec = this.runs.materializeRunRecord(runId);
     // A run that already settled is answered by this return value; nothing will signal the parent.
-    if (!isParentWaitSettled(rec.status)) this.watchRunForParent(rec.id, parent, cfg.tenantId);
+    if (!isRunSettlement(rec.status)) this.watchRunForParent(rec.id, parent, cfg.tenantId);
     return rec;
   }
 
@@ -2120,13 +1785,13 @@ export class AgentDO extends DurableObject<Env> {
     if (this.destroying || !this.sqlReady) return Promise.resolve();
     if (this.parentNotifyDrain) return this.parentNotifyDrain;
     if (!this.parentNotificationsExist()) return Promise.resolve();
-    const generation = this.storageGeneration;
-    const stopping = () => this.destroying || this.storageGeneration !== generation;
-    const work = Effect.runPromise(this.outboxStore.deliverParentNotifications(
+    const stopping = this.stopWhenStorageChanges();
+    const work = deliverDueParentNotifications(
+      this.ctx.storage.sql,
       now,
       (row) => this.deliverParentNotification(row),
       stopping,
-    ))
+    )
       .catch((error) => {
         console.warn("Parent notification drain failed", error instanceof Error ? error.message : String(error));
       })
@@ -2220,13 +1885,11 @@ export class AgentDO extends DurableObject<Env> {
   async getRun(runId: string, byIdempotencyKey = false): Promise<RunRecord> {
     this.ensureSql();
     if (byIdempotencyKey) {
-      const row = this.ctx.storage.sql
-        .exec<{ id: string }>("SELECT id FROM runs WHERE idempotency_key = ?1", runId)
-        .toArray()[0];
-      if (!row) throw new ApiError(404, "run_not_found", "No run for that idempotency key");
-      return this.runRecords.materializeRunRecord(row.id);
+      const id = this.runs.findIdempotentRun(runId);
+      if (id === undefined) throw new ApiError(404, "run_not_found", "No run for that idempotency key");
+      return this.runs.materializeRunRecord(id);
     }
-    return this.runRecords.materializeRunRecord(runId);
+    return this.runs.materializeRunRecord(runId);
   }
 
   async getRunState(): Promise<{ cursor: number; activeRunId: string | null; runs: RunRecord[] }> {
@@ -2247,7 +1910,7 @@ export class AgentDO extends DurableObject<Env> {
     return {
       cursor,
       activeRunId: this.activeRunId,
-      runs: [...recent.reverse(), ...open].map(({ id }) => this.runRecords.materializeRunRecord(id)),
+      runs: [...recent.reverse(), ...open].map(({ id }) => this.runs.materializeRunRecord(id)),
     };
   }
 
@@ -2279,7 +1942,7 @@ export class AgentDO extends DurableObject<Env> {
         Date.now(),
       )
       .toArray();
-    return rows.map((row) => this.runRecords.materializeRunRecord(row.run_id));
+    return rows.map((row) => this.runs.materializeRunRecord(row.run_id));
   }
 
   async abortRuns(body?: { keepQueued?: boolean; supersedeInputs?: boolean }): Promise<{
@@ -2289,15 +1952,9 @@ export class AgentDO extends DurableObject<Env> {
     this.ensureSql();
     const res = await this.ensurePiEngine().abortRuns(body);
     // A cancelled turn's admission hint goes too; its lease release is an alarm job (SLOT_RELEASE_JOB_FN).
-    for (const runId of res.cancelledRunIds) this.preRunHints.delete(runId);
+    for (const runId of res.cancelledRunIds) this.runs.preRunHints.delete(runId);
     this.ctx.waitUntil(this.drainParentNotifications());
-    for (const runId of res.cancelledRunIds) {
-      const followers = this.followerIdsFor(runId);
-      if (followers.length > 0) {
-        this.finalizeFollowers(this.runRecords.materializeRunRecord(runId), followers);
-        for (const fid of followers) this.runRecords.notifyRunWaiters(fid);
-      }
-    }
+    for (const runId of res.cancelledRunIds) this.runs.settleFollowers(runId);
     if (body?.keepQueued && !this.destroying) {
       this.ctx.waitUntil(this.drainRunQueue());
       void this.scheduleNextAlarm();
@@ -2357,7 +2014,7 @@ export class AgentDO extends DurableObject<Env> {
   async getOpsRunsOverview(limit = 20): Promise<OpsRunsOverview> {
     this.ensureSql();
     const { tenantId } = this.requireConfig();
-    return Effect.runPromise(getOpsRunsOverview(this.ctx.storage.sql, tenantId, id => this.runRecords.materializeRunRecord(id), limit));
+    return getOpsRunsOverview(this.ctx.storage.sql, tenantId, id => this.runs.materializeRunRecord(id), limit);
   }
 
   /**
@@ -2369,7 +2026,7 @@ export class AgentDO extends DurableObject<Env> {
    */
   async getOpsHealthStats(opts: OpsHealthOptions): Promise<OpsHealthStats> {
     this.ensureSql();
-    return Effect.runPromise(getOpsHealthStats(this.ctx.storage.sql, this.requireConfig(), this.env, opts));
+    return getOpsHealthStats(this.ctx.storage.sql, this.requireConfig(), this.env, opts);
   }
 
   /**
@@ -2382,7 +2039,7 @@ export class AgentDO extends DurableObject<Env> {
     this.ensureSql();
     const { tenantId } = this.requireConfig();
     return Effect.runPromise(getOpsTranscriptPage(this.ctx.storage.sql, tenantId, {
-      materializeRunRecord: runId => this.runRecords.materializeRunRecord(runId),
+      materializeRunRecord: runId => this.runs.materializeRunRecord(runId),
       getHistory: options => this.getHistory(options),
     }, opts));
   }
@@ -2594,7 +2251,7 @@ export class AgentDO extends DurableObject<Env> {
     if (!inp) {
       throw new ApiError(404, "input_not_found", `Input '${inputId}' not found`);
     }
-    const actor = this.runActor(inp.run_id);
+    const actor = this.runs.runActor(inp.run_id);
     if (actor && (!trustedResponder || body?.actor !== actor)) {
       throw new ApiError(403, "input_actor_mismatch", "Only the run's actor can respond to its inputs");
     }
@@ -2622,15 +2279,15 @@ export class AgentDO extends DurableObject<Env> {
   }
 
   async listSchedules(): Promise<{ schedules: ScheduleRecord[] }> {
-    return this.schedules.list();
+    return this.maintenance.listSchedules();
   }
 
   async createSchedule(body: CreateScheduleInput): Promise<ScheduleRecord> {
-    return this.schedules.create(body);
+    return this.maintenance.createSchedule(body);
   }
 
   async deleteSchedule(scheduleId: string): Promise<{ deleted: true }> {
-    return this.schedules.delete(scheduleId);
+    return this.maintenance.deleteSchedule(scheduleId);
   }
 
   /**
@@ -2667,17 +2324,34 @@ export class AgentDO extends DurableObject<Env> {
     return this.trackAuxiliaryWork(() => this.ensurePiEngine().consolidateDream());
   }
 
+  private storageChanged(generation: number): boolean {
+    return this.destroying || this.storageGeneration !== generation;
+  }
+
+  private stopWhenStorageChanges(): () => boolean {
+    const generation = this.storageGeneration;
+    return () => this.storageChanged(generation);
+  }
+
+  private assertRunIdle(): void {
+    const pending = this.runs.hasOpenRuns();
+    if (this.destroying || this.activeRunId || this.runs.pendingDrain || this.inputResumeWork || pending) {
+      throw new ApiError(409, "agent_busy", "The agent has work in progress");
+    }
+  }
+
   private async waitForAllBillableWork(): Promise<void> {
     for (;;) {
       const pending: Array<Promise<unknown>> = [];
-      if (this.queueDrain) pending.push(this.queueDrain.catch(() => {}));
+      const drain = this.runs.pendingDrain;
+      if (drain) pending.push(drain.catch(() => {}));
       if (this.inputResumeWork) pending.push(this.inputResumeWork.catch(() => {}));
       for (const work of this.auxiliaryWork) pending.push(work);
       if (this.piEngine) pending.push(this.piEngine.waitForActiveSettlement().catch(() => {}));
       if (pending.length === 0) break;
       await Promise.all(pending);
       if (
-        !this.queueDrain &&
+        !this.runs.pendingDrain &&
         !this.inputResumeWork &&
         this.auxiliaryWork.size === 0 &&
         !(this.piEngine?.hasActiveSettlementWork())
@@ -2821,7 +2495,7 @@ export class AgentDO extends DurableObject<Env> {
     await this.waitForAllBillableWork();
     const cfg = this.readConfigOrNull();
     if (cfg) {
-      for (const hint of this.preRunHints.values()) this.releaseUnusedPreacquiredHint(cfg.tenantId, hint);
+      for (const hint of this.runs.preRunHints.values()) this.runs.releaseUnusedPreacquiredHint(cfg.tenantId, hint);
     }
     await runApiEffect(this.outboxStore.flushSettlements(cfg ? {
       tenantId: cfg.tenantId,
@@ -2915,7 +2589,7 @@ export class AgentDO extends DurableObject<Env> {
     this.storageGeneration++;
     this.firstRunReportSeq = null;
     this.cachedConfig = null;
-    this.preRunHints.clear();
+    this.runs.preRunHints.clear();
     this.maintenance.reset();
     this.events.reset();
     this.sqlReady = false;

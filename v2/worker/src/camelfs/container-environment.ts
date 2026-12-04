@@ -1,13 +1,13 @@
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { BadRequestError, type DomainError } from "../effect/errors.ts";
 import type { Env } from "../types.ts";
-import { sandboxEgress, type NetworkPolicy, type SandboxEgress } from "../lib/network-policy.ts";
+import { sandboxEgress, type NetworkPolicy } from "../lib/network-policy.ts";
 import { DEBIAN_MIRROR_HOSTS, DEBIAN_SNAPSHOT_HOST, ENV_HOLDER_PROTOCOL, installsPackages, systemPackages, type SandboxEnvBuildPhase, type SandboxEnvironment, type SandboxEnvStatus } from "../lib/sandbox-env.ts";
-import type { ContainerLifecycle } from "./container-lifecycle.ts";
-import { DAEMON_PROTOCOL, ENV_BUILD_BASE_KEY, NETWORK_KEY, BLOCKED_KEY, ROLE_KEY, containerIo, legacyCamelfsError, runContainer } from "./container-effect.ts";
-import { LIMITED_EGRESS_SHELL_ENV } from "./container-lifecycle.ts";
+import { DAEMON_PROTOCOL, containerIo, legacyCamelfsError } from "./container-daemon.ts";
+import { LIMITED_EGRESS_SHELL_ENV, ROLE_KEY, type ContainerLifecycle } from "./container-lifecycle.ts";
 
 /** An environment holder's row (`environmentEnsure`): one per (account, environment). */
 const ENV_HOLDER_KEY = "env-holder-v1";
@@ -76,15 +76,13 @@ interface EnvHolderRow {
 export function environmentHolderName(tenantId: string, envKey: string): string {
   return `env:${tenantId}:${envKey}`;
 }
-interface EnvironmentDriver {
-  resetOrphanAlarm(): void;
-  imageRef(): string | undefined;
-  putEgress(egress: SandboxEgress | null): Promise<void>;
-  proxy(...args: Parameters<ContainerLifecycle["proxy"]>): Promise<{
-    status: number; text: string; coldStarted: boolean; bootMs: number; execReadyMs: number;
-  }>;
-  destroyContainer(): Promise<void>;
+export function environmentUnsupported(): DomainError {
+  return legacyCamelfsError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
 }
+
+type EnvironmentDriver = Pick<ContainerLifecycle,
+  "resetOrphanAlarm" | "imageRef" | "prepareEnvironmentBuild" | "clearEnvironmentBuild" | "proxy" | "destroyContainer"
+>;
 
 export class ContainerEnvironments {
   private readonly ctx: DurableObjectState;
@@ -97,8 +95,6 @@ export class ContainerEnvironments {
     this.driver = driver;
   }
 
-  // ---- Environments: one holder per (account, environment) builds and keeps its snapshot ----
-
   private envBuilding = false;
   /** Callers of `environmentAwait` waiting in this instance for the pending build to end (woken by `buildEnvironment`). */
   private envWaiters = new Set<() => void>();
@@ -109,6 +105,19 @@ export class ContainerEnvironments {
       ? Effect.void
       : Effect.fail(new BadRequestError({ code: "invalid_environment", message: "Environment identity does not match this holder" }));
   }
+
+  private readRow() {
+    return Effect.promise(() => this.ctx.storage.get<EnvHolderRow>(ENV_HOLDER_KEY));
+  }
+
+  private writeRow(row: EnvHolderRow) {
+    return Effect.promise(() => this.ctx.storage.put(ENV_HOLDER_KEY, row));
+  }
+
+  private readonly armBuild = Effect.fn("CamelfsEnvironment.armBuild")(function*(this: ContainerEnvironments, now: number) {
+    yield* Effect.promise(() => this.ctx.storage.setAlarm(now + 10));
+    this.driver.resetOrphanAlarm();
+  });
 
   private envScope(): string {
     return `${this.driver.imageRef() ?? "unnamed-image"}|daemon-${DAEMON_PROTOCOL}`;
@@ -142,27 +151,24 @@ export class ContainerEnvironments {
   }): Effect.fn.Return<SandboxEnvStatus & { snapshotId?: string }, DomainError> {
     yield* this.assertHolder(input.tenantId, input.envKey);
     if (this.env.CAMELFS_CONTAINER_URL || !this.ctx.container) {
-      return yield* legacyCamelfsError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
+      return yield* environmentUnsupported();
     }
     yield* Effect.promise(() => this.ctx.storage.put(ROLE_KEY, "environment"));
     const scope = this.envScope();
-    let row = yield* Effect.promise(() => this.ctx.storage.get<EnvHolderRow>(ENV_HOLDER_KEY));
+    let row = yield* this.readRow();
     const now = yield* Clock.currentTimeMillis;
     const stale = row?.state === "pending" && !this.envBuilding && now - (row.buildStartedAt ?? row.updatedAt) > ENV_BUILD_STALE_MS;
     const retry = row?.state === "failed" && input.retry && now - row.updatedAt >= ENV_RETRY_MIN_MS;
-    if (stale && row?.scope === scope && row.systemBase) {
-      // A build whose system stage is done lost its alarm: resume at the tenant stage.
-      row = { ...row, buildStartedAt: now };
-      yield* Effect.promise(() => this.ctx.storage.put(ENV_HOLDER_KEY, row));
-      yield* Effect.promise(() => this.ctx.storage.setAlarm(now + 10));
-      this.driver.resetOrphanAlarm();
-      console.log(JSON.stringify({ event: "camelfs_env_build_resumed", envKey: input.envKey, scope }));
-    } else if (!row || row.scope !== scope || retry || stale) {
-      row = { tenantId: input.tenantId, envKey: input.envKey, spec: input.spec, network: input.network, scope, state: "pending", updatedAt: now };
-      yield* Effect.promise(() => this.ctx.storage.put(ENV_HOLDER_KEY, row));
-      yield* Effect.promise(() => this.ctx.storage.setAlarm(now + 10));
-      this.driver.resetOrphanAlarm();
-      console.log(JSON.stringify({ event: "camelfs_env_build_queued", envKey: input.envKey, scope }));
+    if (!row || row.scope !== scope || retry || stale) {
+      // A build whose system stage is already done resumes at the tenant stage.
+      const resume = stale && row?.scope === scope && row.systemBase ? row : undefined;
+      const { tenantId, envKey, spec, network } = input;
+      row = resume
+        ? { ...resume, buildStartedAt: now }
+        : { tenantId, envKey, spec, network, scope, state: "pending", updatedAt: now };
+      yield* this.writeRow(row);
+      yield* this.armBuild(now);
+      console.log(JSON.stringify({ event: resume ? "camelfs_env_build_resumed" : "camelfs_env_build_queued", envKey: input.envKey, scope }));
     }
     return ContainerEnvironments.envStatus(row);
   });
@@ -201,7 +207,7 @@ export class ContainerEnvironments {
 
   readonly environmentStatus = Effect.fn("CamelfsEnvironment.environmentStatus")(function*(this: ContainerEnvironments, tenantId: string, envKey: string) {
     yield* this.assertHolder(tenantId, envKey);
-    const row = yield* Effect.promise(() => this.ctx.storage.get<EnvHolderRow>(ENV_HOLDER_KEY));
+    const row = yield* this.readRow();
     return row && row.scope === this.envScope() ? ContainerEnvironments.envStatus(row) : null;
   });
 
@@ -211,41 +217,36 @@ export class ContainerEnvironments {
    */
   readonly environmentRestoreFailed = Effect.fn("CamelfsEnvironment.environmentRestoreFailed")(function*(this: ContainerEnvironments, tenantId: string, envKey: string, snapshotId: string, error: string) {
     yield* this.assertHolder(tenantId, envKey);
-    const row = yield* Effect.promise(() => this.ctx.storage.get<EnvHolderRow>(ENV_HOLDER_KEY));
+    const row = yield* this.readRow();
     if (!row || row.snapshot?.id !== snapshotId) return;
     console.warn(JSON.stringify({ event: "camelfs_env_restore_failed", envKey, error: error.slice(0, 300) }));
     const now = yield* Clock.currentTimeMillis;
     // The system stage's snapshot is as old as the environment's: built again too.
-    yield* Effect.promise(() => this.ctx.storage.put(ENV_HOLDER_KEY, { ...row, state: "pending", snapshot: undefined, systemBase: undefined, updatedAt: now } satisfies EnvHolderRow));
-    const alarmAt = (yield* Clock.currentTimeMillis) + 10;
-    yield* Effect.promise(() => this.ctx.storage.setAlarm(alarmAt));
-    this.driver.resetOrphanAlarm();
+    yield* this.writeRow({ ...row, state: "pending", snapshot: undefined, systemBase: undefined, updatedAt: now });
+    yield* this.armBuild(yield* Clock.currentTimeMillis);
   });
 
   /** The holder's alarm: build a pending environment, else destroy a container the build left running. */
   readonly environmentAlarm = Effect.fn("CamelfsEnvironment.environmentAlarm")(function*(this: ContainerEnvironments) {
-    const row = yield* Effect.promise(() => this.ctx.storage.get<EnvHolderRow>(ENV_HOLDER_KEY));
+    const row = yield* this.readRow();
     if (!row || this.envBuilding) return this.envBuilding;
     if (row.state !== "pending") return false;
     this.envBuilding = true;
     const clock = yield* Clock.Clock;
     const t0 = clock.currentTimeMillisUnsafe();
     const next = yield* Effect.gen({ self: this }, function*() {
-      const next = yield* containerIo(() => this.buildEnvironment(row, t0 + ENV_BUILD_DEADLINE_MS, clock));
+      const next = yield* this.buildEnvironment(row, t0 + ENV_BUILD_DEADLINE_MS);
       // The tenant stage runs in this same alarm when there is time for it (an alarm runs at most 15 minutes);
       // otherwise in the next one.
       const left = ENV_ALARM_BUDGET_MS - (clock.currentTimeMillisUnsafe() - t0);
       if (next && left >= ENV_TENANT_STAGE_MIN_MS) {
-        const current = yield* Effect.promise(() => this.ctx.storage.get<EnvHolderRow>(ENV_HOLDER_KEY));
-        if (current?.state === "pending" && current.systemBase) yield* containerIo(() => this.buildEnvironment(current, t0 + ENV_ALARM_BUDGET_MS, clock));
+        const current = yield* this.readRow();
+        if (current?.state === "pending" && current.systemBase) yield* this.buildEnvironment(current, t0 + ENV_ALARM_BUDGET_MS);
         return false;
       }
       return next;
     }).pipe(Effect.ensuring(Effect.sync(() => { this.envBuilding = false; })));
-    if (next) {
-      yield* Effect.promise(() => this.ctx.storage.setAlarm(clock.currentTimeMillisUnsafe() + 10));
-      this.driver.resetOrphanAlarm();
-    }
+    if (next) yield* this.armBuild(clock.currentTimeMillisUnsafe());
     return true;
   });
 
@@ -257,48 +258,51 @@ export class ContainerEnvironments {
    * environment of only system packages is one container under the mirror's egress. A failure at any stage fails the
    * environment; only a finished build is snapshotted for VMs.
    */
-  private async buildEnvironment(row: EnvHolderRow, deadlineAt: number, clock: Clock.Clock): Promise<boolean> {
+  private readonly buildEnvironment = Effect.fn("CamelfsEnvironment.build")(function*(
+    this: ContainerEnvironments, row: EnvHolderRow, deadlineAt: number,
+  ) {
+    const clock = yield* Clock.Clock;
     const t0 = clock.currentTimeMillisUnsafe();
-    await this.ctx.storage.put(ENV_HOLDER_KEY, { ...row, buildStartedAt: t0 } satisfies EnvHolderRow);
+    yield* this.writeRow({ ...row, buildStartedAt: t0 });
     // This stage's timeline, recorded with the row when the stage ends (ready, failed, or on to the tenant stage).
     const phase: SandboxEnvBuildPhase = { stage: "single", queueMs: Math.max(0, t0 - (row.buildStartedAt ?? row.updatedAt)) };
-    const finish = async (update: Partial<EnvHolderRow>) => {
-      const current = await this.ctx.storage.get<EnvHolderRow>(ENV_HOLDER_KEY);
+    const finish = (update: Partial<EnvHolderRow>) => Effect.gen({ self: this }, function*() {
+      const current = yield* this.readRow();
       // A newer build (another image) replaced this one meanwhile: keep its row.
       if (!current || current.scope !== row.scope || current.envKey !== row.envKey) return false;
       const ended = update.state !== undefined || update.systemBase !== undefined;
-      await this.ctx.storage.put(ENV_HOLDER_KEY, {
+      yield* this.writeRow({
         ...current,
         ...update,
         ...(ended ? { buildPhases: [...(row.buildPhases ?? []), { ...phase, totalMs: clock.currentTimeMillisUnsafe() - t0 }] } : {}),
         updatedAt: clock.currentTimeMillisUnsafe(),
         buildMs: (current.buildMs && update.state !== undefined && current.systemBase ? current.buildMs : 0) + clock.currentTimeMillisUnsafe() - t0,
-      } satisfies EnvHolderRow);
+      });
       // Ready, failed, or on to the tenant stage: a waiting command looks again now.
-      if (update.state !== undefined || update.systemBase !== undefined) this.wakeEnvWaiters();
+      if (ended) this.wakeEnvWaiters();
       return true;
-    };
-    const fail = (code: string, message: string, logTail?: string) =>
-      finish({ state: "failed", snapshot: undefined, systemBase: undefined, error: { code, message: message.slice(0, 2000), ...(logTail ? { logTail: logTail.slice(-8192) } : {}) } });
+    });
+    const fail = (code: string, message: string, logTail?: string) => finish({
+      state: "failed", snapshot: undefined, systemBase: undefined,
+      error: { code, message: message.slice(0, 2000), ...(logTail ? { logTail: logTail.slice(-8192) } : {}) },
+    }).pipe(Effect.as(false));
     const system = systemPackages(row.spec);
     const tenantSteps = installsPackages(row.spec) || (row.spec.setup?.length ?? 0) > 0;
     // "system": the apt stage of a two-stage build; "tenant": its second stage; "single": everything in one container.
     const stage: "system" | "tenant" | "single" = system.length && tenantSteps ? (row.systemBase ? "tenant" : "system") : "single";
     phase.stage = stage;
     const mirrorOnly = system.length > 0 && stage !== "tenant";
-    const pinned = system.length ? await this.ctx.storage.get<SystemPins>(ENV_SYSTEM_PINS_KEY) : undefined;
+    const pinned = system.length ? yield* Effect.promise(() => this.ctx.storage.get<SystemPins>(ENV_SYSTEM_PINS_KEY)) : undefined;
     const pins = pinned && pinned.packages.join(" ") === system.join(" ") ? pinned : undefined;
-    try {
-      // The apt stage reaches only the Debian mirror; every other stage runs under the agent's own network policy
-      // (with the package-manager hosts when it installs packages).
-      // A rebuild that pins versions may need the snapshot archive for those the CDN no longer has.
+    return yield* Effect.gen({ self: this }, function*() {
+      // Only the apt stage reaches the mirrors; tenant steps use the agent's network policy.
       const mirror = pins ? [...DEBIAN_MIRROR_HOSTS, DEBIAN_SNAPSHOT_HOST] : [...DEBIAN_MIRROR_HOSTS];
-      await this.driver.putEgress(mirrorOnly ? { allowedHosts: mirror } : row.network ? sandboxEgress(row.network) : null);
-      if (stage === "tenant") await this.ctx.storage.put(ENV_BUILD_BASE_KEY, { id: row.systemBase!.id });
-      else await this.ctx.storage.delete(ENV_BUILD_BASE_KEY);
-      const install = await this.driver.proxy("/env/install", "POST", JSON.stringify({
+      const egress = mirrorOnly ? { allowedHosts: mirror } : row.network ? sandboxEgress(row.network) : null;
+      yield* Effect.promise(() => this.driver.prepareEnvironmentBuild(egress, stage === "tenant" ? row.systemBase : undefined));
+      const { system: _system, ...packages } = row.spec.packages ?? {};
+      const install = yield* this.driver.proxy("/env/install", "POST", JSON.stringify({
         envKey: row.envKey,
-        packages: stage === "system" ? {} : (({ system: _s, ...rest }) => rest)(row.spec.packages ?? {}),
+        packages: stage === "system" ? {} : packages,
         setup: stage === "system" ? [] : row.spec.setup ?? [],
         files: stage === "system" ? [] : row.spec.files ?? [],
         env: row.spec.env ?? {},
@@ -312,68 +316,64 @@ export class ContainerEnvironments {
       phase.containerStartMs = install.coldStarted ? install.bootMs : 0;
       const installStartedAt = clock.currentTimeMillisUnsafe();
       if (install.status !== 202) {
-        await fail("environment_build_failed", `The sandbox refused the environment build (HTTP ${install.status}): ${install.text.slice(0, 500)}`);
-        return false;
+        return yield* fail("environment_build_failed", `The sandbox refused the environment build (HTTP ${install.status}): ${install.text.slice(0, 500)}`);
       }
-      const { status, timedOut } = await runContainer(this.pollStatus(deadlineAt).pipe(Effect.provideService(Clock.Clock, clock)));
+      const { status, timedOut } = yield* this.pollStatus(deadlineAt);
       if (timedOut) {
-        await fail("environment_build_timeout", `The environment build did not finish within ${Math.round((deadlineAt - t0) / 60_000)} minutes (at: ${status.step ?? "start"})`, status.logTail);
-        return false;
+        return yield* fail("environment_build_timeout", `The environment build did not finish within ${Math.round((deadlineAt - t0) / 60_000)} minutes (at: ${status.step ?? "start"})`, status.logTail);
       }
       // The daemon's own install time, and how much later this loop saw it end.
       const installWallMs = clock.currentTimeMillisUnsafe() - installStartedAt;
       phase.installMs = status.durationMs ?? installWallMs;
       phase.statusWaitMs = Math.max(0, installWallMs - phase.installMs);
       if (status.state !== "ready") {
-        await fail(status.code || "environment_build_failed", status.error ?? `The environment build ended ${status.state}`, status.logTail);
-        return false;
+        return yield* fail(status.code || "environment_build_failed", status.error ?? `The environment build ended ${status.state}`, status.logTail);
       }
       if (stage === "system" && status.stage !== "system") {
-        await fail("environment_build_failed", "The sandbox did not stop after the system packages (daemon too old?)", status.logTail);
-        return false;
+        return yield* fail("environment_build_failed", "The sandbox did not stop after the system packages (daemon too old?)", status.logTail);
       }
       // The first build's exact versions are recorded with the environment; rebuilds pin them.
       const installed = status.systemInstalled ?? [];
       if (stage !== "tenant" && system.length) {
         if (!pins && installed.length) {
-          await this.ctx.storage.put(ENV_SYSTEM_PINS_KEY, { packages: system, pins: installed, at: debianTimestamp(t0) } satisfies SystemPins);
+          const versions: SystemPins = { packages: system, pins: installed, at: debianTimestamp(t0) };
+          yield* Effect.promise(() => this.ctx.storage.put(ENV_SYSTEM_PINS_KEY, versions));
         }
-        await finish({ systemPackages: installed });
+        yield* finish({ systemPackages: installed });
       }
       const snapshotter = this.ctx.container as unknown as { snapshotContainer?: (o?: { name?: string }) => Promise<{ id: string; size: number }> };
       if (!snapshotter?.snapshotContainer) {
-        await fail("environment_snapshot_unavailable", "This runtime cannot snapshot containers (snapshotContainer)");
-        return false;
+        return yield* fail("environment_snapshot_unavailable", "This runtime cannot snapshot containers (snapshotContainer)");
       }
       const snapshotStartedAt = clock.currentTimeMillisUnsafe();
-      if (stage === "system") {
-        const base = await snapshotter.snapshotContainer({ name: `${row.envKey}-system` });
-        phase.snapshotMs = clock.currentTimeMillisUnsafe() - snapshotStartedAt;
-        // Still pending: the next alarm runs the tenant stage from this snapshot.
-        // Set when the system stage is done: the tenant stage runs next (environmentAlarm).
-        return await finish({ systemBase: { id: base.id, size: base.size }, buildStartedAt: clock.currentTimeMillisUnsafe() });
-      }
-      const snap = await snapshotter.snapshotContainer({ name: row.envKey });
+      const name = stage === "system" ? `${row.envKey}-system` : row.envKey;
+      const { id, size } = yield* Effect.promise(() => snapshotter.snapshotContainer!({ name }));
       phase.snapshotMs = clock.currentTimeMillisUnsafe() - snapshotStartedAt;
-      await finish({ state: "ready", snapshot: { id: snap.id, size: snap.size }, error: undefined });
-      console.log(JSON.stringify({ event: "camelfs_env_build_ready", envKey: row.envKey, buildMs: clock.currentTimeMillisUnsafe() - t0, snapshotBytes: snap.size, stage, phase }));
-    } catch (err) {
-      await fail("environment_build_error", err instanceof Error ? err.message : String(err));
-    } finally {
-      await this.driver.destroyContainer().catch((err) => console.error("camelfs env build: destroy failed", err));
-      await this.ctx.storage.delete(NETWORK_KEY);
-      await this.ctx.storage.delete(BLOCKED_KEY);
-      await this.ctx.storage.delete(ENV_BUILD_BASE_KEY);
-    }
-    return false;
-  }
+      // Still pending: the next stage boots from this snapshot.
+      if (stage === "system") {
+        return yield* finish({ systemBase: { id, size }, buildStartedAt: clock.currentTimeMillisUnsafe() });
+      }
+      yield* finish({ state: "ready", snapshot: { id, size }, error: undefined });
+      console.log(JSON.stringify({ event: "camelfs_env_build_ready", envKey: row.envKey, buildMs: clock.currentTimeMillisUnsafe() - t0, snapshotBytes: size, stage, phase }));
+      return false;
+    }).pipe(
+      Effect.catchCause((cause) => {
+        const err = Cause.squash(cause);
+        return fail("environment_build_error", err instanceof Error ? err.message : String(err));
+      }),
+      Effect.ensuring(this.driver.destroyContainer().pipe(
+        Effect.catchCause((cause) => Effect.sync(() => console.error("camelfs env build: destroy failed", Cause.squash(cause)))),
+        Effect.andThen(Effect.promise(() => this.driver.clearEnvironmentBuild())),
+      )),
+    );
+  });
 
   private readonly pollStatus = Effect.fn("CamelfsEnvironment.pollStatus")(function*(this: ContainerEnvironments, deadlineAt: number) {
     let status: typeof InstallStatus.Type = { state: "running" };
     while (status.state === "running") {
       if ((yield* Clock.currentTimeMillis) > deadlineAt) return { status, timedOut: true };
       yield* Effect.sleep(ENV_STATUS_POLL_MS);
-      const res = yield* containerIo(() => this.driver.proxy("/env/status", "GET", undefined, 30_000));
+      const res = yield* this.driver.proxy("/env/status", "GET", undefined, 30_000);
       if (res.status !== 200) throw new Error(`/env/status answered ${res.status}`);
       status = yield* decodeInstallStatus(res.text).pipe(Effect.orDie);
     }
