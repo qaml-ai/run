@@ -152,11 +152,49 @@ jobs:
             node --experimental-strip-types --disable-warning=ExperimentalWarning \
             --test --test-shard=${{ matrix.shard }}/4 --test-concurrency=1 --test-timeout=180000 --test-force-exit v2/tests/*.test.ts
 
+  terraform-provider:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    timeout-minutes: 25
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with: { go-version-file: terraform-provider-camelrun/go.mod, cache-dependency-path: terraform-provider-camelrun/go.sum }
+      - name: Lint and unit test the Terraform provider
+        working-directory: terraform-provider-camelrun
+        run: |
+          test -z "$(gofmt -l .)"
+          go vet ./...
+          go test ./...
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: actions/cache@v5
+        id: v2-deps
+        with:
+          path: v2/node_modules
+          key: v2-node-modules-${{ runner.os }}-${{ runner.arch }}-24-${{ hashFiles('v2/package-lock.json', 'v2/package.json') }}
+      - if: steps.v2-deps.outputs.cache-hit != 'true'
+        name: Install v2 dependencies
+        working-directory: v2
+        run: npm ci --no-audit --no-fund
+      - uses: hashicorp/setup-terraform@v3
+        with: { terraform_wrapper: false }
+      - name: Docs are generated from the current schema
+        working-directory: terraform-provider-camelrun
+        run: |
+          go generate ./...
+          git diff --exit-code -- docs examples
+      - name: Acceptance tests against a local Worker in workerd
+        working-directory: terraform-provider-camelrun
+        env: { TF_ACC: '1' }
+        run: go test ./internal/provider -run TestAcc -count=1 -timeout 20m
+
   ci:
     name: CI success
     timeout-minutes: 5
     if: always()
-    needs: [changes, checks, v2-build, v2-tests]
+    needs: [changes, checks, v2-build, v2-tests, terraform-provider]
     runs-on: ubuntu-latest
     steps:
       - name: Require all checks green

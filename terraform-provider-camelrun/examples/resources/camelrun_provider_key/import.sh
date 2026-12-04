@@ -1,0 +1,2 @@
+terraform import camelrun_provider_key.anthropic anthropic
+terraform import camelrun_provider_key.team_a_openrouter team-a/openrouter
