@@ -4,6 +4,10 @@ Manage camelRun as code: agents, definitions, skills, repos, webhooks, channels,
 over camelRun's native `/v2` API (`v2/docs/API_V2.md`). Built on HashiCorp's `terraform-plugin-framework`; needs
 Terraform 1.11 or later (write-only attributes).
 
+**Using it:** the user guide, [`docs/guides/terraform.md`](../docs/guides/terraform.md), says when to use this provider
+and when to use Anthropic's (`anthropics/anthropic`, for Claude Managed Agents configurations), and has the
+local-build steps (`dev_overrides`) to use until the provider is on the Terraform Registry.
+
 ```hcl
 terraform {
   required_providers {

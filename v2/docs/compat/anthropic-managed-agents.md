@@ -117,8 +117,8 @@ So a support trace goes: SDK `request_id` → log line → `run_id` → `GET /v2
 ## Terraform
 
 Anthropic's Terraform provider (`anthropics/anthropic` 0.1.0) runs against the facade with
-`base_url = "<origin>/anthropic"`. The user guide (`docs/guides/migrate-from-claude-managed-agents.md`, Terraform) has
-the provider block and lists what works. The pieces the provider needs:
+`base_url = "<origin>/anthropic"`. The user guide (`docs/guides/terraform.md`, Option 1) has the provider block, what
+works, import, destroy and troubleshooting. The pieces the provider needs:
 
 - **Identity.** Before every plan and apply, the provider calls `GET /v1/models?limit=1` and reads the
   `anthropic-organization-id` and `anthropic-workspace-id` response headers. It falls back to

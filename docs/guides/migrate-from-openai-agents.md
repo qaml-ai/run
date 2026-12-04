@@ -112,6 +112,8 @@ OTLP trace per finished turn.
   - stdio MCP servers;
   - `review: "auto_review"`.
 - **Absent:** reasoning items are not produced. Trace spans use OpenTelemetry's GenAI attributes, not OpenAI's.
+- **No Terraform provider for this API.** To manage camelRun as code, use camelRun's own provider
+  (`qaml-ai/camelrun`) against the native API; see [Terraform](terraform.md).
 
 Every error has OpenAI's shape (`{ error: { message, type, code, param } }`), so the SDK's error classes work as
 before. The full list is in `v2/docs/compat/openai-agents.md`.

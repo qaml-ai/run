@@ -16,6 +16,8 @@ and model with `GET /v2/me` and `GET /v2/billing`.
 
 This v2 snapshot includes the quickstart, concepts, and API contract. The source
 files are `docs/quickstart.md`, `docs/concepts.md`, and `v2/docs/API_V2.md`.
+Managing camelRun with Terraform (which provider to use, examples, import):
+https://github.com/qaml-ai/run/blob/main/docs/guides/terraform.md.
 
 ---
 
@@ -333,6 +335,11 @@ touching the original.
 # camelRun v2 API & WebSocket Protocol (`worker` <-> `sdk`)
 
 Clean-slate v2 HTTP + WebSocket protocol served by the Cloudflare Worker (`Hono`) at `/v2/*`.
+
+**Infrastructure as code.** camelRun's Terraform provider (`qaml-ai/camelrun`, in `terraform-provider-camelrun/`)
+manages agents, definitions, skills, repos, webhooks, channels, schedules, API keys and provider keys over this API.
+Anthropic's provider (`anthropics/anthropic`) works against the Claude Managed Agents facade (`/anthropic`). Which to use,
+and how: [docs/guides/terraform.md](https://github.com/qaml-ai/run/blob/main/docs/guides/terraform.md).
 
 ---
 
