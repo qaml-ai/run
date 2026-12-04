@@ -39,7 +39,7 @@ func TestPackageCachesLiveOutsideTheWorkspace(t *testing.T) {
 }
 
 func TestTenantEnvironmentDefaultsYield(t *testing.T) {
-	defaults := packageCacheEnv("/s/cache")
+	defaults := packageManagerEnv("/s/cache")
 	m := &envManifest{Env: map[string]string{"XDG_CACHE_HOME": "/env/cache"}}
 	got := "\n" + strings.Join(tenantEnvironmentWithDefaults("/w", defaults, m, map[string]string{"npm_config_cache": "/vm/npm"}), "\n") + "\n"
 	for _, want := range []string{"XDG_CACHE_HOME=/env/cache", "npm_config_cache=/vm/npm", "HOME=/w"} {
@@ -52,5 +52,19 @@ func TestTenantEnvironmentDefaultsYield(t *testing.T) {
 		if !strings.Contains(bare, "\n"+want+"\n") {
 			t.Fatalf("missing %s in %s", want, bare)
 		}
+	}
+}
+
+// pip and npm defaults that cost time and tell an agent nothing (packageManagerEnv); an agent's own setting wins.
+func TestPackageManagerDefaults(t *testing.T) {
+	env := packageManagerEnv("/s/cache")
+	for k, want := range map[string]string{"PIP_COMPILE": "false", "PIP_DISABLE_PIP_VERSION_CHECK": "1", "npm_config_update_notifier": "false", "npm_config_fund": "false"} {
+		if env[k] != want {
+			t.Errorf("%s = %q, want %q", k, env[k], want)
+		}
+	}
+	got := "\n" + strings.Join(tenantEnvironmentWithDefaults("/w", env, nil, map[string]string{"PIP_COMPILE": "true"}), "\n") + "\n"
+	if !strings.Contains(got, "\nPIP_COMPILE=true\n") {
+		t.Errorf("the VM's own PIP_COMPILE did not win: %s", got)
 	}
 }

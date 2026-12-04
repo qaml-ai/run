@@ -184,15 +184,31 @@ func prepareScratchCache(baseDir string) (string, error) {
 	return dir, nil
 }
 
-// packageCacheEnv points package managers' download caches at dir. With HOME at the workspace they were written
-// into it (pip's ~/.cache/pip, npm's ~/.npm) and every command that touched them committed them: on production
-// 2026-12-04 `npm install express lodash typescript` ran 20.2 s and its exec 28.3 s, the 8 s between them committing
-// a 35 MB ~/.npm (pip's 29 MB ~/.cache/pip likewise), counted against the workspace's 512 MB upper layer and its
-// storage. XDG_CACHE_HOME covers pip, uv, Go's build cache and most other tools; npm reads only its own setting.
-func packageCacheEnv(dir string) map[string]string {
+// packageManagerEnv points package managers' download caches at dir, and sets their defaults (below). With HOME at
+// the workspace the caches were written into it (pip's ~/.cache/pip, npm's ~/.npm) and every command that touched
+// them committed them: on production 2026-12-04 `npm install express lodash typescript` ran 20.2 s and its exec
+// 28.3 s, the 8 s between them committing a 35 MB ~/.npm (pip's 29 MB ~/.cache/pip likewise), counted against the
+// workspace's 512 MB upper layer and its storage. XDG_CACHE_HOME covers pip, uv, Go's build cache and most other
+// tools; npm reads only its own setting.
+//
+// The rest are package managers' defaults that cost time and tell an agent nothing:
+//   - PIP_COMPILE=false (--no-compile; pip reads PIP_NO_COMPILE=1 as the opposite): pip byte-compiles every module it
+//     installs. On a production VM (standard-2, one vCPU) `pip install requests numpy pandas` from local wheels took
+//     15.0 s with it and 3.0 s without, and the first `import requests, numpy, pandas` 0.75 s with and 2.5 s without
+//     (Python compiles what it imports, once): 15.7 s against 5.5 s. uv does not compile by default either.
+//     `pip install --compile` still does.
+//   - PIP_DISABLE_PIP_VERSION_CHECK, npm_config_update_notifier: a request to PyPI or the npm registry after a
+//     command, to say a newer pip or npm exists.
+//   - npm_config_fund: a "packages are looking for funding" message after every install.
+func packageManagerEnv(dir string) map[string]string {
 	return map[string]string{
 		"XDG_CACHE_HOME":   dir,
 		"npm_config_cache": filepath.Join(dir, "npm"),
+
+		"PIP_COMPILE":                   "false",
+		"PIP_DISABLE_PIP_VERSION_CHECK": "1",
+		"npm_config_update_notifier":    "false",
+		"npm_config_fund":               "false",
 	}
 }
 

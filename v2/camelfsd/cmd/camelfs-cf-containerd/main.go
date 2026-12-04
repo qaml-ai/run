@@ -105,7 +105,7 @@ type persistentShell struct {
 	stderr          *bufio.Reader
 	baseDir         string
 	home            string            // HOME; the workspace unless that is read-only
-	envDefaults     map[string]string // under the environment's manifest and initEnv (packageCacheEnv)
+	envDefaults     map[string]string // under the environment's manifest and initEnv (packageManagerEnv)
 	initEnv         map[string]string
 }
 
@@ -638,14 +638,14 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	// Package managers' download caches live beside the workspace too, never in it (packageCacheEnv).
+	// Package managers' download caches live beside the workspace too, never in it (packageManagerEnv).
 	cacheDir, err := prepareScratchCache(baseDir)
 	if err != nil {
 		_ = os.RemoveAll(baseDir)
 		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
 		return
 	}
-	shell.envDefaults = packageCacheEnv(cacheDir)
+	shell.envDefaults = packageManagerEnv(cacheDir)
 
 	fetcher := &httpBlobFetcher{client: d.httpCli}
 	mnt, err := cfcontainer.MountBestOwnedAccess(context.Background(), req.Tree, fetcher, stateDir, mountDir, tenantFileOwner(), access)
