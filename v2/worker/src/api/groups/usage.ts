@@ -2,12 +2,10 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type { HttpServerRequest } from "effect/http";
 import { HttpApiBuilder, HttpApiEndpoint, HttpApiGroup } from "effect/http-api";
-import { WorkerEnv } from "../../effect/config.ts";
-import { getTenantStub } from "../../tenant-rpc.ts";
 import { ApiError } from "../../types.ts";
 import type { CamelRunApi } from "../contract.ts";
-import { CamelRunAuthMiddleware, CurrentAuth, TenantScope } from "../middleware.ts";
-import { apiErrors, json, legacy, optionalQuery, query } from "../support.ts";
+import { CamelRunAuthMiddleware, TenantScope, tenantRpc } from "../middleware.ts";
+import { apiErrors, decodeOrBadRequest, json, optionalQuery, positiveIntegerParam, requestQuery } from "../support.ts";
 
 const totals = {
   cost: Schema.Number, responses: Schema.Number, input: Schema.Number, output: Schema.Number, vmMs: Schema.Number, agentMs: Schema.Number,
@@ -32,28 +30,24 @@ export const UsageGroup = HttpApiGroup.make("usage").add(
   }).annotate(TenantScope, { scope: "billing:read", disallowOAuth: true }),
 ).middleware(CamelRunAuthMiddleware);
 
+const usageLimit = positiveIntegerParam.check(Schema.isLessThanOrEqualTo(1000));
+
 export function usageHandlers(api: typeof CamelRunApi) {
   return HttpApiBuilder.group(api, "usage", (handlers) => handlers
     .handleRaw("usage", Effect.fn("Usage.get")(function*({ request }: { request: HttpServerRequest.HttpServerRequest }) {
-      const env = yield* WorkerEnv;
-      const { tenantId } = yield* CurrentAuth;
-      return yield* legacy(async () => {
-        const rawDays = Number(query(request, "days") ?? 30);
+      return yield* tenantRpc(async (tenant) => {
+        const query = requestQuery(request);
+        const rawDays = Number(query.get("days") ?? 30);
         const days = Number.isFinite(rawDays) ? Math.min(365, Math.max(1, Math.floor(rawDays))) : 30;
-        const by = query(request, "by");
-        const agent = query(request, "agent");
-        const tenant = getTenantStub(env, tenantId);
-        if (by !== undefined) {
+        const by = query.get("by");
+        const agent = query.get("agent");
+        if (by !== null) {
           if (by !== "agent") throw new ApiError(400, "invalid_request", "by must be agent");
-          if (agent !== undefined) throw new ApiError(400, "invalid_request", "Supply only one of by and agent");
-          const rawLimit = query(request, "limit");
-          const limit = Number(rawLimit ?? 100);
-          if (rawLimit !== undefined && (!/^\d+$/.test(rawLimit) || limit < 1 || limit > 1000)) {
-            throw new ApiError(400, "invalid_request", "limit must be an integer from 1 to 1000");
-          }
+          if (agent !== null) throw new ApiError(400, "invalid_request", "Supply only one of by and agent");
+          const limit = decodeOrBadRequest(usageLimit, query.get("limit") ?? "100", "limit must be an integer from 1 to 1000");
           return json(await tenant.getUsageByAgent(days, limit));
         }
-        const rows = agent === undefined ? await tenant.getUsageDays(days) : await tenant.getAgentUsageDays(agent, days);
+        const rows = agent === null ? await tenant.getUsageDays(days) : await tenant.getAgentUsageDays(agent, days);
         return json({ days: rows });
       });
     })));

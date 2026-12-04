@@ -1,16 +1,16 @@
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { HttpApiBuilder, HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api";
 import { CamelFsClient, type CamelFsWriteRequest } from "../../camelfs.ts";
-import { WorkerEnv } from "../../effect/config.ts";
 import {
   computeRepoDiff, DIFF_DEFAULT_CONTEXT_LINES, DIFF_DEFAULT_MAX_BYTES, validateRefName,
 } from "../../lib/repo-diff.ts";
 import { getTenantStub } from "../../tenant-do.ts";
 import { ApiError, extractApiError, type AuthContext, type Env } from "../../types.ts";
 import type { CamelRunApi } from "../contract.ts";
-import { CamelRunAuthMiddleware, CurrentAuth, TenantScope } from "../middleware.ts";
-import { apiErrors, json, legacy, optionalQuery, query, readJson } from "../support.ts";
+import { CamelRunAuthMiddleware, tenantRequest, TenantScope } from "../middleware.ts";
+import { apiErrors, decodeOrBadRequest, json, legacy, optionalQuery, query, readJson } from "../support.ts";
 
 const { Struct, optionalKey } = Schema;
 const params = { repoId: Schema.String };
@@ -127,10 +127,28 @@ export const ReposGroup = HttpApiGroup.make("repos").add(
 ).middleware(CamelRunAuthMiddleware);
 
 const repoRoute = Effect.fn("Repos.route")(function*<A>(run: (env: Env, auth: AuthContext) => Promise<A>) {
-  const env = yield* WorkerEnv;
-  const auth = yield* CurrentAuth;
+  const { env, auth } = yield* tenantRequest;
   return yield* legacy(() => run(env, auth));
 });
+
+type Tenant = ReturnType<typeof getTenantStub>;
+type Repo = Awaited<ReturnType<Tenant["getRepo"]>>;
+
+function withRepo<A>(repoId: string, run: (input: {
+  tenant: Tenant;
+  repo: Repo;
+  cfs: CamelFsClient;
+  tenantId: string;
+}) => Promise<A>) {
+  return repoRoute(async (env, { tenantId }) => {
+    const tenant = getTenantStub(env, tenantId);
+    const repo = await tenant.getRepo(repoId);
+    return run({
+      tenant, repo, tenantId,
+      get cfs() { return new CamelFsClient(env, tenantId); },
+    });
+  });
+}
 
 const READ_ALL_MAX_FILES = 1_000;
 const READ_ALL_MAX_BYTES = 16 * 1024 * 1024;
@@ -144,7 +162,11 @@ function rethrowConflictAs409(error: unknown): never {
   throw error;
 }
 
-const nonEmptyString = (value: unknown) => typeof value === "string" ? value.trim() || undefined : undefined;
+const decodeNonEmpty = Schema.decodeUnknownOption(Schema.Trim.check(Schema.isNonEmpty()));
+const nonEmptyString = (value: unknown) => Option.getOrUndefined(decodeNonEmpty(value));
+const positiveNumber = Schema.Number.check(Schema.isFinite(), Schema.isGreaterThan(0));
+const nonNegativeNumber = Schema.Number.check(Schema.isFinite(), Schema.isGreaterThanOrEqualTo(0));
+const diffContextLines = Schema.Number.check(Schema.isFinite(), Schema.isBetween({ minimum: 0, maximum: 20 }));
 
 export const reposHandlers = (api: typeof CamelRunApi) => HttpApiBuilder.group(api, "repos", (handlers) => handlers
   .handleRaw("createRepo", ({ request }) => repoRoute(async (env, auth) => {
@@ -154,18 +176,14 @@ export const reposHandlers = (api: typeof CamelRunApi) => HttpApiBuilder.group(a
   .handle("listRepos", () => repoRoute(async (env, auth) => {
     return json({ repos: await getTenantStub(env, auth.tenantId).listRepos() });
   }))
-  .handle("getRepo", ({ params: { repoId } }) => repoRoute(async (env, auth) => {
-    const repo = await getTenantStub(env, auth.tenantId).getRepo(repoId);
-    const cfs = new CamelFsClient(env, auth.tenantId);
+  .handle("getRepo", ({ params: { repoId } }) => withRepo(repoId, async ({ repo, cfs }) => {
     const { refs } = await cfs.listRefs(repo.lineage).catch(() => ({ refs: [] }));
     return json({ ...repo, refs });
   }))
   .handle("deleteRepo", ({ params: { repoId } }) => repoRoute(async (env, auth) => {
     return json(await getTenantStub(env, auth.tenantId).deleteRepo(repoId));
   }))
-  .handle("readFile", ({ params: { repoId }, request }) => repoRoute(async (env, auth) => {
-    const repo = await getTenantStub(env, auth.tenantId).getRepo(repoId);
-    const cfs = new CamelFsClient(env, auth.tenantId);
+  .handle("readFile", ({ params: { repoId }, request }) => withRepo(repoId, async ({ repo, cfs }) => {
     const path = query(request, "path") ?? "";
     if (!path) throw new ApiError(400, "invalid_request", "`path` query parameter is required");
     const at = query(request, "at") || repo.defaultRef;
@@ -175,9 +193,7 @@ export const reposHandlers = (api: typeof CamelRunApi) => HttpApiBuilder.group(a
       at, path, offset: offset ? Number(offset) : undefined, limit: limit ? Number(limit) : undefined,
     }));
   }))
-  .handle("readAll", ({ params: { repoId }, request }) => repoRoute(async (env, auth) => {
-    const repo = await getTenantStub(env, auth.tenantId).getRepo(repoId);
-    const cfs = new CamelFsClient(env, auth.tenantId);
+  .handle("readAll", ({ params: { repoId }, request }) => withRepo(repoId, async ({ repo, cfs }) => {
     const at = query(request, "at") || repo.defaultRef;
     const path = query(request, "path") || "";
     const listed = await cfs.ls(repo.lineage, { at, path, recursive: true });
@@ -202,23 +218,18 @@ export const reposHandlers = (api: typeof CamelRunApi) => HttpApiBuilder.group(a
     await Promise.all(workers);
     return json({ commit: listed.commit, files });
   }))
-  .handleRaw("writeFiles", ({ params: { repoId }, request }) => repoRoute(async (env, auth) => {
-    const tenant = getTenantStub(env, auth.tenantId);
-    const repo = await tenant.getRepo(repoId);
-    const cfs = new CamelFsClient(env, auth.tenantId);
+  .handleRaw("writeFiles", ({ params: { repoId }, request }) => withRepo(repoId, async ({ tenant, repo, tenantId, cfs }) => {
     const body = await readJson(request) as Omit<CamelFsWriteRequest, "ref" | "durability"> & { ref?: string };
     const out = await cfs.write(repo.lineage, {
       ref: body.ref || repo.defaultRef,
       expectedCommit: body.expectedCommit, holder: body.holder,
-      author: body.author || `tenant:${auth.tenantId}`, message: body.message || "api write",
+      author: body.author || `tenant:${tenantId}`, message: body.message || "api write",
       puts: body.puts, deletes: body.deletes, moves: body.moves,
     });
     await tenant.updateRepoCommit(repo.repoId, out.commit);
     return json(out);
   }))
-  .handle("listFiles", ({ params: { repoId }, request }) => repoRoute(async (env, auth) => {
-    const repo = await getTenantStub(env, auth.tenantId).getRepo(repoId);
-    const cfs = new CamelFsClient(env, auth.tenantId);
+  .handle("listFiles", ({ params: { repoId }, request }) => withRepo(repoId, async ({ repo, cfs }) => {
     return json(await cfs.ls(repo.lineage, {
       at: query(request, "at") || repo.defaultRef,
       path: query(request, "path") || "",
@@ -226,33 +237,27 @@ export const reposHandlers = (api: typeof CamelRunApi) => HttpApiBuilder.group(a
       glob: query(request, "glob") || undefined,
     }));
   }))
-  .handleRaw("grepFiles", ({ params: { repoId }, request }) => repoRoute(async (env, auth) => {
-    const repo = await getTenantStub(env, auth.tenantId).getRepo(repoId);
-    const cfs = new CamelFsClient(env, auth.tenantId);
+  .handleRaw("grepFiles", ({ params: { repoId }, request }) => withRepo(repoId, async ({ repo, cfs }) => {
     const body = await readJson(request) as typeof grepBody.Type;
     return json(await cfs.grep(repo.lineage, {
       at: body.at || repo.defaultRef, pattern: body.pattern, pathPrefix: body.pathPrefix, maxMatches: body.maxMatches,
     }));
   }))
-  .handle("getHistory", ({ params: { repoId }, request }) => repoRoute(async (env, auth) => {
-    const repo = await getTenantStub(env, auth.tenantId).getRepo(repoId);
-    const cfs = new CamelFsClient(env, auth.tenantId);
+  .handle("getHistory", ({ params: { repoId }, request }) => withRepo(repoId, async ({ repo, cfs }) => {
     const limit = query(request, "limit");
     return json(await cfs.history(repo.lineage, { ref: query(request, "ref") || repo.defaultRef, limit: limit ? Number(limit) : 20 }));
   }))
-  .handleRaw("forkRepo", ({ params: { repoId }, request }) => repoRoute(async (env, auth) => {
-    const tenant = getTenantStub(env, auth.tenantId);
-    const repo = await tenant.getRepo(repoId);
+  .handleRaw("forkRepo", ({ params: { repoId }, request }) => withRepo(repoId, async (target) => {
+    const { tenant, repo } = target;
     const body = await readJson(request).catch(() => ({})) as typeof forkBody.Type;
-    const cfs = new CamelFsClient(env, auth.tenantId);
+    const { cfs } = target;
     const forked = await cfs.forkLineage(repo.lineage, { sourceRef: body.sourceRef || repo.defaultRef, atCommit: body.atCommit });
     return json(await tenant.createRepo({
       name: body.name || `${repo.name}-fork`, existingLineage: forked.lineage, defaultRef: forked.ref, commit: forked.commit,
     }), 201);
   }))
-  .handleRaw("updateRef", ({ params: { repoId }, request }) => repoRoute(async (env, auth) => {
-    const tenant = getTenantStub(env, auth.tenantId);
-    const repo = await tenant.getRepo(repoId);
+  .handleRaw("updateRef", ({ params: { repoId }, request }) => withRepo(repoId, async (target) => {
+    const { tenant, repo } = target;
     const body = await readJson(request).catch(() => ({})) as Partial<Record<keyof typeof refBody.Type, unknown>>;
     const ref = validateRefName(body.ref);
     const isDelete = Boolean(body.delete);
@@ -260,7 +265,7 @@ export const reposHandlers = (api: typeof CamelRunApi) => HttpApiBuilder.group(a
     if (!isDelete && !commit) throw new ApiError(400, "invalid_request", "`commit` is required unless `delete` is true");
     const expectedCommit = nonEmptyString(body.expectedCommit);
     const holder = nonEmptyString(body.holder);
-    const cfs = new CamelFsClient(env, auth.tenantId);
+    const { cfs } = target;
     try {
       const out = await cfs.updateRef(repo.lineage, {
         ref, ...(commit ? { commit } : {}), ...(expectedCommit ? { expectedCommit } : {}),
@@ -272,19 +277,17 @@ export const reposHandlers = (api: typeof CamelRunApi) => HttpApiBuilder.group(a
       rethrowConflictAs409(error);
     }
   }))
-  .handleRaw("leaseRef", ({ params: { repoId }, request }) => repoRoute(async (env, auth) => {
-    const repo = await getTenantStub(env, auth.tenantId).getRepo(repoId);
+  .handleRaw("leaseRef", ({ params: { repoId }, request }) => withRepo(repoId, async (target) => {
+    const { repo } = target;
     const body = await readJson(request).catch(() => ({})) as Partial<Record<keyof typeof leaseBody.Type, unknown>>;
     const ref = body.ref !== undefined ? validateRefName(body.ref) : repo.defaultRef;
     const holder = nonEmptyString(body.holder);
     if (!holder) throw new ApiError(400, "invalid_request", "`holder` is required");
     let ttlMs: number | undefined;
     if (body.ttlMs !== undefined) {
-      const parsedTtl = Number(body.ttlMs);
-      if (!Number.isFinite(parsedTtl) || parsedTtl <= 0) throw new ApiError(400, "invalid_request", "`ttlMs` must be a positive number");
-      ttlMs = Math.floor(parsedTtl);
+      ttlMs = Math.floor(decodeOrBadRequest(positiveNumber, Number(body.ttlMs), "`ttlMs` must be a positive number"));
     }
-    const cfs = new CamelFsClient(env, auth.tenantId);
+    const { cfs } = target;
     try {
       const out = await cfs.leaseRef(repo.lineage, {
         ref, holder, ...(ttlMs !== undefined ? { ttlMs } : {}), ...(body.release ? { release: true } : {}),
@@ -294,38 +297,35 @@ export const reposHandlers = (api: typeof CamelRunApi) => HttpApiBuilder.group(a
       rethrowConflictAs409(error);
     }
   }))
-  .handle("diffRepo", ({ params: { repoId }, request }) => repoRoute(async (env, auth) => {
-    const repo = await getTenantStub(env, auth.tenantId).getRepo(repoId);
+  .handle("diffRepo", ({ params: { repoId }, request }) => withRepo(repoId, async (target) => {
+    const { repo } = target;
     const from = query(request, "from")?.trim() ?? "";
     if (!from) throw new ApiError(400, "invalid_request", "`from` query parameter is required");
     const to = query(request, "to")?.trim() || repo.defaultRef;
     const path = query(request, "path") || undefined;
     const statRaw = (query(request, "statOnly") ?? "").trim().toLowerCase();
-    const maxBytesRaw = query(request, "maxBytes");
-    const maxBytes = maxBytesRaw ? Number(maxBytesRaw) : DIFF_DEFAULT_MAX_BYTES;
-    if (!Number.isFinite(maxBytes) || maxBytes < 0) {
-      throw new ApiError(400, "invalid_request", "`maxBytes` must be a non-negative integer");
-    }
-    const contextLinesRaw = query(request, "contextLines");
-    const contextLines = contextLinesRaw ? Number(contextLinesRaw) : DIFF_DEFAULT_CONTEXT_LINES;
-    if (!Number.isFinite(contextLines) || contextLines < 0 || contextLines > 20) {
-      throw new ApiError(400, "invalid_request", "`contextLines` must be between 0 and 20");
-    }
-    const cfs = new CamelFsClient(env, auth.tenantId);
+    const maxBytes = decodeOrBadRequest(
+      nonNegativeNumber, Number(query(request, "maxBytes") || DIFF_DEFAULT_MAX_BYTES),
+      "`maxBytes` must be a non-negative integer",
+    );
+    const contextLines = decodeOrBadRequest(
+      diffContextLines, Number(query(request, "contextLines") || DIFF_DEFAULT_CONTEXT_LINES),
+      "`contextLines` must be between 0 and 20",
+    );
+    const { cfs } = target;
     return json(await computeRepoDiff(cfs, repo.lineage, {
       from, to, defaultRef: repo.defaultRef, path, statOnly: statRaw === "1" || statRaw === "true", maxBytes, contextLines,
     }));
   }))
-  .handleRaw("restoreRepo", ({ params: { repoId }, request }) => repoRoute(async (env, auth) => {
-    const tenant = getTenantStub(env, auth.tenantId);
-    const repo = await tenant.getRepo(repoId);
+  .handleRaw("restoreRepo", ({ params: { repoId }, request }) => withRepo(repoId, async (target) => {
+    const { tenant, repo, tenantId } = target;
     const body = await readJson(request) as typeof restoreBody.Type;
     const targetCommit = nonEmptyString(body.targetCommit);
     if (!targetCommit) throw new ApiError(400, "invalid_request", "`targetCommit` is required");
     const targetRef = body.ref?.trim() || repo.defaultRef;
     const expectedCommit = nonEmptyString(body.expectedCommit);
     const holder = nonEmptyString(body.holder);
-    const cfs = new CamelFsClient(env, auth.tenantId);
+    const { cfs } = target;
     if (expectedCommit) {
       const refsRes = await cfs.listRefs(repo.lineage, targetRef);
       const current = refsRes.refs.find((r) => r.name === targetRef);
@@ -335,7 +335,7 @@ export const reposHandlers = (api: typeof CamelRunApi) => HttpApiBuilder.group(a
     }
     const out = await cfs.restore(repo.lineage, {
       ref: targetRef, targetCommit, ...(expectedCommit ? { expectedCommit } : {}), ...(holder ? { holder } : {}),
-      author: `tenant:${auth.tenantId}`, message: body.message || "restore",
+      author: `tenant:${tenantId}`, message: body.message || "restore",
     }).catch((error: unknown) => {
       const apiError = extractApiError(error);
       if (apiError && (apiError.status === 409 || apiError.code === "cas_conflict")) {

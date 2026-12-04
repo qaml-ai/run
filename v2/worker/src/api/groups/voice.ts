@@ -1,12 +1,13 @@
 import { createHmac } from "node:crypto";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { HttpServerRequest, HttpServerResponse } from "effect/http";
 import { HttpApiBuilder, HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api";
-import { Auth, assertAgentAccess, assertScope, assertTenantScope, verifyAdminHeader } from "../../auth.ts";
+import { Auth, assertAgentAccess, assertScope, assertTenantScope } from "../../auth.ts";
 import { WorkerEnv } from "../../effect/config.ts";
-import { BadRequestError, ForbiddenError, NotFoundError, PayloadTooLargeError, UnauthorizedError, type DomainError } from "../../effect/errors.ts";
+import { BadRequestError, ForbiddenError, NotFoundError, PayloadTooLargeError, type DomainError } from "../../effect/errors.ts";
 import { getTenantStub } from "../../tenant-do.ts";
 import type { AuthContext, Env } from "../../types.ts";
 import { equalVoiceSecret, getVoiceCallStub } from "../../voice-call-do.ts";
@@ -25,7 +26,8 @@ import {
   VoiceTranscriptInput,
 } from "../../voice/schema.ts";
 import type { CamelRunApi } from "../contract.ts";
-import { apiErrors, json as jsonResponse, legacy, optionalQuery, webRequest } from "../support.ts";
+import { assertAdminRequest } from "../routes.ts";
+import { apiErrors, decodeOrBadRequest, json as jsonResponse, legacy, optionalQuery, requestQuery, webRequest } from "../support.ts";
 
 const NO_STORE = { "Cache-Control": "no-store" };
 const json = (data: unknown, status = 200, headers = NO_STORE) => jsonResponse(data, status, headers);
@@ -38,10 +40,12 @@ const readBody = Effect.fn("VoiceApi.readBody")(function*(request: Request, maxB
   return body;
 });
 
-const parseJson = (text: string) => Effect.try({
-  try: () => JSON.parse(text) as unknown,
-  catch: () => new BadRequestError({ code: "invalid_json", message: "Invalid JSON" }),
-});
+const jsonBody = Schema.fromJsonString(Schema.Unknown);
+const parseJson = (text: string) => legacy(() => decodeOrBadRequest(jsonBody, text, "Invalid JSON", "invalid_json"));
+const callState = Schema.NullOr(Schema.Literals(["live", "ended"]));
+const isString = Schema.is(Schema.String);
+const decodeTrimmed = Schema.decodeUnknownOption(Schema.Trim.check(Schema.isNonEmpty()));
+const optionalTrimmed = (value: unknown) => Option.getOrUndefined(decodeTrimmed(value));
 
 const readJsonBody = Effect.fn("VoiceApi.readJsonBody")(function*(request: Request, maxBytes = 64 * 1024, allowEmpty = true) {
   const text = new TextDecoder().decode(yield* readBody(request, maxBytes)).trim();
@@ -97,11 +101,8 @@ const createCall = Effect.fn("VoiceApi.createCall")(function*(env: Env, request:
 const listCalls = Effect.fn("VoiceApi.listCalls")(function*(env: Env, request: Request) {
   const auth = yield* Auth.use((service) => service.authenticate(env, request));
   yield* legacy(() => assertTenantScope(auth, ["voice:read", "agent:read"]));
-  const query = new URL(request.url).searchParams;
-  const state = query.get("state");
-  if (state !== null && state !== "live" && state !== "ended") {
-    return yield* new BadRequestError({ code: "invalid_request", message: "state must be live or ended" });
-  }
+  const query = requestQuery(request);
+  const state = yield* legacy(() => decodeOrBadRequest(callState, query.get("state"), "state must be live or ended"));
   const limit = Math.trunc(Math.min(100, Math.max(1, Number(query.get("limit")) || 50)));
   const ids = yield* legacy(() => getTenantStub(env, auth.tenantId).listVoiceCallIds({ state, limit }));
   const calls = yield* legacy(() => Promise.all(ids.map((id) => getVoiceCallStub(env, id).getCall(auth.tenantId))));
@@ -150,7 +151,7 @@ const elevenPostCall = Effect.fn("VoiceApi.elevenPostCall")(function*(env: Env, 
   const event = (yield* parseJson(raw.toString("utf8"))) as ElevenLabsPostCall;
   const provider = elevenlabsCalls(env, new URL(request.url).origin);
   const data = event?.data;
-  const agent = typeof data?.agent_id === "string" ? yield* legacy(() => provider.agentFor(data.agent_id)) : undefined;
+  const agent = isString(data?.agent_id) ? yield* legacy(() => provider.agentFor(data.agent_id)) : undefined;
   if (!agent) return yield* new NotFoundError({ code: "unknown_elevenlabs_agent", message: "Unknown ElevenLabs agent" });
   const secret = yield* legacy(() => provider.webhookSecret(agent.keyHash));
   const fields = (request.headers.get("ElevenLabs-Signature") ?? "").split(",").map((field) => field.trim());
@@ -170,7 +171,7 @@ const elevenPostCall = Effect.fn("VoiceApi.elevenPostCall")(function*(env: Env, 
   }
   if (
     (event.type === "post_call_transcription" || event.type === "call_initiation_failure") &&
-    typeof data.conversation_id === "string"
+    isString(data.conversation_id)
   ) {
     const conv = yield* legacy(() => getTenantStub(env, VOICE_ELEVENLABS_INDEX_DO_NAME).findElevenLabsConversation(
       data.conversation_id,
@@ -186,13 +187,14 @@ const elevenTool = Effect.fn("VoiceApi.elevenTool")(function*(env: Env, request:
   const secret = request.headers.get("X-Voice-Tool-Secret");
   const input = (yield* readJsonBody(request)) as { conversation_id?: unknown; request?: unknown } | null;
   const conversationId = input?.conversation_id;
-  if (secret && typeof conversationId === "string") {
+  const toolRequest = input?.request;
+  if (secret && isString(conversationId)) {
     const conv = yield* legacy(() =>
       getTenantStub(env, VOICE_ELEVENLABS_INDEX_DO_NAME).findElevenLabsConversation(conversationId, true));
     if (conv) {
       const result = yield* legacy(() => getVoiceCallStub(env, conv.callId).elevenTool(
         tool,
-        typeof input?.request === "string" ? input.request : "",
+        isString(toolRequest) ? toolRequest : "",
         secret,
       ));
       if (result) return json(result);
@@ -201,13 +203,9 @@ const elevenTool = Effect.fn("VoiceApi.elevenTool")(function*(env: Env, request:
   return json({}, 404);
 });
 
-const adminAuth = (env: Env, request: Request) => verifyAdminHeader(env, request)
-  ? Effect.void
-  : Effect.fail(new UnauthorizedError({ code: "unauthorized", message: "Invalid or missing X-Admin-Key" }));
-
 const diagnostics = Effect.fn("VoiceApi.diagnostics")(function*(env: Env, request: Request) {
-  yield* adminAuth(env, request);
-  const query = new URL(request.url).searchParams;
+  yield* legacy(() => assertAdminRequest(env, request));
+  const query = requestQuery(request);
   const conversationsParam = query.get("conversations") ?? query.get("pageSize");
   const conversationsPageSize = conversationsParam ? Number(conversationsParam) : undefined;
   const cursor = query.get("cursor") || undefined;
@@ -216,14 +214,14 @@ const diagnostics = Effect.fn("VoiceApi.diagnostics")(function*(env: Env, reques
 });
 
 const reset = Effect.fn("VoiceApi.reset")(function*(env: Env, request: Request) {
-  yield* adminAuth(env, request);
+  yield* legacy(() => assertAdminRequest(env, request));
   const body = (yield* readJsonBody(request, 16 * 1024)) as {
     agentId?: unknown;
     model?: unknown;
     includeWebhooks?: unknown;
   };
-  const agentId = typeof body?.agentId === "string" && body.agentId.trim() ? body.agentId.trim() : undefined;
-  const model = typeof body?.model === "string" && body.model.trim() ? body.model.trim() : undefined;
+  const agentId = optionalTrimmed(body?.agentId);
+  const model = optionalTrimmed(body?.model);
   const includeWebhooks = body?.includeWebhooks === true;
   const provider = elevenlabsCalls(env, new URL(request.url).origin);
   const result = yield* legacy(() => provider.resetCache({ agentId, model, includeWebhooks }));

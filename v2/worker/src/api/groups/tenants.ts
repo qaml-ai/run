@@ -1,16 +1,12 @@
 import * as Layer from "effect/Layer";
-import { verifyAdminHeader } from "../../auth.ts";
 import { mintTenantApiKey, randomId } from "../../crypto.ts";
 import { recordOpsTenantRegistration } from "../../ops-api.ts";
 import { getTenantStub } from "../../tenant-do.ts";
 import { ApiError } from "../../types.ts";
-import { route, type RouteInput } from "../routes.ts";
+import { adminRoute, type RouteInput } from "../routes.ts";
 import { readJson, webJson } from "../support.ts";
 
 async function createTenant({ env, request }: RouteInput) {
-  if (!verifyAdminHeader(env, request)) {
-    throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
-  }
   const body = (await readJson(request).catch(() => ({}))) as {
     name?: string;
     initialCreditsUsd?: number;
@@ -61,6 +57,6 @@ async function createTenant({ env, request }: RouteInput) {
 }
 
 export const tenantRoutes = Layer.mergeAll(
-  route("POST", "/v2/tenants", createTenant),
-  route("POST", "/v2/admin/tenants", createTenant),
+  adminRoute("POST", "/v2/tenants", createTenant),
+  adminRoute("POST", "/v2/admin/tenants", createTenant),
 );

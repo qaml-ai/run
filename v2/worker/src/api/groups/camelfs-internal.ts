@@ -1,66 +1,16 @@
 import * as Layer from "effect/Layer";
-import { verifyAdminHeader } from "../../auth.ts";
 import { getCamelfsLineageStub } from "../../camelfs/lineage-do.ts";
 import { objectKey } from "../../camelfs/objects.ts";
 import { ApiError } from "../../types.ts";
-import { route, type RouteInput } from "../routes.ts";
-import { readJson, webJson } from "../support.ts";
+import { adminRoute, type RouteInput } from "../routes.ts";
+import { readJson, requestQuery, webJson } from "../support.ts";
 
-// ---- Internal Native Cloudflare camelFS Admin Endpoints ----
-async function outboxStatus({ request, env, params }: RouteInput<"/v2/internal/camelfs/lineages/:lineage/outbox">) {
-  const query = new URL(request.url).searchParams;
-  if (!verifyAdminHeader(env, request)) {
-    throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
-  }
-  const lineage = params.lineage;
-  const flush = query.get("flush") === "1" || query.get("flush") === "true";
-  const verifyR2Hash = query.get("verifyR2Hash") ?? "";
-  const status = await getCamelfsLineageStub(env, lineage).outboxStatus({ flush });
-  let r2Exists: boolean | null = null;
-  if (verifyR2Hash && /^[a-f0-9]{64}$/.test(verifyR2Hash) && env.CAMELFS_BUCKET) {
-    const head = await env.CAMELFS_BUCKET.head(objectKey(verifyR2Hash));
-    r2Exists = head !== null;
-  }
-  return webJson({ ...status, r2Exists });
-}
-
-async function listVms({ request, env, params }: RouteInput<"/v2/internal/camelfs/lineages/:lineage/vms">) {
-  const query = new URL(request.url).searchParams;
-  if (!verifyAdminHeader(env, request)) {
-    throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
-  }
-  const lineage = params.lineage;
-  const limit = Number(query.get("limit") ?? "") || undefined;
-  const vms = await getCamelfsLineageStub(env, lineage).listVms({ limit });
-  return webJson({ vms });
-}
-
-async function storageStatus({ request, env, params }: RouteInput<"/v2/internal/camelfs/lineages/:lineage/storage">) {
-  const query = new URL(request.url).searchParams;
-  if (!verifyAdminHeader(env, request)) {
-    throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
-  }
-  const lineage = params.lineage;
-  const stub = getCamelfsLineageStub(env, lineage);
-  const prune = query.get("prune") === "1" || query.get("prune") === "true";
-  const maintenance = prune ? await stub.runStorageMaintenance({ force: true }) : null;
-  const stats = await stub.storageStats();
-  return webJson({ ...stats, maintenance });
-}
+type LineageStub = ReturnType<typeof getCamelfsLineageStub>;
+type ImportLineage = Parameters<LineageStub["importLineage"]>[0];
+const internalPath = "/v2/internal/camelfs";
 
 async function importLineages({ request, env }: RouteInput<"/v2/internal/camelfs/import-lineages">) {
-  if (!verifyAdminHeader(env, request)) {
-    throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
-  }
-  const body = (await readJson(request)) as {
-    lineages: Array<{
-      lineage: string;
-      tenantId: string;
-      defaultRef: string;
-      createdAt: number;
-      refs: Array<{ name: string; commit: string; tree: string; updatedAt: number }>;
-    }>;
-  };
+  const body = await readJson<{ lineages: ImportLineage[] }>(request);
   if (!Array.isArray(body.lineages) || body.lineages.length === 0) {
     throw new ApiError(400, "invalid_request", "`lineages` non-empty array is required");
   }
@@ -80,10 +30,7 @@ async function importLineages({ request, env }: RouteInput<"/v2/internal/camelfs
 }
 
 async function putRawR2({ request, env }: RouteInput<"/v2/internal/camelfs/put-raw-r2">) {
-  const query = new URL(request.url).searchParams;
-  if (!verifyAdminHeader(env, request)) {
-    throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
-  }
+  const query = requestQuery(request);
   if (!env.CAMELFS_BUCKET) {
     throw new ApiError(503, "camelfs_not_configured", "CAMELFS_BUCKET not configured");
   }
@@ -97,29 +44,43 @@ async function putRawR2({ request, env }: RouteInput<"/v2/internal/camelfs/put-r
   return webJson({ ok: true, key, bytes: body.byteLength });
 }
 
-async function verifyLineage({ request, env, params }: RouteInput<"/v2/internal/camelfs/lineages/:lineage/verify">) {
-  const query = new URL(request.url).searchParams;
-  if (!verifyAdminHeader(env, request)) {
-    throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
-  }
-  const lineage = params.lineage;
-  const path = query.get("path") ?? "";
-  const at = query.get("at") || "refs/heads/main";
-  const stub = getCamelfsLineageStub(env, lineage);
-  const refs = await stub.listRefs();
-  const ls = await stub.ls({ at, path: "", recursive: true });
-  let file = null;
-  if (path) {
-    file = await stub.read({ at, path });
-  }
-  return webJson({ lineage, refs: refs.refs, entryCount: ls.entries.length, entries: ls.entries.slice(0, 20), file });
+type LineageInput = Pick<RouteInput, "env"> & { lineage: string; stub: LineageStub; query: URLSearchParams };
+
+function lineageRoute(suffix: "outbox" | "vms" | "storage" | "verify", handle: (input: LineageInput) => Promise<Response>) {
+  return adminRoute("GET", `${internalPath}/lineages/:lineage/${suffix}`, ({ request, env, params: { lineage } }) =>
+    handle({ env, lineage, stub: getCamelfsLineageStub(env, lineage), query: requestQuery(request) }));
+}
+
+function enabled(query: URLSearchParams, key: "flush" | "prune") {
+  const value = query.get(key);
+  return value === "1" || value === "true";
 }
 
 export const camelfsInternalRoutes = Layer.mergeAll(
-  route("GET", "/v2/internal/camelfs/lineages/:lineage/outbox", outboxStatus),
-  route("GET", "/v2/internal/camelfs/lineages/:lineage/vms", listVms),
-  route("GET", "/v2/internal/camelfs/lineages/:lineage/storage", storageStatus),
-  route("POST", "/v2/internal/camelfs/import-lineages", importLineages),
-  route("POST", "/v2/internal/camelfs/put-raw-r2", putRawR2),
-  route("GET", "/v2/internal/camelfs/lineages/:lineage/verify", verifyLineage),
+  lineageRoute("outbox", async ({ env, stub, query }) => {
+    const verifyR2Hash = query.get("verifyR2Hash") ?? "";
+    const status = await stub.outboxStatus({ flush: enabled(query, "flush") });
+    const r2Exists = /^[a-f0-9]{64}$/.test(verifyR2Hash) && env.CAMELFS_BUCKET
+      ? await env.CAMELFS_BUCKET.head(objectKey(verifyR2Hash)) !== null
+      : null;
+    return webJson({ ...status, r2Exists });
+  }),
+  lineageRoute("vms", async ({ stub, query }) => {
+    const limit = Number(query.get("limit") ?? "") || undefined;
+    return webJson({ vms: await stub.listVms({ limit }) });
+  }),
+  lineageRoute("storage", async ({ stub, query }) => {
+    const maintenance = enabled(query, "prune") ? await stub.runStorageMaintenance({ force: true }) : null;
+    return webJson({ ...await stub.storageStats(), maintenance });
+  }),
+  adminRoute("POST", `${internalPath}/import-lineages`, importLineages),
+  adminRoute("POST", `${internalPath}/put-raw-r2`, putRawR2),
+  lineageRoute("verify", async ({ lineage, stub, query }) => {
+    const path = query.get("path") ?? "";
+    const at = query.get("at") || "refs/heads/main";
+    const { refs } = await stub.listRefs();
+    const { entries } = await stub.ls({ at, path: "", recursive: true });
+    const file = path ? await stub.read({ at, path }) : null;
+    return webJson({ lineage, refs, entryCount: entries.length, entries: entries.slice(0, 20), file });
+  }),
 );

@@ -1,8 +1,9 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
+import { assertTenantScope, authenticateRequest, verifyAdminHeader } from "../auth.ts";
 import { WorkerEnv } from "../effect/config.ts";
-import { toApiErrorResponse, type Env } from "../types.ts";
+import { ApiError, toApiErrorResponse, type AuthContext, type Env } from "../types.ts";
 import { webRequest } from "./support.ts";
 
 export class WorkerExecutionContext extends Context.Service<WorkerExecutionContext, ExecutionContext>()(
@@ -55,4 +56,42 @@ export function route<const Path extends HttpRouter.PathInput>(
     }).pipe(Effect.catch((response) => Effect.succeed(response)));
     return nativeResponse(state, response);
   }), { uninterruptible: true });
+}
+
+export function assertAdminRequest(env: Env, request: Request) {
+  if (!verifyAdminHeader(env, request)) {
+    throw new ApiError(401, "unauthorized", "Invalid or missing X-Admin-Key");
+  }
+}
+
+export function adminRoute<const Path extends HttpRouter.PathInput>(
+  method: Parameters<typeof HttpRouter.add>[0],
+  path: Path,
+  handle: (input: RouteInput<Path>) => Response | Promise<Response>,
+) {
+  return route(method, path, (input) => {
+    assertAdminRequest(input.env, input.request);
+    return handle(input);
+  });
+}
+
+type TenantRouteOptions = NonNullable<Parameters<typeof authenticateRequest>[2]> &
+  NonNullable<Parameters<typeof assertTenantScope>[2]>;
+
+export async function tenantAuth(
+  env: Env, request: Request, scope?: string | readonly string[], options?: TenantRouteOptions,
+) {
+  const auth = await authenticateRequest(env, request, options);
+  assertTenantScope(auth, scope, options);
+  return auth;
+}
+
+export function tenantRoute<const Path extends HttpRouter.PathInput>(
+  method: Parameters<typeof HttpRouter.add>[0],
+  path: Path,
+  handle: (input: RouteInput<Path> & { auth: AuthContext }) => Response | Promise<Response>,
+  scope?: string | readonly string[],
+) {
+  return route(method, path, async (input) =>
+    handle({ ...input, auth: await tenantAuth(input.env, input.request, scope) }));
 }

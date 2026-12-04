@@ -6,10 +6,16 @@ import { HttpApiMiddleware, HttpApiSecurity } from "effect/http-api";
 import { Auth } from "../auth.ts";
 import { WorkerEnv } from "../effect/config.ts";
 import { ForbiddenError, UnauthorizedError } from "../effect/errors.ts";
+import { getTenantStub } from "../tenant-rpc.ts";
 import type { AuthContext } from "../types.ts";
-import { apiErrors, webRequest } from "./support.ts";
+import { apiErrors, legacy, webRequest } from "./support.ts";
 
 export class CurrentAuth extends Context.Service<CurrentAuth, AuthContext>()("camelrun/CurrentAuth") {}
+
+export const tenantRequest = Effect.all({ env: WorkerEnv, auth: CurrentAuth });
+
+export const tenantRpc = <A>(run: (tenant: ReturnType<typeof getTenantStub>) => Promise<A>) =>
+  Effect.flatMap(tenantRequest, ({ env, auth }) => legacy(() => run(getTenantStub(env, auth.tenantId))));
 
 export class TenantScope extends Context.Service<TenantScope, {
   scope: string | readonly string[];

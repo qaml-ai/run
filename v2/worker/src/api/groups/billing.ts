@@ -12,8 +12,8 @@ import { NotFoundError } from "../../effect/errors.ts";
 import { getTenantStub, isMissingRpcMethod } from "../../tenant-rpc.ts";
 import { ApiError } from "../../types.ts";
 import type { CamelRunApi } from "../contract.ts";
-import { AdminAuthMiddleware, AdminFailure, CamelRunAuthMiddleware, CurrentAuth, TenantScope } from "../middleware.ts";
-import { apiErrors, json, legacy, optionalQuery, query, readBoundedRequestText, readJson, webRequest } from "../support.ts";
+import { AdminAuthMiddleware, AdminFailure, CamelRunAuthMiddleware, tenantRequest, tenantRpc, TenantScope } from "../middleware.ts";
+import { apiErrors, decodeOrBadRequest, json, legacy, optionalQuery, readBoundedRequestText, readJson, requestQuery, webRequest } from "../support.ts";
 
 const capControl = Schema.Struct({ selfServe: Schema.Boolean, minUsd: Schema.Number, maxUsd: Schema.Number });
 const balanceUsd = Schema.Number;
@@ -117,8 +117,22 @@ export const BillingGroup = HttpApiGroup.make("billing").add(
     .middleware(AdminAuthMiddleware),
 );
 
+type BillingRequest = { request: HttpServerRequest.HttpServerRequest };
+
+const jsonBody = Schema.fromJsonString(Schema.Unknown);
+const creditAmount = Schema.Number.check(Schema.isFinite(), Schema.makeFilter((amount) => amount !== 0));
+
+function stripeHandler(name: "Billing.checkout" | "Billing.stripeWebhook", handle: (
+  env: typeof WorkerEnv.Service, request: Request,
+) => Promise<unknown>) {
+  return Effect.fn(name)(function*({ request }: BillingRequest) {
+    const env = yield* WorkerEnv;
+    return json(yield* legacy(() => handle(env, webRequest(request))));
+  });
+}
+
 function autoTopUpHandler(action: AutoTopUpAction) {
-  return Effect.fn("Billing.autoTopUp")(function*({ request }: { request: HttpServerRequest.HttpServerRequest }) {
+  return Effect.fn("Billing.autoTopUp")(function*({ request }: BillingRequest) {
     const env = yield* WorkerEnv;
     const raw = webRequest(request);
     const state = yield* legacy(() => changeAutoTopUp(env, raw, action));
@@ -132,29 +146,22 @@ function autoTopUpHandler(action: AutoTopUpAction) {
 
 export function billingHandlers(api: typeof CamelRunApi) {
   return HttpApiBuilder.group(api, "billing", (handlers) => handlers
-    .handleRaw("billing", Effect.fn("Billing.get")(function*({ request }: { request: HttpServerRequest.HttpServerRequest }) {
-      const env = yield* WorkerEnv;
-      const { tenantId } = yield* CurrentAuth;
-      const page = yield* legacy(() => readBillingView(env, tenantId, {
-        limit: parseBillingLimit(query(request, "limit")), cursor: query(request, "cursor"),
+    .handleRaw("billing", Effect.fn("Billing.get")(function*({ request }: BillingRequest) {
+      const { env, auth } = yield* tenantRequest;
+      const query = requestQuery(request);
+      const page = yield* legacy(() => readBillingView(env, auth.tenantId, {
+        limit: parseBillingLimit(query.get("limit") ?? undefined), cursor: query.get("cursor") ?? undefined,
       }));
-      return yield* legacy(() => getTenantStub(env, tenantId).getBillingControls()).pipe(
+      return yield* tenantRpc((tenant) => tenant.getBillingControls()).pipe(
         Effect.map(({ monthlyCapControl }) => json({ ...page, monthlyCapControl })),
         Effect.catch(() => Effect.as(Effect.logWarning("Billing controls unavailable"), json(page))),
       );
     }))
-    .handleRaw("update", Effect.fn("Billing.update")(function*({ request }: { request: HttpServerRequest.HttpServerRequest }) {
-      const env = yield* WorkerEnv;
-      const auth = yield* CurrentAuth;
+    .handleRaw("update", Effect.fn("Billing.update")(function*({ request }: BillingRequest) {
+      const { env, auth } = yield* tenantRequest;
       return yield* legacy(async () => {
         const raw = await readBoundedRequestText(webRequest(request), 16 * 1024);
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(raw);
-        } catch {
-          throw new ApiError(400, "invalid_request", "Expected a JSON object.");
-        }
-        const body = billingPatch(parsed);
+        const body = billingPatch(decodeOrBadRequest(jsonBody, raw, "Expected a JSON object."));
         const result = await getTenantStub(env, auth.tenantId).applyBillingPatch(body, auth.keyId ?? "").catch(error => {
           if (isMissingRpcMethod(error, "applyBillingPatch")) throw billingError("billing_settings_unavailable");
           throw error;
@@ -167,15 +174,9 @@ export function billingHandlers(api: typeof CamelRunApi) {
     .handleRaw("setupAutoTopUpCard", autoTopUpHandler("card"))
     .handleRaw("completeAutoTopUpCard", autoTopUpHandler("complete"))
     .handleRaw("removeAutoTopUpCard", autoTopUpHandler("remove"))
-    .handleRaw("checkout", Effect.fn("Billing.checkout")(function*({ request }: { request: HttpServerRequest.HttpServerRequest }) {
-      const env = yield* WorkerEnv;
-      return json(yield* legacy(() => createStripeCheckout(env, webRequest(request))));
-    }))
-    .handleRaw("stripeWebhook", Effect.fn("Billing.stripeWebhook")(function*({ request }: { request: HttpServerRequest.HttpServerRequest }) {
-      const env = yield* WorkerEnv;
-      return json(yield* legacy(() => handleStripeWebhook(env, webRequest(request))));
-    }))
-    .handleRaw("credits", Effect.fn("Billing.credits")(function*({ request }: { request: HttpServerRequest.HttpServerRequest }) {
+    .handleRaw("checkout", stripeHandler("Billing.checkout", createStripeCheckout))
+    .handleRaw("stripeWebhook", stripeHandler("Billing.stripeWebhook", handleStripeWebhook))
+    .handleRaw("credits", Effect.fn("Billing.credits")(function*({ request }: BillingRequest) {
       const env = yield* WorkerEnv;
       return yield* legacy(async () => {
         const raw = webRequest(request);
@@ -186,10 +187,7 @@ export function billingHandlers(api: typeof CamelRunApi) {
           if (!caller) throw new ApiError(400, "invalid_request", "`tenantId` is required with X-Admin-Key");
           targetTenantId = caller.tenantId;
         }
-        const amountUsd = Number(body.amountUsd);
-        if (!Number.isFinite(amountUsd) || amountUsd === 0) {
-          throw new ApiError(400, "invalid_request", "`amountUsd` must be a non-zero number");
-        }
+        const amountUsd = decodeOrBadRequest(creditAmount, Number(body.amountUsd), "`amountUsd` must be a non-zero number");
         const refId = body.refId?.trim();
         if (!refId) throw new ApiError(400, "invalid_request", "`refId` is required");
         if (refId.startsWith("stripe:")) {

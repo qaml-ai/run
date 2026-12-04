@@ -1,15 +1,18 @@
 import * as Effect from "effect/Effect";
 import * as JsonSchema from "effect/JsonSchema";
 import * as Schema from "effect/Schema";
+import { prepareAgentRun } from "./api/agent-target.ts";
+import { agentDreamingConfig, agentQueueConfig, resolveTenantDefaultModel, upsertHostedMcpAgent } from "./api/agent-upsert.ts";
+import { readBoundedRequestTextWithSize, webJson } from "./api/support.ts";
 import { DEFAULT_BILLING_LIMIT, MAX_BILLING_LIMIT, readBillingView } from "./billing-activity.ts";
 import { requestsDefaultModel } from "./starter-credit.ts";
-import { correctDefaultModelSnapshot } from "./tenant-rpc.ts";
 import { redactAgentConfigFields, redactDefinition, restoreDefinitionForWrite } from "./lib/redact.ts";
 import { getAgentStub, type AgentDO } from "./agent-do.ts";
-import { assertTenantScope, hasScope, parseRequestCredentials } from "./auth.ts";
+import { assertTenantScope, hasScope, parseRequestCredentials, type ParsedRequestCredentials } from "./auth.ts";
 import { CamelFsClient } from "./camelfs.ts";
-import { mintAgentToken, randomId, sealSecret, sha256Hex, vaultSecret } from "./crypto.ts";
-import { languageInput, resolveUpsertLanguage } from "./lib/language.ts";
+import { randomId, sha256Hex } from "./crypto.ts";
+import { isDomainError, toApiError } from "./effect/errors.ts";
+import { languageInput } from "./lib/language.ts";
 import { listV2Models } from "./models.ts";
 import {
   OAUTH_ACCESS_PREFIX,
@@ -22,8 +25,8 @@ import {
 import { DEFAULT_MODEL_ID } from "./pi/models.ts";
 import { getSkillStore, normalizeSkillSelectors } from "./skills.ts";
 import { startAgentDeletion } from "./agent-deletion.ts";
-import { assertAgentPolicyStored, assertAgentPolicySupported, resolveAgentPolicy } from "./lib/agent-policy.ts";
-import { getTenantStub, type RepoRecord } from "./tenant-do.ts";
+import { getTenantStub } from "./tenant-do.ts";
+import { parsePaginationCursor } from "./tenant/pagination.ts";
 import {
   ApiError,
   extractApiError,
@@ -36,6 +39,7 @@ import {
   type PendingInputView,
   type RpcStub,
   type RunRecord,
+  type StartRunHints,
   type StartRunInput,
   type StoredMessage,
 } from "./types.ts";
@@ -142,17 +146,43 @@ const compactOnIdleConfigSchema = Schema.NullOr(Schema.Struct({
 const customTools = Schema.mutable(Schema.Array(customToolSchema));
 const mcpServers = Schema.mutable(Schema.Array(mcpServerSchema));
 
-function parseMcpCursor(cursor?: string): number {
-  if (cursor === undefined || cursor === null || cursor === "") return 0;
-  const trimmed = String(cursor).trim();
-  if (!/^\d+$/.test(trimmed)) {
-    throw new ApiError(400, "invalid_cursor", `Invalid pagination cursor '${cursor}'`);
+function requiredText(value: string | undefined, message: string): string {
+  const trimmed = value?.trim();
+  if (!trimmed) throw new ApiError(400, "invalid_request", message);
+  return trimmed;
+}
+
+function pageWindow(limit?: number, cursor?: string) {
+  let offset: number;
+  try {
+    offset = parsePaginationCursor(cursor);
+  } catch (error) {
+    throw isDomainError(error) ? toApiError(error) : error;
   }
-  const parsed = Number.parseInt(trimmed, 10);
-  if (!Number.isSafeInteger(parsed) || parsed < 0) {
-    throw new ApiError(400, "invalid_cursor", `Invalid pagination cursor '${cursor}'`);
-  }
-  return parsed;
+  return {
+    limit: Math.min(200, Math.max(1, Math.floor(limit ?? 50))),
+    offset,
+    cursor: offset > 0 ? String(offset) : undefined,
+  };
+}
+
+// Deferred TenantDOs can ignore the options argument and return a bare array.
+function legacyPage<T>(rows: T[], offset: number, limit: number) {
+  const items = rows.slice(offset, offset + limit);
+  const nextOffset = offset + items.length;
+  return {
+    items,
+    ...(nextOffset < rows.length ? { nextCursor: String(nextOffset) } : {}),
+    total: rows.length,
+  };
+}
+
+function currentPage<T>(rows: T[], page: { nextCursor?: string; total?: number }, limit: number) {
+  return {
+    items: Array.isArray(rows) ? rows.slice(0, limit) : [],
+    ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
+    ...(typeof page.total === "number" ? { total: page.total } : {}),
+  };
 }
 
 /** Hosted MCP docs; `{{BASE_URL}}` is the deployment's public origin (`withBaseUrl`). */
@@ -283,14 +313,11 @@ export function mcpPreflight(): Response {
 }
 
 export function mcpMethodNotAllowed(): Response {
-  return Response.json(
-    {
-      jsonrpc: "2.0",
-      error: { code: -32000, message: "This server is stateless: POST each message" },
-      id: null,
-    },
-    { status: 405, headers: { ...AGENT_MCP_CORS, Allow: "POST" } },
-  );
+  return webJson({
+    jsonrpc: "2.0",
+    error: { code: -32000, message: "This server is stateless: POST each message" },
+    id: null,
+  }, 405, { ...AGENT_MCP_CORS, Allow: "POST" });
 }
 
 function extractBearerToken(request: Request): string | null {
@@ -314,7 +341,7 @@ export function mcpUnauthorized(
       ? "/mcp"
       : "/v2/mcp";
   const metadata = `${resourceOrigin}/.well-known/oauth-protected-resource${resourcePath}`;
-  return Response.json(
+  return webJson(
     {
       error: invalid ? "invalid_token" : "unauthorized",
       error_description: invalid
@@ -323,15 +350,11 @@ export function mcpUnauthorized(
           ? "Send Authorization: Bearer <aro_..., cr_live_..., or agt_tok_...>"
           : "Send Authorization: Bearer <aro_... OAuth token or cr_live_... API key>",
     },
+    401,
     {
-      status: 401,
-      headers: {
-        ...AGENT_MCP_CORS,
-        "WWW-Authenticate":
-          `Bearer resource_metadata="${metadata}"` +
-          (invalid ? ', error="invalid_token"' : "") +
-          ', scope="agents"',
-      },
+      ...AGENT_MCP_CORS,
+      "WWW-Authenticate": `Bearer resource_metadata="${metadata}"` +
+        (invalid ? ', error="invalid_token"' : "") + ', scope="agents"',
     },
   );
 }
@@ -344,59 +367,10 @@ export function mcpProtectedResourceMetadata(
   if (request.method === "OPTIONS") return mcpPreflight();
   const resourceOrigin = oauthResourceOriginFor(request, env);
   const issuer = oauthIssuerFor(request, env);
-  return Response.json(
-    oauthProtectedResourceDocument(`${resourceOrigin}${resourcePath}`, issuer, ["agents"]),
-    {
-      status: 200,
-      headers: {
-        ...AGENT_MCP_CORS,
-        "Cache-Control": "public, max-age=300",
-      },
-    },
-  );
-}
-
-function tooLargeResponse(): Response {
-  return Response.json(
-    {
-      jsonrpc: "2.0",
-      error: { code: -32600, message: `A message is at most ${MAX_BODY} bytes` },
-      id: null,
-    },
-    { status: 413, headers: AGENT_MCP_CORS },
-  );
-}
-
-async function readBoundedBody(request: Request): Promise<{ ok: true; body: string; bytes: number } | { ok: false; response: Response }> {
-  if (Number(request.headers.get("Content-Length") ?? 0) > MAX_BODY) {
-    return { ok: false, response: tooLargeResponse() };
-  }
-  const chunks: Uint8Array[] = [];
-  let bytes = 0;
-  if (request.body) {
-    const reader = request.body.getReader();
-    try {
-      for (;;) {
-        const next = await reader.read();
-        if (next.done) break;
-        bytes += next.value.byteLength;
-        if (bytes > MAX_BODY) {
-          await reader.cancel();
-          return { ok: false, response: tooLargeResponse() };
-        }
-        chunks.push(next.value);
-      }
-    } finally {
-      reader.releaseLock();
-    }
-  }
-  const encoded = new Uint8Array(bytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    encoded.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return { ok: true, body: new TextDecoder().decode(encoded), bytes };
+  return webJson(oauthProtectedResourceDocument(`${resourceOrigin}${resourcePath}`, issuer, ["agents"]), 200, {
+    ...AGENT_MCP_CORS,
+    "Cache-Control": "public, max-age=300",
+  });
 }
 
 const rpcId = Schema.Union([text, Schema.Int]);
@@ -438,16 +412,27 @@ const rpcFailure = (id: RpcId | null, code: number, message: string) => ({
   error: { code, message },
 });
 
+class McpBodyTooLarge extends Error {}
+
 async function readMcpMessages(request: Request): Promise<
   | { ok: true; messages: readonly RpcMessage[] }
   | { ok: false; response: Response }
 > {
-  const read = await readBoundedBody(request);
-  if (!read.ok) return read;
   const fail = (status: number, code: number, message: string) => ({
     ok: false as const,
-    response: Response.json(rpcFailure(null, code, message), { status, headers: AGENT_MCP_CORS }),
+    response: webJson(rpcFailure(null, code, message), status, AGENT_MCP_CORS),
   });
+  const read = await readBoundedRequestTextWithSize(request, MAX_BODY, {
+    strict: true, overflowError: () => new McpBodyTooLarge(),
+  }).catch((error) => {
+    if (!(error instanceof McpBodyTooLarge)) throw error;
+    return null;
+  });
+  if (!read) {
+    return { ok: false, response: webJson({
+      jsonrpc: "2.0", error: { code: -32600, message: `A message is at most ${MAX_BODY} bytes` }, id: null,
+    }, 413, AGENT_MCP_CORS) };
+  }
 
   const accept = request.headers.get("accept");
   if (!accept?.includes("application/json") || !accept.includes("text/event-stream")) {
@@ -613,7 +598,7 @@ async function handleStatelessTransport(
 
   if (!stream) {
     const replies = await Promise.all(dispatch(request.signal, () => {}));
-    return Response.json(replies.length === 1 ? replies[0] : replies, { headers });
+    return webJson(replies.length === 1 ? replies[0] : replies, 200, headers);
   }
 
   const abort = new AbortController();
@@ -667,9 +652,9 @@ function clip(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max)}…` : text;
 }
 
-function cappedResultText(value: unknown, skipCap = false): string {
+function cappedResultText(value: unknown): string {
   const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
-  if (skipCap || text.length <= MAX_RESULT) return text;
+  if (text.length <= MAX_RESULT) return text;
   return `${text.slice(0, MAX_RESULT)}\n\n[Cut at ${MAX_RESULT} characters of ${text.length}: ask for less, such as a smaller limit.]`;
 }
 
@@ -803,6 +788,14 @@ async function openAgentEventSocket(
   }
 }
 
+function closeAgentEventSocket(socket: WebSocket | null): void {
+  try {
+    socket?.close(1000, "done");
+  } catch {
+    // Ignore close errors
+  }
+}
+
 function summarizeRun(
   agent: { id: string; key: string },
   run: RunRecord,
@@ -854,9 +847,15 @@ function flattenHistoryMessage(msg: {
   };
 }
 
+async function resolveTenantAgent(tenant: ReturnType<typeof getTenantStub>, idOrKey: string) {
+  const entry = await tenant.resolveAgent(idOrKey);
+  if (!entry) throw new ApiError(404, "agent_not_found", `Agent '${idOrKey}' not found`);
+  return entry;
+}
+
 type McpRunCreds =
-  | { kind: "tenant" | "agent"; tenantId: string; tokenHash: string; agentId?: string }
-  | { kind: "oauth"; tenantId: string; grantId: string };
+  | Exclude<ParsedRequestCredentials, { kind: "admin" }>
+  | { kind: "oauth"; tenantId: string };
 
 async function startPreparedAgentRun(
   env: Env,
@@ -864,72 +863,52 @@ async function startPreparedAgentRun(
   creds: McpRunCreds,
   idOrKey: string,
   body: StartRunInput,
-): Promise<{ agentId: string; stub: RpcStub<AgentDO>; run: RunRecord }> {
+): Promise<RunRecord> {
   const preacquireRunId = body.whileRunning !== "steer" ? randomId("run", 8) : undefined;
-  const tenantStub = getTenantStub(env, creds.tenantId);
+  let agentId: string;
+  let hints: StartRunHints;
 
   if (creds.kind === "oauth") {
-    const entry = await tenantStub.resolveAgent(idOrKey);
-    if (!entry) {
-      throw new ApiError(404, "agent_not_found", `Agent '${idOrKey}' not found`);
-    }
-    let slotAcquired = false;
-    let balanceUsd: number | undefined;
-    let defaultModel: string | undefined;
-    if (preacquireRunId) {
-      const lease = await tenantStub.acquireSlot(preacquireRunId, entry.id);
-      slotAcquired = true;
-      balanceUsd = lease.balanceUsd;
-      defaultModel = lease.defaultModel;
-    } else {
-      const profile = await tenantStub.getProfile();
-      balanceUsd = profile?.balanceUsd;
-      defaultModel = profile?.effectiveDefaultModel ?? profile?.defaultModel;
-    }
-    const stub = getAgentStub(env, entry.id);
-    try {
-      const run = await stub.startRun(body, {
-        runId: preacquireRunId,
-        preacquiredSlot: slotAcquired,
-        defaultModel,
-        prefetchedBalanceUsd: balanceUsd,
-      });
-      return { agentId: entry.id, stub, run };
-    } catch (err) {
-      if (slotAcquired && preacquireRunId) {
-        ctx.waitUntil(tenantStub.releaseSlot(preacquireRunId).catch(() => {}));
-      }
-      throw err;
-    }
-  }
-
-  const prep = await tenantStub.authorizeAndPrepareRun({
-    credKind: creds.kind,
-    tokenHash: creds.tokenHash,
-    agentIdFromToken: creds.kind === "agent" ? creds.agentId : undefined,
-    idOrKey,
-    defaultModel: env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
-    ...(body.keyScope !== undefined ? { keyScopeOverride: body.keyScope?.trim() || null } : {}),
-    operation: "run",
-    includeProviderCredentials: true,
-    preacquireRunId,
-  });
-  const stub = getAgentStub(env, prep.agentId);
-  try {
-    const run = await stub.startRun(body, {
+    const tenant = getTenantStub(env, creds.tenantId);
+    const entry = await resolveTenantAgent(tenant, idOrKey);
+    agentId = entry.id;
+    const { defaultModel, balanceUsd } = preacquireRunId
+      ? await tenant.acquireSlot(preacquireRunId, agentId)
+      : await tenant.getProfile().then((profile) => ({
+          defaultModel: profile?.effectiveDefaultModel ?? profile?.defaultModel,
+          balanceUsd: profile?.balanceUsd,
+        }));
+    hints = {
+      runId: preacquireRunId,
+      preacquiredSlot: Boolean(preacquireRunId),
+      defaultModel,
+      prefetchedBalanceUsd: balanceUsd,
+    };
+  } else {
+    const prep = await prepareAgentRun(env, creds, idOrKey, "run", {
+      ...(body.keyScope !== undefined ? { keyScopeOverride: body.keyScope?.trim() || null } : {}),
+      includeProviderCredentials: true,
+      preacquireRunId,
+    });
+    agentId = prep.agentId;
+    hints = {
       runId: preacquireRunId,
       preacquiredSlot: prep.slotAcquired,
       defaultModel: prep.defaultModel,
       prefetchedProvider: prep.prefetchedProvider,
       prefetchedBalanceUsd: prep.balanceUsd,
       prefetchedBilling: prep.billing,
-    });
-    return { agentId: prep.agentId, stub, run };
-  } catch (err) {
-    if (prep.slotAcquired && preacquireRunId) {
-      ctx.waitUntil(tenantStub.releaseSlot(preacquireRunId).catch(() => {}));
+    };
+  }
+
+  const stub = getAgentStub(env, agentId);
+  try {
+    return await stub.startRun(body, hints);
+  } catch (error) {
+    if (hints.preacquiredSlot && preacquireRunId) {
+      ctx.waitUntil(getTenantStub(env, creds.tenantId).releaseSlot(preacquireRunId).catch(() => {}));
     }
-    throw err;
+    throw error;
   }
 }
 
@@ -979,6 +958,25 @@ async function followRunWithProgress(
     extra.signal.removeEventListener("abort", onAbort);
     progress.stop();
   }
+}
+
+async function summarizeSettledRun(
+  agent: { id: string; key: string },
+  stub: RpcStub<AgentDO>,
+  run: RunRecord,
+  extra: McpExtra,
+  socket: WebSocket | null,
+  inbox: AsyncInbox<FollowItem>,
+) {
+  const settled = await followRunWithProgress(stub, run, extra, socket, inbox);
+  if (settled !== "aborted") return summarizeRun(agent, settled);
+  return {
+    agentId: agent.id,
+    agentKey: agent.key,
+    runId: run.id,
+    status: "cancelled_wait",
+    note: "The MCP call was cancelled; the agent's run continues in the background.",
+  };
 }
 
 function buildElicitationParams(
@@ -1128,22 +1126,27 @@ function formatInputRequiredResult(
 // 1. Hosted Tenant MCP Server (`/v2/mcp` and `/mcp`)
 // ============================================================================
 
-type TenantMcpSession =
-  | {
-      kind: "tenant";
-      tenantId: string;
-      keyId: string;
-      tokenHash: string;
-      scopes: string[];
-      publicOrigin: string;
-    }
-  | {
-      kind: "oauth";
-      tenantId: string;
-      grantId: string;
-      scopes: string[];
-      publicOrigin: string;
-    };
+type TenantMcpSession = {
+  tenantId: string;
+  keyId: string;
+  scopes: string[];
+} & ({ kind: "tenant"; tokenHash: string } | { kind: "oauth" });
+
+const mcpForbidden = (description: string) => webJson({ error: "forbidden", error_description: description }, 403, AGENT_MCP_CORS);
+const mcpApiError = (status: number, code: string, message: string) =>
+  webJson({ error: { code, message } }, status, AGENT_MCP_CORS);
+
+function parseMcpCredentials(env: Env, request: Request) {
+  return parseRequestCredentials(env, request).catch((error) => {
+    if (extractApiError(error)?.status === 401) return null;
+    throw error;
+  });
+}
+
+async function checkedOAuthProfile(tenant: ReturnType<typeof getTenantStub>) {
+  const [profile] = await Promise.all([tenant.getProfile(), tenant.assertAccountAccess()]);
+  return profile;
+}
 
 export async function serveHostedTenantMcp(
   request: Request,
@@ -1158,122 +1161,42 @@ export async function serveHostedTenantMcp(
   let session: TenantMcpSession;
 
   if (rawBearer?.startsWith(OAUTH_ACCESS_PREFIX)) {
-    const oauth = await resolveOAuthAccessToken(env, rawBearer, ctx, {
-      kind: "tenant",
-      origin: publicOrigin,
-    });
-    if (!oauth) {
+    const oauth = await resolveOAuthAccessToken(env, rawBearer, ctx, { kind: "tenant", origin: publicOrigin });
+    if (!oauth || !await checkedOAuthProfile(getTenantStub(env, oauth.tenantId))) {
       return mcpUnauthorized(request, resourceOrigin);
     }
-    const oauthTenant = getTenantStub(env, oauth.tenantId);
-    const [profile] = await Promise.all([oauthTenant.getProfile(), oauthTenant.assertAccountAccess()]);
-    if (!profile) {
-      return mcpUnauthorized(request, resourceOrigin);
-    }
-    if (
-      !hasScope(
-        { kind: "oauth", tenantId: oauth.tenantId, keyId: oauth.grantId, scopes: oauth.scopes },
-        ["mcp", "agents"],
-      )
-    ) {
-      return Response.json(
-        {
-          error: "forbidden",
-          error_description: "OAuth token lacks required scope for tenant MCP access",
-        },
-        { status: 403, headers: AGENT_MCP_CORS },
-      );
-    }
-    session = {
-      kind: "oauth",
-      tenantId: oauth.tenantId,
-      grantId: oauth.grantId,
-      scopes: oauth.scopes,
-      publicOrigin,
-    };
+    const { tenantId, grantId, scopes } = oauth;
+    session = { kind: "oauth", tenantId, keyId: grantId, scopes };
   } else {
-    let creds: Awaited<ReturnType<typeof parseRequestCredentials>>;
-    try {
-      creds = await parseRequestCredentials(env, request);
-    } catch (err) {
-      const apiErr = extractApiError(err);
-      if (apiErr?.status === 401) {
-        return mcpUnauthorized(request, resourceOrigin);
-      }
-      throw err;
+    const creds = await parseMcpCredentials(env, request);
+    if (creds?.kind === "agent") {
+      return mcpForbidden("Agent-scoped tokens cannot access the tenant MCP server; connect to /v2/agents/<agent>/mcp instead");
     }
-
-    if (creds.kind === "agent") {
-      return Response.json(
-        {
-          error: "forbidden",
-          error_description:
-            "Agent-scoped tokens cannot access the tenant MCP server; connect to /v2/agents/<agent>/mcp instead",
-        },
-        { status: 403, headers: AGENT_MCP_CORS },
-      );
-    }
-    if (creds.kind !== "tenant") {
-      return mcpUnauthorized(request, resourceOrigin);
-    }
-
-    const tenantStub = getTenantStub(env, creds.tenantId);
-    const verified = await tenantStub.verifyApiKey(creds.tokenHash);
-    if (!verified) {
-      return mcpUnauthorized(request, resourceOrigin);
-    }
-    if (
-      !hasScope(
-        { kind: "tenant", tenantId: verified.tenantId, keyId: verified.keyId, scopes: verified.scopes },
-        ["mcp", "agents"],
-      )
-    ) {
-      return Response.json(
-        {
-          error: "forbidden",
-          error_description: "API key lacks required scope for tenant MCP access",
-        },
-        { status: 403, headers: AGENT_MCP_CORS },
-      );
-    }
-
-    session = {
-      kind: "tenant",
-      tenantId: verified.tenantId,
-      keyId: verified.keyId,
-      tokenHash: creds.tokenHash,
-      scopes: verified.scopes,
-      publicOrigin,
-    };
+    if (creds?.kind !== "tenant") return mcpUnauthorized(request, resourceOrigin);
+    const verified = await getTenantStub(env, creds.tenantId).verifyApiKey(creds.tokenHash);
+    if (!verified) return mcpUnauthorized(request, resourceOrigin);
+    const { tenantId, keyId, scopes } = verified;
+    session = { kind: "tenant", tenantId, keyId, scopes, tokenHash: creds.tokenHash };
   }
 
+  if (!hasScope(session, ["mcp", "agents"])) {
+    const credential = session.kind === "oauth" ? "OAuth token" : "API key";
+    return mcpForbidden(`${credential} lacks required scope for tenant MCP access`);
+  }
   if (request.method !== "POST") return mcpMethodNotAllowed();
 
   const read = await readMcpMessages(request);
   if (!read.ok) return read.response;
-  return handleStatelessTransport(request, createTenantMcpServer(env, ctx, session), read.messages, false, {});
+  return handleStatelessTransport(request, createTenantMcpServer(env, ctx, session, publicOrigin), read.messages, false, {});
 }
 
 function createTenantMcpServer(
   env: Env,
   ctx: Pick<ExecutionContext, "waitUntil">,
   session: TenantMcpSession,
+  publicOrigin: string,
 ): HostedMcpServer {
-  const { tenantId, publicOrigin } = session;
-  const auth: AuthContext =
-    session.kind === "oauth"
-      ? {
-          kind: "oauth",
-          tenantId: session.tenantId,
-          keyId: session.grantId,
-          scopes: session.scopes,
-        }
-      : {
-          kind: "tenant",
-          tenantId: session.tenantId,
-          keyId: session.keyId,
-          scopes: session.scopes,
-        };
+  const { tenantId } = session;
   const tenantStub = getTenantStub(env, tenantId);
   const cfs = new CamelFsClient(env, tenantId);
 
@@ -1284,48 +1207,43 @@ function createTenantMcpServer(
   const destructiveAnn = { readOnlyHint: false, destructiveHint: true, openWorldHint: false };
 
   const resolveAgentOrThrow = async (idOrKey: string) => {
-    const entry = await tenantStub.resolveAgent(idOrKey);
-    if (!entry) {
-      throw new ApiError(404, "agent_not_found", `Agent '${idOrKey}' not found`);
-    }
+    const entry = await resolveTenantAgent(tenantStub, idOrKey);
     return { entry, stub: getAgentStub(env, entry.id) };
   };
 
-  function register<S extends ToolFields>(
-    name: string,
-    title: string,
-    description: string,
-    inputSchema: S,
-    annotations: Omit<McpToolDefinition["annotations"], "title">,
-    handler: (args: Schema.Struct.Type<S>, extra: McpExtra) => Promise<unknown>,
-    options: { scope: string | readonly string[]; disallowOAuth?: boolean; skipCap?: boolean },
-  ) {
-    tools.set(name, mcpTool(
-      { name, title, description, annotations: { title, ...annotations } },
-      inputSchema,
-      async (args, extra) => {
-        // OAuth grants only issue "agents" or "mcp" (consent: manage agents and MCP tools);
-        // non-billing Hosted MCP tools accept those scopes for OAuth sessions while tenant
-        // API keys retain strict per-tool scope checks and disallowOAuth blocks get_billing.
-        assertTenantScope(
-          auth,
-          session.kind === "oauth" ? ["agents", "mcp"] : options.scope,
-          options.disallowOAuth ? { disallowOAuth: true } : undefined,
-        );
+  type Scope = string | readonly string[];
+  type AccessOptions = { scope: Scope; disallowOAuth?: boolean; skipCap?: boolean };
+  type Access = Scope | AccessOptions;
+  const scopedTools = (annotations: Omit<McpToolDefinition["annotations"], "title">) =>
+    <S extends ToolFields>(
+      name: string,
+      title: string,
+      access: Access,
+      description: string,
+      fields: S,
+      handler: (args: Schema.Struct.Type<S>, extra: McpExtra) => Promise<unknown>,
+    ) => {
+      const options: AccessOptions = typeof access === "object" && "scope" in access ? access : { scope: access };
+      tools.set(name, mcpTool({ name, title, description, annotations: { title, ...annotations } }, fields, async (args, extra) => {
+        // OAuth grants use consent scopes. API keys retain the tool-specific scope.
+        const scope = session.kind === "oauth" ? ["agents", "mcp"] : options.scope;
+        assertTenantScope(session, scope, options.disallowOAuth ? { disallowOAuth: true } : undefined);
         const result = await handler(args, extra);
         return toolTextResult(options.skipCap ? JSON.stringify(result) : cappedResultText(result));
-      },
-    ));
-  }
+      }));
+    };
+  const readTool = scopedTools(readAnn);
+  const addTool = scopedTools(addAnn);
+  const destructiveTool = scopedTools(destructiveAnn);
+  const upsertTool = scopedTools({ ...destructiveAnn, idempotentHint: true });
+  const externalTool = scopedTools({ ...addAnn, openWorldHint: true });
+  const externalDestructiveTool = scopedTools({ ...destructiveAnn, openWorldHint: true });
 
   // ---- Account & Billing ----
 
-  register(
-    "whoami",
-    "Show account",
+  readTool("whoami", "Show account", ["tenant:read", "mcp", "agent:read"],
     "Show the authenticated CamelRun v2 account (tenant), balance, tier, default model, and active concurrency.",
     {},
-    readAnn,
     async () => {
       const me = await tenantStub.getMe();
       return {
@@ -1334,50 +1252,38 @@ function createTenantMcpServer(
         url: publicOrigin,
       };
     },
-    { scope: ["tenant:read", "mcp", "agent:read"] },
   );
 
-  register(
-    "get_billing",
-    "Get billing summary",
+  readTool("get_billing", "Get billing summary", { scope: "billing:read", disallowOAuth: true, skipCap: true },
     "Get the account's credit balance, monthly cap, active agent concurrency, recent daily usage, and a page of ledger entries. Pass nextCursor to read the next page.",
     {
       limit: optional(positiveIntUpTo(MAX_BILLING_LIMIT)).annotate({ description: "Ledger entries per page, 1-200 (default 50)" }),
       cursor: optional(nonEmptyText).annotate({ description: "nextCursor from the previous call, for the next page" }),
     },
-    readAnn,
     async ({ limit, cursor }) => readBillingView(env, tenantId, { limit: limit ?? DEFAULT_BILLING_LIMIT, cursor }),
-    { scope: "billing:read", disallowOAuth: true, skipCap: true },
   );
 
-  register(
-    "list_models",
-    "List models",
+  readTool("list_models", "List models", { scope: ["models:read", "agent:read", "mcp"], skipCap: true },
     "List available LLM models with provider, reasoning support, max tokens, pricing, and availability for this account. Note: starter credit on new accounts covers only starterCreditModel from whoami; omit model in upsert_agent to use the account default.",
     {
       available: optional(Schema.Boolean).annotate({ description: "Only models available to this account (default true); false adds the rest, each with its unavailableReason" }),
       provider: optional(nonEmptyText).annotate({ description: "Filter by provider, e.g. openai, anthropic, openrouter" }),
       keyScope: optional(nonEmptyText).annotate({ description: "Optional BYOK key scope" }),
     },
-    readAnn,
     async ({ available, provider, keyScope }) =>
       listV2Models(env, tenantId, {
         provider: provider ?? null,
         availableOnly: available !== false,
         keyScope: keyScope ?? null,
       }),
-    { scope: ["models:read", "agent:read", "mcp"], skipCap: true },
   );
 
-  register(
-    "read_docs",
-    "Read CamelRun docs",
+  readTool("read_docs", "Read CamelRun docs", ["mcp", "agent:read", "docs:read"],
     "Read concise CamelRun v2 API and Hosted MCP documentation. Omit topic for the documentation index.",
     {
       topic: optional(text).annotate({ description: "Topic name: overview, mcp, agents, schedules, camelfs, skills, auth (default: index)" }),
       path: optional(text).annotate({ description: "Alias for topic (v1 compatibility, e.g. 'llms.txt' or 'guides/definitions.md')" }),
     },
-    readAnn,
     async ({ topic, path }) => {
       const raw = (topic ?? path ?? "index").trim().toLowerCase();
       const cleaned = raw.replace(/^\/+/, "").replace(/^docs\//, "").replace(/\.md$/, "");
@@ -1405,53 +1311,39 @@ function createTenantMcpServer(
       }
       return withBaseUrl(`Unknown doc topic '${raw}'.\n\n${CAMELRUN_DOCS.index}`, publicOrigin);
     },
-    { scope: ["mcp", "agent:read", "docs:read"] },
   );
 
   // ---- Definitions ----
 
   const definitionIdParam = nonEmptyText.annotate({ description: "Definition slug" });
 
-  register(
-    "list_definitions",
-    "List definitions",
+  readTool("list_definitions", "List definitions", "definitions:read",
     "List reusable agent definitions configured in this account (credentials redacted).",
     {},
-    readAnn,
     async () => {
       const defs = await tenantStub.listDefinitions();
       return { definitions: defs.map(redactDefinition) };
     },
-    { scope: "definitions:read" },
   );
 
-  register(
-    "get_definition",
-    "Get definition",
+  readTool("get_definition", "Get definition", "definitions:read",
     "Get a reusable agent definition by slug (credentials redacted).",
     {
       idOrSlug: optional(definitionIdParam).annotate({ description: "Definition slug" }),
       slug: optional(definitionIdParam).annotate({ description: "Alias for idOrSlug" }),
       definition: optional(definitionIdParam).annotate({ description: "Alias for idOrSlug (v1 compatibility)" }),
     },
-    readAnn,
     async ({ idOrSlug, slug, definition }) => {
-      const target = (idOrSlug ?? slug ?? definition)?.trim();
-      if (!target) {
-        throw new ApiError(400, "invalid_request", "Provide `idOrSlug` (definition slug)");
-      }
+      const target = requiredText(idOrSlug ?? slug ?? definition, "Provide `idOrSlug` (definition slug)");
       const def = await tenantStub.getDefinition(target);
       if (!def) {
         throw new ApiError(404, "not_found", `Definition '${target}' not found`);
       }
       return redactDefinition(def);
     },
-    { scope: "definitions:read" },
   );
 
-  register(
-    "upsert_definition",
-    "Upsert definition",
+  upsertTool("upsert_definition", "Upsert definition", "definitions:write",
     "Create or update a reusable agent definition by slug. Header values read back as \"***\"; sending \"***\" back keeps the saved value (same server or tool name and host).",
     {
       slug: textUpTo(80).annotate({ description: "Definition slug identifier" }),
@@ -1472,7 +1364,6 @@ function createTenantMcpServer(
       branch: optional(text).annotate({ description: "Default CamelFS branch" }),
       keyScope: optional(Schema.NullOr(text)).annotate({ description: "Optional BYOK key scope" }),
     },
-    { ...destructiveAnn, idempotentHint: true },
     async ({ slug, ...config }) => {
       const cleaned = Object.fromEntries(
         Object.entries(config).filter(([, v]) => v !== undefined),
@@ -1485,63 +1376,48 @@ function createTenantMcpServer(
       const saved = await tenantStub.upsertDefinition(target, restored);
       return redactDefinition(saved);
     },
-    { scope: "definitions:write" },
   );
 
-  register(
-    "delete_definition",
-    "Delete definition",
+  destructiveTool("delete_definition", "Delete definition", "definitions:write",
     "Delete a reusable agent definition by slug. Existing agents keep running with their current config.",
     {
       idOrSlug: optional(definitionIdParam).annotate({ description: "Definition slug to delete" }),
       slug: optional(definitionIdParam).annotate({ description: "Alias for idOrSlug" }),
       definition: optional(definitionIdParam).annotate({ description: "Alias for idOrSlug (v1 compatibility)" }),
     },
-    destructiveAnn,
     async ({ idOrSlug, slug, definition }) => {
-      const target = (idOrSlug ?? slug ?? definition)?.trim();
-      if (!target) {
-        throw new ApiError(400, "invalid_request", "Provide `idOrSlug` (definition slug)");
-      }
+      const target = requiredText(idOrSlug ?? slug ?? definition, "Provide `idOrSlug` (definition slug)");
       const deleted = await tenantStub.deleteDefinition(target);
       if (!deleted) {
         throw new ApiError(404, "not_found", `Definition '${target}' not found`);
       }
       return { deleted: true, slug: target };
     },
-    { scope: "definitions:write" },
   );
 
   // ---- Skills ----
 
   const skillStore = getSkillStore(env);
 
-  register(
-    "list_skills",
-    "List tenant skills",
+  readTool("list_skills", "List tenant skills", "skills:read",
     "List reusable tenant-scoped markdown skills, optionally filtered by slug prefix or tag.",
     {
       prefix: optional(text).annotate({ description: "Optional slug prefix filter (e.g. 'team/')" }),
       tag: optional(text).annotate({ description: "Optional tag filter" }),
     },
-    readAnn,
     async ({ prefix, tag }) => ({
       skills: await skillStore.listSkills(tenantId, {
         prefix: prefix?.trim() || undefined,
         tag: tag?.trim() || undefined,
       }),
     }),
-    { scope: "skills:read" },
   );
 
-  register(
-    "get_skill",
-    "Get tenant skill",
+  readTool("get_skill", "Get tenant skill", "skills:read",
     "Get a tenant skill by slug including its markdown body and reference files.",
     {
       slug: textUpTo(128).annotate({ description: "Skill slug (e.g. 'team/deploy-guide')" }),
     },
-    readAnn,
     async ({ slug }) => {
       const skill = await skillStore.getSkill(tenantId, slug.trim());
       if (!skill) {
@@ -1549,12 +1425,9 @@ function createTenantMcpServer(
       }
       return skill;
     },
-    { scope: "skills:read" },
   );
 
-  register(
-    "upsert_skill",
-    "Upsert tenant skill",
+  upsertTool("upsert_skill", "Upsert tenant skill", "skills:write",
     "Create or update a tenant-scoped markdown skill by slug.",
     {
       slug: textUpTo(128).annotate({ description: "Skill slug (lowercase segments separated by '/', '-', '_')" }),
@@ -1564,7 +1437,6 @@ function createTenantMcpServer(
       tags: optional(textArray).annotate({ description: "Optional discovery tags" }),
       files: optional(headersSchema).annotate({ description: "Optional relative reference files map" }),
     },
-    { ...destructiveAnn, idempotentHint: true },
     async ({ slug, markdown, name, description, tags, files }) =>
       skillStore.upsertSkill(tenantId, slug.trim(), {
         markdown,
@@ -1573,84 +1445,39 @@ function createTenantMcpServer(
         ...(tags !== undefined ? { tags } : {}),
         ...(files !== undefined ? { files } : {}),
       }),
-    { scope: "skills:write" },
   );
 
-  register(
-    "delete_skill",
-    "Delete tenant skill",
+  destructiveTool("delete_skill", "Delete tenant skill", "skills:write",
     "Delete a tenant skill by slug.",
     {
       slug: textUpTo(128).annotate({ description: "Skill slug to delete" }),
     },
-    destructiveAnn,
     async ({ slug }) => {
       const clean = slug.trim();
       const res = await skillStore.deleteSkill(tenantId, clean);
       return { ok: true, slug: clean, deleted: res.deleted };
     },
-    { scope: "skills:write" },
   );
 
   // ---- Agents & Messaging ----
 
   const agentParam = nonEmptyText.annotate({ description: "Agent key or id (agt_...)" });
 
-  const listAgentsPaginated = async (opts: {
-    limit?: number;
-    cursor?: string;
-    prefix?: string;
-    definitionId?: string;
-  }) => {
-    const limit = Math.min(200, Math.max(1, Math.floor(opts.limit ?? 50)));
-    const offset = parseMcpCursor(opts.cursor);
+  const listAgentsPaginated = async (opts: { limit?: number; cursor?: string; prefix?: string; definitionId?: string }) => {
+    const { limit, offset, cursor } = pageWindow(opts.limit, opts.cursor);
     const prefix = opts.prefix?.trim() || undefined;
     const definitionId = opts.definitionId?.trim() || undefined;
-
-    const raw = (await tenantStub.listAgents({
-      limit,
-      cursor: offset > 0 ? String(offset) : undefined,
-      prefix,
-      definitionId,
-    })) as unknown;
-
-    // Fallback for warm deferred TenantDOs that ignore the options arg and return an unpaginated array.
-    if (Array.isArray(raw)) {
-      const filtered = raw.filter((item: { id?: string; key?: string; definition?: string | null }) => {
-        if (definitionId && item.definition !== definitionId) return false;
-        if (prefix) {
-          const k = item.key ?? "";
-          const i = item.id ?? "";
-          if (!k.startsWith(prefix) && !i.startsWith(prefix)) return false;
-        }
-        return true;
-      });
-      const total = filtered.length;
-      const agents = filtered.slice(offset, offset + limit);
-      const nextOffset = offset + agents.length;
-      return {
-        agents,
-        ...(nextOffset < total ? { nextCursor: String(nextOffset) } : {}),
-        total,
-      };
-    }
-
-    const page = raw as {
-      agents: Array<Record<string, unknown>>;
-      nextCursor?: string;
-      total?: number;
-    };
-    const agents = Array.isArray(page.agents) ? page.agents.slice(0, limit) : [];
-    return {
-      agents,
-      ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
-      ...(typeof page.total === "number" ? { total: page.total } : {}),
-    };
+    const raw = await tenantStub.listAgents({ limit, cursor, prefix, definitionId });
+    const { items: agents, ...page } = Array.isArray(raw)
+      ? legacyPage(raw.filter((item) =>
+          (!definitionId || item.definition === definitionId) &&
+          (!prefix || (item.key ?? "").startsWith(prefix) || (item.id ?? "").startsWith(prefix)),
+        ), offset, limit)
+      : currentPage(raw.agents, raw, limit);
+    return { agents, ...page };
   };
 
-  register(
-    "definition_agents",
-    "List a definition's agents",
+  readTool("definition_agents", "List a definition's agents", "agent:read",
     "List agents associated with a given definition slug (paginated).",
     {
       definitionId: optional(definitionIdParam).annotate({ description: "Definition slug to filter agents by" }),
@@ -1658,21 +1485,14 @@ function createTenantMcpServer(
       limit: optional(positiveIntUpTo(200)).annotate({ description: "Maximum agents to return (default 50, max 200)" }),
       cursor: optional(text).annotate({ description: "Pagination cursor from previous response" }),
     },
-    readAnn,
     async ({ definitionId, definition, limit, cursor }) => {
-      const target = (definitionId ?? definition)?.trim();
-      if (!target) {
-        throw new ApiError(400, "invalid_request", "Provide `definitionId` (definition slug)");
-      }
+      const target = requiredText(definitionId ?? definition, "Provide `definitionId` (definition slug)");
       const page = await listAgentsPaginated({ definitionId: target, limit, cursor });
       return { definitionId: target, ...page };
     },
-    { scope: "agent:read" },
   );
 
-  register(
-    "list_agents",
-    "List agents",
+  readTool("list_agents", "List agents", "agent:read",
     "List durable keyed agents in this account with optional pagination and prefix/definition filtering.",
     {
       limit: optional(positiveIntUpTo(200)).annotate({ description: "Maximum agents to return (default 50, max 200)" }),
@@ -1680,29 +1500,21 @@ function createTenantMcpServer(
       prefix: optional(text).annotate({ description: "Filter agents whose key starts with this prefix, ignoring case, or whose id does" }),
       definitionId: optional(text).annotate({ description: "Filter agents by definition slug" }),
     },
-    readAnn,
     async ({ limit, cursor, prefix, definitionId }) =>
       listAgentsPaginated({ limit, cursor, prefix, definitionId }),
-    { scope: "agent:read" },
   );
 
-  register(
-    "get_agent",
-    "Get agent",
+  readTool("get_agent", "Get agent", "agent:read",
     "Get an agent's configuration, active run, last run, and pending inputs (credentials redacted).",
     { agent: agentParam },
-    readAnn,
     async ({ agent }) => {
       const { stub } = await resolveAgentOrThrow(agent);
       const { followsDefault, ...state } = await stub.getState();
       return redactAgentConfigFields({ ...state, model: followsDefault ? "camelrun/default" : state.model });
     },
-    { scope: "agent:read" },
   );
 
-  register(
-    "upsert_agent",
-    "Create or update agent",
+  upsertTool("upsert_agent", "Create or update agent", "agent:admin",
     "Create a durable keyed agent or update an existing agent with the same key (keeping its history).",
     {
       key: textUpTo(80).annotate({ description: "Durable key for the agent" }),
@@ -1724,198 +1536,14 @@ function createTenantMcpServer(
       idleTtlSeconds: optional(Schema.Natural).annotate({ description: "Accepted for compatibility; has no effect. Idle agents are never expired" }),
       keyScope: optional(Schema.NullOr(text)).annotate({ description: "Optional BYOK key scope" }),
     },
-    { ...destructiveAnn, idempotentHint: true },
     async ({ key, ...rest }) => {
-      const trimmedKey = key.trim();
-      if (!trimmedKey) {
-        throw new ApiError(400, "invalid_request", "Agent key cannot be empty");
-      }
-      const input = Object.fromEntries(
-        Object.entries(rest).filter(([, v]) => v !== undefined),
-      ) as AgentUpsertInput;
-      if (input.skills !== undefined) {
-        input.skills = normalizeSkillSelectors(input.skills);
-      }
-      const normalizedInputLanguage =
-        input.language !== undefined ? languageInput(input.language) : undefined;
-      if (normalizedInputLanguage !== undefined) {
-        input.language = normalizedInputLanguage;
-      }
-      const candidateAgentId = randomId("agt", 8);
-      const minted = await mintAgentToken(tenantId, candidateAgentId);
-      const candidateSealedToken = await sealSecret(minted.token, vaultSecret(env));
-
-      let prep: {
-        agentId: string;
-        tenantId: string;
-        model: string;
-        followsDefault?: boolean;
-        defaultModel?: string;
-        repoId: string | null;
-        lineage: string | null;
-        branch: string;
-        created: boolean;
-        definitionConfig: AgentUpsertInput | null;
-      };
-
-      if (session.kind === "oauth") {
-        let defCfg: AgentUpsertInput | null = null;
-        if (input.definition) {
-          const def = await tenantStub.getDefinition(input.definition);
-          if (!def) {
-            throw new ApiError(404, "definition_not_found", `Definition '${input.definition}' not found`);
-          }
-          defCfg = def.config;
-        }
-        const existing = await tenantStub.resolveAgent(trimmedKey);
-        const created = !existing;
-        const agentId = existing?.id ?? candidateAgentId;
-        const requestedModel = input.model ?? defCfg?.model ?? existing?.model;
-        const followsDefault = requestsDefaultModel(requestedModel);
-        const model = followsDefault
-          ? (await tenantStub.getMe()).defaultModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID
-          : requestedModel!;
-        const repoId =
-          input.repoId !== undefined
-            ? input.repoId
-            : (defCfg?.repoId ?? existing?.repoId ?? null);
-        const branch = input.branch ?? defCfg?.branch ?? existing?.branch ?? "refs/heads/main";
-        let lineage: string | null = null;
-        if (repoId) {
-          const repo = await tenantStub.getRepo(repoId);
-          lineage = repo.lineage;
-        }
-        await tenantStub.upsertAgentIndex({
-          id: agentId,
-          key: trimmedKey,
-          tokenHash: existing?.tokenHash ?? minted.tokenHash,
-          sealedToken: existing?.sealedToken ?? candidateSealedToken,
-          model: followsDefault ? "camelrun/default" : model,
-          keyScope: input.keyScope !== undefined ? input.keyScope : defCfg?.keyScope,
-          repoId,
-          branch,
-          definitionSlug: input.definition ?? existing?.definition ?? null,
-        });
-        prep = {
-          agentId,
-          tenantId,
-          model,
-          followsDefault,
-          defaultModel: followsDefault ? model : undefined,
-          repoId,
-          lineage,
-          branch,
-          created,
-          definitionConfig: defCfg,
-        };
-      } else {
-        prep = await tenantStub.authorizeAndPrepareAgent({
-          credKind: "tenant",
-          tokenHash: session.tokenHash,
-          key: trimmedKey,
-          input,
-          defaultModel: env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
-          candidateAgentId,
-          candidateTokenHash: minted.tokenHash,
-          candidateSealedToken,
-        });
-      }
-
-      const defCfg = prep.definitionConfig;
-      const resolvedLanguage = resolveUpsertLanguage({
-        inputLanguage: normalizedInputLanguage,
-        definitionLanguage: defCfg?.language,
-        created: prep.created,
-      });
-      const queueCfg = input.queue
-        ? { mode: input.queue.mode ?? "each", windowMs: input.queue.windowMs ?? 0 }
-        : defCfg?.queue
-          ? { mode: defCfg.queue.mode ?? "each", windowMs: defCfg.queue.windowMs ?? 0 }
-          : undefined;
-      const dreamingCfg = input.dreaming
-        ? {
-            enabled: input.dreaming.enabled ?? false,
-            idleSeconds: input.dreaming.idleSeconds ?? 3600,
-          }
-        : defCfg?.dreaming
-          ? {
-              enabled: defCfg.dreaming.enabled ?? false,
-              idleSeconds: defCfg.dreaming.idleSeconds ?? 3600,
-            }
-          : undefined;
-
-      const { model, followsDefault } = prep;
-      // The definition's policy fields, as `PUT /v2/agents/:key` resolves them (lib/agent-policy.ts), confirmed by the
-      // agent's object before and after; an agent this call created is removed again when they are not.
-      const policy = resolveAgentPolicy(env, defCfg, input);
-      const agentStub = getAgentStub(env, prep.agentId);
-      const confirmed = async <T>(step: () => Promise<T> | T): Promise<T> => {
-        try {
-          return await step();
-        } catch (err) {
-          if (prep.created) {
-            await startAgentDeletion(env, { tenantId: prep.tenantId, agentId: prep.agentId }).catch(() => {});
-            await tenantStub.deleteAgentIndex(prep.agentId).catch(() => {});
-          }
-          throw err;
-        }
-      };
-      await confirmed(() => assertAgentPolicySupported(agentStub, policy));
-      const initResult = await agentStub.initAgent({
-        id: prep.agentId,
-        tenantId: prep.tenantId,
-        key: trimmedKey,
-        model: input.model !== undefined || defCfg?.model !== undefined ? model : undefined,
-        keyScope:
-          input.keyScope !== undefined ? input.keyScope?.trim() || null : defCfg?.keyScope,
-        initialModel: model,
-        followsDefault,
-        defaultModel: prep.defaultModel,
-        instructions: input.instructions ?? defCfg?.instructions,
-        ...(resolvedLanguage !== undefined ? { language: resolvedLanguage } : {}),
-        definition: input.definition,
-        tools: input.tools ?? defCfg?.tools,
-        mcpServers: input.mcpServers ?? defCfg?.mcpServers,
-        builtins: input.builtins ?? defCfg?.builtins,
-        ...policy,
-        skills: input.skills !== undefined ? input.skills : defCfg?.skills,
-        queue: queueCfg,
-        repoId: prep.repoId,
-        lineage: prep.lineage,
-        branch: prep.branch,
-        spendLimitUsd: input.spendLimitUsd ?? defCfg?.spendLimitUsd,
-        idleTtlSeconds: input.idleTtlSeconds ?? defCfg?.idleTtlSeconds,
-        compactThresholdTokens:
-          input.compactThresholdTokens !== undefined
-            ? Math.floor(input.compactThresholdTokens)
-            : defCfg?.compactThresholdTokens,
-        compactOnIdle:
-          input.compactOnIdle !== undefined
-            ? normalizeCompactOnIdleConfig(input.compactOnIdle)
-            : defCfg?.compactOnIdle !== undefined
-              ? normalizeCompactOnIdleConfig(defCfg.compactOnIdle)
-              : undefined,
-        dreaming: dreamingCfg,
-      });
-      await confirmed(() => assertAgentPolicyStored(policy, initResult.config));
-      if (followsDefault) await correctDefaultModelSnapshot(tenantStub, initResult.config);
-
-      return {
-        id: prep.agentId,
-        key: trimmedKey,
-        repoId: prep.repoId,
-        branch: prep.branch,
-        model: initResult.config.model,
-        language: initResult.config.language ?? null,
-        created: prep.created,
-      };
+      const trimmedKey = requiredText(key, "Agent key cannot be empty");
+      const { body } = await upsertHostedMcpAgent(env, ctx, session, trimmedKey, rest);
+      return body;
     },
-    { scope: "agent:admin" },
   );
 
-  register(
-    "configure_agent",
-    "Configure agent",
+  destructiveTool("configure_agent", "Configure agent", "agent:admin",
     "Patch an existing agent's configuration (model, instructions, spendLimitUsd, compactThresholdTokens, skills, builtins, repoId, branch, etc.) while keeping its history.",
     {
       agent: agentParam,
@@ -1936,88 +1564,44 @@ function createTenantMcpServer(
       queue: optional(queueConfigSchema).annotate({ description: "Queue mode configuration" }),
       dreaming: optional(dreamingConfigSchema).annotate({ description: "Idle dreaming consolidation settings" }),
     },
-    destructiveAnn,
-    async ({ agent, ...patch }) => {
-      const provided = Object.entries(patch).filter(([, v]) => v !== undefined);
-      if (provided.length === 0) {
+    async ({ agent, model: requestedModel, repoId, branch, ...patch }) => {
+      if (requestedModel === undefined && repoId === undefined && branch === undefined &&
+          !Object.values(patch).some((value) => value !== undefined)) {
         throw new ApiError(400, "invalid_request", "Provide at least one configuration field to update");
       }
       const { entry, stub } = await resolveAgentOrThrow(agent);
-
-      let nextRepoId: string | null | undefined;
-      let nextLineage: string | null | undefined;
-      let nextBranch: string | undefined = patch.branch?.trim() || undefined;
-
-      if (patch.repoId !== undefined) {
-        if (patch.repoId === null || patch.repoId === "") {
-          nextRepoId = null;
-          nextLineage = null;
-        } else {
-          const repo = await tenantStub.getRepo(patch.repoId.trim());
-          nextRepoId = repo.repoId;
-          nextLineage = repo.lineage;
-          if (!nextBranch) nextBranch = repo.defaultRef;
-        }
-      }
-
-      const normalizedSkills =
-        patch.skills !== undefined ? normalizeSkillSelectors(patch.skills) : undefined;
-
-      const followsDefault = patch.model !== undefined && requestsDefaultModel(patch.model);
-      const model = followsDefault
-        ? (await tenantStub.getMe()).defaultModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID
-        : patch.model?.trim();
-      const initResult = await stub.initAgent({
+      const repo = repoId === undefined || repoId === null || repoId === ""
+        ? undefined
+        : await tenantStub.getRepo(repoId.trim());
+      const nextBranch = branch?.trim() || repo?.defaultRef;
+      const { language, skills, compactOnIdle, compactThresholdTokens, keyScope, queue, dreaming, ...fields } = patch;
+      const normalizedSkills = skills !== undefined ? normalizeSkillSelectors(skills) : undefined;
+      const followsDefault = requestedModel !== undefined && requestsDefaultModel(requestedModel);
+      const model = followsDefault ? await resolveTenantDefaultModel(env, tenantStub) : requestedModel?.trim();
+      const { config } = await stub.initAgent({
         id: entry.id,
         tenantId,
         key: entry.key,
+        ...fields,
         ...(model !== undefined ? { model, followsDefault } : {}),
-        ...(patch.keyScope !== undefined ? { keyScope: patch.keyScope?.trim() || null } : {}),
-        ...(patch.instructions !== undefined ? { instructions: patch.instructions } : {}),
-        ...(patch.language !== undefined ? { language: languageInput(patch.language) } : {}),
-        ...(patch.spendLimitUsd !== undefined ? { spendLimitUsd: patch.spendLimitUsd } : {}),
-        ...(patch.compactThresholdTokens !== undefined
-          ? { compactThresholdTokens: Math.floor(patch.compactThresholdTokens) }
-          : {}),
-        ...(patch.compactOnIdle !== undefined
-          ? { compactOnIdle: normalizeCompactOnIdleConfig(patch.compactOnIdle) }
-          : {}),
+        ...(keyScope !== undefined ? { keyScope: keyScope?.trim() || null } : {}),
+        ...(language !== undefined ? { language: languageInput(language) } : {}),
+        ...(compactThresholdTokens !== undefined ? { compactThresholdTokens: Math.floor(compactThresholdTokens) } : {}),
+        ...(compactOnIdle !== undefined ? { compactOnIdle: normalizeCompactOnIdleConfig(compactOnIdle) } : {}),
         ...(normalizedSkills !== undefined ? { skills: normalizedSkills } : {}),
-        ...(patch.builtins !== undefined ? { builtins: patch.builtins } : {}),
-        ...(patch.idleTtlSeconds !== undefined ? { idleTtlSeconds: patch.idleTtlSeconds } : {}),
-        ...(patch.tools !== undefined ? { tools: patch.tools } : {}),
-        ...(patch.mcpServers !== undefined ? { mcpServers: patch.mcpServers } : {}),
-        ...(patch.queue !== undefined
-          ? { queue: { mode: patch.queue.mode ?? "each", windowMs: patch.queue.windowMs ?? 0 } }
-          : {}),
-        ...(patch.dreaming !== undefined
-          ? {
-              dreaming: {
-                enabled: patch.dreaming.enabled ?? false,
-                idleSeconds: patch.dreaming.idleSeconds ?? 3600,
-              },
-            }
-          : {}),
-        ...(nextRepoId !== undefined ? { repoId: nextRepoId, lineage: nextLineage ?? null } : {}),
+        ...(queue !== undefined ? { queue: agentQueueConfig(queue) } : {}),
+        ...(dreaming !== undefined ? { dreaming: agentDreamingConfig(dreaming) } : {}),
+        ...(repoId !== undefined ? { repoId: repo?.repoId ?? null, lineage: repo?.lineage ?? null } : {}),
         ...(nextBranch !== undefined ? { branch: nextBranch } : {}),
       });
-
-      if (nextRepoId !== undefined || nextBranch !== undefined) {
-        await tenantStub.updateAgentRepo(
-          entry.id,
-          initResult.config.repoId,
-          initResult.config.branch,
-        );
+      if (repoId !== undefined || nextBranch !== undefined) {
+        await tenantStub.updateAgentRepo(entry.id, config.repoId, config.branch);
       }
-
-      return redactAgentConfigFields(initResult.config as unknown as Record<string, unknown>);
+      return redactAgentConfigFields(config);
     },
-    { scope: "agent:admin" },
   );
 
-  register(
-    "fork_agent",
-    "Fork agent",
+  addTool("fork_agent", "Fork agent", "agent:admin",
     "Fork an existing agent into a new agent with a copy of its configuration, conversation history (optionally up to atSeq), and optionally its CamelFS repository.",
     {
       agent: agentParam,
@@ -2027,7 +1611,6 @@ function createTenantMcpServer(
       atSeq: optional(Schema.Natural).annotate({ description: "Copy messages up to this sequence number (default latest)" }),
       forkRepo: optional(Schema.Boolean).annotate({ description: "Also fork the attached CamelFS repository (default true)" }),
     },
-    addAnn,
     async ({ agent, newKey, key, name, atSeq, forkRepo }) => {
       const { stub } = await resolveAgentOrThrow(agent);
       const targetKey = (newKey ?? key ?? name)?.trim() || undefined;
@@ -2039,27 +1622,20 @@ function createTenantMcpServer(
       const { agentToken: _redactedToken, ...safeFork } = forked;
       return safeFork;
     },
-    { scope: "agent:admin" },
   );
 
-  register(
-    "delete_agent",
-    "Delete agent",
+  destructiveTool("delete_agent", "Delete agent", "agent:admin",
     "Permanently delete an agent, stopping any active run and purging its history. Confirm before deleting. The " +
       "deletion finishes in the background: the result's status is \"deleting\" until then, and statusUrl reports it.",
     { agent: agentParam },
-    destructiveAnn,
     async ({ agent }) => {
       const { entry } = await resolveAgentOrThrow(agent);
       const deletion = await startAgentDeletion(env, { tenantId, agentId: entry.id });
       return { ...deletion, id: entry.id, key: entry.key };
     },
-    { scope: "agent:admin" },
   );
 
-  register(
-    "send_message",
-    "Send message to agent",
+  externalTool("send_message", "Send message to agent", "agent:run",
     "Send a prompt to an agent and wait for its turn to settle (streaming progress when requested). Returns reply text, structured output, usage, filesChanged, and pending inputs if status is input_required.",
     {
       agent: agentParam,
@@ -2071,64 +1647,28 @@ function createTenantMcpServer(
       spendLimitUsd: optional(nonNegativeNumber),
       outputSchema: optional(object),
     },
-    { ...addAnn, openWorldHint: true },
-    async (
-      { agent, message, requestId, whileRunning, wait, maxSteps, spendLimitUsd, outputSchema },
-      extra,
-    ) => {
+    async ({ agent, message, requestId, whileRunning, wait, maxSteps, spendLimitUsd, outputSchema }, extra) => {
       const { entry, stub } = await resolveAgentOrThrow(agent);
       const shouldWait = wait !== false;
 
       const inbox = new AsyncInbox<FollowItem>();
       const socket = shouldWait ? await openAgentEventSocket(stub, inbox) : null;
       try {
-        const runCreds: McpRunCreds =
-          session.kind === "oauth"
-            ? { kind: "oauth", tenantId, grantId: session.grantId }
-            : { kind: "tenant", tenantId, tokenHash: session.tokenHash };
-        const { run } = await startPreparedAgentRun(
-          env,
-          ctx,
-          runCreds,
-          entry.id,
-          {
-            prompt: message,
-            idempotencyKey: requestId,
-            whileRunning,
-            wait: false,
-            maxSteps,
-            spendLimitUsd,
-            outputSchema,
-          },
-        );
+        const run = await startPreparedAgentRun(env, ctx, session, entry.id, {
+          prompt: message, idempotencyKey: requestId, whileRunning, wait: false,
+          maxSteps, spendLimitUsd, outputSchema,
+        });
         if (!shouldWait) {
-          return summarizeRun({ id: entry.id, key: entry.key }, run);
+          return summarizeRun(entry, run);
         }
-        const settled = await followRunWithProgress(stub, run, extra, socket, inbox);
-        if (settled === "aborted") {
-          return {
-            agentId: entry.id,
-            agentKey: entry.key,
-            runId: run.id,
-            status: "cancelled_wait",
-            note: "The MCP call was cancelled; the agent's run continues in the background.",
-          };
-        }
-        return summarizeRun({ id: entry.id, key: entry.key }, settled);
+        return await summarizeSettledRun(entry, stub, run, extra, socket, inbox);
       } finally {
-        try {
-          socket?.close(1000, "done");
-        } catch {
-          // Ignore close errors
-        }
+        closeAgentEventSocket(socket);
       }
     },
-    { scope: "agent:run" },
   );
 
-  register(
-    "get_run",
-    "Get agent run",
+  readTool("get_run", "Get agent run", "agent:read",
     "Fetch a run's status, reply text, structured output, usage, pending inputs, or error. Useful after send_message with wait: false.",
     {
       agent: agentParam,
@@ -2137,53 +1677,31 @@ function createTenantMcpServer(
       byIdempotencyKey: optional(Schema.Boolean).annotate({ description: "Look up runId as an idempotency key (default false unless requestId is used)" }),
       wait: optional(Schema.Boolean).annotate({ description: "Wait for the run to settle if still running (default false)" }),
     },
-    readAnn,
     async ({ agent, runId, requestId, byIdempotencyKey, wait }, extra) => {
-      const lookupId = (runId ?? requestId)?.trim();
-      if (!lookupId) {
-        throw new ApiError(400, "invalid_request", "Provide `runId` or `requestId`");
-      }
+      const lookupId = requiredText(runId ?? requestId, "Provide `runId` or `requestId`");
       const { entry, stub } = await resolveAgentOrThrow(agent);
       const useIdempotencyKey = Boolean(byIdempotencyKey || (!runId && requestId));
       const run = await stub.getRun(lookupId, useIdempotencyKey);
       if (!wait || TERMINAL_STATUSES.has(run.status)) {
-        return summarizeRun({ id: entry.id, key: entry.key }, run);
+        return summarizeRun(entry, run);
       }
       const inbox = new AsyncInbox<FollowItem>();
       const socket = await openAgentEventSocket(stub, inbox);
       try {
-        const settled = await followRunWithProgress(stub, run, extra, socket, inbox);
-        if (settled === "aborted") {
-          return {
-            agentId: entry.id,
-            agentKey: entry.key,
-            runId: run.id,
-            status: "cancelled_wait",
-            note: "The MCP call was cancelled; the agent's run continues in the background.",
-          };
-        }
-        return summarizeRun({ id: entry.id, key: entry.key }, settled);
+        return await summarizeSettledRun(entry, stub, run, extra, socket, inbox);
       } finally {
-        try {
-          socket?.close(1000, "done");
-        } catch {
-          // Ignore close errors
-        }
+        closeAgentEventSocket(socket);
       }
     },
-    { scope: "agent:read" },
   );
 
-  register(
-    "get_history",
-    "Get agent history",
+  readTool("get_history", "Get agent history", "agent:read",
     "Read an agent's conversation messages (role, text, tool calls, tool results).",
     {
       agent: agentParam,
       limit: optional(positiveIntUpTo(500)).annotate({ description: "Maximum messages to return (default 50)" }),
       after: optional(Schema.Natural).annotate({ description: "Return messages after this sequence number" }),
     },
-    readAnn,
     async ({ agent, limit, after }) => {
       const { entry, stub } = await resolveAgentOrThrow(agent);
       const page = await stub.getHistory({ after: after ?? 0, limit: limit ?? 50 });
@@ -2196,15 +1714,11 @@ function createTenantMcpServer(
         messages: page.messages.map(flattenHistoryMessage),
       };
     },
-    { scope: "agent:read" },
   );
 
-  register(
-    "list_inputs",
-    "List pending inputs",
+  readTool("list_inputs", "List pending inputs", "agent:read",
     "List pending approvals and human questions waiting for an answer on an agent.",
     { agent: agentParam },
-    readAnn,
     async ({ agent }) => {
       const { entry, stub } = await resolveAgentOrThrow(agent);
       const runs = await stub.getRunsWithPendingInputs();
@@ -2217,15 +1731,12 @@ function createTenantMcpServer(
         agentId: entry.id,
         agentKey: entry.key,
         inputs,
-        runs: runs.map((r) => summarizeRun({ id: entry.id, key: entry.key }, r)),
+        runs: runs.map((r) => summarizeRun(entry, r)),
       };
     },
-    { scope: "agent:read" },
   );
 
-  register(
-    "answer_input",
-    "Answer pending input",
+  externalDestructiveTool("answer_input", "Answer pending input", "agent:input",
     "Answer a pending approval or human question on an agent and resume its paused run. Supports both v2 (inputId, approved, answer) and v1/alias (id, value) parameters.",
     {
       agent: agentParam,
@@ -2239,12 +1750,8 @@ function createTenantMcpServer(
       }),
       wait: optional(Schema.Boolean).annotate({ description: "Wait for the resumed run to settle (default true)" }),
     },
-    { ...destructiveAnn, openWorldHint: true },
     async ({ agent, inputId, id, approved, answer, value, message, wait }) => {
-      const resolvedInputId = (inputId ?? id)?.trim();
-      if (!resolvedInputId) {
-        throw new ApiError(400, "invalid_request", "Provide `inputId` (or `id`)");
-      }
+      const resolvedInputId = requiredText(inputId ?? id, "Provide `inputId` (or `id`)");
       let resolvedApproved = approved;
       let resolvedAnswer = answer;
       if (resolvedApproved === undefined && resolvedAnswer === undefined && value !== undefined) {
@@ -2262,47 +1769,36 @@ function createTenantMcpServer(
         { approved: resolvedApproved, answer: resolvedAnswer, wait: wait !== false, ...(message !== undefined ? { message } : {}) },
         true,
       );
-      return summarizeRun({ id: entry.id, key: entry.key }, run);
+      return summarizeRun(entry, run);
     },
-    { scope: "agent:input" },
   );
 
-  register(
-    "abort_agent",
-    "Abort agent run",
+  destructiveTool("abort_agent", "Abort agent run", "agent:run",
     "Abort an agent's running turn (and optionally its queued runs). History is kept.",
     {
       agent: agentParam,
       keepQueued: optional(Schema.Boolean).annotate({ description: "Keep queued runs instead of cancelling them" }),
     },
-    destructiveAnn,
     async ({ agent, keepQueued }) => {
       const { entry, stub } = await resolveAgentOrThrow(agent);
       const res = await stub.abortRuns({ keepQueued });
       return { agentId: entry.id, agentKey: entry.key, ...res };
     },
-    { scope: "agent:run" },
   );
 
   // ---- Schedules ----
 
-  register(
-    "list_schedules",
-    "List agent schedules",
+  readTool("list_schedules", "List agent schedules", "agent:read",
     "List cron, interval, and one-shot schedules configured on an agent.",
     { agent: agentParam },
-    readAnn,
     async ({ agent }) => {
       const { entry, stub } = await resolveAgentOrThrow(agent);
       const res = await stub.listSchedules();
       return { agentId: entry.id, agentKey: entry.key, schedules: res.schedules };
     },
-    { scope: "agent:read" },
   );
 
-  register(
-    "add_schedule",
-    "Add agent schedule",
+  externalTool("add_schedule", "Add agent schedule", "agent:admin",
     "Create or upsert a scheduled wake-up on an agent using cron (5-field, UTC by default or in timeZone), intervalSeconds, or one-shot runAt.",
     {
       agent: agentParam,
@@ -2319,7 +1815,6 @@ function createTenantMcpServer(
       timezone: optional(text).annotate({ description: "Alias for timeZone" }),
       enabled: optional(Schema.Boolean).annotate({ description: "Whether the schedule is enabled (default true)" }),
     },
-    { ...addAnn, openWorldHint: true },
     async ({
       agent,
       id,
@@ -2335,10 +1830,7 @@ function createTenantMcpServer(
       timezone,
       enabled,
     }) => {
-      const effectivePrompt = (prompt ?? text)?.trim();
-      if (!effectivePrompt) {
-        throw new ApiError(400, "invalid_request", "`prompt` (or `text`) is required");
-      }
+      const effectivePrompt = requiredText(prompt ?? text, "`prompt` (or `text`) is required");
       const { entry, stub } = await resolveAgentOrThrow(agent);
       const schedule = await stub.createSchedule({
         ...(id ?? name ? { id: (id ?? name)!.trim() } : {}),
@@ -2353,81 +1845,46 @@ function createTenantMcpServer(
       });
       return { agentId: entry.id, agentKey: entry.key, ...schedule };
     },
-    { scope: "agent:admin" },
   );
 
-  register(
-    "delete_schedule",
-    "Delete agent schedule",
+  destructiveTool("delete_schedule", "Delete agent schedule", "agent:admin",
     "Delete a schedule from an agent by scheduleId.",
     {
       agent: agentParam,
       scheduleId: nonEmptyText.annotate({ description: "Schedule ID (sch_... or custom id)" }),
     },
-    destructiveAnn,
     async ({ agent, scheduleId }) => {
       const { entry, stub } = await resolveAgentOrThrow(agent);
       await stub.deleteSchedule(scheduleId.trim());
       return { agentId: entry.id, agentKey: entry.key, scheduleId: scheduleId.trim(), deleted: true };
     },
-    { scope: "agent:admin" },
   );
 
   // ---- CamelFS Repositories ----
 
   const repoIdParam = nonEmptyText.annotate({ description: "CamelFS repository ID" });
 
-  register(
-    "list_repos",
-    "List repositories",
+  readTool("list_repos", "List repositories", "repo:read",
     "List the account's versioned CamelFS repositories with pagination and optional prefix filtering.",
     {
       limit: optional(positiveIntUpTo(200)).annotate({ description: "Maximum repositories to return (default 50, max 200)" }),
       cursor: optional(text).annotate({ description: "Pagination cursor from a previous list_repos call" }),
       prefix: optional(text).annotate({ description: "Filter repositories whose repoId or name starts with this prefix" }),
     },
-    readAnn,
     async ({ limit, cursor, prefix }) => {
-      const pageLimit = Math.min(200, Math.max(1, Math.floor(limit ?? 50)));
-      const offset = parseMcpCursor(cursor);
+      const page = pageWindow(limit, cursor);
       const cleanPrefix = prefix?.trim() || undefined;
-
-      const raw = (await tenantStub.listRepos({
-        limit: pageLimit,
-        cursor: offset > 0 ? String(offset) : undefined,
-        prefix: cleanPrefix,
-      })) as unknown;
-
-      // Fallback for warm deferred TenantDOs that ignore the options arg and return RepoRecord[].
-      if (Array.isArray(raw)) {
-        const filtered = (raw as RepoRecord[]).filter((r) => {
-          if (!cleanPrefix) return true;
-          return r.repoId.startsWith(cleanPrefix) || r.name.startsWith(cleanPrefix);
-        });
-        const total = filtered.length;
-        const repos = filtered.slice(offset, offset + pageLimit);
-        const nextOffset = offset + repos.length;
-        return {
-          repos,
-          ...(nextOffset < total ? { nextCursor: String(nextOffset) } : {}),
-          total,
-        };
-      }
-
-      const page = raw as { repos: RepoRecord[]; nextCursor?: string; total?: number };
-      const repos = Array.isArray(page.repos) ? page.repos.slice(0, pageLimit) : [];
-      return {
-        repos,
-        ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
-        ...(typeof page.total === "number" ? { total: page.total } : {}),
-      };
+      const raw = await tenantStub.listRepos({ limit: page.limit, cursor: page.cursor, prefix: cleanPrefix });
+      const { items: repos, ...metadata } = Array.isArray(raw)
+        ? legacyPage(raw.filter((repo) =>
+            !cleanPrefix || repo.repoId.startsWith(cleanPrefix) || repo.name.startsWith(cleanPrefix),
+          ), page.offset, page.limit)
+        : currentPage(raw.repos, raw, page.limit);
+      return { repos, ...metadata };
     },
-    { scope: "repo:read" },
   );
 
-  register(
-    "list_files",
-    "List repository files",
+  readTool("list_files", "List repository files", "repo:read",
     "List files and directories in a CamelFS repository.",
     {
       repoId: repoIdParam,
@@ -2436,7 +1893,6 @@ function createTenantMcpServer(
       recursive: optional(Schema.Boolean).annotate({ description: "List recursively (default true)" }),
       glob: optional(text).annotate({ description: "Optional glob filter" }),
     },
-    readAnn,
     async ({ repoId, path, at, recursive, glob }) => {
       const repo = await tenantStub.getRepo(repoId);
       return cfs.ls(repo.lineage, {
@@ -2446,12 +1902,9 @@ function createTenantMcpServer(
         glob,
       });
     },
-    { scope: "repo:read" },
   );
 
-  register(
-    "read_file",
-    "Read repository file",
+  readTool("read_file", "Read repository file", "repo:read",
     "Read a file from a CamelFS repository.",
     {
       repoId: repoIdParam,
@@ -2460,7 +1913,6 @@ function createTenantMcpServer(
       offset: optional(Schema.Natural),
       limit: optional(positiveInt),
     },
-    readAnn,
     async ({ repoId, path, at, offset, limit }) => {
       const repo = await tenantStub.getRepo(repoId);
       return cfs.read(repo.lineage, {
@@ -2470,12 +1922,9 @@ function createTenantMcpServer(
         limit,
       });
     },
-    { scope: "repo:read" },
   );
 
-  register(
-    "write_file",
-    "Write repository file",
+  destructiveTool("write_file", "Write repository file", "repo:write",
     "Write or update a file in a CamelFS repository, creating a new commit.",
     {
       repoId: repoIdParam,
@@ -2486,7 +1935,6 @@ function createTenantMcpServer(
       message: optional(text).annotate({ description: "Commit message" }),
       expectedCommit: optional(text).annotate({ description: "Optional optimistic concurrency commit hash" }),
     },
-    destructiveAnn,
     async ({ repoId, path, content, base64, ref, message, expectedCommit }) => {
       if (content === undefined && base64 === undefined) {
         throw new ApiError(400, "invalid_request", "Provide either `content` or `base64`");
@@ -2502,12 +1950,9 @@ function createTenantMcpServer(
       await tenantStub.updateRepoCommit(repo.repoId, out.commit);
       return out;
     },
-    { scope: "repo:write" },
   );
 
-  register(
-    "grep_files",
-    "Search repository files",
+  readTool("grep_files", "Search repository files", "repo:read",
     "Search for a pattern across files in a CamelFS repository.",
     {
       repoId: repoIdParam,
@@ -2516,7 +1961,6 @@ function createTenantMcpServer(
       at: optional(text).annotate({ description: "Ref or commit (default repo defaultRef)" }),
       maxMatches: optional(positiveIntUpTo(500)),
     },
-    readAnn,
     async ({ repoId, pattern, pathPrefix, at, maxMatches }) => {
       const repo = await tenantStub.getRepo(repoId);
       return cfs.grep(repo.lineage, {
@@ -2526,7 +1970,6 @@ function createTenantMcpServer(
         maxMatches,
       });
     },
-    { scope: "repo:read" },
   );
 
   return {
@@ -2575,83 +2018,36 @@ export async function servePerAgentMcp(
       return mcpUnauthorized(request, resourceOrigin, idOrKey);
     }
     const tenantStub = getTenantStub(env, oauth.tenantId);
-    const [profile] = await Promise.all([tenantStub.getProfile(), tenantStub.assertAccountAccess()]);
-    if (!profile) {
-      return mcpUnauthorized(request, resourceOrigin, idOrKey);
-    }
+    if (!await checkedOAuthProfile(tenantStub)) return mcpUnauthorized(request, resourceOrigin, idOrKey);
     const oauthAuth: AuthContext = {
-      kind: "oauth",
-      tenantId: oauth.tenantId,
-      keyId: oauth.grantId,
-      scopes: oauth.scopes,
+      kind: "oauth", tenantId: oauth.tenantId, keyId: oauth.grantId, scopes: oauth.scopes,
     };
     if (!hasScope(oauthAuth, "agent:run")) {
-      return Response.json(
-        {
-          error: "forbidden",
-          error_description: "OAuth token lacks required scope for agent MCP access",
-        },
-        { status: 403, headers: AGENT_MCP_CORS },
-      );
+      return mcpForbidden("OAuth token lacks required scope for agent MCP access");
     }
     const resolved = resolvedFromAudience !== undefined ? resolvedFromAudience : await tenantStub.resolveAgent(idOrKey);
-    if (!resolved) {
-      return Response.json(
-        { error: { code: "agent_not_found", message: `Agent '${idOrKey}' not found` } },
-        { status: 404, headers: AGENT_MCP_CORS },
-      );
-    }
-    runCreds = { kind: "oauth", tenantId: oauth.tenantId, grantId: oauth.grantId };
+    if (!resolved) return mcpApiError(404, "agent_not_found", `Agent '${idOrKey}' not found`);
+    runCreds = { kind: "oauth", tenantId: oauth.tenantId };
     auth = oauthAuth;
     agentId = resolved.id;
     trustedResponder = parseOAuthResourceTarget(oauth.resource, env).kind !== "agent";
   } else {
-    let creds: Awaited<ReturnType<typeof parseRequestCredentials>>;
-    try {
-      creds = await parseRequestCredentials(env, request);
-    } catch (err) {
-      const apiErr = extractApiError(err);
-      if (apiErr?.status === 401) {
-        return mcpUnauthorized(request, resourceOrigin, idOrKey);
-      }
-      throw err;
-    }
-
-    if (creds.kind !== "tenant" && creds.kind !== "agent") {
-      return mcpUnauthorized(request, resourceOrigin, idOrKey);
-    }
+    const creds = await parseMcpCredentials(env, request);
+    if (!creds || creds.kind === "admin") return mcpUnauthorized(request, resourceOrigin, idOrKey);
 
     let prep: Awaited<ReturnType<ReturnType<typeof getTenantStub>["authorizeAndPrepareRun"]>>;
     try {
-      prep = await getTenantStub(env, creds.tenantId).authorizeAndPrepareRun({
-        credKind: creds.kind,
-        tokenHash: creds.tokenHash,
-        agentIdFromToken: creds.kind === "agent" ? creds.agentId : undefined,
-        idOrKey,
-        defaultModel: env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
-        operation: "run",
-        includeProviderCredentials: false,
-      });
+      prep = await prepareAgentRun(env, creds, idOrKey, "run");
     } catch (err) {
       const apiErr = extractApiError(err);
       if (apiErr?.status === 401) {
         return mcpUnauthorized(request, resourceOrigin, idOrKey);
       }
-      if (apiErr) {
-        return Response.json(
-          { error: { code: apiErr.code, message: apiErr.message } },
-          { status: apiErr.status, headers: AGENT_MCP_CORS },
-        );
-      }
+      if (apiErr) return mcpApiError(apiErr.status, apiErr.code, apiErr.message);
       throw err;
     }
 
-    runCreds = {
-      kind: creds.kind,
-      tenantId: creds.tenantId,
-      tokenHash: creds.tokenHash,
-      agentId: creds.kind === "agent" ? creds.agentId : undefined,
-    };
+    runCreds = creds;
     auth = prep.auth;
     agentId = prep.agentId;
     trustedResponder = creds.kind === "tenant";
@@ -2672,29 +2068,13 @@ export async function servePerAgentMcp(
   );
   if (elicitationReplies.length > 0) {
     if (!hasScope(auth, "agent:input")) {
-      return Response.json(
-        {
-          error: {
-            code: "forbidden",
-            message: "Missing required scope: agent:input",
-          },
-        },
-        { status: 403, headers: AGENT_MCP_CORS },
-      );
+      return mcpApiError(403, "forbidden", "Missing required scope: agent:input");
     }
     for (const reply of elicitationReplies) {
       const pending = waitingElicitations.get(reply.id);
       if (pending?.agentId === agentId) {
         if (pending.requireTrusted && !trustedResponder) {
-          return Response.json(
-            {
-              error: {
-                code: "forbidden",
-                message: "A tenant credential must respond to signed tool inputs",
-              },
-            },
-            { status: 403, headers: AGENT_MCP_CORS },
-          );
+          return mcpApiError(403, "forbidden", "A tenant credential must respond to signed tool inputs");
         }
         pending.reply(reply, trustedResponder);
         continue;
@@ -2833,12 +2213,11 @@ async function conversePerAgent(opts: {
   try {
     let run: RunRecord;
     try {
-      const started = await startPreparedAgentRun(env, ctx, creds, agentId, {
+      run = await startPreparedAgentRun(env, ctx, creds, agentId, {
         prompt: text,
         idempotencyKey: requestId,
         wait: false,
       });
-      run = started.run;
     } catch (err) {
       const apiErr = extractApiError(err);
       if (apiErr?.status === 429) {
@@ -2968,10 +2347,6 @@ async function conversePerAgent(opts: {
     for (const id of askedIds) {
       waitingElicitations.delete(`${ELICIT_PREFIX}${id}`);
     }
-    try {
-      socket?.close(1000, "done");
-    } catch {
-      // Ignore close errors
-    }
+    closeAgentEventSocket(socket);
   }
 }

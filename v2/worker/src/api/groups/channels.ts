@@ -1,6 +1,6 @@
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import { getAgentStub } from "../../agent-do.ts";
-import { assertTenantScope, authenticateRequest } from "../../auth.ts";
 import {
   channelEmailDomain,
   channelEvents,
@@ -19,12 +19,11 @@ import {
 } from "../../channels.ts";
 import { bridgeEvents } from "../../sse-bridge.ts";
 import { ApiError, type Env } from "../../types.ts";
-import { route } from "../routes.ts";
-import { readBoundedRequestText, readJson, webJson } from "../support.ts";
+import { route, tenantAuth, type RouteInput } from "../routes.ts";
+import { readBoundedRequestText, readJson, requestQuery, webJson } from "../support.ts";
 
 async function channelAuth(env: Env, request: Request) {
-  const auth = await authenticateRequest(env, request, { allowAdmin: true });
-  assertTenantScope(auth);
+  const auth = await tenantAuth(env, request, undefined, { allowAdmin: true });
   if (!auth.tenantId.trim()) throw new ApiError(400, "invalid_request", "X-Tenant-Id is required");
   return auth;
 }
@@ -36,9 +35,7 @@ async function receiveInbound(env: Env, request: Request, channelId: string, isL
   let authedTenantId: string | undefined;
   if (request.headers.get("Authorization")) {
     try {
-      const auth = await authenticateRequest(env, request);
-      assertTenantScope(auth);
-      authedTenantId = auth.tenantId;
+      authedTenantId = (await tenantAuth(env, request)).tenantId;
     } catch (error) {
       // A webhook may use Authorization for its own token or HMAC. Invalid
       // CamelRun credentials retain their error on every other channel.
@@ -71,9 +68,21 @@ async function receiveInbound(env: Env, request: Request, channelId: string, isL
   return webJson(out, typeof out.challenge === "string" ? 200 : 202);
 }
 
+type ChannelAuth = Awaited<ReturnType<typeof channelAuth>>;
+
+function channelRoute<const Path extends `/v2/channels${"" | `/${string}`}`>(
+  method: "GET" | "POST" | "PATCH" | "DELETE",
+  path: Path,
+  handle: (input: RouteInput<Path> & { auth: ChannelAuth }) => Response | Promise<Response>,
+) {
+  return route(method, path, async (input) =>
+    handle({ ...input, auth: await channelAuth(input.env, input.request) }));
+}
+
+const isDigits = Schema.is(Schema.String.check(Schema.isPattern(/^\d+$/)));
+
 export const channelsRoutes = Layer.mergeAll(
-  route("POST", "/v2/channels", async ({ request, env }) => {
-    const auth = await channelAuth(env, request);
+  channelRoute("POST", "/v2/channels", async ({ request, env, auth }) => {
     const body = await readJson<ChannelCreateBody>(request);
     if (body.id !== undefined && auth.kind !== "admin") {
       throw new ApiError(403, "forbidden", "Only an admin can specify a channel ID");
@@ -81,44 +90,37 @@ export const channelsRoutes = Layer.mergeAll(
     const created = await createChannelRecord(env, auth.tenantId, body, request);
     return webJson(created, 201);
   }),
-  route("GET", "/v2/channels", async ({ request, env }) => {
-    const auth = await channelAuth(env, request);
+  channelRoute("GET", "/v2/channels", async ({ request, env, auth }) => {
     const channels = await listChannelRecords(env, auth.tenantId, request);
     return webJson({ channels, emailDomain: channelEmailDomain(env) });
   }),
-  route("GET", "/v2/channels/:id", async ({ request, env, params }) => {
-    const auth = await channelAuth(env, request);
+  channelRoute("GET", "/v2/channels/:id", async ({ request, env, params, auth }) => {
     return webJson(await getChannelRecord(env, auth.tenantId, params.id, request));
   }),
-  route("PATCH", "/v2/channels/:id", async ({ request, env, params }) => {
-    const auth = await channelAuth(env, request);
+  channelRoute("PATCH", "/v2/channels/:id", async ({ request, env, params, auth }) => {
     const body = await readJson<ChannelCreateBody & { status?: "active" | "disabled" }>(request);
     return webJson(await updateChannelRecord(env, auth.tenantId, params.id, body, request));
   }),
-  route("DELETE", "/v2/channels/:id", async ({ request, env, params }) => {
-    const auth = await channelAuth(env, request);
+  channelRoute("DELETE", "/v2/channels/:id", async ({ env, params, auth }) => {
     const result = await deleteChannelRecord(env, auth.tenantId, params.id);
     if (!result.deleted) {
       throw new ApiError(404, "not_found", "Channel not found");
     }
     return webJson(result);
   }),
-  route("POST", "/v2/channels/:id/pair", async ({ request, env, params }) => {
-    const auth = await channelAuth(env, request);
+  channelRoute("POST", "/v2/channels/:id/pair", async ({ env, params, auth }) => {
     return webJson(await pairChannel(env, auth.tenantId, params.id), 201);
   }),
-  route("GET", "/v2/channels/:id/events", async ({ request, env, params }) => {
-    const auth = await channelAuth(env, request);
-    const search = new URL(request.url).searchParams;
+  channelRoute("GET", "/v2/channels/:id/events", async ({ request, env, params, auth }) => {
+    const search = requestQuery(request);
     const limit = Number(search.get("limit") ?? "100");
     const before = search.get("before");
     return webJson(await channelEvents(env, auth.tenantId, params.id, {
       limit: Number.isFinite(limit) ? limit : 100,
-      ...(before && /^\d+$/.test(before) ? { before: Number(before) } : {}),
+      ...(isDigits(before) ? { before: Number(before) } : {}),
     }));
   }),
-  route("POST", "/v2/channels/:id/test", async ({ request, env, params }) => {
-    const auth = await channelAuth(env, request);
+  channelRoute("POST", "/v2/channels/:id/test", async ({ request, env, params, auth }) => {
     const body = await readJson<{ text?: unknown }>(request).catch((): { text?: unknown } => ({}));
     return webJson(await testChannel(env, auth.tenantId, params.id, body.text));
   }),

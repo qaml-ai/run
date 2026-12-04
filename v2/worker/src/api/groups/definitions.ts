@@ -2,17 +2,17 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type { HttpServerRequest } from "effect/http";
 import { HttpApiBuilder, HttpApiEndpoint, HttpApiGroup, OpenApi } from "effect/http-api";
-import { WorkerEnv } from "../../effect/config.ts";
 import { languageInput } from "../../lib/language.ts";
 import { normalizeWebTools } from "../../lib/web-tool-policy.ts";
 import { redactDefinition, restoreDefinitionForWrite } from "../../lib/redact.ts";
 import { normalizeBrowserConfig } from "../../browser.ts";
 import { normalizeSearchConfig } from "../../pi/web-search.ts";
-import { getTenantStub, isMissingRpcMethod } from "../../tenant-rpc.ts";
+import { getTenantStub } from "../../tenant-rpc.ts";
 import { ApiError, normalizeCompactOnIdleConfig, type AgentUpsertInput } from "../../types.ts";
+import { normalizeAgentField } from "../agent-upsert.ts";
 import type { CamelRunApi } from "../contract.ts";
-import { CamelRunAuthMiddleware, CurrentAuth, TenantScope } from "../middleware.ts";
-import { apiErrors, json, legacy, optionalQuery, query, readJson } from "../support.ts";
+import { CamelRunAuthMiddleware, TenantScope, tenantRequest, tenantRpc } from "../middleware.ts";
+import { apiErrors, createOnlyRequested, createOnlyRpcError, json, legacy, optionalQuery, query, readJson } from "../support.ts";
 
 const collection = "/v2/definitions";
 const item = "/v2/definitions/:slug";
@@ -42,86 +42,45 @@ export const DefinitionsGroup = HttpApiGroup.make("definitions").add(
 ).middleware(CamelRunAuthMiddleware);
 
 function normalizeDefinition(config: AgentUpsertInput) {
-  if (config.language !== undefined) {
-    const normalizedLanguage = languageInput(config.language);
-    if (normalizedLanguage === null) {
-      delete config.language;
-    } else {
-      config.language = normalizedLanguage;
-    }
-  }
-  if (config.browser !== undefined) {
-    const normalized = normalizeBrowserConfig(config.browser);
-    if (normalized === null) delete config.browser;
-    else config.browser = normalized;
-  }
-  if (config.search !== undefined) {
-    const normalized = normalizeSearchConfig(config.search);
-    if (normalized === null) delete config.search;
-    else config.search = normalized;
-  }
+  normalizeAgentField(config, "language", languageInput, true);
+  normalizeAgentField(config, "browser", normalizeBrowserConfig, true);
+  normalizeAgentField(config, "search", normalizeSearchConfig, true);
   // Validated here too: a delegated child applies its definition's lists as stored (combineWebTools).
-  if (config.webTools !== undefined) {
-    const normalized = normalizeWebTools(config.webTools);
-    if (normalized === null) delete config.webTools;
-    else config.webTools = normalized;
-  }
-  if (config.compactOnIdle !== undefined) {
-    const normalized = normalizeCompactOnIdleConfig(config.compactOnIdle);
-    if (normalized === null || normalized === undefined) {
-      delete config.compactOnIdle;
-    } else {
-      config.compactOnIdle = normalized;
-    }
-  }
+  normalizeAgentField(config, "webTools", normalizeWebTools, true);
+  normalizeAgentField(config, "compactOnIdle", normalizeCompactOnIdleConfig, true);
   return config;
 }
 
 export function definitionsHandlers(api: typeof CamelRunApi) {
   return HttpApiBuilder.group(api, "definitions", (group) => group
     .handleRaw("putDefinition", Effect.fn("Definitions.put")(function* ({ request, params: { slug } }: { request: HttpServerRequest.HttpServerRequest; params: { slug: string } }) {
-      const env = yield* WorkerEnv;
-      const { tenantId } = yield* CurrentAuth;
+      const { env, auth: { tenantId } } = yield* tenantRequest;
       return yield* legacy(async () => {
         if (!tenantId.trim()) throw new ApiError(400, "invalid_request", "X-Tenant-Id is required");
-        const ifNoneMatch = request.headers["if-none-match"];
-        if (ifNoneMatch !== undefined && ifNoneMatch.trim() !== "*") {
-          throw new ApiError(400, "invalid_request", "`If-None-Match` must be `*` (create only); this API has no ETags");
-        }
+        const createOnly = createOnlyRequested(request.headers["if-none-match"]);
         const config = normalizeDefinition(await readJson<AgentUpsertInput>(request));
         const tenant = getTenantStub(env, tenantId);
         const restored = await restoreDefinitionForWrite(tenant, slug, config, query(request, "secretsFrom"));
-        const saved = ifNoneMatch === undefined
-          ? await tenant.upsertDefinition(slug, restored)
-          : await tenant.createDefinition(slug, restored).catch(error => {
-            if (isMissingRpcMethod(error, "createDefinition")) {
-              throw new ApiError(503, "create_only_unavailable", "Create-only writes aren't available on this account yet, so nothing was saved. Try again later today.");
-            }
-            throw error;
-          });
+        const saved = createOnly
+          ? await tenant.createDefinition(slug, restored).catch(error => createOnlyRpcError(error, "createDefinition"))
+          : await tenant.upsertDefinition(slug, restored);
         return json(redactDefinition(saved));
       });
     }))
     .handle("listDefinitions", Effect.fn("Definitions.list")(function* () {
-      const env = yield* WorkerEnv;
-      const { tenantId } = yield* CurrentAuth;
-      const definitions = yield* legacy(() => getTenantStub(env, tenantId).listDefinitions());
+      const definitions = yield* tenantRpc((tenant) => tenant.listDefinitions());
       return json({ definitions: definitions.map(redactDefinition) });
     }))
     .handle("getDefinition", Effect.fn("Definitions.get")(function* ({ params: { slug } }: { params: { slug: string } }) {
-      const env = yield* WorkerEnv;
-      const { tenantId } = yield* CurrentAuth;
-      return yield* legacy(async () => {
-        const definition = await getTenantStub(env, tenantId).getDefinition(slug);
+      return yield* tenantRpc(async (tenant) => {
+        const definition = await tenant.getDefinition(slug);
         if (!definition) throw new ApiError(404, "not_found", `Definition '${slug}' not found`);
         return json(redactDefinition(definition));
       });
     }))
     .handle("deleteDefinition", Effect.fn("Definitions.delete")(function* ({ params: { slug } }: { params: { slug: string } }) {
-      const env = yield* WorkerEnv;
-      const { tenantId } = yield* CurrentAuth;
-      return yield* legacy(async () => {
-        if (!await getTenantStub(env, tenantId).deleteDefinition(slug)) {
+      return yield* tenantRpc(async (tenant) => {
+        if (!await tenant.deleteDefinition(slug)) {
           throw new ApiError(404, "not_found", `Definition '${slug}' not found`);
         }
         return json({ deleted: true });

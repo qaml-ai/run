@@ -1,6 +1,7 @@
+import * as Schema from "effect/Schema";
 import { startAgentDeletion } from "../agent-deletion.ts";
 import { getAgentStub } from "../agent-do.ts";
-import type { parseRequestCredentials } from "../auth.ts";
+import type { ParsedRequestCredentials } from "../auth.ts";
 import { normalizeBrowserConfig } from "../browser.ts";
 import { ensureSandboxEnvironment } from "../camelfs/environments.ts";
 import { mintAgentToken, openSecret, randomId, sealSecret, vaultSecret } from "../crypto.ts";
@@ -23,16 +24,11 @@ import { normalizeWorkspaceAccess } from "../lib/workspace-access.ts";
 import { concreteModelId, DEFAULT_MODEL_ID } from "../pi/models.ts";
 import { normalizeSearchConfig } from "../pi/web-search.ts";
 import { normalizeSkillSelectors } from "../skills.ts";
+import { requestsDefaultModel } from "../starter-credit.ts";
 import { getTenantStub } from "../tenant-do.ts";
-import { correctDefaultModelSnapshot, isMissingRpcMethod } from "../tenant-rpc.ts";
+import { correctDefaultModelSnapshot } from "../tenant-rpc.ts";
 import { ApiError, extractApiError, normalizeCompactOnIdleConfig, type AgentUpsertInput, type Env } from "../types.ts";
-
-function createOnlyRpcError(error: unknown, method: string): never {
-  if (isMissingRpcMethod(error, method)) {
-    throw new ApiError(503, "create_only_unavailable", "Create-only writes aren't available on this account yet, so nothing was saved. Try again later today.");
-  }
-  throw error;
-}
+import { createOnlyRpcError } from "./support.ts";
 
 /** Options for `upsertKeyedAgent`: the route's create-only flag, and what the Managed Agents facade passes (see `compat/anthropic/routes.ts`). */
 export interface UpsertKeyedAgentOptions {
@@ -53,6 +49,97 @@ export interface UpsertKeyedAgentOptions {
   egressSecrets?: EgressSecretBinding[] | null;
 }
 
+type TenantStub = ReturnType<typeof getTenantStub>;
+type PrepareAgentParams = Parameters<TenantStub["authorizeAndPrepareAgent"]>[0];
+type PreparedAgent = Omit<Awaited<ReturnType<TenantStub["authorizeAndPrepareAgent"]>>, "followsDefault"> & {
+  followsDefault?: boolean;
+};
+
+export async function resolveTenantDefaultModel(env: Env, tenant: TenantStub): Promise<string> {
+  return (await tenant.getMe()).defaultModel ?? env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID;
+}
+
+export function normalizeAgentField<K extends keyof AgentUpsertInput, T extends AgentUpsertInput[K]>(
+  input: AgentUpsertInput,
+  key: K,
+  decode: (raw: unknown) => T,
+  omitNull = false,
+): T | undefined {
+  const raw = input[key];
+  if (raw === undefined) return undefined;
+  const decoded = decode(raw);
+  if (omitNull && decoded == null) delete input[key];
+  else input[key] = decoded;
+  return decoded;
+}
+
+const positiveThreshold = Schema.is(Schema.Finite.check(Schema.isGreaterThan(0)));
+
+function compactThreshold(raw: unknown): number {
+  if (!positiveThreshold(raw)) {
+    throw new ApiError(400, "invalid_request", "`compactThresholdTokens` must be a positive number");
+  }
+  return Math.floor(raw);
+}
+
+export function agentQueueConfig(input: AgentUpsertInput["queue"]) {
+  return input ? { mode: input.mode ?? "each", windowMs: input.windowMs ?? 0 } : undefined;
+}
+
+export function agentDreamingConfig(input: AgentUpsertInput["dreaming"]) {
+  return input ? { enabled: input.enabled ?? false, idleSeconds: input.idleSeconds ?? 3600 } : undefined;
+}
+
+type HostedMcpCredentials = Extract<ParsedRequestCredentials, { kind: "tenant" }>
+  | { kind: "oauth"; tenantId: string };
+
+type UpsertResult = { body: Record<string, unknown> & { id: string }; status: 200 | 201 };
+
+/** OAuth grants have already been authorized for tenant MCP. TenantDO's prepare RPC takes API keys and agent tokens. */
+async function prepareOAuthAgent(
+  env: Env,
+  tenant: TenantStub,
+  tenantId: string,
+  params: Pick<PrepareAgentParams, "key" | "input" | "candidateAgentId" | "candidateTokenHash" | "candidateSealedToken">,
+): Promise<Omit<PreparedAgent, "balanceUsd"> & { balanceUsd?: undefined }> {
+  const { key, input, candidateAgentId, candidateTokenHash, candidateSealedToken } = params;
+  let definitionConfig: AgentUpsertInput | null = null;
+  if (input.definition) {
+    const definition = await tenant.getDefinition(input.definition);
+    if (!definition) throw new ApiError(404, "definition_not_found", `Definition '${input.definition}' not found`);
+    definitionConfig = definition.config;
+  }
+  const existing = await tenant.resolveAgent(key);
+  const agentId = existing?.id ?? candidateAgentId;
+  const requestedModel = input.model ?? definitionConfig?.model ?? existing?.model;
+  const followsDefault = requestsDefaultModel(requestedModel);
+  const model = followsDefault ? await resolveTenantDefaultModel(env, tenant) : requestedModel!;
+  const repoId = input.repoId !== undefined ? input.repoId : definitionConfig?.repoId ?? existing?.repoId ?? null;
+  const branch = input.branch ?? definitionConfig?.branch ?? existing?.branch ?? "refs/heads/main";
+  const lineage = repoId ? (await tenant.getRepo(repoId)).lineage : null;
+  const definitionSlug = input.definition ?? existing?.definition ?? null;
+  const keyScope = input.keyScope !== undefined ? input.keyScope : definitionConfig?.keyScope;
+  await tenant.upsertAgentIndex({
+    id: agentId,
+    key,
+    tokenHash: existing?.tokenHash ?? candidateTokenHash,
+    sealedToken: existing?.sealedToken ?? candidateSealedToken,
+    model: followsDefault ? "camelrun/default" : model,
+    keyScope,
+    repoId,
+    branch,
+    definitionSlug,
+  });
+  return {
+    agentId, tenantId, model, followsDefault, repoId, lineage, branch, definitionSlug, definitionConfig,
+    defaultModel: followsDefault ? model : undefined,
+    keyScope: keyScope ?? null,
+    created: !existing,
+    canReceiveAgentToken: false,
+    slotAcquired: false,
+  };
+}
+
 /**
  * `PUT /v2/agents/:key` after its credentials are parsed: the route and the Managed Agents facade both call this, so
  * the facade's session creation runs the same validation and authorization without a second HTTP pass.
@@ -60,37 +147,44 @@ export interface UpsertKeyedAgentOptions {
 export async function upsertKeyedAgent(
   env: Env,
   executionCtx: Pick<ExecutionContext, "waitUntil">,
-  creds: Awaited<ReturnType<typeof parseRequestCredentials>>,
+  creds: ParsedRequestCredentials,
   key: string,
   input: AgentUpsertInput,
   opts: UpsertKeyedAgentOptions = {},
-): Promise<{ body: Record<string, unknown> & { id: string }; status: 200 | 201 }> {
+): Promise<UpsertResult> {
+  return upsertAgent(env, executionCtx, creds, key, input, opts);
+}
+
+export function upsertHostedMcpAgent(
+  env: Env,
+  executionCtx: Pick<ExecutionContext, "waitUntil">,
+  creds: HostedMcpCredentials,
+  key: string,
+  input: AgentUpsertInput,
+): Promise<UpsertResult> {
+  return upsertAgent(env, executionCtx, creds, key, input, {}, true);
+}
+
+async function upsertAgent(
+  env: Env,
+  executionCtx: Pick<ExecutionContext, "waitUntil">,
+  creds: ParsedRequestCredentials | HostedMcpCredentials,
+  key: string,
+  input: AgentUpsertInput,
+  opts: UpsertKeyedAgentOptions,
+  hostedMcp = false,
+): Promise<UpsertResult> {
   if (input.engine !== undefined && input.engine !== "pi") {
     throw new ApiError(400, "invalid_request", "`engine` must be 'pi'");
   }
-  const normalizedInputLanguage =
-    input.language !== undefined ? languageInput(input.language) : undefined;
-  if (normalizedInputLanguage !== undefined) {
-    input.language = normalizedInputLanguage;
-  }
-  if (input.skills !== undefined) {
-    input.skills = normalizeSkillSelectors(input.skills);
-  }
-  if (input.approvalRequired !== undefined) {
-    input.approvalRequired = normalizeApprovalRequired(input.approvalRequired);
-  }
-  if (input.builtinTools !== undefined) {
-    input.builtinTools = normalizeBuiltinTools(input.builtinTools);
-  }
-  if (input.network !== undefined) {
-    input.network = normalizeNetworkPolicy(input.network);
-  }
-  if (input.webTools !== undefined) {
-    input.webTools = normalizeWebTools(input.webTools);
-  }
-  if (input.workspace !== undefined && input.workspace !== null) {
-    input.workspace = normalizeWorkspaceAccess(input.workspace);
-  }
+  if (hostedMcp) normalizeAgentField(input, "skills", normalizeSkillSelectors);
+  const normalizedInputLanguage = normalizeAgentField(input, "language", languageInput);
+  if (!hostedMcp) normalizeAgentField(input, "skills", normalizeSkillSelectors);
+  normalizeAgentField(input, "approvalRequired", normalizeApprovalRequired);
+  normalizeAgentField(input, "builtinTools", normalizeBuiltinTools);
+  normalizeAgentField(input, "network", normalizeNetworkPolicy);
+  normalizeAgentField(input, "webTools", normalizeWebTools);
+  if (input.workspace !== null) normalizeAgentField(input, "workspace", normalizeWorkspaceAccess);
   if (input.sandbox !== undefined) {
     // `sandbox` is the environment and the VM's instance type, set together (lib/agent-policy.ts splits them).
     const split = splitSandboxInput(input.sandbox);
@@ -101,32 +195,13 @@ export async function upsertKeyedAgent(
       throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
     }
   }
-  if (input.delegateRoster !== undefined) {
-    input.delegateRoster = normalizeDelegateRoster(input.delegateRoster);
-  }
-  if (input.browser !== undefined) {
-    input.browser = normalizeBrowserConfig(input.browser);
-  }
-  if (input.search !== undefined) {
-    input.search = normalizeSearchConfig(input.search);
-  }
-  if (input.compactThresholdTokens !== undefined) {
-    if (
-      typeof input.compactThresholdTokens !== "number" ||
-      !Number.isFinite(input.compactThresholdTokens) ||
-      input.compactThresholdTokens <= 0
-    ) {
-      throw new ApiError(400, "invalid_request", "`compactThresholdTokens` must be a positive number");
-    }
-    input.compactThresholdTokens = Math.floor(input.compactThresholdTokens);
-  }
-  const normalizedInputCompactOnIdle =
-    input.compactOnIdle !== undefined
-      ? normalizeCompactOnIdleConfig(input.compactOnIdle)
-      : undefined;
-  if (normalizedInputCompactOnIdle !== undefined) {
-    input.compactOnIdle = normalizedInputCompactOnIdle;
-  }
+  normalizeAgentField(input, "delegateRoster", normalizeDelegateRoster);
+  normalizeAgentField(input, "browser", normalizeBrowserConfig);
+  normalizeAgentField(input, "search", normalizeSearchConfig);
+  normalizeAgentField(input, "compactThresholdTokens", compactThreshold);
+  const normalizedInputCompactOnIdle = hostedMcp
+    ? undefined
+    : normalizeAgentField(input, "compactOnIdle", normalizeCompactOnIdleConfig);
   const identity = input.toolIdentity;
   if (identity !== undefined && (!identity || typeof identity.subject !== "string" || !identity.subject.trim() ||
     (identity.context !== undefined && (!identity.context || typeof identity.context !== "object" || Array.isArray(identity.context))))) {
@@ -136,27 +211,28 @@ export async function upsertKeyedAgent(
   const minted = await mintAgentToken(creds.tenantId, candidateAgentId);
   const candidateSealedToken = await sealSecret(minted.token, vaultSecret(env));
 
-  const hasInitialPrompt = typeof input.prompt === "string";
+  const hasInitialPrompt = !hostedMcp && typeof input.prompt === "string";
   const preacquireRunId =
     hasInitialPrompt && input.whileRunning !== "steer" ? randomId("run", 8) : undefined;
 
   const tenantStub = getTenantStub(env, creds.tenantId);
-  const params = {
-    credKind: creds.kind,
-    tokenHash: creds.kind === "admin" ? undefined : creds.tokenHash,
-    agentIdFromToken: creds.kind === "agent" ? creds.agentId : undefined,
-    key,
-    input,
-    defaultModel: env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
-    candidateAgentId,
-    candidateTokenHash: minted.tokenHash,
-    candidateSealedToken,
-    preacquireRunId,
-    ...(opts.compatPut ? { compatPut: opts.compatPut } : {}),
+  const candidate = { key, input, candidateAgentId, candidateTokenHash: minted.tokenHash, candidateSealedToken };
+  const prepare = () => {
+    if (creds.kind === "oauth") return prepareOAuthAgent(env, tenantStub, creds.tenantId, candidate);
+    const params = {
+      ...candidate,
+      credKind: creds.kind,
+      tokenHash: creds.kind === "admin" ? undefined : creds.tokenHash,
+      agentIdFromToken: creds.kind === "agent" ? creds.agentId : undefined,
+      defaultModel: env.DEFAULT_MODEL ?? DEFAULT_MODEL_ID,
+      ...(hostedMcp ? {} : { preacquireRunId }),
+      ...(opts.compatPut ? { compatPut: opts.compatPut } : {}),
+    };
+    return opts.createOnly
+      ? tenantStub.authorizeAndPrepareNewAgent(params).catch(error => createOnlyRpcError(error, "authorizeAndPrepareNewAgent"))
+      : tenantStub.authorizeAndPrepareAgent(params);
   };
-  const prep = opts.createOnly
-    ? await tenantStub.authorizeAndPrepareNewAgent(params).catch(error => createOnlyRpcError(error, "authorizeAndPrepareNewAgent"))
-    : await tenantStub.authorizeAndPrepareAgent(params);
+  const prep = await prepare();
   opts.mark?.("prepare");
   const agentStub = getAgentStub(env, prep.agentId);
   // A create-only PUT that fails after claiming the key removes the new agent again, so its retry can claim the key
@@ -190,7 +266,7 @@ export async function upsertKeyedAgent(
     }
   };
 
-  const agentToken = prep.canReceiveAgentToken
+  const agentToken = !hostedMcp && prep.canReceiveAgentToken
     ? prep.created
       ? minted.token
       : prep.sealedToken
@@ -204,22 +280,8 @@ export async function upsertKeyedAgent(
     definitionLanguage: defCfg?.language,
     created: prep.created,
   }));
-  const queueCfg = input.queue
-    ? { mode: input.queue.mode ?? "each", windowMs: input.queue.windowMs ?? 0 }
-    : defCfg?.queue
-      ? { mode: defCfg.queue.mode ?? "each", windowMs: defCfg.queue.windowMs ?? 0 }
-      : undefined;
-  const dreamingCfg = input.dreaming
-    ? {
-        enabled: input.dreaming.enabled ?? false,
-        idleSeconds: input.dreaming.idleSeconds ?? 3600,
-      }
-    : defCfg?.dreaming
-      ? {
-          enabled: defCfg.dreaming.enabled ?? false,
-          idleSeconds: defCfg.dreaming.idleSeconds ?? 3600,
-        }
-      : undefined;
+  const queue = agentQueueConfig(input.queue || defCfg?.queue);
+  const dreaming = agentDreamingConfig(input.dreaming || defCfg?.dreaming);
 
   // The policy fields as the definition and the request resolve them (lib/agent-policy.ts): the policy check, the
   // stored config and the environment build all use these. Sandbox policies are confirmed before anything runs
@@ -230,12 +292,13 @@ export async function upsertKeyedAgent(
     if (opts.createOnly && prep.created) return undoCreateOnly();
     if (prep.slotAcquired && preacquireRunId) await tenantStub.releaseSlot(preacquireRunId).catch(() => {});
     if (prep.created) {
-      await startAgentDeletion(env, { tenantId: creds.tenantId, agentId: prep.agentId }).catch(() => {});
+      const tenantId = hostedMcp ? prep.tenantId : creds.tenantId;
+      await startAgentDeletion(env, { tenantId, agentId: prep.agentId }).catch(() => {});
       await tenantStub.deleteAgentIndex(prep.agentId).catch(() => {});
     }
   };
   try {
-    if (policy.sandbox && (env.CAMELFS_CONTAINER_URL || !env.CAMELFS_CONTAINER_DO)) {
+    if (!hostedMcp && policy.sandbox && (env.CAMELFS_CONTAINER_URL || !env.CAMELFS_CONTAINER_DO)) {
       throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
     }
     await assertAgentPolicySupported(agentStub, policy);
@@ -247,58 +310,50 @@ export async function upsertKeyedAgent(
   let initResult: Awaited<ReturnType<ReturnType<typeof getAgentStub>["initAgent"]>>;
   const { model, followsDefault } = prep;
   try {
-    initResult = await agentStub.initAgent(
-      {
-        id: prep.agentId,
-        tenantId: prep.tenantId,
-        key,
-        model: input.model !== undefined || defCfg?.model !== undefined ? model : undefined,
+    const config: Parameters<typeof agentStub.initAgent>[0] = {
+      id: prep.agentId,
+      tenantId: prep.tenantId,
+      key,
+      model: input.model !== undefined || defCfg?.model !== undefined ? model : undefined,
+      keyScope: input.keyScope !== undefined ? (input.keyScope?.trim() || null) : defCfg?.keyScope,
+      initialModel: model,
+      followsDefault,
+      defaultModel: prep.defaultModel,
+      instructions: input.instructions ?? defCfg?.instructions,
+      ...(resolvedLanguage !== undefined ? { language: resolvedLanguage } : {}),
+      definition: input.definition,
+      tools: input.tools ?? defCfg?.tools,
+      mcpServers: input.mcpServers ?? defCfg?.mcpServers,
+      builtins: input.builtins ?? defCfg?.builtins,
+      ...policy,
+      skills: input.skills !== undefined ? input.skills : defCfg?.skills,
+      queue,
+      repoId: prep.repoId,
+      lineage: prep.lineage,
+      branch: prep.branch,
+      spendLimitUsd: input.spendLimitUsd ?? defCfg?.spendLimitUsd,
+      idleTtlSeconds: input.idleTtlSeconds ?? defCfg?.idleTtlSeconds,
+      compactThresholdTokens: input.compactThresholdTokens ?? defCfg?.compactThresholdTokens,
+      compactOnIdle: normalizedInputCompactOnIdle !== undefined
+        ? normalizedInputCompactOnIdle
+        : normalizeCompactOnIdleConfig(input.compactOnIdle !== undefined ? input.compactOnIdle : defCfg?.compactOnIdle),
+      dreaming,
+      // Hosted MCP keeps its existing config surface when it inherits a definition.
+      ...(!hostedMcp && {
         thinkingLevel: input.thinkingLevel !== undefined ? input.thinkingLevel : defCfg?.thinkingLevel,
-        keyScope: input.keyScope !== undefined ? (input.keyScope?.trim() || null) : defCfg?.keyScope,
-        initialModel: model,
-        followsDefault,
-        defaultModel: prep.defaultModel,
-        instructions: input.instructions ?? defCfg?.instructions,
-        ...(resolvedLanguage !== undefined ? { language: resolvedLanguage } : {}),
-        definition: input.definition,
-        tools: input.tools ?? defCfg?.tools,
-        mcpServers: input.mcpServers ?? defCfg?.mcpServers,
         toolIdentity: identity,
-        builtins: input.builtins ?? defCfg?.builtins,
-        ...policy,
-        skills: input.skills !== undefined ? input.skills : defCfg?.skills,
-        queue: queueCfg,
-        repoId: prep.repoId,
-        lineage: prep.lineage,
-        branch: prep.branch,
-        spendLimitUsd: input.spendLimitUsd ?? defCfg?.spendLimitUsd,
-        idleTtlSeconds: input.idleTtlSeconds ?? defCfg?.idleTtlSeconds,
-        compactThresholdTokens:
-          input.compactThresholdTokens !== undefined
-            ? input.compactThresholdTokens
-            : defCfg?.compactThresholdTokens,
-        compactOnIdle:
-          normalizedInputCompactOnIdle !== undefined
-            ? normalizedInputCompactOnIdle
-            : defCfg?.compactOnIdle !== undefined
-              ? normalizeCompactOnIdleConfig(defCfg.compactOnIdle)
-              : undefined,
-        dreaming: dreamingCfg,
-        browser:
-          input.browser !== undefined
-            ? input.browser
-            : defCfg?.browser !== undefined && defCfg.browser !== null
-              ? normalizeBrowserConfig(defCfg.browser)
-              : undefined,
-        search:
-          input.search !== undefined
-            ? input.search
-            : defCfg?.search !== undefined && defCfg.search !== null
-              ? normalizeSearchConfig(defCfg.search)
-              : undefined,
-        ...(input.delegateRoster !== undefined ? { delegateRoster: input.delegateRoster } : {}),
-        ...(opts.egressSecrets !== undefined ? { egressSecrets: opts.egressSecrets } : {}),
-      },
+        browser: input.browser !== undefined
+          ? input.browser
+          : defCfg?.browser != null ? normalizeBrowserConfig(defCfg.browser) : undefined,
+        search: input.search !== undefined
+          ? input.search
+          : defCfg?.search != null ? normalizeSearchConfig(defCfg.search) : undefined,
+      }),
+      ...(input.delegateRoster !== undefined ? { delegateRoster: input.delegateRoster } : {}),
+      ...(opts.egressSecrets !== undefined ? { egressSecrets: opts.egressSecrets } : {}),
+    };
+    initResult = hostedMcp ? await agentStub.initAgent(config) : await agentStub.initAgent(
+      config,
       hasInitialPrompt
         ? {
             input: {
@@ -340,6 +395,16 @@ export async function upsertKeyedAgent(
     await undoUnconfirmed();
     throw err;
   }
+  const fields = {
+    id: prep.agentId, key, repoId: prep.repoId, branch: prep.branch,
+    model: initResult.config.model, language: initResult.config.language ?? null, created: prep.created,
+  };
+  const status = prep.created ? 201 : 200;
+  if (hostedMcp) {
+    if (followsDefault) await correctDefaultModelSnapshot(tenantStub, initResult.config);
+    return { body: fields, status };
+  }
+
   // The environment builds once per account and image; saving the agent starts it (and retries a failed build).
   const sandboxStatus = initResult.config.sandbox
     ? await ensureSandboxEnvironment(env, initResult.config.tenantId, initResult.config.sandbox, initResult.config.network, { retry: input.sandbox !== undefined })
@@ -348,21 +413,21 @@ export async function upsertKeyedAgent(
   const snapshot = followsDefault ? await correctDefaultModelSnapshot(tenantStub, initResult.config) : undefined;
   return {
     body: {
-      id: prep.agentId,
+      id: fields.id,
       key,
       ...(agentToken ? { agentToken } : {}),
-      repoId: prep.repoId,
-      branch: prep.branch,
-      model: initResult.config.model,
+      repoId: fields.repoId,
+      branch: fields.branch,
+      model: fields.model,
       effectiveModel: snapshot ? concreteModelId(snapshot, env) : prep.effectiveModel,
-      language: initResult.config.language ?? null,
+      language: fields.language,
       engine: "pi",
-      created: prep.created,
+      created: fields.created,
       // The environment and the instance type the agent's VMs start at (the default when it names none).
       sandbox: { ...(initResult.config.sandbox ?? {}), instanceType: effectiveVmSize(initResult.config.instanceType, env) },
       ...(sandboxStatus ? { sandboxStatus } : {}),
       ...(initResult.run ? { run: initResult.run } : {}),
     },
-    status: prep.created ? 201 : 200,
+    status,
   };
 }

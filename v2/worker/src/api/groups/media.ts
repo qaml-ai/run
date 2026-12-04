@@ -1,6 +1,7 @@
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import { SVG_RENDER_LIMITS } from "../../../../svg-renderer/limits.ts";
-import { assertTenantScope, authenticateRequest, hasScope } from "../../auth.ts";
+import { authenticateRequest, hasScope } from "../../auth.ts";
 import {
   handleImageGenerateRequest,
   handleImageGetRequest,
@@ -19,13 +20,13 @@ import {
 } from "../../svg-render.ts";
 import { getTenantStub } from "../../tenant-do.ts";
 import { ApiError, type Env } from "../../types.ts";
-import { route } from "../routes.ts";
-import { webJson } from "../support.ts";
+import { route, tenantRoute } from "../routes.ts";
+import { requestQuery, webJson } from "../support.ts";
 
 const MEDIA_READ_SCOPES = ["media:read", "repo:read", "agent:read", "mcp"] as const;
 
 async function getImage(env: Env, request: Request, id: string) {
-  const search = new URL(request.url).searchParams;
+  const search = requestQuery(request);
   const exp = search.get("exp") ?? undefined;
   const sig = search.get("sig") ?? undefined;
   const hasSignedParams = Boolean(exp && sig);
@@ -66,47 +67,28 @@ async function getImage(env: Env, request: Request, id: string) {
   });
 }
 
+const isPng = Schema.is(Schema.Literal("png"));
+
+function mediaRoute(
+  method: "GET" | "POST",
+  path: `/${string}`,
+  handle: (env: Env, tenantId: string, request: Request) => Promise<Response>,
+) {
+  return tenantRoute(method, path, ({ request, env, auth }) => handle(env, auth.tenantId, request));
+}
+
 export const mediaRoutes = Layer.mergeAll(
-  route("POST", "/v2/transcriptions", async ({ request, env }) => {
-    const auth = await authenticateRequest(env, request);
-    assertTenantScope(auth);
-    return handleTranscriptionRequest(env, auth.tenantId, request);
-  }),
-  route("POST", "/v2/speech", async ({ request, env }) => {
-    const auth = await authenticateRequest(env, request);
-    assertTenantScope(auth);
-    return handleSpeechRequest(env, auth.tenantId, request);
-  }),
-  route("GET", "/v2/voices/search", async ({ request, env }) => {
-    const auth = await authenticateRequest(env, request);
-    assertTenantScope(auth);
-    return handleVoiceSearchRequest(env, auth.tenantId, request);
-  }),
-  route("POST", "/v2/moderations/images", async ({ request, env }) => {
-    const auth = await authenticateRequest(env, request);
-    assertTenantScope(auth);
-    return handleImageModerationRequest(env, auth.tenantId, request);
-  }),
-  route("POST", "/v2/images", async ({ request, env }) => {
-    const auth = await authenticateRequest(env, request);
-    assertTenantScope(auth);
-    return handleImageGenerateRequest(env, auth.tenantId, request);
-  }),
-  route("POST", "/v2/media", async ({ request, env }) => {
-    const auth = await authenticateRequest(env, request);
-    assertTenantScope(auth);
-    return handleMediaUploadRequest(env, auth.tenantId, request);
-  }),
-  route("DELETE", "/v2/media/:id", async ({ request, env, params }) => {
-    const auth = await authenticateRequest(env, request);
-    assertTenantScope(auth);
-    return handleMediaDeleteRequest(env, auth.tenantId, params.id);
-  }),
-  route("POST", "/v2/images/render", async ({ request, env, executionCtx }) => {
-    const auth = await authenticateRequest(env, request);
-    assertTenantScope(auth);
-    const body = await readSvgRequest(request);
-    if (!body || typeof body !== "object" || body.format !== undefined && body.format !== "png") {
+  mediaRoute("POST", "/v2/transcriptions", handleTranscriptionRequest),
+  mediaRoute("POST", "/v2/speech", handleSpeechRequest),
+  mediaRoute("GET", "/v2/voices/search", handleVoiceSearchRequest),
+  mediaRoute("POST", "/v2/moderations/images", handleImageModerationRequest),
+  mediaRoute("POST", "/v2/images", handleImageGenerateRequest),
+  mediaRoute("POST", "/v2/media", handleMediaUploadRequest),
+  tenantRoute("DELETE", "/v2/media/:id", ({ env, auth, params }) =>
+    handleMediaDeleteRequest(env, auth.tenantId, params.id)),
+  tenantRoute("POST", "/v2/images/render", async ({ request, env, executionCtx, auth }) => {
+    const body: { format?: unknown; files?: unknown; svg?: unknown } | null = await readSvgRequest(request);
+    if (!body || typeof body !== "object" || body.format !== undefined && !isPng(body.format)) {
       throw new ApiError(400, "invalid_svg", "Supply an SVG and select PNG output");
     }
     const startedAt = Date.now();

@@ -1,9 +1,11 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaGetter from "effect/SchemaGetter";
+import { Result } from "effect";
 import { HttpServerRequest, HttpServerResponse } from "effect/http";
 import { HttpApiSchema } from "effect/http-api";
 import { fromApiError, InternalDefectError, isDomainError, toApiError, type DomainError } from "../effect/errors.ts";
+import { isMissingRpcMethod } from "../tenant-rpc.ts";
 import { ApiError, extractApiError } from "../types.ts";
 
 export function domainFailure(cause: unknown): DomainError {
@@ -30,9 +32,9 @@ export function runLegacy<A>(effect: Effect.Effect<A, DomainError>): Promise<A> 
       : toApiError(error))));
 }
 
-export function json(data: unknown, status = 200, headers?: Record<string, string>) {
+export function json(data: unknown, status = 200, headers?: Record<string, string>, contentType = "application/json") {
   return HttpServerResponse.raw(JSON.stringify(data), {
-    status, contentType: "application/json", headers,
+    status, contentType, headers,
   });
 }
 
@@ -49,7 +51,11 @@ export function webRequest(request: HttpServerRequest.HttpServerRequest): Reques
 }
 
 export function query(request: HttpServerRequest.HttpServerRequest, name: string): string | undefined {
-  return new URL(webRequest(request).url).searchParams.get(name) ?? undefined;
+  return requestQuery(request).get(name) ?? undefined;
+}
+
+export function requestQuery(request: HttpServerRequest.HttpServerRequest | Request): URLSearchParams {
+  return new URL((request instanceof Request ? request : webRequest(request)).url).searchParams;
 }
 
 export function readJson<A = unknown>(request: HttpServerRequest.HttpServerRequest | Request): Promise<A> {
@@ -57,7 +63,32 @@ export function readJson<A = unknown>(request: HttpServerRequest.HttpServerReque
   return raw.text().then(JSON.parse);
 }
 
+export function decodeOrBadRequest<S extends Schema.ConstraintDecoder<unknown>>(
+  schema: S, input: unknown, message: string, code = "invalid_request",
+): S["Type"] {
+  const result = Schema.decodeUnknownResult(schema)(input);
+  if (Result.isFailure(result)) throw new ApiError(400, code, message);
+  return result.success;
+}
+
+export function createOnlyRequested(value: string | null | undefined): boolean {
+  if (value == null) return false;
+  if (value.trim() === "*") return true;
+  throw new ApiError(400, "invalid_request", "`If-None-Match` must be `*` (create only); this API has no ETags");
+}
+
+export function createOnlyRpcError(error: unknown, method: string): never {
+  if (isMissingRpcMethod(error, method)) {
+    throw new ApiError(503, "create_only_unavailable", "Create-only writes aren't available on this account yet, so nothing was saved. Try again later today.");
+  }
+  throw error;
+}
+
 const queryParam = Schema.optionalKey(Schema.Union([Schema.String, Schema.Array(Schema.String)]));
+export const positiveIntegerParam = Schema.String.check(Schema.isPattern(/^\d+$/)).pipe(
+  Schema.decodeTo(Schema.NumberFromString.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(1))),
+);
+
 export function optionalQuery<K extends string>(...names: K[]): Record<K, typeof queryParam> {
   return Object.fromEntries(names.map((name) => [name, queryParam])) as Record<K, typeof queryParam>;
 }
@@ -86,12 +117,22 @@ export function apiErrors(...statuses: number[]) {
   ));
 }
 
-export async function readBoundedRequestText(request: Request, maxBytes: number): Promise<string> {
+interface BoundedRequestOptions {
+  /** Match OAuth and MCP's handling of infinite declared lengths and failed stream cancellation. */
+  strict?: boolean;
+  overflowError?: () => Error;
+}
+
+export async function readBoundedRequestText(request: Request, maxBytes: number, options?: BoundedRequestOptions): Promise<string> {
+  return (await readBoundedRequestTextWithSize(request, maxBytes, options)).body;
+}
+
+export async function readBoundedRequestTextWithSize(request: Request, maxBytes: number, options?: BoundedRequestOptions) {
+  const overflow = options?.overflowError ??
+    (() => new ApiError(413, "payload_too_large", `Request body exceeds ${maxBytes} bytes`));
   const declared = Number(request.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > maxBytes) {
-    throw new ApiError(413, "payload_too_large", `Request body exceeds ${maxBytes} bytes`);
-  }
-  if (!request.body) return "";
+  if ((options?.strict || Number.isFinite(declared)) && declared > maxBytes) throw overflow();
+  if (!request.body) return { body: "", bytes: 0 };
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
@@ -101,8 +142,9 @@ export async function readBoundedRequestText(request: Request, maxBytes: number)
       if (done) break;
       total += value.byteLength;
       if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new ApiError(413, "payload_too_large", `Request body exceeds ${maxBytes} bytes`);
+        const cancel = reader.cancel();
+        await (options?.strict ? cancel : cancel.catch(() => {}));
+        throw overflow();
       }
       chunks.push(value);
     }
@@ -115,5 +157,5 @@ export async function readBoundedRequestText(request: Request, maxBytes: number)
     merged.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  return new TextDecoder().decode(merged);
+  return { body: new TextDecoder().decode(merged), bytes: total };
 }
