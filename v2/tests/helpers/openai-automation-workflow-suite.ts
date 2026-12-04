@@ -34,7 +34,7 @@ export function automationWorkflowSuite(engine: DurableTaskEngine): void {
     migrations: [{ tag: "v1", new_sqlite_classes: ["TenantDO", "AgentDO", ...tasks.sqliteClasses] }],
   }));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none" } });
+  const worker = await unstable_startWorker({ config, dev: { persist: false, logLevel: "none", inspector: false } });
   t.after(() => worker.dispose());
   const origin = "https://automation.test";
 
