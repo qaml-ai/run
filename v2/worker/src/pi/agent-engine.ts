@@ -195,6 +195,7 @@ import { modelRetiredError } from "../model-catalog-data.ts";
 import { retirementOf } from "../model-availability.ts";
 import { modelErrorFromProvider, scrubProviderError } from "./provider-errors.ts";
 import { approvalListMatches } from "../lib/approval.ts";
+import { cmaSessionIdOfKey, cmaThreadIdOfHandle, emitCmaWebhooks } from "../compat/anthropic/webhook-events.ts";
 
 // Concurrency lease: TenantDO.acquireSlot grants SLOT_LEASE_TTL_MS; the run renews it while active.
 const SLOT_LEASE_TTL_MS = 600_000;
@@ -2160,6 +2161,8 @@ export class PiAgentEngine {
             }
           },
           recordChildAgent: (entry) => {
+            const isNew = sql.exec(`SELECT 1 FROM children WHERE id = ?1`, entry.id).toArray().length === 0;
+            if (isNew) this.raiseCmaThreadCreated(entry.id);
             sql.exec(
               `INSERT INTO children (id, child_agent_id, child_agent_key, parent_run_id, status, result_json)
                VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -4026,6 +4029,16 @@ export class PiAgentEngine {
    * Deliver a signal to a parked pi task (a child run that settled, a client tool result, a webhook callback).
    * The caller has authenticated the sender; pi keeps a value that arrives before the task parks.
    */
+  /** Managed Agents `session.thread_created` when a facade session's coordinator starts a child thread. */
+  private raiseCmaThreadCreated(handleId: string): void {
+    const cfg = this.host.readConfigOrNull();
+    const sessionId = cmaSessionIdOfKey(cfg?.key);
+    if (!cfg || !sessionId) return;
+    this.host.ctx.waitUntil(emitCmaWebhooks(this.host.env, cfg.tenantId, [
+      { type: "session.thread_created", id: sessionId, extra: { session_thread_id: cmaThreadIdOfHandle(handleId) } },
+    ]));
+  }
+
   async deliverSignal<T>(
     taskId: number,
     token: import("@earendil-works/pi-durable").SignalToken<T>,

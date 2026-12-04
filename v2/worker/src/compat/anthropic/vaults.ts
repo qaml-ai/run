@@ -47,6 +47,7 @@ import {
 } from "../vaults.ts";
 import type { EgressSecretBinding, InjectionLocation } from "../../lib/egress-secrets.ts";
 import { CompatError, invalid, notFound } from "./errors.ts";
+import { emitCmaWebhooksLater, type CmaWebhookEvent } from "./webhook-events.ts";
 import { newId, normalizeMetadata, type Json } from "./mapping.ts";
 import { askVaultOAuthToken, probeMcpServer } from "../vault-oauth.ts";
 import { openSecretBound, vaultSecret } from "../../crypto.ts";
@@ -58,7 +59,29 @@ export interface VaultCtx {
   env: Env;
   auth: AuthContext;
   tenant: TenantStub;
+  exec?: { waitUntil(p: Promise<unknown>): void };
 }
+
+/** Managed Agents webhooks for a vault route (`webhook-events.ts`), raised after the response. */
+function vaultHook(cma: VaultCtx, events: CmaWebhookEvent[]): void {
+  emitCmaWebhooksLater(cma.env, cma.exec, cma.auth.tenantId, events);
+}
+
+/** A vault's credentials (`activeOnly`: not archived), for the per-credential events of a vault archive or delete. */
+async function vaultCredentials(s: VaultScope, vaultId: string, activeOnly: boolean): Promise<CredentialRecord[]> {
+  const out: CredentialRecord[] = [];
+  let after: string | undefined;
+  for (let i = 0; i < 100; i++) {
+    const page = await listCredentials(s, vaultId, { limit: 100, after, order: "asc" });
+    for (const cr of page.credentials) if (!activeOnly || !cr.archived_at) out.push(cr);
+    if (!page.next) break;
+    after = page.next;
+  }
+  return out;
+}
+
+const credentialEvent = (type: CmaWebhookEvent["type"], cred: CredentialRecord): CmaWebhookEvent =>
+  ({ type, id: cred.id, extra: { vault_id: cred.vault_id } });
 
 export function vaultScope(cma: VaultCtx): VaultScope {
   return {
@@ -219,6 +242,7 @@ export function registerVaultRoutes(app: Hono<{ Bindings: Env }>, h: Helpers): v
     const now = Date.now();
     const vault: VaultRecord = { id: newId("vlt"), name, metadata: normalizeMetadata(body.metadata), created_at: now, updated_at: now, archived_at: null };
     await putVault(vaultScope(cma), vault);
+    vaultHook(cma, [{ type: "vault.created", id: vault.id }]);
     return c.json(renderVault(vault));
   }));
   app.get("/v1/vaults", route(READ, async (c, cma) => {
@@ -252,12 +276,19 @@ export function registerVaultRoutes(app: Hono<{ Bindings: Env }>, h: Helpers): v
   app.delete("/v1/vaults/:id", route(WRITE, async (c, cma) => {
     const s = vaultScope(cma);
     const vault = await getVault(s, vid(c));
+    const creds = await vaultCredentials(s, vault.id, false);
     await deleteVault(s, vault);
+    vaultHook(cma, [{ type: "vault.deleted", id: vault.id }, ...creds.map((cr) => credentialEvent("vault_credential.deleted", cr))]);
     return c.json({ id: vault.id, type: "vault_deleted" });
   }));
   app.post("/v1/vaults/:id/archive", route(WRITE, async (c, cma) => {
     const s = vaultScope(cma);
-    return c.json(renderVault(await archiveVault(s, await getVault(s, vid(c)))));
+    const vault = await getVault(s, vid(c));
+    if (vault.archived_at) return c.json(renderVault(vault));
+    const creds = await vaultCredentials(s, vault.id, true);
+    const archived = await archiveVault(s, vault);
+    vaultHook(cma, [{ type: "vault.archived", id: vault.id }, ...creds.map((cr) => credentialEvent("vault_credential.archived", cr))]);
+    return c.json(renderVault(archived));
   }));
 
   // Credentials
@@ -272,13 +303,15 @@ export function registerVaultRoutes(app: Hono<{ Bindings: Env }>, h: Helpers): v
       const networking = parseCredentialNetworking(s, auth.networking, "auth.networking", { wildcards: true });
       const injection = parseInjectionLocation(auth.injection_location, null);
       const token = SECRET_VALUE(s, auth.secret_value);
-      return c.json(renderCredential(await createCredential(s, vault, {
+      const cred = await createCredential(s, vault, {
         id: newId("vcrd"),
         name: displayName(body.display_name, "display_name", false) ?? null,
         metadata: normalizeMetadata(body.metadata),
         token,
         env: { secretName, networking, injection },
-      })));
+      });
+      vaultHook(cma, [credentialEvent("vault_credential.created", cred)]);
+      return c.json(renderCredential(cred));
     }
     if (auth.type !== "static_bearer" && auth.type !== "mcp_oauth") refuseAuthType(auth.type);
     const url = parseMcpServerUrl(s, auth.mcp_server_url, "auth.mcp_server_url");
@@ -286,6 +319,7 @@ export function registerVaultRoutes(app: Hono<{ Bindings: Env }>, h: Helpers): v
     const cred = auth.type === "mcp_oauth"
       ? await createCredential(s, vault, { ...common, oauth: parseOAuthCreate(s, auth, { futureExpiry: true }) })
       : await createCredential(s, vault, { ...common, token: parseBearerToken(s, auth.token, "auth.token") });
+    vaultHook(cma, [credentialEvent("vault_credential.created", cred)]);
     return c.json(renderCredential(cred));
   }));
   app.get("/v1/vaults/:id/credentials", route(READ, async (c, cma) => {
@@ -345,11 +379,15 @@ export function registerVaultRoutes(app: Hono<{ Bindings: Env }>, h: Helpers): v
     const s = vaultScope(cma);
     const cred = await getCredential(s, vid(c), cid(c));
     await deleteCredential(s, cred);
+    vaultHook(cma, [credentialEvent("vault_credential.deleted", cred)]);
     return c.json({ id: cred.id, type: "vault_credential_deleted" });
   }));
   app.post("/v1/vaults/:id/credentials/:cid/archive", route(WRITE, async (c, cma) => {
     const s = vaultScope(cma);
-    return c.json(renderCredential(await archiveCredential(s, await getCredential(s, vid(c), cid(c)))));
+    const cred = await getCredential(s, vid(c), cid(c));
+    const archived = await archiveCredential(s, cred);
+    if (!cred.archived_at) vaultHook(cma, [credentialEvent("vault_credential.archived", cred)]);
+    return c.json(renderCredential(archived));
   }));
   app.post("/v1/vaults/:id/credentials/:cid/mcp_oauth_validate", route(WRITE, async (c, cma) => {
     const s = vaultScope(cma);

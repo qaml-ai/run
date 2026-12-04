@@ -10,7 +10,9 @@ import { isRunReport, type RunReport } from "./pi/run-report-outbox.ts";
 import { DEFAULT_LIMITS, type ChannelRuntimeConfig } from "./channels/types.ts";
 export { getTenantStub } from "./tenant-rpc.ts";
 import { CamelFsClient } from "./camelfs.ts";
-import { deliverWebhookMessage, parseWebhookEvents, storedWebhookEvents } from "./webhooks.ts";
+import { deliverCmaWebhookMessage, deliverWebhookMessage, parseWebhookEvents, storedWebhookEvents } from "./webhooks.ts";
+import * as cmaWebhooks from "./compat/anthropic/webhook-store.ts";
+import type { CmaWebhookEvent } from "./compat/anthropic/webhook-events.ts";
 import { TenantAbuseControls, assertNotManuallySuspended, isSuspensionEnforced, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseSuspendResult, type AbuseUnsuspendResult, type AbuseWorkflowRef } from "./abuse-controls.ts";
 import { ABUSE_WORKFLOW_VERSION, type AbuseStopParams, type AbuseUnsuspendParams, type AbuseVmOutcome, type AbuseWorkflowRecord, type AbuseWorkflowVm } from "./abuse-workflow-record.ts";
 import { durableTask, durableTaskEngine, durableTaskId, isDurableTaskEngine } from "./lib/durable-task.ts";
@@ -1028,6 +1030,7 @@ export class TenantDO extends DurableObject<Env> {
         this.ctx.storage.sql.exec(`ALTER TABLE webhooks ADD COLUMN ${column} ${type}`);
       }
     }
+    cmaWebhooks.ensureCmaWebhookSchema(this.ctx.storage.sql);
     // `headerSealState` of each stored config (V2-L16): the key ids that sealed its MCP and webhook header values,
     // "plain" while any is plain, "" none. NULL: written by code from before sealing, not yet checked.
     const definitionColumns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(definitions)").toArray();
@@ -4038,6 +4041,10 @@ export class TenantDO extends DurableObject<Env> {
           return row ? (JSON.parse(row.doc_json) as Record<string, unknown>) : null;
         },
         cas: (ns, id, expected, credential) => this.vaultCredentialCasSync(ns, id, expected, credential, null),
+        // Managed Agents vaults only (`cma`): `vault_credential.refresh_failed`.
+        onRefreshRefused: req.facade === "cma"
+          ? (cred) => this.ctx.waitUntil(this.emitCmaWebhooks([{ type: "vault_credential.refresh_failed", id: cred.id, extra: { vault_id: cred.vault_id } }]).catch(() => 0))
+          : undefined,
       },
       req,
     ).finally(() => this.vaultOAuthInFlight.delete(key));
@@ -5660,6 +5667,70 @@ export class TenantDO extends DurableObject<Env> {
     if (existing.length === 0) return false;
     this.ctx.storage.sql.exec(`DELETE FROM webhooks WHERE id = ?1`, webhookId);
     return true;
+  }
+
+  // ---- Managed Agents webhook endpoints (compat/anthropic/webhook-store.ts) ----
+
+  async createCmaWebhookEndpoint(input: { url: string; name?: string; description?: string; enabledEvents: string[] }) {
+    this.requireProfile();
+    return cmaWebhooks.createCmaWebhookEndpoint(this.ctx.storage.sql, vaultSecret(this.env), input);
+  }
+
+  async listCmaWebhookEndpoints(): Promise<cmaWebhooks.CmaWebhookEndpointView[]> {
+    this.requireProfile();
+    return cmaWebhooks.listCmaWebhookEndpoints(this.ctx.storage.sql);
+  }
+
+  async getCmaWebhookEndpoint(id: string): Promise<cmaWebhooks.CmaWebhookEndpointView | null> {
+    this.requireProfile();
+    return cmaWebhooks.getCmaWebhookEndpoint(this.ctx.storage.sql, id);
+  }
+
+  async updateCmaWebhookEndpoint(id: string, patch: cmaWebhooks.CmaWebhookPatch): Promise<cmaWebhooks.CmaWebhookEndpointView | null> {
+    this.requireProfile();
+    return cmaWebhooks.updateCmaWebhookEndpoint(this.ctx.storage.sql, id, patch);
+  }
+
+  async deleteCmaWebhookEndpoint(id: string): Promise<boolean> {
+    this.requireProfile();
+    return cmaWebhooks.deleteCmaWebhookEndpoint(this.ctx.storage.sql, id);
+  }
+
+  async regenerateCmaWebhookSecret(id: string): Promise<string | null> {
+    this.requireProfile();
+    return cmaWebhooks.regenerateCmaWebhookSecret(this.ctx.storage.sql, vaultSecret(this.env), id);
+  }
+
+  async getCmaWebhookTarget(id: string): Promise<cmaWebhooks.CmaWebhookTarget | null> {
+    if (!this.readProfileOrNull()) return null;
+    return cmaWebhooks.getCmaWebhookTarget(this.ctx.storage.sql, id);
+  }
+
+  async recordCmaWebhookDelivery(result: WebhookDeliveryResult, disableReason?: string): Promise<void> {
+    if (this.neverInitialized() || !this.readProfileOrNull()) return;
+    cmaWebhooks.recordCmaWebhookDelivery(this.ctx.storage.sql, result, disableReason);
+  }
+
+  /**
+   * Raises Managed Agents events (`compat/anthropic/webhook-events.ts`): one events-queue message per event and endpoint
+   * subscribed to it now, or nothing. Without a queue (local runs) each is delivered once, after this returns.
+   */
+  async emitCmaWebhooks(events: CmaWebhookEvent[]): Promise<number> {
+    if (!Array.isArray(events) || this.neverInitialized()) return 0;
+    const profile = this.readProfileOrNull();
+    if (!profile) return 0;
+    const messages = await cmaWebhooks.cmaWebhookMessages(this.ctx.storage.sql, profile.id, events);
+    if (!messages.length) return 0;
+    if (this.env.EVENTS_QUEUE) {
+      for (let i = 0; i < messages.length; i += 100) {
+        await this.env.EVENTS_QUEUE.sendBatch(messages.slice(i, i + 100).map((body) => ({ body })));
+      }
+    } else {
+      this.ctx.waitUntil(Promise.all(messages.map((m) => deliverCmaWebhookMessage(this.env, m).catch((error: unknown) => {
+        console.error({ message: "Managed Agents webhook delivery failed (no events queue, not retried)", tenantId: profile.id, eventId: m.eventId, endpointId: m.endpointId, error: error instanceof Error ? error.message : String(error) });
+      }))));
+    }
+    return messages.length;
   }
 
   private serializeChannelMutation<T>(operation: () => Promise<T>): Promise<T> {
