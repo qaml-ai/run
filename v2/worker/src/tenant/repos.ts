@@ -1,13 +1,12 @@
-import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import type { TenantState } from "./runtime.ts";
+import { offsetPageOptions, readOffsetPage, type TenantState } from "./runtime.ts";
+import { compareSlug, normalizeAndValidateSkill, selectSkillsBySelectors, type SkillRecord, type SkillSummary, type SkillUpsertInput } from "../skills.ts";
+import { updateAgentRepoSync } from "./agents.ts";
 import { CamelFsClient } from "../camelfs.ts";
 import { randomId } from "../crypto.ts";
 import { extractApiError } from "../types.ts";
-import { requireProfile, readProfileOrNull } from "./profile.ts";
-import { parsePaginationCursor } from "./pagination.ts";
+import { requireProfile, readProfileOrNull } from "./accounts.ts";
 import { NotFoundError } from "../effect/errors.ts";
-import { DoSqlite } from "../effect/do-sqlite.ts";
 
 export interface RepoRecord {
   repoId: string;
@@ -27,20 +26,16 @@ const RepoRow = Schema.Struct({
   created_at: Schema.Number,
 });
 
-const readRepos = Effect.fn("TenantRepos.read")(function*(query: string, ...params: SqlStorageValue[]) {
-  const db = yield* DoSqlite;
-  const rows = yield* db.queryDecoded(RepoRow, query, ...params);
-  return rows.map((row): RepoRecord => ({
+function repoFromRow(row: typeof RepoRow.Type): RepoRecord {
+  return {
     repoId: row.id,
     name: row.name,
     lineage: row.lineage,
     defaultRef: row.default_ref,
     commit: row.commit_hash,
     createdAt: row.created_at,
-  }));
-});
-
-// ---- 6. Repos Directory (`repos`) ----
+  };
+}
 
 export async function createRepo(runtime: TenantState, body?: {
   repoId?: string;
@@ -89,13 +84,7 @@ export async function createRepo(runtime: TenantState, body?: {
     createdAt,
   );
   if (body?.forAgent) {
-    runtime.sql.exec(
-      `UPDATE agents_index SET repo_id = ?1, branch = ?2, updated_at = ?3 WHERE id = ?4`,
-      repoId,
-      body.forAgent.branch || defaultRef,
-      runtime.now(),
-      body.forAgent.agentId,
-    );
+    updateAgentRepoSync(runtime, body.forAgent.agentId, repoId, body.forAgent.branch || defaultRef);
   }
 
   return {
@@ -117,58 +106,32 @@ export async function listRepos(runtime: TenantState, opts?: {
   prefix?: string;
 }): Promise<RepoRecord[] | { repos: RepoRecord[]; nextCursor?: string; total: number }> {
   requireProfile(runtime);
-  if (opts === undefined) {
-    return runtime.runSync(readRepos(`SELECT * FROM repos ORDER BY created_at DESC, id DESC`));
-  }
+  const order = "created_at DESC, id DESC";
+  const read = (query: string, ...bindings: SqlStorageValue[]) => runtime.queryDecoded(RepoRow, query, ...bindings).map(repoFromRow);
+  if (opts === undefined) return read(`SELECT * FROM repos ORDER BY ${order}`);
 
-  const limit = Math.min(200, Math.max(1, Math.floor(opts.limit ?? 50)));
-  const offset = parsePaginationCursor(opts.cursor);
+  const page = offsetPageOptions(opts);
   const prefix = opts.prefix?.trim() || "";
-
-  const clauses: string[] = [];
-  const params: SqlStorageValue[] = [];
-  if (prefix) {
-    params.push(prefix.length, prefix, prefix.length, prefix);
-    clauses.push(`(substr(id, 1, ?1) = ?2 OR substr(name, 1, ?3) = ?4)`);
-  }
-  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
-
-  const totalRow = runtime.sql
-    .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM repos ${whereSql}`, ...params)
-    .one();
-  const total = Number(totalRow.cnt ?? 0);
-
-  const pageParams = [...params, limit, offset];
-  const limitIdx = params.length + 1;
-  const offsetIdx = params.length + 2;
-  const repos = runtime.runSync(readRepos(
-    `SELECT * FROM repos ${whereSql} ORDER BY created_at DESC, id DESC LIMIT ?${limitIdx} OFFSET ?${offsetIdx}`,
-    ...pageParams,
-  ));
-  const nextOffset = offset + repos.length;
-  return {
-    repos,
-    ...(nextOffset < total ? { nextCursor: String(nextOffset) } : {}),
-    total,
-  };
+  const { rows, ...pagination } = readOffsetPage(runtime, page, {
+    table: "repos", order,
+    whereSql: prefix ? "WHERE (substr(id, 1, ?1) = ?2 OR substr(name, 1, ?3) = ?4)" : "",
+    bindings: prefix ? [prefix.length, prefix, prefix.length, prefix] : [],
+  }, read);
+  return { repos: rows, ...pagination };
 }
 
 export async function getRepo(runtime: TenantState, repoId: string): Promise<RepoRecord> {
   requireProfile(runtime);
-  const [repo] = runtime.runSync(readRepos(`SELECT * FROM repos WHERE id = ?1 LIMIT 1`, repoId));
+  const repo = runtime.queryOne(RepoRow, "SELECT * FROM repos WHERE id = ?1 LIMIT 1", repoId);
   if (!repo) {
     throw new NotFoundError({ code: "not_found", message: `Repository '${repoId}' not found` });
   }
-  return repo;
+  return repoFromRow(repo);
 }
 
 export async function updateRepoCommit(runtime: TenantState, repoId: string, commit: string): Promise<void> {
   if (!readProfileOrNull(runtime) || !commit) return;
-  runtime.sql.exec(
-    `UPDATE repos SET commit_hash = ?1 WHERE id = ?2`,
-    commit,
-    repoId,
-  );
+  runtime.sql.exec("UPDATE repos SET commit_hash = ?1 WHERE id = ?2", commit, repoId);
 }
 
 export async function deleteRepo(runtime: TenantState, repoId: string): Promise<{ deleted: true }> {
@@ -185,4 +148,122 @@ export async function deleteRepo(runtime: TenantState, repoId: string): Promise<
   }
   runtime.sql.exec(`DELETE FROM repos WHERE id = ?1`, repoId);
   return { deleted: true };
+}
+
+// Tenant-scoped skills
+
+const numericSkillField = Schema.Union([Schema.Number, Schema.String]);
+const SkillSummaryRow = Schema.Struct({
+  slug: Schema.String,
+  name: Schema.String,
+  description: Schema.String,
+  tags_json: Schema.String,
+  version: numericSkillField,
+  content_hash: Schema.String,
+  files_json: Schema.String,
+  created_at: numericSkillField,
+  updated_at: numericSkillField,
+});
+const SkillRow = Schema.Struct({ ...SkillSummaryRow.fields, markdown: Schema.String });
+
+const skillSummaryColumns = "slug, name, description, tags_json, version, content_hash, files_json, created_at, updated_at";
+
+export async function upsertSkill(runtime: TenantState, slug: string, input: SkillUpsertInput): Promise<SkillSummary> {
+  requireProfile(runtime);
+  const skill = await normalizeAndValidateSkill(slug, input);
+  const now = runtime.now();
+  const tagsJson = JSON.stringify(skill.tags);
+  const filesJson = JSON.stringify(skill.files);
+  const files = Object.keys(skill.files).sort(compareSlug);
+
+  return runtime.transactionSync(() => {
+    const existing = runtime.sql.exec<{
+      version: number; content_hash: string; created_at: number; updated_at: number;
+    }>("SELECT version, content_hash, created_at, updated_at FROM skills WHERE slug = ?1 LIMIT 1", skill.slug).toArray()[0];
+    const unchanged = existing?.content_hash === skill.contentHash;
+    const version = existing ? Number(existing.version) + (unchanged ? 0 : 1) : 1;
+    const createdAt = existing ? Number(existing.created_at) : now;
+    const updatedAt = unchanged ? Number(existing.updated_at) : now;
+
+    if (!unchanged) {
+      runtime.sql.exec(
+        `INSERT INTO skills (slug, name, description, tags_json, version, content_hash, markdown, files_json, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+         ON CONFLICT(slug) DO UPDATE SET
+           name = excluded.name, description = excluded.description, tags_json = excluded.tags_json,
+           version = excluded.version, content_hash = excluded.content_hash, markdown = excluded.markdown,
+           files_json = excluded.files_json, updated_at = excluded.updated_at`,
+        skill.slug, skill.name, skill.description, tagsJson, version,
+        skill.contentHash, skill.markdown, filesJson, createdAt, updatedAt,
+      );
+    }
+    return {
+      slug: skill.slug, name: skill.name, description: skill.description, tags: skill.tags,
+      version, contentHash: skill.contentHash, files, createdAt, updatedAt,
+    };
+  });
+}
+
+export async function listSkills(runtime: TenantState, opts?: { prefix?: string; tag?: string }): Promise<SkillSummary[]> {
+  requireProfile(runtime);
+  const rows = runtime.queryDecoded(SkillSummaryRow, `SELECT ${skillSummaryColumns} FROM skills ORDER BY slug ASC`);
+
+  const prefix = opts?.prefix?.trim() || "";
+  const tagLower = opts?.tag?.trim().toLowerCase() || "";
+
+  const out: SkillSummary[] = [];
+  for (const r of rows) {
+    if (prefix && !r.slug.startsWith(prefix)) continue;
+    const tags = JSON.parse(r.tags_json) as string[];
+    if (tagLower && !tags.some((t) => t.toLowerCase() === tagLower)) continue;
+    const filesMap = JSON.parse(r.files_json) as Record<string, string>;
+    out.push({ ...skillMetadataFromRow(r), tags, files: Object.keys(filesMap).sort(compareSlug) });
+  }
+  return out;
+}
+
+export async function getSkill(runtime: TenantState, slug: string): Promise<SkillRecord | null> {
+  if (!readProfileOrNull(runtime)) return null;
+  const clean = slug.trim();
+  if (!clean) return null;
+  const row = runtime.queryOne(SkillRow, `SELECT ${skillSummaryColumns}, markdown FROM skills WHERE slug = ?1 LIMIT 1`, clean);
+  return row ? skillRecordFromRow(row) : null;
+}
+
+function skillMetadataFromRow(row: typeof SkillSummaryRow.Type) {
+  return {
+    slug: row.slug,
+    name: row.name,
+    description: row.description,
+    version: Number(row.version),
+    contentHash: row.content_hash,
+    createdAt: Number(row.created_at),
+    updatedAt: Number(row.updated_at),
+  };
+}
+
+function skillRecordFromRow(row: typeof SkillRow.Type): SkillRecord {
+  return {
+    ...skillMetadataFromRow(row),
+    tags: JSON.parse(row.tags_json) as string[],
+    markdown: row.markdown,
+    files: JSON.parse(row.files_json) as Record<string, string>,
+  };
+}
+
+export async function deleteSkill(runtime: TenantState, slug: string): Promise<{ deleted: boolean }> {
+  requireProfile(runtime);
+  const clean = slug.trim();
+  if (!clean) return { deleted: false };
+  return { deleted: runtime.sql.exec("DELETE FROM skills WHERE slug = ?1", clean).rowsWritten > 0 };
+}
+
+export async function resolveSkills(runtime: TenantState, selectors: string[]): Promise<SkillRecord[]> {
+  if (!readProfileOrNull(runtime)) return [];
+  if (!Array.isArray(selectors) || selectors.length === 0) return [];
+  const cleaned = selectors.map((s) => (typeof s === "string" ? s.trim() : "")).filter(Boolean);
+  if (cleaned.length === 0) return [];
+
+  const rows = runtime.queryDecoded(SkillRow, `SELECT ${skillSummaryColumns}, markdown FROM skills ORDER BY slug ASC`);
+  return selectSkillsBySelectors(rows, cleaned).map(skillRecordFromRow);
 }

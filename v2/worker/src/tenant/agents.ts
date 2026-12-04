@@ -1,7 +1,9 @@
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { DoSqlite } from "../effect/do-sqlite.ts";
-import type { TenantState } from "./runtime.ts";
+import { offsetPageOptions, readOffsetPage, type TenantState, ensureSql, neverInitialized } from "./runtime.ts";
+import { BROWSER_TENANT_SESSION_LIMIT_DEFAULT } from "../browser.ts";
 import { isRunReport, type RunReport } from "../pi/run-report-outbox.ts";
 import { headerSealState, needsHeaderSealing, openConfigHeaders, sealConfigHeaders } from "../lib/tool-header-seal.ts";
 import { languageInput } from "../lib/language.ts";
@@ -10,17 +12,13 @@ import { requestsDefaultModel, type PlatformBilling } from "../starter-credit.ts
 import { concreteModelId, getProviderLookupCandidates } from "../pi/models.ts";
 import { assertModelNotRetired } from "../model-availability.ts";
 import { foldAgentKey, prefixRangeEnd } from "../lib/agent-key-prefix.ts";
-import { ApiError, normalizeCompactOnIdleConfig, type AgentUpsertInput, type AuthContext, type ProviderCredentials } from "../types.ts";
-import { type TenantProfile, requireProfile, readProfileOrNull, recordFirstApiKeyRun } from "./profile.ts";
-import { type VerifiedApiKey, verifyAgentTokenSync, verifyApiKeySync } from "./keys.ts";
-import { type SealedProviderRow, findSealedProviderRow, openProviderCredentials } from "./providers.ts";
+import { ApiError, extractApiError, normalizeCompactOnIdleConfig, type AgentUpsertInput, type AuthContext, type ProviderCredentials } from "../types.ts";
+import { type TenantProfile, requireProfile, readProfileOrNull, recordFirstApiKeyRun } from "./accounts.ts";
+import { type SealedProviderRow, type VerifiedApiKey, findSealedProviderRow, openProviderCredentials, readCredentialProfile, verifyAgentTokenSync, verifyApiKeySync } from "./keys.ts";
 import { starterModelSettings } from "./ledger.ts";
-import { acquireSlotSync, pruneExpiredLeases } from "./slots.ts";
 import { compatPutSync } from "./compat.ts";
-import { parsePaginationCursor } from "./pagination.ts";
-import { neverInitialized } from "./schema.ts";
 import { ensureAbuseIdentity } from "./abuse.ts";
-import { BadRequestError, UnauthorizedError, ForbiddenError, NotFoundError, ConflictError } from "../effect/errors.ts";
+import { BadRequestError, UnauthorizedError, ForbiddenError, NotFoundError, ConflictError, RateLimitError, isDomainError, toApiError } from "../effect/errors.ts";
 
 export interface AgentIndexEntry {
   id: string;
@@ -101,20 +99,13 @@ export function extractAgentFeatureKeys(input: {
   return [...keys].sort();
 }
 
-// ---- 4. Definitions ----
+// Definitions
 
 const DefinitionRow = Schema.Struct({
   slug: Schema.String,
   config_json: Schema.String,
   created_at: Schema.Number,
   updated_at: Schema.Number,
-});
-
-const readDefinitions = Effect.fn("TenantAgents.readDefinitions")(function*(filter?: { slug: string }) {
-  const db = yield* DoSqlite;
-  return yield* (filter === undefined
-    ? db.queryDecoded(DefinitionRow, "SELECT slug, config_json, created_at, updated_at FROM definitions ORDER BY slug ASC")
-    : db.queryDecoded(DefinitionRow, "SELECT slug, config_json, created_at, updated_at FROM definitions WHERE slug = ?1 LIMIT 1", filter.slug));
 });
 
 function normalizeDefinitionConfig(runtime: TenantState, config: AgentUpsertInput): AgentUpsertInput {
@@ -140,25 +131,31 @@ function normalizeDefinitionConfig(runtime: TenantState, config: AgentUpsertInpu
   return normalizedConfig;
 }
 
-export async function upsertDefinition(
-  runtime: TenantState,
-  slug: string,
-  config: AgentUpsertInput,
-): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> {
-  requireProfile(runtime);
-  const normalizedConfig = normalizeDefinitionConfig(runtime, config);
-  // Stored with its header values sealed; the result carries them as given.
-  const stored = await sealConfigHeaders(runtime.env, requireProfile(runtime).id, normalizedConfig);
+type DefinitionWriteResult = { slug: string; config: AgentUpsertInput; updatedAt: number };
+
+export async function upsertDefinition(runtime: TenantState, slug: string, config: AgentUpsertInput): Promise<DefinitionWriteResult> {
+  return writeDefinition(runtime, slug, config, false);
+}
+
+/** `PUT /v2/definitions/:slug` with `If-None-Match: *` (V2-L22): an existing slug is `412 definition_exists`. */
+export async function createDefinition(runtime: TenantState, slug: string, config: AgentUpsertInput): Promise<DefinitionWriteResult> {
+  return writeDefinition(runtime, slug, config, true);
+}
+
+async function writeDefinition(runtime: TenantState, slug: string, config: AgentUpsertInput, createOnly: boolean): Promise<DefinitionWriteResult> {
+  const { id: tenantId } = requireProfile(runtime);
+  const stored = await sealConfigHeaders(runtime.env, tenantId, normalizeDefinitionConfig(runtime, config));
+  // The check and insert run without an await, so two create-only PUTs for one slug get one 412.
+  if (createOnly && runtime.exec("SELECT 1 FROM definitions WHERE slug = ?1 LIMIT 1", slug).length) {
+    throw new ApiError(412, "definition_exists", `Definition '${slug}' already exists`);
+  }
   const now = runtime.now();
+  const update = createOnly ? "" : `ON CONFLICT(slug) DO UPDATE SET config_json = excluded.config_json,
+    updated_at = excluded.updated_at, headers_sealed_by = excluded.headers_sealed_by`;
   runtime.sql.exec(
     `INSERT INTO definitions (slug, config_json, created_at, updated_at, headers_sealed_by)
-     VALUES (?1, ?2, ?3, ?3, ?4)
-     ON CONFLICT(slug) DO UPDATE SET config_json = excluded.config_json, updated_at = excluded.updated_at,
-       headers_sealed_by = excluded.headers_sealed_by`,
-    slug,
-    JSON.stringify(stored),
-    now,
-    headerSealState(stored),
+     VALUES (?1, ?2, ?3, ?3, ?4) ${update}`,
+    slug, JSON.stringify(stored), now, headerSealState(stored),
   );
   return { slug, config: await openConfigHeaders(runtime.env, requireProfile(runtime).id, stored), updatedAt: now };
 }
@@ -168,83 +165,39 @@ export async function upsertDefinition(
  * AgentDO still on code from before sealing could not open one). A row from before sealing is sealed in place
  * first (lazy migration, V2-L16), unless a write changed it meanwhile.
  */
-async function definitionForRpc(runtime: TenantState, row: { slug: string; config_json: string; updated_at: number }): Promise<AgentUpsertInput> {
-  const tenantId = requireProfile(runtime).id;
+async function definitionForRpc(runtime: TenantState, tenantId: string, row: typeof DefinitionRow.Type) {
   const config = JSON.parse(row.config_json) as AgentUpsertInput;
   if (needsHeaderSealing(runtime.env, config)) {
     const sealed = await sealConfigHeaders(runtime.env, tenantId, config);
     runtime.sql.exec(
       `UPDATE definitions SET config_json = ?2, headers_sealed_by = ?3 WHERE slug = ?1 AND config_json = ?4`,
-      row.slug,
-      JSON.stringify(sealed),
-      headerSealState(sealed),
-      row.config_json,
+      row.slug, JSON.stringify(sealed), headerSealState(sealed), row.config_json,
     );
   }
-  return openConfigHeaders(runtime.env, tenantId, config);
-}
-
-/** `PUT /v2/definitions/:slug` with `If-None-Match: *` (V2-L22): an existing slug is `412 definition_exists`. */
-export async function createDefinition(
-  runtime: TenantState,
-  slug: string,
-  config: AgentUpsertInput,
-): Promise<{ slug: string; config: AgentUpsertInput; updatedAt: number }> {
-  requireProfile(runtime);
-  const normalizedConfig = normalizeDefinitionConfig(runtime, config);
-  const stored = await sealConfigHeaders(runtime.env, requireProfile(runtime).id, normalizedConfig);
-  // The check and the insert run with no await between them, so two create-only PUTs for one slug get one 412.
-  const existing = runtime.exec(`SELECT 1 FROM definitions WHERE slug = ?1 LIMIT 1`, slug);
-  if (existing.length) throw new ApiError(412, "definition_exists", `Definition '${slug}' already exists`);
-  const now = runtime.now();
-  runtime.exec(
-    `INSERT INTO definitions (slug, config_json, created_at, updated_at, headers_sealed_by) VALUES (?1, ?2, ?3, ?3, ?4)`,
-    slug,
-    JSON.stringify(stored),
-    now,
-    headerSealState(stored),
-  );
-  return { slug, config: await openConfigHeaders(runtime.env, requireProfile(runtime).id, stored), updatedAt: now };
-}
-
-export async function getDefinition(runtime: TenantState, slug: string): Promise<{
-  slug: string;
-  config: AgentUpsertInput;
-  createdAt: number;
-  updatedAt: number;
-} | null> {
-  if (!readProfileOrNull(runtime)) return null;
-  const [row] = runtime.runSync(readDefinitions({ slug }));
-  if (!row) return null;
   return {
     slug: row.slug,
-    config: await definitionForRpc(runtime, row),
+    config: await openConfigHeaders(runtime.env, tenantId, config),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
 }
 
-export async function listDefinitions(runtime: TenantState): Promise<
-  Array<{ slug: string; config: AgentUpsertInput; createdAt: number; updatedAt: number }>
-> {
-  requireProfile(runtime);
-  const rows = runtime.runSync(readDefinitions());
-  return Promise.all(rows.map(async (r) => ({
-    slug: r.slug,
-    config: await definitionForRpc(runtime, r),
-    createdAt: r.created_at,
-    updatedAt: r.updated_at,
-  })));
+export async function getDefinition(runtime: TenantState, slug: string): Promise<(DefinitionWriteResult & { createdAt: number }) | null> {
+  const profile = readProfileOrNull(runtime);
+  if (!profile) return null;
+  const row = runtime.queryOne(DefinitionRow, "SELECT slug, config_json, created_at, updated_at FROM definitions WHERE slug = ?1 LIMIT 1", slug);
+  return row ? definitionForRpc(runtime, profile.id, row) : null;
+}
+
+export async function listDefinitions(runtime: TenantState): Promise<Array<DefinitionWriteResult & { createdAt: number }>> {
+  const { id } = requireProfile(runtime);
+  const rows = runtime.queryDecoded(DefinitionRow, "SELECT slug, config_json, created_at, updated_at FROM definitions ORDER BY slug ASC");
+  return Promise.all(rows.map(row => definitionForRpc(runtime, id, row)));
 }
 
 export async function deleteDefinition(runtime: TenantState, slug: string): Promise<boolean> {
   requireProfile(runtime);
-  const existing = runtime.sql
-    .exec<{ slug: string }>(`SELECT slug FROM definitions WHERE slug = ?1 LIMIT 1`, slug)
-    .toArray();
-  if (existing.length === 0) return false;
-  runtime.sql.exec(`DELETE FROM definitions WHERE slug = ?1`, slug);
-  return true;
+  return runtime.sql.exec("DELETE FROM definitions WHERE slug = ?1", slug).rowsWritten > 0;
 }
 
 const AgentIndexRow = Schema.Struct({
@@ -261,14 +214,8 @@ const AgentIndexRow = Schema.Struct({
   updated_at: Schema.Number,
 });
 
-const readAgentIndex = Effect.fn("TenantAgents.readAgentIndex")(function*(idOrKey: string) {
-  const db = yield* DoSqlite;
-  const [row] = yield* db.queryDecoded(AgentIndexRow, "SELECT * FROM agents_index WHERE id = ?1 OR agent_key = ?1 LIMIT 1", idOrKey);
-  return row;
-});
-
 export function resolveAgentSync(runtime: TenantState, profile: TenantProfile, idOrKey: string): AgentIndexEntry | null {
-  const row = runtime.runSync(readAgentIndex(idOrKey));
+  const row = runtime.queryOne(AgentIndexRow, "SELECT * FROM agents_index WHERE id = ?1 OR agent_key = ?1 LIMIT 1", idOrKey);
   if (!row) return null;
   return {
     id: row.id,
@@ -292,17 +239,20 @@ export async function resolveAgent(runtime: TenantState, idOrKey: string): Promi
   return resolveAgentSync(runtime, profile, idOrKey);
 }
 
-interface PrepareAgentParams {
+interface PrepareRequest {
   credKind: "tenant" | "agent" | "admin";
   tokenHash?: string;
   agentIdFromToken?: string;
+  defaultModel: string;
+  preacquireRunId?: string;
+}
+
+interface PrepareAgentParams extends PrepareRequest {
   key: string;
   input: AgentUpsertInput;
-  defaultModel: string;
   candidateAgentId: string;
   candidateTokenHash: string;
   candidateSealedToken: string;
-  preacquireRunId?: string;
   /**
    * A compat document written in the same transaction as the index row (a Managed Agents session), with the
    * resolved agent id at `agentIdField`. Refused (409) unless the agent is new.
@@ -350,19 +300,37 @@ export async function authorizeAndPrepareNewAgent(runtime: TenantState, params: 
   return prepareAgentUpsert(runtime, params, true);
 }
 
+function runBilling(runtime: TenantState, profile: TenantProfile, starterCreditUsd: number): PlatformBilling {
+  return {
+    balanceUsd: profile.balanceUsd,
+    monthlyCapUsd: profile.monthlyCapUsd,
+    billingMode: profile.billingMode,
+    hardMonthlyCap: profile.hardMonthlyCap,
+    starterCreditUsd,
+    monthSpendUsd: runtime.rpc.getMonthSpendUsd(),
+  };
+}
+
+function requireAgentCredential(runtime: TenantState, profile: TenantProfile, params: PrepareRequest) {
+  const token = verifyAgentTokenSync(runtime, profile, params.agentIdFromToken ?? "", params.tokenHash ?? "");
+  if (!token) throw new UnauthorizedError({ code: "unauthorized", message: "Invalid agent token" });
+  return token;
+}
+
+function requireTenantCredential(runtime: TenantState, profile: TenantProfile, params: PrepareRequest): VerifiedApiKey {
+  const key = verifyApiKeySync(runtime, profile, params.tokenHash ?? "");
+  if (!key) throw new UnauthorizedError({ code: "unauthorized", message: "Invalid API key" });
+  return key;
+}
+
 async function prepareAgentUpsert(runtime: TenantState, params: PrepareAgentParams, createOnly: boolean): Promise<PreparedAgent> {
-  const profile = neverInitialized(runtime) ? null : readProfileOrNull(runtime);
+  const profile = readCredentialProfile(runtime);
   if (!profile) {
     throw new UnauthorizedError({ code: "unauthorized", message: "Invalid API key" });
   }
 
   if (params.credKind === "agent") {
-    const ok = verifyAgentTokenSync(runtime,
-      profile,
-      params.agentIdFromToken ?? "",
-      params.tokenHash ?? "",
-    );
-    if (!ok) throw new UnauthorizedError({ code: "unauthorized", message: "Invalid agent token" });
+    requireAgentCredential(runtime, profile, params);
     throw new ForbiddenError({ code: "forbidden", message: "Agent-scoped tokens cannot access tenant management routes" });
   }
 
@@ -370,10 +338,7 @@ async function prepareAgentUpsert(runtime: TenantState, params: PrepareAgentPara
   let allowAgentToken = true;
   let verifiedKey: VerifiedApiKey | null = null;
   if (params.credKind !== "admin") {
-    verifiedKey = verifyApiKeySync(runtime, profile, params.tokenHash ?? "");
-    if (!verifiedKey) {
-      throw new UnauthorizedError({ code: "unauthorized", message: "Invalid API key" });
-    }
+    verifiedKey = requireTenantCredential(runtime, profile, params);
     const callerAuth: AuthContext = { kind: "tenant", ...verifiedKey.auth };
     assertScope(callerAuth, "agent:admin");
     if (params.preacquireRunId || typeof params.input.prompt === "string") {
@@ -416,10 +381,8 @@ async function prepareAgentUpsert(runtime: TenantState, params: PrepareAgentPara
     // is refused before anything is written. An update that leaves a retired model alone (to change its model
     // elsewhere, or anything else) goes through; that agent's runs fail with model_retired until its model changes.
     if (created || params.input.model !== undefined || defCfg?.model !== undefined) assertModelNotRetired(concrete);
-    const keyScope =
-      params.input.keyScope !== undefined
-        ? (params.input.keyScope?.trim() || null)
-        : (defCfg?.keyScope !== undefined ? (defCfg.keyScope?.trim() || null) : (existing?.keyScope ?? null));
+    const configuredScope = params.input.keyScope !== undefined ? params.input.keyScope : defCfg?.keyScope;
+    const keyScope = configuredScope === undefined ? existing?.keyScope ?? null : configuredScope?.trim() || null;
     const repoId =
       params.input.repoId !== undefined
         ? params.input.repoId
@@ -463,30 +426,10 @@ async function prepareAgentUpsert(runtime: TenantState, params: PrepareAgentPara
         )
       : null;
 
-    const now = runtime.now();
-    runtime.sql.exec(
-      `INSERT INTO agents_index (id, agent_key, token_hash, sealed_token, model, key_scope, repo_id, branch, definition_slug, features_json, created_at, updated_at, agent_key_lc)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)
-       ON CONFLICT(id) DO UPDATE SET
-         key_scope = excluded.key_scope,
-         repo_id = excluded.repo_id,
-         branch = excluded.branch,
-         definition_slug = COALESCE(excluded.definition_slug, agents_index.definition_slug),
-         features_json = COALESCE(excluded.features_json, agents_index.features_json),
-         updated_at = excluded.updated_at`,
-      agentId,
-      params.key,
-      tokenHash,
-      sealedToken,
-      followsDefault ? "camelrun/default" : model,
-      keyScope,
-      repoId,
-      branch,
-      definitionSlug,
-      featuresJson,
-      now,
-      foldAgentKey(params.key),
-    );
+    writeAgentIndex(runtime, {
+      id: agentId, key: params.key, tokenHash, sealedToken, keyScope, repoId, branch, definitionSlug,
+      model: followsDefault ? "camelrun/default" : model,
+    }, { updateModel: false, featuresJson });
 
     if (params.compatPut) {
       if (!created) throw new ConflictError({ code: "agent_exists", message: `Agent '${params.key}' already exists` });
@@ -494,16 +437,11 @@ async function prepareAgentUpsert(runtime: TenantState, params: PrepareAgentPara
       compatPutSync(runtime, c.namespace, c.id, { ...c.doc, [c.agentIdField]: agentId }, c.parent);
     }
 
-    let slotAcquired = false;
+    const slotAcquired = Boolean(params.preacquireRunId);
     let sealedProviderRow: SealedProviderRow | null = null;
-
     if (params.preacquireRunId) {
       acquireSlotSync(runtime, profile, params.preacquireRunId, agentId);
-      slotAcquired = true;
-      const lookup = getProviderLookupCandidates(runtime.env, concrete, keyScope);
-      if (!lookup.isMock) {
-        sealedProviderRow = findSealedProviderRow(runtime, lookup.candidates, keyScope);
-      }
+      sealedProviderRow = providerRowForModel(runtime, concrete, keyScope);
     }
 
     return {
@@ -538,11 +476,7 @@ async function prepareAgentUpsert(runtime: TenantState, params: PrepareAgentPara
   return {
     tenantId: profile.id,
     balanceUsd: profile.balanceUsd,
-    ...(typeof params.input.prompt === "string" ? { billing: {
-      balanceUsd: profile.balanceUsd, monthlyCapUsd: profile.monthlyCapUsd,
-      billingMode: profile.billingMode, hardMonthlyCap: profile.hardMonthlyCap,
-      starterCreditUsd: settings.starterCreditUsd, monthSpendUsd: runtime.rpc.getMonthSpendUsd(),
-    } } : {}),
+    ...(typeof params.input.prompt === "string" ? { billing: runBilling(runtime, profile, settings.starterCreditUsd) } : {}),
     created: txResult.created,
     agentId: txResult.agentId,
     canReceiveAgentToken: allowAgentToken,
@@ -568,16 +502,11 @@ async function prepareAgentUpsert(runtime: TenantState, params: PrepareAgentPara
  * verifies credentials, enforces operation ACL, resolves agentId, optionally
  * pre-acquires a concurrency slot, and loads provider credentials in one TenantDO call.
  */
-export async function authorizeAndPrepareRun(runtime: TenantState, params: {
-  credKind: "tenant" | "agent" | "admin";
-  tokenHash?: string;
-  agentIdFromToken?: string;
+export async function authorizeAndPrepareRun(runtime: TenantState, params: PrepareRequest & {
   idOrKey: string;
-  defaultModel: string;
   keyScopeOverride?: string | null;
   operation?: "read" | "run" | "input" | "admin";
   includeProviderCredentials?: boolean;
-  preacquireRunId?: string;
 }): Promise<{
   auth: AuthContext;
   agentId: string;
@@ -590,7 +519,7 @@ export async function authorizeAndPrepareRun(runtime: TenantState, params: {
   runAdmitted?: true;
   defaultModel?: string;
 }> {
-  const profile = neverInitialized(runtime) ? null : readProfileOrNull(runtime);
+  const profile = readCredentialProfile(runtime);
   if (!profile) {
     throw new UnauthorizedError({ code: "unauthorized", message: params.credKind === "agent" ? "Invalid agent token" : "Invalid API key" });
   }
@@ -601,19 +530,13 @@ export async function authorizeAndPrepareRun(runtime: TenantState, params: {
     // The HTTP boundary verifies the admin secret before making this RPC.
     auth = { kind: "admin", tenantId: profile.id, scopes: ["*"] };
   } else if (params.credKind === "tenant") {
-    verifiedKey = verifyApiKeySync(runtime, profile, params.tokenHash ?? "");
-    if (!verifiedKey) throw new UnauthorizedError({ code: "unauthorized", message: "Invalid API key" });
+    verifiedKey = requireTenantCredential(runtime, profile, params);
     auth = { kind: "tenant", ...verifiedKey.auth };
     if (params.operation) {
       assertScope(auth, `agent:${params.operation}`);
     }
   } else {
-    const verified = verifyAgentTokenSync(runtime,
-      profile,
-      params.agentIdFromToken ?? "",
-      params.tokenHash ?? "",
-    );
-    if (!verified) throw new UnauthorizedError({ code: "unauthorized", message: "Invalid agent token" });
+    const verified = requireAgentCredential(runtime, profile, params);
     auth = {
       kind: "agent",
       tenantId: verified.tenantId,
@@ -628,32 +551,19 @@ export async function authorizeAndPrepareRun(runtime: TenantState, params: {
     }
   }
 
-  let agentId: string;
-  let model: string;
-  let keyScope: string | null = null;
-
-  if (auth.kind === "agent" && auth.agentId === params.idOrKey) {
-    const row = resolveAgentSync(runtime, profile, auth.agentId);
-    agentId = auth.agentId;
-    model = row?.model ?? params.defaultModel;
-    keyScope = row?.keyScope ?? null;
-  } else {
-    const row = resolveAgentSync(runtime, profile, params.idOrKey);
-    if (!row) {
-      throw new NotFoundError({ code: "agent_not_found", message: `Agent '${params.idOrKey}' not found` });
-    }
-    if (auth.kind === "agent" && auth.agentId !== row.id) {
-      throw new ForbiddenError({ code: "forbidden", message: "Agent token is scoped to a different agent" });
-    }
-    agentId = row.id;
-    model = row.model;
-    keyScope = row.keyScope ?? null;
+  const row = resolveAgentSync(runtime, profile, params.idOrKey);
+  const tokenNamesAgent = auth.kind === "agent" && auth.agentId === params.idOrKey;
+  const agentId = tokenNamesAgent ? params.idOrKey : row?.id;
+  if (agentId === undefined) {
+    throw new NotFoundError({ code: "agent_not_found", message: `Agent '${params.idOrKey}' not found` });
+  }
+  if (auth.kind === "agent" && auth.agentId !== agentId) {
+    throw new ForbiddenError({ code: "forbidden", message: "Agent token is scoped to a different agent" });
   }
   const settings = starterModelSettings(runtime, profile, params.defaultModel);
-  if (requestsDefaultModel(model)) model = settings.defaultModel;
-  if (params.keyScopeOverride !== undefined) {
-    keyScope = params.keyScopeOverride?.trim() || null;
-  }
+  const requestedModel = row?.model ?? params.defaultModel;
+  const model = requestsDefaultModel(requestedModel) ? settings.defaultModel : requestedModel;
+  const keyScope = params.keyScopeOverride === undefined ? row?.keyScope ?? null : params.keyScopeOverride?.trim() || null;
 
   // A run start is admitted here, in the same call, instead of by the agent's own admitAbuseRun round trip. Before
   // the slot: a refused run must not hold one.
@@ -679,11 +589,7 @@ export async function authorizeAndPrepareRun(runtime: TenantState, params: {
     agentId,
     defaultModel: settings.defaultModel,
     balanceUsd: profile.balanceUsd,
-    ...(params.operation === "run" ? { billing: {
-      balanceUsd: profile.balanceUsd, monthlyCapUsd: profile.monthlyCapUsd,
-      billingMode: profile.billingMode, hardMonthlyCap: profile.hardMonthlyCap,
-      starterCreditUsd: settings.starterCreditUsd, monthSpendUsd: runtime.rpc.getMonthSpendUsd(),
-    } } : {}),
+    ...(params.operation === "run" ? { billing: runBilling(runtime, profile, settings.starterCreditUsd) } : {}),
     slotAcquired,
     prefetchedProvider,
     ...(params.operation === "admin" ? { modelIndexUpdates: true } : {}),
@@ -691,13 +597,17 @@ export async function authorizeAndPrepareRun(runtime: TenantState, params: {
   };
 }
 
-export async function prefetchProvider(runtime: TenantState, model: string, keyScope: string | null) {
+function providerRowForModel(runtime: TenantState, model: string, keyScope: string | null): SealedProviderRow | null {
   const lookup = getProviderLookupCandidates(runtime.env, model, keyScope);
-  const row = lookup.isMock ? null : findSealedProviderRow(runtime, lookup.candidates, keyScope);
+  return lookup.isMock ? null : findSealedProviderRow(runtime, lookup.candidates, keyScope);
+}
+
+async function prefetchProvider(runtime: TenantState, model: string, keyScope: string | null) {
+  const row = providerRowForModel(runtime, model, keyScope);
   return { model, keyScope, credentials: row && await openProviderCredentials(runtime, row) };
 }
 
-export async function upsertAgentIndex(runtime: TenantState, entry: {
+interface AgentIndexWrite {
   id: string;
   key: string;
   tokenHash: string;
@@ -707,62 +617,56 @@ export async function upsertAgentIndex(runtime: TenantState, entry: {
   repoId: string | null;
   branch: string;
   definitionSlug: string | null;
-}): Promise<void> {
+}
+
+export async function upsertAgentIndex(runtime: TenantState, entry: AgentIndexWrite): Promise<void> {
   requireProfile(runtime);
-  const now = runtime.now();
+  writeAgentIndex(runtime, { ...entry, keyScope: entry.keyScope?.trim() || null }, {
+    updateModel: true,
+    keepKeyScope: entry.keyScope === undefined,
+  });
+}
+
+function writeAgentIndex(
+  runtime: TenantState,
+  entry: AgentIndexWrite,
+  options: { updateModel: boolean; keepKeyScope?: boolean; featuresJson?: string | null },
+): void {
   runtime.sql.exec(
-    `INSERT INTO agents_index (id, agent_key, token_hash, sealed_token, model, key_scope, repo_id, branch, definition_slug, created_at, updated_at, agent_key_lc)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?12)
+    `INSERT INTO agents_index (id, agent_key, token_hash, sealed_token, model, key_scope, repo_id, branch, definition_slug, features_json, created_at, updated_at, agent_key_lc)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11, ?12)
      ON CONFLICT(id) DO UPDATE SET
-       model = excluded.model,
-       key_scope = CASE WHEN ?11 THEN excluded.key_scope ELSE agents_index.key_scope END,
+       model = CASE WHEN ?13 THEN excluded.model ELSE agents_index.model END,
+       key_scope = CASE WHEN ?14 THEN agents_index.key_scope ELSE excluded.key_scope END,
        repo_id = excluded.repo_id,
        branch = excluded.branch,
        definition_slug = COALESCE(excluded.definition_slug, agents_index.definition_slug),
+       features_json = COALESCE(excluded.features_json, agents_index.features_json),
        updated_at = excluded.updated_at`,
-    entry.id,
-    entry.key,
-    entry.tokenHash,
-    entry.sealedToken,
-    entry.model,
-    entry.keyScope?.trim() || null,
-    entry.repoId,
-    entry.branch,
-    entry.definitionSlug,
-    now,
-    entry.keyScope === undefined ? 0 : 1,
-    foldAgentKey(entry.key),
+    entry.id, entry.key, entry.tokenHash, entry.sealedToken, entry.model, entry.keyScope ?? null,
+    entry.repoId, entry.branch, entry.definitionSlug, options.featuresJson ?? null,
+    runtime.now(), foldAgentKey(entry.key), Number(options.updateModel), Number(options.keepKeyScope ?? false),
   );
 }
 
 export async function updateAgentModel(runtime: TenantState, agentId: string, model: string, revision: number, keyScope?: string | null): Promise<void> {
   requireProfile(runtime);
-  if (keyScope !== undefined) {
-    runtime.sql.exec(
-      "UPDATE agents_index SET model = ?1, model_revision = ?2, key_scope = ?3 WHERE id = ?4 AND model_revision <= ?2",
-      model,
-      revision,
-      keyScope?.trim() || null,
-      agentId,
-    );
-    return;
-  }
   runtime.sql.exec(
-    "UPDATE agents_index SET model = ?1, model_revision = ?2 WHERE id = ?3 AND model_revision <= ?2",
-    model,
-    revision,
-    agentId,
+    `UPDATE agents_index SET model = ?1, model_revision = ?2,
+      key_scope = CASE WHEN ?3 THEN ?4 ELSE key_scope END
+     WHERE id = ?5 AND model_revision <= ?2`,
+    model, revision, Number(keyScope !== undefined), keyScope?.trim() || null, agentId,
   );
 }
 
 export async function updateAgentRepo(runtime: TenantState, agentId: string, repoId: string | null, branch: string): Promise<void> {
-  if (!readProfileOrNull(runtime)) return;
+  if (readProfileOrNull(runtime)) updateAgentRepoSync(runtime, agentId, repoId, branch);
+}
+
+export function updateAgentRepoSync(runtime: TenantState, agentId: string, repoId: string | null, branch: string): void {
   runtime.sql.exec(
-    `UPDATE agents_index SET repo_id = ?1, branch = ?2, updated_at = ?3 WHERE id = ?4`,
-    repoId,
-    branch,
-    runtime.now(),
-    agentId,
+    "UPDATE agents_index SET repo_id = ?1, branch = ?2, updated_at = ?3 WHERE id = ?4",
+    repoId, branch, runtime.now(), agentId,
   );
 }
 
@@ -807,28 +711,16 @@ export async function listAgents(runtime: TenantState, opts?: AgentListOptions):
   const { defaultModel } = starterModelSettings(runtime, requireProfile(runtime));
   const now = runtime.now();
   pruneExpiredLeases(runtime, now);
-  const activeRows = runtime.sql
-    .exec<{ agent_id: string }>(`SELECT DISTINCT agent_id FROM active_leases WHERE expires_at > ?1`, now)
-    .toArray();
-  const activeIds = new Set(activeRows.map((r) => r.agent_id));
+  const activeIds = new Set(readActiveAgentIds(runtime, now));
 
-  type AgentIndexRow = {
-    id: string;
-    agent_key: string;
-    model: string;
-    key_scope: string | null;
-    repo_id: string | null;
-    branch: string;
-    definition_slug: string | null;
-    created_at: number;
-    updated_at: number;
+  type AgentListRow = Omit<typeof AgentIndexRow.Type, "token_hash" | "sealed_token"> & {
     last_run_id: string | null;
     last_run_status: RunReport["status"] | null;
     last_run_at: number | null;
     last_run_error_code: string | null;
     last_run_provider_error: string | null;
   };
-  const mapRow = (r: AgentIndexRow): AgentListEntry => ({
+  const mapRow = (r: AgentListRow): AgentListEntry => ({
     id: r.id,
     key: r.agent_key,
     model: r.model,
@@ -853,18 +745,17 @@ export async function listAgents(runtime: TenantState, opts?: AgentListOptions):
 
   if (opts === undefined) {
     const rows = runtime.sql
-      .exec<AgentIndexRow>(`SELECT * FROM agents_index ORDER BY updated_at DESC, id DESC LIMIT 200`)
+      .exec<AgentListRow>(`SELECT * FROM agents_index ORDER BY updated_at DESC, id DESC LIMIT 200`)
       .toArray();
     return rows.map(mapRow);
   }
 
-  const limit = Math.min(200, Math.max(1, Math.floor(opts.limit ?? 50)));
-  const offset = parsePaginationCursor(opts.cursor);
+  const page = offsetPageOptions(opts);
   const prefix = opts.prefix?.trim() || "";
   const definitionId = opts.definitionId?.trim() || "";
 
   const clauses: string[] = [];
-  const params: unknown[] = [];
+  const params: SqlStorageValue[] = [];
   if (prefix) {
     // V2-L27: the key ignoring case, through idx_agents_key_lc; the id as given or lowercased, through its primary
     // key. Each is an index range [prefix, the next string after every string starting with it).
@@ -891,30 +782,16 @@ export async function listAgents(runtime: TenantState, opts?: AgentListOptions):
   }
   const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
 
-  const totalRow = runtime.sql
-    .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM agents_index ${whereSql}`, ...params)
-    .one();
-  const total = Number(totalRow.cnt ?? 0);
-
   const order = opts.order === "id" ? "id ASC" : "updated_at DESC, id DESC";
-  const pageParams = [...params, limit, offset];
-  const limitIdx = params.length + 1;
-  const offsetIdx = params.length + 2;
-  const rows = runtime.sql
-    .exec<AgentIndexRow>(
-      `SELECT * FROM agents_index ${whereSql} ORDER BY ${order} LIMIT ?${limitIdx} OFFSET ?${offsetIdx}`,
-      ...pageParams,
-    )
-    .toArray();
+  const { rows, ...pagination } = readOffsetPage(runtime, page, {
+    table: "agents_index", order, whereSql, bindings: params,
+  }, (query, ...bindings) => runtime.sql.exec<AgentListRow>(query, ...bindings).toArray());
 
   // Include the account-wide failure counts even on filtered pages (V2-L19).
   const { counts, failures24h } = readAgentFailures24h(runtime);
-  const agents = rows.map(row => ({ ...mapRow(row), failedRuns24h: counts.get(row.id) ?? 0 }));
-  const nextOffset = offset + agents.length;
   return {
-    agents,
-    ...(nextOffset < total ? { nextCursor: String(nextOffset) } : {}),
-    total,
+    agents: rows.map(row => ({ ...mapRow(row), failedRuns24h: counts.get(row.id) ?? 0 })),
+    ...pagination,
     failures24h,
   };
 }
@@ -995,4 +872,214 @@ export async function deleteAgentIndex(runtime: TenantState, agentId: string): P
     // The agent's browser sessions were closed. Drop any lease whose release never arrived.
     sql.exec("DELETE FROM browser_session_leases WHERE agent_id = ?", agentId);
   });
+}
+
+// Run and browser admission
+
+const MAX_SLOT_RENEW_TTL_MS = 30 * 60_000;
+
+const SLOT_RELEASE_TOMBSTONE_MS = 15 * 60_000;
+
+export function pruneExpiredLeases(runtime: TenantState, now = runtime.now()): void {
+  runtime.sql.exec(`DELETE FROM active_leases WHERE expires_at <= ?1`, now);
+}
+
+export function readActiveAgentIds(runtime: TenantState, now: number): string[] {
+  return runtime.sql.exec<{ agent_id: string }>("SELECT DISTINCT agent_id FROM active_leases WHERE expires_at > ?1", now)
+    .toArray().map(row => row.agent_id);
+}
+
+export function countBusyAgents(runtime: TenantState, now = runtime.now()): number {
+  pruneExpiredLeases(runtime, now);
+  return countActiveAgents(runtime);
+}
+
+function countActiveAgents(runtime: TenantState): number {
+  const [row] = runtime.sql.exec<{ cnt: number }>("SELECT COUNT(DISTINCT agent_id) AS cnt FROM active_leases").toArray();
+  return Number(row?.cnt ?? 0);
+}
+
+function writeSlot(runtime: TenantState, runId: string, agentId: string, now: number, expiresAt: number): void {
+  runtime.sql.exec(
+    `INSERT INTO active_leases (run_id, agent_id, acquired_at, expires_at)
+     VALUES (?1, ?2, ?3, ?4)
+     ON CONFLICT(run_id) DO UPDATE SET expires_at = excluded.expires_at`,
+    runId, agentId, now, expiresAt,
+  );
+}
+
+function acquireSlotSync(
+  runtime: TenantState,
+  profile: TenantProfile | null,
+  runId: string,
+  agentId: string,
+  ttlMs = 600_000,
+): { acquired: true; balanceUsd: number; active: number; limit: number } {
+  const limit = profile?.concurrencyLimit ?? 25;
+  const balanceUsd = profile?.balanceUsd ?? 0;
+  const now = runtime.now();
+  pruneExpiredLeases(runtime, now);
+
+  const [existingAgentLease] = runtime.sql.exec("SELECT run_id FROM active_leases WHERE agent_id = ?1 LIMIT 1", agentId).toArray();
+  const currentActive = countActiveAgents(runtime);
+  if (!existingAgentLease && currentActive >= limit) {
+    throw new RateLimitError({ code: "concurrency_limit_exceeded", message: `Busy agent concurrency limit reached (${currentActive}/${limit})` });
+  }
+
+  writeSlot(runtime, runId, agentId, now, now + ttlMs);
+
+  return { acquired: true, balanceUsd, active: countBusyAgents(runtime, now), limit };
+}
+
+export async function acquireSlot(
+  runtime: TenantState,
+  runId: string,
+  agentId: string,
+  ttlMs = 600_000,
+  prefetchDefaultFor?: { keyScope: string | null },
+): Promise<{
+  acquired: true; balanceUsd: number; active: number; limit: number; defaultModel?: string;
+  prefetchedProvider?: { model: string; keyScope: string | null; credentials: ProviderCredentials | null };
+}> {
+  try {
+    (await ensureAbuseIdentity(runtime)).assertAdmission();
+  } catch (error) {
+    const api = extractApiError(isDomainError(error) ? toApiError(error) : error);
+    if (api && api.status >= 400 && api.status < 500) throw error;
+    console.warn({ event: "abuse_admission_fail_open", tenantId: readProfileOrNull(runtime)?.id, method: "acquireSlot" });
+  }
+  const profile = readProfileOrNull(runtime);
+  const defaultModel = profile ? starterModelSettings(runtime, profile).defaultModel : concreteModelId("camelrun/default", runtime.env);
+  // A delayed turn needs the credential for its scope at execution time. Read it with the lease.
+  const prefetchedProvider = prefetchDefaultFor && await prefetchProvider(runtime, defaultModel, prefetchDefaultFor.keyScope);
+  return {
+    ...acquireSlotSync(runtime, profile, runId, agentId, ttlMs),
+    defaultModel,
+    ...(prefetchedProvider && { prefetchedProvider }),
+  };
+}
+
+/**
+ * Extends an admitted run's concurrency lease. The 600 s TTL used to be the whole budget: a run
+ * past 10 minutes stopped counting towards concurrency_limit and the /ops busy count exactly when
+ * it was expensive. Renewal never re-checks the limit (the run was admitted; refusing now would
+ * not stop it) and re-inserts a lease the pruner already dropped.
+ */
+export async function renewSlot(runtime: TenantState, runId: string, agentId: string, ttlMs = 600_000): Promise<{ expiresAt: number }> {
+  ensureSql(runtime);
+  const now = runtime.now();
+  const tomb = runtime.ctx.storage.kv.get<number>(`slot_released:${runId}`);
+  if (tomb !== undefined && tomb > now) return { expiresAt: now }; // released: a late renew must not resurrect it
+  const expiresAt = now + Math.min(Math.max(ttlMs, 0), MAX_SLOT_RENEW_TTL_MS);
+  writeSlot(runtime, runId, agentId, now, expiresAt);
+  return { expiresAt };
+}
+
+export async function releaseSlot(runtime: TenantState, runId: string): Promise<void> {
+  ensureSql(runtime);
+  runtime.sql.exec(`DELETE FROM active_leases WHERE run_id = ?1`, runId);
+  const now = runtime.now();
+  runtime.ctx.storage.kv.put(`slot_released:${runId}`, now + SLOT_RELEASE_TOMBSTONE_MS);
+  // Drop expired tombstones so the kv doesn't grow without bound.
+  for (const [k, v] of runtime.ctx.storage.kv.list<number>({ prefix: "slot_released:" })) {
+    if (v <= now) runtime.ctx.storage.kv.delete(k);
+  }
+}
+
+/**
+ * A lease on one open Chromium (Browser Run) session of `agentId`, counted against the tenant's
+ * `browserSessionLimit` across all its agents. Answers `ok: false` (nothing taken) at the cap; the same session
+ * asking again refreshes its lease. A lease lapses at `ttlMs` (the session's maximum lifetime plus a grace) if its
+ * release never arrives; every close releases it, and deleting the agent drops all of its leases.
+ */
+export async function acquireBrowserSessionLease(runtime: TenantState, agentId: string, sessionId: string, ttlMs: number): Promise<{ ok: boolean; open: number; limit: number }> {
+  ensureSql(runtime);
+  const limit = readProfileOrNull(runtime)?.browserSessionLimit ?? BROWSER_TENANT_SESSION_LIMIT_DEFAULT;
+  const now = runtime.now();
+  runtime.sql.exec(`DELETE FROM browser_session_leases WHERE expires_at <= ?1`, now);
+  const held = runtime.sql
+    .exec(`SELECT 1 FROM browser_session_leases WHERE agent_id = ?1 AND session_id = ?2`, agentId, sessionId)
+    .toArray().length > 0;
+  const open = openBrowserSessionCount(runtime);
+  if (!held && open >= limit) {
+    console.info(JSON.stringify({ event: "browser_session_limit", tenantId: readProfileOrNull(runtime)?.id, agentId, open, limit }));
+    return { ok: false, open, limit };
+  }
+  runtime.sql.exec(
+    `INSERT INTO browser_session_leases (agent_id, session_id, opened_at, expires_at) VALUES (?1, ?2, ?3, ?4)
+     ON CONFLICT(agent_id, session_id) DO UPDATE SET expires_at = excluded.expires_at`,
+    agentId, sessionId, now, now + Math.max(0, ttlMs),
+  );
+  return { ok: true, open: openBrowserSessionCount(runtime), limit };
+}
+
+export async function releaseBrowserSessionLease(runtime: TenantState, agentId: string, sessionId: string): Promise<void> {
+  ensureSql(runtime);
+  runtime.sql.exec(`DELETE FROM browser_session_leases WHERE agent_id = ?1 AND session_id = ?2`, agentId, sessionId);
+}
+
+/** The tenant's open Chromium sessions (unexpired leases), across its agents. */
+export async function openBrowserSessions(runtime: TenantState): Promise<{ open: number; limit: number }> {
+  ensureSql(runtime);
+  runtime.sql.exec(`DELETE FROM browser_session_leases WHERE expires_at <= ?1`, runtime.now());
+  return { open: openBrowserSessionCount(runtime), limit: readProfileOrNull(runtime)?.browserSessionLimit ?? BROWSER_TENANT_SESSION_LIMIT_DEFAULT };
+}
+
+function openBrowserSessionCount(runtime: TenantState): number {
+  return Number(runtime.sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM browser_session_leases`).one().n);
+}
+
+export async function claimTextRun(runtime: TenantState, key: string): Promise<void> {
+  if (!runtime.textRunSchemaReady) {
+    runtime.sql.exec(`
+      CREATE TABLE IF NOT EXISTS text_run_starts (
+        request_key TEXT PRIMARY KEY,
+        expires_at INTEGER NOT NULL
+      );
+    `);
+    runtime.textRunSchemaReady = true;
+  }
+  const now = runtime.now();
+  // Keep only opaque keys. Expire them after 60s of work plus 60s of replay protection and prune on the next call.
+  runtime.sql.exec(`DELETE FROM text_run_starts WHERE expires_at <= ?1`, now);
+  const rows = runtime.sql.exec(
+    `INSERT INTO text_run_starts (request_key, expires_at) VALUES (?1, ?2)
+     ON CONFLICT DO NOTHING RETURNING request_key`,
+    key, now + 120_000,
+  ).toArray();
+  if (rows.length === 0) throw new ConflictError({ code: "duplicate_request", message: "This text run has already been requested" });
+}
+
+const RateBucketRow = Schema.Struct({ tokens: Schema.Number, updated_at: Schema.Number });
+const checkRateLimitEffect = Effect.fn("TenantSlots.checkRateLimit")(function*(capacity: number, bucketKey: string, cost: number) {
+  const db = yield* DoSqlite;
+  const refillPerMs = capacity / 60_000;
+  const now = yield* Clock.currentTimeMillis;
+  const [row] = yield* db.queryDecoded(RateBucketRow, "SELECT tokens, updated_at FROM rate_buckets WHERE bucket_key = ?1", bucketKey);
+
+  let tokens = capacity;
+  if (row) {
+    const elapsed = Math.max(0, now - row.updated_at);
+    tokens = Math.min(capacity, row.tokens + elapsed * refillPerMs);
+  }
+
+  if (tokens < cost) {
+    return yield* new RateLimitError({ code: "rate_limited", message: "Tenant rate limit exceeded" });
+  }
+
+  tokens -= cost;
+  yield* db.exec(
+    `INSERT INTO rate_buckets (bucket_key, tokens, updated_at)
+     VALUES (?1, ?2, ?3)
+     ON CONFLICT(bucket_key) DO UPDATE SET tokens = excluded.tokens, updated_at = excluded.updated_at`,
+    bucketKey,
+    tokens,
+    now,
+  );
+});
+
+export async function checkRateLimit(runtime: TenantState, bucketKey = "api", cost = 1): Promise<void> {
+  const profile = readProfileOrNull(runtime);
+  const capacity = Math.max(10, profile?.rateLimitRpm ?? 600);
+  runtime.runSync(checkRateLimitEffect(capacity, bucketKey, cost));
 }

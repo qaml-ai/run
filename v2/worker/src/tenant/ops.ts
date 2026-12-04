@@ -1,13 +1,8 @@
-import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { DoSqlite } from "../effect/do-sqlite.ts";
-import type { TenantState } from "./runtime.ts";
-import { type TenantProfile, type BillingMode, type OpsAuditEntry, type FirstApiRun, requireProfile, readProfileOrNull, readFirstApiRun } from "./profile.ts";
-import { extractAgentFeatureKeys } from "./agents.ts";
-import { isScanLoginTenantId, ensureConsoleAccountTables } from "./console-auth.ts";
-import { readStarterCredit } from "./ledger.ts";
-import { pruneExpiredLeases } from "./slots.ts";
-import { ensureSql, neverInitialized } from "./schema.ts";
+import { type TenantState, ensureSql, neverInitialized } from "./runtime.ts";
+import { type TenantProfile, type BillingMode, type OpsAuditEntry, type FirstApiRun, requireProfile, readProfileOrNull, readFirstApiRun, isScanLoginTenantId, ensureConsoleAccountTables } from "./accounts.ts";
+import { extractAgentFeatureKeys, pruneExpiredLeases, readActiveAgentIds } from "./agents.ts";
+import { readCreditLedger, readDailyUsage, readStarterCredit } from "./ledger.ts";
 import { BadRequestError, ForbiddenError } from "../effect/errors.ts";
 
 export interface OpsRegisteredTenant {
@@ -261,6 +256,27 @@ function pruneUsageLedger(runtime: TenantState, now: number): void {
 
 // ---- 11. Ops Registry & Per-Tenant Ops Snapshot ----
 
+type OpsTenantRow = {
+  tenant_id: string;
+  name: string | null;
+  kind: string;
+  sign_in: string | null;
+  email: string | null;
+  login: string | null;
+  signup_source_json: string | null;
+  created_at: number;
+  updated_at: number;
+};
+
+function parseSignupSource(raw: string | null): OpsRegisteredTenant["signupSource"] {
+  if (!raw) return undefined;
+  try {
+    return JSON.parse(raw) as OpsRegisteredTenant["signupSource"];
+  } catch {
+    return null;
+  }
+}
+
 export async function registerOpsTenant(runtime: TenantState, input: {
   tenantId: string;
   name?: string | null;
@@ -280,18 +296,7 @@ export async function registerOpsTenant(runtime: TenantState, input: {
   if (isScanLoginTenantId(tenantId)) {
     throw new ForbiddenError({ code: "forbidden", message: "Scan accounts cannot be registered in operations" });
   }
-  const existing = runtime.sql
-    .exec<{
-      tenant_id: string;
-      name: string | null;
-      kind: string;
-      sign_in: string | null;
-      email: string | null;
-      login: string | null;
-      signup_source_json: string | null;
-      created_at: number;
-    }>(`SELECT * FROM ops_tenants WHERE tenant_id = ?1 LIMIT 1`, tenantId)
-    .toArray()[0];
+  const existing = runtime.sql.exec<OpsTenantRow>("SELECT * FROM ops_tenants WHERE tenant_id = ?1 LIMIT 1", tenantId).toArray()[0];
 
   const kind: OpsRegisteredTenant["kind"] =
     input.kind ??
@@ -336,14 +341,7 @@ export async function registerOpsTenant(runtime: TenantState, input: {
     now,
   );
 
-  let parsedSource: { ref?: string; referrer?: string } | null = null;
-  if (signupSourceJson) {
-    try {
-      parsedSource = JSON.parse(signupSourceJson) as { ref?: string; referrer?: string };
-    } catch {
-      parsedSource = null;
-    }
-  }
+  const parsedSource = parseSignupSource(signupSourceJson);
 
   return {
     tenantId,
@@ -352,7 +350,7 @@ export async function registerOpsTenant(runtime: TenantState, input: {
     signIn,
     email,
     login,
-    ...(parsedSource !== null ? { signupSource: parsedSource } : {}),
+    ...(parsedSource != null ? { signupSource: parsedSource } : {}),
     createdAt,
     updatedAt: now,
   };
@@ -362,32 +360,13 @@ export async function listOpsTenants(runtime: TenantState): Promise<OpsRegistere
   ensureConsoleAccountTables(runtime);
   const byId = new Map<string, OpsRegisteredTenant>();
 
-  const registered = runtime.sql
-    .exec<{
-      tenant_id: string;
-      name: string | null;
-      kind: string;
-      sign_in: string | null;
-      email: string | null;
-      login: string | null;
-      signup_source_json: string | null;
-      created_at: number;
-      updated_at: number;
-    }>(`SELECT * FROM ops_tenants ORDER BY created_at DESC`)
-    .toArray();
+  const registered = runtime.sql.exec<OpsTenantRow>("SELECT * FROM ops_tenants ORDER BY created_at DESC").toArray();
   for (const row of registered) {
     const kind: OpsRegisteredTenant["kind"] =
       row.kind === "operator" || row.kind === "operator_made" ? row.kind : "self_serve";
     const signIn: OpsRegisteredTenant["signIn"] =
       row.sign_in === "github" || row.sign_in === "google" || row.sign_in === "email" ? row.sign_in : null;
-    let signupSource: { ref?: string; referrer?: string } | null | undefined;
-    if (row.signup_source_json) {
-      try {
-        signupSource = JSON.parse(row.signup_source_json) as { ref?: string; referrer?: string };
-      } catch {
-        signupSource = null;
-      }
-    }
+    const signupSource = parseSignupSource(row.signup_source_json);
     byId.set(row.tenant_id, {
       tenantId: row.tenant_id,
       name: row.name,
@@ -432,28 +411,19 @@ export async function listOpsTenants(runtime: TenantState): Promise<OpsRegistere
     else if (acct.password_hash || keys.some((k) => k.startsWith("email:"))) inferredSignIn = "email";
 
     const prev = byId.get(acct.tenant_id);
-    if (prev) {
-      byId.set(acct.tenant_id, {
-        ...prev,
-        name: prev.name ?? acct.name,
-        signIn: prev.signIn ?? inferredSignIn,
-        email: prev.email ?? acct.email,
-        login: prev.login ?? acct.login,
-        createdAt: Math.min(prev.createdAt, Number(acct.created_at)),
-        updatedAt: Math.max(prev.updatedAt, Number(acct.updated_at)),
-      });
-    } else {
-      byId.set(acct.tenant_id, {
-        tenantId: acct.tenant_id,
-        name: acct.name,
-        kind: "self_serve",
-        signIn: inferredSignIn,
-        email: acct.email,
-        login: acct.login,
-        createdAt: Number(acct.created_at),
-        updatedAt: Number(acct.updated_at),
-      });
-    }
+    const createdAt = Number(acct.created_at);
+    const updatedAt = Number(acct.updated_at);
+    byId.set(acct.tenant_id, {
+      ...prev,
+      tenantId: acct.tenant_id,
+      name: prev?.name ?? acct.name,
+      kind: prev?.kind ?? "self_serve",
+      signIn: prev?.signIn ?? inferredSignIn,
+      email: prev?.email ?? acct.email,
+      login: prev?.login ?? acct.login,
+      createdAt: prev ? Math.min(prev.createdAt, createdAt) : createdAt,
+      updatedAt: prev ? Math.max(prev.updatedAt, updatedAt) : updatedAt,
+    });
   }
 
   return [...byId.values()].sort((a, b) => b.createdAt - a.createdAt);
@@ -487,6 +457,10 @@ export async function getOpsRollup(runtime: TenantState, req: { lookbackDays: nu
   return { snapshot, windows };
 }
 
+function readCount(runtime: TenantState, query: string, ...bindings: SqlStorageValue[]): number {
+  return Number(runtime.sql.exec<{ cnt: number }>(query, ...bindings).one().cnt ?? 0);
+}
+
 export async function getOpsSnapshot(
   runtime: TenantState,
   lookbackDays = 400,
@@ -499,15 +473,10 @@ export async function getOpsSnapshot(
   backfillOpsAggregates(runtime);
   pruneUsageLedger(runtime, now);
 
-  const activeRows = runtime.sql
-    .exec<{ agent_id: string }>(`SELECT DISTINCT agent_id FROM active_leases WHERE expires_at > ?1`, now)
-    .toArray();
-  const activeLeaseAgentIds = activeRows.map((r) => r.agent_id);
+  const activeLeaseAgentIds = readActiveAgentIds(runtime, now);
   const activeSet = new Set(activeLeaseAgentIds);
 
-  const totalAgentsRow = runtime.sql
-    .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM agents_index`)
-    .one();
+  const totalAgents = readCount(runtime, "SELECT COUNT(*) AS cnt FROM agents_index");
   const configuredModelRows = runtime.sql
     .exec<{ model: string; cnt: number }>(
       `SELECT model, COUNT(*) AS cnt FROM agents_index GROUP BY model ORDER BY cnt DESC`,
@@ -585,38 +554,10 @@ export async function getOpsSnapshot(
 
   const clampedDays = Math.min(730, Math.max(1, Math.floor(lookbackDays)));
   const since = new Date(now - clampedDays * 86_400_000).toISOString().slice(0, 10);
-  const usageRows = runtime.sql
-    .exec<{
-      day: string;
-      model: string;
-      runs_count: number;
-      own_key_runs: number;
-      input_tokens: number;
-      output_tokens: number;
-      vm_ms: number;
-      agent_ms: number;
-      cost_usd: number;
-    }>(`SELECT day, model, runs_count, own_key_runs, input_tokens, output_tokens, vm_ms, agent_ms, cost_usd FROM usage_daily WHERE day >= ?1 ORDER BY day DESC, model ASC`, since)
-    .toArray();
+  const usageRows = readDailyUsage(runtime.sql, since, "ownKeyRuns");
 
-  // Filter to funding/refund ledger rows so high-volume `usage` and reserve `grant` rows never crowd out topups/purchases/refunds
-  const ledgerRows = runtime.sql
-    .exec<{
-      id: string;
-      ref_id: string;
-      amount_usd: number;
-      kind: string;
-      note: string | null;
-      created_at: number;
-    }>(
-      `SELECT id, ref_id, amount_usd, kind, note, created_at
-       FROM credit_ledger
-       WHERE kind IN ('topup', 'purchase', 'refund')
-       ORDER BY created_at DESC
-       LIMIT 500`,
-    )
-    .toArray();
-
+  // Keep usage and reserve grants from crowding out funding and refunds in the display.
+  const ledger = readCreditLedger(runtime.sql, 500, true);
   const ledgerAgg = runtime.sql
     .exec<{
       kind: string;
@@ -658,35 +599,30 @@ export async function getOpsSnapshot(
   const currentFromMs = opts?.currentFromMs ?? now - clampedDays * 86_400_000;
   const currentUntilMs = opts?.currentUntilMs ?? now + 86_400_000;
   const previousFromMs = opts?.previousFromMs ?? currentFromMs - (currentUntilMs - currentFromMs);
-  const { agentsRanCurrent, agentsRanPrevious, endUsersCurrent, endUsersPrevious, topAgentUsage } =
-    opsWindowStats(runtime, currentFromMs, currentUntilMs, previousFromMs);
+  const windowStats = opsWindowStats(runtime, currentFromMs, currentUntilMs, previousFromMs);
 
   const providerRows = runtime.sql
     .exec<{ provider: string }>(`SELECT provider FROM provider_keys ORDER BY provider ASC`)
     .toArray();
-  const channelRows = runtime.sql
-    .exec<{ kind: string; name: string }>(`SELECT kind, name FROM channels ORDER BY created_at DESC`)
-    .toArray();
+  const channels = runtime.sql.exec<{ kind: string; name: string }>(
+    "SELECT kind, name FROM channels ORDER BY created_at DESC",
+  ).toArray();
 
-  const apiKeyCount = Number(runtime.sql.exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM api_keys`).one().cnt ?? 0);
-  const defCount = Number(runtime.sql.exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM definitions`).one().cnt ?? 0);
-  const repoCount = Number(runtime.sql.exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM repos`).one().cnt ?? 0);
-  const webhookCount = Number(runtime.sql.exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM webhooks`).one().cnt ?? 0);
+  const apiKeyCount = readCount(runtime, `SELECT COUNT(*) AS cnt FROM api_keys`);
+  const defCount = readCount(runtime, `SELECT COUNT(*) AS cnt FROM definitions`);
+  const repoCount = readCount(runtime, `SELECT COUNT(*) AS cnt FROM repos`);
+  const webhookCount = readCount(runtime, `SELECT COUNT(*) AS cnt FROM webhooks`);
 
   return {
     profile,
     starterCredit: readStarterCredit(runtime),
     busyAgents: activeLeaseAgentIds.length,
     activeLeaseAgentIds,
-    totalAgents: Number(totalAgentsRow.cnt ?? 0),
+    totalAgents,
     configuredModels: configuredModelRows.map((r) => ({ model: r.model, count: Number(r.cnt) })),
     featureCounts,
     earliestUsageAt,
-    agentsRanCurrent,
-    agentsRanPrevious,
-    endUsersCurrent,
-    endUsersPrevious,
-    topAgentUsage,
+    ...windowStats,
     agents: agentRows.map((r) => ({
       id: r.id,
       key: r.agent_key,
@@ -701,22 +637,15 @@ export async function getOpsSnapshot(
     usageDaily: usageRows.map((u) => ({
       day: u.day,
       model: u.model,
-      runsCount: Number(u.runs_count),
-      ownKeyRuns: Number(u.own_key_runs ?? 0),
-      inputTokens: Number(u.input_tokens),
-      outputTokens: Number(u.output_tokens),
-      vmMs: Number(u.vm_ms),
-      agentMs: Number(u.agent_ms ?? 0),
-      costUsd: Number(u.cost_usd),
+      runsCount: Number(u.runsCount),
+      ownKeyRuns: Number(u.ownKeyRuns ?? 0),
+      inputTokens: Number(u.inputTokens),
+      outputTokens: Number(u.outputTokens),
+      vmMs: Number(u.vmMs),
+      agentMs: Number(u.agentMs ?? 0),
+      costUsd: Number(u.costUsd),
     })),
-    ledger: ledgerRows.map((l) => ({
-      id: l.id,
-      refId: l.ref_id,
-      amountUsd: Number(l.amount_usd),
-      kind: l.kind,
-      note: l.note,
-      createdAt: Number(l.created_at),
-    })),
+    ledger,
     ledgerSummary: {
       purchasedUsd,
       grantedUsd,
@@ -726,13 +655,13 @@ export async function getOpsSnapshot(
       stripePurchasesOnly: true,
     },
     providers: providerRows.map((p) => p.provider),
-    channels: channelRows.map((c) => ({ kind: c.kind, name: c.name })),
+    channels,
     counts: {
       apiKeys: apiKeyCount,
       definitions: defCount,
       repos: repoCount,
       webhooks: webhookCount,
-      channels: channelRows.length,
+      channels: channels.length,
     },
   };
 }
@@ -746,41 +675,17 @@ function opsWindowStats(runtime: TenantState, currentFromMs: number, currentUnti
   const curUntilDay = new Date(Math.max(currentFromMs, currentUntilMs - 1)).toISOString().slice(0, 10);
   const prevFromDay = new Date(previousFromMs).toISOString().slice(0, 10);
 
-  const agentsRanCurrent = Number(
-    runtime.sql
-      .exec<{ cnt: number }>(
-        `SELECT COUNT(DISTINCT note) AS cnt FROM agent_usage_daily WHERE day >= ?1 AND day <= ?2`,
-        curFromDay,
-        curUntilDay,
-      )
-      .one().cnt ?? 0,
+  const agentsRanCurrent = readCount(runtime,
+    `SELECT COUNT(DISTINCT note) AS cnt FROM agent_usage_daily WHERE day >= ?1 AND day <= ?2`, curFromDay, curUntilDay,
   );
-  const agentsRanPrevious = Number(
-    runtime.sql
-      .exec<{ cnt: number }>(
-        `SELECT COUNT(DISTINCT note) AS cnt FROM agent_usage_daily WHERE day >= ?1 AND day < ?2`,
-        prevFromDay,
-        curFromDay,
-      )
-      .one().cnt ?? 0,
+  const agentsRanPrevious = readCount(runtime,
+    `SELECT COUNT(DISTINCT note) AS cnt FROM agent_usage_daily WHERE day >= ?1 AND day < ?2`, prevFromDay, curFromDay,
   );
-  const endUsersCurrent = Number(
-    runtime.sql
-      .exec<{ cnt: number }>(
-        `SELECT COUNT(DISTINCT actor) AS cnt FROM agent_actors_daily WHERE day >= ?1 AND day <= ?2`,
-        curFromDay,
-        curUntilDay,
-      )
-      .one().cnt ?? 0,
+  const endUsersCurrent = readCount(runtime,
+    `SELECT COUNT(DISTINCT actor) AS cnt FROM agent_actors_daily WHERE day >= ?1 AND day <= ?2`, curFromDay, curUntilDay,
   );
-  const endUsersPrevious = Number(
-    runtime.sql
-      .exec<{ cnt: number }>(
-        `SELECT COUNT(DISTINCT actor) AS cnt FROM agent_actors_daily WHERE day >= ?1 AND day < ?2`,
-        prevFromDay,
-        curFromDay,
-      )
-      .one().cnt ?? 0,
+  const endUsersPrevious = readCount(runtime,
+    `SELECT COUNT(DISTINCT actor) AS cnt FROM agent_actors_daily WHERE day >= ?1 AND day < ?2`, prevFromDay, curFromDay,
   );
 
   const rawTopAgentUsage = runtime.sql
@@ -809,8 +714,7 @@ function opsWindowStats(runtime: TenantState, currentFromMs: number, currentUnti
       const parsed = parseAgentUsageNote(row.note);
       if (!parsed) return null;
       return {
-        agentId: parsed.agentId,
-        agentKey: parsed.agentKey,
+        ...parsed,
         responses: Number(row.responses),
         activeDays: Number(row.active_days),
         lastAt: Number(row.last_at),
@@ -903,7 +807,7 @@ export async function updateTenantLimits(runtime: TenantState, input: {
       ? input.browserSessionLimit
       : storedBrowserLimit;
 
-  const changes: Array<[field: string, oldValue: unknown, newValue: unknown]> = (
+  const auditRows = (
     [
       ["name", profile.name, nextName],
       ["tier", profile.tier, nextTier],
@@ -914,8 +818,9 @@ export async function updateTenantLimits(runtime: TenantState, input: {
       ["hard_monthly_cap", profile.hardMonthlyCap, nextHard],
       ["browser_session_limit", storedBrowserLimit, nextBrowserLimit],
     ] as Array<[string, unknown, unknown]>
-  ).filter(([, before, after]) => before !== after);
-  if (!changes.length) return profile;
+  ).filter(([, before, after]) => before !== after)
+    .map(([field, oldValue, newValue]) => ({ field, oldValue, newValue }));
+  if (!auditRows.length) return profile;
   const now = runtime.now();
   runtime.transactionSync(() => {
     runtime.sql.exec(
@@ -934,13 +839,11 @@ export async function updateTenantLimits(runtime: TenantState, input: {
       nextBrowserLimit,
     );
     if (nextCap === 0 && profile.monthlyCapUsd !== 0) runtime.autoTopUp.turnOff("cap_removed");
-    recordOpsAuditSync(runtime, changes.map(([field, oldValue, newValue]) => ({
-      action: "update_limits", field, oldValue, newValue,
-    })), input.audit?.actor ?? "system", input.audit?.reason ?? null, now);
+    recordOpsAuditSync(runtime, auditRows.map(change => ({ action: "update_limits", ...change })), input.audit?.actor ?? "system", input.audit?.reason ?? null, now);
   });
   console.info(JSON.stringify({
     event: "tenant_limits_updated", tenantId: profile.id, operator: input.audit?.actor ?? "system",
-    changes: changes.map(([field, oldValue, newValue]) => ({ field, oldValue, newValue })),
+    changes: auditRows,
   }));
   return requireProfile(runtime);
 }
@@ -1007,19 +910,16 @@ const OpsAuditRow = Schema.Struct({
   actor: Schema.String,
   action: Schema.String,
   field: Schema.String,
-  old_value: Schema.NullOr(Schema.String),
-  new_value: Schema.NullOr(Schema.String),
+  oldValue: Schema.NullOr(Schema.String),
+  newValue: Schema.NullOr(Schema.String),
   reason: Schema.NullOr(Schema.String),
-});
-
-const readOpsAudit = Effect.fn("TenantOps.readAudit")(function*(limit: number) {
-  const db = yield* DoSqlite;
-  return yield* db.queryDecoded(OpsAuditRow, `SELECT * FROM ops_audit ORDER BY id DESC LIMIT ?1`, limit);
 });
 
 /** The newest operator changes to (and reads of) this tenant's billing, cap, limits, credit and transcripts. */
 export async function listOpsAudit(runtime: TenantState, limit = 50): Promise<OpsAuditEntry[]> {
   ensureSql(runtime);
-  return runtime.runSync(readOpsAudit(Math.max(1, Math.min(500, Math.floor(limit)))))
-    .map((r) => ({ id: Number(r.id), at: Number(r.at), actor: r.actor, action: r.action, field: r.field, oldValue: r.old_value, newValue: r.new_value, reason: r.reason }));
+  return [...runtime.queryDecoded(OpsAuditRow,
+    "SELECT id, at, actor, action, field, old_value AS oldValue, new_value AS newValue, reason FROM ops_audit ORDER BY id DESC LIMIT ?1",
+    Math.max(1, Math.min(500, Math.floor(limit))),
+  )];
 }
