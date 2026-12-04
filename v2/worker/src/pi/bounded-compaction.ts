@@ -18,11 +18,7 @@ import type { Api, AssistantMessage, Message, Model, Models, TextContent } from 
 import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { isContextOverflow } from "@earendil-works/pi-ai/utils/overflow";
 import { isRetryableAssistantError } from "@earendil-works/pi-ai/utils/retry";
-import * as Clock from "effect/Clock";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Schedule from "effect/Schedule";
-import * as Schema from "effect/Schema";
 
 /** Output budget of a summary request: pi's own default (0.8 x its 16,384 reserve). */
 export const SUMMARY_MAX_OUTPUT_TOKENS = 13_107;
@@ -251,42 +247,29 @@ export interface BoundedSummaryOptions {
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
-class CompactionFailure extends Schema.TaggedError<CompactionFailure>()("CompactionFailure", {
-  message: Schema.String,
-}) {}
-
-class CompactionRequestFailure extends Schema.TaggedError<CompactionRequestFailure>()("CompactionRequestFailure", {
-  cause: Schema.Defect(),
-}) {}
-
-const request = <A>(run: () => A | PromiseLike<A>) =>
-  Effect.tryPromise({ try: async () => run(), catch: (cause) => new CompactionRequestFailure({ cause }) });
-
-const retryAfter = Schedule.exponential("1 second");
-
-function sleepBeforeRetry(ms: number, options: BoundedSummaryOptions) {
-  const { sleep, signal } = options;
-  if (sleep) return request(() => sleep(ms, signal));
-  if (!signal) return Effect.sleep(ms);
-  const aborted = Effect.callback<never, CompactionRequestFailure>(resume => {
-    const fail = () => resume(Effect.fail(new CompactionRequestFailure({ cause: signal.reason })));
-    if (signal.aborted) {
-      fail();
-      return;
-    }
-    signal.addEventListener("abort", fail, { once: true });
-    return Effect.sync(() => signal.removeEventListener("abort", fail));
-  });
-  return Effect.raceFirst(Effect.sleep(ms), aborted);
+async function sleepBeforeRetry(ms: number, signal?: AbortSignal): Promise<void> {
+  try {
+    signal?.throwIfAborted();
+    await Effect.runPromise(Effect.sleep(ms), { signal });
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw error;
+  }
 }
 
-const summarize = Effect.fn("BoundedCompaction.summarize")(function*(options: BoundedSummaryOptions) {
-  const { models, model, signal, beforeRequest, onResponse } = options;
-  const now = options.now ? Effect.sync(options.now) : Clock.currentTimeMillis;
-  const fail = (message: string) => Effect.fail(new CompactionFailure({ message }));
+/**
+ * A summary of `messages` that never sends a request larger than `model`'s window: items cut to size, then summarized
+ * chunk by chunk, each chunk folded into the summary so far. A chunk the provider rejects as too large is retried at
+ * half the size; transient errors are retried up to three times. Same model throughout. Throws
+ * `BoundedCompactionError` when no summary can be made.
+ */
+export async function summarizeBounded(options: BoundedSummaryOptions): Promise<{ summary: string; requests: number; chunks: number }> {
+  const { models, model, signal } = options;
+  const now = options.now ?? Date.now;
+  const sleep = options.sleep ?? sleepBeforeRetry;
   const maxTokens = summaryMaxOutputTokens(model);
   const items = summaryItems(options.messages);
-  if (items.length === 0) return yield* fail("Nothing to summarize");
+  if (items.length === 0) throw new BoundedCompactionError("Nothing to summarize");
 
   let charBudget = Math.max(MIN_CHUNK_CHARS, Math.floor(summaryInputBudgetTokens(model) * FIRST_CHUNK_CHARS_PER_TOKEN));
   let summary: string | undefined;
@@ -294,7 +277,6 @@ const summarize = Effect.fn("BoundedCompaction.summarize")(function*(options: Bo
   let requests = 0;
   let chunks = 0;
   let transient = 0;
-  let nextRetry = yield* Schedule.toStep(retryAfter);
 
   while (position < items.length) {
     signal?.throwIfAborted();
@@ -310,15 +292,13 @@ const summarize = Effect.fn("BoundedCompaction.summarize")(function*(options: Bo
       chunk.push(item);
       used += item.length + 2;
     }
-    if (beforeRequest) yield* request(() => beforeRequest.call(options));
-    const systemTime = yield* now;
-    const userTime = yield* now;
-    const message = yield* request(() => models.completeSimple(
+    await options.beforeRequest?.();
+    const message = await models.completeSimple(
       model,
       {
         messages: [
-          { role: "system", content: SUMMARIZATION_SYSTEM_PROMPT, timestamp: systemTime },
-          { role: "user", content: [{ type: "text", text: chunkPrompt(chunk, summary, chunks + 1, options.instructions) }], timestamp: userTime },
+          { role: "system", content: SUMMARIZATION_SYSTEM_PROMPT, timestamp: now() },
+          { role: "user", content: [{ type: "text", text: chunkPrompt(chunk, summary, chunks + 1, options.instructions) }], timestamp: now() },
         ],
       },
       {
@@ -328,26 +308,25 @@ const summarize = Effect.fn("BoundedCompaction.summarize")(function*(options: Bo
         ...(options.sessionId !== undefined ? { sessionId: options.sessionId } : {}),
         ...(options.reasoning && options.reasoning !== "off" ? { reasoning: options.reasoning as "low" } : {}),
       },
-    ));
+    );
     requests++;
     signal?.throwIfAborted();
-    if (onResponse) yield* request(() => onResponse.call(options, message));
+    await options.onResponse?.(message);
 
     if (message.stopReason === "error" && isContextOverflow(message, model.contextWindow)) {
       if (charBudget <= MIN_CHUNK_CHARS) {
-        return yield* fail(`Summarization failed: a ${used}-character part is still too large for ${model.provider}/${model.id}`);
+        throw new BoundedCompactionError(`Summarization failed: a ${used}-character part is still too large for ${model.provider}/${model.id}`);
       }
       charBudget = Math.max(MIN_CHUNK_CHARS, Math.floor(charBudget / 2));
       continue;
     }
     if (message.stopReason === "error" && isRetryableAssistantError(message) && transient < MAX_TRANSIENT_RETRIES) {
       transient++;
-      const [, delay] = yield* nextRetry(yield* Clock.currentTimeMillis, undefined).pipe(Effect.orDie);
-      yield* sleepBeforeRetry(Duration.toMillis(delay), options);
+      await sleep(1_000 * 2 ** (transient - 1), signal);
       continue;
     }
     if (message.stopReason !== "stop" || message.content.some((c) => c.type === "toolCall")) {
-      return yield* fail(
+      throw new BoundedCompactionError(
         message.stopReason === "error" || message.stopReason === "aborted"
           ? `Summarization failed: ${message.errorMessage ?? message.stopReason}`
           : message.stopReason === "length"
@@ -356,26 +335,11 @@ const summarize = Effect.fn("BoundedCompaction.summarize")(function*(options: Bo
       );
     }
     const text = message.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n").trim();
-    if (!text) return yield* fail("Summarization produced no text");
+    if (!text) throw new BoundedCompactionError("Summarization produced no text");
     summary = text;
-    if (transient > 0) {
-      transient = 0;
-      nextRetry = yield* Schedule.toStep(retryAfter);
-    }
+    transient = 0;
     chunks++;
     position += chunk.length;
   }
   return { summary: summary!, requests, chunks };
-});
-
-/**
- * A summary of `messages` that never sends a request larger than `model`'s window: items cut to size, then summarized
- * chunk by chunk, each chunk folded into the summary so far. A chunk the provider rejects as too large is retried at
- * half the size; transient errors are retried up to three times. Same model throughout. Throws
- * `BoundedCompactionError` when no summary can be made.
- */
-export function summarizeBounded(options: BoundedSummaryOptions): Promise<{ summary: string; requests: number; chunks: number }> {
-  return Effect.runPromise(summarize(options).pipe(
-    Effect.mapError(error => error._tag === "CompactionFailure" ? new BoundedCompactionError(error.message) : error.cause),
-  ));
 }

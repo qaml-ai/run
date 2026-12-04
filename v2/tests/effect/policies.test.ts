@@ -2,10 +2,10 @@ import { describe, expect, it } from "@effect/vitest";
 import { Effect, Redacted, Schema } from "effect";
 import { toApiError } from "../../worker/src/effect/errors.ts";
 import {
-  normalizeApprovalRequiredEffect, normalizeBuiltinToolsEffect, resolveAgentPolicyEffect,
+  normalizeApprovalRequired as normalizeApprovalRequiredEffect, normalizeBuiltinTools as normalizeBuiltinToolsEffect, resolveAgentPolicyEffect,
 } from "../../worker/src/lib/agent-policy.ts";
 import { approvalListMatchesEffect } from "../../worker/src/lib/approval.ts";
-import { normalizeDelegateRosterEffect } from "../../worker/src/lib/delegate-roster.ts";
+import { normalizeDelegateRoster as normalizeDelegateRosterEffect } from "../../worker/src/lib/delegate-roster.ts";
 import { readResponseBytesBounded, readResponseBytesBoundedEffect, ResponseTooLargeError } from "../../worker/src/lib/egress.ts";
 import { languageInputEffect } from "../../worker/src/lib/language.ts";
 import { HostPatternSchema, normalizeNetworkPolicyEffect, sandboxNetworkKey } from "../../worker/src/lib/network-policy.ts";
@@ -13,7 +13,7 @@ import { redactDefinition, restoreRedactedSecretsEffect } from "../../worker/src
 import { assertMockModelAllowedEffect, requireProductionBindingEffect, testOverrideUrl } from "../../worker/src/lib/runtime-env.ts";
 import { normalizeSandboxEnvironmentEffect } from "../../worker/src/lib/sandbox-env.ts";
 import { assertSandboxPolicyConfirmedEffect, sandboxPolicyKeys } from "../../worker/src/lib/sandbox-policy.ts";
-import { assertCanMintScopesEffect, assertScopeEffect } from "../../worker/src/lib/scopes.ts";
+import { assertCanMintScopes as assertCanMintScopesEffect, assertScopeEffect } from "../../worker/src/lib/scopes.ts";
 import { normalizeInstanceTypeEffect, VmSizeSchema } from "../../worker/src/lib/vm-size.ts";
 import { assertSafeWebhookUrl, assertSafeWebhookUrlEffect, isValidSlackResponseUrl } from "../../worker/src/lib/webhook-url.ts";
 import { normalizeWebToolsEffect } from "../../worker/src/lib/web-tool-policy.ts";

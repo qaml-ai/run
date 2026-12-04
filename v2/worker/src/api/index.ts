@@ -9,7 +9,7 @@ import { AccountSettings } from "../account-settings.ts";
 import { Auth } from "../auth.ts";
 import { handleAgentCore, isAgentCorePath } from "../compat/agentcore/routes.ts";
 import { WorkerEnv, workerConfigProvider } from "../effect/config.ts";
-import { domainErrorResponse } from "../effect/errors.ts";
+import { domainErrorResponse, domainFailure } from "../effect/errors.ts";
 import { ApiErrorEnvelope } from "../effect/http-api.ts";
 import { withTelemetry } from "../effect/telemetry.ts";
 import { DeepHealth } from "../health-deep.ts";
@@ -43,7 +43,7 @@ import { voiceHandlers } from "./groups/voice.ts";
 import { webhooksRoutes } from "./groups/webhooks.ts";
 import { AdminAuthMiddleware, CamelRunAuthMiddleware } from "./middleware.ts";
 import { nativeResponse, WorkerExecutionContext, WorkerRequestState } from "./routes.ts";
-import { domainFailure, webRequest } from "./support.ts";
+import { webRequest } from "./support.ts";
 
 export { CamelRunApi };
 

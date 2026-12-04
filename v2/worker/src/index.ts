@@ -1,4 +1,3 @@
-import * as Effect from "effect/Effect";
 import { AbuseStopWorkflow, AbuseUnsuspendWorkflow } from "./abuse-workflows.ts";
 import { AgentDeletionWorkflow } from "./agent-deletion-workflow.ts";
 import { tryCamelRunApi } from "./api/index.ts";
@@ -7,8 +6,8 @@ import { receiveChannelEmail } from "./channels/email-inbound.ts";
 import { OpenAIAutomationWorkflow, registerAutomationInternalFetch } from "./compat/openai/automation-workflow.ts";
 import { fireOpenAIAutomation } from "./compat/openai/routes.ts";
 import { runCustomerAttentionMonitor } from "./customer-health.ts";
-import { runTaskWithTelemetry, withTelemetry } from "./effect/telemetry.ts";
-import { isDeadLetterQueue, processDeadLetterBatchEffect } from "./events-dlq.ts";
+import { runTaskWithTelemetry } from "./effect/telemetry.ts";
+import { isDeadLetterQueue, processDeadLetterBatch } from "./events-dlq.ts";
 import { registerCompatTimer } from "./lib/compat-timers.ts";
 import { registerDurableWorkflows } from "./lib/durable-task.ts";
 import { runNewCustomerAlerts } from "./new-customer-alerts.ts";
@@ -16,7 +15,7 @@ import { OpsRollupWorkflow } from "./ops-rollup-workflow.ts";
 import { scheduleOpsRollup } from "./ops-rollup.ts";
 import { warnAbuseConfiguration } from "./signup-guard.ts";
 import type { Env, QueueMessagePayload } from "./types.ts";
-import { processEventsQueueBatchEffect } from "./webhooks.ts";
+import { processEventsQueueBatch } from "./webhooks.ts";
 
 export { AgentDO } from "./agent-do.ts";
 export { upsertKeyedAgent, type UpsertKeyedAgentOptions } from "./api/agent-upsert.ts";
@@ -57,10 +56,8 @@ export default {
     env: Env,
     _ctx: ExecutionContext,
   ): Promise<void> {
-    const process = isDeadLetterQueue(batch.queue)
-      ? processDeadLetterBatchEffect(batch, env)
-      : processEventsQueueBatchEffect(batch, env);
-    await Effect.runPromise(withTelemetry(env, process.pipe(Effect.withSpan("Worker.queue"))));
+    const process = isDeadLetterQueue(batch.queue) ? processDeadLetterBatch : processEventsQueueBatch;
+    await runTaskWithTelemetry(env, "Worker.queue", () => process(batch, env));
   },
   // The canary and analytics alerts (`canary.ts`), the new-customer signup and first-API-run alerts
   // (`new-customer-alerts.ts`) and the ops rollup (`ops-rollup.ts`) every tick, and once an hour (the tick in the first

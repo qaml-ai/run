@@ -15,7 +15,7 @@ import * as Schema from "effect/Schema";
 import { MAX_OUTCOME_DESCRIPTION_CHARS, MAX_OUTCOME_ITERATIONS, MAX_OUTCOME_RUBRIC_CHARS, OUTCOME_MARKER, type OutcomeEvaluation } from "../../pi/outcome-grader.ts";
 import type { Env, RunRecord } from "../../types.ts";
 import { compatIO, invalid, notSupported } from "./errors.ts";
-import { readFileBytesEffect } from "./files.ts";
+import { readFileBytes } from "./files.ts";
 import { iso, isObj, type Json } from "./mapping.ts";
 
 export const NS_OUTCOME = "cma.outcome";
@@ -92,9 +92,9 @@ export function checkInitialOutcomes(events: unknown): void {
 }
 
 /** The rubric's text: inline, or a Files API file that must be UTF-8 text. */
-export const rubricTextEffect = Effect.fn("AnthropicOutcomes.rubricText")(function*(env: Env, tenant: Pick<Tenant, "compatGet">, tenantId: string, rubric: RubricParam) {
+export const rubricText = Effect.fn("AnthropicOutcomes.rubricText")(function*(env: Env, tenant: Pick<Tenant, "compatGet">, tenantId: string, rubric: RubricParam) {
   if (rubric.type === "text") return rubric.content;
-  const { bytes } = yield* readFileBytesEffect(env, tenant, tenantId, rubric.file_id);
+  const { bytes } = yield* readFileBytes(env, tenant, tenantId, rubric.file_id);
   const text = yield* Effect.try({
     try: () => new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes),
     catch: () => notSupported(`rubric file '${rubric.file_id}' is not UTF-8 text (send a Markdown or plain-text rubric)`),
@@ -141,12 +141,12 @@ export function outcomeInputIteration(text: string): number | null {
   return m ? Number(m[1]) - 1 : null;
 }
 
-export const saveOutcomeEffect = Effect.fn("AnthropicOutcomes.saveOutcome")(function*(tenant: Tenant, doc: OutcomeDoc) {
+export const saveOutcome = Effect.fn("AnthropicOutcomes.saveOutcome")(function*(tenant: Tenant, doc: OutcomeDoc) {
   yield* compatIO(() => tenant.compatPut(NS_OUTCOME, doc.outcome_id, doc, doc.session_id));
 });
 
 /** The session's outcome documents by outcome id (only read when its runs have outcomes). */
-export const loadOutcomesEffect = Effect.fn("AnthropicOutcomes.loadOutcomes")(function*(tenant: Tenant, sessionId: string) {
+export const loadOutcomes = Effect.fn("AnthropicOutcomes.loadOutcomes")(function*(tenant: Tenant, sessionId: string) {
   const out = new Map<string, OutcomeDoc>();
   let after: string | undefined;
   for (let page = 0; page < 50; page++) {
@@ -158,8 +158,8 @@ export const loadOutcomesEffect = Effect.fn("AnthropicOutcomes.loadOutcomes")(fu
   return out;
 });
 
-export const deleteOutcomesEffect = Effect.fn("AnthropicOutcomes.deleteOutcomes")(function*(tenant: Tenant, sessionId: string) {
-  const outcomes = yield* loadOutcomesEffect(tenant, sessionId);
+export const deleteOutcomes = Effect.fn("AnthropicOutcomes.deleteOutcomes")(function*(tenant: Tenant, sessionId: string) {
+  const outcomes = yield* loadOutcomes(tenant, sessionId);
   for (const id of outcomes.keys()) yield* compatIO(() => tenant.compatDelete(NS_OUTCOME, id));
 });
 

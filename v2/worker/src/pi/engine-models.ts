@@ -3,7 +3,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
-import { ConflictError, InsufficientCreditsError, isDomainError, toApiError } from "../effect/errors.ts";
+import { ConflictError, InsufficientCreditsError, fromPromise, isDomainError, toApiError } from "../effect/errors.ts";
 import { reportFundingBlocked, withFundingReport } from "../funding-guard.ts";
 import { isMockModel } from "../lib/runtime-env.ts";
 import { assertPlatformFunds, isInternalBilling, requestsDefaultModel, StarterCreditService } from "../starter-credit.ts";
@@ -12,17 +12,18 @@ import { ApiError, type AgentConfig, type StartRunHints } from "../types.ts";
 import type { PiAgentHost } from "./agent-engine.ts";
 import type { ActiveRunTracker } from "./engine-run-tracker.ts";
 import {
-  assertModelCostResolvedEffect,
+  assertModelCostResolved,
   assertPlatformModelPriced,
-  buildPiModelsEffect,
+  buildPiModels,
   compactReserveTokens,
   concreteModelId,
   getModelContextWindow,
   parsePiModelRef,
   PI_COMPACT_RESERVE_TOKENS,
   prefetchedCredentialsFor,
-  resolveTenantByokProviderEffect,
+  resolveTenantByokProvider,
   type BlockedImagesStore,
+  type PiModelsRegistry,
 } from "./models.ts";
 
 interface PiModelDependencies {
@@ -38,7 +39,7 @@ function modelService(deps: PiModelDependencies, starterCredit: typeof StarterCr
   const { host } = deps;
   let modelsNeedRefresh = false;
   let currentModelId: string; // Installed together with currentModels, before the harness opens.
-  let currentModels: Effect.Success<ReturnType<typeof buildPiModelsEffect>> | null = null;
+  let currentModels: PiModelsRegistry | null = null;
   let blockedImagesCache: Set<string> | null = null;
 
   function getBlockedImagesStore(): BlockedImagesStore {
@@ -89,6 +90,9 @@ function modelService(deps: PiModelDependencies, starterCredit: typeof StarterCr
     };
   }
 
+  const resolveProvider = (cfg: AgentConfig, keyScope: string | null, prefetched?: StartRunHints["prefetchedProvider"]) =>
+    fromPromise(() => resolveTenantByokProvider(host.env, cfg.tenantId, cfg.model, prefetched, keyScope));
+
   const resolveDefaultConfig = Effect.fn("PiModels.resolveDefaultConfig")(function*(cfg: AgentConfig, defaultModel?: string) {
     let requested = cfg.model;
     if (requestsDefaultModel(requested)) {
@@ -111,7 +115,7 @@ function modelService(deps: PiModelDependencies, starterCredit: typeof StarterCr
     );
     if (funds._tag === "Success") return;
     // A scoped or tenant key moves this run onto BYOK billing.
-    const provider = yield* resolveTenantByokProviderEffect(host.env, cfg.tenantId, cfg.model, hints?.prefetchedProvider, keyScope);
+    const provider = yield* resolveProvider(cfg, keyScope, hints?.prefetchedProvider);
     if (!provider.isByok) {
       // Refused before any run row exists: this point is the only record of it.
       const error = Cause.squash(funds.cause);
@@ -123,15 +127,9 @@ function modelService(deps: PiModelDependencies, starterCredit: typeof StarterCr
   });
 
   const assertPlatformLlmCredits = Effect.fn("PiModels.assertPlatformLlmCredits")(function*(cfg: AgentConfig) {
-    const resolved = yield* resolveTenantByokProviderEffect(
-      host.env,
-      cfg.tenantId,
-      cfg.model,
-      undefined,
-      cfg.keyScope ?? null,
-    );
+    const resolved = yield* resolveProvider(cfg, cfg.keyScope ?? null);
     assertPlatformModelPriced(cfg.model, resolved.isByok, host.env);
-    yield* assertModelCostResolvedEffect(host.env, cfg.tenantId, cfg.model, resolved.isByok);
+    yield* assertModelCostResolved(host.env, cfg.tenantId, cfg.model, resolved.isByok);
     if (!isMockModel(cfg.model) && resolved.isByok && !platformCreditReserve(host.env, cfg.tenantId)) {
       yield* Effect.promise(() => assertByokInfraFunds(host.env, cfg.tenantId));
     }
@@ -145,13 +143,7 @@ function modelService(deps: PiModelDependencies, starterCredit: typeof StarterCr
 
   const assertVmComputeCredits = Effect.fn("PiModels.assertVmComputeCredits")(function*(cfg: AgentConfig) {
     cfg = yield* resolveDefaultConfig(cfg);
-    const { isByok } = yield* resolveTenantByokProviderEffect(
-      host.env,
-      cfg.tenantId,
-      cfg.model,
-      undefined,
-      cfg.keyScope ?? null,
-    );
+    const { isByok } = yield* resolveProvider(cfg, cfg.keyScope ?? null);
     if (platformCreditReserve(host.env, cfg.tenantId)) {
       return { isByok, model: cfg.model };
     }
@@ -211,7 +203,7 @@ function modelService(deps: PiModelDependencies, starterCredit: typeof StarterCr
     // included. The next run reads the tenant's keys again.
     const platformPinned = Boolean(tracker && !opts && !tracker.usage.byok);
     if (tracker?.usage.byok && !opts) {
-      const resolved = yield* resolveTenantByokProviderEffect(host.env, cfg.tenantId, cfg.model, undefined, keyScope);
+      const resolved = yield* resolveProvider(cfg, keyScope);
       if (!resolved.isByok) {
         return yield* new ConflictError({ code: "missing_provider_key", message: "The original run's BYOK credentials are unavailable" });
       }
@@ -220,7 +212,7 @@ function modelService(deps: PiModelDependencies, starterCredit: typeof StarterCr
     const prefetchedCredentials = platformPinned
       ? undefined
       : prefetchedCredentialsFor(host.env, cfg.model, keyScope, opts?.hints?.prefetchedProvider);
-    currentModels = yield* buildPiModelsEffect({
+    currentModels = yield* fromPromise(() => buildPiModels({
       env: host.env,
       tenantId: cfg.tenantId,
       analytics: host.env,
@@ -238,7 +230,7 @@ function modelService(deps: PiModelDependencies, starterCredit: typeof StarterCr
       getOutputSchema: () => deps.getOrRehydrateActiveTracker()?.outputSchema ?? null,
       blockedImages: getBlockedImagesStore(),
       onImagesOmitted: deps.warnImagesOmitted,
-    });
+    }));
     currentModelId = cfg.model;
     modelsNeedRefresh = false;
   });

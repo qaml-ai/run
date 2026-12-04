@@ -78,22 +78,18 @@ const listError = (raw: unknown, field: string, entry: string, nullable = false)
  */
 export const ApprovalRequiredSchema = toolList(/^[A-Za-z0-9_.:-]{1,127}\*?$|^\*$|^![A-Za-z0-9_.:-]{1,127}$/);
 const decodeApprovals = Schema.decodeUnknownEffect(ApprovalRequiredSchema);
-export const normalizeApprovalRequiredEffect = Effect.fn("AgentPolicy.normalizeApprovalRequired")((raw: unknown) =>
+export const normalizeApprovalRequired = Effect.fn("AgentPolicy.normalizeApprovalRequired")((raw: unknown) =>
   decodeApprovals(raw).pipe(Effect.mapError(() => listError(raw, "approvalRequired",
     "`approvalRequired` entries are tool names, optionally ending in `*`, or `!name` to exempt one tool from a `*` entry",
   ))),
 );
-export const normalizeApprovalRequired = (raw: unknown): string[] =>
-  Effect.runSync(normalizeApprovalRequiredEffect(raw).pipe(Effect.mapError(toApiError)));
 
 /** `builtinTools`: up to 256 builtin tool names; `null` clears the list. */
 export const BuiltinToolsSchema = Schema.NullOr(toolList(/^[A-Za-z0-9_.:-]{1,128}$/));
 const decodeBuiltins = Schema.decodeUnknownEffect(BuiltinToolsSchema);
-export const normalizeBuiltinToolsEffect = Effect.fn("AgentPolicy.normalizeBuiltinTools")((raw: unknown) =>
+export const normalizeBuiltinTools = Effect.fn("AgentPolicy.normalizeBuiltinTools")((raw: unknown) =>
   decodeBuiltins(raw).pipe(Effect.mapError(() => listError(raw, "builtinTools", "`builtinTools` entries are builtin tool names", true))),
 );
-export const normalizeBuiltinTools = (raw: unknown): string[] | null =>
-  Effect.runSync(normalizeBuiltinToolsEffect(raw).pipe(Effect.mapError(toApiError)));
 
 type InstanceTypeEnv = Pick<Env, "CAMELFS_CONTAINER_INSTANCE" | "CAMELFS_VM_SIZES" | "CAMELFS_CONTAINER_URL" | "CAMELFS_CONTAINER_DO" | "CAMELFS_TEST_HOOKS">;
 
@@ -111,8 +107,8 @@ export const resolveAgentPolicyEffect = Effect.fn("AgentPolicy.resolve")(functio
   const out: AgentPolicy = {};
   for (const layer of layers) {
     if (!layer) continue;
-    if (layer.builtinTools !== undefined) out.builtinTools = yield* normalizeBuiltinToolsEffect(layer.builtinTools);
-    if (layer.approvalRequired !== undefined) out.approvalRequired = yield* normalizeApprovalRequiredEffect(layer.approvalRequired);
+    if (layer.builtinTools !== undefined) out.builtinTools = yield* normalizeBuiltinTools(layer.builtinTools);
+    if (layer.approvalRequired !== undefined) out.approvalRequired = yield* normalizeApprovalRequired(layer.approvalRequired);
     if (layer.network !== undefined) out.network = yield* normalizeNetworkPolicyEffect(layer.network);
     if (layer.webTools !== undefined) out.webTools = yield* normalizeWebToolsEffect(layer.webTools);
     if (layer.workspace !== undefined) out.workspace = layer.workspace === null ? null : yield* normalizeWorkspaceAccessEffect(layer.workspace);

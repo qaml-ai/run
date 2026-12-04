@@ -71,6 +71,10 @@ export function randomId(prefix: string, byteLength = 12): string {
   return `${prefix}_${bytesToHex(buf)}`;
 }
 
+export function randomBase64Url(byteLength: number): string {
+  return toBase64Url(crypto.getRandomValues(new Uint8Array(byteLength)));
+}
+
 export async function sha256Hex(value: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", encoder.encode(value));
   return bytesToHex(new Uint8Array(digest));
@@ -150,6 +154,11 @@ export async function mintAgentToken(
   const token = `agt_tok_${tenantId}.${agentId}.${secret}`;
   const tokenHash = await sha256Hex(token);
   return { token, tokenHash };
+}
+
+export async function mintSealedAgentToken(env: VaultEnv, tenantId: string, agentId: string) {
+  const minted = await mintAgentToken(tenantId, agentId);
+  return { ...minted, sealedToken: await sealSecret(minted.token, vaultSecret(env)) };
 }
 
 export function parseAgentTokenIds(

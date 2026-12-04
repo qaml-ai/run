@@ -7,8 +7,8 @@ export const OUTBOX_MAX_BACKOFF_MS = 3_600_000;
 export const OUTBOX_MAX_BACKOFF_EXPONENT = 12;
 export const OUTBOX_MAX_AGE_MS = 7 * 24 * 3_600_000;
 
-export function outboxBackoffMs(attempts: number): number {
-  return Math.min(OUTBOX_MAX_BACKOFF_MS, 1_000 * 2 ** Math.min(Math.max(0, attempts), OUTBOX_MAX_BACKOFF_EXPONENT));
+export function outboxBackoffMs(attempts: number, maxExponent = OUTBOX_MAX_BACKOFF_EXPONENT): number {
+  return Math.min(OUTBOX_MAX_BACKOFF_MS, 1_000 * 2 ** Math.min(Math.max(0, attempts), maxExponent));
 }
 
 /** Table and column names are supplied by the outbox definitions. Only row values are bound at delivery time. */
@@ -47,12 +47,19 @@ export const deliverDueOutbox = Effect.fn("Outbox.deliverDue")(function*<Key ext
   delivery: {
     prepare: (row: Row, attempt: number) => Payload;
     send: (payload: Payload) => Promise<unknown>;
-    onRetry: (payload: Payload, attempt: number, next: number, error: unknown) => void;
-    onDrop?: (payload: Payload, attempt: number) => void;
+    /** Single-flight drains can leave rows unchanged until delivery finishes. */
+    claim?: boolean;
+    /** Override the delay, or return null to drop the row. */
+    retryDelay?: (payload: Payload, attempt: number, error: unknown) => number | null;
+    onRetry?: (payload: Payload, attempt: number, next: number, error: unknown) => void;
+    onDrop?: (payload: Payload, attempt: number, error: unknown) => void;
   },
 ): Effect.fn.Return<void, SqlStorageError> {
   if (!rows.length) return;
-  for (const row of rows) yield* db.exec(...table.schedule(row, now + OUTBOX_CLAIM_MS, true));
+  const claim = delivery.claim !== false;
+  if (claim) {
+    for (const row of rows) yield* db.exec(...table.schedule(row, now + OUTBOX_CLAIM_MS, true));
+  }
   const sendRow = Effect.fn("Outbox.deliverRow")(function*(row: Row) {
     const attempt = row.attempts + 1;
     const payload = delivery.prepare(row, attempt);
@@ -61,15 +68,17 @@ export const deliverDueOutbox = Effect.fn("Outbox.deliverDue")(function*<Key ext
       if (!stopping()) yield* db.exec(...table.remove(row)).pipe(Effect.mapError(error => error.cause));
     }));
     if (sent._tag === "Success" || stopping()) return;
+    const error = sent.failure;
+    const delay = delivery.retryDelay ? delivery.retryDelay(payload, attempt, error) : outboxBackoffMs(attempt);
     const finished = yield* Clock.currentTimeMillis;
-    if (delivery.onDrop && row.created_at !== undefined && finished - row.created_at > OUTBOX_MAX_AGE_MS) {
-      delivery.onDrop(payload, attempt);
+    if (delay === null || (delivery.onDrop && row.created_at !== undefined && finished - row.created_at > OUTBOX_MAX_AGE_MS)) {
+      delivery.onDrop?.(payload, attempt, error);
       yield* db.exec(...table.remove(row));
       return;
     }
-    const next = finished + outboxBackoffMs(attempt);
-    yield* db.exec(...table.schedule(row, next));
-    delivery.onRetry(payload, attempt, next, sent.failure);
+    const next = finished + delay;
+    yield* db.exec(...table.schedule(row, next, !claim));
+    delivery.onRetry?.(payload, attempt, next, error);
   });
   const run = Effect.runPromiseWith(yield* Effect.context<never>());
   // An error decoding or writing one row still allows the other in-flight deliveries to finish, as with Promise.all.

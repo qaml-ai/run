@@ -7,6 +7,7 @@
  * redacted and capped here. Nothing read from a transcript is logged or sent to analytics.
  */
 import * as Effect from "effect/Effect";
+import { opsIntegerParam } from "./ops-metadata.ts";
 import type { HttpServerRequest } from "effect/http";
 import { maskSecrets } from "../../../shared/ops-types.ts";
 import { getAgentStub } from "./agent-do.ts";
@@ -270,15 +271,6 @@ export function summarizeRun(run: RunRecord, messages: HistoryMessage[], pattern
   };
 }
 
-const intParam = Effect.fnUntraced(function*(raw: string | null, name: string, fallback: number, min: number, max: number) {
-  if (raw === null || raw === "") return fallback;
-  const value = Number(raw);
-  if (!Number.isSafeInteger(value) || value < min || value > max) {
-    return yield* new BadRequestError({ code: "invalid_request", message: `\`${name}\` must be an integer from ${min} to ${max}` });
-  }
-  return value;
-});
-
 const idParam = Effect.fnUntraced(function*(raw: string | null, name: string) {
   const value = raw?.trim() ?? "";
   if (!ID.test(value)) return yield* new BadRequestError({ code: "invalid_request", message: `\`${name}\` must be an id` });
@@ -306,15 +298,13 @@ function notInTenant() {
 export const opsAccountAgents = Effect.fn("OpsTranscripts.accountAgents")(function*(env: Env, request: HttpServerRequest.HttpServerRequest) {
   const params = new URL(webRequest(request).url).searchParams;
   const tenantId = yield* idParam(params.get("tenantId"), "tenantId");
-  const limit = yield* intParam(params.get("limit"), "limit", 50, 1, 200);
-  const recentRuns = yield* intParam(params.get("runs"), "runs", 5, 1, 20);
+  const limit = yield* opsIntegerParam(params.get("limit"), "limit", 50, 1, 200);
+  const recentRuns = yield* opsIntegerParam(params.get("runs"), "runs", 5, 1, 20);
   const tenant = getTenantStub(env, tenantId);
   if (!(yield* legacy(() => tenant.getProfile()))) return yield* accountNotFound();
   const listed = yield* legacy(() => tenant.listAgents());
-  const agents = yield* Effect.forEach(listed.slice(0, limit), (agent) =>
-    Effect.gen(function* () {
-      const stub = getAgentStub(env, agent.id);
-      const overview = yield* legacy(() => stub.getOpsRunsOverview(recentRuns).catch(() => null));
+  const agents = yield* Effect.forEach(listed.slice(0, limit), (agent) => legacy(async () => {
+      const overview = await getAgentStub(env, agent.id).getOpsRunsOverview(recentRuns).catch(() => null);
       const scoped = overview && overview.tenantId === tenantId ? overview : null;
       return {
         id: agent.id,
@@ -351,8 +341,8 @@ export const opsAccountTranscript = Effect.fn("OpsTranscripts.accountTranscript"
   if (reason.length > 500) return yield* new BadRequestError({ code: "invalid_request", message: "`reason` must be at most 500 characters" });
   const summaryParam = params.get("summary");
   const summary = summaryParam === "true" || summaryParam === "1";
-  const after = yield* intParam(params.get("after"), "after", 0, 0, Number.MAX_SAFE_INTEGER);
-  const limit = yield* intParam(params.get("limit"), "limit", summary ? SUMMARY_RUNS_DEFAULT : TRANSCRIPT_PAGE_DEFAULT, 1,
+  const after = yield* opsIntegerParam(params.get("after"), "after", 0, 0, Number.MAX_SAFE_INTEGER);
+  const limit = yield* opsIntegerParam(params.get("limit"), "limit", summary ? SUMMARY_RUNS_DEFAULT : TRANSCRIPT_PAGE_DEFAULT, 1,
     summary ? SUMMARY_RUNS_MAX : TRANSCRIPT_PAGE_MAX);
   const matchRaw = params.get("match")?.trim() ?? "";
   if (matchRaw.length > 100) return yield* new BadRequestError({ code: "invalid_request", message: "`match` must be at most 100 characters" });

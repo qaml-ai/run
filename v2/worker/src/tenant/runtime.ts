@@ -96,19 +96,17 @@ export class TenantState {
   }
 }
 
-const tenantRpc = Effect.fn("Tenant.rpc")(<A>(operation: () => Promise<A>) =>
-  Effect.tryPromise({ try: operation, catch: (error) => error }),
-);
-
 function throwRpcError(error: unknown): never {
   if (isDomainError(error)) throw toApiError(error);
   throw error;
 }
 
 export async function runTenantRpc<A>(operation: () => Promise<A>): Promise<A> {
-  const result = await Effect.runPromise(Effect.result(tenantRpc(operation)));
-  if (result._tag === "Failure") throwRpcError(result.failure);
-  return result.success;
+  try {
+    return await operation();
+  } catch (error) {
+    throwRpcError(error);
+  }
 }
 
 export function runTenantRpcSync<A>(operation: () => A): A {

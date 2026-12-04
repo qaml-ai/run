@@ -7,10 +7,8 @@
  * message that was itself for the ops alert tenant is logged and counted but not alerted again, since the receiver
  * that just failed it is the one the alert would go to.
  */
-import * as Cause from "effect/Cause";
-import * as Effect from "effect/Effect";
-import { recordCamelRunAnalyticsEffect } from "./analytics.ts";
-import { sendOpsAlertEffect } from "./canary.ts";
+import { recordCamelRunAnalytics } from "./analytics.ts";
+import { sendOpsAlert } from "./canary.ts";
 import { describeQueueMessage } from "./webhooks.ts";
 import type { Env, QueueMessagePayload } from "./types.ts";
 
@@ -23,16 +21,14 @@ export function isDeadLetterQueue(queue: string): boolean {
   return queue.endsWith("-dlq");
 }
 
-export const processDeadLetterBatchEffect = Effect.fn("EventsDlq.processBatch")(function*(
-  batch: MessageBatch<QueueMessagePayload>, env: Env,
-) {
+export async function processDeadLetterBatch(batch: MessageBatch<QueueMessagePayload>, env: Env): Promise<void> {
   const opsTenant = env.OPS_ABUSE_ALERT_TENANT_ID?.trim() || null;
   for (const msg of batch.messages) {
     const about = describeQueueMessage(msg.body);
     const forOpsReceiver = opsTenant !== null && msg.body.tenantId === opsTenant;
     if (msg.attempts === 1) {
       console.error(JSON.stringify({ event: "event_dead_lettered", queue: batch.queue, messageId: msg.id, ...about, alerted: !forOpsReceiver }));
-      yield* recordCamelRunAnalyticsEffect(env.ANALYTICS, {
+      recordCamelRunAnalytics(env.ANALYTICS, {
         event: "event_dead_lettered",
         tenantId: msg.body.tenantId,
         agentId: "",
@@ -44,14 +40,10 @@ export const processDeadLetterBatchEffect = Effect.fn("EventsDlq.processBatch")(
       msg.ack();
       continue;
     }
-    const alert = Effect.gen(function*() {
-      yield* sendOpsAlertEffect(env, "ops.event_dead_lettered", `dlq_${msg.id}`, { queue: batch.queue, messageId: msg.id, ...about }, { inline: true }).pipe(
-        Effect.mapError((error) => error.cause),
-      );
+    try {
+      await sendOpsAlert(env, "ops.event_dead_lettered", `dlq_${msg.id}`, { queue: batch.queue, messageId: msg.id, ...about }, { inline: true });
       msg.ack();
-    });
-    yield* alert.pipe(Effect.catchCause((cause) => Effect.sync(() => {
-      const error = Cause.squash(cause);
+    } catch (error) {
       if (msg.attempts > EVENTS_DLQ_MAX_RETRIES) {
         console.error(JSON.stringify({
           event: "event_dead_letter_alert_failed", queue: batch.queue, messageId: msg.id, ...about, attempts: msg.attempts,
@@ -61,10 +53,6 @@ export const processDeadLetterBatchEffect = Effect.fn("EventsDlq.processBatch")(
       } else {
         msg.retry({ delaySeconds: EVENTS_DLQ_RETRY_DELAY_SECONDS });
       }
-    })));
+    }
   }
-});
-
-export async function processDeadLetterBatch(batch: MessageBatch<QueueMessagePayload>, env: Env): Promise<void> {
-  return Effect.runPromise(processDeadLetterBatchEffect(batch, env));
 }

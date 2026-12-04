@@ -1,4 +1,5 @@
 import type { JsonValue } from "@earendil-works/chord/json";
+import { isString } from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import { randomId } from "../crypto.ts";
 import { boundedToolAnswer } from "../pi/custom-tool-parks.ts";
@@ -193,6 +194,22 @@ interface WsAttachment {
   id?: string;
 }
 
+function readSocketAttachment(socket: WebSocket): WsAttachment | null {
+  try {
+    return socket.deserializeAttachment() as WsAttachment | null;
+  } catch {
+    return null;
+  }
+}
+
+function readParkedToolTarget(detail: string | null): { socket?: string; tool?: string } {
+  try {
+    return JSON.parse(detail ?? "{}") as { socket?: string; tool?: string };
+  } catch {
+    return {};
+  }
+}
+
 const decodeFrame = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 
 interface SocketHost {
@@ -297,25 +314,14 @@ export class AgentSockets {
 
   private failParkedToolCallsOfSocket(ws: WebSocket, reason: string): Promise<void> {
     if (!this.host.parkedWaitsExist()) return Promise.resolve();
-    let id: string | undefined;
-    try {
-      id = (ws.deserializeAttachment() as WsAttachment | null)?.id;
-    } catch {
-      // the attachment of a closed socket is not always readable
-    }
+    const id = readSocketAttachment(ws)?.id;
     if (!id) return Promise.resolve();
     const rows = this.ctx.storage.sql
       .exec<{ task_id: number; call_id: string; detail: string | null }>(
         `SELECT task_id, call_id, detail FROM parked_waits WHERE kind = 'ws_tool' AND call_id IS NOT NULL AND until_at > 0`,
       )
       .toArray()
-      .filter((row) => {
-        try {
-          return (JSON.parse(row.detail ?? "{}") as { socket?: string }).socket === id;
-        } catch {
-          return false;
-        }
-      });
+      .filter((row) => readParkedToolTarget(row.detail)?.socket === id);
     return this.deliverClientToolAnswers(rows, () => ({ ok: false, error: reason, at: Date.now() }));
   }
 
@@ -338,15 +344,8 @@ export class AgentSockets {
     }
 
     if (msgType === "register_tools") {
-      const tools = Array.isArray(parsed.tools)
-        ? parsed.tools.filter((t): t is string => typeof t === "string")
-        : [];
-      let id: string | undefined;
-      try {
-        id = (ws.deserializeAttachment() as WsAttachment | null)?.id;
-      } catch {
-        // a new socket has no attachment yet
-      }
+      const tools = Array.isArray(parsed.tools) ? parsed.tools.filter(isString) : [];
+      const id = readSocketAttachment(ws)?.id;
       ws.serializeAttachment({ tools, id: id ?? randomId("ws", 6) } satisfies WsAttachment);
       ws.send(JSON.stringify({ type: "tools_registered", tools }));
       return;
@@ -368,19 +367,8 @@ export class AgentSockets {
         return;
       }
       // Only a socket that registered the tool (or the one the call went to) may answer it.
-      let sender: WsAttachment | null = null;
-      try {
-        sender = ws.deserializeAttachment() as WsAttachment | null;
-      } catch {
-        sender = null;
-      }
-      const target = (() => {
-        try {
-          return JSON.parse(row.detail ?? "{}") as { socket?: string; tool?: string };
-        } catch {
-          return {};
-        }
-      })();
+      const sender = readSocketAttachment(ws);
+      const target = readParkedToolTarget(row.detail);
       const allowed =
         (target.socket && sender?.id === target.socket) || (target.tool && sender?.tools?.includes(target.tool));
       if (!allowed) {

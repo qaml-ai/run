@@ -23,7 +23,7 @@ import * as Schema from "effect/Schema";
 import { Auth } from "../../auth.ts";
 import { EgressHttpClient } from "../../effect/egress.ts";
 import {
-  BadRequestError, ConflictError, ForbiddenError, NotFoundError, PayloadTooLargeError,
+  fromApiError, BadRequestError, ConflictError, ForbiddenError, NotFoundError, PayloadTooLargeError,
 } from "../../effect/errors.ts";
 import { ApiError, errorResponse, type Env } from "../../types.ts";
 import {
@@ -34,13 +34,14 @@ import {
   sealAccessKey,
 } from "./caller.ts";
 import { BodyTooLargeError, readBytesLimitedEffect, readTextLimitedEffect } from "./body.ts";
-import { AwsError, awsErrorResponse, compatFailure, extractCompatError, toAwsError } from "./errors.ts";
+import { agentCoreCall, AwsError, awsErrorResponse, compatFailure, extractCompatError, toAwsError } from "./errors.ts";
 import { readImportBodyEffect, runAgentCoreImportEffect, type InternalFetch } from "./importer.ts";
 import { CONTROL_PLANE_HANDLERS, DATA_PLANE_HANDLERS, type OpContext } from "./memory.ts";
 import { CONTROL_PLANE_OPERATIONS, DATA_PLANE_OPERATIONS } from "./operations.ts";
 import { assertFacadeCaller, keyManagerRefusal } from "./policy.ts";
 import { parseSigV4Authorization } from "./sigv4.ts";
 import type { JsonObject } from "./store.ts";
+import { agentCoreJson } from "../io.ts";
 import { decodeJsonObject, strictBearer } from "../request.ts";
 
 export const DATA_PREFIX = "/agentcore";
@@ -191,20 +192,6 @@ function bearerOf(req: Request): string {
   return bearer;
 }
 
-async function internalJson(internal: InternalFetch, env: Env, ctx: ExecutionContext, origin: string, bearer: string, method: string, path: string, body?: unknown) {
-  const res = await internal(new Request(`${origin}${path}`, {
-    method,
-    headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  }), env, ctx);
-  const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!res.ok) {
-    const e = (json.error ?? {}) as { code?: string; message?: string };
-    throw new ApiError(res.status, e.code ?? "error", e.message ?? "Request failed");
-  }
-  return json;
-}
-
 function camelError(err: unknown): Response {
   if (err instanceof AwsError) return errorResponse(err.status, err.type === "ValidationException" ? "invalid_request" : err.type, err.message);
   const api = extractCompatError(err);
@@ -245,9 +232,12 @@ const handleAccessKeys = Effect.fn("AgentCore.handleAccessKeys")(function*(
     if (why) throw new ForbiddenError({ code: "forbidden", message: why });
   };
   const origin = new URL(request.url).origin;
+  const call = (bearer: string, method: string, path: string, body?: unknown) => agentCoreCall(() =>
+    agentCoreJson({ internal, env, exec: ctx, origin, bearer }, method, path, body,
+      (status, error) => new ApiError(status, error?.code ?? "error", error?.message ?? "Request failed")));
   if (request.method === "GET" && !id) {
     refuse(["tokens:read", "tokens:write", "admin"]);
-    const accessKeys = yield* Effect.tryPromise({ try: () => agentCoreStub(env, auth.tenantId).listAccessKeys(), catch: compatFailure });
+    const accessKeys = yield* agentCoreCall(() => agentCoreStub(env, auth.tenantId).listAccessKeys());
     return Response.json({ accessKeys });
   }
   if (request.method === "POST" && !id) {
@@ -255,22 +245,13 @@ const handleAccessKeys = Effect.fn("AgentCore.handleAccessKeys")(function*(
     const { name, scopes } = yield* accessKeyBody(request);
     const bearer = bearerOf(request);
     // POST /v2/tokens enforces tokens:write and that the caller may grant these scopes (no escalation).
-    const token = yield* Effect.tryPromise({
-      try: () => internalJson(internal, env, ctx, origin, bearer, "POST", "/v2/tokens", { name: `agentcore-sigv4:${name}`, scopes }),
-      catch: compatFailure,
-    });
-    const accessKeyId = yield* Effect.tryPromise({ try: () => mintAccessKeyId(env, auth.tenantId), catch: compatFailure });
+    const token = yield* call(bearer, "POST", "/v2/tokens", { name: `agentcore-sigv4:${name}`, scopes });
+    const accessKeyId = yield* agentCoreCall(() => mintAccessKeyId(env, auth.tenantId));
     const secretAccessKey = mintSecretAccessKey();
     const stub = agentCoreStub(env, auth.tenantId);
-    const discardToken = Effect.tryPromise({
-      try: () => internalJson(internal, env, ctx, origin, bearer, "DELETE", `/v2/tokens/${encodeURIComponent(String(token.id))}`),
-      catch: compatFailure,
-    }).pipe(Effect.ignore);
+    const discardToken = call(bearer, "DELETE", `/v2/tokens/${encodeURIComponent(String(token.id))}`).pipe(Effect.ignore);
     const putKey = Effect.gen(function*() {
-      const sealed = yield* Effect.tryPromise({
-        try: () => sealAccessKey(env, auth.tenantId, accessKeyId, secretAccessKey, String(token.token)),
-        catch: compatFailure,
-      });
+      const sealed = yield* agentCoreCall(() => sealAccessKey(env, auth.tenantId, accessKeyId, secretAccessKey, String(token.token)));
       const createdAt = yield* Clock.currentTimeMillis;
       yield* Effect.tryPromise({
         try: () => stub.putAccessKey({ accessKeyId, name, apiKeyId: String(token.id), sealed, createdAt, lastUsedAt: null }),
@@ -287,20 +268,16 @@ const handleAccessKeys = Effect.fn("AgentCore.handleAccessKeys")(function*(
   }
   if (request.method === "DELETE" && id) {
     refuse(["tokens:write", "admin"]);
-    const removed = yield* Effect.tryPromise({ try: () => agentCoreStub(env, auth.tenantId).deleteAccessKey(id), catch: compatFailure });
+    const removed = yield* agentCoreCall(() => agentCoreStub(env, auth.tenantId).deleteAccessKey(id));
     if (!removed) return yield* Effect.fail(new NotFoundError({ code: "not_found", message: `Access key '${id}' not found` }));
-    const bearer = bearerOf(request);
-    yield* Effect.tryPromise({
-      try: () => internalJson(internal, env, ctx, origin, bearer, "DELETE", `/v2/tokens/${encodeURIComponent(removed.apiKeyId)}`),
-      catch: compatFailure,
-    }).pipe(Effect.ignore);
+    yield* call(bearerOf(request), "DELETE", `/v2/tokens/${encodeURIComponent(removed.apiKeyId)}`).pipe(Effect.ignore);
     return Response.json({ deleted: true });
   }
-  return yield* Effect.fail(compatFailure(new ApiError(405, "method_not_allowed", "Method not allowed")));
+  return yield* Effect.fail(fromApiError({ status: 405, code: "method_not_allowed", message: "Method not allowed" }));
 });
 
 const handleImport = Effect.fn("AgentCore.handleImport")(function*(request: Request, env: Env, ctx: ExecutionContext, internal: InternalFetch) {
-  if (request.method !== "POST") return yield* Effect.fail(compatFailure(new ApiError(405, "method_not_allowed", "Use POST")));
+  if (request.method !== "POST") return yield* Effect.fail(fromApiError({ status: 405, code: "method_not_allowed", message: "Use POST" }));
   const authService = yield* Auth;
   const auth = yield* authService.authenticate(env, request);
   const why = keyManagerRefusal(auth, ["agentcore:write"]);

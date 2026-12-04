@@ -20,7 +20,7 @@ function mediaIoError(cause: unknown) {
 }
 
 const mediaIo = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: mediaIoError });
-const mediaError = (status: number, code: string, message: string) => fromApiError(new ApiError(status, code, message));
+const mediaError = (status: number, code: string, message: string) => fromApiError({ status, code, message });
 
 function runMediaOperation<A>(effect: Effect.Effect<A, DomainError>): Promise<A> {
   return Effect.runPromise(effect.pipe(
@@ -813,7 +813,7 @@ function bytesToBase64(bytes: Uint8Array): string {
 
 const MAX_MODERATION_IMAGE_BYTES = 5 * 1024 * 1024;
 
-const handleImageModerationRequestEffect = Effect.fn("Media.moderateImage")(function*(
+export const handleImageModerationRequest = Effect.fn("Media.moderateImage")(function*(
   env: Env,
   tenantId: string,
   req: Request,
@@ -881,10 +881,6 @@ const handleImageModerationRequestEffect = Effect.fn("Media.moderateImage")(func
   });
 });
 
-export async function handleImageModerationRequest(env: Env, tenantId: string, req: Request): Promise<Response> {
-  return runMediaOperation(handleImageModerationRequestEffect(env, tenantId, req));
-}
-
 const VoiceProvider = Schema.Literals(["elevenlabs", "grok", "openai", "gemini"]);
 type VoiceProvider = typeof VoiceProvider.Type;
 const isVoiceProvider = Schema.is(VoiceProvider);
@@ -932,7 +928,7 @@ const BUILTIN_VOICES: Record<Exclude<VoiceProvider, "elevenlabs">, Array<{ id: s
   ],
 };
 
-const handleVoiceSearchRequestEffect = Effect.fn("Media.searchVoices")(function*(
+export const handleVoiceSearchRequest = Effect.fn("Media.searchVoices")(function*(
   env: Env,
   tenantId: string,
   req: Request,
@@ -1031,7 +1027,3 @@ const handleVoiceSearchRequestEffect = Effect.fn("Media.searchVoices")(function*
     });
   return jsonResponse({ voices });
 });
-
-export async function handleVoiceSearchRequest(env: Env, tenantId: string, req: Request): Promise<Response> {
-  return runMediaOperation(handleVoiceSearchRequestEffect(env, tenantId, req));
-}

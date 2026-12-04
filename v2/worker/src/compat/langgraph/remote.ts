@@ -11,7 +11,6 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { FetchHttpClient, HttpBody, HttpClient, HttpClientRequest } from "effect/http";
-import { runLegacy } from "../../api/support.ts";
 import { JsonText } from "../schema.ts";
 import { EgressHttpClient } from "../../effect/egress.ts";
 import { BadRequestError, InternalDefectError, ProviderError, RateLimitError, toApiError } from "../../effect/errors.ts";
@@ -57,31 +56,23 @@ export class AgentServerClient {
     return this.apiKey ? text.split(this.apiKey).join("[redacted]") : text;
   }
 
-  async request<T>(method: "GET" | "POST", path: string, body?: unknown): Promise<T> {
-    return runLegacy(this.requestEffect<T>(method, path, body).pipe(Effect.provide(EgressHttpClient.layer)));
-  }
-
-  requestEffect<T>(method: "GET" | "POST", path: string, body?: unknown) {
-    return AgentServerClient.sourceRequestEffect<T>(this, method, path, body);
-  }
-
-  private static readonly sourceRequestEffect = Effect.fn("LangGraph.sourceRequest")(function*<T>(
-    client: AgentServerClient, method: "GET" | "POST", path: string, body?: unknown,
+  readonly requestEffect = Effect.fn("LangGraph.sourceRequest")(function*<T>(
+    this: AgentServerClient, method: "GET" | "POST", path: string, body?: unknown,
   ) {
-    if (client.requests >= client.maxRequests) {
+    if (this.requests >= this.maxRequests) {
       return yield* new RateLimitError({
         code: "import_budget_exhausted",
-        message: `This import call reached its budget of ${client.maxRequests} source requests`,
+        message: `This import call reached its budget of ${this.maxRequests} source requests`,
       });
     }
-    client.requests++;
-    const url = yield* assertSafeWebhookUrlEffect(`${client.origin}${client.basePath}${path}`, client.env);
+    this.requests++;
+    const url = yield* assertSafeWebhookUrlEffect(`${this.origin}${this.basePath}${path}`, this.env);
     const outgoing = HttpClientRequest.make(method)(url, {
-      headers: { "x-api-key": client.apiKey, accept: "application/json" },
+      headers: { "x-api-key": this.apiKey, accept: "application/json" },
     });
     const sourceUnreachable = (message: string) => new ProviderError({
       code: "source_unreachable",
-      message: client.scrub(`${method} ${path} failed: ${message}`).slice(0, 300),
+      message: this.scrub(`${method} ${path} failed: ${message}`).slice(0, 300),
     });
     const request = body === undefined ? outgoing : yield* Effect.try({
       try: () => HttpClientRequest.setBody(outgoing, HttpBody.raw(JSON.stringify(body), { contentType: "application/json" })),
@@ -117,7 +108,7 @@ export class AgentServerClient {
         }
         const message = transportMessage ?? error.message;
         if (!receivedHeaders) return sourceUnreachable(message);
-        const sanitized = client.scrub(message).slice(0, 300);
+        const sanitized = this.scrub(message).slice(0, 300);
         return new InternalDefectError({ code: "internal_error", message: sanitized, cause: new Error(sanitized) });
       }),
     );
@@ -138,7 +129,7 @@ export class AgentServerClient {
     if (status < 200 || status >= 300) {
       return yield* new ProviderError({
         code: "source_error",
-        message: client.scrub(`${method} ${path} returned ${status}: ${text}`).slice(0, 300),
+        message: this.scrub(`${method} ${path} returned ${status}: ${text}`).slice(0, 300),
       });
     }
     return (yield* decodeJson(text).pipe(Effect.mapError(() => new ProviderError({

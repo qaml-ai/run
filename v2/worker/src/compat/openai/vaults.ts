@@ -4,15 +4,15 @@ import { randomId } from "../../crypto.ts";
 import type { EgressSecretBinding } from "../../lib/egress-secrets.ts";
 import type { McpServerSpec } from "../../types.ts";
 import {
-  bearerHeadersEffect,
+  bearerHeaders,
   bindingFingerprint,
-  bindSessionCredentialsEffect,
-  bindSessionEnvCredentialsEffect,
+  bindSessionCredentials,
+  bindSessionEnvCredentials,
   egressBindingsFor,
   envBindingFingerprint,
   MAX_SESSION_VAULTS,
   registerVaultCrudRoutes,
-  resolveSessionVaultsEffect,
+  resolveSessionVaults,
   runVault,
   vaultOAuthRefs,
   type VaultListQuery,
@@ -107,7 +107,7 @@ export interface SessionVaults {
 
 /** `vault_ids` on a session create or update: active vaults of this tenant (404 for an unknown one). */
 export function sessionVaultIds(ctx: Ctx, raw: unknown): Promise<string[]> {
-  return runVault(resolveSessionVaultsEffect(vaultScope(ctx), raw));
+  return runVault(resolveSessionVaults(vaultScope(ctx), raw));
 }
 
 /** OpenAI's limit of vaults on a stored environment (`POST /agents/environments`). */
@@ -121,7 +121,7 @@ export async function environmentVaultIds(ctx: Ctx, raw: unknown): Promise<strin
   if (Array.isArray(raw) && new Set(raw).size > MAX_ENVIRONMENT_VAULTS) {
     throw invalid(`\`vault_ids\` holds at most ${MAX_ENVIRONMENT_VAULTS} vaults on an environment.`, "vault_ids");
   }
-  return runVault(resolveSessionVaultsEffect(vaultScope(ctx), raw));
+  return runVault(resolveSessionVaults(vaultScope(ctx), raw));
 }
 
 /**
@@ -133,7 +133,7 @@ export async function combineSessionVaults(ctx: Ctx, inherited: string[], own: s
   let envIds = inherited;
   if (inherited.length > 0 && checkInherited) {
     try {
-      envIds = await runVault(resolveSessionVaultsEffect(vaultScope(ctx), inherited, "environment.environment_id"));
+      envIds = await runVault(resolveSessionVaults(vaultScope(ctx), inherited, "environment.environment_id"));
     } catch (err) {
       // A vault of the stored environment that is gone: OpenAI's 404, naming the environment.
       if (err instanceof OpenAICompatError && err.status === 404) {
@@ -175,7 +175,7 @@ export async function withVaultSecrets(
   const tools = mcpTools(doc.config);
   const ids = doc.vaults?.ids ?? [];
   const s = vaultScope(ctx);
-  const bound = await runVault(bindSessionCredentialsEffect(s, ids, tools, { rule: "unique", strict, param: "agent.tools" }));
+  const bound = await runVault(bindSessionCredentials(s, ids, tools, { rule: "unique", strict, param: "agent.tools" }));
   const oauth = Object.fromEntries([...vaultOAuthRefs(s, bound)].map(([label, ref]) => [label, ref.credentialId]));
   if (doc.vaults) {
     const { oauth: _old, ...rest } = doc.vaults;
@@ -183,7 +183,7 @@ export async function withVaultSecrets(
   }
   if (bound.size === 0) return secrets;
   const out: McpSecrets = { ...secrets };
-  for (const [label, value] of await runVault(bearerHeadersEffect(s, bound))) {
+  for (const [label, value] of await runVault(bearerHeaders(s, bound))) {
     const kept = Object.fromEntries(Object.entries(out[label] ?? {}).filter(([k]) => k.toLowerCase() !== "authorization"));
     out[label] = { ...kept, Authorization: value };
   }
@@ -205,7 +205,7 @@ export function withVaultOAuthRefs<T extends { mcpServers: McpServerSpec[] }>(bo
 /** Whether a session's vault binding changed since it was recorded (a credential rotated, added or deleted). */
 export async function vaultBindingChanged(ctx: Ctx, doc: { config: AgentConfigShape; vaults?: SessionVaults }): Promise<boolean> {
   if (!doc.vaults?.ids.length) return false;
-  const bound = await runVault(bindSessionCredentialsEffect(vaultScope(ctx), doc.vaults.ids, mcpTools(doc.config), { rule: "unique", strict: false }));
+  const bound = await runVault(bindSessionCredentials(vaultScope(ctx), doc.vaults.ids, mcpTools(doc.config), { rule: "unique", strict: false }));
   return JSON.stringify(bindingFingerprint(bound)) !== JSON.stringify(doc.vaults.bound);
 }
 
@@ -222,17 +222,13 @@ interface EnvSessionDoc {
  * among the attached credentials and is not also in `environment.env`; the environment's network is not `disabled`;
  * a credential with `unrestricted` networking needs `restricted` access with explicit `allowed_domains`.
  */
-export async function withVaultEnv(ctx: Ctx, doc: EnvSessionDoc, previous: readonly EgressSecretBinding[], strict: boolean): Promise<EgressSecretBinding[] | null> {
-  return Effect.runPromise(withVaultEnvEffect(ctx, doc, previous, strict));
-}
-
-const withVaultEnvEffect = Effect.fn("OpenAIVault.bindEnvironment")(function*(
+export const withVaultEnv = Effect.fn("OpenAIVault.bindEnvironment")(function*(
   ctx: Ctx, doc: EnvSessionDoc, previous: readonly EgressSecretBinding[], strict: boolean,
 ) {
   const ids = doc.vaults?.ids ?? [];
   if (ids.length === 0) return null;
   const s = vaultScope(ctx);
-  const bound = yield* bindSessionEnvCredentialsEffect(s, ids, { rule: "unique", strict, param: "vault_ids" });
+  const bound = yield* bindSessionEnvCredentials(s, ids, { rule: "unique", strict, param: "vault_ids" });
   const net = (doc.environment.network ?? { access: "enabled" }) as { access?: string; allowed_domains?: string[] };
   for (const [name, c] of [...bound]) {
     const problem =
@@ -254,9 +250,9 @@ const withVaultEnvEffect = Effect.fn("OpenAIVault.bindEnvironment")(function*(
 });
 
 /** Whether the session's environment variable credentials changed since recorded (one added or deleted). */
-export const vaultEnvChangedEffect = Effect.fn("OpenAIVault.environmentChanged")(function*(ctx: Ctx, doc: EnvSessionDoc) {
+export const vaultEnvChanged = Effect.fn("OpenAIVault.environmentChanged")(function*(ctx: Ctx, doc: EnvSessionDoc) {
   if (!doc.vaults?.ids.length) return Object.keys(doc.vaults?.env ?? {}).length > 0;
   const copy: EnvSessionDoc = { vaults: { ...doc.vaults }, environment: doc.environment };
-  yield* withVaultEnvEffect(ctx, copy, [], false);
+  yield* withVaultEnv(ctx, copy, [], false);
   return JSON.stringify(copy.vaults!.env ?? {}) !== JSON.stringify(doc.vaults.env ?? {});
 });

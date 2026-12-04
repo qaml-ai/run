@@ -8,10 +8,11 @@ import { randomId } from "../crypto.ts";
 import { modelImageInput } from "../pi/models.ts";
 import { getTenantStub } from "../tenant-do.ts";
 import type { AuthContext, Env } from "../types.ts";
+import { internalRequest, type InternalFetch } from "./io.ts";
 import type { Json } from "./schema.ts";
 export { decodeJsonObject, requestWithBearer, strictBearer } from "./request.ts";
 
-export type InternalFetch = (req: Request, env: Env, ctx: ExecutionContext) => Response | Promise<Response>;
+export type { InternalFetch } from "./io.ts";
 export type TenantStub = ReturnType<typeof getTenantStub>;
 export type AuthorizeParams = Omit<Parameters<TenantStub["compatAuthorize"]>[0], "tokenHash" | "scope">;
 export type Authorized = Awaited<ReturnType<TenantStub["compatAuthorize"]>>;
@@ -44,12 +45,7 @@ export async function internalJson<T>(
   body: unknown,
   failure: (status: number, error?: { code?: string; message?: string }) => Error,
 ): Promise<T> {
-  const request = new Request(`${ctx.origin}${path}`, {
-    method,
-    headers: { authorization: `Bearer ${ctx.bearer}`, ...(body !== undefined ? { "content-type": "application/json" } : {}) },
-    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
-  });
-  const response = await ctx.internal(request, ctx.env, ctx.exec);
+  const response = await internalRequest(ctx, method, path, body);
   const text = await response.text();
   let parsed: unknown = null;
   try {
@@ -183,34 +179,25 @@ export function limitQuery(raw: string | null | undefined, fallback: number, max
   return value;
 }
 
-type DocQuery = NonNullable<Parameters<TenantStub["compatList"]>[1]>;
+const SPARE_ID = "next";
+const AGENT_ID_RE = /^agt_[A-Za-z0-9_-]{1,64}$/;
 
-/** Reads opaque-cursor pages until the filtered page fills or the existing scan limit is reached. */
-export async function scanDocs<T>(
-  tenant: TenantStub,
-  namespace: string,
-  query: DocQuery & { limit: number },
-  select: (doc: Json) => T | undefined,
-) {
-  const data: T[] = [];
-  let after = query.after;
-  for (let i = 0; i < 20 && data.length < query.limit; i++) {
-    const page = await tenant.compatList(namespace, { ...query, after, limit: query.limit - data.length });
-    for (const doc of page.docs) {
-      const selected = select(doc);
-      if (selected !== undefined) data.push(selected);
-    }
-    after = page.next ?? undefined;
-    if (!after) break;
-  }
-  return { data, next: after ?? null };
+/** Start warming a fresh object while authorization claims any existing spare. */
+export function prepareSessionSpare(env: Env, namespace: string, warm: boolean) {
+  const freshId = randomId("agt", 8);
+  const warming = warm ? getAgentStub(env, freshId).warm(false).catch(() => null) : null;
+  return {
+    claim: { namespace, id: SPARE_ID },
+    finish(ctx: FacadeContext, claimedId: unknown, failureEvent: string, refill = true): string {
+      const spare = typeof claimedId === "string" && AGENT_ID_RE.test(claimedId) ? claimedId : null;
+      if (refill) ctx.exec.waitUntil(refillSpare(ctx, namespace, spare ? freshId : null, warming, failureEvent));
+      return spare ?? freshId;
+    },
+  };
 }
 
-export const SPARE_ID = "next";
-export const AGENT_ID_RE = /^agt_[A-Za-z0-9_-]{1,64}$/;
-
 /** Keeps a warmed Durable Object for the next session creation. */
-export async function refillSpare(
+async function refillSpare(
   { env, tenant }: Pick<FacadeContext, "env" | "tenant">,
   namespace: string,
   warmedId: string | null,

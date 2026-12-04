@@ -1,11 +1,10 @@
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { DAY_MS, utcDate } from "../../../shared/ops-types.ts";
-import { legacy } from "./api/support.ts";
+import { utcDate } from "../../../shared/ops-types.ts";
 import { isMockModel } from "./lib/runtime-env.ts";
 import type { OAuthGrantRecord } from "./oauth.ts";
-import type { StoredSignupSource } from "./ops-metadata.ts";
+import { snapshotBounds, type OpsSnapshotOptions, type StoredSignupSource } from "./ops-metadata.ts";
 import type { OpsRegisteredTenant, TenantOpsSnapshot } from "./tenant-do.ts";
 import type { Env } from "./types.ts";
 import { isStripePurchase, isStripeRefund, stripeFundingSummary } from "./stripe-ledger.ts";
@@ -38,11 +37,7 @@ export interface V1OpsHistoryArchive {
   oauthGrants?: OAuthGrantRecord[];
 }
 
-export interface OpsSnapshotOptions {
-  currentFromMs?: number;
-  currentUntilMs?: number;
-  previousFromMs?: number;
-}
+export type { OpsSnapshotOptions };
 
 /** Read-only dashboard data; the live snapshot and archive are never mutated. */
 export interface OpsHistoryTenant {
@@ -152,16 +147,16 @@ function isArchive(value: unknown): value is V1OpsHistoryArchive {
 
 const decodeArchive = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.declare(isArchive)));
 
-const readArchive = Effect.fn("OpsV1History.readArchive")(function*(bucket: R2Bucket) {
-  const object = yield* legacy(() => bucket.get(V1_OPS_HISTORY_R2_KEY));
+async function readArchive(bucket: R2Bucket) {
+  const object = await bucket.get(V1_OPS_HISTORY_R2_KEY);
   if (!object) return null;
-  const bytes = new Uint8Array(yield* legacy(() => object.arrayBuffer()));
+  const bytes = new Uint8Array(await object.arrayBuffer());
   const compressed = bytes[0] === 0x1f && bytes[1] === 0x8b;
   const text = compressed
-    ? yield* legacy(() => new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).text())
+    ? await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"))).text()
     : new TextDecoder().decode(bytes);
-  return yield* decodeArchive(text);
-});
+  return Effect.runPromise(decodeArchive(text));
+}
 
 export const loadV1OpsHistoryEffect = Effect.fn("OpsV1History.load")(function*(env: Env) {
   const bucket = env.MEDIA_BUCKET;
@@ -169,7 +164,7 @@ export const loadV1OpsHistoryEffect = Effect.fn("OpsV1History.load")(function*(e
   const now = Date.now();
   const cached = archiveCache.get(bucket);
   if (cached && now - cached.fetchedAt < CACHE_TTL_MS) return cached.archive;
-  const archive = yield* readArchive(bucket).pipe(Effect.catchCause((cause) => {
+  const archive = yield* Effect.promise(() => readArchive(bucket)).pipe(Effect.catchCause((cause) => {
     // Archive availability is independent of live TenantDO health.
     return Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.succeed(null);
   }));
@@ -198,11 +193,7 @@ export function sliceV1OpsTenant(
   opts?: OpsSnapshotOptions,
   now = Date.now(),
 ): V1OpsHistoryTenant {
-  const days = Math.min(730, Math.max(1, Math.floor(lookbackDays)));
-  const since = utcDate(now - days * DAY_MS);
-  const from = opts?.currentFromMs ?? now - days * DAY_MS;
-  const until = opts?.currentUntilMs ?? now + DAY_MS;
-  const previousFrom = opts?.previousFromMs ?? from - (until - from);
+  const { since, currentFromMs: from, currentUntilMs: until, previousFromMs: previousFrom } = snapshotBounds(lookbackDays, now, opts);
   const fromDay = utcDate(from);
   const untilDay = utcDate(Math.max(from, until - 1));
   const previousDay = utcDate(previousFrom);

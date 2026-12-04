@@ -67,7 +67,12 @@ function declaredOverflow(response: Response, maxBytes: number): boolean {
   return Number.isFinite(length) && length > maxBytes;
 }
 
-function boundedReader(body: ReadableStream<Uint8Array>, maxBytes: number) {
+function boundedReader(
+  body: ReadableStream<Uint8Array>,
+  maxBytes: number,
+  overflow: () => Error = () => new ResponseTooLargeError(maxBytes),
+  strict = false,
+) {
   const reader = body.getReader();
   let total = 0;
   return {
@@ -77,31 +82,33 @@ function boundedReader(body: ReadableStream<Uint8Array>, maxBytes: number) {
       if (chunk.done) return chunk;
       total += chunk.value.byteLength;
       if (total > maxBytes) {
-        await cancelOverflow(reader);
-        throw new ResponseTooLargeError(maxBytes);
+        await (strict ? reader.cancel() : cancelOverflow(reader));
+        throw overflow();
       }
       return chunk;
     },
     cancel: (reason?: unknown) => reader.cancel(reason),
+    releaseLock: () => reader.releaseLock(),
   };
 }
 
-/**
- * Reads a response body, failing once it passes `maxBytes` instead of buffering it whole. The body
- * is cancelled on overflow so the connection is released.
- */
-export async function readResponseBytesBounded(res: Response, maxBytes: number): Promise<Uint8Array> {
-  if (!res.body) return new Uint8Array(0);
-  if (declaredOverflow(res, maxBytes)) {
-    await cancelOverflow(res.body);
-    throw new ResponseTooLargeError(maxBytes);
-  }
-  const reader = boundedReader(res.body, maxBytes);
+/** Buffers at most `maxBytes` and cancels the reader on overflow. */
+export async function readBoundedBytes(
+  body: ReadableStream<Uint8Array>,
+  maxBytes: number,
+  overflow?: () => Error,
+  strict?: boolean,
+): Promise<Uint8Array> {
+  const reader = boundedReader(body, maxBytes, overflow, strict);
   const chunks: Uint8Array[] = [];
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
   }
   const joined = new Uint8Array(reader.total);
   let offset = 0;
@@ -112,12 +119,22 @@ export async function readResponseBytesBounded(res: Response, maxBytes: number):
   return joined;
 }
 
+/** Reads a response body with an early Content-Length check. */
+export async function readResponseBytesBounded(res: Response, maxBytes: number): Promise<Uint8Array> {
+  if (!res.body) return new Uint8Array(0);
+  if (declaredOverflow(res, maxBytes)) {
+    await cancelOverflow(res.body);
+    throw new ResponseTooLargeError(maxBytes);
+  }
+  return readBoundedBytes(res.body, maxBytes);
+}
+
 export const readResponseBytesBoundedEffect = Effect.fn("Egress.readResponseBytesBounded")(
   (response: Response, maxBytes: number) => Effect.tryPromise({
     try: (signal) => {
       if (!response.body || declaredOverflow(response, maxBytes)) return readResponseBytesBounded(response, maxBytes);
       const body = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>(), { signal });
-      return readResponseBytesBounded(new Response(body, { headers: response.headers }), maxBytes);
+      return readBoundedBytes(body, maxBytes);
     },
     catch: (error) => error instanceof ResponseTooLargeError
       ? new PayloadTooLargeError({ code: "payload_too_large", message: error.message })

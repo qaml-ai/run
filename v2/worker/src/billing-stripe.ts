@@ -12,7 +12,7 @@ import type { AutoTopUpAction } from "./auto-top-up.ts";
 import { BillingConfig } from "./effect/config-billing.ts";
 import { EgressHttpClient } from "./effect/egress.ts";
 import {
-  fromApiError, InternalDefectError, ProviderError, ServiceUnavailableError, toApiError, ValidationError, type DomainError,
+  domainFailure, InternalDefectError, ProviderError, ServiceUnavailableError, toApiError, ValidationError, type DomainError,
 } from "./effect/errors.ts";
 import { stripeLedgerRef } from "./stripe-ledger.ts";
 import type { TenantDO } from "./tenant-do.ts";
@@ -77,7 +77,7 @@ const tenantCall = <A>(run: () => Promise<A>) => Effect.tryPromise({
   try: run,
   catch: (cause) => {
     const api = extractApiError(cause);
-    return api ? fromApiError(new ApiError(api.status, api.code, api.message, api)) : internalError(cause);
+    return api ? domainFailure(cause) : internalError(cause);
   },
 });
 
@@ -400,28 +400,4 @@ export function withStripeBilling<A>(env: StripeEnv, effect: Effect.Effect<A, Do
     Effect.provide(StripeBillingService.layer.pipe(Layer.provide(Layer.mergeAll(config, EgressHttpClient.layer)))),
     Effect.mapError((error) => error instanceof Config.ConfigError ? unavailable() : error),
   );
-}
-
-function runStripe<A>(env: StripeEnv, effect: Effect.Effect<A, DomainError, StripeBillingService>): Promise<A> {
-  return Effect.runPromise(withStripeBilling(env, effect).pipe(
-    Effect.mapError((error) => {
-      return error._tag === "InternalDefectError" ? error.cause : toApiError(error);
-    }),
-  ));
-}
-
-export async function createStripeCheckout(env: Env, request: Request): Promise<StripeObject> {
-  const { authenticateRequest, assertTenantScope } = await import("./auth.ts");
-  const auth = await authenticateRequest(env, request);
-  assertTenantScope(auth, "billing:write", { disallowOAuth: true });
-  return runStripe(env, StripeBillingService.use((stripe) => stripe.createStripeCheckout(request, {
-    tenantId: auth.tenantId, publicUrl: env.VOICE_PUBLIC_URL,
-    prepareStripeCheckout: (input) => getTenantStub(env, auth.tenantId).prepareStripeCheckout(input),
-  })));
-}
-
-export async function handleStripeWebhook(env: Env, request: Request): Promise<{ received: true }> {
-  return runStripe(env, StripeBillingService.use((stripe) => stripe.handleStripeWebhook(
-    request, (tenantId) => getTenantStub(env, tenantId), env.STRIPE_AUTO_TOP_UP === "on",
-  )));
 }

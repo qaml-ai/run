@@ -4,7 +4,8 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
-import { ServiceUnavailableError, ValidationError, toApiError } from "./effect/errors.ts";
+import { domainFailure, runLegacy } from "./api/support.ts";
+import { ServiceUnavailableError, ValidationError, toApiError, type DomainError } from "./effect/errors.ts";
 import type { TenantDO } from "./tenant-do.ts";
 import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 import type { Env } from "./types.ts";
@@ -12,15 +13,27 @@ import type { Env } from "./types.ts";
 export const DEFAULT_BILLING_LIMIT = 50;
 export const MAX_BILLING_LIMIT = 200;
 
-export interface BillingActivityEntry {
-  id: string;
-  refId: string;
-  amountUsd: number;
-  kind: string;
-  note: string | null;
-  createdAt: number;
+export interface BillingActivityEntry extends ReturnType<typeof projectCreditLedger> {
   agentId?: string;
   agentKey?: string | null;
+}
+
+export type CreditLedgerRow = {
+  id: string;
+  ref_id: string;
+  amount_usd: number;
+  kind: string;
+  note: string | null;
+  created_at: number;
+};
+
+export const creditLedgerColumns = "id, ref_id, amount_usd, kind, note, created_at";
+
+export function projectCreditLedger(row: CreditLedgerRow) {
+  return {
+    id: row.id, refId: row.ref_id, amountUsd: Number(row.amount_usd),
+    kind: row.kind, note: row.note, createdAt: Number(row.created_at),
+  };
 }
 
 interface BillingActivityPage {
@@ -101,7 +114,7 @@ function lookupIds(sql: SqlStorage, select: string, ids: Set<string>): Map<strin
   return values;
 }
 
-function readActivity(
+export function readBillingActivity(
   sql: SqlStorage,
   { limit, before }: { limit: number; before?: number },
   ensureVoiceTables: () => void,
@@ -110,25 +123,15 @@ function readActivity(
   // early: it takes the time before reading its legacy infra credit), so rowid order is the ledger's time order, and
   // a rowid cursor seeks straight to its page. Ordering by created_at would scan and sort the whole ledger: it has no index of
   // its own, and adding one would cost a write on every charge.
-  const rows = sql.exec<{
-    seq: number;
-    id: string;
-    ref_id: string;
-    amount_usd: number;
-    kind: string;
-    note: string | null;
-    created_at: number;
-  }>(`SELECT rowid AS seq, id, ref_id, amount_usd, kind, note, created_at FROM credit_ledger
+  const rows = sql.exec<CreditLedgerRow & { seq: number }>(
+    `SELECT rowid AS seq, ${creditLedgerColumns} FROM credit_ledger
       ${before === undefined ? "" : "WHERE rowid < ?"} ORDER BY rowid DESC LIMIT ?`,
     ...(before === undefined ? [limit + 1] : [before, limit + 1]),
   ).toArray();
   const nextCursor = rows.length > limit ? encodeBillingCursor(rows[limit - 1].seq) : null;
   const voiceRows = new Map<BillingActivityEntry, string>();
   const recent = rows.slice(0, limit).map((row) => {
-    const entry: BillingActivityEntry = {
-      id: row.id, refId: row.ref_id, amountUsd: Number(row.amount_usd),
-      kind: row.kind, note: row.note, createdAt: Number(row.created_at),
-    };
+    const entry: BillingActivityEntry = projectCreditLedger(row);
     if (row.kind !== "usage" || !row.note) return entry;
     if (row.note.startsWith("voice:")) {
       const callId = voiceCallId(row.note);
@@ -155,67 +158,41 @@ function readActivity(
   return { recent, nextCursor };
 }
 
-class BillingActivityReadError extends Schema.TaggedError<BillingActivityReadError>()("BillingActivityReadError", {
-  cause: Schema.Unknown,
-}) {}
-
-const readError = (cause: unknown) => new BillingActivityReadError({ cause });
-
-type BillingViewError = BillingActivityReadError | ServiceUnavailableError | ValidationError;
-interface BillingActivityMethods {
-  readBillingActivity(...args: Parameters<typeof readActivity>): Effect.Effect<BillingActivityPage, BillingActivityReadError>;
-  readBillingView(env: Env, tenantId: string, input: { limit: number; cursor?: string }): Effect.Effect<BillingView, BillingViewError>;
-}
-
-const readBillingActivityEffect: BillingActivityMethods["readBillingActivity"] = Effect.fn(
-  "BillingActivity.readBillingActivity", { captureStackTrace: false },
-)(
-  (...args: Parameters<typeof readActivity>) => Effect.try({ try: () => readActivity(...args), catch: readError }),
-);
-
 /**
  * GET /v2/billing and Hosted MCP get_billing. An older TenantDO has no getBillingPage: the first page falls back to
  * its 50 newest entries without nextCursor (unknown), and a cursor is refused, since that object would ignore it and
  * answer page one again.
  */
-const readBillingViewEffect = Effect.fn("BillingActivity.readBillingView")(function*(
+export const readBillingViewEffect = Effect.fn("BillingActivity.readBillingView")(function*(
   env: Env, tenantId: string, input: { limit: number; cursor?: string },
-): Effect.fn.Return<BillingView, BillingViewError> {
+): Effect.fn.Return<BillingView, DomainError> {
   if (!isBillingLimit(input.limit)) return yield* limitError();
   if (billingCursor(input.cursor) === null) return yield* cursorError();
   yield* Effect.annotateCurrentSpan("billing.read_at_ms", yield* Clock.currentTimeMillis);
-  const tenant = yield* Effect.try({ try: () => getTenantStub(env, tenantId), catch: readError });
-  const page = Effect.tryPromise({ try: () => tenant.getBillingPage(input), catch: readError }).pipe(
-    Effect.catch(Effect.fnUntraced(function*(error: BillingActivityReadError) {
-      if (!isMissingRpcMethod(error.cause, "getBillingPage")) return yield* error;
+  const tenant = yield* Effect.try({ try: () => getTenantStub(env, tenantId), catch: domainFailure });
+  const page = Effect.tryPromise({ try: () => tenant.getBillingPage(input), catch: error => error }).pipe(
+    Effect.catch(Effect.fnUntraced(function*(error: unknown) {
+      if (!isMissingRpcMethod(error, "getBillingPage")) return yield* domainFailure(error);
       if (input.cursor !== undefined) return yield* new ServiceUnavailableError({
         code: "billing_paging_unavailable",
         message: "Paging billing activity isn't available on this account yet. Try again later today.",
       });
-      const legacy = yield* Effect.tryPromise({ try: () => tenant.getBillingSummary(), catch: readError });
+      const legacy = yield* Effect.tryPromise({ try: () => tenant.getBillingSummary(), catch: domainFailure });
       return { ...legacy, recent: legacy.recent.slice(0, input.limit) };
     })),
   );
   const [summary, infra] = yield* Effect.all([
-    page, Effect.tryPromise({ try: () => tenant.getInfraCredit(), catch: readError }),
+    page, Effect.tryPromise({ try: () => tenant.getInfraCredit(), catch: domainFailure }),
   ], { concurrency: 2 });
   return { ...summary, ...(infra ? { infraCreditUsd: infra.remainingUsd } : {}) };
 });
 
-export class BillingActivityService extends Context.Service<BillingActivityService, BillingActivityMethods>()("camelrun/BillingActivityService") {
-  static readonly layer = Layer.succeed(this)({
-    readBillingActivity: readBillingActivityEffect, readBillingView: readBillingViewEffect,
-  });
+export class BillingActivityService extends Context.Service<BillingActivityService, {
+  readBillingView: typeof readBillingViewEffect;
+}>()("camelrun/BillingActivityService") {
+  static readonly layer = Layer.succeed(this, { readBillingView: readBillingViewEffect });
 }
 
-export function readBillingActivity(
-  sql: SqlStorage, input: { limit: number; before?: number }, ensureVoiceTables: () => void,
-): BillingActivityPage {
-  return readActivity(sql, input, ensureVoiceTables);
-}
-
-export async function readBillingView(env: Env, tenantId: string, input: { limit: number; cursor?: string }): Promise<BillingView> {
-  return Effect.runPromise(readBillingViewEffect(env, tenantId, input).pipe(
-    Effect.mapError((error) => error instanceof BillingActivityReadError ? error.cause : toApiError(error)),
-  ));
+export function readBillingView(env: Env, tenantId: string, input: { limit: number; cursor?: string }): Promise<BillingView> {
+  return runLegacy(readBillingViewEffect(env, tenantId, input));
 }

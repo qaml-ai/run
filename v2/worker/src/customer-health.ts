@@ -22,13 +22,12 @@ import { json, legacy, webRequest } from "./api/support.ts";
 import { ANALYTICS_DATASET, DEFAULT_ACCOUNT_ID, OPS_ALERT_NOT_CONFIGURED, opsAlertDestination, sendOpsAlert } from "./canary.ts";
 import { BadRequestError, NotFoundError } from "./effect/errors.ts";
 import { isConfiguredFirstPartyTenant } from "./funding-guard.ts";
-import { getStaffDomains, isStaffAccount } from "./ops-metadata.ts";
+import { CONSOLE_ACCOUNTS_DO_NAME, getStaffDomains, isStaffAccount, mapOpsAccounts, opsIntegerParam } from "./ops-metadata.ts";
 import { loadRollupCustomerHealthEffect, opsReportSource } from "./ops-rollup.ts";
 import { getTenantStub, type OpsRegisteredTenant } from "./tenant-do.ts";
 import type { Env } from "./types.ts";
 
 const DAY_MS = 86_400_000;
-const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
 const ID = /^[A-Za-z0-9_.:@-]{1,200}$/;
 
@@ -388,18 +387,6 @@ export async function readBootTimes(env: Env, tenantIds: string[], days: number,
 
 // ---- Collection ----
 
-async function mapLimited<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
-  const out = new Array<R>(items.length);
-  let next = 0;
-  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (next < items.length) {
-      const index = next++;
-      out[index] = await fn(items[index]!);
-    }
-  }));
-  return out;
-}
-
 /**
  * Reads one account's agents (those with a run, newest run first, at most `agentLimit`) and merges their figures.
  * An agent whose AgentDO disagrees on the tenant is skipped. Null when the account does not exist.
@@ -423,7 +410,7 @@ export async function collectAccountRuns(env: Env, tenantId: string, since: numb
     .sort((a, b) => (b.latestRun?.at ?? 0) - (a.latestRun?.at ?? 0));
   const read = ran.slice(0, Math.max(0, agentLimit));
   const stats = emptyRunStats();
-  const results = await mapLimited(read, FANOUT, (agent) =>
+  const results = await mapOpsAccounts(read, FANOUT, (agent) =>
     getAgentStub(env, agent.id).getOpsHealthStats({ since, sequence: SEQUENCE }).catch(() => null));
   for (const result of results) {
     if (result && result.tenantId === tenantId) mergeAgentStats(stats, result);
@@ -456,6 +443,14 @@ export function exclusionOf(env: Env, reg: OpsRegisteredTenant, staffDomains: Se
   return null;
 }
 
+function healthEnvelope(now: number) {
+  return { schema_version: 1 as const, generated_at: new Date(now).toISOString() };
+}
+
+function bootStats(boot: BootTimes, tenantId: string) {
+  return boot.available ? boot.byTenant.get(tenantId) ?? { boots: 0, reused: 0, p50_ms: null, p95_ms: null } : null;
+}
+
 export async function buildAccountHealth(env: Env, tenantId: string, days: number, now = Date.now()): Promise<AdminCustomerHealthReport | null> {
   const since = now - days * DAY_MS;
   const [collected, registry, boot] = await Promise.all([
@@ -468,13 +463,12 @@ export async function buildAccountHealth(env: Env, tenantId: string, days: numbe
   const who = identityOf(tenantId, reg, collected.profile.createdAt, getStaffDomains(env));
   if (collected.profile.billingMode === "internal" || isConfiguredFirstPartyTenant(env, tenantId)) who.kind = "operator";
   return {
-    schema_version: 1,
-    generated_at: new Date(now).toISOString(),
+    ...healthEnvelope(now),
     mode: "account",
     window_days: days,
     sandbox_boot: boot.available ? { available: true } : { available: false, reason: boot.reason },
     accounts: [toCustomerHealth(who, collected.stats, collected.agents,
-      boot.available ? boot.byTenant.get(tenantId) ?? { boots: 0, reused: 0, p50_ms: null, p95_ms: null } : null, days, now,
+      bootStats(boot, tenantId), days, now,
       collected.firstApiRun)],
   };
 }
@@ -506,7 +500,7 @@ export async function buildNewCustomers(
   excluded.over_limit = Math.max(0, candidates.length - limit);
   const chosen = candidates.slice(0, limit);
   const share = Math.max(LIST_AGENT_FLOOR, Math.min(LIST_AGENT_LIMIT, Math.floor(LIST_AGENT_BUDGET / Math.max(1, chosen.length))));
-  const collected = await mapLimited(chosen, 4, async (reg) => {
+  const collected = await mapOpsAccounts(chosen, 4, async (reg) => {
     try {
       return { reg, result: await collectAccountRuns(env, reg.tenantId, since, share) };
     } catch {
@@ -523,14 +517,13 @@ export async function buildNewCustomers(
     const who = identityOf(reg.tenantId, reg, result.profile.createdAt, staffDomains);
     if (who.signedUpAt !== null && who.signedUpAt < since) continue;
     accounts.push(toCustomerHealth(who, result.stats, result.agents,
-      boot.available ? boot.byTenant.get(reg.tenantId) ?? { boots: 0, reused: 0, p50_ms: null, p95_ms: null } : null, days, now,
+      bootStats(boot, reg.tenantId), days, now,
       result.firstApiRun));
   }
   accounts.sort((a, b) => b.attention.score - a.attention.score ||
     (b.account.signed_up_at ?? "").localeCompare(a.account.signed_up_at ?? ""));
   return {
-    schema_version: 1,
-    generated_at: new Date(now).toISOString(),
+    ...healthEnvelope(now),
     mode: "new_customers",
     window_days: days,
     sandbox_boot: boot.available ? { available: true } : { available: false, reason: boot.reason },
@@ -580,15 +573,6 @@ export async function runCustomerAttentionMonitor(
 
 // ---- Route ----
 
-const intParam = Effect.fnUntraced(function*(raw: string | null, name: string, fallback: number, min: number, max: number) {
-  if (raw === null || raw === "") return fallback;
-  const value = Number(raw);
-  if (!Number.isSafeInteger(value) || value < min || value > max) {
-    return yield* new BadRequestError({ code: "invalid_request", message: `\`${name}\` must be an integer from ${min} to ${max}` });
-  }
-  return value;
-});
-
 /**
    * With `tenantId`: that account's figures over the last `days` days (default 30). Without: accounts that signed up
    * in the last `days` days (default 14), staff and operator accounts left out, most in need of a look first.
@@ -599,19 +583,15 @@ export const opsCustomerHealth = Effect.fn("CustomerHealth.report")(function*(en
   if (rawTenant) {
     const tenantId = rawTenant.trim();
     if (!ID.test(tenantId)) return yield* new BadRequestError({ code: "invalid_request", message: "`tenantId` must be an id" });
-    const days = yield* intParam(params.get("days"), "days", HEALTH_DAYS_DEFAULT, 1, HEALTH_DAYS_MAX);
+    const days = yield* opsIntegerParam(params.get("days"), "days", HEALTH_DAYS_DEFAULT, 1, HEALTH_DAYS_MAX);
     const report = yield* legacy(() => buildAccountHealth(env, tenantId, days));
     if (!report) return yield* new NotFoundError({ code: "account_not_found", message: "Account not found" });
     return json(report, 200, { "Cache-Control": "no-store" });
   }
-  const days = yield* intParam(params.get("days"), "days", NEW_CUSTOMER_DAYS_DEFAULT, 1, HEALTH_DAYS_MAX);
-  const limit = yield* intParam(params.get("limit"), "limit", NEW_CUSTOMER_LIMIT_DEFAULT, 1, NEW_CUSTOMER_LIMIT_MAX);
+  const days = yield* opsIntegerParam(params.get("days"), "days", NEW_CUSTOMER_DAYS_DEFAULT, 1, HEALTH_DAYS_MAX);
+  const limit = yield* opsIntegerParam(params.get("limit"), "limit", NEW_CUSTOMER_LIMIT_DEFAULT, 1, NEW_CUSTOMER_LIMIT_MAX);
   // The list reads the hourly ops rollup (ops-rollup.ts) unless reports read live, or `source=live` asks once.
-  const source = params.get("source");
-  if (source !== null && source !== "live" && source !== "d1") {
-    return yield* new BadRequestError({ code: "invalid_request", message: "`source` must be live or d1" });
-  }
-  if ((source ?? opsReportSource(env)) === "d1") {
+  if ((yield* opsReportSource(env, params.get("source") ?? undefined)) === "d1") {
     const report = yield* loadRollupCustomerHealthEffect(env, days, limit);
     return json(report, 200, { "Cache-Control": "no-store", "X-Ops-Report-Source": "d1", "X-Ops-Snapshot-At": report.snapshot!.as_of });
   }

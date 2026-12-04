@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { randomId } from "../crypto.ts";
-import { BadRequestError, runApiEffect } from "../effect/errors.ts";
+import { BadRequestError, runApiEffect, toApiError } from "../effect/errors.ts";
 import type { AlarmJobs } from "../lib/alarm-jobs.ts";
 import type { PiAgentEngine } from "../pi/agent-engine.ts";
 import { PI_ACTIVE_JOB } from "../pi/harness-host.ts";
@@ -201,7 +201,7 @@ export function makeAgentMaintenance(host: AgentMaintenanceHost) {
       yield* request(() => pushJob("camelrun:dream", "camelrun_dream", undefined, now + MAINTENANCE_BUSY_RETRY_MS));
       return;
     }
-    const latest = yield* request(() => host.engine().getLatestMessageMeta());
+    const latest = yield* host.engine().history.getLatestMessageMeta().pipe(Effect.mapError(toApiError));
     if (host.isDeleting()) return;
     yield* finishJob("dream", cfg.id, latest?.seq ?? null, () => host.engine().consolidateDream());
   });
@@ -228,7 +228,7 @@ export function makeAgentMaintenance(host: AgentMaintenanceHost) {
   }
 
   const dreamDueAt = Effect.fn("AgentMaintenance.dreamDueAt")(function*(idleSeconds: number) {
-    const latest = yield* Effect.promise(() => host.engine().getLatestMessageMeta());
+    const latest = yield* host.engine().history.getLatestMessageMeta().pipe(Effect.mapError(toApiError));
     if (!latest || !(latest.seq > lastCompleted.dream)) return undefined;
     return Math.max(latest.createdAt + idleSeconds * 1000, retryAfter("dream", latest.seq));
   });
@@ -236,7 +236,7 @@ export function makeAgentMaintenance(host: AgentMaintenanceHost) {
   const idleCompactionCandidate = Effect.fn("AgentMaintenance.compactionCandidate")(function*(cfg: AgentConfig) {
     const options = cfg.compactOnIdle;
     if (!options?.enabled || !(options.idleSeconds > 0) || host.activeRunId() || hasQueuedRun(host.sql())) return undefined;
-    const state = yield* Effect.promise(() => host.engine().getIdleCompactionState(cfg));
+    const state = yield* host.engine().compaction.getIdleCompactionState().pipe(Effect.mapError(toApiError));
     if (!state || !(state.latestSeq > lastCompleted.idle_compact)) return undefined;
     return {
       latestAt: state.latestAt,

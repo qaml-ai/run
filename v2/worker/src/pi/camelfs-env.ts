@@ -1,8 +1,5 @@
 import { Buffer } from "node:buffer";
 import type { Context } from "@earendil-works/chord/context";
-import * as Clock from "effect/Clock";
-import * as Effect from "effect/Effect";
-import * as Schema from "effect/Schema";
 import {
   err,
   ExecutionError,
@@ -16,7 +13,6 @@ import {
   type FileListEntry,
   type FileListing,
   type Result,
-  type ShellExecResult,
   type TextLine,
   type TextLineReader,
 } from "@earendil-works/pi-durable/env";
@@ -32,10 +28,12 @@ import {
   type CamelFsVmInfo,
   type CamelFsWriteRequest,
 } from "../camelfs.ts";
+import { MAX_EXEC_TIMEOUT_S } from "../camelfs/container-daemon.ts";
+import { repoRelativePath, WORKSPACE_ROOT } from "../camelfs/objects.ts";
 import { randomId } from "../crypto.ts";
 import { imageHeader, imageIntact } from "../lib/image-header.ts";
 import { type NetworkPolicy } from "../lib/network-policy.ts";
-import { vmEgressKey, type EgressSecretBinding } from "../lib/egress-secrets.ts";
+import { type EgressSecretBinding } from "../lib/egress-secrets.ts";
 import { assertSandboxPolicyConfirmed, sandboxPolicyKey, sandboxPolicyKeys } from "../lib/sandbox-policy.ts";
 import { deploymentVmSize, isVmSize, VM_SIZES, vmSizeKey, type VmSize } from "../lib/vm-size.ts";
 
@@ -58,23 +56,8 @@ export function billedInstanceType(
   return VM_SIZES[0];
 }
 import { getSkillStore, SKILL_SLUG_REGEX, type SkillRecord } from "../skills.ts";
-import { deniesRemove, deniesWrite, hasWorkspacePolicy, isRestricted, workspaceAccessKey, type WorkspaceAccess } from "../lib/workspace-access.ts";
+import { deniesRemove, deniesWrite, hasWorkspacePolicy, isRestricted, type WorkspaceAccess } from "../lib/workspace-access.ts";
 import { extractApiError, type Env } from "../types.ts";
-
-/** Longest bash command the platform runs (matches camelfs/lineage-do.ts MAX_EXEC_TIMEOUT_S); bounds what a model can ask for. */
-const MAX_VM_EXEC_TIMEOUT_S = 1170;
-
-class CamelFsOperationError extends Schema.TaggedError<CamelFsOperationError>()("CamelFsOperationError", {
-  cause: Schema.Defect(),
-}) {}
-
-const callCamelFs = <A>(call: () => A | PromiseLike<A>) =>
-  Effect.tryPromise({ try: async () => call(), catch: (cause) => new CamelFsOperationError({ cause }) });
-
-const executeVm = Effect.fn("CamelFs.execVm")(
-  (client: CamelFsClientLike, vmId: string, lineage: string, req: CamelFsVmExecRequest) =>
-    callCamelFs(() => client.execVm(vmId, lineage, req)),
-);
 
 const INLINE_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 const encoder = new TextEncoder();
@@ -245,7 +228,6 @@ export async function writeWorkspaceFiles(
   return result;
 }
 
-const WORKSPACE_ROOT = "/workspace";
 const SKILLS_ROOT = "/.skills";
 const TMP_ROOT = "/tmp";
 
@@ -305,14 +287,6 @@ export function isVirtualSkillsPath(canonicalPath: string): boolean {
 
 export function isTempScratchPath(canonicalPath: string): boolean {
   return withinPath(canonicalPath, TMP_ROOT);
-}
-
-function toRepoRelativePath(canonicalPath: string): string {
-  if (canonicalPath === WORKSPACE_ROOT) return "";
-  if (canonicalPath.startsWith(`${WORKSPACE_ROOT}/`)) {
-    return canonicalPath.slice(`${WORKSPACE_ROOT}/`.length);
-  }
-  return canonicalPath.replace(/^\/+/, "");
 }
 
 function basenameOf(path: string): string {
@@ -483,7 +457,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
     if (isTempScratchPath(canonicalPath) || isVirtualSkillsPath(canonicalPath)) return null;
     const access = opts.getWorkspaceAccess?.();
     if (!isRestricted(access)) return null;
-    const rel = toRepoRelativePath(canonicalPath);
+    const rel = repoRelativePath(canonicalPath);
     if (!(removal ? deniesRemove(access, rel) : deniesWrite(access, rel))) return null;
     return new FileError(
       "permission_denied",
@@ -625,7 +599,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
       return ok({ bytes: entry.bytes, mtimeMs: entry.mtimeMs, name: basenameOf(canonicalPath) });
     }
 
-    const repoPath = toRepoRelativePath(canonicalPath);
+    const repoPath = repoRelativePath(canonicalPath);
     if (!repoPath) {
       return err(new FileError("is_directory", "Path refers to workspace root", canonicalPath));
     }
@@ -684,7 +658,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
       return ok(undefined);
     }
 
-    const repoPath = toRepoRelativePath(canonicalPath);
+    const repoPath = repoRelativePath(canonicalPath);
     if (!repoPath) {
       return err(new FileError("is_directory", "Cannot write directly to workspace root", canonicalPath));
     }
@@ -750,7 +724,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
 
     // Check if directory exists in CamelFS
     try {
-      const listing = await listRepo(toRepoRelativePath(canonicalPath));
+      const listing = await listRepo(repoRelativePath(canonicalPath));
       if (listing.entries.length > 0) {
         return ok(directoryInfo(canonicalPath));
       }
@@ -816,7 +790,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
     }
 
     try {
-      const listing = await listRepo(toRepoRelativePath(canonicalPath));
+      const listing = await listRepo(repoRelativePath(canonicalPath));
       const out: FileInfo[] = listing.entries.map((entry) => ({
         name: basenameOf(entry.path),
         path: `${WORKSPACE_ROOT}/${entry.path.replace(/^\/+/, "")}`,
@@ -901,7 +875,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
       const merged = new Uint8Array(prev.byteLength + add.byteLength);
       merged.set(prev, 0);
       merged.set(add, prev.byteLength);
-      return writeCamelFile(canonical, merged, `append ${toRepoRelativePath(canonical)}`);
+      return writeCamelFile(canonical, merged, `append ${repoRelativePath(canonical)}`);
     },
 
     async truncateFile(path: string, size: number, _context: Context): Promise<Result<void, FileError>> {
@@ -914,7 +888,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
       const targetSize = Math.max(0, Math.floor(size));
       const next = new Uint8Array(targetSize);
       next.set(existing.value.bytes.subarray(0, Math.min(targetSize, existing.value.bytes.byteLength)));
-      return writeCamelFile(canonical, next, `truncate ${toRepoRelativePath(canonical)}`);
+      return writeCamelFile(canonical, next, `truncate ${repoRelativePath(canonical)}`);
     },
 
     async flushFile(_path: string, _context: Context): Promise<Result<void, FileError>> {
@@ -940,8 +914,8 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
       const denial = readOnlyDenial(from, true) ?? readOnlyDenial(to);
       if (denial) return err(denial);
       try {
-        const fromRel = toRepoRelativePath(from);
-        const toRel = toRepoRelativePath(to);
+        const fromRel = repoRelativePath(from);
+        const toRel = repoRelativePath(to);
         return await writeRepo({
           message: `rename ${fromRel} -> ${toRel}`,
           moves: [{ from: fromRel, to: toRel }],
@@ -983,7 +957,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
       }
 
       try {
-        const repoPath = toRepoRelativePath(canonical);
+        const repoPath = repoRelativePath(canonical);
         const listing = await listRepo(repoPath, true);
         const basePrefix = repoPath ? `${repoPath.replace(/\/+$/, "")}/` : "";
         return ok(limitListing(listing.entries, maxEntries, (item) => {
@@ -1037,7 +1011,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         return ok(undefined);
       }
 
-      const repoPath = toRepoRelativePath(canonical);
+      const repoPath = repoRelativePath(canonical);
       if (!repoPath) {
         return err(new FileError("permission_denied", "Cannot remove workspace root", canonical));
       }
@@ -1083,23 +1057,21 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
             .join(" ")
         : String(command);
 
-      const operation = Effect.gen(function*(): Effect.gen.Return<Result<ShellExecResult, ExecutionError>, CamelFsOperationError> {
+      try {
         const network = opts.getNetwork?.();
         const egressSecrets = opts.getEgressSecrets?.() ?? [];
         // Refused before any repository or VM work: a limited agent never runs a command with open egress, and an
         // agent with vault environment variables only runs behind the gateway that substitutes them.
         if (network || egressSecrets.length) cfs.assertCanLimitNetwork?.();
-        const waitStartedAt = yield* Clock.currentTimeMillis;
-        const { repoId, lineage, branch } = yield* callCamelFs(getRepoInfo);
-        const repoMs = (yield* Clock.currentTimeMillis) - waitStartedAt;
+        const waitStartedAt = Date.now();
+        const { repoId, lineage, branch } = await getRepoInfo();
+        const repoMs = Date.now() - waitStartedAt;
         let bootServerMs: number | undefined;
 
         const access = opts.getWorkspaceAccess?.();
-        const envWaitStartedAt = yield* Clock.currentTimeMillis;
-        const environment = opts.resolveEnvironment
-          ? (yield* callCamelFs(() => opts.resolveEnvironment!())) ?? null
-          : null;
-        const environmentWaitMs = environment ? (yield* Clock.currentTimeMillis) - envWaitStartedAt : 0;
+        const envWaitStartedAt = Date.now();
+        const environment = await opts.resolveEnvironment?.() ?? null;
+        const environmentWaitMs = environment ? Date.now() - envWaitStartedAt : 0;
         // The agent's own instance type (absent: the deployment's default), applied when its VM boots.
         const size = opts.getInstanceType?.() ?? null;
         const vmAccess = {
@@ -1112,24 +1084,24 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         // was booted under the same one (a cache entry from before policies counts as unrestricted and writable).
         const policy = sandboxPolicyKeys(network, access, environment?.envKey, vmSizeKey(size), egressSecrets);
         const policyKey = sandboxPolicyKey(policy);
-        const bootVm = () => callCamelFs(() => cfs.ensureVm({
+        const bootVm = () => cfs.ensureVm({
           lineage,
           ref: branch,
           holder: opts.agentId,
           leaseS: 600,
           ...(network ? { network } : {}),
           ...vmAccess,
-        }));
+        });
         const saveVm = (booted: CamelFsVmInfo) => {
           assertSandboxPolicyConfirmed("the workspace VM", policy, booted);
           opts.saveVmSession?.(branch, booted.vmId, booted.leaseExpiresAt, policyKey);
         };
         let session = opts.getVmSession?.(branch, policyKey) ?? null;
         let bootMs = 0;
-        if (!session || session.leaseExpiresAt <= (yield* Clock.currentTimeMillis) + 5_000) {
-          const bootStartedAt = yield* Clock.currentTimeMillis;
-          const booted = yield* bootVm();
-          bootMs = (yield* Clock.currentTimeMillis) - bootStartedAt;
+        if (!session || session.leaseExpiresAt <= Date.now() + 5_000) {
+          const bootStartedAt = Date.now();
+          const booted = await bootVm();
+          bootMs = Date.now() - bootStartedAt;
           bootServerMs = booted.serverMs;
           session = { vmId: booted.vmId, leaseExpiresAt: booted.leaseExpiresAt };
           saveVm(booted);
@@ -1151,11 +1123,10 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           command: commandStr,
           ...(options?.cwd && options.cwd !== WORKSPACE_ROOT ? { cwd: options.cwd } : {}),
           ...(options?.env && Object.keys(options.env).length > 0 ? { env: options.env } : {}),
-          timeoutS: options?.timeout ? Math.min(Math.ceil(options.timeout), MAX_VM_EXEC_TIMEOUT_S) : 60,
-          networkKey: vmEgressKey(network, egressSecrets),
-          accessKey: workspaceAccessKey(access),
-          envKey: environment?.envKey ?? "",
-          sizeKey: vmSizeKey(size),
+          timeoutS: options?.timeout ? Math.min(Math.ceil(options.timeout), MAX_EXEC_TIMEOUT_S) : 60,
+          ...policy,
+          envKey: policy.envKey ?? "",
+          sizeKey: policy.sizeKey ?? "",
           commit: {
             author: `agent:${opts.agentId}`,
             message: `bash: ${commandStr.slice(0, 72)}`,
@@ -1165,12 +1136,10 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
 
         opts.onVmExecStart?.(execRequest.timeoutS ?? 60);
         let execRes: CamelFsVmExecResult;
-        const execStartedAt = yield* Clock.currentTimeMillis;
-        const executed = yield* Effect.result(executeVm(cfs, session.vmId, lineage, execRequest));
-        if (executed._tag === "Success") {
-          execRes = executed.success;
-        } else {
-          const execErr = executed.failure.cause;
+        const execStartedAt = Date.now();
+        try {
+          execRes = await cfs.execVm(session.vmId, lineage, execRequest);
+        } catch (execErr) {
           const apiErr = extractApiError(execErr);
           if (!apiErr || apiErr.status >= 500) {
             opts.clearVmSession?.(branch, session.vmId);
@@ -1187,9 +1156,9 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           // the command, and a new boot starts from the last committed workspace, so retry once.
           if (apiErr.status === 410 && (apiErr.code === "vm_stopped" || apiErr.code === "vm_lost")) {
             opts.clearVmSession?.(branch, session.vmId);
-            const booted = yield* bootVm();
+            const booted = await bootVm();
             saveVm(booted);
-            execRes = yield* executeVm(cfs, booted.vmId, lineage, execRequest);
+            execRes = await cfs.execVm(booted.vmId, lineage, execRequest);
           } else {
             return err(
               new ExecutionError(
@@ -1203,7 +1172,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
 
         // Where a command's wait goes: the repository, the boot (and its RPC hop), the exec (and its hop). The hops are
         // the caller's wait minus the lineage DO's own time (serverMs), so no two clocks are compared.
-        const execMs = (yield* Clock.currentTimeMillis) - execStartedAt;
+        const execMs = Date.now() - execStartedAt;
         console.log(JSON.stringify({
           event: "camelfs_bash_timing",
           agentId: opts.agentId,
@@ -1214,16 +1183,13 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           execMs,
           ...(execRes.serverMs !== undefined ? { execHopMs: Math.max(0, execMs - execRes.serverMs) } : {}),
           commandMs: execRes.durationMs,
-          totalMs: (yield* Clock.currentTimeMillis) - waitStartedAt,
+          totalMs: Date.now() - waitStartedAt,
         }));
         opts.onVmBillableMs?.(execRes.billableMs || execRes.durationMs || 0, billedInstanceType(execRes, size, opts.env));
         if (execRes.commit?.filesChanged?.length) {
           opts.onFilesChanged?.(execRes.commit.filesChanged);
         }
-        const commit = execRes.commit?.commit;
-        if (commit && opts.onRepoCommit) {
-          yield* callCamelFs(() => opts.onRepoCommit!(repoId, commit));
-        }
+        if (execRes.commit?.commit) await opts.onRepoCommit?.(repoId, execRes.commit.commit);
 
         if (execRes.commit?.error) {
           // The command ran, but its file changes are not committed yet. They are still in the live
@@ -1258,12 +1224,9 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
             combinedBytes > options.spill.afterBytes ||
             lineCount > options.spill.afterLines
           ) {
-            const tmpFile = yield* callCamelFs(() => envObj.createTempFile(
-              { prefix: "pi-bash-", suffix: ".log" },
-              context,
-            ));
+            const tmpFile = await envObj.createTempFile({ prefix: "pi-bash-", suffix: ".log" }, context);
             if (tmpFile.ok) {
-              yield* callCamelFs(() => envObj.writeFile(tmpFile.value, combined, context));
+              await envObj.writeFile(tmpFile.value, combined, context);
               spillPath = tmpFile.value;
             }
           }
@@ -1282,12 +1245,6 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           exitCode: execRes.exitCode,
           ...(spillPath ? { spillPath } : {}),
         });
-      });
-      try {
-        return await Effect.runPromise(operation.pipe(
-          Effect.mapError(error => error.cause),
-          Effect.withSpan("CamelFs.execute"),
-        ));
       } catch (error) {
         return err(
           new ExecutionError(

@@ -1,6 +1,8 @@
 import { Buffer } from "node:buffer";
+import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { toApiError } from "./effect/errors.ts";
 import { browserRunQuickAction, type QuickActionName } from "./bindings/browser.ts";
 import { cdpQuickAction, type CdpEndpoint, type CdpSocketOpener } from "./lib/cdp.ts";
 import { imageHeader, imageIntact } from "./lib/image-header.ts";
@@ -223,7 +225,7 @@ export const BROWSER_PRICE_USD_PER_HOUR: Record<BrowserEngine, number> = {
  */
 export const BROWSER_TENANT_SESSION_LIMIT_DEFAULT = 20;
 
-export interface BrowserLimitEffect {
+export interface BrowserLimitChange {
   /** The change needs `confirm: true` (and a reason). */
   requiresConfirmation: boolean;
   /** Sessions open now, across the tenant's agents. */
@@ -237,7 +239,7 @@ export interface BrowserLimitEffect {
  * What a new browser session cap would refuse: 0 refuses every `browser_open` on the tenant, and a cap under the
  * sessions open now refuses new ones until enough close. Either needs confirmation; `null` is the default cap.
  */
-export function browserLimitEffect(current: { open: number; limit: number }, next: number | null): BrowserLimitEffect {
+export function browserLimit(current: { open: number; limit: number }, next: number | null): BrowserLimitChange {
   const after = next ?? BROWSER_TENANT_SESSION_LIMIT_DEFAULT;
   const parts: string[] = [];
   if (after === 0) {
@@ -305,7 +307,9 @@ export function cloudflareBrowserProvider(env: BrowserEnv, options: { defaultEng
       resolveBrowserEngine(requested === undefined || requested === null || requested === "" ? options.defaultEngine : requested, env),
     quickAction: (action, payload, engine) =>
       // Kitesurf is `browser: "kitesurf"`; Chromium leaves `browser` out (Browser Run rejects any other value).
-      browserRunQuickAction(env, action, engine === "kitesurf" ? { ...payload, browser: "kitesurf" } : payload),
+      Effect.runPromise(browserRunQuickAction(env, action, engine === "kitesurf" ? { ...payload, browser: "kitesurf" } : payload).pipe(
+        Effect.mapError((error) => error._tag === "BrowserBindingError" ? error.cause : toApiError(error)),
+      )),
   };
 }
 
@@ -791,6 +795,17 @@ export function isBrowserToolName(name: string): name is BrowserToolName {
   return (BROWSER_TOOL_NAMES as readonly string[]).includes(name);
 }
 
+const quickActionEngine = {
+  type: "string",
+  enum: ["kitesurf", "chromium"],
+  description: "Browser Run engine (default: the agent's browser.engine, else kitesurf); leave out on an agent with its own (cdp) browser",
+};
+const quickActionWaitUntil = { type: "string", enum: ["domcontentloaded", "load", "networkidle0", "networkidle2"] };
+const quickActionViewport = {
+  type: "object",
+  properties: { width: { type: "number" }, height: { type: "number" } },
+};
+
 export const BROWSER_TOOL_SCHEMAS: LlmToolSchema[] = [
   {
     name: "browser_markdown",
@@ -800,8 +815,8 @@ export const BROWSER_TOOL_SCHEMAS: LlmToolSchema[] = [
       type: "object",
       properties: {
         url: { type: "string", description: "Public http:// or https:// URL to render" },
-        engine: { type: "string", enum: ["kitesurf", "chromium"], description: "Browser Run engine (default: the agent's browser.engine, else kitesurf); leave out on an agent with its own (cdp) browser" },
-        waitUntil: { type: "string", enum: ["domcontentloaded", "load", "networkidle0", "networkidle2"] },
+        engine: quickActionEngine,
+        waitUntil: quickActionWaitUntil,
         waitForSelector: { type: "string", description: "Optional CSS selector to wait for before extraction" },
         maxChars: { type: "number", description: "Maximum Markdown characters to return (default: 32000)" },
         timeoutMs: { type: "number", description: "Navigation timeout in milliseconds (1000-60000)" },
@@ -818,19 +833,13 @@ export const BROWSER_TOOL_SCHEMAS: LlmToolSchema[] = [
       properties: {
         url: { type: "string", description: "Public http:// or https:// URL to screenshot" },
         path: { type: "string", description: "Optional repository path to save the screenshot (e.g. screenshots/page.png)" },
-        engine: { type: "string", enum: ["kitesurf", "chromium"], description: "Browser Run engine (default: the agent's browser.engine, else kitesurf); leave out on an agent with its own (cdp) browser" },
+        engine: quickActionEngine,
         fullPage: { type: "boolean", description: "Capture the full scrollable page instead of the viewport" },
         selector: { type: "string", description: "Optional CSS selector of a specific element to screenshot" },
         format: { type: "string", enum: ["png", "jpeg", "webp"], description: "Image format (default: png)" },
         quality: { type: "number", description: "Compression quality (1-100) for jpeg/webp" },
-        viewport: {
-          type: "object",
-          properties: {
-            width: { type: "number" },
-            height: { type: "number" },
-          },
-        },
-        waitUntil: { type: "string", enum: ["domcontentloaded", "load", "networkidle0", "networkidle2"] },
+        viewport: quickActionViewport,
+        waitUntil: quickActionWaitUntil,
         waitForSelector: { type: "string" },
         timeoutMs: { type: "number" },
       },
@@ -851,17 +860,11 @@ export const BROWSER_TOOL_SCHEMAS: LlmToolSchema[] = [
           description: "Page formats to capture (default: ['markdown', 'accessibilityTree'])",
         },
         path: { type: "string", description: "Optional repository path to save the screenshot when 'screenshot' format is included" },
-        engine: { type: "string", enum: ["kitesurf", "chromium"], description: "Browser Run engine (default: the agent's browser.engine, else kitesurf); leave out on an agent with its own (cdp) browser" },
+        engine: quickActionEngine,
         fullPage: { type: "boolean" },
         format: { type: "string", enum: ["png", "jpeg", "webp"] },
-        viewport: {
-          type: "object",
-          properties: {
-            width: { type: "number" },
-            height: { type: "number" },
-          },
-        },
-        waitUntil: { type: "string", enum: ["domcontentloaded", "load", "networkidle0", "networkidle2"] },
+        viewport: quickActionViewport,
+        waitUntil: quickActionWaitUntil,
         waitForSelector: { type: "string" },
         maxChars: { type: "number" },
         timeoutMs: { type: "number" },
@@ -891,8 +894,8 @@ export const BROWSER_TOOL_SCHEMAS: LlmToolSchema[] = [
         excludeExternalLinks: { type: "boolean", description: "For mode='links': exclude external domains" },
         root: { type: "string", description: "For mode='accessibilityTree': CSS selector scoping the ARIA subtree" },
         interestingOnly: { type: "boolean", description: "For mode='accessibilityTree': prune non-semantic nodes" },
-        engine: { type: "string", enum: ["kitesurf", "chromium"], description: "Browser Run engine (default: the agent's browser.engine, else kitesurf); leave out on an agent with its own (cdp) browser" },
-        waitUntil: { type: "string", enum: ["domcontentloaded", "load", "networkidle0", "networkidle2"] },
+        engine: quickActionEngine,
+        waitUntil: quickActionWaitUntil,
         waitForSelector: { type: "string" },
         maxChars: { type: "number" },
         timeoutMs: { type: "number" },

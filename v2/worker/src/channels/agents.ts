@@ -1,7 +1,7 @@
 import { getAgentStub } from "../agent-do.ts";
 import { assertAgentPolicyStored, assertAgentPolicySupported, resolveAgentPolicy } from "../lib/agent-policy.ts";
 import { openConfigHeaders } from "../lib/tool-header-seal.ts";
-import { mintAgentToken, randomId, sealSecret, sha256Hex, vaultSecret } from "../crypto.ts";
+import { mintSealedAgentToken, randomId, sha256Hex } from "../crypto.ts";
 import { languageInput } from "../lib/language.ts";
 import { concreteModelId } from "../pi/models.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
@@ -100,8 +100,7 @@ export async function ensureChannelAgent(
   await assertAgentPolicySupported(agentStub, policy);
 
   if (!existing) {
-    const { token, tokenHash } = await mintAgentToken(channel.tenantId, agentId);
-    const sealedToken = await sealSecret(token, vaultSecret(env));
+    const { tokenHash, sealedToken } = await mintSealedAgentToken(env, channel.tenantId, agentId);
     await tenantStub.upsertAgentIndex({
       id: agentId, key: agentKey, tokenHash, sealedToken, repoId, branch, definitionSlug: channel.definition,
       model: followsDefault ? "camelrun/default" : config.model!, keyScope: config.keyScope,

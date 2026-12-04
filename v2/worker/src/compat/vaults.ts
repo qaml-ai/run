@@ -29,9 +29,8 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type { HttpServerResponse } from "effect/http";
-import { legacy } from "../api/support.ts";
 import { openSecretBound, sealSecretBound, vaultSecret } from "../crypto.ts";
-import { isDomainError, toApiError } from "../effect/errors.ts";
+import { isDomainError, unwrapDomainError } from "../effect/errors.ts";
 import {
   MAX_EGRESS_SECRETS,
   newEgressPlaceholder,
@@ -42,11 +41,12 @@ import {
   type InjectionLocation,
 } from "../lib/egress-secrets.ts";
 import { assertSafeWebhookUrl } from "../lib/webhook-url.ts";
-import type { getTenantStub } from "../tenant-do.ts";
-import type { Env, McpServerSpec } from "../types.ts";
+import type { getTenantStub } from "../tenant-rpc.ts";
+import { ApiError, extractApiError, type Env, type McpServerSpec } from "../types.ts";
+import { compatCall } from "./io.ts";
 import { isCompatId, isObject, type Json } from "./schema.ts";
 import {
-  askVaultOAuthTokenEffect,
+  askVaultOAuthToken,
   clientSecretAad,
   credentialAad,
   credentialNamespace,
@@ -130,14 +130,14 @@ export const envKeyOf = (secretName: string) => `env:${secretName}`;
 const isEnvCredential = (c: CredentialRecord) => c.auth_type === "environment_variable";
 const CAS_ATTEMPTS = 5;
 
-/** Preserve the original legacy error at Promise and Anthropic envelope boundaries. */
+/** Recover structured RPC errors for the Anthropic facade and direct callers. */
 export function vaultFailureCause(error: unknown): unknown {
-  if (!isDomainError(error)) return error;
-  if (error._tag === "InternalDefectError" && error.code === "internal_error" && error.legacyStatus === undefined) return error.cause;
-  return toApiError(error);
+  if (isDomainError(error)) return unwrapDomainError(error);
+  const fields = extractApiError(error);
+  return fields && !(error instanceof ApiError) ? new ApiError(fields.status, fields.code, fields.message, fields) : error;
 }
 
-export function runVault<A>(effect: Effect.Effect<A, Error>): Promise<A> {
+export function runVault<A>(effect: Effect.Effect<A, unknown>): Promise<A> {
   return Effect.runPromise(Effect.mapError(effect, vaultFailureCause));
 }
 
@@ -225,35 +225,30 @@ export function parseCredentialNetworking(s: VaultScope, raw: unknown, param: st
 // ---- Vaults ----
 
 const putVaultEffect = Effect.fn("Vault.put")(function*(s: VaultScope, vault: VaultRecord) {
-  yield* legacy(() => s.tenant.compatPut(nsVault(s), vault.id, { vault }));
+  yield* compatCall(() => s.tenant.compatPut(nsVault(s), vault.id, { vault }));
 });
 
 const findVaultEffect = Effect.fn("Vault.find")(function*(s: VaultScope, id: string) {
-  const doc = yield* legacy(() => s.tenant.compatGet(nsVault(s), id));
+  const doc = yield* compatCall(() => s.tenant.compatGet(nsVault(s), id));
   return doc ? (doc.vault as VaultRecord) : null;
 });
 
-export async function getVault(s: VaultScope, id: string): Promise<VaultRecord> {
-  return runVault(getVaultEffect(s, id));
+export function getVault(s: VaultScope, id: string): Promise<VaultRecord> {
+  return runVault(readVault(s, id));
 }
 
-export const getVaultEffect = Effect.fn("Vault.get")(function*(s: VaultScope, id: string) {
+export const readVault = Effect.fn("Vault.get")(function*(s: VaultScope, id: string) {
   const vault = yield* findVaultEffect(s, id);
   if (!vault) return yield* Effect.fail(s.errors.notFound("vault", id));
   return vault;
 });
 
 type ListOptions = { limit: number; after?: string; afterId?: string | null; order: "asc" | "desc" };
-const listVaultsEffect = Effect.fn("Vault.list")(function*(s: VaultScope, opts: ListOptions) {
-  const page = yield* legacy(() => s.tenant.compatList(nsVault(s), opts));
-  return { items: page.docs.map((d) => d.vault as VaultRecord), next: page.next };
-});
-
 const allCredentials = Effect.fn("Vault.allCredentials")(function*(s: VaultScope, vaultId: string) {
   const out: CredentialRecord[] = [];
   let after: string | undefined;
   for (let i = 0; i < 50; i++) {
-    const page = yield* legacy(() => s.tenant.compatList(nsCredential(s), { parent: vaultId, limit: 100, after, order: "asc" }));
+    const page = yield* compatCall(() => s.tenant.compatList(nsCredential(s), { parent: vaultId, limit: 100, after, order: "asc" }));
     for (const d of page.docs) out.push(d.credential as CredentialRecord);
     if (!page.next) break;
     after = page.next;
@@ -268,9 +263,9 @@ const liveCredentials = Effect.fn("Vault.liveCredentials")(function*(s: VaultSco
 });
 
 /** Archives the vault and each active credential in it (secrets purged), as Anthropic's archive cascades. */
-export const archiveVaultEffect = Effect.fn("Vault.archive")(function*(s: VaultScope, vault: VaultRecord) {
+export const archiveVault = Effect.fn("Vault.archive")(function*(s: VaultScope, vault: VaultRecord) {
   if (vault.archived_at) return vault;
-  for (const c of yield* allCredentials(s, vault.id)) if (!c.archived_at) yield* archiveCredentialEffect(s, c);
+  for (const c of yield* allCredentials(s, vault.id)) if (!c.archived_at) yield* archiveCredential(s, c);
   const next = { ...vault, archived_at: yield* Clock.currentTimeMillis, updated_at: yield* Clock.currentTimeMillis };
   yield* putVaultEffect(s, next);
   return next;
@@ -279,25 +274,20 @@ export const archiveVaultEffect = Effect.fn("Vault.archive")(function*(s: VaultS
 /** Deletes the vault and every credential in it. */
 const deleteVaultEffect = Effect.fn("Vault.delete")(function*(s: VaultScope, vault: VaultRecord) {
   for (const c of yield* allCredentials(s, vault.id)) yield* deleteCredentialEffect(s, c);
-  yield* legacy(() => s.tenant.compatDelete(nsVault(s), vault.id));
+  yield* compatCall(() => s.tenant.compatDelete(nsVault(s), vault.id));
 });
 
 // ---- Credentials ----
 
-export const getCredentialEffect = Effect.fn("Vault.getCredential")(function*(s: VaultScope, vaultId: string, id: string) {
-  const doc = yield* legacy(() => s.tenant.compatGet(nsCredential(s), id));
+export const getCredential = Effect.fn("Vault.getCredential")(function*(s: VaultScope, vaultId: string, id: string) {
+  const doc = yield* compatCall(() => s.tenant.compatGet(nsCredential(s), id));
   const cred = doc ? (doc.credential as CredentialRecord) : null;
   if (!cred || cred.vault_id !== vaultId) return yield* Effect.fail(s.errors.notFound("credential", id));
   return cred;
 });
 
-const listCredentialsEffect = Effect.fn("Vault.listCredentials")(function*(s: VaultScope, vaultId: string, opts: ListOptions) {
-  const page = yield* legacy(() => s.tenant.compatList(nsCredential(s), { ...opts, parent: vaultId }));
-  return { items: page.docs.map((d) => d.credential as CredentialRecord), next: page.next };
-});
-
 const putCredential = Effect.fn("Vault.putCredential")(function*(s: VaultScope, cred: CredentialRecord) {
-  yield* legacy(() => s.tenant.compatPut(nsCredential(s), cred.id, { credential: cred }, cred.vault_id));
+  yield* compatCall(() => s.tenant.compatPut(nsCredential(s), cred.id, { credential: cred }, cred.vault_id));
 });
 
 /** An `mcp_oauth` credential's secrets and settings as given on create. */
@@ -403,8 +393,7 @@ export function renderRefresh(c: CredentialRecord): Record<string, unknown> | nu
  * updates, 24 h). Older code would store the credential but could never refresh it, so it is refused, retryably.
  */
 const assertVaultOAuthSupportedEffect = Effect.fn("Vault.assertOAuthSupported")(function*(s: VaultScope) {
-  const tenant = s.tenant as unknown as { vaultOAuthSupport?: () => Promise<{ version: number }> };
-  const support = yield* legacy(() => tenant.vaultOAuthSupport?.()).pipe(Effect.orElseSucceed(() => null));
+  const support = yield* compatCall(() => s.tenant.vaultOAuthSupport?.()).pipe(Effect.orElseSucceed(() => null));
   if (support && support.version >= 1) return;
   return yield* Effect.fail(s.errors.unavailable("mcp_oauth credentials cannot be stored yet: the account's object runs code from before vault OAuth refresh (a rollout is in progress); nothing was changed. Retry shortly"));
 });
@@ -430,14 +419,14 @@ const createCredentialEffect = Effect.fn("Vault.createCredential")(function*(s: 
     return yield* Effect.fail(s.errors.invalid(`A vault holds at most ${MAX_CREDENTIALS_PER_VAULT} active credentials`));
   }
   const key = "env" in input ? envKeyOf(input.env.secretName) : input.url.key;
-  const claimed = yield* legacy(() => s.tenant.compatPut(nsKey(s), keyId(vault.id, key), { credential_id: input.id }, vault.id, { ifAbsent: true }));
+  const claimed = yield* compatCall(() => s.tenant.compatPut(nsKey(s), keyId(vault.id, key), { credential_id: input.id }, vault.id, { ifAbsent: true }));
   if (!claimed.written) {
     return yield* Effect.fail("env" in input
       ? s.errors.conflict(`The vault already has an active credential with secret_name '${input.env.secretName}'; archive it to replace it`, "secret_name")
       : s.errors.conflict(`The vault already has an active credential for ${input.url.url}; archive it to replace it`, "mcp_server_url"));
   }
   const now = yield* Clock.currentTimeMillis;
-  const secret = yield* legacy(() => vaultSecret(s.env));
+  const secret = yield* Effect.try({ try: () => vaultSecret(s.env), catch: (error) => error });
   const bound = aad(s, input.id);
   const cred: CredentialRecord = {
     id: input.id,
@@ -451,21 +440,21 @@ const createCredentialEffect = Effect.fn("Vault.createCredential")(function*(s: 
     created_at: now,
     updated_at: now,
     archived_at: null,
-    sealed: yield* legacy(() => sealSecretBound("oauth" in input ? input.oauth.accessToken : input.token, secret, bound)),
+    sealed: yield* compatCall(() => sealSecretBound("oauth" in input ? input.oauth.accessToken : input.token, secret, bound)),
   };
   if ("oauth" in input) {
     const r = input.oauth.refresh;
     cred.oauth = {
       expires_at: input.oauth.expiresAt,
       refresh: r ? r.config : null,
-      sealed_refresh: r ? yield* legacy(() => sealSecretBound(r.refreshToken, secret, refreshAad(bound))) : null,
-      sealed_client_secret: r?.clientSecret ? yield* legacy(() => sealSecretBound(r.clientSecret!, secret, clientSecretAad(bound))) : null,
+      sealed_refresh: r ? yield* compatCall(() => sealSecretBound(r.refreshToken, secret, refreshAad(bound))) : null,
+      sealed_client_secret: r?.clientSecret ? yield* compatCall(() => sealSecretBound(r.clientSecret!, secret, clientSecretAad(bound))) : null,
       reauth_required_at: null,
       last_refresh: null,
     };
   }
   yield* putCredential(s, cred).pipe(Effect.tapError(() =>
-    legacy(() => s.tenant.compatDelete(nsKey(s), keyId(vault.id, key))).pipe(Effect.ignore),
+    compatCall(() => s.tenant.compatDelete(nsKey(s), keyId(vault.id, key))).pipe(Effect.ignore),
   ));
   return cred;
 });
@@ -473,21 +462,21 @@ const createCredentialEffect = Effect.fn("Vault.createCredential")(function*(s: 
 /** The OAuth fields of `cred` with `patch` applied (secrets sealed). New secrets clear the re-authorization mark. */
 const applyOAuthPatch = Effect.fn("Vault.applyOAuthPatch")(function*(s: VaultScope, cred: CredentialRecord, patch: OAuthPatch) {
   const oauth: OAuthState = { ...cred.oauth! };
-  const secret = yield* legacy(() => vaultSecret(s.env));
+  const secret = yield* Effect.try({ try: () => vaultSecret(s.env), catch: (error) => error });
   const bound = aad(s, cred.id);
   let sealed = cred.sealed;
-  if (patch.accessToken !== undefined) sealed = yield* legacy(() => sealSecretBound(patch.accessToken!, secret, bound));
+  if (patch.accessToken !== undefined) sealed = yield* compatCall(() => sealSecretBound(patch.accessToken!, secret, bound));
   if (patch.expiresAt !== undefined) oauth.expires_at = patch.expiresAt;
   if (patch.refreshToken !== undefined || patch.scope !== undefined || patch.clientSecret !== undefined) {
     if (!oauth.refresh) return yield* Effect.fail(s.errors.invalid(`Credential '${cred.id}' has no refresh configuration (create a credential with auth.refresh to refresh)`, "auth.refresh"));
   }
-  if (patch.refreshToken !== undefined) oauth.sealed_refresh = yield* legacy(() => sealSecretBound(patch.refreshToken!, secret, refreshAad(bound)));
+  if (patch.refreshToken !== undefined) oauth.sealed_refresh = yield* compatCall(() => sealSecretBound(patch.refreshToken!, secret, refreshAad(bound)));
   if (patch.scope !== undefined) oauth.refresh = { ...oauth.refresh!, scope: patch.scope };
   if (patch.clientSecret !== undefined) {
     if (oauth.refresh!.token_endpoint_auth === "none") {
       return yield* Effect.fail(s.errors.invalid(`Credential '${cred.id}' authenticates to its token endpoint with 'none'; a client secret cannot be set`, "auth.refresh.token_endpoint_auth"));
     }
-    oauth.sealed_client_secret = yield* legacy(() => sealSecretBound(patch.clientSecret!, secret, clientSecretAad(bound)));
+    oauth.sealed_client_secret = yield* compatCall(() => sealSecretBound(patch.clientSecret!, secret, clientSecretAad(bound)));
   }
   if (patch.accessToken !== undefined || patch.refreshToken !== undefined || patch.clientSecret !== undefined) oauth.reauth_required_at = null;
   return { sealed, oauth };
@@ -515,7 +504,7 @@ const updateCredentialEffect = Effect.fn("Vault.updateCredential")(function*(s: 
     if (patch.metadata !== undefined) next.metadata = patch.metadata;
     if (patch.networking !== undefined) next.networking = patch.networking;
     if (patch.injection !== undefined) next.injection_location = patch.injection;
-    if (patch.token !== undefined) next.sealed = yield* legacy(() => sealSecretBound(patch.token!, vaultSecret(s.env), aad(s, cred.id)));
+    if (patch.token !== undefined) next.sealed = yield* compatCall(() => sealSecretBound(patch.token!, vaultSecret(s.env), aad(s, cred.id)));
     yield* putCredential(s, next);
     return next;
   }
@@ -527,22 +516,19 @@ const updateCredentialEffect = Effect.fn("Vault.updateCredential")(function*(s: 
     const next: CredentialRecord = { ...current, ...fields, updated_at: Math.max(yield* Clock.currentTimeMillis, current.updated_at + 1) };
     if (patch.name !== undefined) next.name = patch.name;
     if (patch.metadata !== undefined) next.metadata = patch.metadata;
-    if (yield* legacy(() => casCredential(s, current, next))) return next;
-    current = yield* getCredentialEffect(s, cred.vault_id, cred.id);
+    if (yield* compatCall(() => casCredential(s, current, next))) return next;
+    current = yield* getCredential(s, cred.vault_id, cred.id);
     if (current.archived_at) return yield* Effect.fail(s.errors.invalid(`Credential '${cred.id}' is archived`));
   }
   return yield* Effect.fail(s.errors.conflict(`Credential '${cred.id}' changed while it was being updated; retry`));
 });
 
-async function casCredential(s: VaultScope, expected: CredentialRecord, next: CredentialRecord): Promise<boolean> {
-  const tenant = s.tenant as unknown as {
-    vaultCredentialCas(ns: string, id: string, expectedUpdatedAt: number, credential: CredentialRecord, parent: string): Promise<boolean>;
-  };
-  return tenant.vaultCredentialCas(nsCredential(s), expected.id, expected.updated_at, next, expected.vault_id);
+function casCredential(s: VaultScope, expected: CredentialRecord, next: CredentialRecord): Promise<boolean> {
+  return s.tenant.vaultCredentialCas(nsCredential(s), expected.id, expected.updated_at, { ...next }, expected.vault_id);
 }
 
 /** Archives a credential: its secrets are purged and its URL freed for a replacement; the record stays. */
-export const archiveCredentialEffect = Effect.fn("Vault.archiveCredential")(function*(s: VaultScope, cred: CredentialRecord) {
+export const archiveCredential = Effect.fn("Vault.archiveCredential")(function*(s: VaultScope, cred: CredentialRecord) {
   if (cred.archived_at) return cred;
   const now = Math.max(yield* Clock.currentTimeMillis, cred.updated_at + 1);
   const next: CredentialRecord = {
@@ -553,13 +539,13 @@ export const archiveCredentialEffect = Effect.fn("Vault.archiveCredential")(func
     updated_at: now,
   };
   yield* putCredential(s, next);
-  yield* legacy(() => s.tenant.compatDelete(nsKey(s), keyId(cred.vault_id, cred.url_key)));
+  yield* compatCall(() => s.tenant.compatDelete(nsKey(s), keyId(cred.vault_id, cred.url_key)));
   return next;
 });
 
 const deleteCredentialEffect = Effect.fn("Vault.deleteCredential")(function*(s: VaultScope, cred: CredentialRecord) {
-  yield* legacy(() => s.tenant.compatDelete(nsCredential(s), cred.id));
-  if (!cred.archived_at) yield* legacy(() => s.tenant.compatDelete(nsKey(s), keyId(cred.vault_id, cred.url_key)));
+  yield* compatCall(() => s.tenant.compatDelete(nsCredential(s), cred.id));
+  if (!cred.archived_at) yield* compatCall(() => s.tenant.compatDelete(nsKey(s), keyId(cred.vault_id, cred.url_key)));
 });
 
 // ---- Sessions ----
@@ -568,14 +554,14 @@ const deleteCredentialEffect = Effect.fn("Vault.deleteCredential")(function*(s: 
  * A session's `vault_ids` at creation: an array of at most `MAX_SESSION_VAULTS` ids of active vaults of this facade
  * and tenant (an unknown id is a 404, an archived vault a 400). Duplicates are dropped; the order is kept.
  */
-export const resolveSessionVaultsEffect = Effect.fn("Vault.resolveSessionVaults")(function*(s: VaultScope, raw: unknown, param = "vault_ids") {
+export const resolveSessionVaults = Effect.fn("Vault.resolveSessionVaults")(function*(s: VaultScope, raw: unknown, param = "vault_ids") {
   if (raw === undefined || raw === null) return [];
   if (!isVaultIds(raw)) return yield* Effect.fail(s.errors.invalid(`${param} must be an array of vault ids`, param));
   const ids = [...new Set(raw)];
   if (ids.length > MAX_SESSION_VAULTS) return yield* Effect.fail(s.errors.invalid(`${param}: at most ${MAX_SESSION_VAULTS} vaults per session`, param));
   for (const id of ids) {
     if (!isCompatId(id)) return yield* Effect.fail(s.errors.notFound("vault", id));
-    const vault = yield* getVaultEffect(s, id);
+    const vault = yield* readVault(s, id);
     if (vault.archived_at) return yield* Effect.fail(s.errors.invalid(`Vault '${id}' is archived`, param));
   }
   return ids;
@@ -597,7 +583,7 @@ export interface SessionMcpServer {
  *   `credential_id` (OpenAI), `strict` only (when re-resolving, the server gets none).
  * A server with no match connects without a vault credential. A vault deleted after the session started is skipped.
  */
-export const bindSessionCredentialsEffect = Effect.fn("Vault.bindSessionCredentials")(function*(
+export const bindSessionCredentials = Effect.fn("Vault.bindSessionCredentials")(function*(
   s: VaultScope,
   vaultIds: string[],
   servers: SessionMcpServer[],
@@ -660,7 +646,7 @@ const refreshExpiring = Effect.fn("Vault.refreshExpiring")(function*(s: VaultSco
       bound.set(name, already);
       continue;
     }
-    const res = yield* askVaultOAuthTokenEffect(s.tenant as unknown as Parameters<typeof askVaultOAuthTokenEffect>[0], {
+    const res = yield* askVaultOAuthToken(s.tenant, {
       facade: s.prefix,
       credentialId: cred.id,
       tenantId: s.tenantId,
@@ -670,7 +656,7 @@ const refreshExpiring = Effect.fn("Vault.refreshExpiring")(function*(s: VaultSco
       console.warn(JSON.stringify({ event: "vault_oauth_pre_turn_refresh_failed", facade: s.prefix, credentialId: cred.id, code: res.code }));
       continue;
     }
-    const doc = yield* legacy(() => s.tenant.compatGet(nsCredential(s), cred.id));
+    const doc = yield* compatCall(() => s.tenant.compatGet(nsCredential(s), cred.id));
     const fresh = doc ? (doc.credential as CredentialRecord) : null;
     if (fresh && !fresh.archived_at && fresh.sealed) {
       bound.set(name, fresh);
@@ -680,11 +666,11 @@ const refreshExpiring = Effect.fn("Vault.refreshExpiring")(function*(s: VaultSco
 });
 
 /** The `Authorization` header value of each bound server, opened from the vault. Never log the result. */
-export const bearerHeadersEffect = Effect.fn("Vault.bearerHeaders")(function*(s: VaultScope, bound: Map<string, CredentialRecord>) {
+export const bearerHeaders = Effect.fn("Vault.bearerHeaders")(function*(s: VaultScope, bound: Map<string, CredentialRecord>) {
   const out = new Map<string, string>();
   for (const [name, cred] of bound) {
     if (!cred.sealed) continue;
-    const token = yield* legacy(() => openSecretBound(cred.sealed!, vaultSecret(s.env), aad(s, cred.id)));
+    const token = yield* compatCall(() => openSecretBound(cred.sealed!, vaultSecret(s.env), aad(s, cred.id)));
     out.set(name, `Bearer ${token}`);
   }
   return out;
@@ -734,7 +720,7 @@ export function applyVaultHeaders(
  * (OpenAI): each name must be unique among the attached credentials (two are a 400, `strict` only; when re-resolving,
  * that name gets none). A vault deleted or archived after the session started is skipped.
  */
-export const bindSessionEnvCredentialsEffect = Effect.fn("Vault.bindSessionEnvCredentials")(function*(
+export const bindSessionEnvCredentials = Effect.fn("Vault.bindSessionEnvCredentials")(function*(
   s: VaultScope,
   vaultIds: string[],
   opts: { rule: "first" | "unique"; strict: boolean; param?: string },
@@ -787,20 +773,13 @@ export async function resolveEgressCredentials(
   tenantId: string,
   bindings: readonly EgressSecretBinding[],
 ): Promise<Map<string, EgressCredentialState>> {
-  return runVault(resolveEgressCredentialsEffect(env, tenant, tenantId, bindings));
-}
-
-export const resolveEgressCredentialsEffect = Effect.fn("Vault.resolveEgressCredentials")(function*(
-  env: Env,
-  tenant: TenantStub,
-  tenantId: string,
-  bindings: readonly EgressSecretBinding[],
-) {
   const out = new Map<string, EgressCredentialState>();
   for (const prefix of ["cma", "oai"] as const) {
     const mine = bindings.filter((b) => b.facade === prefix);
     if (mine.length === 0) continue;
-    const docs = yield* legacy(() => tenant.compatGetMany(`${prefix}.vault_credential`, mine.map((b) => b.credentialId)));
+    const docs = await tenant.compatGetMany(credentialNamespace(prefix), mine.map((b) => b.credentialId)).catch((error: unknown) => {
+      throw vaultFailureCause(error);
+    });
     mine.forEach((b, i) => {
       const c = (docs[i]?.credential ?? null) as CredentialRecord | null;
       if (!c) return out.set(b.placeholder, { ok: false, reason: "the credential was deleted" });
@@ -816,7 +795,7 @@ export const resolveEgressCredentialsEffect = Effect.fn("Vault.resolveEgressCred
     });
   }
   return out;
-});
+}
 
 const iso = (ms: number | null) => ms === null ? null : new Date(ms).toISOString();
 const seconds = (ms = Date.now()) => Math.floor(ms / 1000);
@@ -1004,10 +983,10 @@ function credentialPatch(s: VaultScope, cred: CredentialRecord, body: Json, inpu
 
 export type VaultListQuery = ListOptions & { keep: (item: VaultRecord) => boolean };
 
-const vaultPage = Effect.fn("Vault.page")(function*<T extends VaultRecord, E>(
+const vaultPage = Effect.fn("Vault.page")(function*<T extends VaultRecord>(
   s: VaultScope,
   query: VaultListQuery,
-  read: (opts: ListOptions) => Effect.Effect<{ items: T[]; next: string | null }, E>,
+  source: { namespace: string; field: "vault" | "credential"; parent?: string },
   render: (s: VaultScope, item: T) => Json,
 ) {
   const { limit, order, keep } = query;
@@ -1018,9 +997,10 @@ const vaultPage = Effect.fn("Vault.page")(function*<T extends VaultRecord, E>(
   let hasMore = false;
   for (let i = 0; i < 20; i++) {
     const opts = anthropic ? { limit: limit - data.length, after, order } : { limit: 100, afterId, order };
-    const page = yield* read(opts);
+    const page = yield* compatCall(() => s.tenant.compatList(source.namespace, { ...opts, ...(source.parent === undefined ? {} : { parent: source.parent }) }));
     after = page.next ?? undefined;
-    for (const item of page.items) {
+    for (const doc of page.docs) {
+      const item = doc[source.field] as T;
       if (!keep(item)) continue;
       if (!anthropic && data.length === limit) {
         hasMore = true;
@@ -1028,8 +1008,8 @@ const vaultPage = Effect.fn("Vault.page")(function*<T extends VaultRecord, E>(
       }
       data.push(render(s, item));
     }
-    if (!page.next || hasMore || (anthropic ? data.length >= limit : page.items.length === 0)) break;
-    if (!anthropic) afterId = page.items.at(-1)!.id;
+    if (!page.next || hasMore || (anthropic ? data.length >= limit : page.docs.length === 0)) break;
+    if (!anthropic) afterId = (page.docs.at(-1)![source.field] as T).id;
   }
   if (anthropic) return { data, next_page: data.length >= limit ? (after ?? null) : null };
   return { object: "list", data, first_id: data[0]?.id ?? null, last_id: data.at(-1)?.id ?? null, has_more: hasMore };
@@ -1051,8 +1031,8 @@ export function registerVaultCrudRoutes<C extends VaultRequest>(route: VaultRout
   json: (data: Json) => HttpServerResponse.HttpServerResponse;
 }): void {
   const { readBody, listQuery, json } = inputs;
-  const loadVault = (s: VaultScope, c: C) => getVaultEffect(s, vaultRouteId(s, c, "vault"));
-  const loadCredential = (s: VaultScope, c: C) => getCredentialEffect(s, vaultRouteId(s, c, "vault"), vaultRouteId(s, c, "credential"));
+  const loadVault = (s: VaultScope, c: C) => readVault(s, vaultRouteId(s, c, "vault"));
+  const loadCredential = (s: VaultScope, c: C) => getCredential(s, vaultRouteId(s, c, "vault"), vaultRouteId(s, c, "credential"));
 
   route("POST", "/vaults", Effect.fn("Vault.create")(function*(s: VaultScope, c: C) {
     const body = yield* readBody(c);
@@ -1069,7 +1049,7 @@ export function registerVaultCrudRoutes<C extends VaultRequest>(route: VaultRout
     return json(renderVault(s, vault));
   }));
   route("GET", "/vaults", Effect.fn("Vault.listPage")(function*(s: VaultScope, c: C) {
-    return json(yield* vaultPage(s, listQuery(c), (opts) => listVaultsEffect(s, opts), renderVault));
+    return json(yield* vaultPage(s, listQuery(c), { namespace: nsVault(s), field: "vault" }, renderVault));
   }));
   route("GET", "/vaults/:id", Effect.fn("Vault.read")(function*(s: VaultScope, c: C) {
     return json(renderVault(s, yield* loadVault(s, c)));
@@ -1100,7 +1080,7 @@ export function registerVaultCrudRoutes<C extends VaultRequest>(route: VaultRout
   }));
   route("GET", "/vaults/:id/credentials", Effect.fn("Vault.listCredentialPage")(function*(s: VaultScope, c: C) {
     const vault = yield* loadVault(s, c);
-    return json(yield* vaultPage(s, listQuery(c), (opts) => listCredentialsEffect(s, vault.id, opts), renderCredential));
+    return json(yield* vaultPage(s, listQuery(c), { namespace: nsCredential(s), field: "credential", parent: vault.id }, renderCredential));
   }));
   route("GET", "/vaults/:id/credentials/:cid", Effect.fn("Vault.readCredential")(function*(s: VaultScope, c: C) {
     return json(renderCredential(s, yield* loadCredential(s, c)));

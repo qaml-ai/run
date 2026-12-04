@@ -1,6 +1,11 @@
+import { startPreparedRun } from "./agent-run-start.ts";
 import * as Effect from "effect/Effect";
 import * as JsonSchema from "effect/JsonSchema";
 import * as Schema from "effect/Schema";
+import {
+  decodeMcpToolCall, mcpMediaTypeError, mcpProtocolError, mcpProtocolVersion, mcpRequestDecoder, rpcFailure,
+  MCP_MAX_BATCH_SIZE, MCP_MAX_BODY_BYTES, type RpcReply,
+} from "../../../shared/mcp-protocol.ts";
 import { prepareAgentRun } from "./api/agent-target.ts";
 import { agentDreamingConfig, agentQueueConfig, resolveTenantDefaultModel, upsertHostedMcpAgent } from "./api/agent-upsert.ts";
 import { readBoundedRequestTextWithSize, webJson } from "./api/support.ts";
@@ -26,12 +31,11 @@ import { DEFAULT_MODEL_ID } from "./pi/models.ts";
 import { getSkillStore, normalizeSkillSelectors } from "./skills.ts";
 import { startAgentDeletion } from "./agent-deletion.ts";
 import { getTenantStub } from "./tenant-do.ts";
-import { parsePaginationCursor } from "./tenant/pagination.ts";
+import { offsetPageOptions } from "./tenant/runtime.ts";
 import {
   ApiError,
   extractApiError,
   normalizeCompactOnIdleConfig,
-  type AgentEventRecord,
   type AgentUpsertInput,
   type AuthContext,
   type BuiltinSuite,
@@ -55,10 +59,7 @@ export const AGENT_MCP_CORS: Record<string, string> = {
 };
 
 const MAX_BODY = 8 * 1024 * 1024;
-const MAX_RPC_BODY = 4 * 1024 * 1024;
-const MAX_RPC_BATCH = 100;
 const SSE_KEEPALIVE_MS = 15_000;
-const MCP_PROTOCOL_VERSIONS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"];
 const MAX_RESULT = 100_000;
 const HEARTBEAT_MS = 20_000;
 const TEXT_EVERY_MS = 1_000;
@@ -153,17 +154,12 @@ function requiredText(value: string | undefined, message: string): string {
 }
 
 function pageWindow(limit?: number, cursor?: string) {
-  let offset: number;
   try {
-    offset = parsePaginationCursor(cursor);
+    const page = offsetPageOptions({ limit, cursor });
+    return { ...page, cursor: page.offset > 0 ? String(page.offset) : undefined };
   } catch (error) {
     throw isDomainError(error) ? toApiError(error) : error;
   }
-  return {
-    limit: Math.min(200, Math.max(1, Math.floor(limit ?? 50))),
-    offset,
-    cursor: offset > 0 ? String(offset) : undefined,
-  };
 }
 
 // Deferred TenantDOs can ignore the options argument and return a bare array.
@@ -373,44 +369,16 @@ export function mcpProtectedResourceMetadata(
   });
 }
 
-const rpcId = Schema.Union([text, Schema.Int]);
-const jsonrpc = Schema.Literal("2.0");
-const rpcMeta = Schema.StructWithRest(
-  Schema.Struct({ progressToken: optional(rpcId) }),
-  [object],
-);
-const rpcParams = Schema.StructWithRest(Schema.Struct({ _meta: optional(rpcMeta) }), [object]);
-const rpcRequest = Schema.Struct({ jsonrpc, method: text, id: optional(rpcId), params: optional(rpcParams) });
-const rpcResult = Schema.Struct({ jsonrpc, id: rpcId, result: object });
-const rpcErrorReply = Schema.Struct({
-  jsonrpc,
-  id: optional(rpcId),
-  error: Schema.StructWithRest(Schema.Struct({ code: Schema.Int, message: text }), [object]),
-});
-const rpcMessage = Schema.Union([rpcRequest, rpcResult, rpcErrorReply]);
-const decodeRpcMessages = Schema.decodeUnknownResult(Schema.Array(rpcMessage), { onExcessProperty: "error" });
+const { request: rpcRequest, message: rpcMessage, decode: decodeRpcMessages } = mcpRequestDecoder(false);
 const decodeJson = Schema.decodeUnknownResult(Schema.fromJsonString(Schema.Unknown));
 const decodeInitialize = Schema.decodeUnknownResult(Schema.Struct({
   protocolVersion: text,
   capabilities: Schema.Struct({ elicitation: optional(Schema.Struct({ form: optional(object), url: optional(object) })) }),
   clientInfo: Schema.Struct({ name: text, version: text }),
 }));
-const decodeToolCall = Schema.decodeUnknownResult(Schema.Struct({
-  name: text,
-  arguments: optional(object),
-  task: optional(Schema.Struct({ ttl: optional(Schema.Finite) })),
-}));
 const decodeObject = Schema.decodeUnknownResult(object);
 type RpcRequest = typeof rpcRequest.Type;
 type RpcMessage = typeof rpcMessage.Type;
-type RpcReply = typeof rpcResult.Type | typeof rpcErrorReply.Type;
-type RpcId = typeof rpcId.Type;
-
-const rpcFailure = (id: RpcId | null, code: number, message: string) => ({
-  jsonrpc: "2.0",
-  id,
-  error: { code, message },
-});
 
 class McpBodyTooLarge extends Error {}
 
@@ -434,23 +402,17 @@ async function readMcpMessages(request: Request): Promise<
     }, 413, AGENT_MCP_CORS) };
   }
 
-  const accept = request.headers.get("accept");
-  if (!accept?.includes("application/json") || !accept.includes("text/event-stream")) {
-    return fail(406, -32000, "Not Acceptable: Client must accept both application/json and text/event-stream");
-  }
-  const contentType = request.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
-  if (contentType !== "application/json") {
-    return fail(415, -32000, "Unsupported Media Type: Content-Type must be application/json");
-  }
-  if (read.bytes > MAX_RPC_BODY) {
-    return fail(413, -32000, "Payload Too Large: Request body must not exceed " + MAX_RPC_BODY + " bytes");
+  const mediaError = mcpMediaTypeError(request.headers);
+  if (mediaError) return fail(mediaError.status, -32000, mediaError.message);
+  if (read.bytes > MCP_MAX_BODY_BYTES) {
+    return fail(413, -32000, "Payload Too Large: Request body must not exceed " + MCP_MAX_BODY_BYTES + " bytes");
   }
 
   const parsed = decodeJson(read.body);
   if (parsed._tag === "Failure") return fail(400, -32700, "Parse error: Invalid JSON");
   const batch = Array.isArray(parsed.success) ? parsed.success : [parsed.success];
-  if (batch.length > MAX_RPC_BATCH) {
-    return fail(400, -32600, "Invalid Request: Batch must not exceed " + MAX_RPC_BATCH + " messages");
+  if (batch.length > MCP_MAX_BATCH_SIZE) {
+    return fail(400, -32600, "Invalid Request: Batch must not exceed " + MCP_MAX_BATCH_SIZE + " messages");
   }
   const decoded = decodeRpcMessages(batch);
   if (decoded._tag === "Failure") return fail(400, -32700, "Parse error: Invalid JSON-RPC message");
@@ -459,14 +421,8 @@ async function readMcpMessages(request: Request): Promise<
   const initialize = messages.some((item) =>
     "method" in item && item.method === "initialize" && decodeInitialize(item.params)._tag === "Success",
   );
-  if (initialize && messages.length > 1) {
-    return fail(400, -32600, "Invalid Request: Only one initialization request is allowed");
-  }
-  const protocol = request.headers.get("mcp-protocol-version");
-  if (!initialize && protocol !== null && !MCP_PROTOCOL_VERSIONS.includes(protocol)) {
-    return fail(400, -32000, "Bad Request: Unsupported protocol version: " + protocol +
-      " (supported versions: " + MCP_PROTOCOL_VERSIONS.join(", ") + ")");
-  }
+  const protocolError = mcpProtocolError(initialize, messages.length, request.headers.get("mcp-protocol-version"));
+  if (protocolError) return fail(400, protocolError.code, protocolError.message);
   return { ok: true, messages };
 }
 
@@ -535,9 +491,8 @@ const dispatchMcpRequest = Effect.fn("HostedMcp.dispatch")(function* (
     case "initialize": {
       const initialize = decodeInitialize(message.params);
       if (initialize._tag === "Failure") return rpcFailure(id, -32602, "Invalid initialize request");
-      const requested = initialize.success.protocolVersion;
       return result({
-        protocolVersion: MCP_PROTOCOL_VERSIONS.includes(requested) ? requested : MCP_PROTOCOL_VERSIONS[0],
+        protocolVersion: mcpProtocolVersion(initialize.success.protocolVersion),
         capabilities: { tools: { listChanged: true } },
         serverInfo: server.info,
         ...(server.instructions ? { instructions: server.instructions } : {}),
@@ -548,7 +503,7 @@ const dispatchMcpRequest = Effect.fn("HostedMcp.dispatch")(function* (
     case "tools/list":
       return result({ tools: Array.from(server.tools.values(), (tool) => tool.describe()) });
     case "tools/call": {
-      const call = decodeToolCall(message.params);
+      const call = decodeMcpToolCall(message.params);
       if (call._tag === "Failure") return rpcFailure(id, -32602, "Invalid tools/call request");
       if (call.success.task) return rpcFailure(id, -32603, "Server does not support task-augmented tools/call");
       const { name, arguments: args } = call.success;
@@ -865,51 +820,27 @@ async function startPreparedAgentRun(
   body: StartRunInput,
 ): Promise<RunRecord> {
   const preacquireRunId = body.whileRunning !== "steer" ? randomId("run", 8) : undefined;
-  let agentId: string;
-  let hints: StartRunHints;
-
-  if (creds.kind === "oauth") {
-    const tenant = getTenantStub(env, creds.tenantId);
-    const entry = await resolveTenantAgent(tenant, idOrKey);
-    agentId = entry.id;
-    const { defaultModel, balanceUsd } = preacquireRunId
-      ? await tenant.acquireSlot(preacquireRunId, agentId)
-      : await tenant.getProfile().then((profile) => ({
-          defaultModel: profile?.effectiveDefaultModel ?? profile?.defaultModel,
-          balanceUsd: profile?.balanceUsd,
-        }));
-    hints = {
-      runId: preacquireRunId,
-      preacquiredSlot: Boolean(preacquireRunId),
-      defaultModel,
-      prefetchedBalanceUsd: balanceUsd,
-    };
-  } else {
+  const start = (stub: RpcStub<AgentDO>, hints: StartRunHints) => stub.startRun(body, hints);
+  if (creds.kind !== "oauth") {
     const prep = await prepareAgentRun(env, creds, idOrKey, "run", {
       ...(body.keyScope !== undefined ? { keyScopeOverride: body.keyScope?.trim() || null } : {}),
       includeProviderCredentials: true,
       preacquireRunId,
     });
-    agentId = prep.agentId;
-    hints = {
-      runId: preacquireRunId,
-      preacquiredSlot: prep.slotAcquired,
-      defaultModel: prep.defaultModel,
-      prefetchedProvider: prep.prefetchedProvider,
-      prefetchedBalanceUsd: prep.balanceUsd,
-      prefetchedBilling: prep.billing,
-    };
+    return startPreparedRun(env, ctx, creds.tenantId, { ...prep, runAdmitted: undefined }, preacquireRunId, start);
   }
 
-  const stub = getAgentStub(env, agentId);
-  try {
-    return await stub.startRun(body, hints);
-  } catch (error) {
-    if (hints.preacquiredSlot && preacquireRunId) {
-      ctx.waitUntil(getTenantStub(env, creds.tenantId).releaseSlot(preacquireRunId).catch(() => {}));
-    }
-    throw error;
-  }
+  const tenant = getTenantStub(env, creds.tenantId);
+  const { id: agentId } = await resolveTenantAgent(tenant, idOrKey);
+  const { defaultModel, balanceUsd } = preacquireRunId
+    ? await tenant.acquireSlot(preacquireRunId, agentId)
+    : await tenant.getProfile().then((profile) => ({
+        defaultModel: profile?.effectiveDefaultModel ?? profile?.defaultModel,
+        balanceUsd: profile?.balanceUsd,
+      }));
+  return startPreparedRun(env, ctx, creds.tenantId, {
+    agentId, defaultModel, balanceUsd, slotAcquired: Boolean(preacquireRunId),
+  }, preacquireRunId, start);
 }
 
 async function followRunWithProgress(
@@ -1343,21 +1274,25 @@ function createTenantMcpServer(
     },
   );
 
+  const agentConfigFields = {
+    instructions: optional(text).annotate({ description: "System prompt / instructions" }),
+    language: optional(Schema.NullOr(text)).annotate({ description: "Primary reply language (BCP 47 tag such as 'es-ES', or null to clear)" }),
+    builtins: optional(builtinArray).annotate({ description: "Enabled built-in tool suites" }),
+    skills: optional(textArray).annotate({ description: "Attached tenant skill slugs or globs (e.g. ['camel-bots/*'])" }),
+    tools: optional(customTools).annotate({ description: "Custom HTTP/webhook tools" }),
+    mcpServers: optional(mcpServers).annotate({ description: "External MCP servers to attach" }),
+    queue: optional(queueConfigSchema).annotate({ description: "Queue mode configuration (each or batch)" }),
+    dreaming: optional(dreamingConfigSchema).annotate({ description: "Idle dreaming consolidation settings" }),
+    compactThresholdTokens: optional(positiveInt).annotate({ description: "Context compaction threshold in tokens" }),
+    compactOnIdle: optional(compactOnIdleConfigSchema).annotate({ description: "Warm-cache idle alarm compaction settings (or null to disable)" }),
+  };
+
   upsertTool("upsert_definition", "Upsert definition", "definitions:write",
     "Create or update a reusable agent definition by slug. Header values read back as \"***\"; sending \"***\" back keeps the saved value (same server or tool name and host).",
     {
       slug: textUpTo(80).annotate({ description: "Definition slug identifier" }),
       model: optional(text).annotate({ description: "Optional model ID from list_models. Omit so agents follow the account default model." }),
-      instructions: optional(text).annotate({ description: "System prompt / instructions" }),
-      language: optional(Schema.NullOr(text)).annotate({ description: "Primary reply language (BCP 47 tag such as 'es-ES', or null to clear)" }),
-      builtins: optional(builtinArray).annotate({ description: "Enabled built-in tool suites" }),
-      skills: optional(textArray).annotate({ description: "Attached tenant skill slugs or globs (e.g. ['camel-bots/*'])" }),
-      tools: optional(customTools).annotate({ description: "Custom HTTP/webhook tools" }),
-      mcpServers: optional(mcpServers).annotate({ description: "External MCP servers to attach" }),
-      queue: optional(queueConfigSchema).annotate({ description: "Queue mode configuration (each or batch)" }),
-      dreaming: optional(dreamingConfigSchema).annotate({ description: "Idle dreaming consolidation settings" }),
-      compactThresholdTokens: optional(positiveInt).annotate({ description: "Context compaction threshold in tokens" }),
-      compactOnIdle: optional(compactOnIdleConfigSchema).annotate({ description: "Warm-cache idle alarm compaction settings (or null to disable)" }),
+      ...agentConfigFields,
       spendLimitUsd: optional(nonNegativeNumber).annotate({ description: "Maximum USD spend per agent" }),
       idleTtlSeconds: optional(Schema.Natural).annotate({ description: "Accepted for compatibility; has no effect. Idle agents are never expired" }),
       repoId: optional(Schema.NullOr(text)).annotate({ description: "Default CamelFS repo ID" }),
@@ -1520,16 +1455,7 @@ function createTenantMcpServer(
       key: textUpTo(80).annotate({ description: "Durable key for the agent" }),
       definition: optional(text).annotate({ description: "Definition slug to inherit configuration from" }),
       model: optional(text).annotate({ description: "Optional model ID from list_models. Omit to use the account default model (covered by starter credit on new accounts)." }),
-      instructions: optional(text).annotate({ description: "System prompt / instructions" }),
-      language: optional(Schema.NullOr(text)).annotate({ description: "Primary reply language (BCP 47 tag such as 'es-ES', or null to clear)" }),
-      builtins: optional(builtinArray).annotate({ description: "Enabled built-in tool suites" }),
-      skills: optional(textArray).annotate({ description: "Attached tenant skill slugs or globs (e.g. ['camel-bots/*'])" }),
-      tools: optional(customTools).annotate({ description: "Custom HTTP/webhook tools" }),
-      mcpServers: optional(mcpServers).annotate({ description: "External MCP servers to attach" }),
-      queue: optional(queueConfigSchema).annotate({ description: "Queue mode configuration (each or batch)" }),
-      dreaming: optional(dreamingConfigSchema).annotate({ description: "Idle dreaming consolidation settings" }),
-      compactThresholdTokens: optional(positiveInt).annotate({ description: "Context compaction threshold in tokens" }),
-      compactOnIdle: optional(compactOnIdleConfigSchema).annotate({ description: "Warm-cache idle alarm compaction settings (or null to disable)" }),
+      ...agentConfigFields,
       repoId: optional(Schema.NullOr(text)).annotate({ description: "CamelFS repository ID to attach" }),
       branch: optional(text).annotate({ description: "CamelFS branch ref" }),
       spendLimitUsd: optional(nonNegativeNumber).annotate({ description: "Spend limit in USD" }),

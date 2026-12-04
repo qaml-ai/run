@@ -7,12 +7,8 @@
 
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { HttpClientRequest } from "effect/http";
 import { EgressHttpClient } from "../effect/egress.ts";
-import { BadRequestError } from "../effect/errors.ts";
-
-const GENERATION_URL = "https://openrouter.ai/api/v1/generation";
-const TIMEOUT_MS = 8_000;
+import { fetchOpenRouterMetadata } from "./openrouter-http.ts";
 
 const GenerationBody = Schema.fromJsonString(Schema.Struct({
   data: Schema.Struct({ total_cost: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)) }),
@@ -22,23 +18,11 @@ const generationCost = Effect.fn("OpenRouter.fetchGenerationCost")(function*(
   apiKey: string,
   generationId: string,
 ) {
-  const encodedId = yield* Effect.try({
-    try: () => encodeURIComponent(generationId),
-    catch: () => new BadRequestError({ code: "invalid_generation_id", message: "Invalid OpenRouter generation id" }),
-  });
-  const client = yield* EgressHttpClient;
-  const request = HttpClientRequest.get(`${GENERATION_URL}?id=${encodedId}`, {
-    headers: { authorization: `Bearer ${apiKey}`, accept: "application/json" },
-  });
-  const { response, bytes } = yield* client.fetchWithPolicy(request, {
-    attemptTimeoutMs: TIMEOUT_MS,
-    totalTimeoutMs: TIMEOUT_MS,
-    maxResponseBytes: Infinity,
-  }).pipe(Effect.withTracerEnabled(false));
+  const id = yield* Effect.try({ try: () => encodeURIComponent(generationId), catch: () => null });
+  const { response, bytes } = yield* fetchOpenRouterMetadata(`/generation?id=${id}`, apiKey);
   if (response.status < 200 || response.status >= 300) return null;
   return yield* Schema.decodeUnknownEffect(GenerationBody)(new TextDecoder().decode(bytes)).pipe(
     Effect.map((body) => body.data.total_cost),
-    Effect.orElseSucceed(() => null),
   );
 });
 

@@ -55,7 +55,8 @@ interface PiHistoryDependencies {
 function historyService(db: typeof DoSqlite.Service, deps: PiHistoryDependencies) {
   let historyIndexesReady = false;
 
-  function hasPiRootConversation(): boolean {
+  function hasRoot(): boolean {
+    if (deps.isRootReady()) return true;
     const sql = deps.getSql();
     const hasTable = sql
       .exec<{ name: string }>(
@@ -100,9 +101,7 @@ function historyService(db: typeof DoSqlite.Service, deps: PiHistoryDependencies
     /** Adds assistant model usage and stop reason (see `readPiHistoryPage`). */
     usage?: boolean;
   }): Effect.fn.Return<MappedHistoryResult | null> {
-    if (!deps.isRootReady() && !hasPiRootConversation()) {
-      return null;
-    }
+    if (!hasRoot()) return null;
     const sql = deps.getSql();
     if (!historyIndexesReady) {
       ensurePiHistoryIndexes(sql);
@@ -112,9 +111,7 @@ function historyService(db: typeof DoSqlite.Service, deps: PiHistoryDependencies
   });
 
   const getMessageCount = Effect.fn("PiHistory.getMessageCount")(function*(): Effect.fn.Return<number | null, DomainError> {
-    if (!deps.isRootReady() && !hasPiRootConversation()) {
-      return null;
-    }
+    if (!hasRoot()) return null;
     try {
       const row = deps.getSql()
         .exec<{ cnt: number }>(
@@ -304,7 +301,7 @@ function historyService(db: typeof DoSqlite.Service, deps: PiHistoryDependencies
   });
 
   const getLatestMessageMeta = Effect.fn("PiHistory.getLatestMessageMeta")(function*(): Effect.fn.Return<{ seq: number; createdAt: number } | null, DomainError> {
-    if (!deps.isRootReady() && !hasPiRootConversation()) return null;
+    if (!hasRoot()) return null;
     yield* deps.ensureStarted();
     const conv = yield* Effect.promise(deps.getRootConversation);
     if (!conv) return null;
@@ -333,7 +330,7 @@ function historyService(db: typeof DoSqlite.Service, deps: PiHistoryDependencies
   }
 
   return {
-    hasPiRootConversation,
+    hasRoot,
     recordEntryMeta,
     getHistory,
     getMessageCount,

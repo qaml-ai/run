@@ -2,7 +2,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { legacy, runLegacy } from "./api/support.ts";
-import { UnauthorizedError, type DomainError } from "./effect/errors.ts";
+import { ForbiddenError, UnauthorizedError, runApiSync, type DomainError } from "./effect/errors.ts";
 import {
   constantTimeEqual,
   parseAgentTokenIds,
@@ -10,17 +10,18 @@ import {
   sha256Hex,
 } from "./crypto.ts";
 import {
-  assertCanMintScopes,
+  AGENT_TOKEN_SCOPES,
   assertScope,
+  assertScopeEffect,
   canReceiveAgentToken,
   hasScope,
   scopeGrants,
 } from "./lib/scopes.ts";
 import { OAUTH_ACCESS_PREFIX, resolveOAuthAccessToken } from "./oauth.ts";
 import { getTenantStub } from "./tenant-do.ts";
-import { ApiError, type AuthContext, type Env } from "./types.ts";
+import type { AuthContext, Env } from "./types.ts";
 
-export { assertCanMintScopes, assertScope, canReceiveAgentToken, hasScope, scopeGrants };
+export { assertScope, canReceiveAgentToken, hasScope, scopeGrants };
 
 function extractRawToken(req: Request, allowQueryToken = false): string | null {
   const authHeader = req.headers.get("authorization") ?? req.headers.get("Authorization");
@@ -57,14 +58,12 @@ interface CredentialOptions {
 
 const unauthorized = (message: string) => new UnauthorizedError({ code: "unauthorized", message });
 
-const parseCredentials = Effect.fn("Auth.parseCredentials")(function*(
-  env: Env, req: Request, options?: CredentialOptions,
-): Effect.fn.Return<ParsedRequestCredentials, DomainError> {
-  if (options?.allowAdmin && verifyAdminHeader(env, req)) {
-    return { kind: "admin", tenantId: options.adminTenantId ?? req.headers.get("x-tenant-id") ?? "" };
-  }
+function adminCredentials(env: Env, req: Request, options?: CredentialOptions) {
+  if (!options?.allowAdmin || !verifyAdminHeader(env, req)) return;
+  return { kind: "admin" as const, tenantId: options.adminTenantId ?? req.headers.get("x-tenant-id") ?? "" };
+}
 
-  const token = extractRawToken(req, options?.allowQueryToken ?? false);
+const parseBearer = Effect.fnUntraced(function*(token: string | null): Effect.fn.Return<Exclude<ParsedRequestCredentials, { kind: "admin" }>, DomainError> {
   if (!token) return yield* unauthorized("Missing Bearer token");
   const tokenHash = yield* legacy(() => sha256Hex(token));
 
@@ -81,23 +80,26 @@ const parseCredentials = Effect.fn("Auth.parseCredentials")(function*(
   return yield* unauthorized("Unrecognized token format");
 });
 
+const parseCredentials = Effect.fn("Auth.parseCredentials")(function*(env: Env, req: Request, options?: CredentialOptions) {
+  return adminCredentials(env, req, options) ?? (yield* parseBearer(extractRawToken(req, options?.allowQueryToken)));
+});
+
 const authenticate = Effect.fn("Auth.authenticate")(function*(
   env: Env, req: Request, options?: CredentialOptions,
 ): Effect.fn.Return<AuthContext, DomainError> {
-  if (!(options?.allowAdmin && verifyAdminHeader(env, req))) {
-    const raw = extractRawToken(req, options?.allowQueryToken ?? false);
-    if (raw?.startsWith(OAUTH_ACCESS_PREFIX)) {
-      const oauth = yield* legacy(() => resolveOAuthAccessToken(env, raw));
-      if (!oauth) return yield* unauthorized("Invalid or expired OAuth token");
-      const tenant = getTenantStub(env, oauth.tenantId);
-      const [profile] = yield* legacy(() => Promise.all([tenant.getProfile(), tenant.assertAccountAccess()]));
-      if (!profile) return yield* unauthorized("Account no longer exists");
-      return { kind: "oauth", tenantId: oauth.tenantId, keyId: oauth.grantId, scopes: oauth.scopes };
-    }
+  const admin = adminCredentials(env, req, options);
+  if (admin) return { ...admin, scopes: ["*"] };
+  const token = extractRawToken(req, options?.allowQueryToken);
+  if (token?.startsWith(OAUTH_ACCESS_PREFIX)) {
+    const oauth = yield* legacy(() => resolveOAuthAccessToken(env, token));
+    if (!oauth) return yield* unauthorized("Invalid or expired OAuth token");
+    const tenant = getTenantStub(env, oauth.tenantId);
+    const [profile] = yield* legacy(() => Promise.all([tenant.getProfile(), tenant.assertAccountAccess()]));
+    if (!profile) return yield* unauthorized("Account no longer exists");
+    return { kind: "oauth", tenantId: oauth.tenantId, keyId: oauth.grantId, scopes: oauth.scopes };
   }
 
-  const creds = yield* parseCredentials(env, req, options);
-  if (creds.kind === "admin") return { ...creds, scopes: ["*"] };
+  const creds = yield* parseBearer(token);
   const tenant = getTenantStub(env, creds.tenantId);
   if (creds.kind === "tenant") {
     const verified = yield* legacy(() => tenant.verifyApiKey(creds.tokenHash));
@@ -113,17 +115,27 @@ const authenticate = Effect.fn("Auth.authenticate")(function*(
     kind: "agent",
     tenantId: verified.tenantId,
     agentId: verified.agentId,
-    scopes: ["agent:run", "agent:read", "agent:input"],
+    scopes: [...AGENT_TOKEN_SCOPES],
   };
+});
+
+const tenantScopeCheck = Effect.fn("Auth.assertTenantScope")(function* (
+  caller: AuthContext, required: string | readonly string[] = "*", options?: { disallowOAuth?: boolean },
+) {
+  if (caller.kind === "agent") {
+    return yield* new ForbiddenError({ code: "forbidden", message: "Agent-scoped tokens cannot access tenant management routes" });
+  }
+  if (options?.disallowOAuth && caller.kind === "oauth") {
+    return yield* new ForbiddenError({ code: "forbidden", message: "OAuth tokens cannot access this endpoint" });
+  }
+  yield* assertScopeEffect(caller, required);
 });
 
 const auth = {
   authenticate,
   parseCredentials,
-  verifyAdmin: Effect.fn("Auth.verifyAdmin")((env: Env, req: Request) =>
-    Effect.sync(() => verifyAdminHeader(env, req))),
-  assertTenantScope: Effect.fn("Auth.assertTenantScope")((...args: Parameters<typeof assertTenantScope>) =>
-    legacy(() => assertTenantScope(...args))),
+  verifyAdmin: (env: Env, req: Request) => Effect.sync(() => verifyAdminHeader(env, req)),
+  assertTenantScope: tenantScopeCheck,
 };
 
 export class Auth extends Context.Service<Auth, typeof auth>()("camelrun/Auth") {
@@ -147,27 +159,21 @@ export function assertTenantScope(
   requiredScope: string | readonly string[] = "*",
   options?: { disallowOAuth?: boolean },
 ): void {
-  if (auth.kind === "agent") {
-    throw new ApiError(403, "forbidden", "Agent-scoped tokens cannot access tenant management routes");
-  }
-  if (options?.disallowOAuth && auth.kind === "oauth") {
-    throw new ApiError(403, "forbidden", "OAuth tokens cannot access this endpoint");
-  }
-  assertScope(auth, requiredScope);
+  runApiSync(tenantScopeCheck(auth, requiredScope, options));
 }
 
-export function assertAgentAccess(
+export const assertAgentAccess = Effect.fn("Auth.assertAgentAccess")(function*(
   auth: AuthContext,
   targetAgentId: string,
   operation: "read" | "run" | "input" | "admin",
-): void {
+) {
   if (auth.kind === "agent") {
     if (auth.agentId !== targetAgentId) {
-      throw new ApiError(403, "forbidden", "Agent token is scoped to a different agent");
+      return yield* new ForbiddenError({ code: "forbidden", message: "Agent token is scoped to a different agent" });
     }
     if (operation === "admin") {
-      throw new ApiError(403, "forbidden", "Agent token cannot modify configuration or delete agents");
+      return yield* new ForbiddenError({ code: "forbidden", message: "Agent token cannot modify configuration or delete agents" });
     }
   }
-  assertScope(auth, `agent:${operation}`);
-}
+  yield* assertScopeEffect(auth, `agent:${operation}`);
+});

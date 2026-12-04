@@ -19,8 +19,7 @@ import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
-import { domainFailure } from "../../api/support.ts";
-import { isDomainError, toApiError } from "../../effect/errors.ts";
+import { isDomainError, toApiError, unwrapDomainError } from "../../effect/errors.ts";
 import { getAgentStub } from "../../agent-do.ts";
 import { MAX_PARKED_RESULT_BYTES } from "../../pi/custom-tool-parks.ts";
 import { CamelFsClient } from "../../camelfs.ts";
@@ -39,10 +38,10 @@ import { vmSizesSupported } from "../../lib/vm-size.ts";
 import type { DirectHandlers } from "../anthropic/routes.ts";
 import { multipartUpload, uploadFilePart } from "../files.ts";
 import { errorHttpResponse, invalid, notFound, OpenAICompatError, typeForStatus, unsupported } from "./errors.ts";
-import { deleteFileEffect, fileContentEffect, loadFileEffect, MAX_FILE_BYTES, NS_FILE, parseExpiresAfter, parseFilename, parsePurpose, putFileEffect, readFileBytesEffect, tooLarge, USABLE_PURPOSES, type OpenAIFileDoc } from "./files.ts";
+import { deleteFile, fileContent, loadFile, MAX_FILE_BYTES, NS_FILE, parseExpiresAfter, parseFilename, parsePurpose, putFile, readFileBytes, tooLarge, USABLE_PURPOSES, type OpenAIFileDoc } from "./files.ts";
 import { importFromOpenAIEffect } from "./importer.ts";
-import { expandEnvironmentTemplateEffect, registerTemplateEffectRoutes } from "./templates.ts";
-import { combineSessionVaults, environmentVaultIds, registerVaultRoutes, sessionVaultIds, vaultBindingChanged, vaultEnvChangedEffect, withVaultEnv, withVaultOAuthRefs, withVaultSecrets, type SessionVaults } from "./vaults.ts";
+import { expandEnvironmentTemplate, registerTemplateRoutes } from "./templates.ts";
+import { combineSessionVaults, environmentVaultIds, registerVaultRoutes, sessionVaultIds, vaultBindingChanged, vaultEnvChanged, withVaultEnv, withVaultOAuthRefs, withVaultSecrets, type SessionVaults } from "./vaults.ts";
 import { assertEgressSecretsStored, egressSecretsKey, type EgressSecretBinding } from "../../lib/egress-secrets.ts";
 import {
   applyConfig,
@@ -86,10 +85,11 @@ import {
 import { sessionEventStreamEffect, type StreamOptions, type StreamState } from "./stream.ts";
 
 import {
-  addRoute, AGENT_ID_RE, compatWebHandler, connectAgentEvents, decodeJsonObject, deleteSessionAgent, facadeContext, getDoc, internalJson, limitQuery,
-  listIds, putDoc, readAgentHistory, readAgentState, refillSpare, requestWithBearer, routeParams, ServerTiming, sessionModelImageInput, SPARE_ID, strictBearer,
+  addRoute, compatWebHandler, connectAgentEvents, decodeJsonObject, deleteSessionAgent, facadeContext, getDoc, internalJson, limitQuery,
+  listIds, putDoc, readAgentHistory, readAgentState, prepareSessionSpare, requestWithBearer, routeParams, ServerTiming, sessionModelImageInput, strictBearer,
   type FacadeContext, type InternalFetch, type TenantStub,
 } from "../http.ts";
+import { compatCall } from "../io.ts";
 import { isCompatId, isNonEmptyString, isNumber, isObject, isString, stringOrNull } from "../schema.ts";
 
 export type { InternalFetch } from "../http.ts";
@@ -152,15 +152,6 @@ const json = (data: unknown, status = 200) => HttpServerResponse.jsonUnsafe(data
 const incorrectApiKey = () =>
   new OpenAICompatError(401, "authentication_error", "Incorrect API key provided. Use a camelRun API key.", "invalid_api_key");
 
-function compatFailure(cause: unknown) {
-  if (cause instanceof OpenAICompatError) return cause;
-  return domainFailure(cause);
-}
-
-function compatCall<A>(run: () => A | PromiseLike<A>) {
-  return Effect.tryPromise({ try: async () => run(), catch: compatFailure });
-}
-
 function webResponse(response: Response): HttpResponse {
   return HttpServerResponse.raw(response.body, {
     status: response.status,
@@ -169,15 +160,9 @@ function webResponse(response: Response): HttpResponse {
   });
 }
 
-function unwrapDefect(error: unknown) {
-  return isDomainError(error) && error._tag === "InternalDefectError" && error.code === "internal_error" && error.legacyStatus === undefined
-    ? error.cause
-    : error;
-}
-
 function renderFailure(cause: Cause.Cause<unknown>): HttpResponse {
   const error = Cause.squash(cause);
-  return errorHttpResponse(unwrapDefect(error));
+  return errorHttpResponse(isDomainError(error) ? unwrapDomainError(error) : error);
 }
 
 // ---- Documents ----
@@ -246,7 +231,7 @@ export function v2<T = Json>(ctx: Ctx, method: string, path: string, body?: unkn
 const readBodyEffect = Effect.fn("OpenAICompat.readBody")(function*(c: OpenAIRequest, maxBytes = MAX_BODY_BYTES) {
   const tooLarge = () => new OpenAICompatError(413, "invalid_request_error", "Request body is too large.", "request_too_large");
   if (Number(c.request.headers.get("content-length") ?? 0) > maxBytes) return yield* Effect.fail(tooLarge());
-  const text = yield* c.http.text.pipe(Effect.mapError((error) => domainFailure(error.cause ?? error)));
+  const text = yield* c.http.text.pipe(Effect.mapError((error) => error.cause ?? error));
   if (text.length > maxBytes) return yield* Effect.fail(tooLarge());
   if (!text.trim()) return {};
   return yield* decodeJsonObject(text,
@@ -415,7 +400,7 @@ async function resolveEnvironmentFileIds(ctx: Ctx, environment: SessionDoc["envi
     if (!put || !("fileId" in put)) continue;
     let doc: OpenAIFileDoc;
     try {
-      doc = await Effect.runPromise(loadFileEffect(ctx.tenant, put.fileId));
+      doc = await Effect.runPromise(loadFile(ctx.tenant, put.fileId));
     } catch (err) {
       if (err instanceof OpenAICompatError && err.status === 404) {
         throw new OpenAICompatError(404, "invalid_request_error", err.message, "not_found", `environment.files[${i}].file_id`);
@@ -465,7 +450,7 @@ async function writeEnvironmentFiles(
   for (const [i, put] of puts.entries()) {
     let base64: string;
     if ("fileId" in put) {
-      const { bytes } = await Effect.runPromise(readFileBytesEffect(ctx.env, ctx.tenant, ctx.auth.tenantId, put.fileId, fileIdParam(i)));
+      const { bytes } = await Effect.runPromise(readFileBytes(ctx.env, ctx.tenant, ctx.auth.tenantId, put.fileId, fileIdParam(i)));
       base64 = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
     } else {
       base64 = put.base64;
@@ -599,7 +584,7 @@ async function createEnvironmentFile(ctx: Ctx, envId: string, body: Json): Promi
   let size = Number(file.size_bytes) || 0;
   if ("fileId" in put) {
     try {
-      size = Number((await Effect.runPromise(loadFileEffect(ctx.tenant, put.fileId))).file.bytes) || 0;
+      size = Number((await Effect.runPromise(loadFile(ctx.tenant, put.fileId))).file.bytes) || 0;
     } catch (err) {
       if (err instanceof OpenAICompatError && err.status === 404) throw new OpenAICompatError(404, "invalid_request_error", err.message, "not_found", "file_id");
       throw err;
@@ -697,7 +682,7 @@ async function readInputImages(ctx: Ctx, model: string, images: InputImage[], pa
     try {
       if (img.type === "file") {
         // An uploaded file (`POST /files`): the tenant's own, not expired; its bytes are checked as any image's.
-        const { bytes } = await Effect.runPromise(readFileBytesEffect(ctx.env, ctx.tenant, ctx.auth.tenantId, img.fileId, img.param));
+        const { bytes } = await Effect.runPromise(readFileBytes(ctx.env, ctx.tenant, ctx.auth.tenantId, img.fileId, img.param));
         out.push({ fileId: randomId("img", 10), bytes, mimeType: checkImage(bytes, null, where) });
       } else {
         const image = await readInlineImage(img, ctx.env, where, (message) => invalid(`${message}.`, param));
@@ -878,7 +863,7 @@ async function pushSessionAgent(ctx: Ctx, doc: SessionDoc, created: boolean, str
 async function syncAgentEgressSecrets(ctx: Ctx, doc: SessionDoc, agentId: string, strict: boolean): Promise<void> {
   const stub = getAgentStub(ctx.env, agentId);
   const current = await stub.getState();
-  const want = await withVaultEnv(ctx, doc, current.egressSecrets ?? [], strict);
+  const want = await Effect.runPromise(withVaultEnv(ctx, doc, current.egressSecrets ?? [], strict));
   if (egressSecretsKey(want) === egressSecretsKey(current.egressSecrets)) return;
   const res = await stub.initAgent({ id: agentId, tenantId: ctx.auth.tenantId, key: doc.camel.key, egressSecrets: want });
   assertEgressSecretsStored(want, res.config.egressSecrets);
@@ -1029,11 +1014,8 @@ async function buildSessionDoc(
   parseEnvironmentAndAgent(body);
   // `environment_template_id`: the template's configuration, the request's fields over it. In place, so the files
   // written into the workspace (`environmentFilePuts`) are the expanded ones.
-  body.environment = await Effect.runPromise(expandEnvironmentTemplateEffect(ctx, body.environment, "environment").pipe(
-    Effect.mapError((error) => {
-      const cause = unwrapDefect(error);
-      return cause === error && isDomainError(error) ? toApiError(error) : cause;
-    }),
+  body.environment = await Effect.runPromise(expandEnvironmentTemplate(ctx, body.environment, "environment").pipe(
+    Effect.mapError((error) => isDomainError(error) ? unwrapDomainError(error) : error),
   ));
   const envVaults = { ids: [] as string[] };
   const environment = await resolveEnvironment(ctx, body.environment, "environment", prefetched.environment, envVaults);
@@ -1099,7 +1081,7 @@ async function buildSessionDoc(
   if (vaults) doc.vaults = vaults;
   const mcp = await withVaultSecrets(ctx, doc, secrets, true);
   // `environment_variable` credentials: placeholders in the sandbox, substituted by the egress gateway.
-  return { doc, secrets: mcp, egressSecrets: await withVaultEnv(ctx, doc, [], true) };
+  return { doc, secrets: mcp, egressSecrets: await Effect.runPromise(withVaultEnv(ctx, doc, [], true)) };
 }
 
 /** Creates a session the slow way (the importer): its own reads, `PUT /v2/agents/:key`, then the document. */
@@ -1108,7 +1090,10 @@ export async function createSessionDoc(
   body: Json,
   opts?: { id?: string; createdAtMs?: number; imported?: boolean; agentId?: string; agentName?: string | null },
 ): Promise<SessionDoc> {
-  const { doc } = await buildSessionDoc(ctx, body, opts);
+  return persistSession(ctx, (await buildSessionDoc(ctx, body, opts)).doc);
+}
+
+async function persistSession(ctx: Ctx, doc: SessionDoc): Promise<SessionDoc> {
   if (await getDoc(ctx, NS_SESSION, doc.id)) {
     throw new OpenAICompatError(409, "conflict_error", `Session '${doc.id}' already exists.`, "session_exists");
   }
@@ -1869,9 +1854,7 @@ const createSessionFast = Effect.fn("OpenAICompat.createSessionFast")(function*(
   const agentRef = isString(body.agent_id) ? body.agent_id : null;
   const envRaw = body.environment as Json | undefined;
   const envRef = isObject(envRaw) && envRaw.type === "openai_hosted" && isString(envRaw.environment_id) ? envRaw.environment_id : null;
-  // The new agent's Durable Object: the spare, else a fresh id whose object starts being created now.
-  const freshAgentId = randomId("agt", 8);
-  const freshWarm = inputValue ? getAgentStub(c.env, freshAgentId).warm(false).catch(() => null) : null;
+  const spare = prepareSessionSpare(c.env, NS_SPARE, inputValue !== null);
   const tenant = getTenantStub(c.env, creds.tenantId);
   // As `context`: an invalid, revoked or suspended key is a 401.
   const authorized = yield* Effect.tryPromise({
@@ -1881,16 +1864,14 @@ const createSessionFast = Effect.fn("OpenAICompat.createSessionFast")(function*(
       docs: inputValue
         ? [...(agentRef ? [{ namespace: NS_AGENT, id: agentRef }] : []), ...(envRef ? [{ namespace: NS_ENV, id: envRef }] : [])]
         : [],
-      ...(inputValue ? { claim: { namespace: NS_SPARE, id: SPARE_ID } } : {}),
+      ...(inputValue ? { claim: spare.claim } : {}),
     }),
     catch: incorrectApiKey,
   });
   timing.mark("authorize");
   yield* authService.assertTenantScope(authorized.auth);
-  const claimed = authorized.claimed?.agentId;
-  const spare = isString(claimed) && AGENT_ID_RE.test(claimed) ? claimed : null;
   const ctx = facadeContext(c, authorized.auth, token, internal, tenant);
-  if (inputValue) ctx.exec.waitUntil(refillSpare(ctx, NS_SPARE, spare ? freshAgentId : null, freshWarm, "oai_spare_agent_failed"));
+  const camelAgentId = spare.finish(ctx, authorized.claimed?.agentId, "oai_spare_agent_failed", inputValue !== null);
   if (Result.isFailure(input)) return yield* Effect.fail(input.failure);
   const { prompt, images: inputImages } = input.success;
   const idem = c.request.headers.get("idempotency-key") || undefined;
@@ -1913,7 +1894,6 @@ const createSessionFast = Effect.fn("OpenAICompat.createSessionFast")(function*(
     const existing = yield* compatCall(() => getDoc<SessionDoc>(ctx, NS_SESSION, idemId));
     if (existing) return yield* replay(existing);
   }
-  const camelAgentId = spare ?? freshAgentId;
   doc.camel.agentId = camelAgentId;
   const format = doc.config.text.format;
   const upsert = {
@@ -1994,21 +1974,17 @@ const createSessionSlow = Effect.fn("OpenAICompat.createSessionSlow")(function*(
   const signal = body.stream === true ? c.request.signal : null;
   const idem = c.request.headers.get("idempotency-key") || undefined;
   const idemId = idem ? yield* compatCall(() => idempotentSessionId(ctx.auth.tenantId, idem)) : null;
-  const { doc: draft } = yield* compatCall(() => buildSessionDoc(ctx, body));
-  const images = yield* compatCall(() => readInputImages(ctx, camelModel(draft.config.model), inputImages, "input"));
+  const { doc } = yield* compatCall(() => buildSessionDoc(ctx, body, idemId ? { id: idemId } : undefined));
+  const images = yield* compatCall(() => readInputImages(ctx, camelModel(doc.config.model), inputImages, "input"));
   const envFiles = environmentFilePuts(body);
-  yield* compatCall(() => resolveEnvironmentFileIds(ctx, draft.environment, envFiles));
+  yield* compatCall(() => resolveEnvironmentFileIds(ctx, doc.environment, envFiles));
   if (idemId) {
     const existing = yield* compatCall(() => getDoc<SessionDoc>(ctx, NS_SESSION, idemId));
     if (existing) return yield* replayIdempotentSession(ctx, existing, idem!, signal, prompt, envFiles, images);
   }
-  const doc = yield* compatCall(() => createSessionDoc(ctx, body, idemId ? { id: idemId } : undefined));
+  yield* compatCall(() => persistSession(ctx, doc));
   const files = yield* compatCall(async () => {
     try {
-      if (envFiles.some((f) => "fileId" in f)) {
-        await resolveEnvironmentFileIds(ctx, doc.environment, envFiles);
-        await saveSession(ctx, doc);
-      }
       await writeEnvironmentFiles(ctx, doc, envFiles);
       return await attachInputImages(ctx, doc, images);
     } catch (err) {
@@ -2059,25 +2035,24 @@ async function listSubagents(ctx: Ctx, doc: SessionDoc): Promise<Json[]> {
   return Promise.all(rows.map(async (row) => renderSubagent(row, doc.id, doc.agent_id, await childFirstTask(ctx, doc, row, state))));
 }
 
-async function childHistory(ctx: Ctx, row: ChildAgentRow): Promise<HistoryMessage[]> {
-  return (await readAgentHistory(getAgentStub(ctx.env, row.childAgentId))) as HistoryMessage[];
+async function subagentHistory(ctx: Ctx, row: ChildAgentRow) {
+  const stub = getAgentStub(ctx.env, row.childAgentId);
+  const [{ runs }, history] = await Promise.all([stub.getRunState(), readAgentHistory(stub) as Promise<HistoryMessage[]>]);
+  return { runs, history, aliases: turnAliases(runs) };
 }
 
 /** A subagent's own items: its history, as the session's items are built (its tools are camelRun builtins). */
 async function subagentItems(ctx: Ctx, row: ChildAgentRow): Promise<Json[]> {
-  const stub = getAgentStub(ctx.env, row.childAgentId);
-  const [runState, history] = await Promise.all([stub.getRunState(), childHistory(ctx, row)]);
   // A message steered into a child's running turn (`send_message` with `steer`) belongs to that turn.
-  const aliases = turnAliases(runState.runs as RunRecord[]);
+  const { history, aliases } = await subagentHistory(ctx, row);
   const builder = new ItemBuilder(new Set(), new Set(), { rootAgentId: row.id, turnOf: (id) => aliases.get(id) ?? id });
   for (const m of history) builder.add(m);
   return builder.items.map((b) => b.item);
 }
 
 async function subagentTurns(ctx: Ctx, doc: SessionDoc, row: ChildAgentRow): Promise<Json[]> {
-  const stub = getAgentStub(ctx.env, row.childAgentId);
-  const [runState, history] = await Promise.all([stub.getRunState(), childHistory(ctx, row)]);
-  return turnsOf(doc.id, row.id, runState.runs as RunRecord[], history, row.id, turnAliases(runState.runs as RunRecord[]));
+  const { runs, history, aliases } = await subagentHistory(ctx, row);
+  return turnsOf(doc.id, row.id, runs, history, row.id, aliases);
 }
 
 /**
@@ -2176,7 +2151,7 @@ export function createOpenAICompatHandler(internal: InternalFetch, direct: Direc
     const body = yield* readBodyEffect(c);
     const given = body.environment as Json | undefined;
     if (!given || given.type !== "openai_hosted") throw invalid("`environment.type` must be openai_hosted.", "environment.type");
-    const env = (yield* expandEnvironmentTemplateEffect(ctx, given, "environment")) as Json;
+    const env = (yield* expandEnvironmentTemplate(ctx, given, "environment")) as Json;
     if (env !== given && Array.isArray(env.files) && env.files.length > 0 && !(Array.isArray(given.files) && given.files.length > 0)) {
       throw unsupported(
         "An environment template with `files` on a stored environment (camelRun writes files into one session's workspace: name the template in the session's inline `environment`)",
@@ -2204,7 +2179,7 @@ export function createOpenAICompatHandler(internal: InternalFetch, direct: Direc
     return json(listOf(infos, page.hasMore));
   });
   // Before `/agents/environments/:id`, which would take `templates` for an id.
-  registerTemplateEffectRoutes(authenticatedRoute, readBodyEffect, listQuery, listOf);
+  registerTemplateRoutes(authenticatedRoute, readBodyEffect, listQuery, listOf);
   route("POST", "/agents/environments/:id/files", function*(ctx, c) {
     const id = param(c, "id");
     const body = yield* readBodyEffect(c, MAX_ENV_FILE_BODY_BYTES);
@@ -2336,7 +2311,7 @@ export function createOpenAICompatHandler(internal: InternalFetch, direct: Direc
     if (idem !== undefined && idem.length > 256) throw invalid("Idempotency-Key is at most 256 characters.");
     if (idem && doc.seen_keys.some(([k]) => k === idem)) return HttpServerResponse.empty({ status: 202 });
     // A rotated, added or deleted vault credential takes effect at the next turn (`compat/openai/vaults.ts`).
-    if ((yield* compatCall(() => vaultBindingChanged(ctx, doc))) || (yield* vaultEnvChangedEffect(ctx, doc))) {
+    if ((yield* compatCall(() => vaultBindingChanged(ctx, doc))) || (yield* vaultEnvChanged(ctx, doc))) {
       yield* compatCall(() => pushSessionAgent(ctx, doc, false, false));
     }
     let state = yield* compatCall(() => readState(ctx, doc));
@@ -2397,12 +2372,17 @@ export function createOpenAICompatHandler(internal: InternalFetch, direct: Direc
       const doc = await loadSession(ctx, param(c, "id"));
       return json(pageOf(await read(ctx, c, doc), q));
     });
-  const subagentPage = (path: string, read: (ctx: Ctx, doc: SessionDoc, row: ChildAgentRow) => Promise<Json[]>) =>
-    sessionPage(`/subagents/:subId${path}`, async (ctx, c, doc) => read(ctx, doc, await loadSubagent(ctx, doc, param(c, "subId"))));
+  const subagentPage = (path: string, read: (ctx: Ctx, doc: SessionDoc, row: ChildAgentRow, c: OpenAIRequest) => Promise<Json[]>) =>
+    sessionPage(`/subagents/:subId${path}`, async (ctx, c, doc) => read(ctx, doc, await loadSubagent(ctx, doc, param(c, "subId")), c));
   const turnById = (turns: Json[], id: string) => {
     const turn = turns.find((candidate) => candidate.id === id);
     if (!turn) throw notFound("turn", id);
     return json(turn);
+  };
+  const itemsInTurn = async (items: Json[], id: string, exists: () => Promise<boolean>) => {
+    const matches = items.filter((item) => item.turn_id === id);
+    if (matches.length === 0 && !(await exists())) throw notFound("turn", id);
+    return matches;
   };
 
   // -- History: items, turns --
@@ -2412,16 +2392,10 @@ export function createOpenAICompatHandler(internal: InternalFetch, direct: Direc
     const turns = yield* compatCall(() => sessionTurns(ctx, doc));
     return turnById(turns, param(c, "turnId"));
   });
-  route("GET", "/agents/sessions/:id/turns/:turnId/items", function*(ctx, c) {
-    const q = listQuery(c);
-    const doc = yield* compatCall(() => loadSession(ctx, param(c, "id")));
-    const { items } = yield* compatCall(() => sessionItems(ctx, doc));
-    const turnItems = items.filter((i) => i.turn_id === param(c, "turnId"));
-    if (turnItems.length === 0) {
-      const state = yield* compatCall(() => readState(ctx, doc));
-      if (!state.runs.some((r) => r.id === param(c, "turnId"))) throw notFound("turn", param(c, "turnId"));
-    }
-    return json(pageOf(turnItems, q));
+  sessionPage("/turns/:turnId/items", async (ctx, c, doc) => {
+    const { items } = await sessionItems(ctx, doc);
+    const turnId = param(c, "turnId");
+    return itemsInTurn(items, turnId, async () => (await readState(ctx, doc)).runs.some((r) => r.id === turnId));
   });
 
   // -- Artifacts --
@@ -2483,14 +2457,9 @@ export function createOpenAICompatHandler(internal: InternalFetch, direct: Direc
     const turns = yield* compatCall(() => subagentTurns(ctx, doc, row));
     return turnById(turns, param(c, "turnId"));
   });
-  route("GET", "/agents/sessions/:id/subagents/:subId/turns/:turnId/items", function*(ctx, c) {
-    const q = listQuery(c);
-    const doc = yield* compatCall(() => loadSession(ctx, param(c, "id")));
-    const row = yield* compatCall(() => loadSubagent(ctx, doc, param(c, "subId")));
+  subagentPage("/turns/:turnId/items", async (ctx, doc, row, c) => {
     const turnId = param(c, "turnId");
-    const items = (yield* compatCall(() => subagentItems(ctx, row))).filter((i) => i.turn_id === turnId);
-    if (items.length === 0 && !(yield* compatCall(() => subagentTurns(ctx, doc, row))).some((t) => t.id === turnId)) throw notFound("turn", turnId);
-    return json(pageOf(items, q));
+    return itemsInTurn(await subagentItems(ctx, row), turnId, async () => (await subagentTurns(ctx, doc, row)).some((t) => t.id === turnId));
   });
   sessionRoute("*", "/subagents/:subId/*", function*(_ctx, c) {
     throw new OpenAICompatError(404, "invalid_request_error", `Unknown route: ${c.request.method} ${c.url.pathname}.`, "unknown_url");
@@ -2657,12 +2626,11 @@ export function createOpenAICompatHandler(internal: InternalFetch, direct: Direc
 
   // -- Vaults: static bearer credentials for MCP servers (`compat/openai/vaults.ts`). --
   registerVaultRoutes(authenticatedRoute, readBodyEffect);
-  route("*", "/assistants", function*() {
-    throw new OpenAICompatError(410, "invalid_request_error", "The Assistants API was shut down on 2026-08-26; use the Agents API.", "gone");
-  });
-  route("*", "/assistants/*", function*() {
-    throw new OpenAICompatError(410, "invalid_request_error", "The Assistants API was shut down on 2026-08-26; use the Agents API.", "gone");
-  });
+  for (const path of ["/assistants", "/assistants/*"] as const) {
+    route("*", path, function*() {
+      throw new OpenAICompatError(410, "invalid_request_error", "The Assistants API was shut down on 2026-08-26; use the Agents API.", "gone");
+    });
+  }
 
   // -- Files (`files.ts`): uploads that input_image, environment files and function outputs name by `file_id` --
   route("POST", "/files", function*(ctx, c) {
@@ -2673,13 +2641,13 @@ export function createOpenAICompatHandler(internal: InternalFetch, direct: Direc
     const blob = yield* uploadFilePart(form, MAX_FILE_BYTES, tooLarge,
       () => invalid("`file` is required: the file's bytes as a multipart file part.", "file"));
     const bytes = new Uint8Array((yield* compatCall(() => blob.arrayBuffer())));
-    const { file } = yield* putFileEffect(ctx.env, ctx.tenant, ctx.auth.tenantId, {
+    const { file } = yield* putFile(ctx.env, ctx.tenant, ctx.auth.tenantId, {
       bytes,
       filename: parseFilename(blob.name),
       purpose,
       mimeType: blob.type || "application/octet-stream",
       expiresInS,
-    }).pipe(Effect.mapError(compatFailure));
+    });
     return json(file);
   });
   route("GET", "/files", function*(ctx, c) {
@@ -2698,19 +2666,19 @@ export function createOpenAICompatHandler(internal: InternalFetch, direct: Direc
     return json(listOf(data, page.next !== null));
   });
   route("GET", "/files/:id", function*(ctx, c) {
-    return json((yield* loadFileEffect(ctx.tenant, param(c, "id")).pipe(Effect.mapError(compatFailure))).file);
+    return json((yield* loadFile(ctx.tenant, param(c, "id"))).file);
   });
   route("GET", "/files/:id/content", function*(ctx, c) {
-    return webResponse(yield* fileContentEffect(ctx.env, ctx.tenant, ctx.auth.tenantId, param(c, "id")).pipe(Effect.mapError(compatFailure)));
+    return webResponse(yield* fileContent(ctx.env, ctx.tenant, ctx.auth.tenantId, param(c, "id")));
   });
   route("DELETE", "/files/:id", function*(ctx, c) {
-    return json(yield* deleteFileEffect(ctx.env, ctx.tenant, ctx.auth.tenantId, param(c, "id")).pipe(Effect.mapError(compatFailure)));
+    return json(yield* deleteFile(ctx.env, ctx.tenant, ctx.auth.tenantId, param(c, "id")));
   });
 
   // -- Import from OpenAI --
   route("POST", "/_camelrun/import", function*(ctx, c) {
     const body = yield* readBodyEffect(c);
-    return json(yield* importFromOpenAIEffect(ctx, body).pipe(Effect.mapError(compatFailure)));
+    return json(yield* importFromOpenAIEffect(ctx, body));
   });
 
   // -- Agents by id (after every /agents/<word> route above) --

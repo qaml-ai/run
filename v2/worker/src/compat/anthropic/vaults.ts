@@ -5,23 +5,23 @@ import { openSecretBound, vaultSecret } from "../../crypto.ts";
 import type { EgressSecretBinding, InjectionLocation } from "../../lib/egress-secrets.ts";
 import type { AuthContext, Env, McpServerSpec } from "../../types.ts";
 import { isObject, type Json } from "../schema.ts";
-import { askVaultOAuthTokenEffect, credentialAad, probeMcpServerEffect } from "../vault-oauth.ts";
+import { askVaultOAuthToken, credentialAad, probeMcpServer } from "../vault-oauth.ts";
 import {
   applyVaultHeaders,
-  archiveCredentialEffect,
-  archiveVaultEffect,
-  bearerHeadersEffect,
+  archiveCredential,
+  archiveVault,
+  bearerHeaders,
   bindingFingerprint,
-  bindSessionCredentialsEffect,
-  bindSessionEnvCredentialsEffect,
+  bindSessionCredentials,
+  bindSessionEnvCredentials,
   egressBindingsFor,
   envBindingFingerprint,
-  getCredentialEffect,
-  getVaultEffect,
+  getCredential,
+  readVault,
   registerVaultCrudRoutes,
   renderCredential,
   renderVault,
-  resolveSessionVaultsEffect,
+  resolveSessionVaults,
   runVault,
   vaultFailureCause,
   vaultOAuthRefs,
@@ -31,7 +31,7 @@ import {
   type VaultRouteHandler,
   type VaultScope,
 } from "../vaults.ts";
-import { CompatError, compatIO, invalid, notFound, toCompatFailure, type CompatFailure } from "./errors.ts";
+import { compatError, compatIO, invalid, notFound, toCompatFailure, type CompatFailure } from "./errors.ts";
 import { newId, normalizeMetadata } from "./mapping.ts";
 import type { AddCompatRoute, AuthenticatedEffectRoute, CompatRequest as C } from "./routes.ts";
 
@@ -51,8 +51,8 @@ export function vaultScope(cma: VaultCtx): VaultScope {
     errors: {
       invalid: (m) => invalid(m),
       notFound: (kind, id) => notFound(kind === "vault" ? "Vault" : "Credential", id),
-      conflict: (m) => new CompatError(409, "invalid_request_error", m),
-      unavailable: (m) => new CompatError(503, "overloaded_error", m),
+      conflict: (m) => compatError(409, "invalid_request_error", m),
+      unavailable: (m) => compatError(503, "overloaded_error", m),
     },
   };
 }
@@ -118,19 +118,19 @@ export function registerVaultRoutes(add: AddCompatRoute, h: Helpers): void {
     json,
   });
 
-  const vault = (s: VaultScope, c: C) => getVaultEffect(s, vaultRouteId(s, c, "vault"));
-  const credential = (s: VaultScope, c: C) => getCredentialEffect(s, vaultRouteId(s, c, "vault"), vaultRouteId(s, c, "credential"));
+  const vault = (s: VaultScope, c: C) => readVault(s, vaultRouteId(s, c, "vault"));
+  const credential = (s: VaultScope, c: C) => getCredential(s, vaultRouteId(s, c, "vault"), vaultRouteId(s, c, "credential"));
   add("POST", "/v1/vaults/:id/archive", authorize(WRITE, Effect.fn("Vault.archiveRoute")(function*(s: VaultScope, c: C) {
-    return json(renderVault(s, yield* archiveVaultEffect(s, yield* vault(s, c))));
+    return json(renderVault(s, yield* archiveVault(s, yield* vault(s, c))));
   })));
   add("POST", "/v1/vaults/:id/credentials/:cid/archive", authorize(WRITE, Effect.fn("Vault.archiveCredentialRoute")(function*(s: VaultScope, c: C) {
-    return json(renderCredential(s, yield* archiveCredentialEffect(s, yield* credential(s, c))));
+    return json(renderCredential(s, yield* archiveCredential(s, yield* credential(s, c))));
   })));
   add("POST", "/v1/vaults/:id/credentials/:cid/mcp_oauth_validate", authorize(WRITE, Effect.fn("Vault.validateOAuth")(function*(s: VaultScope, c: C) {
     return json(yield* validateOAuthCredential(s, yield* credential(s, c)));
   })));
   add("*", "/v1/vaults/*", route(READ, (c) => Effect.fail(
-    new CompatError(404, "not_found_error", `Route not found: ${c.raw.method} ${c.path.slice(0, 200)}`),
+    compatError(404, "not_found_error", `Route not found: ${c.raw.method} ${c.path.slice(0, 200)}`),
   )));
 }
 
@@ -150,12 +150,12 @@ const validateOAuthCredential = Effect.fn("Vault.probeOAuthCredential")(function
   if (cred.archived_at || !cred.sealed) return done("invalid", null, null);
   const sealed = cred.sealed;
   const token = yield* compatIO(() => openSecretBound(sealed, vaultSecret(s.env), credentialAad(s.tenantId, s.prefix, cred.id)));
-  const probe = yield* probeMcpServerEffect(s.env, cred.mcp_server_url, `Bearer ${token}`, fetch).pipe(Effect.provide(FetchHttpClient.layer));
+  const probe = yield* probeMcpServer(s.env, cred.mcp_server_url, `Bearer ${token}`, fetch).pipe(Effect.provide(FetchHttpClient.layer));
   if (probe.ok) return done("valid", null, null);
   const mcpProbe = { http_response: probe.http, method: "initialize" };
   if (!probe.unauthorized) return done("unknown", mcpProbe, null);
   if (!base.has_refresh_token) return done("invalid", mcpProbe, { http_response: null, status: "no_refresh_token" });
-  const res = yield* askVaultOAuthTokenEffect(s.tenant, {
+  const res = yield* askVaultOAuthToken(s.tenant, {
     facade: s.prefix,
     credentialId: cred.id,
     tenantId: s.tenantId,
@@ -179,7 +179,7 @@ export interface SessionVaults {
 
 /** `vault_ids` on `POST /v1/sessions`: validated (404 for an unknown vault, 400 for an archived one). */
 export function sessionVaultIds(cma: VaultCtx, raw: unknown): Promise<string[]> {
-  return runVault(resolveSessionVaultsEffect(vaultScope(cma), raw));
+  return runVault(resolveSessionVaults(vaultScope(cma), raw));
 }
 
 /**
@@ -195,8 +195,8 @@ export async function withVaultCredentials(
 ): Promise<{ servers: McpServerSpec[]; bound: Record<string, string> }> {
   const s = vaultScope(cma);
   return runVault(Effect.gen(function*() {
-    const bound = yield* bindSessionCredentialsEffect(s, vaultIds, servers, { rule: "first", strict: false });
-    const headers = yield* bearerHeadersEffect(s, bound);
+    const bound = yield* bindSessionCredentials(s, vaultIds, servers, { rule: "first", strict: false });
+    const headers = yield* bearerHeaders(s, bound);
     return { servers: applyVaultHeaders(servers, headers, Object.keys(previous), vaultOAuthRefs(s, bound)), bound: bindingFingerprint(bound) };
   }));
 }
@@ -221,7 +221,7 @@ export function bindingOf(bound: Record<string, string>, slug: string | null): R
 
 /** Whether the session's vault binding changed since it was recorded (a credential rotated, archived, added or deleted). */
 export async function vaultBindingChanged(cma: VaultCtx, vaults: SessionVaults, servers: Array<{ name: string; url: string }>): Promise<boolean> {
-  const bound = await runVault(bindSessionCredentialsEffect(vaultScope(cma), vaults.ids, servers, { rule: "first", strict: false }));
+  const bound = await runVault(bindSessionCredentials(vaultScope(cma), vaults.ids, servers, { rule: "first", strict: false }));
   return JSON.stringify(bindingFingerprint(bound)) !== JSON.stringify(vaults.bound);
 }
 
@@ -236,12 +236,12 @@ export async function withVaultEnv(
   previous: readonly EgressSecretBinding[] = [],
 ): Promise<{ egressSecrets: EgressSecretBinding[]; env: Record<string, string> }> {
   const s = vaultScope(cma);
-  const bound = await runVault(bindSessionEnvCredentialsEffect(s, vaultIds, { rule: "first", strict: false }));
+  const bound = await runVault(bindSessionEnvCredentials(s, vaultIds, { rule: "first", strict: false }));
   return { egressSecrets: egressBindingsFor(s, bound, previous), env: envBindingFingerprint(bound) };
 }
 
 /** Whether the session's environment variable credentials changed since recorded (one added, archived or deleted). */
 export async function vaultEnvChanged(cma: VaultCtx, vaults: SessionVaults): Promise<boolean> {
-  const bound = await runVault(bindSessionEnvCredentialsEffect(vaultScope(cma), vaults.ids, { rule: "first", strict: false }));
+  const bound = await runVault(bindSessionEnvCredentials(vaultScope(cma), vaults.ids, { rule: "first", strict: false }));
   return JSON.stringify(envBindingFingerprint(bound)) !== JSON.stringify(vaults.env ?? {});
 }

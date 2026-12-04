@@ -12,7 +12,7 @@
  * `model_does_not_support_mid_conversation_system`. A camelRun model id (`provider/model`) has no such list: its system
  * prompt takes the text whatever the model.
  */
-import { CompatError, invalid } from "./errors.ts";
+import { compatError, invalid } from "./errors.ts";
 import type { Json } from "./mapping.ts";
 
 /** Anthropic's models that take `system.message` (Managed Agents docs, "Supported models"), without date suffixes. */
@@ -63,7 +63,7 @@ export function assertModelTakesSystemMessages(modelId: string): void {
   if (modelId.includes("/")) return;
   const base = modelId.replace(/-\d{8}$/, "");
   if (SYSTEM_MESSAGE_MODELS.has(base)) return;
-  throw new CompatError(
+  throw compatError(
     400,
     "invalid_request_error",
     `model_does_not_support_mid_conversation_system: ${modelId.slice(0, 128)} does not support system.message events`,

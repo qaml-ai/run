@@ -1,10 +1,8 @@
 import type { CodemodeGlobal } from "@earendil-works/pi-durable/codemode";
-import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { assertSafeBrowserUrl } from "../browser.ts";
 import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
-import { toApiError } from "../effect/errors.ts";
 import { EGRESS_DEADLINES, withDeadline } from "../lib/egress.ts";
 import { readResponseTextBounded } from "../lib/exec-output.ts";
 import {
@@ -12,7 +10,7 @@ import {
   fetchWithValidatedRedirects,
   type Fetcher,
 } from "../lib/no-redirect.ts";
-import { assertSafeWebhookUrlEffect, type WebhookUrlEnv } from "../lib/webhook-url.ts";
+import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../lib/webhook-url.ts";
 import { openToolHeaders, type ToolHeaderSealEnv } from "../lib/tool-header-seal.ts";
 import { assertUrlHostAllowed, type NetworkPolicy } from "../lib/network-policy.ts";
 import { CHARS_PER_TOKEN, domainRefusal, urlNotAllowed, type WebToolsPolicy } from "../lib/web-tool-policy.ts";
@@ -24,56 +22,50 @@ const MAX_WEB_FETCH_REDIRECTS = 5;
 const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 const isFiniteNumber = Schema.is(Schema.Finite);
 
-const request = <A>(run: () => PromiseLike<A>) => Effect.tryPromise({ try: run, catch: (cause) => cause });
-
 /**
  * Reads at most `maxBytes` from a response body without throwing `ResponseTooLargeError`,
  * cancelling the upstream stream immediately once the byte cap is reached so memory stays
  * strictly O(maxBytes) bounded while normal web pages truncate cleanly.
  */
-const readResponseTextPrefix = Effect.fn("PiTools.readResponseTextPrefix")(function*(res: Response, maxBytes: number) {
-  const body = res.body;
-  if (!body || maxBytes <= 0) {
-    yield* Effect.promise(async () => { await body?.cancel().catch(() => {}); });
+async function readResponseTextPrefix(res: Response, maxBytes: number): Promise<string> {
+  if (!res.body || maxBytes <= 0) {
+    await res.body?.cancel().catch(() => {});
     return "";
   }
-  return yield* Effect.acquireUseRelease(
-    Effect.sync(() => body.getReader()),
-    (reader) => Effect.gen(function*() {
-      const chunks: Uint8Array[] = [];
-      let total = 0;
-      for (;;) {
-        const { done, value } = yield* request(() => reader.read());
-        if (done) break;
-        if (!value || value.byteLength === 0) continue;
-        const remaining = maxBytes - total;
-        if (value.byteLength >= remaining) {
-          chunks.push(value.byteLength === remaining ? value : value.subarray(0, remaining));
-          total = maxBytes;
-          yield* Effect.promise(() => reader.cancel().catch(() => {}));
-          break;
-        }
-        chunks.push(value);
-        total += value.byteLength;
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      const remaining = maxBytes - total;
+      if (value.byteLength >= remaining) {
+        chunks.push(value.byteLength === remaining ? value : value.subarray(0, remaining));
+        total = maxBytes;
+        await reader.cancel().catch(() => {});
+        break;
       }
-      const joined = new Uint8Array(total);
-      let offset = 0;
-      for (const chunk of chunks) {
-        joined.set(chunk, offset);
-        offset += chunk.byteLength;
-      }
-      return new TextDecoder("utf-8").decode(joined);
-    }),
-    (reader) => Effect.sync(() => reader.releaseLock()),
-  );
-});
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const joined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    joined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder("utf-8").decode(joined);
+}
 
-type WebFetchOptions = { signal?: AbortSignal; fetcher?: Fetcher; network?: NetworkPolicy; webTools?: WebToolsPolicy["fetch"] };
-
-const webFetch = Effect.fn("PiTools.webFetch")(function*(
+export async function executeWebFetch(
   args: { url: string; maxChars?: number },
-  opts?: WebFetchOptions,
-) {
+  opts?: { signal?: AbortSignal; fetcher?: Fetcher; network?: NetworkPolicy; webTools?: WebToolsPolicy["fetch"] },
+): Promise<{ url: string; status: number; contentType: string; body: string }> {
   const requested =
     isFiniteNumber(args.maxChars) && args.maxChars > 0
       ? Math.min(Math.floor(args.maxChars), 512_000)
@@ -96,7 +88,7 @@ const webFetch = Effect.fn("PiTools.webFetch")(function*(
         return url;
       }
     : assertSafeBrowserUrl;
-  const { response, finalUrl } = yield* request(() => fetchWithValidatedRedirects(
+  const { response, finalUrl } = await fetchWithValidatedRedirects(
     fetcher,
     args.url,
     validate,
@@ -105,21 +97,14 @@ const webFetch = Effect.fn("PiTools.webFetch")(function*(
       signal,
     },
     MAX_WEB_FETCH_REDIRECTS,
-  ));
-  const text = yield* readResponseTextPrefix(response, maxBytes);
+  );
+  const text = await readResponseTextPrefix(response, maxBytes);
   return {
     url: finalUrl,
     status: response.status,
     contentType: response.headers.get("content-type") ?? "text/plain",
     body: text.slice(0, maxChars),
   };
-});
-
-export function executeWebFetch(
-  args: { url: string; maxChars?: number },
-  opts?: WebFetchOptions,
-): Promise<{ url: string; status: number; contentType: string; body: string }> {
-  return Effect.runPromise(webFetch(args, opts));
 }
 
 export interface WebhookToolCallOptions {
@@ -132,17 +117,17 @@ export interface WebhookToolCallOptions {
   fetcher?: Fetcher;
 }
 
-const callWebhook = Effect.fn("PiTools.callWebhook")(function*(
+/** The call every webhook tool makes: SSRF-checked URL, no redirects, a deadline, a bounded body. Returns the status and body. */
+export async function callWebhookTool(
   spec: CustomToolSpec,
   payload: Record<string, unknown>,
   opts: WebhookToolCallOptions,
-) {
-  const safeUrl = yield* Effect.mapError(assertSafeWebhookUrlEffect(spec.url, opts.env), toApiError);
+): Promise<{ status: number; ok: boolean; text: string }> {
+  const safeUrl = assertSafeWebhookUrl(spec.url, opts.env).toString();
   const fetcher: Fetcher = opts.fetcher ?? fetch;
   // Sealed header values (V2-L16) are opened for this request only.
-  const headers = yield* request(() =>
-    openToolHeaders(opts.env, opts.tenantId ?? "", { kind: "tool", name: spec.name }, spec.headers));
-  const res = yield* request(() => fetchWithoutRedirects(fetcher, safeUrl.toString(), {
+  const headers = await openToolHeaders(opts.env, opts.tenantId ?? "", { kind: "tool", name: spec.name }, spec.headers);
+  const res = await fetchWithoutRedirects(fetcher, safeUrl, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -152,18 +137,9 @@ const callWebhook = Effect.fn("PiTools.callWebhook")(function*(
     },
     body: JSON.stringify(payload),
     signal: withDeadline(EGRESS_DEADLINES.webhookMs, opts.signal),
-  }));
-  const text = yield* request(() => readResponseTextBounded(res, EGRESS_DEADLINES.toolWebhookBytes));
+  });
+  const text = await readResponseTextBounded(res, EGRESS_DEADLINES.toolWebhookBytes);
   return { status: res.status, ok: res.ok, text };
-});
-
-/** The call every webhook tool makes: SSRF-checked URL, no redirects, a deadline, a bounded body. Returns the status and body. */
-export function callWebhookTool(
-  spec: CustomToolSpec,
-  payload: Record<string, unknown>,
-  opts: WebhookToolCallOptions,
-): Promise<{ status: number; ok: boolean; text: string }> {
-  return Effect.runPromise(callWebhook(spec, payload, opts));
 }
 
 export async function executeWebhookTool(

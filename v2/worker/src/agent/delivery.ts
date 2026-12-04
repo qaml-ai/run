@@ -7,7 +7,8 @@ import type { ChannelRunEvent } from "../channels/types.ts";
 import { recordCriticalSignal } from "../critical-signal.ts";
 import { randomId } from "../crypto.ts";
 import { ServiceUnavailableError } from "../effect/errors.ts";
-import { sendOutbox } from "../effect/outbox.ts";
+import { DoSqlite } from "../effect/do-sqlite.ts";
+import { deliverDueOutbox, outboxBackoffMs, outboxTable } from "../effect/outbox.ts";
 import { deliverDueSettlements, flushAllSettlements, hasUnreconciledRuns, reconcileUnsettledRuns } from "../pi/settlement-outbox.ts";
 import { ApiError, type AgentConfig, type Env, type QueueMessagePayload, type RunRecord, extractApiError } from "../types.ts";
 import { isTerminalRunStatus } from "./runs.ts";
@@ -293,7 +294,11 @@ export class AgentChannelRuns {
 /** Non-required outbox deliveries (run-terminal webhooks, channel replies) are dropped after this many attempts (~25 min). */
 const APP_WEBHOOK_MAX_ATTEMPTS = 12;
 
-function makeAgentOutbox(env: Env, sql: () => SqlStorage, readConfig: () => AgentConfig | null) {
+const appOutbox = outboxTable("app_webhook_deliveries", "id");
+
+function makeAgentOutbox(
+  db: typeof DoSqlite.Service, env: Env, sql: () => SqlStorage, readConfig: () => AgentConfig | null,
+) {
   type Billing = Parameters<typeof reconcileUnsettledRuns>[1];
 
   const reconcileAndDeliver = Effect.fn("AgentOutbox.reconcileAndDeliver")(function*(
@@ -327,60 +332,43 @@ function makeAgentOutbox(env: Env, sql: () => SqlStorage, readConfig: () => Agen
         now,
       )
       .toArray();
-    const run = Effect.runPromiseWith(yield* Effect.context<never>());
-    const deliver = Effect.fn("AgentOutbox.deliverAppWebhook")(function*({ id, message_json, attempts, required }: typeof deliveries[number]) {
-      const result = yield* Effect.result(sendOutbox(async () => {
+    yield* deliverDueOutbox(db, appOutbox, deliveries, now, stopping, {
+      claim: false,
+      prepare: (row) => row,
+      send: async ({ message_json, attempts, required }) => {
         const message = JSON.parse(message_json) as QueueMessagePayload;
-        if (message.kind === "channel_reply") {
-          await deliverChannelReplyMessage(env, message);
-        } else if (message.kind === "channel_event") {
-          await getChannelStub(env, message.event.channelId).onRunEvent(message.event);
-        } else {
-          await deliverWebhookMessage(env, message, required === 1, attempts + 1);
+        switch (message.kind) {
+          case "channel_reply": return deliverChannelReplyMessage(env, message);
+          case "channel_event": return getChannelStub(env, message.event.channelId).onRunEvent(message.event);
+          default: return deliverWebhookMessage(env, message, required === 1, attempts + 1);
         }
-        if (!stopping()) {
-          sql().exec("DELETE FROM app_webhook_deliveries WHERE id = ?", id);
-        }
-      }));
-      if (result._tag === "Failure") {
-        const error = result.failure;
-        if (stopping()) return;
-        const delivery = { id, attempt: attempts + 1, code: extractApiError(error)?.code };
-        // required: 1 retries any non-2xx without a cap; 2 (server_errors) retries 5xx/429/transport without a cap
-        // (its other 4xx were final in deliverWebhookMessage); 0 retries 5xx/429/transport up to the cap.
-        if (required === 0 && attempts + 1 >= APP_WEBHOOK_MAX_ATTEMPTS) {
-          console.error({ message: "Outbound delivery dropped after retries", ...delivery });
-          const cfg = readConfig();
-          recordCriticalSignal(env.ANALYTICS, "outbound_delivery_dropped", { tenantId: cfg?.tenantId ?? "", agentId: cfg?.id ?? "", detail: `app delivery ${id} after ${delivery.attempt} attempts${delivery.code ? `: ${delivery.code}` : ""}` });
-          sql().exec("DELETE FROM app_webhook_deliveries WHERE id = ?", id);
-          return;
-        }
-        if (attempts === 2) {
-          console.error({ message: "App turn webhook delivery delayed", ...delivery });
-        } else {
-          console.warn({ message: "App turn webhook delivery retry", ...delivery });
-        }
-        const backoffDelay = 1_000 * 2 ** Math.min(attempts, 8);
-        const retryAfterMs =
-          error instanceof WebhookRetryableError && error.retryAfterMs !== undefined
-            ? error.retryAfterMs
-            : undefined;
-        const delay = retryAfterMs !== undefined ? Math.max(backoffDelay, retryAfterMs) : backoffDelay;
-        sql().exec(
-          "UPDATE app_webhook_deliveries SET attempts = attempts + 1, next_attempt_at = ? WHERE id = ?",
-          (yield* Clock.currentTimeMillis) + delay,
-          id,
-        );
-      }
+      },
+      retryDelay: ({ id, required }, attempt, error) => {
+        // Required and server_errors subscriptions keep retrying eligible failures. Other deliveries have a cap.
+        if (required === 0 && attempt >= APP_WEBHOOK_MAX_ATTEMPTS) return null;
+        const detail = { id, attempt, code: extractApiError(error)?.code };
+        if (attempt === 3) console.error({ message: "App turn webhook delivery delayed", ...detail });
+        else console.warn({ message: "App turn webhook delivery retry", ...detail });
+        const retryAfter = error instanceof WebhookRetryableError ? error.retryAfterMs : undefined;
+        return Math.max(outboxBackoffMs(attempt - 1, 8), retryAfter ?? 0);
+      },
+      onDrop: ({ id }, attempt, error) => {
+        const code = extractApiError(error)?.code;
+        console.error({ message: "Outbound delivery dropped after retries", id, attempt, code });
+        const cfg = readConfig();
+        recordCriticalSignal(env.ANALYTICS, "outbound_delivery_dropped", {
+          tenantId: cfg?.tenantId ?? "", agentId: cfg?.id ?? "",
+          detail: `app delivery ${id} after ${attempt} attempts${code ? `: ${code}` : ""}`,
+        });
+      },
     });
-    yield* Effect.promise(() => Promise.all(deliveries.map((row) => run(deliver(row)))));
   });
 
   return { reconcileAndDeliver, flushSettlements, deliverAppWebhooks };
 }
 
 export class AgentOutbox extends Context.Service<AgentOutbox, ReturnType<typeof makeAgentOutbox>>()("camelrun/AgentOutbox") {
-  static layer(...args: Parameters<typeof makeAgentOutbox>): Layer.Layer<AgentOutbox> {
-    return Layer.succeed(AgentOutbox, makeAgentOutbox(...args));
+  static layer(...args: [env: Env, sql: () => SqlStorage, readConfig: () => AgentConfig | null]): Layer.Layer<AgentOutbox, never, DoSqlite> {
+    return Layer.effect(AgentOutbox, Effect.map(DoSqlite, (db) => makeAgentOutbox(db, ...args)));
   }
 }

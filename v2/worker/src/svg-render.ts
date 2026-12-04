@@ -7,6 +7,7 @@ import { Buffer } from "node:buffer";
 import { SVG_RENDER_LIMITS as LIMITS } from "../../svg-renderer/limits.ts";
 import { computeRawHmacHex, constantTimeEqual, randomId, vaultSecret } from "./crypto.ts";
 import { fromApiError, InternalDefectError, toApiError, type DomainError } from "./effect/errors.ts";
+import { readBoundedBytes } from "./lib/egress.ts";
 import { imageHeader, imageIntact, RASTER_IMAGE_MIME_TYPES } from "./lib/image-header.ts";
 import { ApiError, jsonResponse, type Env } from "./types.ts";
 
@@ -23,7 +24,7 @@ function svgFailure(cause: unknown): DomainError {
 }
 
 const svgIo = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: svgIoError });
-const svgError = (status: number, code: string, message: string) => fromApiError(new ApiError(status, code, message));
+const svgError = (status: number, code: string, message: string) => fromApiError({ status, code, message });
 
 function runSvgOperation<A>(effect: Effect.Effect<A, DomainError>): Promise<A> {
   return Effect.runPromise(effect.pipe(Effect.mapError((error) =>
@@ -86,33 +87,17 @@ async function readStreamWithLimit(
   if (Number(request.headers.get("content-length")) > maxBytes) {
     throw new ApiError(413, tooLargeCode, tooLargeMessage);
   }
-  const reader = request.body?.getReader();
-  if (!reader) throw new ApiError(400, emptyCode, emptyMessage);
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > maxBytes) {
-        await reader.cancel();
-        throw new ApiError(413, tooLargeCode, tooLargeMessage);
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks, size);
+  if (!request.body) throw new ApiError(400, emptyCode, emptyMessage);
+  const bytes = await readBoundedBytes(request.body, maxBytes, () => new ApiError(413, tooLargeCode, tooLargeMessage), true);
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 }
 
-const readLimitedStream = Effect.fn("SvgMedia.readLimitedStream")((...args: Parameters<typeof readStreamWithLimit>) =>
-  Effect.tryPromise({ try: () => readStreamWithLimit(...args), catch: svgFailure }));
+const readLimitedStream = (...args: Parameters<typeof readStreamWithLimit>) =>
+  Effect.tryPromise({ try: () => readStreamWithLimit(...args), catch: svgFailure });
 
 const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 
-const readSvgRequestEffect = Effect.fn("SvgMedia.readRequest")(function*(request: Request) {
+export const readSvgRequest = Effect.fn("SvgMedia.readRequest")(function*(request: Request) {
   const buf = yield* readLimitedStream(
     request,
     LIMITS.bodyBytes,
@@ -125,10 +110,6 @@ const readSvgRequestEffect = Effect.fn("SvgMedia.readRequest")(function*(request
     Effect.mapError(() => svgError(400, "invalid_svg", "SVG render request requires a JSON body")),
   );
 });
-
-export async function readSvgRequest(request: Request): Promise<any> {
-  return runSvgOperation(readSvgRequestEffect(request));
-}
 
 export interface SvgRenderDeadlineOptions {
   /** Absolute epoch ms deadline shared end-to-end across file resolution and rendering. */
@@ -244,7 +225,7 @@ const hasImageData = Schema.is(Schema.Struct({ data: Schema.String, contentType:
 const isString = Schema.is(Schema.String);
 const imageBudgetExceeded = () => svgError(413, "render_too_large", "SVG input exceeds the image byte budget");
 
-const handleMediaUploadRequestEffect = Effect.fn("SvgMedia.upload")(function*(
+export const handleMediaUploadRequest = Effect.fn("SvgMedia.upload")(function*(
   env: Env,
   tenantId: string,
   request: Request,
@@ -328,11 +309,7 @@ const handleMediaUploadRequestEffect = Effect.fn("SvgMedia.upload")(function*(
   });
 });
 
-export async function handleMediaUploadRequest(env: Env, tenantId: string, request: Request): Promise<Response> {
-  return runSvgOperation(handleMediaUploadRequestEffect(env, tenantId, request));
-}
-
-const handleMediaDeleteRequestEffect = Effect.fn("SvgMedia.delete")(function*(
+export const handleMediaDeleteRequest = Effect.fn("SvgMedia.delete")(function*(
   env: Env,
   tenantId: string,
   id: string,
@@ -351,10 +328,6 @@ const handleMediaDeleteRequestEffect = Effect.fn("SvgMedia.delete")(function*(
   yield* svgIo(() => abuseMeteredBucket(env, tenantId, bucket).delete(`images/${id}`));
   return jsonResponse({ ok: true, id, deleted: true });
 });
-
-export async function handleMediaDeleteRequest(env: Env, tenantId: string, id: string): Promise<Response> {
-  return runSvgOperation(handleMediaDeleteRequestEffect(env, tenantId, id));
-}
 
 const resolveRenderFilesEffect = Effect.fn("SvgMedia.resolveFiles")(function*(
   env: Env,

@@ -21,15 +21,11 @@
  * error line (`ops_alert_undelivered`) every tick, the ops `health` report shows `ops_alerts` as bad, and the events
  * still alert once a destination is set (a signup only while it is recent).
  */
-import * as Cause from "effect/Cause";
-import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { legacy, runLegacy } from "./api/support.ts";
 import { OPS_ALERT_NOT_CONFIGURED, opsAlertDestination, sendOpsAlert } from "./canary.ts";
 import { exclusionOf } from "./customer-health.ts";
-import { InternalDefectError, type DomainError } from "./effect/errors.ts";
-import { getStaffDomains } from "./ops-metadata.ts";
-import { CONSOLE_ACCOUNTS_DO_NAME, getTenantStub, type FirstApiRun, type OpsRegisteredTenant } from "./tenant-do.ts";
+import { CONSOLE_ACCOUNTS_DO_NAME, getStaffDomains, mapOpsAccounts } from "./ops-metadata.ts";
+import { getTenantStub, type FirstApiRun, type OpsRegisteredTenant } from "./tenant-do.ts";
 import type { Env } from "./types.ts";
 
 const DAY_MS = 86_400_000;
@@ -108,11 +104,7 @@ export function splitForRateLimit(alerts: NewCustomerAlert[], perTick = NEW_CUST
   return { individual: sorted.slice(0, perTick), digest: sorted.slice(perTick) };
 }
 
-function mapLimited<T, A, E, R>(items: T[], limit: number, fn: (item: T) => Effect.Effect<A, E, R>) {
-  return Effect.forEach(items, fn, { concurrency: limit });
-}
-
-const decodeAlertClaim = Schema.decodeUnknownEffect(Schema.Struct({
+const decodeAlertClaim = Schema.decodeUnknownResult(Schema.Struct({
   signup: Schema.Boolean,
   firstApiRun: Schema.NullOr(Schema.Struct({
     at: Schema.Finite,
@@ -120,42 +112,29 @@ const decodeAlertClaim = Schema.decodeUnknownEffect(Schema.Struct({
   })),
 }));
 
-const checkCandidate = Effect.fn("NewCustomerAlerts.checkCandidate")(function*(
-  env: Env, reg: OpsRegisteredTenant, now: number, configured: boolean,
-) {
-  const answer = yield* legacy(() => getTenantStub(env, reg.tenantId).claimNewCustomerAlerts({
-    signup: reg.createdAt >= now - SIGNUP_ALERT_FRESH_MS, now, dryRun: !configured,
-  }));
-  const due = yield* decodeAlertClaim(answer).pipe(Effect.mapError((cause) => new InternalDefectError({
-    code: "internal_error", message: "Invalid new-customer alert claim", cause,
-  })));
-  return newCustomerAlertOf(reg, due);
-}, (effect, _env, reg) => effect.pipe(Effect.catchCause((cause) => {
-  if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
-  const error = Cause.squash(cause);
-  console.error(JSON.stringify({ event: "new_customer_alert_check_failed", tenantId: reg.tenantId, error: error instanceof Error ? error.message : String(error) }));
-  return Effect.succeed(null);
-})));
-
-/** The cron tick's check (`scheduled` in index.ts). */
-export function runNewCustomerAlerts(
-  env: Env,
-  now = Date.now(),
-  send: typeof sendOpsAlert = sendOpsAlert,
-): Promise<NewCustomerAlertsResult> {
-  return runLegacy(runNewCustomerAlertsEffect(env, now, send));
+async function checkCandidate(env: Env, reg: OpsRegisteredTenant, now: number, configured: boolean) {
+  try {
+    const answer = await getTenantStub(env, reg.tenantId).claimNewCustomerAlerts({
+      signup: reg.createdAt >= now - SIGNUP_ALERT_FRESH_MS, now, dryRun: !configured,
+    });
+    const due = decodeAlertClaim(answer);
+    if (due._tag === "Failure") throw new Error("Invalid new-customer alert claim");
+    return newCustomerAlertOf(reg, due.success);
+  } catch (error) {
+    console.error(JSON.stringify({ event: "new_customer_alert_check_failed", tenantId: reg.tenantId, error: error instanceof Error ? error.message : String(error) }));
+    return null;
+  }
 }
 
-const runNewCustomerAlertsEffect = Effect.fn("NewCustomerAlerts.run")(function*(
-  env: Env,
-  now: number,
-  send: typeof sendOpsAlert,
-): Effect.fn.Return<NewCustomerAlertsResult, DomainError> {
+/** The cron tick's check (`scheduled` in index.ts). */
+export async function runNewCustomerAlerts(
+  env: Env, now = Date.now(), send: typeof sendOpsAlert = sendOpsAlert,
+): Promise<NewCustomerAlertsResult> {
   if (!env.TENANT_DO) return { status: "sent", checked: 0, alerts: [], digest: 0 };
-  const registry = yield* legacy(() => getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants());
+  const registry = await getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants();
   const candidates = newCustomerCandidates(env, registry, now);
   const configured = opsAlertDestination(env) !== null;
-  const answers = yield* mapLimited(candidates, FANOUT, (reg) => checkCandidate(env, reg, now, configured));
+  const answers = await mapOpsAccounts(candidates, FANOUT, (reg) => checkCandidate(env, reg, now, configured));
   const due = answers.filter((a): a is NewCustomerAlert => a !== null);
   if (!configured) {
     if (due.length) {
@@ -165,17 +144,17 @@ const runNewCustomerAlertsEffect = Effect.fn("NewCustomerAlerts.run")(function*(
   }
   const { individual, digest } = splitForRateLimit(due);
   for (const alert of individual) {
-    yield* legacy(() => send(env, "ops.new_customer", `new_customer:${alert.tenantId}:${alert.events.join("+")}`, { ...alert }));
+    await send(env, "ops.new_customer", `new_customer:${alert.tenantId}:${alert.events.join("+")}`, { ...alert });
   }
   if (digest.length) {
     const tick = new Date(now).toISOString().slice(0, 16);
-    yield* legacy(() => send(env, "ops.new_customer_digest", `new_customer_digest:${tick}`, {
+    await send(env, "ops.new_customer_digest", `new_customer_digest:${tick}`, {
       tick,
       count: digest.length,
       signups: digest.filter((a) => a.events.includes("signup")).length,
       firstApiRuns: digest.filter((a) => a.events.includes("first_api_run")).length,
       accounts: digest.slice(0, DIGEST_ACCOUNTS_MAX).map(({ tenantId, events }) => ({ tenantId, events })),
-    }));
+    });
   }
   return { status: "sent", checked: candidates.length, alerts: individual, digest: digest.length };
-});
+}

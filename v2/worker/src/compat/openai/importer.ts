@@ -30,7 +30,7 @@ import { decodeJson, isCompatId, isNumber, isOpenAIFileId, isOpenAIFileName, isS
 import { invalid, OpenAICompatError } from "./errors.ts";
 import { normalizeEnvironmentNetwork, type Json } from "./mapping.ts";
 import { createAgentDoc, createSessionDoc, v2, type Ctx } from "./routes.ts";
-import { MAX_FILE_BYTES, putFileEffect, USABLE_PURPOSES } from "./files.ts";
+import { MAX_FILE_BYTES, putFile, USABLE_PURPOSES } from "./files.ts";
 import { domainEntryProblem } from "../../lib/web-tool-policy.ts";
 
 const OPENAI_API = "https://api.openai.com/v1";
@@ -485,7 +485,7 @@ async function importOpenAIResources(
         fileBytes += bytes.byteLength;
         const created = isNumber(f.created_at) ? f.created_at : nowSec;
         const filename = isOpenAIFileName(f.filename) ? f.filename : id;
-        const { written } = await Effect.runPromise(putFileEffect(ctx.env, ctx.tenant, ctx.auth.tenantId, {
+        const { written } = await Effect.runPromise(putFile(ctx.env, ctx.tenant, ctx.auth.tenantId, {
           bytes,
           filename,
           purpose: f.purpose,

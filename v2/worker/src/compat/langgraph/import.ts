@@ -18,12 +18,12 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
-import { domainFailure, legacy, runLegacy } from "../../api/support.ts";
-import { authenticateRequest, assertTenantScope } from "../../auth.ts";
+import { Auth } from "../../auth.ts";
 import { EgressHttpClient } from "../../effect/egress.ts";
-import { BadRequestError, ForbiddenError, fromApiError, isDomainError, PayloadTooLargeError, type DomainError } from "../../effect/errors.ts";
+import { BadRequestError, domainFailure, ForbiddenError, fromApiError, fromPromise, isDomainError, PayloadTooLargeError, type DomainError } from "../../effect/errors.ts";
 import { getTenantStub } from "../../tenant-rpc.ts";
-import { ApiError, type BuiltinSuite, type Env } from "../../types.ts";
+import { type BuiltinSuite, type Env } from "../../types.ts";
+import { fileBatches } from "../io.ts";
 import { decodeJsonObject } from "../request.ts";
 import { arrayItems, isArray, isObject as isObj, isString, nonBlankString, type Json as Obj } from "../schema.ts";
 import { AgentServerClient } from "./remote.ts";
@@ -168,30 +168,27 @@ interface Report {
   notes: string[];
 }
 
-export async function handleLanggraphImport(req: Request, env: Env, dispatch: Dispatch): Promise<Response> {
-  return runLegacy(handleLanggraphImportEffect(req, env, dispatch).pipe(Effect.provide(EgressHttpClient.layer)));
-}
-
-const handleLanggraphImportEffect = Effect.fn("LangGraph.import")(function*(req: Request, env: Env, dispatch: Dispatch) {
-  const auth = yield* legacy(() => authenticateRequest(env, req));
+export const handleLanggraphImport = Effect.fn("LangGraph.import")(function*(req: Request, env: Env, dispatch: Dispatch) {
+  const service = yield* Auth;
+  const auth = yield* service.authenticate(env, req);
   if (auth.kind !== "tenant") {
     return yield* new ForbiddenError({ code: "forbidden", message: "The LangGraph importer needs a tenant API key (cr_live_...)" });
   }
-  yield* Effect.try({ try: () => assertTenantScope(auth), catch: domainFailure });
+  yield* service.assertTenantScope(auth);
   const tenant = getTenantStub(env, auth.tenantId);
   const readLedger = Effect.fn("LangGraph.readLedger")(function*(agentKey: string) {
-    const doc = yield* legacy(() => tenant.compatGet(THREAD_LEDGER_NS, agentKey));
+    const doc = yield* fromPromise(() => tenant.compatGet(THREAD_LEDGER_NS, agentKey));
     return (doc as ThreadLedger | null) ?? null;
   });
   const saveLedger = Effect.fn("LangGraph.saveLedger")(function*(ledger: ThreadLedger) {
-    yield* legacy(() => tenant.compatPut(THREAD_LEDGER_NS, ledger.agentKey, ledger as unknown as Record<string, unknown>));
+    yield* fromPromise(() => tenant.compatPut(THREAD_LEDGER_NS, ledger.agentKey, ledger as unknown as Record<string, unknown>));
   });
   const authorization = req.headers.get("authorization") ?? "";
 
   const tooLarge = () => new PayloadTooLargeError({ code: "request_too_large", message: `The request body is limited to ${MAX_BODY_BYTES} bytes` });
   const length = Number(req.headers.get("content-length") ?? 0);
   if (length > MAX_BODY_BYTES) return yield* tooLarge();
-  const text = yield* legacy(() => req.text());
+  const text = yield* fromPromise(() => req.text());
   if (text.length > MAX_BODY_BYTES) return yield* tooLarge();
   const raw = yield* decodeJsonObject(text, () => invalid("Request body must be JSON"),
     () => invalid("Request body must be a JSON object"));
@@ -199,21 +196,25 @@ const handleLanggraphImportEffect = Effect.fn("LangGraph.import")(function*(req:
   const source = yield* Effect.try({ try: () => new AgentServerClient(opts.url, opts.apiKey, env, MAX_SOURCE_REQUESTS), catch: domainFailure });
 
   const api = Effect.fn("LangGraph.dispatch")(function*(method: string, path: string, body?: unknown) {
-    const res = yield* legacy(() => dispatch(
+    const res = yield* fromPromise(() => dispatch(
       new Request(new URL(path, req.url), {
         method,
         headers: { authorization, "content-type": "application/json" },
         ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
       }),
     ));
-    const json = (yield* legacy(() => res.json()).pipe(Effect.orElseSucceed(() => ({})))) as Obj;
+    const json = (yield* fromPromise(() => res.json()).pipe(Effect.orElseSucceed(() => ({})))) as Obj;
     return { status: res.status, json };
   });
   const apiOk = Effect.fn("LangGraph.dispatchOk")(function*(method: string, path: string, body?: unknown) {
     const out = yield* api(method, path, body);
     if (out.status >= 400) {
       const err = isObj(out.json.error) ? out.json.error : {};
-      return yield* fromApiError(new ApiError(out.status, String(err.code ?? "import_write_failed"), `${method} ${path.split("?")[0]}: ${String(err.message ?? out.status)}`));
+      return yield* fromApiError({
+        status: out.status,
+        code: String(err.code ?? "import_write_failed"),
+        message: `${method} ${path.split("?")[0]}: ${String(err.message ?? out.status)}`,
+      });
     }
     return out.json;
   });
@@ -319,23 +320,11 @@ const handleLanggraphImportEffect = Effect.fn("LangGraph.import")(function*(req:
     const writeRepo = Effect.fn("LangGraph.writeRepo")(function*(
       repoId: string, puts: RepoPut[], message: string,
     ): Effect.fn.Return<string | null, DomainError> {
-      let batch: RepoPut[] = [];
-      let bytes = 0;
       let commit: string | null = null;
-      const flush = Effect.gen(function*() {
-        if (!batch.length) return;
+      for (const batch of fileBatches(puts, WRITE_BATCH_BYTES, (put) => (put.content ?? put.base64 ?? "").length)) {
         const out = yield* apiOk("POST", `/v2/repos/${encodeURIComponent(repoId)}/write`, { puts: batch, message, author: "langgraph-import" });
         if (isString(out.commit)) commit = out.commit;
-        batch = [];
-        bytes = 0;
-      });
-      for (const put of puts) {
-        const size = (put.content ?? put.base64 ?? "").length;
-        if (bytes + size > WRITE_BATCH_BYTES) yield* flush;
-        batch.push(put);
-        bytes += size;
       }
-      yield* flush;
       return commit;
     });
 
@@ -367,7 +356,7 @@ const handleLanggraphImportEffect = Effect.fn("LangGraph.import")(function*(req:
           let done = yield* readLedger(agentKey);
           if (done?.completedAt && done.threadId === threadId && (yield* api("GET", `/v2/agents/${encodeURIComponent(agentKey)}`)).status === 404) {
             // The agent was deleted after its import: the ledger no longer describes anything, so import it again.
-            yield* legacy(() => tenant.compatDelete(THREAD_LEDGER_NS, agentKey));
+            yield* fromPromise(() => tenant.compatDelete(THREAD_LEDGER_NS, agentKey));
             done = null;
           }
           if (done?.completedAt && done.threadId === threadId) {
@@ -605,4 +594,4 @@ const handleLanggraphImportEffect = Effect.fn("LangGraph.import")(function*(req:
   // Belt and braces: nothing in the report may carry the source key.
   const body = source.scrub(JSON.stringify(report));
   return new Response(body, { status: 200, headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" } });
-});
+}, Effect.provide([Auth.layer, EgressHttpClient.layer]));

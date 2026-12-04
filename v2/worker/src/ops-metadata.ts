@@ -1,6 +1,40 @@
+import * as Effect from "effect/Effect";
+import { DAY_MS, utcDate } from "../../../shared/ops-types.ts";
+import { normalizeSignupSource, type SignupSource } from "../../../shared/signup-source.ts";
+import type { OpsWindowStats, TenantOpsSnapshot } from "./tenant/ops.ts";
+import { BadRequestError } from "./effect/errors.ts";
 import type { Env } from "./types.ts";
 
+export { normalizeSignupSource, type SignupSource };
+
+export const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
 export const SELF_SERVE_INFRA_CREDIT_USD = 5;
+/** Longest ops snapshot window, and retention of daily aggregate rows. */
+export const OPS_DAILY_RETENTION_DAYS = 730;
+
+export interface OpsSnapshotOptions {
+  currentFromMs?: number;
+  currentUntilMs?: number;
+  previousFromMs?: number;
+}
+
+export function snapshotBounds(lookbackDays: number, now: number, opts?: OpsSnapshotOptions) {
+  const days = Math.min(OPS_DAILY_RETENTION_DAYS, Math.max(1, Math.floor(lookbackDays)));
+  const currentFromMs = opts?.currentFromMs ?? now - days * DAY_MS;
+  const currentUntilMs = opts?.currentUntilMs ?? now + DAY_MS;
+  const previousFromMs = opts?.previousFromMs ?? currentFromMs - (currentUntilMs - currentFromMs);
+  return { since: utcDate(now - days * DAY_MS), currentFromMs, currentUntilMs, previousFromMs };
+}
+
+export function snapshotWindowStats(snapshot: TenantOpsSnapshot): OpsWindowStats {
+  return {
+    agentsRanCurrent: snapshot.agentsRanCurrent ?? 0,
+    agentsRanPrevious: snapshot.agentsRanPrevious ?? 0,
+    endUsersCurrent: snapshot.endUsersCurrent ?? 0,
+    endUsersPrevious: snapshot.endUsersPrevious ?? 0,
+    topAgentUsage: snapshot.topAgentUsage ?? [],
+  };
+}
 
 /** camelAI people who sign in with a non-staff email (lowercased GitHub logins). Staff are not counted as customers. */
 export const STAFF_LOGINS: ReadonlySet<string> = new Set(["illianaa", "vercantez"]);
@@ -19,11 +53,6 @@ export function isStaffAccount(reg: { email?: string | null; login?: string | nu
   const at = email.lastIndexOf("@");
   if (at > 0 && domains.has(email.slice(at + 1).toLowerCase())) return true;
   return STAFF_LOGINS.has((reg.login ?? "").trim().toLowerCase());
-}
-
-export interface SignupSource {
-  ref?: string;
-  referrer?: string;
 }
 
 export interface StoredSignupSource {
@@ -49,9 +78,6 @@ export interface InfraCreditRecord {
 const SIGNUP_SOURCE_PREFIX = "ops/signup-sources/";
 const INFRA_CREDIT_PREFIX = "ops/infra-credits/";
 
-const REF_RE = /^[a-z0-9][a-z0-9._/-]{0,63}$/;
-const HOST_RE = /^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
-
 // Process-local fallback for local unit tests that run without an R2 MEDIA_BUCKET binding.
 const memorySignupSources = new Map<string, StoredSignupSource>();
 
@@ -65,24 +91,6 @@ function signupSourceKey(tenantId: string): string {
 
 function infraCreditKey(tenantId: string): string {
   return `${INFRA_CREDIT_PREFIX}${tenantId}.json`;
-}
-
-export function normalizeSignupSource(
-  input: { ref?: unknown; from?: unknown; referrer?: unknown } | null | undefined,
-  refused = false,
-): SignupSource | null {
-  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
-  const rawRef = typeof input.ref === "string" ? input.ref.trim().toLowerCase() : "";
-  const rawHost =
-    typeof input.referrer === "string"
-      ? input.referrer.trim().toLowerCase().replace(/^www\./, "")
-      : typeof input.from === "string"
-        ? input.from.trim().toLowerCase().replace(/^www\./, "")
-        : "";
-  const out: SignupSource = {};
-  if (REF_RE.test(rawRef)) out.ref = rawRef;
-  if (!refused && HOST_RE.test(rawHost)) out.referrer = rawHost;
-  return out;
 }
 
 export async function recordSignupSourceOnce(
@@ -202,3 +210,24 @@ export async function readLegacyInfraCredit(env: Env, tenantId: string): Promise
     settledRefs: Array.isArray(parsed.settledRefs) ? parsed.settledRefs.filter((r): r is string => typeof r === "string") : [],
   };
 }
+
+export async function mapOpsAccounts<T, R>(items: T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      out[index] = await fn(items[index]!);
+    }
+  }));
+  return out;
+}
+
+export const opsIntegerParam = Effect.fnUntraced(function*(raw: string | null, name: string, fallback: number, min: number, max: number) {
+  if (raw === null || raw === "") return fallback;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    return yield* new BadRequestError({ code: "invalid_request", message: `\`${name}\` must be an integer from ${min} to ${max}` });
+  }
+  return value;
+});

@@ -27,10 +27,11 @@ import { CamelFsClient } from "../../camelfs.ts";
 import { normalizeRelPath } from "../../camelfs/objects.ts";
 import { sha256Hex } from "../../crypto.ts";
 import { deniesWrite, normalizeWorkspaceAccess, type WorkspaceAccess } from "../../lib/workspace-access.ts";
-import { getTenantStub } from "../../tenant-do.ts";
+import type { getTenantStub } from "../../tenant-rpc.ts";
 import type { Env } from "../../types.ts";
+import { fileBatches, scanDocs } from "../io.ts";
 import { isObject, type Json } from "../schema.ts";
-import { CompatError, compatFailureCause, compatIO, compatSync, invalid, notFound, notSupported, runCompat, type CompatFailure } from "./errors.ts";
+import { compatError, compatFailureCause, compatIO, compatSync, invalid, notFound, notSupported, type CompatFailure } from "./errors.ts";
 
 export { sha256Hex };
 
@@ -199,11 +200,11 @@ const loadStoreDoc = Effect.fn("AnthropicMemory.loadStoreDoc")(function*(ctx: Me
   return doc;
 });
 
-export const getStoreEffect = Effect.fn("AnthropicMemory.getStore")(function*(ctx: MemCtx, id: string) {
+export const getStore = Effect.fn("AnthropicMemory.getStore")(function*(ctx: MemCtx, id: string) {
   return (yield* loadStoreDoc(ctx, id)).store;
 });
 
-export const createStoreEffect = Effect.fn("AnthropicMemory.createStore")(function*(ctx: MemCtx, body: Json) {
+export const createStore = Effect.fn("AnthropicMemory.createStore")(function*(ctx: MemCtx, body: Json) {
   const { name, description, metadata } = yield* compatSync(() => ({
     name: storeName(body.name), description: storeDescription(body.description), metadata: storeMetadata(body.metadata),
   }));
@@ -216,7 +217,7 @@ export const createStoreEffect = Effect.fn("AnthropicMemory.createStore")(functi
   return store;
 }, Effect.uninterruptible);
 
-export const updateStoreEffect = Effect.fn("AnthropicMemory.updateStore")(function*(ctx: MemCtx, id: string, body: Json) {
+export const updateStore = Effect.fn("AnthropicMemory.updateStore")(function*(ctx: MemCtx, id: string, body: Json) {
   const { name, description } = yield* compatSync(() => ({
     name: body.name == null ? undefined : storeName(body.name),
     description: body.description == null ? undefined : storeDescription(body.description),
@@ -238,7 +239,7 @@ export const updateStoreEffect = Effect.fn("AnthropicMemory.updateStore")(functi
   }), `Memory store '${id}' is archived and cannot be updated`);
 });
 
-export const archiveStoreEffect = Effect.fn("AnthropicMemory.archiveStore")(function*(ctx: MemCtx, id: string) {
+export const archiveStore = Effect.fn("AnthropicMemory.archiveStore")(function*(ctx: MemCtx, id: string) {
   const doc = yield* loadStoreDoc(ctx, id);
   if (doc.store.archived_at) return doc.store;
   const cfs = new CamelFsClient(ctx.env, ctx.tenantId);
@@ -252,7 +253,7 @@ export const archiveStoreEffect = Effect.fn("AnthropicMemory.archiveStore")(func
 });
 
 /** The store, its repo, its memories and every version. Sessions that mount it keep their copy; it is no longer synced. */
-export const deleteStoreEffect = Effect.fn("AnthropicMemory.deleteStore")(function*(ctx: MemCtx, id: string) {
+export const deleteStore = Effect.fn("AnthropicMemory.deleteStore")(function*(ctx: MemCtx, id: string) {
   const doc = yield* loadStoreDoc(ctx, id);
   yield* Effect.catchIf(
     compatIO(() => ctx.tenant.deleteRepo(doc.repoId)),
@@ -272,30 +273,22 @@ export interface StoreListQuery {
   createdLte?: string;
 }
 
-export const listStoresEffect = Effect.fn("AnthropicMemory.listStores")(function*(ctx: MemCtx, q: StoreListQuery) {
+export const listStores = Effect.fn("AnthropicMemory.listStores")(function*(ctx: MemCtx, q: StoreListQuery) {
   const inRange = yield* compatSync(() => creationFilter(q));
   const page = yield* scanMemoryDocs<StoreDoc>(ctx, NS_MEMSTORE, q, ({ store }) =>
     inRange(store) && (q.includeArchived || !store.archived_at));
-  return { data: page.data.map(({ store }) => store), next_page: page.next_page };
+  return { data: page.data.map(({ store }) => store), next_page: page.next };
 });
 
-const scanMemoryDocs = Effect.fn("AnthropicMemory.scanDocs")(function*<Doc extends Json>(
-  ctx: MemCtx,
-  namespace: string,
-  query: { limit: number; page?: string; parent?: string },
-  keep: (doc: Doc) => boolean,
+function scanMemoryDocs<Doc extends Json>(
+  ctx: MemCtx, namespace: string, query: { limit: number; page?: string; parent?: string }, keep: (doc: Doc) => boolean,
 ) {
-  const data: Doc[] = [];
-  let after = query.page;
   const parent = query.parent === undefined ? {} : { parent: query.parent };
-  for (let i = 0; i < 20 && data.length < query.limit; i++) {
-    const page = yield* compatIO(() => ctx.tenant.compatList(namespace, { ...parent, limit: query.limit - data.length, after, order: "desc" }));
-    data.push(...(page.docs as Doc[]).filter(keep));
-    after = page.next ?? undefined;
-    if (!page.next) break;
-  }
-  return { data, next_page: after ?? null };
-});
+  return compatIO(() => scanDocs(ctx.tenant, namespace, { ...parent, after: query.page, limit: query.limit, order: "desc" }, (raw) => {
+    const doc = raw as Doc;
+    return keep(doc) ? doc : undefined;
+  }));
+}
 
 function timeParam(raw: string, name: string): number {
   const t = Date.parse(raw);
@@ -319,7 +312,7 @@ type ImportedMemory = { path: string; content: string; created_at?: unknown };
  * each memory's current content at its path (new `mem_` ids; one `created` version each, by `actor`). Version history
  * is not copied. The store document is written last, so a failed copy leaves no store.
  */
-export const importStoreEffect = Effect.fn("AnthropicMemory.importStore")(function*(ctx: MemCtx, src: Json, memories: ImportedMemory[], actor: Actor) {
+export const importStore = Effect.fn("AnthropicMemory.importStore")(function*(ctx: MemCtx, src: Json, memories: ImportedMemory[], actor: Actor) {
   const id = String(src.id ?? "");
   if (!isStoreId(id)) return yield* Effect.fail(invalid(`memory store id '${String(id).slice(0, 64)}' is not a memory store id`));
   if (memories.length > MAX_MEMORIES_PER_STORE) return yield* Effect.fail(invalid(`memory store ${id} has more than ${MAX_MEMORIES_PER_STORE} memories`));
@@ -392,7 +385,7 @@ const acquireStoreLock = Effect.fn("AnthropicMemory.acquireStoreLock")(function*
     if (acquired._tag === "Success") return holder;
     if (operationCause(acquired.failure)?.status !== 409) return yield* Effect.fail(acquired.failure);
     if ((yield* Clock.currentTimeMillis) > deadline) {
-      return yield* Effect.fail(new CompatError(409, "conflict_error", "The memory store is busy with another write; retry the request"));
+      return yield* Effect.fail(compatError(409, "conflict_error", "The memory store is busy with another write; retry the request"));
     }
     yield* Effect.sleep(wait);
   }
@@ -433,14 +426,16 @@ interface StoreFile {
   size: number;
 }
 
-const storeTree = Effect.fn("AnthropicMemory.storeTree")(function*(cfs: CamelFsClient, doc: StoreDoc, dir = "") {
-  const out = yield* compatIO(() => cfs.ls(doc.lineage, { at: doc.ref, path: dir, recursive: true }));
+const fileTree = Effect.fn("AnthropicMemory.fileTree")(function*(cfs: CamelFsClient, lineage: string, at: string, dir: string) {
+  const out = yield* compatIO(() => cfs.ls(lineage, { at, path: dir, recursive: true }));
   const files = new Map<string, StoreFile>();
   for (const e of out.entries) {
     if (e.type === "file" && (!dir || e.path.startsWith(`${dir}/`))) files.set(e.path, { hash: e.hash, size: e.size });
   }
   return { commit: out.commit, files };
 });
+
+const storeTree = (cfs: CamelFsClient, doc: StoreDoc, dir = "") => fileTree(cfs, doc.lineage, doc.ref, dir);
 
 const readText = Effect.fn("AnthropicMemory.readText")(function*(cfs: CamelFsClient, lineage: string, at: string, path: string) {
   const r = yield* compatIO(() => cfs.read(lineage, { at, path }));
@@ -465,7 +460,7 @@ function conflictingPath(files: Map<string, StoreFile>, rel: string, self?: stri
 
 const failPathConflict = Effect.fn("AnthropicMemory.failPathConflict")(function*(ctx: MemCtx, storeId: string, rel: string) {
   const entry = (yield* compatIO(() => ctx.tenant.compatGet(NS_MEMPATH, pathKey(storeId, `/${rel}`)))) as MemoryEntry | null;
-  return yield* Effect.fail(new CompatError(409, "memory_path_conflict_error", `Path '/${rel}' conflicts with an existing memory`, {
+  return yield* Effect.fail(compatError(409, "memory_path_conflict_error", `Path '/${rel}' conflicts with an existing memory`, {
     conflicting_memory_id: (entry?.memory.id as string | undefined) ?? "",
     conflicting_path: `/${rel}`,
   }));
@@ -634,7 +629,7 @@ const loadEntry = Effect.fn("AnthropicMemory.loadEntry")(function*(ctx: MemCtx, 
   return entry;
 });
 
-export const createMemoryEffect = Effect.fn("AnthropicMemory.createMemory")(function*(ctx: MemCtx, storeId: string, body: Json, view: View, actor: Actor) {
+export const createMemory = Effect.fn("AnthropicMemory.createMemory")(function*(ctx: MemCtx, storeId: string, body: Json, view: View, actor: Actor) {
   const { rel, content } = yield* compatSync(() => ({ rel: memoryPath(body.path), content: memoryContent(body.content) }));
   const written = yield* withFreshStore(ctx, storeId, (cfs, fresh, holder) => Effect.gen(function*() {
     if (fresh.count >= MAX_MEMORIES_PER_STORE) return yield* Effect.fail(invalid(`Memory store '${storeId}' holds ${MAX_MEMORIES_PER_STORE} memories, the most a store can hold`));
@@ -647,13 +642,13 @@ export const createMemoryEffect = Effect.fn("AnthropicMemory.createMemory")(func
   return { ...memory, content: view === "full" ? content : null };
 });
 
-export const getMemoryEffect = Effect.fn("AnthropicMemory.getMemory")(function*(ctx: MemCtx, storeId: string, memoryId: string, view: View) {
+export const getMemory = Effect.fn("AnthropicMemory.getMemory")(function*(ctx: MemCtx, storeId: string, memoryId: string, view: View) {
   const doc = yield* loadStoreDoc(ctx, storeId);
   const entry = yield* loadEntry(ctx, storeId, memoryId);
   return yield* withContent(new CamelFsClient(ctx.env, ctx.tenantId), doc, entry.memory, entry.commit, view);
 });
 
-export const updateMemoryEffect = Effect.fn("AnthropicMemory.updateMemory")(function*(ctx: MemCtx, storeId: string, memoryId: string, body: Json, view: View, actor: Actor) {
+export const updateMemory = Effect.fn("AnthropicMemory.updateMemory")(function*(ctx: MemCtx, storeId: string, memoryId: string, body: Json, view: View, actor: Actor) {
   const { newRel, newContent } = yield* compatSync(() => ({
     newRel: body.path == null ? null : memoryPath(body.path),
     newContent: body.content == null ? null : memoryContent(body.content),
@@ -676,7 +671,7 @@ export const updateMemoryEffect = Effect.fn("AnthropicMemory.updateMemory")(func
     const unchanged = path === m.path && sha === m.content_sha256;
     // A failed precondition is refused unless the memory already is exactly what was asked for.
     if (wantSha !== null && wantSha !== m.content_sha256 && !unchanged) {
-      return yield* Effect.fail(new CompatError(409, "memory_precondition_failed_error", `Memory '${memoryId}' does not have content_sha256 ${wantSha}`));
+      return yield* Effect.fail(compatError(409, "memory_precondition_failed_error", `Memory '${memoryId}' does not have content_sha256 ${wantSha}`));
     }
     if (unchanged) return yield* withContent(cfs, fresh, m, entry.commit, view);
     if (path !== m.path) {
@@ -690,12 +685,12 @@ export const updateMemoryEffect = Effect.fn("AnthropicMemory.updateMemory")(func
   }), `Memory store '${storeId}' is archived: its memories cannot be created or updated`);
 });
 
-export const deleteMemoryEffect = Effect.fn("AnthropicMemory.deleteMemory")(function*(ctx: MemCtx, storeId: string, memoryId: string, expectedSha: string | undefined, actor: Actor) {
+export const deleteMemory = Effect.fn("AnthropicMemory.deleteMemory")(function*(ctx: MemCtx, storeId: string, memoryId: string, expectedSha: string | undefined, actor: Actor) {
   if (expectedSha !== undefined && !isContentSha(expectedSha)) return yield* Effect.fail(invalid("expected_content_sha256 must be 64 lowercase hexadecimal characters"));
   yield* withFreshStore(ctx, storeId, (cfs, fresh, holder) => Effect.gen(function*() {
     const entry = yield* loadEntry(ctx, storeId, memoryId);
     if (expectedSha !== undefined && entry.memory.content_sha256 !== expectedSha) {
-      return yield* Effect.fail(new CompatError(409, "memory_precondition_failed_error", `Memory '${memoryId}' does not have content_sha256 ${expectedSha}`));
+      return yield* Effect.fail(compatError(409, "memory_precondition_failed_error", `Memory '${memoryId}' does not have content_sha256 ${expectedSha}`));
     }
     yield* applyChanges(ctx, cfs, fresh, holder, [{ op: "delete", entry }], actor, `delete ${String(entry.memory.path)}`);
   }));
@@ -714,7 +709,7 @@ export interface MemoryListQuery {
  * Memories in path order (camelRun's "stable, server-defined order"), as `memory` items, with `depth=1` the direct
  * children and one `memory_prefix` per subdirectory. `page` is the last path of the previous page.
  */
-export const listMemoriesEffect = Effect.fn("AnthropicMemory.listMemories")(function*(ctx: MemCtx, storeId: string, q: MemoryListQuery) {
+export const listMemories = Effect.fn("AnthropicMemory.listMemories")(function*(ctx: MemCtx, storeId: string, q: MemoryListQuery) {
   const limit = yield* compatSync(() => viewLimit(q.view, q.limit));
   let dir = "";
   if (q.pathPrefix !== undefined && q.pathPrefix !== "") {
@@ -754,7 +749,7 @@ export const listMemoriesEffect = Effect.fn("AnthropicMemory.listMemories")(func
   const data = yield* Effect.forEach(page, (i) => Effect.gen(function*() {
     if (i.prefix) return { path: i.key, type: "memory_prefix" } as Json;
     const e = byPath.get(i.key);
-    if (!e) return yield* Effect.fail(new CompatError(503, "api_error", `Memory at '${i.key}' is being written; retry`));
+    if (!e) return yield* Effect.fail(compatError(503, "api_error", `Memory at '${i.key}' is being written; retry`));
     return yield* withContent(cfs, doc, e.memory, e.commit, q.view);
   }), { concurrency: "unbounded" });
   const last = page[page.length - 1];
@@ -782,7 +777,7 @@ const versionWithContent = Effect.fn("AnthropicMemory.versionWithContent")(funct
   return { ...out, content: yield* readText(cfs, doc.lineage, v.commit, (out.path as string).slice(1)) };
 });
 
-export const listVersionsEffect = Effect.fn("AnthropicMemory.listVersions")(function*(ctx: MemCtx, storeId: string, q: VersionListQuery) {
+export const listVersions = Effect.fn("AnthropicMemory.listVersions")(function*(ctx: MemCtx, storeId: string, q: VersionListQuery) {
   const limit = yield* compatSync(() => viewLimit(q.view, q.limit));
   if (q.operation !== undefined && !["created", "modified", "deleted"].includes(q.operation)) {
     return yield* Effect.fail(invalid("operation must be 'created', 'modified' or 'deleted'"));
@@ -803,10 +798,10 @@ export const listVersionsEffect = Effect.fn("AnthropicMemory.listVersions")(func
   };
   const page = yield* scanMemoryDocs(ctx, NS_MEMVER, { limit, page: q.page, parent: storeId }, keep);
   const data = yield* Effect.forEach(page.data, (v) => versionWithContent(cfs, doc, v, q.view), { concurrency: "unbounded" });
-  return { data, next_page: page.next_page };
+  return { data, next_page: page.next };
 });
 
-export const getVersionEffect = Effect.fn("AnthropicMemory.getVersion")(function*(ctx: MemCtx, storeId: string, versionId: string, view: View) {
+export const getVersion = Effect.fn("AnthropicMemory.getVersion")(function*(ctx: MemCtx, storeId: string, versionId: string, view: View) {
   const doc = yield* loadStoreDoc(ctx, storeId);
   const v = isVersionId(versionId) ? (yield* compatIO(() => ctx.tenant.compatGet(NS_MEMVER, versionId))) as VersionDoc | null : null;
   if (!v || v.version.memory_store_id !== storeId) return yield* Effect.fail(notFound("Memory version", versionId));
@@ -814,8 +809,8 @@ export const getVersionEffect = Effect.fn("AnthropicMemory.getVersion")(function
 });
 
 /** Redaction would have to scrub content from camelFS history, which camelRun cannot rewrite: refused, never faked. */
-export const redactVersionEffect = Effect.fn("AnthropicMemory.redactVersion")(function*(ctx: MemCtx, storeId: string, versionId: string) {
-  yield* getVersionEffect(ctx, storeId, versionId, "basic");
+export const redactVersion = Effect.fn("AnthropicMemory.redactVersion")(function*(ctx: MemCtx, storeId: string, versionId: string) {
+  yield* getVersion(ctx, storeId, versionId, "basic");
   return yield* Effect.fail(notSupported(
     "redacting a memory version: a memory store's content history is kept as camelFS commits, which camelRun cannot " +
       "rewrite, so the content cannot be scrubbed from one version. Delete the memory store to remove its memories and history",
@@ -857,7 +852,7 @@ export interface PreparedMount {
 }
 
 /** Checks the stores a new session attaches and gives each its directory. Nothing is written. */
-export const prepareMemoryMountsEffect = Effect.fn("AnthropicMemory.prepareMemoryMounts")(function*(ctx: MemCtx, inputs: MemoryAttachInput[]) {
+export const prepareMemoryMounts = Effect.fn("AnthropicMemory.prepareMemoryMounts")(function*(ctx: MemCtx, inputs: MemoryAttachInput[]) {
   if (inputs.length === 0) return [];
   if (inputs.length > MAX_STORES_PER_SESSION) return yield* Effect.fail(invalid(`At most ${MAX_STORES_PER_SESSION} memory stores per session`));
   const ids = inputs.map((i) => i.storeId);
@@ -982,12 +977,8 @@ const agentHead = Effect.fn("AnthropicMemory.agentHead")(function*(cfs: CamelFsC
 });
 
 const filesUnder = Effect.fn("AnthropicMemory.filesUnder")(function*(cfs: CamelFsClient, lineage: string, at: string, prefix: string) {
-  const out = yield* compatIO(() => cfs.ls(lineage, { at, path: prefix, recursive: true }));
-  const files = new Map<string, string>();
-  for (const e of out.entries) {
-    if (e.type === "file" && e.path.startsWith(`${prefix}/`)) files.set(e.path.slice(prefix.length + 1), e.hash);
-  }
-  return files;
+  const { files } = yield* fileTree(cfs, lineage, at, prefix);
+  return new Map(Array.from(files, ([path, file]) => [path.slice(prefix.length + 1), file.hash] as const));
 });
 
 /**
@@ -1005,38 +996,28 @@ const writeAgent = Effect.fn("AnthropicMemory.writeAgent")(function*(
   deletes: string[],
   message: string,
 ) {
-  let head: string = expected;
-  const batches: Array<{ puts: Array<{ path: string; content: string }>; deletes: string[] }> = [];
-  let cur: { puts: Array<{ path: string; content: string }>; deletes: string[] } = { puts: [], deletes: [...deletes] };
-  let bytes = 0;
-  for (const p of puts) {
-    if (bytes > 0 && bytes + p.content.length > COPY_CHUNK_BYTES) {
-      batches.push(cur);
-      cur = { puts: [], deletes: [] };
-      bytes = 0;
-    }
-    cur.puts.push(p);
-    bytes += p.content.length;
-  }
-  if (cur.puts.length > 0 || cur.deletes.length > 0) batches.push(cur);
-  for (const b of batches) {
+  if (puts.length === 0 && deletes.length === 0) return expected;
+  let head = expected;
+  const batches = puts.length === 0 ? [[]] : fileBatches(puts, COPY_CHUNK_BYTES, (put) => put.content.length);
+  for (const batch of batches) {
     const out = yield* compatIO(() => cfs.write(repo.lineage, {
       ref: repo.branch,
       expectedCommit: head,
       ...(asAgent ? { holder: repo.holder } : {}),
       author: "anthropic-compat",
       message,
-      ...(b.puts.length > 0 ? { puts: b.puts } : {}),
-      ...(b.deletes.length > 0 ? { deletes: b.deletes } : {}),
+      ...(batch.length > 0 ? { puts: batch } : {}),
+      ...(deletes.length > 0 ? { deletes } : {}),
     }));
     head = out.commit;
+    deletes = [];
   }
   if (head !== expected) yield* compatIO(() => ctx.tenant.updateRepoCommit(repo.repoId, head)).pipe(Effect.ignore);
   return head;
 }, Effect.uninterruptible);
 
 /** Copies each store's current memories into the new session's workspace. Returns the state the sync starts from. */
-export const mountMemoryStoresEffect = Effect.fn("AnthropicMemory.mountMemoryStores")(function*(ctx: MemCtx, repo: AgentRepo, sessionId: string, mounts: PreparedMount[]) {
+export const mountMemoryStores = Effect.fn("AnthropicMemory.mountMemoryStores")(function*(ctx: MemCtx, repo: AgentRepo, sessionId: string, mounts: PreparedMount[]) {
   const cfs = new CamelFsClient(ctx.env, ctx.tenantId);
   const docs = yield* compatIO(() => ctx.tenant.compatGetMany(NS_MEMSTORE, mounts.map((m) => m.storeId)));
   let head = yield* agentHead(cfs, repo);
@@ -1075,7 +1056,7 @@ export interface SyncResult {
  *    files, writes to an archived store) is removed. A file both changed since the last sync ends as the session wrote
  *    it (it was pushed last); the other write stays in the store's versions.
  */
-const reconcileMemoryMountsEffect = Effect.fn("AnthropicMemory.reconcileMemoryMounts")(function*(
+export const reconcileMemoryMounts = Effect.fn("AnthropicMemory.reconcileMemoryMounts")(function*(
   ctx: MemCtx,
   repo: AgentRepo,
   state: MemoryMountsState,
@@ -1199,11 +1180,6 @@ const reconcileMemoryMountsEffect = Effect.fn("AnthropicMemory.reconcileMemoryMo
   return result;
 });
 
-export function reconcileMemoryMounts(ctx: MemCtx, repo: AgentRepo, state: MemoryMountsState, opts: { onlyIfStale: boolean }): Promise<SyncResult> {
-  return runCompat(reconcileMemoryMountsEffect(ctx, repo, state, opts));
-}
-
-/** Whether the request's `anthropic-beta` header names both betas, which Managed Agents refuses on memory store calls. */
 export function bothBetas(header: string | null | undefined): boolean {
   const betas = (header ?? "").split(",").map((b) => b.trim());
   return betas.includes(MEMORY_BETA) && betas.includes(MANAGED_AGENTS_BETA);

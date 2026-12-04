@@ -9,7 +9,7 @@
  */
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { ServiceUnavailableError, toApiError } from "../effect/errors.ts";
+import { ServiceUnavailableError } from "../effect/errors.ts";
 import { ApiError } from "../types.ts";
 import type { QuickActionName } from "../lib/cdp.ts";
 
@@ -24,7 +24,7 @@ class BrowserBindingError extends Schema.TaggedError<BrowserBindingError>()("Bro
   cause: Schema.Defect(),
 }) {}
 
-export const browserRunQuickActionEffect = Effect.fn("BrowserRun.quickAction")(function*(
+export const browserRunQuickAction = Effect.fn("BrowserRun.quickAction")(function*(
   env: { BROWSER?: unknown },
   action: QuickActionName,
   payload: Record<string, unknown>,
@@ -42,16 +42,6 @@ export const browserRunQuickActionEffect = Effect.fn("BrowserRun.quickAction")(f
     catch: (cause) => new BrowserBindingError({ cause }),
   });
 });
-
-export function browserRunQuickAction(
-  env: { BROWSER?: unknown },
-  action: QuickActionName,
-  payload: Record<string, unknown>,
-): Promise<Response> {
-  return Effect.runPromise(browserRunQuickActionEffect(env, action, payload).pipe(
-    Effect.mapError((error) => error._tag === "BrowserBindingError" ? error.cause : toApiError(error)),
-  ));
-}
 
 /**
  * Browser Run sessions through the same binding (Chromium; documented at

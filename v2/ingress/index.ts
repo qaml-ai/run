@@ -2,9 +2,8 @@ import * as Config from "effect/Config";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
-import { FindMyWay, HttpRouter, HttpServerError, HttpServerRequest, HttpServerResponse } from "effect/http";
+import { HttpEffect, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { SCAN_LOGIN_PATH, scanLoginNotFound } from "../shared/scan-login.ts";
 import { publicHostnames, type PublicHostsEnv } from "../shared/public-hosts.ts";
 import { clearSessionCookies, consoleRoute, readConsoleSessionFromRequest, secret, type ConsoleEnv } from "./console.ts";
@@ -169,7 +168,7 @@ const dispatch = Effect.fn("Ingress.dispatch")(function*(httpRequest: HttpServer
     return yield* forward(() => forwardOAuthToV2(request, env, pathname, secret));
   }
 
-  const routed = (yield* opsRoute(httpRequest, env)) ?? (yield* consoleRoute(httpRequest, env));
+  const routed = (yield* opsRoute(request, env)) ?? (yield* consoleRoute(request, env));
   if (routed) return routed instanceof Response ? passthrough(routed) : routed;
 
   if (isRetiredApiPath(pathname)) return legacyRetired();
@@ -189,22 +188,13 @@ const dispatch = Effect.fn("Ingress.dispatch")(function*(httpRequest: HttpServer
   );
 });
 
-const requestConfig = HttpRouter.middleware((next) => Effect.flatMap(IngressRequest, ({ env }) => next.pipe(
-  // A wildcard parameter with an invalid escape cannot match. The ingress path checks still need the original URL.
-  Effect.catchIf(
-    (error) => HttpServerError.isHttpServerError(error) && error.reason._tag === "RouteNotFound",
-    () => Effect.flatMap(HttpServerRequest.HttpServerRequest, dispatch),
+// Dispatch on the original request, including invalid percent escapes that a router would reject.
+const ingress = Effect.flatMap(IngressRequest, ({ env }) =>
+  Effect.flatMap(HttpServerRequest.HttpServerRequest, dispatch).pipe(
+    Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromUnknown(env, { preserveEmptyStrings: true })),
   ),
-  Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromUnknown(env, { preserveEmptyStrings: true })),
-)), { global: true });
-
-const routes = Layer.merge(HttpRouter.add("*", "/*", dispatch), requestConfig);
-const { handler } = HttpRouter.toWebHandler<
-  Layer.Success<typeof routes>, Layer.Error<typeof routes>, Layer.Services<typeof routes>, never, IngressRequest, IngressRequest
->(routes, {
-  disableLogger: true,
-  routerConfig: { ...FindMyWay.strictConfig, maxParamLength: Infinity },
-});
+);
+const handler = HttpEffect.toWebHandlerWith<never, IngressRequest | HttpServerRequest.HttpServerRequest>(Context.empty())(ingress);
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {

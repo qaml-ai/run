@@ -42,7 +42,7 @@ export function assertScope(auth: AuthContext, required: string | readonly strin
   Effect.runSync(assertScopeEffect(auth, required, message).pipe(Effect.mapError(toApiError)));
 }
 
-export const assertCanMintScopesEffect = Effect.fn("Scopes.assertCanMintScopes")(function*(
+export const assertCanMintScopes = Effect.fn("Scopes.assertCanMintScopes")(function*(
   auth: AuthContext, requestedScopes: readonly string[],
 ) {
   if (auth.kind === "admin") return;
@@ -60,7 +60,3 @@ export const assertCanMintScopesEffect = Effect.fn("Scopes.assertCanMintScopes")
     if (!allowed) return yield* forbidden(`Cannot mint scope '${requested}' that is not granted to the caller`);
   }
 });
-
-export function assertCanMintScopes(auth: AuthContext, requestedScopes: readonly string[]): void {
-  Effect.runSync(assertCanMintScopesEffect(auth, requestedScopes).pipe(Effect.mapError(toApiError)));
-}

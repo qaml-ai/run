@@ -6,7 +6,8 @@
 import {
   fromApiError, InternalDefectError, isDomainError, toApiError, type DomainError,
 } from "../../effect/errors.ts";
-import { ApiError, extractApiError } from "../../types.ts";
+import * as Effect from "effect/Effect";
+import { extractApiError } from "../../types.ts";
 
 export type AwsErrorType =
   | "AccessDeniedException"
@@ -71,8 +72,12 @@ export function fromCamelRun(status: number, code: string, message: string): Aws
 export function compatFailure(cause: unknown): AwsError | DomainError {
   if (cause instanceof AwsError || isDomainError(cause)) return cause;
   const api = extractApiError(cause);
-  if (api) return fromApiError(new ApiError(api.status, api.code, api.message, api));
+  if (api) return fromApiError(api);
   return new InternalDefectError({ code: "agentcore_internal_defect", message: "Internal error", cause });
+}
+
+export function agentCoreCall<A>(run: () => PromiseLike<A>, mapError = compatFailure) {
+  return Effect.tryPromise({ try: run, catch: mapError });
 }
 
 export function extractCompatError(err: unknown): ReturnType<typeof extractApiError> {

@@ -68,6 +68,27 @@ const ZERO_USAGE: Usage = {
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
 
+/**
+ * Splits an import into SQLite commits of up to 100 messages or 2 MB, keeping tool results with their preceding call.
+ */
+export function historyImportBatches(messages: readonly StoredMessage[]): StoredMessage[][] {
+  const chunks: StoredMessage[][] = [];
+  let current: StoredMessage[] = [];
+  let bytes = 0;
+  for (const msg of messages) {
+    const size = JSON.stringify(msg.content ?? {}).length;
+    if (current.length > 0 && msg.role !== "tool" && (current.length >= 100 || bytes + size > 2 * 1024 * 1024)) {
+      chunks.push(current);
+      current = [];
+      bytes = 0;
+    }
+    current.push(msg);
+    bytes += size;
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
+}
+
 export interface LegacyCompactionRow {
   id: string;
   upToSeq: number;

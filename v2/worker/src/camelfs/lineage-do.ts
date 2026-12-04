@@ -5,7 +5,6 @@ import * as Schema from "effect/Schema";
 import { DoSqlite } from "../effect/do-sqlite.ts";
 import { fromApiError, isDomainError, toApiError, type DomainError } from "../effect/errors.ts";
 import { ApiError, type Env } from "../types.ts";
-import { getCamelfsLineageStub as lookupLineageStub } from "../camelfs.ts";
 import { LineageCheckpoint } from "./lineage-checkpoint.ts";
 import { LineageRepository } from "./lineage-repository.ts";
 import { LineageStorage } from "./lineage-storage.ts";
@@ -87,9 +86,7 @@ export class LineageRuntime {
   }
 }
 
-export function getCamelfsLineageStub(env: Env, lineage: string) {
-  return lookupLineageStub(env, lineage);
-}
+export { getCamelfsLineageStub } from "../camelfs.ts";
 
 export { MAX_EXEC_TIMEOUT_S } from "./lineage-checkpoint.ts";
 export { VM_BOOT_PHASES, type BootVmInput, type CamelFsVmRow } from "./lineage-vms.ts";

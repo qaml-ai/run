@@ -15,12 +15,12 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { HttpServerResponse } from "effect/http";
-import { domainFailure, legacy } from "../../api/support.ts";
 import { randomId } from "../../crypto.ts";
 import { hostMatches } from "../../lib/network-policy.ts";
+import { compatCall } from "../io.ts";
 import { isObject as isObj } from "../schema.ts";
 import { invalid, OpenAICompatError, unsupported } from "./errors.ts";
-import { loadFileEffect } from "./files.ts";
+import { loadFile } from "./files.ts";
 import { normalizeEnvironmentNetwork, normalizeHostedEnvironment, nowSec, parseEnvironmentFiles, type Json } from "./mapping.ts";
 import type { Ctx, OpenAIRequest, OpenAIRoute } from "./routes.ts";
 
@@ -56,12 +56,8 @@ const decodeTemplate = Schema.decodeUnknownEffect(Schema.StructWithRest(
   [Schema.Record(Schema.String, Schema.Unknown)],
 ));
 
-function templateFailure(cause: unknown) {
-  return cause instanceof OpenAICompatError ? cause : domainFailure(cause);
-}
-
 function templateSync<A>(run: () => A) {
-  return Effect.try({ try: run, catch: templateFailure });
+  return Effect.try({ try: run, catch: (error) => error });
 }
 
 /** Moves an error's `param` from `environment.x` (as `normalizeHostedEnvironment` names it) to the template's `x`. */
@@ -80,20 +76,20 @@ function templateNotFound(id: string, param: string | null = null): OpenAICompat
 
 const loadTemplate = Effect.fn("OpenAITemplate.load")(function*(ctx: Ctx, id: string, param: string | null = null) {
   if (!ID_RE.test(id)) return yield* Effect.fail(templateNotFound(id, param));
-  const doc = yield* legacy(() => ctx.tenant.compatGet(NS_TEMPLATE, id));
+  const doc = yield* compatCall(() => ctx.tenant.compatGet(NS_TEMPLATE, id));
   if (!doc) return yield* Effect.fail(templateNotFound(id, param));
-  return yield* decodeTemplate(doc).pipe(Effect.mapError(domainFailure));
+  return yield* decodeTemplate(doc);
 });
 
 const putTemplate = Effect.fn("OpenAITemplate.put")((ctx: Ctx, doc: TemplateDoc) =>
-  legacy(() => ctx.tenant.compatPut(NS_TEMPLATE, doc.id, doc, null, { createdAt: doc.created_at })),
+  compatCall(() => ctx.tenant.compatPut(NS_TEMPLATE, doc.id, doc, null, { createdAt: doc.created_at })),
 );
 
 /** Validates a template configuration (as an `openai_hosted` environment would be) and its `file_id` files. */
 const checkConfig = Effect.fn("OpenAITemplate.checkConfig")(function*(ctx: Ctx, config: Json) {
   yield* Effect.try({
     try: () => normalizeHostedEnvironment({ type: "openai_hosted", ...config }, "envtpl_check", "environment", { allowFiles: true }),
-    catch: (err) => templateFailure(asTemplateError(err)),
+    catch: asTemplateError,
   });
   const files = Array.isArray(config.files) ? (config.files as Json[]) : [];
   if (files.length > MAX_TEMPLATE_FILES) return yield* Effect.fail(invalid(`\`files\` holds at most ${MAX_TEMPLATE_FILES} files.`, "files"));
@@ -110,10 +106,10 @@ const checkConfig = Effect.fn("OpenAITemplate.checkConfig")(function*(ctx: Ctx, 
       }
       continue;
     }
-    yield* loadFileEffect(ctx.tenant, String(f.file_id)).pipe(Effect.mapError((err) =>
+    yield* loadFile(ctx.tenant, String(f.file_id)).pipe(Effect.mapError((err) =>
       err instanceof OpenAICompatError && err.status === 404
         ? new OpenAICompatError(404, "invalid_request_error", err.message, "not_found", `files[${i}].file_id`)
-        : templateFailure(err),
+        : err,
     ));
   }
 });
@@ -189,7 +185,7 @@ function networkWithin(asked: ReturnType<typeof normalizeEnvironmentNetwork>, ba
  * template's configuration with each field the request gives (not omitted, not null) in its place. A `network`
  * broader than the template's is a 400. Without `environment_template_id`, `raw` itself.
  */
-export const expandEnvironmentTemplateEffect = Effect.fn("OpenAITemplate.expand")(function*(ctx: Ctx, raw: unknown, param: string) {
+export const expandEnvironmentTemplate = Effect.fn("OpenAITemplate.expand")(function*(ctx: Ctx, raw: unknown, param: string) {
   if (!isObj(raw) || raw.type !== "openai_hosted" || raw.environment_template_id === undefined || raw.environment_template_id === null) return raw;
   const id = raw.environment_template_id;
   if (typeof id !== "string") return yield* Effect.fail(invalid("`environment_template_id` must be a string.", `${param}.environment_template_id`));
@@ -218,7 +214,7 @@ type ListQuery = { after: string | null; limit: number; order: "asc" | "desc" };
 type ListOf = (data: Json[], hasMore: boolean) => Json;
 const json = (body: unknown, status = 200) => HttpServerResponse.jsonUnsafe(body, { status, contentType: "application/json" });
 
-export function registerTemplateEffectRoutes(
+export function registerTemplateRoutes(
   route: OpenAIRoute,
   readBody: (c: OpenAIRequest) => Effect.Effect<Json, unknown>,
   listQuery: (c: OpenAIRequest) => ListQuery,
@@ -235,8 +231,8 @@ export function registerTemplateEffectRoutes(
   }));
   route("GET", "/agents/environments/templates", Effect.fn("OpenAITemplate.list")(function*(ctx: Ctx, c: OpenAIRequest) {
     const q = listQuery(c);
-    const page = yield* legacy(() => ctx.tenant.compatList(NS_TEMPLATE, { parent: null, afterId: q.after, limit: q.limit, order: q.order }));
-    const docs = yield* Effect.forEach(page.docs, (doc) => decodeTemplate(doc).pipe(Effect.mapError(domainFailure)));
+    const page = yield* compatCall(() => ctx.tenant.compatList(NS_TEMPLATE, { parent: null, afterId: q.after, limit: q.limit, order: q.order }));
+    const docs = yield* Effect.forEach(page.docs, (doc) => decodeTemplate(doc));
     return json(listOf(docs.map(renderTemplate), page.next !== null));
   }));
   route("GET", "/agents/environments/templates/:id", Effect.fn("OpenAITemplate.retrieve")(function*(ctx: Ctx, c: OpenAIRequest) {
@@ -257,7 +253,7 @@ export function registerTemplateEffectRoutes(
   }));
   route("DELETE", "/agents/environments/templates/:id", Effect.fn("OpenAITemplate.delete")(function*(ctx: Ctx, c: OpenAIRequest) {
     const doc = yield* loadTemplate(ctx, c.params.id ?? "");
-    yield* legacy(() => ctx.tenant.compatDelete(NS_TEMPLATE, doc.id));
+    yield* compatCall(() => ctx.tenant.compatDelete(NS_TEMPLATE, doc.id));
     return json({ id: doc.id, deleted: true, object: "agent.environment.template.deleted" });
   }));
   route("*", "/agents/environments/templates/*", () => Effect.fail(unsupported("This environment template route")));

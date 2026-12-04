@@ -3,6 +3,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { assertPlatformFunds, isInternalBilling, requestsDefaultModel, type PlatformBilling } from "./starter-credit.ts";
 import { withFundingReport } from "./funding-guard.ts";
+import { runLegacy } from "./effect/errors.ts";
 import { randomId } from "./crypto.ts";
 import {
   calculateCostUsd,
@@ -893,7 +894,7 @@ async function resolveProviderContext(
     if (Number.isFinite(available)) budgetUsd = Math.min(maxUsd ?? available, available);
   }
   assertPlatformModelPriced(model, resolved.isByok, env);
-  await assertModelCostResolved(env, tenantId, model, resolved.isByok);
+  await runLegacy(assertModelCostResolved(env, tenantId, model, resolved.isByok));
   return {
     isByok: resolved.isByok,
     budgetUsd,

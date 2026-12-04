@@ -15,11 +15,10 @@
  */
 
 import * as Config from "effect/Config";
-import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
-import { Cookies, HttpServerRequest, HttpServerResponse } from "effect/http";
+import { Cookies, HttpServerResponse } from "effect/http";
 import { createRemoteJWKSet, customFetch, jwtVerify } from "jose";
 import { COOKIE_NAME } from "../shared/console-session.ts";
 import {
@@ -130,7 +129,7 @@ export function authorizeOperatorIdentity(
   };
 }
 
-export function resolveCloudflareAccessIssuer(rawTeam: string | undefined): URL | null {
+function resolveCloudflareAccessIssuer(rawTeam: string | undefined): URL | null {
   const team = rawTeam?.trim();
   if (!team) return null;
 
@@ -200,12 +199,6 @@ async function verifyCloudflareAccess(request: Request, env: OpsEnv): Promise<Op
   }
 
   return { ok: true, viewer: verifiedEmail, method: "cloudflare_access" };
-}
-
-export function authorizeOpsRequest(request: Request, env: OpsEnv): Promise<OpsAuthResult> {
-  return Effect.runPromise(Effect.flatMap(opsSecrets, (secrets) => Effect.promise(() => authorize(request, env, secrets))).pipe(
-    Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromUnknown(env, { preserveEmptyStrings: true })),
-  ));
 }
 
 async function authorize(request: Request, env: OpsEnv, secrets: OpsSecrets): Promise<OpsAuthResult> {
@@ -308,15 +301,14 @@ function injectAdminBase(html: string, base: string): string {
   return `${meta}\n${html}`;
 }
 
-export const opsRoute = Effect.fn("IngressOps.handle")(function*(request: HttpServerRequest.HttpServerRequest, env: OpsEnv) {
+export const opsRoute = Effect.fn("IngressOps.handle")(function*(request: Request, env: OpsEnv) {
   const secrets = yield* opsSecrets;
   return yield* Effect.promise(() => routeOps(request, env, secrets));
 });
 
 async function routeOps(
-  httpRequest: HttpServerRequest.HttpServerRequest, env: OpsEnv, secrets: OpsSecrets,
+  request: Request, env: OpsEnv, secrets: OpsSecrets,
 ): Promise<Response | OpsResponse | null> {
-  const request = httpRequest.source as Request;
   const url = new URL(request.url);
   const { pathname, search } = url;
   const rawPathname = extractRawPathname(request.url) ?? pathname;
@@ -411,7 +403,7 @@ async function routeOps(
       new Request(target.targetUrl, {
         method: request.method,
         headers: forwardHeaders,
-        body: isRead ? undefined : await Effect.runPromise(httpRequest.arrayBuffer),
+        body: isRead ? undefined : await request.arrayBuffer(),
       }),
     );
 

@@ -7,7 +7,6 @@
  * another context is "not found", browser-level methods outside the few camelRun's session manager uses are refused,
  * and Browser Run's own methods (`Cloudflare.*`) answer `browser_live_view_unsupported`.
  */
-import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { openWorkersCdpSocket, type CdpEndpoint, type CdpSocketOpener } from "../worker/src/lib/cdp.ts";
@@ -184,36 +183,30 @@ export class ScopedCdpProxy {
   }
 }
 
-const command = Effect.fn("BrowserShim.cdpCommand")(function* (
-  endpoint: CdpEndpoint, method: string, params: Record<string, unknown>, open: CdpSocketOpener, timeoutMs: number,
-) {
-  return yield* Effect.acquireUseRelease(
-    Effect.tryPromise({ try: (signal) => open(endpoint, signal), catch: (error) => error }),
-    (socket) => Effect.callback<Record<string, unknown>, Error>((resume) => {
-      const fail = (message: string) => resume(Effect.fail(new Error(message)));
-      socket.onMessage((raw) => {
-        const m = Option.getOrUndefined(decodeMessage(raw));
-        if (m?.id !== 1) return;
-        if (m.error) fail(`${method} failed: ${m.error.message ?? "error"}`);
-        else resume(Effect.succeed(m.result ?? {}));
-      });
-      socket.onClose((reason) => fail(`the CDP connection closed before ${method} answered: ${reason}`));
-      socket.send(JSON.stringify({ id: 1, method, params }));
-    }).pipe(Effect.timeoutOrElse({
-      duration: timeoutMs,
-      orElse: () => Effect.fail(new Error(`${method} did not answer in ${timeoutMs} ms`)),
-    })),
-    (socket) => Effect.sync(() => socket.close()),
-  );
-});
-
 /** One CDP command on a connection of its own (the session's context lifecycle). */
-export function cdpCommand(
+export async function cdpCommand(
   endpoint: CdpEndpoint,
   method: string,
   params: Record<string, unknown>,
   open: CdpSocketOpener = openWorkersCdpSocket,
   timeoutMs = 15_000,
 ): Promise<Record<string, unknown>> {
-  return Effect.runPromise(command(endpoint, method, params, open, timeoutMs));
+  const socket = await open(endpoint);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await new Promise<Record<string, unknown>>((resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(`${method} did not answer in ${timeoutMs} ms`)), timeoutMs);
+      socket.onMessage((raw) => {
+        const reply = Option.getOrUndefined(decodeMessage(raw));
+        if (reply?.id !== 1) return;
+        if (reply.error) reject(new Error(`${method} failed: ${reply.error.message ?? "error"}`));
+        else resolve(reply.result ?? {});
+      });
+      socket.onClose((reason) => reject(new Error(`the CDP connection closed before ${method} answered: ${reason}`)));
+      socket.send(JSON.stringify({ id: 1, method, params }));
+    });
+  } finally {
+    clearTimeout(timer);
+    socket.close();
+  }
 }

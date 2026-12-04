@@ -21,12 +21,12 @@ import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { HttpBody, HttpClient, HttpClientRequest } from "effect/http";
-import { recordCamelRunAnalyticsEffect } from "./analytics.ts";
+import { recordCamelRunAnalytics } from "./analytics.ts";
 import { randomId } from "./crypto.ts";
 import { isCriticalSignal, recordCriticalSignal, type CriticalSignal } from "./critical-signal.ts";
 import { EgressHttpClient } from "./effect/egress.ts";
 import { ProviderError } from "./effect/errors.ts";
-import { deliverWebhookMessageEffect } from "./webhooks.ts";
+import { deliverWebhookMessage } from "./webhooks.ts";
 import { runFundingMonitor } from "./funding-guard.ts";
 import type { Env, QueueMessagePayload } from "./types.ts";
 
@@ -242,38 +242,6 @@ export function opsAlertDestination(env: Pick<Env, "OPS_ABUSE_ALERT_TENANT_ID">)
  * `inline` delivers to those webhooks now instead of through the events queue, and throws when that fails: the
  * dead-letter consumer uses it so an alert about a lost message can never be lost into the same queue.
  */
-export const sendOpsAlertEffect = Effect.fn("Canary.sendOpsAlert")(function*(
-  env: Env,
-  eventType: string,
-  eventId: string,
-  payload: Record<string, unknown>,
-  options: { inline?: boolean } = {},
-) {
-  console.error(JSON.stringify({ event: "ops_alert", eventType, eventId, ...payload }));
-  const tenantId = opsAlertDestination(env);
-  if (!tenantId) {
-    // Not a silent drop: the line above is all there is, so say so at error level. The ops `health` report flags it too.
-    console.error(JSON.stringify({ event: "ops_alert_undelivered", eventType, eventId, reason: OPS_ALERT_NOT_CONFIGURED }));
-    return;
-  }
-  const message: Extract<QueueMessagePayload, { kind: "webhook" }> = {
-    kind: "webhook", tenantId, eventType, eventId, createdAt: yield* Clock.currentTimeMillis, payload,
-  };
-  if (options.inline) {
-    yield* deliverWebhookMessageEffect(env, message, true);
-    return;
-  }
-  const send = Effect.gen(function*() {
-    const queue = env.EVENTS_QUEUE;
-    if (queue) yield* Effect.tryPromise(() => queue.send(message));
-    else yield* deliverWebhookMessageEffect(env, message, true);
-  });
-  yield* send.pipe(Effect.catchCause(() => Effect.sync(() => {
-    console.error(JSON.stringify({ event: "ops_alert_delivery_failed", eventType, eventId }));
-    recordCriticalSignal(env.ANALYTICS, "ops_alert_delivery_failed", { detail: `${eventType} ${eventId}` });
-  })));
-});
-
 export async function sendOpsAlert(
   env: Env,
   eventType: string,
@@ -281,9 +249,23 @@ export async function sendOpsAlert(
   payload: Record<string, unknown>,
   options: { inline?: boolean } = {},
 ): Promise<void> {
-  return Effect.runPromise(sendOpsAlertEffect(env, eventType, eventId, payload, options).pipe(
-    Effect.mapError((error) => error.cause),
-  ));
+  console.error(JSON.stringify({ event: "ops_alert", eventType, eventId, ...payload }));
+  const tenantId = opsAlertDestination(env);
+  if (!tenantId) {
+    console.error(JSON.stringify({ event: "ops_alert_undelivered", eventType, eventId, reason: OPS_ALERT_NOT_CONFIGURED }));
+    return;
+  }
+  const message: Extract<QueueMessagePayload, { kind: "webhook" }> = {
+    kind: "webhook", tenantId, eventType, eventId, createdAt: Date.now(), payload,
+  };
+  if (options.inline) return deliverWebhookMessage(env, message, true);
+  try {
+    if (env.EVENTS_QUEUE) await env.EVENTS_QUEUE.send(message);
+    else await deliverWebhookMessage(env, message, true);
+  } catch {
+    console.error(JSON.stringify({ event: "ops_alert_delivery_failed", eventType, eventId }));
+    recordCriticalSignal(env.ANALYTICS, "ops_alert_delivery_failed", { detail: `${eventType} ${eventId}` });
+  }
 }
 
 const runCanaryEffect = Effect.fn("Canary.run")(function*(env: Env, call: Call, scheduledTime: number) {
@@ -298,7 +280,7 @@ const runCanaryEffect = Effect.fn("Canary.run")(function*(env: Env, call: Call, 
     ...(hourly ? [webSearchCheck(api), bashCheck(api), managedAgentsCheck(api)] : []),
   ], { concurrency: "unbounded" });
   for (const r of results) {
-    yield* recordCamelRunAnalyticsEffect(env, {
+    recordCamelRunAnalytics(env, {
       event: "canary_check",
       tenantId,
       agentId: `canary:${r.check}`,
@@ -313,11 +295,11 @@ const runCanaryEffect = Effect.fn("Canary.run")(function*(env: Env, call: Call, 
   const failed = results.filter((r) => !r.ok);
   if (failed.length) {
     const tick = new Date(scheduledTime).toISOString().slice(0, 16);
-    yield* sendOpsAlertEffect(env, "ops.canary_failed", `canary:${tick}`, {
+    yield* Effect.promise(() => sendOpsAlert(env, "ops.canary_failed", `canary:${tick}`, {
       tick,
       failed: failed.map(({ check, model, httpStatus, code, detail }) => ({ check, model, httpStatus, code, detail })),
       passed: results.length - failed.length,
-    });
+    }));
   }
   return results;
 });
@@ -455,7 +437,7 @@ const checkAnalyticsAlertsEffect = Effect.fn("Canary.checkAnalyticsAlerts")(func
   const spikes = analyticsSpikes(rows);
   if (spikes.length) {
     const tick = new Date(scheduledTime).toISOString().slice(0, 16);
-    yield* sendOpsAlertEffect(env, "ops.analytics_alert", `analytics:${tick}`, { tick, window: "15m", dataset: ANALYTICS_DATASET, spikes });
+    yield* Effect.promise(() => sendOpsAlert(env, "ops.analytics_alert", `analytics:${tick}`, { tick, window: "15m", dataset: ANALYTICS_DATASET, spikes }));
   }
   return spikes;
 });

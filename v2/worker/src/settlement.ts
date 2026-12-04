@@ -1,9 +1,6 @@
 import * as Effect from "effect/Effect";
-import * as Schedule from "effect/Schedule";
-import * as Schema from "effect/Schema";
-import { ServiceUnavailableError, toApiError } from "./effect/errors.ts";
 import { getTenantStub, type TenantDO } from "./tenant-do.ts";
-import { extractApiError, type Env } from "./types.ts";
+import { ApiError, extractApiError, type Env } from "./types.ts";
 import { recordCriticalSignal } from "./critical-signal.ts";
 
 /** The input of `TenantDO.settleUsage`. `refId` is the idempotency key: TenantDO records one ledger row per refId. */
@@ -11,45 +8,6 @@ export type SettleUsageInput = Parameters<TenantDO["settleUsage"]>[0];
 
 export const SETTLEMENT_INLINE_ATTEMPTS = 3;
 const SETTLEMENT_INLINE_BACKOFF_MS = 100;
-
-class SettlementRpcError extends Schema.TaggedError<SettlementRpcError>()("SettlementRpcError", {
-  cause: Schema.Unknown,
-}) {}
-
-const settlementRpcError = (cause: unknown) => new SettlementRpcError({ cause });
-
-export const settleUsageNowEffect = Effect.fn("Settlement.settleUsageNow")(function*(
-  env: Env,
-  tenantId: string,
-  input: SettleUsageInput,
-  source: string,
-  attempts = SETTLEMENT_INLINE_ATTEMPTS,
-) {
-  const tenant = yield* Effect.try({ try: () => getTenantStub(env, tenantId), catch: settlementRpcError });
-  let attempt = 0;
-  let lastError = settlementRpcError(undefined);
-  yield* Effect.suspend(() => {
-    if (!(++attempt <= attempts)) return Effect.fail(lastError);
-    return Effect.tryPromise({ try: async () => tenant.settleUsage(input), catch: settlementRpcError }).pipe(
-      Effect.tapError((error) => Effect.sync(() => {
-        lastError = error;
-        logSettlementFailure({
-          event: attempt < attempts ? "settlement_retry_scheduled" : "settlement_failed",
-          source, tenantId, refId: input.refId, costUsd: input.costUsd, attempt, error: error.cause,
-        });
-      })),
-    );
-  }).pipe(
-    Effect.retry({ schedule: Schedule.exponential(SETTLEMENT_INLINE_BACKOFF_MS), while: () => attempt < attempts }),
-    Effect.mapError(({ cause }) => {
-      const api = extractApiError(cause);
-      return new ServiceUnavailableError({
-        code: "settlement_failed",
-        message: `Usage could not be recorded for ${input.refId}${api ? ` (${api.code})` : ""}`,
-      });
-    }),
-  );
-});
 
 /**
  * One structured line per failed settlement attempt. Diagnostic only: ids, amounts, attempt counts and the error
@@ -101,7 +59,32 @@ export async function settleUsageNow(
   source: string,
   attempts = SETTLEMENT_INLINE_ATTEMPTS,
 ): Promise<void> {
-  return Effect.runPromise(settleUsageNowEffect(env, tenantId, input, source, attempts).pipe(
-    Effect.mapError((error) => error._tag === "SettlementRpcError" ? error.cause : toApiError(error)),
-  ));
+  const tenantStub = getTenantStub(env, tenantId);
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      await tenantStub.settleUsage(input);
+      return;
+    } catch (error) {
+      lastError = error;
+      logSettlementFailure({
+        event: attempt < attempts ? "settlement_retry_scheduled" : "settlement_failed",
+        source,
+        tenantId,
+        refId: input.refId,
+        costUsd: input.costUsd,
+        attempt,
+        error,
+      });
+      if (attempt < attempts) {
+        await Effect.runPromise(Effect.sleep(SETTLEMENT_INLINE_BACKOFF_MS * 2 ** (attempt - 1)));
+      }
+    }
+  }
+  const api = extractApiError(lastError);
+  throw new ApiError(
+    503,
+    "settlement_failed",
+    `Usage could not be recorded for ${input.refId}${api ? ` (${api.code})` : ""}`,
+  );
 }

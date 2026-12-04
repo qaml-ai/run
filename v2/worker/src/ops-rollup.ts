@@ -6,7 +6,7 @@
  *   one snapshot per tenant per UTC day, plus the tenant's `usage_daily` rows. Every write is an upsert or a
  *   delete-then-insert of one tenant's day range in one D1 batch, so a step retried, or a slot run again, ends with the
  *   same rows.
- * - Reports (`collectReportTenants` in ops-api.ts) read the newest complete slot and compute their figures in its clock
+ * - Reports (`collectReportTenantsEffect` in ops-api.ts) read the newest complete slot and compute their figures in its clock
  *   (`as_of`), with the same builders the live path uses. They carry `snapshot` (source, as_of, slot, age).
  * - `OPS_REPORT_SOURCE=live` keeps the old fan-out (self-host without D1): an explicit mode, never a fallback.
  *
@@ -29,9 +29,9 @@ import {
   type AdminCustomerHealthReport,
   type AdminSnapshotInfo,
 } from "../../../shared/ops-types.ts";
-import { domainFailure, legacy, runLegacy } from "./api/support.ts";
+import { domainFailure, legacy } from "./api/support.ts";
 import { buildNewCustomers } from "./customer-health.ts";
-import { BadRequestError, ServiceUnavailableError, type DomainError } from "./effect/errors.ts";
+import { BadRequestError, ServiceUnavailableError, isDomainError, type DomainError } from "./effect/errors.ts";
 import { durableTask, durableTaskId } from "./lib/durable-task.ts";
 import {
   getTenantStub,
@@ -42,15 +42,14 @@ import {
   type TenantOpsSnapshot,
 } from "./tenant-do.ts";
 import type { OpsHistoryTenant } from "./ops-v1-history.ts";
-import { ApiError, type Env } from "./types.ts";
-
-/** The console accounts DO (`ops-api.ts` CONSOLE_ACCOUNTS_DO_NAME): it holds the tenant registry. */
-const REGISTRY_DO_NAME = "__console_accounts__";
+import { CONSOLE_ACCOUNTS_DO_NAME, OPS_DAILY_RETENTION_DAYS, snapshotWindowStats } from "./ops-metadata.ts";
+import { opsDailyUsageColumns, opsDailyUsageFields } from "./tenant-usage.ts";
+import type { Env } from "./types.ts";
 
 /** The usage report's windows the rollup captures (agents that ran and end users are distinct counts per window). */
 export const OPS_ROLLUP_WINDOWS = [30, 1, 7, 14, 90] as const;
 /** Usage rows kept: the longest `getOpsSnapshot` lookback. */
-export const OPS_ROLLUP_LOOKBACK_DAYS = 730;
+export const OPS_ROLLUP_LOOKBACK_DAYS = OPS_DAILY_RETENTION_DAYS;
 /** Tenants per Workflow step, and TenantDO reads in flight within one. */
 export const OPS_ROLLUP_BATCH = 50;
 const OPS_ROLLUP_CONCURRENCY = 10;
@@ -91,22 +90,27 @@ export type OpsReportSource = "d1" | "live";
  * Where cross-tenant reports read from. `OPS_REPORT_SOURCE` = `d1` (the default) needs `OPS_DB`; `live` is the fan-out
  * over every TenantDO, for a self-host without D1. Anything else is refused.
  */
-export function opsReportSource(env: Env): OpsReportSource {
+export const opsReportSource = Effect.fnUntraced(function*(env: Env, source?: string): Effect.fn.Return<OpsReportSource, DomainError> {
+  if (source === "live" || source === "d1") return source;
+  if (source !== undefined) {
+    return yield* new BadRequestError({ code: "invalid_request", message: "`source` must be live or d1" });
+  }
   const raw = (env.OPS_REPORT_SOURCE ?? "").trim().toLowerCase();
   if (raw === "live") return "live";
   if (raw !== "" && raw !== "d1") {
-    throw new ApiError(503, "ops_report_source_invalid", `OPS_REPORT_SOURCE must be "d1" or "live", not "${raw}"`);
+    return yield* new ServiceUnavailableError({
+      code: "ops_report_source_invalid", message: `OPS_REPORT_SOURCE must be "d1" or "live", not "${raw}"`,
+    });
   }
   if (!env.OPS_DB) {
-    throw new ApiError(
-      503,
-      "ops_db_not_configured",
-      "Ops reports read the D1 rollup (OPS_REPORT_SOURCE=d1, the default), and this deployment has no OPS_DB binding. " +
+    return yield* new ServiceUnavailableError({
+      code: "ops_db_not_configured",
+      message: "Ops reports read the D1 rollup (OPS_REPORT_SOURCE=d1, the default), and this deployment has no OPS_DB binding. " +
         "Bind it (docs/operations/deploy-your-own-cloudflare.md#ops-rollup-d1), or set OPS_REPORT_SOURCE=live",
-    );
+    });
   }
   return "d1";
-}
+});
 
 function withOpsDb<A, E>(effect: Effect.Effect<A, E, D1Client.D1Client | SqlClient>, env: Env) {
   return Effect.gen(function* () {
@@ -160,10 +164,10 @@ export const startOpsRollupEffect = Effect.fn("OpsRollup.start")(function* (
 export async function scheduleOpsRollup(env: Env, scheduledTime: number): Promise<void> {
   try {
     if ((env.OPS_REPORT_SOURCE ?? "").trim().toLowerCase() === "live") return;
-    const started = await runLegacy(startOpsRollupEffect(env, { now: scheduledTime }));
+    const started = await Effect.runPromise(startOpsRollupEffect(env, { now: scheduledTime }));
     console.log(JSON.stringify({ event: "ops_rollup_started", id: started.id, created: started.created }));
   } catch (error) {
-    const code = error instanceof ApiError ? error.code : "ops_rollup_start_failed";
+    const code = isDomainError(error) && error.code !== "internal_error" ? error.code : "ops_rollup_start_failed";
     console.error(JSON.stringify({ event: "ops_rollup_start_failed", code, error: error instanceof Error ? error.message : String(error) }));
   }
 }
@@ -171,7 +175,7 @@ export async function scheduleOpsRollup(env: Env, scheduledTime: number): Promis
 /** Step 1: the registry into D1 (in its order, for the batches), and the slot row. Returns how many tenants. */
 export const copyRegistryEffect = Effect.fn("OpsRollup.copyRegistry")(function* (env: Env, slot: string, asOf: number) {
   const d1 = yield* D1Client.D1Client;
-  const registry = yield* legacy(() => getTenantStub(env, REGISTRY_DO_NAME).listOpsTenants());
+  const registry = yield* legacy(() => getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants());
   const statements = [
     d1.unsafe(
       `INSERT INTO ops_rollup_slots (slot, as_of, started_at, status, registered) VALUES (?1, ?2, ?3, 'running', ?4)
@@ -198,35 +202,33 @@ type Captured =
   | { kind: "missing" };
 
 /** One tenant: the v1 rollup RPC when its object has it, else `getOpsSnapshot` once per window. */
-const captureTenantEffect = Effect.fn("OpsRollup.captureTenant")(function* (
+async function captureTenant(
   env: Env, tenantId: string, asOf: number, usageSinceDay: string,
-): Effect.fn.Return<Captured, DomainError> {
-  const stub = yield* legacy(() => getTenantStub(env, tenantId));
+): Promise<Captured> {
+  const stub = getTenantStub(env, tenantId);
   const windows = OPS_ROLLUP_WINDOWS.map((days) => rollupWindow(days, asOf));
   // A deferred update can leave tenants running code from before the support RPC.
-  const version = yield* legacy(async () => Number((await stub.opsRollupSupport()).version) || 0)
-    .pipe(Effect.orElseSucceed(() => 0));
+  let version = 0;
+  try {
+    version = Number((await stub.opsRollupSupport()).version) || 0;
+  } catch {
+    // The older snapshot RPC below serves tenants without the support RPC.
+  }
   if (version >= 1) {
-    const capture = yield* legacy(() => stub.getOpsRollup({ lookbackDays: OPS_ROLLUP_LOOKBACK_DAYS, usageSinceDay, windows }));
+    const capture = await stub.getOpsRollup({ lookbackDays: OPS_ROLLUP_LOOKBACK_DAYS, usageSinceDay, windows });
     return capture ? { kind: "captured", rpc: "rollup-v1", capture } : { kind: "missing" };
   }
   let snapshot: TenantOpsSnapshot | null = null;
   const stats: Record<string, OpsWindowStats> = {};
   for (const w of windows) {
-    const s = yield* legacy(() => stub.getOpsSnapshot(OPS_ROLLUP_LOOKBACK_DAYS, w));
+    const s = await stub.getOpsSnapshot(OPS_ROLLUP_LOOKBACK_DAYS, w);
     if (!s) return { kind: "missing" };
     snapshot ??= s;
-    stats[String(w.days)] = {
-      agentsRanCurrent: s.agentsRanCurrent ?? 0,
-      agentsRanPrevious: s.agentsRanPrevious ?? 0,
-      endUsersCurrent: s.endUsersCurrent ?? 0,
-      endUsersPrevious: s.endUsersPrevious ?? 0,
-      topAgentUsage: s.topAgentUsage ?? [],
-    };
+    stats[w.days] = snapshotWindowStats(s);
   }
   snapshot!.usageDaily = snapshot!.usageDaily.filter((row) => row.day >= usageSinceDay);
   return { kind: "captured", rpc: "legacy-snapshot", capture: { snapshot: snapshot!, windows: stats } };
-});
+}
 
 const decodeCaptureRegistry = Schema.decodeUnknownEffect(Schema.Array(Schema.Struct({
   tenant_id: Schema.String,
@@ -248,7 +250,7 @@ export const captureBatchEffect = Effect.fn("OpsRollup.captureBatch")(function* 
   yield* Effect.forEach(regs, Effect.fn("OpsRollup.captureRegisteredTenant")(function* (reg: (typeof regs)[number]) {
     // A tenant synced before keeps its older days; the first sync, and the day's first slot, read all of them.
     const sinceDay = !reg.usage_synced_day || fullResync ? "0000-00-00" : utcDate(asOf - USAGE_RESYNC_DAYS * DAY_MS);
-    const result = yield* Effect.result(captureTenantEffect(env, reg.tenant_id, asOf, sinceDay));
+    const result = yield* Effect.result(legacy(() => captureTenant(env, reg.tenant_id, asOf, sinceDay)));
     if (result._tag === "Failure") {
       out.failed++;
       console.error(JSON.stringify({
@@ -388,16 +390,7 @@ const decodeTenantSnapshots = Schema.decodeUnknownEffect(Schema.Array(Schema.Str
   windows_json: Schema.String,
 })));
 const decodeUsage = Schema.decodeUnknownEffect(Schema.Array(Schema.Struct({
-  tenant_id: Schema.String,
-  day: Schema.String,
-  model: Schema.String,
-  runs_count: Schema.Number,
-  own_key_runs: Schema.Number,
-  input_tokens: Schema.Number,
-  output_tokens: Schema.Number,
-  vm_ms: Schema.Number,
-  agent_ms: Schema.Number,
-  cost_usd: Schema.Number,
+  tenant_id: Schema.String, ...opsDailyUsageFields,
 })));
 const decodeStoredJson = Schema.decodeEffect(Schema.fromJsonString(Schema.Unknown));
 
@@ -451,8 +444,7 @@ export const loadRollupTenantsEffect = Effect.fn("OpsRollup.loadTenants")(functi
       [slot.slot],
     ),
     d1.unsafe(
-      `SELECT u.tenant_id, u.day, u.model, u.runs_count, u.own_key_runs, u.input_tokens, u.output_tokens, u.vm_ms,
-         u.agent_ms, u.cost_usd
+      `SELECT u.tenant_id, ${opsDailyUsageColumns}
        FROM ops_usage_daily u JOIN ops_registry r ON r.tenant_id = u.tenant_id AND r.seen_slot = ?1
        WHERE u.day >= ?2 ORDER BY u.tenant_id, u.day DESC, u.model ASC`,
       [slot.slot, since],
@@ -462,21 +454,10 @@ export const loadRollupTenantsEffect = Effect.fn("OpsRollup.loadTenants")(functi
   const snaps = yield* decodeTenantSnapshots(snapshotRows);
   const usage = yield* decodeUsage(usageRows);
   const usageByTenant = new Map<string, TenantOpsSnapshot["usageDaily"]>();
-  for (const u of usage) {
-    const id = u.tenant_id;
+  for (const { tenant_id: id, ...row } of usage) {
     let list = usageByTenant.get(id);
     if (!list) usageByTenant.set(id, (list = []));
-    list.push({
-      day: u.day,
-      model: u.model,
-      runsCount: u.runs_count,
-      ownKeyRuns: u.own_key_runs,
-      inputTokens: u.input_tokens,
-      outputTokens: u.output_tokens,
-      vmMs: u.vm_ms,
-      agentMs: u.agent_ms,
-      costUsd: u.cost_usd,
-    });
+    list.push(row);
   }
   const snapById = new Map(snaps.map((s) => [s.tenant_id, s]));
   const tenants: OpsHistoryTenant[] = [];

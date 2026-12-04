@@ -25,7 +25,7 @@ import { isString, stringOrNull } from "../schema.ts";
 import type { AddCompatRoute, AuthenticatedRoute, CompatRequest as C } from "./routes.ts";
 import { parseSkillFrontmatter, SKILL_MAX_BYTES, SKILL_MAX_FILES, utf8ByteLength, validateSkillFilePath } from "../../skills.ts";
 import { isMissingRpcMethod } from "../../tenant-rpc.ts";
-import { CompatError, invalid, notFound, notSupported } from "./errors.ts";
+import { CompatError, compatError, invalid, notFound, notSupported } from "./errors.ts";
 import type { Json } from "./mapping.ts";
 
 export const NS_SKILL = "cma.skill";
@@ -118,7 +118,7 @@ function rejectBetaShapes(c: C): void {
 async function readForm(c: C): Promise<FormData> {
   const req = c.raw;
   const max = ANTHROPIC_SKILL_MAX_BYTES + MULTIPART_OVERHEAD_BYTES;
-  const tooLarge = () => new CompatError(413, "request_too_large", `Skill upload exceeds ${ANTHROPIC_SKILL_MAX_BYTES} bytes`);
+  const tooLarge = () => compatError(413, "request_too_large", `Skill upload exceeds ${ANTHROPIC_SKILL_MAX_BYTES} bytes`);
   const declared = Number(req.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > max) throw tooLarge();
   const type = req.headers.get("content-type") ?? "";
@@ -173,7 +173,7 @@ export async function parseSkillUpload(c: C, opts: { allowDisplayName: boolean }
   if (parts.length === 0) throw invalid("files: upload at least one file, including SKILL.md");
   const uploadBytes = parts.reduce((n, p) => n + p.file.size, 0);
   if (uploadBytes > ANTHROPIC_SKILL_MAX_BYTES) {
-    throw new CompatError(413, "request_too_large", `Skill upload is ${uploadBytes} bytes; the limit is ${ANTHROPIC_SKILL_MAX_BYTES} bytes (uncompressed)`);
+    throw compatError(413, "request_too_large", `Skill upload is ${uploadBytes} bytes; the limit is ${ANTHROPIC_SKILL_MAX_BYTES} bytes (uncompressed)`);
   }
 
   // Layout: SKILL.md at the upload root, or every file inside one top-level directory with SKILL.md at its root.
@@ -243,7 +243,7 @@ export async function parseSkillUpload(c: C, opts: { allowDisplayName: boolean }
     throw invalid(`A camelRun skill holds at most ${SKILL_MAX_FILES} files besides SKILL.md (this upload has ${refs})`);
   }
   if (storedBytes > SKILL_MAX_BYTES) {
-    throw new CompatError(
+    throw compatError(
       413,
       "request_too_large",
       `A camelRun skill holds at most ${SKILL_MAX_BYTES} bytes of files (this upload has ${storedBytes}); Anthropic's 30 MB limit is not available here`,
@@ -447,7 +447,7 @@ export function mountSkillRoutes<X>(
       if (isMissingRpcMethod(err, "compatDeleteSkillVersion")) {
         // The account's object still runs code from before this method (deferred updates, up to a day). The old
         // two-step delete is the race this method closes, so it is not used: nothing was changed.
-        throw new CompatError(503, "overloaded_error", "Deleting a skill version isn't available on this account for a short while (an update is rolling out); nothing was changed. Retry shortly");
+        throw compatError(503, "overloaded_error", "Deleting a skill version isn't available on this account for a short while (an update is rolling out); nothing was changed. Retry shortly");
       }
       throw err;
     }
@@ -462,7 +462,7 @@ export function mountSkillRoutes<X>(
       await d.v2("DELETE", `/v2/skills/${slug}`);
     } catch (err) {
       if (!(err instanceof CompatError && err.status === 404)) {
-        throw new CompatError(
+        throw compatError(
           500,
           "api_error",
           `Skill version '${String(version.version.id)}' was deleted, but its files (camelRun skill '${slug}') could not be removed: ${err instanceof Error ? err.message : String(err)}. Remove them with DELETE /v2/skills/${slug}`,

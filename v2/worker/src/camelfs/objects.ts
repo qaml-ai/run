@@ -183,19 +183,11 @@ export async function getObject(
   return { kind, data };
 }
 
-export async function putTree(bucket: R2Bucket, entries: TreeEntry[]): Promise<string> {
-  return putObject(bucket, "tree", encodeTreeBytes(entries));
-}
-
 export async function getTree(bucket: R2Bucket, hash: string): Promise<TreeEntry[]> {
   if (!hash) return [];
   const { data } = await getObject(bucket, hash, "tree");
   const parsed = JSON.parse(decoder.decode(data)) as TreeEntry[] | null;
   return Array.isArray(parsed) ? parsed : [];
-}
-
-export async function putCommit(bucket: R2Bucket, commit: CommitObject): Promise<string> {
-  return putObject(bucket, "commit", encodeCommitBytes(commit));
 }
 
 export async function getCommit(bucket: R2Bucket, hash: string): Promise<CommitObject> {
@@ -205,11 +197,20 @@ export async function getCommit(bucket: R2Bucket, hash: string): Promise<CommitO
   return parsed;
 }
 
+export const WORKSPACE_ROOT = "/workspace";
+
+export function repoRelativePath(path: string): string {
+  if (path === WORKSPACE_ROOT) return "";
+  const relative = path.startsWith(`${WORKSPACE_ROOT}/`) ? path.slice(WORKSPACE_ROOT.length + 1) : path;
+  return relative.replace(/^\/+/, "");
+}
+
+export function normalizeRepoPath(rawPath: string): string {
+  return repoRelativePath(rawPath.trim());
+}
+
 export function normalizeRelPath(raw: string, allowEmpty: boolean): string {
-  let s = raw.trim().replaceAll("\\", "/");
-  if (s === "/workspace") s = "";
-  else if (s.startsWith("/workspace/")) s = s.slice("/workspace/".length);
-  s = s.replace(/^\/+/, "").replace(/\/+$/, "");
+  const s = repoRelativePath(raw.trim().replaceAll("\\", "/")).replace(/\/+$/, "");
   const parts = s.split("/").filter((part) => part && part !== ".");
   if (parts.includes("..")) throw new ApiError(400, "invalid_request", `invalid path traversal in "${raw}"`);
   if (!parts.length && !allowEmpty) throw new ApiError(400, "invalid_request", "path is required");

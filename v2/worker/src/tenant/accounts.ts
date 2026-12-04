@@ -389,7 +389,7 @@ export interface V1MigrationNotice {
   dismissedAt: number | null;
 }
 
-export const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
+export { CONSOLE_ACCOUNTS_DO_NAME } from "../ops-metadata.ts";
 
 export function legacyGithubMissingEmail(account: { id: string; tenantId: string }): ApiError {
   console.warn({ code: "legacy_github_missing_email", accountId: account.id, tenantId: account.tenantId });

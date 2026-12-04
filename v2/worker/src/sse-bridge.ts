@@ -1,13 +1,6 @@
-import * as Cause from "effect/Cause";
-import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
-import * as Queue from "effect/Queue";
-import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
-import * as Scope from "effect/Scope";
 import type { AgentDO } from "./agent-do.ts";
-import { ProviderError, toApiError } from "./effect/errors.ts";
-import { extractApiError, type AgentEventRecord, type RpcStub } from "./types.ts";
+import { ApiError, extractApiError, type AgentEventRecord, type RpcStub } from "./types.ts";
 
 /** One event frame's byte budget (the size the v1 client protocol allowed); a subscriber may lag by two. */
 const FRAME_BYTES = 1_100_000;
@@ -27,48 +20,43 @@ interface BufferedFrame {
   bytes: Uint8Array;
 }
 
-const bridgeEventsEffect = Effect.fn("AgentEvents.bridge")(function*(
+/** Keep the SSE response and heartbeat in the front Worker. Use RPC and a hibernatable socket to read the agent. */
+export async function bridgeEvents(
   stub: RpcStub<AgentDO>, { after, runId, follow }: EventStreamOptions, signal: AbortSignal,
-): Effect.fn.Return<Response, ProviderError> {
-  const upstream = yield* Effect.promise(() => stub.fetch("https://agent.internal/ws", { headers: { Upgrade: "websocket" } }));
+): Promise<Response> {
+  const upstream = await stub.fetch("https://agent.internal/ws", { headers: { Upgrade: "websocket" } });
   if (!upstream.ok && upstream.status !== 101) return upstream;
   const socket = upstream.webSocket;
   if (upstream.status !== 101 || !socket) {
-    return yield* new ProviderError({ code: "events_upgrade_failed", message: "Agent did not open an event WebSocket" });
+    throw new ApiError(502, "events_upgrade_failed", "Agent did not open an event WebSocket");
   }
 
   const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
   const writer = writable.getWriter();
-  const scope = yield* Scope.make();
-  const duringReplay = yield* Queue.unbounded<BufferedFrame>();
-  let bufferHead: BufferedFrame | undefined;
+  const duringReplay = new Map<number, BufferedFrame>();
+  let readIndex = 0;
+  let writeIndex = 0;
   let replaying = true;
   let ended = false;
   let cursor = after;
   let queuedBytes = 0;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
   const takeBuffered = () => {
-    if (bufferHead) {
-      const frame = bufferHead;
-      bufferHead = undefined;
-      return frame;
-    }
-    const frame = Queue.takeUnsafe(duringReplay);
-    return frame && Exit.isSuccess(frame) ? frame.value : undefined;
+    const frame = duringReplay.get(readIndex);
+    if (frame) duringReplay.delete(readIndex++);
+    return frame;
   };
   const finish = (error?: unknown) => {
     if (ended) return;
     ended = true;
-    bufferHead = undefined;
-    Queue.shutdownUnsafe(duringReplay);
-    void Effect.runPromise(Scope.close(scope, error ? Exit.fail(error) : Exit.succeed(undefined)));
+    duringReplay.clear();
+    if (heartbeat !== undefined) clearInterval(heartbeat);
+    signal.removeEventListener("abort", abort);
+    void (error ? writer.abort(error) : writer.close()).catch(() => {});
+    try { socket.close(1000, "Stream closed"); } catch {}
   };
   const abort = () => finish();
   const encode = (event: AgentEventRecord) => encoder.encode(`id: ${event.seq}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
-  yield* Scope.addFinalizerExit(scope, (exit) => Effect.sync(() => {
-    signal.removeEventListener("abort", abort);
-    void (Exit.isFailure(exit) ? writer.abort(Cause.squash(exit.cause)) : writer.close()).catch(() => {});
-    try { socket.close(1000, "Stream closed"); } catch {}
-  }));
 
   function writeLive(event: AgentEventRecord, bytes: Uint8Array) {
     if (ended) return;
@@ -95,7 +83,7 @@ const bridgeEventsEffect = Effect.fn("AgentEvents.bridge")(function*(
         return;
       }
       if (replaying) {
-        Queue.offerUnsafe(duringReplay, { event, bytes });
+        duringReplay.set(writeIndex++, { event, bytes });
         queuedBytes += bytes.byteLength;
       } else {
         writeLive(event, bytes);
@@ -113,12 +101,9 @@ const bridgeEventsEffect = Effect.fn("AgentEvents.bridge")(function*(
 
   async function drainBufferedBefore(limitSeq: number) {
     while (!ended) {
-      const frame = takeBuffered();
-      if (!frame) return;
-      if (frame.event.seq >= limitSeq) {
-        bufferHead = frame;
-        return;
-      }
+      const frame = duringReplay.get(readIndex);
+      if (!frame || frame.event.seq >= limitSeq) return;
+      duringReplay.delete(readIndex++);
       const { event: bufferedEvent, bytes } = frame;
       const emit = bufferedEvent.seq > cursor;
       if (emit) {
@@ -133,30 +118,30 @@ const bridgeEventsEffect = Effect.fn("AgentEvents.bridge")(function*(
     }
   }
 
-  const replay = Effect.fn("AgentEvents.replay")(function*() {
-    yield* Effect.promise(() => writer.write(encoder.encode(": connected\n\n")));
-    const run = runId ? yield* Effect.promise(() => stub.getRun(runId).catch((error: unknown) => {
+  async function replay() {
+    await writer.write(encoder.encode(": connected\n\n"));
+    const run = runId ? await stub.getRun(runId).catch((error: unknown) => {
       if (extractApiError(error)?.status === 404) return null;
       throw error;
-    })) : null;
+    }) : null;
     const replayOnly = runId
       ? run !== null && run.status !== "running" && run.status !== "queued"
-      : !follow && (yield* Effect.promise(() => stub.getState())).activeRunId === null;
+      : !follow && (await stub.getState()).activeRunId === null;
     // Subscribe first, then read through a stable high-water mark. The socket may also
     // have sent some of these records, so discard those copies when draining its buffer.
-    const { nextAfter: head } = yield* Effect.promise(() => stub.getEvents({ after: "latest", runId }));
+    const { nextAfter: head } = await stub.getEvents({ after: "latest", runId });
     replayPages: while (!ended && cursor < head) {
-      const { events } = yield* Effect.promise(() => stub.getEvents({ after: cursor, runId }));
+      const { events } = await stub.getEvents({ after: cursor, runId });
       // Keep the cursor at the last emitted event so buffered live events below the head can still be sent.
       if (events.length === 0) break;
       const previous = cursor;
       for (const event of events) {
         if (event.seq > head) break replayPages;
         // Drain any buffered live events that fill an interior replay gap before advancing cursor.
-        yield* Effect.promise(() => drainBufferedBefore(event.seq));
+        await drainBufferedBefore(event.seq);
         if (ended) break replayPages;
         if (event.seq > cursor) {
-          yield* Effect.promise(() => writer.write(encode(event)));
+          await writer.write(encode(event));
           cursor = event.seq;
         }
       }
@@ -170,21 +155,18 @@ const bridgeEventsEffect = Effect.fn("AgentEvents.bridge")(function*(
       queuedBytes -= bytes.byteLength;
       writeLive(event, bytes);
     }
-    Queue.shutdownUnsafe(duringReplay);
-  });
+  }
 
-  const heartbeat = Effect.sync(() => {
-    if (queuedBytes === 0 && writer.desiredSize !== null && writer.desiredSize >= 0) {
-      void writer.write(encoder.encode(": heartbeat\n\n")).catch(finish);
-    }
-  });
-  yield* Effect.sleep(10_000).pipe(
-    Effect.andThen(Effect.repeat(heartbeat, Schedule.spaced(10_000))),
-    Effect.forkIn(scope, { startImmediately: true }),
-  );
-  signal.addEventListener("abort", abort, { once: true });
-  if (signal.aborted) abort();
-  else void Effect.runPromise(replay()).catch(finish);
+  if (!ended) {
+    heartbeat = setInterval(() => {
+      if (queuedBytes === 0 && writer.desiredSize !== null && writer.desiredSize >= 0) {
+        void writer.write(encoder.encode(": heartbeat\n\n")).catch(finish);
+      }
+    }, 10_000);
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+    else void replay().catch(finish);
+  }
   return new Response(readable, {
     headers: {
       "Content-Type": "text/event-stream; charset=utf-8",
@@ -192,9 +174,4 @@ const bridgeEventsEffect = Effect.fn("AgentEvents.bridge")(function*(
       "X-Accel-Buffering": "no",
     },
   });
-});
-
-/** Keep the SSE response and heartbeat in the front Worker. Use RPC and a hibernatable socket to read the agent. */
-export function bridgeEvents(...args: Parameters<typeof bridgeEventsEffect>): Promise<Response> {
-  return Effect.runPromise(bridgeEventsEffect(...args).pipe(Effect.mapError(toApiError)));
 }

@@ -1,4 +1,5 @@
 import { bytesToHex } from "../crypto.ts";
+import { readBoundedBytes, ResponseTooLargeError } from "../lib/egress.ts";
 import { CONSOLE_ACCOUNTS_DO_NAME, getTenantStub } from "../tenant-do.ts";
 import { extractApiError, type Env } from "../types.ts";
 import { getChannelStub } from "./stub.ts";
@@ -21,29 +22,6 @@ const MAX_RAW_BYTES = 25 * 1024 * 1024;
 
 export function channelEmailDomains(env: Env): string[] {
   return (env.CHANNEL_EMAIL_DOMAIN ?? "").split(",").map(value => value.trim().toLowerCase()).filter(Boolean);
-}
-
-async function readRaw(stream: ReadableStream<Uint8Array>, limit: number): Promise<Uint8Array | null> {
-  const reader = stream.getReader();
-  const chunks: Uint8Array[] = [];
-  let bytes = 0;
-  for (;;) {
-    const next = await reader.read();
-    if (next.done) break;
-    bytes += next.value.byteLength;
-    if (bytes > limit) {
-      await reader.cancel();
-      return null;
-    }
-    chunks.push(next.value);
-  }
-  const raw = new Uint8Array(bytes);
-  let offset = 0;
-  for (const chunk of chunks) {
-    raw.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return raw;
 }
 
 export async function receiveChannelEmail(message: ForwardableEmailMessage, env: Env): Promise<void> {
@@ -73,7 +51,11 @@ export async function receiveChannelEmail(message: ForwardableEmailMessage, env:
     // A deployment problem, not the sender's: a temporary failure, so the mail arrives once it is fixed.
     throw new Error("Email channels need the MEDIA_BUCKET R2 binding to store received mail");
   }
-  const raw = await readRaw(message.raw, MAX_RAW_BYTES);
+  const overflow = new ResponseTooLargeError(MAX_RAW_BYTES);
+  const raw = await readBoundedBytes(message.raw, MAX_RAW_BYTES, () => overflow, true).catch((error: unknown) => {
+    if (error !== overflow) throw error;
+    return null;
+  });
   if (!raw) {
     message.setReject("Message too large");
     return;

@@ -1,3 +1,4 @@
+import { toApiError } from "../effect/errors.ts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -547,7 +548,7 @@ export class AgentRuns {
         )
         .toArray()[0];
       if (openRun) {
-        if (openRun.status === "running") yield* Effect.promise(() => this.host.engine().ensureStarted());
+        if (openRun.status === "running") yield* this.host.engine().start().pipe(Effect.mapError(toApiError));
         break;
       }
       const cfg = this.host.readConfigOrNull();

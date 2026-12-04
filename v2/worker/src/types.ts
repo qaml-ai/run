@@ -860,6 +860,18 @@ export class ApiError extends Error {
   }
 }
 
+export function apiErrorDetails({ code, message, unavailableReason, replacement, providerError }: Pick<
+  ApiError, "code" | "message" | "unavailableReason" | "replacement" | "providerError"
+>) {
+  return {
+    code,
+    message,
+    ...(unavailableReason ? { unavailableReason } : {}),
+    ...(replacement ? { replacement } : {}),
+    ...(providerError ? { providerError } : {}),
+  };
+}
+
 /**
  * Extracts structured HTTP status/code/message from either a local `ApiError`
  * or an RPC-reconstructed Error serialized via `enhanced_error_serialization`.
@@ -868,14 +880,7 @@ export function extractApiError(
   err: unknown,
 ): { status: number; code: string; message: string; providerError?: string; unavailableReason?: string; replacement?: string } | null {
   if (err instanceof ApiError) {
-    return {
-      status: err.status,
-      code: err.code,
-      message: err.message,
-      ...(err.unavailableReason ? { unavailableReason: err.unavailableReason } : {}),
-      ...(err.replacement ? { replacement: err.replacement } : {}),
-      ...(err.providerError ? { providerError: err.providerError } : {}),
-    };
+    return { status: err.status, ...apiErrorDetails(err) };
   }
   if (err && typeof err === "object") {
     const record = err as { status?: unknown; code?: unknown; message?: unknown; providerError?: unknown; unavailableReason?: unknown; replacement?: unknown };

@@ -225,9 +225,9 @@ function pipelineOf(target: AnalyticsTarget): Pipeline<CamelRunAnalyticsRecord> 
  * the caller, and a failure is counted, logged (the first, then every 100th) and written to Analytics Engine as
  * `analytics_pipeline_failed`.
  */
-export const recordCamelRunAnalyticsEffect = Effect.fn("Analytics.record")(function*(
+export function recordCamelRunAnalytics(
   target: AnalyticsTarget, input: CamelRunAnalyticsEvent,
-) {
+): void {
   const analytics = isDataset(target) ? target : target?.ANALYTICS;
   let pipeline: Pipeline<CamelRunAnalyticsRecord> | undefined;
   try {
@@ -274,14 +274,14 @@ export const recordCamelRunAnalyticsEffect = Effect.fn("Analytics.record")(funct
     return;
   }
   // Analytics is best-effort and must never affect execution or settlement.
-  yield* Effect.ignore(Effect.try(() => analytics?.writeDataPoint(point)));
+  try {
+    analytics?.writeDataPoint(point);
+  } catch {
+    // The pipeline copy can still succeed.
+  }
   if (pipeline && input.event !== "analytics_pipeline_failed") {
     Effect.runFork(sendToPipeline(pipeline, analytics, point));
   }
-});
-
-export function recordCamelRunAnalytics(target: AnalyticsTarget, input: CamelRunAnalyticsEvent): void {
-  Effect.runSync(recordCamelRunAnalyticsEffect(target, input));
 }
 
 /** The Analytics Engine point as a named record (`CamelRunAnalyticsRecord`). */

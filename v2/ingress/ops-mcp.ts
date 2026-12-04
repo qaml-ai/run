@@ -1,5 +1,9 @@
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
+import {
+  decodeMcpToolCall, mcpMediaTypeError, mcpProtocolError, mcpProtocolVersion, mcpRequestDecoder, rpcFailure,
+  MCP_MAX_BATCH_SIZE, MCP_MAX_BODY_BYTES, type RpcId,
+} from "../../shared/mcp-protocol.ts";
 import { ADMIN_MAX_WINDOW_DAYS, ADMIN_TREND_MAX_DAYS, DAY_MS } from "../../shared/ops-types.ts";
 import { readResponseBytesBounded, ResponseTooLargeError } from "../worker/src/lib/egress.ts";
 import { jsonPost, noStore } from "./http.ts";
@@ -159,35 +163,13 @@ export async function handleOpsMcpRequest(request: Request, env: OpsEnv, viewer:
   });
 }
 
-const protocols = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05", "2024-10-07"];
-const maxBodyBytes = 4 * 1024 * 1024;
-const maxBatchSize = 100;
 const strict = { onExcessProperty: "error" } as const;
-
-const id = Schema.Union([Schema.String, Schema.Int]);
 const object = Schema.Record(Schema.String, Schema.Unknown);
-const envelope = { jsonrpc: Schema.Literal("2.0") };
-const meta = Schema.StructWithRest(Schema.Struct({
-  progressToken: optional(id),
-  "io.modelcontextprotocol/related-task": optional(Schema.Struct({ taskId: Schema.String })),
-}), [object]);
-const params = Schema.StructWithRest(Schema.Struct({ _meta: optional(meta) }), [object]);
-const call = { ...envelope, method: Schema.String, params: optional(params) };
-const rpcRequest = Schema.Struct({ ...call, id });
-const decodeMessages = Schema.decodeUnknownResult(Schema.Array(Schema.Union([
-  rpcRequest,
-  Schema.Struct(call),
-  Schema.Struct({ ...envelope, id, result: object }),
-  Schema.Struct({ ...envelope, id: optional(id), error: Schema.StructWithRest(
-    Schema.Struct({ code: Schema.Int, message: Schema.String }), [object],
-  ) }),
-])), strict);
+const { request: rpcRequest, decode: decodeMessages } = mcpRequestDecoder(true);
+type RpcCall = typeof rpcRequest.Type & { id: RpcId };
 const decodeInitialize = Schema.decodeUnknownResult(Schema.Struct({
   protocolVersion: Schema.String, capabilities: object,
   clientInfo: Schema.Struct({ name: Schema.String, version: Schema.String }),
-}));
-const decodeToolCall = Schema.decodeUnknownResult(Schema.Struct({
-  name: Schema.String, arguments: optional(object), task: optional(Schema.Struct({ ttl: optional(Schema.Finite) })),
 }));
 const isObject = Schema.is(object);
 
@@ -255,70 +237,56 @@ export function mcpTool<T extends Record<string, unknown>>(
 
 type McpServerInfo = { serverInfo: { name: string; title: string; version: string }; instructions?: string };
 
-function rpcError(id: string | number | null, code: number, message: string) {
-  return { jsonrpc: "2.0", id, error: { code, message } };
-}
-
-async function dispatchMcp(request: typeof rpcRequest.Type, server: McpServerInfo, tools: readonly McpTool[]) {
+async function dispatchMcp(request: RpcCall, server: McpServerInfo, tools: readonly McpTool[]) {
   const { id, method, params } = request;
   const reply = (result: unknown) => ({ result, jsonrpc: "2.0", id });
   if (method === "initialize") {
     const parsed = decodeInitialize(params);
-    if (parsed._tag === "Failure") return rpcError(id, -32603, parsed.failure.message);
-    const requested = parsed.success.protocolVersion;
-    return reply({ protocolVersion: protocols.includes(requested) ? requested : protocols[0],
+    if (parsed._tag === "Failure") return rpcFailure(id, -32603, parsed.failure.message);
+    return reply({ protocolVersion: mcpProtocolVersion(parsed.success.protocolVersion),
       capabilities: { tools: { listChanged: true } }, ...server });
   }
   if (method === "ping") return reply({});
   if (method === "tools/list") {
-    if (params?.cursor !== undefined && typeof params.cursor !== "string") return rpcError(id, -32603, "Invalid cursor");
+    if (params?.cursor !== undefined && typeof params.cursor !== "string") return rpcFailure(id, -32603, "Invalid cursor");
     return reply({ tools: tools.map((tool) => tool.describe()) });
   }
-  if (method !== "tools/call") return rpcError(id, -32601, "Method not found");
-  const parsed = decodeToolCall(params);
-  if (parsed._tag === "Failure") return rpcError(id, -32602, `MCP error -32602: Invalid tools/call request: ${parsed.failure.message}`);
-  if (parsed.success.task) return rpcError(id, -32603, "Server does not support task creation (required for tools/call)");
+  if (method !== "tools/call") return rpcFailure(id, -32601, "Method not found");
+  const parsed = decodeMcpToolCall(params);
+  if (parsed._tag === "Failure") return rpcFailure(id, -32602, `MCP error -32602: Invalid tools/call request: ${parsed.failure.message}`);
+  if (parsed.success.task) return rpcFailure(id, -32603, "Server does not support task creation (required for tools/call)");
   const name = parsed.success.name;
   const tool = tools.find((item) => item.name === name);
   if (!tool) return reply(toolError(`MCP error -32602: Tool ${name} not found`));
   const result = await tool.invoke(parsed.success.arguments);
   if (result.structuredContent !== undefined && !isObject(result.structuredContent)) {
-    return rpcError(id, -32602, "MCP error -32602: Invalid tools/call result: structuredContent must be an object");
+    return rpcFailure(id, -32602, "MCP error -32602: Invalid tools/call result: structuredContent must be an object");
   }
   return reply(result);
 }
 
 export async function handleMcpPost(request: Request, server: McpServerInfo, tools: readonly McpTool[], headers: Record<string, string>) {
-  const error = (status: number, code: number, message: string) => Response.json(rpcError(null, code, message), { status, headers });
-  const accept = request.headers.get("accept");
-  if (!accept?.includes("application/json") || !accept.includes("text/event-stream")) {
-    return error(406, -32000, "Not Acceptable: Client must accept both application/json and text/event-stream");
-  }
-  const contentType = request.headers.get("content-type") ?? "";
-  if (contentType.split(";", 1)[0]?.trim().toLowerCase() !== "application/json" || contentType.replace(/"(?:[^"\\]|\\.)*"/g, "").includes(",")) {
-    return error(415, -32000, "Unsupported Media Type: Content-Type must be application/json");
-  }
-  const tooLarge = () => error(413, -32000, `Payload Too Large: Request body must not exceed ${maxBodyBytes} bytes`);
-  if (Number(request.headers.get("content-length")) > maxBodyBytes) return tooLarge();
+  const error = (status: number, code: number, message: string) => Response.json(rpcFailure(null, code, message), { status, headers });
+  const mediaError = mcpMediaTypeError(request.headers, true);
+  if (mediaError) return error(mediaError.status, -32000, mediaError.message);
+  const tooLarge = () => error(413, -32000, `Payload Too Large: Request body must not exceed ${MCP_MAX_BODY_BYTES} bytes`);
+  if (Number(request.headers.get("content-length")) > MCP_MAX_BODY_BYTES) return tooLarge();
   let json: unknown;
   try {
-    const bytes = await readResponseBytesBounded(new Response(request.body), maxBodyBytes);
+    const bytes = await readResponseBytesBounded(new Response(request.body), MCP_MAX_BODY_BYTES);
     json = JSON.parse(new TextDecoder().decode(bytes));
   } catch (cause) {
     return cause instanceof ResponseTooLargeError ? tooLarge() : error(400, -32700, "Parse error: Invalid JSON");
   }
   const batch = Array.isArray(json) ? json : [json];
-  if (batch.length > maxBatchSize) return error(400, -32600, `Invalid Request: Batch must not exceed ${maxBatchSize} messages`);
+  if (batch.length > MCP_MAX_BATCH_SIZE) return error(400, -32600, `Invalid Request: Batch must not exceed ${MCP_MAX_BATCH_SIZE} messages`);
   const messages = decodeMessages(batch);
   if (messages._tag === "Failure") return error(400, -32700, "Parse error: Invalid JSON-RPC message");
 
   const initializes = messages.success.some((msg) => "method" in msg && msg.method === "initialize" && decodeInitialize(msg.params)._tag === "Success");
-  if (initializes && batch.length > 1) return error(400, -32600, "Invalid Request: Only one initialization request is allowed");
-  const version = request.headers.get("mcp-protocol-version");
-  if (!initializes && version !== null && !protocols.includes(version)) {
-    return error(400, -32000, `Bad Request: Unsupported protocol version: ${version} (supported versions: ${protocols.join(", ")})`);
-  }
-  const requests = messages.success.filter((msg): msg is typeof rpcRequest.Type => "id" in msg && "method" in msg);
+  const protocolError = mcpProtocolError(initializes, batch.length, request.headers.get("mcp-protocol-version"));
+  if (protocolError) return error(400, protocolError.code, protocolError.message);
+  const requests = messages.success.filter((msg): msg is RpcCall => "method" in msg && msg.id !== undefined);
   if (requests.length === 0) return new Response(null, { status: 202, headers });
   const replies = await Promise.all(requests.map((message) => dispatchMcp(message, server, tools)));
   return Response.json(replies.length === 1 ? replies[0] : replies, { headers });

@@ -1,5 +1,5 @@
 import {
-  deliverDueOutbox, OUTBOX_CLAIM_MS, OUTBOX_MAX_BACKOFF_EXPONENT, OUTBOX_MAX_BACKOFF_MS, outboxBackoffMs,
+  deliverDueOutbox, OUTBOX_CLAIM_MS, outboxBackoffMs,
   outboxTable, runOutbox,
 } from "../effect/outbox.ts";
 import { logSettlementFailure, type SettleUsageInput } from "../settlement.ts";
@@ -59,12 +59,6 @@ type SettlementRow = {
 
 /** Deliveries claimed by one drain are invisible to another for this long (an in-flight RPC never runs twice). */
 export const SETTLEMENT_CLAIM_MS = OUTBOX_CLAIM_MS;
-/**
- * Retry backoff: 1 s · 2^attempts, capped at one hour. During a long TenantDO outage every AgentDO holding an owed
- * row wakes at most hourly (a billed alarm per wake), and the charge is never dropped.
- */
-export const SETTLEMENT_MAX_BACKOFF_EXPONENT = OUTBOX_MAX_BACKOFF_EXPONENT;
-export const SETTLEMENT_MAX_BACKOFF_MS = OUTBOX_MAX_BACKOFF_MS;
 /** A row that reached this many failed attempts (~1.1 h of retries) is reported once as `settlement_stuck`. */
 export const SETTLEMENT_STUCK_ATTEMPTS = 12;
 const settlementOutbox = outboxTable("settlements", "ref_id");
@@ -112,7 +106,6 @@ export function enqueueSettlement(sql: SqlStorage, owed: OwedSettlement, now = D
 export const SETTLEMENT_RECONCILE_WINDOW_MS = 7 * 24 * 3_600_000;
 /** Rows reconciled per periodic tick; the alarm re-arms while any remain. */
 export const SETTLEMENT_RECONCILE_BATCH = 25;
-export const RUN_TERMINAL_STATUSES = ["completed", "failed", "cancelled"] as const;
 
 /**
  * Add `runs.settlement_enqueued_at` (the per-run "its charge has been accounted for" stamp) and backfill it for
