@@ -65,7 +65,6 @@ const RAW_FETCH_ALLOWLIST: Record<string, number> = {
   "media.ts": 7,
   "ops-api.ts": 1,
   "pi/models.ts": 1,
-  "pi/web-search.ts": 1,
   "signup-guard.ts": 1,
   "voice/elevenlabs.ts": 1,
 };

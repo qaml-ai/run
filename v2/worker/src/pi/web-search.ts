@@ -24,7 +24,8 @@
  */
 import { cloudflareWebSearch, CLOUDFLARE_SEARCH_PROVIDER, type CloudflareSearchProviderId } from "../bindings/ai-search.ts";
 import { assertSafeBrowserUrl } from "../browser.ts";
-import { readResponseBytesBounded, withDeadline } from "../lib/egress.ts";
+import { readResponseBytesBounded } from "../lib/egress.ts";
+import { FetchError, fetchChecked } from "../lib/reliable.ts";
 import { fetchWithoutRedirects, type Fetcher } from "../lib/no-redirect.ts";
 import { ApiError } from "../types.ts";
 
@@ -445,10 +446,24 @@ async function readJson(res: Response, id: SearchProviderId, signal: AbortSignal
   }
 }
 
-async function failedStatus(res: Response, id: SearchProviderId, query: string, secrets: string[]): Promise<Attempt> {
-  const body = await res.text().catch(() => "");
+/** The most of an error body read for the provider's reason, and for how long. */
+const ERROR_BODY_BYTES = 8 * 1024;
+const ERROR_BODY_MS = 2_000;
+
+function statusAttempt(status: number, body: string, id: SearchProviderId, query: string, secrets: string[]): Attempt {
   const detail = scrubProviderMessage(errorText(body), query, secrets);
-  return new Attempt("search_provider_failed", `${id} answered HTTP ${res.status}${detail ? ` (${detail})` : ""}`);
+  return new Attempt("search_provider_failed", `${id} answered HTTP ${status}${detail ? ` (${detail})` : ""}`);
+}
+
+/** A failed binding answer: its reason from at most ERROR_BODY_BYTES, read for at most ERROR_BODY_MS. */
+async function failedStatus(res: Response, id: SearchProviderId, query: string, secrets: string[]): Promise<Attempt> {
+  const body = await bounded(readResponseBytesBounded(res, ERROR_BODY_BYTES), id, ERROR_BODY_MS, undefined)
+    .then((bytes) => new TextDecoder().decode(bytes))
+    .catch(() => {
+      res.body?.cancel().catch(() => {});
+      return "";
+    });
+  return statusAttempt(res.status, body, id, query, secrets);
 }
 
 /** Resolves with `p`, or fails at `timeoutMs` or on the caller's abort (for the binding, which takes no signal). */
@@ -522,16 +537,36 @@ async function attemptDirect(
   const endpoint = cred.source === "tenant" && cred.baseUrl ? tenantEndpoint(env, id, cred.baseUrl) : searchEndpoint(env, id);
   const req = request(endpoint, id, query, count, cred, restrict);
   const secrets = [cred.apiKey, ...Object.values(cred.headers ?? {})];
-  let res: Response;
+  // One deadline for the answer and its body, the status before the body, the body capped, and an error body read
+  // small and briefly so the provider's reason survives without a stalled body holding the search.
+  let bytes: Uint8Array;
   try {
-    res = await fetchWithoutRedirects(fetcher, req.url, { ...req.init, signal: withDeadline(timeoutMs, signal) });
+    const res = await fetchChecked(req.url, {
+      timeoutMs,
+      maxBytes: SEARCH_LIMITS.maxBytes,
+      errorBodyBytes: ERROR_BODY_BYTES,
+      errorBodyTimeoutMs: ERROR_BODY_MS,
+      label: id,
+      init: { ...req.init, ...(signal ? { signal } : {}) },
+      fetch: (input, init) => fetchWithoutRedirects(fetcher, input, init),
+    });
+    bytes = res.bytes;
   } catch (err) {
-    if (signal?.aborted) throw err;
-    const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
-    throw new Attempt("search_provider_failed", timedOut ? `${id} did not answer within ${timeoutMs} ms` : `${id} could not be reached`);
+    if (!(err instanceof FetchError)) throw err;
+    if (err.kind === "aborted") throw err.cause ?? err;
+    if (err.kind === "status") throw statusAttempt(err.status!, err.body ?? "", id, query, secrets);
+    if (err.kind === "too_large") {
+      throw new Attempt("search_provider_failed", `${id} answered with something other than JSON (or more than ${SEARCH_LIMITS.maxBytes} bytes)`);
+    }
+    throw new Attempt("search_provider_failed", err.kind === "timeout" ? `${id} did not answer within ${timeoutMs} ms` : `${id} could not be reached`);
   }
-  if (!res.ok) throw await failedStatus(res, id, query, secrets);
-  return { hits: parseResults(id, await readJson(res, id, signal)), billing: cred.source };
+  let body: unknown;
+  try {
+    body = JSON.parse(new TextDecoder().decode(bytes));
+  } catch {
+    throw new Attempt("search_provider_failed", `${id} answered with something other than JSON (or more than ${SEARCH_LIMITS.maxBytes} bytes)`);
+  }
+  return { hits: parseResults(id, body), billing: cred.source };
 }
 
 /**
@@ -569,7 +604,8 @@ export async function webSearch(
   if (!query) throw new WebSearchError("invalid_request", "web_search needs a non-empty query");
   const n = Math.trunc(Number(args.limit ?? SEARCH_LIMITS.defaultCount));
   const count = Math.min(SEARCH_LIMITS.maxCount, Math.max(1, Number.isFinite(n) && n > 0 ? n : SEARCH_LIMITS.defaultCount));
-  const fetcher: Fetcher = opts.fetcher ?? ((input, init) => fetch(input, init));
+  // Every direct call goes through fetchChecked (attemptDirect); this is only its transport.
+  const fetcher: Fetcher = opts.fetcher ?? globalThis.fetch.bind(globalThis);
   const resolveCredential = opts.credentials ?? platformSearchCredentials(env);
   const credentials: SearchCredentialResolver = async id => {
     const credential = await resolveCredential(id);
