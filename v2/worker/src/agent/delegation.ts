@@ -1,0 +1,155 @@
+// AgentDO child runs and parent notifications.
+// Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
+import type { Agent } from "./context.ts";
+import { ChildRunSettled } from "../pi/park-signals.ts";
+import { deliverDueParentNotifications, enqueueParentNotification, hasParentNotifications, type ParentDeliveryOutcome, type ParentNotification } from "../pi/parent-notify-outbox.ts";
+import { ApiError, type RunRecord } from "../types.ts";
+import { cmaSessionIdOfKey, cmaThreadIdOfHandle, emitCmaWebhooks } from "../compat/anthropic/webhook-events.ts";
+import { getAgentStub, isParentWaitSettled } from "./shared.ts";
+
+/** Register `parent` for a run this agent already has (`wait_agent`): returns the run's current record. */
+export async function watchChildRun(t: Agent, runId: string, parent: { agentId: string; taskId: number; tenantId: string }): Promise<RunRecord> {
+  t.ensureSql();
+  const cfg = t.requireConfig();
+  if (parent.tenantId !== cfg.tenantId) {
+    throw new ApiError(403, "cross_tenant_delegation", "A parent agent may only watch runs within its own tenant");
+  }
+  const rec = t.materializeRunRecord(runId);
+  // A run that already settled is answered by this return value; nothing will signal the parent.
+  if (!isParentWaitSettled(rec.status)) t.watchRunForParent(rec.id, parent, cfg.tenantId);
+  return rec;
+}
+
+export function watchRunForParent(t: Agent, runId: string, parent: { agentId: string; taskId: number }, tenantId: string): void {
+  t.mayHaveParentNotifications = true;
+  enqueueParentNotification(t.ctx.storage.sql, {
+    runId,
+    parentTaskId: parent.taskId,
+    parentAgentId: parent.agentId,
+    tenantId,
+  });
+  // The run may already be settled: deliver now, and keep an alarm for the retry.
+  t.ctx.waitUntil(t.drainParentNotifications());
+  t.ctx.waitUntil(t.scheduleNextAlarm());
+}
+
+export function parkedWaitsExist(t: Agent): boolean {
+  if (!t.mayHaveParkedWaits) return false;
+  const found = t.ctx.storage.sql.exec(`SELECT 1 FROM parked_waits LIMIT 1`).toArray().length > 0;
+  t.mayHaveParkedWaits = found;
+  return found;
+}
+
+export function parentNotificationsExist(t: Agent): boolean {
+  if (!t.mayHaveParentNotifications) return false;
+  const found = hasParentNotifications(t.ctx.storage.sql);
+  t.mayHaveParentNotifications = found;
+  return found;
+}
+
+export function drainParentNotifications(t: Agent, now = Date.now()): Promise<void> {
+  if (t.destroying || !t.sqlReady) return Promise.resolve();
+  if (t.parentNotifyDrain) return t.parentNotifyDrain;
+  if (!t.parentNotificationsExist()) return Promise.resolve();
+  const generation = t.storageGeneration;
+  const stopping = () => t.destroying || t.storageGeneration !== generation;
+  const work = deliverDueParentNotifications(
+    t.ctx.storage.sql,
+    now,
+    (row) => t.deliverParentNotification(row),
+    stopping,
+  )
+    .catch((error) => {
+      console.warn("Parent notification drain failed", error instanceof Error ? error.message : String(error));
+    })
+    .finally(() => {
+      t.parentNotifyDrain = null;
+      if (!stopping()) void t.scheduleNextAlarm();
+    });
+  t.parentNotifyDrain = work;
+  return work;
+}
+
+export async function deliverParentNotification(t: Agent, row: ParentNotification): Promise<ParentDeliveryOutcome> {
+  const cfg = t.requireConfig();
+  return getAgentStub(t.env, row.parentAgentId).deliverChildRunSettled({
+    tenantId: row.tenantId,
+    parentTaskId: row.parentTaskId,
+    runId: row.runId,
+    childAgentId: cfg.id,
+    status: row.status,
+  });
+}
+
+/**
+ * The child agents this agent delegated to (its `children` table), oldest first: what the OpenAI facade shows as a
+ * session's subagents. `result` is the last run record (or handle) the delegate tools recorded for the child.
+ */
+export async function listChildAgents(t: Agent, limit = 1000): Promise<Array<{
+    id: string;
+    childAgentId: string;
+    childAgentKey: string;
+    parentRunId: string | null;
+    status: string;
+    result: unknown;
+  }>> {
+  t.ensureSql();
+  return t.ctx.storage.sql
+    .exec<{ id: string; child_agent_id: string; child_agent_key: string; parent_run_id: string | null; status: string; result_json: string | null }>(
+      "SELECT id, child_agent_id, child_agent_key, parent_run_id, status, result_json FROM children ORDER BY rowid LIMIT ?1",
+      Math.max(1, Math.min(1000, Math.floor(limit))),
+    )
+    .toArray()
+    .map((r) => ({
+      id: r.id,
+      childAgentId: r.child_agent_id,
+      childAgentKey: r.child_agent_key,
+      parentRunId: r.parent_run_id,
+      status: r.status,
+      result: r.result_json ? (JSON.parse(r.result_json) as unknown) : null,
+    }));
+}
+
+/**
+ * Parent side of the outbox: a child run settled, so signal the parked tool call that waits for it.
+ *
+ * Nothing in pi authenticates a signal, so this does: the message must name this agent's own tenant and a child this
+ * agent created (its `children` table, written before the child run starts). A child of another tenant, or an
+ * agent that was never delegated to, is `rejected`. Idempotent: pi answers `duplicate` to a second delivery.
+ */
+export async function deliverChildRunSettled(t: Agent, msg: {
+    tenantId: string;
+    parentTaskId: number;
+    runId: string;
+    childAgentId: string;
+    status: string;
+  }): Promise<ParentDeliveryOutcome> {
+  t.ensureSql();
+  const cfg = t.readConfigOrNull();
+  if (!cfg || t.destroying) return "not_found";
+  if (msg.tenantId !== cfg.tenantId) return "rejected";
+  const owned = t.ctx.storage.sql
+    .exec(`SELECT 1 FROM children WHERE child_agent_id = ?1 LIMIT 1`, msg.childAgentId)
+    .toArray();
+  if (owned.length === 0) return "rejected";
+  if (!Number.isInteger(msg.parentTaskId) || msg.parentTaskId < 0) return "rejected";
+  const result = await t.ensurePiEngine().deliverSignal(msg.parentTaskId, ChildRunSettled, msg.runId, {
+    runId: msg.runId,
+    childAgentId: msg.childAgentId,
+    status: msg.status,
+    at: Date.now(),
+  });
+  const sessionId = cmaSessionIdOfKey(cfg.key);
+  if (sessionId && result === "delivered" && isParentWaitSettled(msg.status)) {
+    // A coordinator told its child's run settled: the child thread is idle (Managed Agents `session.thread_idled`).
+    const handle = t.ctx.storage.sql
+      .exec<{ id: string }>(`SELECT id FROM children WHERE child_agent_id = ?1 ORDER BY rowid DESC LIMIT 1`, msg.childAgentId)
+      .toArray()[0]?.id;
+    if (handle) {
+      t.ctx.waitUntil(emitCmaWebhooks(t.env, cfg.tenantId, [
+        { type: "session.thread_idled", id: sessionId, extra: { session_thread_id: cmaThreadIdOfHandle(handle) } },
+      ]));
+    }
+  }
+  return result === "invalid" ? "rejected" : result;
+}

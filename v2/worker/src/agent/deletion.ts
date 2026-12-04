@@ -1,0 +1,249 @@
+// AgentDO deletion.
+// Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
+import type { Agent } from "./context.ts";
+import { CamelFsClient } from "../camelfs.ts";
+import { flushAllSettlements, hasUnreconciledRuns, reconcileUnsettledRuns } from "../pi/settlement-outbox.ts";
+import { ApiError, extractApiError } from "../types.ts";
+import { AGENT_DELETION_VERSION, type AgentDeletionRecord } from "../agent-deletion-record.ts";
+
+/**
+ * The agent-deletion steps this code runs (`agent-deletion.ts`). The Worker and the deletion Workflow ask first: an
+ * object still on code from before them (deferred updates, up to a day) has no such method and is refused, retryably.
+ */
+export function assertNotDeleting(t: Agent): void {
+  if (t.destroying) throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
+}
+
+export async function agentDeletionSupport(t: Agent): Promise<{ version: number }> {
+  return { version: AGENT_DELETION_VERSION };
+}
+
+/** The persisted deletion marker (null when the agent is not being deleted). Reads nothing else, creates nothing. */
+export function readDeletion(t: Agent): AgentDeletionRecord | null {
+  const sql = t.ctx.storage.sql;
+  if (sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_deletion'").toArray().length === 0) return null;
+  // keep_repo came later: a marker written by older code has no such column (its keepRepo is unknown).
+  const hasKeepRepo = sql.exec<{ name: string }>("PRAGMA table_info(agent_deletion)").toArray().some((c) => c.name === "keep_repo");
+  const row = sql.exec<{
+    tenant_id: string; agent_id: string; agent_key: string | null; instance_id: string; state: string;
+    requested_at: number; wiped_at: number | null; completed_at: number | null; keep_repo?: number | null;
+  }>(`SELECT tenant_id, agent_id, agent_key, instance_id, state, requested_at, wiped_at, completed_at${hasKeepRepo ? ", keep_repo" : ""}
+        FROM agent_deletion WHERE id = 1`).toArray()[0];
+  if (!row) return null;
+  return {
+    v: 1,
+    tenantId: row.tenant_id,
+    agentId: row.agent_id,
+    agentKey: row.agent_key,
+    instanceId: row.instance_id,
+    state: row.state === "deleted" ? "deleted" : row.state === "wiped" ? "wiped" : "deleting",
+    requestedAt: row.requested_at,
+    wipedAt: row.wiped_at,
+    completedAt: row.completed_at,
+    ...(row.keep_repo !== undefined && row.keep_repo !== null ? { keepRepo: row.keep_repo === 1 } : {}),
+  };
+}
+
+export function writeDeletion(t: Agent, record: AgentDeletionRecord): void {
+  t.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS agent_deletion (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      tenant_id TEXT NOT NULL,
+      agent_id TEXT NOT NULL,
+      agent_key TEXT,
+      instance_id TEXT NOT NULL,
+      state TEXT NOT NULL,
+      requested_at INTEGER NOT NULL,
+      wiped_at INTEGER,
+      completed_at INTEGER,
+      keep_repo INTEGER
+    )`);
+  const columns = t.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(agent_deletion)").toArray();
+  if (!columns.some((c) => c.name === "keep_repo")) t.ctx.storage.sql.exec("ALTER TABLE agent_deletion ADD COLUMN keep_repo INTEGER");
+  t.ctx.storage.sql.exec(
+    `INSERT OR REPLACE INTO agent_deletion (id, tenant_id, agent_id, agent_key, instance_id, state, requested_at, wiped_at, completed_at, keep_repo)
+       VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
+    record.tenantId, record.agentId, record.agentKey, record.instanceId, record.state, record.requestedAt,
+    record.wipedAt, record.completedAt, record.keepRepo === undefined ? null : record.keepRepo ? 1 : 0,
+  );
+}
+
+export function requireDeletion(t: Agent): AgentDeletionRecord {
+  const record = t.readDeletion();
+  if (!record) throw new ApiError(409, "agent_not_deleting", "This agent has no deletion in progress");
+  return record;
+}
+
+/**
+ * Marks the agent deleting (persisted, so it survives eviction): from here every new run, input, upsert, fork and
+ * schedule is refused with `409 agent_deleting`, and active runs are cancelled. Idempotent: a second call returns
+ * the first marker. The deletion Workflow does the rest.
+ */
+export async function beginDeletion(t: Agent, input: { v: 1; tenantId: string; agentId: string; instanceId: string; requestedAt: number; keepRepo?: boolean }): Promise<AgentDeletionRecord> {
+  const existing = t.readDeletion();
+  if (existing) {
+    if (existing.tenantId !== input.tenantId) throw new ApiError(404, "not_found", "Agent not found");
+    return existing;
+  }
+  t.ensureSql();
+  const cfg = t.readConfigOrNull();
+  if (!cfg || cfg.id !== input.agentId) throw new ApiError(404, "not_found", "Agent not found");
+  if (cfg.tenantId !== input.tenantId) throw new ApiError(404, "not_found", "Agent not found");
+  const record: AgentDeletionRecord = {
+    v: 1, tenantId: cfg.tenantId, agentId: cfg.id, agentKey: cfg.key ?? null, instanceId: input.instanceId,
+    state: "deleting", requestedAt: input.requestedAt, wipedAt: null, completedAt: null,
+    keepRepo: input.keepRepo === true,
+  };
+  t.writeDeletion(record);
+  t.destroying = true;
+  // Active runs stop now; the first step cancels again and waits for them.
+  t.ctx.waitUntil(t.abortRuns().catch((error) => {
+    console.error({ message: "cancelling runs at deletion start failed", agentId: cfg.id, error: error instanceof Error ? error.message : String(error) });
+  }));
+  return record;
+}
+
+/** What a status read needs: the marker, without creating any table on an object that never existed. */
+export async function getDeletion(t: Agent): Promise<AgentDeletionRecord | null> {
+  return t.readDeletion();
+}
+
+/** Step 1: runs cancelled, browser sessions closed (their browser time is owed before the flush). Errors propagate. */
+export async function deletionCloseSessions(t: Agent): Promise<{ v: 1; cancelledRunIds: string[] }> {
+  const record = t.requireDeletion();
+  if (record.state !== "deleting") return { v: 1, cancelledRunIds: [] };
+  t.destroying = true;
+  t.ensureSql();
+  const { cancelledRunIds } = await t.abortRuns();
+  await t.ensurePiEngine().browserSessions().closeAll("agent_deleted");
+  return { v: 1, cancelledRunIds };
+}
+
+/**
+ * MONEY: reconciles every terminal run and delivers every owed settlement to TenantDO. Throws
+ * `503 settlement_pending` while any cannot be delivered; the Workflow retries it until it can. Nothing is dropped.
+ */
+export async function flushOwedSettlements(t: Agent): Promise<void> {
+  await t.waitForAllBillableWork();
+  const cfg = t.readConfigOrNull();
+  if (cfg) {
+    for (const hint of t.preRunHints.values()) t.releaseUnusedPreacquiredHint(cfg.tenantId, hint);
+    const billing = {
+      tenantId: cfg.tenantId,
+      agentId: cfg.id,
+      agentKey: cfg.key,
+      fallbackModel: async () => (await t.ensurePiEngine().resolveDefaultConfig(cfg)).model,
+    };
+    while (hasUnreconciledRuns(t.ctx.storage.sql)) {
+      await reconcileUnsettledRuns(t.ctx.storage.sql, billing, Date.now());
+    }
+  }
+  const { remaining } = await flushAllSettlements(t.env, t.ctx.storage.sql, Date.now());
+  if (remaining > 0) {
+    throw new ApiError(
+      503,
+      "settlement_pending",
+      `${remaining} usage charge(s) of this agent could not be delivered yet; the deletion retries until they are`,
+    );
+  }
+}
+
+/** Step 2. */
+export async function deletionFlushSettlements(t: Agent): Promise<{ v: 1; flushed: true }> {
+  const record = t.requireDeletion();
+  if (record.state === "deleting") {
+    t.destroying = true;
+    t.ensureSql();
+    await t.flushOwedSettlements();
+  }
+  return { v: 1, flushed: true };
+}
+
+/** Step 3a: the VMs to stop, as concrete ids. */
+export async function deletionListVms(t: Agent): Promise<{ v: 1; vmIds: string[] }> {
+  const record = t.requireDeletion();
+  if (record.state !== "deleting") return { v: 1, vmIds: [] };
+  t.ensureSql();
+  const vmIds = t.ctx.storage.sql.exec<{ vm_id: string }>("SELECT DISTINCT vm_id FROM vm_session ORDER BY vm_id").toArray().map((r) => r.vm_id);
+  return { v: 1, vmIds };
+}
+
+/**
+ * Step 3b, one per VM: stopped with its final checkpoint. A VM the lineage no longer has is already gone; any other
+ * failure, or a VM still running a command, throws so the Workflow retries it and reports the error.
+ */
+export async function deletionStopVm(t: Agent, vmId: string): Promise<{ v: 1; vmId: string; state: string }> {
+  const record = t.requireDeletion();
+  if (record.state !== "deleting") return { v: 1, vmId, state: "gone" };
+  t.ensureSql();
+  const cfg = t.readConfigOrNull();
+  let state = "gone";
+  if (cfg?.lineage) {
+    try {
+      state = (await new CamelFsClient(t.env, cfg.tenantId).stopVm(vmId, cfg.lineage)).state;
+    } catch (error) {
+      const api = extractApiError(error);
+      if (!(api?.status === 404 || api?.code === "not_found")) throw error;
+    }
+    if (state === "running") {
+      throw new ApiError(409, "vm_busy", `VM ${vmId} is still running a command; its stop is retried`);
+    }
+  }
+  t.ctx.storage.sql.exec("DELETE FROM vm_session WHERE vm_id = ?1", vmId);
+  return { v: 1, vmId, state };
+}
+
+/**
+ * Step 4: a last flush (anything settled during teardown), then storage is wiped. Only the deletion marker is kept,
+ * as a tombstone: it answers status reads and keeps this id refused forever. Idempotent.
+ */
+export async function deletionWipe(t: Agent): Promise<{ v: 1; wipedAt: number }> {
+  const record = t.requireDeletion();
+  if (record.wipedAt !== null) return { v: 1, wipedAt: record.wipedAt };
+  t.destroying = true;
+  t.ensureSql();
+  if (t.piEngine) {
+    await t.piEngine.dispose().catch((error) => {
+      console.error({ message: "disposing the pi engine on delete failed", agentId: record.agentId, error: error instanceof Error ? error.message : String(error) });
+    });
+    t.piEngine = null;
+  }
+  await t.flushOwedSettlements();
+  await t.alarmJobs.clearAlarm();
+  await t.ctx.storage.deleteAll();
+  t.alarmJobs.forget();
+  t.resetAfterWipe();
+  const wipedAt = Date.now();
+  t.writeDeletion({ ...record, state: "wiped", wipedAt });
+  return { v: 1, wipedAt };
+}
+
+/** Step 6 (after the tenant index entry is gone): the tombstone says the deletion finished. */
+export async function deletionFinish(t: Agent): Promise<{ v: 1; completedAt: number }> {
+  const record = t.requireDeletion();
+  if (record.completedAt !== null) return { v: 1, completedAt: record.completedAt };
+  if (record.wipedAt === null) throw new ApiError(409, "agent_not_wiped", "The agent's storage has not been wiped yet");
+  const completedAt = Date.now();
+  t.writeDeletion({ ...record, state: "deleted", completedAt });
+  return { v: 1, completedAt };
+}
+
+export function resetAfterWipe(t: Agent): void {
+  t.storageGeneration++;
+  t.firstRunReportSeq = null;
+  t.cachedConfig = null;
+  t.preRunHints.clear();
+  t.lastDreamedSeq = 0;
+  t.lastIdleCompactedSeq = 0;
+  t.dreamFailures = 0;
+  t.dreamFailedSeq = 0;
+  t.dreamRetryAfter = 0;
+  t.idleCompactionFailures = 0;
+  t.idleCompactionFailedSeq = 0;
+  t.idleCompactionRetryAfter = 0;
+  t.lastEventSeq = 0;
+  t.eventSeqReservedUntil = 0;
+  t.eventSeqLoaded = false;
+  t.ephemeralEvents = [];
+  t.lastRunActivityAt.clear();
+  t.sqlReady = false;
+}

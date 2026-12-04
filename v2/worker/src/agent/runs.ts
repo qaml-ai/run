@@ -1,0 +1,1086 @@
+// AgentDO runs: rows and records, the run queue and execution, run starts, pending inputs and aborts.
+// Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
+import type { Agent } from "./context.ts";
+import { recordCamelRunAnalytics } from "../analytics.ts";
+import { parseRunBrowserCredentials } from "../browser-session/origin-credentials.ts";
+import { browserLoopbackAllowed } from "../browser-session/engine.ts";
+import { randomId } from "../crypto.ts";
+import { MAX_OUTPUT_SCHEMA_RETRIES, type OutputGrade } from "../pi/output-grader.ts";
+import { normalizeRunOutcome, runOutcomeView } from "../pi/run-outcome.ts";
+import { requestsDefaultModel } from "../starter-credit.ts";
+import { concreteModelId } from "../pi/models.ts";
+import { closeRunAgentSegmentSql } from "../pi/settlement-outbox.ts";
+import { deliverRunReports, enqueueRunReport } from "../pi/run-report-outbox.ts";
+import { parseRunFiles } from "../run-files.ts";
+import { getTenantStub } from "../tenant-do.ts";
+import { ApiError, emptyUsage, extractApiError, type AgentConfig, type Env, type PendingInputView, type RunFile, type RunRecord, type RunStatus, type RunUsage, type StartRunHints, type StartRunInput, type ToolCallSummary } from "../types.ts";
+import { needsHeaderSealing } from "../lib/tool-header-seal.ts";
+import { PARK_WATCH_GRACE_MS, RUN_STALL_AFTER_MS, isParentWaitSettled } from "./shared.ts";
+
+export const EXPECTED_RUN_FAILURES = new Set([
+  "insufficient_credits", "monthly_cap_exceeded", "run_spend_limit_exceeded", "spend_limit_exceeded", "input_expired",
+  "attachment_invalid", "attachment_size", "model_price_unknown", "recovery_crash_loop", "model_retired",
+]);
+
+export function readRunRowOrNull(t: Agent, runId: string) {
+  const rows = t.ctx.storage.sql
+    .exec<{
+      id: string;
+      actor: string | null;
+      idempotency_key: string | null;
+      status: string;
+      while_running: string;
+      prompt: string;
+      output_schema_json: string | null;
+      batched_into: string | null;
+      text: string;
+      output_json: string | null;
+      output_grade_json: string | null;
+      outcome_json: string | null;
+      tool_calls_json: string;
+      files_changed_json: string;
+      usage_json: string;
+      error_json: string | null;
+      max_steps: number;
+      started_at: number;
+      ended_at: number | null;
+    }>(`SELECT * FROM runs WHERE id = ?1 LIMIT 1`, runId)
+    .toArray();
+  return rows[0] ?? null;
+}
+
+export function readRunRowOrThrow(t: Agent, runId: string) {
+  const row = t.readRunRowOrNull(runId);
+  if (!row) {
+    throw new ApiError(404, "run_not_found", `Run '${runId}' not found`);
+  }
+  return row;
+}
+
+export function materializeRunRecordOrNull(t: Agent, runId: string): RunRecord | null {
+  const row = t.readRunRowOrNull(runId);
+  if (!row) return null;
+  const cfg = t.readConfigOrNull();
+  if (!cfg) return null;
+  return t.materializeRunRecordFromRow(row, cfg);
+}
+
+export function materializeRunRecord(t: Agent, runId: string): RunRecord {
+  const row = t.readRunRowOrThrow(runId);
+  const cfg = t.requireConfig();
+  return t.materializeRunRecordFromRow(row, cfg);
+}
+
+/** Admission failures and explicit cancellations can finish without a live Pi tracker. */
+export function recordTerminalRunAnalytics(t: Agent, runId: string, defaultModel?: string): void {
+  if (!t.env.ANALYTICS) return;
+  const pending = t.emitTerminalRunAnalytics(runId, defaultModel);
+  if (pending) t.ctx.waitUntil(pending);
+}
+
+/** Records at once when the run's concrete model is known; returns a promise only when it must be resolved. */
+export function emitTerminalRunAnalytics(t: Agent, runId: string, defaultModel?: string): Promise<void> | void {
+  try {
+    const cfg = t.readConfigOrNull();
+    if (!cfg) return;
+    // Followers mirror another run's usage. Count only the run that executed it.
+    const row = t.ctx.storage.sql.exec<{
+      status: string;
+      started_at: number;
+      ended_at: number | null;
+      usage_json: string;
+      error_json: string | null;
+      tool_call_count: number;
+      files_changed_count: number;
+      billing_model: string | null;
+    }>(
+      `SELECT status, billing_model, started_at, ended_at, usage_json, error_json,
+                json_array_length(tool_calls_json) AS tool_call_count,
+                json_array_length(files_changed_json) AS files_changed_count
+         FROM runs WHERE id = ?1 AND batched_into IS NULL LIMIT 1`,
+      runId,
+    ).toArray()[0];
+    if (!row || (row.status !== "completed" && row.status !== "failed" && row.status !== "cancelled")) return;
+    const usage = JSON.parse(row.usage_json) as RunUsage;
+    const error = row.error_json ? JSON.parse(row.error_json) as { code?: string; message?: string } : null;
+    const status = row.status;
+    const record = (model: string) => recordCamelRunAnalytics(t.env, {
+      event: status === "completed" ? "run_completed" : status === "failed" ? "run_failed" : "run_cancelled",
+      tenantId: cfg.tenantId,
+      agentId: cfg.id,
+      runId,
+      status,
+      model,
+      definitionSlug: cfg.definition ?? "",
+      billingMode: usage.byok ? "byok" : "platform",
+      errorCode: error?.code,
+      errorSummary: error?.message,
+      durationMs: Math.max(0, (row.ended_at ?? row.started_at) - row.started_at),
+      ...usage,
+      toolCallCount: row.tool_call_count,
+      filesChangedCount: row.files_changed_count,
+    });
+    const known = !requestsDefaultModel(row.billing_model) ? row.billing_model!
+      : !requestsDefaultModel(cfg.model) ? cfg.model
+        : defaultModel?.trim() || null;
+    if (known) return void record(concreteModelId(known, t.env));
+    return t.ensurePiEngine().resolveDefaultConfig(cfg).then(({ model }) => record(model)).catch(() => {});
+  } catch {
+    // Optional analytics must never affect run state or delivery.
+  }
+}
+
+export function materializeRunRecordFromRow(t: Agent, row: NonNullable<ReturnType<Agent["readRunRowOrNull"]>>, cfg: AgentConfig): RunRecord {
+  const runId = row.id;
+
+  const inputRows = t.ctx.storage.sql
+    .exec<{
+      id: string;
+      run_id: string;
+      tool_call_id: string;
+      kind: "approval" | "question";
+      prompt_json: string;
+      status: PendingInputView["status"];
+      expires_at: number;
+    }>(`SELECT id, run_id, tool_call_id, kind, prompt_json, status, expires_at FROM inputs WHERE run_id = ?1 ORDER BY rowid ASC`, runId)
+    .toArray();
+
+  const inputs: PendingInputView[] = inputRows.map((ir) => ({
+    id: ir.id,
+    runId: ir.run_id,
+    toolCallId: ir.tool_call_id,
+    kind: ir.kind,
+    prompt: JSON.parse(ir.prompt_json) as Record<string, unknown>,
+    status: ir.status,
+    expiresAt: ir.expires_at,
+  }));
+
+  const liveOverlay =
+    row.status === "running" || row.status === "input_required"
+      ? t.piEngine?.getActiveRunOverlay(runId) ?? null
+      : null;
+
+  return {
+    id: row.id,
+    agentId: cfg.id,
+    ...(row.actor ? { actor: row.actor } : {}),
+    idempotencyKey: row.idempotency_key,
+    startedAt: row.started_at,
+    ...(row.ended_at === null ? {} : { endedAt: row.ended_at }),
+    status: row.status as RunStatus,
+    text: liveOverlay ? liveOverlay.text : row.text,
+    output: row.output_json ? JSON.parse(row.output_json) : null,
+    ...(row.output_grade_json ? { outputGrade: JSON.parse(row.output_grade_json) as OutputGrade } : {}),
+    ...(row.outcome_json ? { outcome: runOutcomeView(row.outcome_json) } : {}),
+    batchedInto: row.batched_into,
+    inputs,
+    toolCalls: liveOverlay ? liveOverlay.toolCalls : (JSON.parse(row.tool_calls_json) as ToolCallSummary[]),
+    filesChanged: liveOverlay ? liveOverlay.filesChanged : (JSON.parse(row.files_changed_json) as string[]),
+    usage: liveOverlay ? liveOverlay.usage : (JSON.parse(row.usage_json) as RunUsage),
+    error: row.error_json ? JSON.parse(row.error_json) : null,
+  };
+}
+
+export function waitForRunSettlement(t: Agent, runId: string): Promise<RunRecord> {
+  const current = t.materializeRunRecord(runId);
+  if (
+    current.status === "completed" ||
+    current.status === "failed" ||
+    current.status === "cancelled" ||
+    current.status === "input_required"
+  ) {
+    return Promise.resolve(current);
+  }
+  return new Promise<RunRecord>((resolve) => {
+    const list = t.runWaiters.get(runId) ?? [];
+    list.push(resolve);
+    t.runWaiters.set(runId, list);
+  });
+}
+
+export function notifyRunWaiters(t: Agent, runId: string): void {
+  const waiters = t.runWaiters.get(runId);
+  if (!waiters || waiters.length === 0) return;
+  t.runWaiters.delete(runId);
+  const rec = t.materializeRunRecord(runId);
+  for (const w of waiters) {
+    w(rec);
+  }
+}
+
+export function releaseUnusedPreacquiredHint(t: Agent, tenantId: string, hints?: StartRunHints): void {
+  if (hints?.preacquiredSlot && hints.runId) {
+    t.ctx.waitUntil(
+      getTenantStub(t.env, tenantId)
+        .releaseSlot(hints.runId)
+        .catch((err: unknown) => {
+          console.warn("concurrency slot release failed", hints.runId, err instanceof Error ? err.message : String(err));
+        }),
+    );
+  }
+}
+
+/**
+ * The spend limit a run starts with. A run of a session with a cumulative budget (`session_budget_usd`) gets what the
+ * budget leaves after every earlier run of this agent, read when the run starts rather than when it was queued, and
+ * never more than it was queued with. The limit is written back so a run recovered after a restart keeps it.
+ */
+export function runSpendLimit(t: Agent, runId: string): number | null {
+  const sql = t.ctx.storage.sql;
+  const row = sql
+    .exec<{ spend_limit_usd: number | null; session_budget_usd: number | null }>(
+      "SELECT spend_limit_usd, session_budget_usd FROM runs WHERE id = ?1",
+      runId,
+    )
+    .one();
+  if (row.session_budget_usd === null) return row.spend_limit_usd;
+  const left = Math.max(0, row.session_budget_usd - t.lifetimeRunSpendUsd(runId));
+  const limit = row.spend_limit_usd === null ? left : Math.min(row.spend_limit_usd, left);
+  if (limit !== row.spend_limit_usd) sql.exec("UPDATE runs SET spend_limit_usd = ?1 WHERE id = ?2", limit, runId);
+  return limit;
+}
+
+/**
+ * What every run of this agent has cost so far (`usage_json.costUsd`), apart from `exceptRunId`. All runs, not the
+ * 64 `getRunState` lists; followers (`batched_into`) mirror their primary's usage and are not counted twice.
+ */
+export function lifetimeRunSpendUsd(t: Agent, exceptRunId?: string): number {
+  return Number(
+    t.ctx.storage.sql
+      .exec<{ cost: number | null }>(
+        `SELECT SUM(COALESCE(json_extract(usage_json, '$.costUsd'), 0)) AS cost FROM runs
+           WHERE batched_into IS NULL AND id IS NOT ?1`,
+        exceptRunId ?? null,
+      )
+      .one().cost ?? 0,
+  );
+}
+
+export function runOutputSchemaRetries(t: Agent, runId: string): number | null {
+  return t.ctx.storage.sql
+    .exec<{ output_schema_retries: number | null }>("SELECT output_schema_retries FROM runs WHERE id = ?1", runId)
+    .toArray()[0]?.output_schema_retries ?? null;
+}
+
+/** A channel turn's origin (who wrote, from which channel, verified or not), for the run's tool calls. */
+export function runOrigin(t: Agent, runId: string): Record<string, unknown> | undefined {
+  if (!runId) return undefined;
+  const raw = t.ctx.storage.sql
+    .exec<{ origin_json: string | null }>("SELECT origin_json FROM runs WHERE id = ?1", runId)
+    .toArray()[0]?.origin_json;
+  return raw ? (JSON.parse(raw) as Record<string, unknown>) : undefined;
+}
+
+export function runActor(t: Agent, runId: string): string | undefined {
+  return t.ctx.storage.sql
+    .exec<{ actor: string | null }>("SELECT actor FROM runs WHERE id = ?1", runId)
+    .toArray()[0]?.actor ?? undefined;
+}
+
+export function followerIdsFor(t: Agent, runId: string): string[] {
+  return t.ctx.storage.sql
+    .exec<{ id: string }>(
+      "SELECT id FROM runs WHERE batched_into = ?1 AND status IN ('running', 'input_required')",
+      runId,
+    )
+    .toArray()
+    .map(({ id }) => id);
+}
+
+export function finalizeFollowers(t: Agent, primaryRecord: RunRecord, followerIds: string[]): void {
+  for (const fid of followerIds) {
+    t.ctx.storage.sql.exec(
+      `UPDATE runs
+         SET status = ?1, batched_into = ?2, text = ?3, output_json = ?4, error_json = ?5, ended_at = ?6
+         WHERE id = ?7`,
+      primaryRecord.status,
+      primaryRecord.id,
+      primaryRecord.text,
+      JSON.stringify(primaryRecord.output),
+      primaryRecord.error ? JSON.stringify(primaryRecord.error) : null,
+      primaryRecord.status === "input_required" ? null : Date.now(),
+      fid,
+    );
+    if (primaryRecord.status !== "input_required") {
+      t.logRunLifecycle(fid, `run_${primaryRecord.status}`, primaryRecord.error?.code);
+    }
+  }
+}
+
+/**
+ * Safety net for an input row that is past its deadline while pi has not woken its parked call yet (a late
+ * alarm, or an answer that arrived after the deadline). pi owns expiry: the call wakes at its `until`,
+ * returns the expired result and the run continues (see `PiAgentEngine.handleInputExpired`). This only
+ * marks the row expired and says so, once; it never fails or aborts the run.
+ */
+export function expirePendingInputRow(t: Agent, inp: { id: string; run_id: string }): boolean {
+  const updatedInput = t.ctx.storage.sql.exec(
+    `UPDATE inputs SET status = 'expired', pending_turn_json = NULL WHERE id = ?1 AND status = 'pending'`,
+    inp.id,
+  );
+  if (!updatedInput.rowsWritten) return false;
+  t.recordAndBroadcastEvent(inp.run_id, "input_resolved", {
+    id: inp.id,
+    status: "expired",
+  });
+  return true;
+}
+
+// ---- Serialized Queue, Batching & Steering over PiAgentEngine ----
+
+export async function enqueueOrRunPi(t: Agent, body: StartRunInput, hints?: StartRunHints, sessionBudgetUsd?: number): Promise<RunRecord> {
+  t.assertNotForkSeeding();
+  if (t.destroying) {
+    throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
+  }
+  // A run is the read that seals a config from before header sealing (awaited only when there is something to seal).
+  const unsealed = t.readConfigOrNull();
+  if (unsealed && needsHeaderSealing(t.env, unsealed)) await t.sealStoredHeaders();
+  const cfg = t.requireConfig();
+  const prompt = String(body.prompt ?? "");
+  const whileRunning = body.whileRunning === "steer" ? "steer" : "queue";
+  const wait = body.wait !== undefined ? Boolean(body.wait) : true;
+  // 0 = unlimited turns (stored in NOT NULL max_steps column for backwards-compatible DO SQLite schema);
+  // explicit positive maxSteps still enforces a per-run turn cap (any positive integer).
+  const parsedMaxSteps =
+    body.maxSteps !== undefined && body.maxSteps !== null ? Number(body.maxSteps) : Number.NaN;
+  const maxSteps = Number.isFinite(parsedMaxSteps)
+    ? Math.max(1, Math.trunc(parsedMaxSteps))
+    : 0;
+  const spendLimitUsd = body.spendLimitUsd;
+  if (spendLimitUsd !== undefined && (!Number.isFinite(spendLimitUsd) || spendLimitUsd < 0)) {
+    throw new ApiError(400, "invalid_spend_limit", "spendLimitUsd must be a finite non-negative number");
+  }
+  if (spendLimitUsd !== undefined && whileRunning === "steer") {
+    throw new ApiError(400, "invalid_spend_limit", "A run with a spend limit must use whileRunning: queue");
+  }
+  const actor = body.actor;
+  if (actor !== undefined && (typeof actor !== "string" || !actor.trim() || actor.length > 200)) {
+    throw new ApiError(400, "invalid_actor", "actor must be a non-empty string of at most 200 characters");
+  }
+  const rawRetries = body.outputSchemaRetries;
+  if (
+    rawRetries !== undefined &&
+    rawRetries !== null &&
+    (typeof rawRetries !== "number" || !Number.isInteger(rawRetries) || rawRetries < 0 || rawRetries > MAX_OUTPUT_SCHEMA_RETRIES)
+  ) {
+    throw new ApiError(
+      400,
+      "invalid_output_schema_retries",
+      `outputSchemaRetries must be an integer from 0 to ${MAX_OUTPUT_SCHEMA_RETRIES}`,
+    );
+  }
+  const outputSchemaRetries = rawRetries ?? null;
+  const outcome = normalizeRunOutcome(body.outcome);
+  if (outcome && whileRunning === "steer") {
+    throw new ApiError(400, "invalid_outcome", "A run with an outcome must use whileRunning: queue");
+  }
+  const idempotencyKey = body.idempotencyKey?.trim() || null;
+
+  if (idempotencyKey) {
+    const existing = t.ctx.storage.sql
+      .exec<{ id: string }>(
+        `SELECT id FROM runs WHERE idempotency_key = ?1 LIMIT 1`,
+        idempotencyKey,
+      )
+      .toArray();
+    if (existing[0]) {
+      t.releaseUnusedPreacquiredHint(cfg.tenantId, hints);
+      if (wait) {
+        return t.waitForRunSettlement(existing[0].id);
+      }
+      return t.materializeRunRecord(existing[0].id);
+    }
+  }
+
+  const files = parseRunFiles(body.files);
+  if (files.length > 0 && (whileRunning === "steer" || !cfg.lineage)) {
+    throw new ApiError(400, "invalid_attachments", "Attachments require a queued turn and a configured repository");
+  }
+
+  const engine = t.ensurePiEngine();
+  const keyScope = (body.keyScope !== undefined ? body.keyScope : cfg.keyScope)?.trim() || null;
+  try {
+    await engine.assertRunAdmission(cfg, keyScope, hints);
+  } catch (error) {
+    t.releaseUnusedPreacquiredHint(cfg.tenantId, hints);
+    throw error;
+  }
+
+  // A steer with `supersedeInputs: false` while the turn is parked on a pending input (a client tool call or an
+  // approval) joins that turn instead of superseding it: pi places it after the current tool round, so the model
+  // reads it after the tool result, in the same run.
+  const parked =
+    whileRunning === "steer" && body.supersedeInputs === false && !engine.hasActiveRunningTurn() ? engine.pausedInputRun() : null;
+  const steerTarget =
+    whileRunning === "steer" &&
+    t.activeRunId &&
+    engine.hasActiveRunningTurn() &&
+    keyScope === engine.getActiveKeyScope() &&
+    actor === engine.getActiveActor()
+      ? t.activeRunId
+      : parked && keyScope === parked.keyScope && actor === parked.actor
+        ? parked.runId
+        : null;
+  // Mid-turn steer into an active (or parked) Pi turn
+  if (steerTarget) {
+    t.releaseUnusedPreacquiredHint(cfg.tenantId, hints);
+    const targetRunId = steerTarget;
+    const steerRunId = randomId("run", 8);
+    await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(steerRunId);
+    const now = Date.now();
+
+    t.ctx.storage.sql.exec(
+      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, batched_into, text, usage_json, max_steps, started_at, ended_at, spend_limit_usd, actor)
+         VALUES (?1, ?2, ?3, 'steer', ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11)`,
+      steerRunId,
+      idempotencyKey,
+      wait ? "running" : "completed",
+      prompt,
+      targetRunId,
+      JSON.stringify(emptyUsage()),
+      maxSteps,
+      now,
+      wait ? null : now,
+      null,
+      actor ?? null,
+    );
+    t.logRunLifecycle(steerRunId, "run_queued");
+
+    await engine.steerActiveRun(prompt, steerRunId, actor);
+
+    if (!wait) {
+      t.logRunLifecycle(steerRunId, "run_completed");
+      return t.materializeRunRecord(steerRunId);
+    }
+
+    const settledTarget = await t.waitForRunSettlement(targetRunId);
+    t.ctx.storage.sql.exec(
+      `UPDATE runs SET status = ?1, text = ?2, output_json = ?3, ended_at = ?4 WHERE id = ?5`,
+      settledTarget.status,
+      settledTarget.text,
+      JSON.stringify(settledTarget.output),
+      Date.now(),
+      steerRunId,
+    );
+    t.logRunLifecycle(steerRunId, `run_${settledTarget.status}`, settledTarget.error?.code);
+    return t.materializeRunRecord(steerRunId);
+  }
+
+  const runId = hints?.runId ?? randomId("run", 8);
+  // The Worker's authorizeAndPrepareRun admits a run it prepared; anything else is admitted here.
+  if (!(hints?.runAdmitted && hints.runId === runId)) await getTenantStub(t.env, cfg.tenantId).admitAbuseRun(runId);
+
+  // Supersede parked input_required runs unless explicitly suppressed
+  if (body.supersedeInputs !== false) {
+    const closedIds = await engine.supersedePendingInputRuns(actor);
+    for (const closedId of closedIds) {
+      const followers = t.followerIdsFor(closedId);
+      if (followers.length > 0) {
+        t.finalizeFollowers(t.materializeRunRecord(closedId), followers);
+        for (const fid of followers) t.notifyRunWaiters(fid);
+      }
+    }
+  }
+
+  if (hints) {
+    // A turn waiting behind another one takes its default and credentials when it can actually start.
+    const batchWindow = cfg.queue.mode === "batch" && cfg.queue.windowMs > 0 && spendLimitUsd == null && actor == null && !outcome;
+    const waiting = requestsDefaultModel(cfg.model) && (batchWindow || t.ctx.storage.sql.exec(
+      "SELECT 1 FROM runs WHERE status IN ('queued', 'running', 'input_required') AND batched_into IS NULL LIMIT 1",
+    ).toArray().length > 0);
+    t.preRunHints.set(runId, waiting
+      ? { runId, preacquiredSlot: hints.preacquiredSlot, refreshSlot: true }
+      : hints);
+  }
+
+  const now = Date.now();
+  t.ctx.storage.transactionSync(() => {
+    t.ctx.storage.sql.exec(
+      `INSERT INTO runs (id, idempotency_key, status, while_running, prompt, output_schema_json, text, usage_json, max_steps, started_at, spend_limit_usd, actor, output_schema_retries, billing_key_scope, origin_json, outcome_json, session_budget_usd)
+         VALUES (?1, ?2, 'queued', ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)`,
+      runId,
+      idempotencyKey,
+      whileRunning,
+      prompt,
+      body.outputSchema ? JSON.stringify(body.outputSchema) : null,
+      JSON.stringify(emptyUsage()),
+      maxSteps,
+      now,
+      spendLimitUsd ?? null,
+      actor ?? null,
+      outputSchemaRetries,
+      keyScope,
+      body.origin ? JSON.stringify(body.origin) : null,
+      outcome ? JSON.stringify({ ...outcome, evaluations: [] }) : null,
+      sessionBudgetUsd ?? null,
+    );
+    if (body.channelWatch) {
+      if (body.channelWatch.tenantId !== cfg.tenantId) throw new ApiError(403, "forbidden", "A channel may only watch its own tenant's runs");
+      t.mayHaveChannelWatches = true;
+      t.ctx.storage.sql.exec(
+        `INSERT INTO channel_run_watches (run_id, channel_id, tenant_id, created_at, stream) VALUES (?1, ?2, ?3, ?4, ?5)
+           ON CONFLICT(run_id) DO NOTHING`,
+        runId, body.channelWatch.channelId, body.channelWatch.tenantId, now, body.channelWatch.stream ? 1 : 0,
+      );
+    }
+    if (files.length > 0) {
+      t.ctx.storage.sql.exec(
+        `INSERT INTO run_files (run_id, files_json) VALUES (?1, ?2)`,
+        runId,
+        JSON.stringify({ lineage: cfg.lineage, files }),
+      );
+    }
+  });
+
+  t.broadcastEphemeralEvent(runId, "run_queued", {
+    runId,
+    queueMode: cfg.queue.mode,
+  });
+
+  const generation = t.storageGeneration;
+  const settlement = wait ? t.waitForRunSettlement(runId) : undefined;
+  await t.scheduleNextAlarm();
+  if (t.storageGeneration !== generation) {
+    if (settlement) return settlement;
+    throw new ApiError(409, "agent_deleting", "The agent was deleted while queuing the run");
+  }
+  t.ctx.waitUntil(t.drainRunQueue());
+  return settlement ?? t.materializeRunRecord(runId);
+}
+
+export async function drainRunQueue(t: Agent): Promise<void> {
+  if (t.destroying || !t.sqlReady || t.queueDrain || t.activeRunId) return;
+  const drain = (async () => {
+    while (!t.destroying && t.sqlReady) {
+      const openRun = t.ctx.storage.sql
+        .exec<{ status: string }>(
+          `SELECT status FROM runs WHERE status IN ('running', 'input_required') AND batched_into IS NULL LIMIT 1`,
+        )
+        .toArray()[0];
+      if (openRun) {
+        if (openRun.status === "running") await t.ensurePiEngine().ensureStarted();
+        break;
+      }
+
+      const cfg = t.readConfigOrNull();
+      if (!cfg) break;
+
+      const readQueued = () =>
+        t.ctx.storage.sql
+          .exec<{
+            id: string;
+            prompt: string;
+            output_schema_json: string | null;
+            max_steps: number;
+            billing_key_scope: string | null;
+            spend_limit_usd: number | null;
+            actor: string | null;
+            has_outcome: number;
+          }>(
+            `SELECT id, prompt, output_schema_json, max_steps, spend_limit_usd, actor, billing_key_scope, outcome_json IS NOT NULL AS has_outcome FROM runs WHERE status = 'queued' ORDER BY started_at ASC`,
+          )
+          .toArray();
+      let queued = readQueued();
+      if (queued.length === 0) break;
+
+      const canBatch = (run: (typeof queued)[number]) =>
+        run.spend_limit_usd === null && run.actor === null && !run.has_outcome;
+      if (canBatch(queued[0]!) && cfg.queue.mode === "batch" && cfg.queue.windowMs > 0) {
+        await new Promise((r) => setTimeout(r, Math.min(cfg.queue.windowMs, 5_000)));
+        if (t.destroying || !t.sqlReady) break;
+        queued = readQueued();
+        if (queued.length === 0) break;
+      }
+
+      const primary = queued[0]!;
+      const firstIndividual = queued.findIndex((run) => !canBatch(run) || run.billing_key_scope !== primary.billing_key_scope);
+      const joining =
+        cfg.queue.mode === "batch" && firstIndividual !== 0
+          ? queued.slice(1, firstIndividual === -1 ? undefined : firstIndividual)
+          : [];
+
+      if (joining.length > 0) {
+        for (const f of joining) {
+          const followerHints = t.preRunHints.get(f.id);
+          if (followerHints) {
+            t.preRunHints.delete(f.id);
+            t.releaseUnusedPreacquiredHint(cfg.tenantId, followerHints);
+          }
+        }
+        t.ctx.storage.transactionSync(() => {
+          for (const f of joining) {
+            t.ctx.storage.sql.exec(
+              `UPDATE runs SET status = 'running', batched_into = ?1 WHERE id = ?2`,
+              primary.id,
+              f.id,
+            );
+          }
+        });
+      }
+      // The batch is what is stored, not what this isolate gathered (#1444): a leader still queued after a restart
+      // (one during its slot acquisition) keeps the followers assigned to it then, with their prompts and files.
+      const followers = t.ctx.storage.sql
+        .exec<{ id: string; prompt: string }>(
+          `SELECT id, prompt FROM runs WHERE batched_into = ?1 AND status = 'running' AND coalesce(while_running, '') <> 'steer' ORDER BY started_at ASC, rowid ASC`,
+          primary.id,
+        )
+        .toArray();
+
+      const combinedPrompt =
+        followers.length > 0
+          ? [primary.prompt, ...followers.map((f) => f.prompt)].join("\n\n")
+          : primary.prompt;
+
+      await t.executeSingleRunWithLease(
+        primary.id,
+        combinedPrompt,
+        primary.output_schema_json
+          ? (JSON.parse(primary.output_schema_json) as Record<string, unknown>)
+          : null,
+        primary.max_steps,
+        primary.billing_key_scope,
+        followers.map((f) => f.id),
+      );
+    }
+  })();
+  t.queueDrain = drain;
+  try {
+    await drain;
+  } finally {
+    t.queueDrain = null;
+    if (!t.destroying && t.sqlReady) {
+      await t.scheduleNextAlarm().catch(() => {});
+    }
+  }
+}
+
+export async function executeSingleRunWithLease(t: Agent, runId: string, prompt: string, outputSchema: Record<string, unknown> | null, maxSteps: number, keyScope: string | null, batchedFollowerIds: string[]): Promise<void> {
+  const cfg = t.requireConfig();
+  const tenantStub = getTenantStub(t.env, cfg.tenantId);
+
+  let slotAcquired = false;
+  t.activeRunId = runId;
+  let hints = t.preRunHints.get(runId);
+  t.preRunHints.delete(runId);
+
+  try {
+    slotAcquired = hints?.preacquiredSlot ?? false;
+    if (!slotAcquired || hints?.refreshSlot) {
+      try {
+        const slot = hints?.refreshSlot
+          ? await tenantStub.acquireSlot(runId, cfg.id, undefined, { keyScope })
+          : await tenantStub.acquireSlot(runId, cfg.id);
+        hints = {
+          ...hints,
+          defaultModel: slot.defaultModel,
+          prefetchedBalanceUsd: slot.balanceUsd,
+          prefetchedProvider: slot.prefetchedProvider ?? hints?.prefetchedProvider,
+        };
+        slotAcquired = true;
+      } catch (error) {
+        if (!slotAcquired || extractApiError(error)?.status !== 429) throw error;
+        // This turn was admitted before it queued. Its lease can expire while waiting.
+        hints = undefined;
+      }
+    }
+
+    const files: Array<{ lineage: string; file: RunFile }> = [];
+    for (const id of [runId, ...batchedFollowerIds]) {
+      const row = t.ctx.storage.sql
+        .exec<{ files_json: string }>(`SELECT files_json FROM run_files WHERE run_id = ?1`, id)
+        .toArray()[0];
+      if (!row) continue;
+      const queued = JSON.parse(row.files_json) as { lineage: string; files: RunFile[] };
+      for (const file of queued.files) files.push({ lineage: queued.lineage, file });
+    }
+
+    const handedOffSlot = slotAcquired;
+    slotAcquired = false; // Ownership transferred to PiAgentEngine.executeRun
+    const finalRecord = await t.ensurePiEngine().executeRun({
+      runId,
+      prompt,
+      actor: t.runActor(runId),
+      files,
+      outputSchema,
+      maxSteps: maxSteps > 0 ? maxSteps : undefined,
+      spendLimitUsd: t.runSpendLimit(runId),
+      outputSchemaRetries: t.runOutputSchemaRetries(runId),
+      keyScope,
+      hints,
+      slotAcquired: handedOffSlot,
+    });
+
+    t.finalizeFollowers(finalRecord, batchedFollowerIds);
+  } catch (err) {
+    if (slotAcquired) {
+      await tenantStub.releaseSlot(runId).catch((releaseErr: unknown) => {
+        console.warn("concurrency slot release failed", runId, releaseErr instanceof Error ? releaseErr.message : String(releaseErr));
+      });
+    }
+    const apiErr = extractApiError(err);
+    const code = apiErr ? apiErr.code : "run_failed";
+    const message = apiErr ? apiErr.message : err instanceof Error ? err.message : String(err);
+    let didFinish = false;
+    t.ctx.storage.transactionSync(() => {
+      closeRunAgentSegmentSql(t.ctx.storage.sql, runId);
+      const updated = t.ctx.storage.sql.exec(
+        `UPDATE runs SET status = 'failed', error_json = ?1, ended_at = ?2
+           WHERE id = ?3 AND status IN ('queued', 'running')`,
+        JSON.stringify({ code, message }),
+        Date.now(),
+        runId,
+      );
+      if (updated.rowsWritten > 0) {
+        didFinish = true;
+        t.recordAndBroadcastEvent(runId, "run_failed", { runId, error: { code, message } });
+      }
+    });
+    if (didFinish) t.recordTerminalRunAnalytics(runId, hints?.defaultModel);
+    const failedRecord = t.materializeRunRecord(runId);
+    t.finalizeFollowers(failedRecord, batchedFollowerIds);
+  } finally {
+    if (t.activeRunId === runId) {
+      t.activeRunId = null;
+    }
+    t.notifyRunWaiters(runId);
+    for (const fid of batchedFollowerIds) {
+      t.notifyRunWaiters(fid);
+    }
+  }
+}
+
+export function logRunLifecycle(t: Agent, runId: string, event: string, code?: string): void {
+  const fields = { event, runId, agentId: t.readConfigOrNull()?.id, code };
+  if (event === "run_failed" && !EXPECTED_RUN_FAILURES.has(code ?? "")) {
+    console.error({ message: "Agent turn failed", ...fields });
+  } else {
+    console.info({ message: "Agent turn lifecycle", ...fields });
+  }
+}
+
+export function watchableRuns(t: Agent): Array<{ id: string; status: string; started_at: number }> {
+  const sql = t.ctx.storage.sql;
+  const parkedUntil = Date.now() - PARK_WATCH_GRACE_MS;
+  const parked = t.parkedWaitsExist();
+  const oldest = (status: string) =>
+    parked
+      ? sql
+          .exec<{ id: string; status: string; started_at: number }>(
+            `SELECT id, status, started_at FROM runs
+               WHERE status = ? AND batched_into IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM parked_waits p WHERE p.run_id = runs.id AND p.until_at > ?)
+               ORDER BY started_at LIMIT 1`,
+            status,
+            parkedUntil,
+          )
+          .toArray()
+      : sql
+          .exec<{ id: string; status: string; started_at: number }>(
+            "SELECT id, status, started_at FROM runs WHERE status = ? AND batched_into IS NULL ORDER BY started_at LIMIT 1",
+            status,
+          )
+          .toArray();
+  const running = oldest("running");
+  return oldest("input_required").length > 0 ? running : [...running, ...oldest("queued")];
+}
+
+export function reportStalledRuns(t: Agent, now: number): void {
+  const sql = t.ctx.storage.sql;
+  for (const run of t.watchableRuns()) {
+    if (now - run.started_at < RUN_STALL_AFTER_MS) continue;
+    const lastEvent = sql
+      .exec<{ created_at: number }>(
+        "SELECT created_at FROM events WHERE run_id = ? ORDER BY seq DESC LIMIT 1",
+        run.id,
+      )
+      .toArray()[0];
+    const lastProgressAt = Math.max(
+      lastEvent?.created_at ?? run.started_at,
+      t.lastRunActivityAt.get(run.id) ?? 0,
+    );
+    if (now - lastProgressAt < RUN_STALL_AFTER_MS) continue;
+    const key = `last_stall_${run.status}`;
+    const marker = `${run.id}:${lastProgressAt}`;
+    const previous = sql.exec<{ v: string }>("SELECT v FROM runtime_kv WHERE k = ?", key).toArray()[0];
+    if (previous?.v === marker) continue;
+    console.error({
+      message: "Agent turn stalled",
+      event: "run_stalled",
+      agentId: t.requireConfig().id,
+      runId: run.id,
+      status: run.status,
+      ageMs: now - run.started_at,
+      noProgressMs: now - lastProgressAt,
+    });
+    sql.exec("INSERT OR REPLACE INTO runtime_kv (k, v) VALUES (?, ?)", key, marker);
+  }
+}
+
+export function queueRunReport(t: Agent, runId: string, seq: number, event: string, at: number, error: unknown): void {
+  if (!enqueueRunReport(t.ctx.storage.sql, runId, seq, event, at, error)) return;
+  t.firstRunReportSeq ??= seq;
+  // The event can be inside transactionSync. Read the committed outbox on the next tick.
+  t.ctx.waitUntil(Promise.resolve().then(() => t.flushRunReports()));
+}
+
+export function flushRunReports(t: Agent): Promise<void> {
+  if (t.destroying || !t.sqlReady) return Promise.resolve();
+  if (t.runReportDrain) {
+    t.runReportAgain = true;
+    return t.runReportDrain;
+  }
+  const cfg = t.readConfigOrNull();
+  if (!cfg) return Promise.resolve();
+  const generation = t.storageGeneration;
+  const stopping = () => t.destroying || t.storageGeneration !== generation;
+  t.runReportDrain = (async () => {
+    try {
+      do {
+        t.runReportAgain = false;
+        const { full, retry } = await deliverRunReports(t.env, t.ctx.storage.sql, cfg, t.firstRunReportSeq, stopping);
+        if (stopping()) return;
+        // Leave a backlog to the alarm so one batch cannot hold up other periodic jobs. (After a healthy send the
+        // alarm may still wake once for the claim it no longer needs: cheaper than re-arming on every send.)
+        if (full || retry) await t.scheduleNextAlarm();
+      } while (t.runReportAgain && !stopping());
+    } finally {
+      t.runReportDrain = null;
+    }
+  })();
+  return t.runReportDrain;
+}
+
+/**
+ * `startRun` for a Managed Agents session with a cumulative budget. The run is queued with what the budget leaves
+ * after every run of this agent so far, and keeps the budget: when it starts, `runSpendLimit` takes off what the
+ * turns ahead of it spent while it waited (#1439).
+ */
+export async function startSessionRun(t: Agent, body: StartRunInput, hints: StartRunHints | undefined, sessionBudgetUsd: number): Promise<RunRecord> {
+  t.ensureSql();
+  if (!Number.isFinite(sessionBudgetUsd) || sessionBudgetUsd < 0) {
+    throw new ApiError(400, "invalid_spend_limit", "The session budget must be a finite non-negative amount");
+  }
+  const spendLimitUsd = Math.max(0, sessionBudgetUsd - t.lifetimeRunSpendUsd());
+  return t.startRun({ ...body, spendLimitUsd }, hints, sessionBudgetUsd);
+}
+
+/**
+ * Answers the pending input of tool call `toolCallId` in one call (the Managed Agents facade's custom tool results and
+ * tool confirmations). `expect` says which kind the caller has; a mismatch answers nothing and says why. `refused`
+ * is the caller's own validation failure (an oversized result, a bad confirmation), reported in the order the facade
+ * checked it when these were separate calls: after "not waiting", and for a result after "not a custom tool".
+ */
+export async function respondToToolCall(t: Agent, toolCallId: string, expect: "client_result" | "approval", body: { approved?: boolean; answer?: unknown; wait?: boolean; message?: string } | null): Promise<{ ok: true; run: RunRecord } | { ok: false; reason: "not_waiting" | "not_client" | "no_confirmation" | "refused" }> {
+  t.ensureSql();
+  const pending = (await t.getRunsWithPendingInputs()).flatMap((r) => r.inputs ?? []);
+  const input = pending.find((i) => i.toolCallId === toolCallId && i.status === "pending");
+  if (!input) return { ok: false, reason: "not_waiting" };
+  const isClient = (input.prompt as { clientTool?: unknown } | undefined)?.clientTool === true;
+  if (expect === "client_result" && !isClient) return { ok: false, reason: "not_client" };
+  if (!body) return { ok: false, reason: "refused" };
+  if (expect === "approval" && (isClient || input.kind !== "approval")) return { ok: false, reason: "no_confirmation" };
+  return { ok: true, run: await t.respondToInput(input.id, body, true) };
+}
+
+export async function startRun(t: Agent, body: StartRunInput, hints?: StartRunHints, sessionBudgetUsd?: number): Promise<RunRecord> {
+  t.ensureSql();
+  if (typeof body.prompt !== "string") {
+    throw new ApiError(400, "invalid_request", "`prompt` must be a string");
+  }
+  // A new request lifts the crash-loop seal (queue drains do not): it is the caller's retry.
+  t.ensurePiEngine().harness.clearCrashLoop();
+  if (body.browserCredentials !== undefined && body.browserCredentials !== null) {
+    // Per-run browser tokens: validated, sealed in this object for the run, removed when it ends (browser-session/).
+    if (body.whileRunning === "steer") {
+      throw new ApiError(400, "invalid_request", "`browserCredentials` belong to a run of their own; they cannot be passed with whileRunning: \"steer\"");
+    }
+    const creds = parseRunBrowserCredentials(body.browserCredentials, browserLoopbackAllowed(t.env as Env & { BROWSER_ALLOW_LOOPBACK?: string }));
+    const runId = hints?.runId ?? randomId("run", 8);
+    hints = { ...(hints ?? {}), runId };
+    await t.ensurePiEngine().browserSessions().putRunCredentials(runId, creds);
+    body = { ...body, browserCredentials: undefined };
+  }
+  return t.enqueueOrRunPi(body, hints, sessionBudgetUsd);
+}
+
+// ---- Delegation: a child run tells the parked parent task when it settles ----
+
+/**
+ * `startRun` for a parent agent that parks its tool call on the run. The run always starts without waiting; when it
+ * settles (or needs input) this object delivers `ChildRunSettled` to the parent task through the durable outbox in
+ * `pi/parent-notify-outbox.ts`. Only callable by a Worker holding the object's stub, never from the HTTP API.
+ */
+export async function startDelegatedRun(t: Agent, body: StartRunInput, parent: { agentId: string; taskId: number; tenantId: string }): Promise<RunRecord> {
+  t.ensureSql();
+  const cfg = t.requireConfig();
+  if (parent.tenantId !== cfg.tenantId) {
+    throw new ApiError(403, "cross_tenant_delegation", "A parent agent may only delegate within its own tenant");
+  }
+  const rec = await t.startRun({ ...body, wait: false });
+  if (!isParentWaitSettled(rec.status)) t.watchRunForParent(rec.id, parent, cfg.tenantId);
+  return rec;
+}
+
+export async function appendPassiveNote(t: Agent, text: string, meta?: Record<string, unknown>): Promise<{ ok: true }> {
+  t.ensureSql();
+  t.requireConfig();
+  await t.ensurePiEngine().appendPassiveNote(text, meta);
+  return { ok: true };
+}
+
+export async function getRun(t: Agent, runId: string, byIdempotencyKey = false): Promise<RunRecord> {
+  t.ensureSql();
+  if (byIdempotencyKey) {
+    const row = t.ctx.storage.sql
+      .exec<{ id: string }>("SELECT id FROM runs WHERE idempotency_key = ?1", runId)
+      .toArray()[0];
+    if (!row) throw new ApiError(404, "run_not_found", "No run for that idempotency key");
+    return t.materializeRunRecord(row.id);
+  }
+  return t.materializeRunRecord(runId);
+}
+
+export async function getRunState(t: Agent): Promise<{ cursor: number; activeRunId: string | null; runs: RunRecord[] }> {
+  t.ensureSql();
+  const sql = t.ctx.storage.sql;
+  const open = sql
+    .exec<{ id: string }>(
+      "SELECT id FROM runs WHERE status IN ('queued', 'running', 'input_required') ORDER BY started_at, rowid",
+    )
+    .toArray();
+  const recent = sql
+    .exec<{ id: string }>(
+      `SELECT id FROM runs WHERE status IN ('completed', 'failed', 'cancelled')
+         ORDER BY started_at DESC, rowid DESC LIMIT 64`,
+    )
+    .toArray();
+  const sqlCursor = sql.exec<{ seq: number }>("SELECT coalesce(max(seq), 0) AS seq FROM events").one().seq;
+  const ephemeralCursor = t.ephemeralEvents.length > 0 ? t.ephemeralEvents[t.ephemeralEvents.length - 1]!.seq : 0;
+  const cursor = Math.max(sqlCursor, ephemeralCursor);
+  return {
+    cursor,
+    activeRunId: t.activeRunId,
+    runs: [...recent.reverse(), ...open].map(({ id }) => t.materializeRunRecord(id)),
+  };
+}
+
+/**
+ * The workspace commit each run ended at (`recordRunRepoCommit`, written before the run's terminal status), for the
+ * runs that have one. Compatibility layers snapshot a turn's files at it (OpenAI artifacts).
+ */
+export async function getRunRepoCommits(t: Agent, runIds: string[]): Promise<Record<string, string>> {
+  t.ensureSql();
+  if (runIds.length === 0) return {};
+  const out: Record<string, string> = {};
+  const rows = t.ctx.storage.sql
+    .exec<{ run_id: string; repo_commit: string }>(
+      `SELECT run_id, repo_commit FROM pi_entry_meta
+         WHERE run_id IN (SELECT value FROM json_each(?1)) AND repo_commit IS NOT NULL
+         ORDER BY entry_id DESC`,
+      JSON.stringify(runIds.slice(0, 500)),
+    )
+    .toArray();
+  for (const r of rows) if (!(r.run_id in out)) out[r.run_id] = r.repo_commit;
+  return out;
+}
+
+export async function getRunsWithPendingInputs(t: Agent): Promise<RunRecord[]> {
+  t.ensureSql();
+  const rows = t.ctx.storage.sql
+    .exec<{ run_id: string }>(
+      "SELECT DISTINCT run_id FROM inputs WHERE status = 'pending' AND expires_at > ?1",
+      Date.now(),
+    )
+    .toArray();
+  return rows.map((row) => t.materializeRunRecord(row.run_id));
+}
+
+export async function abortRuns(t: Agent, body?: { keepQueued?: boolean; supersedeInputs?: boolean }): Promise<{
+    aborted: true;
+    cancelledRunIds: string[];
+  }> {
+  t.ensureSql();
+  const res = await t.ensurePiEngine().abortRuns(body);
+  // A cancelled turn's admission hint goes too; its lease release is an alarm job (SLOT_RELEASE_JOB_FN).
+  for (const runId of res.cancelledRunIds) t.preRunHints.delete(runId);
+  t.ctx.waitUntil(t.drainParentNotifications());
+  for (const runId of res.cancelledRunIds) {
+    const followers = t.followerIdsFor(runId);
+    if (followers.length > 0) {
+      t.finalizeFollowers(t.materializeRunRecord(runId), followers);
+      for (const fid of followers) t.notifyRunWaiters(fid);
+    }
+  }
+  if (body?.keepQueued && !t.destroying) {
+    t.ctx.waitUntil(t.drainRunQueue());
+    void t.scheduleNextAlarm();
+  }
+  return res;
+}
+
+export function ensureWatchingActiveRun(t: Agent): void {
+  if (t.piEngine?.harness.isOpen()) {
+    t.piEngine.ensureWatchingActiveRun();
+    return;
+  }
+  const running = t.ctx.storage.sql.exec(
+    `SELECT 1 FROM runs WHERE status = 'running' AND batched_into IS NULL LIMIT 1`,
+  ).toArray();
+  if (running.length > 0) {
+    const engine = t.ensurePiEngine();
+    t.ctx.waitUntil(engine.ensureStarted().then(() => engine.ensureWatchingActiveRun()));
+  }
+}
+
+export async function respondToInput(t: Agent, inputId: string, body?: { approved?: boolean; answer?: unknown; wait?: boolean; actor?: string; message?: string }, trustedResponder = false): Promise<RunRecord> {
+  if (t.destroying) {
+    throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
+  }
+  t.ensureSql();
+  const rows = t.ctx.storage.sql
+    .exec<{
+      id: string;
+      run_id: string;
+      tool_call_id: string;
+      kind: "approval" | "question";
+      status: string;
+      prompt_json: string | null;
+      pending_turn_json: string | null;
+      expires_at: number;
+    }>(
+      `SELECT id, run_id, tool_call_id, kind, status, prompt_json, pending_turn_json, expires_at FROM inputs WHERE id = ?1 LIMIT 1`,
+      inputId,
+    )
+    .toArray();
+
+  const inp = rows[0];
+  if (!inp) {
+    throw new ApiError(404, "input_not_found", `Input '${inputId}' not found`);
+  }
+  const actor = t.runActor(inp.run_id);
+  if (actor && (!trustedResponder || body?.actor !== actor)) {
+    throw new ApiError(403, "input_actor_mismatch", "Only the run's actor can respond to its inputs");
+  }
+  if (inp.status !== "pending") {
+    throw new ApiError(
+      409,
+      "input_already_resolved",
+      `Input '${inputId}' is already ${inp.status}`,
+    );
+  }
+  if (inp.expires_at <= Date.now()) {
+    t.expirePendingInputRow(inp);
+    throw new ApiError(410, "input_expired", `Input '${inputId}' has expired`);
+  }
+
+  const work = t.ensurePiEngine().respondToInput(inp, body, trustedResponder);
+  t.inputResumeWork = work;
+  try {
+    return await work;
+  } finally {
+    if (t.inputResumeWork === work) {
+      t.inputResumeWork = null;
+    }
+  }
+}
