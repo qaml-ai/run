@@ -82,7 +82,7 @@ const isRedirect = Schema.is(Schema.String.check(
 const parseRegistrationMetadata = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
 );
-const parseJson = Schema.decodeUnknownOption(Schema.UnknownFromJsonString);
+const parseJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 const isObject = Schema.is(Schema.ObjectKeyword);
 const isString = Schema.is(Schema.String);
 const isSessionProvider = Schema.is(Schema.Literals(["github", "google", "password"]));

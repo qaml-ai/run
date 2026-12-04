@@ -14,6 +14,7 @@ import { decodeOrBadRequest, readBoundedRequestText, webJson } from "../support.
  */
 const MAX_TOOL_CALLBACK_BYTES = 1_100_000;
 
+const jsonBody = Schema.fromJsonString(Schema.Unknown);
 const isObject = Schema.is(Schema.ObjectKeyword);
 
 export const toolCallbacksRoutes = route("POST", "/v2/tool-callbacks/:callId", async ({ request, env, params }) => {
@@ -23,7 +24,7 @@ export const toolCallbacksRoutes = route("POST", "/v2/tool-callbacks/:callId", a
   const claims = await verifyToolCallbackToken(env, token);
   if (claims.callId !== params.callId) throw new ApiError(403, "forbidden", "The token is for another call");
   const raw = await readBoundedRequestText(request, MAX_TOOL_CALLBACK_BYTES);
-  const body = decodeOrBadRequest(Schema.UnknownFromJsonString, raw, "The callback body must be JSON");
+  const body = decodeOrBadRequest(jsonBody, raw, "The callback body must be JSON");
   if (!isObject(body) || Array.isArray(body) || !("error" in body || "result" in body)) {
     throw new ApiError(400, "invalid_request", 'The callback body must be {"result": ...} or {"error": "..."}');
   }
