@@ -1,6 +1,6 @@
 <div align="center">
 
-# camelRun
+<p><img src="docs/assets/banner.png" alt="camelRun — Open source Claude Managed Agents" width="100%" /></p>
 
 **The open-source runtime for durable AI agents.**
 Claude Managed Agents compatible. Any model. Runs on Cloudflare or on your own servers.
