@@ -1216,7 +1216,7 @@ func main() {
 		_ = httpSrv.Shutdown(ctx)
 	}()
 
-	log.Printf("camelfs-cf-containerd listening on %s (root=%s)", *listen, rootDir)
+	log.Printf("camelfs-cf-containerd listening on %s (root=%s; pilot layer experiment B2)", *listen, rootDir)
 	if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		log.Fatal(err)
 	}
