@@ -136,6 +136,7 @@ import { archiveAgentDeployments, registerDeploymentRoutes } from "./deployments
 import { bindingOf, prefixBinding, registerVaultRoutes, sessionVaultIds, vaultBindingChanged, vaultEnvChanged, withVaultCredentials, withVaultEnv, type SessionVaults } from "./vaults.ts";
 import { assertEgressSecretsStored, MAX_EGRESS_SECRETS, type EgressSecretBinding } from "../../lib/egress-secrets.ts";
 import { normalizeSandboxEnvironment, type SandboxEnvironment } from "../../lib/sandbox-env.ts";
+import { ensureSandboxEnvironment } from "../../camelfs/environments.ts";
 
 export type InternalFetch = (req: Request, env: Env, ctx: ExecutionContext) => Response | Promise<Response>;
 
@@ -1005,6 +1006,7 @@ function sessionNetwork(environment: Json, agent: Json, opts?: { imported?: bool
   const networking = opts?.imported ? normalizeNetworking(cfg.networking) : (normalizeEnvConfig(cfg).networking as Json);
   if (networking.type !== "limited") return null;
   const allowedHosts = networking.allowed_hosts as string[];
+  const network = networkOfNetworking(networking);
   if (!networking.allow_mcp_servers) {
     for (const server of (agent.mcp_servers as Json[]) ?? []) {
       let host = "";
@@ -1022,7 +1024,53 @@ function sessionNetwork(environment: Json, agent: Json, opts?: { imported?: bool
     }
   }
   if (!opts?.imported) assertWebDomainsWithinHosts(agent, allowedHosts);
-  return normalizeNetworkPolicy({ allowedHosts, packageManagers: Boolean(networking.allow_package_managers) });
+  return network;
+}
+
+/**
+ * The camelRun network policy of a stored `networking` (null: unrestricted). The agent only checks against it
+ * (`sessionNetwork`), so it is the same for every session on the environment.
+ */
+function networkOfNetworking(networking: Json): NetworkPolicy | null {
+  if (networking.type !== "limited") return null;
+  return normalizeNetworkPolicy({ allowedHosts: networking.allowed_hosts as string[], packageManagers: Boolean(networking.allow_package_managers) });
+}
+
+/**
+ * What every session on `environment` builds its sandbox from: the packages' environment and the network it is built
+ * under (null: no packages). Sessions key their build by these two (`sandboxEnvKey`), so a build started from them at
+ * environment create is the one the first session finds, often ready.
+ */
+export function environmentBuildPlan(environment: Json): { sandbox: SandboxEnvironment; network: NetworkPolicy | null } | null {
+  const cfg = normalizeEnvConfig((environment.config ?? null) as Json | null);
+  const sandbox = environmentSandbox(cfg);
+  return sandbox ? { sandbox, network: networkOfNetworking(cfg.networking as Json) } : null;
+}
+
+/**
+ * Starts the build of an environment's packages when it is created or its config changes, as Managed Agents does,
+ * instead of at its first session: the first session then waits only for what is left of it. In the background: the
+ * response does not wait, and a deployment without environment builds (501 environment_unsupported) says so at its
+ * first session, as before.
+ */
+function prebuildEnvironment(cma: Cma, environment: Json): void {
+  let plan: ReturnType<typeof environmentBuildPlan>;
+  try {
+    plan = environmentBuildPlan(environment);
+  } catch {
+    // Not buildable as stored (an imported config camelRun refuses): its sessions report why.
+    return;
+  }
+  if (!plan) return;
+  cma.exec.waitUntil(
+    ensureSandboxEnvironment(cma.env, cma.auth.tenantId, plan.sandbox, plan.network, { retry: true }).then(
+      (status) => console.log(JSON.stringify({ event: "cma_environment_prebuild", environmentId: environment.id, envKey: status.envKey, state: status.state })),
+      (err) => {
+        if (err instanceof ApiError && err.code === "environment_unsupported") return;
+        console.warn(JSON.stringify({ event: "cma_environment_prebuild_failed", environmentId: environment.id, error: err instanceof Error ? err.message.slice(0, 300) : String(err).slice(0, 300) }));
+      },
+    ),
+  );
 }
 
 /**
@@ -2683,6 +2731,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     environmentWorkspace(environment.metadata); // validates camelrun.workspace / camelrun.read_only_paths
     await cma.tenant.compatPut(NS_ENV, environment.id, { environment });
     hook(cma, "environment.created", environment.id);
+    prebuildEnvironment(cma, environment);
     return envResponse(c, environment);
   }));
   app.get("/v1/environments", route(READ, async (c, cma) => {
@@ -2707,6 +2756,7 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     await cma.tenant.compatPut(NS_ENV, env.id as string, { environment: next });
     // Only an update that changed a field is an `environment.updated`, as at Anthropic.
     if (JSON.stringify({ ...next, updated_at: null }) !== JSON.stringify({ ...env, updated_at: null })) hook(cma, "environment.updated", env.id as string);
+    if (JSON.stringify(next.config) !== JSON.stringify(env.config)) prebuildEnvironment(cma, next);
     return envResponse(c, next);
   }));
   app.delete("/v1/environments/:id", route(WRITE, async (c, cma) => {
