@@ -22,6 +22,7 @@ import type { Context, Hono } from "hono";
 import { parseSkillFrontmatter, SKILL_MAX_BYTES, SKILL_MAX_FILES, utf8ByteLength, validateSkillFilePath } from "../../skills.ts";
 import type { Env } from "../../types.ts";
 import { isMissingRpcMethod } from "../../tenant-rpc.ts";
+import { zipStored } from "../../lib/zip.ts";
 import { CompatError, invalid, notFound, notSupported } from "./errors.ts";
 import type { Json } from "./mapping.ts";
 
@@ -496,9 +497,25 @@ export function mountSkillRoutes<X>(
     }
     return c.json({ id: version.version.id, type: "skill_version_deleted" });
   }));
+  // Download: the version's files as a zip, under one top-level directory named for the skill (`<name>/SKILL.md`, as
+  // an upload lays them out). Stored, not compressed: a camelRun skill is at most 512 KiB of text.
   app.get("/v1/skills/:id/versions/:version/content", route(read, async (c, x) => {
-    deps(c, x);
-    throw notSupported("downloading a skill version (camelRun keeps the files as a /v2/skills skill: GET /v2/skills/<slug>)");
+    const d = deps(c, x);
+    const skill = await loadSkill(d, id(c));
+    const version = await loadVersion(d, skill, c.req.param("version") ?? "");
+    const record = await d.v2<{ markdown: string; files?: Record<string, string> }>("GET", `/v2/skills/${version.slug}`);
+    const files = [
+      { path: `${skill.name}/SKILL.md`, content: record.markdown },
+      ...Object.entries(record.files ?? {})
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([path, content]) => ({ path: `${skill.name}/${path}`, content })),
+    ];
+    return new Response(zipStored(files), {
+      headers: {
+        "content-type": "application/zip",
+        "content-disposition": `attachment; filename="${skill.name}-${String(version.version.id)}.zip"`,
+      },
+    });
   }));
   app.all("/v1/skills/*", route(read, async () => {
     throw notSupported("this Skills API route");

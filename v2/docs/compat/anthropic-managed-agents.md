@@ -623,8 +623,10 @@ camelRun's choices where Anthropic documents nothing, or its store differs:
   `/v2/skills` slugs have no versions (a 400 otherwise), and an id starting `skill_` must name an existing camelRun
   skill (a 404 otherwise).
 - **Custom skills only.** `type: "anthropic"` (prebuilt) skills on an agent and `GET /v1/skills?source=anthropic` are
-  a 400; the list holds custom skills only. `GET …/versions/:version/content` (download) is a 400: the files are
-  readable as the camelRun skill (`GET /v2/skills/<slug>`).
+  a 400; the list holds custom skills only.
+- **Download** (`GET …/versions/:version/content`, `versions.download`) answers the version's files as a zip, stored
+  (not compressed), under one directory named for the skill: `<name>/SKILL.md` and the other files at their uploaded
+  paths below it. The files are also readable as the camelRun skill (`GET /v2/skills/<slug>`).
 - **Writes take a full-access key**, as `/v2/skills` does; reads take `agent:read`.
 
 ## Memory stores
@@ -1341,7 +1343,7 @@ are `@anthropic-ai/sdk` 1.14.0's (`depl_…`, `drun_…`); the code is `worker/s
 | `POST …/memory_versions/:id/redact` | Not supported | 400: camelFS history cannot be rewritten |
 | `/v1/vaults`, `/v1/vaults/:id/credentials` | Partial | `static_bearer` and `mcp_oauth` credentials (refreshed by camelRun) and `mcp_oauth_validate`, injected as the bound MCP server's `Authorization` header; `environment_variable` credentials, substituted at egress (Vaults above) |
 | `POST/GET /v1/skills`, `GET/DELETE /v1/skills/:id` | Supported | Custom skills, the non-beta shapes; camelRun's store limits (512 KiB of UTF-8 text, 50 files). `source=anthropic` and the `skills-2025-10-02` beta shapes are a 400 (see Skills) |
-| `POST/GET /v1/skills/:id/versions`, `GET/DELETE …/versions/:version` | Supported | Newest first; `latest` resolves; the only version cannot be deleted. `…/versions/:version/content` (download) is a 400 |
+| `POST/GET /v1/skills/:id/versions`, `GET/DELETE …/versions/:version` | Supported | Newest first; `latest` resolves; the only version cannot be deleted. `…/versions/:version/content` (download) is a zip |
 | `multiagent` | Partial | The subagents roster (`multiagent_20261001` with `workflows` disabled, and `coordinator`). Dynamic workflows and the advisor are a 400 (Multiagent sessions) |
 | `POST/GET /v1/deployments`, `GET/POST /v1/deployments/:id`, `…/pause`, `…/unpause`, `…/archive`, `…/run` | Supported | Cron schedules (Deployments above). Archiving an agent archives its deployments. `DELETE /v1/deployments/:id` is a camelRun addition |
 | `GET /v1/deployment_runs`, `GET /v1/deployment_runs/:id` | Supported | `deployment_id`, `has_error`, `trigger_type`, `created_at[gt\|gte\|lt\|lte]`, `limit` (up to 1,000), `page`. The newest 1,000 runs of each deployment are kept |

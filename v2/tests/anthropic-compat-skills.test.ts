@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
+import * as zlib from "node:zlib";
 import Anthropic, { toFile } from "@anthropic-ai/sdk";
 import { unstable_startWorker } from "wrangler";
 import { CamelRun } from "../sdk/src/index.ts";
@@ -36,6 +37,26 @@ const SKILL_KEYS = ["created_at", "display_name", "id", "latest_version_id", "so
 const VERSION_KEYS = ["created_at", "description", "id", "name", "skill_id", "type"];
 
 type StreamEvent = { type: string; [k: string]: unknown };
+
+/** The entries of a stored (uncompressed) zip, by walking its local file headers, checking each CRC-32. */
+function unzipStored(bytes: Uint8Array): Record<string, string> {
+  const out: Record<string, string> = {};
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let at = 0;
+  while (at + 30 <= bytes.length && view.getUint32(at, true) === 0x04034b50) {
+    assert.equal(view.getUint16(at + 8, true), 0, "stored, not compressed");
+    const size = view.getUint32(at + 18, true);
+    const nameLen = view.getUint16(at + 26, true);
+    const extraLen = view.getUint16(at + 28, true);
+    const name = new TextDecoder().decode(bytes.subarray(at + 30, at + 30 + nameLen));
+    const data = bytes.subarray(at + 30 + nameLen + extraLen, at + 30 + nameLen + extraLen + size);
+    assert.equal(view.getUint32(at + 14, true), zlib.crc32(data), `CRC-32 of ${name}`);
+    out[name] = new TextDecoder().decode(data);
+    at += 30 + nameLen + extraLen + size;
+  }
+  assert.equal(view.getUint32(at, true), 0x02014b50, "the central directory follows the entries");
+  return out;
+}
 
 describe("Managed Agents compatibility: Skills API", () => {
   let tempDir: string;
@@ -196,7 +217,17 @@ describe("Managed Agents compatibility: Skills API", () => {
     await assert.rejects(other.skills.versions.retrieve(v1, { skill_id: created.id }), isStatus(Anthropic.NotFoundError));
     assert.deepEqual((await other.skills.list()).data, []);
     await assert.rejects(client.skills.retrieve("skill_01nope"), isStatus(Anthropic.NotFoundError));
-    await assert.rejects(client.beta.skills.versions.download(v1, { skill_id: created.id }), isStatus(Anthropic.BadRequestError, /Not supported/));
+    // Download: the version's own files (not the newest version's), as a zip under the skill's directory.
+    const download = await client.beta.skills.versions.download(v1, { skill_id: created.id });
+    assert.equal(download.headers.get("content-type"), "application/zip");
+    const entries = unzipStored(new Uint8Array(await download.arrayBuffer()));
+    assert.deepEqual(Object.keys(entries), ["report-style/SKILL.md", "report-style/references/tone.md"]);
+    assert.match(entries["report-style/SKILL.md"]!, /VERSION-ONE-MARKER/);
+    assert.equal(entries["report-style/references/tone.md"], "Use plain words.");
+    const latest = unzipStored(new Uint8Array(await (await client.beta.skills.versions.download("latest", { skill_id: created.id })).arrayBuffer()));
+    assert.match(latest["report-style/SKILL.md"]!, /VERSION-TWO-MARKER/);
+    await assert.rejects(client.beta.skills.versions.download("skver_01nope", { skill_id: created.id }), isStatus(Anthropic.NotFoundError));
+    await assert.rejects(other.beta.skills.versions.download(v1, { skill_id: created.id }), isStatus(Anthropic.NotFoundError));
   });
 
   it("validates uploads as Anthropic documents, then as camelRun stores skills", async () => {
