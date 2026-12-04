@@ -1318,7 +1318,7 @@ are `@anthropic-ai/sdk` 1.14.0's (`depl_…`, `drun_…`); the code is `worker/s
 
 | Endpoint | Status | Notes |
 |---|---|---|
-| `POST /v1/agents` | Supported | Validates tools, MCP servers (SSRF guard), skills, `multiagent` (roster only); fills `configs`/`default_config` like the API |
+| `POST /v1/agents` | Supported | Validates tools, MCP servers (SSRF guard), skills, `multiagent` (roster only); fills `default_config` and resolves each `configs` entry sent (`enabled`, `permission_policy` from the default), keeping the list as sent: tools with no entry are not listed (they take `default_config`) |
 | `GET /v1/agents/:id` (`?version=`) | Supported | |
 | `POST /v1/agents/:id` (update) | Supported | Optimistic `version` check (409). An update that changes nothing keeps the version |
 | `GET /v1/agents` | Supported | `limit`, `page`, `include_archived`, `created_at[gte]`, `created_at[lte]` (a bound that is not an RFC 3339 time is a 400) |

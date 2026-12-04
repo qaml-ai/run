@@ -24,7 +24,7 @@ import { readResponseBytesBounded, withDeadline } from "../../lib/egress.ts";
 import { fetchWithoutRedirects } from "../../lib/no-redirect.ts";
 import { CompatError, invalid } from "./errors.ts";
 import { DOCS, fileNextStep, ReportBuilder, type ImportReport, type ReportItem, type ToolDifference } from "./import-report.ts";
-import { normalizeMcpServers, normalizeSkills, normalizeTools, sessionAgentSnapshot, normalizeWebToolOptions, TOOLSET_TYPE, WEB_TOOL_OPTIONS, type Json } from "./mapping.ts";
+import { effectiveToolsetConfigs, normalizeMcpServers, normalizeSkills, normalizeTools, sessionAgentSnapshot, normalizeWebToolOptions, TOOLSET_TYPE, WEB_TOOL_OPTIONS, type Json } from "./mapping.ts";
 import { importMultiagent } from "./multiagent.ts";
 import { outcomePrompt } from "./outcomes.ts";
 import { assertWithinSystemMessageLimit, systemMessageText } from "./system-message.ts";
@@ -251,7 +251,7 @@ export function toolDifferences(subject: string, agent: Json, drops: Drop[]): To
   const policyOf = (c: Json) => ((c.permission_policy as Json | undefined)?.type as string | undefined) ?? "always_allow";
   for (const t of (agent.tools as Json[]) ?? []) {
     if (t.type === TOOLSET_TYPE) {
-      const configs = (t.configs as Json[]) ?? [];
+      const configs = effectiveToolsetConfigs(t);
       const enabled = configs.filter((c) => c.enabled).map((c) => c.name as string);
       out.push({
         subject,
