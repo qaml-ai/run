@@ -380,10 +380,13 @@ describe("compatibility observability and inputs against the Worker", () => {
       assert.equal(e.session_id, session.id);
     }
     assert.deepEqual(lifecycle.at(-1)!.turn, childTurn);
-    // Its items, as the subagent items endpoint lists them.
+    // Its items, as the subagent items endpoint lists them: an input item arrives in item.added (turn.item.done carries
+    // output items only), an output item in item.done.
     const childItems = await all(agents.sessions.subagents.items.list(sub.id, { session_id: session.id, order: "asc" }));
     assert.deepEqual(
-      childEvents.filter((e) => e.type === "agent.session.turn.item.done").map((e) => e.item),
+      childEvents
+        .filter((e) => (e.type === "agent.session.turn.item.added" && e.item.role === "user") || e.type === "agent.session.turn.item.done")
+        .map((e) => e.item),
       childItems,
     );
 
@@ -393,7 +396,7 @@ describe("compatibility observability and inputs against the Worker", () => {
     const subCreated = at((e) => e.type === "agent.session.subagent.created");
     const childStart = at((e) => e.type === "agent.session.turn.created" && e.turn_id === childTurn!.id);
     const childEnd = at((e) => e.type === "agent.session.turn.completed" && e.turn_id === childTurn!.id);
-    const answer = at((e) => e.type === "agent.session.turn.item.done" && e.item.type === "agent_message" && e.item.sender_agent_id === sub.id);
+    const answer = at((e) => e.type === "agent.session.turn.item.added" && e.item.type === "agent_message" && e.item.sender_agent_id === sub.id);
     const rootEnd = at((e) => e.type === "agent.session.turn.completed" && e.turn.subagent_id === null);
     assert.ok(createCall >= 0 && createCall < subCreated && subCreated < childStart && childStart < childEnd && childEnd < answer && answer < rootEnd, JSON.stringify({ createCall, subCreated, childStart, childEnd, answer, rootEnd }));
 
