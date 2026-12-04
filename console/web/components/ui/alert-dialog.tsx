@@ -101,19 +101,6 @@ function AlertDialogFooter({
   )
 }
 
-function AlertDialogMedia({
-  className,
-  ...props
-}: React.ComponentProps<"div">) {
-  return (
-    <div
-      data-slot="alert-dialog-media"
-      className={cn("bg-muted mb-2 inline-flex size-8 items-center justify-center rounded-md sm:group-data-[size=default]/alert-dialog-content:row-span-2 *:[svg:not([class*='size-'])]:size-4", className)}
-      {...props}
-    />
-  )
-}
-
 function AlertDialogTitle({
   className,
   ...props
@@ -140,17 +127,20 @@ function AlertDialogDescription({
   )
 }
 
-function AlertDialogAction({
+type AlertDialogButtonProps = Omit<React.ComponentProps<typeof AlertDialogPrimitive.Close>, "className" | "render"> &
+  Pick<React.ComponentProps<typeof Button>, "className" | "render" | "variant" | "size">
+
+function AlertDialogButton({
+  closeSlot,
   className,
   render,
-  variant = "default",
+  variant,
   size = "default",
   ...props
-}: Omit<React.ComponentProps<typeof AlertDialogPrimitive.Close>, "className" | "render"> &
-  Pick<React.ComponentProps<typeof Button>, "className" | "render" | "variant" | "size">) {
+}: AlertDialogButtonProps & { closeSlot: "alert-dialog-action" | "alert-dialog-cancel" }) {
   return (
     <AlertDialogPrimitive.Close
-      data-slot="alert-dialog-action"
+      data-slot={closeSlot}
       render={<Button variant={variant} size={size} render={render} />}
       className={cn(className)}
       {...props}
@@ -158,22 +148,12 @@ function AlertDialogAction({
   )
 }
 
-function AlertDialogCancel({
-  className,
-  render,
-  variant = "outline",
-  size = "default",
-  ...props
-}: Omit<React.ComponentProps<typeof AlertDialogPrimitive.Close>, "className" | "render"> &
-  Pick<React.ComponentProps<typeof Button>, "className" | "render" | "variant" | "size">) {
-  return (
-    <AlertDialogPrimitive.Close
-      data-slot="alert-dialog-cancel"
-      render={<Button variant={variant} size={size} render={render} />}
-      className={cn(className)}
-      {...props}
-    />
-  )
+function AlertDialogAction({ variant = "default", ...props }: AlertDialogButtonProps) {
+  return <AlertDialogButton {...props} closeSlot="alert-dialog-action" variant={variant} />
+}
+
+function AlertDialogCancel({ variant = "outline", ...props }: AlertDialogButtonProps) {
+  return <AlertDialogButton {...props} closeSlot="alert-dialog-cancel" variant={variant} />
 }
 
 export {
@@ -184,9 +164,6 @@ export {
   AlertDialogDescription,
   AlertDialogFooter,
   AlertDialogHeader,
-  AlertDialogMedia,
-  AlertDialogOverlay,
-  AlertDialogPortal,
   AlertDialogTitle,
   AlertDialogTrigger,
 }

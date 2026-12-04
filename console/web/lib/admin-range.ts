@@ -1,4 +1,4 @@
-import type { ReportRange, ReportRequest } from "./admin-report-types.ts";
+import type { ReportRange } from "./admin-report-types.ts";
 export const TIME_ZONE = "America/Chicago";
 export function today(now = new Date()): string {
   return new Intl.DateTimeFormat("en-CA", { timeZone: TIME_ZONE, year: "numeric", month: "2-digit", day: "2-digit" }).format(now);
@@ -26,13 +26,4 @@ export function presetRange(preset: string, date = today()): ReportRange {
   if (preset === "month") start.setUTCDate(1);
   if (preset === "last-month") { start.setUTCDate(1); start.setUTCMonth(start.getUTCMonth()-1); end.setUTCDate(0); }
   return { start_date: start.toISOString().slice(0,10), end_date: end.toISOString().slice(0,10), time_zone: TIME_ZONE };
-}
-export function parseReportRequest(input: unknown): ReportRequest | null {
-  if (!input || typeof input !== "object" || Array.isArray(input)) return null;
-  const r = input as ReportRequest;
-  if (Object.keys(r).some(k => !["schema_version","kind","start_date","end_date","time_zone","account_ref","cursor"].includes(k))) return null;
-  if (r.schema_version !== 1 || !["signals","journeys","journey","pages"].includes(r.kind) || rangeError(r)) return null;
-  if (r.kind === "journey" ? typeof r.account_ref !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(r.account_ref) : r.account_ref !== undefined) return null;
-  if (r.cursor !== undefined && ((r.kind === "signals" || r.kind === "pages") || typeof r.cursor !== "string" || !/^[A-Za-z0-9_-]{1,300}$/.test(r.cursor))) return null;
-  return r;
 }

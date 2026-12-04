@@ -285,17 +285,9 @@ export interface SkillSummary {
   updatedAt: number;
 }
 
-export interface SkillRecord {
-  slug: string;
-  name: string;
-  description: string;
-  tags: string[];
-  version: number;
-  contentHash: string;
+export interface SkillRecord extends Omit<SkillSummary, "files"> {
   markdown: string;
   files: Record<string, string>;
-  createdAt: number;
-  updatedAt: number;
 }
 
 export interface ListSkillsOptions {

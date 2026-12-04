@@ -34,15 +34,8 @@ const SECRET = /\b(?:art|aro|arr|arc|sk|rk)_(?:live_|test_)?[A-Za-z0-9_-]{16,}/;
 
 const boundedText = (max: number) => Schema.String.check(Schema.isMaxLength(max), Schema.isPattern(/\S/));
 const oneLine = (max: number) => boundedText(max).check(Schema.makeFilter((value: string) => !/[\n\r\t\u2028\u2029]/.test(value)));
-const matches = (pattern: RegExp) => Schema.is(Schema.String.check(Schema.isPattern(pattern)));
-const isName = matches(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/);
-const isVersion = matches(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/);
-const isColor = matches(/^#[0-9A-Fa-f]{6}$/);
-const isDescription = Schema.is(boundedText(1024));
-const isLongDescription = Schema.is(boundedText(4000));
-const isTitle = Schema.is(oneLine(30));
-const isDeveloperName = Schema.is(oneLine(80));
-const isAuthorName = Schema.is(oneLine(120));
+const pattern = (value: RegExp) => Schema.String.check(Schema.isPattern(value));
+const Title = oneLine(30);
 const isCategory = Schema.is(Schema.Literals(CATEGORIES));
 const isCapabilityList = Schema.is(Schema.Array(oneLine(120)).check(Schema.isMaxLength(20)));
 const isSkillDescription = Schema.is(Schema.String.check(Schema.isMaxLength(1024)));
@@ -59,12 +52,14 @@ const validPrompts = Schema.is(Schema.Union([Prompt, Schema.Array(Prompt).check(
 const remoteMcp = Schema.is(Schema.Tuple([Schema.Struct({ type: Schema.Literal("streamable-http"), url: Https })]));
 const isRecord = Schema.is(Schema.Record(Schema.String, Schema.Unknown));
 const record = (value: unknown): Readonly<Record<string, unknown>> => isRecord(value) ? value : {};
-const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
+const decodeJson = Schema.decodeUnknownEffect(Schema.UnknownFromJsonString);
+
+const brandColor = Schema.is(pattern(/^#[0-9A-Fa-f]{6}$/));
 
 class InvalidPluginJson extends Schema.TaggedError<InvalidPluginJson>()("InvalidPluginJson", { path: Schema.String }) {}
 
-const readJson = (path: string) => Effect.suspend(() =>
-  decodeJson(readFileSync(path, "utf8")).pipe(Effect.mapError(() => new InvalidPluginJson({ path }))));
+const readJson = (path: string) =>
+  decodeJson(readFileSync(path, "utf8")).pipe(Effect.mapError(() => new InvalidPluginJson({ path })));
 
 /** WCAG contrast of two #RRGGBB colors. */
 function contrast(a: string, b: string) {
@@ -103,17 +98,20 @@ const validatePackage = Effect.fn("ChatGptPlugin.validate")(function* (root: str
   }
 
   const manifest = record(pluginJson);
-  if (!isName(manifest.name)) errors.push("name: at most 64 letters, digits, _ and -");
-  if (!isVersion(manifest.version)) errors.push("version: a semantic version");
-  if (!isDescription(manifest.description)) errors.push("description: 1 to 1024 characters");
-  if (!isAuthorName(record(manifest.author).name)) errors.push("author.name: required");
-
   const openai = record(record(manifest.extensions)["com.openai"]);
   const ui = record(openai.interface);
-  if (!isTitle(ui.displayName)) errors.push("interface.displayName: one line, at most 30 characters");
-  if (!isTitle(ui.shortDescription)) errors.push("interface.shortDescription: one line, at most 30 characters");
-  if (!isLongDescription(ui.longDescription)) errors.push("interface.longDescription: 1 to 4000 characters");
-  if (!isDeveloperName(ui.developerName)) errors.push("interface.developerName: one line, at most 80 characters");
+  for (const [field, value, schema, message] of [
+    ["name", manifest.name, pattern(/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/), "at most 64 letters, digits, _ and -"],
+    ["version", manifest.version, pattern(/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/), "a semantic version"],
+    ["description", manifest.description, boundedText(1024), "1 to 1024 characters"],
+    ["author.name", record(manifest.author).name, oneLine(120), "required"],
+    ["interface.displayName", ui.displayName, Title, "one line, at most 30 characters"],
+    ["interface.shortDescription", ui.shortDescription, Title, "one line, at most 30 characters"],
+    ["interface.longDescription", ui.longDescription, boundedText(4000), "1 to 4000 characters"],
+    ["interface.developerName", ui.developerName, oneLine(80), "one line, at most 80 characters"],
+  ] as const) {
+    if (!Schema.is(schema)(value)) errors.push(`${field}: ${message}`);
+  }
   // The directory rejects a name or description that mentions an AI assistant, model or platform, ChatGPT included.
   for (const [field, value] of [["description", manifest.description], ["interface.displayName", ui.displayName], ["interface.shortDescription", ui.shortDescription], ["interface.longDescription", ui.longDescription]]) {
     const platform = AI_PLATFORMS.exec(String(value ?? ""));
@@ -131,7 +129,7 @@ const validatePackage = Effect.fn("ChatGptPlugin.validate")(function* (root: str
   for (const [field, against] of [["brandColor", "#FFFFFF"], ["brandColorDark", "#212121"]] as const) {
     const color = ui[field];
     if (color === undefined) continue;
-    if (!isColor(color)) errors.push(`interface.${field}: #RRGGBB`);
+    if (!brandColor(color)) errors.push(`interface.${field}: #RRGGBB`);
     else if (contrast(color, against) < 2) errors.push(`interface.${field}: at least 2:1 contrast against ${against}`);
   }
   for (const field of ICONS) {

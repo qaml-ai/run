@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Copy, Loader2, Pencil, Plus, Power, Trash2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { AlertTriangle, Loader2, Pencil, Plus, Power } from "lucide-react";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { SheetBody, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "@/components/ui/sheet";
@@ -9,7 +9,7 @@ import { ErrorAlert } from "@/components/common";
 import { Disclosure } from "@/components/disclosure";
 import { InfoTip } from "@/components/info-tip";
 import { RelativeTime } from "@/components/relative-time";
-import { RowMenu, type RowMenuItem } from "@/components/row-menu";
+import { RowMenu } from "@/components/row-menu";
 import { Status } from "@/components/status";
 import { api, isLegacyChannel, useApi, type Channel, type ChannelPairing, type ChannelSummary } from "@/lib/api";
 import { slackChannelMessageSeen, slackRejectingSignature } from "@/lib/channel-activity";
@@ -17,9 +17,9 @@ import { revealSoon } from "@/lib/focus";
 import { formatDateTime } from "@/lib/format";
 import {
   channelPath, kindOf, kindLabel, platformOf, DAY_MS, KindIcon, inboundUrl, emailAddress, accountLine, botLink,
-  pairs, ownerNeeded, pairingOptional, needsPairing, cantReply, disconnected, switchable, channelStatus,
+  pairs, ownerNeeded, pairingOptional, needsPairing, cantReply, disconnected, channelStatus,
   emailReachHelp, slackReachLine, offSentence, ownerDomain, extraAllowed, accessSummary, scopeLabel, limitsLine,
-  CREDENTIAL_LABEL, howItWorks, CopyField, DoneLine, useTabVisible, readFlag, writeFlag, readNumber, writeNumber, copyLinkItem,
+  CREDENTIAL_LABEL, howItWorks, CopyField, DoneLine, useTabVisible, readFlag, writeFlag, readNumber, writeNumber, channelMenuItems,
 } from "./shared";
 import { type HeldCode, heldCode, ownerWords, whoPairs, PairingPanel } from "./pairing";
 import { SlackChecklist } from "./slack";
@@ -44,6 +44,12 @@ export interface JustAdded {
 
 /** What opening a channel asks for first: a pairing code, or the Reconnect dialog (from the list's row menu). */
 export type Intent = "pair" | "reconnect";
+
+function DetailRow({ label, children, className = "min-w-0" }: {
+  label: string; children: ReactNode; className?: string;
+}) {
+  return <><dt className="text-muted-foreground">{label}</dt><dd className={className}>{children}</dd></>;
+}
 
 /**
  * One channel's sheet contents (header, body, footer), inside a `SheetContent` its opener owns: the list's sheet, or
@@ -439,109 +445,74 @@ export function ChannelView({ listed, pairing, onPairing, created, intent, notic
   })();
   const details = (
     <dl className="grid grid-cols-[8.5rem_minmax(0,1fr)] gap-x-4 gap-y-2.5 text-[13px]/5">
-      <dt className="text-muted-foreground">Answers with</dt>
-      <dd className="min-w-0">
+      <DetailRow label="Answers with">
         {channel.definition
           // Wrapped, not cut off: on a phone a long name would otherwise end in "…" with no way to read the rest.
           ? <RefLink to={`definitions?edit=${encodeURIComponent(channel.definition)}`} className="whitespace-normal [overflow-wrap:anywhere]">{channel.definition}</RefLink>
           : <span>No definition <span className="text-muted-foreground">(default model, no instructions)</span></span>}
-      </dd>
+      </DetailRow>
       {channel.access && kind !== "http" && !legacy && (
-        <>
-          <dt className="text-muted-foreground">Who can use it</dt>
-          <dd className="grid min-w-0 gap-1">
+        <DetailRow label="Who can use it" className="grid min-w-0 gap-1">
+          <span>
+            {accessWords}
+            {pairingMatters && (paired ? <span className="text-muted-foreground"> · paired with {owner ? ownerWords(channel, owner) : "you"}</span>
+              : ownerNeeded(channel) ? <span className="text-muted-foreground"> · not paired</span> : null)}
+          </span>
+          {(channel.access.mode === "allowlist" || extraAllowed(channel).length > 0) && channel.access.allow.length > 0 && (
+            <Tooltip>
+              <TooltipTrigger delay={300} render={<span tabIndex={0} />} className="text-muted-foreground block cursor-default truncate font-mono text-xs/5 outline-none focus-visible:ring-2 focus-visible:ring-ring">
+                {channel.access.allow.join(", ")}
+              </TooltipTrigger>
+              <TooltipContent side="top" className="max-w-72 font-mono text-xs">{channel.access.allow.join(", ")}</TooltipContent>
+            </Tooltip>
+          )}
+          {pairingInDetails && !live && (
             <span>
-              {accessWords}
-              {pairingMatters && (paired ? <span className="text-muted-foreground"> · paired with {owner ? ownerWords(channel, owner) : "you"}</span>
-                : ownerNeeded(channel) ? <span className="text-muted-foreground"> · not paired</span> : null)}
+              <button type="button" className="text-foreground cursor-pointer text-[13px]/5 underline underline-offset-4 disabled:opacity-50" disabled={pairBusy} onClick={() => {
+                setRepairing(paired);
+                void makeCode();
+              }}>
+                {paired ? "Let someone else pair" : "Pair, to use it yourself"}
+              </button>
             </span>
-            {(channel.access.mode === "allowlist" || extraAllowed(channel).length > 0) && channel.access.allow.length > 0 && (
-              <Tooltip>
-                <TooltipTrigger delay={300} render={<span tabIndex={0} />} className="text-muted-foreground block cursor-default truncate font-mono text-xs/5 outline-none focus-visible:ring-2 focus-visible:ring-ring">
-                  {channel.access.allow.join(", ")}
-                </TooltipTrigger>
-                <TooltipContent side="top" className="max-w-72 font-mono text-xs">{channel.access.allow.join(", ")}</TooltipContent>
-              </Tooltip>
-            )}
-            {pairingInDetails && !live && (
-              <span>
-                <button type="button" className="text-foreground cursor-pointer text-[13px]/5 underline underline-offset-4 disabled:opacity-50" disabled={pairBusy} onClick={() => {
-                  setRepairing(paired);
-                  void makeCode();
-                }}>
-                  {paired ? "Let someone else pair" : "Pair, to use it yourself"}
-                </button>
-              </span>
-            )}
-          </dd>
-        </>
+          )}
+        </DetailRow>
       )}
       {channel.scope && (
-        <>
-          <dt className="text-muted-foreground">Conversations</dt>
-          <dd className="min-w-0">
-            {scopeLabel(channel.scope, kind)}
-            {summary && (
-              <span className="text-muted-foreground"> · {summary.conversations ? `${summary.conversations.toLocaleString("en-US")} so far` : "none yet"}</span>
-            )}
-          </dd>
-        </>
+        <DetailRow label="Conversations">
+          {scopeLabel(channel.scope, kind)}
+          {summary && (
+            <span className="text-muted-foreground"> · {summary.conversations ? `${summary.conversations.toLocaleString("en-US")} so far` : "none yet"}</span>
+          )}
+        </DetailRow>
       )}
-      {channel.limits && !legacy && (
-        <>
-          <dt className="text-muted-foreground">Limits</dt>
-          <dd className="min-w-0">{limitsLine(channel.limits)}</dd>
-        </>
-      )}
+      {channel.limits && !legacy && <DetailRow label="Limits">{limitsLine(channel.limits)}</DetailRow>}
       {channel.adapter === "slack" && channel.account?.team && channel.access?.mode !== "workspace" && (
-        <>
-          <dt className="text-muted-foreground">Workspace</dt>
-          <dd className="min-w-0 truncate">{channel.account.team}</dd>
-        </>
+        <DetailRow label="Workspace" className="min-w-0 truncate">{channel.account.team}</DetailRow>
       )}
       {channel.adapter === "email" && address && (
-        <>
-          <dt className="text-muted-foreground">Replies come from</dt>
-          <dd className="min-w-0 break-words">
-            {fromName ? <>{fromName} <span className="text-muted-foreground font-mono text-xs/5">&lt;{address}&gt;</span></> : <span className="font-mono text-xs/5">{address}</span>}
-          </dd>
-        </>
+        <DetailRow label="Replies come from" className="min-w-0 break-words">
+          {fromName ? <>{fromName} <span className="text-muted-foreground font-mono text-xs/5">&lt;{address}&gt;</span></> : <span className="font-mono text-xs/5">{address}</span>}
+        </DetailRow>
       )}
       {credentials.map(([name, masked]) => (
         <div key={name} className="contents">
-          <dt className="text-muted-foreground">{CREDENTIAL_LABEL[name] ?? name}</dt>
-          <dd className="min-w-0"><code className="font-mono text-xs/5">{masked}</code></dd>
+          <DetailRow label={CREDENTIAL_LABEL[name] ?? name}><code className="font-mono text-xs/5">{masked}</code></DetailRow>
         </div>
       ))}
       {(kind === "http" || legacy) && channel.outboundUrl && (
-        <>
-          <dt className="text-muted-foreground">{kind === "slack" ? "Incoming webhook" : "Reply URL"}</dt>
-          <dd className="min-w-0"><code className="block truncate font-mono text-xs/5">{channel.outboundUrl}</code></dd>
-        </>
+        <DetailRow label={kind === "slack" ? "Incoming webhook" : "Reply URL"}>
+          <code className="block truncate font-mono text-xs/5">{channel.outboundUrl}</code>
+        </DetailRow>
       )}
       {channel.webhookSettings?.signatureHeader && (
-        <>
-          <dt className="text-muted-foreground">Signature</dt>
-          <dd className="min-w-0"><code className="font-mono text-xs">{channel.webhookSettings.signatureHeader}</code> header</dd>
-        </>
+        <DetailRow label="Signature"><code className="font-mono text-xs">{channel.webhookSettings.signatureHeader}</code> header</DetailRow>
       )}
-      <dt className="text-muted-foreground">Added</dt>
-      <dd className="min-w-0"><RelativeTime value={channel.createdAt} /></dd>
+      <DetailRow label="Added"><RelativeTime value={channel.createdAt} /></DetailRow>
     </dl>
   );
 
-  const menu: RowMenuItem[] = [];
-  if (switchable(channel)) {
-    menu.push(channel.status === "active"
-      ? { label: "Turn off", description: offSentence(channel).replace("until you turn it on", "while it's off"), icon: <Power />, onSelect: () => void setStatus("disabled") }
-      : { label: "Turn on", icon: <Power />, onSelect: () => void setStatus("active") });
-  }
-  const link = botLink(channel);
-  if (link) menu.push({ label: "Copy bot link", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(link) });
-  else if (channel.adapter === "email" && address) menu.push({ label: "Copy address", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(address) });
-  else if (channel.adapter === "http" || legacy) menu.push({ label: "Copy URL", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(url) });
-  menu.push(copyLinkItem(channel));
-  menu.push({ label: "Delete channel", description: "Stops it for good; its agents keep their conversations.", icon: <Trash2 />, destructive: true, onSelect: () => onDelete(channel) });
+  const menu = channelMenuItems(channel, status => void setStatus(status), () => onDelete(channel));
 
   const description = [kindLabel(channel), accountLine(channel), legacy ? "legacy" : undefined].filter(Boolean).join(" · ");
   const howTo = kind === "http" || legacy;

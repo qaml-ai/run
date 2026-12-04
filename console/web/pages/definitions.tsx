@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useAsyncAction } from "@/hooks/use-async-action";
 import { AlertTriangle, Copy, FileCode, Loader2, Pencil, Plus, Trash2, X } from "lucide-react";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
@@ -226,8 +227,7 @@ export function DefinitionSheet({
   const [advanced, setAdvanced] = useState(false);
   const advancedRef = useRef<HTMLDivElement>(null);
   const [checked, setChecked] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
+  const { busy, error, setError, run } = useAsyncAction();
   // A new definition started from an agent: the agent's whole setup, so fields this form doesn't show come along.
   const [fromAgent, setFromAgent] = useState("");
   const [base, setBase] = useState<DefinitionConfig>();
@@ -320,9 +320,7 @@ export function DefinitionSheet({
         ...(spend.trim() ? { spendLimitUsd: Number(spend) } : {}),
       } as Record<string, unknown>;
     };
-    setBusy(true);
-    setError(undefined);
-    try {
+    await run(async () => {
       const path = `/v2/definitions/${encodeURIComponent(name)}`;
       let config = fields();
       // PUT replaces the whole config, so start from the latest saved copy (or the agent this one starts from): fields
@@ -349,11 +347,7 @@ export function DefinitionSheet({
       await api(path + secretsFrom, { method: "PUT", body: config });
       onSaved();
       onClose();
-    } catch (caught) {
-      setError((caught as Error).message);
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   return (

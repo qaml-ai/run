@@ -1,6 +1,5 @@
-import { Cause, Deferred, Effect, Result, Stream } from "effect";
+import { Cause, Deferred, Effect, Result, Schema, Stream } from "effect";
 import { Sse } from "effect/encoding";
-import { decodeJson } from "./json.ts";
 import type { AgentEvent, ByteStreamLike } from "./types.ts";
 
 export interface SSEMessage { id?: string; event: string; data: string; }
@@ -113,6 +112,8 @@ export function parseSSEStream(stream: ByteStreamLike, signal?: AbortSignal): St
     );
   });
 }
+
+const decodeJson = Schema.decodeResult(Schema.UnknownFromJsonString);
 
 export function normalizeSSEMessage({ data, id, event }: SSEMessage): AgentEvent {
   return normalizeAgentEvent(Result.getOrElse(decodeJson(data), () => data), id, event);

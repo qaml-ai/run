@@ -199,6 +199,9 @@ function csvCell(value: string | number): string {
   return /[",\n\r]/.test(cell) ? `"${cell.replace(/"/g, "\"\"")}"` : cell;
 }
 
+const writeCsv = (rows: ReadonlyArray<ReadonlyArray<string | number>>) =>
+  rows.map(row => row.map(csvCell).join(",")).join("\n") + "\n";
+
 /** Exports grouped spend lines or raw daily rows as CSV. */
 export function usageCsv(summary: UsageSummary, by: "model" | "day"): string {
   const rows = by === "model"
@@ -212,7 +215,7 @@ export function usageCsv(summary: UsageSummary, by: "model" | "day"): string {
         row.day, row.model, row.kind ?? "", row.responses, row.input, row.output, row.cost.toFixed(6),
       ]),
     ];
-  return rows.map(row => row.map(csvCell).join(",")).join("\n") + "\n";
+  return writeCsv(rows);
 }
 
 /** A `?by=agent` read that carries the split (an account whose data runs older code answers without it). */
@@ -234,7 +237,7 @@ export function agentUsageCsv(data: UsageByAgentResponse): string {
   }
   const none = data.unattributed;
   rows.push(["(not tied to an agent)", "", "", none.responses, none.input, none.output, none.cost.toFixed(6)]);
-  return rows.map(row => row.map(csvCell).join(",")).join("\n") + "\n";
+  return writeCsv(rows);
 }
 
 /**
@@ -257,8 +260,10 @@ function againstPrior(current: number, prior: number, range: number, none: strin
   const change = percentChange(current, prior);
   if (change === undefined) return none;
   if (change === 0) return `Same as the prior ${range} days`;
-  return `${change > 0 ? "↑" : "↓"} ${Math.abs(change)}% vs prior ${range} days`;
+  return `${formatPercentChange(change)} vs prior ${range} days`;
 }
+
+const formatPercentChange = (change: number) => `${change > 0 ? "↑" : "↓"} ${Math.abs(change)}%`;
 
 /** What agents spent in the `range` days before this range, where that can be known (see `agentPriorSpend`). */
 export interface AgentPrior {
@@ -302,5 +307,5 @@ function less(total: number | undefined, part: number): number | undefined {
 export function shortChange(current: number, prior: number | undefined): string {
   const change = percentChange(current, prior ?? 0);
   if (change === undefined) return current > 0 ? "New" : "–";
-  return change === 0 ? "±0%" : `${change > 0 ? "↑" : "↓"} ${Math.abs(change)}%`;
+  return change === 0 ? "±0%" : formatPercentChange(change);
 }

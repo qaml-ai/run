@@ -1,7 +1,8 @@
+import type { ReactNode } from "react";
 import type { AdminTopAgent, AdminUsage, AdminUsageAccount } from "../../../../shared/ops-types";
 import { ago, count, fullDay, micros, modelName, percent, useOps, type OpsRange } from "@/lib/ops";
 import { ColumnChart, dayColumn, FOCUS, HBars, INK, MID, type BarItem } from "./charts";
-import { DataTable, Empty, KindBadge, Panel, Ready, Section, Stat, Stats, TableView, type Column } from "./parts";
+import { DataTable, Empty, KindBadge, Panel, Section, Stat, Stats, TableView, type Column } from "./parts";
 
 /**
  * Usage: who uses camelRun, and how. Self-serve accounts by default; `everyone` adds camelBot and the other admin
@@ -15,30 +16,26 @@ export function UsageTab({ days, refresh, everyone, onAccount }: { days: OpsRang
   const agents = data && perAgent(data);
   return (
     <>
-      <div className="mb-10">
-        <Ready state={usage.state}>
-          {data && (
-            <Stats columns={5}>
-              <Stat label="Active accounts" value={count((everyone ? (data.tiles.all_active_accounts ?? data.tiles.active_accounts) : data.tiles.active_accounts).current)}
-                compare={everyone ? (data.tiles.all_active_accounts ?? data.tiles.active_accounts) : data.tiles.active_accounts} compareLabel={before}
-                hint={everyone ? "All accounts (including camelBot and operators) whose agents got at least one model answer in the range." : "Self-serve accounts whose agents got at least one model answer in the range."} />
-              <Stat label="Model responses" value={count((everyone ? data.tiles.responses : data.tiles.self_serve_responses).current)}
-                compare={everyone ? data.tiles.responses : data.tiles.self_serve_responses} compareLabel={before}
-                hint="Answers a model gave to agents' turns. Web searches, compactions, voice and images are not counted." />
-              <Stat label="Agents that ran" value={agents!.recorded ? count((everyone ? data.tiles.agents_ran : data.tiles.self_serve_agents_ran).current) : "—"}
-                compare={agents!.comparable ? (everyone ? data.tiles.agents_ran : data.tiles.self_serve_agents_ran) : agents!.recorded ? null : undefined} compareLabel={before}
-                detail={agents!.note}
-                hint="Different agents a model answered in the range, stateless runs and sub-agents included." />
-              <Stat label="End users reached" value={agents!.recorded ? count((everyone ? data.tiles.end_users : data.tiles.self_serve_end_users).current) : "—"}
-                compare={agents!.recorded ? (agents!.comparable ? (everyone ? data.tiles.end_users : data.tiles.self_serve_end_users) : null) : undefined} compareLabel={before}
-                detail={agents!.note}
-                hint="The people behind calls metered by end-user credits: how camelBot meters its members, through an agent's subject. An agent that does not meter its own users counts none, so this is not every user of every agent." />
-              <Stat label="Live agents" value={count(everyone ? data.tiles.live_agents : data.tiles.self_serve_live_agents)} detail="Right now"
-                hint="Agents that exist now: not deleted or expired, and not a stateless run's session or a sub-agent." />
-            </Stats>
-          )}
-        </Ready>
-      </div>
+      <Stats state={usage.state} columns={5}>
+        {data && <>
+          <Stat label="Active accounts" value={count((everyone ? (data.tiles.all_active_accounts ?? data.tiles.active_accounts) : data.tiles.active_accounts).current)}
+            compare={everyone ? (data.tiles.all_active_accounts ?? data.tiles.active_accounts) : data.tiles.active_accounts} compareLabel={before}
+            hint={everyone ? "All accounts (including camelBot and operators) whose agents got at least one model answer in the range." : "Self-serve accounts whose agents got at least one model answer in the range."} />
+          <Stat label="Model responses" value={count((everyone ? data.tiles.responses : data.tiles.self_serve_responses).current)}
+            compare={everyone ? data.tiles.responses : data.tiles.self_serve_responses} compareLabel={before}
+            hint="Answers a model gave to agents' turns. Web searches, compactions, voice and images are not counted." />
+          <Stat label="Agents that ran" value={agents!.recorded ? count((everyone ? data.tiles.agents_ran : data.tiles.self_serve_agents_ran).current) : "—"}
+            compare={agents!.comparable ? (everyone ? data.tiles.agents_ran : data.tiles.self_serve_agents_ran) : agents!.recorded ? null : undefined} compareLabel={before}
+            detail={agents!.note}
+            hint="Different agents a model answered in the range, stateless runs and sub-agents included." />
+          <Stat label="End users reached" value={agents!.recorded ? count((everyone ? data.tiles.end_users : data.tiles.self_serve_end_users).current) : "—"}
+            compare={agents!.recorded ? (agents!.comparable ? (everyone ? data.tiles.end_users : data.tiles.self_serve_end_users) : null) : undefined} compareLabel={before}
+            detail={agents!.note}
+            hint="The people behind calls metered by end-user credits: how camelBot meters its members, through an agent's subject. An agent that does not meter its own users counts none, so this is not every user of every agent." />
+          <Stat label="Live agents" value={count(everyone ? data.tiles.live_agents : data.tiles.self_serve_live_agents)} detail="Right now"
+            hint="Agents that exist now: not deleted or expired, and not a stateless run's session or a sub-agent." />
+        </>}
+      </Stats>
 
       <Section title="How much they use it" description={`${who}, by UTC day. Today is still going.`}>
         <Panel title="Model responses per day" state={usage.state}
@@ -50,10 +47,14 @@ export function UsageTab({ days, refresh, everyone, onAccount }: { days: OpsRang
       <Section title="Which models" description={`${who}. What agents ran in the range, and what live agents are set to now.`}>
         <div className="grid gap-4 lg:grid-cols-2">
           <Panel title="Models people run" description="Model responses in the range" state={usage.state}>
-            {data && <ModelsRun data={data} everyone={everyone} />}
+            {data && <ModelBars rows={data.models} everyone={everyone} unit="responses" column="Responses"
+              label="Model responses by model" value={row => everyone ? row.responses : row.self_serve_responses}
+              empty={<Empty>No model answered an agent in this range.</Empty>} />}
           </Panel>
           <Panel title="Models agents are set to" description="Live agents now, by the model they use" state={usage.state}>
-            {data && <ModelsSet data={data} everyone={everyone} />}
+            {data && <ModelBars rows={data.configured_models} everyone={everyone} unit="agents" column="Agents"
+              label="Live agents by model" value={row => everyone ? row.agents : row.self_serve_agents}
+              empty={<Empty>No live agents.</Empty>} />}
           </Panel>
         </div>
       </Section>
@@ -112,34 +113,26 @@ function ResponsesChart({ data, everyone }: { data: AdminUsage; everyone: boolea
   );
 }
 
-/** A model's name with where it is reached through under it, muted. */
-const modelLabel = (model: string) => {
-  const { name, via } = modelName(model);
-  return { label: name, sub: via || undefined, text: model };
-};
-
-function ModelsRun({ data, everyone }: { data: AdminUsage; everyone: boolean }) {
-  const items: BarItem[] = data.models
-    .map(row => ({ row, value: everyone ? row.responses : row.self_serve_responses, accounts: everyone ? row.accounts : row.self_serve_accounts }))
+function ModelBars<Row extends { model: string; accounts: number; self_serve_accounts: number }>({
+  rows, value, everyone, label, unit, column, empty,
+}: {
+  rows: Row[]; value: (row: Row) => number; everyone: boolean;
+  label: string; unit: string; column: string; empty: ReactNode;
+}) {
+  const items = rows
+    .map(row => ({ model: row.model, value: value(row), accounts: everyone ? row.accounts : row.self_serve_accounts }))
     .filter(entry => entry.value > 0).sort((a, b) => b.value - a.value)
-    .map(({ row, value, accounts }) => ({ key: row.model, ...modelLabel(row.model), value, extra: [{ value: count(accounts), label: accounts === 1 ? "account" : "accounts" }] }));
+    .map(({ model, value, accounts }) => {
+      const { name, via } = modelName(model);
+      return {
+        key: model, text: model, label: name, sub: via || undefined, value,
+        extra: [{ value: count(accounts), label: accounts === 1 ? "account" : "accounts" }],
+      };
+    });
   return (
     <>
-      <HBars label="Model responses by model" unit="responses" columns={["Responses", "Accounts"]} items={items} empty={<Empty>No model answered an agent in this range.</Empty>} />
-      {items.length > 0 && <TableView columns={["Model", "Responses", "Accounts"]} rows={items.map(item => [item.text, item.value, item.extra![0].value])} />}
-    </>
-  );
-}
-
-function ModelsSet({ data, everyone }: { data: AdminUsage; everyone: boolean }) {
-  const items: BarItem[] = data.configured_models
-    .map(row => ({ row, value: everyone ? row.agents : row.self_serve_agents, accounts: everyone ? row.accounts : row.self_serve_accounts }))
-    .filter(entry => entry.value > 0).sort((a, b) => b.value - a.value)
-    .map(({ row, value, accounts }) => ({ key: row.model, ...modelLabel(row.model), value, extra: [{ value: count(accounts), label: accounts === 1 ? "account" : "accounts" }] }));
-  return (
-    <>
-      <HBars label="Live agents by model" unit="agents" columns={["Agents", "Accounts"]} items={items} empty={<Empty>No live agents.</Empty>} />
-      {items.length > 0 && <TableView columns={["Model", "Agents", "Accounts"]} rows={items.map(item => [item.text, item.value, item.extra![0].value])} />}
+      <HBars label={label} unit={unit} columns={[column, "Accounts"]} items={items} empty={empty} />
+      {items.length > 0 && <TableView columns={["Model", column, "Accounts"]} rows={items.map(item => [item.text, item.value, item.extra[0].value])} />}
     </>
   );
 }

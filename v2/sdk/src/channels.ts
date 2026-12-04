@@ -1,5 +1,6 @@
 import { normalizeSSEMessage, parseSSE } from "./sse.ts";
 import type { AgentConfig, AgentEvent, ResponseLike } from "./types.ts";
+import { buildQuery } from "./wire.ts";
 
 /**
  * `camel.channels.*`: Telegram, Slack, email and HTTP channels (docs/guides/channels.md). Kept in its own module so
@@ -135,17 +136,26 @@ export interface ChannelsTransport {
 
 const path = (id: string, rest = "") => `/v2/channels/${encodeURIComponent(id)}${rest}`;
 
+function inbound({ text, endUser, threadId, idempotencyKey }: HttpChannelMessage) {
+  return {
+    body: { text, ...(endUser ? { endUser } : {}), ...(threadId ? { threadId } : {}) },
+    headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined,
+  };
+}
+
 export function createChannelsApi(transport: ChannelsTransport) {
   const http = (id: string) => ({
     /** Send one message and wait for the run's reply. */
-    send: (message: HttpChannelMessage): Promise<HttpChannelReply> =>
-      transport.requestJson("POST", path(id, "/inbound"), { text: message.text, ...(message.endUser ? { endUser: message.endUser } : {}), ...(message.threadId ? { threadId: message.threadId } : {}) },
-        message.idempotencyKey ? { headers: { "Idempotency-Key": message.idempotencyKey } } : undefined),
+    send: (message: HttpChannelMessage): Promise<HttpChannelReply> => {
+      const { body, headers } = inbound(message);
+      return transport.requestJson("POST", path(id, "/inbound"), body, headers ? { headers } : undefined);
+    },
     /** Send one message and stream the run's events (text deltas, tool calls, the end of the run). */
     stream: async function* (message: HttpChannelMessage, options?: { signal?: AbortSignal }): AsyncGenerator<AgentEvent, void, void> {
+      const { body, headers } = inbound(message);
       const res = await transport.requestRaw("POST", path(id, "/inbound?stream=1"), {
-        headers: { "Content-Type": "application/json", Accept: "text/event-stream", ...(message.idempotencyKey ? { "Idempotency-Key": message.idempotencyKey } : {}) },
-        body: JSON.stringify({ text: message.text, ...(message.endUser ? { endUser: message.endUser } : {}), ...(message.threadId ? { threadId: message.threadId } : {}) }),
+        headers: { "Content-Type": "application/json", Accept: "text/event-stream", ...headers },
+        body: JSON.stringify(body),
         ...(options?.signal ? { signal: options.signal } : {}),
       });
       if (!res.body) throw new Error("The channel returned no stream");
@@ -163,7 +173,7 @@ export function createChannelsApi(transport: ChannelsTransport) {
     pair: (id: string): Promise<{ code: string; expiresAt: number; pairUrl: string | null }> => transport.requestJson("POST", path(id, "/pair")),
     /** The 14-day event log (ids and outcomes, never bodies) and any uncertain or failed sends. */
     events: (id: string, options?: { limit?: number; before?: number }): Promise<{ events: ChannelEvent[]; undelivered: Record<string, unknown>[] }> =>
-      transport.requestJson("GET", path(id, `/events${options?.limit || options?.before ? `?${new URLSearchParams({ ...(options.limit ? { limit: String(options.limit) } : {}), ...(options.before ? { before: String(options.before) } : {}) })}` : ""}`)),
+      transport.requestJson("GET", path(id, `/events${buildQuery({ limit: options?.limit || undefined, before: options?.before || undefined })}`)),
     /** Run the channel's definition on a private test conversation; nothing reaches the platform. */
     test: (id: string, text: string): Promise<{ agentKey: string; agentId?: string; runId: string; status: string; reply: string; ms: number; costUsd?: number }> =>
       transport.requestJson("POST", path(id, "/test"), { text }),

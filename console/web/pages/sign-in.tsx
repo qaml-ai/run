@@ -34,6 +34,10 @@ export function signInError(raw: string, { email = false }: { email?: boolean } 
 
 type Mode = "signin" | "signup";
 const MODE_PATHS: Record<Mode, string> = { signin: "/console/", signup: "/console/signup" };
+const OAUTH_PROVIDERS = [
+  { id: "github", icon: <Github className="size-3.5" aria-hidden="true" />, label: "Continue with GitHub" },
+  { id: "google", icon: <GoogleMark className="size-3.5" />, label: "Continue with Google" },
+] as const;
 
 export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
   const next =
@@ -108,32 +112,20 @@ export function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
         )}
         {providers && (
           <div className="flex flex-col gap-3">
-            {methods.data?.github && (
+            {OAUTH_PROVIDERS.map(({ id, icon, label }) => methods.data?.[id] && (
               <PixelButton
+                key={id}
                 size="hero"
-                href={consoleLoginUrl("github", next, source)}
-                onClick={(event: MouseEvent<HTMLAnchorElement>) => { void startOAuth(event, "github"); }}
+                href={consoleLoginUrl(id, next, source)}
+                onClick={(event: MouseEvent<HTMLAnchorElement>) => { void startOAuth(event, id); }}
                 aria-disabled={oauthDisabled}
                 tabIndex={oauthDisabled ? -1 : undefined}
                 className={oauthDisabled ? "w-full opacity-50 pointer-events-none" : "w-full"}
               >
-                <Github className="size-3.5" aria-hidden="true" />
-                Continue with GitHub
+                {icon}
+                {label}
               </PixelButton>
-            )}
-            {methods.data?.google && (
-              <PixelButton
-                size="hero"
-                href={consoleLoginUrl("google", next, source)}
-                onClick={(event: MouseEvent<HTMLAnchorElement>) => { void startOAuth(event, "google"); }}
-                aria-disabled={oauthDisabled}
-                tabIndex={oauthDisabled ? -1 : undefined}
-                className={oauthDisabled ? "w-full opacity-50 pointer-events-none" : "w-full"}
-              >
-                <GoogleMark className="size-3.5" />
-                Continue with Google
-              </PixelButton>
-            )}
+            ))}
             <p className="text-muted-foreground text-center text-xs text-balance">
               {needsInvite
                 ? "New accounts require an operator-issued invite code."

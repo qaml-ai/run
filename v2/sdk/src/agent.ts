@@ -1,5 +1,6 @@
 import { isTerminalAgentEvent, normalizeAgentEvent, streamAgentEvents } from "./sse.ts";
 import { ToolSession, type ToolEventSubscriber } from "./tools.ts";
+import { buildQuery, unwrapList } from "./wire.ts";
 import {
   CamelRunError, type AgentDeleteOptions, type AnswerInputPayload, type AgentDeletion, type AgentEvent, type AgentSchedule, type AgentSummary, type HistoryMessage,
   type LocalTool, type ResponseLike, type RunOptions, type RunRecord, type ScheduleCreateInput,
@@ -22,22 +23,6 @@ export type AgentRunStream<TOutput = unknown> = AsyncGenerator<AgentEvent, RunRe
 
 const ACTIVE_STATUSES = new Set(["queued", "running"]);
 
-function buildQuery(params: Record<string, string | number | boolean | undefined>): string {
-  const qs = new URLSearchParams();
-  for (const [k, v] of Object.entries(params)) if (v !== undefined) qs.set(k, String(v));
-  const str = qs.toString();
-  return str ? `?${str}` : "";
-}
-
-function unwrapArray<T>(value: unknown, ...fields: string[]): T[] {
-  if (Array.isArray(value)) return value as T[];
-  if (value && typeof value === "object") {
-    const rec = value as Record<string, unknown>;
-    for (const f of [...fields, "items"]) if (Array.isArray(rec[f])) return rec[f] as T[];
-  }
-  return [];
-}
-
 export class AgentHandle {
   readonly id: string;
   readonly key: string;
@@ -59,7 +44,7 @@ export class AgentHandle {
     create: (input: ScheduleCreateInput): Promise<AgentSchedule> =>
       this.transport.requestJson("POST", `${this.basePath}/schedules`, input),
     list: async (): Promise<AgentSchedule[]> =>
-      unwrapArray<AgentSchedule>(await this.transport.requestJson("GET", `${this.basePath}/schedules`), "schedules"),
+      unwrapList<AgentSchedule>(await this.transport.requestJson("GET", `${this.basePath}/schedules`), "schedules"),
     delete: (id: string): Promise<{ deleted: boolean }> =>
       this.transport.requestJson("DELETE", `${this.basePath}/schedules/${encodeURIComponent(id)}`),
   };
@@ -116,11 +101,7 @@ export class AgentHandle {
   async run<TOutput = unknown>(prompt: string, options?: RunOptions): Promise<RunRecord<TOutput>> {
     await this.ensureToolSession();
     const wait = options?.wait ?? true;
-    let rec = await this.transport.requestJson<RunRecord<TOutput>>(
-      "POST", `${this.basePath}/runs`,
-      { prompt, files: options?.files, idempotencyKey: options?.idempotencyKey, whileRunning: options?.whileRunning, wait, outputSchema: options?.outputSchema, outputSchemaRetries: options?.outputSchemaRetries, maxSteps: options?.maxSteps, spendLimitUsd: options?.spendLimitUsd, actor: options?.actor, supersedeInputs: options?.supersedeInputs, ...(options?.browserCredentials ? { browserCredentials: options.browserCredentials } : {}) },
-      { signal: options?.signal },
-    );
+    let rec = await this.postRun<TOutput>(prompt, wait, options);
     if (wait) {
       let delay = 40;
       while (ACTIVE_STATUSES.has(rec.status) && !options?.signal?.aborted) {
@@ -139,9 +120,16 @@ export class AgentHandle {
 
   async submit<TOutput = unknown>(prompt: string, options?: Omit<RunOptions, "wait">): Promise<RunRecord<TOutput>> {
     await this.ensureToolSession();
-    return this.transport.requestJson("POST", `${this.basePath}/runs`,
-      { prompt, files: options?.files, idempotencyKey: options?.idempotencyKey, whileRunning: options?.whileRunning, wait: false, outputSchema: options?.outputSchema, outputSchemaRetries: options?.outputSchemaRetries, maxSteps: options?.maxSteps, spendLimitUsd: options?.spendLimitUsd, actor: options?.actor, supersedeInputs: options?.supersedeInputs, ...(options?.browserCredentials ? { browserCredentials: options.browserCredentials } : {}) },
-      { signal: options?.signal });
+    return this.postRun<TOutput>(prompt, false, options);
+  }
+
+  private postRun<TOutput>(prompt: string, wait: boolean, options?: Omit<RunOptions, "wait">): Promise<RunRecord<TOutput>> {
+    return this.transport.requestJson("POST", `${this.basePath}/runs`, {
+      prompt, files: options?.files, idempotencyKey: options?.idempotencyKey, whileRunning: options?.whileRunning, wait,
+      outputSchema: options?.outputSchema, outputSchemaRetries: options?.outputSchemaRetries, maxSteps: options?.maxSteps,
+      spendLimitUsd: options?.spendLimitUsd, actor: options?.actor, supersedeInputs: options?.supersedeInputs,
+      ...(options?.browserCredentials ? { browserCredentials: options.browserCredentials } : {}),
+    }, { signal: options?.signal });
   }
 
   async steer<TOutput = unknown>(prompt: string, options?: Omit<RunOptions, "whileRunning" | "files">): Promise<RunRecord<TOutput>> {
@@ -196,7 +184,7 @@ export class AgentHandle {
               const ct = res.headers.get("content-type") ?? "";
               const events = ct.includes("text/event-stream") && res.body
                 ? streamAgentEvents(res.body, ctrl.signal)
-                : unwrapArray<unknown>(await res.json(), "events").map((raw) => normalizeAgentEvent(raw));
+                : unwrapList(await res.json(), "events").map((raw) => normalizeAgentEvent(raw));
               for await (const ev of events) {
                 if (ev.runId && ev.runId !== submitted.id) continue;
                 if (ev.seq > 0) { if (ev.seq <= cursor) continue; cursor = ev.seq; }
@@ -258,12 +246,12 @@ export class AgentHandle {
 
   async history(options?: { after?: number; before?: number | "latest"; limit?: number }): Promise<HistoryMessage[]> {
     const res = await this.transport.requestJson("GET", `${this.basePath}/history${buildQuery({ after: options?.after, before: options?.before, limit: options?.limit })}`);
-    return unwrapArray<HistoryMessage>(res, "messages", "history");
+    return unwrapList<HistoryMessage>(res, "messages", "history");
   }
 
   async events(options?: { after?: number; runId?: string }): Promise<AgentEvent[]> {
     const res = await this.transport.requestJson("GET", `${this.basePath}/events${buildQuery({ after: options?.after ?? 0, runId: options?.runId })}`, undefined, { headers: { Accept: "application/json" } });
-    return unwrapArray<unknown>(res, "events").map((x) => normalizeAgentEvent(x));
+    return unwrapList(res, "events").map((x) => normalizeAgentEvent(x));
   }
 
   async *eventStream(options?: { after?: number; runId?: string; signal?: AbortSignal }): AsyncGenerator<AgentEvent, void, void> {

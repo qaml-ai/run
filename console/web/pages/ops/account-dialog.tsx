@@ -149,6 +149,16 @@ interface AbuseWorkflowState {
   instance: { error: { message: string } | null } | null;
 }
 
+const QUOTAS = [
+  ["vmMinutesPerDay", "VM minutes per day"],
+  ["runsPerDay", "Runs per day"],
+  ["r2Bytes", "R2 bytes"],
+] as const;
+const EMPTY_ABUSE_FORM = {
+  reason: "", recoveryReason: "", vmId: "", confirmRetire: false,
+  vmMinutesPerDay: "", runsPerDay: "", r2Bytes: "",
+};
+
 /** Polls an abuse Workflow (account/abuse-workflow) until it finishes, reporting progress; its per-VM outcome. */
 async function followAbuseWorkflow(tenantId: string, instanceId: string, progress: (text: string) => void): Promise<AdminVmRecovery[]> {
   const until = Date.now() + 5 * 60_000;
@@ -166,11 +176,10 @@ async function followAbuseWorkflow(tenantId: string, instanceId: string, progres
 
 function AbuseControls({ account, onMutated }: { account: AdminAccountDetail["account"]; onMutated?: () => void }) {
   const abuse = account.abuse!;
-  const [reason, setReason] = useState("");
-  const [recoveryReason, setRecoveryReason] = useState("");
-  const [vmId, setVmId] = useState("");
-  const [confirmRetire, setConfirmRetire] = useState(false);
-  const [quotas, setQuotas] = useState({ vmMinutesPerDay: "", runsPerDay: "", r2Bytes: "" });
+  const [form, setForm] = useState(EMPTY_ABUSE_FORM);
+  const { reason, recoveryReason, vmId, confirmRetire } = form;
+  const update = <K extends keyof typeof form>(key: K, value: (typeof form)[K]) =>
+    setForm(current => ({ ...current, [key]: value }));
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
   const [vmRecovery,setVmRecovery]=useState<AdminVmRecovery[]>([]);
@@ -184,17 +193,13 @@ function AbuseControls({ account, onMutated }: { account: AdminAccountDetail["ac
         if(result.workflow?.status==="not_configured") { setStatus("VM recovery needs a durable-task engine, which this deployment does not have (DURABLE_TASK_ENGINE)."); return; }
         if(result.workflow) {
           // Held VMs resume in a Workflow, one step each; access returns when it finishes. Show its progress.
-          recovery=await followAbuseWorkflow(account.tenant,result.workflow.instanceId,(progress)=>setStatus(progress));
+          recovery=await followAbuseWorkflow(account.tenant,result.workflow.instanceId,setStatus);
         }
         setVmRecovery(recovery);
         const failures=recovery.filter(vm=>!vm.resumed).length;
         setStatus(failures?`Access restored. ${failures} VM${failures===1?" still needs":"s still need"} recovery.`:"Access restored.");
       } else setStatus("Saved.");
-      setReason("");
-      setRecoveryReason("");
-      setVmId("");
-      setConfirmRetire(false);
-      setQuotas({ vmMinutesPerDay: "", runsPerDay: "", r2Bytes: "" });
+      setForm(EMPTY_ABUSE_FORM);
       onMutated?.();
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "Could not save abuse controls.");
@@ -203,9 +208,9 @@ function AbuseControls({ account, onMutated }: { account: AdminAccountDetail["ac
   const raise = (event: FormEvent) => {
     event.preventDefault();
     const values: Record<string, number> = {};
-    for (const key of ["vmMinutesPerDay", "runsPerDay", "r2Bytes"] as const) {
-      if (!quotas[key].trim()) continue;
-      const value = Number(quotas[key]);
+    for (const [key] of QUOTAS) {
+      if (!form[key].trim()) continue;
+      const value = Number(form[key]);
       if (!Number.isSafeInteger(value) || value < abuse.quotas[key]) {
         setStatus("Each quota must be a whole number at least as large as the current quota.");
         return;
@@ -228,25 +233,25 @@ function AbuseControls({ account, onMutated }: { account: AdminAccountDetail["ac
         <dt className="text-muted-foreground">Stored R2 bytes</dt><dd>{count(abuse.usage.r2Bytes)} / {count(abuse.quotas.r2Bytes)}</dd>
       </dl>
       {(abuse.suspended || (abuse.recoveryRequiredVms?.length??0)>0 || vmRecovery.some(vm=>!vm.resumed)) && <form className="flex gap-2" onSubmit={event => { event.preventDefault(); void apply("/api/account/unsuspend", { reason }); }}>
-        <Input aria-label="Reason for restoring access" placeholder="Reason for restoring access" value={reason} onChange={event => setReason(event.target.value)} required disabled={busy} />
+        <Input aria-label="Reason for restoring access" placeholder="Reason for restoring access" value={reason} onChange={event => update("reason", event.target.value)} required disabled={busy} />
         <Button type="submit" size="sm" variant="outline" disabled={busy || !reason.trim()}>{abuse.suspended?"Unsuspend":"Resume retained VMs"}</Button>
       </form>}
       {(abuse.recoveryRequiredVms?.length??0)>0 && <ul>{abuse.recoveryRequiredVms!.map(vm=><li key={vm.vmId}>{vm.vmId}: {vm.reason}</li>)}</ul>}
       {vmRecovery.length>0 && <ul aria-label="VM recovery results">{vmRecovery.map(vm=><li key={vm.vmId}>{vm.vmId}: {vm.resumed?"Resumed":vm.error?.message??"Recovery failed"}</li>)}</ul>}
       <form className="grid gap-2 border-t pt-3" onSubmit={event => { event.preventDefault(); void apply("/api/account/reset-usage", { reason: recoveryReason }); }}>
         <p>Reset today’s run and VM usage after review. Stored data and byte usage are retained.</p>
-        <Input aria-label="Reason for resetting usage" placeholder="Reason for resetting usage" value={recoveryReason} onChange={event => setRecoveryReason(event.target.value)} required disabled={busy} />
+        <Input aria-label="Reason for resetting usage" placeholder="Reason for resetting usage" value={recoveryReason} onChange={event => update("recoveryReason", event.target.value)} required disabled={busy} />
         <Button type="submit" size="sm" variant="outline" disabled={busy || !recoveryReason.trim()}>Reset usage</Button>
       </form>
       <form className="grid gap-2 border-t pt-3" onSubmit={event => { event.preventDefault(); void apply("/api/account/force-retire", { vmId, reason: recoveryReason, confirm: true }); }}>
-        <Input aria-label="VM to force retire" placeholder="VM ID to force retire" value={vmId} onChange={event => setVmId(event.target.value)} required disabled={busy} />
-        <Input aria-label="Reason for retiring VM" placeholder="Reason for retiring VM" value={recoveryReason} onChange={event => setRecoveryReason(event.target.value)} required disabled={busy} />
-        <label className="flex items-center gap-2"><input type="checkbox" checked={confirmRetire} onChange={event => setConfirmRetire(event.target.checked)} disabled={busy} />I understand uncheckpointed VM data may be discarded.</label>
+        <Input aria-label="VM to force retire" placeholder="VM ID to force retire" value={vmId} onChange={event => update("vmId", event.target.value)} required disabled={busy} />
+        <Input aria-label="Reason for retiring VM" placeholder="Reason for retiring VM" value={recoveryReason} onChange={event => update("recoveryReason", event.target.value)} required disabled={busy} />
+        <label className="flex items-center gap-2"><input type="checkbox" checked={confirmRetire} onChange={event => update("confirmRetire", event.target.checked)} disabled={busy} />I understand uncheckpointed VM data may be discarded.</label>
         <Button type="submit" size="sm" variant="outline" disabled={busy || !vmId.trim() || !recoveryReason.trim() || !confirmRetire}>Force retire VM</Button>
       </form>
       <form className="grid gap-2 border-t pt-3 sm:grid-cols-3" onSubmit={raise}>
-        {([ ["vmMinutesPerDay", "VM minutes per day"], ["runsPerDay", "Runs per day"], ["r2Bytes", "R2 bytes"] ] as const).map(([key, label]) => <label className="grid gap-1" key={key}>
-          {label}<Input type="number" min={abuse.quotas[key]} step="1" aria-label={`Raise ${label}`} placeholder={String(abuse.quotas[key])} value={quotas[key]} onChange={event => setQuotas(current => ({ ...current, [key]: event.target.value }))} disabled={busy} />
+        {QUOTAS.map(([key, label]) => <label className="grid gap-1" key={key}>
+          {label}<Input type="number" min={abuse.quotas[key]} step="1" aria-label={`Raise ${label}`} placeholder={String(abuse.quotas[key])} value={form[key]} onChange={event => update(key, event.target.value)} disabled={busy} />
         </label>)}
         <Button type="submit" size="sm" variant="outline" disabled={busy}>Raise quota</Button>
       </form>
@@ -295,6 +300,18 @@ function OperatorControls({ account, onMutated }: { account: AdminAccountDetail[
   const funding = account.funding;
   const internal = billingMode === "internal" || account.configured_first_party === true;
 
+  const mutate = async (kind: NonNullable<typeof busy>, action: () => Promise<void>, errorMessage: string) => {
+    setBusy(kind);
+    setStatus(null);
+    try {
+      await action();
+    } catch (caught) {
+      setStatus({ kind: "error", text: caught instanceof Error ? caught.message : errorMessage });
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const submitCredits = async (event: FormEvent) => {
     event.preventDefault();
     const parsed = Number(amount);
@@ -302,9 +319,7 @@ function OperatorControls({ account, onMutated }: { account: AdminAccountDetail[
       setStatus({ kind: "error", text: "Enter a non-zero USD amount (positive to grant, negative to deduct)." });
       return;
     }
-    setBusy("credits");
-    setStatus(null);
-    try {
+    await mutate("credits", async () => {
       const result = await opsMutate<{ balanceUsd: number }>("/api/account/credits", {
         tenantId: account.tenant,
         amountUsd: parsed,
@@ -314,11 +329,7 @@ function OperatorControls({ account, onMutated }: { account: AdminAccountDetail[
       setNote("");
       setStatus({ kind: "ok", text: `Updated balance to ${usd(result.balanceUsd)}.` });
       onMutated?.();
-    } catch (caught) {
-      setStatus({ kind: "error", text: caught instanceof Error ? caught.message : "Could not adjust credits." });
-    } finally {
-      setBusy(null);
-    }
+    }, "Could not adjust credits.");
   };
 
   /** Only what differs from the saved account: editing the tier never rewrites the cap. */
@@ -340,47 +351,36 @@ function OperatorControls({ account, onMutated }: { account: AdminAccountDetail[
     return payload;
   };
 
-  const save = async (payload: Record<string, unknown>, confirm: boolean) => {
-    setBusy("limits");
-    setStatus(null);
-    try {
-      await opsMutate("/api/account", { tenantId: account.tenant, ...payload, ...(reason.trim() ? { reason: reason.trim() } : {}), ...(confirm ? { confirm: true } : {}) }, "PATCH");
-      setPending(null);
-      setAcknowledged(false);
-      setReason("");
-      setStatus({ kind: "ok", text: "Saved." });
-      onMutated?.();
-    } catch (caught) {
-      setStatus({ kind: "error", text: caught instanceof Error ? caught.message : "Could not update account." });
-    } finally {
-      setBusy(null);
+  const save = (payload: Record<string, unknown>, confirm: boolean) => mutate("limits", async () => {
+    const body = { tenantId: account.tenant, ...payload };
+    const guarded = "monthlyCapUsd" in payload || "billingMode" in payload || "hardMonthlyCap" in payload || "browserSessionLimit" in payload;
+    if (guarded && !confirm) {
+      // Ask what the change would refuse before writing it.
+      try {
+        const preview = await opsMutate<{ effect: AdminCapChangeEffect | null; browserEffect?: AdminBrowserLimitEffect | null }>("/api/account", { ...body, dryRun: true }, "PATCH");
+        const blocking = [preview.effect, preview.browserEffect].filter(effect => effect?.requiresConfirmation);
+        if (blocking.length) {
+          setPending({ payload, message: blocking.map(effect => effect!.message).join(" ") });
+          return;
+        }
+      } catch (caught) {
+        throw caught instanceof Error ? caught : new Error("Could not check the change.");
+      }
     }
-  };
+    const auditReason = reason.trim();
+    await opsMutate("/api/account", { ...body, ...(auditReason ? { reason: auditReason } : {}), ...(confirm ? { confirm: true } : {}) }, "PATCH");
+    setPending(null);
+    setAcknowledged(false);
+    setReason("");
+    setStatus({ kind: "ok", text: "Saved." });
+    onMutated?.();
+  }, "Could not update account.");
 
   const submitLimits = async (event: FormEvent) => {
     event.preventDefault();
     const payload = changedFields();
     if (typeof payload === "string") { setStatus({ kind: "error", text: payload }); return; }
     if (!Object.keys(payload).length) { setStatus({ kind: "error", text: "Nothing changed." }); return; }
-    const guarded = "monthlyCapUsd" in payload || "billingMode" in payload || "hardMonthlyCap" in payload || "browserSessionLimit" in payload;
-    if (!guarded) { await save(payload, false); return; }
-    setBusy("limits");
-    setStatus(null);
-    try {
-      // Ask what the change would refuse before writing it.
-      const preview = await opsMutate<{ effect: AdminCapChangeEffect | null; browserEffect?: AdminBrowserLimitEffect | null }>("/api/account", { tenantId: account.tenant, ...payload, dryRun: true }, "PATCH");
-      const blocking = [preview.effect, preview.browserEffect].filter(effect => effect?.requiresConfirmation);
-      if (blocking.length) {
-        setPending({ payload, message: blocking.map(effect => effect!.message).join(" ") });
-        setBusy(null);
-        return;
-      }
-    } catch (caught) {
-      setStatus({ kind: "error", text: caught instanceof Error ? caught.message : "Could not check the change." });
-      setBusy(null);
-      return;
-    }
-    setBusy(null);
     await save(payload, false);
   };
 

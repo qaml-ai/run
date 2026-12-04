@@ -5,11 +5,12 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import { FindMyWay, HttpRouter, HttpServerError, HttpServerRequest, HttpServerResponse } from "effect/http";
-import { clearSessionCookies, consoleRoute, readConsoleSessionFromRequest, secret, type ConsoleEnv } from "./console.ts";
-import { authorizeOperatorIdentity, opsRoute, type OpsEnv } from "./ops.ts";
-import { handleScanLoginMcpRequest, SCAN_LOGIN_MCP_PATH, type ScanLoginMcpEnv } from "./scan-login-mcp.ts";
 import { SCAN_LOGIN_PATH, scanLoginNotFound } from "../shared/scan-login.ts";
 import { publicHostnames, type PublicHostsEnv } from "../shared/public-hosts.ts";
+import { clearSessionCookies, consoleRoute, readConsoleSessionFromRequest, secret, type ConsoleEnv } from "./console.ts";
+import { appendCookies, isReadRequest, noStore, pathUnder } from "./http.ts";
+import { authorizeOperatorIdentity, opsRoute, type OpsEnv } from "./ops.ts";
+import { handleScanLoginMcpRequest, SCAN_LOGIN_MCP_PATH, type ScanLoginMcpEnv } from "./scan-login-mcp.ts";
 
 export interface Env extends ConsoleEnv, OpsEnv, ScanLoginMcpEnv, PublicHostsEnv {
   V2: { fetch(request: Request): Promise<Response> };
@@ -24,14 +25,13 @@ const config = Config.all({
   challenge: Config.String("AGENT_OPENAI_APPS_CHALLENGE").pipe(Config.withDefault(""), Config.map((value) => value.trim())),
 });
 const adminSecret = secret("ADMIN_SECRET");
-const noStore = { "Cache-Control": "no-store" };
 const json = "application/json";
 
 const migrationGuide = "https://camelai.com/docs/camelrun/v1-to-v2";
 const v2PathPrefixes = ["/v2", "/anthropic/v1", "/openai/v1", "/agentcore"];
 
 function isV2Path(pathname: string): boolean {
-  return v2PathPrefixes.some((prefix) => pathname === prefix || pathname.startsWith(prefix + "/"));
+  return v2PathPrefixes.some((prefix) => pathUnder(pathname, prefix));
 }
 
 function parseTenantIdFromApiKey(apiKey: string | undefined): string | undefined {
@@ -42,15 +42,7 @@ function parseTenantIdFromApiKey(apiKey: string | undefined): string | undefined
 }
 
 function isOAuthDiscoveryPath(pathname: string): boolean {
-  return (
-    pathname === "/.well-known/oauth-authorization-server" ||
-    pathname === "/.well-known/oauth-protected-resource" ||
-    pathname.startsWith("/.well-known/oauth-protected-resource/")
-  );
-}
-
-function isOAuthPath(pathname: string): boolean {
-  return pathname === "/oauth" || pathname.startsWith("/oauth/");
+  return pathname === "/.well-known/oauth-authorization-server" || pathUnder(pathname, "/.well-known/oauth-protected-resource");
 }
 
 function isRetiredApiPath(path: string): boolean {
@@ -118,8 +110,7 @@ async function forwardOAuthToV2(request: Request, env: Env, pathname: string, se
   if (pathname === "/oauth/authorize" && response.status === 302 && response.headers.get("location")?.startsWith("/console/sign-in?")) {
     // V2-L4: every reauthentication must clear both current and legacy cookie
     // paths, including verified cookies whose provider was never stored.
-    const headers = new Headers(response.headers);
-    for (const cookie of clearSessionCookies(new URL(request.url))) headers.append("Set-Cookie", cookie);
+    const headers = appendCookies(new Headers(response.headers), clearSessionCookies(new URL(request.url)));
     return new Response(response.body, { status: response.status, headers });
   }
   return response;
@@ -130,6 +121,7 @@ const dispatch = Effect.fn("Ingress.dispatch")(function*(httpRequest: HttpServer
   const { env } = context;
   const request = httpRequest.source as Request;
   const { hostname, pathname } = new URL(request.url);
+  const isRead = isReadRequest(request);
   // PUBLIC_HOSTNAMES: the hostnames this deployment answers on, the first one primary. No default.
   const { hosts, challenge } = yield* config;
   if (hosts.length === 0) {
@@ -159,32 +151,29 @@ const dispatch = Effect.fn("Ingress.dispatch")(function*(httpRequest: HttpServer
 
   // The v2 API and its compatibility APIs (Claude Managed Agents, OpenAI Agents, AWS Bedrock AgentCore) on every
   // public hostname. Forward unchanged, including the host and path of SigV4-signed AgentCore requests.
-  if (isV2Path(pathname)) return yield* forward(() => env.V2.fetch(request));
   // V2-L1: keep existing external webhook URLs usable after migration.
-  if (request.method === "POST" && /^\/channels\/webhook\/[^/]+$/.test(pathname)) {
+  const isWebhook = request.method === "POST" && /^\/channels\/webhook\/[^/]+$/.test(pathname);
+  const isMcp = pathname === "/mcp" && !request.headers.has("upgrade");
+  if (isV2Path(pathname) || isWebhook || isMcp || isOAuthDiscoveryPath(pathname)) {
     return yield* forward(() => env.V2.fetch(request));
   }
-  if (pathname === "/mcp" && !request.headers.has("upgrade")) return yield* forward(() => env.V2.fetch(request));
-  if (pathname === "/.well-known/openai-apps-challenge" && (request.method === "GET" || request.method === "HEAD")) {
+  if (pathname === "/.well-known/openai-apps-challenge" && isRead) {
     if (!challenge) return HttpServerResponse.empty({ status: 404, headers: noStore });
     const headers = { ...noStore, "Content-Type": "text/plain; charset=utf-8" };
     return request.method === "HEAD"
       ? HttpServerResponse.empty({ status: 200, headers })
       : HttpServerResponse.text(challenge, { headers });
   }
-  if (isOAuthDiscoveryPath(pathname)) return yield* forward(() => env.V2.fetch(request));
-  if (isOAuthPath(pathname)) {
+  if (pathUnder(pathname, "/oauth")) {
     const secret = yield* adminSecret;
     return yield* forward(() => forwardOAuthToV2(request, env, pathname, secret));
   }
 
-  const ops = yield* opsRoute(httpRequest, env);
-  if (ops) return ops instanceof Response ? passthrough(ops) : ops;
-  const console = yield* consoleRoute(httpRequest, env);
-  if (console) return console instanceof Response ? passthrough(console) : console;
+  const routed = (yield* opsRoute(httpRequest, env)) ?? (yield* consoleRoute(httpRequest, env));
+  if (routed) return routed instanceof Response ? passthrough(routed) : routed;
 
   if (isRetiredApiPath(pathname)) return legacyRetired();
-  if (request.method === "GET" || request.method === "HEAD") {
+  if (isRead) {
     if (pathname === "/") return HttpServerResponse.redirect("https://camelai.com/run");
     if (pathname === "/docs" || pathname.startsWith("/docs/")) return HttpServerResponse.redirect("https://camelai.com/docs/camelrun/overview");
     if (pathname === "/llms.txt") return HttpServerResponse.redirect("https://camelai.com/docs/llms.txt");

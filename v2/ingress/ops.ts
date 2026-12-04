@@ -21,19 +21,21 @@ import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { Cookies, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { createRemoteJWKSet, customFetch, jwtVerify } from "jose";
+import { COOKIE_NAME } from "../shared/console-session.ts";
 import {
   clearSessionCookies,
   constantTimeEqual,
-  extractRawPathname,
   fetchIdentityProvider,
   isSameOriginMutation,
-  jsonResponse,
   openConsoleSession,
   parseCookies,
-  resolveSafeProxyTarget,
   secret,
   type ConsoleEnv,
 } from "./console.ts";
+import {
+  appendCookies, extractRawPathname, isReadRequest, jsonResponse, noStore, pathUnder,
+  proxyHeaders, resolveProxyTarget, withResponseHeaders,
+} from "./http.ts";
 import { handleOpsMcpRequest } from "./ops-mcp.ts";
 
 export interface OpsEnv extends ConsoleEnv {
@@ -46,7 +48,6 @@ export interface OpsEnv extends ConsoleEnv {
   AGENT_ADMIN_ACCESS_AUD?: string;
 }
 
-const COOKIE_NAME = "cr_console";
 const jwksCache = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
 const opsSecrets = Config.all({
   admin: secret("ADMIN_SECRET"),
@@ -82,12 +83,11 @@ const OPS_SECURITY_HEADERS: Record<string, string> = {
 
 function parseCsvLower(raw: string | undefined): Set<string> {
   if (!raw) return new Set();
-  return new Set(
-    raw
-      .split(",")
-      .map((item) => item.trim().toLowerCase())
-      .filter(Boolean),
-  );
+  return new Set(raw.split(",").map((item) => item.trim().toLowerCase()).filter(Boolean));
+}
+
+function explicitAdmins(env: OpsEnv): Set<string> {
+  return new Set([...parseCsvLower(env.OPS_ALLOWED_EMAILS), ...parseCsvLower(env.AGENT_ADMIN_EMAILS)]);
 }
 
 function isAllowedEmail(email: string, extraAllowedEmails: Set<string>, allowedDomains: Set<string>): boolean {
@@ -109,12 +109,9 @@ export function authorizeOperatorIdentity(
   env: OpsEnv,
   method: "console_session" | "oauth",
 ): OpsAuthResult {
-  const allowedEmails = new Set([
-    ...parseCsvLower(env.OPS_ALLOWED_EMAILS),
-    ...parseCsvLower(env.AGENT_ADMIN_EMAILS),
-  ]);
+  const allowedEmails = explicitAdmins(env);
   const allowedGithub = parseCsvLower(env.OPS_ALLOWED_GITHUB);
-  const allowedDomains = new Set(parseCsvLower(env.OPS_ALLOWED_EMAIL_DOMAINS));
+  const allowedDomains = parseCsvLower(env.OPS_ALLOWED_EMAIL_DOMAINS);
   const isVerifiedOAuth = identity.provider === "github" || identity.provider === "google";
   if (isVerifiedOAuth && identity.email && isAllowedEmail(identity.email, allowedEmails, allowedDomains)) {
     return { ok: true, viewer: identity.email.toLowerCase(), method };
@@ -197,11 +194,8 @@ async function verifyCloudflareAccess(request: Request, env: OpsEnv): Promise<Op
     return { ok: false, reason: "forbidden", viewer: verifiedEmail };
   }
 
-  const explicitAdmins = new Set([
-    ...parseCsvLower(env.OPS_ALLOWED_EMAILS),
-    ...parseCsvLower(env.AGENT_ADMIN_EMAILS),
-  ]);
-  if (explicitAdmins.size > 0 && !explicitAdmins.has(verifiedEmail)) {
+  const admins = explicitAdmins(env);
+  if (admins.size > 0 && !admins.has(verifiedEmail)) {
     return { ok: false, reason: "forbidden", viewer: verifiedEmail };
   }
 
@@ -301,7 +295,7 @@ function forbiddenHtmlResponse(viewer?: string): OpsResponse {
     status: 403,
     headers: {
       "Content-Type": "text/html; charset=utf-8",
-      "Cache-Control": "no-store",
+      ...noStore,
       ...OPS_SECURITY_HEADERS,
     },
   });
@@ -319,13 +313,6 @@ export const opsRoute = Effect.fn("IngressOps.handle")(function*(request: HttpSe
   return yield* Effect.promise(() => routeOps(request, env, secrets));
 });
 
-export async function handleOpsRequest(request: Request, env: OpsEnv): Promise<Response | null> {
-  const response = await Effect.runPromise(opsRoute(HttpServerRequest.fromWeb(request), env).pipe(
-    Effect.provideService(ConfigProvider.ConfigProvider, ConfigProvider.fromUnknown(env, { preserveEmptyStrings: true })),
-  ));
-  return HttpServerResponse.isHttpServerResponse(response) ? HttpServerResponse.toWeb(response) : response;
-}
-
 async function routeOps(
   httpRequest: HttpServerRequest.HttpServerRequest, env: OpsEnv, secrets: OpsSecrets,
 ): Promise<Response | OpsResponse | null> {
@@ -333,9 +320,10 @@ async function routeOps(
   const url = new URL(request.url);
   const { pathname, search } = url;
   const rawPathname = extractRawPathname(request.url) ?? pathname;
+  const isRead = isReadRequest(request);
 
   // Serve ops favicon publicly if requested at root or under /ops/
-  if ((pathname === "/ops-favicon.svg" || pathname === "/ops/ops-favicon.svg") && (request.method === "GET" || request.method === "HEAD")) {
+  if ((pathname === "/ops-favicon.svg" || pathname === "/ops/ops-favicon.svg") && isRead) {
     if (!env.ASSETS) return null;
     const asset = await env.ASSETS.fetch(new Request(new URL("/ops-favicon.svg", url.origin), { method: request.method }));
     if (asset.ok) {
@@ -347,20 +335,9 @@ async function routeOps(
     return asset;
   }
 
-  if (
-    pathname !== "/ops" &&
-    !pathname.startsWith("/ops/") &&
-    rawPathname !== "/ops" &&
-    !rawPathname.startsWith("/ops/")
-  ) {
-    return null;
-  }
+  if (!pathUnder(pathname, "/ops") && !pathUnder(rawPathname, "/ops")) return null;
 
-  const isApi =
-    pathname === "/ops/api" ||
-    pathname.startsWith("/ops/api/") ||
-    rawPathname === "/ops/api" ||
-    rawPathname.startsWith("/ops/api/");
+  const isApi = pathUnder(pathname, "/ops/api") || pathUnder(rawPathname, "/ops/api");
   const isMcp = pathname === "/ops/mcp";
   let auth: OpsAuthResult;
   try {
@@ -368,7 +345,7 @@ async function routeOps(
   } catch {
     // A provider/backend outage is not an invalid identity. Keep the session and
     // explain the retry instead of redirecting an operator through sign-in again.
-    const headers = { "Cache-Control": "no-store", "Retry-After": "5" };
+    const headers = { ...noStore, "Retry-After": "5" };
     const message = "Operator verification is temporarily unavailable. Your session is unchanged; retry this page shortly.";
     if (isApi || isMcp) return jsonResponse({ error: "operator_verification_unavailable", message }, { status: 503, headers });
     return HttpServerResponse.text(`<!doctype html><html lang="en"><meta charset="utf-8"><title>Retry operator verification</title><p>${message}</p><a href="${escapeHtml(url.pathname + url.search)}">Retry</a></html>`, {
@@ -377,10 +354,8 @@ async function routeOps(
   }
 
   if (!auth.ok) {
-    const headers = new Headers({ "Cache-Control": "no-store" });
-    if (auth.reauthenticate) {
-      for (const cookie of clearSessionCookies(url)) headers.append("Set-Cookie", cookie);
-    }
+    const headers = new Headers(noStore);
+    if (auth.reauthenticate) appendCookies(headers, clearSessionCookies(url));
     if (isApi || isMcp) {
       if (isMcp && auth.reason === "unauthenticated") {
         headers.set("WWW-Authenticate", `Bearer resource_metadata="${url.origin}/.well-known/oauth-protected-resource/ops/mcp"`);
@@ -398,66 +373,42 @@ async function routeOps(
     }
     const targetNext = pathname === "/ops" ? `/ops/${search}` : `${pathname}${search}`;
     return HttpServerResponse.redirect(`${auth.reauthenticate ? "/console/sign-in" : "/console/"}?next=${encodeURIComponent(targetNext)}`, {
-      headers: { "Cache-Control": "no-store" }, cookies: Cookies.fromSetCookie(headers.getSetCookie()),
+      headers: noStore, cookies: Cookies.fromSetCookie(headers.getSetCookie()),
     });
   }
 
   // Canonical trailing slash for the SPA root
-  if (pathname === "/ops" && (request.method === "GET" || request.method === "HEAD")) {
-    return HttpServerResponse.redirect(`/ops/${search}`, {
-      status: 308,
-      headers: { "Cache-Control": "no-store" },
-    });
+  if (pathname === "/ops" && isRead) {
+    return HttpServerResponse.redirect(`/ops/${search}`, { status: 308, headers: noStore });
   }
 
   // ---- 1. Ops API proxy (/ops/api/* -> env.V2 /v2/admin/ops/*) ----
   if (isApi || isMcp) {
     const adminSecret = secrets.admin && Redacted.value(secrets.admin);
     if (!adminSecret) {
-      return jsonResponse(
-        { error: "ops_unconfigured" },
-        { status: 503, headers: { "Cache-Control": "no-store" } },
-      );
+      return jsonResponse({ error: "ops_unconfigured" }, { status: 503, headers: noStore });
     }
     const secFetchSite = request.headers.get("sec-fetch-site");
     if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
-      return jsonResponse({ error: "cross_site" }, { status: 403, headers: { "Cache-Control": "no-store" } });
+      return jsonResponse({ error: "cross_site" }, { status: 403, headers: noStore });
     }
     // Reading MCP reports remains available without a browser CSRF header. Tools which
     // change state separately check this capability before dispatching any mutation.
     if (isMcp) return handleOpsMcpRequest(request, env, auth.viewer,
       auth.method === "admin_key" || auth.method === "oauth" || isSameOriginMutation(request, url));
-    const isRead = request.method === "GET" || request.method === "HEAD";
     if (!isRead && auth.method !== "admin_key" && !isSameOriginMutation(request, url)) {
       return jsonResponse(
         { error: "forbidden", message: "Cross-origin ops mutation rejected" },
-        { status: 403, headers: { "Cache-Control": "no-store" } },
+        { status: 403, headers: noStore },
       );
     }
 
-    const rawTail =
-      rawPathname === "/ops/api" || rawPathname.startsWith("/ops/api/")
-        ? rawPathname.slice("/ops/api".length)
-        : pathname.slice("/ops/api".length);
-    const tail =
-      pathname === "/ops/api" || pathname.startsWith("/ops/api/")
-        ? pathname.slice("/ops/api".length)
-        : rawTail;
-    const rawTarget = resolveSafeProxyTarget(`/v2/admin/ops${rawTail}`, "/v2/admin/ops", search, url.origin);
-    const targetUrl = resolveSafeProxyTarget(`/v2/admin/ops${tail}`, "/v2/admin/ops", search, url.origin);
-    if (!rawTarget || !targetUrl) {
-      return jsonResponse({ error: "invalid_path" }, { status: 400, headers: { "Cache-Control": "no-store" } });
-    }
-    const forwardHeaders = new Headers();
-    forwardHeaders.set("X-Admin-Key", adminSecret);
-    forwardHeaders.set("X-Ops-Viewer", auth.viewer);
-    for (const name of ["accept", "content-type"]) {
-      const value = request.headers.get(name);
-      if (value) forwardHeaders.set(name, value);
-    }
+    const target = resolveProxyTarget(pathname, rawPathname, "/ops/api", "/v2/admin/ops", url);
+    if (!target) return jsonResponse({ error: "invalid_path" }, { status: 400, headers: noStore });
+    const forwardHeaders = proxyHeaders(request, { "X-Admin-Key": adminSecret, "X-Ops-Viewer": auth.viewer }, ["accept", "content-type"]);
 
     const upstream = await env.V2.fetch(
-      new Request(targetUrl, {
+      new Request(target.targetUrl, {
         method: request.method,
         headers: forwardHeaders,
         body: isRead ? undefined : await Effect.runPromise(httpRequest.arrayBuffer),
@@ -467,30 +418,23 @@ async function routeOps(
     const outHeaders = new Headers(upstream.headers);
     outHeaders.set("Cache-Control", "no-store");
     outHeaders.set("X-Content-Type-Options", "nosniff");
-    return new Response(upstream.body, {
-      status: upstream.status,
-      statusText: upstream.statusText,
-      headers: outHeaders,
-    });
+    return withResponseHeaders(upstream, outHeaders);
   }
 
   // ---- 2. Ops SPA HTML (/ops/ and /ops/*) ----
-  if (request.method !== "GET" && request.method !== "HEAD") {
-    return jsonResponse({ error: "method_not_allowed" }, { status: 405, headers: { "Cache-Control": "no-store" } });
-  }
-  if (!env.ASSETS) {
-    return jsonResponse({ error: "ops_unavailable" }, { status: 503, headers: { "Cache-Control": "no-store" } });
+  if (!isRead) {
+    return jsonResponse({ error: "method_not_allowed" }, { status: 405, headers: noStore });
   }
 
-  const assetRes = await env.ASSETS.fetch(new Request(new URL("/admin.html", url.origin), { method: "GET" }));
-  if (!assetRes.ok) {
-    return jsonResponse({ error: "ops_unavailable" }, { status: 503, headers: { "Cache-Control": "no-store" } });
+  const assetRes = await env.ASSETS?.fetch(new Request(new URL("/admin.html", url.origin), { method: "GET" }));
+  if (!assetRes?.ok) {
+    return jsonResponse({ error: "ops_unavailable" }, { status: 503, headers: noStore });
   }
 
   const html = injectAdminBase(await assetRes.text(), "/ops");
   const headers = {
     "Content-Type": "text/html; charset=utf-8",
-    "Cache-Control": "no-store",
+    ...noStore,
     ...OPS_SECURITY_HEADERS,
   };
   return request.method === "HEAD"

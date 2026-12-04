@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { useAsyncAction } from "@/hooks/use-async-action";
 import { CalendarClock, Clock, Loader2, Plus, Trash2 } from "lucide-react";
 import { ConfirmDialog } from "@/components/agent-dialogs";
 import { EmptyState, ErrorAlert } from "@/components/common";
@@ -195,8 +196,7 @@ function NewScheduleDialog({ open, onOpenChange, onCreate }: {
   const [interval, setIntervalValue] = useState("900");
   const [time, setTime] = useState("540");
   const [cron, setCron] = useState("0 9 * * 1");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
+  const { busy, error, setError, run } = useAsyncAction();
   const [missingPrompt, setMissingPrompt] = useState(false);
   const [now, setNow] = useState(Date.now);
   const zone = useMemo(localTimeZone, []);
@@ -235,16 +235,10 @@ function NewScheduleDialog({ open, onOpenChange, onCreate }: {
       return;
     }
     if (next === null) return;
-    setBusy(true);
-    setError(undefined);
-    try {
+    await run(async () => {
       await onCreate({ prompt: prompt.trim(), ...body });
       onOpenChange(false);
-    } catch (caught) {
-      setError((caught as Error).message);
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   return (

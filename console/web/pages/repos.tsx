@@ -1,4 +1,5 @@
 import { useMemo, useState, type FormEvent } from "react";
+import { useAsyncAction } from "@/hooks/use-async-action";
 import { ArrowLeft, Copy, FolderGit2, GitFork, Loader2, Plus, RotateCcw, Trash2 } from "lucide-react";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
@@ -43,20 +44,13 @@ function NameDialog({
   onSubmit: (name: string) => Promise<void>;
 }) {
   const [name, setName] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
+  const { busy, error, run } = useAsyncAction();
   async function submit(event: FormEvent) {
     event.preventDefault();
-    setBusy(true);
-    setError(undefined);
-    try {
+    await run(async () => {
       await onSubmit(name.trim());
       onClose();
-    } catch (caught) {
-      setError((caught as Error).message);
-    } finally {
-      setBusy(false);
-    }
+    });
   }
   return (
     <Dialog open onOpenChange={open => { if (!open) onClose(); }}>

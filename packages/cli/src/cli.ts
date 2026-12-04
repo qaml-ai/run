@@ -44,18 +44,6 @@ const promptKey = Effect.suspend(() => process.stdin.isTTY
 
 class CliIo extends Context.Service<CliIo, Io & { promptKey: typeof promptKey }>()("camelrun/cli/Io") {}
 
-const makeClient = CliConfigStore.use(store => Effect.succeed(
-  <A>(flags: { apiKey?: string; url?: string }, call: (api: CamelRun) => Promise<A>, credentials?: Credentials) => Effect.acquireUseRelease(
-    Effect.map(credentials ? Effect.succeed(credentials) : store.resolve(flags), ({ apiKey, url }) =>
-      new CamelRun({ apiKey: Redacted.value(apiKey), baseUrl: url })),
-    client => attempt(() => call(client)),
-    client => Effect.sync(() => client.close()),
-  ),
-));
-class CliClient extends Context.Service<CliClient, Effect.Success<typeof makeClient>>()("camelrun/cli/Client") {
-  static layer = Layer.effect(this, makeClient);
-}
-
 const textFlag = (name: string, description: string) =>
   Flag.String(name).pipe(Flag.withDescription(description), Flag.atLeast(0), Flag.map(values => values.at(-1)));
 const toggle = (name: string, description: string, alias?: string) => (alias ? Flag.Boolean(name).pipe(Flag.withAlias(alias)) : Flag.Boolean(name)).pipe(
@@ -91,10 +79,15 @@ const root = Command.make("camelrun").pipe(
 const commandContext = Effect.gen(function*() {
   const io = yield* CliIo;
   const flags = yield* root;
-  const client = yield* CliClient;
+  const store = yield* CliConfigStore;
   const json = flags.json || !io.tty;
   const print = (value: unknown, human?: () => string) => io.out(json || !human ? JSON.stringify(value, null, 2) : human());
-  const request = <A>(call: (api: CamelRun) => Promise<A>, credentials?: Credentials) => client(flags, call, credentials);
+  const request = <A>(call: (api: CamelRun) => Promise<A>, credentials?: Credentials) => Effect.acquireUseRelease(
+    Effect.map(credentials ? Effect.succeed(credentials) : store.resolve(flags), ({ apiKey, url }) =>
+      new CamelRun({ apiKey: Redacted.value(apiKey), baseUrl: url })),
+    client => attempt(() => call(client)),
+    client => Effect.sync(() => client.close()),
+  );
   return { flags, io, json, print, request };
 });
 
@@ -276,7 +269,7 @@ export function cliEffect(io: Io = defaultIo, argv?: readonly string[]): Effect.
   return run.pipe(
     Effect.provide(Layer.mergeAll(
       cliConfig, Layer.succeed(CliIo, { ...io, promptKey }),
-      CliClient.layer.pipe(Layer.provideMerge(CliConfigStore.layer(io.env))),
+      CliConfigStore.layer(io.env),
       CliOutput.layerPresenter({ present: event => Effect.sync(() => {
         if (event._tag === "Version") io.out(event.version);
         if (event._tag === "Help" && (event.reason === "Requested" || event.commandPath.length === 1)) {

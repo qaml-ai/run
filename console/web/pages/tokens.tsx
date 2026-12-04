@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { useAsyncAction } from "@/hooks/use-async-action";
 import { Check, Loader2, Plus, RotateCw, Trash2 } from "lucide-react";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
@@ -114,8 +115,7 @@ function CreateKeyDialog({ rotating, onClose, onCreated, onRevoke }: {
   const [access, setAccess] = useState<"full" | "limited">(limitedBefore ? "limited" : "full");
   const [scopes, setScopes] = useState<string[]>(limitedBefore ? rotating.scopes : DEFAULT_SCOPES);
   const [created, setCreated] = useState<{ token: string; scopes: string[] }>();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string>();
+  const { busy, error, run } = useAsyncAction();
   const [confirming, setConfirming] = useState(false);
   const [revoked, setRevoked] = useState(false);
   const [revokeError, setRevokeError] = useState<string>();
@@ -142,22 +142,16 @@ function CreateKeyDialog({ rotating, onClose, onCreated, onRevoke }: {
       revealFirstInvalid(event.currentTarget);
       return;
     }
-    setBusy(true);
-    setError(undefined);
-    // Scopes in the order the list shows them, so the table reads the same way.
-    const chosen = options.map(entry => entry.scope).filter(scope => scopes.includes(scope));
-    try {
+    await run(async () => {
+      // Scopes in the order the list shows them, so the table reads the same way.
+      const chosen = options.map(entry => entry.scope).filter(scope => scopes.includes(scope));
       const result = await api<{ token: string; scopes?: string[] }>("/v2/tokens", {
         method: "POST",
         body: limited ? { name: name.trim(), scopes: chosen } : { name: name.trim() },
       });
       setCreated({ token: result.token, scopes: result.scopes ?? (limited ? chosen : ["*"]) });
       onCreated();
-    } catch (caught) {
-      setError((caught as Error).message);
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   async function revokeOld() {

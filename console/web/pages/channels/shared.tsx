@@ -1,12 +1,13 @@
 import { useEffect, useState, type ComponentProps, type ReactNode } from "react";
 import {
-  AlertTriangle, ArrowUpRight, Check, ExternalLink, Eye, EyeOff, Globe, Link2, Mail, Send, Slack, type LucideIcon,
+  AlertTriangle, ArrowUpRight, Check, Copy, ExternalLink, Eye, EyeOff, Globe, Link2, Mail, Power, Send, Slack, Trash2, type LucideIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent } from "@/components/ui/collapsible";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { CopyButton } from "@/components/common";
+import type { RowMenuItem } from "@/components/row-menu";
 import {
   canonicalApiOrigin, isLegacyChannel, type Channel, type ChannelAccessMode, type ChannelAdapter, type ChannelLimits,
   type ChannelScope,
@@ -187,10 +188,28 @@ export function slackReachLine(channel: Channel, team: string) {
   }
 }
 
-/** "Copy link" in a channel's menus: its page here, `integrations/channels?channel=<id>`, to send a teammate. */
-export function copyLinkItem(channel: Channel) {
+/** Actions shared by the channel's row menu and details sheet. */
+export function channelMenuItems(channel: Channel, turn: (status: "active" | "disabled") => void, remove: () => void) {
+  const items: RowMenuItem[] = [];
+  if (switchable(channel)) {
+    items.push(channel.status === "active"
+      ? { label: "Turn off", description: offSentence(channel).replace("until you turn it on", "while it's off"), icon: <Power />, onSelect: () => turn("disabled") }
+      : { label: "Turn on", icon: <Power />, onSelect: () => turn("active") });
+  }
+  const link = botLink(channel);
+  const address = channel.adapter === "email" ? emailAddress(channel) : undefined;
+  if (link) items.push({ label: "Copy bot link", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(link) });
+  else if (address) items.push({ label: "Copy address", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(address) });
+  else if (channel.adapter === "http" || isLegacyChannel(channel)) {
+    const url = inboundUrl(channel);
+    items.push({ label: "Copy URL", icon: <Copy />, onSelect: () => void navigator.clipboard?.writeText(url) });
+  }
   const href = `${location.origin}/console/integrations/channels?channel=${encodeURIComponent(channel.id)}`;
-  return { label: "Copy link", description: "To this channel, here in the console.", icon: <Link2 />, onSelect: () => void navigator.clipboard?.writeText(href) };
+  items.push(
+    { label: "Copy link", description: "To this channel, here in the console.", icon: <Link2 />, onSelect: () => void navigator.clipboard?.writeText(href) },
+    { label: "Delete channel", description: "Stops it for good; its agents keep their conversations.", icon: <Trash2 />, destructive: true, onSelect: remove },
+  );
+  return items;
 }
 
 /**

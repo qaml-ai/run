@@ -36,6 +36,41 @@ import { ChannelView } from "./sheet";
 const limitsEdited = (limits: LimitInputs, from: LimitInputs) =>
   (Object.keys(from) as (keyof LimitInputs)[]).some(key => limits[key].trim() !== from[key]);
 
+const invalidLimits = (kind: Kind, limits: LimitInputs) =>
+  limitFields(kind).some(field => badLimit(limits[field.key]));
+
+function checkName(name: string, channels?: Channel[], except?: string) {
+  if (!name.trim()) return { error: "Give the channel a name.", clash: false };
+  const taken = takenName(name, channels, except);
+  return { error: taken ? `A channel named ${taken.name} already exists.` : undefined, clash: !!taken };
+}
+
+function NameField({ id, name, onChange, check, checked, placeholder, className }: {
+  id: string; name: string; onChange: (name: string) => void;
+  check: ReturnType<typeof checkName>; checked: boolean; placeholder?: string; className?: string;
+}) {
+  const error = checked || check.clash ? check.error : undefined;
+  return (
+    <Field id={id} label="Name" error={error} help="Only you see it, to tell channels apart.">
+      <Input id={id} autoComplete="off" spellCheck={false} placeholder={placeholder} className={className}
+        value={name} {...invalidProps(error, id)} onChange={event => onChange(event.target.value)} />
+    </Field>
+  );
+}
+
+function FormFooter({ busy, disabled, cancel, submitLabel }: {
+  busy: boolean; disabled: boolean; cancel: () => void; submitLabel: string;
+}) {
+  return (
+    <SheetFooter>
+      <Button type="button" variant="outline" onClick={cancel}>Cancel</Button>
+      <Button type="submit" disabled={busy || disabled}>
+        {busy && <Loader2 className="animate-spin" data-icon="inline-start" />}{submitLabel}
+      </Button>
+    </SheetFooter>
+  );
+}
+
 // ---- what answers: a definition, an agent's setup to copy, or no definition
 
 const NO_DEFINITION: DefinitionOption = { value: NONE, label: "No definition", meta: "default model, no instructions" };
@@ -107,10 +142,9 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
     || access.allow.trim() !== (channel.access?.allow ?? []).join(", ") || limitsEdited(limits, limitInputs(channel.limits))
     || !!botToken.trim() || !!signingSecret.trim();
   const guard = useSheetGuard(dirty, onClose, `Your edits to ${channel.name} haven't been saved.`, { busy });
-  const clash = name.trim() ? takenName(name, channels, channel.id) : undefined;
-  const nameError = !name.trim() ? "Give the channel a name." : clash ? `A channel named ${clash.name} already exists.` : undefined;
+  const nameCheck = checkName(name, channels, channel.id);
   const accessError = hasAccess ? accessProblem(access) : undefined;
-  const limitError = limitFields(kind).some(field => badLimit(limits[field.key])) ? "Limits are whole numbers from 1." : undefined;
+  const limitError = invalidLimits(kind, limits);
   const credentialError = kind === "slack" && !legacy && !!botToken.trim() !== !!signingSecret.trim()
     ? "Paste both the bot token and the signing secret." : undefined;
   // Empty sends nothing; what's pasted is checked before it's sent.
@@ -134,7 +168,7 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
     const form = event.currentTarget;
     setChecked(true);
     setRefused(undefined);
-    if (nameError || accessError || limitError || credentialError || tokenProblem || secretProblem) {
+    if (nameCheck.error || accessError || limitError || credentialError || tokenProblem || secretProblem) {
       if (limitError || credentialError || tokenProblem || secretProblem) setAdvanced(true);
       revealFirstInvalid(form);
       return;
@@ -201,16 +235,7 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
           </SheetHeader>
           <SheetBody>
             <ErrorAlert error={error} title="Nothing was saved" className="mb-0" />
-            <Field id="edit-channel-name" label="Name" error={checked ? nameError : clash ? nameError : undefined} help="Only you see it, to tell channels apart.">
-              <Input
-                id="edit-channel-name"
-                autoComplete="off"
-                spellCheck={false}
-                value={name}
-                {...invalidProps((checked && nameError) || clash, "edit-channel-name")}
-                onChange={event => setName(event.target.value)}
-              />
-            </Field>
+            <NameField id="edit-channel-name" name={name} onChange={setName} check={nameCheck} checked={checked} />
             <Field
               id="edit-channel-definition"
               label="Answers with"
@@ -286,12 +311,7 @@ export function EditChannelSheet({ channel, channels, definitions, onClose, onSa
               </Advanced>
             )}
           </SheetBody>
-          <SheetFooter>
-            <Button type="button" variant="outline" onClick={() => guard.confirm(onClose)}>Cancel</Button>
-            <Button type="submit" disabled={busy}>
-              {busy && <Loader2 className="animate-spin" data-icon="inline-start" />}Save
-            </Button>
-          </SheetFooter>
+          <FormFooter busy={busy} disabled={false} cancel={() => guard.confirm(onClose)} submitLabel="Save" />
         </form>
       </SheetContent>
     </Sheet>
@@ -406,15 +426,14 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
     return known ? known.slice(known.lastIndexOf("@") + 1) : undefined;
   }, [channels]);
 
-  const clash = name.trim() ? takenName(name, channels) : undefined;
-  const nameError = !name.trim() ? "Give the channel a name." : clash ? `A channel named ${clash.name} already exists.` : undefined;
+  const nameCheck = checkName(name, channels);
   const answerError = !definition ? "Pick what answers its messages: a definition, an agent's setup, or no definition." : undefined;
   const tokenProblem = kind === "telegram" ? credentialProblem(kind, "botToken", botToken, "Paste the bot token from @BotFather.") : undefined;
   const tokenError = (checked ? tokenProblem : undefined) ?? (refused?.field === "botToken" ? refused.message : undefined);
   const accessError = kind && !http ? accessProblem(access) : undefined;
   const replyError = http && replyUrl.trim() && !isHttpUrl(replyUrl) ? "Use a URL that starts with https://." : undefined;
-  const limitError = kind && limitFields(kind).some(field => badLimit(limits[field.key])) ? "Limits are whole numbers from 1." : undefined;
-  const invalid = !!(nameError || answerError || tokenProblem || accessError || replyError || limitError);
+  const limitError = kind && invalidLimits(kind, limits);
+  const invalid = !!(nameCheck.error || answerError || tokenProblem || accessError || replyError || limitError);
 
   // Anything typed or picked is an edit, a pasted token included, until the channel is made. Picking a kind alone isn't,
   // nor "No definition" when it's the only choice (it's picked for you). Once made, the Slack keys step reports its own.
@@ -661,18 +680,8 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
         </div>
         {kind && (
           <>
-            <Field id="channel-name" label="Name" error={checked ? nameError : clash ? nameError : undefined} help="Only you see it, to tell channels apart.">
-              <Input
-                id="channel-name"
-                autoComplete="off"
-                spellCheck={false}
-                placeholder={examplePlaceholder(kind, channels)}
-                className="scroll-mt-4"
-                value={name}
-                {...invalidProps((checked && nameError) || clash, "channel-name")}
-                onChange={event => setName(event.target.value)}
-              />
-            </Field>
+            <NameField id="channel-name" name={name} onChange={setName} check={nameCheck} checked={checked}
+              placeholder={examplePlaceholder(kind, channels)} className="scroll-mt-4" />
             {kind === "telegram" && (
               <Field
                 id="channel-bot-token"
@@ -786,12 +795,7 @@ export function NewChannelSheet({ starting, channels, definitions, agents, pairi
           </>
         )}
       </SheetBody>
-      <SheetFooter>
-        <Button type="button" variant="outline" onClick={() => guard.confirm(onClose)}>Cancel</Button>
-        <Button type="submit" disabled={busy || !kind}>
-          {busy && <Loader2 className="animate-spin" data-icon="inline-start" />}Add channel
-        </Button>
-      </SheetFooter>
+      <FormFooter busy={busy} disabled={!kind} cancel={() => guard.confirm(onClose)} submitLabel="Add channel" />
     </form>
   );
 

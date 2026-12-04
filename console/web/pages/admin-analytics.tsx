@@ -1,5 +1,5 @@
 "use client";
-import { Cause, Option, Schema } from "effect";
+import { Cause, Schema } from "effect";
 import { useMemo, useState } from "react";
 import { Activity, Users, CreditCard, Play, CalendarDays, RefreshCw, PlugZap, AlertCircle, MousePointerClick, Globe } from "lucide-react";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
@@ -9,6 +9,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Dialog as Sheet, DialogContent as SheetContent, DialogHeader as SheetHeader, DialogTitle as SheetTitle, DialogDescription as SheetDescription } from "@/components/ui/dialog";
 import { useOpsQuery } from "@/hooks/use-query-atom";
 import { ApiError } from "@/lib/effect-runtime";
+import { count } from "@/lib/ops";
 import type { AdminSignals } from "../../../shared/ops-types";
 import "./admin-analytics.css";
 import { AdminActivityTrend } from "./admin-activity-trend";
@@ -17,7 +18,6 @@ import { presetRange, rangeError, TIME_ZONE } from "@/lib/admin-range";
 import type { ReportRange, ReportRequest, JourneysReport, JourneyReport, JourneyRow, PagesReport } from "@/lib/admin-report-types";
 type SignalsReport = AdminSignals & {kind:"signals"};
 type ReportResult = SignalsReport | JourneysReport | JourneyReport | PagesReport;
-const count = (n: number) => new Intl.NumberFormat("en-US").format(n);
 const money = (n: number) => new Intl.NumberFormat("en-US", {style:"currency",currency:"USD"}).format(n/100);
 const date = (iso: string|null, time = false) => iso ? new Intl.DateTimeFormat("en-US", {timeZone:TIME_ZONE,month:"short",day:"numeric",year:"numeric",...(time?{hour:"numeric",minute:"2-digit"}: {})}).format(new Date(iso)) : "Not recorded";
 const calendarLabel = (range: ReportRange) => { const label = (value:string) => new Intl.DateTimeFormat("en-US",{timeZone:"UTC",month:"short",day:"numeric",year:"numeric"}).format(new Date(value+"T12:00:00Z")); return range.start_date===range.end_date?label(range.start_date):`${label(range.start_date)} – ${label(range.end_date)}`; };
@@ -33,12 +33,12 @@ const errorCopy: Record<string,{title:string;body:string}> = {
   account_deleted:{title:"This account has been erased",body:"Its journey is no longer available."},
   account_not_found:{title:"Journey unavailable",body:"This account is no longer available in reporting."},
 };
-const reportError = Schema.decodeUnknownOption(Schema.Struct({ error: Schema.Unknown }));
+const hasReportError = Schema.is(Schema.Struct({ error: Schema.Unknown }));
 function errorCode(error: unknown) {
   if (!(error instanceof ApiError)) return error instanceof Error ? error.message : "report_unavailable";
   if (error.status === 401) return "sign_in_required";
   if (error.status === 403) return "admin_required";
-  return String(Option.getOrUndefined(reportError(error.payload))?.error || "report_unavailable");
+  return hasReportError(error.payload) && error.payload.error ? String(error.payload.error) : "report_unavailable";
 }
 function useReport<T extends ReportResult>({ schema_version, kind, start_date, end_date, time_zone, account_ref, cursor }: ReportRequest, refresh: number) {
   const body = useMemo(() => kind === "signals" ? undefined : { schema_version, kind, start_date, end_date, time_zone, account_ref, cursor },

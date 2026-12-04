@@ -1,8 +1,7 @@
 import { Effect, Layer, Option, Schedule, Schema } from "effect";
 import * as Context from "effect/Context";
 import { FetchHttpClient, HttpBody, HttpClient, HttpClientRequest, HttpClientResponse, HttpMethod as HttpMethods, type HttpMethod } from "effect/http";
-import { CamelRunFailure } from "./errors.ts";
-import { parseJson } from "./json.ts";
+import { CamelRunFailure, runCamelRun } from "./errors.ts";
 import type { CamelRunOptions, FetchLike, ResponseLike } from "./types.ts";
 
 export const DEFAULT_BASE_URL = "https://run.camelai.com";
@@ -87,8 +86,8 @@ export function makeTransport(baseUrl: string, defaults: Record<string, string>,
 
   const requestJson = Effect.fn("CamelRun.requestJson")(function*(method: string, path: string, body?: unknown, init?: CamelRunRequestOptions) {
     const headers = { ...init?.headers };
-    const encoded = yield* Effect.try({
-      try: () => body === undefined ? undefined : JSON.stringify(body),
+    const encoded = body === undefined ? undefined : yield* Effect.try({
+      try: () => JSON.stringify(body),
       catch: (cause) => requestFailure(cause, "http_request_invalid"),
     });
     if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -96,7 +95,7 @@ export function makeTransport(baseUrl: string, defaults: Record<string, string>,
     return yield* Effect.tryPromise({
       try: async (): Promise<unknown> => {
         const text = await response.text();
-        return text ? parseJson(text) : {};
+        return text ? JSON.parse(text) : {};
       },
       catch: (cause) => requestFailure(cause, "http_response_invalid"),
     });
@@ -118,8 +117,11 @@ function fetchWeb(method: string, url: string, headers: Record<string, string>, 
     Effect.provide(FetchHttpClient.layer),
     Effect.provideService(HttpClient.TracerPropagationEnabled, false),
   );
-  return (signal ? send.pipe(Effect.provideService(FetchHttpClient.Fetch, (input, options) =>
-    globalThis.fetch(input, { ...options, signal: options?.signal ? AbortSignal.any([signal, options.signal]) : signal }))) : send).pipe(
+  const requestEffect = signal ? Effect.provideService(send, FetchHttpClient.Fetch, (input, options) => {
+    const combined = options?.signal ? AbortSignal.any([signal, options.signal]) : signal;
+    return globalThis.fetch(input, { ...options, signal: combined });
+  }) : send;
+  return requestEffect.pipe(
     Effect.map((response) => Option.getOrThrow(HttpClientResponse.toWeb(response))),
     Effect.mapError((error) => requestFailure(error.cause ?? error, error.reason._tag === "TransportError" ? "http_transport" : "http_request_invalid")),
   );
@@ -127,8 +129,7 @@ function fetchWeb(method: string, url: string, headers: Record<string, string>, 
 
 // Keep native fetch and JSON parse rejections on the Promise API.
 export function runRequest<A>(effect: Effect.Effect<A, CamelRunFailure>): Promise<A> {
-  return Effect.runPromise(Effect.mapError(effect, (error) =>
-    error.status !== undefined ? error.toCamelRunError() : error.cause));
+  return runCamelRun(effect, (error) => error.status !== undefined ? error.toCamelRunError() : error.cause);
 }
 
 export class CamelRunService extends Context.Service<CamelRunService, ReturnType<typeof makeTransport>>()(

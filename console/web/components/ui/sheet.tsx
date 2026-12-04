@@ -1,8 +1,7 @@
 import * as React from "react"
 import { Dialog as SheetPrimitive } from "@base-ui/react/dialog"
-import { XIcon } from "lucide-react"
 
-import { Button } from "@/components/ui/button"
+import { DialogDismiss } from "@/components/ui/dialog"
 import { useReturnFocus } from "@/lib/focus"
 import { cn } from "@/lib/utils"
 
@@ -20,10 +19,6 @@ function Sheet(props: SheetPrimitive.Root.Props) {
 
 function SheetTrigger(props: SheetPrimitive.Trigger.Props) {
   return <SheetPrimitive.Trigger data-slot="sheet-trigger" {...props} />
-}
-
-function SheetClose(props: SheetPrimitive.Close.Props) {
-  return <SheetPrimitive.Close data-slot="sheet-close" {...props} />
 }
 
 function SheetOverlay({ className, ...props }: Omit<SheetPrimitive.Backdrop.Props, "className"> & { className?: string }) {
@@ -79,15 +74,7 @@ function SheetContent({
         {...props}
       >
         {children}
-        {showCloseButton && (
-          <SheetPrimitive.Close
-            data-slot="sheet-close"
-            render={<Button variant="ghost" size="icon-sm" className="text-muted-foreground hover:text-foreground absolute top-4 right-4" />}
-          >
-            <XIcon />
-            <span className="sr-only">Close</span>
-          </SheetPrimitive.Close>
-        )}
+        {showCloseButton && <DialogDismiss slot="sheet-close" />}
       </SheetPrimitive.Popup>
     </SheetPrimitive.Portal>
   )
@@ -121,4 +108,4 @@ function SheetDescription({ className, ...props }: Omit<SheetPrimitive.Descripti
   return <SheetPrimitive.Description data-slot="sheet-description" className={cn("text-muted-foreground text-[13px]/5", className)} {...props} />
 }
 
-export { Sheet, SheetTrigger, SheetClose, SheetContent, SheetHeader, SheetBody, SheetFooter, SheetTitle, SheetDescription }
+export { Sheet, SheetTrigger, SheetContent, SheetHeader, SheetBody, SheetFooter, SheetTitle, SheetDescription }

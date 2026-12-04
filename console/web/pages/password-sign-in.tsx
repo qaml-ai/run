@@ -20,195 +20,134 @@ function finishSignIn(accepted: string | undefined, onSignedIn: () => void) {
   onSignedIn();
 }
 
-export function PasswordForm({
-  onSignedIn,
-  next,
-  secondary = false,
-  turnstileSiteKey,
-}: {
+interface PasswordFormProps {
   onSignedIn: () => void;
   next?: string;
   secondary?: boolean;
   turnstileSiteKey?: string | null;
-}) {
+}
+
+interface SignUpFormProps extends PasswordFormProps {
+  source?: SignupSource;
+  inviteCode?: string;
+}
+
+export function PasswordForm(props: PasswordFormProps) {
+  return <EmailAuthForm {...props} mode="signin" />;
+}
+
+export function SignUpForm(props: SignUpFormProps) {
+  return <EmailAuthForm {...props} mode="signup" />;
+}
+
+function EmailAuthForm({
+  mode, onSignedIn, next, source, secondary = false, turnstileSiteKey, inviteCode,
+}: SignUpFormProps & { mode: "signin" | "signup" }) {
+  const signup = mode === "signup";
+  const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
-  // The server turned the email and password down (not just an empty form).
   const [refused, setRefused] = useState(false);
   const [busy, setBusy] = useState(false);
   const [turnstileToken, setTurnstileToken] = useState("");
   const [challengeAttempt, setChallengeAttempt] = useState(0);
+  const emailId = signup ? "signup-email" : "email";
+  const passwordId = signup ? "signup-password" : "password";
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (!email.trim() || !password) {
+    if (signup) {
+      if (!email.trim() || password.length < MIN_PASSWORD) {
+        setError(email.trim() ? `Use a password of at least ${MIN_PASSWORD} characters.` : "Enter your email and a password.");
+        return;
+      }
+    } else if (!email.trim() || !password) {
       setError("Enter your email and password.");
       setRefused(false);
       return;
     }
     setBusy(true);
     setError("");
-    setRefused(false);
+    if (!signup) setRefused(false);
     try {
-      const result = await api<{ next?: string }>("/console/auth/password", {
-        method: "POST",
-        body: { email: email.trim(), password, ...(next ? { next } : {}), ...(turnstileSiteKey ? { turnstileToken } : {}) },
-      });
+      const challenge = turnstileSiteKey ? { turnstileToken } : {};
+      const redirect = next ? { next } : {};
+      const credentials = { email: email.trim(), password };
+      const body = signup ? {
+        ...credentials,
+        ...challenge,
+        ...(inviteCode ? { inviteCode } : {}),
+        ...(name.trim() ? { name: name.trim() } : {}),
+        ...redirect,
+        ...(source?.ref ? { ref: source.ref } : {}),
+        ...(source?.from ? { from: source.from } : {}),
+      } : { ...credentials, ...redirect, ...challenge };
+      const result = await api<{ next?: string }>(signup ? "/console/auth/signup" : "/console/auth/password", { method: "POST", body });
       finishSignIn(result.next && result.next === next ? result.next : undefined, onSignedIn);
     } catch (caught) {
       setError((caught as Error).message);
-      setRefused(true);
-      setPassword("");
+      if (!signup) {
+        setRefused(true);
+        setPassword("");
+      }
     } finally {
       setBusy(false);
       setChallengeAttempt(attempt => attempt + 1);
     }
   }
 
-  // An account made with GitHub or Google has no password: point back at those buttons when sign-in is refused.
+  // An account made with GitHub or Google may need to use those buttons to sign in.
   const errorDisplay = error && refused && secondary
     ? `${error} Signed up with GitHub or Google? Use those buttons above.`
     : error || undefined;
 
   return (
     <form onSubmit={submit} className="grid gap-4">
-      <ErrorAlert error={errorDisplay} title="Sign-in failed" className="mb-0" />
+      <ErrorAlert error={errorDisplay} title={signup ? "Sign-up failed" : "Sign-in failed"} className="mb-0" />
+      {signup && (
+        <div className="grid gap-1.5">
+          <Label htmlFor="signup-name" optional>Name</Label>
+          <Input
+            id="signup-name"
+            type="text"
+            autoComplete="name"
+            value={name}
+            onChange={event => setName(event.target.value)}
+          />
+        </div>
+      )}
       <div className="grid gap-1.5">
-        <Label htmlFor="email">Email</Label>
+        <Label htmlFor={emailId}>Email</Label>
         <Input
-          id="email"
+          id={emailId}
           type="email"
-          autoComplete="username"
+          autoComplete={signup ? "email" : "username"}
           value={email}
           onChange={event => setEmail(event.target.value)}
         />
       </div>
       <div className="grid gap-1.5">
-        <Label htmlFor="password">Password</Label>
+        <Label htmlFor={passwordId}>Password</Label>
         <Input
-          id="password"
+          id={passwordId}
           type="password"
-          autoComplete="current-password"
+          autoComplete={signup ? "new-password" : "current-password"}
           value={password}
           onChange={event => setPassword(event.target.value)}
         />
+        {signup && <p className="text-muted-foreground text-xs">At least {MIN_PASSWORD} characters.</p>}
       </div>
-      <Turnstile siteKey={turnstileSiteKey} action="signin" onToken={setTurnstileToken} resetKey={challengeAttempt} />
-      {/* Under GitHub and Google it's the plain second choice; alone, it's the primary. */}
+      <Turnstile siteKey={turnstileSiteKey} action={mode} onToken={setTurnstileToken} resetKey={challengeAttempt} />
       <Button
         size="lg"
         type="submit"
         variant={secondary ? "outline" : "default"}
         className="w-full"
-        disabled={busy}
+        disabled={busy || (signup && Boolean(turnstileSiteKey && !turnstileToken))}
       >
         {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}
-        Sign in with email
-      </Button>
-    </form>
-  );
-}
-
-export function SignUpForm({
-  onSignedIn,
-  next,
-  source,
-  secondary = false,
-  turnstileSiteKey,
-  inviteCode,
-}: {
-  onSignedIn: () => void;
-  next?: string;
-  source?: SignupSource;
-  /** GitHub and Google sit above it, so email is the second choice. */
-  secondary?: boolean;
-  turnstileSiteKey?: string | null;
-  inviteCode?: string;
-}) {
-  const [name, setName] = useState("");
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [turnstileToken, setTurnstileToken] = useState("");
-  const [challengeAttempt, setChallengeAttempt] = useState(0);
-
-  async function submit(event: FormEvent) {
-    event.preventDefault();
-    if (!email.trim() || password.length < MIN_PASSWORD) {
-      setError(email.trim() ? `Use a password of at least ${MIN_PASSWORD} characters.` : "Enter your email and a password.");
-      return;
-    }
-    setBusy(true);
-    setError("");
-    try {
-      const result = await api<{ next?: string }>("/console/auth/signup", {
-        method: "POST",
-        body: {
-          email: email.trim(),
-          password,
-          ...(turnstileSiteKey ? { turnstileToken } : {}),
-          ...(inviteCode ? { inviteCode } : {}),
-          ...(name.trim() ? { name: name.trim() } : {}),
-          ...(next ? { next } : {}),
-          ...(source?.ref ? { ref: source.ref } : {}),
-          ...(source?.from ? { from: source.from } : {}),
-        },
-      });
-      finishSignIn(result.next && result.next === next ? result.next : undefined, onSignedIn);
-    } catch (caught) {
-      setError((caught as Error).message);
-    } finally {
-      setBusy(false);
-      setChallengeAttempt(attempt => attempt + 1);
-    }
-  }
-
-  return (
-    <form onSubmit={submit} className="grid gap-4">
-      <ErrorAlert error={error || undefined} title="Sign-up failed" className="mb-0" />
-      <div className="grid gap-1.5">
-        <Label htmlFor="signup-name" optional>Name</Label>
-        <Input
-          id="signup-name"
-          type="text"
-          autoComplete="name"
-          value={name}
-          onChange={event => setName(event.target.value)}
-        />
-      </div>
-      <div className="grid gap-1.5">
-        <Label htmlFor="signup-email">Email</Label>
-        <Input
-          id="signup-email"
-          type="email"
-          autoComplete="email"
-          value={email}
-          onChange={event => setEmail(event.target.value)}
-        />
-      </div>
-      <div className="grid gap-1.5">
-        <Label htmlFor="signup-password">Password</Label>
-        <Input
-          id="signup-password"
-          type="password"
-          autoComplete="new-password"
-          value={password}
-          onChange={event => setPassword(event.target.value)}
-        />
-        <p className="text-muted-foreground text-xs">At least {MIN_PASSWORD} characters.</p>
-      </div>
-      <Turnstile siteKey={turnstileSiteKey} action="signup" onToken={setTurnstileToken} resetKey={challengeAttempt} />
-      <Button
-        size="lg"
-        type="submit"
-        variant={secondary ? "outline" : "default"}
-        className="w-full"
-        disabled={busy || Boolean(turnstileSiteKey && !turnstileToken)}
-      >
-        {busy && <Loader2 data-icon="inline-start" className="animate-spin" />}
-        Create account
+        {signup ? "Create account" : "Sign in with email"}
       </Button>
     </form>
   );

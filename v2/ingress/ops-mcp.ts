@@ -2,6 +2,7 @@ import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
 import { ADMIN_MAX_WINDOW_DAYS, ADMIN_TREND_MAX_DAYS, DAY_MS } from "../../shared/ops-types.ts";
 import { readResponseBytesBounded, ResponseTooLargeError } from "../worker/src/lib/egress.ts";
+import { jsonPost, noStore } from "./http.ts";
 import type { OpsEnv } from "./ops.ts";
 
 const integer = (minimum: number, maximum: number) => Schema.Int.check(Schema.isBetween({ minimum, maximum }));
@@ -21,7 +22,7 @@ const date = Schema.String.check(
   Schema.makeFilter((value: string) => Number.isFinite(Date.parse(`${value}T00:00:00Z`)) || "Invalid date"),
   Schema.isPattern(/^\d{4}-\d{2}-\d{2}$/u),
 );
-const empty = Schema.Record(Schema.String, Schema.Never);
+export const emptyToolInput = Schema.Record(Schema.String, Schema.Never);
 const windowInput = Schema.Struct({ days });
 const signalInput = Schema.Struct({
   start_date: optional(described(date, "First date, inclusive. Defaults to today in time_zone.")),
@@ -41,11 +42,9 @@ const opsMcp = {
 function createOpsMcpTools(env: OpsEnv, origin: string, viewer: string, canMutate: boolean): McpTool[] {
   const tools: McpTool[] = [];
   const upstreamHeaders = { "X-Admin-Key": env.ADMIN_SECRET!, "X-Ops-Viewer": viewer, Accept: "application/json" };
-  function register(name: string, description: string, inputSchema: Schema.Decoder<Record<string, unknown>>,
+  function register(name: string, description: string, inputSchema: ToolInput,
     path: string, readOnly: boolean, idempotent: boolean) {
-    tools.push(mcpTool(name, description, inputSchema, {
-      readOnlyHint: readOnly, destructiveHint: false, idempotentHint: idempotent, openWorldHint: false,
-    }, async (args) => {
+    tools.push(mcpTool(name, description, inputSchema, { readOnly, idempotent }, async (args) => {
       if (!readOnly && !canMutate) {
         return toolError("Browser mutations require the same-origin X-Agent-Runtime-Console header.");
       }
@@ -56,15 +55,10 @@ function createOpsMcpTools(env: OpsEnv, origin: string, viewer: string, canMutat
         }
       }
       try {
-        const upstream = await env.V2.fetch(new Request(target, readOnly
-          ? { method: "GET", headers: upstreamHeaders }
-          : { method: "POST", headers: { ...upstreamHeaders, "Content-Type": "application/json" }, body: JSON.stringify(args) }));
-        const body = await upstream.json();
-        return {
-          content: [{ type: "text" as const, text: JSON.stringify(body) }],
-          structuredContent: body,
-          ...(upstream.ok ? {} : { isError: true }),
-        };
+        const upstream = await env.V2.fetch(readOnly
+          ? new Request(target, { headers: upstreamHeaders })
+          : jsonPost(target, upstreamHeaders, args));
+        return toolJson(await upstream.json(), { isError: !upstream.ok });
       } catch {
         // Fetch errors can contain URLs or credentials. Do not return or log them.
         return toolError(readOnly ? `Unable to read the ${name} report.`
@@ -72,10 +66,10 @@ function createOpsMcpTools(env: OpsEnv, origin: string, viewer: string, canMutat
       }
     }));
   }
-  function report(name: string, description: string, input: Schema.Decoder<Record<string, unknown>>, path = name, idempotent = true) {
+  function report(name: string, description: string, input: ToolInput, path = name, idempotent = true) {
     register(name, description, input, path, true, idempotent);
   }
-  function action(name: string, path: string, description: string, input: Schema.Decoder<Record<string, unknown>>, idempotent: boolean) {
+  function action(name: string, path: string, description: string, input: ToolInput, idempotent: boolean) {
     register(name, description, input, path, false, idempotent);
   }
 
@@ -91,13 +85,13 @@ function createOpsMcpTools(env: OpsEnv, origin: string, viewer: string, canMutat
     end_date: optional(described(date, "Last UTC date, inclusive. Defaults to today.")),
   }));
   report("product-signals", "Signups, activations, payments and paying accounts, daily totals and activation coverage for an inclusive date range of at most 366 days. amount_minor is USD cents, not micros.", signalInput);
-  report("tenants", "Registered tenant IDs, names, account kinds, sign-in providers, email/login metadata and timestamps, including configured operator tenants.", empty);
+  report("tenants", "Registered tenant IDs, names, account kinds, sign-in providers, email/login metadata and timestamps, including configured operator tenants.", emptyToolInput);
   report("account", "One account's identity, limits (concurrency, rate limit, monthly cap, browser_session_limit: open Chromium sessions across its agents, default 20, and browser_sessions_open), balances, usage by model/day, agents, masked system-prompt previews, channels, counts (API keys, definitions, repos, schedules; volumes is a deprecated alias of repos), integration counts and MCP clients. Money is integer USD micros except monthly_cap_usd, which is USD. Provider names are returned without credentials.", Schema.Struct({
     tenant: described(opsId, "Account (tenant) ID from tenants or another ops report."),
     days,
   }));
-  report("invites", "Signup invites with expiry, remaining uses and revocation state. Secret codes are returned only when minted.", empty);
-  report("legacy-github-inventory", "Read-only count of legacy GitHub accounts that have a username alias but no immutable provider ID.", empty);
+  report("invites", "Signup invites with expiry, remaining uses and revocation state. Secret codes are returned only when minted.", emptyToolInput);
+  report("legacy-github-inventory", "Read-only count of legacy GitHub accounts that have a username alias but no immutable provider ID.", emptyToolInput);
   const tenantId = opsId;
   report("account_agents", "One account's agents with run counts by status and the newest runs' outcomes (status, error code, tool call and error counts, files changed, cost in USD). No prompts, answers or tool output; use transcript for those.", Schema.Struct({
     tenantId: described(opsId, "Account (tenant) ID."),
@@ -153,18 +147,15 @@ export async function handleOpsMcpRequest(request: Request, env: OpsEnv, viewer:
   const origin = new URL(request.url).origin;
   const requestOrigin = request.headers.get("origin");
   if (requestOrigin && requestOrigin !== origin) {
-    return Response.json({ error: "cross_site" }, { status: 403, headers: { "Cache-Control": "no-store" } });
+    return Response.json({ error: "cross_site" }, { status: 403, headers: noStore });
   }
   if (request.method !== "POST") {
-    return Response.json({ error: "method_not_allowed" }, {
-      status: 405,
-      headers: { Allow: "POST", "Cache-Control": "no-store" },
-    });
+    return Response.json({ error: "method_not_allowed" }, { status: 405, headers: { ...noStore, Allow: "POST" } });
   }
 
   // Each request owns its server and transport. No session or SSE listener is retained.
   return handleMcpPost(request, opsMcp, createOpsMcpTools(env, origin, viewer, canMutate), {
-    "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+    ...noStore, "X-Content-Type-Options": "nosniff",
   });
 }
 
@@ -198,7 +189,6 @@ const decodeInitialize = Schema.decodeUnknownResult(Schema.Struct({
 const decodeToolCall = Schema.decodeUnknownResult(Schema.Struct({
   name: Schema.String, arguments: optional(object), task: optional(Schema.Struct({ ttl: optional(Schema.Finite) })),
 }));
-const decodeJson = Schema.decodeUnknownResult(Schema.fromJsonString(Schema.Unknown));
 const isObject = Schema.is(object);
 
 interface McpTool {
@@ -211,15 +201,25 @@ interface McpTool {
   }>;
 }
 
+type ToolInput = Schema.Decoder<Record<string, unknown>>;
+
 export function toolError(text: string) {
   return { content: [{ type: "text" as const, text }], isError: true };
+}
+
+export function toolJson(body: unknown, options?: { text?: string; isError?: boolean }) {
+  return {
+    content: [{ type: "text" as const, text: options?.text ?? JSON.stringify(body) }],
+    structuredContent: body,
+    ...(options?.isError ? { isError: true } : {}),
+  };
 }
 
 export function mcpTool<T extends Record<string, unknown>>(
   name: string,
   description: string,
   schema: Schema.Decoder<T>,
-  annotations: { readOnlyHint: boolean; destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean },
+  flags: { readOnly: boolean; destructive?: boolean; idempotent: boolean },
   run: (args: T) => ReturnType<McpTool["invoke"]>,
 ): McpTool {
   const decode = Schema.decodeUnknownResult(schema, { ...strict, errors: "all" });
@@ -237,6 +237,10 @@ export function mcpTool<T extends Record<string, unknown>>(
         }
       }
       const inputSchema = { ...object, properties, additionalProperties: false };
+      const annotations = {
+        readOnlyHint: flags.readOnly, destructiveHint: flags.destructive ?? false,
+        idempotentHint: flags.idempotent, openWorldHint: false,
+      };
       return { name, description, inputSchema, annotations, execution: { taskSupport: "forbidden" } };
     },
     async invoke(args) {
@@ -296,16 +300,14 @@ export async function handleMcpPost(request: Request, server: McpServerInfo, too
   }
   const tooLarge = () => error(413, -32000, `Payload Too Large: Request body must not exceed ${maxBodyBytes} bytes`);
   if (Number(request.headers.get("content-length")) > maxBodyBytes) return tooLarge();
-  let text: string;
+  let json: unknown;
   try {
     const bytes = await readResponseBytesBounded(new Response(request.body), maxBodyBytes);
-    text = new TextDecoder().decode(bytes);
+    json = JSON.parse(new TextDecoder().decode(bytes));
   } catch (cause) {
     return cause instanceof ResponseTooLargeError ? tooLarge() : error(400, -32700, "Parse error: Invalid JSON");
   }
-  const json = decodeJson(text);
-  if (json._tag === "Failure") return error(400, -32700, "Parse error: Invalid JSON");
-  const batch = Array.isArray(json.success) ? json.success : [json.success];
+  const batch = Array.isArray(json) ? json : [json];
   if (batch.length > maxBatchSize) return error(400, -32600, `Invalid Request: Batch must not exceed ${maxBatchSize} messages`);
   const messages = decodeMessages(batch);
   if (messages._tag === "Failure") return error(400, -32700, "Parse error: Invalid JSON-RPC message");

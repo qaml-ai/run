@@ -1,4 +1,3 @@
-import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { ApiError, request } from "@/lib/effect-runtime";
@@ -21,8 +20,9 @@ export type OpsError = "sign_in_required" | "unavailable" | "not_released" | "no
  * Answers already read, by path and refresh: a tab opened again shows what it showed, and two parts of the page asking
  * for the same figures (the header and the Growth tab) share one request. Refresh asks again.
  */
-const answers = new Map<string, Promise<unknown>>();
-const settled = new Map<string, unknown>();
+type Answer = { data: unknown; error?: never } | { data?: never; error: OpsError };
+type CachedAnswer = { pending: Promise<Answer>; settled?: { data: unknown } };
+const answers = new Map<string, CachedAnswer>();
 
 /** What the header shows: whether anything is loading, and when figures last arrived. */
 let activity = { loading: 0, updated: null as number | null };
@@ -38,7 +38,6 @@ export function useOpsActivity() {
 /** Forgets every answer (tests start clean). */
 export function resetOps() {
   answers.clear();
-  settled.clear();
   activity = { loading: 0, updated: null };
 }
 
@@ -58,10 +57,6 @@ export async function opsMutate<T>(path: string, body: Record<string, unknown>, 
   return value;
 }
 
-class OpsFailure extends Error {
-  constructor(readonly code: OpsError) { super(code); }
-}
-
 const isAccountNotFound = Schema.is(Schema.Struct({ error: Schema.Literal("account_not_found") }));
 
 function opsError(error: unknown): OpsError {
@@ -72,24 +67,32 @@ function opsError(error: unknown): OpsError {
   return "unavailable";
 }
 
-function read<T>(key: string, path: string): Promise<T> {
-  let answer = answers.get(key) as Promise<T> | undefined;
-  if (answer) return answer;
+function read(key: string, path: string) {
+  const cached = answers.get(key);
+  if (cached) return cached.pending;
   emit({ loading: activity.loading + 1 });
-  answer = request<T>(opsUrl(path), { cache: "no-store", response: "json" })
-    .then(({ value: data }) => {
-      settled.set(key, data);
-      emit({ loading: activity.loading - 1, updated: Date.now() });
-      return data;
-    })
-    .catch(error => {
-      // A failure is not kept: the next look asks again.
-      answers.delete(key);
-      emit({ loading: activity.loading - 1 });
-      throw new OpsFailure(opsError(error));
-    });
+  const answer: CachedAnswer = {
+    pending: request<unknown>(opsUrl(path), { cache: "no-store", response: "json" }).then(
+      ({ value: data }) => {
+        const settled = { data };
+        if (answers.get(key) === answer) {
+          answer.settled = settled;
+          emit({ loading: activity.loading - 1, updated: Date.now() });
+        }
+        return settled;
+      },
+      (error): Answer => {
+        // A failure is not kept: the next look asks again.
+        if (answers.get(key) === answer) {
+          answers.delete(key);
+          emit({ loading: activity.loading - 1 });
+        }
+        return { error: opsError(error) };
+      },
+    ),
+  };
   answers.set(key, answer);
-  return answer;
+  return answer.pending;
 }
 
 /**
@@ -98,22 +101,25 @@ function read<T>(key: string, path: string): Promise<T> {
  */
 export function useOps<T>(path: string | undefined, refresh = 0) {
   const key = path ? `${path}#${refresh}` : "";
-  const [state, setState] = useState<{ key: string; data?: T; error?: OpsError }>(() =>
-    settled.has(key) ? { key, data: settled.get(key) as T } : { key: "" });
+  const settled = answers.get(key)?.settled;
+  const [state, setState] = useState<{ key: string; data?: unknown; error?: OpsError }>(() =>
+    settled ? { key, ...settled } : { key: "" });
   useEffect(() => {
     if (!path) return;
-    if (settled.has(key)) { setState({ key, data: settled.get(key) as T }); return; }
+    const cached = answers.get(key)?.settled;
+    if (cached) { setState({ key, ...cached }); return; }
     let live = true;
-    read<T>(key, path).then(
-      data => { if (live) setState({ key, data }); },
-      (error: OpsFailure) => { if (live) setState(previous => ({ key, data: previous.data, error: error.code })); },
-    );
+    read(key, path).then(result => {
+      if (live) setState(previous => result.error
+        ? { key, data: previous.data, error: result.error }
+        : { key, data: result.data });
+    });
     return () => { live = false; };
   }, [key, path]);
   const current = state.key === key;
   // A failure of the figures asked for now hides the ones from before: they would be another range's.
   const error = current ? state.error : undefined;
-  const data = error ? undefined : state.data;
+  const data = error ? undefined : state.data as T | undefined;
   const loading = !!key && !current, stale = loading && data !== undefined;
   /** `state` is what a Panel needs: whether there are figures to show, and why not. */
   return { data, error, loading, stale, state: { ready: data !== undefined, loading, stale, error } };
@@ -181,13 +187,12 @@ export const TABS = Tab.literals;
 export type OpsTab = typeof Tab.Type;
 export const RANGES = [7, 30, 90] as const;
 export type OpsRange = typeof RANGES[number];
-const decodeDays = Schema.decodeUnknownOption(Schema.Literals(["7", "30", "90"]).transform(RANGES));
 
 /** The page's address: which tab, and how many days, so a view can be linked. */
 export function readView(search: string): { tab: OpsTab; days: OpsRange } {
   const params = new URLSearchParams(search);
   const tab = params.get("tab");
-  const days = Option.getOrElse(decodeDays(params.get("days")), () => 30 as const);
+  const days = RANGES.find(range => String(range) === params.get("days")) ?? 30;
   return { tab: isTab(tab) ? tab : "growth", days };
 }
 
