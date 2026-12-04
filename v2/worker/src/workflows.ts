@@ -41,6 +41,8 @@ export interface WorkflowSandboxConfig {
   timeoutMs?: number;
   interruptBudget?: number;
   memoryLimitBytes?: number;
+  /** Tests only: a lower per-call `wf.sleep` maximum than WF_SLEEP_MAX_MS, so the clamp is tested without a 10 s wait. */
+  sleepMaxMs?: number;
 }
 
 /** The longest one `wf.sleep` call waits. */
@@ -174,7 +176,7 @@ export async function executeAgentWorkflow(
         // One call waits at most WF_SLEEP_MAX_MS; the script's 120-second sandbox budget bounds the total. The result
         // says how long it really waited, and `requestedMs` when that was more than the maximum.
         const requested = Math.max(0, Number(payload.ms ?? 0) || 0);
-        const ms = Math.min(WF_SLEEP_MAX_MS, requested);
+        const ms = Math.min(sandboxConfig.sleepMaxMs ?? WF_SLEEP_MAX_MS, requested);
         return runCached(scopePrefix, "sleep", { ms }, async () => {
           const started = Date.now();
           if (ms > 0) {

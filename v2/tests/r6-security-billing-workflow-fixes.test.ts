@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { createServer } from "node:http";
 import { registerHooks } from "node:module";
 import { after, describe, it } from "node:test";
@@ -1203,6 +1203,13 @@ describe("B7: workflow nested cached step replay and wf.agent() reentrant deadlo
 
   it("wf.sleep waits the time it reports, up to WF_SLEEP_MAX_MS per call, and says when it shortened a request", async () => {
     const { WF_SLEEP_MAX_MS } = await import("../worker/src/workflows.ts");
+    // A timer can fire up to about 1 ms early as measured by Date.now() (libuv rounds its monotonic clock to whole
+    // milliseconds); CI once saw sleptMs 9999 for a 10 000 ms wait. Allow that much, and no more.
+    const TIMER_SLACK_MS = 2;
+    // The clamp is tested at a lowered maximum so the test waits about 1.3 s instead of 12.5 s; the last part checks
+    // that without the override a call is clamped to WF_SLEEP_MAX_MS.
+    const maxMs = 1_000;
+    const shortMs = 300;
     const cache = new Map<string, unknown>();
     const callbacks = {
       getCachedStep: (scope: string, key: string) => cache.get(`${scope}:${key}`),
@@ -1214,17 +1221,19 @@ describe("B7: workflow nested cached step replay and wf.agent() reentrant deadlo
       runCommitStep: async () => ({ commit: "c1" }),
       runToolStep: async () => ({}),
     };
-    const code = `
+    const code = (longMs: number) => `
       const t0 = Date.now();
-      const short = await wf.sleep(2500);
+      const short = await wf.sleep(${shortMs});
       const t1 = Date.now();
-      const long = await wf.sleep(${WF_SLEEP_MAX_MS + 5_000});
+      const long = await wf.sleep(${longMs});
       const t2 = Date.now();
       const none = await wf.sleep(-3);
       return { short, long, none, shortElapsed: t1 - t0, longElapsed: t2 - t1 };
     `;
-    const run = await executeAgentWorkflow("wf_sleep_1", "wf:sleep-reported", code, callbacks, {
+    const longMs = maxMs + 5_000;
+    const run = await executeAgentWorkflow("wf_sleep_1", "wf:sleep-reported", code(longMs), callbacks, {
       remote: makeInProcessCodemodeRemote,
+      sleepMaxMs: maxMs,
     });
     assert.equal(run.status, "completed", run.error?.message);
     const r = run.result as {
@@ -1234,26 +1243,48 @@ describe("B7: workflow nested cached step replay and wf.agent() reentrant deadlo
       shortElapsed: number;
       longElapsed: number;
     };
-    // Before: the wait was capped at 2 s while the result reported the full request.
-    assert.ok(r.short.sleptMs >= 2500, `sleptMs ${r.short.sleptMs}`);
-    assert.ok(r.shortElapsed >= 2500, `the script waited ${r.shortElapsed} ms`);
-    assert.ok(r.short.sleptMs <= r.shortElapsed, "reported no more than the script saw");
+    // Before: the wait was capped at 2 s while the result reported the full request. Now the reported time is the
+    // measured wait: at least what was asked (less timer slack), and within what the script itself saw.
+    assert.ok(r.short.sleptMs >= shortMs - TIMER_SLACK_MS, `sleptMs ${r.short.sleptMs}`);
+    assert.ok(r.short.sleptMs <= r.shortElapsed, `reported ${r.short.sleptMs} ms, the script saw ${r.shortElapsed} ms`);
     assert.equal(r.short.requestedMs, undefined);
-    assert.ok(r.long.sleptMs >= WF_SLEEP_MAX_MS && r.long.sleptMs < WF_SLEEP_MAX_MS + 5_000, `sleptMs ${r.long.sleptMs}`);
-    assert.ok(r.longElapsed >= WF_SLEEP_MAX_MS);
-    assert.equal(r.long.requestedMs, WF_SLEEP_MAX_MS + 5_000);
+    // A request over the maximum waits the maximum, says so, and names what was asked.
+    assert.ok(r.long.sleptMs >= maxMs - TIMER_SLACK_MS, `sleptMs ${r.long.sleptMs}`);
+    assert.ok(r.long.sleptMs <= r.longElapsed, `reported ${r.long.sleptMs} ms, the script saw ${r.longElapsed} ms`);
+    assert.ok(r.longElapsed < longMs, `the script waited ${r.longElapsed} ms, the full request`);
+    assert.equal(r.long.requestedMs, longMs);
     assert.equal(r.none.requestedMs, undefined);
     assert.ok(r.none.sleptMs < 50);
+    assert.equal(run.stepsExecuted, 3);
 
     // A replay returns the cached results without waiting again.
     const started = Date.now();
-    const replay = await executeAgentWorkflow("wf_sleep_2", "wf:sleep-reported", code, callbacks, {
+    const replay = await executeAgentWorkflow("wf_sleep_2", "wf:sleep-reported", code(longMs), callbacks, {
       remote: makeInProcessCodemodeRemote,
+      sleepMaxMs: maxMs,
     });
     assert.equal(replay.status, "completed", replay.error?.message);
     assert.equal(replay.cachedSteps, 3);
+    assert.equal(replay.stepsExecuted, 0);
     assert.deepEqual((replay.result as typeof r).long, r.long);
-    assert.ok(Date.now() - started < 2_000, "a replayed sleep does not wait");
+    assert.ok(Date.now() - started < maxMs, "a replayed sleep does not wait");
+
+    // Without the override a call is clamped to WF_SLEEP_MAX_MS. The step key holds the clamped wait, so a cache that
+    // answers every lookup shows it without sleeping 10 s.
+    const keys: string[] = [];
+    const answering = {
+      ...callbacks,
+      getCachedStep: (_scope: string, key: string) => {
+        keys.push(key);
+        return { sleptMs: 0 };
+      },
+    };
+    const clamped = await executeAgentWorkflow("wf_sleep_3", "wf:sleep-default", code(WF_SLEEP_MAX_MS + 5_000), answering, {
+      remote: makeInProcessCodemodeRemote,
+    });
+    assert.equal(clamped.status, "completed", clamped.error?.message);
+    const sleepKey = (ms: number) => createHash("sha256").update(JSON.stringify({ ms })).digest("hex").slice(0, 16);
+    assert.deepEqual(keys, [`s0:sleep:${sleepKey(shortMs)}`, `s1:sleep:${sleepKey(WF_SLEEP_MAX_MS)}`, `s2:sleep:${sleepKey(0)}`]);
   });
 
   it("R7: replays parallel wf.step() and sibling branches without repeating completed side effects", async () => {
