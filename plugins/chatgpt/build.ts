@@ -170,7 +170,7 @@ const validatePackage = Effect.fn("ChatGptPlugin.validate")(function* (root: str
   // Review cases: five positive, three negative, naming tools the server has.
   const review = record(openai.review);
   const hostedMcp = readFileSync(new URL("../../v2/worker/src/hosted-mcp.ts", import.meta.url), "utf8");
-  const names = new Set(Array.from(hostedMcp.matchAll(/^\s*register\(\s*"([^"]+)"/gm), match => match[1]));
+  const names = new Set(Array.from(hostedMcp.matchAll(/^\s*(?:register|(?:read|add|destructive|upsert|external|externalDestructive)Tool)\(\s*"([^"]+)"/gm), match => match[1]));
   const cases = record(review.test_cases);
   const positive = Array.isArray(cases.positive) ? cases.positive.map(record) : [];
   const negative = Array.isArray(cases.negative) ? cases.negative.map(record) : [];

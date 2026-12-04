@@ -978,10 +978,13 @@ function parseSkillRecordJson(raw: string): SkillRecord | null {
  * Falls back to an in-memory map ONLY when `MEDIA_BUCKET` is absent in minimal unit test harnesses.
  */
 export class R2SkillStore {
-  constructor(
-    private readonly bucket?: R2Bucket,
-    private readonly meterEnv?: Pick<Env, "TENANT_DO">,
-  ) {}
+  private readonly bucket?: R2Bucket;
+  private readonly meterEnv?: Pick<Env, "TENANT_DO">;
+
+  constructor(bucket?: R2Bucket, meterEnv?: Pick<Env, "TENANT_DO">) {
+    this.bucket = bucket;
+    this.meterEnv = meterEnv;
+  }
 
   private memoryMap(tenantId: string): Map<string, SkillRecord> {
     let map = fallbackMemorySkills.get(tenantId);

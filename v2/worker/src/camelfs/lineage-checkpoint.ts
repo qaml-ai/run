@@ -90,8 +90,10 @@ const EXEC_LEASE_GRACE_MS = 120_000;
 export { MAX_EXEC_TIMEOUT_S } from "./container-daemon.ts";
 
 class CheckpointCasConflict extends Error {
-  constructor(readonly cause: ApiError) {
+  readonly cause: ApiError;
+  constructor(cause: ApiError) {
     super(cause.message);
+    this.cause = cause;
   }
 }
 

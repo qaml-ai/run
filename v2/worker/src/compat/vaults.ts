@@ -133,6 +133,7 @@ const CAS_ATTEMPTS = 5;
 /** Recover structured RPC errors for the Anthropic facade and direct callers. */
 export function vaultFailureCause(error: unknown): unknown {
   if (isDomainError(error)) return unwrapDomainError(error);
+  if (error instanceof Error && (error.name === "OpenAICompatError" || error.name === "CompatError")) return error;
   const fields = extractApiError(error);
   return fields && !(error instanceof ApiError) ? new ApiError(fields.status, fields.code, fields.message, fields) : error;
 }
