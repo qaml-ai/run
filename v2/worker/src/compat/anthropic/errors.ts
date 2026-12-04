@@ -22,30 +22,16 @@ const AnthropicErrorType = Schema.Literals([
 ]);
 export type AnthropicErrorType = typeof AnthropicErrorType.Type;
 
-const CompatErrorFields = Schema.Struct({
+export class CompatError extends Schema.TaggedError<CompatError>()("CompatError", {
   status: Schema.Number,
   type: AnthropicErrorType,
   message: Schema.String,
   /** More fields of the error object (`conflicting_memory_id`, `conflicting_path`). */
   extra: Schema.optionalKey(Schema.Record(Schema.String, Schema.String)),
-});
-type CompatErrorFields = typeof CompatErrorFields.Type;
+}) {}
 
-export class CompatError extends Schema.TaggedError<CompatError>()("CompatError", CompatErrorFields) {
-  constructor(fields: CompatErrorFields, options?: Schema.MakeOptions);
-  constructor(status: number, type: AnthropicErrorType, message: string, extra?: Record<string, string>);
-  constructor(
-    fields: CompatErrorFields | number,
-    typeOrOptions?: AnthropicErrorType | Schema.MakeOptions,
-    message?: string,
-    extra?: Record<string, string>,
-  ) {
-    if (typeof fields === "object") {
-      super(fields, typeof typeOrOptions === "object" ? typeOrOptions : undefined);
-    } else {
-      super({ status: fields, type: typeOrOptions as AnthropicErrorType, message: message!, ...(extra ? { extra } : {}) });
-    }
-  }
+export function compatError(status: number, type: AnthropicErrorType, message: string, extra?: Record<string, string>): CompatError {
+  return new CompatError({ status, type, message, ...(extra ? { extra } : {}) });
 }
 
 export class CompatOperationError extends Schema.TaggedError<CompatOperationError>()("CompatOperationError", {
@@ -75,15 +61,15 @@ export function runCompat<A>(effect: Effect.Effect<A, CompatFailure>): Promise<A
 }
 
 export function invalid(message: string): CompatError {
-  return new CompatError(400, "invalid_request_error", message);
+  return compatError(400, "invalid_request_error", message);
 }
 
 export function notSupported(what: string): CompatError {
-  return new CompatError(400, "invalid_request_error", `Not supported by the camelRun Managed Agents compatibility API: ${what}`);
+  return compatError(400, "invalid_request_error", `Not supported by the camelRun Managed Agents compatibility API: ${what}`);
 }
 
 export function notFound(kind: string, id: string): CompatError {
-  return new CompatError(404, "not_found_error", `${kind} '${id.slice(0, 128)}' not found`);
+  return compatError(404, "not_found_error", `${kind} '${id.slice(0, 128)}' not found`);
 }
 
 export function typeForStatus(status: number): AnthropicErrorType {

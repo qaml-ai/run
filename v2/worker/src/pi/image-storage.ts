@@ -51,7 +51,7 @@ export function storedPiImage(
   };
 }
 
-export const persistPiImageEffect = Effect.fn("PiImageStorage.persist")(function*(
+export const persistPiImage = Effect.fn("PiImageStorage.persist")(function*(
   image: ImageContent,
   tenantId: string,
   bucket?: R2Bucket,
@@ -73,11 +73,3 @@ export const persistPiImageEffect = Effect.fn("PiImageStorage.persist")(function
   });
   return storedPiImage(tenantId, { digest, size: bytes.length, contentType: mimeType });
 });
-
-export function persistPiImage(
-  image: ImageContent,
-  tenantId: string,
-  bucket?: R2Bucket,
-): Promise<ImageContent | TextContent> {
-  return Effect.runPromise(persistPiImageEffect(image, tenantId, bucket).pipe(Effect.mapError(error => error.cause)));
-}

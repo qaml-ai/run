@@ -14,11 +14,9 @@
  * Each step is an RPC into the agent's object, which may still run code from before these steps (deferred updates):
  * every step asks `agentDeletionSupport` first and refuses retryably until the object has them.
  */
-import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import type { AgentDO } from "./agent-do.ts";
 import { AGENT_DELETION_VERSION, type AgentDeletionRecord } from "./agent-deletion-record.ts";
-import { fromApiError, runApiEffect, ServiceUnavailableError } from "./effect/errors.ts";
 import { durableTask, durableTaskId, type DurableTaskStatus } from "./lib/durable-task.ts";
 import { getTenantStub, isMissingRpcMethod } from "./tenant-rpc.ts";
 import { ApiError, type Env, type RpcStub } from "./types.ts";
@@ -54,80 +52,59 @@ const agentDeletionStatusUrl = (agentId: string) => `/v2/agents/${encodeURICompo
 
 /** The object's capability, or a retryable refusal: code from before these steps has no such method. */
 export async function requireDeletionSupport(env: Env, agentId: string): Promise<void> {
-  return runApiEffect(requireDeletionSupportEffect(env, agentId));
+  let version: number;
+  try {
+    version = (await getAgentStub(env, agentId).agentDeletionSupport()).version;
+  } catch (error) {
+    if (!isMissingRpcMethod(error, "agentDeletionSupport")) throw error;
+    throw new ApiError(
+      503,
+      "agent_update_pending",
+      "This agent's object still runs the previous release, which cannot delete asynchronously; retry shortly",
+    );
+  }
+  if (!(version >= AGENT_DELETION_VERSION)) {
+    throw new ApiError(503, "agent_update_pending", `This agent's object runs deletion steps v${version}; v${AGENT_DELETION_VERSION} is needed. Retry shortly`);
+  }
 }
 
-const requireDeletionSupportEffect = Effect.fn("AgentDeletion.requireSupport")(function*(env: Env, agentId: string) {
-  const version = yield* Effect.tryPromise({
-    try: async () => (await getAgentStub(env, agentId).agentDeletionSupport()).version,
-    catch: (error) => {
-      if (!isMissingRpcMethod(error, "agentDeletionSupport")) throw error;
-      return new ServiceUnavailableError({
-        code: "agent_update_pending",
-        message: "This agent's object still runs the previous release, which cannot delete asynchronously; retry shortly",
-      });
-    },
-  });
-  if (!(version >= AGENT_DELETION_VERSION)) {
-    return yield* new ServiceUnavailableError({
-      code: "agent_update_pending",
-      message: `This agent's object runs deletion steps v${version}; v${AGENT_DELETION_VERSION} is needed. Retry shortly`,
-    });
-  }
-});
 
-type DeletionInput = { tenantId: string; agentId: string; agentKey?: string | null };
+
 /**
  * Marks the agent deleting and starts (or joins) its deletion. The engine is checked first, so an agent is never
  * marked deleting with nothing to finish it. A deletion whose retries ran out is restarted.
  */
 export async function startAgentDeletion(
   env: Env,
-  input: DeletionInput,
+  input: { tenantId: string; agentId: string; agentKey?: string | null },
 ): Promise<AgentDeletionStatus> {
-  return runApiEffect(startAgentDeletionEffect(env, input));
-}
-
-const startAgentDeletionEffect = Effect.fn("AgentDeletion.start")(function*(env: Env, input: DeletionInput) {
-  const task = yield* openDeletionTask(env);
-  yield* requireDeletionSupportEffect(env, input.agentId);
-  const deletionId = yield* Effect.promise(() => agentDeletionId(input.agentId));
-  const agent = getAgentStub(env, input.agentId);
-  const requestedAt = yield* Clock.currentTimeMillis;
-  const record = yield* Effect.promise(() => agent.beginDeletion({
-    v: 1, tenantId: input.tenantId, agentId: input.agentId, instanceId: deletionId, requestedAt,
-  }));
-  // Its channels turn off now, not when the index entry goes at the end (the agent already refuses their turns).
-  yield* Effect.promise(async () => {
-    try {
-      await getTenantStub(env, input.tenantId).disableAgentChannels(input.agentId);
-    } catch (error) {
-      // A TenantDO still on older code: the last step (deleteAgentIndex) turns them off.
-      if (!isMissingRpcMethod(error, "disableAgentChannels")) throw error;
-    }
+  const task = durableTask<AgentDeletionParams>(env, "agent_deletion");
+  await requireDeletionSupport(env, input.agentId);
+  const deletionId = await agentDeletionId(input.agentId);
+  const record = await getAgentStub(env, input.agentId).beginDeletion({
+    v: 1, tenantId: input.tenantId, agentId: input.agentId, instanceId: deletionId, requestedAt: Date.now(),
   });
+  // Its channels turn off now, not when the index entry goes at the end (the agent already refuses their turns).
+  try {
+    await getTenantStub(env, input.tenantId).disableAgentChannels(input.agentId);
+  } catch (error) {
+    // A TenantDO still on older code: the last step (deleteAgentIndex) turns them off.
+    if (!isMissingRpcMethod(error, "disableAgentChannels")) throw error;
+  }
   const params: AgentDeletionParams = {
     v: 1, tenantId: record.tenantId, agentId: record.agentId, agentKey: record.agentKey, requestedAt: record.requestedAt,
   };
-  const started = yield* Effect.promise(() => task.start(deletionId, params));
+  const started = await task.start(deletionId, params);
   let state: DurableTaskStatus | null = null;
   if (!started.created) {
-    state = yield* Effect.promise(() => task.status(deletionId));
+    state = await task.status(deletionId);
     if (state && (state.state === "errored" || state.state === "terminated")) {
-      yield* Effect.promise(() => task.restart(deletionId));
-      state = yield* Effect.promise(() => task.status(deletionId));
+      await task.restart(deletionId);
+      state = await task.status(deletionId);
     }
   }
   return render(structuredClone(record), state);
-});
-
-const openDeletionTask = Effect.fn("AgentDeletion.openTask")((env: Env) => Effect.try({
-  try: () => durableTask<AgentDeletionParams>(env, "agent_deletion"),
-  catch: (error) => {
-    if (error instanceof ApiError) return fromApiError(error);
-    throw error;
-  },
-}));
+}
 
 function render(record: AgentDeletionRecord, task: DurableTaskStatus | null): AgentDeletionStatus {
   const done = record.state === "deleted" || task?.state === "complete";
@@ -151,27 +128,21 @@ function render(record: AgentDeletionRecord, task: DurableTaskStatus | null): Ag
  * object still on code without the marker). Read from the agent's tombstone plus the Workflow instance.
  */
 export async function readAgentDeletion(env: Env, tenantId: string, agentId: string): Promise<AgentDeletionStatus | null> {
-  return runApiEffect(readAgentDeletionEffect(env, tenantId, agentId));
-}
-
-const readAgentDeletionEffect = Effect.fn("AgentDeletion.read")(function*(env: Env, tenantId: string, agentId: string) {
-  const result = yield* Effect.promise(async () => {
-    try {
-      return await getAgentStub(env, agentId).getDeletion();
-    } catch (error) {
-      if (isMissingRpcMethod(error, "getDeletion")) return null;
-      throw error;
-    }
-  });
-  if (!result || result.tenantId !== tenantId) return null;
-  const record = structuredClone(result);
+  let record: AgentDeletionRecord | null;
+  try {
+    record = await getAgentStub(env, agentId).getDeletion();
+  } catch (error) {
+    if (isMissingRpcMethod(error, "getDeletion")) return null;
+    throw error;
+  }
+  if (!record || record.tenantId !== tenantId) return null;
+  record = structuredClone(record);
   let task: DurableTaskStatus | null = null;
   if (record.state !== "deleted") {
-    const deletion = yield* openDeletionTask(env);
-    task = yield* Effect.promise(() => deletion.status(record.instanceId));
+    task = await durableTask(env, "agent_deletion").status(record.instanceId);
   }
   return render(record, task);
-});
+}
 
 /**
  * How long a compatibility facade waits for a deletion its vendor API reports as synchronous. The vendor object
@@ -185,20 +156,11 @@ export async function waitForAgentDeletion(
   read: (statusUrl: string) => Promise<AgentDeletionStatus>,
   maxMs = FACADE_DELETE_WAIT_MS,
 ): Promise<AgentDeletionStatus> {
-  return Effect.runPromise(waitForAgentDeletionEffect(first, read, maxMs));
-}
-
-const waitForAgentDeletionEffect = Effect.fn("AgentDeletion.wait")(function*(
-  first: AgentDeletionStatus,
-  read: (statusUrl: string) => Promise<AgentDeletionStatus>,
-  maxMs: number,
-) {
-  const until = (yield* Clock.currentTimeMillis) + maxMs;
+  const until = Date.now() + maxMs;
   let last = first;
-  while (last.status === "deleting" && (yield* Clock.currentTimeMillis) < until) {
-    yield* Effect.sleep(250);
-    const statusUrl = last.statusUrl;
-    last = yield* Effect.promise(() => read(statusUrl));
+  while (last.status === "deleting" && Date.now() < until) {
+    await Effect.runPromise(Effect.sleep(250));
+    last = await read(last.statusUrl);
   }
   return last;
-});
+}

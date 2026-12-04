@@ -1,12 +1,12 @@
 import * as Effect from "effect/Effect";
 import type { AgentDO } from "../agent-do.ts";
-import { NotFoundError, runApiEffect } from "../effect/errors.ts";
+import { ConflictError, NotFoundError, runApiEffect, type DomainError } from "../effect/errors.ts";
 import type { PiAgentEngine } from "../pi/agent-engine.ts";
-import type { MappedHistoryResult } from "../pi/migrate.ts";
+import { historyImportBatches, type LegacyCompactionRow, type MappedHistoryResult } from "../pi/migrate.ts";
 import { concreteModelId } from "../pi/models.ts";
 import { requestsDefaultModel } from "../starter-credit.ts";
 import { getTenantStub } from "../tenant-do.ts";
-import { ApiError, type AgentConfig, type Env, type StoredMessage, type RunRecord } from "../types.ts";
+import { type AgentConfig, type Env, type StoredMessage, type RunRecord } from "../types.ts";
 import { isTerminalRunStatus } from "./runs.ts";
 import { readRuntimeValue, writeRuntimeValue } from "./storage.ts";
 
@@ -19,28 +19,6 @@ interface SourceImportProgress {
   compacted: boolean;
   /** This agent's message count after the last recorded chunk; null before the append started. */
   count: number | null;
-}
-
-/**
- * Splits messages exactly as `PiAgentEngine.importV1Messages` batches them (100 rows or 2 MB, never before a tool
- * result), so each chunk passed to it commits in one transaction.
- */
-function importChunks(messages: readonly StoredMessage[]): StoredMessage[][] {
-  const chunks: StoredMessage[][] = [];
-  let current: StoredMessage[] = [];
-  let bytes = 0;
-  for (const msg of messages) {
-    const size = JSON.stringify(msg.content ?? {}).length;
-    if (current.length > 0 && msg.role !== "tool" && (current.length >= 100 || bytes + size > 2 * 1024 * 1024)) {
-      chunks.push(current);
-      current = [];
-      bytes = 0;
-    }
-    current.push(msg);
-    bytes += size;
-  }
-  if (current.length > 0) chunks.push(current);
-  return chunks;
 }
 
 export interface ImportHistoryInput {
@@ -84,7 +62,7 @@ export class AgentHistoryImport {
    */
   private readonly importHistory = Effect.fn("AgentHistory.import")(function*(
     this: AgentHistoryImport, cfg: AgentConfig, body: ImportHistoryInput,
-  ): Effect.fn.Return<ImportHistoryResult, NotFoundError> {
+  ): Effect.fn.Return<ImportHistoryResult, DomainError> {
     const messages = Array.isArray(body.messages) ? body.messages : [];
     const engine = this.host.engine();
 
@@ -105,7 +83,7 @@ export class AgentHistoryImport {
     if (sourceKey && !progress) {
       // This call writes fresh history (an empty agent, append: true or a source-only call), so it owns the source
       // append from here on. A non-append import onto existing history leaves it untracked (see below).
-      const existing = (yield* Effect.promise(() => engine.getMessageCount())) ?? 0;
+      const existing = (yield* engine.history.getMessageCount()) ?? 0;
       if (sourceOnly || body.append || existing === 0) {
         progress = { state: "pending", lastSeq: null, compacted: false, count: null };
         this.writeSourceImport(sourceKey, progress);
@@ -113,14 +91,14 @@ export class AgentHistoryImport {
     }
 
     const first = !sourceOnly || !body.appendFromAgentId
-      ? yield* Effect.promise(() => engine.importV1Messages(cfg, messages, {
+      ? yield* engine.importV1Messages(cfg, messages, {
           append: Boolean(body.append),
           compaction: body.compaction ?? null,
-        }))
+        })
       : {
           imported: 0,
           alreadyImported: false,
-          messageCount: (yield* Effect.promise(() => engine.getMessageCount())) ?? 0,
+          messageCount: (yield* engine.history.getMessageCount()) ?? 0,
         };
 
     let appendedFromSource = 0;
@@ -134,7 +112,7 @@ export class AgentHistoryImport {
       } else if (progress.state === "done") {
         sourceAppend = "already_appended";
       } else {
-        const out = yield* Effect.promise(() => this.appendSourceHistory(cfg, sourceId, sourceKey, progress, messageCount));
+        const out = yield* this.appendSourceHistory(cfg, sourceId, sourceKey, progress, messageCount);
         appendedFromSource = out.imported;
         messageCount = out.messageCount;
         sourceAppend = "appended";
@@ -165,19 +143,19 @@ export class AgentHistoryImport {
    * matches the recorded one (a chunk committed but its progress was not recorded, or a run added turns), it stops
    * with 409 rather than risk appending a message twice.
    */
-  private async appendSourceHistory(
+  private readonly appendSourceHistory = Effect.fn("AgentHistory.appendSource")(function*(
+    this: AgentHistoryImport,
     cfg: AgentConfig,
     sourceId: string,
     key: string,
     progress: SourceImportProgress,
     currentCount: number,
-  ): Promise<{ imported: number; messageCount: number }> {
+  ) {
     if (progress.count !== null && progress.count !== currentCount) {
-      throw new ApiError(
-        409,
-        "import_source_conflict",
-        `This agent has ${currentCount} messages but the interrupted append from source agent '${sourceId}' recorded ${progress.count}; it cannot be resumed without duplicating messages`,
-      );
+      return yield* new ConflictError({
+        code: "import_source_conflict",
+        message: `This agent has ${currentCount} messages but the interrupted append from source agent '${sourceId}' recorded ${progress.count}; it cannot be resumed without duplicating messages`,
+      });
     }
     const engine = this.host.engine();
     const sourceStub = this.host.source(sourceId);
@@ -185,7 +163,7 @@ export class AgentHistoryImport {
     let sourceCompaction: { id: string; upToSeq: number; summary: string } | null = null;
     let after = 0;
     for (let pageIdx = 0; pageIdx < 200; pageIdx++) {
-      const page = await sourceStub.getHistory({ after, limit: 500 });
+      const page = yield* Effect.promise(() => sourceStub.getHistory({ after, limit: 500 }));
       if (page.compaction) sourceCompaction = page.compaction;
       if (!page.messages.length) break;
       for (const m of page.messages) {
@@ -208,36 +186,36 @@ export class AgentHistoryImport {
     const state: SourceImportProgress = { ...progress, count: currentCount };
     this.writeSourceImport(key, state);
     const remaining = state.lastSeq === null ? collected : collected.filter((m) => m.seq > state.lastSeq!);
-    const commit = async (chunk: StoredMessage[], compaction: { id: string; upToSeq: number; summary: string; createdAt: number } | null) => {
-      const res = await engine.importV1Messages(cfg, chunk, { append: true, compaction });
+    const commit = Effect.fnUntraced(function*(this: AgentHistoryImport, chunk: StoredMessage[], compaction: LegacyCompactionRow | null) {
+      const res = yield* engine.importV1Messages(cfg, chunk, { append: true, compaction });
       imported += res.imported;
       messageCount = res.messageCount;
       if (chunk.length) state.lastSeq = chunk[chunk.length - 1]!.seq;
       if (compaction) state.compacted = true;
       state.count = res.messageCount;
       this.writeSourceImport(key, state);
-    };
+    }).bind(this);
     if (collected.length > 0) {
       const upTo = sourceCompaction?.upToSeq;
       const before = upTo === undefined ? remaining : remaining.filter((m) => m.seq <= upTo);
-      for (const chunk of importChunks(before)) await commit(chunk, null);
+      for (const chunk of historyImportBatches(before)) yield* commit(chunk, null);
       if (sourceCompaction) {
         const { id, upToSeq, summary } = sourceCompaction;
         const afterCompaction = remaining.filter((m) => m.seq > upToSeq);
-        const chunks = importChunks(afterCompaction);
+        const chunks = historyImportBatches(afterCompaction);
         if (!state.compacted) {
           const lastBefore = collected.findLast((m) => m.seq <= upToSeq);
-          await commit(chunks.shift() ?? [], {
+          yield* commit(chunks.shift() ?? [], {
             id, upToSeq, summary,
             createdAt: lastBefore?.createdAt ?? afterCompaction[0]?.createdAt ?? Date.now(),
           });
         }
-        for (const chunk of chunks) await commit(chunk, null);
+        for (const chunk of chunks) yield* commit(chunk, null);
       }
     }
     this.writeSourceImport(key, { ...state, state: "done" });
     return { imported, messageCount };
-  }
+  });
 }
 
 type MaterializeRunRecord = (runId: string) => RunRecord;

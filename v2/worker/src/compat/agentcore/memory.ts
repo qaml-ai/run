@@ -13,7 +13,7 @@ import * as Schema from "effect/Schema";
 import type { DomainError } from "../../effect/errors.ts";
 import type { RpcStub } from "../../types.ts";
 import { isObject, isString } from "../schema.ts";
-import { validation, notFound, AwsError, compatFailure } from "./errors.ts";
+import { agentCoreCall, validation, notFound, AwsError, compatFailure } from "./errors.ts";
 import { jsonBytes } from "./body.ts";
 import {
   decodeToken,
@@ -125,12 +125,8 @@ function memoryId(ctx: OpContext): string {
   return str(id, "memoryId", { min: 12, max: 112 });
 }
 
-function rpc<A>(call: () => Promise<A>, mapError = compatFailure) {
-  return Effect.tryPromise({ try: call, catch: mapError });
-}
-
 const requireMemory = Effect.fn("AgentCore.requireMemory")(function*(ctx: OpContext) {
-  const mem = yield* rpc(() => ctx.stub.getMemory(memoryId(ctx)));
+  const mem = yield* agentCoreCall(() => ctx.stub.getMemory(memoryId(ctx)));
   if (!mem) return yield* Effect.fail(notFound(`Memory ${ctx.params.memoryId} not found`));
   return mem;
 });
@@ -296,7 +292,7 @@ const createEvent = Effect.fn("AgentCore.createEvent")(function*(ctx: OpContext)
     throw new AwsError(413, "ValidationException", `Event (payload, metadata and branch) exceeds ${LIMITS.eventPayloadBytes} bytes`, "FieldValidationFailed");
   }
   const clientToken = b.clientToken === undefined ? undefined : str(b.clientToken, "clientToken", { min: 1, max: 256 });
-  const res = yield* rpc(() => ctx.stub.putEvent({
+  const res = yield* agentCoreCall(() => ctx.stub.putEvent({
     memoryId: memoryId(ctx), actorId, sessionId, eventId: newEventId(ts), eventTimestamp: ts, payload, branch, metadata, clientToken,
   }), mapLimit);
   if (!res) return yield* Effect.fail(memoryNotFound(ctx));
@@ -310,7 +306,7 @@ const listEvents = Effect.fn("AgentCore.listEvents")(function*(ctx: OpContext): 
   if (filter && isObj(filter.branch)) {
     branch = { name: str(filter.branch.name, "filter.branch.name", { min: 1, max: 100 }), includeParentBranches: filter.branch.includeParentBranches === true };
   }
-  const res = yield* rpc(() => ctx.stub.listEvents({
+  const res = yield* agentCoreCall(() => ctx.stub.listEvents({
     memoryId: memoryId(ctx),
     actorId: str(ctx.params.actorId, "actorId", { min: 1, max: 255 }),
     sessionId: str(ctx.params.sessionId, "sessionId", { min: 1, max: 100 }),
@@ -325,27 +321,27 @@ const listEvents = Effect.fn("AgentCore.listEvents")(function*(ctx: OpContext): 
 });
 
 const getEvent = Effect.fn("AgentCore.getEvent")(function*(ctx: OpContext): Effect.fn.Return<OpResult, AwsError | DomainError> {
-  const e = yield* rpc(() => ctx.stub.getEvent(memoryId(ctx), ctx.params.actorId!, ctx.params.sessionId!, ctx.params.eventId!));
+  const e = yield* agentCoreCall(() => ctx.stub.getEvent(memoryId(ctx), ctx.params.actorId!, ctx.params.sessionId!, ctx.params.eventId!));
   if (!e) return yield* Effect.fail(notFound(`Event ${ctx.params.eventId} not found`));
   return { status: 200, body: { event: eventOut(e) } };
 });
 
 const deleteEvent = Effect.fn("AgentCore.deleteEvent")(function*(ctx: OpContext): Effect.fn.Return<OpResult, AwsError | DomainError> {
   yield* requireMemory(ctx);
-  const ok = yield* rpc(() => ctx.stub.deleteEvent(memoryId(ctx), ctx.params.actorId!, ctx.params.sessionId!, ctx.params.eventId!));
+  const ok = yield* agentCoreCall(() => ctx.stub.deleteEvent(memoryId(ctx), ctx.params.actorId!, ctx.params.sessionId!, ctx.params.eventId!));
   if (!ok) return yield* Effect.fail(notFound(`Event ${ctx.params.eventId} not found`));
   return { status: 200, body: { eventId: ctx.params.eventId } };
 });
 
 const listActors = Effect.fn("AgentCore.listActors")(function*(ctx: OpContext): Effect.fn.Return<OpResult, AwsError | DomainError> {
-  const res = yield* rpc(() => ctx.stub.listActors(memoryId(ctx), cursor(ctx.body.nextToken), int(ctx.body.maxResults, "maxResults", 1, 100, 20)), mapLimit);
+  const res = yield* agentCoreCall(() => ctx.stub.listActors(memoryId(ctx), cursor(ctx.body.nextToken), int(ctx.body.maxResults, "maxResults", 1, 100, 20)), mapLimit);
   if (!res) return yield* Effect.fail(memoryNotFound(ctx));
   return { status: 200, body: withToken({ actorSummaries: res.actors.map((actorId) => ({ actorId })) }, res.nextToken) };
 });
 
 const listSessions = Effect.fn("AgentCore.listSessions")(function*(ctx: OpContext): Effect.fn.Return<OpResult, AwsError | DomainError> {
   const actorId = str(ctx.params.actorId, "actorId", { min: 1, max: 255 });
-  const res = yield* rpc(() => ctx.stub.listSessions(memoryId(ctx), actorId, cursor(ctx.body.nextToken), int(ctx.body.maxResults, "maxResults", 1, 100, 20)), mapLimit);
+  const res = yield* agentCoreCall(() => ctx.stub.listSessions(memoryId(ctx), actorId, cursor(ctx.body.nextToken), int(ctx.body.maxResults, "maxResults", 1, 100, 20)), mapLimit);
   if (!res) return yield* Effect.fail(memoryNotFound(ctx));
   return { status: 200, body: withToken({ sessionSummaries: res.sessions.map((s) => ({ sessionId: s.sessionId, actorId, createdAt: secs(s.createdAt) })) }, res.nextToken) };
 });
@@ -359,7 +355,7 @@ function nsFilter(b: JsonObject): { namespace?: string; namespacePath?: string }
 
 const listMemoryRecords = Effect.fn("AgentCore.listMemoryRecords")(function*(ctx: OpContext): Effect.fn.Return<OpResult, AwsError | DomainError> {
   const b = ctx.body;
-  const res = yield* rpc(() => ctx.stub.listRecords(memoryId(ctx), {
+  const res = yield* agentCoreCall(() => ctx.stub.listRecords(memoryId(ctx), {
     ...nsFilter(b),
     memoryStrategyId: b.memoryStrategyId === undefined ? undefined : str(b.memoryStrategyId, "memoryStrategyId", { min: 1, max: 100 }),
     metadataFilters: validateFilters(b.metadataFilters, "metadataFilters", "record"),
@@ -374,7 +370,7 @@ const retrieveMemoryRecords = Effect.fn("AgentCore.retrieveMemoryRecords")(funct
   const b = ctx.body;
   if (!isObj(b.searchCriteria)) return yield* Effect.fail(validation("searchCriteria is required"));
   const sc = b.searchCriteria;
-  const res = yield* rpc(() => ctx.stub.retrieveRecords(memoryId(ctx), {
+  const res = yield* agentCoreCall(() => ctx.stub.retrieveRecords(memoryId(ctx), {
     ...nsFilter(b),
     query: str(sc.searchQuery, "searchCriteria.searchQuery", { min: 1, max: 10_000 }),
     memoryStrategyId: sc.memoryStrategyId === undefined ? undefined : str(sc.memoryStrategyId, "searchCriteria.memoryStrategyId", { min: 1, max: 100 }),
@@ -388,13 +384,13 @@ const retrieveMemoryRecords = Effect.fn("AgentCore.retrieveMemoryRecords")(funct
 });
 
 const getMemoryRecord = Effect.fn("AgentCore.getMemoryRecord")(function*(ctx: OpContext): Effect.fn.Return<OpResult, AwsError | DomainError> {
-  const r = yield* rpc(() => ctx.stub.getRecord(memoryId(ctx), ctx.params.memoryRecordId!));
+  const r = yield* agentCoreCall(() => ctx.stub.getRecord(memoryId(ctx), ctx.params.memoryRecordId!));
   if (!r) return yield* Effect.fail(notFound(`Memory record ${ctx.params.memoryRecordId} not found`));
   return { status: 200, body: { memoryRecord: recordOut(r, false) } };
 });
 
 const deleteMemoryRecord = Effect.fn("AgentCore.deleteMemoryRecord")(function*(ctx: OpContext): Effect.fn.Return<OpResult, AwsError | DomainError> {
-  const res = yield* rpc(() => ctx.stub.deleteRecords(memoryId(ctx), [ctx.params.memoryRecordId!]));
+  const res = yield* agentCoreCall(() => ctx.stub.deleteRecords(memoryId(ctx), [ctx.params.memoryRecordId!]));
   if (!res) return yield* Effect.fail(memoryNotFound(ctx));
   if (res.ok.length === 0) return yield* Effect.fail(notFound(`Memory record ${ctx.params.memoryRecordId} not found`));
   return { status: 200, body: { memoryRecordId: ctx.params.memoryRecordId } };
@@ -432,7 +428,7 @@ const batchRecords = Effect.fn("AgentCore.batchRecords")(function*(ctx: OpContex
   const list = ctx.body.records;
   if (!Array.isArray(list) || list.length > 100) return yield* Effect.fail(validation("records must be a list of at most 100 items"));
   const records = list.map((r, i) => recordInput(r, i, mode));
-  const res = yield* rpc(() => ctx.stub.putRecords(memoryId(ctx), records, mode));
+  const res = yield* agentCoreCall(() => ctx.stub.putRecords(memoryId(ctx), records, mode));
   if (!res) return yield* Effect.fail(memoryNotFound(ctx));
   return { status: mode === "create" ? 201 : 200, body: batchOut(res) };
 });
@@ -441,7 +437,7 @@ const batchDeleteRecords = Effect.fn("AgentCore.batchDeleteRecords")(function*(c
   const list = ctx.body.records;
   if (!Array.isArray(list) || list.length > 100) return yield* Effect.fail(validation("records must be a list of at most 100 items"));
   const ids = list.map((r, i) => str(isObj(r) ? r.memoryRecordId : undefined, `records[${i}].memoryRecordId`, { min: 40, max: 50 }));
-  const res = yield* rpc(() => ctx.stub.deleteRecords(memoryId(ctx), ids));
+  const res = yield* agentCoreCall(() => ctx.stub.deleteRecords(memoryId(ctx), ids));
   if (!res) return yield* Effect.fail(memoryNotFound(ctx));
   return { status: 200, body: batchOut({ ok: res.ok.map((memoryRecordId) => ({ memoryRecordId })), failed: res.missing.map((memoryRecordId) => ({ memoryRecordId, errorCode: 404, errorMessage: "Memory record not found" })) }) };
 });
@@ -563,7 +559,7 @@ const createMemory = Effect.fn("AgentCore.createMemory")(function*(ctx: OpContex
   const days = int(b.eventExpiryDuration, "eventExpiryDuration", 3, 3650, -1);
   if (days < 0) return yield* Effect.fail(validation("eventExpiryDuration is required"));
   const description = b.description === undefined ? undefined : str(b.description, "description", { min: 1, max: 4096 });
-  const existing = yield* rpc(() => ctx.stub.findMemoryByName(name));
+  const existing = yield* agentCoreCall(() => ctx.stub.findMemoryByName(name));
   if (existing) return yield* Effect.fail(new AwsError(409, "ConflictException", `Memory with name ${name} already exists`));
   const now = yield* Clock.currentTimeMillis;
   const id = newMemoryId(name);
@@ -572,7 +568,7 @@ const createMemory = Effect.fn("AgentCore.createMemory")(function*(ctx: OpContex
     strategies: strategiesFromInput(b.memoryStrategies, now), status: "ACTIVE", createdAt: now, updatedAt: now,
   };
   assertMemoryLimits(mem);
-  const res = yield* rpc(() => ctx.stub.createMemory(mem), mapLimit);
+  const res = yield* agentCoreCall(() => ctx.stub.createMemory(mem), mapLimit);
   return { status: 202, body: { memory: memoryOut(res.memory) } };
 });
 
@@ -581,7 +577,7 @@ const getMemory = Effect.fn("AgentCore.getMemory")(function*(ctx: OpContext): Ef
 });
 
 const listMemories = Effect.fn("AgentCore.listMemories")(function*(ctx: OpContext): Effect.fn.Return<OpResult, AwsError | DomainError> {
-  const all = yield* rpc(() => ctx.stub.listMemories());
+  const all = yield* agentCoreCall(() => ctx.stub.listMemories());
   const offset = token(ctx.body.nextToken);
   const max = int(ctx.body.maxResults, "maxResults", 1, 100, 20);
   const items = all.slice(offset, offset + max).map((m) => ({ arn: m.arn, id: m.id, status: m.status, createdAt: secs(m.createdAt), updatedAt: secs(m.updatedAt) }));
@@ -592,7 +588,7 @@ const listMemories = Effect.fn("AgentCore.listMemories")(function*(ctx: OpContex
 
 const deleteMemory = Effect.fn("AgentCore.deleteMemory")(function*(ctx: OpContext): Effect.fn.Return<OpResult, AwsError | DomainError> {
   const id = memoryId(ctx);
-  const had = yield* rpc(() => ctx.stub.deleteMemory(id));
+  const had = yield* agentCoreCall(() => ctx.stub.deleteMemory(id));
   if (!had) return yield* Effect.fail(memoryNotFound(ctx));
   return { status: 202, body: { memoryId: id, status: "DELETING" } };
 });
@@ -634,7 +630,7 @@ const updateMemory = Effect.fn("AgentCore.updateMemory")(function*(ctx: OpContex
   mem.updatedAt = now;
   assertMemoryLimits(mem);
   // Applied in the DO against the row we read (etag): only the mutable fields, never importedFrom or identity.
-  const updated = yield* rpc(() => ctx.stub.updateMemoryMutable(mem.id, mem.etag ?? "", {
+  const updated = yield* agentCoreCall(() => ctx.stub.updateMemoryMutable(mem.id, mem.etag ?? "", {
     description: mem.description, eventExpiryDuration: mem.eventExpiryDuration, strategies: mem.strategies, updatedAt: mem.updatedAt,
   }), mapLimit);
   if (!updated.ok) return yield* Effect.fail(mapLimit(new Error(updated.reason)));

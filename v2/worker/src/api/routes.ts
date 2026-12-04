@@ -1,8 +1,10 @@
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
-import { assertTenantScope, authenticateRequest, verifyAdminHeader } from "../auth.ts";
+import { Auth, verifyAdminHeader } from "../auth.ts";
 import { WorkerEnv } from "../effect/config.ts";
+import { isDomainError, runLegacy, unwrapDomainError } from "../effect/errors.ts";
 import { ApiError, toApiErrorResponse, type AuthContext, type Env } from "../types.ts";
 import { webRequest } from "./support.ts";
 
@@ -29,6 +31,16 @@ export interface RouteInput<Path extends HttpRouter.PathInput = HttpRouter.PathI
   readonly fetch: (request: Request, env?: Env, ctx?: ExecutionContext) => Promise<Response>;
 }
 
+type RouteResponse = Response | Promise<Response> | Effect.Effect<Response, unknown>;
+
+function resolveResponse(handle: () => RouteResponse): Effect.Effect<Response, unknown> {
+  return Effect.try({ try: handle, catch: (error) => error }).pipe(Effect.flatMap((response) => {
+    if (Effect.isEffect(response)) return response;
+    if (response instanceof Response) return Effect.succeed(response);
+    return Effect.tryPromise({ try: () => response, catch: (error) => error });
+  }));
+}
+
 /** Carry native responses through the router without re-encoding streams, cookies or workerd upgrades. */
 export function nativeResponse(state: WorkerRequestState["Service"], response: Response) {
   state.nativeResponse = response;
@@ -38,7 +50,7 @@ export function nativeResponse(state: WorkerRequestState["Service"], response: R
 export function route<const Path extends HttpRouter.PathInput>(
   method: Parameters<typeof HttpRouter.add>[0],
   path: Path,
-  handle: (input: RouteInput<Path>) => Response | Promise<Response>,
+  handle: (input: RouteInput<Path>) => RouteResponse,
 ) {
   return HttpRouter.add(method, path, Effect.gen(function* () {
     const request = webRequest(yield* HttpServerRequest.HttpServerRequest);
@@ -47,13 +59,15 @@ export function route<const Path extends HttpRouter.PathInput>(
     const state = yield* WorkerRequestState;
     // These routes use required path segments, which are decoded by FindMyWay.
     const params = (yield* HttpRouter.params) as RouteInput<Path>["params"];
-    const response = yield* Effect.tryPromise({
-      try: async () => handle({
-        request, env, executionCtx, params,
-        fetch: (request, targetEnv = env, ctx = executionCtx) => state.dispatch(request, targetEnv, ctx),
+    const response = yield* resolveResponse(() => handle({
+      request, env, executionCtx, params,
+      fetch: (request, targetEnv = env, ctx = executionCtx) => state.dispatch(request, targetEnv, ctx),
+    })).pipe(
+      Effect.catchCause((cause) => {
+        const error = Cause.squash(cause);
+        return Effect.succeed(toApiErrorResponse(isDomainError(error) ? unwrapDomainError(error) : error));
       }),
-      catch: toApiErrorResponse,
-    }).pipe(Effect.catch((response) => Effect.succeed(response)));
+    );
     return nativeResponse(state, response);
   }), { uninterruptible: true });
 }
@@ -67,7 +81,7 @@ export function assertAdminRequest(env: Env, request: Request) {
 export function adminRoute<const Path extends HttpRouter.PathInput>(
   method: Parameters<typeof HttpRouter.add>[0],
   path: Path,
-  handle: (input: RouteInput<Path>) => Response | Promise<Response>,
+  handle: (input: RouteInput<Path>) => RouteResponse,
 ) {
   return route(method, path, (input) => {
     assertAdminRequest(input.env, input.request);
@@ -75,23 +89,32 @@ export function adminRoute<const Path extends HttpRouter.PathInput>(
   });
 }
 
-type TenantRouteOptions = NonNullable<Parameters<typeof authenticateRequest>[2]> &
-  NonNullable<Parameters<typeof assertTenantScope>[2]>;
+type TenantRouteOptions = NonNullable<Parameters<typeof Auth.Service.authenticate>[2]> &
+  NonNullable<Parameters<typeof Auth.Service.assertTenantScope>[2]>;
 
-export async function tenantAuth(
+const authorizeTenant = Effect.fn("Routes.authorizeTenant")(function*(
   env: Env, request: Request, scope?: string | readonly string[], options?: TenantRouteOptions,
 ) {
-  const auth = await authenticateRequest(env, request, options);
-  assertTenantScope(auth, scope, options);
+  const service = yield* Auth;
+  const auth = yield* service.authenticate(env, request, options);
+  yield* service.assertTenantScope(auth, scope, options);
   return auth;
+});
+
+export function tenantAuth(
+  env: Env, request: Request, scope?: string | readonly string[], options?: TenantRouteOptions,
+) {
+  return runLegacy(authorizeTenant(env, request, scope, options).pipe(Effect.provide(Auth.layer)));
 }
 
 export function tenantRoute<const Path extends HttpRouter.PathInput>(
   method: Parameters<typeof HttpRouter.add>[0],
   path: Path,
-  handle: (input: RouteInput<Path> & { auth: AuthContext }) => Response | Promise<Response>,
+  handle: (input: RouteInput<Path> & { auth: AuthContext }) => RouteResponse,
   scope?: string | readonly string[],
 ) {
-  return route(method, path, async (input) =>
-    handle({ ...input, auth: await tenantAuth(input.env, input.request, scope) }));
+  return route(method, path, (input) => authorizeTenant(input.env, input.request, scope).pipe(
+    Effect.flatMap((auth) => resolveResponse(() => handle({ ...input, auth }))),
+    Effect.provide(Auth.layer),
+  ));
 }

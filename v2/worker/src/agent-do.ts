@@ -1,6 +1,7 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
 import { DurableObject } from "cloudflare:workers";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { EntryRecord } from "@earendil-works/pi-durable";
@@ -24,7 +25,7 @@ import { CamelFsClient } from "./camelfs.ts";
 import { assertModelNotRetired } from "./model-availability.ts";
 import { parseRunBrowserCredentials } from "./browser-session/origin-credentials.ts";
 import { BROWSER_REAP_JOB, browserLoopbackAllowed } from "./browser-session/engine.ts";
-import { mintAgentToken, randomId, sealSecret, vaultSecret } from "./crypto.ts";
+import { mintSealedAgentToken, randomId } from "./crypto.ts";
 import { resolveStoredLanguage } from "./lib/language.ts";
 import { AlarmJobs, takeLegacyAgentsJobs, type AlarmJob, type AlarmJobOutcome } from "./lib/alarm-jobs.ts";
 import { ChildRunSettled, ClientToolResult, WebhookToolCallback } from "./pi/park-signals.ts";
@@ -75,6 +76,7 @@ import { assertEnvironmentNetwork } from "./lib/sandbox-env.ts";
 import { SANDBOX_POLICY_VERSION } from "./lib/sandbox-policy.ts";
 import { WEB_TOOLS_POLICY_VERSION } from "./lib/web-tool-policy.ts";
 import { normalizeEgressSecrets } from "./lib/egress-secrets.ts";
+import { runCompat } from "./compat/anthropic/errors.ts";
 import { reconcileMemoryMounts, type MemoryMountsState } from "./compat/anthropic/memory.ts";
 import { recordCriticalSignal } from "./critical-signal.ts";
 import { headerSealState, needsHeaderSealing, openConfigHeaders, sealConfigHeaders } from "./lib/tool-header-seal.ts";
@@ -323,13 +325,9 @@ export class AgentDO extends DurableObject<Env> {
 
   private services(): Context.Context<DoSqlite | AgentOutbox> {
     if (this.serviceContext) return this.serviceContext;
-    const storage = DoSqlite.fromStorage(this.ctx.storage);
     const outbox = AgentOutbox.layer(this.env, () => this.ctx.storage.sql, () => this.readConfigOrNull());
-    return this.serviceContext = Effect.runSync(
-      Effect.scoped(Effect.gen(function*() {
-        return Context.merge(yield* Layer.build(storage), yield* Layer.build(outbox));
-      })),
-    );
+    const services = outbox.pipe(Layer.provideMerge(DoSqlite.fromStorage(this.ctx.storage)));
+    return this.serviceContext = Effect.runSync(Effect.scoped(Layer.build(services)));
   }
 
   private get outboxStore(): typeof AgentOutbox.Service {
@@ -604,12 +602,12 @@ export class AgentDO extends DurableObject<Env> {
       if (reason === "turn_start" && this.activeRunId) return { synced: false, saved: 0, skipped: 0 };
       const cfg = this.requireConfig();
       const repo = await this.ensureAgentRepository();
-      const out = await reconcileMemoryMounts(
+      const out = await runCompat(reconcileMemoryMounts(
         { env: this.env, tenantId: cfg.tenantId, tenant: getTenantStub(this.env, cfg.tenantId) },
         { ...repo, holder: cfg.id },
         state,
         { onlyIfStale: reason === "turn_start" },
-      );
+      ));
       if (!this.destroying) await this.setMemoryMounts(out.state);
       return { synced: true, saved: out.saved, skipped: out.skipped.length };
     };
@@ -1571,7 +1569,7 @@ export class AgentDO extends DurableObject<Env> {
     const latestRunRow = this.ctx.storage.sql
       .exec<{ id: string }>(`SELECT id FROM runs ORDER BY started_at DESC LIMIT 1`)
       .toArray()[0];
-    const messageCount = (await this.ensurePiEngine().getMessageCount()) ?? 0;
+    const messageCount = (await runApiEffect(this.ensurePiEngine().history.getMessageCount())) ?? 0;
     return {
       id: cfg.id,
       key: cfg.key,
@@ -1996,7 +1994,7 @@ export class AgentDO extends DurableObject<Env> {
     nextBefore?: number | null;
   }> {
     this.ensureSql();
-    const piHistory = await this.ensurePiEngine().getHistory(opts);
+    const piHistory = await Effect.runPromise(this.ensurePiEngine().history.getHistory(opts));
     if (piHistory !== null) return piHistory;
     const after = Math.max(0, Number(opts?.after ?? 0));
     return {
@@ -2052,7 +2050,7 @@ export class AgentDO extends DurableObject<Env> {
       throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
     }
     this.ensureSql();
-    return this.trackAuxiliaryWork(() => this.ensurePiEngine().compactHistory(body));
+    return this.trackAuxiliaryWork(() => runApiEffect(this.ensurePiEngine().compaction.compactHistory(body)));
   }
 
   async resetContext(body?: {
@@ -2060,7 +2058,7 @@ export class AgentDO extends DurableObject<Env> {
     keepLast?: number;
   }): Promise<{ ok: true; upToSeq: number; summary: string }> {
     this.ensureSql();
-    return this.ensurePiEngine().resetContext(body);
+    return runApiEffect(this.ensurePiEngine().compaction.resetContext(body));
   }
 
   async forkAgent(body?: {
@@ -2092,7 +2090,7 @@ export class AgentDO extends DurableObject<Env> {
       .toArray()[0];
     const activeRunId = this.activeRunId ?? activeRow?.id ?? null;
 
-    const forkPlan = await this.ensurePiEngine().planFork(body?.atSeq, activeRunId);
+    const forkPlan = await runApiEffect(this.ensurePiEngine().history.planFork(body?.atSeq, activeRunId));
     const { targetSeq, repoCommit } = forkPlan;
 
     const explicitAtCommit = body?.atCommit?.trim() || undefined;
@@ -2108,41 +2106,24 @@ export class AgentDO extends DurableObject<Env> {
 
     const followsDefault = requestsDefaultModel(sourceCfg.model);
     const model = followsDefault ? (await this.ensurePiEngine().resolveDefaultConfig(sourceCfg)).model : sourceCfg.model;
-    let forkedRepoId: string | null = null;
-    let forkedLineage: string | null = null;
-    let forkedBranch = sourceCfg.branch || "refs/heads/main";
-    let forkedCommit = "";
-
     const shouldForkRepo = body?.forkRepo !== false;
     const sourceLineage = shouldForkRepo
       ? (sourceCfg.lineage ??
         (sourceCfg.repoId ? (await tenantStub.getRepo(sourceCfg.repoId)).lineage : null))
       : null;
 
-    if (sourceLineage) {
-      const cfs = new CamelFsClient(this.env, sourceCfg.tenantId);
-      const forkedLin = await cfs.forkLineage(sourceLineage, {
-        sourceRef: sourceCfg.branch,
-        ...(resolvedAtCommit ? { atCommit: resolvedAtCommit } : {}),
-      });
-      const repoRec = await tenantStub.createRepo({
-        name: `${newKey}-repo`,
-        existingLineage: forkedLin.lineage,
-        defaultRef: forkedLin.ref,
-        commit: forkedLin.commit,
-      });
-      forkedRepoId = repoRec.repoId;
-      forkedLineage = repoRec.lineage;
-      forkedBranch = repoRec.defaultRef;
-      forkedCommit = repoRec.commit;
-    }
+    const forkedRepo = sourceLineage
+      ? await new CamelFsClient(this.env, sourceCfg.tenantId).forkRepo(tenantStub, sourceLineage, `${newKey}-repo`, {
+          sourceRef: sourceCfg.branch,
+          ...(resolvedAtCommit ? { atCommit: resolvedAtCommit } : {}),
+        })
+      : null;
+    const forkedRepoId = forkedRepo?.repoId ?? null;
+    const forkedLineage = forkedRepo?.lineage ?? null;
+    const forkedBranch = forkedRepo?.defaultRef ?? (sourceCfg.branch || "refs/heads/main");
 
     const newAgentId = randomId("agt", 8);
-    const { token: agentToken, tokenHash } = await mintAgentToken(
-      sourceCfg.tenantId,
-      newAgentId,
-    );
-    const sealedToken = await sealSecret(agentToken, vaultSecret(this.env));
+    const { token: agentToken, tokenHash, sealedToken } = await mintSealedAgentToken(this.env, sourceCfg.tenantId, newAgentId);
     const now = Date.now();
 
     await tenantStub.upsertAgentIndex({
@@ -2180,7 +2161,8 @@ export class AgentDO extends DurableObject<Env> {
     try {
       let pending: ForkPage | null = null;
       let first = true;
-      for await (const page of this.ensurePiEngine().exportForkPages(forkPlan)) {
+      const pages = Stream.toAsyncIterable(this.ensurePiEngine().history.exportForkPages(forkPlan));
+      for await (const page of pages) {
         if (pending) {
           await forkedStub.seedFork({ config: forkedConfig, followsDefault, piEntries: pending.entries, entryMeta: pending.entryMeta, page: { first, last: false } });
           first = false;
@@ -2213,7 +2195,7 @@ export class AgentDO extends DurableObject<Env> {
       repoId: forkedRepoId,
       lineage: forkedLineage,
       branch: forkedBranch,
-      commit: forkedCommit,
+      commit: forkedRepo?.commit ?? "",
       forkedFrom: {
         agentId: sourceCfg.id,
         atSeq: targetSeq,

@@ -13,19 +13,22 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
-import { Cookies, FetchHttpClient, HttpBody, HttpClient, HttpClientRequest, HttpClientResponse, HttpServerRequest, HttpServerResponse } from "effect/http";
+import { Cookies, HttpServerResponse } from "effect/http";
 import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
 import {
   buildCookie, COOKIE_NAME, createConsoleSessionCookie, deriveSessionKey, fromBase64Url,
   openConsoleSession, toBase64Url, type SessionPayload,
 } from "../shared/console-session.ts";
-import { constantTimeEqual } from "../worker/src/crypto.ts";
+import { parseCookies } from "../../shared/http.ts";
+import { normalizeSignupSource, type SignupSource } from "../../shared/signup-source.ts";
+import { constantTimeEqual, randomBase64Url } from "../worker/src/crypto.ts";
 import {
   appendCookies, extractRawPathname, isReadRequest, jsonPost, jsonResponse, noStore,
   pathUnder, proxyHeaders, resolveProxyTarget, resolveSafeProxyTarget, withResponseHeaders,
 } from "./http.ts";
 
 export { openConsoleSession, sealConsoleSession, type ConsoleProvider, type SessionPayload } from "../shared/console-session.ts";
+export { parseCookies };
 export { constantTimeEqual } from "../worker/src/crypto.ts";
 export { extractRawPathname, jsonResponse, resolveSafeProxyTarget } from "./http.ts";
 
@@ -66,7 +69,7 @@ const consoleSecrets = Config.all({
   google: secret("GOOGLE_CLIENT_SECRET"),
   turnstile: secret("TURNSTILE_SECRET"),
 });
-const readConsoleJson = HttpServerRequest.schemaBodyJson(Schema.Record(Schema.String, Schema.Unknown));
+const decodeConsoleInput = Schema.decodeUnknownSync(Schema.Record(Schema.String, Schema.Unknown));
 
 type ConsoleResponse = HttpServerResponse.HttpServerResponse;
 
@@ -97,12 +100,6 @@ const SECURITY_HEADERS: Record<string, string> = {
     "form-action 'self'",
   ].join("; "),
 };
-
-function randomBase64Url(byteLength: number): string {
-  const buf = new Uint8Array(byteLength);
-  crypto.getRandomValues(buf);
-  return toBase64Url(buf);
-}
 
 async function sha256Base64Url(value: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", encoder.encode(value));
@@ -170,7 +167,7 @@ async function oauthStartResponse(
   context: Omit<OAuthSignupContext, "type" | "exp" | "inviteCode">, stateValue = context.state,
 ): Promise<ConsoleResponse> {
   const next = inputNextPath(input);
-  const source = parseSignupSource({ ref: input.ref, from: input.from }, browserRefusedMeasurement(request));
+  const source = normalizeSignupSource({ ref: input.ref, from: input.from }, browserRefusedMeasurement(request));
   const signup = await sealOAuthSignup({
     ...context,
     inviteCode: typeof input.inviteCode === "string" ? input.inviteCode.slice(0, 512) : undefined,
@@ -218,23 +215,12 @@ function authContext(request: Request, url: URL) {
   return { ip: request.headers.get("cf-connecting-ip") ?? "unknown", asn: cf?.asn, hostname: url.hostname };
 }
 
-function readInput(request: HttpServerRequest.HttpServerRequest): Promise<Record<string, unknown>> {
-  return Effect.runPromise(readConsoleJson.pipe(
-    Effect.provideService(HttpServerRequest.HttpServerRequest, request), Effect.orElseSucceed(() => ({})),
-  ));
-}
-
-export function parseCookies(header: string | null): Record<string, string> {
-  if (!header) return {};
-  const out: Record<string, string> = {};
-  for (const part of header.split(";")) {
-    const eq = part.indexOf("=");
-    if (eq <= 0) continue;
-    const name = part.slice(0, eq).trim();
-    const val = part.slice(eq + 1).trim();
-    if (name) out[name] = val;
+async function readInput(request: Request): Promise<Record<string, unknown>> {
+  try {
+    return decodeConsoleInput(await request.json());
+  } catch {
+    return {};
   }
-  return out;
 }
 
 export async function readConsoleSessionFromRequest(
@@ -254,39 +240,17 @@ export function clearSessionCookies(url: URL): string[] {
   ];
 }
 
-const SIGNUP_REF_RE = /^[a-z0-9][a-z0-9._/-]{0,63}$/;
-const SIGNUP_HOST_RE = /^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
-
-interface KeptSignupSource {
-  ref?: string;
-  referrer?: string;
-}
-
 function browserRefusedMeasurement(request: Request): boolean {
   return request.headers.get("sec-gpc") === "1";
 }
 
-function parseSignupSource(input: { ref?: unknown; from?: unknown; referrer?: unknown }, refused = false): KeptSignupSource {
-  const ref = typeof input.ref === "string" ? input.ref.trim().toLowerCase() : "";
-  const rawHost =
-    typeof input.referrer === "string"
-      ? input.referrer.trim().toLowerCase().replace(/^www\./, "")
-      : typeof input.from === "string"
-        ? input.from.trim().toLowerCase().replace(/^www\./, "")
-        : "";
-  return {
-    ...(SIGNUP_REF_RE.test(ref) ? { ref } : {}),
-    ...(!refused && SIGNUP_HOST_RE.test(rawHost) ? { referrer: rawHost } : {}),
-  };
-}
-
-function decodeSourceCookie(raw: string | undefined): KeptSignupSource | undefined {
+function decodeSourceCookie(raw: string | undefined): SignupSource | undefined {
   if (!raw) return undefined;
   try {
     const parsed = JSON.parse(decodeURIComponent(raw)) as unknown;
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
     const obj = parsed as { ref?: unknown; referrer?: unknown; from?: unknown };
-    return parseSignupSource({ ref: obj.ref, referrer: obj.referrer ?? obj.from }, false);
+    return normalizeSignupSource({ ref: obj.ref, referrer: obj.referrer ?? obj.from }) ?? undefined;
   } catch {
     return undefined;
   }
@@ -349,22 +313,7 @@ export function fetchIdentityProvider(url: string | URL, init: {
   signal?: AbortSignal;
   redirect?: RequestInit["redirect"];
 } = {}): Promise<Response> {
-  const headers = new Headers(init.headers);
-  const request = HttpClientRequest.make(init.method ?? "GET")(url, {
-    headers,
-    body: init.body === undefined ? undefined : HttpBody.raw(init.body, { contentType: headers.get("content-type") ?? undefined }),
-  });
-  return Effect.runPromise(HttpClient.execute(request).pipe(
-    Effect.map((response) => Option.getOrThrow(HttpClientResponse.toWeb(response))),
-    Effect.mapError((error) => error.reason._tag === "TransportError" ? error.reason.cause ?? error : error),
-    Effect.provide(FetchHttpClient.layer),
-    Effect.provideService(HttpClient.TracerPropagationEnabled, false),
-    Effect.provideService(FetchHttpClient.RequestInit, { redirect: init.redirect }),
-    Effect.provideService(FetchHttpClient.Fetch, (input, options) => fetch(input, {
-      ...options,
-      signal: init.signal && options?.signal ? AbortSignal.any([init.signal, options.signal]) : init.signal ?? options?.signal,
-    })),
-  ));
+  return fetch(url, init);
 }
 
 async function fetchGitHubJson<T>(url: string, headers: Record<string, string>, description: string): Promise<T> {
@@ -448,17 +397,16 @@ interface AdminAccountResult {
   previouslyVerifiedEmails?: string[];
 }
 
-export const consoleRoute = Effect.fn("IngressConsole.handle")(function*(request: HttpServerRequest.HttpServerRequest, env: ConsoleEnv) {
+export const consoleRoute = Effect.fn("IngressConsole.handle")(function*(request: Request, env: ConsoleEnv) {
   const secrets = yield* consoleSecrets;
   return yield* Effect.promise(() => routeConsole(request, env, secrets));
 });
 
 async function routeConsole(
-  httpRequest: HttpServerRequest.HttpServerRequest, env: ConsoleEnv, secrets: Config.Success<typeof consoleSecrets>,
+  request: Request, env: ConsoleEnv, secrets: Config.Success<typeof consoleSecrets>,
 ): Promise<Response | ConsoleResponse | null> {
   if (!env.ASSETS) return null;
 
-  const request = httpRequest.source as Request;
   const sessionSecret = secrets.session && Redacted.value(secrets.session);
   const githubSecret = secrets.github && Redacted.value(secrets.github);
   const googleSecret = secrets.google && Redacted.value(secrets.google);
@@ -522,7 +470,7 @@ async function routeConsole(
     if (request.method === "POST" && !isSameOriginMutation(request, url)) {
       return jsonError(403, "forbidden", "Cross-origin console mutation rejected");
     }
-    const input = request.method === "POST" ? await readInput(httpRequest) : Object.fromEntries(url.searchParams);
+    const input = request.method === "POST" ? await readInput(request) : Object.fromEntries(url.searchParams);
     const clientId = isGithubStart ? env.GITHUB_CLIENT_ID : env.GOOGLE_CLIENT_ID;
     const clientSecret = isGithubStart ? githubSecret : googleSecret;
     if (!hasAuthBackend || !clientId || !clientSecret) {
@@ -570,136 +518,124 @@ async function routeConsole(
     }
   }
 
-  // GitHub OAuth callback
-  if (pathname === "/console/auth/callback" && request.method === "GET") {
-    const clear = clearOAuthCookies(GITHUB_STATE_COOKIE, url);
-    if (!hasAuthBackend || !env.GITHUB_CLIENT_ID || !githubSecret) {
-      return failAuthRedirect("GitHub sign-in is not configured", clear);
+  // Both OAuth callbacks verify the same state before exchanging the code.
+  const callbackProvider = pathname === "/console/auth/callback" ? "github"
+    : pathname === "/console/auth/google/callback" ? "google" : undefined;
+  if (callbackProvider && request.method === "GET") {
+    const github = callbackProvider === "github";
+    const providerName = github ? "GitHub" : "Google";
+    const stateCookie = github ? GITHUB_STATE_COOKIE : GOOGLE_STATE_COOKIE;
+    const clear = clearOAuthCookies(stateCookie, url);
+    const clientId = github ? env.GITHUB_CLIENT_ID : env.GOOGLE_CLIENT_ID;
+    const clientSecret = github ? githubSecret : googleSecret;
+    if (!hasAuthBackend || !clientId || !clientSecret) {
+      return failAuthRedirect(`${providerName} sign-in is not configured`, clear);
     }
     const reqCookies = parseCookies(request.headers.get("cookie"));
-    const expected = reqCookies[GITHUB_STATE_COOKIE] ?? "";
-    const { state, code, next, signupSource, signupContext } = await oauthCallbackInput(url, reqCookies, sessionSecret!, "github");
-
-    if (!state || !expected || !constantTimeEqual(state, expected)) {
+    const stateValue = reqCookies[stateCookie] ?? "";
+    const [expected = "", nonce = "", verifier = ""] = github ? [stateValue] : stateValue.split(".");
+    const { state, code, next, signupSource, signupContext } = await oauthCallbackInput(url, reqCookies, sessionSecret!, callbackProvider);
+    if (!state || !expected || (!github && (!nonce || !verifier)) || !constantTimeEqual(state, expected)) {
       return failAuthRedirect("Sign-in expired or was tampered with; try again", clear, next);
     }
-    if (!code) {
-      return failAuthRedirect("GitHub sign-in was cancelled", clear, next);
-    }
+    if (!code) return failAuthRedirect(`${providerName} sign-in was cancelled`, clear, next);
+    const login = () => ({
+      authContext: authContext(request, url),
+      inviteCode: signupContext?.inviteCode,
+      ...(signupSource !== undefined ? { signupSource } : {}),
+    });
 
     try {
-      const webBase = env.GITHUB_WEB_URL ?? "https://github.com";
-      const apiBase = (env.GITHUB_API_URL ?? "https://api.github.com").replace(/\/+$/, "");
-      const exchange = await fetchIdentityProvider(new URL("/login/oauth/access_token", webBase), {
-        method: "POST",
-        headers: { Accept: "application/json", "Content-Type": "application/json" },
-        body: JSON.stringify({
-          client_id: env.GITHUB_CLIENT_ID,
-          client_secret: githubSecret,
-          code,
-          redirect_uri: new URL("/console/auth/callback", url.origin).href,
-        }),
-        signal: AbortSignal.timeout(10_000),
-      });
-      const tokenBody = (await exchange.json().catch(() => ({}))) as { access_token?: string };
-      if (!exchange.ok || !tokenBody.access_token) {
-        throw new Error("GitHub did not issue an access token");
-      }
-
-      const ghHeaders = {
-        Authorization: `Bearer ${tokenBody.access_token}`,
-        Accept: "application/vnd.github+json",
-        "User-Agent": "camelrun-console-v2",
-      };
-      const user = await fetchGitHubJson<{ id?: number; login?: string; name?: string | null; email?: string | null }>(`${apiBase}/user`, ghHeaders, "profile");
-      if (!user.id || !user.login) throw new Error("GitHub account details are unavailable; try again");
-
-      let emails: Array<{ email?: string; primary?: boolean; verified?: boolean }> = [];
-      let emailVerificationUnavailable = false;
-      try {
-        emails = await fetchGitHubJson<typeof emails>(`${apiBase}/user/emails`, ghHeaders, "email");
-        if (!Array.isArray(emails) || emails.some(email => !email || typeof email !== "object")) throw new Error("Invalid GitHub email response");
-      } catch {
-        emailVerificationUnavailable = true;
-        emails = [];
-        console.warn({ code: "github_email_verification_unavailable", message: "GitHub email verification unavailable; only existing stable identities may sign in" });
-      }
-      const primary = emails.find(e => e.primary === true && e.verified === true && typeof e.email === "string");
-      const verifiedEmail = primary?.email ?? null;
-      const verifiedEmails = emails.filter(e => e.verified === true && typeof e.email === "string").map(e => e.email!);
-      if (signupContext?.link) {
-        return await finishV1Link(env, url, request, clear, signupContext.link, { provider: "github", externalId: String(user.id), verifiedEmails });
-      }
-
-      const acct = await callV2AdminAccount<AdminAccountResult>(env, url.origin, "/v2/admin/console/oauth-login", {
-        provider: "github",
-        emailVerified: Boolean(verifiedEmail),
-        emailVerificationUnavailable,
-        verifiedEmails,
-        authContext: authContext(request, url),
-        inviteCode: signupContext?.inviteCode,
-        externalId: String(user.id),
-        email: verifiedEmail,
-        login: user.login,
-        name: user.name ?? user.login,
-        ...(signupSource !== undefined ? { signupSource } : {}),
-      });
-      if (!acct.ok) throw new Error(acct.message);
-
-      if (emailVerificationUnavailable && acct.data.existingByProvider && reqCookies[COOKIE_NAME]) {
-        const prior = await openConsoleSession(reqCookies[COOKIE_NAME]!, sessionSecret!);
-        if (prior?.tenantId === acct.data.tenantId && prior.provider === "github" && prior.identityVerified === true) {
-          // Keep the still-valid proof and its original expiry during the outage.
-          return redirectWithCookies(next ?? "/console/", [...clear, buildCookie(COOKIE_NAME, reqCookies[COOKIE_NAME]!, url, Math.max(1, Math.floor((prior.exp - Date.now()) / 1000)), "/")]);
+      if (github) {
+        const webBase = env.GITHUB_WEB_URL ?? "https://github.com";
+        const apiBase = (env.GITHUB_API_URL ?? "https://api.github.com").replace(/\/+$/, "");
+        const exchange = await fetchIdentityProvider(new URL("/login/oauth/access_token", webBase), {
+          method: "POST",
+          headers: { Accept: "application/json", "Content-Type": "application/json" },
+          body: JSON.stringify({
+            client_id: clientId,
+            client_secret: clientSecret,
+            code,
+            redirect_uri: new URL("/console/auth/callback", url.origin).href,
+          }),
+          signal: AbortSignal.timeout(10_000),
+        });
+        const tokenBody = (await exchange.json().catch(() => ({}))) as { access_token?: string };
+        if (!exchange.ok || !tokenBody.access_token) {
+          throw new Error("GitHub did not issue an access token");
         }
-      }
-      const sessionVerifiedEmails = emailVerificationUnavailable && acct.data.existingByProvider
-        ? acct.data.previouslyVerifiedEmails ?? []
-        : verifiedEmails;
-      const sessionEmail = verifiedEmail ?? sessionVerifiedEmails.find(email => email.toLowerCase() === acct.data.email?.toLowerCase()) ?? sessionVerifiedEmails[0] ?? null;
-      const sessionCookie = await createConsoleSessionCookie(
-        {
-          tenantId: acct.data.tenantId,
-          apiKey: acct.data.apiKey,
-          email: sessionEmail,
-          login: user.login,
-          name: acct.data.name ?? user.name ?? user.login,
+
+        const ghHeaders = {
+          Authorization: `Bearer ${tokenBody.access_token}`,
+          Accept: "application/vnd.github+json",
+          "User-Agent": "camelrun-console-v2",
+        };
+        const user = await fetchGitHubJson<{ id?: number; login?: string; name?: string | null; email?: string | null }>(`${apiBase}/user`, ghHeaders, "profile");
+        if (!user.id || !user.login) throw new Error("GitHub account details are unavailable; try again");
+
+        let emails: Array<{ email?: string; primary?: boolean; verified?: boolean }> = [];
+        let emailVerificationUnavailable = false;
+        try {
+          emails = await fetchGitHubJson<typeof emails>(`${apiBase}/user/emails`, ghHeaders, "email");
+          if (!Array.isArray(emails) || emails.some(email => !email || typeof email !== "object")) throw new Error("Invalid GitHub email response");
+        } catch {
+          emailVerificationUnavailable = true;
+          emails = [];
+          console.warn({ code: "github_email_verification_unavailable", message: "GitHub email verification unavailable; only existing stable identities may sign in" });
+        }
+        const primary = emails.find(e => e.primary === true && e.verified === true && typeof e.email === "string");
+        const verifiedEmail = primary?.email ?? null;
+        const verifiedEmails = emails.filter(e => e.verified === true && typeof e.email === "string").map(e => e.email!);
+        if (signupContext?.link) {
+          return await finishV1Link(env, url, request, clear, signupContext.link, { provider: "github", externalId: String(user.id), verifiedEmails });
+        }
+
+        const acct = await callV2AdminAccount<AdminAccountResult>(env, url.origin, "/v2/admin/console/oauth-login", {
           provider: "github",
-          identityVerified: sessionVerifiedEmails.length > 0,
-          providerId: String(user.id),
-          verifiedEmails: sessionVerifiedEmails,
-        },
-        sessionSecret!,
-        url,
-      );
-      const nextUrl = next ? new URL(next, url.origin) : null;
-      if (emailVerificationUnavailable && sessionVerifiedEmails.length === 0 && (nextUrl?.pathname.startsWith("/ops") || nextUrl?.searchParams.get("resource")?.endsWith("/ops/mcp"))) {
-        return failAuthRedirect("Signed in to the console. GitHub email verification is temporarily unavailable; retry sign-in shortly for operator access.", [...clear, sessionCookie], next);
+          emailVerified: Boolean(verifiedEmail),
+          emailVerificationUnavailable,
+          verifiedEmails,
+          ...login(),
+          externalId: String(user.id),
+          email: verifiedEmail,
+          login: user.login,
+          name: user.name ?? user.login,
+        });
+        if (!acct.ok) throw new Error(acct.message);
+
+        if (emailVerificationUnavailable && acct.data.existingByProvider && reqCookies[COOKIE_NAME]) {
+          const prior = await openConsoleSession(reqCookies[COOKIE_NAME]!, sessionSecret!);
+          if (prior?.tenantId === acct.data.tenantId && prior.provider === "github" && prior.identityVerified === true) {
+            // Keep the still-valid proof and its original expiry during the outage.
+            return redirectWithCookies(next ?? "/console/", [...clear, buildCookie(COOKIE_NAME, reqCookies[COOKIE_NAME]!, url, Math.max(1, Math.floor((prior.exp - Date.now()) / 1000)), "/")]);
+          }
+        }
+        const sessionVerifiedEmails = emailVerificationUnavailable && acct.data.existingByProvider
+          ? acct.data.previouslyVerifiedEmails ?? []
+          : verifiedEmails;
+        const sessionEmail = verifiedEmail ?? sessionVerifiedEmails.find(email => email.toLowerCase() === acct.data.email?.toLowerCase()) ?? sessionVerifiedEmails[0] ?? null;
+        const sessionCookie = await createConsoleSessionCookie(
+          {
+            tenantId: acct.data.tenantId,
+            apiKey: acct.data.apiKey,
+            email: sessionEmail,
+            login: user.login,
+            name: acct.data.name ?? user.name ?? user.login,
+            provider: "github",
+            identityVerified: sessionVerifiedEmails.length > 0,
+            providerId: String(user.id),
+            verifiedEmails: sessionVerifiedEmails,
+          },
+          sessionSecret!,
+          url,
+        );
+        const nextUrl = next ? new URL(next, url.origin) : null;
+        if (emailVerificationUnavailable && sessionVerifiedEmails.length === 0 && (nextUrl?.pathname.startsWith("/ops") || nextUrl?.searchParams.get("resource")?.endsWith("/ops/mcp"))) {
+          return failAuthRedirect("Signed in to the console. GitHub email verification is temporarily unavailable; retry sign-in shortly for operator access.", [...clear, sessionCookie], next);
+        }
+        return redirectWithCookies(next ?? "/console/", [...clear, sessionCookie]);
       }
-      return redirectWithCookies(next ?? "/console/", [...clear, sessionCookie]);
-    } catch (caught) {
-      return failAuthRedirect(caught instanceof Error ? caught.message : "GitHub sign-in failed", clear, next);
-    }
-  }
 
-  // Google (Gmail) OIDC callback
-  if (pathname === "/console/auth/google/callback" && request.method === "GET") {
-    const clear = clearOAuthCookies(GOOGLE_STATE_COOKIE, url);
-    if (!hasAuthBackend || !env.GOOGLE_CLIENT_ID || !googleSecret) {
-      return failAuthRedirect("Google sign-in is not configured", clear);
-    }
-    const reqCookies = parseCookies(request.headers.get("cookie"));
-    const [expected = "", nonce = "", verifier = ""] = (reqCookies[GOOGLE_STATE_COOKIE] ?? "").split(".");
-    const { state, code, next, signupSource, signupContext } = await oauthCallbackInput(url, reqCookies, sessionSecret!, "google");
-
-    if (!state || !expected || !nonce || !verifier || !constantTimeEqual(state, expected)) {
-      return failAuthRedirect("Sign-in expired or was tampered with; try again", clear, next);
-    }
-    if (!code) {
-      return failAuthRedirect("Google sign-in was cancelled", clear, next);
-    }
-
-    try {
       const issuer = env.GOOGLE_ISSUER ?? GOOGLE_DEFAULT_ISSUER;
       const oidc = await discoverGoogleOidc(issuer);
       const exchange = await fetchIdentityProvider(oidc.token_endpoint, {
@@ -709,8 +645,8 @@ async function routeConsole(
           grant_type: "authorization_code",
           code,
           code_verifier: verifier,
-          client_id: env.GOOGLE_CLIENT_ID,
-          client_secret: googleSecret,
+          client_id: clientId,
+          client_secret: clientSecret,
           redirect_uri: new URL("/console/auth/google/callback", url.origin).href,
         }),
         signal: AbortSignal.timeout(10_000),
@@ -728,7 +664,7 @@ async function routeConsole(
       try {
         const verified = await jwtVerify(tokenBody.id_token, createLocalJWKSet(jwks), {
           issuer: [issuer, issuer.replace(/^https?:\/\//, "")],
-          audience: env.GOOGLE_CLIENT_ID,
+          audience: clientId,
           algorithms: ["RS256"],
         });
         claims = verified.payload as Record<string, unknown>;
@@ -739,7 +675,7 @@ async function routeConsole(
       if (
         typeof claims.nonce !== "string" ||
         !constantTimeEqual(claims.nonce, nonce) ||
-        (claims.azp !== undefined && claims.azp !== env.GOOGLE_CLIENT_ID)
+        (claims.azp !== undefined && claims.azp !== clientId)
       ) {
         throw new Error("Google's sign-in token did not verify; try again");
       }
@@ -753,13 +689,11 @@ async function routeConsole(
       const acct = await callV2AdminAccount<AdminAccountResult>(env, url.origin, "/v2/admin/console/oauth-login", {
         provider: "google",
         emailVerified: true,
-        authContext: authContext(request, url),
-        inviteCode: signupContext?.inviteCode,
+        ...login(),
         externalId: claims.sub,
         email: claims.email,
         login: claims.email,
         name: typeof claims.name === "string" ? claims.name : claims.email,
-        ...(signupSource !== undefined ? { signupSource } : {}),
       });
       if (!acct.ok) throw new Error(acct.message);
 
@@ -778,7 +712,7 @@ async function routeConsole(
       );
       return redirectWithCookies(next ?? "/console/", [...clear, sessionCookie]);
     } catch (caught) {
-      return failAuthRedirect(caught instanceof Error ? caught.message : "Google sign-in failed", clear, next);
+      return failAuthRedirect(caught instanceof Error ? caught.message : `${providerName} sign-in failed`, clear, next);
     }
   }
 
@@ -790,11 +724,11 @@ async function routeConsole(
     if (!hasAuthBackend) {
       return jsonError(503, "console_auth_unconfigured", "Console authentication is not configured on this deployment.");
     }
-    const body = await readInput(httpRequest);
+    const body = await readInput(request);
     const path = isSignup ? "/v2/admin/console/password-signup" : "/v2/admin/console/password-login";
     const signup = isSignup ? {
       name: body.name,
-      signupSource: parseSignupSource({ ref: body.ref, from: body.from }, browserRefusedMeasurement(request)),
+      signupSource: normalizeSignupSource({ ref: body.ref, from: body.from }, browserRefusedMeasurement(request)),
     } : {};
     const acct = await callV2AdminAccount<AdminAccountResult>(env, url.origin, path, {
       email: body.email,

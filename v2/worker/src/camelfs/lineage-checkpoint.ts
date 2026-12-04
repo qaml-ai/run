@@ -2,9 +2,8 @@ import { ApiError } from "../types.ts";
 import type { CamelFsVmExecRequest, CamelFsVmExecResult } from "../camelfs.ts";
 import {
   callContainerDaemon,
-  EXEC_CALL_GRACE_MS,
-  PROXY_MAX_TIMEOUT_MS,
 } from "./container-do.ts";
+import { MAX_EXEC_TIMEOUT_S } from "./container-daemon.ts";
 import { isVmSize } from "../lib/vm-size.ts";
 import { boundExecOutput } from "../lib/exec-output.ts";
 import { accessFromKey } from "../lib/workspace-access.ts";
@@ -17,9 +16,6 @@ import {
   putObjectsParallel,
   type TreeEntry,
 } from "./objects.ts";
-import * as Effect from "effect/Effect";
-import * as Schedule from "effect/Schedule";
-import * as Schema from "effect/Schema";
 import { isVmLostError, lineageFailure, restoreLineageFailure, type LineageRuntime } from "./lineage-do.ts";
 import { HOT_BLOB_MAX_BYTES, prepareObject, prepareTreeCommit, type PreparedObject } from "./lineage-storage.ts";
 import type { VmRow } from "./lineage-sql.ts";
@@ -91,12 +87,13 @@ const DELTA_COLLECT_OPTIONS = {
 const MAX_DIRECT_R2_PUTS_PER_COMMIT = 800;
 // A running command keeps its VM alive for its own timeout plus this grace before any reaper may act.
 const EXEC_LEASE_GRACE_MS = 120_000;
-// Longest command the Worker can wait for: the container call bound minus its marshalling grace.
-export const MAX_EXEC_TIMEOUT_S = Math.floor((PROXY_MAX_TIMEOUT_MS - EXEC_CALL_GRACE_MS) / 1000);
+export { MAX_EXEC_TIMEOUT_S } from "./container-daemon.ts";
 
-class CheckpointCasConflict extends Schema.TaggedError<CheckpointCasConflict>()("CheckpointCasConflict", {
-  cause: Schema.Defect(),
-}) {}
+class CheckpointCasConflict extends Error {
+  constructor(readonly cause: ApiError) {
+    super(cause.message);
+  }
+}
 
 function vmStoppedError(vmId: string): ApiError {
   return new ApiError(410, "vm_stopped", `vm "${vmId}" stopped before its workspace changes were committed`);
@@ -559,17 +556,19 @@ export class LineageCheckpoint {
     await this.testHold("before_commit");
     const ref = this.storage.getVmRow(vmId)?.ref;
     if (!ref) throw vmStoppedError(vmId);
-    const attempt = Effect.tryPromise({
-      try: () => this.commitStagedDeltaAttempt(vmId, author, message, staged, preserve, onCommitted),
-      catch: (cause) => cause instanceof CheckpointCasConflict ? cause : lineageFailure(cause),
-    }).pipe(Effect.withSpan("CamelfsLineage.commitStagedDelta"));
-    const commit = Effect.retry(attempt, {
-      schedule: Schedule.recurs(1),
-      while: (error) => error._tag === "CheckpointCasConflict",
-    }).pipe(Effect.mapError((error) =>
-      error._tag === "CheckpointCasConflict" ? error.cause : restoreLineageFailure(error)
-    ));
-    return this.runtime.repository.withRefLock(ref, () => Effect.runPromise(commit));
+    const attempt = () => this.commitStagedDeltaAttempt(vmId, author, message, staged, preserve, onCommitted);
+    return this.runtime.repository.withRefLock(ref, async () => {
+      try {
+        return await attempt();
+      } catch (error) {
+        if (!(error instanceof CheckpointCasConflict)) throw restoreLineageFailure(lineageFailure(error));
+      }
+      try {
+        return await attempt();
+      } catch (error) {
+        throw error instanceof CheckpointCasConflict ? error.cause : restoreLineageFailure(lineageFailure(error));
+      }
+    });
   }
 
   /**
@@ -648,7 +647,7 @@ export class LineageCheckpoint {
         onCommitted?.(result);
       });
     } catch (cause) {
-      if (cause instanceof ApiError && cause.code === "cas_conflict") throw new CheckpointCasConflict({ cause });
+      if (cause instanceof ApiError && cause.code === "cas_conflict") throw new CheckpointCasConflict(cause);
       throw cause;
     }
     this.storage.triggerAsyncOutboxFlush();

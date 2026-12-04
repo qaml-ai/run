@@ -1,7 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { HttpServerResponse } from "effect/http";
-import { ApiError, extractApiError } from "../types.ts";
+import { ApiError, apiErrorDetails, extractApiError } from "../types.ts";
 
 const wireFields = {
   code: Schema.String,
@@ -65,8 +65,11 @@ const errorStatus: Record<DomainError["_tag"], number> = {
 };
 
 export function toApiError(error: DomainError): ApiError {
-  const status = (error._tag === "InternalDefectError" ? error.legacyStatus : undefined) ?? errorStatus[error._tag];
-  return new ApiError(status, error.code, error.message, error);
+  return new ApiError(domainStatus(error), error.code, error.message, error);
+}
+
+function domainStatus(error: DomainError): number {
+  return (error._tag === "InternalDefectError" ? error.legacyStatus : undefined) ?? errorStatus[error._tag];
 }
 
 /** Runs a domain Effect and constructs ApiError outside the fiber loop so RPC error stacks stay shallow. */
@@ -76,7 +79,11 @@ export async function runApiEffect<A, E extends DomainError>(effect: Effect.Effe
   return result.success;
 }
 
-export function fromApiError(error: ApiError): DomainError {
+export function runApiSync<A>(effect: Effect.Effect<A, DomainError>): A {
+  return Effect.runSync(Effect.mapError(effect, toApiError));
+}
+
+export function fromApiError(error: NonNullable<ReturnType<typeof extractApiError>> & { cause?: unknown }): DomainError {
   const { status, code, message, providerError, unavailableReason, replacement } = error;
   const fields = {
     code,
@@ -110,11 +117,43 @@ export function fromApiError(error: ApiError): DomainError {
   }
 }
 
+export function domainFailure(cause: unknown): DomainError {
+  if (isDomainError(cause)) return cause;
+  if (cause instanceof ApiError) return fromApiError(cause);
+  const wireError = extractApiError(cause);
+  return wireError
+    ? fromApiError({ ...wireError, cause })
+    : new InternalDefectError({
+      code: "internal_error",
+      message: cause instanceof Error ? cause.message : String(cause),
+      cause,
+    });
+}
+
+/** Lift a Promise boundary (such as a DO RPC) and retain its structured failures. */
+export function fromPromise<A>(run: () => PromiseLike<A> | A): Effect.Effect<A, DomainError> {
+  return Effect.tryPromise({ try: async () => run(), catch: domainFailure });
+}
+
+export function fromSync<A>(run: () => A): Effect.Effect<A, DomainError> {
+  return Effect.try({ try: run, catch: domainFailure });
+}
+
+/** Keep the original rejection for unstructured failures at a Promise boundary. */
+export function unwrapDomainError(error: DomainError): unknown {
+  return error._tag === "InternalDefectError" && error.code === "internal_error" && error.legacyStatus === undefined
+    ? error.cause
+    : toApiError(error);
+}
+
+export function runLegacy<A>(effect: Effect.Effect<A, DomainError>): Promise<A> {
+  return Effect.runPromise(effect.pipe(Effect.mapError(unwrapDomainError)));
+}
+
 export function domainErrorResponse(error: DomainError): HttpServerResponse.HttpServerResponse {
-  const { status, ...wireError } = extractApiError(toApiError(error))!;
   const retryAfterSeconds = error._tag === "RateLimitError" ? error.retryAfterSeconds : undefined;
-  return HttpServerResponse.jsonUnsafe({ error: wireError }, {
-    status,
+  return HttpServerResponse.jsonUnsafe({ error: apiErrorDetails(error) }, {
+    status: domainStatus(error),
     contentType: "application/json; charset=utf-8",
     headers: retryAfterSeconds === undefined ? undefined : { "retry-after": String(retryAfterSeconds) },
   });

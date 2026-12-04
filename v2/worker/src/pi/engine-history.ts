@@ -1,5 +1,5 @@
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
-import { AssistantEntry, ToolResultEntry, type Conversation, type EntryRecord } from "@earendil-works/pi-durable";
+import { AssistantEntry, ToolResultEntry, type Conversation, type Cursor, type EntryRecord } from "@earendil-works/pi-durable";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -8,7 +8,7 @@ import * as Stream from "effect/Stream";
 import { DoSqlite } from "../effect/do-sqlite.ts";
 import { ConflictError, NotFoundError, runApiEffect, type DomainError } from "../effect/errors.ts";
 import { ensurePiHistoryIndexes, readPiHistoryPage } from "./history.ts";
-import { CamelRunUserEntry, isUserContentEntry, type MappedHistoryResult } from "./migrate.ts";
+import { CamelRunUserEntry, isMessageEntry, type MappedHistoryResult } from "./migrate.ts";
 
 /** A fork copies at most this many entries, and this many serialized bytes, per RPC to the forked DO. */
 const FORK_PAGE_ENTRIES = 128;
@@ -34,6 +34,16 @@ export interface ForkPage {
   entryMeta: ForkEntryMeta[];
 }
 
+export async function findLatestEntry(conv: Conversation, matches: (entry: EntryRecord) => boolean): Promise<EntryRecord | undefined> {
+  let cursor: Cursor | undefined;
+  for (;;) {
+    const page = await conv.entries({ order: "descending" }, 16, cursor, BG);
+    const entry = page.items.find(matches);
+    if (entry || !page.next) return entry;
+    cursor = page.next;
+  }
+}
+
 function assistantToolCallIds(entry: EntryRecord): Set<string> | null {
   const msg = entry.model?.[0];
   if (!msg || msg.role !== "assistant" || !Array.isArray(msg.content)) return null;
@@ -55,7 +65,8 @@ interface PiHistoryDependencies {
 function historyService(db: typeof DoSqlite.Service, deps: PiHistoryDependencies) {
   let historyIndexesReady = false;
 
-  function hasPiRootConversation(): boolean {
+  function hasRoot(): boolean {
+    if (deps.isRootReady()) return true;
     const sql = deps.getSql();
     const hasTable = sql
       .exec<{ name: string }>(
@@ -100,9 +111,7 @@ function historyService(db: typeof DoSqlite.Service, deps: PiHistoryDependencies
     /** Adds assistant model usage and stop reason (see `readPiHistoryPage`). */
     usage?: boolean;
   }): Effect.fn.Return<MappedHistoryResult | null> {
-    if (!deps.isRootReady() && !hasPiRootConversation()) {
-      return null;
-    }
+    if (!hasRoot()) return null;
     const sql = deps.getSql();
     if (!historyIndexesReady) {
       ensurePiHistoryIndexes(sql);
@@ -112,9 +121,7 @@ function historyService(db: typeof DoSqlite.Service, deps: PiHistoryDependencies
   });
 
   const getMessageCount = Effect.fn("PiHistory.getMessageCount")(function*(): Effect.fn.Return<number | null, DomainError> {
-    if (!deps.isRootReady() && !hasPiRootConversation()) {
-      return null;
-    }
+    if (!hasRoot()) return null;
     try {
       const row = deps.getSql()
         .exec<{ cnt: number }>(
@@ -135,7 +142,7 @@ function historyService(db: typeof DoSqlite.Service, deps: PiHistoryDependencies
     for (;;) {
       const page = yield* Effect.promise(() => conv.entries({ order: "ascending" }, 256, cursor, BG));
       for (const e of page.items) {
-        if (isUserContentEntry(e) || AssistantEntry.is(e) || ToolResultEntry.is(e)) count++;
+        if (isMessageEntry(e)) count++;
       }
       if (!page.next) break;
       cursor = page.next;
@@ -156,8 +163,6 @@ function historyService(db: typeof DoSqlite.Service, deps: PiHistoryDependencies
     if (activeRunId && atSeq === undefined) {
       return yield* new ConflictError({ code: "fork_point_running", message: "Cannot fork a turn that is still running" });
     }
-    const isContent = (e: EntryRecord) =>
-      isUserContentEntry(e) || AssistantEntry.is(e) || ToolResultEntry.is(e);
     const conv = yield* Effect.promise(deps.getRootConversation);
     if (!conv) {
       if (atSeq !== undefined) {
@@ -187,7 +192,7 @@ function historyService(db: typeof DoSqlite.Service, deps: PiHistoryDependencies
             if (runId === activeRunId) activeRunStartSeq = id;
           }
           if (atSeq !== undefined && id === atSeq) {
-            if (!isContent(e)) {
+            if (!isMessageEntry(e)) {
               return yield* new NotFoundError({ code: "fork_point_invalid", message: `Fork target '${atSeq}' not found in agent history` });
             }
             targetSeq = id;
@@ -304,23 +309,14 @@ function historyService(db: typeof DoSqlite.Service, deps: PiHistoryDependencies
   });
 
   const getLatestMessageMeta = Effect.fn("PiHistory.getLatestMessageMeta")(function*(): Effect.fn.Return<{ seq: number; createdAt: number } | null, DomainError> {
-    if (!deps.isRootReady() && !hasPiRootConversation()) return null;
+    if (!hasRoot()) return null;
     yield* deps.ensureStarted();
     const conv = yield* Effect.promise(deps.getRootConversation);
     if (!conv) return null;
-    let cursor: import("@earendil-works/pi-durable").Cursor | undefined;
-    for (;;) {
-      const page = yield* Effect.promise(() => conv.entries({ order: "descending" }, 16, cursor, BG));
-      for (const e of page.items) {
-        if (isUserContentEntry(e) || AssistantEntry.is(e) || ToolResultEntry.is(e)) {
-          const msg = e.model?.[0] as { timestamp?: number } | undefined;
-          return { seq: Number(e.id), createdAt: msg?.timestamp || (yield* Clock.currentTimeMillis) };
-        }
-      }
-      if (!page.next) break;
-      cursor = page.next;
-    }
-    return null;
+    const entry = yield* Effect.promise(() => findLatestEntry(conv, isMessageEntry));
+    if (!entry) return null;
+    const msg = entry.model?.[0] as { timestamp?: number } | undefined;
+    return { seq: Number(entry.id), createdAt: msg?.timestamp || (yield* Clock.currentTimeMillis) };
   });
 
   function exportForkPages(plan: ForkPlan): Stream.Stream<ForkPage, unknown> {
@@ -333,7 +329,7 @@ function historyService(db: typeof DoSqlite.Service, deps: PiHistoryDependencies
   }
 
   return {
-    hasPiRootConversation,
+    hasRoot,
     recordEntryMeta,
     getHistory,
     getMessageCount,

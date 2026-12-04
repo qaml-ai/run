@@ -8,7 +8,7 @@ import { BodyTooLargeError, readBytesLimitedEffect } from "../../worker/src/comp
 import { awsErrorResponse, toAwsError } from "../../worker/src/compat/agentcore/errors.ts";
 import { AgentServerClient } from "../../worker/src/compat/langgraph/remote.ts";
 import { errorHttpResponse, errorResponse, openAIError } from "../../worker/src/compat/openai/errors.ts";
-import { loadFileEffect } from "../../worker/src/compat/openai/files.ts";
+import { loadFile as loadFileEffect } from "../../worker/src/compat/openai/files.ts";
 import { ItemBuilder } from "../../worker/src/compat/openai/mapping.ts";
 import { sessionEventStream } from "../../worker/src/compat/openai/stream.ts";
 import { getVault, type VaultScope } from "../../worker/src/compat/vaults.ts";

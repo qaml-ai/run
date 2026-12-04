@@ -27,7 +27,7 @@ import type { DomainError } from "../../effect/errors.ts";
 import { openSecretBound, sealSecretBound, vaultMacHex, vaultSecret } from "../../crypto.ts";
 import type { AuthContext, Env, RpcStub } from "../../types.ts";
 import { strictBearer } from "../request.ts";
-import { AwsError, compatFailure } from "./errors.ts";
+import { agentCoreCall, AwsError } from "./errors.ts";
 import { PRESIGN_PARAMS, parseSigV4Authorization, timingSafeEqualHex, verifySigV4Effect } from "./sigv4.ts";
 import type { AgentCoreDO } from "./store.ts";
 
@@ -130,13 +130,13 @@ export const identifyCallerEffect = Effect.fn("AgentCore.identifyCaller")(functi
     if (req.headers.has("x-amz-security-token")) {
       return yield* Effect.fail(new AwsError(403, "UnrecognizedClientException", "X-Amz-Security-Token is not accepted: camelRun access keys have no session token. AWS credentials are not accepted here."));
     }
-    const tenantId = yield* Effect.tryPromise({ try: () => verifiedAccessKeyTenant(env, parsed.accessKeyId), catch: compatFailure });
+    const tenantId = yield* agentCoreCall(() => verifiedAccessKeyTenant(env, parsed.accessKeyId));
     if (!tenantId) {
       return yield* Effect.fail(new AwsError(403, "UnrecognizedClientException",
         "The security token included in the request is invalid. Sign with a camelRun-issued access key (POST /v2/agentcore/access-keys); AWS credentials are not accepted here."));
     }
     const stub = agentCoreStub(env, tenantId);
-    const row = yield* Effect.tryPromise({ try: () => stub.getAccessKey(parsed.accessKeyId), catch: compatFailure });
+    const row = yield* agentCoreCall(() => stub.getAccessKey(parsed.accessKeyId));
     if (!row) return yield* Effect.fail(invalidToken());
     const sealed = yield* Effect.tryPromise({
       try: () => openAccessKey(env, tenantId, parsed.accessKeyId, row.sealed),
@@ -150,7 +150,7 @@ export const identifyCallerEffect = Effect.fn("AgentCore.identifyCaller")(functi
     if (auth.tenantId !== tenantId) return yield* Effect.fail(invalidToken());
     const now = yield* Clock.currentTimeMillis;
     if (row.lastUsedAt === null || now - row.lastUsedAt > TOUCH_INTERVAL_MS) {
-      yield* Effect.tryPromise({ try: () => stub.touchAccessKey(parsed.accessKeyId, now), catch: compatFailure });
+      yield* agentCoreCall(() => stub.touchAccessKey(parsed.accessKeyId, now));
     }
     return { auth, bearer: sealed.apiKey, via: "sigv4" };
   }

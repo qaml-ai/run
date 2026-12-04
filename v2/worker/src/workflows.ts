@@ -3,10 +3,8 @@ import {
   type CodemodeRemote,
   type CodemodeTool,
 } from "@earendil-works/pi-codemode/portable";
-import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import { sha256Hex } from "./crypto.ts";
-import { InternalDefectError } from "./effect/errors.ts";
 import type { Env } from "./types.ts";
 
 export interface WorkflowHostCallbacks {
@@ -73,20 +71,9 @@ export async function executeAgentWorkflow(
   callbacks: WorkflowHostCallbacks,
   sandboxConfig: WorkflowSandboxConfig = {},
 ): Promise<WorkflowExecutionSummary> {
-  return Effect.runPromise(executeAgentWorkflowEffect(workflowId, scope, code, callbacks, sandboxConfig));
-}
-
-export const executeAgentWorkflowEffect = Effect.fn("AgentWorkflow.execute")(function*(
-  workflowId: string,
-  scope: string,
-  code: string,
-  callbacks: WorkflowHostCallbacks,
-  sandboxConfig: WorkflowSandboxConfig = {},
-): Effect.fn.Return<WorkflowExecutionSummary> {
   const scopeSeqs = new Map<string, number>();
   let stepsExecuted = 0;
   let cachedSteps = 0;
-  const runHost = Effect.runPromiseWith(yield* Effect.context<never>());
 
   const normalizeScopePrefix = (raw: unknown): string => (typeof raw === "string" ? raw : "");
 
@@ -96,44 +83,37 @@ export const executeAgentWorkflowEffect = Effect.fn("AgentWorkflow.execute")(fun
     return seq;
   };
 
-  const computeStepKey = Effect.fn("AgentWorkflow.computeStepKey")(function*(
+  const computeStepKey = async (
     scopePrefix: string,
     kind: string,
     payload: unknown,
-  ) {
+  ): Promise<{ stepKey: string; stepScope: string }> => {
     const idx = nextScopeSeq(scopePrefix);
-    const hash = yield* Effect.tryPromise({
-      try: () => sha256Hex(JSON.stringify(payload ?? null)),
-      catch: (cause) => cause,
-    });
-    const digest = hash.slice(0, 16);
+    const digest = (await sha256Hex(JSON.stringify(payload ?? null))).slice(0, 16);
     const localKey = `s${idx}:${kind}:${digest}`;
     return {
       stepKey: scopePrefix ? `${scopePrefix}/${localKey}` : localKey,
       stepScope: scopePrefix ? `${scopePrefix}/s${idx}` : `s${idx}`,
     };
-  });
+  };
 
-  const runCached = Effect.fn("AgentWorkflow.runCached")(function*<T>(
+  const runCached = async <T>(
     scopePrefix: string,
     kind: string,
     keyPayload: unknown,
-    compute: Effect.Effect<T, unknown>,
-  ): Effect.fn.Return<T, unknown> {
-    const { stepKey } = yield* computeStepKey(scopePrefix, kind, keyPayload);
+    compute: () => Promise<T>,
+  ): Promise<T> => {
+    const { stepKey } = await computeStepKey(scopePrefix, kind, keyPayload);
     const cached = callbacks.getCachedStep(scope, stepKey);
     if (cached !== undefined) {
       cachedSteps++;
       return cached as T;
     }
-    const fresh = yield* compute;
+    const fresh = await compute();
     callbacks.putCachedStep(scope, stepKey, fresh);
     stepsExecuted++;
     return fresh;
-  });
-
-  const hostPromise = <T>(run: () => Promise<T>) =>
-    Effect.tryPromise({ try: async () => run(), catch: (cause) => cause });
+  };
 
   const resolveRemote = (): CodemodeRemote => {
     if (sandboxConfig.remote) {
@@ -150,110 +130,108 @@ export const executeAgentWorkflowEffect = Effect.fn("AgentWorkflow.execute")(fun
     ) as unknown as CodemodeRemote;
   };
 
-  const hostCall = Effect.fn("AgentWorkflow.hostCall")(function*(rawArgs: unknown): Effect.fn.Return<unknown, unknown> {
-    const tuple = Array.isArray(rawArgs) ? rawArgs : [rawArgs];
-    const op = String(tuple[0] ?? "");
-    const payload =
-      tuple[1] && typeof tuple[1] === "object" && !Array.isArray(tuple[1])
-        ? (tuple[1] as Record<string, unknown>)
-        : {};
-    const scopePrefix = normalizeScopePrefix(payload.scopePrefix);
-
-    if (op === "wf:agent") {
-      const prompt = String(payload.prompt ?? "");
-      const opts =
-        payload.opts && typeof payload.opts === "object"
-          ? (payload.opts as Record<string, unknown>)
-          : {};
-      return yield* runCached(scopePrefix, "agent", { prompt, opts },
-        hostPromise(() => callbacks.runAgentStep(prompt, opts)),
-      );
-    }
-
-    if (op === "wf:bash") {
-      const command = String(payload.command ?? "");
-      const opts =
-        payload.opts && typeof payload.opts === "object"
-          ? (payload.opts as Record<string, unknown>)
-          : {};
-      return yield* runCached(scopePrefix, "bash", { command, opts },
-        hostPromise(() => callbacks.runBashStep(command, opts)),
-      );
-    }
-
-    if (op === "wf:commit") {
-      const message = String(payload.message ?? "workflow checkpoint");
-      return yield* runCached(scopePrefix, "commit", { message },
-        hostPromise(() => callbacks.runCommitStep(message)),
-      );
-    }
-
-    if (op === "wf:sleep") {
-      // One call waits at most WF_SLEEP_MAX_MS; the script's 120-second sandbox budget bounds the total. The result
-      // says how long it really waited, and `requestedMs` when that was more than the maximum.
-      const requested = Math.max(0, Number(payload.ms ?? 0) || 0);
-      const ms = Math.min(WF_SLEEP_MAX_MS, requested);
-      return yield* runCached(scopePrefix, "sleep", { ms }, Effect.gen(function*() {
-        const started = yield* Clock.currentTimeMillis;
-        if (ms > 0) {
-          yield* Effect.sleep(ms);
-        }
-        const sleptMs = (yield* Clock.currentTimeMillis) - started;
-        return requested > ms ? { sleptMs, requestedMs: requested } : { sleptMs };
-      }));
-    }
-
-    if (op === "wf:tool") {
-      const name = String(payload.name ?? "");
-      const args =
-        payload.args && typeof payload.args === "object"
-          ? (payload.args as Record<string, unknown>)
-          : {};
-      return yield* runCached(scopePrefix, `tool:${name}`, { name, args },
-        hostPromise(() => callbacks.runToolStep(name, args)),
-      );
-    }
-
-    if (op === "wf:parallel_begin") {
-      const idx = nextScopeSeq(scopePrefix);
-      const parallelScope = scopePrefix ? `${scopePrefix}/p${idx}` : `p${idx}`;
-      return { parallelScope };
-    }
-
-    if (op === "wf:step_check") {
-      const name = String(payload.name ?? "step");
-      const { stepKey, stepScope } = yield* computeStepKey(scopePrefix, "custom", { name });
-      const existing = callbacks.getCachedStep(scope, stepKey);
-      if (existing !== undefined) {
-        cachedSteps++;
-        return {
-          found: true,
-          stepKey,
-          stepScope,
-          value: isWorkflowStepEnvelope(existing) ? existing.value : existing,
-        };
-      }
-      return { found: false, stepKey, stepScope };
-    }
-
-    if (op === "wf:step_save") {
-      const stepKey = String(payload.key ?? "");
-      const envelope: WorkflowStepEnvelope = {
-        [WF_STEP_ENVELOPE_KEY]: true,
-        value: payload.value ?? null,
-      };
-      callbacks.putCachedStep(scope, stepKey, envelope);
-      stepsExecuted++;
-      return { saved: true };
-    }
-
-    return yield* Effect.fail(new Error(`Unknown workflow host op: ${op}`));
-  });
-
   const wfHostGlobal: CodemodeTool = {
     name: "__wfHostCall",
     spread: true,
-    execute: (rawArgs: unknown) => runHost(hostCall(rawArgs)),
+    async execute(rawArgs: unknown): Promise<unknown> {
+      const tuple = Array.isArray(rawArgs) ? rawArgs : [rawArgs];
+      const op = String(tuple[0] ?? "");
+      const payload =
+        tuple[1] && typeof tuple[1] === "object" && !Array.isArray(tuple[1])
+          ? (tuple[1] as Record<string, unknown>)
+          : {};
+      const scopePrefix = normalizeScopePrefix(payload.scopePrefix);
+
+      if (op === "wf:agent") {
+        const prompt = String(payload.prompt ?? "");
+        const opts =
+          payload.opts && typeof payload.opts === "object"
+            ? (payload.opts as Record<string, unknown>)
+            : {};
+        return runCached(scopePrefix, "agent", { prompt, opts }, () =>
+          callbacks.runAgentStep(prompt, opts),
+        );
+      }
+
+      if (op === "wf:bash") {
+        const command = String(payload.command ?? "");
+        const opts =
+          payload.opts && typeof payload.opts === "object"
+            ? (payload.opts as Record<string, unknown>)
+            : {};
+        return runCached(scopePrefix, "bash", { command, opts }, () =>
+          callbacks.runBashStep(command, opts),
+        );
+      }
+
+      if (op === "wf:commit") {
+        const message = String(payload.message ?? "workflow checkpoint");
+        return runCached(scopePrefix, "commit", { message }, () =>
+          callbacks.runCommitStep(message),
+        );
+      }
+
+      if (op === "wf:sleep") {
+        // One call waits at most WF_SLEEP_MAX_MS; the script's 120-second sandbox budget bounds the total. The result
+        // says how long it really waited, and `requestedMs` when that was more than the maximum.
+        const requested = Math.max(0, Number(payload.ms ?? 0) || 0);
+        const ms = Math.min(WF_SLEEP_MAX_MS, requested);
+        return runCached(scopePrefix, "sleep", { ms }, async () => {
+          const started = Date.now();
+          if (ms > 0) {
+            await Effect.runPromise(Effect.sleep(ms));
+          }
+          const sleptMs = Date.now() - started;
+          return requested > ms ? { sleptMs, requestedMs: requested } : { sleptMs };
+        });
+      }
+
+      if (op === "wf:tool") {
+        const name = String(payload.name ?? "");
+        const args =
+          payload.args && typeof payload.args === "object"
+            ? (payload.args as Record<string, unknown>)
+            : {};
+        return runCached(scopePrefix, `tool:${name}`, { name, args }, () =>
+          callbacks.runToolStep(name, args),
+        );
+      }
+
+      if (op === "wf:parallel_begin") {
+        const idx = nextScopeSeq(scopePrefix);
+        const parallelScope = scopePrefix ? `${scopePrefix}/p${idx}` : `p${idx}`;
+        return { parallelScope };
+      }
+
+      if (op === "wf:step_check") {
+        const name = String(payload.name ?? "step");
+        const { stepKey, stepScope } = await computeStepKey(scopePrefix, "custom", { name });
+        const existing = callbacks.getCachedStep(scope, stepKey);
+        if (existing !== undefined) {
+          cachedSteps++;
+          return {
+            found: true,
+            stepKey,
+            stepScope,
+            value: isWorkflowStepEnvelope(existing) ? existing.value : existing,
+          };
+        }
+        return { found: false, stepKey, stepScope };
+      }
+
+      if (op === "wf:step_save") {
+        const stepKey = String(payload.key ?? "");
+        const envelope: WorkflowStepEnvelope = {
+          [WF_STEP_ENVELOPE_KEY]: true,
+          value: payload.value ?? null,
+        };
+        callbacks.putCachedStep(scope, stepKey, envelope);
+        stepsExecuted++;
+        return { saved: true };
+      }
+
+      throw new Error(`Unknown workflow host op: ${op}`);
+    },
   };
 
   const wrappedCode = `
@@ -364,62 +342,57 @@ ${code}
 })();
 `;
 
-  const executeSandbox = Effect.tryPromise({
-    try: async (): Promise<WorkflowExecutionSummary> => {
-      const sandbox = new RemoteCodemodeSandbox({
-        remote: resolveRemote,
-        globals: [wfHostGlobal],
-        timeoutMs: sandboxConfig.timeoutMs ?? 120_000,
-        interruptBudget: sandboxConfig.interruptBudget ?? 1_000_000,
-        memoryLimitBytes: sandboxConfig.memoryLimitBytes ?? 32 * 1024 * 1024,
-      });
+  try {
+    const sandbox = new RemoteCodemodeSandbox({
+      remote: resolveRemote,
+      globals: [wfHostGlobal],
+      timeoutMs: sandboxConfig.timeoutMs ?? 120_000,
+      interruptBudget: sandboxConfig.interruptBudget ?? 1_000_000,
+      memoryLimitBytes: sandboxConfig.memoryLimitBytes ?? 32 * 1024 * 1024,
+    });
 
-      const outcome = await sandbox.execute(wrappedCode);
-      const logs = outcome.output
-        .filter((item): item is { type: "text"; text: string; console?: true } => item.type === "text")
-        .map((item) => item.text);
+    const outcome = await sandbox.execute(wrappedCode);
+    const logs = outcome.output
+      .filter((item): item is { type: "text"; text: string; console?: true } => item.type === "text")
+      .map((item) => item.text);
 
-      if (!outcome.ok) {
-        return {
-          workflowId,
-          scope,
-          status: "failed",
-          result: null,
-          output: null,
-          logs,
-          stepsExecuted,
-          cachedSteps,
-          error: { code: "workflow_failed", message: outcome.error.message },
-        };
-      }
-
+    if (!outcome.ok) {
       return {
         workflowId,
         scope,
-        status: "completed",
-        result: outcome.value ?? null,
-        output: outcome.value ?? null,
+        status: "failed",
+        result: null,
+        output: null,
         logs,
         stepsExecuted,
         cachedSteps,
-        error: null,
+        error: { code: "workflow_failed", message: outcome.error.message },
       };
-    },
-    catch: (cause) => new InternalDefectError({
-      code: "workflow_failed",
-      message: cause instanceof Error ? cause.message : String(cause),
-      cause,
-    }),
-  });
-  return yield* executeSandbox.pipe(Effect.catch((failure) => Effect.succeed({
-    workflowId,
-    scope,
-    status: "failed",
-    result: null,
-    output: null,
-    logs: [],
-    stepsExecuted,
-    cachedSteps,
-    error: { code: failure.code, message: failure.message },
-  } satisfies WorkflowExecutionSummary)));
-});
+    }
+
+    return {
+      workflowId,
+      scope,
+      status: "completed",
+      result: outcome.value ?? null,
+      output: outcome.value ?? null,
+      logs,
+      stepsExecuted,
+      cachedSteps,
+      error: null,
+    };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      workflowId,
+      scope,
+      status: "failed",
+      result: null,
+      output: null,
+      logs: [],
+      stepsExecuted,
+      cachedSteps,
+      error: { code: "workflow_failed", message },
+    };
+  }
+}

@@ -6,8 +6,8 @@ import { fetchOpenRouterGenerationCost } from "../pi/openrouter-generation.ts";
 import { isProductionRuntime } from "../lib/runtime-env.ts";
 import { TENANT_PENDING_COSTS_JOB, scheduleJob, type TenantState, ensureSql, neverInitialized } from "./runtime.ts";
 import { billingError, billingPatch, capConfirmation, monthlyCapControl } from "../billing-controls.ts";
-import { decodeBillingCursor, readBillingActivity, validateBillingLimit } from "../billing-activity.ts";
-import { recordDailyUsage, readUsageDaysEffect, readUsageByAgentEffect } from "../tenant-usage.ts";
+import { creditLedgerColumns, decodeBillingCursor, projectCreditLedger, readBillingActivity, validateBillingLimit, type CreditLedgerRow } from "../billing-activity.ts";
+import { readBillingUsage, readUsageByAgentEffect, readUsageDaysEffect, recordDailyUsage } from "../tenant-usage.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { randomId } from "../crypto.ts";
 import { assertScope } from "../lib/scopes.ts";
@@ -104,36 +104,6 @@ export function starterModelSettings(runtime: TenantState, profile: TenantProfil
 
 // Billing summaries and controls
 
-type DailyUsageRow = {
-  day: string;
-  model: string;
-  runsCount: number;
-  inputTokens: number;
-  outputTokens: number;
-  vmMs: number;
-  agentMs: number | null;
-  costUsd: number;
-};
-
-const usageMetric = {
-  cacheReadTokens: "cache_read_tokens AS cacheReadTokens",
-  ownKeyRuns: "own_key_runs AS ownKeyRuns",
-};
-
-export function readDailyUsage<Metric extends keyof typeof usageMetric>(sql: SqlStorage, since: string, metric: Metric) {
-  return sql.exec<DailyUsageRow & Record<Metric, number | null>>(
-    `SELECT day, model, runs_count AS runsCount, input_tokens AS inputTokens, output_tokens AS outputTokens,
-       ${usageMetric[metric]}, vm_ms AS vmMs, agent_ms AS agentMs, cost_usd AS costUsd
-     FROM usage_daily WHERE day >= ?1 ORDER BY day DESC, model ASC`, since,
-  ).toArray();
-}
-
-function readBillingUsage(sql: SqlStorage, since: string) {
-  return readDailyUsage(sql, since, "cacheReadTokens").map((row) => ({
-    ...row, cacheReadTokens: Number(row.cacheReadTokens ?? 0), agentMs: Number(row.agentMs ?? 0),
-  }));
-}
-
 function billingSummarySync(runtime: TenantState): {
   autoTopUp?: ReturnType<AutoTopUp["summary"]>;
   starterCreditUsd: number;
@@ -172,13 +142,9 @@ function billingSummarySync(runtime: TenantState): {
 
 export function readCreditLedger(sql: SqlStorage, limit: number, fundingOnly = false) {
   const where = fundingOnly ? "WHERE kind IN ('topup', 'purchase', 'refund')" : "";
-  return sql.exec<{
-    id: string; ref_id: string; amount_usd: number; kind: string; note: string | null; created_at: number;
-  }>(`SELECT id, ref_id, amount_usd, kind, note, created_at FROM credit_ledger
-     ${where} ORDER BY created_at DESC LIMIT ?1`, limit).toArray().map((row) => ({
-    id: row.id, refId: row.ref_id, amountUsd: Number(row.amount_usd),
-    kind: row.kind, note: row.note, createdAt: Number(row.created_at),
-  }));
+  return sql.exec<CreditLedgerRow>(
+    `SELECT ${creditLedgerColumns} FROM credit_ledger ${where} ORDER BY created_at DESC LIMIT ?1`, limit,
+  ).toArray().map(projectCreditLedger);
 }
 
 /** For Workers from before getBillingPage (a rollout or a rollback); remove a release after V2-L18 ships. */

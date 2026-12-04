@@ -7,6 +7,7 @@ import { Buffer } from "node:buffer";
 import { SVG_RENDER_LIMITS as LIMITS } from "../../svg-renderer/limits.ts";
 import { computeRawHmacHex, constantTimeEqual, randomId, vaultSecret } from "./crypto.ts";
 import { fromApiError, InternalDefectError, toApiError, type DomainError } from "./effect/errors.ts";
+import { readBoundedBytes } from "./lib/egress.ts";
 import { imageHeader, imageIntact, RASTER_IMAGE_MIME_TYPES } from "./lib/image-header.ts";
 import { ApiError, jsonResponse, type Env } from "./types.ts";
 
@@ -23,7 +24,7 @@ function svgFailure(cause: unknown): DomainError {
 }
 
 const svgIo = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: svgIoError });
-const svgError = (status: number, code: string, message: string) => fromApiError(new ApiError(status, code, message));
+const svgError = (status: number, code: string, message: string) => fromApiError({ status, code, message });
 
 function runSvgOperation<A>(effect: Effect.Effect<A, DomainError>): Promise<A> {
   return Effect.runPromise(effect.pipe(Effect.mapError((error) =>
@@ -31,18 +32,7 @@ function runSvgOperation<A>(effect: Effect.Effect<A, DomainError>): Promise<A> {
 }
 
 const mediaHmac = (env: Pick<Env, "VAULT_SECRET">, mediaId: string, tenantId: string, exp: number) =>
-  svgIo(() => computeRawHmacHex(`camelrun-media-v2:${mediaId}:${tenantId}:${exp}`, vaultSecret(env)));
-
-const signMediaUrlParamsEffect = Effect.fn("SvgMedia.signUrl")(function*(
-  env: Pick<Env, "VAULT_SECRET">,
-  mediaId: string,
-  tenantId: string,
-  ttlSeconds = MEDIA_SIGNED_URL_TTL_SECONDS,
-) {
-  const exp = Math.floor((yield* Clock.currentTimeMillis) / 1000) + ttlSeconds;
-  const sig = yield* mediaHmac(env, mediaId, tenantId, exp);
-  return { exp, sig, expiresAt: new Date(exp * 1000).toISOString() };
-});
+  computeRawHmacHex(`camelrun-media-v2:${mediaId}:${tenantId}:${exp}`, vaultSecret(env));
 
 export async function signMediaUrlParams(
   env: Pick<Env, "VAULT_SECRET">,
@@ -50,7 +40,9 @@ export async function signMediaUrlParams(
   tenantId: string,
   ttlSeconds = MEDIA_SIGNED_URL_TTL_SECONDS,
 ): Promise<{ exp: number; sig: string; expiresAt: string }> {
-  return runSvgOperation(signMediaUrlParamsEffect(env, mediaId, tenantId, ttlSeconds));
+  const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
+  const sig = await mediaHmac(env, mediaId, tenantId, exp);
+  return { exp, sig, expiresAt: new Date(exp * 1000).toISOString() };
 }
 
 export const verifyMediaUrlSignatureEffect = Effect.fn("SvgMedia.verifyUrl")(function*(
@@ -68,7 +60,7 @@ export const verifyMediaUrlSignatureEffect = Effect.fn("SvgMedia.verifyUrl")(fun
   if (!Number.isSafeInteger(exp) || exp < nowSec) {
     return { valid: false, remainingSeconds: 0 };
   }
-  const expected = yield* mediaHmac(env, mediaId, tenantId, exp);
+  const expected = yield* svgIo(() => mediaHmac(env, mediaId, tenantId, exp));
   if (!constantTimeEqual(sigParam.toLowerCase(), expected)) {
     return { valid: false, remainingSeconds: 0 };
   }
@@ -86,33 +78,17 @@ async function readStreamWithLimit(
   if (Number(request.headers.get("content-length")) > maxBytes) {
     throw new ApiError(413, tooLargeCode, tooLargeMessage);
   }
-  const reader = request.body?.getReader();
-  if (!reader) throw new ApiError(400, emptyCode, emptyMessage);
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  try {
-    for (;;) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      size += value.byteLength;
-      if (size > maxBytes) {
-        await reader.cancel();
-        throw new ApiError(413, tooLargeCode, tooLargeMessage);
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks, size);
+  if (!request.body) throw new ApiError(400, emptyCode, emptyMessage);
+  const bytes = await readBoundedBytes(request.body, maxBytes, () => new ApiError(413, tooLargeCode, tooLargeMessage), true);
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 }
 
-const readLimitedStream = Effect.fn("SvgMedia.readLimitedStream")((...args: Parameters<typeof readStreamWithLimit>) =>
-  Effect.tryPromise({ try: () => readStreamWithLimit(...args), catch: svgFailure }));
+const readLimitedStream = (...args: Parameters<typeof readStreamWithLimit>) =>
+  Effect.tryPromise({ try: () => readStreamWithLimit(...args), catch: svgFailure });
 
 const decodeJson = Schema.decodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 
-const readSvgRequestEffect = Effect.fn("SvgMedia.readRequest")(function*(request: Request) {
+export const readSvgRequest = Effect.fn("SvgMedia.readRequest")(function*(request: Request) {
   const buf = yield* readLimitedStream(
     request,
     LIMITS.bodyBytes,
@@ -125,10 +101,6 @@ const readSvgRequestEffect = Effect.fn("SvgMedia.readRequest")(function*(request
     Effect.mapError(() => svgError(400, "invalid_svg", "SVG render request requires a JSON body")),
   );
 });
-
-export async function readSvgRequest(request: Request): Promise<any> {
-  return runSvgOperation(readSvgRequestEffect(request));
-}
 
 export interface SvgRenderDeadlineOptions {
   /** Absolute epoch ms deadline shared end-to-end across file resolution and rendering. */
@@ -244,7 +216,7 @@ const hasImageData = Schema.is(Schema.Struct({ data: Schema.String, contentType:
 const isString = Schema.is(Schema.String);
 const imageBudgetExceeded = () => svgError(413, "render_too_large", "SVG input exceeds the image byte budget");
 
-const handleMediaUploadRequestEffect = Effect.fn("SvgMedia.upload")(function*(
+export const handleMediaUploadRequest = Effect.fn("SvgMedia.upload")(function*(
   env: Env,
   tenantId: string,
   request: Request,
@@ -316,7 +288,7 @@ const handleMediaUploadRequestEffect = Effect.fn("SvgMedia.upload")(function*(
     },
   }));
 
-  const signed = yield* signMediaUrlParamsEffect(env, id, tenantId);
+  const signed = yield* svgIo(() => signMediaUrlParams(env, id, tenantId));
   return jsonResponse({
     id,
     url: `/v2/images/${id}?exp=${signed.exp}&sig=${signed.sig}`,
@@ -328,11 +300,7 @@ const handleMediaUploadRequestEffect = Effect.fn("SvgMedia.upload")(function*(
   });
 });
 
-export async function handleMediaUploadRequest(env: Env, tenantId: string, request: Request): Promise<Response> {
-  return runSvgOperation(handleMediaUploadRequestEffect(env, tenantId, request));
-}
-
-const handleMediaDeleteRequestEffect = Effect.fn("SvgMedia.delete")(function*(
+export const handleMediaDeleteRequest = Effect.fn("SvgMedia.delete")(function*(
   env: Env,
   tenantId: string,
   id: string,
@@ -351,10 +319,6 @@ const handleMediaDeleteRequestEffect = Effect.fn("SvgMedia.delete")(function*(
   yield* svgIo(() => abuseMeteredBucket(env, tenantId, bucket).delete(`images/${id}`));
   return jsonResponse({ ok: true, id, deleted: true });
 });
-
-export async function handleMediaDeleteRequest(env: Env, tenantId: string, id: string): Promise<Response> {
-  return runSvgOperation(handleMediaDeleteRequestEffect(env, tenantId, id));
-}
 
 const resolveRenderFilesEffect = Effect.fn("SvgMedia.resolveFiles")(function*(
   env: Env,
@@ -493,6 +457,10 @@ export interface SvgRenderOutcome {
   code?: string;
 }
 
+type SvgUsageTenant = {
+  settleUsage(input: { refId: string; model: string; inputTokens: number; outputTokens: number; vmMs: number; costUsd: number; note?: string; skipLedger?: boolean; responseCount?: number }): Promise<unknown>;
+};
+
 function sanitizeUsageErrorCode(code: string | undefined): string {
   return (code ?? "unknown").replace(/[^a-z0-9_-]/gi, "_").slice(0, 64) || "unknown";
 }
@@ -510,19 +478,6 @@ export async function recordSvgRenderUsage(
   note = "POST /v2/images/render",
   outcome: SvgRenderOutcome = { ok: true },
 ): Promise<void> {
-  return Effect.runPromise(recordSvgRenderUsageEffect(tenantStub, durationMs, note, outcome));
-}
-
-type SvgUsageTenant = {
-  settleUsage(input: { refId: string; model: string; inputTokens: number; outputTokens: number; vmMs: number; costUsd: number; note?: string; skipLedger?: boolean; responseCount?: number }): Promise<unknown>;
-};
-
-const recordSvgRenderUsageEffect = Effect.fn("SvgMedia.recordUsage")(function*(
-  tenantStub: SvgUsageTenant,
-  durationMs: number,
-  note = "POST /v2/images/render",
-  outcome: SvgRenderOutcome = { ok: true },
-) {
   const refId = `svg:${randomId("rnd", 8)}`;
   const vmMs = Math.max(0, Math.round(durationMs));
   const errorCode = outcome.ok ? undefined : sanitizeUsageErrorCode(outcome.code);
@@ -537,8 +492,8 @@ const recordSvgRenderUsageEffect = Effect.fn("SvgMedia.recordUsage")(function*(
       durationMs: vmMs,
     }));
   }
-  yield* Effect.tryPromise({
-    try: () => tenantStub.settleUsage({
+  try {
+    await tenantStub.settleUsage({
       responseCount: 1,
       refId,
       model,
@@ -548,9 +503,8 @@ const recordSvgRenderUsageEffect = Effect.fn("SvgMedia.recordUsage")(function*(
       costUsd: 0,
       note: outcome.ok ? note : `${note} failed: ${errorCode}`,
       skipLedger: true,
-    }),
-    catch: svgIoError,
-  }).pipe(Effect.catch(({ cause: error }) => Effect.sync(() => {
+    });
+  } catch (error) {
     console.error(JSON.stringify({
       event: "usage_metering_failed",
       source: note,
@@ -558,5 +512,5 @@ const recordSvgRenderUsageEffect = Effect.fn("SvgMedia.recordUsage")(function*(
       model,
       errorMessage: (error instanceof Error ? error.message : String(error)).slice(0, 300),
     }));
-  })));
-});
+  }
+}

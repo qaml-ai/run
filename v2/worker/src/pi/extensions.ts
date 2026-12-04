@@ -58,7 +58,7 @@ import {
 } from "../browser.ts";
 import { sessionFormCall, sessionToolRegistrations, withSessionForm, type BrowserSessionToolOptions } from "../browser-session/extension.ts";
 import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
-import { mintAgentToken, openSecret, randomId, sealSecret, vaultSecret } from "../crypto.ts";
+import { mintSealedAgentToken, openSecret, randomId, sealSecret, vaultSecret } from "../crypto.ts";
 import {
   boundResponseBody,
   EGRESS_DEADLINES,
@@ -106,9 +106,9 @@ import type {
   RunRecord,
 } from "../types.ts";
 import { createCloudflareImageProcessor, isTempScratchPath, isVirtualSkillsPath, resolveCamelEnvPath, writeWorkspaceFiles } from "./camelfs-env.ts";
-import { persistPiImageEffect } from "./image-storage.ts";
+import { persistPiImage } from "./image-storage.ts";
 import { assertWorkspaceWritable, deniesWrite, hasWorkspacePolicy, isRestricted, type WorkspaceAccess } from "../lib/workspace-access.ts";
-import { concreteModelId, responseCost, wasReasoningRetried } from "./models.ts";
+import { concreteModelId, responseCost, responseTokens, wasReasoningRetried } from "./models.ts";
 import { assertDelegateAllowed, delegateHandleId, rosterChildKey } from "../lib/delegate-roster.ts";
 
 export { buildPrefixPreservingCompactionPrompt } from "./bounded-compaction.ts";
@@ -180,7 +180,7 @@ const storeToolImages = Effect.fn("PiExtensions.storeToolImages")(function*(
       output.push(block);
       continue;
     }
-    const stored = yield* Effect.exit(persistPiImageEffect(block, tenantId, bucket));
+    const stored = yield* Effect.exit(persistPiImage(block, tenantId, bucket));
     if (stored._tag === "Success") output.push(stored.value);
     else {
       failed = true;
@@ -1114,28 +1114,17 @@ export function buildBillingUsageEvent(
   api: Pick<HookApi, "conversationId" | "taskId">,
   kind: "response" | "compaction",
 ): BillingUsageEvent {
-  // pi-ai reports `usage.input` as UNCACHED input tokens, while CamelRun v2's usage &
-  // pricing schema defines `inputTokens` as TOTAL input tokens (inclusive of cache tokens).
-  const uncachedInputTokens = message.usage?.input ?? 0;
-  const outputTokens = message.usage?.output ?? 0;
-  const cacheReadTokens = message.usage?.cacheRead ?? 0;
-  const cacheWriteTokens = message.usage?.cacheWrite ?? 0;
-  const inputTokens = uncachedInputTokens + cacheReadTokens + cacheWriteTokens;
   // OpenRouter's own charged cost (pi-ai flags it `totalFromProvider`) is authoritative for uncatalogued and
   // 0-or-variable-priced OpenRouter models; otherwise tokens x price. See responseCostUsd.
   const cost = responseCost(`${message.provider}/${message.model}`, message);
-  const costUsd = cost.costUsd;
 
   return {
     conversationId: api.conversationId,
     taskId: api.taskId,
     provider: message.provider,
     model: message.model,
-    inputTokens,
-    outputTokens,
-    cacheReadTokens,
-    cacheWriteTokens,
-    costUsd,
+    ...responseTokens(message.usage),
+    costUsd: cost.costUsd,
     stopReason: message.stopReason,
     kind,
     ...(wasReasoningRetried(message) ? { reasoningRetried: true } : {}),
@@ -2079,8 +2068,7 @@ async function upsertChildAgent(env: Env, key: string, existingId: string | null
   await assertAgentPolicySupported(stub, policy);
 
   if (!existingId) {
-    const { token, tokenHash } = await mintAgentToken(tenantId, id);
-    const sealedToken = await sealSecret(token, vaultSecret(env));
+    const { tokenHash, sealedToken } = await mintSealedAgentToken(env, tenantId, id);
     await tenantStub.upsertAgentIndex({
       id,
       key,
@@ -2270,23 +2258,11 @@ export function createCamelRunDelegateExtension(
     const instructions = args.instructions ?? defCfg?.instructions ?? config.instructions;
     const childBuiltins = (defCfg?.builtins ?? config.builtins).filter((b) => b !== "delegate");
 
-    let childRepoId = config.repoId;
-    let childLineage = config.lineage;
-    let childBranch = config.branch;
-
-    if (args.forkRepo && config.lineage) {
-      const cfs = new CamelFsClient(env, config.tenantId);
-      const forked = await cfs.forkLineage(config.lineage, { sourceRef: config.branch });
-      const repoRec = await tenantStub.createRepo({
-        name: `${childKey}-fork`,
-        existingLineage: forked.lineage,
-        defaultRef: forked.ref,
-        commit: forked.commit,
-      });
-      childRepoId = repoRec.repoId;
-      childLineage = repoRec.lineage;
-      childBranch = repoRec.defaultRef;
-    }
+    const forkedRepo = args.forkRepo && config.lineage
+      ? await new CamelFsClient(env, config.tenantId).forkRepo(tenantStub, config.lineage, `${childKey}-fork`, {
+          sourceRef: config.branch,
+        })
+      : null;
 
     // A parked delegate's reservation is keyed to its memoized plan (#1444): a rerun after a restart replaces its own
     // reservation instead of counting it against the budget it hands the child (which left the child $0).
@@ -2323,9 +2299,9 @@ export function createCamelRunDelegateExtension(
         ...(search ? { search } : {}),
         definition: defEntry?.slug ?? undefined,
         ...(childSpendLimit !== undefined ? { spendLimitUsd: childSpendLimit } : {}),
-        repoId: childRepoId,
-        lineage: childLineage,
-        branch: childBranch,
+        repoId: forkedRepo?.repoId ?? config.repoId,
+        lineage: forkedRepo?.lineage ?? config.lineage,
+        branch: forkedRepo?.defaultRef ?? config.branch,
       });
 
       const child: ChildIdentity = {

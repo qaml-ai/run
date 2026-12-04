@@ -21,15 +21,16 @@ import { FetchHttpClient, HttpBody, HttpClientRequest } from "effect/http";
 import * as Schema from "effect/Schema";
 import { EgressHttpClient } from "../../effect/egress.ts";
 import type { Env } from "../../types.ts";
+import { agentCoreJson, type InternalFetch } from "../io.ts";
 import { isObject, isString, JsonText } from "../schema.ts";
-import { AwsError, compatFailure, validation } from "./errors.ts";
+import { agentCoreCall, AwsError, compatFailure, validation } from "./errors.ts";
 import { BodyTooLargeError, jsonBytes, readTextLimitedEffect } from "./body.ts";
 import { agentCoreStub } from "./caller.ts";
 import { signSigV4, type AwsCredentials } from "./sigv4.ts";
 import { LIMITS, newEventId, type Json, type JsonObject, type MemoryResource, type StoredEvent, type StoredRecord } from "./store.ts";
 import { importedStrategies, NAMESPACE_RE, parseTimestamp, validateMetadataMap } from "./memory.ts";
 
-export type InternalFetch = (req: Request, env: Env, ctx: ExecutionContext) => Response | Promise<Response>;
+export type { InternalFetch } from "../io.ts";
 
 const REGION_RE = /^[a-z]{2}(-[a-z]+)+-\d{1,2}$/;
 const MAX_BODY = 64 * 1024;
@@ -505,20 +506,6 @@ interface Ctx {
   tenantId: string;
 }
 
-async function camel(ctx: Ctx, method: string, path: string, body?: unknown): Promise<{ status: number; json: Record<string, unknown> }> {
-  const res = await ctx.internal(new Request(`${ctx.origin}${path}`, {
-    method,
-    headers: { authorization: `Bearer ${ctx.bearer}`, "content-type": "application/json" },
-    body: body === undefined ? undefined : JSON.stringify(body),
-  }), ctx.env, ctx.exec);
-  const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!res.ok) {
-    const err = (json.error ?? {}) as { code?: string; message?: string };
-    throw new AwsCallError(res.status, `camelRun.${err.code ?? res.status}`, err.message ?? "camelRun call failed");
-  }
-  return { status: res.status, json };
-}
-
 function pageToken(response: JsonObject): string | undefined {
   return isString(response.nextToken) && response.nextToken ? response.nextToken : undefined;
 }
@@ -536,37 +523,39 @@ async function readPage(fetchPage: () => Promise<JsonObject>): Promise<JsonObjec
 }
 
 /**
- * Follow `nextToken` for at most `limits.pages` pages and LIST_BYTES of responses. Each page may read only what is
- * left of that budget. Stops (and says so in `report.truncated`) at either limit or when AWS hands back a cursor it
- * already gave, which would otherwise loop.
+ * Follow `nextToken` within the page, byte and optional event count budgets. Report repeated cursors, which could
+ * otherwise loop, and keep the items from the received pages.
  */
-async function paginate(aws: AwsClient, limits: { pages: number }, report: ImportReport, label: string, fetchPage: (nextToken: string | undefined, maxBytes: number) => Promise<JsonObject>, key: string): Promise<JsonObject[]> {
+async function paginate(
+  aws: AwsClient, limits: { pages: number }, report: ImportReport, label: string,
+  fetchPage: (nextToken: string | undefined, maxBytes: number) => Promise<JsonObject>, key: string, eventLimit?: number,
+): Promise<JsonObject[]> {
   const items: JsonObject[] = [];
   const cursors = new Set<string>();
   const start = aws.bytesRead;
+  const budget = eventLimit === undefined ? LIST_BYTES : SESSION_EVENT_BYTES;
+  const remaining = () => budget - (aws.bytesRead - start);
+  const stop = (reason: string) => {
+    report.truncated.push(`${label}: ${reason}`);
+    return items;
+  };
+  const prefix = eventLimit === undefined ? "" : "events ";
+  const byteLimit = () => stop(`${prefix}stopped after ${budget} bytes`);
   let next: string | undefined;
   for (let page = 0; page < limits.pages; page++) {
-    const left = LIST_BYTES - (aws.bytesRead - start);
-    if (left <= 0) {
-      report.truncated.push(`${label}: stopped after ${LIST_BYTES} bytes`);
-      return items;
-    }
+    const left = remaining();
+    if (left <= 0) return byteLimit();
     const res = await readPage(() => fetchPage(next, left));
-    if (res === BYTE_BUDGET_EXHAUSTED) {
-      report.truncated.push(`${label}: stopped after ${LIST_BYTES} bytes`);
-      return items;
-    }
+    if (res === BYTE_BUDGET_EXHAUSTED) return byteLimit();
     for (const it of (res[key] as JsonObject[] | undefined) ?? []) items.push(it);
     next = pageToken(res);
     if (!next) return items;
-    if (cursors.has(next)) {
-      report.truncated.push(`${label}: AWS repeated a nextToken; stopped after ${page + 1} pages`);
-      return items;
-    }
+    if (eventLimit !== undefined && items.length >= eventLimit) return stop(`events capped at ${eventLimit}`);
+    if (cursors.has(next)) return stop(`AWS repeated a nextToken; stopped after ${page + 1} pages`);
+    if (eventLimit !== undefined && remaining() <= 0) return byteLimit();
     cursors.add(next);
   }
-  report.truncated.push(`${label}: stopped after ${limits.pages} pages`);
-  return items;
+  return stop(`${prefix}stopped after ${limits.pages} pages`);
 }
 
 /** A resource the import refuses to write rather than fill with a guess (an unmapped model, no instructions). */
@@ -605,10 +594,7 @@ export const runAgentCoreImportEffect = Effect.fn("AgentCore.import")(function*(
   const opts = yield* Effect.try({ try: () => parseImportRequest(rawBody), catch: compatFailure });
   const egress = yield* EgressHttpClient;
   const clock = yield* Clock.Clock;
-  return yield* Effect.tryPromise({
-    try: () => importResources(ctx, opts, egress, () => clock.currentTimeMillisUnsafe()),
-    catch: compatFailure,
-  });
+  return yield* agentCoreCall(() => importResources(ctx, opts, egress, () => clock.currentTimeMillisUnsafe()));
 });
 
 async function importResources(ctx: Ctx, opts: ImportOptions, egress: EgressHttpClient["Service"], nowMillis: () => number): Promise<ImportReport> {
@@ -621,6 +607,9 @@ async function importResources(ctx: Ctx, opts: ImportOptions, egress: EgressHttp
     cannotMove: [], manualSteps: [], warnings: [], errors: [], truncated: [],
   };
   const aws = new AwsClient(opts.credentials, opts.region, scrub, egress);
+  const camel = (method: string, path: string, body: unknown) =>
+    agentCoreJson(ctx, method, path, body, (status, error) =>
+      new AwsCallError(status, `camelRun.${error?.code ?? status}`, error?.message ?? "camelRun call failed"));
   const fail = (step: string, err: unknown) => {
     if (err instanceof ImportRefusal) report.errors.push({ step, type: err.code, message: scrub.clean(err.message) });
     else if (err instanceof AwsCallError) report.errors.push({ step, type: err.type, message: scrub.clean(err.message) });
@@ -704,7 +693,7 @@ async function importResources(ctx: Ctx, opts: ImportOptions, egress: EgressHttp
   const definitionSlugs: string[] = [];
 
   const writeDefinition = async (slug: string, config: Record<string, unknown>, from: string, instructionsFrom: string) => {
-    if (!opts.dryRun) await camel(ctx, "PUT", `/v2/definitions/${encodeURIComponent(slug)}`, config);
+    if (!opts.dryRun) await camel("PUT", `/v2/definitions/${encodeURIComponent(slug)}`, config);
     definitionSlugs.push(slug);
     report.created.definitions.push({
       slug, from, model: config.model as string | undefined, instructionsFrom,
@@ -863,29 +852,11 @@ async function importResources(ctx: Ctx, opts: ImportOptions, egress: EgressHttp
               if (sessionCount >= opts.limits.sessions) { report.truncated.push(`memory/${name}: sessions capped at ${opts.limits.sessions}`); break outer; }
               sessionCount++;
               const sessionId = String(s.sessionId);
-              const raw: JsonObject[] = [];
               const where = `memory/${name}/${actorId}/${sessionId}`;
-              const cursors = new Set<string>();
-              const startBytes = aws.bytesRead;
-              let next: string | undefined;
-              for (let page = 0; ; page++) {
-                if (page >= opts.limits.pages) { report.truncated.push(`${where}: events stopped after ${opts.limits.pages} pages`); break; }
-                const left = SESSION_EVENT_BYTES - (aws.bytesRead - startBytes);
-                const res = await readPage(() => aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/actor/${encodeURIComponent(actorId)}/sessions/${encodeURIComponent(sessionId)}`, {
-                  body: { includePayloads: true, maxResults: 100, ...(next ? { nextToken: next } : {}) }, maxBytes: left,
-                }));
-                if (res === BYTE_BUDGET_EXHAUSTED) {
-                  report.truncated.push(`${where}: events stopped after ${SESSION_EVENT_BYTES} bytes`);
-                  break;
-                }
-                raw.push(...(((res.events as JsonObject[] | undefined) ?? [])));
-                next = pageToken(res);
-                if (!next) break;
-                if (raw.length >= opts.limits.eventsPerSession) { report.truncated.push(`${where}: events capped at ${opts.limits.eventsPerSession}`); break; }
-                if (cursors.has(next)) { report.truncated.push(`${where}: AWS repeated a nextToken; stopped after ${page + 1} pages`); break; }
-                if (aws.bytesRead - startBytes >= SESSION_EVENT_BYTES) { report.truncated.push(`${where}: events stopped after ${SESSION_EVENT_BYTES} bytes`); break; }
-                cursors.add(next);
-              }
+              const path = `/memories/${encodeURIComponent(memoryId)}/actor/${encodeURIComponent(actorId)}/sessions/${encodeURIComponent(sessionId)}`;
+              const raw = await paginate(aws, opts.limits, report, where, (nextToken, maxBytes) =>
+                aws.call("data", "POST", path, { body: { includePayloads: true, maxResults: 100, nextToken }, maxBytes }),
+              "events", opts.limits.eventsPerSession);
               let invalidEvents = 0;
               const events: StoredEvent[] = [];
               for (const e of raw.slice(0, opts.limits.eventsPerSession)) {
@@ -927,10 +898,10 @@ async function importResources(ctx: Ctx, opts: ImportOptions, egress: EgressHttp
               }
               if (!opts.dryRun) {
                 try {
-                  const agent = await camel(ctx, "PUT", `/v2/agents/${encodeURIComponent(key)}`, { definition: sessionDefinition });
-                  entry.agentId = String(agent.json.id);
-                  const imp = await camel(ctx, "POST", `/v2/agents/${encodeURIComponent(entry.agentId)}/import-history`, { messages: history, append: false });
-                  entry.alreadyImported = imp.json.alreadyImported === true;
+                  const agent = await camel("PUT", `/v2/agents/${encodeURIComponent(key)}`, { definition: sessionDefinition });
+                  entry.agentId = String(agent.id);
+                  const imp = await camel("POST", `/v2/agents/${encodeURIComponent(entry.agentId)}/import-history`, { messages: history, append: false });
+                  entry.alreadyImported = imp.alreadyImported === true;
                 } catch (err) {
                   fail(`session ${actorId}/${sessionId}`, err);
                   continue;
@@ -1009,7 +980,7 @@ async function importResources(ctx: Ctx, opts: ImportOptions, egress: EgressHttp
           if (records.length) {
             const skillSlug = await memorySkillSlug(sourceArn, name);
             const skill = recordsToSkill({ id: memoryId, name }, records);
-            if (!opts.dryRun) await camel(ctx, "PUT", `/v2/skills/${skillSlug}`, { markdown: skill.markdown, files: skill.files });
+            if (!opts.dryRun) await camel("PUT", `/v2/skills/${skillSlug}`, { markdown: skill.markdown, files: skill.files });
             report.created.skills.push({ slug: skillSlug, memoryId, records: skill.included });
             if (skill.included < records.length) report.truncated.push(`skill ${skillSlug}: ${records.length - skill.included} records over the 512 KiB skill cap (all are in the Memory facade)`);
             report.manualSteps.push(`memory/${name}: records are in skill ${skillSlug}, not attached to any agent because records of different end users share it. Attach it (skills: ["${skillSlug}"]) only to agents that may see all of them, or query per user with RetrieveMemoryRecords.`);

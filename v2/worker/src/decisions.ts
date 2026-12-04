@@ -1,8 +1,8 @@
 import * as Effect from "effect/Effect";
-import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { assertPlatformFunds, isInternalBilling, requestsDefaultModel, type PlatformBilling } from "./starter-credit.ts";
 import { withFundingReport } from "./funding-guard.ts";
+import { runLegacy } from "./effect/errors.ts";
 import { randomId } from "./crypto.ts";
 import {
   calculateCostUsd,
@@ -25,10 +25,6 @@ import { settleUsageNow } from "./settlement.ts";
 import { assertModelNotRetired } from "./model-availability.ts";
 import { assertByokInfraFunds, getTenantStub, platformCreditReserve } from "./tenant-do.ts";
 import { ApiError, estimateTokens, extractApiError, type Env, type ProviderCredentials } from "./types.ts";
-
-const decisionIo = <A>(run: () => PromiseLike<A>) =>
-  Effect.tryPromise({ try: async () => run(), catch: (cause) => cause });
-const decisionValidation = <A>(run: () => A) => Effect.try({ try: run, catch: (cause) => cause });
 
 /** TypeSafe Jev 1.14 on OpenRouter's System One API: the fixed default (see decision-classifiers.ts). */
 export const DEFAULT_DECISION_MODEL_ID = "openrouter/typesafe/jev-1.14";
@@ -893,7 +889,7 @@ async function resolveProviderContext(
     if (Number.isFinite(available)) budgetUsd = Math.min(maxUsd ?? available, available);
   }
   assertPlatformModelPriced(model, resolved.isByok, env);
-  await assertModelCostResolved(env, tenantId, model, resolved.isByok);
+  await runLegacy(assertModelCostResolved(env, tenantId, model, resolved.isByok));
   return {
     isByok: resolved.isByok,
     budgetUsd,
@@ -1303,62 +1299,48 @@ export async function runDecisionClassifier(
   req: DecisionEndpointRequest,
   signal?: AbortSignal,
 ): Promise<DecisionEndpointResponse> {
-  return Effect.runPromise(runDecision(env, tenantId, req, signal));
-}
-
-const runDecision = Effect.fn("Decisions.run")(function*(
-  env: Env, tenantId: string, req: DecisionEndpointRequest, signal?: AbortSignal,
-): Effect.fn.Return<DecisionEndpointResponse, unknown> {
-  const fallbacks = yield* decisionValidation(() => {
-    if (!isPlainObject(req)) {
-      throw new ApiError(400, "invalid_request", "Request body must be a JSON object");
-    }
-    const models = parseFallbackModels(req);
-    // The caller's model and every fallback it listed are checked up front: a retired one is refused with
-    // model_retired before any call, rather than tried, failed and skipped over to the next.
-    for (const m of [req.model, ...models]) {
-      if (isText(m) && !requestsDefaultModel(m)) assertModelNotRetired(resolveDecisionModel(env, m), env);
-    }
-    return models;
-  });
+  if (!isPlainObject(req)) throw new ApiError(400, "invalid_request", "Request body must be a JSON object");
+  const fallbacks = parseFallbackModels(req);
+  // Refuse retired models before the first provider call, including any fallback the caller listed.
+  for (const model of [req.model, ...fallbacks]) {
+    if (isText(model) && !requestsDefaultModel(model)) assertModelNotRetired(resolveDecisionModel(env, model), env);
+  }
   const failed: NonNullable<DecisionServedBy["fallbackFrom"]> = [];
   for (let attempt = 0; ; attempt++) {
     const raw = attempt === 0 ? req.model : fallbacks[attempt - 1];
     const wantsDefault = raw === undefined || (isText(raw) && requestsDefaultModel(raw));
     const profile = wantsDefault
-      ? yield* decisionIo(() => getTenantStub(env, tenantId).getProfile())
+      ? await getTenantStub(env, tenantId).getProfile()
       : undefined;
     const starterOnly = profile && profile.balanceUsd <= 0 && profile.starterCreditUsd > 0 && !isInternalBilling(profile, !!platformCreditReserve(env, tenantId));
-    let model = yield* decisionValidation(() => resolveDecisionModel(env, raw));
+    let model = resolveDecisionModel(env, raw);
     // Decisions retain their original starter/platform alias and their independent omitted-model default.
     if (wantsDefault && raw !== undefined) {
       model = starterOnly ? profile.starterCreditModel ?? profile.defaultModel
         : profile?.platformDefaultModel ?? profile?.defaultModel ?? model;
     } else if (starterOnly) {
-      const { keyScope } = yield* decisionValidation(() => validateCommonOptions(req));
+      const { keyScope } = validateCommonOptions(req);
       if (!keyScope) {
         const byok = decisionModelSpec(model)?.host !== "cloudflare"
-          && (yield* decisionIo(() => resolveTenantByokProvider(env, tenantId, model))).isByok;
+          && (await resolveTenantByokProvider(env, tenantId, model)).isByok;
         if (!byok) model = profile.starterCreditModel ?? profile.defaultModel;
       }
     }
-    const result = yield* Effect.result(decisionIo(async () => {
-      const out = await runDecisionOnce(env, tenantId, { ...req, model: concreteModelId(model, env) } as DecisionEndpointRequest, signal, profile);
+    try {
+      const out = await runDecisionOnce(env, tenantId, { ...req, model: concreteModelId(model, env) }, signal, profile);
       return {
         ...out,
         model,
         host: decisionModelSpec(model)?.host ?? parsePiModelRef(model, env).provider,
         ...(failed.length ? { fallbackFrom: failed } : {}),
-      } as DecisionEndpointResponse;
-    }));
-    if (Result.isSuccess(result)) return result.success;
-    const api = extractApiError(result.failure);
-    if (attempt >= fallbacks.length || signal?.aborted || !api || !FALLBACK_ELIGIBLE.has(api.code)) {
-      return yield* Effect.fail(result.failure);
+      };
+    } catch (error) {
+      const api = extractApiError(error);
+      if (attempt >= fallbacks.length || signal?.aborted || !api || !FALLBACK_ELIGIBLE.has(api.code)) throw error;
+      failed.push({ model, code: api.code, message: api.message });
     }
-    failed.push({ model, code: api.code, message: api.message });
   }
-});
+}
 
 /** Host failures a caller's `fallbackModels` may cover; validation, billing and spend errors never fall back. */
 const FALLBACK_ELIGIBLE = new Set([

@@ -38,37 +38,13 @@ export interface AiSearchBinding {
 /** The AI Gateway a search runs through when `CF_AI_GATEWAY_ID` is unset: the one every Cloudflare account has. */
 export const DEFAULT_AI_GATEWAY_ID = "default";
 
-/** Thrown when this deployment cannot run Cloudflare Web Search at all (no AI binding). */
-export class AiSearchNotConfigured extends Error {
-  readonly code = "search_not_configured";
-}
-
 class AiSearchBindingError extends Schema.TaggedError<AiSearchBindingError>()("AiSearchBindingError", {
   cause: Schema.Defect(),
 }) {}
 
-export const cloudflareWebSearchEffect = Effect.fn("AiSearch.websearch")(
+export const cloudflareWebSearch = Effect.fn("AiSearch.websearch")(
   (binding: AiSearchBinding, request: AiWebSearchRequestSubset) => Effect.tryPromise({
     try: () => binding.websearch(request),
     catch: (cause) => new AiSearchBindingError({ cause }),
   }),
 );
-
-export function cloudflareWebSearch(
-  env: { AI?: unknown; CF_AI_GATEWAY_ID?: string },
-  provider: CloudflareSearchProviderId,
-  query: string,
-  limit: number,
-): Promise<Response> {
-  const ai = env.AI as AiSearchBinding | undefined;
-  if (!ai || typeof ai.websearch !== "function") {
-    // A guard, not a branch: the Worker is configured with AI bound (Workers AI, or the self-host AiShim).
-    throw new AiSearchNotConfigured(
-      `search_not_configured: ${provider} needs the AI binding (Workers AI, or the self-host AiShim); this deployment has none. Set WEB_SEARCH_DEFAULT_PROVIDER to exa, brave or parallel with its key instead`,
-    );
-  }
-  const gatewayId = env.CF_AI_GATEWAY_ID?.trim() || DEFAULT_AI_GATEWAY_ID;
-  return Effect.runPromise(cloudflareWebSearchEffect(ai, {
-    gatewayId, query, provider: CLOUDFLARE_SEARCH_PROVIDER[provider], limit,
-  }).pipe(Effect.mapError((error) => error.cause)));
-}

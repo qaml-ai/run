@@ -2,18 +2,17 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type { HttpServerRequest } from "effect/http";
 import { HttpApiBuilder, HttpApiEndpoint, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/http-api";
-import { authenticateRequest } from "../../auth.ts";
+import { Auth } from "../../auth.ts";
 import type { AutoTopUpAction } from "../../auto-top-up.ts";
-import { parseBillingLimit, readBillingView } from "../../billing-activity.ts";
-import { billingError, billingPatch } from "../../billing-controls.ts";
-import { changeAutoTopUp, createStripeCheckout, handleStripeWebhook } from "../../billing-stripe.ts";
+import { parseBillingLimit, readBillingViewEffect } from "../../billing-activity.ts";
+import { BillingControlsService } from "../../billing-controls.ts";
+import { changeAutoTopUp, StripeBillingService, withStripeBilling } from "../../billing-stripe.ts";
 import { WorkerEnv } from "../../effect/config.ts";
-import { NotFoundError } from "../../effect/errors.ts";
+import { BadRequestError, domainFailure, fromPromise, fromSync, NotFoundError, type DomainError } from "../../effect/errors.ts";
 import { getTenantStub, isMissingRpcMethod } from "../../tenant-rpc.ts";
-import { ApiError } from "../../types.ts";
 import type { CamelRunApi } from "../contract.ts";
 import { AdminAuthMiddleware, AdminFailure, CamelRunAuthMiddleware, tenantRequest, tenantRpc, TenantScope } from "../middleware.ts";
-import { apiErrors, decodeOrBadRequest, json, legacy, optionalQuery, readBoundedRequestText, readJson, requestQuery, webRequest } from "../support.ts";
+import { apiErrors, decodeRequest, json, optionalQuery, readBoundedRequestText, readJson, requestQuery, webRequest } from "../support.ts";
 
 const capControl = Schema.Struct({ selfServe: Schema.Boolean, minUsd: Schema.Number, maxUsd: Schema.Number });
 const balanceUsd = Schema.Number;
@@ -122,20 +121,13 @@ type BillingRequest = { request: HttpServerRequest.HttpServerRequest };
 const jsonBody = Schema.fromJsonString(Schema.Unknown);
 const creditAmount = Schema.Number.check(Schema.isFinite(), Schema.makeFilter((amount) => amount !== 0));
 
-function stripeHandler(name: "Billing.checkout" | "Billing.stripeWebhook", handle: (
-  env: typeof WorkerEnv.Service, request: Request,
-) => Promise<unknown>) {
-  return Effect.fn(name)(function*({ request }: BillingRequest) {
-    const env = yield* WorkerEnv;
-    return json(yield* legacy(() => handle(env, webRequest(request))));
-  });
-}
+const stripeResponse = (error: DomainError) => error._tag === "InternalDefectError" ? domainFailure(error.cause) : error;
 
 function autoTopUpHandler(action: AutoTopUpAction) {
   return Effect.fn("Billing.autoTopUp")(function*({ request }: BillingRequest) {
     const env = yield* WorkerEnv;
     const raw = webRequest(request);
-    const state = yield* legacy(() => changeAutoTopUp(env, raw, action));
+    const state = yield* fromPromise(() => changeAutoTopUp(env, raw, action));
     if (state === null) {
       const path = new URL(request.url, raw.url).pathname;
       return yield* new NotFoundError({ code: "not_found", message: `Route not found: ${raw.method} ${path}` });
@@ -149,9 +141,10 @@ export function billingHandlers(api: typeof CamelRunApi) {
     .handleRaw("billing", Effect.fn("Billing.get")(function*({ request }: BillingRequest) {
       const { env, auth } = yield* tenantRequest;
       const query = requestQuery(request);
-      const page = yield* legacy(() => readBillingView(env, auth.tenantId, {
-        limit: parseBillingLimit(query.get("limit") ?? undefined), cursor: query.get("cursor") ?? undefined,
-      }));
+      const limit = yield* fromSync(() => parseBillingLimit(query.get("limit") ?? undefined));
+      const page = yield* readBillingViewEffect(env, auth.tenantId, {
+        limit, cursor: query.get("cursor") ?? undefined,
+      });
       return yield* tenantRpc((tenant) => tenant.getBillingControls()).pipe(
         Effect.map(({ monthlyCapControl }) => json({ ...page, monthlyCapControl })),
         Effect.catch(() => Effect.as(Effect.logWarning("Billing controls unavailable"), json(page))),
@@ -159,41 +152,57 @@ export function billingHandlers(api: typeof CamelRunApi) {
     }))
     .handleRaw("update", Effect.fn("Billing.update")(function*({ request }: BillingRequest) {
       const { env, auth } = yield* tenantRequest;
-      return yield* legacy(async () => {
-        const raw = await readBoundedRequestText(webRequest(request), 16 * 1024);
-        const body = billingPatch(decodeOrBadRequest(jsonBody, raw, "Expected a JSON object."));
-        const result = await getTenantStub(env, auth.tenantId).applyBillingPatch(body, auth.keyId ?? "").catch(error => {
-          if (isMissingRpcMethod(error, "applyBillingPatch")) throw billingError("billing_settings_unavailable");
-          throw error;
-        });
-        return json(result, "effect" in result ? 409 : 200);
+      const controls = yield* BillingControlsService;
+      const raw = yield* fromPromise(() => readBoundedRequestText(webRequest(request), 16 * 1024));
+      const decoded = yield* decodeRequest(jsonBody, raw, "Expected a JSON object.");
+      const body = yield* controls.billingPatch(decoded);
+      const result = yield* Effect.tryPromise({
+        try: () => getTenantStub(env, auth.tenantId).applyBillingPatch(body, auth.keyId ?? ""),
+        catch: (error) => isMissingRpcMethod(error, "applyBillingPatch")
+          ? controls.billingError("billing_settings_unavailable") : domainFailure(error),
       });
+      return json(result, "effect" in result ? 409 : 200);
     }))
     .handleRaw("autoTopUp", autoTopUpHandler("read"))
     .handleRaw("updateAutoTopUp", autoTopUpHandler("settings"))
     .handleRaw("setupAutoTopUpCard", autoTopUpHandler("card"))
     .handleRaw("completeAutoTopUpCard", autoTopUpHandler("complete"))
     .handleRaw("removeAutoTopUpCard", autoTopUpHandler("remove"))
-    .handleRaw("checkout", stripeHandler("Billing.checkout", createStripeCheckout))
-    .handleRaw("stripeWebhook", stripeHandler("Billing.stripeWebhook", handleStripeWebhook))
+    .handleRaw("checkout", Effect.fn("Billing.checkout")(function*({ request }: BillingRequest) {
+      const env = yield* WorkerEnv;
+      const auth = yield* Auth;
+      const raw = webRequest(request);
+      const caller = yield* auth.authenticate(env, raw);
+      yield* auth.assertTenantScope(caller, "billing:write", { disallowOAuth: true });
+      return json(yield* withStripeBilling(env, StripeBillingService.use((stripe) => stripe.createStripeCheckout(raw, {
+        tenantId: caller.tenantId, publicUrl: env.VOICE_PUBLIC_URL,
+        prepareStripeCheckout: (input) => getTenantStub(env, caller.tenantId).prepareStripeCheckout(input),
+      })).pipe(Effect.mapError(stripeResponse))));
+    }))
+    .handleRaw("stripeWebhook", Effect.fn("Billing.stripeWebhook")(function*({ request }: BillingRequest) {
+      const env = yield* WorkerEnv;
+      return json(yield* withStripeBilling(env, StripeBillingService.use((stripe) => stripe.handleStripeWebhook(
+        webRequest(request), (tenantId) => getTenantStub(env, tenantId), env.STRIPE_AUTO_TOP_UP === "on",
+      )).pipe(Effect.mapError(stripeResponse))));
+    }))
     .handleRaw("credits", Effect.fn("Billing.credits")(function*({ request }: BillingRequest) {
       const env = yield* WorkerEnv;
-      return yield* legacy(async () => {
-        const raw = webRequest(request);
-        const body = await readJson<{ tenantId?: string; amountUsd: number; refId: string; note?: string }>(request);
-        let targetTenantId = body.tenantId?.trim();
-        if (!targetTenantId) {
-          const caller = await authenticateRequest(env, raw).catch(() => null);
-          if (!caller) throw new ApiError(400, "invalid_request", "`tenantId` is required with X-Admin-Key");
-          targetTenantId = caller.tenantId;
-        }
-        const amountUsd = decodeOrBadRequest(creditAmount, Number(body.amountUsd), "`amountUsd` must be a non-zero number");
-        const refId = body.refId?.trim();
-        if (!refId) throw new ApiError(400, "invalid_request", "`refId` is required");
-        if (refId.startsWith("stripe:")) {
-          throw new ApiError(400, "invalid_credit_ref", "Stripe references are reserved for verified payment events");
-        }
-        return json(await getTenantStub(env, targetTenantId).addCredits({ amountUsd, refId, note: body.note }));
-      });
+      const body = yield* fromPromise(() =>
+        readJson<{ tenantId?: string; amountUsd: number; refId: string; note?: string }>(request));
+      let targetTenantId = yield* fromSync(() => body.tenantId?.trim());
+      if (!targetTenantId) {
+        const caller = yield* Auth.use((auth) => auth.authenticate(env, webRequest(request))).pipe(Effect.orElseSucceed(() => null));
+        if (!caller) return yield* new BadRequestError({ code: "invalid_request", message: "`tenantId` is required with X-Admin-Key" });
+        targetTenantId = caller.tenantId;
+      }
+      const amount = yield* fromSync(() => Number(body.amountUsd));
+      const amountUsd = yield* decodeRequest(creditAmount, amount, "`amountUsd` must be a non-zero number");
+      const refId = yield* fromSync(() => body.refId?.trim());
+      if (!refId) return yield* new BadRequestError({ code: "invalid_request", message: "`refId` is required" });
+      if (refId.startsWith("stripe:")) {
+        return yield* new BadRequestError({ code: "invalid_credit_ref", message: "Stripe references are reserved for verified payment events" });
+      }
+      const tenantId = targetTenantId;
+      return json(yield* fromPromise(() => getTenantStub(env, tenantId).addCredits({ amountUsd, refId, note: body.note })));
     })));
 }

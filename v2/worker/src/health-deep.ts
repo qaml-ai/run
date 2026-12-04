@@ -14,8 +14,6 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import { FetchHttpClient, HttpBody, HttpClientRequest } from "effect/http";
-import { EgressHttpClient } from "./effect/egress.ts";
 import { durableTaskEngines, type DurableTaskEngineReport, type DurableTaskName } from "./lib/durable-task.ts";
 import { missingWorkerConfig } from "./production-config.ts";
 import { operatorFundingHeadroom, type FundingHeadroom } from "./funding-guard.ts";
@@ -161,7 +159,7 @@ function failureDetail(status: number, body: string): string {
 const decodeProbeBody = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 
 const runProbe = Effect.fn("DeepHealth.probe")(function*(
-  spec: ProbeSpec, egress: EgressHttpClient["Service"], fetchImpl: typeof fetch,
+  spec: ProbeSpec, fetchImpl: typeof fetch,
 ): Effect.fn.Return<ProviderProbe> {
   const base = { family: spec.family, label: spec.label };
   let request;
@@ -174,44 +172,29 @@ const runProbe = Effect.fn("DeepHealth.probe")(function*(
 
   const { url, init, okStatuses } = request;
   const started = Date.now();
-  let outgoing;
-  try {
-    const headers: Record<string, string> = {};
-    new Headers(init.headers).forEach((value, name) => { headers[name] = value; });
-    outgoing = HttpClientRequest.make(init.method === "POST" ? "POST" : "GET")(url, {
-      headers, body: init.body ? HttpBody.raw(init.body) : undefined,
-    });
-  } catch {
-    return { ...base, configured: true, status: "failed", latencyMs: Date.now() - started, detail: "unreachable" };
-  }
-  const observed: { headers?: { status: number; latencyMs: number; accepted: boolean; checkBody: boolean }; timedOut?: boolean } = {};
-  const fetchProbe: typeof fetch = async (input, options) => {
-    const response = await fetchImpl(input, { ...options, redirect: "manual" }).catch((error: unknown) => {
-      observed.timedOut = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
-      throw error;
-    });
-    const accepted = response.ok || Boolean(okStatuses?.includes(response.status));
-    const checkBody = response.ok && Boolean(spec.checkBody);
-    observed.headers = { status: response.status, latencyMs: Date.now() - started, accepted, checkBody };
-    if (accepted && !checkBody && response.body) {
-      await response.body.cancel();
-      return new Response(null, { status: response.status, headers: response.headers });
-    }
-    return response;
-  };
-  const result = yield* egress.fetchWithPolicy(outgoing, {
-    attemptTimeoutMs: PROBE_TIMEOUT_MS,
-    totalTimeoutMs: PROBE_TIMEOUT_MS,
-    // Keep the diagnostic response behavior of existing probes, including full JSON for searches.
-    maxResponseBytes: Infinity,
-  }).pipe(Effect.provideService(FetchHttpClient.Fetch, fetchProbe), Effect.withTracerEnabled(false), Effect.result);
+  const observed: { headers?: { httpStatus: number; latencyMs: number; accepted: boolean; checkBody: boolean } } = {};
+  const result = yield* Effect.tryPromise({
+    try: async (signal) => {
+      const response = await fetchImpl(new URL(url), { ...init, redirect: "manual", signal });
+      const accepted = response.ok || Boolean(okStatuses?.includes(response.status));
+      const checkBody = response.ok && Boolean(spec.checkBody);
+      observed.headers = { httpStatus: response.status, latencyMs: Date.now() - started, accepted, checkBody };
+      if (accepted && !checkBody) {
+        await response.body?.cancel();
+        return "";
+      }
+      const body = response.body?.pipeThrough(new TransformStream<Uint8Array, Uint8Array>(), { signal });
+      return body ? new Response(body).text() : "";
+    },
+    catch: (error) => error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError"),
+  }).pipe(Effect.timeout(PROBE_TIMEOUT_MS), Effect.result);
 
   if (!observed.headers) {
-    const timedOut = observed.timedOut || (Result.isFailure(result) && result.failure._tag === "UpstreamTimeoutError");
+    const timedOut = Result.isFailure(result) && result.failure !== false;
     return { ...base, configured: true, status: "failed", latencyMs: Date.now() - started, detail: timedOut ? "timed out" : "unreachable" };
   }
-  const { status: httpStatus, latencyMs, accepted, checkBody } = observed.headers;
-  const body = Result.isSuccess(result) ? new TextDecoder().decode(result.success.bytes) : "";
+  const { httpStatus, latencyMs, accepted, checkBody } = observed.headers;
+  const body = Result.isSuccess(result) ? result.success : "";
   const detail = !accepted ? failureDetail(httpStatus, body.slice(0, 4096))
     : checkBody ? spec.checkBody?.(Option.getOrNull(decodeProbeBody(body))) ?? undefined : undefined;
   return { ...base, configured: true, status: accepted && !detail ? "ok" : "failed", httpStatus, latencyMs, ...(detail ? { detail } : {}) };
@@ -222,62 +205,54 @@ type DeepHealthOptions = { refresh?: boolean; fetchImpl?: typeof fetch };
 let cached: { at: number; report: DeepHealthReport } | null = null;
 let inflight: Promise<DeepHealthReport> | null = null;
 
-function deepHealthService(egress: EgressHttpClient["Service"]) {
-  const build = Effect.fn("DeepHealth.build")(function*(
-    env: Env, fetchImpl: typeof fetch = fetch, now = Date.now(),
-  ): Effect.fn.Return<DeepHealthReport> {
-    const [providers, funding] = yield* Effect.all([
-      Effect.forEach(providerProbes(env), (spec) => runProbe(spec, egress, fetchImpl), { concurrency: "unbounded" }),
-      env.TENANT_DO ? Effect.tryPromise(() => operatorFundingHeadroom(env, now)).pipe(
-        Effect.catch(() => Effect.as(Effect.logWarning("Deep health could not read operator funding"), [])),
-      ) : Effect.succeed([]),
-    ], { concurrency: "unbounded" });
-    const bindings = Object.fromEntries(BINDINGS.map((name) => [name, Boolean(env[name])]));
-    const missing = missingWorkerConfig(env);
-    return {
-      ok: providers.every((p) => p.status !== "failed") && missing.required.length === 0 &&
-        [...REQUIRED_BINDINGS].every((name) => bindings[name]) && funding.every((f) => f.status !== "blocked"),
-      checkedAt: new Date(now).toISOString(),
-      ageMs: 0,
-      providers,
-      bindings,
-      config: { missingRequired: missing.required, missingPending: missing.optional },
-      funding,
-      durableTasks: durableTaskEngines(env),
-    };
-  });
-  const get = Effect.fn("DeepHealth.get")((env: Env, options: DeepHealthOptions = {}) => Effect.promise(async () => {
-    const now = Date.now();
-    const maxAge = options.refresh ? DEEP_HEALTH_MIN_REFRESH_MS : DEEP_HEALTH_TTL_MS;
-    if (cached && now - cached.at < maxAge) return { ...cached.report, ageMs: now - cached.at };
-    // The shared probe run can outlive a caller that stops waiting for it.
-    inflight ??= Effect.runPromise(build(env, options.fetchImpl))
-      .then((report) => {
-        cached = { at: Date.now(), report };
-        return report;
-      })
-      .finally(() => {
-        inflight = null;
-      });
-    const report = await inflight;
-    return { ...report, ageMs: Math.max(0, Date.now() - Date.parse(report.checkedAt)) };
-  }));
-  return { build, get };
-}
+const build = Effect.fn("DeepHealth.build")(function*(
+  env: Env, fetchImpl: typeof fetch, now: number,
+): Effect.fn.Return<DeepHealthReport> {
+  const [providers, funding] = yield* Effect.all([
+    Effect.forEach(providerProbes(env), (spec) => runProbe(spec, fetchImpl), { concurrency: "unbounded" }),
+    env.TENANT_DO ? Effect.tryPromise(() => operatorFundingHeadroom(env, now)).pipe(
+      Effect.catch(() => Effect.as(Effect.logWarning("Deep health could not read operator funding"), [])),
+    ) : Effect.succeed([]),
+  ], { concurrency: "unbounded" });
+  const bindings = Object.fromEntries(BINDINGS.map((name) => [name, Boolean(env[name])]));
+  const missing = missingWorkerConfig(env);
+  return {
+    ok: providers.every((p) => p.status !== "failed") && missing.required.length === 0 &&
+      [...REQUIRED_BINDINGS].every((name) => bindings[name]) && funding.every((f) => f.status !== "blocked"),
+    checkedAt: new Date(now).toISOString(),
+    ageMs: 0,
+    providers,
+    bindings,
+    config: { missingRequired: missing.required, missingPending: missing.optional },
+    funding,
+    durableTasks: durableTaskEngines(env),
+  };
+});
 
-export class DeepHealth extends Context.Service<DeepHealth, ReturnType<typeof deepHealthService>>()("camelrun/DeepHealth") {
-  static readonly layer = Layer.effect(DeepHealth)(Effect.map(EgressHttpClient, deepHealthService)).pipe(
-    Layer.provide(EgressHttpClient.layer),
-  );
-}
-
-export async function buildDeepHealth(env: Env, fetchImpl: typeof fetch = fetch, now = Date.now()): Promise<DeepHealthReport> {
-  return Effect.runPromise(DeepHealth.use((service) => service.build(env, fetchImpl, now)).pipe(Effect.provide(DeepHealth.layer)));
+export function buildDeepHealth(env: Env, fetchImpl: typeof fetch = fetch, now = Date.now()): Promise<DeepHealthReport> {
+  return Effect.runPromise(build(env, fetchImpl, now));
 }
 
 /** The cached report, probing again when it is older than 10 minutes (or 1 minute with `refresh`). */
 export async function deepHealth(env: Env, options: DeepHealthOptions = {}): Promise<DeepHealthReport> {
-  return Effect.runPromise(DeepHealth.use((service) => service.get(env, options)).pipe(Effect.provide(DeepHealth.layer)));
+  const now = Date.now();
+  const maxAge = options.refresh ? DEEP_HEALTH_MIN_REFRESH_MS : DEEP_HEALTH_TTL_MS;
+  if (cached && now - cached.at < maxAge) return { ...cached.report, ageMs: now - cached.at };
+  // The shared probe run can outlive a caller that stops waiting for it.
+  inflight ??= buildDeepHealth(env, options.fetchImpl).then((report) => {
+    cached = { at: Date.now(), report };
+    return report;
+  }).finally(() => {
+    inflight = null;
+  });
+  const report = await inflight;
+  return { ...report, ageMs: Math.max(0, Date.now() - Date.parse(report.checkedAt)) };
+}
+
+const get = Effect.fn("DeepHealth.get")((env: Env, options?: DeepHealthOptions) => Effect.promise(() => deepHealth(env, options)));
+
+export class DeepHealth extends Context.Service<DeepHealth, { get: typeof get }>()("camelrun/DeepHealth") {
+  static readonly layer = Layer.succeed(this)({ get });
 }
 
 /** Tests only. */

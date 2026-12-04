@@ -66,6 +66,8 @@ export const PROXY_DEFAULT_TIMEOUT_MS = 90_000;
 export const PROXY_MAX_TIMEOUT_MS = 20 * 60_000;
 /** Marshalling grace an exec call gets on top of the command's own timeout. */
 export const EXEC_CALL_GRACE_MS = 30_000;
+/** Longest command the Worker can wait for after reserving the proxy's marshalling grace. */
+export const MAX_EXEC_TIMEOUT_S = Math.floor((PROXY_MAX_TIMEOUT_MS - EXEC_CALL_GRACE_MS) / 1000);
 
 /** Time bound for one daemon call: an exec runs for its own timeout plus marshalling grace. */
 export function daemonCallTimeoutMs(path: string, payload: unknown): number | undefined {

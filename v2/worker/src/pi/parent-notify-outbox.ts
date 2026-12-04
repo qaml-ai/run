@@ -1,5 +1,5 @@
 import {
-  deliverDueOutbox, OUTBOX_CLAIM_MS, OUTBOX_MAX_AGE_MS, OUTBOX_MAX_BACKOFF_MS, outboxBackoffMs,
+  deliverDueOutbox, OUTBOX_MAX_AGE_MS,
   outboxTable, runOutbox,
 } from "../effect/outbox.ts";
 
@@ -35,8 +35,6 @@ export const PARENT_NOTIFY_SCHEMA = `
 export const PARENT_NOTIFY_STATUSES = ["completed", "failed", "cancelled", "input_required"] as const;
 const STATUS_LIST = PARENT_NOTIFY_STATUSES.map((s) => `'${s}'`).join(", ");
 
-export const PARENT_NOTIFY_CLAIM_MS = OUTBOX_CLAIM_MS;
-export const PARENT_NOTIFY_MAX_BACKOFF_MS = OUTBOX_MAX_BACKOFF_MS;
 export const PARENT_NOTIFY_MAX_AGE_MS = OUTBOX_MAX_AGE_MS;
 const parentOutbox = outboxTable("parent_notifications", "run_id", "parent_task_id");
 
@@ -52,10 +50,6 @@ export interface ParentNotification {
 }
 
 export type ParentDeliveryOutcome = "delivered" | "duplicate" | "closed" | "not_found" | "rejected";
-
-export function parentNotifyBackoffMs(attempts: number): number {
-  return outboxBackoffMs(attempts);
-}
 
 export function enqueueParentNotification(
   sql: SqlStorage,

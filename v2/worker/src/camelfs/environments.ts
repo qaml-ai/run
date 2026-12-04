@@ -5,62 +5,49 @@
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schedule from "effect/Schedule";
-import { ConflictError, runApiEffect, ServiceUnavailableError } from "../effect/errors.ts";
+import { ConflictError, runApiEffect, toApiError, ServiceUnavailableError } from "../effect/errors.ts";
 import type { Env } from "../types.ts";
 import type { NetworkPolicy } from "../lib/network-policy.ts";
-import { confirmedHolderEffect, sandboxEnvKey, type SandboxEnvironment, type SandboxEnvStatus } from "../lib/sandbox-env.ts";
+import { confirmedHolder, confirmedHolderEffect, sandboxEnvKey, type SandboxEnvironment, type SandboxEnvStatus } from "../lib/sandbox-env.ts";
 import { environmentHolderName, environmentUnsupported } from "./container-environment.ts";
 import type { VmEnvironment } from "./container-lifecycle.ts";
 
 type HolderStatus = SandboxEnvStatus & { snapshotId?: string; envProtocol?: number };
 
-const holder = Effect.fn("SandboxEnvironment.holder")(function*(env: Env, tenantId: string, envKey: string) {
+function holder(env: Env, tenantId: string, envKey: string) {
   const ns = env.CAMELFS_CONTAINER_DO;
-  if (!ns || env.CAMELFS_CONTAINER_URL) {
-    return yield* environmentUnsupported();
-  }
+  if (!ns || env.CAMELFS_CONTAINER_URL) throw toApiError(environmentUnsupported());
   return ns.get(ns.idFromName(environmentHolderName(tenantId, envKey)));
-});
+}
 
-const environmentTarget = Effect.fn("SandboxEnvironment.target")(function*(
+async function environmentTarget(
   env: Env, tenantId: string, spec: SandboxEnvironment, network: NetworkPolicy | null | undefined,
 ) {
-  const envKey = yield* Effect.promise(() => sandboxEnvKey(spec, network));
-  const stub = yield* holder(env, tenantId, envKey);
-  return { stub, input: { tenantId, envKey, spec, network: network ?? null } };
-});
-
-function publicStatus(spec: SandboxEnvironment, raw: HolderStatus) {
-  return confirmedHolderEffect(spec, raw).pipe(Effect.map(({ snapshotId: _id, envProtocol: _protocol, ...status }) => status));
+  const envKey = await sandboxEnvKey(spec, network);
+  return { stub: holder(env, tenantId, envKey), input: { tenantId, envKey, spec, network: network ?? null } };
 }
 
-/** Starts the environment's build if it has none for this image yet (`retry` also after a failure); returns its state. */
-export function ensureSandboxEnvironment(
-  env: Env,
-  tenantId: string,
-  spec: SandboxEnvironment,
-  network: NetworkPolicy | null | undefined,
+function publicStatus(spec: SandboxEnvironment, raw: HolderStatus): SandboxEnvStatus {
+  const { snapshotId: _id, envProtocol: _protocol, ...status } = confirmedHolder(spec, raw);
+  return status;
+}
+
+/** Starts the build if needed and returns its current state. */
+export async function ensureSandboxEnvironment(
+  env: Env, tenantId: string, spec: SandboxEnvironment, network: NetworkPolicy | null | undefined,
   opts: { retry?: boolean } = {},
 ): Promise<SandboxEnvStatus> {
-  return runApiEffect(Effect.gen(function*() {
-    const { stub, input } = yield* environmentTarget(env, tenantId, spec, network);
-    const raw = yield* Effect.promise(() => stub.environmentEnsure({ ...input, ...(opts.retry ? { retry: true } : {}) }));
-    return yield* publicStatus(spec, raw);
-  }));
+  const { stub, input } = await environmentTarget(env, tenantId, spec, network);
+  return publicStatus(spec, await stub.environmentEnsure({ ...input, ...(opts.retry ? { retry: true } : {}) }));
 }
 
-/** The environment's state without starting anything (null: never built for this image). */
-export function sandboxEnvironmentStatus(
-  env: Env,
-  tenantId: string,
-  spec: SandboxEnvironment,
-  network: NetworkPolicy | null | undefined,
+/** Reads the current build state without starting a build. */
+export async function sandboxEnvironmentStatus(
+  env: Env, tenantId: string, spec: SandboxEnvironment, network: NetworkPolicy | null | undefined,
 ): Promise<SandboxEnvStatus | null> {
-  return runApiEffect(Effect.gen(function*() {
-    const { stub, input } = yield* environmentTarget(env, tenantId, spec, network);
-    const raw = yield* Effect.promise(() => stub.environmentStatus(tenantId, input.envKey));
-    return raw ? yield* publicStatus(spec, raw) : null;
-  }));
+  const { stub, input } = await environmentTarget(env, tenantId, spec, network);
+  const status = await stub.environmentStatus(tenantId, input.envKey);
+  return status ? publicStatus(spec, status) : null;
 }
 
 function environmentFailed(status: SandboxEnvStatus): ConflictError {
@@ -90,7 +77,7 @@ export function readySandboxEnvironment(
 const awaitReady = Effect.fn("SandboxEnvironment.awaitReady")(function*(
   env: Env, tenantId: string, spec: SandboxEnvironment, network: NetworkPolicy | null | undefined, waitMs: number,
 ) {
-  const { stub, input } = yield* environmentTarget(env, tenantId, spec, network);
+  const { stub, input } = yield* Effect.promise(() => environmentTarget(env, tenantId, spec, network));
   const { envKey } = input;
   const deadline = (yield* Clock.currentTimeMillis) + waitMs;
   // The holder answers as soon as the build ends (environmentAwait), so the VM boots right after the snapshot.
@@ -121,10 +108,7 @@ const awaitReady = Effect.fn("SandboxEnvironment.awaitReady")(function*(
 });
 
 /** A VM could not start from the snapshot: the holder builds it again. */
-export function reportEnvironmentRestoreFailed(env: Env, tenantId: string, environment: VmEnvironment, error: string): Promise<void> {
-  return runApiEffect(Effect.gen(function*() {
-    const { envKey, snapshotId } = environment;
-    const stub = yield* holder(env, tenantId, envKey);
-    yield* Effect.promise(() => stub.environmentRestoreFailed(tenantId, envKey, snapshotId, error));
-  }));
+export async function reportEnvironmentRestoreFailed(env: Env, tenantId: string, environment: VmEnvironment, error: string): Promise<void> {
+  const { envKey, snapshotId } = environment;
+  await holder(env, tenantId, envKey).environmentRestoreFailed(tenantId, envKey, snapshotId, error);
 }

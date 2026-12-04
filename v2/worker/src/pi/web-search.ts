@@ -27,11 +27,13 @@ import * as Option from "effect/Option";
 import { isObject, isObjectOrArray, isString } from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import { FetchHttpClient, HttpBody, HttpClientRequest } from "effect/http";
-import { domainFailure } from "../api/support.ts";
-import { cloudflareWebSearch, CLOUDFLARE_SEARCH_PROVIDER, type CloudflareSearchProviderId } from "../bindings/ai-search.ts";
+import {
+  cloudflareWebSearch, CLOUDFLARE_SEARCH_PROVIDER, DEFAULT_AI_GATEWAY_ID,
+  type AiSearchBinding, type CloudflareSearchProviderId,
+} from "../bindings/ai-search.ts";
 import { assertSafeBrowserUrl } from "../browser.ts";
 import { EgressHttpClient } from "../effect/egress.ts";
-import { toApiError, type DomainError } from "../effect/errors.ts";
+import { domainFailure, unwrapDomainError, type DomainError } from "../effect/errors.ts";
 import { readResponseBytesBoundedEffect } from "../lib/egress.ts";
 import { fetchWithoutRedirects, type Fetcher } from "../lib/no-redirect.ts";
 import { ApiError } from "../types.ts";
@@ -470,16 +472,6 @@ const decodeResponse = Effect.fn("WebSearch.decodeResponse")(function*(
   return decoded.value;
 });
 
-/** Resolves with `p`, or fails at `timeoutMs` or on the caller's abort (for the binding, which takes no signal). */
-function bounded<T>(p: () => Promise<T>, id: SearchProviderId, timeoutMs: number) {
-  return Effect.tryPromise({ try: p, catch: (cause) => cause }).pipe(
-    Effect.timeoutOrElse({
-      duration: timeoutMs,
-      orElse: () => Effect.fail(providerFailed(`${id} did not answer within ${timeoutMs} ms`)),
-    }),
-  );
-}
-
 interface AttemptResult {
   hits: SearchHit[];
   billing: "platform" | "tenant";
@@ -493,19 +485,37 @@ const attemptCloudflare = Effect.fn("WebSearch.attemptCloudflare")(function*(
   count: number,
   timeoutMs: number,
 ) {
-  const result = yield* Effect.result(bounded(() => cloudflareWebSearch(env, id, query, count), id, timeoutMs));
-  if (result._tag === "Failure") {
-    const err = result.failure;
-    if (err instanceof Attempt) return yield* err;
-    const message = err instanceof Error ? err.message : String(err);
-    // A stand-in (the self-host AiShim) or the guard names its error code first: keep it.
-    const coded = /^(search_[a-z_]{1,60}): ([\s\S]*)$/.exec(message);
-    if (coded) return yield* new Attempt({ code: coded[1]!, message: scrubProviderMessage(coded[2]!, query) });
-    return yield* providerFailed(`${id} failed (${scrubProviderMessage(message, query)})`);
+  const ai = env.AI as AiSearchBinding | undefined;
+  if (!ai || typeof ai.websearch !== "function") {
+    return yield* new Attempt({
+      code: "search_not_configured",
+      message: scrubProviderMessage(
+        `${id} needs the AI binding (Workers AI, or the self-host AiShim); this deployment has none. Set WEB_SEARCH_DEFAULT_PROVIDER to exa, brave or parallel with its key instead`,
+        query,
+      ),
+    });
   }
-  const res = result.success;
-  const bytes = yield* Effect.result(readResponseBytesBoundedEffect(res, SEARCH_LIMITS.maxBytes));
-  const body = yield* decodeResponse(id, res.status, bytes._tag === "Success" ? bytes.success : undefined, query);
+  const res = yield* cloudflareWebSearch(ai, {
+    gatewayId: env.CF_AI_GATEWAY_ID?.trim() || DEFAULT_AI_GATEWAY_ID,
+    query,
+    provider: CLOUDFLARE_SEARCH_PROVIDER[id],
+    limit: count,
+  }).pipe(
+    Effect.mapError(({ cause }) => {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      // A stand-in (the self-host AiShim) may name its error code first.
+      const coded = /^(search_[a-z_]{1,60}): ([\s\S]*)$/.exec(message);
+      return coded
+        ? new Attempt({ code: coded[1]!, message: scrubProviderMessage(coded[2]!, query) })
+        : providerFailed(`${id} failed (${scrubProviderMessage(message, query)})`);
+    }),
+    Effect.timeoutOrElse({
+      duration: timeoutMs,
+      orElse: () => Effect.fail(providerFailed(`${id} did not answer within ${timeoutMs} ms`)),
+    }),
+  );
+  const bytes = yield* readResponseBytesBoundedEffect(res, SEARCH_LIMITS.maxBytes).pipe(Effect.orElseSucceed(() => undefined));
+  const body = yield* decodeResponse(id, res.status, bytes, query);
   const answeredBy = (body as { metadata?: { answeredBy?: unknown } } | null)?.metadata?.answeredBy;
   return {
     hits: parseResults(id, body),
@@ -543,8 +553,9 @@ const attemptDirect = Effect.fn("WebSearch.attemptDirect")(function*(
       const headers: Record<string, string> = {};
       new Headers(req.init.headers).forEach((value, key) => { headers[key] = value; });
       return HttpClientRequest.make(req.init.method)(req.url, {
+        headers,
         ...(req.init.body === undefined ? {} : { body: HttpBody.raw(req.init.body) }),
-      }).pipe(HttpClientRequest.setHeaders(headers));
+      });
     },
     catch: () => providerFailed(`${id} could not be reached`),
   });
@@ -683,10 +694,7 @@ export async function webSearch(
   try {
     return await Effect.runPromise(runWebSearch(env, args, plan, opts).pipe(
       Effect.provide(EgressHttpClient.layer),
-      Effect.mapError((err) => err instanceof WebSearchError ? err
-        : err._tag === "InternalDefectError" && err.code === "internal_error" && err.legacyStatus === undefined
-          ? err.cause
-          : toApiError(err)),
+      Effect.mapError((err) => err instanceof WebSearchError ? err : unwrapDomainError(err)),
     ), { signal: opts.signal });
   } catch (err) {
     if (opts.signal?.aborted) throw opts.signal.reason ?? new Error("aborted");

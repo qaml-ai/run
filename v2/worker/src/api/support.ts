@@ -4,33 +4,12 @@ import * as SchemaGetter from "effect/SchemaGetter";
 import { Result } from "effect";
 import { HttpServerRequest, HttpServerResponse } from "effect/http";
 import { HttpApiSchema } from "effect/http-api";
-import { fromApiError, InternalDefectError, isDomainError, toApiError, type DomainError } from "../effect/errors.ts";
+import { BadRequestError, fromApiError, isDomainError } from "../effect/errors.ts";
+import { readBoundedBytes } from "../lib/egress.ts";
 import { isMissingRpcMethod } from "../tenant-rpc.ts";
-import { ApiError, extractApiError } from "../types.ts";
+import { ApiError, apiErrorDetails, jsonResponse } from "../types.ts";
 
-export function domainFailure(cause: unknown): DomainError {
-  if (isDomainError(cause)) return cause;
-  if (cause instanceof ApiError) return fromApiError(cause);
-  const error = extractApiError(cause);
-  return error
-    ? fromApiError(Object.assign(new ApiError(error.status, error.code, error.message, error), { cause }))
-    : new InternalDefectError({
-      code: "internal_error",
-      message: cause instanceof Error ? cause.message : String(cause),
-      cause,
-    });
-}
-
-export function legacy<A>(run: () => PromiseLike<A> | A): Effect.Effect<A, DomainError> {
-  return Effect.tryPromise({ try: async () => run(), catch: domainFailure });
-}
-
-export function runLegacy<A>(effect: Effect.Effect<A, DomainError>): Promise<A> {
-  return Effect.runPromise(effect.pipe(Effect.mapError((error) =>
-    error._tag === "InternalDefectError" && error.code === "internal_error" && error.legacyStatus === undefined
-      ? error.cause
-      : toApiError(error))));
-}
+export { domainFailure, fromPromise as legacy, runLegacy } from "../effect/errors.ts";
 
 export function json(data: unknown, status = 200, headers?: Record<string, string>, contentType = "application/json") {
   return HttpServerResponse.raw(JSON.stringify(data), {
@@ -39,10 +18,7 @@ export function json(data: unknown, status = 200, headers?: Record<string, strin
 }
 
 export function webJson(data: unknown, status = 200, headers?: Record<string, string>): Response {
-  return new Response(JSON.stringify(data), {
-    status,
-    headers: { "content-type": "application/json", ...headers },
-  });
+  return jsonResponse(data, status, { "content-type": "application/json", ...headers });
 }
 
 export function webRequest(request: HttpServerRequest.HttpServerRequest): Request {
@@ -69,6 +45,14 @@ export function decodeOrBadRequest<S extends Schema.ConstraintDecoder<unknown>>(
   const result = Schema.decodeUnknownResult(schema)(input);
   if (Result.isFailure(result)) throw new ApiError(400, code, message);
   return result.success;
+}
+
+export function decodeRequest<S extends Schema.ConstraintDecoder<unknown>>(
+  schema: S, input: unknown, message: string, code = "invalid_request",
+): Effect.Effect<S["Type"], BadRequestError> {
+  return Schema.decodeUnknownEffect(schema)(input).pipe(
+    Effect.mapError(() => new BadRequestError({ code, message })),
+  );
 }
 
 export function createOnlyRequested(value: string | null | undefined): boolean {
@@ -107,11 +91,8 @@ const domain = Schema.declare(isDomainError);
 export function apiErrors(...statuses: number[]) {
   return statuses.map((status) => wireError.pipe(
     Schema.decodeTo(domain, {
-      decode: SchemaGetter.transform(({ error }) => fromApiError(new ApiError(status, error.code, error.message, error))),
-      encode: SchemaGetter.transform((error) => {
-        const { status: _, ...fields } = extractApiError(toApiError(error))!;
-        return { error: fields };
-      }),
+      decode: SchemaGetter.transform(({ error }) => fromApiError({ status, ...error })),
+      encode: SchemaGetter.transform((error) => ({ error: apiErrorDetails(error) })),
     }),
     HttpApiSchema.status(status),
   ));
@@ -133,29 +114,6 @@ export async function readBoundedRequestTextWithSize(request: Request, maxBytes:
   const declared = Number(request.headers.get("content-length"));
   if ((options?.strict || Number.isFinite(declared)) && declared > maxBytes) throw overflow();
   if (!request.body) return { body: "", bytes: 0 };
-  const reader = request.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        const cancel = reader.cancel();
-        await (options?.strict ? cancel : cancel.catch(() => {}));
-        throw overflow();
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  const merged = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return { body: new TextDecoder().decode(merged), bytes: total };
+  const bytes = await readBoundedBytes(request.body, maxBytes, overflow, options?.strict);
+  return { body: new TextDecoder().decode(bytes), bytes: bytes.byteLength };
 }

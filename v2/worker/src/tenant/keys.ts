@@ -1,7 +1,7 @@
 import * as Schema from "effect/Schema";
 import { type TenantState, neverInitialized } from "./runtime.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
-import { assertNotManuallySuspendedEffect } from "../abuse-controls.ts";
+import { assertNotManuallySuspended } from "../abuse-controls.ts";
 import { mintTenantApiKey, openSecret, sealSecret, vaultSecret } from "../crypto.ts";
 import { STARTER_CREDIT_MODEL } from "../starter-credit.ts";
 import { CONSOLE_SESSION_KEY_NAME, isConsoleSignInKeyName, type DeclaredModelSpec, type ProviderApiStyle, type ProviderCredentials } from "../types.ts";
@@ -44,7 +44,7 @@ export function activeApiKeySync(runtime: TenantState, column: "key_hash" | "id"
   const row = runtime.queryOne(ApiKeyRow, `SELECT ${apiKeyColumns} FROM api_keys WHERE ${column} = ?1 LIMIT 1`, value);
   if (!row) return null;
   // A valid key of an operator-suspended account is refused (403), never treated as unknown.
-  runtime.runSync(assertNotManuallySuspendedEffect());
+  runtime.runSync(assertNotManuallySuspended());
   let scopes: string[] = [];
   try {
     const parsed: unknown = JSON.parse(row.scopes_json);
@@ -113,7 +113,7 @@ export function verifyAgentTokenSync(
 ): { tenantId: string; agentId: string } | null {
   const row = runtime.queryOne(AgentTokenRow, "SELECT id FROM agents_index WHERE id = ?1 AND token_hash = ?2 LIMIT 1", agentId, tokenHash);
   if (!row) return null;
-  runtime.runSync(assertNotManuallySuspendedEffect());
+  runtime.runSync(assertNotManuallySuspended());
   return { tenantId: profile.id, agentId: row.id };
 }
 

@@ -171,6 +171,16 @@ function createTracker(options: NewTracker & Partial<ActiveRunTracker>): ActiveR
   };
 }
 
+function readDelegatedCosts(costs: Record<string, number> | undefined, allowZero: boolean): Record<string, number> {
+  const result: Record<string, number> = {};
+  for (const [id, cost] of Object.entries(costs ?? {})) {
+    if (typeof cost === "number" && Number.isFinite(cost) && (cost > 0 || (allowZero && cost === 0))) {
+      result[id] = cost;
+    }
+  }
+  return result;
+}
+
 function runTrackerService(deps: RunTrackerDependencies, now: () => number) {
   const { host } = deps;
 
@@ -183,22 +193,6 @@ function runTrackerService(deps: RunTrackerDependencies, now: () => number) {
       : null;
     const isRunning = row.status === "running";
     const toolCalls = progress ? existingRec.toolCalls : [];
-    const delegatedRunCosts: Record<string, number> = {};
-    if (progress?.delegatedRunCosts) {
-      for (const [childRunId, cost] of Object.entries(progress.delegatedRunCosts)) {
-        if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0) {
-          delegatedRunCosts[childRunId] = cost;
-        }
-      }
-    }
-    const reservedDelegatedCosts: Record<string, number> = {};
-    if (progress?.reservedDelegatedCosts) {
-      for (const [resKey, amount] of Object.entries(progress.reservedDelegatedCosts)) {
-        if (typeof amount === "number" && Number.isFinite(amount) && amount > 0) {
-          reservedDelegatedCosts[resKey] = amount;
-        }
-      }
-    }
     const requestedModel = row.billing_model ?? host.getConfig().model;
     return createTracker({
       runId: row.id,
@@ -216,8 +210,8 @@ function runTrackerService(deps: RunTrackerDependencies, now: () => number) {
       slotExpiresAt: 0,
       needsLegacyDefault: requestsDefaultModel(requestedModel),
       delegatedCostUsd: progress?.delegatedCostUsd ?? 0,
-      delegatedRunCosts,
-      reservedDelegatedCosts,
+      delegatedRunCosts: readDelegatedCosts(progress?.delegatedRunCosts, true),
+      reservedDelegatedCosts: readDelegatedCosts(progress?.reservedDelegatedCosts, false),
       filesChanged: new Set(existingRec.filesChanged),
       toolCalls,
       openToolCalls: new Set(progress?.openToolCalls),

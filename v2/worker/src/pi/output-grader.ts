@@ -11,10 +11,9 @@ import {
   type UserInput,
 } from "@earendil-works/pi-durable";
 import { compile, type JsonSchema } from "@earendil-works/pi-schema";
-import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { legacy, runLegacy } from "../api/support.ts";
+import { domainFailure, unwrapDomainError } from "../effect/errors.ts";
 
 /**
  * Deterministic output grader: the first "outcome" grader of a run.
@@ -140,24 +139,33 @@ export type DescendingEntryReader = (
 const SCAN_PAGE = 32;
 const SCAN_MAX_PAGES = 16;
 
+/** Preserve structured Worker errors thrown by the callbacks a grader invokes. */
+export async function graderCall<A>(run: () => A | Promise<A>): Promise<A> {
+  try {
+    return await run();
+  } catch (error) {
+    throw unwrapDomainError(domainFailure(error));
+  }
+}
+
 /** Visits bounded transcript pages newest first, stopping as soon as a visitor reaches its boundary. */
-export const scanRecentEntries = Effect.fn("PiTranscript.scanRecentEntries")(function*(
+export async function scanRecentEntries(
   read: DescendingEntryReader,
   maxPages: number,
   visit: (entry: EntryRecord) => boolean,
   maxEntryId?: EntryId,
-) {
+): Promise<void> {
   const query = { order: "descending" as const, ...(maxEntryId === undefined ? {} : { maxEntryId }) };
   let cursor: Cursor | undefined;
   for (let pages = 0; pages < maxPages; pages++) {
-    const page = yield* legacy(() => read(query, SCAN_PAGE, cursor));
+    const page = await graderCall(() => read(query, SCAN_PAGE, cursor));
     for (const entry of page.items) {
       if (!visit(entry)) return;
     }
     if (!page.next) return;
     cursor = page.next;
   }
-});
+}
 
 function userText(entry: EntryRecord): string | null {
   const message = entry.model?.[0];
@@ -172,13 +180,13 @@ function userText(entry: EntryRecord): string | null {
  * so a new user message restarts the budget. `marker` is the prefix counted (the outcome grader counts its own). Pure function of the committed transcript, so a hook that runs again
  * after a crash or reopen sees the same count: a retry is neither counted twice nor skipped.
  */
-export const countCorrectionsEffect = Effect.fn("OutputGrader.countCorrections")(function*(
+export async function countCorrections(
   read: DescendingEntryReader,
   maxEntryId?: EntryId,
   marker = CORRECTION_MARKER,
-) {
+): Promise<number> {
   let count = 0;
-  yield* scanRecentEntries(read, SCAN_MAX_PAGES, (entry) => {
+  await scanRecentEntries(read, SCAN_MAX_PAGES, (entry) => {
     const text = userText(entry);
     if (text === null) return true;
     if (!text.startsWith(marker)) return false;
@@ -186,7 +194,7 @@ export const countCorrectionsEffect = Effect.fn("OutputGrader.countCorrections")
     return true;
   }, maxEntryId);
   return count;
-});
+}
 
 /** What the host tells the grader about the active run. `null`: not graded (no `outputSchema`). */
 export interface OutputGradingConfig {
@@ -226,27 +234,25 @@ export function createCamelRunOutputGraderExtension(options: CamelRunOutputGrade
     name: "camelrun-output-grader",
     hooks: [
       hook(GenerationTask, {
-        onYield(answer, api, context: Context) {
-          return runLegacy(Effect.gen(function*() {
-            const cfg = options.getGradingConfig();
-            if (!cfg || cfg.maxRetries <= 0) return undefined;
-            const text = answer.content.map((part) => (part.type === "text" ? part.text : "")).join("");
-            const graded = gradeAnswer(text, cfg.schema);
-            if (graded.status !== "invalid") return undefined;
-            const spent = yield* countCorrectionsEffect((query, limit, cursor) => api.entries(query, limit, cursor, context));
-            if (spent >= cfg.maxRetries) return undefined; // retries spent: the answer stands, flagged at settlement
-            const retry = spent + 1;
-            const notify = options.onGraded?.({
-              attempt: retry,
-              status: graded.status,
-              errors: graded.errors,
-              retrying: true,
-              retries: retry,
-              maxRetries: cfg.maxRetries,
-            });
-            yield* Effect.promise(() => Promise.resolve(notify).catch(() => {}));
-            return yieldContinue(correctionMessage(graded.errors, retry, cfg.maxRetries));
-          }));
+        async onYield(answer, api, context: Context) {
+          const cfg = options.getGradingConfig();
+          if (!cfg || cfg.maxRetries <= 0) return undefined;
+          const text = answer.content.map((part) => (part.type === "text" ? part.text : "")).join("");
+          const graded = gradeAnswer(text, cfg.schema);
+          if (graded.status !== "invalid") return undefined;
+          const spent = await countCorrections((query, limit, cursor) => api.entries(query, limit, cursor, context));
+          if (spent >= cfg.maxRetries) return undefined; // retries spent: the answer stands, flagged at settlement
+          const retry = spent + 1;
+          const notify = options.onGraded?.({
+            attempt: retry,
+            status: graded.status,
+            errors: graded.errors,
+            retrying: true,
+            retries: retry,
+            maxRetries: cfg.maxRetries,
+          });
+          await Promise.resolve(notify).catch(() => {});
+          return yieldContinue(correctionMessage(graded.errors, retry, cfg.maxRetries));
         },
       }),
     ],

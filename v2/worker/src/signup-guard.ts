@@ -1,12 +1,9 @@
-import * as Clock from "effect/Clock";
-import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { recordCriticalSignal } from "./critical-signal.ts";
 import { randomId, sha256Hex } from "./crypto.ts";
 import { disposableEmailDomains } from "./data/disposable-email-domains.ts";
 import { localDisposableEmailDomains } from "./data/disposable-email-domains.local.ts";
-import { BadRequestError, ForbiddenError, RateLimitError, runApiEffect, ServiceUnavailableError, toApiError } from "./effect/errors.ts";
+import { BadRequestError, ForbiddenError, RateLimitError, ServiceUnavailableError, toApiError } from "./effect/errors.ts";
 import type { Env } from "./types.ts";
 
 export type SignupMode = "open" | "oauth_only" | "invite";
@@ -47,43 +44,36 @@ export function warnAbuseConfiguration(env: Pick<Env, "TURNSTILE_SITE_KEY" | "TU
 
 type TurnstileEnv = Pick<Env, "TURNSTILE_SITE_KEY" | "TURNSTILE_SECRET">;
 type TurnstileInput = { token: unknown; ip: string; hostname: string; action: "signup" | "signin" };
-const SiteverifyResponse = Schema.Struct({
+const decodeSiteverify = Schema.decodeUnknownSync(Schema.Struct({
   success: Schema.Boolean,
   hostname: Schema.optionalKey(Schema.Unknown),
   action: Schema.optionalKey(Schema.Unknown),
   "error-codes": Schema.optionalKey(Schema.Unknown),
-});
+}));
 const serviceErrors = new Set(["missing-input-secret", "invalid-input-secret", "bad-request", "internal-error"]);
 const validTurnstileToken = Schema.is(Schema.String.check(Schema.isBetweenLength(1, 2048)));
 const isString = Schema.is(Schema.String);
 
-const verifyTurnstileEffect = Effect.fn("SignupGuard.verifyTurnstile")(function*(env: TurnstileEnv, input: TurnstileInput) {
+export async function verifyTurnstile(env: TurnstileEnv, input: TurnstileInput): Promise<void> {
   warnAbuseConfiguration(env);
   const secret = env.TURNSTILE_SECRET;
   if (!env.TURNSTILE_SITE_KEY || !secret) return;
   if (!validTurnstileToken(input.token) || !input.hostname) {
-    return yield* new ForbiddenError({ code: "turnstile_required", message: "Complete the security check and try again." });
+    throw toApiError(new ForbiddenError({ code: "turnstile_required", message: "Complete the security check and try again." }));
   }
-  const token = input.token;
-  const result = yield* Effect.tryPromise({
-    try: async () => {
-      const response = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
-        method: "POST",
-        body: new URLSearchParams({ secret, response: token, ...(input.ip !== "unknown" ? { remoteip: input.ip } : {}) }),
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (!response.ok) throw new Error("Siteverify unavailable");
-      return response.json();
-    },
-    catch: () => new ServiceUnavailableError({ code: "turnstile_unavailable", message: "Siteverify unavailable" }),
-  }).pipe(
-    Effect.flatMap(Schema.decodeUnknownEffect(SiteverifyResponse)),
-    Effect.catch(() => Effect.sync(() => {
-      console.warn({ message: "Turnstile validation unavailable; request allowed", code: "turnstile_fail_open" });
-      return undefined;
-    })),
-  );
-  if (!result) return;
+  let result: ReturnType<typeof decodeSiteverify>;
+  try {
+    const response = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+      method: "POST",
+      body: new URLSearchParams({ secret, response: input.token, ...(input.ip !== "unknown" ? { remoteip: input.ip } : {}) }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) throw new Error("Siteverify unavailable");
+    result = decodeSiteverify(await response.json());
+  } catch {
+    console.warn({ message: "Turnstile validation unavailable; request allowed", code: "turnstile_fail_open" });
+    return;
+  }
   // Siteverify reports a bad secret as HTTP 200 with success:false. These
   // backend configuration failures cannot be repaired by another user challenge.
   const errors = Array.isArray(result["error-codes"])
@@ -94,15 +84,11 @@ const verifyTurnstileEffect = Effect.fn("SignupGuard.verifyTurnstile")(function*
     return;
   }
   if (result.success !== true || result.hostname !== input.hostname || result.action !== input.action) {
-    return yield* new ForbiddenError({
+    throw toApiError(new ForbiddenError({
       code: "turnstile_failed",
       message: "The security check failed or expired. Complete it again and retry.",
-    });
+    }));
   }
-});
-
-export function verifyTurnstile(env: TurnstileEnv, input: TurnstileInput): Promise<void> {
-  return runApiEffect(verifyTurnstileEffect(env, input));
 }
 
 export interface SignupInvite {
@@ -133,7 +119,7 @@ export function authRateLimitIp(ip: string): string {
 }
 
 type RateLimitInput = { kind: "signup" | "signin"; ip: string; asn?: number; account?: string; failed?: boolean };
-const enforceAuthRateLimitEffect = Effect.fn("SignupGuard.enforceAuthRateLimit")(function*(env: Env, input: RateLimitInput) {
+export async function enforceAuthRateLimit(env: Env, input: RateLimitInput): Promise<void> {
   if (env.AUTH_RATE_LIMIT_ENABLED === "false") return;
   const windowMs = input.kind === "signup" ? 3_600_000 : positive(env.SIGNIN_WINDOW_SECONDS, 900) * 1000;
   const dimensions: Array<[string, string, number]> = [];
@@ -142,30 +128,23 @@ const enforceAuthRateLimitEffect = Effect.fn("SignupGuard.enforceAuthRateLimit")
   // Successful sign-ins never consume or consult an account's failed-attempt bucket.
   if (input.kind === "signin" && input.failed && input.account) dimensions.push(["account", input.account.trim().toLowerCase(), positive(env.SIGNIN_ACCOUNT_LIMIT, 10)]);
   for (const [dimension, value, limit] of dimensions) {
-    const result = yield* Effect.tryPromise({
-      try: async () => {
-        if (!env.SIGNUP_GUARD_DO) throw new Error("Missing limiter binding");
-        const hash = await sha256Hex(`${input.kind}:${dimension}:${value}`);
-        return env.SIGNUP_GUARD_DO.getByName(`rate:${hash}`).take(limit, windowMs);
-      },
-      catch: () => new ServiceUnavailableError({ code: "auth_limiter_unavailable", message: "Authentication limiter storage unavailable" }),
-    }).pipe(Effect.option);
-    if (Option.isNone(result)) {
+    let result: { allowed: boolean; retryAfter: number };
+    try {
+      if (!env.SIGNUP_GUARD_DO) throw new Error("Missing limiter binding");
+      const hash = await sha256Hex(`${input.kind}:${dimension}:${value}`);
+      result = await env.SIGNUP_GUARD_DO.getByName(`rate:${hash}`).take(limit, windowMs);
+    } catch {
       console.error({ message: "Authentication limiter storage unavailable; request allowed", code: "auth_limiter_fail_open", kind: input.kind, dimension });
       recordCriticalSignal(env.ANALYTICS, "auth_limiter_fail_open", { detail: `${input.kind} ${dimension}` });
       continue;
     }
-    if (!result.value.allowed) {
-      return yield* new RateLimitError({
+    if (!result.allowed) {
+      throw toApiError(new RateLimitError({
         code: "auth_rate_limited",
-        message: `Too many ${input.kind === "signup" ? "signup" : "sign-in"} attempts. Try again in ${result.value.retryAfter} seconds.`,
-      });
+        message: `Too many ${input.kind === "signup" ? "signup" : "sign-in"} attempts. Try again in ${result.retryAfter} seconds.`,
+      }));
     }
   }
-});
-
-export function enforceAuthRateLimit(env: Env, input: RateLimitInput): Promise<void> {
-  return runApiEffect(enforceAuthRateLimitEffect(env, input));
 }
 
 function inviteDirectory(env: Env) {
@@ -179,24 +158,19 @@ function inviteDirectory(env: Env) {
 }
 
 type InviteInput = { expiresInHours?: number; uses?: number; note?: string };
-const mintSignupInviteEffect = Effect.fn("SignupGuard.mintInvite")(function*(env: Env, input: InviteInput, actor: string) {
+export async function mintSignupInvite(env: Env, input: InviteInput, actor: string): Promise<SignupInvite & { code: string }> {
   const hours = input.expiresInHours ?? 168;
   const uses = input.uses ?? 1;
-  const clock = yield* Clock.Clock;
-  const expiresAt = () => Math.ceil(clock.currentTimeMillisUnsafe() + hours * 3_600_000);
+  const expiresAt = () => Math.ceil(Date.now() + hours * 3_600_000);
   if (!Number.isFinite(hours) || hours <= 0 || !Number.isSafeInteger(uses) || uses <= 0 || !Number.isSafeInteger(expiresAt())) {
-    return yield* new BadRequestError({ code: "invalid_invite", message: "Invite lifetime and use count must be positive numbers." });
+    throw toApiError(new BadRequestError({ code: "invalid_invite", message: "Invite lifetime and use count must be positive numbers." }));
   }
   const code = randomId("invite", 24);
   const directory = inviteDirectory(env);
   const id = randomId("inv", 12);
-  const codeHash = yield* Effect.promise(() => sha256Hex(code));
-  const row = yield* Effect.promise(() => directory.mint({ id, codeHash, expiresAt: expiresAt(), uses, note: input.note ?? null, actor }));
+  const codeHash = await sha256Hex(code);
+  const row = await directory.mint({ id, codeHash, expiresAt: expiresAt(), uses, note: input.note ?? null, actor });
   return { ...row, code };
-});
-
-export function mintSignupInvite(env: Env, input: InviteInput, actor: string): Promise<SignupInvite & { code: string }> {
-  return runApiEffect(mintSignupInviteEffect(env, input, actor));
 }
 
 export async function revokeSignupInvite(env: Env, codeOrId: string, actor: string): Promise<{ revoked: boolean }> {

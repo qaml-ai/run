@@ -247,13 +247,10 @@ export const reposHandlers = (api: typeof CamelRunApi) => HttpApiBuilder.group(a
     const limit = query(request, "limit");
     return json(await cfs.history(repo.lineage, { ref: query(request, "ref") || repo.defaultRef, limit: limit ? Number(limit) : 20 }));
   }))
-  .handleRaw("forkRepo", ({ params: { repoId }, request }) => withRepo(repoId, async (target) => {
-    const { tenant, repo } = target;
+  .handleRaw("forkRepo", ({ params: { repoId }, request }) => withRepo(repoId, async ({ tenant, repo, cfs }) => {
     const body = await readJson(request).catch(() => ({})) as typeof forkBody.Type;
-    const { cfs } = target;
-    const forked = await cfs.forkLineage(repo.lineage, { sourceRef: body.sourceRef || repo.defaultRef, atCommit: body.atCommit });
-    return json(await tenant.createRepo({
-      name: body.name || `${repo.name}-fork`, existingLineage: forked.lineage, defaultRef: forked.ref, commit: forked.commit,
+    return json(await cfs.forkRepo(tenant, repo.lineage, body.name || `${repo.name}-fork`, {
+      sourceRef: body.sourceRef || repo.defaultRef, atCommit: body.atCommit,
     }), 201);
   }))
   .handleRaw("updateRef", ({ params: { repoId }, request }) => withRepo(repoId, async (target) => {

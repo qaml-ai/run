@@ -15,7 +15,7 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as SchemaGetter from "effect/SchemaGetter";
 import * as SchemaIssue from "effect/SchemaIssue";
-import { BadRequestError, ForbiddenError, toApiError } from "../effect/errors.ts";
+import { BadRequestError, ForbiddenError } from "../effect/errors.ts";
 
 export interface DelegateRoster {
   /** Definition slugs a child may be made from (rostered agents and the parent's `self` copy). */
@@ -58,15 +58,11 @@ export const DelegateRosterSchema = Schema.Unknown.pipe(Schema.decodeTo(Schema.N
 }));
 
 const decodeRoster = Schema.decodeUnknownEffect(DelegateRosterSchema);
-export const normalizeDelegateRosterEffect = Effect.fn("DelegateRoster.normalize")((raw: unknown) =>
+export const normalizeDelegateRoster = Effect.fn("DelegateRoster.normalize")((raw: unknown) =>
   decodeRoster(raw).pipe(Effect.mapError((error) =>
     new BadRequestError({ code: "invalid_request", message: `delegateRoster: ${error.message}` }),
   )),
 );
-
-export function normalizeDelegateRoster(raw: unknown): DelegateRoster | null {
-  return Effect.runSync(normalizeDelegateRosterEffect(raw).pipe(Effect.mapError(toApiError)));
-}
 
 /**
  * The handle of a child started by the tool call `callId` of run `runId` under a roster: stable across reruns of the

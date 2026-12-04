@@ -1,6 +1,7 @@
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import type { Mutable } from "effect/Types";
 import { DoSqlite } from "./effect/do-sqlite.ts";
 import type { SettleUsageInput } from "./settlement.ts";
 
@@ -27,6 +28,22 @@ export function recordDailyUsage(sql: SqlStorage, day: string, input: SettleUsag
   }
 }
 
+const dailyUsageModel = "day, model, runs_count AS runsCount";
+const dailyUsageTokens = "input_tokens AS inputTokens, output_tokens AS outputTokens";
+const dailyUsageCosts = "vm_ms AS vmMs, agent_ms AS agentMs, cost_usd AS costUsd";
+
+function dailyUsageQuery(perAgent: boolean, includeCache = false) {
+  const source = perAgent ? "usage_agent_daily WHERE agent_id = ? AND day >= ?" : "usage_daily WHERE day >= ?";
+  const cache = includeCache ? "cache_read_tokens AS cacheReadTokens, " : "";
+  return `SELECT ${dailyUsageModel}, ${dailyUsageTokens}, ${cache}${dailyUsageCosts} FROM ${source} ORDER BY day DESC, model ASC`;
+}
+
+export function readBillingUsage(sql: SqlStorage, since: string) {
+  return sql.exec<DailyUsageRow & { cacheReadTokens: number | null }>(dailyUsageQuery(false, true), since).toArray().map((row) => ({
+    ...row, cacheReadTokens: Number(row.cacheReadTokens ?? 0), agentMs: Number(row.agentMs ?? 0),
+  }));
+}
+
 function firstUsageDay(days: number, now: number) {
   const clamped = Math.min(365, Math.max(1, Math.floor(days)));
   return new Date(now - (clamped - 1) * 86_400_000).toISOString().slice(0, 10);
@@ -46,7 +63,23 @@ const usageTotals = {
 };
 const totalRow = Schema.Struct(usageTotals);
 type UsageTotals = { -readonly [K in keyof typeof totalRow.Type]: (typeof totalRow.Type)[K] };
-const dailyRow = Schema.Struct({ ...usageTotals, day: Schema.String, model: Schema.String, agentMs: Schema.NullOr(Schema.Number) });
+const dailyRow = Schema.Struct({
+  day: Schema.String, model: Schema.String, runsCount: Schema.Number, inputTokens: Schema.Number, outputTokens: Schema.Number,
+  vmMs: Schema.Number, agentMs: Schema.NullOr(Schema.Number), costUsd: Schema.Number,
+});
+export type DailyUsageRow = Mutable<typeof dailyRow.Type>;
+export const opsDailyUsageColumns = `${dailyUsageModel}, own_key_runs AS ownKeyRuns, ${dailyUsageTokens}, ${dailyUsageCosts}`;
+export const opsDailyUsageFields = { ...dailyRow.fields, ownKeyRuns: Schema.Number, agentMs: Schema.Number };
+
+export function readOpsDailyUsage(sql: SqlStorage, since: string) {
+  return sql.exec<DailyUsageRow & { ownKeyRuns: number | null }>(
+    `SELECT ${opsDailyUsageColumns} FROM usage_daily WHERE day >= ? ORDER BY day DESC, model ASC`, since,
+  ).toArray().map((row) => ({
+    ...row, runsCount: Number(row.runsCount), ownKeyRuns: Number(row.ownKeyRuns ?? 0), inputTokens: Number(row.inputTokens),
+    outputTokens: Number(row.outputTokens), vmMs: Number(row.vmMs), agentMs: Number(row.agentMs ?? 0), costUsd: Number(row.costUsd),
+  }));
+}
+
 const agentModelRow = Schema.Struct({ ...usageTotals, agentId: Schema.String, model: Schema.String });
 const attributedRow = Schema.Struct({ ...usageTotals, count: Schema.Number });
 const agentKeyRow = Schema.Struct({ id: Schema.String, agent_key: Schema.String });
@@ -55,16 +88,12 @@ const stampRow = Schema.Struct({ v: Schema.String });
 export const readUsageDaysEffect = Effect.fn("TenantUsage.readDays")(function*(days: number, agentId?: string) {
   const sqlite = yield* DoSqlite;
   const since = firstUsageDay(days, yield* Clock.currentTimeMillis);
-  const source = agentId === undefined ? "usage_daily WHERE day >= ?" : "usage_agent_daily WHERE agent_id = ? AND day >= ?";
-  const rows = yield* sqlite.queryDecoded(dailyRow,
-    `SELECT day, model, cost_usd AS cost, runs_count AS responses, input_tokens AS input, output_tokens AS output,
-       vm_ms AS vmMs, agent_ms AS agentMs FROM ${source} ORDER BY day DESC, model ASC`,
-    ...(agentId === undefined ? [] : [agentId]), since,
-  );
+  const rows = yield* sqlite.queryDecoded(dailyRow, dailyUsageQuery(agentId !== undefined),
+    ...(agentId === undefined ? [] : [agentId]), since);
   // Preserve the original /v2/usage field order for both daily views.
-  return rows.map(({ day, model, cost, responses, input, output, vmMs, agentMs }) => ({
-    day, model, kind: usageKind(model), cost: Number(cost), platformCost: Number(cost),
-    responses: Number(responses), input: Number(input), output: Number(output), vmMs: Number(vmMs), agentMs: Number(agentMs ?? 0),
+  return rows.map(({ day, model, costUsd, runsCount, inputTokens, outputTokens, vmMs, agentMs }) => ({
+    day, model, kind: usageKind(model), cost: costUsd, platformCost: costUsd,
+    responses: runsCount, input: inputTokens, output: outputTokens, vmMs, agentMs: agentMs ?? 0,
   }));
 });
 

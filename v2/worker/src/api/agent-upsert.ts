@@ -1,10 +1,11 @@
+import { runApiSync } from "../effect/errors.ts";
 import * as Schema from "effect/Schema";
 import { startAgentDeletion } from "../agent-deletion.ts";
 import { getAgentStub } from "../agent-do.ts";
 import type { ParsedRequestCredentials } from "../auth.ts";
 import { normalizeBrowserConfig } from "../browser.ts";
 import { ensureSandboxEnvironment } from "../camelfs/environments.ts";
-import { mintAgentToken, openSecret, randomId, sealSecret, vaultSecret } from "../crypto.ts";
+import { mintSealedAgentToken, openSecret, randomId, vaultSecret } from "../crypto.ts";
 import {
   assertAgentPolicyStored,
   assertAgentPolicySupported,
@@ -180,8 +181,8 @@ async function upsertAgent(
   if (hostedMcp) normalizeAgentField(input, "skills", normalizeSkillSelectors);
   const normalizedInputLanguage = normalizeAgentField(input, "language", languageInput);
   if (!hostedMcp) normalizeAgentField(input, "skills", normalizeSkillSelectors);
-  normalizeAgentField(input, "approvalRequired", normalizeApprovalRequired);
-  normalizeAgentField(input, "builtinTools", normalizeBuiltinTools);
+  normalizeAgentField(input, "approvalRequired", (value) => runApiSync(normalizeApprovalRequired(value)));
+  normalizeAgentField(input, "builtinTools", (value) => runApiSync(normalizeBuiltinTools(value)));
   normalizeAgentField(input, "network", normalizeNetworkPolicy);
   normalizeAgentField(input, "webTools", normalizeWebTools);
   if (input.workspace !== null) normalizeAgentField(input, "workspace", normalizeWorkspaceAccess);
@@ -195,7 +196,7 @@ async function upsertAgent(
       throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
     }
   }
-  normalizeAgentField(input, "delegateRoster", normalizeDelegateRoster);
+  normalizeAgentField(input, "delegateRoster", (value) => runApiSync(normalizeDelegateRoster(value)));
   normalizeAgentField(input, "browser", normalizeBrowserConfig);
   normalizeAgentField(input, "search", normalizeSearchConfig);
   normalizeAgentField(input, "compactThresholdTokens", compactThreshold);
@@ -208,15 +209,15 @@ async function upsertAgent(
     throw new ApiError(400, "invalid_tool_identity", "Tool identity needs a subject and optional context object");
   }
   const candidateAgentId = opts.candidateAgentId ?? randomId("agt", 8);
-  const minted = await mintAgentToken(creds.tenantId, candidateAgentId);
-  const candidateSealedToken = await sealSecret(minted.token, vaultSecret(env));
+  const { token, tokenHash: candidateTokenHash, sealedToken: candidateSealedToken } =
+    await mintSealedAgentToken(env, creds.tenantId, candidateAgentId);
 
   const hasInitialPrompt = !hostedMcp && typeof input.prompt === "string";
   const preacquireRunId =
     hasInitialPrompt && input.whileRunning !== "steer" ? randomId("run", 8) : undefined;
 
   const tenantStub = getTenantStub(env, creds.tenantId);
-  const candidate = { key, input, candidateAgentId, candidateTokenHash: minted.tokenHash, candidateSealedToken };
+  const candidate = { key, input, candidateAgentId, candidateTokenHash, candidateSealedToken };
   const prepare = () => {
     if (creds.kind === "oauth") return prepareOAuthAgent(env, tenantStub, creds.tenantId, candidate);
     const params = {
@@ -268,7 +269,7 @@ async function upsertAgent(
 
   const agentToken = !hostedMcp && prep.canReceiveAgentToken
     ? prep.created
-      ? minted.token
+      ? token
       : prep.sealedToken
         ? await openSecret(prep.sealedToken, vaultSecret(env))
         : undefined

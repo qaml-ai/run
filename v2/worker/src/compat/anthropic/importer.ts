@@ -31,7 +31,7 @@ import type { StoredMessage } from "../../types.ts";
 import { boundResponseBody } from "../../lib/egress.ts";
 import { fetchWithoutRedirects } from "../../lib/no-redirect.ts";
 import { decodeJson, isCompatId, isNonEmptyString, isNumber, isString, isStringRecord, stringOrNull } from "../schema.ts";
-import { CompatError, compatFailureCause, compatIO, compatSync, invalid, runCompat, toCompatFailure, type CompatFailure } from "./errors.ts";
+import { CompatError, compatError, compatFailureCause, compatIO, compatSync, invalid, runCompat, toCompatFailure, type CompatFailure } from "./errors.ts";
 import { DOCS, fileNextStep, ReportBuilder, type ImportReport, type ReportItem, type ToolDifference } from "./import-report.ts";
 import { normalizeMcpServers, normalizeSkills, normalizeTools, sessionAgentSnapshot, normalizeWebToolOptions, TOOLSET_TYPE, WEB_TOOL_OPTIONS, type Json } from "./mapping.ts";
 import { importMultiagent } from "./multiagent.ts";
@@ -139,7 +139,7 @@ const listAll = Effect.fn("AnthropicImport.listAll")(function*(get: Get, path: s
     const { body, bytes }: CollectionPage = yield* get(page ? `${path}${sep}page=${encodeURIComponent(page)}` : path);
     total += bytes;
     if (total > MAX_COLLECTION_BYTES) {
-      return yield* new CompatError(413, "request_too_large", `Anthropic ${path.split("?")[0]} is larger than ${MAX_COLLECTION_BYTES} bytes; import it in parts with session_ids`);
+      return yield* compatError(413, "request_too_large", `Anthropic ${path.split("?")[0]} is larger than ${MAX_COLLECTION_BYTES} bytes; import it in parts with session_ids`);
     }
     for (const item of Array.isArray(body.data) ? (body.data as Json[]) : []) {
       if (item && typeof item === "object") out.push(item);
@@ -617,7 +617,7 @@ export const importFromAnthropicEffect = Effect.fn("AnthropicImport.run")(functi
       const err = "fetchError" in observed ? observed.fetchError : Result.isFailure(result) ? result.failure : undefined;
       const cause = (err as { cause?: unknown })?.cause;
       const why = cause instanceof Error ? cause.message : err instanceof Error ? err.message : "request failed";
-      return yield* new CompatError(502, "api_error", scrub(`Anthropic ${path.split("?")[0]}: ${why}`).slice(0, 300));
+      return yield* compatError(502, "api_error", scrub(`Anthropic ${path.split("?")[0]}: ${why}`).slice(0, 300));
     }
     return {
       status: observed.status,
@@ -633,10 +633,10 @@ export const importFromAnthropicEffect = Effect.fn("AnthropicImport.run")(functi
       const raw = ((parsed?.error as Json | undefined)?.message as string | undefined) ?? `HTTP ${res.status}`;
       const msg = scrub(`Anthropic ${path.split("?")[0]}: ${String(raw)}`).slice(0, 300);
       if (res.status === 401 || res.status === 403) return yield* invalid(msg);
-      return yield* new CompatError(502, "api_error", msg);
+      return yield* compatError(502, "api_error", msg);
     }
     if (!res.bytes || !parsed || typeof parsed !== "object") {
-      return yield* new CompatError(502, "api_error", `Anthropic ${path.split("?")[0]}: response was not JSON or larger than ${PAGE_BYTES} bytes`);
+      return yield* compatError(502, "api_error", `Anthropic ${path.split("?")[0]}: response was not JSON or larger than ${PAGE_BYTES} bytes`);
     }
     return { body: parsed, bytes: res.bytes.byteLength };
   });
@@ -651,7 +651,7 @@ export const importFromAnthropicEffect = Effect.fn("AnthropicImport.run")(functi
     if (res.status < 200 || res.status >= 300) {
       const parsed = decodeBody(res.bytes);
       const detail = (parsed?.error as Json | undefined)?.message ?? `HTTP ${res.status}`;
-      return yield* new CompatError(502, "api_error", scrub(`Anthropic ${path}: ${String(detail)}`).slice(0, 300));
+      return yield* compatError(502, "api_error", scrub(`Anthropic ${path}: ${String(detail)}`).slice(0, 300));
     }
     if (!res.bytes) return yield* toCompatFailure(res.bodyError);
     return res.bytes;

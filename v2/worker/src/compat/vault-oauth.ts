@@ -35,13 +35,13 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import { FetchHttpClient, HttpBody, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
-import { legacy, runLegacy } from "../api/support.ts";
 import { openSecretBound, sealSecretBound, vaultSecret } from "../crypto.ts";
-import { ProviderError, UnauthorizedError } from "../effect/errors.ts";
+import { ProviderError } from "../effect/errors.ts";
 import { EGRESS_DEADLINES, readResponseBytesBoundedEffect, withDeadline } from "../lib/egress.ts";
 import { fetchWithoutRedirects, type Fetcher } from "../lib/no-redirect.ts";
 import { assertSafeWebhookUrlEffect, type WebhookUrlEnv } from "../lib/webhook-url.ts";
-import type { Env } from "../types.ts";
+import { ApiError, type Env } from "../types.ts";
+import { compatCall } from "./io.ts";
 
 /** An access token that expires within this is refreshed before a turn. */
 export const REFRESH_MARGIN_MS = 5 * 60_000;
@@ -151,7 +151,7 @@ const readResponseText = (res: Response) => readResponseBytesBoundedEffect(res, 
   Effect.map((bytes) => new TextDecoder().decode(bytes)),
 );
 
-export const captureResponseEffect = Effect.fn("VaultOAuth.captureResponse")(function*(res: Response, secrets: string[]) {
+const captureResponse = Effect.fn("VaultOAuth.captureResponse")(function*(res: Response, secrets: string[]) {
   const text = yield* readResponseText(res).pipe(Effect.orElseSucceed(() => ""));
   return captured(res, text, secrets);
 });
@@ -185,7 +185,7 @@ function basicAuth(clientId: string, secret: string): string {
 }
 
 /** One refresh-token exchange at `config.token_endpoint`. Never throws; never logs a secret. */
-export async function exchangeRefreshToken(
+export function exchangeRefreshToken(
   env: WebhookUrlEnv,
   config: OAuthRefreshConfig,
   secrets: { refreshToken: string; clientSecret: string | null },
@@ -196,7 +196,7 @@ export async function exchangeRefreshToken(
   ));
 }
 
-export const exchangeRefreshTokenEffect = Effect.fn("VaultOAuth.exchangeRefreshToken")(function*(
+const exchangeRefreshTokenEffect = Effect.fn("VaultOAuth.exchangeRefreshToken")(function*(
   env: WebhookUrlEnv,
   config: OAuthRefreshConfig,
   secrets: { refreshToken: string; clientSecret: string | null },
@@ -237,7 +237,7 @@ export const exchangeRefreshTokenEffect = Effect.fn("VaultOAuth.exchangeRefreshT
   }
   const res = sent.success;
   if (!res.ok) {
-    const http = yield* captureResponseEffect(res, known);
+    const http = yield* captureResponse(res, known);
     const transient = res.status >= 500 || res.status === 429;
     let reason = `the token endpoint answered HTTP ${res.status}`;
     try {
@@ -334,21 +334,16 @@ function fail(code: "mcp_oauth_refresh_failed" | "mcp_oauth_reauth_required", cr
 
 /** Returns the credential's access token, refreshed first when the request calls for it. Runs inside the TenantDO. */
 export async function refreshVaultCredential(deps: RefreshDeps, req: VaultOAuthTokenRequest): Promise<VaultOAuthTokenResult> {
-  return runLegacy(refreshVaultCredentialEffect(deps, req).pipe(Effect.provide(FetchHttpClient.layer)));
-}
-
-export const refreshVaultCredentialEffect = Effect.fn("VaultOAuth.refreshCredential")(function*(deps: RefreshDeps, req: VaultOAuthTokenRequest) {
-  const clock = yield* Clock.Clock;
-  const now = deps.now ?? (() => clock.currentTimeMillisUnsafe());
+  const now = deps.now ?? Date.now;
   const ns = credentialNamespace(req.facade);
   const doc = deps.get(ns, req.credentialId);
   const cred = (doc?.credential ?? null) as StoredOAuthCredential | null;
   if (!cred || cred.archived_at || !cred.sealed) return fail("mcp_oauth_refresh_failed", req.credentialId, "it was archived or deleted");
   if (cred.auth_type !== "mcp_oauth" || !cred.oauth) return fail("mcp_oauth_refresh_failed", req.credentialId, "it is not an mcp_oauth credential");
   if (req.urlKey !== undefined && req.urlKey !== cred.url_key) return fail("mcp_oauth_refresh_failed", req.credentialId, "it is bound to another MCP server URL");
-  const secret = yield* legacy(() => vaultSecret(deps.env));
+  const secret = vaultSecret(deps.env);
   const aad = credentialAad(req.tenantId, req.facade, cred.id);
-  const current = yield* legacy(() => openSecretBound(cred.sealed!, secret, aad));
+  const current = await openSecretBound(cred.sealed!, secret, aad);
   const oauth = cred.oauth;
   const currentResult: VaultOAuthTokenResult = { ok: true, authorization: `Bearer ${current}`, expiresAt: oauth.expires_at, refreshed: false };
   if (req.reason === "expiring" && !needsRefreshSoon(oauth, now())) return currentResult;
@@ -363,9 +358,9 @@ export const refreshVaultCredentialEffect = Effect.fn("VaultOAuth.refreshCredent
   if (oauth.reauth_required_at && req.reason !== "validate") {
     return fail("mcp_oauth_reauth_required", cred.id, "an earlier refresh was refused by the token endpoint");
   }
-  const refreshToken = yield* legacy(() => openSecretBound(oauth.sealed_refresh!, secret, refreshAad(aad)));
-  const clientSecret = oauth.sealed_client_secret ? yield* legacy(() => openSecretBound(oauth.sealed_client_secret!, secret, clientSecretAad(aad))) : null;
-  const result = yield* exchangeRefreshTokenEffect(deps.env, oauth.refresh, { refreshToken, clientSecret }, { fetcher: deps.fetcher, now });
+  const refreshToken = await openSecretBound(oauth.sealed_refresh!, secret, refreshAad(aad));
+  const clientSecret = oauth.sealed_client_secret ? await openSecretBound(oauth.sealed_client_secret!, secret, clientSecretAad(aad)) : null;
+  const result = await exchangeRefreshToken(deps.env, oauth.refresh, { refreshToken, clientSecret }, { fetcher: deps.fetcher, now });
   // The stored credential may have changed while the exchange ran (an update, an archive): the caller's values win.
   const latest = (deps.get(ns, cred.id)?.credential ?? null) as StoredOAuthCredential | null;
   const unchanged = latest !== null && latest.updated_at === cred.updated_at;
@@ -373,11 +368,11 @@ export const refreshVaultCredentialEffect = Effect.fn("VaultOAuth.refreshCredent
   if (result.ok) {
     const next: StoredOAuthCredential = {
       ...cred,
-      sealed: yield* legacy(() => sealSecretBound(result.accessToken, secret, aad)),
+      sealed: await sealSecretBound(result.accessToken, secret, aad),
       oauth: {
         ...oauth,
         expires_at: result.expiresAt,
-        sealed_refresh: result.refreshToken ? yield* legacy(() => sealSecretBound(result.refreshToken!, secret, refreshAad(aad))) : oauth.sealed_refresh,
+        sealed_refresh: result.refreshToken ? await sealSecretBound(result.refreshToken!, secret, refreshAad(aad)) : oauth.sealed_refresh,
         reauth_required_at: null,
         last_refresh: { at, status: "succeeded", http_status: 200 },
       },
@@ -390,7 +385,7 @@ export const refreshVaultCredentialEffect = Effect.fn("VaultOAuth.refreshCredent
     // Rotated or archived meanwhile: what is stored now is the credential.
     const stored = (deps.get(ns, cred.id)?.credential ?? null) as StoredOAuthCredential | null;
     if (!stored || stored.archived_at || !stored.sealed) return fail("mcp_oauth_refresh_failed", cred.id, "it was archived or deleted during the refresh");
-    const token = yield* legacy(() => openSecretBound(stored.sealed!, secret, aad));
+    const token = await openSecretBound(stored.sealed!, secret, aad);
     return { ok: true, authorization: `Bearer ${token}`, expiresAt: stored.oauth?.expires_at ?? null, refreshed: false } satisfies VaultOAuthTokenResult;
   }
   const refused = result.kind === "refused";
@@ -404,19 +399,19 @@ export const refreshVaultCredentialEffect = Effect.fn("VaultOAuth.refreshCredent
     deps.cas(ns, cred.id, cred.updated_at, next);
   }
   return fail(refused ? "mcp_oauth_reauth_required" : "mcp_oauth_refresh_failed", cred.id, result.reason, { status: result.status, http_response: result.http });
-});
+}
 
 // ---- Asking the TenantDO (from the facade or an agent's MCP client) ----
 
 type TenantOAuthStub = { vaultOAuthToken(req: VaultOAuthTokenRequest): Promise<VaultOAuthTokenResult> };
 
-export function tenantOAuthStub(env: Pick<Env, "TENANT_DO">, tenantId: string): TenantOAuthStub {
+function tenantOAuthStub(env: Pick<Env, "TENANT_DO">, tenantId: string): TenantOAuthStub {
   return env.TENANT_DO.get(env.TENANT_DO.idFromName(tenantId)) as unknown as TenantOAuthStub;
 }
 
 /** The TenantDO's answer, or a named failure when its code is from before vault OAuth (deferred updates, 24 h). */
-export const askVaultOAuthTokenEffect = Effect.fn("VaultOAuth.askTenant")(function*(stub: TenantOAuthStub, req: VaultOAuthTokenRequest) {
-  const result = yield* Effect.result(Effect.tryPromise({ try: () => stub.vaultOAuthToken(req), catch: (err) => err }));
+export const askVaultOAuthToken = Effect.fn("VaultOAuth.askTenant")(function*(stub: TenantOAuthStub, req: VaultOAuthTokenRequest) {
+  const result = yield* Effect.result(compatCall(() => stub.vaultOAuthToken(req)));
   if (Result.isFailure(result)) {
     const msg = result.failure instanceof Error ? result.failure.message : String(result.failure);
     return fail(
@@ -438,29 +433,17 @@ export async function authorizationAfter401(
   urlKey: string,
   staleAuthorization: string | undefined,
 ): Promise<string> {
-  return runLegacy(authorizationAfter401Effect(env, tenantId, ref, urlKey, staleAuthorization));
-}
-
-export const authorizationAfter401Effect = Effect.fn("VaultOAuth.authorizationAfter401")(function*(
-  env: Pick<Env, "TENANT_DO">,
-  tenantId: string,
-  ref: VaultOAuthRef,
-  urlKey: string,
-  staleAuthorization: string | undefined,
-) {
-  const res = yield* askVaultOAuthTokenEffect(tenantOAuthStub(env, tenantId), {
+  const res = await Effect.runPromise(askVaultOAuthToken(tenantOAuthStub(env, tenantId), {
     facade: ref.facade,
     credentialId: ref.credentialId,
     tenantId,
     urlKey,
     reason: "unauthorized",
     ...(staleAuthorization !== undefined ? { staleAuthorization } : {}),
-  });
+  }));
   if (res.ok) return res.authorization;
-  const fields = { code: res.code, message: res.message };
-  if (res.code === "mcp_oauth_reauth_required") return yield* new UnauthorizedError(fields);
-  return yield* new ProviderError(fields);
-});
+  throw new ApiError(res.code === "mcp_oauth_reauth_required" ? 401 : 502, res.code, res.message);
+}
 
 /** A valid `vaultOAuth` reference on an MCP server spec, or null. */
 export function vaultOAuthRefOf(raw: unknown): VaultOAuthRef | null {
@@ -518,7 +501,7 @@ export type ProbeResult =
   | { ok: false; unauthorized: boolean; http: CapturedResponse | null };
 
 /** One MCP `initialize` with `authorization`: SSRF-checked, no redirect, a deadline, a bounded and scrubbed body. */
-export const probeMcpServerEffect = Effect.fn("VaultOAuth.probeMcpServer")(function*(
+export const probeMcpServer = Effect.fn("VaultOAuth.probeMcpServer")(function*(
   env: WebhookUrlEnv, url: string, authorization: string, fetcher?: Fetcher,
 ): Effect.fn.Return<ProbeResult, never, HttpClient.HttpClient | Scope.Scope> {
   const safe = yield* Effect.result(assertSafeWebhookUrlEffect(url, env));
@@ -541,5 +524,5 @@ export const probeMcpServerEffect = Effect.fn("VaultOAuth.probeMcpServer")(funct
   }
   const token = authorization.replace(/^bearer\s+/i, "");
   const insufficientScope = res.status === 403 && /(?:^|[\s,])error="?insufficient_scope"?/i.test(res.headers.get("www-authenticate") ?? "");
-  return { ok: false, unauthorized: res.status === 401 || insufficientScope, http: yield* captureResponseEffect(res, [token]) };
+  return { ok: false, unauthorized: res.status === 401 || insufficientScope, http: yield* captureResponse(res, [token]) };
 }, Effect.scoped);

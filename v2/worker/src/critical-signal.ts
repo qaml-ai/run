@@ -4,9 +4,8 @@
  * is not sampled at these volumes. The 15-minute analytics alert (`canary.ts`) pages on one of them with
  * `ops.analytics_alert`. The structured `console.error` line each call site already writes stays as it is.
  */
-import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { recordCamelRunAnalyticsEffect } from "./analytics.ts";
+import { recordCamelRunAnalytics } from "./analytics.ts";
 
 export const CRITICAL_SIGNALS = [
   "settlement_stuck",
@@ -27,12 +26,14 @@ export function isCriticalSignal(code: string): code is CriticalSignal {
   return isCriticalSignalValue(code);
 }
 
-const recordCriticalSignalEffect = Effect.fn("CriticalSignal.record")(function*(
+/** Never throws: a failed write must not change what the caller does. */
+export function recordCriticalSignal(
   analytics: AnalyticsEngineDataset | undefined,
   signal: CriticalSignal,
   fields: { tenantId?: string; agentId?: string; runId?: string; detail?: string; costUsd?: number } = {},
-): Effect.fn.Return<void> {
-  yield* Effect.suspend(() => recordCamelRunAnalyticsEffect(analytics, {
+): void {
+  try {
+    recordCamelRunAnalytics(analytics, {
       event: "critical_signal",
       tenantId: fields.tenantId ?? "",
       agentId: fields.agentId ?? "",
@@ -40,17 +41,8 @@ const recordCriticalSignalEffect = Effect.fn("CriticalSignal.record")(function*(
       errorCode: signal,
       errorSummary: fields.detail ?? "",
       ...(fields.costUsd !== undefined ? { costUsd: fields.costUsd } : {}),
-  })).pipe(Effect.catchDefect(() => {
+    });
+  } catch {
     // recordCamelRunAnalytics already swallows write errors; this guards a bad argument.
-    return Effect.void;
-  }));
-});
-
-/** Never throws: a failed write must not change what the caller does. */
-export function recordCriticalSignal(
-  analytics: AnalyticsEngineDataset | undefined,
-  signal: CriticalSignal,
-  fields: { tenantId?: string; agentId?: string; runId?: string; detail?: string; costUsd?: number } = {},
-): void {
-  Effect.runSync(recordCriticalSignalEffect(analytics, signal, fields));
+  }
 }

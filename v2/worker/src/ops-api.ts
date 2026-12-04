@@ -15,8 +15,8 @@ import { ApiErrorEnvelope } from "./effect/http-api.ts";
 import { isMockModel } from "./lib/runtime-env.ts";
 import { useCloudflareCamelfsBackend } from "./camelfs.ts";
 import { deepHealth, type DeepHealthReport } from "./health-deep.ts";
-import { capChangeEffect, CAP_WARN_FRACTION, isConfiguredFirstPartyTenant, type FundingHeadroom } from "./funding-guard.ts";
-import { browserLimitEffect } from "./browser.ts";
+import { capChangeEffect, CAP_WARN_FRACTION, configuredFirstPartyTenantIds, isConfiguredFirstPartyTenant, type FundingHeadroom } from "./funding-guard.ts";
+import { browserLimit } from "./browser.ts";
 import {
   ADMIN_ACCOUNT_AGENTS,
   ADMIN_COHORT_WEEKS,
@@ -82,14 +82,17 @@ import { autoTopUpRpcError } from "./billing-stripe.ts";
 import { OPS_ALERT_NOT_CONFIGURED, opsAlertDestination } from "./canary.ts";
 import { listAllOAuthGrants, listTenantOAuthGrants, oauthResourceOriginFor, resolveOAuthAccessToken, type OAuthGrantRecord } from "./oauth.ts";
 import {
+  CONSOLE_ACCOUNTS_DO_NAME,
   getStaffDomains,
+  isOpsId,
   isStaffAccount,
   loadAllSignupSources,
+  mapOpsAccounts,
   normalizeSignupSource,
   type SignupSource,
   type StoredSignupSource,
 } from "./ops-metadata.ts";
-import { getTenantStub, type OpsRegisteredTenant, type TenantOpsSnapshot } from "./tenant-do.ts";
+import { getTenantStub, type OpsRegisteredTenant, type TenantDO, type TenantOpsSnapshot } from "./tenant-do.ts";
 import {
   createV1OpsTenantMatcher,
   findLiveV1OpsTenant,
@@ -99,13 +102,13 @@ import {
   mergeV1OpsHistory,
   mergeV1SignupSources,
   type OpsHistoryTenant,
+  type OpsSnapshotOptions,
 } from "./ops-v1-history.ts";
 import { ApiError, type Env } from "./types.ts";
 import {
   loadRollupTenantsEffect,
   opsReportSource,
   loadRollupRegistryEffect,
-  readLatestRollupSlotEffect,
   readRollupSlotEffect,
   startOpsRollupEffect,
   type OpsRollupParams,
@@ -113,10 +116,10 @@ import {
 import { durableTask, durableTaskId, isDurableTaskEngine, type DurableTaskStatus } from "./lib/durable-task.ts";
 import { isStripePurchase, isStripeRefund, stripeFundingSummary } from "./stripe-ledger.ts";
 import { listSignupInvites, mintSignupInvite, revokeSignupInvite } from "./signup-guard.ts";
-import { opsAccountAgents, opsAccountTranscript } from "./ops-transcripts.ts";
+import { opsAccountAgents, opsAccountTranscript, requireOpsAccount } from "./ops-transcripts.ts";
 import { opsCustomerHealth } from "./customer-health.ts";
 
-export const CONSOLE_ACCOUNTS_DO_NAME = "__console_accounts__";
+export { CONSOLE_ACCOUNTS_DO_NAME };
 
 const FANOUT_CONCURRENCY = 20;
 
@@ -127,10 +130,6 @@ export interface HydratedTenant extends OpsHistoryTenant {
   name: string;
   createdAt: number;
   signIn: AdminAccountName["sign_in"];
-}
-
-function isOperatorReserveTenant(env: Env, tenantId: string): boolean {
-  return isConfiguredFirstPartyTenant(env, tenantId);
 }
 
 function toMicros(usdAmount: number): number {
@@ -259,32 +258,13 @@ function payerOf(t: HydratedTenant): AdminPayer {
   return "unbilled";
 }
 
-async function mapWithConcurrency<T, R>(
-  items: T[],
-  limit: number,
-  fn: (item: T) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(items.length);
-  let cursor = 0;
-  const workerCount = Math.min(limit, items.length);
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (cursor < items.length) {
-        const idx = cursor++;
-        results[idx] = await fn(items[idx]!);
-      }
-    }),
-  );
-  return results;
-}
-
 function hydrateTenant(env: Env, tenant: OpsHistoryTenant, staffDomains = getStaffDomains(env)): HydratedTenant {
   const { reg, snapshot } = tenant;
   const staff = isStaffAccount(reg, staffDomains);
   // Internal billing is one of our own products: never customer revenue, whatever the registry row says.
   const kind: AdminAccountKind =
     reg.kind === "operator" || snapshot.profile.billingMode === "internal" ||
-    (reg.kind !== "self_serve" && isOperatorReserveTenant(env, reg.tenantId))
+    (reg.kind !== "self_serve" && isConfiguredFirstPartyTenant(env, reg.tenantId))
       ? "operator"
       : reg.kind;
   return {
@@ -298,39 +278,41 @@ function hydrateTenant(env: Env, tenant: OpsHistoryTenant, staffDomains = getSta
   };
 }
 
-export async function collectTenants(
+// The Promise entry point is also used by the ops history tests.
+export function collectTenants(env: Env, lookbackDays: number, snapshotOpts?: OpsSnapshotOptions) {
+  return runLegacy(collectLiveTenants(env, lookbackDays, snapshotOpts));
+}
+
+const collectLiveTenants = Effect.fn("Ops.collectLiveTenants")(function* (
   env: Env,
   lookbackDays: number,
-  snapshotOpts?: { currentFromMs?: number; currentUntilMs?: number; previousFromMs?: number },
-): Promise<{ tenants: HydratedTenant[]; registeredCount: number; failedCount: number }> {
-  const registry = await getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants();
+  snapshotOpts?: OpsSnapshotOptions,
+) {
+  const registry = yield* legacy(() => getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants());
   const staffDomains = getStaffDomains(env);
   let failedCount = 0;
 
-  const settled = await mapWithConcurrency(registry, FANOUT_CONCURRENCY, async (reg) => {
-    try {
-      const snapshot = await getTenantStub(env, reg.tenantId).getOpsSnapshot(lookbackDays, snapshotOpts);
-      if (!snapshot) return null;
-      return hydrateTenant(env, { reg, snapshot }, staffDomains);
-    } catch {
-      failedCount++;
-      return null;
-    }
-  });
+  const settled = yield* Effect.forEach(registry, (reg) => legacy(async () => {
+    const snapshot = await getTenantStub(env, reg.tenantId).getOpsSnapshot(lookbackDays, snapshotOpts);
+    return snapshot ? hydrateTenant(env, { reg, snapshot }, staffDomains) : null;
+  }).pipe(Effect.orElseSucceed(() => {
+    failedCount++;
+    return null;
+  })), { concurrency: FANOUT_CONCURRENCY });
 
   const live = settled.filter((item): item is HydratedTenant => item !== null);
   return {
-    tenants: await runLegacy(withV1HistoryEffect(env, live, lookbackDays, snapshotOpts, staffDomains)),
+    tenants: yield* withV1HistoryEffect(env, live, lookbackDays, snapshotOpts, staffDomains),
     registeredCount: registry.length,
     failedCount,
   };
-}
+});
 
 const withV1HistoryEffect = Effect.fn("Ops.withV1History")(function* (
   env: Env,
   live: HydratedTenant[],
   lookbackDays: number,
-  snapshotOpts: { currentFromMs?: number; currentUntilMs?: number; previousFromMs?: number } | undefined,
+  snapshotOpts: OpsSnapshotOptions | undefined,
   staffDomains: Set<string>,
 ) {
   const archive = yield* loadV1OpsHistoryEffect(env);
@@ -344,15 +326,6 @@ const withV1HistoryEffect = Effect.fn("Ops.withV1History")(function* (
  * (`ops-rollup.ts`, the default: no TenantDO is woken, `now` is the slot's as_of) or, with OPS_REPORT_SOURCE=live,
  * from every TenantDO now. `windowDays`: the usage report's window (its agent and end-user counts).
  */
-export function collectReportTenants(
-  env: Env,
-  lookbackDays: number,
-  windowDays?: number,
-  source?: string,
-): Promise<{ tenants: HydratedTenant[]; registeredCount: number; failedCount: number; snapshot: AdminSnapshotInfo; now: number }> {
-  return runLegacy(collectReportTenantsEffect(env, lookbackDays, windowDays, source));
-}
-
 const collectReportTenantsEffect = Effect.fn("Ops.collectReportTenants")(function* (
   env: Env,
   lookbackDays: number,
@@ -361,10 +334,10 @@ const collectReportTenantsEffect = Effect.fn("Ops.collectReportTenants")(functio
 ): Effect.fn.Return<{ tenants: HydratedTenant[]; registeredCount: number; failedCount: number; snapshot: AdminSnapshotInfo; now: number }, DomainError> {
   const staffDomains = getStaffDomains(env);
   // `?source=live` asks for a one-off fan-out to compare with the rollup.
-  if ((yield* reportSource(env, source)) === "live") {
+  if ((yield* opsReportSource(env, source)) === "live") {
     const now = Date.now();
     const snapshotOpts = snapshotWindow(windowDays, now);
-    const got = yield* legacy(() => collectTenants(env, lookbackDays, snapshotOpts));
+    const got = yield* collectLiveTenants(env, lookbackDays, snapshotOpts);
     return { ...got, now, snapshot: liveSnapshot(now, got.tenants.length, got.failedCount) };
   }
   const got = yield* loadRollupTenantsEffect(env, lookbackDays, windowDays);
@@ -423,13 +396,6 @@ function liveSnapshot(now: number, tenants: number, failed = 0): AdminSnapshotIn
     tenants, stale_tenants: 0, failed_tenants: failed,
   };
 }
-
-const reportSource = Effect.fnUntraced(function* (env: Env, source?: string) {
-  if (source !== undefined && source !== "live" && source !== "d1") {
-    return yield* new BadRequestError({ code: "invalid_request", message: "`source` must be live or d1" });
-  }
-  return source ?? opsReportSource(env);
-});
 
 function tenantActiveDays(t: HydratedTenant): Set<string> {
   const days = new Set<string>();
@@ -805,50 +771,29 @@ export function buildUsage(
       }
     }
 
-    // Per-agent run stats (from credit_ledger aggregation, with fallback to agents_index if DO not yet recycled)
-    if (Array.isArray(t.snapshot.topAgentUsage) || (t.liveRegistration && t.snapshot.agentsRanCurrent !== undefined)) {
-      const ranCur = t.snapshot.agentsRanCurrent ?? t.snapshot.topAgentUsage?.length ?? 0;
-      const ranPrev = t.snapshot.agentsRanPrevious ?? 0;
-      const euCur = t.snapshot.endUsersCurrent ?? 0;
-      const euPrev = t.snapshot.endUsersPrevious ?? 0;
-      for (const total of totals) {
-        total.agentsRan.current += ranCur;
-        total.agentsRan.previous += ranPrev;
-        total.endUsers.current += euCur;
-        total.endUsers.previous += euPrev;
+    // Older TenantDOs lack run aggregates. Fall back to agents updated in this window.
+    const snapshot = t.snapshot;
+    const hasRunStats = Array.isArray(snapshot.topAgentUsage) || (t.liveRegistration && snapshot.agentsRanCurrent !== undefined);
+    const recentAgents = hasRunStats ? [] : snapshot.agents.filter((agent) => agent.updatedAt >= win.from && agent.updatedAt < win.until);
+    for (const total of totals) {
+      total.agentsRan.current += hasRunStats ? (snapshot.agentsRanCurrent ?? snapshot.topAgentUsage?.length ?? 0) : recentAgents.length;
+      if (hasRunStats) {
+        total.agentsRan.previous += snapshot.agentsRanPrevious ?? 0;
+        total.endUsers.current += snapshot.endUsersCurrent ?? 0;
+        total.endUsers.previous += snapshot.endUsersPrevious ?? 0;
       }
-      for (const item of t.snapshot.topAgentUsage ?? []) {
-        topAgents.push({
-          agent: item.agentId,
-          name: item.agentKey || item.agentId,
-          model: item.model,
-          kind: "agent",
-          deleted: item.deleted,
-          account: { ...accountNameOf(t), staff: t.staff },
-          responses: item.responses,
-          end_users: item.endUsers,
-          active_days: item.activeDays,
-          last_at: new Date(item.lastAt).toISOString(),
-        });
-      }
-    } else {
-      for (const agent of t.snapshot.agents) {
-        if (agent.updatedAt >= win.from && agent.updatedAt < win.until) {
-          for (const total of totals) total.agentsRan.current++;
-          topAgents.push({
-            agent: agent.id,
-            name: agent.key || agent.id,
-            model: agent.model,
-            kind: "agent",
-            deleted: false,
-            account: { ...accountNameOf(t), staff: t.staff },
-            responses: 0,
-            end_users: 0,
-            active_days: 1,
-            last_at: new Date(agent.updatedAt).toISOString(),
-          });
-        }
-      }
+    }
+    const usedAgents = hasRunStats ? snapshot.topAgentUsage ?? [] : recentAgents.map((agent) => ({
+      agentId: agent.id, agentKey: agent.key, model: agent.model, deleted: false,
+      responses: 0, endUsers: 0, activeDays: 1, lastAt: agent.updatedAt,
+    }));
+    const account = { ...accountNameOf(t), staff: t.staff };
+    for (const item of usedAgents) {
+      topAgents.push({
+        agent: item.agentId, name: item.agentKey || item.agentId, model: item.model, kind: "agent", deleted: item.deleted,
+        account, responses: item.responses, end_users: item.endUsers, active_days: item.activeDays,
+        last_at: new Date(item.lastAt).toISOString(),
+      });
     }
 
     // Integrations
@@ -1018,14 +963,11 @@ export function buildRevenue(tenants: HydratedTenant[], rawDays: string, now = D
     monthlyMap.set(ym, { month: ym, amount: 0, refunds: 0, buyers: new Set() });
   }
 
-  let revCur = 0;
-  let revPrev = 0;
-  let refCur = 0;
-  let refPrev = 0;
-  const buyersCur = new Set<string>();
-  const buyersPrev = new Set<string>();
-  let firstPurchasesCur = 0;
-  let firstPurchasesPrev = 0;
+  const revenuePeriod = () => ({ purchases: 0, refunds: 0, firstPurchases: 0, buyers: new Set<string>() });
+  const current = revenuePeriod();
+  const previous = revenuePeriod();
+  const periodOf = (at: number) => at >= win.from && at < win.until ? current
+    : at >= win.previousFrom && at < win.from ? previous : undefined;
   let payingAccounts = 0;
   let outstandingPurchased = 0;
   let outstandingFree = 0;
@@ -1070,46 +1012,34 @@ export function buildRevenue(tenants: HydratedTenant[], rawDays: string, now = D
     outstandingFree += toMicros(freeLeftUsd + (starter?.remainingUsd ?? 0));
 
     if (ledgerTotals.firstTopupAt !== null) {
-      if (ledgerTotals.firstTopupAt >= win.from && ledgerTotals.firstTopupAt < win.until) {
-        firstPurchasesCur++;
-      } else if (ledgerTotals.firstTopupAt >= win.previousFrom && ledgerTotals.firstTopupAt < win.from) {
-        firstPurchasesPrev++;
-      }
+      const period = periodOf(ledgerTotals.firstTopupAt);
+      if (period) period.firstPurchases++;
     }
 
     for (const entry of t.snapshot.ledger) {
       const entryDate = utcDate(entry.createdAt);
-      const entryMonth = entryDate.slice(0, 7);
       const amtMicros = toMicros(Math.abs(entry.amountUsd));
+      const period = periodOf(entry.createdAt);
+      const daily = period === current ? dailyMap.get(entryDate) : undefined;
+      const monthly = monthlyMap.get(entryDate.slice(0, 7));
 
       if (isStripePurchase(entry)) {
-        if (entry.createdAt >= win.from && entry.createdAt < win.until) {
-          revCur += amtMicros;
-          buyersCur.add(t.reg.tenantId);
-          const dRow = dailyMap.get(entryDate);
-          if (dRow) {
-            dRow.purchases++;
-            dRow.amount += amtMicros;
-          }
-        } else if (entry.createdAt >= win.previousFrom && entry.createdAt < win.from) {
-          revPrev += amtMicros;
-          buyersPrev.add(t.reg.tenantId);
+        if (period) {
+          period.purchases += amtMicros;
+          period.buyers.add(t.reg.tenantId);
         }
-        const mRow = monthlyMap.get(entryMonth);
-        if (mRow) {
-          mRow.amount += amtMicros;
-          mRow.buyers.add(t.reg.tenantId);
+        if (daily) {
+          daily.purchases++;
+          daily.amount += amtMicros;
+        }
+        if (monthly) {
+          monthly.amount += amtMicros;
+          monthly.buyers.add(t.reg.tenantId);
         }
       } else if (isStripeRefund(entry)) {
-        if (entry.createdAt >= win.from && entry.createdAt < win.until) {
-          refCur += amtMicros;
-          const dRow = dailyMap.get(entryDate);
-          if (dRow) dRow.refunds += amtMicros;
-        } else if (entry.createdAt >= win.previousFrom && entry.createdAt < win.from) {
-          refPrev += amtMicros;
-        }
-        const mRow = monthlyMap.get(entryMonth);
-        if (mRow) mRow.refunds += amtMicros;
+        if (period) period.refunds += amtMicros;
+        if (daily) daily.refunds += amtMicros;
+        if (monthly) monthly.refunds += amtMicros;
       }
     }
 
@@ -1178,10 +1108,10 @@ export function buildRevenue(tenants: HydratedTenant[], rawDays: string, now = D
   return {
     ...reportEnvelope(win.range, now),
     tiles: {
-      revenue: { current: revCur, previous: revPrev },
-      refunds: { current: refCur, previous: refPrev },
-      buyers: { current: buyersCur.size, previous: buyersPrev.size },
-      first_purchases: { current: firstPurchasesCur, previous: firstPurchasesPrev },
+      revenue: { current: current.purchases, previous: previous.purchases },
+      refunds: { current: current.refunds, previous: previous.refunds },
+      buyers: { current: current.buyers.size, previous: previous.buyers.size },
+      first_purchases: { current: current.firstPurchases, previous: previous.firstPurchases },
       paying_accounts: payingAccounts,
       auto_topup: 0,
       outstanding_purchased: outstandingPurchased,
@@ -1211,74 +1141,31 @@ export function buildRevenue(tenants: HydratedTenant[], rawDays: string, now = D
 }
 
 async function probeCamelfsHealth(env: Env): Promise<AdminCheck> {
-  if (useCloudflareCamelfsBackend(env)) {
-    const started = Date.now();
-    try {
-      await env.CAMELFS_BUCKET!.head("__healthcheck");
-      const latencyMs = Date.now() - started;
-      const hasContainers = Boolean(env.CAMELFS_CONTAINER_DO);
-      return {
-        key: "camelfsd",
-        label: "camelFS storage",
-        status: latencyMs > 1500 ? "warn" : "ok",
-        value: `${latencyMs} ms`,
-        detail: hasContainers
-          ? "Cloudflare native camelFS (DO SQLite + R2 + Containers)."
-          : "Cloudflare native camelFS (DO SQLite + R2).",
-      };
-    } catch (caught) {
-      return {
-        key: "camelfsd",
-        label: "camelFS storage",
-        status: "bad",
-        value: "Unreachable",
-        detail: caught instanceof Error ? caught.message : "R2 health probe failed.",
-      };
-    }
-  }
-  // Every deployed config is CAMELFS_BACKEND=cloudflare (the branch above); the HTTP camelfsd
-  // backend below exists for local development and the e2e harness only.
-  const baseUrl = env.CAMELFS_URL?.trim();
-  if (!baseUrl) {
-    return {
-      key: "camelfsd",
-      label: "camelfsd storage",
-      status: "bad",
-      value: "Unconfigured",
-      detail: "Neither the Cloudflare camelFS bindings (CAMELFS_LINEAGE_DO + CAMELFS_BUCKET) nor CAMELFS_URL is set on this worker.",
-    };
-  }
+  const native = useCloudflareCamelfsBackend(env);
+  const label = native ? "camelFS storage" : "camelfsd storage";
+  const check = (status: AdminCheck["status"], value: string, detail: string): AdminCheck => ({
+    key: "camelfsd", label, status, value, detail,
+  });
   const started = Date.now();
+  const reached = (latencyMs: number, detail: string) => check(latencyMs > 1500 ? "warn" : "ok", `${latencyMs} ms`, detail);
   try {
-    const res = await fetch(`${baseUrl.replace(/\/+$/, "")}/healthz`, {
-      method: "GET",
-      signal: AbortSignal.timeout(3_000),
-    });
-    const latencyMs = Date.now() - started;
-    if (res.ok) {
-      return {
-        key: "camelfsd",
-        label: "camelfsd storage",
-        status: latencyMs > 1500 ? "warn" : "ok",
-        value: `${latencyMs} ms`,
-        detail: `${new URL(baseUrl).host} responded HTTP ${res.status}.`,
-      };
+    if (native) {
+      await env.CAMELFS_BUCKET!.head("__healthcheck");
+      return reached(Date.now() - started, env.CAMELFS_CONTAINER_DO
+        ? "Cloudflare native camelFS (DO SQLite + R2 + Containers)."
+        : "Cloudflare native camelFS (DO SQLite + R2).");
     }
-    return {
-      key: "camelfsd",
-      label: "camelfsd storage",
-      status: "bad",
-      value: `HTTP ${res.status}`,
-      detail: `${new URL(baseUrl).host}/healthz returned HTTP ${res.status} (${latencyMs} ms).`,
-    };
+    // The HTTP backend is used by local development and the E2E harness.
+    const baseUrl = env.CAMELFS_URL?.trim();
+    if (!baseUrl) return check("bad", "Unconfigured",
+      "Neither the Cloudflare camelFS bindings (CAMELFS_LINEAGE_DO + CAMELFS_BUCKET) nor CAMELFS_URL is set on this worker.");
+    const res = await fetch(`${baseUrl.replace(/\/+$/, "")}/healthz`, { method: "GET", signal: AbortSignal.timeout(3_000) });
+    const latencyMs = Date.now() - started;
+    const { host } = new URL(baseUrl);
+    return res.ok ? reached(latencyMs, `${host} responded HTTP ${res.status}.`)
+      : check("bad", `HTTP ${res.status}`, `${host}/healthz returned HTTP ${res.status} (${latencyMs} ms).`);
   } catch (caught) {
-    return {
-      key: "camelfsd",
-      label: "camelfsd storage",
-      status: "bad",
-      value: "Unreachable",
-      detail: caught instanceof Error ? caught.message : "Health probe failed.",
-    };
+    return check("bad", "Unreachable", caught instanceof Error ? caught.message : native ? "R2 health probe failed." : "Health probe failed.");
   }
 }
 
@@ -1370,7 +1257,7 @@ export function capPressure(env: Env, t: HydratedTenant, monthStartStr: string, 
     if (u.day >= last7StartStr && u.day < todayStr) week += u.costUsd;
   }
   const daily = week / 7;
-  const internal = t.snapshot.profile.billingMode === "internal" || isOperatorReserveTenant(env, t.reg.tenantId);
+  const internal = t.snapshot.profile.billingMode === "internal" || isConfiguredFirstPartyTenant(env, t.reg.tenantId);
   const enforced = !internal || t.snapshot.profile.hardMonthlyCap === true;
   const state = month >= cap ? "at_or_over" : daily > 0 && cap - month < daily ? "within_day" : month >= CAP_WARN_FRACTION * cap ? "near" : null;
   if (!state) return null;
@@ -1797,7 +1684,7 @@ export async function buildAccountDetail(
     orderedTargetAgents.push(agent);
   }
 
-  const agents = await mapWithConcurrency(orderedTargetAgents, 10, async (entry): Promise<AdminAccountAgent> => {
+  const agents = await mapOpsAccounts(orderedTargetAgents, 10, async (entry): Promise<AdminAccountAgent> => {
     const ledgerUsage = topUsageById.get(entry.id);
     const fallback: AdminAccountAgent = {
       agent: entry.id,
@@ -1873,9 +1760,9 @@ export async function buildAccountDetail(
       signed_up_at: createdAt > 0 ? new Date(createdAt).toISOString() : null,
       staff,
       deleted: false,
-      billing: snapshot.profile.billingMode === "internal" || isOperatorReserveTenant(env, tenantId) ? "internal" : "prepaid",
+      billing: snapshot.profile.billingMode === "internal" || isConfiguredFirstPartyTenant(env, tenantId) ? "internal" : "prepaid",
       billing_mode: snapshot.profile.billingMode === "internal" ? "internal" : "prepaid",
-      ...(isOperatorReserveTenant(env, tenantId) ? { configured_first_party: true } : {}),
+      ...(isConfiguredFirstPartyTenant(env, tenantId) ? { configured_first_party: true } : {}),
       hard_monthly_cap: snapshot.profile.hardMonthlyCap === true,
       balance: toMicros(snapshot.profile.balanceUsd + (snapshot.starterCredit?.remainingUsd ?? 0)),
       purchased: toMicros(netPurchased),
@@ -1928,7 +1815,7 @@ function buildSignals(
   const startMs = Date.parse(`${startDate}T00:00:00Z`);
   const endMs = Date.parse(`${endDate}T00:00:00Z`);
   if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) {
-    throw new ApiError(400, "invalid_date", "invalid_date");
+    throw new BadRequestError({ code: "invalid_date", message: "invalid_date" });
   }
   const dayCount = Math.floor((endMs - startMs) / DAY_MS) + 1;
   if (dayCount > 366) {
@@ -1989,7 +1876,7 @@ export function buildActivityTrend(
   const todayStr = utcDate(now);
   const endStr = endDateParam && /^\d{4}-\d{2}-\d{2}$/.test(endDateParam) ? endDateParam : todayStr;
   const endMs = Date.parse(`${endStr}T00:00:00Z`);
-  if (!Number.isFinite(endMs)) throw new ApiError(400, "invalid_date", "invalid_date");
+  if (!Number.isFinite(endMs)) throw new BadRequestError({ code: "invalid_date", message: "invalid_date" });
   const startMs = endMs - (days - 1) * DAY_MS;
   const dates = windowDates(startMs, days);
   const dailyMap = dailyBuckets(dates, (date) => ({ date, signups: 0, returning_active: 0 }));
@@ -2014,7 +1901,6 @@ export function buildActivityTrend(
   };
 }
 
-const isTenantId = Schema.is(Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_.:@-]{1,200}$/)));
 const isString = Schema.is(Schema.String);
 const isPositiveNumber = Schema.is(Schema.Finite.check(Schema.isGreaterThan(0)));
 const isNonNegativeNumber = Schema.is(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)));
@@ -2025,10 +1911,33 @@ function nonBlank(raw: unknown): string | undefined {
   return isString(raw) ? raw.trim() || undefined : undefined;
 }
 
+function invalidRequest(message: string) {
+  return new BadRequestError({ code: "invalid_request", message });
+}
+
+function requireText(value: unknown, message: string) {
+  const text = nonBlank(value);
+  if (!text) throw invalidRequest(message);
+  return text;
+}
+
+function optionalField<T>(value: unknown, check: (value: unknown) => value is T, message: string): T | undefined {
+  if (value === undefined) return undefined;
+  if (!check(value)) throw invalidRequest(message);
+  return value;
+}
+
+function optionalNumber(value: unknown, check: (value: number) => boolean, message: string) {
+  if (value === undefined) return undefined;
+  const number = Number(value);
+  if (!check(number)) throw invalidRequest(message);
+  return number;
+}
+
+const positiveWholeNumber = (value: number) => Number.isInteger(value) && value > 0;
+
 function operatorTenantId(raw: unknown): string {
-  if (!isTenantId(raw)) {
-    throw new ApiError(400, "invalid_request", "`tenantId` must be an account id");
-  }
+  if (!isOpsId(raw)) throw invalidRequest("`tenantId` must be an account id");
   return raw;
 }
 
@@ -2038,7 +1947,7 @@ function parseDaysOrThrow(raw: string | undefined): string {
     parseAdminWindow(value);
   } catch (err) {
     if (err instanceof AdminWindowError) {
-      throw new ApiError(400, "invalid_window", err.message);
+      throw new BadRequestError({ code: "invalid_window", message: err.message });
     }
     throw err;
   }
@@ -2047,16 +1956,7 @@ function parseDaysOrThrow(raw: string | undefined): string {
 
 export async function recordOpsTenantRegistration(
   env: Env,
-  input: {
-    tenantId: string;
-    name?: string | null;
-    kind?: "self_serve" | "operator_made" | "operator";
-    signIn?: "github" | "google" | "email" | null;
-    email?: string | null;
-    login?: string | null;
-    signupSource?: SignupSource | null;
-    createdAt?: number;
-  },
+  input: Parameters<TenantDO["registerOpsTenant"]>[0],
 ): Promise<void> {
   try {
     await getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).registerOpsTenant(input);
@@ -2127,6 +2027,12 @@ function opsRoute(
   return opsWebRoute(Effect.fnUntraced(body));
 }
 
+function opsRpcRoute(
+  handle: (env: Env, request: HttpServerRequest.HttpServerRequest) => Promise<HttpServerResponse.HttpServerResponse>,
+) {
+  return opsWebRoute((env, request) => Effect.tryPromise({ try: () => handle(env, request), catch: domainFailure }));
+}
+
 function opsViewer(request: HttpServerRequest.HttpServerRequest, fallback = "operator") {
   return request.headers["x-ops-viewer"]?.trim() || fallback;
 }
@@ -2136,16 +2042,8 @@ function opsJson(data: unknown, status = 200) {
 }
 
 function readOpsBody(request: HttpServerRequest.HttpServerRequest) {
-  return legacy(() => readJson<Record<string, unknown>>(request).catch((): Record<string, unknown> => ({})));
+  return readJson<Record<string, unknown>>(request).catch((): Record<string, unknown> => ({}));
 }
-
-const requireAccount = Effect.fnUntraced(function* (env: Env, tenantId: string) {
-  const tenant = getTenantStub(env, tenantId);
-  if (!(yield* legacy(() => tenant.getProfile()))) {
-    return yield* new NotFoundError({ code: "account_not_found", message: "Account not found" });
-  }
-  return tenant;
-});
 
 const collectReportWithGrants = Effect.fnUntraced(function* (
   env: Env, lookbackDays: number, source?: string, windowDays?: number,
@@ -2189,104 +2087,82 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
     return opsJson({ viewer });
   }))
 
-  .handleRaw("invites", opsRoute(function* (env) {
-    return opsJson({ invites: yield* legacy(() => listSignupInvites(env)) });
+  .handleRaw("invites", opsRpcRoute(async (env) => {
+    return opsJson({ invites: await listSignupInvites(env) });
   }))
 
-  .handleRaw("mintInvite", opsRoute(function* (env, request) {
-    const body = yield* readOpsBody(request);
-    const { expiresInHours, uses, note } = body;
-    if (expiresInHours !== undefined && !isPositiveNumber(expiresInHours)) {
-      return yield* new BadRequestError({ code: "invalid_request", message: "`expiresInHours` must be a positive number" });
-    }
-    if (uses !== undefined && !isPositiveInt(uses)) {
-      return yield* new BadRequestError({ code: "invalid_request", message: "`uses` must be a positive integer" });
-    }
-    if (note !== undefined && !isString(note)) {
-      return yield* new BadRequestError({ code: "invalid_request", message: "`note` must be a string" });
-    }
-    const invite = yield* legacy(() => mintSignupInvite(env, {
-      expiresInHours, uses, note,
-    }, opsViewer(request)));
+  .handleRaw("mintInvite", opsRpcRoute(async (env, request) => {
+    const body = await readOpsBody(request);
+    const invite = await mintSignupInvite(env, {
+      expiresInHours: optionalField(body.expiresInHours, isPositiveNumber, "`expiresInHours` must be a positive number"),
+      uses: optionalField(body.uses, isPositiveInt, "`uses` must be a positive integer"),
+      note: optionalField(body.note, isString, "`note` must be a string"),
+    }, opsViewer(request));
     return opsJson({ invite }, 201);
   }))
 
-  .handleRaw("revokeInvite", opsRoute(function* (env, request) {
-    const body = yield* readOpsBody(request);
-    const id = nonBlank(body.id);
-    if (!id) {
-      return yield* new BadRequestError({ code: "invalid_request", message: "`id` must identify an invite" });
-    }
-    const result = yield* legacy(() => revokeSignupInvite(env, id, opsViewer(request)));
+  .handleRaw("revokeInvite", opsRpcRoute(async (env, request) => {
+    const body = await readOpsBody(request);
+    const id = requireText(body.id, "`id` must identify an invite");
+    const result = await revokeSignupInvite(env, id, opsViewer(request));
     return opsJson({ ok: true, result });
   }))
 
-  .handleRaw("unlockAutoTopUp", opsRoute(function* (env, request) {
+  .handleRaw("unlockAutoTopUp", opsRpcRoute(async (env, request) => {
     const notFound = () => new NotFoundError({
       code: "not_found", message: `Route not found: POST ${autoTopUpUnlockPath}`,
     });
-    if (env.STRIPE_AUTO_TOP_UP !== "on") return yield* notFound();
+    if (env.STRIPE_AUTO_TOP_UP !== "on") throw notFound();
     if (!verifyAdminHeader(env, webRequest(request))) {
-      return yield* new UnauthorizedError({ code: "unauthorized", message: "Invalid or missing X-Admin-Key" });
+      throw new UnauthorizedError({ code: "unauthorized", message: "Invalid or missing X-Admin-Key" });
     }
-    const body = yield* readOpsBody(request);
+    const body = await readOpsBody(request);
     const tenant = getTenantStub(env, operatorTenantId(body?.tenantId));
     const { revision, attemptId } = body;
-    const reason = nonBlank(body.reason);
-    if (!reason) {
-      return yield* new BadRequestError({ code: "invalid_request", message: "Give a reason for unlocking auto top-up." });
-    }
+    const reason = requireText(body.reason, "Give a reason for unlocking auto top-up.");
     if (!isNonNegativeInt(revision)) {
-      return yield* new BadRequestError({
+      throw new BadRequestError({
         code: "invalid_request",
         message: "Give the auto top-up revision you read, so a replayed unlock can't clear a newer lock.",
       });
     }
-    const state = yield* legacy(() => tenant.unlockAutoTopUp(
+    const state = await tenant.unlockAutoTopUp(
       opsViewer(request), reason,
       isString(attemptId) ? attemptId : undefined, revision,
-    ).catch((error) => autoTopUpRpcError(error, "unlockAutoTopUp")));
-    return state === null ? yield* notFound() : json(state);
+    ).catch((error) => autoTopUpRpcError(error, "unlockAutoTopUp"));
+    if (state === null) throw notFound();
+    return json(state);
   }))
 
-  .handleRaw("suspendAccount", opsRoute(function* (env, request) {
-    const body = yield* readOpsBody(request);
+  .handleRaw("suspendAccount", opsRpcRoute(async (env, request) => {
+    const body = await readOpsBody(request);
     const tenantId = operatorTenantId(body.tenantId ?? body.tenant);
-    const reason = nonBlank(body.reason);
-    if (!reason) {
-      return yield* new BadRequestError({ code: "invalid_request", message: "Give a reason for suspending the account" });
-    }
-    const tenant = yield* requireAccount(env, tenantId);
-    const { vmsStopping = [], vmLookupFailures = 0, workflow = null, ...abuse } = yield* legacy(() =>
-      tenant.suspendAbuse(reason, opsViewer(request)));
+    const reason = requireText(body.reason, "Give a reason for suspending the account");
+    const tenant = await requireOpsAccount(env, tenantId);
+    const { vmsStopping = [], vmLookupFailures = 0, workflow = null, ...abuse } = await tenant.suspendAbuse(reason, opsViewer(request));
     // The VMs stop in a Workflow: `workflow` names it (instanceId, status), and account/abuse-workflow reports its progress.
     return opsJson({ ok: true, tenantId, abuse, vmsStopping, vmLookupFailures, workflow });
   }))
 
-  .handleRaw("unsuspendAccount", opsRoute(function* (env, request) {
-    const body = yield* readOpsBody(request);
+  .handleRaw("unsuspendAccount", opsRpcRoute(async (env, request) => {
+    const body = await readOpsBody(request);
     const tenantId = operatorTenantId(body.tenantId);
-    const reason = nonBlank(body.reason);
-    if (!reason) {
-      return yield* new BadRequestError({ code: "invalid_request", message: "Give a reason for restoring access" });
-    }
-    const tenant = yield* requireAccount(env, tenantId);
-    const { vmRecovery = [], workflow = null, ...abuse } = yield* legacy(() =>
-      tenant.unsuspendAbuse(reason, opsViewer(request)));
+    const reason = requireText(body.reason, "Give a reason for restoring access");
+    const tenant = await requireOpsAccount(env, tenantId);
+    const { vmRecovery = [], workflow = null, ...abuse } = await tenant.unsuspendAbuse(reason, opsViewer(request));
     return opsJson({ ok: true, tenantId, abuse, vmRecovery, workflow });
   }))
 
   /** One abuse Workflow (a suspension's VM stop or an operator recovery): its record, per-VM outcomes and engine state. */
-  .handleRaw("abuseWorkflow", opsRoute(function* (env, request) {
+  .handleRaw("abuseWorkflow", opsRpcRoute(async (env, request) => {
     const tenantId = operatorTenantId(query(request, "tenantId"));
-    const instanceId = query(request, "instanceId")?.trim();
-    if (!instanceId) return yield* new BadRequestError({ code: "invalid_request", message: "Give the workflow's instanceId" });
+    const instanceId = requireText(query(request, "instanceId"), "Give the workflow's instanceId");
     const tenant = getTenantStub(env, tenantId);
-    const record = yield* legacy(() => tenant.getAbuseWorkflow(instanceId));
-    if (!record) return yield* new NotFoundError({ code: "abuse_workflow_not_found", message: "No abuse workflow with this instance ID for the account" });
+    const record = await tenant.getAbuseWorkflow(instanceId);
+    if (!record) throw new NotFoundError({ code: "abuse_workflow_not_found", message: "No abuse workflow with this instance ID for the account" });
     let instance: DurableTaskStatus | null = null;
     if (isDurableTaskEngine(record.engine)) {
-      instance = yield* legacy(() => durableTask(env, record.kind === "unsuspend" ? "abuse_unsuspend" : "abuse_stop").status(instanceId));
+      instance = await durableTask(env, record.kind === "unsuspend" ? "abuse_unsuspend" : "abuse_stop").status(instanceId);
     }
     const status = record.finishedAt !== null ? (record.outcomes?.every((vm) => vm.ok) ? "completed" : "completed_with_failures")
       : !isDurableTaskEngine(record.engine) ? "not_configured"
@@ -2294,88 +2170,81 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
     return opsJson({ ok: true, tenantId, status, record, instance });
   }))
 
-  .handleRaw("raiseAbuseQuota", opsRoute(function* (env, request) {
-    const body = yield* readOpsBody(request);
+  .handleRaw("raiseAbuseQuota", opsRpcRoute(async (env, request) => {
+    const body = await readOpsBody(request);
     const tenantId = operatorTenantId(body.tenantId);
     const values: { vmMinutesPerDay?: number; r2Bytes?: number; runsPerDay?: number } = {};
     for (const key of ["vmMinutesPerDay", "r2Bytes", "runsPerDay"] as const) {
-      const value = body[key];
-      if (value === undefined) continue;
-      if (!isPositiveInt(value)) {
-        return yield* new BadRequestError({ code: "invalid_request", message: `\`${key}\` must be a positive integer` });
-      }
-      values[key] = value;
+      const value = optionalField(body[key], isPositiveInt, `\`${key}\` must be a positive integer`);
+      if (value !== undefined) values[key] = value;
     }
-    if (Object.keys(values).length === 0) return yield* new BadRequestError({ code: "invalid_request", message: "Provide at least one quota to raise" });
-    const tenant = yield* requireAccount(env, tenantId);
-    const abuse = yield* legacy(() => tenant.raiseAbuseQuota(values, opsViewer(request)));
+    if (Object.keys(values).length === 0) throw new BadRequestError({ code: "invalid_request", message: "Provide at least one quota to raise" });
+    const tenant = await requireOpsAccount(env, tenantId);
+    const abuse = await tenant.raiseAbuseQuota(values, opsViewer(request));
     return opsJson({ ok: true, tenantId, abuse });
   }))
 
   // Charges whose amount is read from the provider afterwards (OpenRouter's generation record). An unresolved one
   // pauses its model for the tenant (model_cost_unresolved) until it settles here or by itself.
-  .handleRaw("pendingCosts", opsRoute(function* (env, request) {
+  .handleRaw("pendingCosts", opsRpcRoute(async (env, request) => {
     const tenantId = operatorTenantId(query(request, "tenantId"));
-    const tenant = yield* requireAccount(env, tenantId);
-    return opsJson({ tenantId, pendingCosts: yield* legacy(() => tenant.listPendingCosts()) });
+    const tenant = await requireOpsAccount(env, tenantId);
+    return opsJson({ tenantId, pendingCosts: await tenant.listPendingCosts() });
   }))
 
-  .handleRaw("resolvePendingCost", opsRoute(function* (env, request) {
-    const body = yield* readOpsBody(request);
+  .handleRaw("resolvePendingCost", opsRpcRoute(async (env, request) => {
+    const body = await readOpsBody(request);
     const tenantId = operatorTenantId(body.tenantId);
     const { action, costUsd } = body;
-    const refId = nonBlank(body.refId);
-    const reason = nonBlank(body.reason);
-    if (!refId) return yield* new BadRequestError({ code: "invalid_request", message: "`refId` must name a pending charge" });
-    if (action !== "settle" && action !== "clear") return yield* new BadRequestError({ code: "invalid_request", message: "`action` must be settle or clear" });
-    if (!reason) return yield* new BadRequestError({ code: "invalid_request", message: "Give a reason" });
+    const refId = requireText(body.refId, "`refId` must name a pending charge");
+    if (action !== "settle" && action !== "clear") throw new BadRequestError({ code: "invalid_request", message: "`action` must be settle or clear" });
+    const reason = requireText(body.reason, "Give a reason");
     if (action === "settle" && !isNonNegativeNumber(costUsd)) {
-      return yield* new BadRequestError({ code: "invalid_request", message: "`costUsd` must be a non-negative number to settle" });
+      throw new BadRequestError({ code: "invalid_request", message: "`costUsd` must be a non-negative number to settle" });
     }
-    const tenant = yield* requireAccount(env, tenantId);
-    const result = yield* legacy(() => tenant.operatorResolvePendingCost({
+    const tenant = await requireOpsAccount(env, tenantId);
+    const result = await tenant.operatorResolvePendingCost({
       refId,
       action,
       ...(Schema.is(Schema.Number)(costUsd) ? { costUsd } : {}),
       reason,
       operator: opsViewer(request),
-    }));
+    });
     return opsJson({ ok: true, tenantId, result });
   }))
 
-  .handleRaw("resetAbuseUsage", opsRoute(function* (env, request) {
-    const body = yield* readOpsBody(request);
+  .handleRaw("resetAbuseUsage", opsRpcRoute(async (env, request) => {
+    const body = await readOpsBody(request);
     const tenantId = operatorTenantId(body.tenantId);
-    const reason = nonBlank(body.reason);
-    if (!reason) return yield* new BadRequestError({ code: "invalid_request", message: "Give a reason for resetting usage" });
-    const tenant = yield* requireAccount(env, tenantId);
-    const abuse = yield* legacy(() => tenant.resetAbuseUsage(reason, opsViewer(request)));
+    const reason = requireText(body.reason, "Give a reason for resetting usage");
+    const tenant = await requireOpsAccount(env, tenantId);
+    const abuse = await tenant.resetAbuseUsage(reason, opsViewer(request));
     return opsJson({ ok: true, tenantId, abuse });
   }))
 
-  .handleRaw("forceRetireVm", opsRoute(function* (env, request) {
-    const body = yield* readOpsBody(request);
+  .handleRaw("forceRetireVm", opsRpcRoute(async (env, request) => {
+    const body = await readOpsBody(request);
     const tenantId = operatorTenantId(body.tenantId);
     const vmId = nonBlank(body.vmId);
     const reason = nonBlank(body.reason);
     if (!vmId || !reason || body.confirm !== true) {
-      return yield* new BadRequestError({ code: "invalid_request", message: "Provide vmId, a reason and confirm:true; force retirement may discard uncheckpointed VM data" });
+      throw new BadRequestError({ code: "invalid_request", message: "Provide vmId, a reason and confirm:true; force retirement may discard uncheckpointed VM data" });
     }
-    const tenant = yield* requireAccount(env, tenantId);
-    const result = yield* legacy(() => tenant.forceRetireAbuseVm(vmId, reason, opsViewer(request)));
+    const tenant = await requireOpsAccount(env, tenantId);
+    const result = await tenant.forceRetireAbuseVm(vmId, reason, opsViewer(request));
     return opsJson({ ok: true, tenantId, result });
   }))
 
-  .handleRaw("legacyGithubInventory", opsRoute(function* (env) {
-    const result = yield* legacy(() => getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).consoleIdentityInventory());
+  .handleRaw("legacyGithubInventory", opsRpcRoute(async (env) => {
+    const result = await getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).consoleIdentityInventory();
     return opsJson(result);
   }))
 
-  .handleRaw("storageInventory", opsRoute(function* (env, request) {
-    const body = yield* readOpsBody(request);
+  .handleRaw("storageInventory", opsRpcRoute(async (env, request) => {
+    const body = await readOpsBody(request);
     const tenantId = operatorTenantId(body.tenantId);
-    const tenant = yield* requireAccount(env, tenantId);
-    const result = yield* legacy(() => tenant.inventoryAbuseStorage());
+    const tenant = await requireOpsAccount(env, tenantId);
+    const result = await tenant.inventoryAbuseStorage();
     console.info(JSON.stringify({
       event: "tenant_abuse_storage_inventory", tenantId,
       operator: opsViewer(request),
@@ -2386,7 +2255,7 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
 
   // The ops rollup (ops-rollup.ts): start a slot now, run one again, or read a slot's state.
   .handleRaw("startRollup", opsRoute(function* (env, request) {
-    const body = yield* readOpsBody(request);
+    const body = yield* legacy(() => readOpsBody(request));
     const { slot } = body;
     if (slot !== undefined && !isString(slot)) {
       return opsJson({ error: "invalid_request", message: "`slot` must be a string" }, 400);
@@ -2406,34 +2275,27 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
   }))
 
   .handleRaw("rollupStatus", opsRoute(function* (env, request) {
-    const slotName = query(request, "slot");
     const instance = query(request, "instance");
-    const slot = slotName ? (yield* readRollupSlotEffect(env, slotName)) : (yield* readLatestRollupSlotEffect(env));
-    const id = instance ?? (slot ? (yield* legacy(() => durableTaskId("ops-rollup", slot.slot))) : null);
-    const workflow = id ? (yield* legacy(() => durableTask<OpsRollupParams>(env, "ops_rollup").status(id))) : null;
+    const slot = yield* readRollupSlotEffect(env, query(request, "slot") || undefined);
+    const workflow = yield* legacy(async () => {
+      const id = instance ?? (slot ? await durableTaskId("ops-rollup", slot.slot) : null);
+      return id ? durableTask<OpsRollupParams>(env, "ops_rollup").status(id) : null;
+    });
     return opsJson({ slot, workflow });
   }))
 
   .handleRaw("tenants", opsRoute(function* (env, request) {
     let snapshot: AdminSnapshotInfo | undefined;
     let registered: OpsRegisteredTenant[];
-    if ((yield* reportSource(env, query(request, "source"))) === "d1") {
+    if ((yield* opsReportSource(env, query(request, "source"))) === "d1") {
       ({ tenants: registered, snapshot } = yield* loadRollupRegistryEffect(env));
     } else {
       registered = yield* legacy(() => getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants());
     }
     const seen = new Set(registered.map((t) => t.tenantId));
-    const extraIds = [
-      ...(env.BUILDER_CUTOVER_CREDIT_TENANT_ID ? [env.BUILDER_CUTOVER_CREDIT_TENANT_ID.trim()] : []),
-      ...(env.APP_RUNTIME_CREDIT_TENANT_IDS ?? "")
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
-    ];
     const tenants = [...registered];
-    for (const id of extraIds) {
-      if (!id || seen.has(id)) continue;
-      seen.add(id);
+    for (const id of configuredFirstPartyTenantIds(env)) {
+      if (seen.has(id)) continue;
       const profile = yield* legacy(() => getTenantStub(env, id).getProfile().catch(() => null));
       tenants.push({
         tenantId: id,
@@ -2449,34 +2311,34 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
     return reportResponse({ tenants }, snapshot ?? liveSnapshot(Date.now(), tenants.length));
   }))
 
-  .handleRaw("registerTenant", opsRoute(function* (env, request) {
-    const body = yield* readOpsBody(request);
+  .handleRaw("registerTenant", opsRpcRoute(async (env, request) => {
+    const body = await readOpsBody(request);
 
     const batch = body.tenants;
     const isBatch = Array.isArray(batch);
     const items = isBatch ? batch as Record<string, unknown>[] : [body];
     if (items.length === 0) {
-      return yield* new BadRequestError({ code: "invalid_request", message: "Provide `tenantId` or a non-empty `tenants` array" });
+      throw new BadRequestError({ code: "invalid_request", message: "Provide `tenantId` or a non-empty `tenants` array" });
     }
 
     const registered: OpsRegisteredTenant[] = [];
     for (const item of items) {
       const tenantId = nonBlank(item.tenantId);
-      if (!isTenantId(tenantId)) {
-        return yield* new BadRequestError({ code: "invalid_request", message: "Each entry requires a valid `tenantId`" });
+      if (!isOpsId(tenantId)) {
+        throw new BadRequestError({ code: "invalid_request", message: "Each entry requires a valid `tenantId`" });
       }
-      const profile = yield* legacy(() => getTenantStub(env, tenantId).getProfile().catch(() => null));
+      const profile = await getTenantStub(env, tenantId).getProfile().catch(() => null);
       const kind =
         item.kind === "self_serve" || item.kind === "operator_made" || item.kind === "operator"
           ? item.kind
-          : isOperatorReserveTenant(env, tenantId)
+          : isConfiguredFirstPartyTenant(env, tenantId)
             ? "operator"
             : "operator_made";
       const signIn =
         item.signIn === "github" || item.signIn === "google" || item.signIn === "email"
           ? item.signIn
           : null;
-      const saved = yield* legacy(() => getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).registerOpsTenant({
+      const saved = await getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).registerOpsTenant({
         tenantId,
         name: nonBlank(item.name) ?? profile?.name ?? null,
         kind,
@@ -2484,15 +2346,15 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
         email: nonBlank(item.email)?.toLowerCase() ?? null,
         login: nonBlank(item.login) ?? null,
         createdAt: profile?.createdAt,
-      }));
+      });
       if (profile && (kind === "operator" || kind === "operator_made")) {
-        yield* legacy(() => getTenantStub(env, tenantId).markAbuseOperator(kind, opsViewer(request)));
+        await getTenantStub(env, tenantId).markAbuseOperator(kind, opsViewer(request));
       }
       // Registering a tenant as one of our own products is the explicit switch to internal billing.
       if (profile && kind === "operator" && profile.billingMode !== "internal") {
-        yield* legacy(() => getTenantStub(env, tenantId).updateTenantLimits({
+        await getTenantStub(env, tenantId).updateTenantLimits({
           billingMode: "internal", audit: { actor: opsViewer(request), reason: "registered as kind operator" },
-        }));
+        });
       }
       registered.push(saved);
     }
@@ -2545,53 +2407,53 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
     return reportResponse(buildMcp(tenants, grants, days, now), snapshot);
   }))
 
-  .handleRaw("account", opsRoute(function* (env, request) {
+  .handleRaw("account", opsRpcRoute(async (env, request) => {
     const days = parseDaysOrThrow(query(request, "days"));
     const tenant = query(request, "tenant") ?? "";
-    if (!isTenantId(tenant)) {
+    if (!isOpsId(tenant)) {
       return opsJson({ error: "tenant must be an account id" }, 400);
     }
-    const detail = yield* legacy(() => buildAccountDetail(env, tenant, days));
+    const detail = await buildAccountDetail(env, tenant, days);
     if (!detail) {
       return opsJson({ error: "account_not_found" }, 404);
     }
     return opsJson(detail);
   }))
 
-  .handleRaw("addAccountCredits", opsRoute(function* (env, request) {
-    const body = yield* readOpsBody(request);
+  .handleRaw("addAccountCredits", opsRpcRoute(async (env, request) => {
+    const body = await readOpsBody(request);
     const tenantId = nonBlank(body.tenantId);
-    if (!isTenantId(tenantId)) {
-      return yield* new BadRequestError({ code: "invalid_request", message: "`tenantId` is required" });
+    if (!isOpsId(tenantId)) {
+      throw new BadRequestError({ code: "invalid_request", message: "`tenantId` is required" });
     }
     const amountUsd = Number(body.amountUsd);
     if (!Number.isFinite(amountUsd) || amountUsd === 0) {
-      return yield* new BadRequestError({ code: "invalid_request", message: "`amountUsd` must be a non-zero number" });
+      throw new BadRequestError({ code: "invalid_request", message: "`amountUsd` must be a non-zero number" });
     }
     const creditType = body.creditType === "infra" ? "infra" : "platform";
     const kind = body.kind === "grant" ? "grant" : "topup";
     const viewer = opsViewer(request);
     const refId = nonBlank(body.refId) ?? `ops:${Date.now()}:${crypto.randomUUID().slice(0, 8)}`;
     if (refId.startsWith("stripe:")) {
-      return yield* new BadRequestError({ code: "invalid_credit_ref", message: "Stripe references are reserved for verified payments" });
+      throw new BadRequestError({ code: "invalid_credit_ref", message: "Stripe references are reserved for verified payments" });
     }
     const reason = nonBlank(body.note);
     const note = reason ? `${reason} (by ${viewer})` : `Operator adjustment by ${viewer}`;
     const audit = { actor: viewer, reason: reason ?? null };
     if (creditType === "infra") {
-      const rec = yield* legacy(() => getTenantStub(env, tenantId).grantInfraCredit({ amountUsd, refId, note, audit }));
+      const rec = await getTenantStub(env, tenantId).grantInfraCredit({ amountUsd, refId, note, audit });
       return opsJson({
         ok: true, tenantId, creditType: "infra", infraCreditUsd: rec.remainingUsd, grantedUsd: rec.grantedUsd, refId,
       });
     }
 
-    const out = yield* legacy(() => getTenantStub(env, tenantId).addCredits({
+    const out = await getTenantStub(env, tenantId).addCredits({
       amountUsd,
       refId,
       note,
       kind,
       audit,
-    }));
+    });
     return opsJson({ ok: true, tenantId, balanceUsd: out.balanceUsd, refId });
   }))
 
@@ -2602,55 +2464,41 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
    * open now, answers 409 `confirmation_required` with what it would block, unless the body has `confirm: true` and a
    * `reason`. `dryRun: true` answers the effects only (`effect` for funding, `browserEffect` for the browser cap).
    */
-  .handleRaw("updateAccount", opsRoute(function* (env, request) {
-    const body = yield* readOpsBody(request);
+  .handleRaw("updateAccount", opsRpcRoute(async (env, request) => {
+    const body = await readOpsBody(request);
     const tenantId = nonBlank(body.tenantId);
-    if (!isTenantId(tenantId)) {
-      return yield* new BadRequestError({ code: "invalid_request", message: "`tenantId` is required" });
+    if (!isOpsId(tenantId)) {
+      throw new BadRequestError({ code: "invalid_request", message: "`tenantId` is required" });
     }
-    const monthlyCapUsd = body.monthlyCapUsd !== undefined ? Number(body.monthlyCapUsd) : undefined;
-    if (monthlyCapUsd !== undefined && (!Number.isFinite(monthlyCapUsd) || monthlyCapUsd < 0)) {
-      return yield* new BadRequestError({ code: "invalid_request", message: "`monthlyCapUsd` must be 0 or greater" });
-    }
-    const concurrencyLimit = body.concurrencyLimit !== undefined ? Number(body.concurrencyLimit) : undefined;
-    if (concurrencyLimit !== undefined && (!Number.isInteger(concurrencyLimit) || concurrencyLimit < 1)) {
-      return yield* new BadRequestError({ code: "invalid_request", message: "`concurrencyLimit` must be a positive integer" });
-    }
-    const rateLimitRpm = body.rateLimitRpm !== undefined ? Number(body.rateLimitRpm) : undefined;
-    if (rateLimitRpm !== undefined && (!Number.isInteger(rateLimitRpm) || rateLimitRpm < 1)) {
-      return yield* new BadRequestError({ code: "invalid_request", message: "`rateLimitRpm` must be a positive integer" });
-    }
-    const browserSessionLimit = body.browserSessionLimit === null ? null : body.browserSessionLimit !== undefined ? Number(body.browserSessionLimit) : undefined;
-    if (browserSessionLimit !== undefined && browserSessionLimit !== null && (!Number.isInteger(browserSessionLimit) || browserSessionLimit < 0 || browserSessionLimit > 1000)) {
-      return yield* new BadRequestError({ code: "invalid_request", message: "`browserSessionLimit` must be an integer from 0 to 1000, or null for the default" });
-    }
-    const { hardMonthlyCap, billingMode } = body;
-    if (hardMonthlyCap !== undefined && !Schema.is(Schema.Boolean)(hardMonthlyCap)) {
-      return yield* new BadRequestError({ code: "invalid_request", message: "`hardMonthlyCap` must be a boolean" });
-    }
-    if (billingMode !== undefined && billingMode !== "prepaid" && billingMode !== "internal") {
-      return yield* new BadRequestError({ code: "invalid_request", message: "`billingMode` must be prepaid or internal" });
-    }
+    const monthlyCapUsd = optionalNumber(body.monthlyCapUsd, isNonNegativeNumber, "`monthlyCapUsd` must be 0 or greater");
+    const concurrencyLimit = optionalNumber(body.concurrencyLimit, positiveWholeNumber, "`concurrencyLimit` must be a positive integer");
+    const rateLimitRpm = optionalNumber(body.rateLimitRpm, positiveWholeNumber, "`rateLimitRpm` must be a positive integer");
+    const browserSessionLimit = body.browserSessionLimit === null ? null : optionalNumber(
+      body.browserSessionLimit, (value) => Number.isInteger(value) && value >= 0 && value <= 1000,
+      "`browserSessionLimit` must be an integer from 0 to 1000, or null for the default",
+    );
+    const hardMonthlyCap = optionalField(body.hardMonthlyCap, Schema.is(Schema.Boolean), "`hardMonthlyCap` must be a boolean");
+    const billingMode = optionalField(body.billingMode, Schema.is(Schema.Literals(["prepaid", "internal"])), "`billingMode` must be prepaid or internal");
     const reason = nonBlank(body.reason)?.slice(0, 500) ?? null;
     const confirm = body.confirm === true;
     if (confirm && !reason) {
-      return yield* new BadRequestError({ code: "invalid_request", message: "`reason` is required with `confirm`" });
+      throw new BadRequestError({ code: "invalid_request", message: "`reason` is required with `confirm`" });
     }
     const tenant = getTenantStub(env, tenantId);
-    const profile = yield* legacy(() => tenant.getProfile());
-    if (!profile) return yield* new NotFoundError({ code: "account_not_found", message: "Account not found" });
+    const profile = await tenant.getProfile();
+    if (!profile) throw new NotFoundError({ code: "account_not_found", message: "Account not found" });
     const fundingChange = monthlyCapUsd !== undefined || hardMonthlyCap !== undefined || billingMode !== undefined;
     let effect: ReturnType<typeof capChangeEffect> | null = null;
     let headroom: FundingHeadroom | null = null;
     if (fundingChange) {
-      headroom = yield* legacy(() => tenant.getFundingHeadroom({}));
-      if (!headroom) return yield* new NotFoundError({ code: "account_not_found", message: "Account not found" });
+      headroom = await tenant.getFundingHeadroom({});
+      if (!headroom) throw new NotFoundError({ code: "account_not_found", message: "Account not found" });
       effect = capChangeEffect(headroom, { monthlyCapUsd, hardMonthlyCap, billingMode },
-        isOperatorReserveTenant(env, tenantId), profile.hardMonthlyCap === true, Date.now());
+        isConfiguredFirstPartyTenant(env, tenantId), profile.hardMonthlyCap === true, Date.now());
     }
     // A browser session cap of 0, or under the sessions open now, refuses browser work: confirmed like a funding change.
     const browserEffect = browserSessionLimit !== undefined
-      ? browserLimitEffect(yield* legacy(() => tenant.openBrowserSessions()), browserSessionLimit)
+      ? browserLimit(await tenant.openBrowserSessions(), browserSessionLimit)
       : null;
     if (body.dryRun === true) {
       return opsJson({ ok: true, dryRun: true, effect, browserEffect, ...(headroom ? { headroom } : {}) });
@@ -2661,7 +2509,7 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
       return opsJson({ error: { code: "confirmation_required", message }, effect, browserEffect, ...(headroom ? { headroom } : {}) }, 409);
     }
 
-    const updated = yield* legacy(() => tenant.updateTenantLimits({
+    const updated = await tenant.updateTenantLimits({
       tier: isString(body.tier) ? body.tier : undefined,
       monthlyCapUsd,
       concurrencyLimit,
@@ -2671,7 +2519,7 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
       billingMode,
       hardMonthlyCap,
       audit: { actor: opsViewer(request), reason: confirm && needsConfirmation ? `confirmed: ${reason}` : reason },
-    }));
+    });
     return opsJson({ ok: true, profile: updated, ...(effect ? { effect } : {}), ...(browserEffect ? { browserEffect } : {}) });
   }))
 
@@ -2679,21 +2527,19 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
    * Marks every registered kind-operator tenant (and every configured first-party tenant) internal. The registry's
    * kind is an explicit record, so this infers nothing. `apply: true` writes; without it the answer is the plan.
    */
-  .handleRaw("backfillInternalBilling", opsRoute(function* (env, request) {
-    const body = yield* readOpsBody(request);
+  .handleRaw("backfillInternalBilling", opsRpcRoute(async (env, request) => {
+    const body = await readOpsBody(request);
     const actor = opsViewer(request);
-    const registered = yield* legacy(() => getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants());
+    const registered = await getTenantStub(env, CONSOLE_ACCOUNTS_DO_NAME).listOpsTenants();
     const ids = new Set(registered.filter((t) => t.kind === "operator").map((t) => t.tenantId));
-    for (const id of [env.BUILDER_CUTOVER_CREDIT_TENANT_ID?.trim() ?? "", ...(env.APP_RUNTIME_CREDIT_TENANT_IDS ?? "").split(",").map((v) => v.trim())]) {
-      if (id) ids.add(id);
-    }
+    for (const id of configuredFirstPartyTenantIds(env)) ids.add(id);
     const plan: Array<{ tenantId: string; from: string; changed: boolean }> = [];
     for (const id of ids) {
-      const profile = yield* legacy(() => getTenantStub(env, id).getProfile().catch(() => null));
+      const profile = await getTenantStub(env, id).getProfile().catch(() => null);
       if (!profile) continue;
       const from = profile.billingMode ?? "prepaid";
       if (from !== "internal" && body.apply === true) {
-        yield* legacy(() => getTenantStub(env, id).updateTenantLimits({ billingMode: "internal", audit: { actor, reason: "internal billing backfill: registered kind operator" } }));
+        await getTenantStub(env, id).updateTenantLimits({ billingMode: "internal", audit: { actor, reason: "internal billing backfill: registered kind operator" } });
       }
       plan.push({ tenantId: id, from, changed: from !== "internal" && body.apply === true });
     }

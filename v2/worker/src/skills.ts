@@ -1,10 +1,7 @@
-import * as Clock from "effect/Clock";
-import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { sha256Hex } from "./crypto.ts";
 import { abuseMeteredBucket } from "./abuse-storage.ts";
-import { fromApiError, InternalDefectError, toApiError, type DomainError } from "./effect/errors.ts";
 import { ApiError, type Env } from "./types.ts";
 
 export const SKILL_SLUG_REGEX = /^[a-z0-9][a-z0-9/_-]{0,127}$/;
@@ -334,27 +331,12 @@ export interface NormalizedSkillPayload {
   contentHash: string;
 }
 
-function skillIoError(cause: unknown) {
-  return new InternalDefectError({ code: "internal_error", message: "Skill storage operation failed", cause });
-}
-
-function skillValidationError(cause: unknown): DomainError {
-  return cause instanceof ApiError && cause.status !== 500 ? fromApiError(cause) : skillIoError(cause);
-}
-
-const skillIo = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: skillIoError });
-
-function runSkillOperation<A>(effect: Effect.Effect<A, DomainError>): Promise<A> {
-  return Effect.runPromise(effect.pipe(Effect.mapError((error) =>
-    error._tag === "InternalDefectError" && error.legacyStatus === undefined ? error.cause : toApiError(error))));
-}
-
 const hasMarkdown = Schema.is(Schema.Struct({ markdown: Schema.String }));
 
-function validateSkillPayload(
+export async function normalizeAndValidateSkill(
   rawSlug: string,
   input: SkillUpsertInput,
-): Omit<NormalizedSkillPayload, "contentHash"> {
+): Promise<NormalizedSkillPayload> {
   const slug = validateSkillSlug(rawSlug);
   if (!input || typeof input !== "object" || !hasMarkdown(input)) {
     throw new ApiError(400, "invalid_skill", "`markdown` string is required");
@@ -419,20 +401,8 @@ function validateSkillPayload(
     );
   }
 
-  return { slug, name, description, tags, markdown, files };
-}
-
-const normalizeAndValidateSkillEffect = Effect.fn("Skills.normalizeAndValidate")(function*(
-  slug: string,
-  input: SkillUpsertInput,
-) {
-  const payload = yield* Effect.try({ try: () => validateSkillPayload(slug, input), catch: skillValidationError });
-  const contentHash = yield* computeSkillContentHashEffect(payload);
-  return { ...payload, contentHash };
-});
-
-export async function normalizeAndValidateSkill(rawSlug: string, input: SkillUpsertInput): Promise<NormalizedSkillPayload> {
-  return runSkillOperation(normalizeAndValidateSkillEffect(rawSlug, input));
+  const payload = { name, description, tags, markdown, files };
+  return { slug, ...payload, contentHash: await computeSkillContentHash(payload) };
 }
 
 type SkillContent = {
@@ -443,7 +413,7 @@ type SkillContent = {
   files: Record<string, string>;
 };
 
-const computeSkillContentHashEffect = Effect.fn("Skills.contentHash")((payload: SkillContent) => {
+export async function computeSkillContentHash(payload: SkillContent): Promise<string> {
   const sortedFiles = Object.entries(payload.files).sort(([a], [b]) => compareSlug(a, b));
   const canonical = JSON.stringify({
     name: payload.name,
@@ -452,11 +422,7 @@ const computeSkillContentHashEffect = Effect.fn("Skills.contentHash")((payload: 
     markdown: payload.markdown,
     files: sortedFiles,
   });
-  return skillIo(() => sha256Hex(canonical));
-});
-
-export async function computeSkillContentHash(payload: SkillContent): Promise<string> {
-  return runSkillOperation(computeSkillContentHashEffect(payload));
+  return sha256Hex(canonical);
 }
 
 /**
@@ -1012,35 +978,12 @@ function parseSkillRecordJson(raw: string): SkillRecord | null {
  * Falls back to an in-memory map ONLY when `MEDIA_BUCKET` is absent in minimal unit test harnesses.
  */
 export class R2SkillStore {
-  private readonly store: ReturnType<typeof skillStore>;
+  constructor(
+    private readonly bucket?: R2Bucket,
+    private readonly meterEnv?: Pick<Env, "TENANT_DO">,
+  ) {}
 
-  constructor(bucket?: R2Bucket, meterEnv?: Pick<Env, "TENANT_DO">) {
-    this.store = skillStore(bucket, meterEnv);
-  }
-
-  async upsertSkill(tenantId: string, slug: string, input: SkillUpsertInput): Promise<SkillSummary> {
-    return runSkillOperation(this.store.upsertSkill(tenantId, slug, input));
-  }
-
-  async getSkill(tenantId: string, slug: string): Promise<SkillRecord | null> {
-    return runSkillOperation(this.store.getSkill(tenantId, slug));
-  }
-
-  async listSkills(tenantId: string, opts?: { prefix?: string; tag?: string }): Promise<SkillSummary[]> {
-    return runSkillOperation(this.store.listSkills(tenantId, opts));
-  }
-
-  async deleteSkill(tenantId: string, slug: string): Promise<{ deleted: boolean }> {
-    return runSkillOperation(this.store.deleteSkill(tenantId, slug));
-  }
-
-  async resolveSkills(tenantId: string, selectors: string[]): Promise<SkillRecord[]> {
-    return runSkillOperation(this.store.resolveSkills(tenantId, selectors));
-  }
-}
-
-function skillStore(bucket?: R2Bucket, meterEnv?: Pick<Env, "TENANT_DO">) {
-  function memoryMap(tenantId: string): Map<string, SkillRecord> {
+  private memoryMap(tenantId: string): Map<string, SkillRecord> {
     let map = fallbackMemorySkills.get(tenantId);
     if (!map) {
       map = new Map<string, SkillRecord>();
@@ -1049,27 +992,22 @@ function skillStore(bucket?: R2Bucket, meterEnv?: Pick<Env, "TENANT_DO">) {
     return map;
   }
 
-  const cleanSlug = (slug: string) => Effect.try({ try: () => validateSkillSlug(slug), catch: skillValidationError });
-  const readStoredSkill = Effect.fn("Skills.readStored")(function*(bucket: R2Bucket, key: string) {
-    const obj = yield* skillIo(() => bucket.get(key));
-    return obj ? parseSkillRecordJson(yield* skillIo(() => obj.text())) : null;
-  });
-  const getSkill = Effect.fn("Skills.get")(function*(tenantId: string, slug: string) {
-    const clean = yield* cleanSlug(slug);
-    return bucket
-      ? yield* readStoredSkill(bucket, skillObjectKey(tenantId, clean))
-      : memoryMap(tenantId).get(clean) ?? null;
-  });
+  async getSkill(tenantId: string, slug: string): Promise<SkillRecord | null> {
+    const clean = validateSkillSlug(slug);
+    return this.bucket
+      ? readStoredSkill(this.bucket, skillObjectKey(tenantId, clean))
+      : this.memoryMap(tenantId).get(clean) ?? null;
+  }
 
-  const upsertSkill = Effect.fn("Skills.upsert")(function*(tenantId: string, slug: string, input: SkillUpsertInput) {
-    const normalized = yield* normalizeAndValidateSkillEffect(slug, input);
-    const existing = yield* getSkill(tenantId, normalized.slug);
+  async upsertSkill(tenantId: string, slug: string, input: SkillUpsertInput): Promise<SkillSummary> {
+    const normalized = await normalizeAndValidateSkill(slug, input);
+    const existing = await this.getSkill(tenantId, normalized.slug);
 
     if (existing && existing.contentHash === normalized.contentHash) {
       return toSkillSummary(existing);
     }
 
-    const now = yield* Clock.currentTimeMillis;
+    const now = Date.now();
     const record: SkillRecord = {
       slug: normalized.slug,
       name: normalized.name,
@@ -1083,22 +1021,20 @@ function skillStore(bucket?: R2Bucket, meterEnv?: Pick<Env, "TENANT_DO">) {
       updatedAt: now,
     };
 
-    if (bucket) {
-      const writer = meterEnv ? abuseMeteredBucket(meterEnv, tenantId, bucket) : bucket;
-      yield* skillIo(() => writer.put(skillObjectKey(tenantId, record.slug), JSON.stringify(record), {
+    if (this.bucket) {
+      const writer = this.meterEnv ? abuseMeteredBucket(this.meterEnv, tenantId, this.bucket) : this.bucket;
+      await writer.put(skillObjectKey(tenantId, record.slug), JSON.stringify(record), {
         httpMetadata: { contentType: "application/json; charset=utf-8" },
         customMetadata: buildSkillCustomMetadata(record),
-      }));
+      });
     } else {
-      memoryMap(tenantId).set(record.slug, record);
+      this.memoryMap(tenantId).set(record.slug, record);
     }
     return toSkillSummary(record);
-  });
+  }
 
-  const listSkills = Effect.fn("Skills.list")(function*(
-    tenantId: string,
-    opts?: { prefix?: string; tag?: string },
-  ) {
+  async listSkills(tenantId: string, opts?: { prefix?: string; tag?: string }): Promise<SkillSummary[]> {
+    const { bucket } = this;
     const prefixFilter = opts?.prefix?.trim() || "";
     const tagFilter = opts?.tag?.trim() || "";
     const matches = (record: Pick<SkillSummary, "slug" | "tags">) =>
@@ -1106,7 +1042,7 @@ function skillStore(bucket?: R2Bucket, meterEnv?: Pick<Env, "TENANT_DO">) {
     const bySlug = (a: SkillSummary, b: SkillSummary) => compareSlug(a.slug, b.slug);
 
     if (!bucket) {
-      return [...memoryMap(tenantId).values()].filter(matches).map(toSkillSummary).sort(bySlug);
+      return [...this.memoryMap(tenantId).values()].filter(matches).map(toSkillSummary).sort(bySlug);
     }
 
     const basePrefix = tenantSkillsPrefix(tenantId);
@@ -1117,56 +1053,60 @@ function skillStore(bucket?: R2Bucket, meterEnv?: Pick<Env, "TENANT_DO">) {
     const objects: R2Object[] = [];
     let cursor: string | undefined;
     do {
-      const page: R2Objects = yield* skillIo(() => bucket.list({
+      const page: R2Objects = await bucket.list({
         prefix: listPrefix,
         cursor,
         limit: 1000,
         include: ["customMetadata"],
-      }));
+      });
       objects.push(...page.objects);
       cursor = page.truncated ? page.cursor : undefined;
     } while (cursor);
 
     const jsonObjects = objects.filter((obj) => obj.key.startsWith(basePrefix) && obj.key.endsWith(".json"));
-    const summaries = yield* Effect.forEach(jsonObjects, (obj) => Effect.gen(function*() {
+    const summaries = await Promise.all(jsonObjects.map(async (obj) => {
       const fromMeta = parseSkillSummaryFromCustomMetadata(obj.customMetadata);
       if (fromMeta) return fromMeta;
-      const rec = yield* readStoredSkill(bucket, obj.key);
+      const rec = await readStoredSkill(bucket, obj.key);
       return rec ? toSkillSummary(rec) : null;
-    }), { concurrency: "unbounded" });
+    }));
 
     return summaries.filter((summary): summary is SkillSummary => summary !== null && matches(summary)).sort(bySlug);
-  });
+  }
 
-  const deleteSkill = Effect.fn("Skills.delete")(function*(tenantId: string, slug: string) {
-    const clean = yield* cleanSlug(slug);
+  async deleteSkill(tenantId: string, slug: string): Promise<{ deleted: boolean }> {
+    const { bucket } = this;
+    const clean = validateSkillSlug(slug);
     if (!bucket) {
-      return { deleted: memoryMap(tenantId).delete(clean) };
+      return { deleted: this.memoryMap(tenantId).delete(clean) };
     }
     const key = skillObjectKey(tenantId, clean);
-    const existing = yield* skillIo(() => bucket.head(key));
+    const existing = await bucket.head(key);
     if (!existing) {
       return { deleted: false };
     }
-    const writer = meterEnv ? abuseMeteredBucket(meterEnv, tenantId, bucket) : bucket;
-    yield* skillIo(() => writer.delete(key));
+    const writer = this.meterEnv ? abuseMeteredBucket(this.meterEnv, tenantId, bucket) : bucket;
+    await writer.delete(key);
     return { deleted: true };
-  });
+  }
 
-  const resolveSkills = Effect.fn("Skills.resolve")(function*(tenantId: string, selectors: string[]) {
+  async resolveSkills(tenantId: string, selectors: string[]): Promise<SkillRecord[]> {
     const cleaned = selectors.map((s) => s.trim()).filter(Boolean);
     if (cleaned.length === 0) return [];
 
     const slugs = cleaned.some((s) => s.includes("*"))
-      ? selectSkillsBySelectors(yield* listSkills(tenantId), cleaned).map(({ slug }) => slug)
+      ? selectSkillsBySelectors(await this.listSkills(tenantId), cleaned).map(({ slug }) => slug)
       : [...new Set(cleaned)].filter((slug) => SKILL_SLUG_REGEX.test(slug));
-    const records = yield* Effect.forEach(slugs, (slug) => getSkill(tenantId, slug), { concurrency: "unbounded" });
+    const records = await Promise.all(slugs.map((slug) => this.getSkill(tenantId, slug)));
     return records
       .filter((r): r is SkillRecord => r !== null)
       .sort((a, b) => compareSlug(a.slug, b.slug));
-  });
+  }
+}
 
-  return { getSkill, upsertSkill, listSkills, deleteSkill, resolveSkills };
+async function readStoredSkill(bucket: R2Bucket, key: string): Promise<SkillRecord | null> {
+  const obj = await bucket.get(key);
+  return obj ? parseSkillRecordJson(await obj.text()) : null;
 }
 
 export function getSkillStore(env: Pick<Env, "MEDIA_BUCKET"> & Partial<Pick<Env, "TENANT_DO">>): R2SkillStore {

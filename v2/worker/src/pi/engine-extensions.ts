@@ -1,4 +1,3 @@
-import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import { createRegistry, defineExtension, section, type Extension, type TaskId } from "@earendil-works/pi-durable";
 import type { CodemodeGlobal } from "@earendil-works/pi-durable/codemode";
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
@@ -37,7 +36,7 @@ import {
   type BillingUsageEvent,
   type HumanInputRequiredEvent,
 } from "./extensions.ts";
-import { createProviderRequestExtension, type buildPiModelsEffect } from "./models.ts";
+import { createProviderRequestExtension, type PiModelsRegistry } from "./models.ts";
 import { createCamelRunOutcomeGraderExtension, type OutcomeEvaluation } from "./outcome-grader.ts";
 import { createCamelRunOutputGraderExtension, normalizeOutputSchemaRetries } from "./output-grader.ts";
 import { scrubProviderError } from "./provider-errors.ts";
@@ -55,7 +54,7 @@ interface RegistryDependencies {
   handleBillingUsage(event: BillingUsageEvent): Promise<void>;
   accrueAgentTime(tracker: ActiveRunTracker): void;
   abortTask(taskId: TaskId): Promise<void>;
-  usesTenantKey: Effect.Success<ReturnType<typeof buildPiModelsEffect>>["usesTenantKey"];
+  usesTenantKey: PiModelsRegistry["usesTenantKey"];
   handleCompactionFailure(event: { taskId: number; reason: string; message: string }): void;
   handleInputRequired(event: HumanInputRequiredEvent): Promise<void>;
   handleInputCancelled(inputId: string): void;
@@ -69,6 +68,11 @@ interface RegistryDependencies {
   persistTrackerProgress(tracker: ActiveRunTracker): void;
   buildCustomAndWebExtension(cfg: AgentConfig): Extension;
   memoryFileWritten(): boolean;
+}
+
+function releaseDelegatedReservation(tracker: ActiveRunTracker, key: string): boolean {
+  if (!(key in tracker.reservedDelegatedCosts)) return false;
+  return delete tracker.reservedDelegatedCosts[key];
 }
 
 function registryService(deps: RegistryDependencies) {
@@ -229,6 +233,15 @@ function registryService(deps: RegistryDependencies) {
 
     install("camelrun-delegate", () => {
       const sql = host.ctx.storage.sql;
+      const reserveDelegatedBudgetUsd = (amountUsd: number, reservationKey: string) => {
+        if (!reservationKey || !Number.isFinite(amountUsd) || amountUsd < 0) return;
+        const tracker = deps.getOrRehydrateActiveTracker();
+        if (!tracker) return;
+        if (amountUsd > 0) {
+          tracker.reservedDelegatedCosts[reservationKey] = Number(amountUsd.toFixed(8));
+        } else if (!releaseDelegatedReservation(tracker, reservationKey)) return;
+        deps.persistTrackerProgress(tracker);
+      };
       return createCamelRunDelegateExtension({
         env: host.env,
         getConfig: () => host.getConfig(),
@@ -253,25 +266,8 @@ function registryService(deps: RegistryDependencies) {
             own;
           return Math.max(0, Number((limit - committed).toFixed(8)));
         },
-        reserveDelegatedBudgetUsd: (amountUsd, reservationKey) => {
-          if (!reservationKey || !Number.isFinite(amountUsd) || amountUsd < 0) return;
-          const tracker = deps.getOrRehydrateActiveTracker();
-          if (!tracker) return;
-          if (amountUsd === 0) {
-            if (!(reservationKey in tracker.reservedDelegatedCosts)) return;
-            delete tracker.reservedDelegatedCosts[reservationKey];
-          } else {
-            tracker.reservedDelegatedCosts[reservationKey] = Number(amountUsd.toFixed(8));
-          }
-          deps.persistTrackerProgress(tracker);
-        },
-        releaseDelegatedBudgetUsd: (reservationKey) => {
-          if (!reservationKey) return;
-          const tracker = deps.getOrRehydrateActiveTracker();
-          if (!tracker || !(reservationKey in tracker.reservedDelegatedCosts)) return;
-          delete tracker.reservedDelegatedCosts[reservationKey];
-          deps.persistTrackerProgress(tracker);
-        },
+        reserveDelegatedBudgetUsd,
+        releaseDelegatedBudgetUsd: reservationKey => reserveDelegatedBudgetUsd(0, reservationKey),
         recordDelegatedSpendUsd: (costUsd, childRunId, opts) => {
           if (!Number.isFinite(costUsd) || costUsd < 0) return;
           const tracker = deps.getOrRehydrateActiveTracker();
@@ -287,10 +283,7 @@ function registryService(deps: RegistryDependencies) {
               changed = true;
             }
             if (opts?.terminal) {
-              if (childRunId in tracker.reservedDelegatedCosts) {
-                delete tracker.reservedDelegatedCosts[childRunId];
-                changed = true;
-              }
+              changed = releaseDelegatedReservation(tracker, childRunId) || changed;
             } else if (delta > 0 && childRunId in tracker.reservedDelegatedCosts) {
               const prevReserved = tracker.reservedDelegatedCosts[childRunId] ?? 0;
               const nextReserved = Number(Math.max(0, prevReserved - delta).toFixed(8));

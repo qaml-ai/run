@@ -5,9 +5,10 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { HttpServerRequest, HttpServerResponse } from "effect/http";
 import { HttpApiBuilder, HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api";
-import { Auth, assertAgentAccess, assertScope, assertTenantScope } from "../../auth.ts";
+import { Auth, assertAgentAccess, verifyAdminHeader } from "../../auth.ts";
 import { WorkerEnv } from "../../effect/config.ts";
-import { BadRequestError, ForbiddenError, NotFoundError, PayloadTooLargeError, type DomainError } from "../../effect/errors.ts";
+import { BadRequestError, ForbiddenError, fromPromise, fromSync, NotFoundError, PayloadTooLargeError, UnauthorizedError, type DomainError } from "../../effect/errors.ts";
+import { assertScopeEffect } from "../../lib/scopes.ts";
 import { getTenantStub } from "../../tenant-do.ts";
 import type { AuthContext, Env } from "../../types.ts";
 import { equalVoiceSecret, getVoiceCallStub } from "../../voice-call-do.ts";
@@ -26,14 +27,13 @@ import {
   VoiceTranscriptInput,
 } from "../../voice/schema.ts";
 import type { CamelRunApi } from "../contract.ts";
-import { assertAdminRequest } from "../routes.ts";
-import { apiErrors, decodeOrBadRequest, json as jsonResponse, legacy, optionalQuery, requestQuery, webRequest } from "../support.ts";
+import { apiErrors, decodeRequest, json as jsonResponse, optionalQuery, requestQuery, webRequest } from "../support.ts";
 
 const NO_STORE = { "Cache-Control": "no-store" };
 const json = (data: unknown, status = 200, headers = NO_STORE) => jsonResponse(data, status, headers);
 
 const readBody = Effect.fn("VoiceApi.readBody")(function*(request: Request, maxBytes: number) {
-  const body = yield* legacy(() => request.arrayBuffer());
+  const body = yield* fromPromise(() => request.arrayBuffer());
   if (body.byteLength > maxBytes) {
     return yield* new PayloadTooLargeError({ code: "payload_too_large", message: "Request too large" });
   }
@@ -41,7 +41,7 @@ const readBody = Effect.fn("VoiceApi.readBody")(function*(request: Request, maxB
 });
 
 const jsonBody = Schema.fromJsonString(Schema.Unknown);
-const parseJson = (text: string) => legacy(() => decodeOrBadRequest(jsonBody, text, "Invalid JSON", "invalid_json"));
+const parseJson = (text: string) => decodeRequest(jsonBody, text, "Invalid JSON", "invalid_json");
 const callState = Schema.NullOr(Schema.Literals(["live", "ended"]));
 const isString = Schema.is(Schema.String);
 const decodeTrimmed = Schema.decodeUnknownOption(Schema.Trim.check(Schema.isNonEmpty()));
@@ -57,11 +57,11 @@ const readJsonBody = Effect.fn("VoiceApi.readJsonBody")(function*(request: Reque
 const createCall = Effect.fn("VoiceApi.createCall")(function*(env: Env, request: Request) {
   const auth = yield* Auth.use((service) => service.authenticate(env, request));
   const options = yield* decodeVoiceInput(VoiceCallInput, yield* readJsonBody(request, 512 * 1024, false));
-  const agentRow = yield* legacy(() => getTenantStub(env, auth.tenantId).resolveAgent(options.agent));
+  const agentRow = yield* fromPromise(() => getTenantStub(env, auth.tenantId).resolveAgent(options.agent));
   if (!agentRow) {
     return yield* new NotFoundError({ code: "agent_not_found", message: `Unknown agent: ${options.agent}` });
   }
-  yield* legacy(() => assertAgentAccess(auth, agentRow.id, "run"));
+  yield* assertAgentAccess(auth, agentRow.id, "run");
 
   if (auth.kind === "agent") {
     if (options.keyScope !== undefined) {
@@ -83,7 +83,7 @@ const createCall = Effect.fn("VoiceApi.createCall")(function*(env: Env, request:
   };
 
   const id = "vc_" + crypto.randomUUID().replaceAll("-", "").slice(0, 24);
-  const created = yield* legacy(() => getVoiceCallStub(env, id).createCall({
+  const created = yield* fromPromise(() => getVoiceCallStub(env, id).createCall({
     id,
     tenant: auth.tenantId,
     v2AgentId: agentRow.id,
@@ -100,12 +100,14 @@ const createCall = Effect.fn("VoiceApi.createCall")(function*(env: Env, request:
 
 const listCalls = Effect.fn("VoiceApi.listCalls")(function*(env: Env, request: Request) {
   const auth = yield* Auth.use((service) => service.authenticate(env, request));
-  yield* legacy(() => assertTenantScope(auth, ["voice:read", "agent:read"]));
+  yield* Auth.use((service) => service.assertTenantScope(auth, ["voice:read", "agent:read"]));
   const query = requestQuery(request);
-  const state = yield* legacy(() => decodeOrBadRequest(callState, query.get("state"), "state must be live or ended"));
+  const state = yield* decodeRequest(callState, query.get("state"), "state must be live or ended");
   const limit = Math.trunc(Math.min(100, Math.max(1, Number(query.get("limit")) || 50)));
-  const ids = yield* legacy(() => getTenantStub(env, auth.tenantId).listVoiceCallIds({ state, limit }));
-  const calls = yield* legacy(() => Promise.all(ids.map((id) => getVoiceCallStub(env, id).getCall(auth.tenantId))));
+  const calls = yield* fromPromise(async () => {
+    const ids = await getTenantStub(env, auth.tenantId).listVoiceCallIds({ state, limit });
+    return Promise.all(ids.map((id) => getVoiceCallStub(env, id).getCall(auth.tenantId)));
+  });
   return json({ calls, next: null });
 });
 
@@ -115,35 +117,35 @@ function scopedAgentId(auth: AuthContext): string | undefined {
 
 const authorizeCall = Effect.fn("VoiceApi.authorizeCall")(function*(env: Env, request: Request, id: string, write: boolean) {
   const auth = yield* Auth.use((service) => service.authenticate(env, request));
-  yield* legacy(() => assertScope(auth, write ? ["voice:write", "agent:run"] : ["voice:read", "agent:read"]));
+  yield* assertScopeEffect(auth, write ? ["voice:write", "agent:run"] : ["voice:read", "agent:read"]);
   if (!id.startsWith("vc_")) {
     return yield* new NotFoundError({ code: "voice_call_not_found", message: "Voice call not found" });
   }
-  const stub = yield* legacy(() => getVoiceCallStub(env, id));
+  const stub = yield* fromSync(() => getVoiceCallStub(env, id));
   return { stub, tenant: auth.tenantId, agent: scopedAgentId(auth) };
 });
 
 const getCall = Effect.fn("VoiceApi.getCall")(function*(env: Env, request: Request, id: string) {
   const { stub, tenant, agent } = yield* authorizeCall(env, request, id, false);
-  return json(yield* legacy(() => stub.getCall(tenant, agent)));
+  return json(yield* fromPromise(() => stub.getCall(tenant, agent)));
 });
 
 const updateCall = Effect.fn("VoiceApi.updateCall")(function*(env: Env, request: Request, id: string) {
   const { stub, tenant, agent } = yield* authorizeCall(env, request, id, true);
   const patch = yield* decodeVoiceInput(VoiceCallUpdate, yield* readJsonBody(request));
-  return json(yield* legacy(() => stub.updateCall(tenant, patch, agent)));
+  return json(yield* fromPromise(() => stub.updateCall(tenant, patch, agent)));
 });
 
 const endCall = Effect.fn("VoiceApi.endCall")(function*(env: Env, request: Request, id: string, withBody: boolean) {
   const { stub, tenant, agent } = yield* authorizeCall(env, request, id, true);
   const input: VoiceCallEndInput = withBody ? yield* decodeVoiceInput(VoiceCallEndInput, yield* readJsonBody(request)) : {};
-  return json(yield* legacy(() => stub.endCall(tenant, input.reason ?? "requested", agent)));
+  return json(yield* fromPromise(() => stub.endCall(tenant, input.reason ?? "requested", agent)));
 });
 
 const transcript = Effect.fn("VoiceApi.transcript")(function*(env: Env, request: Request, id: string) {
   const { stub, tenant, agent } = yield* authorizeCall(env, request, id, true);
   const input = yield* decodeVoiceInput(VoiceTranscriptInput, yield* readJsonBody(request, 64 * 1024, false));
-  return json(yield* legacy(() => stub.recordTranscript(tenant, input, agent)), 202);
+  return json(yield* fromPromise(() => stub.recordTranscript(tenant, input, agent)), 202);
 });
 
 const elevenPostCall = Effect.fn("VoiceApi.elevenPostCall")(function*(env: Env, request: Request) {
@@ -151,9 +153,9 @@ const elevenPostCall = Effect.fn("VoiceApi.elevenPostCall")(function*(env: Env, 
   const event = (yield* parseJson(raw.toString("utf8"))) as ElevenLabsPostCall;
   const provider = elevenlabsCalls(env, new URL(request.url).origin);
   const data = event?.data;
-  const agent = isString(data?.agent_id) ? yield* legacy(() => provider.agentFor(data.agent_id)) : undefined;
+  const agent = isString(data?.agent_id) ? yield* fromPromise(() => provider.agentFor(data.agent_id)) : undefined;
   if (!agent) return yield* new NotFoundError({ code: "unknown_elevenlabs_agent", message: "Unknown ElevenLabs agent" });
-  const secret = yield* legacy(() => provider.webhookSecret(agent.keyHash));
+  const secret = yield* fromPromise(() => provider.webhookSecret(agent.keyHash));
   const fields = (request.headers.get("ElevenLabs-Signature") ?? "").split(",").map((field) => field.trim());
   const timestamp = fields.find((field) => /^t=\d+$/.test(field))?.slice(2);
   const digest = fields.find((field) => /^v0=[0-9a-f]{64}$/.test(field))?.slice(3);
@@ -173,11 +175,11 @@ const elevenPostCall = Effect.fn("VoiceApi.elevenPostCall")(function*(env: Env, 
     (event.type === "post_call_transcription" || event.type === "call_initiation_failure") &&
     isString(data.conversation_id)
   ) {
-    const conv = yield* legacy(() => getTenantStub(env, VOICE_ELEVENLABS_INDEX_DO_NAME).findElevenLabsConversation(
+    const conv = yield* fromPromise(() => getTenantStub(env, VOICE_ELEVENLABS_INDEX_DO_NAME).findElevenLabsConversation(
       data.conversation_id,
       false,
     ));
-    if (conv) yield* legacy(() => getVoiceCallStub(env, conv.callId).postCall(event));
+    if (conv) yield* fromPromise(() => getVoiceCallStub(env, conv.callId).postCall(event));
   }
   return json({});
 });
@@ -189,10 +191,10 @@ const elevenTool = Effect.fn("VoiceApi.elevenTool")(function*(env: Env, request:
   const conversationId = input?.conversation_id;
   const toolRequest = input?.request;
   if (secret && isString(conversationId)) {
-    const conv = yield* legacy(() =>
+    const conv = yield* fromPromise(() =>
       getTenantStub(env, VOICE_ELEVENLABS_INDEX_DO_NAME).findElevenLabsConversation(conversationId, true));
     if (conv) {
-      const result = yield* legacy(() => getVoiceCallStub(env, conv.callId).elevenTool(
+      const result = yield* fromPromise(() => getVoiceCallStub(env, conv.callId).elevenTool(
         tool,
         isString(toolRequest) ? toolRequest : "",
         secret,
@@ -203,18 +205,22 @@ const elevenTool = Effect.fn("VoiceApi.elevenTool")(function*(env: Env, request:
   return json({}, 404);
 });
 
+const authorizeAdmin = (env: Env, request: Request) => verifyAdminHeader(env, request)
+  ? Effect.void
+  : new UnauthorizedError({ code: "unauthorized", message: "Invalid or missing X-Admin-Key" });
+
 const diagnostics = Effect.fn("VoiceApi.diagnostics")(function*(env: Env, request: Request) {
-  yield* legacy(() => assertAdminRequest(env, request));
+  yield* authorizeAdmin(env, request);
   const query = requestQuery(request);
   const conversationsParam = query.get("conversations") ?? query.get("pageSize");
   const conversationsPageSize = conversationsParam ? Number(conversationsParam) : undefined;
   const cursor = query.get("cursor") || undefined;
   const provider = elevenlabsCalls(env, new URL(request.url).origin);
-  return json(yield* legacy(() => provider.diagnose(env.ELEVENLABS_API_KEY, { conversationsPageSize, cursor })));
+  return json(yield* fromPromise(() => provider.diagnose(env.ELEVENLABS_API_KEY, { conversationsPageSize, cursor })));
 });
 
 const reset = Effect.fn("VoiceApi.reset")(function*(env: Env, request: Request) {
-  yield* legacy(() => assertAdminRequest(env, request));
+  yield* authorizeAdmin(env, request);
   const body = (yield* readJsonBody(request, 16 * 1024)) as {
     agentId?: unknown;
     model?: unknown;
@@ -224,7 +230,7 @@ const reset = Effect.fn("VoiceApi.reset")(function*(env: Env, request: Request) 
   const model = optionalTrimmed(body?.model);
   const includeWebhooks = body?.includeWebhooks === true;
   const provider = elevenlabsCalls(env, new URL(request.url).origin);
-  const result = yield* legacy(() => provider.resetCache({ agentId, model, includeWebhooks }));
+  const result = yield* fromPromise(() => provider.resetCache({ agentId, model, includeWebhooks }));
   return json({ ok: true, ...result });
 });
 

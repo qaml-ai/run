@@ -1,9 +1,7 @@
 // Pure half of the v1 -> v2 account migration: export shapes, identity matching, model mapping and the plan of what
 // a claim creates. No Durable Object or binding access, so it is unit-tested directly. See worker/src/v1-migration.ts.
 
-import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { legacy, runLegacy } from "./api/support.ts";
 import { sha256Hex } from "./crypto.ts";
 import { assertSafeWebhookUrl } from "./lib/webhook-url.ts";
 import { lookupCatalogModel, modelRetirement } from "./model-catalog-data.ts";
@@ -79,8 +77,8 @@ export type V1ExportTenant = typeof exportTenantSchema.Type;
 // Keep additional export metadata intact while validating the known fields.
 const indexJson = Schema.fromJsonString(Schema.NullOr(Schema.declare<V1ExportIndex>(Schema.is(exportIndexSchema))));
 const tenantJson = Schema.fromJsonString(Schema.declare<V1ExportTenant>(Schema.is(exportTenantSchema)));
-export const decodeV1ExportIndex = Schema.decodeUnknownEffect(indexJson);
-export const decodeV1ExportTenant = Schema.decodeUnknownEffect(tenantJson);
+export const decodeV1ExportIndex = Schema.decodeUnknownSync(indexJson);
+export const decodeV1ExportTenant = Schema.decodeUnknownSync(tenantJson);
 
 // ---- Identity matching ----
 
@@ -96,15 +94,11 @@ export interface V1SignInIdentity {
  * username alone never merges. Google sign-ins also prove the deterministic v1 tenant id
  * (`u-` + sha256("google:" + sub)[:16], v1 accounts.ts `tenantForGoogle`).
  */
-export function v1IdentityKeys(identity: V1SignInIdentity): Promise<string[]> {
-  return runLegacy(identityKeysEffect(identity));
-}
-
-const identityKeysEffect = Effect.fn("V1Migration.identityKeys")(function*(identity: V1SignInIdentity) {
+export async function v1IdentityKeys(identity: V1SignInIdentity): Promise<string[]> {
   const keys: string[] = [];
   if (identity.provider === "google") {
     keys.push(`google:${identity.externalId}`);
-    keys.push(`v1_tenant:u-${yield* digest(`google:${identity.externalId}`, 16)}`);
+    keys.push(`v1_tenant:u-${await digest(`google:${identity.externalId}`, 16)}`);
   } else {
     keys.push(`github:${identity.externalId}`);
   }
@@ -113,7 +107,7 @@ const identityKeysEffect = Effect.fn("V1Migration.identityKeys")(function*(ident
     if (normalized) keys.push(`email:${normalized}`);
   }
   return [...new Set(keys)];
-});
+}
 
 export interface V1Match {
   v1Tenant: string;
@@ -180,7 +174,9 @@ export function v1DefinitionSlug(name: string): string {
   return slug || "v1-definition";
 }
 
-const digest = (value: string, length: number) => legacy(() => sha256Hex(value)).pipe(Effect.map((hash) => hash.slice(0, length)));
+async function digest(value: string, length: number) {
+  return (await sha256Hex(value)).slice(0, length);
+}
 
 export interface V1PlannedDefinition { slug: string; v1Id: string; config: AgentUpsertInput; modelNeedsChoosing: string | null; dropped: string[] }
 export interface V1PlannedAgent { key: string; v1Id: string; input: AgentUpsertInput | null; definition: string | null; waitingForModel: string | null; skipped: string | null }
@@ -233,10 +229,11 @@ function translateConfig(spec: Record<string, unknown>, where: string, env: Env,
       secrets.push(`MCP server ${name} (${where})`);
       continue;
     }
+    const allowTools = stringArray(server.allowTools);
     servers.push({
       name, url: server.url,
       ...(server.auth?.type === "runtime" ? { auth: { type: "runtime" as const } } : {}),
-      ...(stringArray(server.allowTools).length ? { allowTools: stringArray(server.allowTools) } : {}),
+      ...(allowTools.length ? { allowTools } : {}),
     });
   }
   if (servers.length) config.mcpServers = servers;
@@ -250,11 +247,7 @@ function translateConfig(spec: Record<string, unknown>, where: string, env: Env,
 }
 
 /** What migrating `record` would create. Pure apart from hashing; the admin dry-run returns it as is. */
-export function planV1Migration(record: V1ExportTenant, env: Env): Promise<V1MigrationPlan> {
-  return runLegacy(planV1MigrationEffect(record, env));
-}
-
-export const planV1MigrationEffect = Effect.fn("V1Migration.plan")(function*(record: V1ExportTenant, env: Env) {
+export async function planV1Migration(record: V1ExportTenant, env: Env): Promise<V1MigrationPlan> {
   const secrets: string[] = [];
   const plan: V1MigrationPlan = {
     v1Tenant: record.v1Tenant,
@@ -276,7 +269,7 @@ export const planV1MigrationEffect = Effect.fn("V1Migration.plan")(function*(rec
   for (const definition of [...record.definitions].sort((a, b) => a.name.localeCompare(b.name))) {
     if (definition.spec.channel || channelDefinitions.has(definition.id)) continue;
     let slug = v1DefinitionSlug(definition.name);
-    if (taken.has(slug)) slug = `${slug}-${yield* digest(definition.id, 6)}`;
+    if (taken.has(slug)) slug = `${slug}-${await digest(definition.id, 6)}`;
     taken.add(slug);
     slugs.set(definition.id, slug);
     const { config, model, dropped } = translateConfig(definition.spec, `definition ${slug}`, env, secrets);
@@ -314,7 +307,7 @@ export const planV1MigrationEffect = Effect.fn("V1Migration.plan")(function*(rec
 
   for (const schedule of record.schedules) {
     const agentKey = byV1Agent.get(schedule.agent);
-    const id = `sch_v1${yield* digest(`${record.v1Tenant}:${schedule.id}`, 12)}`;
+    const id = `sch_v1${await digest(`${record.v1Tenant}:${schedule.id}`, 12)}`;
     const planned = agentKey ? plan.agents.find(a => a.key === agentKey && a.input) : undefined;
     const cron = schedule.cron && typeof schedule.cron === "object" ? (schedule.cron as Record<string, unknown>) : null;
     const cronExpr = cron ? [cron.expression, cron.expr, cron.cron].find((v): v is string => typeof v === "string") : undefined;
@@ -333,7 +326,7 @@ export const planV1MigrationEffect = Effect.fn("V1Migration.plan")(function*(rec
   plan.channelsToRecreate = record.channels.map(channel => ({ name: channel.name ?? channel.id, type: channel.type }));
   plan.webhooksToRecreate = record.webhooks.map(webhook => ({ host: URL.parse(webhook.url)?.host ?? "unknown host", events: webhook.events }));
   return plan;
-});
+}
 
 /** Excluded and previously migrated accounts cannot receive another self-serve grant at sign-in. */
 export function v1MatchesExcluded(matches: V1Match[]): boolean {

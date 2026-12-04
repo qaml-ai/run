@@ -1,7 +1,7 @@
 import { BACKGROUND_CONTEXT as BG } from "@earendil-works/chord/context";
 import type { AssistantMessage, TextContent } from "@earendil-works/pi-ai";
 import { calculateContextTokens, estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
-import { AssistantEntry, CompactionEntry, ToolResultEntry, type Conversation, type EntryId, type EntryRecord, type Harness, type SubmissionId } from "@earendil-works/pi-durable";
+import { CompactionEntry, ToolResultEntry, type Conversation, type EntryId, type EntryRecord, type Harness, type SubmissionId } from "@earendil-works/pi-durable";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -9,8 +9,9 @@ import * as Layer from "effect/Layer";
 import { ConflictError, ProviderError, type DomainError } from "../effect/errors.ts";
 import { DEFAULT_COMPACT_ON_IDLE_KEEP_RECENT_TOKENS, type AgentConfig } from "../types.ts";
 import type { PiAgentHost } from "./agent-engine.ts";
+import { findLatestEntry } from "./engine-history.ts";
 import type { PiHarnessHost } from "./harness-host.ts";
-import { isUserContentEntry, unwrapCompactionSummary, wrapCompactionSummary } from "./migrate.ts";
+import { isMessageEntry, unwrapCompactionSummary, wrapCompactionSummary } from "./migrate.ts";
 
 export interface IdleCompactionState {
   latestSeq: number;
@@ -59,22 +60,11 @@ const findCompactionEntry = Effect.fn("PiCompaction.findEntry")(function*(
     if (sub) yield* Effect.promise(() => sub.wait(BG));
   }
   if (entryId === undefined && submissionId === undefined) return undefined;
-  let cursor: import("@earendil-works/pi-durable").Cursor | undefined;
-  for (;;) {
-    const page = yield* Effect.promise(() => conv.entries({ order: "descending" }, 16, cursor, BG));
-    const entry = entryId === undefined
-      ? page.items.find((e) => CompactionEntry.is(e))
-      : page.items.find((e) => Number(e.id) === Number(entryId));
-    if (entry || !page.next) return entry;
-    cursor = page.next;
-  }
+  return yield* Effect.promise(() => findLatestEntry(conv, (entry) =>
+    entryId === undefined ? CompactionEntry.is(entry) : Number(entry.id) === Number(entryId)));
 });
 
 type CompactionFailure = { reason: string; message: string };
-
-function contentEntry(entry: EntryRecord): boolean {
-  return isUserContentEntry(entry) || AssistantEntry.is(entry) || ToolResultEntry.is(entry);
-}
 
 function compactionCut(entries: EntryRecord[], keepLast: number): number {
   let cut = Math.max(0, entries.length - keepLast);
@@ -148,8 +138,8 @@ function compactionService(deps: CompactionDependencies) {
     const activeEntries = view.entries.slice(start);
     const activeContributions = view.contributions.slice(start);
 
-    let estimatedActiveTokens = 0;
-    let firstNonSystemEntryTokens: number | null = null;
+    let haveOldest = false;
+    let tailTokensAfterOldest = 0;
     const contentEntries: EntryRecord[] = [];
     for (let i = 0; i < activeEntries.length; i++) {
       const entry = activeEntries[i]!;
@@ -160,22 +150,14 @@ function compactionService(deps: CompactionDependencies) {
           entryTokens += estimateMessageTokens(m);
         }
       }
-      estimatedActiveTokens += entryTokens;
-      if (entryTokens > 0 && firstNonSystemEntryTokens === null) {
-        firstNonSystemEntryTokens = entryTokens;
-      }
-      if (contentEntry(entry)) {
-        contentEntries.push(entry);
-      }
+      if (haveOldest) tailTokensAfterOldest += entryTokens;
+      else haveOldest = entryTokens > 0;
+      if (isMessageEntry(entry)) contentEntries.push(entry);
     }
     if (contentEntries.length === 0) return false;
 
     const keepRecentTokens =
       idleCfg.keepRecentTokens ?? DEFAULT_COMPACT_ON_IDLE_KEEP_RECENT_TOKENS;
-    const tailTokensAfterOldest =
-      firstNonSystemEntryTokens !== null
-        ? estimatedActiveTokens - firstNonSystemEntryTokens
-        : 0;
     if (tailTokensAfterOldest <= 0) return false;
 
     yield* deps.assertPlatformLlmCredits(cfg);
@@ -252,7 +234,7 @@ function compactionService(deps: CompactionDependencies) {
     }
 
     const activeEntries = yield* Effect.promise(() => deps.harness().messages());
-    const contentEntries = activeEntries.filter(contentEntry);
+    const contentEntries = activeEntries.filter(isMessageEntry);
     const keepLast = Math.max(0, Math.trunc(body?.keepLast ?? 0));
 
     if (body?.summary?.trim()) {

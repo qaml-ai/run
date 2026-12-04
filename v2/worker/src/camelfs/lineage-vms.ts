@@ -20,10 +20,9 @@ import { normalizeNetworkPolicy, type NetworkPolicy } from "../lib/network-polic
 import {
   egressSecretsShellEnv,
   normalizeEgressSecrets,
-  vmEgressKey,
   type EgressSecretBinding,
 } from "../lib/egress-secrets.ts";
-import { assertSandboxPolicyConfirmed } from "../lib/sandbox-policy.ts";
+import { assertSandboxPolicyConfirmed, sandboxPolicyKeys } from "../lib/sandbox-policy.ts";
 import {
   effectiveVmSize,
   isVmSize,
@@ -222,16 +221,15 @@ export class LineageVms {
     };
     const network = req.network ? normalizeNetworkPolicy(req.network) : null;
     const egressSecrets = normalizeEgressSecrets(req.egressSecrets);
-    const networkKey = vmEgressKey(network, egressSecrets);
     const access = normalizeWorkspaceAccess(req.access);
-    const accessKey = workspaceAccessKey(access);
     const environment = req.environment ?? null;
-    const envKey = environment?.envKey ?? "";
     const size = req.size ?? null;
     if (size !== null && !isVmSize(size)) throw new ApiError(400, "invalid_instance_type", `instance type must be one of ${VM_SIZES.join(", ")}`);
     // The caller's form ("" for the deployment's default) is what it confirms; the row and the container hold the
     // instance type the VM really runs at, always named, so a VM booted at another default is never reused as this one.
-    const sizeKey = vmSizeKey(size);
+    const { networkKey, accessKey, envKey = "", sizeKey = "" } = sandboxPolicyKeys(
+      network, access, environment?.envKey, vmSizeKey(size), egressSecrets,
+    );
     const effective = effectiveVmSize(size, this.env);
 
     await getTenantStub(this.env, meta.tenant_id).assertAbuseAdmission();

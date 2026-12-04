@@ -2,11 +2,8 @@ import { initWasm, Resvg } from "@resvg/resvg-wasm";
 import wasm from "@resvg/resvg-wasm/index_bg.wasm";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
-import * as SchemaGetter from "effect/SchemaGetter";
-import { HttpBody, HttpEffect, HttpRouter, HttpServer, HttpServerRequest, HttpServerResponse } from "effect/http";
-import { HttpApi, HttpApiBuilder, HttpApiEndpoint, HttpApiGroup, HttpApiSchema } from "effect/http-api";
+import { HttpEffect, HttpServerRequest, HttpServerResponse } from "effect/http";
 import sans from "./fonts/NotoSans-Regular.ttf";
 import bold from "./fonts/NotoSans-Bold.ttf";
 import italic from "./fonts/NotoSans-Italic.ttf";
@@ -41,26 +38,10 @@ interface RendererEnv {
 class RendererRequest extends Context.Service<RendererRequest, OnDemandFontRequest>()("svg-renderer/Request") {}
 
 const renderPayload = Schema.Struct({ svg: Schema.String, files: Schema.optionalKey(Schema.Unknown) });
-const errorBody = Schema.Struct({ error: Schema.String });
-class SvgRenderError extends Schema.TaggedError<SvgRenderError>()("SvgRenderError", errorBody) {}
-class SvgRequestTooLarge extends Schema.TaggedError<SvgRequestTooLarge>()("SvgRequestTooLarge", errorBody) {}
-
-const SvgRendererApi = HttpApi.make("svg-renderer").add(HttpApiGroup.make("renderer").add(
-  HttpApiEndpoint.post("render", "/render", {
-    payload: renderPayload,
-    success: Schema.Uint8Array.pipe(HttpApiSchema.asUint8Array({ contentType: "image/png" })),
-    error: [
-      errorBody.pipe(Schema.decodeTo(SvgRenderError, {
-        decode: SchemaGetter.transform((body) => ({ _tag: "SvgRenderError" as const, ...body })),
-        encode: SchemaGetter.transform(({ error }) => ({ error })),
-      }), HttpApiSchema.status(400)),
-      errorBody.pipe(Schema.decodeTo(SvgRequestTooLarge, {
-        decode: SchemaGetter.transform((body) => ({ _tag: "SvgRequestTooLarge" as const, ...body })),
-        encode: SchemaGetter.transform(({ error }) => ({ error })),
-      }), HttpApiSchema.status(413)),
-    ],
-  }),
-));
+class SvgRenderError extends Schema.TaggedError<SvgRenderError>()("SvgRenderError", {
+  error: Schema.String,
+  status: Schema.optionalKey(Schema.Literal(413)),
+}) {}
 
 const NOTO_CJK_COMMIT = "f8d157532fbfaeda587e826d4cd5b21a49186f7c";
 const ON_DEMAND_FONT_SPECS: Record<OnDemandScriptId, OnDemandFontSpec> = {
@@ -115,7 +96,7 @@ function buildResvgOptions(extraBuffers: Uint8Array<ArrayBuffer>[]) {
 
 const renderSvg = Effect.fn("SvgRenderer.render")(function*(request: HttpServerRequest.HttpServerRequest) {
   if (Number(request.headers["content-length"]) > SVG_RENDER_LIMITS.bodyBytes) {
-    return yield* new SvgRequestTooLarge({ error: "SVG request exceeds the byte budget" });
+    return yield* new SvgRenderError({ error: "SVG request exceeds the byte budget", status: 413 });
   }
   yield* Effect.promise(() => initialization ??= initWasm(wasm));
 
@@ -195,27 +176,12 @@ const renderSvg = Effect.fn("SvgRenderer.render")(function*(request: HttpServerR
   }
 });
 
-const handlers = HttpApiBuilder.group(SvgRendererApi, "renderer", group =>
-  group.handleRaw("render", ({ request }) => renderSvg(request)),
+const routes = Effect.flatMap(HttpServerRequest.HttpServerRequest, renderSvg).pipe(
+  Effect.catch(({ error, status = 400 }) => Effect.succeed(
+    HttpServerResponse.raw(JSON.stringify({ error }), { status, contentType: "application/json" }),
+  )),
 );
-const routes = HttpApiBuilder.layer(SvgRendererApi).pipe(
-  Layer.provide(handlers),
-  Layer.provide(HttpServer.layerServices),
-);
-const { handler } = HttpRouter.toWebHandler(routes, {
-  disableLogger: true,
-  middleware: effect => effect.pipe(
-    // This service has always accepted POST at any path.
-    Effect.updateService(HttpServerRequest.HttpServerRequest, request => request.modify({ url: "/render" })),
-    HttpEffect.withPreResponseHandler((_request, response) => {
-      const body = response.body;
-      // Keep the original Response.json headers, without a Worker-set content-length.
-      return Effect.succeed(body._tag === "Uint8Array" && body.contentType === "application/json"
-        ? HttpServerResponse.setBody(response, HttpBody.raw(body.text ?? body.body, { contentType: body.contentType }))
-        : response);
-    }),
-  ),
-});
+const handler = HttpEffect.toWebHandlerWith<never, RendererRequest | HttpServerRequest.HttpServerRequest>(Context.empty())(routes);
 
 export default {
   async fetch(request: Request, env?: RendererEnv, ctx?: ExecutionContext): Promise<Response> {

@@ -2,8 +2,13 @@ import * as Schema from "effect/Schema";
 import { type TenantState, ensureSql, neverInitialized } from "./runtime.ts";
 import { type TenantProfile, type BillingMode, type OpsAuditEntry, type FirstApiRun, requireProfile, readProfileOrNull, readFirstApiRun, isScanLoginTenantId, ensureConsoleAccountTables } from "./accounts.ts";
 import { extractAgentFeatureKeys, pruneExpiredLeases, readActiveAgentIds } from "./agents.ts";
-import { readCreditLedger, readDailyUsage, readStarterCredit } from "./ledger.ts";
+import { readCreditLedger, readStarterCredit } from "./ledger.ts";
 import { BadRequestError, ForbiddenError } from "../effect/errors.ts";
+import { DAY_MS, utcDate } from "../../../../shared/ops-types.ts";
+import type { SignupSource } from "../../../../shared/signup-source.ts";
+import { OPS_DAILY_RETENTION_DAYS, snapshotBounds, snapshotWindowStats, type OpsSnapshotOptions } from "../ops-metadata.ts";
+import type { FundingSummary } from "../stripe-ledger.ts";
+import { readOpsDailyUsage, type DailyUsageRow } from "../tenant-usage.ts";
 
 export interface OpsRegisteredTenant {
   tenantId: string;
@@ -12,13 +17,13 @@ export interface OpsRegisteredTenant {
   signIn: "github" | "google" | "email" | null;
   email: string | null;
   login: string | null;
-  signupSource?: { ref?: string; referrer?: string } | null;
+  signupSource?: SignupSource | null;
   createdAt: number;
   updatedAt: number;
 }
 
 export interface TenantOpsSnapshot {
-  starterCredit?: { grantedUsd: number; usedUsd: number; remainingUsd: number; allowedModel: string } | null;
+  starterCredit?: ReturnType<typeof readStarterCredit>;
   profile: TenantProfile;
   busyAgents: number;
   activeLeaseAgentIds: string[];
@@ -54,33 +59,9 @@ export interface TenantOpsSnapshot {
     createdAt: number;
     updatedAt: number;
   }>;
-  usageDaily: Array<{
-    day: string;
-    model: string;
-    runsCount: number;
-    ownKeyRuns?: number;
-    inputTokens: number;
-    outputTokens: number;
-    vmMs: number;
-    agentMs?: number;
-    costUsd: number;
-  }>;
-  ledger: Array<{
-    id: string;
-    refId: string;
-    amountUsd: number;
-    kind: string;
-    note: string | null;
-    createdAt: number;
-  }>;
-  ledgerSummary: {
-    purchasedUsd: number;
-    grantedUsd: number;
-    refundedUsd: number;
-    usageUsd: number;
-    firstTopupAt: number | null;
-    stripePurchasesOnly?: true;
-  };
+  usageDaily: Array<Omit<DailyUsageRow, "agentMs"> & { ownKeyRuns?: number; agentMs?: number }>;
+  ledger: ReturnType<typeof readCreditLedger>;
+  ledgerSummary: FundingSummary;
   providers: string[];
   channels: Array<{ kind: string; name: string }>;
   counts: {
@@ -104,30 +85,13 @@ export type OpsWindowStats = Required<Pick<TenantOpsSnapshot,
 export const OPS_ROLLUP_VERSION = 1;
 
 /** One window the rollup captures, in the slot's clock (`parseAdminWindow(days, asOf)`). */
-export interface OpsRollupWindow { days: number; currentFromMs: number; currentUntilMs: number; previousFromMs: number }
+export interface OpsRollupWindow extends Required<OpsSnapshotOptions> { days: number }
 
 /** What `getOpsRollup` returns: the snapshot for its first window, the stats of every window, usage since a day. */
 export interface OpsRollupCapture {
   snapshot: TenantOpsSnapshot;
   windows: Record<string, OpsWindowStats>;
 }
-
-/**
- * Pruning `usage` ledger rows is OFF by default: GET /v2/billing pages a tenant's whole ledger
- * regardless of age, so pruning would take old usage rows out of its history. Turn it on
- * once customer-visible history is served from the aggregates (or a retention is agreed); the
- * totals, per-agent counts and usage_daily never depend on a pruned row either way.
- */
-const LEDGER_USAGE_PRUNE_ENABLED = false;
-
-/** `usage` ledger rows older than this are pruned when LEDGER_USAGE_PRUNE_ENABLED; funding rows never are. */
-const LEDGER_USAGE_RETENTION_MS = 90 * 86_400_000;
-
-/** Rows one prune pass deletes; getOpsSnapshot runs one pass, so a backlog drains over ops loads. */
-const LEDGER_PRUNE_BATCH_ROWS = 5_000;
-
-/** Longest `lookbackDays` getOpsSnapshot accepts (730); daily aggregates past it are pruned. */
-const OPS_DAILY_RETENTION_DAYS = 730;
 
 const USAGE_AGENT_RETENTION_DAYS = 400;
 
@@ -144,8 +108,7 @@ function parseAgentUsageNote(note: string): { agentKey: string; agentId: string 
  * agent note: response rows, newest row time) are maintained by an AFTER INSERT trigger on
  * credit_ledger, so every writer, present and future, keeps them current without touching the
  * money path. Rows that predate the trigger are folded in once by `backfillOpsAggregates`
- * (rowid <= the cutoff recorded here); rows after it are the trigger's. Deleting a ledger row
- * never changes the totals, which is what lets `pruneUsageLedger` drop old usage rows.
+ * (rowid <= the cutoff recorded here); rows after it are the trigger's.
  */
 export function ensureOpsAggregates(runtime: TenantState): void {
   const sql = runtime.sql;
@@ -227,30 +190,13 @@ function backfillOpsAggregates(runtime: TenantState): void {
   });
 }
 
-/**
- * Drops `usage` ledger rows older than LEDGER_USAGE_RETENTION_MS in one bounded batch, and
- * agent_actors_daily days past the longest ops lookback. The balance is `tenant_profile.balance_usd`,
- * kept per charge; the kind totals and per-agent counts live in the aggregates; usage_daily keeps the
- * per-day cost. A pruned row is needed by none of them. Funding rows (topup, purchase, grant, refund)
- * are never pruned: they are few and the ops ledger lists them. Settlement replays are deduplicated
- * on ref_id, so retention must outlast any retry window: 90 days does, by far.
- */
-function pruneUsageLedger(runtime: TenantState, now: number): void {
+/** Expire daily aggregates. GET /v2/billing still serves the full credit ledger. */
+function pruneUsageAggregates(runtime: TenantState, now: number): void {
   const sql = runtime.sql;
-  if (LEDGER_USAGE_PRUNE_ENABLED) {
-    const before = now - LEDGER_USAGE_RETENTION_MS;
-    sql.exec(
-      `DELETE FROM credit_ledger WHERE rowid IN (
-         SELECT rowid FROM credit_ledger WHERE kind = 'usage' AND created_at < ?1 ORDER BY created_at ASC LIMIT ?2
-       )`,
-      before,
-      LEDGER_PRUNE_BATCH_ROWS,
-    );
-  }
-  const oldestDay = new Date(now - OPS_DAILY_RETENTION_DAYS * 86_400_000).toISOString().slice(0, 10);
+  const oldestDay = utcDate(now - OPS_DAILY_RETENTION_DAYS * DAY_MS);
   sql.exec(`DELETE FROM agent_actors_daily WHERE day < ?1`, oldestDay);
   sql.exec(`DELETE FROM agent_usage_daily WHERE day < ?1`, oldestDay);
-  const oldestUsageDay = new Date(now - USAGE_AGENT_RETENTION_DAYS * 86_400_000).toISOString().slice(0, 10);
+  const oldestUsageDay = utcDate(now - USAGE_AGENT_RETENTION_DAYS * DAY_MS);
   sql.exec(`DELETE FROM usage_agent_daily WHERE day < ?1`, oldestUsageDay);
 }
 
@@ -284,7 +230,7 @@ export async function registerOpsTenant(runtime: TenantState, input: {
   signIn?: "github" | "google" | "email" | null;
   email?: string | null;
   login?: string | null;
-  signupSource?: { ref?: string; referrer?: string } | null;
+  signupSource?: SignupSource | null;
   createdAt?: number;
 }): Promise<OpsRegisteredTenant> {
   ensureConsoleAccountTables(runtime);
@@ -383,33 +329,25 @@ export async function listOpsTenants(runtime: TenantState): Promise<OpsRegistere
   // Automatically include every console_accounts entry (including accounts created before ops_tenants existed)
   const consoleAccounts = runtime.sql
     .exec<{
-      id: string;
       tenant_id: string;
       email: string | null;
       login: string | null;
       name: string | null;
-      password_hash: string | null;
+      sign_in: OpsRegisteredTenant["signIn"];
       created_at: number;
       updated_at: number;
-    }>(`SELECT id, tenant_id, email, login, name, password_hash, created_at, updated_at FROM console_accounts ORDER BY created_at DESC`)
+    }>(`WITH providers AS (
+      SELECT account_id, MAX(CASE
+        WHEN identity_key GLOB 'github:*' OR identity_key GLOB 'github_login:*' THEN 3
+        WHEN identity_key GLOB 'google:*' THEN 2 WHEN identity_key GLOB 'email:*' THEN 1 ELSE 0 END) AS priority
+      FROM console_identities GROUP BY account_id
+    ) SELECT a.tenant_id, a.email, a.login, a.name, a.created_at, a.updated_at,
+      CASE WHEN p.priority = 3 THEN 'github' WHEN p.priority = 2 THEN 'google'
+           WHEN a.password_hash <> '' OR p.priority = 1 THEN 'email' END AS sign_in
+      FROM console_accounts a LEFT JOIN providers p ON p.account_id = a.id ORDER BY a.created_at DESC`)
     .toArray();
-  const identRows = runtime.sql
-    .exec<{ account_id: string; identity_key: string }>(`SELECT account_id, identity_key FROM console_identities`)
-    .toArray();
-  const identByAccount = new Map<string, string[]>();
-  for (const row of identRows) {
-    const list = identByAccount.get(row.account_id) ?? [];
-    list.push(row.identity_key);
-    identByAccount.set(row.account_id, list);
-  }
 
   for (const acct of consoleAccounts) {
-    const keys = identByAccount.get(acct.id) ?? [];
-    let inferredSignIn: OpsRegisteredTenant["signIn"] = null;
-    if (keys.some((k) => k.startsWith("github:") || k.startsWith("github_login:"))) inferredSignIn = "github";
-    else if (keys.some((k) => k.startsWith("google:"))) inferredSignIn = "google";
-    else if (acct.password_hash || keys.some((k) => k.startsWith("email:"))) inferredSignIn = "email";
-
     const prev = byId.get(acct.tenant_id);
     const createdAt = Number(acct.created_at);
     const updatedAt = Number(acct.updated_at);
@@ -418,7 +356,7 @@ export async function listOpsTenants(runtime: TenantState): Promise<OpsRegistere
       tenantId: acct.tenant_id,
       name: prev?.name ?? acct.name,
       kind: prev?.kind ?? "self_serve",
-      signIn: prev?.signIn ?? inferredSignIn,
+      signIn: prev?.signIn ?? acct.sign_in,
       email: prev?.email ?? acct.email,
       login: prev?.login ?? acct.login,
       createdAt: prev ? Math.min(prev.createdAt, createdAt) : createdAt,
@@ -443,15 +381,7 @@ export async function getOpsRollup(runtime: TenantState, req: { lookbackDays: nu
   if (!first) throw new Error("getOpsRollup needs at least one window");
   const snapshot = await runtime.rpc.getOpsSnapshot(req.lookbackDays, first);
   if (!snapshot) return null;
-  const windows: Record<string, OpsWindowStats> = {
-    [String(first.days)]: {
-      agentsRanCurrent: snapshot.agentsRanCurrent ?? 0,
-      agentsRanPrevious: snapshot.agentsRanPrevious ?? 0,
-      endUsersCurrent: snapshot.endUsersCurrent ?? 0,
-      endUsersPrevious: snapshot.endUsersPrevious ?? 0,
-      topAgentUsage: snapshot.topAgentUsage ?? [],
-    },
-  };
+  const windows: Record<string, OpsWindowStats> = { [first.days]: snapshotWindowStats(snapshot) };
   for (const w of rest) windows[String(w.days)] = opsWindowStats(runtime, w.currentFromMs, w.currentUntilMs, w.previousFromMs);
   snapshot.usageDaily = snapshot.usageDaily.filter((row) => row.day >= req.usageSinceDay);
   return { snapshot, windows };
@@ -464,14 +394,14 @@ function readCount(runtime: TenantState, query: string, ...bindings: SqlStorageV
 export async function getOpsSnapshot(
   runtime: TenantState,
   lookbackDays = 400,
-  opts?: { currentFromMs?: number; currentUntilMs?: number; previousFromMs?: number },
+  opts?: OpsSnapshotOptions,
 ): Promise<TenantOpsSnapshot | null> {
   const profile = readProfileOrNull(runtime);
   if (!profile) return null;
   const now = runtime.now();
   pruneExpiredLeases(runtime, now);
   backfillOpsAggregates(runtime);
-  pruneUsageLedger(runtime, now);
+  pruneUsageAggregates(runtime, now);
 
   const activeLeaseAgentIds = readActiveAgentIds(runtime, now);
   const activeSet = new Set(activeLeaseAgentIds);
@@ -552,9 +482,8 @@ export async function getOpsSnapshot(
     }>(`SELECT id, agent_key, model, repo_id, branch, definition_slug, created_at, updated_at FROM agents_index ORDER BY updated_at DESC LIMIT 200`)
     .toArray();
 
-  const clampedDays = Math.min(730, Math.max(1, Math.floor(lookbackDays)));
-  const since = new Date(now - clampedDays * 86_400_000).toISOString().slice(0, 10);
-  const usageRows = readDailyUsage(runtime.sql, since, "ownKeyRuns");
+  const { since, currentFromMs, currentUntilMs, previousFromMs } = snapshotBounds(lookbackDays, now, opts);
+  const usageDaily = readOpsDailyUsage(runtime.sql, since);
 
   // Keep usage and reserve grants from crowding out funding and refunds in the display.
   const ledger = readCreditLedger(runtime.sql, 500, true);
@@ -596,9 +525,6 @@ export async function getOpsSnapshot(
 
   // Per-agent response counts, active days, and distinct agents ran come from agent_usage_daily
   // (one row per day and agent note, kept by the credit_ledger trigger), by day like end users.
-  const currentFromMs = opts?.currentFromMs ?? now - clampedDays * 86_400_000;
-  const currentUntilMs = opts?.currentUntilMs ?? now + 86_400_000;
-  const previousFromMs = opts?.previousFromMs ?? currentFromMs - (currentUntilMs - currentFromMs);
   const windowStats = opsWindowStats(runtime, currentFromMs, currentUntilMs, previousFromMs);
 
   const providerRows = runtime.sql
@@ -634,17 +560,7 @@ export async function getOpsSnapshot(
       createdAt: Number(r.created_at),
       updatedAt: Number(r.updated_at),
     })),
-    usageDaily: usageRows.map((u) => ({
-      day: u.day,
-      model: u.model,
-      runsCount: Number(u.runsCount),
-      ownKeyRuns: Number(u.ownKeyRuns ?? 0),
-      inputTokens: Number(u.inputTokens),
-      outputTokens: Number(u.outputTokens),
-      vmMs: Number(u.vmMs),
-      agentMs: Number(u.agentMs ?? 0),
-      costUsd: Number(u.costUsd),
-    })),
+    usageDaily,
     ledger,
     ledgerSummary: {
       purchasedUsd,
@@ -671,9 +587,9 @@ export async function getOpsSnapshot(
  * and the top 50 agents by responses in the current window. `getOpsSnapshot` and `getOpsRollup` share it.
  */
 function opsWindowStats(runtime: TenantState, currentFromMs: number, currentUntilMs: number, previousFromMs: number): OpsWindowStats {
-  const curFromDay = new Date(currentFromMs).toISOString().slice(0, 10);
-  const curUntilDay = new Date(Math.max(currentFromMs, currentUntilMs - 1)).toISOString().slice(0, 10);
-  const prevFromDay = new Date(previousFromMs).toISOString().slice(0, 10);
+  const curFromDay = utcDate(currentFromMs);
+  const curUntilDay = utcDate(Math.max(currentFromMs, currentUntilMs - 1));
+  const prevFromDay = utcDate(previousFromMs);
 
   const agentsRanCurrent = readCount(runtime,
     `SELECT COUNT(DISTINCT note) AS cnt FROM agent_usage_daily WHERE day >= ?1 AND day <= ?2`, curFromDay, curUntilDay,
@@ -807,36 +723,25 @@ export async function updateTenantLimits(runtime: TenantState, input: {
       ? input.browserSessionLimit
       : storedBrowserLimit;
 
-  const auditRows = (
-    [
-      ["name", profile.name, nextName],
-      ["tier", profile.tier, nextTier],
-      ["monthly_cap_usd", profile.monthlyCapUsd, nextCap],
-      ["concurrency_limit", profile.concurrencyLimit, nextConcurrency],
-      ["rate_limit_rpm", profile.rateLimitRpm, nextRpm],
-      ["billing_mode", profile.billingMode, nextBilling],
-      ["hard_monthly_cap", profile.hardMonthlyCap, nextHard],
-      ["browser_session_limit", storedBrowserLimit, nextBrowserLimit],
-    ] as Array<[string, unknown, unknown]>
-  ).filter(([, before, after]) => before !== after)
+  const updates = [
+    ["name", profile.name, nextName],
+    ["tier", profile.tier, nextTier],
+    ["monthly_cap_usd", profile.monthlyCapUsd, nextCap],
+    ["concurrency_limit", profile.concurrencyLimit, nextConcurrency],
+    ["rate_limit_rpm", profile.rateLimitRpm, nextRpm],
+    ["billing_mode", profile.billingMode, nextBilling],
+    ["hard_monthly_cap", profile.hardMonthlyCap, nextHard],
+    ["browser_session_limit", storedBrowserLimit, nextBrowserLimit],
+  ] as const;
+  const auditRows = updates.filter(([, before, after]) => before !== after)
     .map(([field, oldValue, newValue]) => ({ field, oldValue, newValue }));
   if (!auditRows.length) return profile;
   const now = runtime.now();
   runtime.transactionSync(() => {
+    const assignments = updates.map(([field]) => `${field} = ?`).join(", ");
+    const values = updates.map(([, , value]) => typeof value === "boolean" ? Number(value) : value);
     runtime.sql.exec(
-      `UPDATE tenant_profile
-       SET name = ?1, tier = ?2, monthly_cap_usd = ?3, concurrency_limit = ?4, rate_limit_rpm = ?5,
-           billing_mode = ?6, hard_monthly_cap = ?7, limits_updated_at = ?8, browser_session_limit = ?9
-       WHERE id = 1`,
-      nextName,
-      nextTier,
-      nextCap,
-      nextConcurrency,
-      nextRpm,
-      nextBilling,
-      nextHard ? 1 : 0,
-      now,
-      nextBrowserLimit,
+      `UPDATE tenant_profile SET ${assignments}, limits_updated_at = ? WHERE id = 1`, ...values, now,
     );
     if (nextCap === 0 && profile.monthlyCapUsd !== 0) runtime.autoTopUp.turnOff("cap_removed");
     recordOpsAuditSync(runtime, auditRows.map(change => ({ action: "update_limits", ...change })), input.audit?.actor ?? "system", input.audit?.reason ?? null, now);

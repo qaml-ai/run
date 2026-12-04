@@ -1,3 +1,4 @@
+import { toApiError } from "../effect/errors.ts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -63,7 +64,7 @@ interface AgentRunHost {
   waitUntil(work: Promise<unknown>): void;
 }
 
-function releaseSlot(tenant: ReturnType<typeof getTenantStub>, runId: string) {
+export function releaseSlotBestEffort(tenant: ReturnType<typeof getTenantStub>, runId: string): Promise<void> {
   return tenant.releaseSlot(runId).catch((error: unknown) => {
     console.warn("concurrency slot release failed", runId, error instanceof Error ? error.message : String(error));
   });
@@ -322,7 +323,7 @@ export class AgentRuns {
 
   releaseUnusedPreacquiredHint(tenantId: string, hints?: StartRunHints): void {
     if (hints?.preacquiredSlot && hints.runId) {
-      this.host.waitUntil(releaseSlot(getTenantStub(this.host.env, tenantId), hints.runId));
+      this.host.waitUntil(releaseSlotBestEffort(getTenantStub(this.host.env, tenantId), hints.runId));
     }
   }
 
@@ -547,7 +548,7 @@ export class AgentRuns {
         )
         .toArray()[0];
       if (openRun) {
-        if (openRun.status === "running") yield* Effect.promise(() => this.host.engine().ensureStarted());
+        if (openRun.status === "running") yield* this.host.engine().start().pipe(Effect.mapError(toApiError));
         break;
       }
       const cfg = this.host.readConfigOrNull();
@@ -690,7 +691,7 @@ export class AgentRuns {
       this.finalizeFollowers(finalRecord, batchedFollowerIds);
     } catch (err) {
       if (slotAcquired) {
-        await releaseSlot(tenantStub, runId);
+        await releaseSlotBestEffort(tenantStub, runId);
       }
       const apiErr = extractApiError(err);
       const code = apiErr ? apiErr.code : "run_failed";

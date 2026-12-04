@@ -20,7 +20,7 @@ import { FILE_LIMITS } from "../../lib/limits.ts";
 import { imageHeader, imageIntact, RASTER_IMAGE_MIME_TYPES } from "../../lib/image-header.ts";
 import { assertSafeWebhookUrl, type WebhookUrlEnv } from "../../lib/webhook-url.ts";
 import { isString } from "../schema.ts";
-import { CompatError, compatIO, compatSync, invalid, notSupported, runCompat, toCompatFailure } from "./errors.ts";
+import { compatError, compatIO, compatSync, invalid, notSupported, runCompat, toCompatFailure } from "./errors.ts";
 import { isObj, UPLOAD_PATH_PREFIX } from "./mapping.ts";
 
 /** The ref of the session lineage that holds `user.message` images. */
@@ -195,7 +195,7 @@ export const attachImagesEffect = Effect.fn("AnthropicCompat.attachImages")(func
   const { refs } = yield* compatIO(() => cfs.listRefs(repo.lineage, where.ref));
   if (!refs.some((r) => r.name === where.ref)) {
     const branch = (yield* compatIO(() => cfs.listRefs(repo.lineage, repo.branch))).refs.find((r) => r.name === repo.branch);
-    if (!branch) return yield* new CompatError(500, "api_error", "The session's workspace has no branch to attach images to");
+    if (!branch) return yield* compatError(500, "api_error", "The session's workspace has no branch to attach images to");
     yield* compatIO(() => cfs.updateRef(repo.lineage, { ref: where.ref, commit: branch.commit }));
   }
   const puts = images.map((img) => ({

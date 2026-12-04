@@ -20,11 +20,13 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { FindMyWay, HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import { normalizeHostedOrigin, publicHostnames, type PublicHostsEnv } from "../../shared/public-hosts.ts";
+import { parseCookies } from "../../../shared/http.ts";
 import { json, readBoundedRequestText, webRequest } from "./api/support.ts";
 import { verifyAdminHeader } from "./auth.ts";
 import {
   constantTimeEqual,
   fromBase64Url,
+  randomBase64Url,
   randomId,
   sha256Hex,
   toBase64Url,
@@ -284,12 +286,6 @@ async function storeListKeys(env: Env, prefix: string): Promise<string[]> {
   return [...fallbackStore.keys()].filter((key) => key.startsWith(prefix));
 }
 
-function randomBase64Url(byteLength: number): string {
-  const buf = new Uint8Array(byteLength);
-  crypto.getRandomValues(buf);
-  return toBase64Url(buf);
-}
-
 async function sha256Base64Url(value: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", encoder.encode(value));
   return toBase64Url(new Uint8Array(digest));
@@ -344,19 +340,6 @@ async function unsealSuccessor(refreshToken: string, sealed: string): Promise<Re
 
 function escapeHtml(value: string): string {
   return value.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]!);
-}
-
-function parseCookies(header: string | null): Record<string, string> {
-  if (!header) return {};
-  const out: Record<string, string> = {};
-  for (const part of header.split(";")) {
-    const eq = part.indexOf("=");
-    if (eq <= 0) continue;
-    const name = part.slice(0, eq).trim();
-    const val = part.slice(eq + 1).trim();
-    if (name) out[name] = val;
-  }
-  return out;
 }
 
 function allowsRedirectUrl(uri: string): boolean {

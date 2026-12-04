@@ -1,7 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import { cloudflareWebSearchEffect } from "../../worker/src/bindings/ai-search.ts";
-import { browserRunQuickActionEffect } from "../../worker/src/bindings/browser.ts";
+import { cloudflareWebSearch as cloudflareWebSearchEffect } from "../../worker/src/bindings/ai-search.ts";
+import { browserRunQuickAction as browserRunQuickActionEffect } from "../../worker/src/bindings/browser.ts";
 import { CHANNEL_CONTRACT, type AdapterManifest } from "../../worker/src/channels/contract.ts";
 import { channelEgressRequest, EgressBlockedError } from "../../worker/src/channels/egress.ts";
 import { EgressHttpClient } from "../../worker/src/effect/egress.ts";

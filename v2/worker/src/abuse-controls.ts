@@ -54,14 +54,7 @@ const manualSuspension = () => new ForbiddenError({ code: "tenant_suspended", me
  * Read-only credential gate. It runs no schema setup or migration, so verifying a credential never creates
  * tables; a missing table or column means the account was never manually suspended.
  */
-export function assertNotManuallySuspended(sql:SqlStorage):void {
-  const columns = sql.exec<typeof columnName.Type>(abuseColumnsSql).toArray();
-  if (!columns.some(column => column.name === "suspension_kind")) return;
-  const [row] = sql.exec<typeof suspensionRow.Type>(suspensionSql).toArray();
-  if (row && row.reason !== null && row.suspension_kind === "manual") throw toApiError(manualSuspension());
-}
-
-export const assertNotManuallySuspendedEffect = Effect.fn("AbuseControls.assertNotManuallySuspended")(function*() {
+export const assertNotManuallySuspended = Effect.fn("AbuseControls.assertNotManuallySuspended")(function*() {
   const sqlite = yield* DoSqlite;
   const columns = yield* sqlite.queryDecoded(columnName, abuseColumnsSql);
   if (!columns.some(column => column.name === "suspension_kind")) return;

@@ -1,4 +1,5 @@
 import type { JsonValue } from "@earendil-works/chord/json";
+import { isString } from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import { randomId } from "../crypto.ts";
 import { boundedToolAnswer } from "../pi/custom-tool-parks.ts";
@@ -82,58 +83,44 @@ export class AgentEvents {
     return this.lastEventSeq;
   }
 
-  broadcastEphemeralEvent(
-    runId: string | null,
-    type: string,
-    data: Record<string, unknown>,
-  ): AgentEventRecord {
+  broadcastEphemeralEvent(runId: string | null, type: string, data: Record<string, unknown>): AgentEventRecord {
+    return this.publishEvent(runId, type, data, false);
+  }
+
+  recordAndBroadcastEvent(runId: string | null, type: string, data: Record<string, unknown>): AgentEventRecord {
+    return this.publishEvent(runId, type, data, true);
+  }
+
+  private publishEvent(runId: string | null, type: string, data: Record<string, unknown>, durable: boolean): AgentEventRecord {
     const now = Date.now();
     const seq = this.nextEventSeq();
     const record = { seq, runId, type, data, createdAt: now };
-    this.ephemeralEvents.push(record);
-    if (this.ephemeralEvents.length > 512) {
-      this.ephemeralEvents.splice(0, this.ephemeralEvents.length - 512);
+    if (durable) {
+      this.host.sql().exec(
+        `INSERT INTO events (seq, run_id, type, data_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)`,
+        seq, runId, type, JSON.stringify(data), now,
+      );
+      if (runId) this.host.queueRunReport(runId, seq, type, now, data.error);
+      // Trim periodically so keeping the replay window doesn't add a write to each event.
+      if (seq % EVENTS_TRIM_EVERY === 0) {
+        this.host.sql().exec(
+          `DELETE FROM events WHERE seq <= (SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ${EVENTS_RETAINED})`,
+        );
+      }
+    } else {
+      this.ephemeralEvents.push(record);
+      if (this.ephemeralEvents.length > 512) this.ephemeralEvents.splice(0, this.ephemeralEvents.length - 512);
     }
     if (runId) {
       this.lastRunActivityAt.set(runId, now);
-      if (this.lastRunActivityAt.size > 64) {
+      if (!durable && this.lastRunActivityAt.size > 64) {
         const oldest = this.lastRunActivityAt.keys().next().value;
         if (oldest !== undefined) this.lastRunActivityAt.delete(oldest);
       }
     }
     this.dispatch(record);
-    if (runId) this.host.noteChannelProgress(runId, type, data);
-    return record;
-  }
-
-  recordAndBroadcastEvent(
-    runId: string | null,
-    type: string,
-    data: Record<string, unknown>,
-  ): AgentEventRecord {
-    const now = Date.now();
-    const seq = this.nextEventSeq();
-    const dataJson = JSON.stringify(data);
-    this.host.sql().exec(
-      `INSERT INTO events (seq, run_id, type, data_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)`,
-      seq,
-      runId,
-      type,
-      dataJson,
-      now,
-    );
-    if (runId) this.host.queueRunReport(runId, seq, type, now, data.error);
-    // Trim the ring every EVENTS_TRIM_EVERY inserts, not on each: the subquery reads the newest
-    // 200 rows, and the retention window only has to hold within a few dozen rows of 200.
-    if (seq % EVENTS_TRIM_EVERY === 0) {
-      this.host.sql().exec(
-        `DELETE FROM events WHERE seq <= (SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ${EVENTS_RETAINED})`,
-      );
-    }
-    const record = { seq, runId, type, data, createdAt: now };
-    if (runId) this.lastRunActivityAt.set(runId, now);
-    this.dispatch(record);
-    this.host.onDurableEvent(record);
+    if (durable) this.host.onDurableEvent(record);
+    else if (runId) this.host.noteChannelProgress(runId, type, data);
     return record;
   }
 
@@ -193,6 +180,22 @@ interface WsAttachment {
   id?: string;
 }
 
+function readSocketAttachment(socket: WebSocket): WsAttachment | null {
+  try {
+    return socket.deserializeAttachment() as WsAttachment | null;
+  } catch {
+    return null;
+  }
+}
+
+function readParkedToolTarget(detail: string | null): { socket?: string; tool?: string } {
+  try {
+    return JSON.parse(detail ?? "{}") as { socket?: string; tool?: string };
+  } catch {
+    return {};
+  }
+}
+
 const decodeFrame = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 
 interface SocketHost {
@@ -246,11 +249,9 @@ export class AgentSockets {
     for (const ws of this.ctx.getWebSockets()) {
       try {
         const attachment = ws.deserializeAttachment() as WsAttachment | null;
-        if (attachment?.tools?.includes(toolName)) {
-          return ws;
-        }
+        if (attachment?.tools?.includes(toolName)) return ws;
       } catch {
-        // ignore
+        // A broken attachment must not hide other sockets.
       }
     }
     return null;
@@ -297,25 +298,14 @@ export class AgentSockets {
 
   private failParkedToolCallsOfSocket(ws: WebSocket, reason: string): Promise<void> {
     if (!this.host.parkedWaitsExist()) return Promise.resolve();
-    let id: string | undefined;
-    try {
-      id = (ws.deserializeAttachment() as WsAttachment | null)?.id;
-    } catch {
-      // the attachment of a closed socket is not always readable
-    }
+    const id = readSocketAttachment(ws)?.id;
     if (!id) return Promise.resolve();
     const rows = this.ctx.storage.sql
       .exec<{ task_id: number; call_id: string; detail: string | null }>(
         `SELECT task_id, call_id, detail FROM parked_waits WHERE kind = 'ws_tool' AND call_id IS NOT NULL AND until_at > 0`,
       )
       .toArray()
-      .filter((row) => {
-        try {
-          return (JSON.parse(row.detail ?? "{}") as { socket?: string }).socket === id;
-        } catch {
-          return false;
-        }
-      });
+      .filter((row) => readParkedToolTarget(row.detail)?.socket === id);
     return this.deliverClientToolAnswers(rows, () => ({ ok: false, error: reason, at: Date.now() }));
   }
 
@@ -338,15 +328,8 @@ export class AgentSockets {
     }
 
     if (msgType === "register_tools") {
-      const tools = Array.isArray(parsed.tools)
-        ? parsed.tools.filter((t): t is string => typeof t === "string")
-        : [];
-      let id: string | undefined;
-      try {
-        id = (ws.deserializeAttachment() as WsAttachment | null)?.id;
-      } catch {
-        // a new socket has no attachment yet
-      }
+      const tools = Array.isArray(parsed.tools) ? parsed.tools.filter(isString) : [];
+      const id = readSocketAttachment(ws)?.id;
       ws.serializeAttachment({ tools, id: id ?? randomId("ws", 6) } satisfies WsAttachment);
       ws.send(JSON.stringify({ type: "tools_registered", tools }));
       return;
@@ -368,19 +351,8 @@ export class AgentSockets {
         return;
       }
       // Only a socket that registered the tool (or the one the call went to) may answer it.
-      let sender: WsAttachment | null = null;
-      try {
-        sender = ws.deserializeAttachment() as WsAttachment | null;
-      } catch {
-        sender = null;
-      }
-      const target = (() => {
-        try {
-          return JSON.parse(row.detail ?? "{}") as { socket?: string; tool?: string };
-        } catch {
-          return {};
-        }
-      })();
+      const sender = readSocketAttachment(ws);
+      const target = readParkedToolTarget(row.detail);
       const allowed =
         (target.socket && sender?.id === target.socket) || (target.tool && sender?.tools?.includes(target.tool));
       if (!allowed) {

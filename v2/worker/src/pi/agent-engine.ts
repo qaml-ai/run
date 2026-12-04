@@ -1,15 +1,15 @@
-import { runApiEffect } from "../effect/errors.ts";
-import { PiCompaction, type CompactionInput, type CompactionResult, type IdleCompactionState } from "./engine-compaction.ts";
+import { runApiEffect, runLegacy } from "../effect/errors.ts";
+import { releaseSlotBestEffort } from "../agent/runs.ts";
+import { PiCompaction, type IdleCompactionState } from "./engine-compaction.ts";
 import { PiModels } from "./engine-models.ts";
 import { buildCustomAndWebExtension } from "./engine-custom-tools.ts";
 import { PiExtensions } from "./engine-extensions.ts";
 import { PiRunTracker, type ActiveRunRow, type ActiveRunTracker } from "./engine-run-tracker.ts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Stream from "effect/Stream";
 import { DoSqlite } from "../effect/do-sqlite.ts";
-import { PiHistory, type ForkEntryMeta, type ForkPage, type ForkPlan } from "./engine-history.ts";
-import { assertPlatformFunds, isStarterCreditModel, requestsDefaultModel } from "../starter-credit.ts";
+import { PiHistory, type ForkEntryMeta } from "./engine-history.ts";
+import { assertPlatformFunds, isStarterCreditModel } from "../starter-credit.ts";
 import { reportFundingBlocked, withFundingReport } from "../funding-guard.ts";
 import { abuseMeteredBucket } from "../abuse-storage.ts";
 import { isMockModel, requireProductionBinding } from "../lib/runtime-env.ts";
@@ -45,8 +45,9 @@ import {
 import { createBrowserSessionManager, type BrowserSessionManager } from "../browser-session/engine.ts";
 import type { SessionBill } from "../browser-session/manager.ts";
 import type { SessionUsageIdentity } from "../browser-session/store.ts";
+import { MAX_EXEC_TIMEOUT_S } from "../camelfs/container-daemon.ts";
 import { CamelFsClient } from "../camelfs.ts";
-import { assertWorkspaceWritable, isRestricted } from "../lib/workspace-access.ts";
+import { assertWorkspaceWritable } from "../lib/workspace-access.ts";
 import { randomId } from "../crypto.ts";
 import { isImageAttachment, verifyRunFiles } from "../run-files.ts";
 import { logSettlementFailure } from "../settlement.ts";
@@ -77,7 +78,7 @@ import { createCamelFsExecutionEnv, createCloudflareImageProcessor, type TmpScra
 import {
   buildOutputGrade,
   normalizeOutputSchemaRetries,
-  countCorrectionsEffect,
+  countCorrections,
   parseStructuredAnswer,
   type OutputGrade,
 } from "./output-grader.ts";
@@ -118,16 +119,14 @@ import {
 const DREAM_MAX_CHUNKS = 8;
 import {
   CamelRunUserEntry,
-  copyEntriesEffect,
+  copyEntries,
+  historyImportBatches,
   importLegacyTranscriptToPi,
   mapPiHistoryMessage,
   type LegacyCompactionRow,
-  type MappedHistoryResult,
 } from "./migrate.ts";
 import {
-  concreteModelId,
   hasKnownModelPrice,
-  calculatePiCostUsd,
   calculateVmCostUsd,
   completePiModelEffect,
   agentThinkingLevel,
@@ -144,8 +143,6 @@ import { approvalListMatches } from "../lib/approval.ts";
 
 // Concurrency lease: TenantDO.acquireSlot grants SLOT_LEASE_TTL_MS; the run renews it while active.
 const SLOT_LEASE_TTL_MS = 600_000;
-// Mirrors camelfs/lineage-do.ts MAX_EXEC_TIMEOUT_S (PROXY_MAX 20 min - 30 s grace): a command can never run longer, so a lease never needs more.
-const MAX_COMMAND_LEASE_TIMEOUT_S = 1170;
 const SLOT_RENEW_INTERVAL_MS = 120_000;
 
 const ACTIVE_RUN_COLUMNS =
@@ -230,6 +227,17 @@ export interface PiAgentHost {
 }
 
 type PendingInput = { id: string; tool_call_id: string; prompt_json: string | null };
+const SUPERSEDED_INPUT = {
+  status: "superseded",
+  reason: "Not answered: the user sent a new message instead (next).",
+  error: { code: "superseded", message: "Superseded by a new message" },
+} as const;
+const CANCELLED_INPUT = {
+  status: "cancelled",
+  reason: "Cancelled by the application before anyone answered.",
+  error: { code: "cancelled", message: "Cancelled via abort" },
+} as const;
+type InputCancellation = typeof SUPERSEDED_INPUT | typeof CANCELLED_INPUT;
 
 type StandaloneMeters = Pick<OwedSettlement["input"], "inputTokens" | "outputTokens" | "vmMs">;
 type StandaloneCharge = Omit<OwedSettlement["input"], keyof StandaloneMeters | "responseCount" | "agentId"> &
@@ -265,10 +273,10 @@ export class PiAgentEngine {
 
   private readonly host: PiAgentHost;
   private readonly sqlite: typeof DoSqlite.Service;
-  private readonly history: typeof PiHistory.Service;
+  readonly history: typeof PiHistory.Service;
   private readonly extensions: typeof PiExtensions.Service;
   private readonly models: typeof PiModels.Service;
-  private readonly compaction: typeof PiCompaction.Service;
+  readonly compaction: typeof PiCompaction.Service;
   private readonly progress: typeof PiRunTracker.Service;
   // Workflow tool steps may run while this agent also has a parked or running model turn.
   private readonly standaloneTool = new AsyncLocalStorage<boolean>();
@@ -345,7 +353,7 @@ export class PiAgentEngine {
     });
     const compactionLayer = PiCompaction.layer({
       host,
-      hasRoot: () => this.rootReady || this.history.hasPiRootConversation(),
+      hasRoot: () => this.history.hasRoot(),
       isRunActive: () => Boolean(this.activeRunRow()),
       harness: () => this.harness,
       ensureStarted: () => this.start(),
@@ -406,7 +414,7 @@ export class PiAgentEngine {
     return runApiEffect(this.start());
   }
 
-  private start() {
+  start() {
     return Effect.gen({ self: this }, function*() {
       if (!this.harness.isOpen()) yield* Effect.promise(() => this.harness.pi());
       else if (this.models.needsRefresh) yield* this.models.refreshModels(this.host.getConfig());
@@ -703,17 +711,11 @@ export class PiAgentEngine {
     );
   }
 
-  private releaseSlot(tenantStub: ReturnType<typeof getTenantStub>, runId: string): Promise<void> {
-    return tenantStub.releaseSlot(runId).catch((err: unknown) => {
-      console.warn("concurrency slot release failed", runId, err instanceof Error ? err.message : String(err));
-    });
-  }
-
   /** A bash command is about to run for up to timeoutS: the lease must outlive it. */
   private renewConcurrencySlotForCommand(timeoutS: number): void {
     const tracker = this.getOrRehydrateActiveTracker();
     if (!tracker) return;
-    const boundedS = Math.min(Math.max(Number.isFinite(timeoutS) ? timeoutS : 60, 1), MAX_COMMAND_LEASE_TIMEOUT_S);
+    const boundedS = Math.min(Math.max(Number.isFinite(timeoutS) ? timeoutS : 60, 1), MAX_EXEC_TIMEOUT_S);
     this.renewConcurrencySlotIfDue(tracker, Date.now() + boundedS * 1000 + SLOT_RENEW_INTERVAL_MS);
   }
 
@@ -1283,7 +1285,7 @@ export class PiAgentEngine {
       if (tracker.slotAcquired) {
         tracker.slotAcquired = false;
         const cfg = this.host.getConfig();
-        release = this.releaseSlot(getTenantStub(this.host.env, cfg.tenantId), runId);
+        release = releaseSlotBestEffort(getTenantStub(this.host.env, cfg.tenantId), runId);
       }
     }
 
@@ -1368,7 +1370,7 @@ export class PiAgentEngine {
       yield* this.start();
       const curCfg = cfg ?? this.host.getConfig();
       yield* this.extensions.ensureExtensionsInstalled(curCfg);
-      if (this.rootReady || this.history.hasPiRootConversation()) {
+      if (this.history.hasRoot()) {
         this.rootReady = true;
         return { created: false };
       }
@@ -1393,53 +1395,27 @@ export class PiAgentEngine {
    * the root conversation or appending to an existing root conversation for chunked imports).
    * Splits large imports into memory-safe batches without breaking tool-call/result pairs.
    */
-  async importV1Messages(
+  readonly importV1Messages = Effect.fn("PiAgentEngine.importV1Messages")(function*(
+    this: PiAgentEngine,
     cfg: AgentConfig,
     messages: readonly StoredMessage[],
     opts?: { append?: boolean; compaction?: LegacyCompactionRow | null },
-  ): Promise<{ imported: number; alreadyImported: boolean; messageCount: number }> {
-    cfg = await runApiEffect(Effect.gen({ self: this }, function*() {
-      const resolved = yield* this.models.resolveDefaultConfig(cfg);
-      yield* this.start();
-      yield* this.extensions.ensureExtensionsInstalled(resolved);
-      return resolved;
-    }));
+  ) {
+    cfg = yield* this.models.resolveDefaultConfig(cfg);
+    yield* this.start();
+    yield* this.extensions.ensureExtensionsInstalled(cfg);
     const modelRef = parsePiModelRef(cfg.model, this.host.env);
 
-    const rootExists = this.rootReady || this.history.hasPiRootConversation();
+    const rootExists = this.history.hasRoot();
     if (!opts?.append && rootExists) {
       this.rootReady = true;
-      const existingCount = (await this.getMessageCount()) ?? 0;
+      const existingCount = (yield* this.history.getMessageCount()) ?? 0;
       if (existingCount > 0) {
         return { imported: 0, alreadyImported: true, messageCount: existingCount };
       }
     }
 
-    const MAX_BATCH_ROWS = 100;
-    const MAX_BATCH_BYTES = 2 * 1024 * 1024;
-    const batches: StoredMessage[][] = [];
-    let currentBatch: StoredMessage[] = [];
-    let currentBytes = 0;
-
-    for (let i = 0; i < messages.length; i++) {
-      const msg = messages[i]!;
-      const msgBytes = JSON.stringify(msg.content ?? {}).length;
-      const shouldFlush =
-        currentBatch.length > 0 &&
-        msg.role !== "tool" &&
-        (currentBatch.length >= MAX_BATCH_ROWS || currentBytes + msgBytes > MAX_BATCH_BYTES);
-      if (shouldFlush) {
-        batches.push(currentBatch);
-        currentBatch = [];
-        currentBytes = 0;
-      }
-      currentBatch.push(msg);
-      currentBytes += msgBytes;
-    }
-    if (currentBatch.length > 0) {
-      batches.push(currentBatch);
-    }
-
+    const batches = historyImportBatches(messages);
     let imported = 0;
     let result: Awaited<ReturnType<typeof importLegacyTranscriptToPi>> | undefined;
     const importBatch = async (tx: Tx, convId: ConversationId, index: number) => {
@@ -1465,10 +1441,10 @@ export class PiAgentEngine {
     let startIndex = 0;
     if (!rootExists) {
       const initialChange = this.buildAgentChange(cfg);
-      const { created } = await this.harness.root({
+      const { created } = yield* Effect.promise(() => this.harness.root({
         agent: initialChange,
         init: (tx, convId) => importBatch(tx, convId, 0),
-      });
+      }));
       if (created) {
         this.lastAppliedAgentConfigFp = agentChangeFingerprint(initialChange);
         recordImportedBatch();
@@ -1479,16 +1455,16 @@ export class PiAgentEngine {
 
     const batchCount = batches.length || (opts?.compaction ? 1 : 0);
     if (startIndex < batchCount) {
-      const pi = await this.harness.pi();
+      const pi = yield* Effect.promise(() => this.harness.pi());
       for (let i = startIndex; i < batchCount; i++) {
-        await pi.commit((tx) => importBatch(tx, ROOT_CONVERSATION_ID, i), BG);
+        yield* Effect.promise(() => pi.commit((tx) => importBatch(tx, ROOT_CONVERSATION_ID, i), BG));
         recordImportedBatch();
       }
     }
 
-    const messageCount = (await this.getMessageCount()) ?? imported;
+    const messageCount = (yield* this.history.getMessageCount()) ?? imported;
     return { imported, alreadyImported: false, messageCount };
-  }
+  });
 
   private pinLegacyModel(tracker: ActiveRunTracker, cfg: AgentConfig, defaultModel?: string) {
     return Effect.runPromise(this.models.pinLegacyModel(tracker, cfg, defaultModel));
@@ -1535,11 +1511,9 @@ export class PiAgentEngine {
       }
       const read = await cfs.read(f.lineage, { at: f.commit, path: f.path, limit: f.size + 1 });
       if (read.base64) {
-        blocks.push(await persistPiImage(
-          { type: "image", mimeType: f.contentType, data: read.base64 },
-          cfg.tenantId,
-          bucket,
-        ));
+        blocks.push(await Effect.runPromise(persistPiImage(
+          { type: "image", mimeType: f.contentType, data: read.base64 }, cfg.tenantId, bucket,
+        ).pipe(Effect.mapError(error => error.cause))));
       }
     }
 
@@ -1689,7 +1663,7 @@ export class PiAgentEngine {
         await this.flushSettlement(`run:${tracker.runId}`);
         if (tracker.slotAcquired) {
           tracker.slotAcquired = false;
-          await this.releaseSlot(tenantStub, tracker.runId);
+          await releaseSlotBestEffort(tenantStub, tracker.runId);
         }
         if (this.activeTracker === tracker) {
           this.activeTracker = null;
@@ -1806,10 +1780,10 @@ export class PiAgentEngine {
     try {
       const conv = await this.getRootConversation();
       if (conv) {
-        retries = await Effect.runPromise(countCorrectionsEffect(
+        retries = await countCorrections(
           (query, limit, cursor) => conv.entries(query, limit, cursor, BG),
           tracker.answerEntryId ?? undefined,
-        ));
+        );
       }
     } catch {
       // A failed scan only understates `retries`; the verdict comes from the answer itself.
@@ -1975,7 +1949,7 @@ export class PiAgentEngine {
     const failImmediately = (code: string, message: string): RunRecord => {
       if (slotAcquired) {
         slotAcquired = false;
-        void this.releaseSlot(tenantStub, runId);
+        void releaseSlotBestEffort(tenantStub, runId);
       }
       let didFinish = false;
       this.transactionSync(() => {
@@ -2034,7 +2008,7 @@ export class PiAgentEngine {
       // platform-billed call until it is, as at stateless admission (#1441). Immediate, queued and scheduled runs.
       if (!isMockModel(cfg.model) && !isByok) {
         try {
-          await assertModelCostResolved(this.host.env, cfg.tenantId, cfg.model, isByok);
+          await runLegacy(assertModelCostResolved(this.host.env, cfg.tenantId, cfg.model, isByok));
         } catch (err) {
           if (err instanceof ApiError) return failImmediately(err.code, err.message);
           throw err;
@@ -2176,7 +2150,7 @@ export class PiAgentEngine {
         }
         if (this.activeTracker.slotAcquired) {
           this.activeTracker.slotAcquired = false;
-          await this.releaseSlot(tenantStub, runId);
+          await releaseSlotBestEffort(tenantStub, runId);
         }
         this.activeTracker = null;
       }
@@ -2191,7 +2165,7 @@ export class PiAgentEngine {
     }
   }
 
-  private closePendingInputs(runId: string, status: "superseded" | "cancelled"): PendingInput[] {
+  private closePendingInputs(runId: string, status: InputCancellation["status"]): PendingInput[] {
     const sql = this.host.ctx.storage.sql;
     const pending = sql.exec<PendingInput>(
       `SELECT id, tool_call_id, prompt_json FROM inputs WHERE run_id = ?1 AND status = 'pending'`,
@@ -2229,6 +2203,26 @@ export class PiAgentEngine {
         error: reasonText,
       });
     }
+  }
+
+  private recordAbortedInputs(runId: string, inputs: PendingInput[], status: InputCancellation["status"]): void {
+    for (const { id } of inputs) this.host.recordAndBroadcastEvent(runId, "input_resolved", { id, status });
+  }
+
+  private writeRunCancellation(
+    runId: string, now: number, errorJson: string, statuses: readonly ("input_required" | "running")[] = [],
+  ): boolean {
+    return this.host.ctx.storage.sql.exec(
+      `UPDATE runs SET status = 'cancelled', error_json = ?1, ended_at = ?2
+       WHERE id = ?3 AND (?4 IS NULL OR status IN (?4, ?5))`,
+      errorJson, now, runId, statuses[0] ?? null, statuses[1] ?? null,
+    ).rowsWritten > 0;
+  }
+
+  private notifyRunCancellation(runId: string, changed: boolean, emitEvent: boolean, code?: string): void {
+    if (changed) this.host.recordTerminalRunAnalytics(runId);
+    if (emitEvent) this.host.recordAndBroadcastEvent(runId, "run_cancelled", { runId, ...(code ? { code } : {}) });
+    this.host.notifyRunWaiters(runId);
   }
 
   private async stopActiveTrackerForAbort(runId?: string): Promise<string | null> {
@@ -2272,11 +2266,11 @@ export class PiAgentEngine {
     const matching = pausedRuns.filter((r) => !actor || !r.actor || r.actor === actor);
     if (matching.length === 0) return [];
 
-    const reasonText = "Not answered: the user sent a new message instead (next).";
+    const { status, reason, error } = SUPERSEDED_INPUT;
     const pendingByRun = new Map<string, PendingInput[]>();
 
     for (const paused of matching) {
-      pendingByRun.set(paused.id, this.closePendingInputs(paused.id, "superseded"));
+      pendingByRun.set(paused.id, this.closePendingInputs(paused.id, status));
       await this.stopActiveTrackerForAbort(paused.id);
     }
 
@@ -2284,28 +2278,14 @@ export class PiAgentEngine {
     await this.harness.abort().catch(() => {});
     const now = Date.now();
     const closedIds: string[] = [];
+    const errorJson = JSON.stringify(error);
     for (const paused of matching) {
       const pendingInputs = pendingByRun.get(paused.id) ?? [];
-      await this.finalizeAbortedInputs(paused.id, pendingInputs, reasonText);
-      for (const inp of pendingInputs) {
-        this.host.recordAndBroadcastEvent(paused.id, "input_resolved", {
-          id: inp.id,
-          status: "superseded",
-        });
-      }
-      const updated = this.host.ctx.storage.sql.exec(
-        `UPDATE runs SET status = 'cancelled', error_json = ?1, ended_at = ?2 WHERE id = ?3 AND status = 'input_required'`,
-        JSON.stringify({ code: "superseded", message: "Superseded by a new message" }),
-        now,
-        paused.id,
-      );
-      if (updated.rowsWritten > 0) this.host.recordTerminalRunAnalytics(paused.id);
+      await this.finalizeAbortedInputs(paused.id, pendingInputs, reason);
+      this.recordAbortedInputs(paused.id, pendingInputs, status);
+      const changed = this.writeRunCancellation(paused.id, now, errorJson, ["input_required"]);
       closedIds.push(paused.id);
-      this.host.recordAndBroadcastEvent(paused.id, "run_cancelled", {
-        runId: paused.id,
-        code: "superseded",
-      });
-      this.host.notifyRunWaiters(paused.id);
+      this.notifyRunCancellation(paused.id, changed, true, error.code);
     }
     await this.reconcileTerminalRuns();
     return closedIds;
@@ -2486,13 +2466,8 @@ export class PiAgentEngine {
     cancelledRunIds: string[];
   }> {
     const cancelledRunIds: string[] = [];
-    const inputStatus = body?.supersedeInputs ? "superseded" : "cancelled";
-    const reasonText = body?.supersedeInputs
-      ? "Not answered: the user sent a new message instead (next)."
-      : "Cancelled by the application before anyone answered.";
-    const errorObj = body?.supersedeInputs
-      ? { code: "superseded", message: "Superseded by a new message" }
-      : { code: "cancelled", message: "Cancelled via abort" };
+    const { status, reason, error } = body?.supersedeInputs ? SUPERSEDED_INPUT : CANCELLED_INPUT;
+    const errorJson = JSON.stringify(error);
 
     const activeOrPaused = this.host.ctx.storage.sql
       .exec<{ id: string }>(
@@ -2500,7 +2475,7 @@ export class PiAgentEngine {
       )
       .toArray();
 
-    const pendingByRun = new Map(activeOrPaused.map(({ id }) => [id, this.closePendingInputs(id, inputStatus)]));
+    const pendingByRun = new Map(activeOrPaused.map(({ id }) => [id, this.closePendingInputs(id, status)]));
 
     const stoppedRunId = await this.stopActiveTrackerForAbort();
     if (stoppedRunId) cancelledRunIds.push(stoppedRunId);
@@ -2516,25 +2491,11 @@ export class PiAgentEngine {
     for (const row of activeOrPaused) {
       if (!cancelledRunIds.includes(row.id)) cancelledRunIds.push(row.id);
       const pendingInputs = pendingByRun.get(row.id) ?? [];
-      await this.finalizeAbortedInputs(row.id, pendingInputs, reasonText);
-      for (const inp of pendingInputs) {
-        this.host.recordAndBroadcastEvent(row.id, "input_resolved", {
-          id: inp.id,
-          status: inputStatus,
-        });
-      }
+      await this.finalizeAbortedInputs(row.id, pendingInputs, reason);
+      this.recordAbortedInputs(row.id, pendingInputs, status);
       closeRunAgentSegmentSql(this.host.ctx.storage.sql, row.id, now);
-      const res = this.host.ctx.storage.sql.exec(
-        `UPDATE runs SET status = 'cancelled', error_json = ?1, ended_at = ?2 WHERE id = ?3 AND status IN ('running', 'input_required')`,
-        JSON.stringify(errorObj),
-        now,
-        row.id,
-      );
-      if (res.rowsWritten > 0) {
-        this.host.recordTerminalRunAnalytics(row.id);
-        this.host.recordAndBroadcastEvent(row.id, "run_cancelled", { runId: row.id });
-      }
-      this.host.notifyRunWaiters(row.id);
+      const changed = this.writeRunCancellation(row.id, now, errorJson, ["input_required", "running"]);
+      this.notifyRunCancellation(row.id, changed, changed);
     }
 
     if (!body?.keepQueued) {
@@ -2546,13 +2507,8 @@ export class PiAgentEngine {
         // A queued turn may hold the slot its admission took (a 10-minute lease). Its release is recorded with the
         // cancellation and retried until it lands, also after a restart (#1444). Releasing a run that holds no lease
         // is a no-op.
-        const updated = this.transactionSync(() => {
-          const res = this.host.ctx.storage.sql.exec(
-            `UPDATE runs SET status = 'cancelled', error_json = ?1, ended_at = ?2 WHERE id = ?3`,
-            JSON.stringify(errorObj),
-            now,
-            qr.id,
-          );
+        const changed = this.transactionSync(() => {
+          const updated = this.writeRunCancellation(qr.id, now, errorJson);
           this.host.alarmJobs.pushSync({
             id: `${SLOT_RELEASE_JOB_FN}:${qr.id}`,
             fn: SLOT_RELEASE_JOB_FN,
@@ -2560,11 +2516,9 @@ export class PiAgentEngine {
             payload: { runId: qr.id },
             retry: "retry",
           });
-          return res;
+          return updated;
         });
-        if (updated.rowsWritten > 0) this.host.recordTerminalRunAnalytics(qr.id);
-        this.host.recordAndBroadcastEvent(qr.id, "run_cancelled", { runId: qr.id });
-        this.host.notifyRunWaiters(qr.id);
+        this.notifyRunCancellation(qr.id, changed, true);
       }
     }
 
@@ -2579,14 +2533,6 @@ export class PiAgentEngine {
 
   runIdleCompaction(cfg: AgentConfig, latestAt: number): Promise<boolean> {
     return runApiEffect(this.compaction.runIdleCompaction(cfg, latestAt));
-  }
-
-  compactHistory(body?: CompactionInput): Promise<CompactionResult> {
-    return runApiEffect(this.compaction.compactHistory(body));
-  }
-
-  resetContext(body?: CompactionInput): Promise<{ ok: true; upToSeq: number; summary: string }> {
-    return runApiEffect(this.compaction.resetContext(body));
   }
 
   private async recordRunRepoCommit(tracker: ActiveRunTracker, cfg: AgentConfig): Promise<void> {
@@ -2604,27 +2550,6 @@ export class PiAgentEngine {
     if (commit) {
       this.history.recordEntryMeta(targetEntryId, tracker.runId, undefined, commit);
     }
-  }
-
-  getHistory(opts?: {
-    after?: number;
-    before?: number;
-    limit?: number;
-    usage?: boolean;
-  }): Promise<MappedHistoryResult | null> {
-    return Effect.runPromise(this.history.getHistory(opts));
-  }
-
-  getMessageCount(): Promise<number | null> {
-    return runApiEffect(this.history.getMessageCount());
-  }
-
-  planFork(atSeq?: number, activeRunId?: string | null): Promise<ForkPlan> {
-    return runApiEffect(this.history.planFork(atSeq, activeRunId));
-  }
-
-  async *exportForkPages(plan: ForkPlan): AsyncGenerator<ForkPage> {
-    yield* Stream.toAsyncIterable(this.history.exportForkPages(plan));
   }
 
   /**
@@ -2650,7 +2575,7 @@ export class PiAgentEngine {
     };
     let idMap = new Map<number, number>();
     const copy = async (tx: Tx, convId: ConversationId) => {
-      if (entries.length > 0) idMap = await Effect.runPromise(copyEntriesEffect(tx, convId, entries, resolveHead));
+      if (entries.length > 0) idMap = await copyEntries(tx, convId, entries, resolveHead);
     };
     if (page.first) {
       cfg = await this.resolveDefaultConfig(cfg);
@@ -2713,10 +2638,6 @@ export class PiAgentEngine {
       BG,
     );
     await sub.wait(BG);
-  }
-
-  getLatestMessageMeta(): Promise<{ seq: number; createdAt: number } | null> {
-    return runApiEffect(this.history.getLatestMessageMeta());
   }
 
   async executeBashStep(

@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { randomId } from "../crypto.ts";
-import { BadRequestError, runApiEffect } from "../effect/errors.ts";
+import { toApiError } from "../effect/errors.ts";
 import type { AlarmJobs } from "../lib/alarm-jobs.ts";
 import type { PiAgentEngine } from "../pi/agent-engine.ts";
 import { PI_ACTIVE_JOB } from "../pi/harness-host.ts";
@@ -11,7 +11,7 @@ import { hasDueParentNotification, parentNotificationDueAt } from "../pi/parent-
 import { runReportDueAt } from "../pi/run-report-outbox.ts";
 import { hasDueSettlement, hasUnreconciledRuns, settlementDueAt } from "../pi/settlement-outbox.ts";
 import { computeNextScheduleDue, validateCronExpression, validateScheduleTimeZone } from "../schedules.ts";
-import { type AgentConfig, DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS, type ScheduleRecord, type StartRunInput, extractApiError } from "../types.ts";
+import { ApiError, type AgentConfig, DEFAULT_COMPACT_ON_IDLE_MIN_TOKENS, type ScheduleRecord, type StartRunInput, extractApiError } from "../types.ts";
 import { hasQueuedRun } from "./runs.ts";
 import { readRuntimeValue, writeRuntimeValue } from "./storage.ts";
 
@@ -19,6 +19,11 @@ const PARK_WATCH_GRACE_MS = 2 * 60_000;
 const RUN_WATCH_INTERVAL_MS = 60_000;
 const RUN_STALL_AFTER_MS = 5 * RUN_WATCH_INTERVAL_MS;
 const PERIODIC_JOB_SLACK_MS = 1_000;
+const scheduledWorkChecks = [
+  "SELECT 1 FROM vm_session WHERE lease_expires_at <= ?1 LIMIT 1",
+  "SELECT 1 FROM schedules WHERE enabled = 1 AND next_due_at <= ?1 LIMIT 1",
+  "SELECT 1 FROM app_webhook_deliveries WHERE next_attempt_at <= ?1 LIMIT 1",
+];
 
 const MAINTENANCE_BUSY_RETRY_MS = 60_000;
 const MAINTENANCE_FAILURE_BACKOFF_MS = [60_000, 5 * 60_000, 15 * 60_000, 60 * 60_000] as const;
@@ -45,6 +50,16 @@ export interface CreateScheduleInput {
   enabled?: boolean;
   prompt: string;
 }
+
+type ScheduleRow = {
+  id: string;
+  interval_seconds: number | null;
+  cron_expr: string | null;
+  time_zone: string | null;
+  prompt: string;
+  next_due_at: number;
+  enabled: number;
+};
 
 interface AgentMaintenanceHost {
   sql(): SqlStorage;
@@ -169,28 +184,22 @@ export function makeAgentMaintenance(host: AgentMaintenanceHost) {
 
   const request = <A>(run: () => Promise<A>) => Effect.tryPromise({ try: run, catch: (error) => error });
 
-  const finishJob = Effect.fn("AgentMaintenance.finishJob")(function*(
+  async function finishJob(
     kind: MaintenanceKind,
     agentId: string,
     seq: number | null,
     run: () => Promise<unknown>,
-  ) {
-    const attempt = Effect.gen(function*() {
-      yield* request(() => host.trackAuxiliaryWork(run));
-      yield* Effect.try({
-        try: () => {
-          clearFailure(kind);
-          if (seq !== null && !host.isDeleting()) markCompleted(kind, seq);
-        },
-        catch: (error) => error,
-      });
-    }).pipe(Effect.catch((error) => Effect.sync(() => {
+  ): Promise<void> {
+    try {
+      await host.trackAuxiliaryWork(run);
+      clearFailure(kind);
+      if (seq !== null && !host.isDeleting()) markCompleted(kind, seq);
+    } catch (error) {
       if (!host.isDeleting()) recordFailure(kind, agentId, seq, error);
-    })));
-    yield* attempt.pipe(Effect.ensuring(Effect.suspend(() => host.isDeleting()
-      ? Effect.void
-      : Effect.promise(() => host.scheduleNextAlarm().catch(() => {})))));
-  });
+    } finally {
+      if (!host.isDeleting()) await host.scheduleNextAlarm().catch(() => {});
+    }
+  }
 
   const runDream = Effect.fn("AgentMaintenance.runDream")(function*() {
     if (host.isDeleting()) return;
@@ -201,9 +210,9 @@ export function makeAgentMaintenance(host: AgentMaintenanceHost) {
       yield* request(() => pushJob("camelrun:dream", "camelrun_dream", undefined, now + MAINTENANCE_BUSY_RETRY_MS));
       return;
     }
-    const latest = yield* request(() => host.engine().getLatestMessageMeta());
+    const latest = yield* host.engine().history.getLatestMessageMeta().pipe(Effect.mapError(toApiError));
     if (host.isDeleting()) return;
-    yield* finishJob("dream", cfg.id, latest?.seq ?? null, () => host.engine().consolidateDream());
+    yield* Effect.promise(() => finishJob("dream", cfg.id, latest?.seq ?? null, () => host.engine().consolidateDream()));
   });
 
   const runIdleCompaction = Effect.fn("AgentMaintenance.runIdleCompaction")(function*(payload: unknown) {
@@ -219,7 +228,8 @@ export function makeAgentMaintenance(host: AgentMaintenanceHost) {
       yield* request(() => pushJob("camelrun:idle-compact", "camelrun_idle_compact", payload, now + MAINTENANCE_BUSY_RETRY_MS));
       return;
     }
-    yield* finishJob("idle_compact", cfg.id, Number.isFinite(latestSeq) ? latestSeq : null, () => host.engine().runIdleCompaction(cfg, latestAt));
+    yield* Effect.promise(() => finishJob("idle_compact", cfg.id, Number.isFinite(latestSeq) ? latestSeq : null,
+      () => host.engine().runIdleCompaction(cfg, latestAt)));
   });
 
   function retryAfter(kind: MaintenanceKind, seq: number): number {
@@ -228,7 +238,7 @@ export function makeAgentMaintenance(host: AgentMaintenanceHost) {
   }
 
   const dreamDueAt = Effect.fn("AgentMaintenance.dreamDueAt")(function*(idleSeconds: number) {
-    const latest = yield* Effect.promise(() => host.engine().getLatestMessageMeta());
+    const latest = yield* host.engine().history.getLatestMessageMeta().pipe(Effect.mapError(toApiError));
     if (!latest || !(latest.seq > lastCompleted.dream)) return undefined;
     return Math.max(latest.createdAt + idleSeconds * 1000, retryAfter("dream", latest.seq));
   });
@@ -236,7 +246,7 @@ export function makeAgentMaintenance(host: AgentMaintenanceHost) {
   const idleCompactionCandidate = Effect.fn("AgentMaintenance.compactionCandidate")(function*(cfg: AgentConfig) {
     const options = cfg.compactOnIdle;
     if (!options?.enabled || !(options.idleSeconds > 0) || host.activeRunId() || hasQueuedRun(host.sql())) return undefined;
-    const state = yield* Effect.promise(() => host.engine().getIdleCompactionState(cfg));
+    const state = yield* host.engine().compaction.getIdleCompactionState().pipe(Effect.mapError(toApiError));
     if (!state || !(state.latestSeq > lastCompleted.idle_compact)) return undefined;
     return {
       latestAt: state.latestAt,
@@ -329,47 +339,34 @@ export function makeAgentMaintenance(host: AgentMaintenanceHost) {
       candidates.push((Math.floor(now / RUN_WATCH_INTERVAL_MS) + 1) * RUN_WATCH_INTERVAL_MS);
     }
 
-    const delivery = host.sql()
-      .exec<{ due: number | null }>("SELECT MIN(next_attempt_at) AS due FROM app_webhook_deliveries")
-      .one();
-    if (delivery.due !== null) candidates.push(delivery.due);
+    const sql = host.sql();
+    const scheduledWork = sql.exec<{ due: number | null }>(
+      `SELECT MIN(due) AS due FROM (
+         SELECT MIN(next_attempt_at) AS due FROM app_webhook_deliveries
+         UNION ALL SELECT NULLIF(MIN(next_due_at), 0) FROM schedules WHERE enabled = 1
+         UNION ALL SELECT NULLIF(MIN(lease_expires_at), 0) FROM vm_session
+       )`,
+    ).one().due;
+    if (scheduledWork !== null) candidates.push(scheduledWork);
     if (host.hasReconcilablePendingChannelReplies()) candidates.push(now);
 
-    const reportDue = runReportDueAt(host.sql());
+    const reportDue = runReportDueAt(sql);
     if (reportDue !== null) candidates.push(reportDue);
-    const settlementDue = settlementDueAt(host.sql());
+    const settlementDue = settlementDueAt(sql);
     if (settlementDue !== null) candidates.push(settlementDue);
     // A terminal run with no charge-owed row yet is reconciled by the next tick (each tick stamps a batch).
-    if (hasUnreconciledRuns(host.sql())) candidates.push(now + 1_000);
-    const parentNotifyDue = host.parentNotificationsExist() ? parentNotificationDueAt(host.sql()) : null;
+    if (hasUnreconciledRuns(sql)) candidates.push(now + 1_000);
+    const parentNotifyDue = host.parentNotificationsExist() ? parentNotificationDueAt(sql) : null;
     if (parentNotifyDue !== null) candidates.push(parentNotifyDue);
     // A parked run's watch resumes after its deadline, so a wake that never comes is still reported.
     const parkedDue = host.parkedWaitsExist()
-      ? host.sql()
+      ? sql
           .exec<{ until_at: number }>(`SELECT until_at FROM parked_waits WHERE until_at > 0 ORDER BY until_at LIMIT 1`)
           .toArray()[0]?.until_at
       : undefined;
     if (parkedDue !== undefined) candidates.push(parkedDue + PARK_WATCH_GRACE_MS);
 
-    const schedRows = host.sql()
-      .exec<{ next_due_at: number }>(
-        `SELECT MIN(next_due_at) AS next_due_at FROM schedules WHERE enabled = 1`,
-      )
-      .toArray();
-    if (schedRows[0]?.next_due_at) {
-      candidates.push(Number(schedRows[0].next_due_at));
-    }
-
     // Input expiry is pi's: its parked call's `until` is the pi:sleep job, so no inputs term here.
-
-    const vmRows = host.sql()
-      .exec<{ lease_expires_at: number }>(
-        `SELECT MIN(lease_expires_at) AS lease_expires_at FROM vm_session`,
-      )
-      .toArray();
-    if (vmRows[0]?.lease_expires_at) {
-      candidates.push(Number(vmRows[0].lease_expires_at));
-    }
 
     if (cfg.dreaming?.enabled && cfg.dreaming.idleSeconds > 0) {
       const due = yield* dreamDueAt(cfg.dreaming.idleSeconds);
@@ -405,26 +402,7 @@ export function makeAgentMaintenance(host: AgentMaintenanceHost) {
 
   const hasDuePeriodicWork = Effect.fn("AgentAlarm.hasDueWork")(function*(now: number, cfg: AgentConfig) {
     const sql = host.sql();
-    if (
-      sql.exec(`SELECT 1 FROM vm_session WHERE lease_expires_at <= ?1 LIMIT 1`, now).toArray()
-        .length > 0
-    ) {
-      return true;
-    }
-    if (
-      sql
-        .exec(`SELECT 1 FROM schedules WHERE enabled = 1 AND next_due_at <= ?1 LIMIT 1`, now)
-        .toArray().length > 0
-    ) {
-      return true;
-    }
-    if (
-      sql
-        .exec(`SELECT 1 FROM app_webhook_deliveries WHERE next_attempt_at <= ?1 LIMIT 1`, now)
-        .toArray().length > 0
-    ) {
-      return true;
-    }
+    if (scheduledWorkChecks.some(query => sql.exec(query, now).toArray().length > 0)) return true;
     if (host.hasReconcilablePendingChannelReplies()) return true;
     if (sql.exec("SELECT 1 FROM run_reports WHERE next_attempt_at <= ? LIMIT 1", now).toArray().length) return true;
     if (hasDueSettlement(sql, now)) return true;
@@ -434,7 +412,7 @@ export function makeAgentMaintenance(host: AgentMaintenanceHost) {
     }
     if (
       !host.activeRunId() &&
-      hasQueuedRun(host.sql()) &&
+      hasQueuedRun(sql) &&
       sql
         .exec(`SELECT 1 FROM runs WHERE status = 'input_required' AND batched_into IS NULL LIMIT 1`)
         .toArray().length === 0
@@ -449,22 +427,12 @@ export function makeAgentMaintenance(host: AgentMaintenanceHost) {
     return compaction?.enoughTokens === true && compaction.dueAt <= now;
   });
 
-  const invalidRequest = (message: string) => new BadRequestError({ code: "invalid_request", message });
+  const invalidRequest = (message: string) => new ApiError(400, "invalid_request", message);
 
-  const list = Effect.fn("AgentSchedules.list")(function*() {
-    yield* Effect.sync(host.ensureSql);
-    const rows = host.sql()
-      .exec<{
-        id: string;
-        interval_seconds: number | null;
-        cron_expr: string | null;
-        time_zone: string | null;
-        prompt: string;
-        next_due_at: number;
-        enabled: number;
-      }>(`SELECT * FROM schedules ORDER BY next_due_at ASC`)
-      .toArray();
-    const schedules: ScheduleRecord[] = rows.map((r) => ({
+  async function listSchedules(): Promise<{ schedules: ScheduleRecord[] }> {
+    host.ensureSql();
+    const rows = host.sql().exec<ScheduleRow>(`SELECT * FROM schedules ORDER BY next_due_at ASC`).toArray();
+    return { schedules: rows.map((r) => ({
       id: r.id,
       intervalSeconds: r.interval_seconds,
       cronExpr: r.cron_expr,
@@ -472,15 +440,14 @@ export function makeAgentMaintenance(host: AgentMaintenanceHost) {
       prompt: r.prompt,
       nextDueAt: r.next_due_at,
       enabled: Boolean(r.enabled),
-    }));
-    return { schedules };
-  });
+    })) };
+  }
 
-  const create = Effect.fn("AgentSchedules.create")(function*(body: CreateScheduleInput) {
+  async function createSchedule(body: CreateScheduleInput): Promise<ScheduleRecord> {
     host.assertNotDeleting();
     host.ensureSql();
     const prompt = body.prompt?.trim();
-    if (!prompt) return yield* invalidRequest("`prompt` is required for schedule");
+    if (!prompt) throw invalidRequest("`prompt` is required for schedule");
     const intervalSeconds =
       typeof body.intervalSeconds === "number" && body.intervalSeconds > 0
         ? Math.floor(body.intervalSeconds)
@@ -489,7 +456,7 @@ export function makeAgentMaintenance(host: AgentMaintenanceHost) {
       (body.cron !== undefined && typeof body.cron !== "string") ||
       (body.cronExpr !== undefined && typeof body.cronExpr !== "string")
     ) {
-      return yield* invalidRequest("`cron`/`cronExpr` must be a string");
+      throw invalidRequest("`cron`/`cronExpr` must be a string");
     }
     const rawCron = (body.cronExpr ?? body.cron)?.trim() || null;
     const cronExpr = rawCron ? validateCronExpression(rawCron) : null;
@@ -498,12 +465,12 @@ export function makeAgentMaintenance(host: AgentMaintenanceHost) {
     if (body.runAt !== undefined && body.runAt !== null && body.runAt !== "") {
       const ms = typeof body.runAt === "number" ? body.runAt : Date.parse(body.runAt);
       if (!Number.isFinite(ms) || ms <= 0) {
-        return yield* invalidRequest("`runAt` must be a valid ISO timestamp or Unix ms");
+        throw invalidRequest("`runAt` must be a valid ISO timestamp or Unix ms");
       }
       parsedRunAt = Math.floor(ms);
     }
     if (!intervalSeconds && !cronExpr && parsedRunAt === null) {
-      return yield* invalidRequest("Provide `intervalSeconds`, `cron`/`cronExpr`, or `runAt`");
+      throw invalidRequest("Provide `intervalSeconds`, `cron`/`cronExpr`, or `runAt`");
     }
 
     const id = body.id?.trim() || randomId("sch", 6);
@@ -511,7 +478,7 @@ export function makeAgentMaintenance(host: AgentMaintenanceHost) {
     const nextDueAt =
       parsedRunAt !== null && !intervalSeconds && !cronExpr
         ? parsedRunAt
-        : computeNextScheduleDue(intervalSeconds, cronExpr, (yield* Clock.currentTimeMillis), timeZone);
+        : computeNextScheduleDue(intervalSeconds, cronExpr, Date.now(), timeZone);
     host.sql().exec(
       `INSERT INTO schedules (id, interval_seconds, cron_expr, time_zone, prompt, next_due_at, enabled)
        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -530,7 +497,7 @@ export function makeAgentMaintenance(host: AgentMaintenanceHost) {
       nextDueAt,
       enabled ? 1 : 0,
     );
-    yield* Effect.promise(() => host.scheduleNextAlarm());
+    await host.scheduleNextAlarm();
     return {
       id,
       intervalSeconds,
@@ -540,27 +507,21 @@ export function makeAgentMaintenance(host: AgentMaintenanceHost) {
       nextDueAt,
       enabled,
     };
-  });
+  }
 
-  const remove = Effect.fn("AgentSchedules.delete")(function*(scheduleId: string) {
+  async function deleteSchedule(scheduleId: string): Promise<{ deleted: true }> {
     host.ensureSql();
     host.sql().exec(`DELETE FROM schedules WHERE id = ?1`, scheduleId);
-    yield* Effect.promise(() => host.scheduleNextAlarm());
-    return { deleted: true as const };
-  });
+    await host.scheduleNextAlarm();
+    return { deleted: true };
+  }
 
   const fireDueSchedules = Effect.fn("AgentSchedules.fireDue")(function*(
     now: number, agentId: string, stopping: () => boolean,
   ) {
     const sql = host.sql();
-    const dueSchedules = sql.exec<{
-      id: string;
-      interval_seconds: number | null;
-      cron_expr: string | null;
-      time_zone: string | null;
-      prompt: string;
-    }>(
-      `SELECT id, interval_seconds, cron_expr, time_zone, prompt FROM schedules WHERE enabled = 1 AND next_due_at <= ?1`, now,
+    const dueSchedules = sql.exec<ScheduleRow>(
+      `SELECT * FROM schedules WHERE enabled = 1 AND next_due_at <= ?1`, now,
     ).toArray();
 
     for (const sch of dueSchedules) {
@@ -608,9 +569,9 @@ export function makeAgentMaintenance(host: AgentMaintenanceHost) {
     hasDuePeriodicWork: (now: number, cfg: AgentConfig) => Effect.runPromise(hasDuePeriodicWork(now, cfg)),
     reportStalledRuns,
     fireDueSchedules,
-    listSchedules: (): Promise<{ schedules: ScheduleRecord[] }> => Effect.runPromise(list()),
-    createSchedule: (body: CreateScheduleInput): Promise<ScheduleRecord> => runApiEffect(create(body)),
-    deleteSchedule: (scheduleId: string): Promise<{ deleted: true }> => Effect.runPromise(remove(scheduleId)),
+    listSchedules,
+    createSchedule,
+    deleteSchedule,
     get idleFailure() { return failures.idle_compact; },
   };
 }

@@ -47,9 +47,8 @@ import {
   type ModelRef,
 } from "@earendil-works/pi-durable";
 import { recordCamelRunAnalytics, type AnalyticsTarget } from "../analytics.ts";
-import { domainFailure, legacy, runLegacy } from "../api/support.ts";
 import { randomId } from "../crypto.ts";
-import { BadRequestError, fromApiError, ProviderError, toApiError, type DomainError } from "../effect/errors.ts";
+import { domainFailure, fromPromise, ProviderError, runLegacy, toApiError, unwrapDomainError } from "../effect/errors.ts";
 import { FILE_LIMITS } from "../lib/limits.ts";
 import { DEFAULT_VM_SIZE, vmUsdPerSecond, type VmSize } from "../lib/vm-size.ts";
 import { lookupJevCost } from "../decision-classifiers.ts";
@@ -298,11 +297,6 @@ export function calculatePiCostUsd(
 }
 
 /**
- * True when the model has a real price: pi-ai's bundled metadata or `V2_MODEL_CATALOG`. `mock` is free by design.
- * `calculatePiCostUsd` still falls back to $0.50/$2 per Mtok for anything else, which is fine for BYOK (billed $0)
- * but a billing hole on the platform key, so platform-billed admission uses `assertPlatformModelPriced`.
- */
-/**
  * How a platform-billed call to the model is priced:
  * - `priced`: a positive token price (pi-ai, the static catalog or OpenRouter's table);
  * - `free`: genuinely free, only an `openrouter/...:free` id whose price is 0 in the catalog and in OpenRouter's live
@@ -353,12 +347,19 @@ export interface ResponseCost {
   unknown?: true;
 }
 
+/** pi-ai reports uncached input. CamelRun counts cached tokens in total input. */
+export function responseTokens(usage: Usage | undefined) {
+  const cacheReadTokens = usage?.cacheRead ?? 0;
+  const cacheWriteTokens = usage?.cacheWrite ?? 0;
+  return {
+    inputTokens: (usage?.input ?? 0) + cacheReadTokens + cacheWriteTokens,
+    outputTokens: usage?.output ?? 0,
+    cacheReadTokens,
+    cacheWriteTokens,
+  };
+}
+
 export function responseCost(rawModel: string, message: AssistantMessage): ResponseCost {
-  const uncachedInputTokens = message.usage?.input ?? 0;
-  const outputTokens = message.usage?.output ?? 0;
-  const cacheReadTokens = message.usage?.cacheRead ?? 0;
-  const cacheWriteTokens = message.usage?.cacheWrite ?? 0;
-  const inputTokens = uncachedInputTokens + cacheReadTokens + cacheWriteTokens;
   const reportedCost = message.usage?.cost?.total ?? 0;
   const providerBilled = message.provider === "openrouter" && message.usage?.cost?.totalFromProvider === true;
   // A mock model's cost is the one it reports (mockCostPerCallUsd in tests).
@@ -370,6 +371,7 @@ export function responseCost(rawModel: string, message: AssistantMessage): Respo
   }
   if (providerBilled && !lookupCatalogModel(VIRTUAL_MODEL_ALIASES[rawModel] ?? rawModel)) return { costUsd: reportedCost };
   if (status === "unknown") return { costUsd: 0, unknown: true };
+  const { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens } = responseTokens(message.usage);
   return { costUsd: calculatePiCostUsd(rawModel, inputTokens, outputTokens, 0, cacheReadTokens, cacheWriteTokens) };
 }
 
@@ -387,20 +389,11 @@ export function owePendingModelCost(
   tenantId: string,
   input: { refId: string; model: string; generationId: string | null; note: string; agentId?: string; actor?: string },
 ): Promise<void> {
-  return runLegacy(legacy(() => tenantStub(env, tenantId).owePendingCost(input)).pipe(Effect.asVoid));
+  return runLegacy(fromPromise(() => tenantStub(env, tenantId).owePendingCost(input)).pipe(Effect.asVoid));
 }
 
 /** Refuse a cost_reported model on platform credits while an earlier call's cost for it is unresolved. */
-export function assertModelCostResolved(
-  env: Env,
-  tenantId: string,
-  rawModel: string,
-  isByok: boolean,
-): Promise<void> {
-  return runLegacy(assertModelCostResolvedEffect(env, tenantId, rawModel, isByok));
-}
-
-export const assertModelCostResolvedEffect = Effect.fn("Models.assertCostResolved")(function*(
+export const assertModelCostResolved = Effect.fn("Models.assertCostResolved")(function*(
   env: Env,
   tenantId: string,
   rawModel: string,
@@ -410,7 +403,7 @@ export const assertModelCostResolvedEffect = Effect.fn("Models.assertCostResolve
   const ref = yield* Effect.try({ try: () => parsePiModelRef(rawModel, env), catch: domainFailure });
   const model = `${ref.provider}/${ref.modelId}`;
   if (modelPriceStatus(model) !== "cost_reported") return;
-  yield* legacy(() => tenantStub(env, tenantId).assertModelCostResolved(model));
+  yield* fromPromise(() => tenantStub(env, tenantId).assertModelCostResolved(model));
 });
 
 /**
@@ -483,32 +476,30 @@ export function getProviderLookupCandidates(
     return { isMock: true, modelId: model, explicitProvider: null, candidates: [] };
   }
 
-  let explicitProvider: string | null = null;
-  let modelId = model;
-  const slashIdx = model.indexOf("/");
-  if (slashIdx > 0) {
-    explicitProvider = model.slice(0, slashIdx).toLowerCase();
-    modelId = model.slice(slashIdx + 1);
-  }
-
-  let candidates: string[];
-  if (explicitProvider === "azure" && isUnscopedPlatformAzureModel(modelId, keyScope)) {
-    candidates = [];
-  } else {
-    candidates = credentialProviders(explicitProvider ?? inferModelProvider(modelId) ?? "openai");
-  }
+  const { provider: explicitProvider, modelId } = splitModelRef(model);
+  const candidates = explicitProvider === "azure" && isUnscopedPlatformAzureModel(modelId, keyScope)
+    ? []
+    : credentialProviders(explicitProvider ?? inferModelProvider(modelId) ?? "openai");
   return { isMock: false, modelId, explicitProvider, candidates };
 }
 
+const CANONICAL_PROVIDERS: ReadonlyMap<string, string> = new Map([
+  ["google", "gemini"],
+  ["openai-responses", "openai"],
+]);
+const PROVIDER_ALIASES = new Map([...CANONICAL_PROVIDERS].map(([alias, id]) => [id, alias] as const));
+
 // Ordered lookups keep a directly configured key ahead of its older provider spelling.
 function credentialProviders(provider: string): string[] {
-  switch (provider) {
-    case "google": return ["google", "gemini"];
-    case "gemini": return ["gemini", "google"];
-    case "openai-responses": return ["openai-responses", "openai"];
-    case "openai": return ["openai", "openai-responses"];
-    default: return [provider];
-  }
+  const alternate = CANONICAL_PROVIDERS.get(provider) ?? PROVIDER_ALIASES.get(provider);
+  return alternate ? [provider, alternate] : [provider];
+}
+
+function splitModelRef(model: string): { provider: string | null; modelId: string } {
+  const slash = model.indexOf("/");
+  return slash > 0
+    ? { provider: model.slice(0, slash).toLowerCase(), modelId: model.slice(slash + 1) }
+    : { provider: null, modelId: model };
 }
 
 function inferModelProvider(modelId: string): string | undefined {
@@ -573,32 +564,16 @@ export function prefetchedCredentialsFor(
  * Resolves BYOK and, for platform-billed `openrouter/<id>` models outside the static catalog, warms the OpenRouter
  * price table so the sync price helpers (`hasKnownModelPrice`, `calculatePiCostUsd`, `getModelContextWindow`) work.
  */
-export function resolveTenantByokProvider(
+export async function resolveTenantByokProvider(
   env: Env,
   tenantId: string,
   rawModel: string,
   prefetchedProvider?: PrefetchedProvider,
   keyScope?: string | null,
-): Promise<{
-  isByok: boolean;
-  prefetchedProvider: PrefetchedProvider;
-}> {
-  return runLegacy(resolveTenantByokProviderEffect(env, tenantId, rawModel, prefetchedProvider, keyScope));
-}
-
-export const resolveTenantByokProviderEffect = Effect.fn("Models.resolveTenantByokProvider")(function*(
-  env: Env,
-  tenantId: string,
-  rawModel: string,
-  prefetchedProvider?: PrefetchedProvider,
-  keyScope?: string | null,
-) {
+): Promise<{ isByok: boolean; prefetchedProvider: PrefetchedProvider }> {
   const normScope = keyScope?.trim() || null;
   const concrete = concreteModelId(rawModel, env);
-  const { isMock, candidates } = yield* Effect.try({
-    try: () => getProviderLookupCandidates(env, concrete, normScope),
-    catch: domainFailure,
-  });
+  const { isMock, candidates } = getProviderLookupCandidates(env, concrete, normScope);
   let prefetched: PrefetchedProvider = undefined;
   if (!isMock) {
     if (candidates.length) prefetched = acceptPrefetchedProvider(env, concrete, normScope, prefetchedProvider);
@@ -607,7 +582,11 @@ export const resolveTenantByokProviderEffect = Effect.fn("Models.resolveTenantBy
       if (candidates.length) {
         const stub = tenantStub(env, tenantId);
         for (const candidate of candidates) {
-          credentials = yield* legacy(() => stub.getProviderSecret(candidate, normScope));
+          try {
+            credentials = await stub.getProviderSecret(candidate, normScope);
+          } catch (cause) {
+            throw unwrapDomainError(domainFailure(cause));
+          }
           if (credentials) break;
         }
       }
@@ -615,9 +594,9 @@ export const resolveTenantByokProviderEffect = Effect.fn("Models.resolveTenantBy
     }
   }
   const isByok = hasByokCredentials(prefetched?.credentials);
-  if (!isByok) yield* Effect.promise(() => warmOpenRouterPrice(rawModel));
+  if (!isByok) await warmOpenRouterPrice(rawModel);
   return { isByok, prefetchedProvider: prefetched };
-});
+}
 
 /** Warm the OpenRouter price table when `rawModel` is an uncatalogued `openrouter/<id>`. Never throws. */
 export async function warmOpenRouterPrice(rawModel: string): Promise<void> {
@@ -750,18 +729,8 @@ export function parsePiModelRef(
     };
   }
 
-  const slashIdx = expanded.indexOf("/");
-  if (slashIdx > 0) {
-    const rawProvider = expanded.slice(0, slashIdx).toLowerCase();
-    const modelId = expanded.slice(slashIdx + 1);
-    const provider =
-      rawProvider === "google"
-        ? "gemini"
-        : rawProvider === "openai-responses"
-          ? "openai"
-          : rawProvider;
-    return { provider, modelId };
-  }
+  const { provider: explicitProvider, modelId } = splitModelRef(expanded);
+  if (explicitProvider) return { provider: CANONICAL_PROVIDERS.get(explicitProvider) ?? explicitProvider, modelId };
 
   const provider = inferModelProvider(expanded) ?? (Object.hasOwn(OPENAI_MODELS, expanded) ? "openai" : undefined);
   if (provider) return { provider, modelId: expanded };
@@ -871,38 +840,24 @@ function buildFallbackModel(
   const model = { id: modelId, name: modelId, api, provider, baseUrl };
   const cat = lookupCatalogModel(`${provider}/${modelId}`);
   const dyn = cat || provider !== "openrouter" ? undefined : getDynamicOpenRouterPrice(modelId);
-  if (dyn) {
+  const listed = cat ?? dyn;
+  const cost = cat?.cost ?? dyn;
+  if (listed && cost) {
+    const catalogInput = cat?.input.filter((m): m is "text" | "image" => m === "text" || m === "image");
+    const thinkingLevelMap = cat && catalogThinkingLevelMap(cat.id);
     return {
       ...model,
-      reasoning: dyn.reasoning,
-      input: dyn.inputModalities,
-      cost: {
-        input: dyn.input,
-        output: dyn.output,
-        cacheRead: dyn.cacheRead,
-        cacheWrite: dyn.cacheWrite,
-        ...(dyn.tiers ? { tiers: dyn.tiers } : {}),
-      },
-      contextWindow: dyn.contextWindow,
-      maxTokens: Math.min(dyn.maxTokens, dyn.contextWindow),
-    };
-  }
-  if (cat) {
-    const inputModalities = cat.input.filter((m): m is "text" | "image" => m === "text" || m === "image");
-    const thinkingLevelMap = catalogThinkingLevelMap(cat.id);
-    return {
-      ...model,
-      reasoning: cat.reasoning,
+      reasoning: listed.reasoning,
       ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
-      input: inputModalities.length > 0 ? inputModalities : ["text"],
+      input: dyn?.inputModalities ?? (catalogInput?.length ? catalogInput : ["text"]),
       cost: {
-        input: cat.cost.input,
-        output: cat.cost.output,
-        cacheRead: cat.cost.cacheRead ?? 0,
-        cacheWrite: cat.cost.cacheWrite ?? 0,
-        ...(cat.cost.tiers
+        input: cost.input,
+        output: cost.output,
+        cacheRead: cost.cacheRead ?? 0,
+        cacheWrite: cost.cacheWrite ?? 0,
+        ...(cost.tiers
           ? {
-              tiers: cat.cost.tiers.map((t) => ({
+              tiers: cost.tiers.map((t) => ({
                 inputTokensAbove: t.inputTokensAbove,
                 input: t.input,
                 output: t.output,
@@ -912,8 +867,8 @@ function buildFallbackModel(
             }
           : {}),
       },
-      contextWindow: cat.contextWindow,
-      maxTokens: cat.maxTokens,
+      contextWindow: listed.contextWindow,
+      maxTokens: dyn ? Math.min(dyn.maxTokens, dyn.contextWindow) : listed.maxTokens,
     };
   }
   if (declared) {
@@ -938,13 +893,14 @@ function buildFallbackModel(
 }
 
 /** The requested model, or model_context_unknown: an unknown model is never run on guessed limits. */
-function requireKnownModel(model: Model<Api> | undefined, provider: string, modelId: string) {
-  if (model) return Effect.succeed(model);
-  return Effect.fail(new BadRequestError({
-    code: "model_context_unknown",
-    message: `Model '${provider}/${modelId}' is not in the catalog and has no declared context window; declare it in your ` +
+function requireKnownModel(model: Model<Api> | undefined, provider: string, modelId: string): Model<Api> {
+  if (model) return model;
+  throw new ApiError(
+    400,
+    "model_context_unknown",
+    `Model '${provider}/${modelId}' is not in the catalog and has no declared context window; declare it in your ` +
       `provider's \`models\` (contextWindow, maxTokens), or pick one from GET /v2/models`,
-  }));
+  );
 }
 
 type ProviderAuth = { apiKey?: string; headers?: Record<string, string>; baseUrl?: string };
@@ -1945,17 +1901,11 @@ export interface BuildPiModelsOptions extends ModelAnalyticsContext {
   blockedImages?: BlockedImagesStore;
 }
 
-type PiModels = MutableModels & {
+export type PiModelsRegistry = MutableModels & {
   usesTenantKey(provider: string, modelId: string): Promise<boolean>;
 };
 
-export function buildPiModels(options: BuildPiModelsOptions): Promise<PiModels> {
-  return runLegacy(buildPiModelsEffect(options));
-}
-
-export const buildPiModelsEffect = Effect.fn("Models.buildPiModels")(function*(
-  options: BuildPiModelsOptions,
-): Effect.fn.Return<PiModels, DomainError> {
+export async function buildPiModels(options: BuildPiModelsOptions): Promise<PiModelsRegistry> {
   const { env, tenantId } = options;
   const imageStorage: RequestImageStorage = {
     tenantId,
@@ -1970,12 +1920,10 @@ export const buildPiModelsEffect = Effect.fn("Models.buildPiModels")(function*(
   };
   const normScope = options.keyScope?.trim() || null;
   const prefetched = options.prefetchedCredentials ?? {};
-  const requestedRef = options.rawModel
-    ? yield* Effect.try({ try: () => parsePiModelRef(options.rawModel, env), catch: domainFailure })
-    : null;
+  const requestedRef = options.rawModel ? parsePiModelRef(options.rawModel, env) : null;
   // A model its provider retired never gets a request (see also the per-request check in wrapStreamsWithOverrides).
   const requestedRetirement = requestedRef ? modelRetirement(`${requestedRef.provider}/${requestedRef.modelId}`) : undefined;
-  if (requestedRetirement) return yield* fromApiError(modelRetiredError(requestedRetirement));
+  if (requestedRetirement) throw modelRetiredError(requestedRetirement);
 
   const lookupSecret: ProviderCredentialLookup = async (provider, scope) => {
     if (Object.prototype.hasOwnProperty.call(prefetched, provider)) {
@@ -2001,16 +1949,20 @@ export const buildPiModelsEffect = Effect.fn("Models.buildPiModels")(function*(
     const cached = secretCache.get(provider);
     if (cached) return cached;
     // Core models parse to these canonical providers. Custom registrations keep their exact key id.
-    const fallback = provider === "gemini" || provider === "openai" ? credentialProviders(provider)[1] : undefined;
+    const fallback = PROVIDER_ALIASES.get(provider);
     const primary = lookupSecret(provider, normScope);
     const promise = fallback ? primary.then((secret) => secret ?? lookupSecret(fallback, normScope)) : primary;
     secretCache.set(provider, promise);
     return promise;
   };
 
+  const loadSecret = (provider: string) => getSecret(provider).catch((cause) => {
+    throw unwrapDomainError(domainFailure(cause));
+  });
+
   const eagerSecret = (provider: string): Promise<ProviderCredentials | null> => {
     if (requestedRef?.provider === provider || credentialProviders(provider).some((id) => Object.hasOwn(prefetched, id))) {
-      return getSecret(provider);
+      return loadSecret(provider);
     }
     return Promise.resolve(null);
   };
@@ -2027,7 +1979,7 @@ export const buildPiModelsEffect = Effect.fn("Models.buildPiModels")(function*(
 
   // Mock models are canned test output: refused on a production runtime (unless ALLOW_MOCK_MODELS=1).
   if (requestedRef?.provider === "mock") {
-    yield* legacy(() => assertMockModelAllowed(env, `mock/${requestedRef.modelId}`, () => tenantStub(env, tenantId).mockModelsAllowed()));
+    await assertMockModelAllowed(env, `mock/${requestedRef.modelId}`, () => tenantStub(env, tenantId).mockModelsAllowed());
   }
 
   const models = createModels();
@@ -2047,7 +1999,7 @@ export const buildPiModelsEffect = Effect.fn("Models.buildPiModels")(function*(
     const azureByok =
       requestedAzureId && isUnscopedPlatformAzureModel(requestedAzureId, normScope)
         ? null
-        : yield* legacy(() => eagerSecret("azure"));
+        : await eagerSecret("azure");
     const azureCatalogModels: Model<Api>[] = Object.values(AZURE_MODELS).map((m) => {
       const cfg = resolveAzurePlatformConfig(env, m.id, { byok: azureByok, keyScope: normScope });
       return {
@@ -2065,7 +2017,7 @@ export const buildPiModelsEffect = Effect.fn("Models.buildPiModels")(function*(
         keyScope: normScope,
       });
       azureCatalogModels.push(
-        yield* requireKnownModel(
+        requireKnownModel(
           buildFallbackModel(
             "azure",
             requestedRef.modelId,
@@ -2162,9 +2114,9 @@ export const buildPiModelsEffect = Effect.fn("Models.buildPiModels")(function*(
       apis: ["openai-codex-responses"],
     },
   ] as const) {
-    const initialByok = yield* legacy(() => eagerSecret(id));
+    const initialByok = await eagerSecret(id);
     if (id === "openrouter" && requestedRef?.provider === id) {
-      yield* Effect.promise(() => warmOpenRouterPrice(`openrouter/${requestedRef.modelId}`));
+      await warmOpenRouterPrice(`openrouter/${requestedRef.modelId}`);
     }
     const codex = id === "openai-codex";
     const defaults = OPENAI_COMPAT_DEFAULTS[id]!;
@@ -2191,7 +2143,7 @@ export const buildPiModelsEffect = Effect.fn("Models.buildPiModels")(function*(
     if (requestedRef?.provider === id && !list.some((m) => m.id === requestedRef.modelId)) {
       const modelId = requestedRef.modelId;
       const fallback = buildFallbackModel(id, modelId, modelApi, baseUrl, initialByok?.models?.[modelId]);
-      list.push(yield* requireKnownModel(fallback, id, modelId));
+      list.push(requireKnownModel(fallback, id, modelId));
     }
 
     const resolveCredentials = async () => {
@@ -2225,7 +2177,7 @@ export const buildPiModelsEffect = Effect.fn("Models.buildPiModels")(function*(
   }
   for (const providerId of extraProviders) {
     if (coreProviders.has(providerId)) continue;
-    const byok = yield* legacy(() => getSecret(providerId));
+    const byok = await loadSecret(providerId);
     const defaults = OPENAI_COMPAT_DEFAULTS[providerId];
     if (!byok && !defaults) continue;
     const bedrockRuntime = providerId === "amazon-bedrock" && !byok?.apiStyle
@@ -2250,7 +2202,7 @@ export const buildPiModelsEffect = Effect.fn("Models.buildPiModels")(function*(
     for (const id of modelIds) {
       const built = buildFallbackModel(providerId, id, api, baseUrl, byok?.models?.[id]);
       if (requestedRef?.provider === providerId && requestedRef.modelId === id) {
-        list.push(yield* requireKnownModel(built, providerId, id));
+        list.push(requireKnownModel(built, providerId, id));
       } else if (built) {
         list.push(built);
       }
@@ -2278,7 +2230,7 @@ export const buildPiModelsEffect = Effect.fn("Models.buildPiModels")(function*(
       return hasByokCredentials(await getSecret(provider));
     },
   });
-});
+}
 
 // ---- `beforeProviderRequest` Hook (outputSchema, OpenRouter privacy) ----
 
@@ -2410,13 +2362,11 @@ function addUsage(a: Usage | undefined, b: Usage): Usage {
 }
 
 function meteredResponse(ref: { provider: string; modelId: string }, message: AssistantMessage): MeteredResponse {
-  const uncachedInput = message.usage?.input ?? 0;
-  const cacheReadTokens = message.usage?.cacheRead ?? 0;
-  const cacheWriteTokens = message.usage?.cacheWrite ?? 0;
+  const { inputTokens, outputTokens, cacheReadTokens } = responseTokens(message.usage);
   const cost = responseCost(`${ref.provider}/${ref.modelId}`, message);
   return {
-    inputTokens: uncachedInput + cacheReadTokens + cacheWriteTokens,
-    outputTokens: message.usage?.output ?? 0,
+    inputTokens,
+    outputTokens,
     cacheReadTokens,
     costUsd: cost.costUsd,
     ...(cost.pending ? { costPending: cost.pending } : {}),

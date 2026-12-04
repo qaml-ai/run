@@ -1,9 +1,9 @@
-import * as Effect from "effect/Effect";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import { assertPlatformFunds, requestsDefaultModel } from "./starter-credit.ts";
 import { withFundingReport } from "./funding-guard.ts";
 import type { ImageContent, Message as PiAiMessage, TextContent, ToolResultMessage } from "@earendil-works/pi-ai";
+import { runLegacy } from "./effect/errors.ts";
 import { randomId } from "./crypto.ts";
 import { EGRESS_DEADLINES, readResponseBytesBounded, withDeadline } from "./lib/egress.ts";
 import { composeInstructionsWithLanguage, languageInput } from "./lib/language.ts";
@@ -109,34 +109,21 @@ export async function executeStatelessRun(
   onCacheRead?: (tokens: number) => void,
   defaultModel?: string,
 ) {
-  return Effect.runPromise(runStateless(env, tenantId, body, signal, confirmUsage, onCacheRead, defaultModel));
+  const prepared = await prepareStatelessRun(env, tenantId, body, defaultModel);
+  return runStatelessSteps(env, tenantId, body, prepared, signal, confirmUsage, onCacheRead);
 }
 
-const io = <A>(run: () => PromiseLike<A>) =>
-  Effect.tryPromise({ try: async () => run(), catch: (cause) => cause });
-const attempt = <A>(run: () => A) => Effect.try({ try: run, catch: (cause) => cause });
-
-const prepareStatelessRun = Effect.fn("StatelessRun.prepare")(function*(
-  env: Env, tenantId: string, body: StatelessRunInput, defaultModel?: string,
-) {
-  const { parsedImages, effectiveInstructions } = yield* attempt(() => {
-    if (!isString(body.input)) {
-      throw new ApiError(400, "invalid_request", "`input` must be a string");
-    }
-    const language = body.language !== undefined ? languageInput(body.language) : null;
-    return {
-      parsedImages: parseStatelessRunImages(body.images),
-      effectiveInstructions: composeInstructionsWithLanguage(body.instructions, language) ?? undefined,
-    };
-  });
+async function prepareStatelessRun(env: Env, tenantId: string, body: StatelessRunInput, defaultModel?: string) {
+  if (!isString(body.input)) throw new ApiError(400, "invalid_request", "`input` must be a string");
+  const language = body.language !== undefined ? languageInput(body.language) : null;
+  const parsedImages = parseStatelessRunImages(body.images);
+  const effectiveInstructions = composeInstructionsWithLanguage(body.instructions, language) ?? undefined;
   const runId = randomId("run", 8);
   const tenant = getTenantStub(env, tenantId);
-  yield* io(() => tenant.admitAbuseRun(runId));
+  await tenant.admitAbuseRun(runId);
   const useDefault = requestsDefaultModel(body.model);
-  const profile = useDefault && !defaultModel ? yield* io(() => tenant.getProfile()) : undefined;
-  const model = yield* attempt(() =>
-    concreteModelId(useDefault ? defaultModel ?? profile?.effectiveDefaultModel ?? profile?.defaultModel : body.model, env),
-  );
+  const profile = useDefault && !defaultModel ? await tenant.getProfile() : undefined;
+  const model = concreteModelId(useDefault ? defaultModel ?? profile?.effectiveDefaultModel ?? profile?.defaultModel : body.model, env);
   const parsedMaxSteps =
     body.maxSteps !== undefined && body.maxSteps !== null ? Number(body.maxSteps) : Number.NaN;
   const maxSteps = Number.isFinite(parsedMaxSteps)
@@ -146,14 +133,14 @@ const prepareStatelessRun = Effect.fn("StatelessRun.prepare")(function*(
   if (body.spendLimitUsd !== undefined && body.spendLimitUsd !== null) {
     const parsedSpendLimit = Number(body.spendLimitUsd);
     if (!Number.isFinite(parsedSpendLimit) || parsedSpendLimit < 0) {
-      return yield* Effect.fail(new ApiError(400, "invalid_request", "`spendLimitUsd` must be a finite non-negative number"));
+      throw new ApiError(400, "invalid_request", "`spendLimitUsd` must be a finite non-negative number");
     }
     if (parsedSpendLimit <= 0) {
-      return yield* Effect.fail(new ApiError(
+      throw new ApiError(
         402,
         "spend_limit_exceeded",
         `Run spend limit exceeded ($0.000000 >= $${parsedSpendLimit.toFixed(6)})`,
-      ));
+      );
     }
     spendLimitUsd = parsedSpendLimit;
   }
@@ -162,51 +149,36 @@ const prepareStatelessRun = Effect.fn("StatelessRun.prepare")(function*(
   // MONEY: admission, exactly as an agent run (`executeRun`). A BYOK tenant's own key is resolved once here and
   // handed to the model loop, so the run can never fall back to a platform key; a platform-paid run needs a
   // positive balance (a charge may still take it negative: no holds, by policy).
-  const ref = yield* attempt(() => parsePiModelRef(model, env));
+  const ref = parsePiModelRef(model, env);
   // Before any key lookup or charge: a retired model is refused (400 model_retired), not run as another.
-  yield* attempt(() => assertModelNotRetired(model, env));
+  assertModelNotRetired(model, env);
   let isByok = false;
   let admittedBalanceUsd: number | null = null;
   let prefetchedCredentials: Record<string, ProviderCredentials | null> | undefined;
   if (ref.provider !== "mock") {
-    const resolved = yield* io(() => resolveTenantByokProvider(env, tenantId, model, undefined, null));
+    const resolved = await resolveTenantByokProvider(env, tenantId, model, undefined, null);
     isByok = resolved.isByok;
     prefetchedCredentials = { [ref.provider]: resolved.prefetchedProvider?.credentials ?? null };
-    if (isByok && !platformCreditReserve(env, tenantId)) yield* io(() => assertByokInfraFunds(env, tenantId, profile?.balanceUsd));
+    if (isByok && !platformCreditReserve(env, tenantId)) await assertByokInfraFunds(env, tenantId, profile?.balanceUsd);
     if (!isByok) {
-      const billing = profile ?? (yield* io(() => tenant.getProfile()));
-      admittedBalanceUsd = yield* io(() =>
-        withFundingReport(env, { tenantId, model, billing: "platform", surface: "stateless_run" },
-          () => assertPlatformFunds(billing, model, Boolean(platformCreditReserve(env, tenantId)))),
-      );
+      const billing = profile ?? (await tenant.getProfile());
+      admittedBalanceUsd = await withFundingReport(env, { tenantId, model, billing: "platform", surface: "stateless_run" },
+        () => assertPlatformFunds(billing, model, Boolean(platformCreditReserve(env, tenantId))));
     }
-    yield* attempt(() => assertPlatformModelPriced(model, isByok, env));
-    yield* io(() => assertModelCostResolved(env, tenantId, model, isByok));
+    assertPlatformModelPriced(model, isByok, env);
+    await runLegacy(assertModelCostResolved(env, tenantId, model, isByok));
   }
   return {
     parsedImages, effectiveInstructions, runId, model, maxSteps, spendLimitUsd, isByok, admittedBalanceUsd, prefetchedCredentials,
     customTools,
   };
-});
-
-const runStateless = Effect.fn("StatelessRun.execute")(function*(
-  env: Env,
-  tenantId: string,
-  body: StatelessRunInput,
-  signal: AbortSignal | undefined,
-  confirmUsage: boolean,
-  onCacheRead: ((tokens: number) => void) | undefined,
-  defaultModel: string | undefined,
-) {
-  const prepared = yield* prepareStatelessRun(env, tenantId, body, defaultModel);
-  return yield* io(() => runStatelessSteps(env, tenantId, body, prepared, signal, confirmUsage, onCacheRead));
-});
+}
 
 async function runStatelessSteps(
   env: Env,
   tenantId: string,
   body: StatelessRunInput,
-  prepared: Effect.Success<ReturnType<typeof prepareStatelessRun>>,
+  prepared: Awaited<ReturnType<typeof prepareStatelessRun>>,
   signal: AbortSignal | undefined,
   confirmUsage: boolean,
   onCacheRead: ((tokens: number) => void) | undefined,
@@ -372,7 +344,7 @@ async function runStatelessSteps(
         }
 
         try {
-          const text = await Effect.runPromise(callToolWebhook(env, spec.url, spec.headers, tc, runId, signal));
+          const text = await callToolWebhook(env, spec.url, spec.headers, tc, runId, signal);
           toolCallsSummary.push({ id: tc.id, name: tc.name, ok: true });
           messages.push({
             role: "toolResult",
@@ -439,14 +411,14 @@ async function runStatelessSteps(
   };
 }
 
-const callToolWebhook = Effect.fn("StatelessRun.callToolWebhook")((
+async function callToolWebhook(
   env: Env,
   url: string,
   headers: CustomToolSpec["headers"],
   tc: ToolCallInvocation,
   runId: string,
   signal?: AbortSignal,
-) => io(async () => {
+): Promise<string> {
   const safeUrl = assertSafeWebhookUrl(url, env).toString();
   const res = await fetchWithoutRedirects(fetch, safeUrl, {
     method: "POST",
@@ -469,4 +441,4 @@ const callToolWebhook = Effect.fn("StatelessRun.callToolWebhook")((
     throw new Error(`HTTP ${res.status}: ${text}`);
   }
   return text;
-}));
+}

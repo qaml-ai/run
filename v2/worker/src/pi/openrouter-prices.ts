@@ -16,9 +16,9 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import { isNumber, isObject, isString } from "effect/Predicate";
 import * as Schema from "effect/Schema";
-import { HttpClientRequest } from "effect/http";
 import { EgressHttpClient } from "../effect/egress.ts";
 import { ProviderError } from "../effect/errors.ts";
+import { fetchOpenRouterMetadata } from "./openrouter-http.ts";
 
 export interface DynamicOpenRouterPrice {
   input: number;
@@ -32,11 +32,9 @@ export interface DynamicOpenRouterPrice {
   inputModalities: Array<"text" | "image">;
 }
 
-const MODELS_URL = "https://openrouter.ai/api/v1/models";
 const CACHE_KEY = "https://camelrun-cache.internal/openrouter-models-v1";
 const REFRESH_MS = 6 * 60 * 60 * 1000;
 const RETRY_AFTER_FAILURE_MS = 5 * 60 * 1000;
-const FETCH_TIMEOUT_MS = 8000;
 const CACHE_MAX_AGE_S = 7 * 24 * 60 * 60;
 const CatalogJson = Schema.fromJsonString(Schema.Unknown);
 
@@ -155,15 +153,7 @@ async function writeEdgeCache(snap: Snapshot): Promise<void> {
 }
 
 const fetchPriceTable = Effect.fn("OpenRouter.fetchPriceTable")(function*() {
-  const client = yield* EgressHttpClient;
-  const { response, bytes } = yield* client.fetchWithPolicy(
-    HttpClientRequest.get(MODELS_URL, { headers: { accept: "application/json" } }),
-    {
-      attemptTimeoutMs: FETCH_TIMEOUT_MS,
-      totalTimeoutMs: FETCH_TIMEOUT_MS,
-      maxResponseBytes: Infinity,
-    },
-  ).pipe(Effect.withTracerEnabled(false));
+  const { response, bytes } = yield* fetchOpenRouterMetadata("/models");
   const failed = (message: string) => new ProviderError({ code: "openrouter_catalog_failed", message });
   if (response.status < 200 || response.status >= 300) return yield* failed(`openrouter models ${response.status}`);
   const json = yield* Schema.decodeUnknownEffect(CatalogJson)(new TextDecoder().decode(bytes)).pipe(
@@ -179,8 +169,8 @@ const fetchPriceTable = Effect.fn("OpenRouter.fetchPriceTable")(function*() {
 
 const refresh = Effect.fn("OpenRouter.refreshPrices")(function*() {
   if (!memo) {
-    const edge = yield* Effect.promise(readEdgeCache);
-    if (edge) memo = edge;
+    const cached = yield* Effect.promise(readEdgeCache);
+    if (cached) memo = cached;
   }
   const now = yield* Clock.currentTimeMillis;
   if (memo && now - memo.fetchedAt < REFRESH_MS) return;

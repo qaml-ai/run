@@ -13,6 +13,7 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
 import { defineExtension, hook, ToolTask, type Extension, type ToolExecutionResult, type ToolHookCall } from "@earendil-works/pi-durable";
+import * as Effect from "effect/Effect";
 import { persistPiImage } from "./image-storage.ts";
 
 export const CODEMODE_MAX_TIMEOUT_MS = 15 * 60_000;
@@ -114,7 +115,7 @@ export function createCodemodeAttachmentsExtension(options: { tenantId: string; 
             for (const img of images) {
               let stored: Block;
               try {
-                stored = await persistPiImage(img, options.tenantId, options.bucket);
+                stored = await Effect.runPromise(persistPiImage(img, options.tenantId, options.bucket));
               } catch {
                 continue;
               }

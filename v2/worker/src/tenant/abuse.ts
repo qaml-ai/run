@@ -2,7 +2,7 @@ import * as Schema from "effect/Schema";
 import { type TenantState, TENANT_ABUSE_JOB, scheduleJob, ensureSql, neverInitialized } from "./runtime.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { deliverWebhookMessage } from "../webhooks.ts";
-import { TenantAbuseControls, assertNotManuallySuspendedEffect, isSuspensionEnforced, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseSuspendResult, type AbuseUnsuspendResult, type AbuseWorkflowRef } from "../abuse-controls.ts";
+import { TenantAbuseControls, assertNotManuallySuspended, isSuspensionEnforced, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseSuspendResult, type AbuseUnsuspendResult, type AbuseWorkflowRef } from "../abuse-controls.ts";
 import { ABUSE_WORKFLOW_VERSION, type AbuseStopParams, type AbuseUnsuspendParams, type AbuseVmOutcome, type AbuseWorkflowRecord, type AbuseWorkflowVm } from "../abuse-workflow-record.ts";
 import { durableTask, durableTaskEngine, durableTaskId, isDurableTaskEngine } from "../lib/durable-task.ts";
 import { recordCriticalSignal } from "../critical-signal.ts";
@@ -134,7 +134,7 @@ export async function assertAbuseAdmission(runtime: TenantState): Promise<void> 
 /** Credential gate for OAuth callers; API keys and agent tokens check inside verification. */
 export async function assertAccountAccess(runtime: TenantState): Promise<void> {
   if (neverInitialized(runtime)) return;
-  runtime.runSync(assertNotManuallySuspendedEffect());
+  runtime.runSync(assertNotManuallySuspended());
 }
 
 export async function admitAbuseRun(runtime: TenantState, id: string): Promise<void> { (await ensureAbuseIdentity(runtime)).admitRun(id); }
