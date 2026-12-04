@@ -131,6 +131,7 @@ import * as memory from "./memory.ts";
 import * as github from "./github.ts";
 import { emitCmaWebhooksLater, type CmaWebhookEvent } from "./webhook-events.ts";
 import { registerCmaWebhookRoutes } from "./webhook-routes.ts";
+import { getModel, listModels, organizationIdFor, ORGANIZATION_HEADER, WORKSPACE_HEADER, workspaceIdFor } from "./identity.ts";
 import { archiveAgentDeployments, registerDeploymentRoutes } from "./deployments.ts";
 import { bindingOf, prefixBinding, registerVaultRoutes, sessionVaultIds, vaultBindingChanged, vaultEnvChanged, withVaultCredentials, withVaultEnv, type SessionVaults } from "./vaults.ts";
 import { assertEgressSecretsStored, MAX_EGRESS_SECRETS, type EgressSecretBinding } from "../../lib/egress-secrets.ts";
@@ -516,12 +517,19 @@ interface Cma {
   internal: InternalFetch;
   direct: DirectHandlers;
   requestId: string;
+  /** The incoming request (the key of `requestIds` and `verifiedTenants`). */
+  request: Request;
 }
 
 type C = Context<{ Bindings: Env }>;
 
 /** Each request's id, set first by the app's middleware: the `request-id` header, error bodies and log lines. */
 const requestIds = new WeakMap<Request, string>();
+/**
+ * The tenant of each request whose key was verified (`authenticate`, `authorize`): its response names the account's
+ * organization and workspace, as Anthropic's do (`identity.ts`). Never set from an unverified key.
+ */
+const verifiedTenants = new WeakMap<Request, string>();
 
 function bearerFrom(req: Request): string | null {
   const auth = req.headers.get("authorization");
@@ -561,6 +569,7 @@ async function cmaCredentials(c: C, internal: InternalFetch, direct: DirectHandl
     internal,
     direct,
     requestId: requestIds.get(c.req.raw) ?? newRequestId(),
+    request: c.req.raw,
   };
 }
 
@@ -570,6 +579,7 @@ async function authenticate(c: C, cma: Cma): Promise<void> {
   if (auth.kind !== "tenant") throw new CompatError(403, "permission_error", "Use a tenant API key (cr_live_…)");
   cma.auth = auth;
   cma.tenant = getTenantStub(c.env, auth.tenantId);
+  verifiedTenants.set(c.req.raw, auth.tenantId);
 }
 
 function scopeError(scope: string | readonly string[]): CompatError {
@@ -587,6 +597,7 @@ async function authorize(cma: Cma, scope: string | readonly string[], params: Au
   const out = await cma.tenant.compatAuthorize({ tokenHash: cma.tokenHash, scope, ...params });
   if (out.auth.kind !== "tenant") throw new CompatError(403, "permission_error", "Use a tenant API key (cr_live_…)");
   cma.auth = out.auth;
+  verifiedTenants.set(cma.request, out.auth.tenantId);
   if (out.scopeDenied) throw scopeError(scope);
   return out;
 }
@@ -2520,15 +2531,21 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
     const ownId = newRequestId();
     requestIds.set(c.req.raw, ownId);
     await next();
+    const set: Record<string, string> = {};
     let requestId = c.res.headers.get("request-id");
-    if (!requestId) {
-      requestId = ownId;
+    if (!requestId) set["request-id"] = requestId = ownId;
+    const tenantId = verifiedTenants.get(c.req.raw);
+    if (tenantId) {
+      set[ORGANIZATION_HEADER] = await organizationIdFor(tenantId);
+      set[WORKSPACE_HEADER] = workspaceIdFor(tenantId);
+    }
+    if (Object.keys(set).length) {
       try {
-        c.res.headers.set("request-id", requestId);
+        for (const [k, v] of Object.entries(set)) c.res.headers.set(k, v);
       } catch {
         // Immutable headers (a response passed through from fetch): copy it.
         const headers = new Headers(c.res.headers);
-        headers.set("request-id", requestId);
+        for (const [k, v] of Object.entries(set)) headers.set(k, v);
         c.res = new Response(c.res.body, { status: c.res.status, statusText: c.res.statusText, headers });
       }
     }
@@ -3531,6 +3548,29 @@ export function createAnthropicCompatApp(internal: InternalFetch, direct: Direct
       await memory.prepareMemoryMounts(memCtx(cma as Cma), parsed.filter((r): r is memory.MemoryAttachInput => "storeId" in r));
     },
   });
+  // Identity (`identity.ts`): the models list is the request Anthropic's Terraform provider reads the organization and
+  // workspace headers from, and `organizations/me` the organization itself.
+  app.get("/v1/models", route(READ, async (c) => c.json(listModels({
+    limit: c.req.query("limit"), after_id: c.req.query("after_id"), before_id: c.req.query("before_id"),
+  }))));
+  app.get("/v1/models/:id", route(READ, async (c) => c.json(getModel(c.req.param("id") ?? ""))));
+  app.get("/v1/organizations/me", route(READ, async (c, cma) => {
+    const me = await cma.tenant.getMe();
+    return c.json({ id: await organizationIdFor(cma.auth.tenantId), name: me.name, type: "organization" });
+  }));
+  // The rest of the Admin API, and tunnels, have no camelRun counterpart: refused by name, never a 404 a client could
+  // read as "deleted" (Terraform drops a resource from state on one).
+  app.all("/v1/organizations/*", route(READ, async (c) => {
+    throw notSupported(
+      `the Admin API (${c.req.method} ${c.req.path.replace(/^\/anthropic/, "").slice(0, 120)}). A camelRun account is one ` +
+        "organization with one workspace; manage its API keys in the camelRun console or with /v2/tokens",
+    );
+  }));
+  const tunnels = route(READ, async () => {
+    throw notSupported("tunnels (/v1/tunnels): camelRun sandboxes reach private hosts through vault credentials and environment networking, not tunnels");
+  });
+  app.all("/v1/tunnels", tunnels);
+  app.all("/v1/tunnels/*", tunnels);
   app.all("*", (c) => errorResponse(404, "not_found_error", `Route not found: ${c.req.method} ${c.req.path.slice(0, 200)}`, requestIds.get(c.req.raw)));
   return app;
 }

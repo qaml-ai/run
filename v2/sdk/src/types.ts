@@ -68,6 +68,10 @@ export interface TenantInfo {
   starterCreditUsd?: number;
   starterCreditModel?: string;
   busyAgents: { active: number; limit: number };
+  /** The account's Claude Managed Agents organization id (a UUID): Anthropic's Terraform provider's `organization_id`. */
+  anthropicOrganizationId?: string;
+  /** The account's Claude Managed Agents workspace id (`wrkspc_…`): the provider's optional `workspace_id`. */
+  anthropicWorkspaceId?: string;
 }
 
 export interface ApiToken {

@@ -275,6 +275,68 @@ as `always_ask` ask. Each toolset tool's `enabled` flag is honoured exactly. The
 validate is imported disabled, and `permission_policy: auto` is imported as `always_ask`; both are listed as `dropped`
 changes.
 
+## Terraform
+
+Anthropic's Terraform provider (`anthropics/anthropic`, tested with 0.1.0 and Terraform 1.17) manages Managed Agents
+resources on camelRun. Point `base_url` at the facade and use your camelRun key:
+
+```hcl
+terraform {
+  required_providers {
+    anthropic = {
+      source  = "anthropics/anthropic"
+      version = "0.1.0"
+    }
+  }
+}
+
+provider "anthropic" {
+  base_url        = "https://run.camelai.com/anthropic"
+  organization_id = "0328ff60-7b49-57c2-a0e7-b678a213aaf4" # your account's: GET /v2/me, anthropicOrganizationId
+  workspace_id    = "wrkspc_tnt_36cf3c81e6066d2e"          # optional: anthropicWorkspaceId
+}
+```
+
+Set the key as `ANTHROPIC_API_KEY=cr_live_…` (or `api_key` in the block). `ANTHROPIC_BASE_URL` works in place of
+`base_url`. Don't combine either with `profile`.
+
+**`organization_id` and `workspace_id`.** Before every plan and apply, the provider reads which organization and
+workspace the key belongs to, and stops if they don't match the block. On camelRun an account is one organization with
+one workspace. Both ids are derived from the account and never change. `GET /v2/me` returns them as
+`anthropicOrganizationId` (a UUID) and `anthropicWorkspaceId` (`wrkspc_…`). Every facade response also carries them in
+the `anthropic-organization-id` and `anthropic-workspace-id` headers, as Anthropic's API does. If the id is wrong, the
+provider's error names the right one.
+
+**What works.** These resources plan, apply, refresh, update in place and destroy without drift:
+
+- `anthropic_beta_agent`
+- `anthropic_beta_environment`
+- `anthropic_beta_vault`
+- `anthropic_beta_vault_credential`: tested with `static_bearer` and `environment_variable` credentials. The
+  write-only `token_wo` and `secret_value_wo` rotate when their `_version` changes, and never reach state.
+- `anthropic_skill` and `anthropic_beta_skill`: a file change publishes a new version.
+- `anthropic_beta_memory_store`
+- `anthropic_beta_memory`
+- `anthropic_beta_deployment`
+
+Their data sources work too (`anthropic_beta_agent`, `anthropic_beta_agents` and the rest), as do
+`anthropic_organization` and `anthropic_models`. A change made outside Terraform shows up in the next plan. Destroy
+archives agents and deployments and deletes the rest, as on Anthropic.
+
+Every resource defaults to `deletion_protection = true`. Set it to `false` on any resource that `terraform destroy`
+should remove.
+
+`anthropic_models` lists the Claude models an agent can name by bare id, with `id`, `display_name`,
+`max_input_tokens` and `max_tokens`. camelRun doesn't know Anthropic's `created_at`, `capabilities` or lifecycle
+fields, so those stay null. An agent's `model` can also be a camelRun model id (`azure/gpt-6.1-terra`).
+
+**What doesn't work.** The organization admin resources are refused with a `400 invalid_request_error`. These include
+`anthropic_workspace`, the service accounts, members, RBAC, federation, spend limits, webhooks and Claude Tag. So are
+`anthropic_beta_tunnel` and `anthropic_beta_tunnel_certificate`. The error message starts "Not supported by the
+camelRun Managed Agents compatibility API". camelRun webhooks are registered through `/v1/_camelrun/webhooks`, not
+`anthropic_beta_organization_webhook`. `platform` must stay `anthropic`: the Bedrock, AWS and Google Cloud platforms
+talk to those clouds, not to camelRun.
+
 ## Gaps
 
 - **`packages` are not installed.** An environment with any is refused with `400`; install them from bash in the

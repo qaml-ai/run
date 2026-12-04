@@ -114,6 +114,35 @@ logged with it (`anthropic compat request`: method, path, status, ms).
 So a support trace goes: SDK `request_id` → log line → `run_id` → `GET /v2/agents/cma_<session id>/runs/<run id>`
 (status, error code, usage) and `GET /v2/agents/cma_<session id>/events?runId=<run id>`.
 
+## Terraform
+
+Anthropic's Terraform provider (`anthropics/anthropic` 0.1.0) runs against the facade with
+`base_url = "<origin>/anthropic"`. The user guide (`docs/guides/migrate-from-claude-managed-agents.md`, Terraform) has
+the provider block and lists what works. The pieces the provider needs:
+
+- **Identity.** Before every plan and apply, the provider calls `GET /v1/models?limit=1` and reads the
+  `anthropic-organization-id` and `anthropic-workspace-id` response headers. It falls back to
+  `GET /v1/organizations/me` when that call is refused. Every facade response after a verified key carries both
+  headers (`compat/anthropic/identity.ts`): the organization is the UUIDv5 of the tenant id, and the workspace is
+  `wrkspc_<tenant id>`. `GET /v2/me` returns both. `GET /v1/models` lists the catalog's Claude models (`id`,
+  `display_name`, `max_input_tokens`, `max_tokens`; no `created_at` or `capabilities`). `GET /v1/organizations/me`
+  returns `{ id, name, type: "organization" }`.
+- **Headers.** The provider sends `anthropic-version: 2026-10-21`. It sends `anthropic-beta: managed-agents-2026-04-01`
+  on agents, environments, vaults, credentials and deployments, `agent-memory-2026-07-22` on memory stores and
+  memories, and no beta on skills.
+- **State.** The provider stores the response body of each create, update and read, and plans from it. Drift means a
+  field comes back different from what was sent. The agent's `version` goes back on updates for optimistic
+  concurrency.
+- **Destroy.** `POST /v1/agents/:id/archive` and `POST /v1/deployments/:id/archive`; `DELETE` for the rest. A read
+  that finds `archived_at` set drops the resource from state.
+- **Refused.** `/v1/organizations/*` (other than `me`) and `/v1/tunnels*` answer `400 invalid_request_error`, "Not
+  supported by the camelRun Managed Agents compatibility API: …". They never answer `404`, which the provider would
+  read as "deleted".
+
+`tests/anthropic-terraform.test.ts` replays the provider's recorded requests in CI
+(`tests/fixtures/anthropic-terraform-requests.json`). With `CAMELRUN_TERRAFORM_E2E=1` it also runs the real Terraform
+and provider binaries, and with `CAMELRUN_TERRAFORM_RECORD=1` it rewrites the recording.
+
 ## Authentication and errors
 
 - The SDK sends `x-api-key`; `Authorization: Bearer` also works. Only camelRun tenant keys (`cr_live_…`) are
