@@ -1,11 +1,11 @@
 # The camelFS container's base: the OS, toolchain and tools every workspace has, without the daemon.
 #
-# Built and published on its own (.github/workflows/camelfs-base.yml, ghcr.io/qaml-ai/camelfs-base), to be named by
-# digest in Dockerfile.cf-container (a follow-up, after a pilot experiment). A deploy then changes only the daemon's
-# layer (a few MB): hosts that already hold this base need not pull it again. Built in each deploy, this ~600 MB layer
+# Built and published on its own (.github/workflows/camelfs-base.yml, ghcr.io/qaml-ai/camelfs-base) and named by
+# digest in Dockerfile.cf-container. A deploy then changes only the daemon's layer (a few MB): hosts that already hold
+# this base need not pull it again. Built in each deploy, this ~600 MB layer
 # is new on every build (apt writes fresh files and times), so every image rollout sends every host back to a full
 # pull (7-8 s before a first command).
-# Keep it in step with Dockerfile.cf-container until that file is built FROM it.
+# To change it: edit it here, run the workflow, and pin the digest it prints in Dockerfile.cf-container.
 FROM node:24-trixie-slim
 # Match backends/workers/computers/Dockerfile toolchain + fuse3/util-linux for RO Lazy FUSE + kernel overlayfs.
 # libnss-myhostname resolves container hostname without DNS stall when offline.

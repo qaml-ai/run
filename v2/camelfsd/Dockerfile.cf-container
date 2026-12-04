@@ -3,20 +3,11 @@ WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /camelfs-cf-containerd ./cmd/camelfs-cf-containerd
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -buildvcs=false -o /camelfs-cf-containerd ./cmd/camelfs-cf-containerd
 
-FROM node:24-trixie-slim
-# Match backends/workers/computers/Dockerfile toolchain + fuse3/util-linux for RO Lazy FUSE + kernel overlayfs.
-# libnss-myhostname resolves container hostname without DNS stall when offline.
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    bash ca-certificates curl fuse3 git gh jq libnss-myhostname procps \
-    python3 python3-pip python3-venv build-essential ripgrep unzip util-linux \
-    && rm -rf /var/lib/apt/lists/*
-# apt in a limited-network sandbox: the platform's DNS leaves SRV queries unanswered, and apt's SRV lookup before each
-# mirror waited ~28 s for the resolver to give up (the environment build's apt sets this itself, environment_system.go).
-RUN echo 'Acquire::EnableSrvRecords "false";' > /etc/apt/apt.conf.d/99camelrun-no-srv
-# The Node base image supplies the unprivileged node user/group at UID/GID 1000.
-RUN test "$(id -u node)" = 1000 && test "$(id -g node)" = 1000
+# The base (OS, toolchain, tools) is built and published on its own (Dockerfile.cf-base) and pinned by digest, so a
+# deploy adds only the daemon's layer and hosts keep the base they already pulled.
+FROM ghcr.io/qaml-ai/camelfs-base@sha256:3837a44095d44f00c5de1e2948e1d5542415f0c4c25bacad937139cae255e14b
 COPY --from=builder /camelfs-cf-containerd /usr/local/bin/camelfs-cf-containerd
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/camelfs-cf-containerd", "--listen", ":8080", "--data-dir", "/tmp/camelfs", "--container-process-scope"]

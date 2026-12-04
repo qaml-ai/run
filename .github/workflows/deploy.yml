@@ -181,8 +181,11 @@ jobs:
             || grep -Eq '^v2/codemode-sandbox/|^v2/package(-lock)?\.json$' <<< "$files"; then
             codemode_sandbox=true
           fi
+          # Only what goes into the image rolls it out: a rollout sends every container host back to pulling it, so
+          # camelfsd's tests, docs and the base's own Dockerfile (published separately, camelfs-base.yml) do not.
+          image_files=$(grep -Ev '_test\.go$|/testdata/|\.md$|^v2/camelfsd/Dockerfile\.cf-base$|^v2/camelfsd/scripts/' <<< "$files" || true)
           if [[ "$FORCE_CONTAINERS" == "true" ]] \
-            || grep -Eq '^v2/camelfsd/|^v2/worker/wrangler\.production\.jsonc$' <<< "$files"; then
+            || grep -Eq '^v2/camelfsd/|^v2/worker/wrangler\.production\.jsonc$' <<< "$image_files"; then
             containers=true
           fi
           if [[ "$deploy_all" == "true" || "$FORCE_WORKER" == "true" || "$containers" == "true" ]] \

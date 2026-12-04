@@ -31,8 +31,9 @@ WebAssembly (`quickjs-wasi`).
 ## Workspace shells (`bash`)
 
 Each VM is a `CamelfsContainerDO` that owns one Cloudflare Container. It's
-built from `v2/camelfsd/Dockerfile.cf-container`: `node:24-trixie-slim` with
-git, Python, build tools and ripgrep. Production starts it at instance type
+built from `v2/camelfsd/Dockerfile.cf-container`: the daemon on the camelFS base
+(`v2/camelfsd/Dockerfile.cf-base`, `node:24-trixie-slim` with git, Python, build
+tools and ripgrep), published as `ghcr.io/qaml-ai/camelfs-base` and pinned by digest. Production starts it at instance type
 `standard-2` by default (an agent's `sandbox.instanceType` picks another). A container is locked to one repo lineage.
 
 **Workspace.** The daemon (`camelfs-cf-containerd`) mounts the committed tree
