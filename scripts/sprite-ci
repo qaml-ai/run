@@ -11,8 +11,8 @@
 #
 # The jobs mirror ci.yml's (checks, v2-build, v2-perf, terraform-provider, the 4 v2-tests shards), split further so they run
 # in parallel: root typecheck and test:ui; camelfsd's gofmt, vet, tests and build (as root, for FUSE); v2 typecheck and check:config;
-# the console and Worker bundles; the bundle-size and cold-start budgets (v2/perf/README.md, judged against the
-# baselines only: the sprite has no git history for a base tree); the SDK build and tests and the CLI tests (what test:sdk runs, in CI's order); the
+# the console and Worker bundles; the bundle-size and cold-start budgets (v2/perf/README.md; cold start against the
+# merge base with origin/main, fetched from GitHub on the sprite); the SDK build and tests and the CLI tests (what test:sdk runs, in CI's order); the
 # Terraform provider's unit and acceptance tests; and the E2E suite in 4 shards. CI=true is set, as on
 # GitHub. Each job's full log is kept in ~/.local/state/sprite-test/ci/<run>/<job>.log; failed jobs' last lines are
 # printed below the summary. Docs-only changes are not skipped: you asked for the run.
@@ -30,7 +30,6 @@ jobs=(
   "go|v2/camelfsd|--root|test -z \"\$(gofmt -l .)\" && go vet ./... && GO_TEST_WALL_SECONDS=360 scripts/go-test-ci.sh -timeout 4m ./... && go build -o bin/camelfsd ./cmd/camelfsd"
   "v2-typecheck|v2||npm run typecheck && npm run check:config"
   "v2-bundles|v2||(cd .. && npm run build:console) && npm run build:worker && npm run build:ingress && npm run build:svg-renderer && npm run build:codemode-sandbox && npm run build:self-host && $xdg npx wrangler deploy --dry-run -c worker/wrangler.production.jsonc --outdir dist/worker-prod && n=\$(find dist/worker dist/worker-prod -name '*.wasm' | wc -l) && echo \"worker wasm count: \$n\" && test \"\$n\" -eq 0"
-  "v2-perf|.||npm run build:console && cd v2 && npm run perf:budget"
   "sdk|.||(cd v2/sdk && npm run build && npm test) && npm --prefix packages/cli test"
   "tf-provider|terraform-provider-camelrun||test -z \"\$(gofmt -l .)\" && go vet ./... && go test ./... && TF_ACC=1 go test ./internal/provider -run TestAcc -count=1 -timeout 30m"
 )
@@ -59,6 +58,9 @@ cd "$(git rev-parse --show-toplevel)"
 # Pin the ref to one commit, so every job tests the same tree.
 sha=$(git rev-parse --verify "$ref^{commit}" 2>/dev/null) || { echo "sprite-ci: no such ref: $ref" >&2; exit 2; }
 run=$(date +%Y%m%d-%H%M%S)-${sha:0:9}; out=$state/ci/$run; mkdir -p "$out"
+# The perf job compares cold start with the base (origin/main where this ref forked), fetched on the sprite.
+perf_base=$(git merge-base "$sha" origin/main 2>/dev/null) || { echo "sprite-ci: no merge base with origin/main for the v2-perf job (git fetch origin?)" >&2; exit 2; }
+jobs+=("v2-perf|.||npm run build:console && base=\$(v2/scripts/perf-base.sh $perf_base \$PWD/../perf-base) && cd v2 && npm run perf:budget -- --base-dir \"\$base\"")
 what="$(git log --oneline -1 "$sha" | cut -c1-70)"; (( ! ${#dirty[@]} )) || what+=" + working tree"
 echo "sprite-ci: $what"
 echo "sprite-ci: logs in $out"

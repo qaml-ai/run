@@ -30,8 +30,8 @@ head, builds its bundle, and runs base and head interleaved (base, head, base, h
 noise hits both. Startup on one machine still moves between rounds of 5: on a GitHub runner the base and head of a
 no-op change measured 185.5 and 186.8 ms (runs from 180 to 196 ms); on a pool sprite two identical trees measured 322
 and 341 ms. 10% keeps that from failing PRs, and a round over budget is measured again (`runs`
-+ 1 more, an odd total) and judged on all runs before the job fails. `scripts/sprite-ci` has no git history on the sprite, so it judges
-against the baseline and ceiling only.
++ 1 more, an odd total) and judged on all runs before the job fails. `scripts/sprite-ci` compares with the merge base of the ref and
+`origin/main`, which `scripts/perf-base.sh` fetches from GitHub on the sprite.
 
 Bundle sizes are deterministic, so they are judged against the baseline alone: raw and gzip within `tolerance`, gzip
 under `ceilingGzipKiB`. Ceilings sit well under Cloudflare's limits (10 MB compressed on Workers Paid; 1 s startup

@@ -184,13 +184,8 @@ jobs:
             echo "dir=" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          git worktree add --detach "$RUNNER_TEMP/perf-base" "$BASE"
-          if cmp -s v2/package-lock.json "$RUNNER_TEMP/perf-base/v2/package-lock.json" && cmp -s v2/package.json "$RUNNER_TEMP/perf-base/v2/package.json"; then
-            ln -s "$PWD/v2/node_modules" "$RUNNER_TEMP/perf-base/v2/node_modules"
-          else
-            (cd "$RUNNER_TEMP/perf-base/v2" && npm ci --no-audit --no-fund)
-          fi
-          echo "dir=$RUNNER_TEMP/perf-base/v2" >> "$GITHUB_OUTPUT"
+          dir=$(v2/scripts/perf-base.sh "$BASE" "$RUNNER_TEMP/perf-base")
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
       - name: Bundle size and cold start budgets
         working-directory: v2
         env: { BASE_DIR: '${{ steps.base.outputs.dir }}' }
