@@ -2,11 +2,12 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { DoSqlite } from "../effect/do-sqlite.ts";
-import type { TenantState } from "./runtime.ts";
+import { COMPAT_TIMER_RETRY_MS, COMPAT_TIMERS_PER_ALARM, compatTimerHandler } from "../lib/compat-timers.ts";
+import { scheduleJob, TENANT_COMPAT_TIMERS_JOB, type TenantState } from "./runtime.ts";
 import { hasScope } from "../lib/scopes.ts";
 import { refreshVaultCredential, type VaultOAuthTokenRequest, type VaultOAuthTokenResult } from "../compat/vault-oauth.ts";
 import { type AuthContext } from "../types.ts";
-import { requireProfile, readProfileOrNull } from "./profile.ts";
+import { requireProfile, readProfileOrNull } from "./accounts.ts";
 import type { authorizeAndPrepareRun } from "./agents.ts";
 import { BadRequestError, UnauthorizedError, ForbiddenError, PayloadTooLargeError, RateLimitError } from "../effect/errors.ts";
 
@@ -15,7 +16,7 @@ const COMPAT_DOC_MAX_BYTES = 512 * 1024;
 
 const COMPAT_DOCS_PER_NAMESPACE = 100_000;
 
-const CompatDocumentRow = Schema.Struct({ doc_json: Schema.String });
+const CompatDocumentRow = Schema.Struct({ doc_json: Schema.String, parent: Schema.NullOr(Schema.String) });
 const CompatCreatedAtRow = Schema.Struct({ created_at: Schema.Number });
 const CompatCountRow = Schema.Struct({ n: Schema.Number });
 
@@ -25,6 +26,25 @@ const CompatCountRow = Schema.Struct({ n: Schema.Number });
 // namespaces (`cma.*` for worker/src/compat/anthropic/, `oai.*` for worker/src/compat/openai/). The Anthropic facade
 // drops credentials before it writes; the OpenAI facade seals MCP credentials with VAULT_SECRET (AES-GCM) first, and
 // both facades' vault credentials are sealed the same way (worker/src/compat/vaults.ts).
+
+function readCompatRow(runtime: TenantState, namespace: string, id: string) {
+  return runtime.queryOne(CompatDocumentRow,
+    "SELECT doc_json, parent FROM compat_docs WHERE namespace = ?1 AND id = ?2 LIMIT 1", namespace, id,
+  );
+}
+
+function parseCompatDocument(row: { doc_json: string }): Record<string, unknown> {
+  return JSON.parse(row.doc_json) as Record<string, unknown>;
+}
+
+function readCompatDocument(runtime: TenantState, namespace: string, id: string): Record<string, unknown> | null {
+  const row = readCompatRow(runtime, namespace, id);
+  return row ? parseCompatDocument(row) : null;
+}
+
+function deleteCompatDocument(runtime: TenantState, namespace: string, id: string): boolean {
+  return runtime.sql.exec("DELETE FROM compat_docs WHERE namespace = ?1 AND id = ?2", namespace, id).rowsWritten > 0;
+}
 
 export async function compatPut(
   runtime: TenantState,
@@ -95,11 +115,9 @@ export async function vaultCredentialCas(runtime: TenantState, namespace: string
 
 function vaultCredentialCasSync(runtime: TenantState, namespace: string, id: string, expectedUpdatedAt: number, credential: Record<string, unknown>, parent: string | null): boolean {
   if (!/^(cma|oai)\.vault_credential$/.test(namespace)) throw new BadRequestError({ code: "invalid_request", message: "vaultCredentialCas: not a vault credential namespace" });
-  const row = runtime.sql
-    .exec<{ doc_json: string; parent: string | null }>(`SELECT doc_json, parent FROM compat_docs WHERE namespace = ?1 AND id = ?2`, namespace, id)
-    .toArray()[0];
+  const row = readCompatRow(runtime, namespace, id);
   if (!row) return false;
-  const stored = (JSON.parse(row.doc_json) as { credential?: { updated_at?: unknown } }).credential;
+  const stored = parseCompatDocument(row).credential as { updated_at?: unknown } | undefined;
   if (!stored || stored.updated_at !== expectedUpdatedAt) return false;
   compatPutSync(runtime, namespace, id, { credential }, parent ?? row.parent);
   return true;
@@ -123,10 +141,7 @@ export async function vaultOAuthToken(runtime: TenantState, req: VaultOAuthToken
   const task = refreshVaultCredential(
     {
       env: runtime.env,
-      get: (ns, id) => {
-        const row = runtime.sql.exec<{ doc_json: string }>(`SELECT doc_json FROM compat_docs WHERE namespace = ?1 AND id = ?2`, ns, id).toArray()[0];
-        return row ? (JSON.parse(row.doc_json) as Record<string, unknown>) : null;
-      },
+      get: (ns, id) => readCompatDocument(runtime, ns, id),
       cas: (ns, id, expected, credential) => vaultCredentialCasSync(runtime, ns, id, expected, credential, null),
     },
     req,
@@ -137,14 +152,8 @@ export async function vaultOAuthToken(runtime: TenantState, req: VaultOAuthToken
 
 export async function compatGet(runtime: TenantState, namespace: string, id: string): Promise<Record<string, unknown> | null> {
   if (!readProfileOrNull(runtime)) return null;
-  return runtime.runSync(readCompatDocument(namespace, id));
+  return readCompatDocument(runtime, namespace, id);
 }
-
-const readCompatDocument = Effect.fn("TenantCompat.readDocument")(function*(namespace: string, id: string) {
-  const db = yield* DoSqlite;
-  const [row] = yield* db.queryDecoded(CompatDocumentRow, "SELECT doc_json FROM compat_docs WHERE namespace = ?1 AND id = ?2 LIMIT 1", namespace, id);
-  return row ? (JSON.parse(row.doc_json) as Record<string, unknown>) : null;
-});
 
 /**
  * Lists by creation order. `after` is an opaque `${createdAt}:${id}` cursor from a previous page; `afterId` is the id
@@ -161,13 +170,9 @@ export async function compatList(
   let afterTs = NaN;
   let afterId = "";
   if (opts?.afterId) {
-    const row = runtime.sql
-      .exec<{ created_at: number }>(
-        `SELECT created_at FROM compat_docs WHERE namespace = ?1 AND id = ?2`,
-        namespace,
-        opts.afterId,
-      )
-      .toArray()[0];
+    const row = runtime.queryOne(CompatCreatedAtRow,
+      "SELECT created_at FROM compat_docs WHERE namespace = ?1 AND id = ?2", namespace, opts.afterId,
+    );
     if (!row) return { docs: [], next: null };
     afterTs = row.created_at;
     afterId = opts.afterId;
@@ -197,7 +202,7 @@ export async function compatList(
   const page = rows.slice(0, limit);
   const last = page[page.length - 1];
   return {
-    docs: page.map((r) => JSON.parse(r.doc_json) as Record<string, unknown>),
+    docs: page.map(parseCompatDocument),
     next: rows.length > limit && last ? `${last.created_at}:${last.id}` : null,
   };
 }
@@ -206,14 +211,14 @@ export async function compatDelete(runtime: TenantState, namespace: string, id: 
   requireProfile(runtime);
   // A document's timer goes with it.
   runtime.sql.exec(`DELETE FROM compat_timers WHERE namespace = ?1 AND id = ?2`, namespace, id);
-  return runtime.sql.exec(`DELETE FROM compat_docs WHERE namespace = ?1 AND id = ?2`, namespace, id).rowsWritten > 0;
+  return deleteCompatDocument(runtime, namespace, id);
 }
 
 /** Several documents of one namespace in one call, in the order of `ids` (null where absent). At most 1000. */
 export async function compatGetMany(runtime: TenantState, namespace: string, ids: string[]): Promise<Array<Record<string, unknown> | null>> {
   if (!readProfileOrNull(runtime)) return ids.map(() => null);
   if (ids.length > 1000) throw new BadRequestError({ code: "invalid_request", message: "compatGetMany: at most 1000 ids" });
-  return runtime.runSync(Effect.forEach(ids, (id) => readCompatDocument(namespace, id)));
+  return Array.from(ids, (id) => readCompatDocument(runtime, namespace, id));
 }
 
 /** Writes and deletes documents in one transaction (a memory store's index after one camelFS commit). */
@@ -222,7 +227,7 @@ export async function compatBatch(runtime: TenantState, ops: Array<{ namespace: 
   runtime.transactionSync(() => {
     for (const op of ops) {
       if (op.doc) compatPutSync(runtime, op.namespace, op.id, op.doc, op.parent);
-      else runtime.sql.exec(`DELETE FROM compat_docs WHERE namespace = ?1 AND id = ?2`, op.namespace, op.id);
+      else deleteCompatDocument(runtime, op.namespace, op.id);
     }
   });
 }
@@ -249,13 +254,9 @@ export async function compatDeleteSkillVersion(runtime: TenantState, params: {
 > {
   requireProfile(runtime);
   const sql = runtime.sql;
-  const read = (namespace: string, id: string) => {
-    const row = sql.exec<{ doc_json: string }>(`SELECT doc_json FROM compat_docs WHERE namespace = ?1 AND id = ?2 LIMIT 1`, namespace, id).toArray()[0];
-    return row ? (JSON.parse(row.doc_json) as Record<string, unknown>) : null;
-  };
   return runtime.transactionSync(() => {
-    const skillDoc = read(params.skillNamespace, params.skillId);
-    const versionDoc = read(params.versionNamespace, params.versionId);
+    const skillDoc = readCompatDocument(runtime, params.skillNamespace, params.skillId);
+    const versionDoc = readCompatDocument(runtime, params.versionNamespace, params.versionId);
     const skill = skillDoc?.skill as Record<string, unknown> | undefined;
     if (!skillDoc || !skill || !versionDoc || (versionDoc.version as Record<string, unknown> | undefined)?.skill_id !== params.skillId) {
       return { status: "not_found" as const };
@@ -264,7 +265,7 @@ export async function compatDeleteSkillVersion(runtime: TenantState, params: {
       .exec<{ n: number }>(`SELECT COUNT(*) AS n FROM compat_docs WHERE namespace = ?1 AND parent = ?2`, params.versionNamespace, params.skillId)
       .one().n;
     if (count < 2) return { status: "last_version" as const };
-    sql.exec(`DELETE FROM compat_docs WHERE namespace = ?1 AND id = ?2`, params.versionNamespace, params.versionId);
+    deleteCompatDocument(runtime, params.versionNamespace, params.versionId);
     let nextSkill = skillDoc;
     if (skill.latest_version_id === params.versionId) {
       const newest = sql
@@ -334,12 +335,10 @@ export async function compatAuthorize(runtime: TenantState, params: {
     }
   }
   if (params.claim) {
-    const sql = runtime.sql;
-    const row = sql
-      .exec<{ doc_json: string }>(`SELECT doc_json FROM compat_docs WHERE namespace = ?1 AND id = ?2 LIMIT 1`, params.claim.namespace, params.claim.id)
-      .toArray()[0];
-    if (row) sql.exec(`DELETE FROM compat_docs WHERE namespace = ?1 AND id = ?2`, params.claim.namespace, params.claim.id);
-    out.claimed = row ? (JSON.parse(row.doc_json) as Record<string, unknown>) : null;
+    const { namespace, id } = params.claim;
+    const row = readCompatRow(runtime, namespace, id);
+    if (row) deleteCompatDocument(runtime, namespace, id);
+    out.claimed = row ? parseCompatDocument(row) : null;
   }
   const run = params.run;
   if (run && docs[run.requireDoc]) {
@@ -357,4 +356,134 @@ export async function compatAuthorize(runtime: TenantState, params: {
     }
   }
   return out;
+}
+
+// ---- Facade timers (`lib/compat-timers.ts`): the OpenAI Agents facade's new-session automations ----
+
+/**
+ * What this object's facade timers do (its own code's handlers): version 2 fires `existing_session` automations and
+ * keeps an occurrence's `due_at` across retries (#1445). A caller on newer code than a deferred object checks this
+ * before moving work onto a timer; an object on older code has no such method.
+ */
+export async function compatTimerFeatures(runtime: TenantState): Promise<{ version: number }> {
+  return { version: 2 };
+}
+
+/** Sets (or, with null, removes) a facade timer, and arms the alarm for it. A change clears a pending retry. */
+export async function compatTimerSet(runtime: TenantState, namespace: string, id: string, dueAt: number | null): Promise<void> {
+  requireProfile(runtime);
+  const sql = runtime.sql;
+  if (dueAt === null) {
+    sql.exec(`DELETE FROM compat_timers WHERE namespace = ?1 AND id = ?2`, namespace, id);
+    return;
+  }
+  if (!Number.isFinite(dueAt)) throw new BadRequestError({ code: "invalid_request", message: "A timer's due time must be a number" });
+  sql.exec(
+    `INSERT INTO compat_timers (namespace, id, due_at, retry_at) VALUES (?1, ?2, ?3, NULL)
+     ON CONFLICT(namespace, id) DO UPDATE SET due_at = excluded.due_at, retry_at = NULL`,
+    namespace,
+    id,
+    Math.floor(dueAt),
+  );
+  await scheduleJob(runtime, TENANT_COMPAT_TIMERS_JOB, nextCompatTimerAt(runtime) ?? runtime.now());
+}
+
+const TimerDue = Schema.Struct({ due_at: Schema.Number });
+
+/** When a facade timer is due next, or null (for tests and ops). */
+export async function compatTimerGet(runtime: TenantState, namespace: string, id: string): Promise<number | null> {
+  if (!readProfileOrNull(runtime)) return null;
+  const row = runtime.queryOne(TimerDue,
+    "SELECT due_at FROM compat_timers WHERE namespace = ?1 AND id = ?2", namespace, id,
+  );
+  return row?.due_at ?? null;
+}
+
+/** When the facade timers' job is due next (at least 250 ms out), or null when no timer waits. */
+function nextCompatTimerAt(runtime: TenantState): number | null {
+  const next = runtime.sql.exec<{ due: number | null }>(`SELECT MIN(COALESCE(retry_at, due_at)) AS due FROM compat_timers`).one().due;
+  return next === null ? null : Math.max(next, runtime.now() + 250);
+}
+
+/**
+ * #1445: an OpenAI `existing_session` automation armed by code from before 2026-12-02 fires as a camelRun schedule on
+ * its session's agent, which skips the session's spend limit. Each active one gets a facade timer due now; its handler
+ * (`fireOpenAIAutomation`) removes that schedule and re-arms the automation on the timer. Runs when the object loads
+ * its schema; the namespace is the OpenAI facade's (`oai.automation`).
+ */
+export function adoptLegacyAutomationSchedules(runtime: TenantState): void {
+  const sql = runtime.sql;
+  const adopted = sql.exec(
+    `INSERT OR IGNORE INTO compat_timers (namespace, id, due_at)
+     SELECT namespace, id, ?1 FROM compat_docs
+      WHERE namespace = 'oai.automation'
+        AND json_extract(doc_json, '$.automation.target.type') = 'existing_session'
+        AND json_extract(doc_json, '$.automation.status') = 'active'
+        AND json_extract(doc_json, '$.camel.scheduleId') IS NOT NULL`,
+    runtime.now(),
+  ).rowsWritten;
+  if (adopted > 0) runtime.ctx.waitUntil(scheduleJob(runtime, TENANT_COMPAT_TIMERS_JOB, runtime.now()).catch(() => {}));
+}
+
+/**
+ * Fires the facade timers that are due, oldest first, each through the handler its facade registered. A timer
+ * moves to the time its handler returns only if nothing changed it meanwhile (an update, pause or delete during the
+ * fire wins), so a fire never undoes a change made while it ran. A handler that throws is retried at `retry_at` with
+ * the same `due_at`: the occurrence keeps its time (and its durable task id), however often its start is retried.
+ * Returns when the job is due next, or null.
+ */
+export async function fireCompatTimers(runtime: TenantState): Promise<number | null> {
+  const profile = readProfileOrNull(runtime);
+  if (!profile) return null;
+  const sql = runtime.sql;
+  const due = sql
+    .exec<{ namespace: string; id: string; due_at: number }>(
+      `SELECT namespace, id, due_at FROM compat_timers WHERE COALESCE(retry_at, due_at) <= ?1
+        ORDER BY COALESCE(retry_at, due_at) LIMIT ?2`,
+      runtime.now(),
+      COMPAT_TIMERS_PER_ALARM,
+    )
+    .toArray();
+  const exec = { waitUntil: (p: Promise<unknown>) => runtime.ctx.waitUntil(p), passThroughOnException: () => {}, props: {} } as unknown as ExecutionContext;
+  for (const row of due) {
+    const handler = compatTimerHandler(row.namespace);
+    let next: number | null = null;
+    let failed = false;
+    if (!handler) {
+      console.error(JSON.stringify({ event: "compat_timer_no_handler", namespace: row.namespace, id: row.id }));
+      failed = true;
+    } else {
+      try {
+        next = await handler(runtime.env, exec, profile.id, row.id, row.due_at);
+      } catch (error) {
+        console.error(JSON.stringify({
+          event: "compat_timer_failed",
+          namespace: row.namespace,
+          id: row.id,
+          error: error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300),
+        }));
+        failed = true;
+      }
+    }
+    if (failed) {
+      sql.exec(
+        `UPDATE compat_timers SET retry_at = ?4 WHERE namespace = ?1 AND id = ?2 AND due_at = ?3`,
+        row.namespace,
+        row.id,
+        row.due_at,
+        runtime.now() + COMPAT_TIMER_RETRY_MS,
+      );
+    } else if (next === null) {
+      sql.exec(`DELETE FROM compat_timers WHERE namespace = ?1 AND id = ?2 AND due_at = ?3`, row.namespace, row.id, row.due_at);
+    } else {
+      sql.exec(
+        `UPDATE compat_timers SET due_at = ?4, retry_at = NULL WHERE namespace = ?1 AND id = ?2 AND due_at = ?3`,
+        row.namespace,
+        row.id,
+        row.due_at,
+        Math.floor(next),
+      );
+    }
+  }
+  return nextCompatTimerAt(runtime);
 }

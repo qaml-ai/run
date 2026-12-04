@@ -1,14 +1,11 @@
-import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { DoSqlite } from "../effect/do-sqlite.ts";
-import type { TenantState } from "./runtime.ts";
+import { type TenantState, neverInitialized } from "./runtime.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { assertNotManuallySuspendedEffect } from "../abuse-controls.ts";
-import { mintTenantApiKey, sealSecret, vaultSecret } from "../crypto.ts";
+import { mintTenantApiKey, openSecret, sealSecret, vaultSecret } from "../crypto.ts";
 import { STARTER_CREDIT_MODEL } from "../starter-credit.ts";
-import { CONSOLE_SESSION_KEY_NAME, isConsoleSignInKeyName } from "../types.ts";
-import { type TenantProfile, requireProfile, readProfileOrNull } from "./profile.ts";
-import { neverInitialized } from "./schema.ts";
+import { CONSOLE_SESSION_KEY_NAME, isConsoleSignInKeyName, type DeclaredModelSpec, type ProviderApiStyle, type ProviderCredentials } from "../types.ts";
+import { type TenantProfile, requireProfile, readProfileOrNull } from "./accounts.ts";
 
 export interface ApiKeyView {
   id: string;
@@ -37,24 +34,17 @@ const ApiKeyRow = Schema.Struct({
   last_used_at: Schema.NullOr(Schema.Number),
 });
 
-const readActiveApiKey = Effect.fn("TenantKeys.readActiveApiKey")(function*(
-  column: "key_hash" | "id", value: string,
-) {
-  const db = yield* DoSqlite;
-  const [row] = yield* db.queryDecoded(
-    ApiKeyRow,
-    `SELECT id, name, prefix, scopes_json, created_at, last_used_at FROM api_keys WHERE ${column} = ?1 LIMIT 1`,
-    value,
-  );
+const apiKeyColumns = "id, name, prefix, scopes_json, created_at, last_used_at";
+
+function apiKeyFromRow(row: typeof ApiKeyRow.Type, scopes: string[]): ApiKeyView {
+  return { id: row.id, name: row.name, prefix: row.prefix, scopes, createdAt: row.created_at, lastUsedAt: row.last_used_at };
+}
+
+export function activeApiKeySync(runtime: TenantState, column: "key_hash" | "id", value: string): ApiKeyView | null {
+  const row = runtime.queryOne(ApiKeyRow, `SELECT ${apiKeyColumns} FROM api_keys WHERE ${column} = ?1 LIMIT 1`, value);
   if (!row) return null;
   // A valid key of an operator-suspended account is refused (403), never treated as unknown.
-  yield* assertNotManuallySuspendedEffect();
-  return row;
-});
-
-export function activeApiKeySync(runtime: TenantState, column: "key_hash" | "id", value: string) {
-  const row = runtime.runSync(readActiveApiKey(column, value));
-  if (!row) return null;
+  runtime.runSync(assertNotManuallySuspendedEffect());
   let scopes: string[] = [];
   try {
     const parsed: unknown = JSON.parse(row.scopes_json);
@@ -63,10 +53,7 @@ export function activeApiKeySync(runtime: TenantState, column: "key_hash" | "id"
     // Unreadable scopes fall back below, as verification always has.
   }
   // A key stored without usable scopes is a full-access key: the same rule for authentication and for the cap write.
-  return {
-    id: row.id, name: row.name, createdAt: row.created_at, prefix: row.prefix,
-    lastUsedAt: row.last_used_at, scopes: scopes.length ? scopes : ["*"],
-  };
+  return apiKeyFromRow(row, scopes.length ? scopes : ["*"]);
 }
 
 export function verifyApiKeySync(
@@ -102,30 +89,21 @@ export function verifyApiKeySync(
   };
 }
 
+/** Probe before reading the profile so an invalid credential cannot initialize a fresh TenantDO. */
+export function readCredentialProfile(runtime: TenantState): TenantProfile | null {
+  return neverInitialized(runtime) ? null : readProfileOrNull(runtime);
+}
+
 export async function verifyApiKey(
   runtime: TenantState,
   keyHash: string,
 ): Promise<{ tenantId: string; keyId: string; scopes: string[] } | null> {
-  if (neverInitialized(runtime)) return null;
-  const profile = readProfileOrNull(runtime);
+  const profile = readCredentialProfile(runtime);
   if (!profile) return null;
   return verifyApiKeySync(runtime, profile, keyHash)?.auth ?? null;
 }
 
 const AgentTokenRow = Schema.Struct({ id: Schema.String });
-
-const readActiveAgentToken = Effect.fn("TenantKeys.readActiveAgentToken")(function*(agentId: string, tokenHash: string) {
-  const db = yield* DoSqlite;
-  const [row] = yield* db.queryDecoded(
-    AgentTokenRow,
-    `SELECT id FROM agents_index WHERE id = ?1 AND token_hash = ?2 LIMIT 1`,
-    agentId,
-    tokenHash,
-  );
-  if (!row) return null;
-  yield* assertNotManuallySuspendedEffect();
-  return row;
-});
 
 export function verifyAgentTokenSync(
   runtime: TenantState,
@@ -133,8 +111,10 @@ export function verifyAgentTokenSync(
   agentId: string,
   tokenHash: string,
 ): { tenantId: string; agentId: string } | null {
-  const row = runtime.runSync(readActiveAgentToken(agentId, tokenHash));
-  return row && { tenantId: profile.id, agentId: row.id };
+  const row = runtime.queryOne(AgentTokenRow, "SELECT id FROM agents_index WHERE id = ?1 AND token_hash = ?2 LIMIT 1", agentId, tokenHash);
+  if (!row) return null;
+  runtime.runSync(assertNotManuallySuspendedEffect());
+  return { tenantId: profile.id, agentId: row.id };
 }
 
 export async function verifyAgentToken(
@@ -142,8 +122,7 @@ export async function verifyAgentToken(
   agentId: string,
   tokenHash: string,
 ): Promise<{ tenantId: string; agentId: string } | null> {
-  if (neverInitialized(runtime)) return null;
-  const profile = readProfileOrNull(runtime);
+  const profile = readCredentialProfile(runtime);
   if (!profile) return null;
   return verifyAgentTokenSync(runtime, profile, agentId, tokenHash);
 }
@@ -221,32 +200,174 @@ export async function ensureConsoleSessionKey(
 
 export async function listApiKeys(runtime: TenantState): Promise<ApiKeyView[]> {
   requireProfile(runtime);
-  const rows = runtime.sql
-    .exec<{
-      id: string;
-      name: string;
-      prefix: string;
-      scopes_json: string;
-      created_at: number;
-      last_used_at: number | null;
-    }>(`SELECT id, name, prefix, scopes_json, created_at, last_used_at FROM api_keys ORDER BY created_at DESC`)
-    .toArray();
-  return rows.map((r) => ({
-    id: r.id,
-    name: r.name,
-    prefix: r.prefix,
-    scopes: JSON.parse(r.scopes_json) as string[],
-    createdAt: r.created_at,
-    lastUsedAt: r.last_used_at,
-  }));
+  const rows = runtime.sql.exec<typeof ApiKeyRow.Type>(`SELECT ${apiKeyColumns} FROM api_keys ORDER BY created_at DESC`).toArray();
+  return rows.map(row => apiKeyFromRow(row, JSON.parse(row.scopes_json) as string[]));
 }
 
 export async function deleteApiKey(runtime: TenantState, keyId: string): Promise<boolean> {
   requireProfile(runtime);
-  const existing = runtime.sql
-    .exec<{ id: string }>(`SELECT id FROM api_keys WHERE id = ?1 LIMIT 1`, keyId)
-    .toArray();
-  if (existing.length === 0) return false;
-  runtime.sql.exec(`DELETE FROM api_keys WHERE id = ?1`, keyId);
-  return true;
+  return runtime.sql.exec("DELETE FROM api_keys WHERE id = ?1", keyId).rowsWritten > 0;
+}
+
+// Provider and scoped credentials
+
+export type SealedProviderRow = {
+  provider: string;
+  sealed_api_key: string;
+  base_url: string | null;
+  model_aliases_json: string | null;
+  sealed_headers_json?: string | null;
+  api_style?: string | null;
+  model_specs_json?: string | null;
+  scope?: string | null;
+};
+
+function providerKeyTable(scope: string | null): "scoped_provider_keys" | "provider_keys" {
+  return scope ? "scoped_provider_keys" : "provider_keys";
+}
+
+export async function setProviderSecret(
+  runtime: TenantState,
+  provider: string,
+  apiKey: string,
+  baseUrl?: string | null,
+  modelAliases?: Record<string, string>,
+  options?: {
+    scope?: string | null;
+    headers?: Record<string, string> | null;
+    apiStyle?: ProviderApiStyle | null;
+    models?: Record<string, DeclaredModelSpec>;
+  },
+): Promise<{
+  provider: string;
+  scope?: string;
+  baseUrl: string | null;
+  apiStyle?: ProviderApiStyle | null;
+  modelAliases?: Record<string, string>;
+  updated: true;
+}> {
+  requireProfile(runtime);
+  const norm = provider.toLowerCase();
+  const scope = options?.scope?.trim() || null;
+  const sealed = apiKey ? await sealSecret(apiKey, vaultSecret(runtime.env)) : "";
+  const sealedHeaders = options?.headers !== undefined
+    ? (options.headers && Object.keys(options.headers).length > 0
+      ? await sealSecret(JSON.stringify(options.headers), vaultSecret(runtime.env))
+      : null)
+    : undefined;
+  const apiStyle = options?.apiStyle;
+  const table = providerKeyTable(scope);
+  const scopeColumn = scope ? "scope, " : "";
+  runtime.sql.exec(
+    `INSERT INTO ${table} (${scopeColumn}provider, sealed_api_key, base_url, updated_at, model_aliases_json, sealed_headers_json, api_style, model_specs_json)
+     VALUES (${scope ? "?, " : ""}?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(${scopeColumn}provider) DO UPDATE SET
+       sealed_api_key = excluded.sealed_api_key,
+       base_url = excluded.base_url,
+       updated_at = excluded.updated_at,
+       model_aliases_json = coalesce(excluded.model_aliases_json, ${table}.model_aliases_json),
+       sealed_headers_json = CASE WHEN ? THEN excluded.sealed_headers_json ELSE ${table}.sealed_headers_json END,
+       api_style = CASE WHEN ? THEN excluded.api_style ELSE ${table}.api_style END,
+       model_specs_json = coalesce(excluded.model_specs_json, ${table}.model_specs_json)`,
+    ...(scope ? [scope] : []),
+    norm, sealed, baseUrl ?? null, runtime.now(),
+    modelAliases === undefined ? null : JSON.stringify(modelAliases),
+    sealedHeaders ?? null, apiStyle ?? null,
+    options?.models === undefined ? null : JSON.stringify(options.models),
+    Number(options?.headers !== undefined), Number(apiStyle !== undefined),
+  );
+  return {
+    provider: norm,
+    ...(scope ? { scope } : {}),
+    baseUrl: baseUrl ?? null,
+    ...(apiStyle !== undefined ? { apiStyle } : {}),
+    ...(modelAliases && { modelAliases }),
+    updated: true,
+  };
+}
+
+export async function getProviderSecret(runtime: TenantState, provider: string, scope?: string | null): Promise<ProviderCredentials | null> {
+  if (!readProfileOrNull(runtime)) return null;
+  const row = findSealedProviderRow(runtime, [provider], scope);
+  return row && await openProviderCredentials(runtime, row);
+}
+
+export async function openProviderCredentials(runtime: TenantState, row: SealedProviderRow): Promise<ProviderCredentials> {
+  const headers = row.sealed_headers_json
+    ? JSON.parse(await openSecret(row.sealed_headers_json, vaultSecret(runtime.env))) as Record<string, string>
+    : undefined;
+  return {
+    provider: row.provider,
+    apiKey: row.sealed_api_key ? await openSecret(row.sealed_api_key, vaultSecret(runtime.env)) : "",
+    baseUrl: row.base_url,
+    ...(row.model_aliases_json && { modelAliases: JSON.parse(row.model_aliases_json) as Record<string, string> }),
+    ...(headers && Object.keys(headers).length > 0 && { headers }),
+    ...(row.api_style && { apiStyle: row.api_style as ProviderApiStyle }),
+    ...(row.model_specs_json && { models: JSON.parse(row.model_specs_json) as Record<string, DeclaredModelSpec> }),
+    ...(row.scope && { scope: row.scope }),
+  };
+}
+
+const ProviderListRow = Schema.Struct({
+  provider: Schema.String,
+  base_url: Schema.NullOr(Schema.String),
+  api_style: Schema.NullOr(Schema.String),
+  model_aliases_json: Schema.NullOr(Schema.String),
+  model_specs_json: Schema.NullOr(Schema.String),
+  updated_at: Schema.Number,
+});
+export async function listProviders(runtime: TenantState, scope?: string | null): Promise<
+  Array<{
+    provider: string;
+    baseUrl: string | null;
+    apiStyle: ProviderApiStyle | null;
+    modelAliases?: Record<string, string>;
+    models?: Record<string, DeclaredModelSpec>;
+    updatedAt: number;
+  }>
+> {
+  requireProfile(runtime);
+  const normScope = scope?.trim() || null;
+  const rows = runtime.queryDecoded(
+    ProviderListRow,
+    `SELECT provider, base_url, api_style, model_aliases_json, model_specs_json, updated_at
+     FROM ${providerKeyTable(normScope)} ${normScope ? "WHERE scope = ?" : ""} ORDER BY provider ASC`,
+    ...(normScope ? [normScope] : []),
+  );
+  return rows.map((r) => ({
+    provider: r.provider,
+    baseUrl: r.base_url,
+    apiStyle: (r.api_style as ProviderApiStyle | null) ?? null,
+    ...(r.model_aliases_json ? { modelAliases: JSON.parse(r.model_aliases_json) as Record<string, string> } : {}),
+    ...(r.model_specs_json ? { models: JSON.parse(r.model_specs_json) as Record<string, DeclaredModelSpec> } : {}),
+    updatedAt: r.updated_at,
+  }));
+}
+
+export async function deleteProvider(runtime: TenantState, provider: string, scope?: string | null): Promise<void> {
+  requireProfile(runtime);
+  const normScope = scope?.trim() || null;
+  runtime.sql.exec(
+    `DELETE FROM ${providerKeyTable(normScope)} WHERE ${normScope ? "scope = ? AND " : ""}provider = ?`,
+    ...(normScope ? [normScope] : []), provider.toLowerCase(),
+  );
+}
+
+export async function deleteKeyScope(runtime: TenantState, scope: string): Promise<void> {
+  requireProfile(runtime);
+  const normScope = scope.trim();
+  if (!normScope) return;
+  runtime.sql.exec(`DELETE FROM scoped_provider_keys WHERE scope = ?1`, normScope);
+}
+
+export function findSealedProviderRow(runtime: TenantState, candidates: string[], scope?: string | null): SealedProviderRow | null {
+  const normScope = scope?.trim() || null;
+  const query = `SELECT ${normScope ? "scope, " : ""}provider, sealed_api_key, base_url,
+      model_aliases_json, sealed_headers_json, api_style, model_specs_json
+    FROM ${providerKeyTable(normScope)} WHERE ${normScope ? "scope = ? AND " : ""}provider = ? LIMIT 1`;
+  for (const candidate of candidates) {
+    const [row] = runtime.sql.exec<SealedProviderRow>(query, ...(normScope ? [normScope] : []), candidate.toLowerCase()).toArray();
+    if (row) return row;
+  }
+  return null;
 }

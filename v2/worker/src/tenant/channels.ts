@@ -1,16 +1,14 @@
-import * as Effect from "effect/Effect";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
-import type { TenantState } from "./runtime.ts";
+import { type TenantState, neverInitialized } from "./runtime.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { DEFAULT_LIMITS, type ChannelRuntimeConfig } from "../channels/types.ts";
-import { mintChannelId, parseChannelTenantId, sealSecret, vaultSecret } from "../crypto.ts";
+import { mintChannelId, parseChannelTenantId, randomId, sealSecret, vaultSecret } from "../crypto.ts";
 import { configJsonNeedsSealing, configJsonSealState, sealConfigJson } from "../lib/tool-header-seal.ts";
 import { type AgentUpsertInput, type ChannelWebhookSettings } from "../types.ts";
-import { requireProfile, readProfileOrNull } from "./profile.ts";
-import { CONSOLE_ACCOUNTS_DO_NAME, ensureConsoleAccountTables } from "./console-auth.ts";
-import { neverInitialized } from "./schema.ts";
+import { requireProfile, readProfileOrNull, CONSOLE_ACCOUNTS_DO_NAME, ensureConsoleAccountTables } from "./accounts.ts";
 import { BadRequestError, ConflictError } from "../effect/errors.ts";
-import { DoSqlite } from "../effect/do-sqlite.ts";
+import { parseWebhookEvents, storedWebhookEvents } from "../webhooks.ts";
 
 export interface ChannelView {
   id: string;
@@ -77,6 +75,11 @@ export interface ChannelAdapterRecord {
   maskedCredentials: Record<string, string>;
 }
 
+function invalidRequest(message: string): BadRequestError {
+  return new BadRequestError({ code: "invalid_request", message });
+}
+
+const isString = Schema.is(Schema.String);
 const nullableText = Schema.NullOr(Schema.String);
 const ChannelRow = Schema.Struct({
   id: Schema.String,
@@ -111,16 +114,29 @@ function adapterJsonOf(record: ChannelAdapterRecord) {
   };
 }
 
-function channelViewOf(row: ChannelRow): ChannelView {
-  const base: ChannelView = {
+function channelBaseOf(row: ChannelRow) {
+  return {
     id: row.id,
     kind: row.kind,
     name: row.name,
     definition: row.definition_slug,
     outboundUrl: row.outbound_url,
-    ...(!row.adapter || row.adapter === "http" ? { hasSecret: Boolean(row.sealed_secret) } : {}),
     ...(row.webhook_settings_json === null ? {} : { webhookSettings: JSON.parse(row.webhook_settings_json) as ChannelWebhookSettings }),
     createdAt: row.created_at,
+  };
+}
+
+function channelStatusOf(row: ChannelRow) {
+  return {
+    status: (row.status ?? "active") as ChannelRuntimeConfig["status"],
+    ...(row.status_reason ? { statusReason: row.status_reason } : {}),
+  };
+}
+
+function channelViewOf(row: ChannelRow): ChannelView {
+  const base = {
+    ...channelBaseOf(row),
+    ...(!row.adapter || row.adapter === "http" ? { hasSecret: Boolean(row.sealed_secret) } : {}),
   };
   if (!row.adapter || !row.adapter_json) return base;
   const json = JSON.parse(row.adapter_json) as ReturnType<typeof adapterJsonOf>;
@@ -133,8 +149,7 @@ function channelViewOf(row: ChannelRow): ChannelView {
     limits: json.limits,
     settings: json.settings,
     account: json.account,
-    status: (row.status ?? "active") as ChannelRuntimeConfig["status"],
-    ...(row.status_reason ? { statusReason: row.status_reason } : {}),
+    ...channelStatusOf(row),
     credentials: json.masked ?? {},
     ...(row.agent_id ? { agent: row.agent_id } : {}),
   };
@@ -143,12 +158,9 @@ function channelViewOf(row: ChannelRow): ChannelView {
 function channelRuntimeOf(row: ChannelRow, tenantId: string): ChannelRuntimeConfig {
   const json = row.adapter_json ? JSON.parse(row.adapter_json) as ReturnType<typeof adapterJsonOf> : null;
   return {
-    id: row.id,
+    ...channelBaseOf(row),
     tenantId,
-    kind: row.kind,
     adapter: (row.adapter as ChannelRuntimeConfig["adapter"]) ?? null,
-    name: row.name,
-    definition: row.definition_slug,
     agentConfigJson: row.agent_config_json,
     scope: json?.scope ?? "thread",
     ...(json?.keyTemplate ? { keyTemplate: json.keyTemplate } : {}),
@@ -156,14 +168,10 @@ function channelRuntimeOf(row: ChannelRow, tenantId: string): ChannelRuntimeConf
     limits: json?.limits ?? DEFAULT_LIMITS,
     settings: json?.settings ?? {},
     account: json?.account ?? {},
-    status: (row.status ?? "active") as ChannelRuntimeConfig["status"],
-    ...(row.status_reason ? { statusReason: row.status_reason } : {}),
+    ...channelStatusOf(row),
     sealedCredentials: row.sealed_credentials,
     sealedWebhookSecret: row.sealed_webhook_secret,
-    outboundUrl: row.outbound_url,
     sealedSecret: row.sealed_secret,
-    ...(row.webhook_settings_json === null ? {} : { webhookSettings: JSON.parse(row.webhook_settings_json) as ChannelWebhookSettings }),
-    createdAt: row.created_at,
     ...(row.adapter && row.agent_id ? { agent: row.agent_id } : {}),
   };
 }
@@ -175,13 +183,19 @@ function serializeChannelMutation<T>(runtime: TenantState, operation: () => Prom
   return result;
 }
 
+const isLegacyChannelId = Schema.is(Schema.String.check(Schema.isPattern(/^ch_[a-f0-9]{20}$/)));
+
+function validateLegacyChannelId(id: string): void {
+  if (!isLegacyChannelId(id)) {
+    throw invalidRequest("Channel id must match ch_ followed by 20 lowercase hex characters");
+  }
+}
+
 export async function createRoutedChannel(runtime: TenantState, input: ChannelCreateInput): Promise<ChannelView> {
   return serializeChannelMutation(runtime, async () => {
     const profile = requireProfile(runtime);
     if (input.id !== undefined) {
-      if (typeof input.id !== "string" || !/^ch_[a-f0-9]{20}$/.test(input.id)) {
-        throw new BadRequestError({ code: "invalid_request", message: "Channel id must match ch_ followed by 20 lowercase hex characters" });
-      }
+      validateLegacyChannelId(input.id);
       // Reserve before creating the row. A failed import keeps its reservation
       // for this tenant to retry; another tenant cannot claim its public URL.
       await getTenantStub(runtime.env, CONSOLE_ACCOUNTS_DO_NAME).registerChannelRoute(input.id, profile.id);
@@ -204,37 +218,35 @@ export async function deleteRoutedChannel(runtime: TenantState, channelId: strin
 
 export async function createChannel(runtime: TenantState, input: ChannelCreateInput): Promise<ChannelView> {
   const profile = requireProfile(runtime);
-  if (input.id !== undefined && (typeof input.id !== "string" || !/^ch_[a-f0-9]{20}$/.test(input.id))) {
-    throw new BadRequestError({ code: "invalid_request", message: "Channel id must match ch_ followed by 20 lowercase hex characters" });
-  }
+  if (input.id !== undefined) validateLegacyChannelId(input.id);
   const settings = input.webhookSettings;
   if (settings !== undefined) {
-    if (!settings || typeof settings !== "object" || Array.isArray(settings)) {
-      throw new BadRequestError({ code: "invalid_request", message: "webhookSettings must be an object" });
+    if (!Predicate.isObject(settings)) {
+      throw invalidRequest("webhookSettings must be an object");
     }
     if (settings.signatureType !== undefined && !["hmac-sha256", "token"].includes(settings.signatureType)) {
-      throw new BadRequestError({ code: "invalid_request", message: "Invalid webhook signatureType" });
+      throw invalidRequest("Invalid webhook signatureType");
     }
     if (settings.signatureEncoding !== undefined && !["hex", "base64"].includes(settings.signatureEncoding)) {
-      throw new BadRequestError({ code: "invalid_request", message: "Invalid webhook signatureEncoding" });
+      throw invalidRequest("Invalid webhook signatureEncoding");
     }
     for (const field of ["signatureHeader", "signaturePrefix", "promptPrefix", "sender", "idHeader", "conversationKey"] as const) {
-      if (settings[field] !== undefined && typeof settings[field] !== "string") {
-        throw new BadRequestError({ code: "invalid_request", message: `webhookSettings.${field} must be a string` });
+      if (settings[field] !== undefined && !isString(settings[field])) {
+        throw invalidRequest(`webhookSettings.${field} must be a string`);
       }
     }
     for (const field of ["signatureHeader", "idHeader"] as const) {
       if (settings[field] !== undefined && !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(settings[field])) {
-        throw new BadRequestError({ code: "invalid_request", message: `webhookSettings.${field} must be a valid header name` });
+        throw invalidRequest(`webhookSettings.${field} must be a valid header name`);
       }
     }
     if ([settings.signatureType, settings.signatureHeader, settings.signaturePrefix, settings.signatureEncoding].some(value => value !== undefined)
-      && (typeof input.secret !== "string" || !input.secret.trim())) {
-      throw new BadRequestError({ code: "invalid_request", message: "A webhook signature requires a non-empty secret" });
+      && (!isString(input.secret) || !input.secret.trim())) {
+      throw invalidRequest("A webhook signature requires a non-empty secret");
     }
   }
   if (input.preassignedId !== undefined && parseChannelTenantId(input.preassignedId) !== profile.id) {
-    throw new BadRequestError({ code: "invalid_request", message: "A preassigned channel id must belong to this tenant" });
+    throw invalidRequest("A preassigned channel id must belong to this tenant");
   }
   const id = input.id ?? input.preassignedId ?? mintChannelId(profile.id);
   const adapterRecord = input.adapterRecord;
@@ -250,8 +262,8 @@ export async function createChannel(runtime: TenantState, input: ChannelCreateIn
   // ensureChannelAgent opens them for the agent it creates.
   const agentConfigJson = await sealConfigJson(runtime.env, profile.id, JSON.stringify(input.agentConfig ?? {}));
 
-  if (input.agentId !== undefined && (!adapterRecord || typeof input.agentId !== "string" || !input.agentId || input.definition)) {
-    throw new BadRequestError({ code: "invalid_request", message: "An agent is for adapter channels, instead of a definition" });
+  if (input.agentId !== undefined && (!adapterRecord || !isString(input.agentId) || !input.agentId || input.definition)) {
+    throw invalidRequest("An agent is for adapter channels, instead of a definition");
   }
   runtime.sql.exec(
     `INSERT INTO channels (id, kind, name, definition_slug, agent_config_json, outbound_url, sealed_secret, webhook_settings_json, created_at,
@@ -279,13 +291,13 @@ export async function createChannel(runtime: TenantState, input: ChannelCreateIn
   return channelViewOf(row!);
 }
 
-const readChannelRows = Effect.fn("TenantChannels.read")(function*(query: string, ...params: SqlStorageValue[]) {
-  const db = yield* DoSqlite;
-  return yield* db.queryDecoded(ChannelRow, query, ...params);
-});
-
 function readChannelRow(runtime: TenantState, channelId: string): ChannelRow | null {
-  return runtime.runSync(readChannelRows(`SELECT * FROM channels WHERE id = ?1 LIMIT 1`, channelId))[0] ?? null;
+  return runtime.queryOne(ChannelRow, "SELECT * FROM channels WHERE id = ?1 LIMIT 1", channelId) ?? null;
+}
+
+function channelUpdateResult(runtime: TenantState, channelId: string, tenantId: string) {
+  const row = readChannelRow(runtime, channelId)!;
+  return { view: channelViewOf(row), runtime: channelRuntimeOf(row, tenantId) };
 }
 
 /** The row, with a pre-sealing agent config sealed in place first (lazy migration, V2-L16). */
@@ -305,7 +317,7 @@ async function readSealedChannelRow(runtime: TenantState, channelId: string, ten
 
 export async function listChannels(runtime: TenantState): Promise<ChannelView[]> {
   requireProfile(runtime);
-  return runtime.runSync(readChannelRows(`SELECT * FROM channels ORDER BY created_at DESC`)).map(channelViewOf);
+  return runtime.queryDecoded(ChannelRow, "SELECT * FROM channels ORDER BY created_at DESC").map(channelViewOf);
 }
 
 export async function getChannel(runtime: TenantState, channelId: string): Promise<ChannelView | null> {
@@ -314,11 +326,13 @@ export async function getChannel(runtime: TenantState, channelId: string): Promi
   return row ? channelViewOf(row) : null;
 }
 
+function readChannelIngressProfile(runtime: TenantState) {
+  // Before channel authentication, a made-up tenant id must not get a schema.
+  return neverInitialized(runtime) ? null : readProfileOrNull(runtime);
+}
+
 export async function getChannelInternal(runtime: TenantState, channelId: string): Promise<ChannelInternalRecord | null> {
-  // Reached before authentication (channel ingress and its Authorization-signature check), with a tenant id taken
-  // from the channel id: a made-up tenant must not get a schema.
-  if (neverInitialized(runtime)) return null;
-  const profile = readProfileOrNull(runtime);
+  const profile = readChannelIngressProfile(runtime);
   if (!profile) return null;
   const row = await readSealedChannelRow(runtime, channelId, profile.id);
   if (!row) return null;
@@ -332,8 +346,7 @@ export async function getChannelInternal(runtime: TenantState, channelId: string
 
 /** What a ChannelDO runs on: the row with its sealed values, as one snapshot. */
 export async function getChannelRuntime(runtime: TenantState, channelId: string): Promise<ChannelRuntimeConfig | null> {
-  if (neverInitialized(runtime)) return null;
-  const profile = readProfileOrNull(runtime);
+  const profile = readChannelIngressProfile(runtime);
   if (!profile) return null;
   const row = await readSealedChannelRow(runtime, channelId, profile.id);
   return row ? channelRuntimeOf(row, profile.id) : null;
@@ -370,22 +383,20 @@ export async function updateChannel(runtime: TenantState, channelId: string, pat
     patch.adapterRecord ? patch.adapterRecord.statusReason ?? null : row.status_reason,
     configJsonSealState(agentConfigJson),
   );
-  const updated = readChannelRow(runtime, channelId)!;
-  return { view: channelViewOf(updated), runtime: channelRuntimeOf(updated, profile.id) };
+  return channelUpdateResult(runtime, channelId, profile.id);
 }
 
 /** A new signing secret for an http channel, sealed by the Worker. The old one stops verifying at once. */
 export async function replaceChannelSecret(runtime: TenantState, channelId: string, sealedSecret: string): Promise<{ view: ChannelView; runtime: ChannelRuntimeConfig } | null> {
   const profile = requireProfile(runtime);
-  if (typeof sealedSecret !== "string" || !sealedSecret) {
-    throw new BadRequestError({ code: "invalid_request", message: "sealedSecret must be a non-empty string" });
+  if (!isString(sealedSecret) || !sealedSecret) {
+    throw invalidRequest("sealedSecret must be a non-empty string");
   }
   const row = readChannelRow(runtime, channelId);
   if (!row) return null;
-  if (row.kind !== "http") throw new BadRequestError({ code: "invalid_request", message: "secret can't be changed; create a new channel" });
+  if (row.kind !== "http") throw invalidRequest("secret can't be changed; create a new channel");
   runtime.exec("UPDATE channels SET sealed_secret = ?2 WHERE id = ?1", channelId, sealedSecret);
-  const updated = readChannelRow(runtime, channelId)!;
-  return { view: channelViewOf(updated), runtime: channelRuntimeOf(updated, profile.id) };
+  return channelUpdateResult(runtime, channelId, profile.id);
 }
 
 /** Pairing in the ChannelDO names the owner; it is kept here so updates and a fresh ChannelDO know it. */
@@ -421,9 +432,9 @@ export async function setChannelAgent(runtime: TenantState, channelId: string, a
   const profile = requireProfile(runtime);
   const row = readChannelRow(runtime, channelId);
   if (!row) return null;
-  if (!row.adapter) throw new BadRequestError({ code: "invalid_request", message: "agent is for adapter channels; this is a legacy channel" });
+  if (!row.adapter) throw invalidRequest("agent is for adapter channels; this is a legacy channel");
   if (agentId !== null) {
-    if (typeof agentId !== "string" || !agentId) throw new BadRequestError({ code: "invalid_request", message: "agent must be an agent id" });
+    if (typeof agentId !== "string" || !agentId) throw invalidRequest("agent must be an agent id");
     runtime.sql.exec(
       "UPDATE channels SET agent_id = ?2, definition_slug = NULL, agent_config_json = '{}', headers_sealed_by = ?3 WHERE id = ?1",
       channelId, agentId, configJsonSealState("{}"),
@@ -433,17 +444,13 @@ export async function setChannelAgent(runtime: TenantState, channelId: string, a
       "UPDATE channels SET agent_id = NULL, definition_slug = ?2 WHERE id = ?1", channelId, definition ?? row.definition_slug,
     );
   }
-  const updated = readChannelRow(runtime, channelId)!;
-  return { view: channelViewOf(updated), runtime: channelRuntimeOf(updated, profile.id) };
+  return channelUpdateResult(runtime, channelId, profile.id);
 }
 
 export async function deleteChannel(runtime: TenantState, channelId: string): Promise<boolean> {
   requireProfile(runtime);
-  const existing = runtime.sql
-    .exec<{ id: string }>(`SELECT id FROM channels WHERE id = ?1 LIMIT 1`, channelId)
-    .toArray();
-  if (existing.length === 0) return false;
-  runtime.sql.exec(`DELETE FROM channels WHERE id = ?1`, channelId);
+  const deleted = runtime.sql.exec("DELETE FROM channels WHERE id = ?1", channelId).rowsWritten > 0;
+  if (!deleted) return false;
   runtime.sql.exec(`DELETE FROM channel_deliveries WHERE channel_id = ?1`, channelId);
   return true;
 }
@@ -468,17 +475,22 @@ export async function releaseChannelDelivery(runtime: TenantState, channelId: st
   runtime.sql.exec(`DELETE FROM channel_deliveries WHERE delivery_key = ?1`, JSON.stringify([channelId, deliveryKey]));
 }
 
+function channelRouteTenant(runtime: TenantState, channelId: string): string | null {
+  const row = runtime.sql.exec<{ tenant_id: string }>(
+    "SELECT tenant_id FROM channel_routes WHERE channel_id = ?1", channelId,
+  ).toArray()[0];
+  return row?.tenant_id ?? null;
+}
+
 export async function registerChannelRoute(runtime: TenantState, channelId: string, tenantId: string): Promise<{ created: boolean }> {
   ensureConsoleAccountTables(runtime);
   if (!/^ch_[a-f0-9]{20}$/.test(channelId) || !tenantId) {
-    throw new BadRequestError({ code: "invalid_request", message: "A legacy channel id and tenant id are required" });
+    throw invalidRequest("A legacy channel id and tenant id are required");
   }
   return runtime.transactionSync(() => {
-    const existing = runtime.sql.exec<{ tenant_id: string }>(
-      `SELECT tenant_id FROM channel_routes WHERE channel_id = ?1`, channelId,
-    ).toArray()[0];
-    if (existing) {
-      if (existing.tenant_id !== tenantId) {
+    const existing = channelRouteTenant(runtime, channelId);
+    if (existing !== null) {
+      if (existing !== tenantId) {
         throw new ConflictError({ code: "channel_id_conflict", message: "Channel id is already registered to another tenant" });
       }
       return { created: false };
@@ -493,10 +505,13 @@ export async function registerChannelRoute(runtime: TenantState, channelId: stri
 
 export async function resolveChannelRoute(runtime: TenantState, channelId: string): Promise<string | null> {
   ensureConsoleAccountTables(runtime);
-  const row = runtime.sql.exec<{ tenant_id: string }>(
-    `SELECT tenant_id FROM channel_routes WHERE channel_id = ?1`, channelId,
+  return channelRouteTenant(runtime, channelId);
+}
+
+function readChannelEmailRoute(runtime: TenantState, address: string) {
+  return runtime.sql.exec<{ channel_id: string; tenant_id: string }>(
+    "SELECT channel_id, tenant_id FROM channel_email_routes WHERE address = ?1", address,
   ).toArray()[0];
-  return row?.tenant_id ?? null;
 }
 
 /** Email channels: an address belongs to one channel, across every tenant (the registry lives here). */
@@ -504,9 +519,7 @@ export async function registerChannelEmailRoute(runtime: TenantState, address: s
   ensureConsoleAccountTables(runtime);
   const value = address.trim().toLowerCase();
   runtime.transactionSync(() => {
-    const existing = runtime.sql.exec<{ channel_id: string }>(
-      `SELECT channel_id FROM channel_email_routes WHERE address = ?1`, value,
-    ).toArray()[0];
+    const existing = readChannelEmailRoute(runtime, value);
     if (existing && existing.channel_id !== channelId) {
       throw new ConflictError({ code: "email_address_taken", message: `The address ${value} is already used by another channel` });
     }
@@ -521,9 +534,7 @@ export async function registerChannelEmailRoute(runtime: TenantState, address: s
 
 export async function resolveChannelEmailRoute(runtime: TenantState, address: string): Promise<{ channelId: string; tenantId: string } | null> {
   ensureConsoleAccountTables(runtime);
-  const row = runtime.sql.exec<{ channel_id: string; tenant_id: string }>(
-    `SELECT channel_id, tenant_id FROM channel_email_routes WHERE address = ?1`, address.trim().toLowerCase(),
-  ).toArray()[0];
+  const row = readChannelEmailRoute(runtime, address.trim().toLowerCase());
   return row ? { channelId: row.channel_id, tenantId: row.tenant_id } : null;
 }
 
@@ -540,4 +551,238 @@ export async function deleteChannelRoute(runtime: TenantState, channelId: string
     `DELETE FROM channel_routes WHERE channel_id = ?1 AND (?2 IS NULL OR tenant_id = ?2) RETURNING channel_id`,
     channelId, tenantId ?? null,
   ).toArray().length > 0;
+}
+
+// ---- Outbound event webhooks ----
+
+export interface WebhookView {
+  id: string;
+  url: string;
+  events: string[] | null;
+  enabled: boolean;
+  createdAt: number;
+  lastDelivery?: WebhookDelivery | null;
+  lastSuccessAt?: number | null;
+  consecutiveFailures?: number;
+}
+
+/** A stored `events_json` through `storedWebhookEvents`; JSON that does not parse is unusable too (V2-L20). */
+function readWebhookEvents(json: string): string[] | null {
+  try {
+    return storedWebhookEvents(JSON.parse(json));
+  } catch {
+    return null;
+  }
+}
+
+/** A webhook's latest delivery attempt as `GET /v2/webhooks` reports it (V2-L12). `error` is a fixed code, never text. */
+export interface WebhookDelivery {
+  at: number;
+  eventId: string;
+  eventType: string;
+  ok: boolean;
+  status: number | null;
+  error: `http_${number}` | "timeout" | "redirect" | "invalid_webhook_url" | "network" | null;
+  attempt: number;
+  durationMs: number;
+}
+
+export interface WebhookDeliveryResult extends WebhookDelivery {
+  webhookId: string;
+  url?: string;
+}
+
+export type WebhookPatch = Partial<Pick<WebhookView, "url" | "events" | "enabled">>;
+
+export interface WebhookTargetRecord {
+  id: string;
+  url: string;
+  events: string[];
+  sealedSecret: string;
+  /** When the latest delivery was recorded and when one last worked (V2-L12); absent from TenantDOs before it. */
+  lastDeliveryAt?: number | null;
+  lastSuccessAt?: number | null;
+}
+
+const webhookColumns = {
+  id: Schema.String,
+  url: Schema.String,
+  events_json: Schema.String,
+  last_success_at: Schema.NullOr(Schema.Number),
+};
+const WebhookMetadataRow = Schema.Struct({
+  ...webhookColumns,
+  enabled: Schema.Number,
+  created_at: Schema.Number,
+  last_delivery_json: Schema.NullOr(Schema.String),
+  consecutive_failures: Schema.Number,
+});
+const WebhookTargetRow = Schema.Struct({
+  ...webhookColumns,
+  sealed_secret: Schema.String,
+  last_delivery_at: Schema.NullOr(Schema.Number),
+});
+const webhookViewColumns = "id, url, events_json, enabled, created_at, last_delivery_json, last_success_at, consecutive_failures";
+const webhookTargetColumns = "id, url, events_json, sealed_secret, last_delivery_at, last_success_at";
+const WebhookUrlRow = Schema.Struct({ url: Schema.String });
+const WebhookTargetWithEnabledRow = Schema.Struct({ ...WebhookTargetRow.fields, enabled: Schema.Number });
+
+function webhookView(row: typeof WebhookMetadataRow.Type): WebhookView {
+  return {
+    id: row.id,
+    url: row.url,
+    events: readWebhookEvents(row.events_json),
+    enabled: Boolean(row.enabled),
+    createdAt: row.created_at,
+    lastDelivery: row.last_delivery_json === null ? null : JSON.parse(row.last_delivery_json) as WebhookDelivery,
+    lastSuccessAt: row.last_success_at,
+    consecutiveFailures: row.consecutive_failures,
+  };
+}
+
+function webhookTarget(row: typeof WebhookTargetRow.Type, events: string[]): WebhookTargetRecord {
+  return {
+    id: row.id,
+    url: row.url,
+    events,
+    sealedSecret: row.sealed_secret,
+    lastDeliveryAt: row.last_delivery_at,
+    lastSuccessAt: row.last_success_at,
+  };
+}
+
+export async function createWebhook(runtime: TenantState, input: {
+  url: string;
+  events?: unknown;
+  secret?: string;
+}): Promise<WebhookView & { secret: string }> {
+  requireProfile(runtime);
+  const events = parseWebhookEvents(input.events);
+  const id = randomId("wh", 8);
+  const secret = input.secret?.trim() || randomId("whsec", 16);
+  const sealedSecret = await sealSecret(secret, vaultSecret(runtime.env));
+  const createdAt = runtime.now();
+
+  runtime.sql.exec(
+    `INSERT INTO webhooks (id, url, events_json, sealed_secret, enabled, created_at)
+     VALUES (?1, ?2, ?3, ?4, 1, ?5)`,
+    id,
+    input.url,
+    JSON.stringify(events),
+    sealedSecret,
+    createdAt,
+  );
+
+  return { id, url: input.url, events, enabled: true, createdAt, secret };
+}
+
+export async function listWebhooks(runtime: TenantState): Promise<WebhookView[]> {
+  requireProfile(runtime);
+  return runtime.queryDecoded(WebhookMetadataRow,
+    `SELECT ${webhookViewColumns} FROM webhooks ORDER BY created_at DESC`,
+  ).map(webhookView);
+}
+
+export async function updateWebhook(runtime: TenantState, webhookId: string, patch: WebhookPatch): Promise<WebhookView | null> {
+  requireProfile(runtime);
+  if (!isString(webhookId)) throw invalidRequest("Webhook id must be a string");
+  if (!Predicate.isObject(patch)) {
+    throw invalidRequest("Send a JSON object with url, events or enabled");
+  }
+  const updates: string[] = [];
+  const bindings: SqlStorageValue[] = [];
+  if (patch.url !== undefined) {
+    if (!isString(patch.url)) throw invalidRequest("url must be a string");
+    updates.push("url = ?");
+    bindings.push(patch.url);
+  }
+  if (patch.events !== undefined) {
+    const events = parseWebhookEvents(patch.events);
+    updates.push("events_json = ?");
+    bindings.push(JSON.stringify(events));
+  }
+  if (patch.enabled !== undefined) {
+    if (typeof patch.enabled !== "boolean") throw invalidRequest("enabled must be true or false");
+    updates.push("enabled = ?");
+    bindings.push(Number(patch.enabled));
+  }
+  if (!updates.length) throw invalidRequest("Send at least one of url, events or enabled");
+
+  const existing = runtime.queryOne(WebhookUrlRow, "SELECT url FROM webhooks WHERE id = ?", webhookId);
+  if (!existing) return null;
+  if (patch.url !== undefined && patch.url !== existing.url) {
+    updates.push("last_delivery_json = NULL", "last_delivery_at = NULL", "last_success_at = NULL", "consecutive_failures = 0");
+  }
+  const row = runtime.queryOne(WebhookMetadataRow,
+    `UPDATE webhooks SET ${updates.join(", ")} WHERE id = ? RETURNING ${webhookViewColumns}`, ...bindings, webhookId,
+  );
+  return webhookView(row!);
+}
+
+const isWebhookDeliveryResult = Schema.is(Schema.Struct({
+  webhookId: Schema.String,
+  url: Schema.optional(Schema.String),
+  at: Schema.Int,
+  eventId: Schema.String,
+  eventType: Schema.String,
+  ok: Schema.Boolean,
+  status: Schema.NullOr(Schema.Int),
+  attempt: Schema.Int.check(Schema.isGreaterThanOrEqualTo(1)),
+  durationMs: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+}));
+
+export async function recordWebhookDeliveries(runtime: TenantState, results: WebhookDeliveryResult[]): Promise<void> {
+  if (!Array.isArray(results) || !results.length || neverInitialized(runtime) || !readProfileOrNull(runtime)) return;
+  runtime.transactionSync(() => {
+    for (const result of results.slice(0, 100)) {
+      if (!result || typeof result !== "object") continue;
+      const { webhookId, url, at, eventId, eventType, ok, status, error, attempt, durationMs } = result;
+      const delivery = { at, eventId, eventType, ok, status, error, attempt, durationMs };
+      if (!isWebhookDeliveryResult({ webhookId, url, ...delivery })) continue;
+      if (
+        error !== null && error !== "timeout" && error !== "redirect" && error !== "invalid_webhook_url" &&
+        error !== "network" && !(status !== null && error === `http_${status}`)
+      ) continue;
+      runtime.sql.exec(
+        `UPDATE webhooks SET last_delivery_json = ?1, last_delivery_at = ?2,
+           last_success_at = CASE WHEN ?3 THEN ?2 ELSE last_success_at END,
+           consecutive_failures = CASE WHEN ?3 THEN 0 ELSE consecutive_failures + 1 END
+         WHERE id = ?4 AND (?5 IS NULL OR url = ?5) AND (last_delivery_at IS NULL OR last_delivery_at <= ?2)`,
+        JSON.stringify(delivery), at, Number(ok), webhookId, url ?? null,
+      );
+    }
+  });
+}
+
+export async function listEnabledWebhookTargets(runtime: TenantState): Promise<WebhookTargetRecord[]> {
+  const profile = readProfileOrNull(runtime);
+  if (!profile) return [];
+  const rows = runtime.queryDecoded(WebhookTargetRow,
+    `SELECT ${webhookTargetColumns} FROM webhooks WHERE enabled = 1`,
+  );
+  const targets: WebhookTargetRecord[] = [];
+  for (const r of rows) {
+    const events = readWebhookEvents(r.events_json);
+    // Left out, not sent as []: an older AgentDO or Worker delivering from this list reads [] as every event.
+    if (events === null) {
+      console.warn({ message: "Webhook skipped: its events are not a list of event types", webhookId: r.id, tenantId: profile.id });
+      continue;
+    }
+    targets.push(webhookTarget(r, events));
+  }
+  return targets;
+}
+
+/** One webhook, paused or not, for `POST /v2/webhooks/:id/test`. A test ignores `events`, so unusable ones are []. */
+export async function getWebhookTarget(runtime: TenantState, webhookId: string): Promise<(WebhookTargetRecord & { enabled: boolean }) | null> {
+  requireProfile(runtime);
+  const row = runtime.queryOne(WebhookTargetWithEnabledRow,
+    `SELECT ${webhookTargetColumns}, enabled FROM webhooks WHERE id = ?`, webhookId,
+  );
+  return row ? { ...webhookTarget(row, readWebhookEvents(row.events_json) ?? []), enabled: Boolean(row.enabled) } : null;
+}
+
+export async function deleteWebhook(runtime: TenantState, webhookId: string): Promise<boolean> {
+  requireProfile(runtime);
+  return runtime.sql.exec("DELETE FROM webhooks WHERE id = ?1", webhookId).rowsWritten > 0;
 }

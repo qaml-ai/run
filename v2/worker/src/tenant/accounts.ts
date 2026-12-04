@@ -1,15 +1,344 @@
-import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import type { TenantState } from "./runtime.ts";
 import { createConsoleSessionCookie } from "../../../shared/console-session.ts";
 import { SCAN_LOGIN_TTL_SECONDS } from "../../../shared/scan-login.ts";
 import { mintTenantApiKey, randomId } from "../crypto.ts";
-import { ApiError, SCAN_LOGIN_SESSION_KEY_NAME } from "../types.ts";
-import { requireProfile, readProfileOrNull } from "./profile.ts";
-import { insertApiKey } from "./keys.ts";
-import { ensureSql } from "./schema.ts";
-import { BadRequestError, ForbiddenError, ConflictError } from "../effect/errors.ts";
-import { DoSqlite } from "../effect/do-sqlite.ts";
+import { STARTER_CREDIT_MODEL, isStarterCreditModel, type PlatformBilling } from "../starter-credit.ts";
+import { getProviderLookupCandidates } from "../pi/models.ts";
+import { assertModelNotRetired } from "../model-availability.ts";
+import { BROWSER_TENANT_SESSION_LIMIT_DEFAULT } from "../browser.ts";
+import { ApiError, accountSettingsPatch, CONSOLE_SESSION_KEY_NAME, SCAN_LOGIN_SESSION_KEY_NAME, type AccountSettingsPatch, type SetupState } from "../types.ts";
+import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from "../effect/errors.ts";
+import { findSealedProviderRow, insertApiKey, type VerifiedApiKey } from "./keys.ts";
+import { roundUsd, applyInfraCreditGrantSync, starterModelSettings, starterOnly } from "./ledger.ts";
+import { countBusyAgents } from "./agents.ts";
+import { abuseControls } from "./abuse.ts";
+import { addMissingColumns, ensureSql, neverInitialized, type TenantState } from "./runtime.ts";
+
+export interface TenantProfile {
+  defaultModel: string | null;
+  id: string;
+  name: string;
+  tier: string;
+  balanceUsd: number;
+  monthlyCapUsd: number;
+  concurrencyLimit: number;
+  rateLimitRpm: number;
+  /**
+   * Open Chromium (Browser Run) sessions the tenant may hold across all its agents: the operator-set value, else
+   * `BROWSER_TENANT_SESSION_LIMIT_DEFAULT` (20). `browser_open` past it is `429 browser_session_limit`.
+   */
+  browserSessionLimit: number;
+  createdAt: number;
+  /**
+   * `prepaid` (every self-serve and operator_made tenant): funding is checked before work starts. `internal`: one of
+   * camelAI's own products (an operator tenant). Usage is metered and settled the same way, but funding never refuses
+   * work. Set explicitly (tenant creation with kind operator, register-tenant, the ops account PATCH), never inferred.
+   */
+  billingMode: BillingMode;
+  /** For an internal tenant: whether `monthlyCapUsd` refuses work (an operator set it with confirm) or only alerts. */
+  hardMonthlyCap: boolean;
+}
+
+export type BillingMode = "prepaid" | "internal";
+
+/**
+ * An account's first run started with its own API key or an agent token (`TenantDO.getFirstApiRun`): the same record
+ * as `GET /v2/settings` `firstApiKeyRunAt`. `credential` is null for a mark written before it was kept.
+ */
+export interface FirstApiRun {
+  at: number;
+  credential: "api_key" | "agent_token" | null;
+}
+
+/** One operator change to a tenant's billing, cap, limits or credit (`ops_audit`). Values are as stored, as text. */
+export interface OpsAuditEntry {
+  id: number;
+  at: number;
+  actor: string;
+  action: string;
+  field: string;
+  oldValue: string | null;
+  newValue: string | null;
+  reason: string | null;
+}
+
+const ProfileNumber = Schema.Union([Schema.Number, Schema.String]);
+const ProfileRow = Schema.Struct({
+  tenant_id: Schema.String,
+  name: Schema.String,
+  tier: Schema.String,
+  balance_usd: ProfileNumber,
+  monthly_cap_usd: ProfileNumber,
+  concurrency_limit: ProfileNumber,
+  rate_limit_rpm: ProfileNumber,
+  created_at: ProfileNumber,
+  billing_mode: Schema.NullOr(Schema.String),
+  hard_monthly_cap: Schema.NullOr(ProfileNumber),
+  default_model: Schema.NullOr(Schema.String),
+  browser_session_limit: Schema.optionalKey(Schema.NullOr(ProfileNumber)),
+  first_api_key_run_at: Schema.optionalKey(Schema.NullOr(ProfileNumber)),
+});
+
+export function readProfileOrNull(runtime: TenantState): TenantProfile | null {
+  ensureSql(runtime);
+  const row = runtime.queryOne(ProfileRow, "SELECT * FROM tenant_profile WHERE id = 1");
+  if (!row) return null;
+  if (isScanLoginTenantId(row.tenant_id) && scanLoginAccountStatus(runtime) === "removed") return null;
+  runtime.firstApiKeyRunKnown = row.first_api_key_run_at != null;
+  return {
+    defaultModel: row.default_model,
+    id: row.tenant_id,
+    name: row.name,
+    tier: row.tier,
+    balanceUsd: Number(row.balance_usd),
+    monthlyCapUsd: Number(row.monthly_cap_usd),
+    concurrencyLimit: Number(row.concurrency_limit),
+    rateLimitRpm: Number(row.rate_limit_rpm),
+    browserSessionLimit: row.browser_session_limit === null || row.browser_session_limit === undefined ? BROWSER_TENANT_SESSION_LIMIT_DEFAULT : Number(row.browser_session_limit),
+    createdAt: Number(row.created_at),
+    billingMode: row.billing_mode === "internal" ? "internal" : "prepaid",
+    hardMonthlyCap: Number(row.hard_monthly_cap ?? 0) === 1,
+  };
+}
+
+export function requireProfile(runtime: TenantState): TenantProfile {
+  const profile = readProfileOrNull(runtime);
+  if (!profile) {
+    throw new NotFoundError({ code: "tenant_not_found", message: "Tenant not found" });
+  }
+  return profile;
+}
+
+/**
+ * The account's first run started with an API key or agent token, not the console's own sign-in key (V2-L20). One
+ * row written per account, ever. `readProfileOrNull`, which every run authorization calls, sets the flag from the
+ * column, so later runs run no statement for it, an evicted object included. A legacy console key reads the
+ * identity kind once per object life while the fact is unset (a reclassification shows after the object restarts).
+ */
+export function recordFirstApiKeyRun(runtime: TenantState, credential: "agent_token" | VerifiedApiKey): void {
+  if (runtime.firstApiKeyRunKnown) return;
+  if (credential !== "agent_token") {
+    if (credential.isConsoleSignInKey) return;
+    if (credential.isLegacyConsoleKeyCandidate) {
+      const kind = runtime.legacyKeyIdentityKind ?? abuseControls(runtime).identityKind();
+      if (kind === null) return;
+      runtime.legacyKeyIdentityKind = kind;
+      if (kind === "self_serve") return;
+    }
+  }
+  runtime.exec(
+    `UPDATE tenant_profile SET first_api_key_run_at = ?1, first_api_key_run_credential = ?2
+     WHERE id = 1 AND first_api_key_run_at IS NULL`,
+    runtime.now(), credential === "agent_token" ? "agent_token" : "api_key",
+  );
+  runtime.firstApiKeyRunKnown = true;
+}
+
+/**
+ * The account's first run with its own API key or agent token (`recordFirstApiKeyRun`), or null: none yet, or only
+ * before it was recorded. The same row `getSettings` answers `firstApiKeyRunAt` from.
+ */
+export async function getFirstApiRun(runtime: TenantState): Promise<FirstApiRun | null> {
+  ensureSql(runtime);
+  return readFirstApiRun(runtime);
+}
+
+const FirstApiRunRow = Schema.Struct({ at: Schema.NullOr(ProfileNumber), credential: Schema.NullOr(Schema.String) });
+export function readFirstApiRun(runtime: TenantState): FirstApiRun | null {
+  const row = runtime.queryOne(FirstApiRunRow,
+    "SELECT first_api_key_run_at AS at, first_api_key_run_credential AS credential FROM tenant_profile WHERE id = 1",
+  );
+  if (!row || row.at === null) return null;
+  return { at: Number(row.at), credential: row.credential === "api_key" || row.credential === "agent_token" ? row.credential : null };
+}
+
+// Tenant lifecycle and settings
+
+export async function initTenant(runtime: TenantState, input: {
+  tenantId: string;
+  name: string;
+  tier?: string;
+  initialCreditsUsd?: number;
+  initialStarterCreditUsd?: number;
+  starterCreditModel?: string;
+  /** BYOK infra (VM time) starter credit, granted in the same transaction that creates the tenant. */
+  initialInfraCreditUsd?: number;
+  monthlyCapUsd?: number;
+  concurrencyLimit?: number;
+  rateLimitRpm?: number;
+  keyId: string;
+  keyPrefix: string;
+  keyHash: string;
+  consoleSession?: boolean;
+  /** `internal` only for a tenant created as kind operator (one of camelAI's own products). */
+  billingMode?: BillingMode;
+}): Promise<TenantProfile> {
+  ensureSql(runtime);
+  const now = runtime.now();
+  const initialCredits = Number(input.initialCreditsUsd ?? 0);
+  const initialStarterCredit = roundUsd(Number(input.initialStarterCreditUsd ?? 0));
+  if (!Number.isFinite(initialStarterCredit) || initialStarterCredit < 0 || !isStarterCreditModel(input.starterCreditModel ?? STARTER_CREDIT_MODEL)) {
+    throw new BadRequestError({ code: "invalid_request", message: `Starter credit requires a non-negative amount and model ${STARTER_CREDIT_MODEL}` });
+  }
+  const initialInfraCredit = roundUsd(Number(input.initialInfraCreditUsd ?? 0));
+  if (!Number.isFinite(initialInfraCredit) || initialInfraCredit < 0) {
+    throw new BadRequestError({ code: "invalid_request", message: "`initialInfraCreditUsd` must be a non-negative number" });
+  }
+
+  runtime.transactionSync(() => {
+    runtime.sql.exec(
+      `INSERT INTO tenant_profile (id, tenant_id, name, tier, balance_usd, monthly_cap_usd, concurrency_limit, rate_limit_rpm, created_at, billing_mode)
+       VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
+      input.tenantId,
+      input.name,
+      input.tier ?? "pro",
+      initialCredits,
+      input.monthlyCapUsd ?? 1000,
+      input.concurrencyLimit ?? 250,
+      input.rateLimitRpm ?? 6000,
+      now,
+      input.billingMode === "internal" ? "internal" : "prepaid",
+    );
+    runtime.sql.exec(
+      `INSERT INTO api_keys (id, name, prefix, key_hash, scopes_json, created_at)
+       VALUES (?1, ?5, ?2, ?3, '["*"]', ?4)`,
+      input.keyId,
+      input.keyPrefix,
+      input.keyHash,
+      now,
+      input.consoleSession ? CONSOLE_SESSION_KEY_NAME : "default",
+    );
+    if (initialCredits !== 0) {
+      runtime.sql.exec(
+        `INSERT INTO credit_ledger (id, ref_id, amount_usd, kind, note, created_at)
+         VALUES (?1, 'initial_grant', ?2, 'grant', 'Initial tenant credits', ?3)`,
+        randomId("led", 8),
+        initialCredits,
+        now,
+      );
+    }
+    // Commit both signup grants with the tenant so concurrent attempts cannot miss or repeat them.
+    if (initialStarterCredit > 0) {
+      runtime.sql.exec(
+        `INSERT INTO starter_credit (id, granted_usd, allowed_model, note, created_at, updated_at)
+         VALUES (1, ?1, ?2, 'Self-serve starter credit', ?3, ?3)`, initialStarterCredit, STARTER_CREDIT_MODEL, now,
+      );
+      runtime.sql.exec(
+        `INSERT INTO starter_credit_refs (ref_id, kind, amount_usd, created_at) VALUES ('initial_starter_grant', 'grant', ?1, ?2)`,
+        initialStarterCredit, now,
+      );
+    }
+    if (initialInfraCredit > 0) {
+      applyInfraCreditGrantSync(runtime, initialInfraCredit, "initial_infra_grant", "Initial BYOK infra credit", now);
+    }
+    // A tenant created here is new: there is no legacy R2 record to import.
+    runtime.sql.exec(
+      `INSERT OR IGNORE INTO tenant_kv (k, v) VALUES ('infra_credit_imported', ?1)`,
+      String(now),
+    );
+  });
+
+  runtime.lastKeyTouchAt.set(input.keyId, now);
+  return requireProfile(runtime);
+}
+
+export async function getSettings(runtime: TenantState) {
+  const profile = requireProfile(runtime);
+  const settings = starterModelSettings(runtime, profile);
+  const hasStarterCreditOnly = starterOnly(runtime, profile, settings.starterCreditUsd);
+  const defaultModelBlockedByStarterCredit = hasStarterCreditOnly && settings.accountDefaultModel !== null &&
+    settings.defaultModel !== settings.starterCreditModel &&
+    !findSealedProviderRow(runtime, getProviderLookupCandidates(runtime.env, settings.defaultModel).candidates);
+  const agents = runtime.sql.exec<{ followDefault: number; ownModel: number; ownModelInKeySet: number }>(
+    `SELECT COUNT(*) FILTER (WHERE model = 'camelrun/default') AS followDefault,
+            COUNT(*) FILTER (WHERE model <> 'camelrun/default') AS ownModel,
+            COUNT(*) FILTER (WHERE model <> 'camelrun/default' AND key_scope IS NOT NULL) AS ownModelInKeySet
+     FROM agents_index`,
+  ).one();
+  const { setup_state, first_api_key_run_at } = runtime.sql.exec<{ setup_state: string | null; first_api_key_run_at: number | null }>(
+    "SELECT setup_state, first_api_key_run_at FROM tenant_profile WHERE id = 1",
+  ).one();
+  const setup: SetupState | null = setup_state === "skipped" || setup_state === "done" ? setup_state : null;
+  if (first_api_key_run_at !== null) runtime.firstApiKeyRunKnown = true;
+  return {
+    agents,
+    defaultModelBlockedByStarterCredit,
+    ...(hasStarterCreditOnly && { starterCreditModel: settings.starterCreditModel }),
+    defaultModel: settings.accountDefaultModel,
+    platformDefaultModel: settings.platformDefaultModel,
+    effectiveDefaultModel: settings.defaultModel,
+    setup,
+    firstApiKeyRunAt: first_api_key_run_at,
+  };
+}
+
+export async function patchSettings(runtime: TenantState, patch: AccountSettingsPatch) {
+  requireProfile(runtime);
+  const { defaultModel, setup } = accountSettingsPatch(patch);
+  assertModelNotRetired(defaultModel, runtime.env);
+  runtime.transactionSync(() => {
+    if (defaultModel !== undefined) {
+      runtime.sql.exec("UPDATE tenant_profile SET default_model = ?1 WHERE id = 1", defaultModel);
+    }
+    if (setup !== undefined) {
+      runtime.sql.exec("UPDATE tenant_profile SET setup_state = ?1 WHERE id = 1", setup);
+    }
+  });
+  return runtime.rpc.getSettings();
+}
+
+export async function updateSettings(runtime: TenantState, patch: { defaultModel?: string | null }) {
+  return runtime.rpc.patchSettings(patch);
+}
+
+export async function getMe(runtime: TenantState): Promise<{
+  starterCreditUsd: number;
+  starterCreditModel: string;
+  defaultModel: string;
+  accountDefaultModel?: string | null;
+  platformDefaultModel?: string;
+  tenantId: string;
+  tenant: string;
+  name: string;
+  balanceUsd: number;
+  tier: string;
+  busyAgents: { active: number; limit: number };
+}> {
+  const p = requireProfile(runtime);
+  return {
+    tenantId: p.id,
+    tenant: p.id,
+    ...starterModelSettings(runtime, p),
+    name: p.name,
+    balanceUsd: p.balanceUsd,
+    tier: p.tier,
+    busyAgents: {
+      active: countBusyAgents(runtime),
+      limit: p.concurrencyLimit,
+    },
+  };
+}
+
+export async function getProfile(runtime: TenantState): Promise<(TenantProfile & PlatformBilling & {
+  defaultModel: string;
+  effectiveDefaultModel?: string;
+  starterCreditModel: string;
+  accountDefaultModel?: string | null;
+  platformDefaultModel?: string;
+}) | null> {
+  if (neverInitialized(runtime)) return null;
+  const profile = readProfileOrNull(runtime);
+  if (!profile) return null;
+  const settings = starterModelSettings(runtime, profile);
+  return {
+    ...profile,
+    ...settings,
+    // A rolled-back Decisions Worker uses this field for its starter/platform routing.
+    defaultModel: starterOnly(runtime, profile, settings.starterCreditUsd) ? settings.starterCreditModel : settings.platformDefaultModel,
+    effectiveDefaultModel: settings.defaultModel,
+    monthSpendUsd: runtime.rpc.getMonthSpendUsd(),
+  };
+}
 
 export interface V1MigrationClaim {
   v1Tenant: string;
@@ -31,6 +360,14 @@ type V1MigrationRow = {
   lease_until: number | null;
   summary_json: string | null;
 };
+
+function migrationClaim(row: V1MigrationRow) {
+  return { v1Tenant: row.v1_tenant, v2Tenant: row.v2_tenant, state: row.state as V1MigrationClaim["state"], at: Number(row.at) };
+}
+
+function readMigration(runtime: TenantState, v1Tenant: string): V1MigrationRow | undefined {
+  return runtime.sql.exec<V1MigrationRow>("SELECT * FROM v1_migrations WHERE v1_tenant = ?1", v1Tenant).toArray()[0];
+}
 
 export interface V1MigrationNoticeEntry {
   v1Tenant: string;
@@ -63,12 +400,16 @@ export function isScanLoginTenantId(tenantId: string): boolean {
   return /^tnt_scan_[a-f0-9]{32}$/.test(tenantId);
 }
 
+function migrationNoticeJson(runtime: TenantState): string | undefined {
+  return runtime.sql.exec<{ v: string }>("SELECT v FROM tenant_kv WHERE k = 'v1_migration_notice'").toArray()[0]?.v;
+}
+
 /** The one-time console notice of what moved from v1 accounts (merged per v1 tenant), until dismissed. */
 export async function recordV1MigrationNotice(runtime: TenantState, entry: V1MigrationNoticeEntry): Promise<void> {
   requireProfile(runtime);
   runtime.transactionSync(() => {
-    const raw = runtime.sql.exec<{ v: string }>(`SELECT v FROM tenant_kv WHERE k = 'v1_migration_notice'`).toArray()[0]?.v;
-    const notice = (raw ? JSON.parse(raw) : { entries: [], dismissedAt: null }) as V1MigrationNotice;
+    const raw = migrationNoticeJson(runtime);
+    const notice = raw ? JSON.parse(raw) as V1MigrationNotice : { entries: [] };
     const entries = notice.entries.filter(existing => existing.v1Tenant !== entry.v1Tenant);
     entries.push(entry);
     runtime.sql.exec(
@@ -80,13 +421,13 @@ export async function recordV1MigrationNotice(runtime: TenantState, entry: V1Mig
 
 export async function getV1MigrationNotice(runtime: TenantState): Promise<V1MigrationNotice | null> {
   requireProfile(runtime);
-  const raw = runtime.sql.exec<{ v: string }>(`SELECT v FROM tenant_kv WHERE k = 'v1_migration_notice'`).toArray()[0]?.v;
-  return raw ? (JSON.parse(raw) as V1MigrationNotice) : null;
+  const raw = migrationNoticeJson(runtime);
+  return raw ? JSON.parse(raw) as V1MigrationNotice : null;
 }
 
 export async function dismissV1MigrationNotice(runtime: TenantState): Promise<boolean> {
   requireProfile(runtime);
-  const raw = runtime.sql.exec<{ v: string }>(`SELECT v FROM tenant_kv WHERE k = 'v1_migration_notice'`).toArray()[0]?.v;
+  const raw = migrationNoticeJson(runtime);
   if (!raw) return false;
   const notice = JSON.parse(raw) as V1MigrationNotice;
   runtime.sql.exec(
@@ -100,13 +441,7 @@ export async function dismissV1MigrationNotice(runtime: TenantState): Promise<bo
 
 function ensureScanLoginTables(runtime: TenantState): void {
   if (runtime.scanLoginSchemaReady) return;
-  runtime.runSync(createScanLoginTables());
-  runtime.scanLoginSchemaReady = true;
-}
-
-const createScanLoginTables = Effect.fn("TenantConsole.createScanLoginTables")(function*() {
-  const db = yield* DoSqlite;
-  yield* db.exec(`
+  runtime.exec(`
     CREATE TABLE IF NOT EXISTS scan_login_tokens (
       id TEXT PRIMARY KEY,
       token_hash TEXT NOT NULL UNIQUE,
@@ -120,17 +455,12 @@ const createScanLoginTables = Effect.fn("TenantConsole.createScanLoginTables")(f
       created_at INTEGER NOT NULL
     );
   `);
-});
+  runtime.scanLoginSchemaReady = true;
+}
 
 const TenantValue = Schema.Struct({ v: Schema.String });
-const readScanLoginStatus = Effect.fn("TenantConsole.readScanLoginStatus")(function*() {
-  const db = yield* DoSqlite;
-  const [row] = yield* db.queryDecoded(TenantValue, "SELECT v FROM tenant_kv WHERE k = 'scan_login_account'");
-  return row?.v;
-});
-
 export function scanLoginAccountStatus(runtime: TenantState): string | undefined {
-  return runtime.runSync(readScanLoginStatus());
+  return runtime.queryOne(TenantValue, "SELECT v FROM tenant_kv WHERE k = 'scan_login_account'")?.v;
 }
 
 function readScanLoginAccount(runtime: TenantState) {
@@ -236,7 +566,7 @@ export async function redeemScanLoginToken(runtime: TenantState, hash: string, i
   });
 }
 
-// ---- 10. Console Accounts Directory (used on singleton TenantDO "__console_accounts__") ----
+// Console account directory (on the singleton TenantDO "__console_accounts__")
 
 export async function hasScanLoginAccountConflict(runtime: TenantState, tenantId: string): Promise<boolean> {
   ensureConsoleAccountTables(runtime);
@@ -249,14 +579,7 @@ export async function hasScanLoginAccountConflict(runtime: TenantState, tenantId
 
 export function ensureConsoleAccountTables(runtime: TenantState): void {
   if (runtime.consoleAccountsSchemaReady) return;
-  runtime.runSync(createConsoleAccountTables());
-  runtime.consoleAccountsSchemaReady = true;
-}
-
-const SqliteColumn = Schema.Struct({ name: Schema.String });
-const createConsoleAccountTables = Effect.fn("TenantConsole.createAccountTables")(function*() {
-  const db = yield* DoSqlite;
-  yield* db.exec(`
+  runtime.exec(`
     CREATE TABLE IF NOT EXISTS console_accounts (
       id TEXT PRIMARY KEY,
       tenant_id TEXT NOT NULL,
@@ -317,11 +640,9 @@ const createConsoleAccountTables = Effect.fn("TenantConsole.createAccountTables"
       summary_json TEXT
     );
   `);
-  const opsCols = yield* db.queryDecoded(SqliteColumn, "PRAGMA table_info(ops_tenants)");
-  if (!opsCols.some(({ name }) => name === "signup_source_json")) {
-    yield* db.exec("ALTER TABLE ops_tenants ADD COLUMN signup_source_json TEXT");
-  }
-});
+  addMissingColumns(runtime, "ops_tenants", [["signup_source_json", "TEXT"]]);
+  runtime.consoleAccountsSchemaReady = true;
+}
 
 // ---- v1 account migration claims (singleton "__console_accounts__") ----
 // One row per v1 tenant, written compare-and-set: the first v2 tenant to claim it owns it for good. `claiming`
@@ -342,7 +663,7 @@ export async function claimV1Migration(runtime: TenantState, input: {
   const leaseUntil = now + Math.max(1_000, input.leaseMs ?? 5 * 60_000);
   return runtime.transactionSync(() => {
     const sql = runtime.sql;
-    const row = sql.exec<V1MigrationRow>(`SELECT * FROM v1_migrations WHERE v1_tenant = ?1`, input.v1Tenant).toArray()[0];
+    const row = readMigration(runtime, input.v1Tenant);
     if (!row) {
       const state = input.disposition === "excluded" ? "excluded" : input.disposition === "premigrated" ? "manual" : "claiming";
       const owner = input.disposition === "excluded" ? null : input.disposition === "premigrated" ? (input.premigratedTo ?? null) : input.v2Tenant;
@@ -352,7 +673,7 @@ export async function claimV1Migration(runtime: TenantState, input: {
       );
       return { v1Tenant: input.v1Tenant, v2Tenant: owner, state, at: now, apply: state === "claiming" };
     }
-    const view = { v1Tenant: row.v1_tenant, v2Tenant: row.v2_tenant, state: row.state as V1MigrationClaim["state"], at: Number(row.at) };
+    const view = migrationClaim(row);
     if (row.state === "claiming" && row.v2_tenant === input.v2Tenant && Number(row.lease_until ?? 0) <= now) {
       sql.exec(`UPDATE v1_migrations SET lease_until = ?2 WHERE v1_tenant = ?1`, input.v1Tenant, leaseUntil);
       return { ...view, apply: true };
@@ -381,10 +702,10 @@ export async function releaseV1MigrationLease(runtime: TenantState, input: { v1T
 
 export async function getV1Migration(runtime: TenantState, v1Tenant: string): Promise<(V1MigrationClaim & { matchedBy: string | null; summary: unknown }) | null> {
   ensureConsoleAccountTables(runtime);
-  const row = runtime.sql.exec<V1MigrationRow>(`SELECT * FROM v1_migrations WHERE v1_tenant = ?1`, v1Tenant).toArray()[0];
+  const row = readMigration(runtime, v1Tenant);
   if (!row) return null;
   return {
-    v1Tenant: row.v1_tenant, v2Tenant: row.v2_tenant, state: row.state as V1MigrationClaim["state"], at: Number(row.at), apply: false,
+    ...migrationClaim(row), apply: false,
     matchedBy: row.matched_by, summary: row.summary_json ? JSON.parse(row.summary_json) : null,
   };
 }
@@ -392,7 +713,7 @@ export async function getV1Migration(runtime: TenantState, v1Tenant: string): Pr
 export async function listV1Migrations(runtime: TenantState): Promise<Array<Omit<V1MigrationClaim, "apply"> & { matchedBy: string | null }>> {
   ensureConsoleAccountTables(runtime);
   return runtime.sql.exec<V1MigrationRow>(`SELECT * FROM v1_migrations ORDER BY at`).toArray().map(row => ({
-    v1Tenant: row.v1_tenant, v2Tenant: row.v2_tenant, state: row.state as V1MigrationClaim["state"], at: Number(row.at), matchedBy: row.matched_by,
+    ...migrationClaim(row), matchedBy: row.matched_by,
   }));
 }
 
@@ -410,14 +731,6 @@ const ConsoleAccountRow = Schema.Struct({
   updated_at: Schema.Number,
 });
 
-const readConsoleAccount = Effect.fn("TenantConsole.readAccount")(function*(accountId: string) {
-  const db = yield* DoSqlite;
-  const [row] = yield* db.queryDecoded(ConsoleAccountRow,
-    `SELECT * FROM console_accounts WHERE id = ?1 LIMIT 1`, accountId,
-  );
-  return row;
-});
-
 function readConsoleAccountById(runtime: TenantState, accountId: string): {
   id: string;
   tenantId: string;
@@ -430,7 +743,7 @@ function readConsoleAccountById(runtime: TenantState, accountId: string): {
   createdAt: number;
   updatedAt: number;
 } | null {
-  const row = runtime.runSync(readConsoleAccount(accountId));
+  const row = runtime.queryOne(ConsoleAccountRow, "SELECT * FROM console_accounts WHERE id = ?1 LIMIT 1", accountId);
   if (!row) return null;
   return {
     id: row.id,
@@ -446,18 +759,18 @@ function readConsoleAccountById(runtime: TenantState, accountId: string): {
   };
 }
 
-function consoleOAuthKey(runtime: TenantState, keys: string[]): string | undefined {
+function consoleOAuthKey(keys: string[]): string | undefined {
   return keys.find(key => /^(github|google):/.test(key));
 }
 
 function saveConsoleIdentityProof(runtime: TenantState, keys: string[], accountId: string, emails: string[] | undefined): void {
-  const key = consoleOAuthKey(runtime, keys);
+  const key = consoleOAuthKey(keys);
   if (!key || emails === undefined) return;
   runtime.sql.exec("INSERT INTO console_identity_proofs(identity_key, account_id, verified_emails) VALUES (?, ?, ?) ON CONFLICT(identity_key) DO UPDATE SET account_id=excluded.account_id, verified_emails=excluded.verified_emails", key, accountId, JSON.stringify(emails));
 }
 
 function assertConsoleOAuthLink(runtime: TenantState, account: NonNullable<ReturnType<typeof readConsoleAccountById>>, keys: string[]): void {
-  const oauthKey = consoleOAuthKey(runtime, keys);
+  const oauthKey = consoleOAuthKey(keys);
   if (!oauthKey || !account.passwordHash) return;
   const alreadyLinked = runtime.sql.exec(
     "SELECT 1 FROM console_identities WHERE identity_key = ?1 AND account_id = ?2", oauthKey, account.id,
@@ -470,10 +783,8 @@ function assertConsoleOAuthLink(runtime: TenantState, account: NonNullable<Retur
 }
 
 function saveConsoleIdentity(runtime: TenantState, key: string, accountId: string, now: number): void {
-  const previous = runtime.sql.exec<{ account_id: string }>(
-    "SELECT account_id FROM console_identities WHERE identity_key = ?1", key,
-  ).toArray()[0];
-  if (previous && previous.account_id !== accountId) {
+  const previous = consoleIdentityOwner(runtime, key);
+  if (previous !== undefined && previous !== accountId) {
     // Usernames can be recycled. A new account can authenticate by its stable
     // provider ID without transferring an older account's username alias.
     if (key.startsWith("github_login:")) return;
@@ -488,14 +799,18 @@ function saveConsoleIdentity(runtime: TenantState, key: string, accountId: strin
   );
 }
 
+function consoleIdentityOwner(runtime: TenantState, key: string): string | undefined {
+  return runtime.sql.exec<{ account_id: string }>(
+    "SELECT account_id FROM console_identities WHERE identity_key = ?1 LIMIT 1", key,
+  ).toArray()[0]?.account_id;
+}
+
 function findConsoleAccountByIdentityKeys(runtime: TenantState, keys: string[], verifiedEmails: string[] = []): ReturnType<typeof readConsoleAccountById> {
   // A bound immutable provider ID wins over display aliases and changed emails.
   for (const key of keys.filter(key => key && !key.startsWith("github_login:") && !key.startsWith("email:"))) {
-    const ident = runtime.sql
-      .exec<{ account_id: string }>(`SELECT account_id FROM console_identities WHERE identity_key = ?1 LIMIT 1`, key)
-      .toArray()[0];
-    if (ident) {
-      const acct = readConsoleAccountById(runtime, ident.account_id);
+    const accountId = consoleIdentityOwner(runtime, key);
+    if (accountId !== undefined) {
+      const acct = readConsoleAccountById(runtime, accountId);
       if (!acct) continue;
       assertConsoleOAuthLink(runtime, acct, keys);
       return acct;
@@ -503,15 +818,13 @@ function findConsoleAccountByIdentityKeys(runtime: TenantState, keys: string[], 
   }
   if (keys.some(key => key.startsWith("github:"))) {
     for (const alias of keys.filter(key => key.startsWith("github_login:"))) {
-      const row = runtime.sql.exec<{ account_id: string }>(
-        "SELECT account_id FROM console_identities WHERE identity_key = ?", alias,
-      ).toArray()[0];
-      if (!row) continue;
+      const accountId = consoleIdentityOwner(runtime, alias);
+      if (accountId === undefined) continue;
       const bound = runtime.sql.exec(
-        "SELECT 1 FROM console_identities WHERE account_id = ? AND identity_key LIKE 'github:%' LIMIT 1", row.account_id,
+        "SELECT 1 FROM console_identities WHERE account_id = ? AND identity_key LIKE 'github:%' LIMIT 1", accountId,
       ).toArray().length > 0;
       if (bound) continue;
-      const account = readConsoleAccountById(runtime, row.account_id);
+      const account = readConsoleAccountById(runtime, accountId);
       if (!account) continue;
       if (!account.email) throw legacyGithubMissingEmail(account);
       if (!verifiedEmails.includes(account.email.trim().toLowerCase())) {
@@ -522,8 +835,8 @@ function findConsoleAccountByIdentityKeys(runtime: TenantState, keys: string[], 
     }
   }
   for (const key of keys.filter(key => key.startsWith("email:"))) {
-    const row = runtime.sql.exec<{ account_id: string }>("SELECT account_id FROM console_identities WHERE identity_key = ?", key).toArray()[0];
-    const account = row ? readConsoleAccountById(runtime, row.account_id) : null;
+    const accountId = consoleIdentityOwner(runtime, key);
+    const account = accountId === undefined ? null : readConsoleAccountById(runtime, accountId);
     if (account) { assertConsoleOAuthLink(runtime, account, keys); return account; }
   }
   return null;
@@ -535,6 +848,18 @@ export async function consoleIdentityInventory(runtime: TenantState): Promise<{ 
     "SELECT COUNT(*) AS count FROM console_accounts a WHERE EXISTS (SELECT 1 FROM console_identities i WHERE i.account_id = a.id AND i.identity_key LIKE 'github_login:%') AND NOT EXISTS (SELECT 1 FROM console_identities i WHERE i.account_id = a.id AND i.identity_key LIKE 'github:%')",
   ).one();
   return { githubAliasOnlyAccounts: Number(row.count) };
+}
+
+function consoleAccountByEmail(
+  runtime: TenantState, email: string, rejectPasswordLink?: boolean, normalized?: boolean,
+): ReturnType<typeof readConsoleAccountById> {
+  // Grant eligibility includes directory rows saved before email normalization.
+  const column = normalized ? "lower(trim(email))" : "email";
+  const row = runtime.sql.exec<{ id: string }>(
+    `SELECT id FROM console_accounts WHERE ${column} = ?1 AND (?2 = 0 OR password_hash IS NULL) LIMIT 1`,
+    normalized ? email.trim().toLowerCase() : email, rejectPasswordLink ? 1 : 0,
+  ).toArray()[0];
+  return row ? readConsoleAccountById(runtime, row.id) : null;
 }
 
 export async function lookupConsoleAccount(runtime: TenantState, input: {
@@ -560,25 +885,13 @@ export async function lookupConsoleAccount(runtime: TenantState, input: {
   if (input.unclaimedGithubLogin && !lookupKeys.some(key => key.startsWith("github_login:"))) lookupKeys.push(`github_login:${input.unclaimedGithubLogin.trim().toLowerCase()}`);
   const byIdent = findConsoleAccountByIdentityKeys(runtime, lookupKeys, input.verifiedEmails);
   if (byIdent) {
-    const key = consoleOAuthKey(runtime, input.identityKeys);
+    const key = consoleOAuthKey(input.identityKeys);
     const proof = key ? runtime.sql.exec<{ verified_emails: string }>("SELECT verified_emails FROM console_identity_proofs WHERE identity_key = ? AND account_id = ?", key, byIdent.id).toArray()[0] : null;
     return { ...byIdent, ...(proof ? { providerVerifiedEmails: JSON.parse(proof.verified_emails) as string[] } : {}) };
   }
-  if (input.email) {
-    // Grant eligibility also checks historical directory rows saved before email normalization.
-    const emailColumn = input.matchNormalizedEmail ? "lower(trim(email))" : "email";
-    const email = input.matchNormalizedEmail ? input.email.trim().toLowerCase() : input.email;
-    const row = runtime.sql
-      .exec<{ id: string }>(`SELECT id FROM console_accounts WHERE email IS NOT NULL AND ${emailColumn} = ?1
-        AND (?2 = 0 OR password_hash IS NULL) LIMIT 1`, email, input.rejectPasswordLink ? 1 : 0)
-      .toArray()[0];
-    if (row) {
-      const account = readConsoleAccountById(runtime, row.id);
-      if (account) assertConsoleOAuthLink(runtime, account, input.identityKeys);
-      return account;
-    }
-  }
-  return null;
+  const account = input.email ? consoleAccountByEmail(runtime, input.email, input.rejectPasswordLink, input.matchNormalizedEmail) : null;
+  if (account) assertConsoleOAuthLink(runtime, account, input.identityKeys);
+  return account;
 }
 
 export async function saveConsoleAccount(runtime: TenantState, input: {
@@ -614,10 +927,7 @@ export async function saveConsoleAccount(runtime: TenantState, input: {
       existing = findConsoleAccountByIdentityKeys(runtime, input.rejectPasswordLink ? input.identityKeys.filter(key => !key.startsWith("email:")) : input.identityKeys, input.verifiedEmails);
     }
     if (!existing && input.email) {
-      const row = runtime.sql
-        .exec<{ id: string }>(`SELECT id FROM console_accounts WHERE email = ?1 AND (?2 = 0 OR password_hash IS NULL) LIMIT 1`, input.email, input.rejectPasswordLink ? 1 : 0)
-        .toArray()[0];
-      if (row) existing = readConsoleAccountById(runtime, row.id);
+      existing = consoleAccountByEmail(runtime, input.email, input.rejectPasswordLink);
     }
 
     if (input.requireNewEmail && existing) {
@@ -628,7 +938,7 @@ export async function saveConsoleAccount(runtime: TenantState, input: {
     }
     if (existing) {
       assertConsoleOAuthLink(runtime, existing, input.identityKeys);
-      if (input.accountId && consoleOAuthKey(runtime, input.identityKeys)) {
+      if (input.accountId && consoleOAuthKey(input.identityKeys)) {
         const current = findConsoleAccountByIdentityKeys(runtime, input.identityKeys, input.verifiedEmails);
         if (!current || current.id !== existing.id) {
           throw new ConflictError({ code: "identity_changed", message: "This sign-in identity changed during sign-in. Please sign in again." });
@@ -636,90 +946,61 @@ export async function saveConsoleAccount(runtime: TenantState, input: {
       }
     }
 
-    const bindsImmutableGithubId = input.identityKeys.some((k) => k.startsWith("github:"));
-
+    const bindsImmutableGithubId = input.identityKeys.some(key => key.startsWith("github:"));
+    const accountId = existing?.id ?? (input.accountId || randomId("usr", 8));
+    const skippedEmails = new Set<string>();
+    let identityKeys = input.identityKeys;
     if (existing) {
-      const oauthKey = consoleOAuthKey(runtime, input.identityKeys);
-      const stableMatch = oauthKey && runtime.sql.exec("SELECT 1 FROM console_identities WHERE identity_key = ? AND account_id = ?", oauthKey, existing.id).toArray().length > 0;
-      const skippedEmails = new Set<string>();
-      const identityKeys = input.identityKeys.filter(key => {
+      const oauthKey = consoleOAuthKey(input.identityKeys);
+      const stableMatch = oauthKey && runtime.sql.exec(
+        "SELECT 1 FROM console_identities WHERE identity_key = ? AND account_id = ?", oauthKey, existing.id,
+      ).toArray().length > 0;
+      identityKeys = input.identityKeys.filter(key => {
         if (!stableMatch || (!key.startsWith("email:") && !key.startsWith("oauth_email:"))) return true;
-        const owner = runtime.sql.exec<{ account_id: string }>("SELECT account_id FROM console_identities WHERE identity_key = ?", key).toArray()[0];
-        if (!owner || owner.account_id === existing.id) return true;
+        const owner = consoleIdentityOwner(runtime, key);
+        if (owner === undefined || owner === existing.id) return true;
         skippedEmails.add(key.slice(key.startsWith("oauth_email:") ? "oauth_email:".length : "email:".length));
         console.warn({ code: "oauth_email_identity_conflict", message: "Stable provider sign-in retained; conflicting email link skipped" });
         return false;
       });
-      const nextEmail = existing.email ?? (input.email && !skippedEmails.has(input.email) ? input.email : null);
-      const nextLogin = input.login ?? existing.login ?? null;
-      const nextName = input.name ?? existing.name ?? null;
-      const nextPasswordHash = input.passwordHash ?? existing.passwordHash ?? null;
-      const nextPasswordSalt = input.passwordSalt ?? existing.passwordSalt ?? null;
-      // If concurrent sign-ins repaired the same key, keep the first committed replacement.
-      const replaceKey = input.replaceConsoleKey && (input.previousSealedConsoleKey === undefined ||
-        input.previousSealedConsoleKey === existing.sealedConsoleKey);
-      const nextKey = replaceKey && input.sealedConsoleKey
-        ? input.sealedConsoleKey : existing.sealedConsoleKey ?? input.sealedConsoleKey ?? null;
+    }
+
+    const email = existing
+      ? existing.email ?? (input.email && !skippedEmails.has(input.email) ? input.email : null)
+      : input.email ?? null;
+    const login = input.login ?? existing?.login ?? null;
+    const name = input.name ?? existing?.name ?? null;
+    const passwordHash = input.passwordHash ?? existing?.passwordHash ?? null;
+    const passwordSalt = input.passwordSalt ?? existing?.passwordSalt ?? null;
+    // If concurrent sign-ins repaired the same key, keep the first committed replacement.
+    const replaceKey = existing && input.replaceConsoleKey && (input.previousSealedConsoleKey === undefined ||
+      input.previousSealedConsoleKey === existing.sealedConsoleKey);
+    const sealedConsoleKey = replaceKey && input.sealedConsoleKey
+      ? input.sealedConsoleKey : existing?.sealedConsoleKey ?? input.sealedConsoleKey ?? null;
+    if (existing) {
       runtime.sql.exec(
         `UPDATE console_accounts
          SET email = ?1, login = ?2, name = ?3, password_hash = ?4, password_salt = ?5,
              sealed_console_key = ?6, updated_at = ?7
          WHERE id = ?8`,
-        nextEmail,
-        nextLogin,
-        nextName,
-        nextPasswordHash,
-        nextPasswordSalt,
-        nextKey,
-        now,
-        existing.id,
+        email, login, name, passwordHash, passwordSalt, sealedConsoleKey, now, accountId,
       );
-      for (const key of identityKeys) {
-        if (!key) continue;
-        saveConsoleIdentity(runtime, key, existing.id, now);
-      }
-      saveConsoleIdentityProof(runtime, input.identityKeys, existing.id, input.verifiedEmails);
-      if (bindsImmutableGithubId) runtime.sql.exec("DELETE FROM console_identities WHERE account_id = ? AND identity_key LIKE 'github_login:%'", existing.id);
-      return {
-        id: existing.id,
-        tenantId: existing.tenantId,
-        email: nextEmail,
-        login: nextLogin,
-        name: nextName,
-        sealedConsoleKey: nextKey,
-        created: false,
-      };
+    } else {
+      runtime.sql.exec(
+        `INSERT INTO console_accounts
+          (id, tenant_id, email, login, name, password_hash, password_salt, sealed_console_key, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)`,
+        accountId, input.tenantId, email, login, name, passwordHash, passwordSalt, sealedConsoleKey, now,
+      );
     }
-
-    const accountId = input.accountId || randomId("usr", 8);
-    runtime.sql.exec(
-      `INSERT INTO console_accounts
-        (id, tenant_id, email, login, name, password_hash, password_salt, sealed_console_key, created_at, updated_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)`,
-      accountId,
-      input.tenantId,
-      input.email ?? null,
-      input.login ?? null,
-      input.name ?? null,
-      input.passwordHash ?? null,
-      input.passwordSalt ?? null,
-      input.sealedConsoleKey ?? null,
-      now,
-    );
-    for (const key of input.identityKeys) {
-      if (!key) continue;
-      saveConsoleIdentity(runtime, key, accountId, now);
+    for (const key of identityKeys) {
+      if (key) saveConsoleIdentity(runtime, key, accountId, now);
     }
     saveConsoleIdentityProof(runtime, input.identityKeys, accountId, input.verifiedEmails);
-    return {
-      id: accountId,
-      tenantId: input.tenantId,
-      email: input.email ?? null,
-      login: input.login ?? null,
-      name: input.name ?? null,
-      sealedConsoleKey: input.sealedConsoleKey ?? null,
-      created: true,
-    };
+    if (existing && bindsImmutableGithubId) {
+      runtime.sql.exec("DELETE FROM console_identities WHERE account_id = ? AND identity_key LIKE 'github_login:%'", accountId);
+    }
+    return { id: accountId, tenantId: input.tenantId, email, login, name, sealedConsoleKey, created: !existing };
   });
 }
 
@@ -738,12 +1019,9 @@ export async function linkConsoleAccountToTenant(runtime: TenantState, input: {
   const now = runtime.now();
   const keys = [...new Set(input.identityKeys.filter(Boolean))];
   return runtime.transactionSync(() => {
-    const existing = runtime.sql
-      .exec<{ id: string; email: string | null; login: string | null; name: string | null; sealed_console_key: string | null }>(
-        `SELECT id, email, login, name, sealed_console_key FROM console_accounts WHERE tenant_id = ?1 LIMIT 1`,
-        input.tenantId,
-      )
-      .toArray()[0];
+    const existing = runtime.sql.exec<{ id: string }>(
+      "SELECT id FROM console_accounts WHERE tenant_id = ?1 LIMIT 1", input.tenantId,
+    ).toArray()[0];
 
     let accountId: string;
     if (existing) {

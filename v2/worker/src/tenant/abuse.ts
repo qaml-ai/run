@@ -1,6 +1,5 @@
-import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import type { TenantState } from "./runtime.ts";
+import { type TenantState, TENANT_ABUSE_JOB, scheduleJob, ensureSql, neverInitialized } from "./runtime.ts";
 import { getTenantStub } from "../tenant-rpc.ts";
 import { deliverWebhookMessage } from "../webhooks.ts";
 import { TenantAbuseControls, assertNotManuallySuspendedEffect, isSuspensionEnforced, type AbuseIdentity, type AbuseQuotas, type AbuseStatus, type AbuseSuspendResult, type AbuseUnsuspendResult, type AbuseWorkflowRef } from "../abuse-controls.ts";
@@ -8,11 +7,7 @@ import { ABUSE_WORKFLOW_VERSION, type AbuseStopParams, type AbuseUnsuspendParams
 import { durableTask, durableTaskEngine, durableTaskId, isDurableTaskEngine } from "../lib/durable-task.ts";
 import { recordCriticalSignal } from "../critical-signal.ts";
 import { ApiError, extractApiError } from "../types.ts";
-import { requireProfile, readProfileOrNull } from "./profile.ts";
-import { CONSOLE_ACCOUNTS_DO_NAME, isScanLoginTenantId, scanLoginAccountStatus, ensureConsoleAccountTables } from "./console-auth.ts";
-import { TENANT_ABUSE_JOB, scheduleJob } from "./alarms.ts";
-import { ensureSql, neverInitialized } from "./schema.ts";
-import { DoSqlite } from "../effect/do-sqlite.ts";
+import { requireProfile, readProfileOrNull, CONSOLE_ACCOUNTS_DO_NAME, isScanLoginTenantId, scanLoginAccountStatus, ensureConsoleAccountTables } from "./accounts.ts";
 import { BadRequestError, NotFoundError, ServiceUnavailableError } from "../effect/errors.ts";
 
 export function abuseControls(runtime: TenantState): TenantAbuseControls {
@@ -61,22 +56,16 @@ export async function mockModelsAllowed(runtime: TenantState):Promise<boolean> {
 
 const registrationRow = Schema.Struct({ kind: Schema.String, email: Schema.NullOr(Schema.String), sign_in: Schema.NullOr(Schema.String) });
 
-const readRegistration = Effect.fn("TenantAbuse.readRegistration")(function*(tenantId: string) {
-  const sqlite = yield* DoSqlite;
-  const [row] = yield* sqlite.queryDecoded(registrationRow, "SELECT kind,email,sign_in FROM ops_tenants WHERE tenant_id=?", tenantId);
+export async function getAbuseRegistration(runtime: TenantState, tenantId: string): Promise<AbuseIdentity | null | undefined> {
+  ensureConsoleAccountTables(runtime);
+  const row = runtime.queryOne(registrationRow, "SELECT kind,email,sign_in FROM ops_tenants WHERE tenant_id=?", tenantId);
   if (!row) return null;
-  const identity: AbuseIdentity = {
+  return {
     kind: row.kind === "self_serve" ? "self_serve" : "operator_made",
     email: row.email,
     verified: false,
     provider: row.sign_in === "github" || row.sign_in === "google" ? row.sign_in : row.sign_in === "email" ? "password" : null,
   };
-  return identity;
-});
-
-export async function getAbuseRegistration(runtime: TenantState, tenantId:string):Promise<AbuseIdentity|null|undefined> {
-  ensureConsoleAccountTables(runtime);
-  return runtime.runSync(readRegistration(tenantId));
 }
 
 /** Advances a bounded inventory page. Safe to retry after an interrupted operator request. */
@@ -283,7 +272,7 @@ export async function unsuspendAbuse(runtime: TenantState, reason?:string,operat
   // No inline fallback: without the Workflow the operator is told, and nothing changes.
   const task=durableTask<AbuseUnsuspendParams>(runtime.env,"abuse_unsuspend");
   const tenantId=requireProfile(runtime).id;
-  const n = runtime.runSync(nextRecoveryNumber());
+  const n = nextRecoveryNumber(runtime);
   const instanceId=await durableTaskId("abuse-unsuspend",tenantId,n);
   runtime.sql.exec("INSERT INTO abuse_workflows(instance_id,kind,event_id,n,vms_json,reason,operator,started_at) VALUES(?,?,?,?,?,?,?,?)",
     instanceId,"unsuspend",null,n,JSON.stringify(vms),reason??null,operator??null,runtime.now());
@@ -296,35 +285,28 @@ export async function unsuspendAbuse(runtime: TenantState, reason?:string,operat
 /** The abuse Workflow steps this code runs; the Workflow asks first (deferred updates). */
 export async function abuseWorkflowSupport(runtime: TenantState):Promise<{version:number}> { return {version:ABUSE_WORKFLOW_VERSION}; }
 
-const ensureAbuseWorkflowTable = Effect.fn("TenantAbuse.ensureWorkflowTable")(function*() {
-  const sqlite = yield* DoSqlite;
-  yield* sqlite.exec(`CREATE TABLE IF NOT EXISTS abuse_workflows(instance_id TEXT PRIMARY KEY, kind TEXT NOT NULL, event_id TEXT, n INTEGER,
+function ensureAbuseWorkflowTable(runtime: TenantState): void {
+  runtime.exec(`CREATE TABLE IF NOT EXISTS abuse_workflows(instance_id TEXT PRIMARY KEY, kind TEXT NOT NULL, event_id TEXT, n INTEGER,
     vms_json TEXT NOT NULL, reason TEXT, operator TEXT, started_at INTEGER NOT NULL, finished_at INTEGER, outcomes_json TEXT)`);
-  return sqlite;
-});
+}
 
 const instanceRow = Schema.Struct({ instance_id: Schema.String });
 const recoveryNumberRow = Schema.Struct({ n: Schema.Number });
-const nextRecoveryNumber = Effect.fn("TenantAbuse.nextRecoveryNumber")(function*() {
-  const sqlite = yield* ensureAbuseWorkflowTable();
-  const [row] = yield* sqlite.queryDecoded(recoveryNumberRow, "SELECT COALESCE(MAX(n),0) AS n FROM abuse_workflows WHERE kind='unsuspend'");
+function nextRecoveryNumber(runtime: TenantState): number {
+  ensureAbuseWorkflowTable(runtime);
+  const row = runtime.queryOne(recoveryNumberRow, "SELECT COALESCE(MAX(n),0) AS n FROM abuse_workflows WHERE kind='unsuspend'");
   return row!.n + 1;
-});
+}
 
 function abuseWorkflowRef(runtime: TenantState, instanceId:string,kind:"stop"|"unsuspend",status:AbuseWorkflowRef["status"]):AbuseWorkflowRef {
   return {instanceId,kind,status,statusPath:`/v2/admin/ops/account/abuse-workflow?tenantId=${encodeURIComponent(requireProfile(runtime).id)}&instanceId=${encodeURIComponent(instanceId)}`};
 }
 
-const readRunningRecovery = Effect.fn("TenantAbuse.readRunningRecovery")(function*() {
-  const sqlite = yield* ensureAbuseWorkflowTable();
-  const [row] = yield* sqlite.queryDecoded(instanceRow,
-    "SELECT instance_id FROM abuse_workflows WHERE kind='unsuspend' AND finished_at IS NULL ORDER BY started_at DESC LIMIT 1",
-  );
-  return row ?? null;
-});
-
 function runningAbuseRecovery(runtime: TenantState) {
-  return runtime.runSync(readRunningRecovery());
+  ensureAbuseWorkflowTable(runtime);
+  return runtime.queryOne(instanceRow,
+    "SELECT instance_id FROM abuse_workflows WHERE kind='unsuspend' AND finished_at IS NULL ORDER BY started_at DESC LIMIT 1",
+  ) ?? null;
 }
 
 function latestAbuseEventId(runtime: TenantState, ...kinds:string[]):string|null {
@@ -336,7 +318,7 @@ function latestAbuseEventId(runtime: TenantState, ...kinds:string[]):string|null
  * to it; VMs of an event whose instance exists without them get an instance of their own (…-<vmId>).
  */
 async function startAbuseStop(runtime: TenantState, eventId:string,vms:AbuseWorkflowVm[]):Promise<AbuseWorkflowRef|null> {
-  runtime.runSync(ensureAbuseWorkflowTable());
+  ensureAbuseWorkflowTable(runtime);
   const sql = runtime.sql;
   const tenantId=requireProfile(runtime).id;
   const covered=new Set<string>();
@@ -379,7 +361,7 @@ export async function abuseWorkflowVmNeedsRecovery(runtime: TenantState, vmId:st
  * alarm if it cannot be sent now). Idempotent: a retried step finds it finished.
  */
 export async function abuseWorkflowFinished(runtime: TenantState, instanceId:string,outcomes:AbuseVmOutcome[]):Promise<void> {
-  runtime.runSync(ensureAbuseWorkflowTable());
+  ensureAbuseWorkflowTable(runtime);
   const sql = runtime.sql;
   const row=sql.exec<{kind:string;reason:string|null;operator:string|null;finished_at:number|null}>("SELECT kind,reason,operator,finished_at FROM abuse_workflows WHERE instance_id=?",instanceId).toArray()[0];
   if(!row || row.finished_at!==null) return;
@@ -398,17 +380,12 @@ export async function abuseWorkflowFinished(runtime: TenantState, instanceId:str
   await scheduleJob(runtime, TENANT_ABUSE_JOB,runtime.now()+(failed.length?60_000:1_000));
 }
 
-const readOpenAbuseWorkflows = Effect.fn("TenantAbuse.readOpenWorkflows")(function*(kind?: "stop" | "unsuspend") {
-  const sqlite = yield* ensureAbuseWorkflowTable();
-  const rows = yield* sqlite.queryDecoded(instanceRow,
-    "SELECT instance_id FROM abuse_workflows WHERE finished_at IS NULL AND (?1 IS NULL OR kind=?1) ORDER BY started_at DESC", kind ?? null,
-  );
-  return rows.map(row => row.instance_id);
-});
-
 /** The abuse Workflows still running, newest first. */
-export async function listOpenAbuseWorkflows(runtime: TenantState, kind?:"stop"|"unsuspend"):Promise<string[]> {
-  return runtime.runSync(readOpenAbuseWorkflows(kind));
+export async function listOpenAbuseWorkflows(runtime: TenantState, kind?: "stop" | "unsuspend"): Promise<string[]> {
+  ensureAbuseWorkflowTable(runtime);
+  return runtime.queryDecoded(instanceRow,
+    "SELECT instance_id FROM abuse_workflows WHERE finished_at IS NULL AND (?1 IS NULL OR kind=?1) ORDER BY started_at DESC", kind ?? null,
+  ).map(row => row.instance_id);
 }
 
 const workflowRow = Schema.Struct({
@@ -421,17 +398,12 @@ const workflowRow = Schema.Struct({
   outcomes_json: Schema.NullOr(Schema.String),
 });
 
-const readAbuseWorkflow = Effect.fn("TenantAbuse.readWorkflow")(function*(instanceId: string) {
-  const sqlite = yield* ensureAbuseWorkflowTable();
-  const [row] = yield* sqlite.queryDecoded(workflowRow,
+/** One abuse Workflow's record (ops status tool and console), or null. */
+export async function getAbuseWorkflow(runtime: TenantState, instanceId: string): Promise<AbuseWorkflowRecord | null> {
+  ensureAbuseWorkflowTable(runtime);
+  const row = runtime.queryOne(workflowRow,
     "SELECT instance_id,kind,event_id,vms_json,started_at,finished_at,outcomes_json FROM abuse_workflows WHERE instance_id=?", instanceId,
   );
-  return row;
-});
-
-/** One abuse Workflow's record (ops status tool and console), or null. */
-export async function getAbuseWorkflow(runtime: TenantState, instanceId:string):Promise<AbuseWorkflowRecord|null> {
-  const row = runtime.runSync(readAbuseWorkflow(instanceId));
   if(!row) return null;
   // Retain fields written by earlier workflow versions when reporting their stored payloads.
   return {

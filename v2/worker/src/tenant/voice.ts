@@ -1,19 +1,11 @@
-import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type { TenantState } from "./runtime.ts";
-import { DoSqlite } from "../effect/do-sqlite.ts";
 
 // ---- Voice Calls Index & ElevenLabs Provisioning Index ----
 
 export function ensureVoiceTables(runtime: TenantState): void {
   if (runtime.voiceSchemaReady) return;
-  runtime.runSync(createVoiceTables());
-  runtime.voiceSchemaReady = true;
-}
-
-const createVoiceTables = Effect.fn("TenantVoice.createTables")(function*() {
-  const db = yield* DoSqlite;
-  yield* db.exec(`
+  runtime.exec(`
     CREATE TABLE IF NOT EXISTS voice_calls (
       id TEXT PRIMARY KEY,
       agent_id TEXT NOT NULL,
@@ -49,7 +41,8 @@ const createVoiceTables = Effect.fn("TenantVoice.createTables")(function*() {
       updated_at INTEGER NOT NULL
     );
   `);
-});
+  runtime.voiceSchemaReady = true;
+}
 
 export async function reserveVoiceCall(runtime: TenantState, input: {
   id: string;
@@ -98,33 +91,32 @@ export async function updateVoiceCallIndex(runtime: TenantState, input: {
   );
 }
 
+const VoiceCallIdRow = Schema.Struct({ id: Schema.String });
+
 export async function listVoiceCallIds(runtime: TenantState, input: { state?: "live" | "ended" | null; limit: number }): Promise<string[]> {
   ensureVoiceTables(runtime);
-  return runtime.runSync(readVoiceCallIds(input.state, Math.max(1, Math.min(100, Math.trunc(input.limit || 50)))));
+  const state = input.state;
+  const limit = Math.max(1, Math.min(100, Math.trunc(input.limit || 50)));
+  let where = "";
+  if (state === "ended") where = "WHERE state = 'ended'";
+  if (state === "live") where = "WHERE state != 'ended'";
+  return runtime.queryDecoded(VoiceCallIdRow,
+    `SELECT id FROM voice_calls ${where} ORDER BY created_at DESC, id DESC LIMIT ?1`, limit,
+  ).map((row) => row.id);
 }
 
-const VoiceCallIdRow = Schema.Struct({ id: Schema.String });
-const readVoiceCallIds = Effect.fn("TenantVoice.readCallIds")(function*(state: "live" | "ended" | null | undefined, limit: number) {
-  const db = yield* DoSqlite;
-  const where = state === "ended" ? "WHERE state = 'ended'" : state === "live" ? "WHERE state != 'ended'" : "";
-  const rows = yield* db.queryDecoded(VoiceCallIdRow,
-    `SELECT id FROM voice_calls ${where} ORDER BY created_at DESC, id DESC LIMIT ?1`, limit,
-  );
-  return rows.map((r) => r.id);
-});
+const ElevenLabsWebhookRow = Schema.Struct({ webhookId: Schema.String, sealedSecret: Schema.String });
 
-const ElevenLabsWebhookRow = Schema.Struct({ webhook_id: Schema.String, sealed_secret: Schema.String });
-const readElevenLabsWebhook = Effect.fn("TenantVoice.readElevenLabsWebhook")(function*(keyHash: string) {
-  const db = yield* DoSqlite;
-  const [row] = yield* db.queryDecoded(ElevenLabsWebhookRow,
-    `SELECT webhook_id, sealed_secret FROM elevenlabs_call_webhooks WHERE key_hash = ?1 LIMIT 1`, keyHash,
-  );
-  return row ? { webhookId: row.webhook_id, sealedSecret: row.sealed_secret } : null;
-});
+function readElevenLabsWebhook(runtime: TenantState, keyHash: string) {
+  return runtime.queryOne(ElevenLabsWebhookRow,
+    `SELECT webhook_id AS webhookId, sealed_secret AS sealedSecret FROM elevenlabs_call_webhooks WHERE key_hash = ?1 LIMIT 1`,
+    keyHash,
+  ) ?? null;
+}
 
 export async function getElevenLabsWebhook(runtime: TenantState, keyHash: string): Promise<{ webhookId: string; sealedSecret: string } | null> {
   ensureVoiceTables(runtime);
-  return runtime.runSync(readElevenLabsWebhook(keyHash));
+  return readElevenLabsWebhook(runtime, keyHash);
 }
 
 export async function putElevenLabsWebhook(runtime: TenantState, input: {
@@ -134,7 +126,7 @@ export async function putElevenLabsWebhook(runtime: TenantState, input: {
 }): Promise<{ webhookId: string; sealedSecret: string }> {
   ensureVoiceTables(runtime);
   return runtime.transactionSync(() => {
-    const existing = runtime.runSync(readElevenLabsWebhook(input.keyHash));
+    const existing = readElevenLabsWebhook(runtime, input.keyHash);
     if (existing) return existing;
     runtime.sql.exec(
       `INSERT INTO elevenlabs_call_webhooks (key_hash, webhook_id, sealed_secret, created_at)
@@ -148,28 +140,24 @@ export async function putElevenLabsWebhook(runtime: TenantState, input: {
   });
 }
 
-export async function findElevenLabsAgent(runtime: TenantState, input: {
-  keyHash: string;
-  model: string;
-  personaHash: string;
-}): Promise<{ agentId: string; sealedToolSecret: string } | null> {
+type ElevenLabsAgentIdentity = { keyHash: string; model: string; personaHash: string };
+type ElevenLabsAgentSecret = { agentId: string; sealedToolSecret: string };
+
+function readElevenLabsAgent(runtime: TenantState, { keyHash, model, personaHash }: ElevenLabsAgentIdentity) {
+  const row = runtime.sql.exec<ElevenLabsAgentSecret>(
+    `SELECT agent_id AS agentId, sealed_tool_secret AS sealedToolSecret FROM elevenlabs_call_agents
+     WHERE key_hash = ?1 AND model = ?2 AND persona_hash = ?3 LIMIT 1`,
+    keyHash, model, personaHash,
+  ).toArray()[0];
+  return row ? { ...row } : null;
+}
+
+export async function findElevenLabsAgent(runtime: TenantState, input: ElevenLabsAgentIdentity): Promise<ElevenLabsAgentSecret | null> {
   ensureVoiceTables(runtime);
-  const row = runtime.sql
-    .exec<{ agent_id: string; sealed_tool_secret: string }>(
-      `SELECT agent_id, sealed_tool_secret FROM elevenlabs_call_agents
-       WHERE key_hash = ?1 AND model = ?2 AND persona_hash = ?3 LIMIT 1`,
-      input.keyHash,
-      input.model,
-      input.personaHash,
-    )
-    .toArray()[0];
+  const row = readElevenLabsAgent(runtime, input);
   if (!row) return null;
-  runtime.sql.exec(
-    `UPDATE elevenlabs_call_agents SET last_used_at = ?2 WHERE agent_id = ?1`,
-    row.agent_id,
-    runtime.now(),
-  );
-  return { agentId: row.agent_id, sealedToolSecret: row.sealed_tool_secret };
+  runtime.sql.exec("UPDATE elevenlabs_call_agents SET last_used_at = ?2 WHERE agent_id = ?1", row.agentId, runtime.now());
+  return row;
 }
 
 export async function putElevenLabsAgent(runtime: TenantState, input: {
@@ -178,53 +166,33 @@ export async function putElevenLabsAgent(runtime: TenantState, input: {
   personaHash: string;
   agentId: string;
   sealedToolSecret: string;
-}): Promise<{ agentId: string; sealedToolSecret: string }> {
+}): Promise<ElevenLabsAgentSecret> {
   ensureVoiceTables(runtime);
   return runtime.transactionSync(() => {
-    const existing = runtime.sql
-      .exec<{ agent_id: string; sealed_tool_secret: string }>(
-        `SELECT agent_id, sealed_tool_secret FROM elevenlabs_call_agents
-         WHERE key_hash = ?1 AND model = ?2 AND persona_hash = ?3 LIMIT 1`,
-        input.keyHash,
-        input.model,
-        input.personaHash,
-      )
-      .toArray()[0];
-    if (existing) return { agentId: existing.agent_id, sealedToolSecret: existing.sealed_tool_secret };
-    const now = runtime.now();
+    const existing = readElevenLabsAgent(runtime, input);
+    if (existing) return existing;
+    const { agentId, keyHash, model, personaHash, sealedToolSecret } = input;
     runtime.sql.exec(
       `INSERT INTO elevenlabs_call_agents (agent_id, key_hash, model, persona_hash, sealed_tool_secret, created_at, last_used_at)
        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)`,
-      input.agentId,
-      input.keyHash,
-      input.model,
-      input.personaHash,
-      input.sealedToolSecret,
-      now,
+      agentId, keyHash, model, personaHash, sealedToolSecret, runtime.now(),
     );
-    return { agentId: input.agentId, sealedToolSecret: input.sealedToolSecret };
+    return { agentId, sealedToolSecret };
   });
 }
 
 export async function getElevenLabsAgentById(runtime: TenantState, agentId: string): Promise<{ keyHash: string; sealedToolSecret: string } | null> {
   ensureVoiceTables(runtime);
-  const row = runtime.sql
-    .exec<{ key_hash: string; sealed_tool_secret: string }>(
-      `SELECT key_hash, sealed_tool_secret FROM elevenlabs_call_agents WHERE agent_id = ?1 LIMIT 1`,
-      agentId,
-    )
-    .toArray()[0];
-  return row ? { keyHash: row.key_hash, sealedToolSecret: row.sealed_tool_secret } : null;
+  const row = runtime.sql.exec<{ keyHash: string; sealedToolSecret: string }>(
+    `SELECT key_hash AS keyHash, sealed_tool_secret AS sealedToolSecret FROM elevenlabs_call_agents WHERE agent_id = ?1 LIMIT 1`,
+    agentId,
+  ).toArray()[0];
+  return row ? { ...row } : null;
 }
 
 export async function deleteElevenLabsAgent(runtime: TenantState, agentId: string): Promise<boolean> {
   ensureVoiceTables(runtime);
-  const existing = runtime.sql
-    .exec<{ agent_id: string }>(`SELECT agent_id FROM elevenlabs_call_agents WHERE agent_id = ?1 LIMIT 1`, agentId)
-    .toArray();
-  if (existing.length === 0) return false;
-  runtime.sql.exec(`DELETE FROM elevenlabs_call_agents WHERE agent_id = ?1`, agentId);
-  return true;
+  return runtime.sql.exec("DELETE FROM elevenlabs_call_agents WHERE agent_id = ?1", agentId).rowsWritten > 0;
 }
 
 export async function listElevenLabsCache(runtime: TenantState): Promise<{
@@ -243,39 +211,17 @@ export async function listElevenLabsCache(runtime: TenantState): Promise<{
   }>;
 }> {
   ensureVoiceTables(runtime);
-  const agents = runtime.sql
-    .exec<{
-      agent_id: string;
-      key_hash: string;
-      model: string;
-      persona_hash: string;
-      created_at: number;
-      last_used_at: number;
-    }>(
-      `SELECT agent_id, key_hash, model, persona_hash, created_at, last_used_at
-       FROM elevenlabs_call_agents
-       ORDER BY last_used_at DESC
-       LIMIT 100`,
-    )
-    .toArray()
-    .map((r) => ({
-      agentId: r.agent_id,
-      keyHash: r.key_hash,
-      model: r.model,
-      personaHash: r.persona_hash,
-      createdAt: Number(r.created_at),
-      lastUsedAt: Number(r.last_used_at),
-    }));
-  const webhooks = runtime.sql
-    .exec<{ key_hash: string; webhook_id: string; created_at: number }>(
-      `SELECT key_hash, webhook_id, created_at FROM elevenlabs_call_webhooks ORDER BY created_at DESC LIMIT 50`,
-    )
-    .toArray()
-    .map((r) => ({
-      keyHash: r.key_hash,
-      webhookId: r.webhook_id,
-      createdAt: Number(r.created_at),
-    }));
+  const agents = runtime.sql.exec<{
+    agentId: string; keyHash: string; model: string; personaHash: string; createdAt: number; lastUsedAt: number;
+  }>(
+    `SELECT agent_id AS agentId, key_hash AS keyHash, model, persona_hash AS personaHash,
+       created_at AS createdAt, last_used_at AS lastUsedAt
+     FROM elevenlabs_call_agents ORDER BY last_used_at DESC LIMIT 100`,
+  ).toArray().map((row) => ({ ...row, createdAt: Number(row.createdAt), lastUsedAt: Number(row.lastUsedAt) }));
+  const webhooks = runtime.sql.exec<{ keyHash: string; webhookId: string; createdAt: number }>(
+    `SELECT key_hash AS keyHash, webhook_id AS webhookId, created_at AS createdAt
+     FROM elevenlabs_call_webhooks ORDER BY created_at DESC LIMIT 50`,
+  ).toArray().map((row) => ({ ...row, createdAt: Number(row.createdAt) }));
   return { agents, webhooks };
 }
 
@@ -286,36 +232,30 @@ export async function clearElevenLabsCache(runtime: TenantState, filter?: {
 }): Promise<{ deletedAgents: number; deletedWebhooks: number }> {
   ensureVoiceTables(runtime);
   return runtime.transactionSync(() => {
-    let deletedAgents = 0;
+    let where = "";
+    let bindings: string[] = [];
     if (filter?.agentId) {
-      const count = runtime.sql
-        .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM elevenlabs_call_agents WHERE agent_id = ?1`, filter.agentId)
-        .one().cnt;
-      runtime.sql.exec(`DELETE FROM elevenlabs_call_agents WHERE agent_id = ?1`, filter.agentId);
-      deletedAgents = Number(count ?? 0);
+      where = "WHERE agent_id = ?1";
+      bindings = [filter.agentId];
     } else if (filter?.model) {
-      const count = runtime.sql
-        .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM elevenlabs_call_agents WHERE model = ?1`, filter.model)
-        .one().cnt;
-      runtime.sql.exec(`DELETE FROM elevenlabs_call_agents WHERE model = ?1`, filter.model);
-      deletedAgents = Number(count ?? 0);
-    } else {
-      const count = runtime.sql
-        .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM elevenlabs_call_agents`)
-        .one().cnt;
-      runtime.sql.exec(`DELETE FROM elevenlabs_call_agents`);
-      deletedAgents = Number(count ?? 0);
+      where = "WHERE model = ?1";
+      bindings = [filter.model];
     }
-    let deletedWebhooks = 0;
-    if (filter?.includeWebhooks) {
-      const count = runtime.sql
-        .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM elevenlabs_call_webhooks`)
-        .one().cnt;
-      runtime.sql.exec(`DELETE FROM elevenlabs_call_webhooks`);
-      deletedWebhooks = Number(count ?? 0);
-    }
+    const deletedAgents = deleteElevenLabsCacheRows(runtime, "elevenlabs_call_agents", where, bindings);
+    const deletedWebhooks = filter?.includeWebhooks ? deleteElevenLabsCacheRows(runtime, "elevenlabs_call_webhooks") : 0;
     return { deletedAgents, deletedWebhooks };
   });
+}
+
+function deleteElevenLabsCacheRows(
+  runtime: TenantState,
+  table: "elevenlabs_call_agents" | "elevenlabs_call_webhooks",
+  where = "",
+  bindings: string[] = [],
+): number {
+  const { cnt } = runtime.sql.exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM ${table} ${where}`, ...bindings).one();
+  runtime.sql.exec(`DELETE FROM ${table} ${where}`, ...bindings);
+  return Number(cnt ?? 0);
 }
 
 export async function upsertElevenLabsConversation(runtime: TenantState, input: {
@@ -343,18 +283,11 @@ export async function findElevenLabsConversation(
   liveOnly = false,
 ): Promise<{ callId: string; tenantId: string; state: string } | null> {
   ensureVoiceTables(runtime);
-  const row = liveOnly
-    ? runtime.sql
-        .exec<{ call_id: string; tenant_id: string; state: string }>(
-          `SELECT call_id, tenant_id, state FROM elevenlabs_conversations WHERE provider_call = ?1 AND state = 'live' LIMIT 1`,
-          providerCall,
-        )
-        .toArray()[0]
-    : runtime.sql
-        .exec<{ call_id: string; tenant_id: string; state: string }>(
-          `SELECT call_id, tenant_id, state FROM elevenlabs_conversations WHERE provider_call = ?1 LIMIT 1`,
-          providerCall,
-        )
-        .toArray()[0];
-  return row ? { callId: row.call_id, tenantId: row.tenant_id, state: row.state } : null;
+  const live = liveOnly ? "AND state = 'live'" : "";
+  const row = runtime.sql.exec<{ callId: string; tenantId: string; state: string }>(
+    `SELECT call_id AS callId, tenant_id AS tenantId, state
+     FROM elevenlabs_conversations WHERE provider_call = ?1 ${live} LIMIT 1`,
+    providerCall,
+  ).toArray()[0];
+  return row ? { ...row } : null;
 }
