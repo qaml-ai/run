@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import type { AutoTopUpAuth } from "./auto-top-up.ts";
+import type { AutoTopUp, AutoTopUpAuth } from "./auto-top-up.ts";
 import { AlarmJobs } from "./lib/alarm-jobs.ts";
 import type { Env } from "./types.ts";
 import { TenantState, runTenantRpc, runTenantRpcSync, ensureSql, makeAlarmJobsDue, alarm, type TenantArgs } from "./tenant/runtime.ts";
@@ -66,8 +66,12 @@ export class TenantDO extends DurableObject<Env> {
   getMonthSpendUsd(...args: TenantArgs<typeof ledger.getMonthSpendUsd>) {
     return runTenantRpcSync(() => ledger.getMonthSpendUsd(this.#tenant, ...args));
   }
-  changeAutoTopUp(...args: TenantArgs<typeof ledger.changeAutoTopUp>) { return this.#call(ledger.changeAutoTopUp, ...args); }
-  disputeAutoTopUp() { return this.#call(ledger.disputeAutoTopUp); }
+  changeAutoTopUp(...args: Parameters<AutoTopUp["change"]>) {
+    return runTenantRpc(async () => this.#tenant.autoTopUp.change(...args));
+  }
+  disputeAutoTopUp() {
+    return runTenantRpc(async () => this.#tenant.autoTopUp.dispute());
+  }
   unlockAutoTopUp(...args: TenantArgs<typeof ledger.unlockAutoTopUp>) { return this.#call(ledger.unlockAutoTopUp, ...args); }
   getBillingSummary() { return this.#call(ledger.getBillingSummary); }
   getBillingPage(...args: TenantArgs<typeof ledger.getBillingPage>) { return this.#call(ledger.getBillingPage, ...args); }

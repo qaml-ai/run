@@ -1,7 +1,7 @@
 import * as Schema from "effect/Schema";
 import { type TenantState, ensureSql, neverInitialized } from "./runtime.ts";
 import { type TenantProfile, type BillingMode, type OpsAuditEntry, type FirstApiRun, requireProfile, readProfileOrNull, readFirstApiRun, isScanLoginTenantId, ensureConsoleAccountTables } from "./accounts.ts";
-import { extractAgentFeatureKeys, pruneExpiredLeases } from "./agents.ts";
+import { extractAgentFeatureKeys, pruneExpiredLeases, readActiveAgentIds } from "./agents.ts";
 import { readCreditLedger, readDailyUsage, readStarterCredit } from "./ledger.ts";
 import { BadRequestError, ForbiddenError } from "../effect/errors.ts";
 
@@ -473,10 +473,7 @@ export async function getOpsSnapshot(
   backfillOpsAggregates(runtime);
   pruneUsageLedger(runtime, now);
 
-  const activeRows = runtime.sql
-    .exec<{ agent_id: string }>(`SELECT DISTINCT agent_id FROM active_leases WHERE expires_at > ?1`, now)
-    .toArray();
-  const activeLeaseAgentIds = activeRows.map((r) => r.agent_id);
+  const activeLeaseAgentIds = readActiveAgentIds(runtime, now);
   const activeSet = new Set(activeLeaseAgentIds);
 
   const totalAgents = readCount(runtime, "SELECT COUNT(*) AS cnt FROM agents_index");

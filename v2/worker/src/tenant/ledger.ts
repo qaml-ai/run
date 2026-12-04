@@ -1,5 +1,5 @@
 import * as Schema from "effect/Schema";
-import { AutoTopUp, AUTO_TOP_UP_JOB, type AutoTopUpAction, type AutoTopUpAuth } from "../auto-top-up.ts";
+import { AutoTopUp, AUTO_TOP_UP_JOB, type AutoTopUpAuth } from "../auto-top-up.ts";
 import { recordCamelRunAnalytics } from "../analytics.ts";
 import { sendOpsAlert } from "../canary.ts";
 import { fetchOpenRouterGenerationCost } from "../pi/openrouter-generation.ts";
@@ -428,29 +428,29 @@ export async function applyV1MigrationCredits(runtime: TenantState, input: { v1T
       adjustBalance(sql, amountUsd);
     };
     const priorPaid = creditReceipt(sql, paidRef);
-    let paidUsd = Number(priorPaid?.amount_usd ?? 0);
-    if (!priorPaid && money(input.paidUsd) > 0) {
-      paidUsd = money(input.paidUsd);
+    const paidUsd = priorPaid ? Number(priorPaid.amount_usd ?? 0) : money(input.paidUsd);
+    if (!priorPaid && paidUsd > 0) {
       insert(paidRef, paidUsd, "topup", "Unused paid credit from your previous camelRun account");
     }
 
     const priorGrant = creditReceipt(sql, grantRef);
-    const decision = sql.exec<{ v: "v2_starter_credit" | "cap_reached" }>(
-      "SELECT v FROM tenant_kv WHERE k = ?1", `decision:${grantRef}`,
-    ).toArray()[0];
+    const decisionKey = `decision:${grantRef}`;
+    let grantSkipped = sql.exec<{ v: "v2_starter_credit" | "cap_reached" }>(
+      "SELECT v FROM tenant_kv WHERE k = ?1", decisionKey,
+    ).toArray().at(0)?.v ?? null;
     let grantUsd = Number(priorGrant?.amount_usd ?? 0);
-    let grantSkipped = decision?.v ?? null;
-    if (!priorGrant && !grantSkipped && money(input.grantUsd) > 0) {
+    const requestedGrant = money(input.grantUsd);
+    if (!priorGrant && !grantSkipped && requestedGrant > 0) {
       const starter = sql.exec(`SELECT 1 FROM credit_ledger WHERE (ref_id = 'initial_grant' OR ref_id GLOB 'starter_grant:*') AND amount_usd > 0
         UNION ALL SELECT 1 FROM starter_credit WHERE granted_usd > 0 LIMIT 1`).toArray().length > 0;
       const granted = Number(sql.exec<{ total: number | null }>(
         `SELECT SUM(amount_usd) AS total FROM credit_ledger WHERE ref_id LIKE 'v1-migrate:%:grant'`,
       ).toArray()[0]?.total ?? 0);
       const room = money(Math.max(0, input.grantCapUsd - granted));
-      grantUsd = starter ? 0 : Math.min(money(input.grantUsd), room);
+      grantUsd = starter ? 0 : Math.min(requestedGrant, room);
       grantSkipped = starter ? "v2_starter_credit" : grantUsd <= 0 ? "cap_reached" : null;
       if (grantUsd > 0) insert(grantRef, grantUsd, "grant", "Unused free credit from your previous camelRun account");
-      else sql.exec(`INSERT OR REPLACE INTO tenant_kv (k, v) VALUES (?1, ?2)`, `decision:${grantRef}`, grantSkipped);
+      else sql.exec(`INSERT OR REPLACE INTO tenant_kv (k, v) VALUES (?1, ?2)`, decisionKey, grantSkipped);
     }
     return { paidUsd, grantUsd, grantSkipped };
   });
@@ -735,14 +735,6 @@ export function makeAutoTopUp(runtime: TenantState, canEnableCharges: (auth: Aut
         });
       }
     }, (input) => addCreditsSync(runtime, input), canEnableCharges);
-}
-
-export async function changeAutoTopUp(runtime: TenantState, auth: AutoTopUpAuth, action: AutoTopUpAction, body: unknown, requestUrl: string) {
-  return runtime.autoTopUp.change(auth, action, body, requestUrl);
-}
-
-export async function disputeAutoTopUp(runtime: TenantState) {
-  return runtime.autoTopUp.dispute();
 }
 
 export async function unlockAutoTopUp(runtime: TenantState, actor: string, reason: string, attemptId: string | undefined, revision: number) {

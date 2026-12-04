@@ -80,6 +80,9 @@ function invalidRequest(message: string): BadRequestError {
 }
 
 const isString = Schema.is(Schema.String);
+const isSignatureType = Schema.is(Schema.Literals(["hmac-sha256", "token"]));
+const isSignatureEncoding = Schema.is(Schema.Literals(["hex", "base64"]));
+const isHeaderName = Schema.is(Schema.String.check(Schema.isPattern(/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/)));
 const nullableText = Schema.NullOr(Schema.String);
 const ChannelRow = Schema.Struct({
   id: Schema.String,
@@ -224,10 +227,10 @@ export async function createChannel(runtime: TenantState, input: ChannelCreateIn
     if (!Predicate.isObject(settings)) {
       throw invalidRequest("webhookSettings must be an object");
     }
-    if (settings.signatureType !== undefined && !["hmac-sha256", "token"].includes(settings.signatureType)) {
+    if (settings.signatureType !== undefined && !isSignatureType(settings.signatureType)) {
       throw invalidRequest("Invalid webhook signatureType");
     }
-    if (settings.signatureEncoding !== undefined && !["hex", "base64"].includes(settings.signatureEncoding)) {
+    if (settings.signatureEncoding !== undefined && !isSignatureEncoding(settings.signatureEncoding)) {
       throw invalidRequest("Invalid webhook signatureEncoding");
     }
     for (const field of ["signatureHeader", "signaturePrefix", "promptPrefix", "sender", "idHeader", "conversationKey"] as const) {
@@ -236,7 +239,7 @@ export async function createChannel(runtime: TenantState, input: ChannelCreateIn
       }
     }
     for (const field of ["signatureHeader", "idHeader"] as const) {
-      if (settings[field] !== undefined && !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(settings[field])) {
+      if (settings[field] !== undefined && !isHeaderName(settings[field])) {
         throw invalidRequest(`webhookSettings.${field} must be a valid header name`);
       }
     }

@@ -711,10 +711,7 @@ export async function listAgents(runtime: TenantState, opts?: AgentListOptions):
   const { defaultModel } = starterModelSettings(runtime, requireProfile(runtime));
   const now = runtime.now();
   pruneExpiredLeases(runtime, now);
-  const activeRows = runtime.sql
-    .exec<{ agent_id: string }>(`SELECT DISTINCT agent_id FROM active_leases WHERE expires_at > ?1`, now)
-    .toArray();
-  const activeIds = new Set(activeRows.map((r) => r.agent_id));
+  const activeIds = new Set(readActiveAgentIds(runtime, now));
 
   type AgentListRow = Omit<typeof AgentIndexRow.Type, "token_hash" | "sealed_token"> & {
     last_run_id: string | null;
@@ -885,6 +882,11 @@ const SLOT_RELEASE_TOMBSTONE_MS = 15 * 60_000;
 
 export function pruneExpiredLeases(runtime: TenantState, now = runtime.now()): void {
   runtime.sql.exec(`DELETE FROM active_leases WHERE expires_at <= ?1`, now);
+}
+
+export function readActiveAgentIds(runtime: TenantState, now: number): string[] {
+  return runtime.sql.exec<{ agent_id: string }>("SELECT DISTINCT agent_id FROM active_leases WHERE expires_at > ?1", now)
+    .toArray().map(row => row.agent_id);
 }
 
 export function countBusyAgents(runtime: TenantState, now = runtime.now()): number {
