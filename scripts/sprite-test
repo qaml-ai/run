@@ -254,6 +254,8 @@ finish() {
   [ "$root" != 1 ] || sudo -n chown -R "$(id -u):$(id -g)" "$W" 2>/dev/null
   if [ -n "$pulls" ]; then (cd "$T/$dir" && eval "tar -czf \"$R.pull.tgz\" $pulls") || say "could not collect $pulls"; fi
   nm_return
+  # Go removes its work files when it ends, but not when it is killed: they can be GBs, so not left for the next run.
+  rm -rf "$GOTMPDIR" 2>/dev/null
   echo "$1" > "$R.exit.new" && mv "$R.exit.new" "$R.exit"
   timeout 20 $api curl -X DELETE /v1/tasks/sprite-test >/dev/null 2>&1
   # Under the lease lock, as every lease change on the sprite is.
