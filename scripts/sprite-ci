@@ -9,9 +9,10 @@
 #   scripts/sprite-ci --shards 8      # the E2E suite in 8 shards instead of CI's 4 (the suite is the critical path)
 #   scripts/sprite-ci --list          # the jobs and their commands
 #
-# The jobs mirror ci.yml's (checks, v2-build, terraform-provider, the 4 v2-tests shards), split further so they run
+# The jobs mirror ci.yml's (checks, v2-build, v2-perf, terraform-provider, the 4 v2-tests shards), split further so they run
 # in parallel: root typecheck and test:ui; camelfsd's gofmt, vet, tests and build (as root, for FUSE); v2 typecheck and check:config;
-# the console and Worker bundles; the SDK build and tests and the CLI tests (what test:sdk runs, in CI's order); the
+# the console and Worker bundles; the bundle-size and cold-start budgets (v2/perf/README.md; cold start against the
+# merge base with origin/main, fetched from GitHub on the sprite); the SDK build and tests and the CLI tests (what test:sdk runs, in CI's order); the
 # Terraform provider's unit and acceptance tests; and the E2E suite in 4 shards. CI=true is set, as on
 # GitHub. Each job's full log is kept in ~/.local/state/sprite-test/ci/<run>/<job>.log; failed jobs' last lines are
 # printed below the summary. Docs-only changes are not skipped: you asked for the run.
@@ -46,7 +47,7 @@ while (( $# )); do
     --list) list=1; shift ;;
     --dirty) dirty=(--dirty); shift ;;
     --only) only=,${2:?--only takes job names},; shift 2 ;;
-    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) echo "sprite-ci: unknown option $1" >&2; exit 2 ;;
     *) ref=$1; shift ;;
   esac
@@ -57,6 +58,9 @@ cd "$(git rev-parse --show-toplevel)"
 # Pin the ref to one commit, so every job tests the same tree.
 sha=$(git rev-parse --verify "$ref^{commit}" 2>/dev/null) || { echo "sprite-ci: no such ref: $ref" >&2; exit 2; }
 run=$(date +%Y%m%d-%H%M%S)-${sha:0:9}; out=$state/ci/$run; mkdir -p "$out"
+# The perf job compares cold start with the base (origin/main where this ref forked), fetched on the sprite.
+perf_base=$(git merge-base "$sha" origin/main 2>/dev/null) || { echo "sprite-ci: no merge base with origin/main for the v2-perf job (git fetch origin?)" >&2; exit 2; }
+jobs+=("v2-perf|.||npm run build:console && base=\$(v2/scripts/perf-base.sh $perf_base \$PWD/../perf-base) && cd v2 && npm run perf:budget -- --base-dir \"\$base\"")
 what="$(git log --oneline -1 "$sha" | cut -c1-70)"; (( ! ${#dirty[@]} )) || what+=" + working tree"
 echo "sprite-ci: $what"
 echo "sprite-ci: logs in $out"

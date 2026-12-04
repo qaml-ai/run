@@ -152,6 +152,45 @@ jobs:
             node --experimental-strip-types --disable-warning=ExperimentalWarning \
             --test --test-shard=${{ matrix.shard }}/4 --test-concurrency=1 --test-timeout=180000 --test-force-exit v2/tests/*.test.ts
 
+  v2-perf:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    timeout-minutes: 25
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with: { fetch-depth: 0 }
+      - uses: ./.github/actions/node-dependencies
+      - uses: actions/cache@v5
+        id: v2-deps
+        with:
+          path: v2/node_modules
+          key: v2-node-modules-${{ runner.os }}-${{ runner.arch }}-24-${{ hashFiles('v2/package-lock.json', 'v2/package.json') }}
+      - if: steps.v2-deps.outputs.cache-hit != 'true'
+        name: Install v2 dependencies
+        working-directory: v2
+        run: npm ci --no-audit --no-fund
+      - name: Build console SPA (the ingress bundle includes it)
+        run: npm run build:console
+      # The base tree, for the cold-start comparison on this same runner (v2/perf/README.md).
+      - name: Check out the base tree
+        id: base
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ "$EVENT" == "workflow_dispatch" || -z "$BASE" || "$BASE" == "0000000000000000000000000000000000000000" ]]; then
+            echo "No base commit for a $EVENT run: cold start is judged against the baseline only."
+            echo "dir=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          dir=$(v2/scripts/perf-base.sh "$BASE" "$RUNNER_TEMP/perf-base")
+          echo "dir=$dir" >> "$GITHUB_OUTPUT"
+      - name: Bundle size and cold start budgets
+        working-directory: v2
+        env: { BASE_DIR: '${{ steps.base.outputs.dir }}' }
+        run: npm run perf:budget -- ${BASE_DIR:+--base-dir "$BASE_DIR"}
+
   terraform-provider:
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -194,7 +233,7 @@ jobs:
     name: CI success
     timeout-minutes: 5
     if: always()
-    needs: [changes, checks, v2-build, v2-tests, terraform-provider]
+    needs: [changes, checks, v2-build, v2-perf, v2-tests, terraform-provider]
     runs-on: ubuntu-latest
     steps:
       - name: Require all checks green
