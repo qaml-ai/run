@@ -10,6 +10,7 @@ import {
   type Target,
 } from "../contract.ts";
 import { cardToMarkdown, markdownToSlackMrkdwn } from "../render.ts";
+import { FetchError, throwIfNotOk } from "../../lib/reliable.ts";
 
 /**
  * Slack, one workspace, bring-your-own app (started from v1's src/core/channels/slack.ts).
@@ -336,7 +337,14 @@ export const slackAdapter: ChannelAdapter = {
       } catch (error) {
         throw new SendError(`Slack file upload failed: ${(error as Error)?.name ?? "network error"}`, { permanent: false });
       }
-      if (!uploaded.ok) throw new SendError(`Slack file upload failed: HTTP ${uploaded.status}`, { permanent: false });
+      try {
+        // The status first; an error body is read small and briefly for Slack's reason, then released.
+        await throwIfNotOk(uploaded, { label: "Slack file upload" });
+      } catch (error) {
+        const reason = error instanceof FetchError && error.diagnostic ? `: ${error.diagnostic.slice(0, 200)}` : "";
+        throw new SendError(`Slack file upload failed: HTTP ${uploaded.status}${reason}`, { permanent: false });
+      }
+      uploaded.body?.cancel().catch(() => {});
       const { channel, thread_ts } = where(to);
       await call(ctx, "files.completeUploadExternal", {
         files: [{ id: file_id, title: file.name }], channel_id: channel,

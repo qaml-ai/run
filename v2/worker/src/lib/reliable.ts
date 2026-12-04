@@ -443,6 +443,68 @@ async function readCapped(
   return { bytes: out, aborted };
 }
 
+async function statusError(
+  res: Response,
+  opts: { label: string; url: string; signal?: AbortSignal; errorBodyBytes?: number; errorBodyTimeoutMs?: number },
+): Promise<FetchError> {
+  const errorBodyMs = opts.errorBodyTimeoutMs ?? 2000;
+  const bodyDeadline = new AbortController();
+  const bodyTimer = setTimeout(() => bodyDeadline.abort(new DeadlineError(`${opts.label}: error body`, errorBodyMs)), errorBodyMs);
+  let body = "";
+  let note = "";
+  try {
+    const signal = opts.signal ? AbortSignal.any([opts.signal, bodyDeadline.signal]) : bodyDeadline.signal;
+    const read = await readCapped(res.body, opts.errorBodyBytes ?? 4096, signal, true);
+    body = new TextDecoder().decode(read.bytes);
+    if (read.aborted) note = ` (error body incomplete after ${errorBodyMs} ms)`;
+  } catch (err) {
+    note = ` (error body unreadable: ${err instanceof Error ? err.message : String(err)})`;
+  } finally {
+    clearTimeout(bodyTimer);
+  }
+  const diagnostic = errorDiagnostic(body);
+  return new FetchError(opts.label, "status", opts.url, `HTTP ${res.status}${diagnostic ? `: ${diagnostic}` : ""}${note}`, {
+    status: res.status,
+    diagnostic,
+    body: body || undefined,
+  });
+}
+
+/**
+ * For a `Response` you already hold (one from a binding or a gateway such as the channel egress fetch): nothing when
+ * its status is ok, else a `FetchError` of kind `status` with a diagnostic from at most `errorBodyBytes` (4096) of the
+ * body, read for at most `errorBodyTimeoutMs` (2000). The error body is released either way.
+ */
+export async function throwIfNotOk(
+  res: Response,
+  opts: { label: string; okStatuses?: FetchCheckedBase["okStatuses"]; errorBodyBytes?: number; errorBodyTimeoutMs?: number; signal?: AbortSignal },
+): Promise<void> {
+  if (isOk(res.status, opts.okStatuses)) return;
+  throw await statusError(res, { ...opts, url: String(redactUrl(res.url || "(unknown url)")) });
+}
+
+/**
+ * Reads a `Response` body you already hold, at most `maxBytes`: a declared Content-Length over the cap fails before
+ * reading, and a body that runs past it is cancelled there. Throws `FetchError` (`too_large`, or `timeout`/`aborted`
+ * when `signal` aborts) rather than buffering without bound.
+ */
+export async function readBodyCapped(res: Response, maxBytes: number, opts: { label: string; signal?: AbortSignal }): Promise<Uint8Array> {
+  const url = String(redactUrl(res.url || "(unknown url)"));
+  const length = Number(res.headers.get("content-length"));
+  if (Number.isFinite(length) && length > maxBytes) {
+    res.body?.cancel().catch(() => {});
+    throw new FetchError(opts.label, "too_large", url, `body is ${length} bytes, more than ${maxBytes}`);
+  }
+  try {
+    return (await readCapped(res.body, maxBytes, opts.signal ?? new AbortController().signal, false)).bytes;
+  } catch (err) {
+    if (err instanceof BodyTooLarge) throw new FetchError(opts.label, "too_large", url, `body is larger than ${maxBytes} bytes`);
+    if (err instanceof DeadlineError) throw new FetchError(opts.label, "timeout", url, err.message, { cause: err });
+    if (opts.signal?.aborted) throw new FetchError(opts.label, "aborted", url, "aborted by the caller", { cause: err });
+    throw new FetchError(opts.label, "transport", url, `body read failed: ${err instanceof Error ? err.message : String(err)}`, { cause: err });
+  }
+}
+
 /**
  * fetch with a deadline, a status check before the body is read, a byte cap on the body and named errors
  * (`FetchError`). Error bodies are read only up to `errorBodyBytes` and briefly, for a diagnostic. With
@@ -478,26 +540,7 @@ export async function fetchChecked(input: RequestInfo | URL, opts: FetchCheckedR
       throw fail(err);
     }
     if (!isOk(res.status, opts.okStatuses)) {
-      const errorBodyMs = Math.min(opts.errorBodyTimeoutMs ?? 2000, opts.timeoutMs);
-      const bodyDeadline = new AbortController();
-      const bodyTimer = setTimeout(() => bodyDeadline.abort(new DeadlineError(`${label}: error body`, errorBodyMs)), errorBodyMs);
-      let body = "";
-      let note = "";
-      try {
-        const read = await readCapped(res.body, opts.errorBodyBytes ?? 4096, AbortSignal.any([signal, bodyDeadline.signal]), true);
-        body = new TextDecoder().decode(read.bytes);
-        if (read.aborted) note = ` (error body incomplete after ${errorBodyMs} ms)`;
-      } catch (err) {
-        note = ` (error body unreadable: ${err instanceof Error ? err.message : String(err)})`;
-      } finally {
-        clearTimeout(bodyTimer);
-      }
-      const diagnostic = errorDiagnostic(body);
-      throw new FetchError(label, "status", url, `HTTP ${res.status}${diagnostic ? `: ${diagnostic}` : ""}${note}`, {
-        status: res.status,
-        diagnostic,
-        body: body || undefined,
-      });
+      throw await statusError(res, { label, url, signal, errorBodyBytes: opts.errorBodyBytes, errorBodyTimeoutMs: Math.min(opts.errorBodyTimeoutMs ?? 2000, opts.timeoutMs) });
     }
     if (opts.stream) return res;
     const length = Number(res.headers.get("content-length"));

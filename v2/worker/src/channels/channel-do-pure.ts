@@ -1,5 +1,6 @@
 import type { InboundEvent } from "./contract.ts";
 import type { ChannelOrigin, ChannelRuntimeConfig } from "./types.ts";
+import { FetchError, readBodyCapped, throwIfNotOk } from "../lib/reliable.ts";
 
 /** Pure helpers of the ChannelDO, importable without the Workers runtime. */
 
@@ -61,3 +62,21 @@ export function framePrompt(event: InboundEvent, origin: ChannelOrigin, notes: s
   return `${header}${warning}\n\n${event.text}${fileNotes}`;
 }
 
+
+/**
+ * An inbound attachment's bytes, at most `max`: a failed download's body is released, a declared size over the limit
+ * fails before reading, and a body that runs past it is cancelled there instead of being buffered whole first.
+ */
+export async function readInboundFile(response: Response, max: number): Promise<Uint8Array> {
+  const limit = `over the ${Math.round(max / 1e6)} MB limit`;
+  try {
+    await throwIfNotOk(response, { label: "channel file download" });
+    return await readBodyCapped(response, max, { label: "channel file download" });
+  } catch (err) {
+    if (err instanceof FetchError && err.kind === "status") throw new Error(`download failed: HTTP ${err.status}`);
+    if (err instanceof FetchError && err.kind === "too_large") throw new Error(limit);
+    // Never the FetchError's own message: it names the URL, and Telegram's file URL carries the bot token.
+    if (err instanceof FetchError) throw new Error(`download failed: ${err.cause instanceof Error ? err.cause.message : err.kind}`);
+    throw err;
+  }
+}

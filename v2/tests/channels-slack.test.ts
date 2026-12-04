@@ -98,6 +98,49 @@ describe("slack adapter", () => {
     assert.equal(await file.text(), "bytes");
   });
 
+  it("a failed file upload names Slack's reason, read small and briefly, and releases the body", async () => {
+    let cancelled = false;
+    const { fetcher } = stubFetch(call => {
+      if (call.url.endsWith("/files.getUploadURLExternal")) return json({ ok: true, upload_url: "https://files.slack.com/upload/v1/abc", file_id: "F1" });
+      if (call.url.startsWith("https://files.slack.com/upload/")) {
+        // Slack's reason, then a body that never ends.
+        return new Response(new ReadableStream<Uint8Array>({
+          start: c => c.enqueue(new TextEncoder().encode('{"error":"upload_quota_exceeded"}')),
+          cancel: () => void (cancelled = true),
+        }), { status: 500 });
+      }
+      return json({ ok: true });
+    });
+    const ctx = ctxFor(slackAdapter, { botToken: SLACK_TOKEN }, fetcher);
+    const part = { type: "file", file: { name: "a.txt", data: new TextEncoder().encode("hi"), contentType: "text/plain" } } as never;
+    const started = Date.now();
+    await assert.rejects(slackAdapter.send(ctx, { conversation: "C1" } as never, part), (err: Error & { permanent?: boolean }) => {
+      assert.equal(err.name, "SendError");
+      assert.equal(err.message, "Slack file upload failed: HTTP 500: upload_quota_exceeded");
+      assert.equal(err.permanent, false);
+      return true;
+    });
+    assert.ok(Date.now() - started < 5_000, "a stalled error body does not hold the send");
+    assert.equal(cancelled, true);
+  });
+
+  it("an inbound file is read up to the limit, never buffered whole first", async () => {
+    const { readInboundFile } = await import("../worker/src/channels/channel-do-pure.ts");
+    assert.deepEqual(await readInboundFile(new Response("bytes"), 10), new TextEncoder().encode("bytes"));
+    await assert.rejects(readInboundFile(new Response("nope", { status: 403 }), 10), /^Error: download failed: HTTP 403$/);
+    await assert.rejects(readInboundFile(new Response("x", { headers: { "content-length": "5000000" } }), 1_000_000), /^Error: over the 1 MB limit$/);
+    // No declared size and a body that never ends: cancelled at the limit.
+    let pulled = 0;
+    let cancelled = false;
+    const endless = new Response(new ReadableStream<Uint8Array>({
+      pull: c => { pulled++; c.enqueue(new Uint8Array(64 * 1024)); },
+      cancel: () => void (cancelled = true),
+    }));
+    await assert.rejects(readInboundFile(endless, 1_000_000), /^Error: over the 1 MB limit$/);
+    assert.equal(cancelled, true);
+    assert.ok(pulled < 40, `read ${pulled} chunks`);
+  });
+
   it("falls back to the top-level user name and omits both types of DM name", async () => {
     const { fetcher } = stubFetch(call => {
       const form = new URLSearchParams(call.body);

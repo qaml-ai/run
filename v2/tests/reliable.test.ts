@@ -15,9 +15,11 @@ import {
   fetchChecked,
   isRetryableFetchError,
   logEvent,
+  readBodyCapped,
   retry,
   singleFlight,
   sleep,
+  throwIfNotOk,
   withTimeout,
 } from "../worker/src/lib/reliable.ts";
 import { ApiError } from "../worker/src/types.ts";
@@ -401,6 +403,20 @@ describe("fetchChecked", () => {
     assert.ok(err2 instanceof FetchError);
     assert.equal(err2.status, 502);
     assert.equal(err2.body, "{");
+  });
+
+  test("throwIfNotOk and readBodyCapped work on a Response already in hand", async () => {
+    await throwIfNotOk(new Response("fine"), { label: "held" });
+    const err = await throwIfNotOk(Response.json({ error: { message: "quota" } }, { status: 429 }), { label: "held" }).catch((e: unknown) => e);
+    assert.ok(err instanceof FetchError);
+    assert.equal(err.kind, "status");
+    assert.equal(err.status, 429);
+    assert.equal(err.diagnostic, "quota");
+    assert.equal(err.retryable, true);
+    assert.deepEqual(await readBodyCapped(new Response("abc"), 3, { label: "held" }), new TextEncoder().encode("abc"));
+    const big = await readBodyCapped(new Response("abcd"), 3, { label: "held" }).catch((e: unknown) => e);
+    assert.ok(big instanceof FetchError);
+    assert.equal(big.kind, "too_large");
   });
 
   test("errorDiagnostic reads the usual error shapes", () => {
