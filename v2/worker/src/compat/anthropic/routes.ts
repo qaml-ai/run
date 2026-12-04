@@ -140,6 +140,7 @@ import * as memory from "./memory.ts";
 import * as github from "./github.ts";
 import { emitCmaWebhooksLater, type CmaWebhookEvent } from "./webhook-events.ts";
 import { registerCmaWebhookRoutes } from "./webhook-routes.ts";
+import { archiveAgentDeployments, registerDeploymentRoutes } from "./deployments.ts";
 import { bindingOf, prefixBinding, registerVaultRoutes, sessionVaultIds, vaultBindingChanged, vaultEnvChanged, withVaultCredentials, withVaultEnv, type SessionVaults } from "./vaults.ts";
 import { assertEgressSecretsStored, MAX_EGRESS_SECRETS, type EgressSecretBinding } from "../../lib/egress-secrets.ts";
 import { normalizeSandboxEnvironment, type SandboxEnvironment } from "../../lib/sandbox-env.ts";
@@ -1068,6 +1069,13 @@ async function loadEnv(cma: Cma, id: string): Promise<Json> {
 
 // ---- Sessions ----
 
+/** The session id an `Idempotency-Key` names, in this tenant (`sesn_01` and 22 characters, as `newId`). */
+async function idempotentSessionId(tenantId: string, key: string): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`cma-session:${tenantId}:${key}`)));
+  const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZabcdefghijkmnopqrstuvwxyz";
+  return `sesn_01${[...digest.slice(0, 22)].map((b) => alphabet[b % alphabet.length]).join("")}`;
+}
+
 async function loadSession(cma: Cma, id: string): Promise<SessionDoc> {
   return sessionDoc(await cma.tenant.compatGet(NS_SESSION, id), id);
 }
@@ -1172,6 +1180,7 @@ function renderSession(doc: SessionDoc, state: SessionState, outcomes: Map<strin
     updated_at: s.updated_at,
     usage: sumUsage(state.runs),
     vault_ids: s.vault_ids ?? [],
+    deployment_id: s.deployment_id ?? null,
     // camelRun extension fields: the native agent behind the session (open it with /v2/agents/<key>).
     camelrun_agent_id: doc.camelAgentId,
     camelrun_agent_key: doc.camelKey,
@@ -2587,6 +2596,8 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
       await cma.tenant.compatPut(NS_AGENT, doc.agent.id as string, doc);
       hook(cma, "agent.archived", doc.agent.id as string);
     }
+    // As at Anthropic, archiving an agent archives its deployments.
+    await archiveAgentDeployments(cma.env, cma.auth.tenantId, cma.tenant, doc.agent.id as string);
     return json(redactAgentForRead(doc.agent));
   });
   agentRoute("GET", "/versions", READ, async (c, cma, doc) => {
@@ -2724,6 +2735,14 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
     // Leave a spare for the next session even if the request body was invalid.
     const camelAgentId = spare.finish(cma, authorized.claimed?.agentId, "cma_spare_agent_failed");
     const { body, agentId, version, overrides, resourceInputs, memoryInputs, githubInputs } = unwrap(input);
+    // `Idempotency-Key`: the key names the session, so a retried create (a deployment run's, `deployments.ts`) returns
+    // the session the first attempt made instead of making a second one.
+    const idem = c.raw.headers.get("idempotency-key") || undefined;
+    const idemId = idem ? await idempotentSessionId(cma.auth.tenantId, idem) : null;
+    if (idemId) {
+      const existing = (await cma.tenant.compatGet(NS_SESSION, idemId)) as SessionDoc | null;
+      if (existing) return json(await renderSessionFull(cma, existing, await readSessionState(cma, existing)), 200, timing.headers());
+    }
     const agentDoc = authorized.docs[0] as AgentDoc | null;
     if (!agentDoc) throw notFound("Agent", agentId);
     if (agentDoc.agent.archived_at) throw invalid(`Agent '${agentId}' is archived`);
@@ -2755,7 +2774,7 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
     // An agent saved before its model was retired: refused (model_retired, with the replacement) before the session exists.
     assertManagedModelNotRetired(String((snapshot.model as Json | undefined)?.id ?? ""));
     budgetToUsd(body.budget); // validates
-    const id = newId("sesn");
+    const id = idemId ?? newId("sesn");
     const camelKey = `cma_${id}`;
     // The environment's networking and workspace policy are read once, here: the session keeps them, as its agent
     // config is kept.
@@ -2934,10 +2953,10 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
     const agentVersion = rawVersion === undefined ? undefined : Number(rawVersion);
     if (agentVersion !== undefined && (!Number.isInteger(agentVersion) || agentVersion < 1)) throw invalid("agent_version must be a positive integer");
     const memoryStoreId = c.query("memory_store_id");
-    // camelRun has no deployments: no session was created by one.
-    if (c.query("deployment_id")) return json({ data: [], next_page: null, prev_page: null });
+    const deploymentId = c.query("deployment_id");
     const keep = (d: SessionDoc) =>
       (includeArchived || !d.session.archived_at) &&
+      (!deploymentId || d.session.deployment_id === deploymentId) &&
       created(d.session.created_at) &&
       (agentVersion === undefined || (d.session.agent as Json | undefined)?.version === agentVersion) &&
       (!memoryStoreId || (d.resources ?? []).some((r) => r.resource.type === "memory_store" && r.resource.memory_store_id === memoryStoreId));
@@ -3409,10 +3428,15 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
   })));
   // Skills: writes take a full-access key, as /v2/skills does (each version is a camelRun tenant skill).
   mountSkillRoutes(add, { route, read: READ, write: "*", deps: skillDeps });
-  add("*", "/v1/deployments", unsupported("deployments"));
-  add("*", "/v1/deployments/*", unsupported("deployments"));
-  add("*", "/v1/deployment_runs", unsupported("deployment runs"));
-  add("*", "/v1/deployment_runs/*", unsupported("deployment runs"));
+  // Scheduled deployments and their runs (`deployments.ts`).
+  registerDeploymentRoutes(add, {
+    route, READ, WRITE, readJson: (c) => readJson(c), limitParam, pageParam, boolParam, createdAtParam,
+    checkResources: async (cma, raw) => {
+      const parsed = raw.map((r) => parseCreateResource(r));
+      for (const r of parsed) if ("fileId" in r) await readFileMeta(cma as Cma, r.fileId);
+      await runCompat(memory.prepareMemoryMounts(memCtx(cma as Cma), parsed.filter((r): r is memory.MemoryAttachInput => "storeId" in r)));
+    },
+  });
   const layer = Layer.mergeAll(HttpRouter.addAll(routes), HttpRouter.addAll(routes, { prefix: "/anthropic" }), compatProtocol)
     .pipe(Layer.provideMerge(Layer.mergeAll(Auth.layer, EgressHttpClient.layer)));
   return compatWebHandler(layer, CompatRuntime, (request, env, exec) => {

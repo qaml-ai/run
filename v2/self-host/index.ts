@@ -74,6 +74,9 @@ export class AgentDeletionWorkflow extends runtime.AgentDeletionWorkflow {
 export class OpenAIAutomationWorkflow extends runtime.OpenAIAutomationWorkflow {
   constructor(ctx: ExecutionContext, env: Env) { super(ctx, withSelfHostShims(env)); }
 }
+export class AnthropicDeploymentWorkflow extends runtime.AnthropicDeploymentWorkflow {
+  constructor(ctx: ExecutionContext, env: Env) { super(ctx, withSelfHostShims(env)); }
+}
 export class AbuseStopWorkflow extends runtime.AbuseStopWorkflow {
   constructor(ctx: ExecutionContext, env: Env) { super(ctx, withSelfHostShims(env)); }
 }
@@ -87,7 +90,7 @@ export { BrowserShimSessionDO } from "./browser-sessions.ts";
 export { OpsRollupWorkflow } from "../worker/src/ops-rollup-workflow.ts";
 // The durable_object engine runs these classes (the runtime registered its own; these add the self-host env).
 registerDurableWorkflows({
-  agent_deletion: AgentDeletionWorkflow, openai_automation: OpenAIAutomationWorkflow,
+  agent_deletion: AgentDeletionWorkflow, openai_automation: OpenAIAutomationWorkflow, anthropic_deployment: AnthropicDeploymentWorkflow,
   abuse_stop: AbuseStopWorkflow, abuse_unsuspend: AbuseUnsuspendWorkflow,
 });
 

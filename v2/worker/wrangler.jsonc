@@ -41,6 +41,8 @@
     { "name": "camelrun-worker-v2-agent-deletion", "binding": "AGENT_DELETION_WORKFLOW", "class_name": "AgentDeletionWorkflow" },
     // One occurrence of an OpenAI Agents new_session automation (worker/src/compat/openai/automation-workflow.ts).
     { "name": "camelrun-worker-v2-openai-automation", "binding": "OPENAI_AUTOMATION_WORKFLOW", "class_name": "OpenAIAutomationWorkflow" },
+    // One scheduled slot of a Claude Managed Agents deployment (worker/src/compat/anthropic/deployment-workflow.ts).
+    { "name": "camelrun-worker-v2-anthropic-deployment", "binding": "ANTHROPIC_DEPLOYMENT_WORKFLOW", "class_name": "AnthropicDeploymentWorkflow" },
     // Abuse stops and operator recoveries of a tenant's VMs (worker/src/abuse-workflows.ts).
     { "name": "camelrun-worker-v2-abuse-stop", "binding": "ABUSE_STOP_WORKFLOW", "class_name": "AbuseStopWorkflow" },
     { "name": "camelrun-worker-v2-abuse-unsuspend", "binding": "ABUSE_UNSUSPEND_WORKFLOW", "class_name": "AbuseUnsuspendWorkflow" }

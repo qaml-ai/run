@@ -51,14 +51,15 @@ config turns on and fails on one that cannot work.
 
 Some work outlives the request that asks for it and runs as a durable task (`v2/worker/src/lib/durable-task.ts`):
 agent deletion (`DELETE /v2/agents/:idOrKey` answers `202` and the `AgentDeletionWorkflow` finishes it), the ops
-rollup ([Ops reports](#ops-reports)), each occurrence of an OpenAI Agents `new_session` automation (`OpenAIAutomationWorkflow`), and the abuse stop and
+rollup ([Ops reports](#ops-reports)), each occurrence of an OpenAI Agents `new_session` automation (`OpenAIAutomationWorkflow`), each scheduled slot of a
+Claude Managed Agents deployment (`AnthropicDeploymentWorkflow`), and the abuse stop and
 operator recovery of a tenant's VMs (`AbuseStopWorkflow`, `AbuseUnsuspendWorkflow`). Each is a class with a
 `run(event, step)` of
 retried steps, and two engines run the same classes:
 
 | Engine (`DURABLE_TASK_ENGINE`) | What runs it | Bindings | Where |
 | --- | --- | --- | --- |
-| `cloudflare_workflows` | Cloudflare Workflows | One Workflow per task (`AGENT_DELETION_WORKFLOW`, `OPS_ROLLUP_WORKFLOW`, `OPENAI_AUTOMATION_WORKFLOW`, `ABUSE_STOP_WORKFLOW`, `ABUSE_UNSUSPEND_WORKFLOW`); `wrangler deploy` creates them | camelRun's own deploys, and your Cloudflare account (`deploy-your-own-cloudflare.md`) |
+| `cloudflare_workflows` | Cloudflare Workflows | One Workflow per task (`AGENT_DELETION_WORKFLOW`, `OPS_ROLLUP_WORKFLOW`, `OPENAI_AUTOMATION_WORKFLOW`, `ANTHROPIC_DEPLOYMENT_WORKFLOW`, `ABUSE_STOP_WORKFLOW`, `ABUSE_UNSUSPEND_WORKFLOW`); `wrangler deploy` creates them | camelRun's own deploys, and your Cloudflare account (`deploy-your-own-cloudflare.md`) |
 | `durable_object` | camelRun's engine: one `DurableTaskDO` per task instance, driven by its alarm | `DURABLE_TASK_DO` (class `DurableTaskDO`, a SQLite Durable Object) | Every self-host config: plain workerd (`npm run build:self-host:workerd`), `wrangler dev -c self-host/wrangler.jsonc`, `wrangler.celld.jsonc` |
 
 Set `DURABLE_TASK_ENGINE` in every config; there is no default and nothing is inferred from the bindings. Each

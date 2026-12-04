@@ -146,7 +146,7 @@ describe("Managed Agents list filters", () => {
     assert.deepEqual(await list({ agent_id: agent.id, "created_at[gt]": s1.created_at }), [s3.id, s2.id]);
     assert.deepEqual(await list({ agent_id: agent.id, "created_at[gte]": s1.created_at, "created_at[lt]": s3.created_at }), [s2.id, s1.id]);
     assert.deepEqual(await list({ agent_id: agent.id, "created_at[lte]": s2.created_at, order: "asc" }), [s1.id, s2.id]);
-    // camelRun has no deployments, so no session was created by one.
+    // No deployment created these sessions (anthropic-deployments.test.ts lists a deployment's sessions).
     assert.deepEqual(await list({ deployment_id: "depl_011CZkZaBF1tNoB5wlCeusgy" }), []);
 
     // Filtered pages stay full and page on.

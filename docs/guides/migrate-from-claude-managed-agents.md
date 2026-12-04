@@ -161,7 +161,7 @@ as `needs_action` with the reason:
 3. **Models.** Fix any model listed as `needs_action`; check the ones `imported_with_changes`.
 4. **Tools.** Read `tools` for permission and networking differences.
 5. **Packages.** Install environment packages in the session or from the system prompt.
-6. **Schedules.** Recreate deployments and scheduled runs as camelRun schedules.
+6. **Schedules.** Recreate each deployment with `client.beta.deployments.create` against camelRun.
 7. **Memory and skills.** Write memories to `/workspace/MEMORY.md`; upload skills.
 8. **Try each session.** `sessions_ready` says which are ready now.
 
@@ -238,7 +238,10 @@ repository, create a camelRun repo with `POST /v2/repos`, write its files, and g
 
 ### Deployments and scheduled runs
 
-Nothing runs on a schedule after the import. Recreate each one with
+Deployments are not imported, so nothing runs on a schedule after the import. Recreate each one against camelRun
+with the same SDK call (`client.beta.deployments.create` with the imported agent's id, an environment, the
+`initial_events` and the `schedule`): camelRun runs it on its cron schedule and lists its runs in
+`client.beta.deploymentRuns`. To add a turn to one existing session on a schedule instead, use
 `POST /v2/agents/cma_<session id>/schedules` (cron, optional IANA `timeZone`); see [Schedules](schedules.md).
 
 ### Skills
@@ -278,7 +281,7 @@ changes.
   session. `networking: limited` is enforced, as on Anthropic: the sandbox, `web_fetch` and `web_search` reach only
   `allowed_hosts` (plus the package registries with `allow_package_managers`), and everything else is blocked.
 - **Vaults hold `static_bearer`, `mcp_oauth` and `environment_variable` credentials.**
-- **No prebuilt skills, deployments or self-hosted
+- **No prebuilt skills or self-hosted
   environments.** These answer with a clear `400`. Use camelRun repos, skills and `delegate` instead.
 - **Multiagent: the subagents roster only.** `multiagent` runs its roster on camelRun's `delegate` builtin, with
   Anthropic's thread events and child threads. Send `workflows: {"type": "disabled"}` (dynamic workflow runs and the
