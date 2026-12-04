@@ -56,8 +56,18 @@ func configureTenantCommand(cmd *exec.Cmd, home string, initEnv map[string]strin
 	configureTenantCommandWith(cmd, home, currentEnv(), initEnv)
 }
 
+// configureTenantCommandWithDefaults is configureTenantCommand with variables under the environment's manifest and
+// initEnv (both win over them).
+func configureTenantCommandWithDefaults(cmd *exec.Cmd, home string, defaults, initEnv map[string]string) {
+	configureTenant(cmd, home, defaults, currentEnv(), initEnv)
+}
+
 // configureTenantCommandWith is configureTenantCommand with an explicit environment manifest (nil: none).
 func configureTenantCommandWith(cmd *exec.Cmd, home string, env *envManifest, initEnv map[string]string) {
+	configureTenant(cmd, home, nil, env, initEnv)
+}
+
+func configureTenant(cmd *exec.Cmd, home string, defaults map[string]string, env *envManifest, initEnv map[string]string) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if os.Geteuid() == 0 {
 		owner := tenantFileOwner()
@@ -67,7 +77,7 @@ func configureTenantCommandWith(cmd *exec.Cmd, home string, env *envManifest, in
 	}
 	// The daemon's own environment is never inherited. Loader variables such as LD_PRELOAD
 	// reach only the tenant program, which already runs with no_new_privs.
-	cmd.Env = tenantEnvironment(home, env, initEnv)
+	cmd.Env = tenantEnvironmentWithDefaults(home, defaults, env, initEnv)
 }
 
 // startTenantCommand starts cmd with no_new_privs set before its first exec, in-process.
@@ -158,6 +168,32 @@ func prepareSessionDirs(baseDir string) (stateDir, mountDir string, err error) {
 		return "", "", err
 	}
 	return stateDir, mountDir, nil
+}
+
+// prepareScratchCache makes the tenant-owned directory for package managers' caches next to the workspace: on the
+// container's disk, removed with the session, never checkpointed.
+func prepareScratchCache(baseDir string) (string, error) {
+	dir := filepath.Join(baseDir, "cache")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	owner := tenantFileOwner()
+	if err := os.Chown(dir, int(owner.UID), int(owner.GID)); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+// packageCacheEnv points package managers' download caches at dir. With HOME at the workspace they were written
+// into it (pip's ~/.cache/pip, npm's ~/.npm) and every command that touched them committed them: on production
+// 2026-12-04 `npm install express lodash typescript` ran 20.2 s and its exec 28.3 s, the 8 s between them committing
+// a 35 MB ~/.npm (pip's 29 MB ~/.cache/pip likewise), counted against the workspace's 512 MB upper layer and its
+// storage. XDG_CACHE_HOME covers pip, uv, Go's build cache and most other tools; npm reads only its own setting.
+func packageCacheEnv(dir string) map[string]string {
+	return map[string]string{
+		"XDG_CACHE_HOME":   dir,
+		"npm_config_cache": filepath.Join(dir, "npm"),
+	}
 }
 
 // prepareScratchHome makes a tenant-owned HOME next to a read-only workspace.

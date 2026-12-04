@@ -104,7 +104,8 @@ type persistentShell struct {
 	stdout          *bufio.Reader
 	stderr          *bufio.Reader
 	baseDir         string
-	home            string // HOME; the workspace unless that is read-only
+	home            string            // HOME; the workspace unless that is read-only
+	envDefaults     map[string]string // under the environment's manifest and initEnv (packageCacheEnv)
 	initEnv         map[string]string
 }
 
@@ -151,7 +152,7 @@ func (p *persistentShell) ensureStartedLocked() error {
 	// serves; a garbage collection starting then deadlocked the daemon (the stop waited for the
 	// forking thread, the FUSE worker holding the request waited for the stop).
 	cmd.Dir = "/"
-	configureTenantCommand(cmd, p.home, p.initEnv)
+	configureTenantCommandWithDefaults(cmd, p.home, p.envDefaults, p.initEnv)
 	cmd.Stdin = stdinR
 	cmd.Stdout = stdoutW
 	cmd.Stderr = stderrW
@@ -637,6 +638,14 @@ func (d *daemonServer) handleMount(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Package managers' download caches live beside the workspace too, never in it (packageCacheEnv).
+	cacheDir, err := prepareScratchCache(baseDir)
+	if err != nil {
+		_ = os.RemoveAll(baseDir)
+		writeErr(w, http.StatusInternalServerError, "internal", err.Error())
+		return
+	}
+	shell.envDefaults = packageCacheEnv(cacheDir)
 
 	fetcher := &httpBlobFetcher{client: d.httpCli}
 	mnt, err := cfcontainer.MountBestOwnedAccess(context.Background(), req.Tree, fetcher, stateDir, mountDir, tenantFileOwner(), access)
