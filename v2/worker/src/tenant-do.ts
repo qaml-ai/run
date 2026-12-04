@@ -160,7 +160,7 @@ export class TenantDO extends DurableObject<Env> {
   failAbuseStorageWrite(token:string): Promise<void> { return abuse.failAbuseStorageWrite(tenant(this), token); }
   recordAbuseStorageSize(key:string, bytes:number): Promise<void> { return abuse.recordAbuseStorageSize(tenant(this), key, bytes); }
   resetAbuseUsage(reason?:string, operator?:string): Promise<AbuseStatus> { return abuse.resetAbuseUsage(tenant(this), reason, operator); }
-  admitAbuseVm(id: string, lineage: string): Promise<void> { return abuse.admitAbuseVm(tenant(this), id, lineage); }
+  admitAbuseVm(id: string, lineage: string): Promise<{ vmTimeCounted: boolean }> { return abuse.admitAbuseVm(tenant(this), id, lineage); }
   finishAbuseVm(id: string, account = true): Promise<void> { return abuse.finishAbuseVm(tenant(this), id, account); }
   sampleAbuseVm(id:string, egressBytes?:number): Promise<AbuseStatus> { return abuse.sampleAbuseVm(tenant(this), id, egressBytes); }
   suspendAbuse(reason:string, operator?:string): Promise<AbuseSuspendResult> { return abuse.suspendAbuse(tenant(this), reason, operator); }

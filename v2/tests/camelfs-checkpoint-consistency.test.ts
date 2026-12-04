@@ -129,6 +129,8 @@ describe("camelRun v2 camelFS checkpoint consistency (file-tool races, lost VM a
             CAMELFS_CONTAINER_URL: containerUrl,
             CAMELFS_CONTAINER_TOKEN: DAEMON_TOKEN,
             CAMELFS_VM_IDLE_TIMEOUT_S: String(IDLE_TIMEOUT_S),
+            // Test tenants are operator-made (no VM quota counts them): their VMs would otherwise idle 300 s after a command.
+            CAMELFS_VM_ACTIVE_IDLE_TIMEOUT_S: String(IDLE_TIMEOUT_S),
             CAMELFS_TEST_HOOKS: "true",
             DEFAULT_MODEL: "mock/default",
           },

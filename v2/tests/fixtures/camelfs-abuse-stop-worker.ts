@@ -40,9 +40,9 @@ export class TenantDO extends RuntimeTenantDO {
       await this.configureAbuseIdentity({kind:"self_serve",email:"test@example.com",verified:true,provider:"github"});
     }
   }
-  override async admitAbuseVm(id: string, lineage: string): Promise<void> {
+  override async admitAbuseVm(id: string, lineage: string): Promise<{ vmTimeCounted: boolean }> {
     if (this.ctx.storage.kv.get("reject-vm")) throw new ApiError(429, "tenant_vm_quota", "VM quota reached");
-    await super.admitAbuseVm(id, lineage);
+    return super.admitAbuseVm(id, lineage);
   }
 }
 
