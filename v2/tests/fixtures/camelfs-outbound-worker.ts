@@ -10,6 +10,7 @@ import { TenantDO } from "../../worker/src/tenant-do.ts";
 import type { NetworkPolicy } from "../../worker/src/lib/network-policy.ts";
 import { egressSecretsShellEnv, type EgressSecretBinding, type EgressSecretsProps } from "../../worker/src/lib/egress-secrets.ts";
 import { sealSecretBound } from "../../worker/src/crypto.ts";
+import { NS_GITHUB_TOKEN, storeGitHubToken } from "../../worker/src/compat/anthropic/github.ts";
 import type { Env } from "../../worker/src/types.ts";
 
 // A lineage admits its storage against its tenant's quota (TenantDO), so the tenant must exist.
@@ -26,6 +27,8 @@ const NETWORK: Record<string, NetworkPolicy> = {
   hugo: { allowedHosts: ["example.com", "example.org"] },
   // A denylist with a vault variable whose credential allows the blocked host: it stays blocked.
   gina: { allowedHosts: [], blockedHosts: ["example.org"] },
+  // A GitHub repository resource's clone and push under limited networking (github.com allowed).
+  greta: { allowedHosts: ["github.com", "example.com"] },
 };
 
 /**
@@ -42,6 +45,13 @@ const SECRETS: Record<string, EgressSecretBinding[]> = {
   ],
   gina: [
     { name: "A_KEY", placeholder: "camelrun_ph_GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG", facade: "cma", credentialId: "vcrd_a" },
+  ],
+  // `github_repository` resources (compat/anthropic/github.ts): gita unrestricted, greta limited.
+  gita: [
+    { name: "CMA_GITHUB_TOKEN_01gita", placeholder: "camelrun_ph_HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH", facade: "cma", credentialId: "sesrsc_01gita", kind: "github" },
+  ],
+  greta: [
+    { name: "CMA_GITHUB_TOKEN_01greta", placeholder: "camelrun_ph_IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII", facade: "cma", credentialId: "sesrsc_01greta", kind: "github" },
   ],
 };
 const secretsOf = (lineage: string): EgressSecretsProps | null =>
@@ -104,7 +114,7 @@ export class CamelfsContainerDO extends RuntimeContainerDO {
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const match = /^\/_fixture\/([a-z]+)\/(seed|curl|stop|upgrade|shell|cred)$/.exec(new URL(request.url).pathname);
+    const match = /^\/_fixture\/([a-z]+)\/(seed|curl|stop|upgrade|shell|cred|ghtoken)$/.exec(new URL(request.url).pathname);
     if (!match) return new Response(null, { status: 404 });
     const lineage = match[1]!;
     const lineages = env.CAMELFS_LINEAGE_DO as unknown as DurableObjectNamespace<CamelfsLineageDO>;
@@ -137,6 +147,15 @@ export default {
             : await sealSecretBound(body.secret, env.VAULT_SECRET!, `vault-credential:${tenantId}:cma:${body.id}`),
         },
       }, "vlt_fixture");
+      return Response.json({ stored: true });
+    }
+    if (match[2] === "ghtoken") {
+      // A github_repository resource's token as the facade stores it (github.ts), or its deletion.
+      const body = await request.json() as { id: string; token?: string | null; deleted?: boolean };
+      const tenantId = `tenant-${lineage}`;
+      const tenant = env.TENANT_DO.getByName(tenantId);
+      if (body.deleted) await tenant.compatDelete(NS_GITHUB_TOKEN, body.id);
+      else await storeGitHubToken(env, tenant as never, tenantId, "sesn_fixture", body.id, body.token ?? null);
       return Response.json({ stored: true });
     }
     const vmId = `vm_${btoa(lineage).replaceAll("=", "").replaceAll("+", "-").replaceAll("/", "_")}_0000000000000000`;

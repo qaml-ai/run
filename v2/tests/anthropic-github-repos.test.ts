@@ -1,0 +1,221 @@
+/**
+ * Claude Managed Agents `github_repository` resources, without a Worker (compat/anthropic/github.ts and the egress
+ * gateway's `github` bindings in lib/egress-secrets.ts): the token reaches only github.com and api.github.com, in
+ * headers, also inside git's `Authorization: Basic`; it is read on every request (rotation), and a deleted resource or
+ * a missing token fails the request instead of sending it. The clone script never holds the token or the placeholder.
+ */
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  classifyCloneFailure,
+  cloneErrorObject,
+  cloneScript,
+  githubBinding,
+  githubEnvName,
+  githubUnreachable,
+  parseGitHubResource,
+  resolveGitHubTokens,
+  storeGitHubToken,
+  type GitHubMount,
+} from "../worker/src/compat/anthropic/github.ts";
+import { resolveEgressCredentials } from "../worker/src/compat/vaults.ts";
+import {
+  egressSecretsKey,
+  normalizeEgressSecrets,
+  secretNameProblem,
+  substituteEgressSecrets,
+  type EgressCredentialState,
+  type EgressSecretBinding,
+} from "../worker/src/lib/egress-secrets.ts";
+import type { Env } from "../worker/src/types.ts";
+
+const TOKEN = "ghp_REALtokenValue0123456789abcdefABCDEF";
+const TOKEN2 = "github_pat_ROTATED_9876543210zyx";
+const env = { VAULT_SECRET: "unit-vault-secret-for-github-tokens" } as unknown as Env;
+
+/** A tenant stub over an in-memory compat namespace (the parts github.ts uses). */
+function memoryTenant() {
+  const docs = new Map<string, Record<string, unknown>>();
+  const reads: string[][] = [];
+  return {
+    docs,
+    reads,
+    async compatPut(ns: string, id: string, doc: Record<string, unknown>) {
+      docs.set(`${ns}/${id}`, structuredClone(doc));
+      return { createdAt: 0, updatedAt: 0, written: true };
+    },
+    async compatGetMany(ns: string, ids: string[]) {
+      reads.push(ids);
+      return ids.map((id) => docs.get(`${ns}/${id}`) ?? null);
+    },
+  };
+}
+
+const basic = (user: string, pass: string) => `Basic ${btoa(`${user}:${pass}`)}`;
+const decodeBasic = (v: string | null) => atob(v!.replace(/^Basic\s+/i, ""));
+
+describe("github_repository resources: input as Managed Agents documents it", () => {
+  it("takes https://github.com/<owner>/<repo>, defaults mount_path to /workspace/<repo>, and refuses other forms", () => {
+    const r = parseGitHubResource({ type: "github_repository", url: "https://github.com/org/repo", authorization_token: TOKEN });
+    assert.deepEqual(r, { url: "https://github.com/org/repo", repo: "repo", token: TOKEN, mountPath: "/workspace/repo", checkout: null });
+    assert.equal(parseGitHubResource({ type: "github_repository", url: "https://github.com/o/r", mount_path: "/workspace/a/b/" }).mountPath, "/workspace/a/b");
+    assert.deepEqual(parseGitHubResource({ type: "github_repository", url: "https://github.com/o/r", checkout: { type: "branch", name: "feature/x" } }).checkout, { type: "branch", name: "feature/x" });
+    assert.deepEqual(parseGitHubResource({ type: "github_repository", url: "https://github.com/o/r", checkout: { type: "commit", sha: "ABCDEF1234567" } }).checkout, { type: "commit", sha: "abcdef1234567" });
+    for (const url of ["git@github.com:org/repo.git", "https://github.com/org/repo.git", "https://gitlab.com/org/repo", "http://github.com/org/repo", "https://github.com/org", "https://github.com/org/repo/tree/main", "https://user:pw@github.com/o/r", "https://github.com/o/r?x=1"]) {
+      assert.throws(() => parseGitHubResource({ type: "github_repository", url }), /https:\/\/github\.com\/<owner>\/<repo>/, url);
+    }
+    for (const mount_path of ["/tmp/x", "/workspace", "/workspace/../etc", "/workspace/.git", "relative/x", "/workspace/a\\b"]) {
+      assert.throws(() => parseGitHubResource({ type: "github_repository", url: "https://github.com/o/r", mount_path }), /mount_path/, mount_path);
+    }
+    for (const checkout of [{ type: "branch", name: "-x" }, { type: "branch", name: "a b" }, { type: "branch", name: "a..b" }, { type: "commit", sha: "xyz" }, { type: "tag", name: "v1" }]) {
+      assert.throws(() => parseGitHubResource({ type: "github_repository", url: "https://github.com/o/r", checkout }), /checkout/, JSON.stringify(checkout));
+    }
+    for (const authorization_token of ["", "has space", "line\nbreak", 7]) {
+      assert.throws(() => parseGitHubResource({ type: "github_repository", url: "https://github.com/o/r", authorization_token }), /authorization_token/);
+    }
+  });
+
+  it("knows when the session's network cannot reach github.com", () => {
+    assert.equal(githubUnreachable(null), undefined);
+    assert.equal(githubUnreachable({ allowedHosts: ["github.com"] }), undefined);
+    assert.equal(githubUnreachable({ allowedHosts: [], packageManagers: true }), undefined, "package managers include GitHub");
+    assert.match(githubUnreachable({ allowedHosts: ["api.notion.com"] })!, /github\.com/);
+    assert.equal(githubUnreachable({ allowedHosts: [], blockedHosts: ["example.org"] }), undefined);
+    assert.match(githubUnreachable({ allowedHosts: [], blockedHosts: ["github.com"] })!, /github\.com/);
+  });
+});
+
+describe("github_repository resources: bindings", () => {
+  it("are their own kind: named after the resource, marked in the VM key, and not a vault variable name", () => {
+    const b = githubBinding("sesrsc_01AbC");
+    assert.equal(b.name, "CMA_GITHUB_TOKEN_01AbC");
+    assert.equal(githubEnvName("sesrsc_01AbC"), b.name);
+    assert.equal(b.kind, "github");
+    assert.deepEqual(normalizeEgressSecrets([b]), [b]);
+    assert.match(egressSecretsKey([b]), /^secrets:github:CMA_GITHUB_TOKEN_01AbC=camelrun_ph_/);
+    // Code that drops the kind computes another key, so it never confirms a VM with this binding.
+    const { kind: _kind, ...dropped } = b;
+    assert.notEqual(egressSecretsKey([dropped]), egressSecretsKey([b]));
+    // A vault credential cannot take a repository's variable.
+    assert.notEqual(secretNameProblem("CMA_GITHUB_TOKEN_x"), null);
+    assert.throws(() => normalizeEgressSecrets([{ ...b, kind: undefined }]), /reserved/);
+    assert.throws(() => normalizeEgressSecrets([{ ...b, credentialId: "vcrd_x" }]), /session resources/);
+    assert.throws(() => normalizeEgressSecrets([{ ...b, name: "GITHUB_TOKEN" }]), /github name/);
+    assert.throws(() => normalizeEgressSecrets([{ ...b, kind: "gitlab" }]), /kind/);
+  });
+});
+
+describe("github_repository resources: the egress gateway", () => {
+  const b = githubBinding("sesrsc_01Repo");
+  const vaultB: EgressSecretBinding = { name: "OTHER_KEY", placeholder: githubBinding("sesrsc_01x").placeholder, facade: "cma", credentialId: "vcrd_other" };
+
+  async function gateway(tenant: ReturnType<typeof memoryTenant>, req: Request, bindings: EgressSecretBinding[] = [b]) {
+    return substituteEgressSecrets(req, bindings, (bs) => resolveEgressCredentials(env, tenant as never, "tenant-1", bs));
+  }
+
+  it("puts the sealed token into git's Basic credentials, only for github.com and api.github.com", async () => {
+    const tenant = memoryTenant();
+    await storeGitHubToken(env, tenant as never, "tenant-1", "sesn_1", "sesrsc_01Repo", TOKEN);
+    const stored = JSON.stringify([...tenant.docs.values()]);
+    assert.ok(!stored.includes(TOKEN), "the token is stored sealed");
+    for (const host of ["github.com", "api.github.com"]) {
+      const out = await gateway(tenant, new Request(`https://${host}/org/repo.git/info/refs?service=git-upload-pack`, { headers: { authorization: basic("x-access-token", b.placeholder) } }));
+      assert.ok(out instanceof Request);
+      assert.equal(decodeBasic(out.headers.get("authorization")), `x-access-token:${TOKEN}`, host);
+    }
+    // `gh` and curl send it as a token or bearer header: replaced as it is.
+    const gh = await gateway(tenant, new Request("https://api.github.com/user", { headers: { authorization: `token ${b.placeholder}` } }));
+    assert.equal((gh as Request).headers.get("authorization"), `token ${TOKEN}`);
+    // Any other host gets the placeholder, encoded as git sent it.
+    for (const host of ["gitlab.com", "github.com.evil.test", "raw.githubusercontent.com", "evil.github.com"]) {
+      const out = await gateway(tenant, new Request(`https://${host}/x`, { headers: { authorization: basic("x-access-token", b.placeholder) } }));
+      assert.equal(decodeBasic((out as Request).headers.get("authorization")), `x-access-token:${b.placeholder}`, host);
+    }
+    // Plain HTTP is never substituted; nor is a body (headers only).
+    const http = await gateway(tenant, new Request("http://github.com/x", { headers: { authorization: basic("x", b.placeholder) } }));
+    assert.equal(decodeBasic((http as Request).headers.get("authorization")), `x:${b.placeholder}`);
+    const body = await gateway(tenant, new Request("https://github.com/x", { method: "POST", body: `t=${b.placeholder}`, headers: { "content-type": "text/plain" } }));
+    assert.equal(await (body as Request).text(), `t=${b.placeholder}`);
+  });
+
+  it("decodes Basic only for repository bindings, as vault variables are never substituted inside an encoding", async () => {
+    const tenant = memoryTenant();
+    const states = new Map<string, EgressCredentialState>([[vaultB.placeholder, { ok: true, networking: { type: "unrestricted" }, injection: { header: true, body: false }, open: async () => "VAULTSECRET" }]]);
+    const out = await substituteEgressSecrets(new Request("https://github.com/x", { headers: { authorization: basic("u", vaultB.placeholder) } }), [vaultB], async () => states);
+    assert.equal(decodeBasic((out as Request).headers.get("authorization")), `u:${vaultB.placeholder}`);
+    void tenant;
+  });
+
+  it("reads the token on every request: a rotation applies to the next request, a deletion fails it", async () => {
+    const tenant = memoryTenant();
+    await storeGitHubToken(env, tenant as never, "tenant-1", "sesn_1", "sesrsc_01Repo", TOKEN);
+    const req = () => new Request("https://github.com/org/repo.git/git-receive-pack", { method: "GET", headers: { authorization: basic("x-access-token", b.placeholder) } });
+    assert.equal(decodeBasic(((await gateway(tenant, req())) as Request).headers.get("authorization")), `x-access-token:${TOKEN}`);
+    await storeGitHubToken(env, tenant as never, "tenant-1", "sesn_1", "sesrsc_01Repo", TOKEN2);
+    assert.equal(decodeBasic(((await gateway(tenant, req())) as Request).headers.get("authorization")), `x-access-token:${TOKEN2}`);
+    // No token (a resource created without one): refused, not sent with the placeholder.
+    await storeGitHubToken(env, tenant as never, "tenant-1", "sesn_1", "sesrsc_01Repo", null);
+    const none = await gateway(tenant, req());
+    assert.ok(none instanceof Response);
+    assert.equal(none.status, 502);
+    assert.match(await none.text(), /CMA_GITHUB_TOKEN_01Repo.*no authorization_token.*not sent/s);
+    // Deleted: refused too.
+    tenant.docs.clear();
+    const gone = await gateway(tenant, req());
+    assert.equal((gone as Response).status, 502);
+    assert.match(await (gone as Response).text(), /deleted/);
+  });
+
+  it("binds the sealed token to its tenant and resource", async () => {
+    const tenant = memoryTenant();
+    await storeGitHubToken(env, tenant as never, "tenant-1", "sesn_1", "sesrsc_01Repo", TOKEN);
+    // The same sealed value under another resource id does not open.
+    tenant.docs.set("cma.github_token/sesrsc_01Other", tenant.docs.get("cma.github_token/sesrsc_01Repo")!);
+    const other = githubBinding("sesrsc_01Other");
+    const out = new Map<string, EgressCredentialState>();
+    await resolveGitHubTokens(env, tenant as never, "tenant-1", [other], out);
+    const st = out.get(other.placeholder)!;
+    assert.ok(st.ok);
+    await assert.rejects(st.open());
+    // Another tenant's read of the same resource does not open it either.
+    const out2 = new Map<string, EgressCredentialState>();
+    await resolveGitHubTokens(env, tenant as never, "tenant-2", [b], out2);
+    await assert.rejects((out2.get(b.placeholder) as { open(): Promise<string> }).open());
+  });
+});
+
+describe("github_repository resources: the clone", () => {
+  const mount: GitHubMount = { url: "https://github.com/org/repo", mountPath: "/workspace/repo", checkout: null, envName: "CMA_GITHUB_TOKEN_01Repo", hasToken: true };
+
+  it("configures a credential helper that names the variable, never a value", () => {
+    const s = cloneScript(mount);
+    assert.match(s, /\$CMA_GITHUB_TOKEN_01Repo/);
+    assert.ok(!s.includes("camelrun_ph_"), "no placeholder in the script");
+    assert.match(s, /clone --quiet -- 'https:\/\/github\.com\/org\/repo\.git' "\$dest"/);
+    assert.match(s, /git config --local credential\.https:\/\/github\.com\.helper "\$helper"/);
+    assert.match(s, /GIT_TERMINAL_PROMPT=0/);
+    // Without a token the clone asks for no credentials (a private repository fails as unauthenticated).
+    const anon = cloneScript({ ...mount, hasToken: false });
+    assert.ok(!/clone[^\n]*credential\.https/.test(anon));
+    assert.match(cloneScript({ ...mount, checkout: { type: "branch", name: "dev" } }), /--branch 'dev'/);
+    assert.match(cloneScript({ ...mount, checkout: { type: "commit", sha: "abc1234" } }), /checkout --quiet 'abc1234'/);
+    assert.match(cloneScript({ ...mount, mountPath: "/workspace/it's" }), /dest='\/workspace\/it'\\''s'/);
+  });
+
+  it("names a failed clone with Managed Agents' repository error types", () => {
+    assert.equal(classifyCloneFailure(11, "remote: Repository not found.\nfatal: repository 'https://github.com/o/r.git/' not found"), "repository_not_found_error");
+    assert.equal(classifyCloneFailure(11, "fatal: could not read Username for 'https://github.com': terminal prompts disabled"), "repository_authentication_error");
+    assert.equal(classifyCloneFailure(11, "remote: Invalid username or password.\nfatal: Authentication failed for 'https://github.com/o/r.git/'"), "repository_authentication_error");
+    assert.equal(classifyCloneFailure(11, "fatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403"), "repository_forbidden_error");
+    assert.equal(classifyCloneFailure(11, "warning: Could not find remote branch nope to clone.\nfatal: Remote branch nope not found in upstream origin"), "repository_checkout_error");
+    assert.equal(classifyCloneFailure(12, ""), "repository_checkout_error");
+    assert.equal(classifyCloneFailure(11, "fatal: unable to access: Could not resolve host: github.com"), "repository_clone_error");
+    assert.equal(classifyCloneFailure(null, ""), "repository_clone_error");
+    const e = cloneErrorObject(mount, { exitCode: 11, stderr: "fatal: Authentication failed camelrun_ph_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" });
+    assert.deepEqual(Object.keys(e).sort(), ["message", "repository_url", "retry_status", "type"]);
+    assert.equal(e.type, "repository_authentication_error");
+    assert.equal(e.repository_url, "https://github.com/org/repo");
+    assert.deepEqual(e.retry_status, { type: "retrying" });
+    assert.ok(!String(e.message).includes("camelrun_ph_"), "a placeholder is not shown");
+  });
+});

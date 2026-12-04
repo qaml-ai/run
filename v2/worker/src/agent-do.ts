@@ -177,6 +177,24 @@ const EVENTS_RETAINED = 200;
 const EVENTS_TRIM_EVERY = 32;
 /** Non-required outbox deliveries (run-terminal webhooks, channel replies) are dropped after this many attempts (~25 min). */
 const APP_WEBHOOK_MAX_ATTEMPTS = 12;
+/** One workspace setup command (`AgentDO.runWorkspaceSetup`): a stable id, the shell command and its time limit. */
+export interface WorkspaceSetupStep {
+  id: string;
+  command: string;
+  timeoutS?: number;
+}
+
+/** A setup step's outcome: its exit (null when it never ran to one, with `error`), and its output's last 4000 characters. */
+export interface WorkspaceSetupResult {
+  id: string;
+  ok: boolean;
+  done: boolean;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  error?: string;
+}
+
 /** The alarm job that writes a Managed Agents session's turn to its memory stores (`syncMemoryMounts`). */
 const MEMORY_SYNC_JOB = "camelrun_memory_sync";
 /** runtime_kv key set once the `agents` package's `cf_agents_jobs` rows were carried over. */
@@ -1146,6 +1164,61 @@ export class AgentDO extends DurableObject<Env> {
   }
 
   private memorySync: Promise<unknown> = Promise.resolve();
+
+  /**
+   * Runs the workspace setup commands not done yet (a Managed Agents session's `github_repository` clones,
+   * compat/anthropic/github.ts) in this agent's sandbox, in order, one call at a time: the same VM, policy, billing and
+   * workspace commit as a bash call, whatever tools the agent has. A step that exits 0 is recorded as done (by its id)
+   * and never runs again; a failed one runs again on the next call. Answers each step's outcome (`done`: it had already
+   * succeeded). `version` 1 is this contract: callers check it, code from before it has no such method.
+   */
+  async runWorkspaceSetup(steps: WorkspaceSetupStep[]): Promise<{ version: 1; results: WorkspaceSetupResult[] }> {
+    this.ensureSql();
+    if (this.destroying) throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
+    if (!Array.isArray(steps) || steps.length > 64) throw new ApiError(400, "invalid_request", "steps must be an array of at most 64 steps");
+    for (const st of steps) {
+      if (!st || typeof st.id !== "string" || !/^[A-Za-z0-9_:-]{1,128}$/.test(st.id) || typeof st.command !== "string" || st.command.length > 16_384) {
+        throw new ApiError(400, "invalid_request", "each step needs an id and a command");
+      }
+    }
+    const run = async (): Promise<{ version: 1; results: WorkspaceSetupResult[] }> => {
+      const results: WorkspaceSetupResult[] = [];
+      for (const st of steps) {
+        if (this.readSetupDone().has(st.id)) {
+          results.push({ id: st.id, ok: true, done: true, exitCode: 0, stdout: "", stderr: "" });
+          continue;
+        }
+        const timeoutS = Math.max(1, Math.min(Number(st.timeoutS) || 600, 1170));
+        try {
+          const out = await this.trackAuxiliaryWork(() => this.ensurePiEngine().executeSetupCommand(st.command, timeoutS));
+          const ok = out.exitCode === 0;
+          if (ok && !this.destroying) {
+            const done = this.readSetupDone();
+            done.add(st.id);
+            this.ctx.storage.sql.exec(
+              `INSERT INTO runtime_kv (k, v) VALUES ('workspace_setup_done', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
+              JSON.stringify([...done]),
+            );
+          }
+          results.push({ id: st.id, ok, done: false, exitCode: out.exitCode, stdout: out.stdout.slice(-4000), stderr: out.stderr.slice(-4000) });
+        } catch (err) {
+          // The command did not run to an exit (no VM, no credits, a policy refusal): reported, never treated as done.
+          results.push({ id: st.id, ok: false, done: false, exitCode: null, stdout: "", stderr: "", error: err instanceof Error ? err.message.slice(0, 1000) : String(err).slice(0, 1000) });
+        }
+      }
+      return { version: 1, results };
+    };
+    const next = this.setupChain.then(run, run);
+    this.setupChain = next.catch(() => undefined);
+    return next;
+  }
+
+  private setupChain: Promise<unknown> = Promise.resolve();
+
+  private readSetupDone(): Set<string> {
+    const row = this.ctx.storage.sql.exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = 'workspace_setup_done' LIMIT 1`).toArray()[0];
+    return new Set(row ? (JSON.parse(row.v) as string[]) : []);
+  }
 
   /**
    * The agent's repository, after recording its read-only workspace policy in that lineage (syncWorkspaceAccess):
