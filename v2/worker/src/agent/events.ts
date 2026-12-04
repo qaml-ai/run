@@ -1,0 +1,529 @@
+// AgentDO event log and live broadcast, WebSocket tools and the fetch (WebSocket upgrade) handler.
+// Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
+import type { Agent } from "./context.ts";
+import type { JsonValue } from "@earendil-works/chord/json";
+import { randomId } from "../crypto.ts";
+import { ClientToolResult, WebhookToolCallback } from "../pi/park-signals.ts";
+import { boundedToolAnswer } from "../pi/custom-tool-parks.ts";
+import { ApiError, toApiErrorResponse, type AgentEventRecord } from "../types.ts";
+import { cmaSessionIdOfKey, cmaSessionRunEvents, emitCmaWebhooks } from "../compat/anthropic/webhook-events.ts";
+
+/** The hibernatable-socket tag of compatibility-API streams that take `notice` frames (`notifyCompatWatchers`). */
+export const COMPAT_WATCH_TAG = "compat-watch";
+
+export interface WsAttachment {
+  tools: string[];
+  /** Stable for the life of the connection; a parked tool call remembers the socket it went to. */
+  id?: string;
+}
+
+/** Durable events kept per agent (the SSE replay window), trimmed every EVENTS_TRIM_EVERY inserts. */
+export const EVENTS_RETAINED = 200;
+
+export const EVENTS_TRIM_EVERY = 32;
+
+export const RUN_LIFECYCLE_EVENTS = new Set([
+  "run_queued", "run_started", "run_resumed", "input_required",
+  "run_completed", "run_failed", "run_cancelled",
+]);
+
+export const PARENT_NOTIFY_EVENTS = new Set(["run_completed", "run_failed", "run_cancelled", "input_required"]);
+
+export const CHANNEL_NOTIFY_EVENTS = new Set(["run_completed", "run_failed", "run_cancelled", "input_required"]);
+
+export function nextEventSeq(t: Agent): number {
+  const sql = t.ctx.storage.sql;
+  if (!t.eventSeqLoaded) {
+    t.ensureSql();
+    const row = sql
+      .exec<{ seq: number }>("SELECT coalesce(max(seq), 0) AS seq FROM events")
+      .one();
+    const reserved = sql.exec<{ v: string }>(
+      "SELECT v FROM runtime_kv WHERE k = 'event_seq_reserved_until'",
+    ).toArray()[0];
+    t.lastEventSeq = Math.max(row.seq, Number(reserved?.v ?? 0));
+    t.eventSeqLoaded = true;
+  }
+  if (t.lastEventSeq >= t.eventSeqReservedUntil) {
+    // A recycled isolate must advance past even the ephemeral events sent before the reset.
+    t.eventSeqReservedUntil = t.lastEventSeq + 128;
+    sql.exec(
+      "INSERT OR REPLACE INTO runtime_kv (k, v) VALUES ('event_seq_reserved_until', ?1)",
+      String(t.eventSeqReservedUntil),
+    );
+  }
+  t.lastEventSeq += 1;
+  return t.lastEventSeq;
+}
+
+export function dispatchLiveEvent(t: Agent, record: AgentEventRecord): void {
+  const wsPayload = JSON.stringify({
+    type: "event",
+    seq: record.seq,
+    runId: record.runId,
+    event: {
+      type: record.type,
+      data: record.data,
+      createdAt: record.createdAt,
+    },
+  });
+
+  for (const ws of t.ctx.getWebSockets()) {
+    try {
+      ws.send(wsPayload);
+    } catch {
+      // Closed socket
+    }
+  }
+}
+
+export function broadcastEphemeralEvent(t: Agent, runId: string | null, type: string, data: Record<string, unknown>): AgentEventRecord {
+  const now = Date.now();
+  const seq = t.nextEventSeq();
+  const record: AgentEventRecord = {
+    seq,
+    runId,
+    type,
+    data,
+    createdAt: now,
+  };
+  t.ephemeralEvents.push(record);
+  if (t.ephemeralEvents.length > 512) {
+    t.ephemeralEvents.splice(0, t.ephemeralEvents.length - 512);
+  }
+  if (runId) {
+    t.lastRunActivityAt.set(runId, now);
+    if (t.lastRunActivityAt.size > 64) {
+      const oldest = t.lastRunActivityAt.keys().next().value;
+      if (oldest !== undefined) t.lastRunActivityAt.delete(oldest);
+    }
+    if (RUN_LIFECYCLE_EVENTS.has(type)) {
+      const code = (data.error as { code?: unknown } | undefined)?.code ?? data.code;
+      t.logRunLifecycle(runId, type, typeof code === "string" ? code : undefined);
+    }
+  }
+  t.dispatchLiveEvent(record);
+  if (runId) t.noteChannelProgress(runId, type, data);
+  return record;
+}
+
+export function recordAndBroadcastEvent(t: Agent, runId: string | null, type: string, data: Record<string, unknown>): AgentEventRecord {
+  const now = Date.now();
+  const seq = t.nextEventSeq();
+  const dataJson = JSON.stringify(data);
+  t.ctx.storage.sql.exec(
+    `INSERT INTO events (seq, run_id, type, data_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)`,
+    seq,
+    runId,
+    type,
+    dataJson,
+    now,
+  );
+  if (runId) t.queueRunReport(runId, seq, type, now, data.error);
+  // Trim the ring every EVENTS_TRIM_EVERY inserts, not on each: the subquery reads the newest
+  // 200 rows, and the retention window only has to hold within a few dozen rows of 200.
+  if (seq % EVENTS_TRIM_EVERY === 0) {
+    t.ctx.storage.sql.exec(
+      `DELETE FROM events WHERE seq <= (SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ${EVENTS_RETAINED})`,
+    );
+  }
+  const record: AgentEventRecord = {
+    seq,
+    runId,
+    type,
+    data,
+    createdAt: now,
+  };
+  if (runId) {
+    t.lastRunActivityAt.set(runId, now);
+  }
+  if (runId && RUN_LIFECYCLE_EVENTS.has(type)) {
+    const code = (data.error as { code?: unknown } | undefined)?.code ?? data.code;
+    t.logRunLifecycle(runId, type, typeof code === "string" ? code : undefined);
+  }
+
+  t.dispatchLiveEvent(record);
+  if (runId && CHANNEL_NOTIFY_EVENTS.has(type)) t.queueChannelRunEvent(runId, type, data);
+
+  if (runId && PARENT_NOTIFY_EVENTS.has(type) && t.parentNotificationsExist()) {
+    // A parent may be parked on this run. The status row is written around this event, so look a tick later.
+    t.ctx.waitUntil(Promise.resolve().then(() => t.drainParentNotifications()));
+  }
+
+  const actor = runId && ["run_started", "run_resumed", "run_completed", "run_failed", "run_cancelled", "input_required"].includes(type)
+    ? t.runActor(runId)
+    : undefined;
+  if (actor) {
+    const cfg = t.requireConfig();
+    t.enqueueAppWebhook(cfg.tenantId, type === "input_required" ? "run.input_required" : `run.${type.slice(4)}`, {
+      agentId: cfg.id,
+      agentKey: cfg.key,
+      runId,
+      actor,
+      context: cfg.toolIdentity?.context,
+      ...(type === "run_completed" ? { text: data.text } : {}),
+      ...(type === "run_failed" ? { error: data.error ?? { code: data.code, message: data.message } } : {}),
+    }, true, true);
+    t.ctx.waitUntil(t.scheduleNextAlarm());
+  } else if (
+    type === "run_completed" ||
+    type === "run_failed" ||
+    type === "run_cancelled" ||
+    type === "input_required" ||
+    type === "dream_completed"
+  ) {
+    const cfg = t.readConfigOrNull();
+    if (cfg) {
+      const webhookType =
+        type === "input_required"
+          ? "run.input_required"
+          : type.startsWith("run_")
+            ? `run.${type.slice(4)}`
+            : `agent.${type}`;
+      // Durable outbox, not a swallowed Queue send: the run already ran and was billed.
+      t.enqueueAppWebhook(cfg.tenantId, webhookType, { agentId: cfg.id, agentKey: cfg.key, runId, ...data }, false);
+    }
+  }
+  if (runId) t.raiseCmaSessionWebhooks(runId, type, data);
+
+  return record;
+}
+
+/**
+ * A Managed Agents session's webhooks for one run event (`compat/anthropic/webhook-events.ts`): only for a facade
+ * session's agent (`cma_sesn_…`), raised after this returns. `session.budget_reached` is raised once per budget value
+ * (a later run refused at the same budget raises none; a changed budget arms it again), as at Anthropic.
+ */
+export function raiseCmaSessionWebhooks(t: Agent, runId: string, type: string, data: Record<string, unknown>): void {
+  const cfg = t.readConfigOrNull();
+  const sessionId = cmaSessionIdOfKey(cfg?.key);
+  if (!cfg || !sessionId) return;
+  let { events, budgetReached } = cmaSessionRunEvents(sessionId, type, data);
+  if (!events.length) return;
+  if (budgetReached) {
+    const sql = t.ctx.storage.sql;
+    const budget = sql.exec<{ b: number | null }>("SELECT session_budget_usd AS b FROM runs WHERE id = ?1", runId).toArray()[0]?.b;
+    const mark = budget == null ? "run" : String(budget);
+    const prev = sql.exec<{ v: string }>("SELECT v FROM runtime_kv WHERE k = 'cma_webhook_budget_reached'").toArray()[0]?.v;
+    if (prev === mark) events = events.filter((e) => e.type !== "session.budget_reached");
+    else sql.exec("INSERT INTO runtime_kv (k, v) VALUES ('cma_webhook_budget_reached', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v", mark);
+  }
+  t.ctx.waitUntil(emitCmaWebhooks(t.env, cfg.tenantId, events));
+}
+
+export function findSocketForTool(t: Agent, toolName: string): WebSocket | null {
+  for (const ws of t.ctx.getWebSockets()) {
+    try {
+      const attachment = ws.deserializeAttachment() as WsAttachment | null;
+      if (attachment?.tools?.includes(toolName)) {
+        return ws;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+/**
+ * Sends a tool call to the client socket that registered the tool. `onSocket` runs before the frame goes out, so
+ * the park that waits for the answer is already on record when a fast client replies. Nothing waits in memory:
+ * the answer arrives in `webSocketMessage` and is delivered to the parked tool call as a signal.
+ */
+export function dispatchWebSocketTool(t: Agent, name: string, args: Record<string, unknown>, callId: string, onSocket: (socketId: string) => void): void {
+  const ws = t.findSocketForTool(name);
+  if (!ws) {
+    throw new Error(`No connected WebSocket registered tool '${name}'`);
+  }
+  const attachment = ws.deserializeAttachment() as WsAttachment | null;
+  onSocket(attachment?.id ?? "");
+  ws.send(JSON.stringify({ type: "tool_call", callId, name, args }));
+}
+
+/**
+ * The callback door of an async webhook tool (`POST /v2/tool-callbacks/:callId`, authenticated by the call's bearer
+ * token in the Worker). Delivers the posted result to the parked call as `WebhookToolCallback`. Accepts only a
+ * callback for this agent's tenant and run that matches a call parked in `parked_waits`; pi answers `duplicate` to
+ * a repeated callback, which makes retries idempotent.
+ */
+export async function deliverToolCallback(t: Agent, msg: {
+    tenantId: string;
+    runId: string;
+    callId: string;
+    ok: boolean;
+    result?: JsonValue;
+    error?: string;
+  }): Promise<"delivered" | "duplicate" | "closed" | "not_found" | "rejected"> {
+  t.ensureSql();
+  const cfg = t.readConfigOrNull();
+  if (!cfg || t.destroying) return "not_found";
+  if (msg.tenantId !== cfg.tenantId) return "rejected";
+  const row = t.parkedWaitsExist()
+    ? t.ctx.storage.sql
+        .exec<{ task_id: number; run_id: string; until_at: number }>(
+          `SELECT task_id, run_id, until_at FROM parked_waits WHERE kind = 'webhook_tool' AND call_id = ?1`,
+          msg.callId,
+        )
+        .toArray()[0]
+    : undefined;
+  if (!row) return "closed";
+  if (row.until_at < 0) return "duplicate"; // the call already took its result
+  if (row.run_id !== msg.runId) return "rejected";
+  const answer = boundedToolAnswer(msg.ok ? { result: msg.result } : { error: msg.error ?? "The tool reported a failure" }, Date.now());
+  const result = await t.ensurePiEngine().deliverSignal(row.task_id, WebhookToolCallback, msg.callId, answer);
+  return result === "invalid" ? "rejected" : result;
+}
+
+/** Fails (or answers) the parked tool calls that went to one socket or are named by `callId`. */
+export async function deliverClientToolAnswers(t: Agent, rows: Array<{ task_id: number; call_id: string }>, answer: (callId: string) => { ok: boolean; result?: JsonValue; error?: string; at: number }): Promise<void> {
+  for (const row of rows) {
+    try {
+      const result = await t.ensurePiEngine().deliverSignal(row.task_id, ClientToolResult, row.call_id, answer(row.call_id));
+      if (result === "invalid") console.warn({ message: "Client tool result was invalid", callId: row.call_id });
+    } catch (error) {
+      console.warn({
+        message: "Client tool result delivery failed",
+        callId: row.call_id,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+}
+
+export function failParkedToolCallsOfSocket(t: Agent, ws: WebSocket, reason: string): Promise<void> {
+  if (!t.parkedWaitsExist()) return Promise.resolve();
+  let id: string | undefined;
+  try {
+    id = (ws.deserializeAttachment() as WsAttachment | null)?.id;
+  } catch {
+    // the attachment of a closed socket is not always readable
+  }
+  if (!id) return Promise.resolve();
+  const rows = t.ctx.storage.sql
+    .exec<{ task_id: number; call_id: string; detail: string | null }>(
+      `SELECT task_id, call_id, detail FROM parked_waits WHERE kind = 'ws_tool' AND call_id IS NOT NULL AND until_at > 0`,
+    )
+    .toArray()
+    .filter((row) => {
+      try {
+        return (JSON.parse(row.detail ?? "{}") as { socket?: string }).socket === id;
+      } catch {
+        return false;
+      }
+    });
+  return t.deliverClientToolAnswers(rows, () => ({ ok: false, error: reason, at: Date.now() }));
+}
+
+export async function webSocketMessage(t: Agent, ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+  t.ensureSql();
+  const raw =
+    typeof message === "string" ? message : new TextDecoder().decode(new Uint8Array(message));
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    ws.send(JSON.stringify({ type: "error", message: "Invalid JSON WebSocket frame" }));
+    return;
+  }
+
+  const msgType = parsed.type;
+  if (msgType === "ping") {
+    ws.send(JSON.stringify({ type: "pong", ts: Date.now() }));
+    return;
+  }
+
+  if (msgType === "register_tools") {
+    const tools = Array.isArray(parsed.tools)
+      ? parsed.tools.filter((t): t is string => typeof t === "string")
+      : [];
+    let id: string | undefined;
+    try {
+      id = (ws.deserializeAttachment() as WsAttachment | null)?.id;
+    } catch {
+      // a new socket has no attachment yet
+    }
+    ws.serializeAttachment({ tools, id: id ?? randomId("ws", 6) } satisfies WsAttachment);
+    ws.send(JSON.stringify({ type: "tools_registered", tools }));
+    return;
+  }
+
+  if (msgType === "tool_result") {
+    const callId = typeof parsed.callId === "string" ? parsed.callId : "";
+    const row = t.parkedWaitsExist()
+      ? t.ctx.storage.sql
+          .exec<{ task_id: number; call_id: string; detail: string | null }>(
+            `SELECT task_id, call_id, detail FROM parked_waits WHERE kind = 'ws_tool' AND call_id = ?1 AND until_at > 0`,
+            callId,
+          )
+          .toArray()[0]
+      : undefined;
+    if (!row) {
+      // The call timed out or was cancelled (or never existed): there is nothing parked to answer.
+      console.warn({ message: "WebSocket tool result without a parked call", callId });
+      return;
+    }
+    // Only a socket that registered the tool (or the one the call went to) may answer it.
+    let sender: WsAttachment | null = null;
+    try {
+      sender = ws.deserializeAttachment() as WsAttachment | null;
+    } catch {
+      sender = null;
+    }
+    const target = (() => {
+      try {
+        return JSON.parse(row.detail ?? "{}") as { socket?: string; tool?: string };
+      } catch {
+        return {};
+      }
+    })();
+    const allowed =
+      (target.socket && sender?.id === target.socket) || (target.tool && sender?.tools?.includes(target.tool));
+    if (!allowed) {
+      console.warn({ message: "WebSocket tool result from a socket that did not register the tool", callId });
+      return;
+    }
+    const answer = boundedToolAnswer(
+      { result: parsed.result, error: parsed.error },
+      Date.now(),
+    );
+    await t.deliverClientToolAnswers([row], () => answer);
+    return;
+  }
+}
+
+export async function webSocketClose(t: Agent, ws: WebSocket, code: number, reason: string, _wasClean: boolean): Promise<void> {
+  await t.failParkedToolCallsOfSocket(ws, `Tool WebSocket closed (${code}): ${reason || "disconnected"}`);
+  try {
+    ws.close(code, reason);
+  } catch {
+    // already closed
+  }
+}
+
+export async function webSocketError(t: Agent, ws: WebSocket, error: unknown): Promise<void> {
+  await t.failParkedToolCallsOfSocket(
+    ws,
+    error instanceof Error ? error.message : "WebSocket error during tool call",
+  );
+}
+
+export function fetchStoredEvents(t: Agent, afterSeq: number, runIdFilter: string | null): AgentEventRecord[] {
+  t.ensureSql();
+  const rows = runIdFilter
+    ? t.ctx.storage.sql
+        .exec<{
+          seq: number;
+          run_id: string | null;
+          type: string;
+          data_json: string;
+          created_at: number;
+        }>(
+          `SELECT * FROM events WHERE seq > ?1 AND run_id = ?2 ORDER BY seq ASC LIMIT 500`,
+          afterSeq,
+          runIdFilter,
+        )
+        .toArray()
+    : t.ctx.storage.sql
+        .exec<{
+          seq: number;
+          run_id: string | null;
+          type: string;
+          data_json: string;
+          created_at: number;
+        }>(`SELECT * FROM events WHERE seq > ?1 ORDER BY seq ASC LIMIT 500`, afterSeq)
+        .toArray();
+
+  const durable: AgentEventRecord[] = rows.map((r) => ({
+    seq: r.seq,
+    runId: r.run_id,
+    type: r.type,
+    data: JSON.parse(r.data_json) as Record<string, unknown>,
+    createdAt: r.created_at,
+  }));
+
+  const ephemeral = t.ephemeralEvents.filter(
+    (ev) => ev.seq > afterSeq && (!runIdFilter || ev.runId === runIdFilter),
+  );
+  if (ephemeral.length === 0) return durable;
+  const merged = [...durable, ...ephemeral].sort((a, b) => a.seq - b.seq);
+  return merged.slice(0, 500);
+}
+
+/**
+ * Tells the compatibility-API streams on this agent (sockets opened with `?notices=compat`) that the facade changed
+ * something only it records (a Managed Agents `session.updated`), so they read the session again now. Sends
+ * `{ "type": "notice", "notice": "compat_changed" }`; returns how many sockets got it.
+ */
+export async function notifyCompatWatchers(t: Agent): Promise<number> {
+  let sent = 0;
+  for (const ws of t.ctx.getWebSockets(COMPAT_WATCH_TAG)) {
+    try {
+      ws.send(JSON.stringify({ type: "notice", notice: "compat_changed" }));
+      sent++;
+    } catch {
+      // Closed socket
+    }
+  }
+  return sent;
+}
+
+export async function getEvents(t: Agent, opts?: {
+    after?: number | "latest";
+    runId?: string | null;
+  }): Promise<{ events: AgentEventRecord[]; nextAfter: number }> {
+  t.ensureSql();
+  t.ensureWatchingActiveRun();
+  if (opts?.after === "latest") {
+    const row = opts.runId
+      ? t.ctx.storage.sql
+          .exec<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM events WHERE run_id = ?1", opts.runId)
+          .one()
+      : t.ctx.storage.sql.exec<{ seq: number | null }>("SELECT MAX(seq) AS seq FROM events").one();
+    let ephemeralMax = 0;
+    for (let i = t.ephemeralEvents.length - 1; i >= 0; i--) {
+      const ev = t.ephemeralEvents[i]!;
+      if (!opts.runId || ev.runId === opts.runId) {
+        ephemeralMax = ev.seq;
+        break;
+      }
+    }
+    return { events: [], nextAfter: Math.max(row.seq ?? 0, ephemeralMax) };
+  }
+  const after = Math.max(0, Number(opts?.after ?? 0));
+  const events = t.fetchStoredEvents(after, opts?.runId ?? null);
+  const nextAfter = events.length > 0 ? events[events.length - 1]!.seq : after;
+  return { events, nextAfter };
+}
+
+// ---- Streaming & WebSocket Upgrade Endpoints ONLY ----
+
+export async function fetch(t: Agent, request: Request): Promise<Response> {
+  try {
+    t.ensureSql();
+    const url = new URL(request.url);
+    const path = url.pathname;
+    const method = request.method;
+
+    if (method === "GET" && path === "/ws") {
+      const upgrade = request.headers.get("upgrade") ?? request.headers.get("Upgrade") ?? "";
+      if (upgrade.toLowerCase() !== "websocket") {
+        throw new ApiError(426, "upgrade_required", "Expected WebSocket Upgrade header");
+      }
+      const pair = new WebSocketPair();
+      const client = pair[0];
+      const server = pair[1];
+      // `?notices=compat`: a compatibility-API stream (Claude Managed Agents) that also wants `notice` frames when
+      // the facade changes its session document (`notifyCompatWatchers`). Other sockets never get them.
+      t.ctx.acceptWebSocket(server, url.searchParams.get("notices") === "compat" ? [COMPAT_WATCH_TAG] : []);
+      server.serializeAttachment({
+        tools: [],
+      } satisfies WsAttachment);
+      t.ensureWatchingActiveRun();
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    throw new ApiError(404, "not_found", `Unknown AgentDO stream route: ${method} ${path}`);
+  } catch (err) {
+    return toApiErrorResponse(err);
+  }
+}

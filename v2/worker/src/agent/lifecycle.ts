@@ -1,0 +1,462 @@
+// AgentDO init, model and spend-limit updates, fork seeding, state and support probes.
+// Moved verbatim from the AgentDO class: each function takes the instance as `t` (see ./context.ts).
+import type { Agent } from "./context.ts";
+import type { EntryRecord } from "@earendil-works/pi-durable";
+import { recordCamelRunAnalytics } from "../analytics.ts";
+import { assertModelNotRetired } from "../model-availability.ts";
+import { resolveStoredLanguage } from "../lib/language.ts";
+import type { ForkEntryMeta } from "../pi/agent-engine.ts";
+import { getProviderLookupCandidates } from "../pi/models.ts";
+import { getTenantStub } from "../tenant-do.ts";
+import { ApiError, normalizeCompactOnIdleConfig, type AgentConfig, type CompactOnIdleConfig, type RunRecord, type StartRunHints, type StartRunInput } from "../types.ts";
+import { hasWorkspacePolicy, normalizeWorkspaceAccess } from "../lib/workspace-access.ts";
+import { assertEnvironmentNetwork } from "../lib/sandbox-env.ts";
+import { SANDBOX_POLICY_VERSION } from "../lib/sandbox-policy.ts";
+import { WEB_TOOLS_POLICY_VERSION } from "../lib/web-tool-policy.ts";
+import { HISTORY_BUILTIN_VERSION, normalizeHistoryConfig } from "../lib/agent-policy.ts";
+import { normalizeEgressSecrets } from "../lib/egress-secrets.ts";
+import { sealConfigHeaders } from "../lib/tool-header-seal.ts";
+
+// ---- Native Durable Object RPC Methods ----
+
+export async function initAgent(t: Agent, incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "instanceType" | "egressSecrets" | "history">> & {
+      /** `{ enabled: false }` opts out of the history tools; `{ enabled: true }` or `null` is the default (on). */
+      history?: { enabled?: boolean } | null;
+      /** The facades' vault environment variables (`lib/egress-secrets.ts`); `null` removes them. */
+      egressSecrets?: AgentConfig["egressSecrets"] | null;
+      /** `null` returns to the bare image. */
+      sandbox?: AgentConfig["sandbox"] | null;
+      /** `null` returns to the deployment's default instance type. */
+      instanceType?: AgentConfig["instanceType"] | null;
+      /** `null` clears the roster. */
+      delegateRoster?: AgentConfig["delegateRoster"] | null;
+      builtinTools?: string[] | null;
+      network?: AgentConfig["network"] | null;
+      /** `null` clears the per-tool web options. */
+      webTools?: AgentConfig["webTools"] | null;
+      browser?: AgentConfig["browser"] | null;
+      search?: AgentConfig["search"] | null;
+      /** `null` makes the workspace writable again. */
+      workspace?: AgentConfig["workspace"] | null;
+      id: string;
+      tenantId: string;
+      key: string;
+      initialModel?: string;
+      /** Older objects store the concrete model supplied alongside this flag. */
+      followsDefault?: boolean;
+      defaultModel?: string;
+      compactOnIdle?: Partial<CompactOnIdleConfig> | null;
+      toolIdentity?: AgentConfig["toolIdentity"] | null;
+    }, initialRun?: { input: StartRunInput; hints?: StartRunHints }): Promise<{ config: AgentConfig; created: boolean; run?: RunRecord }> {
+  t.assertNotDeleting();
+  t.ensureSql();
+  // Headers are sealed before the config is read, so nothing awaits between the read and the write below.
+  await t.sealStoredHeaders();
+  incoming = await sealConfigHeaders(t.env, incoming.tenantId, incoming);
+  const existing = t.readConfigOrNull();
+  const requestedModel = incoming.model ?? (existing ? undefined : incoming.initialModel);
+  // Every create and model change lands here (the API, Hosted MCP, channels, delegated children, the facades): a
+  // model its provider retired is refused before anything is written, never replaced.
+  assertModelNotRetired(requestedModel, t.env);
+  const now = Date.now();
+  const resolvedCompactOnIdle =
+    incoming.compactOnIdle !== undefined
+      ? normalizeCompactOnIdleConfig(incoming.compactOnIdle)
+      : existing?.compactOnIdle;
+  const merged: AgentConfig = {
+    id: incoming.id,
+    tenantId: incoming.tenantId,
+    key: incoming.key,
+    engine: "pi",
+    model: incoming.followsDefault && requestedModel !== undefined
+      ? "camelrun/default"
+      : requestedModel ?? existing?.model ?? "camelrun/default",
+    ...(incoming.thinkingLevel !== undefined
+      ? { thinkingLevel: incoming.thinkingLevel }
+      : existing?.thinkingLevel !== undefined
+        ? { thinkingLevel: existing.thinkingLevel }
+        : {}),
+    keyScope:
+      incoming.keyScope !== undefined
+        ? (incoming.keyScope?.trim() || null)
+        : (existing?.keyScope ?? null),
+    instructions: incoming.instructions ?? existing?.instructions ?? "",
+    language: resolveStoredLanguage(incoming.language, existing?.language),
+    definition:
+      incoming.definition !== undefined
+        ? incoming.definition
+        : (existing?.definition ?? null),
+    tools: incoming.tools ?? existing?.tools ?? [],
+    mcpServers: incoming.mcpServers ?? existing?.mcpServers ?? [],
+    toolIdentity: incoming.toolIdentity !== undefined
+      ? incoming.toolIdentity ?? undefined
+      : existing?.toolIdentity,
+    builtins: incoming.builtins ?? existing?.builtins ?? [],
+    ...((incoming.approvalRequired ?? existing?.approvalRequired)?.length
+      ? { approvalRequired: [...(incoming.approvalRequired ?? existing?.approvalRequired ?? [])] }
+      : {}),
+    ...((incoming.builtinTools !== undefined ? incoming.builtinTools : existing?.builtinTools)
+      ? { builtinTools: [...(incoming.builtinTools !== undefined ? incoming.builtinTools : existing?.builtinTools)!] }
+      : {}),
+    ...((incoming.network !== undefined ? incoming.network : existing?.network)
+      ? { network: (incoming.network !== undefined ? incoming.network : existing?.network)! }
+      : {}),
+    ...((incoming.webTools !== undefined ? incoming.webTools : existing?.webTools)
+      ? { webTools: (incoming.webTools !== undefined ? incoming.webTools : existing?.webTools)! }
+      : {}),
+    skills: incoming.skills !== undefined ? incoming.skills : (existing?.skills ?? []),
+    queue: {
+      mode: incoming.queue?.mode ?? existing?.queue.mode ?? "each",
+      windowMs: incoming.queue?.windowMs ?? existing?.queue.windowMs ?? 0,
+    },
+    repoId:
+      incoming.repoId !== undefined ? incoming.repoId : (existing?.repoId ?? null),
+    lineage:
+      incoming.lineage !== undefined ? incoming.lineage : (existing?.lineage ?? null),
+    branch: incoming.branch ?? existing?.branch ?? "refs/heads/main",
+    ...((incoming.channel !== undefined ? incoming.channel : existing?.channel) ? { channel: (incoming.channel ?? existing?.channel)! } : {}),
+    spendLimitUsd: incoming.spendLimitUsd ?? existing?.spendLimitUsd ?? 10,
+    idleTtlSeconds: incoming.idleTtlSeconds ?? existing?.idleTtlSeconds ?? 86400,
+    ...(incoming.compactThresholdTokens !== undefined
+      ? typeof incoming.compactThresholdTokens === "number" &&
+        Number.isFinite(incoming.compactThresholdTokens) &&
+        incoming.compactThresholdTokens > 0
+        ? { compactThresholdTokens: Math.floor(incoming.compactThresholdTokens) }
+        : {}
+      : existing?.compactThresholdTokens !== undefined
+        ? { compactThresholdTokens: existing.compactThresholdTokens }
+        : {}),
+    ...(resolvedCompactOnIdle ? { compactOnIdle: resolvedCompactOnIdle } : {}),
+    dreaming: {
+      enabled: incoming.dreaming?.enabled ?? existing?.dreaming.enabled ?? false,
+      idleSeconds: incoming.dreaming?.idleSeconds ?? existing?.dreaming.idleSeconds ?? 3600,
+    },
+    // The history tools are on unless opted out: only `{ enabled: false }` is stored.
+    ...((() => {
+      const h = incoming.history !== undefined ? normalizeHistoryConfig(incoming.history) : existing?.history;
+      return h && h.enabled === false ? { history: { enabled: false } } : {};
+    })()),
+    ...((incoming.browser !== undefined ? incoming.browser : existing?.browser)
+      ? { browser: (incoming.browser !== undefined ? incoming.browser : existing?.browser)! }
+      : {}),
+    ...((incoming.search !== undefined ? incoming.search : existing?.search)
+      ? { search: (incoming.search !== undefined ? incoming.search : existing?.search)! }
+      : {}),
+    ...(() => {
+      const workspace = incoming.workspace !== undefined
+        ? normalizeWorkspaceAccess(incoming.workspace)
+        : existing?.workspace;
+      return hasWorkspacePolicy(workspace) ? { workspace } : {};
+    })(),
+    ...(() => {
+      // Normalized by the Worker (normalizeSandboxEnvironment); stored as given.
+      const sandbox = incoming.sandbox !== undefined ? incoming.sandbox : existing?.sandbox;
+      return sandbox ? { sandbox } : {};
+    })(),
+    ...(() => {
+      const roster = incoming.delegateRoster !== undefined ? incoming.delegateRoster : existing?.delegateRoster;
+      return roster ? { delegateRoster: roster } : {};
+    })(),
+    ...(() => {
+      // Normalized by the Worker (lib/vm-size.ts normalizeInstanceType: the default is null); stored as given. A
+      // change applies at the agent's next command: a VM at the old size is synced and replaced, not resized.
+      const instanceType = incoming.instanceType !== undefined ? incoming.instanceType : existing?.instanceType;
+      return instanceType ? { instanceType } : {};
+    })(),
+    ...(() => {
+      const secrets = incoming.egressSecrets !== undefined ? normalizeEgressSecrets(incoming.egressSecrets) : existing?.egressSecrets;
+      return secrets?.length ? { egressSecrets: secrets } : {};
+    })(),
+    createdAt: existing?.createdAt ?? now,
+    updatedAt: now,
+  };
+  // An environment that installs packages under a limited network needs the package-manager hosts (as Claude
+  // Managed Agents requires allow_package_managers): the build runs under the agent's network policy.
+  assertEnvironmentNetwork(merged.sandbox, merged.network);
+  if (merged.network && merged.builtins.includes("browser") && (!merged.builtinTools || merged.builtinTools.some((t) => t.startsWith("browser")))) {
+    // A browser loads pages, scripts and subresources from any host and can be the account's own (cdp); checking
+    // the navigation URL would not keep it to the allowed hosts. Refused rather than enforced in part.
+    throw new ApiError(
+      400,
+      "invalid_request",
+      "`network` cannot limit the `browser` builtin yet; remove `browser` from `builtins` or clear `network`",
+    );
+  }
+  t.writeConfig(merged);
+  // A changed read-only policy is recorded in the agent's lineage now, not only before its next write.
+  if (incoming.workspace !== undefined && merged.repoId) await t.ensureAgentRepository();
+  if (!existing && t.env.ANALYTICS) {
+    const resolved = t.ensurePiEngine().resolveDefaultConfig(merged, initialRun?.hints?.defaultModel ?? incoming.defaultModel);
+    t.ctx.waitUntil(resolved.then(({ model }) => recordCamelRunAnalytics(t.env, {
+      event: "agent_created",
+      tenantId: merged.tenantId,
+      agentId: merged.id,
+      model,
+      definitionSlug: merged.definition ?? "",
+    })).catch(() => {}));
+  }
+  const indexSync =
+    existing && (incoming.model !== undefined || incoming.keyScope !== undefined)
+      ? t.syncIndexedModel(merged)
+      : undefined;
+
+  if (initialRun) {
+    if (indexSync) {
+      t.ctx.waitUntil(
+        indexSync.catch((error) => {
+          console.error("Agent model index update failed", { agentId: merged.id, error });
+        }),
+      );
+    }
+    const run = await t.enqueueOrRunPi(initialRun.input, initialRun.hints);
+    return { config: await t.configForRpc(merged), created: !existing, run };
+  }
+
+  await indexSync;
+  if (existing) {
+    await t.scheduleNextAlarm();
+  }
+  return { config: await t.configForRpc(merged), created: !existing };
+}
+
+export async function syncIndexedModel(t: Agent, config: AgentConfig): Promise<void> {
+  await getTenantStub(t.env, config.tenantId).updateAgentModel(
+    config.id,
+    config.model,
+    config.updatedAt,
+    config.keyScope ?? null,
+  );
+}
+
+export async function updateModelIfIdle(t: Agent, concreteModel: string, expectedModel: string, keyScope?: string | null, followsDefault?: boolean): Promise<{ model: string; keyScope?: string | null; changed: boolean }> {
+  t.assertNotDeleting();
+  t.ensureSql();
+  assertModelNotRetired(concreteModel, t.env);
+  let cfg = t.requireConfig();
+  const model = followsDefault ? "camelrun/default" : concreteModel;
+  const nextScope = keyScope !== undefined ? (keyScope?.trim() || null) : (cfg.keyScope ?? null);
+  if (followsDefault && nextScope) {
+    const lookup = getProviderLookupCandidates(t.env, concreteModel, nextScope);
+    if (!lookup.isMock) {
+      const providers = await getTenantStub(t.env, cfg.tenantId).listProviders(nextScope);
+      // Another update or run may have arrived during the lookup. Check against the live config below.
+      cfg = t.requireConfig();
+      if (keyScope === undefined && cfg.keyScope !== nextScope) {
+        throw new ApiError(409, "model_changed", "The agent model key set changed");
+      }
+      if (!providers.some(({ provider }) => lookup.candidates.includes(provider))) {
+        // An older index row can miss this agent's key scope. Heal it from the live config before refusing, so the
+        // list and the account's counts stop offering a switch that this check refuses.
+        await t.syncIndexedModel(cfg).catch(() => {});
+        throw new ApiError(409, "model_unavailable",
+          `Model key set '${nextScope}' has no ${lookup.explicitProvider ?? lookup.candidates[0]} key, so this agent can't follow the account default (${concreteModel}).`,
+          { unavailableReason: "no_tenant_key" });
+      }
+    }
+  }
+  if (cfg.model === model && (cfg.keyScope ?? null) === nextScope) {
+    await t.syncIndexedModel(cfg);
+    return { model, ...(nextScope ? { keyScope: nextScope } : {}), changed: false };
+  }
+  if (cfg.model !== expectedModel) {
+    throw new ApiError(409, "model_changed", "The agent model changed");
+  }
+  const pending =
+    t.ctx.storage.sql
+      .exec("SELECT 1 FROM runs WHERE status IN ('queued', 'running', 'input_required') LIMIT 1")
+      .toArray().length > 0;
+  if (t.activeRunId || pending) {
+    throw new ApiError(409, "agent_busy", "The agent has work in progress");
+  }
+  const updated: AgentConfig = { ...cfg, model, keyScope: nextScope, updatedAt: Date.now() };
+  t.writeConfig(updated);
+  t.piEngine?.invalidateModel();
+  await t.syncIndexedModel(updated);
+  return { model, ...(nextScope ? { keyScope: nextScope } : {}), changed: true };
+}
+
+export function updateSpendLimitIfIdle(t: Agent, scope: { tenantId: string; agentId: string }, spendLimitUsd: number, expectedSpendLimitUsd: number) {
+  if (
+    ![spendLimitUsd, expectedSpendLimitUsd].every(
+      (value) => typeof value === "number" && Number.isFinite(value) && value >= 0,
+    )
+  ) {
+    throw new ApiError(
+      400,
+      "invalid_spend_limit",
+      "Spend limits must be finite non-negative numbers",
+    );
+  }
+  const tables = t.ctx.storage.sql
+    .exec<{ name: string }>(
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('config', 'runs')",
+    )
+    .toArray();
+  if (tables.length !== 2) {
+    throw new ApiError(404, "agent_not_initialized", "Agent is not initialized");
+  }
+  const cfg = t.requireConfig();
+  if (!scope?.tenantId || !scope.agentId || cfg.tenantId !== scope.tenantId || cfg.id !== scope.agentId) {
+    throw new ApiError(404, "agent_not_found", "Agent not found");
+  }
+  if (!Number.isFinite(cfg.spendLimitUsd) || cfg.spendLimitUsd < 0) {
+    throw new ApiError(503, "agent_config_invalid", "Agent spend limit is unavailable");
+  }
+  if (cfg.spendLimitUsd === spendLimitUsd) return { spendLimitUsd, changed: false };
+  if (cfg.spendLimitUsd !== expectedSpendLimitUsd) {
+    throw new ApiError(409, "spend_limit_changed", "The agent spend limit changed");
+  }
+  const pending =
+    t.ctx.storage.sql
+      .exec("SELECT 1 FROM runs WHERE status IN ('queued', 'running', 'input_required') LIMIT 1")
+      .toArray().length > 0;
+  if (t.destroying || t.activeRunId || t.queueDrain || t.inputResumeWork || pending) {
+    throw new ApiError(409, "agent_busy", "The agent has work in progress");
+  }
+  t.writeConfig({ ...cfg, spendLimitUsd });
+  return { spendLimitUsd, changed: true };
+}
+
+/**
+ * One page of a fork's history. The source AgentDO streams its entries here oldest first
+ * (`first` creates the conversation, `last` finishes the seed); a one-page fork is both.
+ */
+export async function seedFork(t: Agent, payload: {
+    config: AgentConfig;
+    followsDefault?: boolean;
+    piEntries: EntryRecord[];
+    entryMeta?: ForkEntryMeta[];
+    page?: { first: boolean; last: boolean };
+  }): Promise<{ seeded: true; followsDefault?: boolean }> {
+  t.assertNotDeleting();
+  t.ensureSql();
+  const cfg: AgentConfig = { ...(await sealConfigHeaders(t.env, payload.config.tenantId, payload.config)), engine: "pi" };
+  const page = payload.page ?? { first: true, last: true };
+  if (page.first) {
+    // Marked before anything is copied; cleared only once the last page and the id map committed.
+    t.ctx.storage.sql.exec(
+      `INSERT INTO runtime_kv (k, v) VALUES ('fork_seeding', '1') ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
+    );
+    t.writeConfig(payload.followsDefault ? { ...cfg, model: "camelrun/default" } : cfg);
+  }
+  await t.ensurePiEngine().seedForkEntries(cfg, payload.piEntries, payload.entryMeta, page);
+  if (page.last) t.ctx.storage.sql.exec(`DELETE FROM runtime_kv WHERE k = 'fork_seeding'`);
+  return { seeded: true, ...(payload.followsDefault && { followsDefault: t.requireConfig().model === "camelrun/default" }) };
+}
+
+export async function getState(t: Agent, defaultModel?: string): Promise<
+    AgentConfig & {
+      followsDefault?: true;
+      status: "running" | "idle";
+      activeRunId: string | null;
+      messageCount: number;
+      lastRun: RunRecord | null;
+      /** With the `history` builtin: what its index holds, and the SQLite rows written to build it. */
+      historyIndex?: { messages: number; scannedThrough: number; rowsWritten: number };
+    }
+  > {
+  t.ensureSql();
+  t.requireConfig();
+  await t.sealStoredHeaders();
+  const stored = t.requireConfig();
+  // Header values opened for the caller (it redacts them for API responses, or writes them back).
+  const opened = await t.configForRpc(stored);
+  const cfg = { ...stored, tools: opened.tools, mcpServers: opened.mcpServers };
+  const latestRunRow = t.ctx.storage.sql
+    .exec<{ id: string }>(`SELECT id FROM runs ORDER BY started_at DESC LIMIT 1`)
+    .toArray()[0];
+  const messageCount = (await t.ensurePiEngine().getMessageCount()) ?? 0;
+  const historyIndex = cfg.history?.enabled !== false ? t.ensurePiEngine().historyIndexStats() : undefined;
+  return {
+    ...(historyIndex ? { historyIndex } : {}),
+    id: cfg.id,
+    key: cfg.key,
+    tenantId: cfg.tenantId,
+    engine: "pi",
+    // Older Workers use model for image capability checks. New configuration views use the follow flag.
+    model: cfg.model === "camelrun/default" ? (await t.ensurePiEngine().resolveDefaultConfig(cfg, defaultModel)).model : cfg.model,
+    ...(cfg.model === "camelrun/default" && { followsDefault: true }),
+    ...(cfg.thinkingLevel !== undefined ? { thinkingLevel: cfg.thinkingLevel } : {}),
+    keyScope: cfg.keyScope ?? null,
+    instructions: cfg.instructions,
+    language: cfg.language ?? null,
+    definition: cfg.definition,
+    tools: cfg.tools,
+    mcpServers: cfg.mcpServers,
+    toolIdentity: cfg.toolIdentity,
+    builtins: cfg.builtins,
+    approvalRequired: cfg.approvalRequired ?? [],
+    ...(cfg.builtinTools ? { builtinTools: cfg.builtinTools } : {}),
+    ...(cfg.network ? { network: cfg.network } : {}),
+    ...(cfg.webTools ? { webTools: cfg.webTools } : {}),
+    // Vault environment variables: names, placeholders and credential ids only (never a secret).
+    ...(cfg.egressSecrets?.length ? { egressSecrets: cfg.egressSecrets } : {}),
+    skills: cfg.skills ?? [],
+    queue: cfg.queue,
+    repoId: cfg.repoId,
+    lineage: cfg.lineage,
+    branch: cfg.branch,
+    spendLimitUsd: cfg.spendLimitUsd,
+    idleTtlSeconds: cfg.idleTtlSeconds,
+    ...(cfg.compactThresholdTokens !== undefined
+      ? { compactThresholdTokens: cfg.compactThresholdTokens }
+      : {}),
+    ...(cfg.compactOnIdle !== undefined ? { compactOnIdle: cfg.compactOnIdle } : {}),
+    dreaming: cfg.dreaming,
+    history: { enabled: cfg.history?.enabled !== false },
+    ...(cfg.browser ? { browser: cfg.browser } : {}),
+    ...(cfg.search ? { search: cfg.search } : {}),
+    ...(hasWorkspacePolicy(cfg.workspace) ? { workspace: cfg.workspace } : {}),
+    ...(cfg.sandbox ? { sandbox: cfg.sandbox } : {}),
+    // Absent: the deployment's default (the Worker reports the effective one as `sandbox.instanceType`).
+    ...(cfg.instanceType ? { instanceType: cfg.instanceType } : {}),
+    ...(cfg.delegateRoster ? { delegateRoster: cfg.delegateRoster } : {}),
+    // The channel it answers on (a channel's own agent, or an existing agent a channel answers as, #1388).
+    ...(cfg.channel ? { channel: cfg.channel } : {}),
+    status: t.activeRunId ? "running" : "idle",
+    activeRunId: t.activeRunId,
+    messageCount,
+    lastRun: latestRunRow ? t.materializeRunRecord(latestRunRow.id) : null,
+    createdAt: cfg.createdAt,
+    updatedAt: cfg.updatedAt,
+  };
+}
+
+/**
+ * Makes this object exist before it is configured: the first request to a new name pays for creating the object
+ * (about 0.5 s in production), so a Managed Agents session creates its agent's object ahead of time (a spare id) or
+ * in parallel with its TenantDO reads. `persist` writes the empty schema, so the object exists for later (a spare,
+ * made only after an authenticated session creation); without it nothing is written. A spare holds no config and
+ * no alarm.
+ */
+export async function warm(t: Agent, persist = false): Promise<{ configured: boolean }> {
+  if (!persist) return { configured: t.sqlReady && t.readConfigOrNull() !== null };
+  t.ensureSql();
+  return { configured: t.readConfigOrNull() !== null };
+}
+
+/** The sandbox policies this code applies (`lib/sandbox-policy.ts`); code from before them has no such method. */
+export async function sandboxPolicySupport(t: Agent): Promise<{ version: number }> {
+  return { version: SANDBOX_POLICY_VERSION };
+}
+
+/**
+ * 1: the history tools, on for every agent unless `history: { enabled: false }` (`lib/agent-policy.ts` asks before
+ * sending an explicit `history`); code from before has no such method and would drop the field.
+ */
+export async function historySupport(t: Agent): Promise<{ version: number }> {
+  return { version: HISTORY_BUILTIN_VERSION };
+}
+
+/** The per-tool web options this code applies (`lib/web-tool-policy.ts`); code from before them has no such method. */
+export async function webToolsSupport(t: Agent): Promise<{ version: number }> {
+  return { version: WEB_TOOLS_POLICY_VERSION };
+}
+
+/**
+ * 1: `whileRunning: "steer"` with `supersedeInputs: false` joins a turn parked on a pending input. Code from before
+ * has no such method, and would queue the message as a turn of its own: callers ask first.
+ */
+export async function parkedSteerSupport(t: Agent): Promise<{ version: number }> {
+  return { version: 1 };
+}
