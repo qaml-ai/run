@@ -77,6 +77,8 @@ const ENV_AWAIT_MAX_MS = 60_000;
  * had not seen it) or 32 s (the image) before our process ran; a 30 s deadline turned them into failures.
  */
 export const CONTAINER_READY_TIMEOUT_MS = 120_000;
+/** The whole readiness wait's bound past CONTAINER_READY_TIMEOUT_MS (its probes' own deadlines fire first). */
+const READY_WAIT_SLACK_MS = 5_000;
 /**
  * How long one container `destroy()` may take before its caller stops waiting. The platform's destroy has hung for
  * minutes (2026-12-02: a Workflow step timed out three times at 120 s; 2026-12-04: a failed start's destroy never
@@ -317,6 +319,9 @@ export class CamelfsContainerDO extends DurableObject<Env> {
   private orphanAlarmAt: number | null = null;
   /** CONTAINER_DESTROY_DEADLINE_MS; an instance field so a test can shorten it. */
   protected destroyDeadlineMs = CONTAINER_DESTROY_DEADLINE_MS;
+  /** CONTAINER_READY_TIMEOUT_MS; an instance field so a test can shorten it. */
+  protected readyTimeoutMs = CONTAINER_READY_TIMEOUT_MS;
+  protected readyWaitSlackMs = READY_WAIT_SLACK_MS;
 
   /**
    * Called by the trusted Worker, never by a request originating inside the container. Binds this container to one VM
@@ -644,7 +649,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     const readyExec = containerWithExtras.exec
       ? (async () => {
         const proc = await containerWithExtras.exec!(probe?.argv ?? READY_PROBE_ARGV, {
-          signal: AbortSignal.timeout(CONTAINER_READY_TIMEOUT_MS),
+          signal: AbortSignal.timeout(this.readyTimeoutMs),
           stdout: "ignore",
           stderr: "ignore",
         });
@@ -661,7 +666,7 @@ export class CamelfsContainerDO extends DurableObject<Env> {
 
     const healthz = (async () => {
       const tcp = container.getTcpPort(this.port);
-      const deadline = Date.now() + CONTAINER_READY_TIMEOUT_MS;
+      const deadline = Date.now() + this.readyTimeoutMs;
       let lastErr = "";
       while (Date.now() < deadline && !settled) {
         try {
@@ -698,9 +703,21 @@ export class CamelfsContainerDO extends DurableObject<Env> {
     })();
     healthz.catch(() => {});
 
+    let healthy = false;
+    healthz.then(() => { healthy = true; }, () => {});
     try {
       const both = Promise.all([readyExec, healthz]);
-      await (watch ? Promise.race([both, watch]) : both);
+      // The whole wait is bounded too: the platform's readiness exec has never returned (its abort signal ignored)
+      // while /healthz answered, and Promise.all then waited forever, holding the boot, its bash command and the run
+      // (production 2026-12-04: a prestart pending 10 minutes until its orphan alarm destroyed the container).
+      await withTimeout(untilExited(both, watch), this.readyTimeoutMs + this.readyWaitSlackMs, "container readiness");
+    } catch (err) {
+      if (!(err instanceof DeadlineError)) throw err;
+      throw new ApiError(
+        504,
+        "container_port_timeout",
+        `camelfs-cf-containerd not ready within ${err.ms} ms: the platform's readiness exec ${execReadyMs ? "returned" : "never returned"}, /healthz ${healthy ? "answered" : "did not answer"}`,
+      );
     } finally {
       settled = true;
     }
@@ -1291,4 +1308,9 @@ export async function destroyContainerInstance(env: Env, vmId: string, deadlineM
       throw new ApiError(504, "container_destroy_timeout", `The container of ${vmId} did not stop within ${deadlineMs} ms; it is destroyed later`);
     }
   }
+}
+
+/** `work`, or the container's exit if that comes first (`exited` rejects when the container stops). */
+function untilExited<T>(work: Promise<T>, exited: Promise<never> | undefined): Promise<T> {
+  return exited ? Promise.race([work, exited]) : work;
 }
