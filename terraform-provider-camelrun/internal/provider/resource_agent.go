@@ -198,6 +198,10 @@ func (r *agentResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanR
 			for _, name := range append([]string{"effective_model", "effective_instance_type"}, fromDefinition...) {
 				plan[name] = unknownOf(attrType(s, name))
 			}
+			// An imported agent has no token in state (a read can't return it); the update's upsert returns one.
+			if v := state["agent_token"]; v == nil || v.IsNull() {
+				plan["agent_token"] = unknownOf(attrType(s, "agent_token"))
+			}
 		}
 	}
 	raw, d := encode(ctx, s, plan)

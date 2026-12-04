@@ -2,6 +2,11 @@
 
 Clean-slate v2 HTTP + WebSocket protocol served by the Cloudflare Worker (`Hono`) at `/v2/*`.
 
+**Infrastructure as code.** camelRun's Terraform provider (`qaml-ai/camelrun`, in `terraform-provider-camelrun/`)
+manages agents, definitions, skills, repos, webhooks, channels, schedules, API keys and provider keys over this API.
+Anthropic's provider (`anthropics/anthropic`) works against the Claude Managed Agents facade (`/anthropic`). Which to use,
+and how: [docs/guides/terraform.md](../../docs/guides/terraform.md).
+
 ---
 
 ## 1. Authentication
