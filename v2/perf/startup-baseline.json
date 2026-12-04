@@ -1,0 +1,10 @@
+{
+  "config": "worker/wrangler.production.jsonc",
+  "runs": 5,
+  "medianMs": 313.9,
+  "tolerance": 0.1,
+  "ceilingMs": 700,
+  "measuredOn": "sprite rt-pool (Fly.io)",
+  "measuredAt": "2026-12-04",
+  "commit": "a106399b8"
+}
