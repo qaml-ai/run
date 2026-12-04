@@ -1,0 +1,1 @@
+terraform import camelrun_channel.telegram ch_0123456789abcdef0123

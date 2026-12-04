@@ -1,0 +1,48 @@
+# Keeps the Terraform provider's own repository in sync with terraform-provider-camelrun/ here. The Terraform Registry
+# only reads a public repository named terraform-provider-<name> with the provider at its root, so the directory is
+# mirrored there with its history (git subtree split). A tag terraform-provider-camelrun/vX.Y.Z here becomes vX.Y.Z
+# there, which runs the mirror's release workflow (terraform-provider-camelrun/.github/workflows/release.yml).
+#
+# Off until it is set up: it runs only when the repository variable TERRAFORM_PROVIDER_MIRROR_REPO names the mirror
+# (owner/name), with a deploy key that may write to it in the secret TERRAFORM_PROVIDER_MIRROR_DEPLOY_KEY.
+name: Terraform provider mirror
+on:
+  push:
+    branches: [main]
+    paths: ["terraform-provider-camelrun/**"]
+    tags: ["terraform-provider-camelrun/v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: terraform-provider-mirror
+  cancel-in-progress: false
+jobs:
+  mirror:
+    if: vars.TERRAFORM_PROVIDER_MIRROR_REPO != ''
+    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with: { fetch-depth: 0 }
+      - name: Split the provider's history
+        run: git subtree split --prefix terraform-provider-camelrun -b provider-mirror
+      - name: Push to the mirror
+        env:
+          MIRROR: ${{ vars.TERRAFORM_PROVIDER_MIRROR_REPO }}
+          DEPLOY_KEY: ${{ secrets.TERRAFORM_PROVIDER_MIRROR_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/mirror_key
+          chmod 600 ~/.ssh/mirror_key
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/mirror_key -o IdentitiesOnly=yes"
+          remote="git@github.com:${MIRROR}.git"
+          if [[ "$GITHUB_REF" == refs/tags/terraform-provider-camelrun/v* ]]; then
+            tag="${GITHUB_REF#refs/tags/terraform-provider-camelrun/}"
+            git tag "$tag" provider-mirror
+            git push "$remote" "refs/tags/$tag"
+          else
+            git push "$remote" provider-mirror:refs/heads/main
+          fi

@@ -1,0 +1,37 @@
+# Release to the Terraform Registry. This file lives at terraform-provider-camelrun/.github/workflows/ in the
+# qaml-ai/run monorepo, where GitHub ignores it; it runs in the terraform-provider-camelrun repository the Registry
+# reads, which the monorepo's terraform-provider-mirror workflow keeps in sync. A v* tag pushed there builds, signs
+# and publishes a GitHub release; the Registry picks it up from the webhook it installed on the repository.
+#
+# Secrets (in the terraform-provider-camelrun repository): GPG_PRIVATE_KEY (ASCII-armored) and PASSPHRASE. The
+# key's public half is added to the Registry namespace under "Signing keys".
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  goreleaser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with: { fetch-depth: 0 }
+      - uses: actions/setup-go@v6
+        with: { go-version-file: go.mod, cache: true }
+      - name: Unit tests
+        run: go test ./...
+      - name: Import the GPG key
+        id: import_gpg
+        uses: crazy-max/ghaction-import-gpg@v6
+        with:
+          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
+          passphrase: ${{ secrets.PASSPHRASE }}
+      - name: Run GoReleaser
+        uses: goreleaser/goreleaser-action@v6
+        with:
+          version: "~> v2"
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GPG_FINGERPRINT: ${{ steps.import_gpg.outputs.fingerprint }}
