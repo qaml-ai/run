@@ -194,6 +194,11 @@ export interface BootVmInput {
   vcpus?: number;
   memoryMiB?: number;
   idleTimeoutS?: number;
+  /**
+   * The idle timeout once a command has run on the VM (absent: `idleTimeoutS`). A prewarmed VM idles out quickly while
+   * nothing uses it; its first command raises its timeout to this one. Timeouts only grow while a VM runs.
+   */
+  activeIdleTimeoutS?: number;
   leaseS?: number;
   env?: Record<string, string>;
   /** Egress limits for the VM's container (absent: unrestricted). A running VM under another policy is replaced. */
@@ -611,6 +616,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     }
     if (!vmColumns.has("size_key")) {
       this.sql.exec(`ALTER TABLE vms ADD COLUMN size_key TEXT NOT NULL DEFAULT ''`);
+    }
+    if (!vmColumns.has("active_idle_timeout_s")) {
+      this.sql.exec(`ALTER TABLE vms ADD COLUMN active_idle_timeout_s INTEGER NOT NULL DEFAULT 0`);
     }
   }
 
@@ -2201,6 +2209,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     const vcpus = req.vcpus && req.vcpus > 0 ? req.vcpus : 2;
     const memoryMiB = req.memoryMiB && req.memoryMiB > 0 ? req.memoryMiB : 2048;
     const idleTimeoutS = req.idleTimeoutS && req.idleTimeoutS > 0 ? req.idleTimeoutS : 300;
+    const activeIdleTimeoutS = Math.max(idleTimeoutS, req.activeIdleTimeoutS && req.activeIdleTimeoutS > 0 ? req.activeIdleTimeoutS : 0);
     const leaseS = req.leaseS && req.leaseS > 0 ? req.leaseS : 600;
     const now = Date.now();
     // Phase marks for the camelfs_vm_boot log: where a first bash command's boot time goes.
@@ -2248,12 +2257,14 @@ export class CamelfsLineageDO extends DurableObject<Env> {
           await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(existing.vm_id,meta.lineage);
           const lease = await this.leaseRef({ ref: refName, holder, ttlMs: leaseS * 1000 });
           this.sql.exec(
-            `UPDATE vms SET lease_epoch = ?, lease_expires_at = MAX(lease_expires_at, ?), last_active_at = ?, idle_timeout_s = ?
+            `UPDATE vms SET lease_epoch = ?, lease_expires_at = MAX(lease_expires_at, ?), last_active_at = ?,
+               idle_timeout_s = MAX(idle_timeout_s, ?), active_idle_timeout_s = MAX(active_idle_timeout_s, ?)
              WHERE vm_id = ?`,
             lease.epoch,
             lease.expiresAt,
             now,
             idleTimeoutS,
+            activeIdleTimeoutS,
             existing.vm_id,
           );
           await this.scheduleReapAlarm();
@@ -2417,8 +2428,8 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       `INSERT INTO vms (
          vm_id, ref, holder, lease_epoch, state, head_commit, vcpus, memory_mib,
          idle_timeout_s, created_at, last_active_at, lease_expires_at, total_duration_ms, billed_ms, network_key, access_key, env_key,
-         size_key
-       ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)`,
+         size_key, active_idle_timeout_s
+       ) VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)`,
       vmId,
       refName,
       holder,
@@ -2434,6 +2445,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       accessKey,
       envKey,
       effective,
+      activeIdleTimeoutS,
     );
     await this.scheduleReapAlarm();
     logVmBoot(this.env, { vmId, tenantId: meta.tenant_id, holder }, marks, Date.now() - requestedAt, kind, bootFrom);
@@ -2630,8 +2642,10 @@ export class CamelfsLineageDO extends DurableObject<Env> {
     // ref leases must outlive it. Otherwise the idle reaper (60 s default) SIGKILLs anything longer.
     // busy_until is the durable form of activeExecs: a reaper on a fresh isolate honours it too.
     const keepAliveUntil = startedAt + timeoutS * 1000 + EXEC_LEASE_GRACE_MS;
+    // A command ran: a prewarmed VM's short idle timeout becomes the active one (activeIdleTimeoutS).
     this.sql.exec(
-      `UPDATE vms SET last_active_at = ?, lease_expires_at = MAX(lease_expires_at, ?), busy_until = MAX(busy_until, ?)
+      `UPDATE vms SET last_active_at = ?, lease_expires_at = MAX(lease_expires_at, ?), busy_until = MAX(busy_until, ?),
+         idle_timeout_s = MAX(idle_timeout_s, active_idle_timeout_s)
        WHERE vm_id = ?`,
       startedAt,
       keepAliveUntil,

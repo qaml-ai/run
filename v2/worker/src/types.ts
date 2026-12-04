@@ -169,6 +169,8 @@ export interface Env {
   CAMELFS_VM_SIZES?: string;
   /** Idle seconds before a workspace VM is reaped (default 60). */
   CAMELFS_VM_IDLE_TIMEOUT_S?: string;
+  /** `off` turns workspace VM prewarms off (pi/engine-extensions.ts prewarmVm); unset or `on`: on. */
+  CAMELFS_PREWARM?: string;
   /** Test-only overrides of the lineage DO storage maintenance budgets (bytes). */
   CAMELFS_LINEAGE_HOT_BLOBS_BUDGET_BYTES?: string;
   CAMELFS_LINEAGE_META_OBJECTS_BUDGET_BYTES?: string;

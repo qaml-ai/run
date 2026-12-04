@@ -25,6 +25,7 @@ import {
 import type { ImageLimits, ImageProcessor, PreparedImage } from "@earendil-works/pi-durable/tools";
 import {
   CamelFsClient,
+  defaultVmIdleTimeoutS,
   useCloudflareCamelfsBackend,
   type CamelFsClientEnv,
   type CamelFsLsResponse,
@@ -238,6 +239,80 @@ export interface CamelFsExecutionEnvOptions {
   onVmWait?: (wait: { environmentWaitMs: number; bootMs: number }) => void;
   /** A command has its VM: how it got it (RunUsage.vmBootSource; `vmBootSourceOf`). Called for every command. */
   onVmReady?: (bootSource: VmBootSource) => void;
+  /**
+   * Awaited before a command looks for its VM: a prewarm in flight (`prewarmCamelFsVm`) finishes first and saves its VM
+   * session, so the command runs on that VM instead of booting a second one. Never rejects.
+   */
+  awaitVmPrewarm?: () => Promise<void>;
+  /**
+   * How the last prewarm got its VM, once (then null): the first command on a prewarmed VM reports that boot as its
+   * own boot source (RunUsage.vmBootSource), not `warm`.
+   */
+  takePrewarmBootSource?: () => VmBootSource | null;
+}
+
+/**
+ * The VM a command needs under the agent's current settings: what to boot it with, and the policy it must be confirmed
+ * under (a cached VM is reused only when it was booted under the same `policyKey`). Shared by a command and a prewarm,
+ * so a prewarmed VM is the one the command would have booted.
+ */
+function vmRequestFor(opts: CamelFsExecutionEnvOptions, environment: { envKey: string; snapshotId: string } | null) {
+  const network = opts.getNetwork?.();
+  const egressSecrets = opts.getEgressSecrets?.() ?? [];
+  const access = opts.getWorkspaceAccess?.();
+  // The agent's own instance type (absent: the deployment's default), applied when its VM boots.
+  const size = opts.getInstanceType?.() ?? null;
+  const vmAccess = {
+    ...(hasWorkspacePolicy(access) ? { access } : {}),
+    ...(environment ? { environment } : {}),
+    ...(size ? { size } : {}),
+    ...(egressSecrets.length ? { egressSecrets } : {}),
+  };
+  // The policy a VM must run under, confirmed by the lineage DO on every boot; a cached VM is reused only when it
+  // was booted under the same one (a cache entry from before policies counts as unrestricted and writable).
+  const policy = sandboxPolicyKeys(network, access, environment?.envKey, vmSizeKey(size), egressSecrets);
+  return { network, egressSecrets, access, size, vmAccess, policy, policyKey: sandboxPolicyKey(policy) };
+}
+
+/** Seconds a prewarmed VM nobody has run a command on stays up (the first command raises it to the usual idle timeout). */
+export const PREWARM_IDLE_TIMEOUT_S = 30;
+
+/** A prewarmed VM's idle timeout: PREWARM_IDLE_TIMEOUT_S, or the deployment's own when that is shorter. */
+export function prewarmIdleTimeoutS(env: CamelFsClientEnv): number {
+  return Math.min(PREWARM_IDLE_TIMEOUT_S, defaultVmIdleTimeoutS(env));
+}
+
+/**
+ * Boots the VM the agent's next command would boot, ahead of it (a run's first model call, a new agent's upsert), and
+ * saves its session for that command. It never waits for an environment's build: `environment` is the ready one or
+ * null, and the caller skips the prewarm while one is pending. The VM's idle timeout is PREWARM_IDLE_TIMEOUT_S until a
+ * command runs on it. Returns what it did, for the caller's log; throws what the boot threw.
+ */
+export async function prewarmCamelFsVm(
+  opts: CamelFsExecutionEnvOptions,
+  environment: { envKey: string; snapshotId: string } | null,
+): Promise<{ vmId: string; reused: boolean; repoMs: number; bootMs: number }> {
+  const cfs: CamelFsClientLike = opts.client ?? new CamelFsClient(opts.env, opts.tenantId);
+  const req = vmRequestFor(opts, environment);
+  if (req.network || req.egressSecrets.length) cfs.assertCanLimitNetwork?.();
+  const startedAt = Date.now();
+  const { lineage, branch } = await opts.ensureRepo();
+  const repoMs = Date.now() - startedAt;
+  // Always asked: a saved session can outlive its VM (the reaper stopped it), and the lineage reuses a running one.
+  const bootStartedAt = Date.now();
+  const booted = await cfs.ensureVm({
+    lineage,
+    ref: branch,
+    holder: opts.agentId,
+    leaseS: 600,
+    // Never longer than the deployment's own idle timeout.
+    idleTimeoutS: prewarmIdleTimeoutS(opts.env),
+    ...(req.network ? { network: req.network } : {}),
+    ...req.vmAccess,
+  });
+  assertSandboxPolicyConfirmed("the workspace VM", req.policy, booted);
+  opts.saveVmSession?.(branch, booted.vmId, booted.leaseExpiresAt, req.policyKey);
+  return { vmId: booted.vmId, reused: booted.reused ?? false, repoMs, bootMs: Date.now() - bootStartedAt };
 }
 
 
@@ -1224,34 +1299,26 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         : String(command);
 
       try {
-        const network = opts.getNetwork?.();
-        const egressSecrets = opts.getEgressSecrets?.() ?? [];
+        const { network, egressSecrets } = vmRequestFor(opts, null);
         // Refused before any repository or VM work: a limited agent never runs a command with open egress, and an
         // agent with vault environment variables only runs behind the gateway that substitutes them.
         if (network || egressSecrets.length) cfs.assertCanLimitNetwork?.();
         const waitStartedAt = Date.now();
-        const { repoId, lineage, branch } = await getRepoInfo();
+        // A prewarm in flight saves the VM this command looks for; its own failure is the prewarm's (logged there). The
+        // wait for it counts as this command's boot wait (vmBootMs), so a prewarm never hides time a command waited.
+        let prewarmWaitMs = 0;
+        const prewarmed = opts.awaitVmPrewarm?.().then(() => { prewarmWaitMs = Date.now() - waitStartedAt; });
+        const [{ repoId, lineage, branch }] = await Promise.all([getRepoInfo(), prewarmed]);
         const repoMs = Date.now() - waitStartedAt;
         let bootServerMs: number | undefined;
 
-        const access = opts.getWorkspaceAccess?.();
         const envWaitStartedAt = Date.now();
         const environment = (await opts.resolveEnvironment?.()) ?? null;
         const environmentWaitMs = environment ? Date.now() - envWaitStartedAt : 0;
-        // The agent's own instance type (absent: the deployment's default), applied when its VM boots.
-        const size = opts.getInstanceType?.() ?? null;
-        const vmAccess = {
-          ...(hasWorkspacePolicy(access) ? { access } : {}),
-          ...(environment ? { environment } : {}),
-          ...(size ? { size } : {}),
-          ...(egressSecrets.length ? { egressSecrets } : {}),
-        };
-        // The policy a VM must run under, confirmed by the lineage DO on every boot; a cached VM is reused only when it
-        // was booted under the same one (a cache entry from before policies counts as unrestricted and writable).
-        const policy = sandboxPolicyKeys(network, access, environment?.envKey, vmSizeKey(size), egressSecrets);
-        const policyKey = sandboxPolicyKey(policy);
+        const { access, size, vmAccess, policy, policyKey } = vmRequestFor(opts, environment);
         let session = opts.getVmSession?.(branch, policyKey) ?? null;
-        let bootMs = 0;
+        let bootMs = prewarmWaitMs >= 50 ? prewarmWaitMs : 0;
+        let ownBootMs = 0;
         let booted: { reused?: boolean } | null = null;
         if (!session || session.leaseExpiresAt <= Date.now() + 5_000) {
           const bootStartedAt = Date.now();
@@ -1263,7 +1330,8 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
             ...(network ? { network } : {}),
             ...vmAccess,
           });
-          bootMs = Date.now() - bootStartedAt;
+          ownBootMs = Date.now() - bootStartedAt;
+          bootMs += ownBootMs;
           bootServerMs = vm.serverMs;
           booted = vm;
           session = { vmId: vm.vmId, leaseExpiresAt: vm.leaseExpiresAt };
@@ -1272,6 +1340,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         }
         if (environmentWaitMs > 0 || bootMs > 0) opts.onVmWait?.({ environmentWaitMs, bootMs });
         let bootSource = vmBootSourceOf(booted, environment);
+        if (!booted) bootSource = opts.takePrewarmBootSource?.() ?? bootSource;
         // How long this command waited for a VM before it could run: its repository and its own boot.
         if (repoMs + bootMs >= 100) {
           console.log(JSON.stringify({
@@ -1357,7 +1426,8 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           vmId: session.vmId,
           repoMs,
           bootMs,
-          ...(bootServerMs !== undefined ? { bootHopMs: Math.max(0, bootMs - bootServerMs) } : {}),
+          ...(bootServerMs !== undefined ? { bootHopMs: Math.max(0, ownBootMs - bootServerMs) } : {}),
+          ...(prewarmWaitMs ? { prewarmWaitMs } : {}),
           execMs,
           ...(execRes.serverMs !== undefined ? { execHopMs: Math.max(0, execMs - execRes.serverMs) } : {}),
           commandMs: execRes.durationMs,

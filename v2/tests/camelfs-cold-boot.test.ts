@@ -56,11 +56,11 @@ describe("camelRun v2 workspace cold boot", () => {
   const vmsOf = async (lineage: string) =>
     (await admin<{ vms: VmRowView[] }>(`/v2/internal/camelfs/lineages/${encodeURIComponent(lineage)}/vms`)).vms;
 
-  async function bashAgent(name: string) {
+  async function bashAgent(name: string, builtins = ["files", "bash"]) {
     const { apiKey } = await CamelRun.createTenant({ baseUrl: workerUrl, adminKey: ADMIN_SECRET, name, initialCreditsUsd: 50 });
     const camel = new CamelRun({ baseUrl: workerUrl, apiKey });
     const repo = await camel.repos.create({ name: `${name}-repo` });
-    const agent = await camel.agents.upsert(name, { model: "mock/default", repoId: repo.repoId, builtins: ["files", "bash"] });
+    const agent = await camel.agents.upsert(name, { model: "mock/default", repoId: repo.repoId, builtins });
     return { apiKey, camel, repo, agent };
   }
   async function waitFor<T>(what: string, fn: () => Promise<T | null | undefined | false>, timeoutMs = 20_000): Promise<T> {
@@ -167,7 +167,8 @@ describe("camelRun v2 workspace cold boot", () => {
   });
 
   it("boots a limited-network VM cold under its own policy (refused here: the local daemon cannot limit egress)", async () => {
-    const t = await bashAgent("cold-limited");
+    // No bash: its upsert prewarms no VM (held by the agent), so this test's boot is the only one on the ref.
+    const t = await bashAgent("cold-limited", ["files"]);
     const booted = await postJson(`/_test/boot-vm/${encodeURIComponent(t.repo.lineage)}`, { holder: "limited-holder", ref: "refs/heads/main", network: LIMITED });
     assert.equal(booted.status, 501, JSON.stringify(booted.body));
     assert.equal(booted.body.error?.code, "network_policy_unsupported");
@@ -235,8 +236,9 @@ describe("camelRun v2 workspace cold boot", () => {
     const first = await t.agent.run(`[CALL:bash {"command":"echo speed-ok"}]`);
     assert.match(first.text, /speed-ok/);
     const u1 = first.usage as typeof first.usage & Speed;
+    // Its VM booted from the image, by the upsert's prewarm or by the command; the command counts only what it waited.
     assert.equal(u1.vmBootSource, "image", "a fresh agent's first command boots from the image");
-    assert.ok((u1.vmBootMs ?? 0) > 0, `vmBootMs ${u1.vmBootMs}`);
+    assert.ok((u1.vmBootMs ?? 0) >= 0, `vmBootMs ${u1.vmBootMs}`);
     assert.ok(typeof u1.firstTokenMs === "number" && u1.firstTokenMs >= 0, `firstTokenMs ${u1.firstTokenMs}`);
     assert.ok(typeof u1.firstToolMs === "number" && u1.firstToolMs >= u1.firstTokenMs!, `firstToolMs ${u1.firstToolMs} after firstTokenMs ${u1.firstTokenMs}`);
 

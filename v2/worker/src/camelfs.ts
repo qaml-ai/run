@@ -666,6 +666,8 @@ export class CamelFsClient {
         vcpus: 2,
         memoryMiB: 2048,
         idleTimeoutS: defaultVmIdleTimeoutS(this.env),
+        // A prewarm boots with a short idleTimeoutS; its first command raises it to the deployment's.
+        activeIdleTimeoutS: defaultVmIdleTimeoutS(this.env),
         leaseS: 600,
         ...req,
       });

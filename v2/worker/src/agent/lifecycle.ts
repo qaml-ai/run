@@ -195,6 +195,9 @@ export async function initAgent(t: Agent, incoming: Partial<Omit<AgentConfig, "c
       definitionSlug: merged.definition ?? "",
     })).catch(() => {}));
   }
+  // An upsert usually comes just before the agent's run: its workspace VM boots now (gated; the run's own start does it
+  // when the upsert carries the run).
+  if (!initialRun) t.ensurePiEngine().prewarmVm(merged, "upsert");
   const indexSync =
     existing && (incoming.model !== undefined || incoming.keyScope !== undefined)
       ? t.syncIndexedModel(merged)

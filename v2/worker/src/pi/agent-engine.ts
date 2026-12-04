@@ -67,6 +67,9 @@ export class PiAgentEngine {
   private readonly activeBillingWork = new Set<Promise<unknown>>();
   private resolvedSkillsCache: { key: string; skills: SkillRecord[]; expiresAt: number } | null = null;
   private blockedImagesCache: Set<string> | null = null;
+  private vmPrewarm: Promise<void> | null = null;
+  private prewarmBootSource: import("../types.ts").VmBootSource | null = null;
+  private vmWarmUntil = 0;
   private getBlockedImagesStore(): BlockedImagesStore { return extensions.getBlockedImagesStore(engine(this)); }
 
   constructor(host: PiAgentHost) {
@@ -198,6 +201,8 @@ export class PiAgentEngine {
   }) { return extensions.buildExecutionEnv(engine(this), opts); }
   private resolveSandboxEnvironment(waitMs: number): Promise<VmEnvironment | null> { return extensions.resolveSandboxEnvironment(engine(this), waitMs); }
   private provisionRepoEarly(cfg: AgentConfig): void { return extensions.provisionRepoEarly(engine(this), cfg); }
+  /** Boots the workspace VM ahead of the first bash command (`extensions.prewarmVm`); gated, fire-and-forget. */
+  prewarmVm(cfg: AgentConfig, trigger: "run" | "upsert"): void { return extensions.prewarmVm(engine(this), cfg, trigger); }
   private recordFilesChanged(files: string[]): void { return billing.recordFilesChanged(engine(this), files); }
   private renewConcurrencySlotIfDue(tracker: ActiveRunTracker, needUntil = 0, now = Date.now()): void { return billing.renewConcurrencySlotIfDue(engine(this), tracker, needUntil, now); }
   private renewConcurrencySlotForCommand(timeoutS: number): void { return billing.renewConcurrencySlotForCommand(engine(this), timeoutS); }
