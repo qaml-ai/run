@@ -54,6 +54,9 @@ async function main() {
       GOFLAGS: process.env.GOFLAGS ?? "",
       GOTOOLCHAIN: process.env.GOTOOLCHAIN ?? "auto",
       GOPROXY: process.env.GOPROXY ?? "",
+      // Where go links each package's test binary (the whole provider, ~200 MB): scripts/sprite-test points it at the
+      // run's directory on a pool sprite's local disk.
+      GOTMPDIR: process.env.GOTMPDIR ?? "",
       TF_ACC: "1",
       // The organization is a throwaway tenant: the organization-level tests (webhooks) may archive what they make.
       TF_ACC_ADMIN: "1",
@@ -64,15 +67,17 @@ async function main() {
       ANTHROPIC_API_KEY: w.tenantKey,
       TF_ACC_ORGANIZATION_ID: w.organizationId,
     };
-    // Each package's test binary is the whole provider (~200 MB) and they are linked under GOTMPDIR: keep that off a
-    // small /tmp (a pool sprite's) when CONFORMANCE_GOTMPDIR names a roomier disk.
+    // CONFORMANCE_GOTMPDIR overrides it, for a machine whose default temp directory is too small for those binaries.
     if (process.env.CONFORMANCE_GOTMPDIR) {
       mkdirSync(process.env.CONFORMANCE_GOTMPDIR, { recursive: true });
       env.GOTMPDIR = process.env.CONFORMANCE_GOTMPDIR;
     }
     for (const k of Object.keys(env)) if (env[k] === "") delete env[k];
-    await new Promise<void>((resolve, reject) => {
-      const go = spawn("go", ["test", "-json", "-count=1", "-p", "1", "-timeout", "30m", "-run", "^TestAcc", ...pkgs], { cwd: repo, env, stdio: ["ignore", "pipe", "inherit"] });
+    // One `go test` per package: a single one keeps every package's linked test binary (~200 MB each, 2.4 GB for
+    // the twelve) in its work directory until it exits, which filled a pool sprite's /tmp. The build cache makes the
+    // later packages' builds incremental.
+    for (const pkg of pkgs) await new Promise<void>((resolve, reject) => {
+      const go = spawn("go", ["test", "-json", "-count=1", "-p", "1", "-timeout", "30m", "-run", "^TestAcc", pkg], { cwd: repo, env, stdio: ["ignore", "pipe", "inherit"] });
       let buf = "";
       go.stdout.on("data", (chunk: Buffer) => {
         buf += chunk.toString("utf8");
