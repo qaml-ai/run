@@ -249,6 +249,8 @@ export interface CamelFsExecutionEnvOptions {
    * own boot source (RunUsage.vmBootSource), not `warm`.
    */
   takePrewarmBootSource?: () => VmBootSource | null;
+  /** A boot or reuse answered how long the VM stays up after a command (CamelFsVmInfo.activeIdleTimeoutS). */
+  onVmActiveIdle?: (activeIdleTimeoutS: number) => void;
 }
 
 /**
@@ -312,6 +314,7 @@ export async function prewarmCamelFsVm(
   });
   assertSandboxPolicyConfirmed("the workspace VM", req.policy, booted);
   opts.saveVmSession?.(branch, booted.vmId, booted.leaseExpiresAt, req.policyKey);
+  if (booted.activeIdleTimeoutS) opts.onVmActiveIdle?.(booted.activeIdleTimeoutS);
   return { vmId: booted.vmId, reused: booted.reused ?? false, repoMs, bootMs: Date.now() - bootStartedAt };
 }
 
@@ -1345,6 +1348,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
           session = { vmId: vm.vmId, leaseExpiresAt: vm.leaseExpiresAt };
           assertSandboxPolicyConfirmed("the workspace VM", policy, vm);
           opts.saveVmSession?.(branch, vm.vmId, vm.leaseExpiresAt, policyKey);
+          if (vm.activeIdleTimeoutS) opts.onVmActiveIdle?.(vm.activeIdleTimeoutS);
         }
         if (environmentWaitMs > 0 || bootMs > 0) opts.onVmWait?.({ environmentWaitMs, bootMs });
         let bootSource = vmBootSourceOf(booted, environment);
@@ -1412,6 +1416,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
             // The cached VM was gone: this command's VM is the fresh boot, whatever the cache said.
             bootSource = vmBootSourceOf(booted, environment);
             opts.saveVmSession?.(branch, booted.vmId, booted.leaseExpiresAt, policyKey);
+            if (booted.activeIdleTimeoutS) opts.onVmActiveIdle?.(booted.activeIdleTimeoutS);
             // The usual way back after an idle stop: this boot is the command's wait too (vmBootMs), as a first boot is.
             const retryBootMs = Date.now() - retryBootAt;
             bootMs += retryBootMs;

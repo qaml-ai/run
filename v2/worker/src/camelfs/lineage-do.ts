@@ -99,6 +99,8 @@ interface VmRow {
   vcpus: number;
   memory_mib: number;
   idle_timeout_s: number;
+  /** The idle timeout once a command has run (0: before the column); see BootVmInput.activeIdleTimeoutS. */
+  active_idle_timeout_s?: number;
   created_at: number;
   last_active_at: number;
   lease_expires_at: number;
@@ -2273,6 +2275,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         const alive = await this.probeVmSession(existing.vm_id);
         if (alive) {
           const reuseAdmission = await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(existing.vm_id,meta.lineage);
+          const reuseActiveIdleS = activeIdleTimeoutFor(this.env, activeIdleTimeoutS, reuseAdmission);
           const lease = await this.leaseRef({ ref: refName, holder, ttlMs: leaseS * 1000 });
           this.sql.exec(
             `UPDATE vms SET lease_epoch = ?, lease_expires_at = MAX(lease_expires_at, ?), last_active_at = ?,
@@ -2282,7 +2285,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             lease.expiresAt,
             now,
             idleTimeoutS,
-            activeIdleTimeoutFor(this.env, activeIdleTimeoutS, reuseAdmission),
+            reuseActiveIdleS,
             existing.vm_id,
           );
           await this.scheduleReapAlarm();
@@ -2301,6 +2304,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
             accessKey: existing.access_key ?? "",
             envKey: existing.env_key ?? "",
             sizeKey,
+            activeIdleTimeoutS: Math.max(reuseActiveIdleS, existing.active_idle_timeout_s ?? 0),
           };
         }
         await this.markVmLost(existing.vm_id, "session missing on reuse probe");
@@ -2442,6 +2446,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       throw err;
     }
 
+    const bootActiveIdleS = activeIdleTimeoutFor(this.env, activeIdleTimeoutS, admitted.status === "fulfilled" ? admitted.value : undefined);
     this.sql.exec(
       `INSERT INTO vms (
          vm_id, ref, holder, lease_epoch, state, head_commit, vcpus, memory_mib,
@@ -2463,7 +2468,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       accessKey,
       envKey,
       effective,
-      activeIdleTimeoutFor(this.env, activeIdleTimeoutS, admitted.status === "fulfilled" ? admitted.value : undefined),
+      bootActiveIdleS,
     );
     await this.scheduleReapAlarm();
     logVmBoot(this.env, { vmId, tenantId: meta.tenant_id, holder }, marks, Date.now() - requestedAt, kind, bootFrom);
@@ -2481,6 +2486,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       accessKey,
       envKey,
       sizeKey,
+      activeIdleTimeoutS: bootActiveIdleS,
     };
   }
 

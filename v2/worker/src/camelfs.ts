@@ -113,6 +113,8 @@ export interface CamelFsVmInfo {
   sizeKey?: string;
   /** How long the lineage DO spent on the call (its own clock): the caller's wait minus this is the RPC hop. */
   serverMs?: number;
+  /** Idle seconds the VM stays up after a command (`vms.active_idle_timeout_s`); absent from code before it. */
+  activeIdleTimeoutS?: number;
 }
 
 export interface CamelFsVmExecRequest {
