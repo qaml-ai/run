@@ -2452,13 +2452,12 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
   const IMPORT = "*";
   const unsupported = (what: string): RouteHandler => () => Effect.fail(notSupported(what));
 
-  const sessionRoute = (
-    method: "GET" | "POST" | "DELETE",
-    suffix: string,
-    scope: string,
-    handler: (c: C, cma: Cma, doc: SessionDoc) => Promise<ServerResponse>,
-  ) => add(method, `/v1/sessions/:id${suffix}`, route(scope, async (c, cma) =>
-    handler(c, cma, await loadSession(cma, pid(c, "Session")))));
+  const resourceRoute = <Doc>(path: string, kind: string, load: (cma: Cma, id: string) => Promise<Doc>) =>
+    (method: "GET" | "POST" | "DELETE", suffix: string, scope: string, handler: (c: C, cma: Cma, doc: Doc) => Promise<ServerResponse>) =>
+      add(method, `/v1/${path}/:id${suffix}`, route(scope, async (c, cma) => handler(c, cma, await load(cma, pid(c, kind)))));
+  const sessionRoute = resourceRoute("sessions", "Session", loadSession);
+  const agentRoute = resourceRoute("agents", "Agent", loadAgent);
+  const environmentRoute = resourceRoute("environments", "Environment", loadEnv);
 
   // Agents
   add("POST", "/v1/agents", route(WRITE, async (c, cma) => {
@@ -2481,13 +2480,11 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
     });
     return json({ data, next_page: data.length >= limit ? next : null });
   }));
-  add("GET", "/v1/agents/:id", route(READ, async (c, cma) => {
-    const doc = await loadAgent(cma, pid(c, "Agent"));
+  agentRoute("GET", "", READ, async (c, cma, doc) => {
     const v = c.query("version");
     return json(redactAgentForRead(await resolveAgentVersion(cma, doc, v === undefined ? undefined : Number(v))));
-  }));
-  add("POST", "/v1/agents/:id", route(WRITE, async (c, cma) => {
-    const doc = await loadAgent(cma, pid(c, "Agent"));
+  });
+  agentRoute("POST", "", WRITE, async (c, cma, doc) => {
     const body = await readJson(c);
     if (doc.agent.archived_at) throw invalid("Archived agents cannot be updated");
     if (body.version !== undefined && body.version !== doc.agent.version) {
@@ -2500,17 +2497,15 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
     const agent = { ...next, id: doc.agent.id, version: (doc.agent.version as number) + 1, created_at: doc.agent.created_at, updated_at: now, archived_at: null };
     await putAgent(cma, agent);
     return json(redactAgentForRead(agent));
-  }));
-  add("POST", "/v1/agents/:id/archive", route(WRITE, async (c, cma) => {
-    const doc = await loadAgent(cma, pid(c, "Agent"));
+  });
+  agentRoute("POST", "/archive", WRITE, async (_c, cma, doc) => {
     if (!doc.agent.archived_at) {
       doc.agent = { ...doc.agent, archived_at: new Date().toISOString() };
       await cma.tenant.compatPut(NS_AGENT, doc.agent.id as string, doc);
     }
     return json(redactAgentForRead(doc.agent));
-  }));
-  add("GET", "/v1/agents/:id/versions", route(READ, async (c, cma) => {
-    const doc = await loadAgent(cma, pid(c, "Agent"));
+  });
+  agentRoute("GET", "/versions", READ, async (c, cma, doc) => {
     const page = await cma.tenant.compatList(NS_AGENT_VERSION, {
       parent: doc.agent.id as string,
       limit: limitParam(c, 20, 100),
@@ -2518,7 +2513,7 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
       order: "desc",
     });
     return json({ data: page.docs.map((v) => redactAgentForRead(v)), next_page: page.next });
-  }));
+  });
 
   // Environments
   add("POST", "/v1/environments", route(WRITE, async (c, cma) => {
@@ -2550,9 +2545,8 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
     const data = page.docs.map((d) => d.environment as Json).filter((e) => includeArchived || !e.archived_at);
     return json({ data, next_page: page.next });
   }));
-  add("GET", "/v1/environments/:id", route(READ, async (c, cma) => json(await loadEnv(cma, pid(c, "Environment")))));
-  add("POST", "/v1/environments/:id", route(WRITE, async (c, cma) => {
-    const env = await loadEnv(cma, pid(c, "Environment"));
+  environmentRoute("GET", "", READ, async (_c, _cma, env) => json(env));
+  environmentRoute("POST", "", WRITE, async (c, cma, env) => {
     const body = await readJson(c);
     if (env.archived_at) throw invalid("Archived environments cannot be updated");
     const next: Json = { ...env, updated_at: new Date().toISOString() };
@@ -2563,18 +2557,17 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
     environmentWorkspace(next.metadata);
     await cma.tenant.compatPut(NS_ENV, env.id as string, { environment: next });
     return json(next);
-  }));
+  });
   add("DELETE", "/v1/environments/:id", route(WRITE, async (c, cma) => {
     const id = pid(c, "Environment");
     if (!(await cma.tenant.compatDelete(NS_ENV, id))) throw notFound("Environment", id);
     return json({ id, type: "environment_deleted" });
   }));
-  add("POST", "/v1/environments/:id/archive", route(WRITE, async (c, cma) => {
-    const env = await loadEnv(cma, pid(c, "Environment"));
+  environmentRoute("POST", "/archive", WRITE, async (_c, cma, env) => {
     const next = env.archived_at ? env : { ...env, archived_at: new Date().toISOString() };
     await cma.tenant.compatPut(NS_ENV, env.id as string, { environment: next });
     return json(next);
-  }));
+  });
   add("*", "/v1/environments/:id/work/*", unsupported("self-hosted environment work queues"));
   add("*", "/v1/environments/:id/work", unsupported("self-hosted environment work queues"));
 

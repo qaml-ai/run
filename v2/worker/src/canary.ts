@@ -268,17 +268,17 @@ export async function sendOpsAlert(
   }
 }
 
-const runCanaryEffect = Effect.fn("Canary.run")(function*(env: Env, call: Call, scheduledTime: number) {
+export async function runCanary(env: Env, call: Call, scheduledTime: number): Promise<CanaryResult[]> {
   const key = env.CANARY_TENANT_KEY?.trim();
   const tenantId = canaryTenantId(key);
   if (!key || !tenantId) return [];
   const api = client(call, key);
   const hourly = new Date(scheduledTime).getUTCMinutes() < 15;
-  const results = yield* Effect.all([
+  const results = await Effect.runPromise(Effect.all([
     ...CANARY_MODELS.map((model) => modelCheck(api, model)),
     decisionsCheck(api),
     ...(hourly ? [webSearchCheck(api), bashCheck(api), managedAgentsCheck(api)] : []),
-  ], { concurrency: "unbounded" });
+  ], { concurrency: "unbounded" }));
   for (const r of results) {
     recordCamelRunAnalytics(env, {
       event: "canary_check",
@@ -295,17 +295,13 @@ const runCanaryEffect = Effect.fn("Canary.run")(function*(env: Env, call: Call, 
   const failed = results.filter((r) => !r.ok);
   if (failed.length) {
     const tick = new Date(scheduledTime).toISOString().slice(0, 16);
-    yield* Effect.promise(() => sendOpsAlert(env, "ops.canary_failed", `canary:${tick}`, {
+    await sendOpsAlert(env, "ops.canary_failed", `canary:${tick}`, {
       tick,
       failed: failed.map(({ check, model, httpStatus, code, detail }) => ({ check, model, httpStatus, code, detail })),
       passed: results.length - failed.length,
-    }));
+    });
   }
   return results;
-});
-
-export async function runCanary(env: Env, call: Call, scheduledTime: number): Promise<CanaryResult[]> {
-  return Effect.runPromise(runCanaryEffect(env, call, scheduledTime).pipe(Effect.mapError((error) => error.cause)));
 }
 
 // ---- Analytics alerts ----
@@ -422,12 +418,21 @@ const queryAnalyticsRows = Effect.fn("Canary.queryAnalyticsRows")(function*(
   );
 });
 
-const checkAnalyticsAlertsEffect = Effect.fn("Canary.checkAnalyticsAlerts")(function*(env: Env, scheduledTime: number) {
+export async function checkAnalyticsAlerts(env: Env, scheduledTime: number, fetchImpl: typeof fetch = fetch): Promise<AlertSpike[]> {
+  const fetchAnalytics: typeof fetch = async (input, init) => {
+    const response = await fetchImpl(input instanceof URL ? input.href : input, init);
+    if (response.ok || !response.body) return response;
+    // Report the HTTP status even when an error body hangs or fails to decode.
+    void response.body.cancel().catch(() => undefined);
+    return new Response(null, { status: response.status, statusText: response.statusText, headers: response.headers });
+  };
   const token = env.CF_ANALYTICS_API_TOKEN?.trim();
   if (!token) return [];
   const account = env.CF_ANALYTICS_ACCOUNT_ID?.trim() || DEFAULT_ACCOUNT_ID;
-  const result = yield* queryAnalyticsRows(account, Redacted.make(token), analyticsAlertSql(canaryTenantId(env.CANARY_TENANT_KEY)))
-    .pipe(Effect.result);
+  const result = await Effect.runPromise(
+    queryAnalyticsRows(account, Redacted.make(token), analyticsAlertSql(canaryTenantId(env.CANARY_TENANT_KEY)))
+      .pipe(Effect.result, Effect.provide(EgressHttpClient.testLayer(fetchAnalytics))),
+  );
   if (Result.isFailure(result)) {
     console.error(JSON.stringify({ event: "analytics_alert_query_failed", error: result.failure.message }));
     return [];
@@ -437,23 +442,9 @@ const checkAnalyticsAlertsEffect = Effect.fn("Canary.checkAnalyticsAlerts")(func
   const spikes = analyticsSpikes(rows);
   if (spikes.length) {
     const tick = new Date(scheduledTime).toISOString().slice(0, 16);
-    yield* Effect.promise(() => sendOpsAlert(env, "ops.analytics_alert", `analytics:${tick}`, { tick, window: "15m", dataset: ANALYTICS_DATASET, spikes }));
+    await sendOpsAlert(env, "ops.analytics_alert", `analytics:${tick}`, { tick, window: "15m", dataset: ANALYTICS_DATASET, spikes });
   }
   return spikes;
-});
-
-export async function checkAnalyticsAlerts(env: Env, scheduledTime: number, fetchImpl: typeof fetch = fetch): Promise<AlertSpike[]> {
-  const fetchAnalytics: typeof fetch = async (input, init) => {
-    const response = await fetchImpl(input instanceof URL ? input.href : input, init);
-    if (response.ok || !response.body) return response;
-    // Report the HTTP status even when an error body hangs or fails to decode.
-    void response.body.cancel().catch(() => undefined);
-    return new Response(null, { status: response.status, statusText: response.statusText, headers: response.headers });
-  };
-  return Effect.runPromise(checkAnalyticsAlertsEffect(env, scheduledTime).pipe(
-    Effect.provide(EgressHttpClient.testLayer(fetchAnalytics)),
-    Effect.mapError((error) => error.cause),
-  ));
 }
 
 export async function runScheduledMonitoring(env: Env, call: Call, scheduledTime: number): Promise<void> {

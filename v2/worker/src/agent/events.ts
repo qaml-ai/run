@@ -83,58 +83,44 @@ export class AgentEvents {
     return this.lastEventSeq;
   }
 
-  broadcastEphemeralEvent(
-    runId: string | null,
-    type: string,
-    data: Record<string, unknown>,
-  ): AgentEventRecord {
+  broadcastEphemeralEvent(runId: string | null, type: string, data: Record<string, unknown>): AgentEventRecord {
+    return this.publishEvent(runId, type, data, false);
+  }
+
+  recordAndBroadcastEvent(runId: string | null, type: string, data: Record<string, unknown>): AgentEventRecord {
+    return this.publishEvent(runId, type, data, true);
+  }
+
+  private publishEvent(runId: string | null, type: string, data: Record<string, unknown>, durable: boolean): AgentEventRecord {
     const now = Date.now();
     const seq = this.nextEventSeq();
     const record = { seq, runId, type, data, createdAt: now };
-    this.ephemeralEvents.push(record);
-    if (this.ephemeralEvents.length > 512) {
-      this.ephemeralEvents.splice(0, this.ephemeralEvents.length - 512);
+    if (durable) {
+      this.host.sql().exec(
+        `INSERT INTO events (seq, run_id, type, data_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)`,
+        seq, runId, type, JSON.stringify(data), now,
+      );
+      if (runId) this.host.queueRunReport(runId, seq, type, now, data.error);
+      // Trim periodically so keeping the replay window doesn't add a write to each event.
+      if (seq % EVENTS_TRIM_EVERY === 0) {
+        this.host.sql().exec(
+          `DELETE FROM events WHERE seq <= (SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ${EVENTS_RETAINED})`,
+        );
+      }
+    } else {
+      this.ephemeralEvents.push(record);
+      if (this.ephemeralEvents.length > 512) this.ephemeralEvents.splice(0, this.ephemeralEvents.length - 512);
     }
     if (runId) {
       this.lastRunActivityAt.set(runId, now);
-      if (this.lastRunActivityAt.size > 64) {
+      if (!durable && this.lastRunActivityAt.size > 64) {
         const oldest = this.lastRunActivityAt.keys().next().value;
         if (oldest !== undefined) this.lastRunActivityAt.delete(oldest);
       }
     }
     this.dispatch(record);
-    if (runId) this.host.noteChannelProgress(runId, type, data);
-    return record;
-  }
-
-  recordAndBroadcastEvent(
-    runId: string | null,
-    type: string,
-    data: Record<string, unknown>,
-  ): AgentEventRecord {
-    const now = Date.now();
-    const seq = this.nextEventSeq();
-    const dataJson = JSON.stringify(data);
-    this.host.sql().exec(
-      `INSERT INTO events (seq, run_id, type, data_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)`,
-      seq,
-      runId,
-      type,
-      dataJson,
-      now,
-    );
-    if (runId) this.host.queueRunReport(runId, seq, type, now, data.error);
-    // Trim the ring every EVENTS_TRIM_EVERY inserts, not on each: the subquery reads the newest
-    // 200 rows, and the retention window only has to hold within a few dozen rows of 200.
-    if (seq % EVENTS_TRIM_EVERY === 0) {
-      this.host.sql().exec(
-        `DELETE FROM events WHERE seq <= (SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ${EVENTS_RETAINED})`,
-      );
-    }
-    const record = { seq, runId, type, data, createdAt: now };
-    if (runId) this.lastRunActivityAt.set(runId, now);
-    this.dispatch(record);
-    this.host.onDurableEvent(record);
+    if (durable) this.host.onDurableEvent(record);
+    else if (runId) this.host.noteChannelProgress(runId, type, data);
     return record;
   }
 
@@ -263,11 +249,9 @@ export class AgentSockets {
     for (const ws of this.ctx.getWebSockets()) {
       try {
         const attachment = ws.deserializeAttachment() as WsAttachment | null;
-        if (attachment?.tools?.includes(toolName)) {
-          return ws;
-        }
+        if (attachment?.tools?.includes(toolName)) return ws;
       } catch {
-        // ignore
+        // A broken attachment must not hide other sockets.
       }
     }
     return null;

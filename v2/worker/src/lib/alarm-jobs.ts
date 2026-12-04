@@ -16,10 +16,8 @@
  * `migrateLegacyAgentsJobs` for the one-time carry-over.
  */
 import * as Effect from "effect/Effect";
-import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { DoSqlite } from "../effect/do-sqlite.ts";
-import { InternalDefectError } from "../effect/errors.ts";
 
 export type AlarmJobOutcome = void | "keep" | { readonly rescheduleAt: number };
 
@@ -68,13 +66,7 @@ const JobRow = Schema.Struct({
 });
 type Row = { -readonly [K in keyof typeof JobRow.Type]: (typeof JobRow.Type)[K] };
 
-const call = <A>(operation: () => Promise<A>) => Effect.tryPromise({ try: operation, catch: (error) => error });
-
 type Dispatch = (job: AlarmJob) => Promise<AlarmJobOutcome>;
-const dispatchJob = Effect.fn("AlarmJobs.dispatch")((dispatch: Dispatch, job: AlarmJob) => Effect.tryPromise({
-  try: () => dispatch(job),
-  catch: (cause) => new InternalDefectError({ code: "alarm_job_failed", message: "Alarm job failed", cause }),
-}));
 
 export const ALARM_JOBS_TABLE = "camelrun_alarm_jobs";
 const DEFAULT_DEADMAN_MS = 30_000;
@@ -273,16 +265,16 @@ export class AlarmJobs {
    * calculation lands last; skips the storage call when the alarm is already there.
    */
   rearm(): Promise<void> {
-    this.rearmQueue = this.rearmQueue.catch(() => {}).then(() => Effect.runPromise(this.armNext()));
+    this.rearmQueue = this.rearmQueue.catch(() => {}).then(() => this.armNext());
     return this.rearmQueue;
   }
 
-  private readonly armNext = Effect.fn("AlarmJobs.armNext")(function*(this: AlarmJobs) {
-    if (this.armedAt === undefined) this.armedAt = yield* call(() => this.storage.getAlarm());
+  private async armNext(): Promise<void> {
+    if (this.armedAt === undefined) this.armedAt = await this.storage.getAlarm();
     const due = this.nextAlarmTime();
     if (due === null) {
       if (this.armedAt !== null) {
-        yield* call(() => this.storage.deleteAlarm());
+        await this.storage.deleteAlarm();
         this.armedAt = null;
       }
       return;
@@ -290,20 +282,16 @@ export class AlarmJobs {
     const at = Math.max(due, this.now() + 1);
     // An alarm already set at or before a due job that is already overdue would fire anyway.
     if (this.armedAt === at || (this.armedAt !== null && due <= this.now() && this.armedAt <= at)) return;
-    yield* call(() => this.storage.setAlarm(at));
+    await this.storage.setAlarm(at);
     this.armedAt = at;
-  });
+  }
 
   /**
    * Run every due job once, in due order, then re-arm. Call it from `alarm()`. Each job runs on its own:
    * one that throws is retried later with backoff, the others still run. A job still running in this
    * isolate (an overlapping alarm) is skipped. Returns the ids it ran.
    */
-  runDue(dispatch: Dispatch): Promise<string[]> {
-    return Effect.runPromise(this.runDueJobs(dispatch));
-  }
-
-  private readonly runDueJobs = Effect.fn("AlarmJobs.runDue")(function*(this: AlarmJobs, dispatch: Dispatch) {
+  async runDue(dispatch: Dispatch): Promise<string[]> {
     const now = this.now();
     const due = [...this.load().values()]
       .filter((row) => !this.running.has(row.id) && this.effectiveTime(row) <= now)
@@ -311,7 +299,7 @@ export class AlarmJobs {
     const ran: string[] = [];
     if (due.length > 0) {
       const deadman = now + this.deadmanMs;
-      yield* call(() => this.storage.setAlarm(deadman));
+      await this.storage.setAlarm(deadman);
       this.armedAt = deadman;
     }
     for (const stale of due) {
@@ -321,34 +309,36 @@ export class AlarmJobs {
       const revision = this.revision(row.id);
       this.running.add(row.id);
       ran.push(row.id);
-      const result = yield* dispatchJob(dispatch, job).pipe(
-        Effect.tapError(({ cause }) => Effect.sync(() => this.onError(job, cause))),
-        Effect.ensuring(Effect.sync(() => { this.running.delete(row.id); })),
-        Effect.result,
-      );
+      let outcome: AlarmJobOutcome = undefined;
+      let failure: { error: unknown } | undefined;
+      try {
+        outcome = await dispatch(job);
+      } catch (error) {
+        this.onError(job, error);
+        failure = { error };
+      } finally {
+        this.running.delete(row.id);
+      }
       if (this.revision(row.id) !== revision) continue; // pushed or cancelled while it ran
       const current = this.load().get(row.id);
       if (!current) continue;
-      if (Result.isFailure(result)) {
-        this.recordError(current, job, result.failure.cause);
+      if (failure) {
+        this.recordError(current, job, failure.error);
         continue;
       }
       if (current.errors > 0) {
         this.exec(`UPDATE ${ALARM_JOBS_TABLE} SET errors = 0 WHERE id = ?1`, current.id);
         current.errors = 0;
       }
-      const outcome = result.success;
+      const rescheduleAt = typeof outcome === "object" && outcome && Number.isFinite(outcome.rescheduleAt)
+        ? Math.floor(outcome.rescheduleAt) : undefined;
       if (current.interval_ms !== null) {
-        if (typeof outcome === "object" && outcome && Number.isFinite(outcome.rescheduleAt)) {
-          this.nextAfterRun.set(current.id, Math.floor(outcome.rescheduleAt));
-        } else {
-          this.nextAfterRun.set(current.id, nextBoundary(this.now(), current.interval_ms));
-        }
+        this.nextAfterRun.set(current.id, rescheduleAt ?? nextBoundary(this.now(), current.interval_ms));
         continue;
       }
       if (outcome === "keep") continue;
-      if (typeof outcome === "object" && outcome && Number.isFinite(outcome.rescheduleAt)) {
-        const time = Math.floor(outcome.rescheduleAt);
+      if (rescheduleAt !== undefined) {
+        const time = rescheduleAt;
         if (time !== current.time) {
           this.exec(`UPDATE ${ALARM_JOBS_TABLE} SET time = ?1 WHERE id = ?2`, time, current.id);
           current.time = time;
@@ -357,9 +347,9 @@ export class AlarmJobs {
       }
       this.cancelSync(current.id);
     }
-    yield* call(() => this.rearm());
+    await this.rearm();
     return ran;
-  });
+  }
 
   private recordError(row: Row, job: AlarmJob, error: unknown): void {
     const errors = row.errors + 1;

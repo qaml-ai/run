@@ -64,7 +64,7 @@ interface AgentRunHost {
   waitUntil(work: Promise<unknown>): void;
 }
 
-function releaseSlot(tenant: ReturnType<typeof getTenantStub>, runId: string) {
+export function releaseSlotBestEffort(tenant: ReturnType<typeof getTenantStub>, runId: string): Promise<void> {
   return tenant.releaseSlot(runId).catch((error: unknown) => {
     console.warn("concurrency slot release failed", runId, error instanceof Error ? error.message : String(error));
   });
@@ -323,7 +323,7 @@ export class AgentRuns {
 
   releaseUnusedPreacquiredHint(tenantId: string, hints?: StartRunHints): void {
     if (hints?.preacquiredSlot && hints.runId) {
-      this.host.waitUntil(releaseSlot(getTenantStub(this.host.env, tenantId), hints.runId));
+      this.host.waitUntil(releaseSlotBestEffort(getTenantStub(this.host.env, tenantId), hints.runId));
     }
   }
 
@@ -691,7 +691,7 @@ export class AgentRuns {
       this.finalizeFollowers(finalRecord, batchedFollowerIds);
     } catch (err) {
       if (slotAcquired) {
-        await releaseSlot(tenantStub, runId);
+        await releaseSlotBestEffort(tenantStub, runId);
       }
       const apiErr = extractApiError(err);
       const code = apiErr ? apiErr.code : "run_failed";

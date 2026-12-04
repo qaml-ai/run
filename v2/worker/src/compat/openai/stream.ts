@@ -330,6 +330,14 @@ async function openSessionEventStream(deps: StreamDeps, opts: StreamOptions, now
     return m;
   };
 
+  const contentFields = (turnId: string, id: unknown, index: number) =>
+    ({ session_id: deps.sessionId, turn_id: turnId, item_id: id, output_index: index, content_index: 0 });
+  const textDone = (turnId: string, id: unknown, index: number, text: string) => {
+    const fields = contentFields(turnId, id, index);
+    write({ type: "agent.session.turn.output_text.done", ...fields, text });
+    write({ type: "agent.session.turn.content_part.done", ...fields, part: { type: "output_text", text } });
+  };
+
   const itemDone = (b: BuiltItem, lives: Live = open) => {
     const item = b.item;
     if (item.type === "message" && item.role === "assistant") {
@@ -339,14 +347,10 @@ async function openSessionEventStream(deps: StreamDeps, opts: StreamOptions, now
       committedOf(lives).set(b.turnId, ahead);
       if (live) {
         lives.delete(b.turnId);
-        const common = { session_id: deps.sessionId, turn_id: b.turnId, item_id: item.id, output_index: b.outputIndex, content_index: 0 };
-        write({ type: "agent.session.turn.output_text.done", ...common, text });
-        write({ type: "agent.session.turn.content_part.done", ...common, part: { type: "output_text", text } });
+        textDone(b.turnId, item.id, b.outputIndex, text);
       } else {
         write({ type: "agent.session.turn.item.added", session_id: deps.sessionId, turn_id: b.turnId, output_index: b.outputIndex, item: { ...item, status: "in_progress" } });
       }
-      write({ type: "agent.session.turn.item.done", session_id: deps.sessionId, turn_id: b.turnId, output_index: b.outputIndex, item });
-      return;
     }
     write({ type: "agent.session.turn.item.done", session_id: deps.sessionId, turn_id: b.turnId, output_index: b.outputIndex, item });
   };
@@ -368,7 +372,6 @@ async function openSessionEventStream(deps: StreamDeps, opts: StreamOptions, now
       committedOf(lives).delete(runId);
     }
     if (!text) return;
-    const common = (l: { id: string; index: number }) => ({ session_id: deps.sessionId, turn_id: runId, item_id: l.id, output_index: l.index, content_index: 0 });
     if (!live) {
       const at = b.nextId(runId);
       live = { ...at, text: "" };
@@ -380,10 +383,10 @@ async function openSessionEventStream(deps: StreamDeps, opts: StreamOptions, now
         output_index: at.index,
         item: { id: at.id, type: "message", role: "assistant", content: [], phase: null, status: "in_progress", turn_id: runId },
       });
-      write({ type: "agent.session.turn.content_part.added", ...common(live), part: { type: "output_text", text: "" } });
+      write({ type: "agent.session.turn.content_part.added", ...contentFields(runId, live.id, live.index), part: { type: "output_text", text: "" } });
     }
     live.text += text;
-    write({ type: "agent.session.turn.output_text.delta", ...common(live), delta: text });
+    write({ type: "agent.session.turn.output_text.delta", ...contentFields(runId, live.id, live.index), delta: text });
   };
 
   /** A turn that ended with a message still streaming: that message ends with what it streamed. */
@@ -391,9 +394,7 @@ async function openSessionEventStream(deps: StreamDeps, opts: StreamOptions, now
     const live = lives.get(runId);
     if (!live) return;
     lives.delete(runId);
-    const common = { session_id: deps.sessionId, turn_id: runId, item_id: live.id, output_index: live.index, content_index: 0 };
-    write({ type: "agent.session.turn.output_text.done", ...common, text: live.text });
-    write({ type: "agent.session.turn.content_part.done", ...common, part: { type: "output_text", text: live.text } });
+    textDone(runId, live.id, live.index, live.text);
     write({
       type: "agent.session.turn.item.done",
       session_id: deps.sessionId,
@@ -401,6 +402,19 @@ async function openSessionEventStream(deps: StreamDeps, opts: StreamOptions, now
       output_index: live.index,
       item: { id: live.id, type: "message", role: "assistant", content: [{ type: "output_text", text: live.text }], phase: "final_answer", status: status === "completed" ? "completed" : "incomplete", turn_id: runId },
     });
+  };
+
+  const writeTurn = (event: string, runId: string, turn: Json, usage?: unknown) => {
+    write({ type: `agent.session.turn.${event}`, session_id: deps.sessionId, turn_id: runId, turn,
+      ...(usage !== undefined ? { usage } : {}) });
+  };
+  const turnStarted = (runId: string, turn: Json, started: boolean) => {
+    writeTurn("created", runId, { ...turn, status: "queued" });
+    if (started) writeTurn("in_progress", runId, { ...turn, status: "in_progress" });
+  };
+  const turnEnded = (run: RunRecord, turn: Json, lives: Live) => {
+    closeLive(run.id, run.status, lives);
+    writeTurn(String(turn.status), run.id, turn, turn.usage);
   };
 
   /** A history message's items, as they are written: user and answer messages added and done at once. */
@@ -519,13 +533,7 @@ async function openSessionEventStream(deps: StreamDeps, opts: StreamOptions, now
       const turn = turnFromRun(r, deps.sessionId, t.row.id, t.row.id);
       const started = r.status !== "queued";
       status.set(r.id, started ? "running" : "queued");
-      steps.push({
-        at: r.startedAt,
-        run: () => {
-          write({ type: "agent.session.turn.created", session_id: deps.sessionId, turn_id: r.id, turn: { ...turn, status: "queued" } });
-          if (started) write({ type: "agent.session.turn.in_progress", session_id: deps.sessionId, turn_id: r.id, turn: { ...turn, status: "in_progress" } });
-        },
-      });
+      steps.push({ at: r.startedAt, run: () => turnStarted(r.id, turn, started) });
     }
     for (const m of messages) {
       steps.push({
@@ -542,15 +550,9 @@ async function openSessionEventStream(deps: StreamDeps, opts: StreamOptions, now
       status.set(r.id, r.status);
       const turn = turnFromRun(r, deps.sessionId, t.row.id, t.row.id);
       if (r.status === "running" && prev === "queued") {
-        steps.push({ at: r.startedAt, run: () => write({ type: "agent.session.turn.in_progress", session_id: deps.sessionId, turn_id: r.id, turn }) });
+        steps.push({ at: r.startedAt, run: () => writeTurn("in_progress", r.id, turn) });
       } else if (isTerminalTurn(String(turn.status))) {
-        steps.push({
-          at: r.endedAt ?? now(),
-          run: () => {
-            closeLive(r.id, r.status, t.open);
-            write({ type: `agent.session.turn.${String(turn.status)}`, session_id: deps.sessionId, turn_id: r.id, turn, usage: turn.usage });
-          },
-        });
+        steps.push({ at: r.endedAt ?? now(), run: () => turnEnded(r, turn, t.open) });
       }
     }
     // The subagent exists before anything it does.
@@ -608,18 +610,12 @@ async function openSessionEventStream(deps: StreamDeps, opts: StreamOptions, now
     const runsById = new Map(state.runs.map((r) => [r.id, r]));
     // New turns first.
     for (const r of state.runs) {
-      if (!turnStatus.has(r.id) && !aliases.has(r.id)) {
-        turnStatus.set(r.id, "new");
-        sawTurn = true;
-        const turn = turnFromRun(r, deps.sessionId, deps.facadeAgentId);
-        write({ type: "agent.session.turn.created", session_id: deps.sessionId, turn_id: r.id, turn: { ...turn, status: "queued" } });
-        // A turn first seen past `queued` (it started, or even ended, before this read) went through in_progress, as
-        // every OpenAI turn does: say so now, before its items.
-        if (r.status !== "queued") {
-          turnStatus.set(r.id, "running");
-          write({ type: "agent.session.turn.in_progress", session_id: deps.sessionId, turn_id: r.id, turn: { ...turn, status: "in_progress" } });
-        }
-      }
+      if (turnStatus.has(r.id) || aliases.has(r.id)) continue;
+      const started = r.status !== "queued";
+      turnStatus.set(r.id, started ? "running" : "new");
+      sawTurn = true;
+      // A turn first seen after it started still emits in_progress before its items.
+      turnStarted(r.id, turnFromRun(r, deps.sessionId, deps.facadeAgentId), started);
     }
     // New history, the session agent's and its subagents', in time order.
     // The cursors move only once every read of this batch succeeded, just before its events go out: a read that
@@ -658,10 +654,9 @@ async function openSessionEventStream(deps: StreamDeps, opts: StreamOptions, now
       turnStatus.set(runId, r.status);
       const turn = turnFromRun(r, deps.sessionId, deps.facadeAgentId);
       if (r.status === "running" && prev !== "input_required") {
-        write({ type: "agent.session.turn.in_progress", session_id: deps.sessionId, turn_id: runId, turn });
+        writeTurn("in_progress", runId, turn);
       } else if (isTerminalTurn(String(turn.status))) {
-        closeLive(runId, r.status, open);
-        write({ type: `agent.session.turn.${String(turn.status)}`, session_id: deps.sessionId, turn_id: runId, turn, usage: turn.usage });
+        turnEnded(r, turn, open);
         endedTurn = true;
       }
     }

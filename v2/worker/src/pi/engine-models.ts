@@ -3,6 +3,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import { readRuntimeValue, writeRuntimeValue } from "../agent/storage.ts";
 import { ConflictError, InsufficientCreditsError, fromPromise, isDomainError, toApiError } from "../effect/errors.ts";
 import { reportFundingBlocked, withFundingReport } from "../funding-guard.ts";
 import { isMockModel } from "../lib/runtime-env.ts";
@@ -42,53 +43,38 @@ function modelService(deps: PiModelDependencies, starterCredit: typeof StarterCr
   let currentModels: PiModelsRegistry | null = null;
   let blockedImagesCache: Set<string> | null = null;
 
-  function getBlockedImagesStore(): BlockedImagesStore {
-    const load = (): Set<string> => {
-      if (blockedImagesCache) return blockedImagesCache;
-      const set = new Set<string>();
+  function loadBlockedImages(): Set<string> {
+    if (!blockedImagesCache) {
       try {
-        const row = host.ctx.storage.sql
-          .exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = 'blocked_image_ids' LIMIT 1`)
-          .toArray()[0];
-        if (row?.v) {
-          const parsed = parseBlockedImages(row.v);
-          if (Array.isArray(parsed)) {
-            for (const item of parsed) {
-              if (typeof item === "string" && item) set.add(item);
-            }
-          }
+        const raw = readRuntimeValue(host.ctx.storage.sql, "blocked_image_ids");
+        const parsed = raw ? parseBlockedImages(raw) : null;
+        if (Array.isArray(parsed)) {
+          blockedImagesCache = new Set(parsed.filter((id): id is string => typeof id === "string" && !!id));
         }
       } catch {
-        // Ignore malformed/missing kv entry and start fresh.
+        // Ignore malformed or missing kv entries.
       }
-      blockedImagesCache = set;
-      return set;
-    };
-    return {
-      isBlocked: (imageId: string) => load().has(imageId),
-      block: (imageIds: readonly string[]) => {
-        const set = load();
-        let added = false;
-        for (const id of imageIds) {
-          if (id && !set.has(id)) {
-            set.add(id);
-            added = true;
-          }
-        }
-        if (!added) return;
-        const list = [...set].slice(-200);
-        blockedImagesCache = new Set(list);
-        try {
-          host.ctx.storage.sql.exec(
-            `INSERT OR REPLACE INTO runtime_kv (k, v) VALUES ('blocked_image_ids', ?1)`,
-            JSON.stringify(list),
-          );
-        } catch {
-          // Best-effort persistence; in-memory quarantine still prevents immediate loops.
-        }
-      },
-    };
+      blockedImagesCache ??= new Set();
+    }
+    return blockedImagesCache;
   }
+
+  const blockedImages: BlockedImagesStore = {
+    isBlocked: imageId => loadBlockedImages().has(imageId),
+    block(imageIds) {
+      const blocked = loadBlockedImages();
+      const previousSize = blocked.size;
+      for (const id of imageIds) if (id) blocked.add(id);
+      if (blocked.size === previousSize) return;
+      const list = [...blocked].slice(-200);
+      blockedImagesCache = new Set(list);
+      try {
+        writeRuntimeValue(host.ctx.storage.sql, "blocked_image_ids", JSON.stringify(list));
+      } catch {
+        // The in-memory quarantine still prevents immediate loops.
+      }
+    },
+  };
 
   const resolveProvider = (cfg: AgentConfig, keyScope: string | null, prefetched?: StartRunHints["prefetchedProvider"]) =>
     fromPromise(() => resolveTenantByokProvider(host.env, cfg.tenantId, cfg.model, prefetched, keyScope));
@@ -130,10 +116,10 @@ function modelService(deps: PiModelDependencies, starterCredit: typeof StarterCr
     const resolved = yield* resolveProvider(cfg, cfg.keyScope ?? null);
     assertPlatformModelPriced(cfg.model, resolved.isByok, host.env);
     yield* assertModelCostResolved(host.env, cfg.tenantId, cfg.model, resolved.isByok);
-    if (!isMockModel(cfg.model) && resolved.isByok && !platformCreditReserve(host.env, cfg.tenantId)) {
+    if (isMockModel(cfg.model) || platformCreditReserve(host.env, cfg.tenantId)) return resolved;
+    if (resolved.isByok) {
       yield* Effect.promise(() => assertByokInfraFunds(host.env, cfg.tenantId));
-    }
-    if (!isMockModel(cfg.model) && !resolved.isByok && !platformCreditReserve(host.env, cfg.tenantId)) {
+    } else {
       const profile = yield* Effect.promise(() => getTenantStub(host.env, cfg.tenantId).getProfile());
       yield* Effect.promise(() => withFundingReport(host.env, { tenantId: cfg.tenantId, model: cfg.model, billing: "platform", surface: "run" },
         () => assertPlatformFunds(profile, cfg.model)));
@@ -144,24 +130,19 @@ function modelService(deps: PiModelDependencies, starterCredit: typeof StarterCr
   const assertVmComputeCredits = Effect.fn("PiModels.assertVmComputeCredits")(function*(cfg: AgentConfig) {
     cfg = yield* resolveDefaultConfig(cfg);
     const { isByok } = yield* resolveProvider(cfg, cfg.keyScope ?? null);
-    if (platformCreditReserve(host.env, cfg.tenantId)) {
-      return { isByok, model: cfg.model };
-    }
+    const resolved = { isByok, model: cfg.model };
+    if (platformCreditReserve(host.env, cfg.tenantId)) return resolved;
     const tenantStub = getTenantStub(host.env, cfg.tenantId);
     const profile = yield* Effect.promise(() => tenantStub.getProfile());
     const report = { tenantId: cfg.tenantId, model: cfg.model, billing: isByok ? "byok" : "platform", surface: "vm" } as const;
     if (!isByok && !isMockModel(cfg.model)) {
       yield* Effect.promise(() => withFundingReport(host.env, report, () => assertPlatformFunds(profile, cfg.model)));
-      return { isByok, model: cfg.model };
+      return resolved;
     }
-    if ((profile?.balanceUsd ?? 0) > 0 || isInternalBilling(profile)) {
-      return { isByok, model: cfg.model };
-    }
+    if ((profile?.balanceUsd ?? 0) > 0 || isInternalBilling(profile)) return resolved;
     if (isByok) {
       const infra = yield* Effect.promise(() => tenantStub.getInfraCredit().catch(() => null));
-      if ((infra?.remainingUsd ?? 0) > 0) {
-        return { isByok, model: cfg.model };
-      }
+      if ((infra?.remainingUsd ?? 0) > 0) return resolved;
     }
     const error = new InsufficientCreditsError({
       code: "insufficient_credits",
@@ -228,7 +209,7 @@ function modelService(deps: PiModelDependencies, starterCredit: typeof StarterCr
       prefetchedCredentials,
       ...(platformPinned ? { credentialLookup: async () => null } : {}),
       getOutputSchema: () => deps.getOrRehydrateActiveTracker()?.outputSchema ?? null,
-      blockedImages: getBlockedImagesStore(),
+      blockedImages,
       onImagesOmitted: deps.warnImagesOmitted,
     }));
     currentModelId = cfg.model;
@@ -236,13 +217,17 @@ function modelService(deps: PiModelDependencies, starterCredit: typeof StarterCr
   });
 
   function compactionSettings() {
-    const cur = host.readConfigOrNull();
-    const override = cur?.compactThresholdTokens;
-    if (typeof override === "number" && Number.isFinite(override) && override > 0) {
+    const override = host.readConfigOrNull()?.compactThresholdTokens;
+    const overrideEnabled = typeof override === "number" && Number.isFinite(override) && override > 0;
+    let contextWindow: number | undefined;
+    try {
       const ref = parsePiModelRef(currentModelId, host.env);
-      const realContextWindow =
-        currentModels?.getModel(ref.provider, ref.modelId)?.contextWindow ??
-        getModelContextWindow(currentModelId);
+      contextWindow = currentModels?.getModel(ref.provider, ref.modelId)?.contextWindow;
+    } catch (error) {
+      if (overrideEnabled) throw error;
+    }
+    if (overrideEnabled) {
+      const realContextWindow = contextWindow ?? getModelContextWindow(currentModelId);
       if (!realContextWindow) {
         throw new ApiError(400, "model_context_unknown", `Model '${currentModelId}' has no declared context window`);
       }
@@ -261,13 +246,6 @@ function modelService(deps: PiModelDependencies, starterCredit: typeof StarterCr
     }
     // Compact at 85% of the window, not at window - 16k: a thread with no real usage yet (an imported
     // history, a long tool round) is only estimated, and dense text tokenizes past pi's estimate.
-    let contextWindow: number | undefined;
-    try {
-      const ref = parsePiModelRef(currentModelId, host.env);
-      contextWindow = currentModels?.getModel(ref.provider, ref.modelId)?.contextWindow;
-    } catch {
-      contextWindow = undefined;
-    }
     return {
       enabled: true,
       ...(contextWindow && contextWindow > 0 ? { reserveTokens: compactReserveTokens(contextWindow) } : {}),

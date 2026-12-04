@@ -1,4 +1,3 @@
-import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import {
   type CamelFsClient,
@@ -6,7 +5,7 @@ import {
   type CamelFsRefInfo,
   normalizeRepoPath,
 } from "../camelfs.ts";
-import { BadRequestError, toApiError } from "../effect/errors.ts";
+import { ApiError } from "../types.ts";
 
 export const DIFF_DEFAULT_MAX_BYTES = 65_536;
 export const DIFF_MAX_BYTES_CAP = 524_288;
@@ -16,7 +15,7 @@ const MAX_DIFF_FILE_BYTES = 2 * 1024 * 1024;
 const MYERS_MAX_D = 800;
 
 const utf8Encoder = new TextEncoder();
-const invalidRequest = (message: string) => new BadRequestError({ code: "invalid_request", message });
+const invalidRequest = (message: string) => new ApiError(400, "invalid_request", message);
 
 export interface RepoDiffFile {
   path: string;
@@ -79,14 +78,14 @@ export function utf8ByteLength(str: string): number {
  */
 export function validateRefName(raw: unknown): string {
   if (typeof raw !== "string") {
-    throw toApiError(invalidRequest("`ref` must be a string starting with 'refs/'"));
+    throw invalidRequest("`ref` must be a string starting with 'refs/'");
   }
   const ref = raw.trim();
   if (!ref || ref !== raw) {
-    throw toApiError(invalidRequest("`ref` must not be empty or contain leading/trailing whitespace"));
+    throw invalidRequest("`ref` must not be empty or contain leading/trailing whitespace");
   }
   if (!ref.startsWith("refs/") || ref.length <= "refs/".length || ref.length > 256) {
-    throw toApiError(invalidRequest("`ref` must start with 'refs/' and be 6-256 characters"));
+    throw invalidRequest("`ref` must start with 'refs/' and be 6-256 characters");
   }
   if (
     ref.includes("..") ||
@@ -96,7 +95,7 @@ export function validateRefName(raw: unknown): string {
     ref.endsWith(".") ||
     /[\x00-\x1f\x7f\s~^:?*[\]\\]/.test(ref)
   ) {
-    throw toApiError(invalidRequest(`Invalid ref name: '${ref}'`));
+    throw invalidRequest(`Invalid ref name: '${ref}'`);
   }
   return ref;
 }
@@ -420,10 +419,6 @@ function resolveRefTarget(
   return { at: normalized };
 }
 
-class RepoDiffReadError extends Schema.TaggedError<RepoDiffReadError>()("RepoDiffReadError", { cause: Schema.Unknown }) {}
-
-const repoRead = <A>(read: () => Promise<A>) =>
-  Effect.tryPromise({ try: read, catch: (cause) => new RepoDiffReadError({ cause }) });
 const isBudget = Schema.is(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)));
 const identicalDiff = (from: string, to: string, fromTree?: string, toTree?: string): RepoDiffResult => ({
   from, to,
@@ -441,27 +436,24 @@ function entriesByPath(entries: readonly CamelFsLsEntry[]): Map<string, CamelFsL
   return files;
 }
 
-const computeRepoDiffEffect = Effect.fn("RepoDiff.compute")(function*(
+export async function computeRepoDiff(
   cfs: CamelFsClient,
   lineage: string,
   opts: RepoDiffOptions,
-) {
+): Promise<RepoDiffResult> {
   const fromRaw = typeof opts.from === "string" ? opts.from.trim() : "";
   if (!fromRaw) {
-    return yield* invalidRequest("`from` parameter is required");
+    throw invalidRequest("`from` parameter is required");
   }
   const defaultRef = opts.defaultRef?.trim() || "refs/heads/main";
   const toRaw = typeof opts.to === "string" && opts.to.trim() ? opts.to.trim() : "HEAD";
   const statOnly = Boolean(opts.statOnly);
-  const pathFilter = opts.path ? yield* Effect.try({
-    try: () => normalizeRepoPath(opts.path!),
-    catch: (cause) => new RepoDiffReadError({ cause }),
-  }) : "";
+  const pathFilter = opts.path ? normalizeRepoPath(opts.path) : "";
 
   let maxBytes = DIFF_DEFAULT_MAX_BYTES;
   if (opts.maxBytes !== undefined) {
     if (!isBudget(opts.maxBytes)) {
-      return yield* invalidRequest("`maxBytes` must be a non-negative number");
+      throw invalidRequest("`maxBytes` must be a non-negative number");
     }
     maxBytes = Math.min(DIFF_MAX_BYTES_CAP, Math.floor(opts.maxBytes));
   }
@@ -469,16 +461,18 @@ const computeRepoDiffEffect = Effect.fn("RepoDiff.compute")(function*(
   let contextLines = DIFF_DEFAULT_CONTEXT_LINES;
   if (opts.contextLines !== undefined) {
     if (!isBudget(opts.contextLines)) {
-      return yield* invalidRequest("`contextLines` must be between 0 and 20");
+      throw invalidRequest("`contextLines` must be between 0 and 20");
     }
     contextLines = Math.min(DIFF_MAX_CONTEXT_LINES, Math.floor(opts.contextLines));
   }
 
   // Fetch refs once to resolve HEAD / refs/* / short branch names to exact commits & tree hashes.
-  const refs = yield* repoRead(() => cfs.listRefs(lineage)).pipe(
-    Effect.map((listed) => listed?.refs ?? []),
-    Effect.orElseSucceed(() => []),
-  );
+  let refs: CamelFsRefInfo[] = [];
+  try {
+    refs = (await cfs.listRefs(lineage))?.refs ?? [];
+  } catch {
+    // Listing refs is an optimization. The reads below can still resolve each target.
+  }
 
   const fromTarget = resolveRefTarget(fromRaw, defaultRef, refs);
   const toTarget = resolveRefTarget(toRaw, defaultRef, refs);
@@ -494,10 +488,8 @@ const computeRepoDiffEffect = Effect.fn("RepoDiff.compute")(function*(
     return identicalDiff(fromTarget.commit, toTarget.commit, fromTarget.tree, toTarget.tree);
   }
 
-  const [fromLs, toLs] = yield* Effect.all([
-    repoRead(() => cfs.ls(lineage, { at: fromTarget.at, path: pathFilter, recursive: true })),
-    repoRead(() => cfs.ls(lineage, { at: toTarget.at, path: pathFilter, recursive: true })),
-  ], { concurrency: "unbounded" });
+  const list = (at: string) => cfs.ls(lineage, { at, path: pathFilter, recursive: true });
+  const [fromLs, toLs] = await Promise.all([list(fromTarget.at), list(toTarget.at)]);
 
   const fromCommit = fromLs.commit;
   const toCommit = toLs.commit;
@@ -553,14 +545,14 @@ const computeRepoDiffEffect = Effect.fn("RepoDiff.compute")(function*(
       }
 
       // Null means there is no file on that side. Undefined means a binary result.
-      const readText = (at: string, absent: boolean) => absent
-        ? Effect.succeed(null)
-        : repoRead(() => cfs.read(lineage, { at, path: file.path })).pipe(Effect.map(({ binary, content }) =>
-          binary || content === null || isBinaryContent(content) ? undefined : content,
-        ));
-      const [oldText, newText] = yield* Effect.all([
+      const readText = async (at: string, absent: boolean) => {
+        if (absent) return null;
+        const { binary, content } = await cfs.read(lineage, { at, path: file.path });
+        return binary || content === null || isBinaryContent(content) ? undefined : content;
+      };
+      const [oldText, newText] = await Promise.all([
         readText(fromCommit, file.status === "added"), readText(toCommit, file.status === "deleted"),
-      ], { concurrency: "unbounded" });
+      ]);
       if (oldText === undefined || newText === undefined) {
         file.binary = true;
         continue;
@@ -601,10 +593,4 @@ const computeRepoDiffEffect = Effect.fn("RepoDiff.compute")(function*(
     files,
     truncated,
   };
-});
-
-export function computeRepoDiff(cfs: CamelFsClient, lineage: string, opts: RepoDiffOptions): Promise<RepoDiffResult> {
-  return Effect.runPromise(computeRepoDiffEffect(cfs, lineage, opts).pipe(
-    Effect.mapError((error) => error._tag === "RepoDiffReadError" ? error.cause : toApiError(error)),
-  ));
 }

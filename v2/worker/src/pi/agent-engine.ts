@@ -1,4 +1,5 @@
 import { runApiEffect, runLegacy } from "../effect/errors.ts";
+import { releaseSlotBestEffort } from "../agent/runs.ts";
 import { PiCompaction, type IdleCompactionState } from "./engine-compaction.ts";
 import { PiModels } from "./engine-models.ts";
 import { buildCustomAndWebExtension } from "./engine-custom-tools.ts";
@@ -77,7 +78,7 @@ import { createCamelFsExecutionEnv, createCloudflareImageProcessor, type TmpScra
 import {
   buildOutputGrade,
   normalizeOutputSchemaRetries,
-  countCorrectionsEffect,
+  countCorrections,
   parseStructuredAnswer,
   type OutputGrade,
 } from "./output-grader.ts";
@@ -118,7 +119,7 @@ import {
 const DREAM_MAX_CHUNKS = 8;
 import {
   CamelRunUserEntry,
-  copyEntriesEffect,
+  copyEntries,
   historyImportBatches,
   importLegacyTranscriptToPi,
   mapPiHistoryMessage,
@@ -710,12 +711,6 @@ export class PiAgentEngine {
     );
   }
 
-  private releaseSlot(tenantStub: ReturnType<typeof getTenantStub>, runId: string): Promise<void> {
-    return tenantStub.releaseSlot(runId).catch((err: unknown) => {
-      console.warn("concurrency slot release failed", runId, err instanceof Error ? err.message : String(err));
-    });
-  }
-
   /** A bash command is about to run for up to timeoutS: the lease must outlive it. */
   private renewConcurrencySlotForCommand(timeoutS: number): void {
     const tracker = this.getOrRehydrateActiveTracker();
@@ -1290,7 +1285,7 @@ export class PiAgentEngine {
       if (tracker.slotAcquired) {
         tracker.slotAcquired = false;
         const cfg = this.host.getConfig();
-        release = this.releaseSlot(getTenantStub(this.host.env, cfg.tenantId), runId);
+        release = releaseSlotBestEffort(getTenantStub(this.host.env, cfg.tenantId), runId);
       }
     }
 
@@ -1668,7 +1663,7 @@ export class PiAgentEngine {
         await this.flushSettlement(`run:${tracker.runId}`);
         if (tracker.slotAcquired) {
           tracker.slotAcquired = false;
-          await this.releaseSlot(tenantStub, tracker.runId);
+          await releaseSlotBestEffort(tenantStub, tracker.runId);
         }
         if (this.activeTracker === tracker) {
           this.activeTracker = null;
@@ -1785,10 +1780,10 @@ export class PiAgentEngine {
     try {
       const conv = await this.getRootConversation();
       if (conv) {
-        retries = await Effect.runPromise(countCorrectionsEffect(
+        retries = await countCorrections(
           (query, limit, cursor) => conv.entries(query, limit, cursor, BG),
           tracker.answerEntryId ?? undefined,
-        ));
+        );
       }
     } catch {
       // A failed scan only understates `retries`; the verdict comes from the answer itself.
@@ -1954,7 +1949,7 @@ export class PiAgentEngine {
     const failImmediately = (code: string, message: string): RunRecord => {
       if (slotAcquired) {
         slotAcquired = false;
-        void this.releaseSlot(tenantStub, runId);
+        void releaseSlotBestEffort(tenantStub, runId);
       }
       let didFinish = false;
       this.transactionSync(() => {
@@ -2155,7 +2150,7 @@ export class PiAgentEngine {
         }
         if (this.activeTracker.slotAcquired) {
           this.activeTracker.slotAcquired = false;
-          await this.releaseSlot(tenantStub, runId);
+          await releaseSlotBestEffort(tenantStub, runId);
         }
         this.activeTracker = null;
       }
@@ -2580,7 +2575,7 @@ export class PiAgentEngine {
     };
     let idMap = new Map<number, number>();
     const copy = async (tx: Tx, convId: ConversationId) => {
-      if (entries.length > 0) idMap = await Effect.runPromise(copyEntriesEffect(tx, convId, entries, resolveHead));
+      if (entries.length > 0) idMap = await copyEntries(tx, convId, entries, resolveHead);
     };
     if (page.first) {
       cfg = await this.resolveDefaultConfig(cfg);

@@ -212,19 +212,11 @@ export const verifySigV4Effect = Effect.fn("AgentCore.verifySigV4")(function*(in
     if (value === null) return { ok: false, reason: `Signed header ${name} is missing` };
     lines.push(`${name}:${canonicalHeaderValue(value)}`);
   }
-  const canonicalRequest = [
-    input.method.toUpperCase(),
-    canonicalUri(input.url.pathname),
-    canonicalQuery(input.url.search),
-    `${lines.join("\n")}\n`,
-    parsed.signedHeaders.join(";"),
-    bodyHash,
-  ].join("\n");
+  const canonical = canonicalRequest(input.method, input.url, lines, parsed.signedHeaders, bodyHash);
   const scope = `${parsed.date}/${parsed.region}/${parsed.service}/aws4_request`;
-  const expected = yield* Effect.promise(async () => {
-    const key = await signingKey(input.secret, parsed.date, parsed.region, parsed.service);
-    return hex(await hmac(key, await stringToSign(amzDate, scope, canonicalRequest)));
-  });
+  const expected = yield* Effect.promise(() => requestSignature({
+    secret: input.secret, date: parsed.date, region: parsed.region, service: parsed.service, amzDate, scope, canonical,
+  }));
   return timingSafeEqualHex(expected, parsed.signature) ? { ok: true } : { ok: false, reason: "The request signature we calculated does not match the signature you provided" };
 });
 
@@ -256,13 +248,25 @@ type SignInput = {
   now?: Date;
 };
 
+function canonicalRequest(method: string, url: URL, lines: string[], names: readonly string[], bodyHash: string): string {
+  return [method.toUpperCase(), canonicalUri(url.pathname), canonicalQuery(url.search),
+    `${lines.join("\n")}\n`, names.join(";"), bodyHash].join("\n");
+}
+
+async function requestSignature({ secret, date, region, service, amzDate, scope, canonical }: {
+  secret: string; date: string; region: string; service: string; amzDate: string; scope: string; canonical: string;
+}): Promise<string> {
+  const key = await signingKey(secret, date, region, service);
+  return hex(await hmac(key, await stringToSign(amzDate, scope, canonical)));
+}
+
 /** Sign an outbound request (importer). Returns the headers to send, including Authorization. */
-export const signSigV4Effect = Effect.fn("AgentCore.signSigV4")(function*(input: SignInput) {
-  const now = input.now ?? new Date(yield* Clock.currentTimeMillis);
+export async function signSigV4(input: SignInput): Promise<Record<string, string>> {
+  const now = input.now ?? new Date();
   const amzDate = now.toISOString().replace(/[-:]/g, "").replace(/\.\d{3}/, "");
   const date = amzDate.slice(0, 8);
   const body = input.body ?? "";
-  const bodyHash = yield* Effect.promise(() => sha256Hex(body));
+  const bodyHash = await sha256Hex(body);
   const headers: Record<string, string> = {};
   for (const [k, v] of Object.entries(input.headers ?? {})) headers[k.toLowerCase()] = v;
   headers.host = input.url.host;
@@ -270,24 +274,13 @@ export const signSigV4Effect = Effect.fn("AgentCore.signSigV4")(function*(input:
   headers["x-amz-content-sha256"] = bodyHash;
   if (input.credentials.sessionToken) headers["x-amz-security-token"] = input.credentials.sessionToken;
   const names = Object.keys(headers).sort();
-  const canonicalRequest = [
-    input.method.toUpperCase(),
-    canonicalUri(input.url.pathname),
-    canonicalQuery(input.url.search),
-    `${names.map((n) => `${n}:${canonicalHeaderValue(headers[n]!)}`).join("\n")}\n`,
-    names.join(";"),
-    bodyHash,
-  ].join("\n");
+  const lines = names.map((name) => `${name}:${canonicalHeaderValue(headers[name]!)}`);
+  const canonical = canonicalRequest(input.method, input.url, lines, names, bodyHash);
   const scope = `${date}/${input.region}/${input.service}/aws4_request`;
-  const signature = yield* Effect.promise(async () => {
-    const key = await signingKey(input.credentials.secretAccessKey, date, input.region, input.service);
-    return hex(await hmac(key, await stringToSign(amzDate, scope, canonicalRequest)));
+  const signature = await requestSignature({
+    secret: input.credentials.secretAccessKey, date, region: input.region, service: input.service, amzDate, scope, canonical,
   });
   headers.authorization = `${SIGV4_ALGORITHM} Credential=${input.credentials.accessKeyId}/${scope}, SignedHeaders=${names.join(";")}, Signature=${signature}`;
   delete headers.host; // fetch sets Host itself
   return headers;
-});
-
-export function signSigV4(input: SignInput): Promise<Record<string, string>> {
-  return Effect.runPromise(signSigV4Effect(input));
 }

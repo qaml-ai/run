@@ -32,18 +32,7 @@ function runSvgOperation<A>(effect: Effect.Effect<A, DomainError>): Promise<A> {
 }
 
 const mediaHmac = (env: Pick<Env, "VAULT_SECRET">, mediaId: string, tenantId: string, exp: number) =>
-  svgIo(() => computeRawHmacHex(`camelrun-media-v2:${mediaId}:${tenantId}:${exp}`, vaultSecret(env)));
-
-const signMediaUrlParamsEffect = Effect.fn("SvgMedia.signUrl")(function*(
-  env: Pick<Env, "VAULT_SECRET">,
-  mediaId: string,
-  tenantId: string,
-  ttlSeconds = MEDIA_SIGNED_URL_TTL_SECONDS,
-) {
-  const exp = Math.floor((yield* Clock.currentTimeMillis) / 1000) + ttlSeconds;
-  const sig = yield* mediaHmac(env, mediaId, tenantId, exp);
-  return { exp, sig, expiresAt: new Date(exp * 1000).toISOString() };
-});
+  computeRawHmacHex(`camelrun-media-v2:${mediaId}:${tenantId}:${exp}`, vaultSecret(env));
 
 export async function signMediaUrlParams(
   env: Pick<Env, "VAULT_SECRET">,
@@ -51,7 +40,9 @@ export async function signMediaUrlParams(
   tenantId: string,
   ttlSeconds = MEDIA_SIGNED_URL_TTL_SECONDS,
 ): Promise<{ exp: number; sig: string; expiresAt: string }> {
-  return runSvgOperation(signMediaUrlParamsEffect(env, mediaId, tenantId, ttlSeconds));
+  const exp = Math.floor(Date.now() / 1000) + ttlSeconds;
+  const sig = await mediaHmac(env, mediaId, tenantId, exp);
+  return { exp, sig, expiresAt: new Date(exp * 1000).toISOString() };
 }
 
 export const verifyMediaUrlSignatureEffect = Effect.fn("SvgMedia.verifyUrl")(function*(
@@ -69,7 +60,7 @@ export const verifyMediaUrlSignatureEffect = Effect.fn("SvgMedia.verifyUrl")(fun
   if (!Number.isSafeInteger(exp) || exp < nowSec) {
     return { valid: false, remainingSeconds: 0 };
   }
-  const expected = yield* mediaHmac(env, mediaId, tenantId, exp);
+  const expected = yield* svgIo(() => mediaHmac(env, mediaId, tenantId, exp));
   if (!constantTimeEqual(sigParam.toLowerCase(), expected)) {
     return { valid: false, remainingSeconds: 0 };
   }
@@ -297,7 +288,7 @@ export const handleMediaUploadRequest = Effect.fn("SvgMedia.upload")(function*(
     },
   }));
 
-  const signed = yield* signMediaUrlParamsEffect(env, id, tenantId);
+  const signed = yield* svgIo(() => signMediaUrlParams(env, id, tenantId));
   return jsonResponse({
     id,
     url: `/v2/images/${id}?exp=${signed.exp}&sig=${signed.sig}`,
@@ -466,6 +457,10 @@ export interface SvgRenderOutcome {
   code?: string;
 }
 
+type SvgUsageTenant = {
+  settleUsage(input: { refId: string; model: string; inputTokens: number; outputTokens: number; vmMs: number; costUsd: number; note?: string; skipLedger?: boolean; responseCount?: number }): Promise<unknown>;
+};
+
 function sanitizeUsageErrorCode(code: string | undefined): string {
   return (code ?? "unknown").replace(/[^a-z0-9_-]/gi, "_").slice(0, 64) || "unknown";
 }
@@ -483,19 +478,6 @@ export async function recordSvgRenderUsage(
   note = "POST /v2/images/render",
   outcome: SvgRenderOutcome = { ok: true },
 ): Promise<void> {
-  return Effect.runPromise(recordSvgRenderUsageEffect(tenantStub, durationMs, note, outcome));
-}
-
-type SvgUsageTenant = {
-  settleUsage(input: { refId: string; model: string; inputTokens: number; outputTokens: number; vmMs: number; costUsd: number; note?: string; skipLedger?: boolean; responseCount?: number }): Promise<unknown>;
-};
-
-const recordSvgRenderUsageEffect = Effect.fn("SvgMedia.recordUsage")(function*(
-  tenantStub: SvgUsageTenant,
-  durationMs: number,
-  note = "POST /v2/images/render",
-  outcome: SvgRenderOutcome = { ok: true },
-) {
   const refId = `svg:${randomId("rnd", 8)}`;
   const vmMs = Math.max(0, Math.round(durationMs));
   const errorCode = outcome.ok ? undefined : sanitizeUsageErrorCode(outcome.code);
@@ -510,8 +492,8 @@ const recordSvgRenderUsageEffect = Effect.fn("SvgMedia.recordUsage")(function*(
       durationMs: vmMs,
     }));
   }
-  yield* Effect.tryPromise({
-    try: () => tenantStub.settleUsage({
+  try {
+    await tenantStub.settleUsage({
       responseCount: 1,
       refId,
       model,
@@ -521,9 +503,8 @@ const recordSvgRenderUsageEffect = Effect.fn("SvgMedia.recordUsage")(function*(
       costUsd: 0,
       note: outcome.ok ? note : `${note} failed: ${errorCode}`,
       skipLedger: true,
-    }),
-    catch: svgIoError,
-  }).pipe(Effect.catch(({ cause: error }) => Effect.sync(() => {
+    });
+  } catch (error) {
     console.error(JSON.stringify({
       event: "usage_metering_failed",
       source: note,
@@ -531,5 +512,5 @@ const recordSvgRenderUsageEffect = Effect.fn("SvgMedia.recordUsage")(function*(
       model,
       errorMessage: (error instanceof Error ? error.message : String(error)).slice(0, 300),
     }));
-  })));
-});
+  }
+}

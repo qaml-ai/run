@@ -1,6 +1,5 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import * as Layer from "effect/Layer";
 import type { HttpServerRequest } from "effect/http";
 import { HttpApiBuilder, HttpApiEndpoint, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/http-api";
 import { Auth } from "../../auth.ts";
@@ -205,5 +204,5 @@ export function billingHandlers(api: typeof CamelRunApi) {
       }
       const tenantId = targetTenantId;
       return json(yield* fromPromise(() => getTenantStub(env, tenantId).addCredits({ amountUsd, refId, note: body.note })));
-    }))).pipe(Layer.provide([Auth.layer, BillingControlsService.layer]));
+    })));
 }

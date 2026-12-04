@@ -328,36 +328,30 @@ export const importStore = Effect.fn("AnthropicMemory.importStore")(function*(ct
   const time = (v: unknown) => (typeof v === "string" && Number.isFinite(Date.parse(v)) ? v : now);
   const repo = yield* compatIO(() => ctx.tenant.createRepo({ name: `memory-store-${id}` }));
   const cfs = new CamelFsClient(ctx.env, ctx.tenantId);
-  const rels = yield* compatSync(() => memories.map((m) => memoryPath(m.path)));
-  const commits: string[] = new Array(memories.length);
-  let start = 0;
+  const entries = yield* compatSync(() => memories.map((memory) => ({ ...memory, path: memoryPath(memory.path), commit: "" })));
   let head = repo.commit;
-  while (start < memories.length) {
-    let end = start;
-    let bytes = 0;
-    while (end < memories.length && (end === start || bytes + memories[end]!.content.length <= COPY_CHUNK_BYTES)) bytes += memories[end++]!.content.length;
+  for (const batch of fileBatches(entries, COPY_CHUNK_BYTES, (memory) => memory.content.length)) {
     const out = yield* compatIO(() => cfs.write(repo.lineage, {
       ref: repo.defaultRef,
       ...(head ? { expectedCommit: head } : {}),
       author: actorName(actor),
       message: `import memories from Managed Agents store ${id}`,
-      puts: memories.slice(start, end).map((m, i) => ({ path: rels[start + i]!, content: m.content })),
+      puts: batch.map(({ path, content }) => ({ path, content })),
     }));
     head = out.commit;
-    for (let i = start; i < end; i++) commits[i] = out.commit;
-    start = end;
+    for (const memory of batch) memory.commit = out.commit;
   }
   if (head) {
     const commit = head;
     yield* compatIO(() => ctx.tenant.updateRepoCommit(repo.repoId, commit)).pipe(Effect.ignore);
   }
   const ops: DocOp[] = [];
-  for (const [i, m] of memories.entries()) {
+  for (const memory of entries) {
     const memoryId = memId("mem");
     const versionId = memId("memver");
     const { ops: writeOps } = yield* memoryWriteOps({
-      storeId: id, memoryId, versionId, path: `/${rels[i]!}`, content: m.content,
-      actor, createdAt: time(m.created_at), now, commit: commits[i]!,
+      storeId: id, memoryId, versionId, path: `/${memory.path}`, content: memory.content,
+      actor, createdAt: time(memory.created_at), now, commit: memory.commit,
     });
     ops.push(...writeOps);
   }

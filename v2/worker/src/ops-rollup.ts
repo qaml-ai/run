@@ -336,12 +336,7 @@ export const finishSlotEffect = Effect.fn("OpsRollup.finishSlot")(function* (_en
 
 // ---------- Reading ----------
 
-export interface RollupSlotRow {
-  slot: string; as_of: number; started_at: number; finished_at: number | null; status: string;
-  registered: number; captured: number; legacy: number; missing: number; failed: number;
-}
-
-const decodeSlots = Schema.decodeUnknownEffect(Schema.Array(Schema.Struct({
+const slotRow = Schema.Struct({
   slot: Schema.String,
   as_of: Schema.Number,
   started_at: Schema.Number,
@@ -352,13 +347,19 @@ const decodeSlots = Schema.decodeUnknownEffect(Schema.Array(Schema.Struct({
   legacy: Schema.Number,
   missing: Schema.Number,
   failed: Schema.Number,
-})));
-
-export const readRollupSlotEffect = Effect.fn("OpsRollup.readSlot")(function* (_env: Env, slot: string) {
-  return (yield* readSlot(`SELECT * FROM ops_rollup_slots WHERE slot = ?1`, [slot])) ?? null;
-}, withOpsDb);
+});
+type RollupSlotRow = typeof slotRow.Type;
+const decodeSlots = Schema.decodeUnknownEffect(Schema.Array(slotRow));
 
 const latestSlotOrder = "ORDER BY as_of DESC, slot DESC LIMIT 1";
+
+/** The named slot, or the newest one in any state when there is no name. */
+export const readRollupSlotEffect = Effect.fn("OpsRollup.readSlot")(function* (_env: Env, slot?: string) {
+  const row = yield* slot === undefined
+    ? readSlot(`SELECT * FROM ops_rollup_slots ${latestSlotOrder}`)
+    : readSlot(`SELECT * FROM ops_rollup_slots WHERE slot = ?1`, [slot]);
+  return row ?? null;
+}, withOpsDb);
 
 function readSlot(statement: string, params: readonly string[] = [], requireMigration = false) {
   return Effect.gen(function* () {
@@ -506,11 +507,6 @@ export const loadRollupRegistryEffect = Effect.fn("OpsRollup.loadRegistry")(func
     tenants,
     snapshot: snapshotInfo(slot, tenants.length, slot.failed),
   };
-}, withOpsDb);
-
-/** The newest slot row in any state (the rollup status endpoint without `slot`). */
-export const readLatestRollupSlotEffect = Effect.fn("OpsRollup.readLatestSlot")(function* (_env: Env) {
-  return (yield* readSlot(`SELECT * FROM ops_rollup_slots ${latestSlotOrder}`)) ?? null;
 }, withOpsDb);
 
 /** One customer-health list, in the slot's clock, into D1. */

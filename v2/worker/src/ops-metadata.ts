@@ -149,34 +149,26 @@ export async function loadAllSignupSources(env: Env): Promise<Map<string, Stored
       cursor = listed.truncated ? listed.cursor : undefined;
     } while (cursor);
 
-    const concurrency = 20;
-    let idx = 0;
-    await Promise.all(
-      Array.from({ length: Math.min(concurrency, keys.length) }, async () => {
-        while (idx < keys.length) {
-          const key = keys[idx++]!;
-          try {
-            const obj = await env.MEDIA_BUCKET!.get(key);
-            if (!obj) continue;
-            const parsed = (await obj.json()) as Partial<StoredSignupSource> | null;
-            const tenantId = typeof parsed?.tenantId === "string" && parsed.tenantId.trim()
-              ? parsed.tenantId.trim()
-              : key.slice(SIGNUP_SOURCE_PREFIX.length, -".json".length);
-            const normalized = normalizeSignupSource(parsed?.source);
-            if (!tenantId || !normalized) continue;
-            out.set(tenantId, {
-              tenantId,
-              source: normalized,
-              recordedAt: typeof parsed?.recordedAt === "number" && Number.isFinite(parsed.recordedAt)
-                ? parsed.recordedAt
-                : Date.now(),
-            });
-          } catch {
-            // Skip unreadable object
-          }
-        }
-      }),
-    );
+    const bucket = env.MEDIA_BUCKET;
+    await mapOpsAccounts(keys, 20, async (key) => {
+      try {
+        const obj = await bucket.get(key);
+        if (!obj) return;
+        const parsed = (await obj.json()) as Partial<StoredSignupSource> | null;
+        const tenantId = typeof parsed?.tenantId === "string" && parsed.tenantId.trim()
+          ? parsed.tenantId.trim()
+          : key.slice(SIGNUP_SOURCE_PREFIX.length, -".json".length);
+        const normalized = normalizeSignupSource(parsed?.source);
+        if (!tenantId || !normalized) return;
+        out.set(tenantId, {
+          tenantId, source: normalized,
+          recordedAt: typeof parsed?.recordedAt === "number" && Number.isFinite(parsed.recordedAt)
+            ? parsed.recordedAt : Date.now(),
+        });
+      } catch {
+        // Skip unreadable objects.
+      }
+    });
   } catch {
     // Non-fatal; return whatever was loaded
   }
@@ -229,5 +221,15 @@ export const opsIntegerParam = Effect.fnUntraced(function*(raw: string | null, n
   if (!Number.isSafeInteger(value) || value < min || value > max) {
     return yield* new BadRequestError({ code: "invalid_request", message: `\`${name}\` must be an integer from ${min} to ${max}` });
   }
+  return value;
+});
+
+export function isOpsId(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9_.:@-]{1,200}$/.test(value);
+}
+
+export const opsIdParam = Effect.fnUntraced(function*(raw: string | null, name: string) {
+  const value = raw?.trim();
+  if (!isOpsId(value)) return yield* new BadRequestError({ code: "invalid_request", message: `\`${name}\` must be an id` });
   return value;
 });

@@ -840,38 +840,24 @@ function buildFallbackModel(
   const model = { id: modelId, name: modelId, api, provider, baseUrl };
   const cat = lookupCatalogModel(`${provider}/${modelId}`);
   const dyn = cat || provider !== "openrouter" ? undefined : getDynamicOpenRouterPrice(modelId);
-  if (dyn) {
+  const listed = cat ?? dyn;
+  const cost = cat?.cost ?? dyn;
+  if (listed && cost) {
+    const catalogInput = cat?.input.filter((m): m is "text" | "image" => m === "text" || m === "image");
+    const thinkingLevelMap = cat && catalogThinkingLevelMap(cat.id);
     return {
       ...model,
-      reasoning: dyn.reasoning,
-      input: dyn.inputModalities,
-      cost: {
-        input: dyn.input,
-        output: dyn.output,
-        cacheRead: dyn.cacheRead,
-        cacheWrite: dyn.cacheWrite,
-        ...(dyn.tiers ? { tiers: dyn.tiers } : {}),
-      },
-      contextWindow: dyn.contextWindow,
-      maxTokens: Math.min(dyn.maxTokens, dyn.contextWindow),
-    };
-  }
-  if (cat) {
-    const inputModalities = cat.input.filter((m): m is "text" | "image" => m === "text" || m === "image");
-    const thinkingLevelMap = catalogThinkingLevelMap(cat.id);
-    return {
-      ...model,
-      reasoning: cat.reasoning,
+      reasoning: listed.reasoning,
       ...(thinkingLevelMap ? { thinkingLevelMap } : {}),
-      input: inputModalities.length > 0 ? inputModalities : ["text"],
+      input: dyn?.inputModalities ?? (catalogInput?.length ? catalogInput : ["text"]),
       cost: {
-        input: cat.cost.input,
-        output: cat.cost.output,
-        cacheRead: cat.cost.cacheRead ?? 0,
-        cacheWrite: cat.cost.cacheWrite ?? 0,
-        ...(cat.cost.tiers
+        input: cost.input,
+        output: cost.output,
+        cacheRead: cost.cacheRead ?? 0,
+        cacheWrite: cost.cacheWrite ?? 0,
+        ...(cost.tiers
           ? {
-              tiers: cat.cost.tiers.map((t) => ({
+              tiers: cost.tiers.map((t) => ({
                 inputTokensAbove: t.inputTokensAbove,
                 input: t.input,
                 output: t.output,
@@ -881,8 +867,8 @@ function buildFallbackModel(
             }
           : {}),
       },
-      contextWindow: cat.contextWindow,
-      maxTokens: cat.maxTokens,
+      contextWindow: listed.contextWindow,
+      maxTokens: dyn ? Math.min(dyn.maxTokens, dyn.contextWindow) : listed.maxTokens,
     };
   }
   if (declared) {

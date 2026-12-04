@@ -12,24 +12,20 @@
  */
 import * as Effect from "effect/Effect";
 import type { HttpServerRequest } from "effect/http";
-import type {
-  AdminAttentionReason,
-  AdminCustomerHealth,
-  AdminCustomerHealthReport,
+import {
+  DAY_MS, type AdminAttentionReason, type AdminCustomerHealth, type AdminCustomerHealthReport,
 } from "../../../shared/ops-types.ts";
 import { getAgentStub, type OpsHealthRun } from "./agent-do.ts";
-import { json, legacy, webRequest } from "./api/support.ts";
+import { json, legacy, requestQuery } from "./api/support.ts";
 import { ANALYTICS_DATASET, DEFAULT_ACCOUNT_ID, OPS_ALERT_NOT_CONFIGURED, opsAlertDestination, sendOpsAlert } from "./canary.ts";
-import { BadRequestError, NotFoundError } from "./effect/errors.ts";
+import { NotFoundError } from "./effect/errors.ts";
 import { isConfiguredFirstPartyTenant } from "./funding-guard.ts";
-import { CONSOLE_ACCOUNTS_DO_NAME, getStaffDomains, isStaffAccount, mapOpsAccounts, opsIntegerParam } from "./ops-metadata.ts";
+import { CONSOLE_ACCOUNTS_DO_NAME, getStaffDomains, isOpsId, isStaffAccount, mapOpsAccounts, opsIdParam, opsIntegerParam } from "./ops-metadata.ts";
 import { loadRollupCustomerHealthEffect, opsReportSource } from "./ops-rollup.ts";
 import { getTenantStub, type OpsRegisteredTenant } from "./tenant-do.ts";
 import type { Env } from "./types.ts";
 
-const DAY_MS = 86_400_000;
 const TERMINAL = new Set(["completed", "failed", "cancelled"]);
-const ID = /^[A-Za-z0-9_.:@-]{1,200}$/;
 
 /** Runs window for one account; signup window for the new-customers list. */
 export const HEALTH_DAYS_DEFAULT = 30;
@@ -336,7 +332,7 @@ type BootRow = { tenant?: unknown; boots?: unknown; reused?: unknown; p50?: unkn
 
 /** One query for every account's `vm_boot` points in the window. Ids are validated before they reach the SQL. */
 export function bootTimesSql(tenantIds: string[], days: number): string {
-  const ids = tenantIds.filter((id) => ID.test(id)).map((id) => `'${id}'`).join(", ");
+  const ids = tenantIds.filter(isOpsId).map((id) => `'${id}'`).join(", ");
   return `SELECT index1 AS tenant,
        SUM(_sample_interval) AS boots,
        SUM(IF(blob5 = 'reused', _sample_interval, 0)) AS reused,
@@ -578,11 +574,10 @@ export async function runCustomerAttentionMonitor(
    * in the last `days` days (default 14), staff and operator accounts left out, most in need of a look first.
    */
 export const opsCustomerHealth = Effect.fn("CustomerHealth.report")(function*(env: Env, request: HttpServerRequest.HttpServerRequest) {
-  const params = new URL(webRequest(request).url).searchParams;
+  const params = requestQuery(request);
   const rawTenant = params.get("tenantId");
   if (rawTenant) {
-    const tenantId = rawTenant.trim();
-    if (!ID.test(tenantId)) return yield* new BadRequestError({ code: "invalid_request", message: "`tenantId` must be an id" });
+    const tenantId = yield* opsIdParam(rawTenant, "tenantId");
     const days = yield* opsIntegerParam(params.get("days"), "days", HEALTH_DAYS_DEFAULT, 1, HEALTH_DAYS_MAX);
     const report = yield* legacy(() => buildAccountHealth(env, tenantId, days));
     if (!report) return yield* new NotFoundError({ code: "account_not_found", message: "Account not found" });
@@ -591,10 +586,10 @@ export const opsCustomerHealth = Effect.fn("CustomerHealth.report")(function*(en
   const days = yield* opsIntegerParam(params.get("days"), "days", NEW_CUSTOMER_DAYS_DEFAULT, 1, HEALTH_DAYS_MAX);
   const limit = yield* opsIntegerParam(params.get("limit"), "limit", NEW_CUSTOMER_LIMIT_DEFAULT, 1, NEW_CUSTOMER_LIMIT_MAX);
   // The list reads the hourly ops rollup (ops-rollup.ts) unless reports read live, or `source=live` asks once.
-  if ((yield* opsReportSource(env, params.get("source") ?? undefined)) === "d1") {
-    const report = yield* loadRollupCustomerHealthEffect(env, days, limit);
-    return json(report, 200, { "Cache-Control": "no-store", "X-Ops-Report-Source": "d1", "X-Ops-Snapshot-At": report.snapshot!.as_of });
-  }
-  const report = yield* legacy(() => buildNewCustomers(env, days, limit));
-  return json(report, 200, { "Cache-Control": "no-store", "X-Ops-Report-Source": "live" });
+  const source = yield* opsReportSource(env, params.get("source") ?? undefined);
+  const report = yield* source === "d1" ? loadRollupCustomerHealthEffect(env, days, limit) : legacy(() => buildNewCustomers(env, days, limit));
+  return json(report, 200, {
+    "Cache-Control": "no-store", "X-Ops-Report-Source": source,
+    ...(source === "d1" ? { "X-Ops-Snapshot-At": report.snapshot!.as_of } : {}),
+  });
 });

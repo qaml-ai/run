@@ -13,17 +13,20 @@ const rpcErrorReply = Schema.Struct({
   jsonrpc, id: optional(id),
   error: Schema.StructWithRest(Schema.Struct({ code: Schema.Int, message: Schema.String }), [object]),
 });
-const relatedTask = optional(Schema.Struct({ taskId: Schema.String }));
+const progressToken = optional(id);
+const meta = Schema.StructWithRest(Schema.Struct({ progressToken }), [object]);
+const metaWithRelatedTask = Schema.StructWithRest(Schema.Struct({
+  progressToken,
+  "io.modelcontextprotocol/related-task": optional(Schema.Struct({ taskId: Schema.String })),
+}), [object]);
 
 export type RpcId = typeof id.Type;
 export type RpcReply = typeof rpcResult.Type | typeof rpcErrorReply.Type;
 
 export function mcpRequestDecoder(checkRelatedTask: boolean) {
-  const meta = Schema.StructWithRest(Schema.Struct({
-    progressToken: optional(id),
-    ...(checkRelatedTask ? { "io.modelcontextprotocol/related-task": relatedTask } : {}),
-  }), [object]);
-  const params = Schema.StructWithRest(Schema.Struct({ _meta: optional(meta) }), [object]);
+  const params = Schema.StructWithRest(
+    Schema.Struct({ _meta: optional(checkRelatedTask ? metaWithRelatedTask : meta) }), [object],
+  );
   const request = Schema.Struct({ jsonrpc, method: Schema.String, id: optional(id), params: optional(params) });
   const message = Schema.Union([request, rpcResult, rpcErrorReply]);
   return { request, message, decode: Schema.decodeUnknownResult(Schema.Array(message), { onExcessProperty: "error" }) };

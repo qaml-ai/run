@@ -84,6 +84,7 @@ import { listAllOAuthGrants, listTenantOAuthGrants, oauthResourceOriginFor, reso
 import {
   CONSOLE_ACCOUNTS_DO_NAME,
   getStaffDomains,
+  isOpsId,
   isStaffAccount,
   loadAllSignupSources,
   mapOpsAccounts,
@@ -108,7 +109,6 @@ import {
   loadRollupTenantsEffect,
   opsReportSource,
   loadRollupRegistryEffect,
-  readLatestRollupSlotEffect,
   readRollupSlotEffect,
   startOpsRollupEffect,
   type OpsRollupParams,
@@ -116,7 +116,7 @@ import {
 import { durableTask, durableTaskId, isDurableTaskEngine, type DurableTaskStatus } from "./lib/durable-task.ts";
 import { isStripePurchase, isStripeRefund, stripeFundingSummary } from "./stripe-ledger.ts";
 import { listSignupInvites, mintSignupInvite, revokeSignupInvite } from "./signup-guard.ts";
-import { opsAccountAgents, opsAccountTranscript } from "./ops-transcripts.ts";
+import { opsAccountAgents, opsAccountTranscript, requireOpsAccount } from "./ops-transcripts.ts";
 import { opsCustomerHealth } from "./customer-health.ts";
 
 export { CONSOLE_ACCOUNTS_DO_NAME };
@@ -771,50 +771,29 @@ export function buildUsage(
       }
     }
 
-    // Per-agent run stats (from credit_ledger aggregation, with fallback to agents_index if DO not yet recycled)
-    if (Array.isArray(t.snapshot.topAgentUsage) || (t.liveRegistration && t.snapshot.agentsRanCurrent !== undefined)) {
-      const ranCur = t.snapshot.agentsRanCurrent ?? t.snapshot.topAgentUsage?.length ?? 0;
-      const ranPrev = t.snapshot.agentsRanPrevious ?? 0;
-      const euCur = t.snapshot.endUsersCurrent ?? 0;
-      const euPrev = t.snapshot.endUsersPrevious ?? 0;
-      for (const total of totals) {
-        total.agentsRan.current += ranCur;
-        total.agentsRan.previous += ranPrev;
-        total.endUsers.current += euCur;
-        total.endUsers.previous += euPrev;
+    // Older TenantDOs lack run aggregates. Fall back to agents updated in this window.
+    const snapshot = t.snapshot;
+    const hasRunStats = Array.isArray(snapshot.topAgentUsage) || (t.liveRegistration && snapshot.agentsRanCurrent !== undefined);
+    const recentAgents = hasRunStats ? [] : snapshot.agents.filter((agent) => agent.updatedAt >= win.from && agent.updatedAt < win.until);
+    for (const total of totals) {
+      total.agentsRan.current += hasRunStats ? (snapshot.agentsRanCurrent ?? snapshot.topAgentUsage?.length ?? 0) : recentAgents.length;
+      if (hasRunStats) {
+        total.agentsRan.previous += snapshot.agentsRanPrevious ?? 0;
+        total.endUsers.current += snapshot.endUsersCurrent ?? 0;
+        total.endUsers.previous += snapshot.endUsersPrevious ?? 0;
       }
-      for (const item of t.snapshot.topAgentUsage ?? []) {
-        topAgents.push({
-          agent: item.agentId,
-          name: item.agentKey || item.agentId,
-          model: item.model,
-          kind: "agent",
-          deleted: item.deleted,
-          account: { ...accountNameOf(t), staff: t.staff },
-          responses: item.responses,
-          end_users: item.endUsers,
-          active_days: item.activeDays,
-          last_at: new Date(item.lastAt).toISOString(),
-        });
-      }
-    } else {
-      for (const agent of t.snapshot.agents) {
-        if (agent.updatedAt >= win.from && agent.updatedAt < win.until) {
-          for (const total of totals) total.agentsRan.current++;
-          topAgents.push({
-            agent: agent.id,
-            name: agent.key || agent.id,
-            model: agent.model,
-            kind: "agent",
-            deleted: false,
-            account: { ...accountNameOf(t), staff: t.staff },
-            responses: 0,
-            end_users: 0,
-            active_days: 1,
-            last_at: new Date(agent.updatedAt).toISOString(),
-          });
-        }
-      }
+    }
+    const usedAgents = hasRunStats ? snapshot.topAgentUsage ?? [] : recentAgents.map((agent) => ({
+      agentId: agent.id, agentKey: agent.key, model: agent.model, deleted: false,
+      responses: 0, endUsers: 0, activeDays: 1, lastAt: agent.updatedAt,
+    }));
+    const account = { ...accountNameOf(t), staff: t.staff };
+    for (const item of usedAgents) {
+      topAgents.push({
+        agent: item.agentId, name: item.agentKey || item.agentId, model: item.model, kind: "agent", deleted: item.deleted,
+        account, responses: item.responses, end_users: item.endUsers, active_days: item.activeDays,
+        last_at: new Date(item.lastAt).toISOString(),
+      });
     }
 
     // Integrations
@@ -984,14 +963,11 @@ export function buildRevenue(tenants: HydratedTenant[], rawDays: string, now = D
     monthlyMap.set(ym, { month: ym, amount: 0, refunds: 0, buyers: new Set() });
   }
 
-  let revCur = 0;
-  let revPrev = 0;
-  let refCur = 0;
-  let refPrev = 0;
-  const buyersCur = new Set<string>();
-  const buyersPrev = new Set<string>();
-  let firstPurchasesCur = 0;
-  let firstPurchasesPrev = 0;
+  const revenuePeriod = () => ({ purchases: 0, refunds: 0, firstPurchases: 0, buyers: new Set<string>() });
+  const current = revenuePeriod();
+  const previous = revenuePeriod();
+  const periodOf = (at: number) => at >= win.from && at < win.until ? current
+    : at >= win.previousFrom && at < win.from ? previous : undefined;
   let payingAccounts = 0;
   let outstandingPurchased = 0;
   let outstandingFree = 0;
@@ -1036,46 +1012,34 @@ export function buildRevenue(tenants: HydratedTenant[], rawDays: string, now = D
     outstandingFree += toMicros(freeLeftUsd + (starter?.remainingUsd ?? 0));
 
     if (ledgerTotals.firstTopupAt !== null) {
-      if (ledgerTotals.firstTopupAt >= win.from && ledgerTotals.firstTopupAt < win.until) {
-        firstPurchasesCur++;
-      } else if (ledgerTotals.firstTopupAt >= win.previousFrom && ledgerTotals.firstTopupAt < win.from) {
-        firstPurchasesPrev++;
-      }
+      const period = periodOf(ledgerTotals.firstTopupAt);
+      if (period) period.firstPurchases++;
     }
 
     for (const entry of t.snapshot.ledger) {
       const entryDate = utcDate(entry.createdAt);
-      const entryMonth = entryDate.slice(0, 7);
       const amtMicros = toMicros(Math.abs(entry.amountUsd));
+      const period = periodOf(entry.createdAt);
+      const daily = period === current ? dailyMap.get(entryDate) : undefined;
+      const monthly = monthlyMap.get(entryDate.slice(0, 7));
 
       if (isStripePurchase(entry)) {
-        if (entry.createdAt >= win.from && entry.createdAt < win.until) {
-          revCur += amtMicros;
-          buyersCur.add(t.reg.tenantId);
-          const dRow = dailyMap.get(entryDate);
-          if (dRow) {
-            dRow.purchases++;
-            dRow.amount += amtMicros;
-          }
-        } else if (entry.createdAt >= win.previousFrom && entry.createdAt < win.from) {
-          revPrev += amtMicros;
-          buyersPrev.add(t.reg.tenantId);
+        if (period) {
+          period.purchases += amtMicros;
+          period.buyers.add(t.reg.tenantId);
         }
-        const mRow = monthlyMap.get(entryMonth);
-        if (mRow) {
-          mRow.amount += amtMicros;
-          mRow.buyers.add(t.reg.tenantId);
+        if (daily) {
+          daily.purchases++;
+          daily.amount += amtMicros;
+        }
+        if (monthly) {
+          monthly.amount += amtMicros;
+          monthly.buyers.add(t.reg.tenantId);
         }
       } else if (isStripeRefund(entry)) {
-        if (entry.createdAt >= win.from && entry.createdAt < win.until) {
-          refCur += amtMicros;
-          const dRow = dailyMap.get(entryDate);
-          if (dRow) dRow.refunds += amtMicros;
-        } else if (entry.createdAt >= win.previousFrom && entry.createdAt < win.from) {
-          refPrev += amtMicros;
-        }
-        const mRow = monthlyMap.get(entryMonth);
-        if (mRow) mRow.refunds += amtMicros;
+        if (period) period.refunds += amtMicros;
+        if (daily) daily.refunds += amtMicros;
+        if (monthly) monthly.refunds += amtMicros;
       }
     }
 
@@ -1144,10 +1108,10 @@ export function buildRevenue(tenants: HydratedTenant[], rawDays: string, now = D
   return {
     ...reportEnvelope(win.range, now),
     tiles: {
-      revenue: { current: revCur, previous: revPrev },
-      refunds: { current: refCur, previous: refPrev },
-      buyers: { current: buyersCur.size, previous: buyersPrev.size },
-      first_purchases: { current: firstPurchasesCur, previous: firstPurchasesPrev },
+      revenue: { current: current.purchases, previous: previous.purchases },
+      refunds: { current: current.refunds, previous: previous.refunds },
+      buyers: { current: current.buyers.size, previous: previous.buyers.size },
+      first_purchases: { current: current.firstPurchases, previous: previous.firstPurchases },
       paying_accounts: payingAccounts,
       auto_topup: 0,
       outstanding_purchased: outstandingPurchased,
@@ -1177,74 +1141,31 @@ export function buildRevenue(tenants: HydratedTenant[], rawDays: string, now = D
 }
 
 async function probeCamelfsHealth(env: Env): Promise<AdminCheck> {
-  if (useCloudflareCamelfsBackend(env)) {
-    const started = Date.now();
-    try {
-      await env.CAMELFS_BUCKET!.head("__healthcheck");
-      const latencyMs = Date.now() - started;
-      const hasContainers = Boolean(env.CAMELFS_CONTAINER_DO);
-      return {
-        key: "camelfsd",
-        label: "camelFS storage",
-        status: latencyMs > 1500 ? "warn" : "ok",
-        value: `${latencyMs} ms`,
-        detail: hasContainers
-          ? "Cloudflare native camelFS (DO SQLite + R2 + Containers)."
-          : "Cloudflare native camelFS (DO SQLite + R2).",
-      };
-    } catch (caught) {
-      return {
-        key: "camelfsd",
-        label: "camelFS storage",
-        status: "bad",
-        value: "Unreachable",
-        detail: caught instanceof Error ? caught.message : "R2 health probe failed.",
-      };
-    }
-  }
-  // Every deployed config is CAMELFS_BACKEND=cloudflare (the branch above); the HTTP camelfsd
-  // backend below exists for local development and the e2e harness only.
-  const baseUrl = env.CAMELFS_URL?.trim();
-  if (!baseUrl) {
-    return {
-      key: "camelfsd",
-      label: "camelfsd storage",
-      status: "bad",
-      value: "Unconfigured",
-      detail: "Neither the Cloudflare camelFS bindings (CAMELFS_LINEAGE_DO + CAMELFS_BUCKET) nor CAMELFS_URL is set on this worker.",
-    };
-  }
+  const native = useCloudflareCamelfsBackend(env);
+  const label = native ? "camelFS storage" : "camelfsd storage";
+  const check = (status: AdminCheck["status"], value: string, detail: string): AdminCheck => ({
+    key: "camelfsd", label, status, value, detail,
+  });
   const started = Date.now();
+  const reached = (latencyMs: number, detail: string) => check(latencyMs > 1500 ? "warn" : "ok", `${latencyMs} ms`, detail);
   try {
-    const res = await fetch(`${baseUrl.replace(/\/+$/, "")}/healthz`, {
-      method: "GET",
-      signal: AbortSignal.timeout(3_000),
-    });
-    const latencyMs = Date.now() - started;
-    if (res.ok) {
-      return {
-        key: "camelfsd",
-        label: "camelfsd storage",
-        status: latencyMs > 1500 ? "warn" : "ok",
-        value: `${latencyMs} ms`,
-        detail: `${new URL(baseUrl).host} responded HTTP ${res.status}.`,
-      };
+    if (native) {
+      await env.CAMELFS_BUCKET!.head("__healthcheck");
+      return reached(Date.now() - started, env.CAMELFS_CONTAINER_DO
+        ? "Cloudflare native camelFS (DO SQLite + R2 + Containers)."
+        : "Cloudflare native camelFS (DO SQLite + R2).");
     }
-    return {
-      key: "camelfsd",
-      label: "camelfsd storage",
-      status: "bad",
-      value: `HTTP ${res.status}`,
-      detail: `${new URL(baseUrl).host}/healthz returned HTTP ${res.status} (${latencyMs} ms).`,
-    };
+    // The HTTP backend is used by local development and the E2E harness.
+    const baseUrl = env.CAMELFS_URL?.trim();
+    if (!baseUrl) return check("bad", "Unconfigured",
+      "Neither the Cloudflare camelFS bindings (CAMELFS_LINEAGE_DO + CAMELFS_BUCKET) nor CAMELFS_URL is set on this worker.");
+    const res = await fetch(`${baseUrl.replace(/\/+$/, "")}/healthz`, { method: "GET", signal: AbortSignal.timeout(3_000) });
+    const latencyMs = Date.now() - started;
+    const { host } = new URL(baseUrl);
+    return res.ok ? reached(latencyMs, `${host} responded HTTP ${res.status}.`)
+      : check("bad", `HTTP ${res.status}`, `${host}/healthz returned HTTP ${res.status} (${latencyMs} ms).`);
   } catch (caught) {
-    return {
-      key: "camelfsd",
-      label: "camelfsd storage",
-      status: "bad",
-      value: "Unreachable",
-      detail: caught instanceof Error ? caught.message : "Health probe failed.",
-    };
+    return check("bad", "Unreachable", caught instanceof Error ? caught.message : native ? "R2 health probe failed." : "Health probe failed.");
   }
 }
 
@@ -1980,7 +1901,6 @@ export function buildActivityTrend(
   };
 }
 
-const isTenantId = Schema.is(Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_.:@-]{1,200}$/)));
 const isString = Schema.is(Schema.String);
 const isPositiveNumber = Schema.is(Schema.Finite.check(Schema.isGreaterThan(0)));
 const isNonNegativeNumber = Schema.is(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)));
@@ -1991,10 +1911,33 @@ function nonBlank(raw: unknown): string | undefined {
   return isString(raw) ? raw.trim() || undefined : undefined;
 }
 
+function invalidRequest(message: string) {
+  return new BadRequestError({ code: "invalid_request", message });
+}
+
+function requireText(value: unknown, message: string) {
+  const text = nonBlank(value);
+  if (!text) throw invalidRequest(message);
+  return text;
+}
+
+function optionalField<T>(value: unknown, check: (value: unknown) => value is T, message: string): T | undefined {
+  if (value === undefined) return undefined;
+  if (!check(value)) throw invalidRequest(message);
+  return value;
+}
+
+function optionalNumber(value: unknown, check: (value: number) => boolean, message: string) {
+  if (value === undefined) return undefined;
+  const number = Number(value);
+  if (!check(number)) throw invalidRequest(message);
+  return number;
+}
+
+const positiveWholeNumber = (value: number) => Number.isInteger(value) && value > 0;
+
 function operatorTenantId(raw: unknown): string {
-  if (!isTenantId(raw)) {
-    throw new BadRequestError({ code: "invalid_request", message: "`tenantId` must be an account id" });
-  }
+  if (!isOpsId(raw)) throw invalidRequest("`tenantId` must be an account id");
   return raw;
 }
 
@@ -2102,12 +2045,6 @@ function readOpsBody(request: HttpServerRequest.HttpServerRequest) {
   return readJson<Record<string, unknown>>(request).catch((): Record<string, unknown> => ({}));
 }
 
-async function requireAccount(env: Env, tenantId: string) {
-  const tenant = getTenantStub(env, tenantId);
-  if (!await tenant.getProfile()) throw new NotFoundError({ code: "account_not_found", message: "Account not found" });
-  return tenant;
-}
-
 const collectReportWithGrants = Effect.fnUntraced(function* (
   env: Env, lookbackDays: number, source?: string, windowDays?: number,
 ) {
@@ -2156,28 +2093,17 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
 
   .handleRaw("mintInvite", opsRpcRoute(async (env, request) => {
     const body = await readOpsBody(request);
-    const { expiresInHours, uses, note } = body;
-    if (expiresInHours !== undefined && !isPositiveNumber(expiresInHours)) {
-      throw new BadRequestError({ code: "invalid_request", message: "`expiresInHours` must be a positive number" });
-    }
-    if (uses !== undefined && !isPositiveInt(uses)) {
-      throw new BadRequestError({ code: "invalid_request", message: "`uses` must be a positive integer" });
-    }
-    if (note !== undefined && !isString(note)) {
-      throw new BadRequestError({ code: "invalid_request", message: "`note` must be a string" });
-    }
     const invite = await mintSignupInvite(env, {
-      expiresInHours, uses, note,
+      expiresInHours: optionalField(body.expiresInHours, isPositiveNumber, "`expiresInHours` must be a positive number"),
+      uses: optionalField(body.uses, isPositiveInt, "`uses` must be a positive integer"),
+      note: optionalField(body.note, isString, "`note` must be a string"),
     }, opsViewer(request));
     return opsJson({ invite }, 201);
   }))
 
   .handleRaw("revokeInvite", opsRpcRoute(async (env, request) => {
     const body = await readOpsBody(request);
-    const id = nonBlank(body.id);
-    if (!id) {
-      throw new BadRequestError({ code: "invalid_request", message: "`id` must identify an invite" });
-    }
+    const id = requireText(body.id, "`id` must identify an invite");
     const result = await revokeSignupInvite(env, id, opsViewer(request));
     return opsJson({ ok: true, result });
   }))
@@ -2193,10 +2119,7 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
     const body = await readOpsBody(request);
     const tenant = getTenantStub(env, operatorTenantId(body?.tenantId));
     const { revision, attemptId } = body;
-    const reason = nonBlank(body.reason);
-    if (!reason) {
-      throw new BadRequestError({ code: "invalid_request", message: "Give a reason for unlocking auto top-up." });
-    }
+    const reason = requireText(body.reason, "Give a reason for unlocking auto top-up.");
     if (!isNonNegativeInt(revision)) {
       throw new BadRequestError({
         code: "invalid_request",
@@ -2214,11 +2137,8 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
   .handleRaw("suspendAccount", opsRpcRoute(async (env, request) => {
     const body = await readOpsBody(request);
     const tenantId = operatorTenantId(body.tenantId ?? body.tenant);
-    const reason = nonBlank(body.reason);
-    if (!reason) {
-      throw new BadRequestError({ code: "invalid_request", message: "Give a reason for suspending the account" });
-    }
-    const tenant = await requireAccount(env, tenantId);
+    const reason = requireText(body.reason, "Give a reason for suspending the account");
+    const tenant = await requireOpsAccount(env, tenantId);
     const { vmsStopping = [], vmLookupFailures = 0, workflow = null, ...abuse } = await tenant.suspendAbuse(reason, opsViewer(request));
     // The VMs stop in a Workflow: `workflow` names it (instanceId, status), and account/abuse-workflow reports its progress.
     return opsJson({ ok: true, tenantId, abuse, vmsStopping, vmLookupFailures, workflow });
@@ -2227,11 +2147,8 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
   .handleRaw("unsuspendAccount", opsRpcRoute(async (env, request) => {
     const body = await readOpsBody(request);
     const tenantId = operatorTenantId(body.tenantId);
-    const reason = nonBlank(body.reason);
-    if (!reason) {
-      throw new BadRequestError({ code: "invalid_request", message: "Give a reason for restoring access" });
-    }
-    const tenant = await requireAccount(env, tenantId);
+    const reason = requireText(body.reason, "Give a reason for restoring access");
+    const tenant = await requireOpsAccount(env, tenantId);
     const { vmRecovery = [], workflow = null, ...abuse } = await tenant.unsuspendAbuse(reason, opsViewer(request));
     return opsJson({ ok: true, tenantId, abuse, vmRecovery, workflow });
   }))
@@ -2239,8 +2156,7 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
   /** One abuse Workflow (a suspension's VM stop or an operator recovery): its record, per-VM outcomes and engine state. */
   .handleRaw("abuseWorkflow", opsRpcRoute(async (env, request) => {
     const tenantId = operatorTenantId(query(request, "tenantId"));
-    const instanceId = query(request, "instanceId")?.trim();
-    if (!instanceId) throw new BadRequestError({ code: "invalid_request", message: "Give the workflow's instanceId" });
+    const instanceId = requireText(query(request, "instanceId"), "Give the workflow's instanceId");
     const tenant = getTenantStub(env, tenantId);
     const record = await tenant.getAbuseWorkflow(instanceId);
     if (!record) throw new NotFoundError({ code: "abuse_workflow_not_found", message: "No abuse workflow with this instance ID for the account" });
@@ -2259,15 +2175,11 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
     const tenantId = operatorTenantId(body.tenantId);
     const values: { vmMinutesPerDay?: number; r2Bytes?: number; runsPerDay?: number } = {};
     for (const key of ["vmMinutesPerDay", "r2Bytes", "runsPerDay"] as const) {
-      const value = body[key];
-      if (value === undefined) continue;
-      if (!isPositiveInt(value)) {
-        throw new BadRequestError({ code: "invalid_request", message: `\`${key}\` must be a positive integer` });
-      }
-      values[key] = value;
+      const value = optionalField(body[key], isPositiveInt, `\`${key}\` must be a positive integer`);
+      if (value !== undefined) values[key] = value;
     }
     if (Object.keys(values).length === 0) throw new BadRequestError({ code: "invalid_request", message: "Provide at least one quota to raise" });
-    const tenant = await requireAccount(env, tenantId);
+    const tenant = await requireOpsAccount(env, tenantId);
     const abuse = await tenant.raiseAbuseQuota(values, opsViewer(request));
     return opsJson({ ok: true, tenantId, abuse });
   }))
@@ -2276,7 +2188,7 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
   // pauses its model for the tenant (model_cost_unresolved) until it settles here or by itself.
   .handleRaw("pendingCosts", opsRpcRoute(async (env, request) => {
     const tenantId = operatorTenantId(query(request, "tenantId"));
-    const tenant = await requireAccount(env, tenantId);
+    const tenant = await requireOpsAccount(env, tenantId);
     return opsJson({ tenantId, pendingCosts: await tenant.listPendingCosts() });
   }))
 
@@ -2284,15 +2196,13 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
     const body = await readOpsBody(request);
     const tenantId = operatorTenantId(body.tenantId);
     const { action, costUsd } = body;
-    const refId = nonBlank(body.refId);
-    const reason = nonBlank(body.reason);
-    if (!refId) throw new BadRequestError({ code: "invalid_request", message: "`refId` must name a pending charge" });
+    const refId = requireText(body.refId, "`refId` must name a pending charge");
     if (action !== "settle" && action !== "clear") throw new BadRequestError({ code: "invalid_request", message: "`action` must be settle or clear" });
-    if (!reason) throw new BadRequestError({ code: "invalid_request", message: "Give a reason" });
+    const reason = requireText(body.reason, "Give a reason");
     if (action === "settle" && !isNonNegativeNumber(costUsd)) {
       throw new BadRequestError({ code: "invalid_request", message: "`costUsd` must be a non-negative number to settle" });
     }
-    const tenant = await requireAccount(env, tenantId);
+    const tenant = await requireOpsAccount(env, tenantId);
     const result = await tenant.operatorResolvePendingCost({
       refId,
       action,
@@ -2306,9 +2216,8 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
   .handleRaw("resetAbuseUsage", opsRpcRoute(async (env, request) => {
     const body = await readOpsBody(request);
     const tenantId = operatorTenantId(body.tenantId);
-    const reason = nonBlank(body.reason);
-    if (!reason) throw new BadRequestError({ code: "invalid_request", message: "Give a reason for resetting usage" });
-    const tenant = await requireAccount(env, tenantId);
+    const reason = requireText(body.reason, "Give a reason for resetting usage");
+    const tenant = await requireOpsAccount(env, tenantId);
     const abuse = await tenant.resetAbuseUsage(reason, opsViewer(request));
     return opsJson({ ok: true, tenantId, abuse });
   }))
@@ -2321,7 +2230,7 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
     if (!vmId || !reason || body.confirm !== true) {
       throw new BadRequestError({ code: "invalid_request", message: "Provide vmId, a reason and confirm:true; force retirement may discard uncheckpointed VM data" });
     }
-    const tenant = await requireAccount(env, tenantId);
+    const tenant = await requireOpsAccount(env, tenantId);
     const result = await tenant.forceRetireAbuseVm(vmId, reason, opsViewer(request));
     return opsJson({ ok: true, tenantId, result });
   }))
@@ -2334,7 +2243,7 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
   .handleRaw("storageInventory", opsRpcRoute(async (env, request) => {
     const body = await readOpsBody(request);
     const tenantId = operatorTenantId(body.tenantId);
-    const tenant = await requireAccount(env, tenantId);
+    const tenant = await requireOpsAccount(env, tenantId);
     const result = await tenant.inventoryAbuseStorage();
     console.info(JSON.stringify({
       event: "tenant_abuse_storage_inventory", tenantId,
@@ -2366,11 +2275,12 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
   }))
 
   .handleRaw("rollupStatus", opsRoute(function* (env, request) {
-    const slotName = query(request, "slot");
     const instance = query(request, "instance");
-    const slot = slotName ? (yield* readRollupSlotEffect(env, slotName)) : (yield* readLatestRollupSlotEffect(env));
-    const id = instance ?? (slot ? (yield* legacy(() => durableTaskId("ops-rollup", slot.slot))) : null);
-    const workflow = id ? (yield* legacy(() => durableTask<OpsRollupParams>(env, "ops_rollup").status(id))) : null;
+    const slot = yield* readRollupSlotEffect(env, query(request, "slot") || undefined);
+    const workflow = yield* legacy(async () => {
+      const id = instance ?? (slot ? await durableTaskId("ops-rollup", slot.slot) : null);
+      return id ? durableTask<OpsRollupParams>(env, "ops_rollup").status(id) : null;
+    });
     return opsJson({ slot, workflow });
   }))
 
@@ -2414,7 +2324,7 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
     const registered: OpsRegisteredTenant[] = [];
     for (const item of items) {
       const tenantId = nonBlank(item.tenantId);
-      if (!isTenantId(tenantId)) {
+      if (!isOpsId(tenantId)) {
         throw new BadRequestError({ code: "invalid_request", message: "Each entry requires a valid `tenantId`" });
       }
       const profile = await getTenantStub(env, tenantId).getProfile().catch(() => null);
@@ -2500,7 +2410,7 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
   .handleRaw("account", opsRpcRoute(async (env, request) => {
     const days = parseDaysOrThrow(query(request, "days"));
     const tenant = query(request, "tenant") ?? "";
-    if (!isTenantId(tenant)) {
+    if (!isOpsId(tenant)) {
       return opsJson({ error: "tenant must be an account id" }, 400);
     }
     const detail = await buildAccountDetail(env, tenant, days);
@@ -2513,7 +2423,7 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
   .handleRaw("addAccountCredits", opsRpcRoute(async (env, request) => {
     const body = await readOpsBody(request);
     const tenantId = nonBlank(body.tenantId);
-    if (!isTenantId(tenantId)) {
+    if (!isOpsId(tenantId)) {
       throw new BadRequestError({ code: "invalid_request", message: "`tenantId` is required" });
     }
     const amountUsd = Number(body.amountUsd);
@@ -2557,32 +2467,18 @@ const opsHandlers = HttpApiBuilder.group(OpsApi, "ops", (handlers) => handlers
   .handleRaw("updateAccount", opsRpcRoute(async (env, request) => {
     const body = await readOpsBody(request);
     const tenantId = nonBlank(body.tenantId);
-    if (!isTenantId(tenantId)) {
+    if (!isOpsId(tenantId)) {
       throw new BadRequestError({ code: "invalid_request", message: "`tenantId` is required" });
     }
-    const monthlyCapUsd = body.monthlyCapUsd !== undefined ? Number(body.monthlyCapUsd) : undefined;
-    if (monthlyCapUsd !== undefined && (!Number.isFinite(monthlyCapUsd) || monthlyCapUsd < 0)) {
-      throw new BadRequestError({ code: "invalid_request", message: "`monthlyCapUsd` must be 0 or greater" });
-    }
-    const concurrencyLimit = body.concurrencyLimit !== undefined ? Number(body.concurrencyLimit) : undefined;
-    if (concurrencyLimit !== undefined && (!Number.isInteger(concurrencyLimit) || concurrencyLimit < 1)) {
-      throw new BadRequestError({ code: "invalid_request", message: "`concurrencyLimit` must be a positive integer" });
-    }
-    const rateLimitRpm = body.rateLimitRpm !== undefined ? Number(body.rateLimitRpm) : undefined;
-    if (rateLimitRpm !== undefined && (!Number.isInteger(rateLimitRpm) || rateLimitRpm < 1)) {
-      throw new BadRequestError({ code: "invalid_request", message: "`rateLimitRpm` must be a positive integer" });
-    }
-    const browserSessionLimit = body.browserSessionLimit === null ? null : body.browserSessionLimit !== undefined ? Number(body.browserSessionLimit) : undefined;
-    if (browserSessionLimit !== undefined && browserSessionLimit !== null && (!Number.isInteger(browserSessionLimit) || browserSessionLimit < 0 || browserSessionLimit > 1000)) {
-      throw new BadRequestError({ code: "invalid_request", message: "`browserSessionLimit` must be an integer from 0 to 1000, or null for the default" });
-    }
-    const { hardMonthlyCap, billingMode } = body;
-    if (hardMonthlyCap !== undefined && !Schema.is(Schema.Boolean)(hardMonthlyCap)) {
-      throw new BadRequestError({ code: "invalid_request", message: "`hardMonthlyCap` must be a boolean" });
-    }
-    if (billingMode !== undefined && billingMode !== "prepaid" && billingMode !== "internal") {
-      throw new BadRequestError({ code: "invalid_request", message: "`billingMode` must be prepaid or internal" });
-    }
+    const monthlyCapUsd = optionalNumber(body.monthlyCapUsd, isNonNegativeNumber, "`monthlyCapUsd` must be 0 or greater");
+    const concurrencyLimit = optionalNumber(body.concurrencyLimit, positiveWholeNumber, "`concurrencyLimit` must be a positive integer");
+    const rateLimitRpm = optionalNumber(body.rateLimitRpm, positiveWholeNumber, "`rateLimitRpm` must be a positive integer");
+    const browserSessionLimit = body.browserSessionLimit === null ? null : optionalNumber(
+      body.browserSessionLimit, (value) => Number.isInteger(value) && value >= 0 && value <= 1000,
+      "`browserSessionLimit` must be an integer from 0 to 1000, or null for the default",
+    );
+    const hardMonthlyCap = optionalField(body.hardMonthlyCap, Schema.is(Schema.Boolean), "`hardMonthlyCap` must be a boolean");
+    const billingMode = optionalField(body.billingMode, Schema.is(Schema.Literals(["prepaid", "internal"])), "`billingMode` must be prepaid or internal");
     const reason = nonBlank(body.reason)?.slice(0, 500) ?? null;
     const confirm = body.confirm === true;
     if (confirm && !reason) {

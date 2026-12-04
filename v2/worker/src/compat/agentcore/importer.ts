@@ -523,37 +523,39 @@ async function readPage(fetchPage: () => Promise<JsonObject>): Promise<JsonObjec
 }
 
 /**
- * Follow `nextToken` for at most `limits.pages` pages and LIST_BYTES of responses. Each page may read only what is
- * left of that budget. Stops (and says so in `report.truncated`) at either limit or when AWS hands back a cursor it
- * already gave, which would otherwise loop.
+ * Follow `nextToken` within the page, byte and optional event count budgets. Report repeated cursors, which could
+ * otherwise loop, and keep the items from the received pages.
  */
-async function paginate(aws: AwsClient, limits: { pages: number }, report: ImportReport, label: string, fetchPage: (nextToken: string | undefined, maxBytes: number) => Promise<JsonObject>, key: string): Promise<JsonObject[]> {
+async function paginate(
+  aws: AwsClient, limits: { pages: number }, report: ImportReport, label: string,
+  fetchPage: (nextToken: string | undefined, maxBytes: number) => Promise<JsonObject>, key: string, eventLimit?: number,
+): Promise<JsonObject[]> {
   const items: JsonObject[] = [];
   const cursors = new Set<string>();
   const start = aws.bytesRead;
+  const budget = eventLimit === undefined ? LIST_BYTES : SESSION_EVENT_BYTES;
+  const remaining = () => budget - (aws.bytesRead - start);
+  const stop = (reason: string) => {
+    report.truncated.push(`${label}: ${reason}`);
+    return items;
+  };
+  const prefix = eventLimit === undefined ? "" : "events ";
+  const byteLimit = () => stop(`${prefix}stopped after ${budget} bytes`);
   let next: string | undefined;
   for (let page = 0; page < limits.pages; page++) {
-    const left = LIST_BYTES - (aws.bytesRead - start);
-    if (left <= 0) {
-      report.truncated.push(`${label}: stopped after ${LIST_BYTES} bytes`);
-      return items;
-    }
+    const left = remaining();
+    if (left <= 0) return byteLimit();
     const res = await readPage(() => fetchPage(next, left));
-    if (res === BYTE_BUDGET_EXHAUSTED) {
-      report.truncated.push(`${label}: stopped after ${LIST_BYTES} bytes`);
-      return items;
-    }
+    if (res === BYTE_BUDGET_EXHAUSTED) return byteLimit();
     for (const it of (res[key] as JsonObject[] | undefined) ?? []) items.push(it);
     next = pageToken(res);
     if (!next) return items;
-    if (cursors.has(next)) {
-      report.truncated.push(`${label}: AWS repeated a nextToken; stopped after ${page + 1} pages`);
-      return items;
-    }
+    if (eventLimit !== undefined && items.length >= eventLimit) return stop(`events capped at ${eventLimit}`);
+    if (cursors.has(next)) return stop(`AWS repeated a nextToken; stopped after ${page + 1} pages`);
+    if (eventLimit !== undefined && remaining() <= 0) return byteLimit();
     cursors.add(next);
   }
-  report.truncated.push(`${label}: stopped after ${limits.pages} pages`);
-  return items;
+  return stop(`${prefix}stopped after ${limits.pages} pages`);
 }
 
 /** A resource the import refuses to write rather than fill with a guess (an unmapped model, no instructions). */
@@ -850,29 +852,11 @@ async function importResources(ctx: Ctx, opts: ImportOptions, egress: EgressHttp
               if (sessionCount >= opts.limits.sessions) { report.truncated.push(`memory/${name}: sessions capped at ${opts.limits.sessions}`); break outer; }
               sessionCount++;
               const sessionId = String(s.sessionId);
-              const raw: JsonObject[] = [];
               const where = `memory/${name}/${actorId}/${sessionId}`;
-              const cursors = new Set<string>();
-              const startBytes = aws.bytesRead;
-              let next: string | undefined;
-              for (let page = 0; ; page++) {
-                if (page >= opts.limits.pages) { report.truncated.push(`${where}: events stopped after ${opts.limits.pages} pages`); break; }
-                const left = SESSION_EVENT_BYTES - (aws.bytesRead - startBytes);
-                const res = await readPage(() => aws.call("data", "POST", `/memories/${encodeURIComponent(memoryId)}/actor/${encodeURIComponent(actorId)}/sessions/${encodeURIComponent(sessionId)}`, {
-                  body: { includePayloads: true, maxResults: 100, ...(next ? { nextToken: next } : {}) }, maxBytes: left,
-                }));
-                if (res === BYTE_BUDGET_EXHAUSTED) {
-                  report.truncated.push(`${where}: events stopped after ${SESSION_EVENT_BYTES} bytes`);
-                  break;
-                }
-                raw.push(...(((res.events as JsonObject[] | undefined) ?? [])));
-                next = pageToken(res);
-                if (!next) break;
-                if (raw.length >= opts.limits.eventsPerSession) { report.truncated.push(`${where}: events capped at ${opts.limits.eventsPerSession}`); break; }
-                if (cursors.has(next)) { report.truncated.push(`${where}: AWS repeated a nextToken; stopped after ${page + 1} pages`); break; }
-                if (aws.bytesRead - startBytes >= SESSION_EVENT_BYTES) { report.truncated.push(`${where}: events stopped after ${SESSION_EVENT_BYTES} bytes`); break; }
-                cursors.add(next);
-              }
+              const path = `/memories/${encodeURIComponent(memoryId)}/actor/${encodeURIComponent(actorId)}/sessions/${encodeURIComponent(sessionId)}`;
+              const raw = await paginate(aws, opts.limits, report, where, (nextToken, maxBytes) =>
+                aws.call("data", "POST", path, { body: { includePayloads: true, maxResults: 100, nextToken }, maxBytes }),
+              "events", opts.limits.eventsPerSession);
               let invalidEvents = 0;
               const events: StoredEvent[] = [];
               for (const e of raw.slice(0, opts.limits.eventsPerSession)) {

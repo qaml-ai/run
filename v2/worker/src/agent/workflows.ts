@@ -1,7 +1,4 @@
-import * as Clock from "effect/Clock";
-import * as Effect from "effect/Effect";
 import { randomId } from "../crypto.ts";
-import { BadRequestError, ConflictError, runApiEffect } from "../effect/errors.ts";
 import type { PiAgentEngine } from "../pi/agent-engine.ts";
 import { ApiError, type AgentConfig, type Env, type RunRecord, type StartRunInput } from "../types.ts";
 import { executeAgentWorkflow, type WorkflowExecutionSummary, type WorkflowRecord } from "../workflows.ts";
@@ -123,26 +120,17 @@ export class AgentWorkflows {
     );
   }
 
-  executeWorkflowInternal(
+  async executeWorkflowInternal(
     body: WorkflowInput,
     insideActiveRun: boolean,
     onStarted?: (record: WorkflowRecord) => void,
   ): Promise<WorkflowRecord> {
-    return runApiEffect(this.execute(body, insideActiveRun, onStarted));
-  }
-
-  private readonly execute = Effect.fn("AgentWorkflows.execute")(function*(
-    this: AgentWorkflows,
-    body: WorkflowInput,
-    insideActiveRun: boolean,
-    onStarted?: (record: WorkflowRecord) => void,
-  ): Effect.fn.Return<WorkflowRecord, ConflictError | BadRequestError> {
     if (this.host.isDeleting()) {
-      return yield* new ConflictError({ code: "agent_deleting", message: "Agent deletion is in progress" });
+      throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
     }
     this.host.ensureSql();
     if (typeof body.code !== "string" || !body.code.trim()) {
-      return yield* new BadRequestError({ code: "invalid_request", message: "`code` is required" });
+      throw new ApiError(400, "invalid_request", "`code` is required");
     }
     const cfg = this.host.requireConfig();
     const workflowId = randomId("wf", 8);
@@ -150,7 +138,7 @@ export class AgentWorkflows {
       ? `wf:${body.idempotencyKey.trim()}`
       : `wf:${workflowId}`;
     const engine = this.host.engine();
-    const startedAt = yield* Clock.currentTimeMillis;
+    const startedAt = Date.now();
     const runningRecord: WorkflowRecord = {
       workflowId,
       scope,
@@ -186,7 +174,7 @@ export class AgentWorkflows {
       throw err;
     };
 
-    return yield* Effect.promise(() => this.host.trackAuxiliaryWork(() => executeAgentWorkflow(
+    return this.host.trackAuxiliaryWork(() => executeAgentWorkflow(
       workflowId,
       scope,
       body.code,
@@ -244,6 +232,6 @@ export class AgentWorkflows {
         env: this.host.env(),
         instanceName: `${cfg.id}:wf:${workflowId}`,
       },
-    ).then(settle, fail)));
-  });
+    ).then(settle, fail));
+  }
 }

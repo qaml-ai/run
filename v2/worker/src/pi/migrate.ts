@@ -1,5 +1,3 @@
-import * as Clock from "effect/Clock";
-import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import type {
   AssistantMessage,
@@ -55,6 +53,10 @@ export function isUserContentEntry(entry: EntryRecord): boolean {
   );
 }
 
+export function isMessageEntry(entry: EntryRecord): boolean {
+  return isUserContentEntry(entry) || AssistantEntry.is(entry) || ToolResultEntry.is(entry);
+}
+
 const COMPACTION_PREFIX =
   "The conversation history before this point was compacted into the following summary:\n\n<summary>\n";
 const COMPACTION_SUFFIX = "\n</summary>";
@@ -107,13 +109,6 @@ const TRUNCATED_TOOL_CALL_PREVIEW_LENGTH = 4_000;
 
 const decodeToolArguments = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 
-class PiTranscriptWriteError extends Schema.TaggedError<PiTranscriptWriteError>()("PiTranscriptWriteError", {
-  cause: Schema.Defect(),
-}) {}
-
-const appendPiEntry = <A>(append: () => PromiseLike<A>) =>
-  Effect.tryPromise({ try: append, catch: (cause) => new PiTranscriptWriteError({ cause }) });
-
 function safeParseToolArgs(tc: ToolCallInvocation): JsonObject {
   const rawJson =
     typeof tc.argumentsJson === "string" && tc.argumentsJson.length > 0
@@ -158,13 +153,14 @@ function formatUserMessageContent(msg: StoredMessage): string {
   return textParts.join("\n");
 }
 
-const importLegacyTranscriptEffect = Effect.fn("PiTranscript.importLegacyTranscript")(function*(
+/** Imports messages and preserves assistant tool-call and tool-result pairing. */
+export async function importLegacyTranscriptToPi(
   tx: Tx,
   conversationId: ConversationId,
   legacyCompaction: LegacyCompactionRow | null,
   legacyMessages: readonly StoredMessage[],
   modelRef: ModelRef,
-): Effect.fn.Return<{ importedEntries: number; maxLegacySeq: number; importedMeta: ImportedEntryMeta[] }, PiTranscriptWriteError> {
+): Promise<{ importedEntries: number; maxLegacySeq: number; importedMeta: ImportedEntryMeta[] }> {
   let importedEntries = 0;
   let maxLegacySeq = legacyCompaction?.upToSeq ?? 0;
   const importedMeta: ImportedEntryMeta[] = [];
@@ -179,11 +175,11 @@ const importLegacyTranscriptEffect = Effect.fn("PiTranscript.importLegacyTranscr
     }
   };
 
-  const appendAssistant = Effect.fnUntraced(function*(
+  const appendAssistant = async (
     msg: StoredMessage,
     content: AssistantMessage["content"],
     stopReason: "stop" | "toolUse",
-  ) {
+  ) => {
     const assistantMsg: AssistantMessage = {
       role: "assistant",
       content,
@@ -192,14 +188,14 @@ const importLegacyTranscriptEffect = Effect.fn("PiTranscript.importLegacyTranscr
       model: modelRef.modelId,
       usage: ZERO_USAGE,
       stopReason,
-      timestamp: msg.createdAt || (yield* Clock.currentTimeMillis),
+      timestamp: msg.createdAt || Date.now(),
     };
-    const appended = yield* appendPiEntry(() => tx.appendEntry(AssistantEntry, conversationId, {
+    const appended = await tx.appendEntry(AssistantEntry, conversationId, {
       model: [assistantMsg],
-    }));
+    });
     recordMeta(appended.id, msg);
     importedEntries++;
-  });
+  };
 
   if (legacyCompaction) {
     const trimmedSummary = legacyCompaction.summary.trim();
@@ -207,18 +203,18 @@ const importLegacyTranscriptEffect = Effect.fn("PiTranscript.importLegacyTranscr
       const summaryMsg: UserMessage = {
         role: "user",
         content: wrapCompactionSummary(trimmedSummary),
-        timestamp: legacyCompaction.createdAt || (yield* Clock.currentTimeMillis),
+        timestamp: legacyCompaction.createdAt || Date.now(),
       };
-      yield* appendPiEntry(() => tx.appendEntry(CompactionEntry, conversationId, {
+      await tx.appendEntry(CompactionEntry, conversationId, {
         head: "self",
         model: [summaryMsg],
         data: { reason: "manual" },
-      }));
+      });
       importedEntries++;
     } else {
-      yield* appendPiEntry(() => tx.appendEntry(ResetEntry, conversationId, {
+      await tx.appendEntry(ResetEntry, conversationId, {
         head: "self",
-      }));
+      });
       importedEntries++;
     }
   }
@@ -235,7 +231,7 @@ const importLegacyTranscriptEffect = Effect.fn("PiTranscript.importLegacyTranscr
       const userMsg: UserMessage = {
         role: "user",
         content: formatUserMessageContent(msg),
-        timestamp: msg.createdAt || (yield* Clock.currentTimeMillis),
+        timestamp: msg.createdAt || Date.now(),
       };
       const entryData: JsonObject = {};
       if (msg.runId) entryData.runId = msg.runId;
@@ -246,14 +242,14 @@ const importLegacyTranscriptEffect = Effect.fn("PiTranscript.importLegacyTranscr
         entryData.meta = JSON.parse(JSON.stringify(msg.content.meta)) as JsonValue;
       }
       if (Object.keys(entryData).length > 0) {
-        yield* appendPiEntry(() => tx.appendEntry(CamelRunUserEntry, conversationId, {
+        await tx.appendEntry(CamelRunUserEntry, conversationId, {
           model: [userMsg],
           data: entryData,
-        }));
+        });
       } else {
-        yield* appendPiEntry(() => tx.appendEntry(UserEntry, conversationId, {
+        await tx.appendEntry(UserEntry, conversationId, {
           model: [userMsg],
-        }));
+        });
       }
       importedEntries++;
       continue;
@@ -263,7 +259,7 @@ const importLegacyTranscriptEffect = Effect.fn("PiTranscript.importLegacyTranscr
       const rawCalls = msg.content.toolCalls ?? [];
       if (rawCalls.length === 0) {
         const text = (msg.content.text ?? "").toWellFormed();
-        yield* appendAssistant(msg, [{ type: "text", text }], "stop");
+        await appendAssistant(msg, [{ type: "text", text }], "stop");
         continue;
       }
 
@@ -296,7 +292,7 @@ const importLegacyTranscriptEffect = Effect.fn("PiTranscript.importLegacyTranscr
       }
 
       if (contentBlocks.length > 0) {
-        yield* appendAssistant(msg, contentBlocks, pairedCalls.length > 0 ? "toolUse" : "stop");
+        await appendAssistant(msg, contentBlocks, pairedCalls.length > 0 ? "toolUse" : "stop");
       }
 
       for (const resMsg of pairedResults) {
@@ -315,12 +311,12 @@ const importLegacyTranscriptEffect = Effect.fn("PiTranscript.importLegacyTranscr
           toolName: resMsg.content.toolName || "tool",
           content: [{ type: "text", text: textParts.join("\n") }],
           isError: Boolean(resMsg.content.isError),
-          timestamp: resMsg.createdAt || (yield* Clock.currentTimeMillis),
+          timestamp: resMsg.createdAt || Date.now(),
         };
-        const appended = yield* appendPiEntry(() => tx.appendEntry(ToolResultEntry, conversationId, {
+        const appended = await tx.appendEntry(ToolResultEntry, conversationId, {
           model: [toolResultMsg],
           data: { diagnostics: [] },
-        }));
+        });
         recordMeta(appended.id, resMsg);
         importedEntries++;
       }
@@ -328,22 +324,6 @@ const importLegacyTranscriptEffect = Effect.fn("PiTranscript.importLegacyTranscr
   }
 
   return { importedEntries, maxLegacySeq, importedMeta };
-});
-
-/**
- * Imports legacy or previously exported messages into a `pi-durable` conversation
- * with strict assistant toolCall / toolResult pairing so provider transcripts stay valid.
- */
-export function importLegacyTranscriptToPi(
-  tx: Tx,
-  conversationId: ConversationId,
-  legacyCompaction: LegacyCompactionRow | null,
-  legacyMessages: readonly StoredMessage[],
-  modelRef: ModelRef,
-): Promise<{ importedEntries: number; maxLegacySeq: number; importedMeta: ImportedEntryMeta[] }> {
-  return Effect.runPromise(importLegacyTranscriptEffect(tx, conversationId, legacyCompaction, legacyMessages, modelRef).pipe(
-    Effect.mapError(error => error.cause),
-  ));
 }
 
 export function wrapCompactionSummary(summary: string): string {
@@ -367,12 +347,12 @@ export function unwrapCompactionSummary(raw: string): string {
 }
 
 /** Copies entries into the fork's transaction, resolving heads that point to a previously seeded page. */
-export const copyEntriesEffect = Effect.fn("PiTranscript.copyEntries")(function*(
+export async function copyEntries(
   tx: Tx,
   conversationId: ConversationId,
   entries: readonly EntryRecord[],
   resolveHead?: (sourceId: number) => number | undefined,
-): Effect.fn.Return<Map<number, number>, PiTranscriptWriteError> {
+): Promise<Map<number, number>> {
   const idMap = new Map<number, EntryId>();
   const numIdMap = new Map<number, number>();
   for (const entry of entries) {
@@ -387,18 +367,18 @@ export const copyEntriesEffect = Effect.fn("PiTranscript.copyEntries")(function*
         head = mapped ?? (earlier === undefined ? "self" : (earlier as unknown as EntryId));
       }
     }
-    const appended = yield* appendPiEntry(() => tx.appendEntry(conversationId, {
+    const appended = await tx.appendEntry(conversationId, {
       kind: entry.kind,
       ...(entry.model !== undefined ? { model: entry.model } : {}),
       ...(entry.data !== undefined ? { data: entry.data as JsonValue } : {}),
       ...(head !== undefined ? { head } : {}),
       ...(entry.edits !== undefined ? { edits: entry.edits } : {}),
-    }));
+    });
     idMap.set(Number(entry.id), appended.id);
     numIdMap.set(Number(entry.id), Number(appended.id));
   }
   return numIdMap;
-}, Effect.mapError((error: PiTranscriptWriteError) => error.cause));
+}
 
 function extractTextContent(
   content: string | readonly (TextContent | ImageContent)[],
