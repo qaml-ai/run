@@ -2,7 +2,7 @@
 
 `terraform-provider-camelrun/` is a Terraform provider (HashiCorp `terraform-plugin-framework`, Terraform 1.11+) for
 camelRun's `/v2` API, so an account's agents and their setup can be managed as code. Source address
-`camelai/camelrun`; it is not on the Terraform Registry yet.
+`qaml-ai/camelrun`, published to the Terraform Registry from the `qaml-ai/terraform-provider-camelrun` mirror.
 
 - **Resources:** `camelrun_agent` (every field of `PUT /v2/agents/:key`: model, instructions, builtins, tools, MCP
   servers, network and workspace policy, sandbox size, packages and setup, history, dreaming, browser, search and the

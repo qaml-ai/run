@@ -20,9 +20,9 @@ import (
 // RegistryNamespace is the Terraform Registry namespace the provider is published under. The founder has not chosen
 // it yet (see README.md, "Publishing"): it must be the GitHub organization that owns the
 // `terraform-provider-camelrun` repository the Registry reads.
-const RegistryNamespace = "camelai"
+const RegistryNamespace = "qaml-ai"
 
-// RegistryAddress is the provider's source address: `source = "camelai/camelrun"` in required_providers.
+// RegistryAddress is the provider's source address: `source = "qaml-ai/camelrun"` in required_providers.
 const RegistryAddress = "registry.terraform.io/" + RegistryNamespace + "/camelrun"
 
 const (

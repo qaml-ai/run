@@ -15,7 +15,7 @@ Manage [camelRun](https://run.camelai.com) agents, definitions, skills, repos, w
 terraform {
   required_providers {
     camelrun = {
-      source  = "camelai/camelrun"
+      source  = "qaml-ai/camelrun"
       version = "~> 0.1"
     }
   }
