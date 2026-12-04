@@ -54,7 +54,13 @@
 #     (a rename, so instant) into the fresh tree; npm ci runs only when that key is new on the sprite. The Go module
 #     and build caches and the npm cache are kept in /tmp/pool too (separate ones for --root). /tmp is the sprite's
 #     local disk: its root disk is a network device whose synced writes took ~0.5 s each on a used pool sprite
-#     (0.6 ms on /tmp). If /tmp is ever wiped, the caches are rebuilt.
+#     (0.6 ms on /tmp), and heavy writes to it (a cold Go build's work files) wedged sprites. Go's work files
+#     (GOTMPDIR) go in the run's directory. If /tmp is ever wiped, the caches are rebuilt.
+#   Disk: /tmp (20 GB) also holds the sprite's own plumbing, so a full /tmp takes the sprite down. Each run first
+#     clears what earlier runs' tests left in /tmp, then makes sure SPRITE_DISK_MIN_MB is free (pruning, in order: the
+#     trash, Go build caches over 2 GB, all but the newest cached node_modules per directory, unused Docker images,
+#     every cache), or ends with 73; while the command runs, it is stopped (73) if free space falls under
+#     SPRITE_DISK_STOP_MB.
 #     Docker with Buildx is set up once per sprite. Packages and Docker are set up on a sprite's first run.
 #   The job runs detached on the sprite (it survives a dropped connection) and holds it awake with a Sprites task;
 #   its output streams back by long polls. Ctrl-C stops it.
@@ -63,11 +69,13 @@
 # are kept out of the tree even when tracked, and no token or environment of this machine is sent.
 #
 # Exit status: the command's; 75 when no sprite came free in SPRITE_WAIT_MINUTES; 69 when contact was lost or the job
-# vanished (a sprite restart); 2 for a usage error.
+# vanished (a sprite restart); 73 when the sprite's /tmp had too little free space (see Disk); 2 for a usage error.
 #
 # Settings: SPRITE_ORG (camelai), SPRITE_POOL (24), SPRITE_SKIP (rt-pool-2: sprites never used), SPRITE_LEASE_STALE
 # (300: for a claimed lease whose job has not started), SPRITE_WAIT_MINUTES (30), SPRITE_TEST_HOURS (2: the command's
-# time limit), SPRITE_LOST_MINUTES (10), SPRITE_NM_KEEP (3: node_modules versions kept per directory on a sprite).
+# time limit), SPRITE_LOST_MINUTES (10), SPRITE_NM_KEEP (3: node_modules versions kept per directory on a sprite),
+# SPRITE_DISK_MIN_MB (4096: free space on /tmp a run starts with), SPRITE_DISK_STOP_MB (1024: free space under which
+# the command is stopped).
 set -euo pipefail
 
 org=${SPRITE_ORG:-camelai}
@@ -79,6 +87,8 @@ wait_s=$(( ${SPRITE_WAIT_MINUTES:-30} * 60 ))
 lost_s=$(( ${SPRITE_LOST_MINUTES:-10} * 60 ))
 hours=${SPRITE_TEST_HOURS:-2}
 nm_keep=${SPRITE_NM_KEEP:-3}
+disk_min=${SPRITE_DISK_MIN_MB:-4096}
+disk_stop=${SPRITE_DISK_STOP_MB:-1024}
 state=${XDG_STATE_HOME:-$HOME/.local/state}/sprite-test
 mkdir -p "$state/hints"
 
@@ -212,6 +222,10 @@ exec > "$R.log" 2>&1 < /dev/null
 export TERM=dumb
 # Caches on the local disk: the root disk is a network device whose synced writes take ~0.5 s on a used sprite.
 export GOCACHE=$P/go-build GOMODCACHE=$P/go-mod npm_config_cache=$P/npm-cache
+# Go's work files too (every compiled package, every linked test binary: ~200 MB each for a Terraform provider), in
+# this run's directory, so they go with it. Written to the root disk they wedged sprites: its writes failed with I/O
+# errors and the sprite stopped answering ("503 Storage not ready", 2026-12-04).
+export GOTMPDIR=$W/go-tmp; mkdir -p "$GOTMPDIR"
 mine() { [ "$(cut -d' ' -f1 ~/lease/owner 2>/dev/null)" = "$lease" ]; }
 say() { echo "== $*"; }
 # Hold the sprite awake (it pauses soon after the last exec ends otherwise) and keep the lease's mtime fresh (what the
@@ -270,8 +284,45 @@ done
 find "$P/runs" -type f -mtime +3 -delete 2>/dev/null
 # The first version of this door kept these on the root disk.
 for old in work nm trash runs; do [ ! -d "$S/$old" ] || mv "$S/$old" "$S/old-$old.$$"; done
+# The conformance job once linked its Go binaries here, on the root disk.
+[ ! -d "$HOME/.cache/conformance-gotmp" ] || mv "$HOME/.cache/conformance-gotmp" "$S/old-gotmp.$$"
 (rm -rf "$S"/old-* >/dev/null 2>&1 &)
+# What earlier runs' tests left in /tmp (temp dirs, databases, compile caches: GBs within a day) goes too: the lease
+# owns the sprite, so nothing older than an hour there is in use. The pool's own directories and Docker's stay.
+find /tmp -mindepth 1 -maxdepth 1 -mmin +60 ! -name pool ! -name sprite-docker ! -name 'lost+found' ! -name '.*' 2>/dev/null \
+  | while read -r t; do mv "$t" "$P/trash/tmp.$$.$(basename "$t")" 2>/dev/null || sudo -n mv "$t" "$P/trash/tmp.$$.$(basename "$t")" 2>/dev/null; done
 (ionice -c3 nice -n19 sudo -n rm -rf "$P"/trash/* >/dev/null 2>&1 || rm -rf "$P"/trash/* >/dev/null 2>&1 &)
+
+# Disk: /tmp is the sprite's local disk, and the sprite's own plumbing (its API socket, resolv.conf) lives on the same
+# device: when it fills up the sprite stops answering until someone frees it (rt-pool-9, 2026-12-04). So a run starts
+# only with disk_min MB free, pruning caches (cheapest to rebuild first) to get there, and its command is stopped if
+# free space falls under disk_stop MB (exit 73, with a message saying so).
+disk_free() { df -Pm /tmp | awk 'NR == 2 { print $4 }'; }
+size_mb() { if [ -e "$1" ]; then du -sm "$1" 2>/dev/null | cut -f1; else echo 0; fi; }
+make_room() {
+  local need=$1 slug
+  [ "$(disk_free)" -lt "$need" ] || return 0
+  say "only $(disk_free) MB free on /tmp (this run wants $need): pruning caches"
+  sudo -n rm -rf "$P"/trash/* 2>/dev/null || rm -rf "$P"/trash/* 2>/dev/null
+  [ "$(disk_free)" -lt "$need" ] || return 0
+  for c in "$P/go-build" "$P/root/go-build"; do
+    [ "$(size_mb "$c")" -lt 2048 ] || { say "removing the Go build cache $c ($(size_mb "$c") MB)"; sudo -n rm -rf "$c" 2>/dev/null || rm -rf "$c"; }
+  done
+  [ "$(disk_free)" -lt "$need" ] || return 0
+  for slug in $(ls "$P/nm" 2>/dev/null | sed 's/@.*//' | sort -u); do
+    ls -dt "$P/nm/$slug@"* 2>/dev/null | tail -n +2 | while read -r old; do say "removing cached $(basename "$old")"; rm -rf "$old"; done
+  done
+  [ "$(disk_free)" -lt "$need" ] || return 0
+  if timeout -k 2 10 docker info >/dev/null 2>&1; then
+    say "removing unused Docker images"; timeout -k 2 300 docker system prune -af >/dev/null 2>&1
+  fi
+  [ "$(disk_free)" -lt "$need" ] || return 0
+  sudo -n rm -rf "$P/go-build" "$P/root/go-build" "$P/go-mod" "$P/root/go-mod" "$P/npm-cache" 2>/dev/null
+  [ "$(disk_free)" -lt "$need" ]  || return 0
+  say "only $(disk_free) MB free on /tmp after pruning every cache (need $need): not starting here; du -xsh /tmp/* on $(hostname) says what holds it"
+  return 1
+}
+make_room "$disk_min" || finish 73
 
 # Once per sprite (again when provision_version changes): packages, and Docker with Buildx (dockerd as a sprite-env service; see docker_setup).
 provision_version=3
@@ -322,7 +373,19 @@ say "ready in ${SECONDS}s on $(hostname)"
 setsid "${run[@]}" & cmd=$!
 # The command's process group holds the lease too: should this job die, the sprite is not free until it ends.
 ! mine || echo "$cmd" > ~/lease/cmd
+# The disk guard: stop the command before /tmp fills up and takes the sprite down with it.
+(while kill -0 "$cmd" 2>/dev/null; do
+   f=$(disk_free)
+   if [ -n "$f" ] && [ "$f" -lt "$disk_stop" ]; then
+     say "stopping the command: /tmp is nearly full ($f MB free, under $disk_stop); the sprite stops answering when it fills"
+     touch "$R.diskfull"; kill -TERM -- "-$cmd" 2>/dev/null; sleep 5; kill -KILL -- "-$cmd" 2>/dev/null; break
+   fi
+   sleep 5
+ done) &
+guard=$!
 wait "$cmd"; code=$?
+kill "$guard" 2>/dev/null
+[ ! -e "$R.diskfull" ] || code=73
 finish "$code"
 EOF
 
@@ -628,8 +691,8 @@ command_q=$(printf '%q ' "$@")
 make_job() {
   local job
   job=$(
-  printf 'id=%s lease=%s dir=%s hours=%s nm_keep=%s root=%s docker=%s deps=%s\n' \
-    "$(q "$id")" "$(q "$lease")" "$(q "$run_dir")" "$(q "$hours")" "$(q "$nm_keep")" "$root" "$docker" "$deps"
+  printf 'id=%s lease=%s dir=%s hours=%s nm_keep=%s disk_min=%s disk_stop=%s root=%s docker=%s deps=%s\n' \
+    "$(q "$id")" "$(q "$lease")" "$(q "$run_dir")" "$(q "$hours")" "$(q "$nm_keep")" "$(q "$disk_min")" "$(q "$disk_stop")" "$root" "$docker" "$deps"
   printf 'setup=%s\ncommand=%s\nenvs=%s\npulls=%s\n' "$(q "$setup")" "$(q "$command_q")" "$(q "$env_b64")" "$(q "$pull_q")"
   printf '%s\n%s\n' "$DOCKER" "$JOB"
   )

@@ -54,6 +54,9 @@ async function main() {
       GOFLAGS: process.env.GOFLAGS ?? "",
       GOTOOLCHAIN: process.env.GOTOOLCHAIN ?? "auto",
       GOPROXY: process.env.GOPROXY ?? "",
+      // Where go links each package's test binary (the whole provider, ~200 MB): scripts/sprite-test points it at the
+      // run's directory on a pool sprite's local disk.
+      GOTMPDIR: process.env.GOTMPDIR ?? "",
       TF_ACC: "1",
       // The organization is a throwaway tenant: the organization-level tests (webhooks) may archive what they make.
       TF_ACC_ADMIN: "1",
@@ -64,8 +67,7 @@ async function main() {
       ANTHROPIC_API_KEY: w.tenantKey,
       TF_ACC_ORGANIZATION_ID: w.organizationId,
     };
-    // Each package's test binary is the whole provider (~200 MB) and they are linked under GOTMPDIR: keep that off a
-    // small /tmp (a pool sprite's) when CONFORMANCE_GOTMPDIR names a roomier disk.
+    // CONFORMANCE_GOTMPDIR overrides it, for a machine whose default temp directory is too small for those binaries.
     if (process.env.CONFORMANCE_GOTMPDIR) {
       mkdirSync(process.env.CONFORMANCE_GOTMPDIR, { recursive: true });
       env.GOTMPDIR = process.env.CONFORMANCE_GOTMPDIR;

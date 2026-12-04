@@ -33,7 +33,7 @@ jobs=(
   "v2-typecheck|v2||npm run typecheck && npm run check:config"
   "v2-bundles|v2||(cd .. && npm run build:console) && npm run build:worker && npm run build:ingress && npm run build:svg-renderer && npm run build:codemode-sandbox && npm run build:self-host && $xdg npx wrangler deploy --dry-run -c worker/wrangler.production.jsonc --outdir dist/worker-prod && n=\$(find dist/worker dist/worker-prod -name '*.wasm' | wc -l) && echo \"worker wasm count: \$n\" && test \"\$n\" -eq 0"
   "sdk|.||(cd v2/sdk && npm run build && npm test) && npm --prefix packages/cli test"
-  "conformance|conformance|--env CONFORMANCE_GOTMPDIR=/home/sprite/.cache/conformance-gotmp|npm run ci"
+  "conformance|conformance||npm run ci"
   "tf-provider|terraform-provider-camelrun||test -z \"\$(gofmt -l .)\" && go vet ./... && go test ./... && TF_ACC=1 go test ./internal/provider -run TestAcc -count=1 -timeout 30m"
 )
 add_shards() {
