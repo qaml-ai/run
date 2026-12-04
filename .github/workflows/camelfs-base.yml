@@ -1,0 +1,48 @@
+name: camelFS base image
+
+# Builds v2/camelfsd/Dockerfile.cf-base and publishes it to ghcr.io/qaml-ai/camelfs-base. Run it by hand after changing
+# the base; then pin the digest it prints in v2/camelfsd/Dockerfile.cf-container (FROM ...@sha256:<digest>). The package
+# must be public: self-hosted deployments build Dockerfile.cf-container from it.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: camelfs-base
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build and push
+        id: push
+        run: |
+          image=ghcr.io/qaml-ai/camelfs-base
+          tag="$image:$(date -u +%Y%m%d)-${GITHUB_SHA::12}"
+          docker build --platform linux/amd64 -f v2/camelfsd/Dockerfile.cf-base -t "$tag" v2/camelfsd
+          docker push "$tag"
+          digest=$(docker inspect --format '{{index .RepoDigests 0}}' "$tag")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          {
+            echo "### camelFS base published"
+            echo
+            echo "Tag: \`$tag\`"
+            echo
+            echo "Pin it in \`v2/camelfsd/Dockerfile.cf-container\`:"
+            echo
+            echo '```'
+            echo "FROM $digest"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
