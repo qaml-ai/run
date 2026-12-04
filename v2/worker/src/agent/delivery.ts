@@ -8,6 +8,7 @@ import type { ChannelRunEvent } from "../channels/types.ts";
 import { ApiError, extractApiError, type AgentConfig, type QueueMessagePayload } from "../types.ts";
 import { deliverChannelReplyMessage, deliverCmaWebhookMessage, deliverWebhookMessage, OPT_IN_WEBHOOK_EVENTS, WebhookRetryableError, webhookSubscribes } from "../webhooks.ts";
 import { recordCriticalSignal } from "../critical-signal.ts";
+import { appWebhookBackoffMs } from "../lib/retry-schedules.ts";
 
 /** Non-required outbox deliveries (run-terminal webhooks, channel replies) are dropped after this many attempts (~25 min). */
 export const APP_WEBHOOK_MAX_ATTEMPTS = 12;
@@ -435,7 +436,7 @@ export async function deliverDueAppWebhooks(t: Agent, now: number, stopping: () 
         } else {
           console.warn({ message: "App turn webhook delivery retry", ...delivery });
         }
-        const backoffDelay = 1_000 * 2 ** Math.min(attempts, 8);
+        const backoffDelay = appWebhookBackoffMs(attempts);
         const retryAfterMs =
           error instanceof WebhookRetryableError && error.retryAfterMs !== undefined
             ? error.retryAfterMs
