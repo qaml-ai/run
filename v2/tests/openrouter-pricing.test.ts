@@ -133,3 +133,34 @@ test("catalogued ids never touch the network", async () => {
   await admit("azure/gpt-6.1-terra");
   assert.equal(fetchCalls, 0);
 });
+
+test("a models response that never ends is capped, not buffered without bound; an error body is cancelled", async (t) => {
+  const warnings: string[] = [];
+  t.mock.method(console, "warn", (...args: unknown[]) => void warnings.push(args.map(String).join(" ")));
+  let cancelled = false;
+  const chunk = new Uint8Array(1024 * 1024).fill(32);
+  globalThis.fetch = (async () =>
+    new Response(new ReadableStream<Uint8Array>({ pull: (c) => c.enqueue(chunk), cancel: () => void (cancelled = true) }), {
+      headers: { "content-type": "application/json" },
+    })) as typeof fetch;
+  const { ensureOpenRouterPrices } = await import("../worker/src/pi/openrouter-prices.ts");
+  await ensureOpenRouterPrices();
+  assert.equal(cancelled, true, "the endless body is cancelled at the cap");
+  assert.equal(hasKnownModelPrice("openrouter/acme/new-model-1"), false);
+  assert.match(warnings.join("\n"), /openrouter models: body is larger than \d+ bytes/);
+
+  resetOpenRouterPriceCache();
+  warnings.length = 0;
+  cancelled = false;
+  globalThis.fetch = (async () =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start: (c) => c.enqueue(new TextEncoder().encode('{"error":{"message":"Rate limit exceeded"}}')),
+        cancel: () => void (cancelled = true),
+      }),
+      { status: 429 },
+    )) as typeof fetch;
+  await ensureOpenRouterPrices();
+  assert.equal(cancelled, true, "the error body is released, not left open");
+  assert.match(warnings.join("\n"), /openrouter models: HTTP 429: Rate limit exceeded/);
+});

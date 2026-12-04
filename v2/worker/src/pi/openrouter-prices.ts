@@ -12,6 +12,8 @@
  * when present, else tokens x this table. See `buildBillingUsageEvent` in extensions.ts.
  */
 
+import { fetchChecked } from "../lib/reliable.ts";
+
 export interface DynamicOpenRouterPrice {
   input: number;
   output: number;
@@ -29,6 +31,8 @@ const CACHE_KEY = "https://camelrun-cache.internal/openrouter-models-v1";
 const REFRESH_MS = 6 * 60 * 60 * 1000;
 const RETRY_AFTER_FAILURE_MS = 5 * 60 * 1000;
 const FETCH_TIMEOUT_MS = 8000;
+/** The models list is a few MB; this bounds what one refresh can buffer. */
+const MAX_TABLE_BYTES = 32 * 1024 * 1024;
 const CACHE_MAX_AGE_S = 7 * 24 * 60 * 60;
 
 /** How OpenRouter's live list prices a model id: 0 in and out, a positive price, or -1 / missing (variable). */
@@ -151,12 +155,14 @@ async function refresh(): Promise<void> {
   if (memo && Date.now() - memo.fetchedAt < REFRESH_MS) return;
   if (Date.now() < nextAttemptAt) return;
   try {
-    const res = await fetch(MODELS_URL, {
-      headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    // Status before body, one deadline for both, the body capped, an error body read only briefly (FetchError).
+    const res = await fetchChecked(MODELS_URL, {
+      timeoutMs: FETCH_TIMEOUT_MS,
+      maxBytes: MAX_TABLE_BYTES,
+      label: "openrouter models",
+      init: { headers: { accept: "application/json" } },
     });
-    if (!res.ok) throw new Error(`openrouter models ${res.status}`);
-    const { models, listed } = parseTable(await res.json());
+    const { models, listed } = parseTable(res.json());
     if (Object.keys(models).length === 0) throw new Error("openrouter models: empty table");
     memo = { fetchedAt: Date.now(), models, listed };
     nextAttemptAt = 0;
