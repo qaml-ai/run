@@ -1,4 +1,5 @@
 import { CREDENTIAL_PROVIDER_PREFIX, validateCredentialRecordUpsert } from "./browser-session/origin-credentials.ts";
+import { checkSpeedAlert } from "./speed.ts";
 import { SVG_RENDER_LIMITS } from "../../svg-renderer/limits.ts";
 import { redactAgentConfigFields, redactDefinition, restoreDefinitionForWrite } from "./lib/redact.ts";
 import {
@@ -3264,7 +3265,7 @@ export default {
   },
   // The canary and analytics alerts (`canary.ts`), the new-customer signup and first-API-run alerts
   // (`new-customer-alerts.ts`) and the ops rollup (`ops-rollup.ts`) every tick, and once an hour (the tick in the first
-  // quarter of the hour) the new-customer failure alert (`customer-health.ts`); only the production config has the
+  // quarter of the hour) the new-customer failure alert (`customer-health.ts`) and the speed alert (`speed.ts`); only the production config has the
   // cron trigger.
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     const hourly = new Date(controller.scheduledTime).getUTCMinutes() < 15;
@@ -3275,6 +3276,8 @@ export default {
           console.error(JSON.stringify({ event: "customer_attention_monitor_crashed", error: error instanceof Error ? error.message : String(error) }));
         })
         : undefined,
+      // The speed alert (`speed.ts`): p90 time to first tool over the last hour.
+      hourly ? checkSpeedAlert(env, controller.scheduledTime) : undefined,
       runNewCustomerAlerts(env, controller.scheduledTime).catch((error: unknown) => {
         console.error(JSON.stringify({ event: "new_customer_alerts_crashed", error: error instanceof Error ? error.message : String(error) }));
       }),

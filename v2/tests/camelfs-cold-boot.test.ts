@@ -229,6 +229,30 @@ describe("camelRun v2 workspace cold boot", () => {
     assert.equal((await vmsOf(t.repo.lineage)).find((v) => v.vmId === roVm)?.state, "stopped");
   });
 
+  it("records each run's speed: boot source, VM boot, time to first tool and first token", { timeout: 120_000 }, async () => {
+    type Speed = { vmBootMs?: number; firstToolMs?: number; firstTokenMs?: number; vmBootSource?: string };
+    const t = await bashAgent("cold-speed");
+    const first = await t.agent.run(`[CALL:bash {"command":"echo speed-ok"}]`);
+    assert.match(first.text, /speed-ok/);
+    const u1 = first.usage as typeof first.usage & Speed;
+    assert.equal(u1.vmBootSource, "image", "a fresh agent's first command boots from the image");
+    assert.ok((u1.vmBootMs ?? 0) > 0, `vmBootMs ${u1.vmBootMs}`);
+    assert.ok(typeof u1.firstTokenMs === "number" && u1.firstTokenMs >= 0, `firstTokenMs ${u1.firstTokenMs}`);
+    assert.ok(typeof u1.firstToolMs === "number" && u1.firstToolMs >= u1.firstTokenMs!, `firstToolMs ${u1.firstToolMs} after firstTokenMs ${u1.firstTokenMs}`);
+
+    const second = await t.agent.run(`[CALL:bash {"command":"echo again-ok"}]`);
+    assert.match(second.text, /again-ok/);
+    const u2 = second.usage as typeof second.usage & Speed;
+    assert.equal(u2.vmBootSource, "warm", "the next run's command finds the VM running");
+    assert.equal(u2.vmBootMs ?? 0, 0);
+
+    const chat = await t.agent.run("Just say hello.");
+    const u3 = chat.usage as typeof chat.usage & Speed;
+    assert.equal(u3.vmBootSource, undefined, "a run with no command has no boot source");
+    assert.equal(u3.firstToolMs, undefined);
+    assert.ok(typeof u3.firstTokenMs === "number" && u3.firstTokenMs >= 0, `firstTokenMs ${u3.firstTokenMs}`);
+  });
+
   it("stops an idle VM at its idle timeout, and the next command boots a new one from the committed files", { timeout: 120_000 }, async () => {
     const t = await bashAgent("cold-idle");
     assert.match((await t.agent.run(`[CALL:bash {"command":"export KEEP=same-shell && echo kept > k.txt && echo first-ok"}]`)).text, /first-ok/);

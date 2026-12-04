@@ -175,7 +175,53 @@ export interface AdminHealth {
   };
   checks: AdminCheck[];
   nodes: AdminNode[];
+  /** Production speed from Analytics Engine (v2/worker/src/speed.ts); `available: false` says why it is missing. */
+  speed?: AdminSpeed;
 }
+
+/** p50/p90/p99 in ms over `runs` (Analytics-Engine-weighted); null percentiles when there were none. */
+export interface AdminSpeedStat {
+  runs: number;
+  p50_ms: number | null;
+  p90_ms: number | null;
+  p99_ms: number | null;
+}
+
+export interface AdminSpeedGroup extends AdminSpeedStat {
+  /** image, snapshot, warm, unknown, or none (the run ran no command). */
+  boot_source: string;
+  /** The instance type that ran most of the run's VM time; "" without a VM. */
+  sandbox_size: string;
+}
+
+export interface AdminSpeedMetric {
+  all: AdminSpeedStat;
+  by_boot_source_and_size: AdminSpeedGroup[];
+}
+
+export type AdminSpeedWindowKey = "1h" | "24h" | "7d";
+
+export interface AdminSpeedWindow {
+  /** VM boot wait of runs that ran a command (warm: the VM was already up). */
+  boot: AdminSpeedMetric;
+  /** Run start to the first tool call it started. */
+  first_tool: AdminSpeedMetric;
+  /** Run start to the first model output (text, thinking or a tool call). */
+  first_token: AdminSpeedMetric;
+  /** The canary's fresh agent: create to its first command finishing its boot and starting (completed checks only). */
+  canary_create_to_first_command: AdminSpeedStat & { failed: number };
+}
+
+export type AdminSpeed =
+  | {
+    available: true;
+    dataset: string;
+    /** Run events carry these columns from 2026-12-04 (`blob15 != ''`); older runs are not counted. */
+    since: string;
+    windows: Record<AdminSpeedWindowKey, AdminSpeedWindow>;
+    alert: { first_tool_p90_threshold_ms: number; min_runs: number };
+  }
+  | { available: false; reason: string };
 
 export type McpClientKind = "chatgpt" | "codex" | "claude" | "other";
 

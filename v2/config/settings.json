@@ -1512,7 +1512,9 @@
     {
       "name": "STRIPE_AUTO_TOP_UP",
       "kind": "var",
-      "workers": ["api"],
+      "workers": [
+        "api"
+      ],
       "required": "optional",
       "feature": "billing",
       "default": null,
@@ -2222,6 +2224,42 @@
       "default": "85bbd288051330fb51ee1c86031a299b",
       "doc": "v2/docs/MONITORING.md#analytics-alerts",
       "note": "Cloudflare account whose Analytics Engine the analytics alerts query"
+    },
+    {
+      "name": "SPEED_ALERT_FIRST_TOOL_P90_MS",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "internal",
+      "feature": "monitoring",
+      "default": "20000",
+      "doc": "v2/docs/MONITORING.md#speed",
+      "note": "The hourly speed alert pages when the last hour's p90 time from run start to first tool call is above this many ms"
+    },
+    {
+      "name": "SPEED_ALERT_MIN_RUNS",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "internal",
+      "feature": "monitoring",
+      "default": "5",
+      "doc": "v2/docs/MONITORING.md#speed",
+      "note": "Runs with a tool call the hour needs before the speed alert judges its p90"
+    },
+    {
+      "name": "CANARY_FIRST_COMMAND_MINUTES",
+      "kind": "var",
+      "workers": [
+        "api"
+      ],
+      "required": "internal",
+      "feature": "monitoring",
+      "default": "15",
+      "doc": "v2/docs/MONITORING.md#speed",
+      "note": "How often the canary creates a fresh agent and times create to first command: 15, 30, 60 or off"
     }
   ]
 }

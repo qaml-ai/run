@@ -225,6 +225,13 @@ export function buildExecutionEnv(t: Engine, opts?: {
       if (bootMs > 0) tracker.usage.vmBootMs = (tracker.usage.vmBootMs ?? 0) + bootMs;
       t.persistTrackerProgress(tracker);
     },
+    onVmReady: (bootSource) => {
+      // The run's first command decides (RunUsage.vmBootSource); later commands of the run are warm by then.
+      const tracker = t.getOrRehydrateActiveTracker();
+      if (!tracker || tracker.usage.vmBootSource) return;
+      tracker.usage.vmBootSource = bootSource;
+      t.persistTrackerProgress(tracker);
+    },
   });
 }
 

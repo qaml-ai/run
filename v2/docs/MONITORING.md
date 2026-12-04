@@ -275,6 +275,58 @@ WHERE timestamp >= NOW() - INTERVAL '1' DAY AND blob1 IN ('critical_signal', 'mo
 GROUP BY signal, tenant, detail ORDER BY n DESC LIMIT 100
 ```
 
+## Speed
+
+How fast a run gets going, as a tracked number (`worker/src/speed.ts`).
+
+**What every run records.** Each terminal run event in Analytics Engine (`run_completed`, `run_failed`,
+`run_cancelled` in `camelrun_runs_prod`) carries, from 2026-12-04:
+
+| Column | Meaning |
+| --- | --- |
+| `double12` | `vmBootMs`: time the run's commands waited for VMs to boot |
+| `double13` | `environmentWaitMs`: time they waited for the sandbox environment's build |
+| `double14` | `firstToolMs`: run start to the first tool call it started; `-1` if it made none |
+| `double15` | `firstTokenMs`: run start to the first model output (text, thinking or a tool call); `-1` if none |
+| `blob15` | boot source of the run's first command: `image`, `snapshot`, `warm`, `unknown`, or `none` (no command) |
+| `blob16` | sandbox size: the instance type that ran most of the run's VM time; empty without a VM |
+
+The same four numbers and the boot source are on the run itself (`usage.firstToolMs`, `usage.firstTokenMs`,
+`usage.vmBootSource`, next to `usage.vmBootMs` and `usage.environmentWaitMs`). The first tool and first token are
+seen through pi's live progress, so they are accurate to its 250 ms partial interval. AgentDOs update up to 24 h after
+a deploy, so for a day some runs are still written without these columns; queries select `blob15 != ''` and leave
+them out rather than reading zeros.
+
+**Report.** `GET /v2/admin/ops/speed` (the `speed` tool of the camelrun-ops MCP server), and the `speed` section of
+the `health` report: p50, p90 and p99 over 1 h, 24 h and 7 d for boot, time to first tool and time to first token,
+each overall and by boot source and sandbox size, plus the canary's fresh-agent numbers. It needs
+`CF_ANALYTICS_API_TOKEN`; without it the endpoint answers `503 analytics_unavailable` and the health section says
+`available: false` with the reason. The health report also has a `speed_first_tool` check.
+
+**Alert.** Once an hour, `ops.speed_alert` when the last hour's p90 time to first tool is above
+`SPEED_ALERT_FIRST_TOOL_P90_MS` (default 20000) over at least `SPEED_ALERT_MIN_RUNS` (default 5) runs. The payload has
+the percentiles and the split by boot source and size. It goes through `sendOpsAlert` like the other ops alerts, so
+it needs `OPS_ABUSE_ALERT_TENANT_ID` to reach anyone. An invalid setting logs `speed_alert_failed` at error level;
+it never falls back to the default.
+
+**Canary.** Every `CANARY_FIRST_COMMAND_MINUTES` (15, 30, 60 or `off`; default 15) the canary creates a fresh agent,
+runs one `echo` with bash, and records `canary_check` with `blob3 = 'canary:first_command'`: `double12` is create
+to first command (the agent's PUT to the start of its first tool call), `double13` `firstToolMs`, `double14`
+`vmBootMs`, `double15` `firstTokenMs`, and `blob15`/`blob16` the boot source and size. The agent is deleted afterwards.
+Each check costs one cheap model call and one cold VM boot. It needs `CANARY_TENANT_KEY`.
+
+By hand:
+
+```sql
+SELECT blob15 AS boot_source, blob16 AS size, SUM(_sample_interval) AS runs,
+       quantileExactWeighted(0.5)(double14, _sample_interval) AS p50_first_tool_ms,
+       quantileExactWeighted(0.9)(double14, _sample_interval) AS p90_first_tool_ms
+FROM camelrun_runs_prod
+WHERE timestamp >= NOW() - INTERVAL '24' HOUR
+  AND blob1 IN ('run_completed', 'run_failed', 'run_cancelled') AND blob15 != '' AND double14 >= 0
+GROUP BY boot_source, size ORDER BY runs DESC LIMIT 50
+```
+
 ## Stripe reversals and reinstated disputes
 
 `stripe_reversal_unmatched` records each webhook delivery that returns `503 stripe_payment_pending`.

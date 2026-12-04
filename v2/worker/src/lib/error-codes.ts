@@ -30,6 +30,8 @@ export const API_ERROR_CODES = {
   agent_on_another_channel: { status: 409 },
   agent_seeding: { status: 409 },
   agent_update_pending: { status: 503, retryable: true },
+  /** An ops report that reads Analytics Engine without `CF_ANALYTICS_API_TOKEN`, or whose query failed (speed.ts). */
+  analytics_unavailable: { status: 503 },
   anthropic_key_required: { status: 400 },
   attachment_count: { status: 413 },
   attachment_invalid: { status: 422 },
