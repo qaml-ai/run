@@ -4,8 +4,14 @@
   // listed in v2/config/settings.json; tests/config-docs.test.ts keeps this file in step with wrangler.production.jsonc.
   "$schema": "../node_modules/wrangler/config-schema.json",
   "name": "camelrun-v2",
-  "main": "src/index.ts",
-  "minify": true,
+  // Built by scripts/split-build.mjs (run wrangler from v2/) into separate ES modules: a cold isolate parses only the
+  // modules it uses. The source entry is src/index.ts.
+  "main": ".split/index.js",
+  "build": { "command": "node scripts/split-build.mjs" },
+  "no_bundle": true,
+  "find_additional_modules": true,
+  "base_dir": ".split",
+  "rules": [{ "type": "ESModule", "globs": ["**/*.js"], "fallthrough": false }],
   "compatibility_date": "2026-11-05",
   "compatibility_flags": [
     "nodejs_compat",

@@ -68,6 +68,19 @@ and `/resume` stay: abuse suspension uses them. Setting a removed variable does 
   result, or `deltaError` naming why it could not collect (reported as the command's `commit.error`). There is no
   fallback to a separate `/collect_delta` for the first chunk; later chunks of a large delta come from it.
 
+## Isolate startup: the Worker as separate modules
+
+Every cold isolate, the front Worker's and each Durable Object's after eviction, parses the Worker's code before it
+runs anything. One 5.6 MB bundle was parsed whole: about 187 ms on a GitHub runner and 310-360 ms on a pool sprite
+(`wrangler check startup`, v2/perf/README.md), most of it parse and compile rather than our top-level code. The
+deployed configs build the Worker with `scripts/split-build.mjs` (esbuild code splitting) into separate ES modules and
+upload them as they are (`no_bundle`, `find_additional_modules`). Whatever sits behind a dynamic `import()` is its own
+module, parsed only when first used: hosted MCP, the
+`/anthropic` and `/openai/v1` facades (`lazyRoute` in `index.ts`), the LangGraph importer, postal-mime and the
+disposable-domain list. A cold isolate loads about 4.5 MB of 5.3 MB. The model provider SDKs stay static: pi-ai's
+`api/*.lazy` wrappers broke the single-bundle builds the tests use (esbuild's lazy init of `models.js`). Keep new rarely used subsystems behind such an
+import; a static import from `index.ts` puts them back on every cold start.
+
 ## Readiness deadline
 
 A starting container has 120 s (`CONTAINER_READY_TIMEOUT_MS` in `worker/src/camelfs/container-do.ts`) to run the
