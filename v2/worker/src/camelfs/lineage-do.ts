@@ -2323,7 +2323,9 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       marks.containerInitMs = started.value.initMs;
     }
     if (admitted.status === "rejected" || started.status === "rejected") {
-      // A started container is billed until destroyed: destroy it.
+      // The failure is recorded first: nothing after it (a destroy, the lease release) can keep it from being written.
+      if (started.status === "rejected") logVmBootFailed(this.env, { vmId, tenantId: meta.tenant_id, holder }, Date.now() - requestedAt, bootFrom, started.reason);
+      // A started container is billed until destroyed: destroy it (bounded; past the deadline its orphan alarm does).
       await destroyContainerInstance(this.env, vmId).catch(() => {
         console.error("camelfs: failed boot container destruction pending", { vmId });
       });
@@ -2334,7 +2336,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       }
       await this.leaseRef({ ref: refName, holder, release: true, expectedEpoch: lease.epoch }).catch(() => {});
       // The admission's refusal says why a VM may not start; report it before a start failure.
-      if (started.status === "rejected") logVmBootFailed(this.env, { vmId, tenantId: meta.tenant_id, holder }, Date.now() - requestedAt, bootFrom, started.reason);
       for (const r of [admitted, started]) if (r.status === "rejected") throw r.reason;
     }
 
@@ -2370,6 +2371,7 @@ export class CamelfsLineageDO extends DurableObject<Env> {
       await getTenantStub(this.env,meta.tenant_id).admitAbuseVm(vmId,meta.lineage);
       lap("readmitVmMs");
     } catch (err) {
+      logVmBootFailed(this.env, { vmId, tenantId: meta.tenant_id, holder }, Date.now() - requestedAt, bootFrom, err);
       // The container may already be running (mount or probe failed after start): stop it, or it is
       // billed until the platform evicts it. The random vmId suffix means nothing addresses it again.
       try {
@@ -2379,7 +2381,6 @@ export class CamelfsLineageDO extends DurableObject<Env> {
         console.error("camelfs: failed mount destruction pending",{vmId});
       }
       await this.leaseRef({ ref: refName, holder, release: true, expectedEpoch: lease.epoch }).catch(() => {});
-      logVmBootFailed(this.env, { vmId, tenantId: meta.tenant_id, holder }, Date.now() - requestedAt, bootFrom, err);
       throw err;
     }
 
