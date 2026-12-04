@@ -1,0 +1,85 @@
+name: Conformance SDK bump
+# Weekly: bump the vendor SDKs and Anthropic's Terraform provider to their latest releases, re-extract the
+# conformance cases from their tests, run them against a local Worker and open a PR with the new results
+# (conformance/results.json, docs/compatibility.md, the README line). New vendor features show up there as failures.
+# The baseline is not lowered here: if the pass count drops, the PR's CI fails and says which cases.
+on:
+  schedule:
+    - cron: '17 6 * * 1'
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+concurrency:
+  group: conformance-bump
+  cancel-in-progress: false
+jobs:
+  bump:
+    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    env:
+      CONFORMANCE_VENDOR_DIR: ${{ runner.temp }}/conformance-vendor
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: actions/cache@v5
+        id: v2-deps
+        with:
+          path: v2/node_modules
+          key: v2-node-modules-${{ runner.os }}-${{ runner.arch }}-24-${{ hashFiles('v2/package-lock.json', 'v2/package.json') }}
+      - if: steps.v2-deps.outputs.cache-hit != 'true'
+        name: Install v2 dependencies
+        working-directory: v2
+        run: npm ci --no-audit --no-fund
+      - name: Pin the latest releases
+        working-directory: conformance
+        run: |
+          npm ci --no-audit --no-fund
+          npm run bump
+          npm install --no-audit --no-fund
+      - name: Nothing new?
+        id: diff
+        run: |
+          if git diff --quiet -- conformance/vendors.json; then echo "changed=false" >> "$GITHUB_OUTPUT"; else echo "changed=true" >> "$GITHUB_OUTPUT"; fi
+      - if: steps.diff.outputs.changed == 'true'
+        name: Fetch the vendor repositories and re-extract the cases
+        working-directory: conformance
+        run: npm run fetch && npm run extract
+      - if: steps.diff.outputs.changed == 'true'
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: ${{ env.CONFORMANCE_VENDOR_DIR }}/terraform/go.mod
+          cache-dependency-path: ${{ env.CONFORMANCE_VENDOR_DIR }}/terraform/go.sum
+      - if: steps.diff.outputs.changed == 'true'
+        name: Run and write the report
+        id: run
+        working-directory: conformance
+        run: |
+          npm run run
+          npm run terraform
+          npm run report
+          {
+            echo 'summary<<EOF'
+            npm run --silent check 2>&1 || true
+            echo 'EOF'
+          } >> "$GITHUB_OUTPUT"
+      - if: steps.diff.outputs.changed == 'true'
+        name: Open the PR and run CI on it
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SUMMARY: ${{ steps.run.outputs.summary }}
+        run: |
+          branch="conformance/bump-$(date -u +%Y-%m-%d)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git add conformance docs/compatibility.md README.md v2/docs/compat/anthropic-managed-agents.md v2/docs/compat/openai-agents.md
+          git commit -m "conformance: bump the vendor SDKs to their latest releases"
+          git push -u origin "$branch"
+          versions=$(node -e 'const v=require("./conformance/vendors.json");for(const [k,x] of Object.entries(v))console.log(`- ${k}: ${x.sdk} ${x.version} (${x.tag})`)')
+          body=$(printf 'The weekly conformance bump: the vendor SDKs and test material at their latest releases.\n\n%s\n\n```\n%s\n```\n\nNew failures are new vendor features or changes camelRun does not handle yet: fix them, or document them in `conformance/gaps.json`. The baseline (`conformance/baseline.json`) is never lowered here.\n' "$versions" "$SUMMARY")
+          gh pr create --base main --head "$branch" --title "conformance: vendor SDK bump $(date -u +%Y-%m-%d)" --body "$body"
+          # A PR opened with GITHUB_TOKEN does not start CI on its own; a dispatch does.
+          gh workflow run ci.yml --ref "$branch"

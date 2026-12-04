@@ -9,11 +9,13 @@
 #   scripts/sprite-ci --shards 8      # the E2E suite in 8 shards instead of CI's 4 (the suite is the critical path)
 #   scripts/sprite-ci --list          # the jobs and their commands
 #
-# The jobs mirror ci.yml's (checks, v2-build, v2-perf, terraform-provider, the 4 v2-tests shards), split further so they run
-# in parallel: root typecheck and test:ui; camelfsd's gofmt, vet, tests and build (as root, for FUSE); v2 typecheck and check:config;
-# the console and Worker bundles; the bundle-size and cold-start budgets (v2/perf/README.md; cold start against the
-# merge base with origin/main, fetched from GitHub on the sprite); the SDK build and tests and the CLI tests (what test:sdk runs, in CI's order); the
-# Terraform provider's unit and acceptance tests; and the E2E suite in 4 shards. CI=true is set, as on
+# The jobs mirror ci.yml's (checks, v2-build, v2-perf, terraform-provider, conformance, the 4 v2-tests shards), split
+# further so they run in parallel: root typecheck and test:ui; camelfsd's gofmt, vet, tests and build (as root, for FUSE);
+# v2 typecheck and check:config; the console and Worker bundles; the bundle-size and cold-start budgets (v2/perf/README.md;
+# cold start against the merge base with origin/main, fetched from GitHub on the sprite); the SDK build and tests and the
+# CLI tests (what test:sdk runs, in CI's order); the Terraform provider's unit and acceptance tests; the vendor
+# conformance suite (conformance/: the vendors' SDK tests and Anthropic's Terraform provider acceptance tests against a
+# local Worker, and the baseline ratchet); and the E2E suite in 4 shards. CI=true is set, as on
 # GitHub. Each job's full log is kept in ~/.local/state/sprite-test/ci/<run>/<job>.log; failed jobs' last lines are
 # printed below the summary. Docs-only changes are not skipped: you asked for the run.
 set -euo pipefail
@@ -31,6 +33,7 @@ jobs=(
   "v2-typecheck|v2||npm run typecheck && npm run check:config"
   "v2-bundles|v2||(cd .. && npm run build:console) && npm run build:worker && npm run build:ingress && npm run build:svg-renderer && npm run build:codemode-sandbox && npm run build:self-host && $xdg npx wrangler deploy --dry-run -c worker/wrangler.production.jsonc --outdir dist/worker-prod && n=\$(find dist/worker dist/worker-prod -name '*.wasm' | wc -l) && echo \"worker wasm count: \$n\" && test \"\$n\" -eq 0"
   "sdk|.||(cd v2/sdk && npm run build && npm test) && npm --prefix packages/cli test"
+  "conformance|conformance|--env CONFORMANCE_GOTMPDIR=/home/sprite/.cache/conformance-gotmp|npm run ci"
   "tf-provider|terraform-provider-camelrun||test -z \"\$(gofmt -l .)\" && go vet ./... && go test ./... && TF_ACC=1 go test ./internal/provider -run TestAcc -count=1 -timeout 30m"
 )
 add_shards() {
@@ -47,7 +50,7 @@ while (( $# )); do
     --list) list=1; shift ;;
     --dirty) dirty=(--dirty); shift ;;
     --only) only=,${2:?--only takes job names},; shift 2 ;;
-    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) echo "sprite-ci: unknown option $1" >&2; exit 2 ;;
     *) ref=$1; shift ;;
   esac

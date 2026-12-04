@@ -229,11 +229,55 @@ jobs:
         env: { TF_ACC: '1' }
         run: go test ./internal/provider -run TestAcc -count=1 -timeout 20m
 
+  conformance:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    env:
+      CONFORMANCE_VENDOR_DIR: ${{ runner.temp }}/conformance-vendor
+    steps:
+      - uses: actions/checkout@v6
+        with: { fetch-depth: 2 }
+      - uses: actions/setup-node@v6
+        with: { node-version: 24 }
+      - uses: actions/cache@v5
+        id: v2-deps
+        with:
+          path: v2/node_modules
+          key: v2-node-modules-${{ runner.os }}-${{ runner.arch }}-24-${{ hashFiles('v2/package-lock.json', 'v2/package.json') }}
+      - if: steps.v2-deps.outputs.cache-hit != 'true'
+        name: Install v2 dependencies
+        working-directory: v2
+        run: npm ci --no-audit --no-fund
+      - name: Install the vendor SDKs
+        working-directory: conformance
+        run: npm ci --no-audit --no-fund
+      - name: Fetch the vendor repositories at the pinned tags
+        working-directory: conformance
+        run: npm run fetch
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: ${{ env.CONFORMANCE_VENDOR_DIR }}/terraform/go.mod
+          cache-dependency-path: ${{ env.CONFORMANCE_VENDOR_DIR }}/terraform/go.sum
+      - name: The vendors' SDK tests against a local Worker
+        working-directory: conformance
+        run: npm run run
+      - name: Anthropic's Terraform provider acceptance tests against a local Worker
+        working-directory: conformance
+        run: npm run terraform
+      - name: No pass count below the baseline
+        working-directory: conformance
+        run: npm run check
+      - if: always()
+        uses: actions/upload-artifact@v6
+        with: { name: conformance-results, path: conformance/results.json, if-no-files-found: ignore }
+
   ci:
     name: CI success
     timeout-minutes: 5
     if: always()
-    needs: [changes, checks, v2-build, v2-perf, v2-tests, terraform-provider]
+    needs: [changes, checks, v2-build, v2-perf, v2-tests, terraform-provider, conformance]
     runs-on: ubuntu-latest
     steps:
       - name: Require all checks green

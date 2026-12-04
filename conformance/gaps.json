@@ -1,0 +1,164 @@
+{
+  "anthropic": [
+    {
+      "kind": "camelrun",
+      "reason": "Self-hosted environments and their work queues: camelRun runs tools in its own containers.",
+      "cases": [
+        "beta.environments.work.*"
+      ]
+    },
+    {
+      "kind": "camelrun",
+      "reason": "Tunnels: camelRun sandboxes reach private hosts through vault credentials and environment networking.",
+      "cases": [
+        "beta.tunnels.*"
+      ]
+    },
+    {
+      "kind": "camelrun",
+      "reason": "Dreams (memory store consolidation jobs) are not implemented.",
+      "cases": [
+        "beta.dreams.*"
+      ]
+    },
+    {
+      "kind": "camelrun",
+      "reason": "Redacting a memory version: a memory store's history is camelFS commits, which camelRun cannot rewrite.",
+      "cases": [
+        "beta.memoryStores.memoryVersions.redact"
+      ]
+    },
+    {
+      "kind": "camelrun",
+      "reason": "Dynamic workflow runs (multiagent.workflows) are not supported; the subagents roster is.",
+      "cases": [
+        "beta.agents.create#create-required-and-optional-params"
+      ]
+    },
+    {
+      "kind": "camelrun",
+      "reason": "Ruby gem packages: the sandbox image has no Ruby.",
+      "cases": [
+        "beta.environments.create#create-required-and-optional-params",
+        "beta.environments.update#update-required-and-optional-params"
+      ]
+    },
+    {
+      "kind": "harness",
+      "reason": "Archiving a thread needs a subagent thread (the primary thread cannot be archived, at Anthropic too); the mock model does not spawn subagents.",
+      "cases": [
+        "beta.sessions.threads.archive"
+      ]
+    },
+    {
+      "kind": "harness",
+      "reason": "Only files an agent wrote can be downloaded (at Anthropic too); the mock model writes none.",
+      "cases": [
+        "beta.files.download"
+      ]
+    },
+    {
+      "kind": "vendor-rejects",
+      "reason": "Anthropic: `ids` is mutually exclusive with `page` and `limit` (the SDK's own docs); the example sends `ids` with `limit`",
+      "cases": [
+        "beta.files.list#list-request-options-and-params-are-passed-correctly"
+      ]
+    },
+    {
+      "kind": "vendor-rejects",
+      "reason": "Anthropic: `status` and `include_archived` cannot be combined (the SDK's own docs); the example sends both",
+      "cases": [
+        "beta.deployments.list#list-request-options-and-params-are-passed-correctly"
+      ]
+    },
+    {
+      "kind": "camelrun",
+      "reason": "Downloading a skill version: camelRun keeps a skill's files as a /v2 skill (GET /v2/skills/<slug>).",
+      "cases": [
+        "beta.skills.versions.download"
+      ]
+    }
+  ],
+  "openai": [
+    {
+      "kind": "harness",
+      "reason": "A session artifact exists only after a turn writes one; the conformance run has no model that writes files.",
+      "cases": [
+        "beta.agents.sessions.artifacts.retrieve",
+        "beta.agents.sessions.artifacts.delete",
+        "beta.agents.sessions.artifacts.content"
+      ]
+    },
+    {
+      "kind": "harness",
+      "reason": "A subagent exists only after a multi-agent turn spawns one; the conformance run has no model that does.",
+      "cases": [
+        "beta.agents.sessions.subagents.retrieve",
+        "beta.agents.sessions.subagents.items.list",
+        "beta.agents.sessions.subagents.turns.*"
+      ]
+    },
+    {
+      "kind": "vendor-rejects",
+      "reason": "the example answers an approval request (`request_id`) that does not exist",
+      "cases": [
+        "beta.agents.sessions.events.create"
+      ]
+    },
+    {
+      "kind": "vendor-rejects",
+      "reason": "OpenAI: a nonempty `blocked_domains` cannot be combined with a nonempty `allowed_domains`",
+      "cases": [
+        "beta.agents.environments.create#create-required-and-optional-params"
+      ]
+    },
+    {
+      "kind": "vendor-rejects",
+      "reason": "OpenAI: a session needs `agent_id`, or an inline `agent` with a `model`",
+      "cases": [
+        "beta.agents.sessions.create#create-only-required-params"
+      ]
+    },
+    {
+      "kind": "vendor-rejects",
+      "reason": "OpenAI: an automation target takes exactly one of `agent` and `agent_id`",
+      "cases": [
+        "beta.agents.automations.create#create-only-required-params",
+        "beta.agents.automations.create#create-required-and-optional-params"
+      ]
+    },
+    {
+      "kind": "vendor-rejects",
+      "reason": "the example names a file (`file_id: 'x'`), skill (`skill_id: 'x'`) and packages (`'string'`) that do not exist",
+      "cases": [
+        "beta.agents.environments.templates.create#create-request-options-and-params-are-passed-correctly",
+        "beta.agents.environments.templates.update#update-request-options-and-params-are-passed-correctly"
+      ]
+    },
+    {
+      "kind": "camelrun",
+      "reason": "Uploading files to a stored environment before a session uses it: camelRun does not prewarm a sandbox for a stored environment.",
+      "cases": [
+        "beta.agents.environments.files.list",
+        "beta.agents.environments.files.create"
+      ]
+    }
+  ],
+  "terraform": [
+    {
+      "kind": "camelrun",
+      "reason": "Organization webhooks are the Admin API (POST /v1/organizations/webhooks); a camelRun account is one organization.",
+      "cases": [
+        "beta_organization_webhook/TestAccOrganizationWebhook_lifecycle"
+      ]
+    },
+    {
+      "kind": "camelrun",
+      "reason": "Binary skill files: camelRun skills hold UTF-8 text files only.",
+      "cases": [
+        "beta_skill/TestAccBetaSkill_sourceFiles",
+        "skill/TestAccSkill_sourceFiles"
+      ]
+    }
+  ]
+}

@@ -3,6 +3,10 @@
 camelRun serves the Claude Managed Agents API (beta `managed-agents-2026-04-01`) at `/anthropic/v1/*`. A customer
 keeps their code and the official SDK. They change the base URL and the key.
 
+<!-- conformance:start -->
+**Measured compatibility:** Claude Managed Agents API: 145/200 (72.5%). The vendors' own SDK tests (`@anthropic-ai/sdk` 1.17.0) run against camelRun; [results and gaps](../../../docs/compatibility.md).
+<!-- conformance:end -->
+
 ## Quickstart: the two-line swap
 
 Node 22+, `npm i @anthropic-ai/sdk`, a camelRun tenant key in `CAMELRUN_API_KEY`. Save as `quickstart.mjs` and run

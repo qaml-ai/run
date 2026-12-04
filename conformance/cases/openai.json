@@ -1,0 +1,1494 @@
+{
+ "vendor": "openai",
+ "sdk": "openai",
+ "version": "7.69.0",
+ "tag": "v7.69.0",
+ "commit": "2609a51c1d663468619248d7e0b6d372939bd29f",
+ "cases": [
+  {
+   "id": "beta.agents.create#create-only-required-params",
+   "method": "beta.agents.create",
+   "args": [
+    {
+     "model": "model"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/agents.test.ts",
+   "test": "create: only required params"
+  },
+  {
+   "id": "beta.agents.create#create-required-and-optional-params",
+   "method": "beta.agents.create",
+   "args": [
+    {
+     "model": "model",
+     "compaction": {
+      "async": true
+     },
+     "experimental": {
+      "time_awareness": true
+     },
+     "instructions": "instructions",
+     "metadata": {
+      "foo": "string"
+     },
+     "multi_agent": {
+      "enabled": true,
+      "max_concurrent_subagents": 1
+     },
+     "name": "name",
+     "reasoning": {
+      "effort": "none",
+      "summary": "concise"
+     },
+     "service_tier": "auto",
+     "text": {
+      "format": {
+       "type": "text"
+      },
+      "verbosity": "low"
+     },
+     "tools": [
+      {
+       "description": "description",
+       "name": "name",
+       "parameters": {
+        "foo": "bar"
+       },
+       "type": "function",
+       "async": true,
+       "defer_loading": true
+      }
+     ]
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/agents.test.ts",
+   "test": "create: required and optional params"
+  },
+  {
+   "id": "beta.agents.retrieve#retrieve",
+   "method": "beta.agents.retrieve",
+   "args": [
+    "agent_id"
+   ],
+   "file": "tests/api-resources/beta/agents/agents.test.ts",
+   "test": "retrieve"
+  },
+  {
+   "id": "beta.agents.update#update",
+   "method": "beta.agents.update",
+   "args": [
+    "agent_id"
+   ],
+   "file": "tests/api-resources/beta/agents/agents.test.ts",
+   "test": "update"
+  },
+  {
+   "id": "beta.agents.update#update-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.update",
+   "args": [
+    "agent_id",
+    {
+     "compaction": {
+      "async": true
+     },
+     "experimental": {
+      "time_awareness": true
+     },
+     "instructions": "instructions",
+     "metadata": {
+      "foo": "string"
+     },
+     "model": "model",
+     "multi_agent": {
+      "enabled": true,
+      "max_concurrent_subagents": 1
+     },
+     "name": "name",
+     "reasoning": {
+      "effort": "none",
+      "summary": "concise"
+     },
+     "service_tier": "auto",
+     "text": {
+      "format": {
+       "type": "text"
+      },
+      "verbosity": "low"
+     },
+     "tools": [
+      {
+       "description": "description",
+       "name": "name",
+       "parameters": {
+        "foo": "bar"
+       },
+       "type": "function",
+       "async": true,
+       "defer_loading": true
+      }
+     ]
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/agents.test.ts",
+   "test": "update: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.list#list",
+   "method": "beta.agents.list",
+   "args": [],
+   "file": "tests/api-resources/beta/agents/agents.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.agents.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.list",
+   "args": [
+    {
+     "after": "after",
+     "limit": 1,
+     "order": "asc"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/agents.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.delete#delete",
+   "method": "beta.agents.delete",
+   "args": [
+    "agent_id"
+   ],
+   "file": "tests/api-resources/beta/agents/agents.test.ts",
+   "test": "delete"
+  },
+  {
+   "id": "beta.agents.automations.create#create-only-required-params",
+   "method": "beta.agents.automations.create",
+   "args": [
+    {
+     "expression": "x",
+     "name": "x",
+     "target": {
+      "environment": {
+       "type": "none"
+      },
+      "input": [
+       {
+        "content": [
+         {
+          "text": "text",
+          "type": "input_text"
+         }
+        ],
+        "role": "user",
+        "type": "message"
+       }
+      ],
+      "type": "new_session"
+     },
+     "timezone": "x",
+     "type": "periodic"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/automations/automations.test.ts",
+   "test": "create: only required params"
+  },
+  {
+   "id": "beta.agents.automations.create#create-required-and-optional-params",
+   "method": "beta.agents.automations.create",
+   "args": [
+    {
+     "expression": "x",
+     "name": "x",
+     "target": {
+      "environment": {
+       "type": "none"
+      },
+      "input": [
+       {
+        "content": [
+         {
+          "text": "text",
+          "type": "input_text"
+         }
+        ],
+        "role": "user",
+        "type": "message"
+       }
+      ],
+      "type": "new_session",
+      "agent": {
+       "compaction": {
+        "async": true
+       },
+       "experimental": {
+        "time_awareness": true
+       },
+       "instructions": "instructions",
+       "model": "model",
+       "multi_agent": {
+        "enabled": true,
+        "max_concurrent_subagents": 1
+       },
+       "reasoning": {
+        "effort": "none",
+        "summary": "concise"
+       },
+       "service_tier": "auto",
+       "text": {
+        "format": {
+         "type": "text"
+        },
+        "verbosity": "low"
+       },
+       "tools": [
+        {
+         "description": "description",
+         "name": "name",
+         "parameters": {
+          "foo": "bar"
+         },
+         "type": "function",
+         "async": true,
+         "defer_loading": true
+        }
+       ]
+      },
+      "agent_id": "agent_id",
+      "metadata": {
+       "foo": "string"
+      },
+      "vault_ids": [
+       "string"
+      ]
+     },
+     "timezone": "x",
+     "type": "periodic",
+     "metadata": {
+      "foo": "string"
+     }
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/automations/automations.test.ts",
+   "test": "create: required and optional params"
+  },
+  {
+   "id": "beta.agents.automations.retrieve#retrieve",
+   "method": "beta.agents.automations.retrieve",
+   "args": [
+    "automation_id"
+   ],
+   "file": "tests/api-resources/beta/agents/automations/automations.test.ts",
+   "test": "retrieve"
+  },
+  {
+   "id": "beta.agents.automations.update#update",
+   "method": "beta.agents.automations.update",
+   "args": [
+    "automation_id",
+    {}
+   ],
+   "file": "tests/api-resources/beta/agents/automations/automations.test.ts",
+   "test": "update"
+  },
+  {
+   "id": "beta.agents.automations.list#list",
+   "method": "beta.agents.automations.list",
+   "args": [],
+   "file": "tests/api-resources/beta/agents/automations/automations.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.agents.automations.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.automations.list",
+   "args": [
+    {
+     "after": "after",
+     "limit": 1,
+     "order": "asc",
+     "session_id": "session_id"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/automations/automations.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.automations.delete#delete",
+   "method": "beta.agents.automations.delete",
+   "args": [
+    "automation_id"
+   ],
+   "file": "tests/api-resources/beta/agents/automations/automations.test.ts",
+   "test": "delete"
+  },
+  {
+   "id": "beta.agents.automations.pause#pause",
+   "method": "beta.agents.automations.pause",
+   "args": [
+    "automation_id"
+   ],
+   "file": "tests/api-resources/beta/agents/automations/automations.test.ts",
+   "test": "pause"
+  },
+  {
+   "id": "beta.agents.automations.resume#resume",
+   "method": "beta.agents.automations.resume",
+   "args": [
+    "automation_id"
+   ],
+   "file": "tests/api-resources/beta/agents/automations/automations.test.ts",
+   "test": "resume"
+  },
+  {
+   "id": "beta.agents.automations.invocations.create#create",
+   "method": "beta.agents.automations.invocations.create",
+   "args": [
+    "automation_id"
+   ],
+   "file": "tests/api-resources/beta/agents/automations/invocations.test.ts",
+   "test": "create"
+  },
+  {
+   "id": "beta.agents.automations.invocations.retrieve#retrieve-only-required-params",
+   "method": "beta.agents.automations.invocations.retrieve",
+   "args": [
+    "invocation_id",
+    {
+     "automation_id": "automation_id"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/automations/invocations.test.ts",
+   "test": "retrieve: only required params"
+  },
+  {
+   "id": "beta.agents.automations.invocations.list#list",
+   "method": "beta.agents.automations.invocations.list",
+   "args": [
+    "automation_id"
+   ],
+   "file": "tests/api-resources/beta/agents/automations/invocations.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.agents.automations.invocations.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.automations.invocations.list",
+   "args": [
+    "automation_id",
+    {
+     "after": "after",
+     "limit": 1,
+     "order": "asc"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/automations/invocations.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.environments.create#create-only-required-params",
+   "method": "beta.agents.environments.create",
+   "args": [
+    {
+     "environment": {
+      "type": "openai_hosted"
+     }
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/environments/environments.test.ts",
+   "test": "create: only required params"
+  },
+  {
+   "id": "beta.agents.environments.create#create-required-and-optional-params",
+   "method": "beta.agents.environments.create",
+   "args": [
+    {
+     "environment": {
+      "type": "openai_hosted",
+      "capability_directories": [
+       "string"
+      ],
+      "desktop": {
+       "enabled": true
+      },
+      "env": {
+       "foo": "string"
+      },
+      "environment_template_id": "environment_template_id",
+      "files": [
+       {
+        "file_id": "x",
+        "path": "x",
+        "type": "file_id"
+       }
+      ],
+      "network": {
+       "access": "restricted",
+       "allowed_domains": [
+        "example.com"
+       ],
+       "blocked_domains": [
+        "string"
+       ]
+      },
+      "packages": {
+       "npm": [
+        "string"
+       ],
+       "python": [
+        "string"
+       ],
+       "system": [
+        "string"
+       ]
+      },
+      "plugins": [
+       {
+        "description": "description",
+        "name": "x",
+        "source": {
+         "data": "x",
+         "media_type": "application/zip",
+         "type": "base64"
+        },
+        "type": "inline"
+       }
+      ],
+      "setup_commands": [
+       {
+        "command": "command",
+        "cwd": "cwd"
+       }
+      ],
+      "skills": [
+       {
+        "skill_id": "x",
+        "type": "skill_reference",
+        "version": "version"
+       }
+      ]
+     },
+     "vault_ids": [
+      "string"
+     ],
+     "Idempotency-Key": "x"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/environments/environments.test.ts",
+   "test": "create: required and optional params"
+  },
+  {
+   "id": "beta.agents.environments.retrieve#retrieve",
+   "method": "beta.agents.environments.retrieve",
+   "args": [
+    "environment_id"
+   ],
+   "file": "tests/api-resources/beta/agents/environments/environments.test.ts",
+   "test": "retrieve"
+  },
+  {
+   "id": "beta.agents.environments.list#list",
+   "method": "beta.agents.environments.list",
+   "args": [],
+   "file": "tests/api-resources/beta/agents/environments/environments.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.agents.environments.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.environments.list",
+   "args": [
+    {
+     "after": "after",
+     "limit": 1,
+     "order": "asc",
+     "type": "openai_hosted"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/environments/environments.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.environments.files.create#create-only-required-params",
+   "method": "beta.agents.environments.files.create",
+   "args": [
+    "environment_id",
+    {
+     "file_id": "x",
+     "path": "x",
+     "type": "file_id"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/environments/files.test.ts",
+   "test": "create: only required params"
+  },
+  {
+   "id": "beta.agents.environments.files.list#list",
+   "method": "beta.agents.environments.files.list",
+   "args": [
+    "environment_id"
+   ],
+   "file": "tests/api-resources/beta/agents/environments/files.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.agents.environments.files.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.environments.files.list",
+   "args": [
+    "environment_id",
+    {
+     "limit": 1,
+     "order": "asc",
+     "page": "page",
+     "path": "path"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/environments/files.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.environments.templates.create#create",
+   "method": "beta.agents.environments.templates.create",
+   "args": [],
+   "file": "tests/api-resources/beta/agents/environments/templates.test.ts",
+   "test": "create"
+  },
+  {
+   "id": "beta.agents.environments.templates.create#create-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.environments.templates.create",
+   "args": [
+    {
+     "capability_directories": [
+      "string"
+     ],
+     "desktop": {
+      "enabled": true
+     },
+     "env": {
+      "foo": "string"
+     },
+     "files": [
+      {
+       "file_id": "x",
+       "path": "x",
+       "type": "file_id"
+      }
+     ],
+     "name": "x",
+     "network": {
+      "access": "restricted",
+      "allowed_domains": [
+       "example.com"
+      ],
+      "blocked_domains": []
+     },
+     "packages": {
+      "npm": [
+       "string"
+      ],
+      "python": [
+       "string"
+      ],
+      "system": [
+       "string"
+      ]
+     },
+     "plugins": [
+      {
+       "description": "description",
+       "name": "x",
+       "source": {
+        "data": "x",
+        "media_type": "application/zip",
+        "type": "base64"
+       },
+       "type": "inline"
+      }
+     ],
+     "setup_commands": [
+      {
+       "command": "command",
+       "cwd": "cwd"
+      }
+     ],
+     "skills": [
+      {
+       "skill_id": "x",
+       "type": "skill_reference",
+       "version": "version"
+      }
+     ]
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/environments/templates.test.ts",
+   "test": "create: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.environments.templates.retrieve#retrieve",
+   "method": "beta.agents.environments.templates.retrieve",
+   "args": [
+    "environment_template_id"
+   ],
+   "file": "tests/api-resources/beta/agents/environments/templates.test.ts",
+   "test": "retrieve"
+  },
+  {
+   "id": "beta.agents.environments.templates.update#update",
+   "method": "beta.agents.environments.templates.update",
+   "args": [
+    "environment_template_id"
+   ],
+   "file": "tests/api-resources/beta/agents/environments/templates.test.ts",
+   "test": "update"
+  },
+  {
+   "id": "beta.agents.environments.templates.update#update-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.environments.templates.update",
+   "args": [
+    "environment_template_id",
+    {
+     "capability_directories": [
+      "string"
+     ],
+     "desktop": {
+      "enabled": true
+     },
+     "env": {
+      "foo": "string"
+     },
+     "files": [
+      {
+       "file_id": "x",
+       "path": "x",
+       "type": "file_id"
+      }
+     ],
+     "name": "x",
+     "network": {
+      "access": "restricted",
+      "allowed_domains": [
+       "example.com"
+      ],
+      "blocked_domains": []
+     },
+     "packages": {
+      "npm": [
+       "string"
+      ],
+      "python": [
+       "string"
+      ],
+      "system": [
+       "string"
+      ]
+     },
+     "plugins": [
+      {
+       "description": "description",
+       "name": "x",
+       "source": {
+        "data": "x",
+        "media_type": "application/zip",
+        "type": "base64"
+       },
+       "type": "inline"
+      }
+     ],
+     "setup_commands": [
+      {
+       "command": "command",
+       "cwd": "cwd"
+      }
+     ],
+     "skills": [
+      {
+       "skill_id": "x",
+       "type": "skill_reference",
+       "version": "version"
+      }
+     ]
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/environments/templates.test.ts",
+   "test": "update: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.environments.templates.list#list",
+   "method": "beta.agents.environments.templates.list",
+   "args": [],
+   "file": "tests/api-resources/beta/agents/environments/templates.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.agents.environments.templates.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.environments.templates.list",
+   "args": [
+    {
+     "after": "after",
+     "limit": 1,
+     "order": "asc"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/environments/templates.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.environments.templates.delete#delete",
+   "method": "beta.agents.environments.templates.delete",
+   "args": [
+    "environment_template_id"
+   ],
+   "file": "tests/api-resources/beta/agents/environments/templates.test.ts",
+   "test": "delete"
+  },
+  {
+   "id": "beta.agents.sessions.artifacts.retrieve#retrieve-only-required-params",
+   "method": "beta.agents.sessions.artifacts.retrieve",
+   "args": [
+    "artifact_id",
+    {
+     "session_id": "session_id"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/artifacts.test.ts",
+   "test": "retrieve: only required params"
+  },
+  {
+   "id": "beta.agents.sessions.artifacts.list#list",
+   "method": "beta.agents.sessions.artifacts.list",
+   "args": [
+    "session_id"
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/artifacts.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.agents.sessions.artifacts.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.sessions.artifacts.list",
+   "args": [
+    "session_id",
+    {
+     "after": "after",
+     "environment_id": "environment_id",
+     "limit": 1,
+     "order": "asc"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/artifacts.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.sessions.artifacts.delete#delete-only-required-params",
+   "method": "beta.agents.sessions.artifacts.delete",
+   "args": [
+    "artifact_id",
+    {
+     "session_id": "session_id"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/artifacts.test.ts",
+   "test": "delete: only required params"
+  },
+  {
+   "id": "beta.agents.sessions.artifacts.content#content-required-and-optional-params",
+   "method": "beta.agents.sessions.artifacts.content",
+   "args": [
+    "artifact_id",
+    {
+     "session_id": "session_id"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/artifacts.test.ts",
+   "test": "content: required and optional params"
+  },
+  {
+   "id": "beta.agents.sessions.events.create#create-only-required-params",
+   "method": "beta.agents.sessions.events.create",
+   "args": [
+    "session_id",
+    {
+     "events": [
+      {
+       "request_id": "request_id",
+       "response": {
+        "decision": "approve",
+        "type": "mcp_tool_call"
+       },
+       "type": "agent.session.input.mcp_approval_request_result"
+      }
+     ]
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/events.test.ts",
+   "test": "create: only required params"
+  },
+  {
+   "id": "beta.agents.sessions.events.create#create-required-and-optional-params",
+   "method": "beta.agents.sessions.events.create",
+   "args": [
+    "session_id",
+    {
+     "events": [
+      {
+       "request_id": "request_id",
+       "response": {
+        "decision": "approve",
+        "type": "mcp_tool_call"
+       },
+       "type": "agent.session.input.mcp_approval_request_result"
+      }
+     ],
+     "Idempotency-Key": "x"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/events.test.ts",
+   "test": "create: required and optional params"
+  },
+  {
+   "id": "beta.agents.sessions.events.stream#stream",
+   "method": "beta.agents.sessions.events.stream",
+   "args": [
+    "session_id"
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/events.test.ts",
+   "test": "stream"
+  },
+  {
+   "id": "beta.agents.sessions.events.stream#stream-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.sessions.events.stream",
+   "args": [
+    "session_id",
+    {
+     "include_obfuscation": true
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/events.test.ts",
+   "test": "stream: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.sessions.items.list#list",
+   "method": "beta.agents.sessions.items.list",
+   "args": [
+    "session_id"
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/items.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.agents.sessions.items.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.sessions.items.list",
+   "args": [
+    "session_id",
+    {
+     "after": "after",
+     "limit": 1,
+     "order": "asc"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/items.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.sessions.create#create-only-required-params",
+   "method": "beta.agents.sessions.create",
+   "args": [
+    {
+     "environment": {
+      "type": "none"
+     }
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/sessions.test.ts",
+   "test": "create: only required params"
+  },
+  {
+   "id": "beta.agents.sessions.create#create-required-and-optional-params",
+   "method": "beta.agents.sessions.create",
+   "args": [
+    {
+     "environment": {
+      "type": "none"
+     },
+     "agent": {
+      "compaction": {
+       "async": true
+      },
+      "experimental": {
+       "time_awareness": true
+      },
+      "instructions": "instructions",
+      "model": "model",
+      "multi_agent": {
+       "enabled": true,
+       "max_concurrent_subagents": 1
+      },
+      "reasoning": {
+       "effort": "none",
+       "summary": "concise"
+      },
+      "service_tier": "auto",
+      "text": {
+       "format": {
+        "type": "text"
+       },
+       "verbosity": "low"
+      },
+      "tools": [
+       {
+        "description": "description",
+        "name": "name",
+        "parameters": {
+         "foo": "bar"
+        },
+        "type": "function",
+        "async": true,
+        "defer_loading": true
+       }
+      ]
+     },
+     "agent_id": "agent_id",
+     "input": "x",
+     "metadata": {
+      "foo": "string"
+     },
+     "prompt_cache_options": {
+      "ttl": "30m"
+     },
+     "review": "none",
+     "spend_control": {
+      "limit": 1
+     },
+     "stream": false,
+     "stream_options": {
+      "include_obfuscation": true
+     },
+     "vault_ids": [
+      "string"
+     ]
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/sessions.test.ts",
+   "test": "create: required and optional params"
+  },
+  {
+   "id": "beta.agents.sessions.retrieve#retrieve",
+   "method": "beta.agents.sessions.retrieve",
+   "args": [
+    "session_id"
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/sessions.test.ts",
+   "test": "retrieve"
+  },
+  {
+   "id": "beta.agents.sessions.update#update",
+   "method": "beta.agents.sessions.update",
+   "args": [
+    "session_id"
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/sessions.test.ts",
+   "test": "update"
+  },
+  {
+   "id": "beta.agents.sessions.update#update-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.sessions.update",
+   "args": [
+    "session_id",
+    {
+     "agent": {
+      "model": "model",
+      "reasoning": {
+       "effort": "none"
+      },
+      "service_tier": "auto",
+      "tools": [
+       {
+        "description": "description",
+        "name": "name",
+        "parameters": {
+         "foo": "bar"
+        },
+        "type": "function",
+        "async": true,
+        "defer_loading": true
+       }
+      ]
+     },
+     "metadata": {
+      "foo": "string"
+     },
+     "prompt_cache_options": {
+      "ttl": "30m"
+     },
+     "review": "none",
+     "spend_control": {
+      "limit": 1
+     },
+     "vault_ids": [
+      "string"
+     ]
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/sessions.test.ts",
+   "test": "update: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.sessions.list#list",
+   "method": "beta.agents.sessions.list",
+   "args": [],
+   "file": "tests/api-resources/beta/agents/sessions/sessions.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.agents.sessions.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.sessions.list",
+   "args": [
+    {
+     "after": "after",
+     "agent_id": "agent_id",
+     "limit": 1,
+     "metadata": {
+      "foo": "string"
+     },
+     "order": "asc"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/sessions.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.sessions.delete#delete",
+   "method": "beta.agents.sessions.delete",
+   "args": [
+    "session_id"
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/sessions.test.ts",
+   "test": "delete"
+  },
+  {
+   "id": "beta.agents.sessions.subagents.items.list#list-only-required-params",
+   "method": "beta.agents.sessions.subagents.items.list",
+   "args": [
+    "subagent_id",
+    {
+     "session_id": "session_id"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/subagents/items.test.ts",
+   "test": "list: only required params"
+  },
+  {
+   "id": "beta.agents.sessions.subagents.items.list#list-required-and-optional-params",
+   "method": "beta.agents.sessions.subagents.items.list",
+   "args": [
+    "subagent_id",
+    {
+     "session_id": "session_id",
+     "after": "after",
+     "limit": 1,
+     "order": "asc"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/subagents/items.test.ts",
+   "test": "list: required and optional params"
+  },
+  {
+   "id": "beta.agents.sessions.subagents.retrieve#retrieve-only-required-params",
+   "method": "beta.agents.sessions.subagents.retrieve",
+   "args": [
+    "subagent_id",
+    {
+     "session_id": "session_id"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/subagents/subagents.test.ts",
+   "test": "retrieve: only required params"
+  },
+  {
+   "id": "beta.agents.sessions.subagents.list#list",
+   "method": "beta.agents.sessions.subagents.list",
+   "args": [
+    "session_id"
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/subagents/subagents.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.agents.sessions.subagents.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.sessions.subagents.list",
+   "args": [
+    "session_id",
+    {
+     "after": "after",
+     "limit": 1,
+     "order": "asc"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/subagents/subagents.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.sessions.subagents.turns.items.list#list-only-required-params",
+   "method": "beta.agents.sessions.subagents.turns.items.list",
+   "args": [
+    "turn_id",
+    {
+     "session_id": "session_id",
+     "subagent_id": "subagent_id"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/subagents/turns/items.test.ts",
+   "test": "list: only required params"
+  },
+  {
+   "id": "beta.agents.sessions.subagents.turns.items.list#list-required-and-optional-params",
+   "method": "beta.agents.sessions.subagents.turns.items.list",
+   "args": [
+    "turn_id",
+    {
+     "session_id": "session_id",
+     "subagent_id": "subagent_id",
+     "after": "after",
+     "limit": 1,
+     "order": "asc"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/subagents/turns/items.test.ts",
+   "test": "list: required and optional params"
+  },
+  {
+   "id": "beta.agents.sessions.subagents.turns.retrieve#retrieve-only-required-params",
+   "method": "beta.agents.sessions.subagents.turns.retrieve",
+   "args": [
+    "turn_id",
+    {
+     "session_id": "session_id",
+     "subagent_id": "subagent_id"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/subagents/turns/turns.test.ts",
+   "test": "retrieve: only required params"
+  },
+  {
+   "id": "beta.agents.sessions.subagents.turns.list#list-only-required-params",
+   "method": "beta.agents.sessions.subagents.turns.list",
+   "args": [
+    "subagent_id",
+    {
+     "session_id": "session_id"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/subagents/turns/turns.test.ts",
+   "test": "list: only required params"
+  },
+  {
+   "id": "beta.agents.sessions.subagents.turns.list#list-required-and-optional-params",
+   "method": "beta.agents.sessions.subagents.turns.list",
+   "args": [
+    "subagent_id",
+    {
+     "session_id": "session_id",
+     "after": "after",
+     "limit": 1,
+     "order": "asc"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/subagents/turns/turns.test.ts",
+   "test": "list: required and optional params"
+  },
+  {
+   "id": "beta.agents.sessions.traces.list#list",
+   "method": "beta.agents.sessions.traces.list",
+   "args": [
+    "session_id"
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/traces.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.agents.sessions.traces.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.sessions.traces.list",
+   "args": [
+    "session_id",
+    {
+     "after": "after",
+     "limit": 1,
+     "order": "asc"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/traces.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.sessions.turns.items.list#list-only-required-params",
+   "method": "beta.agents.sessions.turns.items.list",
+   "args": [
+    "turn_id",
+    {
+     "session_id": "session_id"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/turns/items.test.ts",
+   "test": "list: only required params"
+  },
+  {
+   "id": "beta.agents.sessions.turns.items.list#list-required-and-optional-params",
+   "method": "beta.agents.sessions.turns.items.list",
+   "args": [
+    "turn_id",
+    {
+     "session_id": "session_id",
+     "after": "after",
+     "limit": 1,
+     "order": "asc"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/turns/items.test.ts",
+   "test": "list: required and optional params"
+  },
+  {
+   "id": "beta.agents.sessions.turns.retrieve#retrieve-only-required-params",
+   "method": "beta.agents.sessions.turns.retrieve",
+   "args": [
+    "turn_id",
+    {
+     "session_id": "session_id"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/turns/turns.test.ts",
+   "test": "retrieve: only required params"
+  },
+  {
+   "id": "beta.agents.sessions.turns.list#list",
+   "method": "beta.agents.sessions.turns.list",
+   "args": [
+    "session_id"
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/turns/turns.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.agents.sessions.turns.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.sessions.turns.list",
+   "args": [
+    "session_id",
+    {
+     "after": "after",
+     "limit": 1,
+     "order": "asc"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/sessions/turns/turns.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.vaults.credentials.create#create-only-required-params",
+   "method": "beta.agents.vaults.credentials.create",
+   "args": [
+    "vault_id",
+    {
+     "auth": {
+      "access_token": "access_token",
+      "mcp_server_url": "mcp_server_url",
+      "type": "mcp_oauth"
+     },
+     "name": "x"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/vaults/credentials.test.ts",
+   "test": "create: only required params"
+  },
+  {
+   "id": "beta.agents.vaults.credentials.create#create-required-and-optional-params",
+   "method": "beta.agents.vaults.credentials.create",
+   "args": [
+    "vault_id",
+    {
+     "auth": {
+      "access_token": "access_token",
+      "mcp_server_url": "mcp_server_url",
+      "type": "mcp_oauth",
+      "expires_at": "expires_at",
+      "refresh": {
+       "client_id": "client_id",
+       "refresh_token": "refresh_token",
+       "token_endpoint": "token_endpoint",
+       "token_endpoint_auth": {
+        "type": "none"
+       },
+       "resource": "resource",
+       "scope": "scope"
+      }
+     },
+     "name": "x",
+     "metadata": {
+      "foo": "string"
+     }
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/vaults/credentials.test.ts",
+   "test": "create: required and optional params"
+  },
+  {
+   "id": "beta.agents.vaults.credentials.retrieve#retrieve-only-required-params",
+   "method": "beta.agents.vaults.credentials.retrieve",
+   "args": [
+    "credential_id",
+    {
+     "vault_id": "vault_id"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/vaults/credentials.test.ts",
+   "test": "retrieve: only required params"
+  },
+  {
+   "id": "beta.agents.vaults.credentials.update#update-only-required-params",
+   "method": "beta.agents.vaults.credentials.update",
+   "args": [
+    "credential_id",
+    {
+     "vault_id": "vault_id"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/vaults/credentials.test.ts",
+   "test": "update: only required params"
+  },
+  {
+   "id": "beta.agents.vaults.credentials.update#update-required-and-optional-params",
+   "method": "beta.agents.vaults.credentials.update",
+   "args": [
+    "credential_id",
+    {
+     "vault_id": "vault_id",
+     "auth": {
+      "type": "mcp_oauth",
+      "access_token": "access_token",
+      "expires_at": "expires_at",
+      "refresh": {
+       "refresh_token": "refresh_token",
+       "scope": "scope",
+       "token_endpoint_auth": {
+        "type": "client_secret_basic",
+        "client_secret": "client_secret"
+       }
+      }
+     },
+     "metadata": {
+      "environment": "staging"
+     }
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/vaults/credentials.test.ts",
+   "test": "update: required and optional params"
+  },
+  {
+   "id": "beta.agents.vaults.credentials.list#list",
+   "method": "beta.agents.vaults.credentials.list",
+   "args": [
+    "vault_id"
+   ],
+   "file": "tests/api-resources/beta/agents/vaults/credentials.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.agents.vaults.credentials.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.vaults.credentials.list",
+   "args": [
+    "vault_id",
+    {
+     "after": "after",
+     "limit": 1,
+     "metadata": {
+      "foo": "string"
+     },
+     "order": "asc",
+     "status": "active"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/vaults/credentials.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.vaults.credentials.delete#delete-only-required-params",
+   "method": "beta.agents.vaults.credentials.delete",
+   "args": [
+    "credential_id",
+    {
+     "vault_id": "vault_id"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/vaults/credentials.test.ts",
+   "test": "delete: only required params"
+  },
+  {
+   "id": "beta.agents.vaults.create#create",
+   "method": "beta.agents.vaults.create",
+   "args": [],
+   "file": "tests/api-resources/beta/agents/vaults/vaults.test.ts",
+   "test": "create"
+  },
+  {
+   "id": "beta.agents.vaults.create#create-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.vaults.create",
+   "args": [
+    {
+     "metadata": {
+      "foo": "string"
+     },
+     "name": "x"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/vaults/vaults.test.ts",
+   "test": "create: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.vaults.retrieve#retrieve",
+   "method": "beta.agents.vaults.retrieve",
+   "args": [
+    "vault_id"
+   ],
+   "file": "tests/api-resources/beta/agents/vaults/vaults.test.ts",
+   "test": "retrieve"
+  },
+  {
+   "id": "beta.agents.vaults.update#update",
+   "method": "beta.agents.vaults.update",
+   "args": [
+    "vault_id",
+    {}
+   ],
+   "file": "tests/api-resources/beta/agents/vaults/vaults.test.ts",
+   "test": "update"
+  },
+  {
+   "id": "beta.agents.vaults.list#list",
+   "method": "beta.agents.vaults.list",
+   "args": [],
+   "file": "tests/api-resources/beta/agents/vaults/vaults.test.ts",
+   "test": "list"
+  },
+  {
+   "id": "beta.agents.vaults.list#list-request-options-and-params-are-passed-correctly",
+   "method": "beta.agents.vaults.list",
+   "args": [
+    {
+     "after": "after",
+     "limit": 1,
+     "metadata": {
+      "foo": "string"
+     },
+     "order": "asc",
+     "status": "active"
+    }
+   ],
+   "file": "tests/api-resources/beta/agents/vaults/vaults.test.ts",
+   "test": "list: request options and params are passed correctly"
+  },
+  {
+   "id": "beta.agents.vaults.delete#delete",
+   "method": "beta.agents.vaults.delete",
+   "args": [
+    "vault_id"
+   ],
+   "file": "tests/api-resources/beta/agents/vaults/vaults.test.ts",
+   "test": "delete"
+  }
+ ]
+}
