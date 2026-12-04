@@ -222,6 +222,10 @@ npx wrangler deploy -c ingress/wrangler.mine.jsonc --secrets-file ~/camelrun-sec
   it has it. A Workflow whose name is taken in your account fails the deploy: rename it in your config.
 - Durable Object code updates are deferred (`code_update_strategy`): a running object keeps its old code until it
   sleeps, for up to 24 hours. Keep that setting; it is what lets a deploy not kill running agents and containers.
+- Run `wrangler` from `v2/`. The API Worker's config builds it first (`build.command`: `node scripts/split-build.mjs`)
+  into `worker/.split/`, one ES module per lazily loaded part, and uploads those modules as they are (`no_bundle`):
+  a cold isolate parses only the parts it uses. Keep the `main`, `build`, `no_bundle`, `find_additional_modules`,
+  `base_dir` and `rules` lines of the example as they are.
 - `wrangler deploy --dry-run -c <config> --outdir dist/<name>` builds a Worker without uploading it. For the API
   Worker it builds the container image too, so it needs Docker as well, unless you add `--containers-rollout=none`.
 

@@ -10,7 +10,7 @@ import {
   renderSvg,
   resolveRenderFiles,
 } from "./svg-render.ts";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { parseBillingLimit, readBillingView } from "./billing-activity.ts";
 import { billingError, billingPatch } from "./billing-controls.ts";
 import { changeAutoTopUp, createStripeCheckout, handleStripeWebhook } from "./billing-stripe.ts";
@@ -83,11 +83,14 @@ import {
   handleTranscriptionRequest,
   handleVoiceSearchRequest,
 } from "./media.ts";
-import {
-  mcpProtectedResourceMetadata,
-  serveHostedTenantMcp,
-  servePerAgentMcp,
-} from "./hosted-mcp.ts";
+// Hosted MCP (the MCP SDK, zod, ajv: about 700 KiB) loads on its first request, not at isolate start.
+const hostedMcp = () => import("./hosted-mcp.ts");
+const mcpProtectedResourceMetadata = async (...a: Parameters<typeof import("./hosted-mcp.ts").mcpProtectedResourceMetadata>) =>
+  (await hostedMcp()).mcpProtectedResourceMetadata(...a);
+const serveHostedTenantMcp = async (...a: Parameters<typeof import("./hosted-mcp.ts").serveHostedTenantMcp>) =>
+  (await hostedMcp()).serveHostedTenantMcp(...a);
+const servePerAgentMcp = async (...a: Parameters<typeof import("./hosted-mcp.ts").servePerAgentMcp>) =>
+  (await hostedMcp()).servePerAgentMcp(...a);
 import { runScheduledMonitoring } from "./canary.ts";
 import { runCustomerAttentionMonitor } from "./customer-health.ts";
 import { runNewCustomerAlerts } from "./new-customer-alerts.ts";
@@ -110,10 +113,8 @@ import { executeStatelessRun, parseStatelessRunImages, type StatelessRunInput } 
 import { handleScanLogin, handleScanLoginAdmin, SCAN_LOGIN_ADMIN_PATH } from "./scan-login.ts";
 import { bridgeEvents } from "./sse-bridge.ts";
 import { receiveChannelEmail } from "./channels/email-inbound.ts";
-import { createAnthropicCompatApp } from "./compat/anthropic/routes.ts";
 import { anthropicIdentity } from "./compat/anthropic/identity.ts";
 import { startPreparedRun } from "./agent-run-start.ts";
-import { createOpenAICompatApp, fireOpenAIAutomation } from "./compat/openai/routes.ts";
 import { registerCompatTimer } from "./lib/compat-timers.ts";
 import { registerAutomationInternalFetch } from "./compat/openai/automation-workflow.ts";
 import { concreteModelId, DEFAULT_MODEL_ID } from "./pi/models.ts";
@@ -136,7 +137,6 @@ import {
   type V1ClaimOutcome,
   type V1Match,
 } from "./v1-migration.ts";
-import { handleLanggraphImport } from "./compat/langgraph/import.ts";
 import { handleAgentCore, isAgentCorePath } from "./compat/agentcore/routes.ts";
 import {
   handleAdminElevenLabsDiagnostics,
@@ -1997,7 +1997,8 @@ app.get("/v2/agents/:idOrKey/history", async (c) => {
 // LangGraph Agent Server / Deep Agents importer (compat/langgraph). It writes through these same /v2 routes with the
 // caller's own key, so it gets their auth, scopes and quotas.
 app.post("/v2/import/langgraph", (c) =>
-  handleLanggraphImport(c.req.raw, c.env, (request) => Promise.resolve(app.fetch(request, c.env, c.executionCtx))),
+  import("./compat/langgraph/import.ts").then(({ handleLanggraphImport }) =>
+    handleLanggraphImport(c.req.raw, c.env, (request) => Promise.resolve(app.fetch(request, c.env, c.executionCtx)))),
 );
 
 app.post("/v2/agents/:idOrKey/import-history", async (c) => {
@@ -2773,7 +2774,7 @@ app.post("/v2/admin/console/oauth-login", async (c) => {
     // No Turnstile here: GitHub and Google run their own bot checks when the account is created, and this path
     // already requires the provider's verified email. Turnstile guards the email and password forms only.
     await enforceAuthRateLimit(c.env, { kind: "signup", ...context });
-    assertSignupEmailAllowed(c.env, email);
+    await assertSignupEmailAllowed(c.env, email);
     if (signupMode(c.env) === "invite") await consumeSignupInvite(c.env, body.inviteCode, `oauth:${email}`);
   }
   // v1 accounts this verified sign-in proves (docs/V1_MIGRATION.md). Read before creating a tenant: a sign-in that
@@ -2921,7 +2922,7 @@ app.post("/v2/admin/console/password-signup", async (c) => {
   if (!email) {
     throw new ApiError(400, "invalid_email", "Enter a valid email address");
   }
-  assertSignupEmailAllowed(c.env, email);
+  await assertSignupEmailAllowed(c.env, email);
   const context = consoleAuthContext(body.authContext);
   await verifyTurnstile(c.env, { ...context, token: body.turnstileToken, action: "signup" });
   await enforceAuthRateLimit(c.env, { kind: "signup", ...context });
@@ -3220,12 +3221,28 @@ app.post("/v2/admin/ops/v1-migration/:v1tenant", async (c) => {
 
 registerOpsRoutes(app);
 
+/**
+ * A sub-app mounted at `prefix` (as `app.route` does: the prefix is stripped) whose module loads on its first request,
+ * not when an isolate starts: the compatibility facades are a few hundred KiB that most isolates never use.
+ */
+function lazyRoute(prefix: string, load: () => Promise<{ fetch: Hono<{ Bindings: Env }>["fetch"] }>) {
+  let sub: ReturnType<typeof load> | null = null;
+  const handler = async (c: Context<{ Bindings: Env }>) => {
+    sub ??= load().catch((err: unknown) => { sub = null; throw err; });
+    const url = new URL(c.req.url);
+    url.pathname = url.pathname.slice(prefix.length) || "/";
+    return (await sub).fetch(new Request(url, c.req.raw), c.env, c.executionCtx);
+  };
+  app.all(prefix, handler);
+  app.all(`${prefix}/*`, handler);
+}
+
 // Claude Managed Agents compatibility API: `new Anthropic({ baseURL: "<origin>/anthropic" })`.
-app.route("/anthropic", createAnthropicCompatApp((request, env, ctx) => app.fetch(request, env, ctx), { upsertKeyedAgent }));
+lazyRoute("/anthropic", async () => (await import("./compat/anthropic/routes.ts")).createAnthropicCompatApp((request, env, ctx) => app.fetch(request, env, ctx), { upsertKeyedAgent }));
 // OpenAI Agents API compatibility: `new OpenAI({ baseURL: "<origin>/openai/v1", apiKey: "<camelRun key>" })`.
-app.route("/openai/v1", createOpenAICompatApp((request, env, ctx) => app.fetch(request, env, ctx), { upsertKeyedAgent }));
+lazyRoute("/openai/v1", async () => (await import("./compat/openai/routes.ts")).createOpenAICompatApp((request, env, ctx) => app.fetch(request, env, ctx), { upsertKeyedAgent }));
 // `new_session` automations fire from TenantDO's alarm and create their session through the routes above.
-registerCompatTimer("oai.automation", (env, _exec, tenantId, id, dueAt) => fireOpenAIAutomation(env, tenantId, id, dueAt));
+registerCompatTimer("oai.automation", async (env, _exec, tenantId, id, dueAt) => (await import("./compat/openai/routes.ts")).fireOpenAIAutomation(env, tenantId, id, dueAt));
 // ...each occurrence in its own Workflow (compat/openai/automation-workflow.ts), which creates the session through them.
 registerAutomationInternalFetch((request, env, ctx) => app.fetch(request, env, ctx));
 // Managed Agents scheduled deployments: each slot fires from TenantDO's alarm and runs in its own durable task
