@@ -1304,11 +1304,7 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         // agent with vault environment variables only runs behind the gateway that substitutes them.
         if (network || egressSecrets.length) cfs.assertCanLimitNetwork?.();
         const waitStartedAt = Date.now();
-        // A prewarm in flight saves the VM this command looks for; its own failure is the prewarm's (logged there). The
-        // wait for it counts as this command's boot wait (vmBootMs), so a prewarm never hides time a command waited.
-        let prewarmWaitMs = 0;
-        const prewarmed = opts.awaitVmPrewarm?.().then(() => { prewarmWaitMs = Date.now() - waitStartedAt; });
-        const [{ repoId, lineage, branch }] = await Promise.all([getRepoInfo(), prewarmed]);
+        const { repoId, lineage, branch } = await getRepoInfo();
         const repoMs = Date.now() - waitStartedAt;
         let bootServerMs: number | undefined;
 
@@ -1316,11 +1312,23 @@ export function createCamelFsExecutionEnv(opts: CamelFsExecutionEnvOptions): Exe
         const environment = (await opts.resolveEnvironment?.()) ?? null;
         const environmentWaitMs = environment ? Date.now() - envWaitStartedAt : 0;
         const { access, size, vmAccess, policy, policyKey } = vmRequestFor(opts, environment);
+        const usable = (v: { leaseExpiresAt: number } | null) => v !== null && v.leaseExpiresAt > Date.now() + 5_000;
         let session = opts.getVmSession?.(branch, policyKey) ?? null;
+        // Without a VM of its own, a command waits for a prewarm in flight, which saves the VM it would boot (a failed
+        // prewarm is the prewarm's to log). With one, it runs at once: a prewarm reusing that VM adds nothing, and if the
+        // VM has idled out the retry below waits in the lineage for the prewarm's boot. A wait counts as this command's
+        // boot wait (vmBootMs), so a prewarm never hides time a command waited.
+        let prewarmWaitMs = 0;
+        if (!usable(session) && opts.awaitVmPrewarm) {
+          const prewarmAt = Date.now();
+          await opts.awaitVmPrewarm();
+          prewarmWaitMs = Date.now() - prewarmAt;
+          session = opts.getVmSession?.(branch, policyKey) ?? null;
+        }
         let bootMs = prewarmWaitMs >= 50 ? prewarmWaitMs : 0;
         let ownBootMs = 0;
         let booted: { reused?: boolean } | null = null;
-        if (!session || session.leaseExpiresAt <= Date.now() + 5_000) {
+        if (!session || !usable(session)) {
           const bootStartedAt = Date.now();
           const vm = await cfs.ensureVm({
             lineage,
