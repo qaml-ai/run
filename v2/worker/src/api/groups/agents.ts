@@ -33,6 +33,8 @@ const modelChange = Schema.Struct({ model: nonBlank, expectedModel: nonBlank, ke
 const spendLimit = Schema.Number.check(Schema.isFinite(), Schema.isGreaterThanOrEqualTo(0));
 const spendLimitChange = Schema.Struct({ spendLimitUsd: spendLimit, expectedSpendLimitUsd: spendLimit });
 const messagesSchema = Schema.Array(Schema.Unknown);
+const keepRepoQuery = Schema.Literals(["true", "1", "false", "0"]);
+const keepRepoBody = Schema.Struct({ keepRepo: optionalKey(Schema.Boolean) });
 const toolIdentity = Schema.Struct({
   subject: nonBlank,
   context: optionalKey(Schema.Record(Schema.String, Schema.Unknown)),
@@ -66,6 +68,30 @@ function agentJsonRoute<const Path extends AgentPath>(
   handle: (input: AgentInput<Path>) => unknown,
 ) {
   return agentRoute(method, path, operation, async (input) => webJson(await handle(input)));
+}
+
+/** `keepRepo` from `?keepRepo=true|false` and/or a JSON body `{ "keepRepo": boolean }`; they must agree. */
+async function parseKeepRepo(request: Request): Promise<boolean> {
+  const q = requestQuery(request).get("keepRepo");
+  const fromQuery = q === null
+    ? undefined
+    : ["true", "1"].includes(decodeOrBadRequest(keepRepoQuery, q, "`keepRepo` must be true or false"));
+  let fromBody: boolean | undefined;
+  const text = await request.text().catch(() => "");
+  if (text.trim()) {
+    let body: unknown;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      throw new ApiError(400, "invalid_request", "The request body must be JSON, e.g. { \"keepRepo\": true }");
+    }
+    const isObject = body !== null && typeof body === "object" && !Array.isArray(body);
+    fromBody = isObject ? decodeOrBadRequest(keepRepoBody, body, "`keepRepo` must be a boolean").keepRepo : undefined;
+  }
+  if (fromQuery !== undefined && fromBody !== undefined && fromQuery !== fromBody) {
+    throw new ApiError(400, "invalid_request", "`keepRepo` differs between the query and the body");
+  }
+  return fromQuery ?? fromBody ?? false;
 }
 
 async function startAgentRun(request: Request, env: Env, ctx: Pick<ExecutionContext, "waitUntil">, idOrKey: string) {
@@ -174,8 +200,9 @@ export const agentRoutes = Layer.mergeAll(
     return stub.updateSpendLimitIfIdle({ tenantId: auth.tenantId, agentId }, spendLimitUsd, expectedSpendLimitUsd);
   }),
 
-  agentRoute("DELETE", "/v2/agents/:idOrKey", "admin", async ({ env, auth, agentId }) => {
-    const deletion = await startAgentDeletion(env, { tenantId: auth.tenantId, agentId });
+  agentRoute("DELETE", "/v2/agents/:idOrKey", "admin", async ({ request, env, auth, agentId }) => {
+    const keepRepo = await parseKeepRepo(request);
+    const deletion = await startAgentDeletion(env, { tenantId: auth.tenantId, agentId, keepRepo });
     // 202 while the deletion Workflow runs; 200 when it had already finished (a repeated DELETE).
     return webJson(deletion, deletion.status === "deleted" ? 200 : 202, { Location: deletion.statusUrl });
   }),

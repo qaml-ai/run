@@ -1,3 +1,4 @@
+import * as Schema from "effect/Schema";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -75,6 +76,8 @@ import { hasWorkspacePolicy, isRestricted, normalizeWorkspaceAccess, workspaceAc
 import { assertEnvironmentNetwork } from "./lib/sandbox-env.ts";
 import { SANDBOX_POLICY_VERSION } from "./lib/sandbox-policy.ts";
 import { WEB_TOOLS_POLICY_VERSION } from "./lib/web-tool-policy.ts";
+import { HISTORY_BUILTIN_VERSION, normalizeHistoryConfig } from "./lib/agent-policy.ts";
+import { cmaSessionIdOfKey, cmaSessionRunEvents, cmaThreadIdOfHandle, emitCmaWebhooks } from "./compat/anthropic/webhook-events.ts";
 import { normalizeEgressSecrets } from "./lib/egress-secrets.ts";
 import { runCompat } from "./compat/anthropic/errors.ts";
 import { reconcileMemoryMounts, type MemoryMountsState } from "./compat/anthropic/memory.ts";
@@ -92,6 +95,31 @@ export function getAgentStub(env: Env, agentId: string): RpcStub<AgentDO> {
 
 /** An answered tool call's row stays this long (longer than a callback token lives), so a retried callback is a duplicate. */
 const PARKED_TOMBSTONE_MS = 25 * 3_600_000;
+/** One workspace setup command (`AgentDO.runWorkspaceSetup`): a stable id, the shell command and its time limit. */
+export interface WorkspaceSetupStep {
+  id: string;
+  command: string;
+  timeoutS?: number;
+}
+
+/** A setup step's outcome: its exit (null when it never ran to one, with `error`), and its output's last 4000 characters. */
+export interface WorkspaceSetupResult {
+  id: string;
+  ok: boolean;
+  done: boolean;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  error?: string;
+}
+
+const WorkspaceSetupSteps = Schema.Array(Schema.Struct({
+  id: Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_:-]{1,128}$/)),
+  command: Schema.String.check(Schema.isMaxLength(16_384)),
+  timeoutS: Schema.optionalKey(Schema.Unknown),
+}));
+const isWorkspaceSetupSteps = Schema.is(WorkspaceSetupSteps);
+
 /** The alarm job that writes a Managed Agents session's turn to its memory stores (`syncMemoryMounts`). */
 const MEMORY_SYNC_JOB = "camelrun_memory_sync";
 /** runtime_kv key set once the `agents` package's `cf_agents_jobs` rows were carried over. */
@@ -619,6 +647,57 @@ export class AgentDO extends DurableObject<Env> {
   private memorySync: Promise<unknown> = Promise.resolve();
 
   /**
+   * Runs the workspace setup commands not done yet (a Managed Agents session's `github_repository` clones,
+   * compat/anthropic/github.ts) in this agent's sandbox, in order, one call at a time: the same VM, policy, billing and
+   * workspace commit as a bash call, whatever tools the agent has. A step that exits 0 is recorded as done (by its id)
+   * and never runs again; a failed one runs again on the next call. Answers each step's outcome (`done`: it had already
+   * succeeded). `version` 1 is this contract: callers check it, code from before it has no such method.
+   */
+  async runWorkspaceSetup(steps: WorkspaceSetupStep[]): Promise<{ version: 1; results: WorkspaceSetupResult[] }> {
+    this.ensureSql();
+    if (this.destroying) throw new ApiError(409, "agent_deleting", "Agent deletion is in progress");
+    if (!Array.isArray(steps) || steps.length > 64) throw new ApiError(400, "invalid_request", "steps must be an array of at most 64 steps");
+    if (!isWorkspaceSetupSteps(steps)) throw new ApiError(400, "invalid_request", "each step needs an id and a command");
+    const run = async (): Promise<{ version: 1; results: WorkspaceSetupResult[] }> => {
+      const results: WorkspaceSetupResult[] = [];
+      for (const st of steps) {
+        if (this.readSetupDone().has(st.id)) {
+          results.push({ id: st.id, ok: true, done: true, exitCode: 0, stdout: "", stderr: "" });
+          continue;
+        }
+        const timeoutS = Math.max(1, Math.min(Number(st.timeoutS) || 600, 1170));
+        try {
+          const out = await this.trackAuxiliaryWork(() => this.ensurePiEngine().executeSetupCommand(st.command, timeoutS));
+          const ok = out.exitCode === 0;
+          if (ok && !this.destroying) {
+            const done = this.readSetupDone();
+            done.add(st.id);
+            this.ctx.storage.sql.exec(
+              `INSERT INTO runtime_kv (k, v) VALUES ('workspace_setup_done', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v`,
+              JSON.stringify([...done]),
+            );
+          }
+          results.push({ id: st.id, ok, done: false, exitCode: out.exitCode, stdout: out.stdout.slice(-4000), stderr: out.stderr.slice(-4000) });
+        } catch (err) {
+          // The command did not run to an exit (no VM, no credits, a policy refusal): reported, never treated as done.
+          results.push({ id: st.id, ok: false, done: false, exitCode: null, stdout: "", stderr: "", error: err instanceof Error ? err.message.slice(0, 1000) : String(err).slice(0, 1000) });
+        }
+      }
+      return { version: 1, results };
+    };
+    const next = this.setupChain.then(run, run);
+    this.setupChain = next.catch(() => undefined);
+    return next;
+  }
+
+  private setupChain: Promise<unknown> = Promise.resolve();
+
+  private readSetupDone(): Set<string> {
+    const row = this.ctx.storage.sql.exec<{ v: string }>(`SELECT v FROM runtime_kv WHERE k = 'workspace_setup_done' LIMIT 1`).toArray()[0];
+    return new Set(row ? (JSON.parse(row.v) as string[]) : []);
+  }
+
+  /**
    * The agent's repository, after recording its read-only workspace policy in that lineage (syncWorkspaceAccess):
    * every write path an agent has goes through here first, so the lineage refuses read-only content VM or no VM.
    */
@@ -742,6 +821,29 @@ export class AgentDO extends DurableObject<Env> {
         this.enqueueAppWebhook(cfg.tenantId, webhookType, { agentId: cfg.id, agentKey: cfg.key, runId, ...data }, false);
       }
     }
+    if (runId) this.raiseCmaSessionWebhooks(runId, type, data);
+  }
+
+  /**
+   * A Managed Agents session's webhooks for one run event (`compat/anthropic/webhook-events.ts`): only for a facade
+   * session's agent (`cma_sesn_…`), raised after this returns. `session.budget_reached` is raised once per budget value
+   * (a later run refused at the same budget raises none; a changed budget arms it again), as at Anthropic.
+   */
+  private raiseCmaSessionWebhooks(runId: string, type: string, data: Record<string, unknown>): void {
+    const cfg = this.readConfigOrNull();
+    const sessionId = cmaSessionIdOfKey(cfg?.key);
+    if (!cfg || !sessionId) return;
+    let { events, budgetReached } = cmaSessionRunEvents(sessionId, type, data);
+    if (!events.length) return;
+    if (budgetReached) {
+      const sql = this.ctx.storage.sql;
+      const budget = sql.exec<{ b: number | null }>("SELECT session_budget_usd AS b FROM runs WHERE id = ?1", runId).toArray()[0]?.b;
+      const mark = budget == null ? "run" : String(budget);
+      const prev = sql.exec<{ v: string }>("SELECT v FROM runtime_kv WHERE k = 'cma_webhook_budget_reached'").toArray()[0]?.v;
+      if (prev === mark) events = events.filter((e) => e.type !== "session.budget_reached");
+      else sql.exec("INSERT INTO runtime_kv (k, v) VALUES ('cma_webhook_budget_reached', ?1) ON CONFLICT(k) DO UPDATE SET v = excluded.v", mark);
+    }
+    this.ctx.waitUntil(emitCmaWebhooks(this.env, cfg.tenantId, events));
   }
 
   /**
@@ -1222,7 +1324,9 @@ export class AgentDO extends DurableObject<Env> {
   // ---- Native Durable Object RPC Methods ----
 
   async initAgent(
-    incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "instanceType" | "egressSecrets">> & {
+    incoming: Partial<Omit<AgentConfig, "compactOnIdle" | "toolIdentity" | "browser" | "search" | "builtinTools" | "network" | "webTools" | "workspace" | "sandbox" | "delegateRoster" | "instanceType" | "egressSecrets" | "history">> & {
+      /** `{ enabled: false }` opts out of the history tools; `{ enabled: true }` or `null` is the default (on). */
+      history?: { enabled?: boolean } | null;
       /** The facades' vault environment variables (`lib/egress-secrets.ts`); `null` removes them. */
       egressSecrets?: AgentConfig["egressSecrets"] | null;
       /** `null` returns to the bare image. */
@@ -1334,6 +1438,11 @@ export class AgentDO extends DurableObject<Env> {
         enabled: incoming.dreaming?.enabled ?? existing?.dreaming.enabled ?? false,
         idleSeconds: incoming.dreaming?.idleSeconds ?? existing?.dreaming.idleSeconds ?? 3600,
       },
+      // The history tools are on unless opted out: only `{ enabled: false }` is stored.
+      ...((() => {
+        const h = incoming.history !== undefined ? normalizeHistoryConfig(incoming.history) : existing?.history;
+        return h && h.enabled === false ? { history: { enabled: false } } : {};
+      })()),
       ...(browser ? { browser } : {}),
       ...(search ? { search } : {}),
       ...(() => {
@@ -1557,6 +1666,8 @@ export class AgentDO extends DurableObject<Env> {
       activeRunId: string | null;
       messageCount: number;
       lastRun: RunRecord | null;
+      /** With the `history` builtin: what its index holds, and the SQLite rows written to build it. */
+      historyIndex?: { messages: number; scannedThrough: number; rowsWritten: number };
     }
   > {
     this.ensureSql();
@@ -1570,7 +1681,9 @@ export class AgentDO extends DurableObject<Env> {
       .exec<{ id: string }>(`SELECT id FROM runs ORDER BY started_at DESC LIMIT 1`)
       .toArray()[0];
     const messageCount = (await runApiEffect(this.ensurePiEngine().history.getMessageCount())) ?? 0;
+    const historyIndex = cfg.history?.enabled !== false ? this.ensurePiEngine().historyIndexStats() : undefined;
     return {
+      ...(historyIndex ? { historyIndex } : {}),
       id: cfg.id,
       key: cfg.key,
       tenantId: cfg.tenantId,
@@ -1605,6 +1718,7 @@ export class AgentDO extends DurableObject<Env> {
         : {}),
       ...(cfg.compactOnIdle !== undefined ? { compactOnIdle: cfg.compactOnIdle } : {}),
       dreaming: cfg.dreaming,
+      history: { enabled: cfg.history?.enabled !== false },
       ...(cfg.browser ? { browser: cfg.browser } : {}),
       ...(cfg.search ? { search: cfg.search } : {}),
       ...(hasWorkspacePolicy(cfg.workspace) ? { workspace: cfg.workspace } : {}),
@@ -1870,6 +1984,18 @@ export class AgentDO extends DurableObject<Env> {
       status: msg.status,
       at: Date.now(),
     });
+    const sessionId = cmaSessionIdOfKey(cfg.key);
+    if (sessionId && result === "delivered" && isRunSettlement(msg.status)) {
+      // A coordinator told its child's run settled: the child thread is idle (Managed Agents `session.thread_idled`).
+      const handle = this.ctx.storage.sql
+        .exec<{ id: string }>(`SELECT id FROM children WHERE child_agent_id = ?1 ORDER BY rowid DESC LIMIT 1`, msg.childAgentId)
+        .toArray()[0]?.id;
+      if (handle) {
+        this.ctx.waitUntil(emitCmaWebhooks(this.env, cfg.tenantId, [
+          { type: "session.thread_idled", id: sessionId, extra: { session_thread_id: cmaThreadIdOfHandle(handle) } },
+        ]));
+      }
+    }
     return result === "invalid" ? "rejected" : result;
   }
 
@@ -2348,6 +2474,14 @@ export class AgentDO extends DurableObject<Env> {
     return { version: SANDBOX_POLICY_VERSION };
   }
 
+  /**
+   * 1: the history tools, on for every agent unless `history: { enabled: false }` (`lib/agent-policy.ts` asks before
+   * sending an explicit `history`); code from before has no such method and would drop the field.
+   */
+  async historySupport(): Promise<{ version: number }> {
+    return { version: HISTORY_BUILTIN_VERSION };
+  }
+
   /** The per-tool web options this code applies (`lib/web-tool-policy.ts`); code from before them has no such method. */
   async webToolsSupport(): Promise<{ version: number }> {
     return { version: WEB_TOOLS_POLICY_VERSION };
@@ -2381,10 +2515,13 @@ export class AgentDO extends DurableObject<Env> {
   private readDeletion(): AgentDeletionRecord | null {
     const sql = this.ctx.storage.sql;
     if (sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'agent_deletion'").toArray().length === 0) return null;
+    // keep_repo came later: a marker written by older code has no such column (its keepRepo is unknown).
+    const hasKeepRepo = sql.exec<{ name: string }>("PRAGMA table_info(agent_deletion)").toArray().some((c) => c.name === "keep_repo");
     const row = sql.exec<{
       tenant_id: string; agent_id: string; agent_key: string | null; instance_id: string; state: string;
-      requested_at: number; wiped_at: number | null; completed_at: number | null;
-    }>("SELECT tenant_id, agent_id, agent_key, instance_id, state, requested_at, wiped_at, completed_at FROM agent_deletion WHERE id = 1").toArray()[0];
+      requested_at: number; wiped_at: number | null; completed_at: number | null; keep_repo?: number | null;
+    }>(`SELECT tenant_id, agent_id, agent_key, instance_id, state, requested_at, wiped_at, completed_at${hasKeepRepo ? ", keep_repo" : ""}
+        FROM agent_deletion WHERE id = 1`).toArray()[0];
     if (!row) return null;
     return {
       v: 1,
@@ -2396,6 +2533,7 @@ export class AgentDO extends DurableObject<Env> {
       requestedAt: row.requested_at,
       wipedAt: row.wiped_at,
       completedAt: row.completed_at,
+      ...(row.keep_repo !== undefined && row.keep_repo !== null ? { keepRepo: row.keep_repo === 1 } : {}),
     };
   }
 
@@ -2409,13 +2547,16 @@ export class AgentDO extends DurableObject<Env> {
       state TEXT NOT NULL,
       requested_at INTEGER NOT NULL,
       wiped_at INTEGER,
-      completed_at INTEGER
+      completed_at INTEGER,
+      keep_repo INTEGER
     )`);
+    const columns = this.ctx.storage.sql.exec<{ name: string }>("PRAGMA table_info(agent_deletion)").toArray();
+    if (!columns.some((c) => c.name === "keep_repo")) this.ctx.storage.sql.exec("ALTER TABLE agent_deletion ADD COLUMN keep_repo INTEGER");
     this.ctx.storage.sql.exec(
-      `INSERT OR REPLACE INTO agent_deletion (id, tenant_id, agent_id, agent_key, instance_id, state, requested_at, wiped_at, completed_at)
-       VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`,
+      `INSERT OR REPLACE INTO agent_deletion (id, tenant_id, agent_id, agent_key, instance_id, state, requested_at, wiped_at, completed_at, keep_repo)
+       VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)`,
       record.tenantId, record.agentId, record.agentKey, record.instanceId, record.state, record.requestedAt,
-      record.wipedAt, record.completedAt,
+      record.wipedAt, record.completedAt, record.keepRepo === undefined ? null : record.keepRepo ? 1 : 0,
     );
   }
 
@@ -2430,7 +2571,7 @@ export class AgentDO extends DurableObject<Env> {
    * schedule is refused with `409 agent_deleting`, and active runs are cancelled. Idempotent: a second call returns
    * the first marker. The deletion Workflow does the rest.
    */
-  async beginDeletion(input: { v: 1; tenantId: string; agentId: string; instanceId: string; requestedAt: number }): Promise<AgentDeletionRecord> {
+  async beginDeletion(input: { v: 1; tenantId: string; agentId: string; instanceId: string; requestedAt: number; keepRepo?: boolean }): Promise<AgentDeletionRecord> {
     const existing = this.readDeletion();
     if (existing) {
       if (existing.tenantId !== input.tenantId) throw new ApiError(404, "not_found", "Agent not found");
@@ -2443,6 +2584,7 @@ export class AgentDO extends DurableObject<Env> {
     const record: AgentDeletionRecord = {
       v: 1, tenantId: cfg.tenantId, agentId: cfg.id, agentKey: cfg.key ?? null, instanceId: input.instanceId,
       state: "deleting", requestedAt: input.requestedAt, wipedAt: null, completedAt: null,
+      keepRepo: input.keepRepo === true,
     };
     this.writeDeletion(record);
     this.destroying = true;

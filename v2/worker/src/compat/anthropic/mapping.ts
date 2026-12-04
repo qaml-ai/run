@@ -574,7 +574,9 @@ export interface PendingInput extends Pick<PendingInputView, "id" | "runId" | "t
 /** Events the facade itself records because camelRun history has no trace of them. */
 export interface LoggedEvent {
   id: string;
-  type: "user.interrupt" | "user.tool_confirmation" | "session.updated" | "system.message" | "session.status_terminated";
+  type: "user.interrupt" | "user.tool_confirmation" | "session.updated" | "system.message" | "session.status_terminated" | "session.error";
+  /** `session.error` logged by the facade (a GitHub repository that did not clone, `github.ts`): its error object. */
+  error?: Json;
   processed_at: string;
   /** `system.message`: its text items (`system-message.ts`). */
   content?: Json[];
@@ -1168,7 +1170,7 @@ export function buildSessionEvents(input: {
     }
   }
   // Session updates go among the turns by their time.
-  const placed = placeSessionUpdates(events, input.logged.filter((e) => e.type === "session.updated" || e.type === "system.message" || e.type === "session.status_terminated"));
+  const placed = placeSessionUpdates(events, input.logged.filter((e) => e.type === "session.updated" || e.type === "system.message" || e.type === "session.status_terminated" || e.type === "session.error"));
   // In the stream a confirmation is older than the history read with it (the tool result it allowed or denied).
   return input.sinceMs !== undefined ? [...late, ...placed] : [...placed, ...late];
 }

@@ -12,7 +12,7 @@ import { deliverDueOutbox, outboxBackoffMs, outboxTable } from "../effect/outbox
 import { deliverDueSettlements, flushAllSettlements, hasUnreconciledRuns, reconcileUnsettledRuns } from "../pi/settlement-outbox.ts";
 import { ApiError, type AgentConfig, type Env, type QueueMessagePayload, type RunRecord, extractApiError } from "../types.ts";
 import { isTerminalRunStatus } from "./runs.ts";
-import { deliverChannelReplyMessage, deliverWebhookMessage, WebhookRetryableError } from "../webhooks.ts";
+import { deliverChannelReplyMessage, deliverCmaWebhookMessage, deliverWebhookMessage, WebhookRetryableError } from "../webhooks.ts";
 
 /** How often a channel turn's streaming text is pushed to its ChannelDO. */
 const CHANNEL_PROGRESS_INTERVAL_MS = 900;
@@ -340,6 +340,7 @@ function makeAgentOutbox(
         switch (message.kind) {
           case "channel_reply": return deliverChannelReplyMessage(env, message);
           case "channel_event": return getChannelStub(env, message.event.channelId).onRunEvent(message.event);
+          case "cma_webhook": return deliverCmaWebhookMessage(env, message, attempts + 1);
           default: return deliverWebhookMessage(env, message, required === 1, attempts + 1);
         }
       },

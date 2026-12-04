@@ -69,6 +69,10 @@ key.
   them as `{ type: "custom", skill_id, version }`, pinned or `latest`; a camelRun skill slug (`PUT /v2/skills/:slug`)
   works as a `skill_id` too.
 - Anthropic-style errors, so the SDK raises its usual exceptions.
+- Webhooks: Anthropic's event types and payloads, signed so `client.beta.webhooks.unwrap()` verifies them. Register
+  endpoints with `POST https://run.camelai.com/anthropic/v1/_camelrun/webhooks` (`url`, `enabled_events`), a camelRun
+  extension since Anthropic does it in its Console; the response holds the `whsec_` signing secret, returned only
+  once.
 
 Behind the facade each session is an ordinary camelRun agent with the key `cma_<session id>`. You can use every
 `/v2` feature on it (files, schedules, webhooks, the console). The compatibility guide in

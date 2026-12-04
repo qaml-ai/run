@@ -135,7 +135,8 @@ function wanted(policy: AgentPolicy) {
 }
 
 type WebToolsSupport = { webToolsSupport?(): Promise<{ version: number }> };
-type AgentPolicySupport = WebToolsSupport & { sandboxPolicySupport(): Promise<{ version: number }> };
+type HistorySupport = { historySupport?(): Promise<{ version: number }> };
+type AgentPolicySupport = WebToolsSupport & HistorySupport & { sandboxPolicySupport(): Promise<{ version: number }> };
 type StoredPolicy = Pick<AgentPolicy, "network" | "webTools" | "workspace" | "sandbox" | "instanceType">;
 const sandboxUnconfirmed = (message: string) => new ServiceUnavailableError({ code: "sandbox_policy_unconfirmed", message });
 const webToolsUnconfirmed = (message: string) => new ServiceUnavailableError({ code: "web_tools_unconfirmed", message });
@@ -144,8 +145,8 @@ const webToolsUnconfirmed = (message: string) => new ServiceUnavailableError({ c
  * Before an agent's object is given `policy`: throws `503 sandbox_policy_unconfirmed` unless its code applies it
  * (`lib/sandbox-policy.ts`). Code from before policies has no `sandboxPolicySupport` and would store a weaker config.
  */
-export const assertAgentPolicySupported = (stub: AgentPolicySupport, policy: AgentPolicy): Promise<void> =>
-  Effect.runPromise(assertAgentPolicySupportedEffect(stub, policy).pipe(Effect.mapError(toApiError)));
+export const assertAgentPolicySupported = (stub: AgentPolicySupport, policy: AgentPolicy, history?: unknown): Promise<void> =>
+  Effect.runPromise(assertAgentPolicySupportedEffect(stub, policy, history).pipe(Effect.mapError(toApiError)));
 
 function* assertSupported(
   request: () => Promise<{ version: number } | undefined>,
@@ -157,8 +158,9 @@ function* assertSupported(
 }
 
 const assertAgentPolicySupportedEffect = Effect.fn("AgentPolicy.assertSupported")(function*(
-  stub: AgentPolicySupport, policy: AgentPolicy,
+  stub: AgentPolicySupport, policy: AgentPolicy, history?: unknown,
 ) {
+  yield* assertHistorySupportedEffect(stub, history);
   const want = wanted(policy);
   if (want.webTools) yield* assertWebToolsSupportedEffect(stub);
   if (!want.network && !want.workspace && !want.sandbox && !want.instanceType) return;
@@ -208,3 +210,47 @@ export function assertAgentPolicyStored(policy: AgentPolicy, stored: StoredPolic
     throw toApiError(sandboxUnconfirmed("The agent's object did not store the instance type (a rollout is in progress); retry shortly"));
   }
 }
+
+/** What `historySupport()` answers on code that has the history tools (`pi/history-extension.ts`). */
+export const HISTORY_BUILTIN_VERSION = 1;
+
+const HistoryConfigInput = Schema.NullOr(Schema.Struct({ enabled: Schema.optionalKey(Schema.Boolean) }));
+const decodeHistoryConfig = Schema.decodeUnknownEffect(HistoryConfigInput);
+
+/** `history`: `{ enabled?: boolean }` or `null` (the default: on). Anything else is a 400. */
+export const normalizeHistoryConfigEffect = Effect.fn("AgentPolicy.normalizeHistoryConfig")((raw: unknown) =>
+  decodeHistoryConfig(raw).pipe(
+    Effect.map((history) => ({ enabled: history?.enabled !== false })),
+    Effect.mapError(() => new ValidationError({
+      code: "invalid_request",
+      message: Predicate.isObject(raw) && !Array.isArray(raw)
+        ? "`history.enabled` must be a boolean"
+        : "`history` must be an object like { \"enabled\": false }, or null",
+    })),
+  ));
+
+export function normalizeHistoryConfig(raw: unknown): { enabled: boolean } {
+  return Effect.runSync(normalizeHistoryConfigEffect(raw).pipe(Effect.mapError(toApiError)));
+}
+
+const historyUnconfirmed = () => new ServiceUnavailableError({
+  code: "history_unconfirmed",
+  message: "The agent's object runs code from before the history tools (a rollout is in progress, up to 24 hours), so " +
+    "it would not keep the `history` setting; nothing was changed. Retry later, or leave `history` out",
+});
+
+/**
+ * Throws `503 history_unconfirmed` when `history` is given explicitly and the agent's object runs code from before
+ * the history tools. Durable Objects take a deploy up to a day later; an older object would drop the field, so an
+ * opt-out would be lost (and the tools would appear once it updates). Without the field nothing is asked: such an
+ * object just has no history tools until it updates.
+ */
+export const assertHistorySupported = (stub: HistorySupport, history: unknown): Promise<void> =>
+  Effect.runPromise(assertHistorySupportedEffect(stub, history).pipe(Effect.mapError(toApiError)));
+
+const assertHistorySupportedEffect = Effect.fn("AgentPolicy.assertHistorySupported")(function*(
+  stub: HistorySupport, history: unknown,
+) {
+  if (history === undefined) return;
+  yield* assertSupported(() => Promise.resolve().then(() => stub.historySupport?.()), () => HISTORY_BUILTIN_VERSION, historyUnconfirmed);
+});

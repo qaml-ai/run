@@ -21,6 +21,14 @@
  *
  * Which VMs: an agent's `egressSecrets` (set only by the facades, from a session's vaults) are part of its VM's policy
  * key (`vmEgressKey`), so a VM is booted with exactly its bindings and every hop confirms them (lib/sandbox-policy.ts).
+ *
+ * GitHub repository tokens (`kind: "github"`, the Claude Managed Agents facade's `github_repository` session resources,
+ * compat/anthropic/github.ts) are bindings too: the placeholder is in `CMA_GITHUB_TOKEN_<resource>`, the clone's git
+ * credential helper hands it to git, and the gateway puts the resource's current token in its place only on HTTPS
+ * requests to github.com and api.github.com, in headers. git sends credentials as `Authorization: Basic
+ * base64(user:password)`, so for these bindings (only) the gateway also substitutes inside a Basic value: it decodes
+ * it, replaces the placeholder and encodes it again. Their key part is marked (`github:`), so code from before them,
+ * which would drop the kind, never boots or confirms a VM with them.
  */
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
@@ -48,7 +56,17 @@ export interface EgressSecretBinding {
   /** The facade whose vault holds the credential (`cma` Claude, `oai` OpenAI); the tenant is the agent's. */
   facade: "cma" | "oai";
   credentialId: string;
+  /**
+   * `github`: a `github_repository` session resource's token (`credentialId` is the resource id), substituted for
+   * github.com and api.github.com, also inside `Authorization: Basic`. Absent: a vault `environment_variable` credential.
+   */
+  kind?: "github";
 }
+
+/** The variable of a `github` binding: `CMA_GITHUB_TOKEN_` and the resource id's suffix. */
+export const GITHUB_TOKEN_ENV_PREFIX = "CMA_GITHUB_TOKEN_";
+const GITHUB_BINDING_NAME_RE = /^CMA_GITHUB_TOKEN_[A-Za-z0-9]{1,64}$/;
+const GITHUB_BINDING_ID_RE = /^sesrsc_[A-Za-z0-9]{1,64}$/;
 
 /** What the gateway is given (props, from the platform's outbound binding only). */
 export interface EgressSecretsProps {
@@ -78,12 +96,12 @@ const RESERVED_NAMES = new Set([
   "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "PIP_CERT", "GIT_SSL_CAINFO", "CARGO_HTTP_CAINFO",
   "npm_config_cafile", "NODE_EXTRA_CA_CERTS", "NODE_OPTIONS",
 ]);
-const RESERVED_PREFIXES = ["CAMELFS_", "CAMELRUN_", "CODEX_"];
+const RESERVED_PREFIXES = ["CAMELFS_", "CAMELRUN_", "CODEX_", GITHUB_TOKEN_ENV_PREFIX];
 
 /**
  * Why `name` cannot be a credential's `secret_name`, or null when it can: ASCII letters, digits and underscores, not
  * starting with a digit, at most 256 characters, and not one of the variables the sandbox needs (its PATH, home, proxy
- * and CA settings, and the `CAMELFS_`, `CAMELRUN_` and `CODEX_` prefixes).
+ * and CA settings, and the `CAMELFS_`, `CAMELRUN_`, `CODEX_` and `CMA_GITHUB_TOKEN_` prefixes).
  */
 export function secretNameProblem(name: unknown): string | null {
   if (typeof name !== "string" || !/^[A-Za-z_][A-Za-z0-9_]{0,255}$/.test(name)) {
@@ -106,6 +124,8 @@ export function newEgressPlaceholder(): string {
 export const isEgressPlaceholder = Schema.is(Schema.String.check(Schema.isPattern(PLACEHOLDER_RE)));
 const isFacade = Schema.is(Schema.Literals(["cma", "oai"]));
 const isCredentialId = Schema.is(Schema.String.check(Schema.isPattern(/^[A-Za-z0-9_-]{1,128}$/)));
+const isGitHubBindingName = Schema.is(Schema.String.check(Schema.isPattern(GITHUB_BINDING_NAME_RE)));
+const isGitHubBindingId = Schema.is(Schema.String.check(Schema.isPattern(GITHUB_BINDING_ID_RE)));
 
 export const normalizeEgressSecretsEffect = Effect.fn("EgressSecrets.normalize")(function*(raw: unknown, field = "egressSecrets") {
   if (raw === undefined || raw === null) return null;
@@ -119,8 +139,17 @@ export const normalizeEgressSecretsEffect = Effect.fn("EgressSecrets.normalize")
   const out: EgressSecretBinding[] = [];
   for (const b of raw as Array<Record<string, unknown>>) {
     if (!b || typeof b !== "object") return yield* invalid("entries must be objects");
-    const problem = secretNameProblem(b.name);
-    if (problem) return yield* invalid(`name ${problem}`);
+    if (b.kind !== undefined && b.kind !== "github") return yield* invalid("kind must be github or absent");
+    const github = b.kind === "github";
+    if (github) {
+      if (!isGitHubBindingName(b.name)) return yield* invalid("github name is malformed");
+      if (b.facade !== "cma" || !isGitHubBindingId(b.credentialId)) {
+        return yield* invalid("github bindings are the cma facade's session resources");
+      }
+    } else {
+      const problem = secretNameProblem(b.name);
+      if (problem) return yield* invalid(`name ${problem}`);
+    }
     if (!isEgressPlaceholder(b.placeholder)) return yield* invalid("placeholder is malformed");
     if (!isFacade(b.facade)) return yield* invalid("facade must be cma or oai");
     if (!isCredentialId(b.credentialId)) return yield* invalid("credentialId is malformed");
@@ -129,7 +158,7 @@ export const normalizeEgressSecretsEffect = Effect.fn("EgressSecrets.normalize")
     if (placeholders.has(b.placeholder)) return yield* invalid("repeats a placeholder");
     names.add(name);
     placeholders.add(b.placeholder);
-    out.push({ name, placeholder: b.placeholder, facade: b.facade, credentialId: b.credentialId });
+    out.push({ name, placeholder: b.placeholder, facade: b.facade, credentialId: b.credentialId, ...(github ? { kind: "github" as const } : {}) });
   }
   return out.sort((a, b) => a.name.localeCompare(b.name));
 });
@@ -139,10 +168,13 @@ export function normalizeEgressSecrets(raw: unknown, field?: string): EgressSecr
   return Effect.runSync(normalizeEgressSecretsEffect(raw, field).pipe(Effect.mapError(toApiError)));
 }
 
-/** The bindings' part of a VM's policy key: "" for none. Names and placeholders only (neither is secret). */
+/**
+ * The bindings' part of a VM's policy key: "" for none. Names and placeholders only (neither is secret); a `github`
+ * binding is marked, so code that does not know the kind (and would drop it) never matches.
+ */
 export function egressSecretsKey(bindings: readonly EgressSecretBinding[] | null | undefined): string {
   if (!bindings?.length) return "";
-  return `secrets:${[...bindings].map((b) => `${b.name}=${b.placeholder}`).sort().join(",")}`;
+  return `secrets:${[...bindings].map((b) => `${b.kind === "github" ? "github:" : ""}${b.name}=${b.placeholder}`).sort().join(",")}`;
 }
 
 /**
@@ -206,6 +238,34 @@ export function egressSubstitutionFailed(err: EgressSubstitutionError | string):
 }
 
 const encoder = new TextEncoder();
+
+/** The hosts a `github` binding's token goes to, in headers only. */
+export const GITHUB_TOKEN_HOSTS: readonly string[] = ["github.com", "api.github.com"];
+
+const BASIC_RE = /^(Basic)(\s+)([A-Za-z0-9+/]+={0,2})$/i;
+
+/** The decoded credentials of an `Authorization: Basic` value (latin1, as RFC 7617 allows), or null when it is not one. */
+function basicCredentials(value: string): { scheme: string; space: string; decoded: string } | null {
+  const m = BASIC_RE.exec(value.trim());
+  if (!m) return null;
+  try {
+    return { scheme: m[1]!, space: m[2]!, decoded: atob(m[3]!) };
+  } catch {
+    return null;
+  }
+}
+
+/** True when `value` holds `b`'s placeholder as it is, or (a `github` binding, an Authorization header) inside Basic. */
+function headerHolds(name: string, value: string, b: EgressSecretBinding): boolean {
+  if (value.includes(b.placeholder)) return true;
+  return b.kind === "github" && name.toLowerCase() === "authorization" && (basicCredentials(value)?.decoded.includes(b.placeholder) ?? false);
+}
+
+/** `secret` as Basic credentials may carry it: latin1 only (a token outside it is refused, never mangled). */
+function latin1(secret: string): string | null {
+  return /^[\x00-\xff]*$/.test(secret) ? secret : null;
+}
+
 const PREFIX_BYTES = encoder.encode(EGRESS_PLACEHOLDER_PREFIX);
 
 /** How one placeholder in a body is handled: its secret's bytes, kept as it is (null), or the request fails. */
@@ -342,7 +402,7 @@ export const substituteEgressSecretsEffect = Effect.fn("EgressSecrets.substitute
   if (url.protocol !== "https:") return request;
   const host = url.hostname.toLowerCase().replace(/\.$/, "");
   const inHeaders = bindings.filter((b) => {
-    for (const [, v] of request.headers) if (v.includes(b.placeholder)) return true;
+    for (const [k, v] of request.headers) if (headerHolds(k, v, b)) return true;
     return false;
   });
   const hasBody = request.body !== null;
@@ -380,14 +440,24 @@ export const substituteEgressSecretsEffect = Effect.fn("EgressSecrets.substitute
   for (const [k, v] of request.headers) {
     let value = v;
     for (const b of inHeaders) {
-      if (!value.includes(b.placeholder)) continue;
+      if (!headerHolds(k, value, b)) continue;
       const s = stateOf(b);
       // A credential that is gone fails the request wherever its placeholder is: never sent pretending to work.
       if (!s.ok) return egressSubstitutionFailed(new EgressSubstitutionError(b, s.reason));
       if (!s.injection.header || !credentialAllowsHost(s.networking, host)) continue;
       const secret = yield* Effect.result(secretFor(b, s));
       if (Result.isFailure(secret)) return egressSubstitutionFailed(secret.failure);
-      value = value.replaceAll(b.placeholder, secret.success);
+      if (value.includes(b.placeholder)) {
+        value = value.replaceAll(b.placeholder, secret.success);
+        continue;
+      }
+      // A github binding inside `Authorization: Basic` (git's credentials): decoded, replaced, encoded again.
+      const basic = basicCredentials(value)!;
+      const token = latin1(secret.success);
+      if (token === null) {
+        return egressSubstitutionFailed(new EgressSubstitutionError(b, "its token has characters Basic credentials cannot carry"));
+      }
+      value = `${basic.scheme}${basic.space}${btoa(basic.decoded.replaceAll(b.placeholder, token))}`;
     }
     headers.append(k, value);
   }

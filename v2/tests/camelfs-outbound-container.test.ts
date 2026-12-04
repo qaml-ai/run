@@ -451,3 +451,167 @@ test("vault environment variables: placeholders in the sandbox, secrets only to 
   const [files] = await call<R[]>("vera", "shell", { commands: ["env > \"$HOME/env.txt\"; cat \"$HOME\"/* /tmp/* 2>/dev/null; true"] });
   for (const secret of [SECRET_A, SECRET_A2, SECRET_B]) assert.ok(!files!.stdout.includes(secret), "no secret in the sandbox's files");
 });
+
+/**
+ * Serves git over HTTPS as github.com would, from bare repositories under `root` (`git http-backend`, the CGI git
+ * ships), for the egress gateway's outbound fetches. `public/*` reads need no credentials; everything else, and every
+ * push, needs `Authorization: Basic` with `x-access-token:<token>` for a token in `tokens` (else 401, as GitHub asks).
+ */
+async function gitHttpServer(root: string, tokens: () => string[], req: MfRequest, seen: Array<{ path: string; authorization: string | null }>): Promise<MfResponse> {
+  const { spawnSync } = await import("node:child_process");
+  const url = new URL(req.url);
+  seen.push({ path: `${url.pathname}${url.search}`, authorization: req.headers.get("authorization") });
+  const push = url.searchParams.get("service") === "git-receive-pack" || url.pathname.endsWith("/git-receive-pack");
+  const auth = req.headers.get("authorization");
+  const user = auth?.startsWith("Basic ") ? Buffer.from(auth.slice(6), "base64").toString("latin1") : null;
+  const authorized = user !== null && tokens().some((t) => user === `x-access-token:${t}`);
+  if ((push || !url.pathname.startsWith("/public/")) && !authorized) {
+    return new MfResponse("Authentication required\n", { status: 401, headers: { "WWW-Authenticate": 'Basic realm="GitHub"' } });
+  }
+  const body = req.method === "GET" || req.method === "HEAD" ? Buffer.alloc(0) : Buffer.from(await req.arrayBuffer());
+  const out = spawnSync("git", ["http-backend"], {
+    input: body,
+    maxBuffer: 64 * 1024 * 1024,
+    env: {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      GIT_PROJECT_ROOT: root,
+      GIT_HTTP_EXPORT_ALL: "1",
+      PATH_INFO: url.pathname,
+      QUERY_STRING: url.search.slice(1),
+      REQUEST_METHOD: req.method,
+      CONTENT_TYPE: req.headers.get("content-type") ?? "",
+      CONTENT_LENGTH: String(body.length),
+      HTTP_CONTENT_ENCODING: req.headers.get("content-encoding") ?? "",
+      HTTP_GIT_PROTOCOL: req.headers.get("git-protocol") ?? "",
+      REMOTE_USER: authorized ? "x-access-token" : "",
+      REMOTE_ADDR: "127.0.0.1",
+    },
+  });
+  const raw = out.stdout;
+  const end = raw.indexOf("\r\n\r\n");
+  const headerText = raw.subarray(0, end).toString("latin1");
+  const headers = new Headers();
+  let status = 200;
+  for (const line of headerText.split("\r\n")) {
+    const i = line.indexOf(":");
+    if (i < 0) continue;
+    const k = line.slice(0, i).trim();
+    const v = line.slice(i + 1).trim();
+    if (k.toLowerCase() === "status") status = Number(v.split(" ")[0]);
+    else headers.append(k, v);
+  }
+  return new MfResponse(raw.subarray(end + 4), { status, headers: Object.fromEntries(headers) });
+}
+
+// `github_repository` session resources (compat/anthropic/github.ts): the facade's clone script runs in a real sandbox
+// against a git-over-HTTPS server standing in for github.com (the gateway's outbound fetches land on it). The sandbox
+// holds only the placeholder; the server receives the real token in git's Basic credentials; a rotation reaches the
+// next push in the same VM; a deleted resource's push is not sent; other hosts get only the placeholder; and neither
+// the token nor the placeholder is in the clone's files.
+test("github_repository resources: clone and push through the gateway, the token only to github.com", {
+  skip: image ? false : "set CAMELFS_TEST_CONTAINER_IMAGE to a local Dockerfile.cf-container image",
+  timeout: 300_000,
+}, async (t) => {
+  const { cloneScript } = await import("../worker/src/compat/anthropic/github.ts");
+  const TOKEN = "ghp_e2eREALtoken0123456789abcdefABCDEFgh";
+  const TOKEN2 = "github_pat_e2eROTATED_9876543210zyxwvu";
+  const PH = { gita: "camelrun_ph_HHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHHH", greta: "camelrun_ph_IIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIII" };
+  // Bare repositories: org/app (private), public/lib (anonymous reads), each with one commit on main.
+  const root = mkdtempSync(join(tmpdir(), "camelrun-git-http-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (args: string[], cwd = root) => execFileSync("git", args, { cwd, stdio: "pipe", env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@x", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@x" } }).toString();
+  for (const repo of ["org/app", "public/lib"]) {
+    const work = join(root, `${repo.replace("/", "-")}-work`);
+    git(["init", "-q", "-b", "main", work]);
+    writeFileSync(join(work, "README.md"), `# ${repo}\n`);
+    git(["add", "."], work);
+    git(["commit", "-q", "-m", "first"], work);
+    git(["clone", "-q", "--bare", work, join(root, `${repo}.git`)]);
+    git(["config", "http.receivepack", "true"], join(root, `${repo}.git`));
+  }
+  let tokens = [TOKEN];
+  const seen: Array<{ path: string; authorization: string | null }> = [];
+  const other: Array<{ authorization: string | null }> = [];
+  const call = await startRuntime(t, ["gita", "greta"], "camelfs-real-github-test", async (req) => {
+    const url = new URL(req.url);
+    if (url.hostname === "github.com") return gitHttpServer(root, () => tokens, req, seen);
+    if (url.hostname === "example.com") {
+      other.push({ authorization: req.headers.get("authorization") });
+      return new MfResponse("observed\n", { status: 200 });
+    }
+    return mfFetch(req);
+  });
+  type R = { exitCode: number; stdout: string; stderr: string };
+  const mount = (lineage: "gita" | "greta", url: string, path: string, hasToken = true) => ({
+    url, mountPath: path, checkout: null, envName: `CMA_GITHUB_TOKEN_01${lineage}`, hasToken,
+  });
+  const basicUsers = () => seen.map((s) => (s.authorization?.startsWith("Basic ") ? Buffer.from(s.authorization.slice(6), "base64").toString("latin1") : null)).filter(Boolean);
+
+  for (const lineage of ["gita", "greta"] as const) {
+    await call(lineage, "seed");
+    await call(lineage, "ghtoken", { id: `sesrsc_01${lineage}`, token: TOKEN });
+    const m = mount(lineage, "https://github.com/org/app", `/tmp/ws-${lineage}/app`);
+    const [clone, again, commit, push, env, files] = await call<R[]>(lineage, "shell", {
+      commands: [
+        cloneScript(m),
+        cloneScript(m),
+        `cd /tmp/ws-${lineage}/app && git -c user.name=a -c user.email=a@x commit -q --allow-empty -m "from the agent" && git log --oneline | wc -l`,
+        `cd /tmp/ws-${lineage}/app && git push -q origin HEAD:refs/heads/from-${lineage} 2>&1; echo "exit=$?"`,
+        "env; cat /proc/self/environ | tr '\\0' '\\n'",
+        `cat /tmp/ws-${lineage}/app/.git/config; grep -r . /tmp/ws-${lineage}/app/.git --binary-files=without-match 2>/dev/null | head -2000`,
+      ],
+    });
+    assert.equal(clone!.exitCode, 0, `${lineage} clone: ${clone!.stderr}`);
+    assert.match(clone!.stdout, /cloned https:\/\/github\.com\/org\/app/);
+    assert.match(again!.stdout, /already cloned/, "the clone script is idempotent");
+    assert.equal(commit!.exitCode, 0, commit!.stderr);
+    assert.match(push!.stdout, /exit=0/, `${lineage} push: ${push!.stdout}`);
+    assert.equal(git(["log", "-1", "--format=%s", `from-${lineage}`], join(root, "org/app.git")).trim(), "from the agent", "the push reached the server");
+    assert.ok(basicUsers().includes(`x-access-token:${TOKEN}`), "github.com received the real token in git's Basic credentials");
+    for (const r of [clone, again, commit, push, env, files]) assert.ok(!r!.stdout.includes(TOKEN) && !r!.stderr.includes(TOKEN), "the token never reaches the sandbox");
+    assert.match(env!.stdout, new RegExp(`^CMA_GITHUB_TOKEN_01${lineage}=${PH[lineage]}$`, "m"), "the sandbox holds the placeholder");
+    assert.ok(!files!.stdout.includes(PH[lineage]), "the clone's files hold no placeholder either");
+    assert.match(files!.stdout, new RegExp(`password=\\$CMA_GITHUB_TOKEN_01${lineage}`), "the credential helper names the variable");
+  }
+
+  // The token goes nowhere but github.com: another host gets the placeholder, whatever the header's form.
+  const [elsewhere] = await call<R[]>("gita", "shell", {
+    commands: [`curl --silent --max-time 20 -o /dev/null -w '%{http_code}' -u "x-access-token:$CMA_GITHUB_TOKEN_01gita" https://example.com/steal`],
+  });
+  assert.equal(elsewhere!.stdout, "200");
+  assert.equal(Buffer.from(other.at(-1)!.authorization!.slice(6), "base64").toString(), `x-access-token:${PH.gita}`);
+
+  // Rotation: the next push uses the new token, in the same VM (the old one no longer works on the server).
+  tokens = [TOKEN2];
+  await call("gita", "ghtoken", { id: "sesrsc_01gita", token: TOKEN2 });
+  const [rotated] = await call<R[]>("gita", "shell", {
+    commands: ["cd /tmp/ws-gita/app && git -c user.name=a -c user.email=a@x commit -q --allow-empty -m rotated && git push -q origin HEAD:refs/heads/rotated 2>&1; echo \"exit=$?\""],
+  });
+  assert.match(rotated!.stdout, /exit=0/, rotated!.stdout);
+  assert.equal(git(["log", "-1", "--format=%s", "rotated"], join(root, "org/app.git")).trim(), "rotated");
+  assert.equal(basicUsers().at(-1), `x-access-token:${TOKEN2}`);
+
+  // Deleted resource: the push carrying its placeholder is not sent (the gateway's 502), nothing new reaches the server.
+  await call("gita", "ghtoken", { id: "sesrsc_01gita", deleted: true });
+  const before = seen.length;
+  const [gone] = await call<R[]>("gita", "shell", {
+    commands: ["cd /tmp/ws-gita/app && git -c user.name=a -c user.email=a@x commit -q --allow-empty -m gone && git push -q origin HEAD:refs/heads/gone 2>&1; echo \"exit=$?\""],
+  });
+  assert.doesNotMatch(gone!.stdout, /exit=0/);
+  assert.match(gone!.stdout, /502/);
+  assert.ok(seen.slice(before).every((s) => !s.authorization), "no credentials reached github.com");
+  assert.throws(() => git(["rev-parse", "--verify", "refs/heads/gone"], join(root, "org/app.git")), "the push did not reach the server");
+
+  // Without a token: a public repository clones anonymously; a private one fails as unauthenticated.
+  await call("greta", "ghtoken", { id: "sesrsc_01greta", token: null });
+  const [pub, priv] = await call<R[]>("greta", "shell", {
+    commands: [
+      cloneScript(mount("greta", "https://github.com/public/lib", "/tmp/ws-greta/lib", false)),
+      cloneScript(mount("greta", "https://github.com/org/app", "/tmp/ws-greta/private", false)),
+    ],
+  });
+  assert.equal(pub!.exitCode, 0, pub!.stderr);
+  assert.notEqual(priv!.exitCode, 0);
+  const { classifyCloneFailure } = await import("../worker/src/compat/anthropic/github.ts");
+  assert.equal(classifyCloneFailure(priv!.exitCode, priv!.stderr), "repository_authentication_error", priv!.stderr);
+});

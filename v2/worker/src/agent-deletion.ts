@@ -9,7 +9,10 @@
  * 4. wipes the agent's storage (after one last flush), keeping only a tombstone;
  * 5. removes the tenant's index entry (with its folded key, `agent_key_lc`) and turns off the channels bound to the
  *    agent (`agent_deleted`; they were turned off as the deletion began too);
- * 6. records the outcome on the tombstone.
+ * 6. deletes the repos provisioned for the agent (`repos.owner_agent_id`) that no other agent, definition or channel
+ *    uses, with their lineages (`TenantDO.deleteAgentOwnedRepos`); a repo the caller supplied is never deleted, and
+ *    `keepRepo` (in the params, so retries and restarts see it) skips the step;
+ * 7. records the outcome on the tombstone.
  *
  * Each step is an RPC into the agent's object, which may still run code from before these steps (deferred updates):
  * every step asks `agentDeletionSupport` first and refuses retryably until the object has them.
@@ -30,6 +33,8 @@ export interface AgentDeletionParams {
   agentId: string;
   agentKey: string | null;
   requestedAt: number;
+  /** Skip the owned-repo step (`DELETE /v2/agents/:id?keepRepo=true`). Kept in the params: retries and restarts see it. */
+  keepRepo?: boolean;
 }
 
 export interface AgentDeletionStatus {
@@ -45,6 +50,8 @@ export interface AgentDeletionStatus {
   /** The Workflow instance's own state (`complete`, `running`, `errored`, ...), or null when it is gone. */
   workflowState: DurableTaskStatus["state"] | null;
   error: { message: string } | null;
+  /** Whether the repo provisioned for the agent is kept (absent when its object predates the option). */
+  keepRepo?: boolean;
 }
 
 const agentDeletionId = (agentId: string) => durableTaskId("delete-agent", agentId);
@@ -76,14 +83,24 @@ export async function requireDeletionSupport(env: Env, agentId: string): Promise
  */
 export async function startAgentDeletion(
   env: Env,
-  input: { tenantId: string; agentId: string; agentKey?: string | null },
+  input: { tenantId: string; agentId: string; agentKey?: string | null; keepRepo?: boolean },
 ): Promise<AgentDeletionStatus> {
   const task = durableTask<AgentDeletionParams>(env, "agent_deletion");
   await requireDeletionSupport(env, input.agentId);
   const deletionId = await agentDeletionId(input.agentId);
   const record = await getAgentStub(env, input.agentId).beginDeletion({
     v: 1, tenantId: input.tenantId, agentId: input.agentId, instanceId: deletionId, requestedAt: Date.now(),
+    keepRepo: input.keepRepo === true,
   });
+  // A repeated DELETE joins the deletion under way, which keeps its own choice: a different one is refused, not
+  // silently ignored.
+  if (record.keepRepo !== undefined && record.keepRepo !== (input.keepRepo === true)) {
+    throw new ApiError(
+      409,
+      "deletion_keep_repo_conflict",
+      `This agent's deletion is already under way with keepRepo=${record.keepRepo}; it cannot change`,
+    );
+  }
   // Its channels turn off now, not when the index entry goes at the end (the agent already refuses their turns).
   try {
     await getTenantStub(env, input.tenantId).disableAgentChannels(input.agentId);
@@ -93,6 +110,9 @@ export async function startAgentDeletion(
   }
   const params: AgentDeletionParams = {
     v: 1, tenantId: record.tenantId, agentId: record.agentId, agentKey: record.agentKey, requestedAt: record.requestedAt,
+    // The object's record is the authority (a restart after a failure keeps the first choice); an object from before
+    // the option has none, so the request's is used.
+    keepRepo: record.keepRepo ?? input.keepRepo === true,
   };
   const started = await task.start(deletionId, params);
   let state: DurableTaskStatus | null = null;
@@ -120,6 +140,7 @@ function render(record: AgentDeletionRecord, task: DurableTaskStatus | null): Ag
     deletedAt: record.completedAt ?? (task?.state === "complete" ? ((task.output as { deletedAt?: number } | null)?.deletedAt ?? null) : null),
     workflowState: task?.state ?? null,
     error: task?.error ? { message: task.error.message } : null,
+    ...(record.keepRepo !== undefined ? { keepRepo: record.keepRepo } : {}),
   };
 }
 

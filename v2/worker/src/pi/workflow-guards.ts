@@ -24,7 +24,7 @@ export function filterEnabledToolEntries<
   T extends { extension: { name: string }; tool: { name: string; deferred?: boolean } },
 >(
   registeredTools: readonly T[],
-  cfg: Pick<AgentConfig, "builtins" | "tools" | "skills" | "mcpServers" | "builtinTools"> & Partial<Pick<AgentConfig, "channel">>,
+  cfg: Pick<AgentConfig, "builtins" | "tools" | "skills" | "mcpServers" | "builtinTools"> & Partial<Pick<AgentConfig, "channel" | "history">>,
   opts: { hasCodemodeSandbox: boolean },
 ): T[] {
   const builtins = new Set(cfg.builtins ?? []);
@@ -42,6 +42,8 @@ export function filterEnabledToolEntries<
       ((name === "read_skill" || name === "search_skills") && hasSkills) ||
       // Every agent of an adapter channel can post on its channel (worker/src/channels/agent-tool.ts).
       (extension.name === "camelrun-channel" && Boolean(cfg.channel)) ||
+      // The history tools are every agent's, unless opted out (`builtins: ["history"]` is accepted and changes nothing).
+      (extension.name === "camelrun-history" && cfg.history?.enabled !== false) ||
       (builtin(name) && enabledBySuite(extension.name, name, builtins, opts)),
   );
   const hasDeferredTools = baseEnabled.some(({ tool }) => tool.deferred === true);

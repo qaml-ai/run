@@ -35,7 +35,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import { HttpRouter, HttpServerError, HttpServerRequest, HttpServerResponse } from "effect/http";
-import { getAgentStub } from "../../agent-do.ts";
+import { getAgentStub, type WorkspaceSetupResult } from "../../agent-do.ts";
 import { startPreparedRun } from "../../agent-run-start.ts";
 import { json, readBoundedRequestText, webRequest } from "../../api/support.ts";
 import { Auth } from "../../auth.ts";
@@ -137,8 +137,11 @@ import {
   type SessionRosterEntry,
 } from "./multiagent.ts";
 import * as memory from "./memory.ts";
+import * as github from "./github.ts";
+import { emitCmaWebhooksLater, type CmaWebhookEvent } from "./webhook-events.ts";
+import { registerCmaWebhookRoutes } from "./webhook-routes.ts";
 import { bindingOf, prefixBinding, registerVaultRoutes, sessionVaultIds, vaultBindingChanged, vaultEnvChanged, withVaultCredentials, withVaultEnv, type SessionVaults } from "./vaults.ts";
-import { assertEgressSecretsStored, type EgressSecretBinding } from "../../lib/egress-secrets.ts";
+import { assertEgressSecretsStored, MAX_EGRESS_SECRETS, type EgressSecretBinding } from "../../lib/egress-secrets.ts";
 import { normalizeSandboxEnvironment, type SandboxEnvironment } from "../../lib/sandbox-env.ts";
 
 import {
@@ -200,8 +203,10 @@ interface AgentDoc extends Json {
 
 interface SessionResource extends Json {
   resource: Json;
-  /** Where the file (or a memory store's directory) is in the session agent's workspace repo. */
+  /** Where the file (or a memory store's directory, or a GitHub clone) is in the session agent's workspace repo. */
   repoPath: string;
+  /** A `github_repository` resource: what its clone needs (no token, no placeholder; `github.ts`). */
+  github?: github.GitHubMount;
 }
 
 interface SessionDoc extends Json {
@@ -480,7 +485,10 @@ async function syncSessionVaults(cma: Cma, doc: SessionDoc): Promise<void> {
     const current = await stub.getState();
     if (current.tenantId !== cma.auth.tenantId || current.key !== doc.camelKey) throw notFound("Session", doc.session.id as string);
     const applied = await withVaultEnv(cma, vaults.ids, current.egressSecrets ?? []);
-    const want = applied.egressSecrets.length ? applied.egressSecrets : null;
+    // The GitHub repositories' bindings are not the vaults': kept as they are.
+    const repos = (current.egressSecrets ?? []).filter((b) => b.kind === "github");
+    const all = [...applied.egressSecrets, ...repos].sort((a, b) => a.name.localeCompare(b.name));
+    const want = all.length ? all : null;
     const res = await stub.initAgent({ id: doc.camelAgentId, tenantId: cma.auth.tenantId, key: doc.camelKey, egressSecrets: want });
     assertEgressSecretsStored(want, res.config.egressSecrets);
     doc.vaults = { ...doc.vaults!, env: applied.env };
@@ -1423,6 +1431,11 @@ async function sendEventsPrepared(cma: Cma, doc: SessionDoc, events: unknown, ru
           await getAgentStub(cma.env, doc.camelAgentId).syncMemoryMounts("turn_start");
           timing?.mark("memory");
         }
+        // GitHub repositories: cloned before the agent runs (a failure is a session.error; the turn goes on).
+        if ((doc.resources ?? []).some((r) => r.github)) {
+          await prepareRepositories(cma, doc);
+          timing?.mark("repos");
+        }
         const p = await prepFor("run");
         const run = await startPreparedRun(cma.env, cma.exec, cma.auth.tenantId, p.run, p.preacquireRunId, (stub, hints) =>
           budgetUsd !== undefined ? stub.startSessionRun(body, hints, budgetUsd) : stub.startRun(body, hints));
@@ -1663,17 +1676,19 @@ interface ResourceInput {
   mountPath: string | null;
 }
 
-/** A session-create resource: a file, or a memory store (attached at creation only, as in Managed Agents). */
-function parseCreateResource(raw: unknown): ResourceInput | memory.MemoryAttachInput {
+/**
+ * A session-create resource: a file, or a memory store or a GitHub repository (both attached at creation only, as in
+ * Managed Agents).
+ */
+function parseCreateResource(raw: unknown): ResourceInput | memory.MemoryAttachInput | github.GitHubResourceInput {
   const r = isObject(raw) ? raw : {};
+  if (r.type === "github_repository") return github.parseGitHubResource(r);
   return r.type === "memory_store" ? memory.parseMemoryResource(r) : parseResourceInput(r);
 }
 
 function parseResourceInput(raw: unknown): ResourceInput {
   const r = isObject(raw) ? raw : {};
-  if (r.type === "github_repository") {
-    throw notSupported("github_repository session resources (camelRun agents work in a camelRun repo: /v2/repos, or clone in bash)");
-  }
+  if (r.type === "github_repository") throw invalid("github_repository resources can only be attached when the session is created");
   if (r.type === "memory_store") throw invalid("Memory stores can only be attached when the session is created");
   if (r.type !== "file") throw invalid("resource type must be 'file', 'github_repository' or 'memory_store'");
   if (typeof r.file_id !== "string" || r.file_id.length < 1 || r.file_id.length > 128) throw invalid("file_id is required");
@@ -1705,6 +1720,14 @@ function assertResourcesWritable(workspace: WorkspaceAccess | undefined, inputs:
   const denied = deniedWritePath(workspace, { puts: inputs.map((r) => ({ path: resourceRepoPath(r) })) });
   if (denied !== null) {
     throw compatError(403, "permission_error", `workspace_read_only: this session's environment makes '/${denied}' read-only, so a file cannot be mounted there`);
+  }
+}
+
+/** A clone is written as the session agent (its bash): a read-only workspace refuses it before the session is made. */
+function assertRepositoriesWritable(workspace: WorkspaceAccess | undefined, inputs: github.GitHubResourceInput[]): void {
+  const denied = deniedWritePath(workspace, { puts: inputs.map((g) => ({ path: `${github.githubRepoPath(g.mountPath)}/.git/HEAD` })) });
+  if (denied !== null) {
+    throw compatError(403, "permission_error", `workspace_read_only: this session's environment makes '/${denied}' read-only, so a repository cannot be cloned there`);
   }
 }
 
@@ -1761,7 +1784,8 @@ function sessionInstructions(doc: SessionDoc, filesNote: string | null, linked: 
   const system = ((doc.session.agent as Json).system as string | null) ?? "";
   const roster = doc.roster?.length ? rosterNote(doc.roster) : "";
   const stores = (doc.resources ?? []).filter((r) => r.resource.type === "memory_store").map((r) => r.resource);
-  return [system, roster, filesNote ?? "", stores.length > 0 ? memory.memoryNote(stores, linked) : "", ...(doc.systemMessages ?? [])]
+  const repos = (doc.resources ?? []).flatMap((r) => (r.github ? [r.github] : []));
+  return [system, roster, filesNote ?? "", stores.length > 0 ? memory.memoryNote(stores, linked) : "", repos.length > 0 ? github.githubNote(repos) : "", ...(doc.systemMessages ?? [])]
     .filter(Boolean)
     .join("\n\n");
 }
@@ -1803,6 +1827,61 @@ async function mountMemoryStores(
     await cma.tenant.compatDelete(NS_SESSION, doc.session.id as string).catch(() => false);
     throw err;
   }
+}
+
+/**
+ * Before a turn: the session's GitHub repositories are cloned (`github.ts`), in the session agent's sandbox. A clone
+ * not done yet runs now (one that failed before runs again) and the turn waits for it; each failure is logged as a
+ * `session.error` with its repository error type and `retry_status: retrying`, and the turn goes on without that
+ * repository, as at Anthropic. A session whose network cannot reach github.com logs that once and does not try.
+ */
+async function prepareRepositories(cma: Cma, doc: SessionDoc): Promise<void> {
+  const repos = (doc.resources ?? []).filter((r) => r.github);
+  if (repos.length === 0) return;
+  let logged = false;
+  const log = (error: Json) => {
+    doc.logged.push({ id: newId("sesn").replace(/^sesn_/, "sevt_g"), error, processed_at: new Date().toISOString(), type: "session.error" });
+    logged = true;
+  };
+  for (const r of repos) {
+    if (r.github!.unreachable && !r.github!.unreachableLogged) {
+      log(github.unreachableErrorObject(r.github!));
+      r.github!.unreachableLogged = true;
+    }
+  }
+  const cloneable = repos.filter((r) => !r.github!.unreachable);
+  if (cloneable.length > 0) {
+    const steps = cloneable.map((r) => github.cloneStep(r.resource.id as string, r.github!));
+    const out = await runRepositorySetup(cma, doc, steps);
+    for (const res of out.results) {
+      if (res.ok) continue;
+      const r = cloneable.find((c) => github.cloneStepId(c.resource.id as string) === res.id)!;
+      log(github.cloneErrorObject(r.github!, res));
+      console.log({ message: "anthropic compat github clone failed", request_id: cma.requestId, session_id: doc.session.id, resource_id: r.resource.id, exit_code: res.exitCode });
+    }
+  }
+  if (!logged) return;
+  doc.logged = doc.logged.slice(-MAX_LOGGED_EVENTS);
+  await saveSession(cma, doc);
+  cma.exec.waitUntil(getAgentStub(cma.env, doc.camelAgentId).notifyCompatWatchers().catch(() => 0));
+}
+
+/**
+ * The session agent's `runWorkspaceSetup` (AgentDO). Its object runs code from before it during a rollout (deferred
+ * updates, up to 24 h): then the turn is refused with a 503 and nothing is sent, never run without its repositories.
+ */
+async function runRepositorySetup(cma: Cma, doc: SessionDoc, steps: Array<{ id: string; command: string; timeoutS: number }>): Promise<{ results: WorkspaceSetupResult[] }> {
+  let out: { version?: number; results: WorkspaceSetupResult[] } | null = null;
+  try {
+    out = await getAgentStub(cma.env, doc.camelAgentId).runWorkspaceSetup(steps);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!/runWorkspaceSetup|not a function|does not exist|no such method/i.test(msg)) throw err;
+  }
+  if (!out || out.version !== 1 || !Array.isArray(out.results)) {
+    throw compatError(503, "overloaded_error", "The session's agent runs code from before GitHub repository resources (a rollout is in progress); nothing was sent. Retry shortly.");
+  }
+  return out;
 }
 
 function memCtx(cma: Cma): memory.MemCtx {
@@ -2451,6 +2530,8 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
   const WRITE = "agent:admin";
   const IMPORT = "*";
   const unsupported = (what: string): RouteHandler => () => Effect.fail(notSupported(what));
+  /** Managed Agents webhooks for what a route did (`webhook-events.ts`), raised after the response. */
+  const hook = (cma: Cma, type: CmaWebhookEvent["type"], id: string) => emitCmaWebhooksLater(cma.env, cma.exec, cma.auth.tenantId, [{ type, id }]);
 
   const resourceRoute = <Doc>(path: string, kind: string, load: (cma: Cma, id: string) => Promise<Doc>) =>
     (method: "GET" | "POST" | "DELETE", suffix: string, scope: string, handler: (c: C, cma: Cma, doc: Doc) => Promise<ServerResponse>) =>
@@ -2468,6 +2549,7 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
     const agent = { ...built, id, version: 1, created_at: now, updated_at: now, archived_at: null };
     await resolveSkillRefs(skillRefDeps(cma), (agent as Json).skills);
     await putAgent(cma, agent);
+    hook(cma, "agent.created", id);
     return json(redactAgentForRead(agent));
   }));
   add("GET", "/v1/agents", route(READ, async (c, cma) => {
@@ -2496,12 +2578,14 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
     const now = new Date().toISOString();
     const agent = { ...next, id: doc.agent.id, version: (doc.agent.version as number) + 1, created_at: doc.agent.created_at, updated_at: now, archived_at: null };
     await putAgent(cma, agent);
+    hook(cma, "agent.updated", agent.id as string);
     return json(redactAgentForRead(agent));
   });
   agentRoute("POST", "/archive", WRITE, async (_c, cma, doc) => {
     if (!doc.agent.archived_at) {
       doc.agent = { ...doc.agent, archived_at: new Date().toISOString() };
       await cma.tenant.compatPut(NS_AGENT, doc.agent.id as string, doc);
+      hook(cma, "agent.archived", doc.agent.id as string);
     }
     return json(redactAgentForRead(doc.agent));
   });
@@ -2535,6 +2619,7 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
     };
     environmentWorkspace(environment.metadata); // validates camelrun.workspace / camelrun.read_only_paths
     await cma.tenant.compatPut(NS_ENV, environment.id, { environment });
+    hook(cma, "environment.created", environment.id);
     return json(environment);
   }));
   add("GET", "/v1/environments", route(READ, async (c, cma) => {
@@ -2556,16 +2641,20 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
     if (body.metadata !== undefined) next.metadata = normalizeMetadata(body.metadata, env.metadata as Record<string, string>);
     environmentWorkspace(next.metadata);
     await cma.tenant.compatPut(NS_ENV, env.id as string, { environment: next });
+    // Only an update that changed a field is an `environment.updated`, as at Anthropic.
+    if (JSON.stringify({ ...next, updated_at: null }) !== JSON.stringify({ ...env, updated_at: null })) hook(cma, "environment.updated", env.id as string);
     return json(next);
   });
   add("DELETE", "/v1/environments/:id", route(WRITE, async (c, cma) => {
     const id = pid(c, "Environment");
     if (!(await cma.tenant.compatDelete(NS_ENV, id))) throw notFound("Environment", id);
+    hook(cma, "environment.deleted", id);
     return json({ id, type: "environment_deleted" });
   }));
   environmentRoute("POST", "/archive", WRITE, async (_c, cma, env) => {
     const next = env.archived_at ? env : { ...env, archived_at: new Date().toISOString() };
     await cma.tenant.compatPut(NS_ENV, env.id as string, { environment: next });
+    if (!env.archived_at) hook(cma, "environment.archived", env.id as string);
     return json(next);
   });
   add("*", "/v1/environments/:id/work/*", unsupported("self-hosted environment work queues"));
@@ -2600,6 +2689,9 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
       const parsed = resources.map((r) => parseCreateResource(r));
       const resourceInputs = parsed.filter((r): r is ResourceInput => "fileId" in r);
       const memoryInputs = parsed.filter((r): r is memory.MemoryAttachInput => "storeId" in r);
+      const githubInputs = parsed.filter((r): r is github.GitHubResourceInput => "repo" in r);
+      if (githubInputs.length > github.MAX_GITHUB_REPOSITORIES) throw invalid(`At most ${github.MAX_GITHUB_REPOSITORIES} github_repository resources per session`);
+      github.assertDistinctMounts(githubInputs.map((g) => g.mountPath));
       checkInitialEventTypes(body.initial_events);
       checkInitialOutcomes(body.initial_events);
       if (body.vault_ids !== undefined && body.vault_ids !== null && (!Array.isArray(body.vault_ids) || body.vault_ids.some((v) => !isString(v)))) {
@@ -2609,7 +2701,7 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
       if (!isSessionTitle(body.title)) {
         throw invalid("title must be a string of at most 1000 characters");
       }
-      return { body, agentId, version, overrides, resourceInputs, memoryInputs, environmentId: body.environment_id };
+      return { body, agentId, version, overrides, resourceInputs, memoryInputs, githubInputs, environmentId: body.environment_id };
     });
     const wanted = input.ok && isPositiveInt(input.value.version)
       ? input.value.version
@@ -2631,7 +2723,7 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
     timing.mark("authorize");
     // Leave a spare for the next session even if the request body was invalid.
     const camelAgentId = spare.finish(cma, authorized.claimed?.agentId, "cma_spare_agent_failed");
-    const { body, agentId, version, overrides, resourceInputs, memoryInputs } = unwrap(input);
+    const { body, agentId, version, overrides, resourceInputs, memoryInputs, githubInputs } = unwrap(input);
     const agentDoc = authorized.docs[0] as AgentDoc | null;
     if (!agentDoc) throw notFound("Agent", agentId);
     if (agentDoc.agent.archived_at) throw invalid(`Agent '${agentId}' is archived`);
@@ -2673,6 +2765,7 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
     // lineage (holder policy).
     const workspace = memory.memoryWorkspace(policy.workspace, mounts);
     assertResourcesWritable(workspace, resourceInputs);
+    assertRepositoriesWritable(workspace, githubInputs);
     const sandbox = policy.sandbox;
     // Every thread's web tools are bound by the environment's allowed hosts, the rostered agents' included.
     if (network) for (const r of rostered) assertWebDomainsWithinHosts(r, network.allowedHosts);
@@ -2730,6 +2823,32 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
       timing.mark("vaults");
     }
     const now = new Date().toISOString();
+    // GitHub repositories: one sandbox variable each, whose placeholder the egress gateway replaces with the
+    // resource's sealed token on requests to github.com (github.ts).
+    const repoResources: SessionResource[] = [];
+    if (githubInputs.length > 0) {
+      const bindings: EgressSecretBinding[] = [];
+      const unreachable = github.githubUnreachable(network);
+      for (const g of githubInputs) {
+        const rid = newId("sesrsc");
+        const binding = github.githubBinding(rid);
+        bindings.push(binding);
+        repoResources.push({
+          resource: github.githubResourceObject(rid, g, now),
+          repoPath: github.githubRepoPath(g.mountPath),
+          github: { url: g.url, mountPath: g.mountPath, checkout: g.checkout, envName: binding.name, hasToken: g.token !== null, ...(unreachable ? { unreachable } : {}) },
+        });
+      }
+      egressSecrets = [...(egressSecrets ?? []), ...bindings];
+      if (egressSecrets.length > MAX_EGRESS_SECRETS) {
+        throw invalid(`A session holds at most ${MAX_EGRESS_SECRETS} sandbox credentials: its vaults' environment_variable credentials and one per github_repository resource (these are ${egressSecrets.length})`);
+      }
+      // Sealed before the session exists; removed with it if it is not created.
+      for (const [i, g] of githubInputs.entries()) {
+        await github.storeGitHubToken(cma.env, cma.tenant, cma.auth.tenantId, id, repoResources[i]!.resource.id as string, g.token);
+      }
+      timing.mark("github");
+    }
     const doc: SessionDoc = {
       session: {
         id,
@@ -2747,12 +2866,12 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
       camelAgentId: "",
       logged: [],
       ids: 2,
-      resources: mounts.map((m) => ({ resource: m.resource, repoPath: m.prefix })),
+      resources: [...mounts.map((m) => ({ resource: m.resource, repoPath: m.prefix })), ...repoResources],
       policy: SESSION_POLICY,
       ...(roster ? { roster } : {}),
       ...(vaults ? { vaults } : {}),
     };
-    if (mounts.length > 0) config.instructions = sessionInstructions(doc, null, workspace?.memoryDir === true);
+    if (mounts.length > 0 || repoResources.length > 0) config.instructions = sessionInstructions(doc, null, workspace?.memoryDir === true);
     // `PUT /v2/agents/:key` without its HTTP pass: the same validation and authorization, with the session document
     // written in the transaction that indexes the agent, then the agent's own object configured.
     // The coordinator's object combines a rostered agent's web tool lists with its own when it starts that thread
@@ -2776,6 +2895,7 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
     } catch (err) {
       // The agent's object refused its config after the document was written: the session does not exist.
       await cma.tenant.compatDelete(NS_SESSION, id).catch(() => false);
+      if (repoResources.length > 0) await cma.tenant.compatDeleteByParent(github.NS_GITHUB_TOKEN, id).catch(() => 0);
       await deleteRosterDefinitions(cma, roster);
       throw err;
     }
@@ -2786,6 +2906,13 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
     }
     for (const r of resourceInputs) await addFileResource(cma, doc, r);
     if (resourceInputs.length > 0) timing.mark("resources");
+    // The clones start now, in the background (the sandbox starts as the session is created); the first turn waits
+    // for them and logs any failure (prepareRepositories).
+    const cloneable = repoResources.filter((r) => !r.github!.unreachable);
+    if (cloneable.length > 0) {
+      const steps = cloneable.map((r) => github.cloneStep(r.resource.id as string, r.github!));
+      cma.exec.waitUntil(getAgentStub(cma.env, doc.camelAgentId).runWorkspaceSetup(steps).catch(() => null));
+    }
     const hasInitialEvents = Array.isArray(body.initial_events) && body.initial_events.length > 0;
     if (hasInitialEvents) {
       await sendEvents(cma, doc, body.initial_events as Json[]);
@@ -2866,6 +2993,7 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
     // Open streams on the session read it now rather than at their next idle poll. Best effort: a stream that misses
     // the notice (an agent object still on older code during a deploy) sends the event at that poll.
     if (updated) cma.exec.waitUntil(getAgentStub(cma.env, doc.camelAgentId).notifyCompatWatchers().catch(() => 0));
+    if (updated) hook(cma, "session.updated", doc.session.id as string);
     return json(await renderSessionFull(cma, doc, await readSessionState(cma, doc)));
   });
   sessionRoute("DELETE", "", WRITE, async (_c, cma, doc) => {
@@ -2878,8 +3006,10 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
       (message) => compatError(503, typeForStatus(503), message),
     );
     await runCompat(deleteOutcomes(cma.tenant, doc.session.id as string));
+    await cma.tenant.compatDeleteByParent(github.NS_GITHUB_TOKEN, doc.session.id as string);
     await cma.tenant.compatDelete(NS_SESSION, doc.session.id as string);
     await deleteRosterDefinitions(cma, doc.roster);
+    hook(cma, "session.deleted", doc.session.id as string);
     return json({ id: doc.session.id, type: "session_deleted" });
   });
   sessionRoute("POST", "/archive", WRITE, async (_c, cma, doc) => {
@@ -2892,7 +3022,10 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
       doc.logged.push({ id: newId("sesn").replace(/^sesn_/, "sevt_x"), processed_at: doc.session.archived_at as string, type: "session.status_terminated" });
       doc.logged = doc.logged.slice(-MAX_LOGGED_EVENTS);
       await saveSession(cma, doc);
+      // An archived session runs no more: its GitHub tokens are deleted.
+      if ((doc.resources ?? []).some((r) => r.github)) await cma.tenant.compatDeleteByParent(github.NS_GITHUB_TOKEN, doc.session.id as string);
       cma.exec.waitUntil(getAgentStub(cma.env, doc.camelAgentId).notifyCompatWatchers().catch(() => 0));
+      hook(cma, "session.status_terminated", doc.session.id as string);
     }
     return json(await renderSessionFull(cma, doc, state));
   });
@@ -2954,13 +3087,37 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
   sessionRoute("GET", "/resources/:rid", READ, async (c, _cma, doc) => {
     return json(findResource(doc, c.params.rid).resource);
   });
-  sessionRoute("POST", "/resources/:rid", WRITE, async (c, _cma, doc) => {
-    findResource(doc, c.params.rid);
-    await readJson(c);
-    throw invalid("Only github_repository resources support authorization_token rotation; this is a file resource");
+  // Token rotation (`authorization_token`, github_repository only): re-sealed now; the gateway reads it on every
+  // request, so the next git request uses it, in the same sandbox.
+  sessionRoute("POST", "/resources/:rid", WRITE, async (c, cma, doc) => {
+    const found = findResource(doc, c.params.rid);
+    const body = await readJson(c);
+    if (found.resource.type !== "github_repository" || !found.github) {
+      throw invalid(`Only github_repository resources support authorization_token rotation; this is a ${String(found.resource.type)} resource`);
+    }
+    rejectUnknownFields(body, new Set(["authorization_token"]));
+    if (body.authorization_token === undefined || body.authorization_token === null) throw invalid("authorization_token: field required");
+    const token = github.parseToken(body.authorization_token);
+    if (doc.session.archived_at) throw invalid("Archived sessions cannot be updated");
+    await github.storeGitHubToken(cma.env, cma.tenant, cma.auth.tenantId, doc.session.id as string, found.resource.id as string, token);
+    const now = new Date().toISOString();
+    found.github.hasToken = true;
+    found.resource.updated_at = now;
+    doc.session.updated_at = now;
+    await saveSession(cma, doc);
+    return json(found.resource);
   });
   sessionRoute("DELETE", "/resources/:rid", WRITE, async (c, cma, doc) => {
     const found = findResource(doc, c.params.rid);
+    if (found.github) {
+      // The token is deleted at once (a git request with its placeholder is refused from now on); the clone stays in
+      // the workspace, and is not cloned again.
+      await cma.tenant.compatDelete(github.NS_GITHUB_TOKEN, found.resource.id as string);
+      doc.resources = (doc.resources ?? []).filter((r) => r !== found);
+      doc.session.updated_at = new Date().toISOString();
+      await saveSession(cma, doc);
+      return json({ id: found.resource.id, type: "session_resource_deleted" });
+    }
     const repo = await getAgentStub(cma.env, doc.camelAgentId).ensureAgentRepository();
     const cfs = new CamelFsClient(cma.env, cma.auth.tenantId);
     try {
@@ -3103,15 +3260,16 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
   })));
 
   registerVaultRoutes(add, { route: routeEffect, READ, WRITE, readJson: readJsonEffect, limitParam, pageParam, boolParam });
+  registerCmaWebhookRoutes(add, { route, ADMIN: IMPORT, readJson: (c) => readJson(c) });
   // Memory stores (`memory.ts`): camelFS repos with Managed Agents' store, memory and version objects.
-  type MemoryContext = memory.MemCtx & { actor: memory.Actor };
+  type MemoryContext = memory.MemCtx & { actor: memory.Actor; hook: (type: CmaWebhookEvent["type"], id: string) => void };
   const memoryRoute = (
     method: Parameters<AddCompatRoute>[0],
     path: string,
     scope: string,
     handle: (c: C, ctx: MemoryContext, storeId: string) => Effect.Effect<Json, CompatFailure>,
   ) => add(method, `/v1/memory_stores${path}`, routeEffect(scope, (c, cma) =>
-    Effect.map(Effect.suspend(() => handle(c, { ...memCtx(cma), actor: apiActor(cma) }, c.params.id ?? "")), json)));
+    Effect.map(Effect.suspend(() => handle(c, { ...memCtx(cma), actor: apiActor(cma), hook: (type, id) => hook(cma, type, id) }, c.params.id ?? "")), json)));
   const memoryWrite = (
     method: "POST" | "PATCH",
     path: string,
@@ -3128,7 +3286,8 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
   };
   const createdBounds = (c: C) => ({ createdGte: c.query("created_at[gte]"), createdLte: c.query("created_at[lte]") });
 
-  memoryWrite("POST", "", (_c, ctx, _id, body) => memory.createStore(ctx, body));
+  memoryWrite("POST", "", (_c, ctx, _id, body) => memory.createStore(ctx, body).pipe(
+    Effect.tap((store) => Effect.sync(() => ctx.hook("memory_store.created", store.id as string)))));
   memoryRoute("GET", "", READ, (c, ctx) => memory.listStores(ctx, {
     limit: limitParam(c, 20, 100),
     page: pageParam(c),
@@ -3137,8 +3296,14 @@ export function createAnthropicCompatHandler(internal: InternalFetch, direct: Di
   }));
   memoryRoute("GET", "/:id", READ, (_c, ctx, id) => memory.getStore(ctx, id));
   memoryWrite("POST", "/:id", (_c, ctx, id, body) => memory.updateStore(ctx, id, body));
-  memoryRoute("DELETE", "/:id", WRITE, (_c, ctx, id) => memory.deleteStore(ctx, id));
-  memoryRoute("POST", "/:id/archive", WRITE, (_c, ctx, id) => memory.archiveStore(ctx, id));
+  memoryRoute("DELETE", "/:id", WRITE, (_c, ctx, id) => memory.deleteStore(ctx, id).pipe(
+    Effect.tap(() => Effect.sync(() => ctx.hook("memory_store.deleted", id)))));
+  memoryRoute("POST", "/:id/archive", WRITE, (_c, ctx, id) => Effect.gen(function*() {
+    const before = yield* memory.getStore(ctx, id);
+    const store = yield* memory.archiveStore(ctx, id);
+    if (!before.archived_at) ctx.hook("memory_store.archived", id);
+    return store;
+  }));
   memoryWrite("POST", "/:id/memories", (c, ctx, id, body) =>
     memory.createMemory(ctx, id, body, memoryView(c), ctx.actor));
   memoryRoute("GET", "/:id/memories", READ, (c, ctx, id) => memory.listMemories(ctx, id, {

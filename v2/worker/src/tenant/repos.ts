@@ -15,6 +15,8 @@ export interface RepoRecord {
   defaultRef: string;
   commit: string;
   createdAt: number;
+  /** The agent this repo was provisioned for: its deletion deletes the repo when nothing else uses it. */
+  ownerAgentId?: string;
 }
 
 const RepoRow = Schema.Struct({
@@ -24,6 +26,7 @@ const RepoRow = Schema.Struct({
   default_ref: Schema.String,
   commit_hash: Schema.String,
   created_at: Schema.Number,
+  owner_agent_id: Schema.optional(Schema.NullOr(Schema.String)),
 });
 
 function repoFromRow(row: typeof RepoRow.Type): RepoRecord {
@@ -34,6 +37,7 @@ function repoFromRow(row: typeof RepoRow.Type): RepoRecord {
     defaultRef: row.default_ref,
     commit: row.commit_hash,
     createdAt: row.created_at,
+    ...(row.owner_agent_id ? { ownerAgentId: row.owner_agent_id } : {}),
   };
 }
 
@@ -74,14 +78,15 @@ export async function createRepo(runtime: TenantState, body?: {
   }
 
   runtime.sql.exec(
-    `INSERT INTO repos (id, name, lineage, default_ref, commit_hash, created_at)
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6)`,
+    `INSERT INTO repos (id, name, lineage, default_ref, commit_hash, created_at, owner_agent_id)
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`,
     repoId,
     name,
     lineage,
     defaultRef,
     commit,
     createdAt,
+    body?.forAgent?.agentId ?? null,
   );
   if (body?.forAgent) {
     updateAgentRepoSync(runtime, body.forAgent.agentId, repoId, body.forAgent.branch || defaultRef);
@@ -132,6 +137,67 @@ export async function getRepo(runtime: TenantState, repoId: string): Promise<Rep
 export async function updateRepoCommit(runtime: TenantState, repoId: string, commit: string): Promise<void> {
   if (!readProfileOrNull(runtime) || !commit) return;
   runtime.sql.exec("UPDATE repos SET commit_hash = ?1 WHERE id = ?2", commit, repoId);
+}
+
+/**
+ * The agent-deletion step after its index entry is gone (`agent-deletion.ts`): deletes the repos provisioned for
+ * `agentId` (`owner_agent_id`) that nothing else uses (no agent's index entry, definition or channel config names
+ * it), with their lineages. Others are kept and reported. The row goes first, in one transaction with the check, so
+ * nothing can attach to a repo being deleted; its lineage is queued and deleted after, and a retried call finishes
+ * the queue. Repos without an owner (created by a caller, or before the column) are never touched.
+ */
+export async function deleteAgentOwnedRepos(runtime: TenantState, agentId: string): Promise<{
+  v: 1;
+  deleted: string[];
+  kept: Array<{ repoId: string; reason: string }>;
+}> {
+  const profile = readProfileOrNull(runtime);
+  if (!profile) return { v: 1, deleted: [], kept: [] };
+  const sql = runtime.sql;
+  const kept: Array<{ repoId: string; reason: string }> = [];
+  const deleted: string[] = [];
+  runtime.transactionSync(() => {
+    const owned = sql.exec<{ id: string; lineage: string }>(
+      `SELECT id, lineage FROM repos WHERE owner_agent_id = ?1 ORDER BY id`, agentId,
+    ).toArray();
+    for (const repo of owned) {
+      const agent = sql.exec<{ id: string }>(
+        `SELECT id FROM agents_index WHERE repo_id = ?1 AND id != ?2 LIMIT 1`, repo.id, agentId,
+      ).toArray()[0];
+      const definition = sql.exec<{ slug: string }>(
+        `SELECT slug FROM definitions WHERE json_extract(config_json, '$.repoId') = ?1 LIMIT 1`, repo.id,
+      ).toArray()[0];
+      const channel = sql.exec<{ id: string }>(
+        `SELECT id FROM channels WHERE json_extract(agent_config_json, '$.repoId') = ?1 LIMIT 1`, repo.id,
+      ).toArray()[0];
+      const reason = agent ? `used by agent ${agent.id}` : definition ? `named by definition ${definition.slug}` : channel ? `named by channel ${channel.id}` : null;
+      if (reason) {
+        kept.push({ repoId: repo.id, reason });
+        continue;
+      }
+      sql.exec(`DELETE FROM repos WHERE id = ?1`, repo.id);
+      sql.exec(
+        `INSERT OR IGNORE INTO repo_lineage_deletions (lineage, repo_id, agent_id, created_at) VALUES (?1, ?2, ?3, ?4)`,
+        repo.lineage, repo.id, agentId, runtime.now(),
+      );
+      deleted.push(repo.id);
+    }
+  });
+  const pending = sql.exec<{ lineage: string; repo_id: string }>(
+    `SELECT lineage, repo_id FROM repo_lineage_deletions WHERE agent_id = ?1`, agentId,
+  ).toArray();
+  const cfs = new CamelFsClient(runtime.env, profile.id);
+  for (const { lineage, repo_id } of pending) {
+    try {
+      await cfs.deleteLineage(lineage);
+    } catch (err) {
+      const apiErr = extractApiError(err);
+      if (!apiErr || apiErr.status !== 404) throw err;
+    }
+    sql.exec(`DELETE FROM repo_lineage_deletions WHERE lineage = ?1`, lineage);
+    if (!deleted.includes(repo_id)) deleted.push(repo_id);
+  }
+  return { v: 1, deleted, kept };
 }
 
 export async function deleteRepo(runtime: TenantState, repoId: string): Promise<{ deleted: true }> {

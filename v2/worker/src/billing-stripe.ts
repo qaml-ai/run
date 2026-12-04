@@ -8,6 +8,7 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
+import { recordCamelRunAnalytics, type AnalyticsTarget } from "./analytics.ts";
 import type { AutoTopUpAction } from "./auto-top-up.ts";
 import { BillingConfig } from "./effect/config-billing.ts";
 import { EgressHttpClient } from "./effect/egress.ts";
@@ -45,6 +46,7 @@ const CheckoutSession = Schema.Struct({
   metadata: Schema.Struct({ order: Schema.String }),
 });
 const StripeEvent = Schema.fromJsonString(Schema.Struct({
+  id: Schema.optionalKey(Schema.Unknown),
   type: Schema.String,
   livemode: Schema.optionalKey(Schema.Unknown),
   data: Schema.optionalKey(Schema.Unknown),
@@ -171,6 +173,12 @@ export async function verifyStripeSignature(raw: string, signature: string | nul
   return Effect.runPromise(verifySignature(raw, signature, Redacted.make(secret), now).pipe(Effect.mapError((error) => error.cause)));
 }
 
+/** Any Stripe object id (a string or an expanded object's `id`), unchecked: only for ops analytics points. */
+function stripeObjectId(value: unknown): string | undefined {
+  const id = typeof value === "string" ? value : readObject(value)?.id;
+  return typeof id === "string" ? id : undefined;
+}
+
 const stripeId = Effect.fn("StripeBillingService.objectId")((value: unknown, prefix: string) =>
   Schema.decodeUnknownEffect(Schema.String.check(Schema.isPattern(new RegExp(`^${prefix}_[A-Za-z0-9]+$`))))(
     typeof value === "string" ? value : readObject(value)?.id,
@@ -295,13 +303,15 @@ function stripeBilling(config: BillingConfig["Service"], egress: EgressHttpClien
 
     handleStripeWebhook: Effect.fn("StripeBillingService.handleStripeWebhook")(function*(
       request: Request, tenantFor: (tenantId: string) => CreditLedger, autoTopUpOn = false,
+      /** Where reconciliation points go (Analytics Engine and the long-term pipeline); none in unit tests. */
+      analytics?: AnalyticsTarget,
     ) {
       const { key, live, webhookSecret } = yield* connection;
       const raw = yield* Effect.tryPromise({ try: () => request.text(), catch: internalError });
       if (!(yield* verifySignature(raw, request.headers.get("stripe-signature"), webhookSecret))) {
         return yield* new ValidationError({ code: "invalid_stripe_signature", message: "Invalid Stripe signature" });
       }
-      const { type, livemode, data } = yield* Schema.decodeUnknownEffect(StripeEvent)(raw).pipe(Effect.mapError(
+      const { id: eventId, type, livemode, data } = yield* Schema.decodeUnknownEffect(StripeEvent)(raw).pipe(Effect.mapError(
         () => new ValidationError({ code: "invalid_stripe_event", message: "Invalid Stripe JSON" }),
       ));
       if (livemode !== live) return yield* new ValidationError({ code: "stripe_mode_mismatch", message: "Stripe event mode mismatch" });
@@ -323,6 +333,13 @@ function stripeBilling(config: BillingConfig["Service"], egress: EgressHttpClien
           amountUsd: info.creditMicros / 1e6, refId: stripeLedgerRef(intent), kind: "topup",
           ...(info.automatic ? { note: "Auto top-up", autoTopUpCustomer: typeof customerId === "string" ? customerId : null } : {}),
         }));
+      } else if (type === "charge.dispute.funds_reinstated" || (type === "charge.dispute.closed" && object.status === "won")) {
+        // Recorded for ops (docs/operations/billing.md): a reversed dispute credit is not restored automatically.
+        recordCamelRunAnalytics(analytics, {
+          event: "stripe_dispute_reinstated", tenantId: "", agentId: "",
+          stripeWebhook: { eventId: stripeObjectId(eventId), eventType: type,
+            paymentIntentId: stripeObjectId(object.payment_intent), objectId: stripeObjectId(object.id) },
+        });
       } else if (type === "charge.refunded" || type === "charge.dispute.closed" || type === "refund.updated" || type === "charge.dispute.created") {
         if (type === "charge.dispute.closed" && object.status !== "lost") return received;
         if (type === "refund.updated" && object.status !== "succeeded") return received;
@@ -351,6 +368,15 @@ function stripeBilling(config: BillingConfig["Service"], egress: EgressHttpClien
           yield* tenantCall(() => tenant.reverseStripeCredit({
             paymentIntent: intentId, refId: stripeLedgerRef(`${kind}:${id}`), creditMicros: info.creditMicros,
             totalCents: info.totalCents, amountCents, automatic: info.automatic,
+          }).catch((error) => {
+            // A reversal before its credit arrived (503, retried by Stripe): recorded with the Stripe ids for ops.
+            if (extractApiError(error)?.code === "stripe_payment_pending") {
+              recordCamelRunAnalytics(analytics, {
+                event: "stripe_reversal_unmatched", tenantId: info.tenant, agentId: "",
+                stripeWebhook: { eventId: stripeObjectId(eventId), eventType: type, paymentIntentId: intentId, objectId: id },
+              });
+            }
+            throw error;
           }));
         });
         if (type !== "charge.refunded") {

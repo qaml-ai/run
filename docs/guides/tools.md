@@ -16,9 +16,10 @@ shapes.
 | Built-in suites | `builtins: [...]`, narrowed by `builtinTools` | `bash`, `read`, `web_fetch`, … (see [Built-ins](#built-ins)) |
 | Skills | `skills: [...]` or `builtins: ["skills"]` | `read_skill`, `search_skills` |
 | Tool search | `builtins: ["tool_search"]`, or any deferred tool | `tool_search` |
+| History | always on; `history: { "enabled": false }` opts out | `history_search`, `history_read`, `history_list` (see [History](#history)) |
 | A channel | the agent answers on an adapter channel | `send_channel_message` |
 
-An agent with none of these has no tools: `builtins` defaults to `[]`. The same selection applies to the model, to
+An agent with none of these has only the history tools: `builtins` defaults to `[]`. The same selection applies to the model, to
 `codemode` scripts and to workflow `wf.tool` calls: a tool that is not enabled is `403 tool_not_enabled` there.
 
 ## Custom tools
@@ -227,6 +228,34 @@ a pending input on the run, and the call resumes when it is answered. Plain MCP 
 
 `files` and `bash` work on the same workspace: the file tools read and write the agent's repository, and `bash` runs
 in a VM with it mounted at `/workspace`. `read` also reads attached skills' files under `/.skills/<slug>/`. `codemode` needs the deployment's code mode sandbox; without it the tool is not offered.
+
+### History
+
+Every agent can search its own conversation history, including the turns compaction took out of its context: the
+history tools are on by default, whatever `builtins` holds, and on the Claude and OpenAI facades too. Every turn stays
+verbatim; nothing is summarized ahead of time. `history: { "enabled": false }` on the agent (or its definition) turns
+them off, and stops the index; `history: null` or `{ "enabled": true }` turns them back on. A delegated child keeps
+its parent's opt-out. `builtins: ["history"]` is accepted and changes nothing, and `builtinTools` does not narrow them.
+
+- `history_search` (`{ query, limit?, role?, run_id?, after?, before? }`): full-text search (words, stemmed, or
+  `"quoted phrases"`), best matches first, each with a snippet, its position (the history `seq`), run id, role and
+  date. The run making the call is left out.
+- `history_read` (`{ position | run_id, before?, limit?, max_chars_per_message? }`): the messages around a position,
+  or a run from its start, verbatim. A message longer than `max_chars_per_message` (default 4,000) is cut and says so.
+- `history_list` (`{ limit?, before_position? }`): runs and compactions, newest first, with positions, dates and
+  message counts.
+
+The index is the agent's own (a full-text index in its Durable Object, about half the size of the text; the text is
+read back from the transcript). It is updated after each run and, for older or imported history, on the first tool
+call; a result says when the index is still catching up. The first 32,000 characters of a message are searchable;
+`history_read` returns all of it. The history tools' own calls and results are not indexed. A compaction summary ends
+with a `<history>` note: how many messages it replaced, their positions and dates, and some of what the user brought
+up, so the model knows what to search for. The system prompt has one constant line naming the tools.
+`GET /v2/agents/:id` shows `history: { enabled }` and `historyIndex` (`messages`, `scannedThrough`, `rowsWritten`).
+
+While an agent's Durable Object still runs code from before the history tools (a deploy reaches each object within 24
+hours), the agent simply has no history tools yet; setting `history` explicitly on it is refused with
+`503 history_unconfirmed` (nothing changed), since that code would drop the setting.
 
 ### Narrowing: `builtinTools`
 

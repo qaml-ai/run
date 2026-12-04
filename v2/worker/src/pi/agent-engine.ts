@@ -104,6 +104,8 @@ import {
   type HumanInputRequiredEvent,
 } from "./extensions.ts";
 import { PiHarnessHost } from "./harness-host.ts";
+import { compactionHistoryHint, ensureHistoryTables, historyIndexStats, type HistorySql } from "./history-core.ts";
+import { catchUpHistoryIndex, docsFromEntries, historyDocReader, type EntryPager } from "./history-index.ts";
 import type { AlarmJobs } from "../lib/alarm-jobs.ts";
 import { persistPiImage, storedPiImage } from "./image-storage.ts";
 import {
@@ -340,6 +342,14 @@ export class PiAgentEngine {
         handleInputCancelled: inputId => this.handleInputCancelled(inputId),
       }),
       memoryFileWritten: () => this.memoryFileWritten(),
+      // With the history builtin, a summary says the turns it replaced stay searchable, and names some of them.
+      compactionHint: entries =>
+        this.historyEnabled() ? compactionHistoryHint(docsFromEntries(entries, new Map(), null).docs) : undefined,
+      historyPromptLine: () => {
+        const cfg = this.host.readConfigOrNull();
+        return this.historyEnabled() && Boolean(cfg) && !sendsInstructionsVerbatim(cfg!);
+      },
+      prepareHistoryIndex: () => this.prepareHistoryIndex(),
     });
     const progressLayer = PiRunTracker.layer({
       host,
@@ -424,6 +434,72 @@ export class PiAgentEngine {
         this.trackSubmissionSettlement(tracker, this.host.hasEventSubscribers());
       }
     });
+  }
+
+  private historyTablesReady = false;
+
+  /** The history tools are on for every agent unless `history: { enabled: false }` (only then is no index kept). */
+  historyEnabled(): boolean {
+    const cfg = this.host.readConfigOrNull();
+    return Boolean(cfg) && cfg!.history?.enabled !== false;
+  }
+
+  private historyPager(conv: Conversation): EntryPager {
+    return (query, limit, cursor) =>
+      conv.entries(
+        {
+          order: query.order,
+          ...(query.minEntryId !== undefined ? { minEntryId: query.minEntryId as EntryId } : {}),
+          ...(query.maxEntryId !== undefined ? { maxEntryId: query.maxEntryId as EntryId } : {}),
+        },
+        limit,
+        cursor,
+        BACKGROUND_CONTEXT,
+      );
+  }
+
+  private historySql(): HistorySql {
+    const sql = this.host.ctx.storage.sql as unknown as HistorySql;
+    if (!this.historyTablesReady) {
+      ensureHistoryTables(sql);
+      this.historyTablesReady = true;
+    }
+    return sql;
+  }
+
+  historyIndexStats() {
+    return historyIndexStats(this.historySql());
+  }
+
+  /** Indexes history entries after the high-water mark, for at most `budgetMs`. */
+  async indexHistory(budgetMs: number) {
+    await this.ensureStarted();
+    const conv = await this.getRootConversation();
+    const sql = this.historySql();
+    if (!conv) return { indexed: 0, scannedThrough: 0, newest: 0, done: true };
+    return catchUpHistoryIndex({
+      sql,
+      transaction: (fn) => this.host.ctx.storage.transactionSync(fn),
+      entries: this.historyPager(conv),
+      budgetMs,
+    });
+  }
+
+  /** For a history tool call: the index caught up (lazily backfilled), a reader of verbatim entries, and coverage. */
+  private async prepareHistoryIndex() {
+    const result = await this.indexHistory(20_000);
+    const conv = await this.getRootConversation();
+    const sql = this.historySql();
+    if (!conv) throw new Error("history_unavailable: the agent has no conversation yet");
+    return {
+      sql,
+      read: historyDocReader(sql, this.historyPager(conv)),
+      coverage: {
+        scannedThrough: result.scannedThrough,
+        newest: result.newest,
+        currentRunId: this.getOrRehydrateActiveTracker()?.runId ?? null,
+      },
+    };
   }
 
   private async getRootConversation(): Promise<Conversation | undefined> {
@@ -1676,6 +1752,12 @@ export class PiAgentEngine {
         }
         this.host.onRunSettled?.(tracker.runId);
         this.host.notifyRunWaiters(tracker.runId);
+        // The history builtin's index follows each run (a tool call catches up whatever this misses).
+        if (!this.host.isDestroying() && this.historyEnabled()) {
+          this.host.ctx.waitUntil(this.indexHistory(10_000).catch((err: unknown) => {
+            console.warn("history index catch-up failed", err instanceof Error ? err.message : String(err));
+          }));
+        }
       }
     })();
 
@@ -2648,6 +2730,26 @@ export class PiAgentEngine {
     if (!(cfg.builtins ?? []).includes("bash")) {
       throw new ApiError(403, "tool_not_enabled", "Tool 'bash' is not enabled on this agent");
     }
+    return this.runSandboxCommand(cfg, command, opts);
+  }
+
+  /**
+   * A command the platform runs in the agent's sandbox to prepare its workspace (a Managed Agents session's GitHub
+   * clone, `AgentDO.runWorkspaceSetup`): the same VM, policy, billing and workspace commit as a bash call, whatever
+   * tools the agent has, and not part of its conversation.
+   */
+  async executeSetupCommand(
+    command: string,
+    timeoutSeconds: number,
+  ): Promise<{ exitCode: number; stdout: string; stderr: string; billableMs?: number }> {
+    return this.runSandboxCommand(this.host.getConfig(), command, { timeoutSeconds });
+  }
+
+  private async runSandboxCommand(
+    cfg: AgentConfig,
+    command: string,
+    opts?: Record<string, unknown>,
+  ): Promise<{ exitCode: number; stdout: string; stderr: string; commit?: string; billableMs?: number }> {
     const { isByok, model } = await runApiEffect(this.models.assertVmComputeCredits(cfg));
     const pendingSettlements: Promise<void>[] = [];
     let recordedBillableMs = 0;

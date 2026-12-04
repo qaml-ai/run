@@ -1,4 +1,5 @@
 import * as Clock from "effect/Clock";
+import { ensureCmaWebhookSchema } from "../compat/anthropic/webhook-store.ts";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { DoSqlite, SqlStorageError } from "../effect/do-sqlite.ts";
@@ -473,6 +474,7 @@ export function ensureSql(runtime: TenantState): void {
     ["last_success_at", "INTEGER"],
     ["consecutive_failures", "INTEGER NOT NULL DEFAULT 0"],
   ]);
+  ensureCmaWebhookSchema(runtime.sql);
   // `headerSealState` of each stored config (V2-L16): the key ids that sealed its MCP and webhook header values,
   // "plain" while any is plain, "" none. NULL: written by code from before sealing, not yet checked.
   addMissingColumns(runtime, "definitions", [["headers_sealed_by", "TEXT"]]);
@@ -496,6 +498,13 @@ export function ensureSql(runtime: TenantState): void {
     ["model_specs_json", "TEXT"],
   ]);
   addMissingColumns(runtime, "scoped_provider_keys", [["model_specs_json", "TEXT"]]);
+  // The agent a repo was provisioned for (`createRepo({ forAgent })`): its deletion deletes the repo when nothing else
+  // uses it. Repos from before the column, and repos a caller created, have none and are never deleted with an agent.
+  addMissingColumns(runtime, "repos", [["owner_agent_id", "TEXT"]]);
+  // A repo row removed with its agent, its lineage not yet deleted (a retried step finishes it).
+  runtime.sql.exec(`CREATE TABLE IF NOT EXISTS repo_lineage_deletions (
+    lineage TEXT PRIMARY KEY, repo_id TEXT NOT NULL, agent_id TEXT NOT NULL, created_at INTEGER NOT NULL
+  )`);
   const agentColumns = columnsOf(runtime, "agents_index");
   addMissingColumns(runtime, "agents_index", [
     ["model_revision", "INTEGER NOT NULL DEFAULT 0"],

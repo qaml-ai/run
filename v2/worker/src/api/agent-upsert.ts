@@ -283,6 +283,8 @@ async function upsertAgent(
   }));
   const queue = agentQueueConfig(input.queue || defCfg?.queue);
   const dreaming = agentDreamingConfig(input.dreaming || defCfg?.dreaming);
+  // The history tools are on unless opted out (`lib/agent-policy.ts`); only an explicit value is sent.
+  const history = input.history !== undefined ? input.history : defCfg?.history;
 
   // The policy fields as the definition and the request resolve them (lib/agent-policy.ts): the policy check, the
   // stored config and the environment build all use these. Sandbox policies are confirmed before anything runs
@@ -302,7 +304,7 @@ async function upsertAgent(
     if (!hostedMcp && policy.sandbox && (env.CAMELFS_CONTAINER_URL || !env.CAMELFS_CONTAINER_DO)) {
       throw new ApiError(501, "environment_unsupported", "Sandbox environments (packages, setup) need the Cloudflare Containers backend with snapshots");
     }
-    await assertAgentPolicySupported(agentStub, policy);
+    await assertAgentPolicySupported(agentStub, policy, history);
   } catch (err) {
     await undoUnconfirmed();
     throw err;
@@ -339,6 +341,7 @@ async function upsertAgent(
         ? normalizedInputCompactOnIdle
         : normalizeCompactOnIdleConfig(input.compactOnIdle !== undefined ? input.compactOnIdle : defCfg?.compactOnIdle),
       dreaming,
+      ...(history !== undefined ? { history } : {}),
       // Hosted MCP keeps its existing config surface when it inherits a definition.
       ...(!hostedMcp && {
         thinkingLevel: input.thinkingLevel !== undefined ? input.thinkingLevel : defCfg?.thinkingLevel,

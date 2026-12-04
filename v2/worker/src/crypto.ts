@@ -280,6 +280,30 @@ export async function signWebhookPayload(payloadText: string, secret: string, ti
   return { signature: `t=${ts},v1=${mac}`, timestamp: ts };
 }
 
+/** A Standard Webhooks signing secret (Managed Agents webhooks): `whsec_` and 32 random bytes in base64. */
+export function mintStandardWebhookSecret(): string {
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  let binary = "";
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return `whsec_${btoa(binary)}`;
+}
+
+/**
+ * The Standard Webhooks `webhook-signature` value (https://www.standardwebhooks.com): `v1,` and the base64 HMAC-SHA256
+ * of `<msg id>.<timestamp seconds>.<body>`, keyed with the base64 bytes after the secret's `whsec_` prefix.
+ */
+export async function signStandardWebhook(secret: string, msgId: string, timestampSeconds: number, body: string): Promise<string> {
+  const raw = atob(secret.startsWith("whsec_") ? secret.slice("whsec_".length) : secret);
+  const keyBytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) keyBytes[i] = raw.charCodeAt(i);
+  const key = await crypto.subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const mac = new Uint8Array(await crypto.subtle.sign("HMAC", key, encoder.encode(`${msgId}.${timestampSeconds}.${body}`)));
+  let binary = "";
+  for (const b of mac) binary += String.fromCharCode(b);
+  return `v1,${btoa(binary)}`;
+}
+
 export function computeRawHmacHex(payloadText: string, secret: string): Promise<string> {
   return hmacHex(payloadText, encoder.encode(secret));
 }

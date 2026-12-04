@@ -6,7 +6,10 @@ import type { EgressSecretBinding, InjectionLocation } from "../../lib/egress-se
 import type { AuthContext, Env, McpServerSpec } from "../../types.ts";
 import { isObject, type Json } from "../schema.ts";
 import { askVaultOAuthToken, credentialAad, probeMcpServer } from "../vault-oauth.ts";
+import { emitCmaWebhooksLater, type CmaWebhookEvent } from "./webhook-events.ts";
 import {
+  allCredentials,
+  credentialEvent,
   applyVaultHeaders,
   archiveCredential,
   archiveVault,
@@ -40,6 +43,7 @@ export interface VaultCtx {
   env: Env;
   auth: AuthContext;
   tenant: TenantStub;
+  exec?: { waitUntil(p: Promise<unknown>): void };
 }
 
 export function vaultScope(cma: VaultCtx): VaultScope {
@@ -48,6 +52,8 @@ export function vaultScope(cma: VaultCtx): VaultScope {
     tenantId: cma.auth.tenantId,
     tenant: cma.tenant,
     prefix: "cma",
+    // Managed Agents webhooks for vault routes (`webhook-events.ts`), raised after the response.
+    events: (events) => emitCmaWebhooksLater(cma.env, cma.exec, cma.auth.tenantId, events as CmaWebhookEvent[]),
     errors: {
       invalid: (m) => invalid(m),
       notFound: (kind, id) => notFound(kind === "vault" ? "Vault" : "Credential", id),
@@ -121,10 +127,18 @@ export function registerVaultRoutes(add: AddCompatRoute, h: Helpers): void {
   const vault = (s: VaultScope, c: C) => readVault(s, vaultRouteId(s, c, "vault"));
   const credential = (s: VaultScope, c: C) => getCredential(s, vaultRouteId(s, c, "vault"), vaultRouteId(s, c, "credential"));
   add("POST", "/v1/vaults/:id/archive", authorize(WRITE, Effect.fn("Vault.archiveRoute")(function*(s: VaultScope, c: C) {
-    return json(renderVault(s, yield* archiveVault(s, yield* vault(s, c))));
+    const current = yield* vault(s, c);
+    if (current.archived_at) return json(renderVault(s, current));
+    const creds = (yield* allCredentials(s, current.id)).filter((cr) => !cr.archived_at);
+    const archived = yield* archiveVault(s, current);
+    s.events?.([{ type: "vault.archived", id: current.id }, ...creds.map((cr) => credentialEvent("vault_credential.archived", cr))]);
+    return json(renderVault(s, archived));
   })));
   add("POST", "/v1/vaults/:id/credentials/:cid/archive", authorize(WRITE, Effect.fn("Vault.archiveCredentialRoute")(function*(s: VaultScope, c: C) {
-    return json(renderCredential(s, yield* archiveCredential(s, yield* credential(s, c))));
+    const cred = yield* credential(s, c);
+    const archived = yield* archiveCredential(s, cred);
+    if (!cred.archived_at) s.events?.([credentialEvent("vault_credential.archived", cred)]);
+    return json(renderCredential(s, archived));
   })));
   add("POST", "/v1/vaults/:id/credentials/:cid/mcp_oauth_validate", authorize(WRITE, Effect.fn("Vault.validateOAuth")(function*(s: VaultScope, c: C) {
     return json(yield* validateOAuthCredential(s, yield* credential(s, c)));

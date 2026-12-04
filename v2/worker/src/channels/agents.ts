@@ -97,7 +97,7 @@ export async function ensureChannelAgent(
   const agentId = existing?.id ?? randomId("agt", 8);
   const agentStub = getAgentStub(env, agentId);
   // Asked before anything is written: an object on older code would store the config without the policy.
-  await assertAgentPolicySupported(agentStub, policy);
+  await assertAgentPolicySupported(agentStub, policy, config.history);
 
   if (!existing) {
     const { tokenHash, sealedToken } = await mintSealedAgentToken(env, channel.tenantId, agentId);
@@ -136,6 +136,7 @@ export async function ensureChannelAgent(
     compactThresholdTokens: config.compactThresholdTokens ?? 0,
     compactOnIdle: config.compactOnIdle ?? null,
     dreaming: { enabled: config.dreaming?.enabled ?? false, idleSeconds: config.dreaming?.idleSeconds ?? 3600 },
+    ...(config.history !== undefined ? { history: config.history } : {}),
     ...(channel.bindChannel ? { channel: { id: channel.id, kind: channel.kind } } : {}),
   });
   // Nothing runs before this returns: the delivery starts its run only after.

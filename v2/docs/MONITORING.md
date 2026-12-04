@@ -275,6 +275,31 @@ WHERE timestamp >= NOW() - INTERVAL '1' DAY AND blob1 IN ('critical_signal', 'mo
 GROUP BY signal, tenant, detail ORDER BY n DESC LIMIT 100
 ```
 
+## Stripe reversals and reinstated disputes
+
+`stripe_reversal_unmatched` records each webhook delivery that returns `503 stripe_payment_pending`.
+The ledger has no purchase credit for the PaymentIntent. A later retry can settle the debit if the credit arrives.
+
+```sql
+SELECT timestamp, blob2 AS tenant_id, blob11 AS event_id, blob12 AS event_type,
+       blob13 AS payment_intent_id, blob14 AS refund_or_dispute_id
+FROM camelrun_runs_prod
+WHERE timestamp >= NOW() - INTERVAL '7' DAY AND blob1 = 'stripe_reversal_unmatched'
+ORDER BY timestamp DESC LIMIT 100
+```
+
+`stripe_dispute_reinstated` records each `charge.dispute.funds_reinstated` delivery and each
+`charge.dispute.closed` delivery with status `won`. The webhook acknowledges both. Use the dispute ID
+to check for an earlier debit, including when Stripe sends both events for the same dispute.
+
+```sql
+SELECT timestamp, blob11 AS event_id, blob12 AS event_type,
+       blob13 AS payment_intent_id, blob14 AS dispute_id
+FROM camelrun_runs_prod
+WHERE timestamp >= NOW() - INTERVAL '7' DAY AND blob1 = 'stripe_dispute_reinstated'
+ORDER BY timestamp DESC LIMIT 100
+```
+
 ## Funding
 
 On 2026-12-01 camelAI's tenant was refused every platform-billed run for about two hours: the first enforcement of

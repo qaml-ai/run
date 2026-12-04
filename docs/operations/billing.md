@@ -42,6 +42,7 @@ Subscribe to these snapshot events:
 - `charge.refunded`
 - `refund.updated`
 - `charge.dispute.closed`
+- `charge.dispute.funds_reinstated`
 
 The webhook checks the HMAC-SHA256 signature against the raw request body using
 Web Crypto, with a five-minute timestamp tolerance. Unknown events and payments
@@ -53,6 +54,12 @@ once per refund or dispute ID. A partial refund removes the same proportion of
 credit as the refunded share of the original charge, including its fee. Failed
 storage or Stripe API work returns 5xx for retry; a successful return means the
 ledger work completed.
+
+For an unmatched reversal, replay the event once the purchase credit appears and verify the reversal in the tenant ledger.
+Only debit the account by hand after Stripe has stopped retrying that event (up to 3 days in live mode) and you have
+confirmed the ledger has no `stripe:refund:<id>` or `stripe:dispute:<id>` reversal for it. Otherwise a later retry can
+debit the account again. For a reinstated dispute, check the original debit against Stripe and restore any missing credit.
+[Monitoring queries](../../v2/docs/MONITORING.md#stripe-reversals-and-reinstated-disputes)
 
 Ops revenue counts positive `topup` rows with `stripe:` references as purchases.
 Signup grants, migrated balances and administrative additions do not count as

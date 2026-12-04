@@ -297,7 +297,7 @@ export class AgentHandle {
   async delete(options?: AgentDeleteOptions): Promise<AgentDeletion> {
     this.close();
     this.transport.untrackHandle(this);
-    const accepted = await this.transport.requestJson<AgentDeletion>("DELETE", this.basePath);
+    const accepted = await this.transport.requestJson<AgentDeletion>("DELETE", `${this.basePath}${options?.keepRepo ? "?keepRepo=true" : ""}`);
     return options?.wait ? waitForAgentDeletion(this.transport, accepted, options.timeoutMs) : accepted;
   }
 

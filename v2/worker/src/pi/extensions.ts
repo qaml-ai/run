@@ -18,6 +18,7 @@ import {
   type ContextView,
   type ConversationId,
   type EntryId,
+  type EntryRecord,
   type Extension,
   type HookApi,
   type JsonObject,
@@ -1162,6 +1163,11 @@ export interface CamelRunBillingExtensionOptions {
    * one-request summarizer. The task still completes (declined): the caller reads this to tell it from a no-op.
    */
   onCompactionFailed?: (event: { conversationId: number; taskId: number; reason: "summary_failed" | "spend_limit_exceeded"; message: string }) => void;
+  /**
+   * Text appended to a compaction summary, from the entries it replaces (the history builtin's hint). When it returns
+   * one, camelRun writes every summary itself (bounded summarizer), so the hint is never lost to pi's own summarizer.
+   */
+  compactionHint?: (entries: readonly EntryRecord[]) => string | undefined;
 }
 
 async function computeTotalSpentUsd(
@@ -1316,7 +1322,9 @@ export function createCamelRunBillingExtension(
           // pi-durable's own summarizer sends everything before the cut in one request. When that request could be
           // larger than the window (a long or imported thread, huge messages or tool-call arguments), summarize in
           // bounded chunks instead, on the same model; otherwise leave it to pi (undefined).
-          const fitsDefault = fitsSingleSummaryRequest(compaction.messages, model);
+          const hint = options.compactionHint?.(compaction.entries) || "";
+          // pi's own summarizer can't carry the hint: with one, camelRun writes the summary.
+          const fitsDefault = !hint && fitsSingleSummaryRequest(compaction.messages, model);
           // The run's spend limit before every summary request after the first check (a chunk, a retry, pi's own).
           const assertSpendLeft = async () => {
             const spend = await checkSpendExceeded(api, context);
@@ -1363,7 +1371,7 @@ export function createCamelRunBillingExtension(
                   if (responses > 0) await assertSpendLeft();
                 },
               });
-              return { kind: "summary" as const, summary };
+              return { kind: "summary" as const, summary: summary + hint };
             } catch (err) {
               if (signal?.aborted) throw err;
               console.warn("Bounded compaction failed", {
@@ -1439,7 +1447,7 @@ export function createCamelRunBillingExtension(
             .flatMap((block) => block.type === "text" && isString(block.text) ? [block.text] : [])
             .join("\n")
             .trim();
-          return summary ? { kind: "summary", summary } : bounded();
+          return summary ? { kind: "summary", summary: summary + hint } : bounded();
         },
       }),
     ],
@@ -2065,7 +2073,7 @@ async function upsertChildAgent(env: Env, key: string, existingId: string | null
     instanceType: opts.instanceType ?? null,
   };
   const stub = getAgentStub(env, id);
-  await assertAgentPolicySupported(stub, policy);
+  await assertAgentPolicySupported(stub, policy, opts.history);
 
   if (!existingId) {
     const { tokenHash, sealedToken } = await mintSealedAgentToken(env, tenantId, id);
@@ -2283,6 +2291,8 @@ export function createCamelRunDelegateExtension(
         instructions,
         ...(language !== undefined ? { language } : {}),
         builtins: childBuiltins,
+        // A child keeps its parent's (or its definition's) opt-out of the history tools.
+        ...((defCfg?.history ?? config.history)?.enabled === false ? { history: { enabled: false as const } } : {}),
         ...(builtinTools ? { builtinTools: builtinTools.filter((t) => !DELEGATE_TOOLS.has(t)) } : {}),
         network: config.network ?? defCfg?.network,
         // Allowlists intersect and blocklists add up (as in Claude Managed Agents).

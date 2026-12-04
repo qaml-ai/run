@@ -31,6 +31,7 @@ import * as Schema from "effect/Schema";
 import type { HttpServerResponse } from "effect/http";
 import { openSecretBound, sealSecretBound, vaultSecret } from "../crypto.ts";
 import { isDomainError, unwrapDomainError } from "../effect/errors.ts";
+import { resolveGitHubTokens } from "./anthropic/github.ts";
 import {
   MAX_EGRESS_SECRETS,
   newEgressPlaceholder,
@@ -86,7 +87,19 @@ export interface VaultScope {
   /** The facade's namespace prefix: `cma` (Claude) or `oai` (OpenAI). Vaults of one facade are not seen by the other. */
   prefix: "cma" | "oai";
   errors: VaultErrors;
+  /** The facade's webhook events for what a vault route did (Managed Agents only), raised after the response. */
+  events?: (events: VaultEvent[]) => void;
 }
+
+/** A vault or credential lifecycle event (`vault.created`, `vault_credential.archived`, ...): Managed Agents webhooks. */
+export interface VaultEvent {
+  type: string;
+  id: string;
+  extra?: Record<string, string>;
+}
+
+export const credentialEvent = (type: string, cred: CredentialRecord): VaultEvent =>
+  ({ type, id: cred.id, extra: { vault_id: cred.vault_id } });
 
 export interface VaultRecord {
   id: string;
@@ -245,7 +258,7 @@ export const readVault = Effect.fn("Vault.get")(function*(s: VaultScope, id: str
 });
 
 type ListOptions = { limit: number; after?: string; afterId?: string | null; order: "asc" | "desc" };
-const allCredentials = Effect.fn("Vault.allCredentials")(function*(s: VaultScope, vaultId: string) {
+export const allCredentials = Effect.fn("Vault.allCredentials")(function*(s: VaultScope, vaultId: string) {
   const out: CredentialRecord[] = [];
   let after: string | undefined;
   for (let i = 0; i < 50; i++) {
@@ -775,8 +788,10 @@ export async function resolveEgressCredentials(
   bindings: readonly EgressSecretBinding[],
 ): Promise<Map<string, EgressCredentialState>> {
   const out = new Map<string, EgressCredentialState>();
+  // `github_repository` session resources' tokens (compat/anthropic/github.ts), not vault credentials.
+  await resolveGitHubTokens(env, tenant, tenantId, bindings.filter((b) => b.kind === "github"), out);
   for (const prefix of ["cma", "oai"] as const) {
-    const mine = bindings.filter((b) => b.facade === prefix);
+    const mine = bindings.filter((b) => b.facade === prefix && b.kind !== "github");
     if (mine.length === 0) continue;
     const docs = await tenant.compatGetMany(credentialNamespace(prefix), mine.map((b) => b.credentialId)).catch((error: unknown) => {
       throw vaultFailureCause(error);
@@ -1047,6 +1062,7 @@ export function registerVaultCrudRoutes<C extends VaultRequest>(route: VaultRout
       created_at: now, updated_at: now, archived_at: null,
     };
     yield* putVaultEffect(s, vault);
+    s.events?.([{ type: "vault.created", id: vault.id }]);
     return json(renderVault(s, vault));
   }));
   route("GET", "/vaults", Effect.fn("Vault.listPage")(function*(s: VaultScope, c: C) {
@@ -1068,7 +1084,9 @@ export function registerVaultCrudRoutes<C extends VaultRequest>(route: VaultRout
   }));
   route("DELETE", "/vaults/:id", Effect.fn("Vault.remove")(function*(s: VaultScope, c: C) {
     const vault = yield* loadVault(s, c);
+    const creds = s.events ? yield* allCredentials(s, vault.id) : [];
     yield* deleteVaultEffect(s, vault);
+    s.events?.([{ type: "vault.deleted", id: vault.id }, ...creds.map((cr) => credentialEvent("vault_credential.deleted", cr))]);
     if (s.prefix === "cma") return json({ id: vault.id, type: "vault_deleted" });
     return json({ id: vault.id, deleted: true, object: "vault.deleted" });
   }));
@@ -1077,6 +1095,7 @@ export function registerVaultCrudRoutes<C extends VaultRequest>(route: VaultRout
     const vault = yield* loadVault(s, c);
     const body = yield* readBody(c);
     const cred = yield* createCredentialEffect(s, vault, credentialInput(s, body, inputs));
+    s.events?.([credentialEvent("vault_credential.created", cred)]);
     return json(renderCredential(s, cred));
   }));
   route("GET", "/vaults/:id/credentials", Effect.fn("Vault.listCredentialPage")(function*(s: VaultScope, c: C) {
@@ -1095,6 +1114,7 @@ export function registerVaultCrudRoutes<C extends VaultRequest>(route: VaultRout
   route("DELETE", "/vaults/:id/credentials/:cid", Effect.fn("Vault.removeCredential")(function*(s: VaultScope, c: C) {
     const cred = yield* loadCredential(s, c);
     yield* deleteCredentialEffect(s, cred);
+    s.events?.([credentialEvent("vault_credential.deleted", cred)]);
     if (s.prefix === "cma") return json({ id: cred.id, type: "vault_credential_deleted" });
     return json({ id: cred.id, deleted: true, object: "vault.credential.deleted" });
   }));

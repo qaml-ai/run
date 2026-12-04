@@ -61,6 +61,26 @@
       "required": false
     },
     {
+      "name": "stripe_event_id",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "stripe_event_type",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "stripe_payment_intent_id",
+      "type": "string",
+      "required": false
+    },
+    {
+      "name": "stripe_object_id",
+      "type": "string",
+      "required": false
+    },
+    {
       "name": "duration_ms",
       "type": "float64",
       "required": false

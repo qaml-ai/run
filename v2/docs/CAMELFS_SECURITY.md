@@ -174,6 +174,19 @@ secret into requests the sandbox makes without giving the sandbox the secret.
   puts it in the sandbox; responses are not rewritten. `networking: unrestricted` on a credential lets the secret go to
   any host the session reaches, as at both vendors.
 
+### GitHub repository tokens (2026-12-04)
+
+The Claude facade's `github_repository` session resources (`worker/src/compat/anthropic/github.ts`) use the same
+mechanism with one more kind of binding (`kind: "github"`). The token is sealed per resource (additional data tenant
+and resource id) in `cma.github_token`; the sandbox holds `CMA_GITHUB_TOKEN_<suffix>=camelrun_ph_…`, and the clone's
+`.git/config` holds a credential helper that prints that variable at the time git asks. The gateway substitutes the
+token only on HTTPS requests to exactly `github.com` and `api.github.com`, in headers only, and for these bindings
+also inside `Authorization: Basic` (git's form): it decodes the value, replaces the placeholder and encodes it again.
+Vault credentials are never substituted inside an encoding. A deleted resource, or one without a token, fails a
+request that carries its placeholder (502, not sent). The `github:` mark in the VM's egress key keeps code from before
+it from booting or confirming such a VM. Residual: whoever controls the sandbox can use the token against GitHub (its
+purpose; scope it, e.g. a fine-grained token on one repository).
+
 ## Validation
 
 Regression coverage includes credential-free mount payloads, the real Worker
@@ -190,6 +203,12 @@ headers versus body, plain HTTP, rotation per request, and the 502 on an archive
 credential; `tests/camelfs-outbound-container.test.ts` runs the real image (Docker) and checks that `echo $VAR` shows
 the placeholder, that an allowed host receives the secret and another host the placeholder (unrestricted and limited
 VMs), rotation, the archived 502, and that no secret is in the sandbox's environment or files.
+GitHub repository tokens: `tests/anthropic-github-repos.test.ts` covers the Basic substitution for `github.com` and
+`api.github.com` only, vault bindings never decoded, rotation and the 502 on a deleted or tokenless resource, and the
+seal's binding to tenant and resource; `tests/camelfs-outbound-container.test.ts` clones and pushes with git in the
+real image against a git-over-HTTPS server standing in for github.com (the server receives the token, the sandbox
+and the clone's files hold neither it nor the placeholder, rotation in the same VM, the deleted resource's push not
+sent, anonymous public and refused private clones).
 The real local Containers test uses tenant-UID `curl` through the platform
 interceptor: own blobs succeed, foreign hashes and forged identity headers fail,
 and access remains scoped after restart and warm protocol replacement. The native

@@ -37,7 +37,9 @@ func TestTenantShellStartsOutsideItsFuseMountUnderGC(t *testing.T) {
 	root := tenantReachableRoot(t)
 	// A deadlocked helper leaves its mount behind; detach it so the temp dir can go.
 	t.Cleanup(func() { detachMount(filepath.Join(root, "workspace")) })
-	const deadline = 90 * time.Second
+	// Room for the helper's retried starts (3 × 20 s) on top of its usual second; a deadlocked
+	// helper never finishes, however long this is.
+	const deadline = 150 * time.Second
 	ctx, cancel := context.WithTimeout(context.Background(), deadline)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestTenantShellStartsOutsideItsFuseMountUnderGC$", "-test.v")
@@ -88,12 +90,25 @@ func shellStartUnderGC(t *testing.T) {
 	if n, err := strconv.Atoi(os.Getenv("CAMELFS_TEST_SHELL_START_ITERATIONS")); err == nil && n > 0 {
 		iterations = n
 	}
+	// The deadlock this guards against stops the whole runtime for good: Exec's own timer never fires
+	// and the parent kills the helper at its deadline. An Exec that returns timed out came from a
+	// runtime that was still running and a shell that could be killed, so it was not that deadlock.
+	// On pool sprites that another job shared, a start occasionally stalled for 20-30 s and then
+	// recovered (the shell had printed its output, the sentinel was late). Such a start is retried
+	// with a new shell, at most 3 times per run, and must then succeed.
+	retriesLeft := 3
 	for i := 0; i < iterations; i++ {
 		sh := newPersistentShell(mountDir, nil)
-		res, err := sh.Exec(context.Background(), "pwd", "", nil, 30)
+		res, err := sh.Exec(context.Background(), "pwd", "", nil, 20)
 		sh.Close()
 		if err != nil {
 			t.Fatalf("start %d: %v", i, err)
+		}
+		if res.TimedOut && retriesLeft > 0 {
+			retriesLeft--
+			t.Logf("start %d: timed out with the runtime still running (a stall, not the deadlock); retrying: %+v", i, res)
+			i--
+			continue
 		}
 		if res.ExitCode != 0 || res.Cwd != "/workspace" && res.Cwd != mountDir {
 			t.Fatalf("start %d: the shell is not in the workspace: %+v", i, res)

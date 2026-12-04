@@ -13,6 +13,7 @@ import * as repos from "./tenant/repos.ts";
 import * as channels from "./tenant/channels.ts";
 import * as voice from "./tenant/voice.ts";
 import * as ops from "./tenant/ops.ts";
+import * as cmaWebhooks from "./tenant/cma-webhooks.ts";
 import type { AgentListEntry, AgentListOptions, AgentListPage } from "./tenant/agents.ts";
 import type { RepoRecord } from "./tenant/repos.ts";
 
@@ -252,6 +253,18 @@ export class TenantDO extends DurableObject<Env> {
   getRepo(...args: TenantArgs<typeof repos.getRepo>) { return this.#call(repos.getRepo, ...args); }
   updateRepoCommit(...args: TenantArgs<typeof repos.updateRepoCommit>) { return this.#call(repos.updateRepoCommit, ...args); }
   deleteRepo(...args: TenantArgs<typeof repos.deleteRepo>) { return this.#call(repos.deleteRepo, ...args); }
+  deleteAgentOwnedRepos(...args: TenantArgs<typeof repos.deleteAgentOwnedRepos>) { return this.#call(repos.deleteAgentOwnedRepos, ...args); }
+
+  // Managed Agents webhook endpoints (compat/anthropic/webhook-store.ts)
+  createCmaWebhookEndpoint(...args: TenantArgs<typeof cmaWebhooks.createCmaWebhookEndpoint>) { return this.#call(cmaWebhooks.createCmaWebhookEndpoint, ...args); }
+  listCmaWebhookEndpoints() { return this.#call(cmaWebhooks.listCmaWebhookEndpoints); }
+  getCmaWebhookEndpoint(...args: TenantArgs<typeof cmaWebhooks.getCmaWebhookEndpoint>) { return this.#call(cmaWebhooks.getCmaWebhookEndpoint, ...args); }
+  updateCmaWebhookEndpoint(...args: TenantArgs<typeof cmaWebhooks.updateCmaWebhookEndpoint>) { return this.#call(cmaWebhooks.updateCmaWebhookEndpoint, ...args); }
+  deleteCmaWebhookEndpoint(...args: TenantArgs<typeof cmaWebhooks.deleteCmaWebhookEndpoint>) { return this.#call(cmaWebhooks.deleteCmaWebhookEndpoint, ...args); }
+  regenerateCmaWebhookSecret(...args: TenantArgs<typeof cmaWebhooks.regenerateCmaWebhookSecret>) { return this.#call(cmaWebhooks.regenerateCmaWebhookSecret, ...args); }
+  getCmaWebhookTarget(...args: TenantArgs<typeof cmaWebhooks.getCmaWebhookTarget>) { return this.#call(cmaWebhooks.getCmaWebhookTarget, ...args); }
+  recordCmaWebhookDelivery(...args: TenantArgs<typeof cmaWebhooks.recordCmaWebhookDelivery>) { return this.#call(cmaWebhooks.recordCmaWebhookDelivery, ...args); }
+  emitCmaWebhooks(...args: TenantArgs<typeof cmaWebhooks.emitCmaWebhooks>) { return this.#call(cmaWebhooks.emitCmaWebhooks, ...args); }
 
   // Webhooks
   createWebhook(...args: TenantArgs<typeof channels.createWebhook>) { return this.#call(channels.createWebhook, ...args); }

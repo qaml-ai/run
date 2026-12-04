@@ -182,7 +182,7 @@ export function billingHandlers(api: typeof CamelRunApi) {
     .handleRaw("stripeWebhook", Effect.fn("Billing.stripeWebhook")(function*({ request }: BillingRequest) {
       const env = yield* WorkerEnv;
       return json(yield* withStripeBilling(env, StripeBillingService.use((stripe) => stripe.handleStripeWebhook(
-        webRequest(request), (tenantId) => getTenantStub(env, tenantId), env.STRIPE_AUTO_TOP_UP === "on",
+        webRequest(request), (tenantId) => getTenantStub(env, tenantId), env.STRIPE_AUTO_TOP_UP === "on", env,
       )).pipe(Effect.mapError(stripeResponse))));
     }))
     .handleRaw("credits", Effect.fn("Billing.credits")(function*({ request }: BillingRequest) {

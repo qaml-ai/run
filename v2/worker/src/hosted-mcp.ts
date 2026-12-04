@@ -17,6 +17,7 @@ import { assertTenantScope, hasScope, parseRequestCredentials, type ParsedReques
 import { CamelFsClient } from "./camelfs.ts";
 import { randomId, sha256Hex } from "./crypto.ts";
 import { isDomainError, toApiError } from "./effect/errors.ts";
+import { assertHistorySupported } from "./lib/agent-policy.ts";
 import { languageInput } from "./lib/language.ts";
 import { listV2Models } from "./models.ts";
 import {
@@ -87,6 +88,7 @@ const BUILTIN_SUITES = [
   "human",
   "skills",
   "tool_search",
+  "history",
 ] as const satisfies readonly BuiltinSuite[];
 
 const optional = Schema.optionalKey;
@@ -131,6 +133,11 @@ const mcpServerSchema = Schema.Struct({
 const queueConfigSchema = Schema.Struct({
   mode: optional(Schema.Literals(["each", "batch"])),
   windowMs: optional(Schema.Natural),
+});
+
+const historyConfigSchema = Schema.NullOr(Schema.Struct({ enabled: optional(Schema.Boolean) }));
+const historyField = optional(historyConfigSchema).annotate({
+  description: "History tools (on for every agent): { enabled: false } opts out",
 });
 
 const dreamingConfigSchema = Schema.Struct({
@@ -1283,6 +1290,7 @@ function createTenantMcpServer(
     mcpServers: optional(mcpServers).annotate({ description: "External MCP servers to attach" }),
     queue: optional(queueConfigSchema).annotate({ description: "Queue mode configuration (each or batch)" }),
     dreaming: optional(dreamingConfigSchema).annotate({ description: "Idle dreaming consolidation settings" }),
+    history: historyField,
     compactThresholdTokens: optional(positiveInt).annotate({ description: "Context compaction threshold in tokens" }),
     compactOnIdle: optional(compactOnIdleConfigSchema).annotate({ description: "Warm-cache idle alarm compaction settings (or null to disable)" }),
   };
@@ -1489,6 +1497,7 @@ function createTenantMcpServer(
       mcpServers: optional(mcpServers).annotate({ description: "External MCP servers to attach" }),
       queue: optional(queueConfigSchema).annotate({ description: "Queue mode configuration" }),
       dreaming: optional(dreamingConfigSchema).annotate({ description: "Idle dreaming consolidation settings" }),
+      history: historyField,
     },
     async ({ agent, model: requestedModel, repoId, branch, ...patch }) => {
       if (requestedModel === undefined && repoId === undefined && branch === undefined &&
@@ -1496,6 +1505,7 @@ function createTenantMcpServer(
         throw new ApiError(400, "invalid_request", "Provide at least one configuration field to update");
       }
       const { entry, stub } = await resolveAgentOrThrow(agent);
+      await assertHistorySupported(stub, patch.history);
       const repo = repoId === undefined || repoId === null || repoId === ""
         ? undefined
         : await tenantStub.getRepo(repoId.trim());

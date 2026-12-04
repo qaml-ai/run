@@ -8,6 +8,7 @@ import { hasScope } from "../lib/scopes.ts";
 import { refreshVaultCredential, type VaultOAuthTokenRequest, type VaultOAuthTokenResult } from "../compat/vault-oauth.ts";
 import { type AuthContext } from "../types.ts";
 import { requireProfile, readProfileOrNull } from "./accounts.ts";
+import { emitCmaWebhooks } from "./cma-webhooks.ts";
 import type { authorizeAndPrepareRun } from "./agents.ts";
 import { BadRequestError, UnauthorizedError, ForbiddenError, PayloadTooLargeError, RateLimitError } from "../effect/errors.ts";
 
@@ -143,6 +144,12 @@ export async function vaultOAuthToken(runtime: TenantState, req: VaultOAuthToken
       env: runtime.env,
       get: (ns, id) => readCompatDocument(runtime, ns, id),
       cas: (ns, id, expected, credential) => vaultCredentialCasSync(runtime, ns, id, expected, credential, null),
+      // Managed Agents vaults only (`cma`): `vault_credential.refresh_failed`.
+      onRefreshRefused: req.facade === "cma"
+        ? (cred) => runtime.ctx.waitUntil(emitCmaWebhooks(runtime, [
+          { type: "vault_credential.refresh_failed", id: cred.id, extra: { vault_id: cred.vault_id } },
+        ]).catch(() => 0))
+        : undefined,
     },
     req,
   ).finally(() => runtime.vaultOAuthInFlight.delete(key));

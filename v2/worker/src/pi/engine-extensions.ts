@@ -1,4 +1,4 @@
-import { createRegistry, defineExtension, section, type Extension, type TaskId } from "@earendil-works/pi-durable";
+import { createRegistry, defineExtension, section, type EntryRecord, type Extension, type TaskId } from "@earendil-works/pi-durable";
 import type { CodemodeGlobal } from "@earendil-works/pi-durable/codemode";
 import { createFitImagesExtension } from "@earendil-works/pi-durable/images/fit";
 import { createToolSearchExtension } from "@earendil-works/pi-durable/tool-search";
@@ -10,6 +10,7 @@ import type { BrowserProvider } from "../browser.ts";
 import type { BrowserSessionManager } from "../browser-session/engine.ts";
 import { CamelFsClient, normalizeRepoPath } from "../camelfs.ts";
 import { createChannelToolExtension } from "../channels/agent-tool.ts";
+import { cmaSessionIdOfKey, cmaThreadIdOfHandle, emitCmaWebhooks } from "../compat/anthropic/webhook-events.ts";
 import { ProviderError } from "../effect/errors.ts";
 import { approvalListMatches } from "../lib/approval.ts";
 import { requireProductionBinding } from "../lib/runtime-env.ts";
@@ -18,6 +19,7 @@ import type { AgentConfig } from "../types.ts";
 import { systemPromptExtension } from "./agent-change.ts";
 import type { PiAgentHost } from "./agent-engine.ts";
 import { MEMORY_FILE_PROMPT_LINE } from "./dream-core.ts";
+import { createCamelRunHistoryExtension, type CamelRunHistoryExtensionOptions } from "./history-extension.ts";
 import { createCloudflareImageProcessor } from "./camelfs-env.ts";
 import { createCodemodeAttachmentsExtension, sqlAttachmentStore } from "./codemode-attachments.ts";
 import { createCamelRunCodemodeExtension } from "./codemode-extension.ts";
@@ -68,6 +70,10 @@ interface RegistryDependencies {
   persistTrackerProgress(tracker: ActiveRunTracker): void;
   buildCustomAndWebExtension(cfg: AgentConfig): Extension;
   memoryFileWritten(): boolean;
+  /** The history builtin's line for a compaction summary (`pi/history-core.ts`), or none when it is off. */
+  compactionHint(entries: readonly EntryRecord[]): string | undefined;
+  historyPromptLine(): boolean;
+  prepareHistoryIndex: CamelRunHistoryExtensionOptions["prepare"];
 }
 
 function releaseDelegatedReservation(tracker: ActiveRunTracker, key: string): boolean {
@@ -77,6 +83,16 @@ function releaseDelegatedReservation(tracker: ActiveRunTracker, key: string): bo
 
 function registryService(deps: RegistryDependencies) {
   const { host } = deps;
+
+  /** Managed Agents `session.thread_created` when a facade session's coordinator starts a child thread. */
+  function raiseCmaThreadCreated(handleId: string): void {
+    const cfg = host.readConfigOrNull();
+    const sessionId = cmaSessionIdOfKey(cfg?.key);
+    if (!cfg || !sessionId) return;
+    host.ctx.waitUntil(emitCmaWebhooks(host.env, cfg.tenantId, [
+      { type: "session.thread_created", id: sessionId, extra: { session_thread_id: cmaThreadIdOfHandle(handleId) } },
+    ]));
+  }
   const registry = createRegistry();
   let installedCustomFingerprint = "";
   let installedMcpFingerprint = "";
@@ -167,6 +183,7 @@ function registryService(deps: RegistryDependencies) {
       },
       onUsageRecorded: (ev) => deps.trackBillingWork(deps.handleBillingUsage(ev)),
       onCompactionFailed: (ev) => deps.handleCompactionFailure(ev),
+      compactionHint: (entries) => deps.compactionHint(entries),
     }));
 
     install("camelrun-human", () => createCamelRunHumanExtension({
@@ -200,6 +217,11 @@ function registryService(deps: RegistryDependencies) {
       env: host.env,
       tenantId: cfg.tenantId,
       getResolvedSkills: () => deps.getResolvedSkills(),
+    }));
+
+    install("camelrun-history", () => createCamelRunHistoryExtension({
+      promptLine: () => deps.historyPromptLine(),
+      prepare: () => deps.prepareHistoryIndex(),
     }));
 
     // One prompt-cache-stable line when dreaming wrote MEMORY.md and the agent can read it.
@@ -303,6 +325,8 @@ function registryService(deps: RegistryDependencies) {
           }
         },
         recordChildAgent: (entry) => {
+          const isNew = sql.exec(`SELECT 1 FROM children WHERE id = ?1`, entry.id).toArray().length === 0;
+          if (isNew) raiseCmaThreadCreated(entry.id);
           sql.exec(
             `INSERT INTO children (id, child_agent_id, child_agent_key, parent_run_id, status, result_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)

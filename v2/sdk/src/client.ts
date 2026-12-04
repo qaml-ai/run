@@ -191,7 +191,7 @@ export class CamelRun {
       for (const h of this.activeHandles) {
         if (h.id === idOrKey || h.key === idOrKey) { h.close(); this.activeHandles.delete(h); }
       }
-      const accepted = await this.requestJson<AgentDeletion>("DELETE", `/v2/agents/${encodeURIComponent(idOrKey)}`);
+      const accepted = await this.requestJson<AgentDeletion>("DELETE", `/v2/agents/${encodeURIComponent(idOrKey)}${options?.keepRepo ? "?keepRepo=true" : ""}`);
       return options?.wait ? waitForAgentDeletion(this.transport, accepted, options.timeoutMs) : accepted;
     },
     /** `GET /v2/agents/:id/deletion`: the deletion's status, also after the agent is gone. */

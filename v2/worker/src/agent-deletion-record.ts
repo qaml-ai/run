@@ -18,6 +18,8 @@ export const AgentDeletionRecordSchema = Schema.Struct({
   requestedAt: Schema.mutableKey(Schema.Number),
   wipedAt: Schema.mutableKey(Schema.NullOr(Schema.Number)),
   completedAt: Schema.mutableKey(Schema.NullOr(Schema.Number)),
+  /** `DELETE ...?keepRepo=true`: the repo provisioned for the agent is kept. Absent on records from before it. */
+  keepRepo: Schema.optionalKey(Schema.Boolean),
 });
 
 export type AgentDeletionRecord = typeof AgentDeletionRecordSchema.Type;
