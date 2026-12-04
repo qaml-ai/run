@@ -171,6 +171,29 @@ describe("web_search providers (stubbed)", () => {
     assert.deepEqual(parallel.results, [{ title: "Parallel result", url: "https://example.com/parallel", highlight: "one … two", published: "2026-09-09" }]);
   });
 
+  it("a provider's error body is read small and briefly: a stalled one does not hold the search, a huge one is capped", async () => {
+    let cancelled = false;
+    const stalled = stubFetch({
+      exa: () => new Response(new ReadableStream<Uint8Array>({
+        start: c => c.enqueue(new TextEncoder().encode('{"error":"rate limited')),
+        cancel: () => void (cancelled = true),
+      }), { status: 429 }),
+    });
+    const started = Date.now();
+    await assert.rejects(
+      webSearch(allKeys, { query: "q" }, { provider: "exa" }, { fetcher: stalled.fetcher, timeoutMs: 20_000 }),
+      errCode("search_provider_failed", /^search_provider_failed: exa answered HTTP 429/),
+    );
+    assert.ok(Date.now() - started < 10_000, "the stalled error body is given up on after 2 s, not the 20 s deadline");
+    assert.equal(cancelled, true);
+    const huge = stubFetch({ exa: () => json({ error: `boom ${"x".repeat(5_000_000)}` }, 500) });
+    await assert.rejects(webSearch(allKeys, { query: "q" }, { provider: "exa" }, { fetcher: huge.fetcher }), (err: Error) => {
+      assert.match(err.message, /^search_provider_failed: exa answered HTTP 500/);
+      assert.ok(err.message.length < 10_000, `message is ${err.message.length} chars`);
+      return true;
+    });
+  });
+
   it("has no implicit chain: a failing provider is an error even when others have keys", async () => {
     const down = stubFetch({ exa: () => json({ error: "boom" }, 500), brave: () => json(BRAVE_ANSWER) });
     await assert.rejects(webSearch(allKeys, { query: "q" }, { provider: "exa" }, { fetcher: down.fetcher }), errCode("search_provider_failed", /^search_provider_failed: exa answered HTTP 500 \(boom\)$/));
